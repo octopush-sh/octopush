@@ -2325,6 +2325,14 @@ fn ensure_worktree_is_idle(state: &AppState, thread_id: &str, worktree: &std::pa
             "Another conversation is running a turn in this workspace. Wait for it or stop it before rewinding files.".into(),
         ));
     }
+    // A turn Stop ended from outside may still write files until it comes
+    // back from where it was blocked (#1684).
+    if state.chat.is_unwinding(thread_id) {
+        return Err(AppError::Other(crate::chat_engine::TURN_UNWINDING.into()));
+    }
+    if state.chat.any_unwinding(&threads) {
+        return Err(AppError::Other(crate::chat_engine::WORKTREE_TURN_UNWINDING.into()));
+    }
     if run {
         return Err(AppError::Other(
             "A Direct run is in progress in this workspace. Wait for it or stop it before rewinding files.".into(),

@@ -563,16 +563,30 @@ impl AfterTurn {
 
     /// Snapshot how the turn left the tree as `<message>-after`. Best-effort.
     pub fn record(self) {
+        self.record_unless(|| false);
+    }
+
+    /// [`Self::record`], unless `ended()` says, once the snapshot is taken,
+    /// that the turn was ended from outside meanwhile (#1684): the next
+    /// turn may be writing the tree, so the snapshot isn't this turn's end.
+    pub fn record_unless(self, ended: impl FnOnce() -> bool) {
         let name = after_ref_for(&self.thread_id, self.message_id);
-        if let Err(e) = snapshot(&self.ws).and_then(|sha| set_ref(&self.ws, &name, &sha)) {
+        let recorded = snapshot(&self.ws).and_then(|sha| match ended() {
+            true => {
+                tracing::info!(thread_id = %self.thread_id, "talk checkpoint (after turn) dropped: Stop ended the turn meanwhile");
+                Ok(())
+            }
+            false => set_ref(&self.ws, &name, &sha),
+        });
+        if let Err(e) = recorded {
             tracing::warn!(error = %e, "talk checkpoint (after turn) failed");
         }
     }
 
-    /// `record`, on a blocking thread.
-    pub async fn record_off_runtime(self) {
+    /// `record_unless`, on a blocking thread.
+    pub async fn record_off_runtime(self, ended: impl FnOnce() -> bool + Send + 'static) {
         if let Err(e) = off_runtime(move || {
-            self.record();
+            self.record_unless(ended);
             Ok(())
         })
         .await

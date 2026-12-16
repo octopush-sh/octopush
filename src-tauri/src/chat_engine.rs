@@ -4432,6 +4432,32 @@ struct TurnHold {
 /// Why a second turn on a conversation is refused (`ChatEngine::begin_turn`).
 pub const TURN_BUSY: &str = "A turn is already running in this conversation.";
 
+/// Why a rewind or a cut of a conversation waits (#1684): Stop ended a turn
+/// there from outside, and its code hasn't come back from where it was
+/// blocked yet. That may take long, or never happen (#1681), so the copy
+/// promises no moment: it names what holds it back and what clears it.
+pub const TURN_UNWINDING: &str = "A stopped turn in this conversation is still finishing what it was blocked on. \
+     This works again once it has, or after Octopush restarts.";
+
+/// [`TURN_UNWINDING`] for a file rewind held back by another conversation
+/// sharing the worktree.
+pub const WORKTREE_TURN_UNWINDING: &str = "A stopped turn in another conversation of this workspace is still \
+     finishing what it was blocked on. Rewinding files works again once it has, or after Octopush restarts.";
+
+/// Why a write of a turn Stop already ended is dropped (#1684); logged only.
+const ENDED_TURN_WRITE: &str = "the turn was already ended by Stop; its write was dropped";
+
+/// Refuse a write of a Talk turn Stop's backstop already ended from
+/// outside (`talk_stop::ended_here`): the conversation has moved on, and a
+/// row written now would land after the next turn's.
+fn turn_may_write() -> AppResult<()> {
+    if crate::talk_stop::ended_here() {
+        tracing::info!("{ENDED_TURN_WRITE}");
+        return Err(AppError::Other(ENDED_TURN_WRITE.into()));
+    }
+    Ok(())
+}
+
 /// Whether the registry holds a turn, or a sub-agent continuation
 /// (`<thread>#continue:<call>`), on `thread_id`.
 fn running_in(cancels: &HashMap<String, Running>, thread_id: &str) -> bool {
@@ -4457,6 +4483,8 @@ impl Drop for TurnEnd {
         if self.claim.take().is_some() {
             self.backstop.finish();
         }
+        // The turn's code is done: one ended from outside no longer unwinds.
+        self.backstop.settle();
     }
 }
 
@@ -4538,6 +4566,7 @@ fn insert_priced_row(
     model: &str,
     usage: &TurnUsage,
 ) -> AppResult<i64> {
+    turn_may_write()?;
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
     let id = {
         let db = db.lock();
@@ -4601,6 +4630,10 @@ pub struct ChatEngine {
     /// agentic loop stops before its next iteration. Mirrors the orchestrator's
     /// cancel registry. Each turn's backstop sits beside its flag (#1681).
     cancels: Registry,
+    /// Turns Stop's backstop ended from outside, kept until their code is
+    /// done (`Backstop::unwinding`): a rewind or a cut of their conversation
+    /// waits for them (#1684), though the next turn may start.
+    unwinding: Arc<Mutex<Vec<Arc<crate::talk_stop::Backstop>>>>,
     /// How long Stop waits for a turn to end on its own before its backstop
     /// aborts it, then ends it from outside (`talk_stop::Grace`).
     stop_grace: crate::talk_stop::Grace,
@@ -4656,6 +4689,7 @@ impl ChatEngine {
             client: shared_http_client().clone(),
             db,
             cancels: Arc::new(Mutex::new(HashMap::new())),
+            unwinding: Arc::new(Mutex::new(Vec::new())),
             stop_grace: crate::talk_stop::Grace::default(),
             mcp: Arc::new(crate::mcp::McpRegistry::new().with_approvals(project_approvals)),
             talk_shell,
@@ -5099,8 +5133,29 @@ impl ChatEngine {
         let flag = Arc::new(AtomicBool::new(false));
         cancels.insert(key.clone(), Running { flag: Arc::clone(&flag), backstop: Arc::clone(backstop) });
         let (registry, k, f) = (Arc::clone(&self.cancels), key.clone(), Arc::clone(&flag));
-        backstop.on_release(move || release_claim(&registry, &k, &f));
+        let (unwinding, turn) = (Arc::clone(&self.unwinding), Arc::downgrade(backstop));
+        backstop.on_release(move || {
+            release_claim(&registry, &k, &f);
+            // Ended from outside: the thread is free for the next turn, but
+            // this one's code still runs until it settles.
+            if let Some(turn) = turn.upgrade().filter(|t| t.unwinding()) {
+                unwinding.lock().push(turn);
+            }
+        });
         Ok((Arc::clone(&flag), CancelGuard { cancels: Arc::clone(&self.cancels), key, flag }))
+    }
+
+    /// Whether a turn Stop ended from outside on `thread_id` still runs its
+    /// code (#1684): it may yet try to write, so a rewind or a cut waits.
+    pub fn is_unwinding(&self, thread_id: &str) -> bool {
+        let mut turns = self.unwinding.lock();
+        turns.retain(|t| t.unwinding());
+        turns.iter().any(|t| t.thread_id() == thread_id)
+    }
+
+    /// Whether [`Self::is_unwinding`] holds for any of `thread_ids`.
+    pub fn any_unwinding(&self, thread_ids: &[String]) -> bool {
+        thread_ids.iter().any(|t| self.is_unwinding(t))
     }
 
     /// [`Self::begin_backstopped`] with a backstop of its own, for tests.
@@ -5130,6 +5185,10 @@ impl ChatEngine {
     /// cut would take rows the turn is still writing.
     pub fn truncate_after(&self, thread_id: &str, message_id: i64) -> AppResult<()> {
         self.ensure_idle(thread_id)?;
+        // Nor while a turn Stop ended from outside may still come back (#1684).
+        if self.is_unwinding(thread_id) {
+            return Err(AppError::Other(TURN_UNWINDING.into()));
+        }
         let freed = self.db.lock().truncate_chat_after(thread_id, message_id)?;
         // The images of the rows it took, unless another row names them.
         crate::chat_attachments::remove(&freed);
@@ -5560,6 +5619,7 @@ impl ChatEngine {
         cost_usd: Option<f64>,
         error_kind: Option<&str>,
     ) -> AppResult<i64> {
+        turn_may_write()?;
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
         let id = {
             let db = self.db.lock();
@@ -5672,6 +5732,7 @@ impl ChatEngine {
         let key = format!("{}#continue:{}", run.thread_id, call_id);
         // Stop always ends it (#1681), as it ends a turn: under its backstop.
         let (backstop, registration) = crate::talk_stop::Backstop::new(&run.thread_id);
+        let _settled = crate::talk_stop::Settled(Arc::clone(&backstop));
         backstop.on_done(done_event(&app, &run.workspace_id, &run.thread_id, None));
         backstop.on_wait(winding_notice(&app, &run.workspace_id, &run.thread_id));
         let (cancel, claim) = self.begin_backstopped(&run.thread_id, key, &backstop)?;
@@ -5729,6 +5790,7 @@ impl ChatEngine {
                 .unwrap_or_else(|_| serde_json::json!({ "callId": call_id, "toolName": "Agent" }));
             restamp_continued(&mut record, &outcome);
             let content = record.to_string();
+            turn_may_write()?;
             self.db.lock().update_chat_message_content(message_id, &content)?;
             let _ = app.emit("chat://message-updated", &MessageUpdatedEvent {
                 workspace_id: run.workspace_id.clone(),
@@ -5763,6 +5825,9 @@ impl ChatEngine {
             Ok::<(), AppError>(())
         };
         match crate::talk_stop::run_under(&backstop, registration, continued).await {
+            // Ended from outside: its `done` and note went out then, and
+            // what it failed to write since was dropped on purpose.
+            Some(_) if backstop.ended_from_outside() => Ok(()),
             Some(result) => result,
             None => {
                 // Aborted: its report row stays as it was, its card
@@ -6076,17 +6141,27 @@ impl ChatEngine {
         // backstop, which aborts it at an await when it doesn't end on its
         // own after Stop.
         let (backstop, registration) = crate::talk_stop::Backstop::new(&request.thread_id);
+        // Until this returns, a turn ended from outside still unwinds (#1684).
+        let _settled = crate::talk_stop::Settled(Arc::clone(&backstop));
         backstop.on_done(done_event(&app, &request.workspace_id, &request.thread_id, request.turn_id.as_deref()));
         backstop.on_wait(winding_notice(&app, &request.workspace_id, &request.thread_id));
         let mut held = TurnHold::default();
         // Aborted, it ends as a stop between rounds does.
         let turn = self.run_agentic_turn(app, request, &mut held, &backstop);
-        let result = crate::talk_stop::run_under(&backstop, registration, turn).await.unwrap_or(Ok(()));
+        let mut result = crate::talk_stop::run_under(&backstop, registration, turn).await.unwrap_or(Ok(()));
+        // Ended from outside (#1684): its `done` and note went out then, the
+        // writes it tried since were dropped, and the next turn may already
+        // run, so it records no checkpoint and reports no error.
+        if backstop.ended_from_outside() {
+            held.after = None;
+            result = Ok(());
+        }
         // Talk checkpoint (#958): record how the turn left the tree, on every
         // exit path, while its cancel registration still marks it running.
         if let Some(after) = held.after.take() {
             backstop.enter("checkpoint after the turn");
-            after.record_off_runtime().await;
+            let watched = Arc::clone(&backstop);
+            after.record_off_runtime(move || watched.ended_from_outside()).await;
         }
         // Then release the thread and send the one `done`, whatever the
         // outcome (an answer, a Stop, a cap, an error).
@@ -10904,6 +10979,7 @@ mod tests {
         });
         let turn = body(cancel, Arc::clone(&backstop));
         tokio::spawn(async move {
+            let _settled = crate::talk_stop::Settled(Arc::clone(&backstop));
             let _end = TurnEnd { claim: Some(claim), backstop: Arc::clone(&backstop) };
             // `None`: Stop's backstop aborted it.
             crate::talk_stop::run_under(&backstop, registration, turn).await
@@ -11116,13 +11192,15 @@ mod tests {
     /// lock taken on the runtime thread, as the round boundary used to): no
     /// abort can land, so the backstop ends the turn from outside. One
     /// `done`, the thread free, one note; when the turn comes back it adds
-    /// nothing.
+    /// nothing: the row it then tries to write is dropped (#1684). Until it
+    /// has come back, a cut of the conversation waits.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stop_ends_a_turn_blocked_outside_an_await_from_outside() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
         let db = Arc::new(Mutex::new(Db::open(tmp.path()).unwrap()));
         let engine = Arc::new(ChatEngine::new(Arc::clone(&db), None).with_stop_grace(QUICK_STOP));
         let thread = thread_with_a_round(&db);
+        let first_row = db.lock().list_chat_messages(&thread).unwrap()[0].id;
         let dones = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (held, holder) = hold_the_database(&db);
         let (blocked, notes, t) = (Arc::clone(&db), Arc::clone(&db), thread.clone());
@@ -11130,6 +11208,12 @@ mod tests {
             backstop.enter("round 2 boundary: budget");
             let verdict = blocked.lock().check_budget(Some("ws"));
             drop(verdict);
+            // Back from where it was blocked, the round saves its row as
+            // the engine's row writers do: refused, the turn was ended.
+            if turn_may_write().is_ok() {
+                let row = r#"{"callId":"c2","toolName":"read_file","result":"late"}"#;
+                blocked.lock().insert_chat_message("ws", &t, "tool", row, None, None, None, None).unwrap();
+            }
             tokio::task::yield_now().await;
             // Never reached once aborted; if it were, it would end as the
             // loop does, and find the note already written.
@@ -11150,11 +11234,28 @@ mod tests {
         .unwrap();
         assert!(held.load(Ordering::Relaxed), "ended while the lock is still held");
         assert!(!turn.is_finished(), "the turn itself is still blocked");
-        assert!(engine.begin_turn(&thread, thread.clone()).is_ok(), "a new message can start");
+        // Its code may still come back and try to write: a cut waits.
+        assert!(engine.is_unwinding(&thread));
+        assert!(engine.any_unwinding(&["other".to_string(), thread.clone()]));
+        assert!(!engine.is_unwinding("other"));
+        let err = engine.truncate_after(&thread, first_row).unwrap_err();
+        assert!(err.to_string().contains(TURN_UNWINDING), "{err}");
+        {
+            // The next turn may start, though.
+            let (_flag, next) = engine.begin_turn(&thread, thread.clone()).expect("a new message can start");
+            drop(next);
+        }
 
         held.store(false, Ordering::Relaxed);
         holder.join().unwrap();
+<<<<<<< HEAD
         assert!(turn.await.unwrap().is_none(), "the abort lands at its next await");
+||||||| 419f4b41
+        turn.await.unwrap().unwrap();
+=======
+        turn.await.unwrap().unwrap();
+        assert!(!engine.is_unwinding(&thread), "settled once its code is done");
+>>>>>>> origin/main
         let (rows, t) = (Arc::clone(&db), thread.clone());
         tokio::task::spawn_blocking(move || {
             wait_until("the stopped note", std::time::Duration::from_secs(5), || roles(&rows, &t).len() == 4)
@@ -11162,8 +11263,50 @@ mod tests {
         .await
         .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(200));
-        assert_eq!(roles(&db, &thread), ["user", "assistant_tool_use", "tool", "stopped"], "one note");
+        assert_eq!(roles(&db, &thread), ["user", "assistant_tool_use", "tool", "stopped"], "one note, and no late row");
         assert_eq!(dones.load(Ordering::SeqCst), 1, "no second done when the turn comes back");
+        engine.truncate_after(&thread, first_row).expect("a cut goes through once it settled");
+    }
+
+    /// Every row a turn writes goes through a writer that refuses once Stop
+    /// ended the turn from outside (#1684), and so does a continuation's
+    /// rewrite of its report. An `AppHandle` can't be built in a test, so
+    /// this reads the source.
+    #[test]
+    fn an_ended_turns_writes_are_refused_where_rows_are_written() {
+        let src = include_str!("chat_engine.rs");
+        let body = |head: &str| {
+            let at = src.find(head).unwrap_or_else(|| panic!("no {head}"));
+            &src[at..at + src[at..].find("\n}\n").unwrap()]
+        };
+        for writer in ["fn insert_priced_row(", "    fn insert_and_emit_row("] {
+            let b = body(writer);
+            let gate = b.find("turn_may_write()?;").unwrap_or_else(|| panic!("{writer} doesn't ask"));
+            assert!(gate < b.find("insert_chat_message(").unwrap(), "{writer} asks before it writes");
+        }
+        let cont = body("pub async fn continue_subagent(");
+        let gate = cont.find("turn_may_write()?;").expect("the continuation asks");
+        assert!(gate < cont.find("update_chat_message_content(").unwrap());
+        // Nothing in the director writes a row around them.
+        let turn = src.find("async fn run_agentic_turn(").unwrap();
+        let loop_body = &src[turn..turn + src[turn..].find("\nfn git_status_files").unwrap()];
+        assert!(!loop_body.contains(".insert_chat_message("), "the director writes rows only through the writers");
+    }
+
+    /// A turn ended from outside may never come back (#1681), so a refusal
+    /// it holds up promises no moment: it says what clears it.
+    #[test]
+    fn an_unwinding_refusal_says_what_clears_it() {
+        for copy in [TURN_UNWINDING, WORKTREE_TURN_UNWINDING] {
+            assert!(!copy.contains("in a moment"), "{copy}");
+            assert!(copy.contains("once it has, or after Octopush restarts."), "{copy}");
+        }
+    }
+
+    #[test]
+    fn outside_a_turn_every_write_may_go() {
+        // The stopped note written from outside runs on no turn's task.
+        assert!(turn_may_write().is_ok());
     }
 
     /// A clean stop keeps what it finishes (#1681): a command in the shared
