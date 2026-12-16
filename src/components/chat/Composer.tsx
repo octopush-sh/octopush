@@ -1,5 +1,5 @@
 import { tourId } from "../../lib/tour/ids";
-import { useEffect, useMemo, useRef, useState, useCallback } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useCallback } from "react";
 import { clsx } from "clsx";
 import { useChatStore } from "../../stores/chatStore";
 import { useBudgetsStore, BUDGET_CAP_MSG } from "../../stores/budgetsStore";
@@ -52,7 +52,7 @@ import { FadeSwap } from "../primitives/FadeSwap";
 import { SecretGuardDialog } from "../SecretGuardDialog";
 import { Reveal } from "../primitives/Reveal";
 import { BudgetCapLine } from "./BudgetCapLine";
-import { Bot, CircleHelp, Paperclip, Square, TerminalSquare, WifiOff, X } from "lucide-react";
+import { Bot, CircleHelp, Maximize2, Paperclip, Square, TerminalSquare, WifiOff, X } from "lucide-react";
 import { draftCarriesBrief, useHandoffStore, type HeldHandoff } from "../../stores/handoffStore";
 import { handoffProvenance } from "../../lib/handoffs";
 import { Button, IconAction } from "../controls/Button";
@@ -60,6 +60,19 @@ import { LIFTED_GROUND } from "../../lib/menuStyles";
 import { usePopoverFit } from "../genesis/Fact";
 import { useOnline } from "../../hooks/useOnline";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
+import {
+  COMPOSER_MIN_PX,
+  clampManual,
+  isExpandChord,
+  manualMax,
+  resizeStep,
+  roomHeight,
+  sharePercent,
+  sheetSize,
+} from "../../lib/composerRoom";
+import { composerWindowKey, useComposerPrefs } from "../../stores/composerPrefsStore";
+import { useCanvasBox } from "../../hooks/useCanvasBox";
+import { DraftSheet, type DraftCaret } from "./DraftSheet";
 
 interface Props {
   workspaceId: string;
@@ -78,6 +91,12 @@ const NO_SYMBOLS: SymbolRow[] = [];
  * Behavior is preserved verbatim from the prior inline implementation:
  * autosizing textarea, Enter-to-send, ⌘K focus, arrow-key prompt history,
  * budget-cap gating. The covering tests live in ChatView.test.tsx.
+ *
+ * The draft's room (#1714): it grows with its text up to a share of the
+ * canvas and scrolls after that; its top edge takes a height of the
+ * person's choosing; ⌘⌥E (or the bar's Maximize2) opens it in a sheet to
+ * read and edit; a seeded brief opens readable, at its start. Tests in
+ * Composer.room.test.tsx.
  */
 export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
   const streaming = useChatStore((s) => s.getStreaming(workspaceId));
@@ -136,6 +155,45 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   // The highlight backdrop behind the textarea (scroll-synced).
   const highlightRef = useRef<HTMLDivElement>(null);
+
+  // ── The draft's room (#1714) ────────────────────────────────────────
+  // The draft fits its text up to a share of the canvas, or keeps the
+  // height chosen on the card's top edge (per window, persisted); a seeded
+  // brief opens readable. The layout effect below sets the height after
+  // every change of text, chosen height, brief or canvas.
+  const rootRef = useRef<HTMLDivElement>(null);
+  const canvas = useCanvasBox(rootRef);
+  const windowKey = useMemo(composerWindowKey, []);
+  const storedHeight = useComposerPrefs((s) => s.heightByWindow[windowKey] ?? null);
+  const setStoredHeight = useComposerPrefs((s) => s.setHeight);
+  // While a drag is under way its height shows; it is stored on release.
+  const [dragHeight, setDragHeightState] = useState<number | null>(null);
+  const dragHeightRef = useRef<number | null>(null);
+  const dragFromRef = useRef<{ y: number; h: number } | null>(null);
+  function setDragHeight(px: number | null) {
+    dragHeightRef.current = px;
+    setDragHeightState(px);
+  }
+  const manualHeight = dragHeight ?? storedHeight;
+  // A seeded brief open to be read: the draft is at least as tall as
+  // fitting it makes it, until it is sent, emptied or resized.
+  const [briefOpen, setBriefOpenState] = useState(false);
+  const briefOpenRef = useRef(false);
+  function setBriefOpen(open: boolean) {
+    briefOpenRef.current = open;
+    setBriefOpenState(open);
+  }
+  // The next height change glides (a send, a brief, a keyboard step, a
+  // reset); typing and dragging never do.
+  const glideNextRef = useRef(false);
+  // The draft's height now: the handle's value.
+  const [roomPx, setRoomPx] = useState(COMPOSER_MIN_PX);
+  // A seeded brief's start, where the caret goes once it is shown.
+  const briefStartRef = useRef<number | null>(null);
+  const [briefTick, setBriefTick] = useState(0);
+  // The draft expanded in its sheet, opened with this caret (null: closed).
+  const [expandedAt, setExpandedAt] = useState<DraftCaret | null>(null);
+  const returnCaretRef = useRef<DraftCaret | null>(null);
   // Prompt history — refs so handleKeyDown sees current values without
   // re-creating the handler each render.
   const historyRef = useRef<string[]>([]);
@@ -512,6 +570,96 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
     }
   }, [input]);
 
+  // The draft's height (#1714): measured at `auto`, then set, before paint.
+  // A discrete change glides from the height shown (`.octo-glide-height`);
+  // the reading position is kept.
+  useLayoutEffect(() => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    const glide = glideNextRef.current;
+    glideNextRef.current = false;
+    const before = ta.offsetHeight;
+    const top = ta.scrollTop;
+    ta.classList.remove("octo-glide-height");
+    // A chosen height doesn't follow the text (unless a brief is open), so
+    // the text is measured only when it counts.
+    let content = 0;
+    if (manualHeight === null || briefOpen) {
+      ta.style.height = "auto";
+      content = ta.scrollHeight;
+    }
+    const target = roomHeight({ content, manual: manualHeight, canvasH: canvas.h, brief: briefOpen });
+    if (glide && before > 0 && before !== target) {
+      ta.style.height = `${before}px`;
+      void ta.offsetHeight; // the glide starts from the height shown
+      ta.classList.add("octo-glide-height");
+    }
+    ta.style.height = `${target}px`;
+    ta.scrollTop = top;
+    syncHighlight(ta);
+    setRoomPx(target);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [input, manualHeight, canvas.h, briefOpen]);
+
+  // A seeded brief is read from its start: the caret there, the draft
+  // scrolled to its top (#1714).
+  useEffect(() => {
+    const start = briefStartRef.current;
+    if (start === null) return;
+    briefStartRef.current = null;
+    const ta = textareaRef.current;
+    if (!ta) return;
+    ta.focus({ preventScroll: true });
+    ta.setSelectionRange(start, start);
+    if (start === 0) ta.scrollTop = 0;
+    syncHighlight(ta);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [briefTick]);
+
+  /** A chosen height (null: fit the draft again). It ends a brief's
+   *  reading room: the person chose. */
+  function chooseHeight(px: number | null, glide: boolean) {
+    if (px === storedHeight && !briefOpenRef.current) return;
+    glideNextRef.current = glide;
+    setBriefOpen(false);
+    setStoredHeight(windowKey, px);
+  }
+
+  /** ⌘⌥E or the bar's Maximize2: the draft in its sheet, the caret where
+   *  it is. */
+  function expandDraft() {
+    const ta = textareaRef.current;
+    const len = inputRef.current.length;
+    closeMention();
+    closeSlash();
+    closeCmdHist();
+    setExpandedAt({ start: ta?.selectionStart ?? len, end: ta?.selectionEnd ?? len });
+  }
+  /** Back from the sheet, every edit kept: the caret where it was there. */
+  function returnFromDraft(caret: DraftCaret) {
+    returnCaretRef.current = caret;
+    setExpandedAt(null);
+  }
+  // Runs after the sheet's ModalShell gave the focus back to its opener.
+  useEffect(() => {
+    if (expandedAt !== null) return;
+    const caret = returnCaretRef.current;
+    if (!caret) return;
+    returnCaretRef.current = null;
+    const ta = textareaRef.current;
+    if (!ta || ta.disabled) return;
+    const len = ta.value.length;
+    ta.focus({ preventScroll: true });
+    ta.setSelectionRange(Math.min(caret.start, len), Math.min(caret.end, len));
+  }, [expandedAt]);
+  /** An edit in the sheet: the composer's draft, as if typed there. */
+  function editDraft(value: string) {
+    setInput(value);
+    historyIdxRef.current = -1;
+    if (historyActive) setHistoryActive(false);
+    if (!value.trim()) setBriefOpen(false);
+  }
+
   // Reset per-workspace prompt history when switching workspaces.
   useEffect(() => {
     // An unsent draft holding a hand-off's brief (#1686) goes back to its
@@ -538,7 +686,8 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
     setContextGuard(null);
     expandingRef.current = false;
     setExpanding(false);
-    if (textareaRef.current) textareaRef.current.style.height = "auto";
+    setBriefOpen(false);
+    setExpandedAt(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [workspaceId]);
 
@@ -550,6 +699,8 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
   const takeComposerSeed = useChatStore((s) => s.takeComposerSeed);
   useEffect(() => {
     if (composerSeed === null) return;
+    // Read before the take, which clears it.
+    const isBrief = useChatStore.getState().composerBriefByWs?.[workspaceId] === true;
     const seed = takeComposerSeed(workspaceId);
     if (seed === null) return;
     // A half-typed message is never replaced: the seed goes after it. A seed
@@ -558,10 +709,20 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
     const typed = inputRef.current;
     historyIdxRef.current = -1;
     setHistoryActive(false);
-    setInput(typed.trim() ? `${typed.replace(/\s+$/, "")}\n\n${seed}` : seed);
+    const next = typed.trim() ? `${typed.replace(/\s+$/, "")}\n\n${seed}` : seed;
+    setInput(next);
     // A brief an outside agent handed over (#1686) says where it came from.
     const handoff = useHandoffStore.getState().takeProvenance(workspaceId);
     if (handoff) setHeldHandoff(handoff);
+    // A brief (Test this ticket, a hand-off) opens readable (#1714): the
+    // draft grows to its cap, whatever height was chosen, and is read from
+    // the brief's start. Nothing is sent.
+    if (isBrief || handoff) {
+      if (next !== typed) glideNextRef.current = true;
+      setBriefOpen(true);
+      briefStartRef.current = next.length - seed.length;
+      setBriefTick((t) => t + 1);
+    }
     textareaRef.current?.focus();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [composerSeed, workspaceId, takeComposerSeed]);
@@ -717,12 +878,10 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
     historyIdxRef.current = -1; // any manual edit exits history navigation
     if (historyActive) setHistoryActive(false);
     if (!composingRef.current) runPopoverRefresh(val, e.target.selectionStart ?? val.length);
-    const ta = e.target;
-    ta.style.height = "auto";
-    const lineHeight = 20;
-    const maxHeight = lineHeight * 8 + 24;
-    ta.style.height = `${Math.min(ta.scrollHeight, maxHeight)}px`;
-    syncHighlight(ta);
+    // Emptied, a brief's reading room ends; the height follows in the
+    // layout effect.
+    if (!val.trim()) setBriefOpen(false);
+    syncHighlight(e.target);
   }
 
   const handleSend = useCallback(() => {
@@ -747,6 +906,9 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
       return;
     }
     const handoff = detachHandoff();
+    // The draft goes back to its chosen height, or to one line, gliding.
+    if (inputRef.current !== "") glideNextRef.current = true;
+    setBriefOpen(false);
     setInput("");
     // The next draft estimates its tokens afresh (a diff or session moves on).
     resetEstimates();
@@ -755,7 +917,6 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
     closeMention();
     closeSlash();
     closeCmdHist();
-    if (textareaRef.current) textareaRef.current.style.height = "auto";
     // Prepend to history, de-duplicating only consecutive duplicates. History
     // keeps the user's literal text (with @mentions / `$`), not the expansion.
     if (historyRef.current[0] !== trimmed) {
@@ -1039,11 +1200,35 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
           ? `cmdhist-opt-${cmdHistIndex}`
           : undefined;
 
+  // The line about a hand-off's brief: where it came from, or why Send ran
+  // nothing. Above the card, and in the expanded draft's sheet.
+  const handoffLine = (
+    <FadeSwap swapKey={handoffShellRefused ? "refused" : "provenance"} className="flex min-w-0 flex-1 items-center gap-2">
+      <Bot size={14} aria-hidden className={`shrink-0 ${handoffShellRefused ? "text-octo-warning" : "text-octo-mute"}`} />
+      <span className="min-w-0 flex-1">
+        {handoffShellRefused
+          ? "Nothing ran: this draft holds an agent's brief, so it never runs as a shell command. Take the brief out to run your command (the brief comes back after it), or start with \\ to give it all to the agent."
+          : handoffProvenance(heldHandoff?.via)}
+      </span>
+    </FadeSwap>
+  );
+
+  // The handle's reading: the draft's share of the canvas.
+  const roomPercent = sharePercent(roomPx, canvas.h);
+
   return (
     <div
+      ref={rootRef}
       className="mx-auto w-full max-w-[752px] px-4 pb-4 pt-2"
-      // The permission mode's chord (#1231) answers only inside the Composer.
+      // The permission mode's chord (#1231) and the expand chord (#1714)
+      // answer only inside the Composer, never under a dialog.
       onKeyDown={(e) => {
+        if (isExpandChord(e) && !isModalOpen()) {
+          e.preventDefault();
+          e.stopPropagation();
+          expandDraft();
+          return;
+        }
         if (!isModeChord(e) || isModalOpen()) return;
         e.preventDefault();
         e.stopPropagation();
@@ -1082,14 +1267,7 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
           className="flex items-center gap-2 px-1 pb-2 text-[12.5px] text-octo-sage"
         >
           {/* The provenance and the refusal crossfade, icon tint with them. */}
-          <FadeSwap swapKey={handoffShellRefused ? "refused" : "provenance"} className="flex min-w-0 flex-1 items-center gap-2">
-            <Bot size={14} aria-hidden className={`shrink-0 ${handoffShellRefused ? "text-octo-warning" : "text-octo-mute"}`} />
-            <span className="min-w-0 flex-1">
-              {handoffShellRefused
-                ? "Nothing ran: this draft holds an agent's brief, so it never runs as a shell command. Take the brief out to run your command (the brief comes back after it), or start with \\ to give it all to the agent."
-                : handoffProvenance(heldHandoff?.via)}
-            </span>
-          </FadeSwap>
+          {handoffLine}
           {/* Hides the line only: the brief stays held, and stored, until
               its draft is sent or emptied. */}
           <IconAction icon={X} label="Dismiss this note" onClick={() => setHandoffNoteHidden(true)} className="-my-1.5" />
@@ -1193,9 +1371,73 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
           disabled={streaming}
           placeholder={"Ask anything.  @ file · / skill · $ command"}
           rows={1}
-          className="relative block min-h-[52px] w-full resize-none bg-transparent px-4 pb-1.5 pt-3.5 font-sans text-[14px] leading-[1.5] text-octo-ivory outline-none placeholder:text-octo-mute"
-          style={{ maxHeight: "calc(8 * 1.25rem + 1.5rem)" }}
+          // Its height is set by the room's layout effect (#1714).
+          className="relative block min-h-[var(--composer-min-h)] w-full resize-none bg-transparent px-4 pb-1.5 pt-3.5 font-sans text-[14px] leading-[1.5] text-octo-ivory outline-none placeholder:text-octo-mute"
         />
+        </div>
+
+        {/* The draft's top edge (#1714): drag it, or ↑ / ↓ with it focused
+            (⇧ for a finer step), to choose the draft's height, from one
+            line to 70% of the canvas, kept for this window; a double-click
+            or ↵ fits the draft to its text again. Over the card's hairline,
+            clear of its corners; after the draft in the tab order. */}
+        <div
+          role="separator"
+          tabIndex={0}
+          aria-orientation="horizontal"
+          aria-label="Resize the draft"
+          aria-valuenow={roomPercent}
+          aria-valuemin={sharePercent(COMPOSER_MIN_PX, canvas.h)}
+          aria-valuemax={sharePercent(manualMax(canvas.h), canvas.h)}
+          aria-valuetext={manualHeight === null ? `Fits the draft, ${roomPercent}% of the canvas` : `${roomPercent}% of the canvas`}
+          title="Drag to resize · Double-click to fit the draft"
+          data-tour="talk-composer-resize"
+          onPointerDown={(e) => {
+            if (e.button !== 0) return;
+            e.preventDefault();
+            e.currentTarget.setPointerCapture?.(e.pointerId);
+            dragFromRef.current = { y: e.clientY, h: roomPx };
+          }}
+          onPointerMove={(e) => {
+            const from = dragFromRef.current;
+            if (!from) return;
+            // A press that never moves chooses nothing (a double-click's
+            // presses among them). The first move ends a brief's reading
+            // room, in the same render as the height it shows, so nothing
+            // jumps.
+            if (briefOpenRef.current) setBriefOpen(false);
+            // The draft is pinned at its foot: up makes it taller.
+            setDragHeight(clampManual(from.h + (from.y - e.clientY), canvas.h));
+          }}
+          onPointerUp={() => {
+            const px = dragHeightRef.current;
+            dragFromRef.current = null;
+            if (px !== null) setStoredHeight(windowKey, px);
+            setDragHeight(null);
+          }}
+          onPointerCancel={() => {
+            dragFromRef.current = null;
+            setDragHeight(null);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+              e.preventDefault();
+              const step = resizeStep(canvas.h, e.shiftKey);
+              const next = clampManual(roomPx + (e.key === "ArrowUp" ? step : -step), canvas.h);
+              // A held arrow moves without gliding.
+              chooseHeight(next, !e.repeat);
+            } else if (e.key === "Enter") {
+              e.preventDefault();
+              chooseHeight(null, true);
+            }
+          }}
+          onDoubleClick={() => chooseHeight(null, true)}
+          className="group absolute inset-x-4 -top-[4px] z-10 h-2 cursor-row-resize touch-none focus-visible:outline-none"
+        >
+          <span
+            aria-hidden
+            className="absolute inset-x-0 top-[3px] h-[2px] rounded-control transition-colors duration-[var(--dur-quick)] ease-[var(--ease-octo)] group-hover:bg-[var(--brass-faint)] group-focus-visible:bg-[var(--brass-dim)]"
+          />
         </div>
 
         {/* The action bar (spec §3.1): a soft hairline, then the facts and
@@ -1214,6 +1456,14 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
           <EffortSelector />
           {threadId && <PermissionModeControl threadId={threadId} streaming={streaming} />}
           <IconAction icon={Paperclip} label="Attach an image" onClick={pickAttachments} tour={tourId("talk-attach")} />
+          {/* The draft in a sheet, to read and edit it whole (#1714). */}
+          <IconAction
+            icon={Maximize2}
+            label="Expand the draft ⌘⌥E"
+            aria-keyshortcuts="Meta+Alt+E"
+            onClick={expandDraft}
+            tour={tourId("talk-composer-expand")}
+          />
           <div ref={helpRef} className="relative">
             <IconAction
               icon={CircleHelp}
@@ -1303,6 +1553,27 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
           onOverride={() => resolveContextGuard(true)}
         />
       )}
+      {/* The draft expanded (#1714): the same text, the same Send. */}
+      {expandedAt && (
+        <DraftSheet
+          value={input}
+          onChange={editDraft}
+          caret={expandedAt}
+          onDone={returnFromDraft}
+          onSend={() => {
+            const before = inputRef.current;
+            handleSend();
+            // Sent: back to the composer, empty. Held (a `$` draft holding
+            // a brief), the sheet stays and its line says why.
+            if (before !== "" && inputRef.current === "") returnFromDraft({ start: 0, end: 0 });
+          }}
+          canSend={canSend}
+          readOnly={streaming}
+          note={heldHandoff && !handoffNoteHidden ? handoffLine : null}
+          onPaste={handlePaste}
+          size={sheetSize(canvas, { w: window.innerWidth, h: window.innerHeight })}
+        />
+      )}
     </div>
   );
 }
@@ -1326,6 +1597,7 @@ function ComposerHelp({ anchorRef, onClose }: { anchorRef: React.RefObject<HTMLD
     { key: "Enter", desc: "Send · ⇧↵ newline · ↑ ↓ history" },
     { key: "Esc", desc: "Stop the running turn" },
     { key: "⌘⌥P", desc: "Next permission mode: Plan only, Ask first, Edit freely" },
+    { key: "⌘⌥E", desc: "Expand the draft to read and edit it whole; again to come back" },
   ];
   useEffect(() => {
     const giveBack = () => anchorRef.current?.querySelector<HTMLElement>("button")?.focus();

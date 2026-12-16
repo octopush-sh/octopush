@@ -454,7 +454,9 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
           .getIssue(linkIssueKeyOnCreate, projectId)
           .then((issue) => testBrief(issue))
           .catch(() => testBrief({ key: linkIssueKeyOnCreate, summary: task.trim() }, true));
-        useChatStore.getState().seedComposer(newWs.id, brief);
+        // A brief to read before sending: the composer opens it at its
+        // start (#1714).
+        useChatStore.getState().seedComposer(newWs.id, brief, { brief: true });
       }
     }
     setCreating(false);
