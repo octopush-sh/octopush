@@ -1582,6 +1582,7 @@ impl Db {
              CREATE INDEX IF NOT EXISTS idx_epiku_handoffs_opened
                  ON epiku_handoffs(workspace_id, handoff_at) WHERE workspace_id IS NOT NULL;",
         )?;
+        self.canonicalize_epiku_handoff_keys()?;
 
         self.backfill_default_threads()?;
 
@@ -3864,6 +3865,36 @@ impl Db {
         Ok(n == 1)
     }
 
+    /// Fold the base URL of every hand-off key kept before keys were folded
+    /// (#1710) into key form (`epiku_handoffs::key_base_url`: scheme and host
+    /// lower-cased), so a hand-off kept under another host casing is still
+    /// known and never lands again. Where the folded key is already kept
+    /// (the same hand-off landed twice under two casings), the copy under
+    /// the old casing goes when it only waits or was kept out; one that was
+    /// opened or dismissed stays as it is, out of sight. Idempotent.
+    fn canonicalize_epiku_handoff_keys(&self) -> AppResult<()> {
+        let urls: Vec<String> = {
+            let mut stmt = self.conn.prepare("SELECT DISTINCT base_url FROM epiku_handoffs")?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for old in urls {
+            let new = crate::epiku_handoffs::key_base_url(&old);
+            if new == old {
+                continue;
+            }
+            self.conn.execute(
+                "UPDATE OR IGNORE epiku_handoffs SET base_url = ?2 WHERE base_url = ?1",
+                params![old, new],
+            )?;
+            self.conn.execute(
+                "DELETE FROM epiku_handoffs WHERE base_url = ?1 AND state IN ('waiting', 'refused')",
+                params![old],
+            )?;
+        }
+        Ok(())
+    }
+
     /// How many hand-offs from one Epiku project wait on this Mac.
     pub fn count_waiting_epiku_handoffs(&self, base_url: &str, epiku_project: &str) -> AppResult<usize> {
         let n: i64 = self.conn.query_row(
@@ -3874,7 +3905,9 @@ impl Db {
         Ok(usize::try_from(n).unwrap_or(0))
     }
 
-    /// The hand-offs from Epiku that wait to be opened, oldest arrival first.
+    /// The hand-offs from Epiku that wait to be opened, oldest arrival first;
+    /// those that arrived in the same read in Epiku's `created_at` order
+    /// (one without it after those with it), then by id.
     /// The brief comes out cut to its first 400 bytes' worth (the card shows
     /// its first line); [`Db::get_epiku_handoff`] reads it whole.
     pub fn list_waiting_epiku_handoffs(&self) -> AppResult<Vec<crate::epiku_handoffs::StoredHandoff>> {
@@ -3882,7 +3915,7 @@ impl Db {
             "SELECT base_url, epiku_project, handoff_id, state, title, substr(brief, 1, 400), intent, story,
                     client, agent, received_at
              FROM epiku_handoffs WHERE state = 'waiting'
-             ORDER BY received_at ASC, handoff_id ASC",
+             ORDER BY received_at ASC, created_at IS NULL, created_at ASC, handoff_id ASC",
         )?;
         let rows = stmt.query_map([], Self::stored_epiku_handoff)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -3923,16 +3956,27 @@ impl Db {
         })
     }
 
-    /// Dismiss a waiting hand-off: its text leaves this Mac (title, brief,
-    /// story and labels are cleared) and only its key stays, so it never
-    /// lands again. True when one waited.
+    /// Dismiss a waiting hand-off: its text is removed from this Mac (title,
+    /// brief, story and labels are cleared) and only its key stays, so it
+    /// never lands again. The write runs under `secure_delete`, so SQLite
+    /// overwrites the cleared bytes instead of leaving them in free pages,
+    /// then the WAL is checkpointed and truncated (best effort: a reader
+    /// that holds it keeps the frames until the next checkpoint). True when
+    /// one waited.
     pub fn dismiss_epiku_handoff(&self, key: &crate::epiku_handoffs::HandoffKey) -> AppResult<bool> {
+        let was: i64 = self.conn.query_row("PRAGMA secure_delete", [], |r| r.get(0))?;
+        self.conn.pragma_update(None, "secure_delete", 1)?;
         let n = self.conn.execute(
             "UPDATE epiku_handoffs
                 SET state = 'dismissed', title = NULL, brief = NULL, story = NULL, client = NULL, agent = NULL
               WHERE base_url = ?1 AND epiku_project = ?2 AND handoff_id = ?3 AND state = 'waiting'",
             params![key.base_url, key.epiku_project, key.handoff_id],
-        )?;
+        );
+        self.conn.pragma_update(None, "secure_delete", was)?;
+        let n = n?;
+        if n == 1 {
+            let _ = self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        }
         Ok(n == 1)
     }
 

@@ -2292,7 +2292,7 @@ export const ipc = {
   openEpikuHandoff: (key: EpikuHandoffKey, projectId: string) =>
     invoke<OpenedHandoff>("open_epiku_handoff", { key, projectId }),
 
-  /** Dismiss a hand-off from Epiku: its text leaves this Mac, its key stays
+  /** Dismiss a hand-off from Epiku: its text is removed from this Mac, its key stays
    *  so it never lands again. Epiku is not told. */
   dismissEpikuHandoff: (key: EpikuHandoffKey) => invoke<boolean>("dismiss_epiku_handoff", { key }),
 

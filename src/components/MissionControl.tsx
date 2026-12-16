@@ -600,8 +600,16 @@ function EpikuHandoffCard({
   onOpen?: (handoff: EpikuHandoff, projectId: string) => Promise<void>;
 }) {
   const inState = useTimeInState(handoff.receivedAt);
-  const only = handoff.projects.length === 1 ? handoff.projects[0].projectId : "";
-  const [projectId, setProjectId] = useState(only);
+  // The choice is read against the projects that receive it now: with one,
+  // it is that one; with two or more, the one chosen while it is still
+  // among them, else none (the list can change while the card is open).
+  const [chosen, setChosen] = useState("");
+  const projectId =
+    handoff.projects.length === 1
+      ? handoff.projects[0].projectId
+      : handoff.projects.some((p) => p.projectId === chosen)
+        ? chosen
+        : "";
   const [busy, setBusy] = useState<"open" | "dismiss" | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const [arming, setArming] = useState(false);
@@ -703,7 +711,7 @@ function EpikuHandoffCard({
             size="sm"
             ariaLabel={`Project to open ${handoff.title} in`}
             value={projectId}
-            onChange={setProjectId}
+            onChange={setChosen}
             options={handoff.projects.map((p) => ({ value: p.projectId, label: p.projectName, title: p.projectPath }))}
           />
         </span>
@@ -732,7 +740,7 @@ function EpikuHandoffCard({
         <Button
           variant="quiet"
           size="sm"
-          title={arming ? "Click again: it leaves this Mac and won't come back" : "Remove it from this Mac"}
+          title={arming ? "Click again: it's removed from this Mac and won't come back" : "Remove it from this Mac"}
           onClick={() => void dismiss()}
         >
           {arming ? "Dismiss for good" : "Dismiss"}

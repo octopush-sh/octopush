@@ -64,7 +64,7 @@ interface HandoffState {
   finish: (held: HeldHandoff) => Promise<void>;
   /** "Not now": keep an Epiku hand-off waiting, after the others. */
   setAside: (key: EpikuHandoffKey) => void;
-  /** "Dismiss": the hand-off leaves this Mac (only its key stays, so it
+  /** "Dismiss": the hand-off is removed from this Mac (only its key stays, so it
    *  never lands again). Nothing is written to Epiku. Throws when the
    *  backend refused. */
   dismissEpiku: (key: EpikuHandoffKey) => Promise<void>;
