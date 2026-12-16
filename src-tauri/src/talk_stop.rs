@@ -21,7 +21,8 @@
 //!    stopping) is given up to [`Grace::winding`] from Stop first, so the
 //!    rows it finishes land as after any stop; the watch says so once
 //!    ([`Backstop::on_wait`]). The first denial lets a card raised in the
-//!    race just after Stop (a sub-agent's) end its wait at once.
+//!    race just after Stop (a sub-agent's) end its wait at once; a turn
+//!    that isn't winding then has [`AFTER_DENIAL`] to end on its own.
 //! 2. [`Grace::abort`] after that, a turn still running is blocked outside
 //!    any await, where no abort lands. It is **ended from outside**: the
 //!    thread is released and `done` sent, so the composer unlocks and the
@@ -43,6 +44,11 @@ use std::time::{Duration, Instant};
 /// A phase that took longer than this is logged as a warning.
 pub const SLOW_PHASE: Duration = Duration::from_secs(30);
 
+/// After the watch denies the cards, how long a turn that isn't winding
+/// down has to end on its own before the abort: a denied card may be what
+/// it waited on, and it then ends as any stop does, not aborted.
+pub const AFTER_DENIAL: Duration = Duration::from_millis(500);
+
 /// How long Stop waits for a turn to end on its own before each step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Grace {
@@ -57,8 +63,8 @@ pub struct Grace {
 }
 
 impl Default for Grace {
-    /// 3 s, then 1 s: inside the 5 s after which the composer unlocks
-    /// itself (`chatStore`'s `STOP_FALLBACK_MS`). A turn winding down gets
+    /// 3 s, then [`AFTER_DENIAL`] and 1 s: inside the 5 s after which the
+    /// composer unlocks itself (`chatStore`'s `STOP_FALLBACK_MS`). A turn winding down gets
     /// up to 20 s, which the watch announces so the composer waits too.
     fn default() -> Self {
         Grace { stop: Duration::from_secs(3), abort: Duration::from_secs(1), winding: Duration::from_secs(20) }
@@ -300,7 +306,9 @@ impl Backstop {
 
     /// While the turn winds down on its own, wait for it, until `until` at
     /// the latest, then `tail` more once it is no longer winding (the rows
-    /// it finished are saved; its own ending is next). Whether it ended.
+    /// it finished are saved; its own ending is next). A turn that isn't
+    /// winding gets [`AFTER_DENIAL`]: the card just denied may be what it
+    /// waited on. Whether it ended.
     fn wait_while_winding(&self, until: Instant, tail: Duration) -> bool {
         let mut waited = false;
         loop {
@@ -323,7 +331,7 @@ impl Backstop {
                 }
                 Some(_) => return self.ended(),
                 None if waited => return self.wait_for_end(tail),
-                None => return self.ended(),
+                None => return self.wait_for_end(AFTER_DENIAL),
             }
         }
     }
@@ -532,6 +540,24 @@ mod tests {
         assert!(b.finish());
         std::thread::sleep(grace.abort + Duration::from_millis(200));
         assert_eq!(*steps.lock(), ["deny t1"], "no abort");
+    }
+
+    /// A turn that isn't winding down but waits on a card ends on its own
+    /// once the watch denies it: it is given [`AFTER_DENIAL`], not aborted
+    /// the moment after the denial.
+    #[test]
+    fn a_turn_freed_by_the_denial_ends_on_its_own() {
+        let (b, _reg, seen) = counted("t1");
+        let (steps, deny, interrupt) = step_log();
+        let grace = Grace { stop: Duration::from_millis(100), abort: Duration::from_millis(100), winding: Duration::from_secs(10) };
+        b.watch(grace, deny, interrupt);
+        wait_until("the denial", || !steps.lock().is_empty());
+        // The card's wait ends; the turn writes its rows and ends.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(b.finish());
+        std::thread::sleep(AFTER_DENIAL + grace.abort);
+        assert_eq!(*steps.lock(), ["deny t1"], "not aborted");
+        assert_eq!(*seen.lock(), ["release", "done"]);
     }
 
     /// Once it is no longer winding, the turn has a moment to end on its
