@@ -248,7 +248,7 @@ impl PtyManager {
         let generation = self.next_generation(&id);
         self.client.remove(&id)?;
         let pid = self.client.spawn(&id, &here, &opts.env, opts.shell.as_deref(), opts.rows, opts.cols)?;
-        self.ledger.restarted(&id, &opts.env, pid);
+        self.ledger.restarted(&id, &opts.env, pid, opts.shell.as_deref());
         let rx = self.client.attach(&id, 0)?;
         start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, false, Arc::clone(&self.generations), generation);
         self.active.insert(id.clone(), ());
@@ -274,7 +274,7 @@ impl PtyManager {
             opts.rows,
             opts.cols,
         )?;
-        self.ledger.spawned(&id, &opts.env, pid);
+        self.ledger.spawned(&id, &opts.env, pid, opts.shell.as_deref());
 
         // Attach: get an event receiver for live output.
         let rx = client.attach(&id, 0)?;
@@ -326,7 +326,7 @@ impl PtyManager {
                 opts.rows,
                 opts.cols,
             )?;
-            self.ledger.spawned(&id, &opts.env, pid);
+            self.ledger.spawned(&id, &opts.env, pid, opts.shell.as_deref());
             let rx = client.attach(&id, 0)?;
             let generation = self.next_generation(&id);
             start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, false, Arc::clone(&self.generations), generation);
@@ -533,7 +533,7 @@ mod tests {
 
     /// The manager keeps the ledger the barrier sweep asks (#1713, #1720):
     /// `spawn` and `spawn_or_attach` record the shell they start behind a
-    /// barrier, `restart_or_attach` and `restart_judged` mark the restart, a
+    /// barrier and whether it is the setup runner, `restart_or_attach` and `restart_judged` mark the restart, a
     /// later respawn keeps the mark, and `remove` forgets the terminal.
     #[test]
     #[serial_test::serial]
@@ -553,6 +553,8 @@ mod tests {
         let a = running("term-a");
         assert!(a.is_some(), "term-a runs");
         assert!(!pty.ledger.must_restart("term-a", a, bin, unknown), "spawn records the shell");
+        let setup = |_: u32, _: &str| ShellRead::Setup;
+        assert!(pty.ledger.must_restart("term-a", a, bin, setup), "spawned with /bin/sh, not the setup runner: never spared as one");
         assert!(PtyManager::new(Arc::clone(&client)).ledger.must_restart("term-a", a, bin, unknown), "a shell no manager recorded");
 
         // So does `spawn_or_attach`, for a fresh shell.
