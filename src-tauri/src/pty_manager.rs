@@ -98,6 +98,22 @@ struct PtyReattachedEvent {
 }
 
 // ---------------------------------------------------------------------------
+// EventSink — where a terminal's events go
+// ---------------------------------------------------------------------------
+
+/// Where [`PtyManager`] sends a terminal's events: the app's frontend
+/// (an [`AppHandle`]), or a test's own sink.
+pub trait EventSink: Clone + Send + 'static {
+    fn send<P: Serialize + Clone>(&self, event: &str, payload: P);
+}
+
+impl<R: tauri::Runtime> EventSink for AppHandle<R> {
+    fn send<P: Serialize + Clone>(&self, event: &str, payload: P) {
+        let _ = self.emit(event, payload);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // SpawnMode — result of spawn_or_attach
 // ---------------------------------------------------------------------------
 
@@ -172,8 +188,8 @@ impl PtyManager {
 
     /// Whether terminal `id`, whose process the daemon names `pid`, must be
     /// restarted behind the ship-nothing barrier whose shims are in `bin`
-    /// (#1275): never the shell this manager spawned behind it, and at most
-    /// once per posture change ([`crate::ship_barrier::Ledger::must_restart`]).
+    /// (#1275): never the shell this manager spawned behind it unless the OS
+    /// says it started outside, and at most once per posture change ([`crate::ship_barrier::Ledger::must_restart`]).
     pub fn must_restart(&self, id: &str, pid: Option<u32>, bin: &str) -> bool {
         self.ledger.must_restart(id, pid, bin, crate::ship_barrier::read_shell)
     }
@@ -197,7 +213,7 @@ impl PtyManager {
     /// forwarded. The new shell is noted as this manager's, behind the
     /// barrier, so neither this path nor the sweep restarts it again for
     /// the same posture (#1713).
-    pub fn restart_or_attach(&mut self, app: AppHandle, opts: SpawnOptions) -> AppResult<SpawnMode> {
+    pub fn restart_or_attach(&mut self, app: impl EventSink, opts: SpawnOptions) -> AppResult<SpawnMode> {
         let here = crate::ship_barrier::unheld_cwd(&self.client, &self.ledger, &opts.id, &opts.env, &opts.cwd, crate::ship_barrier::read_shell)
             .map_err(crate::error::AppError::Other)?;
         let Some(here) = here else { return self.spawn_or_attach(app, opts) };
@@ -209,7 +225,7 @@ impl PtyManager {
         let rx = self.client.attach(&id, 0)?;
         start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, false, Arc::clone(&self.generations), generation);
         self.active.insert(id.clone(), ());
-        let _ = app.emit("pty://restarted", PtyRestartedEvent { session_id: id, cwd: here });
+        app.send("pty://restarted", PtyRestartedEvent { session_id: id, cwd: here });
         Ok(SpawnMode::Spawned { pid })
     }
 
@@ -218,7 +234,7 @@ impl PtyManager {
     ///
     /// This is the legacy entry-point; prefer [`Self::spawn_or_attach`] for
     /// new call sites so that surviving daemon sessions are reused.
-    pub fn spawn(&mut self, app: AppHandle, opts: SpawnOptions) -> AppResult<()> {
+    pub fn spawn(&mut self, app: impl EventSink, opts: SpawnOptions) -> AppResult<()> {
         let client = Arc::clone(&self.client);
         let id = opts.id.clone();
 
@@ -254,7 +270,7 @@ impl PtyManager {
     /// Returns [`SpawnMode`] indicating what happened.
     pub fn spawn_or_attach(
         &mut self,
-        app: AppHandle,
+        app: impl EventSink,
         opts: SpawnOptions,
     ) -> AppResult<SpawnMode> {
         let id = opts.id.clone();
@@ -343,7 +359,7 @@ impl PtyManager {
 /// If `is_reattach` is true, a `pty://reattached` event is fired once before
 /// the normal event loop begins so the frontend can mark the terminal restored.
 fn start_reader_thread(
-    app: AppHandle,
+    app: impl EventSink,
     id: String,
     rx: std::sync::mpsc::Receiver<TermEvent>,
     on_output: Option<OutputHook>,
@@ -360,7 +376,7 @@ fn start_reader_thread(
             // Signal the frontend that this is a reattach before the data
             // stream starts arriving.
             if is_reattach {
-                let _ = app.emit(
+                app.send(
                     "pty://reattached",
                     PtyReattachedEvent {
                         session_id: id.clone(),
@@ -381,7 +397,7 @@ fn start_reader_thread(
             loop {
                 match rx.recv() {
                     Ok(TermEvent::Data { seq, bytes }) => {
-                        let _ = app.emit(
+                        app.send(
                             "pty://data",
                             PtyDataEvent {
                                 session_id: id.clone(),
@@ -395,7 +411,7 @@ fn start_reader_thread(
                     }
                     Ok(TermEvent::Exit { .. }) if replaced(&id) => break,
                     Ok(TermEvent::Exit { code }) => {
-                        let _ = app.emit(
+                        app.send(
                             "pty://exit",
                             PtyExitEvent {
                                 session_id: id.clone(),
@@ -411,7 +427,7 @@ fn start_reader_thread(
                             error = %message,
                             "pty daemon event error"
                         );
-                        let _ = app.emit(
+                        app.send(
                             "pty://exit",
                             PtyExitEvent {
                                 session_id: id.clone(),
@@ -424,7 +440,7 @@ fn start_reader_thread(
                     // gets its attention from them alone (while the setting is on).
                     Ok(TermEvent::Attention) if crate::claude_hooks::has_hook_signals(&id) => {}
                     Ok(TermEvent::Attention) => {
-                        let _ = app.emit(
+                        app.send(
                             "pty://attention",
                             PtyAttentionEvent {
                                 session_id: id.clone(),
@@ -433,7 +449,7 @@ fn start_reader_thread(
                         );
                     }
                     Ok(TermEvent::Foreground { busy, command, job }) => {
-                        let _ = app.emit(
+                        app.send(
                             "pty://foreground",
                             PtyForegroundEvent {
                                 session_id: id.clone(),
@@ -460,4 +476,85 @@ fn start_reader_thread(
             }
         })
         .ok(); // spawn failure is logged implicitly; we don't propagate
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::ship_barrier::ShellRead;
+
+    /// A sink that drops every event: these tests read the ledger.
+    #[derive(Clone)]
+    struct Quiet;
+
+    impl EventSink for Quiet {
+        fn send<P: Serialize + Clone>(&self, _event: &str, _payload: P) {}
+    }
+
+    fn opts(id: &str, cwd: &str, env: &HashMap<String, String>) -> SpawnOptions {
+        SpawnOptions {
+            id: id.to_string(),
+            session_name: id.to_string(),
+            cwd: cwd.to_string(),
+            env: env.clone(),
+            rows: 24,
+            cols: 80,
+            shell: Some("/bin/sh".to_string()),
+            on_output: None,
+        }
+    }
+
+    /// The manager keeps the ledger the barrier sweep asks (#1713, #1720):
+    /// `spawn` and `spawn_or_attach` record the shell they start behind a
+    /// barrier, `restart_or_attach` marks the restart, and `remove` forgets
+    /// the terminal.
+    #[test]
+    #[serial_test::serial]
+    fn the_manager_keeps_the_barrier_ledger() {
+        let d = crate::talk_procs::e2e::boot();
+        let client = DaemonClient::connect_to(d.sock.to_str().unwrap()).unwrap();
+        let mut pty = PtyManager::new(Arc::clone(&client));
+        let cwd = d.tmp.path().to_string_lossy().into_owned();
+        let bin = "/data/ship-nothing/ws-1";
+        let env: HashMap<String, String> = [(crate::ship_barrier::BIN_ENV.to_string(), bin.to_string())].into();
+        let unknown = |_: u32, _: &str| ShellRead::Unknown;
+        let outside = |_: u32, _: &str| ShellRead::Outside;
+        let running = |id: &str| client.list_terminals().unwrap().into_iter().find(|t| t.id == id && t.running).and_then(|t| t.pid);
+
+        // `spawn` records its shell: trusted when the OS can't say.
+        pty.spawn(Quiet, opts("term-a", &cwd, &env)).unwrap();
+        let a = running("term-a");
+        assert!(a.is_some(), "term-a runs");
+        assert!(!pty.ledger.must_restart("term-a", a, bin, unknown), "spawn records the shell");
+        assert!(PtyManager::new(Arc::clone(&client)).ledger.must_restart("term-a", a, bin, unknown), "a shell no manager recorded");
+
+        // So does `spawn_or_attach`, for a fresh shell.
+        let SpawnMode::Spawned { pid: b } = pty.spawn_or_attach(Quiet, opts("term-b", &cwd, &env)).unwrap() else {
+            panic!("term-b spawned fresh")
+        };
+        assert!(!pty.ledger.must_restart("term-b", Some(b), bin, unknown), "spawn_or_attach records the shell");
+
+        // `restart_or_attach` restarts a terminal from before the posture
+        // changed and marks it: an outside read doesn't restart it again,
+        // where one of a shell only spawned would.
+        let old = client.spawn("term-c", &cwd, &HashMap::new(), Some("/bin/sh"), 24, 80).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while running("term-c").is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(running("term-c").is_some(), "term-c runs");
+        let SpawnMode::Spawned { pid: c } = pty.restart_or_attach(Quiet, opts("term-c", &cwd, &env)).unwrap() else {
+            panic!("term-c restarted")
+        };
+        assert_ne!(c, old, "a fresh shell");
+        assert!(!pty.ledger.must_restart("term-c", Some(c), bin, outside), "restart_or_attach marks the restart");
+        assert!(pty.ledger.must_restart("term-a", a, bin, outside), "a shell only spawned, read outside");
+
+        // `remove` forgets the terminal.
+        pty.remove("term-a").unwrap();
+        assert!(pty.ledger.must_restart("term-a", a, bin, unknown), "spawn's record is forgotten");
+        pty.remove("term-c").unwrap();
+        assert!(pty.ledger.must_restart("term-c", Some(c), bin, outside), "the restart mark is forgotten");
+        let _ = pty.remove("term-b");
+    }
 }
