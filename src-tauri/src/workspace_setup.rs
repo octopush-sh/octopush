@@ -280,11 +280,20 @@ pub fn runner_dir() -> PathBuf {
         .join("octopush")
 }
 
+/// The runner's file name in [`runner_dir`].
+pub const RUNNER_FILE: &str = "setup-runner.sh";
+
+/// Where the app's setup terminals run the runner from: [`RUNNER_FILE`] in
+/// [`runner_dir`], the path [`ensure_runner`] returns for it.
+pub fn runner_path() -> PathBuf {
+    runner_dir().join(RUNNER_FILE)
+}
+
 /// Write the runner into `dir` (when missing or out of date) as an executable
 /// file, and return its path.
 pub fn ensure_runner(dir: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
-    let path = dir.join("setup-runner.sh");
+    let path = dir.join(RUNNER_FILE);
     if std::fs::read_to_string(&path).ok().as_deref() != Some(RUNNER) {
         std::fs::write(&path, RUNNER)?;
     }
