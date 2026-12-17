@@ -219,14 +219,6 @@ pub fn test_command_env(db: &parking_lot::Mutex<crate::db::Db>, root: &str) -> R
     Ok(env)
 }
 
-/// The environment `pid` started with, from the kernel (`KERN_PROCARGS2`
-/// on macOS, `/proc/<pid>/environ` on Linux): read without touching the
-/// process. `None` when the OS can't say.
-#[cfg(target_os = "macos")]
-pub(crate) fn initial_env(pid: u32) -> Option<Vec<String>> {
-    procargs_env(&procargs(pid)?)
-}
-
 /// The `KERN_PROCARGS2` buffer of `pid`. `None` when the OS can't say.
 #[cfg(target_os = "macos")]
 fn procargs(pid: u32) -> Option<Vec<u8>> {
@@ -251,59 +243,106 @@ fn procargs(pid: u32) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn initial_env(pid: u32) -> Option<Vec<String>> {
-    let bytes = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
-    Some(bytes.split(|b| *b == 0).filter(|e| !e.is_empty()).map(|e| String::from_utf8_lossy(e).into_owned()).collect())
+/// What a process runs, read from the kernel at once ([`image_of`]) without
+/// touching the process: its executable, its arguments (`argv[0]` first; a
+/// script run through its `#!` line shows its interpreter, then the
+/// script's path) and the environment it started with, each `None` when
+/// the OS can't say.
+#[derive(Debug, Default)]
+struct Image {
+    exe: Option<PathBuf>,
+    args: Option<Vec<String>>,
+    env: Option<Vec<String>>,
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(crate) fn initial_env(_pid: u32) -> Option<Vec<String>> {
-    None
+impl Image {
+    /// Whether this is the setup runner at `runner` as the PTY daemon
+    /// starts it: its arguments are exactly the runner's ([`runs_runner`]),
+    /// and its executable is one `/bin/sh` runs as (`shells`,
+    /// [`runner_shells`]), since `argv[0]` is the caller's choice. Pure.
+    fn is_runner(&self, runner: &Path, shells: &[PathBuf]) -> bool {
+        self.exe.as_ref().is_some_and(|exe| shells.contains(exe)) && self.args.as_deref().is_some_and(|args| runs_runner(args, runner))
+    }
 }
 
-/// The arguments `pid` runs with, its `argv[0]` first (`KERN_PROCARGS2` on
-/// macOS, `/proc/<pid>/cmdline` on Linux). A script run through its `#!`
-/// line shows its interpreter, then the script's path. `None` when the OS
-/// can't say.
+/// [`Image`] of `pid`: on macOS its executable (`proc_pidpath`) and one
+/// `KERN_PROCARGS2` buffer for its arguments and environment, so an exec
+/// between reads can't pair one program's environment with another's
+/// arguments; the executable is read again after the buffer and dropped
+/// when it changed.
 #[cfg(target_os = "macos")]
-fn args_of(pid: u32) -> Option<Vec<String>> {
-    procargs_args(&procargs(pid)?).map(|all| all.into_iter().skip(1).collect())
+fn image_of(pid: u32) -> Image {
+    let exe = exe_of(pid);
+    let Some(buf) = procargs(pid) else { return Image::default() };
+    let exe = exe.filter(|e| exe_of(pid).as_ref() == Some(e));
+    Image { exe, args: procargs_args(&buf).map(|all| all.into_iter().skip(1).collect()), env: procargs_env(&buf) }
 }
 
+/// The longest path `proc_pidpath` writes (`PROC_PIDPATHINFO_MAXSIZE`).
+#[cfg(target_os = "macos")]
+const PIDPATH_MAX: u32 = 4096;
+
+/// The executable `pid` runs, from the kernel (`proc_pidpath`).
+#[cfg(target_os = "macos")]
+fn exe_of(pid: u32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let pid = libc::c_int::try_from(pid).ok()?;
+    let mut buf = vec![0u8; PIDPATH_MAX as usize];
+    // SAFETY: the kernel writes at most `PIDPATH_MAX` bytes, the buffer's
+    // length, and returns how many (0 on failure).
+    let wrote = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), PIDPATH_MAX) };
+    let wrote = usize::try_from(wrote).ok().filter(|n| *n > 0)?;
+    buf.truncate(wrote);
+    Some(PathBuf::from(std::ffi::OsString::from_vec(buf)))
+}
+
+/// [`Image`] of `pid` on Linux: `/proc/<pid>/exe`, `cmdline` and `environ`,
+/// the executable read again after the others and dropped when it changed.
 #[cfg(target_os = "linux")]
-fn args_of(pid: u32) -> Option<Vec<String>> {
-    let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok().filter(|b| !b.is_empty())?;
-    let bytes = bytes.strip_suffix(&[0u8]).unwrap_or(&bytes[..]);
-    Some(bytes.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect())
+fn image_of(pid: u32) -> Image {
+    let exe_of = |pid: u32| std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+    let exe = exe_of(pid);
+    let args = std::fs::read(format!("/proc/{pid}/cmdline")).ok().filter(|b| !b.is_empty()).map(|bytes| {
+        let bytes = bytes.strip_suffix(&[0u8]).unwrap_or(&bytes[..]);
+        bytes.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect::<Vec<_>>()
+    });
+    let env = std::fs::read(format!("/proc/{pid}/environ")).ok().map(|bytes| {
+        bytes.split(|b| *b == 0).filter(|e| !e.is_empty()).map(|e| String::from_utf8_lossy(e).into_owned()).collect::<Vec<_>>()
+    });
+    let exe = exe.filter(|e| exe_of(pid).as_ref() == Some(e));
+    Image { exe, args, env }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn args_of(_pid: u32) -> Option<Vec<String>> {
-    None
+fn image_of(_pid: u32) -> Image {
+    Image::default()
 }
 
 /// The interpreter the runner's `#!` line names (`workspace_setup::RUNNER`).
 const RUNNER_SHELL: &str = "/bin/sh";
 
-/// Whether a process started with `args` is the setup runner at `runner`
+/// The executables a process started as [`RUNNER_SHELL`] runs as: that
+/// file, links resolved (Linux's `/bin/sh` is often a link to `dash`), and
+/// on macOS, where `/bin/sh` re-execs as the shell `/private/var/select/sh`
+/// links to, that shell too.
+fn runner_shells() -> Vec<PathBuf> {
+    let selected: &[&str] = if cfg!(target_os = "macos") { &["/private/var/select/sh"] } else { &[] };
+    [RUNNER_SHELL].iter().chain(selected).filter_map(|p| std::fs::canonicalize(p).ok()).collect()
+}
+
+/// Whether a process started with `args` runs the setup runner at `runner`
 /// as the PTY daemon starts it (`runner -l`, run by the kernel through its
 /// `#!` line): exactly `[/bin/sh, <runner>, -l]`. Pure.
 fn runs_runner(args: &[String], runner: &Path) -> bool {
     matches!(args, [shell, script, login] if shell == RUNNER_SHELL && Path::new(script) == runner && login == "-l")
 }
 
-/// Whether `pid` is the app's setup runner (`workspace_setup::RUNNER`, run
-/// from [`crate::workspace_setup::runner_path`]) and still leads its
-/// session, as the shell of a setup terminal does until it hands over to
-/// the login shell (an `exec`, which replaces what the process runs).
-pub fn is_setup_runner(pid: u32) -> bool {
-    is_runner(pid, &crate::workspace_setup::runner_path())
-}
-
-/// [`is_setup_runner`] for the runner at `runner`.
-fn is_runner(pid: u32, runner: &Path) -> bool {
-    session_of(pid) == Some(pid) && args_of(pid).is_some_and(|args| runs_runner(&args, runner))
+/// Whether `pid`, which runs `image`, is the setup runner at `runner`
+/// ([`Image::is_runner`]) and still leads its session, as the shell of a
+/// setup terminal does until it hands over to the login shell (an `exec`,
+/// which replaces what the process runs).
+fn is_runner(pid: u32, image: &Image, runner: &Path) -> bool {
+    session_of(pid) == Some(pid) && image.is_runner(runner, &runner_shells())
 }
 
 /// The executable's path and the arguments in a `KERN_PROCARGS2` buffer
@@ -356,14 +395,15 @@ pub enum ShellRead {
     /// Its first environment reads, and names no barrier: it started outside.
     Outside,
     /// Its first environment reads and names no barrier, but it is still the
-    /// app's setup runner leading its session ([`is_setup_runner`]): what it
-    /// runs, not what its environment says, which anything could set. One
-    /// whose environment can't be read stays [`Self::Unknown`]. It stops being
-    /// one when it hands over to the login shell. Its script may be running
+    /// app's setup runner leading its session ([`is_runner`]): what it runs,
+    /// not what its environment says, which anything could set. One whose
+    /// environment can't be read stays [`Self::Unknown`]. It stops being one
+    /// when it hands over to the login shell. Its script may be running
     /// (#1725), so the app's own shell, spawned as the runner, is spared on
-    /// this read only until it
-    /// first reads as anything else ([`Ledger::must_restart`]): an exec of
-    /// the runner after the hand-over reads `Setup` again and isn't spared.
+    /// this read only until it first reads as anything else, from its read
+    /// right after the spawn on ([`Ledger::first_read`],
+    /// [`Ledger::must_restart`]): an exec of the runner after that reads
+    /// `Setup` again and isn't spared.
     Setup,
     /// The OS doesn't say: the process is gone, belongs to another user (a
     /// set-uid `login` wrapper does) or shows an empty environment.
@@ -371,13 +411,16 @@ pub enum ShellRead {
 }
 
 /// What the OS says about process `pid` and the barrier whose shims are in
-/// `bin`: its own first environment ([`initial_env`]), and whether it is the
-/// setup runner ([`is_setup_runner`]), and nothing else. A process it
+/// `bin`: its own first environment, and whether it is the setup runner
+/// ([`is_runner`], at [`crate::workspace_setup::runner_path`]), both from
+/// one read of what it runs ([`image_of`]), and nothing else. A process it
 /// started never answers for it (#1720): the daemon starts the shell
 /// itself, with no wrapper between, and a child could vouch for a parent it
 /// doesn't speak for.
 pub fn read_shell(pid: u32, bin: &str) -> ShellRead {
-    read_with(pid, bin, &initial_env, &is_setup_runner)
+    let image = image_of(pid);
+    let runner = crate::workspace_setup::runner_path();
+    read_with(pid, bin, &|_: u32| image.env.clone(), &|p: u32| is_runner(p, &image, &runner))
 }
 
 /// [`read_shell`] with the OS's answers given: `env_of` a process's first
@@ -460,6 +503,27 @@ impl Ledger {
         }
     }
 
+    /// Read the shell just noted for terminal `id` as `pid` once, right after
+    /// its spawn, when it was spawned as the setup runner, `read` saying how
+    /// it started ([`read_shell`]). The app's runner always starts behind the
+    /// barrier, so a read that isn't [`ShellRead::Setup`] ends its spare at
+    /// once: a leader that re-execs into the runner without the barrier's
+    /// variable before the sweep's first read isn't spared
+    /// ([`Self::must_restart`]). The read only asks the kernel, never the
+    /// process, so it doesn't wait on it.
+    pub fn first_read(&self, id: &str, pid: u32, read: impl Fn(u32, &str) -> ShellRead) {
+        let Some((bin, ours, true)) = self.spawned.get(id) else { return };
+        if *ours == pid && read(pid, bin.as_str()) != ShellRead::Setup {
+            self.handed_over.lock().insert(id.to_string(), pid);
+        }
+    }
+
+    /// Whether terminal `id`'s noted shell was spawned as the setup runner.
+    #[cfg(test)]
+    pub(crate) fn spawned_as_runner(&self, id: &str) -> bool {
+        self.spawned.get(id).is_some_and(|(_, _, runner)| *runner)
+    }
+
     /// Note that terminal `id` was restarted behind the barrier `env` names,
     /// as the fresh shell `pid` running `shell`.
     pub fn restarted(&mut self, id: &str, env: &HashMap<String, String>, pid: u32, shell: Option<&str>) {
@@ -496,11 +560,11 @@ impl Ledger {
     /// process runs in ([`session_of`]). One that started behind the barrier
     /// stays, and so does the app's own shell when the OS can't say, or,
     /// spawned as the setup runner, while it is still that runner leading
-    /// its session
-    /// ([`ShellRead::Setup`], with one warning in the log) and has read as
-    /// nothing else since it was spawned: once it reads as anything else
-    /// (it handed over to the login shell, or an exec replaced it), it is
-    /// never spared again, even if an exec runs the runner once more. One
+    /// its session ([`ShellRead::Setup`], with one warning in the log) and
+    /// has read as nothing else since it was spawned, its read right after
+    /// the spawn included ([`Self::first_read`]): once it reads as anything
+    /// else (it handed over to the login shell, or an exec replaced it), it
+    /// is never spared again, even if an exec runs the runner once more. One
     /// that started outside it, the app's own included (its environment was
     /// replaced), or that the OS can't say about, is restarted the first
     /// time, and after that it is left as it is until the posture changes
@@ -610,9 +674,10 @@ pub fn sat_in(pid: Option<u32>, cwd: &str) -> String {
 
 /// Restart a terminal [`unheld_cwd`] finds as the Talk shell is restarted:
 /// removed, and a fresh shell (`shell`, or the login shell) started where
-/// it sat with `env`, noted in `ledger`. `Ok(Some((pid, cwd)))` for the new
-/// shell; `Ok(None)` when there was nothing to restart. The app's own path
-/// is `PtyManager::restart_or_attach`, which attaches the new shell too.
+/// it sat with `env`, noted in `ledger` and read once ([`Ledger::first_read`]).
+/// `Ok(Some((pid, cwd)))` for the new shell; `Ok(None)` when there was
+/// nothing to restart. The app's own path is `PtyManager::restart_or_attach`,
+/// which attaches the new shell too.
 pub fn restart_unheld(
     client: &crate::pty_client::DaemonClient,
     ledger: &mut Ledger,
@@ -622,10 +687,11 @@ pub fn restart_unheld(
     shell: Option<&str>,
     read: impl Fn(u32, &str) -> ShellRead,
 ) -> Result<Option<(u32, String)>, String> {
-    let Some(here) = unheld_cwd(client, ledger, id, env, cwd, read)? else { return Ok(None) };
+    let Some(here) = unheld_cwd(client, ledger, id, env, cwd, &read)? else { return Ok(None) };
     client.remove(id).map_err(|e| e.to_string())?;
     let pid = client.spawn(id, &here, env, shell, 24, 80).map_err(|e| e.to_string())?;
     ledger.restarted(id, env, pid, shell);
+    ledger.first_read(id, pid, read);
     Ok(Some((pid, here)))
 }
 
@@ -2171,8 +2237,8 @@ mod tests {
         }
     }
 
-    /// A process's first environment reads back from the OS, and a
-    /// `KERN_PROCARGS2` buffer parses to its environment.
+    /// A process's first environment, arguments and executable read back
+    /// from the OS, and a `KERN_PROCARGS2` buffer parses to its environment.
     #[test]
     fn a_processs_first_environment_reads_back() {
         let mut child = Command::new("/bin/sleep").arg("5").env("OCTOPUSH_SAMPLE", "seen").spawn().unwrap();
@@ -2181,14 +2247,17 @@ mod tests {
         // which `read_shell` takes for the OS not saying: asked again until
         // it shows.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut env = initial_env(child.id()).unwrap_or_default();
-        while env.is_empty() && std::time::Instant::now() < deadline {
+        let mut image = image_of(child.id());
+        while image.env.as_ref().filter(|e| !e.is_empty()).is_none() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
-            env = initial_env(child.id()).unwrap_or_default();
+            image = image_of(child.id());
         }
         let _ = child.kill();
         let _ = child.wait();
+        let env = image.env.unwrap_or_default();
         assert!(env.iter().any(|e| e == "OCTOPUSH_SAMPLE=seen"), "{env:?}");
+        assert_eq!(image.args, Some(vec!["/bin/sleep".to_string(), "5".to_string()]));
+        assert_eq!(image.exe, std::fs::canonicalize("/bin/sleep").ok(), "the executable, links resolved");
         let mut buf = 2i32.to_ne_bytes().to_vec();
         buf.extend_from_slice(b"/bin/zsh\0\0\0zsh\0-l\0A=1\0B=2\0\0");
         assert_eq!(procargs_env(&buf), Some(vec!["A=1".to_string(), "B=2".to_string()]));
@@ -2264,6 +2333,24 @@ mod tests {
         }
     }
 
+    /// The runner is matched by its executable too (#1742): `argv[0]` is the
+    /// caller's choice, so another program started as `exec -a /bin/sh
+    /// <program> <runner> -l` isn't the runner, nor a process whose
+    /// executable or arguments the OS doesn't show. `/bin/sh` is matched
+    /// with its links resolved.
+    #[test]
+    fn the_runner_is_matched_by_its_executable_too() {
+        let runner = Path::new("/data/octopush/setup-runner.sh");
+        let shells = vec![PathBuf::from("/usr/bin/dash")];
+        let args = Some(["/bin/sh", "/data/octopush/setup-runner.sh", "-l"].map(String::from).to_vec());
+        let image = |exe: Option<&str>| Image { exe: exe.map(PathBuf::from), args: args.clone(), env: None };
+        assert!(image(Some("/usr/bin/dash")).is_runner(runner, &shells));
+        assert!(!image(Some("/usr/bin/python3")).is_runner(runner, &shells), "another program named /bin/sh (exec -a)");
+        assert!(!image(None).is_runner(runner, &shells), "an executable the OS doesn't show");
+        assert!(!Image { args: None, ..image(Some("/usr/bin/dash")) }.is_runner(runner, &shells), "arguments the OS doesn't show");
+        assert!(runner_shells().contains(&std::fs::canonicalize(RUNNER_SHELL).unwrap()), "/bin/sh, links resolved");
+    }
+
     /// What a process runs reads back from the OS while it runs it, and
     /// stops reading so once it execs another program: the setup runner
     /// handing over to the login shell, or an exec typed into it. Only the
@@ -2305,18 +2392,19 @@ mod tests {
             done()
         };
         // Read once each runs what it was started with.
-        let started = |pid: u32, want: &[&str]| settle(&|| args_of(pid).is_some_and(|a| a == want));
-        let runs = settle(&|| is_runner(pid, &file));
-        let other = is_runner(pid, &elsewhere.path().join(crate::workspace_setup::RUNNER_FILE));
+        let started = |pid: u32, want: &[&str]| settle(&|| image_of(pid).args.is_some_and(|a| a == want));
+        let reads_as = |pid: u32, runner: &Path| is_runner(pid, &image_of(pid), runner);
+        let runs = settle(&|| reads_as(pid, &file));
+        let other = reads_as(pid, &elsewhere.path().join(crate::workspace_setup::RUNNER_FILE));
         let ready = started(follower.id(), &["/bin/sh", file_arg.as_str(), "-l"])
             && started(named.id(), &[file_arg.as_str(), "-c", looping])
             && started(later.id(), &["/bin/sh", "-c", looping, file_arg.as_str(), "-l"]);
-        let follows = is_runner(follower.id(), &file);
-        let as_argv0 = is_runner(named.id(), &file);
-        let later_on = is_runner(later.id(), &file);
+        let follows = reads_as(follower.id(), &file);
+        let as_argv0 = reads_as(named.id(), &file);
+        let later_on = reads_as(later.id(), &file);
         let leaders = [named.id(), later.id()].iter().all(|p| session_of(*p) == Some(*p));
         std::fs::write(&marker, "").unwrap();
-        let handed_over = settle(&|| !is_runner(pid, &file));
+        let handed_over = settle(&|| !reads_as(pid, &file));
         for child in [&mut runner, &mut follower, &mut named, &mut later] {
             let _ = child.kill();
             let _ = child.wait();
@@ -2403,6 +2491,27 @@ mod tests {
             reexec.forget("setup-1");
             assert!(reexec.handed_over.lock().is_empty(), "forgotten");
         }
+        // Read once right after the spawn (#1742): the app's runner starts
+        // behind the barrier, so a first read that isn't the runner's ends
+        // the spare, though every later read is (an exec into the runner
+        // without the barrier's variable, before the sweep's first read).
+        let firsts: [fn(u32, &str) -> ShellRead; 3] = [|_, _| ShellRead::Behind, |_, _| ShellRead::Outside, |_, _| ShellRead::Unknown];
+        for first in firsts {
+            let mut early = Ledger::default();
+            early.spawned("setup-1", &env, NO_PID, runner);
+            early.first_read("setup-1", NO_PID + 9, first);
+            assert!(!early.must_restart("setup-1", Some(NO_PID), bin, setup), "another pid's read: still spared");
+            early.spawned("setup-1", &env, NO_PID, runner);
+            early.first_read("setup-1", NO_PID, first);
+            assert!(early.must_restart("setup-1", Some(NO_PID), bin, setup), "re-exec'd into the runner before the sweep: judged");
+        }
+        let mut from_start = Ledger::default();
+        from_start.spawned("setup-1", &env, NO_PID, runner);
+        from_start.first_read("setup-1", NO_PID, setup);
+        assert!(!from_start.must_restart("setup-1", Some(NO_PID), bin, setup), "the runner from the first read on: spared");
+        let mut plain = Ledger::default();
+        plain.spawned("setup-1", &env, NO_PID, Some("/bin/sh"));
+        plain.first_read("setup-1", NO_PID, |_, _| panic!("only a shell spawned as the runner is read"));
         // The script ended: the login shell reads outside, so it is
         // restarted once, warned about once.
         assert!(ledger.must_restart("setup-1", Some(NO_PID), bin, outside));
@@ -2420,7 +2529,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_process_the_os_wont_show_reads_as_unknown() {
-        if initial_env(1).is_some() {
+        if image_of(1).env.is_some() {
             return; // run as root, which reads every process
         }
         assert_eq!(read_shell(1, "/data/ship-nothing/ws-1"), ShellRead::Unknown);
@@ -2502,7 +2611,9 @@ mod tests {
     /// (as a shell's startup runs `jenv rehash`), in the session of a shell
     /// that started behind the barrier. While the job runs and once it has
     /// ended, the shell is left alone, by the ledger and by the OS alike;
-    /// without either, it is restarted at most once.
+    /// without either, it is restarted at most once. The job runs until the
+    /// test ends it: one that ended on a timer could end before the reads
+    /// that need it running, on a loaded runner (#1742).
     #[test]
     fn a_foreground_job_without_the_barrier_never_restarts_its_shell() {
         use std::os::unix::process::CommandExt;
@@ -2511,7 +2622,7 @@ mod tests {
         let mut shell = Command::new("/bin/sh");
         shell
             .arg("-c")
-            .arg(format!("/usr/bin/env -u {BIN_ENV} /bin/sleep 3 & echo $!; wait; /bin/sleep 30"))
+            .arg(format!("/usr/bin/env -u {BIN_ENV} /bin/sleep 120 & echo $!; wait; /bin/sleep 30"))
             .env(BIN_ENV, bin)
             .stdout(std::process::Stdio::piped());
         // SAFETY: setsid is async-signal-safe; the shell leads its session,
@@ -2539,7 +2650,12 @@ mod tests {
         ours.spawned("term-1", &env, leader, None);
         assert!(!ours.must_restart("term-1", Some(job), bin, read_shell), "the app's own shell");
         assert!(settle(&|| !Ledger::default().must_restart("term-1", Some(job), bin, read_shell)), "the shell read, not the job");
-        // Once it has ended, the daemon still naming it.
+        // Once it has ended, the daemon still naming it. The shell's `wait`
+        // reaps it.
+        let pid = libc::pid_t::try_from(job).unwrap();
+        // SAFETY: kill only signals; `job` is this test's own grandchild,
+        // still running in the shell's session (asserted above).
+        unsafe { libc::kill(pid, libc::SIGKILL) };
         assert!(settle(&|| session_of(job).is_none()), "the job ends");
         assert!(!ours.must_restart("term-1", Some(job), bin, read_shell), "the app's own shell holds the terminal");
         let mut fresh = Ledger::default();
