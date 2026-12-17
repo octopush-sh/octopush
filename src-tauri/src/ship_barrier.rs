@@ -357,7 +357,9 @@ pub enum ShellRead {
     /// runner leading its session ([`is_setup_runner`]): what it runs, not
     /// what its environment says, which anything could set. It stops being
     /// one when it hands over to the login shell. Its script may be running
-    /// (#1725).
+    /// (#1725), so the app's own shell is spared on this read only until it
+    /// first reads as anything else ([`Ledger::must_restart`]): an exec of
+    /// the runner after the hand-over reads `Setup` again and isn't spared.
     Setup,
     /// The OS doesn't say: the process is gone, belongs to another user (a
     /// set-uid `login` wrapper does) or shows an empty environment.
@@ -430,6 +432,11 @@ pub struct Ledger {
     /// The terminals already warned about as spared while their setup
     /// runner may still run its script, so that warning shows once too.
     spared: parking_lot::Mutex<std::collections::HashSet<String>>,
+    /// The spawned shell (its pid) of each terminal that has read as
+    /// anything but the setup runner: it handed over, or was replaced by an
+    /// exec, so it is never spared as the runner again, even if a later exec
+    /// runs the runner once more ([`Self::must_restart`]).
+    handed_over: parking_lot::Mutex<HashMap<String, u32>>,
 }
 
 impl Ledger {
@@ -440,6 +447,7 @@ impl Ledger {
         match terminal_bin(env) {
             Some(bin) => {
                 self.spawned.insert(id.to_string(), (bin.to_string(), pid));
+                self.handed_over.get_mut().remove(id);
             }
             None => self.forget(id),
         }
@@ -453,6 +461,7 @@ impl Ledger {
         }
         self.warned.get_mut().remove(id);
         self.spared.get_mut().remove(id);
+        self.handed_over.get_mut().remove(id);
         self.spawned(id, env, pid);
     }
 
@@ -468,6 +477,7 @@ impl Ledger {
         self.restarted.remove(id);
         self.warned.get_mut().remove(id);
         self.spared.get_mut().remove(id);
+        self.handed_over.get_mut().remove(id);
     }
 
     /// Whether terminal `id`, whose process the PTY daemon names `pid`, must
@@ -481,7 +491,10 @@ impl Ledger {
     /// process runs in ([`session_of`]). One that started behind the barrier
     /// stays, and so does the app's own shell when the OS can't say, or
     /// while it is still the setup runner leading its session
-    /// ([`ShellRead::Setup`], with one warning in the log). One
+    /// ([`ShellRead::Setup`], with one warning in the log) and has read as
+    /// nothing else since it was spawned: once it reads as anything else
+    /// (it handed over to the login shell, or an exec replaced it), it is
+    /// never spared again, even if an exec runs the runner once more. One
     /// that started outside it, the app's own included (its environment was
     /// replaced), or that the OS can't say about, is restarted the first
     /// time, and after that it is left as it is until the posture changes
@@ -490,16 +503,21 @@ impl Ledger {
         let ours = self.spawned.get(id).filter(|(spawned_bin, ours)| spawned_bin == bin && Self::holds(*ours, pid)).map(|(_, ours)| *ours);
         let shell = ours.or_else(|| pid.map(|p| session_of(p).unwrap_or(p)));
         let said = shell.map_or(ShellRead::Unknown, |p| read(p, bin));
+        if let Some(ours) = ours.filter(|_| said != ShellRead::Setup) {
+            self.handed_over.lock().insert(id.to_string(), ours);
+        }
         if said == ShellRead::Behind || (said == ShellRead::Unknown && ours.is_some()) {
             return false;
         }
-        if said == ShellRead::Setup && ours.is_some() {
+        let handed_over = ours.is_some_and(|ours| self.handed_over.lock().get(id) == Some(&ours));
+        if said == ShellRead::Setup && ours.is_some() && !handed_over {
             // The app's own setup terminal, its runner still leading the
             // session and its script maybe running: a restart would kill it
             // and start a plain login shell, so it is judged once the runner
             // hands over to that shell (#1725). Anything else that reads
-            // outside, an exec that replaced the runner included, is judged
-            // at once.
+            // outside is judged at once: an exec that replaced the runner,
+            // and an exec of the runner itself after the hand-over, which
+            // the shell's earlier reads give away.
             if self.spared.lock().insert(id.to_string()) {
                 tracing::warn!(terminal = %id, "the app's setup terminal reads as started outside the process barrier: left to finish its script, then judged");
             }
@@ -2291,6 +2309,21 @@ mod tests {
         let mut execed = Ledger::default();
         execed.spawned("setup-1", &env, NO_PID);
         assert!(execed.must_restart("setup-1", Some(NO_PID), bin, exec_read), "not the runner: judged at once");
+        // Spared as the runner, then read as anything else (it handed over),
+        // then as the runner again (an exec of the runner itself, dropping
+        // the barrier): never spared again, until a new shell is spawned.
+        let afters: [fn(u32, &str) -> ShellRead; 3] = [|_, _| ShellRead::Behind, |_, _| ShellRead::Outside, |_, _| ShellRead::Unknown];
+        for after in afters {
+            let mut reexec = Ledger::default();
+            reexec.spawned("setup-1", &env, NO_PID);
+            assert!(!reexec.must_restart("setup-1", Some(NO_PID), bin, setup), "spared as the runner");
+            let _ = reexec.must_restart("setup-1", Some(NO_PID), bin, after);
+            assert!(reexec.must_restart("setup-1", Some(NO_PID), bin, setup), "the runner exec'd after the hand-over: judged at once");
+            reexec.spawned("setup-1", &env, NO_PID + 3);
+            assert!(!reexec.must_restart("setup-1", Some(NO_PID + 3), bin, setup), "a new shell is spared again");
+            reexec.forget("setup-1");
+            assert!(reexec.handed_over.lock().is_empty(), "forgotten");
+        }
         // The script ended: the login shell reads outside, so it is
         // restarted once, warned about once.
         assert!(ledger.must_restart("setup-1", Some(NO_PID), bin, outside));

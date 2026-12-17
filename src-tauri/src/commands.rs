@@ -5104,7 +5104,8 @@ fn unheld_barrier(
 /// `ws`: started again with what [`spawn_terminal_session`] gives one and
 /// the user's login shell, so a setup terminal's script isn't run a second
 /// time (the app's own setup terminal isn't judged while its runner still
-/// leads the session, `ship_barrier::ShellRead::Setup`). The sweep's verdict
+/// leads the session, `ship_barrier::ShellRead::Setup`, and only until it
+/// first hands over). The sweep's verdict
 /// stands: the shell isn't read again, nor restarted twice for a posture
 /// (`PtyManager::restart_judged`, #1725).
 fn restart_terminal_if_unheld(app: &AppHandle, state: &AppState, t: &crate::pty_client::TerminalInfo, ws: &str) -> AppResult<()> {
