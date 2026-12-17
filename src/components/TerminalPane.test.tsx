@@ -961,6 +961,45 @@ describe("TerminalPane — restarted behind the barrier", () => {
     expect(String(term.writeln.mock.calls[0][0])).toContain(RESTARTED_NOTE);
     expect(onExit).not.toHaveBeenCalled();
   });
+
+  // #1713: the backend already attached the fresh shell when it says so. A
+  // pane that spawned or attached again on the event would ask the backend
+  // to judge the terminal again, and a restart would feed on itself.
+  it("never spawns or attaches again because of pty://restarted", async () => {
+    const onSpawn = vi.fn();
+    const pane = () => (
+      <TerminalPane
+        terminalId="t-loop"
+        workspaceId="ws-test"
+        workspacePath="/ws"
+        label="Main"
+        shown focused
+        onSpawn={onSpawn}
+      />
+    );
+    const { rerender } = render(pane());
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mockIpc.spawnOrAttachTerminal).toHaveBeenCalledTimes(1);
+    expect(onSpawn).toHaveBeenCalledTimes(1);
+    for (let i = 0; i < 5; i++) {
+      act(() => {
+        emitEvent("pty://restarted", { sessionId: "t-loop", cwd: "/ws" });
+      });
+      emitData({ sessionId: "t-loop", bytes: [36, 32] });
+    }
+    // A re-render with the store's changes (the job the event clears).
+    rerender(pane());
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(xtermHoisted.last!.writeln).toHaveBeenCalledTimes(5);
+    expect(mockIpc.spawnOrAttachTerminal).toHaveBeenCalledTimes(1);
+    expect(onSpawn).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("TerminalPane — shown and focused", () => {

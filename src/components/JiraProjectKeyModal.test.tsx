@@ -7,7 +7,7 @@ vi.mock("../lib/ipc", () => ({
   ipc: ipcMock,
 }));
 
-const { JiraProjectKeyModal, RECEIVE_HANDOFFS_HELP, handoffStatusLine } = await import("./JiraProjectKeyModal");
+const { JiraProjectKeyModal, RECEIVE_HANDOFFS_HELP, RECEIVE_HANDOFFS_LIMITS, handoffStatusLine } = await import("./JiraProjectKeyModal");
 
 describe("JiraProjectKeyModal", () => {
   it("renders with initial value pre-filled in the input", () => {
@@ -93,6 +93,10 @@ describe("JiraProjectKeyModal", () => {
     expect(RECEIVE_HANDOFFS_HELP).toBe(
       "Octopush asks Epiku for hand-offs addressed to you, sending only your token and the project id, and nothing is started for you.",
     );
+    // Its limits: Epiku never hears it arrived, and every Mac with the token reads it.
+    expect(screen.getByText(RECEIVE_HANDOFFS_LIMITS)).toHaveAttribute("data-tour", "project-epiku-handoffs-limits");
+    expect(RECEIVE_HANDOFFS_LIMITS).toMatch(/never tells Epiku it received one/);
+    expect(RECEIVE_HANDOFFS_LIMITS).toMatch(/Two Macs with the same token both receive it\.$/);
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute("aria-checked", "true");
     // The quiet line: a failed read and a refusal, no modal.
@@ -109,6 +113,20 @@ describe("JiraProjectKeyModal", () => {
     expect(screen.queryByRole("switch")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /save/i }));
     expect(onSave).toHaveBeenCalledWith(null, { choice: "jira", epikuProject: null, receiveHandoffs: true });
+  });
+
+  it("saves the switch as shown: turned off under Epiku, then the tracker changed away, it saves off", () => {
+    const onSave = vi.fn();
+    const tracker = { choice: "epiku" as const, epikuProject: null, receiveHandoffs: true, epikuDefault: "sample-project", epikuConnected: true };
+    render(<JiraProjectKeyModal initialValue="" projectName="P" tracker={tracker} onSave={onSave} onClose={vi.fn()} />);
+    const toggle = screen.getByRole("switch", { name: "Receive hand-offs from Epiku" });
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(screen.getByRole("radio", { name: "None" }));
+    expect(screen.queryByRole("switch")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+    expect(onSave).toHaveBeenCalledWith(null, { choice: "none", epikuProject: null, receiveHandoffs: false });
   });
 
   it("says when hand-offs were read and how many were kept out", () => {

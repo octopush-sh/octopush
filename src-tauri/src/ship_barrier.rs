@@ -36,8 +36,10 @@
 //!   (`npm_config_script_shell`, [`script_shell`]) that puts the shims back
 //!   ahead of the `node_modules/.bin` npm, pnpm and Yarn 1 put first.
 //! - **Terminals opened before the posture changed** are restarted behind it
-//!   where the OS says they sat ([`unheld_cwd`], [`started_behind`]; the
-//!   app's sweep is `commands::restart_unheld_terminals`).
+//!   where the OS says they sat ([`unheld_cwd`], [`read_shell`]; the app's
+//!   sweep is `commands::restart_unheld_terminals`), once per posture change
+//!   and never the shell the app itself put behind it unless the OS says it
+//!   started outside ([`Ledger`], #1713, #1720).
 //!
 //! The shims live in the app's data folder, one read-only folder per
 //! workspace, checked and rewritten where they differ each time a barrier
@@ -272,11 +274,169 @@ fn procargs_env(buf: &[u8]) -> Option<Vec<String>> {
 }
 
 /// Whether the shell `pid` started behind the barrier whose shims are in
-/// `bin`: its first environment names them ([`BIN_ENV`], which
-/// [`Barrier::terminal_env`] sets). `false` when the OS can't say.
+/// `bin` ([`read_shell`] says [`ShellRead::Behind`]). `false` when the OS
+/// can't say.
 pub fn started_behind(pid: u32, bin: &str) -> bool {
+    read_shell(pid, bin) == ShellRead::Behind
+}
+
+/// What the OS says about how a terminal's shell started (#1713).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellRead {
+    /// Its first environment names the barrier's shims ([`BIN_ENV`], which
+    /// [`Barrier::terminal_env`] sets).
+    Behind,
+    /// Its first environment reads, and names no barrier: it started outside.
+    Outside,
+    /// The OS doesn't say: the process is gone, belongs to another user (a
+    /// set-uid `login` wrapper does) or shows an empty environment.
+    Unknown,
+}
+
+/// What the OS says about process `pid` and the barrier whose shims are in
+/// `bin`: its own first environment ([`initial_env`]), and nothing else. A
+/// process it started never answers for it (#1720): the daemon starts the
+/// shell itself, with no wrapper between, and a child could vouch for a
+/// parent it doesn't speak for.
+pub fn read_shell(pid: u32, bin: &str) -> ShellRead {
+    read_with(pid, bin, &initial_env)
+}
+
+/// [`read_shell`] with the OS's answer given: `env_of` a process's first
+/// environment. Pure.
+fn read_with(pid: u32, bin: &str, env_of: &dyn Fn(u32) -> Option<Vec<String>>) -> ShellRead {
     let want = format!("{BIN_ENV}={bin}");
-    initial_env(pid).is_some_and(|env| env.iter().any(|e| *e == want))
+    // A shell always starts with some environment: an empty one is the OS
+    // not showing it.
+    match env_of(pid).filter(|env| !env.is_empty()) {
+        Some(env) if env.contains(&want) => ShellRead::Behind,
+        Some(_) => ShellRead::Outside,
+        None => ShellRead::Unknown,
+    }
+}
+
+/// The session `pid` runs in, named by its leader's pid: a terminal's
+/// shell leads its own (the PTY daemon starts it with `setsid`), and every
+/// job typed into it runs in it. `None` when there is no such process.
+#[cfg(unix)]
+pub(crate) fn session_of(pid: u32) -> Option<u32> {
+    let pid = libc::pid_t::try_from(pid).ok().filter(|p| *p > 0)?;
+    // SAFETY: getsid only reads the process table.
+    let sid = unsafe { libc::getsid(pid) };
+    u32::try_from(sid).ok().filter(|s| *s > 0)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn session_of(_pid: u32) -> Option<u32> {
+    None
+}
+
+/// What the app knows of the shells it put behind a barrier (#1713), so a
+/// terminal's restart never feeds on itself. `PtyManager` keeps one for the
+/// Run and setup terminals and Run sessions it spawns.
+///
+/// The OS can fail to say how a shell started (#1490: a moment's failure, or
+/// for good where its first environment can't be read), and the app asks
+/// every 2 seconds, so a "no" that restarted the terminal each time restarted
+/// it forever, the shell the app had just put behind the barrier included.
+/// So a shell the app spawned behind a barrier is trusted as that barrier's
+/// for as long as it holds its terminal, unless the OS says outright that it
+/// started outside (#1720), and a terminal is restarted at most once per
+/// posture change, whatever the OS says.
+#[derive(Debug, Default)]
+pub struct Ledger {
+    /// The shell the app last spawned for each terminal behind a barrier:
+    /// its shims folder and its pid.
+    spawned: HashMap<String, (String, u32)>,
+    /// The barrier (its shims folder) each terminal was restarted behind.
+    restarted: HashMap<String, String>,
+    /// The terminals already warned about as left outside the barrier
+    /// ([`Self::must_restart`]), so the warning shows once per terminal and
+    /// posture, not every 2 seconds.
+    warned: parking_lot::Mutex<std::collections::HashSet<String>>,
+}
+
+impl Ledger {
+    /// Note the shell the app spawned for terminal `id` with `env` as `pid`.
+    /// One spawned outside any barrier puts the terminal back where it was
+    /// before a posture change, which restarts it once more.
+    pub fn spawned(&mut self, id: &str, env: &HashMap<String, String>, pid: u32) {
+        match terminal_bin(env) {
+            Some(bin) => {
+                self.spawned.insert(id.to_string(), (bin.to_string(), pid));
+            }
+            None => self.forget(id),
+        }
+    }
+
+    /// Note that terminal `id` was restarted behind the barrier `env` names,
+    /// as the fresh shell `pid`.
+    pub fn restarted(&mut self, id: &str, env: &HashMap<String, String>, pid: u32) {
+        if let Some(bin) = terminal_bin(env) {
+            self.restarted.insert(id.to_string(), bin.to_string());
+        }
+        self.warned.get_mut().remove(id);
+        self.spawned(id, env, pid);
+    }
+
+    /// Forget terminal `id` (it was deleted).
+    pub fn forget(&mut self, id: &str) {
+        self.spawned.remove(id);
+        self.restarted.remove(id);
+        self.warned.get_mut().remove(id);
+    }
+
+    /// Whether terminal `id`, whose process the PTY daemon names `pid`, must
+    /// be restarted behind the barrier whose shims are in `bin`, `read`
+    /// saying how a process started ([`read_shell`]).
+    ///
+    /// The shell is judged, never a job in it: the shell the app spawned
+    /// behind that barrier while it holds the terminal (it is the process
+    /// the daemon names, or it still leads its session and that process is a
+    /// job in it or is gone), else the leader of the session the named
+    /// process runs in ([`session_of`]). One that started behind the barrier
+    /// stays, and so does the app's own shell when the OS can't say. One
+    /// that started outside it, the app's own included (its environment was
+    /// replaced), or that the OS can't say about, is restarted the first
+    /// time, and after that it is left as it is until the posture changes
+    /// again, so no answer restarts it twice.
+    pub fn must_restart(&self, id: &str, pid: Option<u32>, bin: &str, read: impl Fn(u32, &str) -> ShellRead) -> bool {
+        let ours = self.spawned.get(id).filter(|(spawned_bin, ours)| spawned_bin == bin && Self::holds(*ours, pid)).map(|(_, ours)| *ours);
+        let shell = ours.or_else(|| pid.map(|p| session_of(p).unwrap_or(p)));
+        let said = shell.map_or(ShellRead::Unknown, |p| read(p, bin));
+        if said == ShellRead::Behind || (said == ShellRead::Unknown && ours.is_some()) {
+            return false;
+        }
+        if self.restarted.get(id).is_some_and(|b| b == bin) {
+            if said == ShellRead::Outside && self.warned.lock().insert(id.to_string()) {
+                tracing::warn!(terminal = %id, "a terminal's shell reads as started outside the process barrier, but it was restarted behind it once already for this posture, so it is left as it is");
+            } else {
+                // Asked every 2 seconds: quiet, or it would fill the log.
+                tracing::debug!(terminal = %id, "a terminal restarted behind the process barrier once isn't restarted again for the same posture");
+            }
+            return false;
+        }
+        if ours.is_some() {
+            tracing::warn!(terminal = %id, "the shell the app put behind the process barrier reads as started outside it: restarting it once");
+        }
+        true
+    }
+
+    /// Whether the shell `ours` still holds a terminal whose process the
+    /// daemon names `named`: it is that process, or it still leads its
+    /// session and `named` runs in it or is gone (a job that ended).
+    fn holds(ours: u32, named: Option<u32>) -> bool {
+        if named == Some(ours) {
+            return true;
+        }
+        if session_of(ours) != Some(ours) {
+            return false;
+        }
+        match named.map(session_of) {
+            Some(Some(session)) => session == ours,
+            _ => true,
+        }
+    }
 }
 
 /// The shims folder a terminal's barrier environment names, if it has one
@@ -286,22 +446,24 @@ pub fn terminal_bin(env: &HashMap<String, String>) -> Option<&str> {
 }
 
 /// Where a terminal of a workspace whose mission ships nothing sits, when
-/// the PTY daemon runs it from before the posture changed (#1275): one whose
-/// shell didn't start behind the barrier `env` names ([`started_behind`]),
-/// or whose shell the daemon can't name. Read from the OS, never by typing
-/// into it (`talk_shell::process_cwd`, else `cwd`). `Ok(None)` when there is
-/// nothing to restart: `env` names no barrier, no such terminal runs, or it
-/// runs behind the barrier already.
+/// the PTY daemon runs it from before the posture changed (#1275): one the
+/// `ledger` says must be restarted behind the barrier `env` names
+/// ([`Ledger::must_restart`], with `read`, [`read_shell`] in the app).
+/// Read from the OS, never by typing into it (`talk_shell::process_cwd`,
+/// else `cwd`). `Ok(None)` when there is nothing to restart: `env` names no
+/// barrier, no such terminal runs, or it runs behind the barrier already.
 pub fn unheld_cwd(
     client: &crate::pty_client::DaemonClient,
+    ledger: &Ledger,
     id: &str,
     env: &HashMap<String, String>,
     cwd: &str,
+    read: impl Fn(u32, &str) -> ShellRead,
 ) -> Result<Option<String>, String> {
     let Some(bin) = terminal_bin(env) else { return Ok(None) };
     let live = client.list_terminals().map_err(|e| e.to_string())?.into_iter().find(|t| t.id == id && t.running);
     let Some(live) = live else { return Ok(None) };
-    if live.pid.is_some_and(|pid| started_behind(pid, bin)) {
+    if !ledger.must_restart(id, live.pid, bin, read) {
         return Ok(None);
     }
     Ok(Some(
@@ -311,19 +473,22 @@ pub fn unheld_cwd(
 
 /// Restart a terminal [`unheld_cwd`] finds as the Talk shell is restarted:
 /// removed, and a fresh shell (`shell`, or the login shell) started where
-/// it sat with `env`. `Ok(Some((pid, cwd)))` for the new shell; `Ok(None)`
-/// when there was nothing to restart. The app's own path is
-/// `PtyManager::restart_or_attach`, which attaches the new shell too.
+/// it sat with `env`, noted in `ledger`. `Ok(Some((pid, cwd)))` for the new
+/// shell; `Ok(None)` when there was nothing to restart. The app's own path
+/// is `PtyManager::restart_or_attach`, which attaches the new shell too.
 pub fn restart_unheld(
     client: &crate::pty_client::DaemonClient,
+    ledger: &mut Ledger,
     id: &str,
     env: &HashMap<String, String>,
     cwd: &str,
     shell: Option<&str>,
+    read: impl Fn(u32, &str) -> ShellRead,
 ) -> Result<Option<(u32, String)>, String> {
-    let Some(here) = unheld_cwd(client, id, env, cwd)? else { return Ok(None) };
+    let Some(here) = unheld_cwd(client, ledger, id, env, cwd, read)? else { return Ok(None) };
     client.remove(id).map_err(|e| e.to_string())?;
     let pid = client.spawn(id, &here, env, shell, 24, 80).map_err(|e| e.to_string())?;
+    ledger.restarted(id, env, pid);
     Ok(Some((pid, here)))
 }
 
@@ -1137,7 +1302,7 @@ pub fn git_env(count: Option<&str>) -> Vec<(String, String)> {
 /// The variable a terminal's `ZDOTDIR` the user had is kept in.
 const USER_ZDOTDIR: &str = "OCTOPUSH_USER_ZDOTDIR";
 /// The variables the zsh startup files read the shims and the refuser from.
-const BIN_ENV: &str = "OCTOPUSH_SHIP_NOTHING_BIN";
+pub(crate) const BIN_ENV: &str = "OCTOPUSH_SHIP_NOTHING_BIN";
 const ASKPASS_ENV: &str = "OCTOPUSH_SHIP_NOTHING_ASKPASS";
 /// The variable the zsh startup files read the package script shell from.
 const SCRIPT_SHELL_KEPT_ENV: &str = "OCTOPUSH_SHIP_NOTHING_SCRIPT_SHELL";
@@ -1874,13 +2039,228 @@ mod tests {
     #[test]
     fn a_processs_first_environment_reads_back() {
         let mut child = Command::new("/bin/sleep").arg("5").env("OCTOPUSH_SAMPLE", "seen").spawn().unwrap();
-        let env = initial_env(child.id()).unwrap_or_default();
+        // A read right after the spawn can find the environment empty (seen
+        // on Linux under load, while the program is still being set up),
+        // which `read_shell` takes for the OS not saying: asked again until
+        // it shows.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut env = initial_env(child.id()).unwrap_or_default();
+        while env.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            env = initial_env(child.id()).unwrap_or_default();
+        }
         let _ = child.kill();
         let _ = child.wait();
         assert!(env.iter().any(|e| e == "OCTOPUSH_SAMPLE=seen"), "{env:?}");
         let mut buf = 2i32.to_ne_bytes().to_vec();
         buf.extend_from_slice(b"/bin/zsh\0\0\0zsh\0-l\0A=1\0B=2\0\0");
         assert_eq!(procargs_env(&buf), Some(vec!["A=1".to_string(), "B=2".to_string()]));
+    }
+
+    /// Pids no process can have (above every OS's limit), so the OS says
+    /// nothing about them.
+    const NO_PID: u32 = 2_000_000_000;
+
+    /// How a process reads (#1713, #1720): its own first environment when
+    /// the OS shows it, and nothing else. One the OS doesn't show (a set-uid
+    /// `login` of another user's, an empty environment) is unknown, whatever
+    /// a process it started says: no child vouches for its parent.
+    #[test]
+    fn a_process_is_read_by_its_own_environment_never_a_childs() {
+        let bin = "/data/ship-nothing/ws-1";
+        let behind = vec!["HOME=/h".to_string(), format!("{BIN_ENV}={bin}")];
+        let outside = vec!["HOME=/h".to_string()];
+        let other = vec!["HOME=/h".to_string(), format!("{BIN_ENV}=/data/ship-nothing/ws-2")];
+        let (shell, wrapper, child) = (NO_PID, NO_PID + 1, NO_PID + 2);
+        let env_of = |pid: u32| -> Option<Vec<String>> {
+            match pid {
+                p if p == shell => Some(behind.clone()),
+                p if p == child => Some(behind.clone()),
+                _ => None,
+            }
+        };
+        assert_eq!(read_with(shell, bin, &env_of), ShellRead::Behind);
+        assert_eq!(read_with(wrapper, bin, &env_of), ShellRead::Unknown, "unreadable: a child behind the barrier doesn't vouch for it");
+        let unheld = |pid: u32| -> Option<Vec<String>> { (pid == shell).then(|| outside.clone()) };
+        assert_eq!(read_with(shell, bin, &unheld), ShellRead::Outside);
+        let another = |_: u32| -> Option<Vec<String>> { Some(other.clone()) };
+        assert_eq!(read_with(child, bin, &another), ShellRead::Outside, "another workspace's barrier");
+        let empty = |pid: u32| -> Option<Vec<String>> { Some(if pid == wrapper { Vec::new() } else { behind.clone() }) };
+        assert_eq!(read_with(wrapper, bin, &empty), ShellRead::Unknown, "an empty environment is the OS not showing it");
+    }
+
+    /// The OS doesn't show a process of another user's: it reads as
+    /// unknown, never as outside (macOS: launchd, root's).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_process_the_os_wont_show_reads_as_unknown() {
+        if initial_env(1).is_some() {
+            return; // run as root, which reads every process
+        }
+        assert_eq!(read_shell(1, "/data/ship-nothing/ws-1"), ShellRead::Unknown);
+    }
+
+    /// The loop of #1713, as the sweep and every spawn or reattach ask it:
+    /// the OS never says how the terminal's shell started (its first
+    /// environment can't be read). Asked 20 times, the shell the app spawned
+    /// behind the barrier is never restarted, unless the OS says outright it
+    /// started outside (#1720: once), and one from before the posture
+    /// changed is restarted once; a spawn outside the barrier puts the
+    /// terminal back, so the next posture change restarts it once more.
+    #[test]
+    fn a_shell_the_os_cant_read_is_restarted_at_most_once_per_posture() {
+        let bin = "/data/ship-nothing/ws-1";
+        let env: HashMap<String, String> = [(BIN_ENV.to_string(), bin.to_string())].into();
+        let unknown = |_: u32, _: &str| ShellRead::Unknown;
+        let outside = |_: u32, _: &str| ShellRead::Outside;
+        // The sweep: each time the daemon names the shell that runs, and a
+        // restart puts a fresh one in its place.
+        let sweep = |ledger: &mut Ledger, pid: &mut u32, read: &dyn Fn(u32, &str) -> ShellRead| -> usize {
+            let mut restarts = 0;
+            for _ in 0..20 {
+                if ledger.must_restart("term-1", Some(*pid), bin, read) {
+                    restarts += 1;
+                    *pid += 1;
+                    ledger.restarted("term-1", &env, *pid);
+                }
+            }
+            restarts
+        };
+        // Spawned by the app behind the barrier ("Test this ticket").
+        let mut ledger = Ledger::default();
+        let mut pid = NO_PID;
+        ledger.spawned("term-1", &env, pid);
+        assert_eq!(sweep(&mut ledger, &mut pid, &unknown), 0, "the app's own shell");
+        let behind = |_: u32, _: &str| ShellRead::Behind;
+        assert_eq!(sweep(&mut ledger, &mut pid, &behind), 0);
+        // Its environment replaced (same pid): read, restarted once, and the
+        // restarted mark keeps it from looping.
+        let read_ours = std::cell::Cell::new(None);
+        let spy = |p: u32, b: &str| {
+            read_ours.set(Some(p));
+            outside(p, b)
+        };
+        assert_eq!(sweep(&mut ledger, &mut pid, &spy), 1, "the app's own shell, read outside: once");
+        assert_eq!(read_ours.get(), Some(pid), "the app's own shell is the one read");
+        assert_eq!(sweep(&mut ledger, &mut pid, &unknown), 0);
+        // From before the posture changed (or before the app restarted).
+        let mut ledger = Ledger::default();
+        assert_eq!(sweep(&mut ledger, &mut pid, &unknown), 1, "unreadable: once");
+        let mut ledger = Ledger::default();
+        assert_eq!(sweep(&mut ledger, &mut pid, &outside), 1, "outside: once, behind the barrier");
+        // Even if the daemon then names another process for it every time.
+        let mut renamed = 0;
+        for _ in 0..20 {
+            pid += 1;
+            if ledger.must_restart("term-1", Some(pid), bin, unknown) {
+                renamed += 1;
+            }
+        }
+        assert_eq!(renamed, 0, "never twice for one posture");
+        // A spawn outside the barrier (the mission delivered meanwhile) and
+        // the posture changes again: restarted once more.
+        ledger.spawned("term-1", &HashMap::new(), pid);
+        assert_eq!(sweep(&mut ledger, &mut pid, &outside), 1, "the next posture change");
+        // A shell that reads behind the barrier is never restarted.
+        let behind = |_: u32, _: &str| ShellRead::Behind;
+        assert_eq!(sweep(&mut Ledger::default(), &mut pid, &behind), 0);
+        // Another workspace's barrier is another posture.
+        assert!(ledger.must_restart("term-1", Some(pid), "/data/ship-nothing/ws-2", outside));
+        ledger.forget("term-1");
+        assert!(ledger.must_restart("term-1", Some(pid), bin, unknown), "a deleted terminal is forgotten");
+    }
+
+    /// The daemon names a terminal by its shell, and the shell is judged,
+    /// never a job typed into it (#1713): here the process named is a
+    /// short-lived foreground job started without the barrier's variable
+    /// (as a shell's startup runs `jenv rehash`), in the session of a shell
+    /// that started behind the barrier. While the job runs and once it has
+    /// ended, the shell is left alone, by the ledger and by the OS alike;
+    /// without either, it is restarted at most once.
+    #[test]
+    fn a_foreground_job_without_the_barrier_never_restarts_its_shell() {
+        use std::os::unix::process::CommandExt;
+        let bin = "/data/ship-nothing/ws-1";
+        let env: HashMap<String, String> = [(BIN_ENV.to_string(), bin.to_string())].into();
+        let mut shell = Command::new("/bin/sh");
+        shell
+            .arg("-c")
+            .arg(format!("/usr/bin/env -u {BIN_ENV} /bin/sleep 3 & echo $!; wait; /bin/sleep 30"))
+            .env(BIN_ENV, bin)
+            .stdout(std::process::Stdio::piped());
+        // SAFETY: setsid is async-signal-safe; the shell leads its session,
+        // as the PTY daemon's do.
+        unsafe {
+            shell.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+        }
+        let mut shell = shell.spawn().unwrap();
+        let leader = shell.id();
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(shell.stdout.take().unwrap()), &mut line).unwrap();
+        let job: u32 = line.trim().parse().unwrap();
+        let settle = |done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !done() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            done()
+        };
+        assert!(settle(&|| read_shell(job, bin) == ShellRead::Outside), "the job alone reads as outside");
+        assert!(settle(&|| started_behind(leader, bin)), "the shell started behind the barrier");
+        assert_eq!(session_of(job), Some(leader));
+        // While the job runs.
+        let mut ours = Ledger::default();
+        ours.spawned("term-1", &env, leader);
+        assert!(!ours.must_restart("term-1", Some(job), bin, read_shell), "the app's own shell");
+        assert!(settle(&|| !Ledger::default().must_restart("term-1", Some(job), bin, read_shell)), "the shell read, not the job");
+        // Once it has ended, the daemon still naming it.
+        assert!(settle(&|| session_of(job).is_none()), "the job ends");
+        assert!(!ours.must_restart("term-1", Some(job), bin, read_shell), "the app's own shell holds the terminal");
+        let mut fresh = Ledger::default();
+        let mut restarts = 0;
+        for _ in 0..20 {
+            if fresh.must_restart("term-1", Some(job), bin, read_shell) {
+                restarts += 1;
+                fresh.restarted("term-1", &env, NO_PID);
+            }
+        }
+        assert_eq!(restarts, 1, "a gone process is unknown: restarted once at most");
+        let _ = shell.kill();
+        let _ = shell.wait();
+    }
+
+    /// The app's own shell holds its terminal only while it leads its
+    /// session (#1720): once it has ended it loses its trust, and a process
+    /// the daemon names in another session doesn't inherit it.
+    #[test]
+    fn a_recorded_shell_holds_its_terminal_only_while_it_leads_its_session() {
+        use std::os::unix::process::CommandExt;
+        let mut shell = Command::new("/bin/sleep");
+        shell.arg("30");
+        // SAFETY: setsid is async-signal-safe; the shell leads its session,
+        // as the PTY daemon's do.
+        unsafe {
+            shell.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+        }
+        let mut shell = shell.spawn().unwrap();
+        let ours = shell.id();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while session_of(ours) != Some(ours) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(session_of(ours), Some(ours), "the shell leads its session");
+        // This test's own process runs in another session.
+        let elsewhere = std::process::id();
+        assert_ne!(session_of(elsewhere), Some(ours));
+        assert!(Ledger::holds(ours, Some(ours)));
+        assert!(Ledger::holds(ours, Some(NO_PID)), "a job that ended");
+        assert!(!Ledger::holds(ours, Some(elsewhere)), "a process in another session doesn't inherit its trust");
+        let _ = shell.kill();
+        let _ = shell.wait();
+        assert_eq!(session_of(ours), None, "the shell has ended");
+        assert!(!Ledger::holds(ours, Some(NO_PID)), "an ended shell loses its trust");
+        assert!(!Ledger::holds(ours, None), "an ended shell loses its trust");
+        assert!(!Ledger::holds(ours, Some(elsewhere)));
     }
 
     /// A terminal opened before its mission came to ship nothing (#1275) is
@@ -1919,25 +2299,39 @@ mod tests {
         let bin = r.barrier.bin().to_string_lossy().into_owned();
         assert!(!started_behind(old, &bin));
         let ws = r.ws.to_string_lossy().into_owned();
-        assert_eq!(restart_unheld(&client, "term-1", &HashMap::new(), &ws, Some("/bin/sh")).unwrap(), None, "a workspace that delivers");
-        let (pid, cwd) = restart_unheld(&client, "term-1", &env, &ws, Some("/bin/sh")).unwrap().expect("restarted");
+        let mut ledger = Ledger::default();
+        assert_eq!(
+            restart_unheld(&client, &mut ledger, "term-1", &HashMap::new(), &ws, Some("/bin/sh"), read_shell).unwrap(),
+            None,
+            "a workspace that delivers"
+        );
+        let (pid, cwd) = restart_unheld(&client, &mut ledger, "term-1", &env, &ws, Some("/bin/sh"), read_shell).unwrap().expect("restarted");
         assert_ne!(pid, old);
         assert_eq!(std::fs::canonicalize(&cwd).unwrap(), sub, "where the old shell sat");
         assert!(settle(&|| started_behind(pid, &bin)), "the new shell starts behind the barrier");
-        // The OS can fail to say how a shell started for a moment, even after
-        // it said so once (#1490), and `started_behind` reads that as "not
-        // behind". So the shell behind the barrier is asked about without
-        // restarting it, until the answer settles, and it must still be the
-        // very shell that runs, so a terminal that went away doesn't pass.
         let still_runs = || client.list_terminals().unwrap().into_iter().any(|t| t.id == "term-1" && t.running && t.pid == Some(pid));
-        assert!(
-            settle(&|| still_runs() && unheld_cwd(&client, "term-1", &env, &ws).unwrap().is_none()),
-            "a shell behind the barrier is left where it is"
-        );
+        // The loop of #1713: the OS can fail to say how a shell started (for
+        // a moment, #1490, or for good), and the app asks every 2 seconds.
+        // The shell the app put behind the barrier is its own, so no answer
+        // restarts it, sweep after sweep.
+        let unknown = |_: u32, _: &str| ShellRead::Unknown;
+        for _ in 0..10 {
+            assert_eq!(restart_unheld(&client, &mut ledger, "term-1", &env, &ws, Some("/bin/sh"), unknown).unwrap(), None);
+            assert_eq!(restart_unheld(&client, &mut ledger, "term-1", &env, &ws, Some("/bin/sh"), read_shell).unwrap(), None);
+        }
         assert!(still_runs(), "a shell behind the barrier stays");
+        // After the app restarts it knows none of its shells: one the OS
+        // can't say about is restarted once, and only once.
+        let mut fresh = Ledger::default();
+        let (again, _) = restart_unheld(&client, &mut fresh, "term-1", &env, &ws, Some("/bin/sh"), unknown).unwrap().expect("restarted once");
+        for _ in 0..10 {
+            assert_eq!(restart_unheld(&client, &mut fresh, "term-1", &env, &ws, Some("/bin/sh"), unknown).unwrap(), None);
+        }
+        assert!(client.list_terminals().unwrap().into_iter().any(|t| t.id == "term-1" && t.running && t.pid == Some(again)));
         // The app's own path takes it from there.
         let commands = include_str!("commands.rs");
         assert!(commands.contains("state.pty.lock().restart_or_attach("));
+        assert!(commands.contains("state.pty.lock().must_restart(&t.id, t.pid, bin)"), "the sweep asks the same ledger");
         assert!(include_str!("lib.rs").contains("crate::commands::restart_unheld_terminals(&handle);"));
         let _ = client.remove("term-1");
     }

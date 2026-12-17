@@ -3508,7 +3508,7 @@ pub async fn open_epiku_handoff(
     Ok(opened)
 }
 
-/// Dismiss a hand-off from Epiku (#1698): its text leaves this Mac and only
+/// Dismiss a hand-off from Epiku (#1698): its text is removed from this Mac and only
 /// its key stays, so it never lands again. Epiku is not told. True when one
 /// waited.
 #[tauri::command]
@@ -5065,9 +5065,10 @@ pub(crate) fn restart_unheld_terminals(app: &AppHandle) {
 }
 
 /// The barrier environment a live terminal of workspace `ws` must be
-/// restarted with, or `None` when it needn't be: the mission delivers, or
-/// its shell started behind the barrier. Stops the terminal and errs when
-/// the barrier can't be set up.
+/// restarted with, or `None` when it needn't be: the mission delivers, its
+/// shell started behind the barrier, or it was restarted behind it once
+/// already (`PtyManager::must_restart`, #1713). Stops the terminal and errs
+/// when the barrier can't be set up.
 fn unheld_barrier(
     state: &AppState,
     t: &crate::pty_client::TerminalInfo,
@@ -5081,7 +5082,7 @@ fn unheld_barrier(
         }
     };
     let Some(bin) = crate::ship_barrier::terminal_bin(&env) else { return Ok(None) };
-    if t.pid.is_some_and(|pid| crate::ship_barrier::started_behind(pid, bin)) {
+    if !state.pty.lock().must_restart(&t.id, t.pid, bin) {
         return Ok(None);
     }
     Ok(Some(env))
