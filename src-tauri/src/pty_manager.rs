@@ -226,8 +226,14 @@ impl PtyManager {
     /// second read could disagree (a brief unknown would reattach the
     /// running terminal) and would warn twice (#1725). `Ok(None)` when the
     /// daemon no longer runs it as `pid` (it ended, or was restarted or
-    /// spawned since): nothing happens, and the next sweep judges it afresh.
+    /// spawned since), or it was restarted behind `opts.env`'s barrier since
+    /// the verdict (a pane's [`Self::restart_or_attach`]; the pid alone can't
+    /// tell with a daemon that names none): nothing happens, and the next
+    /// sweep judges it afresh.
     pub fn restart_judged(&mut self, app: impl EventSink, opts: SpawnOptions, pid: Option<u32>) -> AppResult<Option<SpawnMode>> {
+        if self.ledger.restarted_behind(&opts.id, &opts.env) {
+            return Ok(None);
+        }
         let live = self.client.list_terminals()?.into_iter().find(|t| t.id == opts.id && t.running);
         let Some(live) = live.filter(|t| t.pid == pid) else { return Ok(None) };
         let here = crate::ship_barrier::sat_in(live.pid, &opts.cwd);
@@ -601,6 +607,16 @@ mod tests {
         assert_ne!(d_new, d_old, "a fresh shell");
         assert!(!pty.ledger.must_restart("term-d", Some(d_new), bin, outside), "restart_judged marks the restart");
         assert!(pty.restart_judged(Quiet, opts("term-d", &cwd, &env), Some(d_old)).unwrap().is_none(), "a judged pid restarts once");
+        // Restarted since the verdict (a pane's `restart_or_attach`), the
+        // pid still matching as it does with a daemon that names none: not
+        // restarted a second time for the posture.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while running("term-d") != Some(d_new) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(running("term-d"), Some(d_new), "the daemon names the fresh shell");
+        assert!(pty.restart_judged(Quiet, opts("term-d", &cwd, &env), Some(d_new)).unwrap().is_none(), "one restart per posture");
+        assert_eq!(running("term-d"), Some(d_new), "left as it was");
         let _ = pty.remove("term-d");
 
         // `remove` forgets the terminal.
