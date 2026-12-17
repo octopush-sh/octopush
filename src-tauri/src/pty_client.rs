@@ -187,6 +187,10 @@ struct Subscriber {
     /// disk-log chunks are history the pane already shows, so they are
     /// dropped (a daemon that predates `ring_only` still sends them).
     reattaching: bool,
+    /// The daemon answered this attach's own request. Until then a heal
+    /// leaves it alone: re-attaching it would end a replay it hasn't had
+    /// yet, and its own replay would then reach the pane as live output.
+    attached: bool,
 }
 
 /// Where one terminal's events go.
@@ -210,7 +214,7 @@ static NEXT_SUBSCRIBER: AtomicU64 = AtomicU64::new(1);
 impl Subscriber {
     fn new(sink: Sink) -> Self {
         let token = NEXT_SUBSCRIBER.fetch_add(1, Ordering::Relaxed);
-        Subscriber { sink, token, resume_seq: None, reattaching: false }
+        Subscriber { sink, token, resume_seq: None, reattaching: false, attached: false }
     }
 
     /// Hand `event` over; false once the receiver is gone.
@@ -628,16 +632,30 @@ impl DaemonClient {
         // this id: dropping the old sender closes its receiver, which lets the
         // stale reader thread from a previous attach terminate cleanly instead
         // of duplicating every byte (see EventMap docs).
-        let rx = {
+        //
+        // The heal lock is held from here until the subscriber is marked
+        // attached, so no heal runs in between: a heal skips the new,
+        // unattached subscriber (its own attach below replays its history),
+        // and one that ran after the answer but before the mark would leave
+        // this pane on a dead connection with nothing to re-attach it.
+        let _heal = self.heal.lock();
+        let (rx, token) = {
             let inner_guard = self.inner.lock();
-            subscribe(&inner_guard.events)
+            let rx = subscribe(&inner_guard.events);
+            let token = inner_guard.events.lock().get(id).map(|s| s.token);
+            (rx, token)
         };
+        if self.inner.lock().broken.load(Ordering::SeqCst) {
+            let _ = self.try_reconnect();
+        }
 
-        let resp = self.send_request(serde_json::json!({
-            "method": "attach",
-            "id": id,
-            "since_seq": since_seq,
-        }));
+        let resp = self
+            .request(serde_json::json!({
+                "method": "attach",
+                "id": id,
+                "since_seq": since_seq,
+            }))
+            .and_then(daemon_answer);
 
         if let Err(e) = resp {
             // The send failed (broken connection). Leave cleanup to lazy
@@ -647,6 +665,11 @@ impl DaemonClient {
             return Err(e);
         }
 
+        let inner_guard = self.inner.lock();
+        let mut ev = inner_guard.events.lock();
+        if let Some(sub) = ev.get_mut(id).filter(|s| Some(s.token) == token) {
+            sub.attached = true;
+        }
         Ok(rx)
     }
 
@@ -768,11 +791,13 @@ impl DaemonClient {
 
         // The daemon dropped the old connection's attachments with it: the
         // panes' subscribers hear nothing on this one until they are attached
-        // to it again (#1743).
+        // to it again (#1743). One whose own attach is still in flight
+        // (`attach_with`) is not: that attach replays its history.
         let subscribers: Vec<(String, u64)> = inner
             .events
             .lock()
             .iter()
+            .filter(|(_, s)| s.attached)
             .map(|(id, s)| (id.clone(), s.token))
             .collect();
         let events = Arc::clone(&inner.events);
@@ -872,15 +897,7 @@ impl DaemonClient {
                 let _ = self.try_reconnect();
             }
         }
-        let resp = self.request(payload)?;
-
-        if let Some(msg) = resp["message"].as_str() {
-            if resp["type"].as_str() == Some("error") {
-                return Err(AppError::Other(format!("daemon error: {msg}")));
-            }
-        }
-
-        Ok(resp)
+        self.request(payload).and_then(daemon_answer)
     }
 
     /// Sends a request on the current connection, without healing it, and
@@ -923,6 +940,16 @@ impl DaemonClient {
         rx.recv_timeout(std::time::Duration::from_secs(5))
             .map_err(|_| AppError::Other("daemon response timeout".into()))
     }
+}
+
+/// The daemon's answer to a request, an `error` answer as an `Err`.
+fn daemon_answer(resp: Value) -> AppResult<Value> {
+    if let Some(msg) = resp["message"].as_str() {
+        if resp["type"].as_str() == Some("error") {
+            return Err(AppError::Other(format!("daemon error: {msg}")));
+        }
+    }
+    Ok(resp)
 }
 
 // ---------------------------------------------------------------------------
@@ -1593,6 +1620,80 @@ mod tests {
         assert!(!text.contains("BEFORE_2"), "the pane's history was replayed into it");
         assert!(text.contains("GAP_7"), "the newest of the missed output is missing: {text:?}");
         assert!(text.contains("AFTER_5"), "the pane stopped updating after the reconnect");
+    }
+
+    /// #1743 review: an attach made on a broken connection heals it first,
+    /// and that heal must not re-attach the subscriber the attach just
+    /// registered. Otherwise the pane hears `Reattaching` and an early
+    /// `ReplayDone`, and its own replay then arrives as live output.
+    #[test]
+    #[serial]
+    fn an_attach_that_heals_the_connection_gets_its_history_once() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        std::env::set_var("HOME", home);
+        let base = home.join(".octopush");
+        fs::create_dir_all(&base).unwrap();
+        let sock_path = base.join("pty-server.sock");
+
+        let mut daemon = start_daemon_process(home);
+        assert!(
+            wait_for_socket(&sock_path, Duration::from_secs(5)),
+            "daemon socket did not appear"
+        );
+        let client = DaemonClient::connect_to(sock_path.to_str().unwrap()).unwrap();
+
+        let env = HashMap::new();
+        client.spawn("tc-reopen", "/tmp", &env, Some("/bin/sh"), 24, 80).expect("spawn");
+        let first = client.attach("tc-reopen", 0).expect("attach");
+        client.write("tc-reopen", b"echo HIST_$((1+1))\n").expect("write");
+        assert!(
+            saw_data_containing(&first, "HIST_2", Duration::from_secs(5)),
+            "expected output before the drop"
+        );
+
+        client
+            .inner
+            .lock()
+            .stream
+            .as_ref()
+            .unwrap()
+            .shutdown(std::net::Shutdown::Both)
+            .unwrap();
+        wait_broken(&client);
+
+        // The pane is opened again while the connection is down.
+        let rx = client.attach("tc-reopen", 0).expect("attach on a broken connection");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut got = Vec::new();
+        while std::time::Instant::now() < deadline {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(100)) {
+                got.push(ev);
+            }
+        }
+
+        client.kill("tc-reopen", "KILL").ok();
+        daemon.kill().ok();
+
+        assert!(
+            !got.iter().any(|e| matches!(e, TermEvent::Reattaching)),
+            "the attach's own subscriber was re-attached: {got:?}"
+        );
+        let dones: Vec<usize> = got
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| matches!(e, TermEvent::ReplayDone))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(dones.len(), 1, "expected exactly one replay_done: {got:?}");
+        let history: String = got[..dones[0]]
+            .iter()
+            .filter_map(|e| match e {
+                TermEvent::Data { bytes, .. } => Some(String::from_utf8_lossy(bytes).into_owned()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(history.matches("HIST_2").count(), 1, "the history must arrive once, as history: {history:?}");
     }
 
     /// A reconnect that reaches a new daemon, which no longer runs the
