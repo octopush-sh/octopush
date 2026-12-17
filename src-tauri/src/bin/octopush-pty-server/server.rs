@@ -534,7 +534,7 @@ fn cmd_attach(
     state: &SharedState,
     tx: ClientSender,
 ) -> ResponsePayload {
-    let AttachParams { id, since_seq } = params;
+    let AttachParams { id, since_seq, ring_only } = params;
     let since = since_seq.unwrap_or(0);
 
     // Clone tx for replaying backlog; the original is given to the session.
@@ -558,9 +558,9 @@ fn cmd_attach(
     // shell printed in between, and the client sees live output before its
     // history. The channel is unbounded, so queuing never blocks the lock.
     let mut st = state.lock();
-    let replay = {
+    let (replay, next_seq) = {
         st.touch();
-        let (oldest, backlog) = match st.sessions.get_mut(&id) {
+        let (oldest, backlog, next_seq) = match st.sessions.get_mut(&id) {
             None => {
                 return ResponsePayload::Error {
                     message: format!("terminal {id} not found"),
@@ -568,6 +568,7 @@ fn cmd_attach(
             }
             Some(sess) => {
                 let oldest = sess.ring_oldest_seq();
+                let next_seq = sess.current_seq();
                 // Attaching registers the live client; from here on new output
                 // is delivered live (seq >= current).
                 let backlog = sess.attach(tx, since);
@@ -575,13 +576,14 @@ fn cmd_attach(
                 // reattach redraw (and any already-parked TUI) doesn't fire a
                 // spurious alert. See `Session::on_attach`.
                 sess.on_attach();
-                (oldest, backlog)
+                (oldest, backlog, next_seq)
             }
         };
 
         // A gap exists when the client requests a seq older than what the ring
-        // still holds — then we must replay from the disk log instead.
-        if since < oldest {
+        // still holds — then we must replay from the disk log instead, unless
+        // the client asked for the ring only (`backlog` is then all of it).
+        let replay = if since < oldest && !ring_only {
             let bytes = match read_pty_log(&id) {
                 Ok(b) => b,
                 Err(e) => {
@@ -594,10 +596,11 @@ fn cmd_attach(
         } else {
             debug!(id = %id, since_seq = since, ring_oldest = oldest, backlog_len = backlog.len(), "attached client for ring replay");
             Replay::Ring(backlog)
-        }
+        };
+        (replay, next_seq)
     };
 
-    queue_replay(&id, reqid, replay, &replay_tx);
+    queue_replay(&id, reqid, replay, next_seq, &replay_tx);
     drop(st);
 
     // Return SentDirectly so handle_connection doesn't send a duplicate Ok{}.
@@ -606,8 +609,9 @@ fn cmd_attach(
 
 /// Queues an attach's answer for its client: `Ok`, then the history, then
 /// `replay_done`. [`cmd_attach`] calls it under the state lock, before any
-/// live chunk can reach the client.
-fn queue_replay(id: &str, reqid: Option<u64>, replay: Replay, replay_tx: &ClientSender) {
+/// live chunk can reach the client. `next_seq` is the seq live output starts
+/// at.
+fn queue_replay(id: &str, reqid: Option<u64>, replay: Replay, next_seq: u64, replay_tx: &ClientSender) {
     let id = id.to_string();
     // Send Ok{} FIRST (with reqid echoed) so the client's send_recv call sees
     // it before any events.
@@ -651,7 +655,7 @@ fn queue_replay(id: &str, reqid: Option<u64>, replay: Replay, replay_tx: &Client
 
     // End of history for this attachment: everything after this is live
     // output. See `Event::ReplayDone`.
-    let done = crate::protocol::Event::ReplayDone { id: id.clone() };
+    let done = crate::protocol::Event::ReplayDone { id: id.clone(), next_seq };
     let _ = replay_tx.send(done.to_line());
 }
 

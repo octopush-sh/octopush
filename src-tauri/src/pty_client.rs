@@ -59,6 +59,11 @@ pub enum TermEvent {
     /// `Data` after this is live output. Daemons that predate the marker never
     /// send it — see `pty_manager::start_reader_thread` for the fail-safe.
     ReplayDone,
+    /// The connection to the daemon was re-established and this subscriber
+    /// is being attached to it again (#1743): every `Data` until the next
+    /// `ReplayDone` is history, the output missed while the connection was
+    /// down included. Sent by this client, never by the daemon.
+    Reattaching,
 }
 
 /// The PTY's foreground job, as the daemon reports it on `foreground`
@@ -161,17 +166,38 @@ type ReqMap = HashMap<u64, stdmpsc::SyncSender<Value>>;
 /// attach. A re-attach (terminal reopened) *replaces* the prior subscriber;
 /// keeping a list here would fan every byte out to stale receivers from
 /// previous attaches and duplicate the rendered output.
-<<<<<<< HEAD
+///
+/// The reader thread is shared by every terminal and must never wait on
+/// one, and a subscriber goes only when its receiver does (#1739): a
+/// bounded channel whose subscriber fell behind for a moment (a burst of
+/// `git` progress while a pane's forwarder waited) used to be dropped for
+/// good, freezing the pane mid-output while the shell ran on.
 type EventMap = HashMap<String, Subscriber>;
 
 /// The current attach of one terminal.
 struct Subscriber {
-    tx: stdmpsc::SyncSender<TermEvent>,
+    sink: Sink,
     /// Tells this attach from a later one of the same terminal.
     token: u64,
-    /// The seq after the last ring chunk delivered: where a re-attach on a
-    /// new connection picks up (#1743). `None` until one arrives.
+    /// Where a re-attach on a new connection picks up (#1743): the seq after
+    /// the last chunk delivered, or the `next_seq` of the last `replay_done`
+    /// if that is later. `None` until either arrives.
     resume_seq: Option<u64>,
+    /// Re-attached after a reconnect, its replay not done yet: the daemon's
+    /// disk-log chunks are history the pane already shows, so they are
+    /// dropped (a daemon that predates `ring_only` still sends them).
+    reattaching: bool,
+}
+
+/// Where one terminal's events go.
+enum Sink {
+    /// A reader that drains as events come (a pane's forwarder, a Talk
+    /// background process's reader): unbounded, never loses an event.
+    Stream(stdmpsc::Sender<TermEvent>),
+    /// A capture that may sit unread for a long time (Talk's shell between
+    /// two commands, while a job it left running prints): it keeps the
+    /// newest events within its limits ([`CaptureRx`]).
+    Capture(CaptureTx),
 }
 
 /// Seqs from here up are the daemon's disk-log replay chunks, numbered down
@@ -182,47 +208,51 @@ const DISK_REPLAY_SEQS: u64 = u64::MAX / 2;
 static NEXT_SUBSCRIBER: AtomicU64 = AtomicU64::new(1);
 
 impl Subscriber {
-    /// Where a re-attach asks the daemon to start: right after the last
-    /// chunk this attach saw. Without one, `u64::MAX` asks for live output
-    /// only, so the history the pane already shows is not replayed into it.
+    fn new(sink: Sink) -> Self {
+        let token = NEXT_SUBSCRIBER.fetch_add(1, Ordering::Relaxed);
+        Subscriber { sink, token, resume_seq: None, reattaching: false }
+    }
+
+    /// Hand `event` over; false once the receiver is gone.
+    fn deliver(&self, event: TermEvent) -> bool {
+        match &self.sink {
+            Sink::Stream(tx) => tx.send(event).is_ok(),
+            Sink::Capture(tx) => tx.push(event),
+        }
+    }
+
+    /// Where a re-attach asks the daemon to start: right after what this
+    /// attach saw. Without it, `u64::MAX` asks for live output only, so the
+    /// history the pane already shows is not replayed into it.
     fn resume_from(&self) -> u64 {
         self.resume_seq.unwrap_or(u64::MAX)
+    }
+
+    fn resume_at(&mut self, seq: u64) {
+        self.resume_seq = Some(self.resume_seq.map_or(seq, |r| r.max(seq)));
     }
 
     /// Notes a delivered chunk's seq.
     fn delivered(&mut self, seq: u64) {
         if seq < DISK_REPLAY_SEQS {
-            self.resume_seq = Some(self.resume_seq.map_or(seq + 1, |r| r.max(seq + 1)));
+            self.resume_at(seq + 1);
         }
-||||||| 762abd72
-type EventMap = HashMap<String, stdmpsc::SyncSender<TermEvent>>;
-=======
-///
-/// The reader thread is shared by every terminal and must never wait on
-/// one, and a subscriber goes only when its receiver does (#1739): a
-/// bounded channel whose subscriber fell behind for a moment (a burst of
-/// `git` progress while a pane's forwarder waited) used to be dropped for
-/// good, freezing the pane mid-output while the shell ran on.
-type EventMap = HashMap<String, Subscriber>;
+    }
 
-/// Where one terminal's events go.
-enum Subscriber {
-    /// A reader that drains as events come (a pane's forwarder, a Talk
-    /// background process's reader): unbounded, never loses an event.
-    Stream(stdmpsc::Sender<TermEvent>),
-    /// A capture that may sit unread for a long time (Talk's shell between
-    /// two commands, while a job it left running prints): it keeps the
-    /// newest events within its limits ([`CaptureRx`]).
-    Capture(CaptureTx),
-}
-
-impl Subscriber {
-    /// Hand `event` over; false once the receiver is gone.
-    fn deliver(&self, event: TermEvent) -> bool {
-        match self {
-            Subscriber::Stream(tx) => tx.send(event).is_ok(),
-            Subscriber::Capture(tx) => tx.push(event),
+    /// Notes the end of a replay: everything before `next_seq` (absent from
+    /// a daemon that predates it) was replayed, whether from the ring or
+    /// from the disk log.
+    fn replay_done(&mut self, next_seq: Option<u64>) {
+        self.reattaching = false;
+        if let Some(next) = next_seq.filter(|n| *n < DISK_REPLAY_SEQS) {
+            self.resume_at(next);
         }
+    }
+
+    /// Whether `event` is disk-log history arriving during a re-attach,
+    /// which the pane already shows.
+    fn drops(&self, event: &TermEvent) -> bool {
+        self.reattaching && matches!(event, TermEvent::Data { seq, .. } if *seq >= DISK_REPLAY_SEQS)
     }
 }
 
@@ -230,14 +260,14 @@ impl Subscriber {
 /// then ends), and return its receiver.
 fn subscribe(events: &Mutex<EventMap>, id: &str) -> stdmpsc::Receiver<TermEvent> {
     let (tx, rx) = stdmpsc::channel::<TermEvent>();
-    events.lock().insert(id.to_string(), Subscriber::Stream(tx));
+    events.lock().insert(id.to_string(), Subscriber::new(Sink::Stream(tx)));
     rx
 }
 
 /// [`subscribe`] for a capture that keeps at most `limits` of unread events.
 fn subscribe_capture(events: &Mutex<EventMap>, id: &str, limits: CaptureLimits) -> CaptureRx {
     let (tx, rx) = capture_channel(limits);
-    events.lock().insert(id.to_string(), Subscriber::Capture(tx));
+    events.lock().insert(id.to_string(), Subscriber::new(Sink::Capture(tx)));
     rx
 }
 
@@ -376,7 +406,6 @@ impl Drop for CaptureRx {
         st.gone = true;
         st.queue.clear();
         st.bytes = 0;
->>>>>>> origin/main
     }
 }
 
@@ -410,6 +439,8 @@ pub struct DaemonClient {
     reader_generation: Arc<AtomicU64>,
     /// The daemon's features, read once per connection (`daemon_features`).
     features: Mutex<FeatureCache>,
+    /// Held for a whole heal (`send_request`), so only one runs at a time.
+    heal: Mutex<()>,
 }
 
 impl DaemonClient {
@@ -440,6 +471,7 @@ impl DaemonClient {
             next_reqid: AtomicU64::new(1),
             reader_generation: Arc::new(AtomicU64::new(0)),
             features: Mutex::new(FeatureCache::default()),
+            heal: Mutex::new(()),
         })
     }
 
@@ -467,6 +499,7 @@ impl DaemonClient {
             next_reqid: AtomicU64::new(1),
             reader_generation: Arc::clone(&reader_generation),
             features: Mutex::new(FeatureCache::default()),
+            heal: Mutex::new(()),
         });
 
         // Start reader thread (generation 0 — the value the counter holds).
@@ -597,19 +630,8 @@ impl DaemonClient {
         // of duplicating every byte (see EventMap docs).
         let rx = {
             let inner_guard = self.inner.lock();
-<<<<<<< HEAD
-            let mut ev = inner_guard.events.lock();
-            let token = NEXT_SUBSCRIBER.fetch_add(1, Ordering::Relaxed);
-            ev.insert(id.to_string(), Subscriber { tx, token, resume_seq: None });
-        }
-||||||| 762abd72
-            let mut ev = inner_guard.events.lock();
-            ev.insert(id.to_string(), tx);
-        }
-=======
             subscribe(&inner_guard.events)
         };
->>>>>>> origin/main
 
         let resp = self.send_request(serde_json::json!({
             "method": "attach",
@@ -747,11 +769,11 @@ impl DaemonClient {
         // The daemon dropped the old connection's attachments with it: the
         // panes' subscribers hear nothing on this one until they are attached
         // to it again (#1743).
-        let subscribers: Vec<(String, u64, u64)> = inner
+        let subscribers: Vec<(String, u64)> = inner
             .events
             .lock()
             .iter()
-            .map(|(id, s)| (id.clone(), s.token, s.resume_from()))
+            .map(|(id, s)| (id.clone(), s.token))
             .collect();
         let events = Arc::clone(&inner.events);
         drop(inner);
@@ -760,23 +782,39 @@ impl DaemonClient {
         Ok(())
     }
 
-    /// Attaches each `(id, token, since_seq)` subscriber to the current
-    /// connection, from the seq after the last chunk it saw, so a pane picks
-    /// up where it left off without its history again. A subscriber replaced
-    /// meanwhile (its token changed) is left to its newer attach. A terminal
-    /// the daemon no longer knows (a reconnect that reached a new daemon) ends
-    /// its subscriber with an `Error`, which the pane shows as an exit. On a
-    /// connection failure the rest wait for the next reconnect.
-    fn reattach_subscribers(&self, events: &Mutex<EventMap>, subscribers: Vec<(String, u64, u64)>) {
-        let current = |id: &str, token: u64| events.lock().get(id).is_some_and(|s| s.token == token);
-        for (id, token, since_seq) in subscribers {
-            if !current(&id, token) {
-                continue;
-            }
+    /// Attaches each `(id, token)` subscriber to the current connection from
+    /// where it left off ([`Subscriber::resume_from`]), so a pane keeps
+    /// updating without its history again. The subscriber first gets
+    /// [`TermEvent::Reattaching`]: what the attach replays is output the pane
+    /// missed while the connection was down, and it is history, not live
+    /// output (no clipboard writes from it). The attach asks for `ring_only`:
+    /// if the shell printed more than the ring holds meanwhile, the daemon
+    /// sends what the ring still has instead of the whole disk log, and a
+    /// daemon that predates `ring_only` has its disk-log chunks dropped
+    /// ([`Subscriber::drops`]). A subscriber replaced meanwhile (its token
+    /// changed) is left to its newer attach. A terminal the daemon no longer
+    /// knows (a reconnect that reached a new daemon) ends its subscriber with
+    /// an `Error`, which the pane shows as an exit. On a connection failure
+    /// the rest wait for the next reconnect.
+    fn reattach_subscribers(&self, events: &Mutex<EventMap>, subscribers: Vec<(String, u64)>) {
+        for (id, token) in subscribers {
+            let since_seq = {
+                let mut ev = events.lock();
+                let Some(sub) = ev.get_mut(&id).filter(|s| s.token == token) else {
+                    continue;
+                };
+                sub.reattaching = true;
+                if !sub.deliver(TermEvent::Reattaching) {
+                    ev.remove(&id);
+                    continue;
+                }
+                sub.resume_from()
+            };
             let resp = self.request(serde_json::json!({
                 "method": "attach",
                 "id": &id,
                 "since_seq": since_seq,
+                "ring_only": true,
             }));
             match resp {
                 Ok(resp) if resp["type"].as_str() == Some("error") => {
@@ -788,7 +826,7 @@ impl DaemonClient {
                     let mut ev = events.lock();
                     if ev.get(&id).is_some_and(|s| s.token == token) {
                         if let Some(s) = ev.remove(&id) {
-                            let _ = s.tx.try_send(TermEvent::Error { message });
+                            let _ = s.deliver(TermEvent::Error { message });
                         }
                     }
                 }
@@ -821,9 +859,18 @@ impl DaemonClient {
         // reconnects the socket. We read the flag into a local first so the
         // lock is released before calling `try_reconnect` (parking_lot's Mutex
         // is not reentrant).
-        let is_broken = self.inner.lock().broken.load(Ordering::SeqCst);
-        if is_broken {
-            let _ = self.try_reconnect();
+        //
+        // One heal at a time: two threads that both saw `broken` would each
+        // reconnect and re-attach every pane, sending the missed output twice
+        // and leaving the first heal's in-flight requests to time out on its
+        // superseded reader. The second waits for the first, then finds the
+        // connection healed.
+        let is_broken = || self.inner.lock().broken.load(Ordering::SeqCst);
+        if is_broken() {
+            let _heal = self.heal.lock();
+            if is_broken() {
+                let _ = self.try_reconnect();
+            }
         }
         let resp = self.request(payload)?;
 
@@ -946,39 +993,28 @@ fn run_reader(
                 _ => continue,
             };
 
-<<<<<<< HEAD
-            // Route to the single current subscriber for this id. If the
-            // channel is gone (the receiver was dropped — i.e. superseded by a
-            // newer attach, or the pane unmounted), remove the dead entry.
-            let seq = match &event {
-                TermEvent::Data { seq, .. } => Some(*seq),
-                _ => None,
-            };
-||||||| 762abd72
-            // Route to the single current subscriber for this id. If the
-            // channel is gone (the receiver was dropped — i.e. superseded by a
-            // newer attach, or the pane unmounted), remove the dead entry.
-=======
             // Route to the single current subscriber for this id. The send
             // fails only when the channel is gone (the receiver was dropped —
             // i.e. superseded by a newer attach, or the pane unmounted): then
             // remove the dead entry. Never for a subscriber that is merely
-            // behind (#1739, see `EventMap`).
->>>>>>> origin/main
+            // behind (#1739, see `EventMap`). The subscriber notes how far it
+            // got, for a re-attach after a reconnect (#1743).
+            let seq = match &event {
+                TermEvent::Data { seq, .. } => Some(*seq),
+                _ => None,
+            };
+            let replay_done = matches!(event, TermEvent::ReplayDone);
             let mut ev_map = events.lock();
-<<<<<<< HEAD
             if let Some(sub) = ev_map.get_mut(&id) {
-                if sub.tx.try_send(event).is_err() {
-||||||| 762abd72
-            if let Some(sender) = ev_map.get(&id) {
-                if sender.try_send(event).is_err() {
-=======
-            if let Some(sender) = ev_map.get(&id) {
-                if !sender.deliver(event) {
->>>>>>> origin/main
+                if sub.drops(&event) {
+                    continue;
+                }
+                if !sub.deliver(event) {
                     ev_map.remove(&id);
                 } else if let Some(seq) = seq {
                     sub.delivered(seq);
+                } else if replay_done {
+                    sub.replay_done(v["next_seq"].as_u64());
                 }
             }
         } else if v["type"].is_string() {
@@ -1244,8 +1280,8 @@ mod tests {
                 Ok(TermEvent::Foreground { .. }) => {
                     // Foreground busy transitions — not under test here.
                 }
-                Ok(TermEvent::ReplayDone) => {
-                    // End-of-replay marker — not under test here.
+                Ok(TermEvent::ReplayDone) | Ok(TermEvent::Reattaching) => {
+                    // Replay markers — not under test here.
                 }
                 Err(_) => {}
             }
@@ -1484,6 +1520,81 @@ mod tests {
         assert!(!after.contains("BEFORE_2"), "the re-attach replayed history the pane already shows: {after:?}");
     }
 
+    /// #1743 review: while the connection is down the shell prints more than
+    /// the daemon's 64 KiB ring holds. The re-attach must not feed the disk
+    /// log (the pane's whole history) back into the pane: the pane is told
+    /// it is re-attaching, gets the newest of the missed output from the
+    /// ring, then `ReplayDone`, then live output.
+    #[test]
+    #[serial]
+    fn reconnect_after_more_than_the_ring_holds_replays_no_disk_history() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        std::env::set_var("HOME", home);
+        let base = home.join(".octopush");
+        fs::create_dir_all(&base).unwrap();
+        let sock_path = base.join("pty-server.sock");
+
+        let mut daemon = start_daemon_process(home);
+        assert!(
+            wait_for_socket(&sock_path, Duration::from_secs(5)),
+            "daemon socket did not appear"
+        );
+        let client = DaemonClient::connect_to(sock_path.to_str().unwrap()).unwrap();
+
+        let env = HashMap::new();
+        client.spawn("tc-gap", "/tmp", &env, Some("/bin/sh"), 24, 80).expect("spawn");
+        let rx = client.attach("tc-gap", 0).expect("attach");
+        // ~170 KB of output, printed once the connection is down.
+        client
+            .write("tc-gap", b"echo BEFORE_$((1+1)); sleep 2; seq 1 30000; echo GAP_$((3+4))\n")
+            .expect("write");
+        assert!(
+            saw_data_containing(&rx, "BEFORE_2", Duration::from_secs(5)),
+            "expected output before the drop"
+        );
+        drain(&rx);
+
+        client
+            .inner
+            .lock()
+            .stream
+            .as_ref()
+            .unwrap()
+            .shutdown(std::net::Shutdown::Both)
+            .unwrap();
+        wait_broken(&client);
+        std::thread::sleep(Duration::from_secs(4));
+
+        client.write("tc-gap", b"echo AFTER_$((2+3))\n").expect("write after reconnect");
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        let mut got = Vec::new();
+        let mut text = String::new();
+        while std::time::Instant::now() < deadline && !text.contains("AFTER_5") {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(100)) {
+                if let TermEvent::Data { bytes, .. } = &ev {
+                    text.push_str(&String::from_utf8_lossy(bytes));
+                }
+                got.push(ev);
+            }
+        }
+
+        client.kill("tc-gap", "KILL").ok();
+        daemon.kill().ok();
+
+        let reattaching = got.iter().position(|e| matches!(e, TermEvent::Reattaching));
+        let done = got.iter().position(|e| matches!(e, TermEvent::ReplayDone));
+        assert!(reattaching.is_some(), "the pane was never told it is re-attaching: {got:?}");
+        assert!(done > reattaching, "no replay_done after the re-attach");
+        assert!(
+            !got.iter().any(|e| matches!(e, TermEvent::Data { seq, .. } if *seq >= DISK_REPLAY_SEQS)),
+            "the re-attach replayed the disk log into the pane"
+        );
+        assert!(!text.contains("BEFORE_2"), "the pane's history was replayed into it");
+        assert!(text.contains("GAP_7"), "the newest of the missed output is missing: {text:?}");
+        assert!(text.contains("AFTER_5"), "the pane stopped updating after the reconnect");
+    }
+
     /// A reconnect that reaches a new daemon, which no longer runs the
     /// pane's terminal, ends the pane's subscriber instead of leaving it
     /// silent forever.
@@ -1545,8 +1656,8 @@ mod tests {
     /// it asks for live output only.
     #[test]
     fn a_subscriber_resumes_after_its_last_ring_chunk() {
-        let (tx, _rx) = stdmpsc::sync_channel(1);
-        let mut sub = Subscriber { tx, token: 1, resume_seq: None };
+        let (tx, _rx) = stdmpsc::channel();
+        let mut sub = Subscriber::new(Sink::Stream(tx));
         assert_eq!(sub.resume_from(), u64::MAX);
         sub.delivered(u64::MAX - 3);
         assert_eq!(sub.resume_from(), u64::MAX);
@@ -1555,6 +1666,62 @@ mod tests {
         assert_eq!(sub.resume_from(), 8);
         sub.delivered(u64::MAX - 1);
         assert_eq!(sub.resume_from(), 8);
+    }
+
+    /// #1743 review: a pane whose history came only from the disk log still
+    /// resumes where it left off: `replay_done` says where live output
+    /// starts. A daemon that predates `next_seq` leaves the resume point as
+    /// it was.
+    #[test]
+    fn a_subscriber_resumes_where_its_replay_said_live_output_starts() {
+        let (tx, _rx) = stdmpsc::channel();
+        let mut sub = Subscriber::new(Sink::Stream(tx));
+        sub.delivered(u64::MAX - 2);
+        sub.delivered(u64::MAX - 1);
+        sub.replay_done(Some(40));
+        assert_eq!(sub.resume_from(), 40);
+        sub.delivered(40);
+        assert_eq!(sub.resume_from(), 41);
+        sub.replay_done(None);
+        assert_eq!(sub.resume_from(), 41);
+        // An older `next_seq` never moves it back.
+        sub.replay_done(Some(12));
+        assert_eq!(sub.resume_from(), 41);
+    }
+
+    /// #1743 review: while a subscriber is re-attached after a reconnect, the
+    /// daemon's disk-log chunks (history the pane already shows, from a
+    /// daemon that predates `ring_only`) never reach it; ring chunks (output
+    /// it missed) and live output do. After its `replay_done`, a later
+    /// attach's disk replay is delivered as usual.
+    #[test]
+    fn a_reattach_drops_disk_history_until_its_replay_is_done() {
+        let events: Arc<Mutex<EventMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let rx = subscribe(&events, "pane");
+        events.lock().get_mut("pane").unwrap().reattaching = true;
+        route_lines(
+            &events,
+            [
+                data_line("pane", u64::MAX - 2, b"old-1"),
+                data_line("pane", u64::MAX - 1, b"old-2"),
+                data_line("pane", 9, b"missed"),
+                serde_json::json!({ "event": "replay_done", "id": "pane", "next_seq": 10 }),
+                data_line("pane", 10, b"live"),
+                data_line("pane", u64::MAX - 1, b"disk-after"),
+            ],
+        );
+        let got: Vec<String> = rx
+            .try_iter()
+            .filter_map(|ev| match ev {
+                TermEvent::Data { bytes, .. } => Some(String::from_utf8(bytes).unwrap()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(got, ["missed", "live", "disk-after"]);
+        let map = events.lock();
+        let sub = map.get("pane").unwrap();
+        assert!(!sub.reattaching);
+        assert_eq!(sub.resume_from(), 11);
     }
 
     /// Helper: drain any pending events on a receiver (non-blocking-ish).

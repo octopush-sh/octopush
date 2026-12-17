@@ -1121,6 +1121,88 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // Test: a `ring_only` attach never replays the disk log, and every
+    // `replay_done` says where live output starts.
+    //
+    // #1743 review: the app's re-attach after a reconnect asks from the seq
+    // after the last chunk the pane saw. When the shell printed more than the
+    // ring holds meanwhile, a plain attach replays the whole disk log, which
+    // the pane already shows; `ring_only` sends what the ring holds instead.
+    // -----------------------------------------------------------------------
+    #[test]
+    #[serial]
+    fn ring_only_attach_replays_no_disk_log() {
+        let _lock = test_lock();
+        let (_home, base) = isolated_home();
+        let sock_path = base.join("test-ring-only.sock");
+        let (_state, _handle) = start_daemon_on(sock_path.clone(), Duration::from_secs(3600));
+
+        // Far more than the 64 KiB ring, then quiet. `-l` is ignored.
+        let script = base.join("flood.sh");
+        fs::write(&script, "#!/bin/sh\necho FIRST_MARK\nseq 1 30000\necho LAST_MARK\nexec sleep 100\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let (mut ctrl_w, mut ctrl_r) = connect(&sock_path, Duration::from_secs(5));
+        let spawn_req = serde_json::json!({
+            "method": "spawn", "id": "t-ring",
+            "cwd": "/tmp", "env": {}, "shell": script.to_str().unwrap(), "rows": 24, "cols": 80
+        });
+        let resp = send_recv(&mut ctrl_w, &mut ctrl_r, &spawn_req.to_string());
+        assert_eq!(resp["type"], "spawned", "spawn: {resp}");
+        std::thread::sleep(Duration::from_secs(2));
+
+        // Attaches from seq 1 (long gone from the ring); returns the replayed
+        // text, the highest replayed seq and `replay_done`'s `next_seq`.
+        let attach = |ring_only: bool| -> (String, u64, u64) {
+            let (mut w, mut r) = connect(&sock_path, Duration::from_secs(10));
+            let ar = send_recv(&mut w, &mut r, &serde_json::json!({
+                "method": "attach", "id": "t-ring", "since_seq": 1, "ring_only": ring_only
+            }).to_string());
+            assert_eq!(ar["type"], "ok", "attach: {ar}");
+            let mut text = String::new();
+            let mut last_seq = 0;
+            loop {
+                let mut line = String::new();
+                match r.read_line(&mut line) {
+                    Ok(0) | Err(_) => panic!("no replay_done (ring_only: {ring_only})"),
+                    Ok(_) => {}
+                }
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else { continue };
+                if v["event"] == "replay_done" {
+                    let next = v["next_seq"].as_u64().expect("replay_done carries next_seq");
+                    return (text, last_seq, next);
+                }
+                if v["event"] == "data" {
+                    let seq = v["seq"].as_u64().unwrap();
+                    if seq < u64::MAX / 2 {
+                        last_seq = last_seq.max(seq);
+                    } else {
+                        assert!(!ring_only, "a ring_only attach replayed a disk-log chunk");
+                    }
+                    let b = base64::engine::general_purpose::STANDARD
+                        .decode(v["bytes"].as_str().unwrap_or(""))
+                        .unwrap_or_default();
+                    text.push_str(&String::from_utf8_lossy(&b));
+                }
+            }
+        };
+
+        let (ring, last_seq, next_seq) = attach(true);
+        assert!(ring.contains("LAST_MARK"), "the ring's newest output is missing");
+        assert!(!ring.contains("FIRST_MARK"), "a ring_only attach replayed history older than the ring");
+        assert_eq!(next_seq, last_seq + 1, "next_seq is not where live output starts");
+
+        // Without it, the disk log (the whole history) is replayed, as before.
+        let (disk, _, _) = attach(false);
+        assert!(disk.contains("FIRST_MARK") && disk.contains("LAST_MARK"));
+
+        send_recv(&mut ctrl_w, &mut ctrl_r,
+            &serde_json::json!({ "method": "remove", "id": "t-ring" }).to_string());
+    }
+
+    // -----------------------------------------------------------------------
     // Test 5: disk_log_rotation
     //
     // Write >1 MiB to a PTY log; assert the file is capped and the most
