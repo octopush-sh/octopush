@@ -989,6 +989,7 @@ The flagship feature: compose pipelines of stages (each an AI agent with a role/
 - **Idle auto-exit** — Exits when zero live PTYs AND zero clients for `OCTOPUSH_PTY_AUTO_EXIT_SECS` (default 3600s). _Support:_ `server.rs` idle thread.
 - **Clean shutdown + crash recovery** — SIGTERM/SIGINT removes pid/socket; a stale socket is unlinked on startup; orphan scrollback logs swept. _Support:_ `main.rs`, `storage.rs`.
 - **fd-limit raising** — Raises `RLIMIT_NOFILE` so terminal spawns don't fail with EMFILE. _Support:_ `main.rs::raise_fd_limit`.
+- **Per-terminal input queue** — Each terminal's input goes through its own `pty-writer-<id>` thread, which owns the PTY writer. `write` only queues the bytes and answers at once; no lock is held across a PTY write. A program that stops reading its input (stopped with Ctrl+Z, busy, a big paste into a slow TUI) backs up its own terminal only: input, resize, spawn and attach for every other terminal carry on. Once 1 MiB is waiting (`INPUT_QUEUE_CAP`), further writes to that terminal are refused with an error; a single larger paste is still taken when nothing is waiting. _Support:_ `session.rs::PtyInput`, `server.rs::cmd_write`.
 - **Daemon log** — `~/.octopush/pty-server.log`, rotated at 5 MiB. _Support:_ `storage.rs`.
 
 ### Daemon socket protocol

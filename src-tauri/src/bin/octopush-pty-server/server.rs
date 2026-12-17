@@ -4,7 +4,7 @@ use crate::protocol::{
     AttachParams, DetachParams, KillParams, RemoveParams, Request, RequestPayload, ResizeParams,
     Response, ResponsePayload, SpawnParams, TerminalInfo, WriteParams,
 };
-use crate::session::{ClientSender, PtyHandles, Session, TerminalId};
+use crate::session::{ClientSender, InputRefused, PtyHandles, PtyInput, Session, TerminalId};
 use crate::storage::{delete_pty_log, read_pty_log};
 use anyhow::Result;
 use base64::Engine as _;
@@ -423,9 +423,19 @@ fn cmd_spawn(params: SpawnParams, state: &SharedState, _tx: ClientSender) -> Res
         }
     };
 
+    let input = match PtyInput::spawn(&id, writer) {
+        Ok(i) => i,
+        Err(e) => {
+            warn!(id = %id, error = %e, "spawn failed at the writer thread");
+            return ResponsePayload::Error {
+                message: format!("writer thread: {e}"),
+            };
+        }
+    };
+
     let handles = Arc::new(Mutex::new(PtyHandles {
         master: pair.master,
-        writer,
+        input,
         child,
     }));
 
@@ -650,22 +660,30 @@ fn cmd_write(params: WriteParams, state: &SharedState) -> ResponsePayload {
         }
     };
 
-    let st = state.lock();
-    match st.handles.get(&params.id) {
+    // Only the session's input queue is taken under the locks. The bytes go
+    // through its writer thread, so a program that stops reading backs up its
+    // own input and never the daemon's lock or this connection (#1741).
+    let input = {
+        let st = state.lock();
+        st.handles.get(&params.id).map(|h| h.lock().input.clone())
+    };
+    match input {
         None => ResponsePayload::Error {
             message: format!("terminal {} not found", params.id),
         },
-        Some(h) => {
-            let mut hg = h.lock();
-            if let Err(e) = hg.writer.write_all(&data) {
-                ResponsePayload::Error {
-                    message: format!("write: {e}"),
-                }
-            } else {
-                let _ = hg.writer.flush();
-                ResponsePayload::Ok {}
-            }
-        }
+        Some(input) => match input.send(data) {
+            Ok(()) => ResponsePayload::Ok {},
+            Err(InputRefused::Full) => ResponsePayload::Error {
+                message: format!(
+                    "write: terminal {} is not reading its input; {} bytes are still waiting",
+                    params.id,
+                    input.pending()
+                ),
+            },
+            Err(InputRefused::Closed) => ResponsePayload::Error {
+                message: format!("write: terminal {} no longer takes input", params.id),
+            },
+        },
     }
 }
 

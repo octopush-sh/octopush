@@ -7,7 +7,7 @@ use portable_pty::{Child, MasterPty, PtySize};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -806,11 +806,83 @@ fn proc_total_cpu_ns(pid: i32) -> Option<u64> {
     }
 }
 
+/// Most input a session holds for its program before it refuses more (1 MiB).
+/// A single write larger than this is still taken when nothing is waiting, so
+/// one big paste always goes through.
+pub const INPUT_QUEUE_CAP: usize = 1024 * 1024;
+
+/// Why a session's input queue turned a write away.
+#[derive(Debug, PartialEq, Eq)]
+pub enum InputRefused {
+    /// [`INPUT_QUEUE_CAP`] bytes are already waiting: the program isn't reading.
+    Full,
+    /// The writer thread is gone: the PTY refused a write (the program exited).
+    Closed,
+}
+
+/// A session's input side. A dedicated `pty-writer-*` thread owns the PTY
+/// writer and drains a FIFO of chunks into it. A PTY write blocks once the
+/// program on the other end stops reading (stopped with Ctrl+Z, busy, a big
+/// paste into a slow TUI); on its own thread that block holds up this
+/// session's input only, never the daemon's lock or the client connection
+/// that sent it (the app sends every terminal's requests over one connection).
+#[derive(Clone)]
+pub struct PtyInput {
+    tx: std::sync::mpsc::Sender<Vec<u8>>,
+    /// Bytes queued or being written that the PTY has not taken yet.
+    pending: Arc<AtomicUsize>,
+}
+
+impl PtyInput {
+    pub fn spawn(id: &str, mut writer: Box<dyn Write + Send>) -> std::io::Result<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let pending = Arc::new(AtomicUsize::new(0));
+        let drained = Arc::clone(&pending);
+        let thread_id = id.to_string();
+        std::thread::Builder::new()
+            .name(format!("pty-writer-{id}"))
+            .spawn(move || {
+                // Ends when every sender is gone (the session's handles were
+                // dropped) or the PTY refuses a write (the program exited);
+                // either way the writer's fd closes with the thread.
+                while let Ok(chunk) = rx.recv() {
+                    let res = writer.write_all(&chunk).and_then(|_| writer.flush());
+                    drained.fetch_sub(chunk.len(), Ordering::AcqRel);
+                    if let Err(e) = res {
+                        debug!(id = %thread_id, error = %e, "pty write failed; input closed");
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self { tx, pending })
+    }
+
+    /// Queue `data` for the program without waiting for it to be read.
+    pub fn send(&self, data: Vec<u8>) -> Result<(), InputRefused> {
+        let len = data.len();
+        let before = self.pending.fetch_add(len, Ordering::AcqRel);
+        if before > 0 && before + len > INPUT_QUEUE_CAP {
+            self.pending.fetch_sub(len, Ordering::AcqRel);
+            return Err(InputRefused::Full);
+        }
+        if self.tx.send(data).is_err() {
+            self.pending.fetch_sub(len, Ordering::AcqRel);
+            return Err(InputRefused::Closed);
+        }
+        Ok(())
+    }
+
+    /// Bytes waiting for the program to read them.
+    pub fn pending(&self) -> usize {
+        self.pending.load(Ordering::Acquire)
+    }
+}
+
 /// Owned PTY handles held separately from the `Session` so we can take them
 /// out of the lock when starting the reader thread.
 pub struct PtyHandles {
     pub master: Box<dyn MasterPty + Send>,
-    pub writer: Box<dyn Write + Send>,
+    pub input: PtyInput,
     pub child: Box<dyn Child + Send + Sync>,
 }
 
@@ -1149,6 +1221,86 @@ mod tests {
             other => panic!("expected a job-only event, got {other:?}"),
         }
         assert!(sess.foreground_tick(Some(400), argv).is_none());
+    }
+
+    /// A writer that blocks like a PTY whose program stopped reading: each
+    /// write waits for a token on `gate`, then records what it took.
+    struct GatedWriter {
+        gate: std::sync::mpsc::Receiver<()>,
+        taken: Arc<std::sync::Mutex<Vec<u8>>>,
+    }
+
+    impl Write for GatedWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.gate
+                .recv()
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?;
+            self.taken.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn gated_input() -> (PtyInput, std::sync::mpsc::Sender<()>, Arc<std::sync::Mutex<Vec<u8>>>) {
+        let (open, gate) = std::sync::mpsc::channel();
+        let taken = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = GatedWriter { gate, taken: Arc::clone(&taken) };
+        (PtyInput::spawn("gated", Box::new(writer)).unwrap(), open, taken)
+    }
+
+    fn wait_until(what: &str, cond: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cond() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Input to a program that isn't reading is queued and the call returns
+    /// at once; the queue refuses more past its cap, and once the program
+    /// reads again everything arrives in order (#1741).
+    #[test]
+    fn input_queues_without_blocking_and_refuses_past_the_cap() {
+        let (input, open, taken) = gated_input();
+
+        let started = Instant::now();
+        input.send(b"first ".to_vec()).unwrap();
+        input.send(b"second".to_vec()).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1), "send waited for the writer");
+        assert_eq!(input.pending(), 12);
+
+        // Past the cap: refused, and the queue is unchanged.
+        assert_eq!(input.send(vec![b'x'; INPUT_QUEUE_CAP]), Err(InputRefused::Full));
+        assert_eq!(input.pending(), 12);
+
+        // The program reads again: both chunks arrive, in order.
+        open.send(()).unwrap();
+        open.send(()).unwrap();
+        wait_until("the queue to drain", || input.pending() == 0);
+        assert_eq!(taken.lock().unwrap().as_slice(), b"first second");
+    }
+
+    /// One write larger than the cap still goes through when nothing waits.
+    #[test]
+    fn input_takes_one_oversized_write_when_empty() {
+        let (input, open, taken) = gated_input();
+        input.send(vec![b'p'; INPUT_QUEUE_CAP + 1]).unwrap();
+        open.send(()).unwrap();
+        wait_until("the paste to drain", || input.pending() == 0);
+        assert_eq!(taken.lock().unwrap().len(), INPUT_QUEUE_CAP + 1);
+    }
+
+    /// When the PTY refuses a write (the program exited), later input is
+    /// turned away instead of piling up.
+    #[test]
+    fn input_closes_when_the_pty_refuses_a_write() {
+        let (input, open, _taken) = gated_input();
+        drop(open); // every write now fails
+        input.send(b"lost".to_vec()).unwrap();
+        wait_until("the writer thread to stop", || input.send(b"x".to_vec()).is_err());
+        assert_eq!(input.send(b"more".to_vec()), Err(InputRefused::Closed));
     }
 
     /// A dead session is never busy.
