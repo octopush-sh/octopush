@@ -1148,7 +1148,15 @@ impl LiveRun {
         }
 
         loop {
-            match self.rx.recv_timeout(Duration::from_millis(500)) {
+            let event = self.rx.recv_timeout(Duration::from_millis(500));
+            if event.is_ok() && self.rx.skipped() > 0 {
+                // What the filter held came before the gap (a marker it was
+                // forming can't complete across it).
+                let held = filter.flush();
+                push(&held, &mut full, &mut on_chunk);
+                push(&skipped_note(self.rx.skipped()), &mut full, &mut on_chunk);
+            }
+            match event {
                 Ok(TermEvent::Data { bytes, .. }) => {
                     let chunk = String::from_utf8_lossy(&bytes);
                     let (emit, done) = filter.feed(&chunk);
@@ -1231,23 +1239,26 @@ fn drain_pending(rx: &CaptureRx) {
 }
 
 /// Drain until the prompt marker (command done) or `timeout`, accumulating raw
-/// output (kept verbatim so a promoted stream can render ANSI).
+/// output (kept verbatim so a promoted stream can render ANSI). Output the
+/// capture dropped while this fell behind is marked where it was
+/// ([`skipped_note`]), so a truncated log never reads as complete (#1747).
 fn probe(rx: &CaptureRx, timeout: Duration, nonce: &str) -> Probe {
     let deadline = Instant::now() + timeout;
-    let re = done_re(nonce);
+    let mut scan = MarkerScan::new(nonce);
     let mut buf = String::new();
     loop {
         if Instant::now() >= deadline {
             return Probe::NotYet { raw: buf };
         }
-        match rx.recv_timeout(Duration::from_millis(100)) {
+        let event = rx.recv_timeout(Duration::from_millis(100));
+        if event.is_ok() && rx.skipped() > 0 {
+            buf.push_str(&skipped_note(rx.skipped()));
+        }
+        match event {
             Ok(TermEvent::Data { bytes, .. }) => {
                 buf.push_str(&String::from_utf8_lossy(&bytes));
-                if let Some(caps) = re.captures(&buf) {
-                    let whole = caps.get(0).unwrap();
-                    let output = clean_output(&buf[..whole.start()]);
-                    let exit_code = caps[1].parse().unwrap_or(-1);
-                    let cwd = caps[2].to_string();
+                if let Some((start, exit_code, cwd)) = scan.find(&buf) {
+                    let output = clean_output(&buf[..start]);
                     return Probe::Done { output, exit_code, cwd };
                 }
             }
@@ -1263,6 +1274,42 @@ fn probe(rx: &CaptureRx, timeout: Duration, nonce: &str) -> Probe {
             }
         }
     }
+}
+
+/// Finds the prompt marker in a buffer that only grows, searching each time
+/// only what could hold a marker it hasn't seen whole yet (#1747): the last
+/// [`MAX_MARKER_LEN`] bytes searched before and what came since. A search of
+/// the whole buffer on every chunk made a large output quadratic, and the
+/// probe fell so far behind that the capture dropped the output's middle.
+struct MarkerScan {
+    re: regex::Regex,
+    /// Where a marker not found yet can start, at the earliest.
+    from: usize,
+}
+
+impl MarkerScan {
+    fn new(nonce: &str) -> Self {
+        Self { re: done_re(nonce), from: 0 }
+    }
+
+    /// The marker's start in `buf`, its exit code and cwd, once it's whole.
+    /// `buf` must be the buffer of the last call, grown.
+    fn find(&mut self, buf: &str) -> Option<(usize, i32, String)> {
+        let mut start = self.from.min(buf.len());
+        while !buf.is_char_boundary(start) {
+            start -= 1;
+        }
+        self.from = buf.len().saturating_sub(MAX_MARKER_LEN);
+        let caps = self.re.captures(&buf[start..])?;
+        let at = start + caps.get(0).unwrap().start();
+        Some((at, caps[1].parse().unwrap_or(-1), caps[2].to_string()))
+    }
+}
+
+/// The line put where the capture dropped `bytes` of output: they came faster
+/// than they were read, past `CaptureLimits::TALK_SHELL`.
+fn skipped_note(bytes: usize) -> String {
+    format!("\r\n… {} of output skipped …\r\n", crate::readiness::format_bytes(bytes as u64))
 }
 
 /// Progressive prompt-marker filter for the live-stream path: emits output as it
@@ -1556,6 +1603,63 @@ mod tests {
         let (e2, d2) = f.feed(b);
         assert_eq!(d2.expect("reassembled").0, 7);
         assert!(!e2.contains("OCTO_DONE"));
+    }
+
+    /// #1747: the probe's marker search covers only what's new (and a marker's
+    /// length before it), and still finds a marker split anywhere, a long cwd's
+    /// included, after multibyte output.
+    #[test]
+    fn marker_scan_searches_only_the_new_end() {
+        let cwd = format!("/{}", "d".repeat(4000));
+        let whole = format!("{}{}", "é".repeat(50_000), stream_buf("done\r\n", 3, &cwd));
+        let marker_at = whole.find(RS).unwrap();
+        let mut scan = MarkerScan::new(N);
+        let mut buf = String::new();
+        let mut found = None;
+        let mut pieces = whole.chars().peekable();
+        while pieces.peek().is_some() {
+            buf.extend(pieces.by_ref().take(997));
+            if let Some(hit) = scan.find(&buf) {
+                found = Some(hit);
+                break;
+            }
+            assert_eq!(scan.from, buf.len().saturating_sub(MAX_MARKER_LEN), "the next search starts near the end");
+        }
+        assert_eq!(found, Some((marker_at, 3, cwd)));
+    }
+
+    /// #1747: output the capture dropped while the probe was behind is marked
+    /// where it was, with its size; a probe that kept up adds nothing.
+    #[test]
+    fn probe_says_where_the_capture_dropped_output() {
+        let line = |seq: u64| TermEvent::Data { seq, bytes: format!("{seq}{}\r\n", "-".repeat(1021)).into_bytes() };
+        let marker = |seq| TermEvent::Data { seq, bytes: format!("{RS}{RS}OCTO_DONE_{N}:0:/w{RS}{RS}").into_bytes() };
+
+        let (push, rx) = crate::pty_client::test_capture(CaptureLimits { bytes: 3 * 1024, events: 100 });
+        for seq in 0..10 {
+            push(line(seq));
+        }
+        push(marker(10));
+        match probe(&rx, Duration::from_secs(5), N) {
+            Probe::Done { output, exit_code, cwd } => {
+                assert!(output.starts_with("… 8.0 KB of output skipped …\n8-"), "{output:?}");
+                assert!(output.contains("\n9-") && !output.contains("7-"), "{output:?}");
+                assert_eq!((exit_code, cwd.as_str()), (0, "/w"));
+            }
+            _ => panic!("expected the command done"),
+        }
+
+        let (push, rx) = crate::pty_client::test_capture(CaptureLimits::TALK_SHELL);
+        for seq in 0..10 {
+            push(line(seq));
+        }
+        push(marker(10));
+        match probe(&rx, Duration::from_secs(5), N) {
+            Probe::Done { output, .. } => {
+                assert!(!output.contains("skipped") && output.starts_with("0-"), "{output:?}");
+            }
+            _ => panic!("expected the command done"),
+        }
     }
 
     #[test]

@@ -295,6 +295,11 @@ struct CaptureState {
     queue: std::collections::VecDeque<TermEvent>,
     /// Bytes of the `Data` chunks in `queue`.
     bytes: usize,
+    /// Output bytes dropped right before `queue`'s front, not yet read past.
+    dropped: usize,
+    /// Output bytes dropped right before the event the receiver read last
+    /// ([`CaptureRx::skipped`]).
+    skipped: usize,
     /// The subscriber was replaced or removed: nothing more will come.
     closed: bool,
     /// The receiver was dropped: the router removes the subscriber.
@@ -344,6 +349,7 @@ impl CaptureTx {
         while st.queue.len() > 1 && (st.bytes > q.limits.bytes || st.queue.len() > q.limits.events) {
             if let Some(old) = st.queue.pop_front() {
                 st.bytes -= data_len(&old);
+                st.dropped += data_len(&old);
             }
         }
         q.ready.notify_one();
@@ -364,15 +370,21 @@ impl Drop for CaptureTx {
 /// capture nobody reads for a while never grows without bound.
 pub struct CaptureRx(Arc<CaptureQueue>);
 
+/// Take `st`'s front event, carrying what was dropped before it over to
+/// [`CaptureRx::skipped`] under the same lock, so a gap is placed exactly.
+fn pop(st: &mut CaptureState) -> Option<TermEvent> {
+    let ev = st.queue.pop_front()?;
+    st.bytes -= data_len(&ev);
+    st.skipped = std::mem::take(&mut st.dropped);
+    Some(ev)
+}
+
 impl CaptureRx {
     /// The oldest unread event, if one is waiting.
     pub fn try_recv(&self) -> Result<TermEvent, stdmpsc::TryRecvError> {
         let mut st = self.0.state.lock();
-        match st.queue.pop_front() {
-            Some(ev) => {
-                st.bytes -= data_len(&ev);
-                Ok(ev)
-            }
+        match pop(&mut st) {
+            Some(ev) => Ok(ev),
             None if st.closed => Err(stdmpsc::TryRecvError::Disconnected),
             None => Err(stdmpsc::TryRecvError::Empty),
         }
@@ -383,25 +395,36 @@ impl CaptureRx {
         let deadline = std::time::Instant::now() + timeout;
         let mut st = self.0.state.lock();
         loop {
-            if let Some(ev) = st.queue.pop_front() {
-                st.bytes -= data_len(&ev);
+            if let Some(ev) = pop(&mut st) {
                 return Ok(ev);
             }
             if st.closed {
                 return Err(stdmpsc::RecvTimeoutError::Disconnected);
             }
             if self.0.ready.wait_until(&mut st, deadline).timed_out() {
-                return match st.queue.pop_front() {
-                    Some(ev) => {
-                        st.bytes -= data_len(&ev);
-                        Ok(ev)
-                    }
+                return match pop(&mut st) {
+                    Some(ev) => Ok(ev),
                     None if st.closed => Err(stdmpsc::RecvTimeoutError::Disconnected),
                     None => Err(stdmpsc::RecvTimeoutError::Timeout),
                 };
             }
         }
     }
+
+    /// Output bytes the capture dropped (past its limits, oldest first)
+    /// right before the event read last: the gap between that event and the
+    /// one read before it. Zero when nothing was lost there.
+    pub fn skipped(&self) -> usize {
+        self.0.state.lock().skipped
+    }
+}
+
+/// A capture with no daemon behind it: `push` queues an event as the router
+/// would; dropping it ends the stream.
+#[cfg(test)]
+pub(crate) fn test_capture(limits: CaptureLimits) -> (impl Fn(TermEvent) -> bool, CaptureRx) {
+    let (tx, rx) = capture_channel(limits);
+    (move |ev| tx.push(ev), rx)
 }
 
 impl Drop for CaptureRx {
@@ -2052,6 +2075,34 @@ mod tests {
             n += 1;
         }
         assert_eq!(n, 5);
+    }
+
+    /// #1747: what a capture drops is reported on the event read after it,
+    /// and only there, so a reader can say where its output has a hole.
+    #[test]
+    fn a_capture_says_how_much_it_dropped_before_an_event() {
+        let (push, rx) = test_capture(CaptureLimits { bytes: 3 * 1024, events: 100 });
+        let chunk = |seq| TermEvent::Data { seq, bytes: vec![b'a'; 1024] };
+        push(chunk(0));
+        assert!(matches!(rx.try_recv(), Ok(TermEvent::Data { seq: 0, .. })));
+        assert_eq!(rx.skipped(), 0);
+
+        // Five chunks into room for three: 1 and 2 go.
+        for seq in 1..=5 {
+            push(chunk(seq));
+        }
+        assert!(matches!(rx.try_recv(), Ok(TermEvent::Data { seq: 3, .. })));
+        assert_eq!(rx.skipped(), 2 * 1024, "the gap sits before the first event kept");
+        assert!(matches!(rx.try_recv(), Ok(TermEvent::Data { seq: 4, .. })));
+        assert_eq!(rx.skipped(), 0, "reported once");
+
+        // Dropped after a read: it belongs to the next event, not the last.
+        for seq in 6..=8 {
+            push(chunk(seq));
+        }
+        assert_eq!(rx.skipped(), 0);
+        assert!(matches!(rx.try_recv(), Ok(TermEvent::Data { seq: 6, .. })));
+        assert_eq!(rx.skipped(), 1024);
     }
 
     /// A capture reads like a channel: it times out while nothing comes,
