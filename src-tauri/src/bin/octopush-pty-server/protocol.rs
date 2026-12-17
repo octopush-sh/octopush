@@ -24,7 +24,10 @@ pub const DAEMON_PROTOCOL_VERSION: u32 = 2;
 /// the protocol matches) can tell, when it attaches, what to expect.
 ///
 /// - `foreground_job`: `Event::Foreground` carries `job`.
-pub const DAEMON_FEATURES: &[&str] = &["foreground_job"];
+/// - `replay_done`: every `attach` ends its replay with `Event::ReplayDone`.
+///   Daemons have sent it since before this list existed; it is named so the
+///   app can rely on it (#1739).
+pub const DAEMON_FEATURES: &[&str] = &["foreground_job", "replay_done"];
 
 // ---------------------------------------------------------------------------
 // Requests
@@ -317,7 +320,7 @@ mod tests {
         assert!(s.contains("\"type\":\"version\""), "got: {s}");
         assert!(s.contains(&format!("\"protocol_version\":{DAEMON_PROTOCOL_VERSION}")), "got: {s}");
         assert!(s.contains("\"version\":\"9.9.9\""), "got: {s}");
-        assert!(s.contains("\"features\":[\"foreground_job\"]"), "got: {s}");
+        assert!(s.contains("\"features\":[\"foreground_job\",\"replay_done\"]"), "got: {s}");
     }
 
     #[test]

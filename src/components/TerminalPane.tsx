@@ -638,8 +638,9 @@ export function TerminalPane({
       if (ev.payload.sessionId !== ptySessionIdRef.current) return;
       markOutput();
       // `replay` marks scrollback the daemon is showing again after a
-      // reattach; the OSC 52 gate must not act on it.
-      osc52.write(new Uint8Array(ev.payload.bytes), ev.payload.replay === true);
+      // reattach; the OSC 52 gate must not act on it. `replayEnds` says the
+      // daemon marks where that ends, so the tag is exact (see onData below).
+      osc52.write(new Uint8Array(ev.payload.bytes), ev.payload.replay === true, ev.payload.replayEnds === true);
     }).then((u) => {
       unlistenData = u;
     });
@@ -804,8 +805,11 @@ export function TerminalPane({
       // or a CLI's device-attribute, cursor-position and colour queries);
       // xterm answers them again as it parses the history. Nobody asked now,
       // so the shell would take the answers as typed text: stray characters
-      // at the prompt (#1739). Keys and pastes always go through.
-      if (!typed && osc52.inHistory()) return;
+      // at the prompt (#1739). Keys and pastes always go through. Only while
+      // the history is marked as such: a daemon that doesn't mark the end of
+      // its replay leaves live output tagged as history, and a live
+      // program's queries and mouse reports must reach it.
+      if (!typed && osc52.inMarkedHistory()) return;
       if (typed) applyShownWaiting({ type: "input" });
       ipc.writeTextToSession(ptyId, data).catch(() => {});
     });

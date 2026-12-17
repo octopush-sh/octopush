@@ -20,11 +20,11 @@
 //! long command in one thread never blocks another.
 
 use crate::error::{AppError, AppResult};
-use crate::pty_client::{DaemonClient, TermEvent};
+use crate::pty_client::{CaptureLimits, CaptureRx, DaemonClient, TermEvent};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -107,7 +107,7 @@ pub enum CaptureOutcome {
 /// [`LiveRun::stream`] to pump output until the process exits, then the session
 /// is restored for the next command.
 pub struct LiveRun {
-    rx: Receiver<TermEvent>,
+    rx: CaptureRx,
     /// Raw output already seen during the promotion window, to paint first.
     pub initial: String,
     nonce: String,
@@ -131,7 +131,7 @@ pub struct LiveExit {
 struct Session {
     id: String,
     /// The sole capture subscriber. `None` while a live process owns it.
-    rx: Option<Receiver<TermEvent>>,
+    rx: Option<CaptureRx>,
     cwd: String,
     /// Per-session random token mixed into the prompt marker.
     nonce: String,
@@ -567,7 +567,10 @@ impl TalkShell {
             Self::spawn_bash(client, &id, &cwd, &spawn_env(&path, extra), barrier)?;
         }
         let nonce = gen_nonce();
-        let rx = client.attach(&id, 0)?;
+        // A capture: between two commands nobody reads it while a job the
+        // shell left running may print, so it keeps only the newest output
+        // (#1739), which `drain_pending` throws away before the next command.
+        let rx = client.attach_capture(&id, 0, CaptureLimits::TALK_SHELL)?;
 
         match init_and_wait_ready(client, &id, &rx, &nonce) {
             Ok(ready_cwd) => {
@@ -856,7 +859,7 @@ fn login_path_line(path: &str) -> String {
 /// that already ran it keeps any PATH change made in it across a restart,
 /// and one spawned by an older build gets it on its first reattach. Best
 /// effort: a shell that doesn't answer keeps the spawn PATH.
-fn apply_login_path(client: &Arc<DaemonClient>, id: &str, rx: &Receiver<TermEvent>, nonce: &str, path: &str) {
+fn apply_login_path(client: &Arc<DaemonClient>, id: &str, rx: &CaptureRx, nonce: &str, path: &str) {
     drain_pending(rx);
     if client.write(id, login_path_line(path).as_bytes()).is_err() {
         return;
@@ -880,7 +883,7 @@ const GIT_HARDENING_LINE: &str = "__octo_gh() { local i=0 n=\"${GIT_CONFIG_COUNT
 /// is given (see [`apply_login_path`]): a shell an older build spawned, or
 /// one whose environment lost it, gets it back on reattach. Best effort, as
 /// that is.
-fn apply_git_hardening(client: &Arc<DaemonClient>, id: &str, rx: &Receiver<TermEvent>, nonce: &str) {
+fn apply_git_hardening(client: &Arc<DaemonClient>, id: &str, rx: &CaptureRx, nonce: &str) {
     drain_pending(rx);
     if client.write(id, GIT_HARDENING_LINE.as_bytes()).is_err() {
         return;
@@ -947,7 +950,7 @@ fn restart_note_line(why: StrictFor) -> String {
 
 /// Print [`restart_note_line`] in a shell just made strict, and wait for its
 /// prompt. Best effort, as the login PATH is ([`apply_login_path`]).
-fn note_restart(client: &Arc<DaemonClient>, id: &str, rx: &Receiver<TermEvent>, nonce: &str, why: StrictFor) {
+fn note_restart(client: &Arc<DaemonClient>, id: &str, rx: &CaptureRx, nonce: &str, why: StrictFor) {
     drain_pending(rx);
     if client.write(id, restart_note_line(why).as_bytes()).is_err() {
         return;
@@ -1065,7 +1068,7 @@ impl StrictReport {
 fn apply_strict_shell(
     client: &Arc<DaemonClient>,
     id: &str,
-    rx: &Receiver<TermEvent>,
+    rx: &CaptureRx,
     nonce: &str,
     barrier: Option<&crate::ship_barrier::Barrier>,
 ) -> Result<(), String> {
@@ -1211,7 +1214,7 @@ enum Probe {
 /// quiet for a short window rather than snapshotting it with try_recv — the idle
 /// prompt arrives asynchronously and a bare try_recv loop races it, which would
 /// make `probe` match the stale idle marker as this command's completion.
-fn drain_pending(rx: &Receiver<TermEvent>) {
+fn drain_pending(rx: &CaptureRx) {
     // First clear whatever is already buffered.
     while rx.try_recv().is_ok() {}
     // Then wait briefly for a late idle prompt; stop once the channel goes quiet.
@@ -1229,7 +1232,7 @@ fn drain_pending(rx: &Receiver<TermEvent>) {
 
 /// Drain until the prompt marker (command done) or `timeout`, accumulating raw
 /// output (kept verbatim so a promoted stream can render ANSI).
-fn probe(rx: &Receiver<TermEvent>, timeout: Duration, nonce: &str) -> Probe {
+fn probe(rx: &CaptureRx, timeout: Duration, nonce: &str) -> Probe {
     let deadline = Instant::now() + timeout;
     let re = done_re(nonce);
     let mut buf = String::new();
@@ -1343,7 +1346,7 @@ fn done_re(nonce: &str) -> regex::Regex {
 fn init_and_wait_ready(
     client: &Arc<DaemonClient>,
     id: &str,
-    rx: &Receiver<TermEvent>,
+    rx: &CaptureRx,
     nonce: &str,
 ) -> AppResult<Option<String>> {
     // Leading newline flushes any partial line a reattached shell left behind.

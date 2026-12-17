@@ -194,7 +194,7 @@ function emitEvent<T>(event: string, payload: T) {
 
 /** Emits inside act(): the first `pty://data` chunk updates the pane's state
  *  (it retires the "Starting shell" line). */
-function emitData(payload: { sessionId: string; bytes: number[]; replay?: boolean }) {
+function emitData(payload: { sessionId: string; bytes: number[]; replay?: boolean; replayEnds?: boolean }) {
   act(() => emitEvent("pty://data", payload));
 }
 
@@ -533,18 +533,29 @@ describe("TerminalPane — OSC 52", () => {
 // while history is parsed is dropped, keys are not.
 
 describe("TerminalPane — replayed history", () => {
-  it("never types xterm's answers to replayed queries into the shell; keys and live answers go through", async () => {
-    render(<TerminalPane terminalId="rh1" workspaceId="ws" workspacePath="/p" label="L" shown focused />);
+  async function mountWithPendingWrites(id: string) {
+    render(<TerminalPane terminalId={id} workspaceId="ws" workspacePath="/p" label="L" shown focused />);
     await act(async () => { await Promise.resolve(); });
     const term = xtermHoisted.last!;
     const pending: Array<() => void> = [];
     term.write.mockImplementation((_data: unknown, cb?: () => void) => {
       if (cb) pending.push(cb);
     });
+    return { term, pending };
+  }
 
-    // A reattach replays a prompt that once asked for the device attributes
-    // and the background colour; xterm answers both while parsing it.
-    emitData({ sessionId: "rh1", bytes: [...new TextEncoder().encode("\x1b[c\x1b]11;?\x1b\\")], replay: true });
+  it("never types xterm's answers to replayed queries into the shell; keys and live answers go through", async () => {
+    const { term, pending } = await mountWithPendingWrites("rh1");
+
+    // A reattach to a daemon that marks the end of its replay replays a
+    // prompt that once asked for the device attributes and the background
+    // colour; xterm answers both while parsing it.
+    emitData({
+      sessionId: "rh1",
+      bytes: [...new TextEncoder().encode("\x1b[c\x1b]11;?\x1b\\")],
+      replay: true,
+      replayEnds: true,
+    });
     expect(pending).toHaveLength(1);
     term.dataHandler!("\x1b[?1;2c");
     term.dataHandler!("\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\");
@@ -559,6 +570,21 @@ describe("TerminalPane — replayed history", () => {
     term.dataHandler!("\x1b[?1;2c");
     expect(mockIpc.writeTextToSession).toHaveBeenLastCalledWith("rh1", "\x1b[?1;2c");
     expect(mockIpc.writeTextToSession).toHaveBeenCalledTimes(2);
+  });
+
+  it("answers a live program on a daemon that doesn't mark the end of its replay", async () => {
+    // Such a daemon leaves every chunk of a reattached pane tagged as
+    // history, live output included, so nothing there is held back: the
+    // running program's queries, mouse-wheel and focus reports reach it.
+    const { term, pending } = await mountWithPendingWrites("rh3");
+    emitData({ sessionId: "rh3", bytes: [0x1b, 0x5b, 0x63], replay: true });
+    emitData({ sessionId: "rh3", bytes: [0x1b, 0x5b, 0x36, 0x6e], replay: true, replayEnds: false });
+    expect(pending).toHaveLength(2);
+    for (const reply of ["\x1b[?1;2c", "\x1b[2;1R", "\x1b[<65;10;5M", "\x1b[I"]) {
+      term.dataHandler!(reply);
+      expect(mockIpc.writeTextToSession).toHaveBeenLastCalledWith("rh3", reply);
+    }
+    expect(mockIpc.writeTextToSession).toHaveBeenCalledTimes(4);
   });
 
   it("answers live queries at once on a pane with no history", async () => {

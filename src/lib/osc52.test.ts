@@ -113,25 +113,41 @@ describe("attachOsc52Clipboard — against the real xterm", () => {
     h.cleanup();
   });
 
-  it("says history is being parsed exactly while xterm answers the queries in it, not live ones (#1739)", async () => {
+  it("says marked history is being parsed exactly while xterm answers the queries in it, not live ones (#1739)", async () => {
     // A prompt's or a CLI's queries, as a reattach replays them: device
     // attributes (DA1, DA2) and a cursor-position request. xterm answers
     // each through onData while it parses the chunk that holds it.
     const h = harness();
-    const answers: Array<{ data: string; inHistory: boolean }> = [];
-    h.term.onData((data) => answers.push({ data, inHistory: h.bridge.inHistory() }));
-    h.bridge.write(enc("\x1b[c\x1b[6n"), true);
-    h.bridge.write(enc("\x1b[>c"), true);
+    const answers: Array<{ data: string; marked: boolean }> = [];
+    h.term.onData((data) => answers.push({ data, marked: h.bridge.inMarkedHistory() }));
+    h.bridge.write(enc("\x1b[c\x1b[6n"), true, true);
+    h.bridge.write(enc("\x1b[>c"), true, true);
     // Live output right behind the history: the program asks now.
     h.bridge.write(enc("\x1b[c"), false);
-    expect(h.bridge.inHistory()).toBe(true);
+    expect(h.bridge.inMarkedHistory()).toBe(true);
     await parsed();
-    expect(answers.map((a) => a.inHistory)).toEqual([true, true, true, false]);
+    expect(answers.map((a) => a.marked)).toEqual([true, true, true, false]);
     expect(answers[0].data).toMatch(/^\x1b\[\?[\d;]*c$/);
     expect(answers[1].data).toMatch(/^\x1b\[\d+;\d+R$/);
     expect(answers[2].data).toMatch(/^\x1b\[>[\d;]*c$/);
     expect(answers[3].data).toBe(answers[0].data);
-    expect(h.bridge.inHistory()).toBe(false);
+    expect(h.bridge.inMarkedHistory()).toBe(false);
+    h.cleanup();
+  });
+
+  it("never reads unmarked history as marked: a daemon from before the marker tags live output too (#1739)", async () => {
+    // Such a daemon's reattached pane gets every chunk tagged as history, live
+    // output included: OSC 52 stays shut there, but the live program's
+    // queries must still be answered.
+    const h = harness();
+    const answers: Array<{ data: string; marked: boolean }> = [];
+    h.term.onData((data) => answers.push({ data, marked: h.bridge.inMarkedHistory() }));
+    h.bridge.write(enc(`\x1b[c\x1b[2;1H\x1b[6n ${osc52("stale")}`), true);
+    expect(h.bridge.inMarkedHistory()).toBe(false);
+    await parsed();
+    expect(answers.map((a) => a.data)).toEqual(["\x1b[?1;2c", "\x1b[2;1R"]);
+    expect(answers.every((a) => !a.marked)).toBe(true);
+    expect(h.copies).toEqual([]);
     h.cleanup();
   });
 
