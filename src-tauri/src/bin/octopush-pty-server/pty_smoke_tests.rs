@@ -18,7 +18,7 @@
 //! instead of hanging CI.
 
 use crate::server::{build_shell_command, resolve_shell};
-use crate::session::PtyHandles;
+use crate::session::{PtyHandles, PtyInput};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use serial_test::serial;
 use std::io::{Read, Write};
@@ -479,13 +479,12 @@ fn resize_is_seen_by_stty() {
     } = pty;
     let mut handles = PtyHandles {
         master,
-        writer,
+        input: PtyInput::spawn("stty", writer).expect("writer thread"),
         child,
     };
     out.expect("READY");
     handles.resize(50, 132).expect("resize");
-    handles.writer.write_all(b"go\n").unwrap();
-    handles.writer.flush().unwrap();
+    handles.input.send(b"go\n".to_vec()).expect("queue input");
     out.expect("SIZE=50 132");
     assert!(wait_exit(handles.child.as_mut(), EXIT_TIMEOUT).success());
 }
