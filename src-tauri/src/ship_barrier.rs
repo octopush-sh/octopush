@@ -262,38 +262,35 @@ pub(crate) fn initial_env(_pid: u32) -> Option<Vec<String>> {
     None
 }
 
-/// What `pid` runs: the path of the program it executed, then its
-/// arguments (`KERN_PROCARGS2` on macOS, `/proc/<pid>/exe` and
-/// `/proc/<pid>/cmdline` on Linux). A script run through its `#!` line
-/// shows its interpreter and the script's path among them. `None` when the
-/// OS can't say.
+/// The arguments `pid` runs with, its `argv[0]` first (`KERN_PROCARGS2` on
+/// macOS, `/proc/<pid>/cmdline` on Linux). A script run through its `#!`
+/// line shows its interpreter, then the script's path. `None` when the OS
+/// can't say.
 #[cfg(target_os = "macos")]
-fn running(pid: u32) -> Option<Vec<String>> {
-    procargs_args(&procargs(pid)?)
+fn args_of(pid: u32) -> Option<Vec<String>> {
+    procargs_args(&procargs(pid)?).map(|all| all.into_iter().skip(1).collect())
 }
 
 #[cfg(target_os = "linux")]
-fn running(pid: u32) -> Option<Vec<String>> {
-    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(|p| p.to_string_lossy().into_owned());
-    let args = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    let mut all: Vec<String> = exe.into_iter().collect();
-    all.extend(args.split(|b| *b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()));
-    (!all.is_empty()).then_some(all)
+fn args_of(pid: u32) -> Option<Vec<String>> {
+    let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok().filter(|b| !b.is_empty())?;
+    let bytes = bytes.strip_suffix(&[0u8]).unwrap_or(&bytes[..]);
+    Some(bytes.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect())
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn running(_pid: u32) -> Option<Vec<String>> {
+fn args_of(_pid: u32) -> Option<Vec<String>> {
     None
 }
 
-/// Whether process `pid` runs the file `file`: its executable, or one of
-/// its first two arguments (an interpreter's script), is that path. Exact
-/// paths only: the app starts the runner by the path it wrote it to.
-pub(crate) fn runs_file(pid: u32, file: &Path) -> bool {
-    running(pid).is_some_and(|all| {
-        let (exe, args) = all.split_first().map_or((None, &[][..]), |(e, a)| (Some(e), a));
-        exe.into_iter().chain(args.iter().take(2)).any(|item| Path::new(item) == file)
-    })
+/// The interpreter the runner's `#!` line names (`workspace_setup::RUNNER`).
+const RUNNER_SHELL: &str = "/bin/sh";
+
+/// Whether a process started with `args` is the setup runner at `runner`
+/// as the PTY daemon starts it (`runner -l`, run by the kernel through its
+/// `#!` line): exactly `[/bin/sh, <runner>, -l]`. Pure.
+fn runs_runner(args: &[String], runner: &Path) -> bool {
+    matches!(args, [shell, script, login] if shell == RUNNER_SHELL && Path::new(script) == runner && login == "-l")
 }
 
 /// Whether `pid` is the app's setup runner (`workspace_setup::RUNNER`, run
@@ -301,7 +298,12 @@ pub(crate) fn runs_file(pid: u32, file: &Path) -> bool {
 /// session, as the shell of a setup terminal does until it hands over to
 /// the login shell (an `exec`, which replaces what the process runs).
 pub fn is_setup_runner(pid: u32) -> bool {
-    session_of(pid) == Some(pid) && runs_file(pid, &crate::workspace_setup::runner_path())
+    is_runner(pid, &crate::workspace_setup::runner_path())
+}
+
+/// [`is_setup_runner`] for the runner at `runner`.
+fn is_runner(pid: u32, runner: &Path) -> bool {
+    session_of(pid) == Some(pid) && args_of(pid).is_some_and(|args| runs_runner(&args, runner))
 }
 
 /// The executable's path and the arguments in a `KERN_PROCARGS2` buffer
@@ -353,11 +355,13 @@ pub enum ShellRead {
     Behind,
     /// Its first environment reads, and names no barrier: it started outside.
     Outside,
-    /// It doesn't read behind the barrier, but it is still the app's setup
-    /// runner leading its session ([`is_setup_runner`]): what it runs, not
-    /// what its environment says, which anything could set. It stops being
+    /// Its first environment reads and names no barrier, but it is still the
+    /// app's setup runner leading its session ([`is_setup_runner`]): what it
+    /// runs, not what its environment says, which anything could set. One
+    /// whose environment can't be read stays [`Self::Unknown`]. It stops being
     /// one when it hands over to the login shell. Its script may be running
-    /// (#1725), so the app's own shell is spared on this read only until it
+    /// (#1725), so the app's own shell, spawned as the runner, is spared on
+    /// this read only until it
     /// first reads as anything else ([`Ledger::must_restart`]): an exec of
     /// the runner after the hand-over reads `Setup` again and isn't spared.
     Setup,
@@ -384,7 +388,7 @@ fn read_with(pid: u32, bin: &str, env_of: &dyn Fn(u32) -> Option<Vec<String>>, r
     // not showing it.
     match env_of(pid).filter(|env| !env.is_empty()) {
         Some(env) if env.contains(&want) => ShellRead::Behind,
-        _ if runner(pid) => ShellRead::Setup,
+        Some(_) if runner(pid) => ShellRead::Setup,
         Some(_) => ShellRead::Outside,
         None => ShellRead::Unknown,
     }
@@ -421,8 +425,9 @@ pub(crate) fn session_of(_pid: u32) -> Option<u32> {
 #[derive(Debug, Default)]
 pub struct Ledger {
     /// The shell the app last spawned for each terminal behind a barrier:
-    /// its shims folder and its pid.
-    spawned: HashMap<String, (String, u32)>,
+    /// its shims folder, its pid, and whether it was spawned as the setup
+    /// runner ([`spawns_runner`]), the only shell ever spared as one.
+    spawned: HashMap<String, (String, u32, bool)>,
     /// The barrier (its shims folder) each terminal was restarted behind.
     restarted: HashMap<String, String>,
     /// The terminals already warned about as left outside the barrier, or
@@ -440,13 +445,15 @@ pub struct Ledger {
 }
 
 impl Ledger {
-    /// Note the shell the app spawned for terminal `id` with `env` as `pid`.
-    /// One spawned outside any barrier puts the terminal back where it was
-    /// before a posture change, which restarts it once more.
-    pub fn spawned(&mut self, id: &str, env: &HashMap<String, String>, pid: u32) {
+    /// Note the shell the app spawned for terminal `id` with `env` as `pid`,
+    /// running `shell` (`None`: the login shell). One spawned outside any
+    /// barrier puts the terminal back where it was before a posture change,
+    /// which restarts it once more.
+    pub fn spawned(&mut self, id: &str, env: &HashMap<String, String>, pid: u32, shell: Option<&str>) {
         match terminal_bin(env) {
             Some(bin) => {
-                self.spawned.insert(id.to_string(), (bin.to_string(), pid));
+                self.spawned.insert(id.to_string(), (bin.to_string(), pid, spawns_runner(shell)));
+                self.spared.get_mut().remove(id);
                 self.handed_over.get_mut().remove(id);
             }
             None => self.forget(id),
@@ -454,15 +461,13 @@ impl Ledger {
     }
 
     /// Note that terminal `id` was restarted behind the barrier `env` names,
-    /// as the fresh shell `pid`.
-    pub fn restarted(&mut self, id: &str, env: &HashMap<String, String>, pid: u32) {
+    /// as the fresh shell `pid` running `shell`.
+    pub fn restarted(&mut self, id: &str, env: &HashMap<String, String>, pid: u32, shell: Option<&str>) {
         if let Some(bin) = terminal_bin(env) {
             self.restarted.insert(id.to_string(), bin.to_string());
         }
         self.warned.get_mut().remove(id);
-        self.spared.get_mut().remove(id);
-        self.handed_over.get_mut().remove(id);
-        self.spawned(id, env, pid);
+        self.spawned(id, env, pid, shell);
     }
 
     /// Whether terminal `id` was restarted behind the barrier `env` names
@@ -489,8 +494,9 @@ impl Ledger {
     /// the daemon names, or it still leads its session and that process is a
     /// job in it or is gone), else the leader of the session the named
     /// process runs in ([`session_of`]). One that started behind the barrier
-    /// stays, and so does the app's own shell when the OS can't say, or
-    /// while it is still the setup runner leading its session
+    /// stays, and so does the app's own shell when the OS can't say, or,
+    /// spawned as the setup runner, while it is still that runner leading
+    /// its session
     /// ([`ShellRead::Setup`], with one warning in the log) and has read as
     /// nothing else since it was spawned: once it reads as anything else
     /// (it handed over to the login shell, or an exec replaced it), it is
@@ -500,7 +506,9 @@ impl Ledger {
     /// time, and after that it is left as it is until the posture changes
     /// again, so no answer restarts it twice.
     pub fn must_restart(&self, id: &str, pid: Option<u32>, bin: &str, read: impl Fn(u32, &str) -> ShellRead) -> bool {
-        let ours = self.spawned.get(id).filter(|(spawned_bin, ours)| spawned_bin == bin && Self::holds(*ours, pid)).map(|(_, ours)| *ours);
+        let spawned = self.spawned.get(id).filter(|(spawned_bin, ours, _)| spawned_bin == bin && Self::holds(*ours, pid));
+        let ours = spawned.map(|(_, ours, _)| *ours);
+        let as_runner = spawned.is_some_and(|(_, _, runner)| *runner);
         let shell = ours.or_else(|| pid.map(|p| session_of(p).unwrap_or(p)));
         let said = shell.map_or(ShellRead::Unknown, |p| read(p, bin));
         if let Some(ours) = ours.filter(|_| said != ShellRead::Setup) {
@@ -510,7 +518,7 @@ impl Ledger {
             return false;
         }
         let handed_over = ours.is_some_and(|ours| self.handed_over.lock().get(id) == Some(&ours));
-        if said == ShellRead::Setup && ours.is_some() && !handed_over {
+        if said == ShellRead::Setup && as_runner && !handed_over {
             // The app's own setup terminal, its runner still leading the
             // session and its script maybe running: a restart would kill it
             // and start a plain login shell, so it is judged once the runner
@@ -556,6 +564,12 @@ impl Ledger {
             _ => true,
         }
     }
+}
+
+/// Whether a terminal spawned with `shell` starts the setup runner: the
+/// shell is exactly [`crate::workspace_setup::runner_path`].
+pub fn spawns_runner(shell: Option<&str>) -> bool {
+    shell.is_some_and(|s| Path::new(s) == crate::workspace_setup::runner_path())
 }
 
 /// The shims folder a terminal's barrier environment names, if it has one
@@ -611,7 +625,7 @@ pub fn restart_unheld(
     let Some(here) = unheld_cwd(client, ledger, id, env, cwd, read)? else { return Ok(None) };
     client.remove(id).map_err(|e| e.to_string())?;
     let pid = client.spawn(id, &here, env, shell, 24, 80).map_err(|e| e.to_string())?;
-    ledger.restarted(id, env, pid);
+    ledger.restarted(id, env, pid, shell);
     Ok(Some((pid, here)))
 }
 
@@ -2217,33 +2231,71 @@ mod tests {
         let runner = |pid: u32| pid == shell;
         let with_script = |_: u32| -> Option<Vec<String>> { Some(vec!["HOME=/h".to_string(), script.clone()]) };
         assert_eq!(read_with(shell, bin, &unheld, &runner), ShellRead::Setup);
-        assert_eq!(read_with(shell, bin, &|_: u32| -> Option<Vec<String>> { None }, &runner), ShellRead::Setup, "the runner, its environment unread");
+        assert_eq!(read_with(shell, bin, &|_: u32| -> Option<Vec<String>> { None }, &runner), ShellRead::Unknown, "the runner, its environment unread");
+        assert_eq!(read_with(shell, bin, &|_: u32| -> Option<Vec<String>> { Some(Vec::new()) }, &runner), ShellRead::Unknown, "the runner, its environment empty");
         assert_eq!(read_with(shell, bin, &env_of, &runner), ShellRead::Behind);
         assert_eq!(read_with(shell, bin, &with_script, &no_runner), ShellRead::Outside, "the variable alone: an exec that set it");
         assert_eq!(read_with(child, bin, &with_script, &runner), ShellRead::Outside, "another process than the runner");
     }
 
+    /// The setup runner is exactly `[/bin/sh, <runner>, -l]`, as the kernel
+    /// runs it through its `#!` line: not the runner's path as `argv[0]`
+    /// (`exec -a`), nor anywhere else among the arguments, nor a file of the
+    /// same name in another folder, nor other flags. Pure.
+    #[test]
+    fn the_runner_is_matched_by_its_exact_arguments() {
+        assert!(crate::workspace_setup::RUNNER.starts_with(&format!("#!{RUNNER_SHELL}\n")), "the runner's `#!` line names the shell matched");
+        let runner = Path::new("/data/octopush/setup-runner.sh");
+        let args = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert!(runs_runner(&args(&["/bin/sh", "/data/octopush/setup-runner.sh", "-l"]), runner));
+        for (other, why) in [
+            (&["/data/octopush/setup-runner.sh", "-i"][..], "the runner's path as argv[0] (exec -a)"),
+            (&["/data/octopush/setup-runner.sh", "/data/octopush/setup-runner.sh", "-l"][..], "argv[0] isn't the runner's shell"),
+            (&["/bin/zsh", "/data/octopush/setup-runner.sh", "-l"][..], "another shell"),
+            (&["tail", "/data/octopush/setup-runner.sh", "-f"][..], "another program reading the runner"),
+            (&["/bin/sh", "/data/octopush/setup-runner.sh"][..], "without -l"),
+            (&["/bin/sh", "/data/octopush/setup-runner.sh", "-l", "-x"][..], "with more arguments"),
+            (&["/bin/sh", "-c", ":", "/data/octopush/setup-runner.sh", "-l"][..], "the runner's path later among the arguments"),
+            (&["/bin/sh", "/elsewhere/setup-runner.sh", "-l"][..], "the same file name in another folder"),
+            (&["/bin/sh", "setup-runner.sh", "-l"][..], "the file name alone"),
+            (&[][..], "no arguments"),
+        ] {
+            assert!(!runs_runner(&args(other), runner), "{why}");
+        }
+    }
+
     /// What a process runs reads back from the OS while it runs it, and
     /// stops reading so once it execs another program: the setup runner
-    /// handing over to the login shell, or an exec typed into it. A
+    /// handing over to the login shell, or an exec typed into it. Only the
+    /// runner itself, leading its session, is the setup runner: not the
+    /// same arguments in a process that doesn't lead its session, not a
+    /// session leader that names the runner's path elsewhere in its
+    /// arguments, not another folder's file of the same name. A
     /// `KERN_PROCARGS2` buffer parses to the executable and its arguments.
     #[test]
     fn what_a_process_runs_reads_back_until_it_execs() {
         use std::os::unix::process::CommandExt;
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join(crate::workspace_setup::RUNNER_FILE);
+        let file_arg = file.to_string_lossy().into_owned();
+        let elsewhere = tempfile::tempdir().unwrap();
         let marker = dir.path().join("exec-now");
         std::fs::write(&file, format!("#!/bin/sh\nwhile [ ! -e '{}' ]; do /bin/sleep 0.05; done\nexec /bin/sleep 30\n", marker.display())).unwrap();
+        // Each leads its session, as the PTY daemon's shells do.
+        let lead = |cmd: &mut Command| {
+            // SAFETY: setsid is async-signal-safe.
+            unsafe {
+                cmd.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+            }
+            cmd.spawn().unwrap()
+        };
         // As the kernel runs it through its `#!` line (and without exec'ing
         // a file just written, which another test's fork can hold open).
-        let mut runner = Command::new("/bin/sh");
-        runner.arg(&file).arg("-l");
-        // SAFETY: setsid is async-signal-safe; the runner leads its session,
-        // as the PTY daemon's shells do.
-        unsafe {
-            runner.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
-        }
-        let mut runner = runner.spawn().unwrap();
+        let mut runner = lead(Command::new("/bin/sh").arg(&file).arg("-l"));
+        let mut follower = Command::new("/bin/sh").arg(&file).arg("-l").spawn().unwrap();
+        let looping = "while :; do /bin/sleep 0.05; done";
+        let mut named = lead(Command::new("/bin/sh").arg0(&file).arg("-c").arg(looping));
+        let mut later = lead(Command::new("/bin/sh").arg("-c").arg(looping).arg(&file).arg("-l"));
         let pid = runner.id();
         let settle = |done: &dyn Fn() -> bool| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -2252,16 +2304,30 @@ mod tests {
             }
             done()
         };
-        let runs = settle(&|| runs_file(pid, &file));
-        let leads = session_of(pid) == Some(pid);
-        let other = runs_file(pid, &dir.path().join("other.sh"));
+        // Read once each runs what it was started with.
+        let started = |pid: u32, want: &[&str]| settle(&|| args_of(pid).is_some_and(|a| a == want));
+        let runs = settle(&|| is_runner(pid, &file));
+        let other = is_runner(pid, &elsewhere.path().join(crate::workspace_setup::RUNNER_FILE));
+        let ready = started(follower.id(), &["/bin/sh", file_arg.as_str(), "-l"])
+            && started(named.id(), &[file_arg.as_str(), "-c", looping])
+            && started(later.id(), &["/bin/sh", "-c", looping, file_arg.as_str(), "-l"]);
+        let follows = is_runner(follower.id(), &file);
+        let as_argv0 = is_runner(named.id(), &file);
+        let later_on = is_runner(later.id(), &file);
+        let leaders = [named.id(), later.id()].iter().all(|p| session_of(*p) == Some(*p));
         std::fs::write(&marker, "").unwrap();
-        let handed_over = settle(&|| !runs_file(pid, &file));
-        let _ = runner.kill();
-        let _ = runner.wait();
-        assert!(runs, "the runner reads as running its file");
-        assert!(leads, "and leads its session");
-        assert!(!other, "another path doesn't match");
+        let handed_over = settle(&|| !is_runner(pid, &file));
+        for child in [&mut runner, &mut follower, &mut named, &mut later] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(runs, "the runner, leading its session, reads as the runner");
+        assert!(!other, "another folder's file of the same name doesn't match");
+        assert!(ready, "each runs what it was started with");
+        assert!(!follows, "the runner's arguments, not leading its session");
+        assert!(leaders, "the other processes lead their sessions");
+        assert!(!as_argv0, "a session leader named after the runner (exec -a)");
+        assert!(!later_on, "a session leader with the runner's path later among its arguments");
         assert!(handed_over, "after its exec it runs another program");
         let mut buf = 2i32.to_ne_bytes().to_vec();
         buf.extend_from_slice(b"/bin/sh\0\0\0sh\0/data/octopush/setup-runner.sh\0A=1\0\0");
@@ -2284,22 +2350,33 @@ mod tests {
         let env: HashMap<String, String> = [(BIN_ENV.to_string(), bin.to_string())].into();
         let setup = |_: u32, _: &str| ShellRead::Setup;
         let outside = |_: u32, _: &str| ShellRead::Outside;
+        let runner_path = crate::workspace_setup::runner_path();
+        let runner = runner_path.to_str();
         let mut ledger = Ledger::default();
-        ledger.spawned("setup-1", &env, NO_PID);
+        ledger.spawned("setup-1", &env, NO_PID, runner);
         for _ in 0..20 {
             assert!(!ledger.must_restart("setup-1", Some(NO_PID), bin, setup), "its script may be running");
         }
         assert!(!ledger.warned.lock().contains("setup-1"), "nothing to warn about yet");
         assert!(ledger.spared.lock().contains("setup-1"), "the spare warned about, once");
         assert!(Ledger::default().must_restart("setup-1", Some(NO_PID), bin, setup), "one from before the posture");
-        // Only the app's own shell behind this same barrier, while it holds
-        // the terminal, is spared.
+        // Only the app's own shell spawned as the runner, behind this same
+        // barrier, while it holds the terminal, is spared: a terminal the
+        // app started another shell in reads as the runner only once an
+        // exec runs it, before or after the first read.
+        let elsewhere_runner = Path::new("/elsewhere").join(crate::workspace_setup::RUNNER_FILE);
+        for (shell, why) in [(None, "the login shell"), (Some("/bin/sh"), "another shell"), (elsewhere_runner.to_str(), "another folder's runner")] {
+            let mut plain = Ledger::default();
+            plain.spawned("setup-1", &env, NO_PID, shell);
+            assert!(plain.must_restart("setup-1", Some(NO_PID), bin, setup), "{why}: not spawned as the runner");
+            assert!(plain.spared.lock().is_empty(), "{why}: not spared");
+        }
         let other: HashMap<String, String> = [(BIN_ENV.to_string(), "/data/ship-nothing/ws-2".to_string())].into();
         let mut elsewhere = Ledger::default();
-        elsewhere.spawned("setup-1", &other, NO_PID);
+        elsewhere.spawned("setup-1", &other, NO_PID, runner);
         assert!(elsewhere.must_restart("setup-1", Some(NO_PID), bin, setup), "recorded under another barrier");
         let mut replaced = Ledger::default();
-        replaced.spawned("setup-1", &env, NO_PID);
+        replaced.spawned("setup-1", &env, NO_PID, runner);
         assert!(replaced.must_restart("setup-1", Some(NO_PID + 7), bin, setup), "its recorded shell no longer holds the terminal");
         // A leader that isn't the runner (an exec that set the setup
         // script's variable and dropped the barrier's) is judged at once.
@@ -2307,7 +2384,7 @@ mod tests {
         let exec_env = |_: u32| -> Option<Vec<String>> { Some(vec!["HOME=/h".to_string(), script.clone()]) };
         let exec_read = |p: u32, b: &str| read_with(p, b, &exec_env, &|_: u32| false);
         let mut execed = Ledger::default();
-        execed.spawned("setup-1", &env, NO_PID);
+        execed.spawned("setup-1", &env, NO_PID, runner);
         assert!(execed.must_restart("setup-1", Some(NO_PID), bin, exec_read), "not the runner: judged at once");
         // Spared as the runner, then read as anything else (it handed over),
         // then as the runner again (an exec of the runner itself, dropping
@@ -2315,12 +2392,14 @@ mod tests {
         let afters: [fn(u32, &str) -> ShellRead; 3] = [|_, _| ShellRead::Behind, |_, _| ShellRead::Outside, |_, _| ShellRead::Unknown];
         for after in afters {
             let mut reexec = Ledger::default();
-            reexec.spawned("setup-1", &env, NO_PID);
+            reexec.spawned("setup-1", &env, NO_PID, runner);
             assert!(!reexec.must_restart("setup-1", Some(NO_PID), bin, setup), "spared as the runner");
             let _ = reexec.must_restart("setup-1", Some(NO_PID), bin, after);
             assert!(reexec.must_restart("setup-1", Some(NO_PID), bin, setup), "the runner exec'd after the hand-over: judged at once");
-            reexec.spawned("setup-1", &env, NO_PID + 3);
+            reexec.spawned("setup-1", &env, NO_PID + 3, runner);
+            assert!(reexec.spared.lock().is_empty(), "a new shell clears the spare's warning");
             assert!(!reexec.must_restart("setup-1", Some(NO_PID + 3), bin, setup), "a new shell is spared again");
+            assert!(reexec.spared.lock().contains("setup-1"), "and warned about again");
             reexec.forget("setup-1");
             assert!(reexec.handed_over.lock().is_empty(), "forgotten");
         }
@@ -2329,8 +2408,9 @@ mod tests {
         assert!(ledger.must_restart("setup-1", Some(NO_PID), bin, outside));
         assert!(ledger.warned.lock().contains("setup-1"), "warned");
         assert!(ledger.must_restart("setup-1", Some(NO_PID), bin, outside), "asked again before the restart");
-        ledger.restarted("setup-1", &env, NO_PID + 1);
+        ledger.restarted("setup-1", &env, NO_PID + 1, None);
         assert!(!ledger.warned.lock().contains("setup-1"), "the restart clears the mark");
+        assert!(ledger.spared.lock().is_empty(), "and the spare's");
         assert!(!ledger.must_restart("setup-1", Some(NO_PID + 1), bin, setup));
         assert!(!ledger.must_restart("setup-1", Some(NO_PID + 1), bin, outside), "once per posture");
     }
@@ -2367,7 +2447,7 @@ mod tests {
                 if ledger.must_restart("term-1", Some(*pid), bin, read) {
                     restarts += 1;
                     *pid += 1;
-                    ledger.restarted("term-1", &env, *pid);
+                    ledger.restarted("term-1", &env, *pid, None);
                 }
             }
             restarts
@@ -2375,7 +2455,7 @@ mod tests {
         // Spawned by the app behind the barrier ("Test this ticket").
         let mut ledger = Ledger::default();
         let mut pid = NO_PID;
-        ledger.spawned("term-1", &env, pid);
+        ledger.spawned("term-1", &env, pid, None);
         assert_eq!(sweep(&mut ledger, &mut pid, &unknown), 0, "the app's own shell");
         let behind = |_: u32, _: &str| ShellRead::Behind;
         assert_eq!(sweep(&mut ledger, &mut pid, &behind), 0);
@@ -2405,7 +2485,7 @@ mod tests {
         assert_eq!(renamed, 0, "never twice for one posture");
         // A spawn outside the barrier (the mission delivered meanwhile) and
         // the posture changes again: restarted once more.
-        ledger.spawned("term-1", &HashMap::new(), pid);
+        ledger.spawned("term-1", &HashMap::new(), pid, None);
         assert_eq!(sweep(&mut ledger, &mut pid, &outside), 1, "the next posture change");
         // A shell that reads behind the barrier is never restarted.
         let behind = |_: u32, _: &str| ShellRead::Behind;
@@ -2456,7 +2536,7 @@ mod tests {
         assert_eq!(session_of(job), Some(leader));
         // While the job runs.
         let mut ours = Ledger::default();
-        ours.spawned("term-1", &env, leader);
+        ours.spawned("term-1", &env, leader, None);
         assert!(!ours.must_restart("term-1", Some(job), bin, read_shell), "the app's own shell");
         assert!(settle(&|| !Ledger::default().must_restart("term-1", Some(job), bin, read_shell)), "the shell read, not the job");
         // Once it has ended, the daemon still naming it.
@@ -2467,7 +2547,7 @@ mod tests {
         for _ in 0..20 {
             if fresh.must_restart("term-1", Some(job), bin, read_shell) {
                 restarts += 1;
-                fresh.restarted("term-1", &env, NO_PID);
+                fresh.restarted("term-1", &env, NO_PID, None);
             }
         }
         assert_eq!(restarts, 1, "a gone process is unknown: restarted once at most");
