@@ -288,6 +288,12 @@ pub enum ShellRead {
     Behind,
     /// Its first environment reads, and names no barrier: it started outside.
     Outside,
+    /// As [`Self::Outside`], but it is still the setup runner
+    /// (`workspace_setup::RUNNER`): its first environment still names the
+    /// setup script ([`crate::workspace_setup::SCRIPT_ENV`]), which the
+    /// runner drops when it hands over to the login shell. Its script may be
+    /// running (#1725).
+    Setup,
     /// The OS doesn't say: the process is gone, belongs to another user (a
     /// set-uid `login` wrapper does) or shows an empty environment.
     Unknown,
@@ -306,10 +312,12 @@ pub fn read_shell(pid: u32, bin: &str) -> ShellRead {
 /// environment. Pure.
 fn read_with(pid: u32, bin: &str, env_of: &dyn Fn(u32) -> Option<Vec<String>>) -> ShellRead {
     let want = format!("{BIN_ENV}={bin}");
+    let setup = format!("{}=", crate::workspace_setup::SCRIPT_ENV);
     // A shell always starts with some environment: an empty one is the OS
     // not showing it.
     match env_of(pid).filter(|env| !env.is_empty()) {
         Some(env) if env.contains(&want) => ShellRead::Behind,
+        Some(env) if env.iter().any(|e| e.starts_with(&setup)) => ShellRead::Setup,
         Some(_) => ShellRead::Outside,
         None => ShellRead::Unknown,
     }
@@ -350,9 +358,9 @@ pub struct Ledger {
     spawned: HashMap<String, (String, u32)>,
     /// The barrier (its shims folder) each terminal was restarted behind.
     restarted: HashMap<String, String>,
-    /// The terminals already warned about as left outside the barrier
-    /// ([`Self::must_restart`]), so the warning shows once per terminal and
-    /// posture, not every 2 seconds.
+    /// The terminals already warned about as left outside the barrier, or
+    /// as about to be restarted ([`Self::must_restart`]), so each warning
+    /// shows once per terminal and posture, not every 2 seconds.
     warned: parking_lot::Mutex<std::collections::HashSet<String>>,
 }
 
@@ -395,7 +403,8 @@ impl Ledger {
     /// the daemon names, or it still leads its session and that process is a
     /// job in it or is gone), else the leader of the session the named
     /// process runs in ([`session_of`]). One that started behind the barrier
-    /// stays, and so does the app's own shell when the OS can't say. One
+    /// stays, and so does the app's own shell when the OS can't say, or
+    /// while it is still the setup runner ([`ShellRead::Setup`]). One
     /// that started outside it, the app's own included (its environment was
     /// replaced), or that the OS can't say about, is restarted the first
     /// time, and after that it is left as it is until the posture changes
@@ -407,8 +416,16 @@ impl Ledger {
         if said == ShellRead::Behind || (said == ShellRead::Unknown && ours.is_some()) {
             return false;
         }
+        if said == ShellRead::Setup && ours.is_some() {
+            // The app's own setup terminal, its script maybe running: a
+            // restart would kill it and start a plain login shell, so it is
+            // judged once the runner hands over to that shell (#1725).
+            tracing::debug!(terminal = %id, "the setup terminal reads as started outside the process barrier: judged once its script ends");
+            return false;
+        }
+        let outside = matches!(said, ShellRead::Outside | ShellRead::Setup);
         if self.restarted.get(id).is_some_and(|b| b == bin) {
-            if said == ShellRead::Outside && self.warned.lock().insert(id.to_string()) {
+            if outside && self.warned.lock().insert(id.to_string()) {
                 tracing::warn!(terminal = %id, "a terminal's shell reads as started outside the process barrier, but it was restarted behind it once already for this posture, so it is left as it is");
             } else {
                 // Asked every 2 seconds: quiet, or it would fill the log.
@@ -416,7 +433,9 @@ impl Ledger {
             }
             return false;
         }
-        if ours.is_some() {
+        // Once per restart: the sweep and the spawn that follows can both
+        // ask before it happens; the restart clears the mark.
+        if ours.is_some() && self.warned.lock().insert(id.to_string()) {
             tracing::warn!(terminal = %id, "the shell the app put behind the process barrier reads as started outside it: restarting it once");
         }
         true
@@ -466,9 +485,13 @@ pub fn unheld_cwd(
     if !ledger.must_restart(id, live.pid, bin, read) {
         return Ok(None);
     }
-    Ok(Some(
-        live.pid.and_then(crate::talk_shell::process_cwd).filter(|d| Path::new(d).is_dir()).unwrap_or_else(|| cwd.to_string()),
-    ))
+    Ok(Some(sat_in(live.pid, cwd)))
+}
+
+/// Where the terminal process the daemon names `pid` sits, read from the OS
+/// (`talk_shell::process_cwd`), else `cwd`.
+pub fn sat_in(pid: Option<u32>, cwd: &str) -> String {
+    pid.and_then(crate::talk_shell::process_cwd).filter(|d| Path::new(d).is_dir()).unwrap_or_else(|| cwd.to_string())
 }
 
 /// Restart a terminal [`unheld_cwd`] finds as the Talk shell is restarted:
@@ -2087,6 +2110,43 @@ mod tests {
         assert_eq!(read_with(child, bin, &another), ShellRead::Outside, "another workspace's barrier");
         let empty = |pid: u32| -> Option<Vec<String>> { Some(if pid == wrapper { Vec::new() } else { behind.clone() }) };
         assert_eq!(read_with(wrapper, bin, &empty), ShellRead::Unknown, "an empty environment is the OS not showing it");
+        // The setup runner, until it hands over to the login shell.
+        let script = format!("{}=npm install", crate::workspace_setup::SCRIPT_ENV);
+        let runner = |_: u32| -> Option<Vec<String>> { Some(vec!["HOME=/h".to_string(), script.clone()]) };
+        assert_eq!(read_with(shell, bin, &runner), ShellRead::Setup);
+        let runner_behind = |_: u32| -> Option<Vec<String>> { Some(vec![script.clone(), format!("{BIN_ENV}={bin}")]) };
+        assert_eq!(read_with(shell, bin, &runner_behind), ShellRead::Behind);
+    }
+
+    /// The app's own setup terminal isn't restarted while it is still the
+    /// setup runner (#1725): a restart would kill its script and start a
+    /// plain login shell that never runs it again. It is judged once the
+    /// runner hands over to the login shell. One from before the posture
+    /// changed is restarted as any other. And the warning that the app's
+    /// own shell is restarted is logged once per restart, however many
+    /// times it is asked before the restart happens.
+    #[test]
+    fn the_apps_setup_terminal_is_judged_once_its_script_ends() {
+        let bin = "/data/ship-nothing/ws-1";
+        let env: HashMap<String, String> = [(BIN_ENV.to_string(), bin.to_string())].into();
+        let setup = |_: u32, _: &str| ShellRead::Setup;
+        let outside = |_: u32, _: &str| ShellRead::Outside;
+        let mut ledger = Ledger::default();
+        ledger.spawned("setup-1", &env, NO_PID);
+        for _ in 0..20 {
+            assert!(!ledger.must_restart("setup-1", Some(NO_PID), bin, setup), "its script may be running");
+        }
+        assert!(!ledger.warned.lock().contains("setup-1"), "nothing to warn about yet");
+        assert!(Ledger::default().must_restart("setup-1", Some(NO_PID), bin, setup), "one from before the posture");
+        // The script ended: the login shell reads outside, so it is
+        // restarted once, warned about once.
+        assert!(ledger.must_restart("setup-1", Some(NO_PID), bin, outside));
+        assert!(ledger.warned.lock().contains("setup-1"), "warned");
+        assert!(ledger.must_restart("setup-1", Some(NO_PID), bin, outside), "asked again before the restart");
+        ledger.restarted("setup-1", &env, NO_PID + 1);
+        assert!(!ledger.warned.lock().contains("setup-1"), "the restart clears the mark");
+        assert!(!ledger.must_restart("setup-1", Some(NO_PID + 1), bin, setup));
+        assert!(!ledger.must_restart("setup-1", Some(NO_PID + 1), bin, outside), "once per posture");
     }
 
     /// The OS doesn't show a process of another user's: it reads as
@@ -2332,6 +2392,7 @@ mod tests {
         let commands = include_str!("commands.rs");
         assert!(commands.contains("state.pty.lock().restart_or_attach("));
         assert!(commands.contains("state.pty.lock().must_restart(&t.id, t.pid, bin)"), "the sweep asks the same ledger");
+        assert_eq!(commands.matches("state.pty.lock().restart_judged(").count(), 2, "and its verdict stands for both kinds of terminal");
         assert!(include_str!("lib.rs").contains("crate::commands::restart_unheld_terminals(&handle);"));
         let _ = client.remove("term-1");
     }

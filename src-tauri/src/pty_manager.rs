@@ -217,6 +217,27 @@ impl PtyManager {
         let here = crate::ship_barrier::unheld_cwd(&self.client, &self.ledger, &opts.id, &opts.env, &opts.cwd, crate::ship_barrier::read_shell)
             .map_err(crate::error::AppError::Other)?;
         let Some(here) = here else { return self.spawn_or_attach(app, opts) };
+        self.restart_at(app, opts, here)
+    }
+
+    /// Restart terminal `opts.id`, which the barrier sweep judged must be
+    /// ([`Self::must_restart`]) while the daemon named `pid` for it, as
+    /// [`Self::restart_or_attach`] does, without asking the OS again: a
+    /// second read could disagree (a brief unknown would reattach the
+    /// running terminal) and would warn twice (#1725). `Ok(None)` when the
+    /// daemon no longer runs it as `pid` (it ended, or was restarted or
+    /// spawned since): nothing happens, and the next sweep judges it afresh.
+    pub fn restart_judged(&mut self, app: impl EventSink, opts: SpawnOptions, pid: Option<u32>) -> AppResult<Option<SpawnMode>> {
+        let live = self.client.list_terminals()?.into_iter().find(|t| t.id == opts.id && t.running);
+        let Some(live) = live.filter(|t| t.pid == pid) else { return Ok(None) };
+        let here = crate::ship_barrier::sat_in(live.pid, &opts.cwd);
+        self.restart_at(app, opts, here).map(Some)
+    }
+
+    /// Replace terminal `opts.id`'s shell with a fresh one started in
+    /// `here`, attached here, and noted as restarted behind the barrier
+    /// `opts.env` names.
+    fn restart_at(&mut self, app: impl EventSink, opts: SpawnOptions, here: String) -> AppResult<SpawnMode> {
         let id = opts.id.clone();
         let generation = self.next_generation(&id);
         self.client.remove(&id)?;
@@ -506,8 +527,8 @@ mod tests {
 
     /// The manager keeps the ledger the barrier sweep asks (#1713, #1720):
     /// `spawn` and `spawn_or_attach` record the shell they start behind a
-    /// barrier, `restart_or_attach` marks the restart, and `remove` forgets
-    /// the terminal.
+    /// barrier, `restart_or_attach` and `restart_judged` mark the restart, a
+    /// later respawn keeps the mark, and `remove` forgets the terminal.
     #[test]
     #[serial_test::serial]
     fn the_manager_keeps_the_barrier_ledger() {
@@ -549,6 +570,38 @@ mod tests {
         assert_ne!(c, old, "a fresh shell");
         assert!(!pty.ledger.must_restart("term-c", Some(c), bin, outside), "restart_or_attach marks the restart");
         assert!(pty.ledger.must_restart("term-a", a, bin, outside), "a shell only spawned, read outside");
+
+        // The mark outlives a later respawn behind the same barrier, by
+        // `spawn` or `spawn_or_attach` (#1725): one posture, one restart.
+        client.remove("term-c").unwrap();
+        pty.spawn(Quiet, opts("term-c", &cwd, &env)).unwrap();
+        let c = running("term-c");
+        assert!(c.is_some(), "term-c respawned");
+        assert!(!pty.ledger.must_restart("term-c", c, bin, outside), "spawn keeps the restart mark");
+        client.remove("term-c").unwrap();
+        let SpawnMode::Spawned { pid: c } = pty.spawn_or_attach(Quiet, opts("term-c", &cwd, &env)).unwrap() else {
+            panic!("term-c spawned fresh")
+        };
+        assert!(!pty.ledger.must_restart("term-c", Some(c), bin, outside), "spawn_or_attach keeps the restart mark");
+
+        // `restart_judged` takes the sweep's verdict without reading the
+        // shell again, and only while the daemon still names the pid judged.
+        let d_old = client.spawn("term-d", &cwd, &HashMap::new(), Some("/bin/sh"), 24, 80).unwrap();
+        // The daemon can name a startup job for a moment: wait for the shell.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while running("term-d") != Some(d_old) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(running("term-d"), Some(d_old), "term-d runs");
+        assert!(pty.restart_judged(Quiet, opts("term-d", &cwd, &env), Some(d_old + 1)).unwrap().is_none(), "another pid: left to the next sweep");
+        assert_eq!(running("term-d"), Some(d_old), "left as it was");
+        let Some(SpawnMode::Spawned { pid: d_new }) = pty.restart_judged(Quiet, opts("term-d", &cwd, &env), Some(d_old)).unwrap() else {
+            panic!("term-d restarted")
+        };
+        assert_ne!(d_new, d_old, "a fresh shell");
+        assert!(!pty.ledger.must_restart("term-d", Some(d_new), bin, outside), "restart_judged marks the restart");
+        assert!(pty.restart_judged(Quiet, opts("term-d", &cwd, &env), Some(d_old)).unwrap().is_none(), "a judged pid restarts once");
+        let _ = pty.remove("term-d");
 
         // `remove` forgets the terminal.
         pty.remove("term-a").unwrap();
