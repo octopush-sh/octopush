@@ -4970,9 +4970,26 @@ fn spawn_terminal_session(
     id: String,
     cwd: String,
     label: String,
-    mut env: std::collections::HashMap<String, String>,
+    env: std::collections::HashMap<String, String>,
     shell: Option<String>,
 ) -> AppResult<crate::pty_manager::SpawnMode> {
+    let opts = terminal_session_options(state, id, cwd, label, env, shell)?;
+    // Behind the barrier, one the daemon runs from before the posture
+    // changed is restarted rather than reattached (#1275).
+    state.pty.lock().restart_or_attach(app, opts)
+}
+
+/// What [`spawn_terminal_session`] starts terminal record `id` with: its
+/// workspace's port block and, when the mission ships nothing, the barrier
+/// (or an error: it doesn't start), and the output hook.
+fn terminal_session_options(
+    state: &AppState,
+    id: String,
+    cwd: String,
+    label: String,
+    mut env: std::collections::HashMap<String, String>,
+    shell: Option<String>,
+) -> AppResult<crate::pty_manager::SpawnOptions> {
     use crate::pty_manager::SpawnOptions;
 
     // Names the terminal to `octopush-mcp hook` (Claude Code hooks, #287).
@@ -5014,28 +5031,23 @@ fn spawn_terminal_session(
         }
     });
 
-    // Behind the barrier, one the daemon runs from before the posture
-    // changed is restarted rather than reattached (#1275).
-    state.pty.lock().restart_or_attach(
-        app,
-        SpawnOptions {
-            id: id.clone(),
-            session_name: label,
-            cwd,
-            env,
-            rows: 24,
-            cols: 80,
-            shell,
-            on_output: Some(scanner_hook),
-        },
-    )
+    Ok(SpawnOptions {
+        id,
+        session_name: label,
+        cwd,
+        env,
+        rows: 24,
+        cols: 80,
+        shell,
+        on_output: Some(scanner_hook),
+    })
 }
 
 /// Restart every Run and setup terminal, and every Run session, of a
 /// workspace whose mission ships nothing that the PTY daemon runs from
 /// before the posture changed (#1275), as the Talk shell is: nothing is
 /// typed into the old shell, a fresh one starts behind the barrier where the
-/// OS says the old one sat (`PtyManager::restart_or_attach`), and the pane
+/// OS says the old one sat (`PtyManager::restart_judged`), and the pane
 /// says so. Called every few seconds (`lib.rs`), so a mission that comes to
 /// ship nothing, in the app or through `octopush-mcp`, reaches terminals
 /// already open, attached or not. A terminal whose barrier can't be set up
@@ -5089,8 +5101,11 @@ fn unheld_barrier(
 }
 
 /// [`restart_unheld_terminals`] for a Run or setup terminal of workspace
-/// `ws`: spawned again through [`spawn_terminal_session`] with the user's
-/// login shell, so a setup terminal's script isn't run a second time.
+/// `ws`: started again with what [`spawn_terminal_session`] gives one and
+/// the user's login shell, so a setup terminal's script isn't run a second
+/// time (the app's own setup terminal isn't judged until its script ends,
+/// `ship_barrier::ShellRead::Setup`). The sweep's verdict stands: the
+/// shell isn't read again (`PtyManager::restart_judged`, #1725).
 fn restart_terminal_if_unheld(app: &AppHandle, state: &AppState, t: &crate::pty_client::TerminalInfo, ws: &str) -> AppResult<()> {
     if !crate::permissions::mission_ships_nothing(&state.db.lock().active_mission_for_workspace(ws)) {
         return Ok(());
@@ -5106,7 +5121,8 @@ fn restart_terminal_if_unheld(app: &AppHandle, state: &AppState, t: &crate::pty_
     };
     // On the restart loop's own thread, so the blocking telemetry check is fine here.
     let telemetry = crate::otel_run_cost::run_terminal_env(&state.db, &t.id);
-    spawn_terminal_session(app.clone(), state, t.id.clone(), cwd, label, telemetry, None)?;
+    let opts = terminal_session_options(state, t.id.clone(), cwd, label, telemetry, None)?;
+    state.pty.lock().restart_judged(app.clone(), opts, t.pid)?;
     Ok(())
 }
 
@@ -5136,7 +5152,7 @@ fn restart_session_if_unheld(
     let scanner_hook: crate::pty_manager::OutputHook = Box::new(move |sid, seq, bytes| {
         crate::token_engine::TokenEngine::new(std::sync::Arc::clone(&db_for_hook)).scan_and_record(sid, seq, bytes);
     });
-    state.pty.lock().restart_or_attach(
+    state.pty.lock().restart_judged(
         app.clone(),
         crate::pty_manager::SpawnOptions {
             id: session.id.clone(),
@@ -5148,6 +5164,7 @@ fn restart_session_if_unheld(
             shell: None,
             on_output: Some(scanner_hook),
         },
+        t.pid,
     )?;
     Ok(())
 }
