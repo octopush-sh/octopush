@@ -61,6 +61,10 @@ export interface PtyDataEvent {
   /** True while the chunk is replayed scrollback (history shown again after a
    *  reattach) rather than live output; absent from builds that predate it. */
   replay?: boolean;
+  /** The daemon is known to mark where its replay ends, so `replay` is exact.
+   *  False (or absent) when it may not: then `replay` stays true for good on
+   *  a reattached pane and also covers live output (#1739). */
+  replayEnds?: boolean;
 }
 
 export interface PtyExitEvent {

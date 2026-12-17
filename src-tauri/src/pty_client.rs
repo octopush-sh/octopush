@@ -96,6 +96,20 @@ fn parse_features(resp: &Value) -> Vec<String> {
 /// The daemon feature that puts `job` on `foreground` events.
 pub const FEATURE_FOREGROUND_JOB: &str = "foreground_job";
 
+/// The daemon feature saying every `attach` ends its replay with
+/// `replay_done` ([`TermEvent::ReplayDone`]).
+pub const FEATURE_REPLAY_DONE: &str = "replay_done";
+
+/// Whether a daemon that lists `features` is known to end every replay with
+/// `replay_done`. Daemons sent the marker before they listed it: one that
+/// lists [`FEATURE_FOREGROUND_JOB`] (added later, #1416) sends it too. A
+/// daemon that lists neither may or may not, so it is not counted on.
+fn features_mark_replay_end(features: &[String]) -> bool {
+    features
+        .iter()
+        .any(|f| f == FEATURE_REPLAY_DONE || f == FEATURE_FOREGROUND_JOB)
+}
+
 /// The features one daemon connection answered with, kept for as long as
 /// that connection lasts: a daemon's features never change while it runs,
 /// and a reconnect (which may reach another daemon) starts the cache over.
@@ -147,6 +161,7 @@ type ReqMap = HashMap<u64, stdmpsc::SyncSender<Value>>;
 /// attach. A re-attach (terminal reopened) *replaces* the prior subscriber;
 /// keeping a list here would fan every byte out to stale receivers from
 /// previous attaches and duplicate the rendered output.
+<<<<<<< HEAD
 type EventMap = HashMap<String, Subscriber>;
 
 /// The current attach of one terminal.
@@ -179,6 +194,189 @@ impl Subscriber {
         if seq < DISK_REPLAY_SEQS {
             self.resume_seq = Some(self.resume_seq.map_or(seq + 1, |r| r.max(seq + 1)));
         }
+||||||| 762abd72
+type EventMap = HashMap<String, stdmpsc::SyncSender<TermEvent>>;
+=======
+///
+/// The reader thread is shared by every terminal and must never wait on
+/// one, and a subscriber goes only when its receiver does (#1739): a
+/// bounded channel whose subscriber fell behind for a moment (a burst of
+/// `git` progress while a pane's forwarder waited) used to be dropped for
+/// good, freezing the pane mid-output while the shell ran on.
+type EventMap = HashMap<String, Subscriber>;
+
+/// Where one terminal's events go.
+enum Subscriber {
+    /// A reader that drains as events come (a pane's forwarder, a Talk
+    /// background process's reader): unbounded, never loses an event.
+    Stream(stdmpsc::Sender<TermEvent>),
+    /// A capture that may sit unread for a long time (Talk's shell between
+    /// two commands, while a job it left running prints): it keeps the
+    /// newest events within its limits ([`CaptureRx`]).
+    Capture(CaptureTx),
+}
+
+impl Subscriber {
+    /// Hand `event` over; false once the receiver is gone.
+    fn deliver(&self, event: TermEvent) -> bool {
+        match self {
+            Subscriber::Stream(tx) => tx.send(event).is_ok(),
+            Subscriber::Capture(tx) => tx.push(event),
+        }
+    }
+}
+
+/// Make `id`'s event subscriber, replacing any earlier one (whose receiver
+/// then ends), and return its receiver.
+fn subscribe(events: &Mutex<EventMap>, id: &str) -> stdmpsc::Receiver<TermEvent> {
+    let (tx, rx) = stdmpsc::channel::<TermEvent>();
+    events.lock().insert(id.to_string(), Subscriber::Stream(tx));
+    rx
+}
+
+/// [`subscribe`] for a capture that keeps at most `limits` of unread events.
+fn subscribe_capture(events: &Mutex<EventMap>, id: &str, limits: CaptureLimits) -> CaptureRx {
+    let (tx, rx) = capture_channel(limits);
+    events.lock().insert(id.to_string(), Subscriber::Capture(tx));
+    rx
+}
+
+/// How much a capture subscriber holds unread before it drops the oldest.
+#[derive(Debug, Clone, Copy)]
+pub struct CaptureLimits {
+    /// Output bytes (`Data` chunks).
+    pub bytes: usize,
+    /// Events of any kind.
+    pub events: usize,
+}
+
+impl CaptureLimits {
+    /// Talk's shell: room for far more than a command's reply the probe
+    /// reads at once, bounded while it sits idle.
+    pub const TALK_SHELL: CaptureLimits = CaptureLimits { bytes: 4 * 1024 * 1024, events: 8192 };
+}
+
+#[derive(Default)]
+struct CaptureState {
+    queue: std::collections::VecDeque<TermEvent>,
+    /// Bytes of the `Data` chunks in `queue`.
+    bytes: usize,
+    /// The subscriber was replaced or removed: nothing more will come.
+    closed: bool,
+    /// The receiver was dropped: the router removes the subscriber.
+    gone: bool,
+}
+
+struct CaptureQueue {
+    state: Mutex<CaptureState>,
+    ready: parking_lot::Condvar,
+    limits: CaptureLimits,
+}
+
+fn capture_channel(limits: CaptureLimits) -> (CaptureTx, CaptureRx) {
+    let queue = Arc::new(CaptureQueue {
+        state: Mutex::new(CaptureState::default()),
+        ready: parking_lot::Condvar::new(),
+        limits,
+    });
+    (CaptureTx(Arc::clone(&queue)), CaptureRx(queue))
+}
+
+fn data_len(event: &TermEvent) -> usize {
+    match event {
+        TermEvent::Data { bytes, .. } => bytes.len(),
+        _ => 0,
+    }
+}
+
+/// The router's end of a capture: dropping it (the subscriber is replaced or
+/// removed) ends the stream once the receiver has read what is left.
+struct CaptureTx(Arc<CaptureQueue>);
+
+impl CaptureTx {
+    /// Queue `event`, dropping the oldest events past the limits (what a
+    /// capture left unread longest is what it needs least: Talk's shell
+    /// throws away everything that came in while it was idle, and a probe
+    /// that fell far behind still gets the newest output, its prompt marker
+    /// included). False once the receiver is gone.
+    fn push(&self, event: TermEvent) -> bool {
+        let q = &self.0;
+        let mut st = q.state.lock();
+        if st.gone {
+            return false;
+        }
+        st.bytes += data_len(&event);
+        st.queue.push_back(event);
+        while st.queue.len() > 1 && (st.bytes > q.limits.bytes || st.queue.len() > q.limits.events) {
+            if let Some(old) = st.queue.pop_front() {
+                st.bytes -= data_len(&old);
+            }
+        }
+        q.ready.notify_one();
+        true
+    }
+}
+
+impl Drop for CaptureTx {
+    fn drop(&mut self) {
+        self.0.state.lock().closed = true;
+        self.0.ready.notify_all();
+    }
+}
+
+/// The receiving end of a capture subscriber ([`DaemonClient::attach_capture`]):
+/// read like a `std::sync::mpsc::Receiver`. It holds at most its
+/// [`CaptureLimits`] of unread events, dropping the oldest first, so a
+/// capture nobody reads for a while never grows without bound.
+pub struct CaptureRx(Arc<CaptureQueue>);
+
+impl CaptureRx {
+    /// The oldest unread event, if one is waiting.
+    pub fn try_recv(&self) -> Result<TermEvent, stdmpsc::TryRecvError> {
+        let mut st = self.0.state.lock();
+        match st.queue.pop_front() {
+            Some(ev) => {
+                st.bytes -= data_len(&ev);
+                Ok(ev)
+            }
+            None if st.closed => Err(stdmpsc::TryRecvError::Disconnected),
+            None => Err(stdmpsc::TryRecvError::Empty),
+        }
+    }
+
+    /// The oldest unread event, waiting up to `timeout` for one.
+    pub fn recv_timeout(&self, timeout: std::time::Duration) -> Result<TermEvent, stdmpsc::RecvTimeoutError> {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut st = self.0.state.lock();
+        loop {
+            if let Some(ev) = st.queue.pop_front() {
+                st.bytes -= data_len(&ev);
+                return Ok(ev);
+            }
+            if st.closed {
+                return Err(stdmpsc::RecvTimeoutError::Disconnected);
+            }
+            if self.0.ready.wait_until(&mut st, deadline).timed_out() {
+                return match st.queue.pop_front() {
+                    Some(ev) => {
+                        st.bytes -= data_len(&ev);
+                        Ok(ev)
+                    }
+                    None if st.closed => Err(stdmpsc::RecvTimeoutError::Disconnected),
+                    None => Err(stdmpsc::RecvTimeoutError::Timeout),
+                };
+            }
+        }
+    }
+}
+
+impl Drop for CaptureRx {
+    fn drop(&mut self) {
+        let mut st = self.0.state.lock();
+        st.gone = true;
+        st.queue.clear();
+        st.bytes = 0;
+>>>>>>> origin/main
     }
 }
 
@@ -335,6 +533,15 @@ impl DaemonClient {
             .is_ok_and(|f| f.iter().any(|x| x == FEATURE_FOREGROUND_JOB))
     }
 
+    /// Whether this daemon is known to end every replay with `replay_done`
+    /// ([`features_mark_replay_end`]). False for a daemon that predates the
+    /// feature list, and when it can't be asked right now: then a reattach's
+    /// output stays tagged as history for good and nothing can tell where the
+    /// history ended.
+    pub fn marks_replay_end(&self) -> bool {
+        self.daemon_features().is_ok_and(|f| features_mark_replay_end(&f))
+    }
+
     /// Spawn a new PTY in the daemon.  Returns the OS pid.
     pub fn spawn(
         &self,
@@ -364,24 +571,45 @@ impl DaemonClient {
     /// Attach to a terminal's event stream.
     ///
     /// Returns a `Receiver` that yields [`TermEvent`]s as they arrive from the
-    /// daemon.  The caller must drain the receiver promptly (channel capacity 256).
+    /// daemon. Unbounded: a caller that falls behind never loses its stream
+    /// (see [`EventMap`]), but it should keep draining.
     pub fn attach(
         &self,
         id: &str,
         since_seq: u64,
     ) -> AppResult<stdmpsc::Receiver<TermEvent>> {
+        self.attach_with(id, since_seq, |events| subscribe(events, id))
+    }
+
+    /// [`Self::attach`] for a capture that may sit unread between reads
+    /// (Talk's shell between commands): it keeps at most `limits` of unread
+    /// events, the newest, so a job left printing can't grow it without bound.
+    /// Never for a pane: a pane's output must arrive whole.
+    pub fn attach_capture(&self, id: &str, since_seq: u64, limits: CaptureLimits) -> AppResult<CaptureRx> {
+        self.attach_with(id, since_seq, |events| subscribe_capture(events, id, limits))
+    }
+
+    fn attach_with<R>(&self, id: &str, since_seq: u64, subscribe: impl FnOnce(&Mutex<EventMap>) -> R) -> AppResult<R> {
         // Register the event listener BEFORE sending the attach request so we
         // don't miss early events. Inserting REPLACES any prior subscriber for
         // this id: dropping the old sender closes its receiver, which lets the
         // stale reader thread from a previous attach terminate cleanly instead
         // of duplicating every byte (see EventMap docs).
-        let (tx, rx) = stdmpsc::sync_channel::<TermEvent>(256);
-        {
+        let rx = {
             let inner_guard = self.inner.lock();
+<<<<<<< HEAD
             let mut ev = inner_guard.events.lock();
             let token = NEXT_SUBSCRIBER.fetch_add(1, Ordering::Relaxed);
             ev.insert(id.to_string(), Subscriber { tx, token, resume_seq: None });
         }
+||||||| 762abd72
+            let mut ev = inner_guard.events.lock();
+            ev.insert(id.to_string(), tx);
+        }
+=======
+            subscribe(&inner_guard.events)
+        };
+>>>>>>> origin/main
 
         let resp = self.send_request(serde_json::json!({
             "method": "attach",
@@ -718,6 +946,7 @@ fn run_reader(
                 _ => continue,
             };
 
+<<<<<<< HEAD
             // Route to the single current subscriber for this id. If the
             // channel is gone (the receiver was dropped — i.e. superseded by a
             // newer attach, or the pane unmounted), remove the dead entry.
@@ -725,9 +954,28 @@ fn run_reader(
                 TermEvent::Data { seq, .. } => Some(*seq),
                 _ => None,
             };
+||||||| 762abd72
+            // Route to the single current subscriber for this id. If the
+            // channel is gone (the receiver was dropped — i.e. superseded by a
+            // newer attach, or the pane unmounted), remove the dead entry.
+=======
+            // Route to the single current subscriber for this id. The send
+            // fails only when the channel is gone (the receiver was dropped —
+            // i.e. superseded by a newer attach, or the pane unmounted): then
+            // remove the dead entry. Never for a subscriber that is merely
+            // behind (#1739, see `EventMap`).
+>>>>>>> origin/main
             let mut ev_map = events.lock();
+<<<<<<< HEAD
             if let Some(sub) = ev_map.get_mut(&id) {
                 if sub.tx.try_send(event).is_err() {
+||||||| 762abd72
+            if let Some(sender) = ev_map.get(&id) {
+                if sender.try_send(event).is_err() {
+=======
+            if let Some(sender) = ev_map.get(&id) {
+                if !sender.deliver(event) {
+>>>>>>> origin/main
                     ev_map.remove(&id);
                 } else if let Some(seq) = seq {
                     sub.delivered(seq);
@@ -1396,5 +1644,185 @@ mod tests {
             !got_on_rx1,
             "superseded subscriber still received output — events are being duplicated across attaches"
         );
+    }
+
+    /// #1739: a pane whose forwarder falls behind (a burst of `git` progress
+    /// chunks while it waited on something else) keeps its stream: every
+    /// event arrives, in order, once it catches up, and its subscriber stays.
+    /// It used to be dropped at the 257th queued event, and nothing ever
+    /// re-attached it: the pane froze mid-output while the shell ran on. A
+    /// subscriber whose receiver is gone (superseded, or the pane left) is
+    /// still removed. No daemon needed: the test speaks its wire format.
+    #[test]
+    fn a_subscriber_that_falls_behind_keeps_every_event() {
+        use std::net::Shutdown;
+
+        let (daemon_side, app_side) = UnixStream::pair().unwrap();
+        let pending: Arc<Mutex<ReqMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let events: Arc<Mutex<EventMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let broken = Arc::new(AtomicBool::new(false));
+        let behind = subscribe(&events, "behind");
+        drop(subscribe(&events, "gone"));
+
+        let reader = {
+            let (pending, events, broken) = (Arc::clone(&pending), Arc::clone(&events), Arc::clone(&broken));
+            std::thread::spawn(move || {
+                run_reader(BufReader::new(app_side), pending, events, broken, 0, Arc::new(AtomicU64::new(0)))
+            })
+        };
+
+        // Far more than any small buffer, with nobody reading yet.
+        const BURST: u64 = 2_000;
+        let mut w = &daemon_side;
+        for seq in 0..BURST {
+            let line = serde_json::json!({ "event": "data", "id": "behind", "seq": seq, "bytes": "eA==" });
+            writeln!(w, "{line}").unwrap();
+        }
+        writeln!(w, "{}", serde_json::json!({ "event": "data", "id": "gone", "seq": 0, "bytes": "eA==" })).unwrap();
+        daemon_side.shutdown(Shutdown::Both).unwrap();
+        reader.join().unwrap();
+
+        let seqs: Vec<u64> = behind
+            .try_iter()
+            .filter_map(|ev| match ev {
+                TermEvent::Data { seq, bytes } => {
+                    assert_eq!(bytes, b"x");
+                    Some(seq)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seqs.len() as u64, BURST, "events were lost while the subscriber was behind");
+        assert_eq!(seqs, (0..BURST).collect::<Vec<_>>());
+        let map = events.lock();
+        assert!(map.contains_key("behind"), "a subscriber that was only behind was dropped");
+        assert!(!map.contains_key("gone"), "a subscriber whose receiver is gone must be removed");
+    }
+
+    /// #1739: the app counts on `replay_done` only from a daemon that says
+    /// so, or that lists `foreground_job` (which came after the marker); a
+    /// daemon that lists nothing may predate it.
+    #[test]
+    fn knows_which_daemons_end_their_replay() {
+        let f = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(features_mark_replay_end(&f(&["replay_done"])));
+        assert!(features_mark_replay_end(&f(&["foreground_job"])));
+        assert!(features_mark_replay_end(&f(&["foreground_job", "replay_done"])));
+        assert!(!features_mark_replay_end(&f(&[])));
+        assert!(!features_mark_replay_end(&f(&["something_else"])));
+    }
+
+    /// Run `run_reader` over a socket pair: `lines` are what the daemon
+    /// sends, then it hangs up. Returns once the reader has routed them all.
+    fn route_lines(events: &Arc<Mutex<EventMap>>, lines: impl IntoIterator<Item = Value>) {
+        use std::net::Shutdown;
+        let (daemon_side, app_side) = UnixStream::pair().unwrap();
+        let pending: Arc<Mutex<ReqMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let broken = Arc::new(AtomicBool::new(false));
+        let reader = {
+            let events = Arc::clone(events);
+            std::thread::spawn(move || {
+                run_reader(BufReader::new(app_side), pending, events, broken, 0, Arc::new(AtomicU64::new(0)))
+            })
+        };
+        let mut w = &daemon_side;
+        for line in lines {
+            writeln!(w, "{line}").unwrap();
+        }
+        daemon_side.shutdown(Shutdown::Both).unwrap();
+        reader.join().unwrap();
+    }
+
+    fn data_line(id: &str, seq: u64, bytes: &[u8]) -> Value {
+        use base64::Engine as _;
+        let b = base64::engine::general_purpose::STANDARD.encode(bytes);
+        serde_json::json!({ "event": "data", "id": id, "seq": seq, "bytes": b })
+    }
+
+    /// #1739 review: Talk's shell holds its capture unread between commands,
+    /// so a job it left running (or a flood) must not grow it without bound.
+    /// The capture keeps the newest output within its limits, in order, and
+    /// its subscriber stays; a pane's stream on the same reader keeps all.
+    #[test]
+    fn a_capture_left_unread_keeps_only_its_newest_output() {
+        let events: Arc<Mutex<EventMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let limits = CaptureLimits { bytes: 64 * 1024, events: 10_000 };
+        let capture = subscribe_capture(&events, "talk", limits);
+        let pane = subscribe(&events, "pane");
+
+        const CHUNKS: u64 = 1_000;
+        let chunk = [b'z'; 1024];
+        route_lines(
+            &events,
+            (0..CHUNKS).flat_map(|seq| [data_line("talk", seq, &chunk), data_line("pane", seq, &chunk)]),
+        );
+
+        // 64 KiB of 1 KiB chunks: the last 64, in order.
+        let mut kept = Vec::new();
+        while let Ok(ev) = capture.try_recv() {
+            match ev {
+                TermEvent::Data { seq, bytes } => {
+                    assert_eq!(bytes.len(), 1024);
+                    kept.push(seq);
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(kept, (CHUNKS - 64..CHUNKS).collect::<Vec<_>>());
+        assert_eq!(pane.try_iter().count() as u64, CHUNKS, "a pane's stream is never capped");
+        assert!(events.lock().contains_key("talk"), "a capped capture keeps its subscriber");
+
+        // The event limit holds too, for events with no bytes.
+        let events: Arc<Mutex<EventMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let capture = subscribe_capture(&events, "talk", CaptureLimits { bytes: usize::MAX, events: 5 });
+        route_lines(
+            &events,
+            (0..50).map(|_| serde_json::json!({ "event": "attention", "id": "talk" })),
+        );
+        let mut n = 0;
+        while capture.try_recv().is_ok() {
+            n += 1;
+        }
+        assert_eq!(n, 5);
+    }
+
+    /// A capture reads like a channel: it times out while nothing comes,
+    /// ends once its subscriber is replaced (after what was left is read),
+    /// and the router removes it once its receiver is gone.
+    #[test]
+    fn a_capture_reads_like_a_channel() {
+        use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+        use std::time::Duration;
+
+        let events: Arc<Mutex<EventMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let first = subscribe_capture(&events, "talk", CaptureLimits::TALK_SHELL);
+        assert!(matches!(first.try_recv(), Err(TryRecvError::Empty)));
+        assert!(matches!(first.recv_timeout(Duration::from_millis(20)), Err(RecvTimeoutError::Timeout)));
+
+        // A reader waiting in recv_timeout gets an event as it arrives.
+        let waiter = {
+            let events = Arc::clone(&events);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                route_lines(&events, [data_line("talk", 7, b"hi")]);
+            })
+        };
+        match first.recv_timeout(Duration::from_secs(5)) {
+            Ok(TermEvent::Data { seq: 7, bytes }) => assert_eq!(bytes, b"hi"),
+            other => panic!("expected the chunk, got {other:?}"),
+        }
+        waiter.join().unwrap();
+
+        // Re-attached: the old capture reads what it had, then ends.
+        route_lines(&events, [data_line("talk", 8, b"left")]);
+        let second = subscribe_capture(&events, "talk", CaptureLimits::TALK_SHELL);
+        assert!(matches!(first.try_recv(), Ok(TermEvent::Data { seq: 8, .. })));
+        assert!(matches!(first.try_recv(), Err(TryRecvError::Disconnected)));
+        assert!(matches!(first.recv_timeout(Duration::from_millis(20)), Err(RecvTimeoutError::Disconnected)));
+
+        // Its receiver gone, the next event removes the subscriber.
+        drop(second);
+        route_lines(&events, [data_line("talk", 9, b"x")]);
+        assert!(!events.lock().contains_key("talk"));
     }
 }

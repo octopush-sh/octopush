@@ -36,6 +36,14 @@ struct PtyDataEvent {
     /// a reattach), false for live output. The frontend's OSC 52 clipboard
     /// guard refuses to act on history. See `TermEvent::ReplayDone`.
     replay: bool,
+    /// The daemon is known to mark where its replay ends
+    /// (`DaemonClient::marks_replay_end`), so `replay` is exact. False on a
+    /// reattach to a daemon that may not, where `replay` stays true for good
+    /// and also covers live output; and on every chunk of a fresh spawn. The
+    /// frontend keeps xterm's answers to replayed queries out of the shell
+    /// only when it is true (#1739).
+    #[serde(rename = "replayEnds")]
+    replay_ends: bool,
 }
 
 /// Event payload for `pty://exit`
@@ -250,7 +258,7 @@ impl PtyManager {
         let pid = self.client.spawn(&id, &here, &opts.env, opts.shell.as_deref(), opts.rows, opts.cols)?;
         self.ledger.restarted(&id, &opts.env, pid, opts.shell.as_deref());
         let rx = self.client.attach(&id, 0)?;
-        start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, false, Arc::clone(&self.generations), generation);
+        start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, Begins::Fresh, Arc::clone(&self.generations), generation);
         self.active.insert(id.clone(), ());
         app.send("pty://restarted", PtyRestartedEvent { session_id: id, cwd: here });
         Ok(SpawnMode::Spawned { pid })
@@ -280,7 +288,7 @@ impl PtyManager {
         let rx = client.attach(&id, 0)?;
 
         let generation = self.next_generation(&id);
-        start_reader_thread(app, id.clone(), rx, opts.on_output, false, Arc::clone(&self.generations), generation);
+        start_reader_thread(app, id.clone(), rx, opts.on_output, Begins::Fresh, Arc::clone(&self.generations), generation);
 
         self.active.insert(id, ());
         Ok(())
@@ -312,9 +320,11 @@ impl PtyManager {
         let mode = if is_running {
             // Reattach: the daemon already owns this PTY.
             tracing::info!(session_id = %id, "reattaching to surviving daemon PTY");
+            // Asked before the attach, so the replay's first chunk carries it.
+            let replay_ends = client.marks_replay_end();
             let rx = client.attach(&id, 0)?;
             let generation = self.next_generation(&id);
-            start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, true, Arc::clone(&self.generations), generation);
+            start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, Begins::Reattach { marked: replay_ends }, Arc::clone(&self.generations), generation);
             SpawnMode::Reattached
         } else {
             // Spawn fresh.
@@ -329,7 +339,7 @@ impl PtyManager {
             self.ledger.spawned(&id, &opts.env, pid, opts.shell.as_deref());
             let rx = client.attach(&id, 0)?;
             let generation = self.next_generation(&id);
-            start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, false, Arc::clone(&self.generations), generation);
+            start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, Begins::Fresh, Arc::clone(&self.generations), generation);
             SpawnMode::Spawned { pid }
         };
 
@@ -380,26 +390,45 @@ impl PtyManager {
 // Shared reader-thread helper
 // ---------------------------------------------------------------------------
 
+/// How a reader's attachment began.
+#[derive(Debug, Clone, Copy)]
+enum Begins {
+    /// A fresh shell: its output is live from the start.
+    Fresh,
+    /// A reattach: the daemon replays the session's history first. `marked`:
+    /// the daemon is known to mark where that replay ends
+    /// (`DaemonClient::marks_replay_end`).
+    Reattach { marked: bool },
+}
+
 /// Spawn a background thread that forwards [`TermEvent`]s from `rx` to the
 /// Tauri frontend as `pty://data` / `pty://exit` events.
 ///
-/// If `is_reattach` is true, a `pty://reattached` event is fired once before
+/// On a reattach (`begins`), a `pty://reattached` event is fired once before
 /// the normal event loop begins so the frontend can mark the terminal restored.
 fn start_reader_thread(
     app: impl EventSink,
     id: String,
     rx: std::sync::mpsc::Receiver<TermEvent>,
     on_output: Option<OutputHook>,
-    is_reattach: bool,
+    begins: Begins,
     generations: Generations,
     generation: u64,
 ) {
+    let is_reattach = matches!(begins, Begins::Reattach { .. });
+    let replay_ends = matches!(begins, Begins::Reattach { marked: true });
     // A reader whose shell was replaced: its exit isn't the terminal's.
     let replaced = move |id: &str| generations.lock().get(id).copied() != Some(generation);
     let thread_name = format!("pty-attach-{id}");
     std::thread::Builder::new()
         .name(thread_name)
         .spawn(move || {
+            // The output hook (the token scanner) takes the app's database
+            // lock for every chunk, and any command can hold that lock for a
+            // while. It gets the chunks in order on a thread of its own, so a
+            // wait there never holds back the pane's output (#1739). It ends
+            // once this thread does and it has caught up.
+            let hook = on_output.and_then(|hook| spawn_output_hook(&id, hook));
             // Signal the frontend that this is a reattach before the data
             // stream starts arriving.
             if is_reattach {
@@ -430,10 +459,11 @@ fn start_reader_thread(
                                 session_id: id.clone(),
                                 bytes: bytes.clone(),
                                 replay: replaying,
+                                replay_ends,
                             },
                         );
-                        if let Some(ref hook) = on_output {
-                            hook(&id, seq, &bytes);
+                        if let Some(ref hook) = hook {
+                            let _ = hook.send((seq, bytes));
                         }
                     }
                     Ok(TermEvent::Exit { .. }) if replaced(&id) => break,
@@ -505,6 +535,28 @@ fn start_reader_thread(
         .ok(); // spawn failure is logged implicitly; we don't propagate
 }
 
+/// Run `hook` on its own thread for terminal `id`: it is called with each
+/// chunk sent to the returned channel, in order, until the channel's sender
+/// is dropped. `None` (logged) if the thread could not start.
+fn spawn_output_hook(id: &str, hook: OutputHook) -> Option<std::sync::mpsc::Sender<(u64, Vec<u8>)>> {
+    let (tx, rx) = std::sync::mpsc::channel::<(u64, Vec<u8>)>();
+    let owner = id.to_string();
+    let spawned = std::thread::Builder::new()
+        .name(format!("pty-scan-{id}"))
+        .spawn(move || {
+            for (seq, bytes) in rx {
+                hook(&owner, seq, &bytes);
+            }
+        });
+    match spawned {
+        Ok(_) => Some(tx),
+        Err(e) => {
+            tracing::warn!(session_id = %id, error = %e, "could not start the terminal's output scanner");
+            None
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -516,6 +568,166 @@ mod tests {
 
     impl EventSink for Quiet {
         fn send<P: Serialize + Clone>(&self, _event: &str, _payload: P) {}
+    }
+
+    /// A sink that keeps the `pty://data` chunks it is sent.
+    #[derive(Clone, Default)]
+    struct DataRecorder(Arc<parking_lot::Mutex<Vec<Vec<u8>>>>);
+
+    impl EventSink for DataRecorder {
+        fn send<P: Serialize + Clone>(&self, event: &str, payload: P) {
+            if event != "pty://data" {
+                return;
+            }
+            let v = serde_json::to_value(payload).unwrap();
+            let bytes = v["bytes"].as_array().unwrap().iter().map(|b| b.as_u64().unwrap() as u8).collect();
+            self.0.lock().push(bytes);
+        }
+    }
+
+    /// Poll `done` for up to `secs` seconds.
+    fn eventually(secs: u64, done: impl Fn() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        while std::time::Instant::now() < deadline {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        done()
+    }
+
+    /// #1739: the output hook (the token scanner) waits on the app's
+    /// database lock, which any command can hold for a while. That wait must
+    /// never hold back the pane's output: every chunk reaches the pane while
+    /// the hook is still stuck on the first, and the hook still sees every
+    /// chunk, in order, once it gets going.
+    #[test]
+    fn a_slow_output_hook_never_holds_back_the_panes_output() {
+        const CHUNKS: u64 = 300;
+        let (tx, rx) = std::sync::mpsc::channel::<TermEvent>();
+        // The hook blocks until `release` is dropped.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let scanned = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let hook: OutputHook = {
+            let scanned = Arc::clone(&scanned);
+            Box::new(move |id, seq, bytes| {
+                let _ = held.recv_timeout(std::time::Duration::from_secs(20));
+                assert_eq!((id, bytes), ("slow-scan", &[b'a' + (seq % 26) as u8][..]));
+                scanned.lock().push(seq);
+            })
+        };
+        let sink = DataRecorder::default();
+        let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("slow-scan".to_string(), 1)])));
+        start_reader_thread(sink.clone(), "slow-scan".to_string(), rx, Some(hook), Begins::Fresh, generations, 1);
+
+        for seq in 0..CHUNKS {
+            tx.send(TermEvent::Data { seq, bytes: vec![b'a' + (seq % 26) as u8] }).unwrap();
+        }
+        let shown = eventually(5, || sink.0.lock().len() as u64 == CHUNKS);
+        assert!(
+            shown,
+            "the pane got {} of {CHUNKS} chunks while the output hook waited",
+            sink.0.lock().len()
+        );
+        let expected: Vec<Vec<u8>> = (0..CHUNKS).map(|seq| vec![b'a' + (seq % 26) as u8]).collect();
+        assert_eq!(*sink.0.lock(), expected, "the pane's chunks arrive in order");
+
+        drop(release);
+        assert!(eventually(5, || scanned.lock().len() as u64 == CHUNKS), "the hook catches up");
+        assert_eq!(*scanned.lock(), (0..CHUNKS).collect::<Vec<_>>());
+        drop(tx);
+    }
+
+    /// Sends on its channel when dropped: tells a test that whatever owned
+    /// it (here, the output hook) is gone.
+    struct DropSignal(std::sync::mpsc::Sender<()>);
+
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    /// #1739 review: the `pty-scan-<id>` thread ends once the terminal's
+    /// feed closes (its forwarder ends), after the hook has seen every
+    /// chunk; a thread per terminal that outlived it would pile up for
+    /// every session ever opened. The hook is dropped exactly when its
+    /// thread returns.
+    #[test]
+    fn the_output_hook_thread_ends_when_its_feed_closes() {
+        let (tx, rx) = std::sync::mpsc::channel::<TermEvent>();
+        let (ended_tx, ended) = std::sync::mpsc::channel::<()>();
+        let scanned = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let hook: OutputHook = {
+            let scanned = Arc::clone(&scanned);
+            let signal = DropSignal(ended_tx);
+            Box::new(move |_id, seq, _bytes| {
+                let _keep = &signal;
+                scanned.lock().push(seq);
+            })
+        };
+        let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("ends".to_string(), 1)])));
+        start_reader_thread(Quiet, "ends".to_string(), rx, Some(hook), Begins::Fresh, generations, 1);
+        for seq in 0..50 {
+            tx.send(TermEvent::Data { seq, bytes: vec![b'x'] }).unwrap();
+        }
+        assert!(
+            ended.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+            "the hook thread must live while the feed is open"
+        );
+        drop(tx);
+        assert!(
+            ended.recv_timeout(std::time::Duration::from_secs(5)).is_ok(),
+            "the hook thread outlived its closed feed"
+        );
+        assert_eq!(*scanned.lock(), (0..50).collect::<Vec<_>>(), "it saw every chunk before ending");
+    }
+
+    /// A sink that keeps each `pty://data` payload as JSON.
+    #[derive(Clone, Default)]
+    struct DataPayloads(Arc<parking_lot::Mutex<Vec<serde_json::Value>>>);
+
+    impl EventSink for DataPayloads {
+        fn send<P: Serialize + Clone>(&self, event: &str, payload: P) {
+            if event == "pty://data" {
+                self.0.lock().push(serde_json::to_value(payload).unwrap());
+            }
+        }
+    }
+
+    /// `(replay, replayEnds)` of each chunk a reader with `begins` forwards
+    /// for: two chunks, the daemon's end-of-replay marker if it sends one
+    /// (`marker`), one more chunk.
+    fn replay_tags(begins: Begins, marker: bool) -> Vec<(bool, bool)> {
+        let (tx, rx) = std::sync::mpsc::channel::<TermEvent>();
+        let sink = DataPayloads::default();
+        let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("tags".to_string(), 1)])));
+        start_reader_thread(sink.clone(), "tags".to_string(), rx, None, begins, generations, 1);
+        tx.send(TermEvent::Data { seq: 0, bytes: vec![b'a'] }).unwrap();
+        tx.send(TermEvent::Data { seq: 1, bytes: vec![b'b'] }).unwrap();
+        if marker {
+            tx.send(TermEvent::ReplayDone).unwrap();
+        }
+        tx.send(TermEvent::Data { seq: 2, bytes: vec![b'c'] }).unwrap();
+        assert!(eventually(5, || sink.0.lock().len() == 3));
+        drop(tx);
+        let tags = sink.0.lock().iter().map(|v| (v["replay"].as_bool().unwrap(), v["replayEnds"].as_bool().unwrap())).collect();
+        tags
+    }
+
+    /// #1739 review: `replayEnds` tells the pane whether `replay` is exact.
+    /// From a daemon known to mark the end, the history is tagged and so is
+    /// that fact; from one that may not, every chunk stays tagged as history
+    /// (OSC 52's safe failure) but says the tag can't be trusted to end, so
+    /// the pane still answers live queries; a fresh spawn is live.
+    #[test]
+    fn tags_whether_the_daemon_marks_the_end_of_its_replay() {
+        assert_eq!(replay_tags(Begins::Reattach { marked: true }, true), vec![(true, true), (true, true), (false, true)]);
+        // A daemon that may not send the marker, and doesn't: its live chunk
+        // is tagged as history too, so it must not claim the tag is exact.
+        assert_eq!(replay_tags(Begins::Reattach { marked: false }, false), vec![(true, false), (true, false), (true, false)]);
+        assert_eq!(replay_tags(Begins::Fresh, false), vec![(false, false), (false, false), (false, false)]);
     }
 
     fn opts(id: &str, cwd: &str, env: &HashMap<String, String>) -> SpawnOptions {
