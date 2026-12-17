@@ -66,6 +66,10 @@ export interface Osc52Clipboard {
   /** Feed PTY output to the terminal. `history` marks replayed scrollback:
    *  an OSC 52 inside it — or inside anything queued behind it — is ignored. */
   write(bytes: Uint8Array, history: boolean): void;
+  /** Whether replayed scrollback is still queued or being parsed: what xterm
+   *  says on its own meanwhile (its answers to the queries in that history)
+   *  answers programs that asked long ago, not the one running now. */
+  inHistory(): boolean;
   dispose(): void;
 }
 
@@ -129,6 +133,9 @@ export function attachOsc52Clipboard(term: Terminal, opts: Osc52Options): Osc52C
       // Counted after the call: xterm never runs the callback synchronously
       // from here, and a write that throws must not leave the gate stuck.
       historyPending++;
+    },
+    inHistory() {
+      return historyPending > 0;
     },
     dispose() {
       if (timer !== undefined) clearTimeout(timer);

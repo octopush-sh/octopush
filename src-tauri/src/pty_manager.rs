@@ -400,6 +400,12 @@ fn start_reader_thread(
     std::thread::Builder::new()
         .name(thread_name)
         .spawn(move || {
+            // The output hook (the token scanner) takes the app's database
+            // lock for every chunk, and any command can hold that lock for a
+            // while. It gets the chunks in order on a thread of its own, so a
+            // wait there never holds back the pane's output (#1739). It ends
+            // once this thread does and it has caught up.
+            let hook = on_output.and_then(|hook| spawn_output_hook(&id, hook));
             // Signal the frontend that this is a reattach before the data
             // stream starts arriving.
             if is_reattach {
@@ -432,8 +438,8 @@ fn start_reader_thread(
                                 replay: replaying,
                             },
                         );
-                        if let Some(ref hook) = on_output {
-                            hook(&id, seq, &bytes);
+                        if let Some(ref hook) = hook {
+                            let _ = hook.send((seq, bytes));
                         }
                     }
                     Ok(TermEvent::Exit { .. }) if replaced(&id) => break,
@@ -505,6 +511,28 @@ fn start_reader_thread(
         .ok(); // spawn failure is logged implicitly; we don't propagate
 }
 
+/// Run `hook` on its own thread for terminal `id`: it is called with each
+/// chunk sent to the returned channel, in order, until the channel's sender
+/// is dropped. `None` (logged) if the thread could not start.
+fn spawn_output_hook(id: &str, hook: OutputHook) -> Option<std::sync::mpsc::Sender<(u64, Vec<u8>)>> {
+    let (tx, rx) = std::sync::mpsc::channel::<(u64, Vec<u8>)>();
+    let owner = id.to_string();
+    let spawned = std::thread::Builder::new()
+        .name(format!("pty-scan-{id}"))
+        .spawn(move || {
+            for (seq, bytes) in rx {
+                hook(&owner, seq, &bytes);
+            }
+        });
+    match spawned {
+        Ok(_) => Some(tx),
+        Err(e) => {
+            tracing::warn!(session_id = %id, error = %e, "could not start the terminal's output scanner");
+            None
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -516,6 +544,75 @@ mod tests {
 
     impl EventSink for Quiet {
         fn send<P: Serialize + Clone>(&self, _event: &str, _payload: P) {}
+    }
+
+    /// A sink that keeps the `pty://data` chunks it is sent.
+    #[derive(Clone, Default)]
+    struct DataRecorder(Arc<parking_lot::Mutex<Vec<Vec<u8>>>>);
+
+    impl EventSink for DataRecorder {
+        fn send<P: Serialize + Clone>(&self, event: &str, payload: P) {
+            if event != "pty://data" {
+                return;
+            }
+            let v = serde_json::to_value(payload).unwrap();
+            let bytes = v["bytes"].as_array().unwrap().iter().map(|b| b.as_u64().unwrap() as u8).collect();
+            self.0.lock().push(bytes);
+        }
+    }
+
+    /// Poll `done` for up to `secs` seconds.
+    fn eventually(secs: u64, done: impl Fn() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        while std::time::Instant::now() < deadline {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        done()
+    }
+
+    /// #1739: the output hook (the token scanner) waits on the app's
+    /// database lock, which any command can hold for a while. That wait must
+    /// never hold back the pane's output: every chunk reaches the pane while
+    /// the hook is still stuck on the first, and the hook still sees every
+    /// chunk, in order, once it gets going.
+    #[test]
+    fn a_slow_output_hook_never_holds_back_the_panes_output() {
+        const CHUNKS: u64 = 300;
+        let (tx, rx) = std::sync::mpsc::channel::<TermEvent>();
+        // The hook blocks until `release` is dropped.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let scanned = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let hook: OutputHook = {
+            let scanned = Arc::clone(&scanned);
+            Box::new(move |id, seq, bytes| {
+                let _ = held.recv_timeout(std::time::Duration::from_secs(20));
+                assert_eq!((id, bytes), ("slow-scan", &[b'a' + (seq % 26) as u8][..]));
+                scanned.lock().push(seq);
+            })
+        };
+        let sink = DataRecorder::default();
+        let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("slow-scan".to_string(), 1)])));
+        start_reader_thread(sink.clone(), "slow-scan".to_string(), rx, Some(hook), false, generations, 1);
+
+        for seq in 0..CHUNKS {
+            tx.send(TermEvent::Data { seq, bytes: vec![b'a' + (seq % 26) as u8] }).unwrap();
+        }
+        let shown = eventually(5, || sink.0.lock().len() as u64 == CHUNKS);
+        assert!(
+            shown,
+            "the pane got {} of {CHUNKS} chunks while the output hook waited",
+            sink.0.lock().len()
+        );
+        let expected: Vec<Vec<u8>> = (0..CHUNKS).map(|seq| vec![b'a' + (seq % 26) as u8]).collect();
+        assert_eq!(*sink.0.lock(), expected, "the pane's chunks arrive in order");
+
+        drop(release);
+        assert!(eventually(5, || scanned.lock().len() as u64 == CHUNKS), "the hook catches up");
+        assert_eq!(*scanned.lock(), (0..CHUNKS).collect::<Vec<_>>());
+        drop(tx);
     }
 
     fn opts(id: &str, cwd: &str, env: &HashMap<String, String>) -> SpawnOptions {

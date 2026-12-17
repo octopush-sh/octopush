@@ -527,6 +527,49 @@ describe("TerminalPane — OSC 52", () => {
   });
 });
 
+// ─── Replayed history: xterm's answers stay out of the shell (#1739) ──
+// The gate's timing against the real xterm parser is proven in
+// lib/osc52.test.ts; here, the pane's wiring: what xterm says on its own
+// while history is parsed is dropped, keys are not.
+
+describe("TerminalPane — replayed history", () => {
+  it("never types xterm's answers to replayed queries into the shell; keys and live answers go through", async () => {
+    render(<TerminalPane terminalId="rh1" workspaceId="ws" workspacePath="/p" label="L" shown focused />);
+    await act(async () => { await Promise.resolve(); });
+    const term = xtermHoisted.last!;
+    const pending: Array<() => void> = [];
+    term.write.mockImplementation((_data: unknown, cb?: () => void) => {
+      if (cb) pending.push(cb);
+    });
+
+    // A reattach replays a prompt that once asked for the device attributes
+    // and the background colour; xterm answers both while parsing it.
+    emitData({ sessionId: "rh1", bytes: [...new TextEncoder().encode("\x1b[c\x1b]11;?\x1b\\")], replay: true });
+    expect(pending).toHaveLength(1);
+    term.dataHandler!("\x1b[?1;2c");
+    term.dataHandler!("\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\");
+    expect(mockIpc.writeTextToSession).not.toHaveBeenCalled();
+
+    // A key pressed meanwhile is the user's: it reaches the shell.
+    term.dataHandler!("l");
+    expect(mockIpc.writeTextToSession).toHaveBeenCalledWith("rh1", "l");
+
+    // History parsed: a live program's query gets its answer.
+    pending.shift()!();
+    term.dataHandler!("\x1b[?1;2c");
+    expect(mockIpc.writeTextToSession).toHaveBeenLastCalledWith("rh1", "\x1b[?1;2c");
+    expect(mockIpc.writeTextToSession).toHaveBeenCalledTimes(2);
+  });
+
+  it("answers live queries at once on a pane with no history", async () => {
+    render(<TerminalPane terminalId="rh2" workspaceId="ws" workspacePath="/p" label="L" shown focused />);
+    await act(async () => { await Promise.resolve(); });
+    emitData({ sessionId: "rh2", bytes: [0x1b, 0x5b, 0x63] });
+    xtermHoisted.last!.dataHandler!("\x1b[?1;2c");
+    expect(mockIpc.writeTextToSession).toHaveBeenCalledWith("rh2", "\x1b[?1;2c");
+  });
+});
+
 describe("TerminalPane — native selection override", () => {
   it("lets Option-drag force a native xterm selection while a program owns the mouse", async () => {
     render(

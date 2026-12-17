@@ -145,7 +145,22 @@ type ReqMap = HashMap<u64, stdmpsc::SyncSender<Value>>;
 /// attach. A re-attach (terminal reopened) *replaces* the prior subscriber;
 /// keeping a list here would fan every byte out to stale receivers from
 /// previous attaches and duplicate the rendered output.
-type EventMap = HashMap<String, stdmpsc::SyncSender<TermEvent>>;
+///
+/// Unbounded (#1739). The reader thread is shared by every terminal and
+/// must never wait on one, and nothing else ever re-attaches a live pane:
+/// a bounded channel whose subscriber fell behind for a moment (a burst of
+/// `git` progress while its forwarder waited) used to be dropped for good,
+/// freezing the pane mid-output while the shell ran on. A subscriber goes
+/// only when its receiver does ([`subscribe`]).
+type EventMap = HashMap<String, stdmpsc::Sender<TermEvent>>;
+
+/// Make `id`'s event subscriber, replacing any earlier one (whose receiver
+/// then ends), and return its receiver.
+fn subscribe(events: &Mutex<EventMap>, id: &str) -> stdmpsc::Receiver<TermEvent> {
+    let (tx, rx) = stdmpsc::channel::<TermEvent>();
+    events.lock().insert(id.to_string(), tx);
+    rx
+}
 
 struct Inner {
     /// The connection's socket. Requests are written through it directly
@@ -329,7 +344,8 @@ impl DaemonClient {
     /// Attach to a terminal's event stream.
     ///
     /// Returns a `Receiver` that yields [`TermEvent`]s as they arrive from the
-    /// daemon.  The caller must drain the receiver promptly (channel capacity 256).
+    /// daemon. Unbounded: a caller that falls behind never loses its stream
+    /// (see [`EventMap`]), but it should keep draining.
     pub fn attach(
         &self,
         id: &str,
@@ -340,12 +356,10 @@ impl DaemonClient {
         // this id: dropping the old sender closes its receiver, which lets the
         // stale reader thread from a previous attach terminate cleanly instead
         // of duplicating every byte (see EventMap docs).
-        let (tx, rx) = stdmpsc::sync_channel::<TermEvent>(256);
-        {
+        let rx = {
             let inner_guard = self.inner.lock();
-            let mut ev = inner_guard.events.lock();
-            ev.insert(id.to_string(), tx);
-        }
+            subscribe(&inner_guard.events, id)
+        };
 
         let resp = self.send_request(serde_json::json!({
             "method": "attach",
@@ -621,12 +635,14 @@ fn run_reader(
                 _ => continue,
             };
 
-            // Route to the single current subscriber for this id. If the
-            // channel is gone (the receiver was dropped — i.e. superseded by a
-            // newer attach, or the pane unmounted), remove the dead entry.
+            // Route to the single current subscriber for this id. The send
+            // fails only when the channel is gone (the receiver was dropped —
+            // i.e. superseded by a newer attach, or the pane unmounted): then
+            // remove the dead entry. Never for a subscriber that is merely
+            // behind (#1739, see `EventMap`).
             let mut ev_map = events.lock();
             if let Some(sender) = ev_map.get(&id) {
-                if sender.try_send(event).is_err() {
+                if sender.send(event).is_err() {
                     ev_map.remove(&id);
                 }
             }
@@ -1144,5 +1160,58 @@ mod tests {
             !got_on_rx1,
             "superseded subscriber still received output — events are being duplicated across attaches"
         );
+    }
+
+    /// #1739: a pane whose forwarder falls behind (a burst of `git` progress
+    /// chunks while it waited on something else) keeps its stream: every
+    /// event arrives, in order, once it catches up, and its subscriber stays.
+    /// It used to be dropped at the 257th queued event, and nothing ever
+    /// re-attached it: the pane froze mid-output while the shell ran on. A
+    /// subscriber whose receiver is gone (superseded, or the pane left) is
+    /// still removed. No daemon needed: the test speaks its wire format.
+    #[test]
+    fn a_subscriber_that_falls_behind_keeps_every_event() {
+        use std::net::Shutdown;
+
+        let (daemon_side, app_side) = UnixStream::pair().unwrap();
+        let pending: Arc<Mutex<ReqMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let events: Arc<Mutex<EventMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let broken = Arc::new(AtomicBool::new(false));
+        let behind = subscribe(&events, "behind");
+        drop(subscribe(&events, "gone"));
+
+        let reader = {
+            let (pending, events, broken) = (Arc::clone(&pending), Arc::clone(&events), Arc::clone(&broken));
+            std::thread::spawn(move || {
+                run_reader(BufReader::new(app_side), pending, events, broken, 0, Arc::new(AtomicU64::new(0)))
+            })
+        };
+
+        // Far more than any small buffer, with nobody reading yet.
+        const BURST: u64 = 2_000;
+        let mut w = &daemon_side;
+        for seq in 0..BURST {
+            let line = serde_json::json!({ "event": "data", "id": "behind", "seq": seq, "bytes": "eA==" });
+            writeln!(w, "{line}").unwrap();
+        }
+        writeln!(w, "{}", serde_json::json!({ "event": "data", "id": "gone", "seq": 0, "bytes": "eA==" })).unwrap();
+        daemon_side.shutdown(Shutdown::Both).unwrap();
+        reader.join().unwrap();
+
+        let seqs: Vec<u64> = behind
+            .try_iter()
+            .filter_map(|ev| match ev {
+                TermEvent::Data { seq, bytes } => {
+                    assert_eq!(bytes, b"x");
+                    Some(seq)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seqs.len() as u64, BURST, "events were lost while the subscriber was behind");
+        assert_eq!(seqs, (0..BURST).collect::<Vec<_>>());
+        let map = events.lock();
+        assert!(map.contains_key("behind"), "a subscriber that was only behind was dropped");
+        assert!(!map.contains_key("gone"), "a subscriber whose receiver is gone must be removed");
     }
 }

@@ -113,6 +113,28 @@ describe("attachOsc52Clipboard — against the real xterm", () => {
     h.cleanup();
   });
 
+  it("says history is being parsed exactly while xterm answers the queries in it, not live ones (#1739)", async () => {
+    // A prompt's or a CLI's queries, as a reattach replays them: device
+    // attributes (DA1, DA2) and a cursor-position request. xterm answers
+    // each through onData while it parses the chunk that holds it.
+    const h = harness();
+    const answers: Array<{ data: string; inHistory: boolean }> = [];
+    h.term.onData((data) => answers.push({ data, inHistory: h.bridge.inHistory() }));
+    h.bridge.write(enc("\x1b[c\x1b[6n"), true);
+    h.bridge.write(enc("\x1b[>c"), true);
+    // Live output right behind the history: the program asks now.
+    h.bridge.write(enc("\x1b[c"), false);
+    expect(h.bridge.inHistory()).toBe(true);
+    await parsed();
+    expect(answers.map((a) => a.inHistory)).toEqual([true, true, true, false]);
+    expect(answers[0].data).toMatch(/^\x1b\[\?[\d;]*c$/);
+    expect(answers[1].data).toMatch(/^\x1b\[\d+;\d+R$/);
+    expect(answers[2].data).toMatch(/^\x1b\[>[\d;]*c$/);
+    expect(answers[3].data).toBe(answers[0].data);
+    expect(h.bridge.inHistory()).toBe(false);
+    h.cleanup();
+  });
+
   it("asks the policy at the moment the sequence arrives", async () => {
     const h = harness();
     h.allow(false);

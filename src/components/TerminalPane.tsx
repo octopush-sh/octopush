@@ -799,7 +799,14 @@ export function TerminalPane({
       if (!ptyId) return;
       // Only a key or paste answers a prompt — not xterm's own query replies
       // or mouse reports, which arrive here too.
-      if (isTypedInput(data)) applyShownWaiting({ type: "input" });
+      const typed = isTypedInput(data);
+      // Replayed scrollback holds the queries programs once sent (a prompt's
+      // or a CLI's device-attribute, cursor-position and colour queries);
+      // xterm answers them again as it parses the history. Nobody asked now,
+      // so the shell would take the answers as typed text: stray characters
+      // at the prompt (#1739). Keys and pastes always go through.
+      if (!typed && osc52.inHistory()) return;
+      if (typed) applyShownWaiting({ type: "input" });
       ipc.writeTextToSession(ptyId, data).catch(() => {});
     });
 
