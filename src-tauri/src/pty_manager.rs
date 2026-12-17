@@ -177,6 +177,9 @@ pub struct PtyManager {
     /// terminals it restarted behind one (#1713): what keeps a restart from
     /// feeding on itself when the OS can't say how a shell started.
     ledger: crate::ship_barrier::Ledger,
+    /// How the ledger reads a shell (`ship_barrier::read_shell`; tests give
+    /// their own answer).
+    read: fn(u32, &str) -> crate::ship_barrier::ShellRead,
 }
 
 /// The current reader generation of each terminal ([`PtyManager::generations`]).
@@ -191,7 +194,21 @@ impl PtyManager {
             active: HashMap::new(),
             generations: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             ledger: crate::ship_barrier::Ledger::default(),
+            read: crate::ship_barrier::read_shell,
         }
+    }
+
+    /// Note the shell just spawned for terminal `id` as `pid` (restarted
+    /// behind the barrier when `restarted`) and read it once right away
+    /// (`Ledger::first_read`): a kernel read that doesn't wait on the
+    /// process, so it is fine under the manager's lock.
+    fn note_spawn(&mut self, id: &str, opts: &SpawnOptions, pid: u32, restarted: bool) {
+        if restarted {
+            self.ledger.restarted(id, &opts.env, pid, opts.shell.as_deref());
+        } else {
+            self.ledger.spawned(id, &opts.env, pid, opts.shell.as_deref());
+        }
+        self.ledger.first_read(id, pid, self.read);
     }
 
     /// Whether terminal `id`, whose process the daemon names `pid`, must be
@@ -199,7 +216,7 @@ impl PtyManager {
     /// (#1275): never the shell this manager spawned behind it unless the OS
     /// says it started outside, and at most once per posture change ([`crate::ship_barrier::Ledger::must_restart`]).
     pub fn must_restart(&self, id: &str, pid: Option<u32>, bin: &str) -> bool {
-        self.ledger.must_restart(id, pid, bin, crate::ship_barrier::read_shell)
+        self.ledger.must_restart(id, pid, bin, self.read)
     }
 
     /// A new reader generation for `id`: every reader started before it is
@@ -222,7 +239,7 @@ impl PtyManager {
     /// barrier, so neither this path nor the sweep restarts it again for
     /// the same posture (#1713).
     pub fn restart_or_attach(&mut self, app: impl EventSink, opts: SpawnOptions) -> AppResult<SpawnMode> {
-        let here = crate::ship_barrier::unheld_cwd(&self.client, &self.ledger, &opts.id, &opts.env, &opts.cwd, crate::ship_barrier::read_shell)
+        let here = crate::ship_barrier::unheld_cwd(&self.client, &self.ledger, &opts.id, &opts.env, &opts.cwd, self.read)
             .map_err(crate::error::AppError::Other)?;
         let Some(here) = here else { return self.spawn_or_attach(app, opts) };
         self.restart_at(app, opts, here)
@@ -256,7 +273,7 @@ impl PtyManager {
         let generation = self.next_generation(&id);
         self.client.remove(&id)?;
         let pid = self.client.spawn(&id, &here, &opts.env, opts.shell.as_deref(), opts.rows, opts.cols)?;
-        self.ledger.restarted(&id, &opts.env, pid, opts.shell.as_deref());
+        self.note_spawn(&id, &opts, pid, true);
         let rx = self.client.attach(&id, 0)?;
         start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, Begins::Fresh, Arc::clone(&self.generations), generation);
         self.active.insert(id.clone(), ());
@@ -282,7 +299,7 @@ impl PtyManager {
             opts.rows,
             opts.cols,
         )?;
-        self.ledger.spawned(&id, &opts.env, pid, opts.shell.as_deref());
+        self.note_spawn(&id, &opts, pid, false);
 
         // Attach: get an event receiver for live output.
         let rx = client.attach(&id, 0)?;
@@ -336,7 +353,7 @@ impl PtyManager {
                 opts.rows,
                 opts.cols,
             )?;
-            self.ledger.spawned(&id, &opts.env, pid, opts.shell.as_deref());
+            self.note_spawn(&id, &opts, pid, false);
             let rx = client.attach(&id, 0)?;
             let generation = self.next_generation(&id);
             start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, Begins::Fresh, Arc::clone(&self.generations), generation);
@@ -745,8 +762,9 @@ mod tests {
 
     /// The manager keeps the ledger the barrier sweep asks (#1713, #1720):
     /// `spawn` and `spawn_or_attach` record the shell they start behind a
-    /// barrier and whether it is the setup runner, `restart_or_attach` and `restart_judged` mark the restart, a
-    /// later respawn keeps the mark, and `remove` forgets the terminal.
+    /// barrier and whether it is the setup runner, `restart_or_attach` and
+    /// `restart_judged` mark the restart, a later respawn keeps the mark,
+    /// and `remove` forgets the terminal.
     #[test]
     #[serial_test::serial]
     fn the_manager_keeps_the_barrier_ledger() {
@@ -839,5 +857,87 @@ mod tests {
         pty.remove("term-c").unwrap();
         assert!(pty.ledger.must_restart("term-c", Some(c), bin, outside), "the restart mark is forgotten");
         let _ = pty.remove("term-b");
+    }
+
+    /// A terminal the manager starts with the setup runner as its shell is
+    /// noted as the runner, by `spawn`, `spawn_or_attach`,
+    /// `restart_or_attach` and `restart_judged` alike, and read once right
+    /// after the spawn (#1742): spared while it reads as the runner only if
+    /// that first read did too, since the app's runner starts behind the
+    /// barrier and one that reads otherwise was replaced before the sweep.
+    #[test]
+    #[serial_test::serial]
+    fn a_terminal_spawned_as_the_runner_is_noted_and_read_at_once() {
+        let d = crate::talk_procs::e2e::boot();
+        let client = DaemonClient::connect_to(d.sock.to_str().unwrap()).unwrap();
+        let mut pty = PtyManager::new(Arc::clone(&client));
+        let cwd = d.tmp.path().to_string_lossy().into_owned();
+        let bin = "/data/ship-nothing/ws-1";
+        let env: HashMap<String, String> = [(crate::ship_barrier::BIN_ENV.to_string(), bin.to_string())].into();
+        // The app's own runner, where its setup terminals find it (rewritten
+        // as the app writes it, so the daemon can start it).
+        let runner = crate::workspace_setup::ensure_runner(&crate::workspace_setup::runner_dir()).unwrap();
+        assert_eq!(runner, crate::workspace_setup::runner_path());
+        // It hands over to `$SHELL`, which must exist here.
+        let mut runner_env = env.clone();
+        runner_env.insert("SHELL".to_string(), "/bin/sh".to_string());
+        let as_runner = |id: &str| SpawnOptions { shell: Some(runner.to_string_lossy().into_owned()), ..opts(id, &cwd, &runner_env) };
+        let setup = |_: u32, _: &str| ShellRead::Setup;
+        let running = |id: &str| client.list_terminals().unwrap().into_iter().find(|t| t.id == id && t.running).and_then(|t| t.pid);
+        // The daemon can name a startup job for a moment: wait for the shell.
+        let settle = |id: &str, pid: u32| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while running(id) != Some(pid) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert_eq!(running(id), Some(pid), "{id} runs");
+        };
+
+        // Its first read is the runner's: spared, by `spawn` and by
+        // `spawn_or_attach`.
+        pty.read = |_: u32, _: &str| ShellRead::Setup;
+        pty.spawn(Quiet, as_runner("setup-a")).unwrap();
+        assert!(pty.ledger.spawned_as_runner("setup-a"), "spawn notes the runner");
+        assert!(!pty.ledger.must_restart("setup-a", None, bin, setup), "spawn: spared as the runner");
+        let SpawnMode::Spawned { pid: b } = pty.spawn_or_attach(Quiet, as_runner("setup-b")).unwrap() else {
+            panic!("setup-b spawned fresh")
+        };
+        assert!(pty.ledger.spawned_as_runner("setup-b"), "spawn_or_attach notes the runner");
+        assert!(!pty.ledger.must_restart("setup-b", Some(b), bin, setup), "spawn_or_attach: spared as the runner");
+
+        // A restart notes it too: `restart_or_attach` (the terminal is
+        // judged first, unknown to this manager) and `restart_judged`.
+        let old = client.spawn("setup-c", &cwd, &HashMap::new(), Some("/bin/sh"), 24, 80).unwrap();
+        settle("setup-c", old);
+        pty.read = |_: u32, _: &str| ShellRead::Outside;
+        let SpawnMode::Spawned { pid: c } = pty.restart_or_attach(Quiet, as_runner("setup-c")).unwrap() else {
+            panic!("setup-c restarted")
+        };
+        assert_ne!(c, old, "a fresh shell");
+        assert!(pty.ledger.spawned_as_runner("setup-c"), "restart_or_attach notes the runner");
+        let d_old = client.spawn("setup-d", &cwd, &HashMap::new(), Some("/bin/sh"), 24, 80).unwrap();
+        settle("setup-d", d_old);
+        assert!(pty.restart_judged(Quiet, as_runner("setup-d"), Some(d_old)).unwrap().is_some(), "setup-d restarted");
+        assert!(pty.ledger.spawned_as_runner("setup-d"), "restart_judged notes the runner");
+
+        // Its first read is anything else (it reads behind the barrier, as
+        // the app's runner does, or the OS can't say yet): judged once it
+        // reads as the runner, which only an exec into it without the
+        // barrier's variable makes it.
+        let firsts: [(&str, fn(u32, &str) -> ShellRead); 2] =
+            [("setup-e", |_, _| ShellRead::Behind), ("setup-f", |_, _| ShellRead::Unknown)];
+        for (id, first) in firsts {
+            pty.read = first;
+            let SpawnMode::Spawned { pid } = pty.spawn_or_attach(Quiet, as_runner(id)).unwrap() else {
+                panic!("{id} spawned fresh")
+            };
+            assert!(pty.ledger.must_restart(id, Some(pid), bin, setup), "{id}: first read not the runner's, then the runner: judged");
+        }
+        // A shell spawned as anything else is never noted as the runner.
+        pty.spawn(Quiet, opts("term-g", &cwd, &env)).unwrap();
+        assert!(!pty.ledger.spawned_as_runner("term-g"));
+        for id in ["setup-a", "setup-b", "setup-c", "setup-d", "setup-e", "setup-f", "term-g"] {
+            let _ = pty.remove(id);
+        }
     }
 }
