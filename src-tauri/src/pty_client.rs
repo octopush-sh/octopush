@@ -10,7 +10,9 @@
 //!
 //! Connection healing: if the socket EOF's, the client attempts one reconnect
 //! (calls [`pty_daemon::ensure_daemon_running`] and re-opens the socket). If
-//! that fails too, the error is surfaced to the next caller.
+//! that fails too, the error is surfaced to the next caller. A reconnect
+//! attaches every open subscriber to the new connection, from where it left
+//! off (`DaemonClient::reattach_subscribers`).
 
 use crate::error::{AppError, AppResult};
 use crate::pty_daemon;
@@ -145,7 +147,40 @@ type ReqMap = HashMap<u64, stdmpsc::SyncSender<Value>>;
 /// attach. A re-attach (terminal reopened) *replaces* the prior subscriber;
 /// keeping a list here would fan every byte out to stale receivers from
 /// previous attaches and duplicate the rendered output.
-type EventMap = HashMap<String, stdmpsc::SyncSender<TermEvent>>;
+type EventMap = HashMap<String, Subscriber>;
+
+/// The current attach of one terminal.
+struct Subscriber {
+    tx: stdmpsc::SyncSender<TermEvent>,
+    /// Tells this attach from a later one of the same terminal.
+    token: u64,
+    /// The seq after the last ring chunk delivered: where a re-attach on a
+    /// new connection picks up (#1743). `None` until one arrives.
+    resume_seq: Option<u64>,
+}
+
+/// Seqs from here up are the daemon's disk-log replay chunks, numbered down
+/// from `u64::MAX`, not the session's own counter.
+const DISK_REPLAY_SEQS: u64 = u64::MAX / 2;
+
+/// Numbers every attach ([`Subscriber::token`]).
+static NEXT_SUBSCRIBER: AtomicU64 = AtomicU64::new(1);
+
+impl Subscriber {
+    /// Where a re-attach asks the daemon to start: right after the last
+    /// chunk this attach saw. Without one, `u64::MAX` asks for live output
+    /// only, so the history the pane already shows is not replayed into it.
+    fn resume_from(&self) -> u64 {
+        self.resume_seq.unwrap_or(u64::MAX)
+    }
+
+    /// Notes a delivered chunk's seq.
+    fn delivered(&mut self, seq: u64) {
+        if seq < DISK_REPLAY_SEQS {
+            self.resume_seq = Some(self.resume_seq.map_or(seq + 1, |r| r.max(seq + 1)));
+        }
+    }
+}
 
 struct Inner {
     /// The connection's socket. Requests are written through it directly
@@ -344,7 +379,8 @@ impl DaemonClient {
         {
             let inner_guard = self.inner.lock();
             let mut ev = inner_guard.events.lock();
-            ev.insert(id.to_string(), tx);
+            let token = NEXT_SUBSCRIBER.fetch_add(1, Ordering::Relaxed);
+            ev.insert(id.to_string(), Subscriber { tx, token, resume_seq: None });
         }
 
         let resp = self.send_request(serde_json::json!({
@@ -480,7 +516,63 @@ impl DaemonClient {
             })
             .map_err(|e| AppError::Other(format!("spawn reconnect reader: {e}")))?;
 
+        // The daemon dropped the old connection's attachments with it: the
+        // panes' subscribers hear nothing on this one until they are attached
+        // to it again (#1743).
+        let subscribers: Vec<(String, u64, u64)> = inner
+            .events
+            .lock()
+            .iter()
+            .map(|(id, s)| (id.clone(), s.token, s.resume_from()))
+            .collect();
+        let events = Arc::clone(&inner.events);
+        drop(inner);
+        self.reattach_subscribers(&events, subscribers);
+
         Ok(())
+    }
+
+    /// Attaches each `(id, token, since_seq)` subscriber to the current
+    /// connection, from the seq after the last chunk it saw, so a pane picks
+    /// up where it left off without its history again. A subscriber replaced
+    /// meanwhile (its token changed) is left to its newer attach. A terminal
+    /// the daemon no longer knows (a reconnect that reached a new daemon) ends
+    /// its subscriber with an `Error`, which the pane shows as an exit. On a
+    /// connection failure the rest wait for the next reconnect.
+    fn reattach_subscribers(&self, events: &Mutex<EventMap>, subscribers: Vec<(String, u64, u64)>) {
+        let current = |id: &str, token: u64| events.lock().get(id).is_some_and(|s| s.token == token);
+        for (id, token, since_seq) in subscribers {
+            if !current(&id, token) {
+                continue;
+            }
+            let resp = self.request(serde_json::json!({
+                "method": "attach",
+                "id": &id,
+                "since_seq": since_seq,
+            }));
+            match resp {
+                Ok(resp) if resp["type"].as_str() == Some("error") => {
+                    if resp["connection_closed"].as_bool() == Some(true) {
+                        break;
+                    }
+                    let message = resp["message"].as_str().unwrap_or("").to_string();
+                    tracing::warn!(session_id = %id, error = %message, "re-attach after reconnect failed");
+                    let mut ev = events.lock();
+                    if ev.get(&id).is_some_and(|s| s.token == token) {
+                        if let Some(s) = ev.remove(&id) {
+                            let _ = s.tx.try_send(TermEvent::Error { message });
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(session_id = %id, error = %e, "re-attach after reconnect failed");
+                    if self.inner.lock().broken.load(Ordering::SeqCst) {
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -493,7 +585,7 @@ impl DaemonClient {
     }
 
     /// Send a JSON request, wait for the matching response, return it.
-    fn send_request(&self, mut payload: Value) -> AppResult<Value> {
+    fn send_request(&self, payload: Value) -> AppResult<Value> {
         // If the connection is broken — the daemon was replaced during an
         // Octopush update, the socket EOF'd, or we fell back to the stub client
         // at startup — try to heal it once before giving up. `try_reconnect`
@@ -505,7 +597,21 @@ impl DaemonClient {
         if is_broken {
             let _ = self.try_reconnect();
         }
-        // If it's still broken after the heal attempt, surface the error.
+        let resp = self.request(payload)?;
+
+        if let Some(msg) = resp["message"].as_str() {
+            if resp["type"].as_str() == Some("error") {
+                return Err(AppError::Other(format!("daemon error: {msg}")));
+            }
+        }
+
+        Ok(resp)
+    }
+
+    /// Sends a request on the current connection, without healing it, and
+    /// returns the daemon's answer as is, an `error` answer included.
+    fn request(&self, mut payload: Value) -> AppResult<Value> {
+        // Still broken after `send_request`'s heal attempt: surface the error.
         {
             let inner = self.inner.lock();
             if inner.broken.load(Ordering::SeqCst) {
@@ -539,17 +645,8 @@ impl DaemonClient {
         }
 
         // Wait for response (5-second timeout to avoid deadlock on daemon hang).
-        let resp = rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .map_err(|_| AppError::Other("daemon response timeout".into()))?;
-
-        if let Some(msg) = resp["message"].as_str() {
-            if resp["type"].as_str() == Some("error") {
-                return Err(AppError::Other(format!("daemon error: {msg}")));
-            }
-        }
-
-        Ok(resp)
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| AppError::Other("daemon response timeout".into()))
     }
 }
 
@@ -624,10 +721,16 @@ fn run_reader(
             // Route to the single current subscriber for this id. If the
             // channel is gone (the receiver was dropped — i.e. superseded by a
             // newer attach, or the pane unmounted), remove the dead entry.
+            let seq = match &event {
+                TermEvent::Data { seq, .. } => Some(*seq),
+                _ => None,
+            };
             let mut ev_map = events.lock();
-            if let Some(sender) = ev_map.get(&id) {
-                if sender.try_send(event).is_err() {
+            if let Some(sub) = ev_map.get_mut(&id) {
+                if sub.tx.try_send(event).is_err() {
                     ev_map.remove(&id);
+                } else if let Some(seq) = seq {
+                    sub.delivered(seq);
                 }
             }
         } else if v["type"].is_string() {
@@ -659,10 +762,12 @@ fn run_reader(
     broken.store(true, Ordering::SeqCst);
 
     // Wake all pending waiters with an error so callers don't block forever.
+    // `connection_closed` tells it from an error the daemon answered.
     for (_, tx) in pend.drain() {
         let _ = tx.send(serde_json::json!({
             "type": "error",
-            "message": "daemon connection closed"
+            "message": "daemon connection closed",
+            "connection_closed": true
         }));
     }
 }
@@ -1055,6 +1160,153 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Waits until the client's reader has seen its connection end.
+    fn wait_broken(client: &DaemonClient) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !client.inner.lock().broken.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "the client never saw its connection end");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Collects a receiver's output for `timeout`, or until it holds `needle`.
+    fn collect_output(rx: &stdmpsc::Receiver<TermEvent>, needle: &str, timeout: Duration) -> String {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut text = String::new();
+        while std::time::Instant::now() < deadline && !text.contains(needle) {
+            if let Ok(TermEvent::Data { bytes, .. }) = rx.recv_timeout(Duration::from_millis(100)) {
+                text.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }
+        text
+    }
+
+    /// Regression (#1743): when the connection to the daemon drops and comes
+    /// back, an open pane's subscriber is attached to the new connection and
+    /// keeps receiving output, without its history again.
+    #[test]
+    #[serial]
+    fn reconnect_reattaches_open_panes() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        // The reconnect's `ensure_daemon_running()` must find this daemon.
+        std::env::set_var("HOME", home);
+        let base = home.join(".octopush");
+        fs::create_dir_all(&base).unwrap();
+        let sock_path = base.join("pty-server.sock");
+
+        let mut daemon = start_daemon_process(home);
+        assert!(
+            wait_for_socket(&sock_path, Duration::from_secs(5)),
+            "daemon socket did not appear"
+        );
+        let client = DaemonClient::connect_to(sock_path.to_str().unwrap()).unwrap();
+
+        let env = HashMap::new();
+        client.spawn("tc-heal", "/tmp", &env, Some("/bin/sh"), 24, 80).expect("spawn");
+        let rx = client.attach("tc-heal", 0).expect("attach");
+        client.write("tc-heal", b"echo BEFORE_$((1+1))\n").expect("write");
+        assert!(
+            saw_data_containing(&rx, "BEFORE_2", Duration::from_secs(5)),
+            "expected output before the drop"
+        );
+        drain(&rx);
+
+        // The connection drops; the daemon and its shell live on.
+        client
+            .inner
+            .lock()
+            .stream
+            .as_ref()
+            .unwrap()
+            .shutdown(std::net::Shutdown::Both)
+            .unwrap();
+        wait_broken(&client);
+
+        // The next request reconnects; the pane must hear the shell again.
+        client.write("tc-heal", b"echo AFTER_$((2+3))\n").expect("write after reconnect");
+        let after = collect_output(&rx, "AFTER_5", Duration::from_secs(5));
+
+        client.kill("tc-heal", "KILL").ok();
+        daemon.kill().ok();
+
+        assert!(after.contains("AFTER_5"), "the pane stopped updating after the reconnect: {after:?}");
+        assert!(!after.contains("BEFORE_2"), "the re-attach replayed history the pane already shows: {after:?}");
+    }
+
+    /// A reconnect that reaches a new daemon, which no longer runs the
+    /// pane's terminal, ends the pane's subscriber instead of leaving it
+    /// silent forever.
+    #[test]
+    #[serial]
+    fn reconnect_to_a_new_daemon_ends_lost_panes() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        std::env::set_var("HOME", home);
+        let base = home.join(".octopush");
+        fs::create_dir_all(&base).unwrap();
+        let sock_path = base.join("pty-server.sock");
+
+        let mut daemon = start_daemon_process(home);
+        assert!(
+            wait_for_socket(&sock_path, Duration::from_secs(5)),
+            "daemon socket did not appear"
+        );
+        let client = DaemonClient::connect_to(sock_path.to_str().unwrap()).unwrap();
+
+        let env = HashMap::new();
+        client.spawn("tc-lost", "/tmp", &env, Some("/bin/sh"), 24, 80).expect("spawn");
+        let rx = client.attach("tc-lost", 0).expect("attach");
+        drain(&rx);
+
+        daemon.kill().ok();
+        let _ = daemon.wait();
+        fs::remove_file(&sock_path).ok();
+        wait_broken(&client);
+
+        // Heals onto a fresh daemon, which doesn't know `tc-lost`.
+        assert!(client.list_terminals().is_ok(), "expected the client to heal");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut ended = false;
+        while std::time::Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(TermEvent::Error { .. }) => {
+                    ended = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(stdmpsc::RecvTimeoutError::Timeout) => {}
+                Err(stdmpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        if let Ok(pid_str) = fs::read_to_string(base.join("pty-server.pid")) {
+            if let Ok(pid) = pid_str.trim().parse::<i32>() {
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                }
+            }
+        }
+        assert!(ended, "the lost pane's subscriber never heard its terminal is gone");
+    }
+
+    /// A subscriber resumes after the last ring chunk it saw; disk-replay
+    /// chunks (numbered down from `u64::MAX`) don't count, and without any
+    /// it asks for live output only.
+    #[test]
+    fn a_subscriber_resumes_after_its_last_ring_chunk() {
+        let (tx, _rx) = stdmpsc::sync_channel(1);
+        let mut sub = Subscriber { tx, token: 1, resume_seq: None };
+        assert_eq!(sub.resume_from(), u64::MAX);
+        sub.delivered(u64::MAX - 3);
+        assert_eq!(sub.resume_from(), u64::MAX);
+        sub.delivered(7);
+        sub.delivered(4);
+        assert_eq!(sub.resume_from(), 8);
+        sub.delivered(u64::MAX - 1);
+        assert_eq!(sub.resume_from(), 8);
     }
 
     /// Helper: drain any pending events on a receiver (non-blocking-ish).

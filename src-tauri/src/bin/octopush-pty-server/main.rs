@@ -1034,6 +1034,93 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // Test: an attach gets its whole history before any live output.
+    //
+    // Regression (#1743): `cmd_attach` registered the client under the lock
+    // but queued the replay after releasing it, so a chunk the shell printed
+    // in between reached the client ahead of the history it follows.
+    // -----------------------------------------------------------------------
+    #[test]
+    #[serial]
+    fn attach_replays_history_before_live_output() {
+        let _lock = test_lock();
+        let (_home, base) = isolated_home();
+        let sock_path = base.join("test-replay-order.sock");
+        let (_state, _handle) = start_daemon_on(sock_path.clone(), Duration::from_secs(3600));
+
+        // Prints numbered lines without pause. `-l` is ignored.
+        let script = base.join("counter.sh");
+        fs::write(&script, "#!/bin/sh\ni=0\nwhile :; do echo L$i; i=$((i+1)); done\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let (mut ctrl_w, mut ctrl_r) = connect(&sock_path, Duration::from_secs(5));
+        let spawn_req = serde_json::json!({
+            "method": "spawn", "id": "t-order",
+            "cwd": "/tmp", "env": {}, "shell": script.to_str().unwrap(), "rows": 24, "cols": 80
+        });
+        let resp = send_recv(&mut ctrl_w, &mut ctrl_r, &spawn_req.to_string());
+        assert_eq!(resp["type"], "spawned", "spawn: {resp}");
+        std::thread::sleep(Duration::from_millis(100));
+
+        // Every attach, each racing the running counter, must read the lines
+        // in the order they were printed: history first, then live.
+        for attempt in 0..20 {
+            let (mut w, mut r) = connect(&sock_path, Duration::from_secs(10));
+            let ar = send_recv(&mut w, &mut r,
+                &serde_json::json!({ "method": "attach", "id": "t-order", "since_seq": 0 }).to_string());
+            assert_eq!(ar["type"], "ok", "attach {attempt}: {ar}");
+
+            let mut text = String::new();
+            let mut live_events = 0;
+            let mut replay_done = false;
+            while live_events < 20 {
+                let mut line = String::new();
+                match r.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else { continue };
+                if v["event"] == "replay_done" {
+                    replay_done = true;
+                } else if v["event"] == "data" {
+                    let b = base64::engine::general_purpose::STANDARD
+                        .decode(v["bytes"].as_str().unwrap_or(""))
+                        .unwrap_or_default();
+                    text.push_str(&String::from_utf8_lossy(&b));
+                    if replay_done {
+                        live_events += 1;
+                    }
+                }
+            }
+            assert!(replay_done, "attach {attempt}: no replay_done");
+
+            // Complete lines only: the last one may still be cut.
+            let mut lines: Vec<&str> = text.split('\n').collect();
+            lines.pop();
+            let numbers: Vec<u64> = lines
+                .iter()
+                .filter_map(|l| l.trim().strip_prefix('L')?.parse().ok())
+                .collect();
+            assert!(numbers.len() > 20, "attach {attempt}: too little output: {text:?}");
+            for pair in numbers.windows(2) {
+                assert_eq!(
+                    pair[1],
+                    pair[0] + 1,
+                    "attach {attempt}: line L{} came right after L{}: live output overtook the history",
+                    pair[1],
+                    pair[0]
+                );
+            }
+        }
+
+        send_recv(&mut ctrl_w, &mut ctrl_r,
+            &serde_json::json!({ "method": "remove", "id": "t-order" }).to_string());
+    }
+
+    // -----------------------------------------------------------------------
     // Test 5: disk_log_rotation
     //
     // Write >1 MiB to a PTY log; assert the file is capped and the most

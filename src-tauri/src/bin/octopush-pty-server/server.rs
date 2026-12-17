@@ -521,6 +521,13 @@ fn cmd_spawn(params: SpawnParams, state: &SharedState, _tx: ClientSender) -> Res
     ResponsePayload::Spawned { id, pid }
 }
 
+/// The history an attach replays: the disk log when the ring no longer
+/// reaches back to the requested seq, else the ring's chunks from it.
+enum Replay {
+    Disk(Vec<u8>),
+    Ring(Vec<(u64, Vec<u8>)>),
+}
+
 fn cmd_attach(
     params: AttachParams,
     reqid: Option<u64>,
@@ -544,12 +551,14 @@ fn cmd_attach(
     // while holding the lock, the disk/ring replay covers exactly the bytes that
     // existed at attach time (seqs [0, current-1]) and the live stream covers
     // seq >= current, with no overlap.
-    enum Replay {
-        Disk(Vec<u8>),
-        Ring(Vec<(u64, Vec<u8>)>),
-    }
+    //
+    // The replay is also QUEUED under the lock (#1743): the session sends live
+    // chunks into the same client channel the moment it is attached, so a
+    // replay queued after the lock is released lands behind any chunk the
+    // shell printed in between, and the client sees live output before its
+    // history. The channel is unbounded, so queuing never blocks the lock.
+    let mut st = state.lock();
     let replay = {
-        let mut st = state.lock();
         st.touch();
         let (oldest, backlog) = match st.sessions.get_mut(&id) {
             None => {
@@ -588,6 +597,18 @@ fn cmd_attach(
         }
     };
 
+    queue_replay(&id, reqid, replay, &replay_tx);
+    drop(st);
+
+    // Return SentDirectly so handle_connection doesn't send a duplicate Ok{}.
+    ResponsePayload::SentDirectly
+}
+
+/// Queues an attach's answer for its client: `Ok`, then the history, then
+/// `replay_done`. [`cmd_attach`] calls it under the state lock, before any
+/// live chunk can reach the client.
+fn queue_replay(id: &str, reqid: Option<u64>, replay: Replay, replay_tx: &ClientSender) {
+    let id = id.to_string();
     // Send Ok{} FIRST (with reqid echoed) so the client's send_recv call sees
     // it before any events.
     let ok_resp = Response::with_reqid(ResponsePayload::Ok {}, reqid);
@@ -632,9 +653,6 @@ fn cmd_attach(
     // output. See `Event::ReplayDone`.
     let done = crate::protocol::Event::ReplayDone { id: id.clone() };
     let _ = replay_tx.send(done.to_line());
-
-    // Return SentDirectly so handle_connection doesn't send a duplicate Ok{}.
-    ResponsePayload::SentDirectly
 }
 
 fn cmd_detach(params: DetachParams, state: &SharedState) -> ResponsePayload {
