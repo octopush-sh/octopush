@@ -888,6 +888,151 @@ mod tests {
         assert!(seen, "attached client stopped receiving after unrelated disconnect");
     }
 
+    /// Reads `reader`'s events until a `data` event for `id` contains `needle`.
+    fn wait_for_output(reader: &mut BufReader<UnixStream>, id: &str, needle: &str) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut text = String::new();
+        while std::time::Instant::now() < deadline {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => return false,
+                Ok(_) => {}
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                continue;
+            };
+            if v["event"] == "data" && v["id"] == id {
+                let b = base64::engine::general_purpose::STANDARD
+                    .decode(v["bytes"].as_str().unwrap_or(""))
+                    .unwrap_or_default();
+                text.push_str(&String::from_utf8_lossy(&b));
+                if text.contains(needle) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Opens a connection whose reads give up after `timeout`.
+    fn connect(sock_path: &std::path::Path, timeout: Duration) -> (UnixStream, BufReader<UnixStream>) {
+        let w = UnixStream::connect(sock_path).unwrap();
+        let r = w.try_clone().unwrap();
+        r.set_read_timeout(Some(timeout)).unwrap();
+        (w, BufReader::new(r))
+    }
+
+    // -----------------------------------------------------------------------
+    // Test: a terminal whose program stops reading doesn't stall the others.
+    //
+    // Regression (#1741): `cmd_write` held the global lock across a blocking
+    // PTY write, so a big write to a program that doesn't read its input
+    // (stopped, busy, a paste into a slow TUI) froze input, resize, spawn and
+    // attach for every terminal.
+    // -----------------------------------------------------------------------
+    #[test]
+    #[serial]
+    fn blocked_write_does_not_stall_other_terminals() {
+        let _lock = test_lock();
+        let (_home, base) = isolated_home();
+        let sock_path = base.join("test-blocked-write.sock");
+        let (_state, _handle) = start_daemon_on(sock_path.clone(), Duration::from_secs(3600));
+
+        // The stuck terminal's program: raw mode (so the PTY's input queue
+        // fills and the writer blocks instead of the line discipline dropping
+        // bytes), then a process that never reads. `-l` is ignored.
+        let script = base.join("never-reads.sh");
+        fs::write(&script, "#!/bin/sh\nstty raw -echo\necho STUCK_READY\nexec sleep 600\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let quick = Duration::from_secs(5);
+        let (mut ctrl_w, mut ctrl_r) = connect(&sock_path, quick);
+        let spawn = |id: &str, shell: &str| {
+            serde_json::json!({
+                "method": "spawn", "id": id,
+                "cwd": "/tmp", "env": {}, "shell": shell, "rows": 24, "cols": 80
+            })
+            .to_string()
+        };
+        let resp = send_recv(&mut ctrl_w, &mut ctrl_r, &spawn("t-stuck", script.to_str().unwrap()));
+        assert_eq!(resp["type"], "spawned", "spawn stuck: {resp}");
+        let resp = send_recv(&mut ctrl_w, &mut ctrl_r, &spawn("t-free", "/bin/sh"));
+        assert_eq!(resp["type"], "spawned", "spawn free: {resp}");
+
+        // Wait until the stuck terminal is in raw mode and not reading.
+        let (mut stuck_ev_w, mut stuck_ev_r) = connect(&sock_path, Duration::from_secs(10));
+        let ar = send_recv(&mut stuck_ev_w, &mut stuck_ev_r,
+            &serde_json::json!({ "method": "attach", "id": "t-stuck", "since_seq": 0 }).to_string());
+        assert_eq!(ar["type"], "ok", "attach stuck: {ar}");
+        assert!(wait_for_output(&mut stuck_ev_r, "t-stuck", "STUCK_READY"), "stuck program never started");
+        std::thread::sleep(Duration::from_millis(200));
+
+        // A paste far bigger than a PTY's input buffer, sent on its own
+        // connection without waiting for the answer (main used to block here).
+        let (mut paste_w, mut paste_r) = connect(&sock_path, quick);
+        let paste = vec![b'x'; 256 * 1024];
+        let paste_req = serde_json::json!({ "method": "write", "id": "t-stuck",
+            "data": base64::engine::general_purpose::STANDARD.encode(&paste) });
+        writeln!(paste_w, "{paste_req}").unwrap();
+        paste_w.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+
+        // Every other terminal keeps answering promptly: input, resize,
+        // listing, spawn and attach.
+        let (mut free_ev_w, mut free_ev_r) = connect(&sock_path, Duration::from_secs(10));
+        let prompt = |what: &str, w: &mut UnixStream, r: &mut BufReader<UnixStream>, req: String| {
+            let started = std::time::Instant::now();
+            let mut line = String::new();
+            writeln!(w, "{req}").unwrap();
+            w.flush().unwrap();
+            let read = r.read_line(&mut line);
+            let took = started.elapsed();
+            assert!(
+                read.is_ok_and(|n| n > 0),
+                "{what} got no answer within {quick:?} while another terminal was blocked"
+            );
+            // Main stalled forever here; a slow CI runner still answers in well under this.
+            assert!(took < Duration::from_secs(3), "{what} took {took:?}");
+            serde_json::from_str::<serde_json::Value>(line.trim()).unwrap()
+        };
+        let ar = prompt("attach", &mut free_ev_w, &mut free_ev_r,
+            serde_json::json!({ "method": "attach", "id": "t-free", "since_seq": 0 }).to_string());
+        assert_eq!(ar["type"], "ok", "attach free: {ar}");
+        let wr = prompt("write", &mut ctrl_w, &mut ctrl_r,
+            serde_json::json!({ "method": "write", "id": "t-free",
+                "data": base64::engine::general_purpose::STANDARD.encode(b"echo FREE_$((40+2))\n") })
+                .to_string());
+        assert_eq!(wr["type"], "ok", "write free: {wr}");
+        let rr = prompt("resize", &mut ctrl_w, &mut ctrl_r,
+            serde_json::json!({ "method": "resize", "id": "t-free", "rows": 40, "cols": 120 }).to_string());
+        assert_eq!(rr["type"], "ok", "resize free: {rr}");
+        let lr = prompt("list", &mut ctrl_w, &mut ctrl_r,
+            serde_json::json!({ "method": "list_terminals" }).to_string());
+        assert_eq!(lr["type"], "terminals", "list: {lr}");
+        let sr = prompt("spawn", &mut ctrl_w, &mut ctrl_r, spawn("t-third", "/bin/sh"));
+        assert_eq!(sr["type"], "spawned", "spawn third: {sr}");
+        assert!(wait_for_output(&mut free_ev_r, "t-free", "FREE_42"), "free terminal never ran its input");
+
+        // The paste was queued for the stuck terminal alone; more input on
+        // top of a full queue is refused rather than piling up.
+        let mut line = String::new();
+        paste_r.read_line(&mut line).expect("the paste's answer");
+        let pr: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(pr["type"], "ok", "paste: {pr}");
+        let more = serde_json::json!({ "method": "write", "id": "t-stuck",
+            "data": base64::engine::general_purpose::STANDARD.encode(vec![b'y'; 1024 * 1024]) });
+        let mr = send_recv(&mut paste_w, &mut paste_r, &more.to_string());
+        assert_eq!(mr["type"], "error", "a full queue must refuse more: {mr}");
+
+        for id in ["t-stuck", "t-free", "t-third"] {
+            send_recv(&mut ctrl_w, &mut ctrl_r,
+                &serde_json::json!({ "method": "remove", "id": id }).to_string());
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Test 5: disk_log_rotation
     //
