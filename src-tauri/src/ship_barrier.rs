@@ -367,11 +367,15 @@ fn procargs_args(buf: &[u8]) -> Option<Vec<String>> {
 /// each NUL-terminated. An empty string is skipped, not taken for the end
 /// (#1761): `execve` keeps one in the environment, and bash and dash search
 /// a `PATH` after it, as the Linux reader sees. The kernel's apple strings
-/// follow the environment, [`APPLE_FIRST`] first, then padding: they are
-/// not environment, and counted as entries they would make an environment
-/// the OS doesn't show non-empty, reading `Outside` instead of `Unknown`
-/// (#1764). So the list ends before the last [`APPLE_FIRST`] entry: the
-/// kernel's, since nothing of the environment comes after it. Pure.
+/// follow the environment with nothing between them, then padding. They
+/// are not environment, and counted as entries they would make an
+/// environment the OS doesn't show non-empty, reading `Outside` instead of
+/// `Unknown` (#1764). Their first, `executable_path=`, is the buffer's
+/// first string, which the kernel hands back as the bare path, so none of
+/// it marks where the environment ends: every entry named by one of
+/// [`APPLE_KEYS`] is dropped instead. None of them is `PATH` or
+/// [`BIN_ENV`], so what an environment reads as only changes when it holds
+/// nothing else. Pure.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn procargs_env(buf: &[u8]) -> Option<Vec<String>> {
     let argc = usize::try_from(i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?)).ok()?;
@@ -383,15 +387,33 @@ fn procargs_env(buf: &[u8]) -> Option<Vec<String>> {
     for _ in 0..argc {
         items.next()?;
     }
-    let all: Vec<&[u8]> = items.filter(|e| !e.is_empty()).collect();
-    let end = all.iter().rposition(|e| e.starts_with(APPLE_FIRST)).unwrap_or(all.len());
-    Some(all[..end].iter().map(|e| String::from_utf8_lossy(e).into_owned()).collect())
+    let apple = |e: &[u8]| e.iter().position(|b| *b == b'=').is_some_and(|eq| APPLE_KEYS.iter().any(|k| *k == &e[..eq]));
+    Some(items.filter(|e| !e.is_empty() && !apple(*e)).map(|e| String::from_utf8_lossy(e).into_owned()).collect())
 }
 
-/// The key of the first apple string the macOS kernel writes after a
-/// process's environment (dyld reads the executable's path from it).
+/// The keys of the apple strings the macOS kernel writes after a process's
+/// environment, for dyld and libc ([`procargs_env`]).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-const APPLE_FIRST: &[u8] = b"executable_path=";
+const APPLE_KEYS: &[&[u8]] = &[
+    b"executable_path",
+    b"pfz",
+    b"MallocNanoZone",
+    b"stack_guard",
+    b"malloc_entropy",
+    b"ptr_munge",
+    b"main_stack",
+    b"executable_file",
+    b"dyld_file",
+    b"executable_cdhash",
+    b"executable_boothash",
+    b"th_port",
+    b"arm64e_abi",
+    b"has_sec_transition",
+    b"dyld_flags",
+    b"subsystem_root_path",
+    b"vm_force_4k_pages",
+    b"libmalloc_experiments",
+];
 
 /// Whether the shell `pid` started behind the barrier whose shims are in
 /// `bin` ([`read_shell`] says [`ShellRead::Behind`]). `false` when the OS
@@ -2318,7 +2340,10 @@ mod tests {
     #[test]
     fn an_empty_environment_string_hides_no_path_after_it() {
         let bin = "/data/ship-nothing/ws-1";
-        let apple = "executable_path=/bin/zsh\0ptr_munge=\0main_stack=\0executable_file=0x1a01000009,0x2f2c3\0dyld_file=0x1a01000009,0xfffffff000\0executable_cdhash=4b1e\0th_port=\0\0\0\0";
+        // The kernel's apple strings as a real buffer has them after the
+        // environment: its `executable_path=` is the buffer's first string,
+        // handed back as the bare path, so none follows the environment.
+        let apple = "ptr_munge=\0main_stack=\0executable_file=0x1a01000009,0x2f2c3\0dyld_file=0x1a01000009,0xfffffff000\0executable_cdhash=4b1e\0th_port=\0arm64e_abi=os\0\0\0\0";
         let mut buf = 1i32.to_ne_bytes().to_vec();
         buf.extend_from_slice(format!("/bin/zsh\0\0\0zsh\0{BIN_ENV}={bin}\0PATH={bin}:/usr/bin\0\0PATH=/opt/homebrew/bin:/usr/bin\0\0\0").as_bytes());
         let env = procargs_env(&buf).unwrap();
@@ -2329,12 +2354,12 @@ mod tests {
         let mut real = 1i32.to_ne_bytes().to_vec();
         real.extend_from_slice(format!("/bin/zsh\0\0\0zsh\0{BIN_ENV}={bin}\0PATH={bin}:/usr/bin\0\0PATH=/opt/homebrew/bin:/usr/bin\0{apple}").as_bytes());
         assert_eq!(procargs_env(&real), Some(env.clone()));
-        // An environment that sets `executable_path` itself ends at the
-        // kernel's, the last one: the PATH after its own still reads.
+        // An environment that sets an apple key itself loses only that
+        // entry: the PATH after it still reads.
         let mut named = 1i32.to_ne_bytes().to_vec();
-        named.extend_from_slice(format!("/bin/zsh\0\0\0zsh\0{BIN_ENV}={bin}\0PATH={bin}\0executable_path=x\0PATH=/usr/bin\0{apple}").as_bytes());
+        named.extend_from_slice(format!("/bin/zsh\0\0\0zsh\0{BIN_ENV}={bin}\0PATH={bin}\0executable_path=x\0PATH=/usr/bin\0executable_path=/bin/zsh\0{apple}").as_bytes());
         let env = procargs_env(&named).unwrap();
-        assert_eq!(env, vec![format!("{BIN_ENV}={bin}"), format!("PATH={bin}"), "executable_path=x".to_string(), "PATH=/usr/bin".to_string()]);
+        assert_eq!(env, vec![format!("{BIN_ENV}={bin}"), format!("PATH={bin}"), "PATH=/usr/bin".to_string()]);
         assert_eq!(read_with(NO_PID, bin, &|_: u32| Some(env.clone()), &|_: u32| false), ShellRead::Outside);
         // Nothing after the arguments but NULs, or but the apple strings:
         // the OS shows nothing.
@@ -2342,7 +2367,9 @@ mod tests {
         bare.extend_from_slice(b"/bin/zsh\0\0\0zsh\0\0\0\0");
         let mut apple_only = 1i32.to_ne_bytes().to_vec();
         apple_only.extend_from_slice(format!("/bin/zsh\0\0\0zsh\0\0{apple}").as_bytes());
-        for buf in [bare, apple_only] {
+        let mut keyed = 1i32.to_ne_bytes().to_vec();
+        keyed.extend_from_slice(format!("/bin/zsh\0\0\0zsh\0executable_path=/bin/zsh\0MallocNanoZone=1\0{apple}").as_bytes());
+        for buf in [bare, apple_only, keyed] {
             assert_eq!(procargs_env(&buf), Some(vec![]));
             assert_eq!(read_with(NO_PID, bin, &|_: u32| procargs_env(&buf), &|_: u32| false), ShellRead::Unknown);
         }
@@ -2351,7 +2378,7 @@ mod tests {
         let image = spawned_sleep(&["OCTOPUSH_SAMPLE=seen", "", "PATH=/opt/homebrew/bin"]);
         let env = image.env.unwrap_or_default();
         assert!(env.iter().any(|e| e == "PATH=/opt/homebrew/bin"), "the PATH after the empty string: {env:?}");
-        assert!(!env.iter().any(|e| e.starts_with("executable_path=")), "no apple string: {env:?}");
+        assert_eq!(env, vec!["OCTOPUSH_SAMPLE=seen".to_string(), "PATH=/opt/homebrew/bin".to_string()], "no apple string");
         // And of one started with an empty environment: on macOS, this shows
         // whether the apple strings reach the parsed environment.
         let image = spawned_sleep(&[]);
