@@ -364,7 +364,10 @@ fn procargs_args(buf: &[u8]) -> Option<Vec<String>> {
 
 /// The environment in a `KERN_PROCARGS2` buffer: the argument count, the
 /// executable's path and its padding, the arguments, then the environment,
-/// each NUL-terminated. Pure.
+/// each NUL-terminated. An empty string is skipped, not taken for the end
+/// (#1761): `execve` keeps one in the environment, and bash and dash search
+/// a `PATH` after it, as the Linux reader sees. What follows the environment
+/// (padding, `executable_path=` and the like) holds no `PATH=`. Pure.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn procargs_env(buf: &[u8]) -> Option<Vec<String>> {
     let argc = usize::try_from(i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?)).ok()?;
@@ -376,7 +379,7 @@ fn procargs_env(buf: &[u8]) -> Option<Vec<String>> {
     for _ in 0..argc {
         items.next()?;
     }
-    Some(items.take_while(|e| !e.is_empty()).map(|e| String::from_utf8_lossy(e).into_owned()).collect())
+    Some(items.filter(|e| !e.is_empty()).map(|e| String::from_utf8_lossy(e).into_owned()).collect())
 }
 
 /// Whether the shell `pid` started behind the barrier whose shims are in
@@ -2279,6 +2282,55 @@ mod tests {
         let mut buf = 2i32.to_ne_bytes().to_vec();
         buf.extend_from_slice(b"/bin/zsh\0\0\0zsh\0-l\0A=1\0B=2\0\0");
         assert_eq!(procargs_env(&buf), Some(vec!["A=1".to_string(), "B=2".to_string()]));
+    }
+
+    /// An empty string in a process's first environment is skipped, not its
+    /// end (#1761): a `PATH` after it, which bash and dash search, still
+    /// reads, from the OS and from a `KERN_PROCARGS2` buffer.
+    #[test]
+    fn an_empty_environment_string_hides_no_path_after_it() {
+        let bin = "/data/ship-nothing/ws-1";
+        let mut buf = 1i32.to_ne_bytes().to_vec();
+        buf.extend_from_slice(format!("/bin/zsh\0\0\0zsh\0{BIN_ENV}={bin}\0PATH={bin}:/usr/bin\0\0PATH=/opt/homebrew/bin:/usr/bin\0\0\0").as_bytes());
+        let env = procargs_env(&buf).unwrap();
+        assert_eq!(env, vec![format!("{BIN_ENV}={bin}"), format!("PATH={bin}:/usr/bin"), "PATH=/opt/homebrew/bin:/usr/bin".to_string()]);
+        assert_eq!(read_with(NO_PID, bin, &|_: u32| Some(env.clone()), &|_: u32| false), ShellRead::Outside);
+        // Nothing after the arguments but NULs: the OS shows nothing.
+        let mut bare = 1i32.to_ne_bytes().to_vec();
+        bare.extend_from_slice(b"/bin/zsh\0\0\0zsh\0\0\0\0");
+        assert_eq!(procargs_env(&bare), Some(vec![]));
+        assert_eq!(read_with(NO_PID, bin, &|_: u32| procargs_env(&bare), &|_: u32| false), ShellRead::Unknown);
+
+        // The OS's own read of a process started with such an environment.
+        use std::ffi::CString;
+        let prog = CString::new("/bin/sleep").unwrap();
+        let args = [prog.clone(), CString::new("5").unwrap()];
+        let envs = [CString::new("OCTOPUSH_SAMPLE=seen").unwrap(), CString::new("").unwrap(), CString::new("PATH=/opt/homebrew/bin").unwrap()];
+        let mut argv: Vec<*mut libc::c_char> = args.iter().map(|a| a.as_ptr().cast_mut()).collect();
+        argv.push(std::ptr::null_mut());
+        let mut envp: Vec<*mut libc::c_char> = envs.iter().map(|e| e.as_ptr().cast_mut()).collect();
+        envp.push(std::ptr::null_mut());
+        let mut pid: libc::pid_t = 0;
+        // SAFETY: every pointer is to a NUL-terminated string that outlives
+        // the call, and both arrays end with a null pointer.
+        let rc = unsafe { libc::posix_spawn(&mut pid, prog.as_ptr(), std::ptr::null(), std::ptr::null(), argv.as_ptr(), envp.as_ptr()) };
+        assert_eq!(rc, 0, "spawned");
+        let child = u32::try_from(pid).unwrap();
+        let shows = |env: &Option<Vec<String>>| env.as_ref().is_some_and(|e| e.iter().any(|v| v == "OCTOPUSH_SAMPLE=seen"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut image = image_of(child);
+        while !shows(&image.env) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            image = image_of(child);
+        }
+        // SAFETY: kill only signals and waitpid only reaps `pid`, this
+        // test's own child.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        }
+        let env = image.env.unwrap_or_default();
+        assert!(env.iter().any(|e| e == "PATH=/opt/homebrew/bin"), "the PATH after the empty string: {env:?}");
     }
 
     /// Pids no process can have (above every OS's limit), so the OS says
