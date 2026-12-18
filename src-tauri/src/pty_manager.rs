@@ -916,9 +916,11 @@ mod tests {
         let bin = "/data/ship-nothing/ws-1";
         let env: HashMap<String, String> = [(crate::ship_barrier::BIN_ENV.to_string(), bin.to_string())].into();
         // The app's own runner, where its setup terminals find it (rewritten
-        // as the app writes it, so the daemon can start it).
+        // as the app writes it, so the daemon can start it): under test, a
+        // folder of the test's own, never the app's data folder (#1751).
         let runner = crate::workspace_setup::ensure_runner(&crate::workspace_setup::runner_dir()).unwrap();
         assert_eq!(runner, crate::workspace_setup::runner_path());
+        assert!(runner.starts_with(std::env::temp_dir()), "{}", runner.display());
         // It hands over to `$SHELL`, which must exist here.
         let mut runner_env = env.clone();
         runner_env.insert("SHELL".to_string(), "/bin/sh".to_string());
@@ -945,9 +947,11 @@ mod tests {
         };
         assert!(pty.ledger.spawned_as_runner("setup-b"), "spawn_or_attach notes the runner");
         assert!(!pty.ledger.must_restart("setup-b", Some(b), bin, setup), "spawn_or_attach: spared as the runner");
+        assert!(!pty.ledger.handed_over("setup-a") && !pty.ledger.handed_over("setup-b"), "first read as the runner");
 
-        // A restart notes it too: `restart_or_attach` (the terminal is
-        // judged first, unknown to this manager) and `restart_judged`.
+        // A restart notes it too, and reads the fresh shell once:
+        // `restart_or_attach` (the terminal is judged first, unknown to this
+        // manager) and `restart_judged`.
         let old = client.spawn("setup-c", &cwd, &HashMap::new(), Some("/bin/sh"), 24, 80).unwrap();
         settle("setup-c", old);
         pty.read = |_: u32, _: &str| ShellRead::Outside;
@@ -956,10 +960,20 @@ mod tests {
         };
         assert_ne!(c, old, "a fresh shell");
         assert!(pty.ledger.spawned_as_runner("setup-c"), "restart_or_attach notes the runner");
+        assert!(pty.ledger.handed_over("setup-c"), "restart_or_attach reads the fresh shell: not the runner, never spared");
         let d_old = client.spawn("setup-d", &cwd, &HashMap::new(), Some("/bin/sh"), 24, 80).unwrap();
         settle("setup-d", d_old);
+        // `restart_judged` takes the verdict as given, so only its first
+        // read of the fresh shell asks `read`.
+        pty.read = |_: u32, _: &str| ShellRead::Setup;
         assert!(pty.restart_judged(Quiet, as_runner("setup-d"), Some(d_old)).unwrap().is_some(), "setup-d restarted");
         assert!(pty.ledger.spawned_as_runner("setup-d"), "restart_judged notes the runner");
+        assert!(!pty.ledger.handed_over("setup-d"), "restart_judged reads the fresh shell: the runner, so spared");
+        let h_old = client.spawn("setup-h", &cwd, &HashMap::new(), Some("/bin/sh"), 24, 80).unwrap();
+        settle("setup-h", h_old);
+        pty.read = |_: u32, _: &str| ShellRead::Behind;
+        assert!(pty.restart_judged(Quiet, as_runner("setup-h"), Some(h_old)).unwrap().is_some(), "setup-h restarted");
+        assert!(pty.ledger.handed_over("setup-h"), "restart_judged reads the fresh shell: not the runner, never spared");
 
         // Its first read is anything else (it reads behind the barrier, as
         // the app's runner does, or the OS can't say yet): judged once it
@@ -977,7 +991,7 @@ mod tests {
         // A shell spawned as anything else is never noted as the runner.
         pty.spawn(Quiet, opts("term-g", &cwd, &env)).unwrap();
         assert!(!pty.ledger.spawned_as_runner("term-g"));
-        for id in ["setup-a", "setup-b", "setup-c", "setup-d", "setup-e", "setup-f", "term-g"] {
+        for id in ["setup-a", "setup-b", "setup-c", "setup-d", "setup-e", "setup-f", "term-g", "setup-h"] {
             let _ = pty.remove(id);
         }
     }
