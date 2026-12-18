@@ -372,8 +372,9 @@ fn procargs_args(buf: &[u8]) -> Option<Vec<String>> {
 /// environment the OS doesn't show non-empty, reading `Outside` instead of
 /// `Unknown` (#1764). Their first, `executable_path=`, is the buffer's
 /// first string, which the kernel hands back as the bare path, so none of
-/// it marks where the environment ends: every entry named by one of
-/// [`APPLE_KEYS`] is dropped instead. None of them is `PATH` or
+/// it marks where the environment ends, and which keys follow changes with
+/// the macOS version: the trailing run of entries shaped like them
+/// ([`kernel_shaped`]) is dropped instead. That run never holds `PATH` or
 /// [`BIN_ENV`], so what an environment reads as only changes when it holds
 /// nothing else. Pure.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -387,33 +388,25 @@ fn procargs_env(buf: &[u8]) -> Option<Vec<String>> {
     for _ in 0..argc {
         items.next()?;
     }
-    let apple = |e: &[u8]| e.iter().position(|b| *b == b'=').is_some_and(|eq| APPLE_KEYS.iter().any(|k| *k == &e[..eq]));
-    Some(items.filter(|e| !e.is_empty() && !apple(*e)).map(|e| String::from_utf8_lossy(e).into_owned()).collect())
+    let mut env: Vec<&[u8]> = items.filter(|e| !e.is_empty()).collect();
+    while env.last().is_some_and(|e| kernel_shaped(e)) {
+        env.pop();
+    }
+    Some(env.into_iter().map(|e| String::from_utf8_lossy(e).into_owned()).collect())
 }
 
-/// The keys of the apple strings the macOS kernel writes after a process's
-/// environment, for dyld and libc ([`procargs_env`]).
+/// Whether `entry` is shaped like one of the apple strings the macOS kernel
+/// writes after a process's environment, for dyld and libc
+/// ([`procargs_env`]): a key in lowercase snake case (`ptr_munge`,
+/// `main_stack`, `executable_cdhash`, `arm64e_abi`, `th_port`…) or
+/// libmalloc's (`MallocNanoZone`), or no `=` at all, which no variable
+/// lacks. Pure.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-const APPLE_KEYS: &[&[u8]] = &[
-    b"executable_path",
-    b"pfz",
-    b"MallocNanoZone",
-    b"stack_guard",
-    b"malloc_entropy",
-    b"ptr_munge",
-    b"main_stack",
-    b"executable_file",
-    b"dyld_file",
-    b"executable_cdhash",
-    b"executable_boothash",
-    b"th_port",
-    b"arm64e_abi",
-    b"has_sec_transition",
-    b"dyld_flags",
-    b"subsystem_root_path",
-    b"vm_force_4k_pages",
-    b"libmalloc_experiments",
-];
+fn kernel_shaped(entry: &[u8]) -> bool {
+    let Some(eq) = entry.iter().position(|b| *b == b'=') else { return true };
+    let key = &entry[..eq];
+    key.starts_with(b"Malloc") || (key.first().is_some_and(u8::is_ascii_lowercase) && key.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_'))
+}
 
 /// Whether the shell `pid` started behind the barrier whose shims are in
 /// `bin` ([`read_shell`] says [`ShellRead::Behind`]). `false` when the OS
@@ -2354,22 +2347,28 @@ mod tests {
         let mut real = 1i32.to_ne_bytes().to_vec();
         real.extend_from_slice(format!("/bin/zsh\0\0\0zsh\0{BIN_ENV}={bin}\0PATH={bin}:/usr/bin\0\0PATH=/opt/homebrew/bin:/usr/bin\0{apple}").as_bytes());
         assert_eq!(procargs_env(&real), Some(env.clone()));
-        // An environment that sets an apple key itself loses only that
-        // entry: the PATH after it still reads.
+        // An environment that sets an apple-shaped key itself keeps it
+        // before its last PATH: only the trailing run is dropped.
         let mut named = 1i32.to_ne_bytes().to_vec();
         named.extend_from_slice(format!("/bin/zsh\0\0\0zsh\0{BIN_ENV}={bin}\0PATH={bin}\0executable_path=x\0PATH=/usr/bin\0executable_path=/bin/zsh\0{apple}").as_bytes());
         let env = procargs_env(&named).unwrap();
-        assert_eq!(env, vec![format!("{BIN_ENV}={bin}"), format!("PATH={bin}"), "PATH=/usr/bin".to_string()]);
+        assert_eq!(env, vec![format!("{BIN_ENV}={bin}"), format!("PATH={bin}"), "executable_path=x".to_string(), "PATH=/usr/bin".to_string()]);
         assert_eq!(read_with(NO_PID, bin, &|_: u32| Some(env.clone()), &|_: u32| false), ShellRead::Outside);
-        // Nothing after the arguments but NULs, or but the apple strings:
-        // the OS shows nothing.
+        // Nothing after the arguments but NULs, or but the apple strings,
+        // keys this file doesn't know and a string with no `=` included:
+        // the OS shows nothing. So does an environment of lowercase keys
+        // only, which no shell starts with.
         let mut bare = 1i32.to_ne_bytes().to_vec();
         bare.extend_from_slice(b"/bin/zsh\0\0\0zsh\0\0\0\0");
         let mut apple_only = 1i32.to_ne_bytes().to_vec();
         apple_only.extend_from_slice(format!("/bin/zsh\0\0\0zsh\0\0{apple}").as_bytes());
         let mut keyed = 1i32.to_ne_bytes().to_vec();
         keyed.extend_from_slice(format!("/bin/zsh\0\0\0zsh\0executable_path=/bin/zsh\0MallocNanoZone=1\0{apple}").as_bytes());
-        for buf in [bare, apple_only, keyed] {
+        let mut unlisted = 1i32.to_ne_bytes().to_vec();
+        unlisted.extend_from_slice(format!("/bin/zsh\0\0\0zsh\0{apple}next_key2=1\0MallocLater=0\00x16f\0\0").as_bytes());
+        let mut lowercase = 1i32.to_ne_bytes().to_vec();
+        lowercase.extend_from_slice(format!("/bin/zsh\0\0\0zsh\0http_proxy=x\0{apple}").as_bytes());
+        for buf in [bare, apple_only, keyed, unlisted, lowercase] {
             assert_eq!(procargs_env(&buf), Some(vec![]));
             assert_eq!(read_with(NO_PID, bin, &|_: u32| procargs_env(&buf), &|_: u32| false), ShellRead::Unknown);
         }
