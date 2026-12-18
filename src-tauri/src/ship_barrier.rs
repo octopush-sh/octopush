@@ -366,8 +366,12 @@ fn procargs_args(buf: &[u8]) -> Option<Vec<String>> {
 /// executable's path and its padding, the arguments, then the environment,
 /// each NUL-terminated. An empty string is skipped, not taken for the end
 /// (#1761): `execve` keeps one in the environment, and bash and dash search
-/// a `PATH` after it, as the Linux reader sees. What follows the environment
-/// (padding, `executable_path=` and the like) holds no `PATH=`. Pure.
+/// a `PATH` after it, as the Linux reader sees. The kernel's apple strings
+/// follow the environment, [`APPLE_FIRST`] first, then padding: they are
+/// not environment, and counted as entries they would make an environment
+/// the OS doesn't show non-empty, reading `Outside` instead of `Unknown`
+/// (#1764). So the list ends before the last [`APPLE_FIRST`] entry: the
+/// kernel's, since nothing of the environment comes after it. Pure.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn procargs_env(buf: &[u8]) -> Option<Vec<String>> {
     let argc = usize::try_from(i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?)).ok()?;
@@ -379,8 +383,15 @@ fn procargs_env(buf: &[u8]) -> Option<Vec<String>> {
     for _ in 0..argc {
         items.next()?;
     }
-    Some(items.filter(|e| !e.is_empty()).map(|e| String::from_utf8_lossy(e).into_owned()).collect())
+    let all: Vec<&[u8]> = items.filter(|e| !e.is_empty()).collect();
+    let end = all.iter().rposition(|e| e.starts_with(APPLE_FIRST)).unwrap_or(all.len());
+    Some(all[..end].iter().map(|e| String::from_utf8_lossy(e).into_owned()).collect())
 }
+
+/// The key of the first apple string the macOS kernel writes after a
+/// process's environment (dyld reads the executable's path from it).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const APPLE_FIRST: &[u8] = b"executable_path=";
 
 /// Whether the shell `pid` started behind the barrier whose shims are in
 /// `bin` ([`read_shell`] says [`ShellRead::Behind`]). `false` when the OS
@@ -2301,26 +2312,62 @@ mod tests {
 
     /// An empty string in a process's first environment is skipped, not its
     /// end (#1761): a `PATH` after it, which bash and dash search, still
-    /// reads, from the OS and from a `KERN_PROCARGS2` buffer.
+    /// reads, from the OS and from a `KERN_PROCARGS2` buffer. The kernel's
+    /// apple strings after the environment are never entries (#1764): an
+    /// environment the OS doesn't show still reads `Unknown`.
     #[test]
     fn an_empty_environment_string_hides_no_path_after_it() {
         let bin = "/data/ship-nothing/ws-1";
+        let apple = "executable_path=/bin/zsh\0ptr_munge=\0main_stack=\0executable_file=0x1a01000009,0x2f2c3\0dyld_file=0x1a01000009,0xfffffff000\0executable_cdhash=4b1e\0th_port=\0\0\0\0";
         let mut buf = 1i32.to_ne_bytes().to_vec();
         buf.extend_from_slice(format!("/bin/zsh\0\0\0zsh\0{BIN_ENV}={bin}\0PATH={bin}:/usr/bin\0\0PATH=/opt/homebrew/bin:/usr/bin\0\0\0").as_bytes());
         let env = procargs_env(&buf).unwrap();
         assert_eq!(env, vec![format!("{BIN_ENV}={bin}"), format!("PATH={bin}:/usr/bin"), "PATH=/opt/homebrew/bin:/usr/bin".to_string()]);
         assert_eq!(read_with(NO_PID, bin, &|_: u32| Some(env.clone()), &|_: u32| false), ShellRead::Outside);
-        // Nothing after the arguments but NULs: the OS shows nothing.
+        // The same environment followed by the kernel's apple strings, as a
+        // real macOS buffer has it: they aren't entries.
+        let mut real = 1i32.to_ne_bytes().to_vec();
+        real.extend_from_slice(format!("/bin/zsh\0\0\0zsh\0{BIN_ENV}={bin}\0PATH={bin}:/usr/bin\0\0PATH=/opt/homebrew/bin:/usr/bin\0{apple}").as_bytes());
+        assert_eq!(procargs_env(&real), Some(env.clone()));
+        // An environment that sets `executable_path` itself ends at the
+        // kernel's, the last one: the PATH after its own still reads.
+        let mut named = 1i32.to_ne_bytes().to_vec();
+        named.extend_from_slice(format!("/bin/zsh\0\0\0zsh\0{BIN_ENV}={bin}\0PATH={bin}\0executable_path=x\0PATH=/usr/bin\0{apple}").as_bytes());
+        let env = procargs_env(&named).unwrap();
+        assert_eq!(env, vec![format!("{BIN_ENV}={bin}"), format!("PATH={bin}"), "executable_path=x".to_string(), "PATH=/usr/bin".to_string()]);
+        assert_eq!(read_with(NO_PID, bin, &|_: u32| Some(env.clone()), &|_: u32| false), ShellRead::Outside);
+        // Nothing after the arguments but NULs, or but the apple strings:
+        // the OS shows nothing.
         let mut bare = 1i32.to_ne_bytes().to_vec();
         bare.extend_from_slice(b"/bin/zsh\0\0\0zsh\0\0\0\0");
-        assert_eq!(procargs_env(&bare), Some(vec![]));
-        assert_eq!(read_with(NO_PID, bin, &|_: u32| procargs_env(&bare), &|_: u32| false), ShellRead::Unknown);
+        let mut apple_only = 1i32.to_ne_bytes().to_vec();
+        apple_only.extend_from_slice(format!("/bin/zsh\0\0\0zsh\0\0{apple}").as_bytes());
+        for buf in [bare, apple_only] {
+            assert_eq!(procargs_env(&buf), Some(vec![]));
+            assert_eq!(read_with(NO_PID, bin, &|_: u32| procargs_env(&buf), &|_: u32| false), ShellRead::Unknown);
+        }
 
         // The OS's own read of a process started with such an environment.
+        let image = spawned_sleep(&["OCTOPUSH_SAMPLE=seen", "", "PATH=/opt/homebrew/bin"]);
+        let env = image.env.unwrap_or_default();
+        assert!(env.iter().any(|e| e == "PATH=/opt/homebrew/bin"), "the PATH after the empty string: {env:?}");
+        assert!(!env.iter().any(|e| e.starts_with("executable_path=")), "no apple string: {env:?}");
+        // And of one started with an empty environment: on macOS, this shows
+        // whether the apple strings reach the parsed environment.
+        let image = spawned_sleep(&[]);
+        assert_eq!(image.args, Some(vec!["/bin/sleep".to_string(), "5".to_string()]), "read after the exec");
+        assert_eq!(image.env, Some(vec![]), "an empty environment");
+        assert_eq!(read_with(NO_PID, bin, &|_: u32| image.env.clone(), &|_: u32| false), ShellRead::Unknown);
+    }
+
+    /// [`image_of`] a `/bin/sleep 5` started by `posix_spawn` with exactly
+    /// `envs` as its environment, read once it runs `sleep` and shows the
+    /// first of them, then killed.
+    fn spawned_sleep(envs: &[&str]) -> Image {
         use std::ffi::CString;
         let prog = CString::new("/bin/sleep").unwrap();
         let args = [prog.clone(), CString::new("5").unwrap()];
-        let envs = [CString::new("OCTOPUSH_SAMPLE=seen").unwrap(), CString::new("").unwrap(), CString::new("PATH=/opt/homebrew/bin").unwrap()];
+        let envs: Vec<CString> = envs.iter().map(|e| CString::new(*e).unwrap()).collect();
         let mut argv: Vec<*mut libc::c_char> = args.iter().map(|a| a.as_ptr().cast_mut()).collect();
         argv.push(std::ptr::null_mut());
         let mut envp: Vec<*mut libc::c_char> = envs.iter().map(|e| e.as_ptr().cast_mut()).collect();
@@ -2331,10 +2378,14 @@ mod tests {
         let rc = unsafe { libc::posix_spawn(&mut pid, prog.as_ptr(), std::ptr::null(), std::ptr::null(), argv.as_ptr(), envp.as_ptr()) };
         assert_eq!(rc, 0, "spawned");
         let child = u32::try_from(pid).unwrap();
-        let shows = |env: &Option<Vec<String>>| env.as_ref().is_some_and(|e| e.iter().any(|v| v == "OCTOPUSH_SAMPLE=seen"));
+        let want_args = vec!["/bin/sleep".to_string(), "5".to_string()];
+        let first = envs.first().map(|e| e.to_string_lossy().into_owned());
+        let ready = |image: &Image| {
+            image.args.as_ref() == Some(&want_args) && image.env.as_ref().is_some_and(|env| !first.as_ref().is_some_and(|f| !env.contains(f)))
+        };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut image = image_of(child);
-        while !shows(&image.env) && std::time::Instant::now() < deadline {
+        while !ready(&image) && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
             image = image_of(child);
         }
@@ -2344,8 +2395,7 @@ mod tests {
             libc::kill(pid, libc::SIGKILL);
             libc::waitpid(pid, std::ptr::null_mut(), 0);
         }
-        let env = image.env.unwrap_or_default();
-        assert!(env.iter().any(|e| e == "PATH=/opt/homebrew/bin"), "the PATH after the empty string: {env:?}");
+        image
     }
 
     /// Pids no process can have (above every OS's limit), so the OS says
