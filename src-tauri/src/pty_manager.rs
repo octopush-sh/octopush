@@ -39,9 +39,10 @@ struct PtyDataEvent {
     /// The daemon is known to mark where its replay ends
     /// (`DaemonClient::marks_replay_end`), so `replay` is exact. False on a
     /// reattach to a daemon that may not, where `replay` stays true for good
-    /// and also covers live output; and on every chunk of a fresh spawn. The
-    /// frontend keeps xterm's answers to replayed queries out of the shell
-    /// only when it is true (#1739).
+    /// and also covers live output; and on a fresh spawn until a reconnect
+    /// re-attaches it (`TermEvent::Reattaching`, #1752). The frontend keeps
+    /// xterm's answers to replayed queries out of the shell only when it is
+    /// true (#1739).
     #[serde(rename = "replayEnds")]
     replay_ends: bool,
 }
@@ -433,7 +434,7 @@ fn start_reader_thread(
     generation: u64,
 ) {
     let is_reattach = matches!(begins, Begins::Reattach { .. });
-    let replay_ends = matches!(begins, Begins::Reattach { marked: true });
+    let mut replay_ends = matches!(begins, Begins::Reattach { marked: true });
     // A reader whose shell was replaced: its exit isn't the terminal's.
     let replaced = move |id: &str| generations.lock().get(id).copied() != Some(generation);
     let thread_name = format!("pty-attach-{id}");
@@ -538,9 +539,13 @@ fn start_reader_thread(
                     }
                     // A reconnect is attaching this pane again: what the
                     // daemon sends until its `replay_done` (the output missed
-                    // while the connection was down) is history (#1743).
-                    Ok(TermEvent::Reattaching) => {
+                    // while the connection was down) is history (#1743), and
+                    // tagged as exact when the daemon marks its end, so the
+                    // pane keeps xterm's answers to queries in it out of the
+                    // shell whichever way the pane began (#1752).
+                    Ok(TermEvent::Reattaching { marked }) => {
                         replaying = true;
+                        replay_ends = marked;
                     }
                     Err(_) => {
                         // The event channel was closed because this attach was
@@ -756,22 +761,31 @@ mod tests {
     /// #1743 review: after a reconnect re-attaches a live pane, what the
     /// daemon replays (the output missed meanwhile) is tagged as history
     /// until its `replay_done`, so an OSC 52 in it never reaches the
-    /// clipboard; then output is live again.
+    /// clipboard; then output is live again. #1752: on a pane that began
+    /// fresh too, that replay says it is exact when the daemon marks its
+    /// end, so the pane keeps xterm's answers to queries in it out of the
+    /// shell; from a daemon that may not, it says it can't be trusted to end.
     #[test]
     fn a_reconnect_reattach_tags_its_replay_as_history() {
-        let (tx, rx) = std::sync::mpsc::channel::<TermEvent>();
-        let sink = DataPayloads::default();
-        let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("re".to_string(), 1)])));
-        start_reader_thread(sink.clone(), "re".to_string(), rx, None, Begins::Fresh, generations, 1);
-        tx.send(TermEvent::Data { seq: 0, bytes: vec![b'a'] }).unwrap();
-        tx.send(TermEvent::Reattaching).unwrap();
-        tx.send(TermEvent::Data { seq: 1, bytes: vec![b'b'] }).unwrap();
-        tx.send(TermEvent::ReplayDone).unwrap();
-        tx.send(TermEvent::Data { seq: 2, bytes: vec![b'c'] }).unwrap();
-        assert!(eventually(5, || sink.0.lock().len() == 3));
-        drop(tx);
-        let replay: Vec<bool> = sink.0.lock().iter().map(|v| v["replay"].as_bool().unwrap()).collect();
-        assert_eq!(replay, [false, true, false]);
+        let tags = |begins: Begins, marked: bool| -> Vec<(bool, bool)> {
+            let (tx, rx) = std::sync::mpsc::channel::<TermEvent>();
+            let sink = DataPayloads::default();
+            let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("re".to_string(), 1)])));
+            start_reader_thread(sink.clone(), "re".to_string(), rx, None, begins, generations, 1);
+            tx.send(TermEvent::Data { seq: 0, bytes: vec![b'a'] }).unwrap();
+            tx.send(TermEvent::Reattaching { marked }).unwrap();
+            tx.send(TermEvent::Data { seq: 1, bytes: vec![b'b'] }).unwrap();
+            tx.send(TermEvent::ReplayDone).unwrap();
+            tx.send(TermEvent::Data { seq: 2, bytes: vec![b'c'] }).unwrap();
+            assert!(eventually(5, || sink.0.lock().len() == 3));
+            drop(tx);
+            let tags = sink.0.lock().iter().map(|v| (v["replay"].as_bool().unwrap(), v["replayEnds"].as_bool().unwrap())).collect();
+            tags
+        };
+        assert_eq!(tags(Begins::Fresh, true), [(false, false), (true, true), (false, true)]);
+        assert_eq!(tags(Begins::Fresh, false), [(false, false), (true, false), (false, false)]);
+        // A reattached pane whose daemon may not mark its end learns it does.
+        assert_eq!(tags(Begins::Reattach { marked: false }, true), [(true, false), (true, true), (false, true)]);
     }
 
     fn opts(id: &str, cwd: &str, env: &HashMap<String, String>) -> SpawnOptions {
