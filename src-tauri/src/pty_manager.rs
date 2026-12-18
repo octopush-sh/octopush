@@ -536,6 +536,12 @@ fn start_reader_thread(
                     Ok(TermEvent::ReplayDone) => {
                         replaying = false;
                     }
+                    // A reconnect is attaching this pane again: what the
+                    // daemon sends until its `replay_done` (the output missed
+                    // while the connection was down) is history (#1743).
+                    Ok(TermEvent::Reattaching) => {
+                        replaying = true;
+                    }
                     Err(_) => {
                         // The event channel was closed because this attach was
                         // superseded by a newer one for the same terminal (the
@@ -745,6 +751,27 @@ mod tests {
         // is tagged as history too, so it must not claim the tag is exact.
         assert_eq!(replay_tags(Begins::Reattach { marked: false }, false), vec![(true, false), (true, false), (true, false)]);
         assert_eq!(replay_tags(Begins::Fresh, false), vec![(false, false), (false, false), (false, false)]);
+    }
+
+    /// #1743 review: after a reconnect re-attaches a live pane, what the
+    /// daemon replays (the output missed meanwhile) is tagged as history
+    /// until its `replay_done`, so an OSC 52 in it never reaches the
+    /// clipboard; then output is live again.
+    #[test]
+    fn a_reconnect_reattach_tags_its_replay_as_history() {
+        let (tx, rx) = std::sync::mpsc::channel::<TermEvent>();
+        let sink = DataPayloads::default();
+        let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("re".to_string(), 1)])));
+        start_reader_thread(sink.clone(), "re".to_string(), rx, None, Begins::Fresh, generations, 1);
+        tx.send(TermEvent::Data { seq: 0, bytes: vec![b'a'] }).unwrap();
+        tx.send(TermEvent::Reattaching).unwrap();
+        tx.send(TermEvent::Data { seq: 1, bytes: vec![b'b'] }).unwrap();
+        tx.send(TermEvent::ReplayDone).unwrap();
+        tx.send(TermEvent::Data { seq: 2, bytes: vec![b'c'] }).unwrap();
+        assert!(eventually(5, || sink.0.lock().len() == 3));
+        drop(tx);
+        let replay: Vec<bool> = sink.0.lock().iter().map(|v| v["replay"].as_bool().unwrap()).collect();
+        assert_eq!(replay, [false, true, false]);
     }
 
     fn opts(id: &str, cwd: &str, env: &HashMap<String, String>) -> SpawnOptions {
