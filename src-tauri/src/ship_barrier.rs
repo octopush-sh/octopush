@@ -1839,6 +1839,21 @@ mod tests {
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
 
+    /// Wait until `done` holds, and say whether it did. The tests that read
+    /// real processes from the OS share it: a loaded macOS runner can take
+    /// well over 20 seconds to start a few shells (#1760), so the ceiling is
+    /// generous, and a test that passes returns as soon as it holds.
+    fn settle(done: &dyn Fn() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        while !done() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        true
+    }
+
     fn repo() -> Repo {
         let tmp = tempfile::TempDir::new().unwrap();
         let ws = tmp.path().join("ws");
@@ -2443,15 +2458,8 @@ mod tests {
         let start = |path: String| Command::new("/bin/sleep").arg("30").env(BIN_ENV, bin).env("PATH", path).spawn().unwrap();
         let mut held = start(format!("{bin}:/usr/bin:/bin"));
         let mut reordered = start(format!("/opt/homebrew/bin:{bin}:/usr/bin:/bin"));
-        let settle = |pid: u32, want: ShellRead| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-            while read_shell(pid, bin) != want && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            read_shell(pid, bin) == want
-        };
-        let behind = settle(held.id(), ShellRead::Behind);
-        let outside = settle(reordered.id(), ShellRead::Outside);
+        let behind = settle(&|| read_shell(held.id(), bin) == ShellRead::Behind);
+        let outside = settle(&|| read_shell(reordered.id(), bin) == ShellRead::Outside);
         for child in [&mut held, &mut reordered] {
             let _ = child.kill();
             let _ = child.wait();
@@ -2520,7 +2528,10 @@ mod tests {
         let file_arg = file.to_string_lossy().into_owned();
         let elsewhere = tempfile::tempdir().unwrap();
         let marker = dir.path().join("exec-now");
-        std::fs::write(&file, format!("#!/bin/sh\nwhile [ ! -e '{}' ]; do /bin/sleep 0.05; done\nexec /bin/sleep 30\n", marker.display())).unwrap();
+        // Each process says it runs what it was started with by leaving a
+        // file named after its pid, so no read races its exec (#1760).
+        let signal = format!(": > '{}/started-'$$", dir.path().display());
+        std::fs::write(&file, format!("#!/bin/sh\n{signal}\nwhile [ ! -e '{}' ]; do /bin/sleep 0.05; done\nexec /bin/sleep 30\n", marker.display())).unwrap();
         // Each leads its session, as the PTY daemon's shells do.
         let lead = |cmd: &mut Command| {
             // SAFETY: setsid is async-signal-safe.
@@ -2533,21 +2544,17 @@ mod tests {
         // a file just written, which another test's fork can hold open).
         let mut runner = lead(Command::new("/bin/sh").arg(&file).arg("-l"));
         let mut follower = Command::new("/bin/sh").arg(&file).arg("-l").spawn().unwrap();
-        let looping = "while :; do /bin/sleep 0.05; done";
+        let looping = format!("{signal}; while :; do /bin/sleep 0.05; done");
+        let looping = looping.as_str();
         let mut named = lead(Command::new("/bin/sh").arg0(&file).arg("-c").arg(looping));
         let mut later = lead(Command::new("/bin/sh").arg("-c").arg(looping).arg(&file).arg("-l"));
         let pid = runner.id();
-        let settle = |done: &dyn Fn() -> bool| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-            while !done() && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            done()
-        };
-        // Read once each runs what it was started with.
-        let started = |pid: u32, want: &[&str]| settle(&|| image_of(pid).args.is_some_and(|a| a == want));
+        // Read once each has signalled, and its arguments are what it was
+        // started with.
+        let signalled = |pid: u32| settle(&|| dir.path().join(format!("started-{pid}")).exists());
+        let started = |pid: u32, want: &[&str]| signalled(pid) && settle(&|| image_of(pid).args.is_some_and(|a| a == want));
         let reads_as = |pid: u32, runner: &Path| is_runner(pid, &image_of(pid), runner);
-        let runs = settle(&|| reads_as(pid, &file));
+        let runs = signalled(pid) && settle(&|| reads_as(pid, &file));
         let other = reads_as(pid, &elsewhere.path().join(crate::workspace_setup::RUNNER_FILE));
         let ready = started(follower.id(), &["/bin/sh", file_arg.as_str(), "-l"])
             && started(named.id(), &[file_arg.as_str(), "-c", looping])
@@ -2792,13 +2799,6 @@ mod tests {
         let mut line = String::new();
         std::io::BufRead::read_line(&mut std::io::BufReader::new(shell.stdout.take().unwrap()), &mut line).unwrap();
         let job: u32 = line.trim().parse().unwrap();
-        let settle = |done: &dyn Fn() -> bool| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-            while !done() && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            done()
-        };
         assert!(settle(&|| read_shell(job, bin) == ShellRead::Outside), "the job alone reads as outside");
         assert!(settle(&|| started_behind(leader, bin)), "the shell started behind the barrier");
         assert_eq!(session_of(job), Some(leader));
@@ -2843,11 +2843,7 @@ mod tests {
         }
         let mut shell = shell.spawn().unwrap();
         let ours = shell.id();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while session_of(ours) != Some(ours) && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        assert_eq!(session_of(ours), Some(ours), "the shell leads its session");
+        assert!(settle(&|| session_of(ours) == Some(ours)), "the shell leads its session");
         // This test's own process runs in another session.
         let elsewhere = std::process::id();
         assert_ne!(session_of(elsewhere), Some(ours));
@@ -2878,17 +2874,8 @@ mod tests {
         let old = client.spawn("term-1", sub.to_str().unwrap(), &HashMap::new(), Some("/bin/sh"), 24, 80).unwrap();
         // The daemon names the shell as it forks it: wait until it runs there.
         // A busy CI runner can take seconds to get there (#1409), so the
-        // ceiling is generous and each wait is asserted where it ends.
-        let settle = |done: &dyn Fn() -> bool| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-            while !done() {
-                if std::time::Instant::now() >= deadline {
-                    return false;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            true
-        };
+        // ceiling is generous (`settle`) and each wait is asserted where it
+        // ends.
         assert!(
             settle(&|| crate::talk_shell::process_cwd(old).is_some_and(|c| std::fs::canonicalize(c).ok().as_deref() == Some(sub.as_path()))),
             "the old shell never settled in {}",
