@@ -390,20 +390,27 @@ pub fn started_behind(pid: u32, bin: &str) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellRead {
     /// Its first environment names the barrier's shims ([`BIN_ENV`], which
-    /// [`Barrier::terminal_env`] sets).
+    /// [`Barrier::terminal_env`] sets) and its PATH puts them first, as that
+    /// environment does (#1751): the barrier's other parts stop a push only,
+    /// so a shell exec'd with the variable kept and a PATH of its own is
+    /// outside.
     Behind,
-    /// Its first environment reads, and names no barrier: it started outside.
+    /// Its first environment reads, and names no barrier or doesn't start
+    /// its PATH with the shims: it started outside.
     Outside,
-    /// Its first environment reads and names no barrier, but it is still the
-    /// app's setup runner leading its session ([`is_runner`]): what it runs,
-    /// not what its environment says, which anything could set. One whose
-    /// environment can't be read stays [`Self::Unknown`]. It stops being one
-    /// when it hands over to the login shell. Its script may be running
-    /// (#1725), so the app's own shell, spawned as the runner, is spared on
-    /// this read only until it first reads as anything else, from its read
-    /// right after the spawn on ([`Ledger::first_read`],
+    /// Its first environment reads and isn't [`Self::Behind`]'s, but it is
+    /// still the app's setup runner leading its session ([`is_runner`]):
+    /// what it runs, not what its environment says, which anything could
+    /// set. One whose environment can't be read stays [`Self::Unknown`]. It
+    /// stops being one when it hands over to the login shell. Its script may
+    /// be running (#1725), so the app's own shell, spawned as the runner, is
+    /// spared on this read only until it first reads as anything else, from
+    /// its read right after the spawn on ([`Ledger::first_read`],
     /// [`Ledger::must_restart`]): an exec of the runner after that reads
-    /// `Setup` again and isn't spared.
+    /// `Setup` again and isn't spared. The app's runner starts behind the
+    /// barrier, so it first reads `Behind` (or `Unknown`, before the OS
+    /// shows it) and is almost never spared (#1751): only when the OS
+    /// reports it outside from that very first read.
     Setup,
     /// The OS doesn't say: the process is gone, belongs to another user (a
     /// set-uid `login` wrapper does) or shows an empty environment.
@@ -427,10 +434,13 @@ pub fn read_shell(pid: u32, bin: &str) -> ShellRead {
 /// environment, `runner` whether it is the setup runner. Pure.
 fn read_with(pid: u32, bin: &str, env_of: &dyn Fn(u32) -> Option<Vec<String>>, runner: &dyn Fn(u32) -> bool) -> ShellRead {
     let want = format!("{BIN_ENV}={bin}");
+    let path = format!("PATH={bin}");
+    let shims_first = |e: &String| e.strip_prefix(&path).is_some_and(|rest| rest.is_empty() || rest.starts_with(':'));
     // A shell always starts with some environment: an empty one is the OS
     // not showing it.
     match env_of(pid).filter(|env| !env.is_empty()) {
-        Some(env) if env.contains(&want) => ShellRead::Behind,
+        // The first PATH entry, the one `getenv` finds.
+        Some(env) if env.contains(&want) && env.iter().find(|e| e.starts_with("PATH=")).is_some_and(shims_first) => ShellRead::Behind,
         Some(_) if runner(pid) => ShellRead::Setup,
         Some(_) => ShellRead::Outside,
         None => ShellRead::Unknown,
@@ -522,6 +532,13 @@ impl Ledger {
     #[cfg(test)]
     pub(crate) fn spawned_as_runner(&self, id: &str) -> bool {
         self.spawned.get(id).is_some_and(|(_, _, runner)| *runner)
+    }
+
+    /// Whether terminal `id`'s noted shell has read as anything but the
+    /// setup runner, so it is never spared as one.
+    #[cfg(test)]
+    pub(crate) fn handed_over(&self, id: &str) -> bool {
+        self.spawned.get(id).is_some_and(|(_, ours, _)| self.handed_over.lock().get(id) == Some(ours))
     }
 
     /// Note that terminal `id` was restarted behind the barrier `env` names,
@@ -2274,7 +2291,7 @@ mod tests {
     #[test]
     fn a_process_is_read_by_its_own_environment_never_a_childs() {
         let bin = "/data/ship-nothing/ws-1";
-        let behind = vec!["HOME=/h".to_string(), format!("{BIN_ENV}={bin}")];
+        let behind = vec!["HOME=/h".to_string(), format!("PATH={bin}:/usr/bin:/bin"), format!("{BIN_ENV}={bin}")];
         let outside = vec!["HOME=/h".to_string()];
         let other = vec!["HOME=/h".to_string(), format!("{BIN_ENV}=/data/ship-nothing/ws-2")];
         let (shell, wrapper, child) = (NO_PID, NO_PID + 1, NO_PID + 2);
@@ -2305,6 +2322,77 @@ mod tests {
         assert_eq!(read_with(shell, bin, &env_of, &runner), ShellRead::Behind);
         assert_eq!(read_with(shell, bin, &with_script, &no_runner), ShellRead::Outside, "the variable alone: an exec that set it");
         assert_eq!(read_with(child, bin, &with_script, &runner), ShellRead::Outside, "another process than the runner");
+    }
+
+    /// The barrier's variable alone isn't enough (#1751): the push rewrite,
+    /// `GIT_SSH_COMMAND` and the scrub stop a push, but `gh`, `npm publish`
+    /// or `vercel` meet their rules only through the shims, so a shell is
+    /// behind the barrier only when its first PATH starts with them, as
+    /// [`Barrier::terminal_env`] sets it. A shell exec'd with the variable
+    /// kept and a PATH of its own (`exec env PATH=/opt/homebrew/bin:$PATH
+    /// zsh`) reads outside. Pure.
+    #[test]
+    fn a_shell_is_behind_only_while_its_path_starts_with_the_shims() {
+        let bin = "/data/ship-nothing/ws-1";
+        let named = format!("{BIN_ENV}={bin}");
+        let no_runner = |_: u32| false;
+        let read = |path: Option<&str>, runner: &dyn Fn(u32) -> bool| {
+            let mut env = vec!["HOME=/h".to_string(), named.clone()];
+            env.extend(path.map(|p| format!("PATH={p}")));
+            read_with(NO_PID, bin, &|_: u32| Some(env.clone()), runner)
+        };
+        assert_eq!(read(Some(format!("{bin}:/usr/bin:/bin").as_str()), &no_runner), ShellRead::Behind);
+        assert_eq!(read(Some(bin), &no_runner), ShellRead::Behind, "the shims alone");
+        for (path, why) in [
+            (Some(format!("/opt/homebrew/bin:{bin}:/usr/bin")), "another folder ahead of the shims"),
+            (Some("/usr/bin:/bin".to_string()), "no shims"),
+            (Some(format!("{bin}-other:/usr/bin")), "a folder whose name starts with the shims'"),
+            (Some(format!("{bin}/sub:/usr/bin")), "a folder under the shims'"),
+            (Some(String::new()), "an empty PATH"),
+            (None, "no PATH"),
+        ] {
+            assert_eq!(read(path.as_deref(), &no_runner), ShellRead::Outside, "{why}");
+        }
+        assert_eq!(read(Some("/usr/bin:/bin"), &|_: u32| true), ShellRead::Setup, "the runner, by what it runs");
+        // The first PATH entry is the one a program gets.
+        let twice = vec![named.clone(), "PATH=/usr/bin".to_string(), format!("PATH={bin}:/usr/bin")];
+        assert_eq!(read_with(NO_PID, bin, &|_: u32| Some(twice.clone()), &no_runner), ShellRead::Outside, "a second PATH entry");
+        // Every terminal the app spawns behind the barrier starts with its
+        // PATH, so the app's own shells read behind.
+        let r = repo();
+        let env = r.barrier.terminal_env(&r.path);
+        let spawned: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let shims = r.barrier.bin().to_string_lossy().into_owned();
+        assert_eq!(read_with(NO_PID, &shims, &|_: u32| Some(spawned.clone()), &no_runner), ShellRead::Behind);
+        let empty = r.barrier.terminal_env("");
+        let spawned: Vec<String> = empty.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        assert_eq!(read_with(NO_PID, &shims, &|_: u32| Some(spawned.clone()), &no_runner), ShellRead::Behind, "with no PATH to inherit");
+    }
+
+    /// The same, read from the OS: a process started with the barrier's
+    /// variable and its PATH reads behind, one started with the variable and
+    /// another folder ahead of the shims reads outside (#1751).
+    #[test]
+    fn a_process_with_the_shims_behind_another_folder_reads_outside() {
+        let bin = "/data/ship-nothing/ws-1";
+        let start = |path: String| Command::new("/bin/sleep").arg("30").env(BIN_ENV, bin).env("PATH", path).spawn().unwrap();
+        let mut held = start(format!("{bin}:/usr/bin:/bin"));
+        let mut reordered = start(format!("/opt/homebrew/bin:{bin}:/usr/bin:/bin"));
+        let settle = |pid: u32, want: ShellRead| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while read_shell(pid, bin) != want && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            read_shell(pid, bin) == want
+        };
+        let behind = settle(held.id(), ShellRead::Behind);
+        let outside = settle(reordered.id(), ShellRead::Outside);
+        for child in [&mut held, &mut reordered] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(behind, "the shims first");
+        assert!(outside, "another folder ahead of the shims");
     }
 
     /// The setup runner is exactly `[/bin/sh, <runner>, -l]`, as the kernel
@@ -2499,7 +2587,10 @@ mod tests {
         for first in firsts {
             let mut early = Ledger::default();
             early.spawned("setup-1", &env, NO_PID, runner);
-            early.first_read("setup-1", NO_PID + 9, first);
+            // Another pid than the shell noted is neither read nor marked
+            // (#1751): not even under the noted shell's own pid.
+            early.first_read("setup-1", NO_PID + 9, |_, _| panic!("only the noted shell is read"));
+            assert!(early.handed_over.lock().is_empty(), "another pid: nothing marked");
             assert!(!early.must_restart("setup-1", Some(NO_PID), bin, setup), "another pid's read: still spared");
             early.spawned("setup-1", &env, NO_PID, runner);
             early.first_read("setup-1", NO_PID, first);
@@ -2624,6 +2715,7 @@ mod tests {
             .arg("-c")
             .arg(format!("/usr/bin/env -u {BIN_ENV} /bin/sleep 120 & echo $!; wait; /bin/sleep 30"))
             .env(BIN_ENV, bin)
+            .env("PATH", format!("{bin}:/usr/bin:/bin"))
             .stdout(std::process::Stdio::piped());
         // SAFETY: setsid is async-signal-safe; the shell leads its session,
         // as the PTY daemon's do.

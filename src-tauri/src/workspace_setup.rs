@@ -273,11 +273,17 @@ pub fn conductor_setup_script(repo_root: &Path) -> Option<String> {
     }
 }
 
-/// Where the runner lives: the app's data directory.
+/// Where the runner lives: the app's data directory. Tests use a folder of
+/// their own, per process, so they never write the app's real runner (#1751).
 pub fn runner_dir() -> PathBuf {
-    dirs::data_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("octopush")
+    #[cfg(not(test))]
+    {
+        dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("octopush")
+    }
+    #[cfg(test)]
+    {
+        std::env::temp_dir().join(format!("octopush-setup-runner-test-{}", std::process::id()))
+    }
 }
 
 /// The runner's file name in [`runner_dir`].
