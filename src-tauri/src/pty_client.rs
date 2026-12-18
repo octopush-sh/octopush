@@ -1755,7 +1755,7 @@ mod tests {
         client.kill("tc-gap", "KILL").ok();
         daemon.kill().ok();
 
-        let reattaching = got.iter().position(|e| matches!(e, TermEvent::Reattaching));
+        let reattaching = got.iter().position(|e| matches!(e, TermEvent::Reattaching { .. }));
         let done = got.iter().position(|e| matches!(e, TermEvent::ReplayDone));
         assert!(reattaching.is_some(), "the pane was never told it is re-attaching: {got:?}");
         assert!(done > reattaching, "no replay_done after the re-attach");
@@ -1822,7 +1822,7 @@ mod tests {
         daemon.kill().ok();
 
         assert!(
-            !got.iter().any(|e| matches!(e, TermEvent::Reattaching)),
+            !got.iter().any(|e| matches!(e, TermEvent::Reattaching { .. })),
             "the attach's own subscriber was re-attached: {got:?}"
         );
         let dones: Vec<usize> = got
