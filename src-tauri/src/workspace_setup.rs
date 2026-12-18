@@ -274,7 +274,8 @@ pub fn conductor_setup_script(repo_root: &Path) -> Option<String> {
 }
 
 /// Where the runner lives: the app's data directory. Tests use a folder of
-/// their own, per process, so they never write the app's real runner (#1751).
+/// their own, per process, so they never write the app's real runner (#1751),
+/// and remove it when the test process exits (#1756).
 pub fn runner_dir() -> PathBuf {
     #[cfg(not(test))]
     {
@@ -282,8 +283,31 @@ pub fn runner_dir() -> PathBuf {
     }
     #[cfg(test)]
     {
-        std::env::temp_dir().join(format!("octopush-setup-runner-test-{}", std::process::id()))
+        #[cfg(unix)]
+        {
+            static CLEANUP: std::sync::Once = std::sync::Once::new();
+            // SAFETY: registers a plain function with no arguments, once.
+            CLEANUP.call_once(|| unsafe {
+                libc::atexit(remove_test_runner_dir);
+            });
+        }
+        test_runner_dir()
     }
+}
+
+/// The test process's own runner folder ([`runner_dir`] under test).
+#[cfg(test)]
+fn test_runner_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("octopush-setup-runner-test-{}", std::process::id()))
+}
+
+/// Remove [`test_runner_dir`] as the test process exits. Never panics: it
+/// runs from `atexit`, where unwinding would abort.
+#[cfg(all(test, unix))]
+extern "C" fn remove_test_runner_dir() {
+    let _ = std::panic::catch_unwind(|| {
+        let _ = std::fs::remove_dir_all(test_runner_dir());
+    });
 }
 
 /// The runner's file name in [`runner_dir`].
