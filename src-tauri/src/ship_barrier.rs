@@ -391,12 +391,12 @@ pub fn started_behind(pid: u32, bin: &str) -> bool {
 pub enum ShellRead {
     /// Its first environment names the barrier's shims ([`BIN_ENV`], which
     /// [`Barrier::terminal_env`] sets) and its PATH puts them first, as that
-    /// environment does (#1751): the barrier's other parts stop a push only,
-    /// so a shell exec'd with the variable kept and a PATH of its own is
-    /// outside.
+    /// environment does (#1751), in every `PATH=` entry it holds (#1756): the
+    /// barrier's other parts stop a push only, so a shell exec'd with the
+    /// variable kept and a PATH of its own is outside.
     Behind,
-    /// Its first environment reads, and names no barrier or doesn't start
-    /// its PATH with the shims: it started outside.
+    /// Its first environment reads, and names no barrier or has a PATH that
+    /// doesn't start with the shims: it started outside.
     Outside,
     /// Its first environment reads and isn't [`Self::Behind`]'s, but it is
     /// still the app's setup runner leading its session ([`is_runner`]):
@@ -439,8 +439,9 @@ fn read_with(pid: u32, bin: &str, env_of: &dyn Fn(u32) -> Option<Vec<String>>, r
     // A shell always starts with some environment: an empty one is the OS
     // not showing it.
     match env_of(pid).filter(|env| !env.is_empty()) {
-        // The first PATH entry, the one `getenv` finds.
-        Some(env) if env.contains(&want) && env.iter().find(|e| e.starts_with("PATH=")).is_some_and(shims_first) => ShellRead::Behind,
+        // Every PATH entry (#1756): `getenv` finds the first, but bash and
+        // dash (and macOS `/bin/sh`, which is bash) search the last.
+        Some(env) if env.contains(&want) && env.iter().any(|e| e.starts_with("PATH=")) && env.iter().filter(|e| e.starts_with("PATH=")).all(shims_first) => ShellRead::Behind,
         Some(_) if runner(pid) => ShellRead::Setup,
         Some(_) => ShellRead::Outside,
         None => ShellRead::Unknown,
@@ -2327,7 +2328,7 @@ mod tests {
     /// The barrier's variable alone isn't enough (#1751): the push rewrite,
     /// `GIT_SSH_COMMAND` and the scrub stop a push, but `gh`, `npm publish`
     /// or `vercel` meet their rules only through the shims, so a shell is
-    /// behind the barrier only when its first PATH starts with them, as
+    /// behind the barrier only when every PATH it holds starts with them, as
     /// [`Barrier::terminal_env`] sets it. A shell exec'd with the variable
     /// kept and a PATH of its own (`exec env PATH=/opt/homebrew/bin:$PATH
     /// zsh`) reads outside. Pure.
@@ -2349,14 +2350,26 @@ mod tests {
             (Some(format!("{bin}-other:/usr/bin")), "a folder whose name starts with the shims'"),
             (Some(format!("{bin}/sub:/usr/bin")), "a folder under the shims'"),
             (Some(String::new()), "an empty PATH"),
+            (Some(format!(":{bin}:/usr/bin")), "an empty entry first: the current folder"),
+            (Some(format!(".:{bin}:/usr/bin")), "the current folder first"),
             (None, "no PATH"),
         ] {
             assert_eq!(read(path.as_deref(), &no_runner), ShellRead::Outside, "{why}");
         }
         assert_eq!(read(Some("/usr/bin:/bin"), &|_: u32| true), ShellRead::Setup, "the runner, by what it runs");
-        // The first PATH entry is the one a program gets.
-        let twice = vec![named.clone(), "PATH=/usr/bin".to_string(), format!("PATH={bin}:/usr/bin")];
-        assert_eq!(read_with(NO_PID, bin, &|_: u32| Some(twice.clone()), &no_runner), ShellRead::Outside, "a second PATH entry");
+        // Every PATH entry counts (#1756): a program's `getenv` finds the
+        // first, but bash and dash search the last.
+        let entries = |paths: &[String]| {
+            let mut env = vec![named.clone()];
+            env.extend(paths.iter().map(|p| format!("PATH={p}")));
+            read_with(NO_PID, bin, &|_: u32| Some(env.clone()), &no_runner)
+        };
+        let shims_path = format!("{bin}:/usr/bin");
+        assert_eq!(entries(&["/usr/bin".to_string(), shims_path.clone()]), ShellRead::Outside, "the shims only in a second PATH entry");
+        assert_eq!(entries(&[shims_path.clone(), "/opt/homebrew/bin:/usr/bin".to_string()]), ShellRead::Outside, "a second PATH entry without the shims, which sh and bash search");
+        let split = vec![format!("PATH={shims_path}"), named.clone(), "PATH=/opt/homebrew/bin:/usr/bin".to_string()];
+        assert_eq!(read_with(NO_PID, bin, &|_: u32| Some(split.clone()), &no_runner), ShellRead::Outside, "the barrier's variable between two PATH entries");
+        assert_eq!(entries(&[shims_path.clone(), format!("{bin}:/bin")]), ShellRead::Behind, "every PATH entry starts with the shims");
         // Every terminal the app spawns behind the barrier starts with its
         // PATH, so the app's own shells read behind.
         let r = repo();
