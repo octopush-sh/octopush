@@ -1582,6 +1582,18 @@ impl Db {
              CREATE INDEX IF NOT EXISTS idx_epiku_handoffs_opened
                  ON epiku_handoffs(workspace_id, handoff_at) WHERE workspace_id IS NOT NULL;",
         )?;
+        // Telling Epiku a hand-off was picked up (#1784): `ack` is what is
+        // owed or what came of it, `ack_at` when it settled. NULL = not
+        // acknowledged and nothing owed: every row kept before, and a
+        // hand-off kept out. `due` (a hand-off kept to wait: send it, or try
+        // again), `sent`, `read_only` (the token can only read) or
+        // `http_<status>` (a final answer: 401, 404, 409, …).
+        add_column_if_missing(&self.conn, "ALTER TABLE epiku_handoffs ADD COLUMN ack TEXT")?;
+        add_column_if_missing(&self.conn, "ALTER TABLE epiku_handoffs ADD COLUMN ack_at TEXT")?;
+        self.conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_epiku_handoffs_ack_due
+                 ON epiku_handoffs(base_url, epiku_project) WHERE ack = 'due';",
+        )?;
         self.canonicalize_epiku_handoff_keys()?;
 
         // ── Ship-nothing findings (#1238, slice 3b): the reports Talk's
@@ -3862,13 +3874,15 @@ impl Db {
 
     /// Keep a hand-off read from Epiku, once: `INSERT OR IGNORE` on its key,
     /// so an id already kept, in any state, is never kept again. True when
-    /// it was new. `refused` keeps only the key and why.
+    /// it was new. `refused` keeps only the key and why. One kept to wait
+    /// owes Epiku its pick-up (`ack = 'due'`, #1784); one kept out owes
+    /// nothing.
     pub fn insert_epiku_handoff(&self, h: &crate::epiku_handoffs::NewHandoff) -> AppResult<bool> {
         let n = self.conn.execute(
             "INSERT OR IGNORE INTO epiku_handoffs
                  (base_url, epiku_project, handoff_id, state, title, brief, intent, story, client, agent,
-                  created_at, received_at, refused)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                  created_at, received_at, refused, ack)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 h.key.base_url,
                 h.key.epiku_project,
@@ -3883,9 +3897,82 @@ impl Db {
                 h.created_at,
                 h.received_at,
                 h.refused,
+                if h.refused.is_some() { None } else { Some(crate::epiku_handoffs::ACK_DUE) },
             ],
         )?;
         Ok(n == 1)
+    }
+
+    /// The Epiku projects (key form) that are owed a pick-up (#1784).
+    pub fn epiku_sources_owed_acks(&self) -> AppResult<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT base_url, epiku_project FROM epiku_handoffs WHERE ack = 'due'
+             ORDER BY base_url, epiku_project",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// The hand-offs from one Epiku project whose pick-up is owed, oldest
+    /// arrival first.
+    pub fn due_epiku_acks(&self, base_url: &str, epiku_project: &str) -> AppResult<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT handoff_id FROM epiku_handoffs
+              WHERE base_url = ?1 AND epiku_project = ?2 AND ack = 'due'
+              ORDER BY received_at ASC, handoff_id ASC",
+        )?;
+        let rows = stmt.query_map(params![base_url, epiku_project], |r| r.get(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// What came of one owed pick-up (`epiku_handoffs::ack_code`). Only a
+    /// pick-up still owed is settled, so an answer is never overwritten.
+    /// True when it was owed.
+    pub fn settle_epiku_ack(&self, key: &crate::epiku_handoffs::HandoffKey, ack: &str, at: &str) -> AppResult<bool> {
+        let n = self.conn.execute(
+            "UPDATE epiku_handoffs SET ack = ?4, ack_at = ?5
+              WHERE base_url = ?1 AND epiku_project = ?2 AND handoff_id = ?3 AND ack = 'due'",
+            params![key.base_url, key.epiku_project, key.handoff_id, ack, at],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Settle every pick-up one Epiku project is owed with the same answer
+    /// (a read-only token: none of them is sent). How many were owed.
+    pub fn settle_due_epiku_acks(&self, base_url: &str, epiku_project: &str, ack: &str, at: &str) -> AppResult<usize> {
+        Ok(self.conn.execute(
+            "UPDATE epiku_handoffs SET ack = ?3, ack_at = ?4
+              WHERE base_url = ?1 AND epiku_project = ?2 AND ack = 'due'",
+            params![base_url, epiku_project, ack, at],
+        )?)
+    }
+
+    /// The latest settled pick-up of one Epiku project, `None` before any.
+    pub fn last_epiku_ack(&self, base_url: &str, epiku_project: &str) -> AppResult<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT ack FROM epiku_handoffs
+                  WHERE base_url = ?1 AND epiku_project = ?2 AND ack IS NOT NULL AND ack <> 'due'
+                    AND ack_at IS NOT NULL
+                  ORDER BY ack_at DESC, received_at DESC, handoff_id DESC LIMIT 1",
+                params![base_url, epiku_project],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// One hand-off's pick-up: `ack` and `ack_at` (`None` for each when
+    /// not acknowledged).
+    pub fn epiku_ack(&self, key: &crate::epiku_handoffs::HandoffKey) -> AppResult<Option<(Option<String>, Option<String>)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT ack, ack_at FROM epiku_handoffs WHERE base_url = ?1 AND epiku_project = ?2 AND handoff_id = ?3",
+                params![key.base_url, key.epiku_project, key.handoff_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
     }
 
     /// Fold the base URL of every hand-off key kept before keys were folded

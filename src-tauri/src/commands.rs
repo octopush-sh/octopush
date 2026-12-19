@@ -7154,8 +7154,9 @@ pub async fn set_project_epiku_handoffs(
 }
 
 /// The quiet status line of a project's hand-offs from Epiku (#1698): when
-/// they were last read, why a read failed and when it is tried again, and
-/// how many were kept out and why.
+/// they were last read, why a read failed and when it is tried again, how
+/// many were kept out and why, and whether Epiku refused a pick-up because
+/// the token can only read (#1784).
 #[tauri::command]
 pub async fn get_epiku_handoff_status(
     state: State<'_, AppState>,

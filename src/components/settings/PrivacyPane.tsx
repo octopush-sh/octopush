@@ -24,11 +24,12 @@ export const OUTBOUND: readonly string[] = [
 ];
 
 /** Hand-offs through Epiku (#1698): what is asked, what is sent, what is
- *  kept. Epiku is already in `OUTBOUND` (an integration you connect): no new
- *  destination. Rendered after its lead-in. */
+ *  kept, and the one thing told back, the pick-up (#1784, the owner's
+ *  decision of 2026-12-19). Epiku is already in `OUTBOUND` (an integration
+ *  you connect): no new destination. Rendered after its lead-in. */
 export const EPIKU_HANDOFFS_LEAD_IN = "Hand-offs from Epiku:";
 export const EPIKU_HANDOFFS_LINE =
-  "only for a project where you turn on Receive hand-offs from Epiku. Octopush asks your Epiku for the hand-offs addressed to you every minute while it is open (less often after a failed read, and at once when its window gets focus), sending only your token and the project id. Each is kept in octopush.db; dismissing one removes its text and keeps its id, so it never arrives twice. Nothing is written to Epiku.";
+  "only for a project where you turn on Receive hand-offs from Epiku. Octopush asks your Epiku for the hand-offs addressed to you every minute while it is open (less often after a failed read, and at once when its window gets focus), sending only your token and the project id. Each is kept in octopush.db; dismissing one removes its text and keeps its id, so it never arrives twice. When one arrives to wait in Mission Control, Octopush tells your Epiku it picked it up, sending only your token, the project id, the hand-off's id and the name Octopush. Nothing else is written to Epiku.";
 
 /** Third-party tools Octopush launches but doesn't control. */
 export const AGENT_CLI_NOTE =
