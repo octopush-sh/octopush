@@ -34,14 +34,18 @@ interface Props {
 }
 
 /** The switch's label and the sentence under it (#1698), as the issue
- *  words them: what is asked, what is sent, and that nothing starts. */
+ *  words them: what is asked, what is sent (the pick-up too, #1784), and
+ *  that nothing starts. Privacy copy: it must stay exactly true. */
 export const RECEIVE_HANDOFFS_LABEL = "Receive hand-offs from Epiku";
 export const RECEIVE_HANDOFFS_HELP =
-  "Octopush asks Epiku for hand-offs addressed to you, sending only your token and the project id, and nothing is started for you.";
-/** The limits that follow from reading only (#1710): Epiku never hears a
- *  hand-off arrived, and each Mac with the token reads it. */
+  "Octopush asks Epiku for hand-offs addressed to you and tells Epiku when it has picked one up, sending only your token, the project id and, for a pick-up, the hand-off's id and the name Octopush. Nothing is started for you.";
+/** What follows from telling Epiku (#1784; the limits of #1710): a
+ *  hand-off picked up leaves Epiku's queue, unless the token can only read. */
 export const RECEIVE_HANDOFFS_LIMITS =
-  "Octopush never tells Epiku it received one, so a hand-off stays queued there until it expires and counts toward your limit in Epiku; if that fills, withdraw one from the assistant. Two Macs with the same token both receive it.";
+  "Once Octopush has told Epiku it picked a hand-off up, Epiku stops listing it as queued: it no longer counts toward your limit there, and another Mac with your token gets it only if it read it before then. With a token that can only read, Epiku isn't told, so a hand-off stays queued until it expires and every Mac with that token receives it.";
+/** The one line said when Epiku refused a pick-up because the token can
+ *  only read (#1784): not an error, hand-offs keep arriving. */
+export const ACK_READ_ONLY_LINE = "Epiku isn't told when you pick a hand-off up, because this token can only read.";
 
 function clock(iso: string): string {
   const d = new Date(iso);
@@ -49,8 +53,9 @@ function clock(iso: string): string {
 }
 
 /** The quiet status line under the switch: when hand-offs were last read,
- *  or why the last read failed and when it is tried again; and how many
- *  were kept out, and why. Empty while nothing is known. */
+ *  or why the last read failed and when it is tried again; how many were
+ *  kept out, and why; and, with a token that can only read, that Epiku
+ *  isn't told of a pick-up. Empty while nothing is known. */
 export function handoffStatusLine(status: EpikuHandoffStatus | null): { text: string; failed: boolean } | null {
   if (!status?.receiving) return null;
   const parts: string[] = [];
@@ -68,6 +73,7 @@ export function handoffStatusLine(status: EpikuHandoffStatus | null): { text: st
     const n = status.refused;
     parts.push(`${n} hand-off${n === 1 ? "" : "s"} kept out${status.refusedWhy ? `: the latest because ${status.refusedWhy}` : ""}.`);
   }
+  if (status.ackReadOnly) parts.push(ACK_READ_ONLY_LINE);
   return { text: parts.join(" "), failed };
 }
 

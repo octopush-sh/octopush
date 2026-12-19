@@ -7,7 +7,9 @@ vi.mock("../lib/ipc", () => ({
   ipc: ipcMock,
 }));
 
-const { JiraProjectKeyModal, RECEIVE_HANDOFFS_HELP, RECEIVE_HANDOFFS_LIMITS, handoffStatusLine } = await import("./JiraProjectKeyModal");
+const { ACK_READ_ONLY_LINE, JiraProjectKeyModal, RECEIVE_HANDOFFS_HELP, RECEIVE_HANDOFFS_LIMITS, handoffStatusLine } = await import(
+  "./JiraProjectKeyModal"
+);
 
 describe("JiraProjectKeyModal", () => {
   it("renders with initial value pre-filled in the input", () => {
@@ -90,13 +92,16 @@ describe("JiraProjectKeyModal", () => {
     const toggle = screen.getByRole("switch", { name: "Receive hand-offs from Epiku" });
     expect(toggle).toHaveAttribute("aria-checked", "false");
     expect(screen.getByText(RECEIVE_HANDOFFS_HELP)).toBeInTheDocument();
+    // Privacy copy, word for word: what is asked and what is told (#1784).
     expect(RECEIVE_HANDOFFS_HELP).toBe(
-      "Octopush asks Epiku for hand-offs addressed to you, sending only your token and the project id, and nothing is started for you.",
+      "Octopush asks Epiku for hand-offs addressed to you and tells Epiku when it has picked one up, sending only your token, the project id and, for a pick-up, the hand-off's id and the name Octopush. Nothing is started for you.",
     );
-    // Its limits: Epiku never hears it arrived, and every Mac with the token reads it.
+    // Its limits: a pick-up leaves Epiku's queue, unless the token can only read.
     expect(screen.getByText(RECEIVE_HANDOFFS_LIMITS)).toHaveAttribute("data-tour", "project-epiku-handoffs-limits");
-    expect(RECEIVE_HANDOFFS_LIMITS).toMatch(/never tells Epiku it received one/);
-    expect(RECEIVE_HANDOFFS_LIMITS).toMatch(/Two Macs with the same token both receive it\.$/);
+    expect(RECEIVE_HANDOFFS_LIMITS).toBe(
+      "Once Octopush has told Epiku it picked a hand-off up, Epiku stops listing it as queued: it no longer counts toward your limit there, and another Mac with your token gets it only if it read it before then. With a token that can only read, Epiku isn't told, so a hand-off stays queued until it expires and every Mac with that token receives it.",
+    );
+    expect(RECEIVE_HANDOFFS_LIMITS).not.toMatch(/never tells Epiku/);
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute("aria-checked", "true");
     // The quiet line: a failed read and a refusal, no modal.
@@ -140,5 +145,33 @@ describe("JiraProjectKeyModal", () => {
     const failed = handoffStatusLine({ receiving: true, readAt: null, error: "Couldn't reach Epiku: timed out", retryAt: "2026-12-15T10:05:00Z", refused: 0, refusedWhy: null });
     expect(failed?.failed).toBe(true);
     expect(failed?.text).toMatch(/^Couldn't read hand-offs: Couldn't reach Epiku: timed out\. Trying again at .+\.$/);
+  });
+
+  // #1784: a token that can only read is said once, in the quiet line, never as a failure.
+  it("says once that Epiku isn't told of a pick-up when the token can only read", () => {
+    const base = { receiving: true, readAt: "2026-12-15T10:00:00Z", error: null, retryAt: null, refused: 0, refusedWhy: null };
+    expect(ACK_READ_ONLY_LINE).toBe("Epiku isn't told when you pick a hand-off up, because this token can only read.");
+    const readOnly = handoffStatusLine({ ...base, ackReadOnly: true });
+    expect(readOnly?.failed).toBe(false);
+    expect(readOnly?.text).toMatch(/^Hand-offs read at .+\. Epiku isn't told when you pick a hand-off up, because this token can only read\.$/);
+    expect(readOnly?.text.split(ACK_READ_ONLY_LINE)).toHaveLength(2);
+    expect(handoffStatusLine({ ...base, ackReadOnly: false })?.text).not.toContain(ACK_READ_ONLY_LINE);
+    // An older core sends no field: nothing is said.
+    expect(handoffStatusLine(base)?.text).not.toContain(ACK_READ_ONLY_LINE);
+    // Not while the switch is off.
+    expect(handoffStatusLine({ ...base, receiving: false, ackReadOnly: true })).toBeNull();
+  });
+
+  it("shows the read-only line in the dialog under the switch, in the quiet voice", async () => {
+    ipcMock.getEpikuHandoffStatus.mockResolvedValue({
+      receiving: true, readAt: "2026-12-15T10:00:00Z", error: null, retryAt: null, refused: 0, refusedWhy: null, ackReadOnly: true,
+    } satisfies EpikuHandoffStatus);
+    const tracker = { choice: "epiku" as const, epikuProject: null, receiveHandoffs: true, epikuDefault: "sample-project", epikuConnected: true };
+    render(<JiraProjectKeyModal initialValue="" projectName="P" projectId="p1" tracker={tracker} onSave={vi.fn()} onClose={vi.fn()} />);
+    const line = await screen.findByText(/Epiku isn't told when you pick a hand-off up, because this token can only read\./);
+    expect(line).toHaveAttribute("role", "status");
+    expect(line).toHaveAttribute("data-tour", "project-epiku-handoffs-status");
+    expect(line.className).toContain("text-octo-mute");
+    expect(line.className).not.toContain("text-octo-rouge");
   });
 });

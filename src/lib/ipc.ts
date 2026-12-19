@@ -739,6 +739,9 @@ export interface EpikuHandoffStatus {
   retryAt: string | null;
   refused: number;
   refusedWhy: string | null;
+  /** The latest pick-up told to Epiku was refused because the token can
+   *  only read (#1784); absent from an older core. */
+  ackReadOnly?: boolean;
 }
 
 /** A draft an outside agent staged with `create_run`, never started (#1686). */

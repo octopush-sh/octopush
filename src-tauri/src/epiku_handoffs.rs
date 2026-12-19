@@ -10,7 +10,20 @@
 //! ([`delay_after`], up to [`BACKOFF_MAX`]) and at once when the window gets
 //! focus ([`poke`]). The request carries the token and the project id,
 //! nothing else, to the saved base URL only (`EpikuClient::list_handoffs`).
-//! Octopush still writes nothing to Epiku.
+//!
+//! Once a hand-off is kept to wait, Octopush tells Epiku it was picked up
+//! (#1784, [`tell_epiku`]): one `POST /api/handoffs/{id}/received` with the
+//! same token and project id and `{"client":"Octopush"}` as its whole body
+//! (`EpikuClient::mark_handoff_received`), to the same base URL, behind the
+//! same switch. It is owed from the moment the hand-off is stored
+//! (`epiku_handoffs.ack = 'due'`) and sent once: an unreachable Epiku, a
+//! 5xx or a 429 is tried again with the reader's backoff ([`delay_after`]);
+//! any other answer settles it. A token that can only read (403) is not
+//! the user's problem: hand-offs keep arriving, that token isn't used for
+//! a pick-up again in this launch (`READ_ONLY`), and the project's Issue
+//! tracking says so in one line ([`ReadStatus::ack_read_only`]). A hand-off
+//! kept out, and every one kept before #1784, owes nothing. Nothing else is
+//! ever written to Epiku: not that a hand-off was opened or dismissed.
 //!
 //! Each hand-off is checked and kept once ([`ingest`]): keyed by the base
 //! URL, the Epiku project and its id, so the same one never lands twice,
@@ -40,7 +53,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
-use crate::issue_tracker::epiku::{self, EpikuClient, EpikuConfig, RemoteHandoff};
+use crate::issue_tracker::epiku::{self, EpikuClient, EpikuConfig, Received, RemoteHandoff};
 use crate::mcp::secrets::SecretStore;
 
 /// How often the reader asks each Epiku project while the app runs.
@@ -381,7 +394,9 @@ pub struct Ingested {
 /// with its key only. At most [`MAX_PER_READ`] are looked at, and no more
 /// than [`MAX_WAITING`] wait at once. Anything the store already holds,
 /// in any state (waiting, opened, dismissed, refused), is left as it is:
-/// the store keeps each key once (`Db::insert_epiku_handoff`).
+/// the store keeps each key once (`Db::insert_epiku_handoff`). Each one
+/// kept to wait owes Epiku its pick-up ([`ACK_DUE`], sent by
+/// [`tell_epiku`]); one kept out owes nothing.
 pub fn ingest(db: &Db, source: &Source, items: &[RemoteHandoff], received_at: &str) -> AppResult<Ingested> {
     let mut out = Ingested::default();
     let keyed = source.keyed();
@@ -516,6 +531,11 @@ impl Schedule {
         slot.next = now + delay_after(slot.errors);
     }
 
+    /// Forget `source`: it is due at once the next time it is listed.
+    pub fn forget(&mut self, source: &Source) {
+        self.slots.remove(source);
+    }
+
     /// How long until `source` is read again, after a failed read; `None`
     /// while its reads succeed.
     pub fn retry_in(&self, source: &Source, now: Instant) -> Option<Duration> {
@@ -590,6 +610,9 @@ pub struct ReadStatus {
     pub refused: usize,
     /// Why the latest one was ([`Refusal::sentence`]).
     pub refused_why: Option<String>,
+    /// The latest pick-up told to Epiku was refused because the token can
+    /// only read (#1784): Epiku isn't told when one is picked up.
+    pub ack_read_only: bool,
 }
 
 /// The status line of `project_id`'s hand-offs.
@@ -601,6 +624,7 @@ pub fn status_for(db: &Db, settings: &ReaderSettings, project_id: &str) -> AppRe
     let keyed = source.keyed();
     let (refused, last) = db.epiku_refusals(&keyed.base_url, &keyed.project)?;
     let read = STATUS.lock().get(&source).cloned().unwrap_or_default();
+    let ack_read_only = db.last_epiku_ack(&keyed.base_url, &keyed.project)?.as_deref() == Some(ACK_READ_ONLY);
     Ok(ReadStatus {
         receiving: true,
         read_at: read.read_at,
@@ -608,6 +632,7 @@ pub fn status_for(db: &Db, settings: &ReaderSettings, project_id: &str) -> AppRe
         retry_at: read.retry_at,
         refused,
         refused_why: last.as_deref().and_then(Refusal::from_code).map(|r| r.sentence().to_string()),
+        ack_read_only,
     })
 }
 
@@ -627,6 +652,143 @@ pub async fn read_into(
     tokio::task::spawn_blocking(move || ingest(&db.lock(), &source, &items, &received_at))
         .await
         .map_err(|e| AppError::Other(format!("hand-off read stopped: {e}")))?
+}
+
+/// A pick-up owed to Epiku (`epiku_handoffs.ack`, #1784).
+pub const ACK_DUE: &str = "due";
+/// Epiku marked it received.
+pub const ACK_SENT: &str = "sent";
+/// Not sent, or refused, because the token can only read.
+pub const ACK_READ_ONLY: &str = "read_only";
+
+/// What `epiku_handoffs.ack` keeps for an answer: [`ACK_SENT`],
+/// [`ACK_READ_ONLY`] or `http_<status>` for another final answer; `None`
+/// for one to try again (the pick-up stays [`ACK_DUE`]).
+pub fn ack_code(answer: &Received) -> Option<String> {
+    match answer {
+        Received::Marked => Some(ACK_SENT.into()),
+        Received::ReadOnly => Some(ACK_READ_ONLY.into()),
+        Received::Final(status) => Some(format!("http_{status}")),
+        Received::Retry(_) => None,
+    }
+}
+
+/// The Epiku projects (key form) whose token was found to only read in this
+/// launch, with that token's fingerprint (`EpikuClient::token_fingerprint`):
+/// their pick-ups are settled as [`ACK_READ_ONLY`] without a request while
+/// the same token is kept. Another token, or the next launch, asks again
+/// (Epiku may have given the person write access since).
+static READ_ONLY: LazyLock<Mutex<HashMap<Source, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// What one round of pick-ups did ([`acknowledge`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Acked {
+    /// How many Epiku marked received.
+    pub sent: usize,
+    /// How many were settled, `sent` included.
+    pub settled: usize,
+    /// Why the round stopped, to try again later (the rest stay owed).
+    pub retry: Option<String>,
+}
+
+/// Run `f` on the store off the async runtime.
+async fn on_db<T: Send + 'static>(db: &Arc<Mutex<Db>>, f: impl FnOnce(&Db) -> AppResult<T> + Send + 'static) -> AppResult<T> {
+    let db = Arc::clone(db);
+    tokio::task::spawn_blocking(move || f(&db.lock()))
+        .await
+        .map_err(|e| AppError::Other(format!("hand-off store stopped: {e}")))?
+}
+
+/// Tell Epiku about each pick-up `source` is owed, oldest first, with the
+/// token kept for its base URL in `store`: one request per hand-off
+/// (`EpikuClient::mark_handoff_received`), its answer settled on the row so
+/// it is never sent again. The round stops at the first answer worth
+/// another try (the rest stay owed), and at a 403, which settles every
+/// owed one as [`ACK_READ_ONLY`] and keeps that token from asking again in
+/// this launch.
+pub async fn acknowledge(db: &Arc<Mutex<Db>>, store: &dyn SecretStore, source: &Source) -> AppResult<Acked> {
+    let keyed = source.keyed();
+    let k = keyed.clone();
+    let due = on_db(db, move |d| d.due_epiku_acks(&k.base_url, &k.project)).await?;
+    let mut out = Acked::default();
+    if due.is_empty() {
+        return Ok(out);
+    }
+    let cfg = EpikuConfig { base_url: source.base_url.clone(), project: source.project.clone() };
+    let client = epiku::client_from(&cfg, store)?;
+    let token = client.token_fingerprint();
+    let settle_all = |keyed: Source| {
+        let at = Utc::now().to_rfc3339();
+        on_db(db, move |d| d.settle_due_epiku_acks(&keyed.base_url, &keyed.project, ACK_READ_ONLY, &at))
+    };
+    if READ_ONLY.lock().get(&keyed) == Some(&token) {
+        out.settled = settle_all(keyed).await?;
+        return Ok(out);
+    }
+    for id in due {
+        let answer = client.mark_handoff_received(&id).await;
+        match answer {
+            Received::Retry(why) => {
+                out.retry = Some(why);
+                break;
+            }
+            Received::ReadOnly => {
+                READ_ONLY.lock().insert(keyed.clone(), token);
+                out.settled += settle_all(keyed.clone()).await?;
+                break;
+            }
+            answer => {
+                if answer == Received::Marked {
+                    READ_ONLY.lock().remove(&keyed);
+                    out.sent += 1;
+                }
+                let code = ack_code(&answer).unwrap_or_default();
+                let key = HandoffKey { base_url: keyed.base_url.clone(), epiku_project: keyed.project.clone(), handoff_id: id };
+                let at = Utc::now().to_rfc3339();
+                if on_db(db, move |d| d.settle_epiku_ack(&key, &code, &at)).await? {
+                    out.settled += 1;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// One round of telling Epiku what was picked up, for the routed `sources`
+/// (each project whose switch is on: nothing is sent for any other) that
+/// are owed a pick-up, each when its own backoff allows (`acks`, the
+/// reader's [`Schedule`] and [`delay_after`]): an owed source is tried at
+/// once; a round that has to try again waits twice as long each time, up
+/// to [`BACKOFF_MAX`]; a round that settled everything is forgotten, so the
+/// next hand-off is told at once. Returns the sources tried.
+pub async fn tell_epiku(
+    db: &Arc<Mutex<Db>>,
+    store: &dyn SecretStore,
+    acks: &mut Schedule,
+    sources: &[Source],
+    now: Instant,
+) -> AppResult<Vec<Source>> {
+    let owed: HashSet<Source> = on_db(db, |d| d.epiku_sources_owed_acks())
+        .await?
+        .into_iter()
+        .map(|(base_url, project)| Source { base_url, project })
+        .collect();
+    let owed: Vec<Source> = sources.iter().filter(|s| owed.contains(&s.keyed())).cloned().collect();
+    let tried = acks.due(&owed, now, false);
+    for source in &tried {
+        match acknowledge(db, store, source).await {
+            Ok(Acked { retry: None, .. }) => acks.forget(source),
+            Ok(Acked { retry: Some(why), .. }) => {
+                tracing::debug!(error = %why, "epiku hand-offs: pick-up not told yet");
+                acks.record(source, false, now);
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "epiku hand-offs: pick-up not told");
+                acks.record(source, false, now);
+            }
+        }
+    }
+    Ok(tried)
 }
 
 /// What Open made: the workspace whose Talk holds the brief, unsent.
@@ -721,10 +883,12 @@ pub fn poke(focus: bool) {
 }
 
 /// Read hand-offs from Epiku while the app runs (see the module docs). A
-/// hand-off kept nudges the watcher, which lists and announces it.
+/// hand-off kept nudges the watcher, which lists and announces it; then
+/// Epiku is told what was picked up ([`tell_epiku`]).
 pub fn spawn_reader(db: Arc<Mutex<Db>>, nudge: crate::handoff::Nudge) {
     tauri::async_runtime::spawn(async move {
         let mut schedule = Schedule::default();
+        let mut acks = Schedule::default();
         loop {
             let focus = FOCUSED.swap(false, Ordering::SeqCst);
             let d = Arc::clone(&db);
@@ -757,7 +921,13 @@ pub fn spawn_reader(db: Arc<Mutex<Db>>, nudge: crate::handoff::Nudge) {
                     }
                 }
             }
-            let wait = schedule.wait(Instant::now());
+            // Right after storing: tell Epiku what was picked up (#1784).
+            let store = epiku::token_store();
+            if let Err(e) = tell_epiku(&db, &*store, &mut acks, &sources, Instant::now()).await {
+                tracing::debug!(error = %e, "epiku hand-offs: pick-ups not read");
+            }
+            let now = Instant::now();
+            let wait = schedule.wait(now).min(acks.wait(now));
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
                 _ = WAKE.notified() => {}
@@ -769,7 +939,10 @@ pub fn spawn_reader(db: Arc<Mutex<Db>>, nudge: crate::handoff::Nudge) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::issue_tracker::epiku::tests::serve;
+    use crate::issue_tracker::epiku::tests::{
+        serve, serve_with_bodies, HANDOFF_NOT_FOUND, HANDOFF_NOT_QUEUED, RECEIVED, SIN_PERMISO_ESCRITURA,
+    };
+    use crate::mcp::secrets::MemoryStore;
 
     const HANDOFFS: &str = include_str!("../tests/fixtures/epiku/handoffs.json");
     const BASE: &str = "https://epiku.example.com";
@@ -1379,5 +1552,323 @@ mod tests {
         assert_eq!(db.lock().get_workspace(&second.workspace_id).unwrap().unwrap().linked_issue_key, None);
         // The provenance of a brief that didn't come through Epiku is none.
         assert_eq!(db.lock().workspace_handoff_via(&second.workspace_id, "another-stamp").unwrap(), None);
+    }
+
+    // ── Telling Epiku a hand-off was picked up (#1784) ──────────────────
+
+    const NO_AUTORIZADO: &str = include_str!("../tests/fixtures/epiku/error-no-autorizado.json");
+
+    fn leak(s: String) -> &'static str {
+        Box::leak(s.into_boxed_str())
+    }
+
+    /// The pick-up target of `id` on the recorded Epiku.
+    fn pick_up(id: &str) -> &'static str {
+        leak(format!("/api/handoffs/{id}/received?proyecto=sample-project"))
+    }
+
+    /// A shared store whose project `p1` reads the Epiku at `base` with
+    /// hand-offs on; its settings, and the sources the reader asks.
+    fn shared_receiving(base: &str) -> (tempfile::NamedTempFile, Arc<Mutex<Db>>, ReaderSettings) {
+        let (tmp, db) = db_receiving();
+        let settings = ReaderSettings {
+            epiku: Some(EpikuConfig { base_url: base.to_string(), project: "sample-project".into() }),
+            jira_configured: false,
+        };
+        (tmp, Arc::new(Mutex::new(db)), settings)
+    }
+
+    fn sources_of(db: &Arc<Mutex<Db>>, settings: &ReaderSettings) -> Vec<Source> {
+        routes(&db.lock().list_project_trackers().unwrap(), settings).into_keys().collect()
+    }
+
+    fn keyed(base: &str, id: &str) -> HandoffKey {
+        HandoffKey { base_url: base.into(), epiku_project: "sample-project".into(), handoff_id: id.into() }
+    }
+
+    fn ack_of(db: &Arc<Mutex<Db>>, base: &str, id: &str) -> Option<String> {
+        db.lock().epiku_ack(&keyed(base, id)).unwrap().unwrap().0
+    }
+
+    /// The requests the recorded Epiku saw, as `METHOD target` lines.
+    fn requests(seen: &crate::issue_tracker::epiku::tests::Seen) -> Vec<String> {
+        seen.lock().iter().map(|h| h.lines().next().unwrap().trim_end_matches(" HTTP/1.1").to_string()).collect()
+    }
+
+    fn post(id: &str) -> String {
+        format!("POST {}", pick_up(id))
+    }
+
+    /// Right after a read stores a hand-off, Epiku is told it was picked up:
+    /// one `POST` per hand-off, oldest first, with the token and exactly
+    /// `{"client":"Octopush"}`, and never again. One kept out is not told.
+    #[tokio::test]
+    async fn a_pick_up_is_told_once_right_after_storing() {
+        let list = "/api/handoffs?proyecto=sample-project";
+        let (base, seen, bodies) =
+            serve_with_bodies(vec![(list, 200, HANDOFFS), (pick_up(FIRST), 200, RECEIVED), (pick_up(SECOND), 200, RECEIVED)])
+                .await;
+        let (_tmp, db, settings) = shared_receiving(&base);
+        let store = MemoryStore::with(&[(base.as_str(), "epk_sample")]);
+        let sources = sources_of(&db, &settings);
+        let src = sources[0].clone();
+        let mut acks = Schedule::default();
+        let t0 = Instant::now();
+
+        assert_eq!(read_into(&db, &store, &src).await.unwrap().added.len(), 2);
+        assert_eq!(ack_of(&db, &base, FIRST).as_deref(), Some(ACK_DUE), "owed from the moment it is stored");
+        assert_eq!(tell_epiku(&db, &store, &mut acks, &sources, t0).await.unwrap(), vec![src.clone()]);
+        assert_eq!(requests(&seen), [format!("GET {list}"), post(FIRST), post(SECOND)]);
+        for head in &seen.lock()[1..] {
+            assert!(head.to_ascii_lowercase().contains("authorization: bearer epk_sample"), "{head}");
+        }
+        assert_eq!(bodies.lock()[1..], [r#"{"client":"Octopush"}"#.to_string(), r#"{"client":"Octopush"}"#.to_string()]);
+        for id in [FIRST, SECOND] {
+            let (ack, at) = db.lock().epiku_ack(&keyed(&base, id)).unwrap().unwrap();
+            assert_eq!(ack.as_deref(), Some(ACK_SENT), "{id}");
+            assert!(at.is_some(), "{id}: when it settled");
+        }
+        assert_eq!(acks.retry_in(&src, t0), None);
+
+        // Read again, told again: nothing more goes out.
+        assert_eq!(read_into(&db, &store, &src).await.unwrap(), Ingested::default());
+        assert!(tell_epiku(&db, &store, &mut acks, &sources, t0 + READ_EVERY).await.unwrap().is_empty());
+        assert_eq!(requests(&seen).iter().filter(|r| r.starts_with("POST")).count(), 2, "each told once");
+
+        // Kept out: nothing is owed, nothing is sent; the hand-offs still wait.
+        let shell = remote("ho-shell", "Clean the build", "$ rm -rf build");
+        assert_eq!(ingest(&db.lock(), &src, &[shell], "2026-12-15T10:05:00Z").unwrap().refused, 1);
+        assert_eq!(ack_of(&db, &base, "ho-shell"), None);
+        assert!(tell_epiku(&db, &store, &mut acks, &sources, t0 + READ_EVERY).await.unwrap().is_empty());
+        assert_eq!(seen.lock().len(), 4);
+        assert_eq!(db.lock().list_waiting_epiku_handoffs().unwrap().len(), 2, "telling Epiku changes nothing here");
+    }
+
+    /// An Epiku that answers 5xx is told again later, with the reader's
+    /// backoff; the rest of the round waits with it.
+    #[tokio::test]
+    async fn a_failed_pick_up_is_tried_again_with_the_readers_backoff() {
+        let (base, seen) = serve(vec![
+            (pick_up(FIRST), 503, ""),
+            (pick_up(FIRST), 200, RECEIVED),
+            (pick_up(SECOND), 200, RECEIVED),
+        ])
+        .await;
+        let (_tmp, db, settings) = shared_receiving(&base);
+        let store = MemoryStore::with(&[(base.as_str(), "epk_sample")]);
+        let sources = sources_of(&db, &settings);
+        let src = sources[0].clone();
+        ingest(&db.lock(), &src, &recorded(), "2026-12-15T10:00:00Z").unwrap();
+        let mut acks = Schedule::default();
+        let t0 = Instant::now();
+
+        assert_eq!(tell_epiku(&db, &store, &mut acks, &sources, t0).await.unwrap(), vec![src.clone()]);
+        assert_eq!(requests(&seen), [post(FIRST)], "the round stops at the 503");
+        assert_eq!(ack_of(&db, &base, FIRST).as_deref(), Some(ACK_DUE));
+        assert_eq!(ack_of(&db, &base, SECOND).as_deref(), Some(ACK_DUE));
+        assert_eq!(acks.retry_in(&src, t0), Some(delay_after(1)));
+
+        // Not before the backoff, even if the loop wakes.
+        assert!(tell_epiku(&db, &store, &mut acks, &sources, t0 + READ_EVERY).await.unwrap().is_empty());
+        assert_eq!(seen.lock().len(), 1);
+
+        let t1 = t0 + delay_after(1);
+        assert_eq!(tell_epiku(&db, &store, &mut acks, &sources, t1).await.unwrap(), vec![src.clone()]);
+        assert_eq!(requests(&seen), [post(FIRST), post(FIRST), post(SECOND)]);
+        assert_eq!(ack_of(&db, &base, FIRST).as_deref(), Some(ACK_SENT));
+        assert_eq!(ack_of(&db, &base, SECOND).as_deref(), Some(ACK_SENT));
+        assert_eq!(acks.retry_in(&src, t1), None, "a settled round is forgotten");
+        assert!(tell_epiku(&db, &store, &mut acks, &sources, t1 + BACKOFF_MAX).await.unwrap().is_empty());
+        assert_eq!(seen.lock().len(), 3);
+
+        // No token kept for the URL: nothing is sent, and it backs off.
+        ingest(&db.lock(), &src, &[remote("ho-later", "Sample", "Brief")], "2026-12-15T10:10:00Z").unwrap();
+        let t2 = t1 + BACKOFF_MAX;
+        assert_eq!(tell_epiku(&db, &MemoryStore::default(), &mut acks, &sources, t2).await.unwrap(), vec![src.clone()]);
+        assert_eq!(seen.lock().len(), 3);
+        assert_eq!(ack_of(&db, &base, "ho-later").as_deref(), Some(ACK_DUE));
+        assert_eq!(acks.retry_in(&src, t2), Some(delay_after(1)));
+    }
+
+    /// 401, 404 and 409 are final: settled with their status and never
+    /// sent again; nothing is held back for them.
+    #[tokio::test]
+    async fn a_final_answer_is_never_sent_again() {
+        let ids = ["ho-a", "ho-b", "ho-c"].map(|p| format!("{p}{}", "0".repeat(32)));
+        let (base, seen) = serve(vec![
+            (pick_up(&ids[0]), 404, HANDOFF_NOT_FOUND),
+            (pick_up(&ids[1]), 409, HANDOFF_NOT_QUEUED),
+            (pick_up(&ids[2]), 401, NO_AUTORIZADO),
+        ])
+        .await;
+        let (_tmp, db, settings) = shared_receiving(&base);
+        let store = MemoryStore::with(&[(base.as_str(), "epk_sample")]);
+        let sources = sources_of(&db, &settings);
+        let src = sources[0].clone();
+        let items: Vec<RemoteHandoff> = ids.iter().map(|id| remote(id, "Sample", "Brief")).collect();
+        ingest(&db.lock(), &src, &items, "2026-12-15T10:00:00Z").unwrap();
+        let mut acks = Schedule::default();
+        let t0 = Instant::now();
+
+        tell_epiku(&db, &store, &mut acks, &sources, t0).await.unwrap();
+        assert_eq!(requests(&seen), ids.iter().map(|id| post(id)).collect::<Vec<_>>());
+        assert_eq!(ack_of(&db, &base, &ids[0]).as_deref(), Some("http_404"));
+        assert_eq!(ack_of(&db, &base, &ids[1]).as_deref(), Some("http_409"));
+        assert_eq!(ack_of(&db, &base, &ids[2]).as_deref(), Some("http_401"));
+        assert_eq!(acks.retry_in(&src, t0), None, "a final answer is no failure to back off from");
+        for later in [READ_EVERY, BACKOFF_MAX, BACKOFF_MAX * 10] {
+            assert!(tell_epiku(&db, &store, &mut acks, &sources, t0 + later).await.unwrap().is_empty());
+        }
+        assert_eq!(seen.lock().len(), 3, "never sent again");
+        assert_eq!(waiting_ids_of(&db), ids, "they still wait here");
+        assert!(!status_for(&db.lock(), &settings, "p1").unwrap().ack_read_only);
+    }
+
+    fn waiting_ids_of(db: &Arc<Mutex<Db>>) -> Vec<String> {
+        db.lock().list_waiting_epiku_handoffs().unwrap().into_iter().map(|h| h.key.handoff_id).collect()
+    }
+
+    /// A token that can only read: hand-offs keep arriving, the first 403
+    /// settles every owed pick-up, that token asks no more, and the
+    /// project's Issue tracking says so. Another token asks again.
+    #[tokio::test]
+    async fn a_read_only_token_is_asked_once_and_hand_offs_keep_arriving() {
+        let ids = ["ho-a", "ho-b", "ho-c", "ho-d"].map(|p| format!("{p}{}", "0".repeat(32)));
+        let (base, seen) = serve(vec![
+            (pick_up(&ids[0]), 403, SIN_PERMISO_ESCRITURA),
+            (pick_up(&ids[1]), 200, RECEIVED),
+            (pick_up(&ids[2]), 200, RECEIVED),
+            (pick_up(&ids[3]), 200, RECEIVED),
+        ])
+        .await;
+        let (_tmp, db, settings) = shared_receiving(&base);
+        let reader = MemoryStore::with(&[(base.as_str(), "epk_reader")]);
+        let sources = sources_of(&db, &settings);
+        let src = sources[0].clone();
+        let items: Vec<RemoteHandoff> = ids[..2].iter().map(|id| remote(id, "Sample", "Brief")).collect();
+        ingest(&db.lock(), &src, &items, "2026-12-15T10:00:00Z").unwrap();
+        let mut acks = Schedule::default();
+        let t0 = Instant::now();
+        assert!(!status_for(&db.lock(), &settings, "p1").unwrap().ack_read_only, "nothing said before any answer");
+
+        assert_eq!(tell_epiku(&db, &reader, &mut acks, &sources, t0).await.unwrap(), vec![src.clone()]);
+        assert_eq!(requests(&seen), [post(&ids[0])], "one request: the 403 settles the rest");
+        assert_eq!(ack_of(&db, &base, &ids[0]).as_deref(), Some(ACK_READ_ONLY));
+        assert_eq!(ack_of(&db, &base, &ids[1]).as_deref(), Some(ACK_READ_ONLY));
+        assert_eq!(acks.retry_in(&src, t0), None, "not an error the user must fix");
+        let status = status_for(&db.lock(), &settings, "p1").unwrap();
+        assert!(status.ack_read_only);
+        assert_eq!(status.error, None);
+        assert_eq!(serde_json::to_value(&status).unwrap()["ackReadOnly"], true);
+
+        // A new hand-off arrives and waits; with the same token, Epiku isn't asked.
+        ingest(&db.lock(), &src, &[remote(&ids[2], "Sample", "Brief")], "2026-12-15T10:01:00Z").unwrap();
+        assert_eq!(tell_epiku(&db, &reader, &mut acks, &sources, t0 + READ_EVERY).await.unwrap(), vec![src.clone()]);
+        assert_eq!(seen.lock().len(), 1);
+        assert_eq!(ack_of(&db, &base, &ids[2]).as_deref(), Some(ACK_READ_ONLY));
+        assert_eq!(waiting_ids_of(&db), ids[..3], "hand-offs keep working");
+
+        // Another token (one that may write): the next pick-up is told, and the line goes.
+        let writer = MemoryStore::with(&[(base.as_str(), "epk_writer")]);
+        ingest(&db.lock(), &src, &[remote(&ids[3], "Sample", "Brief")], "2026-12-15T10:02:00Z").unwrap();
+        tell_epiku(&db, &writer, &mut acks, &sources, t0 + READ_EVERY * 2).await.unwrap();
+        assert_eq!(requests(&seen), [post(&ids[0]), post(&ids[3])]);
+        assert!(seen.lock()[1].to_ascii_lowercase().contains("authorization: bearer epk_writer"));
+        assert_eq!(ack_of(&db, &base, &ids[3]).as_deref(), Some(ACK_SENT));
+        assert!(!status_for(&db.lock(), &settings, "p1").unwrap().ack_read_only);
+    }
+
+    /// Behind the same switch: a project whose switch is off tells Epiku
+    /// nothing, even about a pick-up owed from before it was turned off.
+    #[tokio::test]
+    async fn nothing_is_told_for_a_project_whose_switch_is_off() {
+        let (base, seen) = serve(vec![(pick_up(FIRST), 200, RECEIVED), (pick_up(SECOND), 200, RECEIVED)]).await;
+        let (_tmp, db, settings) = shared_receiving(&base);
+        let store = MemoryStore::with(&[(base.as_str(), "epk_sample")]);
+        let src = sources_of(&db, &settings)[0].clone();
+        ingest(&db.lock(), &src, &recorded(), "2026-12-15T10:00:00Z").unwrap();
+        db.lock().set_project_epiku_handoffs("p1", false).unwrap();
+        let mut acks = Schedule::default();
+        let t0 = Instant::now();
+
+        let off = sources_of(&db, &settings);
+        assert!(off.is_empty());
+        assert!(tell_epiku(&db, &store, &mut acks, &off, t0).await.unwrap().is_empty());
+        assert!(seen.lock().is_empty());
+        assert_eq!(ack_of(&db, &base, FIRST).as_deref(), Some(ACK_DUE), "still owed");
+        // Another tracker with the switch on routes nothing either.
+        db.lock().set_project_epiku_handoffs("p1", true).unwrap();
+        db.lock().update_project_issue_tracker("p1", Some("jira"), None).unwrap();
+        assert!(sources_of(&db, &settings).is_empty());
+        assert!(tell_epiku(&db, &store, &mut acks, &sources_of(&db, &settings), t0).await.unwrap().is_empty());
+        assert!(seen.lock().is_empty());
+
+        // Back on: the pick-up is told then.
+        db.lock().update_project_issue_tracker("p1", Some("epiku"), None).unwrap();
+        tell_epiku(&db, &store, &mut acks, &sources_of(&db, &settings), t0).await.unwrap();
+        assert_eq!(requests(&seen), [post(FIRST), post(SECOND)]);
+    }
+
+    /// Rows kept before #1784 had no pick-up columns: opening the store adds
+    /// them, nullable, and those rows read as not acknowledged and owe
+    /// nothing; reading the same hand-off again lands nothing.
+    #[tokio::test]
+    async fn rows_kept_before_the_pick_up_owe_nothing() {
+        let (base, seen) = serve(vec![(pick_up(FIRST), 200, RECEIVED)]).await;
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        {
+            let db = Db::open(tmp.path()).unwrap();
+            db.insert_project("p1", "sample-app", "/tmp/sample-app").unwrap();
+            db.update_project_issue_tracker("p1", Some("epiku"), None).unwrap();
+            db.set_project_epiku_handoffs("p1", true).unwrap();
+            db.conn_ref()
+                .execute_batch(
+                    "DROP INDEX idx_epiku_handoffs_ack_due;
+                     ALTER TABLE epiku_handoffs DROP COLUMN ack;
+                     ALTER TABLE epiku_handoffs DROP COLUMN ack_at;",
+                )
+                .unwrap();
+            // As the release before kept them.
+            db.conn_ref()
+                .execute(
+                    "INSERT INTO epiku_handoffs (base_url, epiku_project, handoff_id, state, title, brief, received_at)
+                     VALUES (?1, 'sample-project', ?2, 'waiting', 't', 'b', '2026-12-15T10:00:00Z')",
+                    rusqlite::params![base, FIRST],
+                )
+                .unwrap();
+        }
+        let db = Db::open(tmp.path()).unwrap();
+        let (dflt, notnull): (Option<String>, i64) = db
+            .conn_ref()
+            .query_row("SELECT dflt_value, \"notnull\" FROM pragma_table_info('epiku_handoffs') WHERE name = 'ack'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((dflt, notnull), (None, 0), "an old row reads as not acknowledged");
+        assert_eq!(db.epiku_ack(&keyed(&base, FIRST)).unwrap(), Some((None, None)));
+        assert!(db.epiku_sources_owed_acks().unwrap().is_empty());
+        let db = Arc::new(Mutex::new(db));
+        let settings = ReaderSettings {
+            epiku: Some(EpikuConfig { base_url: base.clone(), project: "sample-project".into() }),
+            jira_configured: false,
+        };
+        let store = MemoryStore::with(&[(base.as_str(), "epk_sample")]);
+        let sources = sources_of(&db, &settings);
+        assert_eq!(sources.len(), 1);
+        let mut acks = Schedule::default();
+        assert!(tell_epiku(&db, &store, &mut acks, &sources, Instant::now()).await.unwrap().is_empty());
+        assert_eq!(ingest(&db.lock(), &sources[0], &recorded()[..1], "2026-12-15T10:05:00Z").unwrap(), Ingested::default());
+        assert!(tell_epiku(&db, &store, &mut acks, &sources, Instant::now()).await.unwrap().is_empty());
+        assert!(seen.lock().is_empty(), "nothing is sent for a row kept before");
+        assert!(!status_for(&db.lock(), &settings, "p1").unwrap().ack_read_only);
+        assert_eq!(waiting_ids_of(&db), [FIRST]);
+    }
+
+    #[test]
+    fn each_answer_is_kept_as_its_code() {
+        assert_eq!(ack_code(&Received::Marked).as_deref(), Some("sent"));
+        assert_eq!(ack_code(&Received::ReadOnly).as_deref(), Some("read_only"));
+        assert_eq!(ack_code(&Received::Final(409)).as_deref(), Some("http_409"));
+        assert_eq!(ack_code(&Received::Retry("busy".into())), None);
     }
 }
