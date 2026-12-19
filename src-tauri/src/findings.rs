@@ -214,19 +214,31 @@ pub fn resolve_evidence(ids: &[String], rows: &[String]) -> Result<Vec<Evidence>
 /// again or, when the redactor finds nothing on it, withheld whole. Repeats
 /// until the scanner finds nothing (its report is capped per scan).
 pub fn scrub(texts: &mut [String], known: &[KnownSecret]) {
-    for t in texts.iter_mut() {
-        *t = t.split('\n').map(|l| secret_scan::redact_line(l, known)).collect::<Vec<_>>().join("\n");
-    }
     // Each pass replaces at least one flagged line with a bare marker the
     // scanner can't flag again, so this ends; the bound is a backstop.
     let max_passes = texts.iter().map(|t| t.split('\n').count()).sum::<usize>() + 1;
+    scrub_within(texts, known, max_passes);
+}
+
+fn scan_texts(texts: &[String], known: &[KnownSecret]) -> secret_scan::ScanReport {
+    let blocks = texts
+        .iter()
+        .enumerate()
+        .map(|(i, t)| TextBlock { label: i.to_string(), text: t.clone(), first_line: None, whole_file: false })
+        .collect();
+    secret_scan::scan_collected(&secret_scan::text_files(blocks), known)
+}
+
+/// [`scrub`] with at most `max_passes` passes. It fails closed: if the
+/// scanner still flags a text when the passes run out, that text is withheld
+/// whole, and every text is when a finding can't be placed or the report
+/// was capped.
+fn scrub_within(texts: &mut [String], known: &[KnownSecret], max_passes: usize) {
+    for t in texts.iter_mut() {
+        *t = t.split('\n').map(|l| secret_scan::redact_line(l, known)).collect::<Vec<_>>().join("\n");
+    }
     for _ in 0..max_passes {
-        let blocks = texts
-            .iter()
-            .enumerate()
-            .map(|(i, t)| TextBlock { label: i.to_string(), text: t.clone(), first_line: None, whole_file: false })
-            .collect();
-        let report = secret_scan::scan_collected(&secret_scan::text_files(blocks), known);
+        let report = scan_texts(texts, known);
         if report.findings.is_empty() {
             return;
         }
@@ -242,6 +254,18 @@ pub fn scrub(texts: &mut [String], known: &[KnownSecret]) {
                 *l = if redacted == *l { secret_scan::REDACTED.to_string() } else { redacted };
             }
             *text = lines.join("\n");
+        }
+    }
+    // Out of passes: nothing the scanner still flags reaches the table.
+    let report = scan_texts(texts, known);
+    if report.total > report.findings.len() {
+        texts.iter_mut().for_each(|t| *t = secret_scan::REDACTED.to_string());
+        return;
+    }
+    for f in report.findings {
+        match f.file.parse::<usize>().ok().filter(|i| *i < texts.len()) {
+            Some(i) => texts[i] = secret_scan::REDACTED.to_string(),
+            None => texts.iter_mut().for_each(|t| *t = secret_scan::REDACTED.to_string()),
         }
     }
 }
@@ -504,6 +528,27 @@ mod tests {
         }
         let e = &latest(&d, &m.id).unwrap().unwrap().report.evidence[0];
         assert!(e.output.starts_with("ok\n") && e.output.ends_with("\ndone"), "the other lines stay: {}", e.output);
+    }
+
+    #[test]
+    fn scrub_withholds_what_the_scanner_still_flags_when_its_passes_run_out() {
+        // A key block: `redact_line` leaves its header, the scanner flags it.
+        let header = ["-----BEGIN RSA ", "PRIVATE KEY-----"].concat();
+        let body = "MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun";
+        let key = format!("found\n{header}\n{body}\n-----END RSA PRIVATE KEY-----");
+        let fresh = || vec!["clean summary".to_string(), key.clone()];
+        assert!(!scan_texts(&fresh(), &[]).findings.is_empty(), "the scanner flags the key block");
+
+        // No passes at all: the flagged text is withheld whole, the clean one stays.
+        let mut texts = fresh();
+        scrub_within(&mut texts, &[], 0);
+        assert_eq!(texts, vec!["clean summary".to_string(), secret_scan::REDACTED.to_string()]);
+
+        // The full bound redacts the flagged line and keeps the rest.
+        let mut texts = fresh();
+        scrub(&mut texts, &[]);
+        assert!(!texts[1].contains(&header) && texts[1].starts_with("found\n"), "{}", texts[1]);
+        assert!(scan_texts(&texts, &[]).findings.is_empty());
     }
 
     #[test]
