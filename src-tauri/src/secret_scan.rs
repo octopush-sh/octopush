@@ -508,18 +508,18 @@ static AWS_SECRET_NAMED: LazyLock<Regex> = LazyLock::new(|| {
 static AWS_SECRET_BARE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:^|[^A-Za-z0-9/+=])([A-Za-z0-9/+]{40})(?:[^A-Za-z0-9/+=]|$)").unwrap());
 
-static PEM_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static PEM_HEADER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----").unwrap()
 });
 /// Key material inline after the header (`…-----\nMIIEv…` in JSON/YAML).
 /// Key material, or an encrypted key's `Proc-Type:` header, inline after the
 /// header (`…-----\nMIIEv…` in JSON/YAML).
-static PEM_INLINE_BODY: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static PEM_INLINE_BODY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"PRIVATE KEY(?: BLOCK)?-----(?:\\r)?\\n(?:Proc-Type:|[A-Za-z0-9+/=]{40,})").unwrap()
 });
 /// A line of key material — or a legacy encrypted key's `Proc-Type: 4,ENCRYPTED`
 /// header — on the next line.
-static PEM_BODY_LINE: LazyLock<Regex> =
+pub(crate) static PEM_BODY_LINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"^[\s"'+]*(?:Proc-Type:|[A-Za-z0-9+/=]{40,})"#).unwrap());
 
 /// A `NEXT_PUBLIC_*` assignment: Next.js inlines these into the browser

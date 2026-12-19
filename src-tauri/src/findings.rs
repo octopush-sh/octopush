@@ -13,7 +13,9 @@ use crate::error::AppResult;
 use crate::providers::LlmTool;
 use crate::secret_scan::{self, KnownSecret, TextBlock};
 use serde::{Deserialize, Serialize};
+use regex::Regex;
 use serde_json::Value;
+use std::sync::LazyLock;
 
 pub const SUBMIT_FINDINGS_TOOL: &str = "submit_findings";
 /// Fired when a report is stored ([`FindingsEvent`]).
@@ -175,7 +177,9 @@ pub fn tail(text: &str) -> String {
 
 /// Resolve evidence ids against a thread's stored tool rows (JSON, as
 /// written by `chat_engine::tool_row`). An id that isn't one of them fails
-/// the whole call: the error lists every such id.
+/// the whole call: the error lists every such id. Each `output` is the whole
+/// result: [`submit`] scrubs it before it [`tail`]s it, so a key whose header
+/// is above the cut is still found.
 pub fn resolve_evidence(ids: &[String], rows: &[String]) -> Result<Vec<Evidence>, Vec<String>> {
     let parsed: Vec<Value> = rows.iter().filter_map(|r| serde_json::from_str::<Value>(r).ok()).collect();
     let mut found = Vec::new();
@@ -194,7 +198,7 @@ pub fn resolve_evidence(ids: &[String], rows: &[String]) -> Result<Vec<Evidence>
                     command,
                     outcome: row.get("outcome").and_then(Value::as_str).map(str::to_string),
                     exit_code: row.get("exitCode").and_then(Value::as_i64),
-                    output: tail(row.get("result").and_then(Value::as_str).unwrap_or("")),
+                    output: row.get("result").and_then(Value::as_str).unwrap_or("").to_string(),
                     tool,
                 });
             }
@@ -208,10 +212,66 @@ pub fn resolve_evidence(ids: &[String], rows: &[String]) -> Result<Vec<Evidence>
     }
 }
 
+/// A private key's closing line (`-----END RSA PRIVATE KEY-----`).
+static KEY_END: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----").unwrap());
+
+/// A line of base64 key material, alone on its line.
+fn is_key_material(line: &str) -> bool {
+    let t = line.trim();
+    !t.is_empty() && t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+}
+
+/// `text` with every private key withheld as one [`secret_scan::REDACTED`]
+/// line. The scanner flags a key by its header alone, so redacting only that
+/// line would keep the body: a header the scanner would flag (its key
+/// material inline or on the next line) is withheld through its END line, or
+/// to the end of the text when there is none. A key whose header isn't in the
+/// text (output that starts mid-key) loses the material above its END line.
+fn withhold_key_blocks(text: &str) -> String {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut out: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if let Some(h) = secret_scan::PEM_HEADER.find(line) {
+            let inline = secret_scan::PEM_INLINE_BODY.is_match(line);
+            let next = lines.get(i + 1).is_some_and(|l| secret_scan::PEM_BODY_LINE.is_match(l));
+            if inline || next {
+                i = if KEY_END.is_match(&line[h.end()..]) {
+                    i + 1
+                } else {
+                    lines[i + 1..].iter().position(|l| KEY_END.is_match(l)).map_or(lines.len(), |p| i + p + 2)
+                };
+                out.push(secret_scan::REDACTED);
+                continue;
+            }
+        }
+        if KEY_END.is_match(line) && !secret_scan::PEM_HEADER.is_match(line) {
+            // The line right above END may be short (a key's last line);
+            // the lines above it are full width.
+            let mut popped = 0;
+            while out.last().is_some_and(|l| is_key_material(l) && (popped == 0 || l.trim().len() >= 40)) {
+                out.pop();
+                popped += 1;
+            }
+            if popped > 0 {
+                out.push(secret_scan::REDACTED);
+                i += 1;
+                continue;
+            }
+        }
+        out.push(line);
+        i += 1;
+    }
+    out.join("\n")
+}
+
 /// Remove secrets from `texts` before they are stored. Every line goes
 /// through `redact_line`; then the guard's scanner (`text_files`,
 /// `scan_collected`) reads them all, and a line it still flags is redacted
-/// again or, when the redactor finds nothing on it, withheld whole. Repeats
+/// again or, when the redactor finds nothing on it, withheld whole. A private
+/// key is withheld whole, header to END ([`withhold_key_blocks`]). Repeats
 /// until the scanner finds nothing (its report is capped per scan).
 pub fn scrub(texts: &mut [String], known: &[KnownSecret]) {
     // Each pass replaces at least one flagged line with a bare marker the
@@ -238,6 +298,7 @@ fn scrub_within(texts: &mut [String], known: &[KnownSecret], max_passes: usize) 
         *t = t.split('\n').map(|l| secret_scan::redact_line(l, known)).collect::<Vec<_>>().join("\n");
     }
     for _ in 0..max_passes {
+        texts.iter_mut().for_each(|t| *t = withhold_key_blocks(t));
         let report = scan_texts(texts, known);
         if report.findings.is_empty() {
             return;
@@ -373,7 +434,8 @@ pub fn submit(
     for e in evidence.iter_mut() {
         let command = texts.next().unwrap_or_default();
         e.command = e.command.as_ref().map(|_| command);
-        e.output = texts.next().unwrap_or_default();
+        // Cut only once scrubbed: the scanner read the whole result.
+        e.output = tail(&texts.next().unwrap_or_default());
     }
 
     let (cost, priced, unpriced) =
@@ -544,11 +606,49 @@ mod tests {
         scrub_within(&mut texts, &[], 0);
         assert_eq!(texts, vec!["clean summary".to_string(), secret_scan::REDACTED.to_string()]);
 
-        // The full bound redacts the flagged line and keeps the rest.
+        // The full bound withholds the whole key block and keeps the rest.
         let mut texts = fresh();
         scrub(&mut texts, &[]);
-        assert!(!texts[1].contains(&header) && texts[1].starts_with("found\n"), "{}", texts[1]);
+        assert!(!texts[1].contains(&header) && !texts[1].contains(body), "{}", texts[1]);
+        assert_eq!(texts[1], format!("found\n{}", secret_scan::REDACTED));
         assert!(scan_texts(&texts, &[]).findings.is_empty());
+    }
+
+    #[test]
+    fn a_key_block_is_withheld_from_its_header_to_its_end() {
+        let header = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
+        let end = "-----END PRIVATE KEY-----";
+        let body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj";
+        let r = secret_scan::REDACTED;
+        // Header, body and END become one marker; the lines around stay.
+        let text = format!("before\n{header}\n{body}\n{body}\nKw==\n{end}\nafter");
+        assert_eq!(withhold_key_blocks(&text), format!("before\n{r}\nafter"));
+        // No END line: withheld to the end of the text.
+        assert_eq!(withhold_key_blocks(&format!("before\n{header}\n{body}\n{body}")), format!("before\n{r}"));
+        // Output that starts mid-key: the material above END goes.
+        assert_eq!(withhold_key_blocks(&format!("ok\n{body}\n{body}\nKw==\n{end}\ndone")), format!("ok\n{r}\ndone"));
+        // A header with no key material (code that names it) is left alone.
+        let code = format!("if line.contains(\"{header}\") {{\n    return true;\n}}");
+        assert_eq!(withhold_key_blocks(&code), code);
+    }
+
+    #[test]
+    fn a_key_whose_header_is_above_the_tail_is_not_stored() {
+        let (_f, d) = db();
+        let (m, thread) = seed(&d, "test", "ephemeral");
+        let header = ["-----BEGIN RSA ", "PRIVATE KEY-----"].concat();
+        // 50 body lines: the header falls outside the kept 40.
+        let body: Vec<String> = (0..50).map(|i| format!("{i:02}{}", "QmFzZTY0S2V5TWF0ZXJpYWw".repeat(3))).collect();
+        let output = format!("$ cat id_rsa\n{header}\n{}\n-----END RSA PRIVATE KEY-----\nexit 0", body.join("\n"));
+        tool(&d, &thread, json!({ "callId": "c1", "toolName": "run_command", "toolInput": { "command": "cat id_rsa" },
+            "result": output, "outcome": "ok", "exitCode": 0 }));
+        let input = json!({ "verdict": "works", "summary": "x", "evidence": ["c1"] });
+        let row = submit(&d, &[], &m.id, "w1", &thread, &input).unwrap();
+        for line in &body {
+            assert!(!row.evidence_json.contains(line.as_str()), "{}", row.evidence_json);
+        }
+        let e = &latest(&d, &m.id).unwrap().unwrap().report.evidence[0];
+        assert_eq!(e.output, format!("$ cat id_rsa\n{}\nexit 0", secret_scan::REDACTED));
     }
 
     #[test]
