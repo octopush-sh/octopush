@@ -42,6 +42,14 @@ const CHECKS_STYLE: Record<ChecksState, { color: string; Icon: LucideIcon }> = {
   failing: { color: "text-octo-rouge", Icon: CircleX },
 };
 
+/** The ships-nothing glyph's tooltip: what the barrier holds, and where
+ *  only git push is refused (#1786). Talk's own shell is a bash that holds
+ *  it, so it says "terminal". */
+export const SHIPS_NOTHING_TITLE =
+  "Runs locally, ships nothing: the pushes, pull requests, publishes and deploys an agent's commands ask for are refused. " +
+  "In Talk, in crews and in zsh terminals, git, gh and the publish and deploy tools found on PATH are checked too; " +
+  "in a bash, sh or fish terminal only git push is. A program that opens its own connection, or a tool called by its full path, isn't.";
+
 /** Mute `·` between atoms. Never a connector glyph — `⟶` is retired. */
 function Sep() {
   return (
@@ -361,7 +369,7 @@ export function ContextHeader({
       {shipsNothing(missionIntent, missionGitIsolation) && (
         <span
           data-tour="context-ships-nothing"
-          title="Runs locally, ships nothing: the pushes, pull requests, publishes and deploys an agent's commands ask for are refused, and git, gh and the publish and deploy tools a script finds on PATH are checked too. A program that opens its own connection isn't."
+          title={SHIPS_NOTHING_TITLE}
           className="octo-pop-in flex h-7 w-5 flex-none items-center justify-center text-octo-mute"
         >
           <PackageX size={14} aria-hidden />
