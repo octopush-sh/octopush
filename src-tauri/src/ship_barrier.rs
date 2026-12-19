@@ -345,17 +345,34 @@ fn is_runner(pid: u32, image: &Image, runner: &Path) -> bool {
     session_of(pid) == Some(pid) && image.is_runner(runner, &runner_shells())
 }
 
-/// The executable's path and the arguments in a `KERN_PROCARGS2` buffer
-/// ([`procargs_env`]). Pure.
+/// The argument count, the executable's path and what follows its padding
+/// in a `KERN_PROCARGS2` buffer ([`procargs_env`]). The kernel pads the
+/// path with NULs until it and its padding fill a whole number of pointers,
+/// so the padding is skipped by that length, never as "every NUL": an
+/// empty argument is a NUL too, and skipped with the padding it would make
+/// the count end one string late, on the environment's first entry
+/// (#1772). `None` when a byte of that padding isn't NUL: the buffer isn't
+/// laid out as this reads it. Pure.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn procargs_args(buf: &[u8]) -> Option<Vec<String>> {
+fn procargs_parts(buf: &[u8]) -> Option<(usize, &[u8], &[u8])> {
     let argc = usize::try_from(i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?)).ok()?;
     let rest = &buf[4..];
     let path_end = rest.iter().position(|b| *b == 0)?;
-    let mut all = vec![String::from_utf8_lossy(&rest[..path_end]).into_owned()];
-    let rest = &rest[path_end..];
-    let start = rest.iter().position(|b| *b != 0)?;
-    let mut items = rest[start..].split(|b| *b == 0);
+    let start = (path_end + 1).next_multiple_of(std::mem::size_of::<usize>());
+    if rest.get(path_end..start)?.iter().any(|b| *b != 0) {
+        return None;
+    }
+    Some((argc, &rest[..path_end], &rest[start..]))
+}
+
+/// The executable's path and the arguments in a `KERN_PROCARGS2` buffer
+/// ([`procargs_env`]): exactly the argument count's strings after the
+/// path's padding, empty ones included. Pure.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn procargs_args(buf: &[u8]) -> Option<Vec<String>> {
+    let (argc, path, body) = procargs_parts(buf)?;
+    let mut all = vec![String::from_utf8_lossy(path).into_owned()];
+    let mut items = body.split(|b| *b == 0);
     for _ in 0..argc {
         all.push(String::from_utf8_lossy(items.next()?).into_owned());
     }
@@ -363,28 +380,31 @@ fn procargs_args(buf: &[u8]) -> Option<Vec<String>> {
 }
 
 /// The environment in a `KERN_PROCARGS2` buffer: the argument count, the
-/// executable's path and its padding, the arguments, then the environment,
-/// each NUL-terminated. An empty string is skipped, not taken for the end
-/// (#1761): `execve` keeps one in the environment, and bash and dash search
-/// a `PATH` after it, as the Linux reader sees. The kernel's apple strings
-/// follow the environment with nothing between them, then padding. They
-/// are not environment, and counted as entries they would make an
-/// environment the OS doesn't show non-empty, reading `Outside` instead of
-/// `Unknown` (#1764). Their first, `executable_path=`, is the buffer's
-/// first string, which the kernel hands back as the bare path, so none of
-/// it marks where the environment ends, and which keys follow changes with
-/// the macOS version: the trailing run of entries shaped like them
-/// ([`kernel_shaped`]) is dropped instead. That run never holds `PATH` or
-/// [`BIN_ENV`], so what an environment reads as only changes when it holds
-/// nothing else. Pure.
+/// executable's path and its padding ([`procargs_parts`]), the arguments,
+/// exactly as many as the count, empty ones included (#1772), then the
+/// environment, each NUL-terminated. An empty string in the environment is
+/// skipped, not taken for the end (#1761): `execve` keeps one there, and
+/// bash and dash search a `PATH` after it, as the Linux reader sees. The
+/// kernel's apple strings follow the environment, likely after padding to a
+/// whole pointer (empty strings, so skipped), then more padding. They are
+/// not environment, and counted as entries they would make an environment
+/// the OS doesn't show non-empty, reading `Outside` instead of `Unknown`
+/// (#1764). Their first, `executable_path=`, is the buffer's first string,
+/// which the kernel hands back as the bare path, so none of it marks where
+/// the environment ends, and which keys follow changes with the macOS
+/// version: the trailing run of entries shaped like the ones known
+/// ([`kernel_shaped`]: a key in lowercase snake case, a key starting with
+/// `Malloc`, or no `=`) is dropped instead. A key of another shape, which a
+/// later macOS could write, stays an entry and fails safe: it is neither
+/// `PATH` nor [`BIN_ENV`], so an environment holding anything else reads
+/// as it would without it, and an otherwise-empty one reads `Outside`
+/// instead of `Unknown` (its terminal restarted once). The dropped run
+/// never holds `PATH` or [`BIN_ENV`], so what an environment reads as only
+/// changes when it holds nothing else. Pure.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn procargs_env(buf: &[u8]) -> Option<Vec<String>> {
-    let argc = usize::try_from(i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?)).ok()?;
-    let rest = &buf[4..];
-    let path_end = rest.iter().position(|b| *b == 0)?;
-    let rest = &rest[path_end..];
-    let start = rest.iter().position(|b| *b != 0)?;
-    let mut items = rest[start..].split(|b| *b == 0);
+    let (argc, _, body) = procargs_parts(buf)?;
+    let mut items = body.split(|b| *b == 0);
     for _ in 0..argc {
         items.next()?;
     }
@@ -442,7 +462,12 @@ pub enum ShellRead {
     /// reports it outside from that very first read.
     Setup,
     /// The OS doesn't say: the process is gone, belongs to another user (a
-    /// set-uid `login` wrapper does) or shows an empty environment.
+    /// set-uid `login` wrapper does) or shows an empty environment. On
+    /// macOS that includes an environment holding only entries shaped like
+    /// the kernel's apple strings ([`kernel_shaped`]: say, nothing but
+    /// lowercase keys), which can't be told from them (#1764). The trade-off:
+    /// such a shell isn't read as started outside, so the app's own shell,
+    /// trusted while it holds its terminal ([`Ledger`]), isn't restarted.
     Unknown,
 }
 
@@ -466,7 +491,9 @@ fn read_with(pid: u32, bin: &str, env_of: &dyn Fn(u32) -> Option<Vec<String>>, r
     let path = format!("PATH={bin}");
     let shims_first = |e: &String| e.strip_prefix(&path).is_some_and(|rest| rest.is_empty() || rest.starts_with(':'));
     // A shell always starts with some environment: an empty one is the OS
-    // not showing it.
+    // not showing it. On macOS that includes one of only lowercase keys,
+    // whose entries `procargs_env` drops as apple strings: it reads
+    // `Unknown`, not `Outside`, so the app's own shell isn't restarted.
     match env_of(pid).filter(|env| !env.is_empty()) {
         // Every PATH entry (#1756): `getenv` finds the first, but bash and
         // dash (and macOS `/bin/sh`, which is bash) search the last.
@@ -2320,9 +2347,53 @@ mod tests {
         assert!(env.iter().any(|e| e == "OCTOPUSH_SAMPLE=seen"), "{env:?}");
         assert_eq!(image.args, Some(vec!["/bin/sleep".to_string(), "5".to_string()]));
         assert_eq!(image.exe, std::fs::canonicalize("/bin/sleep").ok(), "the executable, links resolved");
-        let mut buf = 2i32.to_ne_bytes().to_vec();
-        buf.extend_from_slice(b"/bin/zsh\0\0\0zsh\0-l\0A=1\0B=2\0\0");
+        let buf = procbuf(2, "/bin/zsh", "zsh\0-l\0A=1\0B=2\0\0");
         assert_eq!(procargs_env(&buf), Some(vec!["A=1".to_string(), "B=2".to_string()]));
+    }
+
+    /// A `KERN_PROCARGS2` buffer as the kernel lays it out: `argc`, the
+    /// executable's path padded with NULs to a whole number of pointers,
+    /// then `rest` (the arguments, the environment, the apple strings).
+    fn procbuf(argc: i32, path: &str, rest: &str) -> Vec<u8> {
+        let mut buf = argc.to_ne_bytes().to_vec();
+        let padded = (path.len() + 1).next_multiple_of(std::mem::size_of::<usize>());
+        buf.extend_from_slice(path.as_bytes());
+        buf.resize(4 + padded, 0);
+        buf.extend_from_slice(rest.as_bytes());
+        buf
+    }
+
+    /// Empty arguments are arguments (#1772): exactly `argc` strings follow
+    /// the path's padding, so an empty `argv[0]` doesn't make the count end
+    /// on the environment's first entry, which would hide a `PATH` that zsh
+    /// searches. Read from a `KERN_PROCARGS2` buffer and from the OS.
+    #[test]
+    fn empty_arguments_hide_no_environment_entry() {
+        let bin = "/data/ship-nothing/ws-1";
+        let apple = "ptr_munge=\0main_stack=\0th_port=\0\0\0\0";
+        let buf = procbuf(2, "/bin/zsh", &format!("\0-l\0PATH=/outside\0{BIN_ENV}={bin}\0PATH={bin}\0{apple}"));
+        assert_eq!(procargs_args(&buf), Some(vec!["/bin/zsh".to_string(), String::new(), "-l".to_string()]));
+        let env = procargs_env(&buf).unwrap();
+        assert_eq!(env, vec!["PATH=/outside".to_string(), format!("{BIN_ENV}={bin}"), format!("PATH={bin}")]);
+        assert_eq!(read_with(NO_PID, bin, &|_: u32| Some(env.clone()), &|_: u32| false), ShellRead::Outside);
+        // Every argument empty after a path that needs no padding (its
+        // length with its NUL a whole number of pointers), and a longer path.
+        let buf = procbuf(3, "/bin/sh", &format!("\0\0\0{BIN_ENV}={bin}\0PATH={bin}\0{apple}"));
+        assert_eq!(procargs_args(&buf), Some(vec!["/bin/sh".to_string(), String::new(), String::new(), String::new()]));
+        assert_eq!(procargs_env(&buf), Some(vec![format!("{BIN_ENV}={bin}"), format!("PATH={bin}")]));
+        let buf = procbuf(1, "/usr/bin/zsh", &format!("\0PATH=/outside\0{apple}"));
+        assert_eq!(procargs_env(&buf), Some(vec!["PATH=/outside".to_string()]));
+        // A buffer whose padding isn't NULs isn't laid out as read: the OS
+        // doesn't say.
+        let mut odd = procbuf(1, "/bin/zsh", "zsh\0PATH=/outside\0");
+        odd[4 + 12] = b'x';
+        assert_eq!(procargs_args(&odd), None);
+        assert_eq!(procargs_env(&odd), None);
+
+        // The OS's own read of a process started with an empty `argv[0]`.
+        let image = spawned_sleep(&["", "5"], &["PATH=/outside", "OCTOPUSH_SAMPLE=seen"]);
+        assert_eq!(image.args, Some(vec![String::new(), "5".to_string()]));
+        assert_eq!(image.env, Some(vec!["PATH=/outside".to_string(), "OCTOPUSH_SAMPLE=seen".to_string()]));
     }
 
     /// An empty string in a process's first environment is skipped, not its
@@ -2337,20 +2408,17 @@ mod tests {
         // environment: its `executable_path=` is the buffer's first string,
         // handed back as the bare path, so none follows the environment.
         let apple = "ptr_munge=\0main_stack=\0executable_file=0x1a01000009,0x2f2c3\0dyld_file=0x1a01000009,0xfffffff000\0executable_cdhash=4b1e\0th_port=\0arm64e_abi=os\0\0\0\0";
-        let mut buf = 1i32.to_ne_bytes().to_vec();
-        buf.extend_from_slice(format!("/bin/zsh\0\0\0zsh\0{BIN_ENV}={bin}\0PATH={bin}:/usr/bin\0\0PATH=/opt/homebrew/bin:/usr/bin\0\0\0").as_bytes());
+        let buf = procbuf(1, "/bin/zsh", &format!("zsh\0{BIN_ENV}={bin}\0PATH={bin}:/usr/bin\0\0PATH=/opt/homebrew/bin:/usr/bin\0\0\0"));
         let env = procargs_env(&buf).unwrap();
         assert_eq!(env, vec![format!("{BIN_ENV}={bin}"), format!("PATH={bin}:/usr/bin"), "PATH=/opt/homebrew/bin:/usr/bin".to_string()]);
         assert_eq!(read_with(NO_PID, bin, &|_: u32| Some(env.clone()), &|_: u32| false), ShellRead::Outside);
         // The same environment followed by the kernel's apple strings, as a
         // real macOS buffer has it: they aren't entries.
-        let mut real = 1i32.to_ne_bytes().to_vec();
-        real.extend_from_slice(format!("/bin/zsh\0\0\0zsh\0{BIN_ENV}={bin}\0PATH={bin}:/usr/bin\0\0PATH=/opt/homebrew/bin:/usr/bin\0{apple}").as_bytes());
+        let real = procbuf(1, "/bin/zsh", &format!("zsh\0{BIN_ENV}={bin}\0PATH={bin}:/usr/bin\0\0PATH=/opt/homebrew/bin:/usr/bin\0{apple}"));
         assert_eq!(procargs_env(&real), Some(env.clone()));
         // An environment that sets an apple-shaped key itself keeps it
         // before its last PATH: only the trailing run is dropped.
-        let mut named = 1i32.to_ne_bytes().to_vec();
-        named.extend_from_slice(format!("/bin/zsh\0\0\0zsh\0{BIN_ENV}={bin}\0PATH={bin}\0executable_path=x\0PATH=/usr/bin\0executable_path=/bin/zsh\0{apple}").as_bytes());
+        let named = procbuf(1, "/bin/zsh", &format!("zsh\0{BIN_ENV}={bin}\0PATH={bin}\0executable_path=x\0PATH=/usr/bin\0executable_path=/bin/zsh\0{apple}"));
         let env = procargs_env(&named).unwrap();
         assert_eq!(env, vec![format!("{BIN_ENV}={bin}"), format!("PATH={bin}"), "executable_path=x".to_string(), "PATH=/usr/bin".to_string()]);
         assert_eq!(read_with(NO_PID, bin, &|_: u32| Some(env.clone()), &|_: u32| false), ShellRead::Outside);
@@ -2358,41 +2426,45 @@ mod tests {
         // keys this file doesn't know and a string with no `=` included:
         // the OS shows nothing. So does an environment of lowercase keys
         // only, which no shell starts with.
-        let mut bare = 1i32.to_ne_bytes().to_vec();
-        bare.extend_from_slice(b"/bin/zsh\0\0\0zsh\0\0\0\0");
-        let mut apple_only = 1i32.to_ne_bytes().to_vec();
-        apple_only.extend_from_slice(format!("/bin/zsh\0\0\0zsh\0\0{apple}").as_bytes());
-        let mut keyed = 1i32.to_ne_bytes().to_vec();
-        keyed.extend_from_slice(format!("/bin/zsh\0\0\0zsh\0executable_path=/bin/zsh\0MallocNanoZone=1\0{apple}").as_bytes());
-        let mut unlisted = 1i32.to_ne_bytes().to_vec();
-        unlisted.extend_from_slice(format!("/bin/zsh\0\0\0zsh\0{apple}next_key2=1\0MallocLater=0\00x16f\0\0").as_bytes());
-        let mut lowercase = 1i32.to_ne_bytes().to_vec();
-        lowercase.extend_from_slice(format!("/bin/zsh\0\0\0zsh\0http_proxy=x\0{apple}").as_bytes());
+        let bare = procbuf(1, "/bin/zsh", "zsh\0\0\0\0");
+        let apple_only = procbuf(1, "/bin/zsh", &format!("zsh\0\0{apple}"));
+        let keyed = procbuf(1, "/bin/zsh", &format!("zsh\0executable_path=/bin/zsh\0MallocNanoZone=1\0{apple}"));
+        let unlisted = procbuf(1, "/bin/zsh", &format!("zsh\0{apple}next_key2=1\0MallocLater=0\00x16f\0\0"));
+        let lowercase = procbuf(1, "/bin/zsh", &format!("zsh\0http_proxy=x\0{apple}"));
         for buf in [bare, apple_only, keyed, unlisted, lowercase] {
             assert_eq!(procargs_env(&buf), Some(vec![]));
             assert_eq!(read_with(NO_PID, bin, &|_: u32| procargs_env(&buf), &|_: u32| false), ShellRead::Unknown);
         }
+        // An apple string of a shape not known (a later macOS's) stays an
+        // entry, with the run before it, and fails safe: an otherwise-empty
+        // environment reads `Outside`, not `Behind`.
+        let future = procbuf(1, "/bin/zsh", &format!("zsh\0{apple}FutureKey=1\0\0"));
+        let env = procargs_env(&future).unwrap();
+        assert_eq!(env.last().map(String::as_str), Some("FutureKey=1"), "{env:?}");
+        assert_eq!(read_with(NO_PID, bin, &|_: u32| Some(env.clone()), &|_: u32| false), ShellRead::Outside);
 
         // The OS's own read of a process started with such an environment.
-        let image = spawned_sleep(&["OCTOPUSH_SAMPLE=seen", "", "PATH=/opt/homebrew/bin"]);
+        let image = spawned_sleep(&["/bin/sleep", "5"], &["OCTOPUSH_SAMPLE=seen", "", "PATH=/opt/homebrew/bin"]);
         let env = image.env.unwrap_or_default();
         assert!(env.iter().any(|e| e == "PATH=/opt/homebrew/bin"), "the PATH after the empty string: {env:?}");
         assert_eq!(env, vec!["OCTOPUSH_SAMPLE=seen".to_string(), "PATH=/opt/homebrew/bin".to_string()], "no apple string");
         // And of one started with an empty environment: on macOS, this shows
         // whether the apple strings reach the parsed environment.
-        let image = spawned_sleep(&[]);
+        let image = spawned_sleep(&["/bin/sleep", "5"], &[]);
         assert_eq!(image.args, Some(vec!["/bin/sleep".to_string(), "5".to_string()]), "read after the exec");
         assert_eq!(image.env, Some(vec![]), "an empty environment");
         assert_eq!(read_with(NO_PID, bin, &|_: u32| image.env.clone(), &|_: u32| false), ShellRead::Unknown);
     }
 
-    /// [`image_of`] a `/bin/sleep 5` started by `posix_spawn` with exactly
-    /// `envs` as its environment, read once it runs `sleep` and shows the
-    /// first of them, then killed.
-    fn spawned_sleep(envs: &[&str]) -> Image {
+    /// [`image_of`] `/bin/sleep` started by `posix_spawn` with exactly
+    /// `args` as its arguments (`argv[0]` first) and `envs` as its
+    /// environment, read once it shows those arguments and the first of
+    /// `envs`, then killed.
+    fn spawned_sleep(args: &[&str], envs: &[&str]) -> Image {
         use std::ffi::CString;
         let prog = CString::new("/bin/sleep").unwrap();
-        let args = [prog.clone(), CString::new("5").unwrap()];
+        let want_args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let args: Vec<CString> = args.iter().map(|a| CString::new(*a).unwrap()).collect();
         let envs: Vec<CString> = envs.iter().map(|e| CString::new(*e).unwrap()).collect();
         let mut argv: Vec<*mut libc::c_char> = args.iter().map(|a| a.as_ptr().cast_mut()).collect();
         argv.push(std::ptr::null_mut());
@@ -2404,7 +2476,6 @@ mod tests {
         let rc = unsafe { libc::posix_spawn(&mut pid, prog.as_ptr(), std::ptr::null(), std::ptr::null(), argv.as_ptr(), envp.as_ptr()) };
         assert_eq!(rc, 0, "spawned");
         let child = u32::try_from(pid).unwrap();
-        let want_args = vec!["/bin/sleep".to_string(), "5".to_string()];
         let first = envs.first().map(|e| e.to_string_lossy().into_owned());
         let ready = |image: &Image| {
             image.args.as_ref() == Some(&want_args) && image.env.as_ref().is_some_and(|env| !first.as_ref().is_some_and(|f| !env.contains(f)))
@@ -2653,8 +2724,7 @@ mod tests {
         assert!(!as_argv0, "a session leader named after the runner (exec -a)");
         assert!(!later_on, "a session leader with the runner's path later among its arguments");
         assert!(handed_over, "after its exec it runs another program");
-        let mut buf = 2i32.to_ne_bytes().to_vec();
-        buf.extend_from_slice(b"/bin/sh\0\0\0sh\0/data/octopush/setup-runner.sh\0A=1\0\0");
+        let buf = procbuf(2, "/bin/sh", "sh\0/data/octopush/setup-runner.sh\0A=1\0\0");
         assert_eq!(
             procargs_args(&buf),
             Some(vec!["/bin/sh".to_string(), "sh".to_string(), "/data/octopush/setup-runner.sh".to_string()])
