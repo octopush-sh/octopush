@@ -1,5 +1,6 @@
 //! Tracker-agnostic issue model + helpers. The adapters are Jira
-//! (`jira.rs`) and Epiku (`epiku.rs`, read-only); the normalized `Issue` here
+//! (`jira.rs`) and Epiku (`epiku.rs`: reads, and tells Epiku a hand-off was
+//! picked up, #1784); the normalized `Issue` here
 //! is what the UI and (later) the Octopush MCP consume, independent of the
 //! provider.
 
