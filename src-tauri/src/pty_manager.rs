@@ -885,17 +885,21 @@ mod tests {
     }
 
     /// A stand-in for the daemon on a socket of its own, enough for
-    /// `PtyManager`'s fresh spawns: `version` lists `features`;
-    /// `list_terminals` names `running` as running with pid 4242; `spawn`
-    /// answers pid 4242; `remove` is fine; and an `attach` is answered as the
-    /// daemon answers one for a new session whose ring is still empty: `ok`,
-    /// the terminal's disk log from `logs` (an earlier life's output, numbered
-    /// down from `u64::MAX`), `replay_done` when `marker`, then the new
-    /// shell's first live chunk, which asks for the background colour.
+    /// `PtyManager`'s spawns and reattaches: `version` answers `version` and
+    /// lists `features`; `list_terminals` names `running` as running with
+    /// pid 4242; `spawn` answers pid 4242; `remove` is fine; and an `attach`
+    /// is answered as the daemon answers one: `ok`, the terminal's disk log
+    /// from `logs` (numbered down from `u64::MAX`; for a fresh spawn, an
+    /// earlier life's output, replayed while the new session's ring is still
+    /// empty), the session's own chunks from `ring` (numbered from 0),
+    /// `replay_done` when `marker`, then one live chunk, which asks for the
+    /// background colour.
     fn fake_daemon(
+        version: &'static str,
         features: &'static [&'static str],
         running: Option<&'static str>,
         logs: HashMap<&'static str, Vec<&'static [u8]>>,
+        ring: HashMap<&'static str, Vec<&'static [u8]>>,
         marker: bool,
     ) -> (tempfile::TempDir, String) {
         use base64::Engine;
@@ -914,7 +918,7 @@ mod tests {
                 let mut out = Vec::new();
                 match req["method"].as_str() {
                     Some("version") => out.push(serde_json::json!({ "type": "version", "reqid": reqid,
-                        "version": "test", "protocol_version": 2, "features": features })),
+                        "version": version, "protocol_version": 2, "features": features })),
                     Some("list_terminals") => {
                         let terminals: Vec<_> = running.iter().map(|t| serde_json::json!({ "id": t, "running": true, "pid": 4242 })).collect();
                         out.push(serde_json::json!({ "type": "terminals", "reqid": reqid, "terminals": terminals }));
@@ -928,10 +932,15 @@ mod tests {
                         for (i, chunk) in log.iter().enumerate() {
                             out.push(serde_json::json!({ "event": "data", "id": id, "seq": u64::MAX - (n - i as u64), "bytes": b64(chunk) }));
                         }
-                        if marker {
-                            out.push(serde_json::json!({ "event": "replay_done", "id": id, "next_seq": 0 }));
+                        let own = ring.get(id.as_str()).cloned().unwrap_or_default();
+                        for (seq, chunk) in own.iter().enumerate() {
+                            out.push(serde_json::json!({ "event": "data", "id": id, "seq": seq, "bytes": b64(chunk) }));
                         }
-                        out.push(serde_json::json!({ "event": "data", "id": id, "seq": 0, "bytes": b64(b"$ \x1b]11;?\x07") }));
+                        let next = own.len();
+                        if marker {
+                            out.push(serde_json::json!({ "event": "replay_done", "id": id, "next_seq": next }));
+                        }
+                        out.push(serde_json::json!({ "event": "data", "id": id, "seq": next, "bytes": b64(b"$ \x1b]11;?\x07") }));
                     }
                     _ => {}
                 }
@@ -957,7 +966,7 @@ mod tests {
         for (features, marker) in [(&["foreground_job", "replay_done"][..], true), (&[][..], false)] {
             let old: &'static [u8] = b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[?2026$p\x1b[c\x1b[>c";
             let logs = HashMap::from([("t-spawn", vec![old, old]), ("t-pane", vec![old]), ("t-restart", vec![old])]);
-            let (_tmp, sock) = fake_daemon(features, Some("t-restart"), logs, marker);
+            let (_tmp, sock) = fake_daemon("test", features, Some("t-restart"), logs, HashMap::new(), marker);
             let client = DaemonClient::connect_to(&sock).unwrap();
             let mut pty = PtyManager::new(Arc::clone(&client));
             pty.read = |_: u32, _: &str| ShellRead::Unknown;
@@ -984,6 +993,34 @@ mod tests {
             assert_eq!(of("t-pane"), [history, live], "spawn_or_attach, features {features:?}");
             assert_eq!(of("t-new"), [live], "a terminal with no log, features {features:?}");
             assert_eq!(of("t-restart"), [history, live], "restart_judged, features {features:?}");
+        }
+    }
+
+    /// #1795: a pane reattached to a daemon from v0.4.88 on that lists
+    /// neither feature (v0.4.88–v0.4.173) knows by the daemon's version that
+    /// its replay ends with `replay_done`, so its ring history is exact and
+    /// xterm's answers to the queries in it stay out of the shell; live
+    /// output after the marker is live. One from before v0.4.88 sends no
+    /// marker and is not counted on: its ring history and live output stay
+    /// tagged as history that can't be trusted to end, as before.
+    #[test]
+    fn a_reattach_knows_the_marker_by_the_daemons_version() {
+        let old: &'static [u8] = b"\x1b]11;?\x07\x1b[?2026$p\x1b[c";
+        for (version, marker, expected) in [
+            ("0.4.120", true, [(true, true), (true, true), (false, true)]),
+            ("0.4.87", false, [(true, false), (true, false), (true, false)]),
+        ] {
+            let ring = HashMap::from([("t-alive", vec![old, old])]);
+            let (_tmp, sock) = fake_daemon(version, &[], Some("t-alive"), HashMap::new(), ring, marker);
+            let client = DaemonClient::connect_to(&sock).unwrap();
+            let mut pty = PtyManager::new(Arc::clone(&client));
+            let sink = DataPayloads::default();
+            let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+            assert_eq!(pty.spawn_or_attach(sink.clone(), opts("t-alive", &cwd, &HashMap::new())).unwrap(), SpawnMode::Reattached);
+            assert!(eventually(5, || sink.0.lock().len() == 3), "version {version}: {:?}", sink.0.lock());
+            let tags: Vec<(bool, bool)> =
+                sink.0.lock().iter().map(|v| (v["replay"].as_bool().unwrap(), v["replayEnds"].as_bool().unwrap())).collect();
+            assert_eq!(tags, expected, "version {version}");
         }
     }
 

@@ -219,6 +219,41 @@ describe("attachOsc52Clipboard — against the real xterm", () => {
     h.cleanup();
   });
 
+  it("settles a history write that throws, exactly once (#1795)", () => {
+    // A terminal whose write we script: it throws (xterm does when its
+    // buffer is past its limit), or runs the callback and then throws.
+    let next: (cb?: () => void) => void = () => {};
+    const held: Array<() => void> = [];
+    const term = {
+      parser: { registerOscHandler: () => ({ dispose() {} }) },
+      write: (_data: unknown, cb?: () => void) => next(cb),
+    } as unknown as Terminal;
+    const bridge = attachOsc52Clipboard(term, { canCopy: () => true, copy: () => {} });
+
+    // Thrown before parsing: the gate is not left shut for good.
+    next = () => {
+      throw new Error("write data discarded");
+    };
+    expect(() => bridge.write(enc("\x1b[c"), true, true)).toThrow("write data discarded");
+    expect(bridge.inMarkedHistory()).toBe(false);
+
+    // Parsed, then thrown: settled once, not twice, so the next history
+    // chunk still holds the gate while it waits.
+    next = (cb) => {
+      cb?.();
+      throw new Error("handler failed");
+    };
+    expect(() => bridge.write(enc("\x1b[c"), true, true)).toThrow("handler failed");
+    next = (cb) => {
+      if (cb) held.push(cb);
+    };
+    bridge.write(enc("\x1b[c"), true, true);
+    expect(bridge.inMarkedHistory()).toBe(true);
+    held.shift()!();
+    expect(bridge.inMarkedHistory()).toBe(false);
+    bridge.dispose();
+  });
+
   it("asks the policy at the moment the sequence arrives", async () => {
     const h = harness();
     h.allow(false);
