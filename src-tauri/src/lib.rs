@@ -28,6 +28,7 @@ pub mod epiku_handoffs;
 pub mod error;
 mod file_open;
 mod file_seen;
+pub mod findings;
 mod fleet_status;
 pub mod fs_safe;
 pub mod handoff;
@@ -292,6 +293,7 @@ pub fn run() {
             commands::update_mission,
             commands::archive_mission,
             commands::logbook_summary,
+            commands::get_mission_findings,
             commands::get_git_status,
             commands::list_branches,
             commands::workspaces_git_summary,

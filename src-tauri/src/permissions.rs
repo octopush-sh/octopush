@@ -109,7 +109,8 @@ pub fn classify(name: &str) -> Class {
         | SUBMIT_VERDICT_TOOL
         | ASK_STAGE_TOOL
         | crate::talk_procs::READ_OUTPUT_TOOL
-        | crate::talk_procs::STOP_TOOL => Class::Meta,
+        | crate::talk_procs::STOP_TOOL
+        | crate::findings::SUBMIT_FINDINGS_TOOL => Class::Meta,
         n if crate::chat_agents::is_agent_tool(n) => Class::Delegate,
         n if crate::mcp::is_mcp_tool(n) => Class::Net,
         _ => Class::Write,
@@ -2945,6 +2946,7 @@ mod tests {
             ("ask_director", allow.clone(), allow.clone(), allow.clone()),
             ("submit_verdict", allow.clone(), allow.clone(), allow.clone()),
             ("ask_stage", allow.clone(), allow.clone(), allow.clone()),
+            ("submit_findings", allow.clone(), allow.clone(), allow.clone()),
             ("Skill", allow.clone(), allow.clone(), allow.clone()),
         ];
         for (tool, plan, ask_first, edit) in table {

@@ -925,6 +925,8 @@ import type {
   Mission,
   UpdatedMission,
   LogbookMissionRow,
+  MissionFindings,
+  FindingsEvent,
   ModelSuggestion,
   ModelWithProvider,
   GhIssue,
@@ -1301,6 +1303,15 @@ export const ipc = {
   /** Per-mission scope is free; project/global (the Logbook Room) is Pro. */
   logbookSummary: (scopeType: string, scopeId: string | null, from: string, to: string) =>
     invoke<LogbookMissionRow[]>("logbook_summary", { scopeType, scopeId, from, to }),
+
+  // ─── Ship-nothing findings (#1238) ──────────────────────────────
+  /** A mission's newest findings report and how many came before it; `null`
+   *  until its director files one. Reports outlive the workspace. */
+  getMissionFindings: (missionId: string) =>
+    invoke<MissionFindings | null>("get_mission_findings", { missionId }),
+  /** A findings report was stored (`submit_findings`). */
+  onFindings: (handler: (event: FindingsEvent) => void) =>
+    listen<FindingsEvent>("chat://findings", (e) => handler(e.payload)),
 
   workspacesGitSummary: (projectId: string) =>
     invoke<WorkspaceGitSummary[]>("workspaces_git_summary", { projectId }),

@@ -1448,13 +1448,22 @@ pub async fn update_mission(
 /// ephemeral-mission auto-archive; mirrors the guarded removal the
 /// `archive_workspace` command performs. Best-effort on the filesystem.
 fn archive_workspace_internal(state: &AppState, workspace_id: &str) -> AppResult<()> {
-    let ws = { state.db.lock().get_workspace(workspace_id)? };
+    archive_workspace_with(&state.db, &state.chat.procs, workspace_id)
+}
+
+/// [`archive_workspace_internal`] on the parts of the state it uses.
+pub(crate) fn archive_workspace_with(
+    db: &parking_lot::Mutex<crate::db::Db>,
+    procs: &Arc<crate::talk_procs::TalkProcs>,
+    workspace_id: &str,
+) -> AppResult<()> {
+    let ws = { db.lock().get_workspace(workspace_id)? };
     let Some(ws) = ws else { return Ok(()) };
-    let project_path = { state.db.lock().get_project(&ws.project_id)?.map(|p| p.path) };
+    let project_path = { db.lock().get_project(&ws.project_id)?.map(|p| p.path) };
     let Some(project_path) = project_path else { return Ok(()) };
     // Its conversations' Talk checkpoints go first (#958), while the worktree
     // is still there to run git in. Best-effort; a few ref deletions.
-    let threads = state.db.lock().chat_thread_ids(workspace_id).unwrap_or_default();
+    let threads = db.lock().chat_thread_ids(workspace_id).unwrap_or_default();
     if !threads.is_empty() {
         let root = expand_tilde(&project_path);
         let dir = ws
@@ -1465,8 +1474,8 @@ fn archive_workspace_internal(state: &AppState, workspace_id: &str) -> AppResult
             .unwrap_or_else(|| std::path::Path::new(&root));
         crate::talk_checkpoints::prune_threads(dir, &threads);
     }
-    if owns_worktree_on_disk(&state.db, workspace_id, &project_path, ws.worktree_path.as_deref()) {
-        crate::claude_hooks::remove_for_workspace(&state.db, workspace_id, ws.worktree_path.as_deref());
+    if owns_worktree_on_disk(db, workspace_id, &project_path, ws.worktree_path.as_deref()) {
+        crate::claude_hooks::remove_for_workspace(db, workspace_id, ws.worktree_path.as_deref());
         if let Some(wt) = &ws.worktree_path {
             let _ = crate::git_ops::delete_worktree(
                 std::path::Path::new(&project_path),
@@ -1478,9 +1487,9 @@ fn archive_workspace_internal(state: &AppState, workspace_id: &str) -> AppResult
             }
         }
     }
-    state.db.lock().archive_workspace(workspace_id)?;
+    db.lock().archive_workspace(workspace_id)?;
     // Its conversations' background processes stop (#1160), off this thread.
-    let procs = std::sync::Arc::clone(&state.chat.procs);
+    let procs = std::sync::Arc::clone(procs);
     std::thread::spawn(move || {
         for thread in threads {
             procs.close_thread(&thread);
@@ -1522,6 +1531,17 @@ pub async fn logbook_summary(
         .db
         .lock()
         .logbook_summary(&scope_type, scope_id.as_deref(), &from, &to)
+}
+
+/// A ship-nothing mission's findings (#1238): its newest report and how many
+/// came before it; `None` until its director files one. Free, like the
+/// mission itself (owner, 2026-12-19). Reports outlive the workspace.
+#[tauri::command]
+pub async fn get_mission_findings(
+    state: State<'_, AppState>,
+    mission_id: String,
+) -> AppResult<Option<crate::findings::MissionFindings>> {
+    crate::findings::latest(&state.db.lock(), &mission_id)
 }
 
 /// Local + remote-tracking branches for the workspace creator's base picker.

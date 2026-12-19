@@ -5323,6 +5323,38 @@ impl ChatEngine {
         crate::chat_history::row_tool_name(&stored)
     }
 
+    /// `submit_findings` (#1238): store the report for `mission_id` (the
+    /// ship-nothing mission the turn offered the tool for) and announce it.
+    /// `None`: the tool wasn't offered here, so nothing is stored.
+    fn submit_findings(
+        &self,
+        app: &AppHandle,
+        mission_id: Option<&str>,
+        workspace_id: &str,
+        thread_id: &str,
+        input: &serde_json::Value,
+    ) -> (String, bool) {
+        let Some(mission_id) = mission_id else {
+            return ("submit_findings is only for a mission that ships nothing; nothing was stored.".to_string(), false);
+        };
+        let known = crate::secret_scan::known_secrets_from(&crate::settings::load_settings().unwrap_or_default());
+        let db = self.db.lock();
+        let row = match crate::findings::submit(&db, &known, mission_id, workspace_id, thread_id, input) {
+            Ok(row) => row,
+            Err(why) => return (why, false),
+        };
+        let earlier = db.latest_mission_findings(mission_id).ok().flatten().map(|(_, n)| n).unwrap_or(0);
+        drop(db);
+        let _ = app.emit(crate::findings::FINDINGS_EVENT, &crate::findings::FindingsEvent {
+            mission_id: row.mission_id.clone(),
+            workspace_id: row.workspace_id.clone(),
+            thread_id: row.thread_id.clone(),
+            findings_id: row.id.clone(),
+            verdict: row.verdict.clone(),
+        });
+        (crate::findings::stored_message(&row, earlier), true)
+    }
+
     /// `max_limit`: the most one call returns ([`RECALL_MAX_LIMIT`]; on a v2
     /// turn, under the per-result cap, so its stored copy is never cut).
     fn recall_tool_output(&self, thread_id: &str, input: &serde_json::Value, max_limit: usize) -> (String, bool) {
@@ -6228,6 +6260,8 @@ impl ChatEngine {
         // changes in every mode. A mission that can't be read is treated as
         // one: the posture never loosens on an error.
         let ships_nothing = crate::permissions::mission_ships_nothing(&mission);
+        // Its director may file the mission's findings (#1238).
+        let findings_mission: Option<String> = crate::findings::offered(&mission).map(|m| m.id.clone());
         let sandbox_roots: Option<Vec<String>> = mission.ok().flatten().and_then(|m| {
             crate::orchestrator::sandbox::sandbox_write_roots(&m.git_isolation, &m.exec_isolation, &request.workspace_path)
         });
@@ -6439,6 +6473,11 @@ impl ChatEngine {
         // Reading and stopping a background process, on the same terms
         // (#1160): they read or end what the conversation started.
         tools.extend(crate::talk_procs::proc_tools());
+        // `submit_findings`, on the same terms, only where the mission ships
+        // nothing (#1238): it runs nothing, and stores the report.
+        if findings_mission.is_some() {
+            tools.push(crate::findings::tool_definition());
+        }
         // `Skill`, on the same terms: offered whenever the worktree has a
         // skill, whatever this message names, so the tool list holds.
         if !skill_catalogue.is_empty() {
@@ -7160,7 +7199,12 @@ impl ChatEngine {
                     && pre_refused.is_none()
                     && skill_refusal.is_none()
                     && bad_input.is_none()
-                    && !(mcp_off || is_agent || is_skill || u.name == RECALL_TOOL_NAME || crate::talk_procs::is_proc_tool(&u.name));
+                    && !(mcp_off
+                        || is_agent
+                        || is_skill
+                        || u.name == RECALL_TOOL_NAME
+                        || u.name == crate::findings::SUBMIT_FINDINGS_TOOL
+                        || crate::talk_procs::is_proc_tool(&u.name));
                 let first = if gated { check().await } else { None };
                 if let Some(card) = first {
                     let ask = |c: ToolCard| self.approvals.await_card(&app, &request.workspace_id, &request.thread_id, &u.id, c, mode);
@@ -7290,6 +7334,8 @@ impl ChatEngine {
                     self.recall_tool_output(&request.thread_id, &u.input, max_limit)
                 } else if crate::talk_procs::is_proc_tool(&u.name) {
                     self.proc_tool(&app, &request.thread_id, &u.name, &u.input).await
+                } else if u.name == crate::findings::SUBMIT_FINDINGS_TOOL {
+                    self.submit_findings(&app, findings_mission.as_deref(), &request.workspace_id, &request.thread_id, &u.input)
                 } else if is_skill {
                     crate::skills::run_skill_tool(&skill_catalogue, &invoked_names, &mut skill_scope, &u.input)
                 } else if let Some(refusal) = crate::mcp::is_mcp_tool(&u.name)
