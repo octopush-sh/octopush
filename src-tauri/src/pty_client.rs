@@ -235,6 +235,13 @@ enum Sink {
 /// from `u64::MAX`, not the session's own counter.
 const DISK_REPLAY_SEQS: u64 = u64::MAX / 2;
 
+/// Whether a `data` chunk numbered `seq` comes from the daemon's disk log.
+/// Only an attach's replay sends one, so it is always history: live output
+/// carries the session's own counter, which starts at 0 for every shell.
+pub(crate) fn from_disk_log(seq: u64) -> bool {
+    seq >= DISK_REPLAY_SEQS
+}
+
 /// Numbers every attach ([`Subscriber::token`]).
 static NEXT_SUBSCRIBER: AtomicU64 = AtomicU64::new(1);
 

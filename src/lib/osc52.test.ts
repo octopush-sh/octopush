@@ -6,6 +6,7 @@ import {
   OSC52_MAX_BASE64,
   OSC52_MIN_INTERVAL_MS,
 } from "./osc52";
+import { isTypedInput } from "./xtermReports";
 
 /** base64 of the UTF-8 bytes — how a program encodes an OSC 52 payload. */
 function b64(text: string): string {
@@ -148,6 +149,73 @@ describe("attachOsc52Clipboard — against the real xterm", () => {
     expect(answers.map((a) => a.data)).toEqual(["\x1b[?1;2c", "\x1b[2;1R"]);
     expect(answers.every((a) => !a.marked)).toBe(true);
     expect(h.copies).toEqual([]);
+    h.cleanup();
+  });
+
+  /** What reaches the PTY from `term`: everything xterm sends through
+   *  `onData`, less what TerminalPane holds back there (its answers while
+   *  marked history is parsed; keys and pastes always go). */
+  function ptyOf(term: Terminal, bridge: { inMarkedHistory(): boolean }) {
+    const pty: string[] = [];
+    term.onData((data) => {
+      if (!isTypedInput(data) && bridge.inMarkedHistory()) return;
+      pty.push(data);
+    });
+    return pty;
+  }
+
+  it("keeps a fresh shell's answers to an earlier life's queries out, and answers its own at once (#1795)", async () => {
+    // Opened, so xterm answers colour queries too (they need its theme).
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const h = harness();
+    h.term.open(host);
+    const answers: string[] = [];
+    h.term.onData((d) => answers.push(d));
+    const pty = ptyOf(h.term, h.bridge);
+    // A restored terminal whose earlier life ran tmux: the backend tags the
+    // log the new shell's attach replays as exact history. In it, the
+    // queries tmux sent: foreground and background colour (OSC 10/11),
+    // synchronized output (DECRQM 2026), device attributes (DA1, DA2).
+    h.bridge.write(enc("user@host:~$ tmux\r\n\x1b]10;?\x1b\\\x1b]11;?\x07"), true, true);
+    h.bridge.write(enc("\x1b[?2026$p\x1b[c\x1b[>c[detached]\r\n"), true, true);
+    // The new shell's own start-up, live: it asks for the background colour.
+    h.bridge.write(enc("\x1b]11;?\x07$ "), false);
+    await parsed();
+    // xterm answered all six queries; only the live one reached the shell.
+    expect(answers).toHaveLength(6);
+    expect(answers[0]).toMatch(/^\x1b\]10;rgb:/);
+    expect(answers[1]).toMatch(/^\x1b\]11;rgb:/);
+    expect(answers[2]).toBe("\x1b[?2026;2$y");
+    expect(answers[3]).toMatch(/^\x1b\[\?[\d;]*c$/);
+    expect(answers[4]).toMatch(/^\x1b\[>[\d;]*c$/);
+    expect(pty).toEqual([answers[5]]);
+    expect(pty[0]).toMatch(/^\x1b\]11;rgb:/);
+    expect(h.bridge.inMarkedHistory()).toBe(false);
+    h.cleanup();
+    host.remove();
+  });
+
+  it("holds the gate for history xterm parses at once, right after a key (#1795)", async () => {
+    // After a key or a paste xterm parses the next write inside the write
+    // call itself (to cut input latency): a history chunk that arrives then
+    // (a reconnect a keypress set off replays the output missed meanwhile)
+    // must still have its answers and its OSC 52 kept back.
+    const h = harness();
+    const answers: string[] = [];
+    h.term.onData((d) => answers.push(d));
+    const pty = ptyOf(h.term, h.bridge);
+    h.term.input("x", true);
+    h.bridge.write(enc(`\x1b[c${osc52("stale")}`), true, true);
+    // Parsed inside the call: xterm's answer is already out.
+    expect(answers).toEqual(["x", "\x1b[?1;2c"]);
+    expect(pty).toEqual(["x"]);
+    expect(h.copies).toEqual([]);
+    expect(h.bridge.inMarkedHistory()).toBe(false);
+    // The gate is open again: a live program's query is answered.
+    h.bridge.write(enc("\x1b[c"), false);
+    await parsed();
+    expect(pty).toEqual(["x", "\x1b[?1;2c"]);
     h.cleanup();
   });
 
