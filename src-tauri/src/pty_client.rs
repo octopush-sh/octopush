@@ -92,13 +92,54 @@ fn parse_foreground_job(v: &Value) -> Option<ForegroundJob> {
     })
 }
 
-/// The compatible additions a `version` response lists; none for a daemon
-/// that predates the list.
+/// The compatible additions a `version` response says the daemon has: the
+/// ones it lists (none from a daemon that predates the list), and
+/// [`FEATURE_REPLAY_DONE`] for a daemon that doesn't list it but whose
+/// version shows it sends the marker ([`sends_replay_done_by_version`]).
 fn parse_features(resp: &Value) -> Vec<String> {
-    resp["features"]
+    let mut features: Vec<String> = resp["features"]
         .as_array()
         .map(|a| a.iter().filter_map(|f| f.as_str().map(str::to_string)).collect())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if !features.iter().any(|f| f == FEATURE_REPLAY_DONE) && sends_replay_done_by_version(resp["version"].as_str()) {
+        features.push(FEATURE_REPLAY_DONE.to_string());
+    }
+    features
+}
+
+/// The first release whose daemon ends every attach's replay with
+/// `replay_done` (#1795). Its `cmd_attach` sends the marker after every
+/// replay it answers; the one attach that gets none is for a terminal the
+/// daemon doesn't know, which replays nothing. Daemons listed the marker
+/// only from v0.4.209 (`foreground_job`, which implies it, from v0.4.174),
+/// so one left running from v0.4.88–v0.4.173 is known by its version alone:
+/// without that, the history of every pane reattached to it reached the
+/// shell's prompt as xterm's answers to the queries in it.
+///
+/// Daemons before v0.4.211 queued an attach's replay after releasing their
+/// lock (#1746), so a live chunk the shell printed at that moment can reach
+/// the app ahead of the history, before `replay_done`, and is then tagged
+/// as history: xterm's answers to a query in it are dropped once. The
+/// marker always comes, so live output is never held back for good.
+const REPLAY_DONE_SINCE: (u64, u64, u64) = (0, 4, 88);
+
+/// Whether a daemon whose `version` answer names `version` sends
+/// `replay_done` after every replay: a plain `MAJOR.MINOR.PATCH` of
+/// [`REPLAY_DONE_SINCE`] or later. Anything else (absent, `test`, a
+/// pre-release suffix, a dev build from before the bump) is not counted on.
+fn sends_replay_done_by_version(version: Option<&str>) -> bool {
+    let Some(version) = version else { return false };
+    let mut parts = version.split('.').map(|p| {
+        if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+            p.parse::<u64>().ok()
+        } else {
+            None
+        }
+    });
+    let (Some(Some(major)), Some(Some(minor)), Some(Some(patch)), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    (major, minor, patch) >= REPLAY_DONE_SINCE
 }
 
 /// The terminals a `list_terminals` answer names.
@@ -234,6 +275,13 @@ enum Sink {
 /// Seqs from here up are the daemon's disk-log replay chunks, numbered down
 /// from `u64::MAX`, not the session's own counter.
 const DISK_REPLAY_SEQS: u64 = u64::MAX / 2;
+
+/// Whether a `data` chunk numbered `seq` comes from the daemon's disk log.
+/// Only an attach's replay sends one, so it is always history: live output
+/// carries the session's own counter, which starts at 0 for every shell.
+pub(crate) fn from_disk_log(seq: u64) -> bool {
+    seq >= DISK_REPLAY_SEQS
+}
 
 /// Numbers every attach ([`Subscriber::token`]).
 static NEXT_SUBSCRIBER: AtomicU64 = AtomicU64::new(1);
@@ -615,10 +663,11 @@ impl DaemonClient {
     }
 
     /// Whether this daemon is known to end every replay with `replay_done`
-    /// ([`features_mark_replay_end`]). False for a daemon that predates the
-    /// feature list, and when it can't be asked right now: then a reattach's
-    /// output stays tagged as history for good and nothing can tell where the
-    /// history ended.
+    /// ([`features_mark_replay_end`], its version included:
+    /// [`REPLAY_DONE_SINCE`]). False for a daemon from before v0.4.88 that
+    /// lists neither feature, and when it can't be asked right now: then a
+    /// reattach's output stays tagged as history for good and nothing can
+    /// tell where the history ended.
     pub fn marks_replay_end(&self) -> bool {
         self.daemon_features().is_ok_and(|f| features_mark_replay_end(&f))
     }
@@ -1454,8 +1503,41 @@ mod tests {
 
         let v = serde_json::json!({"type": "version", "protocol_version": 2, "features": ["foreground_job"]});
         assert_eq!(parse_features(&v), vec![FEATURE_FOREGROUND_JOB.to_string()]);
-        let old = serde_json::json!({"type": "version", "protocol_version": 2, "version": "0.4.171"});
+        let old = serde_json::json!({"type": "version", "protocol_version": 2, "version": "0.4.87"});
         assert!(parse_features(&old).is_empty());
+    }
+
+    /// #1795: a daemon from v0.4.88 on sends `replay_done` after every
+    /// replay, whether or not it lists it (it listed it only from v0.4.209),
+    /// so its version alone says so; one from before, or whose version can't
+    /// be read as a plain release, is not counted on. What a daemon lists
+    /// counts as before.
+    #[test]
+    fn knows_by_its_version_that_a_daemon_ends_its_replay() {
+        let marks = |version: serde_json::Value, features: &[&str]| {
+            let answer = serde_json::json!({"type": "version", "protocol_version": 2, "version": version, "features": features});
+            features_mark_replay_end(&parse_features(&answer))
+        };
+        assert!(!marks("0.4.87".into(), &[]));
+        assert!(marks("0.4.88".into(), &[]));
+        assert!(marks("0.4.173".into(), &[]));
+        assert!(marks("0.5.0".into(), &[]));
+        assert!(marks("1.0.0".into(), &[]));
+        assert!(!marks("0.3.999".into(), &[]));
+        for unread in ["test", "", "0.4", "0.4.88.1", "0.4.88-beta.1", "v0.4.88", "0.4.x", "0.4.+88", "0..88"] {
+            assert!(!marks(unread.into(), &[]), "{unread:?}");
+        }
+        assert!(!marks(serde_json::Value::Null, &[]));
+        assert!(!marks(88.into(), &[]));
+        // The list counts whatever the version says.
+        assert!(marks("test".into(), &["replay_done"]));
+        assert!(marks("0.4.87".into(), &["foreground_job"]));
+        assert!(!marks("0.4.87".into(), &["something_else"]));
+        // Inferred once, never listed twice.
+        let answer = serde_json::json!({"version": "0.4.209", "features": ["foreground_job", "replay_done"]});
+        assert_eq!(parse_features(&answer), ["foreground_job", "replay_done"]);
+        let answer = serde_json::json!({"version": "0.4.120"});
+        assert_eq!(parse_features(&answer), [FEATURE_REPLAY_DONE]);
     }
 
     /// A connection's features are kept for that connection only, and only
