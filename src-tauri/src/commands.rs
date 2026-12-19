@@ -5052,11 +5052,15 @@ fn terminal_session_options(
 /// ship nothing, in the app or through `octopush-mcp`, reaches terminals
 /// already open, attached or not. A terminal whose barrier can't be set up
 /// is stopped rather than left running outside it. Talk's own shells and
-/// background commands keep their own rules.
+/// background commands keep their own rules. Then each terminal's proof is
+/// judged (#1787, `PtyManager::judge_proofs`): a shell that hasn't reported
+/// after its startup files, or that an exec replaced, gets its pane's line,
+/// and nothing more.
 pub(crate) fn restart_unheld_terminals(app: &AppHandle) {
     use tauri::Manager;
     let state = app.state::<AppState>();
     let Ok(live) = state.pty.lock().list_live_sessions() else { return };
+    let running: std::collections::HashSet<String> = live.iter().filter(|t| t.running).map(|t| t.id.clone()).collect();
     let talk = |id: &str| id.starts_with("talk-") || id.starts_with("talkproc-");
     for t in live.into_iter().filter(|t| t.running && !talk(&t.id)) {
         let ws = state.db.lock().workspace_for_terminal(&t.id).ok().flatten();
@@ -5074,6 +5078,7 @@ pub(crate) fn restart_unheld_terminals(app: &AppHandle) {
             tracing::warn!(terminal = %t.id, error = %e, "a terminal opened before its mission came to ship nothing wasn't restarted");
         }
     }
+    state.pty.lock().judge_proofs(app.clone(), &running);
 }
 
 /// The barrier environment a live terminal of workspace `ws` must be

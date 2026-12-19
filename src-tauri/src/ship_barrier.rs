@@ -40,6 +40,12 @@
 //!   sweep is `commands::restart_unheld_terminals`), once per posture change
 //!   and never the shell the app itself put behind it unless the OS says it
 //!   started outside ([`Ledger`], #1713, #1720).
+//! - **Each terminal proves it** (#1787): a zsh terminal's last startup
+//!   file reports what it left through a private terminal sequence carrying
+//!   the spawn's nonce ([`zsh_finish`], [`NONCE_ENV`]), the PTY reader scans
+//!   for it ([`ReportScanner`]), and the ledger keeps a [`Proof`] per
+//!   terminal, which only ever writes a line in the pane: a proof never
+//!   restarts a terminal.
 //!
 //! The shims live in the app's data folder, one read-only folder per
 //! workspace, checked and rewritten where they differ each time a barrier
@@ -219,7 +225,10 @@ pub fn test_command_env(db: &parking_lot::Mutex<crate::db::Db>, root: &str) -> R
     Ok(env)
 }
 
-/// The `KERN_PROCARGS2` buffer of `pid`. `None` when the OS can't say.
+/// The `KERN_PROCARGS2` buffer of `pid`. `None` when the OS can't say, and
+/// when the buffer comes back exactly `KERN_ARGMAX` long: it may then hold
+/// only the tail of what the process has, which would read as another
+/// layout (#1773 review).
 #[cfg(target_os = "macos")]
 fn procargs(pid: u32) -> Option<Vec<u8>> {
     let pid = libc::c_int::try_from(pid).ok()?;
@@ -236,7 +245,7 @@ fn procargs(pid: u32) -> Option<Vec<u8>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     // SAFETY: the kernel writes at most `size` bytes, the buffer's length.
     let rc = unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0) };
-    if rc != 0 {
+    if rc != 0 || size >= buf.len() {
         return None;
     }
     buf.truncate(size);
@@ -552,6 +561,11 @@ pub struct Ledger {
     /// exec, so it is never spared as the runner again, even if a later exec
     /// runs the runner once more ([`Self::must_restart`]).
     handed_over: parking_lot::Mutex<HashMap<String, u32>>,
+    /// What each terminal's shell proved after its startup files (#1787),
+    /// shared with the PTY readers that scan for its report. Beside the
+    /// rest, never read by [`Self::must_restart`]: a proof never restarts
+    /// a terminal.
+    proofs: Proofs,
 }
 
 impl Ledger {
@@ -565,9 +579,94 @@ impl Ledger {
                 self.spawned.insert(id.to_string(), (bin.to_string(), pid, spawns_runner(shell)));
                 self.spared.get_mut().remove(id);
                 self.handed_over.get_mut().remove(id);
+                self.watch(id, env, pid, spawns_runner(shell));
             }
             None => self.forget(id),
         }
+    }
+
+    /// Wait for the report of terminal `id`'s new shell `pid`, which `env`
+    /// gives its nonce ([`NONCE_ENV`]), forgetting the last shell's proof.
+    /// Its wait begins now, or, spawned as the setup runner, once the runner
+    /// no longer leads its session ([`Self::judge_proofs`]), so a long setup
+    /// script is never called unproven. A spawn without a nonce expects no
+    /// report.
+    fn watch(&self, id: &str, env: &HashMap<String, String>, pid: u32, runner: bool) {
+        let mut proofs = self.proofs.lock();
+        match env.get(NONCE_ENV).filter(|n| !n.is_empty()) {
+            Some(nonce) => {
+                let since = (!runner).then(std::time::Instant::now);
+                proofs.insert(id.to_string(), Proving { pid, nonce: nonce.clone(), proof: Proof::Waiting, since });
+            }
+            None => {
+                proofs.remove(id);
+            }
+        }
+    }
+
+    /// The proofs, for the PTY readers that scan for the reports.
+    pub fn proofs(&self) -> Proofs {
+        std::sync::Arc::clone(&self.proofs)
+    }
+
+    /// Terminal `id`'s proof, if one is kept.
+    #[cfg(test)]
+    pub(crate) fn proof(&self, id: &str) -> Option<Proof> {
+        self.proofs.lock().get(id).map(|p| p.proof)
+    }
+
+    /// Wait for the report of terminal `id`, reattached as the shell `pid`
+    /// (after the app restarted, or a pane opened again), whose first
+    /// environment the OS shows as `env`: the nonce there is the one to
+    /// scan the replayed output for. A shell already watched keeps its
+    /// proof. With no nonce to match (a shell from before this build, or an
+    /// environment the OS doesn't show), nothing it prints proves it, and
+    /// it reads `Unproven` once its wait is over. The wait begins once the
+    /// shell reads as anything but the setup runner. Returns the nonce.
+    pub fn reattached(&self, id: &str, pid: u32, env: Option<Vec<String>>) -> Option<String> {
+        let mut proofs = self.proofs.lock();
+        if let Some(p) = proofs.get(id).filter(|p| p.pid == pid) {
+            return Some(p.nonce.clone()).filter(|n| !n.is_empty());
+        }
+        let key = format!("{NONCE_ENV}=");
+        let nonce = env.unwrap_or_default().iter().find_map(|e| e.strip_prefix(key.as_str()).map(str::to_string)).unwrap_or_default();
+        proofs.insert(id.to_string(), Proving { pid, nonce: nonce.clone(), proof: Proof::Waiting, since: None });
+        Some(nonce).filter(|n| !n.is_empty())
+    }
+
+    /// Judge each proof of a terminal the daemon still runs (`running`) at
+    /// `now`, the OS showing each shell as `seen` ([`seen`]), and say what
+    /// changed: a shell whose first environment reads and no longer holds
+    /// its nonce was replaced by an exec (never when the OS doesn't show
+    /// it: then nothing changes); one still waiting past [`PROOF_WAIT`] is
+    /// unproven, its wait begun once it no longer runs the setup runner.
+    /// Nothing here restarts a terminal, or is read by
+    /// [`Self::must_restart`].
+    pub fn judge_proofs(&self, now: std::time::Instant, running: impl Fn(&str) -> bool, seen: impl Fn(u32) -> Seen) -> Vec<ProofNote> {
+        let mut notes = Vec::new();
+        for (id, p) in self.proofs.lock().iter_mut() {
+            if p.proof == Proof::Replaced || !running(id.as_str()) {
+                continue;
+            }
+            let shown = seen(p.pid);
+            let want = format!("{NONCE_ENV}={}", p.nonce);
+            if !p.nonce.is_empty() && shown.env.as_ref().is_some_and(|env| !env.is_empty() && !env.contains(&want)) {
+                p.proof = Proof::Replaced;
+                notes.push(ProofNote { id: id.clone(), state: p.proof.name(), missing: None, push_held: false, late: false });
+                continue;
+            }
+            if p.proof != Proof::Waiting {
+                continue;
+            }
+            if p.since.is_none() && shown.runner == Some(false) {
+                p.since = Some(now);
+            }
+            if p.since.is_some_and(|since| now.saturating_duration_since(since) >= PROOF_WAIT) {
+                p.proof = Proof::Unproven;
+                notes.push(ProofNote { id: id.clone(), state: p.proof.name(), missing: None, push_held: false, late: false });
+            }
+        }
+        notes
     }
 
     /// Read the shell just noted for terminal `id` as `pid` once, right after
@@ -621,6 +720,7 @@ impl Ledger {
         self.warned.get_mut().remove(id);
         self.spared.get_mut().remove(id);
         self.handed_over.get_mut().remove(id);
+        self.proofs.lock().remove(id);
     }
 
     /// Whether terminal `id`, whose process the PTY daemon names `pid`, must
@@ -914,7 +1014,9 @@ impl Barrier {
     /// files after that, and they can put PATH back in their own order or
     /// export a token again; a zsh (the macOS default) starts through
     /// [`zsh_files`] (`ZDOTDIR`), which runs the user's own files and then
-    /// puts the shims first again and unsets the tokens.
+    /// puts the shims first again, unsets the tokens and reports
+    /// ([`zsh_finish`]). The report's nonce is the spawn's own, added by
+    /// `PtyManager` ([`NONCE_ENV`]), not here.
     pub fn terminal_env(&self, path: &str) -> HashMap<String, String> {
         let count = std::env::var("GIT_CONFIG_COUNT").ok();
         let mut env: HashMap<String, String> = self.env(path, count.as_deref()).into_iter().collect();
@@ -998,6 +1100,12 @@ impl BarrierReport {
     /// What is missing, as the end of a refusal (`None` when nothing is).
     /// Pure.
     pub fn missing(&self) -> Option<String> {
+        let held = and_list(&self.parts())?;
+        Some(format!("doesn't hold the process barrier after it was set: {held} (a variable marked readonly can't be changed)"))
+    }
+
+    /// Each thing missing, in words. Pure.
+    fn parts(&self) -> Vec<String> {
         let mut parts = Vec::new();
         if !self.shims_first {
             parts.push("its PATH doesn't start with the shims".to_string());
@@ -1013,13 +1121,241 @@ impl BarrierReport {
         if !self.rewrite {
             parts.push("git's push rewrite is missing".to_string());
         }
-        let held = match parts.as_slice() {
-            [] => return None,
-            [one] => one.clone(),
-            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-        };
-        Some(format!("doesn't hold the process barrier after it was set: {held} (a variable marked readonly can't be changed)"))
+        parts
     }
+}
+
+/// `parts` as one phrase: `a`, `a and b`, `a, b and c`; `None` when empty.
+/// Pure.
+fn and_list(parts: &[String]) -> Option<String> {
+    match parts {
+        [] => None,
+        [one] => Some(one.clone()),
+        [rest @ .., last] => Some(format!("{} and {last}", rest.join(", "))),
+    }
+}
+
+/// What a terminal's shell reported about its barrier after its startup
+/// files (#1787, [`zsh_finish`]): [`BarrierReport`]'s fields and whether
+/// `GIT_SSH_COMMAND` names the ssh shim.
+#[derive(Debug, PartialEq)]
+pub struct TerminalReport {
+    pub held: BarrierReport,
+    pub ssh: bool,
+}
+
+impl TerminalReport {
+    /// The report in a sequence's body, `<nonce>:<shims first 0|1>:<tokens
+    /// set>:<askpass 0|1>:<push rewrite 0|1>:<ssh 0|1>`, when it carries
+    /// `nonce` (never an empty one) and every field reads. Pure.
+    fn parse(body: &[u8], nonce: &str) -> Option<Self> {
+        let body = std::str::from_utf8(body).ok()?;
+        let mut fields = body.split(':');
+        if nonce.is_empty() || fields.next()? != nonce {
+            return None;
+        }
+        let flag = |s: &str| match s {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => None,
+        };
+        let shims_first = flag(fields.next()?)?;
+        let tokens: u32 = fields.next().filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))?.parse().ok()?;
+        let askpass = flag(fields.next()?)?;
+        let rewrite = flag(fields.next()?)?;
+        let ssh = flag(fields.next()?)?;
+        if fields.next().is_some() {
+            return None;
+        }
+        Some(Self { held: BarrierReport { shims_first, tokens, askpass, rewrite }, ssh })
+    }
+
+    /// What is missing, in words (`None` when nothing is): the end of the
+    /// pane's line, "after this shell's startup files, …". Pure.
+    pub fn missing(&self) -> Option<String> {
+        let mut parts = self.held.parts();
+        if !self.ssh {
+            parts.push("GIT_SSH_COMMAND isn't the ssh shim".to_string());
+        }
+        and_list(&parts)
+    }
+
+    /// Whether a `git push` is still refused there: by the git shim, first
+    /// on PATH, or by the push rewrite with `GIT_SSH_COMMAND` in place. Pure.
+    fn push_held(&self) -> bool {
+        self.held.shims_first || (self.held.rewrite && self.ssh)
+    }
+}
+
+/// The start of a terminal's report: the setup runner's private OSC
+/// (`workspace_setup::EXIT_OSC`, which xterm doesn't draw) with a `barrier=`
+/// body, ended by BEL or ST.
+const REPORT_HEAD: &[u8] = b"\x1b]6973;barrier=";
+
+/// The most of an unfinished report the scanner keeps between chunks.
+const REPORT_MAX: usize = 256;
+
+/// Reads a terminal's report ([`TerminalReport`]) out of its output, chunk
+/// by chunk, as the PTY reader gets it (#1787): a sequence split across
+/// chunks is joined (at most [`REPORT_MAX`] bytes kept), one with another
+/// nonce or that doesn't read is skipped, and only the first report with
+/// this scanner's nonce is taken; every later one is ignored, so a program
+/// in the terminal that prints a report can't overturn the shell's own.
+#[derive(Debug)]
+pub struct ReportScanner {
+    nonce: String,
+    tail: Vec<u8>,
+    done: bool,
+}
+
+impl ReportScanner {
+    pub fn new(nonce: &str) -> Self {
+        Self { nonce: nonce.to_string(), tail: Vec::new(), done: false }
+    }
+
+    /// The report in `bytes`, with what the last chunks left unfinished,
+    /// the first time one with this nonce reads. Pure.
+    pub fn feed(&mut self, bytes: &[u8]) -> Option<TerminalReport> {
+        if self.done {
+            return None;
+        }
+        let mut buf = std::mem::take(&mut self.tail);
+        buf.extend_from_slice(bytes);
+        let mut from = 0;
+        while let Some(at) = buf[from..].windows(REPORT_HEAD.len()).position(|w| w == REPORT_HEAD).map(|i| from + i) {
+            let body = at + REPORT_HEAD.len();
+            let Some(end) = buf[body..].iter().position(|b| *b == 0x07 || *b == 0x1b).map(|i| body + i) else {
+                // Unfinished: kept for the next chunk, unless it is already
+                // longer than any report.
+                if buf.len() - at <= REPORT_MAX {
+                    self.tail = buf[at..].to_vec();
+                }
+                return None;
+            };
+            if let Some(report) = TerminalReport::parse(&buf[body..end], &self.nonce) {
+                self.done = true;
+                return Some(report);
+            }
+            from = end;
+        }
+        // The first bytes of a head the next chunk may finish.
+        let keep = buf.len().saturating_sub(REPORT_HEAD.len() - 1).max(from);
+        self.tail = buf[keep..].to_vec();
+        None
+    }
+}
+
+/// How long a terminal's shell has to report after its spawn (or, for the
+/// setup terminal, after its runner hands over) before the pane says it
+/// isn't proven (#1787).
+pub const PROOF_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What a ship-nothing terminal's shell proved about its barrier once its
+/// startup files ran (#1787). It never restarts a terminal: a restart would
+/// run the same files and end the same way. It only writes the pane's line
+/// (`pty://barrier`, [`ProofNote`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Proof {
+    /// No report yet, and its wait isn't over (or hasn't begun: the setup
+    /// runner still leads its session).
+    Waiting,
+    /// Its first report: shims first, no token, the refuser, the push
+    /// rewrite and the ssh shim in place.
+    Proven,
+    /// Its first report names something missing.
+    Fell,
+    /// No report within [`PROOF_WAIT`]: a shell with no finish step (bash,
+    /// sh, fish), a zsh whose user turned its startup files off
+    /// (`unsetopt rcs`) or exec'd another program, or a shell from before
+    /// the app restarted whose report can't be matched.
+    Unproven,
+    /// The shell's first environment reads and no longer holds its nonce:
+    /// something exec'd over it.
+    Replaced,
+}
+
+impl Proof {
+    /// The state's name on `pty://barrier`.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::Proven => "proven",
+            Self::Fell => "fell",
+            Self::Unproven => "unproven",
+            Self::Replaced => "replaced",
+        }
+    }
+}
+
+/// One terminal's proof: the shell it is for, the nonce its report must
+/// carry, where it stands, and when its wait began.
+#[derive(Debug)]
+pub struct Proving {
+    pid: u32,
+    nonce: String,
+    proof: Proof,
+    since: Option<std::time::Instant>,
+}
+
+/// Every terminal's proof, by terminal id: kept by the [`Ledger`] and
+/// shared with the PTY readers that scan for the reports.
+pub type Proofs = std::sync::Arc<parking_lot::Mutex<HashMap<String, Proving>>>;
+
+/// `pty://barrier`'s payload (#1787): terminal `id`'s proof changed to
+/// `state` ([`Proof::name`]). `missing` says what a `fell` shell lacks
+/// ([`TerminalReport::missing`]); `pushHeld` whether a `git push` is still
+/// refused there; `late` that a `proven` came after `unproven`.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct ProofNote {
+    pub id: String,
+    pub state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing: Option<String>,
+    #[serde(rename = "pushHeld")]
+    pub push_held: bool,
+    pub late: bool,
+}
+
+/// The note for terminal `id`'s report, read by its scanner for `nonce`:
+/// the first report of the shell the proof is for proves it or says it
+/// fell, and a later one after `Unproven` settles it. A report of a shell
+/// replaced since (another nonce), or once it stands proven, fell or was
+/// replaced, changes nothing.
+pub fn reported(proofs: &Proofs, id: &str, nonce: &str, report: &TerminalReport) -> Option<ProofNote> {
+    let mut all = proofs.lock();
+    let p = all.get_mut(id).filter(|p| !p.nonce.is_empty() && p.nonce == nonce)?;
+    let late = match p.proof {
+        Proof::Waiting => false,
+        Proof::Unproven => true,
+        Proof::Proven | Proof::Fell | Proof::Replaced => return None,
+    };
+    let missing = report.missing();
+    p.proof = if missing.is_none() { Proof::Proven } else { Proof::Fell };
+    Some(ProofNote { id: id.to_string(), state: p.proof.name(), missing, push_held: report.push_held(), late })
+}
+
+/// What the OS shows of a terminal's shell for its proof
+/// ([`Ledger::judge_proofs`]).
+#[derive(Debug, Default)]
+pub struct Seen {
+    /// Its first environment; `None` when the OS doesn't say, or the
+    /// process no longer leads its session (it ended, or the pid is now
+    /// another's).
+    pub env: Option<Vec<String>>,
+    /// Whether it still runs the app's setup runner ([`is_runner`]);
+    /// `None` when the OS doesn't show what it runs.
+    pub runner: Option<bool>,
+}
+
+/// [`Seen`] of the shell `pid`, from one read of what it runs
+/// ([`image_of`]).
+pub fn seen(pid: u32) -> Seen {
+    if session_of(pid) != Some(pid) {
+        return Seen::default();
+    }
+    let image = image_of(pid);
+    let runner = image.args.is_some().then(|| is_runner(pid, &image, &crate::workspace_setup::runner_path()));
+    Seen { env: image.env, runner }
 }
 
 /// The `GIT_CONFIG_*` pairs of the barrier, in order: git's hardening
@@ -1585,6 +1921,18 @@ const ASKPASS_ENV: &str = "OCTOPUSH_SHIP_NOTHING_ASKPASS";
 const SCRIPT_SHELL_KEPT_ENV: &str = "OCTOPUSH_SHIP_NOTHING_SCRIPT_SHELL";
 /// The variable the zsh startup files read `GIT_SSH_COMMAND` from.
 const SSH_KEPT_ENV: &str = "OCTOPUSH_SHIP_NOTHING_SSH";
+/// The variable a terminal's spawn carries its proof's nonce in (#1787):
+/// a fresh one per spawn (`PtyManager`, [`new_nonce`]), which the shell's
+/// report carries back ([`ReportScanner`]) and its finish step unsets. It
+/// stays in the shell's first environment, so the app can match a report
+/// read back after it restarted, and tell an `exec` that replaced the shell
+/// ([`Ledger::judge_proofs`]).
+pub(crate) const NONCE_ENV: &str = "OCTOPUSH_SHIP_NOTHING_NONCE";
+
+/// A fresh proof nonce ([`NONCE_ENV`]).
+pub fn new_nonce() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
 
 /// npm's `script-shell` setting as a variable, which npm, pnpm and Yarn 1
 /// read ahead of any `.npmrc`.
@@ -1621,20 +1969,79 @@ fn zsh_runs_user(file: &str) -> String {
     )
 }
 
+/// The end of zsh's startup ([`zsh_finish`]), with `@NAME@` for what
+/// [`zsh_finish`] fills in. It runs in an anonymous function under zsh's
+/// own options (`emulate -L zsh`), so a user's `setopt` (`nounset`,
+/// `err_exit`, `ksh_arrays`) neither breaks it nor outlives it, and what it
+/// sets is global all the same (`export` is `typeset -gx`). A variable the
+/// user's files made read-only is left as it is and reported: the change is
+/// tried in a subshell first (PATH) or the variable's type read (`(t)`), so
+/// an error never ends the file before its report (#1787).
+const ZSH_FINISH: &str = r#"() {
+builtin emulate -L zsh
+if [[ ${@USER_ZDOTDIR@:-$HOME} == "$HOME" ]]; then builtin unset ZDOTDIR; else builtin export ZDOTDIR=$@USER_ZDOTDIR@; fi
+builtin unset @USER_ZDOTDIR@
+local bin=${@BIN@-} askpass=${@ASKPASS@-} script=${@SCRIPT_SHELL@-} ssh=${@SSH@-} nonce=${@NONCE@-}
+local name key value k v i n found shims=0 tokens=0 refuser=0 rewrite=0 sshed=0
+local -a pairs
+pairs=(@PAIRS@)
+if [[ -n $bin ]] && ( path=("$bin" "${(@)path:#$bin}") ) 2>/dev/null; then path=("$bin" "${(@)path:#$bin}"); builtin export PATH; fi
+for name in @TOKENS@; do [[ ${(tP)name} == *readonly* ]] || builtin unset $name; done
+if [[ -n $askpass && ${(t)GIT_ASKPASS}${(t)SSH_ASKPASS} != *readonly* ]]; then builtin export GIT_ASKPASS=$askpass SSH_ASKPASS=$askpass; fi
+if [[ -n $script && ${(t)@SCRIPT_SHELL_VAR@} != *readonly* ]]; then builtin export @SCRIPT_SHELL_VAR@=$script; fi
+if [[ -n $ssh && ${(t)GIT_SSH_COMMAND} != *readonly* ]]; then builtin export GIT_SSH_COMMAND=$ssh; fi
+for key value in "${pairs[@]}"; do
+  n=${GIT_CONFIG_COUNT:-0}; [[ $n == <-> ]] || n=0
+  found=0; i=0
+  while (( i < n )); do
+    k=GIT_CONFIG_KEY_$i; v=GIT_CONFIG_VALUE_$i
+    if [[ ${(P)k} == "$key" && ${(P)v} == "$value" ]]; then found=1; break; fi
+    i=$(( i + 1 ))
+  done
+  k=GIT_CONFIG_KEY_$n; v=GIT_CONFIG_VALUE_$n
+  if (( ! found )) && [[ ${(t)GIT_CONFIG_COUNT}${(tP)k}${(tP)v} != *readonly* ]]; then builtin export $k=$key $v=$value GIT_CONFIG_COUNT=$(( n + 1 )); fi
+done
+[[ -n $bin && ${PATH%%:*} == "$bin" ]] && shims=1
+for name in @TOKENS@; do [[ -v $name ]] && tokens=$(( tokens + 1 )); done
+[[ -n $askpass && ${GIT_ASKPASS-} == "$askpass" && ${SSH_ASKPASS-} == "$askpass" ]] && refuser=1
+n=${GIT_CONFIG_COUNT:-0}; [[ $n == <-> ]] || n=0
+i=0
+while (( i < n )); do
+  k=GIT_CONFIG_KEY_$i; v=GIT_CONFIG_VALUE_$i
+  [[ ${(P)k} == @REWRITE@ && -z ${(P)v} ]] && rewrite=1
+  i=$(( i + 1 ))
+done
+[[ -n $ssh && ${GIT_SSH_COMMAND-} == "$ssh" ]] && sshed=1
+if [[ -o interactive && -n $nonce ]]; then builtin printf '\033]@OSC@;barrier=%s:%s:%s:%s:%s:%s\007' "$nonce" $shims $tokens $refuser $rewrite $sshed; fi
+[[ ${(t)@NONCE@} == *readonly* ]] || builtin unset @NONCE@
+}
+"#;
+
 /// The end of zsh's startup (`.zlogin` for a login shell, else `.zshrc`):
 /// `ZDOTDIR` back to the user's, the shims first on PATH (once), the
-/// tokens unset, the askpass refuser.
+/// tokens unset, the askpass refuser, the package script shell,
+/// `GIT_SSH_COMMAND` and each entry of the push rewrite the environment
+/// lost ([`git_pairs`]); then, in an interactive shell with a nonce
+/// ([`NONCE_ENV`]), the report of what it left ([`ReportScanner`]), and
+/// the nonce unset. A shell that isn't interactive (a setup script's
+/// `zsh -l -c`, a test command) never reports, so nothing is printed into
+/// a program's output. The literal paths come from the environment, since
+/// one folder serves every workspace; a user file that unsets them leaves a
+/// report that says so.
 fn zsh_finish() -> String {
-    format!(
-        "if [[ ${{{USER_ZDOTDIR}:-$HOME}} == \"$HOME\" ]]; then builtin unset ZDOTDIR; else builtin export ZDOTDIR=${USER_ZDOTDIR}; fi\n\
-         builtin unset {USER_ZDOTDIR}\n\
-         if [[ -n ${BIN_ENV} ]]; then path=(\"${BIN_ENV}\" \"${{(@)path:#${BIN_ENV}}}\"); builtin export PATH; fi\n\
-         builtin unset {} 2>/dev/null\n\
-         if [[ -n ${ASKPASS_ENV} ]]; then builtin export GIT_ASKPASS=${ASKPASS_ENV} SSH_ASKPASS=${ASKPASS_ENV}; fi\n\
-         if [[ -n ${SCRIPT_SHELL_KEPT_ENV} ]]; then builtin export {SCRIPT_SHELL_ENV}=${SCRIPT_SHELL_KEPT_ENV}; fi\n\
-         if [[ -n ${SSH_KEPT_ENV} ]]; then builtin export GIT_SSH_COMMAND=${SSH_KEPT_ENV}; fi\n",
-        SCRUBBED.join(" ")
-    )
+    let pairs: Vec<String> = git_pairs().iter().flat_map(|(k, v)| [sh_quote(k), sh_quote(v)]).collect();
+    ZSH_FINISH
+        .replace("@USER_ZDOTDIR@", USER_ZDOTDIR)
+        .replace("@BIN@", BIN_ENV)
+        .replace("@ASKPASS@", ASKPASS_ENV)
+        .replace("@SCRIPT_SHELL@", SCRIPT_SHELL_KEPT_ENV)
+        .replace("@SCRIPT_SHELL_VAR@", SCRIPT_SHELL_ENV)
+        .replace("@SSH@", SSH_KEPT_ENV)
+        .replace("@NONCE@", NONCE_ENV)
+        .replace("@PAIRS@", &pairs.join(" "))
+        .replace("@TOKENS@", &SCRUBBED.join(" "))
+        .replace("@REWRITE@", &sh_quote(&rewrite_key()))
+        .replace("@OSC@", &crate::workspace_setup::EXIT_OSC.to_string())
 }
 
 /// The zsh startup files a terminal's `ZDOTDIR` names: each runs the user's
@@ -2394,6 +2801,13 @@ mod tests {
         let image = spawned_sleep(&["", "5"], &["PATH=/outside", "OCTOPUSH_SAMPLE=seen"]);
         assert_eq!(image.args, Some(vec![String::new(), "5".to_string()]));
         assert_eq!(image.env, Some(vec!["PATH=/outside".to_string(), "OCTOPUSH_SAMPLE=seen".to_string()]));
+        // Through a 15-byte path, which with its NUL fills two pointers
+        // exactly: no padding follows it (#1773 review).
+        let exact = "/bin/././/sleep";
+        assert_eq!((exact.len() + 1) % std::mem::size_of::<usize>(), 0, "a path that needs no padding");
+        let image = spawned_at(exact, &["", "5"], &["PATH=/outside", "OCTOPUSH_SAMPLE=seen"]);
+        assert_eq!(image.args, Some(vec![String::new(), "5".to_string()]), "through {exact}");
+        assert_eq!(image.env, Some(vec!["PATH=/outside".to_string(), "OCTOPUSH_SAMPLE=seen".to_string()]), "through {exact}");
     }
 
     /// An empty string in a process's first environment is skipped, not its
@@ -2461,8 +2875,13 @@ mod tests {
     /// environment, read once it shows those arguments and the first of
     /// `envs`, then killed.
     fn spawned_sleep(args: &[&str], envs: &[&str]) -> Image {
+        spawned_at("/bin/sleep", args, envs)
+    }
+
+    /// [`spawned_sleep`] through the path `prog`, which names `/bin/sleep`.
+    fn spawned_at(prog: &str, args: &[&str], envs: &[&str]) -> Image {
         use std::ffi::CString;
-        let prog = CString::new("/bin/sleep").unwrap();
+        let prog = CString::new(prog).unwrap();
         let want_args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         let args: Vec<CString> = args.iter().map(|a| CString::new(*a).unwrap()).collect();
         let envs: Vec<CString> = envs.iter().map(|e| CString::new(*e).unwrap()).collect();
@@ -3290,5 +3709,316 @@ mod tests {
             let rc = if how == "login" { "" } else { "1" };
             assert_eq!(last, format!("{}|unset|unset|unset|1|{rc}", r.barrier.bin.display()), "{how}: {text}");
         }
+    }
+
+    /// A terminal's report as its shell prints it ([`zsh_finish`]).
+    fn report_seq(nonce: &str, body: &str) -> String {
+        format!("\x1b]6973;barrier={nonce}:{body}\x07")
+    }
+
+    /// The PTY reader's scanner (#1787): a report reads whole or split
+    /// across chunks anywhere, one byte at a time included; one with another
+    /// nonce, or that doesn't read, is skipped; only the first with the
+    /// scanner's nonce counts, so a program that prints one later can't
+    /// overturn it; an unfinished sequence longer than any report isn't
+    /// kept. Pure.
+    #[test]
+    fn a_terminals_report_is_scanned_once_whatever_the_chunks() {
+        let good = report_seq("n0", "1:0:1:1:1");
+        let r = ReportScanner::new("n0").feed(format!("prompt$ {good}more").as_bytes()).expect("whole");
+        assert_eq!(r.missing(), None);
+        assert!(r.push_held());
+        let text = format!("hello{good}");
+        for cut in 0..text.len() {
+            let mut s = ReportScanner::new("n0");
+            let (a, b) = text.as_bytes().split_at(cut);
+            let got = s.feed(a).or_else(|| s.feed(b));
+            assert!(got.is_some(), "split at {cut}");
+        }
+        let mut s = ReportScanner::new("n0");
+        assert_eq!(text.bytes().filter(|b| s.feed(&[*b]).is_some()).count(), 1, "one byte at a time");
+        // Another nonce is skipped, in the same chunk as this one's.
+        let mut s = ReportScanner::new("n0");
+        assert!(s.feed(report_seq("n1", "1:0:1:1:1").as_bytes()).is_none(), "another nonce");
+        let fell = s.feed(format!("{}{}", report_seq("n1", "1:0:1:1:1"), report_seq("n0", "0:2:1:0:1")).as_bytes()).expect("this nonce's");
+        assert_eq!(fell.missing().as_deref(), Some("its PATH doesn't start with the shims, 2 tokens are still set and git's push rewrite is missing"));
+        assert!(!fell.push_held(), "neither the shims nor the rewrite");
+        assert!(s.feed(good.as_bytes()).is_none(), "a second report is ignored");
+        // Ended by ST as well as BEL.
+        assert!(ReportScanner::new("n0").feed(b"\x1b]6973;barrier=n0:1:0:1:1:1\x1b\\").is_some());
+        for body in ["1:0:1:1", "1:0:1:1:1:1", "2:0:1:1:1", "1:-1:1:1:1", "1:+1:1:1:1", "1::1:1:1", ""] {
+            assert!(ReportScanner::new("n0").feed(report_seq("n0", body).as_bytes()).is_none(), "doesn't read: {body:?}");
+        }
+        assert!(ReportScanner::new("").feed(report_seq("", "1:0:1:1:1").as_bytes()).is_none(), "an empty nonce never matches");
+        // The setup runner's exit report shares the OSC and is no report.
+        assert!(ReportScanner::new("n0").feed(b"\x1b]6973;exit=0\x07").is_none());
+        // Oversized: not kept, and its end alone isn't a report.
+        let mut s = ReportScanner::new("n0");
+        let mut long = b"\x1b]6973;barrier=n0:".to_vec();
+        long.resize(long.len() + REPORT_MAX, b'1');
+        assert!(s.feed(&long).is_none());
+        assert!(s.tail.is_empty(), "an unfinished sequence that long isn't kept");
+        assert!(s.feed(b":0:1:1:1\x07").is_none(), "its end alone");
+        assert!(s.feed(good.as_bytes()).is_some(), "a later whole report still reads");
+        let no_ssh = ReportScanner::new("n0").feed(report_seq("n0", "0:0:1:1:0").as_bytes()).unwrap();
+        assert_eq!(no_ssh.missing().as_deref(), Some("its PATH doesn't start with the shims and GIT_SSH_COMMAND isn't the ssh shim"));
+        assert!(!no_ssh.push_held());
+        let rewrite_only = ReportScanner::new("n0").feed(report_seq("n0", "0:0:1:1:1").as_bytes()).unwrap();
+        assert!(rewrite_only.push_held(), "the push rewrite and the ssh shim still refuse a push");
+    }
+
+    /// A barrier terminal's spawn environment with `nonce`.
+    fn proof_env(nonce: &str) -> HashMap<String, String> {
+        [(BIN_ENV.to_string(), "/data/ship-nothing/ws-1".to_string()), (NONCE_ENV.to_string(), nonce.to_string())].into()
+    }
+
+    /// What the OS shows of a shell that started with `nonce` and no longer
+    /// runs the setup runner.
+    fn shows(nonce: &str) -> impl Fn(u32) -> Seen + '_ {
+        move |_: u32| Seen { env: Some(vec!["HOME=/h".to_string(), format!("{NONCE_ENV}={nonce}")]), runner: Some(false) }
+    }
+
+    /// The report `body` read for nonce `n1`.
+    fn n1_report(body: &str) -> TerminalReport {
+        ReportScanner::new("n1").feed(report_seq("n1", body).as_bytes()).unwrap()
+    }
+
+    /// Each terminal's proof (#1787): its first report proves it or says it
+    /// fell, and nothing after overturns that; no report within the wait is
+    /// `Unproven`, which a later good report settles (`late`); an exec that
+    /// replaced the shell is `Replaced`, but only when its first environment
+    /// reads; a restart forgets the last shell's proof and a report of it;
+    /// a spawn without a nonce or outside a barrier expects none; a terminal
+    /// the daemon no longer runs isn't judged. Pure.
+    #[test]
+    fn a_terminals_proof_follows_its_first_report_or_its_silence() {
+        let all = |_: &str| true;
+        let wait_over = || std::time::Instant::now() + PROOF_WAIT + std::time::Duration::from_secs(1);
+        let note = |ledger: &Ledger, id: &str, nonce: &str, body: &str| reported(&ledger.proofs(), id, nonce, &n1_report(body));
+        // Proven, silently, and for good.
+        let mut ledger = Ledger::default();
+        ledger.spawned("t", &proof_env("n1"), NO_PID, None);
+        assert_eq!(ledger.proof("t"), Some(Proof::Waiting));
+        let proven = note(&ledger, "t", "n1", "1:0:1:1:1").expect("a note");
+        assert_eq!((proven.state, proven.late, proven.missing.clone()), ("proven", false, None));
+        assert_eq!(note(&ledger, "t", "n1", "0:3:0:0:0"), None, "a later report changes nothing");
+        assert!(ledger.judge_proofs(wait_over(), all, shows("n1")).is_empty());
+        assert_eq!(ledger.proof("t"), Some(Proof::Proven));
+        // Fell, and a later good report doesn't overturn it.
+        let mut ledger = Ledger::default();
+        ledger.spawned("t", &proof_env("n1"), NO_PID, None);
+        let fell = note(&ledger, "t", "n1", "0:1:1:1:1").expect("a note");
+        assert_eq!(fell.state, "fell");
+        assert_eq!(fell.missing.as_deref(), Some("its PATH doesn't start with the shims and 1 token is still set"));
+        assert!(fell.push_held, "the push rewrite and the ssh shim hold");
+        assert_eq!(note(&ledger, "t", "n1", "1:0:1:1:1"), None, "a forged good report later");
+        assert!(ledger.judge_proofs(wait_over(), all, shows("n1")).is_empty());
+        assert_eq!(ledger.proof("t"), Some(Proof::Fell));
+        // Unproven once the wait is over, once; then proven late.
+        let mut ledger = Ledger::default();
+        ledger.spawned("t", &proof_env("n1"), NO_PID, None);
+        assert!(ledger.judge_proofs(std::time::Instant::now(), all, shows("n1")).is_empty(), "still waiting");
+        let notes = ledger.judge_proofs(wait_over(), all, shows("n1"));
+        assert_eq!(notes.iter().map(|n| (n.id.as_str(), n.state)).collect::<Vec<_>>(), [("t", "unproven")]);
+        assert!(ledger.judge_proofs(wait_over(), all, shows("n1")).is_empty(), "said once");
+        let late = note(&ledger, "t", "n1", "1:0:1:1:1").expect("a late report");
+        assert_eq!((late.state, late.late), ("proven", true));
+        // Replaced: its first environment reads without its nonce. Not when
+        // the OS doesn't show it, nor when it shows an empty one.
+        let mut ledger = Ledger::default();
+        ledger.spawned("t", &proof_env("n1"), NO_PID, None);
+        let _ = note(&ledger, "t", "n1", "1:0:1:1:1");
+        assert!(ledger.judge_proofs(wait_over(), all, |_: u32| Seen::default()).is_empty(), "an environment the OS doesn't show changes nothing");
+        assert!(ledger.judge_proofs(wait_over(), all, |_: u32| Seen { env: Some(vec![]), runner: None }).is_empty(), "nor an empty one");
+        assert_eq!(ledger.proof("t"), Some(Proof::Proven));
+        let notes = ledger.judge_proofs(std::time::Instant::now(), all, shows("n9"));
+        assert_eq!(notes.iter().map(|n| n.state).collect::<Vec<_>>(), ["replaced"]);
+        assert!(ledger.judge_proofs(std::time::Instant::now(), all, shows("n9")).is_empty(), "said once");
+        assert_eq!(note(&ledger, "t", "n1", "1:0:1:1:1"), None, "nothing after it was replaced");
+        // A terminal the daemon no longer runs isn't judged.
+        let mut ledger = Ledger::default();
+        ledger.spawned("t", &proof_env("n1"), NO_PID, None);
+        assert!(ledger.judge_proofs(wait_over(), |_: &str| false, shows("n9")).is_empty());
+        // A restart forgets the last shell's proof and its report.
+        ledger.restarted("t", &proof_env("n2"), NO_PID + 1, None);
+        assert_eq!(ledger.proof("t"), Some(Proof::Waiting));
+        assert_eq!(note(&ledger, "t", "n1", "1:0:1:1:1"), None, "the replaced shell's report");
+        // No nonce, no barrier, forgotten: nothing expected.
+        let no_nonce: HashMap<String, String> = [(BIN_ENV.to_string(), "/data/ship-nothing/ws-1".to_string())].into();
+        ledger.spawned("t", &no_nonce, NO_PID, None);
+        assert_eq!(ledger.proof("t"), None, "a spawn without a nonce");
+        ledger.spawned("t", &proof_env("n3"), NO_PID, None);
+        ledger.spawned("t", &HashMap::new(), NO_PID, None);
+        assert_eq!(ledger.proof("t"), None, "a spawn outside the barrier");
+        ledger.spawned("t", &proof_env("n3"), NO_PID, None);
+        ledger.forget("t");
+        assert_eq!(ledger.proof("t"), None, "forgotten");
+    }
+
+    /// A proof never restarts a terminal (#1787): whatever it says, `Fell`,
+    /// `Unproven` or `Replaced`, sweep after sweep, the ledger's verdict is
+    /// what the OS says of how the shell started, as before, so a shell
+    /// that started behind the barrier, or that the app spawned and the OS
+    /// can't read, is never restarted, and the one restart per posture
+    /// holds.
+    #[test]
+    fn a_proof_never_restarts_a_terminal() {
+        let bin = "/data/ship-nothing/ws-1";
+        let all = |_: &str| true;
+        let late = std::time::Instant::now() + PROOF_WAIT * 100;
+        for (how, body) in [("fell", Some("0:4:0:0:0")), ("unproven", None), ("replaced", Some("1:0:1:1:1"))] {
+            let mut ledger = Ledger::default();
+            ledger.spawned("t", &proof_env("n1"), NO_PID, None);
+            if let Some(body) = body {
+                let _ = reported(&ledger.proofs(), "t", "n1", &n1_report(body));
+            }
+            let seen = if how == "replaced" { shows("n9") } else { shows("n1") };
+            let notes = ledger.judge_proofs(late, all, &seen);
+            assert!(how == "fell" || notes.iter().any(|n| n.state == how), "{how}: {notes:?}");
+            let mut restarts = 0;
+            let reads: [fn(u32, &str) -> ShellRead; 2] = [|_, _| ShellRead::Behind, |_, _| ShellRead::Unknown];
+            for _ in 0..20 {
+                let _ = ledger.judge_proofs(late, all, &seen);
+                for read in reads {
+                    if ledger.must_restart("t", Some(NO_PID), bin, read) {
+                        restarts += 1;
+                    }
+                }
+            }
+            assert_eq!(restarts, 0, "{how}: a proof restarted the terminal");
+            assert!(ledger.restarted.is_empty() && ledger.warned.lock().is_empty(), "{how}: no restart noted or warned of");
+        }
+    }
+
+    /// The setup terminal (#1787): its runner leads the session while the
+    /// setup script runs, and the runner itself reports nothing, so its wait
+    /// begins only once the OS shows it no longer runs the runner (it handed
+    /// over to the login shell): a long setup is never called unproven, nor
+    /// one whose process the OS doesn't show. A login shell that reports
+    /// before the sweep sees the hand-over is proven all the same. Pure.
+    #[test]
+    fn a_setup_terminal_is_not_called_unproven_while_its_runner_leads() {
+        let all = |_: &str| true;
+        let runner = crate::workspace_setup::runner_path();
+        let nonce = format!("{NONCE_ENV}=n1");
+        let leads = |_: u32| Seen { env: Some(vec![nonce.clone()]), runner: Some(true) };
+        let unread = |_: u32| Seen { env: None, runner: None };
+        let hour = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+        let mut ledger = Ledger::default();
+        ledger.spawned("setup-1", &proof_env("n1"), NO_PID, runner.to_str());
+        assert!(ledger.judge_proofs(hour, all, leads).is_empty(), "its runner leads: an hour of setup");
+        assert!(ledger.judge_proofs(hour, all, unread).is_empty(), "what it runs can't be read: its wait doesn't begin");
+        assert_eq!(ledger.proof("setup-1"), Some(Proof::Waiting));
+        let at = std::time::Instant::now();
+        assert!(ledger.judge_proofs(at, all, shows("n1")).is_empty(), "handed over: its wait begins");
+        assert!(ledger.judge_proofs(at + PROOF_WAIT - std::time::Duration::from_secs(1), all, shows("n1")).is_empty());
+        let notes = ledger.judge_proofs(at + PROOF_WAIT, all, shows("n1"));
+        assert_eq!(notes.iter().map(|n| n.state).collect::<Vec<_>>(), ["unproven"]);
+        let mut quick = Ledger::default();
+        quick.spawned("setup-1", &proof_env("n1"), NO_PID, runner.to_str());
+        assert_eq!(reported(&quick.proofs(), "setup-1", "n1", &n1_report("1:0:1:1:1")).map(|n| n.state), Some("proven"));
+        assert!(quick.judge_proofs(hour, all, shows("n1")).is_empty());
+        // A Run terminal's wait begins at its spawn.
+        let mut run = Ledger::default();
+        run.spawned("term-1", &proof_env("n1"), NO_PID, None);
+        assert_eq!(run.judge_proofs(hour, all, leads).iter().map(|n| n.state).collect::<Vec<_>>(), ["unproven"]);
+    }
+
+    /// A shell reattached after the app restarted (#1787) is proven by the
+    /// nonce in its own first environment, from the report the daemon
+    /// replays; one already watched keeps its proof; one with no nonce to
+    /// match reads `Unproven` once its wait is over, never `Replaced`.
+    #[test]
+    fn a_reattached_shell_is_proven_by_its_own_nonce() {
+        let all = |_: &str| true;
+        let ledger = Ledger::default();
+        let env = Some(vec!["HOME=/h".to_string(), format!("{NONCE_ENV}=n1")]);
+        assert_eq!(ledger.reattached("t", NO_PID, env), Some("n1".to_string()));
+        assert_eq!(reported(&ledger.proofs(), "t", "n1", &n1_report("1:0:1:1:1")).map(|n| n.state), Some("proven"));
+        assert_eq!(ledger.reattached("t", NO_PID, None), Some("n1".to_string()), "already watched");
+        assert_eq!(ledger.proof("t"), Some(Proof::Proven));
+        let old = Ledger::default();
+        assert_eq!(old.reattached("t", NO_PID, Some(vec!["HOME=/h".to_string()])), None, "a shell from before this build");
+        let plain = |_: u32| Seen { env: Some(vec!["HOME=/h".to_string()]), runner: Some(false) };
+        let at = std::time::Instant::now();
+        assert!(old.judge_proofs(at, all, plain).is_empty(), "its wait begins");
+        assert_eq!(old.judge_proofs(at + PROOF_WAIT, all, plain).iter().map(|n| n.state).collect::<Vec<_>>(), ["unproven"]);
+        let unread = Ledger::default();
+        assert_eq!(unread.reattached("t", NO_PID, None), None);
+        assert!(unread.judge_proofs(at + PROOF_WAIT * 100, all, |_: u32| Seen::default()).is_empty(), "nothing read: no verdict");
+    }
+
+    /// A login zsh started through the barrier's files, interactive as a
+    /// terminal's is, with the user's own crafted files (#1787): it reports
+    /// once what it left, with its nonce, and unsets the nonce; the push
+    /// rewrite and `GIT_SSH_COMMAND` are put back when a file dropped them.
+    /// A read-only PATH or token is left, reported (`Fell`), and the shell
+    /// goes on. A zsh whose files turn the rest off (`unsetopt rcs`) or exec
+    /// another program reports nothing (`Unproven`), and one that isn't
+    /// interactive (a setup script, a test command) never prints a report.
+    #[test]
+    fn a_zsh_terminal_reports_what_its_startup_files_left() {
+        let Some(zsh) = ["/bin/zsh", "/usr/bin/zsh"].into_iter().map(Path::new).find(|p| p.exists()) else {
+            return;
+        };
+        let r = repo();
+        let bin = r.barrier.bin.display().to_string();
+        let probe = "print -r -- \"after|${PATH%%:*}|${GITHUB_TOKEN-unset}|${OCTOPUSH_SHIP_NOTHING_NONCE-unset}\"";
+        let run = |case: &str, zprofile: &str, interactive: bool| -> (Option<TerminalReport>, String) {
+            let home = r.ws.parent().unwrap().join(format!("home-{case}"));
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::write(home.join(".zprofile"), zprofile).unwrap();
+            std::fs::write(home.join(".zlogin"), "export GITLAB_TOKEN=glpat_login\n").unwrap();
+            let mut args = vec!["-l"];
+            if interactive {
+                args.push("-i");
+            }
+            args.extend(["-c", probe]);
+            let out = Command::new(zsh)
+                .args(&args)
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", "/usr/bin:/bin")
+                .envs(r.barrier.terminal_env("/usr/bin:/bin"))
+                .env(USER_ZDOTDIR, "")
+                .env(NONCE_ENV, "n1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let mut scanner = ReportScanner::new("n1");
+            (scanner.feed(&out.stdout), text)
+        };
+        let reorders = "export PATH=/usr/bin:/bin:$PATH\nexport GITHUB_TOKEN=ghp_profile\nexport GIT_CONFIG_COUNT=0\nunset GIT_SSH_COMMAND GIT_ASKPASS\n";
+        let (report, text) = run("held", reorders, true);
+        let report = report.unwrap_or_else(|| panic!("no report: {text:?}"));
+        assert_eq!(report.missing(), None, "{text:?}");
+        assert!(text.lines().last().unwrap_or_default().ends_with(&format!("after|{bin}|unset|unset")), "{text:?}");
+        assert_eq!(text.matches("\x1b]6973;barrier=").count(), 1, "one report: {text:?}");
+        let (report, text) = run("script", reorders, false);
+        assert!(report.is_none() && !text.contains("\x1b]6973"), "not interactive: no report: {text:?}");
+        assert!(text.ends_with(&format!("after|{bin}|unset|unset\n")), "{text:?}");
+        let readonly = "export PATH=/usr/bin:/bin:$PATH\nreadonly PATH\ntypeset -rx GITHUB_TOKEN=ghp_profile\n";
+        let (report, text) = run("readonly", readonly, true);
+        let report = report.unwrap_or_else(|| panic!("no report: {text:?}"));
+        assert_eq!(report.missing().as_deref(), Some("its PATH doesn't start with the shims and 1 token is still set"), "{text:?}");
+        assert!(text.contains("after|/usr/bin|ghp_profile|unset"), "the shell goes on: {text:?}");
+        let (report, text) = run("rcs", "unsetopt rcs\n", true);
+        assert!(report.is_none(), "unsetopt rcs: no report: {text:?}");
+        let (report, text) = run("exec", "exec /bin/sh -c 'echo exec-ran'\n", true);
+        assert!(report.is_none() && text.contains("exec-ran") && !text.contains("after|"), "exec: no report: {text:?}");
+    }
+
+    /// `zsh_finish`'s text: it reports only in an interactive shell, puts
+    /// every entry of the push rewrite back, and never leaves an
+    /// `@NAME@` unfilled. Pure.
+    #[test]
+    fn the_zsh_finish_step_reports_only_when_interactive() {
+        let text = zsh_finish();
+        assert!(!regex::Regex::new("@[A-Z_]+@").unwrap().is_match(&text), "{text}");
+        assert!(text.contains("if [[ -o interactive && -n $nonce ]]; then builtin printf '\\033]6973;barrier="), "{text}");
+        for (k, v) in git_pairs() {
+            assert!(text.contains(&format!("{} {}", sh_quote(&k), sh_quote(&v))), "{k}={v}");
+        }
+        assert!(text.contains(NONCE_ENV) && text.contains("builtin emulate -L zsh"));
     }
 }

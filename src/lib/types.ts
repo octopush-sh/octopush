@@ -332,6 +332,22 @@ export interface PtyReattachedEvent {
   sessionId: string;
 }
 
+/** What a ship-nothing terminal's shell proved about the process barrier
+ *  once its startup files ran (#1787, `ship_barrier::Proof`). */
+export type PtyBarrierState = "proven" | "fell" | "unproven" | "replaced";
+
+/** `pty://barrier`: terminal `id`'s proof changed to `state`. `missing`
+ *  says what a `fell` shell lacks, in words; `pushHeld` whether a `git push`
+ *  is still refused there; `late` that a `proven` came after `unproven`.
+ *  The pane writes one line for it; it never spawns or restarts anything. */
+export interface PtyBarrierEvent {
+  id: string;
+  state: PtyBarrierState;
+  missing?: string;
+  pushHeld: boolean;
+  late: boolean;
+}
+
 /** Why a terminal wants the user: `idle` from the daemon's heuristic, or from
  *  Claude Code's own hooks (#287) `permission` (a tool use to approve) or
  *  `input` (it finished and is waiting on you), or `failed-<kind>` (its turn

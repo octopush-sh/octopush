@@ -12,6 +12,7 @@ import { joinWrappedRows } from "../lib/talkContext";
 import { activatePathLink, activateWebLink, pathLinksAt } from "../lib/terminalPathLinks";
 import type {
   PtyAttentionEvent,
+  PtyBarrierEvent,
   PtyDataEvent,
   PtyExitEvent,
   PtyForegroundEvent,
@@ -97,6 +98,29 @@ const BUSY_OFF_LINGER_MS = 1500;
  *  barrier (`pty://restarted`, #1275). */
 export const RESTARTED_NOTE =
   "[restarted behind the process barrier: this workspace's mission now ships nothing]";
+
+/** What still holds in a ship-nothing terminal the barrier isn't proven in. */
+const STILL_REFUSED = "git push is still refused; gh and the publish and deploy tools may run unchecked here.";
+
+/** The line a pane shows for its shell's barrier proof (`pty://barrier`,
+ *  #1787), or null for none: a proven shell is quiet, unless it proves itself
+ *  after the pane said it wasn't. */
+export function barrierLine(ev: PtyBarrierEvent): string | null {
+  switch (ev.state) {
+    case "proven":
+      return ev.late ? "[process barrier proven.]" : null;
+    case "fell": {
+      const still = ev.pushHeld ? STILL_REFUSED : "git push, gh and the publish and deploy tools may run unchecked here.";
+      return `[process barrier not held: after this shell's startup files, ${ev.missing ?? "something is missing"}. ${still}]`;
+    }
+    case "unproven":
+      return `[process barrier not proven: this shell hasn't reported after its startup files. ${STILL_REFUSED}]`;
+    case "replaced":
+      return "[process barrier not proven: this terminal's shell was replaced by another program.]";
+    default:
+      return null;
+  }
+}
 
 interface Props {
   /** Stable terminal record id — used as React key; never changes for this tab. */
@@ -625,6 +649,10 @@ export function TerminalPane({
     let unlistenExit: UnlistenFn | undefined;
     let unlistenRestarted: UnlistenFn | undefined;
     let unlistenReattached: UnlistenFn | undefined;
+    let unlistenBarrier: UnlistenFn | undefined;
+    // The last barrier state this pane wrote a line for, so each shows once
+    // per shell; a restart starts a new shell.
+    let barrierShown: string | null = null;
 
     const markOutput = () => {
       if (hasOutputRef.current) return;
@@ -745,10 +773,27 @@ export function TerminalPane({
       if (ev.payload.sessionId !== ptySessionIdRef.current) return;
       markOutput();
       term.writeln(`\r\n\x1b[2;37m${RESTARTED_NOTE}\x1b[0m`);
+      barrierShown = null;
       // A fresh shell holds the terminal: no agent from before holds it.
       useTerminalsStore.getState().setJob(workspaceIdRef.current, ev.payload.sessionId, null);
     }).then((u) => {
       unlistenRestarted = u;
+    });
+
+    // What this ship-nothing terminal's shell proved about the process
+    // barrier once its startup files ran (#1787): one line when it isn't
+    // held, isn't proven, or was replaced, and when it proves itself late.
+    // The line is all it does: a proof never restarts a terminal.
+    listen<PtyBarrierEvent>("pty://barrier", (ev) => {
+      if (ev.payload.id !== ptySessionIdRef.current) return;
+      if (ev.payload.state === barrierShown) return;
+      const line = barrierLine(ev.payload);
+      barrierShown = ev.payload.state;
+      if (!line) return;
+      markOutput();
+      term.writeln(`\r\n\x1b[2;37m${line}\x1b[0m`);
+    }).then((u) => {
+      unlistenBarrier = u;
     });
 
     // Fired by the backend when spawn_or_attach chose the reattach path.
@@ -883,6 +928,7 @@ export function TerminalPane({
       unlistenExit?.();
       unlistenRestarted?.();
       unlistenReattached?.();
+      unlistenBarrier?.();
       unlistenAttention?.();
       unlistenSettled?.();
       unlistenForeground?.();
