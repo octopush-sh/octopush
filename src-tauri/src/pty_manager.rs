@@ -839,7 +839,6 @@ mod tests {
         assert_eq!(tags(Begins::Reattach { marked: false }, true), [(true, false), (true, true), (false, true)]);
     }
 
-<<<<<<< HEAD
     /// A sink that keeps each `pty://barrier` payload as JSON.
     #[derive(Clone, Default)]
     struct BarrierPayloads(Arc<parking_lot::Mutex<Vec<serde_json::Value>>>);
@@ -867,8 +866,8 @@ mod tests {
         pty.kind = |_| Some(crate::ship_barrier::WRAPPED_SHELL);
         pty.tell_unwrapped(sink.clone(), "term-2", Some(2_000_000_000));
         assert_eq!(sink.0.lock().len(), 1, "a zsh terminal is quiet");
-||||||| 98c459d1
-=======
+    }
+
     /// The `(replay, replayEnds)` of each `pty://data` chunk a reader that
     /// began as `begins` forwards for `events`, in order.
     fn tags_for(begins: Begins, events: Vec<TermEvent>) -> Vec<(bool, bool)> {
@@ -1083,7 +1082,6 @@ mod tests {
                 sink.0.lock().iter().map(|v| (v["replay"].as_bool().unwrap(), v["replayEnds"].as_bool().unwrap())).collect();
             assert_eq!(tags, expected, "version {version}");
         }
->>>>>>> origin/main
     }
 
     fn opts(id: &str, cwd: &str, env: &HashMap<String, String>) -> SpawnOptions {
