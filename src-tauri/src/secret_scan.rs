@@ -572,7 +572,7 @@ pub(crate) fn unescaped(line: &str) -> Cow<'_, str> {
 
 /// Whether `line` holds a private key inline whose line breaks a format
 /// escaped other than as [`PEM_INLINE_BODY`] reads them: `\u000a`, `%0A`,
-/// `&#10;`, or `\n` with a `+` in the key material written `+`.
+/// `&#10;`, or `\n` with a `+` in the key material written `\u002B`.
 pub(crate) fn escaped_inline_key(line: &str) -> bool {
     if !line.contains("BEGIN") {
         return false;

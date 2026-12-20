@@ -27849,7 +27849,7 @@ mod secret_guard_tests {
     }
 
     /// A key on one line, its line breaks written as `\u000a`, `%0A` or
-    /// `&#10;`, or as `\n` with its `+` written `+` (.NET's default JSON),
+    /// `&#10;`, or as `\n` with its `+` written `\u002B` (.NET's default JSON),
     /// is flagged; the `\n` rule alone misses each. A header with no key
     /// material after it, encoded alike, is not.
     #[test]
