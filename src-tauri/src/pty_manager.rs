@@ -246,7 +246,8 @@ impl PtyManager {
     /// a barrier and the daemon names its process `pid` (#1787): the nonce
     /// in its shell's first environment (the leader of `pid`'s session), so
     /// a report the daemon replays proves it again after the app restarted
-    /// (`Ledger::rewatch`). A shell already watched keeps its proof.
+    /// (`Ledger::rewatch`). A shell already watched keeps its proof, and a
+    /// verdict it has is told to the new pane on the sweep's next pass.
     fn rewatch(&self, id: &str, env: &HashMap<String, String>, pid: Option<u32>) -> Option<Watch> {
         crate::ship_barrier::terminal_bin(env)?;
         let pid = pid?;
@@ -258,7 +259,8 @@ impl PtyManager {
     /// Judge the proof of each terminal the daemon still runs (`running`)
     /// and tell the panes what changed (`pty://barrier`, #1787): a shell
     /// that hasn't reported within `ship_barrier::PROOF_WAIT`, or that an
-    /// exec replaced. Asked by the barrier sweep; never restarts anything.
+    /// exec replaced, and a verdict once more to a pane opened again on its
+    /// shell. Asked by the barrier sweep; never restarts anything.
     pub fn judge_proofs(&self, app: impl EventSink, running: &std::collections::HashSet<String>) {
         let notes = self.ledger.judge_proofs(std::time::Instant::now(), |id| running.contains(id), self.seen);
         for note in notes {
@@ -1045,6 +1047,46 @@ mod tests {
         for id in ["proof-a", "proof-c"] {
             let _ = pty.remove(id);
         }
+    }
+
+    /// #1787: a pane opened again in the same app run on a shell already
+    /// judged (`fell`, `unproven`) is sent the verdict once more by the
+    /// sweep's next pass, `fell` with what the shell lacks; the report the
+    /// new reader finds in the replay adds nothing.
+    #[test]
+    fn a_pane_reattached_in_the_same_run_hears_its_shells_verdict_again() {
+        use crate::ship_barrier::{reported, ReportScanner, Seen, BIN_ENV, NONCE_ENV, PROOF_WAIT};
+        let pid = 2_000_000_000;
+        let running: std::collections::HashSet<String> = ["fell".to_string(), "silent".to_string()].into();
+        let mut pty = PtyManager::new(DaemonClient::stub());
+        pty.seen = |_| Seen { env: Some(vec![format!("{NONCE_ENV}=n1")]), runner: Some(false) };
+        let env = |nonce: &str| -> HashMap<String, String> {
+            [(BIN_ENV.to_string(), "/data/ship-nothing/ws-1".to_string()), (NONCE_ENV.to_string(), nonce.to_string())].into()
+        };
+        pty.ledger.spawned("fell", &env("n1"), pid, None);
+        pty.ledger.spawned("silent", &env("n1"), pid, None);
+        let report = ReportScanner::new("n1").feed(b"\x1b]6973;barrier=n1:0:0:1:1:1\x07").expect("a report");
+        let fell = reported(&pty.ledger.proofs(), "fell", "n1", &report).expect("a note");
+        let sink = BarrierPayloads::default();
+        // The first sweep past the wait: `silent` reads unproven.
+        let late = std::time::Instant::now() + PROOF_WAIT;
+        let notes = pty.ledger.judge_proofs(late, |id| running.contains(id), pty.seen);
+        assert_eq!(notes.iter().map(|n| (n.id.as_str(), n.state)).collect::<Vec<_>>(), [("silent", "unproven")]);
+        pty.judge_proofs(sink.clone(), &running);
+        assert!(sink.0.lock().is_empty(), "nothing new to say");
+        // Both panes close and open again: a reattach to the same shells.
+        for id in ["fell", "silent"] {
+            assert!(pty.rewatch(id, &env("n1"), Some(pid)).is_some());
+        }
+        assert_eq!(reported(&pty.ledger.proofs(), "fell", "n1", &report), None, "the replayed report adds nothing");
+        pty.judge_proofs(sink.clone(), &running);
+        let mut told = sink.0.lock().clone();
+        told.sort_by_key(|v| v["sessionId"].as_str().unwrap_or_default().to_string());
+        assert_eq!(told, vec![serde_json::to_value(&fell).unwrap(), serde_json::json!({ "sessionId": "silent", "state": "unproven", "pushHeld": false, "late": false })]);
+        assert_eq!(told[0]["state"], "fell");
+        assert_eq!(told[0]["missing"].as_str(), fell.missing.as_deref());
+        pty.judge_proofs(sink.clone(), &running);
+        assert_eq!(sink.0.lock().len(), 2, "once per attachment");
     }
 
     /// A sink that keeps each `pty://barrier` payload as JSON.

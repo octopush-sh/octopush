@@ -1114,6 +1114,29 @@ describe("TerminalPane — the barrier's proof (#1787)", () => {
     expect(lines.filter((l: string) => l.includes("replaced by another program"))).toHaveLength(2);
   });
 
+  it("writes the verdict again in a pane opened again on the same shell", async () => {
+    const missing = "its PATH doesn't start with the shims";
+    const open = async () => {
+      const view = render(<TerminalPane terminalId="t-again" workspaceId="ws-test" workspacePath="/ws" label="Main" shown focused />);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      return { view, term: xtermHoisted.last! };
+    };
+    const first = await open();
+    barrier("t-again", "fell", { missing });
+    expect(first.term.writeln).toHaveBeenCalledTimes(1);
+    first.view.unmount();
+    mockIpc.spawnOrAttachTerminal.mockResolvedValueOnce({ mode: "Reattached" } as never);
+    const again = await open();
+    // The backend tells the new pane once more (`Ledger::rewatch`).
+    barrier("t-again", "fell", { missing });
+    barrier("t-again", "fell", { missing });
+    expect(again.term.writeln).toHaveBeenCalledTimes(1);
+    expect(String(again.term.writeln.mock.calls[0][0])).toContain(`[process barrier not held: after this shell's startup files, ${missing}.`);
+  });
+
   it("says what a fallen shell lacks, and whether git push still holds", () => {
     const fell = { sessionId: "t", state: "fell", missing: "its PATH doesn't start with the shims and 1 token is still set", late: false } as const;
     expect(barrierLine({ ...fell, pushHeld: true })).toBe(

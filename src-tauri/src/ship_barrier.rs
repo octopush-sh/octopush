@@ -670,7 +670,7 @@ impl Ledger {
         match env.get(NONCE_ENV).filter(|n| !n.is_empty()) {
             Some(nonce) => {
                 let since = (!runner).then(std::time::Instant::now);
-                proofs.insert(id.to_string(), Proving { pid, nonce: nonce.clone(), proof: Proof::Waiting, since, whole: true });
+                proofs.insert(id.to_string(), Proving::new(pid, nonce.clone(), since, true));
             }
             None => {
                 proofs.remove(id);
@@ -700,16 +700,22 @@ impl Ledger {
     /// ([`replayed_whole`]): a report that scrolled out of the daemon's
     /// replay is never taken for a missing one, and such a shell stays
     /// `Waiting`, with no line in its pane. Either way the wait begins once
-    /// the shell reads as anything but the setup runner. Returns the nonce.
+    /// the shell reads as anything but the setup runner. A shell already
+    /// judged `Fell`, `Unproven` or `Replaced` (a pane closed and opened
+    /// again in the same app run) has its verdict told once more on the
+    /// sweep's next pass ([`Self::judge_proofs`]), for the pane that is new:
+    /// its report, read again from the replay, changes nothing
+    /// ([`reported`]). Returns the nonce.
     pub fn rewatch(&self, id: &str, pid: u32, env: Option<Vec<String>>) -> Option<String> {
         let mut proofs = self.proofs.lock();
-        if let Some(p) = proofs.get(id).filter(|p| p.pid == pid) {
+        if let Some(p) = proofs.get_mut(id).filter(|p| p.pid == pid) {
+            p.retell = true;
             return Some(p.nonce.clone()).filter(|n| !n.is_empty());
         }
         let key = format!("{NONCE_ENV}=");
         let nonce = env.unwrap_or_default().iter().find_map(|e| e.strip_prefix(key.as_str()).map(str::to_string)).unwrap_or_default();
         let whole = nonce.is_empty();
-        proofs.insert(id.to_string(), Proving { pid, nonce: nonce.clone(), proof: Proof::Waiting, since: None, whole });
+        proofs.insert(id.to_string(), Proving::new(pid, nonce.clone(), None, whole));
         Some(nonce).filter(|n| !n.is_empty())
     }
 
@@ -720,12 +726,20 @@ impl Ledger {
     /// it: then nothing changes); one still waiting past [`PROOF_WAIT`] is
     /// unproven, its wait begun once it no longer runs the setup runner and
     /// its output is known to reach back to its start ([`Proving`]'s
-    /// `whole`). Nothing here restarts a terminal, or is read by
+    /// `whole`). A verdict of a shell reattached since ([`Self::rewatch`])
+    /// is said once more, for its new pane; `Proven` and `Waiting` say
+    /// nothing. Nothing here restarts a terminal, or is read by
     /// [`Self::must_restart`].
     pub fn judge_proofs(&self, now: std::time::Instant, running: impl Fn(&str) -> bool, seen: impl Fn(u32) -> Seen) -> Vec<ProofNote> {
         let mut notes = Vec::new();
         for (id, p) in self.proofs.lock().iter_mut() {
-            if p.proof == Proof::Replaced || !running(id.as_str()) {
+            if !running(id.as_str()) {
+                continue;
+            }
+            if std::mem::take(&mut p.retell) && matches!(p.proof, Proof::Fell | Proof::Unproven | Proof::Replaced) {
+                notes.push(ProofNote { id: id.clone(), state: p.proof.name(), missing: p.missing.clone(), push_held: p.push_held, late: false });
+            }
+            if p.proof == Proof::Replaced {
                 continue;
             }
             let shown = seen(p.pid);
@@ -1399,7 +1413,10 @@ impl Proof {
 /// scanned for its report reaches back to the shell's start (`whole`):
 /// false for a reattached shell until its reader sees the daemon replay
 /// it from its first output ([`replayed_whole`]), since a report that
-/// scrolled out of the replay can't be read again.
+/// scrolled out of the replay can't be read again. A `Fell` proof keeps
+/// what its report said is `missing` and whether a push is still held,
+/// and `retell` says a new pane is to be told the verdict again
+/// ([`Ledger::rewatch`]).
 #[derive(Debug)]
 pub struct Proving {
     pid: u32,
@@ -1407,6 +1424,15 @@ pub struct Proving {
     proof: Proof,
     since: Option<std::time::Instant>,
     whole: bool,
+    missing: Option<String>,
+    push_held: bool,
+    retell: bool,
+}
+
+impl Proving {
+    fn new(pid: u32, nonce: String, since: Option<std::time::Instant>, whole: bool) -> Self {
+        Self { pid, nonce, proof: Proof::Waiting, since, whole, missing: None, push_held: false, retell: false }
+    }
 }
 
 /// Every terminal's proof, by terminal id: kept by the [`Ledger`] and
@@ -1445,7 +1471,9 @@ pub fn reported(proofs: &Proofs, id: &str, nonce: &str, report: &TerminalReport)
     };
     let missing = report.missing();
     p.proof = if missing.is_none() { Proof::Proven } else { Proof::Fell };
-    Some(ProofNote { id: id.to_string(), state: p.proof.name(), missing, push_held: report.push_held(), late })
+    p.missing = missing.clone();
+    p.push_held = report.push_held();
+    Some(ProofNote { id: id.to_string(), state: p.proof.name(), missing, push_held: p.push_held, late })
 }
 
 /// Terminal `id`'s reader, reattached and scanning for `nonce`, saw the
@@ -4179,6 +4207,57 @@ mod tests {
         let replaced = Ledger::default();
         replaced.rewatch("t", NO_PID, env);
         assert_eq!(replaced.judge_proofs(at, all, shows("n9")).iter().map(|n| n.state).collect::<Vec<_>>(), ["replaced"]);
+    }
+
+    /// A pane opened again on a shell already judged in the same app run
+    /// (#1787: closed and reopened, or first opened after the sweep judged
+    /// it) is told the verdict once more on the sweep's next pass, a fallen
+    /// shell with what it lacks, once per attachment; its report, read
+    /// again from the replay, changes nothing. A proven or still waiting
+    /// shell's new pane hears nothing, nor does a terminal the daemon no
+    /// longer runs, until it runs. Pure.
+    #[test]
+    fn a_reattached_pane_is_told_its_shells_verdict_again() {
+        let all = |_: &str| true;
+        let late = std::time::Instant::now() + PROOF_WAIT * 2;
+        let judged = |ledger: &Ledger, seen: &dyn Fn(u32) -> Seen| ledger.judge_proofs(late, all, seen);
+        let states = |notes: Vec<ProofNote>| notes.iter().map(|n| n.state).collect::<Vec<_>>();
+        // Fell: told again with what it lacks, and whether a push is held.
+        let mut ledger = Ledger::default();
+        ledger.spawned("t", &proof_env("n1"), NO_PID, None);
+        let fell = reported(&ledger.proofs(), "t", "n1", &n1_report("0:1:1:1:1")).expect("a note");
+        assert_eq!(fell.state, "fell");
+        assert!(judged(&ledger, &shows("n1")).is_empty(), "said once");
+        assert_eq!(ledger.rewatch("t", NO_PID, None), Some("n1".to_string()));
+        assert_eq!(reported(&ledger.proofs(), "t", "n1", &n1_report("0:1:1:1:1")), None, "the replayed report changes nothing");
+        assert_eq!(judged(&ledger, &shows("n1")), vec![fell.clone()], "the new pane is told");
+        assert!(judged(&ledger, &shows("n1")).is_empty(), "once per attachment");
+        ledger.rewatch("t", NO_PID, None);
+        assert!(ledger.judge_proofs(late, |_: &str| false, shows("n1")).is_empty(), "not while the daemon doesn't run it");
+        assert_eq!(judged(&ledger, &shows("n1")), vec![fell], "told once it runs");
+        // Unproven: told again.
+        let mut ledger = Ledger::default();
+        ledger.spawned("t", &proof_env("n1"), NO_PID, None);
+        assert_eq!(states(judged(&ledger, &shows("n1"))), ["unproven"]);
+        ledger.rewatch("t", NO_PID, None);
+        assert_eq!(states(judged(&ledger, &shows("n1"))), ["unproven"]);
+        assert!(judged(&ledger, &shows("n1")).is_empty());
+        // Replaced: told again.
+        let mut ledger = Ledger::default();
+        ledger.spawned("t", &proof_env("n1"), NO_PID, None);
+        assert_eq!(states(judged(&ledger, &shows("n9"))), ["replaced"]);
+        ledger.rewatch("t", NO_PID, None);
+        assert_eq!(states(judged(&ledger, &shows("n9"))), ["replaced"]);
+        assert!(judged(&ledger, &shows("n9")).is_empty());
+        // Proven, or still waiting: nothing to tell.
+        let mut ledger = Ledger::default();
+        ledger.spawned("t", &proof_env("n1"), NO_PID, None);
+        ledger.spawned("w", &proof_env("n2"), NO_PID, None);
+        let _ = reported(&ledger.proofs(), "t", "n1", &n1_report("1:0:1:1:1"));
+        ledger.rewatch("t", NO_PID, None);
+        ledger.rewatch("w", NO_PID, None);
+        assert!(ledger.judge_proofs(std::time::Instant::now(), all, |_: u32| Seen::default()).is_empty());
+        assert_eq!(ledger.proof("w"), Some(Proof::Waiting));
     }
 
     /// A login zsh started through the barrier's files, interactive as a

@@ -915,6 +915,7 @@ export function TerminalPane({
     const spawn = () => {
       jobSeen = false;
       barrierTold = false;
+      barrierShown = null;
       ipc.spawnOrAttachTerminal(terminalId, workspacePath, label).then(
         (result) => {
           if (cancelled) return;
