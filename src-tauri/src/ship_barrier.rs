@@ -670,7 +670,7 @@ impl Ledger {
         match env.get(NONCE_ENV).filter(|n| !n.is_empty()) {
             Some(nonce) => {
                 let since = (!runner).then(std::time::Instant::now);
-                proofs.insert(id.to_string(), Proving { pid, nonce: nonce.clone(), proof: Proof::Waiting, since });
+                proofs.insert(id.to_string(), Proving { pid, nonce: nonce.clone(), proof: Proof::Waiting, since, whole: true });
             }
             None => {
                 proofs.remove(id);
@@ -695,8 +695,12 @@ impl Ledger {
     /// scan the replayed output for. A shell already watched keeps its
     /// proof. With no nonce to match (a shell from before this build, or an
     /// environment the OS doesn't show), nothing it prints proves it, and
-    /// it reads `Unproven` once its wait is over. The wait begins once the
-    /// shell reads as anything but the setup runner. Returns the nonce.
+    /// it reads `Unproven` once its wait is over. With one, its wait begins
+    /// only once its reader sees the replay reach back to the shell's start
+    /// ([`replayed_whole`]): a report that scrolled out of the daemon's
+    /// replay is never taken for a missing one, and such a shell stays
+    /// `Waiting`, with no line in its pane. Either way the wait begins once
+    /// the shell reads as anything but the setup runner. Returns the nonce.
     pub fn rewatch(&self, id: &str, pid: u32, env: Option<Vec<String>>) -> Option<String> {
         let mut proofs = self.proofs.lock();
         if let Some(p) = proofs.get(id).filter(|p| p.pid == pid) {
@@ -704,7 +708,8 @@ impl Ledger {
         }
         let key = format!("{NONCE_ENV}=");
         let nonce = env.unwrap_or_default().iter().find_map(|e| e.strip_prefix(key.as_str()).map(str::to_string)).unwrap_or_default();
-        proofs.insert(id.to_string(), Proving { pid, nonce: nonce.clone(), proof: Proof::Waiting, since: None });
+        let whole = nonce.is_empty();
+        proofs.insert(id.to_string(), Proving { pid, nonce: nonce.clone(), proof: Proof::Waiting, since: None, whole });
         Some(nonce).filter(|n| !n.is_empty())
     }
 
@@ -713,8 +718,9 @@ impl Ledger {
     /// changed: a shell whose first environment reads and no longer holds
     /// its nonce was replaced by an exec (never when the OS doesn't show
     /// it: then nothing changes); one still waiting past [`PROOF_WAIT`] is
-    /// unproven, its wait begun once it no longer runs the setup runner.
-    /// Nothing here restarts a terminal, or is read by
+    /// unproven, its wait begun once it no longer runs the setup runner and
+    /// its output is known to reach back to its start ([`Proving`]'s
+    /// `whole`). Nothing here restarts a terminal, or is read by
     /// [`Self::must_restart`].
     pub fn judge_proofs(&self, now: std::time::Instant, running: impl Fn(&str) -> bool, seen: impl Fn(u32) -> Seen) -> Vec<ProofNote> {
         let mut notes = Vec::new();
@@ -732,7 +738,7 @@ impl Ledger {
             if p.proof != Proof::Waiting {
                 continue;
             }
-            if p.since.is_none() && shown.runner == Some(false) {
+            if p.since.is_none() && p.whole && shown.runner == Some(false) {
                 p.since = Some(now);
             }
             if p.since.is_some_and(|since| now.saturating_duration_since(since) >= PROOF_WAIT) {
@@ -1366,7 +1372,9 @@ pub enum Proof {
     /// No report within [`PROOF_WAIT`]: a shell with no finish step (bash,
     /// sh, fish), a zsh whose user turned its startup files off
     /// (`unsetopt rcs`) or exec'd another program, or a shell from before
-    /// the app restarted whose report can't be matched.
+    /// this build, with no nonce to match. A reattached shell whose
+    /// report may have scrolled out of the daemon's replay stays
+    /// `Waiting` instead ([`Ledger::rewatch`]).
     Unproven,
     /// The shell's first environment reads and no longer holds its nonce:
     /// something exec'd over it.
@@ -1387,13 +1395,18 @@ impl Proof {
 }
 
 /// One terminal's proof: the shell it is for, the nonce its report must
-/// carry, where it stands, and when its wait began.
+/// carry, where it stands, when its wait began, and whether the output
+/// scanned for its report reaches back to the shell's start (`whole`):
+/// false for a reattached shell until its reader sees the daemon replay
+/// it from its first output ([`replayed_whole`]), since a report that
+/// scrolled out of the replay can't be read again.
 #[derive(Debug)]
 pub struct Proving {
     pid: u32,
     nonce: String,
     proof: Proof,
     since: Option<std::time::Instant>,
+    whole: bool,
 }
 
 /// Every terminal's proof, by terminal id: kept by the [`Ledger`] and
@@ -1433,6 +1446,17 @@ pub fn reported(proofs: &Proofs, id: &str, nonce: &str, report: &TerminalReport)
     let missing = report.missing();
     p.proof = if missing.is_none() { Proof::Proven } else { Proof::Fell };
     Some(ProofNote { id: id.to_string(), state: p.proof.name(), missing, push_held: report.push_held(), late })
+}
+
+/// Terminal `id`'s reader, reattached and scanning for `nonce`, saw the
+/// daemon replay its shell's output from the start (the ring's first
+/// chunk, seq 0): a report missing from it was never printed, so the
+/// shell's wait may begin ([`Ledger::rewatch`]). A replay of the disk log,
+/// or of a ring that no longer holds the first chunk, never calls this.
+pub fn replayed_whole(proofs: &Proofs, id: &str, nonce: &str) {
+    if let Some(p) = proofs.lock().get_mut(id).filter(|p| !p.nonce.is_empty() && p.nonce == nonce) {
+        p.whole = true;
+    }
 }
 
 /// What the OS shows of a terminal's shell for its proof
@@ -4127,6 +4151,34 @@ mod tests {
         let unread = Ledger::default();
         assert_eq!(unread.rewatch("t", NO_PID, None), None);
         assert!(unread.judge_proofs(at + PROOF_WAIT * 100, all, |_: u32| Seen::default()).is_empty(), "nothing read: no verdict");
+    }
+
+    /// A reattached shell whose report scrolled out of the daemon's replay
+    /// (#1787: a dev server printed more than the ring holds) is never
+    /// called unproven: its wait begins only once its reader saw the replay
+    /// reach back to the shell's start. Then a missing report was never
+    /// printed, and it reads `Unproven` as a fresh shell would. A reader
+    /// for another nonce changes nothing, and a replaced shell still reads
+    /// `Replaced`. Pure.
+    #[test]
+    fn a_reattached_shell_whose_report_left_the_replay_is_not_called_unproven() {
+        let all = |_: &str| true;
+        let env = Some(vec![format!("{NONCE_ENV}=n1")]);
+        let at = std::time::Instant::now();
+        let ledger = Ledger::default();
+        assert_eq!(ledger.rewatch("t", NO_PID, env.clone()), Some("n1".to_string()));
+        assert!(ledger.judge_proofs(at, all, shows("n1")).is_empty());
+        assert!(ledger.judge_proofs(at + PROOF_WAIT * 100, all, shows("n1")).is_empty(), "the replay lacks its start: no verdict");
+        assert_eq!(ledger.proof("t"), Some(Proof::Waiting));
+        replayed_whole(&ledger.proofs(), "t", "n2");
+        assert!(ledger.judge_proofs(at + PROOF_WAIT * 200, all, shows("n1")).is_empty(), "another nonce's reader changes nothing");
+        replayed_whole(&ledger.proofs(), "t", "n1");
+        let from = at + PROOF_WAIT * 300;
+        assert!(ledger.judge_proofs(from, all, shows("n1")).is_empty(), "replayed whole: its wait begins");
+        assert_eq!(ledger.judge_proofs(from + PROOF_WAIT, all, shows("n1")).iter().map(|n| n.state).collect::<Vec<_>>(), ["unproven"]);
+        let replaced = Ledger::default();
+        replaced.rewatch("t", NO_PID, env);
+        assert_eq!(replaced.judge_proofs(at, all, shows("n9")).iter().map(|n| n.state).collect::<Vec<_>>(), ["replaced"]);
     }
 
     /// A login zsh started through the barrier's files, interactive as a

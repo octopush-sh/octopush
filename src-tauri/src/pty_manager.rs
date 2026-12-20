@@ -565,6 +565,11 @@ fn start_reader_thread(
             // replaced, never a stale clipboard.
             let mut replaying = is_reattach;
             let mut scanner = watch.map(|w| (crate::ship_barrier::ReportScanner::new(&w.nonce), w));
+            // A reattach's first chunk says whether the replay reaches back
+            // to the shell's start: the ring's chunk 0 does; the disk log
+            // (its seqs are numbered from the top) or a ring that dropped
+            // its first chunks may not hold the shell's report any more.
+            let mut first = is_reattach;
 
             loop {
                 match rx.recv() {
@@ -591,6 +596,9 @@ fn start_reader_thread(
                             },
                         );
                         if let Some((scan, w)) = scanner.as_mut() {
+                            if std::mem::take(&mut first) && seq == 0 {
+                                crate::ship_barrier::replayed_whole(&w.proofs, &id, &w.nonce);
+                            }
                             let note = scan.feed(&bytes).and_then(|report| crate::ship_barrier::reported(&w.proofs, &id, &w.nonce, &report));
                             if let Some(note) = note {
                                 app.send("pty://barrier", note);
@@ -945,6 +953,42 @@ mod tests {
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert_eq!((notes[0]["sessionId"].as_str(), notes[0]["state"].as_str(), notes[0]["late"].as_bool()), (Some("proof"), Some("proven"), Some(false)));
         assert_eq!(ledger.proof("proof"), Some(Proof::Proven));
+    }
+
+    /// #1787: a reattached reader starts its shell's wait only when the
+    /// daemon's replay begins with the ring's chunk 0, the shell's first
+    /// output. A replay of the disk log, or of a ring that dropped its
+    /// first chunks (the report scrolled out of it), leaves the shell
+    /// `Waiting` with no verdict, so the pane is never told it is unproven
+    /// when its report merely can't be read again.
+    #[test]
+    fn a_reattached_reader_starts_the_wait_only_from_the_shells_first_output() {
+        use crate::ship_barrier::{Ledger, Proof, Seen, NONCE_ENV, PROOF_WAIT};
+        let seen = |_: u32| Seen { env: Some(vec![format!("{NONCE_ENV}=n1")]), runner: Some(false) };
+        let verdicts = |first: Vec<u64>| {
+            let ledger = Ledger::default();
+            assert_eq!(ledger.rewatch("proof", 1, Some(vec![format!("{NONCE_ENV}=n1")])), Some("n1".to_string()));
+            let watch = Watch { nonce: "n1".to_string(), proofs: ledger.proofs() };
+            let (tx, rx) = std::sync::mpsc::channel::<TermEvent>();
+            let sink = Events::default();
+            let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("proof".to_string(), 1)])));
+            start_reader_thread(sink.clone(), "proof".to_string(), rx, None, Some(watch), Begins::Reattach { marked: true }, generations, 1);
+            let sent = first.len();
+            for seq in first {
+                tx.send(TermEvent::Data { seq, bytes: b"no report here\r\n".to_vec() }).unwrap();
+            }
+            tx.send(TermEvent::ReplayDone).unwrap();
+            let data = |sink: &Events| sink.0.lock().iter().filter(|(e, _)| e == "pty://data").count();
+            assert!(eventually(5, || data(&sink) == sent), "every chunk reaches the pane");
+            drop(tx);
+            let at = std::time::Instant::now();
+            assert!(ledger.judge_proofs(at, |_| true, seen).is_empty());
+            let notes = ledger.judge_proofs(at + PROOF_WAIT, |_| true, seen);
+            (notes.iter().map(|n| n.state).collect::<Vec<_>>(), ledger.proof("proof"))
+        };
+        assert_eq!(verdicts(vec![0, 1, 2]), (vec!["unproven"], Some(Proof::Unproven)), "the whole ring: a missing report was never printed");
+        assert_eq!(verdicts(vec![u64::MAX - 2, u64::MAX - 1, 7]), (vec![], Some(Proof::Waiting)), "the disk log: no verdict");
+        assert_eq!(verdicts(vec![40, 41]), (vec![], Some(Proof::Waiting)), "a ring past its first chunks: no verdict");
     }
 
     /// #1787: every spawn behind a barrier carries a fresh nonce in its
