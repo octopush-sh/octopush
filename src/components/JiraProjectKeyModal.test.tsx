@@ -96,12 +96,15 @@ describe("JiraProjectKeyModal", () => {
     expect(RECEIVE_HANDOFFS_HELP).toBe(
       "Octopush asks Epiku for hand-offs addressed to you and tells Epiku when it has picked one up, sending only your token, the project id and, for a pick-up, the hand-off's id and the name Octopush. Nothing is started for you.",
     );
-    // Its limits: a pick-up leaves Epiku's queue, unless the token can only read.
+    // Its limits: a pick-up leaves Epiku's queue; one kept out, and every one
+    // under a read-only token, still counts toward the cap (#1794).
     expect(screen.getByText(RECEIVE_HANDOFFS_LIMITS)).toHaveAttribute("data-tour", "project-epiku-handoffs-limits");
     expect(RECEIVE_HANDOFFS_LIMITS).toBe(
-      "Once Octopush has told Epiku it picked a hand-off up, Epiku stops listing it as queued: it no longer counts toward your limit there, and another Mac with your token gets it only if it read it before then. With a token that can only read, Epiku isn't told, so a hand-off stays queued until it expires and every Mac with that token receives it.",
+      "Once Octopush has told Epiku it picked a hand-off up, Epiku stops listing it as queued: it no longer counts toward your limit there, and another Mac with your token gets it only if it read it before then. Epiku isn't told of a hand-off kept out, nor of any with a token that can only read: those stay queued and count toward your limit until they expire, and every Mac with that token receives them. To make room sooner, withdraw one from the assistant that handed it over.",
     );
     expect(RECEIVE_HANDOFFS_LIMITS).not.toMatch(/never tells Epiku/);
+    expect(RECEIVE_HANDOFFS_LIMITS).toMatch(/kept out.*count toward your limit/);
+    expect(RECEIVE_HANDOFFS_LIMITS).toMatch(/withdraw one from the assistant/);
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute("aria-checked", "true");
     // The quiet line: a failed read and a refusal, no modal.

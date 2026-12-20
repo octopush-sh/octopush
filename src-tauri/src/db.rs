@@ -3939,6 +3939,18 @@ impl Db {
         )?)
     }
 
+    /// A new token was saved for the Epiku at `base_url` (key form): the
+    /// pick-ups settled as `read_only` keep their code but lose their time,
+    /// so they no longer stand for the token kept now ([`Self::last_epiku_ack`]
+    /// skips them). How many there were.
+    pub fn retire_epiku_read_only_acks(&self, base_url: &str) -> AppResult<usize> {
+        Ok(self.conn.execute(
+            "UPDATE epiku_handoffs SET ack_at = NULL
+              WHERE base_url = ?1 AND ack = 'read_only' AND ack_at IS NOT NULL",
+            params![base_url],
+        )?)
+    }
+
     /// The latest settled pick-up of one Epiku project, `None` before any.
     pub fn last_epiku_ack(&self, base_url: &str, epiku_project: &str) -> AppResult<Option<String>> {
         Ok(self

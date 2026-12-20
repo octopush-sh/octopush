@@ -332,6 +332,17 @@ export interface PtyReattachedEvent {
   sessionId: string;
 }
 
+/** `pty://barrier` (#1786): what the process barrier of a ship-nothing
+ *  terminal holds in its shell. `unwrapped`: `shell`, as the OS says the
+ *  terminal's shell process runs it, has startup files the barrier doesn't
+ *  wrap, so they can move its folder off the front of PATH. Sent once per
+ *  shell process and attachment; later slices add more states. */
+export interface PtyBarrierEvent {
+  sessionId: string;
+  state: "unwrapped";
+  shell: string;
+}
+
 /** Why a terminal wants the user: `idle` from the daemon's heuristic, or from
  *  Claude Code's own hooks (#287) `permission` (a tool use to approve) or
  *  `input` (it finished and is waiting on you), or `failed-<kind>` (its turn

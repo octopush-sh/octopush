@@ -100,6 +100,20 @@ struct PtyRestartedEvent {
     cwd: String,
 }
 
+/// Event payload for `pty://barrier` — what the process barrier of a
+/// terminal of a workspace whose mission ships nothing holds in its shell
+/// (#1786). `state` is `unwrapped`: `shell`, as the OS says the terminal's
+/// shell process runs it, is one whose startup files the barrier has no
+/// wrapper for, so they can move the shims off the front of PATH. Sent by
+/// the sweep's pass once per shell process ([`PtyManager::tell_unwrapped`]).
+#[derive(Serialize, Clone)]
+struct PtyBarrierEvent {
+    #[serde(rename = "sessionId")]
+    session_id: String,
+    state: &'static str,
+    shell: &'static str,
+}
+
 /// Event payload for `pty://reattached` — emitted once when a PTY is
 /// reattached to a surviving daemon session (i.e., after an Octopush restart).
 #[derive(Serialize, Clone)]
@@ -142,23 +156,28 @@ pub enum SpawnMode {
 // OutputHook type alias (preserved for scanner integration)
 // ---------------------------------------------------------------------------
 
-/// What the output hook (the token scanner) is told about a terminal's
-/// stream, in order.
-#[derive(Debug, Clone, PartialEq)]
-pub enum OutputEvent {
-    /// A PTY read chunk. `seq` is the daemon's sequence number for it: the
-    /// session's own counter for live output and the ring, numbered down from
-    /// `u64::MAX` for its disk log (`pty_client::from_disk_log`).
-    Data { seq: u64, bytes: Vec<u8> },
+/// What a terminal's output hook is handed, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Output<'a> {
+    /// A fresh shell began under the terminal's id (a spawn, or a restart
+    /// behind the barrier): the daemon numbers its chunks from 0 again, so
+    /// a mark kept on the earlier life's seqs no longer holds (#1805). Sent
+    /// before the new life's first chunk.
+    Began,
+    /// A chunk and the daemon's sequence number for it, monotonic within
+    /// one life — the scanner uses it to skip replayed scrollback. A chunk of
+    /// the daemon's disk log is numbered down from `u64::MAX`
+    /// (`pty_client::from_disk_log`).
+    Data { seq: u64, bytes: &'a [u8] },
     /// The attach's replay is over (`TermEvent::ReplayDone`): it covered every
     /// seq below `next_seq` (`None` from a daemon that predates it). The
-    /// scanner books a disk-log replay's new usage here (#1799).
+    /// scanner settles a disk-log replay here (#1799).
     ReplayDone { next_seq: Option<u64> },
 }
 
-/// Optional callback invoked on each [`OutputEvent`] of a terminal (for
-/// token scanning), with the terminal's id.
-pub type OutputHook = Box<dyn Fn(&str, OutputEvent) + Send + 'static>;
+/// Optional callback invoked with each [`Output`] of a terminal (for token
+/// scanning). Args: `(session_id, output)`.
+pub type OutputHook = Box<dyn Fn(&str, Output<'_>) + Send + 'static>;
 
 // ---------------------------------------------------------------------------
 // SpawnOptions (public API unchanged)
@@ -172,7 +191,7 @@ pub struct SpawnOptions {
     pub rows: u16,
     pub cols: u16,
     pub shell: Option<String>,
-    /// If set, called with the session id and each [`OutputEvent`].
+    /// If set, called with the session id and each [`Output`].
     pub on_output: Option<OutputHook>,
 }
 
@@ -196,6 +215,9 @@ pub struct PtyManager {
     /// How the ledger reads a shell (`ship_barrier::read_shell`; tests give
     /// their own answer).
     read: fn(u32, &str) -> crate::ship_barrier::ShellRead,
+    /// Which shell a process runs (`ship_barrier::shell_of`; tests give
+    /// their own answer).
+    kind: fn(u32) -> Option<&'static str>,
 }
 
 /// The current reader generation of each terminal ([`PtyManager::generations`]).
@@ -211,6 +233,7 @@ impl PtyManager {
             generations: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             ledger: crate::ship_barrier::Ledger::default(),
             read: crate::ship_barrier::read_shell,
+            kind: crate::ship_barrier::shell_of,
         }
     }
 
@@ -233,6 +256,17 @@ impl PtyManager {
     /// says it started outside, and at most once per posture change ([`crate::ship_barrier::Ledger::must_restart`]).
     pub fn must_restart(&self, id: &str, pid: Option<u32>, bin: &str) -> bool {
         self.ledger.must_restart(id, pid, bin, self.read)
+    }
+
+    /// Tell terminal `id`'s pane (`pty://barrier`, `unwrapped`) when its
+    /// shell, under the process the daemon names `pid`, is one the
+    /// ship-nothing barrier has no wrapper for, as the OS says it runs: once
+    /// per shell process and attachment ([`crate::ship_barrier::Ledger::unwrapped`]).
+    /// The sweep calls it for a terminal it leaves behind the barrier.
+    pub fn tell_unwrapped(&self, app: impl EventSink, id: &str, pid: Option<u32>) {
+        if let Some(shell) = self.ledger.unwrapped(id, pid, self.kind) {
+            app.send("pty://barrier", PtyBarrierEvent { session_id: id.to_string(), state: "unwrapped", shell });
+        }
     }
 
     /// A new reader generation for `id`: every reader started before it is
@@ -356,6 +390,8 @@ impl PtyManager {
             // Asked before the attach, so the replay's first chunk carries it.
             let replay_ends = client.marks_replay_end();
             let rx = client.attach(&id, 0)?;
+            // The pane is new: the sweep names its shell to it again.
+            self.ledger.reattached(&id);
             let generation = self.next_generation(&id);
             start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, Begins::Reattach { marked: replay_ends }, Arc::clone(&self.generations), generation);
             SpawnMode::Reattached
@@ -454,6 +490,7 @@ fn start_reader_thread(
     generation: u64,
 ) {
     let is_reattach = matches!(begins, Begins::Reattach { .. });
+    let fresh = matches!(begins, Begins::Fresh);
     let mut replay_ends = matches!(begins, Begins::Reattach { marked: true });
     // A reader whose shell was replaced: its exit isn't the terminal's.
     let replaced = move |id: &str| generations.lock().get(id).copied() != Some(generation);
@@ -467,6 +504,11 @@ fn start_reader_thread(
             // wait there never holds back the pane's output (#1739). It ends
             // once this thread does and it has caught up.
             let hook = on_output.and_then(|hook| spawn_output_hook(&id, hook));
+            // A fresh shell's seqs start at 0 again: the hook hears so
+            // before its first chunk (#1805).
+            if let (true, Some(hook)) = (fresh, &hook) {
+                let _ = hook.send(Hooked::Began);
+            }
             // Signal the frontend that this is a reattach before the data
             // stream starts arriving.
             if is_reattach {
@@ -513,8 +555,12 @@ fn start_reader_thread(
                                 replay_ends: replay_ends || logged,
                             },
                         );
-                        if let Some(ref hook) = hook {
-                            let _ = hook.send(OutputEvent::Data { seq, bytes });
+                        // A fresh shell's disk-log chunks are an earlier
+                        // life's output, scanned in that life: its numbers say
+                        // nothing about this one's, so the hook never sees
+                        // them (#1805).
+                        if let (Some(hook), false) = (&hook, fresh && logged) {
+                            let _ = hook.send(Hooked::Data(seq, bytes));
                         }
                     }
                     Ok(TermEvent::Exit { .. }) if replaced(&id) => break,
@@ -570,7 +616,7 @@ fn start_reader_thread(
                     Ok(TermEvent::ReplayDone { next_seq }) => {
                         replaying = false;
                         if let Some(ref hook) = hook {
-                            let _ = hook.send(OutputEvent::ReplayDone { next_seq });
+                            let _ = hook.send(Hooked::ReplayDone(next_seq));
                         }
                     }
                     // A reconnect is attaching this pane again: what the
@@ -599,17 +645,28 @@ fn start_reader_thread(
         .ok(); // spawn failure is logged implicitly; we don't propagate
 }
 
+/// An [`Output`] on its way to the hook's thread.
+enum Hooked {
+    Began,
+    Data(u64, Vec<u8>),
+    ReplayDone(Option<u64>),
+}
+
 /// Run `hook` on its own thread for terminal `id`: it is called with each
-/// event sent to the returned channel, in order, until the channel's sender
+/// output sent to the returned channel, in order, until the channel's sender
 /// is dropped. `None` (logged) if the thread could not start.
-fn spawn_output_hook(id: &str, hook: OutputHook) -> Option<std::sync::mpsc::Sender<OutputEvent>> {
-    let (tx, rx) = std::sync::mpsc::channel::<OutputEvent>();
+fn spawn_output_hook(id: &str, hook: OutputHook) -> Option<std::sync::mpsc::Sender<Hooked>> {
+    let (tx, rx) = std::sync::mpsc::channel::<Hooked>();
     let owner = id.to_string();
     let spawned = std::thread::Builder::new()
         .name(format!("pty-scan-{id}"))
         .spawn(move || {
-            for event in rx {
-                hook(&owner, event);
+            for out in rx {
+                match out {
+                    Hooked::Began => hook(&owner, Output::Began),
+                    Hooked::Data(seq, bytes) => hook(&owner, Output::Data { seq, bytes: &bytes }),
+                    Hooked::ReplayDone(next_seq) => hook(&owner, Output::ReplayDone { next_seq }),
+                }
             }
         });
     match spawned {
@@ -675,10 +732,10 @@ mod tests {
         let scanned = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let hook: OutputHook = {
             let scanned = Arc::clone(&scanned);
-            Box::new(move |id, event| {
+            Box::new(move |id, out| {
+                let Output::Data { seq, bytes } = out else { return };
                 let _ = held.recv_timeout(std::time::Duration::from_secs(20));
-                let OutputEvent::Data { seq, bytes } = event else { panic!("{event:?}") };
-                assert_eq!((id, &bytes[..]), ("slow-scan", &[b'a' + (seq % 26) as u8][..]));
+                assert_eq!((id, bytes), ("slow-scan", &[b'a' + (seq % 26) as u8][..]));
                 scanned.lock().push(seq);
             })
         };
@@ -727,9 +784,9 @@ mod tests {
         let hook: OutputHook = {
             let scanned = Arc::clone(&scanned);
             let signal = DropSignal(ended_tx);
-            Box::new(move |_id, event| {
+            Box::new(move |_id, out| {
                 let _keep = &signal;
-                if let OutputEvent::Data { seq, .. } = event {
+                if let Output::Data { seq, .. } = out {
                     scanned.lock().push(seq);
                 }
             })
@@ -751,16 +808,65 @@ mod tests {
         assert_eq!(*scanned.lock(), (0..50).collect::<Vec<_>>(), "it saw every chunk before ending");
     }
 
+    /// What the output hook of a reader with `begins` is handed for: a
+    /// disk-log chunk, then two chunks of the session's own counter.
+    /// `None` stands for [`Output::Began`].
+    fn hooked(begins: Begins) -> Vec<Option<u64>> {
+        let (tx, rx) = std::sync::mpsc::channel::<TermEvent>();
+        let (ended_tx, ended) = std::sync::mpsc::channel::<()>();
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let hook: OutputHook = {
+            let seen = Arc::clone(&seen);
+            let signal = DropSignal(ended_tx);
+            Box::new(move |_id, out| {
+                let _keep = &signal;
+                seen.lock().push(match out {
+                    Output::Began => None,
+                    Output::Data { seq, .. } => Some(seq),
+                    Output::ReplayDone { .. } => panic!("no replay end was sent"),
+                });
+            })
+        };
+        let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("life".to_string(), 1)])));
+        start_reader_thread(Quiet, "life".to_string(), rx, Some(hook), begins, generations, 1);
+        for seq in [u64::MAX, 0, 1] {
+            tx.send(TermEvent::Data { seq, bytes: vec![b'x'] }).unwrap();
+        }
+        drop(tx);
+        assert!(ended.recv_timeout(std::time::Duration::from_secs(5)).is_ok());
+        let seen = seen.lock().clone();
+        seen
+    }
+
+    /// #1805: a fresh shell under a terminal's id numbers its chunks from 0
+    /// again. Its hook hears that a new life began before any chunk, and
+    /// never sees the earlier life's disk log; a reattach is the same life,
+    /// so its hook hears no such thing.
+    #[test]
+    fn a_fresh_shell_tells_its_output_hook_a_new_life_began() {
+        assert_eq!(hooked(Begins::Fresh), vec![None, Some(0), Some(1)]);
+        assert_eq!(hooked(Begins::Reattach { marked: true }), vec![Some(u64::MAX), Some(0), Some(1)]);
+    }
+
     /// #1799: the token scanner hears where an attach's replay ended, in
     /// order with the chunks around it, so it can settle a disk-log replay
     /// and move its live mark past what the replay covered.
     #[test]
     fn the_output_hook_hears_where_the_replay_ended() {
+        #[derive(Debug, PartialEq)]
+        enum Heard {
+            Data(u64, Vec<u8>),
+            Done(Option<u64>),
+        }
         let (tx, rx) = std::sync::mpsc::channel::<TermEvent>();
         let heard = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let hook: OutputHook = {
             let heard = Arc::clone(&heard);
-            Box::new(move |_id, event| heard.lock().push(event))
+            Box::new(move |_id, out| match out {
+                Output::Data { seq, bytes } => heard.lock().push(Heard::Data(seq, bytes.to_vec())),
+                Output::ReplayDone { next_seq } => heard.lock().push(Heard::Done(next_seq)),
+                Output::Began => panic!("a reattach is the same life"),
+            })
         };
         let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("replay-end".to_string(), 1)])));
         start_reader_thread(Quiet, "replay-end".to_string(), rx, Some(hook), Begins::Reattach { marked: true }, generations, 1);
@@ -770,11 +876,7 @@ mod tests {
         assert!(eventually(5, || heard.lock().len() == 3), "{:?}", heard.lock());
         assert_eq!(
             *heard.lock(),
-            vec![
-                OutputEvent::Data { seq: u64::MAX - 1, bytes: b"old".to_vec() },
-                OutputEvent::ReplayDone { next_seq: Some(7) },
-                OutputEvent::Data { seq: 7, bytes: b"new".to_vec() },
-            ]
+            vec![Heard::Data(u64::MAX - 1, b"old".to_vec()), Heard::Done(Some(7)), Heard::Data(7, b"new".to_vec())]
         );
         drop(tx);
     }
@@ -853,6 +955,35 @@ mod tests {
         assert_eq!(tags(Begins::Fresh, false), [(false, false), (true, false), (false, false)]);
         // A reattached pane whose daemon may not mark its end learns it does.
         assert_eq!(tags(Begins::Reattach { marked: false }, true), [(true, false), (true, true), (false, true)]);
+    }
+
+    /// A sink that keeps each `pty://barrier` payload as JSON.
+    #[derive(Clone, Default)]
+    struct BarrierPayloads(Arc<parking_lot::Mutex<Vec<serde_json::Value>>>);
+
+    impl EventSink for BarrierPayloads {
+        fn send<P: Serialize + Clone>(&self, event: &str, payload: P) {
+            if event == "pty://barrier" {
+                self.0.lock().push(serde_json::to_value(payload).unwrap());
+            }
+        }
+    }
+
+    /// #1786: the sweep tells a pane once per shell process when its
+    /// terminal's shell, as the OS says it runs, has no wrapper of the
+    /// barrier's, and never for a zsh.
+    #[test]
+    fn tells_the_pane_once_when_its_shell_has_no_wrapper() {
+        let mut pty = PtyManager::new(DaemonClient::stub());
+        let sink = BarrierPayloads::default();
+        pty.kind = |_| Some("bash");
+        for _ in 0..3 {
+            pty.tell_unwrapped(sink.clone(), "term-1", Some(2_000_000_000));
+        }
+        assert_eq!(*sink.0.lock(), vec![serde_json::json!({ "sessionId": "term-1", "state": "unwrapped", "shell": "bash" })]);
+        pty.kind = |_| Some(crate::ship_barrier::WRAPPED_SHELL);
+        pty.tell_unwrapped(sink.clone(), "term-2", Some(2_000_000_000));
+        assert_eq!(sink.0.lock().len(), 1, "a zsh terminal is quiet");
     }
 
     /// The `(replay, replayEnds)` of each `pty://data` chunk a reader that

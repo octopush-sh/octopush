@@ -1107,13 +1107,34 @@ impl TokenEngine {
         }
     }
 
-    /// The scanner hook's entry point: one [`OutputEvent`](crate::pty_manager::OutputEvent)
-    /// of terminal `source`.
-    pub fn on_output(&self, source: &str, event: crate::pty_manager::OutputEvent) {
-        match event {
-            crate::pty_manager::OutputEvent::Data { seq, bytes } => self.scan_and_record(source, seq, &bytes),
-            crate::pty_manager::OutputEvent::ReplayDone { next_seq } => self.replay_done(source, next_seq),
+    /// Feed one output of a terminal's PTY to the scanner: a new shell's
+    /// life ([`Self::new_life`]), a chunk ([`Self::scan_and_record`]) or the
+    /// end of an attach's replay ([`Self::replay_done`]).
+    pub fn scan_output(&self, session_id: &str, out: crate::pty_manager::Output<'_>) {
+        match out {
+            crate::pty_manager::Output::Began => self.new_life(session_id),
+            crate::pty_manager::Output::Data { seq, bytes } => self.scan_and_record(session_id, seq, bytes),
+            crate::pty_manager::Output::ReplayDone { next_seq } => self.replay_done(session_id, next_seq),
         }
+    }
+
+    /// A fresh shell began under terminal `session_id` (#1805). The daemon
+    /// numbers its chunks from 0 again, so the earlier life's high-water mark
+    /// would skip the new shell's first output: it goes, with the running
+    /// total, which belonged to a `claude` that ran in the earlier shell. A
+    /// source scanned before #1799 stays one without its mark
+    /// (`pty_scan_unkeyed:<id>`): the earlier life's lines, still in the
+    /// daemon's log, were never kept.
+    pub fn new_life(&self, session_id: &str) {
+        let _scanning = scan_lock(session_id).lock();
+        self.replays.lock().remove(session_id);
+        let unkeyed = self.unkeyed(session_id);
+        let db = self.db.lock();
+        if unkeyed {
+            let _ = db.meta_set(&unkeyed_key(session_id), "1");
+        }
+        let _ = db.meta_delete(&pty_seq_key(session_id));
+        let _ = db.meta_delete(&pty_total_key(session_id));
     }
 
     /// Scan a PTY output chunk for a token-usage pattern and record it.
@@ -1155,9 +1176,9 @@ impl TokenEngine {
         // A replay whose end never came is over: what it held back waits
         // for the next replay, which reads the whole log again.
         self.replays.lock().remove(session_id);
-        let key = scan_seq_key(session_id);
+        let key = pty_seq_key(session_id);
         let stored = self.db.lock().meta_get(&key).ok().flatten();
-        if seq <= live_mark(stored.as_deref()) {
+        if live_mark(stored.as_deref()).is_some_and(|mark| seq <= mark) {
             return;
         }
         let Some(found) = scan_pty_output_found(session_id, buf) else { return };
@@ -1166,9 +1187,10 @@ impl TokenEngine {
         }
         let db = self.db.lock();
         let _ = db.meta_set(&key, &seq.to_string());
-        // A source with no mark has had nothing scanned: every line it
-        // accounts for is in `pty_scan_seen` from the start.
-        if stored.is_none() {
+        // A source with no mark has had nothing scanned (unless it was
+        // scanned before #1799 and has since begun a new life): every line
+        // it accounts for is in `pty_scan_seen` from the start.
+        if stored.is_none() && db.meta_get(&unkeyed_key(session_id)).ok().flatten().is_none() {
             let _ = db.meta_set(&keyed_key(session_id), "1");
         }
     }
@@ -1234,9 +1256,9 @@ impl TokenEngine {
         let Some(covered) = next_seq.and_then(|n| n.checked_sub(1)) else { return };
         let held = {
             let db = self.db.lock();
-            let key = scan_seq_key(session_id);
+            let key = pty_seq_key(session_id);
             let stored = db.meta_get(&key).ok().flatten();
-            if covered > live_mark(stored.as_deref()) {
+            if live_mark(stored.as_deref()).is_none_or(|mark| covered > mark) {
                 let _ = db.meta_set(&key, &covered.to_string());
                 if stored.is_none() {
                     let _ = db.meta_set(&keyed_key(session_id), "1");
@@ -1261,11 +1283,13 @@ impl TokenEngine {
         }
     }
 
-    /// A source scanned before #1799: it has a mark, but the lines it
-    /// booked then were never kept in `pty_scan_seen`.
+    /// A source scanned before #1799: it has a mark (or had one before a
+    /// new life, `pty_scan_unkeyed:<id>`), but the lines it booked then were
+    /// never kept in `pty_scan_seen`.
     fn unkeyed(&self, source: &str) -> bool {
         let db = self.db.lock();
-        db.meta_get(&scan_seq_key(source)).ok().flatten().is_some() && db.meta_get(&keyed_key(source)).ok().flatten().is_none()
+        let get = |key: String| db.meta_get(&key).ok().flatten().is_some();
+        !get(keyed_key(source)) && (get(pty_seq_key(source)) || get(unkeyed_key(source)))
     }
 
     /// Book one usage line the scan found, by the rules for a scraped line,
@@ -1455,30 +1479,34 @@ fn scan_disk_chunk(session_id: &str, buf: &[u8]) -> Vec<FoundUsage> {
     found.into_iter().map(|(_, found_usage)| found_usage).collect()
 }
 
-/// Meta key holding a source's live high-water seq (`scan_and_record`).
-fn scan_seq_key(session_id: &str) -> String {
-    format!("pty_scan_seq:{session_id}")
-}
-
 /// Meta key set once every usage line a source accounts for is kept in
 /// `pty_scan_seen` (#1799).
 fn keyed_key(session_id: &str) -> String {
     format!("pty_scan_keyed:{session_id}")
 }
 
-/// The live high-water seq a stored mark stands for: 0 (nothing scanned
-/// yet) when it is unset or unreadable, and when it is in the disk-log
-/// range, which only a replay before #1799 could have left there.
-fn live_mark(stored: Option<&str>) -> u64 {
-    match stored.and_then(|v| v.parse::<u64>().ok()) {
-        Some(mark) if !crate::pty_client::from_disk_log(mark) => mark,
-        _ => 0,
-    }
+/// Meta key marking a source scanned before #1799 whose mark a new life
+/// cleared ([`TokenEngine::new_life`]): it still has to learn its log.
+fn unkeyed_key(session_id: &str) -> String {
+    format!("pty_scan_unkeyed:{session_id}")
+}
+
+/// The live high-water seq a stored mark stands for: none (nothing scanned
+/// yet in this life) when it is unset or unreadable, and when it is in the
+/// disk-log range, which only a replay before #1799 could have left there.
+fn live_mark(stored: Option<&str>) -> Option<u64> {
+    stored.and_then(|v| v.parse::<u64>().ok()).filter(|mark| !crate::pty_client::from_disk_log(*mark))
 }
 
 /// Meta key holding the last cumulative `Total cost:` recorded for a source
 /// (`cost,input,output`), so a repeated summary records nothing and a grown
 /// one records only the growth.
+/// Where a terminal's scanner keeps the seq of the last chunk it booked:
+/// within one shell's life ([`TokenEngine::new_life`]).
+fn pty_seq_key(session_id: &str) -> String {
+    format!("pty_scan_seq:{session_id}")
+}
+
 fn pty_total_key(session_id: &str) -> String {
     format!("pty_scan_total:{session_id}")
 }
@@ -1784,6 +1812,28 @@ mod pty_scan_tests {
         let (calls, cost) = totals(&db);
         assert_eq!(calls, 3);
         assert!((cost - 1.70).abs() < 1e-9, "{cost}");
+    }
+
+    /// #1805: a shell re-spawned under a terminal's id numbers its chunks
+    /// from 0 again; the earlier life's mark (500) must not swallow the new
+    /// one's first output, and its `claude` starts a running total of its own.
+    #[test]
+    fn a_respawned_terminal_records_its_new_lifes_first_output() {
+        use crate::pty_manager::Output;
+        let (engine, db, _tmp) = engine_with_terminal();
+        let summary = b"Total cost: $1.00 | Input: 10K | Output: 1K";
+        engine.scan_output("term-1", Output::Data { seq: 500, bytes: summary });
+        assert_eq!(totals(&db).0, 1);
+        assert_eq!(db.lock().meta_get("pty_scan_seq:term-1").unwrap().as_deref(), Some("500"));
+
+        engine.scan_output("term-1", Output::Began);
+        engine.scan_output("term-1", Output::Data { seq: 3, bytes: summary });
+        let (calls, cost) = totals(&db);
+        assert_eq!(calls, 2, "the new life's usage at seq 3 is recorded");
+        assert!((cost - 2.00).abs() < 1e-9, "{cost}");
+        // Within the new life the mark holds again: its replay is not re-counted.
+        engine.scan_output("term-1", Output::Data { seq: 3, bytes: b"Total cost: $2.00" });
+        assert_eq!(totals(&db).0, 2);
     }
 
     #[test]
@@ -2137,6 +2187,24 @@ mod pty_scan_tests {
     }
 
     #[test]
+    fn a_terminal_scanned_before_the_fix_still_learns_its_log_after_a_new_life() {
+        use crate::pty_manager::Output;
+        let (engine, db, _tmp) = engine_with_terminal();
+        // Scanned before #1799: $0.50 is in the ledger, never kept.
+        db.lock().meta_set("pty_scan_seq:term-1", "40").unwrap();
+        engine.scan_output("term-1", Output::Began);
+        // A reattach of the new life replays the log, the earlier life's
+        // total included.
+        replay(&engine, &[summary("0.50").as_bytes()], 3);
+        assert_eq!(totals(&db).0, 0, "the earlier life's total is learned, not booked");
+        let log = format!("{}{}", summary("0.50"), summary("0.70"));
+        replay(&engine, &[log.as_bytes()], 5);
+        let (calls, cost) = totals(&db);
+        assert_eq!(calls, 1);
+        assert!((cost - 0.70).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
     fn a_new_terminal_keeps_its_lines_from_its_first_event() {
         let (engine, db, _tmp) = engine_with_terminal();
         engine.scan_and_record("term-1", 3, summary("0.70").as_bytes());
@@ -2191,12 +2259,12 @@ mod pty_scan_tests {
 
     #[test]
     fn live_mark_reads_a_disk_log_seq_as_unset() {
-        assert_eq!(live_mark(None), 0);
-        assert_eq!(live_mark(Some("garbage")), 0);
-        assert_eq!(live_mark(Some("17")), 17);
-        assert_eq!(live_mark(Some(&(u64::MAX / 2 - 1).to_string())), u64::MAX / 2 - 1);
-        assert_eq!(live_mark(Some(&(u64::MAX / 2).to_string())), 0);
-        assert_eq!(live_mark(Some(&(u64::MAX - 1).to_string())), 0);
+        assert_eq!(live_mark(None), None);
+        assert_eq!(live_mark(Some("garbage")), None);
+        assert_eq!(live_mark(Some("17")), Some(17));
+        assert_eq!(live_mark(Some(&(u64::MAX / 2 - 1).to_string())), Some(u64::MAX / 2 - 1));
+        assert_eq!(live_mark(Some(&(u64::MAX / 2).to_string())), None);
+        assert_eq!(live_mark(Some(&(u64::MAX - 1).to_string())), None);
     }
 
     #[test]
