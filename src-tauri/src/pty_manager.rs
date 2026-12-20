@@ -571,6 +571,7 @@ enum Begins {
 ///
 /// On a reattach (`begins`), a `pty://reattached` event is fired once before
 /// the normal event loop begins so the frontend can mark the terminal restored.
+#[allow(clippy::too_many_arguments)]
 fn start_reader_thread(
     app: impl EventSink,
     id: String,
