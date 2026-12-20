@@ -40,9 +40,10 @@ export const RECEIVE_HANDOFFS_LABEL = "Receive hand-offs from Epiku";
 export const RECEIVE_HANDOFFS_HELP =
   "Octopush asks Epiku for hand-offs addressed to you and tells Epiku when it has picked one up, sending only your token, the project id and, for a pick-up, the hand-off's id and the name Octopush. Nothing is started for you.";
 /** What follows from telling Epiku (#1784; the limits of #1710): a
- *  hand-off picked up leaves Epiku's queue, unless the token can only read. */
+ *  hand-off picked up leaves Epiku's queue; one kept out, and every one
+ *  under a token that can only read, still counts toward Epiku's cap (#1794). */
 export const RECEIVE_HANDOFFS_LIMITS =
-  "Once Octopush has told Epiku it picked a hand-off up, Epiku stops listing it as queued: it no longer counts toward your limit there, and another Mac with your token gets it only if it read it before then. With a token that can only read, Epiku isn't told, so a hand-off stays queued until it expires and every Mac with that token receives it.";
+  "Once Octopush has told Epiku it picked a hand-off up, Epiku stops listing it as queued: it no longer counts toward your limit there, and another Mac with your token gets it only if it read it before then. Epiku isn't told of a hand-off kept out, nor of any with a token that can only read: those stay queued and count toward your limit until they expire, and every Mac with that token receives them. To make room sooner, withdraw one from the assistant that handed it over.";
 /** The one line said when Epiku refused a pick-up because the token can
  *  only read (#1784): not an error, hand-offs keep arriving. */
 export const ACK_READ_ONLY_LINE = "Epiku isn't told when you pick a hand-off up, because this token can only read.";
