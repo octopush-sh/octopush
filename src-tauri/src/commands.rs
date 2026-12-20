@@ -5074,11 +5074,17 @@ fn terminal_session_options(
 /// ship nothing, in the app or through `octopush-mcp`, reaches terminals
 /// already open, attached or not. A terminal whose barrier can't be set up
 /// is stopped rather than left running outside it. Talk's own shells and
-/// background commands keep their own rules.
+/// background commands keep their own rules. Then each terminal's proof is
+/// judged (#1787, `PtyManager::judge_proofs`): a shell that hasn't reported
+/// after its startup files, or that an exec replaced, gets its pane's line,
+/// and nothing more. Only while its mission still ships nothing: a terminal
+/// whose mission came to deliver keeps its proof but isn't judged, so its
+/// pane gets no barrier line there.
 pub(crate) fn restart_unheld_terminals(app: &AppHandle) {
     use tauri::Manager;
     let state = app.state::<AppState>();
     let Ok(live) = state.pty.lock().list_live_sessions() else { return };
+    let mut judged = std::collections::HashSet::new();
     let talk = |id: &str| id.starts_with("talk-") || id.starts_with("talkproc-");
     for t in live.into_iter().filter(|t| t.running && !talk(&t.id)) {
         let ws = state.db.lock().workspace_for_terminal(&t.id).ok().flatten();
@@ -5092,10 +5098,18 @@ pub(crate) fn restart_unheld_terminals(app: &AppHandle) {
                 }
             }
         };
-        if let Err(e) = outcome {
-            tracing::warn!(terminal = %t.id, error = %e, "a terminal opened before its mission came to ship nothing wasn't restarted");
+        match outcome {
+            Ok(false) => {}
+            Ok(true) => {
+                judged.insert(t.id);
+            }
+            Err(e) => {
+                tracing::warn!(terminal = %t.id, error = %e, "a terminal opened before its mission came to ship nothing wasn't restarted");
+                judged.insert(t.id);
+            }
         }
     }
+    state.pty.lock().judge_proofs(app.clone(), &judged);
 }
 
 /// The barrier environment a live terminal of workspace `ws` must be
@@ -5134,13 +5148,14 @@ fn unheld_barrier(
 /// leads the session, `ship_barrier::ShellRead::Setup`, and only until it
 /// first hands over). The sweep's verdict
 /// stands: the shell isn't read again, nor restarted twice for a posture
-/// (`PtyManager::restart_judged`, #1725).
-fn restart_terminal_if_unheld(app: &AppHandle, state: &AppState, t: &crate::pty_client::TerminalInfo, ws: &str) -> AppResult<()> {
+/// (`PtyManager::restart_judged`, #1725). `Ok(true)` while the mission
+/// ships nothing.
+fn restart_terminal_if_unheld(app: &AppHandle, state: &AppState, t: &crate::pty_client::TerminalInfo, ws: &str) -> AppResult<bool> {
     if !crate::permissions::mission_ships_nothing(&state.db.lock().active_mission_for_workspace(ws)) {
-        return Ok(());
+        return Ok(false);
     }
     if unheld_barrier(app, state, t, crate::ship_barrier::terminal_env_for(&state.db, ws))?.is_none() {
-        return Ok(());
+        return Ok(true);
     }
     let (label, cwd) = {
         let db = state.db.lock();
@@ -5152,24 +5167,25 @@ fn restart_terminal_if_unheld(app: &AppHandle, state: &AppState, t: &crate::pty_
     let telemetry = crate::otel_run_cost::run_terminal_env(&state.db, &t.id);
     let opts = terminal_session_options(state, t.id.clone(), cwd, label, telemetry, None)?;
     state.pty.lock().restart_judged(app.clone(), opts, t.pid)?;
-    Ok(())
+    Ok(true)
 }
 
 /// [`restart_unheld_terminals`] for a Run session opened on a workspace's
-/// worktree, with the environment `create_session` gives one.
+/// worktree, with the environment `create_session` gives one. `Ok(true)`
+/// while the workspace's mission ships nothing.
 fn restart_session_if_unheld(
     app: &AppHandle,
     state: &AppState,
     t: &crate::pty_client::TerminalInfo,
     session: &Session,
-) -> AppResult<()> {
+) -> AppResult<bool> {
     let ws = state.db.lock().workspace_by_path(&session.project_root).ok().flatten().map(|(id, _)| id);
-    let Some(ws) = ws else { return Ok(()) };
+    let Some(ws) = ws else { return Ok(false) };
     if !crate::permissions::mission_ships_nothing(&state.db.lock().active_mission_for_workspace(&ws)) {
-        return Ok(());
+        return Ok(false);
     }
     let Some(barrier) = unheld_barrier(app, state, t, crate::ship_barrier::terminal_env_for(&state.db, &ws))? else {
-        return Ok(());
+        return Ok(true);
     };
     let mut guard = ContextGuard::auto_configure(&session.id, Path::new(&session.project_root));
     if let Some(block) = crate::workspace_ports::ensure_for_root(&state.db.lock(), &session.project_root) {
@@ -5196,7 +5212,7 @@ fn restart_session_if_unheld(
         },
         t.pid,
     )?;
-    Ok(())
+    Ok(true)
 }
 
 /// List all PTY sessions currently known to the daemon.
