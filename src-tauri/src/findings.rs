@@ -327,11 +327,12 @@ fn opens_key(own: &str, end: usize, below: &[&str]) -> bool {
 }
 
 /// Whether a header on `line` opens a key ([`opens_key`]), `below` the lines
-/// after it: for the first one that does, `Some(true)` when its END is on
-/// `line` too, `Some(false)` when it isn't. Every header on the line is
-/// read, so one that only names a key (an example value before a real key,
-/// as `docker inspect` prints every variable on one line) doesn't hide the
-/// key after it. The line is read through [`secret_scan::unescaped`], so a
+/// after it: for the last one that does, `Some(true)` when its END is on
+/// `line` too, `Some(false)` when it isn't. The last, so a key that ends on
+/// `line` doesn't hide one after it that runs on below. Every header on the
+/// line is read, so one that only names a key (an example value before a
+/// real key, as `docker inspect` prints every variable on one line) doesn't
+/// hide the key after it. The line is read through [`secret_scan::unescaped`], so a
 /// key whose line breaks a string escaped (`\n`, `\\n`, `\r\n`, `\u000a`,
 /// `%0A`, `&#10;`) reads as lines, and its escaped `+`, `/` and `=` as
 /// base64. Each header reads its line only up to the next header there,
@@ -350,6 +351,7 @@ fn header_view(line: &str, below: &[&str]) -> Option<bool> {
     // `k`: the line of `run` the header is on, counted on from the last
     // header, so the line is walked once.
     let (mut k, mut seen) = (0, 0);
+    let mut opened = None;
     for (n, h) in headers.iter().enumerate() {
         k += view[seen..h.start()].bytes().filter(|b| *b == b'\n').count();
         seen = h.start();
@@ -357,10 +359,10 @@ fn header_view(line: &str, below: &[&str]) -> Option<bool> {
         let own_end = next.unwrap_or_else(|| view[h.end()..].find('\n').map_or(view.len(), |p| h.end() + p));
         let below_own: &[&str] = if next.is_some() { &[] } else { &run[k + 1..] };
         if opens_key(&view[h.start()..own_end], h.len(), below_own) {
-            return Some(KEY_END.is_match(&view[h.end()..]));
+            opened = Some(h.end());
         }
     }
-    None
+    opened.map(|e| KEY_END.is_match(&view[e..]))
 }
 
 /// A line holding a key's END, read through [`secret_scan::unescaped`].
@@ -1054,6 +1056,21 @@ mod tests {
         // Example keys alone, however many on the line, are left alone.
         let examples = format!("A={} B={}", example.replace('\n', "\\n"), example.replace('\n', "\\n"));
         assert_eq!(withhold_key_blocks(&examples), examples);
+    }
+
+    #[test]
+    fn a_second_key_that_wraps_after_a_complete_key_on_its_line_is_withheld() {
+        // A whole key, then a second one on the same line whose text runs
+        // on to the next line: its END is there, and so are 15 of its lines.
+        let first = fake_key("RSA", 25);
+        let second = fake_key("EC", 25);
+        let r = secret_scan::REDACTED;
+        for esc in ["\\n", "\\u000a"] {
+            let line = format!("A={} B={}{esc}", first.join(esc), second[..12].join(esc));
+            let wrapped = second[12..].join(esc);
+            let text = format!("before\n{line}\n{wrapped}\nafter");
+            assert_eq!(scrubbed(&text, &second), format!("before\n{r}\nafter"), "{esc}");
+        }
     }
 
     #[test]
