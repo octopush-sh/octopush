@@ -1366,6 +1366,10 @@ describe("MissionCreator · the sheet (#1352)", () => {
     expect(region).toHaveAttribute("tabindex", "0");
     expect(region).toHaveClass("overflow-y-auto");
     expect(region).toHaveTextContent(/Octopush refuses the git pushes/);
+    // Where the tools on PATH are checked, and where only git push is (#1786).
+    expect(region).toHaveTextContent(
+      "Programs this workspace starts find git, gh and the publish and deploy tools on PATH behind the same check, in Talk, in crews and in zsh terminals. In a bash, sh or fish terminal in Run, only git push is refused once the shell's startup files have run.",
+    );
     region.focus();
     expect(region).toHaveFocus();
     // Focus inside the popover keeps it open.

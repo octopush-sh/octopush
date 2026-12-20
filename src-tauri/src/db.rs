@@ -1595,6 +1595,20 @@ impl Db {
                  ON epiku_handoffs(base_url, epiku_project) WHERE ack = 'due';",
         )?;
         self.canonicalize_epiku_handoff_keys()?;
+        // The usage lines the PTY scanner has accounted for, per terminal or
+        // session (#1799): one row per distinct line, keyed by its parsed
+        // running total or a SHA-256 of its JSON block, never the text. A
+        // replay of the daemon's disk log carries no live seq, so this is how
+        // the scanner tells a line already in the ledger from one printed
+        // while the app was closed (`TokenEngine::scan_and_record`).
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS pty_scan_seen (
+                 source_id TEXT NOT NULL,
+                 usage_key TEXT NOT NULL,
+                 seen_at   TEXT NOT NULL,
+                 PRIMARY KEY (source_id, usage_key)
+             );",
+        )?;
 
         // ── Ship-nothing findings (#1238, slice 3b): the reports Talk's
         // director stores with `submit_findings` (`findings.rs`). Each call
@@ -2308,7 +2322,8 @@ impl Db {
             // Usage page flags it and savings leave it out.
             cost_basis: cost_basis.to_string(),
             // No idempotency key: these are distinct billed calls (the PTY scanner
-            // already deduped via its seq high-water before we get here).
+            // dedupes before it gets here: its seq high-water mark and
+            // `pty_scan_seen`).
             idempotency_key: None,
             thread_id: thread_id.map(str::to_string),
             origin: origin.map(str::to_string),
@@ -3944,6 +3959,18 @@ impl Db {
             "UPDATE epiku_handoffs SET ack = ?3, ack_at = ?4
               WHERE base_url = ?1 AND epiku_project = ?2 AND ack = 'due'",
             params![base_url, epiku_project, ack, at],
+        )?)
+    }
+
+    /// A new token was saved for the Epiku at `base_url` (key form): the
+    /// pick-ups settled as `read_only` keep their code but lose their time,
+    /// so they no longer stand for the token kept now ([`Self::last_epiku_ack`]
+    /// skips them). How many there were.
+    pub fn retire_epiku_read_only_acks(&self, base_url: &str) -> AppResult<usize> {
+        Ok(self.conn.execute(
+            "UPDATE epiku_handoffs SET ack_at = NULL
+              WHERE base_url = ?1 AND ack = 'read_only' AND ack_at IS NOT NULL",
+            params![base_url],
         )?)
     }
 
@@ -7775,6 +7802,50 @@ impl Db {
     /// one-shot migration (e.g. tests simulating an upgrade from an older DB).
     pub fn meta_delete(&self, key: &str) -> AppResult<()> {
         self.conn.execute("DELETE FROM app_meta WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
+    /// Whether the PTY scanner has accounted for usage line `key` of
+    /// `source` (#1799).
+    pub fn pty_scan_seen(&self, source: &str, key: &str) -> AppResult<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM pty_scan_seen WHERE source_id = ?1 AND usage_key = ?2",
+                params![source, key],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Whether the PTY scanner has kept any usage line of `source`.
+    pub fn pty_scan_has_lines(&self, source: &str) -> AppResult<bool> {
+        Ok(self
+            .conn
+            .query_row("SELECT 1 FROM pty_scan_seen WHERE source_id = ?1 LIMIT 1", params![source], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
+    /// Remember that the PTY scanner accounted for usage line `key` of
+    /// `source`: true when this call added it, false when it was already
+    /// there, so of two callers only one wins the line.
+    pub fn claim_pty_scan_line(&self, source: &str, key: &str) -> AppResult<bool> {
+        let added = self.conn.execute(
+            "INSERT OR IGNORE INTO pty_scan_seen (source_id, usage_key, seen_at) VALUES (?1, ?2, ?3)",
+            params![source, key, Utc::now().to_rfc3339()],
+        )?;
+        Ok(added == 1)
+    }
+
+    /// Give back a line [`claim_pty_scan_line`](Self::claim_pty_scan_line)
+    /// just took when recording it then failed, so a later replay records it.
+    pub fn release_pty_scan_line(&self, source: &str, key: &str) -> AppResult<()> {
+        self.conn.execute(
+            "DELETE FROM pty_scan_seen WHERE source_id = ?1 AND usage_key = ?2",
+            params![source, key],
+        )?;
         Ok(())
     }
 

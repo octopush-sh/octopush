@@ -928,11 +928,10 @@ fn restore_active_sessions(app: tauri::AppHandle, state: &AppState) {
             }
         }
 
-        let db_for_hook = std::sync::Arc::clone(&state.db);
-        let scanner_hook: crate::pty_manager::OutputHook = Box::new(move |sid, seq, bytes| {
-            let engine =
-                crate::token_engine::TokenEngine::new(std::sync::Arc::clone(&db_for_hook));
-            engine.scan_and_record(sid, seq, bytes);
+        // One engine for the hook's life (#1799).
+        let engine = crate::token_engine::TokenEngine::new(std::sync::Arc::clone(&state.db));
+        let scanner_hook: crate::pty_manager::OutputHook = Box::new(move |sid, out| {
+            engine.scan_output(sid, out);
         });
 
         if let Err(e) = state.pty.lock().spawn(

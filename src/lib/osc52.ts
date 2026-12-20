@@ -132,14 +132,26 @@ export function attachOsc52Clipboard(term: Terminal, opts: Osc52Options): Osc52C
         term.write(bytes);
         return;
       }
-      term.write(bytes, () => {
+      // Counted before the call: right after a key or a paste, xterm parses
+      // the next write at once, inside `term.write`, answering the queries
+      // and running the OSC handlers in it before the call returns (#1795).
+      // Settled once, whether xterm runs the callback (now or later) or the
+      // write throws, so the gate is never stuck shut or opened early.
+      let settled = false;
+      const settle = () => {
+        if (settled) return;
+        settled = true;
         historyPending--;
         if (marked) markedPending--;
-      });
-      // Counted after the call: xterm never runs the callback synchronously
-      // from here, and a write that throws must not leave the gate stuck.
+      };
       historyPending++;
       if (marked) markedPending++;
+      try {
+        term.write(bytes, settle);
+      } catch (e) {
+        settle();
+        throw e;
+      }
     },
     inMarkedHistory() {
       return markedPending > 0;

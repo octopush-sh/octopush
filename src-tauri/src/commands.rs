@@ -82,10 +82,11 @@ pub async fn create_session(
 
     // Build a token scanner hook wired to the shared TokenEngine. `scan_and_record`
     // gates on the daemon `seq` so a reattach's replayed scrollback isn't re-counted.
-    let db_for_hook = std::sync::Arc::clone(&state.db);
-    let scanner_hook: crate::pty_manager::OutputHook = Box::new(move |sid, seq, bytes| {
-        let engine = crate::token_engine::TokenEngine::new(std::sync::Arc::clone(&db_for_hook));
-        engine.scan_and_record(sid, seq, bytes);
+    // One engine for the hook's life: a disk-log replay's chunks all reach
+    // the same one, which holds its usage lines until the replay ends (#1799).
+    let engine = crate::token_engine::TokenEngine::new(std::sync::Arc::clone(&state.db));
+    let scanner_hook: crate::pty_manager::OutputHook = Box::new(move |sid, out| {
+        engine.scan_output(sid, out);
     });
 
     let mut env = run_terminal_env(&guard, &session.agent.model);
@@ -5015,7 +5016,9 @@ fn terminal_session_options(
     // Names the terminal to `octopush-mcp hook` (Claude Code hooks, #287).
     env.insert(crate::claude_hooks::TERMINAL_ENV.to_string(), id.clone());
 
-    let db_for_hook = std::sync::Arc::clone(&state.db);
+    // One engine for the hook's life: a disk-log replay's chunks all reach
+    // the same one, which holds its usage lines until the last (#1799).
+    let engine = crate::token_engine::TokenEngine::new(std::sync::Arc::clone(&state.db));
     // Logbook: resolve the terminal's workspace once, then beat coalesced PTY
     // activity from the output hook — throttled to ≤1 write/min per terminal
     // (record_activity coalesces into one span, so a beat a minute keeps a live
@@ -5037,11 +5040,10 @@ fn terminal_session_options(
     }
     let db_for_activity = std::sync::Arc::clone(&state.db);
     let last_beat = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
-    let scanner_hook: crate::pty_manager::OutputHook = Box::new(move |sid, seq, bytes| {
-        let engine =
-            crate::token_engine::TokenEngine::new(std::sync::Arc::clone(&db_for_hook));
-        engine.scan_and_record(sid, seq, bytes);
-        if let Some(ws) = &ws_for_activity {
+    let scanner_hook: crate::pty_manager::OutputHook = Box::new(move |sid, out| {
+        engine.scan_output(sid, out);
+        let chunk = matches!(out, crate::pty_manager::Output::Data { .. });
+        if let Some(ws) = ws_for_activity.as_ref().filter(|_| chunk) {
             let now = chrono::Utc::now().timestamp();
             let prev = last_beat.load(std::sync::atomic::Ordering::Relaxed);
             if now - prev >= 60 {
@@ -5099,9 +5101,12 @@ pub(crate) fn restart_unheld_terminals(app: &AppHandle) {
 /// The barrier environment a live terminal of workspace `ws` must be
 /// restarted with, or `None` when it needn't be: the mission delivers, its
 /// shell started behind the barrier, or it was restarted behind it once
-/// already (`PtyManager::must_restart`, #1713). Stops the terminal and errs
-/// when the barrier can't be set up.
+/// already (`PtyManager::must_restart`, #1713). One left behind the barrier
+/// has its pane told when its shell has no wrapper of the barrier's
+/// (`PtyManager::tell_unwrapped`, #1786). Stops the terminal and errs when
+/// the barrier can't be set up.
 fn unheld_barrier(
+    app: &AppHandle,
     state: &AppState,
     t: &crate::pty_client::TerminalInfo,
     barrier: Result<std::collections::HashMap<String, String>, String>,
@@ -5114,7 +5119,9 @@ fn unheld_barrier(
         }
     };
     let Some(bin) = crate::ship_barrier::terminal_bin(&env) else { return Ok(None) };
-    if !state.pty.lock().must_restart(&t.id, t.pid, bin) {
+    let pty = state.pty.lock();
+    if !pty.must_restart(&t.id, t.pid, bin) {
+        pty.tell_unwrapped(app.clone(), &t.id, t.pid);
         return Ok(None);
     }
     Ok(Some(env))
@@ -5132,7 +5139,7 @@ fn restart_terminal_if_unheld(app: &AppHandle, state: &AppState, t: &crate::pty_
     if !crate::permissions::mission_ships_nothing(&state.db.lock().active_mission_for_workspace(ws)) {
         return Ok(());
     }
-    if unheld_barrier(state, t, crate::ship_barrier::terminal_env_for(&state.db, ws))?.is_none() {
+    if unheld_barrier(app, state, t, crate::ship_barrier::terminal_env_for(&state.db, ws))?.is_none() {
         return Ok(());
     }
     let (label, cwd) = {
@@ -5161,7 +5168,7 @@ fn restart_session_if_unheld(
     if !crate::permissions::mission_ships_nothing(&state.db.lock().active_mission_for_workspace(&ws)) {
         return Ok(());
     }
-    let Some(barrier) = unheld_barrier(state, t, crate::ship_barrier::terminal_env_for(&state.db, &ws))? else {
+    let Some(barrier) = unheld_barrier(app, state, t, crate::ship_barrier::terminal_env_for(&state.db, &ws))? else {
         return Ok(());
     };
     let mut guard = ContextGuard::auto_configure(&session.id, Path::new(&session.project_root));
@@ -5170,9 +5177,10 @@ fn restart_session_if_unheld(
     }
     let mut env = run_terminal_env(&guard, &session.agent.model);
     env.extend(barrier);
-    let db_for_hook = std::sync::Arc::clone(&state.db);
-    let scanner_hook: crate::pty_manager::OutputHook = Box::new(move |sid, seq, bytes| {
-        crate::token_engine::TokenEngine::new(std::sync::Arc::clone(&db_for_hook)).scan_and_record(sid, seq, bytes);
+    // One engine for the hook's life (#1799).
+    let engine = crate::token_engine::TokenEngine::new(std::sync::Arc::clone(&state.db));
+    let scanner_hook: crate::pty_manager::OutputHook = Box::new(move |sid, out| {
+        engine.scan_output(sid, out);
     });
     state.pty.lock().restart_judged(
         app.clone(),
@@ -7179,6 +7187,7 @@ pub async fn get_epiku_config() -> AppResult<Option<crate::issue_tracker::epiku:
 /// the same base URL only. Nothing is sent to Epiku here.
 #[tauri::command]
 pub async fn save_epiku_config(
+    state: State<'_, AppState>,
     base_url: String,
     project: String,
     token: Option<String>,
@@ -7189,6 +7198,10 @@ pub async fn save_epiku_config(
     let cfg = epiku::save_connection(prev.as_ref(), &base_url, &project, token.as_deref(), &*store)
         .map_err(AppError::Other)?;
     crate::settings::save_epiku_config(Some(cfg.clone()))?;
+    // A new token: what the old one could do no longer says anything (#1794).
+    if token.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+        crate::epiku_handoffs::token_saved(&state.db.lock(), &cfg.base_url)?;
+    }
     Ok(epiku::EpikuSettingsView { base_url: cfg.base_url, project: cfg.project, has_token: true })
 }
 

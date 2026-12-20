@@ -34,15 +34,17 @@ struct PtyDataEvent {
     bytes: Vec<u8>,
     /// True while the chunk is replayed scrollback (history shown again after
     /// a reattach), false for live output. The frontend's OSC 52 clipboard
-    /// guard refuses to act on history. See `TermEvent::ReplayDone`.
+    /// guard refuses to act on history. See `TermEvent::ReplayDone`. A chunk
+    /// of the daemon's disk log is history on any attach (#1795).
     replay: bool,
-    /// The daemon is known to mark where its replay ends
-    /// (`DaemonClient::marks_replay_end`), so `replay` is exact. False on a
-    /// reattach to a daemon that may not, where `replay` stays true for good
-    /// and also covers live output; and on a fresh spawn until a reconnect
-    /// re-attaches it (`TermEvent::Reattaching`, #1752). The frontend keeps
-    /// xterm's answers to replayed queries out of the shell only when it is
-    /// true (#1739).
+    /// `replay` is exact: the daemon is known to mark where its replay ends
+    /// (`DaemonClient::marks_replay_end`), or the chunk is from its disk log
+    /// (`pty_client::from_disk_log`), which only a replay sends (#1795).
+    /// False on a reattach to a daemon that may not mark it, where `replay`
+    /// stays true for good and also covers live output; and on a fresh spawn
+    /// until a reconnect re-attaches it (`TermEvent::Reattaching`, #1752).
+    /// The frontend keeps xterm's answers to replayed queries out of the
+    /// shell only when it is true (#1739).
     #[serde(rename = "replayEnds")]
     replay_ends: bool,
 }
@@ -98,6 +100,20 @@ struct PtyRestartedEvent {
     cwd: String,
 }
 
+/// Event payload for `pty://barrier` — what the process barrier of a
+/// terminal of a workspace whose mission ships nothing holds in its shell
+/// (#1786). `state` is `unwrapped`: `shell`, as the OS says the terminal's
+/// shell process runs it, is one whose startup files the barrier has no
+/// wrapper for, so they can move the shims off the front of PATH. Sent by
+/// the sweep's pass once per shell process ([`PtyManager::tell_unwrapped`]).
+#[derive(Serialize, Clone)]
+struct PtyBarrierEvent {
+    #[serde(rename = "sessionId")]
+    session_id: String,
+    state: &'static str,
+    shell: &'static str,
+}
+
 /// Event payload for `pty://reattached` — emitted once when a PTY is
 /// reattached to a surviving daemon session (i.e., after an Octopush restart).
 #[derive(Serialize, Clone)]
@@ -140,10 +156,28 @@ pub enum SpawnMode {
 // OutputHook type alias (preserved for scanner integration)
 // ---------------------------------------------------------------------------
 
-/// Optional callback invoked on each PTY read chunk (for token scanning).
-/// Args: `(session_id, seq, bytes)`. `seq` is the daemon's monotonic sequence
-/// number for the chunk — the scanner uses it to skip replayed scrollback.
-pub type OutputHook = Box<dyn Fn(&str, u64, &[u8]) + Send + 'static>;
+/// What a terminal's output hook is handed, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Output<'a> {
+    /// A fresh shell began under the terminal's id (a spawn, or a restart
+    /// behind the barrier): the daemon numbers its chunks from 0 again, so
+    /// a mark kept on the earlier life's seqs no longer holds (#1805). Sent
+    /// before the new life's first chunk.
+    Began,
+    /// A chunk and the daemon's sequence number for it, monotonic within
+    /// one life — the scanner uses it to skip replayed scrollback. A chunk of
+    /// the daemon's disk log is numbered down from `u64::MAX`
+    /// (`pty_client::from_disk_log`).
+    Data { seq: u64, bytes: &'a [u8] },
+    /// The attach's replay is over (`TermEvent::ReplayDone`): it covered every
+    /// seq below `next_seq` (`None` from a daemon that predates it). The
+    /// scanner settles a disk-log replay here (#1799).
+    ReplayDone { next_seq: Option<u64> },
+}
+
+/// Optional callback invoked with each [`Output`] of a terminal (for token
+/// scanning). Args: `(session_id, output)`.
+pub type OutputHook = Box<dyn Fn(&str, Output<'_>) + Send + 'static>;
 
 // ---------------------------------------------------------------------------
 // SpawnOptions (public API unchanged)
@@ -157,7 +191,7 @@ pub struct SpawnOptions {
     pub rows: u16,
     pub cols: u16,
     pub shell: Option<String>,
-    /// If set, called with `(session_id, bytes)` on each PTY data chunk.
+    /// If set, called with the session id and each [`Output`].
     pub on_output: Option<OutputHook>,
 }
 
@@ -181,6 +215,9 @@ pub struct PtyManager {
     /// How the ledger reads a shell (`ship_barrier::read_shell`; tests give
     /// their own answer).
     read: fn(u32, &str) -> crate::ship_barrier::ShellRead,
+    /// Which shell a process runs (`ship_barrier::shell_of`; tests give
+    /// their own answer).
+    kind: fn(u32) -> Option<&'static str>,
 }
 
 /// The current reader generation of each terminal ([`PtyManager::generations`]).
@@ -196,6 +233,7 @@ impl PtyManager {
             generations: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             ledger: crate::ship_barrier::Ledger::default(),
             read: crate::ship_barrier::read_shell,
+            kind: crate::ship_barrier::shell_of,
         }
     }
 
@@ -218,6 +256,17 @@ impl PtyManager {
     /// says it started outside, and at most once per posture change ([`crate::ship_barrier::Ledger::must_restart`]).
     pub fn must_restart(&self, id: &str, pid: Option<u32>, bin: &str) -> bool {
         self.ledger.must_restart(id, pid, bin, self.read)
+    }
+
+    /// Tell terminal `id`'s pane (`pty://barrier`, `unwrapped`) when its
+    /// shell, under the process the daemon names `pid`, is one the
+    /// ship-nothing barrier has no wrapper for, as the OS says it runs: once
+    /// per shell process and attachment ([`crate::ship_barrier::Ledger::unwrapped`]).
+    /// The sweep calls it for a terminal it leaves behind the barrier.
+    pub fn tell_unwrapped(&self, app: impl EventSink, id: &str, pid: Option<u32>) {
+        if let Some(shell) = self.ledger.unwrapped(id, pid, self.kind) {
+            app.send("pty://barrier", PtyBarrierEvent { session_id: id.to_string(), state: "unwrapped", shell });
+        }
     }
 
     /// A new reader generation for `id`: every reader started before it is
@@ -341,6 +390,8 @@ impl PtyManager {
             // Asked before the attach, so the replay's first chunk carries it.
             let replay_ends = client.marks_replay_end();
             let rx = client.attach(&id, 0)?;
+            // The pane is new: the sweep names its shell to it again.
+            self.ledger.reattached(&id);
             let generation = self.next_generation(&id);
             start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, Begins::Reattach { marked: replay_ends }, Arc::clone(&self.generations), generation);
             SpawnMode::Reattached
@@ -411,7 +462,12 @@ impl PtyManager {
 /// How a reader's attachment began.
 #[derive(Debug, Clone, Copy)]
 enum Begins {
-    /// A fresh shell: its output is live from the start.
+    /// A fresh shell: its own output is live from the start. Its attach
+    /// (from seq 0) replays the new session's ring, which holds only what
+    /// the new shell printed before the attach (a start-up query among it
+    /// must be answered), unless the ring is still empty: then the daemon
+    /// replays the terminal's disk log, which is an earlier life's output if
+    /// the daemon kept one, and that is history (#1795, `start_reader_thread`).
     Fresh,
     /// A reattach: the daemon replays the session's history first. `marked`:
     /// the daemon is known to mark where that replay ends
@@ -434,6 +490,7 @@ fn start_reader_thread(
     generation: u64,
 ) {
     let is_reattach = matches!(begins, Begins::Reattach { .. });
+    let fresh = matches!(begins, Begins::Fresh);
     let mut replay_ends = matches!(begins, Begins::Reattach { marked: true });
     // A reader whose shell was replaced: its exit isn't the terminal's.
     let replaced = move |id: &str| generations.lock().get(id).copied() != Some(generation);
@@ -447,6 +504,11 @@ fn start_reader_thread(
             // wait there never holds back the pane's output (#1739). It ends
             // once this thread does and it has caught up.
             let hook = on_output.and_then(|hook| spawn_output_hook(&id, hook));
+            // A fresh shell's seqs start at 0 again: the hook hears so
+            // before its first chunk (#1805).
+            if let (true, Some(hook)) = (fresh, &hook) {
+                let _ = hook.send(Hooked::Began);
+            }
             // Signal the frontend that this is a reattach before the data
             // stream starts arriving.
             if is_reattach {
@@ -459,10 +521,11 @@ fn start_reader_thread(
             }
 
             // Until the daemon marks the replay done, every chunk of a
-            // reattach is history. A fresh spawn starts live: its ring holds
-            // at most the shell's own first prompt at attach time, and this
-            // also keeps a daemon that predates `replay_done` fully working
-            // for new terminals. For a reattach to such a daemon the flag
+            // reattach is history. A fresh spawn starts live (a disk-log
+            // chunk aside, below): its ring holds at most the shell's own
+            // first prompt at attach time, and this also keeps a daemon that
+            // predates `replay_done` fully working for new terminals. For a
+            // reattach to such a daemon the flag
             // never clears and that pane's output stays tagged as history —
             // the safe failure: OSC 52 is ignored there until the daemon is
             // replaced, never a stale clipboard.
@@ -471,17 +534,33 @@ fn start_reader_thread(
             loop {
                 match rx.recv() {
                     Ok(TermEvent::Data { seq, bytes }) => {
+                        // A chunk of the daemon's disk log is history, and
+                        // surely so, however this attach began and whether or
+                        // not the daemon marks its replay's end (#1795): a
+                        // fresh shell's attach replays an earlier life's log
+                        // when the daemon kept one, and a reattach to a daemon
+                        // that may not mark the end replays the log once the
+                        // ring no longer reaches back to seq 0. Tagged exact,
+                        // the pane keeps xterm's answers to the queries in it
+                        // out of the shell. The ring's chunks keep the tags
+                        // above: on a fresh spawn they are the new shell's own
+                        // start-up output, live.
+                        let logged = crate::pty_client::from_disk_log(seq);
                         app.send(
                             "pty://data",
                             PtyDataEvent {
                                 session_id: id.clone(),
                                 bytes: bytes.clone(),
-                                replay: replaying,
-                                replay_ends,
+                                replay: replaying || logged,
+                                replay_ends: replay_ends || logged,
                             },
                         );
-                        if let Some(ref hook) = hook {
-                            let _ = hook.send((seq, bytes));
+                        // A fresh shell's disk-log chunks are an earlier
+                        // life's output, scanned in that life: its numbers say
+                        // nothing about this one's, so the hook never sees
+                        // them (#1805).
+                        if let (Some(hook), false) = (&hook, fresh && logged) {
+                            let _ = hook.send(Hooked::Data(seq, bytes));
                         }
                     }
                     Ok(TermEvent::Exit { .. }) if replaced(&id) => break,
@@ -534,8 +613,11 @@ fn start_reader_thread(
                             },
                         );
                     }
-                    Ok(TermEvent::ReplayDone) => {
+                    Ok(TermEvent::ReplayDone { next_seq }) => {
                         replaying = false;
+                        if let Some(ref hook) = hook {
+                            let _ = hook.send(Hooked::ReplayDone(next_seq));
+                        }
                     }
                     // A reconnect is attaching this pane again: what the
                     // daemon sends until its `replay_done` (the output missed
@@ -563,17 +645,28 @@ fn start_reader_thread(
         .ok(); // spawn failure is logged implicitly; we don't propagate
 }
 
+/// An [`Output`] on its way to the hook's thread.
+enum Hooked {
+    Began,
+    Data(u64, Vec<u8>),
+    ReplayDone(Option<u64>),
+}
+
 /// Run `hook` on its own thread for terminal `id`: it is called with each
-/// chunk sent to the returned channel, in order, until the channel's sender
+/// output sent to the returned channel, in order, until the channel's sender
 /// is dropped. `None` (logged) if the thread could not start.
-fn spawn_output_hook(id: &str, hook: OutputHook) -> Option<std::sync::mpsc::Sender<(u64, Vec<u8>)>> {
-    let (tx, rx) = std::sync::mpsc::channel::<(u64, Vec<u8>)>();
+fn spawn_output_hook(id: &str, hook: OutputHook) -> Option<std::sync::mpsc::Sender<Hooked>> {
+    let (tx, rx) = std::sync::mpsc::channel::<Hooked>();
     let owner = id.to_string();
     let spawned = std::thread::Builder::new()
         .name(format!("pty-scan-{id}"))
         .spawn(move || {
-            for (seq, bytes) in rx {
-                hook(&owner, seq, &bytes);
+            for out in rx {
+                match out {
+                    Hooked::Began => hook(&owner, Output::Began),
+                    Hooked::Data(seq, bytes) => hook(&owner, Output::Data { seq, bytes: &bytes }),
+                    Hooked::ReplayDone(next_seq) => hook(&owner, Output::ReplayDone { next_seq }),
+                }
             }
         });
     match spawned {
@@ -639,7 +732,8 @@ mod tests {
         let scanned = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let hook: OutputHook = {
             let scanned = Arc::clone(&scanned);
-            Box::new(move |id, seq, bytes| {
+            Box::new(move |id, out| {
+                let Output::Data { seq, bytes } = out else { return };
                 let _ = held.recv_timeout(std::time::Duration::from_secs(20));
                 assert_eq!((id, bytes), ("slow-scan", &[b'a' + (seq % 26) as u8][..]));
                 scanned.lock().push(seq);
@@ -690,9 +784,11 @@ mod tests {
         let hook: OutputHook = {
             let scanned = Arc::clone(&scanned);
             let signal = DropSignal(ended_tx);
-            Box::new(move |_id, seq, _bytes| {
+            Box::new(move |_id, out| {
                 let _keep = &signal;
-                scanned.lock().push(seq);
+                if let Output::Data { seq, .. } = out {
+                    scanned.lock().push(seq);
+                }
             })
         };
         let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("ends".to_string(), 1)])));
@@ -710,6 +806,79 @@ mod tests {
             "the hook thread outlived its closed feed"
         );
         assert_eq!(*scanned.lock(), (0..50).collect::<Vec<_>>(), "it saw every chunk before ending");
+    }
+
+    /// What the output hook of a reader with `begins` is handed for: a
+    /// disk-log chunk, then two chunks of the session's own counter.
+    /// `None` stands for [`Output::Began`].
+    fn hooked(begins: Begins) -> Vec<Option<u64>> {
+        let (tx, rx) = std::sync::mpsc::channel::<TermEvent>();
+        let (ended_tx, ended) = std::sync::mpsc::channel::<()>();
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let hook: OutputHook = {
+            let seen = Arc::clone(&seen);
+            let signal = DropSignal(ended_tx);
+            Box::new(move |_id, out| {
+                let _keep = &signal;
+                seen.lock().push(match out {
+                    Output::Began => None,
+                    Output::Data { seq, .. } => Some(seq),
+                    Output::ReplayDone { .. } => panic!("no replay end was sent"),
+                });
+            })
+        };
+        let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("life".to_string(), 1)])));
+        start_reader_thread(Quiet, "life".to_string(), rx, Some(hook), begins, generations, 1);
+        for seq in [u64::MAX, 0, 1] {
+            tx.send(TermEvent::Data { seq, bytes: vec![b'x'] }).unwrap();
+        }
+        drop(tx);
+        assert!(ended.recv_timeout(std::time::Duration::from_secs(5)).is_ok());
+        let seen = seen.lock().clone();
+        seen
+    }
+
+    /// #1805: a fresh shell under a terminal's id numbers its chunks from 0
+    /// again. Its hook hears that a new life began before any chunk, and
+    /// never sees the earlier life's disk log; a reattach is the same life,
+    /// so its hook hears no such thing.
+    #[test]
+    fn a_fresh_shell_tells_its_output_hook_a_new_life_began() {
+        assert_eq!(hooked(Begins::Fresh), vec![None, Some(0), Some(1)]);
+        assert_eq!(hooked(Begins::Reattach { marked: true }), vec![Some(u64::MAX), Some(0), Some(1)]);
+    }
+
+    /// #1799: the token scanner hears where an attach's replay ended, in
+    /// order with the chunks around it, so it can settle a disk-log replay
+    /// and move its live mark past what the replay covered.
+    #[test]
+    fn the_output_hook_hears_where_the_replay_ended() {
+        #[derive(Debug, PartialEq)]
+        enum Heard {
+            Data(u64, Vec<u8>),
+            Done(Option<u64>),
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<TermEvent>();
+        let heard = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let hook: OutputHook = {
+            let heard = Arc::clone(&heard);
+            Box::new(move |_id, out| match out {
+                Output::Data { seq, bytes } => heard.lock().push(Heard::Data(seq, bytes.to_vec())),
+                Output::ReplayDone { next_seq } => heard.lock().push(Heard::Done(next_seq)),
+                Output::Began => panic!("a reattach is the same life"),
+            })
+        };
+        let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("replay-end".to_string(), 1)])));
+        start_reader_thread(Quiet, "replay-end".to_string(), rx, Some(hook), Begins::Reattach { marked: true }, generations, 1);
+        tx.send(TermEvent::Data { seq: u64::MAX - 1, bytes: b"old".to_vec() }).unwrap();
+        tx.send(TermEvent::ReplayDone { next_seq: Some(7) }).unwrap();
+        tx.send(TermEvent::Data { seq: 7, bytes: b"new".to_vec() }).unwrap();
+        assert!(eventually(5, || heard.lock().len() == 3), "{:?}", heard.lock());
+        assert_eq!(
+            *heard.lock(),
+            vec![Heard::Data(u64::MAX - 1, b"old".to_vec()), Heard::Done(Some(7)), Heard::Data(7, b"new".to_vec())]
+        );
+        drop(tx);
     }
 
     /// A sink that keeps each `pty://data` payload as JSON.
@@ -735,7 +904,7 @@ mod tests {
         tx.send(TermEvent::Data { seq: 0, bytes: vec![b'a'] }).unwrap();
         tx.send(TermEvent::Data { seq: 1, bytes: vec![b'b'] }).unwrap();
         if marker {
-            tx.send(TermEvent::ReplayDone).unwrap();
+            tx.send(TermEvent::ReplayDone { next_seq: None }).unwrap();
         }
         tx.send(TermEvent::Data { seq: 2, bytes: vec![b'c'] }).unwrap();
         assert!(eventually(5, || sink.0.lock().len() == 3));
@@ -775,7 +944,7 @@ mod tests {
             tx.send(TermEvent::Data { seq: 0, bytes: vec![b'a'] }).unwrap();
             tx.send(TermEvent::Reattaching { marked }).unwrap();
             tx.send(TermEvent::Data { seq: 1, bytes: vec![b'b'] }).unwrap();
-            tx.send(TermEvent::ReplayDone).unwrap();
+            tx.send(TermEvent::ReplayDone { next_seq: None }).unwrap();
             tx.send(TermEvent::Data { seq: 2, bytes: vec![b'c'] }).unwrap();
             assert!(eventually(5, || sink.0.lock().len() == 3));
             drop(tx);
@@ -786,6 +955,251 @@ mod tests {
         assert_eq!(tags(Begins::Fresh, false), [(false, false), (true, false), (false, false)]);
         // A reattached pane whose daemon may not mark its end learns it does.
         assert_eq!(tags(Begins::Reattach { marked: false }, true), [(true, false), (true, true), (false, true)]);
+    }
+
+    /// A sink that keeps each `pty://barrier` payload as JSON.
+    #[derive(Clone, Default)]
+    struct BarrierPayloads(Arc<parking_lot::Mutex<Vec<serde_json::Value>>>);
+
+    impl EventSink for BarrierPayloads {
+        fn send<P: Serialize + Clone>(&self, event: &str, payload: P) {
+            if event == "pty://barrier" {
+                self.0.lock().push(serde_json::to_value(payload).unwrap());
+            }
+        }
+    }
+
+    /// #1786: the sweep tells a pane once per shell process when its
+    /// terminal's shell, as the OS says it runs, has no wrapper of the
+    /// barrier's, and never for a zsh.
+    #[test]
+    fn tells_the_pane_once_when_its_shell_has_no_wrapper() {
+        let mut pty = PtyManager::new(DaemonClient::stub());
+        let sink = BarrierPayloads::default();
+        pty.kind = |_| Some("bash");
+        for _ in 0..3 {
+            pty.tell_unwrapped(sink.clone(), "term-1", Some(2_000_000_000));
+        }
+        assert_eq!(*sink.0.lock(), vec![serde_json::json!({ "sessionId": "term-1", "state": "unwrapped", "shell": "bash" })]);
+        pty.kind = |_| Some(crate::ship_barrier::WRAPPED_SHELL);
+        pty.tell_unwrapped(sink.clone(), "term-2", Some(2_000_000_000));
+        assert_eq!(sink.0.lock().len(), 1, "a zsh terminal is quiet");
+    }
+
+    /// The `(replay, replayEnds)` of each `pty://data` chunk a reader that
+    /// began as `begins` forwards for `events`, in order.
+    fn tags_for(begins: Begins, events: Vec<TermEvent>) -> Vec<(bool, bool)> {
+        let chunks = events.iter().filter(|e| matches!(e, TermEvent::Data { .. })).count();
+        let (tx, rx) = std::sync::mpsc::channel::<TermEvent>();
+        let sink = DataPayloads::default();
+        let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("log".to_string(), 1)])));
+        start_reader_thread(sink.clone(), "log".to_string(), rx, None, begins, generations, 1);
+        for event in events {
+            tx.send(event).unwrap();
+        }
+        assert!(eventually(5, || sink.0.lock().len() == chunks));
+        drop(tx);
+        let tags = sink.0.lock().iter().map(|v| (v["replay"].as_bool().unwrap(), v["replayEnds"].as_bool().unwrap())).collect();
+        tags
+    }
+
+    /// A chunk of the daemon's disk log, numbered down from `u64::MAX` as
+    /// the daemon numbers them.
+    fn logged(back: u64) -> TermEvent {
+        TermEvent::Data { seq: u64::MAX - back, bytes: b"\x1b[c\x1b]11;?\x07".to_vec() }
+    }
+
+    /// A chunk of the session's own output (ring or live), numbered by its
+    /// counter.
+    fn own(seq: u64) -> TermEvent {
+        TermEvent::Data { seq, bytes: b"$ \x1b]11;?\x07".to_vec() }
+    }
+
+    /// #1795: a fresh shell's attach replays the terminal's disk log when
+    /// the new session's ring is still empty; if the daemon kept an earlier
+    /// life's log, that is history, and surely so, whether or not the daemon
+    /// marks its replay's end: the pane keeps xterm's answers to the queries
+    /// in it out of the new shell. The new shell's own output (its ring at
+    /// the attach, then live output) stays live, so a query it makes at
+    /// start-up is answered. Without a log, nothing changes.
+    #[test]
+    fn a_fresh_shell_tags_an_earlier_lifes_log_as_history() {
+        // A daemon that ends the replay with its marker.
+        assert_eq!(
+            tags_for(Begins::Fresh, vec![logged(2), logged(1), TermEvent::ReplayDone { next_seq: Some(0) }, own(0), own(1)]),
+            [(true, true), (true, true), (false, false), (false, false)]
+        );
+        // One that doesn't (it predates the marker): the log is still known.
+        assert_eq!(tags_for(Begins::Fresh, vec![logged(2), logged(1), own(0)]), [(true, true), (true, true), (false, false)]);
+        // The new shell printed before the attach: its ring is replayed, and
+        // it is the new shell's own output, live.
+        assert_eq!(
+            tags_for(Begins::Fresh, vec![own(0), own(1), TermEvent::ReplayDone { next_seq: Some(2) }, own(2)]),
+            [(false, false), (false, false), (false, false)]
+        );
+    }
+
+    /// #1795: the disk log a reattach replays (the ring no longer reaches
+    /// back to seq 0) is surely history even from a daemon that may not mark
+    /// its replay's end, so the pane drops xterm's answers to the queries in
+    /// it there too. The ring's chunks and live output from such a daemon
+    /// keep their tags: history that can't be trusted to end, so a live
+    /// program's queries are still answered. A daemon that marks its end is
+    /// unchanged.
+    #[test]
+    fn a_reattachs_disk_log_is_history_from_any_daemon() {
+        assert_eq!(
+            tags_for(Begins::Reattach { marked: false }, vec![logged(2), logged(1), own(7)]),
+            [(true, true), (true, true), (true, false)]
+        );
+        assert_eq!(
+            tags_for(Begins::Reattach { marked: false }, vec![own(0), own(1), own(2)]),
+            [(true, false), (true, false), (true, false)]
+        );
+        assert_eq!(
+            tags_for(Begins::Reattach { marked: true }, vec![logged(2), logged(1), TermEvent::ReplayDone { next_seq: Some(7) }, own(7)]),
+            [(true, true), (true, true), (false, true)]
+        );
+    }
+
+    /// A stand-in for the daemon on a socket of its own, enough for
+    /// `PtyManager`'s spawns and reattaches: `version` answers `version` and
+    /// lists `features`; `list_terminals` names `running` as running with
+    /// pid 4242; `spawn` answers pid 4242; `remove` is fine; and an `attach`
+    /// is answered as the daemon answers one: `ok`, the terminal's disk log
+    /// from `logs` (numbered down from `u64::MAX`; for a fresh spawn, an
+    /// earlier life's output, replayed while the new session's ring is still
+    /// empty), the session's own chunks from `ring` (numbered from 0),
+    /// `replay_done` when `marker`, then one live chunk, which asks for the
+    /// background colour.
+    fn fake_daemon(
+        version: &'static str,
+        features: &'static [&'static str],
+        running: Option<&'static str>,
+        logs: HashMap<&'static str, Vec<&'static [u8]>>,
+        ring: HashMap<&'static str, Vec<&'static [u8]>>,
+        marker: bool,
+    ) -> (tempfile::TempDir, String) {
+        use base64::Engine;
+        use std::io::{BufRead, Write};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sock = tmp.path().join("fake.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        std::thread::spawn(move || {
+            let Ok((conn, _)) = listener.accept() else { return };
+            let mut w = conn.try_clone().unwrap();
+            let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+            for line in std::io::BufReader::new(conn).lines() {
+                let Ok(line) = line else { break };
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let (reqid, id) = (req["reqid"].clone(), req["id"].as_str().unwrap_or("").to_string());
+                let mut out = Vec::new();
+                match req["method"].as_str() {
+                    Some("version") => out.push(serde_json::json!({ "type": "version", "reqid": reqid,
+                        "version": version, "protocol_version": 2, "features": features })),
+                    Some("list_terminals") => {
+                        let terminals: Vec<_> = running.iter().map(|t| serde_json::json!({ "id": t, "running": true, "pid": 4242 })).collect();
+                        out.push(serde_json::json!({ "type": "terminals", "reqid": reqid, "terminals": terminals }));
+                    }
+                    Some("spawn") => out.push(serde_json::json!({ "type": "spawned", "reqid": reqid, "id": id, "pid": 4242 })),
+                    Some("remove") => out.push(serde_json::json!({ "type": "ok", "reqid": reqid })),
+                    Some("attach") => {
+                        out.push(serde_json::json!({ "type": "ok", "reqid": reqid }));
+                        let log = logs.get(id.as_str()).cloned().unwrap_or_default();
+                        let n = log.len() as u64;
+                        for (i, chunk) in log.iter().enumerate() {
+                            out.push(serde_json::json!({ "event": "data", "id": id, "seq": u64::MAX - (n - i as u64), "bytes": b64(chunk) }));
+                        }
+                        let own = ring.get(id.as_str()).cloned().unwrap_or_default();
+                        for (seq, chunk) in own.iter().enumerate() {
+                            out.push(serde_json::json!({ "event": "data", "id": id, "seq": seq, "bytes": b64(chunk) }));
+                        }
+                        let next = own.len();
+                        if marker {
+                            out.push(serde_json::json!({ "event": "replay_done", "id": id, "next_seq": next }));
+                        }
+                        out.push(serde_json::json!({ "event": "data", "id": id, "seq": next, "bytes": b64(b"$ \x1b]11;?\x07") }));
+                    }
+                    _ => {}
+                }
+                for msg in out {
+                    if writeln!(w, "{msg}").is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        let sock = sock.to_string_lossy().into_owned();
+        (tmp, sock)
+    }
+
+    /// #1795, through the manager's own fresh spawns (`spawn`, the launch
+    /// restore's; `spawn_or_attach`, a pane's; and `restart_judged`'s
+    /// restart): an earlier life's log the attach replays reaches the pane
+    /// as exact history, whatever the daemon says about its marker, and the
+    /// new shell's own output after it is live. A terminal with no log is
+    /// live from its first byte, as before.
+    #[test]
+    fn every_fresh_spawn_tags_a_replayed_log_as_history() {
+        for (features, marker) in [(&["foreground_job", "replay_done"][..], true), (&[][..], false)] {
+            let old: &'static [u8] = b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[?2026$p\x1b[c\x1b[>c";
+            let logs = HashMap::from([("t-spawn", vec![old, old]), ("t-pane", vec![old]), ("t-restart", vec![old])]);
+            let (_tmp, sock) = fake_daemon("test", features, Some("t-restart"), logs, HashMap::new(), marker);
+            let client = DaemonClient::connect_to(&sock).unwrap();
+            let mut pty = PtyManager::new(Arc::clone(&client));
+            pty.read = |_: u32, _: &str| ShellRead::Unknown;
+            let sink = DataPayloads::default();
+            let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+            let env = HashMap::new();
+
+            pty.spawn(sink.clone(), opts("t-spawn", &cwd, &env)).unwrap();
+            assert!(matches!(pty.spawn_or_attach(sink.clone(), opts("t-pane", &cwd, &env)).unwrap(), SpawnMode::Spawned { .. }));
+            assert!(matches!(pty.spawn_or_attach(sink.clone(), opts("t-new", &cwd, &env)).unwrap(), SpawnMode::Spawned { .. }));
+            assert!(pty.restart_judged(sink.clone(), opts("t-restart", &cwd, &env), Some(4242)).unwrap().is_some());
+
+            let of = |id: &str| -> Vec<(bool, bool)> {
+                sink.0
+                    .lock()
+                    .iter()
+                    .filter(|v| v["sessionId"] == id)
+                    .map(|v| (v["replay"].as_bool().unwrap(), v["replayEnds"].as_bool().unwrap()))
+                    .collect()
+            };
+            assert!(eventually(5, || sink.0.lock().len() == 3 + 2 + 1 + 2), "features {features:?}: {:?}", sink.0.lock());
+            let (history, live) = ((true, true), (false, false));
+            assert_eq!(of("t-spawn"), [history, history, live], "spawn, features {features:?}");
+            assert_eq!(of("t-pane"), [history, live], "spawn_or_attach, features {features:?}");
+            assert_eq!(of("t-new"), [live], "a terminal with no log, features {features:?}");
+            assert_eq!(of("t-restart"), [history, live], "restart_judged, features {features:?}");
+        }
+    }
+
+    /// #1795: a pane reattached to a daemon from v0.4.88 on that lists
+    /// neither feature (v0.4.88–v0.4.173) knows by the daemon's version that
+    /// its replay ends with `replay_done`, so its ring history is exact and
+    /// xterm's answers to the queries in it stay out of the shell; live
+    /// output after the marker is live. One from before v0.4.88 sends no
+    /// marker and is not counted on: its ring history and live output stay
+    /// tagged as history that can't be trusted to end, as before.
+    #[test]
+    fn a_reattach_knows_the_marker_by_the_daemons_version() {
+        let old: &'static [u8] = b"\x1b]11;?\x07\x1b[?2026$p\x1b[c";
+        for (version, marker, expected) in [
+            ("0.4.120", true, [(true, true), (true, true), (false, true)]),
+            ("0.4.87", false, [(true, false), (true, false), (true, false)]),
+        ] {
+            let ring = HashMap::from([("t-alive", vec![old, old])]);
+            let (_tmp, sock) = fake_daemon(version, &[], Some("t-alive"), HashMap::new(), ring, marker);
+            let client = DaemonClient::connect_to(&sock).unwrap();
+            let mut pty = PtyManager::new(Arc::clone(&client));
+            let sink = DataPayloads::default();
+            let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+            assert_eq!(pty.spawn_or_attach(sink.clone(), opts("t-alive", &cwd, &HashMap::new())).unwrap(), SpawnMode::Reattached);
+            assert!(eventually(5, || sink.0.lock().len() == 3), "version {version}: {:?}", sink.0.lock());
+            let tags: Vec<(bool, bool)> =
+                sink.0.lock().iter().map(|v| (v["replay"].as_bool().unwrap(), v["replayEnds"].as_bool().unwrap())).collect();
+            assert_eq!(tags, expected, "version {version}");
+        }
     }
 
     fn opts(id: &str, cwd: &str, env: &HashMap<String, String>) -> SpawnOptions {
