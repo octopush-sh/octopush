@@ -42,8 +42,9 @@
 //!   started outside ([`Ledger`], #1713, #1720).
 //! - **Each terminal proves it** (#1787): a zsh terminal's last startup
 //!   file reports what it left through a private terminal sequence carrying
-//!   the spawn's nonce ([`zsh_finish`], [`NONCE_ENV`]), the PTY reader scans
-//!   for it ([`ReportScanner`]), and the ledger keeps a [`Proof`] per
+//!   the spawn's nonce and the shell's own pid ([`zsh_finish`],
+//!   [`NONCE_ENV`]), the PTY reader scans for it ([`ReportScanner`]), and
+//!   the ledger keeps a [`Proof`] per
 //!   terminal, which only ever writes a line in the pane: a proof never
 //!   restarts a terminal.
 //!
@@ -1255,22 +1256,42 @@ fn and_list(parts: &[String]) -> Option<String> {
 }
 
 /// What a terminal's shell reported about its barrier after its startup
-/// files (#1787, [`zsh_finish`]): [`BarrierReport`]'s fields and whether
-/// `GIT_SSH_COMMAND` names the ssh shim.
+/// files (#1787, [`zsh_finish`]): the reporting shell's pid (`$$`),
+/// [`BarrierReport`]'s fields and whether `GIT_SSH_COMMAND` names the ssh
+/// shim.
 #[derive(Debug, PartialEq)]
 pub struct TerminalReport {
+    /// The pid of the zsh that printed it. The nonce and the barrier's
+    /// `ZDOTDIR` stay in every child's environment of a shell whose finish
+    /// step never ran (bash, sh, fish, a zsh with `unsetopt rcs`), so an
+    /// interactive zsh started inside it reads the barrier's files and
+    /// reports too, with the terminal's nonce but about itself: only the
+    /// terminal's own shell's pid makes a report the terminal's.
+    pub pid: u32,
     pub held: BarrierReport,
     pub ssh: bool,
 }
 
+/// A decimal field of a report: digits only, never empty. Pure.
+fn decimal(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
 impl TerminalReport {
-    /// The report in a sequence's body, `<nonce>:<shims first 0|1>:<tokens
-    /// set>:<askpass 0|1>:<push rewrite 0|1>:<ssh 0|1>`, when it carries
-    /// `nonce` (never an empty one) and every field reads. Pure.
-    fn parse(body: &[u8], nonce: &str) -> Option<Self> {
+    /// The report in a sequence's body, `<nonce>:<pid>:<shims first
+    /// 0|1>:<tokens set>:<askpass 0|1>:<push rewrite 0|1>:<ssh 0|1>`, when
+    /// it carries `nonce` (never an empty one) and `pid` (never 0) and every
+    /// field reads. A report without the pid doesn't read. Pure.
+    fn parse(body: &[u8], nonce: &str, pid: u32) -> Option<Self> {
         let body = std::str::from_utf8(body).ok()?;
         let mut fields = body.split(':');
         if nonce.is_empty() || fields.next()? != nonce {
+            return None;
+        }
+        if pid == 0 || decimal(fields.next()?)? != pid {
             return None;
         }
         let flag = |s: &str| match s {
@@ -1279,14 +1300,14 @@ impl TerminalReport {
             _ => None,
         };
         let shims_first = flag(fields.next()?)?;
-        let tokens: u32 = fields.next().filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))?.parse().ok()?;
+        let tokens = decimal(fields.next()?)?;
         let askpass = flag(fields.next()?)?;
         let rewrite = flag(fields.next()?)?;
         let ssh = flag(fields.next()?)?;
         if fields.next().is_some() {
             return None;
         }
-        Some(Self { held: BarrierReport { shims_first, tokens, askpass, rewrite }, ssh })
+        Some(Self { pid, held: BarrierReport { shims_first, tokens, askpass, rewrite }, ssh })
     }
 
     /// What is missing, in words (`None` when nothing is): the end of the
@@ -1317,23 +1338,27 @@ const REPORT_MAX: usize = 256;
 /// Reads a terminal's report ([`TerminalReport`]) out of its output, chunk
 /// by chunk, as the PTY reader gets it (#1787): a sequence split across
 /// chunks is joined (at most [`REPORT_MAX`] bytes kept), one with another
-/// nonce or that doesn't read is skipped, and only the first report with
-/// this scanner's nonce is taken; every later one is ignored, so a program
-/// in the terminal that prints a report can't overturn the shell's own.
+/// nonce or another pid (a zsh started inside the terminal's shell), or
+/// that doesn't read, is skipped, and only the first report with this
+/// scanner's nonce and the terminal's shell's pid is taken; every later
+/// one is ignored, so a program in the terminal that prints a report can't
+/// overturn the shell's own.
 #[derive(Debug)]
 pub struct ReportScanner {
     nonce: String,
+    pid: u32,
     tail: Vec<u8>,
     done: bool,
 }
 
 impl ReportScanner {
-    pub fn new(nonce: &str) -> Self {
-        Self { nonce: nonce.to_string(), tail: Vec::new(), done: false }
+    /// A scanner for the report of the shell `pid` spawned with `nonce`.
+    pub fn new(nonce: &str, pid: u32) -> Self {
+        Self { nonce: nonce.to_string(), pid, tail: Vec::new(), done: false }
     }
 
     /// The report in `bytes`, with what the last chunks left unfinished,
-    /// the first time one with this nonce reads. Pure.
+    /// the first time one with this nonce and pid reads. Pure.
     pub fn feed(&mut self, bytes: &[u8]) -> Option<TerminalReport> {
         if self.done {
             return None;
@@ -1351,7 +1376,7 @@ impl ReportScanner {
                 }
                 return None;
             };
-            if let Some(report) = TerminalReport::parse(&buf[body..end], &self.nonce) {
+            if let Some(report) = TerminalReport::parse(&buf[body..end], &self.nonce, self.pid) {
                 self.done = true;
                 return Some(report);
             }
@@ -1386,8 +1411,9 @@ pub enum Proof {
     /// No report within [`PROOF_WAIT`]: a shell with no finish step (bash,
     /// sh, fish), a zsh whose user turned its startup files off
     /// (`unsetopt rcs`) or exec'd another program, or a shell from before
-    /// this build, with no nonce to match. A reattached shell whose
-    /// report may have scrolled out of the daemon's replay stays
+    /// this build, with no nonce to match. A zsh started inside such a
+    /// shell reports its own pid, which doesn't count. A reattached shell
+    /// whose report may have scrolled out of the daemon's replay stays
     /// `Waiting` instead ([`Ledger::rewatch`]).
     Unproven,
     /// The shell's first environment reads and no longer holds its nonce:
@@ -1459,11 +1485,13 @@ pub struct ProofNote {
 /// The note for terminal `id`'s report, read by its scanner for `nonce`:
 /// the first report of the shell the proof is for proves it or says it
 /// fell, and a later one after `Unproven` settles it. A report of a shell
-/// replaced since (another nonce), or once it stands proven, fell or was
-/// replaced, changes nothing.
+/// replaced since (another nonce), of another process than the proof's
+/// shell (a zsh started inside it, with the same nonce in its
+/// environment), or once it stands proven, fell or was replaced, changes
+/// nothing.
 pub fn reported(proofs: &Proofs, id: &str, nonce: &str, report: &TerminalReport) -> Option<ProofNote> {
     let mut all = proofs.lock();
-    let p = all.get_mut(id).filter(|p| !p.nonce.is_empty() && p.nonce == nonce)?;
+    let p = all.get_mut(id).filter(|p| !p.nonce.is_empty() && p.nonce == nonce && p.pid != 0 && p.pid == report.pid)?;
     let late = match p.proof {
         Proof::Waiting => false,
         Proof::Unproven => true,
@@ -2165,7 +2193,7 @@ while (( i < n )); do
   i=$(( i + 1 ))
 done
 [[ -n $ssh && ${GIT_SSH_COMMAND-} == "$ssh" ]] && sshed=1
-if [[ -o interactive && -n $nonce ]]; then builtin printf '\033]@OSC@;barrier=%s:%s:%s:%s:%s:%s\007' "$nonce" $shims $tokens $refuser $rewrite $sshed; fi
+if [[ -o interactive && -n $nonce ]]; then builtin printf '\033]@OSC@;barrier=%s:%s:%s:%s:%s:%s:%s\007' "$nonce" $$ $shims $tokens $refuser $rewrite $sshed; fi
 [[ ${(t)@NONCE@} == *readonly* ]] || builtin unset @NONCE@
 }
 "#;
@@ -2175,8 +2203,10 @@ if [[ -o interactive && -n $nonce ]]; then builtin printf '\033]@OSC@;barrier=%s
 /// tokens unset, the askpass refuser, the package script shell,
 /// `GIT_SSH_COMMAND` and each entry of the push rewrite the environment
 /// lost ([`git_pairs`]); then, in an interactive shell with a nonce
-/// ([`NONCE_ENV`]), the report of what it left ([`ReportScanner`]), and
-/// the nonce unset. A shell that isn't interactive (a setup script's
+/// ([`NONCE_ENV`]), the report of what it left ([`ReportScanner`]), with
+/// the shell's own pid (`$$`: a zsh started inside a shell that never
+/// unset the nonce reports as itself, [`TerminalReport::pid`]), and the
+/// nonce unset. A shell that isn't interactive (a setup script's
 /// `zsh -l -c`, a test command) never reports, so nothing is printed into
 /// a program's output. The literal paths come from the environment, since
 /// one folder serves every workspace; a user file that unsets them leaves a
@@ -3951,52 +3981,64 @@ mod tests {
 
     /// The PTY reader's scanner (#1787): a report reads whole or split
     /// across chunks anywhere, one byte at a time included; one with another
-    /// nonce, or that doesn't read, is skipped; only the first with the
-    /// scanner's nonce counts, so a program that prints one later can't
-    /// overturn it; an unfinished sequence longer than any report isn't
-    /// kept. Pure.
+    /// nonce or another pid (a zsh started inside the terminal's shell), or
+    /// that doesn't read, is skipped, a report without the pid included;
+    /// only the first with the scanner's nonce and pid counts, so a program
+    /// that prints one later can't overturn it; an unfinished sequence
+    /// longer than any report isn't kept. Pure.
     #[test]
     fn a_terminals_report_is_scanned_once_whatever_the_chunks() {
-        let good = report_seq("n0", "1:0:1:1:1");
-        let r = ReportScanner::new("n0").feed(format!("prompt$ {good}more").as_bytes()).expect("whole");
-        assert_eq!(r.missing(), None);
+        let good = report_seq("n0", "7:1:0:1:1:1");
+        let r = ReportScanner::new("n0", 7).feed(format!("prompt$ {good}more").as_bytes()).expect("whole");
+        assert_eq!((r.pid, r.missing()), (7, None));
         assert!(r.push_held());
         let text = format!("hello{good}");
         for cut in 0..text.len() {
-            let mut s = ReportScanner::new("n0");
+            let mut s = ReportScanner::new("n0", 7);
             let (a, b) = text.as_bytes().split_at(cut);
             let got = s.feed(a).or_else(|| s.feed(b));
             assert!(got.is_some(), "split at {cut}");
         }
-        let mut s = ReportScanner::new("n0");
+        let mut s = ReportScanner::new("n0", 7);
         assert_eq!(text.bytes().filter(|b| s.feed(&[*b]).is_some()).count(), 1, "one byte at a time");
         // Another nonce is skipped, in the same chunk as this one's.
-        let mut s = ReportScanner::new("n0");
-        assert!(s.feed(report_seq("n1", "1:0:1:1:1").as_bytes()).is_none(), "another nonce");
-        let fell = s.feed(format!("{}{}", report_seq("n1", "1:0:1:1:1"), report_seq("n0", "0:2:1:0:1")).as_bytes()).expect("this nonce's");
+        let mut s = ReportScanner::new("n0", 7);
+        assert!(s.feed(report_seq("n1", "7:1:0:1:1:1").as_bytes()).is_none(), "another nonce");
+        let fell = s.feed(format!("{}{}", report_seq("n1", "7:1:0:1:1:1"), report_seq("n0", "7:0:2:1:0:1")).as_bytes()).expect("this nonce's");
         assert_eq!(fell.missing().as_deref(), Some("its PATH doesn't start with the shims, 2 tokens are still set and git's push rewrite is missing"));
         assert!(!fell.push_held(), "neither the shims nor the rewrite");
         assert!(s.feed(good.as_bytes()).is_none(), "a second report is ignored");
+        // Another pid, this nonce (a zsh started inside the shell): skipped,
+        // and the shell's own still reads after it, in the same chunk too.
+        let mut s = ReportScanner::new("n0", 7);
+        assert!(s.feed(report_seq("n0", "8:1:0:1:1:1").as_bytes()).is_none(), "another pid");
+        let own = s.feed(format!("{}{}", report_seq("n0", "70:1:0:1:1:1"), report_seq("n0", "7:0:1:1:1:1")).as_bytes()).expect("the shell's own");
+        assert_eq!((own.pid, own.missing().as_deref()), (7, Some("its PATH doesn't start with the shims and 1 token is still set")));
         // Ended by ST as well as BEL.
-        assert!(ReportScanner::new("n0").feed(b"\x1b]6973;barrier=n0:1:0:1:1:1\x1b\\").is_some());
-        for body in ["1:0:1:1", "1:0:1:1:1:1", "2:0:1:1:1", "1:-1:1:1:1", "1:+1:1:1:1", "1::1:1:1", ""] {
-            assert!(ReportScanner::new("n0").feed(report_seq("n0", body).as_bytes()).is_none(), "doesn't read: {body:?}");
+        assert!(ReportScanner::new("n0", 7).feed(b"\x1b]6973;barrier=n0:7:1:0:1:1:1\x1b\\").is_some());
+        for body in ["7:1:0:1:1", "7:1:0:1:1:1:1", "7:2:0:1:1:1", "7:1:-1:1:1:1", "7:1:+1:1:1:1", "7:1::1:1:1", "+7:1:0:1:1:1", ":1:0:1:1:1", ""] {
+            assert!(ReportScanner::new("n0", 7).feed(report_seq("n0", body).as_bytes()).is_none(), "doesn't read: {body:?}");
         }
-        assert!(ReportScanner::new("").feed(report_seq("", "1:0:1:1:1").as_bytes()).is_none(), "an empty nonce never matches");
+        // A report without the pid (this slice's first format) never reads,
+        // whatever its fields say.
+        assert!(ReportScanner::new("n0", 7).feed(report_seq("n0", "1:0:1:1:1").as_bytes()).is_none(), "no pid");
+        assert!(ReportScanner::new("n0", 1).feed(report_seq("n0", "1:0:1:1:1").as_bytes()).is_none(), "no pid, read as one");
+        assert!(ReportScanner::new("n0", 0).feed(report_seq("n0", "0:1:0:1:1:1").as_bytes()).is_none(), "pid 0 never matches");
+        assert!(ReportScanner::new("", 7).feed(report_seq("", "7:1:0:1:1:1").as_bytes()).is_none(), "an empty nonce never matches");
         // The setup runner's exit report shares the OSC and is no report.
-        assert!(ReportScanner::new("n0").feed(b"\x1b]6973;exit=0\x07").is_none());
+        assert!(ReportScanner::new("n0", 7).feed(b"\x1b]6973;exit=0\x07").is_none());
         // Oversized: not kept, and its end alone isn't a report.
-        let mut s = ReportScanner::new("n0");
-        let mut long = b"\x1b]6973;barrier=n0:".to_vec();
+        let mut s = ReportScanner::new("n0", 7);
+        let mut long = b"\x1b]6973;barrier=n0:7:".to_vec();
         long.resize(long.len() + REPORT_MAX, b'1');
         assert!(s.feed(&long).is_none());
         assert!(s.tail.is_empty(), "an unfinished sequence that long isn't kept");
         assert!(s.feed(b":0:1:1:1\x07").is_none(), "its end alone");
         assert!(s.feed(good.as_bytes()).is_some(), "a later whole report still reads");
-        let no_ssh = ReportScanner::new("n0").feed(report_seq("n0", "0:0:1:1:0").as_bytes()).unwrap();
+        let no_ssh = ReportScanner::new("n0", 7).feed(report_seq("n0", "7:0:0:1:1:0").as_bytes()).unwrap();
         assert_eq!(no_ssh.missing().as_deref(), Some("its PATH doesn't start with the shims and GIT_SSH_COMMAND isn't the ssh shim"));
         assert!(!no_ssh.push_held());
-        let rewrite_only = ReportScanner::new("n0").feed(report_seq("n0", "0:0:1:1:1").as_bytes()).unwrap();
+        let rewrite_only = ReportScanner::new("n0", 7).feed(report_seq("n0", "7:0:0:1:1:1").as_bytes()).unwrap();
         assert!(rewrite_only.push_held(), "the push rewrite and the ssh shim still refuse a push");
     }
 
@@ -4011,9 +4053,9 @@ mod tests {
         move |_: u32| Seen { env: Some(vec!["HOME=/h".to_string(), format!("{NONCE_ENV}={nonce}")]), runner: Some(false) }
     }
 
-    /// The report `body` read for nonce `n1`.
+    /// The report `body` of the shell [`NO_PID`] read for nonce `n1`.
     fn n1_report(body: &str) -> TerminalReport {
-        ReportScanner::new("n1").feed(report_seq("n1", body).as_bytes()).unwrap()
+        ReportScanner::new("n1", NO_PID).feed(report_seq("n1", &format!("{NO_PID}:{body}")).as_bytes()).unwrap()
     }
 
     /// Each terminal's proof (#1787): its first report proves it or says it
@@ -4047,13 +4089,22 @@ mod tests {
         assert_eq!(note(&ledger, "t", "n1", "1:0:1:1:1"), None, "a forged good report later");
         assert!(ledger.judge_proofs(wait_over(), all, shows("n1")).is_empty());
         assert_eq!(ledger.proof("t"), Some(Proof::Fell));
-        // Unproven once the wait is over, once; then proven late.
+        // Unproven once the wait is over, once; then proven late. A report
+        // with its nonce from another process (a zsh started inside a shell
+        // that never unset it) proves nothing, before or after.
+        let nested = || {
+            let pid = NO_PID + 7;
+            ReportScanner::new("n1", pid).feed(report_seq("n1", &format!("{pid}:1:0:1:1:1")).as_bytes()).unwrap()
+        };
         let mut ledger = Ledger::default();
         ledger.spawned("t", &proof_env("n1"), NO_PID, None);
+        assert_eq!(reported(&ledger.proofs(), "t", "n1", &nested()), None, "another process's report");
         assert!(ledger.judge_proofs(std::time::Instant::now(), all, shows("n1")).is_empty(), "still waiting");
         let notes = ledger.judge_proofs(wait_over(), all, shows("n1"));
         assert_eq!(notes.iter().map(|n| (n.id.as_str(), n.state)).collect::<Vec<_>>(), [("t", "unproven")]);
         assert!(ledger.judge_proofs(wait_over(), all, shows("n1")).is_empty(), "said once");
+        assert_eq!(reported(&ledger.proofs(), "t", "n1", &nested()), None, "another process's report, late");
+        assert_eq!(ledger.proof("t"), Some(Proof::Unproven));
         let late = note(&ledger, "t", "n1", "1:0:1:1:1").expect("a late report");
         assert_eq!((late.state, late.late), ("proven", true));
         // Replaced: its first environment reads without its nonce. Not when
@@ -4262,12 +4313,13 @@ mod tests {
 
     /// A login zsh started through the barrier's files, interactive as a
     /// terminal's is, with the user's own crafted files (#1787): it reports
-    /// once what it left, with its nonce, and unsets the nonce; the push
-    /// rewrite and `GIT_SSH_COMMAND` are put back when a file dropped them.
-    /// A read-only PATH or token is left, reported (`Fell`), and the shell
-    /// goes on. A zsh whose files turn the rest off (`unsetopt rcs`) or exec
-    /// another program reports nothing (`Unproven`), and one that isn't
-    /// interactive (a setup script, a test command) never prints a report.
+    /// once what it left, with its nonce and its own pid, and unsets the
+    /// nonce; the push rewrite and `GIT_SSH_COMMAND` are put back when a file
+    /// dropped them. A read-only PATH or token is left, reported (`Fell`),
+    /// and the shell goes on. A zsh whose files turn the rest off (`unsetopt
+    /// rcs`) or exec another program reports nothing (`Unproven`), and one
+    /// that isn't interactive (a setup script, a test command) never prints
+    /// a report.
     #[test]
     fn a_zsh_terminal_reports_what_its_startup_files_left() {
         let Some(zsh) = ["/bin/zsh", "/usr/bin/zsh"].into_iter().map(Path::new).find(|p| p.exists()) else {
@@ -4277,28 +4329,14 @@ mod tests {
         let bin = r.barrier.bin.display().to_string();
         let probe = "print -r -- \"after|${PATH%%:*}|${GITHUB_TOKEN-unset}|${OCTOPUSH_SHIP_NOTHING_NONCE-unset}\"";
         let run = |case: &str, zprofile: &str, interactive: bool| -> (Option<TerminalReport>, String) {
-            let home = r.ws.parent().unwrap().join(format!("home-{case}"));
-            std::fs::create_dir_all(&home).unwrap();
-            std::fs::write(home.join(".zprofile"), zprofile).unwrap();
-            std::fs::write(home.join(".zlogin"), "export GITLAB_TOKEN=glpat_login\n").unwrap();
             let mut args = vec!["-l"];
             if interactive {
                 args.push("-i");
             }
             args.extend(["-c", probe]);
-            let out = Command::new(zsh)
-                .args(&args)
-                .env_clear()
-                .env("HOME", &home)
-                .env("PATH", "/usr/bin:/bin")
-                .envs(r.barrier.terminal_env("/usr/bin:/bin"))
-                .env(USER_ZDOTDIR, "")
-                .env(NONCE_ENV, "n1")
-                .output()
-                .unwrap();
-            let text = String::from_utf8_lossy(&out.stdout).into_owned();
-            let mut scanner = ReportScanner::new("n1");
-            (scanner.feed(&out.stdout), text)
+            let (pid, out) = terminal(&r, case, &[(".zprofile", zprofile), (".zlogin", "export GITLAB_TOKEN=glpat_login\n")], zsh, &args);
+            let text = String::from_utf8_lossy(&out).into_owned();
+            (ReportScanner::new("n1", pid).feed(&out), text)
         };
         let reorders = "export PATH=/usr/bin:/bin:$PATH\nexport GITHUB_TOKEN=ghp_profile\nexport GIT_CONFIG_COUNT=0\nunset GIT_SSH_COMMAND GIT_ASKPASS\n";
         let (report, text) = run("held", reorders, true);
@@ -4319,6 +4357,80 @@ mod tests {
         assert!(report.is_none(), "unsetopt rcs: no report: {text:?}");
         let (report, text) = run("exec", "exec /bin/sh -c 'echo exec-ran'\n", true);
         assert!(report.is_none() && text.contains("exec-ran") && !text.contains("after|"), "exec: no report: {text:?}");
+    }
+
+    /// Start `shell` with `args` as a barrier terminal of `r` would be, with
+    /// nonce `n1`, its home holding `files`, and return its pid and output.
+    fn terminal(r: &Repo, case: &str, files: &[(&str, &str)], shell: &Path, args: &[&str]) -> (u32, Vec<u8>) {
+        let home = r.ws.parent().unwrap().join(format!("home-{case}"));
+        std::fs::create_dir_all(&home).unwrap();
+        for (name, text) in files {
+            std::fs::write(home.join(name), text).unwrap();
+        }
+        let child = Command::new(shell)
+            .args(args)
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .envs(r.barrier.terminal_env("/usr/bin:/bin"))
+            .env(USER_ZDOTDIR, "")
+            .env(NONCE_ENV, "n1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        (pid, child.wait_with_output().unwrap().stdout)
+    }
+
+    /// A shell with no finish step leaves the nonce and the barrier's
+    /// `ZDOTDIR` to every child (#1787): an interactive zsh started inside a
+    /// bash terminal, or inside a zsh whose files ran `unsetopt rcs`, reads
+    /// the barrier's files and prints a report with the terminal's nonce,
+    /// about itself. It carries its own pid, so it never proves the
+    /// terminal's shell, which stays waiting, then `Unproven`.
+    #[test]
+    fn a_zsh_started_inside_a_terminals_shell_does_not_prove_it() {
+        let Some(zsh) = ["/bin/zsh", "/usr/bin/zsh"].into_iter().map(Path::new).find(|p| p.exists()) else {
+            return;
+        };
+        let r = repo();
+        // A command after it, so the outer shell forks the nested zsh rather
+        // than `exec` it as its last command (then it would be the
+        // terminal's shell, under the same pid).
+        let nested = format!("{} -i -c 'print -r -- nested-ran'; echo outer-ran", zsh.display());
+        let under_bash = (
+            "bash",
+            vec![(".bash_profile", "export PATH=/usr/bin:/bin:$PATH\n")],
+            Path::new(crate::talk_shell::TALK_BASH),
+            vec!["-l", "-c", nested.as_str()],
+        );
+        let under_rcs = ("rcs-nested", vec![(".zprofile", "unsetopt rcs\n")], zsh, vec!["-l", "-i", "-c", nested.as_str()]);
+        for (case, files, shell, args) in [under_bash, under_rcs] {
+            let (pid, out) = terminal(&r, case, &files, shell, &args);
+            let text = String::from_utf8_lossy(&out).into_owned();
+            assert!(text.contains("nested-ran") && text.contains("outer-ran"), "{case}: the nested zsh ran inside: {text:?}");
+            // The nested zsh did report, with the terminal's nonce: the case
+            // this guards against.
+            let head = "\x1b]6973;barrier=n1:";
+            let at = text.find(head).unwrap_or_else(|| panic!("{case}: the nested zsh reported: {text:?}"));
+            let theirs: u32 = text[at + head.len()..].split(':').next().and_then(|p| p.parse().ok()).expect("a pid");
+            assert_ne!(theirs, pid, "{case}: the nested zsh is another process");
+            let report = ReportScanner::new("n1", theirs).feed(&out).expect("the nested report reads for its own pid");
+            assert_eq!(report.missing(), None, "{case}: the nested zsh holds the barrier itself");
+            // The terminal's scanner skips it, and the ledger takes nothing
+            // from it: the terminal's shell is still waiting.
+            assert!(ReportScanner::new("n1", pid).feed(&out).is_none(), "{case}: not the terminal's report: {text:?}");
+            let mut ledger = Ledger::default();
+            ledger.spawned(case, &proof_env("n1"), pid, None);
+            assert_eq!(reported(&ledger.proofs(), case, "n1", &report), None, "{case}");
+            assert_eq!(ledger.proof(case), Some(Proof::Waiting), "{case}");
+            let late = std::time::Instant::now() + PROOF_WAIT;
+            let notes = ledger.judge_proofs(late, |_: &str| true, shows("n1"));
+            assert_eq!(notes.iter().map(|n| n.state).collect::<Vec<_>>(), ["unproven"], "{case}");
+            assert_eq!(reported(&ledger.proofs(), case, "n1", &report), None, "{case}: nor late");
+        }
     }
 
     /// `zsh_finish`'s text: it reports only in an interactive shell, puts
