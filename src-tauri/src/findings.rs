@@ -15,6 +15,7 @@ use crate::secret_scan::{self, KnownSecret, TextBlock};
 use serde::{Deserialize, Serialize};
 use regex::Regex;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::ops::Deref;
 use std::sync::LazyLock;
 
@@ -248,11 +249,12 @@ static KEY_END: LazyLock<Regex> =
 /// `read_file`'s and `cat -n`'s number and tab, `grep -n`'s `path:N:` and
 /// `N:` (and its context lines' `path-N-` and `N-`), the `>` of a quote, a
 /// diff's `+`, `-` or space, indentation (a YAML block's too), and the quote
-/// or `+` of a string split across lines. Base64 holds no tab, `:`, `-`,
-/// `>`, space or quote, so a line of key material loses at most a leading
-/// `+`, itself base64.
+/// or `+` of a string split across lines, that quote escaped too (`\"` in
+/// JSON inside JSON). Base64 holds no tab, `:`, `-`, `>`, space, backslash or
+/// quote, so a line of key material loses at most a leading `+`, itself
+/// base64.
 static LINE_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"^(?:\s*\d+\t|[^:\n]*:\d+:|\d+[:-]|[^:\n]*?-\d+-|>+|[-+"']|\s+)"#).unwrap()
+    Regex::new(r#"^(?:\s*\d+\t|[^:\n]*:\d+:|\d+[:-]|[^:\n]*?-\d+-|>+|\\+["']|[-+"']|\s+)"#).unwrap()
 });
 /// An armor header (`Version: GnuPG v2`, `Comment: …`; `Version:+GnuPG` in
 /// form encoding).
@@ -327,17 +329,23 @@ fn opens_key(own: &str, end: usize, below: &[&str]) -> bool {
 }
 
 /// Whether a header on `line` opens a key ([`opens_key`]), `below` the lines
-/// after it: for the last one that does, `Some(true)` when its END is on
-/// `line` too, `Some(false)` when it isn't. The last, so a key that ends on
-/// `line` doesn't hide one after it that runs on below. Every header on the
-/// line is read, so one that only names a key (an example value before a
-/// real key, as `docker inspect` prints every variable on one line) doesn't
-/// hide the key after it. The line is read through [`secret_scan::unescaped`], so a
-/// key whose line breaks a string escaped (`\n`, `\\n`, `\r\n`, `\u000a`,
-/// `%0A`, `&#10;`) reads as lines, and its escaped `+`, `/` and `=` as
-/// base64. Each header reads its line only up to the next header there,
-/// and only the line's last header reads the lines below, so a line full
-/// of headers is still read in linear time.
+/// after it: from the first one that does, `Some(true)` when every header
+/// on `line` has its own END after it there, `Some(false)` when one doesn't.
+/// Paired so, a key that ends on `line` doesn't hide one after it that runs
+/// on below, and a key cut on `line` doesn't take the END of a key after it
+/// (an example key, or a whole one) as its own. A bare header after a whole
+/// key on `line` withholds the lines below to the next END too. Every header
+/// on the line is read, so one that only names a key (an example value
+/// before a real key, as `docker inspect` prints every variable on one line)
+/// doesn't hide the key after it. The line and the lines below are read
+/// through [`secret_scan::unescaped`], so a key whose line breaks a string
+/// escaped (`\n`, `\\n`, `\r\n`, `\u000a`, `%0A`, `&#10;`) reads as lines, and
+/// its escaped `+`, `/` and `=` as base64; a line below that is key material
+/// as written is read as written. A value folded inside its first line of
+/// key material leaves a short base64 fragment at the end of `line`: the
+/// next line's start continues it. Each header reads its line only up to
+/// the next header there, and only the line's last header reads the lines
+/// below, so a line full of headers is still read in linear time.
 fn header_view(line: &str, below: &[&str]) -> Option<bool> {
     if !line.contains("BEGIN") {
         return None;
@@ -347,11 +355,26 @@ fn header_view(line: &str, below: &[&str]) -> Option<bool> {
     if headers.is_empty() {
         return None;
     }
-    let run: Vec<&str> = view.split('\n').chain(below.iter().take(KEY_LOOKAHEAD).copied()).collect();
+    let below_view: Vec<Cow<str>> = below
+        .iter()
+        .take(KEY_LOOKAHEAD)
+        .map(|&l| if is_key_line(l) { Cow::Borrowed(l) } else { secret_scan::unescaped(l) })
+        .collect();
+    let mut rest = below_view.iter().flat_map(|l| l.split('\n')).peekable();
+    let folded: String;
+    let mut run: Vec<&str> = view.split('\n').collect();
+    let last = run.len() - 1;
+    if last > 0 && !run[last].is_empty() && run[last].chars().all(is_base64) {
+        if let Some(next) = rest.next_if(|n| n.starts_with(is_base64)) {
+            folded = [run[last], next].concat();
+            run[last] = &folded;
+        }
+    }
+    run.extend(rest);
     // `k`: the line of `run` the header is on, counted on from the last
     // header, so the line is walked once.
     let (mut k, mut seen) = (0, 0);
-    let mut opened = None;
+    let mut first = None;
     for (n, h) in headers.iter().enumerate() {
         k += view[seen..h.start()].bytes().filter(|b| *b == b'\n').count();
         seen = h.start();
@@ -359,10 +382,20 @@ fn header_view(line: &str, below: &[&str]) -> Option<bool> {
         let own_end = next.unwrap_or_else(|| view[h.end()..].find('\n').map_or(view.len(), |p| h.end() + p));
         let below_own: &[&str] = if next.is_some() { &[] } else { &run[k + 1..] };
         if opens_key(&view[h.start()..own_end], h.len(), below_own) {
-            opened = Some(h.end());
+            first = Some(h.start());
+            break;
         }
     }
-    opened.map(|e| KEY_END.is_match(&view[e..]))
+    let first = first?;
+    let mut ends = KEY_END.find_iter(&view[first..]).map(|m| first + m.start()).peekable();
+    let mut open = 0usize;
+    for h in headers.iter().filter(|h| h.start() >= first) {
+        while ends.next_if(|&e| e < h.start()).is_some() {
+            open = open.saturating_sub(1);
+        }
+        open += 1;
+    }
+    Some(open.saturating_sub(ends.count()) == 0)
 }
 
 /// A line holding a key's END, read through [`secret_scan::unescaped`].
@@ -1071,6 +1104,66 @@ mod tests {
             let text = format!("before\n{line}\n{wrapped}\nafter");
             assert_eq!(scrubbed(&text, &second), format!("before\n{r}\nafter"), "{esc}");
         }
+    }
+
+    #[test]
+    fn a_key_cut_before_another_key_on_its_line_is_withheld_through_its_own_end() {
+        // Key A cut on its line, then an example key or a whole key B on the
+        // same line, then the rest of A below: B's END isn't A's.
+        let a = fake_key("RSA", 25);
+        let b = fake_key("EC", 25);
+        let example = [b[0].as_str(), "...", b[b.len() - 1].as_str()].join("\n");
+        let whole = b.join("\n");
+        let r = secret_scan::REDACTED;
+        for esc in ["\\n", "\\u000a", "%0A", "&#10;"] {
+            for other in [&example, &whole] {
+                let line = format!("A={}{esc} B={}", a[..12].join(esc), other.replace('\n', esc));
+                let text = format!("before\n{line}\n{}\nafter", a[12..].join(esc));
+                assert_eq!(scrubbed(&text, &a), format!("before\n{r}\nafter"), "{esc}");
+            }
+        }
+        // Paired so, a bare header after a whole key on its line withholds
+        // the lines below to the next END, here the end of the text.
+        let line = format!("A={} B={}", a.join("\\n"), b[0]);
+        assert_eq!(withhold_key_blocks(&format!("before\n{line}\nmore output")), format!("before\n{r}"));
+    }
+
+    #[test]
+    fn a_key_folded_inside_its_first_line_of_key_material_is_withheld() {
+        // A value folded at a fixed width: its first line ends with the
+        // header, an escaped break and fewer than 40 characters of key
+        // material, which the next line continues.
+        let key = fake_key("RSA", 25);
+        let r = secret_scan::REDACTED;
+        let cmd = "$ cat out/config.txt";
+        for esc in ["\\n", "%0A"] {
+            let flat = format!("value={}", key.join(esc));
+            for fragment in [1, 20, 39] {
+                let at = "value=".len() + key[0].len() + esc.len() + fragment;
+                let text = format!("{cmd}\n{}\n{}\nafter", &flat[..at], &flat[at..]);
+                assert_eq!(scrubbed(&text, &key), format!("{cmd}\n{r}\nafter"), "{esc} {fragment}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_whose_line_below_its_header_starts_with_an_escape_is_withheld() {
+        let key = fake_key("RSA", 25);
+        let pem = key.join("\n") + "\n";
+        let r = secret_scan::REDACTED;
+        // Split right after the header: the line below starts with `\n`,
+        // `\\n` (JSON inside JSON) or `%0A`.
+        let once = json_string(&pem);
+        for value in [once.clone(), json_string(&once), url_encoded(&pem, false)] {
+            let at = value.find("KEY-----").unwrap() + "KEY-----".len();
+            let text = format!("before\n\"key\": {}\n{}\nafter", &value[..at], &value[at..]);
+            assert_eq!(scrubbed(&text, &key), format!("before\n{r}\nafter"), "{value}");
+        }
+        // Each of its lines an item of an array in a JSON string, one per
+        // line: the lines below start with `\"`.
+        let items: Vec<String> = key.iter().map(|l| format!("\\\"{l}\\\",")).collect();
+        let text = format!("before\n\"key\": \"[{}\n]\"\nafter", items.join("\n"));
+        assert_eq!(scrubbed(&text, &key), format!("before\n{r}\n]\"\nafter"));
     }
 
     #[test]
