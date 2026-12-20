@@ -1121,17 +1121,27 @@ impl TokenEngine {
     /// A fresh shell began under terminal `session_id` (#1805). The daemon
     /// numbers its chunks from 0 again, so the earlier life's high-water mark
     /// would skip the new shell's first output: it goes, with the running
-    /// total, which belonged to a `claude` that ran in the earlier shell. A
-    /// source scanned before #1799 stays one without its mark
-    /// (`pty_scan_unkeyed:<id>`): the earlier life's lines, still in the
-    /// daemon's log, were never kept.
+    /// total, which belonged to a `claude` that ran in the earlier shell.
+    ///
+    /// The daemon appends the new life's output to the earlier life's log,
+    /// so the new life's first disk-log replay reads the earlier life's
+    /// tail. A line there the scan never kept (a summary a live read cut
+    /// short, a second one in one chunk, one printed while nothing scanned)
+    /// would be booked against a running total that is gone (#1799). So if
+    /// the earlier life scanned anything, that first whole replay only learns
+    /// its lines (`pty_scan_learn:<id>`, [`learning`](Self::learning)): it
+    /// can miss usage, never count it twice.
     pub fn new_life(&self, session_id: &str) {
         let _scanning = scan_lock(session_id).lock();
         self.replays.lock().remove(session_id);
-        let unkeyed = self.unkeyed(session_id);
         let db = self.db.lock();
-        if unkeyed {
-            let _ = db.meta_set(&unkeyed_key(session_id), "1");
+        let set = |key: String| db.meta_get(&key).ok().flatten().is_some();
+        let scanned = set(pty_seq_key(session_id))
+            || set(pty_total_key(session_id))
+            || set(keyed_key(session_id))
+            || db.pty_scan_has_lines(session_id).unwrap_or(true);
+        if scanned {
+            let _ = db.meta_set(&learn_key(session_id), "1");
         }
         let _ = db.meta_delete(&pty_seq_key(session_id));
         let _ = db.meta_delete(&pty_total_key(session_id));
@@ -1162,7 +1172,9 @@ impl TokenEngine {
     /// ([`replay_done`](Self::replay_done)). A source scanned before #1799
     /// holds ledger rows for lines that were never kept: its first whole
     /// replay only learns its lines and books none (`pty_scan_keyed:<id>` is
-    /// set once it has; a source with no mark yet starts keyed).
+    /// set once it has; a source with no mark yet starts keyed). So does the
+    /// first whole replay after a new life that followed any scanning
+    /// ([`new_life`](Self::new_life)).
     ///
     /// One source is scanned by one engine at a time (`scan_lock`): a pane
     /// reopened while its earlier attach's scanner still drains a backlog
@@ -1187,10 +1199,10 @@ impl TokenEngine {
         }
         let db = self.db.lock();
         let _ = db.meta_set(&key, &seq.to_string());
-        // A source with no mark has had nothing scanned (unless it was
-        // scanned before #1799 and has since begun a new life): every line
-        // it accounts for is in `pty_scan_seen` from the start.
-        if stored.is_none() && db.meta_get(&unkeyed_key(session_id)).ok().flatten().is_none() {
+        // A source with no mark has had nothing scanned in this life: every
+        // line it accounts for is in `pty_scan_seen` from the start (a
+        // replay still learning after a new life aside, `learning`).
+        if stored.is_none() {
             let _ = db.meta_set(&keyed_key(session_id), "1");
         }
     }
@@ -1202,7 +1214,7 @@ impl TokenEngine {
         if found.is_empty() && !last_chunk {
             return;
         }
-        let unkeyed = self.unkeyed(session_id);
+        let learning = self.learning(session_id);
         let mut replay = self.replays.lock().remove(session_id).unwrap_or_default();
         if replay.whole {
             // An earlier replay read to its end but never ended: this is a
@@ -1211,7 +1223,7 @@ impl TokenEngine {
         }
         for line in found {
             let db = self.db.lock();
-            let seen = if unkeyed {
+            let seen = if learning {
                 let _ = db.claim_pty_scan_line(session_id, &line.key);
                 true
             } else {
@@ -1248,9 +1260,11 @@ impl TokenEngine {
         if !replay.whole {
             return;
         }
-        if self.unkeyed(session_id) {
-            // Scanned before #1799: this replay only learned its lines.
-            let _ = self.db.lock().meta_set(&keyed_key(session_id), "1");
+        if self.learning(session_id) {
+            // This replay only learned its lines.
+            let db = self.db.lock();
+            let _ = db.meta_set(&keyed_key(session_id), "1");
+            let _ = db.meta_set(&learn_key(session_id), "done");
             return;
         }
         let Some(covered) = next_seq.and_then(|n| n.checked_sub(1)) else { return };
@@ -1283,13 +1297,16 @@ impl TokenEngine {
         }
     }
 
-    /// A source scanned before #1799: it has a mark (or had one before a
-    /// new life, `pty_scan_unkeyed:<id>`), but the lines it booked then were
-    /// never kept in `pty_scan_seen`.
-    fn unkeyed(&self, source: &str) -> bool {
+    /// The source's next whole disk-log replay only learns its lines (claims
+    /// them in `pty_scan_seen`, books none, leaves the mark alone): a source
+    /// scanned before #1799 (a mark, never keyed), whose booked lines were
+    /// never kept, or one whose shell began a new life after scanning
+    /// anything ([`new_life`](Self::new_life)).
+    fn learning(&self, source: &str) -> bool {
         let db = self.db.lock();
-        let get = |key: String| db.meta_get(&key).ok().flatten().is_some();
-        !get(keyed_key(source)) && (get(pty_seq_key(source)) || get(unkeyed_key(source)))
+        let get = |key: String| db.meta_get(&key).ok().flatten();
+        get(learn_key(source)).as_deref() == Some("1")
+            || (get(keyed_key(source)).is_none() && get(pty_seq_key(source)).is_some())
     }
 
     /// Book one usage line the scan found, by the rules for a scraped line,
@@ -1485,10 +1502,10 @@ fn keyed_key(session_id: &str) -> String {
     format!("pty_scan_keyed:{session_id}")
 }
 
-/// Meta key marking a source scanned before #1799 whose mark a new life
-/// cleared ([`TokenEngine::new_life`]): it still has to learn its log.
-fn unkeyed_key(session_id: &str) -> String {
-    format!("pty_scan_unkeyed:{session_id}")
+/// Meta key set to `1` when a source's next whole disk-log replay only
+/// learns its lines ([`TokenEngine::new_life`]), and to `done` once one has.
+fn learn_key(session_id: &str) -> String {
+    format!("pty_scan_learn:{session_id}")
 }
 
 /// The live high-water seq a stored mark stands for: none (nothing scanned
@@ -2202,6 +2219,65 @@ mod pty_scan_tests {
         let (calls, cost) = totals(&db);
         assert_eq!(calls, 1);
         assert!((cost - 0.70).abs() < 1e-9, "{cost}");
+    }
+
+    /// The re-review's first case: a live read cut the earlier life's total
+    /// ("$2" of "$2.25"), then the shell began a new life, and the new life's
+    /// first disk replay (before it kept a line) reads the earlier tail.
+    #[test]
+    fn a_new_lifes_first_replay_doesnt_book_the_earlier_lifes_cut_total_again() {
+        use crate::pty_manager::Output;
+        let (earlier, db, _tmp) = engine_with_terminal();
+        earlier.scan_and_record("term-1", 1, b"\x1b[3GTotal\x1b[9Gcost:\x1b[27G$2");
+        earlier.scan_and_record("term-1", 2, b".25\r\n$ ");
+        assert!((totals(&db).1 - 2.00).abs() < 1e-9, "the cut read booked $2");
+        // The daemon restarts: a new shell under the id, its output appended
+        // to the earlier life's log.
+        let new_life = TokenEngine::new(Arc::clone(&db));
+        new_life.scan_output("term-1", Output::Began);
+        new_life.scan_output("term-1", Output::Data { seq: 0, bytes: b"$ " });
+        let attach = TokenEngine::new(Arc::clone(&db));
+        let log = format!("$ claude\r\n{}$ $ ", summary("2.25"));
+        replay(&attach, &[log.as_bytes()], 1);
+        let (calls, cost) = totals(&db);
+        assert_eq!(calls, 1);
+        assert!(cost <= 2.25 + 1e-9, "never more than the true $2.25: {cost}");
+    }
+
+    /// The re-review's second case: the earlier life's last total was
+    /// printed while nothing scanned it.
+    #[test]
+    fn a_new_lifes_first_replay_doesnt_book_an_earlier_unscanned_total_against_a_dropped_total() {
+        use crate::pty_manager::Output;
+        let (earlier, db, _tmp) = engine_with_terminal();
+        earlier.scan_and_record("term-1", 1, summary("3.00").as_bytes());
+        // $5.00 is printed while the app is closed; then the daemon restarts.
+        let new_life = TokenEngine::new(Arc::clone(&db));
+        new_life.scan_output("term-1", Output::Began);
+        let attach = TokenEngine::new(Arc::clone(&db));
+        let log = format!("{}{}$ ", summary("3.00"), summary("5.00"));
+        replay(&attach, &[log.as_bytes()], 2);
+        let (calls, cost) = totals(&db);
+        assert_eq!(calls, 1);
+        assert!(cost <= 5.00 + 1e-9, "never more than the true $5.00: {cost}");
+        // Only that first replay learns: the new life's later usage, printed
+        // while nothing scanned, is booked by the next one.
+        let log = format!("{}{}$ claude\r\n{}$ ", summary("3.00"), summary("5.00"), summary("0.40"));
+        replay(&TokenEngine::new(Arc::clone(&db)), &[log.as_bytes()], 4);
+        let (calls, cost) = totals(&db);
+        assert_eq!(calls, 2);
+        assert!((cost - 3.40).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
+    fn a_terminal_with_no_scanning_behind_it_books_from_its_first_replay() {
+        use crate::pty_manager::Output;
+        let (engine, db, _tmp) = engine_with_terminal();
+        engine.scan_output("term-1", Output::Began);
+        replay(&engine, &[summary("0.60").as_bytes()], 3);
+        let (calls, cost) = totals(&db);
+        assert_eq!(calls, 1, "a brand-new terminal's first replay is not learn-only");
+        assert!((cost - 0.60).abs() < 1e-9, "{cost}");
     }
 
     #[test]

@@ -7704,6 +7704,15 @@ impl Db {
             .is_some())
     }
 
+    /// Whether the PTY scanner has kept any usage line of `source`.
+    pub fn pty_scan_has_lines(&self, source: &str) -> AppResult<bool> {
+        Ok(self
+            .conn
+            .query_row("SELECT 1 FROM pty_scan_seen WHERE source_id = ?1 LIMIT 1", params![source], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
     /// Remember that the PTY scanner accounted for usage line `key` of
     /// `source`: true when this call added it, false when it was already
     /// there, so of two callers only one wins the line.
