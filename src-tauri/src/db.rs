@@ -2299,7 +2299,8 @@ impl Db {
             // Usage page flags it and savings leave it out.
             cost_basis: cost_basis.to_string(),
             // No idempotency key: these are distinct billed calls (the PTY scanner
-            // already deduped via its seq high-water before we get here).
+            // dedupes before it gets here: its seq high-water mark and
+            // `pty_scan_seen`).
             idempotency_key: None,
             thread_id: thread_id.map(str::to_string),
             origin: origin.map(str::to_string),

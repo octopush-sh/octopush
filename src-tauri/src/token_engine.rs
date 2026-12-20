@@ -960,12 +960,34 @@ pub fn format_usd(n: f64) -> String {
 
 pub struct TokenEngine {
     db: Arc<Mutex<Db>>,
-    /// Per source, the usage lines of a disk-log replay in progress that may
-    /// be new: held until the replay's last chunk, or dropped when a line
-    /// the ledger already holds comes after them
-    /// ([`scan_and_record`](Self::scan_and_record)). A scanner hook keeps
-    /// one engine for its attach, so a replay's chunks all meet here.
-    replays: Mutex<std::collections::HashMap<String, Vec<FoundUsage>>>,
+    /// Per source, the disk-log replay this engine is reading
+    /// ([`scan_and_record`](Self::scan_and_record)). A scanner hook keeps one
+    /// engine for its attach, so a replay's chunks and its end meet here.
+    replays: Mutex<std::collections::HashMap<String, Replay>>,
+}
+
+/// A disk-log replay one engine is reading, for one source.
+#[derive(Default)]
+struct Replay {
+    /// Usage lines that may be new, in order: booked when the replay ends,
+    /// dropped when a line the ledger holds comes after them.
+    held: Vec<FoundUsage>,
+    /// Its last chunk (`u64::MAX - 1`) has been read.
+    whole: bool,
+}
+
+/// One lock per source, striped: a source's chunks are scanned by one
+/// engine at a time. A pane reopened while its earlier attach's scanner
+/// still drains a backlog runs two engines on one terminal, and the new
+/// attach's replay must not interleave with the old one's live chunks
+/// (#1799).
+static SCAN_LOCKS: [Mutex<()>; 32] = [const { parking_lot::const_mutex(()) }; 32];
+
+fn scan_lock(source: &str) -> &'static Mutex<()> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    source.hash(&mut hasher);
+    &SCAN_LOCKS[(hasher.finish() % SCAN_LOCKS.len() as u64) as usize]
 }
 
 impl TokenEngine {
@@ -1069,13 +1091,29 @@ impl TokenEngine {
             event.timestamp = Utc::now().to_rfc3339();
         }
         let db = self.db.lock();
-        db.record_token_spend_with_basis(&event, surface, thread_id, origin, basis, geo)?;
-        db.increment_session_tokens(
-            &event.session_id,
-            event.input_tokens,
-            event.output_tokens,
-        )?;
-        Ok(())
+        // The ledger row and the session's counters land together or not at
+        // all, so a caller that retries a failed record (the PTY scanner,
+        // #1799) never books the row twice.
+        db.execute_batch("SAVEPOINT record_token_spend")?;
+        let written = db
+            .record_token_spend_with_basis(&event, surface, thread_id, origin, basis, geo)
+            .and_then(|()| db.increment_session_tokens(&event.session_id, event.input_tokens, event.output_tokens));
+        match written {
+            Ok(()) => db.execute_batch("RELEASE record_token_spend"),
+            Err(e) => {
+                let _ = db.execute_batch("ROLLBACK TO record_token_spend; RELEASE record_token_spend");
+                Err(e)
+            }
+        }
+    }
+
+    /// The scanner hook's entry point: one [`OutputEvent`](crate::pty_manager::OutputEvent)
+    /// of terminal `source`.
+    pub fn on_output(&self, source: &str, event: crate::pty_manager::OutputEvent) {
+        match event {
+            crate::pty_manager::OutputEvent::Data { seq, bytes } => self.scan_and_record(source, seq, &bytes),
+            crate::pty_manager::OutputEvent::ReplayDone { next_seq } => self.replay_done(source, next_seq),
+        }
     }
 
     /// Scan a PTY output chunk for a token-usage pattern and record it.
@@ -1085,33 +1123,37 @@ impl TokenEngine {
     /// `pty_scan_seq:<id>`): a reattach whose history still fits the
     /// daemon's ring replays those chunks with their real seqs, and a chunk
     /// at or below the last seq that yielded an event is already-counted
-    /// history, so it is skipped. The mark moves only when a chunk yields an
+    /// history, so it is skipped. The mark moves when a chunk yields an
     /// event, which keeps DB writes rare (a match is uncommon; a re-scan of
-    /// an unmatched chunk is a cheap string search). A mark in the disk-log
-    /// range, which only a replay could have left before #1799, is read as
-    /// unset, so that terminal's scan resumes on its next live chunk and the
-    /// next event overwrites the mark.
+    /// an unmatched chunk is a cheap string search), and when a disk-log
+    /// replay ends (below). A mark in the disk-log range, which only a
+    /// replay could have left before #1799, is read as unset, so that
+    /// terminal's scan resumes on its next live chunk.
     ///
     /// **A chunk of the daemon's disk log** (`pty_client::from_disk_log`,
     /// numbered down from `u64::MAX`) comes from a reattach whose history
-    /// the ring no longer holds. It has no live seq, so it never moves the
-    /// mark, and its usage lines are told apart by content instead: every
-    /// line the scan accounts for, live or replayed, is kept in
-    /// `pty_scan_seen` (`FoundUsage::key`). A line already there, and every
-    /// line before it in the log, is history. The lines after the last such
-    /// line were printed while the app wasn't scanning, and are recorded
-    /// once, in order, when the replay's last chunk (`u64::MAX - 1`)
-    /// arrives. A source scanned before #1799 holds ledger rows for lines
-    /// that were never kept: its first whole replay only learns its lines
-    /// and records none (`pty_scan_keyed:<id>` is set once it has; a source
-    /// with no mark yet starts keyed).
+    /// the ring no longer holds. It has no live seq, and its usage lines are
+    /// told apart by content instead: every line the scan accounts for, live
+    /// or replayed, is kept in `pty_scan_seen` (`FoundUsage::key`). A line
+    /// already there, and every line before it in the log, is history. The
+    /// lines after the last such line were printed while nothing scanned
+    /// them, and are booked once, in order, when the replay ends
+    /// ([`replay_done`](Self::replay_done)). A source scanned before #1799
+    /// holds ledger rows for lines that were never kept: its first whole
+    /// replay only learns its lines and books none (`pty_scan_keyed:<id>` is
+    /// set once it has; a source with no mark yet starts keyed).
+    ///
+    /// One source is scanned by one engine at a time (`scan_lock`): a pane
+    /// reopened while its earlier attach's scanner still drains a backlog
+    /// runs two scanners on one terminal.
     pub fn scan_and_record(&self, session_id: &str, seq: u64, buf: &[u8]) {
+        let _scanning = scan_lock(session_id).lock();
         if crate::pty_client::from_disk_log(seq) {
             self.scan_disk_log(session_id, seq, buf);
             return;
         }
-        // A replay that never reached its last chunk is over: what it held
-        // back waits for the next replay, which reads the whole log again.
+        // A replay whose end never came is over: what it held back waits
+        // for the next replay, which reads the whole log again.
         self.replays.lock().remove(session_id);
         let key = scan_seq_key(session_id);
         let stored = self.db.lock().meta_get(&key).ok().flatten();
@@ -1138,13 +1180,13 @@ impl TokenEngine {
         if found.is_empty() && !last_chunk {
             return;
         }
-        // Scanned before #1799: its lines in the ledger were never kept.
-        let unkeyed = {
-            let db = self.db.lock();
-            db.meta_get(&scan_seq_key(session_id)).ok().flatten().is_some()
-                && db.meta_get(&keyed_key(session_id)).ok().flatten().is_none()
-        };
-        let mut held = self.replays.lock().remove(session_id).unwrap_or_default();
+        let unkeyed = self.unkeyed(session_id);
+        let mut replay = self.replays.lock().remove(session_id).unwrap_or_default();
+        if replay.whole {
+            // An earlier replay read to its end but never ended: this is a
+            // new one.
+            replay = Replay::default();
+        }
         for line in found {
             let db = self.db.lock();
             let seen = if unkeyed {
@@ -1155,22 +1197,60 @@ impl TokenEngine {
             };
             drop(db);
             if seen {
-                held.clear();
+                replay.held.clear();
             } else {
-                held.push(line);
+                replay.held.push(line);
             }
         }
-        if !last_chunk {
-            self.replays.lock().insert(session_id.to_string(), held);
+        replay.whole = last_chunk;
+        self.replays.lock().insert(session_id.to_string(), replay);
+    }
+
+    /// The end of an attach's replay: it covered every seq below
+    /// `next_seq`. A disk-log replay read to its last chunk is settled
+    /// here: the live mark moves to `next_seq - 1`, then the lines it held
+    /// are booked.
+    ///
+    /// The mark moves first because the attach this one replaced may still
+    /// be draining output it was sent before: chunks below `next_seq`, with
+    /// their live seqs, that this replay read too. Past the mark, that
+    /// scanner skips them. A line it booked meanwhile is kept by now, so it
+    /// drops itself and every held line before it. A daemon from before
+    /// #1746 doesn't say where its replay ended: such a replay books
+    /// nothing, rather than risk a line being booked twice.
+    pub fn replay_done(&self, session_id: &str, next_seq: Option<u64>) {
+        let _scanning = scan_lock(session_id).lock();
+        let Some(replay) = self.replays.lock().remove(session_id) else { return };
+        // A replay that never reached its last chunk might have shown its
+        // held lines were already counted: the next replay decides.
+        if !replay.whole {
             return;
         }
-        if unkeyed {
+        if self.unkeyed(session_id) {
+            // Scanned before #1799: this replay only learned its lines.
             let _ = self.db.lock().meta_set(&keyed_key(session_id), "1");
             return;
         }
+        let Some(covered) = next_seq.and_then(|n| n.checked_sub(1)) else { return };
+        let held = {
+            let db = self.db.lock();
+            let key = scan_seq_key(session_id);
+            let stored = db.meta_get(&key).ok().flatten();
+            if covered > live_mark(stored.as_deref()) {
+                let _ = db.meta_set(&key, &covered.to_string());
+                if stored.is_none() {
+                    let _ = db.meta_set(&keyed_key(session_id), "1");
+                }
+            }
+            let mut held = replay.held;
+            if let Some(last_kept) = held.iter().rposition(|line| db.pty_scan_seen(session_id, &line.key).unwrap_or(false)) {
+                held.drain(..=last_kept);
+            }
+            held
+        };
         for line in held {
             // Claimed before it is booked: of two replays of one terminal
-            // at once (a pane reopened mid-replay), one books the line.
+            // ending at once, one books the line.
             let key = line.key.clone();
             if !self.db.lock().claim_pty_scan_line(session_id, &key).unwrap_or(false) {
                 continue;
@@ -1179,6 +1259,13 @@ impl TokenEngine {
                 let _ = self.db.lock().release_pty_scan_line(session_id, &key);
             }
         }
+    }
+
+    /// A source scanned before #1799: it has a mark, but the lines it
+    /// booked then were never kept in `pty_scan_seen`.
+    fn unkeyed(&self, source: &str) -> bool {
+        let db = self.db.lock();
+        db.meta_get(&scan_seq_key(source)).ok().flatten().is_some() && db.meta_get(&keyed_key(source)).ok().flatten().is_none()
     }
 
     /// Book one usage line the scan found, by the rules for a scraped line,
@@ -1785,6 +1872,8 @@ mod pty_scan_tests {
 
     /// A usage JSON block, as an API-logging tool prints it.
     const JSON_USAGE: &[u8] = br#"{"model":"claude-sonnet-4-6","usage":{"input_tokens":1000,"output_tokens":500}}"#;
+    /// Another request's usage block.
+    const JSON_USAGE_2: &[u8] = br#"{"model":"claude-sonnet-4-6","usage":{"input_tokens":2000,"output_tokens":700}}"#;
 
     /// The seq of the disk-log chunk `back` chunks from the end of a replay:
     /// `disk(1)` is its last.
@@ -1801,15 +1890,33 @@ mod pty_scan_tests {
         db.lock().meta_get("pty_scan_seq:term-1").unwrap()
     }
 
+    /// Feed `engine` a whole disk-log replay of `source` (`chunks`, oldest
+    /// first), then its end: live output starts at `next_seq`.
+    fn replay_of(engine: &TokenEngine, source: &str, chunks: &[&[u8]], next_seq: u64) {
+        let n = chunks.len() as u64;
+        for (i, chunk) in chunks.iter().enumerate() {
+            engine.scan_and_record(source, disk(n - i as u64), chunk);
+        }
+        engine.replay_done(source, Some(next_seq));
+    }
+
+    fn replay(engine: &TokenEngine, chunks: &[&[u8]], next_seq: u64) {
+        replay_of(engine, "term-1", chunks, next_seq);
+    }
+
+    fn concat(parts: &[&[u8]]) -> Vec<u8> {
+        parts.concat()
+    }
+
     #[test]
     fn a_replayed_line_is_not_counted_again_and_the_live_scan_goes_on() {
         let (engine, db, _tmp) = engine_with_terminal();
         engine.scan_and_record("term-1", 10, JSON_USAGE);
         assert_eq!(totals(&db).0, 1);
         // The same line, replayed from the daemon's disk log.
-        engine.scan_and_record("term-1", disk(1), JSON_USAGE);
+        replay(&engine, &[JSON_USAGE], 11);
         assert_eq!(totals(&db).0, 1, "a line the ledger holds isn't counted again");
-        assert_eq!(mark(&db).as_deref(), Some("10"), "a disk-log seq never moves the mark");
+        assert_eq!(mark(&db).as_deref(), Some("10"), "never a disk-log seq");
         // Live output after the replay is scanned as before.
         engine.scan_and_record("term-1", 11, JSON_USAGE);
         assert_eq!(totals(&db).0, 2);
@@ -1827,19 +1934,21 @@ mod pty_scan_tests {
         // The app closes; the run goes on and prints a new total. On reopen
         // the ring no longer reaches back, so the whole log is replayed.
         let log = format!("$ claude\r\n{}more work\r\n{}$ ", summary("1.00"), summary("1.50"));
-        let replay = |engine: &TokenEngine| {
-            engine.scan_and_record("term-1", disk(2), log.as_bytes());
-            engine.scan_and_record("term-1", disk(1), b"$ ls\r\n");
-        };
-        replay(&engine);
+        let chunks: [&[u8]; 2] = [log.as_bytes(), b"$ ls\r\n"];
+        replay(&engine, &chunks, 9);
         let (calls, cost) = totals(&db);
         assert_eq!(calls, 2, "only the total printed while the app was closed is new");
         assert!((cost - 1.50).abs() < 1e-9, "booked as the growth of the running total: {cost}");
+        assert_eq!(mark(&db).as_deref(), Some("8"), "the replay covered every seq below 9");
         // A later replay, in a new attach's engine, adds nothing.
-        replay(&TokenEngine::new(Arc::clone(&db)));
-        replay(&engine);
+        replay(&TokenEngine::new(Arc::clone(&db)), &chunks, 9);
+        replay(&engine, &chunks, 9);
         assert_eq!(totals(&db).0, 2, "a replay after a replay never counts twice");
-        assert_eq!(mark(&db).as_deref(), Some("5"));
+        // Live output starts at the seq the replay ended at.
+        engine.scan_and_record("term-1", 9, summary("2.00").as_bytes());
+        let (calls, cost) = totals(&db);
+        assert_eq!(calls, 3);
+        assert!((cost - 2.00).abs() < 1e-9, "{cost}");
     }
 
     #[test]
@@ -1847,32 +1956,56 @@ mod pty_scan_tests {
         let (engine, db, _tmp) = engine_with_terminal();
         engine.scan_and_record("term-1", disk(3), JSON_USAGE);
         engine.scan_and_record("term-1", disk(2), b"output with no usage");
-        assert_eq!(totals(&db).0, 0, "held until the replay's last chunk");
         engine.scan_and_record("term-1", disk(1), b"$ ");
+        assert_eq!(totals(&db).0, 0, "held until the replay ends");
+        engine.replay_done("term-1", Some(4));
         assert_eq!(totals(&db).0, 1);
         // Replayed again, cut into chunks some other way.
         for _ in 0..2 {
-            engine.scan_and_record("term-1", disk(2), b"output with no usage");
-            engine.scan_and_record("term-1", disk(1), JSON_USAGE);
+            replay(&engine, &[b"output with no usage", JSON_USAGE], 4);
         }
         assert_eq!(totals(&db).0, 1);
-        assert_eq!(mark(&db), None, "a replay never sets the mark");
     }
 
     #[test]
-    fn a_replay_whose_last_chunk_never_comes_records_nothing_from_it() {
+    fn a_replay_that_never_ends_whole_records_nothing_from_it() {
         let (engine, db, _tmp) = engine_with_terminal();
+        // Its end comes before its last chunk.
         engine.scan_and_record("term-1", disk(2), JSON_USAGE);
-        // The attach goes live before its replay ends: the rest of the log,
-        // which might have shown that line was already counted, never came.
-        engine.scan_and_record("term-1", 3, b"$ ");
-        assert_eq!(totals(&db).0, 0);
-        // The next replay decides from what it reads (here a log that has
-        // since rotated past that line).
-        engine.scan_and_record("term-1", disk(1), summary("0.25").as_bytes());
+        engine.replay_done("term-1", Some(4));
+        // The attach goes live before its replay ends.
+        engine.scan_and_record("term-1", disk(2), JSON_USAGE);
+        engine.scan_and_record("term-1", disk(1), b"$ ");
+        engine.scan_and_record("term-1", 4, b"$ ");
+        engine.replay_done("term-1", Some(4));
+        assert_eq!(totals(&db).0, 0, "the rest of the log might have shown it was counted");
+        // The next whole replay decides from what it reads (here a log that
+        // has since rotated past that line).
+        replay(&engine, &[summary("0.25").as_bytes()], 6);
         let (calls, cost) = totals(&db);
         assert_eq!(calls, 1, "only what the whole replay read");
         assert!((cost - 0.25).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
+    fn a_replay_that_read_its_last_chunk_but_never_ended_is_not_carried_into_the_next() {
+        let (engine, db, _tmp) = engine_with_terminal();
+        // Its end never comes (a daemon that doesn't mark it).
+        engine.scan_and_record("term-1", disk(1), JSON_USAGE);
+        // The next replay reads a log that has since rotated past that line.
+        replay(&engine, &[summary("0.25").as_bytes()], 6);
+        let (calls, cost) = totals(&db);
+        assert_eq!(calls, 1, "only what the ended replay read");
+        assert!((cost - 0.25).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
+    fn a_daemon_that_doesnt_say_where_its_replay_ended_books_nothing_from_it() {
+        let (engine, db, _tmp) = engine_with_terminal();
+        engine.scan_and_record("term-1", disk(1), JSON_USAGE);
+        engine.replay_done("term-1", None);
+        assert_eq!(totals(&db).0, 0);
+        assert_eq!(mark(&db), None);
     }
 
     #[test]
@@ -1880,11 +2013,63 @@ mod pty_scan_tests {
         let (engine, db, _tmp) = engine_with_terminal();
         // A pane reopened mid-replay: each attach's hook has its own engine.
         let other = TokenEngine::new(Arc::clone(&db));
-        engine.scan_and_record("term-1", disk(2), JSON_USAGE);
-        other.scan_and_record("term-1", disk(2), JSON_USAGE);
-        engine.scan_and_record("term-1", disk(1), b"$ ");
-        other.scan_and_record("term-1", disk(1), b"$ ");
+        engine.scan_and_record("term-1", disk(1), JSON_USAGE);
+        other.scan_and_record("term-1", disk(1), JSON_USAGE);
+        engine.replay_done("term-1", Some(3));
+        other.replay_done("term-1", Some(3));
         assert_eq!(totals(&db).0, 1);
+    }
+
+    /// The review's case: a pane remounts while its earlier attach's
+    /// scanner is behind (the DB lock was busy). The new attach's replay
+    /// holds the output the old scanner hasn't read yet, and books it; the
+    /// old scanner then reaches those chunks with their live seqs.
+    #[test]
+    fn a_replay_while_the_earlier_attachs_scanner_is_behind_counts_its_lines_once() {
+        let (old, db, _tmp) = engine_with_terminal();
+        old.scan_and_record("term-1", 10, JSON_USAGE);
+        // Seq 11 (another request) is queued for the old scanner.
+        let new = TokenEngine::new(Arc::clone(&db));
+        let log = concat(&[JSON_USAGE, b"\r\n", JSON_USAGE_2, b"\r\n$ "]);
+        replay(&new, &[&log], 12);
+        assert_eq!(totals(&db).0, 2);
+        old.scan_and_record("term-1", 11, JSON_USAGE_2);
+        assert_eq!(totals(&db).0, 2, "the replay already booked it");
+        new.scan_and_record("term-1", 12, JSON_USAGE_2);
+        assert_eq!(totals(&db).0, 3, "the new attach's live output is booked");
+    }
+
+    #[test]
+    fn running_totals_behind_a_lagging_scanner_are_booked_once() {
+        let (old, db, _tmp) = engine_with_terminal();
+        old.scan_and_record("term-1", 1, summary("1.00").as_bytes());
+        // Seqs 2 and 3 ($2.00, then $3.00) wait for the old scanner.
+        let new = TokenEngine::new(Arc::clone(&db));
+        let log = format!("{}{}{}$ ", summary("1.00"), summary("2.00"), summary("3.00"));
+        replay(&new, &[log.as_bytes()], 4);
+        old.scan_and_record("term-1", 2, summary("2.00").as_bytes());
+        old.scan_and_record("term-1", 3, summary("3.00").as_bytes());
+        let (calls, cost) = totals(&db);
+        assert_eq!(calls, 3);
+        assert!((cost - 3.00).abs() < 1e-9, "the true running total, not counted twice: {cost}");
+    }
+
+    #[test]
+    fn a_line_the_lagging_scanner_books_before_the_replay_ends_drops_what_came_before_it() {
+        let (old, db, _tmp) = engine_with_terminal();
+        old.scan_and_record("term-1", 1, summary("1.00").as_bytes());
+        let new = TokenEngine::new(Arc::clone(&db));
+        let log = format!("{}{}{}$ ", summary("1.00"), summary("1.20"), summary("1.50"));
+        new.scan_and_record("term-1", disk(1), log.as_bytes());
+        // Before the replay ends, the old scanner catches up: it misses
+        // $1.20 (split between two reads) and books $1.50.
+        old.scan_and_record("term-1", 2, b"\x1b[3GTotal\x1b[9Gco");
+        old.scan_and_record("term-1", 3, b"st:\x1b[27G$1.20\r\n");
+        old.scan_and_record("term-1", 4, summary("1.50").as_bytes());
+        new.replay_done("term-1", Some(5));
+        let (calls, cost) = totals(&db);
+        assert_eq!(calls, 2);
+        assert!((cost - 1.50).abs() < 1e-9, "$1.20 is inside $1.50: {cost}");
     }
 
     #[test]
@@ -1902,7 +2087,7 @@ mod pty_scan_tests {
         // The replay reads the missed total whole, but a total the ledger
         // holds comes after it: it is already inside that one.
         let log = format!("{}{}{}$ ", summary("1.00"), summary("1.20"), summary("1.50"));
-        engine.scan_and_record("term-1", disk(1), log.as_bytes());
+        replay(&engine, &[log.as_bytes()], 5);
         let (calls, cost) = totals(&db);
         assert_eq!(calls, 2);
         assert!((cost - 1.50).abs() < 1e-9, "{cost}");
@@ -1911,11 +2096,10 @@ mod pty_scan_tests {
     #[test]
     fn a_summary_cut_at_the_end_of_a_disk_chunk_is_left_out() {
         let (engine, db, _tmp) = engine_with_terminal();
-        engine.scan_and_record("term-1", disk(2), b"$ claude\r\n\x1b[3GTotal\x1b[9Gcost:\x1b[27G$12");
-        engine.scan_and_record("term-1", disk(1), b".34\r\n$ ");
+        replay(&engine, &[b"$ claude\r\n\x1b[3GTotal\x1b[9Gcost:\x1b[27G$12", b".34\r\n$ "], 3);
         assert_eq!(totals(&db).0, 0, "$12 is not what the line says");
         // A replay whose chunks hold the line whole records it.
-        engine.scan_and_record("term-1", disk(1), summary("12.34").as_bytes());
+        replay(&engine, &[summary("12.34").as_bytes()], 3);
         let (calls, cost) = totals(&db);
         assert_eq!(calls, 1);
         assert!((cost - 12.34).abs() < 1e-9, "{cost}");
@@ -1940,15 +2124,16 @@ mod pty_scan_tests {
         db.lock().meta_set("pty_scan_seq:term-1", "40").unwrap();
         db.lock().meta_set("pty_scan_total:term-1", "1,0,0").unwrap();
         let log = format!("{}{}", summary("0.50"), summary("1.00"));
-        engine.scan_and_record("term-1", disk(1), log.as_bytes());
+        replay(&engine, &[log.as_bytes()], 45);
         assert_eq!(totals(&db).0, 0, "its first replay only learns the lines");
         assert_eq!(db.lock().meta_get("pty_scan_keyed:term-1").unwrap().as_deref(), Some("1"));
+        assert_eq!(mark(&db).as_deref(), Some("40"), "a learning replay leaves the live scan alone");
         let log = format!("{}{}{}", summary("0.50"), summary("1.00"), summary("1.80"));
-        engine.scan_and_record("term-1", disk(1), log.as_bytes());
+        replay(&engine, &[log.as_bytes()], 50);
         let (calls, cost) = totals(&db);
         assert_eq!(calls, 1, "a later replay records what is new");
         assert!((cost - 0.80).abs() < 1e-9, "{cost}");
-        assert_eq!(mark(&db).as_deref(), Some("40"));
+        assert_eq!(mark(&db).as_deref(), Some("49"));
     }
 
     #[test]
@@ -1957,10 +2142,51 @@ mod pty_scan_tests {
         engine.scan_and_record("term-1", 3, summary("0.70").as_bytes());
         assert_eq!(db.lock().meta_get("pty_scan_keyed:term-1").unwrap().as_deref(), Some("1"));
         let log = format!("{}{}", summary("0.70"), summary("0.90"));
-        engine.scan_and_record("term-1", disk(1), log.as_bytes());
+        replay(&engine, &[log.as_bytes()], 6);
         let (calls, cost) = totals(&db);
         assert_eq!(calls, 2);
         assert!((cost - 0.90).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
+    fn a_line_whose_booking_fails_is_booked_by_a_later_replay() {
+        let (engine, db, _tmp) = engine_with_terminal();
+        let fail = "CREATE TRIGGER fail_spend BEFORE INSERT ON spend_events BEGIN SELECT RAISE(ABORT, 'test'); END;";
+        db.lock().conn_ref().execute_batch(fail).unwrap();
+        replay(&engine, &[JSON_USAGE], 3);
+        assert_eq!(totals(&db).0, 0);
+        let digest: String = Sha256::digest(JSON_USAGE).iter().map(|b| format!("{b:02x}")).collect();
+        assert!(!db.lock().pty_scan_seen("term-1", &format!("json:{digest}")).unwrap(), "the claim is given back");
+        db.lock().conn_ref().execute_batch("DROP TRIGGER fail_spend;").unwrap();
+        replay(&engine, &[JSON_USAGE], 3);
+        assert_eq!(totals(&db).0, 1);
+    }
+
+    #[test]
+    fn a_booking_that_fails_halfway_leaves_no_row_to_book_twice() {
+        let (engine, db, _tmp) = engine_with_terminal();
+        let spend_rows = |db: &Arc<Mutex<Db>>| -> i64 {
+            db.lock()
+                .conn_ref()
+                .query_row("SELECT COUNT(*) FROM spend_events WHERE source_id = 'sess-1799'", [], |r| r.get(0))
+                .unwrap()
+        };
+        {
+            let d = db.lock();
+            d.conn_ref()
+                .execute_batch(
+                    "INSERT INTO sessions (id, name, color, icon, project_root, agent_config, status, created_at, last_active)
+                     VALUES ('sess-1799', 's', 'c', 'i', '/tmp/no-such-root-1799', '{}', 'idle', '2026-01-01', '2026-01-01');
+                     CREATE TRIGGER fail_tokens BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT, 'test'); END;",
+                )
+                .unwrap();
+        }
+        // The ledger row is written, then the session's counters fail.
+        replay_of(&engine, "sess-1799", &[JSON_USAGE], 3);
+        assert_eq!(spend_rows(&db), 0, "the row went with the counters");
+        db.lock().conn_ref().execute_batch("DROP TRIGGER fail_tokens;").unwrap();
+        replay_of(&engine, "sess-1799", &[JSON_USAGE], 3);
+        assert_eq!(spend_rows(&db), 1);
     }
 
     #[test]

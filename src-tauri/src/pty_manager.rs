@@ -142,10 +142,23 @@ pub enum SpawnMode {
 // OutputHook type alias (preserved for scanner integration)
 // ---------------------------------------------------------------------------
 
-/// Optional callback invoked on each PTY read chunk (for token scanning).
-/// Args: `(session_id, seq, bytes)`. `seq` is the daemon's monotonic sequence
-/// number for the chunk — the scanner uses it to skip replayed scrollback.
-pub type OutputHook = Box<dyn Fn(&str, u64, &[u8]) + Send + 'static>;
+/// What the output hook (the token scanner) is told about a terminal's
+/// stream, in order.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OutputEvent {
+    /// A PTY read chunk. `seq` is the daemon's sequence number for it: the
+    /// session's own counter for live output and the ring, numbered down from
+    /// `u64::MAX` for its disk log (`pty_client::from_disk_log`).
+    Data { seq: u64, bytes: Vec<u8> },
+    /// The attach's replay is over (`TermEvent::ReplayDone`): it covered every
+    /// seq below `next_seq` (`None` from a daemon that predates it). The
+    /// scanner books a disk-log replay's new usage here (#1799).
+    ReplayDone { next_seq: Option<u64> },
+}
+
+/// Optional callback invoked on each [`OutputEvent`] of a terminal (for
+/// token scanning), with the terminal's id.
+pub type OutputHook = Box<dyn Fn(&str, OutputEvent) + Send + 'static>;
 
 // ---------------------------------------------------------------------------
 // SpawnOptions (public API unchanged)
@@ -159,7 +172,7 @@ pub struct SpawnOptions {
     pub rows: u16,
     pub cols: u16,
     pub shell: Option<String>,
-    /// If set, called with `(session_id, bytes)` on each PTY data chunk.
+    /// If set, called with the session id and each [`OutputEvent`].
     pub on_output: Option<OutputHook>,
 }
 
@@ -501,7 +514,7 @@ fn start_reader_thread(
                             },
                         );
                         if let Some(ref hook) = hook {
-                            let _ = hook.send((seq, bytes));
+                            let _ = hook.send(OutputEvent::Data { seq, bytes });
                         }
                     }
                     Ok(TermEvent::Exit { .. }) if replaced(&id) => break,
@@ -554,8 +567,11 @@ fn start_reader_thread(
                             },
                         );
                     }
-                    Ok(TermEvent::ReplayDone) => {
+                    Ok(TermEvent::ReplayDone { next_seq }) => {
                         replaying = false;
+                        if let Some(ref hook) = hook {
+                            let _ = hook.send(OutputEvent::ReplayDone { next_seq });
+                        }
                     }
                     // A reconnect is attaching this pane again: what the
                     // daemon sends until its `replay_done` (the output missed
@@ -584,16 +600,16 @@ fn start_reader_thread(
 }
 
 /// Run `hook` on its own thread for terminal `id`: it is called with each
-/// chunk sent to the returned channel, in order, until the channel's sender
+/// event sent to the returned channel, in order, until the channel's sender
 /// is dropped. `None` (logged) if the thread could not start.
-fn spawn_output_hook(id: &str, hook: OutputHook) -> Option<std::sync::mpsc::Sender<(u64, Vec<u8>)>> {
-    let (tx, rx) = std::sync::mpsc::channel::<(u64, Vec<u8>)>();
+fn spawn_output_hook(id: &str, hook: OutputHook) -> Option<std::sync::mpsc::Sender<OutputEvent>> {
+    let (tx, rx) = std::sync::mpsc::channel::<OutputEvent>();
     let owner = id.to_string();
     let spawned = std::thread::Builder::new()
         .name(format!("pty-scan-{id}"))
         .spawn(move || {
-            for (seq, bytes) in rx {
-                hook(&owner, seq, &bytes);
+            for event in rx {
+                hook(&owner, event);
             }
         });
     match spawned {
@@ -659,9 +675,10 @@ mod tests {
         let scanned = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let hook: OutputHook = {
             let scanned = Arc::clone(&scanned);
-            Box::new(move |id, seq, bytes| {
+            Box::new(move |id, event| {
                 let _ = held.recv_timeout(std::time::Duration::from_secs(20));
-                assert_eq!((id, bytes), ("slow-scan", &[b'a' + (seq % 26) as u8][..]));
+                let OutputEvent::Data { seq, bytes } = event else { panic!("{event:?}") };
+                assert_eq!((id, &bytes[..]), ("slow-scan", &[b'a' + (seq % 26) as u8][..]));
                 scanned.lock().push(seq);
             })
         };
@@ -710,9 +727,11 @@ mod tests {
         let hook: OutputHook = {
             let scanned = Arc::clone(&scanned);
             let signal = DropSignal(ended_tx);
-            Box::new(move |_id, seq, _bytes| {
+            Box::new(move |_id, event| {
                 let _keep = &signal;
-                scanned.lock().push(seq);
+                if let OutputEvent::Data { seq, .. } = event {
+                    scanned.lock().push(seq);
+                }
             })
         };
         let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("ends".to_string(), 1)])));
@@ -730,6 +749,34 @@ mod tests {
             "the hook thread outlived its closed feed"
         );
         assert_eq!(*scanned.lock(), (0..50).collect::<Vec<_>>(), "it saw every chunk before ending");
+    }
+
+    /// #1799: the token scanner hears where an attach's replay ended, in
+    /// order with the chunks around it, so it can settle a disk-log replay
+    /// and move its live mark past what the replay covered.
+    #[test]
+    fn the_output_hook_hears_where_the_replay_ended() {
+        let (tx, rx) = std::sync::mpsc::channel::<TermEvent>();
+        let heard = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let hook: OutputHook = {
+            let heard = Arc::clone(&heard);
+            Box::new(move |_id, event| heard.lock().push(event))
+        };
+        let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("replay-end".to_string(), 1)])));
+        start_reader_thread(Quiet, "replay-end".to_string(), rx, Some(hook), Begins::Reattach { marked: true }, generations, 1);
+        tx.send(TermEvent::Data { seq: u64::MAX - 1, bytes: b"old".to_vec() }).unwrap();
+        tx.send(TermEvent::ReplayDone { next_seq: Some(7) }).unwrap();
+        tx.send(TermEvent::Data { seq: 7, bytes: b"new".to_vec() }).unwrap();
+        assert!(eventually(5, || heard.lock().len() == 3), "{:?}", heard.lock());
+        assert_eq!(
+            *heard.lock(),
+            vec![
+                OutputEvent::Data { seq: u64::MAX - 1, bytes: b"old".to_vec() },
+                OutputEvent::ReplayDone { next_seq: Some(7) },
+                OutputEvent::Data { seq: 7, bytes: b"new".to_vec() },
+            ]
+        );
+        drop(tx);
     }
 
     /// A sink that keeps each `pty://data` payload as JSON.
@@ -755,7 +802,7 @@ mod tests {
         tx.send(TermEvent::Data { seq: 0, bytes: vec![b'a'] }).unwrap();
         tx.send(TermEvent::Data { seq: 1, bytes: vec![b'b'] }).unwrap();
         if marker {
-            tx.send(TermEvent::ReplayDone).unwrap();
+            tx.send(TermEvent::ReplayDone { next_seq: None }).unwrap();
         }
         tx.send(TermEvent::Data { seq: 2, bytes: vec![b'c'] }).unwrap();
         assert!(eventually(5, || sink.0.lock().len() == 3));
@@ -795,7 +842,7 @@ mod tests {
             tx.send(TermEvent::Data { seq: 0, bytes: vec![b'a'] }).unwrap();
             tx.send(TermEvent::Reattaching { marked }).unwrap();
             tx.send(TermEvent::Data { seq: 1, bytes: vec![b'b'] }).unwrap();
-            tx.send(TermEvent::ReplayDone).unwrap();
+            tx.send(TermEvent::ReplayDone { next_seq: None }).unwrap();
             tx.send(TermEvent::Data { seq: 2, bytes: vec![b'c'] }).unwrap();
             assert!(eventually(5, || sink.0.lock().len() == 3));
             drop(tx);
@@ -848,7 +895,7 @@ mod tests {
     fn a_fresh_shell_tags_an_earlier_lifes_log_as_history() {
         // A daemon that ends the replay with its marker.
         assert_eq!(
-            tags_for(Begins::Fresh, vec![logged(2), logged(1), TermEvent::ReplayDone, own(0), own(1)]),
+            tags_for(Begins::Fresh, vec![logged(2), logged(1), TermEvent::ReplayDone { next_seq: Some(0) }, own(0), own(1)]),
             [(true, true), (true, true), (false, false), (false, false)]
         );
         // One that doesn't (it predates the marker): the log is still known.
@@ -856,7 +903,7 @@ mod tests {
         // The new shell printed before the attach: its ring is replayed, and
         // it is the new shell's own output, live.
         assert_eq!(
-            tags_for(Begins::Fresh, vec![own(0), own(1), TermEvent::ReplayDone, own(2)]),
+            tags_for(Begins::Fresh, vec![own(0), own(1), TermEvent::ReplayDone { next_seq: Some(2) }, own(2)]),
             [(false, false), (false, false), (false, false)]
         );
     }
@@ -879,7 +926,7 @@ mod tests {
             [(true, false), (true, false), (true, false)]
         );
         assert_eq!(
-            tags_for(Begins::Reattach { marked: true }, vec![logged(2), logged(1), TermEvent::ReplayDone, own(7)]),
+            tags_for(Begins::Reattach { marked: true }, vec![logged(2), logged(1), TermEvent::ReplayDone { next_seq: Some(7) }, own(7)]),
             [(true, true), (true, true), (false, true)]
         );
     }

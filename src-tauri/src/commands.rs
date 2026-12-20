@@ -85,8 +85,8 @@ pub async fn create_session(
     // One engine for the hook's life: a disk-log replay's chunks all reach
     // the same one, which holds its usage lines until the last (#1799).
     let engine = crate::token_engine::TokenEngine::new(std::sync::Arc::clone(&state.db));
-    let scanner_hook: crate::pty_manager::OutputHook = Box::new(move |sid, seq, bytes| {
-        engine.scan_and_record(sid, seq, bytes);
+    let scanner_hook: crate::pty_manager::OutputHook = Box::new(move |sid, event| {
+        engine.on_output(sid, event);
     });
 
     let mut env = run_terminal_env(&guard, &session.agent.model);
@@ -5020,9 +5020,10 @@ fn terminal_session_options(
     }
     let db_for_activity = std::sync::Arc::clone(&state.db);
     let last_beat = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
-    let scanner_hook: crate::pty_manager::OutputHook = Box::new(move |sid, seq, bytes| {
-        engine.scan_and_record(sid, seq, bytes);
-        if let Some(ws) = &ws_for_activity {
+    let scanner_hook: crate::pty_manager::OutputHook = Box::new(move |sid, event| {
+        let output = matches!(event, crate::pty_manager::OutputEvent::Data { .. });
+        engine.on_output(sid, event);
+        if let Some(ws) = ws_for_activity.as_ref().filter(|_| output) {
             let now = chrono::Utc::now().timestamp();
             let prev = last_beat.load(std::sync::atomic::Ordering::Relaxed);
             if now - prev >= 60 {
@@ -5153,8 +5154,8 @@ fn restart_session_if_unheld(
     env.extend(barrier);
     // One engine for the hook's life (#1799).
     let engine = crate::token_engine::TokenEngine::new(std::sync::Arc::clone(&state.db));
-    let scanner_hook: crate::pty_manager::OutputHook = Box::new(move |sid, seq, bytes| {
-        engine.scan_and_record(sid, seq, bytes);
+    let scanner_hook: crate::pty_manager::OutputHook = Box::new(move |sid, event| {
+        engine.on_output(sid, event);
     });
     state.pty.lock().restart_judged(
         app.clone(),
