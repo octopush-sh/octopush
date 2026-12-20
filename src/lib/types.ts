@@ -283,6 +283,56 @@ export interface LogbookMissionRow {
   perSurface: LogbookSurfaceSecs[];
 }
 
+// ─── Ship-nothing findings (#1238) ────────────────────────────────
+
+export type FindingsVerdict = "works" | "broken" | "partly" | "couldnt_test";
+
+/** One tool call a report cites, as the engine captured it, secrets redacted. */
+export interface FindingsEvidence {
+  callId: string;
+  tool: string;
+  /** The command, for `run_command`. */
+  command?: string;
+  /** `ok` · `failed` · `denied`, when its row recorded it. */
+  outcome?: string;
+  exitCode?: number;
+  /** The last 40 lines or 4 KB of its result. */
+  output: string;
+}
+
+/** A findings report the director stored with `submit_findings`. */
+export interface FindingsReport {
+  id: string;
+  missionId: string;
+  workspaceId: string;
+  threadId: string;
+  verdict: FindingsVerdict;
+  summary: string;
+  steps: string[];
+  notChecked: string[];
+  evidence: FindingsEvidence[];
+  /** The mission's priced spend; `null` when all of it was unpriced. */
+  costUsd: number | null;
+  /** The models the ledger couldn't price, by name. */
+  unpriced: string[];
+  createdAt: string;
+}
+
+/** `get_mission_findings`: the newest report and how many came before it. */
+export interface MissionFindings {
+  report: FindingsReport;
+  earlier: number;
+}
+
+/** `chat://findings`: a report was stored. */
+export interface FindingsEvent {
+  missionId: string;
+  workspaceId: string;
+  threadId: string;
+  findingsId: string;
+  verdict: FindingsVerdict;
+}
+
 // ─── File edits ───────────────────────────────────────────────────
 
 export interface FileEdit {
