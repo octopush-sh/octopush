@@ -7169,6 +7169,7 @@ pub async fn get_epiku_config() -> AppResult<Option<crate::issue_tracker::epiku:
 /// the same base URL only. Nothing is sent to Epiku here.
 #[tauri::command]
 pub async fn save_epiku_config(
+    state: State<'_, AppState>,
     base_url: String,
     project: String,
     token: Option<String>,
@@ -7179,6 +7180,10 @@ pub async fn save_epiku_config(
     let cfg = epiku::save_connection(prev.as_ref(), &base_url, &project, token.as_deref(), &*store)
         .map_err(AppError::Other)?;
     crate::settings::save_epiku_config(Some(cfg.clone()))?;
+    // A new token: what the old one could do no longer says anything (#1794).
+    if token.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+        crate::epiku_handoffs::token_saved(&state.db.lock(), &cfg.base_url)?;
+    }
     Ok(epiku::EpikuSettingsView { base_url: cfg.base_url, project: cfg.project, has_token: true })
 }
 
