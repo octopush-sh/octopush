@@ -100,6 +100,20 @@ struct PtyRestartedEvent {
     cwd: String,
 }
 
+/// Event payload for `pty://barrier` — what the process barrier of a
+/// terminal of a workspace whose mission ships nothing holds in its shell
+/// (#1786). `state` is `unwrapped`: `shell`, as the OS says the terminal's
+/// shell process runs it, is one whose startup files the barrier has no
+/// wrapper for, so they can move the shims off the front of PATH. Sent by
+/// the sweep's pass once per shell process ([`PtyManager::tell_unwrapped`]).
+#[derive(Serialize, Clone)]
+struct PtyBarrierEvent {
+    #[serde(rename = "sessionId")]
+    session_id: String,
+    state: &'static str,
+    shell: &'static str,
+}
+
 /// Event payload for `pty://reattached` — emitted once when a PTY is
 /// reattached to a surviving daemon session (i.e., after an Octopush restart).
 #[derive(Serialize, Clone)]
@@ -183,6 +197,9 @@ pub struct PtyManager {
     /// How the ledger reads a shell (`ship_barrier::read_shell`; tests give
     /// their own answer).
     read: fn(u32, &str) -> crate::ship_barrier::ShellRead,
+    /// Which shell a process runs (`ship_barrier::shell_of`; tests give
+    /// their own answer).
+    kind: fn(u32) -> Option<&'static str>,
 }
 
 /// The current reader generation of each terminal ([`PtyManager::generations`]).
@@ -198,6 +215,7 @@ impl PtyManager {
             generations: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             ledger: crate::ship_barrier::Ledger::default(),
             read: crate::ship_barrier::read_shell,
+            kind: crate::ship_barrier::shell_of,
         }
     }
 
@@ -220,6 +238,17 @@ impl PtyManager {
     /// says it started outside, and at most once per posture change ([`crate::ship_barrier::Ledger::must_restart`]).
     pub fn must_restart(&self, id: &str, pid: Option<u32>, bin: &str) -> bool {
         self.ledger.must_restart(id, pid, bin, self.read)
+    }
+
+    /// Tell terminal `id`'s pane (`pty://barrier`, `unwrapped`) when its
+    /// shell, under the process the daemon names `pid`, is one the
+    /// ship-nothing barrier has no wrapper for, as the OS says it runs: once
+    /// per shell process and attachment ([`crate::ship_barrier::Ledger::unwrapped`]).
+    /// The sweep calls it for a terminal it leaves behind the barrier.
+    pub fn tell_unwrapped(&self, app: impl EventSink, id: &str, pid: Option<u32>) {
+        if let Some(shell) = self.ledger.unwrapped(id, pid, self.kind) {
+            app.send("pty://barrier", PtyBarrierEvent { session_id: id.to_string(), state: "unwrapped", shell });
+        }
     }
 
     /// A new reader generation for `id`: every reader started before it is
@@ -343,6 +372,8 @@ impl PtyManager {
             // Asked before the attach, so the replay's first chunk carries it.
             let replay_ends = client.marks_replay_end();
             let rx = client.attach(&id, 0)?;
+            // The pane is new: the sweep names its shell to it again.
+            self.ledger.reattached(&id);
             let generation = self.next_generation(&id);
             start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, Begins::Reattach { marked: replay_ends }, Arc::clone(&self.generations), generation);
             SpawnMode::Reattached
@@ -806,6 +837,35 @@ mod tests {
         assert_eq!(tags(Begins::Fresh, false), [(false, false), (true, false), (false, false)]);
         // A reattached pane whose daemon may not mark its end learns it does.
         assert_eq!(tags(Begins::Reattach { marked: false }, true), [(true, false), (true, true), (false, true)]);
+    }
+
+    /// A sink that keeps each `pty://barrier` payload as JSON.
+    #[derive(Clone, Default)]
+    struct BarrierPayloads(Arc<parking_lot::Mutex<Vec<serde_json::Value>>>);
+
+    impl EventSink for BarrierPayloads {
+        fn send<P: Serialize + Clone>(&self, event: &str, payload: P) {
+            if event == "pty://barrier" {
+                self.0.lock().push(serde_json::to_value(payload).unwrap());
+            }
+        }
+    }
+
+    /// #1786: the sweep tells a pane once per shell process when its
+    /// terminal's shell, as the OS says it runs, has no wrapper of the
+    /// barrier's, and never for a zsh.
+    #[test]
+    fn tells_the_pane_once_when_its_shell_has_no_wrapper() {
+        let mut pty = PtyManager::new(DaemonClient::stub());
+        let sink = BarrierPayloads::default();
+        pty.kind = |_| Some("bash");
+        for _ in 0..3 {
+            pty.tell_unwrapped(sink.clone(), "term-1", Some(2_000_000_000));
+        }
+        assert_eq!(*sink.0.lock(), vec![serde_json::json!({ "sessionId": "term-1", "state": "unwrapped", "shell": "bash" })]);
+        pty.kind = |_| Some(crate::ship_barrier::WRAPPED_SHELL);
+        pty.tell_unwrapped(sink.clone(), "term-2", Some(2_000_000_000));
+        assert_eq!(sink.0.lock().len(), 1, "a zsh terminal is quiet");
     }
 
     /// The `(replay, replayEnds)` of each `pty://data` chunk a reader that

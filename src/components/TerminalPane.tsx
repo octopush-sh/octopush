@@ -12,6 +12,7 @@ import { joinWrappedRows } from "../lib/talkContext";
 import { activatePathLink, activateWebLink, pathLinksAt } from "../lib/terminalPathLinks";
 import type {
   PtyAttentionEvent,
+  PtyBarrierEvent,
   PtyDataEvent,
   PtyExitEvent,
   PtyForegroundEvent,
@@ -97,6 +98,17 @@ const BUSY_OFF_LINGER_MS = 1500;
  *  barrier (`pty://restarted`, #1275). */
 export const RESTARTED_NOTE =
   "[restarted behind the process barrier: this workspace's mission now ships nothing]";
+
+/** The line a pane shows when its terminal's shell is one the process
+ *  barrier has no wrapper for (`pty://barrier`, `unwrapped`, #1786): what
+ *  still holds there, and what its startup files can undo. */
+export function barrierNote(shell: string): string {
+  return (
+    `[process barrier: this terminal runs ${shell}. git push is refused here. ` +
+    "gh and the publish and deploy tools are checked only while the barrier's folder stays first on PATH, " +
+    `and ${shell}'s startup files can move it. A zsh terminal puts it back first after its startup files.]`
+  );
+}
 
 interface Props {
   /** Stable terminal record id — used as React key; never changes for this tab. */
@@ -737,18 +749,39 @@ export function TerminalPane({
       unlistenExit = u;
     });
 
+    // Whether this pane said what the barrier holds in the shell it started
+    // or attached to (`pty://barrier`).
+    let barrierTold = false;
+
     // A terminal of a workspace whose mission ships nothing that ran from
     // before the posture changed: the backend replaced its shell with a fresh
     // one behind the process barrier, where the old one sat (#1275). The
-    // output that follows is the new shell's.
+    // output that follows is the new shell's, which may be told what the
+    // barrier holds in it again (`pty://barrier`, below).
     listen<PtyRestartedEvent>("pty://restarted", (ev) => {
       if (ev.payload.sessionId !== ptySessionIdRef.current) return;
       markOutput();
       term.writeln(`\r\n\x1b[2;37m${RESTARTED_NOTE}\x1b[0m`);
+      barrierTold = false;
       // A fresh shell holds the terminal: no agent from before holds it.
       useTerminalsStore.getState().setJob(workspaceIdRef.current, ev.payload.sessionId, null);
     }).then((u) => {
       unlistenRestarted = u;
+    });
+
+    // The terminal's shell, as the OS says it runs, is one the process
+    // barrier has no wrapper for (#1786): say what still holds there, once
+    // per shell. The backend reads it on the sweep's pass and sends it once
+    // per shell and attachment; its name is one of the shells it knows.
+    let unlistenBarrier: UnlistenFn | undefined;
+    listen<PtyBarrierEvent>("pty://barrier", (ev) => {
+      if (ev.payload.sessionId !== ptySessionIdRef.current) return;
+      if (ev.payload.state !== "unwrapped" || barrierTold || !/^[a-z0-9]+$/.test(ev.payload.shell)) return;
+      barrierTold = true;
+      markOutput();
+      term.writeln(`\r\n\x1b[2;37m${barrierNote(ev.payload.shell)}\x1b[0m`);
+    }).then((u) => {
+      unlistenBarrier = u;
     });
 
     // Fired by the backend when spawn_or_attach chose the reattach path.
@@ -838,6 +871,7 @@ export function TerminalPane({
     // never a raw error line inside the terminal.
     const spawn = () => {
       jobSeen = false;
+      barrierTold = false;
       ipc.spawnOrAttachTerminal(terminalId, workspacePath, label).then(
         (result) => {
           if (cancelled) return;
@@ -882,6 +916,7 @@ export function TerminalPane({
       unlistenData?.();
       unlistenExit?.();
       unlistenRestarted?.();
+      unlistenBarrier?.();
       unlistenReattached?.();
       unlistenAttention?.();
       unlistenSettled?.();
