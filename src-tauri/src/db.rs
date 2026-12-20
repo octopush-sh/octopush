@@ -1595,6 +1595,20 @@ impl Db {
                  ON epiku_handoffs(base_url, epiku_project) WHERE ack = 'due';",
         )?;
         self.canonicalize_epiku_handoff_keys()?;
+        // The usage lines the PTY scanner has accounted for, per terminal or
+        // session (#1799): one row per distinct line, keyed by its parsed
+        // running total or a SHA-256 of its JSON block, never the text. A
+        // replay of the daemon's disk log carries no live seq, so this is how
+        // the scanner tells a line already in the ledger from one printed
+        // while the app was closed (`TokenEngine::scan_and_record`).
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS pty_scan_seen (
+                 source_id TEXT NOT NULL,
+                 usage_key TEXT NOT NULL,
+                 seen_at   TEXT NOT NULL,
+                 PRIMARY KEY (source_id, usage_key)
+             );",
+        )?;
 
         self.backfill_default_threads()?;
 
@@ -7660,6 +7674,41 @@ impl Db {
     /// one-shot migration (e.g. tests simulating an upgrade from an older DB).
     pub fn meta_delete(&self, key: &str) -> AppResult<()> {
         self.conn.execute("DELETE FROM app_meta WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
+    /// Whether the PTY scanner has accounted for usage line `key` of
+    /// `source` (#1799).
+    pub fn pty_scan_seen(&self, source: &str, key: &str) -> AppResult<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM pty_scan_seen WHERE source_id = ?1 AND usage_key = ?2",
+                params![source, key],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Remember that the PTY scanner accounted for usage line `key` of
+    /// `source`: true when this call added it, false when it was already
+    /// there, so of two callers only one wins the line.
+    pub fn claim_pty_scan_line(&self, source: &str, key: &str) -> AppResult<bool> {
+        let added = self.conn.execute(
+            "INSERT OR IGNORE INTO pty_scan_seen (source_id, usage_key, seen_at) VALUES (?1, ?2, ?3)",
+            params![source, key, Utc::now().to_rfc3339()],
+        )?;
+        Ok(added == 1)
+    }
+
+    /// Give back a line [`claim_pty_scan_line`](Self::claim_pty_scan_line)
+    /// just took when recording it then failed, so a later replay records it.
+    pub fn release_pty_scan_line(&self, source: &str, key: &str) -> AppResult<()> {
+        self.conn.execute(
+            "DELETE FROM pty_scan_seen WHERE source_id = ?1 AND usage_key = ?2",
+            params![source, key],
+        )?;
         Ok(())
     }
 

@@ -18,6 +18,7 @@ use crate::error::AppResult;
 use chrono::Utc;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 // ─── Models ───────────────────────────────────────────────────────────
@@ -959,11 +960,17 @@ pub fn format_usd(n: f64) -> String {
 
 pub struct TokenEngine {
     db: Arc<Mutex<Db>>,
+    /// Per source, the usage lines of a disk-log replay in progress that may
+    /// be new: held until the replay's last chunk, or dropped when a line
+    /// the ledger already holds comes after them
+    /// ([`scan_and_record`](Self::scan_and_record)). A scanner hook keeps
+    /// one engine for its attach, so a replay's chunks all meet here.
+    replays: Mutex<std::collections::HashMap<String, Vec<FoundUsage>>>,
 }
 
 impl TokenEngine {
     pub fn new(db: Arc<Mutex<Db>>) -> Self {
-        Self { db }
+        Self { db, replays: Mutex::new(std::collections::HashMap::new()) }
     }
 
     /// Record a token usage event into the canonical `spend_events` ledger, and
@@ -1071,100 +1078,184 @@ impl TokenEngine {
         Ok(())
     }
 
-    /// Scan a PTY output chunk for a token-usage pattern and record it, gated by
-    /// a persisted per-session high-water sequence number so replayed scrollback
-    /// is never double-counted.
+    /// Scan a PTY output chunk for a token-usage pattern and record it.
     ///
-    /// A daemon reattach (pane reopen or app restart) replays the whole
-    /// scrollback from seq 0, feeding every historical chunk back through this
-    /// hook. The `octopush-pty-server` daemon outlives the app and its `seq` is
-    /// monotonic across restarts, so a chunk whose `seq` is at or below the last
-    /// seq we recorded a usage event for is guaranteed to be already-counted
-    /// history — skip it. We advance the high-water mark only when a chunk
-    /// actually yields an event, which both prevents duplicate recording and
-    /// keeps DB writes rare (a match is uncommon; a plain re-scan of an
-    /// unmatched replayed chunk is a cheap string search with no side effect).
+    /// **Live output** carries the session's own seq, counting up from 0. It
+    /// is gated by a persisted per-source high-water mark (`app_meta`
+    /// `pty_scan_seq:<id>`): a reattach whose history still fits the
+    /// daemon's ring replays those chunks with their real seqs, and a chunk
+    /// at or below the last seq that yielded an event is already-counted
+    /// history, so it is skipped. The mark moves only when a chunk yields an
+    /// event, which keeps DB writes rare (a match is uncommon; a re-scan of
+    /// an unmatched chunk is a cheap string search). A mark in the disk-log
+    /// range, which only a replay could have left before #1799, is read as
+    /// unset, so that terminal's scan resumes on its next live chunk and the
+    /// next event overwrites the mark.
+    ///
+    /// **A chunk of the daemon's disk log** (`pty_client::from_disk_log`,
+    /// numbered down from `u64::MAX`) comes from a reattach whose history
+    /// the ring no longer holds. It has no live seq, so it never moves the
+    /// mark, and its usage lines are told apart by content instead: every
+    /// line the scan accounts for, live or replayed, is kept in
+    /// `pty_scan_seen` (`FoundUsage::key`). A line already there, and every
+    /// line before it in the log, is history. The lines after the last such
+    /// line were printed while the app wasn't scanning, and are recorded
+    /// once, in order, when the replay's last chunk (`u64::MAX - 1`)
+    /// arrives. A source scanned before #1799 holds ledger rows for lines
+    /// that were never kept: its first whole replay only learns its lines
+    /// and records none (`pty_scan_keyed:<id>` is set once it has; a source
+    /// with no mark yet starts keyed).
     pub fn scan_and_record(&self, session_id: &str, seq: u64, buf: &[u8]) {
-        let key = format!("pty_scan_seq:{session_id}");
-        let last = self
-            .db
-            .lock()
-            .meta_get(&key)
-            .ok()
-            .flatten()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0);
-        if seq <= last {
+        if crate::pty_client::from_disk_log(seq) {
+            self.scan_disk_log(session_id, seq, buf);
             return;
         }
-        if let Some((ev, cumulative)) = scan_pty_output_kind(session_id, buf) {
-            // While Claude Code's own telemetry meters this terminal per
-            // request (#1304, `otel_run_cost::metering`: only while the
-            // receiver that booked it runs), the summary would count the same
-            // requests again. Its running total is still kept, so a scrape
-            // that resumes once the receiver stops books only what is new.
-            let metered_by_telemetry = crate::otel_run_cost::metering(&self.db.lock(), session_id);
-            if metered_by_telemetry {
-                let db = self.db.lock();
-                if cumulative {
-                    let total = format!("{},{},{}", ev.cost_usd, ev.input_tokens, ev.output_tokens);
-                    let _ = db.meta_set(&pty_total_key(session_id), &total);
-                }
-                let _ = db.meta_set(&key, &seq.to_string());
-                return;
-            }
-            // Once Claude Code's transcript meters this session (exact model
-            // and cache split per API call — see `transcripts.rs`), the
-            // screen-scraped summary would count the same run twice: honour
-            // the high-water mark and drop the event.
-            let metered_by_transcript = {
-                let db = self.db.lock();
-                let flagged = db
-                    .meta_get(&format!("transcript_seen:{session_id}"))
-                    .ok()
-                    .flatten()
-                    .is_some();
-                // The flag lags one ingestion pass; the transcript directory
-                // exists from the moment `claude` starts in that cwd, so a
-                // first run that prints its summary before the next pass is
-                // still caught here.
-                flagged
-                    || db
-                        .run_cwd_for_source(session_id)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|cwd| crate::transcripts::has_transcript_dir(&cwd))
-            };
-            if metered_by_transcript {
-                let _ = self.db.lock().meta_set(&key, &seq.to_string());
-                return;
-            }
-            // The summary is the session's running total: record only what
-            // it adds over the last one seen for this source.
-            let total = cumulative.then(|| format!("{},{},{}", ev.cost_usd, ev.input_tokens, ev.output_tokens));
-            let ev = if cumulative {
-                let last = self.db.lock().meta_get(&pty_total_key(session_id)).ok().flatten();
-                match cumulative_delta(ev, last.as_deref()) {
-                    Some(ev) => ev,
-                    None => {
-                        let _ = self.db.lock().meta_set(&key, &seq.to_string());
-                        return;
-                    }
-                }
-            } else {
-                ev
-            };
-            // PTY scraping is the RUN-mode (terminal CLI agent) path.
-            if let Err(e) = self.record(ev, "run") {
-                tracing::warn!(session_id = %session_id, error = %e, "token scan record failed");
-                return;
-            }
+        // A replay that never reached its last chunk is over: what it held
+        // back waits for the next replay, which reads the whole log again.
+        self.replays.lock().remove(session_id);
+        let key = scan_seq_key(session_id);
+        let stored = self.db.lock().meta_get(&key).ok().flatten();
+        if seq <= live_mark(stored.as_deref()) {
+            return;
+        }
+        let Some(found) = scan_pty_output_found(session_id, buf) else { return };
+        if !self.account(session_id, found) {
+            return;
+        }
+        let db = self.db.lock();
+        let _ = db.meta_set(&key, &seq.to_string());
+        // A source with no mark has had nothing scanned: every line it
+        // accounts for is in `pty_scan_seen` from the start.
+        if stored.is_none() {
+            let _ = db.meta_set(&keyed_key(session_id), "1");
+        }
+    }
+
+    /// One chunk of a disk-log replay ([`scan_and_record`](Self::scan_and_record)).
+    fn scan_disk_log(&self, session_id: &str, seq: u64, buf: &[u8]) {
+        let found = scan_disk_chunk(session_id, buf);
+        let last_chunk = seq == u64::MAX - 1;
+        if found.is_empty() && !last_chunk {
+            return;
+        }
+        // Scanned before #1799: its lines in the ledger were never kept.
+        let unkeyed = {
             let db = self.db.lock();
-            if let Some(total) = total {
+            db.meta_get(&scan_seq_key(session_id)).ok().flatten().is_some()
+                && db.meta_get(&keyed_key(session_id)).ok().flatten().is_none()
+        };
+        let mut held = self.replays.lock().remove(session_id).unwrap_or_default();
+        for line in found {
+            let db = self.db.lock();
+            let seen = if unkeyed {
+                let _ = db.claim_pty_scan_line(session_id, &line.key);
+                true
+            } else {
+                db.pty_scan_seen(session_id, &line.key).unwrap_or(false)
+            };
+            drop(db);
+            if seen {
+                held.clear();
+            } else {
+                held.push(line);
+            }
+        }
+        if !last_chunk {
+            self.replays.lock().insert(session_id.to_string(), held);
+            return;
+        }
+        if unkeyed {
+            let _ = self.db.lock().meta_set(&keyed_key(session_id), "1");
+            return;
+        }
+        for line in held {
+            // Claimed before it is booked: of two replays of one terminal
+            // at once (a pane reopened mid-replay), one books the line.
+            let key = line.key.clone();
+            if !self.db.lock().claim_pty_scan_line(session_id, &key).unwrap_or(false) {
+                continue;
+            }
+            if !self.account(session_id, line) {
+                let _ = self.db.lock().release_pty_scan_line(session_id, &key);
+            }
+        }
+    }
+
+    /// Book one usage line the scan found, by the rules for a scraped line,
+    /// and keep it in `pty_scan_seen`. False only when recording failed
+    /// (logged), so the caller can leave the line for a later chunk.
+    fn account(&self, session_id: &str, found: FoundUsage) -> bool {
+        let FoundUsage { ev, cumulative, key } = found;
+        let keep = |db: &Db| {
+            let _ = db.claim_pty_scan_line(session_id, &key);
+        };
+        // While Claude Code's own telemetry meters this terminal per
+        // request (#1304, `otel_run_cost::metering`: only while the
+        // receiver that booked it runs), the summary would count the same
+        // requests again. Its running total is still kept, so a scrape
+        // that resumes once the receiver stops books only what is new.
+        let metered_by_telemetry = crate::otel_run_cost::metering(&self.db.lock(), session_id);
+        if metered_by_telemetry {
+            let db = self.db.lock();
+            if cumulative {
+                let total = format!("{},{},{}", ev.cost_usd, ev.input_tokens, ev.output_tokens);
                 let _ = db.meta_set(&pty_total_key(session_id), &total);
             }
-            let _ = db.meta_set(&key, &seq.to_string());
+            keep(&db);
+            return true;
         }
+        // Once Claude Code's transcript meters this session (exact model
+        // and cache split per API call — see `transcripts.rs`), the
+        // screen-scraped summary would count the same run twice: drop the
+        // event.
+        let metered_by_transcript = {
+            let db = self.db.lock();
+            let flagged = db
+                .meta_get(&format!("transcript_seen:{session_id}"))
+                .ok()
+                .flatten()
+                .is_some();
+            // The flag lags one ingestion pass; the transcript directory
+            // exists from the moment `claude` starts in that cwd, so a
+            // first run that prints its summary before the next pass is
+            // still caught here.
+            flagged
+                || db
+                    .run_cwd_for_source(session_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|cwd| crate::transcripts::has_transcript_dir(&cwd))
+        };
+        if metered_by_transcript {
+            keep(&self.db.lock());
+            return true;
+        }
+        // The summary is the session's running total: record only what
+        // it adds over the last one seen for this source.
+        let total = cumulative.then(|| format!("{},{},{}", ev.cost_usd, ev.input_tokens, ev.output_tokens));
+        let ev = if cumulative {
+            let last = self.db.lock().meta_get(&pty_total_key(session_id)).ok().flatten();
+            match cumulative_delta(ev, last.as_deref()) {
+                Some(ev) => ev,
+                None => {
+                    keep(&self.db.lock());
+                    return true;
+                }
+            }
+        } else {
+            ev
+        };
+        // PTY scraping is the RUN-mode (terminal CLI agent) path.
+        if let Err(e) = self.record(ev, "run") {
+            tracing::warn!(session_id = %session_id, error = %e, "token scan record failed");
+            return false;
+        }
+        let db = self.db.lock();
+        if let Some(total) = total {
+            let _ = db.meta_set(&pty_total_key(session_id), &total);
+        }
+        keep(&db);
+        true
     }
 
     /// Build an aggregate report, optionally filtered to a single session.
@@ -1206,28 +1297,96 @@ impl TokenEngine {
 /// Try to extract a `TokenEvent` from a chunk of PTY output.
 /// Returns `None` if no usage pattern is found.
 pub fn scan_pty_output(session_id: &str, buf: &[u8]) -> Option<TokenEvent> {
-    scan_pty_output_kind(session_id, buf).map(|(ev, _)| ev)
+    scan_pty_output_found(session_id, buf).map(|found| found.ev)
 }
 
-/// [`scan_pty_output`] plus whether the event is a session-CUMULATIVE
-/// total (Claude Code's `Total cost:` summary — printed again by every
-/// `/cost` and on a redraw) rather than one call's usage.
-fn scan_pty_output_kind(session_id: &str, buf: &[u8]) -> Option<(TokenEvent, bool)> {
+/// One usage line found in PTY output.
+struct FoundUsage {
+    ev: TokenEvent,
+    /// A session-CUMULATIVE total (Claude Code's `Total cost:` summary —
+    /// printed again by every `/cost` and on a redraw) rather than one
+    /// call's usage.
+    cumulative: bool,
+    /// What tells this line from the source's others in `pty_scan_seen`: a
+    /// summary by the values it prints (`total:<cost>,<input>,<output>`), a
+    /// JSON block by a SHA-256 of its text (`json:<hex>`). The same line
+    /// gives the same key whether it was scanned live or from the disk log,
+    /// which holds the same bytes.
+    key: String,
+}
+
+/// The first usage line of a live chunk, as [`scan_pty_output`] finds it.
+fn scan_pty_output_found(session_id: &str, buf: &[u8]) -> Option<FoundUsage> {
     let text = std::str::from_utf8(buf).ok()?;
 
     // Pattern 1: JSON `"usage"` block from API response logging.
     // e.g. {"usage":{"input_tokens":1234,"output_tokens":567}}
     if let Some(ev) = try_parse_api_usage_json(session_id, text) {
-        return Some((ev, false));
+        return Some(ev);
     }
 
     // Pattern 2: Claude Code cost summary line.
     // e.g. "Total cost: $1.23 | Input: 45.2K | Output: 12.1K"
-    if let Some(ev) = try_parse_claude_code_summary(session_id, text) {
-        return Some((ev, true));
-    }
+    try_parse_claude_code_summary(session_id, text)
+}
 
-    None
+/// Every usage line of a disk-log chunk, in the order the screen shows
+/// them. The daemon cuts its log into 16 KiB chunks wherever the bytes fall,
+/// so the chunk is read lossily (a character split at either end doesn't
+/// lose the rest), and a summary that runs to the chunk's end, which may be
+/// cut short, is left out (a JSON block is only read once it closes).
+fn scan_disk_chunk(session_id: &str, buf: &[u8]) -> Vec<FoundUsage> {
+    let raw = String::from_utf8_lossy(buf);
+    if !raw.contains("\"usage\"") && !raw.contains("Total") {
+        return Vec::new();
+    }
+    // Text without escapes reads the same as the screen shows it.
+    let text = if raw.contains('\x1b') { screen_text(&raw) } else { raw.into_owned() };
+    let mut found: Vec<(usize, FoundUsage)> = Vec::new();
+    let mut from = 0;
+    while let Some(i) = text[from..].find(USAGE_FIELD) {
+        let at = from + i;
+        match api_usage_block(session_id, &text, from, at) {
+            Some((start, found_usage, end)) => {
+                found.push((start, found_usage));
+                from = end;
+            }
+            None => from = at + USAGE_FIELD.len(),
+        }
+    }
+    for (at, _) in text.match_indices(SUMMARY_LABEL) {
+        let rest = &text[at..];
+        let Some(line) = rest.lines().next() else { continue };
+        if line.len() == rest.len() {
+            continue;
+        }
+        if let Some(found_usage) = summary_usage(session_id, line) {
+            found.push((at, found_usage));
+        }
+    }
+    found.sort_by_key(|(at, _)| *at);
+    found.into_iter().map(|(_, found_usage)| found_usage).collect()
+}
+
+/// Meta key holding a source's live high-water seq (`scan_and_record`).
+fn scan_seq_key(session_id: &str) -> String {
+    format!("pty_scan_seq:{session_id}")
+}
+
+/// Meta key set once every usage line a source accounts for is kept in
+/// `pty_scan_seen` (#1799).
+fn keyed_key(session_id: &str) -> String {
+    format!("pty_scan_keyed:{session_id}")
+}
+
+/// The live high-water seq a stored mark stands for: 0 (nothing scanned
+/// yet) when it is unset or unreadable, and when it is in the disk-log
+/// range, which only a replay before #1799 could have left there.
+fn live_mark(stored: Option<&str>) -> u64 {
+    match stored.and_then(|v| v.parse::<u64>().ok()) {
+        Some(mark) if !crate::pty_client::from_disk_log(mark) => mark,
+        _ => 0,
+    }
 }
 
 /// Meta key holding the last cumulative `Total cost:` recorded for a source
@@ -1260,14 +1419,28 @@ fn cumulative_delta(mut ev: TokenEvent, last: Option<&str>) -> Option<TokenEvent
     Some(ev)
 }
 
-fn try_parse_api_usage_json(session_id: &str, text: &str) -> Option<TokenEvent> {
+/// The JSON key the usage pattern looks for.
+const USAGE_FIELD: &str = "\"usage\"";
+/// The words that begin Claude Code's summary line.
+const SUMMARY_LABEL: &str = "Total cost:";
+
+fn try_parse_api_usage_json(session_id: &str, text: &str) -> Option<FoundUsage> {
     // Look for a JSON object containing "usage" with token counts.
-    let usage_start = text.find("\"usage\"")?;
+    let usage_start = text.find(USAGE_FIELD)?;
+    api_usage_block(session_id, text, 0, usage_start).map(|(_, found, _)| found)
+}
+
+/// The JSON object around the `"usage"` at `at` in `text`, opening at or
+/// after `from`: where it starts, its usage, and where it ends.
+fn api_usage_block(session_id: &str, text: &str, from: usize, at: usize) -> Option<(usize, FoundUsage, usize)> {
     // Walk back to find the enclosing {
-    let block_start = text[..usage_start].rfind('{')?;
+    let block_start = from + text[from..at].rfind('{')?;
     // Find matching } — simple brace counting.
-    let rest = &text[block_start..];
-    let block = extract_json_object(rest)?;
+    let block = extract_json_object(&text[block_start..])?;
+    let block_end = block_start + block.len();
+    if block_end <= at {
+        return None;
+    }
 
     let v: serde_json::Value = serde_json::from_str(block).ok()?;
     let usage = v.get("usage")?;
@@ -1289,7 +1462,7 @@ fn try_parse_api_usage_json(session_id: &str, text: &str) -> Option<TokenEvent> 
         .unwrap_or("unknown")
         .to_string();
 
-    Some(TokenEvent {
+    let ev = TokenEvent {
         id: None,
         session_id: session_id.to_string(),
         timestamp: Utc::now().to_rfc3339(),
@@ -1302,10 +1475,12 @@ fn try_parse_api_usage_json(session_id: &str, text: &str) -> Option<TokenEvent> 
         // hardcoded table, matching every other ledger path. One API
         // response = one request, so per-request tiers apply.
         cost_usd: request_cost_for_split(&model, input, output, cache_read, cache_create, cache_create_1h),
-    })
+    };
+    let digest: String = Sha256::digest(block.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    Some((block_start, FoundUsage { ev, cumulative: false, key: format!("json:{digest}") }, block_end))
 }
 
-fn try_parse_claude_code_summary(session_id: &str, text: &str) -> Option<TokenEvent> {
+fn try_parse_claude_code_summary(session_id: &str, text: &str) -> Option<FoundUsage> {
     // Look for pattern like: "Total cost: $X.XX"
     // And optionally "Input: NNK" / "Output: NNK"
     // Claude Code's TUI positions words with cursor moves (`ESC[<col>G`)
@@ -1323,15 +1498,19 @@ fn try_parse_claude_code_summary(session_id: &str, text: &str) -> Option<TokenEv
     } else {
         text
     };
-    let cost_idx = text.find("Total cost:")?;
+    let cost_idx = text.find(SUMMARY_LABEL)?;
     let line = text[cost_idx..].lines().next()?;
+    summary_usage(session_id, line)
+}
 
+/// The usage a `Total cost:` summary line prints, as the screen shows it.
+fn summary_usage(session_id: &str, line: &str) -> Option<FoundUsage> {
     let cost = parse_dollar_amount(line)?;
 
     let input_tokens = parse_k_value(line, "Input:").unwrap_or(0);
     let output_tokens = parse_k_value(line, "Output:").unwrap_or(0);
 
-    Some(TokenEvent {
+    let ev = TokenEvent {
         id: None,
         session_id: session_id.to_string(),
         timestamp: Utc::now().to_rfc3339(),
@@ -1341,7 +1520,8 @@ fn try_parse_claude_code_summary(session_id: &str, text: &str) -> Option<TokenEv
         cache_creation_tokens: 0,
         model: "unknown".to_string(),
         cost_usd: cost,
-    })
+    };
+    Some(FoundUsage { ev, cumulative: true, key: format!("total:{cost},{input_tokens},{output_tokens}") })
 }
 
 /// PTY bytes → the text a terminal would show, roughly: CSI sequences are
@@ -1599,6 +1779,216 @@ mod pty_scan_tests {
     fn summary_scan_needs_the_word_total() {
         assert!(scan_pty_output("s", b"\x1b[2Gcost:\x1b[8G$1.00").is_none());
         assert!(scan_pty_output("s", b"\x1b[2GTotal\x1b[8Gcost:\x1b[24G$1.00").is_some());
+    }
+
+    // ─── Disk-log replays (#1799) ────────────────────────────────────────
+
+    /// A usage JSON block, as an API-logging tool prints it.
+    const JSON_USAGE: &[u8] = br#"{"model":"claude-sonnet-4-6","usage":{"input_tokens":1000,"output_tokens":500}}"#;
+
+    /// The seq of the disk-log chunk `back` chunks from the end of a replay:
+    /// `disk(1)` is its last.
+    fn disk(back: u64) -> u64 {
+        u64::MAX - back
+    }
+
+    /// A `Total cost:` summary as Claude Code prints it, line end included.
+    fn summary(cost: &str) -> String {
+        format!("\x1b[3GTotal\x1b[9Gcost:\x1b[27G${cost}\r\n")
+    }
+
+    fn mark(db: &Arc<Mutex<Db>>) -> Option<String> {
+        db.lock().meta_get("pty_scan_seq:term-1").unwrap()
+    }
+
+    #[test]
+    fn a_replayed_line_is_not_counted_again_and_the_live_scan_goes_on() {
+        let (engine, db, _tmp) = engine_with_terminal();
+        engine.scan_and_record("term-1", 10, JSON_USAGE);
+        assert_eq!(totals(&db).0, 1);
+        // The same line, replayed from the daemon's disk log.
+        engine.scan_and_record("term-1", disk(1), JSON_USAGE);
+        assert_eq!(totals(&db).0, 1, "a line the ledger holds isn't counted again");
+        assert_eq!(mark(&db).as_deref(), Some("10"), "a disk-log seq never moves the mark");
+        // Live output after the replay is scanned as before.
+        engine.scan_and_record("term-1", 11, JSON_USAGE);
+        assert_eq!(totals(&db).0, 2);
+        engine.scan_and_record("term-1", 11, JSON_USAGE);
+        engine.scan_and_record("term-1", 4, JSON_USAGE);
+        assert_eq!(totals(&db).0, 2, "a live chunk at or below the mark is still history");
+        assert_eq!(mark(&db).as_deref(), Some("11"));
+    }
+
+    #[test]
+    fn usage_printed_while_the_app_was_closed_is_recorded_once() {
+        let (engine, db, _tmp) = engine_with_terminal();
+        engine.scan_and_record("term-1", 5, summary("1.00").as_bytes());
+        assert_eq!(totals(&db).0, 1);
+        // The app closes; the run goes on and prints a new total. On reopen
+        // the ring no longer reaches back, so the whole log is replayed.
+        let log = format!("$ claude\r\n{}more work\r\n{}$ ", summary("1.00"), summary("1.50"));
+        let replay = |engine: &TokenEngine| {
+            engine.scan_and_record("term-1", disk(2), log.as_bytes());
+            engine.scan_and_record("term-1", disk(1), b"$ ls\r\n");
+        };
+        replay(&engine);
+        let (calls, cost) = totals(&db);
+        assert_eq!(calls, 2, "only the total printed while the app was closed is new");
+        assert!((cost - 1.50).abs() < 1e-9, "booked as the growth of the running total: {cost}");
+        // A later replay, in a new attach's engine, adds nothing.
+        replay(&TokenEngine::new(Arc::clone(&db)));
+        replay(&engine);
+        assert_eq!(totals(&db).0, 2, "a replay after a replay never counts twice");
+        assert_eq!(mark(&db).as_deref(), Some("5"));
+    }
+
+    #[test]
+    fn a_line_only_in_the_disk_log_is_held_until_the_replay_ends_then_recorded_once() {
+        let (engine, db, _tmp) = engine_with_terminal();
+        engine.scan_and_record("term-1", disk(3), JSON_USAGE);
+        engine.scan_and_record("term-1", disk(2), b"output with no usage");
+        assert_eq!(totals(&db).0, 0, "held until the replay's last chunk");
+        engine.scan_and_record("term-1", disk(1), b"$ ");
+        assert_eq!(totals(&db).0, 1);
+        // Replayed again, cut into chunks some other way.
+        for _ in 0..2 {
+            engine.scan_and_record("term-1", disk(2), b"output with no usage");
+            engine.scan_and_record("term-1", disk(1), JSON_USAGE);
+        }
+        assert_eq!(totals(&db).0, 1);
+        assert_eq!(mark(&db), None, "a replay never sets the mark");
+    }
+
+    #[test]
+    fn a_replay_whose_last_chunk_never_comes_records_nothing_from_it() {
+        let (engine, db, _tmp) = engine_with_terminal();
+        engine.scan_and_record("term-1", disk(2), JSON_USAGE);
+        // The attach goes live before its replay ends: the rest of the log,
+        // which might have shown that line was already counted, never came.
+        engine.scan_and_record("term-1", 3, b"$ ");
+        assert_eq!(totals(&db).0, 0);
+        // The next replay decides from what it reads (here a log that has
+        // since rotated past that line).
+        engine.scan_and_record("term-1", disk(1), summary("0.25").as_bytes());
+        let (calls, cost) = totals(&db);
+        assert_eq!(calls, 1, "only what the whole replay read");
+        assert!((cost - 0.25).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
+    fn two_attaches_replaying_at_once_book_a_line_once() {
+        let (engine, db, _tmp) = engine_with_terminal();
+        // A pane reopened mid-replay: each attach's hook has its own engine.
+        let other = TokenEngine::new(Arc::clone(&db));
+        engine.scan_and_record("term-1", disk(2), JSON_USAGE);
+        other.scan_and_record("term-1", disk(2), JSON_USAGE);
+        engine.scan_and_record("term-1", disk(1), b"$ ");
+        other.scan_and_record("term-1", disk(1), b"$ ");
+        assert_eq!(totals(&db).0, 1);
+    }
+
+    #[test]
+    fn a_line_before_one_the_ledger_holds_is_history() {
+        let (engine, db, _tmp) = engine_with_terminal();
+        engine.scan_and_record("term-1", 1, summary("1.00").as_bytes());
+        // A total the live scan never read whole: its line was split
+        // between two reads.
+        engine.scan_and_record("term-1", 2, b"\x1b[3GTotal\x1b[9Gco");
+        engine.scan_and_record("term-1", 3, b"st:\x1b[27G$1.20\r\n");
+        engine.scan_and_record("term-1", 4, summary("1.50").as_bytes());
+        let (calls, cost) = totals(&db);
+        assert_eq!(calls, 2);
+        assert!((cost - 1.50).abs() < 1e-9, "{cost}");
+        // The replay reads the missed total whole, but a total the ledger
+        // holds comes after it: it is already inside that one.
+        let log = format!("{}{}{}$ ", summary("1.00"), summary("1.20"), summary("1.50"));
+        engine.scan_and_record("term-1", disk(1), log.as_bytes());
+        let (calls, cost) = totals(&db);
+        assert_eq!(calls, 2);
+        assert!((cost - 1.50).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
+    fn a_summary_cut_at_the_end_of_a_disk_chunk_is_left_out() {
+        let (engine, db, _tmp) = engine_with_terminal();
+        engine.scan_and_record("term-1", disk(2), b"$ claude\r\n\x1b[3GTotal\x1b[9Gcost:\x1b[27G$12");
+        engine.scan_and_record("term-1", disk(1), b".34\r\n$ ");
+        assert_eq!(totals(&db).0, 0, "$12 is not what the line says");
+        // A replay whose chunks hold the line whole records it.
+        engine.scan_and_record("term-1", disk(1), summary("12.34").as_bytes());
+        let (calls, cost) = totals(&db);
+        assert_eq!(calls, 1);
+        assert!((cost - 12.34).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
+    fn a_terminal_whose_mark_a_replay_corrupted_scans_again() {
+        let (engine, db, _tmp) = engine_with_terminal();
+        // What a replay left before #1799: every live chunk was skipped.
+        db.lock().meta_set("pty_scan_seq:term-1", &(u64::MAX - 1).to_string()).unwrap();
+        engine.scan_and_record("term-1", 12, JSON_USAGE);
+        assert_eq!(totals(&db).0, 1, "the next live chunk is scanned");
+        assert_eq!(mark(&db).as_deref(), Some("12"), "and the mark is a live one again");
+        engine.scan_and_record("term-1", 12, JSON_USAGE);
+        assert_eq!(totals(&db).0, 1);
+    }
+
+    #[test]
+    fn a_terminal_scanned_before_the_fix_learns_its_log_before_recording_from_it() {
+        let (engine, db, _tmp) = engine_with_terminal();
+        // Scanned before #1799: both totals are in the ledger, neither kept.
+        db.lock().meta_set("pty_scan_seq:term-1", "40").unwrap();
+        db.lock().meta_set("pty_scan_total:term-1", "1,0,0").unwrap();
+        let log = format!("{}{}", summary("0.50"), summary("1.00"));
+        engine.scan_and_record("term-1", disk(1), log.as_bytes());
+        assert_eq!(totals(&db).0, 0, "its first replay only learns the lines");
+        assert_eq!(db.lock().meta_get("pty_scan_keyed:term-1").unwrap().as_deref(), Some("1"));
+        let log = format!("{}{}{}", summary("0.50"), summary("1.00"), summary("1.80"));
+        engine.scan_and_record("term-1", disk(1), log.as_bytes());
+        let (calls, cost) = totals(&db);
+        assert_eq!(calls, 1, "a later replay records what is new");
+        assert!((cost - 0.80).abs() < 1e-9, "{cost}");
+        assert_eq!(mark(&db).as_deref(), Some("40"));
+    }
+
+    #[test]
+    fn a_new_terminal_keeps_its_lines_from_its_first_event() {
+        let (engine, db, _tmp) = engine_with_terminal();
+        engine.scan_and_record("term-1", 3, summary("0.70").as_bytes());
+        assert_eq!(db.lock().meta_get("pty_scan_keyed:term-1").unwrap().as_deref(), Some("1"));
+        let log = format!("{}{}", summary("0.70"), summary("0.90"));
+        engine.scan_and_record("term-1", disk(1), log.as_bytes());
+        let (calls, cost) = totals(&db);
+        assert_eq!(calls, 2);
+        assert!((cost - 0.90).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
+    fn live_mark_reads_a_disk_log_seq_as_unset() {
+        assert_eq!(live_mark(None), 0);
+        assert_eq!(live_mark(Some("garbage")), 0);
+        assert_eq!(live_mark(Some("17")), 17);
+        assert_eq!(live_mark(Some(&(u64::MAX / 2 - 1).to_string())), u64::MAX / 2 - 1);
+        assert_eq!(live_mark(Some(&(u64::MAX / 2).to_string())), 0);
+        assert_eq!(live_mark(Some(&(u64::MAX - 1).to_string())), 0);
+    }
+
+    #[test]
+    fn a_disk_chunk_yields_every_usage_line_in_screen_order() {
+        let mut chunk = vec![0x9c, b'x']; // the tail of a character cut by the chunk before
+        chunk.extend_from_slice(summary("0.10").as_bytes());
+        chunk.extend_from_slice(JSON_USAGE);
+        chunk.extend_from_slice(b"\r\n");
+        chunk.extend_from_slice(summary("0.30").as_bytes());
+        chunk.extend_from_slice(b"\x1b[3GTotal\x1b[9Gcost:\x1b[27G$0.4"); // cut short
+        let keys: Vec<String> = scan_disk_chunk("s", &chunk).into_iter().map(|f| f.key).collect();
+        assert_eq!(keys.len(), 3, "{keys:?}");
+        assert_eq!(keys[0], "total:0.1,0,0");
+        assert!(keys[1].starts_with("json:") && keys[1].len() == 5 + 64, "{}", keys[1]);
+        assert_eq!(keys[2], "total:0.3,0,0");
+        // The key of a line is the same live and replayed.
+        assert_eq!(scan_pty_output_found("s", JSON_USAGE).unwrap().key, keys[1]);
+        assert_eq!(scan_pty_output_found("s", summary("0.10").as_bytes()).unwrap().key, keys[0]);
     }
 }
 
