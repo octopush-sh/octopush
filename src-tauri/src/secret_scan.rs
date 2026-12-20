@@ -521,6 +521,67 @@ pub(crate) static PEM_INLINE_BODY: LazyLock<Regex> = LazyLock::new(|| {
 /// header — on the next line.
 pub(crate) static PEM_BODY_LINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"^[\s"'+]*(?:Proc-Type:|[A-Za-z0-9+/=]{40,})"#).unwrap());
+/// One character written as an escape: `\u000a` and `\n` in a JSON string,
+/// at any depth (`\\u000a`, `\\n`), `%0A` in URL or form encoding, `&#10;`
+/// and `&#x0A;` in HTML. [`unescaped`] reads them.
+static CHAR_ESCAPE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\\+u([0-9a-fA-F]{4})|\\+([rn])|%([0-9A-Fa-f]{2})|&#(?:([0-9]{1,3})|[xX]([0-9a-fA-F]{1,2}));").unwrap()
+});
+/// How many times [`unescaped`] reads a line: `%250A` is `%0A` encoded again.
+const UNESCAPE_PASSES: usize = 3;
+/// A private key's header in text that went through [`unescaped`], its
+/// spaces written as `+` too (form encoding), with key material, or an
+/// encrypted key's `Proc-Type:` header, on the line below it.
+static PEM_UNESCAPED_INLINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"-----BEGIN[ +](?:[A-Z0-9]+[ +])*PRIVATE[ +]KEY(?:[ +]BLOCK)?-----\r?\n(?:Proc-Type:|[A-Za-z0-9+/=]{40,})")
+        .unwrap()
+});
+
+/// `line` with the escapes [`CHAR_ESCAPE`] knows read as the ASCII
+/// characters they stand for, so a key whose line breaks (and `+`, `/`, `=`)
+/// a format escaped reads as key material again. An escape of anything
+/// beyond ASCII stays as written. A `+` that form encoding wrote for a space
+/// stays a `+`: base64 has no space, and the header rules take either.
+pub(crate) fn unescaped(line: &str) -> Cow<'_, str> {
+    let mut out = Cow::Borrowed(line);
+    for _ in 0..UNESCAPE_PASSES {
+        let next = CHAR_ESCAPE.replace_all(&out, |c: &regex::Captures| {
+            let code = if let Some(m) = c.get(1).or_else(|| c.get(3)).or_else(|| c.get(5)) {
+                u32::from_str_radix(m.as_str(), 16).ok()
+            } else if let Some(m) = c.get(2) {
+                Some(if m.as_str() == "n" { 0x0a } else { 0x0d })
+            } else {
+                c.get(4).and_then(|m| m.as_str().parse::<u32>().ok())
+            };
+            match code.filter(|c| *c < 0x80).and_then(char::from_u32) {
+                Some(ch) => ch.to_string(),
+                None => c[0].to_string(),
+            }
+        });
+        let next = match next {
+            Cow::Borrowed(_) => break,
+            Cow::Owned(s) => s,
+        };
+        if next == *out {
+            break;
+        }
+        out = Cow::Owned(next);
+    }
+    out
+}
+
+/// Whether `line` holds a private key inline whose line breaks a format
+/// escaped other than as [`PEM_INLINE_BODY`] reads them: `\u000a`, `%0A`,
+/// `&#10;`, or `\n` with a `+` in the key material written `\u002B`.
+pub(crate) fn escaped_inline_key(line: &str) -> bool {
+    if !line.contains("BEGIN") {
+        return false;
+    }
+    match unescaped(line) {
+        Cow::Borrowed(_) => false,
+        Cow::Owned(v) => PEM_UNESCAPED_INLINE.is_match(&v),
+    }
+}
 
 /// A `NEXT_PUBLIC_*` assignment: Next.js inlines these into the browser
 /// bundle, so they are public by design (a prefixed provider key there is
@@ -1186,8 +1247,9 @@ fn scan_hits(files: &[AddedFile], known: &[KnownSecret]) -> Vec<Hit> {
                     push_hit(&mut out, &mut seen, f, &v, true);
                 }
             }
-            if PEM_HEADER.is_match(line) {
-                let inline = PEM_INLINE_BODY.is_match(line);
+            let escaped = escaped_inline_key(line);
+            if PEM_HEADER.is_match(line) || escaped {
+                let inline = escaped || PEM_INLINE_BODY.is_match(line);
                 // This diff's lines only: the next commit's are another file.
                 let block = &file.lines[..file.segment_end(idx)];
                 // The file's next line, added or unchanged: an added header
@@ -1199,11 +1261,15 @@ fn scan_hits(files: &[AddedFile], known: &[KnownSecret]) -> Vec<Hit> {
                     .or_else(|| file.unchanged.get(&idx).and_then(|u| u.first()).map(String::as_str))
                     .filter(|l| PEM_BODY_LINE.is_match(l));
                 if inline || next.is_some() {
-                    let h = PEM_HEADER.find(line);
-                    let v = pem_block(block, &file.unchanged, idx, h.map(|h| h.start()).unwrap_or(0), h.map(|h| h.as_str()).unwrap_or(""));
-                    if let Some(h) = h {
-                        claimed.claim(h.start(), h.end());
-                    }
+                    // A header only its escapes spell (`BEGIN%20RSA…`) has
+                    // its whole key on this line.
+                    let v = match PEM_HEADER.find(line) {
+                        Some(h) => {
+                            claimed.claim(h.start(), h.end());
+                            pem_block(block, &file.unchanged, idx, h.start(), h.as_str())
+                        }
+                        None => line.to_string(),
+                    };
                     push_hit(&mut out, &mut seen, at("private-key", "private key".into(), false), &v, true);
                 }
             }
