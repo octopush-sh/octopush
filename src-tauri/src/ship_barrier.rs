@@ -631,18 +631,14 @@ pub struct Ledger {
     /// exec, so it is never spared as the runner again, even if a later exec
     /// runs the runner once more ([`Self::must_restart`]).
     handed_over: parking_lot::Mutex<HashMap<String, u32>>,
-<<<<<<< HEAD
     /// What each terminal's shell proved after its startup files (#1787),
     /// shared with the PTY readers that scan for its report. Beside the
     /// rest, never read by [`Self::must_restart`]: a proof never restarts
     /// a terminal.
     proofs: Proofs,
-||||||| 98c459d1
-=======
     /// The shell process (its pid) of each terminal whose shell was named
     /// already ([`Self::unwrapped`]), so its pane is told once per shell.
     named: parking_lot::Mutex<HashMap<String, u32>>,
->>>>>>> origin/main
 }
 
 impl Ledger {
@@ -656,18 +652,13 @@ impl Ledger {
                 self.spawned.insert(id.to_string(), (bin.to_string(), pid, spawns_runner(shell)));
                 self.spared.get_mut().remove(id);
                 self.handed_over.get_mut().remove(id);
-<<<<<<< HEAD
-                self.watch(id, env, pid, spawns_runner(shell));
-||||||| 98c459d1
-=======
                 self.named.get_mut().remove(id);
->>>>>>> origin/main
+                self.watch(id, env, pid, spawns_runner(shell));
             }
             None => self.forget(id),
         }
     }
 
-<<<<<<< HEAD
     /// Wait for the report of terminal `id`'s new shell `pid`, which `env`
     /// gives its nonce ([`NONCE_ENV`]), forgetting the last shell's proof.
     /// Its wait begins now, or, spawned as the setup runner, once the runner
@@ -706,7 +697,7 @@ impl Ledger {
     /// environment the OS doesn't show), nothing it prints proves it, and
     /// it reads `Unproven` once its wait is over. The wait begins once the
     /// shell reads as anything but the setup runner. Returns the nonce.
-    pub fn reattached(&self, id: &str, pid: u32, env: Option<Vec<String>>) -> Option<String> {
+    pub fn rewatch(&self, id: &str, pid: u32, env: Option<Vec<String>>) -> Option<String> {
         let mut proofs = self.proofs.lock();
         if let Some(p) = proofs.get(id).filter(|p| p.pid == pid) {
             return Some(p.nonce.clone()).filter(|n| !n.is_empty());
@@ -750,8 +741,8 @@ impl Ledger {
             }
         }
         notes
-||||||| 98c459d1
-=======
+    }
+
     /// The shell terminal `id` runs when the barrier has no wrapper for its
     /// startup files (anything but [`WRAPPED_SHELL`]), once per shell
     /// process: the leader of the session the process the daemon names
@@ -774,7 +765,6 @@ impl Ledger {
     /// on): its shell is named once more, for the pane that is new.
     pub fn reattached(&self, id: &str) {
         self.named.lock().remove(id);
->>>>>>> origin/main
     }
 
     /// Read the shell just noted for terminal `id` as `pid` once, right after
@@ -828,12 +818,8 @@ impl Ledger {
         self.warned.get_mut().remove(id);
         self.spared.get_mut().remove(id);
         self.handed_over.get_mut().remove(id);
-<<<<<<< HEAD
         self.proofs.lock().remove(id);
-||||||| 98c459d1
-=======
         self.named.get_mut().remove(id);
->>>>>>> origin/main
     }
 
     /// Whether terminal `id`, whose process the PTY daemon names `pid`, must
@@ -1414,12 +1400,14 @@ pub struct Proving {
 /// shared with the PTY readers that scan for the reports.
 pub type Proofs = std::sync::Arc<parking_lot::Mutex<HashMap<String, Proving>>>;
 
-/// `pty://barrier`'s payload (#1787): terminal `id`'s proof changed to
-/// `state` ([`Proof::name`]). `missing` says what a `fell` shell lacks
+/// `pty://barrier`'s payload for a proof (#1787): terminal `id` (sent as
+/// `sessionId`, as the `unwrapped` state's is) changed to `state`
+/// ([`Proof::name`]). `missing` says what a `fell` shell lacks
 /// ([`TerminalReport::missing`]); `pushHeld` whether a `git push` is still
 /// refused there; `late` that a `proven` came after `unproven`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct ProofNote {
+    #[serde(rename = "sessionId")]
     pub id: String,
     pub state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4126,18 +4114,18 @@ mod tests {
         let all = |_: &str| true;
         let ledger = Ledger::default();
         let env = Some(vec!["HOME=/h".to_string(), format!("{NONCE_ENV}=n1")]);
-        assert_eq!(ledger.reattached("t", NO_PID, env), Some("n1".to_string()));
+        assert_eq!(ledger.rewatch("t", NO_PID, env), Some("n1".to_string()));
         assert_eq!(reported(&ledger.proofs(), "t", "n1", &n1_report("1:0:1:1:1")).map(|n| n.state), Some("proven"));
-        assert_eq!(ledger.reattached("t", NO_PID, None), Some("n1".to_string()), "already watched");
+        assert_eq!(ledger.rewatch("t", NO_PID, None), Some("n1".to_string()), "already watched");
         assert_eq!(ledger.proof("t"), Some(Proof::Proven));
         let old = Ledger::default();
-        assert_eq!(old.reattached("t", NO_PID, Some(vec!["HOME=/h".to_string()])), None, "a shell from before this build");
+        assert_eq!(old.rewatch("t", NO_PID, Some(vec!["HOME=/h".to_string()])), None, "a shell from before this build");
         let plain = |_: u32| Seen { env: Some(vec!["HOME=/h".to_string()]), runner: Some(false) };
         let at = std::time::Instant::now();
         assert!(old.judge_proofs(at, all, plain).is_empty(), "its wait begins");
         assert_eq!(old.judge_proofs(at + PROOF_WAIT, all, plain).iter().map(|n| n.state).collect::<Vec<_>>(), ["unproven"]);
         let unread = Ledger::default();
-        assert_eq!(unread.reattached("t", NO_PID, None), None);
+        assert_eq!(unread.rewatch("t", NO_PID, None), None);
         assert!(unread.judge_proofs(at + PROOF_WAIT * 100, all, |_: u32| Seen::default()).is_empty(), "nothing read: no verdict");
     }
 
@@ -4190,7 +4178,8 @@ mod tests {
         let (report, text) = run("script", reorders, false);
         assert!(report.is_none() && !text.contains("\x1b]6973"), "not interactive: no report: {text:?}");
         assert!(text.ends_with(&format!("after|{bin}|unset|unset\n")), "{text:?}");
-        let readonly = "export PATH=/usr/bin:/bin:$PATH\nreadonly PATH\ntypeset -rx GITHUB_TOKEN=ghp_profile\n";
+        // `path` too: zsh may still assign the array tied to a read-only PATH.
+        let readonly = "export PATH=/usr/bin:/bin:$PATH\nreadonly PATH path\ntypeset -rx GITHUB_TOKEN=ghp_profile\n";
         let (report, text) = run("readonly", readonly, true);
         let report = report.unwrap_or_else(|| panic!("no report: {text:?}"));
         assert_eq!(report.missing().as_deref(), Some("its PATH doesn't start with the shims and 1 token is still set"), "{text:?}");

@@ -13,6 +13,7 @@ import { activatePathLink, activateWebLink, pathLinksAt } from "../lib/terminalP
 import type {
   PtyAttentionEvent,
   PtyBarrierEvent,
+  PtyBarrierProofEvent,
   PtyDataEvent,
   PtyExitEvent,
   PtyForegroundEvent,
@@ -99,14 +100,13 @@ const BUSY_OFF_LINGER_MS = 1500;
 export const RESTARTED_NOTE =
   "[restarted behind the process barrier: this workspace's mission now ships nothing]";
 
-<<<<<<< HEAD
 /** What still holds in a ship-nothing terminal the barrier isn't proven in. */
 const STILL_REFUSED = "git push is still refused; gh and the publish and deploy tools may run unchecked here.";
 
 /** The line a pane shows for its shell's barrier proof (`pty://barrier`,
  *  #1787), or null for none: a proven shell is quiet, unless it proves itself
  *  after the pane said it wasn't. */
-export function barrierLine(ev: PtyBarrierEvent): string | null {
+export function barrierLine(ev: PtyBarrierProofEvent): string | null {
   switch (ev.state) {
     case "proven":
       return ev.late ? "[process barrier proven.]" : null;
@@ -121,8 +121,8 @@ export function barrierLine(ev: PtyBarrierEvent): string | null {
     default:
       return null;
   }
-||||||| 98c459d1
-=======
+}
+
 /** The line a pane shows when its terminal's shell is one the process
  *  barrier has no wrapper for (`pty://barrier`, `unwrapped`, #1786): what
  *  still holds there, and what its startup files can undo. */
@@ -132,7 +132,6 @@ export function barrierNote(shell: string): string {
     "gh and the publish and deploy tools are checked only while the barrier's folder stays first on PATH, " +
     `and ${shell}'s startup files can move it. A zsh terminal puts it back first after its startup files.]`
   );
->>>>>>> origin/main
 }
 
 interface Props {
@@ -791,45 +790,39 @@ export function TerminalPane({
       if (ev.payload.sessionId !== ptySessionIdRef.current) return;
       markOutput();
       term.writeln(`\r\n\x1b[2;37m${RESTARTED_NOTE}\x1b[0m`);
-<<<<<<< HEAD
       barrierShown = null;
-||||||| 98c459d1
-=======
       barrierTold = false;
->>>>>>> origin/main
       // A fresh shell holds the terminal: no agent from before holds it.
       useTerminalsStore.getState().setJob(workspaceIdRef.current, ev.payload.sessionId, null);
     }).then((u) => {
       unlistenRestarted = u;
     });
 
-<<<<<<< HEAD
-    // What this ship-nothing terminal's shell proved about the process
-    // barrier once its startup files ran (#1787): one line when it isn't
-    // held, isn't proven, or was replaced, and when it proves itself late.
-    // The line is all it does: a proof never restarts a terminal.
+    // What the process barrier holds in this ship-nothing terminal's shell.
+    // `unwrapped` (#1786): the shell, as the OS says it runs, is one the
+    // barrier has no wrapper for; say what still holds there, once per shell.
+    // The backend reads it on the sweep's pass and sends it once per shell
+    // and attachment; its name is one of the shells it knows.
+    // A proof (#1787): what the shell proved once its startup files ran; one
+    // line when it isn't held, isn't proven, or was replaced, and when it
+    // proves itself late. The line is all it does: a proof never restarts a
+    // terminal.
     listen<PtyBarrierEvent>("pty://barrier", (ev) => {
-      if (ev.payload.id !== ptySessionIdRef.current) return;
-      if (ev.payload.state === barrierShown) return;
-      const line = barrierLine(ev.payload);
-      barrierShown = ev.payload.state;
+      const p = ev.payload;
+      if (p.sessionId !== ptySessionIdRef.current) return;
+      if (p.state === "unwrapped") {
+        if (barrierTold || !/^[a-z0-9]+$/.test(p.shell)) return;
+        barrierTold = true;
+        markOutput();
+        term.writeln(`\r\n\x1b[2;37m${barrierNote(p.shell)}\x1b[0m`);
+        return;
+      }
+      if (p.state === barrierShown) return;
+      const line = barrierLine(p);
+      barrierShown = p.state;
       if (!line) return;
       markOutput();
       term.writeln(`\r\n\x1b[2;37m${line}\x1b[0m`);
-||||||| 98c459d1
-=======
-    // The terminal's shell, as the OS says it runs, is one the process
-    // barrier has no wrapper for (#1786): say what still holds there, once
-    // per shell. The backend reads it on the sweep's pass and sends it once
-    // per shell and attachment; its name is one of the shells it knows.
-    let unlistenBarrier: UnlistenFn | undefined;
-    listen<PtyBarrierEvent>("pty://barrier", (ev) => {
-      if (ev.payload.sessionId !== ptySessionIdRef.current) return;
-      if (ev.payload.state !== "unwrapped" || barrierTold || !/^[a-z0-9]+$/.test(ev.payload.shell)) return;
-      barrierTold = true;
-      markOutput();
-      term.writeln(`\r\n\x1b[2;37m${barrierNote(ev.payload.shell)}\x1b[0m`);
->>>>>>> origin/main
     }).then((u) => {
       unlistenBarrier = u;
     });
@@ -968,7 +961,6 @@ export function TerminalPane({
       unlistenRestarted?.();
       unlistenBarrier?.();
       unlistenReattached?.();
-      unlistenBarrier?.();
       unlistenAttention?.();
       unlistenSettled?.();
       unlistenForeground?.();

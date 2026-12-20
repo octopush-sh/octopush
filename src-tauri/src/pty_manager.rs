@@ -197,10 +197,12 @@ pub struct PtyManager {
     /// How the ledger reads a shell (`ship_barrier::read_shell`; tests give
     /// their own answer).
     read: fn(u32, &str) -> crate::ship_barrier::ShellRead,
-<<<<<<< HEAD
     /// What the OS shows of a shell for its proof (`ship_barrier::seen`;
     /// tests give their own answer).
     seen: fn(u32) -> crate::ship_barrier::Seen,
+    /// Which shell a process runs (`ship_barrier::shell_of`; tests give
+    /// their own answer).
+    kind: fn(u32) -> Option<&'static str>,
 }
 
 /// What a reader scans its terminal's output for (#1787): the report of
@@ -208,12 +210,6 @@ pub struct PtyManager {
 struct Watch {
     nonce: String,
     proofs: crate::ship_barrier::Proofs,
-||||||| 98c459d1
-=======
-    /// Which shell a process runs (`ship_barrier::shell_of`; tests give
-    /// their own answer).
-    kind: fn(u32) -> Option<&'static str>,
->>>>>>> origin/main
 }
 
 /// The current reader generation of each terminal ([`PtyManager::generations`]).
@@ -229,8 +225,8 @@ impl PtyManager {
             generations: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             ledger: crate::ship_barrier::Ledger::default(),
             read: crate::ship_barrier::read_shell,
-<<<<<<< HEAD
             seen: crate::ship_barrier::seen,
+            kind: crate::ship_barrier::shell_of,
         }
     }
 
@@ -250,12 +246,12 @@ impl PtyManager {
     /// a barrier and the daemon names its process `pid` (#1787): the nonce
     /// in its shell's first environment (the leader of `pid`'s session), so
     /// a report the daemon replays proves it again after the app restarted
-    /// (`Ledger::reattached`). A shell already watched keeps its proof.
+    /// (`Ledger::rewatch`). A shell already watched keeps its proof.
     fn rewatch(&self, id: &str, env: &HashMap<String, String>, pid: Option<u32>) -> Option<Watch> {
         crate::ship_barrier::terminal_bin(env)?;
         let pid = pid?;
         let shell = crate::ship_barrier::session_of(pid).unwrap_or(pid);
-        let nonce = self.ledger.reattached(id, shell, (self.seen)(shell).env)?;
+        let nonce = self.ledger.rewatch(id, shell, (self.seen)(shell).env)?;
         Some(Watch { nonce, proofs: self.ledger.proofs() })
     }
 
@@ -267,10 +263,6 @@ impl PtyManager {
         let notes = self.ledger.judge_proofs(std::time::Instant::now(), |id| running.contains(id), self.seen);
         for note in notes {
             app.send("pty://barrier", note);
-||||||| 98c459d1
-=======
-            kind: crate::ship_barrier::shell_of,
->>>>>>> origin/main
         }
     }
 
@@ -912,7 +904,6 @@ mod tests {
         assert_eq!(tags(Begins::Reattach { marked: false }, true), [(true, false), (true, true), (false, true)]);
     }
 
-<<<<<<< HEAD
     /// A sink that keeps the `pty://data` and `pty://barrier` events it is
     /// sent, by name.
     #[derive(Clone, Default)]
@@ -952,7 +943,7 @@ mod tests {
         drop(tx);
         let notes: Vec<serde_json::Value> = sink.0.lock().iter().filter(|(e, _)| e == "pty://barrier").map(|(_, v)| v.clone()).collect();
         assert_eq!(notes.len(), 1, "{notes:?}");
-        assert_eq!((notes[0]["id"].as_str(), notes[0]["state"].as_str(), notes[0]["late"].as_bool()), (Some("proof"), Some("proven"), Some(false)));
+        assert_eq!((notes[0]["sessionId"].as_str(), notes[0]["state"].as_str(), notes[0]["late"].as_bool()), (Some("proof"), Some("proven"), Some(false)));
         assert_eq!(ledger.proof("proof"), Some(Proof::Proven));
     }
 
@@ -1001,7 +992,7 @@ mod tests {
         let mut fresh = PtyManager::new(Arc::clone(&client));
         assert_eq!(fresh.spawn_or_attach(Quiet, opts("proof-a", &cwd, &env)).unwrap(), SpawnMode::Reattached);
         assert_eq!(fresh.ledger.proof("proof-a"), Some(Proof::Waiting));
-        assert_eq!(fresh.ledger.reattached("proof-a", b, None), Some(second), "watched for the shell's own nonce");
+        assert_eq!(fresh.ledger.rewatch("proof-a", b, None), Some(second), "watched for the shell's own nonce");
 
         pty.spawn(Quiet, opts("proof-c", &cwd, &HashMap::new())).unwrap();
         let c = running("proof-c").expect("proof-c runs");
@@ -1009,8 +1000,9 @@ mod tests {
         assert_eq!(pty.ledger.proof("proof-c"), None);
         for id in ["proof-a", "proof-c"] {
             let _ = pty.remove(id);
-||||||| 98c459d1
-=======
+        }
+    }
+
     /// A sink that keeps each `pty://barrier` payload as JSON.
     #[derive(Clone, Default)]
     struct BarrierPayloads(Arc<parking_lot::Mutex<Vec<serde_json::Value>>>);
@@ -1047,7 +1039,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel::<TermEvent>();
         let sink = DataPayloads::default();
         let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("log".to_string(), 1)])));
-        start_reader_thread(sink.clone(), "log".to_string(), rx, None, begins, generations, 1);
+        start_reader_thread(sink.clone(), "log".to_string(), rx, None, None, begins, generations, 1);
         for event in events {
             tx.send(event).unwrap();
         }
@@ -1253,7 +1245,6 @@ mod tests {
             let tags: Vec<(bool, bool)> =
                 sink.0.lock().iter().map(|v| (v["replay"].as_bool().unwrap(), v["replayEnds"].as_bool().unwrap())).collect();
             assert_eq!(tags, expected, "version {version}");
->>>>>>> origin/main
         }
     }
 
