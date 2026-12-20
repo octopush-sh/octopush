@@ -220,9 +220,21 @@ pub struct PtyManager {
     /// How the ledger reads a shell (`ship_barrier::read_shell`; tests give
     /// their own answer).
     read: fn(u32, &str) -> crate::ship_barrier::ShellRead,
+    /// What the OS shows of a shell for its proof (`ship_barrier::seen`;
+    /// tests give their own answer).
+    seen: fn(u32) -> crate::ship_barrier::Seen,
     /// Which shell a process runs (`ship_barrier::shell_of`; tests give
     /// their own answer).
     kind: fn(u32) -> Option<&'static str>,
+}
+
+/// What a reader scans its terminal's output for (#1787): the report of
+/// the shell `pid` (the terminal's shell, never a process started inside
+/// it) with `nonce`, whose proof it settles in `proofs`.
+struct Watch {
+    nonce: String,
+    pid: u32,
+    proofs: crate::ship_barrier::Proofs,
 }
 
 /// The current reader generation of each terminal ([`PtyManager::generations`]).
@@ -320,7 +332,53 @@ impl PtyManager {
             lives: Lives::default(),
             ledger: crate::ship_barrier::Ledger::default(),
             read: crate::ship_barrier::read_shell,
+            seen: crate::ship_barrier::seen,
             kind: crate::ship_barrier::shell_of,
+        }
+    }
+
+    /// Give a spawn whose `opts.env` names a ship-nothing barrier its own
+    /// proof nonce (#1787, `ship_barrier::NONCE_ENV`), which the shell's
+    /// report must carry, and return it. Every spawn, a restart's included,
+    /// gets a fresh one, so a report of the shell it replaced never counts.
+    /// `None` outside a barrier.
+    fn arm(&self, opts: &mut SpawnOptions) -> Option<String> {
+        crate::ship_barrier::terminal_bin(&opts.env)?;
+        let nonce = crate::ship_barrier::new_nonce();
+        opts.env.insert(crate::ship_barrier::NONCE_ENV.to_string(), nonce.clone());
+        Some(nonce)
+    }
+
+    /// What the reader of the shell just spawned as `pid` with `nonce`
+    /// ([`Self::arm`]) scans for: that shell's own report.
+    fn watch(&self, nonce: Option<String>, pid: u32) -> Option<Watch> {
+        nonce.map(|nonce| Watch { nonce, pid, proofs: self.ledger.proofs() })
+    }
+
+    /// What a reader reattached to terminal `id` scans for, when `env` names
+    /// a barrier and the daemon names its process `pid` (#1787): the nonce
+    /// in its shell's first environment (the leader of `pid`'s session), so
+    /// a report the daemon replays proves it again after the app restarted
+    /// (`Ledger::rewatch`). A shell already watched keeps its proof, and a
+    /// verdict it has is told to the new pane on the sweep's next pass.
+    fn rewatch(&self, id: &str, env: &HashMap<String, String>, pid: Option<u32>) -> Option<Watch> {
+        crate::ship_barrier::terminal_bin(env)?;
+        let pid = pid?;
+        let shell = crate::ship_barrier::session_of(pid).unwrap_or(pid);
+        let nonce = self.ledger.rewatch(id, shell, (self.seen)(shell).env)?;
+        Some(Watch { nonce, pid: shell, proofs: self.ledger.proofs() })
+    }
+
+    /// Judge the proof of each terminal in `running` (the sweep names those
+    /// the daemon still runs whose mission still ships nothing) and tell
+    /// the panes what changed (`pty://barrier`, #1787): a shell
+    /// that hasn't reported within `ship_barrier::PROOF_WAIT`, or that an
+    /// exec replaced, and a verdict once more to a pane opened again on its
+    /// shell. Asked by the barrier sweep; never restarts anything.
+    pub fn judge_proofs(&self, app: impl EventSink, running: &std::collections::HashSet<String>) {
+        let notes = self.ledger.judge_proofs(std::time::Instant::now(), |id| running.contains(id), self.seen);
+        for note in notes {
+            app.send("pty://barrier", note);
         }
     }
 
@@ -405,15 +463,17 @@ impl PtyManager {
     /// Replace terminal `opts.id`'s shell with a fresh one started in
     /// `here`, attached here, and noted as restarted behind the barrier
     /// `opts.env` names.
-    fn restart_at(&mut self, app: impl EventSink, opts: SpawnOptions, here: String) -> AppResult<SpawnMode> {
+    fn restart_at(&mut self, app: impl EventSink, mut opts: SpawnOptions, here: String) -> AppResult<SpawnMode> {
         let id = opts.id.clone();
         let generation = self.next_generation(&id);
         self.client.remove(&id)?;
+        let nonce = self.arm(&mut opts);
         let pid = self.client.spawn(&id, &here, &opts.env, opts.shell.as_deref(), opts.rows, opts.cols)?;
         let life = self.lives.begin(&id);
         self.note_spawn(&id, &opts, pid, true);
+        let watch = self.watch(nonce, pid);
         let rx = self.client.attach(&id, 0)?;
-        start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, Begins::Fresh, life, Arc::clone(&self.generations), generation);
+        start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, watch, Begins::Fresh, life, Arc::clone(&self.generations), generation);
         self.active.insert(id.clone(), ());
         app.send("pty://restarted", PtyRestartedEvent { session_id: id, cwd: here });
         Ok(SpawnMode::Spawned { pid })
@@ -424,9 +484,10 @@ impl PtyManager {
     ///
     /// This is the legacy entry-point; prefer [`Self::spawn_or_attach`] for
     /// new call sites so that surviving daemon sessions are reused.
-    pub fn spawn(&mut self, app: impl EventSink, opts: SpawnOptions) -> AppResult<()> {
+    pub fn spawn(&mut self, app: impl EventSink, mut opts: SpawnOptions) -> AppResult<()> {
         let client = Arc::clone(&self.client);
         let id = opts.id.clone();
+        let nonce = self.arm(&mut opts);
 
         // Ask the daemon to start the shell.
         let pid = client.spawn(
@@ -439,12 +500,13 @@ impl PtyManager {
         )?;
         let life = self.lives.begin(&id);
         self.note_spawn(&id, &opts, pid, false);
+        let watch = self.watch(nonce, pid);
 
         // Attach: get an event receiver for live output.
         let rx = client.attach(&id, 0)?;
 
         let generation = self.next_generation(&id);
-        start_reader_thread(app, id.clone(), rx, opts.on_output, Begins::Fresh, life, Arc::clone(&self.generations), generation);
+        start_reader_thread(app, id.clone(), rx, opts.on_output, watch, Begins::Fresh, life, Arc::clone(&self.generations), generation);
 
         self.active.insert(id, ());
         Ok(())
@@ -462,20 +524,21 @@ impl PtyManager {
     pub fn spawn_or_attach(
         &mut self,
         app: impl EventSink,
-        opts: SpawnOptions,
+        mut opts: SpawnOptions,
     ) -> AppResult<SpawnMode> {
         let id = opts.id.clone();
         let client = Arc::clone(&self.client);
 
         // Check daemon for a live session with this id.
         let live_sessions = client.list_terminals().unwrap_or_default();
-        let is_running = live_sessions
+        let live = live_sessions
             .iter()
-            .any(|s| s.id == id && s.running);
+            .find(|s| s.id == id && s.running);
 
-        let mode = if is_running {
+        let mode = if let Some(live) = live {
             // Reattach: the daemon already owns this PTY.
             tracing::info!(session_id = %id, "reattaching to surviving daemon PTY");
+            let watch = self.rewatch(&id, &opts.env, live.pid);
             // Asked before the attach, so the replay's first chunk carries it.
             let replay_ends = client.marks_replay_end();
             let rx = client.attach(&id, 0)?;
@@ -483,10 +546,11 @@ impl PtyManager {
             self.ledger.reattached(&id);
             let generation = self.next_generation(&id);
             let life = self.lives.current(&id);
-            start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, Begins::Reattach { marked: replay_ends }, life, Arc::clone(&self.generations), generation);
+            start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, watch, Begins::Reattach { marked: replay_ends }, life, Arc::clone(&self.generations), generation);
             SpawnMode::Reattached
         } else {
             // Spawn fresh.
+            let nonce = self.arm(&mut opts);
             let pid = client.spawn(
                 &id,
                 &opts.cwd,
@@ -497,9 +561,10 @@ impl PtyManager {
             )?;
             let life = self.lives.begin(&id);
             self.note_spawn(&id, &opts, pid, false);
+            let watch = self.watch(nonce, pid);
             let rx = client.attach(&id, 0)?;
             let generation = self.next_generation(&id);
-            start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, Begins::Fresh, life, Arc::clone(&self.generations), generation);
+            start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, watch, Begins::Fresh, life, Arc::clone(&self.generations), generation);
             SpawnMode::Spawned { pid }
         };
 
@@ -571,12 +636,18 @@ enum Begins {
 ///
 /// On a reattach (`begins`), a `pty://reattached` event is fired once before
 /// the normal event loop begins so the frontend can mark the terminal restored.
+///
+/// With a `watch`, each chunk, replayed ones included, is scanned for the
+/// shell's barrier report (#1787, `ship_barrier::ReportScanner`): the first
+/// one with its nonce and its shell's pid settles the terminal's proof, and
+/// `pty://barrier` tells the pane what changed.
 #[allow(clippy::too_many_arguments)]
 fn start_reader_thread(
     app: impl EventSink,
     id: String,
     rx: std::sync::mpsc::Receiver<TermEvent>,
     on_output: Option<OutputHook>,
+    watch: Option<Watch>,
     begins: Begins,
     life: Life,
     generations: Generations,
@@ -624,6 +695,12 @@ fn start_reader_thread(
             // the safe failure: OSC 52 is ignored there until the daemon is
             // replaced, never a stale clipboard.
             let mut replaying = is_reattach;
+            let mut scanner = watch.map(|w| (crate::ship_barrier::ReportScanner::new(&w.nonce, w.pid), w));
+            // A reattach's first chunk says whether the replay reaches back
+            // to the shell's start: the ring's chunk 0 does; the disk log
+            // (its seqs are numbered from the top) or a ring that dropped
+            // its first chunks may not hold the shell's report any more.
+            let mut first = is_reattach;
 
             loop {
                 match rx.recv() {
@@ -649,6 +726,15 @@ fn start_reader_thread(
                                 replay_ends: replay_ends || logged,
                             },
                         );
+                        if let Some((scan, w)) = scanner.as_mut() {
+                            if std::mem::take(&mut first) && seq == 0 {
+                                crate::ship_barrier::replayed_whole(&w.proofs, &id, &w.nonce);
+                            }
+                            let note = scan.feed(&bytes).and_then(|report| crate::ship_barrier::reported(&w.proofs, &id, &w.nonce, &report));
+                            if let Some(note) = note {
+                                app.send("pty://barrier", note);
+                            }
+                        }
                         // A fresh shell's disk-log chunks are an earlier
                         // life's output, scanned in that life: its numbers say
                         // nothing about this one's, so the hook never sees
@@ -837,7 +923,7 @@ mod tests {
         };
         let sink = DataRecorder::default();
         let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("slow-scan".to_string(), 1)])));
-        start_reader_thread(sink.clone(), "slow-scan".to_string(), rx, Some(hook), Begins::Fresh, test_life("slow-scan"), generations, 1);
+        start_reader_thread(sink.clone(), "slow-scan".to_string(), rx, Some(hook), None, Begins::Fresh, test_life("slow-scan"), generations, 1);
 
         for seq in 0..CHUNKS {
             tx.send(TermEvent::Data { seq, bytes: vec![b'a' + (seq % 26) as u8] }).unwrap();
@@ -888,7 +974,7 @@ mod tests {
             })
         };
         let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("ends".to_string(), 1)])));
-        start_reader_thread(Quiet, "ends".to_string(), rx, Some(hook), Begins::Fresh, test_life("ends"), generations, 1);
+        start_reader_thread(Quiet, "ends".to_string(), rx, Some(hook), None, Begins::Fresh, test_life("ends"), generations, 1);
         for seq in 0..50 {
             tx.send(TermEvent::Data { seq, bytes: vec![b'x'] }).unwrap();
         }
@@ -938,7 +1024,7 @@ mod tests {
             })
         };
         let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("life".to_string(), 1)])));
-        start_reader_thread(Quiet, "life".to_string(), rx, Some(hook), begins, life, generations, 1);
+        start_reader_thread(Quiet, "life".to_string(), rx, Some(hook), None, begins, life, generations, 1);
         for seq in [u64::MAX, 0, 1] {
             tx.send(TermEvent::Data { seq, bytes: vec![b'x'] }).unwrap();
         }
@@ -1007,7 +1093,7 @@ mod tests {
             })
         };
         let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("replay-end".to_string(), 1)])));
-        start_reader_thread(Quiet, "replay-end".to_string(), rx, Some(hook), Begins::Reattach { marked: true }, test_life("replay-end"), generations, 1);
+        start_reader_thread(Quiet, "replay-end".to_string(), rx, Some(hook), None, Begins::Reattach { marked: true }, test_life("replay-end"), generations, 1);
         tx.send(TermEvent::Data { seq: u64::MAX - 1, bytes: b"old".to_vec() }).unwrap();
         tx.send(TermEvent::ReplayDone { next_seq: Some(7) }).unwrap();
         tx.send(TermEvent::Data { seq: 7, bytes: b"new".to_vec() }).unwrap();
@@ -1038,7 +1124,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel::<TermEvent>();
         let sink = DataPayloads::default();
         let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("tags".to_string(), 1)])));
-        start_reader_thread(sink.clone(), "tags".to_string(), rx, None, begins, test_life("tags"), generations, 1);
+        start_reader_thread(sink.clone(), "tags".to_string(), rx, None, None, begins, test_life("tags"), generations, 1);
         tx.send(TermEvent::Data { seq: 0, bytes: vec![b'a'] }).unwrap();
         tx.send(TermEvent::Data { seq: 1, bytes: vec![b'b'] }).unwrap();
         if marker {
@@ -1078,7 +1164,7 @@ mod tests {
             let (tx, rx) = std::sync::mpsc::channel::<TermEvent>();
             let sink = DataPayloads::default();
             let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("re".to_string(), 1)])));
-            start_reader_thread(sink.clone(), "re".to_string(), rx, None, begins, test_life("re"), generations, 1);
+            start_reader_thread(sink.clone(), "re".to_string(), rx, None, None, begins, test_life("re"), generations, 1);
             tx.send(TermEvent::Data { seq: 0, bytes: vec![b'a'] }).unwrap();
             tx.send(TermEvent::Reattaching { marked }).unwrap();
             tx.send(TermEvent::Data { seq: 1, bytes: vec![b'b'] }).unwrap();
@@ -1093,6 +1179,189 @@ mod tests {
         assert_eq!(tags(Begins::Fresh, false), [(false, false), (true, false), (false, false)]);
         // A reattached pane whose daemon may not mark its end learns it does.
         assert_eq!(tags(Begins::Reattach { marked: false }, true), [(true, false), (true, true), (false, true)]);
+    }
+
+    /// A sink that keeps the `pty://data` and `pty://barrier` events it is
+    /// sent, by name.
+    #[derive(Clone, Default)]
+    struct Events(Arc<parking_lot::Mutex<Vec<(String, serde_json::Value)>>>);
+
+    impl EventSink for Events {
+        fn send<P: Serialize + Clone>(&self, event: &str, payload: P) {
+            if event == "pty://data" || event == "pty://barrier" {
+                self.0.lock().push((event.to_string(), serde_json::to_value(payload).unwrap()));
+            }
+        }
+    }
+
+    /// #1787: a reader with a watch scans its terminal's output for the
+    /// shell's barrier report, split across chunks, and settles the proof
+    /// once: `pty://barrier` says so once, a report with the same nonce from
+    /// another process (a zsh started inside the shell) counts for nothing,
+    /// a later report (a program printing one) changes nothing, and the
+    /// pane still gets every byte.
+    #[test]
+    fn the_reader_settles_the_shells_proof_from_its_report() {
+        use crate::ship_barrier::{Ledger, Proof, BIN_ENV, NONCE_ENV};
+        let mut ledger = Ledger::default();
+        let env: HashMap<String, String> =
+            [(BIN_ENV.to_string(), "/data/ship-nothing/ws-1".to_string()), (NONCE_ENV.to_string(), "n1".to_string())].into();
+        ledger.spawned("proof", &env, 42, None);
+        let watch = Watch { nonce: "n1".to_string(), pid: 42, proofs: ledger.proofs() };
+        let (tx, rx) = std::sync::mpsc::channel::<TermEvent>();
+        let sink = Events::default();
+        let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("proof".to_string(), 1)])));
+        start_reader_thread(sink.clone(), "proof".to_string(), rx, None, Some(watch), Begins::Fresh, test_life("proof"), generations, 1);
+        let report = b"\x1b]6973;barrier=n1:42:1:0:1:1:1\x07";
+        let chunks: [&[u8]; 5] = [
+            b"$ ",
+            b"\x1b]6973;barrier=n1:43:0:3:0:0:0\x07",
+            &report[..9],
+            &report[9..],
+            b"\x1b]6973;barrier=n1:42:0:3:0:0:0\x07",
+        ];
+        for (seq, bytes) in chunks.iter().enumerate() {
+            tx.send(TermEvent::Data { seq: seq as u64, bytes: bytes.to_vec() }).unwrap();
+        }
+        let data = |sink: &Events| sink.0.lock().iter().filter(|(e, _)| e == "pty://data").count();
+        assert!(eventually(5, || data(&sink) == 5), "every chunk reaches the pane");
+        drop(tx);
+        let notes: Vec<serde_json::Value> = sink.0.lock().iter().filter(|(e, _)| e == "pty://barrier").map(|(_, v)| v.clone()).collect();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!((notes[0]["sessionId"].as_str(), notes[0]["state"].as_str(), notes[0]["late"].as_bool()), (Some("proof"), Some("proven"), Some(false)));
+        assert_eq!(ledger.proof("proof"), Some(Proof::Proven));
+    }
+
+    /// #1787: a reattached reader starts its shell's wait only when the
+    /// daemon's replay begins with the ring's chunk 0, the shell's first
+    /// output. A replay of the disk log, or of a ring that dropped its
+    /// first chunks (the report scrolled out of it), leaves the shell
+    /// `Waiting` with no verdict, so the pane is never told it is unproven
+    /// when its report merely can't be read again.
+    #[test]
+    fn a_reattached_reader_starts_the_wait_only_from_the_shells_first_output() {
+        use crate::ship_barrier::{Ledger, Proof, Seen, NONCE_ENV, PROOF_WAIT};
+        let seen = |_: u32| Seen { env: Some(vec![format!("{NONCE_ENV}=n1")]), runner: Some(false) };
+        let verdicts = |first: Vec<u64>| {
+            let ledger = Ledger::default();
+            assert_eq!(ledger.rewatch("proof", 1, Some(vec![format!("{NONCE_ENV}=n1")])), Some("n1".to_string()));
+            let watch = Watch { nonce: "n1".to_string(), pid: 1, proofs: ledger.proofs() };
+            let (tx, rx) = std::sync::mpsc::channel::<TermEvent>();
+            let sink = Events::default();
+            let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("proof".to_string(), 1)])));
+            start_reader_thread(sink.clone(), "proof".to_string(), rx, None, Some(watch), Begins::Reattach { marked: true }, test_life("proof"), generations, 1);
+            let sent = first.len();
+            for seq in first {
+                tx.send(TermEvent::Data { seq, bytes: b"no report here\r\n".to_vec() }).unwrap();
+            }
+            tx.send(TermEvent::ReplayDone { next_seq: None }).unwrap();
+            let data = |sink: &Events| sink.0.lock().iter().filter(|(e, _)| e == "pty://data").count();
+            assert!(eventually(5, || data(&sink) == sent), "every chunk reaches the pane");
+            drop(tx);
+            let at = std::time::Instant::now();
+            assert!(ledger.judge_proofs(at, |_| true, seen).is_empty());
+            let notes = ledger.judge_proofs(at + PROOF_WAIT, |_| true, seen);
+            (notes.iter().map(|n| n.state).collect::<Vec<_>>(), ledger.proof("proof"))
+        };
+        assert_eq!(verdicts(vec![0, 1, 2]), (vec!["unproven"], Some(Proof::Unproven)), "the whole ring: a missing report was never printed");
+        assert_eq!(verdicts(vec![u64::MAX - 2, u64::MAX - 1, 7]), (vec![], Some(Proof::Waiting)), "the disk log: no verdict");
+        assert_eq!(verdicts(vec![40, 41]), (vec![], Some(Proof::Waiting)), "a ring past its first chunks: no verdict");
+    }
+
+    /// #1787: every spawn behind a barrier carries a fresh nonce in its
+    /// shell's first environment, a restart's included, and is watched for
+    /// its report; after the app restarts, a reattach reads that nonce back
+    /// from the shell; a spawn outside a barrier carries none.
+    #[test]
+    #[serial_test::serial]
+    fn each_spawn_behind_a_barrier_gets_its_own_nonce() {
+        use crate::ship_barrier::{Proof, BIN_ENV, NONCE_ENV};
+        let d = crate::talk_procs::e2e::boot();
+        let client = DaemonClient::connect_to(d.sock.to_str().unwrap()).unwrap();
+        let mut pty = PtyManager::new(Arc::clone(&client));
+        let cwd = d.tmp.path().to_string_lossy().into_owned();
+        let env: HashMap<String, String> = [(BIN_ENV.to_string(), "/data/ship-nothing/ws-1".to_string())].into();
+        let running = |id: &str| client.list_terminals().unwrap().into_iter().find(|t| t.id == id && t.running).and_then(|t| t.pid);
+        let settle = |id: &str, pid: u32| assert!(eventually(20, || running(id) == Some(pid)), "{id} runs as {pid}");
+        // The OS can show a fresh process's environment empty for a moment.
+        let first_env = |pid: u32| -> Vec<String> {
+            let env = std::cell::RefCell::new(Vec::new());
+            eventually(20, || {
+                *env.borrow_mut() = crate::ship_barrier::seen(pid).env.unwrap_or_default();
+                !env.borrow().is_empty()
+            });
+            env.into_inner()
+        };
+        let key = format!("{NONCE_ENV}=");
+        let nonce_of = |pid: u32| first_env(pid).iter().find_map(|e| e.strip_prefix(key.as_str()).map(str::to_string));
+
+        let SpawnMode::Spawned { pid: a } = pty.spawn_or_attach(Quiet, opts("proof-a", &cwd, &env)).unwrap() else {
+            panic!("proof-a spawned fresh")
+        };
+        settle("proof-a", a);
+        let first = nonce_of(a).expect("a nonce in its first environment");
+        assert_eq!(pty.ledger.proof("proof-a"), Some(Proof::Waiting));
+        let Some(SpawnMode::Spawned { pid: b }) = pty.restart_judged(Quiet, opts("proof-a", &cwd, &env), Some(a)).unwrap() else {
+            panic!("proof-a restarted")
+        };
+        settle("proof-a", b);
+        let second = nonce_of(b).expect("a nonce after the restart");
+        assert_ne!(first, second, "a fresh nonce per spawn");
+        assert_eq!(pty.ledger.proof("proof-a"), Some(Proof::Waiting), "the last shell's proof forgotten");
+
+        // After the app restarts: a reattach reads the shell's own nonce.
+        let mut fresh = PtyManager::new(Arc::clone(&client));
+        assert_eq!(fresh.spawn_or_attach(Quiet, opts("proof-a", &cwd, &env)).unwrap(), SpawnMode::Reattached);
+        assert_eq!(fresh.ledger.proof("proof-a"), Some(Proof::Waiting));
+        assert_eq!(fresh.ledger.rewatch("proof-a", b, None), Some(second), "watched for the shell's own nonce");
+
+        pty.spawn(Quiet, opts("proof-c", &cwd, &HashMap::new())).unwrap();
+        let c = running("proof-c").expect("proof-c runs");
+        assert_eq!(nonce_of(c), None, "outside a barrier: no nonce");
+        assert_eq!(pty.ledger.proof("proof-c"), None);
+        for id in ["proof-a", "proof-c"] {
+            let _ = pty.remove(id);
+        }
+    }
+
+    /// #1787: a pane opened again in the same app run on a shell already
+    /// judged (`fell`, `unproven`) is sent the verdict once more by the
+    /// sweep's next pass, `fell` with what the shell lacks; the report the
+    /// new reader finds in the replay adds nothing.
+    #[test]
+    fn a_pane_reattached_in_the_same_run_hears_its_shells_verdict_again() {
+        use crate::ship_barrier::{reported, ReportScanner, Seen, BIN_ENV, NONCE_ENV, PROOF_WAIT};
+        let pid = 2_000_000_000;
+        let running: std::collections::HashSet<String> = ["fell".to_string(), "silent".to_string()].into();
+        let mut pty = PtyManager::new(DaemonClient::stub());
+        pty.seen = |_| Seen { env: Some(vec![format!("{NONCE_ENV}=n1")]), runner: Some(false) };
+        let env = |nonce: &str| -> HashMap<String, String> {
+            [(BIN_ENV.to_string(), "/data/ship-nothing/ws-1".to_string()), (NONCE_ENV.to_string(), nonce.to_string())].into()
+        };
+        pty.ledger.spawned("fell", &env("n1"), pid, None);
+        pty.ledger.spawned("silent", &env("n1"), pid, None);
+        let report = ReportScanner::new("n1", pid).feed(format!("\x1b]6973;barrier=n1:{pid}:0:0:1:1:1\x07").as_bytes()).expect("a report");
+        let fell = reported(&pty.ledger.proofs(), "fell", "n1", &report).expect("a note");
+        let sink = BarrierPayloads::default();
+        // The first sweep past the wait: `silent` reads unproven.
+        let late = std::time::Instant::now() + PROOF_WAIT;
+        let notes = pty.ledger.judge_proofs(late, |id| running.contains(id), pty.seen);
+        assert_eq!(notes.iter().map(|n| (n.id.as_str(), n.state)).collect::<Vec<_>>(), [("silent", "unproven")]);
+        pty.judge_proofs(sink.clone(), &running);
+        assert!(sink.0.lock().is_empty(), "nothing new to say");
+        // Both panes close and open again: a reattach to the same shells.
+        for id in ["fell", "silent"] {
+            assert!(pty.rewatch(id, &env("n1"), Some(pid)).is_some());
+        }
+        assert_eq!(reported(&pty.ledger.proofs(), "fell", "n1", &report), None, "the replayed report adds nothing");
+        pty.judge_proofs(sink.clone(), &running);
+        let mut told = sink.0.lock().clone();
+        told.sort_by_key(|v| v["sessionId"].as_str().unwrap_or_default().to_string());
+        assert_eq!(told, vec![serde_json::to_value(&fell).unwrap(), serde_json::json!({ "sessionId": "silent", "state": "unproven", "pushHeld": false, "late": false })]);
+        assert_eq!(told[0]["state"], "fell");
+        assert_eq!(told[0]["missing"].as_str(), fell.missing.as_deref());
+        pty.judge_proofs(sink.clone(), &running);
+        assert_eq!(sink.0.lock().len(), 2, "once per attachment");
     }
 
     /// A sink that keeps each `pty://barrier` payload as JSON.
@@ -1131,7 +1400,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel::<TermEvent>();
         let sink = DataPayloads::default();
         let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("log".to_string(), 1)])));
-        start_reader_thread(sink.clone(), "log".to_string(), rx, None, begins, test_life("log"), generations, 1);
+        start_reader_thread(sink.clone(), "log".to_string(), rx, None, None, begins, test_life("log"), generations, 1);
         for event in events {
             tx.send(event).unwrap();
         }

@@ -299,18 +299,22 @@ fn is_key_tail(line: &str) -> bool {
     !c.is_empty() && c.chars().all(is_base64)
 }
 
-/// Whether the header ending at byte `end` of `lines[i]` opens a key rather
-/// than naming one (code, prose): key material follows it on its line
-/// (`…-----\nMIIEv…` in JSON or YAML, or after a space), or on the first
-/// line below it that isn't blank or an armor header, within
-/// [`KEY_LOOKAHEAD`]. `lines` are read through [`header_view`], so a line
-/// break or a character escaped in a string counts as itself.
-fn opens_key(lines: &[&str], i: usize, end: usize) -> bool {
-    let rest = &lines[i][end..];
-    if secret_scan::PEM_INLINE_BODY.is_match(lines[i]) || is_key_line(rest) {
+/// Whether the header that is `own[..end]` opens a key rather than naming
+/// one (code, prose). `own` runs on from the header to the end of its line
+/// or to the next header there; `below` holds the lines after its line, and
+/// is empty when another header follows it on that line. Key material
+/// follows the header in `own` (`…-----\nMIIEv…` in JSON or YAML, or after
+/// a space), or on the first line of `below` that isn't blank or an armor
+/// header, within [`KEY_LOOKAHEAD`]. All of them are read through
+/// [`header_view`], so a line break or a character escaped in a string
+/// counts as itself. The `\n` rule ([`secret_scan::PEM_INLINE_BODY`]) still
+/// reads a `\n` that reader leaves as written once its passes run out (a
+/// JSON string URL-encoded three times, `%25255Cn`).
+fn opens_key(own: &str, end: usize, below: &[&str]) -> bool {
+    if secret_scan::PEM_INLINE_BODY.is_match(own) || is_key_line(&own[end..]) {
         return true;
     }
-    for line in lines.iter().skip(i + 1).take(KEY_LOOKAHEAD) {
+    for line in below.iter().take(KEY_LOOKAHEAD) {
         if is_key_line(line) {
             return true;
         }
@@ -322,23 +326,41 @@ fn opens_key(lines: &[&str], i: usize, end: usize) -> bool {
     false
 }
 
-/// Whether the first header on `line` opens a key ([`opens_key`]), `below`
-/// the lines after it: `Some(true)` when its END is on `line` too,
-/// `Some(false)` when it isn't. The line is read through
-/// [`secret_scan::unescaped`], so a key whose line breaks a string escaped
-/// (`\n`, `\\n`, `\r\n`, `\u000a`, `%0A`, `&#10;`) reads as lines, and its
-/// escaped `+`, `/` and `=` as base64.
+/// Whether a header on `line` opens a key ([`opens_key`]), `below` the lines
+/// after it: for the first one that does, `Some(true)` when its END is on
+/// `line` too, `Some(false)` when it isn't. Every header on the line is
+/// read, so one that only names a key (an example value before a real key,
+/// as `docker inspect` prints every variable on one line) doesn't hide the
+/// key after it. The line is read through [`secret_scan::unescaped`], so a
+/// key whose line breaks a string escaped (`\n`, `\\n`, `\r\n`, `\u000a`,
+/// `%0A`, `&#10;`) reads as lines, and its escaped `+`, `/` and `=` as
+/// base64. Each header reads its line only up to the next header there,
+/// and only the line's last header reads the lines below, so a line full
+/// of headers is still read in linear time.
 fn header_view(line: &str, below: &[&str]) -> Option<bool> {
     if !line.contains("BEGIN") {
         return None;
     }
     let view = secret_scan::unescaped(line);
-    let h = KEY_HEADER.find(&view)?;
-    let before = &view[..h.start()];
-    let k = before.matches('\n').count();
-    let line_start = before.rfind('\n').map_or(0, |p| p + 1);
+    let headers: Vec<regex::Match> = KEY_HEADER.find_iter(&view).collect();
+    if headers.is_empty() {
+        return None;
+    }
     let run: Vec<&str> = view.split('\n').chain(below.iter().take(KEY_LOOKAHEAD).copied()).collect();
-    opens_key(&run, k, h.end() - line_start).then(|| KEY_END.is_match(&view[h.end()..]))
+    // `k`: the line of `run` the header is on, counted on from the last
+    // header, so the line is walked once.
+    let (mut k, mut seen) = (0, 0);
+    for (n, h) in headers.iter().enumerate() {
+        k += view[seen..h.start()].bytes().filter(|b| *b == b'\n').count();
+        seen = h.start();
+        let next = headers.get(n + 1).map(|m| m.start()).filter(|&s| !view[h.end()..s].contains('\n'));
+        let own_end = next.unwrap_or_else(|| view[h.end()..].find('\n').map_or(view.len(), |p| h.end() + p));
+        let below_own: &[&str] = if next.is_some() { &[] } else { &run[k + 1..] };
+        if opens_key(&view[h.start()..own_end], h.len(), below_own) {
+            return Some(KEY_END.is_match(&view[h.end()..]));
+        }
+    }
+    None
 }
 
 /// A line holding a key's END, read through [`secret_scan::unescaped`].
@@ -1006,6 +1028,87 @@ mod tests {
             let text = format!("before\nkey={value}\nafter");
             assert_eq!(withhold_key_blocks(&text), text);
         }
+    }
+
+    #[test]
+    fn a_key_after_a_header_that_only_names_one_on_its_line_is_withheld() {
+        // `docker inspect -f '{{.Config.Env}}'` prints every variable on one
+        // line: an example key that opens nothing comes before a real one.
+        let key = fake_key("RSA", 25);
+        let example = [key[0].as_str(), "...", key[key.len() - 1].as_str()].join("\n");
+        let pem = key.join("\n");
+        let r = secret_scan::REDACTED;
+        for esc in ["\\n", "\\u000a"] {
+            let env = format!(
+                "[PATH=/usr/local/bin:/usr/bin EXAMPLE_KEY={} SSH_PRIVATE_KEY={} HOME=/root]",
+                example.replace('\n', esc),
+                pem.replace('\n', esc)
+            );
+            let cmd = "$ docker inspect -f '{{.Config.Env}}' web";
+            assert_eq!(scrubbed(&format!("{cmd}\n{env}\nexit 0"), &key), format!("{cmd}\n{r}\nexit 0"), "{esc}");
+            // The key cut before its END: withheld to the end of the text,
+            // though the example's END is on the line.
+            let cut = format!("EXAMPLE_KEY={} SSH_PRIVATE_KEY={}", example.replace('\n', esc), key[..12].join(esc));
+            assert_eq!(withhold_key_blocks(&format!("before\n{cut}\nmore output")), format!("before\n{r}"), "{esc}");
+        }
+        // Example keys alone, however many on the line, are left alone.
+        let examples = format!("A={} B={}", example.replace('\n', "\\n"), example.replace('\n', "\\n"));
+        assert_eq!(withhold_key_blocks(&examples), examples);
+    }
+
+    #[test]
+    fn a_key_whose_breaks_a_long_character_reference_or_php_writes_is_withheld() {
+        // A `+` and two `/`, one in each body line's first and last 40
+        // characters: `\/` breaks both runs.
+        let mut key = fake_key("RSA", 25);
+        let short = key.len() - 2;
+        for l in &mut key[1..short] {
+            l.replace_range(8..9, "+");
+            l.replace_range(20..21, "/");
+            l.replace_range(50..51, "/");
+        }
+        let pem = key.join("\n") + "\n";
+        let r = secret_scan::REDACTED;
+        let encodings = [
+            ("&#0010;", pem.replace('\n', "&#0010;")),
+            ("&#x00A;", pem.replace('\n', "&#x00A;")),
+            ("&#x0000000A;", pem.replace('\n', "&#x0000000A;")),
+            ("PHP \\/", json_string(&pem).replace('/', "\\/")),
+            ("PHP \\/ in JSON", json_string(&json_string(&pem).replace('/', "\\/"))),
+        ];
+        let cmd = "$ cat out/config.txt";
+        for (name, value) in &encodings {
+            let text = format!("{cmd}\nvalue={value}\nafter");
+            assert_eq!(scrubbed(&text, &key), format!("{cmd}\n{r}\nafter"), "{name}");
+        }
+        // Past the digits a code point takes, a reference is left as written.
+        assert_eq!(secret_scan::unescaped("&#00000065;&#x00041;&#12345678;&#x1234567;"), "AA&#12345678;&#x1234567;");
+    }
+
+    #[test]
+    fn a_key_cut_over_lines_ends_at_an_end_line_read_through_its_escapes() {
+        // URL-encoded over two lines: the END, `%20` for its spaces, is on
+        // the second, and what follows it stays.
+        let key = fake_key("RSA", 25);
+        let half = key.len() / 2;
+        let first = url_encoded(&(key[..half].join("\n") + "\n"), false);
+        let second = url_encoded(&key[half..].join("\n"), false);
+        assert!(!KEY_END.is_match(&second), "the END is spelled only by its escapes");
+        let r = secret_scan::REDACTED;
+        let cmd = "$ cat out/config.txt";
+        assert_eq!(scrubbed(&format!("{cmd}\nvalue={first}\n{second}\nafter"), &key), format!("{cmd}\n{r}\nafter"));
+    }
+
+    #[test]
+    fn a_backslash_n_the_reader_leaves_as_written_still_opens_a_key() {
+        // A JSON string URL-encoded three times: the reader's three passes
+        // leave its `\n` as written, and the `\n` rule reads it.
+        let key = fake_key("RSA", 25);
+        let deep = url_encoded(&url_encoded(&url_encoded(&json_string(&key.join("\n")), false), false), false);
+        assert!(secret_scan::unescaped(&deep).contains("-----\\n"), "{}", secret_scan::unescaped(&deep));
+        let r = secret_scan::REDACTED;
+        let cmd = "$ cat out/config.txt";
+        assert_eq!(scrubbed(&format!("{cmd}\nvalue={deep}\nafter"), &key), format!("{cmd}\n{r}\nafter"));
     }
 
     #[test]

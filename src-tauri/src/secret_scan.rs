@@ -521,11 +521,15 @@ pub(crate) static PEM_INLINE_BODY: LazyLock<Regex> = LazyLock::new(|| {
 /// header — on the next line.
 pub(crate) static PEM_BODY_LINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"^[\s"'+]*(?:Proc-Type:|[A-Za-z0-9+/=]{40,})"#).unwrap());
-/// One character written as an escape: `\u000a` and `\n` in a JSON string,
-/// at any depth (`\\u000a`, `\\n`), `%0A` in URL or form encoding, `&#10;`
-/// and `&#x0A;` in HTML. [`unescaped`] reads them.
+/// One character written as an escape: `\u000a`, `\n` and `\/` (PHP's
+/// `json_encode` writes `/` so) in a JSON string, at any depth (`\\u000a`,
+/// `\\n`), `%0A` in URL or form encoding, and a numeric character reference
+/// in HTML (`&#10;`, `&#x0A;`), with any number of leading zeros (`&#0010;`,
+/// `&#x0000000A;`) and up to the digits a Unicode code point takes.
+/// [`unescaped`] reads them.
 static CHAR_ESCAPE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\\+u([0-9a-fA-F]{4})|\\+([rn])|%([0-9A-Fa-f]{2})|&#(?:([0-9]{1,3})|[xX]([0-9a-fA-F]{1,2}));").unwrap()
+    Regex::new(r"\\+u([0-9a-fA-F]{4})|\\+([rn/])|%([0-9A-Fa-f]{2})|&#(?:0*([0-9]{1,7})|[xX]0*([0-9a-fA-F]{1,6}));")
+        .unwrap()
 });
 /// How many times [`unescaped`] reads a line: `%250A` is `%0A` encoded again.
 const UNESCAPE_PASSES: usize = 3;
@@ -549,7 +553,11 @@ pub(crate) fn unescaped(line: &str) -> Cow<'_, str> {
             let code = if let Some(m) = c.get(1).or_else(|| c.get(3)).or_else(|| c.get(5)) {
                 u32::from_str_radix(m.as_str(), 16).ok()
             } else if let Some(m) = c.get(2) {
-                Some(if m.as_str() == "n" { 0x0a } else { 0x0d })
+                Some(match m.as_str() {
+                    "n" => 0x0a,
+                    "r" => 0x0d,
+                    _ => 0x2f,
+                })
             } else {
                 c.get(4).and_then(|m| m.as_str().parse::<u32>().ok())
             };
@@ -572,7 +580,8 @@ pub(crate) fn unescaped(line: &str) -> Cow<'_, str> {
 
 /// Whether `line` holds a private key inline whose line breaks a format
 /// escaped other than as [`PEM_INLINE_BODY`] reads them: `\u000a`, `%0A`,
-/// `&#10;`, or `\n` with a `+` in the key material written `\u002B`.
+/// `&#10;`, or `\n` with a `+` in the key material written `\u002B` or a `/`
+/// written `\/`.
 pub(crate) fn escaped_inline_key(line: &str) -> bool {
     if !line.contains("BEGIN") {
         return false;
