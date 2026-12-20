@@ -913,7 +913,7 @@ mod tests {
     /// disk-log chunk, then two chunks of the session's own counter.
     /// `Began(n)` / `Joined(n)` stand for [`Output::Began`] /
     /// [`Output::Joined`] with life `n`.
-    #[derive(Debug, PartialEq)]
+    #[derive(Clone, Debug, PartialEq)]
     enum Handed {
         Began(u64),
         Joined(u64),
