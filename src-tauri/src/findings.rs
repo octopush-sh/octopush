@@ -250,6 +250,11 @@ static KEY_END: LazyLock<Regex> =
 static LINE_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"^(?:\s*\d+\t|[^:\n]*:\d+:|\d+[:-]|[^:\n]*?-\d+-|>+|[-+"']|\s+)"#).unwrap()
 });
+/// Key material right after a header in a string, its line break escaped
+/// once or more: `\n` in JSON, `\\n` in JSON inside a JSON string (an AWS
+/// `SecretString`, a container's env in `docker inspect`), `\r\n` too.
+static ESCAPED_INLINE_BODY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:\\+[rn])+(?:Proc-Type:|[A-Za-z0-9+/=]{40,})").unwrap());
 /// An armor header (`Version: GnuPG v2`, `Comment: …`).
 static ARMOR_HEADER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9-]*: ").unwrap());
 /// The most [`LINE_PREFIX`] layers read off one line (`a.diff:12:+> …`).
@@ -296,10 +301,14 @@ fn is_key_tail(line: &str) -> bool {
 
 /// Whether the header ending at byte `end` of `lines[i]` opens a key rather
 /// than naming one (code, prose): key material follows it on its line
-/// (`…-----\nMIIEv…` in JSON or YAML, or after a space), or on the first line
-/// below it that isn't blank or an armor header, within [`KEY_LOOKAHEAD`].
+/// (`…-----\nMIIEv…` in JSON or YAML, escaped twice or more as in
+/// [`ESCAPED_INLINE_BODY`], or after a space), or on the first line below it
+/// that isn't blank or an armor header, within [`KEY_LOOKAHEAD`]. A key that
+/// opens inline is withheld with its whole line, through an END on it or
+/// below it, or to the end of the text.
 fn opens_key(lines: &[&str], i: usize, end: usize) -> bool {
-    if secret_scan::PEM_INLINE_BODY.is_match(lines[i]) || is_key_line(&lines[i][end..]) {
+    let rest = &lines[i][end..];
+    if secret_scan::PEM_INLINE_BODY.is_match(lines[i]) || ESCAPED_INLINE_BODY.is_match(rest) || is_key_line(rest) {
         return true;
     }
     for line in lines.iter().skip(i + 1).take(KEY_LOOKAHEAD) {
@@ -896,6 +905,35 @@ mod tests {
         // From mid-key, its short last line included.
         let text = format!("{}\nweb-1  | ready", lines[8..].join("\n"));
         assert_eq!(scrubbed(&text, &key), format!("{r}\nweb-1  | ready"));
+    }
+
+    /// `s` as a JSON string, quotes included.
+    fn json_string(s: &str) -> String {
+        serde_json::to_string(s).unwrap()
+    }
+
+    #[test]
+    fn a_key_in_json_escaped_twice_or_more_on_one_line_is_withheld() {
+        let key = fake_key("", 25);
+        let r = secret_scan::REDACTED;
+        // A service-account JSON breaks its key's lines with `\n`; stored as a
+        // string in another JSON document (an AWS `SecretString`) they read
+        // `\\n`, and `\\\\n` one level further down.
+        let inner = format!("{{\"type\":\"service_account\",\"private_key\":{}}}", json_string(&(key.join("\n") + "\n")));
+        let twice = json_string(&inner);
+        let thrice = json_string(&twice);
+        assert!(twice.contains("-----\\\\n") && thrice.contains("-----\\\\\\\\n"), "{twice}");
+        for value in [&twice, &thrice] {
+            let text = format!("{{\n    \"Name\": \"deploy/sa\",\n    \"SecretString\": {value},\n    \"VersionId\": \"v1\"\n}}");
+            let want = format!("{{\n    \"Name\": \"deploy/sa\",\n{r}\n    \"VersionId\": \"v1\"\n}}");
+            assert_eq!(scrubbed(&text, &key), want);
+        }
+        // `\r\n` breaks, escaped twice.
+        let crlf = json_string(&json_string(&key.join("\r\n")));
+        assert_eq!(scrubbed(&format!("before\nSA_KEY={crlf}\nafter"), &key), format!("before\n{r}\nafter"));
+        // Cut before its END: withheld to the end of the text.
+        let cut = json_string(&json_string(&key[..12].join("\n")));
+        assert_eq!(scrubbed(&format!("before\n\"value\": {cut}\nmore output"), &key), format!("before\n{r}"));
     }
 
     #[test]
