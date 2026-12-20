@@ -28,6 +28,7 @@ pub mod epiku_handoffs;
 pub mod error;
 mod file_open;
 mod file_seen;
+pub mod findings;
 mod fleet_status;
 pub mod fs_safe;
 pub mod handoff;
@@ -292,6 +293,7 @@ pub fn run() {
             commands::update_mission,
             commands::archive_mission,
             commands::logbook_summary,
+            commands::get_mission_findings,
             commands::get_git_status,
             commands::list_branches,
             commands::workspaces_git_summary,
@@ -926,11 +928,10 @@ fn restore_active_sessions(app: tauri::AppHandle, state: &AppState) {
             }
         }
 
-        let db_for_hook = std::sync::Arc::clone(&state.db);
-        let scanner_hook: crate::pty_manager::OutputHook = Box::new(move |sid, seq, bytes| {
-            let engine =
-                crate::token_engine::TokenEngine::new(std::sync::Arc::clone(&db_for_hook));
-            engine.scan_and_record(sid, seq, bytes);
+        // One engine for the hook's life (#1799).
+        let engine = crate::token_engine::TokenEngine::new(std::sync::Arc::clone(&state.db));
+        let scanner_hook: crate::pty_manager::OutputHook = Box::new(move |sid, out| {
+            engine.scan_output(sid, out);
         });
 
         if let Err(e) = state.pty.lock().spawn(

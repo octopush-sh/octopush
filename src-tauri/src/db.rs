@@ -1595,6 +1595,43 @@ impl Db {
                  ON epiku_handoffs(base_url, epiku_project) WHERE ack = 'due';",
         )?;
         self.canonicalize_epiku_handoff_keys()?;
+        // The usage lines the PTY scanner has accounted for, per terminal or
+        // session (#1799): one row per distinct line, keyed by its parsed
+        // running total or a SHA-256 of its JSON block, never the text. A
+        // replay of the daemon's disk log carries no live seq, so this is how
+        // the scanner tells a line already in the ledger from one printed
+        // while the app was closed (`TokenEngine::scan_and_record`).
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS pty_scan_seen (
+                 source_id TEXT NOT NULL,
+                 usage_key TEXT NOT NULL,
+                 seen_at   TEXT NOT NULL,
+                 PRIMARY KEY (source_id, usage_key)
+             );",
+        )?;
+
+        // ── Ship-nothing findings (#1238, slice 3b): the reports Talk's
+        // director stores with `submit_findings` (`findings.rs`). Each call
+        // adds a row; the newest is the mission's report. No foreign keys:
+        // a report outlives its workspace, archived or deleted.
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS mission_findings (
+                 id                TEXT PRIMARY KEY,
+                 mission_id        TEXT NOT NULL,
+                 workspace_id      TEXT NOT NULL,
+                 thread_id         TEXT NOT NULL,
+                 verdict           TEXT NOT NULL,
+                 summary           TEXT NOT NULL,
+                 steps_json        TEXT NOT NULL,
+                 not_checked_json  TEXT NOT NULL,
+                 evidence_json     TEXT NOT NULL,
+                 cost_usd          REAL,
+                 unpriced_json     TEXT NOT NULL,
+                 created_at        TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_mission_findings_mission
+                 ON mission_findings(mission_id, created_at);",
+        )?;
 
         self.backfill_default_threads()?;
 
@@ -2285,7 +2322,8 @@ impl Db {
             // Usage page flags it and savings leave it out.
             cost_basis: cost_basis.to_string(),
             // No idempotency key: these are distinct billed calls (the PTY scanner
-            // already deduped via its seq high-water before we get here).
+            // dedupes before it gets here: its seq high-water mark and
+            // `pty_scan_seen`).
             idempotency_key: None,
             thread_id: thread_id.map(str::to_string),
             origin: origin.map(str::to_string),
@@ -4342,6 +4380,98 @@ impl Db {
             |r| Ok((r.get::<_, f64>(0)?, r.get::<_, i64>(1)?)),
         )?;
         Ok(row)
+    }
+
+    /// A mission's spend so far, for its findings report (#1238): the
+    /// Logbook's [`Self::mission_spend`] over all time, how many of its
+    /// ledger rows were priced, and the models it couldn't price (by name,
+    /// sorted), which the report names instead of counting them as $0.
+    pub fn mission_spend_so_far(&self, mission_id: &str) -> AppResult<(f64, i64, Vec<String>)> {
+        let (cost, _tokens) = self.mission_spend(mission_id, "", "9999-12-31T23:59:59Z")?;
+        let priced: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM spend_events WHERE mission_id = ?1 AND cost_basis <> 'unpriced'",
+            params![mission_id],
+            |r| r.get(0),
+        )?;
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT model FROM spend_events
+             WHERE mission_id = ?1 AND cost_basis = 'unpriced' ORDER BY model",
+        )?;
+        let unpriced = stmt
+            .query_map(params![mission_id], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((cost, priced, unpriced))
+    }
+
+    /// Store one findings report (`findings.rs`). Additive: earlier reports stay.
+    pub fn insert_mission_findings(&self, row: &MissionFindingsRow) -> AppResult<()> {
+        self.conn.execute(
+            "INSERT INTO mission_findings (id, mission_id, workspace_id, thread_id, verdict, summary, steps_json,
+                                           not_checked_json, evidence_json, cost_usd, unpriced_json, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![
+                row.id,
+                row.mission_id,
+                row.workspace_id,
+                row.thread_id,
+                row.verdict,
+                row.summary,
+                row.steps_json,
+                row.not_checked_json,
+                row.evidence_json,
+                row.cost_usd,
+                row.unpriced_json,
+                row.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// A mission's newest findings report and how many it had before it.
+    pub fn latest_mission_findings(&self, mission_id: &str) -> AppResult<Option<(MissionFindingsRow, i64)>> {
+        let latest = self
+            .conn
+            .query_row(
+                "SELECT id, mission_id, workspace_id, thread_id, verdict, summary, steps_json, not_checked_json,
+                        evidence_json, cost_usd, unpriced_json, created_at
+                 FROM mission_findings WHERE mission_id = ?1
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![mission_id],
+                |r| {
+                    Ok(MissionFindingsRow {
+                        id: r.get(0)?,
+                        mission_id: r.get(1)?,
+                        workspace_id: r.get(2)?,
+                        thread_id: r.get(3)?,
+                        verdict: r.get(4)?,
+                        summary: r.get(5)?,
+                        steps_json: r.get(6)?,
+                        not_checked_json: r.get(7)?,
+                        evidence_json: r.get(8)?,
+                        cost_usd: r.get(9)?,
+                        unpriced_json: r.get(10)?,
+                        created_at: r.get(11)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(latest) = latest else { return Ok(None) };
+        let total: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM mission_findings WHERE mission_id = ?1",
+            params![mission_id],
+            |r| r.get(0),
+        )?;
+        Ok(Some((latest, total - 1)))
+    }
+
+    /// Every `role="tool"` row of a thread, in order, as stored (JSON with
+    /// `callId`): what a findings report's evidence ids resolve against.
+    pub fn list_chat_tool_rows(&self, thread_id: &str) -> AppResult<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT content FROM chat_messages WHERE thread_id = ?1 AND role = 'tool' ORDER BY id")?;
+        let rows = stmt.query_map(params![thread_id], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     /// Record a coalesced activity beat for a workspace (Logbook hours). Extends
@@ -7672,6 +7802,50 @@ impl Db {
     /// one-shot migration (e.g. tests simulating an upgrade from an older DB).
     pub fn meta_delete(&self, key: &str) -> AppResult<()> {
         self.conn.execute("DELETE FROM app_meta WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
+    /// Whether the PTY scanner has accounted for usage line `key` of
+    /// `source` (#1799).
+    pub fn pty_scan_seen(&self, source: &str, key: &str) -> AppResult<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM pty_scan_seen WHERE source_id = ?1 AND usage_key = ?2",
+                params![source, key],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Whether the PTY scanner has kept any usage line of `source`.
+    pub fn pty_scan_has_lines(&self, source: &str) -> AppResult<bool> {
+        Ok(self
+            .conn
+            .query_row("SELECT 1 FROM pty_scan_seen WHERE source_id = ?1 LIMIT 1", params![source], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
+    /// Remember that the PTY scanner accounted for usage line `key` of
+    /// `source`: true when this call added it, false when it was already
+    /// there, so of two callers only one wins the line.
+    pub fn claim_pty_scan_line(&self, source: &str, key: &str) -> AppResult<bool> {
+        let added = self.conn.execute(
+            "INSERT OR IGNORE INTO pty_scan_seen (source_id, usage_key, seen_at) VALUES (?1, ?2, ?3)",
+            params![source, key, Utc::now().to_rfc3339()],
+        )?;
+        Ok(added == 1)
+    }
+
+    /// Give back a line [`claim_pty_scan_line`](Self::claim_pty_scan_line)
+    /// just took when recording it then failed, so a later replay records it.
+    pub fn release_pty_scan_line(&self, source: &str, key: &str) -> AppResult<()> {
+        self.conn.execute(
+            "DELETE FROM pty_scan_seen WHERE source_id = ?1 AND usage_key = ?2",
+            params![source, key],
+        )?;
         Ok(())
     }
 
@@ -11312,6 +11486,25 @@ fn row_to_routine(r: &rusqlite::Row) -> rusqlite::Result<RoutineRow> {
 pub struct LogbookSurfaceSecs {
     pub surface: String,
     pub secs: i64,
+}
+
+/// One stored findings report (`mission_findings`, #1238). The lists are
+/// JSON as stored; `findings::Report` is what the frontend reads.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MissionFindingsRow {
+    pub id: String,
+    pub mission_id: String,
+    pub workspace_id: String,
+    pub thread_id: String,
+    pub verdict: String,
+    pub summary: String,
+    pub steps_json: String,
+    pub not_checked_json: String,
+    pub evidence_json: String,
+    /// `None` when every ledger row of the mission was unpriced.
+    pub cost_usd: Option<f64>,
+    pub unpriced_json: String,
+    pub created_at: String,
 }
 
 /// One Logbook row: worked hours (span union) + cost + savings + counts for a

@@ -27837,6 +27837,54 @@ mod secret_guard_tests {
         assert_eq!(r.findings.iter().filter(|f| f.rule == "private-key").count(), 2, "{:?}", r.findings);
     }
 
+    /// `s` percent-encoded but for `A-Za-z0-9-_.~`, a space as `+` when `form`.
+    fn url_encoded(s: &str, form: bool) -> String {
+        s.bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+                b' ' if form => "+".to_string(),
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    }
+
+    /// A key on one line, its line breaks written as `\u000a`, `%0A` or
+    /// `&#10;`, or as `\n` with its `+` written `\u002B` (.NET's default JSON),
+    /// is flagged; the `\n` rule alone misses each. A header with no key
+    /// material after it, encoded alike, is not.
+    #[test]
+    fn a_pem_key_with_its_line_breaks_escaped_other_ways_is_flagged() {
+        let header = ["-----BEGIN ", "RSA PRIVATE", " KEY-----"].concat();
+        let footer = ["-----END ", "RSA PRIVATE", " KEY-----"].concat();
+        // A `+` and a `/` within each body line's first 40 characters.
+        let body: Vec<String> = (0..3).map(|i| format!("MI+E/{}", rnd(530 + i, 59, B64))).collect();
+        let pem = format!("{header}\n{}\n{footer}\n", body.join("\n"));
+        let named = format!("{header}\nsee docs/keys.md\n");
+        let encodings: [(&str, fn(&str) -> String); 6] = [
+            ("JSON \\u000a", |s| serde_json::to_string(s).unwrap().replace("\\n", "\\u000a")),
+            ("JSON in JSON \\\\u000a", |s| {
+                serde_json::to_string(&serde_json::to_string(s).unwrap().replace("\\n", "\\u000a")).unwrap()
+            }),
+            ("URL %0A", |s| url_encoded(s, false)),
+            ("form", |s| url_encoded(s, true)),
+            ("HTML &#10;", |s| s.replace('\n', "&#10;")),
+            (".NET \\u002B", |s| serde_json::to_string(s).unwrap().replace('+', "\\u002B")),
+        ];
+        for (name, encode) in encodings {
+            let line = format!("key={}", encode(&pem));
+            assert!(!PEM_INLINE_BODY.is_match(&line), "{name}: the \\n rule alone reads it");
+            let r = scan_report(&[file("config/creds.txt", &[&line])], &[], false);
+            assert_eq!(r.findings.iter().filter(|f| f.rule == "private-key").count(), 1, "{name}: {:?}", r.findings);
+            let line = format!("key={}", encode(&named));
+            let r = scan_report(&[file("config/creds.txt", &[&line])], &[], false);
+            assert!(r.findings.iter().all(|f| f.rule != "private-key"), "{name}: {:?}", r.findings);
+        }
+        // `%0A` encoded twice (`%250A`) reads as `%0A`.
+        assert!(escaped_inline_key(&url_encoded(&url_encoded(&pem, false), false)));
+        // An escape of a character past ASCII stays as written.
+        assert_eq!(unescaped("caf\\u00e9 &#x41;%41\\u0041"), "caf\\u00e9 AAA");
+    }
+
     /// A gap in the added lines' numbers is walked through the unchanged
     /// lines read from the file, up to the END line.
     #[test]
