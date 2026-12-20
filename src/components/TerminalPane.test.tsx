@@ -240,7 +240,13 @@ vi.mock("../lib/claudeWaiting", async (importOriginal) => ({
 
 // ─── Import component after mocks ─────────────────────────────────
 
+<<<<<<< HEAD
 const { TerminalPane, RESTARTED_NOTE, HEADER_GLIDE_MS, barrierLine } = await import("./TerminalPane");
+||||||| 98c459d1
+const { TerminalPane, RESTARTED_NOTE, HEADER_GLIDE_MS } = await import("./TerminalPane");
+=======
+const { TerminalPane, RESTARTED_NOTE, HEADER_GLIDE_MS, barrierNote } = await import("./TerminalPane");
+>>>>>>> origin/main
 const { useTerminalPrefs, TERMINAL_DEFAULTS } = await import("../stores/terminalPrefsStore");
 const { useTerminalsStore } = await import("../stores/terminalsStore");
 
@@ -1071,6 +1077,7 @@ describe("TerminalPane — restarted behind the barrier", () => {
   });
 });
 
+<<<<<<< HEAD
 describe("TerminalPane — the barrier's proof (#1787)", () => {
   const barrier = (id: string, state: string, extra: Record<string, unknown> = {}) =>
     act(() => emitEvent("pty://barrier", { id, state, pushHeld: true, late: false, ...extra }));
@@ -1124,6 +1131,49 @@ describe("TerminalPane — the barrier's proof (#1787)", () => {
     expect(barrierLine({ id: "t", state: "replaced", pushHeld: false, late: false })).toBe(
       "[process barrier not proven: this terminal's shell was replaced by another program.]",
     );
+||||||| 98c459d1
+=======
+describe("TerminalPane — what the barrier holds in its shell (#1786)", () => {
+  it("the line names the shell and says what still holds", () => {
+    expect(barrierNote("bash")).toBe(
+      "[process barrier: this terminal runs bash. git push is refused here. gh and the publish and deploy tools are checked only while the barrier's folder stays first on PATH, and bash's startup files can move it. A zsh terminal puts it back first after its startup files.]",
+    );
+    expect(barrierNote("fish")).toContain("this terminal runs fish.");
+    expect(barrierNote("fish")).toContain("and fish's startup files can move it.");
+  });
+
+  it("writes the line once per shell, for this session only", async () => {
+    render(<TerminalPane terminalId="t-bash" workspaceId="ws-test" workspacePath="/ws" label="Main" shown focused />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const term = xtermHoisted.last!;
+    const unwrapped = (sessionId: string, shell = "bash") => act(() => emitEvent("pty://barrier", { sessionId, state: "unwrapped", shell }));
+    unwrapped("another-terminal");
+    expect(term.writeln).not.toHaveBeenCalled();
+    act(() => emitEvent("pty://barrier", { sessionId: "t-bash", state: "proven", shell: "bash" }));
+    expect(term.writeln).not.toHaveBeenCalled();
+    for (let i = 0; i < 3; i++) unwrapped("t-bash");
+    expect(term.writeln).toHaveBeenCalledTimes(1);
+    expect(String(term.writeln.mock.calls[0][0])).toContain(barrierNote("bash"));
+    // A shell restarted behind the barrier is a new shell: told again, once.
+    act(() => emitEvent("pty://restarted", { sessionId: "t-bash", cwd: "/ws" }));
+    unwrapped("t-bash", "sh");
+    unwrapped("t-bash", "sh");
+    expect(term.writeln).toHaveBeenCalledTimes(3);
+    expect(String(term.writeln.mock.calls[2][0])).toContain(barrierNote("sh"));
+  });
+
+  it("never writes a shell name that isn't a plain word", async () => {
+    render(<TerminalPane terminalId="t-odd" workspaceId="ws-test" workspacePath="/ws" label="Main" shown focused />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    act(() => emitEvent("pty://barrier", { sessionId: "t-odd", state: "unwrapped", shell: "bash\x1b[2J" }));
+    expect(xtermHoisted.last!.writeln).not.toHaveBeenCalled();
+>>>>>>> origin/main
   });
 });
 

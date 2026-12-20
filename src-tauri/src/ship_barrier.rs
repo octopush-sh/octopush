@@ -474,7 +474,7 @@ pub enum ShellRead {
     /// set-uid `login` wrapper does) or shows an empty environment. On
     /// macOS that includes an environment holding only entries shaped like
     /// the kernel's apple strings ([`kernel_shaped`]: say, nothing but
-    /// lowercase keys), which can't be told from them (#1764). The trade-off:
+    /// lowercase snake_case keys), which can't be told from them (#1764). The trade-off:
     /// such a shell isn't read as started outside, so the app's own shell,
     /// trusted while it holds its terminal ([`Ledger`]), isn't restarted.
     Unknown,
@@ -500,9 +500,10 @@ fn read_with(pid: u32, bin: &str, env_of: &dyn Fn(u32) -> Option<Vec<String>>, r
     let path = format!("PATH={bin}");
     let shims_first = |e: &String| e.strip_prefix(&path).is_some_and(|rest| rest.is_empty() || rest.starts_with(':'));
     // A shell always starts with some environment: an empty one is the OS
-    // not showing it. On macOS that includes one of only lowercase keys,
-    // whose entries `procargs_env` drops as apple strings: it reads
-    // `Unknown`, not `Outside`, so the app's own shell isn't restarted.
+    // not showing it. On macOS that includes one of only lowercase
+    // snake_case keys, whose entries `procargs_env` drops as apple strings:
+    // it reads `Unknown`, not `Outside`, so the app's own shell isn't
+    // restarted.
     match env_of(pid).filter(|env| !env.is_empty()) {
         // Every PATH entry (#1756): `getenv` finds the first, but bash and
         // dash (and macOS `/bin/sh`, which is bash) search the last.
@@ -511,6 +512,75 @@ fn read_with(pid: u32, bin: &str, env_of: &dyn Fn(u32) -> Option<Vec<String>>, r
         Some(_) => ShellRead::Outside,
         None => ShellRead::Unknown,
     }
+}
+
+/// The shells [`shell_kind`] names, by the file name of the program a
+/// terminal's process runs. Anything else (`exec tmux`, `exec sleep`) is
+/// no shell, and gets no line.
+const SHELLS: &[&str] = &[
+    "sh", "bash", "dash", "ash", "zsh", "fish", "ksh", "ksh93", "mksh", "oksh", "pdksh", "yash", "posh", "csh", "tcsh",
+    "nu", "xonsh", "elvish", "pwsh", "osh", "ysh",
+];
+
+/// The one shell whose startup files the barrier wraps (`ZDOTDIR`,
+/// [`zsh_files`]): its last file puts the shims first again.
+pub const WRAPPED_SHELL: &str = "zsh";
+
+/// The file the login wrapper of a later slice will be (#1757, slice 3),
+/// in a folder of the barrier's root named [`LOGIN_FOLDER`] and a key.
+const LOGIN_WRAPPER: &str = "login";
+const LOGIN_FOLDER: &str = "shell-";
+
+/// Whether a process started with `args` runs the barrier's login wrapper
+/// under `root` (`<root>/shell-<key>/login -l`, as the daemon starts a
+/// shell, run by the kernel through its `#!` line or on its own): it hands
+/// over to the real shell, which is the one to name. Pure.
+fn runs_login_wrapper(args: &[String], root: &Path) -> bool {
+    let wrapper = |arg: &String| {
+        let path = Path::new(arg);
+        let folder = path.parent();
+        path.file_name().is_some_and(|n| n == LOGIN_WRAPPER)
+            && folder.and_then(Path::parent) == Some(root)
+            && folder.and_then(Path::file_name).and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(LOGIN_FOLDER))
+    };
+    args.iter().take(2).enumerate().any(|(i, arg)| wrapper(arg) && args.get(i + 1).is_some_and(|a| a == "-l"))
+}
+
+/// Which shell a terminal's process runs, from what the OS says it runs
+/// (`image`), never from what the app asked for: a setup terminal's spawn
+/// names the runner, and the PTY daemon resolves its own `$SHELL`. The name
+/// of its executable ([`SHELLS`]), with `argv[0]` telling `sh` from the
+/// bash or zsh that runs as it (macOS's `/bin/sh` re-execs bash, which then
+/// starts as `sh` does) and a zsh run as `ksh`; a shell that is a script
+/// (xonsh) shows its interpreter, then its path. `None` while it isn't a
+/// shell yet: the setup runner at `runner` ([`Image::is_runner`], with
+/// `runner_shells`), the login wrapper under `root` ([`runs_login_wrapper`]),
+/// an executable the OS doesn't show, or a program that is no shell. Pure.
+fn shell_kind(image: &Image, runner: &Path, runner_shells: &[PathBuf], root: &Path) -> Option<&'static str> {
+    if image.is_runner(runner, runner_shells) {
+        return None;
+    }
+    let args = image.args.as_deref().unwrap_or(&[]);
+    if runs_login_wrapper(args, root) {
+        return None;
+    }
+    let known = |p: &str| {
+        let name = Path::new(p).file_name()?.to_str()?;
+        let name = name.strip_prefix('-').unwrap_or(name);
+        SHELLS.iter().copied().find(|s| *s == name)
+    };
+    let argv0 = args.first().and_then(|a| known(a.as_str()));
+    match known(image.exe.as_ref()?.to_str()?) {
+        Some("bash" | "zsh") if argv0 == Some("sh") => Some("sh"),
+        Some("zsh") if argv0 == Some("ksh") => Some("ksh"),
+        Some(kind) => Some(kind),
+        None => args.get(1).and_then(|a| known(a.as_str())),
+    }
+}
+
+/// [`shell_kind`] of process `pid`, read from the OS ([`image_of`]).
+pub fn shell_of(pid: u32) -> Option<&'static str> {
+    shell_kind(&image_of(pid), &crate::workspace_setup::runner_path(), &runner_shells(), &root())
 }
 
 /// The session `pid` runs in, named by its leader's pid: a terminal's
@@ -561,11 +631,18 @@ pub struct Ledger {
     /// exec, so it is never spared as the runner again, even if a later exec
     /// runs the runner once more ([`Self::must_restart`]).
     handed_over: parking_lot::Mutex<HashMap<String, u32>>,
+<<<<<<< HEAD
     /// What each terminal's shell proved after its startup files (#1787),
     /// shared with the PTY readers that scan for its report. Beside the
     /// rest, never read by [`Self::must_restart`]: a proof never restarts
     /// a terminal.
     proofs: Proofs,
+||||||| 98c459d1
+=======
+    /// The shell process (its pid) of each terminal whose shell was named
+    /// already ([`Self::unwrapped`]), so its pane is told once per shell.
+    named: parking_lot::Mutex<HashMap<String, u32>>,
+>>>>>>> origin/main
 }
 
 impl Ledger {
@@ -579,12 +656,18 @@ impl Ledger {
                 self.spawned.insert(id.to_string(), (bin.to_string(), pid, spawns_runner(shell)));
                 self.spared.get_mut().remove(id);
                 self.handed_over.get_mut().remove(id);
+<<<<<<< HEAD
                 self.watch(id, env, pid, spawns_runner(shell));
+||||||| 98c459d1
+=======
+                self.named.get_mut().remove(id);
+>>>>>>> origin/main
             }
             None => self.forget(id),
         }
     }
 
+<<<<<<< HEAD
     /// Wait for the report of terminal `id`'s new shell `pid`, which `env`
     /// gives its nonce ([`NONCE_ENV`]), forgetting the last shell's proof.
     /// Its wait begins now, or, spawned as the setup runner, once the runner
@@ -667,6 +750,31 @@ impl Ledger {
             }
         }
         notes
+||||||| 98c459d1
+=======
+    /// The shell terminal `id` runs when the barrier has no wrapper for its
+    /// startup files (anything but [`WRAPPED_SHELL`]), once per shell
+    /// process: the leader of the session the process the daemon names
+    /// `pid` runs in, `kind` saying which shell it runs ([`shell_of`]). A
+    /// process that isn't a shell yet (the setup runner, the login wrapper,
+    /// one the OS doesn't show) is asked again on the next call; a zsh is
+    /// named too, so it isn't asked again. Called on the sweep's pass for a
+    /// terminal behind the barrier.
+    pub fn unwrapped(&self, id: &str, pid: Option<u32>, kind: impl Fn(u32) -> Option<&'static str>) -> Option<&'static str> {
+        let shell = pid.map(|p| session_of(p).unwrap_or(p))?;
+        if self.named.lock().get(id) == Some(&shell) {
+            return None;
+        }
+        let kind = kind(shell)?;
+        self.named.lock().insert(id.to_string(), shell);
+        (kind != WRAPPED_SHELL).then_some(kind)
+    }
+
+    /// Terminal `id` was attached again (a pane opened on a shell that ran
+    /// on): its shell is named once more, for the pane that is new.
+    pub fn reattached(&self, id: &str) {
+        self.named.lock().remove(id);
+>>>>>>> origin/main
     }
 
     /// Read the shell just noted for terminal `id` as `pid` once, right after
@@ -720,7 +828,12 @@ impl Ledger {
         self.warned.get_mut().remove(id);
         self.spared.get_mut().remove(id);
         self.handed_over.get_mut().remove(id);
+<<<<<<< HEAD
         self.proofs.lock().remove(id);
+||||||| 98c459d1
+=======
+        self.named.get_mut().remove(id);
+>>>>>>> origin/main
     }
 
     /// Whether terminal `id`, whose process the PTY daemon names `pid`, must
@@ -3078,6 +3191,85 @@ mod tests {
         assert!(runner_shells().contains(&std::fs::canonicalize(RUNNER_SHELL).unwrap()), "/bin/sh, links resolved");
     }
 
+    /// #1786: a terminal's shell is named from what the OS says its process
+    /// runs, never from what the app asked for: its executable, `argv[0]`
+    /// telling `sh` from the bash (macOS's `/bin/sh`) or zsh that runs as
+    /// it. The setup runner and the login wrapper aren't a shell yet, nor is
+    /// a program that is no shell, or one the OS doesn't show.
+    #[test]
+    fn a_terminals_shell_is_named_from_what_it_runs() {
+        let runner = Path::new("/data/octopush/setup-runner.sh");
+        let shells = vec![PathBuf::from("/bin/bash")];
+        let root = Path::new("/data/octopush/ship-nothing");
+        let image = |exe: Option<&str>, args: &[&str]| Image {
+            exe: exe.map(PathBuf::from),
+            args: Some(args.iter().map(|a| a.to_string()).collect()),
+            env: None,
+        };
+        let kind = |img: Image| shell_kind(&img, runner, &shells, root);
+        assert_eq!(kind(image(Some("/bin/zsh"), &["/bin/zsh", "-l"])), Some("zsh"));
+        assert_eq!(kind(image(Some("/bin/bash"), &["/bin/bash", "-l"])), Some("bash"));
+        assert_eq!(kind(image(Some("/opt/homebrew/bin/bash"), &["-bash"])), Some("bash"), "a login shell's `-` dropped");
+        assert_eq!(kind(image(Some("/opt/homebrew/bin/fish"), &["/opt/homebrew/bin/fish", "-l"])), Some("fish"));
+        assert_eq!(kind(image(Some("/bin/ksh"), &["/bin/ksh", "-l"])), Some("ksh"));
+        assert_eq!(kind(image(Some("/bin/tcsh"), &["/bin/tcsh", "-l"])), Some("tcsh"));
+        assert_eq!(kind(image(Some("/usr/bin/dash"), &["/bin/sh", "-l"])), Some("dash"), "Linux's /bin/sh");
+        // macOS's /bin/sh re-execs the shell it selects, argv kept.
+        assert_eq!(kind(image(Some("/bin/bash"), &["/bin/sh", "-l"])), Some("sh"), "bash as sh");
+        assert_eq!(kind(image(Some("/bin/zsh"), &["/bin/sh", "-l"])), Some("sh"), "zsh as sh reads no ZDOTDIR file");
+        assert_eq!(kind(image(Some("/bin/zsh"), &["ksh", "-l"])), Some("ksh"), "zsh as ksh");
+        assert_eq!(kind(image(Some("/usr/bin/python3"), &["/usr/bin/python3", "/usr/local/bin/xonsh", "-l"])), Some("xonsh"), "a shell that is a script");
+        // What the app asked for doesn't count: argv[0] alone names nothing.
+        assert_eq!(kind(image(Some("/usr/bin/tmux"), &["zsh", "-l"])), None, "no shell");
+        assert_eq!(kind(image(Some("/bin/sleep"), &["/bin/sleep", "100"])), None, "no shell");
+        assert_eq!(kind(image(None, &["/bin/zsh", "-l"])), None, "an executable the OS doesn't show");
+        assert_eq!(kind(Image { exe: Some(PathBuf::from("/bin/zsh")), args: None, env: None }), Some("zsh"), "arguments the OS doesn't show");
+        // The setup runner, still leading its terminal, isn't a shell yet.
+        assert_eq!(kind(image(Some("/bin/bash"), &["/bin/sh", "/data/octopush/setup-runner.sh", "-l"])), None, "the runner");
+        // Nor the login wrapper, which hands over to the real shell.
+        let wrapper = "/data/octopush/ship-nothing/shell-ab12/login";
+        assert_eq!(kind(image(Some("/bin/bash"), &["/bin/sh", wrapper, "-l"])), None, "the wrapper, through its #! line");
+        assert_eq!(kind(image(Some("/bin/bash"), &[wrapper, "-l"])), None, "the wrapper, on its own");
+        assert_eq!(kind(image(Some("/bin/bash"), &["/bin/sh", "/elsewhere/shell-ab12/login", "-l"])), Some("sh"), "another folder's login");
+        assert_eq!(kind(image(Some("/bin/bash"), &["/bin/sh", "/data/octopush/ship-nothing/ws-ab12/login", "-l"])), Some("sh"), "not a wrapper folder");
+    }
+
+    /// #1786: the sweep names a terminal's shell to its pane once per shell
+    /// process, and only one the barrier has no wrapper for: a zsh is named
+    /// (so not asked again) but not told. A process that isn't a shell yet
+    /// is asked again. A new shell, a reattach, or a terminal forgotten,
+    /// names it again.
+    #[test]
+    fn an_unwrapped_shell_is_named_once_per_shell() {
+        let bin = "/data/ship-nothing/ws-1";
+        let env: HashMap<String, String> = [(BIN_ENV.to_string(), bin.to_string())].into();
+        let asked = std::cell::Cell::new(0);
+        let bash = |_: u32| {
+            asked.set(asked.get() + 1);
+            Some("bash")
+        };
+        let mut ledger = Ledger::default();
+        ledger.spawned("term-1", &env, NO_PID, None);
+        assert_eq!(ledger.unwrapped("term-1", None, bash), None, "no process named");
+        assert_eq!(ledger.unwrapped("term-1", Some(NO_PID), |_| None), None, "not a shell yet");
+        assert_eq!(ledger.unwrapped("term-1", Some(NO_PID), bash), Some("bash"), "named once it is a shell");
+        for _ in 0..5 {
+            assert_eq!(ledger.unwrapped("term-1", Some(NO_PID), bash), None, "once per shell");
+        }
+        assert_eq!(asked.get(), 1, "a shell named isn't read again");
+        assert_eq!(ledger.unwrapped("term-1", Some(NO_PID - 1), bash), Some("bash"), "another shell process");
+        ledger.reattached("term-1");
+        assert_eq!(ledger.unwrapped("term-1", Some(NO_PID - 1), bash), Some("bash"), "a reattach names it again");
+        ledger.restarted("term-1", &env, NO_PID - 1, None);
+        assert_eq!(ledger.unwrapped("term-1", Some(NO_PID - 1), bash), Some("bash"), "a restart names it again");
+        ledger.forget("term-1");
+        assert_eq!(ledger.unwrapped("term-1", Some(NO_PID - 1), bash), Some("bash"), "a forgotten terminal is named again");
+
+        let zsh = |_: u32| Some(WRAPPED_SHELL);
+        assert_eq!(ledger.unwrapped("term-2", Some(NO_PID), zsh), None, "zsh's files put the shims back");
+        assert_eq!(ledger.unwrapped("term-2", Some(NO_PID), bash), None, "named already: not read again");
+    }
+
     /// What a process runs reads back from the OS while it runs it, and
     /// stops reading so once it execs another program: the setup runner
     /// handing over to the login shell, or an exec typed into it. Only the
@@ -3482,7 +3674,8 @@ mod tests {
         // The app's own path takes it from there.
         let commands = include_str!("commands.rs");
         assert!(commands.contains("state.pty.lock().restart_or_attach("));
-        assert!(commands.contains("state.pty.lock().must_restart(&t.id, t.pid, bin)"), "the sweep asks the same ledger");
+        assert!(commands.contains("let pty = state.pty.lock();\n    if !pty.must_restart(&t.id, t.pid, bin) {"), "the sweep asks the same ledger");
+        assert!(commands.contains("pty.tell_unwrapped(app.clone(), &t.id, t.pid);"), "and names a shell it leaves to its pane (#1786)");
         assert_eq!(commands.matches("state.pty.lock().restart_judged(").count(), 2, "and its verdict stands for both kinds of terminal");
         assert!(include_str!("lib.rs").contains("crate::commands::restart_unheld_terminals(&handle);"));
         let _ = client.remove("term-1");

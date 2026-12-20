@@ -332,6 +332,7 @@ export interface PtyReattachedEvent {
   sessionId: string;
 }
 
+<<<<<<< HEAD
 /** What a ship-nothing terminal's shell proved about the process barrier
  *  once its startup files ran (#1787, `ship_barrier::Proof`). */
 export type PtyBarrierState = "proven" | "fell" | "unproven" | "replaced";
@@ -346,6 +347,18 @@ export interface PtyBarrierEvent {
   missing?: string;
   pushHeld: boolean;
   late: boolean;
+||||||| 98c459d1
+=======
+/** `pty://barrier` (#1786): what the process barrier of a ship-nothing
+ *  terminal holds in its shell. `unwrapped`: `shell`, as the OS says the
+ *  terminal's shell process runs it, has startup files the barrier doesn't
+ *  wrap, so they can move its folder off the front of PATH. Sent once per
+ *  shell process and attachment; later slices add more states. */
+export interface PtyBarrierEvent {
+  sessionId: string;
+  state: "unwrapped";
+  shell: string;
+>>>>>>> origin/main
 }
 
 /** Why a terminal wants the user: `idle` from the daemon's heuristic, or from

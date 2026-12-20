@@ -5084,9 +5084,12 @@ pub(crate) fn restart_unheld_terminals(app: &AppHandle) {
 /// The barrier environment a live terminal of workspace `ws` must be
 /// restarted with, or `None` when it needn't be: the mission delivers, its
 /// shell started behind the barrier, or it was restarted behind it once
-/// already (`PtyManager::must_restart`, #1713). Stops the terminal and errs
-/// when the barrier can't be set up.
+/// already (`PtyManager::must_restart`, #1713). One left behind the barrier
+/// has its pane told when its shell has no wrapper of the barrier's
+/// (`PtyManager::tell_unwrapped`, #1786). Stops the terminal and errs when
+/// the barrier can't be set up.
 fn unheld_barrier(
+    app: &AppHandle,
     state: &AppState,
     t: &crate::pty_client::TerminalInfo,
     barrier: Result<std::collections::HashMap<String, String>, String>,
@@ -5099,7 +5102,9 @@ fn unheld_barrier(
         }
     };
     let Some(bin) = crate::ship_barrier::terminal_bin(&env) else { return Ok(None) };
-    if !state.pty.lock().must_restart(&t.id, t.pid, bin) {
+    let pty = state.pty.lock();
+    if !pty.must_restart(&t.id, t.pid, bin) {
+        pty.tell_unwrapped(app.clone(), &t.id, t.pid);
         return Ok(None);
     }
     Ok(Some(env))
@@ -5117,7 +5122,7 @@ fn restart_terminal_if_unheld(app: &AppHandle, state: &AppState, t: &crate::pty_
     if !crate::permissions::mission_ships_nothing(&state.db.lock().active_mission_for_workspace(ws)) {
         return Ok(());
     }
-    if unheld_barrier(state, t, crate::ship_barrier::terminal_env_for(&state.db, ws))?.is_none() {
+    if unheld_barrier(app, state, t, crate::ship_barrier::terminal_env_for(&state.db, ws))?.is_none() {
         return Ok(());
     }
     let (label, cwd) = {
@@ -5146,7 +5151,7 @@ fn restart_session_if_unheld(
     if !crate::permissions::mission_ships_nothing(&state.db.lock().active_mission_for_workspace(&ws)) {
         return Ok(());
     }
-    let Some(barrier) = unheld_barrier(state, t, crate::ship_barrier::terminal_env_for(&state.db, &ws))? else {
+    let Some(barrier) = unheld_barrier(app, state, t, crate::ship_barrier::terminal_env_for(&state.db, &ws))? else {
         return Ok(());
     };
     let mut guard = ContextGuard::auto_configure(&session.id, Path::new(&session.project_root));
