@@ -156,10 +156,22 @@ pub enum SpawnMode {
 // OutputHook type alias (preserved for scanner integration)
 // ---------------------------------------------------------------------------
 
-/// Optional callback invoked on each PTY read chunk (for token scanning).
-/// Args: `(session_id, seq, bytes)`. `seq` is the daemon's monotonic sequence
-/// number for the chunk — the scanner uses it to skip replayed scrollback.
-pub type OutputHook = Box<dyn Fn(&str, u64, &[u8]) + Send + 'static>;
+/// What a terminal's output hook is handed, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Output<'a> {
+    /// A fresh shell began under the terminal's id (a spawn, or a restart
+    /// behind the barrier): the daemon numbers its chunks from 0 again, so
+    /// a mark kept on the earlier life's seqs no longer holds (#1805). Sent
+    /// before the new life's first chunk.
+    Began,
+    /// A chunk and the daemon's sequence number for it, monotonic within
+    /// one life — the scanner uses it to skip replayed scrollback.
+    Data { seq: u64, bytes: &'a [u8] },
+}
+
+/// Optional callback invoked with each [`Output`] of a terminal (for token
+/// scanning). Args: `(session_id, output)`.
+pub type OutputHook = Box<dyn Fn(&str, Output<'_>) + Send + 'static>;
 
 // ---------------------------------------------------------------------------
 // SpawnOptions (public API unchanged)
@@ -472,6 +484,7 @@ fn start_reader_thread(
     generation: u64,
 ) {
     let is_reattach = matches!(begins, Begins::Reattach { .. });
+    let fresh = matches!(begins, Begins::Fresh);
     let mut replay_ends = matches!(begins, Begins::Reattach { marked: true });
     // A reader whose shell was replaced: its exit isn't the terminal's.
     let replaced = move |id: &str| generations.lock().get(id).copied() != Some(generation);
@@ -485,6 +498,11 @@ fn start_reader_thread(
             // wait there never holds back the pane's output (#1739). It ends
             // once this thread does and it has caught up.
             let hook = on_output.and_then(|hook| spawn_output_hook(&id, hook));
+            // A fresh shell's seqs start at 0 again: the hook hears so
+            // before its first chunk (#1805).
+            if let (true, Some(hook)) = (fresh, &hook) {
+                let _ = hook.send(Hooked::Began);
+            }
             // Signal the frontend that this is a reattach before the data
             // stream starts arriving.
             if is_reattach {
@@ -531,8 +549,12 @@ fn start_reader_thread(
                                 replay_ends: replay_ends || logged,
                             },
                         );
-                        if let Some(ref hook) = hook {
-                            let _ = hook.send((seq, bytes));
+                        // A fresh shell's disk-log chunks are an earlier
+                        // life's output, scanned in that life: its numbers say
+                        // nothing about this one's, so the hook never sees
+                        // them (#1805).
+                        if let (Some(hook), false) = (&hook, fresh && logged) {
+                            let _ = hook.send(Hooked::Data(seq, bytes));
                         }
                     }
                     Ok(TermEvent::Exit { .. }) if replaced(&id) => break,
@@ -614,17 +636,26 @@ fn start_reader_thread(
         .ok(); // spawn failure is logged implicitly; we don't propagate
 }
 
+/// An [`Output`] on its way to the hook's thread.
+enum Hooked {
+    Began,
+    Data(u64, Vec<u8>),
+}
+
 /// Run `hook` on its own thread for terminal `id`: it is called with each
-/// chunk sent to the returned channel, in order, until the channel's sender
+/// output sent to the returned channel, in order, until the channel's sender
 /// is dropped. `None` (logged) if the thread could not start.
-fn spawn_output_hook(id: &str, hook: OutputHook) -> Option<std::sync::mpsc::Sender<(u64, Vec<u8>)>> {
-    let (tx, rx) = std::sync::mpsc::channel::<(u64, Vec<u8>)>();
+fn spawn_output_hook(id: &str, hook: OutputHook) -> Option<std::sync::mpsc::Sender<Hooked>> {
+    let (tx, rx) = std::sync::mpsc::channel::<Hooked>();
     let owner = id.to_string();
     let spawned = std::thread::Builder::new()
         .name(format!("pty-scan-{id}"))
         .spawn(move || {
-            for (seq, bytes) in rx {
-                hook(&owner, seq, &bytes);
+            for out in rx {
+                match out {
+                    Hooked::Began => hook(&owner, Output::Began),
+                    Hooked::Data(seq, bytes) => hook(&owner, Output::Data { seq, bytes: &bytes }),
+                }
             }
         });
     match spawned {
@@ -690,7 +721,8 @@ mod tests {
         let scanned = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let hook: OutputHook = {
             let scanned = Arc::clone(&scanned);
-            Box::new(move |id, seq, bytes| {
+            Box::new(move |id, out| {
+                let Output::Data { seq, bytes } = out else { return };
                 let _ = held.recv_timeout(std::time::Duration::from_secs(20));
                 assert_eq!((id, bytes), ("slow-scan", &[b'a' + (seq % 26) as u8][..]));
                 scanned.lock().push(seq);
@@ -741,9 +773,11 @@ mod tests {
         let hook: OutputHook = {
             let scanned = Arc::clone(&scanned);
             let signal = DropSignal(ended_tx);
-            Box::new(move |_id, seq, _bytes| {
+            Box::new(move |_id, out| {
                 let _keep = &signal;
-                scanned.lock().push(seq);
+                if let Output::Data { seq, .. } = out {
+                    scanned.lock().push(seq);
+                }
             })
         };
         let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("ends".to_string(), 1)])));
@@ -761,6 +795,45 @@ mod tests {
             "the hook thread outlived its closed feed"
         );
         assert_eq!(*scanned.lock(), (0..50).collect::<Vec<_>>(), "it saw every chunk before ending");
+    }
+
+    /// What the output hook of a reader with `begins` is handed for: a
+    /// disk-log chunk, then two chunks of the session's own counter.
+    /// `None` stands for [`Output::Began`].
+    fn hooked(begins: Begins) -> Vec<Option<u64>> {
+        let (tx, rx) = std::sync::mpsc::channel::<TermEvent>();
+        let (ended_tx, ended) = std::sync::mpsc::channel::<()>();
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let hook: OutputHook = {
+            let seen = Arc::clone(&seen);
+            let signal = DropSignal(ended_tx);
+            Box::new(move |_id, out| {
+                let _keep = &signal;
+                seen.lock().push(match out {
+                    Output::Began => None,
+                    Output::Data { seq, .. } => Some(seq),
+                });
+            })
+        };
+        let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("life".to_string(), 1)])));
+        start_reader_thread(Quiet, "life".to_string(), rx, Some(hook), begins, generations, 1);
+        for seq in [u64::MAX, 0, 1] {
+            tx.send(TermEvent::Data { seq, bytes: vec![b'x'] }).unwrap();
+        }
+        drop(tx);
+        assert!(ended.recv_timeout(std::time::Duration::from_secs(5)).is_ok());
+        let seen = seen.lock().clone();
+        seen
+    }
+
+    /// #1805: a fresh shell under a terminal's id numbers its chunks from 0
+    /// again. Its hook hears that a new life began before any chunk, and
+    /// never sees the earlier life's disk log; a reattach is the same life,
+    /// so its hook hears no such thing.
+    #[test]
+    fn a_fresh_shell_tells_its_output_hook_a_new_life_began() {
+        assert_eq!(hooked(Begins::Fresh), vec![None, Some(0), Some(1)]);
+        assert_eq!(hooked(Begins::Reattach { marked: true }), vec![Some(u64::MAX), Some(0), Some(1)]);
     }
 
     /// A sink that keeps each `pty://data` payload as JSON.

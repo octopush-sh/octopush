@@ -1071,6 +1071,25 @@ impl TokenEngine {
         Ok(())
     }
 
+    /// Feed one output of a terminal's PTY to the scanner: a new shell's
+    /// life ([`Self::new_life`]) or a chunk ([`Self::scan_and_record`]).
+    pub fn scan_output(&self, session_id: &str, out: crate::pty_manager::Output<'_>) {
+        match out {
+            crate::pty_manager::Output::Began => self.new_life(session_id),
+            crate::pty_manager::Output::Data { seq, bytes } => self.scan_and_record(session_id, seq, bytes),
+        }
+    }
+
+    /// A fresh shell began under terminal `session_id` (#1805). The daemon
+    /// numbers its chunks from 0 again, so the earlier life's high-water mark
+    /// would skip the new shell's first output: it goes, with the running
+    /// total, which belonged to a `claude` that ran in the earlier shell.
+    pub fn new_life(&self, session_id: &str) {
+        let db = self.db.lock();
+        let _ = db.meta_delete(&pty_seq_key(session_id));
+        let _ = db.meta_delete(&pty_total_key(session_id));
+    }
+
     /// Scan a PTY output chunk for a token-usage pattern and record it, gated by
     /// a persisted per-session high-water sequence number so replayed scrollback
     /// is never double-counted.
@@ -1078,23 +1097,23 @@ impl TokenEngine {
     /// A daemon reattach (pane reopen or app restart) replays the whole
     /// scrollback from seq 0, feeding every historical chunk back through this
     /// hook. The `octopush-pty-server` daemon outlives the app and its `seq` is
-    /// monotonic across restarts, so a chunk whose `seq` is at or below the last
+    /// monotonic across restarts within one shell's life (a new shell under the
+    /// same id starts again at 0: [`Self::new_life`]), so a chunk whose `seq` is at or below the last
     /// seq we recorded a usage event for is guaranteed to be already-counted
     /// history — skip it. We advance the high-water mark only when a chunk
     /// actually yields an event, which both prevents duplicate recording and
     /// keeps DB writes rare (a match is uncommon; a plain re-scan of an
     /// unmatched replayed chunk is a cheap string search with no side effect).
     pub fn scan_and_record(&self, session_id: &str, seq: u64, buf: &[u8]) {
-        let key = format!("pty_scan_seq:{session_id}");
+        let key = pty_seq_key(session_id);
         let last = self
             .db
             .lock()
             .meta_get(&key)
             .ok()
             .flatten()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0);
-        if seq <= last {
+            .and_then(|v| v.parse::<u64>().ok());
+        if last.is_some_and(|last| seq <= last) {
             return;
         }
         if let Some((ev, cumulative)) = scan_pty_output_kind(session_id, buf) {
@@ -1233,6 +1252,12 @@ fn scan_pty_output_kind(session_id: &str, buf: &[u8]) -> Option<(TokenEvent, boo
 /// Meta key holding the last cumulative `Total cost:` recorded for a source
 /// (`cost,input,output`), so a repeated summary records nothing and a grown
 /// one records only the growth.
+/// Where a terminal's scanner keeps the seq of the last chunk it booked:
+/// within one shell's life ([`TokenEngine::new_life`]).
+fn pty_seq_key(session_id: &str) -> String {
+    format!("pty_scan_seq:{session_id}")
+}
+
 fn pty_total_key(session_id: &str) -> String {
     format!("pty_scan_total:{session_id}")
 }
@@ -1517,6 +1542,28 @@ mod pty_scan_tests {
         let (calls, cost) = totals(&db);
         assert_eq!(calls, 3);
         assert!((cost - 1.70).abs() < 1e-9, "{cost}");
+    }
+
+    /// #1805: a shell re-spawned under a terminal's id numbers its chunks
+    /// from 0 again; the earlier life's mark (500) must not swallow the new
+    /// one's first output, and its `claude` starts a running total of its own.
+    #[test]
+    fn a_respawned_terminal_records_its_new_lifes_first_output() {
+        use crate::pty_manager::Output;
+        let (engine, db, _tmp) = engine_with_terminal();
+        let summary = b"Total cost: $1.00 | Input: 10K | Output: 1K";
+        engine.scan_output("term-1", Output::Data { seq: 500, bytes: summary });
+        assert_eq!(totals(&db).0, 1);
+        assert_eq!(db.lock().meta_get("pty_scan_seq:term-1").unwrap().as_deref(), Some("500"));
+
+        engine.scan_output("term-1", Output::Began);
+        engine.scan_output("term-1", Output::Data { seq: 3, bytes: summary });
+        let (calls, cost) = totals(&db);
+        assert_eq!(calls, 2, "the new life's usage at seq 3 is recorded");
+        assert!((cost - 2.00).abs() < 1e-9, "{cost}");
+        // Within the new life the mark holds again: its replay is not re-counted.
+        engine.scan_output("term-1", Output::Data { seq: 3, bytes: b"Total cost: $2.00" });
+        assert_eq!(totals(&db).0, 2);
     }
 
     #[test]
