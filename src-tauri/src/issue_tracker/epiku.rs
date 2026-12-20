@@ -251,7 +251,8 @@ pub enum Received {
     /// 2xx with Epiku's answer: marked received (the first time, or again:
     /// Epiku answers every retry the same).
     Marked,
-    /// 403: the token can read the project but not write to it.
+    /// 403 with Epiku's `sin_permiso_escritura`: the token can read the
+    /// project but not write to it. Any other 403 is `Final(403)`.
     ReadOnly,
     /// A final answer, never sent again: 401 (the token was rejected), 404
     /// (no such hand-off or project for this token), 409 (withdrawn or
@@ -269,10 +270,19 @@ fn received_answer(status: u16, body: &str) -> Received {
             Ok(v) if v["handoff"].is_object() => Received::Marked,
             _ => Received::Retry(NOT_EPIKU.into()),
         },
-        403 => Received::ReadOnly,
+        // Only Epiku's own refusal says the token can only read: a 403 from a
+        // proxy or firewall says nothing about the token.
+        403 if error_code(body).as_deref() == Some("sin_permiso_escritura") => Received::ReadOnly,
         429 | 500..=599 => Received::Retry(describe_failure(status, body)),
         s => Received::Final(s),
     }
+}
+
+/// The `error` field of an Epiku error body, if it has one.
+fn error_code(body: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v["error"].as_str().map(str::to_string))
 }
 
 /// What a failed read means, in words the user can act on. Epiku checks a
@@ -280,10 +290,7 @@ fn received_answer(status: u16, body: &str) -> Received {
 /// JSON `error` field is a URL that isn't Epiku, or an Epiku without the
 /// route.
 pub fn describe_failure(status: u16, body: &str) -> String {
-    let code = serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| v["error"].as_str().map(str::to_string));
-    match (status, code.as_deref()) {
+    match (status, error_code(body).as_deref()) {
         (401, _) => "Epiku rejected the token.".into(),
         (400, Some("proyecto_invalido")) => "Epiku says the project id is invalid.".into(),
         (404, Some("proyecto_no_encontrado")) => {
@@ -533,7 +540,10 @@ impl EpikuClient {
                 Ok(None) => break,
                 // A success must be read whole to count; a failure's status says enough.
                 Err(e) if (200..300).contains(&status) => {
-                    return Received::Retry(format!("Couldn't read Epiku's answer: {e}"))
+                    return Received::Retry(format!(
+                        "Couldn't read Epiku's answer: {}",
+                        crate::tls::describe_request_error(&e)
+                    ))
                 }
                 Err(_) => return received_answer(status, ""),
             }
@@ -1030,9 +1040,13 @@ pub(crate) mod tests {
     async fn each_pick_up_answer_means_what_epikus_contract_says() {
         let id = "ho-0123456789abcdef0123456789abcdef";
         let target = "/api/handoffs/ho-0123456789abcdef0123456789abcdef/received?proyecto=sample-project";
-        let cases: [(u16, &'static str, Received); 9] = [
+        let cases: [(u16, &'static str, Received); 12] = [
             (200, RECEIVED, Received::Marked),
             (403, SIN_PERMISO_ESCRITURA, Received::ReadOnly),
+            // A proxy's or firewall's 403 isn't Epiku saying the token can only read.
+            (403, "<html>Forbidden</html>", Received::Final(403)),
+            (403, "", Received::Final(403)),
+            (403, r#"{"error":"forbidden"}"#, Received::Final(403)),
             (401, NO_AUTORIZADO, Received::Final(401)),
             (404, HANDOFF_NOT_FOUND, Received::Final(404)),
             (404, PROYECTO_NO_ENCONTRADO, Received::Final(404)),
