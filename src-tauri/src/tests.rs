@@ -27860,7 +27860,7 @@ mod secret_guard_tests {
         let body: Vec<String> = (0..3).map(|i| format!("MI+E/{}", rnd(530 + i, 59, B64))).collect();
         let pem = format!("{header}\n{}\n{footer}\n", body.join("\n"));
         let named = format!("{header}\nsee docs/keys.md\n");
-        let encodings: [(&str, fn(&str) -> String); 6] = [
+        let encodings: [(&str, fn(&str) -> String); 7] = [
             ("JSON \\u000a", |s| serde_json::to_string(s).unwrap().replace("\\n", "\\u000a")),
             ("JSON in JSON \\\\u000a", |s| {
                 serde_json::to_string(&serde_json::to_string(s).unwrap().replace("\\n", "\\u000a")).unwrap()
@@ -27869,6 +27869,7 @@ mod secret_guard_tests {
             ("form", |s| url_encoded(s, true)),
             ("HTML &#10;", |s| s.replace('\n', "&#10;")),
             (".NET \\u002B", |s| serde_json::to_string(s).unwrap().replace('+', "\\u002B")),
+            ("PHP \\/", |s| serde_json::to_string(s).unwrap().replace('/', "\\/")),
         ];
         for (name, encode) in encodings {
             let line = format!("key={}", encode(&pem));
@@ -27881,6 +27882,8 @@ mod secret_guard_tests {
         }
         // `%0A` encoded twice (`%250A`) reads as `%0A`.
         assert!(escaped_inline_key(&url_encoded(&url_encoded(&pem, false), false)));
+        // A character reference with leading zeros reads too.
+        assert!(escaped_inline_key(&pem.replace('\n', "&#0010;")));
         // An escape of a character past ASCII stays as written.
         assert_eq!(unescaped("caf\\u00e9 &#x41;%41\\u0041"), "caf\\u00e9 AAA");
     }
