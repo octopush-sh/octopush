@@ -964,6 +964,9 @@ pub struct TokenEngine {
     /// ([`scan_and_record`](Self::scan_and_record)). A scanner hook keeps one
     /// engine for its attach, so a replay's chunks and its end meet here.
     replays: Mutex<std::collections::HashMap<String, Replay>>,
+    /// Per source, the shell life this engine scans, as its hook heard it
+    /// from the PTY manager ([`enter_life`](Self::enter_life)).
+    lives: Mutex<std::collections::HashMap<String, crate::pty_manager::Life>>,
 }
 
 /// A disk-log replay one engine is reading, for one source.
@@ -992,7 +995,11 @@ fn scan_lock(source: &str) -> &'static Mutex<()> {
 
 impl TokenEngine {
     pub fn new(db: Arc<Mutex<Db>>) -> Self {
-        Self { db, replays: Mutex::new(std::collections::HashMap::new()) }
+        Self {
+            db,
+            replays: Mutex::new(std::collections::HashMap::new()),
+            lives: Mutex::new(std::collections::HashMap::new()),
+        }
     }
 
     /// Record a token usage event into the canonical `spend_events` ledger, and
@@ -1107,14 +1114,46 @@ impl TokenEngine {
         }
     }
 
-    /// Feed one output of a terminal's PTY to the scanner: a new shell's
-    /// life ([`Self::new_life`]), a chunk ([`Self::scan_and_record`]) or the
-    /// end of an attach's replay ([`Self::replay_done`]).
+    /// Feed one output of a terminal's PTY to the scanner: the shell life
+    /// its attach is in ([`Self::enter_life`]), a chunk
+    /// ([`Self::scan_and_record`]) or the end of an attach's replay
+    /// ([`Self::replay_done`]).
     pub fn scan_output(&self, session_id: &str, out: crate::pty_manager::Output<'_>) {
         match out {
-            crate::pty_manager::Output::Began => self.new_life(session_id),
+            crate::pty_manager::Output::Began { life } | crate::pty_manager::Output::Joined { life } => {
+                self.enter_life(session_id, life)
+            }
             crate::pty_manager::Output::Data { seq, bytes } => self.scan_and_record(session_id, seq, bytes),
             crate::pty_manager::Output::ReplayDone { next_seq } => self.replay_done(session_id, next_seq),
+        }
+    }
+
+    /// This engine's attach to terminal `session_id` is in `life`, which
+    /// the PTY manager numbered when it spawned the shell or attached
+    /// (#1808): from here on, once a later life begins, what this engine is
+    /// handed is ignored ([`life_is_over`](Self::life_is_over)). A life
+    /// already over when its hook gets here is kept all the same, so this
+    /// engine ignores everything: its attach's replay is of a shell replaced
+    /// since, and scanned against the new life's cleared mark and total it
+    /// would book that shell's usage twice.
+    ///
+    /// The first engine to enter a fresh life starts it
+    /// ([`new_life`](Self::new_life)): usually the fresh shell's own hook,
+    /// but an attach made for the same pane while that spawn was in flight
+    /// can get there first, and its scans must follow the reset, not
+    /// precede it. A life over starts nothing
+    /// ([`Life::take_start`](crate::pty_manager::Life::take_start)).
+    pub fn enter_life(&self, session_id: &str, life: &crate::pty_manager::Life) {
+        let _scanning = scan_lock(session_id).lock();
+        self.enter_life_locked(session_id, life);
+    }
+
+    /// [`enter_life`](Self::enter_life), its caller holding the source's
+    /// `scan_lock`.
+    fn enter_life_locked(&self, session_id: &str, life: &crate::pty_manager::Life) {
+        self.lives.lock().insert(session_id.to_string(), life.clone());
+        if life.take_start() {
+            self.new_life(session_id);
         }
     }
 
@@ -1122,6 +1161,8 @@ impl TokenEngine {
     /// numbers its chunks from 0 again, so the earlier life's high-water mark
     /// would skip the new shell's first output: it goes, with the running
     /// total, which belonged to a `claude` that ran in the earlier shell.
+    /// Called under the source's `scan_lock`, once per life
+    /// ([`enter_life`](Self::enter_life)).
     ///
     /// The daemon appends the new life's output to the earlier life's log,
     /// so the new life's first disk-log replay reads the earlier life's
@@ -1131,8 +1172,11 @@ impl TokenEngine {
     /// the earlier life scanned anything, that first whole replay only learns
     /// its lines (`pty_scan_learn:<id>`, [`learning`](Self::learning)): it
     /// can miss usage, never count it twice.
-    pub fn new_life(&self, session_id: &str) {
-        let _scanning = scan_lock(session_id).lock();
+    ///
+    /// The earlier life's hook may still be draining its output on its own
+    /// thread: whatever it hands its engine after the new shell's spawn is
+    /// ignored ([`life_is_over`](Self::life_is_over), #1808).
+    fn new_life(&self, session_id: &str) {
         self.replays.lock().remove(session_id);
         let db = self.db.lock();
         let set = |key: String| db.meta_get(&key).ok().flatten().is_some();
@@ -1145,6 +1189,20 @@ impl TokenEngine {
         }
         let _ = db.meta_delete(&pty_seq_key(session_id));
         let _ = db.meta_delete(&pty_total_key(session_id));
+    }
+
+    /// A later life of `source`'s shell began after the one this engine
+    /// scans: what its hook still hands over is the replaced shell's output,
+    /// whose seqs and running totals mean nothing to the new life's mark and
+    /// total (#1808). Asked under the source's `scan_lock`, so a scan is
+    /// wholly before a new life's reset or ignored: the manager begins a
+    /// life before the new shell's hook can enter it.
+    ///
+    /// The life is the one the manager attached this engine's hook to, so
+    /// when the engine was made doesn't matter. An engine that was never
+    /// told one (no PTY behind it) scans as before.
+    fn life_is_over(&self, source: &str) -> bool {
+        self.lives.lock().get(source).is_some_and(crate::pty_manager::Life::is_over)
     }
 
     /// Scan a PTY output chunk for a token-usage pattern and record it.
@@ -1178,9 +1236,13 @@ impl TokenEngine {
     ///
     /// One source is scanned by one engine at a time (`scan_lock`): a pane
     /// reopened while its earlier attach's scanner still drains a backlog
-    /// runs two scanners on one terminal.
+    /// runs two scanners on one terminal. A chunk of a shell replaced since
+    /// ([`life_is_over`](Self::life_is_over)) is ignored.
     pub fn scan_and_record(&self, session_id: &str, seq: u64, buf: &[u8]) {
         let _scanning = scan_lock(session_id).lock();
+        if self.life_is_over(session_id) {
+            return;
+        }
         if crate::pty_client::from_disk_log(seq) {
             self.scan_disk_log(session_id, seq, buf);
             return;
@@ -1255,6 +1317,10 @@ impl TokenEngine {
     pub fn replay_done(&self, session_id: &str, next_seq: Option<u64>) {
         let _scanning = scan_lock(session_id).lock();
         let Some(replay) = self.replays.lock().remove(session_id) else { return };
+        // A replay of a shell replaced since books nothing (#1808).
+        if self.life_is_over(session_id) {
+            return;
+        }
         // A replay that never reached its last chunk might have shown its
         // held lines were already counted: the next replay decides.
         if !replay.whole {
@@ -1836,14 +1902,14 @@ mod pty_scan_tests {
     /// one's first output, and its `claude` starts a running total of its own.
     #[test]
     fn a_respawned_terminal_records_its_new_lifes_first_output() {
-        use crate::pty_manager::Output;
+        use crate::pty_manager::{Lives, Output};
         let (engine, db, _tmp) = engine_with_terminal();
         let summary = b"Total cost: $1.00 | Input: 10K | Output: 1K";
         engine.scan_output("term-1", Output::Data { seq: 500, bytes: summary });
         assert_eq!(totals(&db).0, 1);
         assert_eq!(db.lock().meta_get("pty_scan_seq:term-1").unwrap().as_deref(), Some("500"));
 
-        engine.scan_output("term-1", Output::Began);
+        engine.scan_output("term-1", Output::Began { life: &Lives::default().begin("term-1") });
         engine.scan_output("term-1", Output::Data { seq: 3, bytes: summary });
         let (calls, cost) = totals(&db);
         assert_eq!(calls, 2, "the new life's usage at seq 3 is recorded");
@@ -1851,6 +1917,194 @@ mod pty_scan_tests {
         // Within the new life the mark holds again: its replay is not re-counted.
         engine.scan_output("term-1", Output::Data { seq: 3, bytes: b"Total cost: $2.00" });
         assert_eq!(totals(&db).0, 2);
+    }
+
+    /// #1808: the replaced shell's hook still drains its output on its own
+    /// thread after the new life began. What it scans then books nothing
+    /// and leaves the new life's mark and total alone.
+    #[test]
+    fn the_replaced_shells_late_output_is_ignored_after_a_new_life() {
+        use crate::pty_manager::{Lives, Output};
+        let (old, db, _tmp) = engine_with_terminal();
+        let lives = Lives::default();
+        let first = lives.begin("term-1");
+        old.scan_output("term-1", Output::Began { life: &first });
+        old.scan_output("term-1", Output::Data { seq: 500, bytes: b"Total cost: $1.00" });
+        assert_eq!(totals(&db).0, 1);
+
+        let new = TokenEngine::new(Arc::clone(&db));
+        let second = lives.begin("term-1");
+        new.scan_output("term-1", Output::Began { life: &second });
+        // The old life's last chunks, scanned late: a grown total, and one
+        // that would move the mark past the new life's first output.
+        old.scan_output("term-1", Output::Data { seq: 501, bytes: b"Total cost: $1.50" });
+        old.scan_output("term-1", Output::Data { seq: 502, bytes: b"Total cost: $1.80" });
+        old.scan_output("term-1", Output::ReplayDone { next_seq: Some(600) });
+        // Nor does the old hook's own late start of its life count.
+        old.scan_output("term-1", Output::Began { life: &first });
+        old.scan_output("term-1", Output::Data { seq: 0, bytes: b"Total cost: $9.00" });
+        let (calls, cost) = totals(&db);
+        assert_eq!(calls, 1, "the old life's late output books nothing");
+        assert!((cost - 1.00).abs() < 1e-9, "{cost}");
+        assert_eq!(db.lock().meta_get("pty_scan_seq:term-1").unwrap(), None, "the mark is the new life's");
+        assert_eq!(db.lock().meta_get("pty_scan_total:term-1").unwrap(), None, "and so is the running total");
+
+        // The new life's first output is recorded, from a fresh total.
+        new.scan_output("term-1", Output::Data { seq: 2, bytes: b"Total cost: $0.40" });
+        let (calls, cost) = totals(&db);
+        assert_eq!(calls, 2);
+        assert!((cost - 1.40).abs() < 1e-9, "{cost}");
+        // An attach made in the new life scans it too.
+        let attach = TokenEngine::new(Arc::clone(&db));
+        attach.scan_output("term-1", Output::Joined { life: &lives.current("term-1") });
+        attach.scan_output("term-1", Output::Data { seq: 3, bytes: b"Total cost: $0.70" });
+        let (calls, cost) = totals(&db);
+        assert_eq!(calls, 3);
+        assert!((cost - 1.70).abs() < 1e-9, "{cost}");
+    }
+
+    /// #1808 review: two spawn-or-attach calls for one pane overlap. The
+    /// second call's engine is made before the first spawns a fresh shell,
+    /// and its reattach lands on that new life, its hook entering it before
+    /// the fresh shell's own hook does. It is scanned as the life it
+    /// attached to: it settles its replay and books the new life's output,
+    /// and the fresh hook's late start resets nothing it booked.
+    #[test]
+    fn an_attach_made_while_a_fresh_spawn_was_in_flight_scans_the_new_life() {
+        use crate::pty_manager::{Lives, Output};
+        let (earlier, db, _tmp) = engine_with_terminal();
+        let lives = Lives::default();
+        let first = lives.begin("term-1");
+        earlier.scan_output("term-1", Output::Began { life: &first });
+        earlier.scan_output("term-1", Output::Data { seq: 500, bytes: summary("1.00").as_bytes() });
+        assert_eq!(totals(&db).0, 1);
+
+        // Both calls build their engines, then the first spawns fresh.
+        let attach = TokenEngine::new(Arc::clone(&db));
+        let fresh = TokenEngine::new(Arc::clone(&db));
+        let second = lives.begin("term-1");
+        // The second reattaches to the new shell, whose log ends with the
+        // earlier life's tail: a fresh life's first replay only learns it.
+        attach.scan_output("term-1", Output::Joined { life: &lives.current("term-1") });
+        let log = format!("{}$ claude\r\n", summary("1.00"));
+        replay(&attach, &[log.as_bytes()], 3);
+        assert_eq!(db.lock().meta_get("pty_scan_learn:term-1").unwrap().as_deref(), Some("done"), "the replay is settled");
+        attach.scan_output("term-1", Output::Data { seq: 3, bytes: b"Total cost: $0.70" });
+        let (calls, cost) = totals(&db);
+        assert_eq!(calls, 2, "the new life's output is booked");
+        assert!((cost - 1.70).abs() < 1e-9, "{cost}");
+
+        // The fresh shell's hook enters its life late: the reset is done.
+        fresh.scan_output("term-1", Output::Began { life: &second });
+        assert_eq!(db.lock().meta_get("pty_scan_seq:term-1").unwrap().as_deref(), Some("3"));
+        attach.scan_output("term-1", Output::Data { seq: 4, bytes: b"Total cost: $0.90" });
+        let (calls, cost) = totals(&db);
+        assert_eq!(calls, 3, "only the growth is booked");
+        assert!((cost - 1.90).abs() < 1e-9, "{cost}");
+    }
+
+    /// #1808: a new life's reset can't land between a late old-life scan
+    /// reading the mark and moving it. Raced from threads, the replaced
+    /// shell's chunks either landed whole before the reset or not at all.
+    #[test]
+    fn a_new_life_and_the_replaced_shells_late_scans_never_interleave() {
+        use crate::pty_manager::{Lives, Output};
+        for _ in 0..20 {
+            let (old, db, _tmp) = engine_with_terminal();
+            let lives = Lives::default();
+            old.scan_output("term-1", Output::Began { life: &lives.begin("term-1") });
+            let old = Arc::new(old);
+            let new = TokenEngine::new(Arc::clone(&db));
+            let draining = {
+                let old = Arc::clone(&old);
+                std::thread::spawn(move || {
+                    for seq in 1..=50u64 {
+                        let line = format!("Total cost: ${seq}.00");
+                        old.scan_output("term-1", Output::Data { seq: seq + 100, bytes: line.as_bytes() });
+                    }
+                })
+            };
+            let second = lives.begin("term-1");
+            new.scan_output("term-1", Output::Began { life: &second });
+            draining.join().unwrap();
+            assert_eq!(db.lock().meta_get("pty_scan_seq:term-1").unwrap(), None, "no old-life seq outlives the reset");
+            assert_eq!(db.lock().meta_get("pty_scan_total:term-1").unwrap(), None);
+            new.scan_output("term-1", Output::Data { seq: 0, bytes: b"Total cost: $0.25" });
+            let booked_new = db.lock().meta_get("pty_scan_seq:term-1").unwrap();
+            assert_eq!(booked_new.as_deref(), Some("0"), "the new life's first output is recorded");
+        }
+    }
+
+    /// #1808 review: a pane reattaches while life 1 is current, and before
+    /// its hook enters that life a restart begins life 2 and resets the
+    /// scanner. The stale attach then replays life 1's ring (live seqs):
+    /// scanned against the cleared mark and total, it would book life 1's
+    /// spend a second time and leave a mark that skips life 2's first
+    /// output. It books nothing.
+    #[test]
+    fn an_attach_whose_life_ended_before_its_hook_entered_it_books_nothing() {
+        use crate::pty_manager::{Lives, Output};
+        let (earlier, db, _tmp) = engine_with_terminal();
+        let lives = Lives::default();
+        let first = lives.begin("term-1");
+        earlier.scan_output("term-1", Output::Began { life: &first });
+        earlier.scan_output("term-1", Output::Data { seq: 500, bytes: b"Total cost: $1.00" });
+        assert_eq!(totals(&db).0, 1);
+
+        let attach = TokenEngine::new(Arc::clone(&db));
+        let joined = lives.current("term-1");
+        let fresh = TokenEngine::new(Arc::clone(&db));
+        let second = lives.begin("term-1");
+        fresh.scan_output("term-1", Output::Began { life: &second });
+        // The attach's hook enters its life only now, and replays it.
+        attach.scan_output("term-1", Output::Joined { life: &joined });
+        attach.scan_output("term-1", Output::Data { seq: 500, bytes: b"Total cost: $1.00" });
+        attach.scan_output("term-1", Output::ReplayDone { next_seq: Some(501) });
+        let (calls, cost) = totals(&db);
+        assert_eq!(calls, 1, "life 1's spend is booked once");
+        assert!((cost - 1.00).abs() < 1e-9, "{cost}");
+        assert_eq!(db.lock().meta_get("pty_scan_seq:term-1").unwrap(), None, "the mark is the new life's");
+        assert_eq!(db.lock().meta_get("pty_scan_total:term-1").unwrap(), None, "and so is the running total");
+
+        fresh.scan_output("term-1", Output::Data { seq: 0, bytes: b"Total cost: $0.25" });
+        let (calls, cost) = totals(&db);
+        assert_eq!(calls, 2, "the new life's first output is recorded");
+        assert!((cost - 1.25).abs() < 1e-9, "{cost}");
+    }
+
+    /// #1808 review: whether a life is over is asked under the scan lock,
+    /// not before it. A late old-life scan already waiting on that lock
+    /// when the new life begins and resets the scanner books nothing once
+    /// it gets the lock.
+    #[test]
+    fn a_late_scan_waiting_on_the_lock_while_a_new_life_resets_books_nothing() {
+        use crate::pty_manager::{Lives, Output};
+        let (old, db, _tmp) = engine_with_terminal();
+        let lives = Lives::default();
+        old.scan_output("term-1", Output::Began { life: &lives.begin("term-1") });
+        old.scan_output("term-1", Output::Data { seq: 500, bytes: b"Total cost: $1.00" });
+        assert_eq!(totals(&db).0, 1);
+        let old = Arc::new(old);
+        let new = TokenEngine::new(Arc::clone(&db));
+
+        let held = scan_lock("term-1").lock();
+        let late = {
+            let old = Arc::clone(&old);
+            std::thread::spawn(move || old.scan_output("term-1", Output::Data { seq: 501, bytes: b"Total cost: $1.50" }))
+        };
+        // Long enough for the late scan to be past anything asked before
+        // the lock, and waiting on it.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let second = lives.begin("term-1");
+        new.enter_life_locked("term-1", &second);
+        drop(held);
+        late.join().unwrap();
+
+        let (calls, cost) = totals(&db);
+        assert_eq!(calls, 1, "the late scan books nothing");
+        assert!((cost - 1.00).abs() < 1e-9, "{cost}");
+        assert_eq!(db.lock().meta_get("pty_scan_seq:term-1").unwrap(), None, "no old-life seq outlives the reset");
+        assert_eq!(db.lock().meta_get("pty_scan_total:term-1").unwrap(), None);
     }
 
     #[test]
@@ -2205,11 +2459,11 @@ mod pty_scan_tests {
 
     #[test]
     fn a_terminal_scanned_before_the_fix_still_learns_its_log_after_a_new_life() {
-        use crate::pty_manager::Output;
+        use crate::pty_manager::{Lives, Output};
         let (engine, db, _tmp) = engine_with_terminal();
         // Scanned before #1799: $0.50 is in the ledger, never kept.
         db.lock().meta_set("pty_scan_seq:term-1", "40").unwrap();
-        engine.scan_output("term-1", Output::Began);
+        engine.scan_output("term-1", Output::Began { life: &Lives::default().begin("term-1") });
         // A reattach of the new life replays the log, the earlier life's
         // total included.
         replay(&engine, &[summary("0.50").as_bytes()], 3);
@@ -2226,7 +2480,7 @@ mod pty_scan_tests {
     /// first disk replay (before it kept a line) reads the earlier tail.
     #[test]
     fn a_new_lifes_first_replay_doesnt_book_the_earlier_lifes_cut_total_again() {
-        use crate::pty_manager::Output;
+        use crate::pty_manager::{Lives, Output};
         let (earlier, db, _tmp) = engine_with_terminal();
         earlier.scan_and_record("term-1", 1, b"\x1b[3GTotal\x1b[9Gcost:\x1b[27G$2");
         earlier.scan_and_record("term-1", 2, b".25\r\n$ ");
@@ -2234,7 +2488,7 @@ mod pty_scan_tests {
         // The daemon restarts: a new shell under the id, its output appended
         // to the earlier life's log.
         let new_life = TokenEngine::new(Arc::clone(&db));
-        new_life.scan_output("term-1", Output::Began);
+        new_life.scan_output("term-1", Output::Began { life: &Lives::default().begin("term-1") });
         new_life.scan_output("term-1", Output::Data { seq: 0, bytes: b"$ " });
         let attach = TokenEngine::new(Arc::clone(&db));
         let log = format!("$ claude\r\n{}$ $ ", summary("2.25"));
@@ -2248,12 +2502,12 @@ mod pty_scan_tests {
     /// printed while nothing scanned it.
     #[test]
     fn a_new_lifes_first_replay_doesnt_book_an_earlier_unscanned_total_against_a_dropped_total() {
-        use crate::pty_manager::Output;
+        use crate::pty_manager::{Lives, Output};
         let (earlier, db, _tmp) = engine_with_terminal();
         earlier.scan_and_record("term-1", 1, summary("3.00").as_bytes());
         // $5.00 is printed while the app is closed; then the daemon restarts.
         let new_life = TokenEngine::new(Arc::clone(&db));
-        new_life.scan_output("term-1", Output::Began);
+        new_life.scan_output("term-1", Output::Began { life: &Lives::default().begin("term-1") });
         let attach = TokenEngine::new(Arc::clone(&db));
         let log = format!("{}{}$ ", summary("3.00"), summary("5.00"));
         replay(&attach, &[log.as_bytes()], 2);
@@ -2271,9 +2525,9 @@ mod pty_scan_tests {
 
     #[test]
     fn a_terminal_with_no_scanning_behind_it_books_from_its_first_replay() {
-        use crate::pty_manager::Output;
+        use crate::pty_manager::{Lives, Output};
         let (engine, db, _tmp) = engine_with_terminal();
-        engine.scan_output("term-1", Output::Began);
+        engine.scan_output("term-1", Output::Began { life: &Lives::default().begin("term-1") });
         replay(&engine, &[summary("0.60").as_bytes()], 3);
         let (calls, cost) = totals(&db);
         assert_eq!(calls, 1, "a brand-new terminal's first replay is not learn-only");

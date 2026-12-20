@@ -162,8 +162,11 @@ pub enum Output<'a> {
     /// A fresh shell began under the terminal's id (a spawn, or a restart
     /// behind the barrier): the daemon numbers its chunks from 0 again, so
     /// a mark kept on the earlier life's seqs no longer holds (#1805). Sent
-    /// before the new life's first chunk.
-    Began,
+    /// before the new life's first chunk, with that life.
+    Began { life: &'a Life },
+    /// A reattach to the shell the terminal runs: the life it attached to,
+    /// sent before the replay's first chunk (#1808).
+    Joined { life: &'a Life },
     /// A chunk and the daemon's sequence number for it, monotonic within
     /// one life — the scanner uses it to skip replayed scrollback. A chunk of
     /// the daemon's disk log is numbered down from `u64::MAX`
@@ -208,6 +211,8 @@ pub struct PtyManager {
     /// is no longer the current one belongs to a shell that was replaced
     /// ([`Self::restart_or_attach`]), so its exit is not the terminal's.
     generations: Generations,
+    /// Each terminal's shell lives (#1808): a fresh shell begins one.
+    lives: Lives,
     /// The shells this manager put behind a ship-nothing barrier and the
     /// terminals it restarted behind one (#1713): what keeps a restart from
     /// feeding on itself when the OS can't say how a shell started.
@@ -235,6 +240,87 @@ struct Watch {
 /// The current reader generation of each terminal ([`PtyManager::generations`]).
 type Generations = Arc<parking_lot::Mutex<HashMap<String, u64>>>;
 
+/// Each terminal's shell lives (#1808): every fresh shell under a
+/// terminal's id begins a new one, numbered by the manager under its own
+/// lock, and every earlier life is over from then on. A reader hands its
+/// hook the life it attached to ([`Output::Began`], [`Output::Joined`]), so
+/// the token scanner tells a replaced shell's late output apart whenever
+/// its engine was made. Kept per manager, so one per app: a shell the
+/// daemon ran from before the app started is life 0.
+#[derive(Clone, Default)]
+pub struct Lives(Arc<parking_lot::Mutex<HashMap<String, LifeState>>>);
+
+#[derive(Default)]
+struct LifeState {
+    number: u64,
+    /// No hook has entered this life yet ([`Life::take_start`]).
+    unstarted: bool,
+}
+
+impl Lives {
+    /// A new life of terminal `id`: every earlier one is over from now on.
+    pub fn begin(&self, id: &str) -> Life {
+        let mut all = self.0.lock();
+        let state = all.entry(id.to_string()).or_default();
+        state.number += 1;
+        state.unstarted = true;
+        Life { lives: self.clone(), id: id.to_string(), number: state.number }
+    }
+
+    /// The life terminal `id` is in now.
+    pub fn current(&self, id: &str) -> Life {
+        let number = self.0.lock().get(id).map_or(0, |state| state.number);
+        Life { lives: self.clone(), id: id.to_string(), number }
+    }
+
+    fn number(&self, id: &str) -> u64 {
+        self.0.lock().get(id).map_or(0, |state| state.number)
+    }
+}
+
+/// One life of one terminal's shell ([`Lives`]).
+#[derive(Clone)]
+pub struct Life {
+    lives: Lives,
+    id: String,
+    number: u64,
+}
+
+impl Life {
+    /// A later life of the terminal began: this shell was replaced.
+    pub fn is_over(&self) -> bool {
+        self.lives.number(&self.id) > self.number
+    }
+
+    /// True once per begun life, for the first to ask: the fresh shell's
+    /// own hook, or an attach made for it that got there first (two
+    /// spawn-or-attach calls for one pane can overlap).
+    pub fn take_start(&self) -> bool {
+        let mut all = self.lives.0.lock();
+        match all.get_mut(&self.id) {
+            Some(state) if state.number == self.number && state.unstarted => {
+                state.unstarted = false;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+impl std::fmt::Debug for Life {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Life({} #{})", self.id, self.number)
+    }
+}
+
+impl PartialEq for Life {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.lives.0, &other.lives.0) && self.id == other.id && self.number == other.number
+    }
+}
+
+impl Eq for Life {}
+
 impl PtyManager {
     /// Create a new manager.  The `client` is shared so that the spawner and
     /// the attach threads all use the same underlying socket.
@@ -243,6 +329,7 @@ impl PtyManager {
             client,
             active: HashMap::new(),
             generations: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            lives: Lives::default(),
             ledger: crate::ship_barrier::Ledger::default(),
             read: crate::ship_barrier::read_shell,
             seen: crate::ship_barrier::seen,
@@ -382,10 +469,11 @@ impl PtyManager {
         self.client.remove(&id)?;
         let nonce = self.arm(&mut opts);
         let pid = self.client.spawn(&id, &here, &opts.env, opts.shell.as_deref(), opts.rows, opts.cols)?;
+        let life = self.lives.begin(&id);
         self.note_spawn(&id, &opts, pid, true);
         let watch = self.watch(nonce, pid);
         let rx = self.client.attach(&id, 0)?;
-        start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, watch, Begins::Fresh, Arc::clone(&self.generations), generation);
+        start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, watch, Begins::Fresh, life, Arc::clone(&self.generations), generation);
         self.active.insert(id.clone(), ());
         app.send("pty://restarted", PtyRestartedEvent { session_id: id, cwd: here });
         Ok(SpawnMode::Spawned { pid })
@@ -410,6 +498,7 @@ impl PtyManager {
             opts.rows,
             opts.cols,
         )?;
+        let life = self.lives.begin(&id);
         self.note_spawn(&id, &opts, pid, false);
         let watch = self.watch(nonce, pid);
 
@@ -417,7 +506,7 @@ impl PtyManager {
         let rx = client.attach(&id, 0)?;
 
         let generation = self.next_generation(&id);
-        start_reader_thread(app, id.clone(), rx, opts.on_output, watch, Begins::Fresh, Arc::clone(&self.generations), generation);
+        start_reader_thread(app, id.clone(), rx, opts.on_output, watch, Begins::Fresh, life, Arc::clone(&self.generations), generation);
 
         self.active.insert(id, ());
         Ok(())
@@ -456,7 +545,8 @@ impl PtyManager {
             // The pane is new: the sweep names its shell to it again.
             self.ledger.reattached(&id);
             let generation = self.next_generation(&id);
-            start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, watch, Begins::Reattach { marked: replay_ends }, Arc::clone(&self.generations), generation);
+            let life = self.lives.current(&id);
+            start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, watch, Begins::Reattach { marked: replay_ends }, life, Arc::clone(&self.generations), generation);
             SpawnMode::Reattached
         } else {
             // Spawn fresh.
@@ -469,11 +559,12 @@ impl PtyManager {
                 opts.rows,
                 opts.cols,
             )?;
+            let life = self.lives.begin(&id);
             self.note_spawn(&id, &opts, pid, false);
             let watch = self.watch(nonce, pid);
             let rx = client.attach(&id, 0)?;
             let generation = self.next_generation(&id);
-            start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, watch, Begins::Fresh, Arc::clone(&self.generations), generation);
+            start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, watch, Begins::Fresh, life, Arc::clone(&self.generations), generation);
             SpawnMode::Spawned { pid }
         };
 
@@ -558,6 +649,7 @@ fn start_reader_thread(
     on_output: Option<OutputHook>,
     watch: Option<Watch>,
     begins: Begins,
+    life: Life,
     generations: Generations,
     generation: u64,
 ) {
@@ -577,9 +669,10 @@ fn start_reader_thread(
             // once this thread does and it has caught up.
             let hook = on_output.and_then(|hook| spawn_output_hook(&id, hook));
             // A fresh shell's seqs start at 0 again: the hook hears so
-            // before its first chunk (#1805).
-            if let (true, Some(hook)) = (fresh, &hook) {
-                let _ = hook.send(Hooked::Began);
+            // before its first chunk (#1805). Either way it hears which life
+            // it scans (#1808).
+            if let Some(hook) = &hook {
+                let _ = hook.send(if fresh { Hooked::Began(life) } else { Hooked::Joined(life) });
             }
             // Signal the frontend that this is a reattach before the data
             // stream starts arriving.
@@ -734,7 +827,8 @@ fn start_reader_thread(
 
 /// An [`Output`] on its way to the hook's thread.
 enum Hooked {
-    Began,
+    Began(Life),
+    Joined(Life),
     Data(u64, Vec<u8>),
     ReplayDone(Option<u64>),
 }
@@ -750,7 +844,8 @@ fn spawn_output_hook(id: &str, hook: OutputHook) -> Option<std::sync::mpsc::Send
         .spawn(move || {
             for out in rx {
                 match out {
-                    Hooked::Began => hook(&owner, Output::Began),
+                    Hooked::Began(life) => hook(&owner, Output::Began { life: &life }),
+                    Hooked::Joined(life) => hook(&owner, Output::Joined { life: &life }),
                     Hooked::Data(seq, bytes) => hook(&owner, Output::Data { seq, bytes: &bytes }),
                     Hooked::ReplayDone(next_seq) => hook(&owner, Output::ReplayDone { next_seq }),
                 }
@@ -828,7 +923,7 @@ mod tests {
         };
         let sink = DataRecorder::default();
         let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("slow-scan".to_string(), 1)])));
-        start_reader_thread(sink.clone(), "slow-scan".to_string(), rx, Some(hook), None, Begins::Fresh, generations, 1);
+        start_reader_thread(sink.clone(), "slow-scan".to_string(), rx, Some(hook), None, Begins::Fresh, test_life("slow-scan"), generations, 1);
 
         for seq in 0..CHUNKS {
             tx.send(TermEvent::Data { seq, bytes: vec![b'a' + (seq % 26) as u8] }).unwrap();
@@ -879,7 +974,7 @@ mod tests {
             })
         };
         let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("ends".to_string(), 1)])));
-        start_reader_thread(Quiet, "ends".to_string(), rx, Some(hook), None, Begins::Fresh, generations, 1);
+        start_reader_thread(Quiet, "ends".to_string(), rx, Some(hook), None, Begins::Fresh, test_life("ends"), generations, 1);
         for seq in 0..50 {
             tx.send(TermEvent::Data { seq, bytes: vec![b'x'] }).unwrap();
         }
@@ -895,10 +990,23 @@ mod tests {
         assert_eq!(*scanned.lock(), (0..50).collect::<Vec<_>>(), "it saw every chunk before ending");
     }
 
+    /// A life for a reader started by hand in a test.
+    fn test_life(id: &str) -> Life {
+        Lives::default().begin(id)
+    }
+
     /// What the output hook of a reader with `begins` is handed for: a
     /// disk-log chunk, then two chunks of the session's own counter.
-    /// `None` stands for [`Output::Began`].
-    fn hooked(begins: Begins) -> Vec<Option<u64>> {
+    /// `Began(n)` / `Joined(n)` stand for [`Output::Began`] /
+    /// [`Output::Joined`] with life `n`.
+    #[derive(Clone, Debug, PartialEq)]
+    enum Handed {
+        Began(u64),
+        Joined(u64),
+        Data(u64),
+    }
+
+    fn hooked(begins: Begins, life: Life) -> Vec<Handed> {
         let (tx, rx) = std::sync::mpsc::channel::<TermEvent>();
         let (ended_tx, ended) = std::sync::mpsc::channel::<()>();
         let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -908,14 +1016,15 @@ mod tests {
             Box::new(move |_id, out| {
                 let _keep = &signal;
                 seen.lock().push(match out {
-                    Output::Began => None,
-                    Output::Data { seq, .. } => Some(seq),
+                    Output::Began { life } => Handed::Began(life.number),
+                    Output::Joined { life } => Handed::Joined(life.number),
+                    Output::Data { seq, .. } => Handed::Data(seq),
                     Output::ReplayDone { .. } => panic!("no replay end was sent"),
                 });
             })
         };
         let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("life".to_string(), 1)])));
-        start_reader_thread(Quiet, "life".to_string(), rx, Some(hook), None, begins, generations, 1);
+        start_reader_thread(Quiet, "life".to_string(), rx, Some(hook), None, begins, life, generations, 1);
         for seq in [u64::MAX, 0, 1] {
             tx.send(TermEvent::Data { seq, bytes: vec![b'x'] }).unwrap();
         }
@@ -928,11 +1037,38 @@ mod tests {
     /// #1805: a fresh shell under a terminal's id numbers its chunks from 0
     /// again. Its hook hears that a new life began before any chunk, and
     /// never sees the earlier life's disk log; a reattach is the same life,
-    /// so its hook hears no such thing.
+    /// so its hook hears it joined that life instead (#1808).
     #[test]
     fn a_fresh_shell_tells_its_output_hook_a_new_life_began() {
-        assert_eq!(hooked(Begins::Fresh), vec![None, Some(0), Some(1)]);
-        assert_eq!(hooked(Begins::Reattach { marked: true }), vec![Some(u64::MAX), Some(0), Some(1)]);
+        let lives = Lives::default();
+        let first = lives.begin("life");
+        assert_eq!(hooked(Begins::Fresh, first), vec![Handed::Began(1), Handed::Data(0), Handed::Data(1)]);
+        assert_eq!(
+            hooked(Begins::Reattach { marked: true }, lives.current("life")),
+            vec![Handed::Joined(1), Handed::Data(u64::MAX), Handed::Data(0), Handed::Data(1)]
+        );
+    }
+
+    /// #1808: the manager numbers a terminal's lives. Each fresh shell
+    /// begins one, which ends every earlier one; a reattach is in the
+    /// current one; and the first hook to enter a begun life starts it,
+    /// once, whichever attach it belongs to.
+    #[test]
+    fn a_fresh_shell_ends_the_earlier_lives_of_its_terminal() {
+        let lives = Lives::default();
+        let before_the_app = lives.current("term-1");
+        assert!(!before_the_app.is_over(), "a shell from before the app started is life 0");
+        assert!(!before_the_app.take_start(), "and nothing starts it");
+        let first = lives.begin("term-1");
+        assert!(before_the_app.is_over());
+        let attached = lives.current("term-1");
+        assert_eq!(attached, first);
+        assert!(attached.take_start(), "an attach that gets there first starts the life");
+        assert!(!first.take_start(), "and the fresh shell's own hook doesn't again");
+        let second = lives.begin("term-1");
+        assert!(first.is_over() && attached.is_over() && !second.is_over());
+        assert!(!first.take_start(), "a life over starts nothing");
+        assert!(!lives.current("term-2").is_over(), "lives are per terminal");
     }
 
     /// #1799: the token scanner hears where an attach's replay ended, in
@@ -952,11 +1088,12 @@ mod tests {
             Box::new(move |_id, out| match out {
                 Output::Data { seq, bytes } => heard.lock().push(Heard::Data(seq, bytes.to_vec())),
                 Output::ReplayDone { next_seq } => heard.lock().push(Heard::Done(next_seq)),
-                Output::Began => panic!("a reattach is the same life"),
+                Output::Joined { .. } => {}
+                Output::Began { .. } => panic!("a reattach is the same life"),
             })
         };
         let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("replay-end".to_string(), 1)])));
-        start_reader_thread(Quiet, "replay-end".to_string(), rx, Some(hook), None, Begins::Reattach { marked: true }, generations, 1);
+        start_reader_thread(Quiet, "replay-end".to_string(), rx, Some(hook), None, Begins::Reattach { marked: true }, test_life("replay-end"), generations, 1);
         tx.send(TermEvent::Data { seq: u64::MAX - 1, bytes: b"old".to_vec() }).unwrap();
         tx.send(TermEvent::ReplayDone { next_seq: Some(7) }).unwrap();
         tx.send(TermEvent::Data { seq: 7, bytes: b"new".to_vec() }).unwrap();
@@ -987,7 +1124,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel::<TermEvent>();
         let sink = DataPayloads::default();
         let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("tags".to_string(), 1)])));
-        start_reader_thread(sink.clone(), "tags".to_string(), rx, None, None, begins, generations, 1);
+        start_reader_thread(sink.clone(), "tags".to_string(), rx, None, None, begins, test_life("tags"), generations, 1);
         tx.send(TermEvent::Data { seq: 0, bytes: vec![b'a'] }).unwrap();
         tx.send(TermEvent::Data { seq: 1, bytes: vec![b'b'] }).unwrap();
         if marker {
@@ -1027,7 +1164,7 @@ mod tests {
             let (tx, rx) = std::sync::mpsc::channel::<TermEvent>();
             let sink = DataPayloads::default();
             let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("re".to_string(), 1)])));
-            start_reader_thread(sink.clone(), "re".to_string(), rx, None, None, begins, generations, 1);
+            start_reader_thread(sink.clone(), "re".to_string(), rx, None, None, begins, test_life("re"), generations, 1);
             tx.send(TermEvent::Data { seq: 0, bytes: vec![b'a'] }).unwrap();
             tx.send(TermEvent::Reattaching { marked }).unwrap();
             tx.send(TermEvent::Data { seq: 1, bytes: vec![b'b'] }).unwrap();
@@ -1074,7 +1211,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel::<TermEvent>();
         let sink = Events::default();
         let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("proof".to_string(), 1)])));
-        start_reader_thread(sink.clone(), "proof".to_string(), rx, None, Some(watch), Begins::Fresh, generations, 1);
+        start_reader_thread(sink.clone(), "proof".to_string(), rx, None, Some(watch), Begins::Fresh, test_life("proof"), generations, 1);
         let report = b"\x1b]6973;barrier=n1:42:1:0:1:1:1\x07";
         let chunks: [&[u8]; 5] = [
             b"$ ",
@@ -1112,7 +1249,7 @@ mod tests {
             let (tx, rx) = std::sync::mpsc::channel::<TermEvent>();
             let sink = Events::default();
             let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("proof".to_string(), 1)])));
-            start_reader_thread(sink.clone(), "proof".to_string(), rx, None, Some(watch), Begins::Reattach { marked: true }, generations, 1);
+            start_reader_thread(sink.clone(), "proof".to_string(), rx, None, Some(watch), Begins::Reattach { marked: true }, test_life("proof"), generations, 1);
             let sent = first.len();
             for seq in first {
                 tx.send(TermEvent::Data { seq, bytes: b"no report here\r\n".to_vec() }).unwrap();
@@ -1263,7 +1400,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel::<TermEvent>();
         let sink = DataPayloads::default();
         let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("log".to_string(), 1)])));
-        start_reader_thread(sink.clone(), "log".to_string(), rx, None, None, begins, generations, 1);
+        start_reader_thread(sink.clone(), "log".to_string(), rx, None, None, begins, test_life("log"), generations, 1);
         for event in events {
             tx.send(event).unwrap();
         }
