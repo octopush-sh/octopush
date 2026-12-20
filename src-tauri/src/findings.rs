@@ -15,6 +15,7 @@ use crate::secret_scan::{self, KnownSecret, TextBlock};
 use serde::{Deserialize, Serialize};
 use regex::Regex;
 use serde_json::Value;
+use std::ops::Deref;
 use std::sync::LazyLock;
 
 pub const SUBMIT_FINDINGS_TOOL: &str = "submit_findings";
@@ -24,6 +25,10 @@ pub const VERDICTS: &[&str] = &["works", "broken", "partly", "couldnt_test"];
 pub const MAX_SUMMARY_CHARS: usize = 2_000;
 /// The most `steps`, `not_checked` and `evidence` items one call may carry.
 pub const MAX_ITEMS: usize = 20;
+/// The longest one `steps` or `not_checked` item may be, in characters.
+pub const MAX_ITEM_CHARS: usize = 500;
+/// What a piece of evidence keeps of its command: its first characters.
+pub const MAX_COMMAND_CHARS: usize = 1_000;
 /// What a piece of evidence keeps of its result: the last lines, at most.
 pub const TAIL_LINES: usize = 40;
 /// … and at most this many bytes of them.
@@ -64,13 +69,13 @@ pub fn tool_definition() -> LlmTool {
                 },
                 "steps": {
                     "type": "array",
-                    "items": { "type": "string" },
+                    "items": { "type": "string", "maxLength": MAX_ITEM_CHARS },
                     "maxItems": MAX_ITEMS,
                     "description": "The steps you took, in order"
                 },
                 "not_checked": {
                     "type": "array",
-                    "items": { "type": "string" },
+                    "items": { "type": "string", "maxLength": MAX_ITEM_CHARS },
                     "maxItems": MAX_ITEMS,
                     "description": "What you did not check, and why"
                 },
@@ -96,7 +101,9 @@ pub struct FindingsInput {
     pub evidence: Vec<String>,
 }
 
-fn string_list(input: &Value, key: &str) -> Result<Vec<String>, String> {
+/// `input[key]` as a list of non-empty strings, each at most `max_chars`
+/// characters when given.
+fn string_list(input: &Value, key: &str, max_chars: Option<usize>) -> Result<Vec<String>, String> {
     let items = match input.get(key) {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(Value::Array(items)) => items,
@@ -105,11 +112,18 @@ fn string_list(input: &Value, key: &str) -> Result<Vec<String>, String> {
     if items.len() > MAX_ITEMS {
         return Err(format!("`{key}` has {} items; at most {MAX_ITEMS}", items.len()));
     }
-    items
-        .iter()
-        .map(|v| v.as_str().map(|s| s.trim().to_string()).ok_or_else(|| format!("`{key}` must be a list of strings")))
-        .filter(|s| !matches!(s, Ok(s) if s.is_empty()))
-        .collect()
+    let mut out = Vec::with_capacity(items.len());
+    for (i, v) in items.iter().enumerate() {
+        let s = v.as_str().map(str::trim).ok_or_else(|| format!("`{key}` must be a list of strings"))?;
+        let chars = s.chars().count();
+        if let Some(max) = max_chars.filter(|max| chars > *max) {
+            return Err(format!("`{key}` item {} is {chars} characters; at most {max}", i + 1));
+        }
+        if !s.is_empty() {
+            out.push(s.to_string());
+        }
+    }
+    Ok(out)
 }
 
 /// Check a call's input. The error is the tool's result; nothing is stored.
@@ -127,7 +141,7 @@ pub fn parse_input(input: &Value) -> Result<FindingsInput, String> {
         return Err(format!("`summary` is {chars} characters; at most {MAX_SUMMARY_CHARS}"));
     }
     let mut evidence: Vec<String> = Vec::new();
-    for id in string_list(input, "evidence")? {
+    for id in string_list(input, "evidence", None)? {
         if !evidence.contains(&id) {
             evidence.push(id);
         }
@@ -135,8 +149,8 @@ pub fn parse_input(input: &Value) -> Result<FindingsInput, String> {
     Ok(FindingsInput {
         verdict: verdict.to_string(),
         summary: summary.to_string(),
-        steps: string_list(input, "steps")?,
-        not_checked: string_list(input, "not_checked")?,
+        steps: string_list(input, "steps", Some(MAX_ITEM_CHARS))?,
+        not_checked: string_list(input, "not_checked", Some(MAX_ITEM_CHARS))?,
         evidence,
     })
 }
@@ -147,7 +161,8 @@ pub fn parse_input(input: &Value) -> Result<FindingsInput, String> {
 pub struct Evidence {
     pub call_id: String,
     pub tool: String,
-    /// The command, for `run_command`.
+    /// The command, for `run_command`: its first [`MAX_COMMAND_CHARS`]
+    /// characters ([`head`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
     /// `ok` · `failed` · `denied`, when the row recorded it.
@@ -173,6 +188,14 @@ pub fn tail(text: &str) -> String {
         at += 1;
     }
     kept[at..].to_string()
+}
+
+/// The start of `text`: its first `max` characters, and `…` when it was cut.
+pub fn head(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text.to_string(),
+    }
 }
 
 /// Resolve evidence ids against a thread's stored tool rows (JSON, as
@@ -212,22 +235,95 @@ pub fn resolve_evidence(ids: &[String], rows: &[String]) -> Result<Vec<Evidence>
     }
 }
 
-/// A private key's closing line (`-----END RSA PRIVATE KEY-----`).
+/// A private key's closing line (`-----END RSA PRIVATE KEY-----`), anywhere
+/// on its line.
 static KEY_END: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----").unwrap());
 
-/// A line of base64 key material, alone on its line.
-fn is_key_material(line: &str) -> bool {
-    let t = line.trim();
-    !t.is_empty() && t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+/// One layer of what a tool or a quote puts before a line's content:
+/// `read_file`'s and `cat -n`'s number and tab, `grep -n`'s `path:N:` and
+/// `N:` (and its context lines' `path-N-` and `N-`), the `>` of a quote, a
+/// diff's `+`, `-` or space, indentation (a YAML block's too), and the quote
+/// or `+` of a string split across lines. Base64 holds no tab, `:`, `-`,
+/// `>`, space or quote, so a line of key material loses at most a leading
+/// `+`, itself base64.
+static LINE_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^(?:\s*\d+\t|[^:\n]*:\d+:|\d+[:-]|[^:\n]*?-\d+-|>+|[-+"']|\s+)"#).unwrap()
+});
+/// An armor header (`Version: GnuPG v2`, `Comment: …`).
+static ARMOR_HEADER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9-]*: ").unwrap());
+/// The most [`LINE_PREFIX`] layers read off one line (`a.diff:12:+> …`).
+const PREFIX_LAYERS: usize = 16;
+/// A full line of key material: at least this many base64 characters.
+const KEY_LINE_MIN: usize = 40;
+/// How many lines below a header its key material may start, past blank
+/// lines and armor headers (a PGP key's blank line and `Version:` line).
+const KEY_LOOKAHEAD: usize = 4;
+
+/// `line` without the prefixes [`LINE_PREFIX`] knows, layer by layer, and
+/// without its trailing space.
+fn line_content(line: &str) -> &str {
+    let mut rest = line;
+    for _ in 0..PREFIX_LAYERS {
+        match LINE_PREFIX.find(rest) {
+            Some(m) if !m.is_empty() => rest = &rest[m.end()..],
+            _ => break,
+        }
+    }
+    rest.trim_end()
+}
+
+fn is_base64(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')
+}
+
+/// A full line of key material, or an encrypted key's `Proc-Type:` header:
+/// past its prefix, the line starts or ends with [`KEY_LINE_MIN`] or more
+/// base64 characters. The run at its end also finds a key behind a prefix
+/// [`LINE_PREFIX`] doesn't know (`web-1  | MIIEv…`).
+fn is_key_line(line: &str) -> bool {
+    let c = line_content(line);
+    let lead = c.chars().take_while(|c| is_base64(*c)).count();
+    let end = c.trim_end_matches(['"', '\'', ',', ';']).chars().rev().take_while(|c| is_base64(*c)).count();
+    c.starts_with("Proc-Type:") || lead >= KEY_LINE_MIN || end >= KEY_LINE_MIN
+}
+
+/// A key's last line, which may be short: past its prefix, base64 alone.
+fn is_key_tail(line: &str) -> bool {
+    let c = line_content(line);
+    !c.is_empty() && c.chars().all(is_base64)
+}
+
+/// Whether the header ending at byte `end` of `lines[i]` opens a key rather
+/// than naming one (code, prose): key material follows it on its line
+/// (`…-----\nMIIEv…` in JSON or YAML, or after a space), or on the first line
+/// below it that isn't blank or an armor header, within [`KEY_LOOKAHEAD`].
+fn opens_key(lines: &[&str], i: usize, end: usize) -> bool {
+    if secret_scan::PEM_INLINE_BODY.is_match(lines[i]) || is_key_line(&lines[i][end..]) {
+        return true;
+    }
+    for line in lines.iter().skip(i + 1).take(KEY_LOOKAHEAD) {
+        if is_key_line(line) {
+            return true;
+        }
+        let c = line_content(line);
+        if !(c.is_empty() || ARMOR_HEADER.is_match(c)) {
+            return false;
+        }
+    }
+    false
 }
 
 /// `text` with every private key withheld as one [`secret_scan::REDACTED`]
-/// line. The scanner flags a key by its header alone, so redacting only that
-/// line would keep the body: a header the scanner would flag (its key
-/// material inline or on the next line) is withheld through its END line, or
-/// to the end of the text when there is none. A key whose header isn't in the
-/// text (output that starts mid-key) loses the material above its END line.
+/// line. The scanner flags a key by its header alone, and only with nothing
+/// but space or a quote before its key material, so this doesn't lean on it.
+/// Lines are read past the prefixes tools and quotes put on them
+/// ([`line_content`]: `read_file`'s numbers, `grep -n`, a diff's markers, a
+/// quote's `>`, a YAML block's indentation). A header that opens a key
+/// ([`opens_key`]), anywhere on its line, is withheld through its END line,
+/// or to the end of the text when there is none. A key whose header isn't in
+/// the text (output that starts mid-key) loses the key material above its
+/// END line.
 fn withhold_key_blocks(text: &str) -> String {
     let lines: Vec<&str> = text.split('\n').collect();
     let mut out: Vec<&str> = Vec::with_capacity(lines.len());
@@ -235,9 +331,7 @@ fn withhold_key_blocks(text: &str) -> String {
     while i < lines.len() {
         let line = lines[i];
         if let Some(h) = secret_scan::PEM_HEADER.find(line) {
-            let inline = secret_scan::PEM_INLINE_BODY.is_match(line);
-            let next = lines.get(i + 1).is_some_and(|l| secret_scan::PEM_BODY_LINE.is_match(l));
-            if inline || next {
+            if opens_key(&lines, i, h.end()) {
                 i = if KEY_END.is_match(&line[h.end()..]) {
                     i + 1
                 } else {
@@ -248,14 +342,21 @@ fn withhold_key_blocks(text: &str) -> String {
             }
         }
         if KEY_END.is_match(line) && !secret_scan::PEM_HEADER.is_match(line) {
-            // The line right above END may be short (a key's last line);
-            // the lines above it are full width.
-            let mut popped = 0;
-            while out.last().is_some_and(|l| is_key_material(l) && (popped == 0 || l.trim().len() >= 40)) {
-                out.pop();
-                popped += 1;
+            // The line right above END may be short (a key's last line): it
+            // goes when it is base64 or the line above it is key material,
+            // whatever its prefix. The lines above it are full width.
+            let mut start = out.len();
+            if let Some(last) = start.checked_sub(1) {
+                let above = last.checked_sub(1).is_some_and(|k| is_key_line(out[k]));
+                if above || is_key_line(out[last]) || is_key_tail(out[last]) {
+                    start = last;
+                }
             }
-            if popped > 0 {
+            while start > 0 && is_key_line(out[start - 1]) {
+                start -= 1;
+            }
+            if start < out.len() {
+                out.truncate(start);
                 out.push(secret_scan::REDACTED);
                 i += 1;
                 continue;
@@ -267,13 +368,19 @@ fn withhold_key_blocks(text: &str) -> String {
     out.join("\n")
 }
 
-/// Remove secrets from `texts` before they are stored. Every line goes
-/// through `redact_line`; then the guard's scanner (`text_files`,
-/// `scan_collected`) reads them all, and a line it still flags is redacted
-/// again or, when the redactor finds nothing on it, withheld whole. A private
-/// key is withheld whole, header to END ([`withhold_key_blocks`]). Repeats
-/// until the scanner finds nothing (its report is capped per scan).
+/// Remove secrets from `texts` before they are stored, as far as the guard's
+/// rules recognise them: a private key is withheld whole, header to END
+/// ([`withhold_key_blocks`]); then every line goes through `redact_line`,
+/// the guard's scanner (`text_files`, `scan_collected`) reads them all, and
+/// a line it still flags is redacted again or, when the redactor finds
+/// nothing on it, withheld whole. Repeats until the scanner finds nothing
+/// (its report is capped per scan). Both read one line at a time, so a
+/// secret spread over lines (an unquoted YAML value on the next line, a
+/// base64-encoded Kubernetes secret) can pass.
 pub fn scrub(texts: &mut [String], known: &[KnownSecret]) {
+    // Keys go first, before `redact_line` reads their lines: a redaction
+    // inside a key's last line would hide it from the END-line cleanup.
+    texts.iter_mut().for_each(|t| *t = withhold_key_blocks(t));
     // Each pass replaces at least one flagged line with a bare marker the
     // scanner can't flag again, so this ends; the bound is a backstop.
     let max_passes = texts.iter().map(|t| t.split('\n').count()).sum::<usize>() + 1;
@@ -398,18 +505,21 @@ pub fn latest(db: &Db, mission_id: &str) -> AppResult<Option<MissionFindings>> {
 }
 
 /// Run a `submit_findings` call: check it, resolve its evidence in this
-/// thread, scrub every text, price the mission and store the report. `Err`
-/// is the tool's failure result, with nothing stored.
-pub fn submit(
-    db: &Db,
+/// thread, scrub every text, price the mission and store the report. `lock`
+/// gives the database, locked; it is held to read the thread's tool rows and
+/// again to store the report, never while the texts are scrubbed. `Ok` is
+/// the stored row and how many reports came before it; `Err` is the tool's
+/// failure result, with nothing stored.
+pub fn submit<G: Deref<Target = Db>>(
+    lock: impl Fn() -> G,
     known: &[KnownSecret],
     mission_id: &str,
     workspace_id: &str,
     thread_id: &str,
     input: &Value,
-) -> Result<MissionFindingsRow, String> {
+) -> Result<(MissionFindingsRow, i64), String> {
     let input = parse_input(input)?;
-    let rows = db.list_chat_tool_rows(thread_id).map_err(|e| format!("Couldn't read this conversation's tool calls: {e}"))?;
+    let rows = lock().list_chat_tool_rows(thread_id).map_err(|e| format!("Couldn't read this conversation's tool calls: {e}"))?;
     let mut evidence = resolve_evidence(&input.evidence, &rows).map_err(|bad| {
         format!(
             "Nothing was stored. {}: {}. Use the ids of tool calls made in this conversation.",
@@ -432,12 +542,13 @@ pub fn submit(
     let steps: Vec<String> = texts.by_ref().take(input.steps.len()).collect();
     let not_checked: Vec<String> = texts.by_ref().take(input.not_checked.len()).collect();
     for e in evidence.iter_mut() {
+        // Cut only once scrubbed: the scanner read the whole text.
         let command = texts.next().unwrap_or_default();
-        e.command = e.command.as_ref().map(|_| command);
-        // Cut only once scrubbed: the scanner read the whole result.
+        e.command = e.command.as_ref().map(|_| head(&command, MAX_COMMAND_CHARS));
         e.output = tail(&texts.next().unwrap_or_default());
     }
 
+    let db = lock();
     let (cost, priced, unpriced) =
         db.mission_spend_so_far(mission_id).map_err(|e| format!("Couldn't read the mission's spend: {e}"))?;
     let cost_usd = (priced > 0 || unpriced.is_empty()).then_some(cost);
@@ -457,7 +568,8 @@ pub fn submit(
         created_at: chrono::Utc::now().to_rfc3339(),
     };
     db.insert_mission_findings(&row).map_err(|e| format!("Couldn't store the findings: {e}"))?;
-    Ok(row)
+    let earlier = db.latest_mission_findings(mission_id).ok().flatten().map(|(_, n)| n).unwrap_or(0);
+    Ok((row, earlier))
 }
 
 /// A report's list as stored (lists of strings and plain structs always serialize).
@@ -531,6 +643,14 @@ mod tests {
             assert!(err.contains(key) && err.contains("at most 20"), "{err}");
         }
         assert!(parse_input(&json!({ "verdict": "works", "summary": "x", "steps": [1] })).is_err());
+        // Each step and not-checked line is at most 500 characters.
+        let at_cap = "é".repeat(MAX_ITEM_CHARS);
+        let over = format!("{at_cap}x");
+        for key in ["steps", "not_checked"] {
+            let err = parse_input(&json!({ "verdict": "works", "summary": "x", key: ["ok", over] })).unwrap_err();
+            assert!(err.contains(key) && err.contains("item 2") && err.contains("at most 500"), "{err}");
+            assert!(parse_input(&json!({ "verdict": "works", "summary": "x", key: [at_cap] })).is_ok());
+        }
         let ok = parse_input(&json!({ "verdict": "couldnt_test", "summary": " x ", "evidence": ["a", "a", "b"] })).unwrap();
         assert_eq!((ok.summary.as_str(), ok.evidence), ("x", vec!["a".to_string(), "b".to_string()]));
     }
@@ -548,7 +668,7 @@ mod tests {
         tool(&d, &other.id, json!({ "callId": "c9", "toolName": "read_file", "result": "elsewhere" }));
 
         let input = json!({ "verdict": "broken", "summary": "Tests fail.", "evidence": ["c1", "c2"] });
-        let row = submit(&d, &[], &m.id, "w1", &thread, &input).unwrap();
+        let row = submit(|| &d, &[], &m.id, "w1", &thread, &input).unwrap().0;
         let report = latest(&d, &m.id).unwrap().unwrap().report;
         assert_eq!(report.id, row.id);
         let c1 = &report.evidence[0];
@@ -560,7 +680,7 @@ mod tests {
         assert_eq!((c2.tool.as_str(), c2.command.as_deref(), c2.output.as_str()), ("read_file", None, "fn main() {}"));
 
         let bad = json!({ "verdict": "works", "summary": "x", "evidence": ["c1", "nope", "c9"] });
-        let err = submit(&d, &[], &m.id, "w1", &thread, &bad).unwrap_err();
+        let err = submit(|| &d, &[], &m.id, "w1", &thread, &bad).unwrap_err();
         assert!(err.contains("nope, c9") && !err.contains("c1,"), "{err}");
         let kept = latest(&d, &m.id).unwrap().unwrap();
         assert_eq!((kept.report.id, kept.earlier), (row.id, 0), "nothing was stored");
@@ -583,7 +703,7 @@ mod tests {
             "result": format!("ok\nGITHUB_TOKEN={token}\nusing {mine}\ndone"), "outcome": "ok", "exitCode": 0 }));
         let known = [KnownSecret::new("your Anthropic API key", mine.clone())];
         let input = json!({ "verdict": "works", "summary": format!("It works with {token}"), "evidence": ["c1"] });
-        let row = submit(&d, &known, &m.id, "w1", &thread, &input).unwrap();
+        let row = submit(|| &d, &known, &m.id, "w1", &thread, &input).unwrap().0;
         for stored in [&row.summary, &row.evidence_json] {
             assert!(!stored.contains(&token) && !stored.contains(&mine), "{stored}");
             assert!(stored.contains(secret_scan::REDACTED), "{stored}");
@@ -643,12 +763,192 @@ mod tests {
         tool(&d, &thread, json!({ "callId": "c1", "toolName": "run_command", "toolInput": { "command": "cat id_rsa" },
             "result": output, "outcome": "ok", "exitCode": 0 }));
         let input = json!({ "verdict": "works", "summary": "x", "evidence": ["c1"] });
-        let row = submit(&d, &[], &m.id, "w1", &thread, &input).unwrap();
+        let row = submit(|| &d, &[], &m.id, "w1", &thread, &input).unwrap().0;
         for line in &body {
             assert!(!row.evidence_json.contains(line.as_str()), "{}", row.evidence_json);
         }
         let e = &latest(&d, &m.id).unwrap().unwrap().report.evidence[0];
         assert_eq!(e.output, format!("$ cat id_rsa\n{}\nexit 0", secret_scan::REDACTED));
+    }
+
+    /// A synthetic private key's lines, built here so no key-shaped text
+    /// sits in the repo: `kind`'s header, `n` full body lines, a short last
+    /// line and the END line.
+    fn fake_key(kind: &str, n: usize) -> Vec<String> {
+        let label = if kind.is_empty() { String::new() } else { format!("{kind} ") };
+        let mut key = vec![format!("-----BEGIN {label}{}", "PRIVATE KEY-----")];
+        key.extend((0..n).map(|i| format!("{i:02}{}", "U3ludGhldGljS2V5Qm9keQ".repeat(3))[..64].to_string()));
+        key.push("Qm9keQ==".to_string());
+        key.push(format!("-----END {label}PRIVATE KEY-----"));
+        key
+    }
+
+    /// The body lines of a [`fake_key`].
+    fn body(key: &[String]) -> &[String] {
+        &key[1..key.len() - 1]
+    }
+
+    /// `read_file`'s view of `lines` from line `first` on.
+    fn numbered(lines: &[String], first: usize) -> String {
+        crate::chat_engine::number_lines(lines.iter().map(String::as_str), first)
+    }
+
+    /// `text` scrubbed as [`submit`] scrubs it; none of `key`'s body is left.
+    fn scrubbed(text: &str, key: &[String]) -> String {
+        let mut texts = vec![text.to_string()];
+        scrub(&mut texts, &[]);
+        for line in body(key).iter().filter(|l| !l.is_empty()) {
+            assert!(!texts[0].contains(line.as_str()), "{line} reached the table:\n{}", texts[0]);
+        }
+        texts.remove(0)
+    }
+
+    #[test]
+    fn a_numbered_key_from_read_file_is_withheld() {
+        let r = secret_scan::REDACTED;
+        let key = fake_key("RSA", 25);
+        let file: Vec<String> = [vec!["# deploy key".to_string()], key.clone(), vec!["# end".to_string()]].concat();
+        let last = numbered(&file[file.len() - 1..], file.len());
+        assert_eq!(scrubbed(&numbered(&file, 1), &key), format!("     1\t# deploy key\n{r}\n{last}"));
+
+        // A window that starts mid-key: the material above END goes.
+        assert_eq!(scrubbed(&numbered(&file[10..], 11), &key), format!("{r}\n{last}"));
+
+        // An encrypted key: its `Proc-Type:` and `DEK-Info:` lines first.
+        let mut enc = fake_key("RSA", 20);
+        let dek = ["DEK-Info: AES-128-CBC,", "0123456789ABCDEF0123456789ABCDEF"].concat();
+        enc.splice(1..1, ["Proc-Type: 4,ENCRYPTED".to_string(), dek, String::new()]);
+        assert_eq!(scrubbed(&numbered(&enc, 1), &enc[3..]), r);
+
+        // A PGP key: a blank line between its header and its body.
+        let mut pgp = fake_key("PGP", 20);
+        pgp[0] = format!("-----BEGIN PGP {}", "PRIVATE KEY BLOCK-----");
+        let end = pgp.len() - 1;
+        pgp[end] = "-----END PGP PRIVATE KEY BLOCK-----".to_string();
+        pgp.splice(1..1, [String::new()]);
+        pgp.insert(end + 1, "=SyNt".to_string());
+        assert_eq!(scrubbed(&format!("gpg ok\n{}", numbered(&pgp, 1)), &pgp), format!("gpg ok\n{r}"));
+    }
+
+    #[test]
+    fn a_yaml_block_key_read_with_read_file_is_withheld() {
+        let key = fake_key("EC", 25);
+        let mut file = vec!["app:".to_string(), "  tls_key: |".to_string()];
+        file.extend(key.iter().map(|l| format!("    {l}")));
+        file.push("  port: 8080".to_string());
+        let shown = numbered(&file, 1);
+        let last = numbered(&file[file.len() - 1..], file.len());
+        let r = secret_scan::REDACTED;
+        assert_eq!(scrubbed(&shown, &key), format!("     1\tapp:\n     2\t  tls_key: |\n{r}\n{last}"));
+    }
+
+    #[test]
+    fn a_key_on_diff_lines_is_withheld() {
+        let old = fake_key("OPENSSH", 25);
+        let new = fake_key("RSA", 25);
+        let mut diff = vec!["diff --git a/deploy/id b/deploy/id".to_string(), "@@ -1,27 +1,27 @@".to_string()];
+        diff.extend(old.iter().map(|l| format!("-{l}")));
+        diff.extend(new.iter().map(|l| format!("+{l}")));
+        diff.push(" trailing context".to_string());
+        let shown = diff.join("\n");
+        let r = secret_scan::REDACTED;
+        let want = format!("diff --git a/deploy/id b/deploy/id\n@@ -1,27 +1,27 @@\n{r}\n{r}\n trailing context");
+        assert_eq!(scrubbed(&shown, &[old.clone(), new].concat()), want);
+        // `git show` of only the removed key, from mid-key.
+        let tail: Vec<String> = old[5..].iter().map(|l| format!("-{l}")).collect();
+        assert_eq!(scrubbed(&format!("{}\n done", tail.join("\n")), &old), format!("{r}\n done"));
+    }
+
+    #[test]
+    fn a_key_in_grep_output_is_withheld() {
+        let key = fake_key("", 25);
+        let r = secret_scan::REDACTED;
+        let after = "deploy/notes.txt:3:ok";
+        // `grep -rn . deploy/`: `path:N:` on every line.
+        let lines: Vec<String> = key.iter().enumerate().map(|(i, l)| format!("deploy/key.pem:{}:{l}", i + 1)).collect();
+        assert_eq!(scrubbed(&format!("{}\n{after}", lines.join("\n")), &key), format!("{r}\n{after}"));
+        // `grep -n . key.pem`: `N:`.
+        let lines: Vec<String> = key.iter().enumerate().map(|(i, l)| format!("{}:{l}", i + 1)).collect();
+        assert_eq!(scrubbed(&format!("{}\n{after}", lines.join("\n")), &key), format!("{r}\n{after}"));
+        // `grep -rn -A 30 BEGIN deploy/`: the match `path:N:`, its context `path-N-`.
+        let lines: Vec<String> = key
+            .iter()
+            .enumerate()
+            .map(|(i, l)| if i == 0 { format!("deploy/key-2.pem:1:{l}") } else { format!("deploy/key-2.pem-{}-{l}", i + 1) })
+            .collect();
+        assert_eq!(scrubbed(&format!("{}\n--\n{after}", lines.join("\n")), &key), format!("{r}\n--\n{after}"));
+        // `grep -n -B 5 END key.pem`: context from mid-key, no header.
+        let n = key.len();
+        let lines: Vec<String> =
+            (n - 6..n).map(|i| if i == n - 1 { format!("{}:{}", i + 1, key[i]) } else { format!("{}-{}", i + 1, key[i]) }).collect();
+        assert_eq!(scrubbed(&format!("{after}\n{}", lines.join("\n")), &key), format!("{after}\n{r}"));
+    }
+
+    #[test]
+    fn a_key_behind_a_prefix_nothing_strips_is_withheld() {
+        // `docker compose logs`: a prefix the strip doesn't know. The key's
+        // lines still end in 40 or more base64 characters.
+        let key = fake_key("RSA", 25);
+        let lines: Vec<String> = key.iter().map(|l| format!("web-1  | {l}")).collect();
+        let r = secret_scan::REDACTED;
+        let text = format!("web-1  | booting\n{}\nweb-1  | ready", lines.join("\n"));
+        assert_eq!(scrubbed(&text, &key), format!("web-1  | booting\n{r}\nweb-1  | ready"));
+        // From mid-key, its short last line included.
+        let text = format!("{}\nweb-1  | ready", lines[8..].join("\n"));
+        assert_eq!(scrubbed(&text, &key), format!("{r}\nweb-1  | ready"));
+    }
+
+    #[test]
+    fn a_quoted_key_in_the_summary_is_not_stored() {
+        let (_f, d) = db();
+        let (m, thread) = seed(&d, "test", "ephemeral");
+        let key = fake_key("RSA", 20);
+        let quoted: Vec<String> = key.iter().map(|l| format!("> {l}")).collect();
+        let nested: Vec<String> = key.iter().map(|l| format!("> > {l}")).collect();
+        let summary = format!("The deploy key is committed:\n{}\nRotate it.", quoted.join("\n"));
+        let input = json!({ "verdict": "broken", "summary": summary, "steps": [nested.join("\n")[..400].to_string()] });
+        let row = submit(|| &d, &[], &m.id, "w1", &thread, &input).unwrap().0;
+        let r = secret_scan::REDACTED;
+        assert_eq!(row.summary, format!("The deploy key is committed:\n{r}\nRotate it."));
+        assert_eq!(list(&row.steps_json), vec![r.to_string()], "a key cut short is withheld to its end");
+        for line in body(&key) {
+            assert!(!row.summary.contains(line.as_str()), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_numbered_key_above_the_tail_is_cut_only_once_scrubbed() {
+        let (_f, d) = db();
+        let (m, thread) = seed(&d, "test", "ephemeral");
+        // 50 body lines: the header falls outside the kept 40 lines.
+        let key = fake_key("RSA", 50);
+        let file: Vec<String> = [vec!["# id_rsa".to_string()], key.clone(), vec!["# end".to_string()]].concat();
+        tool(&d, &thread, json!({ "callId": "c1", "toolName": "read_file", "toolInput": { "path": "id_rsa" },
+            "result": numbered(&file, 1) }));
+        let row = submit(|| &d, &[], &m.id, "w1", &thread, &json!({ "verdict": "broken", "summary": "x", "evidence": ["c1"] }))
+            .unwrap()
+            .0;
+        let e = &Report::from(row).evidence[0];
+        // Scrubbed whole, then cut: the line above the key survives the cut,
+        // which it couldn't if the cut came first.
+        let last = numbered(&file[file.len() - 1..], file.len());
+        assert_eq!(e.output, format!("     1\t# id_rsa\n{}\n{last}", secret_scan::REDACTED));
+    }
+
+    #[test]
+    fn a_long_command_keeps_its_first_1000_characters() {
+        let (_f, d) = db();
+        let (m, thread) = seed(&d, "test", "ephemeral");
+        let command = format!("echo {}", "é".repeat(1_500));
+        tool(&d, &thread, json!({ "callId": "c1", "toolName": "run_command", "toolInput": { "command": command },
+            "result": "ok", "outcome": "ok", "exitCode": 0 }));
+        let row = submit(|| &d, &[], &m.id, "w1", &thread, &json!({ "verdict": "works", "summary": "x", "evidence": ["c1"] }))
+            .unwrap()
+            .0;
+        let stored = Report::from(row).evidence[0].command.clone().unwrap();
+        assert_eq!(stored.chars().count(), MAX_COMMAND_CHARS + 1);
+        assert!(stored.starts_with("echo é") && stored.ends_with("é…"), "{stored}");
+        assert_eq!(head("short", MAX_COMMAND_CHARS), "short");
     }
 
     #[test]
@@ -669,12 +969,12 @@ mod tests {
         let input = json!({ "verdict": "works", "summary": "x" });
         // Only unpriced spend: no dollar figure, the model named.
         d.record_token_spend_with_basis(&ev("mystery-model-9", 0.0), "talk", None, None, "unpriced", None).unwrap();
-        let only = submit(&d, &[], &m.id, "w1", &thread, &input).unwrap();
+        let only = submit(|| &d, &[], &m.id, "w1", &thread, &input).unwrap().0;
         assert_eq!(only.cost_usd, None, "never shown as $0");
         assert_eq!(list(&only.unpriced_json), vec!["mystery-model-9".to_string()]);
         // With priced spend too: its cost, and the unpriced model still named.
         d.record_token_spend_with_basis(&ev("claude-opus-5-5", 0.25), "talk", None, None, "computed", None).unwrap();
-        let mixed = Report::from(submit(&d, &[], &m.id, "w1", &thread, &input).unwrap());
+        let mixed = Report::from(submit(|| &d, &[], &m.id, "w1", &thread, &input).unwrap().0);
         assert!((mixed.cost_usd.unwrap() - 0.25).abs() < 1e-9);
         assert_eq!(mixed.unpriced, vec!["mystery-model-9".to_string()]);
     }
@@ -684,8 +984,10 @@ mod tests {
         let (_f, d) = db();
         let (m, thread) = seed(&d, "test", "ephemeral");
         assert!(latest(&d, &m.id).unwrap().is_none());
-        submit(&d, &[], &m.id, "w1", &thread, &json!({ "verdict": "broken", "summary": "first" })).unwrap();
-        let second = submit(&d, &[], &m.id, "w1", &thread, &json!({ "verdict": "works", "summary": "second" })).unwrap();
+        submit(|| &d, &[], &m.id, "w1", &thread, &json!({ "verdict": "broken", "summary": "first" })).unwrap();
+        let (second, earlier) =
+            submit(|| &d, &[], &m.id, "w1", &thread, &json!({ "verdict": "works", "summary": "second" })).unwrap();
+        assert_eq!(earlier, 1);
         let now = latest(&d, &m.id).unwrap().unwrap();
         assert_eq!((now.report.id.as_str(), now.report.verdict.as_str(), now.earlier), (second.id.as_str(), "works", 1));
         assert!(stored_message(&second, 1).contains("The earlier report is kept."));
@@ -704,7 +1006,7 @@ mod tests {
             let m = crate::mission::ensure_for_workspace(&db, &ws, "test", "ephemeral").unwrap();
             (m, db.create_chat_thread("w1", "t").unwrap().id)
         };
-        let row = submit(&d.lock(), &[], &m.id, "w1", &thread, &json!({ "verdict": "partly", "summary": "x" })).unwrap();
+        let row = submit(|| d.lock(), &[], &m.id, "w1", &thread, &json!({ "verdict": "partly", "summary": "x" })).unwrap().0;
         let procs = std::sync::Arc::new(crate::talk_procs::TalkProcs::new());
         crate::commands::archive_workspace_with(&d, &procs, "w1").unwrap();
         let db = d.lock();

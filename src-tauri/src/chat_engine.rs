@@ -3469,7 +3469,7 @@ fn read_file_head_from(file: std::fs::File) -> std::io::Result<(String, u64)> {
 /// `lines` as `read_file` shows them to the model: each led by its number,
 /// counting from `first`, right-aligned in six columns and then a tab (the
 /// `cat -n` layout), so the model can cite `path:line` and aim an edit.
-fn number_lines<'a>(lines: impl Iterator<Item = &'a str>, first: usize) -> String {
+pub(crate) fn number_lines<'a>(lines: impl Iterator<Item = &'a str>, first: usize) -> String {
     lines
         .enumerate()
         .map(|(i, line)| format!("{:>6}\t{line}", first + i))
@@ -5338,13 +5338,12 @@ impl ChatEngine {
             return ("submit_findings is only for a mission that ships nothing; nothing was stored.".to_string(), false);
         };
         let known = crate::secret_scan::known_secrets_from(&crate::settings::load_settings().unwrap_or_default());
-        let db = self.db.lock();
-        let row = match crate::findings::submit(&db, &known, mission_id, workspace_id, thread_id, input) {
-            Ok(row) => row,
-            Err(why) => return (why, false),
-        };
-        let earlier = db.latest_mission_findings(mission_id).ok().flatten().map(|(_, n)| n).unwrap_or(0);
-        drop(db);
+        // It locks the database only to read and to store, not to scrub.
+        let (row, earlier) =
+            match crate::findings::submit(|| self.db.lock(), &known, mission_id, workspace_id, thread_id, input) {
+                Ok(stored) => stored,
+                Err(why) => return (why, false),
+            };
         let _ = app.emit(crate::findings::FINDINGS_EVENT, &crate::findings::FindingsEvent {
             mission_id: row.mission_id.clone(),
             workspace_id: row.workspace_id.clone(),
