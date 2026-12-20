@@ -235,10 +235,14 @@ pub fn resolve_evidence(ids: &[String], rows: &[String]) -> Result<Vec<Evidence>
     }
 }
 
+/// A private key's header ([`secret_scan::PEM_HEADER`]), its spaces written
+/// as `+` too (form encoding).
+static KEY_HEADER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"-----BEGIN[ +](?:[A-Z0-9]+[ +])*PRIVATE[ +]KEY(?:[ +]BLOCK)?-----").unwrap());
 /// A private key's closing line (`-----END RSA PRIVATE KEY-----`), anywhere
-/// on its line.
+/// on its line, its spaces written as `+` too.
 static KEY_END: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----").unwrap());
+    LazyLock::new(|| Regex::new(r"-----END[ +](?:[A-Z0-9]+[ +])*PRIVATE[ +]KEY(?:[ +]BLOCK)?-----").unwrap());
 
 /// One layer of what a tool or a quote puts before a line's content:
 /// `read_file`'s and `cat -n`'s number and tab, `grep -n`'s `path:N:` and
@@ -250,13 +254,9 @@ static KEY_END: LazyLock<Regex> =
 static LINE_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"^(?:\s*\d+\t|[^:\n]*:\d+:|\d+[:-]|[^:\n]*?-\d+-|>+|[-+"']|\s+)"#).unwrap()
 });
-/// Key material right after a header in a string, its line break escaped
-/// once or more: `\n` in JSON, `\\n` in JSON inside a JSON string (an AWS
-/// `SecretString`, a container's env in `docker inspect`), `\r\n` too.
-static ESCAPED_INLINE_BODY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?:\\+[rn])+(?:Proc-Type:|[A-Za-z0-9+/=]{40,})").unwrap());
-/// An armor header (`Version: GnuPG v2`, `Comment: …`).
-static ARMOR_HEADER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9-]*: ").unwrap());
+/// An armor header (`Version: GnuPG v2`, `Comment: …`; `Version:+GnuPG` in
+/// form encoding).
+static ARMOR_HEADER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9-]*:[ +]").unwrap());
 /// The most [`LINE_PREFIX`] layers read off one line (`a.diff:12:+> …`).
 const PREFIX_LAYERS: usize = 16;
 /// A full line of key material: at least this many base64 characters.
@@ -301,14 +301,13 @@ fn is_key_tail(line: &str) -> bool {
 
 /// Whether the header ending at byte `end` of `lines[i]` opens a key rather
 /// than naming one (code, prose): key material follows it on its line
-/// (`…-----\nMIIEv…` in JSON or YAML, escaped twice or more as in
-/// [`ESCAPED_INLINE_BODY`], or after a space), or on the first line below it
-/// that isn't blank or an armor header, within [`KEY_LOOKAHEAD`]. A key that
-/// opens inline is withheld with its whole line, through an END on it or
-/// below it, or to the end of the text.
+/// (`…-----\nMIIEv…` in JSON or YAML, or after a space), or on the first
+/// line below it that isn't blank or an armor header, within
+/// [`KEY_LOOKAHEAD`]. `lines` are read through [`header_view`], so a line
+/// break or a character escaped in a string counts as itself.
 fn opens_key(lines: &[&str], i: usize, end: usize) -> bool {
     let rest = &lines[i][end..];
-    if secret_scan::PEM_INLINE_BODY.is_match(lines[i]) || ESCAPED_INLINE_BODY.is_match(rest) || is_key_line(rest) {
+    if secret_scan::PEM_INLINE_BODY.is_match(lines[i]) || is_key_line(rest) {
         return true;
     }
     for line in lines.iter().skip(i + 1).take(KEY_LOOKAHEAD) {
@@ -323,34 +322,56 @@ fn opens_key(lines: &[&str], i: usize, end: usize) -> bool {
     false
 }
 
+/// Whether the first header on `line` opens a key ([`opens_key`]), `below`
+/// the lines after it: `Some(true)` when its END is on `line` too,
+/// `Some(false)` when it isn't. The line is read through
+/// [`secret_scan::unescaped`], so a key whose line breaks a string escaped
+/// (`\n`, `\\n`, `\r\n`, `\u000a`, `%0A`, `&#10;`) reads as lines, and its
+/// escaped `+`, `/` and `=` as base64.
+fn header_view(line: &str, below: &[&str]) -> Option<bool> {
+    if !line.contains("BEGIN") {
+        return None;
+    }
+    let view = secret_scan::unescaped(line);
+    let h = KEY_HEADER.find(&view)?;
+    let before = &view[..h.start()];
+    let k = before.matches('\n').count();
+    let line_start = before.rfind('\n').map_or(0, |p| p + 1);
+    let run: Vec<&str> = view.split('\n').chain(below.iter().take(KEY_LOOKAHEAD).copied()).collect();
+    opens_key(&run, k, h.end() - line_start).then(|| KEY_END.is_match(&view[h.end()..]))
+}
+
+/// A line holding a key's END, read through [`secret_scan::unescaped`].
+fn is_key_end(line: &str) -> bool {
+    line.contains("END") && KEY_END.is_match(&secret_scan::unescaped(line))
+}
+
 /// `text` with every private key withheld as one [`secret_scan::REDACTED`]
 /// line. The scanner flags a key by its header alone, and only with nothing
 /// but space or a quote before its key material, so this doesn't lean on it.
 /// Lines are read past the prefixes tools and quotes put on them
 /// ([`line_content`]: `read_file`'s numbers, `grep -n`, a diff's markers, a
-/// quote's `>`, a YAML block's indentation). A header that opens a key
-/// ([`opens_key`]), anywhere on its line, is withheld through its END line,
-/// or to the end of the text when there is none. A key whose header isn't in
-/// the text (output that starts mid-key) loses the key material above its
-/// END line.
+/// quote's `>`, a YAML block's indentation), and past the escapes a string
+/// puts in them ([`header_view`]). A header that opens a key, anywhere on its
+/// line, is withheld through its END line, or to the end of the text when
+/// there is none. A key whose header isn't in the text (output that starts
+/// mid-key) loses the key material above its END line.
 fn withhold_key_blocks(text: &str) -> String {
     let lines: Vec<&str> = text.split('\n').collect();
     let mut out: Vec<&str> = Vec::with_capacity(lines.len());
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
-        if let Some(h) = secret_scan::PEM_HEADER.find(line) {
-            if opens_key(&lines, i, h.end()) {
-                i = if KEY_END.is_match(&line[h.end()..]) {
-                    i + 1
-                } else {
-                    lines[i + 1..].iter().position(|l| KEY_END.is_match(l)).map_or(lines.len(), |p| i + p + 2)
-                };
-                out.push(secret_scan::REDACTED);
-                continue;
-            }
+        if let Some(end_on_line) = header_view(line, &lines[i + 1..]) {
+            i = if end_on_line {
+                i + 1
+            } else {
+                lines[i + 1..].iter().position(|l| is_key_end(l)).map_or(lines.len(), |p| i + p + 2)
+            };
+            out.push(secret_scan::REDACTED);
+            continue;
         }
-        if KEY_END.is_match(line) && !secret_scan::PEM_HEADER.is_match(line) {
+        if KEY_END.is_match(line) && !KEY_HEADER.is_match(line) {
             // The line right above END may be short (a key's last line): it
             // goes when it is base64 or the line above it is key material,
             // whatever its prefix. The lines above it are full width.
@@ -934,6 +955,57 @@ mod tests {
         // Cut before its END: withheld to the end of the text.
         let cut = json_string(&json_string(&key[..12].join("\n")));
         assert_eq!(scrubbed(&format!("before\n\"value\": {cut}\nmore output"), &key), format!("before\n{r}"));
+    }
+
+    /// `s` percent-encoded but for `A-Za-z0-9-_.~`, a space as `+` when `form`.
+    fn url_encoded(s: &str, form: bool) -> String {
+        s.bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+                b' ' if form => "+".to_string(),
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_key_with_its_line_breaks_escaped_other_ways_is_withheld() {
+        // A `+` and a `/` within each body line's first 40 characters, as
+        // in about half of real keys.
+        let mut key = fake_key("RSA", 25);
+        let short = key.len() - 2;
+        for l in &mut key[1..short] {
+            l.replace_range(8..9, "+");
+            l.replace_range(20..21, "/");
+        }
+        let pem = key.join("\n") + "\n";
+        let r = secret_scan::REDACTED;
+        let encodings = [
+            ("JSON \\u000a", json_string(&pem).replace("\\n", "\\u000a")),
+            ("JSON in JSON \\\\u000a", json_string(&json_string(&pem).replace("\\n", "\\u000a"))),
+            ("URL %0A", url_encoded(&pem, false)),
+            ("URL %0D%0A", url_encoded(&key.join("\r\n"), false)),
+            ("form", url_encoded(&pem, true)),
+            ("HTML &#10;", pem.replace('\n', "&#10;")),
+            ("HTML &#13;&#x0A;", key.join("\r\n").replace('\r', "&#13;").replace('\n', "&#x0A;")),
+            (".NET \\u002B", json_string(&pem).replace('+', "\\u002B")),
+        ];
+        for (name, value) in &encodings {
+            // The mutation check: the `\n` rule alone misses each of them.
+            assert!(!secret_scan::PEM_INLINE_BODY.is_match(value), "{name}");
+            let text = format!("before\nkey={value}\nafter");
+            assert!(scan_texts(&[text.clone()], &[]).findings.iter().any(|f| f.rule == "private-key"), "{name}");
+            assert_eq!(scrubbed(&text, &key), format!("before\n{r}\nafter"), "{name}");
+        }
+        // Cut before its END: withheld to the end of the text.
+        let cut = url_encoded(&key[..12].join("\n"), true);
+        assert_eq!(withhold_key_blocks(&format!("before\nkey={cut}\nmore output")), format!("before\n{r}"));
+        // A header that names a key, encoded alike, is left alone.
+        let named = format!("{}\nsee docs/keys.md\n", key[0]);
+        for value in [json_string(&named).replace("\\n", "\\u000a"), url_encoded(&named, true), named.replace('\n', "&#10;")] {
+            let text = format!("before\nkey={value}\nafter");
+            assert_eq!(withhold_key_blocks(&text), text);
+        }
     }
 
     #[test]
