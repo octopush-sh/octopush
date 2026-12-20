@@ -58,7 +58,9 @@ pub enum TermEvent {
     /// The daemon finished replaying scrollback for this attachment: every
     /// `Data` after this is live output. Daemons that predate the marker never
     /// send it — see `pty_manager::start_reader_thread` for the fail-safe.
-    ReplayDone,
+    /// `next_seq` is the seq live output starts at, so the replay covered
+    /// every seq below it; `None` from a daemon that predates it (#1746).
+    ReplayDone { next_seq: Option<u64> },
     /// The connection to the daemon was re-established and this subscriber
     /// is being attached to it again (#1743): every `Data` until the next
     /// `ReplayDone` is history, the output missed while the connection was
@@ -1178,7 +1180,7 @@ fn run_reader(
                     let job = parse_foreground_job(&v);
                     TermEvent::Foreground { busy, command, job }
                 }
-                Some("replay_done") => TermEvent::ReplayDone,
+                Some("replay_done") => TermEvent::ReplayDone { next_seq: v["next_seq"].as_u64() },
                 _ => continue,
             };
 
@@ -1192,7 +1194,7 @@ fn run_reader(
                 TermEvent::Data { seq, .. } => Some(*seq),
                 _ => None,
             };
-            let replay_done = matches!(event, TermEvent::ReplayDone);
+            let replay_done = matches!(event, TermEvent::ReplayDone { .. });
             let mut ev_map = events.lock();
             if let Some(sub) = ev_map.get_mut(&id) {
                 if sub.drops(&event) {
@@ -1474,7 +1476,7 @@ mod tests {
                 Ok(TermEvent::Foreground { .. }) => {
                     // Foreground busy transitions — not under test here.
                 }
-                Ok(TermEvent::ReplayDone) | Ok(TermEvent::Reattaching { .. }) => {
+                Ok(TermEvent::ReplayDone { .. }) | Ok(TermEvent::Reattaching { .. }) => {
                     // Replay markers — not under test here.
                 }
                 Err(_) => {}
@@ -1747,7 +1749,7 @@ mod tests {
                 matches!(reattaching.as_slice(), [TermEvent::Reattaching { marked: true }]),
                 "expected one re-attach, told its replay's end is marked: {events:?}"
             );
-            let dones = events.iter().filter(|e| matches!(e, TermEvent::ReplayDone)).count();
+            let dones = events.iter().filter(|e| matches!(e, TermEvent::ReplayDone { .. })).count();
             assert_eq!(dones, 1, "expected one replay_done per pane per heal: {events:?}");
         }
     }
@@ -1838,7 +1840,7 @@ mod tests {
         daemon.kill().ok();
 
         let reattaching = got.iter().position(|e| matches!(e, TermEvent::Reattaching { .. }));
-        let done = got.iter().position(|e| matches!(e, TermEvent::ReplayDone));
+        let done = got.iter().position(|e| matches!(e, TermEvent::ReplayDone { .. }));
         assert!(reattaching.is_some(), "the pane was never told it is re-attaching: {got:?}");
         assert!(done > reattaching, "no replay_done after the re-attach");
         assert!(
@@ -1910,7 +1912,7 @@ mod tests {
         let dones: Vec<usize> = got
             .iter()
             .enumerate()
-            .filter(|(_, e)| matches!(e, TermEvent::ReplayDone))
+            .filter(|(_, e)| matches!(e, TermEvent::ReplayDone { .. }))
             .map(|(i, _)| i)
             .collect();
         assert_eq!(dones.len(), 1, "expected exactly one replay_done: {got:?}");

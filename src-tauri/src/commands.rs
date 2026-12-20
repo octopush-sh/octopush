@@ -82,9 +82,10 @@ pub async fn create_session(
 
     // Build a token scanner hook wired to the shared TokenEngine. `scan_and_record`
     // gates on the daemon `seq` so a reattach's replayed scrollback isn't re-counted.
-    let db_for_hook = std::sync::Arc::clone(&state.db);
+    // One engine for the hook's life: a disk-log replay's chunks all reach
+    // the same one, which holds its usage lines until the replay ends (#1799).
+    let engine = crate::token_engine::TokenEngine::new(std::sync::Arc::clone(&state.db));
     let scanner_hook: crate::pty_manager::OutputHook = Box::new(move |sid, out| {
-        let engine = crate::token_engine::TokenEngine::new(std::sync::Arc::clone(&db_for_hook));
         engine.scan_output(sid, out);
     });
 
@@ -4995,7 +4996,9 @@ fn terminal_session_options(
     // Names the terminal to `octopush-mcp hook` (Claude Code hooks, #287).
     env.insert(crate::claude_hooks::TERMINAL_ENV.to_string(), id.clone());
 
-    let db_for_hook = std::sync::Arc::clone(&state.db);
+    // One engine for the hook's life: a disk-log replay's chunks all reach
+    // the same one, which holds its usage lines until the last (#1799).
+    let engine = crate::token_engine::TokenEngine::new(std::sync::Arc::clone(&state.db));
     // Logbook: resolve the terminal's workspace once, then beat coalesced PTY
     // activity from the output hook — throttled to ≤1 write/min per terminal
     // (record_activity coalesces into one span, so a beat a minute keeps a live
@@ -5018,10 +5021,9 @@ fn terminal_session_options(
     let db_for_activity = std::sync::Arc::clone(&state.db);
     let last_beat = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
     let scanner_hook: crate::pty_manager::OutputHook = Box::new(move |sid, out| {
-        let engine =
-            crate::token_engine::TokenEngine::new(std::sync::Arc::clone(&db_for_hook));
         engine.scan_output(sid, out);
-        if let Some(ws) = &ws_for_activity {
+        let chunk = matches!(out, crate::pty_manager::Output::Data { .. });
+        if let Some(ws) = ws_for_activity.as_ref().filter(|_| chunk) {
             let now = chrono::Utc::now().timestamp();
             let prev = last_beat.load(std::sync::atomic::Ordering::Relaxed);
             if now - prev >= 60 {
@@ -5155,9 +5157,10 @@ fn restart_session_if_unheld(
     }
     let mut env = run_terminal_env(&guard, &session.agent.model);
     env.extend(barrier);
-    let db_for_hook = std::sync::Arc::clone(&state.db);
+    // One engine for the hook's life (#1799).
+    let engine = crate::token_engine::TokenEngine::new(std::sync::Arc::clone(&state.db));
     let scanner_hook: crate::pty_manager::OutputHook = Box::new(move |sid, out| {
-        crate::token_engine::TokenEngine::new(std::sync::Arc::clone(&db_for_hook)).scan_output(sid, out);
+        engine.scan_output(sid, out);
     });
     state.pty.lock().restart_judged(
         app.clone(),
