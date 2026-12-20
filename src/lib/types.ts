@@ -386,12 +386,32 @@ export interface PtyReattachedEvent {
  *  terminal holds in its shell. `unwrapped`: `shell`, as the OS says the
  *  terminal's shell process runs it, has startup files the barrier doesn't
  *  wrap, so they can move its folder off the front of PATH. Sent once per
- *  shell process and attachment; later slices add more states. */
-export interface PtyBarrierEvent {
+ *  shell process and attachment. */
+export interface PtyBarrierUnwrappedEvent {
   sessionId: string;
   state: "unwrapped";
   shell: string;
 }
+
+/** What a ship-nothing terminal's shell proved about the process barrier
+ *  once its startup files ran (#1787, `ship_barrier::Proof`). */
+export type PtyBarrierState = "proven" | "fell" | "unproven" | "replaced";
+
+/** `pty://barrier` (#1787): terminal `sessionId`'s proof changed to `state`.
+ *  `missing` says what a `fell` shell lacks, in words; `pushHeld` whether a
+ *  `git push` is still refused there; `late` that a `proven` came after
+ *  `unproven`. The pane writes one line for it; it never spawns or restarts
+ *  anything. */
+export interface PtyBarrierProofEvent {
+  sessionId: string;
+  state: PtyBarrierState;
+  missing?: string;
+  pushHeld: boolean;
+  late: boolean;
+}
+
+/** Every `pty://barrier` payload, told apart by `state`. */
+export type PtyBarrierEvent = PtyBarrierUnwrappedEvent | PtyBarrierProofEvent;
 
 /** Why a terminal wants the user: `idle` from the daemon's heuristic, or from
  *  Claude Code's own hooks (#287) `permission` (a tool use to approve) or

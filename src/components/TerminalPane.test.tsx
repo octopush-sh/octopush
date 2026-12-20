@@ -240,7 +240,7 @@ vi.mock("../lib/claudeWaiting", async (importOriginal) => ({
 
 // ─── Import component after mocks ─────────────────────────────────
 
-const { TerminalPane, RESTARTED_NOTE, HEADER_GLIDE_MS, barrierNote } = await import("./TerminalPane");
+const { TerminalPane, RESTARTED_NOTE, HEADER_GLIDE_MS, barrierLine, barrierNote } = await import("./TerminalPane");
 const { useTerminalPrefs, TERMINAL_DEFAULTS } = await import("../stores/terminalPrefsStore");
 const { useTerminalsStore } = await import("../stores/terminalsStore");
 
@@ -1068,6 +1068,102 @@ describe("TerminalPane — restarted behind the barrier", () => {
     expect(xtermHoisted.last!.writeln).toHaveBeenCalledTimes(5);
     expect(mockIpc.spawnOrAttachTerminal).toHaveBeenCalledTimes(1);
     expect(onSpawn).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("TerminalPane — the barrier's proof (#1787)", () => {
+  const barrier = (sessionId: string, state: string, extra: Record<string, unknown> = {}) =>
+    act(() => emitEvent("pty://barrier", { sessionId, state, pushHeld: true, late: false, ...extra }));
+
+  it("writes each state's line once, for this terminal only, and nothing for a proven shell", async () => {
+    const onSpawn = vi.fn();
+    render(
+      <TerminalPane terminalId="t-proof" workspaceId="ws-test" workspacePath="/ws" label="Main" shown focused onSpawn={onSpawn} />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const term = xtermHoisted.last!;
+    barrier("another-terminal", "unproven");
+    barrier("t-proof", "proven");
+    expect(term.writeln).not.toHaveBeenCalled();
+    barrier("t-proof", "unproven");
+    barrier("t-proof", "unproven");
+    expect(term.writeln).toHaveBeenCalledTimes(1);
+    expect(String(term.writeln.mock.calls[0][0])).toContain("[process barrier not proven: this shell hasn't reported after its startup files.");
+    barrier("t-proof", "proven", { late: true });
+    expect(term.writeln).toHaveBeenCalledTimes(2);
+    expect(String(term.writeln.mock.calls[1][0])).toContain("[process barrier proven.]");
+    // A proof only writes its line: it never spawns or attaches again.
+    expect(mockIpc.spawnOrAttachTerminal).toHaveBeenCalledTimes(1);
+    expect(onSpawn).toHaveBeenCalledTimes(1);
+  });
+
+  it("starts again after a restart, which is a new shell", async () => {
+    render(<TerminalPane terminalId="t-proof-2" workspaceId="ws-test" workspacePath="/ws" label="Main" shown focused />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const term = xtermHoisted.last!;
+    barrier("t-proof-2", "replaced");
+    act(() => emitEvent("pty://restarted", { sessionId: "t-proof-2", cwd: "/ws" }));
+    barrier("t-proof-2", "replaced");
+    const lines = term.writeln.mock.calls.map((c: unknown[]) => String(c[0]));
+    expect(lines.filter((l: string) => l.includes("replaced by another program"))).toHaveLength(2);
+  });
+
+  it("writes the verdict again in a pane opened again on the same shell", async () => {
+    const missing = "its PATH doesn't start with the shims";
+    const open = async () => {
+      const view = render(<TerminalPane terminalId="t-again" workspaceId="ws-test" workspacePath="/ws" label="Main" shown focused />);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      return { view, term: xtermHoisted.last! };
+    };
+    const first = await open();
+    barrier("t-again", "fell", { missing });
+    expect(first.term.writeln).toHaveBeenCalledTimes(1);
+    first.view.unmount();
+    mockIpc.spawnOrAttachTerminal.mockResolvedValueOnce({ mode: "Reattached" } as never);
+    const again = await open();
+    // The backend tells the new pane once more (`Ledger::rewatch`).
+    barrier("t-again", "fell", { missing });
+    barrier("t-again", "fell", { missing });
+    expect(again.term.writeln).toHaveBeenCalledTimes(1);
+    expect(String(again.term.writeln.mock.calls[0][0])).toContain(`[process barrier not held: after this shell's startup files, ${missing}.`);
+  });
+
+  it("says what a fallen shell lacks, and whether git push still holds", () => {
+    const fell = { sessionId: "t", state: "fell", missing: "its PATH doesn't start with the shims and 1 token is still set", late: false } as const;
+    expect(barrierLine({ ...fell, pushHeld: true })).toBe(
+      "[process barrier not held: after this shell's startup files, its PATH doesn't start with the shims and 1 token is still set. git push is still refused; gh and the publish and deploy tools may run unchecked here.]",
+    );
+    expect(barrierLine({ ...fell, pushHeld: false })).toContain("git push, gh and the publish and deploy tools may run unchecked here.]");
+    expect(barrierLine({ sessionId: "t", state: "proven", pushHeld: true, late: false })).toBeNull();
+    expect(barrierLine({ sessionId: "t", state: "replaced", pushHeld: false, late: false })).toBe(
+      "[process barrier not proven: this terminal's shell was replaced by another program.]",
+    );
+  });
+
+  it("shows an unwrapped shell's line and its proof's line side by side", async () => {
+    render(<TerminalPane terminalId="t-both" workspaceId="ws-test" workspacePath="/ws" label="Main" shown focused />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const term = xtermHoisted.last!;
+    act(() => emitEvent("pty://barrier", { sessionId: "t-both", state: "unwrapped", shell: "bash" }));
+    barrier("t-both", "unproven");
+    act(() => emitEvent("pty://barrier", { sessionId: "t-both", state: "unwrapped", shell: "bash" }));
+    barrier("t-both", "unproven");
+    const lines = term.writeln.mock.calls.map((c: unknown[]) => String(c[0]));
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toContain(barrierNote("bash"));
+    expect(lines[1]).toContain("[process barrier not proven: this shell hasn't reported after its startup files.");
   });
 });
 
