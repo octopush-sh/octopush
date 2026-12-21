@@ -229,8 +229,8 @@ describe("ContextHeader", () => {
     // is refused (#1786): "terminal", since Talk's own bash holds it.
     const title = screen.getByTitle(/ships nothing/i).getAttribute("title");
     expect(title).toBe(SHIPS_NOTHING_TITLE);
-    expect(title).toContain("In Talk, in crews and in zsh terminals, git, gh and the publish and deploy tools found on PATH are checked too");
-    expect(title).toContain("in a bash, sh or fish terminal only git push is.");
+    expect(title).toContain("In Talk, in crews and in zsh, bash, sh and dash terminals, git, gh and the publish and deploy tools found on PATH are checked too");
+    expect(title).toContain("in a fish terminal, or one whose shell the barrier doesn't wrap, only git push is.");
     expect(title).toContain("or a tool called by its full path, isn't.");
     expect(title).not.toMatch(/a script finds on PATH/);
     rerender(<ContextHeader {...baseProps} workspaceName="X" branch="x" gitStatus={null} missionIntent="review" missionGitIsolation="readonly" />);

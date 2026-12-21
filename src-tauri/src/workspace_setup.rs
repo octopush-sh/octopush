@@ -59,10 +59,21 @@ pub const CONDUCTOR_WORKSPACE_NAME_ENV: &str = "OCTOPUSH_CONDUCTOR_WORKSPACE_NAM
 /// `ESC ] 6973 ; exit=<code> BEL`. Mirrored by `src/lib/setupRun.ts`.
 pub const EXIT_OSC: u16 = 6973;
 
+/// Env var carrying the line the runner puts in front of the script in a
+/// mission that ships nothing (#1788, `ship_barrier::setup_prelude`): the
+/// barrier's finish step, read in the script's own shell after its profile.
+/// The runner uses it only when that shell is bash, sh or dash (zsh's
+/// `.zlogin` already finishes), and unsets it before the script runs.
+pub const PRELUDE_ENV: &str = "OCTOPUSH_SETUP_PRELUDE";
+
 /// The runner the setup terminal's PTY starts instead of a bare login shell.
 /// `$1` is the daemon's `-l`, ignored. `trap : INT` keeps the runner alive
 /// through a Ctrl-C (a handled signal resets to default in the child, so the
-/// script itself still stops) so the status is still reported.
+/// script itself still stops) so the status is still reported. In a mission
+/// that ships nothing it hands over to the barrier's login wrapper
+/// (`OCTOPUSH_SHIP_NOTHING_LOGIN`, `ship_barrier::LOGIN_ENV`) rather than
+/// the bare login shell, and the script gets the prelude ([`PRELUDE_ENV`]);
+/// the script's text is still never interpolated by the app.
 pub const RUNNER: &str = r#"#!/bin/sh
 # Octopush setup runner — written by the app; safe to delete (it is rewritten).
 shell="${SHELL:-/bin/zsh}"
@@ -71,7 +82,13 @@ c_root="$OCTOPUSH_CONDUCTOR_ROOT_PATH"
 c_path="$OCTOPUSH_CONDUCTOR_WORKSPACE_PATH"
 c_name="$OCTOPUSH_CONDUCTOR_WORKSPACE_NAME"
 shared="$OCTOPUSH_SETUP_SHARED"
-unset OCTOPUSH_SETUP_SCRIPT OCTOPUSH_CONDUCTOR_ROOT_PATH OCTOPUSH_CONDUCTOR_WORKSPACE_PATH OCTOPUSH_CONDUCTOR_WORKSPACE_NAME OCTOPUSH_SETUP_SHARED
+prelude="$OCTOPUSH_SETUP_PRELUDE"
+login="$OCTOPUSH_SHIP_NOTHING_LOGIN"
+unset OCTOPUSH_SETUP_SCRIPT OCTOPUSH_CONDUCTOR_ROOT_PATH OCTOPUSH_CONDUCTOR_WORKSPACE_PATH OCTOPUSH_CONDUCTOR_WORKSPACE_NAME OCTOPUSH_SETUP_SHARED OCTOPUSH_SETUP_PRELUDE
+case "${shell##*/}" in
+  bash|sh|dash) ;;
+  *) prelude= ;;
+esac
 trap : INT
 printf '\033[2m· setup · %s\033[0m\n' "$PWD"
 if [ -n "$shared" ]; then printf '\033[2m· %s\033[0m\n' "$shared"; fi
@@ -80,7 +97,7 @@ if [ -n "$shared" ]; then printf '\033[2m· %s\033[0m\n' "$shared"; fi
   if [ -n "$c_root" ] && [ -z "${CONDUCTOR_ROOT_PATH+set}" ]; then export CONDUCTOR_ROOT_PATH="$c_root"; fi
   if [ -n "$c_path" ] && [ -z "${CONDUCTOR_WORKSPACE_PATH+set}" ]; then export CONDUCTOR_WORKSPACE_PATH="$c_path"; fi
   if [ -n "$c_name" ] && [ -z "${CONDUCTOR_WORKSPACE_NAME+set}" ]; then export CONDUCTOR_WORKSPACE_NAME="$c_name"; fi
-  exec "$shell" -l -c "$script"
+  exec "$shell" -l -c "$prelude$script"
 )
 code=$?
 if [ "$code" -eq 0 ]; then
@@ -90,6 +107,7 @@ else
 fi
 printf '\033]6973;exit=%d\007' "$code"
 trap - INT
+if [ -n "$login" ] && [ -x "$login" ]; then exec "$login" -l; fi
 exec "$shell" -l
 "#;
 
@@ -356,6 +374,12 @@ mod tests {
         for var in [CONDUCTOR_ROOT_ENV, CONDUCTOR_WORKSPACE_PATH_ENV, CONDUCTOR_WORKSPACE_NAME_ENV] {
             assert!(RUNNER.contains(var), "{var}");
         }
+        // A ship-nothing setup (#1788): the prelude, unset before the
+        // script runs, and the hand-over to the barrier's login wrapper.
+        assert!(RUNNER.contains(PRELUDE_ENV));
+        assert!(RUNNER.contains(&format!("login=\"${}\"", crate::ship_barrier::LOGIN_ENV)));
+        assert!(RUNNER.contains("exec \"$shell\" -l -c \"$prelude$script\""));
+        assert!(RUNNER.contains("then exec \"$login\" -l; fi\nexec \"$shell\" -l\n"));
         // The port comes from the terminal's env, never from the runner.
         assert!(!RUNNER.contains(crate::workspace_ports::CONDUCTOR_PORT));
         assert!(!RUNNER.contains(crate::workspace_ports::PORT_ENV));
@@ -631,6 +655,47 @@ mod tests {
         assert!(stdout.contains("setup failed · exit 3"), "{stdout}");
         assert!(stdout.contains("\x1b]6973;exit=3\x07"), "{stdout}");
         assert!(cwd.path().join("made-here").exists());
+    }
+
+    /// #1788: in a mission that ships nothing, the runner reads the prelude
+    /// before the script in the script's own shell when that shell is bash,
+    /// sh or dash (never under zsh, whose `.zlogin` finishes), the script
+    /// never sees the variable it came in, and the runner hands over to the
+    /// login wrapper the barrier names, with the daemon's `-l`.
+    #[cfg(unix)]
+    #[test]
+    fn runner_reads_the_prelude_first_and_hands_over_to_the_login_wrapper() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let runner = ensure_runner(dir.path()).unwrap();
+        let cwd = tempfile::TempDir::new().unwrap();
+        let login = dir.path().join("login");
+        std::fs::write(&login, "#!/bin/sh\necho \"handed-over $1\"\n").unwrap();
+        std::fs::set_permissions(&login, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run = |shell: &str| {
+            let out = std::process::Command::new(&runner)
+                .arg("-l")
+                .current_dir(cwd.path())
+                .env("HOME", cwd.path())
+                .env("SHELL", shell)
+                .env(SCRIPT_ENV, "echo \"script-ran [${OCTOPUSH_SETUP_PRELUDE:-unset}]\"")
+                .env(PRELUDE_ENV, "echo prelude-ran\n")
+                .env(crate::ship_barrier::LOGIN_ENV, &login)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let text = run("/bin/sh");
+        let prelude = text.find("prelude-ran").unwrap_or_else(|| panic!("the prelude ran: {text}"));
+        let script = text.find("script-ran [unset]").unwrap_or_else(|| panic!("the script ran: {text}"));
+        assert!(prelude < script, "the prelude first: {text}");
+        assert!(text.ends_with("handed-over -l\n"), "handed over to the wrapper: {text}");
+        if Path::new("/bin/zsh").exists() {
+            let text = run("/bin/zsh");
+            assert!(!text.contains("prelude-ran") && text.contains("script-ran [unset]"), "no prelude under zsh: {text}");
+            assert!(text.ends_with("handed-over -l\n"), "{text}");
+        }
     }
 
     /// What the mission borrowed shows under the first line; the script never
