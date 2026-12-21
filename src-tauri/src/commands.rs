@@ -9275,7 +9275,9 @@ pub async fn run_test_command(state: State<'_, AppState>, workspace_path: String
 /// [`run_test_command`] against `db`. The command starts as a Run terminal
 /// of the workspace does (#1592): with its port block and, when its mission
 /// ships nothing, behind the process barrier, or not at all
-/// (`ship_barrier::test_command_env`).
+/// (`ship_barrier::test_command_env`); under bash, sh or dash the barrier's
+/// prelude runs first, after the profile (#1842,
+/// `ship_barrier::test_command_script`).
 pub async fn run_test_command_in(
     db: &parking_lot::Mutex<crate::db::Db>,
     workspace_path: String,
@@ -9288,11 +9290,12 @@ pub async fn run_test_command_in(
     let env = crate::ship_barrier::test_command_env(db, &workspace_path)
         .map_err(|why| AppError::Other(crate::ship_barrier::terminal_refusal(&why)))?;
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
+    let script = crate::ship_barrier::test_command_script(&env, &shell, &command);
 
     let run = async {
         TokioCommand::new(&shell)
             .arg("-lc")
-            .arg(&command)
+            .arg(&script)
             .envs(&env)
             .current_dir(&workspace_path)
             .output()
