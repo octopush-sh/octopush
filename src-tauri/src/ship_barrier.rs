@@ -2338,11 +2338,13 @@ exec "$real" -l
 /// bash reads, in its order (`/etc/profile`, then the first readable of
 /// `~/.bash_profile`, `~/.bash_login` and `~/.profile`), in the shell
 /// itself, then the finish step ([`FINISH_FILE`]). The shell is not a
-/// login shell by `shopt` (docs/FEATURES.md lists what that changes).
-const BASHRC_SH: &str = r#"if [ -r /etc/profile ]; then . /etc/profile; fi
-if [ -r "$HOME/.bash_profile" ]; then . "$HOME/.bash_profile"
-elif [ -r "$HOME/.bash_login" ]; then . "$HOME/.bash_login"
-elif [ -r "$HOME/.profile" ]; then . "$HOME/.profile"
+/// login shell by `shopt` (docs/FEATURES.md lists what that changes). Each
+/// file is read as an `if` condition, so its last status never ends the
+/// shell under a profile's `set -e`, as a login shell ignores it (#1841).
+const BASHRC_SH: &str = r#"if [ -r /etc/profile ]; then if . /etc/profile; then :; fi; fi
+if [ -r "$HOME/.bash_profile" ]; then if . "$HOME/.bash_profile"; then :; fi
+elif [ -r "$HOME/.bash_login" ]; then if . "$HOME/.bash_login"; then :; fi
+elif [ -r "$HOME/.profile" ]; then if . "$HOME/.profile"; then :; fi
 fi
 . @FINISH@
 "#;
@@ -2351,9 +2353,12 @@ fi
 /// as the file `ENV` names, after its profile: `ENV` goes back to the
 /// user's (or unset), their own `ENV` file is read, then the finish step.
 /// A profile that sets `ENV` itself replaces this file, so the shell never
-/// reports and reads `Unproven`.
-const ENV_SH: &str = r#"if [ -n "${@USER_ENV@+set}" ]; then ENV=$@USER_ENV@; \command unset -v @USER_ENV@ 2>/dev/null || :; else \command unset -v ENV 2>/dev/null || :; fi
-if [ -n "${ENV-}" ] && [ -r "$ENV" ]; then . "$ENV"; fi
+/// reports and reads `Unproven`. A profile that made `ENV` read-only keeps
+/// it naming this file, which is then not read again, so it can't recurse;
+/// the user's file is read as an `if` condition, so its status never ends
+/// the shell under `set -e` (#1841).
+const ENV_SH: &str = r#"if [ -n "${@USER_ENV@+set}" ]; then if (ENV=$@USER_ENV@) 2>/dev/null; then ENV=$@USER_ENV@; fi; \command unset -v @USER_ENV@ 2>/dev/null || :; else \command unset -v ENV 2>/dev/null || :; fi
+if [ -n "${ENV-}" ] && [ "$ENV" != @ENV_FILE@ ] && [ -r "$ENV" ]; then if . "$ENV"; then :; fi; fi
 . @FINISH@
 "#;
 
@@ -2470,10 +2475,11 @@ fn finish_script(barrier: &Barrier) -> String {
 /// finish step they and the setup prelude read ([`finish_script`]).
 fn shell_files(barrier: &Barrier) -> Vec<(String, String)> {
     let finish = sh_quote(&barrier.shell_dir.join(FINISH_FILE).to_string_lossy());
+    let env_file = sh_quote(&barrier.shell_dir.join(ENV_FILE).to_string_lossy());
     vec![
         (LOGIN_WRAPPER.to_string(), login_script(barrier)),
         (BASHRC_FILE.to_string(), format!("{SHELL_HEAD}{}", BASHRC_SH.replace("@FINISH@", &finish))),
-        (ENV_FILE.to_string(), format!("{SHELL_HEAD}{}", ENV_SH.replace("@USER_ENV@", USER_ENV).replace("@FINISH@", &finish))),
+        (ENV_FILE.to_string(), format!("{SHELL_HEAD}{}", ENV_SH.replace("@USER_ENV@", USER_ENV).replace("@ENV_FILE@", &env_file).replace("@FINISH@", &finish))),
         (FINISH_FILE.to_string(), finish_script(barrier)),
     ]
 }
@@ -4762,10 +4768,10 @@ mod tests {
         assert_eq!(files["login"], login);
         let bashrc = [
             head,
-            "if [ -r /etc/profile ]; then . /etc/profile; fi\n",
-            "if [ -r \"$HOME/.bash_profile\" ]; then . \"$HOME/.bash_profile\"\n",
-            "elif [ -r \"$HOME/.bash_login\" ]; then . \"$HOME/.bash_login\"\n",
-            "elif [ -r \"$HOME/.profile\" ]; then . \"$HOME/.profile\"\n",
+            "if [ -r /etc/profile ]; then if . /etc/profile; then :; fi; fi\n",
+            "if [ -r \"$HOME/.bash_profile\" ]; then if . \"$HOME/.bash_profile\"; then :; fi\n",
+            "elif [ -r \"$HOME/.bash_login\" ]; then if . \"$HOME/.bash_login\"; then :; fi\n",
+            "elif [ -r \"$HOME/.profile\" ]; then if . \"$HOME/.profile\"; then :; fi\n",
             "fi\n",
             ". '/data/ship-nothing/shell-ab12/finish.sh'\n",
         ]
@@ -4773,8 +4779,8 @@ mod tests {
         assert_eq!(files["bashrc"], bashrc);
         let env_sh = [
             head,
-            "if [ -n \"${OCTOPUSH_SHIP_NOTHING_USER_ENV+set}\" ]; then ENV=$OCTOPUSH_SHIP_NOTHING_USER_ENV; \\command unset -v OCTOPUSH_SHIP_NOTHING_USER_ENV 2>/dev/null || :; else \\command unset -v ENV 2>/dev/null || :; fi\n",
-            "if [ -n \"${ENV-}\" ] && [ -r \"$ENV\" ]; then . \"$ENV\"; fi\n",
+            "if [ -n \"${OCTOPUSH_SHIP_NOTHING_USER_ENV+set}\" ]; then if (ENV=$OCTOPUSH_SHIP_NOTHING_USER_ENV) 2>/dev/null; then ENV=$OCTOPUSH_SHIP_NOTHING_USER_ENV; fi; \\command unset -v OCTOPUSH_SHIP_NOTHING_USER_ENV 2>/dev/null || :; else \\command unset -v ENV 2>/dev/null || :; fi\n",
+            "if [ -n \"${ENV-}\" ] && [ \"$ENV\" != '/data/ship-nothing/shell-ab12/env.sh' ] && [ -r \"$ENV\" ]; then if . \"$ENV\"; then :; fi; fi\n",
             ". '/data/ship-nothing/shell-ab12/finish.sh'\n",
         ]
         .concat();
@@ -4850,6 +4856,21 @@ mod tests {
     /// is typed into it at once, as a user would. Returns the shell's pid
     /// and all the terminal showed until it ended.
     fn pty_terminal(client: &crate::pty_client::DaemonClient, r: &Repo, case: &str, files: &[(&str, &str)], shell: &str, wrapped: bool) -> (u32, String) {
+        pty_terminal_naming(client, r, case, files, shell, wrapped, &[])
+    }
+
+    /// [`pty_terminal`], with each of `named` (a variable, a file name) set
+    /// in the spawn's environment to that file's path in the home (#1841:
+    /// the user's own `ENV`).
+    fn pty_terminal_naming(
+        client: &crate::pty_client::DaemonClient,
+        r: &Repo,
+        case: &str,
+        files: &[(&str, &str)],
+        shell: &str,
+        wrapped: bool,
+        named: &[(&str, &str)],
+    ) -> (u32, String) {
         use crate::pty_client::TermEvent;
         let home = r.ws.parent().unwrap().join(format!("pty-home-{case}"));
         std::fs::create_dir_all(&home).unwrap();
@@ -4858,6 +4879,9 @@ mod tests {
         }
         let mut env = r.barrier.terminal_env("/usr/bin:/bin");
         env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+        for (key, file) in named {
+            env.insert(key.to_string(), home.join(file).to_string_lossy().into_owned());
+        }
         env.insert("SHELL".to_string(), shell.to_string());
         env.insert(USER_ZDOTDIR.to_string(), String::new());
         env.insert(NONCE_ENV.to_string(), "n1".to_string());
@@ -4887,6 +4911,9 @@ mod tests {
     /// A profile under `set -e` and `set -u` that marks PATH (reordered)
     /// and a token read-only.
     const READONLY: &str = "set -eu\nPATH=/usr/bin:/bin:$PATH\nexport PATH\nreadonly PATH\nGITHUB_TOKEN=ghp_profile\nexport GITHUB_TOKEN\nreadonly GITHUB_TOKEN\n";
+    /// The end of a startup file under `set -e` whose last status is 1: a
+    /// common last line, with the file it sources missing (#1841).
+    const ERREXIT_LAST: &str = "set -e\n[ -s \"$HOME/.missing\" ] && . \"$HOME/.missing\"\n";
 
     /// #1788: a bash terminal in a real PTY, through the login wrapper, with
     /// crafted startup files. Without the wrapper (the control run) macOS's
@@ -4897,7 +4924,8 @@ mod tests {
     /// isn't held, spec §3.6), a profile that
     /// `return`s early: the first prompt has the shims first, no token and
     /// no nonce, and the shell reported once, with its nonce and its own
-    /// pid, proven. A read-only PATH and token under `set -eu`: left,
+    /// pid, proven; so does one under `set -e` whose last status is 1
+    /// (#1841). A read-only PATH and token under `set -eu`: left,
     /// reported (`Fell`), and the shell goes on. A profile that `exec`s zsh:
     /// that zsh reports (`ZDOTDIR` still names the barrier's files). One
     /// that `exec`s another program: no report (`Unproven`).
@@ -4937,6 +4965,12 @@ mod tests {
         assert_eq!(report.missing(), None, "return: {text:?}");
         assert!(text.contains(&held) && !text.contains("never-here"), "return: {text:?}");
 
+        let errexit = format!("{REORDERS}{ERREXIT_LAST}");
+        let (pid, text) = pty_terminal(&client, &r, "errexit", &[(".bash_profile", errexit.as_str())], bash, true);
+        let report = ReportScanner::new("n1", pid).feed(text.as_bytes()).unwrap_or_else(|| panic!("set -e: no report: {text:?}"));
+        assert_eq!(report.missing(), None, "set -e: {text:?}");
+        assert!(text.contains(&held), "set -e: the profile's last status doesn't end the shell: {text:?}");
+
         let (pid, text) = pty_terminal(&client, &r, "readonly", &[(".bash_profile", READONLY)], bash, true);
         let report = ReportScanner::new("n1", pid).feed(text.as_bytes()).unwrap_or_else(|| panic!("readonly: no report: {text:?}"));
         assert_eq!(report.missing().as_deref(), Some("its PATH doesn't start with the shims and 1 token is still set"), "readonly: {text:?}");
@@ -4960,7 +4994,10 @@ mod tests {
     /// token; `Fell`, and the shell goes on, after one that marks PATH and a
     /// token read-only under `set -eu`; no report (`Unproven`) after one
     /// that sets `ENV` itself, whose file is read in place of the barrier's.
-    /// The sh one reads as `sh` (macOS's `/bin/sh` keeps `argv[0]` when it
+    /// #1841: held and proven after a profile that makes `ENV` read-only
+    /// (no recursion), after a user's `ENV` file that ends with a status of
+    /// 1 under `set -e`, and after a profile that defaults `ENV` (whose file
+    /// is then not read, a stated limit). The sh one reads as `sh` (macOS's `/bin/sh` keeps `argv[0]` when it
     /// re-execs the shell it selects, so bash runs as sh and reads `ENV`)
     /// or, where `/bin/sh` is dash, as `dash`: a wrapped shell either way.
     #[test]
@@ -4987,6 +5024,39 @@ mod tests {
             let (pid, text) = pty_terminal(&client, &r, &format!("{name}-env"), &files, shell, true);
             assert!(ReportScanner::new("n1", pid).feed(text.as_bytes()).is_none(), "{shell}: the profile's ENV replaced the barrier's: {text:?}");
             assert!(text.contains("shrc-ran"), "{shell}: {text:?}");
+
+            // #1841: a profile that makes ENV read-only, with or without an
+            // ENV of the user's: the barrier's file isn't read again (no
+            // recursion), and the shell holds and proves the barrier.
+            let readonly_env = format!("{REORDERS}readonly ENV\n");
+            for (case, named) in [("readonly-env", &[][..]), ("readonly-user-env", &[("ENV", ".shrc")][..])] {
+                let files = [(".profile", readonly_env.as_str()), (".shrc", "echo shrc-ran\n")];
+                let (pid, text) = pty_terminal_naming(&client, &r, &format!("{name}-{case}"), &files, shell, true, named);
+                let report = ReportScanner::new("n1", pid).feed(text.as_bytes()).unwrap_or_else(|| panic!("{shell} {case}: no report: {text:?}"));
+                assert_eq!(report.missing(), None, "{shell} {case}: {text:?}");
+                assert!(text.contains(&format!("after|{bin}|unset|unset|")), "{shell} {case}: {text:?}");
+            }
+
+            // #1841: the user's own ENV file ends under `set -e` with a status
+            // of 1: it is read, and the shell goes on.
+            let shrc = format!("echo shrc-ran\n{ERREXIT_LAST}");
+            let files = [(".profile", REORDERS), (".shrc", shrc.as_str())];
+            let (pid, text) = pty_terminal_naming(&client, &r, &format!("{name}-errexit"), &files, shell, true, &[("ENV", ".shrc")]);
+            let report = ReportScanner::new("n1", pid).feed(text.as_bytes()).unwrap_or_else(|| panic!("{shell} set -e: no report: {text:?}"));
+            assert_eq!(report.missing(), None, "{shell} set -e: {text:?}");
+            assert!(text.contains("shrc-ran"), "{shell} set -e: the user's ENV file read: {text:?}");
+            assert!(text.contains(&format!("after|{bin}|unset|unset|")), "{shell} set -e: the shell goes on: {text:?}");
+
+            // #1841, a stated limit (docs/FEATURES.md): a profile's default
+            // for ENV sees the barrier's file and keeps it, so the barrier
+            // holds and the file the default names isn't read.
+            let default_env = format!("{REORDERS}ENV=${{ENV:-$HOME/.shrc}}\nexport ENV\n");
+            let files = [(".profile", default_env.as_str()), (".shrc", "echo shrc-ran\n")];
+            let (pid, text) = pty_terminal(&client, &r, &format!("{name}-default-env"), &files, shell, true);
+            let report = ReportScanner::new("n1", pid).feed(text.as_bytes()).unwrap_or_else(|| panic!("{shell} default ENV: no report: {text:?}"));
+            assert_eq!(report.missing(), None, "{shell} default ENV: {text:?}");
+            assert!(text.contains(&format!("after|{bin}|unset|unset|")), "{shell} default ENV: {text:?}");
+            assert!(!text.contains("shrc-ran"), "{shell} default ENV: the default's file isn't read: {text:?}");
         }
 
         // What the OS shows the wrapped /bin/sh run as, once it reported
