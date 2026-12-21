@@ -30,6 +30,11 @@
 //! prints a refusal or nothing (`ship_guard::guard_main`). It never opens the
 //! database.
 //!
+//! Started as `octopush-mcp --report-markers <file>` (begin on arrival's
+//! verification script, #1833), it writes whether it saw
+//! `OCTOPUSH_TERMINAL_ID` and `OCTOPUSH_AGENT` (a yes or no each, never a
+//! value) to that file, then serves as usual.
+//!
 //! The loop is deliberately synchronous: stdio MCP is one JSON object per line,
 //! and a single rusqlite connection is neither needed on multiple threads nor
 //! `Sync`, so a plain read→handle→write loop is the simplest correct design.
@@ -65,6 +70,15 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("hook") {
         run_hook();
         return;
+    }
+    // `octopush-mcp --report-markers <file>`: begin on arrival's slice 1
+    // (#1833) observes whether Claude Code passes its environment on to the
+    // stdio servers it starts. Notes which markers this process saw, then
+    // serves as usual.
+    if std::env::args_os().nth(1).is_some_and(|a| a == octopush_lib::handoff_begin::REPORT_MARKERS_FLAG) {
+        if let Some(path) = std::env::args_os().nth(2) {
+            octopush_lib::handoff_begin::write_marker_report(std::path::Path::new(&path));
+        }
     }
 
     // Open the store once. A failure here is fatal and worth surfacing on

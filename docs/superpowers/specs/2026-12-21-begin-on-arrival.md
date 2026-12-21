@@ -115,7 +115,7 @@ without a click, safely.
 ### 2.2 Not documented on those pages
 
 Each of these is something the design needs. None is presented as fact below; each is "to verify"
-in slice 1.
+in slice 1. What slice 1 observed is in section 16.
 
 1. **A first message together with `--remote-control`.** The two are documented separately. No
    example combines them, and the flag's optional value makes the order matter: in
@@ -1185,6 +1185,7 @@ waits for the owner's answer to Q1.
    project** helps. If trust can't be given once for all
    worktrees, the epic returns to the owner before slice 3.
    It needs one run on a signed-in Mac; the script is built so that run is a single command.
+   Built in #1833; its observations go into section 16.
 2. **Begin as…** (human-only: it starts Remote Control). The begin core (`handoff_begin.rs`: the
    checks, the runner, the backend-started terminal, `handoff_begins`), the sheet of section 8.3
    on every waiting card, the session card, the header mark, the watch of section 5.3. Nothing
@@ -1248,3 +1249,96 @@ Where we go further: a story moves from the board to an agent on the person's ow
 their phone with no click in between, inside a worktree Octopush made, priced in its ledger,
 reviewed in its Review, starting in Claude Code's asking mode, and with a plain reason, on the Mac
 and on the board, every time it could not begin.
+
+## 16. Addendum: what slice 1 observed
+
+Slice 1 (#1833) built the tools. **The observations below are placeholders until the owner runs
+the script once on a signed-in Mac**; every cell that says *not yet observed* is one. Slice 2
+does not start until this table is filled and the questions at its end are answered.
+
+### 16.1 How it is observed
+
+- **The script:** `python3 -I src-tauri/tests/begin-on-arrival/verify.py`, one command, run from
+  the repository. It records at the floor (`TESTED_CLAUDE_FLOOR`, 2.1.314, installed with npm into
+  a temporary folder) and at the `claude` on the PATH, and prints where its output went: scrubbed
+  recordings under `src-tauri/tests/fixtures/claude-code-begin-on-arrival/<version>/`
+  (`observations.md` there is the table below for that version), and the raw output in a private
+  temporary folder.
+- **Never the person's own files.** Every `claude` it starts has a home of its own (`HOME` and
+  `CLAUDE_CONFIG_DIR` in the temporary folder); the person signs in there once with claude.ai, and
+  the script signs that home out when the sign-in was its own. It reads and writes nothing under
+  `~/.claude` or `~/.claude.json`, and the sensitive-file checks read stand-ins of `~/.ssh` and
+  `~/.octopush/settings.json` in that temporary home. Claude Code is watched through its commands,
+  the terminal's screen, and hooks written into throwaway worktrees laid out as Octopush lays them
+  out (`<parent of the project>/.octopus-worktrees/<name>`).
+- **The begin line is pinned in code** (`handoff_begin::begin_line`, form 1 of section 6.4), and
+  the script runs that very text: a contract test fails if the two differ. One change from the
+  sketch of section 6.2: the POSIX line starts with `set +a`, so an rc file's `set -a` can't export
+  the brief into Claude Code's environment.
+- **The environment check** starts `octopush-mcp --report-markers <file>` from a session in a
+  terminal with `OCTOPUSH_TERMINAL_ID` set and from a `-p` stage with `OCTOPUSH_AGENT=stage`; the
+  server writes whether it saw each marker (yes or no, never the value) and then serves as usual.
+- **Contract tests** (`claude_code_contract.rs`): the line runs in every shell the machine has
+  (sh, bash, zsh, dash, ksh, fish) against a stand-in `claude` and must deliver the message byte
+  for byte as one argument, the name attached to `--name=`, `--permission-mode default` and
+  `--remote-control`, with the message file removed and the two variables gone. Lines that lose
+  the message, split it, lose or detach the name, lose or change the mode, lose Remote Control,
+  keep the file or leak its path all fail the same check. An rc alias, an rc function (with a
+  control that proves the rc file was read) and `set -a` never put a skip-permissions flag in argv
+  or the brief in the environment. Names shaped like flags stay one argument. Every recorded
+  fixture is grepped for emails, home folders, temporary folders, session ids, UUIDs, URLs, keys
+  and organization ids.
+
+### 16.2 Observations
+
+| Item (section) | 2.1.314 (floor) | Current |
+|---|---|---|
+| The begin line that works, form 1 or 2 (2.2.1, 6.4) | *not yet observed* | *not yet observed* |
+| A first message starting with `/`, `!`, `@`, `-`, and `--` (2.2.7) | *not yet observed* | *not yet observed* |
+| An `@path` outside the worktree in the first message (6.3) | *not yet observed* | *not yet observed* |
+| Names shaped like flags (6.4) | *not yet observed* | *not yet observed* |
+| A never-trusted worktree (2.2.3) | *not yet observed* | *not yet observed* |
+| Trusting the folder that holds the worktrees covers a new one (2.2.3, 5.3) | *not yet observed* | *not yet observed* |
+| **Check this project** helps (8.4) | *not yet observed* | *not yet observed* |
+| The one-time Remote Control confirmation with the flag (2.2.4) | *not yet observed* | *not yet observed* |
+| Hooks fire before trust (2.2.6) | *not yet observed* | *not yet observed* |
+| The screen when Remote Control connects (2.2.5) | *not yet observed* | *not yet observed* |
+| The screen when it can't (`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`) (2.2.5) | *not yet observed* | *not yet observed* |
+| `claude auth status` per sign-in kind (5.2) | *not yet observed* | *not yet observed* |
+| fish: the line and a real session (6.2) | *not yet observed* | *not yet observed* |
+| A Run-terminal session passes `OCTOPUSH_TERMINAL_ID` to `octopush-mcp` (4.1) | *not yet observed* | *not yet observed* |
+| A `-p` stage passes `OCTOPUSH_AGENT` to `octopush-mcp` (4.1) | *not yet observed* | *not yet observed* |
+| A stage's `PreToolUse` hook runs for an MCP call, with name and input (4.6) | *not yet observed* | *not yet observed* |
+| An `mcp__.*` matcher selects MCP tools only (4.6) | *not yet observed* | *not yet observed* |
+| The hook fires for a stage's sub-agents (4.6) | *not yet observed* | *not yet observed* |
+| `remoteControlAtStartup: false` in a worktree's local settings stops auto-connect (6.2) | *not yet observed* | *not yet observed* |
+| …and is read before the folder is trusted (6.2) | *not yet observed* | *not yet observed* |
+| The asking mode reads `~/.ssh` without a prompt (4.5) | *not yet observed* | *not yet observed* |
+| The asking mode reads `~/.octopush/settings.json` without a prompt (4.5) | *not yet observed* | *not yet observed* |
+| Server mode gives no first message from the machine (2.3) | *not yet observed* | *not yet observed* |
+| Server mode's `--spawn worktree` makes worktrees of its own (2.3) | *not yet observed* | *not yet observed* |
+
+The `PreToolUse` items are the ones the ship-nothing guard (`ship_guard`) and the hand-off guard
+of section 4.6 rest on; if a recording shows the hook doesn't fire for an MCP call or for a
+sub-agent, the contract test that feeds the recorded payload to `ship_guard` fails, and the guard
+needs another mechanism before slice 3.
+
+### 16.3 Found in the code, before any run
+
+**The folder that holds a project's worktrees is shared.** Octopush makes a worktree at
+`<parent of the project>/.octopus-worktrees/<name>` (`workspace.rs`), so every project kept in the
+same parent folder (`~/code/a` and `~/code/b`, say) has its worktrees in one
+`~/code/.octopus-worktrees`. **Check this project** as section 8.4 describes it would ask the
+person to trust that one folder, which holds several projects' worktrees: exactly what section
+5.3 and decision D19 rule out. So even if the run shows that trusting a parent folder covers the
+worktrees under it, trust can't be given once per project without changing where worktrees go.
+
+Questions for the owner, after the run:
+
+1. If trusting the parent folder covers new worktrees: may **Check this project** ask trust for
+   the shared `.octopus-worktrees` folder, saying plainly that it covers every project kept beside
+   this one, or should worktrees of projects that begin on arrival move to a folder of their own
+   per project (a change to `workspace.rs`, and to where existing users' worktrees go)?
+2. If it does not cover them: every hand-off would stop at Claude Code's trust question, and the
+   phone alone is never enough. Does the epic continue with the watch of section 5.3 as the only
+   answer, or stop before slice 3?

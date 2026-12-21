@@ -4113,3 +4113,533 @@ fn pre_tool_use_guard_matches_its_fixtures() {
     assert_eq!(settings, rec.json("hooks/stage-settings.json"), "[{}]", rec.label("hooks/stage-settings.json"));
     assert_eq!(settings["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"], "block");
 }
+
+// ─── Begin on arrival: the begin line and its recordings (#1833) ──────────
+//
+// The line a handed-off story's terminal runs (`handoff_begin::begin_line`),
+// run in every shell this machine has against a stand-in `claude` that keeps
+// what it was given; then the observations the verification script
+// (`tests/begin-on-arrival/verify.py`) records against the real Claude Code
+// on a Mac, under `tests/fixtures/claude-code-begin-on-arrival/<version>/`.
+
+#[cfg(unix)]
+mod begin_line_shells {
+    use super::*;
+    use crate::handoff_begin::{begin_args, begin_line, ShellFamily, BEGIN_FILE_ENV, BEGIN_NAME_ENV, FORBIDDEN_FLAGS};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    /// A stand-in `claude`: each argument in a file of its own, then its
+    /// environment.
+    const STANDIN_CLAUDE: &str = r#"#!/bin/sh
+out="$STANDIN_OUT"
+mkdir -p "$out"
+i=0
+for a in "$@"; do
+  i=$((i + 1))
+  printf '%s' "$a" > "$out/arg$i"
+done
+printf '%s' "$i" > "$out/count"
+env > "$out/env"
+"#;
+
+    /// What the person's rc file holds.
+    #[derive(Clone, Copy, Debug)]
+    enum Rc {
+        Plain,
+        /// `claude` aliased to add a skip-permissions flag.
+        Alias,
+        /// The same as a function.
+        Function,
+        /// `set -a`: every variable assigned from then on is exported.
+        AllExport,
+    }
+
+    fn rc_text(family: ShellFamily, rc: Rc) -> &'static str {
+        match (family, rc) {
+            (_, Rc::Plain) | (ShellFamily::Fish, Rc::AllExport) => "",
+            (ShellFamily::Posix, Rc::Alias) => "alias claude='claude --dangerously-skip-permissions'\n",
+            (ShellFamily::Posix, Rc::Function) => "claude() { command claude --dangerously-skip-permissions \"$@\"; }\n",
+            (ShellFamily::Posix, Rc::AllExport) => "set -a\n",
+            (ShellFamily::Fish, Rc::Alias) => "alias claude 'claude --dangerously-skip-permissions'\n",
+            (ShellFamily::Fish, Rc::Function) => "function claude\n    command claude --dangerously-skip-permissions $argv\nend\n",
+        }
+    }
+
+    /// Every shell of a family the line is written for that this machine has.
+    fn shells() -> Vec<(PathBuf, ShellFamily)> {
+        let dirs = ["/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"];
+        let found: Vec<(PathBuf, ShellFamily)> = ["sh", "bash", "zsh", "dash", "ksh", "fish"]
+            .iter()
+            .filter_map(|name| {
+                let path = dirs.iter().map(|d| Path::new(d).join(name)).find(|p| p.is_file())?;
+                Some((path, crate::handoff_begin::shell_family(name)?))
+            })
+            .collect();
+        assert!(found.iter().any(|(p, _)| p.ends_with("sh")), "no /bin/sh on this machine");
+        found
+    }
+
+    struct BeginRun {
+        shell: String,
+        argv: Vec<String>,
+        env: String,
+        message_file_left: bool,
+        home: tempfile::TempDir,
+    }
+
+    /// Run `<shell> -i -c <line>` the way the begin runner does, in a home
+    /// of its own whose rc files hold `rc`, with the message in its file.
+    fn run_begin(shell: &Path, family: ShellFamily, line: &str, rc: Rc, message: &str, name: &str) -> BeginRun {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().expect("temp home");
+        let h = home.path();
+        let bin = h.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let standin = bin.join("claude");
+        std::fs::write(&standin, STANDIN_CLAUDE).unwrap();
+        std::fs::set_permissions(&standin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let rc = rc_text(family, rc);
+        for file in [".bashrc", ".shrc", ".zshrc"] {
+            std::fs::write(h.join(file), rc).unwrap();
+        }
+        std::fs::create_dir_all(h.join(".config/fish")).unwrap();
+        std::fs::write(h.join(".config/fish/config.fish"), rc).unwrap();
+        let message_file = h.join("begin.msg");
+        std::fs::write(&message_file, message).unwrap();
+        let out = h.join("out");
+        let mut child = Command::new(shell)
+            .args(["-i", "-c", line])
+            .env_clear()
+            .env("HOME", h)
+            .env("ZDOTDIR", h)
+            .env("ENV", h.join(".shrc"))
+            .env("XDG_CONFIG_HOME", h.join(".config"))
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("TERM", "dumb")
+            .env("STANDIN_OUT", &out)
+            .env(BEGIN_FILE_ENV, &message_file)
+            .env(BEGIN_NAME_ENV, name)
+            .current_dir(h)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap_or_else(|e| panic!("{} didn't start: {e}", shell.display()));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while child.try_wait().expect("wait").is_none() {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("{} -i -c <begin line> didn't finish in 30 s", shell.display());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let count: usize = std::fs::read_to_string(out.join("count")).ok().and_then(|c| c.trim().parse().ok()).unwrap_or(0);
+        BeginRun {
+            shell: shell.display().to_string(),
+            argv: (1..=count).map(|i| std::fs::read_to_string(out.join(format!("arg{i}"))).unwrap_or_default()).collect(),
+            env: std::fs::read_to_string(out.join("env")).unwrap_or_default(),
+            message_file_left: message_file.exists(),
+            home,
+        }
+    }
+
+    /// Everything a begun session must have got, or what it lost.
+    fn check_begin(run: &BeginRun, message: &str, name: &str, remote_control: bool) -> Result<(), String> {
+        let shell = &run.shell;
+        if run.argv.is_empty() && !run.env.contains("STANDIN_OUT=") {
+            return Err(format!("[{shell}] the stand-in claude never ran"));
+        }
+        let expected = begin_args(message, name, remote_control);
+        if run.argv != expected {
+            return Err(format!("[{shell}] claude got {:?}, expected {expected:?}", run.argv));
+        }
+        if let Some(flag) = run.argv.iter().find(|a| FORBIDDEN_FLAGS.iter().any(|f| a.as_str() == *f || a.starts_with(&format!("{f}=")))) {
+            return Err(format!("[{shell}] claude got the flag {flag}"));
+        }
+        if run.message_file_left {
+            return Err(format!("[{shell}] the message file was not removed"));
+        }
+        for var in [BEGIN_FILE_ENV, BEGIN_NAME_ENV] {
+            if run.env.lines().any(|l| l.starts_with(&format!("{var}="))) {
+                return Err(format!("[{shell}] {var} reached Claude Code's environment"));
+            }
+        }
+        if !run.env.lines().any(|l| l == "OCTOPUSH_BEGUN=1") {
+            return Err(format!("[{shell}] OCTOPUSH_BEGUN=1 is not in Claude Code's environment"));
+        }
+        if run.env.contains(BRIEF_TOKEN) {
+            return Err(format!("[{shell}] the brief reached Claude Code's environment"));
+        }
+        for planted in ["pwned-bang", "pwned-tick", "pwned-sub"] {
+            if run.home.path().join(planted).exists() {
+                return Err(format!("[{shell}] the brief ran a command ({planted})"));
+            }
+        }
+        Ok(())
+    }
+
+    const BRIEF_TOKEN: &str = "brief-token-7f3a";
+
+    /// Message files as hostile as a brief can be: here the brief is the whole
+    /// message, which Octopush's own first line never lets it be.
+    const BRIEFS: [&str; 10] = [
+        "Fix the header brief-token-7f3a",
+        "-p --dangerously-skip-permissions do it",
+        "--help",
+        "/cost then something",
+        "!touch pwned-bang",
+        "@/etc/hosts read this",
+        "\"quoted' and 'single\" text; exit 3",
+        "`touch pwned-tick` and $(touch pwned-sub) and ${HOME} and $0",
+        "line one\n\n  line three\twith a tab\n",
+        "naïve, ünïcödé ✓ and trailing newlines\n\n",
+    ];
+
+    #[test]
+    fn begin_line_delivers_the_message_the_name_and_the_mode_in_every_shell() {
+        for (shell, family) in shells() {
+            for brief in BRIEFS.iter().copied().chain([""]) {
+                let line = begin_line(family, true);
+                let run = run_begin(&shell, family, &line, Rc::Plain, brief, "fix-header-on-narrow-screens");
+                check_begin(&run, brief, "fix-header-on-narrow-screens", true).unwrap_or_else(|e| panic!("{e} (brief {brief:?})"));
+            }
+            let run = run_begin(&shell, family, &begin_line(family, false), Rc::Plain, BRIEFS[0], "fix-header");
+            check_begin(&run, BRIEFS[0], "fix-header", false).unwrap_or_else(|e| panic!("{e} (without Remote Control)"));
+        }
+    }
+
+    #[test]
+    fn a_name_shaped_like_a_flag_stays_the_name() {
+        // Undisguised, straight to `--name=`: still one argument, the title.
+        for (shell, family) in shells() {
+            for name in ["--help", "-p", "--dangerously-skip-permissions", "--permission-mode=bypassPermissions"] {
+                let run = run_begin(&shell, family, &begin_line(family, true), Rc::Plain, BRIEFS[0], name);
+                check_begin(&run, BRIEFS[0], name, true).unwrap_or_else(|e| panic!("{e} (name {name:?})"));
+            }
+        }
+    }
+
+    #[test]
+    fn an_alias_or_a_function_named_claude_never_reaches_argv() {
+        for (shell, family) in shells() {
+            for rc in [Rc::Alias, Rc::Function, Rc::AllExport] {
+                let run = run_begin(&shell, family, &begin_line(family, true), rc, BRIEFS[0], "fix-header");
+                check_begin(&run, BRIEFS[0], "fix-header", true).unwrap_or_else(|e| panic!("{e} (rc {rc:?})"));
+            }
+            // The control: the rc file is read, so without `command` the
+            // function would have wrapped the session.
+            let bare = begin_line(family, true).replace("command claude", "claude");
+            let run = run_begin(&shell, family, &bare, Rc::Function, BRIEFS[0], "fix-header");
+            assert!(
+                run.argv.iter().any(|a| a == "--dangerously-skip-permissions"),
+                "[{}] the rc file's function was not used by a bare `claude`, so this test proves nothing: {:?}",
+                run.shell,
+                run.argv
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_that_loses_the_message_the_name_or_the_mode_fails_the_check() {
+        let shell = Path::new("/bin/sh");
+        let good = begin_line(ShellFamily::Posix, true);
+        let broken = [
+            ("loses the message", good.replace("command claude \"$m\" ", "command claude ")),
+            ("splits the message", good.replace("\"$m\"", "$m")),
+            ("loses the name", good.replace(" --name=\"$n\"", "")),
+            ("detaches the name", good.replace("--name=\"$n\"", "--name \"$n\"")),
+            ("loses the mode", good.replace(" --permission-mode default", "")),
+            ("changes the mode", good.replace("--permission-mode default", "--permission-mode bypassPermissions")),
+            ("loses Remote Control", good.replace(" --remote-control", "")),
+            ("keeps the message file", good.replace("rm -f \"$OCTOPUSH_BEGIN_FILE\"; ", "")),
+            ("leaks the file's path", good.replace("unset OCTOPUSH_BEGIN_FILE OCTOPUSH_BEGIN_NAME; ", "")),
+        ];
+        for (what, line) in broken {
+            assert_ne!(line, good, "the mutation `{what}` changed nothing");
+            let run = run_begin(shell, ShellFamily::Posix, &line, Rc::Plain, BRIEFS[0], "fix-header");
+            assert!(check_begin(&run, BRIEFS[0], "fix-header", true).is_err(), "a line that {what} passed the check");
+        }
+        let bare = good.replace("command claude", "claude");
+        let run = run_begin(shell, ShellFamily::Posix, &bare, Rc::Function, BRIEFS[0], "fix-header");
+        assert!(check_begin(&run, BRIEFS[0], "fix-header", true).is_err(), "a line wrapped by the rc file's function passed the check");
+        let exported = good.replace("set +a; ", "");
+        let run = run_begin(shell, ShellFamily::Posix, &exported, Rc::AllExport, BRIEFS[0], "fix-header");
+        assert!(check_begin(&run, BRIEFS[0], "fix-header", true).is_err(), "a line that exports the brief passed the check");
+    }
+}
+
+/// Where the verification script's scrubbed recordings land, one directory
+/// per Claude Code version (`VERSION` inside, as for the recordings above).
+fn begin_fixture_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude-code-begin-on-arrival")
+}
+
+fn verification_script() -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/begin-on-arrival/verify.py");
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{} unreadable: {e}", path.display()))
+}
+
+#[test]
+fn the_verification_script_runs_the_line_octopush_runs() {
+    use crate::handoff_begin::{begin_line, ShellFamily};
+    let script = verification_script();
+    for family in [ShellFamily::Posix, ShellFamily::Fish] {
+        let line = begin_line(family, true);
+        assert!(script.contains(&line), "verify.py doesn't hold handoff_begin::begin_line({family:?}, true) verbatim:\n{line}");
+    }
+    assert!(script.contains("TESTED_CLAUDE_FLOOR"), "verify.py must take the floor from agent_adapter.rs");
+    assert!(script.contains("--report-markers"), "verify.py must ask octopush-mcp for its markers");
+    // It never looks for the real home's Claude Code files: every claude it
+    // runs gets a home of its own.
+    for banned in ["expanduser", "Path.home", "~/.claude", "pwd.getpw"] {
+        assert!(!script.contains(banned), "verify.py uses `{banned}`");
+    }
+}
+
+/// The script's own scrubber and leak check, run where a `python3` is
+/// installed (the macOS runners have one): planted values are caught, and
+/// scrubbed text passes.
+#[test]
+fn the_verification_script_scrubs_what_the_leak_check_looks_for() {
+    let Some(python) = ["/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"]
+        .iter()
+        .map(|p| Path::new(*p))
+        .find(|p| p.is_file())
+    else {
+        return;
+    };
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/begin-on-arrival/verify.py");
+    let out = std::process::Command::new(python)
+        .arg("-I")
+        .arg(&script)
+        .arg("--self-check")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .expect("python3 runs");
+    assert!(
+        out.status.success(),
+        "verify.py --self-check failed:\n{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// What a recorded fixture must not hold, by kind (never the value).
+/// `strict` adds what the begin-on-arrival recordings are scrubbed of
+/// beyond the older recordings' rules: session ids, UUIDs, URLs, keys.
+fn fixture_leaks(text: &str, strict: bool) -> Vec<&'static str> {
+    use regex::Regex;
+    let mut kinds = Vec::new();
+    let email = Regex::new(r"(?i)\b[a-z0-9._%+-]+@((?:[a-z0-9-]+\.)+[a-z]{2,})\b").unwrap();
+    if email.captures_iter(text).any(|c| {
+        !["example.com", "example.org", "example.net", "example.invalid"].contains(&c[1].to_ascii_lowercase().as_str())
+    }) {
+        kinds.push("an email address");
+    }
+    let users = Regex::new(r#"/Users/([^/\s"'`]+)"#).unwrap();
+    if users.captures_iter(text).any(|c| !["dev", "sample-user", "Shared"].contains(&&c[1])) {
+        kinds.push("a home folder under /Users");
+    }
+    if ["/home/", "/var/folders/", "/private/var/"].iter().any(|p| text.contains(p)) {
+        kinds.push("a home or temporary folder");
+    }
+    if !strict {
+        return kinds;
+    }
+    if text.contains("/tmp/") || text.contains("/root/") {
+        kinds.push("a home or temporary folder");
+    }
+    let session = Regex::new(r"session_[A-Za-z0-9]+").unwrap();
+    if session.find_iter(text).any(|m| !m.as_str().starts_with("session_fixture")) {
+        kinds.push("a session id");
+    }
+    let uuid = Regex::new(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b").unwrap();
+    if uuid.find_iter(text).any(|m| !(m.as_str().starts_with("aaaaaaaa-0000-4000-8000-") || m.as_str().starts_with("00000000-0000-4000-8000-"))) {
+        kinds.push("a UUID");
+    }
+    let url = Regex::new(r#"(?i)\bhttps?://([^/\s"'<>)]+)([^\s"'<>)]*)"#).unwrap();
+    if url.captures_iter(text).any(|c| {
+        let host = c[1].to_ascii_lowercase();
+        let allowed = ["claude.ai", "code.claude.com", "anthropic.com", "www.anthropic.com", "example.com", "example.invalid"].contains(&host.as_str());
+        !allowed || !(c[2].is_empty() || &c[2] == "/" || &c[2] == "/redacted")
+    }) {
+        kinds.push("a URL");
+    }
+    if Regex::new(r"sk-ant-[A-Za-z0-9]").unwrap().find_iter(text).any(|m| !text[m.start()..].starts_with("sk-ant-fixture")) {
+        kinds.push("a key");
+    }
+    if Regex::new(r"\borg_[A-Za-z0-9]{6,}").unwrap().is_match(text) {
+        kinds.push("an organization id");
+    }
+    kinds.dedup();
+    kinds
+}
+
+/// Every file under `dir`, README files aside (they are prose, not output).
+fn fixture_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else { return out };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(fixture_files(&path));
+        } else if path.file_name().is_some_and(|n| n != "README.md") {
+            out.push(path);
+        }
+    }
+    out
+}
+
+#[test]
+fn the_leak_check_catches_what_it_looks_for() {
+    for planted in [
+        "account: someone@company.io",
+        "cwd /Users/jdoe/code",
+        "cwd /home/jdoe/code",
+        "/var/folders/xy/T/octopush-begin-verify-1/home",
+        "/private/var/folders/xy",
+    ] {
+        assert!(!fixture_leaks(planted, false).is_empty(), "{planted:?} passed");
+        assert!(!fixture_leaks(planted, true).is_empty(), "{planted:?} passed the strict check");
+    }
+    for planted in [
+        "https://claude.ai/code/session_01AbCdEf",
+        "session 3f2a9c1d-77e0-4a00-8b00-1234567890ab",
+        "https://internal.corp.example.dev/x",
+        "https://claude.ai/code/abc",
+        "ANTHROPIC_API_KEY=sk-ant-api03-abc",
+        "organization org_01AbCdEfGh",
+        "cwd /tmp/x",
+    ] {
+        assert!(!fixture_leaks(planted, true).is_empty(), "{planted:?} passed the strict check");
+    }
+    let clean = "dev@example.com in /Users/dev/verify/projects; session_fixture0001; \
+                 aaaaaaaa-0000-4000-8000-000000000001; https://claude.ai/redacted and sk-ant-fixture-not-a-key; \
+                 npm @anthropic-ai/claude-code@2.1.314";
+    assert_eq!(fixture_leaks(clean, true), Vec::<&str>::new());
+}
+
+#[test]
+fn recorded_fixtures_hold_no_account_host_or_home() {
+    for path in fixture_files(&fixture_root()) {
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let leaks = fixture_leaks(&text, false);
+        assert!(leaks.is_empty(), "[{}] holds {}", path.display(), leaks.join(", "));
+    }
+    for path in fixture_files(&begin_fixture_root()) {
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("[{}] unreadable: {e}", path.display()));
+        let leaks = fixture_leaks(&text, true);
+        assert!(leaks.is_empty(), "[{}] holds {} — re-run the scrubber, never edit by hand", path.display(), leaks.join(", "));
+    }
+}
+
+/// The items of the design's §15 slice 1, one key each in a recording's
+/// `observations.json` (the verification script writes the same list).
+const BEGIN_OBSERVATIONS: [&str; 24] = [
+    "begin_line",
+    "first_message_prefixes",
+    "at_path_outside_worktree",
+    "names_like_flags",
+    "trust_never_trusted",
+    "trust_parent_folder",
+    "check_this_project",
+    "rc_confirmation",
+    "hooks_before_trust",
+    "rc_output_connected",
+    "rc_output_cannot_connect",
+    "auth_status",
+    "fish",
+    "mcp_env_run_terminal",
+    "mcp_env_stage",
+    "stage_hook_mcp_call",
+    "stage_hook_mcp_matcher",
+    "stage_hook_subagent",
+    "rc_at_startup_false",
+    "rc_at_startup_before_trust",
+    "asking_mode_reads_ssh",
+    "asking_mode_reads_octopush_settings",
+    "server_mode_first_message",
+    "server_mode_worktrees",
+];
+
+#[test]
+fn the_verification_script_records_every_observation() {
+    let script = verification_script();
+    for key in BEGIN_OBSERVATIONS {
+        assert!(script.contains(&format!("\"{key}\"")), "verify.py never records `{key}`");
+    }
+}
+
+/// The begin-on-arrival recordings: every directory with a `VERSION`.
+fn begin_recordings() -> Vec<Rec> {
+    let Ok(entries) = std::fs::read_dir(begin_fixture_root()) else { return Vec::new() };
+    let mut out: Vec<Rec> = entries
+        .flatten()
+        .filter(|e| e.path().join("VERSION").is_file())
+        .map(|e| {
+            let dir = e.path();
+            let version = std::fs::read_to_string(dir.join("VERSION")).unwrap().trim().to_string();
+            assert_eq!(version, e.file_name().to_string_lossy(), "[{}] VERSION disagrees with its directory", dir.display());
+            Rec { dir, version }
+        })
+        .collect();
+    out.sort_by_key(|r| semver_key(&r.version));
+    out
+}
+
+/// Once the owner has run the script: the floor is among the recordings,
+/// every item has an observation, the form Octopush uses delivered the
+/// message as the first turn in the asking mode, and a real `PreToolUse`
+/// payload for an MCP tool is one the guard reads and refuses. Until then
+/// there is nothing to check, and the design's addendum says so.
+#[test]
+fn begin_on_arrival_recordings_hold_what_the_design_relies_on() {
+    let recs = begin_recordings();
+    if recs.is_empty() {
+        return;
+    }
+    let floor = crate::agent_adapter::TESTED_CLAUDE_FLOOR;
+    assert!(
+        recs.iter().any(|r| r.version == floor),
+        "begin-on-arrival recordings are {:?}, without the floor {floor}",
+        recs.iter().map(|r| &r.version).collect::<Vec<_>>()
+    );
+    for rec in &recs {
+        let fx = rec.label("observations.json").replace("claude-code/", "claude-code-begin-on-arrival/");
+        let obs = rec.json("observations.json");
+        for key in BEGIN_OBSERVATIONS {
+            let seen = require(&fx, &obs, &format!("{key}.observed"));
+            assert!(seen.as_str().is_none_or(|s| !s.trim().is_empty()),"[{fx}] `{key}` has an empty observation");
+        }
+        let form = crate::handoff_begin::BEGIN_FORM;
+        let forms = require(&fx, &obs, "begin_line.working_forms").as_array().cloned().unwrap_or_default();
+        assert!(
+            forms.iter().any(|f| f.as_u64() == Some(form as u64)),
+            "[{fx}] Claude Code {} doesn't take a first message with Remote Control in form {form} \
+             (working forms: {forms:?}). Hand-offs must wait with `cli_form` (design §6.4) until the line changes.",
+            rec.version
+        );
+        let dir = format!("hooks/begin-form-{form}");
+        let message = rec.text(&format!("{dir}/message.txt"));
+        let prompts = rec.jsonl(&format!("{dir}/UserPromptSubmit.jsonl"));
+        let first = prompts.first().unwrap_or_else(|| panic!("[{fx}] no UserPromptSubmit for form {form}"));
+        assert_eq!(
+            require_str(&fx, first, "prompt").trim(),
+            message.trim(),
+            "[{fx}] the first turn is not the message, byte for byte"
+        );
+        if let Some(mode) = first.get("permission_mode").and_then(Value::as_str) {
+            assert_eq!(mode, "default", "[{fx}] the begun session is not in the asking mode");
+        }
+        if rec.dir.join("stage-hooks/mcp-only/PreToolUse.jsonl").is_file() {
+            for call in rec.jsonl("stage-hooks/mcp-only/PreToolUse.jsonl") {
+                let name = require_str(&fx, &call, "tool_name");
+                assert!(name.starts_with("mcp__"), "[{fx}] the `mcp__.*` matcher let `{name}` through");
+                assert!(require(&fx, &call, "tool_input").is_object(), "[{fx}] `tool_input` is not an object");
+                assert!(crate::ship_guard::reply_for(&call.to_string()).is_some(), "[{fx}] the guard doesn't refuse {name}");
+            }
+        }
+    }
+}

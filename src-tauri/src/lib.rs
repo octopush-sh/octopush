@@ -32,6 +32,7 @@ pub mod findings;
 mod fleet_status;
 pub mod fs_safe;
 pub mod handoff;
+pub mod handoff_begin;
 mod menu_bar;
 pub mod gateway;
 pub mod git_ops;
