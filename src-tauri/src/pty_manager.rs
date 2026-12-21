@@ -1284,30 +1284,37 @@ mod tests {
         let cwd = d.tmp.path().to_string_lossy().into_owned();
         let env: HashMap<String, String> = [(BIN_ENV.to_string(), "/data/ship-nothing/ws-1".to_string())].into();
         let running = |id: &str| client.list_terminals().unwrap().into_iter().find(|t| t.id == id && t.running).and_then(|t| t.pid);
-        let settle = |id: &str, pid: u32| assert!(eventually(20, || running(id) == Some(pid)), "{id} runs as {pid}");
-        // The OS can show a fresh process's environment empty for a moment.
-        let first_env = |pid: u32| -> Vec<String> {
+        let settle = |id: &str, pid: u32| assert!(eventually(30, || running(id) == Some(pid)), "{id} runs as {pid}");
+        // The shell's first environment, once the OS shows it: a read holding
+        // `mark`, an entry only its spawn gave it. On a loaded runner a fresh
+        // process's environment can read empty for many seconds (#1851), so
+        // this waits for that entry, up to a generous bound, and a read that
+        // never shows it fails here rather than as a missing nonce.
+        let first_env = |pid: u32, mark: &str| -> Vec<String> {
             let env = std::cell::RefCell::new(Vec::new());
-            eventually(20, || {
+            let read = eventually(30, || {
                 *env.borrow_mut() = crate::ship_barrier::seen(pid).env.unwrap_or_default();
-                !env.borrow().is_empty()
+                env.borrow().iter().any(|e| e == mark)
             });
+            let keys: Vec<String> = env.borrow().iter().map(|e| e.split('=').next().unwrap_or_default().to_string()).collect();
+            assert!(read, "{pid}'s own environment, with {mark}, reads; it reads keys {keys:?}");
             env.into_inner()
         };
         let key = format!("{NONCE_ENV}=");
-        let nonce_of = |pid: u32| first_env(pid).iter().find_map(|e| e.strip_prefix(key.as_str()).map(str::to_string));
+        let nonce_of = |pid: u32, mark: &str| first_env(pid, mark).iter().find_map(|e| e.strip_prefix(key.as_str()).map(str::to_string));
+        let barrier = format!("{BIN_ENV}=/data/ship-nothing/ws-1");
 
         let SpawnMode::Spawned { pid: a } = pty.spawn_or_attach(Quiet, opts("proof-a", &cwd, &env)).unwrap() else {
             panic!("proof-a spawned fresh")
         };
         settle("proof-a", a);
-        let first = nonce_of(a).expect("a nonce in its first environment");
+        let first = nonce_of(a, barrier.as_str()).expect("a nonce in its first environment");
         assert_eq!(pty.ledger.proof("proof-a"), Some(Proof::Waiting));
         let Some(SpawnMode::Spawned { pid: b }) = pty.restart_judged(Quiet, opts("proof-a", &cwd, &env), Some(a)).unwrap() else {
             panic!("proof-a restarted")
         };
         settle("proof-a", b);
-        let second = nonce_of(b).expect("a nonce after the restart");
+        let second = nonce_of(b, barrier.as_str()).expect("a nonce after the restart");
         assert_ne!(first, second, "a fresh nonce per spawn");
         assert_eq!(pty.ledger.proof("proof-a"), Some(Proof::Waiting), "the last shell's proof forgotten");
 
@@ -1317,9 +1324,13 @@ mod tests {
         assert_eq!(fresh.ledger.proof("proof-a"), Some(Proof::Waiting));
         assert_eq!(fresh.ledger.rewatch("proof-a", b, None), Some(second), "watched for the shell's own nonce");
 
-        pty.spawn(Quiet, opts("proof-c", &cwd, &HashMap::new())).unwrap();
+        // No barrier, only an entry that tells its own environment apart.
+        let mark = "OCTOPUSH_TEST_SPAWN=proof-c";
+        let outside: HashMap<String, String> = [("OCTOPUSH_TEST_SPAWN".to_string(), "proof-c".to_string())].into();
+        pty.spawn(Quiet, opts("proof-c", &cwd, &outside)).unwrap();
+        assert!(eventually(30, || running("proof-c").is_some()), "proof-c runs");
         let c = running("proof-c").expect("proof-c runs");
-        assert_eq!(nonce_of(c), None, "outside a barrier: no nonce");
+        assert_eq!(nonce_of(c, mark), None, "outside a barrier: no nonce");
         assert_eq!(pty.ledger.proof("proof-c"), None);
         for id in ["proof-a", "proof-c"] {
             let _ = pty.remove(id);
