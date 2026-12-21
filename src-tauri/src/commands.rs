@@ -5036,6 +5036,14 @@ fn terminal_session_options(
         // or not at all. An agent CLI started in one is an agent too.
         let barrier = crate::ship_barrier::terminal_env_for(&state.db, ws)
             .map_err(|why| AppError::Other(crate::ship_barrier::terminal_refusal(&why)))?;
+        // The setup runner puts the barrier's finish step in front of the
+        // script when its shell is bash, sh or dash (#1788); the runner
+        // hands over to the login wrapper the barrier names itself.
+        if crate::ship_barrier::spawns_runner(shell.as_deref()) {
+            if let Some(prelude) = crate::ship_barrier::setup_prelude(&barrier) {
+                env.insert(crate::workspace_setup::PRELUDE_ENV.to_string(), prelude);
+            }
+        }
         env.extend(barrier);
     }
     let db_for_activity = std::sync::Arc::clone(&state.db);
