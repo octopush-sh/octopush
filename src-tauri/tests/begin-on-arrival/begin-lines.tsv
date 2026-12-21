@@ -1,0 +1,12 @@
+# The begin line's candidates (begin on arrival, spec §6.4), in the order to try.
+# Read by verify.sh, which runs each against a real Claude Code, and by the contract
+# tests in src-tauri/src/claude_code_contract.rs, which check each keeps the message,
+# the name and the asking mode. One candidate per line: an id, a tab, then the
+# arguments after `claude`, separated by single spaces. `{message}` is the first
+# message (one argument); `{name}` is the session's name; `{mode}` is the asking
+# permission mode's name as that Claude Code's --help lists it (`manual` from 2.1.314,
+# `default` before). "Claude Code on this Mac" is the same line without its
+# `--remote-control` argument.
+rc-message-first	{message} --name={name} --permission-mode {mode} --remote-control
+rc-named-message-last	--name={name} --permission-mode {mode} --remote-control={name} {message}
+rc-double-dash	--name={name} --permission-mode {mode} --remote-control -- {message}
