@@ -130,7 +130,7 @@ export function barrierNote(shell: string): string {
   return (
     `[process barrier: this terminal runs ${shell}. git push is refused here. ` +
     "gh and the publish and deploy tools are checked only while the barrier's folder stays first on PATH, " +
-    `and ${shell}'s startup files can move it. A zsh terminal puts it back first after its startup files.]`
+    `and ${shell}'s startup files can move it. A zsh, bash, sh or dash terminal puts it back first after its startup files.]`
   );
 }
 
