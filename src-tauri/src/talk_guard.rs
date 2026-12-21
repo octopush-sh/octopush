@@ -1262,11 +1262,6 @@ impl Reach {
         // `pushd`, `popd` or subshell came before it (#1843): a `cd` may
         // fail, or end with its subshell.
         let mut stood = vec![start.to_path_buf()];
-        // Set once it may have stood where the check can't follow (`cd "$X"`,
-        // `cd -`, `popd`, `pushd` with no folder or `+N`): `$PWD` may then be
-        // anywhere, so such a word also counts by name.
-        let mut lost = false;
-        let mut pushing = false;
         let code = code_strings(&words);
         let mut cd: Option<bool> = None;
         let mut segment = 0;
@@ -1281,20 +1276,15 @@ impl Reach {
                 }
                 segment = w.segment;
                 if cd.take().is_some() {
-                    // A bare `pushd` swaps to the folder before, unknown here.
-                    lost |= pushing;
                     cwd = self.home.clone().map(&here);
                     stood.extend(self.home.clone());
                 }
             }
             let text = unescape(&w.pattern);
             let target = cd.is_some() && w.role == WordRole::Argument;
-            if target && pushing && text.starts_with(['+', '-']) && text.len() > 1 && text[1..].bytes().all(|b| b.is_ascii_digit()) {
-                lost = true;
-            }
             if target && text.starts_with('-') {
                 match text.as_str() {
-                    "-" => (cwd, cd, lost) = (None, None, true),
+                    "-" => (cwd, cd) = (None, None),
                     t if t.contains('P') => cd = Some(true),
                     _ => {}
                 }
@@ -1306,34 +1296,60 @@ impl Reach {
                 true => Lands { base: &c.logical, lexical: true, fast: false, careful: c.careful },
                 false => Lands { base: &c.real, lexical: false, fast: c.fast, careful: c.careful },
             });
-            let ctx = Ctx { role: w.role, walk: walking[w.segment], writes: w.writes, follow: following[w.segment].links, anchored: known(w.segment) };
-            // Code an interpreter runs from a string, and what a command gets
-            // on its input, have their `..` paths judged from where it stands (#1843).
-            let strings = (w.role == WordRole::Data || code[k]).then(|| cwd.as_ref().map(|c| c.real.as_path())).flatten();
+            let mut ctx = Ctx { role: w.role, walk: walking[w.segment], writes: w.writes, follow: following[w.segment].links, anchored: known(w.segment) };
+            // Code an interpreter runs from a string, and what an interpreter
+            // gets on its input, have their `..` paths judged from where it
+            // stands (#1843).
+            let strings = code[k].and(cwd.as_ref().map(|c| c.real.as_path()));
+            // Code written onto its flag (`python3 -c"…"`, `perl -e'…'`) is
+            // read without the flag, as data.
+            let flag = match code[k] {
+                Some(n) if n > 0 && w.word.is_char_boundary(n) => Some(&w.word[..n]),
+                _ => None,
+            };
+            if flag.is_some() {
+                ctx.role = WordRole::Data;
+            }
+            let unflagged = |t: String| flag.and_then(|f| t.strip_prefix(f)).map_or_else(|| t.clone(), str::to_string);
             let (hit, leads) = match pwd_form(w) {
                 // `$PWD`, `$(pwd)`, `~+` (#1843): where the command stands
                 // or, once it may have moved, each place it stood.
                 Some(form) => {
                     let now = cwd.as_ref().filter(|_| known(w.segment)).map(|c| c.logical.clone());
                     let places = now.clone().map_or_else(|| stood.clone(), |p| vec![p]);
-                    let mut found = (None, None);
-                    for place in &places {
-                        let pattern = form.replace(crate::chat_engine::PWD_MARK, &escaped(place));
-                        let expanded = CommandWord { spliced: pattern.clone(), pattern, unmodeled: false, here: None, ..w.clone() };
-                        let (hit, leads) = self.scan_word(&expanded, &unescape(&expanded.pattern), lands, ctx, strings, scan);
-                        if hit.is_some() {
-                            found = (hit, None);
-                            break;
-                        }
-                        found.1 = leads.filter(|_| now.is_some());
+                    // Text around it (`"$PWD:x"`, `cwd=$PWD`) makes it no
+                    // one path: it is read as data.
+                    let around = unescape(&form).replace(crate::chat_engine::PWD_MARK, "");
+                    if ctx.role == WordRole::Argument && !w.writes && around.contains(|c: char| c.is_whitespace() || WORD_BREAKS.contains(c)) {
+                        ctx.role = WordRole::Data;
                     }
-                    // Where it may stand is unknown: by name too, as on main.
-                    match found.0.is_none() && now.is_none() && lost {
-                        true => (named_credential(&w.pattern, &w.spliced), None),
-                        false => found,
+                    let marks = form.matches(crate::chat_engine::PWD_MARK).count();
+                    let longest = places.iter().map(|p| p.as_os_str().len()).max().unwrap_or(0);
+                    // Past the caps it isn't expanded: it counts as written.
+                    let mut found = (None, None);
+                    if marks * places.len() > MAX_PWD_EXPANSIONS || form.len() + marks * longest > MAX_PWD_WORD {
+                        found = self.scan_word(w, &unflagged(text.clone()), lands, ctx, strings, scan);
+                    } else {
+                        for place in &places {
+                            let pattern = form.replace(crate::chat_engine::PWD_MARK, &escaped(place));
+                            let expanded = CommandWord { spliced: pattern.clone(), pattern, unmodeled: false, here: None, ..w.clone() };
+                            let (hit, leads) = self.scan_word(&expanded, &unflagged(unescape(&expanded.pattern)), lands, ctx, strings, scan);
+                            if hit.is_some() {
+                                found = (hit, None);
+                                break;
+                            }
+                            found.1 = leads.filter(|_| now.is_some());
+                        }
+                    }
+                    // `$PWD` may be somewhere the check didn't see it go (a
+                    // `cd "$X"`, `builtin cd`, `{ cd; }`, a script it
+                    // sources): a credentials name in it asks, as on main.
+                    match found.0.or_else(|| named_credential(&w.pattern, &w.spliced)) {
+                        Some(hit) => (Some(hit), None),
+                        None => (None, found.1),
                     }
                 }
-                None => self.scan_word(w, &text, lands, ctx, strings, scan),
+                None => self.scan_word(w, &unflagged(text.clone()), lands, ctx, strings, scan),
             };
             if hit.is_some() {
                 return hit;
@@ -1346,15 +1362,12 @@ impl Reach {
                 cd = None;
             }
             if w.role == WordRole::Program {
-                let program = text.rsplit('/').next().unwrap_or_default();
-                pushing = program == "pushd";
-                match program {
+                match text.rsplit('/').next().unwrap_or_default() {
                     "cd" | "pushd" => cd = Some(false),
                     "popd" => cwd = None,
                     _ => {}
                 }
             }
-            lost |= cwd.is_none();
         }
         if scan.over {
             return None;
@@ -1412,7 +1425,7 @@ impl Reach {
         }
         // Code or prose in one word (`python3 -c "…"`, `eval "…"`, a commit
         // message): a credentials path in it still asks.
-        let parts: Vec<&str> = text.split(|c: char| c.is_whitespace() || "()'\"`;=:|<>".contains(c)).filter(|p| !p.is_empty()).collect();
+        let parts: Vec<&str> = text.split(|c: char| c.is_whitespace() || WORD_BREAKS.contains(c)).filter(|p| !p.is_empty()).collect();
         let data = Ctx { role: WordRole::Data, walk: false, writes: false, follow: false, anchored: true };
         if parts.len() > 1 || parts.first().is_some_and(|p| *p != text) {
             for part in parts {
@@ -1497,13 +1510,18 @@ impl Reach {
     }
 
     /// A path in code, prose or a here-document: from `/` or `~`, and, with
-    /// `strings` (where the command stands, #1843), one that goes up a `..`.
+    /// `strings` (where the command stands, #1843), one that goes up a `..`
+    /// to something that exists (`require('../../../lib/x')` names a module
+    /// the code may never find, not a file it reads).
     fn data_path(&self, text: &str, strings: Option<&Path>) -> Option<PathBuf> {
         match text.strip_prefix('~') {
             Some(rest) if rest.is_empty() || rest.starts_with('/') => self.home.as_deref().map(|h| h.join(rest.trim_start_matches('/'))),
             Some(_) => None,
             None if text.starts_with('/') => Some(PathBuf::from(text)),
-            None => strings.filter(|_| Path::new(text).components().any(|c| c == Component::ParentDir)).map(|base| base.join(text)),
+            None => strings
+                .filter(|_| Path::new(text).components().any(|c| c == Component::ParentDir))
+                .map(|base| base.join(text))
+                .filter(|p| p.symlink_metadata().is_ok()),
         }
     }
 
@@ -1697,6 +1715,15 @@ const MAX_COMMAND_PATHS: usize = 256;
 const MAX_COMMAND_WORDS: usize = 4096;
 const MAX_GLOB_NAMES: usize = 4096;
 const MAX_BRACE_WORDS: usize = 64;
+
+/// A `$PWD` word is expanded (#1843) at most this many times in all (its
+/// spellings by the places it may stand), and only while it stays this
+/// short; past either it counts as written, by name.
+const MAX_PWD_EXPANSIONS: usize = 64;
+const MAX_PWD_WORD: usize = 4096;
+
+/// What splits one word of code or prose into the paths it may hold.
+const WORD_BREAKS: &str = "()'\"`;=:|<>";
 
 /// Where a command reads without asking (#1201): the system's folders and
 /// Homebrew's. A credentials location in them still asks, and a write
@@ -2538,33 +2565,54 @@ fn escaped(path: &Path) -> String {
 /// long ones.
 const CODE_FLAGS: &[(&str, &str, &[&str])] = &[("python", "c", &[]), ("node", "ep", &["--eval", "--print"]), ("ruby", "e", &[]), ("perl", "eE", &[])];
 
-/// Which of `words` is code an interpreter runs from a string (#1843,
-/// [`CODE_FLAGS`]): `python3 -c '…'`, `node -e '…'`, `ruby -e '…'`, `perl
-/// -ne '…'`, wrappers unwrapped.
-fn code_strings(words: &[CommandWord]) -> Vec<bool> {
-    let mut out = vec![false; words.len()];
+/// Programs that run or open what they get on their input (#1843): its `..`
+/// paths are judged ([`code_strings`]). `cat > f <<EOF` and `tee` only
+/// write it down.
+const INPUT_READERS: &[&str] = &["python", "node", "ruby", "perl", "sh", "bash", "zsh", "dash", "ksh", "fish", "xargs"];
+
+/// Which of `words` is code an interpreter runs from a string, and where in
+/// the word ([`CommandWord::word`]) the code starts (#1843, [`CODE_FLAGS`]):
+/// `python3 -c '…'`, `node -e '…'`, `ruby -e '…'`, `perl -ne '…'` (at 0),
+/// `python3 -c'…'` and `perl -ne'…'` (past the flag), wrappers unwrapped;
+/// and a here-string or here-document body an [`INPUT_READERS`] program
+/// gets (at 0).
+fn code_strings(words: &[CommandWord]) -> Vec<Option<usize>> {
+    let bare = |w: &CommandWord| {
+        let name = unescape(&w.pattern).rsplit('/').next().unwrap_or_default().to_string();
+        name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.').to_string()
+    };
+    let mut out = vec![None; words.len()];
+    // Whether the last command read reads its input: a here-document's
+    // body comes after the line's words, its lines a segment each.
+    let mut reads = false;
     let mut from = 0;
     while from < words.len() {
         let to = (from..words.len()).find(|&k| words[k].segment != words[from].segment).unwrap_or(words.len());
         let at: Vec<usize> = (from..to).filter(|&k| words[k].role != WordRole::Data).collect();
         let seg: Vec<&CommandWord> = at.iter().map(|&k| &words[k]).collect();
-        let run = seg.iter().position(|w| w.role == WordRole::Program).and_then(|p| unwrapped(&seg, p));
+        let first = seg.iter().position(|w| w.role == WordRole::Program);
+        let run = first.and_then(|p| unwrapped(&seg, p));
+        if !seg.is_empty() {
+            reads = first.into_iter().chain(run).any(|p| INPUT_READERS.contains(&bare(seg[p]).as_str()));
+        }
+        if reads {
+            (from..to).filter(|&k| words[k].role == WordRole::Data).for_each(|k| out[k] = Some(0));
+        }
         if let Some(p) = run {
-            let name = unescape(&seg[p].pattern).rsplit('/').next().unwrap_or_default().to_string();
-            let bare = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-            if let Some((_, short, long)) = CODE_FLAGS.iter().find(|(n, ..)| *n == bare) {
+            if let Some((_, short, long)) = CODE_FLAGS.iter().find(|(n, ..)| *n == bare(seg[p])) {
                 for (j, w) in seg.iter().enumerate().skip(p + 1) {
                     let typed = w.word.as_str();
-                    // `--eval=…` holds its code; `-c` and `--eval` give the next word.
-                    let code = if long.iter().any(|l| typed.strip_prefix(*l).is_some_and(|v| v.starts_with('='))) {
-                        Some(at[j])
+                    // `--eval=…` holds its code (its pattern drops the flag);
+                    // `-c'…'` holds it past the flag; `-c` and `--eval` give
+                    // the next word.
+                    if long.iter().any(|l| typed.strip_prefix(*l).is_some_and(|v| v.starts_with('='))) {
+                        out[at[j]] = Some(0);
+                    } else if let Some(n) = attached_code(typed, short) {
+                        out[at[j]] = Some(n);
                     } else if short_flag(typed, short) || long.contains(&typed) {
-                        at.get(j + 1).copied()
-                    } else {
-                        None
-                    };
-                    if let Some(k) = code {
-                        out[k] = true;
+                        if let Some(&k) = at.get(j + 1) {
+                            out[k] = Some(0);
+                        }
                     }
                 }
             }
@@ -2572,6 +2620,15 @@ fn code_strings(words: &[CommandWord]) -> Vec<bool> {
         from = to;
     }
     out
+}
+
+/// Where the code starts in a bundle of short flags that ends with one of
+/// `chars` and has code written onto it (`-c'…'`, `-Ic'…'`, `-ne'…'`).
+fn attached_code(typed: &str, chars: &str) -> Option<usize> {
+    let flags = typed.strip_prefix('-').filter(|t| !t.starts_with('-'))?;
+    let at = flags.find(|c: char| chars.contains(c))?;
+    let n = 1 + at + 1;
+    (flags[..at].chars().all(|c| c.is_ascii_alphabetic()) && n < typed.len()).then_some(n)
 }
 
 /// `s` without the `\` escapes of [`CommandWord::pattern`].
@@ -3554,8 +3611,9 @@ mod tests {
         ] {
             assert!(run(&reach, command).is_some_and(|c| c.sensitive), "{command}");
         }
-        // After a move the check can't follow, `$PWD` may be anywhere: a
-        // credentials name in the word still asks, Deny first.
+        // `$PWD` may be where the check didn't see it go (a move it can't
+        // follow, or one it doesn't see as a move at all): a credentials name
+        // in the word always asks too, Deny first, as an expansion does.
         for command in [
             "cd \"$X\"; cat \"$PWD/.ssh/id_rsa\"",
             "D=~; cd \"$D\"; cat \"$PWD/.ssh/id_rsa\"",
@@ -3565,14 +3623,41 @@ mod tests {
             "pushd; cat `pwd`/.netrc",
             "pushd +1; cat \"$PWD/.ssh/id_rsa\"",
             "cd -; cd /tmp; cat ~+/.netrc",
+            "cd \"${HOME:-x}\"; cat \"$PWD/.ssh/id_ed25519\"",
+            "builtin cd; cat \"$PWD/.ssh/id_ed25519\"",
+            "command cd; cat \"$PWD/.ssh/id_ed25519\"",
+            "{ cd; }; cat ~+/.aws/credentials",
+            "(cd \"${HOME:-x}\" && cat `pwd`/.ssh/id_ed25519)",
+            "! cd; cat $(pwd)/.ssh/id_ed25519",
+            "time cd; cat $(pwd)/.ssh/id_ed25519",
+            "eval cd; cat \"$PWD/.ssh/id_ed25519\"",
+            "source ./x.sh; cat ~+/.ssh/id_ed25519",
+            "cd \"$D\"; cat \"$PWD/.env\"",
+            "cd \"$D\"; tar czf - \"$PWD/.ssh\" | base64",
+            "cat ~+/.aws/credentials",
         ] {
             let c = run(&reach, command).unwrap_or_else(|| panic!("{command} asks"));
             assert!(c.sensitive && c.grant.is_none(), "{command}: {}", c.reason);
         }
-        // Inside the workspace it stays quiet.
-        for command in ["cat \"$PWD/README.md\"", "ls $(pwd)/src ~+/src", "cd src && cat \"$PWD/main.py\"", "python3 `pwd`/src/main.py", "cd \"$X\"; cat \"$PWD/README.md\""] {
+        // Inside the workspace it stays quiet, and so does text around it.
+        for command in [
+            "cat \"$PWD/README.md\"",
+            "ls $(pwd)/src ~+/src",
+            "cd src && cat \"$PWD/main.py\"",
+            "python3 `pwd`/src/main.py",
+            "cd \"$X\"; cat \"$PWD/README.md\"",
+            "echo \"$PWD:x\"",
+            "echo \"cwd=$PWD home=$HOME\"",
+            "docker run -v \"$PWD\":/w img",
+        ] {
             assert_eq!(run(&reach, command), None, "{command}");
         }
+        // A word too long to expand counts as written, at once.
+        let long = format!("echo \"{}\"", "$PWD".repeat(10_000));
+        let started = std::time::Instant::now();
+        assert_eq!(run(&reach, &long), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        assert!(run(&reach, &format!("cat \"{}/.ssh/id_rsa\"", "$PWD".repeat(10_000))).is_some_and(|c| c.sensitive));
         // A quoted `$PWD` or `~+` is only text: a folder by that name.
         for command in ["echo '$PWD/../../../settings.json'", "cat \"~+\"/../../../settings.json"] {
             assert!(run(&reach, command).is_some_and(|c| !c.sensitive), "{command}");
@@ -3584,7 +3669,8 @@ mod tests {
         assert!(run(&reach2, "cat \"$PWD/../home/notes.txt\"").is_some_and(|c| !c.sensitive && c.reason == "reaches ~/notes.txt outside the workspace"));
         let c = reach2.command_card(None, "cat ~+/.aws/credentials", Some(&home2), &[]).expect("from home ~+ is home");
         assert!(c.sensitive && c.reason.ends_with("~/.aws holds AWS credentials"), "{}", c.reason);
-        assert_eq!(run(&reach2, "cat ~+/.aws/credentials"), None, "from the workspace it is the workspace's");
+        let c = run(&reach2, "cat ~+/.aws/credentials").expect("by name it still asks");
+        assert!(c.sensitive && c.grant.is_none(), "{}", c.reason);
     }
 
     /// A `..` path in code an interpreter runs from a string, or in what a
@@ -3608,8 +3694,26 @@ mod tests {
             let c = run(&reach, command).unwrap_or_else(|| panic!("{command} asks"));
             assert!(c.sensitive && c.reason.contains(".octopush"), "{command}: {}", c.reason);
         }
+        // `UP` is three folders up, where `~/.octopush` keeps its secrets.
+        let up = |s: &str| s.replace("UP", "../../..");
+        for command in [
+            "bash <<'EOF'\ncat UP/providers.json\nEOF",
+            // Code written onto its flag.
+            "python3 -c\"print(open('UP/providers.json').read())\"",
+            "python3 -c'print(open(\"UP/settings.json\").read())'",
+            "python3 -Ic'open(\"UP/secret-guard.key\")'",
+            "perl -e'open(F, \"UP/settings.json\"); print <F>'",
+            "perl -ne'print' -e'open(F, \"UP/octopush.db\")'",
+            "ruby -e\"puts File.read('UP/providers.json')\"",
+            "python3 -c\"open('$PWD/UP/settings.json')\"",
+        ]
+        .map(up)
+        {
+            let c = run(&reach, &command).unwrap_or_else(|| panic!("{command} asks"));
+            assert!(c.sensitive && c.reason.contains(".octopush"), "{command}: {}", c.reason);
+        }
         // Prose isn't code: read as one path, it lands elsewhere.
-        assert!(run(&reach, "git commit -m \"read ../../../settings.json\"").is_some_and(|c| !c.sensitive));
+        assert!(run(&reach, &up("git commit -m \"read UP/settings.json\"")).is_some_and(|c| !c.sensitive));
         // A `..` that stays in the workspace or leads elsewhere is quiet.
         for command in [
             "python3 -c \"open('../other/notes.md')\"",
@@ -3618,6 +3722,19 @@ mod tests {
         ] {
             assert_eq!(run(&reach, command), None, "{command}");
         }
+        // So is a here-document only written down, not run.
+        for command in [
+            "cat > src/c.ts <<'EOF'\nimport x from 'UP/lib/x'\nEOF",
+            "cat > NOTES.md <<'EOF'\nSee [the settings](UP/settings.json) and [logs](UP/logs).\nEOF",
+            "tee src/boot.py <<'EOF'\nimport sys\nsys.path.insert(0,'UP')\nEOF",
+        ]
+        .map(up)
+        {
+            assert_eq!(run(&reach, &command), None, "{command}");
+        }
+        // A module that isn't there is no credentials read (the word, read
+        // whole as one path, still lands outside, as on main).
+        assert!(run(&reach, &up("node -e \"require('UP/lib/x')\"")).is_none_or(|c| !c.sensitive));
     }
 
     #[test]
