@@ -1508,15 +1508,18 @@ pub fn is_git_ref_arg(s: &str) -> bool {
 /// filters behave like the user's terminal). Returns the trimmed combined
 /// output; failures come back as friendly errors via `friendly_switch_error`.
 pub fn switch_branch(path: &Path, name: &str) -> AppResult<String> {
+    switch_branch_behind(None, path, name)
+}
+
+/// [`switch_branch`], behind `barrier` when there is one (#1853,
+/// `commands::git_shell_output`): then no hook runs.
+pub fn switch_branch_behind(barrier: Option<&crate::ship_barrier::Barrier>, path: &Path, name: &str) -> AppResult<String> {
     if !is_git_ref_arg(name) {
         return Err(AppError::Other(format!("'{name}' isn't a valid branch name.")));
     }
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
     let cmd = format!("git switch {} 2>&1", quote_git_ref(name));
-    let output = std::process::Command::new(&shell)
-        .arg("-l").arg("-c").arg(&cmd)
-        .current_dir(path)
-        .output()
+    let output = crate::commands::git_shell_output(barrier, &shell, &path.to_string_lossy(), &cmd, &[])
         .map_err(|e| AppError::Other(format!("failed to spawn git switch: {e}")))?;
     let combined = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if !output.status.success() {
@@ -1673,15 +1676,18 @@ pub fn clean_untracked(path: &Path) -> AppResult<Vec<String>> {
 /// `classify_pull` is reused: cherry-pick output never matches its diverged
 /// patterns, so the kinds collapse to Ok / Conflict / Error.
 pub fn cherry_pick(path: &Path, sha: &str) -> AppResult<PullOutcome> {
+    cherry_pick_behind(None, path, sha)
+}
+
+/// [`cherry_pick`], behind `barrier` when there is one (#1853,
+/// `commands::git_shell_output`): then no hook runs.
+pub fn cherry_pick_behind(barrier: Option<&crate::ship_barrier::Barrier>, path: &Path, sha: &str) -> AppResult<PullOutcome> {
     if !is_hex_sha(sha) {
         return Err(AppError::Other(format!("'{sha}' isn't a commit id.")));
     }
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-    let cmd = format!("git -c core.editor=true cherry-pick {} 2>&1", quote_git_ref(sha));
-    let output = std::process::Command::new(&shell)
-        .arg("-l").arg("-c").arg(&cmd)
-        .current_dir(path)
-        .output()
+    let cmd = format!("git {}cherry-pick {} 2>&1", crate::commands::no_editor(barrier), quote_git_ref(sha));
+    let output = crate::commands::git_shell_output(barrier, &shell, &path.to_string_lossy(), &cmd, &[])
         .map_err(|e| AppError::Other(format!("failed to spawn git cherry-pick: {e}")))?;
     let combined = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let kind = classify_pull(output.status.success(), &combined);

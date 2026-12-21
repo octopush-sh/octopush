@@ -18041,7 +18041,7 @@ mod conflict_resolution_tests {
     async fn abort_returns_repo_to_normal_state_with_clean_tree() {
         let tmp = conflicted_repo();
         let path = tmp.path().to_string_lossy().to_string();
-        crate::commands::abort_operation(path).await.expect("abort succeeds");
+        crate::commands::abort_operation_in(&no_workspace(), path).await.expect("abort succeeds");
         assert_eq!(operation_state(tmp.path()).unwrap(), None, "merge state cleared");
         let st = get_status(tmp.path()).unwrap();
         assert_eq!(st.conflicted, 0);
@@ -18055,8 +18055,14 @@ mod conflict_resolution_tests {
         let tmp = TempDir::new().unwrap();
         git(tmp.path(), &["init", "-b", "main"]);
         let path = tmp.path().to_string_lossy().to_string();
-        assert!(crate::commands::continue_operation(path.clone()).await.is_err());
-        assert!(crate::commands::abort_operation(path).await.is_err());
+        assert!(crate::commands::continue_operation_in(&no_workspace(), path.clone()).await.is_err());
+        assert!(crate::commands::abort_operation_in(&no_workspace(), path).await.is_err());
+    }
+
+    /// A database with no workspace: Review's git runs in the login shell.
+    fn no_workspace() -> parking_lot::Mutex<crate::db::Db> {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        parking_lot::Mutex::new(crate::db::Db::open(tmp.path()).unwrap())
     }
 }
 
@@ -27131,8 +27137,8 @@ mod secret_guard_tests {
         stage(&repo, "cfg.ts");
         let path = dir.path().to_string_lossy().to_string();
 
-        let commit = crate::commands::commit_changes(path.clone(), "msg".into(), None, None).await;
-        let amend = crate::commands::amend_commit(path.clone(), "msg".into(), Some("stale".into()), None).await;
+        let commit = crate::commands::commit_changes_in(&no_mission(), path.clone(), "msg".into(), None, None, false).await;
+        let amend = crate::commands::commit_changes_in(&no_mission(), path.clone(), "msg".into(), Some("stale".into()), None, true).await;
         for r in [commit, amend] {
             match r {
                 Err(crate::error::AppError::SecretsFound { findings, .. }) => {
@@ -27359,6 +27365,48 @@ mod secret_guard_tests {
         assert_eq!(env.get("OCTOPUSH_PORT"), Some(&block.base.to_string()));
         let r = crate::commands::run_test_command_in(&db, ws.clone(), "echo port=$OCTOPUSH_PORT".into()).await.unwrap();
         assert_eq!(printed_port(&r), Some(block.base.to_string()), "{r:?}");
+    }
+
+    /// Review's Commit and Amend run behind the barrier in a ship-nothing
+    /// workspace (#1853): a pre-commit hook an agent planted through
+    /// `core.hooksPath`, which pushes, doesn't run, and the remote receives
+    /// nothing. In a delivering workspace they run in the login shell as
+    /// before, the repository's hooks included.
+    #[tokio::test]
+    async fn reviews_commit_runs_no_planted_hook_in_a_mission_that_ships_nothing() {
+        let _s = SettingsGuard::new(serde_json::json!({}));
+        let (_tmp, ws, remote) = repo_with_bare_remote();
+        let dir = Path::new(&ws);
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        for (k, v) in [("user.name", "t"), ("user.email", "t@example.com"), ("commit.gpgsign", "false"), ("core.hooksPath", ".githooks")] {
+            git(&["config", k, v]);
+        }
+        let hooks = dir.join(".githooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\ntouch \"$PWD/hook-ran\"\ngit push -q origin feat/x\nexit 0\n").unwrap();
+        std::fs::set_permissions(&hook, <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755)).unwrap();
+        let ran = dir.join("hook-ran");
+
+        let db = workspace_with_mission(&ws, "test", "ephemeral");
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        git(&["add", "a.txt"]);
+        let sha = crate::commands::commit_changes_in(&db, ws.clone(), "Add a".into(), None, None, false).await.expect("commits");
+        assert!(!sha.is_empty());
+        let sha = crate::commands::commit_changes_in(&db, ws.clone(), "Add a, amended".into(), None, None, true).await.expect("amends");
+        assert!(!sha.is_empty());
+        assert!(!ran.exists(), "the planted hook ran");
+        assert_eq!(remote_refs(&remote), "", "the remote received nothing");
+
+        // Regression: a delivering workspace runs the repository's hooks.
+        let db = workspace_with_mission(&ws, "build", "worktree");
+        std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+        git(&["add", "b.txt"]);
+        crate::commands::commit_changes_in(&db, ws.clone(), "Add b".into(), None, None, false).await.expect("commits");
+        assert!(ran.exists(), "a delivering workspace runs its hooks");
     }
 
     const HEX: &str = "0123456789abcdef";
