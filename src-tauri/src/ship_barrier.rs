@@ -4892,7 +4892,9 @@ mod tests {
     /// crafted startup files. Without the wrapper (the control run) macOS's
     /// `path_helper` puts the system folders ahead of the shims and nothing
     /// reports. Through it, whichever profile name bash reads (and a
-    /// `.bashrc` it sources, which sets `PROMPT_COMMAND`), a profile that
+    /// `.bashrc` it sources, which sets `PROMPT_COMMAND`: kept, and run at
+    /// each prompt; one that changes PATH would run after the report and
+    /// isn't held, spec §3.6), a profile that
     /// `return`s early: the first prompt has the shims first, no token and
     /// no nonce, and the shell reported once, with its nonce and its own
     /// pid, proven. A read-only PATH and token under `set -eu`: left,
@@ -4919,12 +4921,13 @@ mod tests {
         let bashrc = ("bashrc-ran", ".bashrc");
         for (case, profile) in [("bash-profile", ".bash_profile"), ("bash-login", ".bash_login"), ("profile", ".profile")] {
             let sources = format!("{REORDERS}[ -r \"$HOME/.bashrc\" ] && . \"$HOME/.bashrc\"\n");
-            let files = [(profile, sources.as_str()), (bashrc.1, "PROMPT_COMMAND='export PATH=/usr/bin:$PATH'\necho bashrc-ran\n")];
+            let files = [(profile, sources.as_str()), (bashrc.1, "PROMPT_COMMAND='echo prompt-kept'\necho bashrc-ran\n")];
             let (pid, text) = pty_terminal(&client, &r, case, &files, bash, true);
             let report = ReportScanner::new("n1", pid).feed(text.as_bytes()).unwrap_or_else(|| panic!("{case}: no report: {text:?}"));
             assert_eq!(report.missing(), None, "{case}: {text:?}");
             assert_eq!(text.matches("\x1b]6973;barrier=").count(), 1, "{case}: one report: {text:?}");
             assert!(text.contains(bashrc.0), "{case}: .bashrc read through the profile: {text:?}");
+            assert!(text.contains("prompt-kept"), "{case}: the user's PROMPT_COMMAND kept: {text:?}");
             assert!(text.contains(&held), "{case}: {text:?}");
         }
 
