@@ -13,6 +13,8 @@ Status of the evidence in this document:
   [CLI reference](https://code.claude.com/docs/en/cli-reference). Section 2 says, line by line,
   what those pages state and what they leave unsaid. Everything there is described in our own
   words; flag, command, variable and field names are the documented ones.
+- **Revised on 2026-12-21 after the independent review of PR #1832** (head `08179f75`). The
+  review read the code; where this document relies on it, it says "the review found".
 - **Not run.** The design sandbox has no macOS, no Claude Code and no claude.ai sign-in. Nothing
   about how Claude Code really behaves was observed for this design. Every point that needs an
   observation is marked "to verify", and slice 1 exists to verify them on a Mac before any other
@@ -37,7 +39,17 @@ Status of the evidence in this document:
   or invisible character, never a text Talk would run as a shell command).
 - **Who wrote it is not read.** Epiku's record carries `for` (the person it is addressed to),
   `created_by` (the person whose credential made it), `credential`, `client` and `agent`. Octopush
-  reads `client` and `agent` as labels and ignores `for`, `created_by` and `credential`.
+  reads `client` and `agent` as labels and ignores `for`, `created_by` and `credential`. Today
+  Epiku writes `for` and `created_by` as the same value, the caller, on every hand-off, so
+  comparing the two proves nothing by itself (the review found). Epiku's master token is not a
+  person at all.
+- **What `octopush-mcp` lets a caller choose.** `create_workspace` takes, beside the brief, a
+  `name`, a `branch` (used verbatim, and an existing one is reused), a `fromBranch` and a
+  `setupScript`, and it can adopt a checkout made outside Octopush. The server is registered for
+  the whole user account, so every Claude Code session on the Mac has the tool, crew stages
+  included: a Claude Code stage runs with `--permission-mode bypassPermissions` and without
+  `--strict-mcp-config` (`cli_runner.rs::build_cli_args`; the review found). The server does not
+  record which client called it.
 - **What Epiku is told.** One write: the pick-up (`POST /api/handoffs/{id}/received`, #1784), with
   the token, the project id, the hand-off's id and the name Octopush.
 
@@ -92,7 +104,9 @@ without a click, safely.
 | Permission prompts from the phone | Permission prompts and questions are forwarded to connected devices and stay open until answered. `/config` has "Push when actions required" for a push notification on them; no push is sent while someone types in the connected terminal. (RC page, "Mobile push notifications", "Limitations".) |
 | Permission mode | `--permission-mode` sets the mode a session starts in and overrides `defaultMode` from settings files. `default` is the mode that asks. (CLI page.) |
 | Sleep and network | The session runs on the Mac; the Claude app is a window into it. After sleep or a dropped network an interactive session reconnects on its own. Refusals with HTTP 403 lasting over three minutes, or about 30 minutes without reaching the service, disconnect it; `/remote-control` in the terminal reconnects. A closed terminal or a stopped process takes the session offline until the conversation is resumed (`claude --continue`, `claude --resume`). (RC page, "Limitations", "Troubleshooting".) |
-| Where the transcript goes | While connected, the transcript (messages, replies, tool activity) is stored on Anthropic's servers; execution and files stay on the machine; the connection is outbound HTTPS only. (RC page, "Connection and security".) |
+| Where the transcript goes | Once connected, the transcript (messages, replies, tool activity) is stored on Anthropic's servers and kept under Anthropic's data usage policy; the page gives no end to that at disconnect. The session stays in the account's session list, among the archived ones once it is archived. Execution and files stay on the machine; the connection is outbound HTTPS only. (RC page, "Connection and security", "What connected devices see".) |
+| What a connected device can do | Read the conversation as it happens, send messages, answer permission prompts and questions, attach files that Claude Code downloads to the machine, change the model and the effort, set configuration from the mobile app (`/config key=value`), stop background tasks, and fork the session. Any device signed in to the same claude.ai account can; Trusted Devices, which the person or their organization turns on, limits that to enrolled devices with a recent sign-in. (RC page.) |
+| Connecting without the flag | The `remoteControlAtStartup` setting, or "Enable Remote Control for all sessions" in `/config`, connects every interactive session. In a project's or a folder's local settings a `true` is ignored and a `false` is honoured, turning auto-connect off for that folder even over a managed `true`. (RC page, "Enable Remote Control for all sessions".) |
 | One per process | An interactive process serves one remote session. (RC page, "Limitations".) |
 | Server mode | `claude remote-control` runs with no local interactive session and waits for sessions started from the Claude app or the browser in that folder. Flags: `--name`, `--spawn same-dir \| worktree \| session`, `--capacity` (32 by default), `--permission-mode`, `--settings <file>` (2.1.321 or later), `--[no-]create-session-in-dir`. In an untrusted folder it asks to trust it, and exits with "Workspace not trusted" when it has no terminal to ask in. It exits after about ten minutes without network. (Both pages.) |
 
@@ -123,11 +137,12 @@ in slice 1.
 
 ### 2.3 Server mode, weighed
 
-Server mode does not fit this epic, for four documented reasons: it has no local session for the
-person to open in Octopush later; nothing on the machine can give its session a first message, so
-the brief could not be delivered; its `worktree` spawn mode makes Claude Code's own worktrees,
-beside Octopush's workspaces rather than in them; and it gives up after ten minutes without
-network, where an interactive session keeps retrying. One interactive session per workspace is
+Server mode does not fit this epic, for four reasons. Two are documented: it has no local
+interactive session, and it gives up after ten minutes without network, where an interactive
+session keeps retrying. Two are inferences from what the pages don't offer, to confirm in slice 1:
+no flag gives a server's session a first message from the machine, so the brief could not be
+delivered; and its `worktree` spawn mode makes worktrees of Claude Code's own, which would sit
+beside Octopush's workspaces rather than be them. One interactive session per workspace is
 the shape Octopush already runs, names, watches and prices.
 
 Server mode is the right tool for a different job, starting a session from the phone in a project
@@ -139,8 +154,8 @@ of this epic.
 A hand-off that arrives goes through four steps. Each either passes or leaves the hand-off
 **waiting, with a reason the person can read**.
 
-1. **May it begin without a click?** Begin on arrival is on for its project, and the person
-   handed it off themselves (section 4).
+1. **May it begin without a click?** Begin on arrival is on for its project, the person handed
+   it off themselves, from outside Octopush, and it is recent (section 4).
 2. **Where does it go?** Exactly one project receives it (section 7).
 3. **Can this Mac begin it the chosen way?** Claude Code is there, new enough and signed in with
    claude.ai, and nothing Octopush can read turns Remote Control off (section 5).
@@ -158,76 +173,134 @@ Control, Claude Code on this Mac, or a crew (section 8.3).
 
 **This is an exception to `VISION.md` principle 3.1** ("never remove a human gate to look
 faster"), decided by the owner. The gate does not disappear; it moves to two places: the hand-off
-itself, which only the person's own identity can make begin, and Claude Code's permission prompts,
-which this design pins on. Recording the exception in `VISION.md` is the owner's (section 14).
+itself, which only the person's own identity can make begin, and Claude Code's permission prompts:
+the session starts in the asking mode. Recording the exception in `VISION.md` is the owner's (section 14).
 
 ## 4. Trust: who may start a session on this Mac
 
 ### 4.1 The rule
 
-Begin on arrival applies only to a hand-off **the person made themselves**:
+Begin on arrival applies only to a hand-off **the person made themselves, from outside
+Octopush**. Everything else waits, with its reason, until the person begins it.
 
-- **Through Epiku:** the record's `created_by` equals its `for`. Epiku authenticated the
-  credential that created it as the same person it is addressed to: their token, or an app they
-  connected and consented to. Octopush starts reading the two fields and compares them; nothing
-  else about either is used.
-- **Through `octopush-mcp`:** a `create_workspace` with a `brief`. The server runs on this Mac
-  under the person's account and writes the same database the app does; a process that can run it
-  could already write there. It counts as the person's own.
+**Through Epiku.** For each Epiku it reads, Octopush asks once who its token is (`GET /api/yo`,
+which Epiku's own board already uses) and keeps the answer in memory, asking again when the token
+changes and at each launch. A hand-off begins on arrival only when all of these hold:
 
-A hand-off made by anyone else **waits**, with the reason "from someone else", until the person
-begins it. Allowing a sender ahead of time is slice 6, not the first release.
+- the answer says `master` is exactly `false` (the master token is not a person, and a hand-off
+  read with it never begins on arrival);
+- the record's `for` and `created_by` are both the person that answer names.
+
+Anything else is the `sender` reason. Today the three are always equal for a person's token,
+because Epiku writes both fields as the caller; the check costs nothing now and holds the day
+Epiku lets one person hand off to another. An Epiku that doesn't answer `/api/yo` is `sender` too.
+
+What this proves: Epiku accepted a credential of that person's, their token or an app they
+connected and consented to. It is the whole of what Epiku can prove (section 4.2).
+
+**Through `octopush-mcp`.** The first design counted any brief from the local server as the
+person's own. That was wrong: the tool is in reach of every agent on the Mac (section 1.1), so an
+injected crew stage or Routine could start a session with nobody there, and a session begun that
+way could start more. A brief from the local server begins on arrival only when all four hold:
+
+1. **It made a new workspace, and chose nothing about it.** The create answered
+   `CreateOutcome::Created`, on a branch derived from the task, with none of `branch`,
+   `fromBranch`, `setupScript` or `name` given. A reused branch, an adopted checkout, a chosen
+   base or name is the `not_plain` reason. A caller's `setupScript` never runs on arrival: with one
+   given, the hand-off waits, and the script runs only when the person begins it.
+2. **The server was not started from inside Octopush.** Run terminals already carry
+   `OCTOPUSH_TERMINAL_ID`, and whatever they start inherits it. Crew stages, Routines (their
+   stages and their own shell commands) and the MCP servers Talk starts get an equivalent marker
+   (`OCTOPUSH_AGENT=stage|routine|talk`). `octopush-mcp` reads both when it starts; with either
+   present, every brief it stores is marked `from_inside` and waits. The slice also evaluates
+   walking the server's parent processes up to the PTY daemon or the run worker, as a second
+   check that does not depend on the environment.
+3. **A begun session never begins another.** Its terminal is a Run terminal, so rule 2 already
+   holds it; the begin runner also sets `OCTOPUSH_BEGUN=1`, so the rule holds if rule 2's marker
+   is ever narrowed.
+4. **The caller is named.** The server records the MCP client's `clientInfo.name` from
+   `initialize` (cleaned like the other labels, self-reported) with the brief, and the card shows
+   it: "Handed off on this Mac by <client>". Without a name the card says so.
+
+So the local way in begins on arrival for one case: an agent the person runs outside Octopush, in
+their own terminal or desktop app, that hands over a task and nothing else.
 
 A `create_run` draft never begins on arrival. Starting it would start a crew, whose Claude Code
 stages run with `--permission-mode bypassPermissions` and spend on their own; principle 3.1 holds
 there in full.
 
+Allowing another person's hand-offs ahead of time is slice 6, not the first release.
+
 ### 4.2 What "themselves" does not mean
 
-It means the person's credential made the hand-off. It does not mean the person wrote the brief.
+It means a credential of the person's made the hand-off, from a place Octopush did not start. It
+does not mean the person wrote the brief, or that they were there. A session begun on arrival can
+itself reach Epiku through a connector the person set up and hand off again; Epiku cannot tell,
+so only the caps and the age limit of section 4.4 bound that (section 13).
 An assistant acting for the person writes it, and that assistant may have read a web page, an
 issue or an email on the way. **The brief is outside text, and it may carry an injected
 instruction.** The design assumes that it can.
 
 ### 4.3 The brief is data
 
-- It reaches Claude Code as one argument: the first message. It never becomes a flag, a setting,
-  an environment variable, a file Claude Code loads as configuration, a model, a permission mode
-  or a tool list. Section 6 says how that is kept true through the shell.
-- The session starts with `--permission-mode default`, stated on the command line so that a more
-  permissive `defaultMode` in the person's own settings does not apply to a session nobody chose
-  to start. Octopush never passes `--dangerously-skip-permissions`,
+- Three pieces of outside text reach the command line: the brief, the title (inside the first
+  message) and, indirectly, the session's name, which is derived from the title. The message is
+  one argument. The name is re-derived to a fixed shape and passed attached to its flag
+  (`--name="$n"`, section 6.5), so it can't be read as an option. None of them becomes a flag, a
+  setting, an environment variable, a file Claude Code loads as configuration, a model, a
+  permission mode or a tool list. Section 6 says how that is kept true through the shell.
+- The session **starts in the asking mode**: `--permission-mode default`, stated on the command
+  line so that a more permissive `defaultMode` in the person's own settings does not apply to a
+  session nobody chose to start. It is where the session starts, not a lock: the person, at the
+  terminal or from a connected device, can change the mode afterwards. Octopush never passes `--dangerously-skip-permissions`,
   `--allow-dangerously-skip-permissions`, `--allowedTools` or a `--settings` of the hand-off's.
 - The brief never begins the message. Octopush's own first line does (section 6.3), so a brief
   that starts with `/`, `!`, `-` or `@` is not at the start of anything.
 - The mission's posture applies as for any terminal, because the session's terminal is made by
   the same function as every Run terminal. A handed-off mission is `build` or `fix` on a worktree,
-  so the barrier is off unless the person changes the mission. Once slice 7 of the barrier design
+  so **no barrier applies to it** unless the person changes the mission. Once slice 7 of the barrier design
   (`2026-12-19-barrier-every-shell.md`) ships, a `claude` started in a ship-nothing terminal gets
   the ship-nothing guard; section 6.2 starts `claude` by name so that it would.
 
-### 4.4 Caps
+### 4.4 Caps and age
 
 An agent that hands off in a loop, by a bug or by an injected instruction, must not fill the Mac
-with sessions.
+with sessions, and an old hand-off must not start when nobody expects it.
 
-- At most **3** sessions begun on arrival may be live at once (`BEGIN_MAX_LIVE`).
-- At most **6** begin in any hour (`BEGIN_PER_HOUR`).
+- At most **3** sessions begun on arrival may be live at once (`BEGIN_MAX_LIVE`). A session that
+  is stuck (waiting on a prompt, or at Claude Code's first-time questions) counts as live until
+  its terminal is closed or its session ends, so three stuck sessions hold every later hand-off.
+- At most **6** begin in any hour (`BEGIN_PER_HOUR`) and **20** in any day (`BEGIN_PER_DAY`).
 - One story begins once: a second hand-off of a story whose mission is live waits (section 9.5).
+- **A hand-off older than 2 hours does not begin on arrival** (`BEGIN_MAX_AGE`, counted from
+  Epiku's `created_at`, or from `handoff_at` for the local server; a hand-off without a readable
+  time counts as old). It waits with the reason `stale`. This is what happens to hand-offs made
+  while the Mac slept or Octopush was closed over a night.
 
 Past a cap a hand-off waits with the reason "too many began at once". A begin the person clicks
-is never capped.
+is never capped and never stale.
 
 ### 4.5 What stands between an injected brief and harm, and what does not
 
-- **Stands:** a fresh worktree on its own branch; Claude Code's permission prompt before a command
+- **Stands:** a fresh worktree on its own derived branch, from the project's default base (rule 1
+  of section 4.1 is what makes that true for the local server; Epiku's hand-offs can choose none
+  of it); Claude Code's permission prompt before a command
   or an edit that its rules don't already allow, answered by the person at the Mac or in the
   Claude app; the caps; the session's whole transcript, on screen in Octopush and in the Claude
   app; Review, where everything it changed is a diff against the base.
 - **Does not stand:** rules the person, the organization or the repository already wrote that
   allow a command without asking (Claude Code reads them as for any session; Octopush's launcher
   notice about a repo's own hooks and settings describes them); reads inside the worktree, which
-  need no prompt; and the person's own answer to a prompt read on a small screen.
+  need no prompt; the person's own answer to a prompt read on a small screen; and, with Remote
+  Control, **the claude.ai account**. Whoever is signed in to it on any device can read the
+  session, instruct it, approve its prompts, send files to the Mac, change its model and
+  configuration, and fork it (section 2.1). For a session nobody is watching, that account is
+  the boundary. Trusted Devices is the control Anthropic gives the person for it, and Settings
+  names it (section 8.4).
+- **Not covered at all:** Talk's credentials guard and its command checks belong to Talk's engine
+  and do not see what a Claude Code session does. Whether a session in the asking mode reads
+  `~/.ssh` or `~/.octopush/settings.json` without a prompt is Claude Code's rule, and slice 1
+  records it.
 
 Section 13 repeats these as limits.
 
@@ -240,6 +313,8 @@ Section 13 repeats these as limits.
 - A failed check leaves the hand-off **waiting** in Mission Control with one sentence, raises the
   usual hand-off notification, and is told to Epiku as a reason code (section 8.5). Nothing is
   created in git for a hand-off that waits.
+- **When in doubt, it waits.** A check that can't be completed counts as failed for a begin on
+  arrival.
 - Checks run when a hand-off arrives and again each time the person opens the begin choice. A
   hand-off that waited for a reason does not begin on its own later when the reason clears; it
   waits for the person. Beginning hours late, unannounced, is worse than waiting.
@@ -251,7 +326,10 @@ In this order; the first that fails is the reason.
 | Code | Check | How it is read | The sentence on the card |
 |---|---|---|---|
 | `off` | Begin on arrival is off, here or for this project | Settings (section 8.4) | "Begin on arrival is off." (no notification beyond today's) |
-| `sender` | The hand-off was not made by the person | `created_by` and `for` | "It waits because someone else handed it off." |
+| `sender` | Through Epiku: not provably the person's own | `GET /api/yo`, `for`, `created_by` (section 4.1) | "It waits because Octopush can't tell that you handed it off yourself." |
+| `from_inside` | Through the local server: made from inside Octopush | the markers of section 4.1 | "It waits because an agent running inside Octopush handed it off." |
+| `not_plain` | Through the local server: it reused or chose a branch, a base, a name or a setup script | the create's outcome and arguments | "It waits because it chose its own branch or setup, so it begins only when you say." |
+| `stale` | Older than `BEGIN_MAX_AGE` | `created_at` / `handoff_at` | "It waits because it was handed off 5 hours ago." |
 | `route` | Two or more projects receive it | `epiku_handoffs::routes` | "It waits because two projects receive this Epiku project. Choose one." |
 | `story_active` | Its story already has a live mission here | section 9.5 | "It waits because ST-1.1 already has a mission in flight: fix-header." |
 | `cap` | A cap of section 4.4 | counters | "It waits because too many hand-offs began at once." |
@@ -260,6 +338,8 @@ In this order; the first that fails is the reason.
 | `shell` | The login shell is not one the runner knows | `$SHELL` | "It waits because Octopush can't start Claude Code from this shell yet (xonsh)." |
 | `signed_out` | `claude auth status` exits 1, or says `none` | the Readiness probe (`readiness.rs`, up to 15 s) | "It waits because Claude Code isn't signed in. Run `claude` and sign in with claude.ai." |
 | `not_claude_ai` | `authMethod` is `api_key`, `api_key_helper`, `oauth_token` or `third_party` | the same answer | "It waits because Claude Code uses an API key here, and Remote Control needs a claude.ai sign-in." (the method named in plain words for each) |
+| `unreadable` | A place that could turn Remote Control off, or allow everything, can't be read | the same reader's `Unknown` | "It waits because Octopush couldn't read your shell's environment, so it can't tell how Claude Code would start." |
+| `allows_all` | An allow rule lets every command run without asking | the `permissions.allow` lists of Claude Code's user, managed and project settings, read for a bare `Bash` or `*` | "It waits because your Claude Code settings allow every command without asking." |
 | `turned_off` | A variable or setting the documentation says turns Remote Control off | the reader `otel_run_cost::detect` already uses: the app's environment, the login shell's, the `env` block of Claude Code's user settings and of managed sources | "It waits because `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` is set in your shell, which turns Remote Control off." (the variable and where it was found) |
 
 `turned_off` looks for: `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`,
@@ -271,13 +351,24 @@ reference); and `disableRemoteControl` in a settings source. `DISABLE_TELEMETRY`
 `DO_NOT_TRACK` are not reasons: the documentation says Remote Control stays available with them
 on the versions Octopush accepts.
 
-**When a source can't be read** (the login-shell probe failed, a settings file doesn't parse):
-the hand-off begins. The telemetry feature takes the opposite choice, because there a wrong guess
-sends data; here a wrong guess starts a session that Claude Code itself starts with Remote Control
-off and says so in the conversation. The session's card then reads as section 5.4 describes.
+**When a source can't be read** (the login-shell probe failed or timed out, a settings file
+doesn't parse, a managed source can't be converted): on arrival, the hand-off waits
+(`unreadable`). The first design let it begin; the review was right that this fails open. An
+unread environment may route Claude Code somewhere else entirely: an `ANTHROPIC_API_KEY`, an
+`ANTHROPIC_BASE_URL` pointing at a gateway, or a Bedrock switch means Remote Control is off, the
+session is invisible from the phone, and its spend goes to another account or a company gateway,
+started by nobody. A begin the person clicks may go ahead, with a warning line in the sheet
+("Octopush couldn't read your shell's environment. Claude Code may start without Remote Control,
+or on another account.").
 
-**The last four checks apply only when it begins with Remote Control.** Beginning as Claude Code
-on this Mac needs only `cli_missing`, `cli_old` and `shell`.
+**A route that is not claude.ai is a reason even when Remote Control is not wanted.** When "Begin
+as" is Claude Code on this Mac, `not_claude_ai` and the route variables don't hold the begin, but
+the card and the notification say where it runs: "Began on this Mac, through your API key" or
+"… through a gateway (`ANTHROPIC_BASE_URL`)".
+
+**`signed_out`, `not_claude_ai` and `turned_off` apply only when it begins with Remote Control.**
+Beginning as Claude Code on this Mac needs `cli_missing`, `cli_old`, `shell`, `unreadable` and
+`allows_all`.
 
 ### 5.3 What cannot be checked beforehand
 
@@ -291,8 +382,10 @@ them (`VISION.md` principle 3.7: official surfaces only).
 - **Begun** is recorded when the terminal's `SessionStart` hook arrives. With the hooks setting
   off it is recorded when the daemon reports `claude` as the terminal's foreground job.
 - **If neither happens within 60 seconds** (`BEGIN_WATCH`), the hand-off's card moves to **Needs
-  you**: "Claude Code is waiting in the terminal before it starts. It may be asking whether to
-  trust this folder, or to confirm Remote Control. Answer it in Run." A notification says the same
+  you**: "Claude Code hasn't started yet. Something in the terminal may be waiting for an answer:
+  your shell's startup, or Claude Code asking whether to trust this folder or to confirm Remote
+  Control. Look at it in Run." (An rc file that prompts, such as an ssh-agent passphrase or an
+  update question, trips the same watch, which is why the sentence names the shell first.)" A notification says the same
   without the title or the brief. Octopush types nothing into that terminal.
 - **If the terminal's shell is back** without a session ever starting (the command failed), the
   card reads "Claude Code didn't start. The terminal shows why." and the hand-off counts as
@@ -300,9 +393,12 @@ them (`VISION.md` principle 3.7: official surfaces only).
 
 **Workspace trust is the open risk of this epic.** If Claude Code asks the trust question in every
 new worktree, every hand-off would stop at "waiting in the terminal" and the phone alone would
-never be enough. Slice 1 finds out. If trust given once to the folder that holds the worktrees
-covers them, Settings offers **Check this Mac** (section 8.4), which opens a terminal there so
-the person answers once, themselves. If it does not, the epic goes back to the owner with what
+never be enough. Slice 1 finds out. If trust given once to the folder that holds a project's
+worktrees covers them, the project's dialog offers **Check this project** (section 8.4), which
+opens a terminal there so the person answers once, themselves, for that project only, after
+reading what trusting it grants: that repository's hooks, its settings and its `.mcp.json`
+servers will load in every session Octopush begins there. Trust is never asked for a folder that
+holds several projects. If it does not, the epic goes back to the owner with what
 was observed before slice 3 is built.
 
 ### 5.4 Whether Remote Control connected
@@ -312,8 +408,6 @@ Octopush therefore **never says "connected"**. It says what it did and what it f
 
 - on the card and the terminal's header: "Started with Remote Control";
 - to the handing agent: "begun … with Remote Control requested" (section 8.5);
-- when a source could not be read, one more line: "Octopush couldn't read your shell's
-  environment, so it can't tell whether Remote Control is available."
 
 If slice 1 records a stable, documented sign in the session's output, an adapter with fixtures may
 read it later (`VISION.md` section 6); until then the wording above stands.
@@ -359,17 +453,34 @@ exec "$SHELL" -l
   launch.
 - **The shell never parses the brief.** The line is fixed text chosen by the app for the shell's
   family, never built from the hand-off. For zsh, bash, sh, dash and ksh:
-  `m=$(cat "$OCTOPUSH_BEGIN_FILE"); rm -f "$OCTOPUSH_BEGIN_FILE"; n=$OCTOPUSH_BEGIN_NAME; unset OCTOPUSH_BEGIN_FILE OCTOPUSH_BEGIN_NAME; claude <arguments of 6.4>`.
+  `m=$(cat "$OCTOPUSH_BEGIN_FILE"); rm -f "$OCTOPUSH_BEGIN_FILE"; n=$OCTOPUSH_BEGIN_NAME; unset OCTOPUSH_BEGIN_FILE OCTOPUSH_BEGIN_NAME; export OCTOPUSH_BEGUN=1; command claude <arguments of 6.4>`.
   A command substitution's output is not evaluated again, and it is used inside double quotes, so
-  the brief is one argument whatever it contains. fish gets its own fixed line (to verify in
-  slice 1); any other shell is the `shell` reason of section 5.2.
-- **`claude` is started by name, in the person's own interactive login shell.** So it is the
-  `claude` their Run terminals find, with their PATH and version manager, and in a ship-nothing
-  terminal it is the barrier's shim. A crew stage resolves `claude` to an absolute path; this must
-  not.
+  the brief is one argument whatever it contains. It drops the newlines at the message's end,
+  which `clean_brief` has already trimmed. fish gets its own fixed line, with
+  `(cat $OCTOPUSH_BEGIN_FILE | string collect)` so the message stays one argument with its line
+  breaks (to verify in slice 1); any other shell is the `shell` reason of section 5.2.
+- **`command claude`, in every family, fish included.** An interactive shell reads the person's
+  rc file, and an alias or a function named `claude` there (one that adds a skip-permissions flag
+  is common) would otherwise wrap the session nobody chose to start. `command` skips aliases and
+  functions and finds `claude` on PATH. So it is the program their Run terminals find, with their
+  PATH and version manager, and in a ship-nothing terminal it is the barrier's shim. A crew stage
+  resolves `claude` to an absolute path; this must not. A wrapper *script* named `claude` on PATH
+  is the person's own program and is not detected (section 13).
+- **The rc file runs first, and may ask something.** Then nothing starts until it is answered;
+  the watch of section 5.3 says so.
 - **When Claude Code exits, the terminal becomes the person's shell**, as after a setup script.
   The workspace's terminal stays usable, and `claude --continue` there brings the conversation
-  back, which is how the documentation says a Remote Control session is resumed.
+  back, which is how the documentation says a Remote Control session is resumed. A resumed
+  conversation starts in the permission mode Claude Code's own rules give a resume, not
+  necessarily the asking mode; the person types that command, so it is their session by then.
+- **"Claude Code on this Mac" must not connect by itself.** A person who turned on Claude Code's
+  "Enable Remote Control for all sessions" would get Remote Control in that session without the
+  flag. For this choice Octopush writes `remoteControlAtStartup: false` into the worktree's
+  `.claude/settings.local.json`, the file it already merges its hooks into, in a worktree it
+  made; the documentation says a `false` there turns auto-connect off for that folder (section
+  2.1). It is written before the session starts and stays, so later sessions in that worktree
+  don't auto-connect either; `/remote-control` typed by the person still connects one. It is not
+  written when the choice is Remote Control. To verify in slice 1.
 
 ### 6.3 The first message
 
@@ -400,11 +511,16 @@ documented (section 2.2, item 1), so the exact line is slice 1's to settle, by a
 against Claude Code at the floor and at the current version (`claude_code_contract.rs`, recorded
 fixtures). The candidates, in the order to try:
 
-1. `claude "$m" --name "$n" --permission-mode default --remote-control`
+1. `command claude "$m" --name="$n" --permission-mode default --remote-control`
    (the message first, as `claude "query"`; the Remote Control flag last and without a value, so
    nothing can be taken for its optional name);
-2. `claude --name "$n" --permission-mode default --remote-control "$n" "$m"`
-   (the flag given its name explicitly, the message after it).
+2. `command claude --name="$n" --permission-mode default --remote-control="$n" "$m"`
+   (the flag given its name explicitly and attached, the message after it).
+
+The name is always attached to its flag with `=`, never a separate argument. The contract test
+includes names shaped like options (`--help`, `-p`, `--dangerously-skip-permissions`) passed
+through the derivation of section 6.5 and, undisguised, straight to `--name=`, and asserts the
+session starts with that title and nothing else changes.
 
 Beginning as Claude Code on this Mac is the same line without `--remote-control`.
 
@@ -416,8 +532,11 @@ which already checks each Claude Code release against the contract tests, report
 
 ### 6.5 One name, three places
 
-The session's name is the workspace's name, which is its branch, derived from the hand-off's
-title (`workspace::derived_branch`): lowercase words and hyphens. The same string is the rail's
+The session's name starts from the workspace's name, which is its branch, derived from the
+hand-off's title (`workspace::derived_branch`). The begin does not rely on that derivation: it
+checks the name against `^[a-z0-9][a-z0-9-]{0,62}$` itself and, when it doesn't match (a caller's
+`name` on a begin the person clicked, a derivation that changes later), uses `octopush-<id8>`,
+the first eight characters of the workspace's id. The same string is the rail's
 mission, the Run tab's label and the title in the Claude app's session list. A person who reads
 "fix-header-on-narrow-screens" on the phone finds that workspace in Octopush.
 
@@ -461,7 +580,8 @@ changes, the grid-rows `Reveal` for a line that appears). No new colour, no new 
   since it began; the title in sans 14/500 ivory with its story in mono mute; one sage line,
   "Began on arrival · started with Remote Control" (or "Began on this Mac" / "You began it"). Its
   tooltip: "Handed off through Epiku by <client>. It runs in this mission's terminal; follow it in
-  the Claude app under Code, as <name>." A click opens the workspace on Run with that terminal in
+  the Claude app under Code, as <name>." (for the local server: "Handed off on this Mac by
+  <client>", the name the MCP client gave, or "by an unnamed client")." A click opens the workspace on Run with that terminal in
   focus. It never takes the beacon.
 - **Needs you.** When the session waits on a permission or on input, the existing attention card
   ("waiting on permission", from Claude Code's hooks) stands for it and the session card leaves
@@ -496,8 +616,8 @@ Opening a waiting hand-off no longer drops the person into Talk. **Begin…** op
 
 | Choice | Icon | Helper line | What it does |
 |---|---|---|---|
-| Claude Code, with Remote Control | `Smartphone` | "Starts Claude Code in this mission's terminal with the brief. Follow and answer it from the Claude app." | Section 6 |
-| Claude Code, on this Mac | `SquareTerminal` | "Starts Claude Code in this mission's terminal with the brief. Nothing about it leaves through Remote Control." | Section 6 without the flag |
+| Claude Code, with Remote Control | `Smartphone` | "Starts Claude Code in this mission's terminal with the brief. Any device signed in to your claude.ai account can read it, instruct it and approve what it asks. Anthropic keeps its transcript." | Section 6 |
+| Claude Code, on this Mac | `SquareTerminal` | "Starts Claude Code in this mission's terminal with the brief, with Remote Control off for this worktree. Model requests go to Anthropic as usual." | Section 6 without the flag, with `remoteControlAtStartup: false` |
 | Talk it through | `MessageSquare` | "Opens Talk with the brief in the composer. Nothing is sent until you send it." | Today's behaviour |
 | A crew | `Waypoints` | "Opens Direct with the brief as the run's task. You choose the crew and begin the run there." | The launcher, prefilled; the run is not started |
 
@@ -507,8 +627,10 @@ Opening a waiting hand-off no longer drops the person into Talk. **Begin…** op
 - For an Epiku hand-off two or more projects receive, the **Open in** segmented control sits
   above the choice, as on the card today.
 - Actions: **Begin the mission** (ceremonial, `⌘↵`; one of the sanctioned phrases) and **Not
-  now** (quiet). The sender, the caps and the on-arrival switch do not apply to a begin the person
-  clicks.
+  now** (quiet). The sender, the caps, the age limit and the on-arrival switch do not apply to a begin
+  the person clicks. A `setupScript` the hand-off carried is shown in the sheet, in mono, under "It will
+  first run this setup script", and runs only on this click. When a source couldn't be read, the
+  warning of section 5.2 sits above the action.
 
 "Run" in the owner's list is read here as Claude Code in the mission's Run terminal without
 Remote Control (decision D7).
@@ -518,28 +640,38 @@ Remote Control (decision D7).
 **Settings, General**, a new section **Hand-offs** (`SectionTitle`), `data-tour="settings-handoffs"`:
 
 - A `ToggleRow`, on by default: **Begin hand-offs on arrival**. "A story you hand off to this Mac
-  begins without a click, in a worktree of its own. A hand-off from anyone else waits in Mission
-  Control, and so does one this Mac can't begin."
+  begins without a click, in a worktree of its own, while Octopush is running and the Mac is
+  awake. A hand-off from anyone else, from an agent inside Octopush, or older than two hours
+  waits in Mission Control, and so does one this Mac can't begin."
 - A `SegmentedRow`, **Begin as**: "Claude Code with Remote Control" (default) · "Claude Code on
   this Mac". Helper for the first: "Octopush starts Claude Code with its `--remote-control` flag.
-  While that session is connected, Anthropic keeps its transcript so the Claude app can show it,
-  as Claude Code's documentation describes. It asks before each command and edit, as any Claude
-  Code session does." Helper for the second: "The session runs in the terminal only."
+  Any device signed in to your claude.ai account can then read the session, instruct it, approve
+  what it asks, send it files and change its model and settings. Anthropic stores its transcript
+  from the moment it connects and keeps it under its data usage policy; the session stays listed
+  in your account. To limit which devices can reach it, turn on Require trusted devices in your
+  Claude settings. The session starts in Claude Code's asking mode; rules you already wrote that
+  allow a command still apply." Helper for the second: "Octopush starts Claude Code without that
+  flag and turns Remote Control's auto-connect off for the worktree. Model requests go to
+  Anthropic, or to wherever your Claude Code is set to send them."
 - **This Mac**, a quiet list of the checks of section 5.2 as they stand now, each a status dot
   and a sentence ("Claude Code 2.1.340", "Signed in with claude.ai", "Nothing in your shell or
-  settings turns Remote Control off"), re-read when the pane opens. Under it two quiet buttons:
-  **Check this Mac** opens a Run terminal in the folder that holds the worktrees and starts
-  `claude --remote-control` there, so the person answers Claude Code's own first-time questions
-  once (shown only if slice 1 finds that this helps); **Ask Claude Code** opens a terminal with
-  `claude doctor`, whose output includes Remote Control eligibility. Octopush shows that output;
-  it does not parse it.
+  settings turns Remote Control off", "12 rules in your Claude Code settings allow a command
+  without asking", in rouge "A rule allows every command without asking, so hand-offs wait"),
+  re-read when the pane opens. The count is of `permissions.allow` entries in the user and
+  managed settings; a project's own are counted in its dialog. Under it one quiet button, **Ask
+  Claude Code**, opens a terminal with `claude doctor`, whose output includes Remote Control
+  eligibility. Octopush shows that output; it does not parse it.
 - **This Mac's name in Epiku**, a mono field: what Epiku shows as where a hand-off began. See
   section 10.3 for its default.
 
 **Per project**, in the project's Issue tracking dialog, a row that shows whatever the tracker
 is, **Hand-offs to this project begin**: a segmented control "As in Settings" · "On arrival" ·
 "When I begin them" (`data-tour="project-handoff-begin"`). It applies to hand-offs through Epiku
-and through `octopush-mcp` alike.
+and through `octopush-mcp` alike. Under it, only if slice 1 finds that it helps, **Check this
+project**: it says "Claude Code asks once whether to trust the folder that holds this project's
+worktrees. Trusting it lets this repository's hooks, settings and `.mcp.json` servers load in
+every session begun there." and opens a Run terminal in that folder with `claude`, where the
+person answers.
 
 **Granularity (decision D2).** One switch for the Mac, one override per project. The Mac-wide
 switch is where a person turns the whole behaviour off in one move; the project override is where
@@ -565,15 +697,18 @@ Talk and a crew are not offered for on-arrival (decision D6).
   and able to, and `list_handoffs` says how it stands. The handing agent reads the state a minute
   later and can tell the person, in words built from the fields:
   - "Begun on <Mac's name> as a Claude Code session with Remote Control requested, named <name>.
-    Follow it in the Claude app, under Code."
+    Look for it in the Claude app, under Code. If it isn't there, it is waiting at the Mac. To be
+    told on your phone when it needs an answer, turn on Push when actions required in Claude
+    Code's `/config`."
   - "Waiting in Octopush on <Mac's name>: Claude Code isn't signed in with claude.ai there."
   - "Queued: no Octopush has picked it up yet." (the Mac is asleep, Octopush is closed, or no
     project receives that Epiku project)
 - **Through `octopush-mcp`**, `create_workspace`'s answer gains `handoff.begins`: `"on_arrival"`,
   or `"waits"` with the reason's code, as far as the server can tell from the settings and the
   project. `get_workspace` gains `handoff: { state, how, reason, sessionName, terminalId }`, so a
-  local coordinator reads whether it began. The tool descriptions stop saying that nothing is
-  ever started.
+  local coordinator reads whether it began. The tool descriptions, the server's `instructions`
+  and the module comments that say `octopush-mcp` "never executes runs or spends tokens" are
+  rewritten in slice 3: from then on a brief can start a session that spends.
 
 ## 9. The ledger, Review, checkpoints, and what happens when
 
@@ -606,8 +741,9 @@ through" and "A crew" keep Talk's checkpoints and Direct's gates.
   running, and Remote Control with it: the phone keeps working with the app closed. On the next
   launch the pane reattaches and the hooks' queued signals are read.
 - **Octopush is not running when a hand-off is made.** Nobody reads Epiku; the hand-off stays
-  queued there and begins when the app next runs and reads it, under the same checks and caps.
-  Begin on arrival needs Octopush running. Settings says so in the toggle's helper line.
+  queued there. When the app next runs and reads it, it begins only if it is younger than
+  `BEGIN_MAX_AGE` (two hours); an older one waits as `stale`, so a morning launch does not start
+  last night's hand-offs. Begin on arrival needs Octopush running. Settings says so in the toggle's helper line.
 - **A quit between "starting" and "begun".** On launch, a begin recorded as starting is settled
   from what the daemon holds: its terminal with `claude` in the foreground is begun; its terminal
   at a shell, or gone, is "Claude Code didn't start". It is never started a second time.
@@ -650,7 +786,13 @@ through" and "A crew" keep Talk's checkpoints and Direct's gates.
   `mcp`), `state` (`starting` · `begun` · `failed` · `ended`), `how` (`claude_rc` · `claude` ·
   `talk` · `direct`), `by` (`arrival` / `person`), `terminal_id`, `session_name`, `started_at`,
   `settled_at`, `withdrawn_at`. No brief, no title.
-- **`epiku_handoffs`** gains nullable columns: `by_self` (0/1; NULL for a row kept before this),
+- **`workspaces`** gains nullable `handoff_client` (the MCP client's self-reported name),
+  `handoff_origin` (`outside` / `inside`) and `handoff_plain` (0/1: rule 1 of section 4.1),
+  written with the brief; NULL for a brief stored before this, which reads as not plain.
+- **`<worktree>/.claude/settings.local.json`** gains `remoteControlAtStartup: false` when a begin
+  is "Claude Code on this Mac" (section 6.2). Octopush already writes its hooks to that file.
+- **`epiku_handoffs`** gains nullable columns: `by_self` (0/1, the rule of section 4.1 as it
+  stood when the hand-off was read; NULL for a row kept before this),
   `created_by` (kept only for a hand-off someone else made, cleaned like the other labels, so the
   card can say who; cleared on dismiss), `hold` (the reason's code while it waits), `begin_ack`
   and `begin_ack_at` (the begun or held message owed to Epiku, as `ack` is for the pick-up).
@@ -668,12 +810,15 @@ through" and "A crew" keep Talk's checkpoints and Direct's gates.
 - **No new destination of Octopush's.** Octopush opens no connection for Remote Control. It
   starts Claude Code with a documented flag; Claude Code, signed in as the person, connects to
   Anthropic, which is already where its model requests go.
-- **A new flow all the same, and on by default:** with the flag, the session's transcript is kept
-  on Anthropic's servers while it is connected, and is visible in the person's Claude apps. That
+- **A new flow all the same, and on by default:** with the flag, the session's transcript is
+  stored on Anthropic's servers from the moment it connects and kept afterwards under Anthropic's
+  data usage policy; the session is listed in the person's claude.ai account, and every device
+  signed in to that account can read and steer it. That
   is Claude Code's behaviour, chosen for the person by Octopush's default. The Privacy pane and
   the site must say so exactly (10.3), and the owner approves that text.
 - **More is said to Epiku**, an existing destination: that a hand-off began or is held, how, the
-  reason's code, and this Mac's name. And one more read: a kept hand-off's state by its id.
+  reason's code, and this Mac's name (slice 4). Two more reads: who the token is (`GET /api/yo`,
+  slice 3), and a kept hand-off's state by its id (slice 5).
 
 ### 10.3 The text the owner must approve
 
@@ -684,16 +829,21 @@ owner approves the words.
    on arrival:** only while Begin hand-offs on arrival is on, and Begin as is Claude Code with
    Remote Control. Octopush starts Claude Code in the mission's terminal with Claude Code's own
    `--remote-control` flag and the hand-off's brief as its first message. Claude Code then
-   connects that session to your claude.ai account, and while it is connected Anthropic keeps the
-   session's transcript (your messages, Claude's replies and its tool activity) so the Claude app
-   can show it, as Claude Code's documentation describes. Octopush sends nothing to Anthropic
-   itself for this. Choose Claude Code on this Mac in Settings, General to begin without Remote
-   Control."
-2. **Privacy pane, the Epiku item**, two sentences added: "When a hand-off begins on this Mac, or
-   has to wait, Octopush tells your Epiku: the hand-off's id, how it began or a fixed code for why
-   it waits, and the name you gave this Mac in Settings. For a hand-off it keeps, Octopush also
-   asks your Epiku whether it was withdrawn, sending only your token, the project id and the
-   hand-off's id."
+   connects that session to your claude.ai account. From then on Anthropic stores the session's
+   transcript (your messages, Claude's replies and its tool activity) and keeps it under its data
+   usage policy, and the session stays listed in your account. Any device signed in to that
+   account can read the session, instruct it, approve what it asks, send files to this Mac and
+   change its model and settings; Require trusted devices, in your Claude settings, limits which
+   devices can. Octopush sends nothing to Anthropic itself for this. Choose Claude Code on this
+   Mac in Settings, General to begin without Remote Control: Octopush then also turns Claude
+   Code's Remote Control auto-connect off for that worktree." (slices 2 and 3)
+2. **Privacy pane, the Epiku item**, three sentences added, each in the slice that makes it true.
+   Slice 3: "Octopush asks your Epiku who your token belongs to, sending only the token and the
+   project id, to tell whether you made a hand-off yourself." Slice 4: "When a hand-off begins on
+   this Mac, or has to wait, Octopush tells your Epiku: the hand-off's id, how it began or a fixed
+   code for why it waits, and the name you gave this Mac in Settings." Slice 5: "For a hand-off it
+   keeps, Octopush also asks your Epiku whether it was withdrawn, sending only your token, the
+   project id and the hand-off's id."
 3. **"Receive hand-offs from Epiku" help** (`RECEIVE_HANDOFFS_HELP`), whose last sentence
    "Nothing is started for you." becomes: "A hand-off you made yourself begins on arrival when
    Settings, General says so; any other waits in Mission Control."
@@ -705,7 +855,8 @@ owner approves the words.
 6. **`docs/FEATURES.md`**: "Privacy posture" and the Privacy entry gain the same statements;
    every entry that says a hand-off never starts anything (Waiting to begin, the hand-off watch,
    the composer brief, Hand-off over MCP, the Epiku reader) is rewritten in the slice that makes
-   it untrue.
+   it untrue, and so are the MCP server's entry, its `instructions` and its tool descriptions,
+   which say it "never executes runs or spends tokens" (slice 3).
 7. **The site** (`octopush-web`): nothing until the release that carries a slice is promoted to
    stable (the truth rule). Then the privacy page takes items 1 and 2, and the hand-off docs page
    describes begin on arrival. The privacy page is the owner's.
@@ -719,10 +870,29 @@ owner approves the words.
 - **The runner**, against real shells (zsh, bash, sh; fish where installed): the message arrives
   byte for byte, the file is gone, the variables are unset in the session's environment, and the
   terminal is a shell after `claude` exits. A stand-in `claude` on PATH records its arguments.
-- **Trust rule:** `created_by == for` begins; a different `created_by`, a missing one, and a row
-  kept before the columns existed all wait. A `create_run` draft never begins.
+- **Trust rule, Epiku:** `for == created_by == yo.person` with `master: false` begins; the master
+  token, a different or missing `created_by`, an Epiku without `/api/yo`, and a row kept before
+  the columns existed all wait. A `create_run` draft never begins.
+- **Trust rule, local server:** a brief begins only from `Created` with none of `branch`,
+  `fromBranch`, `setupScript`, `name`; each of those given, a reused branch and an adopted
+  checkout wait as `not_plain`, and a given setup script does not run. A server started with
+  `OCTOPUSH_TERMINAL_ID` or `OCTOPUSH_AGENT` in its environment stores `from_inside`; tests start
+  it as a crew stage, a Routine command and a Talk MCP spawn do, and from a begun session's
+  terminal. `clientInfo.name` is stored cleaned, and a missing one is "an unnamed client".
+- **Aliases:** with an rc file that defines `alias claude='claude --dangerously-skip-permissions'`
+  (and, for zsh and fish, a function of that name), the stand-in `claude` records no such flag.
+- **Names:** a name that fails the shape becomes `octopush-<id8>`; `--help`, `-p` and a
+  skip-permissions flag as names start a session titled so and change nothing else.
+- **Age and caps:** a hand-off 2 h 1 min old waits as `stale`, one without a time too; the 21st
+  in a day waits; a stuck session counts as live.
+- **Unreadable and allow-all:** an `Unknown` source waits on arrival and warns on a click; a bare
+  `Bash` or `*` allow in user, managed or project settings waits as `allows_all`.
+- **This Mac only:** that choice writes `remoteControlAtStartup: false` beside the hooks, keeps
+  every other key of the file, and the Remote Control choice does not write it.
 - **Each reason of 5.2**, from a stubbed probe, yields its code, its sentence and no git work.
 - **Caps:** the fourth live begin and the seventh in an hour wait; a clicked begin is not capped.
+- **Fixtures:** every recorded fixture holds synthetic account, host, path and session values (a
+  test greps them for an email address, a home path and a `session_` id that isn't the sample).
 - **The watch:** no `SessionStart` in 60 s raises the Needs-you card; a shell back without a
   session is "didn't start"; a relaunch settles a `starting` row and never starts it again.
 - **Never a permissive mode:** a test asserts the begin line holds `--permission-mode default`
@@ -745,22 +915,25 @@ the PM's and the reviewer's challenge.
 
 | | Decision | Why |
 |---|---|---|
-| D1 | One interactive session per workspace, never server mode | Section 2.3: server mode has no local session, takes no first message, makes its own worktrees. |
+| D1 | One interactive session per workspace, never server mode | Section 2.3. Documented: no local session, exits after ten minutes offline. Inferred, to confirm: no first message from the machine, worktrees of its own. |
 | D2 | A Mac-wide switch (on by default) with a per-project override | One move turns it all off; a project can be the exception either way. |
-| D3 | "The person made it" is `created_by == for` in Epiku, and any `octopush-mcp` brief | Epiku authenticates the credential; the local server runs as the person. Anyone else's waits. |
-| D4 | `--permission-mode default` is passed explicitly | A session nobody clicked must ask, even when the person's own default is more permissive. Their allow rules still apply (section 13). |
-| D5 | The brief travels in a `0600` file and becomes one argument inside the person's own shell, after a first line of Octopush's | Not an environment variable (inherited by every child), not typed keys, never parsed by a shell, never first in the message. |
+| D3 | "The person made it": through Epiku, `master == false` and `for == created_by == yo.person`; through the local server, a plain new workspace from a server not started inside Octopush, never from a begun session, its client named | Revised after the review. Epiku's two fields are equal by construction today, so the identity is asked for. Every agent on the Mac has the local tool, so the origin and the shape of the call are what is checked. |
+| D4 | The session starts in the asking mode (`--permission-mode default`, explicit), `claude` is run through `command`, and a bare allow-everything rule holds the begin | A session nobody clicked must ask, whatever the person's default, alias or function says. Their narrower allow rules still apply, and Settings counts them. |
+| D5 | The brief, the title and the name are data. The message travels in a `0600` file and becomes one argument inside the person's own shell, after a first line of Octopush's; the name is re-derived to `^[a-z0-9][a-z0-9-]{0,62}$` or replaced, and passed as `--name="$n"` | Not an environment variable (inherited by every child), not typed keys, never parsed by a shell, never first in the message, never a separate argument that could read as an option. |
 | D6 | On arrival it begins as Claude Code only (with or without Remote Control); never Talk, never a crew | Talk's approval cards can't be answered away from the Mac in this epic, and a crew's stages skip permissions and spend. The person can still choose either by hand. |
 | D7 | "Run" in the begin choice is Claude Code on this Mac, without Remote Control | It gives the person who doesn't want the Remote Control flow the same start. An empty terminal would leave the brief nowhere. |
 | D8 | A reason that clears does not begin the hand-off later | A session that starts hours after the hand-off, unannounced, surprises. The person begins it. |
-| D9 | An unreadable source does not hold a begin; the wording never says "connected" | A wrong guess only starts a session without Remote Control, which Claude Code itself reports. There is no documented interface for "connected". |
+| D9 | An unreadable source holds a begin on arrival (`unreadable`); a clicked begin goes ahead with a warning. The wording never says "connected" | Revised after the review: an unread environment can mean an API key or a gateway, with the spend elsewhere and nothing on the phone. There is no documented interface for "connected". |
 | D10 | Claude Code's first-time questions are caught by watching for the session's start, not by reading its state files | Official surfaces only. The person answers; Octopush types nothing. |
-| D11 | Caps: 3 live, 6 an hour, one per story | A loop or an injected instruction must not multiply sessions. |
+| D11 | Caps: 3 live (stuck ones count), 6 an hour, 20 a day, one per story; nothing older than 2 hours begins on arrival | A loop or an injected instruction must not multiply sessions, and a morning launch must not start the night's backlog. |
 | D12 | A withdrawal never stops a session that began | A half-changed tree is worse than a finished one; the person decides, told at once. |
 | D13 | No typing fallback when the argument form fails | Driving another product's interface by keystrokes is fragile and is not a documented surface. |
 | D14 | The handing agent learns the outcome by reading the hand-off's state, not from `hand_off_story`'s answer | The answer returns before any Mac has read the hand-off. |
 | D15 | A `create_run` draft never begins on arrival | Principle 3.1 holds for crews. |
 | D16 | No power assertion | Keeping a Mac awake unattended is its own decision. |
+| D17 | "Claude Code on this Mac" writes `remoteControlAtStartup: false` to the worktree's local settings | Otherwise the choice that promises no Remote Control could connect through the person's own auto-connect setting. The file is one Octopush already writes, in a worktree it made; nothing under `~/.claude` is touched. |
+| D18 | A caller's `setupScript` never runs on arrival | It is a shell script from outside, and would run before any permission prompt exists. |
+| D19 | Trust is asked per project, never for a folder holding several | Trusting a folder loads its repositories' hooks, settings and MCP servers; the person should grant that one repository at a time. |
 
 ## 13. What can't be guaranteed, after every slice
 
@@ -770,7 +943,26 @@ the PM's and the reviewer's challenge.
   confirmation) are its own. Octopush notices that the session has not started and says so.
 - **That a brief is harmless.** The permission prompts are the control. Rules that already allow
   a command (the person's, the organization's, the repository's) run without a prompt, reads in
-  the worktree are never prompted, and an approval tapped on a phone is still an approval.
+  the worktree are never prompted, and an approval tapped on a phone is still an approval. Only a
+  rule that allows everything holds a begin.
+- **Octopush's own guards do not cover the session.** Talk's credentials guard, its command check
+  and its secret guard see Talk's tools only. A `build` or `fix` mission has no ship-nothing
+  barrier. What a Claude Code session in the asking mode may read without asking, outside the
+  worktree included, is Claude Code's rule; slice 1 records it for `~/.ssh` and
+  `~/.octopush/settings.json`, and the addendum states the result.
+- **Who is at the other end.** With Remote Control the claude.ai account is the boundary: any
+  device signed in to it can read, instruct and approve. Octopush cannot see which device
+  answered. Trusted Devices is Anthropic's control and the person's to turn on.
+- **A wrapper script named `claude` on PATH.** `command` skips aliases and functions, not
+  programs. A script the person put ahead of Claude Code on PATH is their own program and runs.
+- **A process that hides where it came from.** The `from_inside` rule reads markers a child
+  inherits. An agent inside Octopush that deliberately starts the server with a cleaned
+  environment, or writes the database directly, is not caught by it; the caps, the age limit and
+  the asking mode still apply to what it starts. A crew stage can do this today, since it runs
+  with permissions skipped.
+- **A session that hands off through Epiku.** A session begun on arrival can reach Epiku through
+  a connector of the person's and hand off again; to Epiku that is the person. Only the caps and
+  the age limit bound it (Q6 offers more).
 - **That the Mac is there.** Asleep, offline or with Octopush closed, nothing begins; the
   hand-off stays queued in Epiku and reads so.
 - **That Epiku shows the latest.** The begun and held messages are best effort, a minute behind,
@@ -786,15 +978,24 @@ Only what the owner must decide; everything else is in section 12.
 
 - **Q1. The privacy text of section 10.3**, and with it the default: begin on arrival ships on,
   with Remote Control, for everyone who already receives hand-offs. That starts a flow (the
-  transcript kept by Anthropic while connected) the person did not switch on by hand. The design
+  transcript stored and kept by Anthropic, and a session any device on the account can steer) the person did not switch on by hand. The design
   follows the owner's decision; the words that describe it are the owner's to approve.
 - **Q2. This Mac's name in Epiku:** the computer name by default, or empty until the person
   types one.
 - **Q3. Free or Pro.** The design gates nothing. Detached runs and Routines, the other "works
   while you don't" features, are Pro. A Free/Pro boundary is the owner's.
-- **Q4. `VISION.md`.** Principle 3.1 names First build as its one exception. This is a second.
-  Sections 1 to 5 and 8 of that file are human-only, so the wording and the decision-log line are
-  the owner's.
+- **Q4. `VISION.md`.** Principle 3.1 names First build as its one exception. This is a second,
+  and a weaker one: First build has a budget set before it starts, a sandbox whose boundary is
+  proven, and one decision at its end. A session begun on arrival has none of the three; it has
+  the trust rule, the caps and Claude Code's prompts. One option that would bring it closer: a
+  spend limit per begun session, set in Settings, after which Octopush marks the card Needs you
+  (it cannot pause another program's session, only say so). Sections 1 to 5 and 8 of that file
+  are human-only, so the wording and the decision-log line are the owner's.
+- **Q6. The first hand-off from a new connection waits once.** An option, not in the design:
+  Octopush reads the hand-off's `credential` (`token`, or `oauth:<grant>`) and makes the first
+  hand-off from each new one wait for a click, after which that connection's hand-offs begin on
+  arrival. It would stop a newly connected app, or a newly consented one, from starting a session
+  before the person has seen what it sends. It costs one trip to the Mac per connection.
 - **Q5. Keeping the Mac awake** while a session begun on arrival works: not in this design
   (D16). Say if it should be a setting.
 
@@ -811,9 +1012,17 @@ waits for the owner's answer to Q1.
    what a session's output shows when Remote Control connects and when it can't, `claude auth
    status` for each sign-in kind, and fish. Its output becomes fixtures, contract tests and an
    addendum to this document. No user-visible change.
+   It also records: whether a session in the asking mode reads `~/.ssh` or
+   `~/.octopush/settings.json` without a prompt (against stand-in files in a temporary home,
+   never the real ones); that `remoteControlAtStartup: false` in a worktree's local settings
+   stops auto-connect; and server mode's two inferred limits (section 2.3).
    *Accepted when:* every "to verify" above has an observation at the floor version and at the
    current one; the contract tests fail on a line that loses the message, the name or the mode;
-   and the addendum says whether **Check this Mac** helps. If trust can't be given once for all
+   every fixture is scrubbed to synthetic values (account, email, organization, host name, home
+   path, session ids and URLs), with a test that greps for what must not be there; the script
+   reads and writes nothing under `~/.claude` or `~/.claude.json` and observes Claude Code only
+   through its commands and its terminal output; and the addendum says whether **Check this
+   project** helps. If trust can't be given once for all
    worktrees, the epic returns to the owner before slice 3.
    It needs one run on a signed-in Mac; the script is built so that run is a single command.
 2. **Begin as…** (human-only: it starts Remote Control). The begin core (`handoff_begin.rs`: the
@@ -823,32 +1032,42 @@ waits for the owner's answer to Q1.
    *Accepted when:* from a waiting card, each of the four choices does what its helper line says;
    a choice this Mac can't do is shown off with its reason; the brief reaches Claude Code as one
    argument in the tests of section 11; the session's spend appears in the ledger and its wait in
-   Needs you; a quit and relaunch keeps the session and its card; Privacy item 1 is in the pane as
+   Needs you; the alias, name and "this Mac only" tests of section 11 pass; a quit and relaunch keeps the session and its card; Privacy item 1 is in the pane as
    approved.
-3. **Begin on arrival** (human-only: a default that starts a data flow). The trust rule (reading
-   `created_by` and `for`), the Settings section and the project override, the caps, the reasons
-   on waiting cards, the notifications, the settle-on-launch rule, the changed help and tool
-   descriptions.
+3. **Begin on arrival** (human-only: a default that starts a data flow, and one more read of
+   Epiku). The trust rule for both ways in (`GET /api/yo`, `for`, `created_by`; the plain-create
+   rule, the `OCTOPUSH_AGENT` marker on crew stages, Routines and Talk's MCP spawns,
+   `OCTOPUSH_BEGUN`, `clientInfo.name`), the Settings section and the project override, the caps
+   and the age limit, `unreadable` and `allows_all`, the reasons on waiting cards, the
+   notifications, the settle-on-launch rule, and the rewritten help, FEATURES entries, server
+   `instructions` and tool descriptions (section 10.3, items 3 and 6).
    *Accepted when:* a hand-off the person made begins with no click on a Mac that passes the
    checks, within one read of arriving; every other case of section 5.2 waits with its sentence
    and creates nothing in git; the switch off, Mac-wide or for the project, restores today's
-   behaviour exactly; an old database begins nothing; `RECEIVE_HANDOFFS_HELP` and FEATURES no
-   longer say that nothing is started.
+   behaviour exactly; an old database begins nothing; a brief stored by a server that a crew
+   stage, a Routine, Talk or a begun session started waits as `from_inside`; a caller's setup
+   script has not run; `RECEIVE_HANDOFFS_HELP`, FEATURES and the MCP server's own words no longer
+   say that nothing is started or spent; the `/api/yo` sentence of Privacy item 2 is in the pane
+   as approved.
 4. **Tell Epiku and the handing agent** (human-only: more data to Epiku). The two Epiku routes
    (an issue in Epiku's repository, additive), the adapter's `begun` and `held` writes, this
    Mac's name, `hand_off_story`'s and `list_handoffs`' wording, and `octopush-mcp`'s
    `handoff.begins` and `get_workspace.handoff`.
    *Accepted when:* a minute after a hand-off begins, `list_handoffs` reads it as begun with how
    and where; one that waits reads its reason's code; an Epiku without the routes changes nothing
-   and is asked once per launch; Privacy item 2 is in the pane as approved.
-5. **Withdrawn, expired and repeated.** The by-id state read for kept hand-offs, a withdrawn or
+   and is asked once per launch; the slice-4 sentence of Privacy item 2 is in the pane as
+   approved.
+5. **Withdrawn, expired and repeated** (human-only: a new read of Epiku, with its sentence of
+   Privacy item 2). The by-id state read for kept hand-offs, a withdrawn or
    expired one leaving Mission Control, the mark on a session that had begun, `story_active`.
    *Accepted when:* a hand-off withdrawn before it begins never begins and its text is gone; one
-   withdrawn after is marked and not stopped; a second hand-off of a live story waits.
+   withdrawn after is marked and not stopped; a second hand-off of a live story waits; the
+   withdrawal-read sentence is in the Privacy pane as approved.
 6. **Allowed senders, and the repository check.** A sender the person allows from a waiting
    card ("Begin, and begin this sender's hand-offs on arrival"), listed and removable in
    Settings; the optional `repo` on a hand-off and its mismatch reason. Human-only for the sender
-   part: it widens who can start a session.
+   part: it widens who can start a session. The `repo` field is a change to Epiku's API (additive)
+   and needs its own issue in Epiku's repository first; only its number is printed here.
    *Accepted when:* an allowed sender's hand-off begins and a removed one's waits again; a
    hand-off naming another repository waits with both names.
 7. **Docs and the site**, once the slices above are stable: the docs page for hand-offs, the
@@ -861,5 +1080,5 @@ is the one choice that still can't get far without the person.
 
 Where we go further: a story moves from the board to an agent on the person's own Mac and onto
 their phone with no click in between, inside a worktree Octopush made, priced in its ledger,
-reviewed in its Review, under permission prompts it pins on, and with a plain reason, on the Mac
+reviewed in its Review, starting in Claude Code's asking mode, and with a plain reason, on the Mac
 and on the board, every time it could not begin.
