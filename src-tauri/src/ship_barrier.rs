@@ -972,6 +972,19 @@ pub fn setup_prelude(env: &HashMap<String, String>) -> Option<String> {
     Some(format!(". {}\n", sh_quote(&finish.to_string_lossy())))
 }
 
+/// What Review's test drawer hands `<shell> -lc` (#1842): `command`, with
+/// the setup runner's prelude ([`setup_prelude`]) in front when `env` names
+/// a barrier and `shell` is bash, sh or dash, whose `/etc/profile` may put
+/// the system's folders ahead of the shims (macOS's `path_helper`). zsh's
+/// `.zlogin` already finishes, as in the runner. Pure.
+pub fn test_command_script(env: &HashMap<String, String>, shell: &str, command: &str) -> String {
+    let name = Path::new(shell).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    match (name.as_str(), setup_prelude(env)) {
+        ("bash" | "sh" | "dash", Some(prelude)) => format!("{prelude}{command}"),
+        _ => command.to_string(),
+    }
+}
+
 /// Where a terminal of a workspace whose mission ships nothing sits, when
 /// the PTY daemon runs it from before the posture changed (#1275): one the
 /// `ledger` says must be restarted behind the barrier `env` names
@@ -5139,5 +5152,48 @@ mod tests {
             let text = run(&format!("{name}-readonly"), shell, (".profile", READONLY));
             assert!(text.contains("after|/usr/bin|ghp_profile|\nscript-end\n"), "{name}: the script runs to its end: {text:?}");
         }
+    }
+
+    /// #1842: Review's test drawer runs `<shell> -lc <script>`, the script
+    /// [`test_command_script`]. Under real bash and sh, after a profile that
+    /// puts the system's folders first (as macOS's `path_helper` does), a
+    /// ship-nothing workspace's command resolves `git` to the shim; the bare
+    /// command (the control run) finds the system's. zsh and a delivering
+    /// workspace get the command as it is.
+    #[test]
+    fn the_test_drawer_command_resolves_git_to_the_shim_under_bash_and_sh() {
+        let r = repo();
+        let shim = r.barrier.bin.join("git").display().to_string();
+        let env = r.barrier.terminal_env("/usr/bin:/bin");
+        let command = "echo \"git=$(command -v git)\"";
+        let run = |case: &str, shell: &str, profile: &str, script: &str| -> String {
+            let home = r.ws.parent().unwrap().join(format!("drawer-home-{case}"));
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::write(home.join(profile), REORDERS).unwrap();
+            let out = Command::new(shell)
+                .args(["-lc", script])
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", "/usr/bin:/bin")
+                .envs(&env)
+                .current_dir(&r.ws)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).lines().find_map(|l| l.strip_prefix("git=")).unwrap_or_default().to_string()
+        };
+        let system_git = ["/usr/bin/git", "/bin/git"].iter().any(|p| Path::new(p).exists());
+        let shells = [("bash", real(&["/bin/bash", "/usr/bin/bash"]), ".bash_profile"), ("sh", real(&["/bin/sh"]), ".profile")];
+        for (name, shell, profile) in shells {
+            let Some(shell) = shell else { continue };
+            let script = test_command_script(&env, shell, command);
+            assert_ne!(script, command, "{name}: the prelude goes first");
+            assert_eq!(run(&format!("{name}-held"), shell, profile, &script), shim, "{name}");
+            if system_git {
+                assert_ne!(run(&format!("{name}-bare"), shell, profile, command), shim, "{name}: the control run finds the system's git");
+            }
+        }
+        assert_eq!(test_command_script(&env, "/bin/zsh", command), command, "zsh's .zlogin finishes");
+        assert_eq!(test_command_script(&HashMap::new(), "/bin/bash", command), command, "no barrier, no prelude");
     }
 }
