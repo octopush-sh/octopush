@@ -1280,12 +1280,20 @@ contract tests read them. Slices 2 and 3 are not built on a placeholder.
   `~/.octopush/settings.json`: the read questions are asked of stand-ins in a throwaway home. It
   refuses to start while a variable routes Claude Code around the claude.ai sign-in
   (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_OAUTH_TOKEN`,
-  `CLAUDE_CODE_USE_*`), without that sign-in, or below the floor. Every session it starts is in
+  `CLAUDE_CODE_USE_*`), without that sign-in, when `claude auth status --json` reports an API
+  provider other than `firstParty` (a provider set in the `env` block of the person's Claude
+  Code settings, which the shell check can't see; with no `apiProvider` field the run goes on
+  and records `api_provider: unknown`), or below the floor. Every session it starts is in
   the asking mode (`manual` in Claude Code 2.1.314+, called `default` before; read from `--help`), except the crew-like `-p` stage, which runs in `dontAsk` with only the tools
   its probes need allowed; none skips permission checks. The one step that needs Claude Code's
   "Enable Remote Control for all sessions" runs last, once for both versions, says first what
-  that setting does, and ends only when the owner says it is off again; an exit before that
-  prints how to turn it off.
+  that setting does, and ends only when the owner says it is off again. From the moment it asks
+  for the setting to be turned on until then, `AUTO-CONNECT-MAY-STILL-BE-ON.txt` in the output
+  folder says how to turn it off, so a closed terminal or a killed run leaves it behind; an exit
+  before then also prints the steps. The begin-line candidates and the "can't connect" session
+  load the owner's own MCP servers on purpose, as the real begin line will, so those servers may
+  contact their services; each step says so before it runs, as it says which sessions'
+  transcripts Anthropic stores.
 - **The asking mode's name** is read from each version's `claude --help`: the choices it lists for
   `--permission-mode`, and nothing else (`asking-mode.pl`, written by the script). `manual` when
   listed, else `default`. A version that lists neither is not run at all, with a message saying
@@ -1319,7 +1327,17 @@ contract tests read them. Slices 2 and 3 are not built on a placeholder.
     stand-in home; it names no permissive mode or flag, every session it starts names its mode,
     and the stage gets only the stand-in server; the auto-connect step comes after every probe,
     loops until the setting is off and warns on any exit before; and it refuses a routed
-    sign-in before it starts anything;
+    sign-in before it starts anything. The steps whose sessions connect through Remote Control or
+    load the owner's MCP servers say so when they ask to run. It parses with `/bin/bash -n`, the
+    macOS bash 3.2 the owner runs it with;
+  - the sign-in check (`sign-in.pl`) passes a claude.ai sign-in on `firstParty`, records
+    `unknown` without `apiProvider`, refuses any other provider, sign-in or unreadable output,
+    and names fields, never values; on macOS the whole script, given a stand-in `claude` that
+    reports another provider, stops with status 2 and leaves nothing behind;
+  - the auto-connect step's own functions, run in `/bin/bash` with stand-ins and no terminal,
+    write `AUTO-CONNECT-MAY-STILL-BE-ON.txt` before the session that turns the setting on, keep
+    it on a hang-up during either session or with no terminal left to answer, and remove it once
+    the owner says the setting is off;
   - the script records nothing that hangs on what it observes: it runs `auth status` with the
     app's own arguments (`--json`), its all-tools hook refuses MCP calls too (so the refusal
     doesn't depend on the `mcp__.*` matcher), only a read run's result line can make it
@@ -1350,6 +1368,7 @@ contract tests read them. Slices 2 and 3 are not built on a placeholder.
 | Question (section) | Claude Code 2.1.314 (floor) | Current version |
 |---|---|---|
 | `asking_mode_name`: the asking mode's name in `--help` (6.4) | PLACEHOLDER | PLACEHOLDER |
+| `api_provider`: the run's own sign-in talks to Anthropic's API (16.1) | PLACEHOLDER | PLACEHOLDER |
 | `begin_line`: the candidate that delivers message, name, mode and Remote Control (6.4) | PLACEHOLDER | PLACEHOLDER |
 | `first_message_slash`, `_bang`, `_at`, `_dash`, `double_dash_ends_options` (2.2 item 7) | PLACEHOLDER | PLACEHOLDER |
 | `flag_shaped_names` (6.4) | PLACEHOLDER | PLACEHOLDER |
@@ -1382,3 +1401,32 @@ of every other project in its parent folder.** Per section 15, the epic then ret
 before slice 3. The choices are to accept the shared folder (and change D19), to move a
 begun hand-off's worktree to a folder of its own per project, or to accept a trust question in
 every new worktree.
+
+### 16.4 Read the observations with these two notes
+
+**"`manual` in Claude Code 2.1.314+, called `default` before" is a reading of `--help`, not yet
+an observation.** It stands in D4, 4.3, 6.2, 6.4, 11 and 16.1. What is known: the floor's recorded
+help (2.1.314) lists `manual` and no `default` among `--permission-mode`'s choices, and the CLI
+page still calls the asking mode `default`. That `manual` is the mode that asks, and not another
+mode under a new name, is inferred from that list; no help older than the floor has been recorded.
+The run confirms it at each version, or not: `asking_mode_name` with its `help.txt`, the
+`permission_mode` the chosen candidate's `UserPromptSubmit` hook received (kept in
+`begin-line/<id>.json`; the contract tests require `manual` or `default` there), and, for whether
+that mode asks, the reads of `asking_mode_reads_*` and `first_message_at`, which needed permission
+in it or did not. Until the addendum holds those, the sentence is the spec's reading of `--help`.
+
+**The stage is observed in `dontAsk`, and a crew stage runs `bypassPermissions`.** The script
+never starts a session that skips permission checks on the owner's Mac, so its crew-like stage
+runs in `dontAsk`, with only its probes' tools allowed. For what slice 1 records there, the
+difference does not change the answers: whether Claude Code passes its environment to a stdio
+MCP server (`mcp_env_stage`) is settled when the server starts, before any tool call; whether a
+`PreToolUse` hook runs for an MCP call and gets its name and input, whether the `mcp__.*` matcher
+selects MCP tools only, and whether a sub-agent's call reaches the stage's hook are questions
+about the hook, asked of calls the mode allows, as `bypassPermissions` allows every call. The
+payload differs in one field, `permission_mode`, which the kept
+`hooks/pre-tool-use-mcp-stage.json` records (`dontAsk`), and `ship_guard::reply_for` reads only
+`tool_name` and `tool_input`. What a run in `dontAsk` cannot show is that the hook's `deny` holds
+in `bypassPermissions`: the hand-off guard of section 4.6 relies on that, as the ship-nothing
+guard already does, and the 2.1.332 `PreToolUse` fixtures it rests on are hand-written. So the
+slice that ships the guard (slice 3, or one before it) does not take that point from this
+addendum: it shows it in a stage that runs in `bypassPermissions`.
