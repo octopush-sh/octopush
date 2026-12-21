@@ -349,6 +349,23 @@ impl PtyManager {
         Some(nonce)
     }
 
+    /// Ask the daemon to start terminal `opts.id`'s shell in `cwd`: the one
+    /// spawn path, which [`Self::spawn`], [`Self::spawn_or_attach`] and the
+    /// restarts ([`Self::restart_or_attach`], [`Self::restart_judged`])
+    /// share (#1788), so the sessions restored at launch and the sweep's
+    /// restarts start as a new terminal does. Behind a barrier it gives the
+    /// spawn its nonce ([`Self::arm`]) and, when the caller names no shell,
+    /// names the barrier's login wrapper (`ship_barrier::spawn_shell`),
+    /// which starts the daemon's own `$SHELL` through the barrier's files.
+    /// `opts.shell` stays the caller's, so the ledger notes what was asked
+    /// for. Returns the shell's pid and its nonce.
+    fn start(&self, opts: &mut SpawnOptions, cwd: &str) -> AppResult<(u32, Option<String>)> {
+        let nonce = self.arm(opts);
+        let shell = crate::ship_barrier::spawn_shell(&opts.env, opts.shell.as_deref());
+        let pid = self.client.spawn(&opts.id, cwd, &opts.env, shell.as_deref(), opts.rows, opts.cols)?;
+        Ok((pid, nonce))
+    }
+
     /// What the reader of the shell just spawned as `pid` with `nonce`
     /// ([`Self::arm`]) scans for: that shell's own report.
     fn watch(&self, nonce: Option<String>, pid: u32) -> Option<Watch> {
@@ -467,8 +484,7 @@ impl PtyManager {
         let id = opts.id.clone();
         let generation = self.next_generation(&id);
         self.client.remove(&id)?;
-        let nonce = self.arm(&mut opts);
-        let pid = self.client.spawn(&id, &here, &opts.env, opts.shell.as_deref(), opts.rows, opts.cols)?;
+        let (pid, nonce) = self.start(&mut opts, &here)?;
         let life = self.lives.begin(&id);
         self.note_spawn(&id, &opts, pid, true);
         let watch = self.watch(nonce, pid);
@@ -487,17 +503,10 @@ impl PtyManager {
     pub fn spawn(&mut self, app: impl EventSink, mut opts: SpawnOptions) -> AppResult<()> {
         let client = Arc::clone(&self.client);
         let id = opts.id.clone();
-        let nonce = self.arm(&mut opts);
+        let cwd = opts.cwd.clone();
 
         // Ask the daemon to start the shell.
-        let pid = client.spawn(
-            &id,
-            &opts.cwd,
-            &opts.env,
-            opts.shell.as_deref(),
-            opts.rows,
-            opts.cols,
-        )?;
+        let (pid, nonce) = self.start(&mut opts, &cwd)?;
         let life = self.lives.begin(&id);
         self.note_spawn(&id, &opts, pid, false);
         let watch = self.watch(nonce, pid);
@@ -550,15 +559,8 @@ impl PtyManager {
             SpawnMode::Reattached
         } else {
             // Spawn fresh.
-            let nonce = self.arm(&mut opts);
-            let pid = client.spawn(
-                &id,
-                &opts.cwd,
-                &opts.env,
-                opts.shell.as_deref(),
-                opts.rows,
-                opts.cols,
-            )?;
+            let cwd = opts.cwd.clone();
+            let (pid, nonce) = self.start(&mut opts, &cwd)?;
             let life = self.lives.begin(&id);
             self.note_spawn(&id, &opts, pid, false);
             let watch = self.watch(nonce, pid);
@@ -1324,6 +1326,61 @@ mod tests {
         }
     }
 
+    /// #1788: the one spawn path names the barrier's login wrapper whenever
+    /// the spawn's environment names a barrier and the caller no shell, so a
+    /// session restored at launch (`spawn`, as `lib.rs` restores one), a new
+    /// terminal (`spawn_or_attach`) and the sweep's restart
+    /// (`restart_judged`) all start the daemon's `$SHELL` through it: a real
+    /// bash, whose profile puts `/usr/bin` first and exports a token, proves
+    /// the barrier with its report each time. Without the wrapper that bash
+    /// reports nothing.
+    #[test]
+    #[serial_test::serial]
+    fn a_restored_session_and_a_sweep_restart_start_through_the_login_wrapper() {
+        use crate::ship_barrier::Proof;
+        use std::os::unix::fs::PermissionsExt;
+        let Some(bash) = ["/bin/bash", "/usr/bin/bash"].into_iter().find(|p| std::path::Path::new(p).exists()) else {
+            return;
+        };
+        let d = crate::talk_procs::e2e::boot();
+        let client = DaemonClient::connect_to(d.sock.to_str().unwrap()).unwrap();
+        let mut pty = PtyManager::new(Arc::clone(&client));
+        let ws = d.tmp.path().join("ws");
+        let home = d.tmp.path().join("home");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join(".bash_profile"), "export PATH=/usr/bin:/bin:$PATH\nexport GITHUB_TOKEN=ghp_profile\n").unwrap();
+        let root = d.tmp.path().join("root");
+        let path = std::env::var("PATH").unwrap_or_default();
+        let barrier = crate::ship_barrier::Barrier::install(&root, &ws, &path, &crate::test_support::mcp_bin()).unwrap();
+        let mut env = barrier.terminal_env("/usr/bin:/bin");
+        env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+        env.insert("SHELL".to_string(), bash.to_string());
+        let cwd = ws.to_string_lossy().into_owned();
+        let login = |id: &str| SpawnOptions { shell: None, ..opts(id, &cwd, &env) };
+        let running = |id: &str| client.list_terminals().unwrap().into_iter().find(|t| t.id == id && t.running).and_then(|t| t.pid);
+
+        pty.spawn(Quiet, login("restored")).unwrap();
+        assert!(eventually(90, || pty.ledger.proof("restored") == Some(Proof::Proven)), "restored: {:?}", pty.ledger.proof("restored"));
+        let SpawnMode::Spawned { .. } = pty.spawn_or_attach(Quiet, login("fresh")).unwrap() else { panic!("fresh spawned") };
+        assert!(eventually(90, || pty.ledger.proof("fresh") == Some(Proof::Proven)), "fresh: {:?}", pty.ledger.proof("fresh"));
+        let old = running("restored").expect("restored runs");
+        let Some(SpawnMode::Spawned { pid }) = pty.restart_judged(Quiet, login("restored"), Some(old)).unwrap() else {
+            panic!("restored restarted")
+        };
+        assert_ne!(pid, old);
+        assert!(eventually(90, || pty.ledger.proof("restored") == Some(Proof::Proven)), "restarted: {:?}", pty.ledger.proof("restored"));
+
+        for id in ["restored", "fresh"] {
+            let _ = pty.remove(id);
+        }
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let _ = std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
+
     /// #1787: a pane opened again in the same app run on a shell already
     /// judged (`fell`, `unproven`) is sent the verdict once more by the
     /// sweep's next pass, `fell` with what the shell lacks; the report the
@@ -1378,19 +1435,24 @@ mod tests {
 
     /// #1786: the sweep tells a pane once per shell process when its
     /// terminal's shell, as the OS says it runs, has no wrapper of the
-    /// barrier's, and never for a zsh.
+    /// barrier's, and never for a zsh, or a bash, sh or dash, which the
+    /// login wrapper starts through the barrier's files (#1788).
     #[test]
     fn tells_the_pane_once_when_its_shell_has_no_wrapper() {
         let mut pty = PtyManager::new(DaemonClient::stub());
         let sink = BarrierPayloads::default();
-        pty.kind = |_| Some("bash");
+        pty.kind = |_| Some("fish");
         for _ in 0..3 {
             pty.tell_unwrapped(sink.clone(), "term-1", Some(2_000_000_000));
         }
-        assert_eq!(*sink.0.lock(), vec![serde_json::json!({ "sessionId": "term-1", "state": "unwrapped", "shell": "bash" })]);
-        pty.kind = |_| Some(crate::ship_barrier::WRAPPED_SHELL);
+        assert_eq!(*sink.0.lock(), vec![serde_json::json!({ "sessionId": "term-1", "state": "unwrapped", "shell": "fish" })]);
+        pty.kind = |_| Some("zsh");
         pty.tell_unwrapped(sink.clone(), "term-2", Some(2_000_000_000));
-        assert_eq!(sink.0.lock().len(), 1, "a zsh terminal is quiet");
+        pty.kind = |_| Some("bash");
+        pty.tell_unwrapped(sink.clone(), "term-3", Some(2_000_000_000));
+        pty.kind = |_| Some("dash");
+        pty.tell_unwrapped(sink.clone(), "term-4", Some(2_000_000_000));
+        assert_eq!(sink.0.lock().len(), 1, "a zsh, bash or dash terminal is quiet");
     }
 
     /// The `(replay, replayEnds)` of each `pty://data` chunk a reader that

@@ -43,12 +43,13 @@ const CHECKS_STYLE: Record<ChecksState, { color: string; Icon: LucideIcon }> = {
 };
 
 /** The ships-nothing glyph's tooltip: what the barrier holds, and where
- *  only git push is refused (#1786). Talk's own shell is a bash that holds
- *  it, so it says "terminal". */
+ *  only git push is refused (#1786; bash, sh and dash terminals joined zsh
+ *  in #1788). Talk's own shell is a bash that holds it, so it says
+ *  "terminal". */
 export const SHIPS_NOTHING_TITLE =
   "Runs locally, ships nothing: the pushes, pull requests, publishes and deploys an agent's commands ask for are refused. " +
-  "In Talk, in crews and in zsh terminals, git, gh and the publish and deploy tools found on PATH are checked too; " +
-  "in a bash, sh or fish terminal only git push is. A program that opens its own connection, or a tool called by its full path, isn't.";
+  "In Talk, in crews and in zsh, bash, sh and dash terminals, git, gh and the publish and deploy tools found on PATH are checked too; " +
+  "in a fish terminal, or one whose shell the barrier doesn't wrap, only git push is. A program that opens its own connection, or a tool called by its full path, isn't.";
 
 /** Mute `·` between atoms. Never a connector glyph — `⟶` is retired. */
 function Sep() {
