@@ -4161,13 +4161,21 @@ fn begin_lines() -> Vec<BeginLine> {
     lines
 }
 
-/// A candidate's argv: `{message}` becomes the message, `{name}` the name.
-/// Without Remote Control its `--remote-control` argument is left out (§6.4).
-fn render_begin_line(template: &[String], message: &str, name: &str, remote_control: bool) -> Vec<String> {
+/// The asking permission mode, by either name Claude Code gives it: `manual`
+/// (the name the floor's `--help` lists, 2.1.314) or `default` (its name
+/// before). Octopush reads which one a version takes from its `--help`, never
+/// from a guess, and starts no session at all when it finds neither
+/// ([`the_asking_mode_is_read_from_the_help`]).
+const ASKING_MODES: [&str; 2] = ["manual", "default"];
+
+/// A candidate's argv: `{message}` becomes the message, `{name}` the name and
+/// `{mode}` the asking mode's name. Without Remote Control its
+/// `--remote-control` argument is left out (§6.4).
+fn render_begin_line(template: &[String], message: &str, name: &str, mode: &str, remote_control: bool) -> Vec<String> {
     template
         .iter()
         .filter(|t| remote_control || !t.starts_with("--remote-control"))
-        .map(|t| if t == "{message}" { message.to_string() } else { t.replace("{name}", name) })
+        .map(|t| if t == "{message}" { message.to_string() } else { t.replace("{name}", name).replace("{mode}", mode) })
         .collect()
 }
 
@@ -4246,9 +4254,9 @@ fn begin_line_problems(argv: &[String], message: &str, name: &str, remote_contro
         _ => problems.push(format!("the name is not `{name}`: {names:?}")),
     }
     match modes.as_slice() {
-        [m] if *m == "default" => {}
+        [m] if ASKING_MODES.contains(m) => {}
         [] => problems.push("the permission mode is lost: the session would start in the person's own default".to_string()),
-        _ => problems.push(format!("the permission mode is not `default`: {modes:?}")),
+        _ => problems.push(format!("the permission mode is not the asking mode (`manual` or `default`): {modes:?}")),
     }
     match (remote_control, rc.as_slice()) {
         (true, [None]) | (false, []) => {}
@@ -4296,14 +4304,16 @@ fn begin_name_has_the_shape(name: &str) -> bool {
 #[test]
 fn begin_line_candidates_keep_the_message_the_name_and_the_mode() {
     for line in begin_lines() {
-        for remote_control in [true, false] {
+        assert!(line.template.windows(2).any(|w| w[0] == "--permission-mode" && w[1] == "{mode}"), "[begin-lines.tsv] `{}` doesn't name the asking mode", line.id);
+        for (remote_control, mode) in [true, false].into_iter().flat_map(|rc| ASKING_MODES.map(|m| (rc, m))) {
             for brief in HOSTILE_BRIEFS {
                 let message = begin_message(brief);
-                let argv = render_begin_line(&line.template, &message, BEGIN_NAME, remote_control);
+                let argv = render_begin_line(&line.template, &message, BEGIN_NAME, mode, remote_control);
+                assert!(argv.windows(2).any(|w| w[0] == "--permission-mode" && w[1] == mode), "[begin-lines.tsv] `{}` lost `{mode}`", line.id);
                 let problems = begin_line_problems(&argv, &message, BEGIN_NAME, remote_control);
                 assert!(
                     problems.is_empty(),
-                    "[begin-lines.tsv] `{}` (Remote Control: {remote_control}) loses something: {problems:?}\n{argv:?}",
+                    "[begin-lines.tsv] `{}` (Remote Control: {remote_control}, {mode}) loses something: {problems:?}\n{argv:?}",
                     line.id
                 );
                 for never in ["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--allowedTools", "--settings"] {
@@ -4326,7 +4336,9 @@ fn a_begin_line_that_loses_the_message_the_name_or_the_mode_fails() {
         ("no name", vec!["{m}", "--permission-mode", "default", "--remote-control"], "{m}", "the name is lost"),
         ("a name apart from its flag", vec!["{m}", "--name", BEGIN_NAME, "--permission-mode", "default", "--remote-control"], "{m}", "not attached"),
         ("no mode", vec!["{m}", n, "--remote-control"], "{m}", "the permission mode is lost"),
-        ("another mode", vec!["{m}", n, "--permission-mode", "bypassPermissions", "--remote-control"], "{m}", "is not `default`"),
+        ("another mode", vec!["{m}", n, "--permission-mode", "bypassPermissions", "--remote-control"], "{m}", "is not the asking mode"),
+        ("a mode that only sounds careful", vec!["{m}", n, "--permission-mode", "plan", "--remote-control"], "{m}", "is not the asking mode"),
+        ("the asking mode's name left unfilled", vec!["{m}", n, "--permission-mode", "{mode}", "--remote-control"], "{m}", "is not the asking mode"),
         ("a skip-permissions flag", vec!["{m}", n, "--permission-mode", "default", "--remote-control", "--dangerously-skip-permissions"], "{m}", "never passes"),
         ("no Remote Control", vec!["{m}", n, "--permission-mode", "default"], "{m}", "not asked for"),
     ];
@@ -4336,8 +4348,13 @@ fn a_begin_line_that_loses_the_message_the_name_or_the_mode_fails() {
         let problems = begin_line_problems(&argv, &sent, BEGIN_NAME, true);
         assert!(problems.iter().any(|p| p.contains(want)), "{case}: expected a problem with `{want}`, got {problems:?}");
     }
+    // Both names of the asking mode pass.
+    for mode in ASKING_MODES {
+        let argv: Vec<String> = ["{m}", n, "--permission-mode", mode, "--remote-control"].iter().map(|a| if *a == "{m}" { message.clone() } else { a.to_string() }).collect();
+        assert_eq!(begin_line_problems(&argv, &message, BEGIN_NAME, true), Vec::<String>::new(), "{mode}");
+    }
     // A line that must not connect, connecting.
-    let argv = render_begin_line(&begin_lines()[0].template, &message, BEGIN_NAME, true);
+    let argv = render_begin_line(&begin_lines()[0].template, &message, BEGIN_NAME, "manual", true);
     assert!(!begin_line_problems(&argv, &message, BEGIN_NAME, false).is_empty());
 }
 
@@ -4350,7 +4367,7 @@ fn names_that_look_like_flags_stay_one_attached_argument() {
         assert!(!begin_name_has_the_shape(name), "`{name}` would be kept as a session name");
         // Undisguised, straight to `--name=`, it is still the name and nothing else.
         for line in begin_lines() {
-            let argv = render_begin_line(&line.template, &message, name, true);
+            let argv = render_begin_line(&line.template, &message, name, "manual", true);
             let problems = begin_line_problems(&argv, &message, name, true);
             assert!(problems.is_empty(), "[{}] name `{name}`: {problems:?}\n{argv:?}", line.id);
             assert!(!argv.iter().any(|a| a == name), "[{}] `{name}` became an argument of its own", line.id);
@@ -4359,12 +4376,13 @@ fn names_that_look_like_flags_stay_one_attached_argument() {
 }
 
 /// The fixed line the begin runner gives the person's shell (§6.2, sh family),
-/// with a candidate's arguments; `word` is `command claude` (or `claude`, to
-/// show what an alias would do without `command`).
+/// with a candidate's arguments and the asking mode's name as this Claude Code
+/// lists it (`manual` here, as the floor does); `word` is `command claude` (or
+/// `claude`, to show what an alias would do without `command`).
 fn begin_shell_line(template: &[String], word: &str) -> String {
     let args: Vec<String> = template
         .iter()
-        .map(|t| if t == "{message}" { "\"$m\"".to_string() } else { t.replace("{name}", "\"$n\"") })
+        .map(|t| if t == "{message}" { "\"$m\"".to_string() } else { t.replace("{name}", "\"$n\"").replace("{mode}", "manual") })
         .collect();
     format!(
         "m=$(cat \"$OCTOPUSH_BEGIN_FILE\"); rm -f \"$OCTOPUSH_BEGIN_FILE\"; n=$OCTOPUSH_BEGIN_NAME; \
@@ -4713,6 +4731,7 @@ fn a_version_with_only_begin_on_arrival_observations_is_not_a_recording() {
 /// Every question slice 1 answers (spec §15 slice 1), one key each in a
 /// recording's `observations.json`. `verify.sh` writes the same list.
 const BEGIN_OBSERVATIONS: &[&str] = &[
+    "asking_mode_name",
     "begin_line",
     "first_message_slash",
     "first_message_bang",
@@ -4818,25 +4837,37 @@ fn verify_script_never_runs_claude_code_without_permission_checks() {
     for never in ["bypasspermissions", "dangerously", "skip-permissions", "acceptedits"] {
         assert!(!lower.contains(never), "verify.sh names `{never}`");
     }
-    for c in regex::Regex::new(r"--permission-mode ([A-Za-z]+)").unwrap().captures_iter(&script) {
-        assert!(matches!(&c[1], "default" | "dontAsk"), "verify.sh starts a session in `{}`", &c[1]);
+    // The asking mode, by the name the version's help gives it, or the stage's dontAsk; nothing else.
+    for c in regex::Regex::new(r"--permission-mode (\S+)").unwrap().captures_iter(&script) {
+        let mode = c[1].trim_matches(|ch: char| ch == '\'' || ch == '"');
+        assert!(matches!(mode, "$ASK_MODE" | "manual" | "default" | "dontAsk"), "verify.sh starts a session in `{}`", &c[1]);
     }
-    assert!(script.contains("\nASK=(--permission-mode default --strict-mcp-config)\n"), "the asking mode's arguments changed");
+    assert!(script.contains("\n  ASK=(--permission-mode \"$ASK_MODE\" --strict-mcp-config)\n"), "the asking mode's arguments changed");
+    // ASK_MODE is set in one place, from a name the help listed and the script checked.
+    assert_eq!(script.matches("ASK_MODE=").count(), 1, "ASK_MODE is set elsewhere");
+    assert!(verify_function(&script, "use_version").contains("ASK_MODE=${MODES[$1]};"));
+    let add = verify_function(&script, "add_version");
+    let checked = add.find("    manual|default) ;;").expect("add_version takes only manual or default");
+    assert!(checked < add.find("MODES[NV]=$mode").expect("add_version keeps the mode"), "the mode is kept before it is checked");
+    assert!(add[checked..].contains("*)\n") && add.contains("return 1"), "a version without the asking mode must not run");
     for (n, line) in script.lines().enumerate().filter(|(_, l)| !l.trim_start().starts_with('#')) {
         let starts = line.contains("\"$CLAUDE\"") || line.contains("\"$CURRENT_BIN\"");
         let no_session = ["auth status --json", "remote-control --help", "version_of ", "add_version "].iter().any(|k| line.contains(k));
         if starts && !no_session {
             assert!(
-                ["--permission-mode default", "--permission-mode dontAsk", "\"${ASK[@]}\"", "\"${BEGIN_ARGV[@]}\""].iter().any(|k| line.contains(k)),
+                ["--permission-mode \"$ASK_MODE\"", "--permission-mode dontAsk", "\"${ASK[@]}\"", "\"${BEGIN_ARGV[@]}\""].iter().any(|k| line.contains(k)),
                 "verify.sh:{} starts Claude Code without naming its permission mode: {line}",
                 n + 1
             );
         }
     }
-    // The begin line's candidates name the asking mode themselves.
+    // The begin line's candidates name the asking mode themselves, and the script fills it in.
     for line in begin_lines() {
-        assert!(line.template.windows(2).any(|w| w[0] == "--permission-mode" && w[1] == "default"), "[{}]", line.id);
+        assert!(line.template.windows(2).any(|w| w[0] == "--permission-mode" && w[1] == "{mode}"), "[{}]", line.id);
     }
+    assert!(verify_function(&script, "begin_argv").contains("${tok//\"$mph\"/$ASK_MODE}"), "begin_argv no longer fills in the asking mode");
+    // The stage runs only where its mode is listed.
+    assert!(verify_function(&script, "probe_version").contains("*\" dontAsk \"*) check_stage ;;"), "the stage runs where dontAsk isn't listed");
 
     assert_eq!(script.matches("--permission-mode dontAsk").count(), 1, "dontAsk is the stage's alone");
     let stage = verify_function(&script, "check_stage");
@@ -5120,6 +5151,49 @@ fn verify_script_refuses_a_routed_sign_in() {
     assert!(script.contains("say \"No version produced fixtures."), "no message when nothing was written");
 }
 
+/// The asking mode's name comes from the choices a version's `--help` lists
+/// for `--permission-mode`, and from nowhere else: `manual` at the floor
+/// (2.1.314, as recorded), `default` where an older help lists that, and
+/// nothing at all, so that the version doesn't run, where neither is listed.
+#[test]
+fn the_asking_mode_is_read_from_the_help() {
+    let dir = tempfile::tempdir().unwrap();
+    let floor_help = recording("2.1.314").dir.join("cli-help.txt");
+    let h = floor_help.to_str().unwrap();
+    let (mode, ok) = run_verify_helper(dir.path(), "asking-mode.pl", &[h], &[]);
+    assert!(ok && mode == "manual", "the recorded 2.1.314 help gave `{mode}`");
+    let (choices, ok) = run_verify_helper(dir.path(), "asking-mode.pl", &["--choices", h], &[]);
+    assert!(ok && choices.split(' ').any(|c| c == "dontAsk"), "the stage's mode isn't among 2.1.314's choices: {choices}");
+    assert!(!choices.split(' ').any(|c| c == "default"), "2.1.314 lists `default` again; check which name the asking mode has: {choices}");
+
+    for (label, help, want) in [
+        (
+            "an older help",
+            "Options:\n  -p, --print  Print\n  --permission-mode <mode>   Permission mode to use for the session\n                             (choices: \"acceptEdits\", \"bypassPermissions\",\n                             \"default\", \"plan\")\n  --settings <file>  Settings\n",
+            Some("default"),
+        ),
+        ("both names", "  --permission-mode <mode>  Mode (choices: \"default\", \"manual\")\n", Some("manual")),
+        ("a default value after the choices", "  --permission-mode <mode>  Mode (choices: \"acceptEdits\", \"manual\", default: \"manual\")\n", Some("manual")),
+        ("neither name", "  --permission-mode <mode>  Mode (choices: \"acceptEdits\", \"bypassPermissions\", \"plan\")\n", None),
+        ("no choices listed", "  --permission-mode <mode>  Permission mode to use for the session\n  --settings <file>  Settings\n", None),
+        ("`manual` only in another option", "  --effort <level>  Effort (choices: \"manual\", \"high\")\n  --permission-mode <mode>  Mode (choices: \"acceptEdits\", \"plan\")\n", None),
+        (
+            "`manual` only in another option's text",
+            "  --yolo  Skip asking.\n                   Same as --permission-mode \"manual\" (choices: \"manual\")\n  --permission-mode <mode>  Mode (choices: \"plan\")\n",
+            None,
+        ),
+        ("no --permission-mode", "Options:\n  -p, --print  Print\n", None),
+    ] {
+        let f = dir.path().join("help.txt");
+        std::fs::write(&f, help).unwrap();
+        let (got, ok) = run_verify_helper(dir.path(), "asking-mode.pl", &[f.to_str().unwrap()], &[]);
+        match want {
+            Some(w) => assert!(ok && got == w, "[{label}] gave `{got}`, not `{w}`"),
+            None => assert!(!ok && got.is_empty(), "[{label}] gave `{got}`: a version with no asking mode must not run"),
+        }
+    }
+}
+
 /// On a Mac, the whole script with an API key in its environment stops at
 /// once with status 2, names the variable, never prints its value, and leaves
 /// nothing behind.
@@ -5160,6 +5234,15 @@ fn recorded_begin_observations_answer_every_question() {
             assert!(matches!(status, "recorded" | "skipped"), "[{fx}] `{key}`: status `{status}`");
             assert!(obs[key]["answer"].as_str().is_some_and(|a| !a.is_empty()), "[{fx}] `{key}` has no answer");
         }
+        // The asking mode's name the run used is the one its own help lists.
+        if obs["asking_mode_name"]["status"] == "recorded" {
+            let help = dir.join("help.txt");
+            let tmp = tempfile::tempdir().unwrap();
+            let (derived, ok) = run_verify_helper(tmp.path(), "asking-mode.pl", &[help.to_str().unwrap()], &[]);
+            assert!(ok, "[{}] names no asking mode", label("help.txt"));
+            let used = obs["asking_mode_name"]["answer"].as_str().unwrap_or("");
+            assert!(used.split(' ').next() == Some(derived.as_str()), "[{fx}] used `{used}`, but help.txt lists `{derived}`");
+        }
         // The line the recording chose kept the message, the name and the
         // mode on the real CLI, and is still a candidate.
         let chosen = obs["begin_line"]["answer"].as_str().unwrap_or("none");
@@ -5168,7 +5251,12 @@ fn recorded_begin_observations_answer_every_question() {
             let rel = format!("begin-line/{chosen}.json");
             let rec = read(&rel);
             assert_eq!(rec["prompt_received"], rec["message_sent"], "[{}] the first message didn't arrive whole", label(&rel));
-            assert_eq!(rec["permission_mode"], "default", "[{}]", label(&rel));
+            assert!(
+                rec["permission_mode"].as_str().is_some_and(|m| ASKING_MODES.contains(&m)),
+                "[{}] the session didn't start in the asking mode: {}",
+                label(&rel),
+                rec["permission_mode"]
+            );
             assert_eq!(rec["title_seen"], "yes", "[{}] the session's title wasn't its name", label(&rel));
         }
     }

@@ -277,7 +277,7 @@ instruction.** The design assumes that it can.
   (`--name="$n"`, section 6.5), so it can't be read as an option. None of them becomes a flag, a
   setting, an environment variable, a file Claude Code loads as configuration, a model, a
   permission mode or a tool list. Section 6 says how that is kept true through the shell.
-- The session **starts in the asking mode**: `--permission-mode default`, stated on the command
+- The session **starts in the asking mode**: `--permission-mode` with the name of the asking mode (`manual` in Claude Code 2.1.314+, called `default` before; read from `--help`), stated on the command
   line so that a more permissive `defaultMode` in the person's own settings does not apply to a
   session nobody chose to start. It is where the session starts, not a lock: the person, at the
   terminal or from a connected device, can change the mode afterwards. Octopush never passes `--dangerously-skip-permissions`,
@@ -547,6 +547,9 @@ exec "$SHELL" -l
 - **The shell never parses the brief.** The line is fixed text chosen by the app for the shell's
   family, never built from the hand-off. For zsh, bash, sh, dash and ksh:
   `m=$(cat "$OCTOPUSH_BEGIN_FILE"); rm -f "$OCTOPUSH_BEGIN_FILE"; n=$OCTOPUSH_BEGIN_NAME; unset OCTOPUSH_BEGIN_FILE OCTOPUSH_BEGIN_NAME; export OCTOPUSH_BEGUN=1; command claude <arguments of 6.4>`.
+  Those arguments name the asking mode (`manual` in Claude Code 2.1.314+, called `default` before; read from `--help`): the app reads which name this Claude Code lists among
+  `--permission-mode`'s choices and writes it into the fixed line. When the help lists neither
+  `manual` nor `default`, nothing begins: no other mode ever takes the asking mode's place.
   A command substitution's output is not evaluated again, and it is used inside double quotes, so
   the brief is one argument whatever it contains. It drops the newlines at the message's end,
   which `clean_brief` has already trimmed. fish gets its own fixed line, with
@@ -626,11 +629,15 @@ documented (section 2.2, item 1), so the exact line is slice 1's to settle, by a
 against Claude Code at the floor and at the current version (`claude_code_contract.rs`, recorded
 fixtures). The candidates, in the order to try:
 
-1. `command claude "$m" --name="$n" --permission-mode default --remote-control`
+1. `command claude "$m" --name="$n" --permission-mode <asking mode> --remote-control`
    (the message first, as `claude "query"`; the Remote Control flag last and without a value, so
    nothing can be taken for its optional name);
-2. `command claude --name="$n" --permission-mode default --remote-control="$n" "$m"`
+2. `command claude --name="$n" --permission-mode <asking mode> --remote-control="$n" "$m"`
    (the flag given its name explicitly and attached, the message after it).
+
+`<asking mode>` is the asking mode (`manual` in Claude Code 2.1.314+, called `default` before; read from `--help`). The floor's recorded help lists the choices `acceptEdits`, `auto`,
+`bypassPermissions`, `manual`, `dontAsk` and `plan`, so there the line passes `manual`; the CLI
+page still calls the mode `default`. `begin-lines.tsv` writes it `{mode}`.
 
 The name is always attached to its flag with `=`, never a separate argument. The contract test
 includes names shaped like options (`--help`, `-p`, `--dangerously-skip-permissions`) passed
@@ -980,8 +987,8 @@ owner approves the words.
 ## 11. Tests
 
 - **Contract** (`claude_code_contract.rs`, fixtures recorded in slice 1): the begin line starts
-  one interactive session with the message as its first user turn, the name, `default` permission
-  mode and Remote Control asked for; a message whose brief starts with `-`, `/`, `!`, `@`, a
+  one interactive session with the message as its first user turn, the name, the asking
+  permission mode (`manual`, or `default` before 2.1.314) and Remote Control asked for; a message whose brief starts with `-`, `/`, `!`, `@`, a
   quote, a backtick or `$(` arrives as text and nothing runs.
 - **The runner**, against real shells (zsh, bash, sh; fish where installed): the message arrives
   byte for byte, the file is gone, the variables are unset in the session's environment, and the
@@ -1031,8 +1038,8 @@ owner approves the words.
   test greps them for an email address, a home path and a `session_` id that isn't the sample).
 - **The watch:** no `SessionStart` in 60 s raises the Needs-you card; a shell back without a
   session is "didn't start"; a relaunch settles a `starting` row and never starts it again.
-- **Never a permissive mode:** a test asserts the begin line holds `--permission-mode default`
-  and none of `--dangerously-skip-permissions`, `--allow-dangerously-skip-permissions`,
+- **Never a permissive mode:** a test asserts the begin line holds `--permission-mode` with the
+  asking mode's name (`manual` or `default`, nothing else) and none of `--dangerously-skip-permissions`, `--allow-dangerously-skip-permissions`,
   `--allowedTools`, `--settings`.
 - **The barrier:** in a ship-nothing workspace the session's terminal starts behind it, and
   `claude` resolves through PATH (never an absolute path).
@@ -1054,7 +1061,7 @@ the PM's and the reviewer's challenge.
 | D1 | One interactive session per workspace, never server mode | Section 2.3. Documented: no local session, exits after ten minutes offline. Inferred, to confirm: no first message from the machine, worktrees of its own. |
 | D2 | A Mac-wide switch (on by default) with a per-project override | One move turns it all off; a project can be the exception either way. |
 | D3 | "The person made it": through Epiku, `master == false` and `for == created_by == yo.person`; through the local server, a plain new workspace from a server not started inside Octopush, never from a begun session, its client named | Revised after the review. Epiku's two fields are equal by construction today, so the identity is asked for. Every agent on the Mac has the local tool, so the origin and the shape of the call are what is checked. |
-| D4 | The session starts in the asking mode (`--permission-mode default`, explicit), `claude` is run through `command`, and a bare allow-everything rule holds the begin | A session nobody clicked must ask, whatever the person's default, alias or function says. Their narrower allow rules still apply, and Settings counts them. |
+| D4 | The session starts in the asking mode (`manual` in Claude Code 2.1.314+, called `default` before; read from `--help`), passed explicitly as `--permission-mode`; `claude` is run through `command`, and a bare allow-everything rule holds the begin | A session nobody clicked must ask, whatever the person's default, alias or function says. Their narrower allow rules still apply, and Settings counts them. |
 | D5 | The brief, the title and the name are data. The message travels in a `0600` file and becomes one argument inside the person's own shell, after a first line of Octopush's; the name is re-derived to `^[a-z0-9][a-z0-9-]{0,62}$` or replaced, and passed as `--name="$n"` | Not an environment variable (inherited by every child), not typed keys, never parsed by a shell, never first in the message, never a separate argument that could read as an option. |
 | D6 | On arrival it begins as Claude Code only (with or without Remote Control); never Talk, never a crew | Talk's approval cards can't be answered away from the Mac in this epic, and a crew's stages skip permissions and spend. The person can still choose either by hand. |
 | D7 | "Run" in the begin choice is Claude Code on this Mac, without Remote Control | It gives the person who doesn't want the Remote Control flow the same start. An empty terminal would leave the brief nowhere. |
@@ -1274,11 +1281,17 @@ contract tests read them. Slices 2 and 3 are not built on a placeholder.
   refuses to start while a variable routes Claude Code around the claude.ai sign-in
   (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_OAUTH_TOKEN`,
   `CLAUDE_CODE_USE_*`), without that sign-in, or below the floor. Every session it starts is in
-  the asking mode, except the crew-like `-p` stage, which runs in `dontAsk` with only the tools
+  the asking mode (`manual` in Claude Code 2.1.314+, called `default` before; read from `--help`), except the crew-like `-p` stage, which runs in `dontAsk` with only the tools
   its probes need allowed; none skips permission checks. The one step that needs Claude Code's
   "Enable Remote Control for all sessions" runs last, once for both versions, says first what
   that setting does, and ends only when the owner says it is off again; an exit before that
   prints how to turn it off.
+- **The asking mode's name** is read from each version's `claude --help`: the choices it lists for
+  `--permission-mode`, and nothing else (`asking-mode.pl`, written by the script). `manual` when
+  listed, else `default`. A version that lists neither is not run at all, with a message saying
+  so, and no other mode is used in its place. The floor's recorded help (2.1.314) lists `manual`
+  and no `default`. Each version's choice is recorded as `asking_mode_name`, with its `help.txt`.
+  The stage runs only where `dontAsk` is listed.
 - **The begin line's candidates** (section 6.4) are in `src-tauri/tests/begin-on-arrival/begin-lines.tsv`.
   The script and the contract tests both read that file, so the line the script proves is the
   line the tests check.
@@ -1288,7 +1301,8 @@ contract tests read them. Slices 2 and 3 are not built on a placeholder.
   do nothing. The real `octopush-mcp` never runs: what a server inherits from Claude Code doesn't
   depend on which server it is.
 - **Contract tests** (`claude_code_contract.rs`, all running now):
-  - every candidate keeps the message, the name and `--permission-mode default`, and passes
+  - every candidate keeps the message, the name and the asking mode (`{mode}`, filled in as
+    `manual` or `default`; any other mode fails), and passes
     none of the permissive flags. Briefs that start with `-`, `/`, `!` or `@`, quotes,
     backticks, `$(…)` and line breaks are all covered;
   - a line that loses the message (a bare `--remote-control` before it, or no message at all),
@@ -1318,7 +1332,9 @@ contract tests read them. Slices 2 and 3 are not built on a placeholder.
     "Welcome back"), keeps file names such as `settings.local.json`, and writes nothing for a
     file it can't clean;
   - once recordings exist: every question has an answer at each recorded version. The chosen
-    line delivered the message whole, in `default` mode, under its name. Every recorded MCP
+    line delivered the message whole, in the asking mode, under its name, and the asking mode's
+    name the run used is the one its recorded `help.txt` lists. A test reads the recorded 2.1.314
+    help and derives `manual`. Every recorded MCP
     `PreToolUse` payload names its tool, carries its input and is refused by `ship_guard`.
     Every `auth status` kind reads through the production parser
     (`parse_claude_logged_in`). No fixture
@@ -1333,6 +1349,7 @@ contract tests read them. Slices 2 and 3 are not built on a placeholder.
 
 | Question (section) | Claude Code 2.1.314 (floor) | Current version |
 |---|---|---|
+| `asking_mode_name`: the asking mode's name in `--help` (6.4) | PLACEHOLDER | PLACEHOLDER |
 | `begin_line`: the candidate that delivers message, name, mode and Remote Control (6.4) | PLACEHOLDER | PLACEHOLDER |
 | `first_message_slash`, `_bang`, `_at`, `_dash`, `double_dash_ends_options` (2.2 item 7) | PLACEHOLDER | PLACEHOLDER |
 | `flag_shaped_names` (6.4) | PLACEHOLDER | PLACEHOLDER |

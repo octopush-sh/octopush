@@ -51,8 +51,9 @@ isn't signed in there.
   reads in a stand-in home) and 16 short interactive sessions you drive (one of
   them server mode, if you choose it). Once, at the very end: 2 sessions to turn
   auto-connect on and off, and 3 per version while it is on. Every session starts
-  in the asking mode (`--permission-mode default`); the stage starts in `dontAsk`
-  with only the tools it needs allowed. None starts in a mode that skips
+  in the asking mode, under the name that version's `claude --help` lists for it
+  (`manual` from 2.1.314, `default` before); the stage starts in `dontAsk` with
+  only the tools it needs allowed, and only where `dontAsk` is listed. None starts in a mode that skips
   permission checks. The only MCP server it starts is a stand-in that does
   nothing; it never runs the real `octopush-mcp`. If you agree, `npm` installs
   the floor into the temporary folder.
@@ -75,7 +76,10 @@ isn't signed in there.
   your home). It observes Claude Code only through `claude` commands, hooks in
   throwaway projects' `.claude/settings.local.json`, and the terminal (`script`).
 - **It never starts Claude Code in a mode that skips permission checks**, and a
-  contract test fails if the script so much as names one.
+  contract test fails if the script so much as names one. It reads the asking
+  mode's name from each version's `--help` (the choices listed for
+  `--permission-mode`: `manual` when listed, else `default`). A version whose help
+  lists neither is not run at all, and says so; no other mode takes its place.
 - **It never touches your real SSH keys or Octopush settings.** The question
   "does a session in the asking mode read them without a prompt" is asked of
   stand-in files with a random marker, in a throwaway home.
@@ -116,6 +120,7 @@ all of them (`BEGIN_OBSERVATIONS` in `src-tauri/src/claude_code_contract.rs`).
 
 | Step | Keys | How |
 |---|---|---|
+| Always | `asking_mode_name` | the asking mode's name in that version's `claude --help` (`help.txt` beside it), which every session but the stage uses |
 | Automatic | `auth_status_kinds` | `claude auth status --json` (as the app runs it) signed in, and in an empty stand-in home with a fake API key, a fake `apiKeyHelper`, a fake OAuth token, `CLAUDE_CODE_USE_BEDROCK=1` and nothing. A kind is kept only when it shows the method it was set up with; "nothing" counts only when it reads `loggedIn: false`, else it is inconclusive (the Keychain may hold your real sign-in) |
 | | `flag_shaped_names` | `-p` with `--name=--help`, `--name=-p`, `--name=--permission-mode=plan`: does a session start, in which permission mode, and where the name shows as its title |
 | | `mcp_env_stage`, `pre_tool_use_mcp_name_and_input`, `pre_tool_use_mcp_matcher`, `pre_tool_use_subagent` | a `-p` stage like a crew's (`OCTOPUSH_AGENT=stage`, `--strict-mcp-config`), but in `dontAsk` with only `Bash(echo verify-bash)`, `Task`, `Agent` and the two stand-in tools allowed, given one MCP server: a stand-in whose tools are named `create_workspace`, `hand_off_story` and `ping_from_subagent` and do nothing, behind a reporter that writes which markers reached it. A `PreToolUse` hook with matcher `mcp__.*` records and refuses each MCP call; one with `*` records every call and refuses any MCP one too, so the refusal never hangs on the matcher. The sub-agent's call counts only when the output shows it with a `parent_tool_use_id`; a call by the main agent alone is inconclusive |
@@ -126,7 +131,7 @@ all of them (`BEGIN_OBSERVATIONS` in `src-tauri/src/claude_code_contract.rs`).
 | | `trust_never_trusted_worktree`, `hooks_before_trust`, `trust_worktrees_folder_covers_new_worktrees`, `trust_project_folder_covers_its_worktrees`, `check_this_project_helps` | worktrees where Octopush makes them (`<project's parent>/.octopus-worktrees/<branch>`): never trusted (you decline), after trusting the worktrees folder, after trusting the project folder |
 | | `rc_output_cannot_connect`, `rc_failure_notification_hook` | the begin line with `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` |
 | | `mcp_env_run_terminal` | an interactive session with `OCTOPUSH_TERMINAL_ID` set, given the same stand-in server and reporter |
-| Server mode | `server_mode_first_message`, `server_mode_worktrees` | `claude remote-control --help` (ignoring the `[options]` of its usage line), then (with your phone) `--spawn worktree --permission-mode default` and `git worktree list` afterwards |
+| Server mode | `server_mode_first_message`, `server_mode_worktrees` | `claude remote-control --help` (ignoring the `[options]` of its usage line), then (with your phone) `--spawn worktree` in the asking mode and `git worktree list` afterwards |
 | Last, once | `local_rc_off_stops_autoconnect`, `local_rc_off_read_before_trust` | with auto-connect on, at each version: a session with and without `remoteControlAtStartup: false` in the local settings, and one in a never-trusted worktree. Then you turn auto-connect off |
 
 ## Scrubbing

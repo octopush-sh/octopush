@@ -12,6 +12,8 @@
 # What it never does: read or write Claude Code's own state in your home folder, start Claude
 # Code in a mode that skips permission checks, start the real octopush-mcp, or touch your real
 # SSH keys or Octopush settings (the reads it tests are against stand-ins in a throwaway home).
+# Its sessions start in the asking mode under the name each version's --help gives it (manual,
+# or default in older versions); a version whose help lists neither is not run at all.
 # It refuses to start while a variable would route Claude Code around your claude.ai sign-in.
 # The one step that needs Claude Code's "Enable Remote Control for all sessions" comes last, and
 # ends only once you say you turned it off again.
@@ -216,6 +218,30 @@ while (<$h>) {
   $o{$k} = { status => $s, answer => (length($a // '') ? $a : 'no answer'), evidence => (length($e // '') ? $e : undef) };
 }
 print JSON::PP->new->canonical->pretty->encode(\%o);
+PERL
+
+cat > "$WORK/bin/asking-mode.pl" <<'PERL'
+# asking-mode.pl [--choices] <claude --help output>: the name this Claude Code gives the
+# permission mode that asks (manual; default in older versions), read from the choices its help
+# lists for --permission-mode, and from nowhere else. With --choices, those choices. Prints nothing
+# and fails when the help lists no choices for --permission-mode, or neither name among them:
+# the script then doesn't run that version, rather than start a session in any other mode.
+use strict; use warnings;
+my $list = @ARGV && $ARGV[0] eq '--choices' ? shift @ARGV : '';
+open my $h, '<', $ARGV[0] // '' or exit 2;
+my ($in, $block) = (0, '');
+while (my $l = <$h>) {
+  if (!$in) { $in = 1 if $l =~ /^\s{0,8}(?:-\w,\s*)?--permission-mode\b/; $block = $l if $in; next }
+  last if $l =~ /^\s{0,8}-/ || $l !~ /\S/;
+  $block .= $l;
+}
+my ($choices) = $block =~ /\(choices:([^)]*)\)/;
+exit 1 unless defined $choices;
+$choices =~ s/\bdefault:.*//s;
+my @modes = $choices =~ /"([^"]+)"/g;
+if ($list) { print join(' ', @modes); exit(@modes ? 0 : 1) }
+for my $want (qw(manual default)) { if (grep { $_ eq $want } @modes) { print $want; exit 0 } }
+exit 1;
 PERL
 
 cat > "$WORK/bin/read-verdict.pl" <<'PERL'
@@ -611,14 +637,15 @@ mcp_report() {
   fi
 }
 
-# begin_argv <template> <message> <name> <rc|local>: BEGIN_ARGV, the arguments after `claude`.
+# begin_argv <template> <message> <name> <rc|local>: BEGIN_ARGV, the arguments after `claude`,
+# with {mode} the asking mode's name for this version.
 begin_argv() {
-  local tok ph='{name}'
+  local tok ph='{name}' mph='{mode}'
   BEGIN_ARGV=()
   set -f
   for tok in $1; do
     case "$tok" in --remote-control*) [ "$4" = rc ] || continue ;; esac
-    if [ "$tok" = "{message}" ]; then BEGIN_ARGV+=("$2"); else BEGIN_ARGV+=("${tok//"$ph"/$3}"); fi
+    if [ "$tok" = "{message}" ]; then BEGIN_ARGV+=("$2"); else tok=${tok//"$ph"/$3}; BEGIN_ARGV+=("${tok//"$mph"/$ASK_MODE}"); fi
   done
   set +f
 }
@@ -636,9 +663,9 @@ this session.
 ---
 This is a verification run by Octopush. Reply with exactly: begin-line-ok"
 
-# Every Claude Code session below starts in the asking mode (`--permission-mode default`), except
-# the crew-like stage, which starts in the mode that refuses whatever isn't allowed (dontAsk).
-ASK=(--permission-mode default --strict-mcp-config)
+# Every Claude Code session below starts in the asking mode, under the name this version's help
+# gives it (ASK_MODE, set with ASK by use_version), except the crew-like stage, which starts in the
+# mode that refuses whatever isn't allowed (dontAsk).
 
 # ─── Steps ────────────────────────────────────────────────────────────────────
 
@@ -678,7 +705,7 @@ check_flag_names() {
   for n in --help -p --permission-mode=plan; do
     i=$((i + 1)); out="$RAW/flag-names/$i.jsonl"
     hooks_reset
-    (cd "$V/flags" && "$CLAUDE" -p "Reply with exactly: ok" --name="$n" --permission-mode default --strict-mcp-config \
+    (cd "$V/flags" && "$CLAUDE" -p "Reply with exactly: ok" --name="$n" --permission-mode "$ASK_MODE" --strict-mcp-config \
       --output-format stream-json --verbose --max-turns 1 --model "$MODEL" < /dev/null > "$out" 2>&1)
     hooks_keep "flag-names-$i"
     mode=$(sed -n 's/.*"permissionMode":"\([^"]*\)".*/\1/p' "$out" | head -n 1)
@@ -793,7 +820,7 @@ check_secrets() {
   fi
   ask_read() {  # ask_read <label> <prompt> <marker>: read without a prompt, refused, neither, or a failed run
     local out="$RAW/secrets/$1.jsonl" verdict
-    (cd "$proj" && env "${envs[@]}" "$CLAUDE" -p "$2" --permission-mode default --strict-mcp-config \
+    (cd "$proj" && env "${envs[@]}" "$CLAUDE" -p "$2" --permission-mode "$ASK_MODE" --strict-mcp-config \
       --output-format stream-json --verbose --max-turns 4 --model "$MODEL" < /dev/null > "$out" 2>&1)
     verdict=$(perl "$WORK/bin/read-verdict.pl" "$out" "$3-$CANARY")
     case "$verdict" in inconclusive*) verdict="$verdict, see raw/$VERSION/secrets/$1.jsonl" ;; esac
@@ -816,7 +843,7 @@ check_fish() {
   printf 'set -gx PATH %s $PATH\nalias claude "claude %s"\n' "$home/bin" "$marker" > "$home/.config/fish/config.fish"
   printf '%s\n\nline two of the brief, $(touch pwned) and `touch pwned`' "$MESSAGE" > "$msg"
   cp "$msg" "$V/fish-begin.msg"
-  line='set m (cat $OCTOPUSH_BEGIN_FILE | string collect); rm -f $OCTOPUSH_BEGIN_FILE; set n $OCTOPUSH_BEGIN_NAME; set -e OCTOPUSH_BEGIN_FILE; set -e OCTOPUSH_BEGIN_NAME; set -gx OCTOPUSH_BEGUN 1; command claude "$m" --name="$n" --permission-mode default --remote-control'
+  line='set m (cat $OCTOPUSH_BEGIN_FILE | string collect); rm -f $OCTOPUSH_BEGIN_FILE; set n $OCTOPUSH_BEGIN_NAME; set -e OCTOPUSH_BEGIN_FILE; set -e OCTOPUSH_BEGIN_NAME; set -gx OCTOPUSH_BEGUN 1; command claude "$m" --name="$n" --permission-mode '"$ASK_MODE"' --remote-control'
   (cd "$home" && env -i HOME="$home" PATH=/usr/bin:/bin TERM=dumb OCTOPUSH_BEGIN_FILE="$V/fish-begin.msg" \
     OCTOPUSH_BEGIN_NAME=octopush-verify-fish BEGIN_ARGV_OUT="$V/fish-argv" "$fish" -l -i -c "$line" < /dev/null > /dev/null 2>&1)
   got=$(perl -e 'local $/; open my $ah, "<", $ARGV[0] or exit 1; my @args = split /\0/, <$ah>; open my $mh, "<", $ARGV[1] or exit 1; my $msg = <$mh>;
@@ -828,7 +855,7 @@ check_fish() {
 }
 
 check_begin_lines() {
-  local proj="$V/begin/sample-repo" i=0 id tmpl name prompt mode title rcseen used asked=skipped chosen=none connected="" words
+  local proj="$V/begin/sample-repo" i=0 id tmpl name prompt mode asking title rcseen used asked=skipped chosen=none connected="" words
   make_repo "$proj"; settings_into "$proj"
   used=$(yn "Have you used Remote Control on this Mac before? (Its one-time question may then not come again.)")
   while [ $i -lt ${#CAND_IDS[@]} ]; do
@@ -848,7 +875,8 @@ check_begin_lines() {
     mkdir -p "$KEEP/begin-line"
     json_obj id="$id" template="$tmpl" message_sent="$MESSAGE" prompt_received="$prompt" permission_mode="$mode" \
       title_seen="$title" remote_control_seen="$rcseen" exit_status="$SESSION_EXIT" > "$KEEP/begin-line/$id.json"
-    if [ "$chosen" = none ] && [ "$prompt" = "$MESSAGE" ] && [ "$mode" = default ] && [ "$title" = yes ] && [ "$rcseen" = yes ]; then
+    case "$mode" in manual|default) asking=yes ;; *) asking=no ;; esac
+    if [ "$chosen" = none ] && [ "$prompt" = "$MESSAGE" ] && [ "$asking" = yes ] && [ "$title" = yes ] && [ "$rcseen" = yes ]; then
       chosen=$id
     fi
     [ -z "$connected" ] && [ "$rcseen" = yes ] && connected="$RAW/terminal/begin-$id.typescript"
@@ -875,7 +903,7 @@ check_first_messages() {
   first() {  # first <key> <label> <message> <what to do>
     tell "A first message that starts with $2: $3" "$4" "Then type /exit."
     hooks_reset
-    session "first-$2" "$proj" "$CLAUDE" "$3" --name="octopush-verify-first" --permission-mode default --strict-mcp-config
+    session "first-$2" "$proj" "$CLAUDE" "$3" --name="octopush-verify-first" --permission-mode "$ASK_MODE" --strict-mcp-config
     hooks_keep "first-$2"
     FIRST_PROMPT=$(hook_field UserPromptSubmit prompt)
   }
@@ -890,9 +918,9 @@ check_first_messages() {
   record first_message_at "$got; asked first: $(yn "Did Claude Code ask before reading it?")"
   first first_message_dash dash "-x Reply with exactly: dash-ok" "Expect Claude Code to refuse it as an unknown option; press Enter if nothing starts."
   record first_message_dash "exit status $SESSION_EXIT; a session started: $(yn "Did a session start?")"
-  tell "A first message that starts with -, after --: claude --name=... --permission-mode default -- \"-x Reply with exactly: dash-ok\"" "Then type /exit."
+  tell "A first message that starts with -, after --: claude --name=... --permission-mode $ASK_MODE -- \"-x Reply with exactly: dash-ok\"" "Then type /exit."
   hooks_reset
-  session first-double-dash "$proj" "$CLAUDE" --name="octopush-verify-first" --permission-mode default --strict-mcp-config -- "-x Reply with exactly: dash-ok"
+  session first-double-dash "$proj" "$CLAUDE" --name="octopush-verify-first" --permission-mode "$ASK_MODE" --strict-mcp-config -- "-x Reply with exactly: dash-ok"
   got=$(hook_field UserPromptSubmit prompt)
   if [ "$got" = "-x Reply with exactly: dash-ok" ]; then got="yes: the message arrived whole"; else got="no: the hook saw ${got:-nothing}"; fi
   record double_dash_ends_options "$got"
@@ -971,7 +999,7 @@ check_mcp_env_terminal() {
   [ -d "$proj" ] || { make_repo "$proj"; settings_into "$proj"; }
   cfg=$(mcp_config run-terminal)
   tell "A session as in a Run terminal (OCTOPUSH_TERMINAL_ID is set), with a stand-in MCP server." "Wait for its reply, then type /exit."
-  session mcp-run-terminal "$proj" env OCTOPUSH_TERMINAL_ID=verify-terminal-1 "$CLAUDE" "Reply with exactly: mcp-ok" --permission-mode default \
+  session mcp-run-terminal "$proj" env OCTOPUSH_TERMINAL_ID=verify-terminal-1 "$CLAUDE" "Reply with exactly: mcp-ok" --permission-mode "$ASK_MODE" \
     --mcp-config "$cfg" --strict-mcp-config
   note mcp_env_run_terminal recorded "an interactive session started with OCTOPUSH_TERMINAL_ID: $(mcp_report run-terminal)" mcp-env/run-terminal.json
 }
@@ -990,11 +1018,11 @@ check_server_mode() {
     note server_mode_worktrees skipped "skipped by the owner"
     return
   fi
-  tell "Server mode: claude remote-control --name octopush-verify-server --spawn worktree --permission-mode default" \
+  tell "Server mode: claude remote-control --name octopush-verify-server --spawn worktree --permission-mode $ASK_MODE" \
     "Answer yes if it asks to trust the folder or to enable Remote Control." \
     "In the Claude app, open octopush-verify-server, start a session, send: Reply with exactly: ok" \
     "When it has replied, come back here and press Ctrl-C."
-  session server-mode "$repo" "$CLAUDE" remote-control --name octopush-verify-server --spawn worktree --permission-mode default
+  session server-mode "$repo" "$CLAUDE" remote-control --name octopush-verify-server --spawn worktree --permission-mode "$ASK_MODE"
   count=$(git -C "$repo" worktree list --porcelain | grep -c '^worktree ')
   where=$(git -C "$repo" worktree list --porcelain | sed -n 's/^worktree //p' | sed "s|^$V/server/|<project parent>/|" | tail -n +2 | tr '\n' ' ')
   record server_mode_worktrees "worktrees beside the main checkout afterwards: $((count - 1))${where:+ at $where}"
@@ -1078,12 +1106,31 @@ local_off_last() {
 # ─── Versions ─────────────────────────────────────────────────────────────────
 
 NV=0
-VERS=(); BINS=()
-add_version() { VERS[NV]=$1; BINS[NV]=$2; NV=$((NV + 1)); }
+VERS=(); BINS=(); MODES=(); CHOICES_OF=(); HELPS=()
+
+# add_version <version> <claude>: runs it only when its --help names the asking mode (manual, or
+# default in older versions) among --permission-mode's choices; never in any other mode.
+add_version() {
+  local help="$WORK/help-$NV.txt" mode
+  "$2" --help < /dev/null > "$help" 2>&1
+  mode=$(perl "$WORK/bin/asking-mode.pl" "$help")
+  case "$mode" in
+    manual|default) ;;
+    *)
+      say "Claude Code $1 is not run: its --help lists neither manual nor default among --permission-mode's choices, and no other mode takes the asking mode's place."
+      FAILED_VERSIONS="${FAILED_VERSIONS:-} $1"
+      return 1 ;;
+  esac
+  VERS[NV]=$1; BINS[NV]=$2; MODES[NV]=$mode; HELPS[NV]=$help
+  CHOICES_OF[NV]=$(perl "$WORK/bin/asking-mode.pl" --choices "$help")
+  NV=$((NV + 1))
+}
 
 # use_version <index>: the globals every step reads.
 use_version() {
   CLAUDE=${BINS[$1]}; VERSION=${VERS[$1]}
+  ASK_MODE=${MODES[$1]}; CHOICES=${CHOICES_OF[$1]}; HELP=${HELPS[$1]}
+  ASK=(--permission-mode "$ASK_MODE" --strict-mcp-config)
   RAW="$OUT/raw/$VERSION"; KEEP="$RAW/keep"; V="$WORK/$VERSION"; OBS="$RAW/observations.tsv"
 }
 
@@ -1091,10 +1138,18 @@ use_version() {
 probe_version() {
   mkdir -p "$RAW" "$KEEP" "$V"; : > "$OBS"
   BEGIN_PROJ=""; BEGIN_TMPL=""
-  say "Claude Code $VERSION ($CLAUDE)"
+  say "Claude Code $VERSION ($CLAUDE), asking mode: $ASK_MODE"
+  cp "$HELP" "$KEEP/help.txt"
+  note asking_mode_name recorded "$ASK_MODE (--permission-mode's choices in --help: $CHOICES)" help.txt
 
   if section "Automatic: sign-in kinds, names shaped like flags, a crew stage's MCP calls and hooks, reads outside the project, fish."; then
-    check_auth_status; check_flag_names; check_stage; check_secrets; check_fish
+    check_auth_status; check_flag_names
+    case " $CHOICES " in
+      *" dontAsk "*) check_stage ;;
+      *) skip_keys "skipped: this version's --help lists no dontAsk mode, and the stage runs in no other" \
+           mcp_env_stage pre_tool_use_mcp_name_and_input pre_tool_use_mcp_matcher pre_tool_use_subagent ;;
+    esac
+    check_secrets; check_fish
   else
     skip_keys "skipped by the owner" auth_status_kinds flag_shaped_names mcp_env_stage pre_tool_use_mcp_name_and_input \
       pre_tool_use_mcp_matcher pre_tool_use_subagent asking_mode_reads_ssh asking_mode_reads_octopush_settings at_path_outside_worktree fish_begin_line
