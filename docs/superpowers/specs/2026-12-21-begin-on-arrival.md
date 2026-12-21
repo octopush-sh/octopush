@@ -1294,13 +1294,18 @@ contract tests read them. Slices 2 and 3 are not built on a placeholder.
     runs;
   - the script asks every question and never names Claude Code's state or a secret outside its
     stand-in home;
+  - the script records nothing that hangs on what it observes: it runs `auth status` with the
+    app's own arguments (`--json`), its all-tools hook refuses MCP calls too (so no call reaches
+    `octopush-mcp` if the `mcp__.*` matcher matches nothing), and a read question whose run
+    failed is recorded as inconclusive, never as "not read";
   - once recordings exist: every question has an answer at each recorded version. The chosen
     line delivered the message whole, in `default` mode, under its name. Every recorded MCP
     `PreToolUse` payload names its tool, carries its input and is refused by `ship_guard`.
     Every `auth status` kind reads through the production parser
     (`parse_claude_logged_in`). No fixture
-    holds an e-mail, an account or organization, a home or temporary path, a host name, a
-    session id, an id or a URL other than the synthetic ones.
+    holds an e-mail, an account or organization, a home or temporary path (also in the
+    dash-encoded form a `transcript_path` uses), a host name, a session id, an id or a URL
+    other than the synthetic ones.
 
 ### 16.2 Observations
 

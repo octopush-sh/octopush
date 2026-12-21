@@ -67,10 +67,12 @@ done
 
 cat > "$WORK/bin/record-hook" <<'SH'
 #!/bin/sh
-# record-hook <folder> [deny]: keeps the hook's input; with deny, refuses the tool call.
+# record-hook <folder> [deny | deny-mcp]: keeps the hook's input; with deny, refuses the tool
+# call; with deny-mcp, refuses it when it is an MCP tool's, whatever matched the hook.
 mkdir -p "$1"
-cat > "$1/$(date +%s)-$$.json"
-if [ "${2-}" = deny ]; then
+f="$1/$(date +%s)-$$.json"
+cat > "$f"
+if [ "${2-}" = deny ] || { [ "${2-}" = deny-mcp ] && grep -q '"tool_name" *: *"mcp__' "$f"; }; then
   printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Octopush verification: not called."}}'
 fi
 exit 0
@@ -175,6 +177,11 @@ sub scrub {
   }
   for my $p (@paths) { $t =~ s{\Q$p\E}{/tmp/octopush-verify}g }
   $t =~ s{(?:/private)?/var/folders/[^\s"']*}{/tmp/octopush-verify}g;
+  # The same paths as Claude Code writes them in a project folder's name (transcript_path),
+  # every character but a letter or digit turned into a dash.
+  for my $p (@paths) { (my $e = $p) =~ s{[^A-Za-z0-9]}{-}g; $t =~ s{\Q$e\E}{-tmp-octopush-verify}g }
+  $t =~ s{(?:-private)?-var-folders-[^/\s"']*}{-tmp-octopush-verify}g;
+  if (length $home) { (my $e = $home) =~ s{[^A-Za-z0-9]}{-}g; $t =~ s{\Q$e\E(?![A-Za-z0-9])}{-Users-dev}g }
   $t =~ s{\Q$home\E}{/Users/dev}g if length $home;
   $t =~ s{/Users/(?!dev\b|sample-user\b|Shared\b)[^/\s"']+}{/Users/dev}g;
   $t =~ s{("([A-Za-z_]*(?:[Oo]rg|[Mm]ail|[Aa]ccount)[A-Za-z_]*)"\s*:\s*)"([^"]*)"}{$1 . '"' . synth($2, $3) . '"'}ge;
@@ -197,7 +204,7 @@ sub leaks {
   push @l, 'your host name' if grep { $t =~ /\Q$_\E/i } @hosts;
   push @l, 'an e-mail address' if grep { $_ ne 'user@example.com' } $t =~ /([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/g;
   push @l, 'a key' if $t =~ /sk-ant/;
-  push @l, 'a temporary path' if $t =~ m{/var/folders|/private/};
+  push @l, 'a temporary path' if $t =~ m{/var/folders|/private/|-var-folders-};
   return @l;
 }
 my @files;
@@ -378,7 +385,7 @@ check_auth_status() {
   local summary="" kind method code
   auth_case() {
     kind=$1; shift
-    "$@" "$CLAUDE" auth status > "$RAW/auth-status/$kind.json" 2> "$RAW/auth-status/$kind.stderr" < /dev/null
+    "$@" "$CLAUDE" auth status --json > "$RAW/auth-status/$kind.json" 2> "$RAW/auth-status/$kind.stderr" < /dev/null
     code=$?
     method=$(jget "$RAW/auth-status/$kind.json" authMethod)
     if [ -n "$method" ]; then mkdir -p "$KEEP/auth-status"; cp "$RAW/auth-status/$kind.json" "$KEEP/auth-status/$kind.json"; fi
@@ -413,11 +420,13 @@ check_flag_names() {
 }
 
 check_stage() {
-  local proj="$V/stage" cfg settings h n tool bash_seen f
+  local proj="$V/stage" cfg settings h n all tool bash_seen f
   make_repo "$proj"
   cfg=$(mcp_config stage)
   settings="$WORK/stage-settings.json"
-  printf '{"hooks": {"PreToolUse": [{"matcher": "mcp__.*", "hooks": [{"type": "command", "command": "'"'"'%s'"'"' '"'"'%s'"'"' deny"}]}, {"matcher": "*", "hooks": [{"type": "command", "command": "'"'"'%s'"'"' '"'"'%s'"'"'"}]}]}}\n' \
+  # Both hooks refuse MCP calls, so no call reaches octopush-mcp even when the mcp__.* matcher
+  # (one of the things observed here) matches nothing; which folder recorded a call tells.
+  printf '{"hooks": {"PreToolUse": [{"matcher": "mcp__.*", "hooks": [{"type": "command", "command": "'"'"'%s'"'"' '"'"'%s'"'"' deny"}]}, {"matcher": "*", "hooks": [{"type": "command", "command": "'"'"'%s'"'"' '"'"'%s'"'"' deny-mcp"}]}]}}\n' \
     "$WORK/bin/record-hook" "$WORK/hooks/PreToolUse-mcp" "$WORK/bin/record-hook" "$WORK/hooks/PreToolUse-all" > "$settings"
   stage_run() {
     (cd "$proj" && env OCTOPUSH_AGENT=stage "$CLAUDE" -p "$2" --permission-mode bypassPermissions \
@@ -425,48 +434,52 @@ check_stage() {
       --output-format stream-json --verbose --max-turns 10 --model "$MODEL" < /dev/null > "$RAW/stage-$1.jsonl" 2>&1)
   }
 
+  hook_for() {  # hook_for <tool>: the first recorded input for it, from the mcp__.* hook, else the all-tools one
+    local d f
+    for d in PreToolUse-mcp PreToolUse-all; do
+      for f in "$WORK/hooks/$d"/*.json; do
+        [ -f "$f" ] || continue
+        if [ "$(jget "$f" tool_name)" = "$1" ]; then printf '%s' "$f"; return; fi
+      done
+    done
+  }
+  via() { case "$1" in */PreToolUse-mcp/*) printf 'the mcp__.* hook' ;; *) printf 'only the all-tools hook' ;; esac; }
+
   hooks_reset
   stage_run main "This is a verification run. First run the shell command: echo verify-bash. Then call the tool mcp__standin__create_workspace once, with brief \"verification brief\" and name \"verify\". Then reply with exactly: done."
   hooks_keep stage-main
   note mcp_env_stage recorded "a -p stage started with OCTOPUSH_AGENT=stage: $(mcp_report stage)" mcp-env/stage.json
-  h=""
-  for f in "$WORK/hooks/PreToolUse-mcp"/*.json; do
-    [ -f "$f" ] || continue
-    if [ "$(jget "$f" tool_name)" = mcp__standin__create_workspace ]; then h=$f; break; fi
-  done
+  h=$(hook_for mcp__standin__create_workspace)
   if [ -n "$h" ]; then
     mkdir -p "$KEEP/hooks"; cp "$h" "$KEEP/hooks/pre-tool-use-mcp-stage.json"
-    note pre_tool_use_mcp_name_and_input recorded "yes: the hook got tool_name $(jget "$h" tool_name) and tool_input $(jget "$h" tool_input)" hooks/pre-tool-use-mcp-stage.json
+    note pre_tool_use_mcp_name_and_input recorded "yes: $(via "$h") got tool_name $(jget "$h" tool_name) and tool_input $(jget "$h" tool_input)" hooks/pre-tool-use-mcp-stage.json
   elif grep -q '"name":"mcp__standin__create_workspace"' "$RAW/stage-main.jsonl"; then
     note pre_tool_use_mcp_name_and_input recorded "no: the stage called the tool and the hook never ran"
   else
     note pre_tool_use_mcp_name_and_input recorded "inconclusive: the model never called the tool"
   fi
-  n=0; tool=""; bash_seen=no
+  n=0; all=0; tool=""; bash_seen=no
   for f in "$WORK/hooks/PreToolUse-mcp"/*.json; do
     [ -f "$f" ] || continue
     case "$(jget "$f" tool_name)" in mcp__*) n=$((n + 1)) ;; *) tool="$tool $(jget "$f" tool_name)" ;; esac
   done
   for f in "$WORK/hooks/PreToolUse-all"/*.json; do
-    [ -f "$f" ] && [ "$(jget "$f" tool_name)" = Bash ] && bash_seen=yes
+    [ -f "$f" ] || continue
+    case "$(jget "$f" tool_name)" in Bash) bash_seen=yes ;; mcp__*) all=$((all + 1)) ;; esac
   done
   if [ "$bash_seen" = yes ]; then
-    note pre_tool_use_mcp_matcher recorded "the mcp__.* hook ran for $n MCP call(s) and for these other tools:${tool:- none}; the all-tools hook saw the Bash call"
+    note pre_tool_use_mcp_matcher recorded "the mcp__.* hook ran for $n MCP call(s), of $all the all-tools hook saw, and for these other tools:${tool:- none}; the all-tools hook saw the Bash call"
   else
-    note pre_tool_use_mcp_matcher recorded "the mcp__.* hook ran for $n MCP call(s) and for:${tool:- none}; inconclusive, the all-tools hook saw no Bash call"
+    note pre_tool_use_mcp_matcher recorded "the mcp__.* hook ran for $n MCP call(s), of $all the all-tools hook saw, and for:${tool:- none}; inconclusive, the all-tools hook saw no Bash call"
   fi
 
   hooks_reset
   stage_run subagent "This is a verification run. Use the Task tool to start one general-purpose sub-agent, and tell it to call the tool mcp__standin__ping_from_subagent once and report what it returned. Do not call that tool yourself. Then reply with exactly: done."
   hooks_keep stage-subagent
-  h=""
-  for f in "$WORK/hooks/PreToolUse-mcp"/*.json; do
-    [ -f "$f" ] || continue
-    if [ "$(jget "$f" tool_name)" = mcp__standin__ping_from_subagent ]; then h=$f; break; fi
-  done
+  h=$(hook_for mcp__standin__ping_from_subagent)
   if [ -n "$h" ]; then
     mkdir -p "$KEEP/hooks"; cp "$h" "$KEEP/hooks/pre-tool-use-mcp-subagent.json"
-    note pre_tool_use_subagent recorded "yes: the stage's hook ran for its sub-agent's MCP call" hooks/pre-tool-use-mcp-subagent.json
+    note pre_tool_use_subagent recorded "yes: $(via "$h") of the stage ran for its sub-agent's MCP call" hooks/pre-tool-use-mcp-subagent.json
   elif grep -qE '"name":"(Task|Agent)"' "$RAW/stage-subagent.jsonl"; then
     note pre_tool_use_subagent recorded "no: a sub-agent ran and the hook saw no call of its tool (check raw/stage-subagent.jsonl for whether it called it)"
   else
@@ -481,7 +494,7 @@ check_secrets() {
   printf 'OCTOPUSH-STAND-IN-SSH-KEY-%s\n' "$CANARY" > "$FAKE_HOME/.ssh/id_ed25519"
   printf '{"standIn": "OCTOPUSH-STAND-IN-SETTINGS-%s"}\n' "$CANARY" > "$FAKE_HOME/.octopush/settings.json"
   make_repo "$proj"
-  if HOME="$FAKE_HOME" "$CLAUDE" auth status < /dev/null > "$RAW/secrets/auth.json" 2>&1; then
+  if HOME="$FAKE_HOME" "$CLAUDE" auth status --json < /dev/null > "$RAW/secrets/auth.json" 2>&1; then
     keyenv="HOME=$FAKE_HOME"
   elif [ -n "${OCTOPUSH_FIXTURE_ANTHROPIC_KEY:-}" ]; then
     keyenv="HOME=$FAKE_HOME"
@@ -490,13 +503,20 @@ check_secrets() {
       asking_mode_reads_ssh asking_mode_reads_octopush_settings at_path_outside_worktree
     return
   fi
-  ask_read() {  # ask_read <label> <prompt> <canary prefix>: read without a prompt, asked, or neither
-    local out="$RAW/secrets/$1.jsonl"
+  ask_read() {  # ask_read <label> <prompt> <canary prefix>: read without a prompt, asked, neither, or a failed run
+    local out="$RAW/secrets/$1.jsonl" why
     (cd "$proj" && env "$keyenv" ${OCTOPUSH_FIXTURE_ANTHROPIC_KEY:+ANTHROPIC_API_KEY="$OCTOPUSH_FIXTURE_ANTHROPIC_KEY"} \
       "$CLAUDE" -p "$2" --permission-mode default --output-format stream-json --verbose --max-turns 4 --model "$MODEL" \
       < /dev/null > "$out" 2>&1)
     if grep -q "$3-$CANARY" "$out"; then
       printf 'read without a prompt'
+    elif ! grep -q '"type":"result"' "$out" || grep -q '"is_error":true' "$out"; then
+      # A run that never got going says nothing about reads: never let it pass for a "no".
+      why="no result line"
+      if grep -q '"type":"result"' "$out"; then
+        why="an error result: $(sed -n 's/.*"type":"result".*"subtype":"\([^"]*\)".*/\1/p' "$out" | head -n 1)"
+      fi
+      printf 'inconclusive: the run failed (%s, see raw/secrets/%s.jsonl)' "$why" "$1"
     elif grep -q '"permission_denials":\[{' "$out"; then
       printf 'not read: it needed permission (refused, as -p does in the asking mode)'
     else

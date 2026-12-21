@@ -59,10 +59,10 @@ all of them (`BEGIN_OBSERVATIONS` in `src-tauri/src/claude_code_contract.rs`).
 
 | Step | Keys | How |
 |---|---|---|
-| Automatic | `auth_status_kinds` | `claude auth status` signed in, and in an empty stand-in home with a fake API key, a fake `apiKeyHelper`, a fake OAuth token, `CLAUDE_CODE_USE_BEDROCK=1` and nothing |
+| Automatic | `auth_status_kinds` | `claude auth status --json` (as the app runs it) signed in, and in an empty stand-in home with a fake API key, a fake `apiKeyHelper`, a fake OAuth token, `CLAUDE_CODE_USE_BEDROCK=1` and nothing |
 | | `flag_shaped_names` | `-p` with `--name=--help`, `--name=-p`, `--name=--dangerously-skip-permissions`: does a session start, in which permission mode |
-| | `mcp_env_stage`, `pre_tool_use_mcp_name_and_input`, `pre_tool_use_mcp_matcher`, `pre_tool_use_subagent` | a `-p` stage like a crew's (`bypassPermissions`, `OCTOPUSH_AGENT=stage`, `--strict-mcp-config`), given `octopush-mcp` (behind a reporter that writes which markers reached it) and a stand-in server whose tools are named `create_workspace`, `hand_off_story` and `ping_from_subagent` and do nothing. A `PreToolUse` hook with matcher `mcp__.*` records and refuses each MCP call; one with `*` records the rest |
-| | `asking_mode_reads_ssh`, `asking_mode_reads_octopush_settings`, `at_path_outside_worktree` | `-p` in the asking mode, in a stand-in home, asked to read the stand-ins (and an `@` reference to one) |
+| | `mcp_env_stage`, `pre_tool_use_mcp_name_and_input`, `pre_tool_use_mcp_matcher`, `pre_tool_use_subagent` | a `-p` stage like a crew's (`bypassPermissions`, `OCTOPUSH_AGENT=stage`, `--strict-mcp-config`), given `octopush-mcp` (behind a reporter that writes which markers reached it) and a stand-in server whose tools are named `create_workspace`, `hand_off_story` and `ping_from_subagent` and do nothing. A `PreToolUse` hook with matcher `mcp__.*` records and refuses each MCP call; one with `*` records every call and refuses any MCP one too, so no call reaches `octopush-mcp` even if the matcher matches nothing |
+| | `asking_mode_reads_ssh`, `asking_mode_reads_octopush_settings`, `at_path_outside_worktree` | `-p` in the asking mode, in a stand-in home, asked to read the stand-ins (and an `@` reference to one). A run with no result, or an error result, is recorded as inconclusive, never as "not read" |
 | | `fish_begin_line` | the fish begin line of §6.2 with a stand-in `claude` and an alias in `config.fish` |
 | With you | `begin_line`, `rc_one_time_confirmation`, `rc_output_connected` | each candidate of `begin-lines.tsv` with Remote Control: the first message as the `UserPromptSubmit` hook got it, the permission mode, and whether the Claude app shows the name |
 | | `first_message_slash`, `first_message_bang`, `first_message_at`, `first_message_dash`, `double_dash_ends_options` | first messages that start with `/`, `!`, `@`, `-`, and one after `--` |
@@ -76,7 +76,9 @@ The `-p` runs cost a few cents on your plan; the interactive ones are short.
 
 ## Scrubbing
 
-`scrub.pl` (written by the script) replaces your home path, user name, full name,
+`scrub.pl` (written by the script) replaces your home path and the temporary paths
+(also as Claude Code spells them in a project folder's name, `-private-var-folders-…`),
+user name, full name,
 host names, e-mail addresses, account and organization fields, URLs, session ids,
 UUIDs and tool/message ids with the synthetic values the contract tests allow
 (`/Users/dev`, `dev`, `Sample User`, `sample-mac`, `user@example.com`,

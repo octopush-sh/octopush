@@ -4501,7 +4501,8 @@ fn fixture_leaks(text: &str) -> Vec<&'static str> {
         kinds.push("an e-mail address");
     }
     if any_unallowed(text, r"/Users/([^/\s\x22']+)", |u| matches!(u, "dev" | "sample-user" | "Shared"))
-        || ["/home/", "/var/folders", "/private/"].iter().any(|p| text.contains(p))
+        || any_unallowed(text, r"-Users-([A-Za-z0-9]+)", |u| matches!(u, "dev" | "sample" | "Shared"))
+        || ["/home/", "/var/folders", "/private/", "-var-folders-"].iter().any(|p| text.contains(p))
     {
         kinds.push("a home or temporary path");
     }
@@ -4538,6 +4539,9 @@ fn begin_on_arrival_fixtures_hold_only_synthetic_values() {
         (r#"{"organizationName":"Acme Corp"}"#, "an account or organization"),
         ("cwd /Users/jane/project", "a home or temporary path"),
         ("cwd /var/folders/xy/T/tmp.1", "a home or temporary path"),
+        // A transcript_path names its project folder with every `/` and `.` as `-`.
+        (r#"{"transcript_path":"/Users/dev/x/projects/-private-var-folders-ab-xyz-T-octopush-verify-AbC123-2-1-320-stage/s.jsonl"}"#, "a home or temporary path"),
+        (r#"{"transcript_path":"/Users/dev/x/projects/-Users-jane-project/s.jsonl"}"#, "a home or temporary path"),
         ("https://claude.ai/code/session_01AbCdEfGhIjKlMn", "a URL"),
         ("https://claude.ai/code/session_01AbCdEfGhIjKlMn", "a session id"),
         ("3f2c1d4e-1111-4222-8333-123456789abc", "an id"),
@@ -4545,7 +4549,7 @@ fn begin_on_arrival_fixtures_hold_only_synthetic_values() {
     ] {
         assert!(fixture_leaks(leak).contains(&kind), "`{leak}` should be found as {kind}: {:?}", fixture_leaks(leak));
     }
-    let clean = r#"{"email":"user@example.com","organizationName":"Sample Org","accountUuid":"00000000-0000-4000-8000-000000000001","cwd":"/Users/dev/project","url":"https://claude.example/redacted","name":"session_fixture0001","host":"sample-mac.local","session_id":"aaaaaaaa-0000-4000-8000-000000000001"}"#;
+    let clean = r#"{"email":"user@example.com","organizationName":"Sample Org","accountUuid":"00000000-0000-4000-8000-000000000001","cwd":"/Users/dev/project","transcript_path":"/Users/dev/x/projects/-tmp-octopush-verify-2-1-320-stage/s.jsonl","url":"https://claude.example/redacted","name":"session_fixture0001","host":"sample-mac.local","session_id":"aaaaaaaa-0000-4000-8000-000000000001"}"#;
     assert_eq!(fixture_leaks(clean), Vec::<&str>::new());
 
     for (version, dir) in begin_recordings() {
@@ -4618,6 +4622,31 @@ fn verify_script_never_touches_the_real_claude_or_secret_files() {
             assert!(line.contains("FAKE_HOME"), "verify.sh:{} reaches a secret outside the stand-in home: {line}", n + 1);
         }
     }
+}
+
+/// What the script records must not depend on what it is observing: it runs
+/// `claude auth status` as the app does, refuses MCP calls in every hook (not
+/// only through the `mcp__.*` matcher it is testing), and never lets a run that
+/// failed read as "not read".
+#[test]
+fn verify_script_records_safely() {
+    let script = std::fs::read_to_string(begin_dir().join("verify.sh")).expect("verify.sh");
+    let production = crate::agent_adapter::CLAUDE_AUTH_STATUS_ARGS.join(" ");
+    for (n, line) in script.lines().enumerate().filter(|(_, l)| l.contains("\" auth status")) {
+        assert!(line.contains(&format!("\" {production} ")), "verify.sh:{} runs auth status unlike the app ({production}): {line}", n + 1);
+    }
+    assert!(script.contains("\" auth status"), "verify.sh no longer runs auth status");
+
+    let settings = script.lines().find(|l| l.contains(r#"{"hooks": {"PreToolUse": ["#)).expect("the stage's hook settings");
+    assert!(settings.contains(r#""matcher": "*""#), "no all-tools hook: {settings}");
+    let catch_all = &settings[settings.find(r#""matcher": "*""#).unwrap()..];
+    assert!(catch_all.contains(" deny-mcp\""), "the all-tools hook doesn't refuse MCP calls: {settings}");
+    assert!(script.contains(r#"[ "${2-}" = deny-mcp ] && grep -q '"tool_name" *: *"mcp__'"#), "record-hook's deny-mcp no longer checks the tool name");
+
+    let ask = &script[script.find("ask_read() {").expect("ask_read")..];
+    let failed = ask.find("inconclusive: the run failed").expect("ask_read reports a failed run");
+    assert!(failed < ask.find("not read, and no permission was asked").expect("ask_read's no"), "a failed run must be ruled out before the no");
+    assert!(ask[..failed].contains(r#"'"type":"result"'"#) && ask[..failed].contains(r#"'"is_error":true'"#));
 }
 
 #[test]
