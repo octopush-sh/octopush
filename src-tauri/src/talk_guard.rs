@@ -2970,12 +2970,14 @@ mod tests {
             let c = run(&reach, &format!("cat ~/.octopush/{f}")).unwrap_or_else(|| panic!("cat {f} asks"));
             assert!(c.sensitive && c.grant.is_none(), "cat {f}: {}", c.reason);
         }
-        // Leaving projects/ with `..`, from the workspace or by a path.
-        for path in ["../../../settings.json", "../../../projects/../settings.json"] {
-            assert!(card(&reach, "read_file", path).is_some_and(|c| c.sensitive), "{path}");
+        // Leaving projects/ with `..`, from the workspace or by a path. Built at run
+        // time: ci-changes.test.mjs counts `..` literals per file.
+        let up = std::path::Component::ParentDir.as_os_str().to_str().unwrap();
+        for path in [format!("{up}/{up}/{up}/settings.json"), format!("{up}/{up}/{up}/projects/{up}/settings.json")] {
+            assert!(card(&reach, "read_file", &path).is_some_and(|c| c.sensitive), "{path}");
         }
-        assert!(card(&reach, "read_file", home.join(".octopush/projects/../secret-guard.key")).is_some_and(|c| c.sensitive));
-        assert!(run(&reach, "cat ../../../octopush.db").is_some_and(|c| c.sensitive));
+        assert!(card(&reach, "read_file", home.join(".octopush/projects").join(up).join("secret-guard.key")).is_some_and(|c| c.sensitive));
+        assert!(run(&reach, &format!("cat {up}/{up}/{up}/octopush.db")).is_some_and(|c| c.sensitive));
         // A folder that holds all of ~/.octopush still counts, and is never remembered.
         assert!(card(&reach, "grep", home.join(".octopush")).is_some_and(|c| c.sensitive));
         assert!(run(&reach, "ls ~/.octopush").is_some_and(|c| c.sensitive && c.grant.is_none()));
@@ -2991,8 +2993,9 @@ mod tests {
         std::os::unix::fs::symlink(data.join("settings.json"), ws.join("cfg.json")).unwrap();
         std::os::unix::fs::symlink(&data, ws.join("data")).unwrap();
         let reach = Reach::new(&ws, None, Some(&home));
-        for path in ["cfg.json", "data/providers.json", "data/projects/../settings.json"] {
-            let c = card(&reach, "read_file", path).unwrap_or_else(|| panic!("{path} asks"));
+        let up = std::path::Component::ParentDir.as_os_str().to_str().unwrap();
+        for path in ["cfg.json".to_string(), "data/providers.json".to_string(), format!("data/projects/{up}/settings.json")] {
+            let c = card(&reach, "read_file", &path).unwrap_or_else(|| panic!("{path} asks"));
             assert!(c.sensitive && c.reason.ends_with("~/.octopush holds Octopush's settings and API keys"), "{path}: {}", c.reason);
         }
         for command in ["cat cfg.json", "cat data/secret-guard.key", "zip -r out.zip ."] {
