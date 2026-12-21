@@ -1262,6 +1262,11 @@ impl Reach {
         // `pushd`, `popd` or subshell came before it (#1843): a `cd` may
         // fail, or end with its subshell.
         let mut stood = vec![start.to_path_buf()];
+        // Set once it may have stood where the check can't follow (`cd "$X"`,
+        // `cd -`, `popd`, `pushd` with no folder or `+N`): `$PWD` may then be
+        // anywhere, so such a word also counts by name.
+        let mut lost = false;
+        let mut pushing = false;
         let code = code_strings(&words);
         let mut cd: Option<bool> = None;
         let mut segment = 0;
@@ -1276,15 +1281,20 @@ impl Reach {
                 }
                 segment = w.segment;
                 if cd.take().is_some() {
+                    // A bare `pushd` swaps to the folder before, unknown here.
+                    lost |= pushing;
                     cwd = self.home.clone().map(&here);
                     stood.extend(self.home.clone());
                 }
             }
             let text = unescape(&w.pattern);
             let target = cd.is_some() && w.role == WordRole::Argument;
+            if target && pushing && text.starts_with(['+', '-']) && text.len() > 1 && text[1..].bytes().all(|b| b.is_ascii_digit()) {
+                lost = true;
+            }
             if target && text.starts_with('-') {
                 match text.as_str() {
-                    "-" => (cwd, cd) = (None, None),
+                    "-" => (cwd, cd, lost) = (None, None, true),
                     t if t.contains('P') => cd = Some(true),
                     _ => {}
                 }
@@ -1317,7 +1327,11 @@ impl Reach {
                         }
                         found.1 = leads.filter(|_| now.is_some());
                     }
-                    found
+                    // Where it may stand is unknown: by name too, as on main.
+                    match found.0.is_none() && now.is_none() && lost {
+                        true => (named_credential(&w.pattern, &w.spliced), None),
+                        false => found,
+                    }
                 }
                 None => self.scan_word(w, &text, lands, ctx, strings, scan),
             };
@@ -1332,12 +1346,15 @@ impl Reach {
                 cd = None;
             }
             if w.role == WordRole::Program {
-                match text.rsplit('/').next().unwrap_or_default() {
+                let program = text.rsplit('/').next().unwrap_or_default();
+                pushing = program == "pushd";
+                match program {
                     "cd" | "pushd" => cd = Some(false),
                     "popd" => cwd = None,
                     _ => {}
                 }
             }
+            lost |= cwd.is_none();
         }
         if scan.over {
             return None;
@@ -3537,8 +3554,23 @@ mod tests {
         ] {
             assert!(run(&reach, command).is_some_and(|c| c.sensitive), "{command}");
         }
+        // After a move the check can't follow, `$PWD` may be anywhere: a
+        // credentials name in the word still asks, Deny first.
+        for command in [
+            "cd \"$X\"; cat \"$PWD/.ssh/id_rsa\"",
+            "D=~; cd \"$D\"; cat \"$PWD/.ssh/id_rsa\"",
+            "cd -; cat ~+/.aws/credentials",
+            "popd; cat $(pwd)/.netrc",
+            "cd \"$X\"; cat \"${PWD}/.netrc\"",
+            "pushd; cat `pwd`/.netrc",
+            "pushd +1; cat \"$PWD/.ssh/id_rsa\"",
+            "cd -; cd /tmp; cat ~+/.netrc",
+        ] {
+            let c = run(&reach, command).unwrap_or_else(|| panic!("{command} asks"));
+            assert!(c.sensitive && c.grant.is_none(), "{command}: {}", c.reason);
+        }
         // Inside the workspace it stays quiet.
-        for command in ["cat \"$PWD/README.md\"", "ls $(pwd)/src ~+/src", "cd src && cat \"$PWD/main.py\"", "python3 `pwd`/src/main.py"] {
+        for command in ["cat \"$PWD/README.md\"", "ls $(pwd)/src ~+/src", "cd src && cat \"$PWD/main.py\"", "python3 `pwd`/src/main.py", "cd \"$X\"; cat \"$PWD/README.md\""] {
             assert_eq!(run(&reach, command), None, "{command}");
         }
         // A quoted `$PWD` or `~+` is only text: a folder by that name.
