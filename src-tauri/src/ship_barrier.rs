@@ -170,6 +170,16 @@ pub(crate) fn helper() -> Result<PathBuf, String> {
 /// ships nothing (`permissions::mission_ships_nothing`). `Err` when the
 /// barrier can't be set up: the terminal doesn't start.
 pub fn terminal_env_for(db: &parking_lot::Mutex<crate::db::Db>, workspace_id: &str) -> Result<HashMap<String, String>, String> {
+    Ok(match barrier_for(db, workspace_id)? {
+        Some(barrier) => barrier.terminal_env(&std::env::var("PATH").unwrap_or_default()),
+        None => HashMap::new(),
+    })
+}
+
+/// The barrier of workspace `workspace_id` when its active mission ships
+/// nothing (one that can't be read counts as one that does), else `None`.
+/// `Err` when the barrier can't be set up.
+pub(crate) fn barrier_for(db: &parking_lot::Mutex<crate::db::Db>, workspace_id: &str) -> Result<Option<Barrier>, String> {
     let (mission, worktree) = {
         let db = db.lock();
         let mission = db.active_mission_for_workspace(workspace_id);
@@ -177,11 +187,30 @@ pub fn terminal_env_for(db: &parking_lot::Mutex<crate::db::Db>, workspace_id: &s
         (mission, worktree)
     };
     if !crate::permissions::mission_ships_nothing(&mission) {
-        return Ok(HashMap::new());
+        return Ok(None);
     }
     let worktree = worktree.ok_or_else(|| "the workspace has no worktree".to_string())?;
-    let barrier = Barrier::for_workspace(Path::new(&worktree))?;
-    Ok(barrier.terminal_env(&std::env::var("PATH").unwrap_or_default()))
+    Barrier::for_workspace(Path::new(&worktree)).map(Some)
+}
+
+/// The barrier Review's own git actions run behind in `root` (#1853):
+/// Commit, Amend, Continue, Abort, Fetch, Pull, switching branch and
+/// cherry-pick, which otherwise run in the user's login shell. Its
+/// workspace's ([`barrier_for`]) when `root` is the worktree of a workspace
+/// whose mission ships nothing; `None` for any other folder, as for its
+/// terminals. `Err` when the barrier can't be set up: the action doesn't run
+/// ([`git_refusal`]).
+pub fn review_git_barrier(db: &parking_lot::Mutex<crate::db::Db>, root: &str) -> Result<Option<Barrier>, String> {
+    let workspace = db.lock().workspace_by_path(root).ok().flatten().map(|(id, _)| id);
+    match workspace {
+        Some(id) => barrier_for(db, &id),
+        None => Ok(None),
+    }
+}
+
+/// Why one of Review's git actions didn't run in a ship-nothing workspace.
+pub fn git_refusal(why: &str) -> String {
+    format!("This workspace's mission ships nothing, and Review's git couldn't be put behind the process barrier ({why}).")
 }
 
 /// [`terminal_env_for`] for a Run session opened on `root`, when `root` is
@@ -1155,6 +1184,22 @@ impl Barrier {
         for name in SCRUBBED {
             command.env_remove(name);
         }
+    }
+
+    /// A `git …` line of Review's own (#1853, [`review_git_barrier`]) as it
+    /// runs behind the barrier: in `/bin/sh -c`, which reads no startup file
+    /// (and with neither `ENV` nor `BASH_ENV`), so no profile can put PATH
+    /// back in its own order and `git` is the git shim, which runs no hook
+    /// and no program a setting names, refuses a push and asks for no
+    /// credential; [`Self::apply`] over the app's PATH. The line passes no
+    /// `-c` of its own: the shim takes display and identity ones only, and
+    /// sets the editor itself.
+    pub fn git_line(&self, line: &str) -> std::process::Command {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.arg("-c").arg(line);
+        self.apply(&mut command, &std::env::var("PATH").unwrap_or_default());
+        command.env_remove("ENV").env_remove("BASH_ENV");
+        command
     }
 
     /// [`Self::apply`] for a CLI stage's process, whose `GIT_CONFIG_*`

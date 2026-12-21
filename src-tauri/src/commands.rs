@@ -7893,18 +7893,25 @@ pub async fn mark_conflict_resolved(workspace_path: String, file: String) -> App
 /// `-c core.editor=true` so git never opens an interactive editor for the
 /// merge/rebase commit message. MoreConflicts = a later rebase step conflicted.
 #[tauri::command]
-pub async fn continue_operation(workspace_path: String) -> AppResult<crate::git_ops::ContinueOutcome> {
+pub async fn continue_operation(state: State<'_, AppState>, workspace_path: String) -> AppResult<crate::git_ops::ContinueOutcome> {
+    continue_operation_in(&state.db, workspace_path).await
+}
+
+/// [`continue_operation`] against `db`: behind the process barrier in a
+/// workspace whose mission ships nothing (#1853, [`review_barrier`]).
+pub async fn continue_operation_in(
+    db: &parking_lot::Mutex<crate::db::Db>,
+    workspace_path: String,
+) -> AppResult<crate::git_ops::ContinueOutcome> {
     let workspace_path = expand_tilde(&workspace_path);
     let _guard = crate::git_lock::git_lock(&workspace_path).await;
     let op = crate::git_ops::operation_state(std::path::Path::new(&workspace_path))?
         .ok_or_else(|| AppError::Other("no merge or rebase in progress".into()))?;
+    let barrier = review_barrier(db, &workspace_path)?;
 
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-    let cmd = format!("git -c core.editor=true {op} --continue 2>&1");
-    let output = std::process::Command::new(&shell)
-        .arg("-l").arg("-c").arg(&cmd)
-        .current_dir(&workspace_path)
-        .output()
+    let cmd = format!("git {}{op} --continue 2>&1", no_editor(barrier.as_ref()));
+    let output = git_shell_output(barrier.as_ref(), &shell, &workspace_path, &cmd, &[])
         .map_err(|e| AppError::Other(format!("failed to spawn git {op} --continue: {e}")))?;
     let combined = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let kind = crate::git_ops::classify_continue(output.status.success(), &combined);
@@ -7914,18 +7921,22 @@ pub async fn continue_operation(workspace_path: String) -> AppResult<crate::git_
 /// Abort the in-progress merge/rebase, restoring the pre-operation state.
 /// Returns the trimmed combined output.
 #[tauri::command]
-pub async fn abort_operation(workspace_path: String) -> AppResult<String> {
+pub async fn abort_operation(state: State<'_, AppState>, workspace_path: String) -> AppResult<String> {
+    abort_operation_in(&state.db, workspace_path).await
+}
+
+/// [`abort_operation`] against `db`: behind the process barrier in a
+/// workspace whose mission ships nothing (#1853, [`review_barrier`]).
+pub async fn abort_operation_in(db: &parking_lot::Mutex<crate::db::Db>, workspace_path: String) -> AppResult<String> {
     let workspace_path = expand_tilde(&workspace_path);
     let _guard = crate::git_lock::git_lock(&workspace_path).await;
     let op = crate::git_ops::operation_state(std::path::Path::new(&workspace_path))?
         .ok_or_else(|| AppError::Other("no merge or rebase in progress".into()))?;
+    let barrier = review_barrier(db, &workspace_path)?;
 
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
     let cmd = format!("git {op} --abort 2>&1");
-    let output = std::process::Command::new(&shell)
-        .arg("-l").arg("-c").arg(&cmd)
-        .current_dir(&workspace_path)
-        .output()
+    let output = git_shell_output(barrier.as_ref(), &shell, &workspace_path, &cmd, &[])
         .map_err(|e| AppError::Other(format!("failed to spawn git {op} --abort: {e}")))?;
     let combined = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if !output.status.success() {
@@ -7970,10 +7981,25 @@ pub async fn secret_scan_branch(workspace_path: String, base: String) -> AppResu
 /// showed — the user's "commit regardless" for this one commit.
 #[tauri::command]
 pub async fn commit_changes(
+    state: State<'_, AppState>,
     workspace_path: String,
     message: String,
     allow_findings: Option<String>,
     trailers: Option<Vec<String>>,
+) -> AppResult<String> {
+    commit_changes_in(&state.db, workspace_path, message, allow_findings, trailers, false).await
+}
+
+/// [`commit_changes`] (or, with `amend`, [`amend_commit`]) against `db`. In a
+/// workspace whose mission ships nothing git runs behind the process barrier
+/// (#1853, [`review_barrier`]), so a hook planted there doesn't run.
+pub async fn commit_changes_in(
+    db: &parking_lot::Mutex<crate::db::Db>,
+    workspace_path: String,
+    message: String,
+    allow_findings: Option<String>,
+    trailers: Option<Vec<String>>,
+    amend: bool,
 ) -> AppResult<String> {
     if message.trim().is_empty() {
         return Err(AppError::Other("commit message cannot be empty".into()));
@@ -7981,6 +8007,7 @@ pub async fn commit_changes(
     let trailers = checked_trailers(&trailers.unwrap_or_default())?;
     let workspace_path = expand_tilde(&workspace_path);
     let _guard = crate::git_lock::git_lock(&workspace_path).await;
+    // The amend records the staged diff too, so both get the guard.
     {
         let p = workspace_path.clone();
         crate::secret_scan::guard(allow_findings, move || {
@@ -7988,9 +8015,10 @@ pub async fn commit_changes(
         })
         .await?;
     }
+    let barrier = review_barrier(db, &workspace_path)?;
 
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-    commit_with_trailers_in_login_shell(&shell, &workspace_path, &message, false, &trailers)
+    commit_with_trailers(barrier.as_ref(), &shell, &workspace_path, &message, amend, &trailers)
 }
 
 /// Environment variable naming the file `git commit -F` reads the message from.
@@ -8072,6 +8100,45 @@ pub(crate) fn login_shell_output(
         .output()
 }
 
+/// [`login_shell_output`] for one of Review's git actions (#1853): behind
+/// `barrier` when its workspace's mission ships nothing
+/// (`ship_barrier::review_git_barrier`, `Barrier::git_line`), so no hook
+/// runs; in the user's login shell otherwise, as before.
+pub(crate) fn git_shell_output(
+    barrier: Option<&crate::ship_barrier::Barrier>,
+    shell: &str,
+    cwd: &str,
+    cmd: &str,
+    env: &[(&str, String)],
+) -> std::io::Result<std::process::Output> {
+    match barrier {
+        Some(barrier) => barrier
+            .git_line(cmd)
+            .envs(env.iter().map(|(k, v)| (*k, v.as_str())))
+            .current_dir(cwd)
+            .output(),
+        None => login_shell_output(shell, cwd, cmd, env),
+    }
+}
+
+/// `-c core.editor=true ` for a git line in the login shell, so git never
+/// opens an editor; behind the barrier the git shim sets it and refuses it
+/// from the caller.
+pub(crate) fn no_editor(barrier: Option<&crate::ship_barrier::Barrier>) -> &'static str {
+    if barrier.is_some() { "" } else { "-c core.editor=true " }
+}
+
+/// The barrier Review's git actions in `workspace_path` run behind
+/// (`ship_barrier::review_git_barrier`), as an `AppError` when it can't be
+/// set up.
+fn review_barrier(
+    db: &parking_lot::Mutex<crate::db::Db>,
+    workspace_path: &str,
+) -> AppResult<Option<crate::ship_barrier::Barrier>> {
+    crate::ship_barrier::review_git_barrier(db, workspace_path)
+        .map_err(|why| AppError::Other(crate::ship_barrier::git_refusal(&why)))
+}
+
 /// `git commit` (or `--amend`) with `message` in `shell`, the shared core of
 /// `commit_changes` and `amend_commit`. The message goes to a temp file passed
 /// with `-F` through the environment, deleted once git is done; `-F` keeps the
@@ -8089,6 +8156,20 @@ pub(crate) fn commit_in_login_shell(
 /// `checked_trailers`) appended by `git interpret-trailers`, which leaves an
 /// existing trailer block, `Signed-off-by` included, where it is.
 pub(crate) fn commit_with_trailers_in_login_shell(
+    shell: &str,
+    workspace_path: &str,
+    message: &str,
+    amend: bool,
+    trailers: &[String],
+) -> AppResult<String> {
+    commit_with_trailers(None, shell, workspace_path, message, amend, trailers)
+}
+
+/// [`commit_with_trailers_in_login_shell`], behind `barrier` when there is
+/// one ([`git_shell_output`]): then no hook of the repository runs and the
+/// commit isn't signed, as everywhere else in a ship-nothing workspace.
+pub(crate) fn commit_with_trailers(
+    barrier: Option<&crate::ship_barrier::Barrier>,
     shell: &str,
     workspace_path: &str,
     message: &str,
@@ -8115,7 +8196,7 @@ pub(crate) fn commit_with_trailers_in_login_shell(
     env.extend(names.iter().map(String::as_str).zip(trailers.iter().cloned()));
 
     let cmd = git_commit_command_with_trailers(amend, trailers.len());
-    let output = login_shell_output(shell, workspace_path, &cmd, &env)
+    let output = git_shell_output(barrier, shell, workspace_path, &cmd, &env)
         .map_err(|e| AppError::Other(format!("failed to spawn {what}: {e}")))?;
     drop(msg_file);
 
@@ -9092,15 +9173,15 @@ pub async fn push_branch_in(
     Ok(combined.trim().to_string())
 }
 
+/// `git fetch` in the login shell, or behind the process barrier in a
+/// workspace whose mission ships nothing (#1853, [`review_barrier`]).
 #[tauri::command]
-pub async fn fetch_changes(workspace_path: String) -> AppResult<String> {
+pub async fn fetch_changes(state: State<'_, AppState>, workspace_path: String) -> AppResult<String> {
     let workspace_path = expand_tilde(&workspace_path);
     let _guard = crate::git_lock::git_lock(&workspace_path).await;
+    let barrier = review_barrier(&state.db, &workspace_path)?;
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-    let output = std::process::Command::new(&shell)
-        .arg("-l").arg("-c").arg("git fetch 2>&1")
-        .current_dir(&workspace_path)
-        .output()
+    let output = git_shell_output(barrier.as_ref(), &shell, &workspace_path, "git fetch 2>&1", &[])
         .map_err(|e| AppError::Other(format!("failed to spawn git fetch: {e}")))?;
     let combined = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if !output.status.success() {
@@ -9110,7 +9191,17 @@ pub async fn fetch_changes(workspace_path: String) -> AppResult<String> {
 }
 
 #[tauri::command]
-pub async fn pull(workspace_path: String, strategy: String) -> AppResult<crate::git_ops::PullOutcome> {
+pub async fn pull(state: State<'_, AppState>, workspace_path: String, strategy: String) -> AppResult<crate::git_ops::PullOutcome> {
+    pull_in(&state.db, workspace_path, strategy).await
+}
+
+/// [`pull`] against `db`: behind the process barrier in a workspace whose
+/// mission ships nothing (#1853, [`review_barrier`]).
+pub async fn pull_in(
+    db: &parking_lot::Mutex<crate::db::Db>,
+    workspace_path: String,
+    strategy: String,
+) -> AppResult<crate::git_ops::PullOutcome> {
     let workspace_path = expand_tilde(&workspace_path);
     let _guard = crate::git_lock::git_lock(&workspace_path).await;
     let flag = match strategy.as_str() {
@@ -9119,12 +9210,10 @@ pub async fn pull(workspace_path: String, strategy: String) -> AppResult<crate::
         "merge" => "--no-rebase",
         other => return Err(AppError::Other(format!("unknown pull strategy: {other}"))),
     };
+    let barrier = review_barrier(db, &workspace_path)?;
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
     let cmd = format!("git pull {flag} 2>&1");
-    let output = std::process::Command::new(&shell)
-        .arg("-l").arg("-c").arg(&cmd)
-        .current_dir(&workspace_path)
-        .output()
+    let output = git_shell_output(barrier.as_ref(), &shell, &workspace_path, &cmd, &[])
         .map_err(|e| AppError::Other(format!("failed to spawn git pull: {e}")))?;
     let combined = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let kind = crate::git_ops::classify_pull(output.status.success(), &combined);
@@ -9137,26 +9226,27 @@ pub async fn pull(workspace_path: String, strategy: String) -> AppResult<crate::
 /// branch checked out in another workspace errors with a friendly message
 /// (workspaces are worktrees — git forbids double checkouts).
 #[tauri::command]
-pub async fn switch_branch(workspace_path: String, name: String) -> AppResult<String> {
+pub async fn switch_branch(state: State<'_, AppState>, workspace_path: String, name: String) -> AppResult<String> {
     let workspace_path = expand_tilde(&workspace_path);
     let _guard = crate::git_lock::git_lock(&workspace_path).await;
-    crate::git_ops::switch_branch(std::path::Path::new(&workspace_path), &name)
+    let barrier = review_barrier(&state.db, &workspace_path)?;
+    crate::git_ops::switch_branch_behind(barrier.as_ref(), std::path::Path::new(&workspace_path), &name)
 }
 
 /// Create `name` off `base` and switch to it, under one git_lock guard.
 #[tauri::command]
 pub async fn create_and_switch_branch(
+    state: State<'_, AppState>,
     workspace_path: String,
     name: String,
     base: String,
 ) -> AppResult<String> {
     let workspace_path = expand_tilde(&workspace_path);
     let _guard = crate::git_lock::git_lock(&workspace_path).await;
-    crate::git_ops::create_and_switch_branch(
-        std::path::Path::new(&workspace_path),
-        &name,
-        &base,
-    )
+    let barrier = review_barrier(&state.db, &workspace_path)?;
+    let path = std::path::Path::new(&workspace_path);
+    crate::git_ops::create_branch(path, &name, &base)?;
+    crate::git_ops::switch_branch_behind(barrier.as_ref(), path, &name)
 }
 
 // ─── G7 slice IV: stash ───────────────────────────────────────────
@@ -9224,12 +9314,14 @@ pub async fn clean_untracked(workspace_path: String) -> AppResult<Vec<String>> {
 /// conflict section takes over), never an Err.
 #[tauri::command]
 pub async fn cherry_pick(
+    state: State<'_, AppState>,
     workspace_path: String,
     sha: String,
 ) -> AppResult<crate::git_ops::PullOutcome> {
     let workspace_path = expand_tilde(&workspace_path);
     let _guard = crate::git_lock::git_lock(&workspace_path).await;
-    crate::git_ops::cherry_pick(std::path::Path::new(&workspace_path), &sha)
+    let barrier = review_barrier(&state.db, &workspace_path)?;
+    crate::git_ops::cherry_pick_behind(barrier.as_ref(), std::path::Path::new(&workspace_path), &sha)
 }
 
 /// Create a lightweight tag at `sha` (or HEAD when omitted).
@@ -10283,27 +10375,13 @@ pub async fn blame_file(path: String, file: String) -> AppResult<Vec<crate::git_
 
 #[tauri::command]
 pub async fn amend_commit(
+    state: State<'_, AppState>,
     workspace_path: String,
     message: String,
     allow_findings: Option<String>,
     trailers: Option<Vec<String>>,
 ) -> AppResult<String> {
-    if message.trim().is_empty() {
-        return Err(AppError::Other("commit message cannot be empty".into()));
-    }
-    let trailers = checked_trailers(&trailers.unwrap_or_default())?;
-    let workspace_path = expand_tilde(&workspace_path);
-    let _guard = crate::git_lock::git_lock(&workspace_path).await;
-    // Same secret guard as `commit_changes`: the amend records the staged diff.
-    {
-        let p = workspace_path.clone();
-        crate::secret_scan::guard(allow_findings, move || {
-            crate::secret_scan::staged_files(std::path::Path::new(&p))
-        })
-        .await?;
-    }
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-    commit_with_trailers_in_login_shell(&shell, &workspace_path, &message, true, &trailers)
+    commit_changes_in(&state.db, workspace_path, message, allow_findings, trailers, true).await
 }
 
 /// Sync core of `discard_file` (testable). Tracked → restore to HEAD; untracked → delete.
