@@ -334,7 +334,8 @@ Section 13 repeats these as limits.
 
 ### 4.6 The hand-off guard: agents Octopush runs unattended cannot hand off
 
-Decided by the PM on 2026-12-21, after the review's second pass.
+Decided by the PM on 2026-12-21, after the review's second pass; API stages added after its
+final check (head `75300b05`).
 
 A crew stage or a Routine runs Claude Code with permissions skipped and with the person's
 user-scope MCP servers. If Epiku is one of them, an injected stage can call `hand_off_story` with
@@ -355,17 +356,36 @@ connector is shared, and `agent` is self-reported. So the call is refused where 
     same decision as rule 2 of section 4.1, made from the call itself rather than from the
     environment.
 
+  The hook is registered with a matcher for MCP tools only (`mcp__.*`), so a guard that can't
+  start or times out blocks that stage's MCP calls and nothing else; a stage that also has the
+  ship-nothing guard keeps that guard's own all-tools hook.
+
   The refusal reads: "Octopush doesn't let a crew stage hand work off: a hand-off can start a
   session on this Mac with nobody there. Say what should be handed off in your result instead."
 - **To verify in slice 1:** that a stage's `PreToolUse` hook is run for MCP tool calls and is
-  given the tool's name and input. The ship-nothing guard is written on that understanding.
+  given the tool's name and input (the ship-nothing guard is written on that understanding);
+  that a matcher can select MCP tools only; and that the hook also fires for the tool calls of a
+  stage's sub-agents.
+- **How, for API stages.** A stage on the API substrate can be given Settings MCP servers through
+  the Stage inspector's chips (#1134). Octopush dispatches those tools itself
+  (`runner::stage_mcp_tools`, `McpSubagentTools`), and a Direct stage passes no approval gate
+  (`agentic.rs`; the review found), so a stage with the Epiku server chosen could call
+  `hand_off_story` with no card. Here Octopush is the one offering the tools, so it does both:
+  the two are **left out of the tools a stage is offered** (`hand_off_story` whole; a
+  `create_workspace` tool that has a `brief` property is offered without it), and the stage's
+  `ToolGate` **refuses the call** if one arrives anyway, with the same sentence. In the app, and
+  in the detached worker from the day MCP servers reach stages there: the filter lives in the
+  shared stage-tool builder, not in the app's wiring.
 - **Codex stages.** This design knows of no documented Codex hook that sees each tool call, and
   `ship_guard` has none for Codex. So a Codex stage **must not load those servers**: it is
   started with the Octopush server and any Epiku server left out of its MCP configuration. How
   (an override on its command line, or a configuration home of the stage's own) is the slice's
   to settle from Codex's documentation and to prove with a test that lists the stage's tools.
-- **When the guard can't be given** (Claude Code under the guard's floor, a managed policy that
-  allows only managed hooks or turns hooks off, a Codex stage whose servers can't be left out):
+- **When the guard can't be given**: Claude Code under the guard's floor; a managed policy that
+  allows only managed hooks or turns hooks off; Codex, only when it is installed, its
+  configuration lists an Octopush or an Epiku server, and the slice found no way to leave them
+  out of a stage; or a run that was started before the update that brought the guard and is
+  still alive in the detached worker, until it ends. In each case
   the stage still runs, as today, and **begin on arrival is held for every hand-off while that is
   so**, with the reason `no_guard` ("It waits because Octopush can't stop its own crews from
   handing work off on this Mac."). The stage's line in the journal says the guard is off.
@@ -411,7 +431,7 @@ In this order; the first that fails is the reason.
 | `not_claude_ai` | `authMethod` is `api_key`, `api_key_helper`, `oauth_token` or `third_party` | the same answer | "It waits because Claude Code uses an API key here, and Remote Control needs a claude.ai sign-in." (the method named in plain words for each) |
 | `unreadable` | A place that could turn Remote Control off, or allow everything, can't be read | the same reader's `Unknown` | "It waits because Octopush couldn't read your shell's environment, so it can't tell how Claude Code would start." |
 | `no_guard` | A crew stage on this Mac could hand work off (section 4.6) | the guard's own probe and floor, the managed-hooks check | "It waits because Octopush can't stop its own crews from handing work off on this Mac." |
-| `no_local_off` | "Begin as" is Claude Code on this Mac and auto-connect can't be turned off in the worktree | the writer of section 6.2 | "It waits because Octopush can't turn Remote Control's auto-connect off in this worktree." |
+| `no_local_off` | "Begin as" is Claude Code on this Mac and auto-connect couldn't be turned off in a worktree of this project | a check against the project before anything is created: is `.claude/settings.local.json` tracked, is `info/exclude` writable | "It waits because Octopush can't turn Remote Control's auto-connect off in this worktree." |
 | `allows_all` | An allow rule lets every command run without asking | the `permissions.allow` lists of Claude Code's user, managed and project settings, read for a bare `Bash` or `*`, and for the forms that mean the same (`Bash(*)`, `Bash(:*)`, `Bash(**)`; the slice takes the full list from Claude Code's permission-rule reference) | "It waits because your Claude Code settings allow every command without asking." |
 | `turned_off` | A variable or setting the documentation says turns Remote Control off | the reader `otel_run_cost::detect` already uses: the app's environment, the login shell's, the `env` block of Claude Code's user settings and of managed sources | "It waits because `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` is set in your shell, which turns Remote Control off." (the variable and where it was found) |
 
@@ -564,9 +584,13 @@ exec "$SHELL" -l
 - **Unlike the hooks, this key does not depend on the hooks setting or on the CLI floor.** It is
   written with "Let Claude Code say what it's waiting on" off, and kept when that setting is
   turned off (which strips Octopush's hooks from the file) and when the workspace is archived.
-- **When the key can't be written, the choice says so.** On arrival the hand-off waits with the
-  reason `no_local_off` ("It waits because Octopush can't turn Remote Control's auto-connect off
-  in this worktree."). In the begin sheet the choice stays, and its helper line changes to
+- **When the key can't be written, the choice says so.** On arrival this is checked against the
+  project before any workspace is made (the repository tracks `.claude/settings.local.json`, or
+  its `info/exclude` can't be written), so the hand-off waits with the reason `no_local_off`
+  ("It waits because Octopush can't turn Remote Control's auto-connect off in this worktree.")
+  and nothing is created in git. If the write still fails after the worktree exists (a symlink or
+  an unparsable file that appeared with the checkout), the session is not started, the reason is
+  the same, and the workspace stays in place for the person to begin or remove. In the begin sheet the choice stays, and its helper line changes to
   "Octopush doesn't ask for Remote Control; your own Claude Code settings may still connect it.",
   with the cause (the repository commits that file, and so on) in its `title`.
 
@@ -991,6 +1015,14 @@ owner approves the words.
   and a stage in the detached worker each start with the guard in their `--settings`; a Codex
   stage's tool list holds neither server. With the guard unavailable, an arriving hand-off waits
   as `no_guard`. Talk asks for both calls in every mode.
+- **API stages:** a stage given an MCP server that offers `hand_off_story` and `create_workspace`
+  is offered neither `hand_off_story` nor `create_workspace`'s `brief`; a model that calls either
+  anyway is refused by the `ToolGate` and nothing is sent to the server. The same test runs
+  through the shared builder the worker uses.
+- **Guard scope:** the stage hook's matcher is MCP-only; with the guard helper made to fail, a
+  stage's `Bash` and edits still run and its MCP calls are blocked. A run row older than the
+  guard, alive in the worker, yields `no_guard` until it ends. `no_local_off` from the pre-check
+  leaves no worktree and no branch.
 - **Markers:** `OCTOPUSH_AGENT` is set for Claude Code and Codex stages, the detached worker's
   stages, Routines' stages and commands, and Talk's MCP spawns.
 - **Each reason of 5.2**, from a stubbed probe, yields its code, its sentence and no git work.
@@ -1036,7 +1068,7 @@ the PM's and the reviewer's challenge.
 | D15 | A `create_run` draft never begins on arrival | Principle 3.1 holds for crews. |
 | D16 | No power assertion | Keeping a Mac awake unattended is its own decision. |
 | D17 | "Claude Code on this Mac" writes `remoteControlAtStartup: false` to the worktree's local settings, through the hooks' safe writer but not gated on the hooks setting; where it can't, the choice says Remote Control may still connect, and on arrival it waits | Otherwise the choice that promises no Remote Control could connect through the person's own auto-connect setting. Nothing under `~/.claude` is touched. |
-| D20 | A hand-off guard on every agent Octopush runs unattended: crew stages and Routines refuse `hand_off_story` and a `create_workspace` with a brief; Codex stages don't load those servers; without the guard, nothing begins on arrival | The PM's decision. Through Epiku an injected stage's hand-off is indistinguishable from the person's, so it is stopped at the call. |
+| D20 | A hand-off guard on every agent Octopush runs unattended: crew stages and Routines refuse `hand_off_story` and a `create_workspace` with a brief (Claude Code stages through the hook, API stages by not being offered them and through the `ToolGate`); Codex stages don't load those servers; without the guard, nothing begins on arrival | The PM's decision. Through Epiku an injected stage's hand-off is indistinguishable from the person's, so it is stopped at the call. |
 | D18 | A caller's `setupScript` never runs on arrival | It is a shell script from outside, and would run before any permission prompt exists. |
 | D19 | Trust is asked per project, never for a folder holding several | Trusting a folder loads its repositories' hooks, settings and MCP servers; the person should grant that one repository at a time. |
 
@@ -1066,6 +1098,15 @@ the PM's and the reviewer's challenge.
   ordinary path carries the markers: a crew stage's ordinary tool call is refused by the guard
   whatever its environment, and an agent that goes that far around can already run anything,
   since a stage runs with permissions skipped.
+- **A stage that calls Epiku without the tool.** A stage with permissions skipped can read an
+  Epiku token from a configuration file on the Mac and call Epiku's REST API itself. The guard
+  sees tool calls, not that. Accepted on the same reasoning: an agent that goes that far around
+  can already run anything, and the caps, the age limit and the asking mode still apply to what
+  it starts.
+- **A tool that only shares the name.** The guard matches tool names, not servers. An unrelated
+  MCP server's `hand_off_story`, or its `create_workspace` with a `brief` argument, is refused in
+  stages and gets a card in Talk all the same. The refusal names the tool, so the cause is
+  visible; a crew that needs such a tool has no way around it in this design.
 - **A session begun on arrival that hands off again.** Through the local server it is held
   (`from_inside`). Through an Epiku connector of the person's it looks like the person; what
   bounds it is Claude Code's prompt on that tool call in the asking mode (unless a rule of the
@@ -1158,7 +1199,7 @@ waits for the owner's answer to Q1.
    rule, the `OCTOPUSH_AGENT` marker on crew stages, Routines and Talk's MCP spawns,
    `OCTOPUSH_BEGUN`, `clientInfo.name`), the Settings section and the project override, the caps
    and the age limit, `unreadable` and `allows_all`, **the hand-off guard of section 4.6** (it ships in this slice or
-   in one before it, never after: Claude Code stages, the detached worker, Routines, Codex stages
+   in one before it, never after: Claude Code stages, API stages, the detached worker, Routines, Codex stages
    without those servers, Talk's two always-ask calls, `no_guard`), the parent-process walk if
    slice 1 requires it, the reasons on waiting cards, the
    notifications, the settle-on-launch rule, and the rewritten help, FEATURES entries, server
@@ -1169,7 +1210,9 @@ waits for the owner's answer to Q1.
    behaviour exactly; an old database begins nothing; a brief stored by a server that a crew
    stage, a Routine, Talk or a begun session started waits as `from_inside`; a crew stage and a
    Routine that call `hand_off_story`, or `create_workspace` with a brief, are refused, each with
-   its test, and a Codex stage has neither tool; a caller's setup script has not run; `RECEIVE_HANDOFFS_HELP`, FEATURES and the MCP server's own words no longer
+   its test; an API stage given the Epiku server is offered neither and its `ToolGate` refuses
+   the call, in the app and through the worker's builder, with its test; a Codex stage has
+   neither tool; a caller's setup script has not run; `RECEIVE_HANDOFFS_HELP`, FEATURES and the MCP server's own words no longer
    say that nothing is started or spent; the `/api/yo` sentence of Privacy item 2 is in the pane
    as approved.
 4. **Tell Epiku and the handing agent** (human-only: more data to Epiku). The two Epiku routes
