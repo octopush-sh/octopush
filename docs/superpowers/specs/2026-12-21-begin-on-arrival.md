@@ -115,7 +115,7 @@ without a click, safely.
 ### 2.2 Not documented on those pages
 
 Each of these is something the design needs. None is presented as fact below; each is "to verify"
-in slice 1.
+in slice 1. What slice 1 observed is in section 16.
 
 1. **A first message together with `--remote-control`.** The two are documented separately. No
    example combines them, and the flag's optional value makes the order matter: in
@@ -1185,6 +1185,8 @@ waits for the owner's answer to Q1.
    project** helps. If trust can't be given once for all
    worktrees, the epic returns to the owner before slice 3.
    It needs one run on a signed-in Mac; the script is built so that run is a single command.
+   Built (#1833): `src-tauri/tests/begin-on-arrival/verify.sh`; its observations go to
+   section 16.
 2. **Begin as…** (human-only: it starts Remote Control). The begin core (`handoff_begin.rs`: the
    checks, the runner, the backend-started terminal, `handoff_begins`), the sheet of section 8.3
    on every waiting card, the session card, the header mark, the watch of section 5.3. Nothing
@@ -1248,3 +1250,91 @@ Where we go further: a story moves from the board to an agent on the person's ow
 their phone with no click in between, inside a worktree Octopush made, priced in its ledger,
 reviewed in its Review, starting in Claude Code's asking mode, and with a plain reason, on the Mac
 and on the board, every time it could not begin.
+
+## 16. Addendum: what slice 1 observed
+
+**Status: PLACEHOLDERS. Nothing in the table below has been observed yet.** Slice 1 (#1833)
+built the tooling. The observations arrive when the owner runs it once on a signed-in Mac:
+
+```sh
+bash src-tauri/tests/begin-on-arrival/verify.sh
+```
+
+It prints its output folder. Its `addendum.md` replaces the table below, and its
+`fixtures/claude-code/` are copied into `src-tauri/tests/fixtures/claude-code/`, where the
+contract tests read them. Slices 2 and 3 are not built on a placeholder.
+
+### 16.1 The tooling
+
+- **`verify.sh`** runs Claude Code at its current version and at `TESTED_CLAUDE_FLOOR`. It records
+  each question below and asks before each step. What it runs and asks is in the README beside
+  it. It reads and writes nothing of Claude Code's own and observes Claude Code only through its
+  commands, hooks in throwaway projects and the terminal. It never touches the real `~/.ssh` or
+  `~/.octopush/settings.json`: the read questions are asked of stand-ins in a throwaway home.
+- **The begin line's candidates** (section 6.4) are in `src-tauri/tests/begin-on-arrival/begin-lines.tsv`.
+  The script and the contract tests both read that file, so the line the script proves is the
+  line the tests check.
+- **The environment question** (section 4.1, rule 2) is answered by a small reporter that Claude
+  Code starts as its `octopush` MCP server. The reporter writes which of `OCTOPUSH_TERMINAL_ID`
+  and `OCTOPUSH_AGENT` it saw, then `exec`s the installed `octopush-mcp` with that same
+  environment. If `octopush-mcp` isn't found, it runs a stand-in instead.
+- **Contract tests** (`claude_code_contract.rs`, all running now):
+  - every candidate keeps the message, the name and `--permission-mode default`, and passes
+    none of the permissive flags. Briefs that start with `-`, `/`, `!` or `@`, quotes,
+    backticks, `$(…)` and line breaks are all covered;
+  - a line that loses the message (a bare `--remote-control` before it, or no message at all),
+    the name (missing, or not attached with `=`) or the mode (missing or another) fails, and so
+    does one that adds a skip-permissions flag;
+  - names shaped like flags (`--help`, `-p`, `--dangerously-skip-permissions`) fail the
+    section 6.5 shape, and stay one attached argument when passed straight to `--name=`;
+  - an rc alias or function named `claude` that adds `--dangerously-skip-permissions` never
+    reaches argv. This runs through `sh`, `bash` and `zsh -l -i -c` with section 6.2's fixed
+    line. A control run without `command` proves the rc file was read. The message arrives
+    byte for byte, its file is gone, the begin variables are unset, and nothing in the brief
+    runs;
+  - the script asks every question and never names Claude Code's state or a secret outside its
+    stand-in home;
+  - once recordings exist: every question has an answer at each recorded version. The chosen
+    line delivered the message whole, in `default` mode, under its name. Every recorded MCP
+    `PreToolUse` payload names its tool, carries its input and is refused by `ship_guard`.
+    Every `auth status` kind reads through the production parser
+    (`parse_claude_logged_in`). No fixture
+    holds an e-mail, an account or organization, a home or temporary path, a host name, a
+    session id, an id or a URL other than the synthetic ones.
+
+### 16.2 Observations
+
+| Question (section) | Claude Code 2.1.314 (floor) | Current version |
+|---|---|---|
+| `begin_line`: the candidate that delivers message, name, mode and Remote Control (6.4) | PLACEHOLDER | PLACEHOLDER |
+| `first_message_slash`, `_bang`, `_at`, `_dash`, `double_dash_ends_options` (2.2 item 7) | PLACEHOLDER | PLACEHOLDER |
+| `flag_shaped_names` (6.4) | PLACEHOLDER | PLACEHOLDER |
+| `trust_never_trusted_worktree` (2.2 item 3) | PLACEHOLDER | PLACEHOLDER |
+| `trust_worktrees_folder_covers_new_worktrees`, `trust_project_folder_covers_its_worktrees`, `check_this_project_helps` (5.3) | PLACEHOLDER | PLACEHOLDER |
+| `rc_one_time_confirmation` (2.2 item 4) | PLACEHOLDER | PLACEHOLDER |
+| `hooks_before_trust`, `rc_failure_notification_hook` (2.2 item 6) | PLACEHOLDER | PLACEHOLDER |
+| `rc_output_connected`, `rc_output_cannot_connect` (2.2 item 5) | PLACEHOLDER | PLACEHOLDER |
+| `auth_status_kinds` (5.2) | PLACEHOLDER | PLACEHOLDER |
+| `fish_begin_line` (6.2) | PLACEHOLDER | PLACEHOLDER |
+| `mcp_env_run_terminal`, `mcp_env_stage` (4.1 rule 2) | PLACEHOLDER | PLACEHOLDER |
+| `pre_tool_use_mcp_name_and_input`, `pre_tool_use_mcp_matcher`, `pre_tool_use_subagent` (4.6) | PLACEHOLDER | PLACEHOLDER |
+| `local_rc_off_stops_autoconnect`, `local_rc_off_read_before_trust` (6.2) | PLACEHOLDER | PLACEHOLDER |
+| `asking_mode_reads_ssh`, `asking_mode_reads_octopush_settings`, `at_path_outside_worktree` (4.5, 6.3) | PLACEHOLDER | PLACEHOLDER |
+| `server_mode_first_message`, `server_mode_worktrees` (2.3) | PLACEHOLDER | PLACEHOLDER |
+
+### 16.3 Found while building slice 1 (read in the code, not run)
+
+**The folder that holds a project's worktrees is shared.** Octopush makes a worktree at
+`<project's parent>/.octopus-worktrees/<branch>` (`workspace.rs`), not inside the project. Every
+project in the same parent folder (say `~/code/app` and `~/code/site`) puts its worktrees in the
+same `~/code/.octopus-worktrees`. So "trust the folder that holds this project's worktrees" (5.3)
+trusts the worktrees of all of those projects too, which D19 rules out. The project's own folder
+does not contain its worktrees either. The script checks both: a trust given to the worktrees
+folder, and a trust given to the project folder.
+
+So **unless the run shows that Claude Code's trust follows something other than the folder path,
+trust cannot be given once for all worktrees of one project without also covering the worktrees
+of every other project in its parent folder.** Per section 15, the epic then returns to the owner
+before slice 3. The choices are to accept the shared folder (and change D19), to move a
+begun hand-off's worktree to a folder of its own per project, or to accept a trust question in
+every new worktree.
