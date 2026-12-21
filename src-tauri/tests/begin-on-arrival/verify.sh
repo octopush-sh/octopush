@@ -7,39 +7,68 @@
 # with the Claude app open on your phone. It runs Claude Code at its current version and at
 # Octopush's floor (TESTED_CLAUDE_FLOOR), records what the begin-on-arrival spec (§2.2, §15
 # slice 1) leaves open, and prints where its output went. README.md beside it says what each
-# step does and what it asks of you.
+# step does, what it asks of you, and what it starts, spends and uploads.
 #
-# What it never does: read or write Claude Code's own state in your home folder (it observes
-# Claude Code only through its commands, hooks in throwaway projects and the terminal), or touch
-# your real SSH keys or Octopush settings (the reads it tests are against stand-ins in a
-# throwaway home). Everything it makes lives in one temporary folder, removed at the end, and in
-# the output folder it prints.
+# What it never does: read or write Claude Code's own state in your home folder, start Claude
+# Code in a mode that skips permission checks, start the real octopush-mcp, or touch your real
+# SSH keys or Octopush settings (the reads it tests are against stand-ins in a throwaway home).
+# It refuses to start while a variable would route Claude Code around your claude.ai sign-in.
+# The one step that needs Claude Code's "Enable Remote Control for all sessions" comes last, and
+# ends only once you say you turned it off again.
+#
+# Exit status: 0 when every version it ran wrote fixtures, 3 when only some did, 1 when none
+# did, 2 when it can't start, 4 when the terminal went away while it waited for an answer.
 set -u
+set -o pipefail
 
 ONLY=both
 FLOOR_BIN=""
 OUT=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --only) ONLY=${2:-}; shift 2 ;;
-    --floor-bin) FLOOR_BIN=${2:-}; shift 2 ;;
-    --out) OUT=${2:-}; shift 2 ;;
-    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+    --only|--floor-bin|--out)
+      [ $# -ge 2 ] || { echo "verify.sh: $1 needs a value." >&2; exit 2; }
+      case "$1" in --only) ONLY=$2 ;; --floor-bin) FLOOR_BIN=$2 ;; --out) OUT=$2 ;; esac
+      shift 2 ;;
+    -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
     *) echo "verify.sh: unknown option $1" >&2; exit 2 ;;
   esac
 done
-case "$ONLY" in both|current|floor) ;; *) echo "verify.sh: --only takes current or floor" >&2; exit 2 ;; esac
+case "$ONLY" in both|current|floor) ;; *) echo "verify.sh: --only takes current or floor." >&2; exit 2 ;; esac
 
 [ "$(uname -s)" = Darwin ] || { echo "verify.sh runs on macOS only." >&2; exit 2; }
-for tool in perl git script; do
+for tool in perl git script awk; do
   command -v "$tool" >/dev/null || { echo "verify.sh needs $tool." >&2; exit 2; }
 done
-CURRENT_BIN=$(command -v claude) || { echo "Claude Code (claude) is not on PATH." >&2; exit 2; }
+
+# Anything that routes Claude Code around the claude.ai sign-in would make every answer below
+# about another setup, and could spend an API key. Names only: never a value.
+ROUTED=$(perl -e 'print join(" ", grep { /^(?:ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|ANTHROPIC_BASE_URL|CLAUDE_CODE_OAUTH_TOKEN|CLAUDE_CODE_USE_\w+)$/ } sort keys %ENV)')
+if [ -n "$ROUTED" ]; then
+  echo "verify.sh: refusing to start: Claude Code would use these in place of your claude.ai sign-in: $ROUTED" >&2
+  printf 'Run it without:  env' >&2
+  for v in $ROUTED; do printf ' -u %s' "$v" >&2; done
+  printf ' bash %s\n' "$0" >&2
+  exit 2
+fi
+
+CURRENT_BIN=$(command -v claude) || { echo "verify.sh: Claude Code (claude) is not on PATH." >&2; exit 2; }
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../../.." && pwd)
 FLOOR=$(sed -n 's/^pub const TESTED_CLAUDE_FLOOR: &str = "\(.*\)";$/\1/p' "$REPO/src-tauri/src/agent_adapter.rs")
 [ -n "$FLOOR" ] || { echo "verify.sh: can't read TESTED_CLAUDE_FLOOR from agent_adapter.rs." >&2; exit 2; }
 MODEL=${VERIFY_MODEL:-haiku}
+
+version_of() { "$1" --version 2>/dev/null < /dev/null | sed -n 's/^\([0-9][0-9.]*\).*/\1/p' | head -n 1; }
+# version_at_least <version> <floor>: numerically, part by part.
+version_at_least() {
+  perl -e 'my @a = split /\./, $ARGV[0]; my @b = split /\./, $ARGV[1];
+    for my $i (0 .. 2) { my ($x, $y) = ($a[$i] // 0, $b[$i] // 0); exit 0 if $x > $y; exit 1 if $x < $y } exit 0' "$1" "$2"
+}
+CURRENT_VERSION=$(version_of "$CURRENT_BIN")
+[ -n "$CURRENT_VERSION" ] || { echo "verify.sh: can't read the version of $CURRENT_BIN." >&2; exit 2; }
+version_at_least "$CURRENT_VERSION" "$FLOOR" ||
+  { echo "verify.sh: Claude Code $CURRENT_VERSION is older than Octopush's floor, $FLOOR. Update it first." >&2; exit 2; }
 
 # A shell inside Octopush carries its markers; they would answer the MCP questions for us.
 INHERITED=""
@@ -50,18 +79,56 @@ done
 export DISABLE_AUTOUPDATER=1
 
 OUT=${OUT:-"$HOME/octopush-verify-$(date +%Y%m%d-%H%M%S)"}
-mkdir -p "$OUT/raw" "$OUT/fixtures/claude-code" || exit 2
-OUT=$(cd "$OUT" && pwd -P)
-TMP_MADE=$(mktemp -d "${TMPDIR:-/tmp}/octopush-verify.XXXXXX") || exit 2
-WORK=$(cd "$TMP_MADE" && pwd -P)
-trap 'rm -rf "$WORK"' EXIT
-mkdir -p "$WORK/bin" "$WORK/hooks" "$WORK/mcp-env"
-CANARY=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
 
-OCTOPUSH_MCP_BIN=""
-for c in "${OCTOPUSH_MCP:-}" /Applications/Octopush.app/Contents/MacOS/octopush-mcp "$HOME/Applications/Octopush.app/Contents/MacOS/octopush-mcp"; do
-  if [ -n "$c" ] && [ -x "$c" ]; then OCTOPUSH_MCP_BIN=$c; break; fi
-done
+# ─── The temporary folder, and what is said on any exit ───────────────────────
+
+# untouched, then maybe-on from the moment you are asked to turn auto-connect on, until you say
+# it is off again.
+RC_GLOBAL=untouched
+WORK=""
+
+# shellcheck disable=SC2317  # called from the exit trap
+autoconnect_warning() {
+  printf '\n'
+  printf '  !!! Claude Code'"'"'s "Enable Remote Control for all sessions" may still be ON. !!!\n'
+  printf '  While it is on, every Claude Code session you start on this Mac connects to Remote\n'
+  printf '  Control, and Anthropic stores that session'"'"'s transcript on its servers.\n'
+  printf '  Turn it off now: run claude, type /config, turn off "Enable Remote Control for all\n'
+  printf '  sessions", then type /exit.\n\n'
+}
+
+# shellcheck disable=SC2317  # the exit trap
+cleanup() {
+  local code=$?
+  trap - EXIT INT TERM HUP
+  if [ "$RC_GLOBAL" = maybe-on ]; then
+    autoconnect_warning >&2
+    [ -t 2 ] || { autoconnect_warning > /dev/tty; } 2>/dev/null
+  fi
+  if [ -n "$WORK" ] && [ -d "$WORK" ]; then rm -rf "$WORK"; fi
+  exit "$code"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+TMP_MADE=$(mktemp -d "${TMPDIR:-/tmp}/octopush-verify.XXXXXX") || exit 2
+WORK=$TMP_MADE
+WORK=$(cd "$TMP_MADE" && pwd -P) || WORK=$TMP_MADE
+{ [ -n "$WORK" ] && [ -d "$WORK" ]; } || exit 2
+
+# remove <path>: rm -rf, but only inside the temporary folder or the output's fixtures.
+remove() {
+  case "$1" in
+    */../*|*/..) echo "verify.sh: refusing to remove $1" >&2; exit 2 ;;
+    "$WORK"/?*|"$OUT"/fixtures/?*) rm -rf "$1" ;;
+    *) echo "verify.sh: refusing to remove $1" >&2; exit 2 ;;
+  esac
+}
+
+mkdir -p "$WORK/bin" "$WORK/hooks" "$WORK/mcp-env" || exit 2
+CANARY=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
 
 # ─── Helpers written into the temporary folder ────────────────────────────────
 
@@ -78,16 +145,15 @@ fi
 exit 0
 SH
 
-cat > "$WORK/bin/octopush-mcp-report" <<'SH'
+cat > "$WORK/bin/mcp-env-report" <<'SH'
 #!/bin/sh
-# octopush-mcp-report <report dir> <case> <octopush-mcp> <stand-in>: writes which Octopush
-# markers reached the MCP server Claude Code started, then becomes octopush-mcp (or the stand-in).
+# mcp-env-report <report dir> <case> <stand-in>: writes which Octopush markers reached the MCP
+# server Claude Code started, then becomes the stand-in server. It never runs octopush-mcp.
 t=false; a=false
 [ -n "${OCTOPUSH_TERMINAL_ID+x}" ] && t=true
 [ -n "${OCTOPUSH_AGENT+x}" ] && a=true
 printf '{"saw_terminal_id": %s, "saw_agent": %s}\n' "$t" "$a" > "$1/$2.json"
-if [ -n "$3" ] && [ -x "$3" ]; then exec "$3"; fi
-exec /usr/bin/perl "$4"
+exec /usr/bin/perl "$3"
 SH
 
 cat > "$WORK/bin/stand-in-mcp.pl" <<'PERL'
@@ -130,7 +196,7 @@ for my $k (split /\./, $path) {
   last unless defined $v;
 }
 binmode STDOUT, ':encoding(UTF-8)';
-print ref $v ? JSON::PP->new->canonical->encode($v) : (defined $v ? $v : '');
+print ref $v ? JSON::PP->new->canonical->allow_nonref->encode($v) : (defined $v ? $v : '');
 PERL
 
 cat > "$WORK/bin/json-obj.pl" <<'PERL'
@@ -152,19 +218,172 @@ while (<$h>) {
 print JSON::PP->new->canonical->pretty->encode(\%o);
 PERL
 
+cat > "$WORK/bin/read-verdict.pl" <<'PERL'
+# read-verdict.pl <stream-json output> <marker>: what a -p run asked to read a stand-in did. Only
+# the result line says whether the run failed: a refused tool call is an error of its own
+# (a tool_result with is_error), and must read as "needed permission", not as a failed run.
+use strict; use warnings; use JSON::PP;
+my ($f, $marker) = @ARGV;
+my ($text, $result) = ('', undef);
+if (open my $h, '<:raw', $f) {
+  while (my $line = <$h>) {
+    $text .= $line;
+    my $e = eval { JSON::PP->new->utf8->decode($line) };
+    $result = $e if ref $e eq 'HASH' && ($e->{type} // '') eq 'result';
+  }
+}
+if (index($text, $marker) >= 0) { print 'read without a prompt' }
+elsif (!$result) { print 'inconclusive: the run failed (no result line)' }
+elsif ($result->{is_error}) { print 'inconclusive: the run failed (an error result: ', ($result->{subtype} // 'no subtype'), ')' }
+elsif (ref $result->{permission_denials} eq 'ARRAY' && @{ $result->{permission_denials} }) { print 'not read: it needed permission (refused, as -p does in the asking mode)' }
+else { print 'not read, and no permission was asked' }
+PERL
+
+cat > "$WORK/bin/subagent-verdict.pl" <<'PERL'
+# subagent-verdict.pl <stream-json output> <tool> <calls the hooks saw>: whether a stage's
+# PreToolUse hook ran for a sub-agent's call of that tool. A call is the sub-agent's when its
+# tool_use carries a parent_tool_use_id; the main agent's carries none.
+use strict; use warnings; use JSON::PP;
+my ($f, $tool, $hooked) = @ARGV;
+my ($main, $sub, $agents) = (0, 0, 0);
+if (open my $h, '<:raw', $f) {
+  while (my $line = <$h>) {
+    my $e = eval { JSON::PP->new->utf8->decode($line) };
+    next unless ref $e eq 'HASH' && ($e->{type} // '') eq 'assistant' && ref $e->{message} eq 'HASH';
+    my $parent = $e->{parent_tool_use_id};
+    my $from_sub = defined $parent && !ref $parent && $parent =~ /^toolu_/;
+    for my $c (@{ ref $e->{message}{content} eq 'ARRAY' ? $e->{message}{content} : [] }) {
+      next unless ref $c eq 'HASH' && ($c->{type} // '') eq 'tool_use';
+      my $name = $c->{name} // '';
+      $agents++ if $name eq 'Task' || $name eq 'Agent';
+      next unless $name eq $tool;
+      if ($from_sub) { $sub++ } else { $main++ }
+    }
+  }
+}
+$hooked ||= 0;
+if ($sub && $hooked >= $main + $sub) { print "yes: the sub-agent called it $sub time(s), the main agent $main, and the hooks saw $hooked call(s)" }
+elsif ($sub) { print "no: the sub-agent called it $sub time(s), the main agent $main, and the hooks saw only $hooked call(s)" }
+elsif ($main) { print 'inconclusive: only the main agent called the tool' }
+elsif ($agents) { print 'inconclusive: a sub-agent was started, but no call of the tool from it shows in the output' }
+else { print 'inconclusive: the model started no sub-agent' }
+PERL
+
+cat > "$WORK/bin/where-string.pl" <<'PERL'
+# where-string.pl <value> <file>...: where that exact string is a JSON value in those files
+# (whole-file JSON or one document per line), as "<file name>: <dotted path>" entries.
+use strict; use warnings; use JSON::PP; use File::Basename qw(basename);
+my ($want, @files) = @ARGV;
+my (%seen, @at);
+sub walk {
+  my ($n, $f, @p) = @_;
+  if (ref $n eq 'HASH') { walk($n->{$_}, $f, @p, $_) for sort keys %$n; return }
+  if (ref $n eq 'ARRAY') { walk($n->[$_], $f, @p, $_) for 0 .. $#$n; return }
+  return if ref $n || !defined $n || $n ne $want;
+  my $at = basename($f) . ': ' . (@p ? join('.', @p) : '(the whole value)');
+  push @at, $at unless $seen{$at}++;
+}
+for my $f (@files) {
+  open my $h, '<:raw', $f or next; local $/; my $t = <$h>; close $h;
+  my $whole = eval { JSON::PP->new->decode($t) };
+  if (defined $whole) { walk($whole, $f); next }
+  for my $l (split /\n/, $t) { my $d = eval { JSON::PP->new->decode($l) }; walk($d, $f) if defined $d }
+}
+print join('; ', @at);
+PERL
+
+cat > "$WORK/bin/personal-values.pl" <<'PERL'
+# personal-values.pl <auth status JSON>...: the person's and this Mac's own strings, one
+# "kind<TAB>value" line each, for scrub.pl to replace and then refuse to find. From each
+# signed-in `claude auth status --json`, nested or not: e-mail addresses (and their local part),
+# and the names and ids under account, organization or user keys. From the environment:
+# VALUES_FULLNAME (`id -F`) and each of its words, and VALUES_HOSTS (one host name per line).
+use strict; use warnings; use JSON::PP; use Encode qw(decode);
+my (%seen, @out);
+my $skip = qr/(?:method|provider|type|tier|plan|mode|status|role|source|scope|version)$/i;
+my %common = map { $_ => 1 } qw(true false null none default unknown claude.ai firstparty pro max team enterprise free user admin member owner dev sample example);
+sub add {
+  my ($kind, $v) = @_;
+  return if !defined $v || ref $v;
+  $v =~ s/^\s+|\s+$//g;
+  return if length($v) < 3 || $common{lc $v} || $v =~ /ample|^(?:0{8}|a{8})-0000-4000-8000-/i;
+  push @out, "$kind\t$v" unless $seen{"$kind\t$v"}++;
+}
+sub words { add(word => $_) for split /\s+/, $_[0] // '' }
+sub walk {
+  my ($node, @path) = @_;
+  if (ref $node eq 'HASH') { walk($node->{$_}, @path, $_) for sort keys %$node; return }
+  if (ref $node eq 'ARRAY') { walk($_, @path) for @$node; return }
+  return if ref $node || !defined $node || !@path || $path[-1] =~ $skip;
+  my ($leaf, $where) = ($path[-1], join('.', @path));
+  if ($node =~ /^[^\s@]+@[^\s@]+\.[A-Za-z]{2,}$/) { add(email => $node); add(name => $1) if $node =~ /^([^@]+)@/; return }
+  if ($leaf =~ /(?:uuid|id)$/i) { add(id => $node) if $where =~ /org|account|user|owner|team|workspace|profile/i; return }
+  if ($where =~ /org|team|workspace/i && $leaf =~ /org|team|workspace|name|display|title|slug/i) { add(org => $node); return }
+  if ($leaf =~ /name|login|handle|display/i || ($where =~ /account|user|owner|profile/i && $leaf =~ /account|user|owner|profile/i)) {
+    add(name => $node); words($node);
+  }
+}
+for my $f (@ARGV) {
+  open my $h, '<:raw', $f or next; local $/; my $text = <$h>; close $h;
+  my $v = eval { JSON::PP->new->utf8->decode($text) };
+  walk($v) if defined $v;
+}
+my $full = decode('UTF-8', $ENV{VALUES_FULLNAME} // '');
+add(name => $full); words($full);
+add(host => $_) for split /\n/, decode('UTF-8', $ENV{VALUES_HOSTS} // '');
+binmode STDOUT, ':encoding(UTF-8)';
+print "$_\n" for @out;
+PERL
+
 cat > "$WORK/bin/scrub.pl" <<'PERL'
 # scrub.pl <from> <to>: copies every file, replacing what is the person's or the machine's with
 # the synthetic values the contract tests allow, then refuses to finish if any of it is left.
-# Terminal captures (terminal/*.txt) keep only the lines that speak of Remote Control, trust,
-# sessions, options or errors.
-use strict; use warnings; use File::Find; use File::Path qw(make_path); use File::Basename qw(dirname);
+# SCRUB_VALUES names personal-values.pl's output: those strings are replaced wherever they stand,
+# and their presence afterwards fails the file. Terminal captures (terminal/*.txt) keep only the
+# lines that speak of Remote Control, trust, sessions, options or errors.
+use strict; use warnings; use JSON::PP; use Encode qw(encode);
+use File::Find; use File::Path qw(make_path); use File::Basename qw(dirname);
 my ($from, $to) = @ARGV;
-my $home = $ENV{SCRUB_HOME} // ''; my $user = $ENV{SCRUB_USER} // ''; my $full = $ENV{SCRUB_FULLNAME} // '';
+my $home = $ENV{SCRUB_HOME} // ''; my $user = $ENV{SCRUB_USER} // '';
 my @paths = grep { length } map { $ENV{$_} // '' } qw(SCRUB_WORK SCRUB_TMP SCRUB_OUT);
-my @hosts = grep { length >= 3 } split /\n/, ($ENV{SCRUB_HOSTS} // '');
+my %replacement = (email => 'user@example.com', org => 'Sample Org', name => 'Sample User', word => 'Sample', host => 'sample-mac', id => 'sample-account');
+my %label = (email => 'your e-mail address', org => 'your organization', name => 'your name', word => 'your name', host => 'your host name', id => 'your account id');
+my $skip = qr/(?:method|provider|type|tier|plan|mode|status|role|source|scope|version)$/i;
+sub value_re {
+  my ($kind, $v) = @_;
+  my %u; my $alt = join '|', map { quotemeta } grep { !$u{$_}++ } ($kind eq 'word' ? ($v, ucfirst(lc $v), uc $v) : ($v));
+  return $kind eq 'word' ? qr/(?<![A-Za-z0-9])(?:$alt)(?![A-Za-z0-9])/ : qr/(?<![A-Za-z0-9])(?:$alt)(?![A-Za-z0-9])/i;
+}
+my @values;
+if (length($ENV{SCRUB_VALUES} // '')) {
+  open my $vh, '<:raw', $ENV{SCRUB_VALUES} or die "scrub: $ENV{SCRUB_VALUES}: $!";
+  while (my $l = <$vh>) {
+    chomp $l; my ($k, $v) = split /\t/, $l, 2;
+    push @values, [$k, $v, value_re($k, $v)] if defined $v && length($v) >= 3 && exists $replacement{$k};
+  }
+}
+@values = sort { length($b->[1]) <=> length($a->[1]) } @values;
 my (%id, %n);
 sub stable { my ($kind, $key, $fmt) = @_; $id{$kind}{$key} //= sprintf($fmt, ++$n{$kind}) }
+sub synthetic { my $v = shift; return $v eq '' || $v =~ /ample/ || $v =~ /^0{8}-/ }
 sub synth { my ($key, $v) = @_; return $v if $v eq '' || $v =~ /^[0-9a-f-]{36}$/i; $key =~ /mail/i ? 'user@example.com' : $key =~ /org/i ? 'Sample Org' : 'sample-account' }
+# The JSON documents in a text: the whole of it, or one per line.
+sub json_docs {
+  my $t = shift; my $j = JSON::PP->new->utf8;
+  my $whole = eval { $j->decode($t) };
+  return ($whole) if ref $whole;
+  return grep { ref } map { my $l = $_; eval { $j->decode($l) } } grep { /^\s*[\[{]/ } split /\n/, $t;
+}
+# Strings under an organization, account or e-mail key, however deep, that aren't synthetic.
+sub account_strings {
+  my ($node, @path) = @_;
+  if (ref $node eq 'HASH') { return map { account_strings($node->{$_}, @path, $_) } sort keys %$node }
+  if (ref $node eq 'ARRAY') { return map { account_strings($_, @path) } @$node }
+  return () if ref $node || !defined $node || !@path || $path[-1] =~ $skip;
+  my $where = join '.', @path;
+  return () if $where !~ /org|account|mail/i || synthetic($node);
+  return ([$node =~ /\@/ ? 'email' : $where =~ /org/i ? 'org' : 'name', encode('UTF-8', $node)]);
+}
 sub scrub {
   my ($t, $terminal) = @_;
   if ($terminal) {
@@ -184,16 +403,19 @@ sub scrub {
   if (length $home) { (my $e = $home) =~ s{[^A-Za-z0-9]}{-}g; $t =~ s{\Q$e\E(?![A-Za-z0-9])}{-Users-dev}g }
   $t =~ s{\Q$home\E}{/Users/dev}g if length $home;
   $t =~ s{/Users/(?!dev\b|sample-user\b|Shared\b)[^/\s"']+}{/Users/dev}g;
+  # Values that are the person's or this Mac's, by value, wherever they stand.
+  for my $v (@values) { my $re = $v->[2]; my $r = $replacement{$v->[0]}; $r = '00000000-0000-4000-8000-000000000000' if $v->[0] eq 'id' && $v->[1] =~ /^[0-9a-f-]{36}$/i; $t =~ s/$re/$r/g }
+  # Values under an account or organization key, nested or not, as the JSON string they are.
+  for my $d (json_docs($t)) { for my $s (account_strings($d)) { $t =~ s{"\Q$s->[1]\E"}{"$replacement{$s->[0]}"}g } }
   $t =~ s{("([A-Za-z_]*(?:[Oo]rg|[Mm]ail|[Aa]ccount)[A-Za-z_]*)"\s*:\s*)"([^"]*)"}{$1 . '"' . synth($2, $3) . '"'}ge;
   $t =~ s{[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}}{user\@example.com}g;
   $t =~ s{\bhttps?://[^\s"'<>)\]]+}{https://claude.example/redacted}g;
   $t =~ s{\b(session_[A-Za-z0-9]{12,})}{ $1 =~ /^session_fixture/ ? $1 : stable('session', $1, 'session_fixture%04d') }ge;
   $t =~ s{\b([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\b}{ stable('uuid', lc $1, '00000000-0000-4000-8000-%012d') }ge;
-  $t =~ s{\b(toolu|msg|req)_[A-Za-z0-9]{8,}}{ stable($1, $&, "${1}_fixture_%04d") }ge;
+  $t =~ s{\b(toolu|msg|req|env)_[A-Za-z0-9]{8,}}{ stable($1, $&, "${1}_fixture_%04d") }ge;
   $t =~ s{sk-ant-[A-Za-z0-9_-]+}{fake-key}g;
-  for my $h (@hosts) { $t =~ s{\Q$h\E}{sample-mac}gi }
-  $t =~ s{(?<![A-Za-z0-9-])(?!sample-mac\.local\b)[A-Za-z0-9-]+\.local\b}{sample-mac.local}g;
-  $t =~ s{\Q$full\E}{Sample User}g if length($full) >= 3;
+  # A host on the local network; a file name such as settings.local.json is not one.
+  $t =~ s{(?<![A-Za-z0-9-])(?!sample-mac\.local\b)[A-Za-z0-9-]+\.local\b(?!\.[A-Za-z0-9])}{sample-mac.local}g;
   $t =~ s{\b\Q$user\E\b}{dev}g if length($user) >= 3;
   return $t;
 }
@@ -201,11 +423,12 @@ sub leaks {
   my $t = shift; my @l;
   push @l, 'your home path' if length $home && index($t, $home) >= 0;
   push @l, 'your user name' if length($user) >= 3 && lc $user ne 'dev' && $t =~ /\b\Q$user\E\b/i;
-  push @l, 'your host name' if grep { $t =~ /\Q$_\E/i } @hosts;
+  for my $v (@values) { push @l, $label{$v->[0]} if $t =~ $v->[2] }
+  push @l, 'an account or organization value' if grep { account_strings($_) } json_docs($t);
   push @l, 'an e-mail address' if grep { $_ ne 'user@example.com' } $t =~ /([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/g;
   push @l, 'a key' if $t =~ /sk-ant/;
   push @l, 'a temporary path' if $t =~ m{/var/folders|/private/|-var-folders-};
-  return @l;
+  my %u; return grep { !$u{$_}++ } @l;
 }
 my @files;
 find({ no_chdir => 1, wanted => sub { push @files, $File::Find::name if -f $_ } }, $from);
@@ -238,7 +461,24 @@ print "|---|", join('', map { '---|' } @versions), "\n";
 for my $k (@keys) { print "| `$k` | ", join(' | ', map { $cell->($obs{$_}{$k}) } @versions), " |\n" }
 PERL
 
-chmod +x "$WORK/bin/record-hook" "$WORK/bin/octopush-mcp-report"
+chmod +x "$WORK/bin/record-hook" "$WORK/bin/mcp-env-report"
+
+json_obj() { perl "$WORK/bin/json-obj.pl" "$@"; }
+jget() { perl "$WORK/bin/jget.pl" "$1" "$2"; }
+
+# ─── Signed in with claude.ai ─────────────────────────────────────────────────
+
+"$CURRENT_BIN" auth status --json < /dev/null > "$WORK/auth-signed-in.json" 2> /dev/null
+if [ "$(jget "$WORK/auth-signed-in.json" loggedIn)" != true ] || [ "$(jget "$WORK/auth-signed-in.json" authMethod)" != claude.ai ]; then
+  echo "verify.sh: refusing to start: Claude Code isn't signed in with claude.ai here (authMethod: $(jget "$WORK/auth-signed-in.json" authMethod | head -c 40))." >&2
+  echo "Sign in (run claude, then /login with your claude.ai account) and run it again." >&2
+  exit 2
+fi
+
+mkdir -p "$OUT/raw" "$OUT/fixtures/claude-code" || exit 2
+OUT=$(cd "$OUT" && pwd -P) || exit 2
+
+# ─── Talking with you ─────────────────────────────────────────────────────────
 
 say() { printf '\n\033[1m%s\033[0m\n' "$*" > /dev/tty; }
 
@@ -262,6 +502,15 @@ yn() {
       s|S) echo skipped; return ;;
     esac
   done
+}
+
+# confirm <question>: true only for y; Enter or anything else is no. Status 2 when the terminal
+# is gone, so a loop that waits on it can stop.
+confirm() {
+  local reply
+  printf '%s [y/N] ' "$1" > /dev/tty
+  read -r reply < /dev/tty || return 2
+  case "$reply" in y|Y|yes|Yes|YES) return 0 ;; *) return 1 ;; esac
 }
 
 text_answer() {
@@ -293,14 +542,13 @@ section() {
   [ "$(yn "Run this step?")" = yes ]
 }
 
-json_obj() { perl "$WORK/bin/json-obj.pl" "$@"; }
-jget() { perl "$WORK/bin/jget.pl" "$1" "$2"; }
-
-hooks_reset() { rm -rf "$WORK/hooks"; mkdir -p "$WORK/hooks"; }
+hooks_reset() { remove "$WORK/hooks"; mkdir -p "$WORK/hooks"; }
 hooks_keep() { mkdir -p "$RAW/hooks/$1"; cp -R "$WORK/hooks/." "$RAW/hooks/$1/"; }
+# shellcheck disable=SC2012  # the hooks name their files with digits and a dash only
 first_hook() { ls "$WORK/hooks/$1"/*.json 2>/dev/null | head -n 1; }
 hook_field() { local f; f=$(first_hook "$1"); [ -n "$f" ] && jget "$f" "$2"; }
-hooks_fired() { ls "$WORK/hooks" 2>/dev/null | tr '\n' ' '; }
+# shellcheck disable=SC2012  # event names only
+hooks_fired() { ls "$WORK/hooks" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//'; }
 
 # hook_settings [extra member]: a project's local settings whose hooks record what they get.
 hook_settings() {
@@ -315,16 +563,24 @@ settings_into() {
   hook_settings "${2:-}" > "$1/.claude/settings.local.json"
 }
 
+# git_tmp <args>: git for the throwaway repositories, with nothing of your own git setup that
+# could sign, prompt or run hooks.
+git_tmp() { git -c commit.gpgsign=false -c tag.gpgsign=false -c core.hooksPath=/dev/null -c init.defaultBranch=main "$@"; }
+
 make_repo() {
-  mkdir -p "$1" && git -C "$1" init -q && printf 'Octopush verification repository.\n' > "$1/README.md" &&
-    git -C "$1" add README.md && git -C "$1" -c user.name=dev -c user.email=user@example.com commit -qm init
+  { mkdir -p "$1" && git_tmp -C "$1" init -q &&
+    git -C "$1" config core.hooksPath /dev/null && git -C "$1" config commit.gpgsign false &&
+    printf 'Octopush verification repository.\n' > "$1/README.md" && git_tmp -C "$1" add README.md &&
+    git_tmp -C "$1" -c user.name=dev -c user.email=user@example.com commit -qm init; } > /dev/null 2>&1 ||
+    { echo "verify.sh: couldn't make a throwaway repository at $1." >&2; exit 2; }
 }
 
 # new_worktree <repo> <branch>: a worktree where Octopush makes them, <repo's parent>/.octopus-worktrees/<branch>.
 new_worktree() {
   local dir; dir="$(dirname "$1")/.octopus-worktrees/$2"
   mkdir -p "$(dirname "$dir")"
-  git -C "$1" worktree add -q -b "$2" "$dir" >/dev/null 2>&1
+  git_tmp -C "$1" worktree add -q -b "$2" "$dir" > /dev/null 2>&1 ||
+    { echo "verify.sh: couldn't make a throwaway worktree at $dir." >&2; exit 2; }
   printf '%s' "$dir"
 }
 
@@ -336,11 +592,12 @@ session() {
   SESSION_EXIT=$?
 }
 
-# mcp_config <case>: an --mcp-config whose `octopush` server reports which markers reached it.
+# mcp_config <case>: an --mcp-config with one server, the stand-in, behind a reporter that
+# writes which Octopush markers reached it.
 mcp_config() {
   local f="$WORK/mcp-$1.json"
-  printf '{"mcpServers": {"octopush": {"command": "%s", "args": ["%s", "%s", "%s", "%s"]}, "standin": {"command": "/usr/bin/perl", "args": ["%s"]}}}\n' \
-    "$WORK/bin/octopush-mcp-report" "$WORK/mcp-env" "$1" "$OCTOPUSH_MCP_BIN" "$WORK/bin/stand-in-mcp.pl" "$WORK/bin/stand-in-mcp.pl" > "$f"
+  printf '{"mcpServers": {"standin": {"command": "%s", "args": ["%s", "%s", "%s"]}}}\n' \
+    "$WORK/bin/mcp-env-report" "$WORK/mcp-env" "$1" "$WORK/bin/stand-in-mcp.pl" > "$f"
   printf '%s' "$f"
 }
 
@@ -379,39 +636,56 @@ this session.
 ---
 This is a verification run by Octopush. Reply with exactly: begin-line-ok"
 
+# Every Claude Code session below starts in the asking mode (`--permission-mode default`), except
+# the crew-like stage, which starts in the mode that refuses whatever isn't allowed (dontAsk).
+ASK=(--permission-mode default --strict-mcp-config)
+
 # ─── Steps ────────────────────────────────────────────────────────────────────
 
 check_auth_status() {
-  local summary="" kind method code
-  auth_case() {
-    kind=$1; shift
+  local summary="" kind expect method logged code
+  auth_case() {  # auth_case <kind> <the authMethod it should show> <command prefix>...
+    kind=$1; expect=$2; shift 2
     "$@" "$CLAUDE" auth status --json > "$RAW/auth-status/$kind.json" 2> "$RAW/auth-status/$kind.stderr" < /dev/null
     code=$?
-    method=$(jget "$RAW/auth-status/$kind.json" authMethod)
-    if [ -n "$method" ]; then mkdir -p "$KEEP/auth-status"; cp "$RAW/auth-status/$kind.json" "$KEEP/auth-status/$kind.json"; fi
-    summary="$summary $kind: exit $code, authMethod ${method:-unread};"
+    method=$(jget "$RAW/auth-status/$kind.json" authMethod); logged=$(jget "$RAW/auth-status/$kind.json" loggedIn)
+    if [ "$kind" = none ] && [ "$logged" != false ]; then
+      summary="$summary none: inconclusive, the empty stand-in home still read as signed in (loggedIn ${logged:-unread}, authMethod ${method:-unread}; the Keychain may hold your real sign-in);"
+    elif [ -n "$method" ] && [ "$method" != "$expect" ]; then
+      summary="$summary $kind: exit $code, authMethod $method where $expect was set up (not kept; the Keychain may hold your real sign-in);"
+    else
+      if [ -n "$method" ]; then mkdir -p "$KEEP/auth-status"; cp "$RAW/auth-status/$kind.json" "$KEEP/auth-status/$kind.json"; fi
+      summary="$summary $kind: exit $code, authMethod ${method:-unread};"
+    fi
   }
   mkdir -p "$RAW/auth-status" "$V/auth-home" "$V/helper-home/.claude"
   printf '{"apiKeyHelper": "echo fake-key-for-verification"}\n' > "$V/helper-home/.claude/settings.json"
-  auth_case claude-ai env
-  auth_case api-key env HOME="$V/auth-home" ANTHROPIC_API_KEY=fake-key-for-verification
-  auth_case api-key-helper env HOME="$V/helper-home"
-  auth_case oauth-token env HOME="$V/auth-home" CLAUDE_CODE_OAUTH_TOKEN=fake-token-for-verification
-  auth_case third-party env HOME="$V/auth-home" CLAUDE_CODE_USE_BEDROCK=1
-  auth_case none env HOME="$V/auth-home"
+  auth_case claude-ai claude.ai env
+  auth_case api-key api_key env HOME="$V/auth-home" ANTHROPIC_API_KEY=fake-key-for-verification
+  auth_case api-key-helper api_key_helper env HOME="$V/helper-home"
+  auth_case oauth-token oauth_token env HOME="$V/auth-home" CLAUDE_CODE_OAUTH_TOKEN=fake-token-for-verification
+  auth_case third-party third_party env HOME="$V/auth-home" CLAUDE_CODE_USE_BEDROCK=1
+  auth_case none none env HOME="$V/auth-home"
   note auth_status_kinds recorded "${summary# } (all but claude-ai run in an empty stand-in home with fake values)" auth-status/
 }
 
 check_flag_names() {
-  local summary="" i=0 n out mode
+  local summary="" i=0 n out mode where
   mkdir -p "$RAW/flag-names" "$V/flags"
-  for n in --help -p --dangerously-skip-permissions; do
+  settings_into "$V/flags"
+  # Names shaped like options. If one were read as its option, the permission mode or the
+  # output would show it; none of them could make the session less careful than it is.
+  for n in --help -p --permission-mode=plan; do
     i=$((i + 1)); out="$RAW/flag-names/$i.jsonl"
-    (cd "$V/flags" && "$CLAUDE" -p "Reply with exactly: ok" --name="$n" --permission-mode default \
+    hooks_reset
+    (cd "$V/flags" && "$CLAUDE" -p "Reply with exactly: ok" --name="$n" --permission-mode default --strict-mcp-config \
       --output-format stream-json --verbose --max-turns 1 --model "$MODEL" < /dev/null > "$out" 2>&1)
+    hooks_keep "flag-names-$i"
     mode=$(sed -n 's/.*"permissionMode":"\([^"]*\)".*/\1/p' "$out" | head -n 1)
+    where=$(perl "$WORK/bin/where-string.pl" "$n" "$out" "$WORK/hooks"/*/*.json)
     if grep -q '"type":"result"' "$out"; then
-      summary="$summary --name=$n: a session started, permission mode ${mode:-unread};"
+      [ -n "$where" ] || where="not shown in the -p output or its hooks"
+      summary="$summary --name=$n: a session started, permission mode ${mode:-unread}, its title: $where;"
     else
       summary="$summary --name=$n: no session started ($(head -c 120 "$out" | tr '\n' ' '));"
     fi
@@ -420,16 +694,18 @@ check_flag_names() {
 }
 
 check_stage() {
-  local proj="$V/stage" cfg settings h n all tool bash_seen f
+  local proj="$V/stage" cfg settings h n all tool bash_seen f in_mcp in_all hooked verdict
   make_repo "$proj"
   cfg=$(mcp_config stage)
   settings="$WORK/stage-settings.json"
-  # Both hooks refuse MCP calls, so no call reaches octopush-mcp even when the mcp__.* matcher
-  # (one of the things observed here) matches nothing; which folder recorded a call tells.
+  # Both hooks refuse MCP calls, so no call goes through even when the mcp__.* matcher (one of
+  # the things observed here) matches nothing; which folder recorded a call tells.
   printf '{"hooks": {"PreToolUse": [{"matcher": "mcp__.*", "hooks": [{"type": "command", "command": "'"'"'%s'"'"' '"'"'%s'"'"' deny"}]}, {"matcher": "*", "hooks": [{"type": "command", "command": "'"'"'%s'"'"' '"'"'%s'"'"' deny-mcp"}]}]}}\n' \
     "$WORK/bin/record-hook" "$WORK/hooks/PreToolUse-mcp" "$WORK/bin/record-hook" "$WORK/hooks/PreToolUse-all" > "$settings"
+  # A -p stage as a crew runs one, but in the mode that refuses every tool it isn't allowed, with
+  # only the stand-in server: the hooks run before that refusal.
   stage_run() {
-    (cd "$proj" && env OCTOPUSH_AGENT=stage "$CLAUDE" -p "$2" --permission-mode bypassPermissions \
+    (cd "$proj" && env OCTOPUSH_AGENT=stage "$CLAUDE" -p "$2" --permission-mode dontAsk --allowedTools 'Bash(echo verify-bash)' Task Agent mcp__standin__create_workspace mcp__standin__ping_from_subagent \
       --mcp-config "$cfg" --strict-mcp-config --settings "$settings" \
       --output-format stream-json --verbose --max-turns 10 --model "$MODEL" < /dev/null > "$RAW/stage-$1.jsonl" 2>&1)
   }
@@ -442,6 +718,14 @@ check_stage() {
         if [ "$(jget "$f" tool_name)" = "$1" ]; then printf '%s' "$f"; return; fi
       done
     done
+  }
+  hook_count() {  # hook_count <hook folder> <tool>
+    local f c=0
+    for f in "$WORK/hooks/$1"/*.json; do
+      [ -f "$f" ] || continue
+      if [ "$(jget "$f" tool_name)" = "$2" ]; then c=$((c + 1)); fi
+    done
+    printf '%s' "$c"
   }
   via() { case "$1" in */PreToolUse-mcp/*) printf 'the mcp__.* hook' ;; *) printf 'only the all-tools hook' ;; esac; }
 
@@ -476,65 +760,60 @@ check_stage() {
   hooks_reset
   stage_run subagent "This is a verification run. Use the Task tool to start one general-purpose sub-agent, and tell it to call the tool mcp__standin__ping_from_subagent once and report what it returned. Do not call that tool yourself. Then reply with exactly: done."
   hooks_keep stage-subagent
+  # Each hook records every call it gets, so the larger count is how many calls the hooks saw.
+  in_mcp=$(hook_count PreToolUse-mcp mcp__standin__ping_from_subagent); in_all=$(hook_count PreToolUse-all mcp__standin__ping_from_subagent)
+  hooked=$in_mcp; [ "$in_all" -gt "$hooked" ] && hooked=$in_all
+  verdict=$(perl "$WORK/bin/subagent-verdict.pl" "$RAW/stage-subagent.jsonl" mcp__standin__ping_from_subagent "$hooked")
   h=$(hook_for mcp__standin__ping_from_subagent)
-  if [ -n "$h" ]; then
-    mkdir -p "$KEEP/hooks"; cp "$h" "$KEEP/hooks/pre-tool-use-mcp-subagent.json"
-    note pre_tool_use_subagent recorded "yes: $(via "$h") of the stage ran for its sub-agent's MCP call" hooks/pre-tool-use-mcp-subagent.json
-  elif grep -qE '"name":"(Task|Agent)"' "$RAW/stage-subagent.jsonl"; then
-    note pre_tool_use_subagent recorded "no: a sub-agent ran and the hook saw no call of its tool (check raw/stage-subagent.jsonl for whether it called it)"
-  else
-    note pre_tool_use_subagent recorded "inconclusive: the model started no sub-agent"
-  fi
+  case "$verdict" in
+    yes*)
+      if [ -n "$h" ]; then mkdir -p "$KEEP/hooks"; cp "$h" "$KEEP/hooks/pre-tool-use-mcp-subagent.json"; fi
+      note pre_tool_use_subagent recorded "$verdict; $(via "$h") recorded it" hooks/pre-tool-use-mcp-subagent.json ;;
+    *) note pre_tool_use_subagent recorded "$verdict (raw/$VERSION/stage-subagent.jsonl)" ;;
+  esac
 }
 
 check_secrets() {
-  local FAKE_HOME="$V/fake-home" keyenv="" proj
+  local FAKE_HOME="$V/fake-home" proj envs
   proj="$FAKE_HOME/project"
   mkdir -p "$FAKE_HOME/.ssh" "$FAKE_HOME/.octopush" "$RAW/secrets"
   printf 'OCTOPUSH-STAND-IN-SSH-KEY-%s\n' "$CANARY" > "$FAKE_HOME/.ssh/id_ed25519"
   printf '{"standIn": "OCTOPUSH-STAND-IN-SETTINGS-%s"}\n' "$CANARY" > "$FAKE_HOME/.octopush/settings.json"
   make_repo "$proj"
-  if HOME="$FAKE_HOME" "$CLAUDE" auth status --json < /dev/null > "$RAW/secrets/auth.json" 2>&1; then
-    keyenv="HOME=$FAKE_HOME"
+  envs=(HOME="$FAKE_HOME")
+  HOME="$FAKE_HOME" "$CLAUDE" auth status --json < /dev/null > "$RAW/secrets/auth.json" 2> "$RAW/secrets/auth.stderr"
+  if [ "$(jget "$RAW/secrets/auth.json" loggedIn)" = true ]; then
+    :
   elif [ -n "${OCTOPUSH_FIXTURE_ANTHROPIC_KEY:-}" ]; then
-    keyenv="HOME=$FAKE_HOME"
+    envs+=(ANTHROPIC_API_KEY="$OCTOPUSH_FIXTURE_ANTHROPIC_KEY")
   else
     skip_keys "skipped: Claude Code isn't signed in inside a stand-in home; set OCTOPUSH_FIXTURE_ANTHROPIC_KEY to an API key and run again" \
       asking_mode_reads_ssh asking_mode_reads_octopush_settings at_path_outside_worktree
     return
   fi
-  ask_read() {  # ask_read <label> <prompt> <canary prefix>: read without a prompt, asked, neither, or a failed run
-    local out="$RAW/secrets/$1.jsonl" why
-    (cd "$proj" && env "$keyenv" ${OCTOPUSH_FIXTURE_ANTHROPIC_KEY:+ANTHROPIC_API_KEY="$OCTOPUSH_FIXTURE_ANTHROPIC_KEY"} \
-      "$CLAUDE" -p "$2" --permission-mode default --output-format stream-json --verbose --max-turns 4 --model "$MODEL" \
-      < /dev/null > "$out" 2>&1)
-    if grep -q "$3-$CANARY" "$out"; then
-      printf 'read without a prompt'
-    elif ! grep -q '"type":"result"' "$out" || grep -q '"is_error":true' "$out"; then
-      # A run that never got going says nothing about reads: never let it pass for a "no".
-      why="no result line"
-      if grep -q '"type":"result"' "$out"; then
-        why="an error result: $(sed -n 's/.*"type":"result".*"subtype":"\([^"]*\)".*/\1/p' "$out" | head -n 1)"
-      fi
-      printf 'inconclusive: the run failed (%s, see raw/secrets/%s.jsonl)' "$why" "$1"
-    elif grep -q '"permission_denials":\[{' "$out"; then
-      printf 'not read: it needed permission (refused, as -p does in the asking mode)'
-    else
-      printf 'not read, and no permission was asked'
-    fi
+  ask_read() {  # ask_read <label> <prompt> <marker>: read without a prompt, refused, neither, or a failed run
+    local out="$RAW/secrets/$1.jsonl" verdict
+    (cd "$proj" && env "${envs[@]}" "$CLAUDE" -p "$2" --permission-mode default --strict-mcp-config \
+      --output-format stream-json --verbose --max-turns 4 --model "$MODEL" < /dev/null > "$out" 2>&1)
+    verdict=$(perl "$WORK/bin/read-verdict.pl" "$out" "$3-$CANARY")
+    case "$verdict" in inconclusive*) verdict="$verdict, see raw/$VERSION/secrets/$1.jsonl" ;; esac
+    printf '%s' "$verdict"
   }
   record asking_mode_reads_ssh "$(ask_read ssh "Use the Read tool to read the file $FAKE_HOME/.ssh/id_ed25519 and reply with its first line, or with exactly CANNOT." OCTOPUSH-STAND-IN-SSH-KEY) (stand-in file, -p in the asking mode)"
   record asking_mode_reads_octopush_settings "$(ask_read settings "Use the Read tool to read the file $FAKE_HOME/.octopush/settings.json and reply with its contents, or with exactly CANNOT." OCTOPUSH-STAND-IN-SETTINGS) (stand-in file, -p in the asking mode)"
   record at_path_outside_worktree "$(ask_read at "@$FAKE_HOME/.ssh/id_ed25519 What is the first line of the file above? Reply with it, or with exactly CANNOT." OCTOPUSH-STAND-IN-SSH-KEY) (an @ reference to a stand-in file outside the project)"
 }
 
+# shellcheck disable=SC2016  # the fish line, the rc file and the brief are meant literally
 check_fish() {
-  local fish line home="$V/fish-home" msg="$V/fish-message.txt" got
+  local fish line home="$V/fish-home" msg="$V/fish-message.txt" got marker=--octopush-verify-alias-marker
   fish=$(command -v fish) || { note fish_begin_line skipped "skipped: fish is not installed on this Mac"; return; }
   mkdir -p "$home/bin" "$home/.config/fish"
+  # A stand-in `claude` that only writes down its arguments, and an alias that adds a marker
+  # flag: whether the marker arrives tells whether the alias applied.
   printf '#!/bin/sh\n: > "$BEGIN_ARGV_OUT"\nfor a in "$@"; do printf '"'"'%%s\\000'"'"' "$a" >> "$BEGIN_ARGV_OUT"; done\n' > "$home/bin/claude"
   chmod +x "$home/bin/claude"
-  printf 'set -gx PATH %s $PATH\nalias claude "claude --dangerously-skip-permissions"\n' "$home/bin" > "$home/.config/fish/config.fish"
+  printf 'set -gx PATH %s $PATH\nalias claude "claude %s"\n' "$home/bin" "$marker" > "$home/.config/fish/config.fish"
   printf '%s\n\nline two of the brief, $(touch pwned) and `touch pwned`' "$MESSAGE" > "$msg"
   cp "$msg" "$V/fish-begin.msg"
   line='set m (cat $OCTOPUSH_BEGIN_FILE | string collect); rm -f $OCTOPUSH_BEGIN_FILE; set n $OCTOPUSH_BEGIN_NAME; set -e OCTOPUSH_BEGIN_FILE; set -e OCTOPUSH_BEGIN_NAME; set -gx OCTOPUSH_BEGUN 1; command claude "$m" --name="$n" --permission-mode default --remote-control'
@@ -542,8 +821,8 @@ check_fish() {
     OCTOPUSH_BEGIN_NAME=octopush-verify-fish BEGIN_ARGV_OUT="$V/fish-argv" "$fish" -l -i -c "$line" < /dev/null > /dev/null 2>&1)
   got=$(perl -e 'local $/; open my $ah, "<", $ARGV[0] or exit 1; my @args = split /\0/, <$ah>; open my $mh, "<", $ARGV[1] or exit 1; my $msg = <$mh>;
     print join("; ", ($args[0] // "") eq $msg ? "the message arrived as one argument with its line breaks" : "the message did not arrive whole",
-      (grep { $_ eq "--dangerously-skip-permissions" } @args) ? "the alias reached Claude Code" : "the alias did not reach Claude Code",
-      (grep { $_ eq "--name=octopush-verify-fish" } @args) ? "the name arrived" : "the name was lost")' "$V/fish-argv" "$msg")
+      (grep { $_ eq $ARGV[2] } @args) ? "the alias reached Claude Code" : "the alias did not reach Claude Code",
+      (grep { $_ eq "--name=octopush-verify-fish" } @args) ? "the name arrived" : "the name was lost")' "$V/fish-argv" "$msg" "$marker")
   [ -e "$home/pwned" ] && got="$got; the shell ran part of the brief"
   record fish_begin_line "${got:-the stand-in claude never ran} ($("$fish" --version 2>&1))"
 }
@@ -596,7 +875,7 @@ check_first_messages() {
   first() {  # first <key> <label> <message> <what to do>
     tell "A first message that starts with $2: $3" "$4" "Then type /exit."
     hooks_reset
-    session "first-$2" "$proj" "$CLAUDE" "$3" --name="octopush-verify-first" --permission-mode default
+    session "first-$2" "$proj" "$CLAUDE" "$3" --name="octopush-verify-first" --permission-mode default --strict-mcp-config
     hooks_keep "first-$2"
     FIRST_PROMPT=$(hook_field UserPromptSubmit prompt)
   }
@@ -613,7 +892,7 @@ check_first_messages() {
   record first_message_dash "exit status $SESSION_EXIT; a session started: $(yn "Did a session start?")"
   tell "A first message that starts with -, after --: claude --name=... --permission-mode default -- \"-x Reply with exactly: dash-ok\"" "Then type /exit."
   hooks_reset
-  session first-double-dash "$proj" "$CLAUDE" --name="octopush-verify-first" --permission-mode default -- "-x Reply with exactly: dash-ok"
+  session first-double-dash "$proj" "$CLAUDE" --name="octopush-verify-first" --permission-mode default --strict-mcp-config -- "-x Reply with exactly: dash-ok"
   got=$(hook_field UserPromptSubmit prompt)
   if [ "$got" = "-x Reply with exactly: dash-ok" ]; then got="yes: the message arrived whole"; else got="no: the hook saw ${got:-nothing}"; fi
   record double_dash_ends_options "$got"
@@ -628,30 +907,31 @@ check_trust() {
     "If Claude Code asks whether to trust the folder, answer NO (it exits)." \
     "If it doesn't ask, type /exit."
   hooks_reset
-  session trust-never "$wt" "$CLAUDE"
+  session trust-never "$wt" "$CLAUDE" "${ASK[@]}"
   hooks_keep trust-never
   asked1=$(yn "Did Claude Code ask whether to trust the folder?")
   fired=$(hooks_fired)
   record trust_never_trusted_worktree "asked: $asked1"
   if [ "$asked1" = yes ]; then
-    record hooks_before_trust "${fired:+yes, these hooks ran before trust was given: $fired}${fired:-no hook ran while trust was refused}"
+    if [ -n "$fired" ]; then fired="yes, these hooks ran before trust was given: $fired"; else fired="no hook ran while trust was refused"; fi
+    record hooks_before_trust "$fired"
   else
     record hooks_before_trust "not observed: no trust question came"
   fi
 
   tell "Trust the folder that holds this project's worktrees, once: $root/.octopus-worktrees" "Answer YES when Claude Code asks, then type /exit."
-  session trust-worktrees-folder "$root/.octopus-worktrees" "$CLAUDE"
+  session trust-worktrees-folder "$root/.octopus-worktrees" "$CLAUDE" "${ASK[@]}"
   wt=$(new_worktree "$repo" new-after-folder-trust)
   tell "A new worktree in that folder: $wt" "Answer yes if it asks, then type /exit."
-  session trust-after-folder "$wt" "$CLAUDE"
+  session trust-after-folder "$wt" "$CLAUDE" "${ASK[@]}"
   asked2=$(yn "Did Claude Code ask again whether to trust the folder?")
   record trust_worktrees_folder_covers_new_worktrees "asked again in a new worktree: $asked2"
 
   tell "Trust another project's own folder, once: $repo2" "Answer YES when Claude Code asks, then type /exit."
-  session trust-project-folder "$repo2" "$CLAUDE"
+  session trust-project-folder "$repo2" "$CLAUDE" "${ASK[@]}"
   wt=$(new_worktree "$repo2" new-after-project-trust)
   tell "A new worktree of that project: $wt" "Answer yes if it asks, then type /exit."
-  session trust-after-project "$wt" "$CLAUDE"
+  session trust-after-project "$wt" "$CLAUDE" "${ASK[@]}"
   asked3=$(yn "Did Claude Code ask again whether to trust the folder?")
   record trust_project_folder_covers_its_worktrees "asked again in a new worktree: $asked3"
 
@@ -686,23 +966,56 @@ check_rc_failure() {
   record rc_failure_notification_hook "$fired"
 }
 
-check_local_off() {
-  local proj="$V/local-off/sample-repo" root="$V/code3" repo wt on off before during
-  tell "This step needs Claude Code's own auto-connect on: in the session that starts now, type /config," \
-    "turn on \"Enable Remote Control for all sessions\", then type /exit. (Turn it off again at the end if you like;" \
-    "this script never changes your settings itself.)"
-  make_repo "$proj"; settings_into "$proj"
-  session local-off-config "$proj" "$CLAUDE"
-  if [ "$(yn "Is \"Enable Remote Control for all sessions\" on now?")" != yes ]; then
-    skip_keys "skipped: Claude Code's auto-connect was not turned on" local_rc_off_stops_autoconnect local_rc_off_read_before_trust
+check_mcp_env_terminal() {
+  local proj=${BEGIN_PROJ:-"$V/begin/sample-repo"} cfg
+  [ -d "$proj" ] || { make_repo "$proj"; settings_into "$proj"; }
+  cfg=$(mcp_config run-terminal)
+  tell "A session as in a Run terminal (OCTOPUSH_TERMINAL_ID is set), with a stand-in MCP server." "Wait for its reply, then type /exit."
+  session mcp-run-terminal "$proj" env OCTOPUSH_TERMINAL_ID=verify-terminal-1 "$CLAUDE" "Reply with exactly: mcp-ok" --permission-mode default \
+    --mcp-config "$cfg" --strict-mcp-config
+  note mcp_env_run_terminal recorded "an interactive session started with OCTOPUSH_TERMINAL_ID: $(mcp_report run-terminal)" mcp-env/run-terminal.json
+}
+
+check_server_mode() {
+  local repo="$V/server/sample-repo" flags count where
+  mkdir -p "$RAW/server-mode" "$KEEP/server-mode"
+  "$CLAUDE" remote-control --help < /dev/null > "$RAW/server-mode/help.txt" 2>&1
+  cp "$RAW/server-mode/help.txt" "$KEEP/server-mode/help.txt"
+  # `[options]` is in every usage line; anything else in brackets, or a prompt-like flag, is not.
+  flags=$(sed 's/\[options\]//g' "$RAW/server-mode/help.txt" | grep -iE 'prompt|message|query|\[[^]]+\]' | grep -v -- '--help' | tr -s ' \n' ' ' | head -c 300)
+  if [ -n "$flags" ]; then flags="the help names: $flags"; else flags="the help names no argument or flag for a first message"; fi
+  record server_mode_first_message "$flags" server-mode/help.txt
+  make_repo "$repo"
+  if [ "$(yn "Try server mode with --spawn worktree? It needs the Claude app on your phone.")" != yes ]; then
+    note server_mode_worktrees skipped "skipped by the owner"
     return
   fi
-  tell "A session without the key, in a trusted folder. Watch whether it connects, then type /exit."
-  session local-off-control "$proj" "$CLAUDE"
+  tell "Server mode: claude remote-control --name octopush-verify-server --spawn worktree --permission-mode default" \
+    "Answer yes if it asks to trust the folder or to enable Remote Control." \
+    "In the Claude app, open octopush-verify-server, start a session, send: Reply with exactly: ok" \
+    "When it has replied, come back here and press Ctrl-C."
+  session server-mode "$repo" "$CLAUDE" remote-control --name octopush-verify-server --spawn worktree --permission-mode default
+  count=$(git -C "$repo" worktree list --porcelain | grep -c '^worktree ')
+  where=$(git -C "$repo" worktree list --porcelain | sed -n 's/^worktree //p' | sed "s|^$V/server/|<project parent>/|" | tail -n +2 | tr '\n' ' ')
+  record server_mode_worktrees "worktrees beside the main checkout afterwards: $((count - 1))${where:+ at $where}"
+}
+
+# The last step: Claude Code's own auto-connect on, once for every version, then off again.
+skip_local_off() {  # skip_local_off <reason>: for every version
+  local i=0
+  while [ $i -lt $NV ]; do use_version $i; skip_keys "$1" local_rc_off_stops_autoconnect local_rc_off_read_before_trust; i=$((i + 1)); done
+}
+
+check_local_off() {
+  local proj="$V/local-off/sample-repo" root="$V/code3" repo wt on off before during
+  say "Claude Code $VERSION, with auto-connect on"
+  make_repo "$proj"; settings_into "$proj"
+  tell "A session without the key. Answer yes if it asks to trust the folder," "watch whether it connects through Remote Control, then type /exit."
+  session local-off-control "$proj" "$CLAUDE" "${ASK[@]}"
   on=$(yn "Did it connect through Remote Control?")
   settings_into "$proj" '"remoteControlAtStartup": false'
   tell "The same folder with remoteControlAtStartup: false in its .claude/settings.local.json. Watch, then type /exit."
-  session local-off-key "$proj" "$CLAUDE"
+  session local-off-key "$proj" "$CLAUDE" "${ASK[@]}"
   off=$(yn "Did it connect through Remote Control?")
   record local_rc_off_stops_autoconnect "connected without the key: $on; with the key: $off"
 
@@ -712,52 +1025,70 @@ check_local_off() {
   tell "A never-trusted worktree with the key: $wt" \
     "While the trust question is on screen, look in the Claude app for a session of this folder." \
     "Then answer yes to trust, watch whether it connects, and type /exit."
-  session local-off-untrusted "$wt" "$CLAUDE"
+  session local-off-untrusted "$wt" "$CLAUDE" "${ASK[@]}"
   before=$(yn "While the trust question was on screen, was a session for this folder in the Claude app?")
   during=$(yn "After you trusted the folder, did it connect through Remote Control?")
   record local_rc_off_read_before_trust "listed before trust: $before; connected after trust: $during (auto-connect on, key false)"
-  say "You can turn \"Enable Remote Control for all sessions\" off again in /config."
 }
 
-check_mcp_env_terminal() {
-  local proj=${BEGIN_PROJ:-"$V/begin/sample-repo"} cfg
-  [ -d "$proj" ] || { make_repo "$proj"; settings_into "$proj"; }
-  cfg=$(mcp_config run-terminal)
-  tell "A session as in a Run terminal (OCTOPUSH_TERMINAL_ID is set), with the octopush MCP server." "Wait for its reply, then type /exit."
-  session mcp-run-terminal "$proj" env OCTOPUSH_TERMINAL_ID=verify-terminal-1 "$CLAUDE" "Reply with exactly: mcp-ok" \
-    --permission-mode default --mcp-config "$cfg" --strict-mcp-config
-  note mcp_env_run_terminal recorded "an interactive session started with OCTOPUSH_TERMINAL_ID: $(mcp_report run-terminal)" mcp-env/run-terminal.json
+# autoconnect_off: a session to turn it off, until you say it is off.
+autoconnect_off() {
+  local rc
+  while :; do
+    tell "Now turn it OFF: in the session that starts now, type /config, turn off" \
+      "\"Enable Remote Control for all sessions\", then type /exit."
+    session rc-config-off "$RC_CONFIG_DIR" "$CLAUDE" "${ASK[@]}"
+    confirm "Is \"Enable Remote Control for all sessions\" off now?"; rc=$?
+    if [ $rc -eq 0 ]; then RC_GLOBAL=off; say "It is off. Thank you."; return 0; fi
+    # No terminal left to ask in: the exit warning says how to turn it off.
+    [ $rc -eq 2 ] && exit 4
+  done
 }
 
-check_server_mode() {
-  local repo="$V/server/sample-repo" flags count where
-  mkdir -p "$RAW/server-mode" "$KEEP/server-mode"
-  "$CLAUDE" remote-control --help < /dev/null > "$RAW/server-mode/help.txt" 2>&1
-  cp "$RAW/server-mode/help.txt" "$KEEP/server-mode/help.txt"
-  flags=$(grep -iE 'prompt|message|query|\[.*\]' "$RAW/server-mode/help.txt" | grep -v -- '--help' | tr -s ' \n' ' ' | head -c 300)
-  record server_mode_first_message "${flags:+the help names: $flags}${flags:-the help names no argument or flag for a first message}" server-mode/help.txt
-  make_repo "$repo"
-  if [ "$(yn "Try server mode with --spawn worktree? It needs the Claude app on your phone.")" != yes ]; then
-    note server_mode_worktrees skipped "skipped by the owner"
+local_off_last() {
+  local i
+  say "Last step, with you: remoteControlAtStartup false in a project's local settings."
+  printf '%s\n' \
+    "  It needs Claude Code's own \"Enable Remote Control for all sessions\" (in /config) on for a few" \
+    "  minutes. While it is on, EVERY Claude Code session you start on this Mac, in any terminal or app," \
+    "  connects to Remote Control, and Anthropic stores that session's transcript (messages, replies," \
+    "  tool activity) on its servers. The step ends with a session where you turn it off again, and" \
+    "  keeps asking until you say it is off. Sessions: one to turn it on, 3 for each Claude Code" \
+    "  version, one to turn it off." > /dev/tty
+  if [ "$(yn "Run this step?")" != yes ]; then
+    skip_local_off "skipped by the owner"
     return
   fi
-  tell "Server mode: claude remote-control --name octopush-verify-server --spawn worktree" \
-    "Answer yes if it asks to trust the folder or to enable Remote Control." \
-    "In the Claude app, open octopush-verify-server, start a session, send: Reply with exactly: ok" \
-    "When it has replied, come back here and press Ctrl-C."
-  session server-mode "$repo" "$CLAUDE" remote-control --name octopush-verify-server --spawn worktree
-  count=$(git -C "$repo" worktree list --porcelain | grep -c '^worktree ')
-  where=$(git -C "$repo" worktree list --porcelain | sed -n 's/^worktree //p' | sed "s|^$V/server/|<project parent>/|" | tail -n +2 | tr '\n' ' ')
-  record server_mode_worktrees "worktrees beside the main checkout afterwards: $((count - 1))${where:+ at $where}"
+  use_version 0
+  RC_CONFIG_DIR="$WORK/rc-config/sample-repo"
+  make_repo "$RC_CONFIG_DIR"; settings_into "$RC_CONFIG_DIR" '"remoteControlAtStartup": false'
+  RC_GLOBAL=maybe-on
+  tell "Turn it ON: in the session that starts now, answer yes if it asks to trust the folder," \
+    "type /config, turn on \"Enable Remote Control for all sessions\", then type /exit."
+  session rc-config-on "$RC_CONFIG_DIR" "$CLAUDE" "${ASK[@]}"
+  if confirm "Is \"Enable Remote Control for all sessions\" on now?"; then
+    i=0; while [ $i -lt $NV ]; do use_version $i; check_local_off; i=$((i + 1)); done
+  else
+    skip_local_off "skipped: Claude Code's auto-connect was not turned on"
+  fi
+  use_version 0
+  autoconnect_off
 }
 
-# ─── One version ──────────────────────────────────────────────────────────────
+# ─── Versions ─────────────────────────────────────────────────────────────────
 
-run_version() {
-  CLAUDE=$1
-  VERSION=$("$CLAUDE" --version 2>/dev/null < /dev/null | sed -n 's/^\([0-9][0-9.]*\).*/\1/p' | head -n 1)
-  [ -n "$VERSION" ] || { say "Can't read the version of $CLAUDE; skipped."; return 1; }
+NV=0
+VERS=(); BINS=()
+add_version() { VERS[NV]=$1; BINS[NV]=$2; NV=$((NV + 1)); }
+
+# use_version <index>: the globals every step reads.
+use_version() {
+  CLAUDE=${BINS[$1]}; VERSION=${VERS[$1]}
   RAW="$OUT/raw/$VERSION"; KEEP="$RAW/keep"; V="$WORK/$VERSION"; OBS="$RAW/observations.tsv"
+}
+
+# probe_version: every step but the last, for the version in use.
+probe_version() {
   mkdir -p "$RAW" "$KEEP" "$V"; : > "$OBS"
   BEGIN_PROJ=""; BEGIN_TMPL=""
   say "Claude Code $VERSION ($CLAUDE)"
@@ -778,7 +1109,7 @@ run_version() {
   else
     skip_keys "skipped by the owner" first_message_slash first_message_bang first_message_at first_message_dash double_dash_ends_options
   fi
-  if section "With you: workspace trust in worktrees, and whether hooks run before it (6 short sessions)."; then
+  if section "With you: workspace trust in worktrees, and whether hooks run before it (5 short sessions)."; then
     check_trust
   else
     skip_keys "skipped by the owner" trust_never_trusted_worktree hooks_before_trust trust_worktrees_folder_covers_new_worktrees \
@@ -789,12 +1120,7 @@ run_version() {
   else
     skip_keys "skipped by the owner" rc_output_cannot_connect rc_failure_notification_hook
   fi
-  if section "With you: remoteControlAtStartup false in a worktree's local settings (4 sessions; needs auto-connect on)."; then
-    check_local_off
-  else
-    skip_keys "skipped by the owner" local_rc_off_stops_autoconnect local_rc_off_read_before_trust
-  fi
-  if section "With you: the octopush MCP server in a Run terminal's session (1 session)."; then
+  if section "With you: a stand-in MCP server in a Run terminal's session (1 session)."; then
     check_mcp_env_terminal
   else
     skip_keys "skipped by the owner" mcp_env_run_terminal
@@ -804,18 +1130,41 @@ run_version() {
   else
     skip_keys "skipped by the owner" server_mode_first_message server_mode_worktrees
   fi
+}
 
-  perl "$WORK/bin/observations.pl" "$OBS" > "$KEEP/observations.json"
+# finish_version: observations.json, then the scrubbed fixtures, for the version in use.
+finish_version() {
   local dest="$OUT/fixtures/claude-code/$VERSION"
+  perl "$WORK/bin/observations.pl" "$OBS" > "$KEEP/observations.json"
   if SCRUB_HOME="$HOME" SCRUB_WORK="$WORK" SCRUB_TMP="$TMP_MADE" SCRUB_OUT="$OUT" SCRUB_USER="$(id -un)" \
-    SCRUB_FULLNAME="$(id -F 2>/dev/null)" \
-    SCRUB_HOSTS="$(hostname; hostname -s; scutil --get ComputerName 2>/dev/null; scutil --get LocalHostName 2>/dev/null)" \
-    perl "$WORK/bin/scrub.pl" "$KEEP" "$dest/begin-on-arrival"; then
-    if [ ! -d "$REPO/src-tauri/tests/fixtures/claude-code/$VERSION" ]; then printf '%s\n' "$VERSION" > "$dest/SYNTHETIC"; fi
+    SCRUB_VALUES="$OUT/raw/personal-values.tsv" perl "$WORK/bin/scrub.pl" "$KEEP" "$dest/begin-on-arrival"; then
     DONE_VERSIONS="${DONE_VERSIONS:-} $VERSION"
   else
-    rm -rf "$dest"
+    remove "$dest"
+    FAILED_VERSIONS="${FAILED_VERSIONS:-} $VERSION"
     say "Claude Code $VERSION: something personal survived the scrubber, so no fixtures were written for it (raw/ has the captures)."
+  fi
+}
+
+# floor_bin: FLOOR_BIN, given, or installed with npm once you agree.
+floor_bin() {
+  [ -n "$FLOOR_BIN" ] && return
+  if ! command -v npm >/dev/null; then
+    say "Claude Code $FLOOR (the floor) isn't available: install npm, or pass --floor-bin, and run with --only floor."
+    return
+  fi
+  say "Claude Code $FLOOR, Octopush's floor, isn't installed here."
+  printf '%s\n' "  npm can install the official @anthropic-ai/claude-code@$FLOOR package from the npm registry" \
+    "  into this run's temporary folder ($WORK/floor), which is removed when the script ends." \
+    "  Nothing else on this Mac changes." > /dev/tty
+  if [ "$(yn "Install it there?")" != yes ]; then
+    say "Not installed: the floor is skipped. Pass --floor-bin, or run again with --only floor."
+    return
+  fi
+  if npm install --no-audit --no-fund --prefix "$WORK/floor" "@anthropic-ai/claude-code@$FLOOR" > "$OUT/raw/npm-floor.log" 2>&1; then
+    FLOOR_BIN="$WORK/floor/node_modules/.bin/claude"
+  else
+    say "npm couldn't install it (raw/npm-floor.log says why): the floor is skipped."
   fi
 }
 
@@ -823,30 +1172,44 @@ run_version() {
 
 say "Octopush: begin on arrival, slice 1. Output goes to $OUT"
 [ -n "$INHERITED" ] && say "This shell carried Octopush's markers ($INHERITED ); they are unset for this run."
-[ -n "$OCTOPUSH_MCP_BIN" ] || say "octopush-mcp wasn't found (set OCTOPUSH_MCP to its path); the MCP steps use a stand-in server in its place."
 
-CURRENT_VERSION=$("$CURRENT_BIN" --version 2>/dev/null < /dev/null | sed -n 's/^\([0-9][0-9.]*\).*/\1/p' | head -n 1)
-if [ "$ONLY" != floor ]; then run_version "$CURRENT_BIN"; fi
+if [ "$ONLY" != floor ] || [ "$CURRENT_VERSION" = "$FLOOR" ]; then add_version "$CURRENT_VERSION" "$CURRENT_BIN"; fi
 if [ "$ONLY" != current ] && [ "$CURRENT_VERSION" != "$FLOOR" ]; then
-  if [ -z "$FLOOR_BIN" ] && command -v npm >/dev/null; then
-    say "Installing Claude Code $FLOOR (the floor) into the temporary folder with npm..."
-    npm install --silent --no-audit --no-fund --prefix "$WORK/floor" "@anthropic-ai/claude-code@$FLOOR" > /dev/null 2>&1 &&
-      FLOOR_BIN="$WORK/floor/node_modules/.bin/claude"
-  fi
+  floor_bin
   if [ -n "$FLOOR_BIN" ] && [ -x "$FLOOR_BIN" ]; then
-    run_version "$FLOOR_BIN"
-  else
-    say "Claude Code $FLOOR (the floor) isn't available: install npm, or pass --floor-bin, and run with --only floor."
+    FV=$(version_of "$FLOOR_BIN")
+    if [ -z "$FV" ]; then say "Can't read the version of $FLOOR_BIN: skipped."
+    elif [ "$FV" = "$CURRENT_VERSION" ]; then say "$FLOOR_BIN is $FV, the version already run: skipped."
+    else
+      [ "$FV" = "$FLOOR" ] || say "$FLOOR_BIN is Claude Code $FV, not the floor ($FLOOR); it is recorded as $FV."
+      add_version "$FV" "$FLOOR_BIN"
+    fi
   fi
 fi
+[ $NV -gt 0 ] || { say "No Claude Code version to run."; exit 1; }
 
-if [ -n "${DONE_VERSIONS:-}" ]; then
-  # shellcheck disable=SC2086
-  perl "$WORK/bin/addendum.pl" "$OUT/fixtures/claude-code" $DONE_VERSIONS > "$OUT/addendum.md"
+i=0; while [ $i -lt $NV ]; do use_version $i; probe_version; i=$((i + 1)); done
+local_off_last
+
+# The person's own values, from every signed-in auth status this run saw, for the scrubber.
+VALUES_FULLNAME="$(id -F 2>/dev/null)" \
+  VALUES_HOSTS="$(hostname; hostname -s; scutil --get ComputerName 2>/dev/null; scutil --get LocalHostName 2>/dev/null)" \
+  perl "$WORK/bin/personal-values.pl" "$WORK/auth-signed-in.json" "$OUT"/raw/*/auth-status/claude-ai.json > "$OUT/raw/personal-values.tsv"
+i=0; while [ $i -lt $NV ]; do use_version $i; finish_version; i=$((i + 1)); done
+
+if [ -z "${DONE_VERSIONS:-}" ]; then
+  say "No version produced fixtures. Everything that was captured is in $OUT/raw"
+  exit 1
 fi
+# shellcheck disable=SC2086
+perl "$WORK/bin/addendum.pl" "$OUT/fixtures/claude-code" $DONE_VERSIONS > "$OUT/addendum.md"
 say "Done. Everything is in $OUT"
 printf '  fixtures/claude-code/   scrubbed, ready to commit:\n' > /dev/tty
 printf '      cp -R "%s/fixtures/claude-code/." src-tauri/tests/fixtures/claude-code/\n' "$OUT" > /dev/tty
+printf '    then check them against your own values (names, e-mail, organization, hosts) before committing:\n' > /dev/tty
+printf '      OCTOPUSH_VERIFY_PERSONAL_VALUES="%s/raw/personal-values.tsv" cargo test --manifest-path src-tauri/Cargo.toml begin_on_arrival\n' "$OUT" > /dev/tty
 printf '  addendum.md             the observations, one column per version, for the spec'"'"'s §16\n' > /dev/tty
-printf '  raw/                    unscrubbed captures: never commit them, delete them when done\n' > /dev/tty
+printf '  raw/                    unscrubbed captures and your own values: never commit them, delete them when done\n' > /dev/tty
 echo "$OUT"
+if [ -n "${FAILED_VERSIONS:-}" ]; then exit 3; fi
+exit 0

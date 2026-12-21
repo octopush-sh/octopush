@@ -1270,14 +1270,23 @@ contract tests read them. Slices 2 and 3 are not built on a placeholder.
   each question below and asks before each step. What it runs and asks is in the README beside
   it. It reads and writes nothing of Claude Code's own and observes Claude Code only through its
   commands, hooks in throwaway projects and the terminal. It never touches the real `~/.ssh` or
-  `~/.octopush/settings.json`: the read questions are asked of stand-ins in a throwaway home.
+  `~/.octopush/settings.json`: the read questions are asked of stand-ins in a throwaway home. It
+  refuses to start while a variable routes Claude Code around the claude.ai sign-in
+  (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_OAUTH_TOKEN`,
+  `CLAUDE_CODE_USE_*`), without that sign-in, or below the floor. Every session it starts is in
+  the asking mode, except the crew-like `-p` stage, which runs in `dontAsk` with only the tools
+  its probes need allowed; none skips permission checks. The one step that needs Claude Code's
+  "Enable Remote Control for all sessions" runs last, once for both versions, says first what
+  that setting does, and ends only when the owner says it is off again; an exit before that
+  prints how to turn it off.
 - **The begin line's candidates** (section 6.4) are in `src-tauri/tests/begin-on-arrival/begin-lines.tsv`.
   The script and the contract tests both read that file, so the line the script proves is the
   line the tests check.
 - **The environment question** (section 4.1, rule 2) is answered by a small reporter that Claude
-  Code starts as its `octopush` MCP server. The reporter writes which of `OCTOPUSH_TERMINAL_ID`
-  and `OCTOPUSH_AGENT` it saw, then `exec`s the installed `octopush-mcp` with that same
-  environment. If `octopush-mcp` isn't found, it runs a stand-in instead.
+  Code starts as a stdio MCP server, the way it starts `octopush-mcp`. The reporter writes which of
+  `OCTOPUSH_TERMINAL_ID` and `OCTOPUSH_AGENT` it saw, then becomes a stand-in server whose tools
+  do nothing. The real `octopush-mcp` never runs: what a server inherits from Claude Code doesn't
+  depend on which server it is.
 - **Contract tests** (`claude_code_contract.rs`, all running now):
   - every candidate keeps the message, the name and `--permission-mode default`, and passes
     none of the permissive flags. Briefs that start with `-`, `/`, `!` or `@`, quotes,
@@ -1293,19 +1302,32 @@ contract tests read them. Slices 2 and 3 are not built on a placeholder.
     byte for byte, its file is gone, the begin variables are unset, and nothing in the brief
     runs;
   - the script asks every question and never names Claude Code's state or a secret outside its
-    stand-in home;
+    stand-in home; it names no permissive mode or flag, every session it starts names its mode,
+    and the stage gets only the stand-in server; the auto-connect step comes after every probe,
+    loops until the setting is off and warns on any exit before; and it refuses a routed
+    sign-in before it starts anything;
   - the script records nothing that hangs on what it observes: it runs `auth status` with the
-    app's own arguments (`--json`), its all-tools hook refuses MCP calls too (so no call reaches
-    `octopush-mcp` if the `mcp__.*` matcher matches nothing), and a read question whose run
-    failed is recorded as inconclusive, never as "not read";
+    app's own arguments (`--json`), its all-tools hook refuses MCP calls too (so the refusal
+    doesn't depend on the `mcp__.*` matcher), only a read run's result line can make it
+    inconclusive (a refused read, whose `tool_result` carries `is_error`, reads as "needed
+    permission"; shown on the shape of `2.1.326/stream-json/result-with-denials.jsonl`), and a
+    sub-agent is credited with a call only when the output shows it with a
+    `parent_tool_use_id`. These run the script's own Perl helpers;
+  - the scrubber replaces the person's own values by value, wherever they stand (an
+    organization's name nested in `auth status`, on a kept Remote Control line, a given name in
+    "Welcome back"), keeps file names such as `settings.local.json`, and writes nothing for a
+    file it can't clean;
   - once recordings exist: every question has an answer at each recorded version. The chosen
     line delivered the message whole, in `default` mode, under its name. Every recorded MCP
     `PreToolUse` payload names its tool, carries its input and is refused by `ship_guard`.
     Every `auth status` kind reads through the production parser
     (`parse_claude_logged_in`). No fixture
-    holds an e-mail, an account or organization, a home or temporary path (also in the
-    dash-encoded form a `transcript_path` uses), a host name, a session id, an id or a URL
-    other than the synthetic ones.
+    holds an e-mail, an account or organization (nested too), a home or temporary path (also in
+    the dash-encoded form a `transcript_path` uses), a host name, a session, tool, message,
+    request or environment id, or a URL other than the synthetic ones, nor, when
+    `OCTOPUSH_VERIFY_PERSONAL_VALUES` points at the run's `raw/personal-values.tsv`, any of the
+    owner's own values. A version folder that holds only these observations is not taken for a
+    recording, so it needs no `SYNTHETIC` marker.
 
 ### 16.2 Observations
 

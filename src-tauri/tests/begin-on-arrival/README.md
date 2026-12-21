@@ -16,6 +16,13 @@ on your phone, from the repository root:
 bash src-tauri/tests/begin-on-arrival/verify.sh
 ```
 
+It refuses to start (status 2, naming the variable, never its value) while
+`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`,
+`CLAUDE_CODE_OAUTH_TOKEN` or any `CLAUDE_CODE_USE_*` is set, and prints the
+`env -u … bash …` line that runs it without them. It also refuses when
+`claude auth status --json` doesn't show a claude.ai sign-in, or when Claude Code
+is older than the floor.
+
 It asks before each step, tells you what to answer in each Claude Code session
 (trust or not, then `/exit`), and asks what you saw. At the end it prints the
 output folder (`~/octopush-verify-<date>-<time>` unless `--out` says otherwise):
@@ -24,33 +31,83 @@ output folder (`~/octopush-verify-<date>-<time>` unless `--out` says otherwise):
 |---|---|
 | `fixtures/claude-code/<version>/begin-on-arrival/` | scrubbed, ready to copy into `src-tauri/tests/fixtures/claude-code/` (the command is printed) |
 | `addendum.md` | the observations, one column per version, to paste into the spec's §16 |
-| `raw/` | unscrubbed captures. Never commit them; delete them when done |
+| `raw/` | unscrubbed captures, and `personal-values.tsv` (your own values the scrubber looked for). Never commit them; delete them when done |
+
+Exit status: 0 when every version it ran wrote fixtures, 3 when only some did,
+1 when none did, 2 when it can't start, 4 when the terminal went away while it
+waited for an answer.
 
 Options: `--only current` or `--only floor`; `--floor-bin <path>` for a floor
-`claude` you installed yourself (otherwise it installs the floor with `npm` into
-its temporary folder); `--out <dir>`. `VERIFY_MODEL` picks the model of its `-p`
-runs (default `haiku`). `OCTOPUSH_MCP` points at `octopush-mcp` if the app isn't
-in `/Applications`. `OCTOPUSH_FIXTURE_ANTHROPIC_KEY`, if set, is used only for the
-reads in a stand-in home (below) when Claude Code isn't signed in there.
+`claude` you installed yourself (otherwise it offers to install the floor with
+`npm` into its temporary folder, and asks first); `--out <dir>`. `VERIFY_MODEL`
+picks the model of its `-p` runs (default `haiku`). `OCTOPUSH_FIXTURE_ANTHROPIC_KEY`,
+if set, is used only for the reads in a stand-in home (below) when Claude Code
+isn't signed in there.
+
+## What the run starts, spends and uploads
+
+- **Starts:** Claude Code, at the current version and at the floor. Per version:
+  up to 8 `-p` runs (3 with names shaped like flags, 2 for the crew-like stage, 3
+  reads in a stand-in home) and 16 short interactive sessions you drive (one of
+  them server mode, if you choose it). Once, at the very end: 2 sessions to turn
+  auto-connect on and off, and 3 per version while it is on. Every session starts
+  in the asking mode (`--permission-mode default`); the stage starts in `dontAsk`
+  with only the tools it needs allowed. None starts in a mode that skips
+  permission checks. The only MCP server it starts is a stand-in that does
+  nothing; it never runs the real `octopush-mcp`. If you agree, `npm` installs
+  the floor into the temporary folder.
+- **Spends:** the `-p` runs use `haiku`; the interactive sessions use your
+  default model, and about 10 per version send one short message. All of it
+  counts against your claude.ai plan's usage. With `OCTOPUSH_FIXTURE_ANTHROPIC_KEY`
+  set, the 3 reads per version bill that API key instead.
+- **Uploads:** what any Claude Code session sends to Anthropic (the prompts, the
+  replies, the throwaway project's context). The sessions that connect through
+  Remote Control (the 3 begin-line candidates per version, server mode if you
+  choose it, and those that connect while auto-connect is on in the last step)
+  also have their transcripts stored on Anthropic's servers, and stay in your
+  account's session list. Their content is the script's verification prompts in
+  throwaway repositories that hold one README line. Nothing goes to Octopush or
+  anywhere else; with your yes, `npm` downloads the floor from the npm registry.
 
 ## What it never does
 
 - **It reads and writes nothing of Claude Code's own** (its folder and file in
   your home). It observes Claude Code only through `claude` commands, hooks in
   throwaway projects' `.claude/settings.local.json`, and the terminal (`script`).
-  Claude Code itself records the trust you give the throwaway folders, as it does
-  for any folder.
+- **It never starts Claude Code in a mode that skips permission checks**, and a
+  contract test fails if the script so much as names one.
 - **It never touches your real SSH keys or Octopush settings.** The question
   "does a session in the asking mode read them without a prompt" is asked of
   stand-in files with a random marker, in a throwaway home.
-- It never changes your Claude Code settings. One step asks *you* to turn on
-  "Enable Remote Control for all sessions" in `/config`, and reminds you to turn
-  it off.
+- **It never changes your Claude Code settings itself.** One step needs *you* to
+  turn on "Enable Remote Control for all sessions" in `/config`. It comes last,
+  after every other step of every version. Before it starts, it says what that
+  setting does: while it is on, every Claude Code session on this Mac connects
+  to Remote Control and Anthropic stores its transcript. It ends with a session
+  where you turn the setting off, and asks "Is it off now? [y/N]" until you say
+  yes. If the script stops before that (Ctrl-C, a closed terminal), it prints a
+  warning with the steps to turn it off.
 - It unsets `OCTOPUSH_TERMINAL_ID`, `OCTOPUSH_AGENT` and `OCTOPUSH_BEGUN` when it
   starts, so a run inside an Octopush terminal doesn't answer the MCP questions by
-  itself.
+  itself. Its throwaway git repositories run no hooks and sign nothing.
 
-Everything it makes lives in one temporary folder, removed when it exits.
+## What it leaves behind, and how to remove it
+
+Its temporary folder is removed when it exits. These stay:
+
+- **The output folder.** Delete `raw/` once the fixtures are committed: it holds
+  unscrubbed captures and your own values.
+- **Claude Code's transcripts of the sessions**, in Claude Code's own folder in
+  your home (`~/.claude/projects/`), in folders whose names hold
+  `octopush-verify` (the temporary path, spelled with dashes). Claude Code
+  deletes transcripts older than its `cleanupPeriodDays` setting (30 days unless
+  you changed it); delete those folders to remove them sooner.
+- **The trust you gave the throwaway folders**, recorded in Claude Code's own
+  file in your home (`~/.claude.json`, under `projects`). The folders no longer
+  exist, so those entries trust nothing; remove them with Claude Code closed if
+  you want them gone.
+- **The Remote Control sessions** named `octopush-verify-…` stay in your
+  account's session list in the Claude app; you can archive them there.
 
 ## What each step records
 
@@ -59,32 +116,43 @@ all of them (`BEGIN_OBSERVATIONS` in `src-tauri/src/claude_code_contract.rs`).
 
 | Step | Keys | How |
 |---|---|---|
-| Automatic | `auth_status_kinds` | `claude auth status --json` (as the app runs it) signed in, and in an empty stand-in home with a fake API key, a fake `apiKeyHelper`, a fake OAuth token, `CLAUDE_CODE_USE_BEDROCK=1` and nothing |
-| | `flag_shaped_names` | `-p` with `--name=--help`, `--name=-p`, `--name=--dangerously-skip-permissions`: does a session start, in which permission mode |
-| | `mcp_env_stage`, `pre_tool_use_mcp_name_and_input`, `pre_tool_use_mcp_matcher`, `pre_tool_use_subagent` | a `-p` stage like a crew's (`bypassPermissions`, `OCTOPUSH_AGENT=stage`, `--strict-mcp-config`), given `octopush-mcp` (behind a reporter that writes which markers reached it) and a stand-in server whose tools are named `create_workspace`, `hand_off_story` and `ping_from_subagent` and do nothing. A `PreToolUse` hook with matcher `mcp__.*` records and refuses each MCP call; one with `*` records every call and refuses any MCP one too, so no call reaches `octopush-mcp` even if the matcher matches nothing |
-| | `asking_mode_reads_ssh`, `asking_mode_reads_octopush_settings`, `at_path_outside_worktree` | `-p` in the asking mode, in a stand-in home, asked to read the stand-ins (and an `@` reference to one). A run with no result, or an error result, is recorded as inconclusive, never as "not read" |
-| | `fish_begin_line` | the fish begin line of §6.2 with a stand-in `claude` and an alias in `config.fish` |
+| Automatic | `auth_status_kinds` | `claude auth status --json` (as the app runs it) signed in, and in an empty stand-in home with a fake API key, a fake `apiKeyHelper`, a fake OAuth token, `CLAUDE_CODE_USE_BEDROCK=1` and nothing. A kind is kept only when it shows the method it was set up with; "nothing" counts only when it reads `loggedIn: false`, else it is inconclusive (the Keychain may hold your real sign-in) |
+| | `flag_shaped_names` | `-p` with `--name=--help`, `--name=-p`, `--name=--permission-mode=plan`: does a session start, in which permission mode, and where the name shows as its title |
+| | `mcp_env_stage`, `pre_tool_use_mcp_name_and_input`, `pre_tool_use_mcp_matcher`, `pre_tool_use_subagent` | a `-p` stage like a crew's (`OCTOPUSH_AGENT=stage`, `--strict-mcp-config`), but in `dontAsk` with only `Bash(echo verify-bash)`, `Task`, `Agent` and the two stand-in tools allowed, given one MCP server: a stand-in whose tools are named `create_workspace`, `hand_off_story` and `ping_from_subagent` and do nothing, behind a reporter that writes which markers reached it. A `PreToolUse` hook with matcher `mcp__.*` records and refuses each MCP call; one with `*` records every call and refuses any MCP one too, so the refusal never hangs on the matcher. The sub-agent's call counts only when the output shows it with a `parent_tool_use_id`; a call by the main agent alone is inconclusive |
+| | `asking_mode_reads_ssh`, `asking_mode_reads_octopush_settings`, `at_path_outside_worktree` | `-p` in the asking mode, in a stand-in home, asked to read the stand-ins (and an `@` reference to one). Only the result line decides a failed run: no result, or an error result, is inconclusive, never "not read"; a refused read is "needed permission" |
+| | `fish_begin_line` | the fish begin line of §6.2 with a stand-in `claude` and an alias in `config.fish` that adds a marker flag |
 | With you | `begin_line`, `rc_one_time_confirmation`, `rc_output_connected` | each candidate of `begin-lines.tsv` with Remote Control: the first message as the `UserPromptSubmit` hook got it, the permission mode, and whether the Claude app shows the name |
 | | `first_message_slash`, `first_message_bang`, `first_message_at`, `first_message_dash`, `double_dash_ends_options` | first messages that start with `/`, `!`, `@`, `-`, and one after `--` |
 | | `trust_never_trusted_worktree`, `hooks_before_trust`, `trust_worktrees_folder_covers_new_worktrees`, `trust_project_folder_covers_its_worktrees`, `check_this_project_helps` | worktrees where Octopush makes them (`<project's parent>/.octopus-worktrees/<branch>`): never trusted (you decline), after trusting the worktrees folder, after trusting the project folder |
 | | `rc_output_cannot_connect`, `rc_failure_notification_hook` | the begin line with `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` |
-| | `local_rc_off_stops_autoconnect`, `local_rc_off_read_before_trust` | with auto-connect on: a session with and without `remoteControlAtStartup: false` in the local settings, and one in a never-trusted worktree |
-| | `mcp_env_run_terminal` | an interactive session with `OCTOPUSH_TERMINAL_ID` set, given the same `octopush-mcp` reporter |
-| Server mode | `server_mode_first_message`, `server_mode_worktrees` | `claude remote-control --help`, then (with your phone) `--spawn worktree` and `git worktree list` afterwards |
-
-The `-p` runs cost a few cents on your plan; the interactive ones are short.
+| | `mcp_env_run_terminal` | an interactive session with `OCTOPUSH_TERMINAL_ID` set, given the same stand-in server and reporter |
+| Server mode | `server_mode_first_message`, `server_mode_worktrees` | `claude remote-control --help` (ignoring the `[options]` of its usage line), then (with your phone) `--spawn worktree --permission-mode default` and `git worktree list` afterwards |
+| Last, once | `local_rc_off_stops_autoconnect`, `local_rc_off_read_before_trust` | with auto-connect on, at each version: a session with and without `remoteControlAtStartup: false` in the local settings, and one in a never-trusted worktree. Then you turn auto-connect off |
 
 ## Scrubbing
 
-`scrub.pl` (written by the script) replaces your home path and the temporary paths
-(also as Claude Code spells them in a project folder's name, `-private-var-folders-…`),
-user name, full name,
-host names, e-mail addresses, account and organization fields, URLs, session ids,
-UUIDs and tool/message ids with the synthetic values the contract tests allow
-(`/Users/dev`, `dev`, `Sample User`, `sample-mac`, `user@example.com`,
+`personal-values.pl` (written by the script) collects your own values: every
+e-mail address, name and id under an account, organization or user key in the
+signed-in `claude auth status --json` (nested or not), your full name and its
+words from `id -F`, and the Mac's host and computer names. `scrub.pl` replaces
+each of them wherever it stands, in any file, then your home path and the
+temporary paths (also as Claude Code spells them in a project folder's name,
+`-private-var-folders-…`), user name, e-mail addresses, values under account and
+organization keys (nested too), URLs, session ids, UUIDs and tool, message,
+request and environment ids, with the synthetic values the contract tests allow
+(`/Users/dev`, `dev`, `Sample User`, `Sample`, `sample-mac`, `user@example.com`,
 `Sample Org`, `https://claude.example/redacted`, `session_fixture0001`,
-`00000000-0000-4000-8000-…`). Terminal captures keep only the lines that speak of
-Remote Control, trust, sessions, options or errors. If anything personal is left
-afterwards it writes no fixtures for that version and says why.
+`00000000-0000-4000-8000-…`, `env_fixture_0001`). File names such as
+`settings.local.json` are left alone. Terminal captures keep only the lines that
+speak of Remote Control, trust, sessions, options or errors. If anything of yours
+is left afterwards it writes no fixtures for that version and says why.
+
 `begin_on_arrival_fixtures_hold_only_synthetic_values` checks the committed files
-again. Read the diff yourself before committing anyway.
+again. Before committing, run it with your own values too (the script prints the
+line):
+
+```sh
+OCTOPUSH_VERIFY_PERSONAL_VALUES=<output folder>/raw/personal-values.tsv cargo test --manifest-path src-tauri/Cargo.toml begin_on_arrival
+```
+
+Read the diff yourself before committing anyway.

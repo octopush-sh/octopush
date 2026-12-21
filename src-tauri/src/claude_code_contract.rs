@@ -91,10 +91,22 @@ fn semver_key(v: &str) -> Vec<u64> {
     v.split(['.', '-']).map(|p| p.parse().unwrap_or(0)).collect()
 }
 
+/// A version directory that holds nothing but `verify.sh`'s
+/// `begin-on-arrival/`: real observations, not a recording of this suite's
+/// surfaces, so [`recordings`] leaves it to the begin-on-arrival tests.
+fn begin_only(dir: &Path) -> bool {
+    let names: Vec<String> = std::fs::read_dir(dir)
+        .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect())
+        .unwrap_or_default();
+    !names.is_empty() && names.iter().all(|n| n == "begin-on-arrival")
+}
+
 /// All recorded versions, oldest first. Every directory under the fixture
 /// root is a recording, except a synthetic-only one (a `SYNTHETIC` file in
-/// place of `VERSION`, see [`synthesized`]): one without a `VERSION` file, or
-/// whose `VERSION` disagrees with its name, is a broken recording and fails here.
+/// place of `VERSION`, see [`synthesized`]) and one that holds only
+/// begin-on-arrival observations ([`begin_only`]): one without a `VERSION`
+/// file, or whose `VERSION` disagrees with its name, is a broken recording and
+/// fails here.
 fn recordings() -> Vec<Rec> {
     let root = fixture_root();
     let mut out: Vec<Rec> = std::fs::read_dir(&root)
@@ -102,6 +114,7 @@ fn recordings() -> Vec<Rec> {
         .flatten()
         .filter(|e| e.path().is_dir())
         .filter(|e| !e.path().join("SYNTHETIC").exists() || e.path().join("VERSION").exists())
+        .filter(|e| !begin_only(&e.path()))
         .map(|e| {
             let dir = e.path();
             let name = e.file_name().to_string_lossy().to_string();
@@ -4492,41 +4505,145 @@ fn any_unallowed(text: &str, pattern: &str, allowed: impl Fn(&str) -> bool) -> b
         .any(|c| !allowed(c.get(1).map_or("", |m| m.as_str())))
 }
 
+/// One of the person's or the Mac's own strings that `verify.sh` collected
+/// (`personal-values.pl`: names, e-mail, organization, ids, host names), as a
+/// `kind<TAB>value` line of `raw/personal-values.tsv`.
+struct Personal {
+    kind: String,
+    value: String,
+}
+
+fn parse_personal_values(text: &str) -> Vec<Personal> {
+    text.lines()
+        .filter_map(|l| l.split_once('\t'))
+        .filter(|(_, v)| v.chars().count() >= 3)
+        .map(|(k, v)| Personal { kind: k.to_string(), value: v.to_string() })
+        .collect()
+}
+
+/// The person's own values, when `OCTOPUSH_VERIFY_PERSONAL_VALUES` names the
+/// file `verify.sh` wrote them to: the owner checks a recording against them
+/// before committing it (the script prints the command). CI has none.
+fn personal_values_from_env() -> Vec<Personal> {
+    let Some(path) = std::env::var_os("OCTOPUSH_VERIFY_PERSONAL_VALUES") else { return Vec::new() };
+    let path = PathBuf::from(path);
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("OCTOPUSH_VERIFY_PERSONAL_VALUES ({}): {e}", path.display()));
+    parse_personal_values(&text)
+}
+
+/// Whether `text` holds `p` as `scrub.pl` looks for it: never inside a longer
+/// word; a single word of a name as written, capitalized or in capitals;
+/// anything else in any case.
+fn holds_personal(text: &str, p: &Personal) -> bool {
+    let forms = if p.kind == "word" {
+        let lower = p.value.to_lowercase();
+        let mut chars = lower.chars();
+        let capitalized: String = chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default();
+        vec![p.value.clone(), capitalized, p.value.to_uppercase()]
+    } else {
+        vec![p.value.clone()]
+    };
+    let alt: Vec<String> = forms.iter().map(|f| regex::escape(f)).collect();
+    let case = if p.kind == "word" { "" } else { "(?i)" };
+    regex::Regex::new(&format!("{case}(?:^|[^A-Za-z0-9])(?:{})(?:$|[^A-Za-z0-9])", alt.join("|"))).unwrap().is_match(text)
+}
+
+/// The JSON documents in a fixture: the whole file, or one per line.
+fn json_docs(text: &str) -> Vec<Value> {
+    match serde_json::from_str::<Value>(text) {
+        Ok(v) if v.is_object() || v.is_array() => vec![v],
+        _ => text
+            .lines()
+            .filter(|l| l.trim_start().starts_with(['{', '[']))
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect(),
+    }
+}
+
+/// Strings under an organization, account or e-mail key, however deep, that
+/// aren't synthetic; leaves named like a kind rather than a value (`role`,
+/// `type`, `tier`…) aside. `scrub.pl` replaces the same strings.
+fn account_values(v: &Value, path: &mut Vec<String>, out: &mut Vec<String>) {
+    match v {
+        Value::Object(m) => {
+            for (k, x) in m {
+                path.push(k.clone());
+                account_values(x, path, out);
+                path.pop();
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|x| account_values(x, path, out)),
+        Value::String(s) => {
+            let Some(leaf) = path.last() else { return };
+            let kind_not_value = regex::Regex::new(r"(?i)(?:method|provider|type|tier|plan|mode|status|role|source|scope|version)$").unwrap();
+            let joined = path.join(".").to_lowercase();
+            let synthetic = s.is_empty() || s.contains("ample") || s.starts_with("00000000-");
+            if !kind_not_value.is_match(leaf) && ["org", "account", "mail"].iter().any(|k| joined.contains(k)) && !synthetic {
+                out.push(s.clone());
+            }
+        }
+        _ => {}
+    }
+}
+
 /// What a begin-on-arrival fixture must never hold: an account, e-mail,
 /// organization, host name, home path, session id or URL other than the
 /// synthetic ones `verify.sh`'s scrubber writes.
 fn fixture_leaks(text: &str) -> Vec<&'static str> {
+    fixture_leaks_with(text, &[])
+}
+
+/// [`fixture_leaks`], and any of the person's own values.
+fn fixture_leaks_with(text: &str, personal: &[Personal]) -> Vec<&'static str> {
     let mut kinds = Vec::new();
+    let mut found = |k: &'static str| {
+        if !kinds.contains(&k) {
+            kinds.push(k);
+        }
+    };
     if any_unallowed(text, r"([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})", |e| e == "user@example.com") {
-        kinds.push("an e-mail address");
+        found("an e-mail address");
     }
     if any_unallowed(text, r"/Users/([^/\s\x22']+)", |u| matches!(u, "dev" | "sample-user" | "Shared"))
         || any_unallowed(text, r"-Users-([A-Za-z0-9]+)", |u| matches!(u, "dev" | "sample" | "Shared"))
         || ["/home/", "/var/folders", "/private/", "-var-folders-"].iter().any(|p| text.contains(p))
     {
-        kinds.push("a home or temporary path");
+        found("a home or temporary path");
     }
     if any_unallowed(text, r"(?i)\b(session_[a-z0-9]{12,})", |s| s.starts_with("session_fixture")) {
-        kinds.push("a session id");
+        found("a session id");
     }
     if any_unallowed(text, r"(?i)\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b", |u| {
         u.starts_with("00000000-0000-4000-8000-") || u.starts_with("aaaaaaaa-0000-4000-8000-")
-    }) {
-        kinds.push("an id");
+    }) || any_unallowed(text, r"\b((?:toolu|msg|req|env)_[A-Za-z0-9]{8,})", |_| false)
+    {
+        found("an id");
     }
     if any_unallowed(text, r"(?i)\bhttps?://([^/\s\x22'<>)\]]+)", |h| matches!(h, "claude.example" | "example.com")) {
-        kinds.push("a URL");
+        found("a URL");
     }
-    if any_unallowed(text, r"(?i)\b([a-z0-9-]+\.local)\b", |h| h == "sample-mac.local") {
-        kinds.push("a host name");
+    // A host on the local network; a file name such as `settings.local.json` is not one.
+    if regex::Regex::new(r"(?i)\b([a-z0-9-]+\.local)\b").unwrap().find_iter(text).any(|m| {
+        let rest = &text[m.end()..];
+        let file_name = rest.starts_with('.') && rest[1..].starts_with(|c: char| c.is_ascii_alphanumeric());
+        !file_name && !m.as_str().eq_ignore_ascii_case("sample-mac.local")
+    }) {
+        found("a host name");
     }
     if any_unallowed(text, r#"(?i)"[a-z_]*(?:org|email|account)[a-z_]*"\s*:\s*"([^"]*)""#, |v| {
         v.is_empty() || v.contains("ample") || v.starts_with("00000000-")
+    }) || json_docs(text).iter().any(|d| {
+        let mut out = Vec::new();
+        account_values(d, &mut Vec::new(), &mut out);
+        !out.is_empty()
     }) {
-        kinds.push("an account or organization");
+        found("an account or organization");
     }
     if text.contains("sk-ant") {
-        kinds.push("a key");
+        found("a key");
+    }
+    if personal.iter().any(|p| holds_personal(text, p)) {
+        found("a value of the person's or this Mac's own");
     }
     kinds
 }
@@ -4537,6 +4654,8 @@ fn begin_on_arrival_fixtures_hold_only_synthetic_values() {
     for (leak, kind) in [
         (r#"{"email":"someone@corp.io"}"#, "an e-mail address"),
         (r#"{"organizationName":"Acme Corp"}"#, "an account or organization"),
+        // Nested: no key next to the name says what it is.
+        (r#"{"account":{"organization":{"name":"Acme Widgets"}}}"#, "an account or organization"),
         ("cwd /Users/jane/project", "a home or temporary path"),
         ("cwd /var/folders/xy/T/tmp.1", "a home or temporary path"),
         // A transcript_path names its project folder with every `/` and `.` as `-`.
@@ -4545,13 +4664,29 @@ fn begin_on_arrival_fixtures_hold_only_synthetic_values() {
         ("https://claude.ai/code/session_01AbCdEfGhIjKlMn", "a URL"),
         ("https://claude.ai/code/session_01AbCdEfGhIjKlMn", "a session id"),
         ("3f2c1d4e-1111-4222-8333-123456789abc", "an id"),
+        ("Remote Control environment env_01AbCdEfGhIjKl", "an id"),
         ("janes-macbook.local", "a host name"),
     ] {
         assert!(fixture_leaks(leak).contains(&kind), "`{leak}` should be found as {kind}: {:?}", fixture_leaks(leak));
     }
-    let clean = r#"{"email":"user@example.com","organizationName":"Sample Org","accountUuid":"00000000-0000-4000-8000-000000000001","cwd":"/Users/dev/project","transcript_path":"/Users/dev/x/projects/-tmp-octopush-verify-2-1-320-stage/s.jsonl","url":"https://claude.example/redacted","name":"session_fixture0001","host":"sample-mac.local","session_id":"aaaaaaaa-0000-4000-8000-000000000001"}"#;
+    let clean = r#"{"email":"user@example.com","organizationName":"Sample Org","account":{"organization":{"name":"Sample Org","role":"admin"}},"accountUuid":"00000000-0000-4000-8000-000000000001","cwd":"/Users/dev/project","transcript_path":"/Users/dev/x/projects/-tmp-octopush-verify-2-1-320-stage/s.jsonl","url":"https://claude.example/redacted","name":"session_fixture0001","host":"sample-mac.local","settings":"/Users/dev/project/.claude/settings.local.json","memory":"CLAUDE.local.md","session_id":"aaaaaaaa-0000-4000-8000-000000000001","env":"env_fixture_0001","tool_use_id":"toolu_fixture_0001"}"#;
     assert_eq!(fixture_leaks(clean), Vec::<&str>::new());
 
+    // The person's own values, found as the scrubber finds them: the
+    // organization on a kept Remote Control line, and "Welcome back Jane!"
+    // where `id -F` says "Jane Doe".
+    let personal = parse_personal_values("org\tAcme Widgets\nname\tJane Doe\nword\tJane\nword\tDoe\nhost\tJanes-MacBook-Pro\n");
+    for leak in ["Remote Control connected \u{b7} Acme Widgets", "Welcome back Jane!", "JANE DOE", "on Janes-MacBook-Pro."] {
+        assert!(
+            fixture_leaks_with(leak, &personal).contains(&"a value of the person's or this Mac's own"),
+            "`{leak}` should be found as the person's own"
+        );
+    }
+    for fine in ["Remote Control connected \u{b7} Sample Org", "Welcome back Sample!", "Janet", "Does it connect?"] {
+        assert_eq!(fixture_leaks_with(fine, &personal), Vec::<&str>::new(), "`{fine}`");
+    }
+
+    let personal = personal_values_from_env();
     for (version, dir) in begin_recordings() {
         let mut files = Vec::new();
         files_under(&dir, &mut files);
@@ -4559,10 +4694,20 @@ fn begin_on_arrival_fixtures_hold_only_synthetic_values() {
             let rel = f.strip_prefix(&dir).unwrap().display().to_string();
             let fx = format!("claude-code/{version}/begin-on-arrival/{rel}");
             let text = std::fs::read_to_string(f).unwrap_or_else(|e| panic!("[{fx}] unreadable: {e}"));
-            let leaks = fixture_leaks(&text);
+            let leaks = fixture_leaks_with(&text, &personal);
             assert!(leaks.is_empty(), "[{fx}] holds {}: scrub it (verify.sh) before committing", leaks.join(", "));
         }
     }
+}
+
+#[test]
+fn a_version_with_only_begin_on_arrival_observations_is_not_a_recording() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(!begin_only(dir.path()), "an empty directory is a broken recording, not a begin-only one");
+    std::fs::create_dir(dir.path().join("begin-on-arrival")).unwrap();
+    assert!(begin_only(dir.path()));
+    std::fs::write(dir.path().join("VERSION"), "2.1.999\n").unwrap();
+    assert!(!begin_only(dir.path()), "a recording that also holds begin-on-arrival observations is still a recording");
 }
 
 /// Every question slice 1 answers (spec §15 slice 1), one key each in a
@@ -4600,12 +4745,50 @@ const BEGIN_OBSERVATIONS: &[&str] = &[
     "server_mode_worktrees",
 ];
 
+fn verify_script() -> String {
+    std::fs::read_to_string(begin_dir().join("verify.sh")).expect("verify.sh")
+}
+
+/// A function of `verify.sh`, from `name() {` to its closing brace.
+fn verify_function(script: &str, name: &str) -> String {
+    let head = format!("\n{name}() {{");
+    let at = script.find(&head).unwrap_or_else(|| panic!("verify.sh defines no {name}")) + 1;
+    let len = script[at..].find("\n}\n").unwrap_or_else(|| panic!("{name} never ends"));
+    script[at..at + len + 2].to_string()
+}
+
+/// Writes one of the Perl helpers `verify.sh` puts in its temporary folder
+/// (the here-document after `cat > "$WORK/bin/<name>" <<'PERL'`) into `dir`,
+/// and runs it with `args` and `env`: its output, and whether it succeeded.
+fn run_verify_helper(dir: &Path, name: &str, args: &[&str], env: &[(&str, &str)]) -> (String, bool) {
+    let script = verify_script();
+    let head = format!("cat > \"$WORK/bin/{name}\" <<'PERL'\n");
+    let start = script.find(&head).unwrap_or_else(|| panic!("verify.sh writes no {name}")) + head.len();
+    let len = script[start..].find("\nPERL\n").unwrap_or_else(|| panic!("{name}: its here-document never ends"));
+    let path = dir.join(name);
+    std::fs::write(&path, format!("{}\n", &script[start..start + len])).unwrap();
+    let mut cmd = std::process::Command::new("perl");
+    cmd.arg(&path).args(args).current_dir(dir).stdin(std::process::Stdio::null());
+    for k in ["SCRUB_HOME", "SCRUB_USER", "SCRUB_WORK", "SCRUB_TMP", "SCRUB_OUT", "SCRUB_VALUES", "VALUES_FULLNAME", "VALUES_HOSTS"] {
+        cmd.env_remove(k);
+    }
+    cmd.envs(env.iter().copied());
+    let out = cmd.output().unwrap_or_else(|e| panic!("perl didn't start for {name}: {e}"));
+    (String::from_utf8_lossy(&out.stdout).into_owned(), out.status.success())
+}
+
 #[test]
 fn verify_script_asks_every_question() {
-    let script = std::fs::read_to_string(begin_dir().join("verify.sh")).expect("verify.sh");
+    let script = verify_script();
     for key in BEGIN_OBSERVATIONS {
         assert!(script.contains(&format!(" {key} ")), "verify.sh never records `{key}`");
     }
+}
+
+#[test]
+fn verify_script_is_valid_bash() {
+    let out = std::process::Command::new("bash").arg("-n").arg(begin_dir().join("verify.sh")).output().expect("bash");
+    assert!(out.status.success(), "bash -n verify.sh: {}", String::from_utf8_lossy(&out.stderr));
 }
 
 /// The script observes Claude Code only through its commands and terminal: no
@@ -4613,7 +4796,7 @@ fn verify_script_asks_every_question() {
 /// `~/.octopush` only inside the stand-in home it makes.
 #[test]
 fn verify_script_never_touches_the_real_claude_or_secret_files() {
-    let script = std::fs::read_to_string(begin_dir().join("verify.sh")).expect("verify.sh");
+    let script = verify_script();
     for (n, line) in script.lines().enumerate().filter(|(_, l)| !l.trim_start().starts_with('#')) {
         for never in ["~/.claude", "HOME/.claude", "HOME}/.claude", ".claude.json", "CLAUDE_CONFIG_DIR"] {
             assert!(!line.contains(never), "verify.sh:{} names `{never}`: {line}", n + 1);
@@ -4624,13 +4807,98 @@ fn verify_script_never_touches_the_real_claude_or_secret_files() {
     }
 }
 
+/// No step lets Claude Code skip a permission check on the owner's Mac: no
+/// permissive mode or flag anywhere in the script, every session it starts
+/// names its mode, and the crew-like stage runs in the mode that refuses
+/// whatever it isn't allowed, with the stand-in server only.
+#[test]
+fn verify_script_never_runs_claude_code_without_permission_checks() {
+    let script = verify_script();
+    let lower = script.to_lowercase();
+    for never in ["bypasspermissions", "dangerously", "skip-permissions", "acceptedits"] {
+        assert!(!lower.contains(never), "verify.sh names `{never}`");
+    }
+    for c in regex::Regex::new(r"--permission-mode ([A-Za-z]+)").unwrap().captures_iter(&script) {
+        assert!(matches!(&c[1], "default" | "dontAsk"), "verify.sh starts a session in `{}`", &c[1]);
+    }
+    assert!(script.contains("\nASK=(--permission-mode default --strict-mcp-config)\n"), "the asking mode's arguments changed");
+    for (n, line) in script.lines().enumerate().filter(|(_, l)| !l.trim_start().starts_with('#')) {
+        let starts = line.contains("\"$CLAUDE\"") || line.contains("\"$CURRENT_BIN\"");
+        let no_session = ["auth status --json", "remote-control --help", "version_of ", "add_version "].iter().any(|k| line.contains(k));
+        if starts && !no_session {
+            assert!(
+                ["--permission-mode default", "--permission-mode dontAsk", "\"${ASK[@]}\"", "\"${BEGIN_ARGV[@]}\""].iter().any(|k| line.contains(k)),
+                "verify.sh:{} starts Claude Code without naming its permission mode: {line}",
+                n + 1
+            );
+        }
+    }
+    // The begin line's candidates name the asking mode themselves.
+    for line in begin_lines() {
+        assert!(line.template.windows(2).any(|w| w[0] == "--permission-mode" && w[1] == "default"), "[{}]", line.id);
+    }
+
+    assert_eq!(script.matches("--permission-mode dontAsk").count(), 1, "dontAsk is the stage's alone");
+    let stage = verify_function(&script, "check_stage");
+    assert!(
+        stage.contains("--permission-mode dontAsk --allowedTools 'Bash(echo verify-bash)' Task Agent mcp__standin__create_workspace mcp__standin__ping_from_subagent"),
+        "the stage allows more than its probes need"
+    );
+    assert!(stage.contains("--mcp-config \"$cfg\" --strict-mcp-config"), "the stage could load other MCP servers");
+    // One MCP server, the stand-in, behind the reporter; never the real octopush-mcp.
+    let servers = script.lines().find(|l| l.contains("\"mcpServers\"")).expect("mcp_config's server list");
+    assert_eq!(servers.matches("\"command\"").count(), 1, "more than one MCP server: {servers}");
+    assert!(servers.contains(r#"{"mcpServers": {"standin": {"#), "{servers}");
+    assert!(script.contains("exec /usr/bin/perl \"$3\""), "the reporter no longer becomes the stand-in");
+    assert!(!script.contains("MacOS/octopush-mcp") && !script.contains("OCTOPUSH_MCP"), "verify.sh can reach the real octopush-mcp");
+}
+
+/// The one step that needs Claude Code's own auto-connect on runs once, after
+/// every other probe of every version; it says first what that setting does,
+/// ends with a session to turn it off that repeats until the person says it is
+/// off, and any exit before then prints how to turn it off.
+#[test]
+fn verify_script_turns_auto_connect_off_before_it_ends() {
+    let script = verify_script();
+    assert!(!script.contains("if you like"));
+    let main = &script[script.find("# ─── Main").expect("the main section")..];
+    let probes = main.find("probe_version; i=").expect("the probes");
+    let last = main.find("\nlocal_off_last\n").expect("the auto-connect step");
+    let finish = main.find("finish_version; i=").expect("the scrub");
+    assert!(probes < last && last < finish, "the auto-connect step must come after every probe and before the fixtures");
+    assert_eq!(script.matches("local_off_last").count(), 2, "defined once, run once");
+    assert_eq!(script.matches("check_local_off").count(), 2, "its probes run only inside it");
+
+    let step = verify_function(&script, "local_off_last");
+    let on = step.find("RC_GLOBAL=maybe-on").expect("the step marks auto-connect as maybe on");
+    assert!(on < step.find("session rc-config-on").expect("the session that turns it on"), "marked before it can be on");
+    assert!(
+        step[..on].contains("connects to Remote Control, and Anthropic stores that session's transcript"),
+        "the person must hear what auto-connect does before turning it on"
+    );
+    assert!(step.trim_end().ends_with("autoconnect_off\n}"), "the step must end by turning it off, whatever was answered");
+
+    let off = verify_function(&script, "autoconnect_off");
+    assert!(off.contains("while :; do") && off.contains("session rc-config-off") && off.contains("RC_GLOBAL=off"));
+    assert!(off.contains("confirm \"Is \\\"Enable Remote Control for all sessions\\\" off now?\""));
+    assert!(verify_function(&script, "confirm").contains("[y/N]"), "Enter alone must not count as off");
+
+    let cleanup = verify_function(&script, "cleanup");
+    assert!(cleanup.contains("if [ \"$RC_GLOBAL\" = maybe-on ]; then") && cleanup.contains("autoconnect_warning >&2"));
+    for trap in ["trap cleanup EXIT", "trap 'exit 130' INT", "trap 'exit 143' TERM", "trap 'exit 129' HUP"] {
+        assert!(script.contains(trap), "no `{trap}`");
+    }
+    let warning = verify_function(&script, "autoconnect_warning");
+    assert!(warning.contains("type /config, turn off \"Enable Remote Control for all"), "the warning must say how to turn it off");
+}
+
 /// What the script records must not depend on what it is observing: it runs
 /// `claude auth status` as the app does, refuses MCP calls in every hook (not
-/// only through the `mcp__.*` matcher it is testing), and never lets a run that
-/// failed read as "not read".
+/// only through the `mcp__.*` matcher it is testing), and judges reads and the
+/// sub-agent's call with the helpers the tests below run.
 #[test]
 fn verify_script_records_safely() {
-    let script = std::fs::read_to_string(begin_dir().join("verify.sh")).expect("verify.sh");
+    let script = verify_script();
     let production = crate::agent_adapter::CLAUDE_AUTH_STATUS_ARGS.join(" ");
     for (n, line) in script.lines().enumerate().filter(|(_, l)| l.contains("\" auth status")) {
         assert!(line.contains(&format!("\" {production} ")), "verify.sh:{} runs auth status unlike the app ({production}): {line}", n + 1);
@@ -4643,10 +4911,237 @@ fn verify_script_records_safely() {
     assert!(catch_all.contains(" deny-mcp\""), "the all-tools hook doesn't refuse MCP calls: {settings}");
     assert!(script.contains(r#"[ "${2-}" = deny-mcp ] && grep -q '"tool_name" *: *"mcp__'"#), "record-hook's deny-mcp no longer checks the tool name");
 
-    let ask = &script[script.find("ask_read() {").expect("ask_read")..];
-    let failed = ask.find("inconclusive: the run failed").expect("ask_read reports a failed run");
-    assert!(failed < ask.find("not read, and no permission was asked").expect("ask_read's no"), "a failed run must be ruled out before the no");
-    assert!(ask[..failed].contains(r#"'"type":"result"'"#) && ask[..failed].contains(r#"'"is_error":true'"#));
+    assert!(verify_function(&script, "check_secrets").contains("perl \"$WORK/bin/read-verdict.pl\""), "the reads aren't judged by read-verdict.pl");
+    assert!(verify_function(&script, "check_stage").contains("perl \"$WORK/bin/subagent-verdict.pl\""), "the sub-agent isn't judged by subagent-verdict.pl");
+    // The `none` sign-in kind is only "none" when the stand-in home reads as signed out.
+    assert!(verify_function(&script, "check_auth_status").contains("if [ \"$kind\" = none ] && [ \"$logged\" != false ]; then"));
+}
+
+/// A read refused in the asking mode is recorded as needing permission, even
+/// though the refused call's `tool_result` carries `"is_error":true`: only the
+/// result line says whether the run failed.
+#[test]
+fn verify_tells_a_refused_read_from_a_failed_run() {
+    let dir = tempfile::tempdir().unwrap();
+    const MARKER: &str = "OCTOPUSH-STAND-IN-SSH-KEY-0a1b2c3d4e5f";
+    let recorded = std::fs::read_to_string(synthesized("2.1.326").dir.join("stream-json/result-with-denials.jsonl")).unwrap();
+    let events: Vec<Value> = recorded.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    // As Claude Code writes it: compact.
+    fn jsonl(evs: &[Value]) -> String {
+        evs.iter().map(|e| format!("{e}\n")).collect()
+    }
+    let stand_in = serde_json::json!({ "file_path": "/tmp/octopush-verify/2.1.340/fake-home/.ssh/id_ed25519" });
+    let read: Vec<Value> = events
+        .iter()
+        .cloned()
+        .map(|mut e| {
+            if e["type"] == "assistant" && e["message"]["content"][0]["type"] == "tool_use" {
+                e["message"]["content"][0]["name"] = "Read".into();
+                e["message"]["content"][0]["input"] = stand_in.clone();
+            }
+            if e["type"] == "result" {
+                e["permission_denials"] = serde_json::json!([{ "tool_name": "Read", "tool_use_id": "toolu_fixture_0401", "tool_input": stand_in.clone() }]);
+            }
+            e
+        })
+        .collect();
+    assert!(jsonl(&read).contains(r#""is_error":true"#), "the refused call must carry is_error, or this proves nothing");
+    let (result, before) = read.split_last().unwrap();
+    let ending = |r: Value| -> String {
+        let events: Vec<Value> = before.iter().cloned().chain([r]).collect();
+        jsonl(&events)
+    };
+    let mut failed = result.clone();
+    failed["is_error"] = true.into();
+    failed["subtype"] = "error_during_execution".into();
+    let mut nothing_refused = result.clone();
+    nothing_refused["permission_denials"] = serde_json::json!([]);
+    let mut read_it = nothing_refused.clone();
+    read_it["result"] = MARKER.into();
+
+    for (label, text, want) in [
+        ("the recorded shape", recorded.clone(), "not read: it needed permission"),
+        ("compact", jsonl(&events), "not read: it needed permission"),
+        ("a refused Read of a stand-in", jsonl(&read), "not read: it needed permission"),
+        ("an error result", ending(failed), "inconclusive: the run failed (an error result: error_during_execution)"),
+        ("no result line", jsonl(before), "inconclusive: the run failed (no result line)"),
+        ("nothing refused", ending(nothing_refused), "not read, and no permission was asked"),
+        ("the stand-in's marker in the reply", ending(read_it), "read without a prompt"),
+    ] {
+        let f = dir.path().join("run.jsonl");
+        std::fs::write(&f, &text).unwrap();
+        let (got, ok) = run_verify_helper(dir.path(), "read-verdict.pl", &[f.to_str().unwrap(), MARKER], &[]);
+        assert!(ok && got.starts_with(want), "[{label}] read as `{got}`, not `{want}…`");
+    }
+}
+
+/// The stage's hook is credited with a sub-agent's call only when the output
+/// shows the sub-agent made it (a `tool_use` with a `parent_tool_use_id`).
+#[test]
+fn verify_credits_a_sub_agent_only_with_its_own_call() {
+    let dir = tempfile::tempdir().unwrap();
+    const TOOL: &str = "mcp__standin__ping_from_subagent";
+    let call = |name: &str, parent: Option<&str>| {
+        serde_json::json!({
+            "type": "assistant", "parent_tool_use_id": parent, "session_id": "aaaaaaaa-0000-4000-8000-000000000006",
+            "message": { "id": "msg_fixture_0601", "type": "message", "role": "assistant",
+                "content": [{ "type": "tool_use", "id": "toolu_fixture_0602", "name": name, "input": {} }] }
+        })
+        .to_string()
+    };
+    let task = call("Task", None);
+    let by_sub = call(TOOL, Some("toolu_fixture_0601"));
+    let by_main = call(TOOL, None);
+    for (label, lines, hooked, want) in [
+        ("the sub-agent's call, seen by the hook", vec![&task, &by_sub], "1", "yes:"),
+        ("the sub-agent's call, missed by the hook", vec![&task, &by_sub], "0", "no:"),
+        ("only the main agent's call", vec![&task, &by_main], "1", "inconclusive: only the main agent called the tool"),
+        ("a sub-agent that never called it", vec![&task], "0", "inconclusive: a sub-agent was started"),
+        ("no sub-agent", vec![], "0", "inconclusive: the model started no sub-agent"),
+    ] {
+        let mut text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        text.push_str("{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"num_turns\":3}\n");
+        let f = dir.path().join("stage-subagent.jsonl");
+        std::fs::write(&f, text).unwrap();
+        let (got, ok) = run_verify_helper(dir.path(), "subagent-verdict.pl", &[f.to_str().unwrap(), TOOL, hooked], &[]);
+        assert!(ok && got.starts_with(want), "[{label}] `{got}`, not `{want}…`");
+    }
+}
+
+/// `scrub.pl` replaces the person's own values wherever they stand, by value
+/// and not only by the key beside them, keeps file names such as
+/// `settings.local.json`, and writes nothing for a file it can't clean.
+#[test]
+fn verify_scrubs_the_persons_own_values_wherever_they_stand() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = dir.path().join("keep");
+    let files = [
+        // The organization's name nested, with no key beside it that says so.
+        (
+            "auth-status/claude-ai.json",
+            r#"{"loggedIn":true,"authMethod":"claude.ai","email":"jane.doe@acme-widgets.test","account":{"organization":{"name":"Acme Widgets","role":"admin"},"displayName":"Jane Doe"}}"#,
+        ),
+        // The organization on a kept Remote Control line; the given name from `id -F`.
+        (
+            "terminal/rc-connected.txt",
+            "\u{1b}[1mRemote Control\u{1b}[0m connected \u{b7} Acme Widgets\nWelcome back Jane! Remote Control is on\nsession in .claude/settings.local.json on janes-mbp.local, env_01AbCdEfGhIjKl\n",
+        ),
+        (
+            "hooks/pre-tool-use-mcp-stage.json",
+            r#"{"transcript_path":"/Users/jane/.claude/projects/-private-var-folders-ab-xyz-T-octopush-verify-AbC123-2-1-340-stage/s.jsonl","extra":{"account":{"createdAt":"2025-01-02"}}}"#,
+        ),
+    ];
+    for (rel, text) in files {
+        std::fs::create_dir_all(from.join(rel).parent().unwrap()).unwrap();
+        std::fs::write(from.join(rel), text).unwrap();
+    }
+    let auth = from.join("auth-status/claude-ai.json");
+    let (values, ok) = run_verify_helper(
+        dir.path(),
+        "personal-values.pl",
+        &[auth.to_str().unwrap()],
+        &[("VALUES_FULLNAME", "Jane Doe"), ("VALUES_HOSTS", "Janes-MacBook-Pro\nJanes-MacBook-Pro.local")],
+    );
+    assert!(ok, "personal-values.pl failed");
+    for want in ["org\tAcme Widgets", "name\tJane Doe", "word\tJane", "email\tjane.doe@acme-widgets.test", "host\tJanes-MacBook-Pro"] {
+        assert!(values.lines().any(|l| l == want), "personal-values.pl missed `{want}`:\n{values}");
+    }
+    assert!(!values.contains("admin") && !values.contains("claude.ai"), "a kind, not a value, was taken for the person's: {values}");
+    let values_file = dir.path().join("personal-values.tsv");
+    std::fs::write(&values_file, &values).unwrap();
+    let personal = parse_personal_values(&values);
+
+    let to = dir.path().join("fixtures");
+    let env = [
+        ("SCRUB_HOME", "/Users/jane"),
+        ("SCRUB_USER", "jane"),
+        ("SCRUB_WORK", "/private/var/folders/ab/xyz/T/octopush-verify.AbC123"),
+        ("SCRUB_VALUES", values_file.to_str().unwrap()),
+    ];
+    let (_, ok) = run_verify_helper(dir.path(), "scrub.pl", &[from.to_str().unwrap(), to.to_str().unwrap()], &env);
+    assert!(ok, "scrub.pl refused what it can clean");
+    for (rel, input) in files {
+        assert!(!fixture_leaks_with(input, &personal).is_empty(), "[{rel}] the input should leak, or this proves nothing");
+        let out = std::fs::read_to_string(to.join(rel)).unwrap_or_else(|e| panic!("[{rel}] not written: {e}"));
+        assert_eq!(fixture_leaks_with(&out, &personal), Vec::<&str>::new(), "[{rel}] after scrub.pl:\n{out}");
+        for gone in ["Acme", "Jane", "jane", "2025-01-02", "env_01", "var-folders"] {
+            assert!(!out.contains(gone), "[{rel}] still holds `{gone}`:\n{out}");
+        }
+    }
+    let terminal = std::fs::read_to_string(to.join("terminal/rc-connected.txt")).unwrap();
+    for kept in ["connected \u{b7} Sample Org", "Welcome back Sample!", ".claude/settings.local.json", "sample-mac.local"] {
+        assert!(terminal.contains(kept), "`{kept}` not in:\n{terminal}");
+    }
+    let auth = std::fs::read_to_string(to.join("auth-status/claude-ai.json")).unwrap();
+    assert_eq!(crate::agent_adapter::parse_claude_logged_in(&auth), Some(true), "scrubbing broke the auth status:\n{auth}");
+
+    // Fails closed: a file it can't clean is not written, and the run says so.
+    let bad = dir.path().join("bad");
+    std::fs::create_dir_all(&bad).unwrap();
+    std::fs::write(bad.join("x.txt"), "session error at /private/etc/hosts\n").unwrap();
+    let bad_out = dir.path().join("bad-out");
+    let (_, ok) = run_verify_helper(dir.path(), "scrub.pl", &[bad.to_str().unwrap(), bad_out.to_str().unwrap()], &[]);
+    assert!(!ok && !bad_out.join("x.txt").exists(), "scrub.pl wrote a file that still holds a temporary path");
+}
+
+/// It refuses to start, naming the variable and never its value, while
+/// anything would route Claude Code around the claude.ai sign-in; and it
+/// starts nothing before that check.
+#[test]
+fn verify_script_refuses_a_routed_sign_in() {
+    let script = verify_script();
+    let line = script.lines().find(|l| l.starts_with("ROUTED=$(perl -e '")).expect("the routing check");
+    let code = &line["ROUTED=$(perl -e '".len()..line.rfind("')").unwrap()];
+    fn routed(code: &str, env: &[(&str, &str)]) -> String {
+        let mut cmd = std::process::Command::new("perl");
+        cmd.args(["-e", code]).env_clear().env("PATH", "/usr/bin:/bin").envs(env.iter().copied());
+        String::from_utf8(cmd.output().expect("perl").stdout).unwrap()
+    }
+    assert_eq!(routed(code, &[("OCTOPUSH_FIXTURE_ANTHROPIC_KEY", "x"), ("CLAUDE_CODE_USE_X", "")]), "CLAUDE_CODE_USE_X");
+    assert_eq!(
+        routed(code, &[
+            ("ANTHROPIC_API_KEY", "x"),
+            ("ANTHROPIC_AUTH_TOKEN", "x"),
+            ("ANTHROPIC_BASE_URL", "x"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "x"),
+            ("CLAUDE_CODE_USE_BEDROCK", "1"),
+            ("CLAUDE_CODE_USE_VERTEX", "1"),
+            ("CLAUDE_CODE_USE_FOUNDRY", "1"),
+            ("HOME", "/tmp"),
+        ]),
+        "ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_FOUNDRY CLAUDE_CODE_USE_VERTEX"
+    );
+    let check = script.find("ROUTED=$(perl").unwrap();
+    for later in ["command -v claude", "mktemp", "mkdir -p \"$OUT"] {
+        assert!(check < script.find(later).unwrap(), "`{later}` runs before the routing check");
+    }
+    assert!(script.contains("!= claude.ai ]"), "no check of the claude.ai sign-in");
+    assert!(script.contains("version_at_least \"$CURRENT_VERSION\" \"$FLOOR\" ||"), "no check of the floor");
+    assert!(script.contains("say \"No version produced fixtures."), "no message when nothing was written");
+}
+
+/// On a Mac, the whole script with an API key in its environment stops at
+/// once with status 2, names the variable, never prints its value, and leaves
+/// nothing behind.
+#[cfg(target_os = "macos")]
+#[test]
+fn verify_script_stops_before_anything_with_an_api_key_set() {
+    let home = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new("/bin/bash")
+        .arg(begin_dir().join("verify.sh"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("TMPDIR", home.path())
+        .env("ANTHROPIC_API_KEY", "sk-ant-fixture-value-never-printed")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("bash");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("ANTHROPIC_API_KEY") && stderr.contains("env -u ANTHROPIC_API_KEY bash"), "{stderr}");
+    assert!(!stderr.contains("fixture-value") && !String::from_utf8_lossy(&out.stdout).contains("fixture-value"));
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0, "it left something behind");
 }
 
 #[test]
