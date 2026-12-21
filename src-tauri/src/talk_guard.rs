@@ -13,7 +13,7 @@ use crate::mcp::trust::TrustView;
 use crate::permissions::Mode;
 // Where credentials live, under home and outside it: one list with the
 // first-build boundary's (#1318).
-use crate::secret_places::{HOME_SECRETS, SYSTEM_SECRETS};
+use crate::secret_places::{HOME_OPEN_INSIDE, HOME_SECRETS, SYSTEM_SECRETS};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -550,6 +550,9 @@ pub struct Reach {
     linked: Vec<PathBuf>,
     home: Option<PathBuf>,
     secrets: Vec<(PathBuf, Option<PathBuf>, &'static str)>,
+    /// [`HOME_OPEN_INSIDE`]: as named, and with the folders above it
+    /// resolved (a linked `~/.octopush`), never where it resolves itself.
+    open: Vec<PathBuf>,
     /// [`HOME_RUNS_CODE`] and [`SYSTEM_RUNS_CODE`], as named and resolved.
     runs_code: Vec<(PathBuf, Option<PathBuf>, &'static str)>,
     /// The project's main checkout, as given (for [`Reach::write_check`]).
@@ -610,6 +613,14 @@ impl Reach {
             .chain(SYSTEM_SECRETS.iter().map(|(p, why)| (PathBuf::from(*p), *why)))
             .map(|(place, why)| (place.clone(), std::fs::canonicalize(&place).ok(), why))
             .collect();
+        let open = HOME_OPEN_INSIDE
+            .iter()
+            .filter_map(|rel| home.as_deref().map(|h| h.join(rel)))
+            .flat_map(|named| {
+                let above = named.parent().and_then(|p| std::fs::canonicalize(p).ok()).zip(named.file_name()).map(|(p, n)| p.join(n));
+                std::iter::once(named).chain(above)
+            })
+            .collect();
         let runs_code = HOME_RUNS_CODE
             .iter()
             .filter_map(|(rel, why)| home.as_deref().map(|h| (h.join(rel), *why)))
@@ -622,6 +633,7 @@ impl Reach {
             linked: linked_folders(main_checkout),
             home,
             secrets,
+            open,
             runs_code,
             main: main_checkout.map(Path::to_path_buf),
             hooks: parking_lot::Mutex::default(),
@@ -761,7 +773,7 @@ impl Reach {
     fn secret_location(&self, real: &Path, walks: bool) -> Option<String> {
         for (place, resolved, why) in &self.secrets {
             let spots = std::iter::once(place).chain(resolved);
-            if spots.clone().any(|p| under(real, p)) {
+            if self.in_secret(real, place, resolved.as_deref()) {
                 return Some(format!("{} holds {why}", self.shown(place)));
             }
             if walks && spots.into_iter().any(|p| under(p, real)) && place.symlink_metadata().is_ok() {
@@ -769,6 +781,24 @@ impl Reach {
             }
         }
         None
+    }
+
+    /// Whether `path` is inside the credentials location `place` (as named,
+    /// or where it resolves), outside the folders in it that hold ordinary
+    /// work ([`HOME_OPEN_INSIDE`], #1830).
+    fn in_secret(&self, path: &Path, place: &Path, resolved: Option<&Path>) -> bool {
+        std::iter::once(place).chain(resolved).any(|p| under(path, p) && !self.opened(path, p))
+    }
+
+    /// Whether `path` sits in a [`HOME_OPEN_INSIDE`] folder of the
+    /// credentials location at `spot` (#1830). By components and without
+    /// case; a path holding `.` or `..` never does. Every caller also
+    /// judges the path as [`resolve`] leaves it (no link left in it), so a
+    /// link in a project to `~/.octopush/settings.json` counts where it
+    /// lands.
+    fn opened(&self, path: &Path, spot: &Path) -> bool {
+        let plain = path.components().all(|c| matches!(c, Component::Prefix(_) | Component::RootDir | Component::Normal(_)));
+        plain && self.open.iter().any(|o| under(o, spot) && under(path, o))
     }
 
     /// What runs code from `path` (#1229), when a write there makes code run
@@ -1214,7 +1244,9 @@ impl Reach {
             let real = resolve(&logical).unwrap_or_else(|| logical.clone());
             let fast = !holds_home
                 && self.root.as_deref().is_some_and(|r| real.starts_with(r))
-                && self.secrets.iter().all(|(place, resolved, _)| std::iter::once(place).chain(resolved).all(|p| !under(&real, p) && !under(p, &real)));
+                && self.secrets.iter().all(|(place, resolved, _)| {
+                    !self.in_secret(&real, place, resolved.as_deref()) && std::iter::once(place).chain(resolved).all(|p| !under(p, &real))
+                });
             // In a `.git` folder, or where code runs from, a name is never plain.
             let careful = real.components().any(|c| folded(c.as_os_str()).ends_with(".git")) || self.runs_code(&real).is_some();
             Cwd { logical, real, fast: fast && !careful, careful }
@@ -1595,7 +1627,9 @@ impl Reach {
             return false;
         }
         self.secrets.iter().all(|(place, resolved, _)| {
-            std::iter::once(place).chain(resolved).all(|p| [dir, real.as_path()].iter().all(|d| !under(d, p) && !under(p, d)))
+            [dir, real.as_path()].iter().all(|d| {
+                !self.in_secret(d, place, resolved.as_deref()) && std::iter::once(place).chain(resolved).all(|p| !under(p, d))
+            })
         })
     }
 }
@@ -2884,6 +2918,94 @@ mod tests {
         std::os::unix::fs::symlink(&keys, home.join(".config/gh")).unwrap();
         let c = card(&Reach::new(&ws, None, Some(&home)), "read_file", keys.join("id_work")).unwrap();
         assert!(c.sensitive && c.reason.ends_with("~/.config/gh holds GitHub CLI tokens"), "{}", c.reason);
+    }
+
+    /// `~/.octopush` and a workspace in `~/.octopush/projects` (#1830).
+    fn octopush_home() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let (d, _ws, home) = setup();
+        let data = home.join(".octopush");
+        let ws = data.join("projects/.octopus-worktrees/proj-ws");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("README.md"), "r").unwrap();
+        std::fs::write(ws.join("src/main.py"), "print(1)").unwrap();
+        std::fs::create_dir_all(data.join("projects/other")).unwrap();
+        std::fs::write(data.join("projects/other/notes.md"), "n").unwrap();
+        for f in ["settings.json", "providers.json", "secret-guard.key", "octopush.db", "octopush.db-wal", "octopush.db-shm"] {
+            std::fs::write(data.join(f), "s").unwrap();
+        }
+        std::fs::create_dir_all(data.join("logs")).unwrap();
+        (d, ws, home)
+    }
+
+    #[test]
+    fn a_workspace_in_octopush_projects_is_no_credentials_location() {
+        let (_d, ws, home) = octopush_home();
+        let reach = Reach::new(&ws, None, Some(&home));
+        for path in ["README.md", "src/main.py"] {
+            assert_eq!(card(&reach, "read_file", path), None, "{path}");
+            assert_eq!(card(&reach, "write_file", path), None, "{path}");
+        }
+        assert_eq!(card(&reach, "list_files", "."), None);
+        assert_eq!(card(&reach, "grep", "."), None);
+        for command in ["git remote -v", "ls -la", "cat README.md", "grep -rn print .", "wc -l src/main.py", "python3 src/main.py"] {
+            assert_eq!(run(&reach, command), None, "{command}");
+        }
+        // Another project beside it is outside the workspace, not credentials.
+        let other = card(&reach, "read_file", home.join(".octopush/projects/other/notes.md")).unwrap();
+        assert!(!other.sensitive && other.reason == "reads a file outside the workspace", "{}", other.reason);
+        let other = run(&reach, "cat ~/.octopush/projects/other/notes.md").unwrap();
+        assert!(!other.sensitive, "{}", other.reason);
+        // And whatever the case it is spelled in.
+        assert!(card(&reach, "read_file", home.join(".OCTOPUSH/Projects/other/notes.md")).is_some_and(|c| !c.sensitive));
+    }
+
+    #[test]
+    fn octopush_settings_keys_and_database_stay_credentials() {
+        let (_d, ws, home) = octopush_home();
+        let reach = Reach::new(&ws, None, Some(&home));
+        let why = "~/.octopush holds Octopush's settings and API keys";
+        for f in ["settings.json", "providers.json", "secret-guard.key", "octopush.db", "octopush.db-wal", "octopush.db-shm", "logs/app.log", "Settings.JSON"] {
+            let c = card(&reach, "read_file", home.join(".octopush").join(f)).unwrap_or_else(|| panic!("{f} asks"));
+            assert!(c.sensitive && c.reason.ends_with(why), "{f}: {}", c.reason);
+            let c = run(&reach, &format!("cat ~/.octopush/{f}")).unwrap_or_else(|| panic!("cat {f} asks"));
+            assert!(c.sensitive && c.grant.is_none(), "cat {f}: {}", c.reason);
+        }
+        // Leaving projects/ with `..`, from the workspace or by a path.
+        for path in ["../../../settings.json", "../../../projects/../settings.json"] {
+            assert!(card(&reach, "read_file", path).is_some_and(|c| c.sensitive), "{path}");
+        }
+        assert!(card(&reach, "read_file", home.join(".octopush/projects/../secret-guard.key")).is_some_and(|c| c.sensitive));
+        assert!(run(&reach, "cat ../../../octopush.db").is_some_and(|c| c.sensitive));
+        // A folder that holds all of ~/.octopush still counts, and is never remembered.
+        assert!(card(&reach, "grep", home.join(".octopush")).is_some_and(|c| c.sensitive));
+        assert!(run(&reach, "ls ~/.octopush").is_some_and(|c| c.sensitive && c.grant.is_none()));
+        assert!(!reach.rememberable(&home.join(".octopush")));
+        assert!(reach.rememberable(&home.join(".octopush/projects/other")), "a project beside it may be granted");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_an_octopush_project_to_its_settings_still_counts() {
+        let (_d, ws, home) = octopush_home();
+        let data = home.join(".octopush");
+        std::os::unix::fs::symlink(data.join("settings.json"), ws.join("cfg.json")).unwrap();
+        std::os::unix::fs::symlink(&data, ws.join("data")).unwrap();
+        let reach = Reach::new(&ws, None, Some(&home));
+        for path in ["cfg.json", "data/providers.json", "data/projects/../settings.json"] {
+            let c = card(&reach, "read_file", path).unwrap_or_else(|| panic!("{path} asks"));
+            assert!(c.sensitive && c.reason.ends_with("~/.octopush holds Octopush's settings and API keys"), "{path}: {}", c.reason);
+        }
+        for command in ["cat cfg.json", "cat data/secret-guard.key", "zip -r out.zip ."] {
+            assert!(run(&reach, command).is_some_and(|c| c.sensitive), "{command}");
+        }
+        // A `projects` that is itself a link opens nothing where it leads.
+        let (_d2, ws2, home2) = octopush_home();
+        let data2 = home2.join(".octopush");
+        std::fs::rename(data2.join("projects"), home2.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&data2, data2.join("projects")).unwrap();
+        let reach2 = Reach::new(&ws2, None, Some(&home2));
+        assert!(card(&reach2, "read_file", data2.join("projects/settings.json")).is_some_and(|c| c.sensitive));
+        assert!(!reach2.rememberable(&data2.join("projects")));
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! Where credentials live on a Mac, as one list (#1318): Talk's reach check
 //! (`talk_guard::Reach`) asks before a tool call reaches one, and the
 //! first-build boundary (`orchestrator::sandbox::Confinement::FirstBuild`)
-//! denies reading any of them.
+//! denies reading any of them. Octopush's own projects folder in
+//! `~/.octopush` is not one of them ([`HOME_OPEN_INSIDE`], #1830).
 
 /// Well-known credentials locations under home, and what each holds. Matched
 /// without case, since the volume is case-insensitive.
@@ -33,6 +34,17 @@ pub const HOME_SECRETS: &[(&str, &str)] = &[
     (".config/go/env", "Go settings, which can hold proxy credentials"),
     ("Library/Application Support/go/env", "Go settings, which can hold proxy credentials"),
 ];
+
+/// The folders inside a [`HOME_SECRETS`] place that hold ordinary work, not
+/// credentials (#1830): `~/.octopush/projects`, where new and cloned projects
+/// go by default, their missions' worktrees beside them in
+/// `.octopus-worktrees`. Everything else in `~/.octopush` (settings, keys,
+/// providers, the database and its WAL/SHM files, logs, the stage and helper
+/// folders, and whatever Octopush keeps there later) stays closed. Only a real
+/// folder by that name counts, never where a link by that name leads, and a
+/// path that leaves it (a `..`, a link to `~/.octopush/settings.json`) is
+/// judged where it lands. Matched without case.
+pub const HOME_OPEN_INSIDE: &[&str] = &[".octopush/projects"];
 
 /// The names of the files package and build tools keep registry and index
 /// credentials in (#1318): closed to a first-build stage wherever they sit

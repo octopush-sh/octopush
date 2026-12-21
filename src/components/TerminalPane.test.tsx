@@ -1169,9 +1169,11 @@ describe("TerminalPane — the barrier's proof (#1787)", () => {
 
 describe("TerminalPane — what the barrier holds in its shell (#1786)", () => {
   it("the line names the shell and says what still holds", () => {
-    expect(barrierNote("bash")).toBe(
-      "[process barrier: this terminal runs bash. git push is refused here. gh and the publish and deploy tools are checked only while the barrier's folder stays first on PATH, and bash's startup files can move it. A zsh terminal puts it back first after its startup files.]",
+    // Since #1788 only a shell the barrier doesn't wrap gets the line.
+    expect(barrierNote("fish")).toBe(
+      "[process barrier: this terminal runs fish. git push is refused here. gh and the publish and deploy tools are checked only while the barrier's folder stays first on PATH, and fish's startup files can move it. A zsh, bash, sh or dash terminal puts it back first after its startup files.]",
     );
+    expect(barrierNote("ksh")).toContain("this terminal runs ksh.");
     expect(barrierNote("fish")).toContain("this terminal runs fish.");
     expect(barrierNote("fish")).toContain("and fish's startup files can move it.");
   });
