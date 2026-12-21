@@ -6403,16 +6403,14 @@ mod tests {
         for p in ["/Users/nobody-1318/.octopush/projects/proj", "/Users/nobody-1318/.octopush/projects/.octopus-worktrees/ws"] {
             assert!(problem(p, false).is_none(), "{p}");
         }
-        // `..` built at run time: ci-changes.test.mjs counts `..` literals per file.
-        let up = std::path::Component::ParentDir.as_os_str().to_str().unwrap();
         for p in [
-            "/Users/nobody-1318/.octopush".to_string(),
-            "/Users/nobody-1318/.octopush/projects".to_string(),
-            "/Users/nobody-1318/.octopush/logs".to_string(),
-            format!("/Users/nobody-1318/.octopush/projects/{up}/logs"),
-            "/Users/nobody-1318/.octopush/projects-old/proj".to_string(),
+            "/Users/nobody-1318/.octopush",
+            "/Users/nobody-1318/.octopush/projects",
+            "/Users/nobody-1318/.octopush/logs",
+            "/Users/nobody-1318/.octopush/projects/../logs",
+            "/Users/nobody-1318/.octopush/projects-old/proj",
         ] {
-            assert!(problem(p.as_str(), false).is_some(), "{p}");
+            assert!(problem(p, false).is_some(), "{p}");
         }
     }
 
@@ -6448,10 +6446,9 @@ mod tests {
         let r = first_build_read_rules(FB_HOME, &[linked.to_string()], &reads, &real);
         assert!(has(&r.again_dirs, linked) && closed_again(&r, "/Volumes/d/octopush/settings.json"));
         // Elsewhere in ~/.octopush, or out of projects with `..`, nothing is read again.
-        let up = std::path::Component::ParentDir.as_os_str().to_str().unwrap();
-        for dir in ["/Users/u/.octopush/sketchbook/proj".to_string(), format!("/Users/u/.octopush/projects/proj/{up}/{up}"), "/Users/u/.octopush/projects".to_string()] {
-            let r = first_build_read_rules(FB_HOME, &[dir.clone()], &reads, &|_| None);
-            assert!(!has(&r.again_dirs, &dir), "{dir}");
+        for dir in ["/Users/u/.octopush/sketchbook/proj", "/Users/u/.octopush/projects/proj/../..", "/Users/u/.octopush/projects"] {
+            let r = first_build_read_rules(FB_HOME, &[dir.to_string()], &reads, &|_| None);
+            assert!(!has(&r.again_dirs, dir), "{dir}");
         }
     }
 }
