@@ -2479,7 +2479,8 @@ const TOOLCHAIN_HOMES: &[(&str, &str)] = &[
 /// and the process barriers, plus the folder names from before the rename.
 /// Denied to a first-build stage after every allow. The barrier folders of
 /// the stage's own workspace are read again after that
-/// ([`FirstBuildReads::dirs`]).
+/// ([`FirstBuildReads::dirs`]), and so is a project inside
+/// `~/.octopush/projects` (`secret_places::HOME_OPEN_INSIDE`, #1830).
 pub const OCTOPUSH_DATA_DIRS: &[&str] = &[
     ".octopush",
     "Library/Application Support/octopush",
@@ -2634,6 +2635,33 @@ fn with_real(p: String, real: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
     }
 }
 
+/// Whether `p` holds no `.` or `..`, so a component-wise `starts_with`
+/// says where it is. Pure.
+fn plain(p: &Path) -> bool {
+    p.components().all(|c| matches!(c, Component::Prefix(_) | Component::RootDir | Component::Normal(_)))
+}
+
+/// The folders in Octopush's data under `home` that hold ordinary work
+/// (`secret_places::HOME_OPEN_INSIDE`, #1830), as named and with the
+/// folders above them resolved by `real`, never where they resolve
+/// themselves: a link named `projects` opens nothing. Pure over its inputs.
+fn open_inside(home: &str, real: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    let home = home.trim_end_matches('/');
+    crate::secret_places::HOME_OPEN_INSIDE
+        .iter()
+        .flat_map(|rel| {
+            let (up, name) = rel.rsplit_once('/').map_or((home.to_string(), *rel), |(up, name)| (format!("{home}/{up}"), name));
+            with_real(up, real).into_iter().map(move |u| format!("{u}/{name}"))
+        })
+        .collect()
+}
+
+/// Whether `p` sits strictly inside one of the `open` folders that is
+/// inside `place` (#1830). Component-wise, as given. Pure.
+fn opened_in(p: &Path, open: &[String], place: &Path) -> bool {
+    plain(p) && open.iter().map(Path::new).any(|o| o.starts_with(place) && p.starts_with(o) && p != o)
+}
+
 /// An SBPL regex for every file under `dir` named like a credentials file
 /// (`secret_places::CREDENTIAL_FILE_NAMES`), in every spelling the
 /// case-insensitive volume takes for the same name ([`ci_regex`]: `NPMRC`,
@@ -2671,6 +2699,11 @@ fn first_build_read_rules(home: &str, dirs: &[String], reads: &FirstBuildReads, 
     }
     deny.extend(TOOLCHAIN_DATA_DIRS.iter().map(|(d, _)| d.to_string()));
     let mut again_dirs: Vec<String> = reads.dirs.iter().filter(|d| inside_any(Path::new(d), &deny)).cloned().collect();
+    // A project in Octopush's own projects folder is read again (#1830);
+    // the rest of `~/.octopush` stays closed, and a link out of the project
+    // is matched where it lands.
+    let open = open_inside(home, real);
+    again_dirs.extend(dirs.iter().filter(|d| deny.iter().any(|place| opened_in(Path::new(d), &open, Path::new(place)))).cloned());
     again_dirs.extend(TOOLCHAIN_DATA_READ_AGAIN.iter().map(|d| d.to_string()));
     let again_files: Vec<String> = reads.files.iter().filter(|f| inside_any(Path::new(f), &deny)).cloned().collect();
     let read: Vec<String> = read_dirs.iter().chain(&files).cloned().collect();
@@ -2717,6 +2750,7 @@ fn and_real(p: PathBuf) -> Vec<PathBuf> {
 /// isn't absolute; it is `/`, `/Users`, home or a folder above home; it is,
 /// holds or sits inside a credentials location; or it holds Octopush's own
 /// data, or sits inside it unless `in_data_ok` (the barrier's folders do).
+/// A folder inside `~/.octopush/projects` is ordinary work, not data (#1830).
 /// Checked as given and as its realpath. Reads the filesystem (realpaths).
 pub(crate) fn first_build_grant_problem(path: &str, home: &str, in_data_ok: bool) -> Option<String> {
     let given = PathBuf::from(path);
@@ -2734,14 +2768,17 @@ pub(crate) fn first_build_grant_problem(path: &str, home: &str, in_data_ok: bool
         .collect();
     let data: Vec<PathBuf> =
         homes.iter().flat_map(|h| OCTOPUSH_DATA_DIRS.iter().map(move |rel| h.join(rel))).flat_map(and_real).collect();
+    // A project inside Octopush's own projects folder is ordinary work (#1830).
+    let lenient = |p: &str| Some(canonical_lenient(Path::new(p)).to_string_lossy().into_owned());
+    let open: Vec<String> = homes.iter().flat_map(|h| open_inside(&h.to_string_lossy(), &lenient)).collect();
     for p in [&given, &real] {
         if forbidden.contains(p) {
             return Some(format!("{path} is home or a folder above it"));
         }
-        if let Some(s) = secrets.iter().find(|s| p.starts_with(s) || s.starts_with(p)) {
+        if let Some(s) = secrets.iter().find(|s| (p.starts_with(s) && !opened_in(p, &open, s)) || s.starts_with(p)) {
             return Some(format!("{path} overlaps a credentials location ({})", s.display()));
         }
-        if let Some(d) = data.iter().find(|d| d.starts_with(p) || (!in_data_ok && p.starts_with(d))) {
+        if let Some(d) = data.iter().find(|d| d.starts_with(p) || (!in_data_ok && p.starts_with(d) && !opened_in(p, &open, d))) {
             return Some(format!("{path} overlaps Octopush's own data ({})", d.display()));
         }
     }
@@ -6361,5 +6398,57 @@ mod tests {
         assert!(problem(barrier.as_str(), true).is_none(), "the barrier's own folder");
         assert!(problem("/Users/nobody-1318/Octopush/proj", false).is_none());
         assert!(problem("/Users/nobody-1318/Library/Caches/octopush/tmp/k", false).is_none());
+        // Octopush's own projects folder holds ordinary work (#1830); the
+        // rest of ~/.octopush, and the projects folder whole, still don't.
+        for p in ["/Users/nobody-1318/.octopush/projects/proj", "/Users/nobody-1318/.octopush/projects/.octopus-worktrees/ws"] {
+            assert!(problem(p, false).is_none(), "{p}");
+        }
+        for p in [
+            "/Users/nobody-1318/.octopush",
+            "/Users/nobody-1318/.octopush/projects",
+            "/Users/nobody-1318/.octopush/logs",
+            "/Users/nobody-1318/.octopush/projects/../logs",
+            "/Users/nobody-1318/.octopush/projects-old/proj",
+        ] {
+            assert!(problem(p, false).is_some(), "{p}");
+        }
+    }
+
+    #[test]
+    fn a_first_build_in_octopush_projects_reads_its_project_and_nothing_else_there() {
+        // #1830: the project is read again after ~/.octopush is closed.
+        let project = "/Users/u/.octopush/projects/proj";
+        let reads = FirstBuildReads { home: FB_HOME.into(), ..FirstBuildReads::default() };
+        let dirs = vec![project.to_string(), FB_CACHE.to_string(), FB_TMP.to_string()];
+        let r = first_build_read_rules(FB_HOME, &dirs, &reads, &|_| None);
+        for path in [format!("{project}/src/main.rs"), format!("{project}/README.md")] {
+            assert!(readable(&r, &path) && !closed_again(&r, &path), "{path} is read");
+        }
+        for path in [
+            "/Users/u/.octopush/settings.json",
+            "/Users/u/.octopush/providers.json",
+            "/Users/u/.octopush/secret-guard.key",
+            "/Users/u/.octopush/logs/app.log",
+            "/Users/u/.octopush/projects/other/a.txt",
+            "/Users/u/.octopush/projects/proj-2/a.txt",
+        ] {
+            assert!(!readable(&r, path) || closed_again(&r, path), "{path} is closed");
+        }
+        assert!(has(&r.again_dirs, project) && !has(&r.again_dirs, "/Users/u/.octopush/projects"));
+        let p = render_reads(&r);
+        let closed = p.find("(deny file-read* file-map-executable process-exec*\n").unwrap();
+        let again = p.rfind("(allow file-read* file-map-executable process-exec*\n").unwrap();
+        assert!(closed < again && p[again..].contains(&format!("(subpath {})", sbpl_string(project))));
+        assert!(!p[again..].contains(&format!("(subpath {})", sbpl_string("/Users/u/.octopush"))));
+        // Through a linked ~/.octopush too, matched where it resolves.
+        let real = |p: &str| (p == "/Users/u/.octopush").then(|| "/Volumes/d/octopush".to_string());
+        let linked = "/Volumes/d/octopush/projects/proj";
+        let r = first_build_read_rules(FB_HOME, &[linked.to_string()], &reads, &real);
+        assert!(has(&r.again_dirs, linked) && closed_again(&r, "/Volumes/d/octopush/settings.json"));
+        // Elsewhere in ~/.octopush, or out of projects with `..`, nothing is read again.
+        for dir in ["/Users/u/.octopush/sketchbook/proj", "/Users/u/.octopush/projects/proj/../..", "/Users/u/.octopush/projects"] {
+            let r = first_build_read_rules(FB_HOME, &[dir.to_string()], &reads, &|_| None);
+            assert!(!has(&r.again_dirs, dir), "{dir}");
+        }
     }
 }
