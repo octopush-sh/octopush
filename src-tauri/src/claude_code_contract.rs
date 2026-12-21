@@ -4732,6 +4732,7 @@ fn a_version_with_only_begin_on_arrival_observations_is_not_a_recording() {
 /// recording's `observations.json`. `verify.sh` writes the same list.
 const BEGIN_OBSERVATIONS: &[&str] = &[
     "asking_mode_name",
+    "api_provider",
     "begin_line",
     "first_message_slash",
     "first_message_bang",
@@ -4804,10 +4805,18 @@ fn verify_script_asks_every_question() {
     }
 }
 
+/// Parsed by the bash the owner runs it with: `/bin/bash`, which macOS keeps
+/// at 3.2, and not whichever newer bash comes first on PATH.
 #[test]
 fn verify_script_is_valid_bash() {
-    let out = std::process::Command::new("bash").arg("-n").arg(begin_dir().join("verify.sh")).output().expect("bash");
-    assert!(out.status.success(), "bash -n verify.sh: {}", String::from_utf8_lossy(&out.stderr));
+    let bash = if Path::new("/bin/bash").exists() { "/bin/bash" } else { "bash" };
+    let version = std::process::Command::new(bash)
+        .arg("--version")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or("").to_string())
+        .unwrap_or_default();
+    let out = std::process::Command::new(bash).arg("-n").arg(begin_dir().join("verify.sh")).output().expect("bash");
+    assert!(out.status.success(), "{bash} -n verify.sh ({version}): {}", String::from_utf8_lossy(&out.stderr));
 }
 
 /// The script observes Claude Code only through its commands and terminal: no
@@ -5146,7 +5155,12 @@ fn verify_script_refuses_a_routed_sign_in() {
     for later in ["command -v claude", "mktemp", "mkdir -p \"$OUT"] {
         assert!(check < script.find(later).unwrap(), "`{later}` runs before the routing check");
     }
-    assert!(script.contains("!= claude.ai ]"), "no check of the claude.ai sign-in");
+    // The sign-in, and its API provider, before anything is made in the output folder.
+    let sign_in = script
+        .find("if ! API_PROVIDER=$(perl \"$WORK/bin/sign-in.pl\" \"$WORK/auth-signed-in.json\"); then")
+        .expect("no check of the claude.ai sign-in and its API provider");
+    assert!(sign_in < script.find("mkdir -p \"$OUT").unwrap(), "the output folder is made before the sign-in check");
+    assert!(script[sign_in..].split("\nfi\n").next().unwrap().contains("exit 2"), "a refused sign-in doesn't stop the run");
     assert!(script.contains("version_at_least \"$CURRENT_VERSION\" \"$FLOOR\" ||"), "no check of the floor");
     assert!(script.contains("say \"No version produced fixtures."), "no message when nothing was written");
 }
@@ -5216,6 +5230,222 @@ fn verify_script_stops_before_anything_with_an_api_key_set() {
     assert!(stderr.contains("ANTHROPIC_API_KEY") && stderr.contains("env -u ANTHROPIC_API_KEY bash"), "{stderr}");
     assert!(!stderr.contains("fixture-value") && !String::from_utf8_lossy(&out.stdout).contains("fixture-value"));
     assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0, "it left something behind");
+}
+
+/// The sign-in check before any session (`sign-in.pl`): signed in, with
+/// claude.ai, on Anthropic's own API. A provider set in the `env` block of the
+/// person's Claude Code settings escapes the check of the shell's variables
+/// and can show only in `apiProvider`. No captured `auth status` shows that field
+/// yet (the 2.1.319 ones are hand-written), so a status without it goes on and
+/// is recorded as `unknown`; one where it is anything but `firstParty` stops
+/// the run. What it prints names fields, never their values.
+#[test]
+fn verify_refuses_a_sign_in_off_anthropics_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = synthesized(AUTH_STATUS_VERSION);
+    let run = |text: &str| -> (String, bool) {
+        let f = dir.path().join("auth.json");
+        std::fs::write(&f, text).unwrap();
+        run_verify_helper(dir.path(), "sign-in.pl", &[f.to_str().unwrap()], &[])
+    };
+    for rel in ["auth-status/signed-in.json", "auth-status/no-login-expires-at.json"] {
+        let (got, ok) = run(&rec.text(rel));
+        assert!(ok && got == "firstParty", "[{}] read as `{got}`", rec.label(rel));
+    }
+    let mut no_field = rec.json("auth-status/signed-in.json");
+    no_field.as_object_mut().unwrap().remove("apiProvider");
+    let (got, ok) = run(&no_field.to_string());
+    assert!(ok && got == "unknown", "no apiProvider: read as `{got}`");
+
+    let (got, ok) = run(&rec.text("auth-status/signed-out.json"));
+    assert!(!ok && got.contains("(loggedIn)") && got.contains("(authMethod)"), "signed out: `{got}`");
+
+    const VALUE: &str = "fixture-value-never-printed";
+    let cases: [(&str, &str, Value, &str); 5] = [
+        ("another provider", "apiProvider", Value::from(VALUE), "(apiProvider isn't firstParty)"),
+        ("no provider named", "apiProvider", Value::Null, "(apiProvider isn't firstParty)"),
+        ("a provider that isn't a name", "apiProvider", serde_json::json!({ "name": "firstParty", "note": VALUE }), "(apiProvider isn't firstParty)"),
+        ("another sign-in", "authMethod", Value::from(VALUE), "(authMethod)"),
+        ("signed in, as text", "loggedIn", Value::from("true"), "(loggedIn)"),
+    ];
+    for (label, field, value, want) in cases {
+        let mut v = rec.json("auth-status/signed-in.json");
+        v[field] = value;
+        let (got, ok) = run(&v.to_string());
+        assert!(!ok && got.contains(want), "[{label}] read as `{got}`");
+        assert!(!got.contains(VALUE), "[{label}] printed a value: `{got}`");
+    }
+    for text in ["", "Logged in using claude.ai", "[]", "{not json}"] {
+        let (got, ok) = run(text);
+        assert!(!ok && got.contains("no JSON object"), "{text:?} read as `{got}`");
+    }
+
+    // Each version's observations say what it read.
+    let probe = verify_function(&verify_script(), "probe_version");
+    assert!(probe.contains("case \"$API_PROVIDER\" in"), "api_provider isn't recorded from the start-up check");
+    assert!(probe.contains("firstParty) note api_provider recorded \"firstParty") && probe.contains("*) note api_provider recorded \"unknown:"));
+}
+
+/// On a Mac, the whole script stops at once, with status 2, when `claude auth
+/// status --json` reports another API provider, as a stand-in `claude`
+/// answers it here. It names the field, never its value, and leaves nothing
+/// behind.
+#[cfg(target_os = "macos")]
+#[test]
+fn verify_script_stops_before_anything_on_another_api_provider() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let claude = bin.path().join("claude");
+    let stand_in = format!(
+        "#!/bin/sh\ncase \"$1\" in\n  --version) echo '{} (Claude Code)' ;;\n  auth) echo '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"provider-fixture-value\"}}' ;;\n  *) exit 9 ;;\nesac\n",
+        crate::agent_adapter::TESTED_CLAUDE_FLOOR
+    );
+    std::fs::write(&claude, stand_in).unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = std::process::Command::new("/bin/bash")
+        .arg(begin_dir().join("verify.sh"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", bin.path().display()))
+        .env("TMPDIR", home.path())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("bash");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("refusing to start") && stderr.contains("(apiProvider isn't firstParty)"), "{stderr}");
+    assert!(!stderr.contains("provider-fixture-value") && !String::from_utf8_lossy(&out.stdout).contains("provider-fixture-value"));
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0, "it left something behind");
+}
+
+/// Stand-ins for what the auto-connect step talks to: no terminal and no
+/// Claude Code. A session says whether the note is there while it runs, and
+/// the terminal closes (HUP) during the one `HUP_AT` names, or before the step
+/// when it is `before`. "Is it on now?" is yes; "Is it off now?" answers
+/// `OFF`: 0 yes, 1 no and then yes, 2 no terminal left. Six questions at most.
+#[cfg(unix)]
+const AUTO_CONNECT_STAND_INS: &str = r#"
+say() { :; }
+yn() { echo yes; }
+use_version() { :; }
+make_repo() { :; }
+settings_into() { :; }
+tell() { :; }
+check_local_off() { :; }
+skip_local_off() { :; }
+session() {
+  if [ -f "$OUT/$RC_NOTE" ]; then echo "note during $1"; fi
+  if [ "$1" = "$HUP_AT" ]; then kill -HUP $$; fi
+}
+ASKED=0
+confirm() {
+  ASKED=$((ASKED + 1))
+  if [ $ASKED -gt 6 ]; then exit 99; fi
+  case "$1" in
+    *" on now?"*) return 0 ;;
+  esac
+  if [ "$OFF" = 1 ]; then
+    if [ $ASKED -eq 2 ]; then return 1; fi
+    return 0
+  fi
+  return "$OFF"
+}
+"#;
+
+/// While Claude Code's auto-connect may be on, the output folder holds
+/// `AUTO-CONNECT-MAY-STILL-BE-ON.txt` with the steps to turn it off: written
+/// before the session that turns it on (so a killed run leaves it too), kept
+/// when the run ends first (a closed terminal's HUP included), removed once
+/// the person says it is off. The step's own functions run in `/bin/bash`
+/// with no controlling terminal, as after a hang-up.
+#[cfg(unix)]
+#[test]
+fn verify_script_leaves_a_note_while_auto_connect_may_be_on() {
+    use std::os::unix::process::CommandExt;
+    const NOTE: &str = "AUTO-CONNECT-MAY-STILL-BE-ON.txt";
+    let script = verify_script();
+    let name = script.lines().find(|l| l.starts_with("RC_NOTE=")).expect("the note's name");
+    assert_eq!(name, format!("RC_NOTE={NOTE}"));
+    let traps: String = script.lines().filter(|l| l.starts_with("trap ")).map(|l| format!("{l}\n")).collect();
+    assert_eq!(traps.lines().count(), 4, "the script's traps changed:\n{traps}");
+    let functions: Vec<String> = ["remove", "autoconnect_warning", "autoconnect_note", "cleanup", "autoconnect_off", "local_off_last"]
+        .iter()
+        .map(|f| verify_function(&script, f))
+        .collect();
+    let harness = format!(
+        "set -u\nOUT=$1; WORK=$2; RC_GLOBAL=untouched\n{name}\nCLAUDE=claude; ASK=(--permission-mode manual --strict-mcp-config); NV=1\n{}\n{AUTO_CONNECT_STAND_INS}{traps}\
+         if [ \"$HUP_AT\" = before ]; then kill -HUP $$; fi\nlocal_off_last\necho \"the step ended\"\n",
+        functions.join("\n")
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("harness.sh");
+    std::fs::write(&file, &harness).unwrap();
+
+    let cases: [(&str, &str, i32, bool, &[&str]); 6] = [
+        ("rc-config-on", "0", 129, true, &["note during rc-config-on"]),
+        ("rc-config-off", "0", 129, true, &["note during rc-config-on", "note during rc-config-off"]),
+        ("none", "2", 4, true, &["note during rc-config-off"]),
+        ("none", "0", 0, false, &["note during rc-config-off", "the step ended"]),
+        ("none", "1", 0, false, &["note during rc-config-off", "the step ended"]),
+        ("before", "0", 129, false, &[]),
+    ];
+    for (hup_at, off, code, note_left, said) in cases {
+        let at = format!("HUP: {hup_at}, \"off now?\" answered {off}");
+        let out_dir = dir.path().join(format!("out-{hup_at}-{off}"));
+        let work = dir.path().join(format!("work-{hup_at}-{off}"));
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let mut cmd = std::process::Command::new("/bin/bash");
+        cmd.arg(&file).arg(&out_dir).arg(&work).env("HUP_AT", hup_at).env("OFF", off).stdin(std::process::Stdio::null());
+        // SAFETY: `setsid()` is async-signal-safe and the only call made
+        // between fork and exec. It leaves the harness without a controlling
+        // terminal, so what the step writes to /dev/tty reaches nobody's.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let run = cmd.output().expect("bash");
+        let (stdout, stderr) = (String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
+        assert_eq!(run.status.code(), Some(code), "[{at}]\n{stdout}\n{stderr}");
+        for line in said {
+            assert!(stdout.lines().any(|l| l == *line), "[{at}] no `{line}`:\n{stdout}");
+        }
+        let note = out_dir.join(NOTE);
+        if note_left {
+            let text = std::fs::read_to_string(&note).unwrap_or_else(|e| panic!("[{at}] no note: {e}"));
+            for step in ["run: claude", "Type /config.", "Turn off \"Enable Remote Control for all sessions\".", "Type /exit.", "Anthropic stores"] {
+                assert!(text.contains(step), "[{at}] the note doesn't say `{step}`:\n{text}");
+            }
+            assert!(stderr.contains("may still be ON") && stderr.contains(NOTE), "[{at}] no warning naming the note:\n{stderr}");
+        } else {
+            assert!(!note.exists(), "[{at}] the note is still there");
+            assert!(!stderr.contains("may still be ON"), "[{at}] warned while auto-connect was off:\n{stderr}");
+        }
+        assert!(!work.exists(), "[{at}] the temporary folder is still there");
+    }
+    let readme = std::fs::read_to_string(begin_dir().join("README.md")).unwrap();
+    assert!(readme.contains(NOTE), "the README doesn't mention {NOTE}");
+}
+
+/// Each step whose sessions connect through Remote Control, or load the
+/// person's own MCP servers, says so when it asks whether to run.
+#[test]
+fn verify_script_says_what_its_connected_sessions_store_and_load() {
+    let script = verify_script();
+    let probe = verify_function(&script, "probe_version");
+    let asks = |start: &str| probe.lines().find(|l| l.contains(start)).unwrap_or_else(|| panic!("no step that starts `{start}`")).to_string();
+    let begin = asks("section \"With you: the begin line");
+    assert!(begin.contains("Anthropic stores their transcripts"), "{begin}");
+    assert!(begin.contains("load your own MCP servers on purpose"), "{begin}");
+    let failure = asks("section \"With you: Remote Control that can't connect");
+    assert!(failure.contains("loads your own MCP servers on purpose"), "{failure}");
+    let server = verify_function(&script, "check_server_mode");
+    assert!(server.contains("Anthropic stores its transcript") && server.contains("may load your own MCP servers"), "{server}");
+    let readme = std::fs::read_to_string(begin_dir().join("README.md")).unwrap();
+    assert!(readme.contains("load your own MCP servers on purpose"), "the README doesn't say which sessions load the person's MCP servers");
 }
 
 #[test]

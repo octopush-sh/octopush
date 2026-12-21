@@ -10,13 +10,19 @@
 # step does, what it asks of you, and what it starts, spends and uploads.
 #
 # What it never does: read or write Claude Code's own state in your home folder, start Claude
-# Code in a mode that skips permission checks, start the real octopush-mcp, or touch your real
-# SSH keys or Octopush settings (the reads it tests are against stand-ins in a throwaway home).
+# Code in a mode that skips permission checks, start the real octopush-mcp itself, or touch your
+# real SSH keys or Octopush settings (the reads it tests are against stand-ins in a throwaway home).
 # Its sessions start in the asking mode under the name each version's --help gives it (manual,
 # or default in older versions); a version whose help lists neither is not run at all.
-# It refuses to start while a variable would route Claude Code around your claude.ai sign-in.
+# The begin-line and can't-connect sessions (and server mode's, if you run it) load your own MCP
+# servers on purpose, as the real begin line does (Octopush's own too, if Octopush registered it
+# with Claude Code), so those servers may contact their services; every other session gets only
+# a stand-in server or none.
+# It refuses to start while a variable would route Claude Code around your claude.ai sign-in, or
+# while claude auth status reports an API provider other than Anthropic's own.
 # The one step that needs Claude Code's "Enable Remote Control for all sessions" comes last, and
-# ends only once you say you turned it off again.
+# ends only once you say you turned it off again; until then AUTO-CONNECT-MAY-STILL-BE-ON.txt in
+# the output folder says how to turn it off.
 #
 # Exit status: 0 when every version it ran wrote fixtures, 3 when only some did, 1 when none
 # did, 2 when it can't start, 4 when the terminal went away while it waited for an answer.
@@ -85,8 +91,10 @@ OUT=${OUT:-"$HOME/octopush-verify-$(date +%Y%m%d-%H%M%S)"}
 # ─── The temporary folder, and what is said on any exit ───────────────────────
 
 # untouched, then maybe-on from the moment you are asked to turn auto-connect on, until you say
-# it is off again.
+# it is off again. While it is maybe-on, RC_NOTE in the output folder says so and how to turn it
+# off; it stays there when the run ends first, even when the terminal closes or the run is killed.
 RC_GLOBAL=untouched
+RC_NOTE=AUTO-CONNECT-MAY-STILL-BE-ON.txt
 WORK=""
 
 # shellcheck disable=SC2317  # called from the exit trap
@@ -96,7 +104,25 @@ autoconnect_warning() {
   printf '  While it is on, every Claude Code session you start on this Mac connects to Remote\n'
   printf '  Control, and Anthropic stores that session'"'"'s transcript on its servers.\n'
   printf '  Turn it off now: run claude, type /config, turn off "Enable Remote Control for all\n'
-  printf '  sessions", then type /exit.\n\n'
+  printf '  sessions", then type /exit. %s says the same.\n\n' "$OUT/$RC_NOTE"
+}
+
+# autoconnect_note: RC_NOTE in the output folder, with the steps to turn auto-connect off.
+# shellcheck disable=SC2317  # called from the exit trap too
+autoconnect_note() {
+  { [ -n "$OUT" ] && [ -d "$OUT" ]; } || return 0
+  {
+    printf 'Claude Code'"'"'s "Enable Remote Control for all sessions" may still be ON.\n\n'
+    printf 'verify.sh asked you to turn it on, and ended before you said it was off again.\n'
+    printf 'While it is on, every Claude Code session you start on this Mac connects to Remote\n'
+    printf 'Control, and Anthropic stores that session'"'"'s transcript on its servers.\n\n'
+    printf 'To turn it off:\n'
+    printf '  1. In a terminal, run: claude\n'
+    printf '  2. Type /config.\n'
+    printf '  3. Turn off "Enable Remote Control for all sessions".\n'
+    printf '  4. Type /exit.\n\n'
+    printf 'Then delete this file.\n'
+  } > "$OUT/$RC_NOTE"
 }
 
 # shellcheck disable=SC2317  # the exit trap
@@ -104,6 +130,7 @@ cleanup() {
   local code=$?
   trap - EXIT INT TERM HUP
   if [ "$RC_GLOBAL" = maybe-on ]; then
+    autoconnect_note
     autoconnect_warning >&2
     [ -t 2 ] || { autoconnect_warning > /dev/tty; } 2>/dev/null
   fi
@@ -120,11 +147,12 @@ WORK=$TMP_MADE
 WORK=$(cd "$TMP_MADE" && pwd -P) || WORK=$TMP_MADE
 { [ -n "$WORK" ] && [ -d "$WORK" ]; } || exit 2
 
-# remove <path>: rm -rf, but only inside the temporary folder or the output's fixtures.
+# remove <path>: rm -rf, but only inside the temporary folder or the output's fixtures, or the
+# auto-connect note.
 remove() {
   case "$1" in
     */../*|*/..) echo "verify.sh: refusing to remove $1" >&2; exit 2 ;;
-    "$WORK"/?*|"$OUT"/fixtures/?*) rm -rf "$1" ;;
+    "$WORK"/?*|"$OUT"/fixtures/?*|"$OUT/$RC_NOTE") rm -rf "$1" ;;
     *) echo "verify.sh: refusing to remove $1" >&2; exit 2 ;;
   esac
 }
@@ -199,6 +227,28 @@ for my $k (split /\./, $path) {
 }
 binmode STDOUT, ':encoding(UTF-8)';
 print ref $v ? JSON::PP->new->canonical->allow_nonref->encode($v) : (defined $v ? $v : '');
+PERL
+
+cat > "$WORK/bin/sign-in.pl" <<'PERL'
+# sign-in.pl <claude auth status --json output>: whether Claude Code is signed in with claude.ai
+# and talks to Anthropic's own API. A provider set in the env block of Claude Code's own settings
+# would show in apiProvider; the check of the shell's variables can't see it. Prints firstParty,
+# or unknown when auth status has no apiProvider field (no capture in the recorded fixtures shows
+# that field yet: 2.1.319's auth-status files are hand-written), and succeeds. Otherwise prints
+# what is wrong, naming fields and never their values, and fails.
+use strict; use warnings; use JSON::PP;
+my $text = '';
+if (open my $h, '<:raw', $ARGV[0] // '') { local $/; $text = <$h> // '' }
+my $s = eval { JSON::PP->new->utf8->decode($text) };
+if (ref $s ne 'HASH') { print 'claude auth status --json gave no JSON object to read'; exit 1 }
+my $is = sub { my ($k, $want) = @_; my $v = $s->{$k}; return defined $v && !ref $v && $v eq $want };
+my @wrong;
+push @wrong, "Claude Code isn't signed in (loggedIn)" unless JSON::PP::is_bool($s->{loggedIn}) && $s->{loggedIn};
+push @wrong, "Claude Code's sign-in isn't claude.ai (authMethod)" unless $is->('authMethod', 'claude.ai');
+push @wrong, "Claude Code talks to an API provider other than Anthropic's own (apiProvider isn't firstParty)"
+  if exists $s->{apiProvider} && !$is->('apiProvider', 'firstParty');
+if (@wrong) { print join('; ', @wrong); exit 1 }
+print exists $s->{apiProvider} ? 'firstParty' : 'unknown';
 PERL
 
 cat > "$WORK/bin/json-obj.pl" <<'PERL'
@@ -492,12 +542,14 @@ chmod +x "$WORK/bin/record-hook" "$WORK/bin/mcp-env-report"
 json_obj() { perl "$WORK/bin/json-obj.pl" "$@"; }
 jget() { perl "$WORK/bin/jget.pl" "$1" "$2"; }
 
-# ─── Signed in with claude.ai ─────────────────────────────────────────────────
+# ─── Signed in with claude.ai, on Anthropic's own API ─────────────────────────
 
+# Before any session: the shell's variables are checked above, but a provider set in the env block
+# of your Claude Code settings can show only in what auth status reports. Fields only, never a value.
 "$CURRENT_BIN" auth status --json < /dev/null > "$WORK/auth-signed-in.json" 2> /dev/null
-if [ "$(jget "$WORK/auth-signed-in.json" loggedIn)" != true ] || [ "$(jget "$WORK/auth-signed-in.json" authMethod)" != claude.ai ]; then
-  echo "verify.sh: refusing to start: Claude Code isn't signed in with claude.ai here (authMethod: $(jget "$WORK/auth-signed-in.json" authMethod | head -c 40))." >&2
-  echo "Sign in (run claude, then /login with your claude.ai account) and run it again." >&2
+if ! API_PROVIDER=$(perl "$WORK/bin/sign-in.pl" "$WORK/auth-signed-in.json"); then
+  echo "verify.sh: refusing to start: $API_PROVIDER." >&2
+  echo "Sign in with your claude.ai account (run claude, then /login), take any API provider or routing variable out of the env block of your Claude Code settings for the run, and run it again." >&2
   exit 2
 fi
 
@@ -1014,7 +1066,7 @@ check_server_mode() {
   if [ -n "$flags" ]; then flags="the help names: $flags"; else flags="the help names no argument or flag for a first message"; fi
   record server_mode_first_message "$flags" server-mode/help.txt
   make_repo "$repo"
-  if [ "$(yn "Try server mode with --spawn worktree? It needs the Claude app on your phone.")" != yes ]; then
+  if [ "$(yn "Try server mode with --spawn worktree? It needs the Claude app on your phone. Its session connects through Remote Control, so Anthropic stores its transcript, and it starts without --strict-mcp-config, so it may load your own MCP servers.")" != yes ]; then
     note server_mode_worktrees skipped "skipped by the owner"
     return
   fi
@@ -1067,7 +1119,7 @@ autoconnect_off() {
       "\"Enable Remote Control for all sessions\", then type /exit."
     session rc-config-off "$RC_CONFIG_DIR" "$CLAUDE" "${ASK[@]}"
     confirm "Is \"Enable Remote Control for all sessions\" off now?"; rc=$?
-    if [ $rc -eq 0 ]; then RC_GLOBAL=off; say "It is off. Thank you."; return 0; fi
+    if [ $rc -eq 0 ]; then RC_GLOBAL=off; remove "$OUT/$RC_NOTE"; say "It is off. Thank you."; return 0; fi
     # No terminal left to ask in: the exit warning says how to turn it off.
     [ $rc -eq 2 ] && exit 4
   done
@@ -1081,8 +1133,9 @@ local_off_last() {
     "  minutes. While it is on, EVERY Claude Code session you start on this Mac, in any terminal or app," \
     "  connects to Remote Control, and Anthropic stores that session's transcript (messages, replies," \
     "  tool activity) on its servers. The step ends with a session where you turn it off again, and" \
-    "  keeps asking until you say it is off. Sessions: one to turn it on, 3 for each Claude Code" \
-    "  version, one to turn it off." > /dev/tty
+    "  keeps asking until you say it is off. Until then, $RC_NOTE in the output folder" \
+    "  says how to turn it off, and stays there if the run ends first. Sessions: one to turn it on," \
+    "  3 for each Claude Code version, one to turn it off." > /dev/tty
   if [ "$(yn "Run this step?")" != yes ]; then
     skip_local_off "skipped by the owner"
     return
@@ -1091,6 +1144,7 @@ local_off_last() {
   RC_CONFIG_DIR="$WORK/rc-config/sample-repo"
   make_repo "$RC_CONFIG_DIR"; settings_into "$RC_CONFIG_DIR" '"remoteControlAtStartup": false'
   RC_GLOBAL=maybe-on
+  autoconnect_note
   tell "Turn it ON: in the session that starts now, answer yes if it asks to trust the folder," \
     "type /config, turn on \"Enable Remote Control for all sessions\", then type /exit."
   session rc-config-on "$RC_CONFIG_DIR" "$CLAUDE" "${ASK[@]}"
@@ -1141,6 +1195,10 @@ probe_version() {
   say "Claude Code $VERSION ($CLAUDE), asking mode: $ASK_MODE"
   cp "$HELP" "$KEEP/help.txt"
   note asking_mode_name recorded "$ASK_MODE (--permission-mode's choices in --help: $CHOICES)" help.txt
+  case "$API_PROVIDER" in
+    firstParty) note api_provider recorded "firstParty, as claude auth status --json reported it before the run (Claude Code $CURRENT_VERSION)" ;;
+    *) note api_provider recorded "unknown: claude auth status --json had no apiProvider field before the run (Claude Code $CURRENT_VERSION), so a provider set in the env block of the Claude Code settings was not ruled out" ;;
+  esac
 
   if section "Automatic: sign-in kinds, names shaped like flags, a crew stage's MCP calls and hooks, reads outside the project, fish."; then
     check_auth_status; check_flag_names
@@ -1154,7 +1212,7 @@ probe_version() {
     skip_keys "skipped by the owner" auth_status_kinds flag_shaped_names mcp_env_stage pre_tool_use_mcp_name_and_input \
       pre_tool_use_mcp_matcher pre_tool_use_subagent asking_mode_reads_ssh asking_mode_reads_octopush_settings at_path_outside_worktree fish_begin_line
   fi
-  if section "With you: the begin line, Remote Control and its one-time question (3 short sessions)."; then
+  if section "With you: the begin line, Remote Control and its one-time question (3 short sessions). They connect through Remote Control, so Anthropic stores their transcripts on its servers. They load your own MCP servers on purpose, as the real begin line does (Octopush's too, if Octopush registered it with Claude Code), so those servers may contact their services."; then
     check_begin_lines
   else
     skip_keys "skipped by the owner" begin_line rc_one_time_confirmation rc_output_connected
@@ -1170,7 +1228,7 @@ probe_version() {
     skip_keys "skipped by the owner" trust_never_trusted_worktree hooks_before_trust trust_worktrees_folder_covers_new_worktrees \
       trust_project_folder_covers_its_worktrees check_this_project_helps
   fi
-  if section "With you: Remote Control that can't connect (1 session)."; then
+  if section "With you: Remote Control that can't connect (1 session). It loads your own MCP servers on purpose, as the real begin line does, so those servers may contact their services."; then
     check_rc_failure
   else
     skip_keys "skipped by the owner" rc_output_cannot_connect rc_failure_notification_hook
