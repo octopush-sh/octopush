@@ -1004,6 +1004,10 @@ pub(crate) struct CommandWord {
     /// It holds an expansion the check doesn't model: a variable, `$(…)`, a
     /// backtick span, an extglob.
     pub unmodeled: bool,
+    /// `pattern` with each `$PWD`, `${PWD}`, `$(pwd)` and `` `pwd` `` written
+    /// [`PWD_MARK`] (#1843), when those are the only expansions it doesn't
+    /// model; the path check puts where the command stands in their place.
+    pub here: Option<String>,
     /// The target of an output redirection (`>`, `>>`, `&>`).
     pub writes: bool,
     /// The target of any redirection, input or output.
@@ -1055,12 +1059,31 @@ pub(crate) fn command_key(command: &str) -> Option<String> {
     (!lexer.opaque && !lexer.shape.is_empty()).then(|| serde_json::to_string(&lexer.shape).unwrap_or_default())
 }
 
+/// Where [`CommandWord::here`] had a `$PWD`, `${PWD}`, `$(pwd)` or `` `pwd` ``
+/// (#1843). A command can't hold a NUL: the shell never gets one.
+pub(crate) const PWD_MARK: char = '\0';
+
+/// Whether `text`, an expansion as written, is where the command stands
+/// (#1843): `$PWD`, `${PWD}`, or `pwd` (with `-L` or `-P`) in `$(…)` or
+/// backticks.
+fn pwd_spelling(text: &str) -> bool {
+    static PWD: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let pwd = PWD.get_or_init(|| regex::Regex::new(r"^(?:\$PWD|\$\{PWD\}|\$\(\s*pwd(?:\s+-[LP]+)*\s*\)|`\s*pwd(?:\s+-[LP]+)*\s*`)$").unwrap());
+    pwd.is_match(text)
+}
+
 #[derive(Default)]
 struct WordBuf {
     pattern: String,
     spliced: String,
     unmodeled: bool,
     quoted: bool,
+    /// `pattern` with [`PWD_MARK`] for each spelling of where it stands.
+    here: String,
+    /// It holds a spelling of where it stands ([`pwd_spelling`]).
+    pwd: bool,
+    /// It holds any other expansion the check doesn't model.
+    foreign: bool,
 }
 
 impl WordBuf {
@@ -1068,9 +1091,18 @@ impl WordBuf {
         if quoted && matches!(c, '\\' | '~' | '*' | '?' | '[' | ']' | '{' | '}' | ',') {
             self.pattern.push('\\');
             self.spliced.push('\\');
+            self.here.push('\\');
         }
         self.pattern.push(c);
         self.spliced.push(c);
+        self.here.push(c);
+    }
+
+    /// A `~` written bare, or for `$HOME`: tilde expansion sees it.
+    fn tilde(&mut self) {
+        self.pattern.push('~');
+        self.spliced.push('~');
+        self.here.push('~');
     }
 
     /// Where a `~` expands: at the start, after `NAME=` or `--flag=`, after `@`.
@@ -1172,8 +1204,10 @@ impl Lexer {
                     let inner: String = self.s[self.i + 2..end].iter().collect();
                     let w = self.buf();
                     w.pattern.push_str(&format!("{c}({inner})"));
+                    w.here.push_str(&format!("{c}({inner})"));
                     w.spliced.push_str(&inner);
                     w.unmodeled = true;
+                    w.foreign = true;
                     self.i = end + 1;
                 }
                 '\'' => {
@@ -1197,8 +1231,7 @@ impl Lexer {
                     // An unquoted `~` stays bare: expanded where a word starts.
                     let w = self.buf();
                     if c == '~' {
-                        w.pattern.push(c);
-                        w.spliced.push(c);
+                        w.tilde();
                     } else {
                         w.lit(c, false);
                     }
@@ -1270,6 +1303,7 @@ impl Lexer {
             pattern: strip(&w.pattern),
             spliced: strip(&w.spliced),
             unmodeled: w.unmodeled,
+            here: (w.pwd && !w.foreign).then(|| strip(&w.here)),
             writes: target == Some(true),
             redirect: target.is_some(),
             word: crate::talk_guard::unescape(&w.pattern),
@@ -1394,9 +1428,7 @@ impl Lexer {
     /// A variable from `from` to `to`: home where a `~` would expand.
     fn expansion(&mut self, from: usize, to: usize, home: bool) {
         if home && self.word.as_ref().is_none_or(WordBuf::tilde_ok) {
-            let w = self.buf();
-            w.pattern.push('~');
-            w.spliced.push('~');
+            self.buf().tilde();
             self.i = to;
         } else {
             self.raw(from, to);
@@ -1408,6 +1440,13 @@ impl Lexer {
         let to = to.min(self.s.len());
         let text: String = self.s[from..to].iter().collect();
         let w = self.buf();
+        if pwd_spelling(&text) {
+            w.here.push(PWD_MARK);
+            w.pwd = true;
+        } else {
+            w.here.push_str(&text);
+            w.foreign = true;
+        }
         w.pattern.push_str(&text);
         w.unmodeled = true;
         self.i = to;
@@ -10779,6 +10818,16 @@ mod tests {
             shapes,
             [("cat", "cat", false), ("~/.ssh", "~/.ssh", false), ("\\~/k", "\\~/k", false), ("$X/y", "/y", true), ("~/z", "~/z", false), ("a$HOME", "a", true), ("~/.@(ssh|aws)", "~/.ssh|aws", true)]
         );
+        // Where the command stands is marked (#1843), unless the word holds
+        // another expansion; a quoted `$PWD` is only text.
+        let here = |line: &str| command_words(line).into_iter().map(|w| w.here).collect::<Vec<_>>();
+        let m = PWD_MARK;
+        assert_eq!(
+            here("cat \"$PWD/../a\" ${PWD}/b $(pwd)/c `pwd -P`/d $( pwd -L )/e --in=$PWD/f"),
+            [None, Some(format!("{m}/../a")), Some(format!("{m}/b")), Some(format!("{m}/c")), Some(format!("{m}/d")), Some(format!("{m}/e")), Some(format!("{m}/f"))]
+        );
+        assert_eq!(here("cat $PWD/$X '$PWD'/a $PWDX/a $(pwd; ls)/a $(/bin/pwd)/a"), [None::<String>, None, None, None, None, None]);
+        assert_eq!(here("cat '*'$PWD"), [None, Some(format!("\\*{m}"))]);
     }
 
     #[test]

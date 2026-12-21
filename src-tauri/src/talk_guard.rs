@@ -1129,15 +1129,19 @@ impl Reach {
     /// word is expanded as macOS's bash would from `cwd` (the shared shell's,
     /// else the workspace): braces ([`brace_expand`]), `~` and `$HOME`, globs
     /// against the disk ([`glob_paths`]), and a `cd` followed the way bash
-    /// does (logically; `cd -P` physically). Each path is resolved and placed
-    /// like a file tool's ([`Reach::reached`]).
+    /// does (logically; `cd -P` physically). `$PWD`, `${PWD}`, `$(pwd)`,
+    /// `` `pwd` `` and `~+` are where the command stands, or every place it
+    /// stood once a `cd` or subshell may have moved it (#1843). Each path is
+    /// resolved and placed like a file tool's ([`Reach::reached`]).
     ///
     /// A credentials location asks, Deny leading (`sensitive`), and so does a
     /// folder holding one when a command that reads whole folders gets it
     /// ([`walking_segments`]), a word whose expansion the check can't follow
-    /// (a variable, `$(…)`, `~user`, `~+`, `~-`, an extglob) when it names a
+    /// (another variable, `$(…)`, `~user`, `~-`, an extglob) when it names a
     /// credentials location ([`credential_part`]), and a credentials path
-    /// inside one word of code or prose (`python3 -c "…"`, `eval "…"`). Any
+    /// inside one word of code or prose (`python3 -c "…"`, `eval "…"`): from
+    /// `/` or `~`, and, in an interpreter's code string ([`code_strings`]) or a
+    /// here-string or here-document, one that goes up a `..`. Any
     /// other path outside the workspace asks, except a read under the
     /// system's folders ([`SYSTEM_READS`]) or in a folder a read grant in
     /// `grants` covers, and any path in a folder that may be granted when
@@ -1254,9 +1258,14 @@ impl Reach {
         // Where the command stands (`None`: after a `cd` the check can't
         // follow), and `Some(-P)` while a `cd` waits for its target.
         let mut cwd = Some(here(start.to_path_buf()));
+        // Every place the command stood, where `$PWD` may be once a `cd`,
+        // `pushd`, `popd` or subshell came before it (#1843): a `cd` may
+        // fail, or end with its subshell.
+        let mut stood = vec![start.to_path_buf()];
+        let code = code_strings(&words);
         let mut cd: Option<bool> = None;
         let mut segment = 0;
-        for w in &words {
+        for (k, w) in words.iter().enumerate() {
             if scan.over {
                 return None;
             }
@@ -1268,6 +1277,7 @@ impl Reach {
                 segment = w.segment;
                 if cd.take().is_some() {
                     cwd = self.home.clone().map(&here);
+                    stood.extend(self.home.clone());
                 }
             }
             let text = unescape(&w.pattern);
@@ -1287,7 +1297,30 @@ impl Reach {
                 false => Lands { base: &c.real, lexical: false, fast: c.fast, careful: c.careful },
             });
             let ctx = Ctx { role: w.role, walk: walking[w.segment], writes: w.writes, follow: following[w.segment].links, anchored: known(w.segment) };
-            let (hit, leads) = self.scan_word(w, &text, lands, ctx, scan);
+            // Code an interpreter runs from a string, and what a command gets
+            // on its input, have their `..` paths judged from where it stands (#1843).
+            let strings = (w.role == WordRole::Data || code[k]).then(|| cwd.as_ref().map(|c| c.real.as_path())).flatten();
+            let (hit, leads) = match pwd_form(w) {
+                // `$PWD`, `$(pwd)`, `~+` (#1843): where the command stands
+                // or, once it may have moved, each place it stood.
+                Some(form) => {
+                    let now = cwd.as_ref().filter(|_| known(w.segment)).map(|c| c.logical.clone());
+                    let places = now.clone().map_or_else(|| stood.clone(), |p| vec![p]);
+                    let mut found = (None, None);
+                    for place in &places {
+                        let pattern = form.replace(crate::chat_engine::PWD_MARK, &escaped(place));
+                        let expanded = CommandWord { spliced: pattern.clone(), pattern, unmodeled: false, here: None, ..w.clone() };
+                        let (hit, leads) = self.scan_word(&expanded, &unescape(&expanded.pattern), lands, ctx, strings, scan);
+                        if hit.is_some() {
+                            found = (hit, None);
+                            break;
+                        }
+                        found.1 = leads.filter(|_| now.is_some());
+                    }
+                    found
+                }
+                None => self.scan_word(w, &text, lands, ctx, strings, scan),
+            };
             if hit.is_some() {
                 return hit;
             }
@@ -1295,6 +1328,7 @@ impl Reach {
                 // `cd -P` stands where the link leads; plain `cd` on its name.
                 let physical = cd == Some(true);
                 cwd = leads.map(|p| here(if physical { resolve(&p).unwrap_or(p) } else { p }));
+                stood.extend(cwd.as_ref().map(|c| c.logical.clone()));
                 cd = None;
             }
             if w.role == WordRole::Program {
@@ -1343,8 +1377,9 @@ impl Reach {
     }
 
     /// One word of a command: the sensitive hit if it has one, and where it
-    /// leads when that is one path (where a `cd` goes).
-    fn scan_word(&self, w: &CommandWord, text: &str, lands: Option<Lands>, ctx: Ctx, scan: &mut Scan) -> (Option<Reached>, Option<PathBuf>) {
+    /// leads when that is one path (where a `cd` goes). `strings`: where the
+    /// command stands, when its `..` paths in code or data are judged (#1843).
+    fn scan_word(&self, w: &CommandWord, text: &str, lands: Option<Lands>, ctx: Ctx, strings: Option<&Path>, scan: &mut Scan) -> (Option<Reached>, Option<PathBuf>) {
         // A walker that follows links, given a folder the check can't
         // place, can't have it scanned: it asks (#1208).
         let follows = ctx.follow && ctx.role == WordRole::Argument && !ctx.writes && !text.starts_with('-');
@@ -1364,13 +1399,13 @@ impl Reach {
         let data = Ctx { role: WordRole::Data, walk: false, writes: false, follow: false, anchored: true };
         if parts.len() > 1 || parts.first().is_some_and(|p| *p != text) {
             for part in parts {
-                if let Some(hit) = self.data_path(part).and_then(|p| self.path_hit(&p, data, None, scan)) {
+                if let Some(hit) = self.data_path(part, strings).and_then(|p| self.path_hit(&p, data, None, scan)) {
                     return (Some(hit), None);
                 }
             }
         }
         if ctx.role == WordRole::Data {
-            return (self.data_path(text).and_then(|p| self.path_hit(&p, ctx, None, scan)), None);
+            return (self.data_path(text, strings).and_then(|p| self.path_hit(&p, ctx, None, scan)), None);
         }
         let Some(alternatives) = brace_expand(&w.pattern, MAX_BRACE_WORDS) else {
             return (named_credential(&w.pattern, &w.pattern), None);
@@ -1444,12 +1479,14 @@ impl Reach {
         (None, leads.pop().filter(|_| leads.is_empty()))
     }
 
-    /// A path in code, prose or a here-document: from `/` or `~` only.
-    fn data_path(&self, text: &str) -> Option<PathBuf> {
+    /// A path in code, prose or a here-document: from `/` or `~`, and, with
+    /// `strings` (where the command stands, #1843), one that goes up a `..`.
+    fn data_path(&self, text: &str, strings: Option<&Path>) -> Option<PathBuf> {
         match text.strip_prefix('~') {
             Some(rest) if rest.is_empty() || rest.starts_with('/') => self.home.as_deref().map(|h| h.join(rest.trim_start_matches('/'))),
             Some(_) => None,
-            None => text.starts_with('/').then(|| PathBuf::from(text)),
+            None if text.starts_with('/') => Some(PathBuf::from(text)),
+            None => strings.filter(|_| Path::new(text).components().any(|c| c == Component::ParentDir)).map(|base| base.join(text)),
         }
     }
 
@@ -2450,6 +2487,76 @@ fn named_credential(pattern: &str, spliced: &str) -> Option<Reached> {
     })
 }
 
+/// A word that names where its command stands (#1843): its `$PWD`, `${PWD}`,
+/// `$(pwd)` and `` `pwd` `` ([`CommandWord::here`]) and a leading `~+`
+/// written [`crate::chat_engine::PWD_MARK`], when the word holds nothing
+/// else the check doesn't model.
+fn pwd_form(w: &CommandWord) -> Option<String> {
+    let (form, marked) = match &w.here {
+        Some(here) => (here.clone(), true),
+        None if !w.unmodeled => (w.pattern.clone(), false),
+        None => return None,
+    };
+    match form.strip_prefix("~+") {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => Some(format!("{}{rest}", crate::chat_engine::PWD_MARK)),
+        _ => marked.then_some(form),
+    }
+}
+
+/// `path` as quoted text of [`CommandWord::pattern`]: what tilde, brace and
+/// glob expansion would read escaped.
+fn escaped(path: &Path) -> String {
+    let mut out = String::new();
+    for c in path.to_string_lossy().chars() {
+        if matches!(c, '\\' | '~' | '*' | '?' | '[' | ']' | '{' | '}' | ',') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Interpreters that run code given as a string after a flag (#1843): the
+/// name (a version after it counts: `python3.12`), its short flags and its
+/// long ones.
+const CODE_FLAGS: &[(&str, &str, &[&str])] = &[("python", "c", &[]), ("node", "ep", &["--eval", "--print"]), ("ruby", "e", &[]), ("perl", "eE", &[])];
+
+/// Which of `words` is code an interpreter runs from a string (#1843,
+/// [`CODE_FLAGS`]): `python3 -c '…'`, `node -e '…'`, `ruby -e '…'`, `perl
+/// -ne '…'`, wrappers unwrapped.
+fn code_strings(words: &[CommandWord]) -> Vec<bool> {
+    let mut out = vec![false; words.len()];
+    let mut from = 0;
+    while from < words.len() {
+        let to = (from..words.len()).find(|&k| words[k].segment != words[from].segment).unwrap_or(words.len());
+        let at: Vec<usize> = (from..to).filter(|&k| words[k].role != WordRole::Data).collect();
+        let seg: Vec<&CommandWord> = at.iter().map(|&k| &words[k]).collect();
+        let run = seg.iter().position(|w| w.role == WordRole::Program).and_then(|p| unwrapped(&seg, p));
+        if let Some(p) = run {
+            let name = unescape(&seg[p].pattern).rsplit('/').next().unwrap_or_default().to_string();
+            let bare = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+            if let Some((_, short, long)) = CODE_FLAGS.iter().find(|(n, ..)| *n == bare) {
+                for (j, w) in seg.iter().enumerate().skip(p + 1) {
+                    let typed = w.word.as_str();
+                    // `--eval=…` holds its code; `-c` and `--eval` give the next word.
+                    let code = if long.iter().any(|l| typed.strip_prefix(*l).is_some_and(|v| v.starts_with('='))) {
+                        Some(at[j])
+                    } else if short_flag(typed, short) || long.contains(&typed) {
+                        at.get(j + 1).copied()
+                    } else {
+                        None
+                    };
+                    if let Some(k) = code {
+                        out[k] = true;
+                    }
+                }
+            }
+        }
+        from = to;
+    }
+    out
+}
+
 /// `s` without the `\` escapes of [`CommandWord::pattern`].
 pub(crate) fn unescape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -3386,7 +3493,6 @@ mod tests {
             ("cat ~/.s${E}sh/id_ed25519", "it names .ssh"),
             ("cat \"$D\"/.aws/credentials", "it names .aws"),
             ("cat ~root/.ssh/id_rsa", "it names .ssh"),
-            ("cat ~+/.aws/credentials", "it names .aws"),
             ("cat ~-/.netrc", "it names .netrc"),
             ("cat ~/.{ssh,aws}/id_ed25519", "~/.ssh holds SSH keys"),
             ("cat ~/.{s,x}sh/id_ed25519", "~/.ssh holds SSH keys"),
@@ -3404,6 +3510,82 @@ mod tests {
         }
         // A variable alone is no credentials name: it doesn't ask.
         assert_eq!(run(&reach, "cat \"$OUT\"/report.txt ${TMPDIR}x"), None);
+    }
+
+    /// `$PWD`, `${PWD}`, `$(pwd)`, `` `pwd` `` and `~+` are where the command
+    /// stands (#1843): from a workspace in `~/.octopush/projects`, whose
+    /// secrets sit three `..` up, each spelling reaches them.
+    #[test]
+    fn where_the_command_stands_is_expanded_before_its_paths_are_judged() {
+        let (_d, ws, home) = octopush_home();
+        let reach = Reach::new(&ws, None, Some(&home));
+        let spellings = ["$PWD", "\"$PWD\"", "${PWD}", "\"${PWD}\"", "$(pwd)", "\"$(pwd)\"", "`pwd`", "$(pwd -P)", "~+"];
+        for f in ["settings.json", "providers.json", "secret-guard.key", "octopush.db"] {
+            for spelled in spellings {
+                for command in [format!("cat {spelled}/../../../{f}"), format!("base64 < {spelled}/../../../{f}"), format!("python3 {spelled}/../../../{f}")] {
+                    let c = run(&reach, &command).unwrap_or_else(|| panic!("{command} asks"));
+                    assert!(c.sensitive && c.grant.is_none() && c.reason.contains(".octopush"), "{command}: {}", c.reason);
+                }
+            }
+        }
+        // Once a `cd` or a subshell may have moved it, each place it stood counts.
+        for command in [
+            "cd src && cat \"$PWD/../../../../providers.json\"",
+            "(cd src); cat \"$PWD/../../../settings.json\"",
+            "cd missing; cat $(pwd)/../../../octopush.db",
+            "pushd src; popd; cat ~+/../../../secret-guard.key",
+        ] {
+            assert!(run(&reach, command).is_some_and(|c| c.sensitive), "{command}");
+        }
+        // Inside the workspace it stays quiet.
+        for command in ["cat \"$PWD/README.md\"", "ls $(pwd)/src ~+/src", "cd src && cat \"$PWD/main.py\"", "python3 `pwd`/src/main.py"] {
+            assert_eq!(run(&reach, command), None, "{command}");
+        }
+        // A quoted `$PWD` or `~+` is only text: a folder by that name.
+        for command in ["echo '$PWD/../../../settings.json'", "cat \"~+\"/../../../settings.json"] {
+            assert!(run(&reach, command).is_some_and(|c| !c.sensitive), "{command}");
+        }
+        // An ordinary workspace, and where the shared shell stands.
+        let (_d2, ws2, home2) = setup();
+        let reach2 = Reach::new(&ws2, None, Some(&home2));
+        assert!(run(&reach2, "cat \"$PWD/../home/.ssh/id_ed25519\"").is_some_and(|c| c.sensitive));
+        assert!(run(&reach2, "cat \"$PWD/../home/notes.txt\"").is_some_and(|c| !c.sensitive && c.reason == "reaches ~/notes.txt outside the workspace"));
+        let c = reach2.command_card(None, "cat ~+/.aws/credentials", Some(&home2), &[]).expect("from home ~+ is home");
+        assert!(c.sensitive && c.reason.ends_with("~/.aws holds AWS credentials"), "{}", c.reason);
+        assert_eq!(run(&reach2, "cat ~+/.aws/credentials"), None, "from the workspace it is the workspace's");
+    }
+
+    /// A `..` path in code an interpreter runs from a string, or in what a
+    /// command gets on its input, is judged from where it stands (#1843).
+    #[test]
+    fn up_paths_in_code_strings_and_input_are_judged() {
+        let (_d, ws, home) = octopush_home();
+        let reach = Reach::new(&ws, None, Some(&home));
+        for command in [
+            "xargs cat <<< ../../../settings.json",
+            "python3 -c \"print(open('../../../providers.json').read())\"",
+            "python3.12 -Ic 'open(\"../../../secret-guard.key\")'",
+            "node -e \"require('fs').readFileSync('../../../providers.json')\"",
+            "node --eval=\"require('fs').readFileSync('../../../octopush.db')\"",
+            "ruby -e \"puts File.read('../../../settings.json')\"",
+            "perl -ne 'print' -e 'open(F, \"../../../settings.json\")'",
+            "timeout 5 python3 -c \"open('../../../projects/../octopush.db')\"",
+            "python3 - <<'EOF'\nprint(open('../../../providers.json').read())\nEOF",
+            "python3 -c \"open('$PWD/../../../settings.json')\"",
+        ] {
+            let c = run(&reach, command).unwrap_or_else(|| panic!("{command} asks"));
+            assert!(c.sensitive && c.reason.contains(".octopush"), "{command}: {}", c.reason);
+        }
+        // Prose isn't code: read as one path, it lands elsewhere.
+        assert!(run(&reach, "git commit -m \"read ../../../settings.json\"").is_some_and(|c| !c.sensitive));
+        // A `..` that stays in the workspace or leads elsewhere is quiet.
+        for command in [
+            "python3 -c \"open('../other/notes.md')\"",
+            "python3 -c \"open('src/../README.md')\"",
+            "xargs cat <<< ../proj-ws/README.md",
+        ] {
+            assert_eq!(run(&reach, command), None, "{command}");
+        }
     }
 
     #[test]
@@ -3885,8 +4067,11 @@ mod tests {
             assert!(!c.sensitive && c.grant.is_none() && c.reason.starts_with("follows links in "), "{}", c.reason);
             // A bare `pushd` swaps folders; the credentials check reads it as `cd`.
             assert!(run(reach, "pushd && zip -r o.zip .").is_some_and(|c| c.grant.is_none()));
-            let c = run(reach, "zip -r o.zip \"$PWD\"").expect("a folder built at run time asks");
+            let c = run(reach, "zip -r o.zip \"$OUT\"").expect("a folder built at run time asks");
             assert!(cut_short(&c, "a folder the check can't place, built while the command runs"), "{}", c.reason);
+            // `$PWD` is where it stands (#1843): its links are scanned as `.`'s are.
+            let (pwd, dot) = (run(reach, "zip -r o.zip \"$PWD\""), run(reach, "zip -r o.zip ."));
+            assert_eq!(pwd.map(|c| (c.reason, c.sensitive)), dot.map(|c| (c.reason, c.sensitive)));
             // Not following links, a cd after the walker, or only absolute roots, run.
             for command in ["cd - && zip -ry o.zip .", "cd \"$PWD\" && ls", "zip -r o.zip src && cd src"] {
                 assert_eq!(run(reach, command), None, "{command}");
