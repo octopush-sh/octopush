@@ -15411,7 +15411,7 @@ mod cli_dialect_tests {
 
     #[test]
     fn the_launchers_read_only_codex_warning_follows_the_backends_refusal() {
-        // `src/lib/codexReadOnlyRefusal.fixtures.json` pins TS
+        // `tests/fixtures/codex-read-only-refusal.json` pins TS
         // `codexReadOnlySandboxNote` to this path (#979): the read-only rule
         // `stage_is_read_only` asks, the dialect of the model and of the
         // escalation model, and the mission's sandbox.
@@ -15420,7 +15420,7 @@ mod cli_dialect_tests {
         use crate::orchestrator::sandbox::stage_isolation;
         use crate::orchestrator::types::{ArtifactKind, RoleEnvironment};
         let fixtures: serde_json::Value =
-            serde_json::from_str(include_str!("../../src/lib/codexReadOnlyRefusal.fixtures.json")).expect("fixtures");
+            serde_json::from_str(include_str!("../tests/fixtures/codex-read-only-refusal.json")).expect("fixtures");
         let cases = fixtures["cases"].as_array().expect("cases");
         assert!(cases.len() >= 10);
         for c in cases {

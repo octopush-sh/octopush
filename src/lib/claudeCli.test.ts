@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import codexCatalog from "./codexEffortLevels.json";
-import refusalFixtures from "./codexReadOnlyRefusal.fixtures.json";
+import refusalFixtures from "../../src-tauri/tests/fixtures/codex-read-only-refusal.json";
 
 const cliVersionMock = vi.hoisted(() => vi.fn());
 vi.mock("./ipc", () => ({ ipc: { claudeCliVersion: cliVersionMock } }));

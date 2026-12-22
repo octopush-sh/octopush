@@ -191,7 +191,7 @@ export function missionRunsSandboxed(execIsolation: string | null, gitIsolation:
  *  escalates, in a mission that runs sandboxed (`missionRunsSandboxed`):
  *  Codex's own read-only sandbox can't run inside Octopush's, so the stage is
  *  refused at launch. Null otherwise. Mirrors `cli_runner::codex_read_only_refusal`;
- *  `codexReadOnlyRefusal.fixtures.json` pins the two (#979). */
+ *  `src-tauri/tests/fixtures/codex-read-only-refusal.json` pins the two (#979). */
 export function codexReadOnlySandboxNote(
   stages: { position: number; role: string; substrate: string; agentModel: string; escalateModel?: string | null }[],
   overrides: Record<number, string>,
