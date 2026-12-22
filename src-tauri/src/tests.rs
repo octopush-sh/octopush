@@ -12972,6 +12972,183 @@ mod orchestrator_tests {
         assert!(!seen[1].drop_deferred_call);
     }
 
+    /// Run `n` (from 0) of the one stage ends the way `step(n)` says: status,
+    /// error, block and the session it reports. Records every built `StageSpec`.
+    struct ScriptedRunner {
+        step: fn(usize) -> (StageStatus, Option<String>, Option<BlockedAsk>, Option<&'static str>),
+        seen: Arc<Mutex<Vec<StageSpec>>>,
+    }
+    #[async_trait::async_trait]
+    impl AgentRunner for ScriptedRunner {
+        async fn run(
+            &self,
+            stage: &StageSpec,
+            _input: &StageInput,
+            _ctx: &StageContext,
+        ) -> crate::error::AppResult<StageOutcome> {
+            let n = self.seen.lock().len();
+            self.seen.lock().push(stage.clone());
+            let (status, error, blocked, session) = (self.step)(n);
+            Ok(StageOutcome {
+                cli: Default::default(),
+                peer_spend: Vec::new(),
+                artifact: StageArtifact {
+                    kind: ArtifactKind::Note,
+                    text: format!("did {}", stage.role),
+                    payload: None,
+                    refs_worktree: false,
+                },
+                input_tokens: 10,
+                output_tokens: 2,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                cost_usd: 0.01,
+                status,
+                tool_calls: vec![],
+                error,
+                verdict: None,
+                session_id: session.map(str::to_string),
+                blocked,
+                blocked_transcript: None,
+            })
+        }
+    }
+
+    /// The error `cli_runner::apply_account_switch_refused` makes of a
+    /// refused `--resume` (#1530).
+    fn account_switch_error() -> String {
+        use crate::orchestrator::cli_runner::{ACCOUNT_SWITCH_REFUSED, ACCOUNT_SWITCH_REFUSED_LINE};
+        format!("{ACCOUNT_SWITCH_REFUSED_LINE}\n{ACCOUNT_SWITCH_REFUSED}\nclaude stopped early (error_during_execution)")
+    }
+
+    #[tokio::test]
+    async fn continuing_on_this_account_resumes_the_refused_session_once_with_the_flag() {
+        // #1530: a turn-cap halt is resumed; Claude Code refuses the resume
+        // because the session began on another account and reports no
+        // session. The stage parks with its session kept, and Continue on
+        // this account resumes exactly that session, once, with the flag.
+        use crate::orchestrator::cli_runner::{ACCOUNT_SWITCH_CONTINUED_NOTICE, ACCOUNT_SWITCH_PARK_NOTICE};
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let runner = ScriptedRunner {
+            step: |n| match n {
+                0 => (StageStatus::Failed, Some("claude stopped early (error_max_turns) — review…".into()), None, Some("sess-a")),
+                1 => (StageStatus::Failed, Some(account_switch_error()), None, None),
+                _ => (StageStatus::Done, None, None, Some("sess-a")),
+            },
+            seen: Arc::clone(&seen),
+        };
+        let (db, ws) = db_with_workspace();
+        let pid = db.lock().insert_pipeline("P", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&pid, 0, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+        let run_id = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        let sink: Arc<dyn EventSink> = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let sink = Arc::new(crate::orchestrator::persist::PersistingSink::new(sink, Arc::clone(&db)));
+        let orch = Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(runner));
+        assert_eq!(orch.run_to_pause(&run_id).await.unwrap(), RunStatus::Paused);
+
+        orch.resolve_checkpoint(&run_id, CheckpointAction::Resume { max_turns_override: None }).await.unwrap();
+        let stage = db.lock().list_run_stages(&run_id).unwrap()[0].clone();
+        assert_eq!(stage.status, "failed", "parked for the director, never retried");
+        assert_eq!(seen.lock().len(), 2);
+        assert_eq!(stage.session_id.as_deref(), Some("sess-a"), "the refused session is kept");
+        let log = db.lock().list_stage_log(&stage.id).unwrap();
+        assert!(log.iter().any(|e| e.contains(ACCOUNT_SWITCH_PARK_NOTICE)), "{log:?}");
+
+        // A plain Resume is not how this halt is answered elsewhere, and the
+        // drop action is refused on it.
+        let err = orch
+            .resolve_checkpoint(&run_id, CheckpointAction::DropDeferredCall { max_turns_override: None })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("can be dropped"), "{err}");
+
+        orch.resolve_checkpoint(&run_id, CheckpointAction::ContinueOnThisAccount { max_turns_override: None })
+            .await
+            .unwrap();
+        let seen = seen.lock();
+        assert_eq!(seen.len(), 3, "the stage ran again after Continue");
+        assert!(!seen[0].allow_account_switch && !seen[1].allow_account_switch, "never on its own");
+        assert_eq!(seen[1].resume_session.as_deref(), Some("sess-a"));
+        assert_eq!(seen[2].resume_session.as_deref(), Some("sess-a"), "the same session");
+        assert!(seen[2].allow_account_switch, "the chosen resume carries the flag");
+        assert!(!db.lock().get_stage_account_switch(&stage.id).unwrap(), "only that run carries it");
+        let log = db.lock().list_stage_log(&stage.id).unwrap();
+        assert!(log.iter().any(|e| e.contains(ACCOUNT_SWITCH_CONTINUED_NOTICE)), "the account change is journaled: {log:?}");
+        assert_eq!(db.lock().list_run_stages(&run_id).unwrap()[0].status, "done");
+    }
+
+    #[tokio::test]
+    async fn starting_fresh_after_a_refused_answered_resume_keeps_the_answers() {
+        // #1530: the director answered a question; the resume that carried
+        // the answers was refused for another account's session. Starting
+        // the stage fresh runs without the session, the answers in its prompt.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let runner = ScriptedRunner {
+            step: |n| match n {
+                0 => (
+                    StageStatus::Done,
+                    None,
+                    Some(BlockedAsk {
+                        summary: "which db?".into(),
+                        questions: vec![BlockedQuestion {
+                            question: "SQLite or Postgres?".into(),
+                            why_blocked: "both fit".into(),
+                            recommended_default: "SQLite".into(),
+                        }],
+                    }),
+                    Some("sess-a"),
+                ),
+                1 => (StageStatus::Failed, Some(account_switch_error()), None, Some("sess-other")),
+                _ => (StageStatus::Done, None, None, Some("sess-new")),
+            },
+            seen: Arc::clone(&seen),
+        };
+        let (db, ws) = db_with_workspace();
+        let pid = db.lock().insert_pipeline("P", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&pid, 0, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+        let run_id = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        let sink: Arc<dyn EventSink> = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let sink = Arc::new(crate::orchestrator::persist::PersistingSink::new(sink, Arc::clone(&db)));
+        let orch = Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(runner));
+        assert_eq!(orch.run_to_pause(&run_id).await.unwrap(), RunStatus::Paused);
+        orch.resolve_checkpoint(&run_id, CheckpointAction::AnswerBlocker { answers: vec!["SQLite".into()], source: None })
+            .await
+            .unwrap();
+        let stage = db.lock().list_run_stages(&run_id).unwrap()[0].clone();
+        assert_eq!(stage.status, "failed");
+        assert_eq!(stage.session_id.as_deref(), Some("sess-a"), "the refused run's report never replaces it");
+
+        orch.resolve_checkpoint(&run_id, CheckpointAction::StartFresh { max_turns_override: Some(40) }).await.unwrap();
+        let seen = seen.lock();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[1].resume_session.as_deref(), Some("sess-a"));
+        assert!(seen[1].feedback.as_deref().is_some_and(|f| f.contains("SQLite")));
+        assert_eq!(seen[2].resume_session, None, "a fresh run");
+        assert!(!seen[2].allow_account_switch);
+        assert!(seen[2].feedback.as_deref().is_some_and(|f| f.contains("SQLite")), "the answers ride the prompt");
+        assert_eq!(seen[2].max_iterations, 40);
+    }
+
+    #[tokio::test]
+    async fn the_account_switch_actions_are_refused_on_any_other_halt() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (orch, run_id, db) = budgeted_cli_run(FirstRunThenDoneRunner {
+            first: || (StageStatus::Failed, Some("compile error".into()), None),
+            first_cost: 0.01,
+            seen: Arc::clone(&seen),
+        });
+        assert_eq!(orch.run_to_pause(&run_id).await.unwrap(), RunStatus::Paused);
+        for action in [
+            CheckpointAction::ContinueOnThisAccount { max_turns_override: None },
+            CheckpointAction::StartFresh { max_turns_override: None },
+        ] {
+            let err = orch.resolve_checkpoint(&run_id, action).await.unwrap_err();
+            assert!(err.to_string().contains("another Claude account"), "{err}");
+        }
+        assert_eq!(db.lock().list_run_stages(&run_id).unwrap()[0].status, "failed", "nothing changed");
+        assert_eq!(seen.lock().len(), 1);
+    }
+
     #[tokio::test]
     async fn answering_a_blocked_cli_stage_carries_its_spend_not_an_older_attempts() {
         // A blocked stage has no artifact or error, so answering it archives

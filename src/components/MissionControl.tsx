@@ -28,7 +28,7 @@ import { isApprovalFlag, useAttentionStore } from "../stores/attentionStore";
 import { useMissionsStore } from "../stores/missionsStore";
 import { INTENT_ICON, intentLabel } from "../lib/missionIntent";
 import { runStatusMeta, isTransientHalt } from "../lib/runStatus";
-import { isSignInExpired } from "../lib/stageHalt";
+import { isAccountSwitchRefused, isSignInExpired } from "../lib/stageHalt";
 import { isPlanWaiting, planLimitedStage, planWaitLine } from "../lib/planWait";
 import { lastActivity } from "../lib/liveLine";
 import { claudeWaitReason, claudeWaitingCopy, claudeWaitingSentence, type ClaudeWaitReason } from "../lib/claudeWaiting";
@@ -861,6 +861,13 @@ function CrewCard({
           cls: "text-octo-rouge",
           word: "sign-in expired",
           title: "Claude sign-in expired — run claude /login, then resume",
+        }
+      : band === "needs-you" && failedStage && isAccountSwitchRefused(failedStage.error)
+      ? {
+          label: "✕",
+          cls: "text-octo-rouge",
+          word: "account changed",
+          title: "This session began on another Claude account or API key — continue it on this account, or start the stage fresh",
         }
       : band === "needs-you" && failedStage
         ? { label: "✕", cls: "text-octo-rouge", word: "halted" }

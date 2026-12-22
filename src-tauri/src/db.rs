@@ -986,6 +986,10 @@ impl Db {
         // whose tool is gone (`CLAUDE_CODE_DROP_UNAVAILABLE_DEFERRED_TOOL`).
         // Set by the Drop-the-call action, cleared when the run starts.
         add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN drop_deferred_pending INTEGER NOT NULL DEFAULT 0")?;
+        // #1530: 1 ⇒ the stage's pending `--resume` continues a session that
+        // began on another Claude account (`--allow-account-switch`). Set by
+        // Continue on this account, cleared when the run starts.
+        add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN account_switch_pending INTEGER NOT NULL DEFAULT 0")?;
         self.conn.execute_batch(
             "UPDATE pipelines SET updated_at = created_at WHERE updated_at IS NULL;
              UPDATE roles SET updated_at = created_at WHERE updated_at IS NULL;",
@@ -9965,6 +9969,28 @@ impl Db {
             .conn
             .query_row(
                 "SELECT drop_deferred_pending FROM run_stages WHERE id = ?1",
+                params![stage_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(v.unwrap_or(0) != 0)
+    }
+
+    /// Mark that the stage's pending `--resume` continues a session that began
+    /// on another Claude account (read back by [`Self::get_stage_account_switch`]).
+    pub fn set_stage_account_switch(&self, stage_id: &str, allow: bool) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE run_stages SET account_switch_pending = ?2 WHERE id = ?1",
+            params![stage_id, allow as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_stage_account_switch(&self, stage_id: &str) -> AppResult<bool> {
+        let v: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT account_switch_pending FROM run_stages WHERE id = ?1",
                 params![stage_id],
                 |r| r.get(0),
             )

@@ -1082,6 +1082,7 @@ pub(crate) fn apply_plan_limit(mut outcome: StageOutcome, watch: &PlanLimitWatch
             || is_deferred_tool_unavailable(e)
             || is_session_not_saved(e)
             || is_compaction_thrash(e)
+            || is_account_switch_refused(e)
     });
     if own_cause {
         return outcome;
@@ -1185,6 +1186,7 @@ pub(crate) fn apply_sign_in_expired(mut outcome: StageOutcome, watch: &PlanLimit
             || is_compaction_thrash(e)
             || is_settings_refused(e)
             || is_sign_in_expired(e)
+            || is_account_switch_refused(e)
     });
     if own_cause {
         return outcome;
@@ -1223,6 +1225,106 @@ pub(crate) fn apply_sign_in_expired(mut outcome: StageOutcome, watch: &PlanLimit
         refs_worktree: false,
     };
     outcome
+}
+
+// ─── A resume refused because the session began on another account (#1530) ─
+//
+// Since 2.1.341 `claude -p` stops before continuing a session that began on
+// another Claude account or API key, unless `--allow-account-switch` is
+// passed. A retry or a stronger model meets the same refusal, and passing the
+// flag on its own would bill the session's remaining turns to another account
+// without the director knowing: the stage parks, and the director chooses.
+
+/// The marker line in the error of such a stage ([`is_account_switch_refused`]).
+pub const ACCOUNT_SWITCH_REFUSED: &str = "(halt: account_switch_refused)";
+
+/// The first line of such a halt: what the journal, the run bar and Mission
+/// Control show.
+pub const ACCOUNT_SWITCH_REFUSED_LINE: &str =
+    "This session began on another Claude account or API key, so Claude Code didn't continue it on this one.";
+
+/// The flag that lets `claude -p --resume` continue another account's or API
+/// key's session (Claude Code 2.1.341).
+pub const ALLOW_ACCOUNT_SWITCH_FLAG: &str = "--allow-account-switch";
+
+/// The journal line of the park: nothing ran on this account yet, and
+/// nothing will until the director chooses.
+pub const ACCOUNT_SWITCH_PARK_NOTICE: &str = "Parked: this session began on another Claude account or API key. \
+     Nothing ran on this one. Continue it on this account, or start the stage fresh.";
+
+/// The journal line of a stage the director continued on this account.
+pub const ACCOUNT_SWITCH_CONTINUED_NOTICE: &str = "Continued on this Claude account: the session began on another \
+     account or API key, so from here its turns are billed to the one Claude Code is signed in to now.";
+
+/// True when a stage error is a resume refused because its session began on
+/// another account: never escalated, never transient, never retried on its
+/// own. The director continues it on this account or starts it fresh.
+pub fn is_account_switch_refused(error: &str) -> bool {
+    error.lines().any(|l| l == ACCOUNT_SWITCH_REFUSED)
+}
+
+/// Whether `text` holds Claude Code's refusal to continue another account's
+/// session. The exact 2.1.341 wording isn't recorded yet, so this keys on the
+/// two switches the changelog says let it continue (`--allow-account-switch`,
+/// `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`), which a refusal that says how to go
+/// on names, and on a session that belongs to, or began on, another account
+/// or API key. Pure.
+pub(crate) fn account_switch_refused_text(text: &str) -> bool {
+    static REFUSAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"--allow-account-switch\b|\bCLAUDE_CODE_DISABLE_ACCOUNT_DIALOG\b",
+            r"|(?i:\b(?:another|a different) (?:claude )?(?:account|api key)'s session\b)",
+            r"|(?i:\bsession (?:was )?(?:started|created|began|belongs) (?:on|with|by|under|to) (?:another|a different) (?:claude )?(?:account|api key)\b)",
+        ))
+        .expect("account switch pattern")
+    });
+    REFUSAL.is_match(text)
+}
+
+/// Mark `outcome` as a refused account switch: a failed Claude `--resume`
+/// (`resuming`) whose error or `evidence` (the raw result line and stderr,
+/// where an `errors` entry the error text leaves out still shows) holds
+/// [`account_switch_refused_text`]. The session is kept so the director can
+/// continue it. A budget or turn stop and every other named halt keep their
+/// own cause. Applied before [`apply_plan_limit`] and
+/// [`apply_sign_in_expired`], whose words a refusal may share.
+pub(crate) fn apply_account_switch_refused(mut outcome: StageOutcome, resuming: bool, evidence: &str) -> StageOutcome {
+    if !resuming || outcome.status != StageStatus::Failed {
+        return outcome;
+    }
+    let error = outcome.error.as_deref().unwrap_or_default();
+    let own_cause = is_budget_stop(error)
+        || error.contains("error_max_turns")
+        || is_tool_deferred(error)
+        || is_deferred_tool_unavailable(error)
+        || is_session_not_saved(error)
+        || is_compaction_thrash(error)
+        || is_settings_refused(error)
+        || is_account_switch_refused(error);
+    if own_cause || !(account_switch_refused_text(error) || account_switch_refused_text(evidence)) {
+        return outcome;
+    }
+    let mut text = format!("{ACCOUNT_SWITCH_REFUSED_LINE}\n{ACCOUNT_SWITCH_REFUSED}");
+    if !error.trim().is_empty() {
+        text.push('\n');
+        text.push_str(error);
+    }
+    outcome.error = Some(text);
+    outcome.verdict = None;
+    outcome.blocked = None;
+    outcome
+}
+
+/// The argv a stage's process gets for continuing another account's
+/// session: [`ALLOW_ACCOUNT_SWITCH_FLAG`], only on a Claude `--resume` the
+/// director chose to continue on this account. Never the env switch, which
+/// would reach every later resume too.
+pub fn account_switch_args(dialect: CliDialect, resuming: bool, allow: bool) -> Vec<String> {
+    if dialect == CliDialect::Claude && resuming && allow {
+        vec![ALLOW_ACCOUNT_SWITCH_FLAG.to_string()]
+    } else {
+        Vec::new()
+    }
 }
 
 /// When the stored claude.ai sign-in ends, epoch seconds, from the `result`
@@ -4864,6 +4966,9 @@ impl CliRunner {
                 ),
             ),
         };
+        // The director chose to continue another account's session (#1530):
+        // this resume only.
+        args.extend(account_switch_args(dialect, resuming, stage.allow_account_switch));
         // A mission the user chose to sandbox also confines the file tools'
         // reads (fresh and resumed). Keyed on the choice, not the effective
         // tier: a readonly mission's forced sandbox keeps the write guard only.
@@ -5532,6 +5637,8 @@ impl CliRunner {
                         if refused {
                             emitter.notice(INNER_SANDBOX_OFF);
                         }
+                        let outcome =
+                            apply_account_switch_refused(outcome, resuming, &format!("{line}\n{stderr_out}"));
                         let watch = plan_watch.lock();
                         let outcome = name_inner_sandbox_off(
                             apply_sign_in_expired(
@@ -5586,6 +5693,7 @@ impl CliRunner {
                     if refused {
                         emitter.notice(INNER_SANDBOX_OFF);
                     }
+                    let out = apply_account_switch_refused(out, resuming, &stderr_out);
                     let watch = plan_watch.lock();
                     Ok(name_inner_sandbox_off(apply_sign_in_expired(apply_plan_limit(out, &watch), &watch), decisive))
                 }

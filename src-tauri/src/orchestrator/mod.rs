@@ -721,6 +721,22 @@ impl Orchestrator {
         max_turns_override: Option<i64>,
         drop_deferred: bool,
     ) -> AppResult<()> {
+        self.resume_failed_stage_with(run_id, s, max_turns_override, drop_deferred, false)
+    }
+
+    /// [`Self::resume_failed_stage`], and with `account_switch` the resume
+    /// continues a session that began on another Claude account (#1530): it
+    /// runs with `--allow-account-switch` and keeps the stage's feedback,
+    /// which the refused resume never delivered (an answered question's
+    /// decisions).
+    fn resume_failed_stage_with(
+        &self,
+        run_id: &str,
+        s: &crate::db::RunStageRow,
+        max_turns_override: Option<i64>,
+        drop_deferred: bool,
+        account_switch: bool,
+    ) -> AppResult<()> {
         if s.artifact.is_some() || s.error.is_some() {
             self.db.lock().archive_stage_attempt(s, None)?;
         }
@@ -735,11 +751,14 @@ impl Orchestrator {
         // Drop the call (#973) on this resume only; a plain Resume never
         // inherits an earlier choice.
         self.db.lock().set_stage_drop_deferred(&s.id, drop_deferred && can_resume)?;
+        // The same for continuing on this account (#1530).
+        self.db.lock().set_stage_account_switch(&s.id, account_switch && can_resume)?;
         // The session's spend so far, taken from THIS row: the resumed run's
         // budget cap sits on top of it.
         self.db.lock().set_stage_resume_prior_cost(&s.id, if can_resume { s.cost_usd } else { 0.0 })?;
         self.db.lock().keep_stage_resume_context(&s.id)?;
-        self.db.lock().reset_run_stage(&s.id, None, None)?;
+        let feedback = if account_switch { s.feedback.as_deref() } else { None };
+        self.db.lock().reset_run_stage(&s.id, None, feedback)?;
         self.recompute_run_cost(run_id)?;
         Ok(())
     }
@@ -1149,6 +1168,16 @@ impl Orchestrator {
         {
             return Ok(false);
         }
+        // A resume refused because the session began on another Claude
+        // account (#1530): a stronger model meets the same refusal. The
+        // director continues it on this account or starts it fresh.
+        if fresh
+            .error
+            .as_deref()
+            .is_some_and(crate::orchestrator::cli_runner::is_account_switch_refused)
+        {
+            return Ok(false);
+        }
         // An OpenAI spend limit: the director raises it, then retries or
         // re-runs on another model; an automatic retry meets the same limit.
         if fresh
@@ -1291,6 +1320,7 @@ impl Orchestrator {
             }
         };
         let drop_deferred = self.db.lock().get_stage_drop_deferred(&stage.id)?;
+        let account_switch = self.db.lock().get_stage_account_switch(&stage.id)?;
         // An organization's lock or cap on Claude Code's effort (#1502): the
         // stage runs at, and records, the level Claude Code really uses, which
         // is what the estimate keys its history on.
@@ -1340,6 +1370,7 @@ impl Orchestrator {
             instructions: stage.instructions.clone(),
             resume_session: if stage.resume_pending { stage.session_id.clone() } else { None },
             drop_deferred_call: stage.resume_pending && drop_deferred,
+            allow_account_switch: stage.resume_pending && account_switch,
             // A resumed Codex session reports its running total; the runner
             // subtracts what it had reported by the end of its last run.
             resume_baseline: match (&stage.session_id, stage.resume_pending) {
@@ -1377,6 +1408,10 @@ impl Orchestrator {
         // The same for a dropped deferred call: only this run drops it.
         if drop_deferred {
             self.db.lock().set_stage_drop_deferred(&stage.id, false)?;
+        }
+        // And for continuing on this account: only this run continues it.
+        if account_switch {
+            self.db.lock().set_stage_account_switch(&stage.id, false)?;
         }
         // Consume-once: the ask_director transcript feeds exactly the run it
         // was answered for — any later re-run starts fresh.
@@ -1794,7 +1829,14 @@ impl Orchestrator {
                 // we want to keep it so the user can Resume. When None (e.g. an
                 // idle/cancel stop that produced no session) we leave the existing
                 // id intact — it may still be valid for a future Resume.
-                if outcome.session_id.is_some() {
+                // A resume refused because the session began on another
+                // Claude account (#1530) keeps the session it refused: it is
+                // alive, and Continue on this account resumes exactly it.
+                let switch_refused = outcome
+                    .error
+                    .as_deref()
+                    .is_some_and(crate::orchestrator::cli_runner::is_account_switch_refused);
+                if outcome.session_id.is_some() && !switch_refused {
                     self.db.lock().set_stage_session(&stage.id, outcome.session_id.as_deref())?;
                 }
                 // Read before outcome.error is (partially) moved below.
@@ -1877,10 +1919,14 @@ impl Orchestrator {
                         tracing::warn!(stage_id = %stage.id, "failed-stage transcript persist failed: {e}");
                     }
                 }
+                // It parks for the director (#1530), its session kept.
+                if switch_refused {
+                    self.journal_notice(&run.id, &stage.id, crate::orchestrator::cli_runner::ACCOUNT_SWITCH_PARK_NOTICE);
+                }
                 // A resume attempt that produced no new session likely hit a
                 // dead/expired session — clear it so the next recovery re-runs
                 // fresh instead of looping on `--resume <dead id>`.
-                if stage.resume_pending && outcome_no_new_session {
+                if stage.resume_pending && outcome_no_new_session && !switch_refused {
                     let _ = self.db.lock().set_stage_session(&stage.id, None);
                 }
                 // A failed stage may still have touched the worktree — keep the
@@ -3119,6 +3165,23 @@ impl Orchestrator {
             }
         }
 
+        // Continue on this account and Start this stage fresh answer only a
+        // resume refused because the session began on another Claude account
+        // (#1530); Continue also needs the session it refused.
+        let refused_switch = |s: &crate::db::RunStageRow| {
+            s.status == "failed" && s.error.as_deref().is_some_and(crate::orchestrator::cli_runner::is_account_switch_refused)
+        };
+        match (&action, &blocked) {
+            (CheckpointAction::ContinueOnThisAccount { .. }, Some(s)) if refused_switch(s) && self.cli_session_resumable(s)? => {}
+            (CheckpointAction::StartFresh { .. }, Some(s)) if refused_switch(s) => {}
+            (CheckpointAction::ContinueOnThisAccount { .. } | CheckpointAction::StartFresh { .. }, _) => {
+                return Err(AppError::Other(
+                    "this stage wasn't stopped for running on another Claude account — resume or re-run it instead".into(),
+                ));
+            }
+            _ => {}
+        }
+
         // Resolving a plan-limited stage (an automatic resume comes through
         // here too, after claiming it) or aborting ends a Claude plan park.
         // Resolving a sibling (a real halt, a gate) leaves the park and its
@@ -3340,6 +3403,33 @@ impl Orchestrator {
                     if s.status == "failed" {
                         self.resume_failed_stage(run_id, s, max_turns_override, drop_deferred)?;
                     }
+                }
+            }
+            CheckpointAction::ContinueOnThisAccount { max_turns_override } => {
+                // Checked above: a failed stage with a resumable session.
+                // The journal says the account changed mid-stage, before the
+                // resumed run's own entries.
+                if let Some(s) = &blocked {
+                    self.resume_failed_stage_with(run_id, s, max_turns_override, false, true)?;
+                    self.journal_notice(run_id, &s.id, crate::orchestrator::cli_runner::ACCOUNT_SWITCH_CONTINUED_NOTICE);
+                }
+            }
+            CheckpointAction::StartFresh { max_turns_override } => {
+                // A Re-run that keeps the feedback the refused resume carried
+                // (an answered question's decisions, say): the fresh attempt
+                // gets it in its prompt. The worktree is kept.
+                if let Some(s) = &blocked {
+                    self.db.lock().archive_stage_attempt(s, None)?;
+                    self.db.lock().retire_stage_cost(run_id, s.cost_usd, s.input_tokens, s.output_tokens)?;
+                    if let Some(mt) = max_turns_override {
+                        self.db.lock().set_stage_max_iterations(&s.id, mt)?;
+                    }
+                    self.db.lock().set_stage_resume_pending(&s.id, false)?;
+                    self.db.lock().set_stage_account_switch(&s.id, false)?;
+                    self.db.lock().set_stage_blocked_transcript(&s.id, None)?;
+                    self.db.lock().reset_run_stage(&s.id, None, s.feedback.as_deref())?;
+                    self.note_decision(run_id, Some(s), "reject");
+                    self.recompute_run_cost(run_id)?;
                 }
             }
             CheckpointAction::Discard => {

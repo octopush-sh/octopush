@@ -2786,6 +2786,107 @@ fn an_expired_sign_in_is_never_read_into_an_api_key_session_or_finished_work() {
     assert!(is_budget_stop(&err) && !is_sign_in_expired(&err), "[{fx}] {err}");
 }
 
+// ─── A resume refused for another account's session → its own park (#1530) ─
+
+const ACCOUNT_SWITCH_REL: &str = "stream-json/resume-account-switch-refused.jsonl";
+const ACCOUNT_SWITCH_STDERR_REL: &str = "stream-json/resume-account-switch-refused.stderr.txt";
+
+#[test]
+fn a_resume_refused_for_another_accounts_session_is_its_own_halt() {
+    use crate::orchestrator::cli_runner::{
+        apply_account_switch_refused, apply_plan_limit, apply_sign_in_expired, is_account_switch_refused,
+        is_plan_limit, is_settings_refused, is_sign_in_expired, ACCOUNT_SWITCH_REFUSED_LINE,
+    };
+    // Synthetic (see the 2.1.341 README): Claude Code 2.1.341 stops a
+    // `--resume` whose session began on another account or API key.
+    let rec = synthesized("2.1.341");
+    let fx = rec.label(ACCOUNT_SWITCH_REL);
+    let events = rec.jsonl(ACCOUNT_SWITCH_REL);
+    let stderr = rec.text(ACCOUNT_SWITCH_STDERR_REL);
+    let line = result_event(&fx, &events).to_string();
+    assert_eq!(require_u64(&fx, result_event(&fx, &events), "num_turns"), 0, "[{fx}] stops before any turn");
+
+    let parsed = parse_cli_result(&line, false, ArtifactKind::Diff, &stderr).unwrap();
+    assert!(!is_settings_refused(parsed.error.as_deref().unwrap()), "[{fx}] not a settings refusal");
+    let out = apply_account_switch_refused(parsed, true, &format!("{line}\n{stderr}"));
+    assert_eq!(out.status, StageStatus::Failed, "[{fx}]");
+    let err = out.error.clone().unwrap();
+    assert!(is_account_switch_refused(&err), "[{fx}] {err}");
+    assert_eq!(err.lines().next(), Some(ACCOUNT_SWITCH_REFUSED_LINE), "[{fx}] {err}");
+    assert!(!crate::fleet_status::is_transient_halt(Some(&err)), "[{fx}] Resume alone doesn't fix it");
+
+    // A plan limit or an expired sign-in never takes it over, even with the
+    // CLI's sign-in notice in the stream.
+    let fed = plan_watch(&synthesized("2.1.340").jsonl(SIGN_IN_REL));
+    let after = apply_sign_in_expired(apply_plan_limit(out.clone(), &fed), &fed);
+    assert_eq!(after.error, out.error, "[{fx}] keeps its own cause");
+    assert!(!is_sign_in_expired(&err) && !is_plan_limit(&err), "[{fx}]");
+    // Applied twice, it stays one halt.
+    assert_eq!(apply_account_switch_refused(out.clone(), true, &line).error, out.error);
+
+    // The `errors` entry alone (no stderr) is enough: the error text leaves
+    // it out, the result line holds it.
+    let quiet = parse_cli_result(&line, false, ArtifactKind::Diff, "").unwrap();
+    assert!(!quiet.error.as_deref().unwrap().contains("--allow-account-switch"), "[{fx}]");
+    let out = apply_account_switch_refused(quiet, true, &line);
+    assert!(is_account_switch_refused(out.error.as_deref().unwrap()), "[{fx}]");
+}
+
+#[test]
+fn an_account_switch_refusal_is_read_only_on_a_failed_resume() {
+    use crate::orchestrator::cli_runner::{apply_account_switch_refused, is_account_switch_refused, is_budget_stop, BUDGET_STOP_SUBTYPE};
+    let rec = synthesized("2.1.341");
+    let fx = rec.label(ACCOUNT_SWITCH_REL);
+    let events = rec.jsonl(ACCOUNT_SWITCH_REL);
+    let r = result_event(&fx, &events).clone();
+    let line = r.to_string();
+
+    // A fresh run can't continue another account's session.
+    let parsed = parse_cli_result(&line, false, ArtifactKind::Diff, "").unwrap();
+    assert!(!is_account_switch_refused(apply_account_switch_refused(parsed, false, &line).error.as_deref().unwrap()));
+
+    // Finished work that talks about the flag stays finished work.
+    let mut done = r.clone();
+    done["is_error"] = Value::Bool(false);
+    done["subtype"] = Value::from("success");
+    done["num_turns"] = Value::from(4);
+    done["result"] = Value::from("Documented --allow-account-switch in the resume guide.");
+    let parsed = parse_cli_result(&done.to_string(), true, ArtifactKind::Note, "").unwrap();
+    let out = apply_account_switch_refused(parsed, true, &done.to_string());
+    assert_eq!(out.status, StageStatus::Done, "[{fx}]");
+    assert!(out.error.is_none(), "[{fx}]");
+
+    // A budget stop keeps its own cause, whatever the line says.
+    let mut budget = r.clone();
+    budget["subtype"] = Value::from(BUDGET_STOP_SUBTYPE);
+    let parsed = parse_cli_result(&budget.to_string(), false, ArtifactKind::Note, "").unwrap();
+    let err = apply_account_switch_refused(parsed, true, &budget.to_string()).error.unwrap();
+    assert!(is_budget_stop(&err) && !is_account_switch_refused(&err), "[{fx}] {err}");
+
+    // Any other failed resume is left alone.
+    let mut other = r.clone();
+    other["errors"] = serde_json::json!(["No conversation found with session ID: aaaaaaaa"]);
+    let parsed = parse_cli_result(&other.to_string(), false, ArtifactKind::Diff, "").unwrap();
+    let err = apply_account_switch_refused(parsed, true, &other.to_string()).error.unwrap();
+    assert!(!is_account_switch_refused(&err), "[{fx}] {err}");
+}
+
+#[test]
+fn allow_account_switch_rides_only_a_claude_resume_the_director_chose() {
+    use crate::orchestrator::cli_runner::{account_switch_args, ALLOW_ACCOUNT_SWITCH_FLAG};
+    // The flag the 2.1.341 changelog names; never the env switch, which would
+    // reach every later resume too.
+    assert_eq!(ALLOW_ACCOUNT_SWITCH_FLAG, "--allow-account-switch");
+    assert_eq!(account_switch_args(CliDialect::Claude, true, true), vec![ALLOW_ACCOUNT_SWITCH_FLAG.to_string()]);
+    assert!(account_switch_args(CliDialect::Claude, true, false).is_empty(), "a plain resume");
+    assert!(account_switch_args(CliDialect::Claude, false, true).is_empty(), "a fresh run");
+    assert!(account_switch_args(CliDialect::Codex, true, true).is_empty(), "Codex has no such flag");
+    let resume = build_cli_args_resume("claude-haiku-4-5", "aaaaaaaa-0000-4000-8000-000000001530", 3, false);
+    assert!(!resume.iter().any(|a| a == ALLOW_ACCOUNT_SWITCH_FLAG), "not on every resume: {resume:?}");
+    let fresh = build_cli_args("claude-haiku-4-5", "sys", 3, false);
+    assert!(!fresh.iter().any(|a| a == ALLOW_ACCOUNT_SWITCH_FLAG));
+}
+
 const TRANSCRIPT_REL: &str = "stream-json/transcript-not-saved.jsonl";
 const TRANSCRIPT_STDERR_REL: &str = "stream-json/transcript-not-saved.stderr.txt";
 

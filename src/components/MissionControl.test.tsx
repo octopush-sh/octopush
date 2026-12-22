@@ -611,6 +611,24 @@ describe("MissionControl", () => {
     expect(container.textContent).not.toContain("stalled");
   });
 
+  it("a run whose resume was refused for another account's session needs you and says so (#1530)", () => {
+    const run = mkRun("a", "paused");
+    const refused = {
+      ...mkStage("s1", "a", 0, "failed"),
+      error:
+        "This session began on another Claude account or API key, so Claude Code didn't continue it on this one.\n(halt: account_switch_refused)\nclaude exited with an error\n— stderr —\nconnection reset",
+    };
+    useRunsStore.setState({ runsByWs: { "ws-a": [run] }, detailByRun: { a: { run, stages: [refused] } } });
+    const { container } = renderRoom();
+    expect(screen.getByText("Needs you")).toBeTruthy();
+    expect(screen.getByText("account changed")).toBeTruthy();
+    expect(
+      screen.getByTitle("This session began on another Claude account or API key — continue it on this account, or start the stage fresh"),
+    ).toBeTruthy();
+    expect(container.textContent).toContain("This session began on another Claude account or API key");
+    expect(container.textContent).not.toContain("stalled");
+  });
+
   it("a run waiting for its Claude plan sits in flight with a sage line and no beacon", () => {
     const resumeAt = Math.floor(Date.now() / 1000) + 3600;
     const run = mkRun("a", "paused", {
