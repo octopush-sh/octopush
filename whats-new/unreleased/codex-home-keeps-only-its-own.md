@@ -1,5 +1,5 @@
 ---
-title: A sandboxed Codex stage starts from a clean home
+title: A sandboxed Codex stage's home keeps only Codex's own files
 kind: fix
 area: app
 highlight: false
