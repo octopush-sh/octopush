@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // Daily ideas digest (VISION.md §9). The agent researches and writes ideas as
 // JSON; this script does everything deterministic: dedupe context, issue
-// creation, ranking, numbering and the digest issue the owner answers.
+// creation, ranking, numbering and the digest issue the PM answers at its
+// check-ins (the owner may answer too; VISION.md §8).
 //
 //   ideas.mjs check              exit 0 if today's digest hasn't been posted yet
 //   ideas.mjs context            Markdown context for the agent (priorities, every
 //                                existing idea for dedupe, items to resurface, what's
-//                                waiting for the owner, what shipped this week)
+//                                waiting for the owner or the PM, what shipped this week)
 //   ideas.mjs post <ideas.json>  validate, create/resurface the idea issues, post the digest
 //
 // ideas.json: [{ "title", "area": "app|api|web", "kind": "feature|improvement|fix",
@@ -147,16 +148,26 @@ export function ideaBody(it, date) {
   ].join("\n");
 }
 
-/** The digest body; `rows` are [{n, ref, title, area, value, difficulty, estimate, url, earlier?}]. */
+/** The two lines that say who answers the digest (VISION.md §8, owner 2026-12-22). */
+export const NOTHING_NEEDS_YOU = "Nothing needs you today.";
+export const NOTHING_FOR_THE_PM = "Nothing is parked or waiting to merge.";
+
+/**
+ * The digest body; `rows` are [{n, ref, title, area, value, difficulty, estimate, url, earlier?}],
+ * `waiting` is `waitingItems`' { owner, pm }. Since 2026-12-22 the PM answers the digest at
+ * its check-ins (VISION.md §8): **Needs you** lists only what stays the owner's (the stable
+ * promotion and `owner-decision` issues), and **The PM decides** lists the rest.
+ */
 export function digestBody({ date, rows, waiting }) {
-  const fmt = (r) => `| ${r.n} | [${sanitize(r.title).replace(/\|/g, "\\|")}](${r.url}) | ${r.area} | ${"●".repeat(r.value)} | ${r.difficulty} | ${r.estimate} |`;
+  const fmt = (r) => `| ${r.n} | [${sanitize(r.title).replace(/\|/g, "\\|")}](${r.url}) | ${r.area} | ${"●".repeat(r.value)} | ${r.difficulty} | ${sanitize(r.estimate).replace(/\|/g, "\\|")} |`;
   const fresh = rows.filter((r) => !r.earlier), earlier = rows.filter((r) => r.earlier);
   const map = Object.fromEntries(rows.map((r) => [String(r.n), r.ref]));
+  const owner = waiting?.owner ?? [], pm = waiting?.pm ?? [];
   return [
-    `**${fresh.length} new idea${fresh.length === 1 ? "" : "s"}**, ranked by value, then difficulty. Reply in a comment, one line each:`,
+    `**${fresh.length} new idea${fresh.length === 1 ? "" : "s"}**, ranked by value, then difficulty. The PM answers each line at its check-in, and you may answer too: one line each, in a comment.`,
     "",
     "`1 yes` · `2 no` · `3 later` (also `sí`, `aún no`; several at once: `1, 4 yes`) — add a note after it if you like.",
-    "`promote 0.4.91` — ship a beta to everyone (you approve it in GitHub). `merge web#12` — publish an approved website PR. `idea: …` — add your own. App and website ideas you approve are built tonight (website PRs wait for your `merge`); API ones are queued until that repo gets a builder.",
+    "`promote 0.4.91` — yours alone: ship a beta to everyone (you approve it in GitHub). `merge web#12` — publish an approved website PR. `idea: …` — add your own. App and website ideas approved here are built tonight (website PRs wait for a `merge`); API ones are queued until that repo gets a builder.",
     "",
     "| # | Idea | Area | Value | Difficulty | Time |",
     "|---|---|---|---|---|---|",
@@ -164,7 +175,12 @@ export function digestBody({ date, rows, waiting }) {
     ...(earlier.length ? ["", "**Still waiting from earlier digests**", "", "| # | Idea | Area | Value | Difficulty | Time |", "|---|---|---|---|---|---|", ...earlier.map(fmt)] : []),
     "",
     "### Needs you",
-    waiting.length ? waiting.map((w) => `- ${w}`).join("\n") : "- Nothing else is waiting.",
+    owner.length ? owner.map((w) => `- ${w}`).join("\n") : NOTHING_NEEDS_YOU,
+    "",
+    "### The PM decides",
+    "The PM answers these at its check-in; you may answer them too.",
+    "",
+    pm.length ? pm.map((w) => `- ${w}`).join("\n") : NOTHING_FOR_THE_PM,
     "",
     `<!-- octopush-digest:${JSON.stringify(map)} -->`,
   ].join("\n");
@@ -178,48 +194,64 @@ export function cmpVersion(a, b) {
 }
 
 /**
- * Website PRs from the web builder that wait for the owner (pure over `gh`):
+ * The label for what only the owner can decide (VISION.md §8): a new price or
+ * Free/Pro boundary, legal terms, a new place user data goes, a VISION
+ * principle. The stable promotion is the owner's too, and is listed apart.
+ */
+export const OWNER_DECISION = "owner-decision";
+
+/**
+ * Website PRs from the web builder that wait on a decision (pure over `gh`):
  * approved by the web review on their head commit with green CI →
  * `merge web#N`; parked (`needs-owner`) → look at it. PRs still being built or
- * reviewed are the cycle's business, not the owner's.
+ * reviewed are the cycle's business. The PM decides all of these; a PR also
+ * labelled `owner-decision` is listed with the owner's items instead.
  */
 export function webWaiting(gh, webIds) {
   const out = [];
   for (const p of listOrEmpty(gh, `repos/${WEB_REPO}/pulls?state=open`)) {
-    if (!labelsOf(p).includes("agent") || p.draft) continue;
+    if (!labelsOf(p).includes("agent") || p.draft || labelsOf(p).includes(OWNER_DECISION)) continue;
     if (!sameLogin(p.user?.login, webIds.builder) || p.head?.repo?.full_name !== WEB_REPO || p.base?.ref !== "main") continue;
-    const link = `[web#${p.number} ${p.title}](${p.html_url})`;
-    if (labelsOf(p).includes("needs-owner")) { out.push(`Website PR parked for you: ${link}`); continue; }
+    const link = `[web#${p.number} ${sanitize(p.title)}](${p.html_url})`;
+    if (labelsOf(p).includes("needs-owner")) { out.push(`Website PR parked: ${link}`); continue; }
     let ci = "unknown", verdict = null;
     try { ci = ciStatus(gh, WEB_REPO, p.head.sha); verdict = verdictFor(gh.list(`repos/${WEB_REPO}/issues/${p.number}/comments`), p.head.sha, webIds.reviewer); } catch { /* not readable */ }
-    if (verdict === "approve" && ci === "success") out.push(`${link} · approved by the web review, CI green — reply \`merge web#${p.number}\` to publish it`);
+    if (verdict === "approve" && ci === "success") out.push(`${link} · approved by the web review, CI green — \`merge web#${p.number}\` publishes it`);
   }
   return out;
 }
 
-/** Everything waiting for the owner besides ideas. `ghFor(repo)` reaches octopush-web with the App token. */
+/**
+ * Everything waiting on a decision besides ideas, split by who makes it
+ * (VISION.md §8, owner 2026-12-22): `owner` holds only what stays the owner's
+ * (the stable promotion, and issues or PRs labelled `owner-decision`); `pm`
+ * holds the rest (parked `needs-owner` issues and PRs, website and API PRs to
+ * merge), which the PM answers at its check-ins. `ghFor(repo)` reaches
+ * octopush-web with the App token.
+ */
 export function waitingItems(gh, ids, ghFor = () => gh) {
-  const out = [];
+  const owner = [], pm = [];
   const webGh = ghFor(WEB_REPO);
+  const ownerOnly = (x) => labelsOf(x).includes(OWNER_DECISION);
   // With the App token (or on a Mac) the web review's verdicts are readable;
   // without it, a workflow token can't read the private repo at all.
-  out.push(...webWaiting(webGh, idsForRepo(ids, WEB_REPO)));
+  pm.push(...webWaiting(webGh, idsForRepo(ids, WEB_REPO)));
   for (const p of listOrEmpty(gh, `repos/${API_REPO}/pulls?state=open`)) {
-    if (!labelsOf(p).includes("agent") || p.draft) continue;
+    if (!labelsOf(p).includes("agent") || p.draft || ownerOnly(p)) continue;
     if (!sameLogin(p.user?.login, ids.builder) || p.head?.repo?.full_name !== API_REPO || p.base?.ref !== "main") continue;
     // A workflow token may not read another repo's Actions runs: CI is then "unknown".
     let ci = "unknown";
     try { ci = ciStatus(gh, API_REPO, p.head.sha); } catch { /* not readable from here */ }
-    out.push(`[api#${p.number} ${p.title}](${p.html_url}) · CI ${ci} — merge it on GitHub`);
+    pm.push(`[api#${p.number} ${sanitize(p.title)}](${p.html_url}) · CI ${ci} — merge it on GitHub`);
   }
   for (const i of listOrEmpty(webGh, `repos/${WEB_REPO}/issues?state=open&labels=needs-owner`)) {
-    if (!i.pull_request) out.push(`Website issue needs your call: [web#${i.number} ${i.title}](${i.html_url})`);
+    if (!i.pull_request && !ownerOnly(i)) pm.push(`Website issue parked: [web#${i.number} ${sanitize(i.title)}](${i.html_url})`);
   }
   for (const p of gh.list(`repos/${APP_REPO}/pulls?state=open`)) {
-    if (labelsOf(p).includes("needs-owner") && sameLogin(p.user?.login, ids.builder)) out.push(`App PR parked for you: [#${p.number} ${p.title}](${p.html_url})`);
+    if (labelsOf(p).includes("needs-owner") && !ownerOnly(p) && sameLogin(p.user?.login, ids.builder)) pm.push(`App PR parked: [#${p.number} ${sanitize(p.title)}](${p.html_url})`);
   }
   for (const i of gh.list(`repos/${APP_REPO}/issues?state=open&labels=needs-owner`)) {
-    if (!i.pull_request) out.push(`Issue needs your call: [#${i.number} ${i.title}](${i.html_url})`);
+    if (!i.pull_request && !ownerOnly(i)) pm.push(`Issue parked: [#${i.number} ${sanitize(i.title)}](${i.html_url})`);
   }
   const rels = gh.list(`repos/${APP_REPO}/releases`, 30)
     .filter((r) => /^v\d+\.\d+\.\d+$/.test(r.tag_name) && !r.draft)
@@ -228,18 +260,46 @@ export function waitingItems(gh, ids, ghFor = () => gh) {
   const beta = rels.find((r) => r.prerelease);
   const ver = (r) => r.tag_name.slice(1);
   if (beta && (!stable || cmpVersion(ver(beta), ver(stable)) > 0)) {
-    out.push(`Beta **${ver(beta)}** is not on stable yet${stable ? ` (stable: ${ver(stable)})` : ""} — [notes](${beta.html_url}) · \`promote ${ver(beta)}\``);
+    owner.push(`Beta **${ver(beta)}** is not on stable yet${stable ? ` (stable: ${ver(stable)})` : ""} — [notes](${beta.html_url}) · \`promote ${ver(beta)}\``);
   }
-  return out;
+  // The issues endpoint lists PRs too: an `owner-decision` PR waits for the owner as well.
+  for (const [g, repo, ref] of [[gh, APP_REPO, "#"], [gh, API_REPO, "api#"], [webGh, WEB_REPO, "web#"]]) {
+    for (const i of listOrEmpty(g, `repos/${repo}/issues?state=open&labels=${OWNER_DECISION}`)) {
+      owner.push(`Your decision${i.pull_request ? " (PR)" : ""}: [${ref}${i.number} ${sanitize(i.title)}](${i.html_url})`);
+    }
+  }
+  return { owner, pm };
 }
 
 /** Written by the owner or the cycle (in the web repo, the cycle is the App's bot). */
 const trustedAuthor = (i, ids, repo = APP_REPO) => { const r = idsForRepo(ids, repo); return [r.owner, r.builder].some((t) => sameLogin(t, i.user?.login)); };
 
-/** An idea may come back only if it's an open, trusted `idea` parked as `later`. */
+/**
+ * An idea may come back only if it's an open, trusted `idea` parked as `later`,
+ * and not an `owner-decision` one: those are listed under **Needs you** only.
+ */
 export function canResurface(issue, ids, repo = APP_REPO) {
   const l = labelsOf(issue ?? {});
-  return !!issue && !issue.pull_request && issue.state === "open" && l.includes("later") && l.includes("idea") && trustedAuthor(issue, ids, repo);
+  return !!issue && !issue.pull_request && issue.state === "open" && l.includes("later") && l.includes("idea") && !l.includes(OWNER_DECISION) && trustedAuthor(issue, ids, repo);
+}
+
+/**
+ * Unanswered ideas from earlier digests, so nothing silently drops off the
+ * list (pure over `ghFor`): numbered from `first`, at most `room`, none already
+ * `listed`. An `owner-decision` idea is left out: it is the owner's, listed
+ * under **Needs you** with its link, and never numbered for the PM to answer.
+ */
+export function earlierRows(ghFor, ids, listed, first, room) {
+  const out = [];
+  for (const repo of ALL_REPOS) {
+    for (const i of listOrEmpty(ghFor(repo), `repos/${repo}/issues?state=open&labels=idea,proposal&sort=created&direction=asc`, 20)) {
+      const ref = `${repo}#${i.number}`;
+      if (i.pull_request || listed.has(ref) || out.length >= room || !trustedAuthor(i, ids, repo) || labelsOf(i).includes(OWNER_DECISION)) continue;
+      const m = /\*\*Value\*\* [●○]+ \((\d)\/5\) · \*\*Difficulty\*\* ([SML]) · \*\*Estimate\*\* ([^·]+?) ·/.exec(i.body ?? "");
+      out.push({ n: first + out.length, ref, title: i.title, area: areaOf(i, repo), value: Number(m?.[1] ?? 3), difficulty: m?.[2] ?? "M", estimate: sanitize(m?.[3]?.trim() ?? "?"), url: i.html_url, earlier: true });
+    }
+  }
+  return out;
 }
 
 function context(gh, now, ids, ghFor = () => gh) {
@@ -264,7 +324,10 @@ function context(gh, now, ids, ghFor = () => gh) {
       if (p.merged_at && p.merged_at >= since) lines.push(`- ${repo.split("/")[1]}#${p.number} ${p.title}`);
     }
   }
-  lines.push("", "## Waiting for the owner (will be listed in the digest automatically)", "", ...waitingItems(gh, ids, ghFor).map((w) => `- ${w}`));
+  const waiting = waitingItems(gh, ids, ghFor);
+  lines.push("", "## Waiting on a decision (will be listed in the digest automatically)", "",
+    "Only the owner's:", ...(waiting.owner.length ? waiting.owner.map((w) => `- ${w}`) : ["- none"]), "",
+    "The PM decides:", ...(waiting.pm.length ? waiting.pm.map((w) => `- ${w}`) : ["- none"]));
   return lines.join("\n");
 }
 
@@ -307,15 +370,7 @@ export function post(gh, file, now, ids, ghFor = () => gh) {
     rows.push({ n: n++, ref: `${repo}#${issue.number}`, title: it.title, area: it.area, value: it.value, difficulty: it.difficulty, estimate: it.estimate, url: issue.html_url });
   }
   // Unanswered ideas from earlier digests, so nothing silently drops off the list.
-  const listed = new Set(rows.map((r) => r.ref));
-  for (const repo of ALL_REPOS) {
-    for (const i of listOrEmpty(ghFor(repo), `repos/${repo}/issues?state=open&labels=idea,proposal&sort=created&direction=asc`, 20)) {
-      const ref = `${repo}#${i.number}`;
-      if (i.pull_request || listed.has(ref) || rows.length >= 25 || !trustedAuthor(i, ids, repo)) continue;
-      const m = /\*\*Value\*\* [●○]+ \((\d)\/5\) · \*\*Difficulty\*\* ([SML]) · \*\*Estimate\*\* ([^·]+?) ·/.exec(i.body ?? "");
-      rows.push({ n: n++, ref, title: i.title, area: areaOf(i, repo), value: Number(m?.[1] ?? 3), difficulty: m?.[2] ?? "M", estimate: m?.[3]?.trim() ?? "?", url: i.html_url, earlier: true });
-    }
-  }
+  rows.push(...earlierRows(ghFor, ids, new Set(rows.map((r) => r.ref)), n, 25 - rows.length));
   for (const old of existing.filter((i) => i.state === "open" && sameLogin(i.user?.login, ids.builder))) gh.send("PATCH", `repos/${APP_REPO}/issues/${old.number}`, { state: "closed", state_reason: "completed" });
   const digest = gh.send("POST", `repos/${APP_REPO}/issues`, { title: digestTitle(date), body: digestBody({ date, rows, waiting: waitingItems(gh, ids, ghFor) }), labels: ["digest"] });
   console.log(`posted ${digest.html_url} with ${rows.filter((r) => !r.earlier).length} new idea(s)`);
