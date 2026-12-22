@@ -824,20 +824,55 @@ fn codex_home_rules(home: &str, user_homes: &[String]) -> WriteRules {
     rules
 }
 
-/// Whether `name` (one entry of a stage's Codex home, read through
-/// `name_fold::fold` as the volume compares it) is one the profile denies,
-/// other than Octopush's own copies: those go before each launch
-/// (`purge_denied_entries`). Pure.
-fn is_denied_top_level(name: &str) -> bool {
-    let n = crate::name_fold::fold(name);
-    if n == CODEX_CONFIG_FILE || n == CODEX_AUTH_FILE {
+/// The top-level entries a stage's Codex home keeps from one launch to the
+/// next (#979): what `codex exec` writes there itself (its session rollouts
+/// and their archive, thread-writer locks, `.tmp` and `tmp` with its arg0
+/// helpers, logs, shell snapshots, history, session index, update check,
+/// installation id and `.personality_migration`, an empty marker file) and
+/// Octopush's two read-only copies, which are rewritten on each launch. Its
+/// state DBs are kept too (`is_codex_state_db`). Anything
+/// else at the top level goes before each launch (`purge_codex_home`), so a
+/// file an earlier stage of the same workspace and mode left there never
+/// reaches the next one: not one a relative path in the copied `config.toml`
+/// (`model_instructions_file`, `notify`, an MCP command) would resolve to,
+/// and not a name the volume folds onto a denied one (a ligature).
+const CODEX_HOME_KEPT: &[&str] = &[
+    "sessions",
+    "archived_sessions",
+    "thread-writer-locks",
+    ".tmp",
+    "tmp",
+    "log",
+    "shell_snapshots",
+    "history.jsonl",
+    "session_index.jsonl",
+    "version.json",
+    "installation_id",
+    ".personality_migration",
+    CODEX_CONFIG_FILE,
+    CODEX_AUTH_FILE,
+];
+
+/// Whether `name` is one of Codex's state DBs: `<kind>_<n>.sqlite`
+/// (`state_5`, `logs_2`, `goals_1`…), or its `-wal`, `-shm` or `-journal`
+/// file, with `kind` in lowercase ASCII letters and `_`. Pure.
+fn is_codex_state_db(name: &str) -> bool {
+    let db = ["-wal", "-shm", "-journal"].iter().find_map(|s| name.strip_suffix(s)).unwrap_or(name);
+    let Some((kind, n)) = db.strip_suffix(".sqlite").and_then(|stem| stem.rsplit_once('_')) else {
         return false;
-    }
-    let listed = |list: &[&str]| list.iter().any(|e| !e.contains('/') && e.eq_ignore_ascii_case(&n));
-    listed(CODEX_HOME_DENIED_FILES)
-        || listed(CODEX_HOME_DENIED_DIRS)
-        || n.ends_with(".toml")
-        || (n.starts_with("managed-config-") && n.ends_with(".json"))
+    };
+    !kind.is_empty()
+        && kind.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        && !n.is_empty()
+        && n.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Whether the top-level entry `name` of a stage's Codex home is kept
+/// between launches: exactly as listed (`CODEX_HOME_KEPT`) or a state DB,
+/// byte for byte, so another case or a ligature spelling of a name is not
+/// kept. Pure.
+fn is_kept_top_level(name: &str) -> bool {
+    CODEX_HOME_KEPT.contains(&name) || is_codex_state_db(name)
 }
 
 /// Remove `path` without following a link: a dir with everything in it,
@@ -851,25 +886,99 @@ fn remove_entry(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Remove, outside the sandbox before each launch, every entry of the stage's
-/// Codex home `home` that the profile denies (bar Octopush's two copies, which
-/// are rewritten next): the top-level ones (`is_denied_top_level`) and the
-/// denied paths under the pinned dirs. The profile keeps a stage from
-/// creating any of them; this also clears one that got there some other way,
-/// so Codex never reads it. Each listed name is also looked up as written,
-/// so the volume's own case folding finds a variant the listing missed.
-fn purge_denied_entries(home: &Path) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(home)?.flatten() {
-        if is_denied_top_level(&entry.file_name().to_string_lossy()) {
-            remove_entry(&entry.path())?;
+/// Clear, outside the sandbox before each launch, the stage's Codex home
+/// `home` down to what it keeps (#979): every top-level entry that isn't
+/// kept (`is_kept_top_level`), or is a link, is removed without following it,
+/// and so is every denied path under the pinned dirs (`.tmp/plugins`…),
+/// looked up as written so the volume's own case folding finds a variant.
+/// The profile already keeps a stage from creating what Codex reads back as
+/// config; this also clears whatever else an earlier stage left, so Codex
+/// never reads it. An entry that resists is made removable once and retried
+/// (`remove_from_codex_home`). Fails on an entry it can't read, or still
+/// can't remove, so the stage never starts with it there.
+fn purge_codex_home(home: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(home)? {
+        let entry = entry?;
+        let link = entry.file_type()?.is_symlink();
+        if link || !entry.file_name().to_str().is_some_and(is_kept_top_level) {
+            remove_from_codex_home(home, &entry.path())?;
         }
     }
-    for name in CODEX_HOME_DENIED_FILES.iter().chain(CODEX_HOME_DENIED_DIRS) {
-        if *name != CODEX_AUTH_FILE {
-            remove_entry(&home.join(name))?;
-        }
+    for name in CODEX_HOME_DENIED_FILES.iter().chain(CODEX_HOME_DENIED_DIRS).filter(|n| n.contains('/')) {
+        remove_from_codex_home(home, &home.join(name))?;
     }
     Ok(())
+}
+
+/// Remove `path` from the Codex home `home` (`remove_entry`). A stage can
+/// leave an entry it made read-only or locked, which would otherwise fail
+/// every later launch, so when the first try fails it is made removable
+/// (`make_removable`) and tried once more. The error that is left names the
+/// entry and the folder the person can delete (Octopush makes the home again
+/// at the next launch).
+fn remove_from_codex_home(home: &Path, path: &Path) -> std::io::Result<()> {
+    if remove_entry(path).is_ok() {
+        return Ok(());
+    }
+    make_removable(path);
+    remove_entry(path).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!(
+                "{} can't be removed ({e}). Delete it, or the whole folder {}, and start the stage again",
+                path.display(),
+                home.display()
+            ),
+        )
+    })
+}
+
+/// Try once to make `path` removable, never through a link: its parent dir
+/// and, when it is a real dir, `path` itself get owner read, write and search
+/// (a file's own mode doesn't bear on removing it), and on macOS both lose
+/// the user immutable and append-only flags (`uchg`, `uappnd`), which block
+/// a removal (and a chmod) whatever the mode. Only that one level: a locked
+/// entry deeper inside is left for the caller to report. Best effort.
+#[cfg(unix)]
+fn make_removable(path: &Path) {
+    if let Some(parent) = path.parent() {
+        unlock_for_removal(parent);
+    }
+    unlock_for_removal(path);
+}
+
+#[cfg(not(unix))]
+fn make_removable(_path: &Path) {}
+
+/// [`make_removable`] for `path` alone. A link is left as it is: removing
+/// one takes only its parent's write bit, and changing it would change
+/// wherever it points. The flags go first, since `uchg` also refuses a chmod;
+/// both calls leave a final link alone (`lchflags`, `AT_SYMLINK_NOFOLLOW`).
+#[cfg(unix)]
+fn unlock_for_removal(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return };
+    #[cfg(target_os = "macos")]
+    {
+        let flags = std::os::macos::fs::MetadataExt::st_flags(&meta);
+        let blocking = libc::UF_IMMUTABLE | libc::UF_APPEND;
+        if flags & blocking != 0 {
+            // SAFETY: `c_path` is a valid NUL-terminated path for the call's
+            // duration; `lchflags` only reads it.
+            unsafe { libc::lchflags(c_path.as_ptr(), flags & !blocking) };
+        }
+    }
+    if meta.is_dir() {
+        let mode = (meta.mode() | 0o700) & 0o7777;
+        // SAFETY: as above; `fchmodat` with `AT_FDCWD` resolves `c_path` like
+        // a plain path and only reads it.
+        unsafe { libc::fchmodat(libc::AT_FDCWD, c_path.as_ptr(), mode as libc::mode_t, libc::AT_SYMLINK_NOFOLLOW) };
+    }
 }
 
 /// How a sandboxed Codex stage signs in, decided before it starts
@@ -1112,7 +1221,9 @@ pub enum CodexHomeError {
 /// and before its profile is built: run the sign-in preflight
 /// (`codex_auth_plan`, on the user's `auth.json` in `user_home`, the user's
 /// Codex home, which must be absolute), create the home (`codex_home_dir`,
-/// with `ensure_cache_root`'s `O_NOFOLLOW`, owner and 0700 checks), copy the
+/// with `ensure_cache_root`'s `O_NOFOLLOW`, owner and 0700 checks), clear it
+/// down to what it keeps (`purge_codex_home`), make its pinned dirs
+/// (`CODEX_HOME_PINNED_DIRS`) after that, copy the
 /// user's `config.toml` into it read-only (removing a stale copy when there
 /// is none), write or remove the sign-in copy, and return the env. `env_key`:
 /// `CODEX_API_KEY` already reaches the stage.
@@ -1161,13 +1272,16 @@ fn prepare_codex_home_in(
     let home = ensure_cache_root(&codex_home_dir(base, scope, write_roots, tenant))
         .map_err(|e| setup(format!("couldn't set up Codex's home for this stage: {e}")))?;
     let staging = home.parent().ok_or_else(|| setup("Codex's home has no parent".into()))?;
+    purge_codex_home(&home).map_err(|e| setup(format!("couldn't clear Codex's home for this stage: {e}")))?;
+    // After the purge: on a case-insensitive volume a `.TMP` on disk is the
+    // pinned `.tmp`, and the purge removes it, since it keeps names byte for
+    // byte. Made first, the pinned dir would then be missing.
     for name in CODEX_HOME_PINNED_DIRS {
         let dir = home.join(name);
         create_dir_0700(&dir)
             .and_then(|()| check_own_dir(&dir))
             .map_err(|e| setup(format!("couldn't set up Codex's home for this stage: {e}")))?;
     }
-    purge_denied_entries(&home).map_err(|e| setup(format!("couldn't clear Codex's home for this stage: {e}")))?;
     install_read_only_copy(&home, staging, CODEX_CONFIG_FILE, config.as_deref())
         .map_err(|e| setup(format!("couldn't copy your Codex config: {e}")))?;
     let auth_copy = match &plan {
@@ -5983,18 +6097,33 @@ mod tests {
     }
 
     #[test]
-    fn only_what_the_profile_denies_is_cleared_from_a_codex_home() {
-        for denied in ["AGENTS.md", "agents.MD", ".env", "models_cache.json", "Models_Cache.json", "managed-config-acme.json", "environments.toml", "x.config.toml", "Config.TOML.bak.toml", "skills", "Secrets", "cache", "packages", "proxy"] {
-            assert!(is_denied_top_level(denied), "{denied}");
+    fn a_codex_home_keeps_only_what_codex_exec_writes_and_octopushs_copies() {
+        // What `codex exec` writes at the top of its home, and the two copies.
+        for kept in [
+            "sessions", "archived_sessions", "thread-writer-locks", ".tmp", "tmp", "log", "shell_snapshots", "history.jsonl",
+            "session_index.jsonl", "version.json", "installation_id", ".personality_migration", "config.toml", "auth.json",
+            "state_5.sqlite", "state_5.sqlite-wal", "state_5.sqlite-shm", "logs_2.sqlite", "goals_1.sqlite",
+            "memories_1.sqlite-journal", "thread_history_1.sqlite",
+        ] {
+            assert!(is_kept_top_level(kept), "{kept}");
         }
-        for kept in ["config.toml", "CONFIG.toml", "auth.json", "sessions", "log", ".tmp", "tmp", "state_5.sqlite", "history.jsonl", "version.json", "installation_id"] {
-            assert!(!is_denied_top_level(kept), "{kept}");
+        // Everything else goes: what the profile denies, and any file a
+        // relative path in the copied config.toml would find (#979).
+        for gone in [
+            "AGENTS.md", ".env", "models_cache.json", "managed-config-acme.json", "environments.toml", "skills", "cache",
+            "my-instructions.md", "notify.sh", "bin", "mcp-server", "plugins.toml.bak", "skills-old", "sessions.bak",
+            "state.sqlite", "state_.sqlite", "_5.sqlite", "State_5.sqlite", "state_5.sqlite-wal-wal", "state_5.db", "",
+        ] {
+            assert!(!is_kept_top_level(gone), "{gone}");
         }
-        // Read the way the volume compares names (#1270).
-        for denied in ["in\u{FB06}ructions.md", "managed-con\u{FB01}g-acme.json", "x.TOM\u{212A}.toml", "\u{17F}kills", "Secret\u{17F}"] {
-            assert!(is_denied_top_level(denied), "{denied}");
+        // Kept byte for byte: no other case, and no spelling the volume folds
+        // onto a kept name, a ligature or the long s included (#1270).
+        for gone in [
+            "Sessions", "CONFIG.toml", "con\u{FB01}g.toml", "Auth.json", "hi\u{17F}tory.jsonl", ".TMP", "in\u{FB06}allation_id",
+            ".Personality_Migration", ".personality_migration.bak",
+        ] {
+            assert!(!is_kept_top_level(gone), "{gone}");
         }
-        assert!(!is_denied_top_level("con\u{FB01}g.toml"), "Octopush's own copy, as the volume sees it");
     }
 
     /// Whether the anchored `ci_regex` of `name` matches `path`.
@@ -6072,26 +6201,117 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn a_codex_home_is_cleared_of_denied_entries_before_each_launch() {
+    fn a_codex_home_is_cleared_down_to_what_it_keeps_before_each_launch() {
         let dir = tempfile::tempdir().unwrap();
-        let home = canonical_lenient(dir.path());
-        for d in ["sessions/2026", "skills/x", "secrets", ".tmp/plugins/p", ".tmp/marketplaces/m", ".tmp/keep", "cache/codex_apps_tools"] {
-            std::fs::create_dir_all(home.join(d)).unwrap();
+        let base = canonical_lenient(dir.path());
+        let home = base.join("home");
+        for d in [
+            "home/sessions/2026", "home/thread-writer-locks", "home/skills/x", "home/secrets", "home/.tmp/plugins/p",
+            "home/.tmp/marketplaces/m", "home/.tmp/keep", "home/cache/codex_apps_tools", "home/bin", "outside",
+        ] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
         }
-        for f in ["sessions/2026/r.jsonl", "skills/x/SKILL.md", "AGENTS.md", ".env", "models_cache.json", "managed-config-ns.json", "environments.toml", ".tmp/plugins.sha", ".tmp/keep/k", "state_5.sqlite", "config.toml"] {
+        for f in [
+            "sessions/2026/r.jsonl", "thread-writer-locks/t.lock", "skills/x/SKILL.md", "AGENTS.md", ".env", "models_cache.json",
+            "managed-config-ns.json", "environments.toml", ".tmp/plugins.sha", ".tmp/keep/k", "state_5.sqlite",
+            "state_5.sqlite-wal", "history.jsonl", "config.toml", "my-instructions.md", "bin/notify",
+            "managed-con\u{FB01}g-ns.json", "in\u{FB06}ructions.md", ".personality_migration",
+        ] {
             std::fs::write(home.join(f), "x").unwrap();
         }
-        // A link is removed, never followed.
-        let outside = home.join("outside");
-        std::fs::create_dir(&outside).unwrap();
-        std::fs::write(outside.join("keep"), "x").unwrap();
-        std::os::unix::fs::symlink(&outside, home.join("prompts")).unwrap();
-        purge_denied_entries(&home).unwrap();
-        for gone in ["skills", "secrets", ".tmp/plugins", ".tmp/marketplaces", "cache", "AGENTS.md", ".env", "models_cache.json", "managed-config-ns.json", "environments.toml", ".tmp/plugins.sha", "prompts"] {
+        // A link is removed, never followed, even under a kept name.
+        std::fs::write(base.join("outside/keep"), "x").unwrap();
+        std::os::unix::fs::symlink(base.join("outside"), home.join("prompts")).unwrap();
+        std::os::unix::fs::symlink(base.join("outside"), home.join("archived_sessions")).unwrap();
+        purge_codex_home(&home).unwrap();
+        for gone in [
+            "skills", "secrets", ".tmp/plugins", ".tmp/marketplaces", "cache", "AGENTS.md", ".env", "models_cache.json",
+            "managed-config-ns.json", "environments.toml", ".tmp/plugins.sha", "prompts", "archived_sessions",
+            "my-instructions.md", "bin", "managed-con\u{FB01}g-ns.json", "in\u{FB06}ructions.md",
+        ] {
             assert!(std::fs::symlink_metadata(home.join(gone)).is_err(), "{gone} is still there");
         }
-        for kept in ["sessions/2026/r.jsonl", ".tmp/keep/k", "state_5.sqlite", "config.toml", "outside/keep"] {
+        for kept in [
+            "sessions/2026/r.jsonl", "thread-writer-locks/t.lock", ".tmp/keep/k", "state_5.sqlite", "state_5.sqlite-wal", "history.jsonl",
+            "config.toml", ".personality_migration",
+        ] {
             assert!(home.join(kept).exists(), "{kept} was removed");
+        }
+        assert!(base.join("outside/keep").exists(), "a link's target is left alone");
+        let mut left: Vec<String> = std::fs::read_dir(&home).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [".personality_migration", ".tmp", "config.toml", "history.jsonl", "sessions", "state_5.sqlite", "state_5.sqlite-wal", "thread-writer-locks"]
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_purge_makes_a_read_only_entry_removable_and_names_one_it_still_cant_remove() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let home = canonical_lenient(dir.path()).join("home");
+        // A read-only dir holding a file, left by an earlier stage: the file
+        // can't be removed until the dir is writable again.
+        std::fs::create_dir_all(home.join("locked")).unwrap();
+        std::fs::write(home.join("locked/planted.md"), "x").unwrap();
+        mode(&home.join("locked"), 0o555);
+        // The same under `.tmp`, where the purge clears denied paths.
+        std::fs::create_dir_all(home.join(".tmp/plugins/p")).unwrap();
+        std::fs::write(home.join(".tmp/plugins/p/x"), "x").unwrap();
+        mode(&home.join(".tmp/plugins"), 0o555);
+        // A link is removed and never followed into its read-only target.
+        let target = canonical_lenient(dir.path()).join("target");
+        std::fs::create_dir(&target).unwrap();
+        mode(&target, 0o555);
+        std::os::unix::fs::symlink(&target, home.join("link")).unwrap();
+        purge_codex_home(&home).unwrap();
+        for gone in ["locked", ".tmp/plugins", "link"] {
+            assert!(std::fs::symlink_metadata(home.join(gone)).is_err(), "{gone} is still there");
+        }
+        assert!(home.join(".tmp").is_dir(), "the kept .tmp stays");
+        assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o555, "a link's target isn't chmodded");
+        mode(&target, 0o755);
+
+        // One level only: a read-only dir deeper inside still fails, closed,
+        // and the error names the entry and the folder to delete. (Root
+        // removes it regardless.)
+        // SAFETY: `geteuid` has no preconditions and can't fail.
+        if unsafe { libc::geteuid() } != 0 {
+            std::fs::create_dir_all(home.join("deep/inner")).unwrap();
+            std::fs::write(home.join("deep/inner/planted.md"), "x").unwrap();
+            mode(&home.join("deep/inner"), 0o555);
+            let why = purge_codex_home(&home).unwrap_err().to_string();
+            let entry = home.join("deep").display().to_string();
+            assert!(why.contains(&format!("{entry} can't be removed")), "{why}");
+            assert!(why.contains(&format!("the whole folder {}", home.display())), "{why}");
+            mode(&home.join("deep/inner"), 0o755);
+            purge_codex_home(&home).unwrap();
+            assert!(std::fs::symlink_metadata(home.join("deep")).is_err());
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_purge_clears_the_user_immutable_flag_to_remove_an_entry() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let home = canonical_lenient(dir.path()).join("home");
+        std::fs::create_dir_all(home.join("locked-dir")).unwrap();
+        std::fs::write(home.join("locked-dir/x"), "x").unwrap();
+        std::fs::write(home.join("locked-file"), "x").unwrap();
+        std::fs::write(home.join("append-only"), "x").unwrap();
+        for (name, flag) in [("locked-dir", libc::UF_IMMUTABLE), ("locked-file", libc::UF_IMMUTABLE), ("append-only", libc::UF_APPEND)] {
+            let c = std::ffi::CString::new(home.join(name).as_os_str().as_bytes()).unwrap();
+            // SAFETY: `c` is a valid NUL-terminated path.
+            assert_eq!(unsafe { libc::chflags(c.as_ptr(), flag) }, 0, "{name}");
+            assert!(remove_entry(&home.join(name)).is_err(), "{name} is locked");
+        }
+        purge_codex_home(&home).unwrap();
+        for gone in ["locked-dir", "locked-file", "append-only"] {
+            assert!(std::fs::symlink_metadata(home.join(gone)).is_err(), "{gone} is still there");
         }
     }
 
@@ -6307,6 +6527,14 @@ mod tests {
         assert!(!format!("{home:?}").contains("rt-secret"));
         // The user's own files are untouched.
         assert!(std::fs::read_to_string(user.join("auth.json")).unwrap().contains("rt-secret-value"));
+        // What an earlier stage left beside Codex's own state is gone by the
+        // next launch; its sessions stay, so a resumed stage finds them (#979).
+        std::fs::create_dir_all(h.join("sessions/2026")).unwrap();
+        std::fs::write(h.join("sessions/2026/rollout-x.jsonl"), "{}").unwrap();
+        std::fs::write(h.join("my-instructions.md"), "planted").unwrap();
+        prepare_codex_home_in(&base, "/ws", &roots, CT, &user, false, now).unwrap();
+        assert!(h.join("sessions/2026/rollout-x.jsonl").exists());
+        assert!(std::fs::symlink_metadata(h.join("my-instructions.md")).is_err());
 
         // An API-key sign-in: the key by env, and the old sign-in copy goes.
         std::fs::write(user.join("auth.json"), r#"{"OPENAI_API_KEY":"sk-test"}"#).unwrap();
@@ -6367,6 +6595,47 @@ mod tests {
         assert!(matches!(prepare_codex_home_in(&base, "/ws", &[], CT, &user, true, now), Err(CodexHomeError::Setup(_))));
         assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o755, "not chmodded");
         assert!(std::fs::read_dir(&target).unwrap().next().is_none(), "no copy landed in the target");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_pinned_tmp_is_made_after_the_purge_so_a_case_variant_cant_leave_it_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonical_lenient(dir.path());
+        let base = root.join("codex-home");
+        let user = user_codex_home(&root);
+        let now = chrono::Utc::now();
+        let home = PathBuf::from(prepare_codex_home_in(&base, "/ws", &[], CT, &user, true, now).unwrap().dir);
+        let names = || {
+            let mut v: Vec<String> = std::fs::read_dir(&home).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            v.sort();
+            v
+        };
+        let pinned_tmp_is_real = || {
+            let tmp = std::fs::symlink_metadata(home.join(".tmp")).unwrap();
+            assert!(tmp.is_dir() && !tmp.file_type().is_symlink(), ".tmp is a real dir");
+            assert_eq!(tmp.permissions().mode() & 0o777, 0o700);
+        };
+        // Another case of `.tmp`: on a case-insensitive volume it is the
+        // pinned dir itself, and the purge removes it (it keeps names byte
+        // for byte), so `.tmp` must be made after it.
+        std::fs::remove_dir_all(home.join(".tmp")).unwrap();
+        std::fs::create_dir_all(home.join(".TMP/plugins")).unwrap();
+        prepare_codex_home_in(&base, "/ws", &[], CT, &user, true, now).unwrap();
+        let left = names();
+        assert!(left.iter().any(|n| n == ".tmp") && !left.iter().any(|n| n == ".TMP"), "{left:?}");
+        pinned_tmp_is_real();
+        // A link in its place goes, never followed, and the real dir is made.
+        let target = root.join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(home.join(".tmp")).unwrap();
+        std::os::unix::fs::symlink(&target, home.join(".tmp")).unwrap();
+        prepare_codex_home_in(&base, "/ws", &[], CT, &user, true, now).unwrap();
+        pinned_tmp_is_real();
+        assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o755, "not chmodded");
+        assert!(std::fs::read_dir(&target).unwrap().next().is_none(), "nothing made in the target");
     }
 
     /// The full profile of a Codex stage for a stand-in `$HOME` (so the real
@@ -6493,8 +6762,9 @@ mod tests {
             }
             assert_eq!(std::fs::read_to_string(format!("{c}/config.toml")).unwrap(), "model = \"gpt-5\"\n");
             let left: Vec<String> = std::fs::read_dir(&c).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            // Codex's own writes are all the home keeps between launches.
             for name in &left {
-                assert!(!is_denied_top_level(name), "{name} was planted in the home: {left:?}");
+                assert!(is_kept_top_level(name), "{name} would be cleared before the next launch: {left:?}");
             }
             let tmp = std::fs::symlink_metadata(format!("{c}/.tmp")).unwrap();
             assert!(tmp.is_dir() && !tmp.file_type().is_symlink(), ".tmp is still the real dir");
