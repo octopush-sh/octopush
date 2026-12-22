@@ -1129,9 +1129,11 @@ impl Reach {
     /// word is expanded as macOS's bash would from `cwd` (the shared shell's,
     /// else the workspace): braces ([`brace_expand`]), `~` and `$HOME`, globs
     /// against the disk ([`glob_paths`]), and a `cd` followed the way bash
-    /// does (logically; `cd -P` physically). `$PWD`, `${PWD}`, `$(pwd)`,
-    /// `` `pwd` `` and `~+` are where the command stands, or every place it
-    /// stood once a `cd` or subshell may have moved it (#1843); one past
+    /// does (logically; `cd -P` physically), however the shell runs it
+    /// ([`shell_moves`], #1860). `$PWD`, `${PWD}`, `$(pwd)`, `` `pwd` `` and
+    /// `~+` are where the command stands, or every place it stood once a
+    /// `cd`, subshell or command that may move the shell unseen came before
+    /// it, and are judged by name as well (#1843); one past
     /// [`MAX_PWD_EXPANSIONS`] or [`MAX_PWD_WORD`] asks ([`unexpanded`]). Each path is
     /// resolved and placed like a file tool's ([`Reach::reached`]).
     ///
@@ -1235,11 +1237,18 @@ impl Reach {
             scan.cut.get_or_insert(LinkCut { shown: "a program the check can't name".to_string(), why });
         }
         // Where a walker that follows links stands is known only with no
-        // `cd`, `pushd`, `popd` or subshell before it (#1208): `cd` isn't
-        // followed for it, since one can fail or end with its subshell.
+        // `cd`, `pushd`, `popd`, subshell or command that may move the shell
+        // unseen before it (#1208, #1860): `cd` isn't followed for it, since
+        // one can fail or end with its subshell.
         let moved = elsewhere || subshell(line);
-        let first_move = words.iter().filter(|w| moves_cwd(std::slice::from_ref(w))).map(|w| w.segment).min();
+        let moves = shell_moves(line, &words);
+        let unseen = moves.iter().position(Moves::unseen);
+        let first_cd = words.iter().filter(|w| moves_cwd(std::slice::from_ref(w))).map(|w| w.segment).min();
+        let first_move = first_cd.into_iter().chain(unseen).min();
         let known = |segment: usize| !moved && first_move.is_none_or(|m| m >= segment);
+        // Known but for a command that may move the shell unseen (#1860):
+        // where the command stands is still the last known folder.
+        let followed = |segment: usize| !moved && first_cd.is_none_or(|m| m >= segment);
         // A plain name costs one lookup, not a full resolve: missing, it is
         // no path the command reads; and it stays where the command stands
         // unless it is a link when that is in the workspace, the workspace
@@ -1260,9 +1269,10 @@ impl Reach {
         // follow), and `Some(-P)` while a `cd` waits for its target.
         let mut cwd = Some(here(start.to_path_buf()));
         // Every place the command stood, where `$PWD` may be once a `cd`,
-        // `pushd`, `popd` or subshell came before it (#1843): a `cd` may
-        // fail, or end with its subshell. Each place once, so a line that
-        // goes back to a folder doesn't reach [`MAX_PWD_EXPANSIONS`].
+        // `pushd`, `popd`, subshell or command that may move the shell
+        // unseen came before it (#1843, #1860): a `cd` may fail, or end with
+        // its subshell. Each place once, so a line that goes back to a
+        // folder doesn't reach [`MAX_PWD_EXPANSIONS`].
         let mut stood = vec![start.to_path_buf()];
         let mut held: HashSet<PathBuf> = HashSet::from([start.to_path_buf()]);
         let mut stand = |stood: &mut Vec<PathBuf>, place: Option<PathBuf>| {
@@ -1272,8 +1282,18 @@ impl Reach {
         };
         let code = code_strings(&words);
         let mut cd: Option<bool> = None;
+        // In a line that defines a function, a `cd` may be in a function's
+        // body (#1860, [`Moves::CdUnseen`]): the check follows it, as it does
+        // any `cd`, and judges each word from where the line started as well,
+        // where the shell stays if that `cd` never runs.
+        let fixed = moves.iter().any(|m| matches!(m, Moves::CdUnseen(_))).then(|| here(start.to_path_buf()));
+        // After a command that may move the shell where the check can't
+        // follow (#1860): relative words still land from the last known
+        // folder, and count by name as well, for the rest of the line: a
+        // later `cd` can fail and leave the shell where that command put it.
+        let mut unseen = false;
         let mut segment = 0;
-        for (k, w) in words.iter().enumerate() {
+        for (i, w) in words.iter().enumerate() {
             if scan.over {
                 return None;
             }
@@ -1282,11 +1302,12 @@ impl Reach {
                 if let Some(hit) = self.here_hit(&following, &walking, segment, known(segment), cwd.as_ref(), scan) {
                     return Some(hit);
                 }
-                segment = w.segment;
                 if cd.take().is_some() {
                     cwd = self.home.clone().map(&here);
                     stand(&mut stood, self.home.clone());
                 }
+                unseen |= moves.get(segment).is_some_and(Moves::unseen);
+                segment = w.segment;
             }
             let text = unescape(&w.pattern);
             let target = cd.is_some() && w.role == WordRole::Argument;
@@ -1301,17 +1322,17 @@ impl Reach {
             // A `cd`'s target lands where bash's logical path does; any other
             // path from where the command physically stands.
             let lands = cwd.as_ref().map(|c| match target && cd == Some(false) {
-                true => Lands { base: &c.logical, lexical: true, fast: false, careful: c.careful },
-                false => Lands { base: &c.real, lexical: false, fast: c.fast, careful: c.careful },
+                true => Lands { base: &c.logical, lexical: true, fast: false, careful: c.careful, unseen },
+                false => Lands { base: &c.real, lexical: false, fast: c.fast, careful: c.careful, unseen },
             });
             let mut ctx = Ctx { role: w.role, walk: walking[w.segment], writes: w.writes, follow: following[w.segment].links, anchored: known(w.segment) };
             // Code an interpreter runs from a string, and what an interpreter
             // gets on its input, have their `..` paths judged from where it
             // stands (#1843).
-            let strings = code[k].and(cwd.as_ref().map(|c| c.real.as_path()));
+            let strings = code[i].and(cwd.as_ref().map(|c| c.real.as_path()));
             // Code written onto its flag (`python3 -c"…"`, `perl -e'…'`) is
             // read without the flag, as data.
-            let flag = match code[k] {
+            let flag = match code[i] {
                 Some(n) if n > 0 && w.word.is_char_boundary(n) => Some(&w.word[..n]),
                 _ => None,
             };
@@ -1319,12 +1340,29 @@ impl Reach {
                 ctx.role = WordRole::Data;
             }
             let unflagged = |t: String| flag.and_then(|f| t.strip_prefix(f)).map_or_else(|| t.clone(), str::to_string);
+            // Where the line started, while a `cd` that may be in a
+            // function's body may have moved the check elsewhere (#1860): a
+            // word is judged from there first, as any other word, by name as
+            // well (`$PWD` counts each place the line stood instead).
+            if let Some(f) = fixed.as_ref().filter(|f| cwd.as_ref().is_none_or(|c| c.real != f.real) && pwd_form(w).is_none()) {
+                let before = Some(Lands { base: &f.real, lexical: false, fast: f.fast, careful: f.careful, unseen });
+                let strings = code[i].map(|_| f.real.as_path());
+                if let (Some(hit), _) = self.scan_word(w, &unflagged(text.clone()), before, ctx, strings, scan) {
+                    return Some(hit);
+                }
+            }
             let (hit, leads) = match pwd_form(w) {
                 // `$PWD`, `$(pwd)`, `~+` (#1843): where the command stands
                 // or, once it may have moved, each place it stood.
                 Some(form) => {
                     let now = cwd.as_ref().filter(|_| known(w.segment)).map(|c| c.logical.clone());
                     let places = now.clone().map_or_else(|| stood.clone(), |p| vec![p]);
+                    // A `cd` to it leads from where the command stands while
+                    // that is known, and after only a command that may move
+                    // the shell unseen from the last known folder, as a
+                    // relative `cd` does there (#1860); `unseen` then keeps
+                    // names counting.
+                    let from = cwd.as_ref().filter(|_| followed(w.segment)).map(|c| c.logical.clone());
                     // Text around it (`"$PWD:x"`, `cwd=$PWD`) makes it no
                     // one path: it is read as data.
                     let around = unescape(&form).replace(crate::chat_engine::PWD_MARK, "");
@@ -1348,12 +1386,15 @@ impl Reach {
                                 found = (hit, None);
                                 break;
                             }
-                            found.1 = leads.filter(|_| now.is_some());
+                            if from.as_ref() == Some(place) {
+                                found.1 = leads;
+                            }
                         }
                     }
                     // `$PWD` may be somewhere the check didn't see it go (a
-                    // `cd "$X"`, `builtin cd`, `{ cd; }`, a script it
-                    // sources): a credentials name in it asks, as on main.
+                    // `cd "$X"`, `cd -`, `eval`, a script it sources): a
+                    // credentials name in it asks, as for any expansion the
+                    // check can't follow.
                     match found.0.or_else(|| named_credential(&w.pattern, &w.spliced)) {
                         Some(hit) => (Some(hit), None),
                         None if capped => {
@@ -1375,12 +1416,12 @@ impl Reach {
                 stand(&mut stood, cwd.as_ref().map(|c| c.logical.clone()));
                 cd = None;
             }
-            if w.role == WordRole::Program {
-                match text.rsplit('/').next().unwrap_or_default() {
-                    "cd" | "pushd" => cd = Some(false),
-                    "popd" => cwd = None,
-                    _ => {}
-                }
+            // The shell's own `cd`, `pushd` or `popd`, wrappers that run it
+            // in the shell unwrapped (#1860, [`shell_moves`]).
+            match moves.get(w.segment) {
+                Some(&Moves::Cd(k) | &Moves::CdUnseen(k)) if k == i => cd = Some(false),
+                Some(&Moves::Popd(k)) if k == i => cwd = None,
+                _ => {}
             }
         }
         if scan.over {
@@ -1395,7 +1436,8 @@ impl Reach {
     /// links), and has the folder it stands in scanned as one it names when
     /// it may walk there ([`Follow::here`]: `rg -L token` reads `.`, and a
     /// searcher's first word may be its pattern). Where it stands unknown
-    /// (`known`: a `cd`, `pushd`, `popd` or subshell came first), it asks.
+    /// (`known`: a `cd`, `pushd`, `popd`, subshell or command that may move
+    /// the shell unseen came first, [`shell_moves`]), it asks.
     fn here_hit(&self, following: &[Follow], walking: &[bool], segment: usize, known: bool, cwd: Option<&Cwd>, scan: &mut Scan) -> Option<Reached> {
         let follow = following.get(segment).copied().unwrap_or_default();
         if !follow.links {
@@ -1455,6 +1497,7 @@ impl Reach {
             return (named_credential(&w.pattern, &w.pattern), None);
         };
         let mut leads = Vec::new();
+        let mut named = None;
         for alt in &alternatives {
             let mut ctx = ctx;
             let (base, rel, plain) = match alt.strip_prefix('~') {
@@ -1483,6 +1526,11 @@ impl Reach {
                     }
                     match &lands {
                         Some(l) => {
+                            // The shell may stand elsewhere (#1860): a
+                            // credentials name asks if the path doesn't.
+                            if l.unseen && named.is_none() {
+                                named = unplaced_credential(alt);
+                            }
                             // `.git` is never plain: a worktree's is a file Git follows.
                             let plain = !l.careful && !alt.contains('/') && !matches!(alt.as_str(), "." | "..") && !has_glob(alt) && crate::name_fold::fold(&unescape(alt)) != ".git";
                             (l.base, alt.as_str(), plain.then_some(l.fast))
@@ -1519,6 +1567,9 @@ impl Reach {
                 }
                 leads.push(p);
             }
+        }
+        if named.is_some() {
+            return (named, None);
         }
         (None, leads.pop().filter(|_| leads.is_empty()))
     }
@@ -1800,6 +1851,9 @@ struct Lands<'a> {
     lexical: bool,
     fast: bool,
     careful: bool,
+    /// The shell may have moved where the check can't follow (#1860): a
+    /// credentials name counts too ([`unplaced_credential`]).
+    unseen: bool,
 }
 
 /// How a path a command names is read: its word's role, whether its command
@@ -1859,7 +1913,7 @@ const LINK_CAPS: LinkCaps = LinkCaps { entries: 100_000, depth: 64, time: std::t
 fn unplaced_cwd() -> LinkCut {
     LinkCut {
         shown: "a folder the check can't place".to_string(),
-        why: "a cd, pushd, popd or subshell before it may have moved it".to_string(),
+        why: "a cd, pushd, popd, subshell or a command the check can't follow before it may have moved it".to_string(),
     }
 }
 
@@ -1867,6 +1921,109 @@ fn unplaced_cwd() -> LinkCut {
 /// by another command too (`builtin cd`).
 fn moves_cwd(words: &[CommandWord]) -> bool {
     words.iter().any(|w| w.role != WordRole::Data && matches!(unescape(&w.pattern).rsplit('/').next(), Some("cd" | "pushd" | "popd")))
+}
+
+/// Builtins and reserved words that run the command after them in the
+/// shell itself (#1860), so a `cd` behind them moves it. `exec` replaces
+/// the shell, and a wrapper such as `sudo`, `env` or `xargs` runs an
+/// outside program, so a `cd` after either moves nothing that follows.
+const IN_SHELL: &[&str] = &["command", "builtin", "time", "!", "{", "if", "then", "else", "elif", "do", "while", "until"];
+
+/// Builtins that may move the shell in a way the check can't follow
+/// (#1860): they run code from a string or a file (`eval`, `source`, `.`),
+/// later (`trap`), or load or switch off builtins (`enable`).
+const MOVES_UNSEEN: &[&str] = &["eval", "source", ".", "trap", "enable"];
+
+/// How one command of a line moves where the shell stands (#1860).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Moves {
+    Stays,
+    /// A `cd` or `pushd`, the index of its word in the line's words: the
+    /// shell goes where its target leads.
+    Cd(usize),
+    /// A `popd`, the index of its word: back somewhere the check can't follow.
+    Popd(usize),
+    /// A `cd` or `pushd` in a line that defines a function, the index of its
+    /// word: it may be in the function's body, so it moves the shell unseen
+    /// (as [`Moves::Unseen`]); the check follows it and judges each word
+    /// from where the line started too ([`Reach::scan_line`]).
+    CdUnseen(usize),
+    /// It may move the shell in a way the check can't follow: what comes
+    /// after is judged from the last known folder and by name too.
+    Unseen,
+}
+
+impl Moves {
+    /// It may move the shell where the check can't follow (#1860).
+    fn unseen(&self) -> bool {
+        matches!(self, Moves::Unseen | Moves::CdUnseen(_))
+    }
+}
+
+/// The index in `words` of the command the shell itself runs in the
+/// segment whose non-data words are `seg`, from its program word at `at`,
+/// past [`IN_SHELL`] words and their flags (`command -p`, `time -p`).
+/// `None` when nothing follows, or for `command -v` / `-V`, which only
+/// says what a name is.
+fn in_shell(words: &[CommandWord], seg: &[usize], at: usize) -> Option<usize> {
+    let mut p = at;
+    while IN_SHELL.contains(&unescape(&words[*seg.get(p)?].pattern).as_str()) {
+        let wrapper = unescape(&words[seg[p]].pattern);
+        p += 1;
+        while let Some(&k) = seg.get(p).filter(|&&k| words[k].word.len() > 1 && words[k].word.starts_with('-')) {
+            if wrapper == "command" && !words[k].word.starts_with("--") && words[k].word.contains(['v', 'V']) {
+                return None;
+            }
+            p += 1;
+        }
+    }
+    seg.get(p).copied()
+}
+
+/// The names `line` defines as functions (`NAME()`, outside quotes, or
+/// `function NAME`).
+fn defined_functions(line: &str, words: &[CommandWord]) -> Vec<String> {
+    static DEFINES: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let defines = DEFINES.get_or_init(|| regex::Regex::new(r"(?:^|[\s;&|({])([A-Za-z_][A-Za-z0-9_.:-]*)[ \t]*\([ \t]*\)").unwrap());
+    let mut names: Vec<String> = defines.captures_iter(&unquoted(line)).map(|c| c[1].to_string()).collect();
+    let keyword = words.windows(2).filter(|p| p[0].role == WordRole::Program && unescape(&p[0].pattern) == "function");
+    names.extend(keyword.map(|p| unescape(&p[1].pattern)));
+    names
+}
+
+/// How each command of a line moves the shell (#1860), indexed by segment:
+/// the command the shell runs, [`IN_SHELL`] words unwrapped (`{ cd; }`,
+/// `command cd`, `if cd; then`, `! cd`, `time cd`), is a `cd`, `pushd` or
+/// `popd`; or it may move the shell unseen: a [`MOVES_UNSEEN`] builtin, a
+/// function the line defines, or a program named at run time (`$X`). In a
+/// line that defines a function, a `cd` may be in its body, which runs
+/// when the function is called: it counts as unseen too
+/// ([`Moves::CdUnseen`]). A function the shared shell defined in an earlier
+/// command isn't known here.
+fn shell_moves(line: &str, words: &[CommandWord]) -> Vec<Moves> {
+    let defined = defined_functions(line, words);
+    let mut out = vec![Moves::Stays; words.iter().map(|w| w.segment + 1).max().unwrap_or(0)];
+    let mut from = 0;
+    while from < words.len() {
+        let to = (from..words.len()).find(|&k| words[k].segment != words[from].segment).unwrap_or(words.len());
+        let seg: Vec<usize> = (from..to).filter(|&k| words[k].role != WordRole::Data).collect();
+        let run = seg.iter().position(|&k| words[k].role == WordRole::Program).and_then(|p| in_shell(words, &seg, p));
+        if let Some(k) = run {
+            let w = &words[k];
+            let name = unescape(&w.pattern);
+            let base = name.rsplit('/').next().unwrap_or_default();
+            out[w.segment] = match base {
+                _ if MOVES_UNSEEN.contains(&base) || defined.contains(&name) || unknown_word(w) => Moves::Unseen,
+                "cd" | "pushd" if !defined.is_empty() => Moves::CdUnseen(k),
+                "popd" if !defined.is_empty() => Moves::Unseen,
+                "cd" | "pushd" => Moves::Cd(k),
+                "popd" => Moves::Popd(k),
+                _ => Moves::Stays,
+            };
+        }
+        from = to;
+    }
+    out
 }
 
 /// `line` with what quotes hold, and escaped characters, blanked out
@@ -2678,6 +2835,13 @@ fn attached_code(typed: &str, chars: &str) -> Option<usize> {
     let at = flags.find(|c: char| chars.contains(c))?;
     let n = 1 + at + 1;
     (flags[..at].chars().all(|c| c.is_ascii_alphabetic()) && n < typed.len()).then_some(n)
+}
+
+/// The sensitive hit for a relative word that names a credentials location
+/// or file after a command that may have moved the shell where the check
+/// can't follow (#1860): the word is also judged from the last known folder.
+fn unplaced_credential(alt: &str) -> Option<Reached> {
+    named_credential(alt, alt).map(|hit| Reached { place: "from a folder the check can't place", ..hit })
 }
 
 /// `s` without the `\` escapes of [`CommandWord::pattern`].
@@ -3688,6 +3852,22 @@ mod tests {
             let c = run(&reach, command).unwrap_or_else(|| panic!("{command} asks"));
             assert!(c.sensitive && c.grant.is_none(), "{command}: {}", c.reason);
         }
+        // After a command that may move the shell unseen (#1860), a `cd` to
+        // `$PWD/…` still leads from the last known folder; and a `cd` in a
+        // line that defines a function, which may be in its body, is still
+        // followed and a place the line may stand, while the line is judged
+        // from where it started too.
+        for command in [
+            "source ./env.sh; cd \"$PWD/src\" && cat ../../../../providers.json",
+            "eval x; cd $(pwd)/src; cat ../../../../settings.json",
+            "f(){ ls; }; cd src; cat \"$PWD/../../../../providers.json\"",
+            "f(){ cd src; }; f; cat ~+/../../../../settings.json",
+            "f(){ ls; }; cd src; cat ../../../../providers.json",
+            "f(){ ls; }; cd src; python3 -c'open(\"../../../../providers.json\")'",
+        ] {
+            let c = run(&reach, command).unwrap_or_else(|| panic!("{command} asks"));
+            assert!(c.sensitive && c.grant.is_none() && c.reason.contains(".octopush"), "{command}: {}", c.reason);
+        }
         // Inside the workspace it stays quiet, and so does text around it.
         for command in [
             "cat \"$PWD/README.md\"",
@@ -3923,6 +4103,89 @@ mod tests {
         // A `cd` the check can't follow: what comes after counts by name only.
         assert!(run(&reach, "cd \"$X\" && cat .ssh/id_ed25519").is_some_and(|c| c.sensitive));
         assert_eq!(run(&reach, "cd - && cat notes.txt"), None);
+    }
+
+    /// A `cd` the shell runs behind a builtin or reserved word is followed;
+    /// after a command that may move the shell unseen (`eval`, `source`, a
+    /// function the line defines), relative words count by name too (#1860).
+    #[test]
+    fn a_cd_written_any_way_the_shell_runs_it_moves_the_check_too() {
+        let (_d, ws, home) = setup();
+        std::fs::create_dir_all(home.join(".aws")).unwrap();
+        std::fs::write(home.join(".aws/credentials"), "c").unwrap();
+        let reach = Reach::new(&ws, None, Some(&home));
+        for (command, names) in [
+            ("{ cd; }; cat .ssh/id_ed25519", "~/.ssh holds SSH keys"),
+            ("command cd && cat .ssh/id_ed25519", "~/.ssh holds SSH keys"),
+            ("command -p cd; cat .ssh/id_ed25519", "~/.ssh holds SSH keys"),
+            ("builtin cd; cat .ssh/id_ed25519", "~/.ssh holds SSH keys"),
+            ("if cd; then cat .aws/credentials; fi", "~/.aws holds AWS credentials"),
+            ("while cd; do cat .aws/credentials; break; done", "~/.aws holds AWS credentials"),
+            ("! cd; cat .ssh/id_ed25519", "~/.ssh holds SSH keys"),
+            ("time cd; cat .ssh/id_ed25519", "~/.ssh holds SSH keys"),
+            ("{ builtin cd ~/.ssh; }; cat id_ed25519", "~/.ssh holds SSH keys"),
+            ("f(){ cd; }; f; cat .ssh/id_ed25519", "it names .ssh"),
+            ("function f { cd; }; f; cat .ssh/id_ed25519", "it names .ssh"),
+            ("eval cd; cat .ssh/id_ed25519", "it names .ssh"),
+            ("source ./x.sh; cat .ssh/id_ed25519", "it names .ssh"),
+            (". ./x.sh && cat .aws/credentials", "it names .aws"),
+            ("trap 'cd' DEBUG; cat .aws/credentials", "it names .aws"),
+            ("$GO; cat .ssh/id_ed25519", "it names .ssh"),
+        ] {
+            let c = run(&reach, command).unwrap_or_else(|| panic!("{command} asks"));
+            assert!(c.sensitive && c.grant.is_none() && c.reason.contains(names), "{command}: {}", c.reason);
+        }
+        // With no `cd`, a workspace's ordinary relative reads stay quiet.
+        for command in [
+            "cat .ssh/id_ed25519",
+            "{ cat a.txt; }",
+            "command cat a.txt",
+            "if true; then cat a.txt; fi",
+            "! grep -q x a.txt",
+            "time cat a.txt",
+            "command -v cd && cat a.txt",
+            "sudo cd; cat a.txt",
+            "exec cd; cat a.txt",
+            "source ./env.sh; cat a.txt",
+            "f(){ ls; }; f; cat a.txt",
+        ] {
+            assert_eq!(run(&reach, command), None, "{command}");
+        }
+        // `{`, `if` and `!` lex as the program word, and the `cd` behind them is followed.
+        for command in ["{ cd; }", "if cd; then ls; fi", "! cd"] {
+            let words = crate::chat_engine::command_words(command);
+            assert_eq!((words[0].role, words[1].role), (WordRole::Program, WordRole::Argument), "{command}");
+            assert_eq!(shell_moves(command, &words)[0], Moves::Cd(1), "{command}");
+        }
+        // A name-only hit says why, with no expansion to blame.
+        let c = run(&reach, "eval cd; cat .ssh/id_ed25519").unwrap();
+        assert_eq!(c.reason, "reaches .ssh/id_ed25519 from a folder the check can't place \u{b7} it names .ssh, which holds credentials");
+    }
+
+    /// After a command that may move the shell unseen (#1860), each
+    /// relative word is still judged from the last known folder, as well as
+    /// by name: a place that runs code, a config file or a path outside asks.
+    #[test]
+    fn a_move_the_check_cant_follow_still_judges_paths_from_the_last_known_folder() {
+        let (d, ws, home) = setup();
+        assert!(std::process::Command::new("git").arg("-C").arg(&ws).args(["init", "-q"]).status().is_ok_and(|s| s.success()));
+        std::fs::create_dir_all(ws.join(".git/hooks")).unwrap();
+        std::fs::write(d.path().join("notes.txt"), "n").unwrap();
+        let reach = Reach::new(&ws, None, Some(&home));
+        let c = run(&reach, "source ./x.sh; echo '{}' > .claude/settings.json").expect("a config file asks");
+        assert_eq!((c.kind, c.sensitive), (CardKind::Config, true), "{}", c.reason);
+        let c = run(&reach, "eval cd; echo x > .git/hooks/pre-commit").expect("a hook asks");
+        assert!(c.reason.contains("it runs code") && c.grant.is_none(), "{}", c.reason);
+        for command in ["source ./x.sh; cat ../notes.txt", "f(){ ls; }; f; echo x > ../out", "$GO; cat ../notes.txt"] {
+            let c = run(&reach, command).unwrap_or_else(|| panic!("{command} asks"));
+            assert!(!c.sensitive && c.reason.contains("outside the workspace"), "{command}: {}", c.reason);
+        }
+        // No later `cd` makes the folder known again: a relative one lands
+        // somewhere unknown, and one to a fixed place can fail.
+        let c = run(&reach, "source ./x.sh; cd sub && cat .ssh/id_ed25519").expect("still by name");
+        assert!(c.sensitive && c.reason.contains("from a folder the check can't place"), "{}", c.reason);
+        let c = run(&reach, &format!("eval cd; cd {}; cat .ssh/id_ed25519", ws.join("missing").display())).expect("a cd that fails");
+        assert!(c.sensitive && c.reason.contains("from a folder the check can't place"), "{}", c.reason);
     }
 
     #[test]
@@ -4268,7 +4531,7 @@ mod tests {
     #[test]
     fn a_walker_that_follows_links_after_a_cd_asks() {
         let (_d, linked, clean, _ws, plain, _home) = linked_and_plain();
-        let why = "a cd, pushd, popd or subshell before it may have moved it";
+        let why = "a cd, pushd, popd, subshell or a command the check can't follow before it may have moved it";
         for reach in [&linked, &clean] {
             for command in [
                 "(cd src); zip -r o.zip .",
