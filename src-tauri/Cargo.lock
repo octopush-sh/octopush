@@ -2930,7 +2930,7 @@ dependencies = [
 
 [[package]]
 name = "octopush"
-version = "0.4.228"
+version = "0.4.229"
 dependencies = [
  "anyhow",
  "async-trait",
