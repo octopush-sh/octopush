@@ -159,7 +159,7 @@ export const NOTHING_FOR_THE_PM = "Nothing is parked or waiting to merge.";
  * promotion and `owner-decision` issues), and **The PM decides** lists the rest.
  */
 export function digestBody({ date, rows, waiting }) {
-  const fmt = (r) => `| ${r.n} | [${sanitize(r.title).replace(/\|/g, "\\|")}](${r.url}) | ${r.area} | ${"●".repeat(r.value)} | ${r.difficulty} | ${r.estimate} |`;
+  const fmt = (r) => `| ${r.n} | [${sanitize(r.title).replace(/\|/g, "\\|")}](${r.url}) | ${r.area} | ${"●".repeat(r.value)} | ${r.difficulty} | ${sanitize(r.estimate).replace(/\|/g, "\\|")} |`;
   const fresh = rows.filter((r) => !r.earlier), earlier = rows.filter((r) => r.earlier);
   const map = Object.fromEntries(rows.map((r) => [String(r.n), r.ref]));
   const owner = waiting?.owner ?? [], pm = waiting?.pm ?? [];
@@ -263,7 +263,7 @@ export function waitingItems(gh, ids, ghFor = () => gh) {
     owner.push(`Beta **${ver(beta)}** is not on stable yet${stable ? ` (stable: ${ver(stable)})` : ""} — [notes](${beta.html_url}) · \`promote ${ver(beta)}\``);
   }
   // The issues endpoint lists PRs too: an `owner-decision` PR waits for the owner as well.
-  for (const [g, repo, ref] of [[gh, APP_REPO, "#"], [webGh, WEB_REPO, "web#"]]) {
+  for (const [g, repo, ref] of [[gh, APP_REPO, "#"], [gh, API_REPO, "api#"], [webGh, WEB_REPO, "web#"]]) {
     for (const i of listOrEmpty(g, `repos/${repo}/issues?state=open&labels=${OWNER_DECISION}`)) {
       owner.push(`Your decision${i.pull_request ? " (PR)" : ""}: [${ref}${i.number} ${sanitize(i.title)}](${i.html_url})`);
     }
@@ -274,10 +274,32 @@ export function waitingItems(gh, ids, ghFor = () => gh) {
 /** Written by the owner or the cycle (in the web repo, the cycle is the App's bot). */
 const trustedAuthor = (i, ids, repo = APP_REPO) => { const r = idsForRepo(ids, repo); return [r.owner, r.builder].some((t) => sameLogin(t, i.user?.login)); };
 
-/** An idea may come back only if it's an open, trusted `idea` parked as `later`. */
+/**
+ * An idea may come back only if it's an open, trusted `idea` parked as `later`,
+ * and not an `owner-decision` one: those are listed under **Needs you** only.
+ */
 export function canResurface(issue, ids, repo = APP_REPO) {
   const l = labelsOf(issue ?? {});
-  return !!issue && !issue.pull_request && issue.state === "open" && l.includes("later") && l.includes("idea") && trustedAuthor(issue, ids, repo);
+  return !!issue && !issue.pull_request && issue.state === "open" && l.includes("later") && l.includes("idea") && !l.includes(OWNER_DECISION) && trustedAuthor(issue, ids, repo);
+}
+
+/**
+ * Unanswered ideas from earlier digests, so nothing silently drops off the
+ * list (pure over `ghFor`): numbered from `first`, at most `room`, none already
+ * `listed`. An `owner-decision` idea is left out: it is the owner's, listed
+ * under **Needs you** with its link, and never numbered for the PM to answer.
+ */
+export function earlierRows(ghFor, ids, listed, first, room) {
+  const out = [];
+  for (const repo of ALL_REPOS) {
+    for (const i of listOrEmpty(ghFor(repo), `repos/${repo}/issues?state=open&labels=idea,proposal&sort=created&direction=asc`, 20)) {
+      const ref = `${repo}#${i.number}`;
+      if (i.pull_request || listed.has(ref) || out.length >= room || !trustedAuthor(i, ids, repo) || labelsOf(i).includes(OWNER_DECISION)) continue;
+      const m = /\*\*Value\*\* [●○]+ \((\d)\/5\) · \*\*Difficulty\*\* ([SML]) · \*\*Estimate\*\* ([^·]+?) ·/.exec(i.body ?? "");
+      out.push({ n: first + out.length, ref, title: i.title, area: areaOf(i, repo), value: Number(m?.[1] ?? 3), difficulty: m?.[2] ?? "M", estimate: sanitize(m?.[3]?.trim() ?? "?"), url: i.html_url, earlier: true });
+    }
+  }
+  return out;
 }
 
 function context(gh, now, ids, ghFor = () => gh) {
@@ -348,15 +370,7 @@ export function post(gh, file, now, ids, ghFor = () => gh) {
     rows.push({ n: n++, ref: `${repo}#${issue.number}`, title: it.title, area: it.area, value: it.value, difficulty: it.difficulty, estimate: it.estimate, url: issue.html_url });
   }
   // Unanswered ideas from earlier digests, so nothing silently drops off the list.
-  const listed = new Set(rows.map((r) => r.ref));
-  for (const repo of ALL_REPOS) {
-    for (const i of listOrEmpty(ghFor(repo), `repos/${repo}/issues?state=open&labels=idea,proposal&sort=created&direction=asc`, 20)) {
-      const ref = `${repo}#${i.number}`;
-      if (i.pull_request || listed.has(ref) || rows.length >= 25 || !trustedAuthor(i, ids, repo)) continue;
-      const m = /\*\*Value\*\* [●○]+ \((\d)\/5\) · \*\*Difficulty\*\* ([SML]) · \*\*Estimate\*\* ([^·]+?) ·/.exec(i.body ?? "");
-      rows.push({ n: n++, ref, title: i.title, area: areaOf(i, repo), value: Number(m?.[1] ?? 3), difficulty: m?.[2] ?? "M", estimate: m?.[3]?.trim() ?? "?", url: i.html_url, earlier: true });
-    }
-  }
+  rows.push(...earlierRows(ghFor, ids, new Set(rows.map((r) => r.ref)), n, 25 - rows.length));
   for (const old of existing.filter((i) => i.state === "open" && sameLogin(i.user?.login, ids.builder))) gh.send("PATCH", `repos/${APP_REPO}/issues/${old.number}`, { state: "closed", state_reason: "completed" });
   const digest = gh.send("POST", `repos/${APP_REPO}/issues`, { title: digestTitle(date), body: digestBody({ date, rows, waiting: waitingItems(gh, ids, ghFor) }), labels: ["digest"] });
   console.log(`posted ${digest.html_url} with ${rows.filter((r) => !r.earlier).length} new idea(s)`);

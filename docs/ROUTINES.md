@@ -588,12 +588,15 @@ would never run and nothing could merge. Then:
 whenever you like. The digest (`ideas.mjs`, `digestBody` / `waitingItems`) ends in two sections:
 
 - **Needs you** — only what stays yours: the newest beta not yet on stable (`promote <version>`),
-  and every open issue or PR labelled `owner-decision` (a new price or Free/Pro boundary, legal
-  terms, a new place user data goes, a VISION principle), in this repo and in octopush-web. With
-  none, it reads "Nothing needs you today."
+  and every open issue or PR labelled `owner-decision` (the four decisions a label can mark: a new
+  price or Free/Pro boundary, legal terms, a new place user data goes, a VISION principle), in
+  this repo, octopush-api and octopush-web, each with its link. With none, it reads "Nothing needs
+  you today."
 - **The PM decides** — the rest: issues and PRs parked as `needs-owner` (a builder PR, or an issue,
   here or in octopush-web), website PRs the web review approved (`merge web#N`) and API PRs to
-  merge. An item that also carries `owner-decision` is listed under **Needs you** only.
+  merge. An item that also carries `owner-decision` is listed under **Needs you** only, and an
+  `owner-decision` idea is never numbered in the digest (not among the new ideas, not under
+  "Still waiting from earlier digests", never resurfaced), so no `N yes` can answer it.
 
 One instruction per line (or several on one line), Spanish or English, accents optional:
 
@@ -602,7 +605,8 @@ One instruction per line (or several on one line), Spanish or English, accents o
   month).
 - `promote 0.4.91` → starts `promote.yml` for that beta; GitHub asks you to approve it (the
   `stable` environment), then it ships to every user.
-- `idea: …` → files your own idea; the next digest estimates it.
+- `idea: …` → files an idea (labels `proposal`, `idea`, `digest-idea`); the next digest estimates
+  it.
 - `merge web#12` → merges a website PR the web review approved (merging publishes it at the next
   deploy window). Approved ones are listed under **The PM decides**. The script first re-checks,
   on the PR's current head: opened by the web builder from a branch of octopush-web into `main`,
@@ -610,8 +614,13 @@ One instruction per line (or several on one line), Spanish or English, accents o
   no conflicts — otherwise it replies with the reasons and merges nothing. API PRs: merge them on
   GitHub; `merge api#5` replies with the link and the checks.
 
-Only comments from your account count (the PM answers from it, in your PM conversation), and the
-reply echoes what was applied — including the notes — so a misread shows at once.
+Only comments from your account (yours, or the PM's under VISION.md §8) are answers, and the
+reply echoes what was applied — including the notes — so a misread shows at once. `answers.mjs`
+can't tell the PM's comments from yours, so its notes on the issues name neither ("Approved in
+<digest>", "Declined in …", "Parked as later in …", "merged from the digest"), and the PM never
+writes `promote <version>`, never approves the `stable` environment's deployment and never
+answers an `owner-decision` line: that rule and the `stable` environment's required reviewer are
+the guards.
 
 ### Community routines
 
