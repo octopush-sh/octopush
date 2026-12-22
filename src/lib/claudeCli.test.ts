@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import codexCatalog from "./codexEffortLevels.json";
+import refusalFixtures from "./codexReadOnlyRefusal.fixtures.json";
 
 const cliVersionMock = vi.hoisted(() => vi.fn());
 vi.mock("./ipc", () => ({ ipc: { claudeCliVersion: cliVersionMock } }));
@@ -20,8 +21,10 @@ const {
   claudeRecommendedNote,
   effortApplies,
   loadClaudeCliVersion,
+  missionRunsSandboxed,
   modelFloorLabel,
   resetClaudeCliVersionCache,
+  roleIsReadOnly,
   runsOnClaudeCode,
 } = await import("./claudeCli");
 
@@ -311,5 +314,35 @@ describe("codexReadOnlySandboxNote", () => {
     expect(codexReadOnlySandboxNote([{ ...stages[1], substrate: "api" }], {}, roles, "sandbox", null)).toBeNull();
     expect(codexReadOnlySandboxNote(stages, { 1: "claude-opus-5-5" }, roles, "sandbox", null)).toBeNull();
     expect(codexReadOnlySandboxNote(stages, {}, [], "sandbox", null)).toBeNull();
+  });
+
+  it("warns for a read-only stage that escalates onto Codex (#979)", () => {
+    const claudeReview = [{ ...stages[1], agentModel: "claude-sonnet-5-5", escalateModel: "gpt-5.5" }];
+    expect(codexReadOnlySandboxNote(claudeReview, {}, roles, "sandbox", null)).toBe(note);
+    expect(codexReadOnlySandboxNote([{ ...claudeReview[0], escalateModel: "claude-opus-5-5" }], {}, roles, "sandbox", null)).toBeNull();
+    expect(codexReadOnlySandboxNote([{ ...claudeReview[0], escalateModel: null }], {}, roles, "sandbox", null)).toBeNull();
+  });
+
+  it("answers each case as the backend's refusal does, by the shared fixture (#979)", () => {
+    for (const c of refusalFixtures.cases) {
+      const stage = { position: 0, role: "r", substrate: c.substrate, agentModel: c.model, escalateModel: c.escalateModel };
+      const known = c.artifactKind && c.environment ? [{ key: "r", artifactKind: c.artifactKind, environment: c.environment }] : [];
+      const got = codexReadOnlySandboxNote([stage], {}, known, c.execIsolation, c.gitIsolation);
+      expect(got, c.name).toBe(c.refused ? note : null);
+    }
+  });
+});
+
+describe("roleIsReadOnly and missionRunsSandboxed", () => {
+  it("class a role and a mission as the backend does", () => {
+    expect(roleIsReadOnly({ artifactKind: "review", environment: "worktree" })).toBe(true);
+    expect(roleIsReadOnly({ artifactKind: "review", environment: "action" })).toBe(false);
+    expect(roleIsReadOnly({ artifactKind: "diff", environment: "worktree" })).toBe(false);
+    expect(roleIsReadOnly({ environment: "worktree" })).toBe(false);
+    expect(roleIsReadOnly(undefined)).toBe(false);
+    expect(missionRunsSandboxed("sandbox", "worktree")).toBe(true);
+    expect(missionRunsSandboxed("none", "readonly")).toBe(true);
+    expect(missionRunsSandboxed("none", "worktree")).toBe(false);
+    expect(missionRunsSandboxed(null, null)).toBe(false);
   });
 });

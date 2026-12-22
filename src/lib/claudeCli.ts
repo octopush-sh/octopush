@@ -172,23 +172,38 @@ export function codexCommitNote(
 export const CODEX_READ_ONLY_SANDBOX_NOTE =
   "A read-only Codex stage can't run in a sandboxed mission yet. Give this stage a Claude model.";
 
-/** The warning for a crew with a read-only CLI stage (a review role in the
- *  worktree environment) on Codex, in a mission that runs sandboxed (its own
- *  choice, or a readonly mission, which forces the sandbox on): Codex's own
- *  read-only sandbox can't run inside Octopush's, so the stage is refused at
- *  launch. Null otherwise. Mirrors `cli_runner::codex_read_only_refusal`. */
+/** Whether a role runs read-only: a `review` artifact in the worktree
+ *  environment (Action roles commit and push by design). A role the launcher
+ *  doesn't know isn't. Mirrors `read_only::role_is_read_only`, which
+ *  `cli_runner::stage_is_read_only` asks. */
+export function roleIsReadOnly(role: { artifactKind?: string; environment: string } | undefined): boolean {
+  return role?.artifactKind === "review" && role.environment === "worktree";
+}
+
+/** Whether a mission's stages run in Octopush's sandbox: its own choice, or a
+ *  readonly mission, which forces it on. Mirrors `sandbox::stage_isolation`. */
+export function missionRunsSandboxed(execIsolation: string | null, gitIsolation: string | null): boolean {
+  return execIsolation === "sandbox" || gitIsolation === "readonly";
+}
+
+/** The warning for a crew with a read-only CLI stage (`roleIsReadOnly`) that
+ *  runs on Codex, on its model (after the launcher's pick) or once it
+ *  escalates, in a mission that runs sandboxed (`missionRunsSandboxed`):
+ *  Codex's own read-only sandbox can't run inside Octopush's, so the stage is
+ *  refused at launch. Null otherwise. Mirrors `cli_runner::codex_read_only_refusal`;
+ *  `codexReadOnlyRefusal.fixtures.json` pins the two (#979). */
 export function codexReadOnlySandboxNote(
-  stages: { position: number; role: string; substrate: string; agentModel: string }[],
+  stages: { position: number; role: string; substrate: string; agentModel: string; escalateModel?: string | null }[],
   overrides: Record<number, string>,
   roles: { key: string; artifactKind?: string; environment: string }[],
   execIsolation: string | null,
   gitIsolation: string | null,
 ): string | null {
-  if (execIsolation !== "sandbox" && gitIsolation !== "readonly") return null;
+  if (!missionRunsSandboxed(execIsolation, gitIsolation)) return null;
   const refused = stages.some((s) => {
-    if (s.substrate !== "cli" || runsOnClaudeCode(overrides[s.position] || s.agentModel)) return false;
-    const role = roles.find((r) => r.key === s.role);
-    return role?.artifactKind === "review" && role.environment === "worktree";
+    if (s.substrate !== "cli" || !roleIsReadOnly(roles.find((r) => r.key === s.role))) return false;
+    const models = [overrides[s.position] || s.agentModel, s.escalateModel ?? ""].filter(Boolean);
+    return models.some((m) => !runsOnClaudeCode(m));
   });
   return refused ? CODEX_READ_ONLY_SANDBOX_NOTE : null;
 }

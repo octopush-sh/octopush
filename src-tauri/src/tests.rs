@@ -15410,6 +15410,36 @@ mod cli_dialect_tests {
     }
 
     #[test]
+    fn the_launchers_read_only_codex_warning_follows_the_backends_refusal() {
+        // `src/lib/codexReadOnlyRefusal.fixtures.json` pins TS
+        // `codexReadOnlySandboxNote` to this path (#979): the read-only rule
+        // `stage_is_read_only` asks, the dialect of the model and of the
+        // escalation model, and the mission's sandbox.
+        use crate::orchestrator::cli_runner::{codex_read_only_refusal, codex_write_scope, dialect_for_model};
+        use crate::orchestrator::read_only::role_is_read_only;
+        use crate::orchestrator::sandbox::stage_isolation;
+        use crate::orchestrator::types::{ArtifactKind, RoleEnvironment};
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../../src/lib/codexReadOnlyRefusal.fixtures.json")).expect("fixtures");
+        let cases = fixtures["cases"].as_array().expect("cases");
+        assert!(cases.len() >= 10);
+        for c in cases {
+            let s = |k: &str| c[k].as_str().unwrap_or_default();
+            let read_only = match (ArtifactKind::from_db(s("artifactKind")), RoleEnvironment::from_db(s("environment"))) {
+                (Some(kind), Some(env)) => role_is_read_only(&kind, env),
+                _ => false,
+            };
+            let scope = codex_write_scope(&stage_isolation(s("gitIsolation"), s("execIsolation"), "/ws").exec_isolation);
+            let refused = s("substrate") == "cli"
+                && [s("model"), s("escalateModel")]
+                    .into_iter()
+                    .filter(|m| !m.is_empty())
+                    .any(|m| codex_read_only_refusal(dialect_for_model(m), read_only, scope).is_some());
+            assert_eq!(refused, c["refused"].as_bool().expect("refused"), "{}", s("name"));
+        }
+    }
+
+    #[test]
     fn a_codex_home_failure_is_the_preflights_message_or_a_fail_closed_line() {
         use crate::orchestrator::cli_runner::codex_home_failure;
         use crate::orchestrator::sandbox::{CodexHomeError, CODEX_REFRESH_SIGN_IN};
