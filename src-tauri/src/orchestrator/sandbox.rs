@@ -1245,122 +1245,326 @@ fn forbidden_root_targets(home: Option<&str>) -> Vec<PathBuf> {
     v
 }
 
-/// The dirs only Octopush may hand out, which no system write root may hold:
-/// the build-cache base, the stage temp base and the Codex home base, each as
-/// given and as its realpath. A stage must never write another stage's cache
-/// root, temp dir or Codex home.
-fn private_bases() -> Vec<PathBuf> {
-    let mut v = Vec::new();
-    for base in [build_cache_base(), stage_tmp_base(), codex_home_base()].into_iter().flatten() {
-        v.push(canonical_lenient(&base));
-        v.push(base);
+/// The dirs only Octopush may hand out (#1877): the build-cache, stage temp
+/// and Codex home bases, each as given and as its realpath (`all`). No
+/// system write root may be, hold or sit inside one, so a stage never writes
+/// another stage's cache root, temp dir or Codex home. The one exception is
+/// the process's own `$TMPDIR` strictly inside the stage temp base
+/// (`stage_tmp`, #1888): Octopush itself running in a sandboxed stage.
+#[derive(Debug, Default, Clone)]
+struct PrivateBases {
+    all: Vec<PathBuf>,
+    stage_tmp: Vec<PathBuf>,
+}
+
+/// This user's [`PrivateBases`].
+fn private_bases() -> PrivateBases {
+    let mut all: Vec<PathBuf> =
+        [build_cache_base(), stage_tmp_base(), codex_home_base()].into_iter().flatten().flat_map(and_real).collect();
+    all.sort();
+    all.dedup();
+    PrivateBases { all, stage_tmp: stage_tmp_base().map(and_real).unwrap_or_default() }
+}
+
+/// A path's components as the case-insensitive volume compares names
+/// (`name_fold::fold`). Pure.
+fn folded_components(p: &Path) -> Vec<String> {
+    p.components().map(|c| crate::name_fold::fold(&c.as_os_str().to_string_lossy())).collect()
+}
+
+/// Whether `p` is `base` or sits inside it, by components and as the volume
+/// compares names, so `~/.SSH/x` is inside `~/.ssh`. The root guard refuses
+/// with it; an allowed parent is matched exactly instead ([`inside_exactly`]),
+/// so neither direction can be widened by a name's case. Pure.
+fn within_folded(p: &Path, base: &Path) -> bool {
+    let (p, base) = (folded_components(p), folded_components(base));
+    p.len() >= base.len() && p[..base.len()] == base[..]
+}
+
+/// Whether `p` sits strictly inside `base`, by components, exactly. Pure.
+fn inside_exactly(p: &Path, base: &Path) -> bool {
+    p != base && p.starts_with(base)
+}
+
+/// Where the system write root `path` leads: its realpath or, for one not
+/// made yet, where it would be made (`talk_guard::resolve`: each existing
+/// component resolved, a `..` taken from where a link leads). `Err` when
+/// that can't be known: an existing entry that doesn't resolve (a dangling
+/// link), or a chain of links too long to follow.
+fn leads_to(root: &str, path: &Path, exists: bool) -> Result<PathBuf, String> {
+    if exists {
+        return std::fs::canonicalize(path).map_err(|e| format!("{root} doesn't resolve ({e})"));
     }
-    v.sort();
-    v.dedup();
-    v
+    crate::talk_guard::resolve(path).ok_or_else(|| format!("{root} doesn't resolve (too many links)"))
 }
 
-/// The one of `private` that `p` is or sits inside, if any. Pure.
-fn private_base_of<'a>(p: &Path, private: &'a [PathBuf]) -> Option<&'a PathBuf> {
-    private.iter().find(|b| p.starts_with(b))
-}
+/// Claude Code's own entries in `secret_places::HOME_SECRETS`: they hold
+/// the state dirs every Claude stage writes (`CLAUDE_STATE_DIRS`), so the
+/// root guard leaves them to `claude_state_dir_conflict` and
+/// `claude_config_denies`, which keep its config shut.
+const CLAUDE_HOME_SECRETS: &[&str] = &[".claude", ".claude.json"];
 
-/// The user dirs (relative to `$HOME`, `""` for `$HOME` itself) no system
-/// root may be or hold: credentials, git and GitHub CLI config, keychains
-/// and launch agents live there.
-const GUARDED_HOME_DIRS: &[&str] = &[
-    "",
-    ".ssh",
-    ".gnupg",
-    ".config",
-    ".config/git",
-    ".config/gh",
-    "Library",
-    "Library/LaunchAgents",
-    "Library/Keychains",
+/// Places in home no system write root may be, hold or sit inside (#1888),
+/// besides the credentials locations, Octopush's own data and the
+/// toolchain folders ([`home_closed_places`]): Octopush's release signing
+/// keys, the dirs whose programs, packages, plugins or settings a later
+/// build or shell runs outside the sandbox, and the user's documents.
+const HOME_CLOSED_DIRS: &[&str] = &[
+    ".octopush-keys",
+    ".cargo",
+    ".gradle",
+    ".m2",
+    ".gem",
+    "go",
+    ".local/bin",
+    "bin",
+    ".oh-my-zsh",
+    "Applications",
+    "Documents",
 ];
 
-/// The dirs in `~/Library` a system root may sit in: caches, and the
-/// folders iCloud Drive (`Mobile Documents`) and the cloud-storage apps
-/// (`CloudStorage`: Dropbox, Google Drive, OneDrive) sync, where people keep
-/// their dotfiles.
-const LIBRARY_OPEN_DIRS: &[&str] = &["Caches", "Mobile Documents", "CloudStorage"];
+/// Every place in home, relative to it, that no system write root may be,
+/// hold or sit inside (#1888): the credentials locations
+/// (`secret_places::HOME_SECRETS`, but for Claude Code's own,
+/// [`CLAUDE_HOME_SECRETS`]), Octopush's own data ([`OCTOPUSH_DATA_DIRS`]),
+/// the toolchain folders ([`TOOLCHAIN_DIRS`] and the homes of
+/// [`TOOLCHAIN_HOMES`], whose programs a later build runs) and
+/// [`HOME_CLOSED_DIRS`].
+fn home_closed_places() -> impl Iterator<Item = &'static str> {
+    crate::secret_places::HOME_SECRETS
+        .iter()
+        .map(|(rel, _)| *rel)
+        .filter(|rel| !CLAUDE_HOME_SECRETS.contains(rel))
+        .chain(OCTOPUSH_DATA_DIRS.iter().copied())
+        .chain(TOOLCHAIN_DIRS.iter().map(|(rel, _)| *rel))
+        .chain(TOOLCHAIN_HOMES.iter().map(|(_, rel)| *rel))
+        .chain(HOME_CLOSED_DIRS.iter().copied())
+}
 
-/// Why `real` (a system root's realpath) must not be written, with `$HOME`
-/// as given and as its realpath (`home_real`): it is or holds one of
-/// `GUARDED_HOME_DIRS`, or it sits in `~/Library` outside its
-/// `LIBRARY_OPEN_DIRS`. A dir inside `~/.config` (`~/.config/claude`) is
-/// fine. Pure over its inputs.
-fn guarded_home_dir(real: &Path, home: &str, home_real: &Path) -> Option<String> {
+/// The only folder in `~/.config` a system root may sit in: Claude Code's
+/// own, where a `CLAUDE_CONFIG_DIR` or a linked `~/.claude` may live. Every
+/// other one holds a tool's settings (git and its hooks, fish's startup
+/// files, gh, gcloud, 1Password…), which run outside the sandbox.
+const CONFIG_OPEN_DIRS: &[&str] = &["claude"];
+
+/// The folders in `~/Library` that iCloud Drive (`Mobile Documents`) and the
+/// cloud-storage apps (`CloudStorage`: Dropbox, Google Drive, OneDrive) sync,
+/// where people keep their dotfiles. Only a folder below a provider's own
+/// (`Mobile Documents/com~apple~CloudDocs/<dir>`, `CloudStorage/Dropbox/<dir>`)
+/// is open: one that is or holds a provider's folder would hold everything it
+/// syncs. The rest of `~/Library` (keychains, launch agents, preferences,
+/// other apps' caches) is closed.
+const LIBRARY_OPEN_DIRS: &[&str] = &["Mobile Documents", "CloudStorage"];
+
+/// Whether `real` sits below a cloud provider's own folder in `library`
+/// (`~/Library`, [`LIBRARY_OPEN_DIRS`]). Exact. Pure.
+fn in_synced_folder(real: &Path, library: &Path) -> bool {
+    real.strip_prefix(library).is_ok_and(|rest| {
+        let names: Vec<_> = rest.components().map(|c| c.as_os_str()).collect();
+        names.len() >= 3 && LIBRARY_OPEN_DIRS.iter().any(|d| names[0] == *d)
+    })
+}
+
+/// Why `real` (where a system root leads) must not be written, with `$HOME`
+/// as given and as its realpath (`home_real`), or `None` (#1888). Refused,
+/// with names matched as the volume compares them ([`within_folded`]):
+/// `$HOME` and above it; a place that is, holds or sits inside one of
+/// [`home_closed_places`], but for a folder strictly inside
+/// `~/.octopush/projects` (`secret_places::HOME_OPEN_INSIDE`, ordinary
+/// work); `~/.config` and `~/Library`, and what sits in them, but for
+/// `~/.config/claude` ([`CONFIG_OPEN_DIRS`]) and a folder below a cloud
+/// provider's own ([`in_synced_folder`]). `stage_tmp` (the process's own
+/// `$TMPDIR`, strictly inside the stage temp base in `~/Library/Caches`)
+/// skips the `~/Library` check only. Pure.
+fn guarded_home_dir(real: &Path, home: &str, home_real: &Path, stage_tmp: bool) -> Option<String> {
     let shown_home = home.trim_end_matches('/');
+    let shown = |rel: &str| if rel.is_empty() { home.to_string() } else { format!("{shown_home}/{rel}") };
     for base in [Path::new(home), home_real] {
-        for name in GUARDED_HOME_DIRS {
-            let guarded = if name.is_empty() { base.to_path_buf() } else { base.join(name) };
-            if guarded.starts_with(real) {
-                let shown = if name.is_empty() { home.to_string() } else { format!("{shown_home}/{name}") };
-                return Some(format!("resolves to {shown} or above it"));
+        let is_or_holds = |rel: &str| within_folded(&base.join(rel), real);
+        let inside = |rel: &str| within_folded(real, &base.join(rel));
+        for rel in ["", ".config", "Library"] {
+            if is_or_holds(rel) {
+                return Some(format!("resolves to {} or above it", shown(rel)));
             }
         }
-        let library = base.join("Library");
-        if real.starts_with(&library) && !LIBRARY_OPEN_DIRS.iter().any(|d| real.starts_with(library.join(d))) {
-            return Some(format!("resolves under {shown_home}/Library outside its caches and cloud folders"));
+        for rel in home_closed_places() {
+            if is_or_holds(rel) {
+                return Some(format!("resolves to {} or above it", shown(rel)));
+            }
+            let opened = crate::secret_places::HOME_OPEN_INSIDE
+                .iter()
+                .any(|o| Path::new(o).starts_with(rel) && inside_exactly(real, &base.join(o)));
+            if inside(rel) && !opened {
+                return Some(format!("resolves under {}", shown(rel)));
+            }
+        }
+        for (rel, open) in [(".config", false), ("Library", stage_tmp)] {
+            let place = base.join(rel);
+            let opened = open
+                || match rel {
+                    ".config" => CONFIG_OPEN_DIRS.iter().any(|d| real.starts_with(place.join(d))),
+                    _ => in_synced_folder(real, &place),
+                };
+            if inside(rel) && !opened {
+                let outside = if rel == ".config" { "outside its claude folder" } else { "outside a synced cloud folder" };
+                return Some(format!("resolves under {} {outside}", shown(rel)));
+            }
         }
     }
     None
 }
 
-/// The paths a profile may grant for the system write root dir `root`: the
-/// root as given and, when it differs, its realpath. A root that doesn't exist
-/// yet is granted as given (the root deny keeps a stage from creating it).
-/// Fails closed, with the reason, when the root resolves to `/`, `/Users`,
-/// `$HOME` or an ancestor of `$HOME`, is, holds or sits inside one of
-/// `private` (the build-cache, stage temp and Codex home bases,
-/// `private_bases`), is or holds a sensitive user dir or sits in `~/Library`
-/// outside its caches and cloud folders (`guarded_home_dir`), doesn't
-/// resolve, isn't a directory, or (with `owner`, for the user-home roots) the
-/// entry or what it resolves to isn't owned by `owner`.
+/// Places outside home no system write root may be, hold or sit inside
+/// (#1888), besides `secret_places::SYSTEM_SECRETS`: apps and the Homebrew
+/// and `/usr/local` prefixes, whose programs run outside the sandbox (all
+/// three are often the user's own), and `/Library` (system launch agents and
+/// daemons). Matched as the volume compares names.
+const SYSTEM_CLOSED_DIRS: &[&str] = &["/Applications", "/Library", "/opt/homebrew", "/usr/local"];
+
+/// Why `real` (where a system root leads) is a closed place outside home
+/// ([`SYSTEM_CLOSED_DIRS`]), or `None`. Pure.
+fn guarded_system_dir(real: &Path) -> Option<String> {
+    let closed = SYSTEM_CLOSED_DIRS.iter().copied().chain(crate::secret_places::SYSTEM_SECRETS.iter().map(|(p, _)| *p));
+    for place in closed {
+        if within_folded(Path::new(place), real) {
+            return Some(format!("resolves to {place} or above it"));
+        }
+        if within_folded(real, Path::new(place)) {
+            return Some(format!("resolves under {place}"));
+        }
+    }
+    None
+}
+
+/// What a system write root is for, which decides the parents it may sit
+/// under ([`allowed_parent`], #1888). A denylist can't name every place a
+/// stage must not write, so a root must also sit where its kind belongs.
+#[derive(Debug, Clone, Copy)]
+enum RootKind<'a> {
+    /// `/dev` and `/private/tmp`: only themselves ([`FIXED_SYSTEM_ROOTS`]).
+    Fixed,
+    /// The process's `$TMPDIR`.
+    Tmp,
+    /// The CLI's config dir: `~/.claude`, or the stage's `CLAUDE_CONFIG_DIR`
+    /// (`named`).
+    ClaudeDir { named: bool },
+    /// A state dir in it, whose paths (as given and resolved) are the slice.
+    StateDir(&'a [String]),
+}
+
+/// The system write roots of [`RootKind::Fixed`], as their realpaths.
+const FIXED_SYSTEM_ROOTS: &[&str] = &["/dev", "/private/tmp"];
+
+/// The shared temp dirs a `$TMPDIR` may be or sit in: `/private/tmp` (`/tmp`
+/// elsewhere).
+const TEMP_PARENTS: &[&str] = &["/private/tmp", "/tmp"];
+
+/// Whether `real` is or sits inside a user's own temp dir,
+/// `/private/var/folders/<a>/<b>/T` (macOS's `_CS_DARWIN_USER_TEMP_DIR`),
+/// never its siblings (`C` holds that user's caches). Pure.
+fn in_user_temp_dir(real: &Path) -> bool {
+    real.strip_prefix("/private/var/folders").is_ok_and(|rest| rest.components().nth(2).is_some_and(|c| c.as_os_str() == "T"))
+}
+
+/// Whether `real` sits on another disk, strictly inside `/Volumes/<name>`.
+/// The startup disk's entry there is a link to `/`, so no realpath leads
+/// through it. Pure.
+fn on_another_volume(real: &Path) -> bool {
+    real.strip_prefix("/Volumes").is_ok_and(|rest| rest.components().count() >= 2)
+}
+
+/// Whether `real` is where `root`, a dir the user named, would be without a
+/// link in its own place: its parent resolved, joined with its name. Reads
+/// the filesystem (realpaths).
+fn named_location(root: &str, real: &Path) -> bool {
+    let path = Path::new(root);
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => {
+            let parent = std::fs::canonicalize(parent).ok().or_else(|| crate::talk_guard::resolve(parent));
+            parent.is_some_and(|p| p.join(name) == real)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `real`, where the system root `root` of `kind` leads, sits under a
+/// parent its kind may use (#1888), matched exactly: [`RootKind::Fixed`]
+/// only as itself; `$TMPDIR` in the user's temp dir ([`in_user_temp_dir`]),
+/// in [`TEMP_PARENTS`], strictly inside the stage temp base
+/// (`own_stage_tmp`) or strictly inside `$HOME`; the CLI's config dir
+/// strictly inside `$HOME` or another disk ([`on_another_volume`]), or for a
+/// `CLAUDE_CONFIG_DIR` where the user named it, not through a link
+/// ([`named_location`]); a state dir strictly inside `$HOME`, another disk
+/// or its config dir. `homes` is `$HOME` as given and as its realpath.
+/// Reads the filesystem (for a named config dir).
+fn allowed_parent(root: &str, real: &Path, kind: RootKind, own_stage_tmp: bool, homes: &[PathBuf]) -> Result<(), String> {
+    let in_home = homes.iter().any(|h| inside_exactly(real, h));
+    let (ok, why) = match kind {
+        RootKind::Fixed => (FIXED_SYSTEM_ROOTS.iter().any(|f| real == Path::new(f)), "not to itself"),
+        RootKind::Tmp => (
+            own_stage_tmp || in_home || in_user_temp_dir(real) || TEMP_PARENTS.iter().any(|t| real.starts_with(t)),
+            "outside your temp folder, /private/tmp and your home folder",
+        ),
+        RootKind::ClaudeDir { named } => {
+            (in_home || on_another_volume(real) || (named && named_location(root, real)), "outside your home folder and other disks")
+        }
+        RootKind::StateDir(claude) => (
+            in_home || on_another_volume(real) || claude.iter().any(|c| inside_exactly(real, Path::new(c))),
+            "outside your home folder, other disks and its Claude Code folder",
+        ),
+    };
+    match ok {
+        true => Ok(()),
+        false => Err(format!("{root} resolves to {}, {why}", real.display())),
+    }
+}
+
+/// The paths a profile may grant for the system write root dir `root` of
+/// `kind`: the root as given and, when it differs, its realpath. A root that
+/// doesn't exist yet is checked where it would be made ([`leads_to`]) and
+/// granted as given (the root deny keeps a stage from creating it). Fails
+/// closed, with the reason, when the root isn't an absolute path, resolves to
+/// `/`, `/Users`, `$HOME` or an ancestor of `$HOME`, is, holds or sits inside
+/// one of `private` (the process's own `$TMPDIR` may sit strictly inside the
+/// stage temp base), is, holds or sits inside a closed place outside home
+/// ([`guarded_system_dir`]) or in it ([`guarded_home_dir`]), sits outside
+/// the parents its kind may use ([`allowed_parent`]), doesn't resolve, isn't
+/// a directory, or (with `owner`, for the user-home roots) the entry or what
+/// it resolves to isn't owned by `owner`.
 fn resolve_system_root(
     root: &str,
     home: Option<&str>,
     owner: Option<u32>,
-    private: &[PathBuf],
-) -> Result<Vec<String>, String> {
-    resolve_system_root_with(root, home, owner, private, false)
-}
-
-/// [`resolve_system_root`], where `in_private_ok` lets the root sit strictly
-/// inside a private base (it still may not be or hold one). Only for the
-/// process's own `$TMPDIR`: when Octopush itself runs in a sandboxed stage,
-/// that is the stage's temp dir under the stage temp base.
-fn resolve_system_root_with(
-    root: &str,
-    home: Option<&str>,
-    owner: Option<u32>,
-    private: &[PathBuf],
-    in_private_ok: bool,
+    private: &PrivateBases,
+    kind: RootKind,
 ) -> Result<Vec<String>, String> {
     let path = Path::new(root);
-    let inside = |p: &Path| if in_private_ok { None } else { private_base_of(p, private) };
-    let Ok(entry) = std::fs::symlink_metadata(path) else {
-        // Octopush may make the dir later, as another stage's.
-        if let Some(base) = inside(path) {
-            return Err(format!("{root} is inside Octopush's own stage dirs ({})", base.display()));
-        }
-        return Ok(vec![root.to_string()]);
-    };
-    let real = std::fs::canonicalize(path).map_err(|e| format!("{root} doesn't resolve ({e})"))?;
-    if forbidden_root_targets(home).contains(&real) {
+    if !path.is_absolute() {
+        return Err(format!("\"{root}\" is not an absolute path"));
+    }
+    let entry = std::fs::symlink_metadata(path).ok();
+    let real = leads_to(root, path, entry.is_some())?;
+    if forbidden_root_targets(home).iter().any(|f| within_folded(f, &real) && within_folded(&real, f)) {
         return Err(format!("{root} resolves to {}", real.display()));
     }
-    if let Some(base) = private.iter().find(|b| b.starts_with(&real)) {
+    if let Some(base) = private.all.iter().find(|b| within_folded(b, &real)) {
         return Err(format!("{root} holds Octopush's own stage dirs ({})", base.display()));
     }
-    if let Some(base) = inside(&real) {
-        return Err(format!("{root} resolves inside Octopush's own stage dirs ({})", base.display()));
+    let own_stage_tmp = matches!(kind, RootKind::Tmp) && private.stage_tmp.iter().any(|b| inside_exactly(&real, b));
+    if let Some(base) = private.all.iter().find(|b| !own_stage_tmp && within_folded(&real, b)) {
+        // One not made yet, too: Octopush may make it later, as another stage's.
+        let how = if entry.is_some() { "resolves" } else { "is" };
+        return Err(format!("{root} {how} inside Octopush's own stage dirs ({})", base.display()));
     }
-    if let Some(why) = home.and_then(|h| guarded_home_dir(&real, h, &canonical_lenient(Path::new(h)))) {
+    if let Some(why) = guarded_system_dir(&real) {
         return Err(format!("{root} {why}"));
     }
+    let homes: Vec<PathBuf> = home.map(|h| vec![PathBuf::from(h), canonical_lenient(Path::new(h))]).unwrap_or_default();
+    if let Some(why) = home.and_then(|h| guarded_home_dir(&real, h, &homes[1], own_stage_tmp)) {
+        return Err(format!("{root} {why}"));
+    }
+    allowed_parent(root, &real, kind, own_stage_tmp, &homes)?;
+    let Some(entry) = entry else { return Ok(vec![root.to_string()]) };
     let target = std::fs::metadata(&real).map_err(|e| format!("{root} can't be read ({e})"))?;
     if !target.is_dir() {
         return Err(format!("{root} is not a directory"));
@@ -1429,24 +1633,41 @@ struct WriteRoots {
     refused: Vec<String>,
 }
 
+/// `value`, the environment variable `name` as the profile reads it, when it
+/// is an absolute path. One that isn't (empty, or relative) names no dir a
+/// profile could grant, so it counts as unset and its reason goes in
+/// `refused` (#1888). Pure.
+fn absolute_env_dir<'a>(name: &str, value: Option<&'a str>, refused: &mut Vec<String>) -> Option<&'a str> {
+    match value {
+        Some(v) if !Path::new(v).is_absolute() => {
+            refused.push(format!("{name} \"{v}\" is not an absolute path"));
+            None
+        }
+        v => v,
+    }
+}
+
 /// Merge the mission's write roots with the system defaults, add canonical forms
 /// (seatbelt matches realpaths, so a symlinked root must appear resolved too),
 /// and de-duplicate. The system roots and the state file go through
 /// [`resolve_system_root`] / [`resolve_state_file`] (user-home ones checked
 /// against `owner`, none allowed to be, hold or sit inside one of `private`,
-/// though `tmpdir` may sit inside one); one that fails is
+/// though `tmpdir` may sit strictly inside the stage temp base, and each
+/// under the parents its [`RootKind`] may use); one that fails is
 /// left out (fail closed) and its reason recorded in `refused`. The CLI's
 /// config dir (`~/.claude`, or `config`, the stage's `CLAUDE_CONFIG_DIR`)
 /// goes through [`resolve_system_root`] too, owner-checked: when it fails,
-/// its state dirs, files and lock files are all left out with one reason.
-/// Reads the filesystem, writes nothing.
+/// its state dirs, files and lock files are all left out with one reason. A
+/// `home` or `tmpdir` that isn't an absolute path (empty, say) names no dir:
+/// it is left out with its reason, and with `home` everything under it
+/// (#1888). Reads the filesystem, writes nothing.
 fn assemble_write_roots(
     mission_roots: &[String],
     home: Option<&str>,
     tmpdir: Option<&str>,
     config: Option<&str>,
     owner: Option<u32>,
-    private: &[PathBuf],
+    private: &PrivateBases,
 ) -> WriteRoots {
     let mut out = WriteRoots::default();
     for r in mission_roots {
@@ -1456,35 +1677,41 @@ fn assemble_write_roots(
             out.subpaths.push(c.to_string_lossy().into_owned());
         }
     }
+    let home = absolute_env_dir("HOME", home, &mut out.refused);
+    let tmpdir = absolute_env_dir("TMPDIR", tmpdir, &mut out.refused);
     let in_home = |r: &str| home.is_some_and(|h| Path::new(r).starts_with(h));
     let claude = home.map(|h| claude_dir(h, config));
     let state_dirs = claude.as_deref().map(claude_state_dirs).unwrap_or_default();
     let deny_bases = home.map(|h| claude_deny_bases(h, config)).unwrap_or_default();
-    // The config dir itself: its realpath must be a dir of the user's that
-    // is not `$HOME` or above it, under `~/.config` or the like.
-    let claude_ok = match &claude {
-        Some(c) => match resolve_system_root(c, home, owner, private) {
+    // The config dir itself: its realpath must be a dir of the user's in
+    // `$HOME` (or another disk, or where `CLAUDE_CONFIG_DIR` names it), not
+    // `$HOME` or above it, and in no closed place.
+    let claude_paths = match &claude {
+        Some(c) => match resolve_system_root(c, home, owner, private, RootKind::ClaudeDir { named: config.is_some() }) {
             Ok(paths) => {
                 out.regexes.extend(oauth_lock_regexes(&paths));
-                true
+                Some(paths)
             }
             Err(why) => {
                 out.refused.push(why);
-                false
+                None
             }
         },
-        None => false,
+        None => None,
     };
+    let claude_ok = claude_paths.is_some();
     for r in system_write_roots(home, tmpdir, config) {
         let is_state_dir = state_dirs.contains(&r);
         if is_state_dir && !claude_ok {
             continue;
         }
         let check_owner = if in_home(&r) || is_state_dir { owner } else { None };
-        // The process's own `$TMPDIR` may sit in a stage temp dir: Octopush
-        // itself running in a sandboxed stage.
-        let own_tmp = tmpdir == Some(r.as_str());
-        let resolved = resolve_system_root_with(&r, home, check_owner, private, own_tmp).and_then(|paths| match is_state_dir {
+        let kind = match is_state_dir {
+            true => RootKind::StateDir(claude_paths.as_deref().unwrap_or_default()),
+            false if tmpdir == Some(r.as_str()) => RootKind::Tmp,
+            false => RootKind::Fixed,
+        };
+        let resolved = resolve_system_root(&r, home, check_owner, private, kind).and_then(|paths| match is_state_dir {
             true => claude_state_dir_conflict(&r, &paths, &deny_bases).map_or(Ok(paths), Err),
             false => Ok(paths),
         });
@@ -1544,7 +1771,8 @@ fn ensure_home_roots(home: &str, config: Option<&str>) {
         }
     }
     let claude_str = claude.to_string_lossy();
-    let base = match resolve_system_root(&claude_str, Some(home), current_uid(), &private_bases()) {
+    let kind = RootKind::ClaudeDir { named: config.is_some() };
+    let base = match resolve_system_root(&claude_str, Some(home), current_uid(), &private_bases(), kind) {
         Ok(paths) => PathBuf::from(paths.last().cloned().unwrap_or_else(|| claude_str.to_string())),
         Err(why) => {
             tracing::warn!(reason = %why, "sandbox: not creating the ~/.claude state dirs");
@@ -2045,7 +2273,8 @@ fn seatbelt_profile_and_refusals(
 ) -> AppResult<(String, Vec<String>)> {
     let home = std::env::var("HOME").ok();
     let tmpdir = std::env::var("TMPDIR").ok();
-    if let (true, Some(h)) = (cfg!(target_os = "macos"), home.as_deref()) {
+    // Nothing is made under a `$HOME` that isn't an absolute path (#1888).
+    if let (true, Some(h)) = (cfg!(target_os = "macos"), home.as_deref().filter(|h| Path::new(h).is_absolute())) {
         ensure_home_roots(h, claude_config);
     }
     profile_and_refusals_for(home.as_deref(), tmpdir.as_deref(), claude_config, codex, mission_write_roots, cache_roots)
@@ -2078,7 +2307,7 @@ fn profile_and_refusals_for(
         deny_literals,
         ..WriteRules::default()
     };
-    if let Some(h) = home {
+    if let Some(h) = home.filter(|h| Path::new(h).is_absolute()) {
         let projects = canonical_string(&Path::new(&claude_dir(h, claude_config)).join("projects"));
         rules.extend(claude_config_denies(&claude_deny_bases(h, claude_config), &[projects]));
     }
@@ -3447,9 +3676,13 @@ mod tests {
         assert!(!p.contains("/.git/"));
     }
 
+    /// The kind of system root most guard tests check: a dir the user keeps
+    /// in `$HOME`, as `~/.claude` (or a link to it) is.
+    const IN_HOME: RootKind<'static> = RootKind::ClaudeDir { named: false };
+
     /// Profile-free check of `resolve_system_root` with `home` as `$HOME`.
     fn root_ok(root: &Path, home: &Path, owner: Option<u32>) -> bool {
-        resolve_system_root(root.to_str().unwrap(), home.to_str(), owner, &[]).is_ok()
+        resolve_system_root(root.to_str().unwrap(), home.to_str(), owner, &PrivateBases::default(), IN_HOME).is_ok()
     }
 
     #[test]
@@ -3464,11 +3697,11 @@ mod tests {
         std::fs::create_dir(home.join(".cache")).unwrap();
         assert!(root_ok(&home.join(".cache"), &home, uid));
         assert_eq!(
-            resolve_system_root(home.join(".missing").to_str().unwrap(), home.to_str(), uid, &[]).unwrap(),
+            resolve_system_root(home.join(".missing").to_str().unwrap(), home.to_str(), uid, &PrivateBases::default(), IN_HOME).unwrap(),
             vec![home.join(".missing").to_string_lossy().into_owned()]
         );
         symlink(home.join("dotfiles/claude"), home.join(".claude")).unwrap();
-        let granted = resolve_system_root(home.join(".claude").to_str().unwrap(), home.to_str(), uid, &[]).unwrap();
+        let granted = resolve_system_root(home.join(".claude").to_str().unwrap(), home.to_str(), uid, &PrivateBases::default(), IN_HOME).unwrap();
         assert!(granted.contains(&home.join(".claude").to_string_lossy().into_owned()));
         assert!(granted.contains(&home.join("dotfiles/claude").to_string_lossy().into_owned()));
         // Links to `$HOME`, each of its ancestors and `/` are not.
@@ -3503,7 +3736,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = std::fs::canonicalize(dir.path()).unwrap().join("home");
         let caches = home.join("Library/Caches");
-        let private = vec![caches.join("octopush/build-cache"), caches.join("octopush/tmp")];
+        let private = PrivateBases {
+            all: vec![caches.join("octopush/build-cache"), caches.join("octopush/tmp")],
+            stage_tmp: vec![caches.join("octopush/tmp")],
+        };
         for d in [
             ".config/gh",
             ".config/git",
@@ -3525,7 +3761,7 @@ mod tests {
         let h = home.to_str();
         let ok = |name: &str, target: PathBuf| {
             symlink(&target, home.join(name)).unwrap();
-            resolve_system_root(home.join(name).to_str().unwrap(), h, uid, &private)
+            resolve_system_root(home.join(name).to_str().unwrap(), h, uid, &private, IN_HOME)
         };
         // A root that is, or holds, the cache or temp base (even one not made yet).
         let holders = [home.join("Library"), caches.clone(), caches.join("octopush"), caches.join("octopush/tmp")];
@@ -3542,15 +3778,17 @@ mod tests {
         }
         // One not made yet, too: Octopush may make it later, for another stage.
         let missing = caches.join("octopush/tmp/missing").to_string_lossy().into_owned();
-        let why = resolve_system_root(&missing, h, uid, &private).unwrap_err();
+        let why = resolve_system_root(&missing, h, uid, &private, IN_HOME).unwrap_err();
         assert!(why.contains("inside Octopush's own stage dirs"), "{why}");
-        // ...except for the process's own `$TMPDIR`, which may only sit in one.
-        let own_tmp = home.join(".inside-0").to_string_lossy().into_owned();
-        assert!(resolve_system_root_with(&own_tmp, h, uid, &private, true).is_ok());
-        let holder = home.join(".holds-3").to_string_lossy().into_owned();
-        assert!(resolve_system_root_with(&holder, h, uid, &private, true).is_err(), "never one that is a base");
+        // ...except for the process's own `$TMPDIR`, which may only sit in the
+        // stage temp base (#1888): never in the build-cache base, never a base.
+        let tmp = |name: &str| resolve_system_root(&home.join(name).to_string_lossy(), h, uid, &private, RootKind::Tmp);
+        assert!(tmp(".inside-0").is_ok(), "{:?}", tmp(".inside-0"));
+        assert!(tmp(".inside-1").unwrap_err().contains("inside Octopush's own stage dirs"));
+        assert!(tmp(".inside-2").unwrap_err().contains("inside Octopush's own stage dirs"));
+        assert!(tmp(".holds-3").is_err(), "never one that is a base");
         // A root that is or holds a sensitive dir, or sits in `~/Library`
-        // outside its caches and cloud folders.
+        // outside its cloud folders: another app's cache included (#1888).
         let guarded = [
             home.join(".config"),
             home.join(".config/gh"),
@@ -3560,48 +3798,313 @@ mod tests {
             home.join("Library/LaunchAgents"),
             home.join("Library/Keychains"),
             home.join("Library/Preferences"),
+            caches.join("other"),
         ];
         for (i, t) in guarded.into_iter().enumerate() {
             let why = ok(&format!(".guarded-{i}"), t.clone()).unwrap_err();
             assert!(why.contains("or above it") || why.contains("resolves under"), "{}: {why}", t.display());
         }
-        // A dir inside `~/.config`, iCloud Drive or a cloud-storage folder is
-        // fine (dotfiles kept there), as is another dir in `~/Library/Caches`
-        // and a root as given without a private base to protect.
+        // A dir in `~/.config/claude`, or below a provider's folder in iCloud
+        // Drive or a cloud-storage folder, is fine (dotfiles kept there).
         let open = [
             home.join(".config/claude"),
             home.join("Library/Mobile Documents/com~apple~CloudDocs/dotfiles/claude"),
             home.join("Library/CloudStorage/Dropbox/dotfiles/claude"),
-            caches.join("other"),
         ];
         for (i, t) in open.into_iter().enumerate() {
             assert!(ok(&format!(".open-{i}"), t.clone()).is_ok(), "{}", t.display());
         }
-        assert!(resolve_system_root(caches.to_str().unwrap(), h, uid, &[]).is_ok());
-        assert!(resolve_system_root(home.join(".ssh").to_str().unwrap(), h, uid, &[]).is_err());
-        assert!(resolve_system_root(home.join("Library").to_str().unwrap(), h, uid, &[]).is_err());
+        assert!(resolve_system_root(caches.to_str().unwrap(), h, uid, &PrivateBases::default(), IN_HOME).is_err());
+        assert!(resolve_system_root(home.join(".ssh").to_str().unwrap(), h, uid, &PrivateBases::default(), IN_HOME).is_err());
+        assert!(resolve_system_root(home.join("Library").to_str().unwrap(), h, uid, &PrivateBases::default(), IN_HOME).is_err());
         // Pure: the guarded dirs by name, with `$HOME` as given or resolved,
         // and the reason names them as given.
-        let g = |p: &str| guarded_home_dir(Path::new(p), "/home/u", Path::new("/real/u"));
+        let g = |p: &str| guarded_home_dir(Path::new(p), "/home/u", Path::new("/real/u"), false);
         assert_eq!(g("/home/u/.ssh").as_deref(), Some("resolves to /home/u/.ssh or above it"));
+        assert_eq!(g("/home/u/.ssh/keys").as_deref(), Some("resolves under /home/u/.ssh"));
         assert_eq!(g("/real/u/.config").as_deref(), Some("resolves to /home/u/.config or above it"));
         assert_eq!(g("/real/u").as_deref(), Some("resolves to /home/u or above it"));
         assert_eq!(g("/").as_deref(), Some("resolves to /home/u or above it"));
         assert_eq!(g("/home/u/Library").as_deref(), Some("resolves to /home/u/Library or above it"));
+        assert!(g("/real/u/Library/Preferences").is_some());
         assert_eq!(
-            g("/real/u/Library/Preferences").as_deref(),
-            Some("resolves under /home/u/Library outside its caches and cloud folders")
+            g("/real/u/Library/Saved Application State").as_deref(),
+            Some("resolves under /home/u/Library outside a synced cloud folder")
         );
         assert!(g("/home/u/Library/Keychains/login").is_some());
-        assert_eq!(g("/real/u/Library/Caches/x"), None);
-        assert_eq!(g("/real/u/Library/Caches"), None);
+        for other_cache in ["/real/u/Library/Caches/x", "/real/u/Library/Caches", "/home/u/Library/Caches/go-build/ab", "/home/u/Library/Caches/Homebrew"] {
+            assert_eq!(g(other_cache).as_deref(), Some("resolves under /home/u/Library outside a synced cloud folder"), "{other_cache}");
+        }
         assert_eq!(g("/home/u/Library/Mobile Documents/com~apple~CloudDocs/dotfiles"), None);
         assert_eq!(g("/home/u/Library/CloudStorage/Dropbox/dotfiles"), None);
-        assert_eq!(g("/home/u/Library/Caches2"), Some("resolves under /home/u/Library outside its caches and cloud folders".into()));
+        assert_eq!(g("/home/u/Library/Caches2"), Some("resolves under /home/u/Library outside a synced cloud folder".into()));
         assert_eq!(g("/home/u/.config/claude"), None);
+        assert_eq!(g("/home/u/.config/claude/profiles/work"), None);
         assert_eq!(g("/home/u/.configs"), None, "a path-component prefix, not a string one");
         assert_eq!(g("/home/u/.cache"), None);
         assert_eq!(g("/home/u/.claude"), None);
+        assert_eq!(g("/home/u/.claude/projects"), None, "Claude Code's own dir is left to the state-dir checks");
+    }
+
+    #[test]
+    fn a_root_inside_a_credentials_settings_or_startup_dir_is_left_out() {
+        // #1888: refused when the root is, holds or sits inside one of them,
+        // with names matched as the case-insensitive volume compares them.
+        let g = |p: &str| guarded_home_dir(Path::new(p), "/home/u", Path::new("/real/u"), false);
+        for inside in [
+            "/home/u/.ssh/config.d",
+            "/real/u/.ssh/keys",
+            "/home/u/.gnupg/private-keys-v1.d",
+            "/home/u/.config/gh/x",
+            "/home/u/.config/git/hooks",
+            "/home/u/.config/fish/conf.d",
+            "/home/u/.config/gcloud",
+            "/home/u/.config/gcloud/configurations",
+            "/home/u/.config/op",
+            "/home/u/.config/nvim",
+            "/home/u/.aws/sso",
+            "/home/u/.kube/cache",
+            "/home/u/.docker/contexts",
+            "/home/u/.codex/sessions",
+            "/home/u/.octopush/state",
+            "/home/u/.octopush-keys/x",
+            "/home/u/Library/Application Support/octopush/x",
+            "/home/u/.cargo/registry",
+            "/home/u/.cargo/bin",
+            "/home/u/.gradle/init.d",
+            "/home/u/.m2/repository",
+            "/home/u/go/bin",
+            "/home/u/.local/bin",
+            "/home/u/.rustup/toolchains",
+            "/home/u/.nvm/versions",
+            "/home/u/.oh-my-zsh/custom",
+            "/home/u/Applications/Tool.app",
+            "/home/u/Documents",
+            "/home/u/Documents/dotfiles/claude",
+            "/home/u/Library/LaunchAgents/x",
+            "/home/u/Library/Keychains/login",
+            // Matched without case, as the volume compares names.
+            "/home/u/.SSH/config.d",
+            "/home/u/.Config/Fish/conf.d",
+            "/home/u/library/launchagents",
+            "/home/u/LIBRARY/caches/x",
+            "/home/u/documents/x",
+        ] {
+            assert!(g(inside).is_some(), "{inside} must be refused");
+        }
+        for holds in ["/home/u/.config", "/home/u/.local", "/home/u/.local/share", "/home/u/Library/Application Support"] {
+            assert!(g(holds).unwrap().ends_with("or above it"), "{holds}: {:?}", g(holds));
+        }
+        // Octopush's projects folder holds ordinary work (#1830), and Claude
+        // Code's own dirs are left to the state-dir checks.
+        for open in [
+            "/home/u/.octopush/projects/app",
+            "/home/u/.octopush/projects/app/.octopus-worktrees/ws",
+            "/home/u/.claude/projects",
+            "/home/u/.config/claude",
+            "/home/u/dotfiles/claude",
+            "/home/u/Library/Mobile Documents/com~apple~CloudDocs/dotfiles/claude",
+        ] {
+            assert_eq!(g(open), None, "{open}");
+        }
+        assert!(g("/home/u/.octopush/projects").is_some(), "the projects folder itself holds every project");
+        // A provider's own folder in iCloud Drive or a cloud-storage folder,
+        // or one holding it, would hold everything it syncs.
+        for synced in [
+            "/home/u/Library/Mobile Documents",
+            "/home/u/Library/Mobile Documents/com~apple~CloudDocs",
+            "/home/u/Library/Mobile Documents/iCloud~md~obsidian",
+            "/home/u/Library/CloudStorage",
+            "/home/u/Library/CloudStorage/Dropbox",
+            "/home/u/Library/CloudStorage/GoogleDrive-x",
+        ] {
+            assert!(g(synced).is_some(), "{synced} must be refused");
+        }
+        // Outside home: apps, Homebrew, `/usr/local` and `/Library`.
+        for closed in ["/Applications", "/Applications/Tool.app/Contents", "/opt/homebrew", "/opt/homebrew/bin", "/usr/local/bin", "/usr", "/opt", "/Library/LaunchDaemons", "/library/keychains"] {
+            assert!(guarded_system_dir(Path::new(closed)).is_some(), "{closed} must be refused");
+        }
+        for fine in ["/private/tmp/x", "/private/var/folders/ab/cd/T/x", "/Volumes/Disk/claude", "/home/u/x"] {
+            assert_eq!(guarded_system_dir(Path::new(fine)), None, "{fine}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_claude_dir_linked_into_a_credentials_or_startup_dir_is_left_out() {
+        use std::os::unix::fs::symlink;
+        // The trigger of #1888: a state dir or `CLAUDE_CONFIG_DIR` that resolves
+        // into a credentials dir would let a stage plant an ssh include, a fish
+        // startup file or gcloud config that runs outside the sandbox.
+        let dir = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(dir.path()).unwrap();
+        let h = home.to_string_lossy().into_owned();
+        let targets = [
+            ".ssh/config.d",
+            ".gnupg/private-keys-v1.d",
+            ".config/gh/x",
+            ".config/git/hooks",
+            ".config/fish/conf.d",
+            ".aws/sso",
+            ".codex/sessions",
+            ".octopush/state",
+            ".octopush-keys/x",
+            ".cargo/registry",
+            ".gradle/init.d",
+            ".local/bin",
+            "Documents/x",
+            "Library/Caches/go-build",
+        ];
+        std::fs::create_dir(home.join(".claude")).unwrap();
+        for (i, t) in targets.iter().enumerate() {
+            std::fs::create_dir_all(home.join(t)).unwrap();
+            let state = CLAUDE_STATE_DIRS[i % CLAUDE_STATE_DIRS.len()];
+            let link = home.join(".claude").join(state);
+            let _ = std::fs::remove_file(&link);
+            symlink(home.join(t), &link).unwrap();
+            let roots = assemble_write_roots(&[], Some(&h), None, None, current_uid(), &PrivateBases::default());
+            let r = link.to_string_lossy().into_owned();
+            assert!(!roots.subpaths.iter().any(|s| s == &r || Path::new(s).starts_with(home.join(t))), "{t}: {:?}", roots.subpaths);
+            assert!(roots.refused.iter().any(|w| w.starts_with(&r)), "{t}: {:?}", roots.refused);
+            std::fs::remove_file(&link).unwrap();
+            // As the config dir, it takes its state dirs and files with it.
+            let cfg = home.join(t).to_string_lossy().into_owned();
+            let roots = assemble_write_roots(&[], Some(&h), None, Some(&cfg), current_uid(), &PrivateBases::default());
+            assert!(roots.refused.iter().any(|w| w.starts_with(&cfg)), "{t}: {:?}", roots.refused);
+            assert!(!roots.subpaths.iter().any(|s| s.starts_with(&cfg)), "{t}: {:?}", roots.subpaths);
+            assert!(roots.files.is_empty() && roots.regexes.is_empty(), "{t}");
+        }
+        // Octopush's projects folder is ordinary work (#1830).
+        std::fs::create_dir_all(home.join(".octopush/projects/app")).unwrap();
+        let cfg = home.join(".octopush/projects/app/claude").to_string_lossy().into_owned();
+        let roots = assemble_write_roots(&[], Some(&h), None, Some(&cfg), current_uid(), &PrivateBases::default());
+        assert!(roots.refused.is_empty(), "{:?}", roots.refused);
+        assert!(roots.subpaths.contains(&format!("{cfg}/projects")));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_root_not_made_yet_is_judged_where_it_would_be_made() {
+        use std::os::unix::fs::symlink;
+        // #1888: `..`, links and a name's case are followed before comparing,
+        // as the kernel would when the dir is made.
+        let dir = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(dir.path()).unwrap();
+        let h = home.to_string_lossy().into_owned();
+        std::fs::create_dir_all(home.join(".ssh/sub")).unwrap();
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        symlink(home.join(".ssh/sub"), home.join("to-sub")).unwrap();
+        symlink(home.join(".ssh"), home.join("to-ssh")).unwrap();
+        let check = |root: String| resolve_system_root(&root, Some(&h), current_uid(), &PrivateBases::default(), IN_HOME);
+        for root in [
+            format!("{h}/.claude/../.ssh/new"),
+            format!("{h}/to-sub/../new"),
+            format!("{h}/to-ssh/new/deeper"),
+            format!("{h}/.SSH/new"),
+        ] {
+            let why = check(root.clone()).unwrap_err();
+            assert!(why.contains(".ssh"), "{root}: {why}");
+        }
+        // A plain one is granted as given.
+        assert_eq!(check(format!("{h}/.claude/new")).unwrap(), vec![format!("{h}/.claude/new")]);
+        // Through `assemble_write_roots`: a `CLAUDE_CONFIG_DIR` not made yet.
+        let cfg = format!("{h}/.claude/../.ssh/claude");
+        let roots = assemble_write_roots(&[], Some(&h), None, Some(&cfg), current_uid(), &PrivateBases::default());
+        assert!(roots.refused.iter().any(|w| w.starts_with(&cfg)), "{:?}", roots.refused);
+        assert!(roots.regexes.is_empty() && roots.files.is_empty());
+    }
+
+    #[test]
+    fn each_kind_of_system_root_must_sit_under_its_own_parents() {
+        // #1888: a denylist can't name every place, so each root also needs
+        // an allowed parent. Paths not made yet, so nothing here is created.
+        let home = Some("/home/u");
+        let p = PrivateBases::default();
+        let ok = |root: &str, kind: RootKind| resolve_system_root(root, home, None, &p, kind);
+        // `/dev` and `/private/tmp` only as themselves.
+        assert!(ok("/dev", RootKind::Fixed).is_ok());
+        assert!(ok("/private/tmp", RootKind::Fixed).is_ok());
+        assert!(ok("/private/var/octopush-nowhere", RootKind::Fixed).unwrap_err().contains("not to itself"));
+        // `$TMPDIR`: the user's temp dir, `/private/tmp`, or home.
+        for fine in ["/private/var/folders/ab/cd/T", "/private/var/folders/ab/cd/T/x", "/private/tmp/x", "/home/u/tmp"] {
+            assert!(ok(fine, RootKind::Tmp).is_ok(), "{fine}: {:?}", ok(fine, RootKind::Tmp));
+        }
+        for refused in ["/private/var/folders/ab/cd/C/x", "/private/var/folders/ab", "/opt/octopush-nowhere/tmp", "/Volumes/Disk/tmp", "/Users/Shared/tmp"] {
+            assert!(ok(refused, RootKind::Tmp).is_err(), "{refused}");
+        }
+        // The CLI's config dir: in home or on another disk, or where a
+        // `CLAUDE_CONFIG_DIR` names it, but never through a link out of them.
+        let named = RootKind::ClaudeDir { named: true };
+        for fine in ["/home/u/.claude", "/home/u/dotfiles/claude", "/Volumes/Disk/claude"] {
+            assert!(ok(fine, IN_HOME).is_ok(), "{fine}: {:?}", ok(fine, IN_HOME));
+        }
+        for refused in ["/octopush-nowhere/claude", "/Volumes/Disk", "/Users/Shared/claude"] {
+            assert!(ok(refused, IN_HOME).unwrap_err().contains("outside your home folder"), "{refused}");
+        }
+        assert!(ok("/octopush-nowhere/claude", named).is_ok());
+        for refused in ["/opt/homebrew/claude", "/Applications/claude", "/usr/local/claude"] {
+            assert!(ok(refused, named).is_err(), "{refused}");
+        }
+        // A state dir: in home, on another disk or in its config dir.
+        let claude = ["/octopush-nowhere/claude".to_string()];
+        assert!(ok("/octopush-nowhere/claude/projects", RootKind::StateDir(&claude)).is_ok());
+        assert!(ok("/home/u/dotfiles/projects", RootKind::StateDir(&claude)).is_ok());
+        assert!(ok("/octopush-nowhere/projects", RootKind::StateDir(&claude)).unwrap_err().contains("outside your home folder"));
+        // Never a relative or empty path.
+        for bad in ["", "rel/tmp", "./tmp"] {
+            assert!(ok(bad, RootKind::Tmp).unwrap_err().contains("is not an absolute path"), "{bad:?}");
+        }
+        // Pure helpers.
+        assert!(in_user_temp_dir(Path::new("/private/var/folders/ab/cd/T")));
+        assert!(!in_user_temp_dir(Path::new("/private/var/folders/ab/cd/C")));
+        assert!(!in_user_temp_dir(Path::new("/var/folders/ab/cd/T")), "a realpath");
+        assert!(on_another_volume(Path::new("/Volumes/Disk/x")));
+        assert!(!on_another_volume(Path::new("/Volumes/Disk")));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_state_dir_linked_outside_home_is_left_out() {
+        use std::os::unix::fs::symlink;
+        // A plain dir no denylist names, outside home: refused by the allowlist.
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let home = base.join("home");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, home.join(".claude/debug")).unwrap();
+        let h = home.to_string_lossy().into_owned();
+        let roots = assemble_write_roots(&[], Some(&h), None, None, current_uid(), &PrivateBases::default());
+        let debug = format!("{h}/.claude/debug");
+        assert!(!roots.subpaths.iter().any(|s| s == &debug || Path::new(s).starts_with(&outside)), "{:?}", roots.subpaths);
+        assert!(roots.refused.iter().any(|w| w.starts_with(&debug) && w.contains("outside your home folder")), "{:?}", roots.refused);
+        assert_eq!(roots.refused.len(), 1, "{:?}", roots.refused);
+        // The other state dirs stay.
+        assert!(roots.subpaths.contains(&format!("{h}/.claude/projects")));
+    }
+
+    #[test]
+    fn an_empty_or_relative_home_or_tmpdir_names_no_dir() {
+        // #1888: an empty `$TMPDIR` would become an empty subpath, a relative
+        // one a path seatbelt reads from wherever the stage runs.
+        for (home, tmpdir) in [(Some(""), Some("")), (Some("rel/home"), Some("rel/tmp")), (Some(" /home/u"), Some(" /tmp/x"))] {
+            let roots = assemble_write_roots(&[], home, tmpdir, None, None, &PrivateBases::default());
+            assert!(roots.refused.iter().any(|w| w.starts_with("HOME \"") && w.ends_with("is not an absolute path")), "{:?}", roots.refused);
+            assert!(roots.refused.iter().any(|w| w.starts_with("TMPDIR \"") && w.ends_with("is not an absolute path")), "{:?}", roots.refused);
+            assert!(roots.subpaths.iter().all(|s| Path::new(s).is_absolute()), "{:?}", roots.subpaths);
+            assert!(!roots.subpaths.iter().any(|s| s.contains(".claude")), "{:?}", roots.subpaths);
+            assert!(roots.files.is_empty() && roots.regexes.is_empty());
+            assert!(roots.subpaths.contains(&"/dev".to_string()));
+        }
+        // An absolute `$HOME` beside an empty `$TMPDIR` keeps its own roots.
+        let roots = assemble_write_roots(&[], Some("/home/u"), Some(""), None, None, &PrivateBases::default());
+        assert!(roots.subpaths.contains(&"/home/u/.claude/projects".to_string()));
+        assert!(!roots.subpaths.iter().any(|s| s.is_empty()));
+        // The profile carries no `~/.claude` denies for a relative `$HOME`.
+        let (profile, refused) = profile_and_refusals_for(Some("rel"), Some(""), None, None, &[], &[]).unwrap();
+        assert!(!profile.contains("rel/.claude"), "{profile}");
+        assert_eq!(refused.len(), 2, "{refused:?}");
     }
 
     #[test]
@@ -3612,21 +4115,32 @@ mod tests {
         // stage's temp dir, under the stage temp base.
         let dir = tempfile::tempdir().unwrap();
         let home = std::fs::canonicalize(dir.path()).unwrap().join("home");
-        let tmp_base = home.join("Library/Caches/octopush/tmp");
+        let caches = home.join("Library/Caches/octopush");
+        let tmp_base = caches.join("tmp");
         let stage_tmp = tmp_base.join("key");
         std::fs::create_dir_all(&stage_tmp).unwrap();
+        std::fs::create_dir_all(caches.join("build-cache/ws/key")).unwrap();
+        std::fs::create_dir_all(caches.join("codex-home/ws/key")).unwrap();
         std::fs::create_dir_all(home.join(".claude")).unwrap();
         symlink(&stage_tmp, home.join(".claude/projects")).unwrap();
+        let private = PrivateBases {
+            all: vec![caches.join("build-cache"), tmp_base.clone(), caches.join("codex-home")],
+            stage_tmp: vec![tmp_base.clone()],
+        };
         let (h, t) = (home.to_string_lossy().into_owned(), stage_tmp.to_string_lossy().into_owned());
-        let roots = assemble_write_roots(&[], Some(&h), Some(&t), None, current_uid(), std::slice::from_ref(&tmp_base));
+        let roots = assemble_write_roots(&[], Some(&h), Some(&t), None, current_uid(), &private);
         assert!(roots.subpaths.contains(&t), "{:?}", roots.refused);
         let projects = format!("{h}/.claude/projects");
         assert!(!roots.subpaths.contains(&projects));
         assert!(roots.refused.iter().any(|w| w.starts_with(&projects) && w.contains("inside Octopush's own stage dirs")), "{:?}", roots.refused);
-        // A `$TMPDIR` that is the base itself is still refused.
-        let b = tmp_base.to_string_lossy().into_owned();
-        let roots = assemble_write_roots(&[], Some(&h), Some(&b), None, current_uid(), std::slice::from_ref(&tmp_base));
-        assert!(!roots.subpaths.contains(&b));
+        // A `$TMPDIR` that is the base itself, or sits in the build-cache or
+        // Codex home base, is still refused (#1888).
+        for other in [tmp_base.clone(), caches.join("build-cache/ws/key"), caches.join("codex-home/ws/key")] {
+            let o = other.to_string_lossy().into_owned();
+            let roots = assemble_write_roots(&[], Some(&h), Some(&o), None, current_uid(), &private);
+            assert!(!roots.subpaths.contains(&o), "{o}");
+            assert!(roots.refused.iter().any(|w| w.starts_with(&o) && w.contains("Octopush's own stage dirs")), "{:?}", roots.refused);
+        }
     }
 
     #[test]
@@ -3657,7 +4171,7 @@ mod tests {
         // keeping the others. Here `~/.claude` itself is someone else's, so
         // all its state dirs go with it, under one reason.
         let h = home.to_string_lossy().into_owned();
-        let roots = assemble_write_roots(&[], Some(&h), None, None, foreign, &[]);
+        let roots = assemble_write_roots(&[], Some(&h), None, None, foreign, &PrivateBases::default());
         let p = projects.to_string_lossy().into_owned();
         let s = sessions.to_string_lossy().into_owned();
         assert!(!roots.subpaths.iter().any(|r| r == &p || r == &s));
@@ -3666,7 +4180,7 @@ mod tests {
         assert!(roots.refused[0].ends_with("/.claude is not owned by you"), "{:?}", roots.refused);
         assert!(roots.regexes.is_empty(), "no lock files in a refused dir");
         assert!(roots.subpaths.contains(&"/dev".to_string()));
-        let roots = assemble_write_roots(&[], Some(&h), None, None, Some(mine), &[]);
+        let roots = assemble_write_roots(&[], Some(&h), None, None, Some(mine), &PrivateBases::default());
         assert!(roots.refused.is_empty(), "{:?}", roots.refused);
         for r in [p, s, format!("{h}/elsewhere")] {
             assert!(roots.subpaths.contains(&r), "{r} is writable");
@@ -3715,7 +4229,7 @@ mod tests {
         }
         // `assemble_write_roots` records the refusal and grants no file.
         symlink(home.join(".zshrc"), &file).unwrap();
-        let roots = assemble_write_roots(&[], Some(&h), None, None, Some(mine), &[]);
+        let roots = assemble_write_roots(&[], Some(&h), None, None, Some(mine), &PrivateBases::default());
         assert!(roots.files.is_empty());
         assert!(roots.refused.iter().any(|w| w.contains(".claude.json")), "{:?}", roots.refused);
     }
@@ -3854,7 +4368,7 @@ mod tests {
 
     #[test]
     fn the_profile_grants_only_the_claude_state_dirs_never_the_whole_dir_or_cache() {
-        let roots = assemble_write_roots(&[], Some("/home/u"), None, None, None, &[]);
+        let roots = assemble_write_roots(&[], Some("/home/u"), None, None, None, &PrivateBases::default());
         for d in CLAUDE_STATE_DIRS {
             let r = format!("/home/u/.claude/{d}");
             assert!(roots.subpaths.contains(&r), "{r} is writable");
@@ -3888,7 +4402,7 @@ mod tests {
         symlink(home.join("dotfiles/agents"), c.join("agents")).unwrap();
         // debug -> a plain dir elsewhere is fine.
         symlink(home.join("dotfiles/projects"), c.join("debug")).unwrap();
-        let roots = assemble_write_roots(&[], Some(&h), None, None, current_uid(), &[]);
+        let roots = assemble_write_roots(&[], Some(&h), None, None, current_uid(), &PrivateBases::default());
         for bad in ["projects", "plans", "tasks", "sessions"] {
             let r = format!("{h}/.claude/{bad}");
             assert!(!roots.subpaths.contains(&r), "{r} must be left out");
@@ -4268,7 +4782,7 @@ mod tests {
 
     #[test]
     fn assemble_write_roots_is_narrow() {
-        let roots = assemble_write_roots(&["/ws".to_string()], Some("/home/u"), Some("/tmp/session"), None, None, &[]).subpaths;
+        let roots = assemble_write_roots(&["/ws".to_string()], Some("/home/u"), Some("/tmp/session"), None, None, &PrivateBases::default()).subpaths;
         assert!(roots.contains(&"/ws".to_string()));
         assert!(roots.contains(&"/home/u/.claude/projects".to_string()));
         assert!(!roots.contains(&"/home/u/.claude".to_string()), "never ~/.claude as a whole");
@@ -4300,7 +4814,7 @@ mod tests {
         // NOT gain the workspace OR any package-manager dir. (The gap that let
         // the first cut of B3 accidentally grant readonly missions write access
         // to ~/.cargo etc.)
-        let roots = assemble_write_roots(&[], Some("/home/u"), Some("/tmp/session"), None, None, &[]).subpaths;
+        let roots = assemble_write_roots(&[], Some("/home/u"), Some("/tmp/session"), None, None, &PrivateBases::default()).subpaths;
         assert!(!roots.iter().any(|r| r.starts_with("/home/u/.cargo") || r == "/home/u/go"));
         assert!(!roots.contains(&"/ws".to_string()));
         // Temp + the CLI's own dirs are still there (a shell needs them).
@@ -4413,7 +4927,7 @@ mod tests {
         }
         let a_str = a.to_string_lossy().into_owned();
         let b_str = b.to_string_lossy().into_owned();
-        let roots = assemble_write_roots(&[ws_a[0].clone(), a_str.clone()], Some(home), Some(tmpdir), None, None, &[]).subpaths;
+        let roots = assemble_write_roots(&[ws_a[0].clone(), a_str.clone()], Some(home), Some(tmpdir), None, None, &PrivateBases::default()).subpaths;
         assert!(roots.contains(&a_str));
         assert!(!roots.iter().any(|r| Path::new(&b_str).starts_with(r)), "mission B's cache is writable to A");
     }
@@ -5162,9 +5676,9 @@ mod tests {
 
     #[test]
     fn the_profile_grants_the_oauth_lock_files_of_the_claude_dir() {
-        let roots = assemble_write_roots(&[], Some("/home/u"), None, None, None, &[]);
+        let roots = assemble_write_roots(&[], Some("/home/u"), None, None, None, &PrivateBases::default());
         assert_eq!(roots.regexes, oauth_lock_regexes(&["/home/u/.claude".to_string()]));
-        let roots = assemble_write_roots(&[], Some("/home/u"), None, Some("/cfg/claude"), None, &[]);
+        let roots = assemble_write_roots(&[], Some("/home/u"), None, Some("/cfg/claude"), None, &PrivateBases::default());
         assert_eq!(roots.regexes, oauth_lock_regexes(&["/cfg/claude".to_string()]));
     }
 
@@ -5178,7 +5692,7 @@ mod tests {
         std::fs::create_dir(home.join(".claude")).unwrap();
         let creds = format!("{h}/.claude/.credentials.json");
         let mine = std::fs::metadata(&home).unwrap().uid();
-        let assemble = || assemble_write_roots(&[], Some(&h), None, None, Some(mine), &[]);
+        let assemble = || assemble_write_roots(&[], Some(&h), None, None, Some(mine), &PrivateBases::default());
         // Missing: not granted, so a stage can't create it.
         let roots = assemble();
         assert!(!roots.files.contains(&creds), "{:?}", roots.files);
@@ -5189,7 +5703,7 @@ mod tests {
         assert!(roots.files.contains(&creds), "{:?}", roots.files);
         assert!(!roots.subpaths.contains(&format!("{h}/.claude")));
         // Someone else's is left out.
-        let theirs = assemble_write_roots(&[], Some(&h), None, None, Some(mine.wrapping_add(1)), &[]);
+        let theirs = assemble_write_roots(&[], Some(&h), None, None, Some(mine.wrapping_add(1)), &PrivateBases::default());
         assert!(!theirs.files.contains(&creds));
         // A second hard link is left out, with the reason.
         std::fs::hard_link(&creds, home.join("copy")).unwrap();
@@ -5227,7 +5741,7 @@ mod tests {
         let h = home.to_string_lossy().into_owned();
         let cfg = format!("{h}/alt-claude");
         std::fs::create_dir(&cfg).unwrap();
-        let roots = assemble_write_roots(&[], Some(&h), None, Some(&cfg), current_uid(), &[]);
+        let roots = assemble_write_roots(&[], Some(&h), None, Some(&cfg), current_uid(), &PrivateBases::default());
         assert!(roots.refused.is_empty(), "{:?}", roots.refused);
         for d in CLAUDE_STATE_DIRS {
             assert!(roots.subpaths.contains(&format!("{cfg}/{d}")), "{cfg}/{d} is writable");
@@ -5251,13 +5765,13 @@ mod tests {
         std::fs::create_dir_all(&ssh).unwrap();
         std::fs::create_dir_all(&xdg).unwrap();
         for bad in [h.clone(), ssh.clone(), format!("{h}/.config")] {
-            let roots = assemble_write_roots(&[], Some(&h), None, Some(&bad), current_uid(), &[]);
+            let roots = assemble_write_roots(&[], Some(&h), None, Some(&bad), current_uid(), &PrivateBases::default());
             assert!(roots.refused.iter().any(|w| w.starts_with(&bad)), "{bad}: {:?}", roots.refused);
             assert!(!roots.subpaths.iter().any(|r| r.contains("projects")), "{:?}", roots.subpaths);
             assert!(roots.files.is_empty() && roots.regexes.is_empty(), "{:?}", roots.files);
         }
         // A dir inside `~/.config` is fine.
-        let roots = assemble_write_roots(&[], Some(&h), None, Some(&xdg), current_uid(), &[]);
+        let roots = assemble_write_roots(&[], Some(&h), None, Some(&xdg), current_uid(), &PrivateBases::default());
         assert!(roots.refused.is_empty(), "{:?}", roots.refused);
         assert!(roots.subpaths.contains(&format!("{xdg}/projects")), "{:?}", roots.subpaths);
     }

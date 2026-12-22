@@ -161,7 +161,7 @@ const BINDINGS_ALLOWED = [
 const DOTDOT_ALLOWED = {
   "src/chat_attachments.rs": 1, "src/chat_engine.rs": 7, "src/claude_hooks.rs": 2, "src/codex_trust.rs": 1,
   "src/commands.rs": 2, "src/git_url.rs": 2, "src/orchestrator/first_build/tests.rs": 9, "src/orchestrator/first_build.rs": 1,
-  "src/orchestrator/sandbox.rs": 3, "src/permissions.rs": 5, "src/project_template.rs": 3, "src/run_recipe/compose.rs": 2,
+  "src/orchestrator/sandbox.rs": 6, "src/permissions.rs": 5, "src/project_template.rs": 3, "src/run_recipe/compose.rs": 2,
   "src/run_recipe/grammar.rs": 3, "src/run_recipe/preview.rs": 4, "src/talk_guard.rs": 49, "src/talk_procs.rs": 1,
   "src/talk_shell.rs": 1, "src/tests.rs": 22, "src/worktree_share.rs": 5,
 };
