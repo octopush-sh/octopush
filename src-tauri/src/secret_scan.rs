@@ -1690,13 +1690,17 @@ pub fn staged_files(path: &Path) -> AppResult<Collected> {
 }
 
 /// Where a range starts: after one commit already on the remote, or — when
-/// nothing marks the remote's side — after every remote-tracking ref
-/// (`git log HEAD --not --remotes`).
-#[derive(Clone, Copy)]
+/// nothing marks the remote's side — after every remote-tracking ref the
+/// glob matches: `refs/remotes/*` (`git log HEAD --not --remotes`), or one
+/// remote's `refs/remotes/origin/*` (`--remotes=origin`).
+#[derive(Clone)]
 enum RangeBase {
     After(Oid),
-    NotOnAnyRemote,
+    NotOn(String),
 }
+
+/// Every remote's remote-tracking refs.
+const ALL_REMOTES: &str = "refs/remotes/*";
 
 /// The added lines of every commit in the range (each against its first
 /// parent), so a secret added in one commit and removed in the next is still
@@ -1715,11 +1719,11 @@ fn range_files(
     let mut files = Vec::new();
     let mut walk = repo.revwalk().map_err(err)?;
     walk.push(head).map_err(err)?;
-    match base {
-        RangeBase::After(h) => walk.hide(h).map_err(err)?,
-        RangeBase::NotOnAnyRemote => {
-            if repo.references_glob("refs/remotes/*").map(|mut r| r.next().is_some()).unwrap_or(false) {
-                walk.hide_glob("refs/remotes/*").map_err(err)?;
+    match &base {
+        RangeBase::After(h) => walk.hide(*h).map_err(err)?,
+        RangeBase::NotOn(glob) => {
+            if has_refs(repo, glob) {
+                walk.hide_glob(glob).map_err(err)?;
             }
         }
     }
@@ -1730,7 +1734,7 @@ fn range_files(
     if max_commits.is_some_and(|cap| commits.len() > cap) {
         let from = match base {
             RangeBase::After(h) => Some(tree_of(repo, h)?),
-            RangeBase::NotOnAnyRemote => None,
+            RangeBase::NotOn(_) => None,
         };
         let to = tree_of(repo, head)?;
         let diff = repo.diff_tree_to_tree(from.as_ref(), Some(&to), Some(&mut opts())).map_err(err)?;
@@ -1756,23 +1760,53 @@ fn range_files(
 /// <branch>`), whatever upstream the branch tracks.
 pub const PUSH_REMOTE: &str = "origin";
 
-/// The commit a push of the current branch starts after, on the ref that
-/// push updates: `origin/<branch>`. `None` when HEAD isn't on a branch, the
-/// branch isn't on that remote yet, or the two share no history; the caller
-/// then falls back to [`push_base`].
-fn push_target_base(repo: &Repository, head: Oid) -> Option<Oid> {
-    let head_ref = repo.head().ok()?;
-    if !head_ref.is_branch() {
+fn has_refs(repo: &Repository, glob: &str) -> bool {
+    repo.references_glob(glob).map(|mut r| r.next().is_some()).unwrap_or(false)
+}
+
+/// The branch HEAD is on (`feat/x` for `refs/heads/feat/x`), `None` when
+/// detached.
+fn head_branch(repo: &Repository) -> Option<String> {
+    let head = repo.head().ok()?;
+    if !head.is_branch() {
         return None;
     }
-    let branch = head_ref.shorthand().ok()?;
-    let tip = repo
-        .find_reference(&format!("refs/remotes/{PUSH_REMOTE}/{branch}"))
-        .ok()?
-        .peel_to_commit()
-        .ok()?
-        .id();
-    repo.merge_base(tip, head).ok()
+    head.shorthand().ok().map(str::to_string)
+}
+
+/// Where a push of `head` to `<remote>/<branch>` starts, read from that
+/// remote's own refs only (#1033): after the merge base with
+/// `<remote>/<branch>`, else — the branch isn't on the remote yet, HEAD is
+/// detached, or the two share no history — after everything any ref of that
+/// remote holds. An upstream on another remote never bounds it: what that
+/// remote has can still be new to this one. `None` when `remote` isn't a
+/// remote name (a URL, a path) or has no remote-tracking ref at all (never
+/// fetched); the caller then falls back to [`push_base`].
+///
+/// The local refs are trusted as they are, with no fetch first: the guard
+/// works offline. A ref that is behind the remote only widens the range. One
+/// that is ahead of it (the remote branch was rewritten since the last
+/// fetch) can hide a commit that was pushed once and later removed there;
+/// counting a commit as pushed only when the upstream holds it too would not
+/// catch that (in the default setup the upstream is this same ref), so it
+/// isn't done.
+fn remote_base(repo: &Repository, remote: &str, branch: Option<&str>, head: Oid) -> Option<RangeBase> {
+    // Control bytes first: `is_valid_name` panics on an interior NUL.
+    if remote.is_empty()
+        || remote.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || !git2::Reference::is_valid_name(&format!("refs/remotes/{remote}/HEAD"))
+    {
+        return None;
+    }
+    let tracked = branch
+        .and_then(|b| repo.find_reference(&format!("refs/remotes/{remote}/{b}")).ok())
+        .and_then(|r| r.peel_to_commit().ok())
+        .and_then(|tip| repo.merge_base(tip.id(), head).ok());
+    if let Some(mb) = tracked {
+        return Some(RangeBase::After(mb));
+    }
+    let glob = format!("refs/remotes/{remote}/*");
+    has_refs(repo, &glob).then_some(RangeBase::NotOn(glob))
 }
 
 /// The fallback base when the pushed-to ref doesn't exist yet (and the
@@ -1801,37 +1835,60 @@ fn push_base(repo: &Repository, head: Oid) -> Option<Oid> {
 }
 
 fn base_or_unpushed(base: Option<Oid>) -> RangeBase {
-    base.map(RangeBase::After).unwrap_or(RangeBase::NotOnAnyRemote)
+    base.map(RangeBase::After).unwrap_or_else(|| RangeBase::NotOn(ALL_REMOTES.into()))
 }
 
-/// The commits a push of the current branch would send.
+/// The commits a push of `head` would send. With a `remote`, the range is
+/// read from that remote's refs ([`remote_base`]) when it has any; without
+/// one (a bare `git push` goes to the branch's upstream, whichever remote
+/// that is), or when the remote's side is unknown, it starts from
+/// [`push_base`].
+fn push_range_files(repo: &Repository, remote: Option<&str>, branch: Option<&str>, head: Oid) -> AppResult<Collected> {
+    let base = remote
+        .and_then(|r| remote_base(repo, r, branch, head))
+        .unwrap_or_else(|| base_or_unpushed(push_base(repo, head)));
+    let mut budget = Budget::new();
+    let files = range_files(repo, base, head, Some(MAX_RANGE_COMMITS), &mut budget)?;
+    Ok(budget.into_collected(files, "push"))
+}
+
+/// The commits a push of the current branch would send: what `origin`
+/// lacks, since that is where `push_branch` pushes.
 pub fn push_files(path: &Path) -> AppResult<Collected> {
     let repo = crate::git_ops::open_repo(path)?;
     let Some(head) = repo.head().ok().and_then(|h| h.target()) else {
         return Ok(Budget::new().into_collected(Vec::new(), "push"));
     };
-    // What the push actually sends: the commits not yet on `origin/<branch>`.
-    // The branch's upstream may be another remote, so it is only a fallback.
-    let base = base_or_unpushed(push_target_base(&repo, head).or_else(|| push_base(&repo, head)));
-    let mut budget = Budget::new();
-    let files = range_files(&repo, base, head, Some(MAX_RANGE_COMMITS), &mut budget)?;
-    Ok(budget.into_collected(files, "push"))
+    push_range_files(&repo, Some(PUSH_REMOTE), head_branch(&repo).as_deref(), head)
 }
 
-/// The commits a `git push` typed in Talk's shell would send (#819). That
-/// command isn't `push_branch`: a bare `git push` goes to the branch's
-/// upstream, which may not be `origin`, so the range starts from
-/// [`push_base`] rather than `origin/<branch>` (commits `origin` already has
-/// can still be new to the remote the command pushes to).
-fn shell_push_files(path: &Path) -> AppResult<Collected> {
+/// The commits a `git push` typed in Talk's shell would send (#819), to the
+/// remote and branch the command names (#1033), or for a bare `git push` to
+/// the branch's upstream. `target` `None` is a bare push.
+fn shell_push_files(path: &Path, target: Option<&PushTarget>) -> AppResult<Collected> {
     let repo = crate::git_ops::open_repo(path)?;
     let Some(head) = repo.head().ok().and_then(|h| h.target()) else {
         return Ok(Budget::new().into_collected(Vec::new(), "push"));
     };
-    let base = base_or_unpushed(push_base(&repo, head));
-    let mut budget = Budget::new();
-    let files = range_files(&repo, base, head, Some(MAX_RANGE_COMMITS), &mut budget)?;
-    Ok(budget.into_collected(files, "push"))
+    let Some(t) = target else {
+        return push_range_files(&repo, None, None, head);
+    };
+    // The refspec's source (`git push origin topic`, `HEAD:release`), when it
+    // resolves; otherwise HEAD, which errs towards scanning.
+    let src = t.src.as_deref().filter(|s| !s.is_empty() && *s != "HEAD");
+    let from = src
+        .and_then(|s| repo.revparse_single(s).ok())
+        .and_then(|o| o.peel_to_commit().ok())
+        .map(|c| c.id())
+        .unwrap_or(head);
+    let dst = t
+        .dst
+        .as_deref()
+        .or(src)
+        .filter(|d| *d != "HEAD")
+        .map(|d| d.strip_prefix("refs/heads/").unwrap_or(d).to_string())
+        .or_else(|| head_branch(&repo));
+    push_range_files(&repo, Some(&t.remote), dst.as_deref(), from)
 }
 
 /// The merge base of HEAD with `base` (resolved like the PR it opens:
@@ -1931,8 +1988,11 @@ pub struct ShellPlan {
     /// (`git add`, `git stage`, `commit -a`/`--all`), so the scan covers every
     /// uncommitted change; `Some(false)` scans the staged diff only.
     pub commit: Option<bool>,
-    /// A `git push`.
+    /// A `git push` that names no remote: it goes to the branch's upstream.
     pub push: bool,
+    /// A `git push` naming its remote (#1033), one entry per refspec (one
+    /// with no refspec for `git push origin`).
+    pub push_to: Vec<PushTarget>,
     /// A `gh pr create`, with its `--base`/`-B` when given.
     pub pr: Option<Option<String>>,
 }
@@ -1942,6 +2002,67 @@ impl ShellPlan {
     pub fn covers_uncommitted(&self) -> bool {
         self.commit == Some(true)
     }
+}
+
+/// Where a `git push` naming its remote sends: `git push origin
+/// HEAD:release` is `{ remote: "origin", src: "HEAD", dst: "release" }`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PushTarget {
+    pub remote: String,
+    /// The refspec's source, `None` with no refspec (the current branch).
+    pub src: Option<String>,
+    /// The refspec's destination when it has one (`src:dst`); otherwise the
+    /// source's name.
+    pub dst: Option<String>,
+}
+
+/// The targets of `git push`'s arguments (after `push`), or none when it
+/// names no remote. Options are skipped, those that take a value with it;
+/// `--repo` names the remote too.
+fn push_targets(args: &[&str]) -> Vec<PushTarget> {
+    let mut positional = Vec::new();
+    let mut repo_opt = None;
+    let mut i = 0;
+    while i < args.len() {
+        let t = args[i].trim_matches(['\'', '"']);
+        i += 1;
+        if t == "--" {
+            positional.extend(args[i..].iter().map(|a| a.trim_matches(['\'', '"'])));
+            break;
+        }
+        if let Some(r) = t.strip_prefix("--repo=") {
+            repo_opt = Some(r);
+        } else if t == "--repo" {
+            repo_opt = args.get(i).map(|a| a.trim_matches(['\'', '"']));
+            i += 1;
+        } else if matches!(t, "-o" | "--push-option" | "--receive-pack" | "--exec") {
+            i += 1;
+        } else if !t.starts_with('-') && !t.contains(['<', '>']) {
+            positional.push(t);
+        }
+    }
+    let (remote, refspecs) = match repo_opt {
+        Some(r) => (Some(r), &positional[..]),
+        None => match positional.split_first() {
+            Some((r, rest)) => (Some(*r), rest),
+            None => (None, &[][..]),
+        },
+    };
+    let Some(remote) = remote.filter(|r| !r.is_empty()) else { return Vec::new() };
+    if refspecs.is_empty() {
+        return vec![PushTarget { remote: remote.to_string(), src: None, dst: None }];
+    }
+    refspecs
+        .iter()
+        .map(|spec| {
+            let spec = spec.strip_prefix('+').unwrap_or(spec);
+            let (src, dst) = match spec.split_once(':') {
+                Some((s, d)) => (s, Some(d.to_string()).filter(|d| !d.is_empty())),
+                None => (spec, None),
+            };
+            PushTarget { remote: remote.to_string(), src: Some(src.to_string()), dst }
+        })
+        .collect()
 }
 
 /// `git` or a path to it (`/usr/bin/git`).
@@ -1985,7 +2106,13 @@ pub fn shell_plan(command: &str) -> Option<ShellPlan> {
                     });
                 }
                 Some(("add" | "stage", _)) => stages = true,
-                Some(("push", _)) => plan.push = true,
+                Some(("push", si)) => {
+                    let targets = push_targets(&rest[si + 1..]);
+                    if targets.is_empty() {
+                        plan.push = true;
+                    }
+                    plan.push_to.extend(targets);
+                }
                 _ => {}
             }
         }
@@ -2018,12 +2145,15 @@ pub fn shell_files(path: &Path, plan: &ShellPlan) -> AppResult<Collected> {
         None => {}
     }
     if plan.push {
-        parts.push(shell_push_files(path)?);
+        parts.push(shell_push_files(path, None)?);
+    }
+    for t in &plan.push_to {
+        parts.push(shell_push_files(path, Some(t))?);
     }
     if let Some(base) = &plan.pr {
         match base.clone().or_else(|| crate::git_ops::repo_default_branch(path)) {
             Some(b) => parts.push(pr_files(path, &b)?),
-            None => parts.push(shell_push_files(path)?),
+            None => parts.push(shell_push_files(path, None)?),
         }
     }
     let mut out = Collected { scope: "shell", ..Collected::default() };

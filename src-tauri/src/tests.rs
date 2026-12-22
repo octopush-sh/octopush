@@ -27056,7 +27056,8 @@ mod secret_guard_tests {
         }
         assert_eq!(plan("git add -A").unwrap_or_default().commit, None, "staging alone sends nothing");
         let p = plan("git add -A && git commit -m x && /usr/bin/git push -u origin HEAD").unwrap();
-        assert_eq!((p.commit, p.push), (Some(true), true));
+        assert_eq!((p.commit, p.push), (Some(true), false));
+        assert_eq!(p.push_to, vec![PushTarget { remote: "origin".into(), src: Some("HEAD".into()), dst: None }]);
         assert_eq!(plan("gh pr create --fill").unwrap().pr, Some(None));
         assert_eq!(plan("gh pr create --base develop --fill").unwrap().pr, Some(Some("develop".into())));
         assert_eq!(plan("gh pr create -B Release/2.0").unwrap().pr, Some(Some("Release/2.0".into())));
@@ -27607,10 +27608,11 @@ mod secret_guard_tests {
         assert_eq!(f[0].file, "new.ts");
     }
 
-    /// A branch that isn't on origin yet keeps the earlier bases: its
-    /// upstream, else origin's default branch.
+    /// A branch that isn't on origin yet is scanned for what origin's refs
+    /// lack (#1033): an upstream on another remote no longer bounds it, since
+    /// what that remote has can still be new to origin.
     #[test]
-    fn push_of_a_branch_not_on_origin_yet_keeps_the_earlier_bases() {
+    fn push_of_a_branch_not_on_origin_yet_scans_what_origin_lacks() {
         let (dir, repo) = repo();
         let root = repo.head().unwrap().peel_to_commit().unwrap();
         repo.reference("refs/remotes/origin/main", root.id(), true, "test").unwrap();
@@ -27628,11 +27630,189 @@ mod secret_guard_tests {
         assert_eq!(f[0].file, "old.ts");
 
         // With an upstream on another remote and still no origin/feature,
-        // the upstream bounds the range, as before.
+        // the fork's commit is still new to origin: it is scanned.
         track(&repo, "feature", "fork", on_fork);
         assert!(repo.find_reference("refs/remotes/origin/feature").is_err());
         let f = scan_added(&push_files(dir.path()).unwrap(), &[]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].file, "old.ts");
+
+        // Once any origin ref holds that commit, origin has it already.
+        repo.reference("refs/remotes/origin/other", on_fork, true, "test").unwrap();
+        let f = scan_added(&push_files(dir.path()).unwrap(), &[]);
         assert!(f.is_empty(), "{f:?}");
+    }
+
+    /// A branch name with slashes reads `origin/feat/x`, not a prefix of it.
+    #[test]
+    fn push_of_a_branch_with_slashes_reads_its_own_origin_ref() {
+        let (dir, repo) = repo();
+        let root = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.reference("refs/remotes/origin/main", root.id(), true, "test").unwrap();
+        repo.branch("feat/secret-guard", &root, false).unwrap();
+        repo.set_head("refs/heads/feat/secret-guard").unwrap();
+        let line = true_positives().remove(1).2;
+        std::fs::write(dir.path().join("old.ts"), format!("{line}\n")).unwrap();
+        let pushed = commit_all(&repo, "already on origin/feat/secret-guard");
+        repo.reference("refs/remotes/origin/feat/secret-guard", pushed, true, "test").unwrap();
+        std::fs::write(dir.path().join("new.ts"), "clean\n").unwrap();
+        commit_all(&repo, "local only");
+        let f = scan_added(&push_files(dir.path()).unwrap(), &[]);
+        assert!(f.is_empty(), "{f:?}");
+        let more = true_positives().remove(4).2;
+        std::fs::write(dir.path().join("new.ts"), format!("{more}\n")).unwrap();
+        commit_all(&repo, "local leak");
+        let f = scan_added(&push_files(dir.path()).unwrap(), &[]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].file, "new.ts");
+    }
+
+    /// A detached HEAD has no `origin/<branch>`: what origin's refs lack is
+    /// scanned, and nothing they hold.
+    #[test]
+    fn push_from_a_detached_head_scans_what_origin_lacks() {
+        let (dir, repo) = repo();
+        let line = true_positives().remove(1).2;
+        std::fs::write(dir.path().join("old.ts"), format!("{line}\n")).unwrap();
+        let on_origin = commit_all(&repo, "already on origin");
+        repo.reference("refs/remotes/origin/main", on_origin, true, "test").unwrap();
+        repo.set_head_detached(on_origin).unwrap();
+        std::fs::write(dir.path().join("new.ts"), format!("{}\n", true_positives().remove(4).2)).unwrap();
+        commit_all(&repo, "detached leak");
+        assert!(repo.head_detached().unwrap());
+        let f = scan_added(&push_files(dir.path()).unwrap(), &[]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].file, "new.ts");
+    }
+
+    /// `origin/<branch>` diverged from HEAD (the branch was rebased locally):
+    /// the range starts at their merge base, so the rewritten commits are
+    /// scanned and the shared history isn't.
+    #[test]
+    fn push_after_origin_diverged_scans_from_the_merge_base() {
+        let (dir, repo) = repo();
+        let line = true_positives().remove(1).2;
+        std::fs::write(dir.path().join("shared.ts"), format!("{line}\n")).unwrap();
+        let shared = commit_all(&repo, "shared history");
+        std::fs::write(dir.path().join("remote.ts"), "theirs\n").unwrap();
+        let theirs = commit_all(&repo, "only on origin");
+        repo.reference("refs/remotes/origin/main", theirs, true, "test").unwrap();
+        // Rewind main to the shared commit and add a local commit instead.
+        let base = repo.find_commit(shared).unwrap();
+        repo.reset(base.as_object(), git2::ResetType::Hard, None).unwrap();
+        std::fs::write(dir.path().join("local.ts"), format!("{}\n", true_positives().remove(4).2)).unwrap();
+        commit_all(&repo, "only here");
+        let f = scan_added(&push_files(dir.path()).unwrap(), &[]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].file, "local.ts");
+    }
+
+    /// `origin/<branch>` shares no history with HEAD: it can't bound the
+    /// range, and neither can an upstream on another remote. What origin's
+    /// other refs hold is still skipped.
+    #[test]
+    fn push_with_an_unrelated_origin_ref_scans_what_origin_lacks() {
+        let (dir, repo) = repo();
+        let root = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.reference("refs/remotes/origin/main", root.id(), true, "test").unwrap();
+        // `origin/topic` is a root commit of its own: no shared history.
+        let tree = repo.find_tree(repo.treebuilder(None).unwrap().write().unwrap()).unwrap();
+        let unrelated = repo.commit(None, &sig(), &sig(), "unrelated", &tree, &[]).unwrap();
+        repo.reference("refs/remotes/origin/topic", unrelated, true, "test").unwrap();
+        repo.branch("topic", &root, false).unwrap();
+        repo.set_head("refs/heads/topic").unwrap();
+        let line = true_positives().remove(1).2;
+        std::fs::write(dir.path().join("old.ts"), format!("{line}\n")).unwrap();
+        let on_fork = commit_all(&repo, "on the other remote only");
+        track(&repo, "topic", "fork", on_fork);
+        std::fs::write(dir.path().join("new.ts"), "clean\n").unwrap();
+        commit_all(&repo, "local only");
+        assert!(repo.merge_base(unrelated, on_fork).is_err(), "the test's ref is unrelated");
+        let f = scan_added(&push_files(dir.path()).unwrap(), &[]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].file, "old.ts");
+    }
+
+    #[test]
+    fn shell_plan_reads_the_remote_and_refspecs_a_push_names() {
+        let to = |c: &str| shell_plan(c).unwrap().push_to;
+        let t = |remote: &str, src: Option<&str>, dst: Option<&str>| PushTarget {
+            remote: remote.into(),
+            src: src.map(Into::into),
+            dst: dst.map(Into::into),
+        };
+        // A bare push goes to the upstream: no target.
+        let bare = shell_plan("git push").unwrap();
+        assert!(bare.push && bare.push_to.is_empty());
+        assert!(shell_plan("git push --force-with-lease -u").unwrap().push);
+        assert_eq!(to("git push origin"), vec![t("origin", None, None)]);
+        assert_eq!(to("git push -u origin feat/x"), vec![t("origin", Some("feat/x"), None)]);
+        assert_eq!(to("git push origin +HEAD:release"), vec![t("origin", Some("HEAD"), Some("release"))]);
+        assert_eq!(
+            to("git push -o ci.skip fork main topic:refs/heads/t"),
+            vec![t("fork", Some("main"), None), t("fork", Some("topic"), Some("refs/heads/t"))]
+        );
+        assert_eq!(to("git push --repo=fork"), vec![t("fork", None, None)]);
+        assert_eq!(to("git push --repo fork main"), vec![t("fork", Some("main"), None)]);
+        assert_eq!(to("git push 'origin' \"main\""), vec![t("origin", Some("main"), None)]);
+        assert_eq!(to("git push origin main 2>/dev/null"), vec![t("origin", Some("main"), None)]);
+        let both = shell_plan("git push; git push fork").unwrap();
+        assert!(both.push);
+        assert_eq!(both.push_to, vec![t("fork", None, None)]);
+    }
+
+    /// `git push origin <branch>` typed in Talk goes to origin, whatever the
+    /// branch's upstream (#1033): its range is what origin lacks, like the
+    /// Push button's. A bare `git push` keeps the upstream's range.
+    #[test]
+    fn shell_push_naming_a_remote_scans_what_that_remote_lacks() {
+        let (dir, repo) = repo();
+        let behind = repo.head().unwrap().peel_to_commit().unwrap().id();
+        let line = true_positives().remove(1).2;
+        std::fs::write(dir.path().join("old.ts"), format!("{line}\n")).unwrap();
+        let on_origin = commit_all(&repo, "already on origin");
+        repo.reference("refs/remotes/origin/main", on_origin, true, "test").unwrap();
+        track(&repo, "main", "fork", behind);
+        let scan = |c: &str| scan_added(&shell_files(dir.path(), &shell_plan(c).unwrap()).unwrap(), &[]);
+        for c in ["git push origin main", "git push -u origin HEAD", "git push origin HEAD:main", "git push origin"] {
+            assert!(scan(c).is_empty(), "{c}: {:?}", scan(c));
+        }
+        // To the fork, or with no remote named, origin's commit is new.
+        for c in ["git push fork main", "git push"] {
+            let f = scan(c);
+            assert_eq!(f.len(), 1, "{c}: {f:?}");
+            assert_eq!(f[0].file, "old.ts");
+        }
+        // To a branch origin doesn't have yet: what origin's refs lack.
+        assert!(scan("git push origin HEAD:release").is_empty());
+        std::fs::write(dir.path().join("new.ts"), format!("{}\n", true_positives().remove(4).2)).unwrap();
+        commit_all(&repo, "local leak");
+        let f = scan("git push origin HEAD:release");
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].file, "new.ts");
+        // A URL or a remote with no refs keeps the earlier fallback (the
+        // upstream): both commits are new to it.
+        assert_eq!(scan("git push https://example.invalid/r.git main").len(), 2);
+        assert_eq!(scan("git push nowhere main").len(), 2);
+    }
+
+    /// A refspec whose source is another branch scans that branch, not HEAD.
+    #[test]
+    fn shell_push_of_another_branch_scans_that_branch() {
+        let (dir, repo) = repo();
+        let root = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.reference("refs/remotes/origin/main", root.id(), true, "test").unwrap();
+        repo.branch("leaky", &root, false).unwrap();
+        repo.set_head("refs/heads/leaky").unwrap();
+        std::fs::write(dir.path().join("leak.ts"), format!("{}\n", true_positives().remove(1).2)).unwrap();
+        commit_all(&repo, "leak on another branch");
+        repo.set_head("refs/heads/main").unwrap();
+        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force())).unwrap();
+        let plan = shell_plan("git push origin leaky").unwrap();
+        let f = scan_added(&shell_files(dir.path(), &plan).unwrap(), &[]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].file, "leak.ts");
+        assert!(scan_added(&shell_files(dir.path(), &shell_plan("git push origin main").unwrap()).unwrap(), &[]).is_empty());
     }
 
     /// A `git push` typed in Talk's shell goes to the branch's upstream, not
