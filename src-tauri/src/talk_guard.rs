@@ -1258,6 +1258,10 @@ impl Reach {
         // follow), and `Some(-P)` while a `cd` waits for its target.
         let mut cwd = Some(here(start.to_path_buf()));
         let mut cd: Option<bool> = None;
+        // After a command that may move the shell where the check can't
+        // follow (#1860): relative words still land from the last known
+        // folder, and count by name as well, until a `cd` to a fixed place.
+        let mut unseen = false;
         let mut segment = 0;
         for (i, w) in words.iter().enumerate() {
             if scan.over {
@@ -1270,12 +1274,9 @@ impl Reach {
                 }
                 if cd.take().is_some() {
                     cwd = self.home.clone().map(&here);
+                    unseen = false;
                 }
-                // After a command that may move the shell where the check
-                // can't follow (#1860), relative words count by name only.
-                if moves.get(segment) == Some(&Moves::Unseen) {
-                    cwd = None;
-                }
+                unseen |= moves.get(segment) == Some(&Moves::Unseen);
                 segment = w.segment;
             }
             let text = unescape(&w.pattern);
@@ -1291,8 +1292,8 @@ impl Reach {
             // A `cd`'s target lands where bash's logical path does; any other
             // path from where the command physically stands.
             let lands = cwd.as_ref().map(|c| match target && cd == Some(false) {
-                true => Lands { base: &c.logical, lexical: true, fast: false, careful: c.careful },
-                false => Lands { base: &c.real, lexical: false, fast: c.fast, careful: c.careful },
+                true => Lands { base: &c.logical, lexical: true, fast: false, careful: c.careful, unseen },
+                false => Lands { base: &c.real, lexical: false, fast: c.fast, careful: c.careful, unseen },
             });
             let ctx = Ctx { role: w.role, walk: walking[w.segment], writes: w.writes, follow: following[w.segment].links, anchored: known(w.segment) };
             let (hit, leads) = self.scan_word(w, &text, lands, ctx, scan);
@@ -1304,6 +1305,7 @@ impl Reach {
                 let physical = cd == Some(true);
                 cwd = leads.map(|p| here(if physical { resolve(&p).unwrap_or(p) } else { p }));
                 cd = None;
+                unseen &= !(text.starts_with('/') || text == "~" || text.starts_with("~/"));
             }
             // The shell's own `cd`, `pushd` or `popd`, wrappers that run it
             // in the shell unwrapped (#1860, [`shell_moves`]).
@@ -1385,6 +1387,7 @@ impl Reach {
             return (named_credential(&w.pattern, &w.pattern), None);
         };
         let mut leads = Vec::new();
+        let mut named = None;
         for alt in &alternatives {
             let mut ctx = ctx;
             let (base, rel, plain) = match alt.strip_prefix('~') {
@@ -1413,6 +1416,11 @@ impl Reach {
                     }
                     match &lands {
                         Some(l) => {
+                            // The shell may stand elsewhere (#1860): a
+                            // credentials name asks if the path doesn't.
+                            if l.unseen && named.is_none() {
+                                named = unplaced_credential(alt);
+                            }
                             // `.git` is never plain: a worktree's is a file Git follows.
                             let plain = !l.careful && !alt.contains('/') && !matches!(alt.as_str(), "." | "..") && !has_glob(alt) && crate::name_fold::fold(&unescape(alt)) != ".git";
                             (l.base, alt.as_str(), plain.then_some(l.fast))
@@ -1449,6 +1457,9 @@ impl Reach {
                 }
                 leads.push(p);
             }
+        }
+        if named.is_some() {
+            return (named, None);
         }
         (None, leads.pop().filter(|_| leads.is_empty()))
     }
@@ -1679,6 +1690,9 @@ struct Lands<'a> {
     lexical: bool,
     fast: bool,
     careful: bool,
+    /// The shell may have moved where the check can't follow (#1860): a
+    /// credentials name counts too ([`unplaced_credential`]).
+    unseen: bool,
 }
 
 /// How a path a command names is read: its word's role, whether its command
@@ -1769,7 +1783,7 @@ enum Moves {
     /// A `popd`, the index of its word: back somewhere the check can't follow.
     Popd(usize),
     /// It may move the shell in a way the check can't follow: what comes
-    /// after counts by name only.
+    /// after is judged from the last known folder and by name too.
     Unseen,
 }
 
@@ -2546,6 +2560,13 @@ fn named_credential(pattern: &str, spliced: &str) -> Option<Reached> {
         exec: false,
         config: false,
     })
+}
+
+/// The sensitive hit for a relative word that names a credentials location
+/// or file after a command that may have moved the shell where the check
+/// can't follow (#1860): the word is also judged from the last known folder.
+fn unplaced_credential(alt: &str) -> Option<Reached> {
+    named_credential(alt, alt).map(|hit| Reached { place: "from a folder the check can't place", ..hit })
 }
 
 /// `s` without the `\` escapes of [`CommandWord::pattern`].
@@ -3615,7 +3636,7 @@ mod tests {
 
     /// A `cd` the shell runs behind a builtin or reserved word is followed;
     /// after a command that may move the shell unseen (`eval`, `source`, a
-    /// function the line defines), relative words count by name (#1860).
+    /// function the line defines), relative words count by name too (#1860).
     #[test]
     fn a_cd_written_any_way_the_shell_runs_it_moves_the_check_too() {
         let (_d, ws, home) = setup();
@@ -3659,6 +3680,39 @@ mod tests {
         ] {
             assert_eq!(run(&reach, command), None, "{command}");
         }
+        // `{`, `if` and `!` lex as the program word, and the `cd` behind them is followed.
+        for command in ["{ cd; }", "if cd; then ls; fi", "! cd"] {
+            let words = crate::chat_engine::command_words(command);
+            assert_eq!((words[0].role, words[1].role), (WordRole::Program, WordRole::Argument), "{command}");
+            assert_eq!(shell_moves(command, &words)[0], Moves::Cd(1), "{command}");
+        }
+        // A name-only hit says why, with no expansion to blame.
+        let c = run(&reach, "eval cd; cat .ssh/id_ed25519").unwrap();
+        assert_eq!(c.reason, "reaches .ssh/id_ed25519 from a folder the check can't place \u{b7} it names .ssh, which holds credentials");
+    }
+
+    /// After a command that may move the shell unseen (#1860), each
+    /// relative word is still judged from the last known folder, as well as
+    /// by name: a place that runs code, a config file or a path outside asks.
+    #[test]
+    fn a_move_the_check_cant_follow_still_judges_paths_from_the_last_known_folder() {
+        let (d, ws, home) = setup();
+        assert!(std::process::Command::new("git").arg("-C").arg(&ws).args(["init", "-q"]).status().is_ok_and(|s| s.success()));
+        std::fs::create_dir_all(ws.join(".git/hooks")).unwrap();
+        std::fs::write(d.path().join("notes.txt"), "n").unwrap();
+        let reach = Reach::new(&ws, None, Some(&home));
+        let c = run(&reach, "source ./x.sh; echo '{}' > .claude/settings.json").expect("a config file asks");
+        assert_eq!((c.kind, c.sensitive), (CardKind::Config, true), "{}", c.reason);
+        let c = run(&reach, "eval cd; echo x > .git/hooks/pre-commit").expect("a hook asks");
+        assert!(c.reason.contains("it runs code") && c.grant.is_none(), "{}", c.reason);
+        for command in ["source ./x.sh; cat ../notes.txt", "f(){ ls; }; f; echo x > ../out", "$GO; cat ../notes.txt"] {
+            let c = run(&reach, command).unwrap_or_else(|| panic!("{command} asks"));
+            assert!(!c.sensitive && c.reason.contains("outside the workspace"), "{command}: {}", c.reason);
+        }
+        // A relative `cd` after it doesn't make the folder known again; one to a fixed place does.
+        let c = run(&reach, "source ./x.sh; cd sub && cat .ssh/id_ed25519").expect("still by name");
+        assert!(c.sensitive && c.reason.contains("from a folder the check can't place"), "{}", c.reason);
+        assert_eq!(run(&reach, &format!("source ./x.sh; cd {} && cat .env.example.txt", ws.display())).map(|c| c.reason), None);
     }
 
     #[test]
