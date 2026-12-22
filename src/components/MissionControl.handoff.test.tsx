@@ -102,7 +102,7 @@ describe("Mission Control — Waiting to begin", () => {
     expect(second).toHaveTextContent("brief waiting in Talk");
     expect(second).toHaveTextContent("mission-w2");
     expect(second).toHaveTextContent("Add a dark mode toggle.");
-    expect(screen.getByText("2 waiting")).toBeInTheDocument();
+    expect(screen.getByTestId("mission-control-counts")).toHaveTextContent("2 waiting");
   });
 
   it("one click opens the hand-off; nothing is begun from the card", async () => {
