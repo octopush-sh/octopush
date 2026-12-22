@@ -5247,14 +5247,19 @@ mod tests {
         assert!(profile.contains(&format!("(subpath {})", sbpl_string(&format!("{h}/.claude/skills")))));
         assert!(profile.contains(&sbpl_string(&format!("^{}/projects/[^/]+/memory(/|$)", regex_escape(&cfg)))));
         // An unsafe config dir is left out, with everything in it, and named.
-        let ssh = format!("{h}/.config/claude");
+        let (ssh, xdg) = (format!("{h}/.ssh"), format!("{h}/.config/claude"));
         std::fs::create_dir_all(&ssh).unwrap();
-        for bad in [h.clone(), ssh.clone()] {
+        std::fs::create_dir_all(&xdg).unwrap();
+        for bad in [h.clone(), ssh.clone(), format!("{h}/.config")] {
             let roots = assemble_write_roots(&[], Some(&h), None, Some(&bad), current_uid(), &[]);
             assert!(roots.refused.iter().any(|w| w.starts_with(&bad)), "{bad}: {:?}", roots.refused);
             assert!(!roots.subpaths.iter().any(|r| r.contains("projects")), "{:?}", roots.subpaths);
             assert!(roots.files.is_empty() && roots.regexes.is_empty(), "{:?}", roots.files);
         }
+        // A dir inside `~/.config` is fine.
+        let roots = assemble_write_roots(&[], Some(&h), None, Some(&xdg), current_uid(), &[]);
+        assert!(roots.refused.is_empty(), "{:?}", roots.refused);
+        assert!(roots.subpaths.contains(&format!("{xdg}/projects")), "{:?}", roots.subpaths);
     }
 
     #[test]
