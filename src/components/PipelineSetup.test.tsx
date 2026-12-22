@@ -735,6 +735,22 @@ describe("PipelineSetup Claude Code version preflight", () => {
     expect(screen.getByTestId("launcher-codex-read-only")).toBeInTheDocument();
   });
 
+  it("asks for a Claude escalation model when a Claude review escalates onto Codex in a sandboxed mission", async () => {
+    const { useRolesStore } = await import("../stores/rolesStore");
+    useRolesStore.setState({
+      roles: [{ key: "code_review", label: "Code review", artifactKind: "review", environment: "worktree" } as any],
+      loaded: true,
+    });
+    const pipe = cliPipe("claude-sonnet-5-5");
+    pipe.stages[0] = { ...pipe.stages[0], role: "code_review", escalateModel: "gpt-5.5" } as any;
+    storeState.pipelines = [pipe];
+    render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={vi.fn()} executingRun={false} onEditPipeline={vi.fn()} />);
+    act(() => useMissionsStore.setState({ missionByWorkspaceId: { w1: { execIsolation: "sandbox", gitIsolation: "worktree" } as any } }));
+    const line = screen.getByTestId("launcher-codex-read-only");
+    expect(line).toHaveTextContent("A read-only stage escalates onto Codex, which can't run read-only in a sandboxed mission. Pick a Claude escalation model.");
+    expect(line.getAttribute("title")).toContain("would fail if it escalates");
+  });
+
   it("says when Codex will skip the repo's .codex/ config, and still lets the run begin", async () => {
     codexTrustMock.mockResolvedValue({
       line: "Codex will ignore this repo's .codex/ settings and MCP servers: the project isn't trusted in Codex.",

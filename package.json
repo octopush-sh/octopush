@@ -1,6 +1,6 @@
 {
   "name": "octopush",
-  "version": "0.4.228",
+  "version": "0.4.229",
   "description": "The IDE for Agentic Developers — eight arms, zero wasted tokens.",
   "private": true,
   "type": "module",
@@ -77,7 +77,7 @@
     "@vitejs/plugin-react": "^6.3.1",
     "jsdom": "^31.3.0",
     "tailwindcss": "^4.3.4",
-    "typescript": "^5.7.2",
+    "typescript": "^7.1.2",
     "vite": "^8.4.4",
     "vitest": "^5.1.2"
   }
