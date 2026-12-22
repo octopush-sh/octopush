@@ -846,7 +846,7 @@ Per slice in section 17. Across them:
   `halted`; the item cap settles `over_budget`; a Codex CLI stage refuses before anything is
   created; a `pull_request` stage is absent from the copy; a run with the posture in a mission
   whose row says `build` is still refused an action stage.
-- **Nothing leaks into ordinary surfaces.** With an eval item present: `list_workspaces` and
+- **Nothing leaks into ordinary surfaces.** With an eval item present: `list_workspaces`,
   `list_archived_workspaces` and `list_missions` don't return it; `stage_outcomes` and
   `stage_token_samples` don't count it;
   the sync is not offered it; no crew notification fires for it; the Logbook's `saved` doesn't
