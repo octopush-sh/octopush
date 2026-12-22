@@ -2,6 +2,7 @@
 title: See which checks a stage ran, and which it only claims
 kind: feature
 area: app
+scenario: direct-gate
 steps:
   - open: mode/direct
     target: direct-focus-evidence
