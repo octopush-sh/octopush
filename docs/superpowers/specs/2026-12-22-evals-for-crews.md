@@ -15,6 +15,14 @@ enforced while an item settles, the callers of `Db::list_workspaces`, every run 
 savings sum an eval must stay out of, the ledger mark on every spend insert, the Free count, the
 interval method, and the slices.
 
+**Revised again on 2026-12-22** after the re-review of that revision. An item's checkout is now a
+**sealed local clone**, not a linked worktree: a repository of its own, holding only the history
+of the task's starting commit, with a config Octopush writes (no remote, no credential, no hook).
+The user's repository is only read. That makes the accepted result unreachable, so the history
+scan and the "sealed checkouts" look-ahead are gone. The revision also adds a setup choice per
+set, more commands that refuse an eval's workspace, smaller slices, and the dependency cache and
+the CLI relay as numbered later slices with entry conditions.
+
 Status of the evidence in this document:
 
 - **Read in the code** (main at `6ed1a8c8`, v0.4.227 in `package.json`): everything in section 1,
@@ -25,11 +33,16 @@ Status of the evidence in this document:
   `commands::end_first_builds_in`, `Db::end_run_posture`), the 13 callers of
   `Db::list_workspaces`, the run listings and savings sums, the four inserts into
   `spend_events`, the Free count (`Db::count_started_runs_this_month`) and `StageDots`' tones.
+  For the second revision: the boundary's main-checkout layout (`sandbox::is_plausible_layout`,
+  `first_build_profile`), libgit2's `PackBuilder::insert_walk` and `RepositoryInitOptions` (git2
+  0.21, whose default copies the system template), what `archive_workspace_with` does to the
+  project's repository, the setup environment (`routines::setup_env`, `Boundary::command`), and
+  the workspace and git commands of 4.2.
 - **Read in `docs/FEATURES.md` only, not in the code:** the frontend component names
   (`PipelineSetup.tsx`, `CrewSuggestionLine.tsx`, `TrackRecord.tsx`), Mission Control's bands and
   the history sync's contents. Each slice that touches one reads it first.
 - **Not run:** nothing here was built or measured. No Rust build was made for this design. The
-  statistics in section 7 are a method, with its limits stated; slice 18 tests it on made-up
+  statistics in section 7 are a method, with its limits stated; slice 24 tests it on made-up
   data with known answers.
 - **Not studied:** other products. This design comes from what Octopush already has. It copies
   nothing and describes no other tool.
@@ -60,10 +73,10 @@ None of these runs the same task twice. So none can say that a change made a cre
 
 | Need | Exists | Missing |
 |---|---|---|
-| A checkout of its own | `workspace::create` makes a worktree under `.octopus-worktrees/` (libgit2: `git_ops::create_worktree`) on a branch made from another **branch** (`git_ops::create_branch` looks up `refs/heads/<from>` or `refs/remotes/<from>`) | A branch made from a **commit** |
+| A checkout of its own | `workspace::create` makes a **linked worktree** under `.octopus-worktrees/` (beside the project folder; libgit2: `git_ops::create_worktree`) on a branch made from another branch. A linked worktree shares the repository's objects, refs and config | A checkout made from a **commit** that holds nothing later, and writes nothing to the user's repository |
 | Ships nothing | `mission::ships_nothing(intent, git_isolation)`: any non-delivering intent on a git-state other than `readonly`. Read from the workspace's **active** mission (`Db::active_mission_for_workspace`, `ship_barrier::barrier_for`, the drive's per-stage check), except for a First build, whose posture holds whatever its mission says. API stages meet `ShipNothingGate`, Claude Code stages the guard hook of `ship_guard.rs`, every process the barrier of `ship_barrier.rs`. `launch::refuse_in_ship_nothing` refuses a Codex CLI stage and an action role | A posture that holds for an eval whatever the mission row says |
-| Confined | Two profiles. A mission's `exec_isolation = "sandbox"` confines **writes** only (`Confinement::Writes`: reads, the network and system services stay open). The First build's boundary (`boundary::Boundary`, `Confinement::FirstBuild`) denies by default: reads limited to the project, the toolchains and the system; no network but this Mac's loopback; an environment built from an allowlist (`boundary::passes_through`); a self-test of eight probes before each drive segment, its proof in the journal; commands bound to the proven profile (`Boundary::proven_command`); API stages only, no MCP tool, no peer consultation, no in-process web tool (`first_build::refusal`, `StageTools`). A model's requests leave from the app, not from a confined process | The boundary outside a First build. In a linked worktree: its reads grant the project folder, and git in a worktree also reads the repository's shared git dir |
-| Setup and tests confined | `routines::run_setup` runs a setup script with `bash -c` (10 minutes); `commands::run_test_command_in` runs a test command with `$SHELL -lc` (60 seconds). Both behind the barrier when the mission ships nothing, neither in a sandbox | A confined path |
+| Confined | Two profiles. A mission's `exec_isolation = "sandbox"` confines **writes** only (`Confinement::Writes`: reads, the network and system services stay open). The First build's boundary (`boundary::Boundary`, `Confinement::FirstBuild`) denies by default: reads limited to the project, the toolchains and the system; no network but this Mac's loopback; an environment built from an allowlist (`boundary::passes_through`); a self-test of eight probes before each drive segment, its proof in the journal; commands bound to the proven profile (`Boundary::proven_command`); API stages only, no MCP tool, no peer consultation, no in-process web tool (`first_build::refusal`, `StageTools`). A model's requests leave from the app, not from a confined process. Its git rules accept a main checkout's layout (`<folder>/.git`) or a linked worktree's (`is_plausible_layout`) | The boundary outside a First build |
+| Setup and tests confined | `routines::run_setup` runs a setup script with `bash -c` (10 minutes) and the variables of `routines::setup_env` (Conductor's paths and name, the port block); `commands::run_test_command_in` runs a test command with `$SHELL -lc` (60 seconds). Both behind the barrier when the mission ships nothing, neither in a sandbox | A confined path |
 | A budget | `runs.budget_usd`: the gate between stages, the stop inside an API stage. Scope budgets through `Db::check_budget` | A cap over many runs |
 | Runs without a person | Routines fire crews into fresh worktrees. A First build runs with no gate until its last stage (`runs.posture = 'first_build'`) | A crew's gates still wait for the director in every other run |
 | Cost per stage | `spend_events` rows of surface `direct`, booked when each stage attempt ends (`Db::complete_run_stage_with_peers` → `record_direct_spend`; peer consultations at the peer's model), plus one-time backfills and a one-time reconcile row per run (`reconcile_retired_direct_spend`). Every row goes through one of four inserts (db.rs:1140, 1172, 1985 `insert_spend_event_if_new`, 2205). `project_id` is on the row, so the spend survives the workspace | A durable mark that a row was an eval's |
@@ -90,9 +103,12 @@ None of these runs the same task twice. So none can say that a change made a cre
    (`history_sync_push_all`, `Db::list_terminal_runs`) and in the detail heal
    (`sync::heal_run_details`). An eval run is a run. Unless it is excluded on each path, turning
    on evals would add data to that flow.
-4. **A worktree shares the repository's refs and objects.** A task taken from a merged mission
-   has its accepted result somewhere in that repository. An agent that runs `git log --all` in
-   its worktree can find it. Section 5.4 says what the design does about it and what it cannot.
+4. **A linked worktree shares the repository.** A task taken from a merged mission has its
+   accepted result somewhere in the project's repository, and a linked worktree reads that
+   repository's objects, refs and config (where a remote URL may carry a token). An agent that
+   ran `git log --all` there would find the answer. So an item's checkout is not a worktree: it
+   is a sealed local clone holding only the starting commit's history (4.1), and the accepted
+   result is not in it.
 5. **Ship-nothing follows the active mission.** `active_mission_for_workspace` reads missions
    whose `status = 'active'`. A mission set to `done` while a stage still runs (a detached worker
    finishing its stage) would loosen what that stage's next command meets. Section 4.4 orders
@@ -107,8 +123,9 @@ None of these runs the same task twice. So none can say that a change made a cre
 - An **eval set** belongs to a project. It holds **tasks**. A task is a starting commit, a
   brief, and **checks**.
 - An **eval run** runs one **configuration** (a crew as it would be launched, plus what surrounds
-  it) against the set: each task, a few times, each time in a new worktree made from the task's
-  commit, in a mission that ships nothing, **inside the First build's boundary**, under a budget.
+  it) against the set: each task, a few times, each time in a **sealed local clone** of the
+  task's commit (its history and nothing later; no remote, no credential, no hook), in a mission
+  that ships nothing, **inside the First build's boundary**, under a budget.
   Each of those is an **item**. Nothing an item runs, its setup script and the repository's tests
   included, runs outside the boundary.
 - An eval runs **API stages only**, each on a model Octopush can price or on a local one. A crew
@@ -117,7 +134,8 @@ None of these runs the same task twice. So none can say that a change made a cre
 - When an item's crew ends, the checks are computed: the repository's tests (inside the
   boundary), the acceptance criteria as judged by a reviewer stage that is not part of the crew,
   the diff's scope, the crew's own review verdict, and the cost, time and turns from the ledger.
-  The results are copied to the eval's own tables and the worktree is removed.
+  The results are copied to the eval's own tables and the clone is deleted. The user's
+  repository is only ever read.
 - A **comparison** takes two eval runs of the same set and says, in words that claim no more
   than the runs show, whether B did better, worse, or neither. It is computed when asked and
   never stored.
@@ -134,8 +152,9 @@ existing table is rebuilt, no existing column is renamed or re-typed.
 
 **`eval_sets`**: `id`, `project_id` (FK, cascade), `name`, `judge_model`, `judge_effort`,
 `repeats` (default 3), `threshold_points` (default 10), `item_budget_usd`, `test_timeout_secs`
-(default 600), `created_at`, `updated_at`, `archived_at`. The judge runs on the API substrate
-only (6.3), so there is no substrate column.
+(default 600), `setup` (`project` / `none` / `own`; 4.1 step 7), `setup_script` (the set's own
+script, when `setup = own`), `created_at`, `updated_at`, `archived_at`. The judge runs on the API
+substrate only (6.3), so there is no substrate column.
 
 **`eval_tasks`**: `id`, `set_id` (FK, cascade), `position`, `rev` (starts at 1), `title`, `brief`,
 `source_kind` (`manual` / `mission` / `story`), `source_ref` (a mission id or an issue key; a
@@ -152,14 +171,15 @@ be edited or deleted later), `config` (JSON, 3.3), `environment` (JSON, 3.3), `f
 (JSON: what was shown before Begin), `created_at`, `started_at`, `finished_at`.
 
 **`eval_items`**: `id`, `eval_run_id` (FK, cascade; **null for a task check**, 5.4), `task_id`,
-`task_rev`, `task_snapshot` (JSON: the task as it ran), `repeat`, `status` (`queued` /
-`preparing` / `running` / `checking` / `settled`), `outcome` (3.4), `passed` (null until
-settled, null for a void item), `workspace_id`, `run_id`, `crew_cost_usd`, `judge_cost_usd`,
-`unpriced` (0/1; stays 0 unless the catalog changed between the check of 4.2 and a spend),
-`wall_secs`, `turns`, `gates_removed`, `refused_calls`, `files_changed`, `files_outside`,
-`diff_stat`, `diff_snapshot` (the diff text, up to 256 KB, else null), `proofs` (JSON: each
-boundary proof made outside the run's own journal, before setup and before the tests check: proven
-or not, the profile's digest, any probe that got through), `started_at`, `finished_at`.
+`task_rev`, `task_snapshot` (JSON: the task as it ran), `repeat`, `checkout` (the clone's
+folder), `status` (`queued` / `preparing` / `running` / `checking` / `settled`), `outcome`
+(3.4), `passed` (null until settled, null for a void item), `workspace_id`, `run_id`,
+`crew_cost_usd`, `judge_cost_usd`, `unpriced` (0/1; stays 0 unless the catalog changed between
+the check of 4.2 and a spend), `wall_secs`, `turns`, `gates_removed`, `refused_calls`,
+`files_changed`, `files_outside`, `diff_stat`, `diff_snapshot` (the diff text, up to 256 KB, else
+null), `proofs` (JSON: each boundary proof made outside the run's own journal, before setup and
+before the tests check: proven or not, the profile's digest, any probe that got through),
+`started_at`, `finished_at`.
 
 **`eval_checks`**: `id`, `item_id` (FK, cascade), `kind` (`tests` / `criteria` / `scope` /
 `review` / `caps`), `required` (0/1), `outcome` (`pass` / `fail` / `not_run` / `error`), `detail`
@@ -171,7 +191,7 @@ row, none read positionally:
 
 | Column | Meaning | Null means |
 |---|---|---|
-| `workspaces.eval_item_id TEXT` | This worktree was made for an eval item or a task check | An ordinary workspace |
+| `workspaces.eval_item_id TEXT` | This workspace is an eval item's or a task check's sealed clone | An ordinary workspace |
 | `run_stages.turns INTEGER` | The turns the stage used (API rounds; Claude Code's `num_turns`) | Not reported |
 | `spend_events.eval_run_id TEXT` | The row was spent by an eval item | Ordinary spend |
 | `eval_sets.baseline_run_id TEXT` | The eval run comparisons start from (not a foreign key; 7.5) | None pinned |
@@ -184,9 +204,9 @@ Existing columns that take one more value:
 - `runs.posture` gains `eval` (today `first_build` or null). Most `first_build` code compares
   for equality and ignores the new value. Two places test for any posture: `end_first_builds_in`
   (commands.rs:3300, `run_posture(..).is_some()`) and `Db::end_run_posture` (`posture IS NOT
-  NULL`). Slice 8 makes both compare with `first_build`, so neither turning a sandbox off nor
-  Take it step by step clears an eval's posture, and nothing else clears it. An eval run is made
-  only by a crate-private `Db::create_eval_run`. `commands::create_run` keeps refusing
+  NULL`). Slice 12 makes both compare with `first_build`, so neither turning a sandbox off nor
+  Take it step by step clears an eval's posture, and nothing else clears it. An item's run is made
+  only by a crate-private `Db::create_eval_item_run`. `commands::create_run` keeps refusing
   `posture: "eval"` as an unknown posture, and the `octopush-mcp` `create_run` tool, which takes
   no posture, refuses an eval workspace (4.1).
 - `missions.intent` gains `eval`. `mission::delivers("eval")` is false, so `mission::ships_nothing`
@@ -212,22 +232,28 @@ these runs and were left out"). Deleting a task keeps the items that ran it.
 
 ### 3.3 A configuration, and what surrounds it
 
-`eval_runs.config` is everything the user chose:
+`eval_runs.config` is everything the user chose, **frozen when the eval run is created**:
 
 - the crew as it runs: `crew::export`'s stages and custom roles, with the launcher's model
-  overrides applied, after the eval's own changes to it (4.2);
+  overrides applied, after the eval's own changes to it (4.2). Every item's stages are built from
+  this, never from the live pipeline (4.1 step 8), so editing or deleting the pipeline mid-run
+  changes nothing;
 - the judge (model, effort) and a SHA-256 of its prompt;
+- the set's setup choice and, for its own script, the script's text (4.1 step 7);
 - the instruction overlay, if any (4.5): the ref and the commit it resolved to.
 
 `eval_runs.environment` is what the user did not choose in the sheet but which can change a
 result:
 
 - Octopush's version;
-- a SHA-256 of each role prompt the crew's stages use (built-in prompts are upserted on every
-  migrate, so an app update can change them), and of the eval's stage rules (4.2);
+- a SHA-256 of each role prompt the crew's stages and the judge use (built-in prompts are
+  upserted on every migrate, so an app update can change them; a custom role can be edited), and
+  of the eval's stage rules (4.2). These are checked again before each item starts (4.1 step 8);
 - a digest of the user-level skills (names and content hashes, from the `skills/` module's own
   listing);
-- the commit of the default branch's `REVIEW.md` the reviews followed;
+- the commit of the default branch's `REVIEW.md`, resolved when the eval run is created; every
+  item's reviews and its judge get that file, read by the app from the project's repository
+  (6.3);
 - the digest of the boundary's profile, as the first proof of the eval run recorded it
   (`BoundaryProof::profile`): an app update that changes what the boundary allows shows as a
   difference.
@@ -245,8 +271,8 @@ both. The JSON is kept, not only the hash, so a comparison can say **what** diff
 | `asked` | The crew asked the director a question (`ask_director`) | Not passed |
 | `over_budget` | The item's own cap stopped a crew stage | Not passed |
 | `held` | The secret guard held a stage | Not passed |
-| `refused` | A fact of the eval posture stopped holding before a stage (4.2) | Void; the eval run stops |
-| `setup_failed` | The worktree, the overlay or the setup script failed | Void |
+| `refused` | A fact of the eval posture stopped holding before a stage (4.2), or a role's prompt changed since the eval run began (4.1 step 8) | Void; the eval run stops |
+| `setup_failed` | The checkout, the overlay or the setup script failed | Void |
 | `stopped` | The user stopped the eval run; a scope budget, an unproven boundary or the `evals` setting stopped it; the app quit mid-item | Void |
 
 The run's first park decides the outcome. When the cap stops the **judge** after the crew
@@ -266,63 +292,113 @@ copied into the task when the user accepts it (5.2).
 
 ### 4.1 The checkout
 
-For each item, in order. A refusal at step 1 makes nothing: no branch, no worktree, no mission.
+For each item, in order. A refusal at step 1 makes nothing: no folder, no row, no mission.
 
 1. **Preflight**, in this order:
-   - the starting commit exists (`git cat-file -e <sha>^{commit}`);
-   - free space on the home volume is above `LOW_DISK_BYTES` (2 GB, the launcher's own line);
+   - the starting commit exists in the project's repository (a libgit2 lookup; a task whose commit
+     uses Git LFS or submodules was refused when it was saved, 5.3);
+   - free space on the home volume is above `LOW_DISK_BYTES` (2 GB, the launcher's own line) plus
+     what this item adds: the seed, when this task has no seed in this eval run yet (step 2;
+     counted as the size of the project's object store, which bounds it), and the size of the
+     commit's tree (the checkout);
    - the eval run's budget covers the item (section 9: what settled items booked, plus the cap
      of every item in flight, plus this item's cap); if not, the item waits for the items in
      flight to settle, and with none in flight the eval run ends `capped`;
-   - no First build of the project is still running: an item adds a branch, a worktree and a
-     run to the project, which would end that build's posture (`Db::project_has_other_run`). The
-     eval run stops `refused`: "This project's first build hasn't ended.";
-   - the gates `launch_run` will apply, asked first through the same code: slice 10 carves
+   - no First build of the project is still running: an item adds a run to the project, which
+     would end that build's posture (`Db::project_has_other_run`). The eval run stops `refused`:
+     "This project's first build hasn't ended.";
+   - the gates `launch_run` will apply, asked first through the same code: slice 14 carves
      `launch::start_refusal` out of `launch_run`'s entitlement block, and `launch_run` keeps
      calling it. The month's Direct runs used up (Free): the eval run stops `quota`, "This
      month's Direct runs are used up.", and its items stay queued. Another run active without
      `runs.parallel` (Free runs one crew at a time): the item stays queued, the eval run reads
      `waiting` ("Waiting: Free runs one crew at a time."), and the next tick tries again.
-2. **Branch and worktree.** A new `git_ops::create_branch_at(repo, name, commit)` (libgit2) makes
-   `octopush-eval/<8 characters of the item id>` at the task's commit; `workspace::create`'s
-   provisioning makes the worktree under `.octopus-worktrees/` with libgit2, as for any
-   workspace, so no git hook runs. The row gets `eval_item_id`, `managed = 1` and
-   `created_branch = 1`. `workspace::create` refuses a user's branch under `octopush-eval/`
-   ("That branch prefix is kept for evals."), so `find_workspace_by_branch` never hands an eval
-   row to a user.
-3. **Overlay**, if the configuration has one (4.5), committed as one local commit with libgit2.
-   The item's diff is measured from the commit the crew starts on, so the overlay is never
-   counted as the crew's work.
-4. **Mission.** The crate-private constructor (3.1): intent `eval`, `git_isolation = "ephemeral"`,
+2. **The seed**, once per eval run and task. Octopush reads the project's repository with
+   libgit2 and packs the starting commit's history: a `Revwalk` pushed at that commit,
+   `PackBuilder::insert_walk` (each commit with its trees and blobs), and `PackBuilder::write`
+   into `.octopus-worktrees/eval-seed-<8 characters of the eval run>-<8 of the task>/objects/pack/`
+   (`.octopus-worktrees/` is the folder beside the project where its worktrees already live).
+   Only what the starting commit reaches: no later commit, no other branch, no tag, no note.
+   Nothing is written to the project's repository. The seed is never a write root of any item.
+   It is deleted when the eval run ends, and Continue with more makes it again when needed.
+   Making it packs the whole history once; on a large repository that takes a while, and it
+   counts in no item's wall time.
+3. **The sealed checkout.** `git2::Repository::init_opts` makes a new repository at
+   `.octopus-worktrees/eval-<8 characters of the item id>`, with `external_template(false)`: git2's
+   default copies the system's git template, and that can carry hooks. Its objects come from the
+   seed:
+   - on APFS, the seed's pack and index are copied with `clonefile(2)` (`libc::clonefile`; `libc`
+     is already a dependency), which shares the seed's blocks until one is written, so the copy
+     costs no space and the clone holds all it reads;
+   - on a volume without `clonefile`, the clone's `objects/info/alternates` names the seed's
+     `objects` folder instead, and the boundary grants that one folder for reading (step 6);
+   - never a hardlink: a write through the clone's path would change the seed's file.
+
+   Octopush writes the clone's `.git/config` itself: the core settings only, with no `[remote]`,
+   no `[credential]`, no `core.hooksPath`, no `include` and no filter driver. One branch,
+   `eval-<8 characters>`, at the starting commit, and HEAD on it; the working tree is checked out
+   with libgit2, which runs no hook and, with no driver in the config, only its built-in filters.
+   The layout is a main checkout's (`<folder>/.git`), which the boundary already accepts
+   (`sandbox::is_plausible_layout`, `first_build_profile`). The eval code inserts the workspace
+   row itself (crate-private): `eval_item_id`, the clone as `worktree_path`, its branch as
+   `branch`. `workspace::create` is not used.
+
+   What follows from it: the clone has no remote to push to and no credential to push with; the
+   accepted result and every later commit are not in it (5.4); and the user's repository gets no
+   branch, no worktree entry, no ref, no object and no lock: it is only read.
+4. **Overlay**, if the configuration has one (4.5): its files read from the project's repository
+   and committed in the clone as one local commit, with libgit2. The item's diff is measured from
+   the commit the crew starts on, so the overlay is never counted as the crew's work.
+5. **Mission.** The crate-private constructor (3.1): intent `eval`, `git_isolation = "ephemeral"`,
    `exec_isolation = "sandbox"`. It stays `active` until step 5 of 4.4.
-5. **The boundary.** `Boundary::for_workspace(<the worktree>)` and its self-test
-   (`Boundary::self_test`), recorded in `eval_items.proofs`. An unproven boundary runs nothing:
-   the item settles `stopped` (4.4), and the eval run stops `boundary` with the proof's reason
-   (`first_build::unproven_reason`), since the next item would meet the same Mac. Its items stay
-   queued.
-6. **Setup.** The project's saved setup script (`projects.setup_script`), run inside the boundary
-   through `Boundary::proven_command` under that proof: the First build profile, the item's
-   worktree as the one write root, an environment from the allowlist, no network but loopback,
+6. **The boundary.** `Boundary::for_workspace(<the clone>)`, with the seed's `objects` folder in
+   `FirstBuildReads.dirs` when the clone uses alternates, and one more write deny for an eval
+   clone: `.git/objects/info/alternates` (a tightening; git's own write rules leave `objects/`
+   writable). Then its self-test (`Boundary::self_test`), recorded in `eval_items.proofs`. An
+   unproven boundary runs nothing: the item settles `stopped` (4.4), and the eval run stops
+   `boundary` with the proof's reason (`first_build::unproven_reason`), since the next item would
+   meet the same Mac. Its items stay queued. An offline Mac, or a proxy on loopback in the network
+   settings, leaves the boundary unproven (12).
+7. **Setup**, as the set chooses (`eval_sets.setup`): the project's saved script
+   (`projects.setup_script`), none, or the set's own script (`eval_sets.setup_script`, typed in the
+   set's settings and frozen into the configuration). A new set takes the project's script when
+   there is one, else none. It runs inside the boundary through `Boundary::proven_command` under
+   that proof: the First build profile, the clone as the one write root, no network but loopback,
    10 minutes, the process group killed at the limit. It is never run through
    `routines::run_setup` or any other unconfined path; when the boundary can't run it, it doesn't
    run. A failure settles the item `setup_failed` with the exit code and the last 8 KB of output.
-7. **The run.** `Db::create_eval_run` with the configuration's overrides, then the eval's changes
-   to the run's own stage copy (4.2), `posture = 'eval'`, `budget_usd` = the item's cap, and
-   `orchestrator::launch::launch_run`: the one guarded path every run takes. When it accepts the
-   run, the month's eval count moves (4.6).
+
+   **Its variables are the boundary's and nothing else**: the app's variables that
+   `boundary::passes_through` lets through (`LANG`, `TERM`, `USER`, `LOGNAME`, `SHELL`, `TZ`,
+   `DEVELOPER_DIR`, `SDKROOT`, `JAVA_HOME`, `GOROOT`, `__CF_USER_TEXT_ENCODING`, every `LC_*`), the
+   stage's own (`HOME`, `TMPDIR`, the build-cache redirections, config lookups in its own dirs,
+   git's global and system config off, the version managers' homes), git's hardening and the
+   barrier's `PATH`. Not what a Routine's setup gets from `routines::setup_env`: Conductor's
+   paths and name (they point at the main checkout, which the boundary doesn't let it read) and
+   the port block (`OCTOPUSH_PORT`, `OCTOPUSH_PORT_COUNT`). A script that needs them doesn't work
+   here, and the set's settings say so.
+8. **The run.** First the role prompts the stages and the judge would use are hashed again and
+   compared with `environment` (3.3). A difference (an app update, a custom role edited or
+   deleted) stops the eval run `refused`: "A role's prompt changed since this eval run began
+   (Implement). Begin a new eval run to measure it.", since items run by two different crews
+   can't be compared. Then `Db::create_eval_item_run` builds the run and its stage rows from the
+   frozen `eval_runs.config` (4.2's copy, its models, its custom roles as stored), never from the
+   live pipeline; `pipeline_id` is the configuration's label. `posture = 'eval'`, `budget_usd` =
+   the item's cap, and `orchestrator::launch::launch_run`: the one guarded path every run takes.
+   When it accepts the run, the month's eval count moves (4.6).
 
 **Hidden from every ordinary surface.** `Db::list_workspaces` gains `AND eval_item_id IS NULL`,
 and `Db::list_workspaces_all` is added beside it for the two callers that must see every row.
 There are 13 non-test callers today:
 
-| Caller | What it feeds | Eval worktrees |
+| Caller | What it feeds | Eval checkouts |
 |---|---|---|
 | `commands::list_recent_projects` (commands.rs:716) | The Welcome screen's recent projects and their kept recipes | Left out |
-| `commands::ensure_main_workspace` (783) | Finding the project's main workspace | Left out: an eval worktree is never the main one |
+| `commands::ensure_main_workspace` (783) | Finding the project's main workspace | Left out: an eval checkout is never the main one |
 | `commands::list_workspaces` (1574) | The rail, the palette, the stores, the Routines pane's picker | Left out |
 | `commands::workspaces_git_summary` (1626) | The rail's git summaries | Left out |
 | `commands::project_collisions` (1666) | The collision radar | Left out |
-| `commands::delete_project` (6039) | Deleting every workspace of a project | **All** (`list_workspaces_all`). The project's eval runs are stopped first and their items settled, so no worker is left in a folder being deleted |
+| `commands::delete_project` (6039) | Deleting every workspace of a project | **All** (`list_workspaces_all`). The project's eval runs are stopped first and their items settled, and their clones and seeds, which sit outside the project folder, are deleted through the eval's own path (4.4) |
 | `commands::merged_workspaces` (8989) | Cleanup of merged workspaces | Left out |
 | `Orchestrator::concurrent_work_note` (orchestrator/mod.rs:2061) | The dossier's concurrent-work line | Left out. An eval run's own dossier gets no such line (4.2) |
 | `file_open::workspace_roots` (file_open.rs:163) | Which workspace a file opened from Finder belongs to | Left out |
@@ -332,7 +408,9 @@ There are 13 non-test callers today:
 | `octopush-mcp`'s `list_workspaces` tool (tools.rs:805) | MCP clients | Left out |
 
 `Db::list_archived_workspaces` gets the same filter, so a settled item is not offered for
-restore. `Db::list_missions` leaves out intent `eval`. The `octopush-mcp` tools that take an id
+restore. `Db::find_workspace_by_branch` leaves eval rows out: an eval row's branch is its clone's,
+a name in another repository, so a user's branch of the same name never meets it.
+`Db::list_missions` leaves out intent `eval`. The `octopush-mcp` tools that take an id
 (`get_workspace`, `get_mission`, `list_runs`, `get_run`, `create_run`, `link_workspace_issue`)
 answer an eval workspace, mission or run exactly as one that doesn't exist. `Db::get_workspace`
 still returns an eval workspace by id, which the orchestrator needs, and so does
@@ -374,6 +452,9 @@ pipeline:
   crew asks. Its hash is in `environment` (3.3).
 - **No concurrent-work line.** An eval run's dossier never mentions the user's other
   workspaces: they aren't the task, and they change between runs.
+- **The rubric comes from the project.** A `code_review` or `security_review` stage gets
+  `REVIEW.md` from the project's repository at the commit stored in `environment` (3.3), read by
+  the app: the clone has no default branch to read it from, and every item reads the same file.
 - **The judge is appended** as the last stage (6.3).
 
 **What the posture decides on its own.** A First build decides three parks itself
@@ -407,11 +488,22 @@ is ever gated for a director. While it holds:
   carry `eval: true`, which the main window's run stores and `crewNotifications.ts` ignore and the
   Evals room reads.
 
-**Nobody but the eval drives an eval run.** Every command that changes a run refuses one whose
-workspace has `eval_item_id` set: `start_run`, `resolve_checkpoint`, `abort_run`, `stop_stage`,
-`request_run_pause`, `update_run_stage` (a hot edit), `rerun_from_stage`, `raise_run_budget` and
-`end_first_build`. The answer: "This run belongs to an eval. Stop the eval run in Evals." Only the
-eval code aborts an item's run. Each refusal has a test.
+**Nobody but the eval drives an eval run, or touches its checkout.** These commands refuse an
+eval's run, mission or workspace, each with a test:
+
+- every command that changes a run, for a run whose workspace has `eval_item_id` set:
+  `start_run`, `resolve_checkpoint`, `abort_run`, `stop_stage`, `request_run_pause`,
+  `update_run_stage` (a hot edit), `rerun_from_stage`, `raise_run_budget`, `end_first_build`;
+- the mission and workspace commands: `archive_mission` (commands.rs:1503; it would archive an
+  ephemeral mission's workspace through `archive_workspace_with`), `update_mission`,
+  `archive_workspace`, `delete_workspace`, `restore_workspace`, `rename_workspace`;
+- the workspace-scoped git commands, which take a path and look it up (`Db::workspace_by_path`):
+  `push_branch`, `switch_branch`, `pull`, `fetch_changes`.
+
+The answer: "This belongs to an eval. Stop the eval run in Evals." Only the eval code aborts an
+item's run, ends its mission and deletes its checkout (4.4). The slice that adds these also
+reads every other `#[tauri::command]` that takes a workspace id or path, and adds any that
+changes a checkout, a branch, a remote or a run, with its test.
 
 ### 4.3 The scheduler
 
@@ -434,9 +526,12 @@ stays void.
 
 **Concurrency.** Each item goes through `launch_run`, so today's rules hold: one run at a time
 without `runs.parallel`, the user's own runs included. On Free that means the user's own crews
-wait while an item runs, and the sheet says so (8.3). With `runs.parallel` the sheet offers 1 to
-4, default 2. An eval run that ran more than one at a time says so beside its wall times, since
-items share the machine.
+wait while an item runs, and the sheet says so (8.3). The run that blocks them is hidden, so when
+`launch_run`'s one-at-a-time refusal (`RUNS_PARALLEL`) counted an eval item's run, the error says
+so, and the sheet it opens shows one line instead of pointing at a run the user can't see: "An
+eval is running a task now. Free runs one crew at a time: wait for it, or stop the eval run in
+Evals." With `runs.parallel` the sheet offers 1 to 4, default 2. An eval run that ran more than
+one at a time says so beside its wall times, since items share the machine.
 
 **The app must be open.** The scheduler runs in the app. An item already started finishes in the
 background where runs are detached. The next one starts when Octopush is open again.
@@ -454,17 +549,21 @@ In this order, and no other: ship-nothing must hold until nothing of the item's 
    it does for every other caller of `worker_lease_fresh`.
 3. **Measure and check**, with the mission still active: read the run (status, the stages' cost,
    tokens, `turns`, refused calls, timestamps, the crew's last review verdict through
-   `attestation::stage_verdict`); take the diff from the commit the crew started on to the
-   worktree as it is, uncommitted changes included; compute the checks of section 6, the tests
-   inside the boundary.
+   `attestation::stage_verdict`); check that the clone's `objects/info/alternates` is still the
+   one Octopush wrote, when it has one (if not, every check is `error`: "The checkout's object
+   store was changed."); take the diff, inside the clone, from the commit the crew started on to
+   the working tree as it is, uncommitted changes included; compute the checks of section 6, the
+   tests inside the boundary.
 4. **Write** `eval_checks`, then the item with `passed`.
-5. **End the mission** (`done`), the only path that ends an eval mission. An ephemeral mission
-   that ends takes its worktree with it: the existing rule in `commands::update_mission`, through
-   `archive_workspace_with`. The eval then deletes the item's branch, which an archive alone
-   would keep, and the item's build caches and temp dirs
-   (`sandbox::remove_workspace_build_caches`), so nothing of the item is left under Octopush's
-   caches or as an `octopush-eval/` branch. The workspace row stays, archived, so the run's
-   journals can still be opened from the item.
+5. **End the mission** (`done`) through the eval's own path, the only one that ends an eval
+   mission, then **delete the checkout**: the workspace row is archived (`Db::archive_workspace`),
+   and the clone's folder is removed with `remove_dir_all`, after checking that it is a real
+   folder under `.octopus-worktrees/` and not a link. Never through `update_mission`'s
+   ephemeral rule or `archive_workspace_with`, and never through `git_ops::delete_worktree`: they
+   open the project's repository to prune a worktree entry, and an eval's checkout is not one.
+   The item's build caches and temp dirs go too (`sandbox::remove_workspace_build_caches`), so
+   nothing of the item is left on disk. The workspace row stays, archived, so the run's journals
+   can still be opened from the item.
 
 The invariant, with its test: an eval mission is `active` whenever its run is not terminal or a
 lease on it is live. A test settles an item whose detached stage is still running and checks that
@@ -475,9 +574,12 @@ kept; older eval runs keep their items and checks, and their workspace rows are 
 runs and journals go with them). The item then reads "The journals of this run were cleared."
 Spend rows are never deleted, and the month's count gives nothing back (4.6).
 
+**The seed** of each task is deleted when its eval run ends (`done`, `stopped` or `capped`), the
+same way, once no item of that run is in flight.
+
 **Deleting an eval run** stops it first (as Stop does, through the order above), then deletes its
-workspaces and its rows, and clears the set's `baseline_run_id` if it named that run. **Deleting a
-project** stops its eval runs the same way before its workspaces go (4.1's table).
+workspaces, its seeds and its rows, and clears the set's `baseline_run_id` if it named that run.
+**Deleting a project** stops its eval runs the same way before its workspaces go (4.1's table).
 
 ### 4.5 Instructions from another commit: the overlay
 
@@ -488,19 +590,22 @@ change to the repository's instructions or skills cannot, unless old tasks can r
 instructions.
 
 The overlay does that. A configuration may name a ref (the default branch, by default). When the
-checkout is made, the paths above are replaced with that ref's versions and committed locally as
-one commit, with libgit2. The list of paths is fixed in code. The ref is resolved to a commit
+checkout is made, the paths above are replaced with that ref's versions and committed in the
+clone as one commit, with libgit2. Their files are read by the app from the project's
+repository: the clone holds only the task's history, not that ref's objects. The list of paths is
+fixed in code. The ref is resolved to a commit
 when the eval run is created and the commit is stored, so every item of the run uses the same
 files.
 
 **Hooks at an old commit.** No CLI stage runs in an eval, so Claude Code never loads the
 repository's committed hooks, `.mcp.json` servers or skill shell commands at the task's commit,
 and the approvals of `repo_hooks.rs` never come into play: an approval given at the default
-branch is neither needed nor carried to an old commit. Git's own hooks at the task's commit run
-only when the crew runs git, inside the boundary. Octopush's own git work on an item (the
-branch, the worktree, the overlay commit) goes through libgit2, which runs no hook; each git call
-a slice adds is checked to run none. The overlay never brings in `.claude/settings.json` or
-`.mcp.json`.
+branch is neither needed nor carried to an old commit. Git's own hooks don't exist in the
+clone: it was made without a template, its config names no hooks path, and the boundary's git
+rules keep the crew from writing the hooks folder or the config. Octopush's own git work on an
+item (the seed, the clone, its checkout, the overlay commit, the diff) goes through libgit2, which
+runs no hook; each git call a slice adds is checked to run none. The overlay never brings in
+`.claude/settings.json` or `.mcp.json`.
 
 ### 4.6 The month's Direct runs
 
@@ -516,7 +621,7 @@ is kept apart, where nothing deletes it:
 
 Retention, deleting an eval run and deleting a project give nothing back. A test launches items,
 deletes their eval run, and checks the month's count. The `evals` setting stays off by default
-until this has landed (slice 11), together with the retention it guards.
+until this has landed (slice 17), together with the retention it guards.
 
 ## 5. Tasks
 
@@ -566,16 +671,22 @@ and the eval that runs it ships nothing inside the boundary.
 Title, brief, starting commit (a branch or id, pinned as an id on save), criteria, test command,
 scope globs.
 
-### 5.4 Checking a task, and the answer in the repository
+**For every source**, saving reads the starting commit's tree in the project's repository. A
+commit whose tree has a `.gitmodules` file, or a `.gitattributes` line with `filter=lfs`, is
+refused: "This commit uses Git LFS (or submodules), which an eval's sealed checkout doesn't
+carry." The clone has no network and no remote to fetch LFS objects or submodules from, and its
+config names no filter driver, so the checkout would hold pointer files and empty folders.
+
+### 5.4 Checking a task, and the answer it can't reach
 
 **Check this task** runs on a saved task (a new task is saved first, with its tests check not
 required). It is a **task check**: an `eval_items` row with no `eval_run_id`, made and settled
 exactly as an item is (4.1, 4.4) but with no crew. The same preflight, but for the eval run's
-budget and the launch gates (no run is created, so no Direct run is counted); the same hidden
-worktree and branch at the task's commit; the same active eval mission; the boundary proven; the
-setup script, then the test command, both inside the boundary; then the same settling. The
-result is written to the task (`tests_at_start`), and the task keeps its latest check row; older
-ones are deleted with their rows.
+budget and the launch gates (no run is created, so no Direct run is counted); a sealed checkout
+of the task's commit, from a seed of its own that goes when the check settles; the same active
+eval mission; the boundary proven; the set's setup, then the test command, both inside the
+boundary; then the same settling. The result is written to the task (`tests_at_start`), and the
+task keeps its latest check row; older ones are deleted with their rows.
 
 - When the setup script fails: "The setup script failed inside the eval's sandbox, which has no
   network but this Mac's localhost. A setup that downloads dependencies can't run there."
@@ -583,16 +694,12 @@ ones are deleted with their rows.
   sandbox (no network but this Mac's localhost). This check can't tell a crew's work from where
   it started." The tests check is saved as not required until a check passes.
 
-**The accepted result is in the repository** (1.3, fact 4). What the design does:
-
-- the brief, the dossier and the judge's input never carry the accepted result's commit id or
-  branch name;
-- after each item, a deterministic scan of the stage journals' commands flags a `git` command
-  that names a ref other than `HEAD` and the item's own branch, or `--all`. A flagged item reads
-  "may have read later history" and is listed in every result that includes it.
-
-That is a flag, not a proof. A crew can reach the same objects in ways no scan sees. Section 12
-says so, and section 13 describes the sealed checkout that would close it.
+**The accepted result is not in the checkout** (1.3, fact 4). The clone holds only what the
+starting commit reaches: no later commit, no other branch, no tag, no remote to fetch from, and
+no network to fetch with. The brief, the dossier and the judge's input never carry the accepted
+result's commit id or branch name either. What can still carry later knowledge is text: a brief
+written after the work was done, and the overlay (4.5), which brings the default branch's
+instructions as they are now. Section 12 says so.
 
 ## 6. Checks
 
@@ -609,9 +716,9 @@ required check passed. The defaults:
 
 ### 6.1 Tests
 
-The task's test command runs in the item's worktree after the crew ends, **inside the
+The task's test command runs in the item's checkout after the crew ends, **inside the
 boundary**: a fresh proof (recorded in `eval_items.proofs`), then `Boundary::proven_command`
-under it, with the item's worktree as the one write root, an environment from the allowlist, no
+under it, with the clone as the one write root, the boundary's variables only (4.1 step 7), no
 network but loopback, the set's timeout (10 minutes by default) and the process group killed at
 the limit. The crew may have changed the test files, the package scripts and anything else the
 command runs; inside the boundary that changes what the command does, not what it can reach.
@@ -624,6 +731,12 @@ tests didn't finish in 10 minutes."
 
 The command is typed or confirmed by the user in the task sheet. It never comes from a crew's
 output, a story or a past mission.
+
+**The tests check needs its dependencies already there.** With no network, a test command that
+installs, fetches or downloads fails, and so does a suite whose dependencies aren't in the
+checkout. It works when the repository vendors them, or when the set's setup builds them from
+what this Mac's toolchains already hold; later, a prepared dependency cache (slice 27) can hold
+them. A task check shows which before any money is spent.
 
 ### 6.2 Scope
 
@@ -639,7 +752,7 @@ The judge is a reviewer stage that is not part of the crew.
 - **A built-in role, `eval_judge`**: artifact `review` in the `Worktree` environment, so
   `read_only::role_is_read_only` holds and every layer of the read-only rule applies. It runs
   inside the boundary like every eval stage, with the First build's review tools
-  (`first_build::REVIEW_TOOLS`: it reads the worktree and runs commands, never edits) plus
+  (`first_build::REVIEW_TOOLS`: it reads the checkout and runs commands, never edits) plus
   `submit_judgement`.
 - **On the API substrate only**, on a model Octopush can price or on a local one, for the reasons
   of 4.2. The set's judge picker offers nothing else.
@@ -647,9 +760,10 @@ The judge is a reviewer stage that is not part of the crew.
   crew's last stages. One run per item, so the launch rules count an item once.
 - **Its input is its own.** A stage normally gets a dossier of what earlier stages wrote. The
   judge gets only the task's brief, the numbered criteria, the diff, and the default branch's
-  `REVIEW.md` as the rubric (the reader review stages already use). It does not get the crew's
+  `REVIEW.md` as the rubric, read by the app from the project's repository at the commit stored
+  in `environment` (the clone has no default branch; 3.3, 4.2). It does not get the crew's
   plan, its review or its hand-offs, nor the crew's name or the stages' models. Read in the
-  code: the dossier is built in `Orchestrator` (`StageInput`); slice 17 adds the judge's branch
+  code: the dossier is built in `Orchestrator` (`StageInput`); slice 19 adds the judge's branch
   there.
 - **Its answer is structured.** It calls a `submit_judgement` tool with one entry per criterion:
   `met`, `not_met` or `unclear`, and one sentence of evidence. When the model answers in text
@@ -723,7 +837,7 @@ A resampling interval, computed locally by a pure function (`evals/stats.rs`):
   true difference more often than 1 time in 20. So the percentiles taken are those at which the
   standard normal quantile equals √(n/(n−1)) times Student's t quantile at 97.5% with n−1
   degrees of freedom, n being the tasks in common: about the 0.6 and 99.4 percentiles at 8
-  tasks, 1.1 and 98.9 at 12, 1.6 and 98.4 at 20. Slice 18 checks the result on made-up
+  tasks, 1.1 and 98.9 at 12, 1.6 and 98.4 at 20. Slice 24 checks the result on made-up
   data (7.4's last paragraph).
 - The generator is a small one of our own, seeded from the two eval run ids, so the same two
   runs always give the same answer.
@@ -757,8 +871,8 @@ passes only sometimes reads as a change here."
   happened on these tasks in these runs.
 - It never gives one blended score. Pass counts, cost and time stay separate. A cheaper crew
   that passes fewer runs is shown as exactly that, and the user decides.
-- It never hides what was left out: void items, unpriced items, unjudged items (6.3), tasks
-  whose `rev` differs and items flagged in 5.4 are counted in the result.
+- It never hides what was left out: void items, unpriced items, unjudged items (6.3) and tasks
+  whose `rev` differs are counted in the result.
 - When more than one thing differs between A and B, it lists them and adds: "More than one
   thing changed. These runs can't say which one made the difference."
 - **When the judge shares a family with one side only**, it adds: "The judge is a Claude model,
@@ -780,11 +894,12 @@ Running the same configuration twice costs a full run and is the honest way to l
 set moves. The run sheet offers it by name ("Run the baseline again"). When a set has such a
 pair, a later comparison adds: "The same crew, run twice, moved by 7 points on this set."
 
-The method's own check, in slice 18: on made-up sets with no true difference (8, 12 and 20
+The method's own check, in slice 24: on made-up sets with no true difference (8, 12 and 20
 tasks; 1 and 3 repeats; pass rates spread across tasks), with a fixed seed, `lower`,
-`regression` and `higher` together appear in at most 5% of 1,000 simulated pairs. If they appear
-more often, the floor rises until they don't, and the floor's value is written down with that
-result.
+`regression` and `higher` together appear in at most 5% of 1,000 simulated pairs. The observed
+rate for each case is recorded, in the test beside its bound and in the slice's PR, so a later
+change to the method is measured against it. If a case passes 5%, the floor rises until none
+does, and the floor's value is written down with that result.
 
 ### 7.5 A baseline
 
@@ -820,6 +935,10 @@ shortcut in this epic.
   look: a raised `panel` segment in ivory, never brass.
 - **Sets**: a master list at the left when the project has more than one set (32px lines, the
   current one the raised `panel` line, as the Settings master lists are). With one set, no list.
+  A set's settings open in a sheet from its name: the judge, repeats, the threshold, the item
+  cap, the test timeout, and **Setup** (a `SegmentedControl`: the project's script, none, or its
+  own, with a field for it), under one sans line: "Setup runs in the eval's sandbox: no network
+  but this Mac's localhost, and none of a Routine's variables."
 - **Tasks**: a table. The title (sans 13), the source as a `Chip` (a mission's branch, a story
   key, or nothing), the starting commit (mono, 7 characters), which checks are required (icons
   with `title`s), and the pinned baseline's result for the task as `StageDots` in the `outcome`
@@ -857,8 +976,12 @@ A sheet (`ModalShell`) from the Runs tab's ink `Button` **New eval run**:
   model picks (`StageFlow`, read-only but for the models);
 - what the eval changes, as plain lines: "Pull request is left out: an eval ships nothing." ·
   "3 gates are removed: nothing an eval produces is kept.";
-- what an eval can't do, one line: "Commands run with no network but this Mac's localhost: a
-  setup that downloads, or tests that call a service, fail.";
+- what an eval can't do, two lines: "Commands run with no network but this Mac's localhost: a
+  setup that downloads, or tests that call a service, fail." · "The tests need their
+  dependencies in the checkout already: vendored in the repository, or built by the setup from
+  what this Mac has.";
+- **Setup**: the set's choice, read-only here ("The project's setup script", "No setup" or "This
+  set's own script"), with a link to the set's settings;
 - **Repeats** (a `Stepper`, the set's default);
 - **Instructions**: "As each task's commit has them" or "From main" (4.5);
 - **At most**: the cap in dollars, required, with the estimate beside it (section 9);
@@ -904,13 +1027,13 @@ filled in. A right-sizing suggestion can then be measured before it is taken.
 ### 8.5 Mission Control, the Logbook and Usage
 
 - **Mission Control**: one card in **In flight** per eval run in progress, read from
-  `eval_runs` (eval runs themselves never reach Mission Control's lists, slice 5): `Evals · <set>
+  `eval_runs` (eval runs themselves never reach Mission Control's lists, slice 7): `Evals · <set>
   · 12 of 30 · $2.10 of $8.00`, with Stop under the pointer. A click opens the room. It never
   joins **Needs you**.
 - **Usage** (Settings › Usage): eval spend is in `spend_events`, so every total, chart and
   budget already counts it. One line is added under the totals when there is any: `of which
   evals: $6.40`. The local-model saving estimate leaves eval rows out (section 9).
-- **The Logbook**: eval missions are left out of the per-mission table and its totals (slice 5).
+- **The Logbook**: eval missions are left out of the per-mission table and its totals (slice 7).
   One row, *Evals*, carries their spend. An eval never adds to **saved**: its runs book what they
   cost and claim no saving.
 
@@ -948,7 +1071,7 @@ filled in. A right-sizing suggestion can then be measured before it is taken.
   booked the same way. Deleting an eval run deletes no spend row.
 - **The Free count** is kept apart and never given back (4.6).
 - **Savings.** An eval run's cost never enters a savings figure: not the Logbook's (8.5), not
-  Mission Control's (its lists leave eval runs out, slice 5), and not Usage's estimate of what
+  Mission Control's (its lists leave eval runs out, slice 7), and not Usage's estimate of what
   local models saved (`Db::usage_breakdown` leaves out rows whose workspace is an eval's).
 - **After.** Every eval run shows `crew $7.20 · judging $0.90 · $8.10 of $10.00`.
 
@@ -962,9 +1085,10 @@ filled in. A right-sizing suggestion can then be measured before it is taken.
   (4.4). None of the existing ship-nothing code changes.
 - **Inside the boundary, always.** Every process an item starts runs under
   `Confinement::FirstBuild`: the setup script (4.1), every stage command, the judge's commands
-  and the test command (6.1). Writes only in the item's worktree, the repository's shared git
-  objects and refs and the stage's own dirs; reads only in those, the toolchains and the system;
-  no network but loopback; an environment built from an allowlist, so no API key, token or proxy
+  and the test command (6.1). Writes only in the item's clone (its `.git` too, but not its
+  config, its hooks folder or `objects/info/alternates`) and the stage's own dirs; reads only in
+  those, the seed's objects when the clone uses alternates, the toolchains and the system; no
+  network but loopback; an environment built from an allowlist, so no API key, token or proxy
   setting reaches a command. The boundary is proven before each drive segment, before setup and
   before the tests check. An unproven boundary runs nothing, and nothing falls back to the
   ordinary sandbox or to none. A task check (5.4) runs the same way.
@@ -975,13 +1099,17 @@ filled in. A right-sizing suggestion can then be measured before it is taken.
   crew, decisions and commands are not replayed.
 - **Text from elsewhere is data.** A story's text becomes a brief only after the user reads it
   in the sheet, and the crew that gets it can't publish. A task's test command is the user's.
-  The setup script is the project's saved one. Text a crew writes for the judge is covered in
-  6.3.
+  The setup script is the project's saved one or the set's own, typed by the user. Text a crew
+  writes for the judge is covered in 6.3.
 - **Credential guards unchanged.** The barrier's environment, the askpass refusers, the secret
   guard and the trust list are not touched.
-- **The repository is left as it was.** One branch and one worktree per item, both removed when
-  the item settles, with its build caches. The main checkout and other workspaces are never
-  written.
+- **The user's repository is only read.** Octopush reads the starting commit's history (the
+  seed), the overlay's files and `REVIEW.md` from it with libgit2, and writes nothing to it: no
+  branch, no worktree entry, no ref, no object, no lock. Each item's checkout is a repository of
+  its own beside it, with a config Octopush writes (no remote, no credential, no hook), deleted
+  when the item settles, with its build caches; the seed goes when its eval run ends. With no
+  remote, no network and the barrier, a push has nowhere to go. A test hashes the project's
+  repository and working tree before and after an eval run and finds them byte-identical.
 - **Not reachable from `octopush-mcp`.** No tool creates or starts an eval run; starting one
   spends money, so it stays in the app, as firing a Routine does. `create_mission` refuses the
   `eval` intent, `create_run` takes no posture and refuses an eval workspace, and no tool sees an
@@ -1015,24 +1143,35 @@ to the AI provider they use."
 
 ## 12. What an eval can't do, and what can't be guaranteed
 
-- **No network but loopback.** A setup that downloads dependencies (`npm ci`, `cargo fetch`,
-  `pip install`) fails inside the boundary, and so do tests that call a service off this Mac.
-  Such a project's items settle `setup_failed` until its dependencies are vendored, or a package
-  mirror the user runs on localhost serves them (loopback is open as a whole, as for a First
-  build), or the prepared cache of section 13 exists. A task check finds this before any money
-  is spent, and the sheet says so.
+- **No network but loopback, so dependencies must already be there.** A setup that downloads
+  dependencies (`npm ci`, `cargo fetch`, `pip install`) fails inside the boundary, and so does a
+  test command that installs, fetches or calls a service off this Mac. **The tests check works
+  only when the dependencies are in the checkout already**: vendored in the repository, built by
+  the set's setup from what this Mac's toolchains hold, or served by a package mirror the user
+  runs on localhost (loopback is open as a whole, as for a First build); later, by the prepared
+  cache of slice 27. Until then, such a project's items settle `setup_failed`. A task check finds
+  this before any money is spent, and the run sheet says so.
+- **An offline Mac, or a proxy on loopback, runs no eval.** The boundary's self-test can't judge
+  a network where a host-name lookup fails outside the sandbox too, or whose settings name a
+  proxy on loopback, so the boundary stays unproven and the eval run stops `boundary` (4.1 step
+  6), even for a crew on local models.
+- **Setup gets the boundary's variables only** (4.1 step 7). A script that reads Conductor's
+  paths or the port block doesn't work, and with concurrency above 1 two items' servers can meet
+  on a default port.
+- **No Git LFS, no submodules.** A task whose commit uses either is refused when it is saved
+  (5.3).
 - **No CLI stage.** A crew with a Claude Code or Codex stage can't be evaluated, and two Claude
-  Code versions can't be compared, until a CLI stage can run confined (13).
+  Code versions can't be compared, until a CLI stage can run confined (slice 28, later).
 - **No MCP server.** A crew whose stages use MCP servers can't be evaluated.
 - **An eval score is not a Build score** (1.3, fact 2). The room's help line says it: "Evals run
   under ship-nothing rules, in a sandbox with no network, without gates. Compare evals with
   evals."
-- **What runs inside the boundary can still read the project**: the item's checkout and the
-  repository's shared git dir, its `config` included (a token written into a remote URL there is
-  readable, as a project's `.env` is), and reach any service that listens on this Mac's
-  loopback. The same holds for a First build.
-- **A crew can find a past task's accepted result** in the repository's objects (5.4). The flag
-  catches the plain ways only.
+- **What runs inside the boundary can read its own checkout** (with a config Octopush wrote,
+  holding nothing of the user's), the seed's objects when the clone uses alternates, and reach
+  any service that listens on this Mac's loopback. The same holds for a First build.
+- **Later knowledge can still come as text.** The accepted result isn't in the checkout (5.4),
+  but a brief written after the work, or the overlay's instructions from the default branch
+  (4.5), can describe it.
 - **The judge is a model.** Its answers move, a crew's text can address it (6.3), and it may
   favour its own family (7.3). The set's own noise (7.4) includes it, and every result names it.
 - **Flaky tests** read as a crew's failure. A task check runs them once. A task whose repeats
@@ -1043,30 +1182,31 @@ to the AI provider they use."
 - **A small set says little.** Under 8 tasks the app gives no verdict. Above it the interval is
   widened for the count (7.2) and is still wide.
 - **A downgrade.** An older build that opens the database ignores the eval tables and the
-  posture's meaning. It shows any eval worktree, mission or run still on disk as ordinary ones,
-  with the ordinary controls; they still ship nothing by their stored axes (`ships_nothing`
-  holds for `eval` on `ephemeral` in every build that has the rule), but that build would run
-  them without the boundary, and its history sync, if it is on, doesn't know to leave them out.
-  Items in flight wait for a newer build to settle them. Retention (4.4) keeps what is left on
-  disk to the latest 5 eval runs of a set.
+  posture's meaning. It shows any eval workspace, mission or run still on disk as ordinary ones,
+  with the ordinary controls. They still ship nothing by their stored axes (`ships_nothing`
+  holds for `eval` on `ephemeral` in every build that has the rule), and a sealed clone has no
+  remote. But an item's stored stage copy has its gates removed, so that build could resume the
+  run ungated, in the ordinary sandbox and without the boundary; and its history sync, if it is
+  on, doesn't know to leave eval runs out. Items in flight wait for a newer build to settle them.
+  Retention (4.4) keeps what is left on disk to the latest 5 eval runs of a set.
 
 ## 13. Look ahead
 
-- **CLI stages in an eval.** A Claude Code or Codex stage makes its own model calls and keeps its
-  sign-in in the keychain or its config folder, both closed by the boundary. One way to carry
-  one: a relay in the app, on loopback, that forwards only that stage's requests to its
-  provider and holds the credential itself, so the CLI needs neither the network nor a sign-in
-  of its own. Every other process in the stage could reach the relay too, so it would need a
-  per-stage secret, a probe of its own in the self-test and its own budget stop. Designed here,
-  not sliced. It is what would let evals compare Claude Code versions (before and after: the
+- **CLI stages in an eval** (slice 28, later). A Claude Code or Codex stage makes its own model
+  calls and keeps its sign-in in the keychain or its config folder, both closed by the boundary.
+  One way to carry one: a relay in the app, on loopback, that forwards only that stage's
+  requests to its provider and holds the credential itself, so the CLI needs neither the network
+  nor a sign-in of its own. Every other process in the stage could reach the relay too, so it
+  would need a per-stage secret, a probe of its own in the self-test and its own budget stop. It
+  is what would let evals compare Claude Code versions (before and after: the
   app can't switch a CLI's version, so the two eval runs differ in `environment` only), record
   `run_stages.cli_version`, and give Readiness a note: "Tested on your evals: 2.1.340 · 22 of 30
   runs passed in <project>".
-- **A prepared dependency cache.** A step the user starts and sees, outside the boundary and
-  with the network, that installs a task's dependencies once into a cache of the eval run's own;
-  each item then reads that cache inside the boundary and writes nothing to it. Not sliced: what
-  "installs dependencies" means differs by toolchain, and the step runs the repository's install
-  scripts with the network, which deserves its own review.
+- **A prepared dependency cache** (slice 27, later). A step the user starts and sees, outside
+  the boundary and with the network, that installs a task's dependencies once into a cache of
+  the eval run's own; each item then reads that cache inside the boundary and writes nothing to
+  it. Later, not now: what "installs dependencies" means differs by toolchain, and the step runs
+  the repository's install scripts with the network, which deserves its own design and review.
 - **Longer autonomous runs.** As runs get longer a person reads less of each one, and the
   evidence has to come from somewhere else. An item already has no gate and a hard cap. The same
   tables can hold a task that takes hours: the caps and the scheduler don't assume minutes.
@@ -1082,10 +1222,6 @@ to the AI provider they use."
   an in-toto Statement with a predicate of its own (`https://octopush.sh/attestation/crew-eval/v1`),
   naming the set, the fingerprint, the counts, the judge and the boundary's profile digest. Local
   file only. Not sliced.
-- **Sealed checkouts.** A checkout that is its own repository, sharing objects but holding one
-  ref at the task's commit, would leave no ref to later history. It changes what a workspace is
-  (the rubric reader, the collision radar and worktree removal all assume a worktree), so it is
-  designed here and not sliced. Build it if the flag of 5.4 fires in practice.
 - **Held-out tests.** For a task from a merged mission, the tests the accepted result added can
   be run against the crew's work after it ends. They are the strongest check available and they
   never enter the crew's checkout. Not sliced: picking which files are tests needs a review step
@@ -1101,7 +1237,7 @@ owner's and the PM's decisions are in section 15.
 | # | Decision | Why |
 |---|---|---|
 | 1 | A room, not a mode or a Companion section | A set spans a project's workspaces. The design system gives such things a room, scoped to a project as the Logbook is. No new chrome. |
-| 2 | An item is a real workspace, mission and run, hidden from every ordinary surface | Every guard (barrier, boundary, budget, ledger) then holds with no second implementation. Hidden by the filters of 4.1 and slice 5, each tested. |
+| 2 | An item is a real workspace, mission and run, hidden from every ordinary surface | Every guard (barrier, boundary, budget, ledger) then holds with no second implementation. Hidden by the filters of 4.1 and slice 7, each tested. |
 | 3 | Results are copied into eval tables | Runs cascade with their workspace (1.3, fact 1). |
 | 4 | The judge is a stage appended to the item's run, with its own input | One run per item; the orchestrator runs it; its cost is a stage's. A separate run would count twice against the launch rules. |
 | 5 | One judge per set; runs judged differently are not compared on criteria | A change of judge is a change of ruler. |
@@ -1114,24 +1250,30 @@ owner's and the PM's decisions are in section 15.
 | 12 | A CLI stage, an MCP server or an unpriced model stops the eval | The boundary can't carry the first two, and the cap can't hold the third. Dropping a stage silently would measure another crew. |
 | 13 | A cap is required, and items in flight are reserved at their caps | An eval is many runs with nobody watching each one. |
 | 14 | No MCP tool starts an eval, and none sees one | Starting one spends money; an item's rows are the eval's. |
-| 15 | Behind `settings.json` `evals` until slice 14 | Tasks with no way to run them is half a feature, and the setting must not turn on before the sync skip (6) and the durable count (11). The flag follows `talkEngine`'s precedent (`serde(default)`, off). |
+| 15 | Behind `settings.json` `evals` until slice 21 | Tasks with no way to run them is half a feature, and the setting must not turn on before the sync skip (8) and the durable count (17). The flag follows `talkEngine`'s precedent (`serde(default)`, off). |
 | 16 | The eval scheduler runs in the app | It needs no new process. An item in flight can still finish detached. |
 | 17 | Setup, tests and task checks run inside the boundary, with no fallback | The owner's condition (section 15). The test command runs code the crew may have changed. |
 | 18 | Settling keeps the mission active until nothing drives the run | Ship-nothing is read from the active mission outside the posture (1.3, fact 5). |
 | 19 | The Free count of eval items is kept in `app_meta` | `runs` rows cascade; retention must not hand runs back (1.3, fact 6). |
+| 20 | An item's checkout is a sealed local clone, not a worktree | The accepted result can't be reached, the user's repository is only read, and nothing in the checkout can push. The boundary already accepts a main checkout's layout. |
+| 21 | One seed per eval run and task, shared by `clonefile`, or by alternates with one read grant; never hardlinks | Repeats share the packed history without sharing a writable file. |
+| 22 | An item's stages come from the frozen configuration, and its role prompts are checked before it starts | An edited pipeline or role would otherwise mix two crews in one eval run. |
+| 23 | Setup is the set's choice, with the boundary's variables only | A project's script may need the network or a Routine's variables; a set can run none, or its own. |
 
 ## 15. Decided by the owner and the PM
 
 1. **An eval run has no gates, on the condition that it is truly isolated** (the owner,
    2026-12-22). So every process of an item runs inside the First build's boundary (4.1, 4.2,
    6.1, 10), the boundary is proven before each drive segment, before setup and before the tests
-   check, and whatever can't run inside it refuses to run, with no fallback. VISION §3.1 names one
-   exception to "never remove a human gate" today, the First build. **Prerequisite:** the PM's
-   own VISION PR adds the eval run as the second, in the owner's words above and with this
-   design's conditions (a budget set before it starts; ships nothing; inside the boundary proven
-   before each run; nothing it produces is kept; it ends in a result the person reads), and a row
-   in §10's decision log. That PR is merged before slice 8, the first that removes a gate. Slices
-   1 to 7 don't depend on it.
+   check, and whatever can't run inside it refuses to run, with no fallback. VISION §3.1 on main
+   names one exception to "never remove a human gate", the First build. The PM's VISION PR,
+   #1871, rewrites §3.1 with three: the First build, Begin on arrival (#1831), and eval runs, the
+   **third**, under the First build confinement, shipping nothing, with a spend cap set before
+   it starts. Its short form "an empty environment" means this design's: the environment is
+   cleared, then gets only the allowlisted variables, the stage's own, git's hardening and the
+   barrier's (4.1 step 7, `Boundary::command`); where the two read differently, this design's
+   allowlist is the truth. **Prerequisite:** #1871 is merged before slice 10, the first slice
+   whose code makes a run without gates. Slices 1 to 9 don't depend on it.
 2. **Free or Pro: each item counts as a Direct run, as today** (the PM, 2026-12-22, option (a):
    it changes no boundary, so it is the PM's to decide, VISION §8). Every item goes through
    `launch_run`: without Pro it counts as one of the month's 25 Direct runs and runs one at a
@@ -1141,7 +1283,7 @@ owner's and the PM's decisions are in section 15.
    default until that lands. The boundary, the ship-nothing posture and the sandbox stay on for
    everyone (VISION §3.4). `entitlement.rs` is not touched.
 3. **The Privacy pane's sentence** (the PM, 2026-12-22): adopted, made true to this design. The
-   text is in section 11. Privacy copy is a human-only area, so slice 13 carries `agent-ok`.
+   text is in section 11. Privacy copy is a human-only area, so slice 20 carries `agent-ok`.
 
 ## 16. Tests
 
@@ -1152,48 +1294,64 @@ Per slice in section 17. Across them:
 - **Pure functions.** The fingerprint and its diff; the stage-copy transform (action stages
   dropped with their loop edges, gates cleared, loops automatic); the eval refusals (a CLI stage,
   an MCP server, an unpriced model, each sentence); the task proposals from a mission and a
-  story; the scope check; the history scan of 5.4; the outcome table of 3.4; the classes in their
-  order and every sentence of 7.2; every note of 7.3; the family table.
+  story; the LFS and submodule refusal of 5.3; the scope check; the outcome table of 3.4; the
+  classes in their order and every sentence of 7.2; every note of 7.3; the family table.
 - **Statistics, with known answers** (`evals/stats.rs`): two identical sides give an interval
   around 0; a side that always passes against one that never does gives `higher`; 7 tasks give
   `too_few` whatever the data, the same configuration included; the percentiles taken at 8, 12
   and 20 tasks; the same input and seed give the same interval; an interval that excludes 0 with
   a small difference gives `lower`, not `regression`; void, unpriced and unjudged items change no
   rate; a task with different `rev`s is dropped and counted; the false-call check of 7.4.
-- **The boundary in a linked worktree** (on macOS, as the First build's boundary tests run): the
-  self-test proves it; git works there (status, diff, commit); a command run through it can't
-  write outside the worktree and its own dirs, can't read the main checkout's files, another
-  worktree's or `~/.octopush`, and can't reach the network off loopback.
+- **The sealed checkout, in a temporary repository.** The clone's `.git/config` has no remote,
+  no credential, no hooks path, no include and no filter driver, and its `.git/hooks` is empty or
+  absent, with a system template that holds a hook present; the starting commit is there and the
+  accepted result (`reference_commit`), every later commit, every other branch and every tag are
+  not; with `clonefile` the pack is a copy-on-write copy and with alternates the file names the
+  seed; no file of the seed is a hardlink of the clone's; the project's repository (its `.git`
+  and its working tree) is byte-identical before and after making, using and deleting a seed and
+  a clone; a commit with `.gitmodules` or an LFS filter is refused.
+- **The boundary over a sealed clone** (on macOS, as the First build's boundary tests run): the
+  self-test proves it; git works there (status, diff, commit, log); a command run through it
+  can't write outside the clone and its own dirs, can't write the clone's config, hooks folder or
+  `objects/info/alternates`, can read the seed's objects only when it is granted and can't write
+  them, can't read the project's folder or `~/.octopush`, and can't reach the network off
+  loopback.
 - **The posture, on a real orchestrator with a scripted provider** (`test_support.rs`; the slice
   reads how the First build's tests drive a run and follows them): a crew with a gate runs to
   its end; a question settles `asked`; a turn cap settles `halted` with no resume; the item cap
   settles `over_budget`; a CLI stage, an MCP server or an unpriced model refuses before anything
   is created; a `pull_request` stage is absent from the copy; a run with the posture in a
   mission whose row says `build` is still refused an action stage; a stage is offered only the
-  boundary's tools; `end_run_posture` and `end_first_builds_in` leave an eval's posture alone;
-  every run-changing command of 4.2 refuses an eval run; the app's `create_run` refuses the
+  boundary's tools; review stages get `REVIEW.md` from the project's repository at the stored
+  commit; `end_run_posture` and `end_first_builds_in` leave an eval's posture alone; every
+  command of 4.2 refuses an eval's run, mission or workspace; the app's `create_run` refuses the
   posture and MCP's an eval workspace; `create_mission` (app and MCP) refuses the intent; no
-  `run://checkpoint` and no notification fires.
+  `run://checkpoint` and no notification fires; an item's stages match the frozen configuration
+  after the pipeline is edited, and a changed role prompt stops the eval run before the next
+  item.
 - **Settling.** The order of 4.4; an item whose detached stage still runs keeps its mission
-  active until the lease is gone; a lost item is queued once more, then void.
+  active until the lease is gone; settling deletes the clone's folder without opening the
+  project's repository (`git_ops::delete_worktree` is never called) and refuses a folder that is
+  a link; the seed goes when the eval run ends; a lost item is queued once more, then void.
 - **Setup and tests inside the boundary.** A setup script and a test command that try to write
-  outside the worktree, read `~/.ssh` or connect off loopback are refused, and the check or the
-  item says so; an unproven boundary runs neither.
+  outside the clone, read `~/.ssh` or connect off loopback are refused, and the check or the item
+  says so; their environment is exactly the boundary's (no `CONDUCTOR_*`, no `OCTOPUSH_PORT`);
+  each of the set's three setup choices runs what it says; an unproven boundary runs neither.
 - **Nothing leaks into ordinary surfaces.** With an eval item present: each of the 13 callers of
-  4.1 sees what its row in the table says; `list_archived_workspaces`, `list_missions`, the MCP
-  tools, `list_active_runs`, `list_parked_stages`, `list_runs_settled_since`, the Logbook's
-  project and global scopes, `mission_run_stats`, `usage_breakdown`'s local saving,
-  `stage_outcomes` and `stage_token_samples` leave it out; each sync path is not offered it; no
-  crew notification fires for it.
+  4.1 sees what its row in the table says; `list_archived_workspaces`, `find_workspace_by_branch`,
+  `list_missions`, the MCP tools, `list_active_runs`, `list_parked_stages`,
+  `list_runs_settled_since`, the Logbook's project and global scopes, `mission_run_stats`,
+  `usage_breakdown`'s local saving, `stage_outcomes` and `stage_token_samples` leave it out;
+  `record_direct_spend` records no Logbook activity for it; each sync path is not offered it; no
+  crew notification fires for it; Free's one-at-a-time refusal names the eval when an eval item
+  is the run it counted.
 - **The ledger.** Each of the four inserts marks an item's row with `eval_run_id`, a peer's row
   included; deleting the eval run leaves the rows; a scope cap stops the eval run and leaves the
   remaining items queued; with concurrency 2, the caps of items in flight are reserved.
 - **The month's count.** Deleting an eval run, and retention, leave the month's count as it was.
-- **Git, in a temporary repository.** `create_branch_at`; an item's checkout is at the task's
-  commit; the overlay replaces exactly the listed paths and the diff excludes it; no git hook
-  runs during the checkout or the overlay; settling removes the worktree, the branch and the
-  build caches, and `git branch --list 'octopush-eval/*'` is empty; the main checkout's HEAD,
-  index and working tree are byte-for-byte as before.
+- **The overlay, in a temporary repository.** It replaces exactly the listed paths with the
+  stored ref's files, read from the project's repository; the diff excludes it; no git hook runs;
+  the project's repository is byte-identical afterwards.
 - **Frontend (Vitest).** The room's three tabs and its empty and loading states; the task
   sheets; the run sheet's reasons for a disabled CTA; the read-only run view has no control that
   changes a run; `StageDots`' `void` and `pending` keys; the launcher line's four states; a lint
@@ -1210,120 +1368,169 @@ Per slice in section 17. Across them:
 
 One issue each, built in order, each a PR of at most about 800 changed lines with its tests.
 Every slice updates `docs/FEATURES.md` for what it adds (marked "behind the `evals` setting"
-until slice 14) and Appendix B for tables and columns. A changeset is owed from slice 14 on, when
-the feature is visible by default. Slices that touch a human-only area say so.
+until slice 21) and Appendix B for tables and columns. A changeset is owed from slice 21 on, when
+the feature is visible by default. Slices that touch a human-only area say so. Until slice 19,
+items run without a judge: the `criteria` check is `not_run` and not required, and nothing shows
+it, since the setting is off.
 
-**Prerequisite, outside this list:** the PM's VISION PR (§3.1 and §10, section 15) is merged
-before slice 8.
+**Prerequisite, outside this list:** the PM's VISION PR, #1871 (§3.1 and §10, section 15), is
+merged before slice 10.
 
 1. **Record a stage's turns.** `run_stages.turns`, written for every run, eval or not.
    *Accept:* an API stage stores its rounds, a Claude Code stage its `num_turns`, a stage that
    reports none stores null. *Tests:* old-shape database; parser fixtures; null is not 0. No UI.
    FEATURES: the data model.
-2. **Sets and tasks, stored.** `eval_sets`, `eval_tasks`, their commands (create, list, update,
-   archive, reorder), validation (the commit exists, criteria and globs bounded, `rev` moves on
-   an edit that matters, the judge on an API model that is priced or local), the `evals` setting
-   (off). *Accept:* a task survives a restart; an edit to the brief bumps `rev`, an edit to the
-   title doesn't. *Tests:* validation, `rev`, old shape.
-3. **The room, and tasks written by hand.** The Evals room behind the setting, its Tasks tab,
-   empty and loading states, the "Write one" sheet, the palette entry; `StageDots`' `void` and
-   `pending` outcome keys; "Full-screen rooms" in `docs/design-system.md` updated for a room
-   scoped to a project (8.1). *Accept:* the room follows the room rules (`expectRoomHeader`
-   passes), one serif headline, English copy; a void dot is mute. *Tests:* Vitest for the tab,
-   the sheet and its validation; the dots; the lint test.
-4. **The hidden checkout.** `git_ops::create_branch_at`; `workspaces.eval_item_id`; the
-   `list_workspaces` filter, `list_workspaces_all` and the 13 callers of 4.1; the archived list;
-   the `octopush-eval/` prefix refused; the MCP tools of 4.1; intent `eval`, refused for every
-   caller, with the crate-private constructor; `list_missions`; `update_mission` refusing an eval
-   mission; `delete_project` (stopping eval runs is a no-op until slice 10 makes them). No UI.
-   *Accept and tests:* a test per caller and per MCP tool with an eval item present; the git
-   tests of section 16 for the checkout.
-5. **Out of every run list and saving.** `list_active_runs` (the Runs in progress tray, Mission
+2. **Sets and tasks, stored.** `eval_sets` (with `setup` and `setup_script`), `eval_tasks`, their
+   commands (create, list, update, archive, reorder), validation (the commit exists and uses no
+   LFS or submodule, criteria and globs bounded, `rev` moves on an edit that matters, the judge
+   on an API model that is priced or local), the `evals` setting (off). *Accept:* a task survives
+   a restart; an edit to the brief bumps `rev`, an edit to the title doesn't. *Tests:*
+   validation, the LFS and submodule refusal, `rev`, old shape.
+3. **The room, and tasks written by hand.** The Evals room behind the setting, its Tasks tab, a
+   set's settings sheet (with Setup), empty and loading states, the "Write one" sheet, the
+   palette entry; `StageDots`' `void` and `pending` outcome keys; "Full-screen rooms" in
+   `docs/design-system.md` updated for a room scoped to a project (8.1). *Accept:* the room
+   follows the room rules (`expectRoomHeader` passes), one serif headline, English copy; a void
+   dot is mute. *Tests:* Vitest for the tab, the sheets and their validation; the dots; the lint
+   test.
+4. **The sealed eval checkout.** `workspaces.eval_item_id`; the seed (libgit2 `Revwalk`,
+   `PackBuilder::insert_walk`, `PackBuilder::write`); the clone (`init_opts` with
+   `external_template(false)`, the pack by `clonefile` or by alternates, the config Octopush
+   writes, the branch, the checkout); the eval workspace row; removal of a clone and of a seed
+   (`remove_dir_all` on a checked real folder, never `git_ops::delete_worktree`); the disk
+   estimate of 4.1 step 1. Nothing uses it yet. *Accept and tests:* the sealed-checkout tests of
+   section 16 (no remote or credential in the config, the reference commit absent, the source
+   repository byte-identical, no hardlink, no hook); old shape.
+5. **Hidden from the workspace lists.** The `list_workspaces` filter, `list_workspaces_all` and
+   the 13 callers of 4.1; `list_archived_workspaces`; `find_workspace_by_branch`. No UI.
+   *Accept and tests:* a test per caller with an eval item present.
+6. **The MCP tools and the `eval` intent.** The `octopush-mcp` tools of 4.1 (`list_workspaces`,
+   `get_workspace`, `get_mission`, `list_runs`, `get_run`, `create_run`,
+   `link_workspace_issue`); intent `eval`, refused by `mission::validate` for every caller, and
+   the crate-private constructor; `list_missions`. *Accept and tests:* a test per MCP tool and
+   per `create_mission` path (app and MCP).
+7. **Out of every run list and saving.** `list_active_runs` (the Runs in progress tray, Mission
    Control, the menu bar and Dock through `fleet_status`), `list_parked_stages` (the menu bar),
    `list_runs_settled_since` (Mission Control's While you were away and its saving), the
    Logbook's global query and project scope, `mission_run_stats`, `usage_breakdown`'s local
-   saving, `stage_outcomes`, `stage_token_samples`. Each keys on the workspace's
+   saving, `stage_outcomes`, `stage_token_samples`, and the Logbook activity `record_direct_spend`
+   records (`record_activity(.., "direct", "stage")`, db.rs:9399). Each keys on the workspace's
    `eval_item_id`. No UI change. *Accept and tests:* one per query, with an eval item present.
-6. **History sync leaves eval runs out.** `sync_run_history`, the bridge's sync of a detached
+8. **History sync leaves eval runs out.** `sync_run_history`, the bridge's sync of a detached
    run, `list_terminal_runs` (the backfill and the heal) and `LocalRunDetails`, keyed on the
    posture `eval` or the workspace's `eval_item_id`. *Accept and tests:* a test per path.
    **Needs `agent-ok`**: it changes what the sync is offered, a data flow, by narrowing it.
-7. **The boundary in a linked worktree.** `Boundary` for a worktree under `.octopus-worktrees/`:
-   the reads git needs there (the worktree's own git dir, and the repository's shared objects,
-   refs, `packed-refs`, `HEAD` and `config`; not other worktrees' git dirs, not the main
-   checkout's files), with the write rules `git_write_rules` already gives a linked layout. No
-   posture yet. *Accept and tests:* the boundary tests of section 16. FEATURES: the boundary's
-   entry. Its independent review is a high-risk one (security).
-8. **The eval posture.** `Db::create_eval_run` and `posture = 'eval'`; the stage-copy transform;
-   the refusals of 4.2 before anything is created; the eval's facts at creation, launch and
-   before every stage; the drive's `Session` for the posture (the boundary per segment,
-   `StageTools`); the two automatic continues; the stage rules; no concurrent-work line;
-   `refuse_in_ship_nothing` for the posture; `end_run_posture` and `end_first_builds_in`
-   comparing with `first_build`; the run-changing commands refusing an eval run; `create_run`
-   refusing the posture; no checkpoint event, no notification, `eval: true` on the run's events.
-   No UI. *Accept and tests:* the posture tests of section 16. **Needs the PM's VISION PR
-   merged** (section 15). High-risk review.
-9. **Eval runs, stored and estimated.** `eval_runs`, `eval_items`, `eval_checks`,
-   `spend_events.eval_run_id` and its four inserts; the config, environment and fingerprint; the
-   estimate; the command that creates an eval run with its items queued, refusing without a cap,
-   with a CLI stage, an MCP server or an unpriced model, or in a project whose first build hasn't
-   ended. *Accept:* the same crew gives the same fingerprint twice; one changed model gives a
-   diff of one line. *Tests:* fingerprint and diff; estimate with history and rough; the four
-   inserts and a peer's row; old shape.
-10. **The item lifecycle.** The tick, idle when the setting is off (settling continues);
-    `launch::start_refusal` and the preflight of 4.1 in its order; the checkout, the mission, the
-    boundary's proof and the setup inside it; the launch; settling in the order of 4.4, with
-    outcome and measures (no checks yet), the branch and the build caches removed; Stop; turning
-    the setting off; deleting a project stops its eval runs. *Accept:* an eval run over a
-    scripted provider ends with every item settled and the repository as it was. *Tests:* the
-    settling and setup tests of section 16; a refused launch gate makes no worktree.
-11. **Caps, recovery, retention and the count.** The eval cap with items in flight reserved;
-    the item caps and their default; scope budgets; Continue with more; restart recovery;
-    retention of 5; deleting an eval run (and the baseline pin); the durable count of 4.6.
-    *Accept and tests:* the ledger, recovery and count tests of section 16.
-12. **Checks that need no model.** `tests` inside the boundary (the timeout, no fallback),
-    `scope`, `caps`, `review`; the task check and `tests_at_start` with its sentences; the history
-    scan of 5.4. *Accept:* a failing test command fails the item; a test command can't write
-    outside the worktree; tests failing at the start make the check not required. *Tests:* each
-    check; the scan's fixtures.
-13. **Mission Control, Usage and the Logbook.** Only new lines and cards: Mission Control's
+9. **The boundary over a sealed clone.** The seed's `objects` folder as one
+   `FirstBuildReads.dirs` grant when the clone uses alternates, and the write deny on
+   `.git/objects/info/alternates`; the rest is the boundary as it is (a main checkout's layout).
+   No posture yet. *Accept and tests:* the boundary tests of section 16. FEATURES: the
+   boundary's entry. **High-risk review** (security).
+10. **The eval stage copy.** The pure transform of 4.2 (action stages and their loop edges
+    dropped, gates cleared, loops automatic, the stage rules appended); the refusals of 4.2 (a
+    CLI stage, an MCP server, an unpriced model) before anything is created;
+    `Db::create_eval_item_run` from a frozen configuration, with `posture = 'eval'`;
+    `commands::create_run` keeps refusing the posture. *Accept and tests:* the transform's and
+    the refusals' pure tests; a run's stage rows equal the configuration after the pipeline is
+    edited. **Needs #1871 merged** (section 15).
+11. **The eval posture in the drive.** The eval's facts at launch (`launch_run`) and before every
+    stage; the drive's `Session` for the posture (the boundary proven per segment,
+    `StageTools`); `refuse_in_ship_nothing` for the posture; the two automatic continues; no
+    concurrent-work line; `REVIEW.md` from the project's repository at the stored commit. No UI.
+    *Accept and tests:* the posture tests of section 16 on a scripted provider. **High-risk
+    review.**
+12. **Nobody else drives it or touches it.** The refusals of 4.2 (the run commands, the mission
+    and workspace commands, the workspace-scoped git commands, and any other the slice finds);
+    `end_run_posture` and `end_first_builds_in` comparing with `first_build`; no checkpoint
+    event, no notification, `eval: true` on the run's events. *Accept and tests:* a test per
+    command; the posture-clearing tests; no `run://checkpoint`.
+13. **Eval runs, stored and estimated.** `eval_runs`, `eval_items`, `eval_checks`,
+    `spend_events.eval_run_id` and its four inserts; the config (frozen), environment and
+    fingerprint; the estimate; the command that creates an eval run with its items queued,
+    refusing without a cap, with a CLI stage, an MCP server or an unpriced model, or in a project
+    whose first build hasn't ended. *Accept:* the same crew gives the same fingerprint twice; one
+    changed model gives a diff of one line. *Tests:* fingerprint and diff; estimate with history
+    and rough; the four inserts and a peer's row; old shape.
+14. **The tick and the preflight.** The scheduler's tick, idle when the setting is off (settling
+    continues); `launch::start_refusal` carved out of `launch_run`, and the one-at-a-time
+    refusal naming an eval item when it counted one; the preflight of 4.1 step 1 in its order,
+    with the disk estimate. *Accept and tests:* each refusal of the preflight leaves no folder,
+    no row and no mission; `launch_run` still refuses what it did.
+15. **An item's checkout, setup and launch.** Steps 2 to 8 of 4.1 for an item: the seed and the
+    clone (slice 4), the mission, the boundary's proof, the set's setup with the boundary's
+    variables, the role-prompt check, `create_eval_item_run`, the launch and the month's count
+    moving (4.6, the counter only). *Accept:* an item over a scripted provider starts in its
+    clone, with its proof in `eval_items.proofs`. *Tests:* the setup tests of section 16; a
+    changed role prompt stops the eval run.
+16. **Settling, Stop and deletion.** The order of 4.4 with outcome and measures (no checks yet);
+    deleting the clone, the build caches and the seed; Stop; turning the setting off; deleting a
+    project stops its eval runs. *Accept:* an eval run over a scripted provider ends with every
+    item settled, nothing left under `.octopus-worktrees/` and the project's repository as it
+    was. *Tests:* the settling tests of section 16.
+17. **Caps, recovery, retention and the count.** The eval cap with items in flight reserved;
+    the item caps and their default; scope budgets; Continue with more (making seeds again);
+    restart recovery; retention of 5; deleting an eval run (and the baseline pin); the durable
+    count of 4.6 in `count_started_runs_this_month`. *Accept and tests:* the ledger, recovery and
+    count tests of section 16.
+18. **Checks that need no model.** `tests` inside the boundary (the timeout, no fallback),
+    `scope`, `caps`, `review`; the task check and `tests_at_start` with its sentences. *Accept:*
+    a failing test command fails the item; a test command can't write outside the clone; tests
+    failing at the start make the check not required. *Tests:* each check.
+19. **The judge.** The `eval_judge` role, the appended stage, its own input (`REVIEW.md` read by
+    the app from the project's repository), its tools inside the boundary, `submit_judgement` and
+    the line parser, the `criteria` check, the judge on the set and in the config, its cost
+    apart, the cap that stops it. *Accept:* the judge's input holds no stage artifact, crew name
+    or model name (a test reads the built input); `unclear` doesn't pass; a different judge
+    refuses the comparison. *Tests:* the parser (both channels, wrong counts, duplicates, text
+    after the lines); the stage-copy transform with the judge appended last, no gate, no loop; a
+    judge stopped by the cap.
+20. **Mission Control, Usage and the Logbook.** Only new lines and cards: Mission Control's
     eval card, Usage's "of which evals" line, the Logbook's *Evals* row (8.5). *Accept:* the card
     never enters Needs you; the *Evals* row equals the period's eval spend in `spend_events`.
     *Tests:* Vitest for each; the Logbook query. **With `agent-ok`:** the Privacy pane's sentence
     of section 11.
-14. **Running one: the sheet and the Runs tab.** The run sheet of 8.3, the Runs tab, the run and
-    item views, the read-only run view, Stop. The `evals` setting defaults on. *Accept:* the
-    estimate and the cap are visible before Begin; every reason the CTA is off is one sentence;
-    an item's journals open read-only in the room. *Tests:* Vitest for the sheet and the views.
-    **Changeset with tour** (`data-tour` ids on the room's entry, the sheet's cap and CTA, a run
-    card). `CLAUDE.md`, `AGENTS.md` and the design system gain the ceremonial phrase.
-15. **Tasks from a finished mission.** The proposal of 5.1 and its sheet. *Accept:* a mission
+21. **Running one: the sheet and the Runs tab.** The run sheet of 8.3, the Runs tab, the run and
+    item views, the read-only run view, Stop, and the one-at-a-time line of 4.3 in the sheet that
+    refusal opens. The `evals` setting defaults on. *Accept:* the estimate and the cap are
+    visible before Begin; every reason the CTA is off is one sentence; an item's journals open
+    read-only in the room. *Tests:* Vitest for the sheet and the views. **Changeset with tour**
+    (`data-tour` ids on the room's entry, the sheet's cap and CTA, a run card). `CLAUDE.md`,
+    `AGENTS.md` and the design system gain the ceremonial phrase.
+22. **Tasks from a finished mission.** The proposal of 5.1 and its sheet. *Accept:* a mission
     with a recorded first batch proposes that commit; a squash-merged one leaves the result for
     the user to pick; nothing but the brief and two ids is taken. *Tests:* the proposal over a
     temporary repository in each merge shape. Changeset.
-16. **Tasks from a story.** The proposal of 5.2 and its sheet, for Epiku and Jira through
+23. **Tasks from a story.** The proposal of 5.2 and its sheet, for Epiku and Jira through
     `IssueTracker`. *Accept:* checkbox lines become criteria; no request at run time; no write.
     *Tests:* the extraction; a client double that fails the test on any write. Changeset.
-17. **The judge.** The `eval_judge` role, the appended stage, its own input, its tools inside the
-    boundary, `submit_judgement` and the line parser, the `criteria` check, the judge on the set
-    and in the config, its cost apart, the cap that stops it. *Accept:* the judge's input holds
-    no stage artifact, crew name or model name (a test reads the built input); `unclear` doesn't
-    pass; a different judge refuses the comparison. *Tests:* the parser (both channels, wrong
-    counts, duplicates, text after the lines); the stage-copy transform with the judge appended
-    last, no gate, no loop; a judge stopped by the cap. Changeset.
-18. **Compare.** `evals/stats.rs`; the compare command; the Compare tab; the baseline pin and a
+24. **Compare.** `evals/stats.rs`; the compare command; the Compare tab; the baseline pin and a
     pin to a missing run; Copy as Markdown. *Accept:* only the sentences of 7.2 appear, in the
     order of the classes; every note of 7.3 appears when its condition holds; the false-call
-    check of 7.4 holds, or the floor is raised and recorded. *Tests:* the statistics tests; a
-    snapshot of each sentence. Changeset with tour.
-19. **The launcher and the suggestions.** The evals line of 8.4 and "Test it on your evals" on a
+    check of 7.4 holds, its observed rates recorded, or the floor is raised and recorded.
+    *Tests:* the statistics tests; a snapshot of each sentence. Changeset with tour.
+25. **The launcher and the suggestions.** The evals line of 8.4 and "Test it on your evals" on a
     crew report suggestion. *Accept:* no line without an eval run; "changed since" when the
     fingerprint differs; amber only on `regression`; no button for a crew an eval refuses.
     *Tests:* Vitest for the four states. Changeset.
-20. **The overlay.** 4.5: the option in the run sheet, the fixed path list, the local commit,
-    the stored commit in the config. *Accept:* two eval runs that differ only in the overlay
-    show that one difference; `.claude/settings.json` and `.mcp.json` are never brought in.
-    *Tests:* the git tests of section 16 for the overlay. Changeset.
+26. **The overlay.** 4.5: the option in the run sheet, the fixed path list, its files read from
+    the project's repository and committed in the clone, the stored commit in the config.
+    *Accept:* two eval runs that differ only in the overlay show that one difference;
+    `.claude/settings.json` and `.mcp.json` are never brought in. *Tests:* the overlay tests of
+    section 16. Changeset.
+
+**Later slices**, numbered so they aren't lost, each started only when its entry condition holds,
+each with a **high-risk review**, and neither may relax the confinement: whatever it adds is
+proven by the self-test or refused.
+
+27. **A prepared dependency cache** (13). *Entry:* slices 1 to 26 are on stable, and the task
+    checks of real sets show `setup_failed` for want of dependencies. A design of its own first,
+    reviewed by the PM: the install step runs outside the boundary with the network, so it is
+    started and seen by the user, never by an item; each item reads the cache inside the
+    boundary as one more read grant, and never writes it.
+28. **CLI stages through a provider relay** (13). *Entry:* slices 1 to 26 are on stable, and a
+    design of the relay that keeps every other process of the stage from using it (a per-stage
+    secret, a self-test probe of its own, its own budget stop) is reviewed by the PM. It brings
+    `run_stages.cli_version`, before-and-after comparisons of a CLI's versions and the Readiness
+    note.
 
 The website is not touched by any slice. When a stable release carries evals, the web repo's
 truth rule decides what the site may say, and the comparison sentences of 7.2 are the only
@@ -1342,9 +1549,10 @@ Octopush measures **a whole crew, on the user's own repository**, with what it a
 - **The cost is the ledger's**, the same rows the budgets and Usage read. A comparison shows runs
   passed beside dollars and blends neither.
 - **The judge follows the repository's own `REVIEW.md`**, the rubric its reviews already follow.
-- **Every item runs inside a boundary proven before each run**: its own worktree, ship-nothing
-  behind the barrier, no network but loopback, the tests included. Evaluating never risks
-  publishing.
+- **Every item runs inside a boundary proven before each run**: a sealed clone of the task's
+  commit with no remote and nothing later in it, ship-nothing behind the barrier, no network but
+  loopback, the setup and the tests included. Evaluating never risks publishing, and never
+  writes the user's repository.
 - **The result is used where a choice is made**: the launcher's line and the crew report's "Test
   it on your evals".
 - **It says only what the runs show.** No verdict under 8 tasks, an interval widened for few
