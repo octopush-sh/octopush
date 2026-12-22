@@ -27643,6 +27643,35 @@ mod secret_guard_tests {
         assert!(f.is_empty(), "{f:?}");
     }
 
+    /// A new branch past the 200-commit cap is read as one net diff from its
+    /// merge base with origin's default branch, not from the empty tree: a
+    /// key already on `origin/main` isn't flagged, one the branch adds is.
+    #[test]
+    fn push_of_a_long_new_branch_diffs_from_origins_default_branch() {
+        let (dir, repo) = repo();
+        let line = true_positives().remove(1).2;
+        std::fs::write(dir.path().join("old.ts"), format!("{line}\n")).unwrap();
+        let on_origin = commit_all(&repo, "already on origin");
+        repo.reference("refs/remotes/origin/main", on_origin, true, "test").unwrap();
+        let base = repo.find_commit(on_origin).unwrap();
+        repo.branch("feature", &base, false).unwrap();
+        repo.set_head("refs/heads/feature").unwrap();
+        let more = true_positives().remove(4).2;
+        std::fs::write(dir.path().join("new.ts"), format!("{more}\n")).unwrap();
+        commit_all(&repo, "branch leak");
+        for i in 0..210 {
+            std::fs::write(dir.path().join("log.txt"), format!("{i}\n")).unwrap();
+            commit_all(&repo, "more");
+        }
+        assert!(repo.find_reference("refs/remotes/origin/feature").is_err());
+
+        let c = push_files(dir.path()).unwrap();
+        assert!(!c.partial);
+        let f = scan_added(&c, &[]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].file, "new.ts");
+    }
+
     /// A branch name with slashes reads `origin/feat/x`, not a prefix of it.
     #[test]
     fn push_of_a_branch_with_slashes_reads_its_own_origin_ref() {

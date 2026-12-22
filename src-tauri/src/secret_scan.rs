@@ -1734,7 +1734,10 @@ fn range_files(
     if max_commits.is_some_and(|cap| commits.len() > cap) {
         let from = match base {
             RangeBase::After(h) => Some(tree_of(repo, h)?),
-            RangeBase::NotOn(_) => None,
+            RangeBase::NotOn(glob) => match glob_merge_base(repo, &glob, head) {
+                Some(mb) => Some(tree_of(repo, mb)?),
+                None => None,
+            },
         };
         let to = tree_of(repo, head)?;
         let diff = repo.diff_tree_to_tree(from.as_ref(), Some(&to), Some(&mut opts())).map_err(err)?;
@@ -1762,6 +1765,27 @@ pub const PUSH_REMOTE: &str = "origin";
 
 fn has_refs(repo: &Repository, glob: &str) -> bool {
     repo.references_glob(glob).map(|mut r| r.next().is_some()).unwrap_or(false)
+}
+
+/// Where the net diff of a `NotOn(glob)` range too long to read commit by
+/// commit starts: the merge base of `head` with the glob's default branch
+/// (`<remote>/HEAD`, `main`, `master`), else with the first ref it matches
+/// that shares history with `head`. Everything before it is on a remote, so
+/// the diff skips what's already there. `None` when no ref shares history
+/// with `head`: the diff then starts from the empty tree.
+fn glob_merge_base(repo: &Repository, glob: &str, head: Oid) -> Option<Oid> {
+    let prefix = glob.trim_end_matches('*');
+    let defaults = ["HEAD", "main", "master"]
+        .iter()
+        .filter_map(|n| repo.find_reference(&format!("{prefix}{n}")).ok())
+        .filter_map(|r| r.peel_to_commit().ok().map(|c| c.id()));
+    let rest = repo
+        .references_glob(glob)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r.ok()?.peel_to_commit().ok().map(|c| c.id()));
+    defaults.chain(rest).find_map(|c| repo.merge_base(c, head).ok())
 }
 
 /// The branch HEAD is on (`feat/x` for `refs/heads/feat/x`), `None` when
