@@ -102,7 +102,7 @@ describe("Mission Control — hand-offs through Epiku", () => {
     );
     expect(card.className).not.toContain("octo-stage-pulse");
     expect(card.className).not.toContain("border-octo-brass");
-    expect(screen.getByText("1 waiting")).toBeInTheDocument();
+    expect(screen.getByTestId("mission-control-counts")).toHaveTextContent("1 waiting");
     expect(screen.queryByText("The floor is quiet.")).toBeNull();
   });
 
@@ -220,7 +220,7 @@ describe("Mission Control — hand-offs through Epiku", () => {
     expect(last.className).toContain("opacity-45");
     expect(ipcCalls.dismiss).not.toHaveBeenCalled();
     expect(ipcCalls.open).not.toHaveBeenCalled();
-    expect(screen.getByText("2 waiting")).toBeInTheDocument();
+    expect(screen.getByTestId("mission-control-counts")).toHaveTextContent("2 waiting");
   });
 
   it("Dismiss asks once more, then removes it from this Mac", async () => {

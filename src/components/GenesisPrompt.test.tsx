@@ -275,7 +275,11 @@ describe("GenesisPrompt connect panel (#1319)", () => {
     let signedIn!: (r: unknown) => void;
     m.connectClaudeCli.mockReturnValue(new Promise((r) => (signedIn = r)) as never);
     const { container } = render(<GenesisPrompt onSubmit={vi.fn()} />);
-    expect(await screen.findByText("Claude Code is installed · 2.1.330")).toBeInTheDocument();
+    const installed = await screen.findByTitle("Claude Code is installed · 2.1.330");
+    expect(installed).toHaveTextContent("Claude Code is installed · 2.1.330");
+    // The sentence is sans; only the version is mono (#1555).
+    expect(installed).toHaveClass("font-sans");
+    expect([...installed.querySelectorAll(".font-mono")].map((el) => el.textContent)).toEqual(["2.1.330"]);
     fireEvent.click(screen.getByRole("button", { name: "Use Claude Code" }));
     expect(await screen.findByText("checking the sign-in…")).toBeInTheDocument();
     await act(async () =>

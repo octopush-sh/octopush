@@ -103,6 +103,24 @@ function Code({ children }: { children: string }) {
   return <code className={CODE_CLASS}>{children}</code>;
 }
 
+/** A sentence in the row's middle: its words in sans, its version numbers
+ *  (`2.1.330`) in mono, since mono is for data only (#1555). */
+function Sentence({ text }: { text: string }) {
+  return (
+    <span className="truncate font-sans text-[12px]" title={text}>
+      {text.split(/(\d+(?:\.\d+)+)/).map((part, i) =>
+        i % 2 === 1 ? (
+          <span key={i} className="octo-tabular font-mono text-[11px]">
+            {part}
+          </span>
+        ) : (
+          part
+        ),
+      )}
+    </span>
+  );
+}
+
 function RowNote({ note }: { note: Note | null }) {
   return (
     <Reveal open={!!note}>
@@ -343,12 +361,9 @@ export function ConnectRows({ keys, onKeyChange, onSaveKey, checks, busy = false
       );
     } else if (cli?.state === "detected" && !keyMode[provider]) {
       view = "cli";
-      const line = cliInstalledLine(cliId, cli);
       middle = (
         <>
-          <span className="truncate" title={line}>
-            {line}
-          </span>
+          <Sentence text={cliInstalledLine(cliId, cli)} />
           <button type="button" onClick={() => pasteInstead(provider)} className={GENESIS_ACTION_CLASS}>
             or paste a key
           </button>
