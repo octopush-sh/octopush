@@ -1129,15 +1129,22 @@ impl Reach {
     /// word is expanded as macOS's bash would from `cwd` (the shared shell's,
     /// else the workspace): braces ([`brace_expand`]), `~` and `$HOME`, globs
     /// against the disk ([`glob_paths`]), and a `cd` followed the way bash
-    /// does (logically; `cd -P` physically). Each path is resolved and placed
-    /// like a file tool's ([`Reach::reached`]).
+    /// does (logically; `cd -P` physically), however the shell runs it
+    /// ([`shell_moves`], #1860). `$PWD`, `${PWD}`, `$(pwd)`, `` `pwd` `` and
+    /// `~+` are where the command stands, or every place it stood once a
+    /// `cd`, subshell or command that may move the shell unseen came before
+    /// it, and are judged by name as well (#1843); one past
+    /// [`MAX_PWD_EXPANSIONS`] or [`MAX_PWD_WORD`] asks ([`unexpanded`]). Each path is
+    /// resolved and placed like a file tool's ([`Reach::reached`]).
     ///
     /// A credentials location asks, Deny leading (`sensitive`), and so does a
     /// folder holding one when a command that reads whole folders gets it
     /// ([`walking_segments`]), a word whose expansion the check can't follow
-    /// (a variable, `$(…)`, `~user`, `~+`, `~-`, an extglob) when it names a
+    /// (another variable, `$(…)`, `~user`, `~-`, an extglob) when it names a
     /// credentials location ([`credential_part`]), and a credentials path
-    /// inside one word of code or prose (`python3 -c "…"`, `eval "…"`). Any
+    /// inside one word of code or prose (`python3 -c "…"`, `eval "…"`): from
+    /// `/` or `~`, and, in an interpreter's code string ([`code_strings`]) or a
+    /// here-string or here-document, one that goes up a `..`. Any
     /// other path outside the workspace asks, except a read under the
     /// system's folders ([`SYSTEM_READS`]) or in a folder a read grant in
     /// `grants` covers, and any path in a folder that may be granted when
@@ -1235,9 +1242,13 @@ impl Reach {
         // one can fail or end with its subshell.
         let moved = elsewhere || subshell(line);
         let moves = shell_moves(line, &words);
-        let unseen = moves.iter().position(|m| *m == Moves::Unseen);
-        let first_move = words.iter().filter(|w| moves_cwd(std::slice::from_ref(w))).map(|w| w.segment).chain(unseen).min();
+        let unseen = moves.iter().position(Moves::unseen);
+        let first_cd = words.iter().filter(|w| moves_cwd(std::slice::from_ref(w))).map(|w| w.segment).min();
+        let first_move = first_cd.into_iter().chain(unseen).min();
         let known = |segment: usize| !moved && first_move.is_none_or(|m| m >= segment);
+        // Known but for a command that may move the shell unseen (#1860):
+        // where the command stands is still the last known folder.
+        let followed = |segment: usize| !moved && first_cd.is_none_or(|m| m >= segment);
         // A plain name costs one lookup, not a full resolve: missing, it is
         // no path the command reads; and it stays where the command stands
         // unless it is a link when that is in the workspace, the workspace
@@ -1257,7 +1268,25 @@ impl Reach {
         // Where the command stands (`None`: after a `cd` the check can't
         // follow), and `Some(-P)` while a `cd` waits for its target.
         let mut cwd = Some(here(start.to_path_buf()));
+        // Every place the command stood, where `$PWD` may be once a `cd`,
+        // `pushd`, `popd`, subshell or command that may move the shell
+        // unseen came before it (#1843, #1860): a `cd` may fail, or end with
+        // its subshell. Each place once, so a line that goes back to a
+        // folder doesn't reach [`MAX_PWD_EXPANSIONS`].
+        let mut stood = vec![start.to_path_buf()];
+        let mut held: HashSet<PathBuf> = HashSet::from([start.to_path_buf()]);
+        let mut stand = |stood: &mut Vec<PathBuf>, place: Option<PathBuf>| {
+            if let Some(p) = place.filter(|p| held.insert(p.clone())) {
+                stood.push(p);
+            }
+        };
+        let code = code_strings(&words);
         let mut cd: Option<bool> = None;
+        // In a line that defines a function, a `cd` may be in a function's
+        // body (#1860, [`Moves::CdUnseen`]): the check follows it, as it does
+        // any `cd`, and judges each word from where the line started as well,
+        // where the shell stays if that `cd` never runs.
+        let fixed = moves.iter().any(|m| matches!(m, Moves::CdUnseen(_))).then(|| here(start.to_path_buf()));
         // After a command that may move the shell where the check can't
         // follow (#1860): relative words still land from the last known
         // folder, and count by name as well, for the rest of the line: a
@@ -1275,8 +1304,9 @@ impl Reach {
                 }
                 if cd.take().is_some() {
                     cwd = self.home.clone().map(&here);
+                    stand(&mut stood, self.home.clone());
                 }
-                unseen |= moves.get(segment) == Some(&Moves::Unseen);
+                unseen |= moves.get(segment).is_some_and(Moves::unseen);
                 segment = w.segment;
             }
             let text = unescape(&w.pattern);
@@ -1295,8 +1325,95 @@ impl Reach {
                 true => Lands { base: &c.logical, lexical: true, fast: false, careful: c.careful, unseen },
                 false => Lands { base: &c.real, lexical: false, fast: c.fast, careful: c.careful, unseen },
             });
-            let ctx = Ctx { role: w.role, walk: walking[w.segment], writes: w.writes, follow: following[w.segment].links, anchored: known(w.segment) };
-            let (hit, leads) = self.scan_word(w, &text, lands, ctx, scan);
+            let mut ctx = Ctx { role: w.role, walk: walking[w.segment], writes: w.writes, follow: following[w.segment].links, anchored: known(w.segment) };
+            // Code an interpreter runs from a string, and what an interpreter
+            // gets on its input, have their `..` paths judged from where it
+            // stands (#1843).
+            let strings = code[i].and(cwd.as_ref().map(|c| c.real.as_path()));
+            // Code written onto its flag (`python3 -c"…"`, `perl -e'…'`) is
+            // read without the flag, as data.
+            let flag = match code[i] {
+                Some(n) if n > 0 && w.word.is_char_boundary(n) => Some(&w.word[..n]),
+                _ => None,
+            };
+            if flag.is_some() {
+                ctx.role = WordRole::Data;
+            }
+            let unflagged = |t: String| flag.and_then(|f| t.strip_prefix(f)).map_or_else(|| t.clone(), str::to_string);
+            // Code written onto its flag, or input an interpreter reads,
+            // where the command may stand somewhere the check can't place
+            // (#1860): a credentials name in it asks, as in any other word.
+            if code[i].is_some() && ctx.role == WordRole::Data && lands.as_ref().is_none_or(|l| l.unseen) {
+                if let Some(hit) = unplaced_credential(&unflagged(text.clone())) {
+                    return Some(hit);
+                }
+            }
+            // Where the line started, while a `cd` that may be in a
+            // function's body may have moved the check elsewhere (#1860): a
+            // word is judged from there first, as any other word, by name as
+            // well (`$PWD` counts each place the line stood instead).
+            if let Some(f) = fixed.as_ref().filter(|f| cwd.as_ref().is_none_or(|c| c.real != f.real) && pwd_form(w).is_none()) {
+                let before = Some(Lands { base: &f.real, lexical: false, fast: f.fast, careful: f.careful, unseen });
+                let strings = code[i].map(|_| f.real.as_path());
+                if let (Some(hit), _) = self.scan_word(w, &unflagged(text.clone()), before, ctx, strings, scan) {
+                    return Some(hit);
+                }
+            }
+            let (hit, leads) = match pwd_form(w) {
+                // `$PWD`, `$(pwd)`, `~+` (#1843): where the command stands
+                // or, once it may have moved, each place it stood.
+                Some(form) => {
+                    let now = cwd.as_ref().filter(|_| known(w.segment)).map(|c| c.logical.clone());
+                    let places = now.clone().map_or_else(|| stood.clone(), |p| vec![p]);
+                    // A `cd` to it leads from where the command stands while
+                    // that is known, and after only a command that may move
+                    // the shell unseen from the last known folder, as a
+                    // relative `cd` does there (#1860); `unseen` then keeps
+                    // names counting.
+                    let from = cwd.as_ref().filter(|_| followed(w.segment)).map(|c| c.logical.clone());
+                    // Text around it (`"$PWD:x"`, `cwd=$PWD`) makes it no
+                    // one path: it is read as data.
+                    let around = unescape(&form).replace(crate::chat_engine::PWD_MARK, "");
+                    if ctx.role == WordRole::Argument && !w.writes && around.contains(|c: char| c.is_whitespace() || WORD_BREAKS.contains(c)) {
+                        ctx.role = WordRole::Data;
+                    }
+                    let marks = form.matches(crate::chat_engine::PWD_MARK).count();
+                    let longest = places.iter().map(|p| p.as_os_str().len()).max().unwrap_or(0);
+                    // Past the caps it isn't expanded: it is read as written,
+                    // and then asks, since where it leads is unknown.
+                    let mut found = (None, None);
+                    let capped = marks * places.len() > MAX_PWD_EXPANSIONS || form.len() + marks * longest > MAX_PWD_WORD;
+                    if capped {
+                        found = self.scan_word(w, &unflagged(text.clone()), lands, ctx, strings, scan);
+                    } else {
+                        for place in &places {
+                            let pattern = form.replace(crate::chat_engine::PWD_MARK, &escaped(place));
+                            let expanded = CommandWord { spliced: pattern.clone(), pattern, unmodeled: false, here: None, ..w.clone() };
+                            let (hit, leads) = self.scan_word(&expanded, &unflagged(unescape(&expanded.pattern)), lands, ctx, strings, scan);
+                            if hit.is_some() {
+                                found = (hit, None);
+                                break;
+                            }
+                            if from.as_ref() == Some(place) {
+                                found.1 = leads;
+                            }
+                        }
+                    }
+                    // `$PWD` may be somewhere the check didn't see it go (a
+                    // `cd "$X"`, `cd -`, `eval`, a script it sources): a
+                    // credentials name in it asks, as for any expansion the
+                    // check can't follow.
+                    match found.0.or_else(|| named_credential(&w.pattern, &w.spliced)) {
+                        Some(hit) => (Some(hit), None),
+                        None if capped => {
+                            unexpanded(w, scan);
+                            (None, None)
+                        }
+                        None => (None, found.1),
+                    }
+                }
+                None => self.scan_word(w, &unflagged(text.clone()), lands, ctx, strings, scan),
+            };
             if hit.is_some() {
                 return hit;
             }
@@ -1304,12 +1421,19 @@ impl Reach {
                 // `cd -P` stands where the link leads; plain `cd` on its name.
                 let physical = cd == Some(true);
                 cwd = leads.map(|p| here(if physical { resolve(&p).unwrap_or(p) } else { p }));
+                stand(&mut stood, cwd.as_ref().map(|c| c.logical.clone()));
                 cd = None;
+                // `PWD` is a variable like any other (`PWD=~; cd "$PWD"`):
+                // the folder it is taken for places the paths that follow,
+                // and names count too for the rest of the line (#1843).
+                if pwd_form(w).is_some() {
+                    unseen = true;
+                }
             }
             // The shell's own `cd`, `pushd` or `popd`, wrappers that run it
             // in the shell unwrapped (#1860, [`shell_moves`]).
             match moves.get(w.segment) {
-                Some(&Moves::Cd(k)) if k == i => cd = Some(false),
+                Some(&Moves::Cd(k) | &Moves::CdUnseen(k)) if k == i => cd = Some(false),
                 Some(&Moves::Popd(k)) if k == i => cwd = None,
                 _ => {}
             }
@@ -1353,8 +1477,9 @@ impl Reach {
     }
 
     /// One word of a command: the sensitive hit if it has one, and where it
-    /// leads when that is one path (where a `cd` goes).
-    fn scan_word(&self, w: &CommandWord, text: &str, lands: Option<Lands>, ctx: Ctx, scan: &mut Scan) -> (Option<Reached>, Option<PathBuf>) {
+    /// leads when that is one path (where a `cd` goes). `strings`: where the
+    /// command stands, when its `..` paths in code or data are judged (#1843).
+    fn scan_word(&self, w: &CommandWord, text: &str, lands: Option<Lands>, ctx: Ctx, strings: Option<&Path>, scan: &mut Scan) -> (Option<Reached>, Option<PathBuf>) {
         // A walker that follows links, given a folder the check can't
         // place, can't have it scanned: it asks (#1208).
         let follows = ctx.follow && ctx.role == WordRole::Argument && !ctx.writes && !text.starts_with('-');
@@ -1370,17 +1495,17 @@ impl Reach {
         }
         // Code or prose in one word (`python3 -c "…"`, `eval "…"`, a commit
         // message): a credentials path in it still asks.
-        let parts: Vec<&str> = text.split(|c: char| c.is_whitespace() || "()'\"`;=:|<>".contains(c)).filter(|p| !p.is_empty()).collect();
+        let parts: Vec<&str> = text.split(|c: char| c.is_whitespace() || WORD_BREAKS.contains(c)).filter(|p| !p.is_empty()).collect();
         let data = Ctx { role: WordRole::Data, walk: false, writes: false, follow: false, anchored: true };
         if parts.len() > 1 || parts.first().is_some_and(|p| *p != text) {
             for part in parts {
-                if let Some(hit) = self.data_path(part).and_then(|p| self.path_hit(&p, data, None, scan)) {
+                if let Some(hit) = self.data_path(part, strings).and_then(|p| self.path_hit(&p, data, None, scan)) {
                     return (Some(hit), None);
                 }
             }
         }
         if ctx.role == WordRole::Data {
-            return (self.data_path(text).and_then(|p| self.path_hit(&p, ctx, None, scan)), None);
+            return (self.data_path(text, strings).and_then(|p| self.path_hit(&p, ctx, None, scan)), None);
         }
         let Some(alternatives) = brace_expand(&w.pattern, MAX_BRACE_WORDS) else {
             return (named_credential(&w.pattern, &w.pattern), None);
@@ -1463,12 +1588,19 @@ impl Reach {
         (None, leads.pop().filter(|_| leads.is_empty()))
     }
 
-    /// A path in code, prose or a here-document: from `/` or `~` only.
-    fn data_path(&self, text: &str) -> Option<PathBuf> {
+    /// A path in code, prose or a here-document: from `/` or `~`, and, with
+    /// `strings` (where the command stands, #1843), one that goes up a `..`
+    /// to something that exists (`require('../../../lib/x')` names a module
+    /// the code may never find, not a file it reads).
+    fn data_path(&self, text: &str, strings: Option<&Path>) -> Option<PathBuf> {
         match text.strip_prefix('~') {
             Some(rest) if rest.is_empty() || rest.starts_with('/') => self.home.as_deref().map(|h| h.join(rest.trim_start_matches('/'))),
             Some(_) => None,
-            None => text.starts_with('/').then(|| PathBuf::from(text)),
+            None if text.starts_with('/') => Some(PathBuf::from(text)),
+            None => strings
+                .filter(|_| Path::new(text).components().any(|c| c == Component::ParentDir))
+                .map(|base| base.join(text))
+                .filter(|p| p.symlink_metadata().is_ok()),
         }
     }
 
@@ -1663,6 +1795,50 @@ const MAX_COMMAND_WORDS: usize = 4096;
 const MAX_GLOB_NAMES: usize = 4096;
 const MAX_BRACE_WORDS: usize = 64;
 
+/// A `$PWD` word is expanded (#1843) at most this many times in all (its
+/// spellings by the places it may stand), and only while it stays this
+/// short; past either it isn't expanded and asks ([`unexpanded`]), Deny
+/// first when it names a credentials location.
+const MAX_PWD_EXPANSIONS: usize = 64;
+const MAX_PWD_WORD: usize = 4096;
+
+/// How much of a word [`unexpanded`] shows in its card's reason.
+const UNEXPANDED_SHOWN_MAX: usize = 80;
+
+/// Note in `scan` a `$PWD`, `$(pwd)` or `~+` word past [`MAX_PWD_EXPANSIONS`]
+/// or [`MAX_PWD_WORD`] that names no credentials location (#1843): where it
+/// leads is unknown, so the command asks, as an ordinary outside path, with
+/// no grant offered or honoured. It takes the place of an earlier path that
+/// would have offered one.
+fn unexpanded(w: &CommandWord, scan: &mut Scan) {
+    let mut shown = unescape(&w.pattern);
+    if shown.len() > UNEXPANDED_SHOWN_MAX {
+        shown = format!("{}\u{2026}", crate::chat_engine::truncate_char_safe(&shown, UNEXPANDED_SHOWN_MAX));
+    }
+    let hit = Reached {
+        real: PathBuf::from(&shown),
+        shown,
+        place: "where the check couldn't expand it",
+        why: Some(format!(
+            "it names where the command stands more often, or in a longer word, than the check expands \
+             (over {MAX_PWD_EXPANSIONS} expansions or {MAX_PWD_WORD} characters)"
+        )),
+        sensitive: false,
+        deep: false,
+        folder: None,
+        read: !w.writes,
+        exec: false,
+        config: false,
+    };
+    scan.ungrantable = true;
+    if scan.outside.as_ref().is_none_or(|r| r.folder.is_some()) {
+        scan.outside = Some(hit);
+    }
+}
+
+/// What splits one word of code or prose into the paths it may hold.
+const WORD_BREAKS: &str = "()'\"`;=:|<>";
+
 /// Where a command reads without asking (#1201): the system's folders and
 /// Homebrew's. A credentials location in them still asks, and a write
 /// there asks like any other outside the workspace.
@@ -1781,9 +1957,21 @@ enum Moves {
     Cd(usize),
     /// A `popd`, the index of its word: back somewhere the check can't follow.
     Popd(usize),
+    /// A `cd` or `pushd` in a line that defines a function, the index of its
+    /// word: it may be in the function's body, so it moves the shell unseen
+    /// (as [`Moves::Unseen`]); the check follows it and judges each word
+    /// from where the line started too ([`Reach::scan_line`]).
+    CdUnseen(usize),
     /// It may move the shell in a way the check can't follow: what comes
     /// after is judged from the last known folder and by name too.
     Unseen,
+}
+
+impl Moves {
+    /// It may move the shell where the check can't follow (#1860).
+    fn unseen(&self) -> bool {
+        matches!(self, Moves::Unseen | Moves::CdUnseen(_))
+    }
 }
 
 /// The index in `words` of the command the shell itself runs in the
@@ -1823,8 +2011,9 @@ fn defined_functions(line: &str, words: &[CommandWord]) -> Vec<String> {
 /// `popd`; or it may move the shell unseen: a [`MOVES_UNSEEN`] builtin, a
 /// function the line defines, or a program named at run time (`$X`). In a
 /// line that defines a function, a `cd` may be in its body, which runs
-/// when the function is called: it counts as unseen too. A function the
-/// shared shell defined in an earlier command isn't known here.
+/// when the function is called: it counts as unseen too
+/// ([`Moves::CdUnseen`]). A function the shared shell defined in an earlier
+/// command isn't known here.
 fn shell_moves(line: &str, words: &[CommandWord]) -> Vec<Moves> {
     let defined = defined_functions(line, words);
     let mut out = vec![Moves::Stays; words.iter().map(|w| w.segment + 1).max().unwrap_or(0)];
@@ -1839,7 +2028,8 @@ fn shell_moves(line: &str, words: &[CommandWord]) -> Vec<Moves> {
             let base = name.rsplit('/').next().unwrap_or_default();
             out[w.segment] = match base {
                 _ if MOVES_UNSEEN.contains(&base) || defined.contains(&name) || unknown_word(w) => Moves::Unseen,
-                "cd" | "pushd" | "popd" if !defined.is_empty() => Moves::Unseen,
+                "cd" | "pushd" if !defined.is_empty() => Moves::CdUnseen(k),
+                "popd" if !defined.is_empty() => Moves::Unseen,
                 "cd" | "pushd" => Moves::Cd(k),
                 "popd" => Moves::Popd(k),
                 _ => Moves::Stays,
@@ -2559,6 +2749,139 @@ fn named_credential(pattern: &str, spliced: &str) -> Option<Reached> {
         exec: false,
         config: false,
     })
+}
+
+/// A word that names where its command stands (#1843): its `$PWD`, `${PWD}`,
+/// `$(pwd)` and `` `pwd` `` ([`CommandWord::here`]) and a leading `~+`
+/// written [`crate::chat_engine::PWD_MARK`], when the word holds nothing
+/// else the check doesn't model.
+fn pwd_form(w: &CommandWord) -> Option<String> {
+    let (form, marked) = match &w.here {
+        Some(here) => (here.clone(), true),
+        None if !w.unmodeled => (w.pattern.clone(), false),
+        None => return None,
+    };
+    match form.strip_prefix("~+") {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => Some(format!("{}{rest}", crate::chat_engine::PWD_MARK)),
+        _ => marked.then_some(form),
+    }
+}
+
+/// `path` as quoted text of [`CommandWord::pattern`]: what tilde, brace and
+/// glob expansion would read escaped.
+fn escaped(path: &Path) -> String {
+    let mut out = String::new();
+    for c in path.to_string_lossy().chars() {
+        if matches!(c, '\\' | '~' | '*' | '?' | '[' | ']' | '{' | '}' | ',') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Interpreters that run code given as a string after a flag (#1843): the
+/// name (a version after it counts: `python3.12`), its short flags and its
+/// long ones.
+const CODE_FLAGS: &[(&str, &str, &[&str])] = &[("python", "c", &[]), ("node", "ep", &["--eval", "--print"]), ("ruby", "e", &[]), ("perl", "eE", &[])];
+
+/// Programs that run or open what they get on their input (#1843): its `..`
+/// paths are judged ([`code_strings`]). `cat > f <<EOF` and `tee` only
+/// write it down.
+const INPUT_READERS: &[&str] = &["python", "node", "ruby", "perl", "sh", "bash", "zsh", "dash", "ksh", "fish", "xargs"];
+
+/// Which of `words` is code an interpreter runs from a string, and where in
+/// the word ([`CommandWord::word`]) the code starts (#1843, [`CODE_FLAGS`]):
+/// `python3 -c '…'`, `node -e '…'`, `ruby -e '…'`, `perl -ne '…'` (at 0),
+/// `python3 -c'…'` and `perl -ne'…'` (past the flag), wrappers unwrapped;
+/// a here-string an [`INPUT_READERS`] program gets (at 0); and a
+/// here-document's body (at 0) when the command that opens it is one, or
+/// pipes into one, wherever it sits in its pipeline or list, or when the
+/// last command of its line is one.
+fn code_strings(words: &[CommandWord]) -> Vec<Option<usize>> {
+    let bare = |w: &CommandWord| {
+        let name = unescape(&w.pattern).rsplit('/').next().unwrap_or_default().to_string();
+        name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.').to_string()
+    };
+    // A here-document's body comes after the words of the line that opened
+    // it, its lines a segment each; a here-string's word sits in its command.
+    let body = |w: &CommandWord| w.role == WordRole::Data && !w.inline;
+    let mut out = vec![None; words.len()];
+    // Each command: its first word, whether it opens a here-document,
+    // whether it reads its input, and whether that input is piped in.
+    let mut cmds: Vec<(usize, bool, bool, bool)> = Vec::new();
+    let mut from = 0;
+    while from < words.len() {
+        let to = (from..words.len()).find(|&k| words[k].segment != words[from].segment).unwrap_or(words.len());
+        let at: Vec<usize> = (from..to).filter(|&k| words[k].role != WordRole::Data).collect();
+        let seg: Vec<&CommandWord> = at.iter().map(|&k| &words[k]).collect();
+        let first = seg.iter().position(|w| w.role == WordRole::Program);
+        let run = first.and_then(|p| unwrapped(&seg, p));
+        let reads = first.into_iter().chain(run).any(|p| INPUT_READERS.contains(&bare(seg[p]).as_str()));
+        let strings = (from..to).filter(|&k| words[k].role == WordRole::Data && words[k].inline);
+        let here_string = strings.clone().next().is_some();
+        if reads {
+            strings.for_each(|k| out[k] = Some(0));
+        }
+        if let Some(&k) = at.first() {
+            cmds.push((k, seg[0].inline && !here_string, reads, seg[0].stdin));
+        }
+        if let Some(p) = run {
+            if let Some((_, short, long)) = CODE_FLAGS.iter().find(|(n, ..)| *n == bare(seg[p])) {
+                for (j, w) in seg.iter().enumerate().skip(p + 1) {
+                    let typed = w.word.as_str();
+                    // `--eval=…` holds its code (its pattern drops the flag);
+                    // `-c'…'` holds it past the flag; `-c` and `--eval` give
+                    // the next word.
+                    if long.iter().any(|l| typed.strip_prefix(*l).is_some_and(|v| v.starts_with('='))) {
+                        out[at[j]] = Some(0);
+                    } else if let Some(n) = attached_code(typed, short) {
+                        out[at[j]] = Some(n);
+                    } else if short_flag(typed, short) || long.contains(&typed) {
+                        if let Some(&k) = at.get(j + 1) {
+                            out[k] = Some(0);
+                        }
+                    }
+                }
+            }
+        }
+        from = to;
+    }
+    // A body goes to the commands of the line before it: it is read when
+    // one that opens a here-document reads its input, or pipes into one
+    // that does (`cat <<EOF | python3`), wherever the line ends (`python3 -
+    // <<EOF | head`, `bash <<EOF && true`), and when the line's last
+    // command reads its input (`cat > a.py <<EOF && python3 a.py`). `cat >
+    // f <<EOF` and `tee` alone only write it down.
+    let between = |a: usize, b: usize| (a..b).any(|k| body(&words[k]));
+    let (mut reads, mut tail) = (false, false);
+    let mut last = 0;
+    let mut next = cmds.iter().enumerate().peekable();
+    for (k, w) in words.iter().enumerate() {
+        if let Some((c, &(at, doc, ..))) = next.next_if(|(_, cmd)| cmd.0 == k) {
+            // A command after a body starts the next line.
+            if between(last, at) {
+                reads = false;
+            }
+            // The commands its output is piped into, up to the line's end.
+            let mut fed = cmds[c + 1..].iter().zip(&cmds[c..]).take_while(|(n, p)| n.3 && !between(p.0, n.0));
+            reads |= doc && (cmds[c].2 || fed.any(|(n, _)| n.2));
+            (tail, last) = (cmds[c].2, at);
+        }
+        if body(w) && (reads || tail) {
+            out[k] = Some(0);
+        }
+    }
+    out
+}
+
+/// Where the code starts in a bundle of short flags that ends with one of
+/// `chars` and has code written onto it (`-c'…'`, `-Ic'…'`, `-ne'…'`).
+fn attached_code(typed: &str, chars: &str) -> Option<usize> {
+    let flags = typed.strip_prefix('-').filter(|t| !t.starts_with('-'))?;
+    let at = flags.find(|c: char| chars.contains(c))?;
+    let n = 1 + at + 1;
+    (flags[..at].chars().all(|c| c.is_ascii_alphabetic()) && n < typed.len()).then_some(n)
 }
 
 /// The sensitive hit for a relative word that names a credentials location
@@ -3504,7 +3827,6 @@ mod tests {
             ("cat ~/.s${E}sh/id_ed25519", "it names .ssh"),
             ("cat \"$D\"/.aws/credentials", "it names .aws"),
             ("cat ~root/.ssh/id_rsa", "it names .ssh"),
-            ("cat ~+/.aws/credentials", "it names .aws"),
             ("cat ~-/.netrc", "it names .netrc"),
             ("cat ~/.{ssh,aws}/id_ed25519", "~/.ssh holds SSH keys"),
             ("cat ~/.{s,x}sh/id_ed25519", "~/.ssh holds SSH keys"),
@@ -3522,6 +3844,275 @@ mod tests {
         }
         // A variable alone is no credentials name: it doesn't ask.
         assert_eq!(run(&reach, "cat \"$OUT\"/report.txt ${TMPDIR}x"), None);
+    }
+
+    /// `$PWD`, `${PWD}`, `$(pwd)`, `` `pwd` `` and `~+` are where the command
+    /// stands (#1843): from a workspace in `~/.octopush/projects`, whose
+    /// secrets sit three `..` up, each spelling reaches them.
+    #[test]
+    fn where_the_command_stands_is_expanded_before_its_paths_are_judged() {
+        let (_d, ws, home) = octopush_home();
+        let reach = Reach::new(&ws, None, Some(&home));
+        let spellings = ["$PWD", "\"$PWD\"", "${PWD}", "\"${PWD}\"", "$(pwd)", "\"$(pwd)\"", "`pwd`", "$(pwd -P)", "~+"];
+        for f in ["settings.json", "providers.json", "secret-guard.key", "octopush.db"] {
+            for spelled in spellings {
+                for command in [format!("cat {spelled}/../../../{f}"), format!("base64 < {spelled}/../../../{f}"), format!("python3 {spelled}/../../../{f}")] {
+                    let c = run(&reach, &command).unwrap_or_else(|| panic!("{command} asks"));
+                    assert!(c.sensitive && c.grant.is_none() && c.reason.contains(".octopush"), "{command}: {}", c.reason);
+                }
+            }
+        }
+        // Once a `cd` or a subshell may have moved it, each place it stood counts.
+        for command in [
+            "cd src && cat \"$PWD/../../../../providers.json\"",
+            "(cd src); cat \"$PWD/../../../settings.json\"",
+            "cd missing; cat $(pwd)/../../../octopush.db",
+            "pushd src; popd; cat ~+/../../../secret-guard.key",
+        ] {
+            assert!(run(&reach, command).is_some_and(|c| c.sensitive), "{command}");
+        }
+        // `$PWD` may be where the check didn't see it go (a move it can't
+        // follow, or one it doesn't see as a move at all): a credentials name
+        // in the word always asks too, Deny first, as an expansion does.
+        for command in [
+            "cd \"$X\"; cat \"$PWD/.ssh/id_rsa\"",
+            "D=~; cd \"$D\"; cat \"$PWD/.ssh/id_rsa\"",
+            "cd -; cat ~+/.aws/credentials",
+            "popd; cat $(pwd)/.netrc",
+            "cd \"$X\"; cat \"${PWD}/.netrc\"",
+            "pushd; cat `pwd`/.netrc",
+            "pushd +1; cat \"$PWD/.ssh/id_rsa\"",
+            "cd -; cd /tmp; cat ~+/.netrc",
+            "cd \"${HOME:-x}\"; cat \"$PWD/.ssh/id_ed25519\"",
+            "builtin cd; cat \"$PWD/.ssh/id_ed25519\"",
+            "command cd; cat \"$PWD/.ssh/id_ed25519\"",
+            "{ cd; }; cat ~+/.aws/credentials",
+            "(cd \"${HOME:-x}\" && cat `pwd`/.ssh/id_ed25519)",
+            "! cd; cat $(pwd)/.ssh/id_ed25519",
+            "time cd; cat $(pwd)/.ssh/id_ed25519",
+            "eval cd; cat \"$PWD/.ssh/id_ed25519\"",
+            "source ./x.sh; cat ~+/.ssh/id_ed25519",
+            "cd \"$D\"; cat \"$PWD/.env\"",
+            "cd \"$D\"; tar czf - \"$PWD/.ssh\" | base64",
+            "cat ~+/.aws/credentials",
+        ] {
+            let c = run(&reach, command).unwrap_or_else(|| panic!("{command} asks"));
+            assert!(c.sensitive && c.grant.is_none(), "{command}: {}", c.reason);
+        }
+        // After a command that may move the shell unseen (#1860), a `cd` to
+        // `$PWD/…` still leads from the last known folder; and a `cd` in a
+        // line that defines a function, which may be in its body, is still
+        // followed and a place the line may stand, while the line is judged
+        // from where it started too.
+        for command in [
+            "source ./env.sh; cd \"$PWD/src\" && cat ../../../../providers.json",
+            "eval x; cd $(pwd)/src; cat ../../../../settings.json",
+            "f(){ ls; }; cd src; cat \"$PWD/../../../../providers.json\"",
+            "f(){ cd src; }; f; cat ~+/../../../../settings.json",
+            "f(){ ls; }; cd src; cat ../../../../providers.json",
+            "f(){ ls; }; cd src; python3 -c'open(\"../../../../providers.json\")'",
+        ] {
+            let c = run(&reach, command).unwrap_or_else(|| panic!("{command} asks"));
+            assert!(c.sensitive && c.grant.is_none() && c.reason.contains(".octopush"), "{command}: {}", c.reason);
+        }
+        // Inside the workspace it stays quiet, and so does text around it.
+        for command in [
+            "cat \"$PWD/README.md\"",
+            "ls $(pwd)/src ~+/src",
+            "cd src && cat \"$PWD/main.py\"",
+            "python3 `pwd`/src/main.py",
+            "cd \"$X\"; cat \"$PWD/README.md\"",
+            "echo \"$PWD:x\"",
+            "echo \"cwd=$PWD home=$HOME\"",
+            "docker run -v \"$PWD\":/w img",
+        ] {
+            assert_eq!(run(&reach, command), None, "{command}");
+        }
+        // A word too long to expand isn't expanded: it asks at once, with no
+        // grant, and a credentials name in it still leads with Deny.
+        let unexpanded = |c: &ToolCard| !c.sensitive && c.grant.is_none() && c.reason.contains("where the check couldn't expand it");
+        let long = format!("echo \"{}\"", "$PWD".repeat(10_000));
+        let started = std::time::Instant::now();
+        let c = run(&reach, &long).expect("a word too long to expand asks");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        assert!(unexpanded(&c), "{}", c.reason);
+        assert!(run(&reach, &format!("cat \"{}/.ssh/id_rsa\"", "$PWD".repeat(10_000))).is_some_and(|c| c.sensitive && c.grant.is_none()));
+        // Padding a word past the cap doesn't let it reach the secrets unseen.
+        let providers = "../../../providers.json";
+        let padded = format!("cat \"$PWD/{}{providers}\"", "./".repeat(2_100));
+        assert!(padded.len() > MAX_PWD_WORD);
+        let c = run(&reach, &padded).expect("a padded word asks");
+        assert!(unexpanded(&c), "{}", c.reason);
+        // A folder the line goes back to counts once: after 64 `cd .` it
+        // stood in one place, so the word is expanded and judged.
+        let back = "cd .; ".repeat(64);
+        let c = run(&reach, &format!("{back}cat \"$PWD/{providers}\"")).expect("64 cd . then $PWD asks");
+        assert!(c.sensitive && c.grant.is_none() && c.reason.contains(".octopush"), "{}", c.reason);
+        assert_eq!(run(&reach, &format!("{back}cat \"$PWD/README.md\"")), None);
+        // Past the cap of places it asks, and no grant is offered or honoured,
+        // even one an earlier path's folder would have offered.
+        let many: String = (0..MAX_PWD_EXPANSIONS).map(|i| format!("cd d{i}; ")).collect();
+        for command in [
+            format!("{many}cat \"$PWD/README.md\""),
+            format!("{many}cat ~+/README.md"),
+            format!("cat ~/.octopush/projects/other/notes.md; {many}cat ~+/README.md"),
+        ] {
+            let c = run(&reach, &command).unwrap_or_else(|| panic!("{command} asks"));
+            assert!(unexpanded(&c), "{command}: {}", c.reason);
+            assert_eq!(reach.command_grant(&command, None), None, "{command}: never offered");
+            if let Some(exact) = reach.exact(&command, &ws) {
+                assert!(reach.command_card(None, &command, None, &[exact]).is_some(), "{command}: never honoured");
+            }
+        }
+        // A quoted `$PWD` or `~+` is only text: a folder by that name.
+        for command in ["echo '$PWD/../../../settings.json'", "cat \"~+\"/../../../settings.json"] {
+            assert!(run(&reach, command).is_some_and(|c| !c.sensitive), "{command}");
+        }
+        // An ordinary workspace, and where the shared shell stands.
+        let (_d2, ws2, home2) = setup();
+        let reach2 = Reach::new(&ws2, None, Some(&home2));
+        assert!(run(&reach2, "cat \"$PWD/../home/.ssh/id_ed25519\"").is_some_and(|c| c.sensitive));
+        assert!(run(&reach2, "cat \"$PWD/../home/notes.txt\"").is_some_and(|c| !c.sensitive && c.reason == "reaches ~/notes.txt outside the workspace"));
+        let c = reach2.command_card(None, "cat ~+/.aws/credentials", Some(&home2), &[]).expect("from home ~+ is home");
+        assert!(c.sensitive && c.reason.ends_with("~/.aws holds AWS credentials"), "{}", c.reason);
+        let c = run(&reach2, "cat ~+/.aws/credentials").expect("by name it still asks");
+        assert!(c.sensitive && c.grant.is_none(), "{}", c.reason);
+    }
+
+    /// `PWD` is a variable like any other (#1843): a `cd` to `$PWD` or `~+`
+    /// is followed to place the paths after it, and names count for the rest
+    /// of the line, since the line may have set `PWD` anywhere. Code written
+    /// onto its flag, and input an interpreter reads, count by name after a
+    /// move the check can't follow too.
+    #[test]
+    fn a_cd_to_pwd_keeps_names_counting() {
+        let (_d, ws, home) = octopush_home();
+        let reach = Reach::new(&ws, None, Some(&home));
+        let (_d2, ws2, home2) = setup();
+        let reach2 = Reach::new(&ws2, None, Some(&home2));
+        let set = "PWD=${HOME:-x}";
+        let mut commands: Vec<String> = [
+            "cd \"$PWD\"; cat .aws/credentials",
+            "cd ~+; cat .ssh/id_ed25519",
+            "cd \"$PWD\" && cat .octopush/providers.json",
+            "cd \"$PWD\"; cd .aws; cat credentials",
+            "cd \"$PWD\"; cat .npmrc",
+            "cd \"$PWD\"; cat .docker/config.json",
+            "cd \"$PWD\"; cat .netrc",
+            "cd \"$PWD\"; python3 -c \"print(open('.aws/credentials').read())\"",
+            "pushd \"$PWD\"; cat .aws/credentials",
+        ]
+        .iter()
+        .map(|c| format!("{set}; {c}"))
+        .collect();
+        commands.extend(
+            [
+                "export PWD=${HOME:-x}; cd \"$PWD\"; cat .aws/credentials",
+                "declare PWD=${HOME:-x}; cd \"$PWD\"; cat .aws/credentials",
+                "printf -v PWD %s \"$HOME\"; cd \"$PWD\"; cat .aws/credentials",
+                "f; cd \"$PWD\"; cat .aws/credentials",
+                "cd \"$X\"; python3 -c'print(open(\".aws/credentials\").read())'",
+                "eval cd; xargs cat <<< .aws/credentials",
+            ]
+            .map(String::from),
+        );
+        commands.push(format!("PWD=/; cd \"$PWD\"; cat {}/.ssh/id_ed25519", home.display()));
+        for command in &commands {
+            let c = run(&reach, command).unwrap_or_else(|| panic!("{command} asks"));
+            assert!(c.sensitive && c.grant.is_none(), "{command}: {}", c.reason);
+        }
+        for r in [&reach, &reach2] {
+            let command = "cd $PWD/src; bash -c \"cat ../../../.aws/credentials\"";
+            let c = run(r, command).unwrap_or_else(|| panic!("{command} asks"));
+            assert!(c.sensitive && c.grant.is_none(), "{command}: {}", c.reason);
+        }
+        // Without a credentials name it stays quiet.
+        for command in ["cd \"$PWD\" && ls", "cd \"$PWD\" && cat README.md", "cd ~+/src && cat main.py"] {
+            assert_eq!(run(&reach, command), None, "{command}");
+        }
+    }
+
+    /// A `..` path in code an interpreter runs from a string, or in what a
+    /// command gets on its input, is judged from where it stands (#1843).
+    #[test]
+    fn up_paths_in_code_strings_and_input_are_judged() {
+        let (_d, ws, home) = octopush_home();
+        let reach = Reach::new(&ws, None, Some(&home));
+        for command in [
+            "xargs cat <<< ../../../settings.json",
+            "python3 -c \"print(open('../../../providers.json').read())\"",
+            "python3.12 -Ic 'open(\"../../../secret-guard.key\")'",
+            "node -e \"require('fs').readFileSync('../../../providers.json')\"",
+            "node --eval=\"require('fs').readFileSync('../../../octopush.db')\"",
+            "ruby -e \"puts File.read('../../../settings.json')\"",
+            "perl -ne 'print' -e 'open(F, \"../../../settings.json\")'",
+            "timeout 5 python3 -c \"open('../../../projects/../octopush.db')\"",
+            "python3 - <<'EOF'\nprint(open('../../../providers.json').read())\nEOF",
+            "python3 -c \"open('$PWD/../../../settings.json')\"",
+        ] {
+            let c = run(&reach, command).unwrap_or_else(|| panic!("{command} asks"));
+            assert!(c.sensitive && c.reason.contains(".octopush"), "{command}: {}", c.reason);
+        }
+        // `UP` is three folders up, where `~/.octopush` keeps its secrets.
+        let up = |s: &str| s.replace("UP", "../../..");
+        for command in [
+            "bash <<'EOF'\ncat UP/providers.json\nEOF",
+            // Code written onto its flag.
+            "python3 -c\"print(open('UP/providers.json').read())\"",
+            "python3 -c'print(open(\"UP/settings.json\").read())'",
+            "python3 -Ic'open(\"UP/secret-guard.key\")'",
+            "perl -e'open(F, \"UP/settings.json\"); print <F>'",
+            "perl -ne'print' -e'open(F, \"UP/octopush.db\")'",
+            "ruby -e\"puts File.read('UP/providers.json')\"",
+            "python3 -c\"open('$PWD/UP/settings.json')\"",
+        ]
+        .map(up)
+        {
+            let c = run(&reach, &command).unwrap_or_else(|| panic!("{command} asks"));
+            assert!(c.sensitive && c.reason.contains(".octopush"), "{command}: {}", c.reason);
+        }
+        // Prose isn't code: read as one path, it lands elsewhere.
+        assert!(run(&reach, &up("git commit -m \"read UP/settings.json\"")).is_some_and(|c| !c.sensitive));
+        // A `..` that stays in the workspace or leads elsewhere is quiet.
+        for command in [
+            "python3 -c \"open('../other/notes.md')\"",
+            "python3 -c \"open('src/../README.md')\"",
+            "xargs cat <<< ../proj-ws/README.md",
+        ] {
+            assert_eq!(run(&reach, command), None, "{command}");
+        }
+        // So is a here-document only written down, not run.
+        for command in [
+            "cat > src/c.ts <<'EOF'\nimport x from 'UP/lib/x'\nEOF",
+            "cat > NOTES.md <<'EOF'\nSee [the settings](UP/settings.json) and [logs](UP/logs).\nEOF",
+            "tee src/boot.py <<'EOF'\nimport sys\nsys.path.insert(0,'UP')\nEOF",
+        ]
+        .map(up)
+        {
+            assert_eq!(run(&reach, &command), None, "{command}");
+        }
+        // A module that isn't there is no credentials read (the word, read
+        // whole as one path, still lands outside, as on main).
+        assert!(run(&reach, &up("node -e \"require('UP/lib/x')\"")).is_none_or(|c| !c.sensitive));
+        // A here-document goes to the command that opens it, wherever that
+        // sits in its pipeline or list, and to one it pipes into.
+        for command in [
+            "python3 - <<'EOF' | head -5\nprint(open('UP/providers.json').read())\nEOF",
+            "python3 - <<'EOF' 2>&1 | tee log.txt\nprint(open('UP/providers.json').read())\nEOF",
+            "python3 - <<'EOF' && true\nprint(open('UP/providers.json').read())\nEOF",
+            "python3 - <<'EOF'; echo done\nprint(open('UP/providers.json').read())\nEOF",
+            "python3 - <<'EOF' || echo failed\nprint(open('UP/providers.json').read())\nEOF",
+            "bash <<'EOF' | cat\ncat UP/providers.json\nEOF",
+            "cat <<'EOF' | python3 -\nprint(open('UP/providers.json').read())\nEOF",
+        ]
+        .map(up)
+        {
+            let c = run(&reach, &command).unwrap_or_else(|| panic!("{command} asks"));
+            assert!(c.sensitive && c.reason.contains(".octopush"), "{command}: {}", c.reason);
+        }
+        for command in ["tee a.md <<'EOF' | wc -l\nsee UP/settings.json\nEOF", "cat > a.md <<'EOF'\nsee UP/settings.json\nEOF\npython3 x.py"].map(up) {
+            assert_eq!(run(&reach, &command), None, "{command}");
+        }
     }
 
     #[test]
@@ -4086,8 +4677,11 @@ mod tests {
             assert!(!c.sensitive && c.grant.is_none() && c.reason.starts_with("follows links in "), "{}", c.reason);
             // A bare `pushd` swaps folders; the credentials check reads it as `cd`.
             assert!(run(reach, "pushd && zip -r o.zip .").is_some_and(|c| c.grant.is_none()));
-            let c = run(reach, "zip -r o.zip \"$PWD\"").expect("a folder built at run time asks");
+            let c = run(reach, "zip -r o.zip \"$OUT\"").expect("a folder built at run time asks");
             assert!(cut_short(&c, "a folder the check can't place, built while the command runs"), "{}", c.reason);
+            // `$PWD` is where it stands (#1843): its links are scanned as `.`'s are.
+            let (pwd, dot) = (run(reach, "zip -r o.zip \"$PWD\""), run(reach, "zip -r o.zip ."));
+            assert_eq!(pwd.map(|c| (c.reason, c.sensitive)), dot.map(|c| (c.reason, c.sensitive)));
             // Not following links, a cd after the walker, or only absolute roots, run.
             for command in ["cd - && zip -ry o.zip .", "cd \"$PWD\" && ls", "zip -r o.zip src && cd src"] {
                 assert_eq!(run(reach, command), None, "{command}");
