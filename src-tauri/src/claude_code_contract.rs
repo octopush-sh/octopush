@@ -2795,7 +2795,7 @@ const ACCOUNT_SWITCH_STDERR_REL: &str = "stream-json/resume-account-switch-refus
 fn a_resume_refused_for_another_accounts_session_is_its_own_halt() {
     use crate::orchestrator::cli_runner::{
         apply_account_switch_refused, apply_plan_limit, apply_sign_in_expired, is_account_switch_refused,
-        is_plan_limit, is_settings_refused, is_sign_in_expired, ACCOUNT_SWITCH_REFUSED_LINE,
+        is_plan_limit, is_settings_refused, is_sign_in_expired, result_ran_turns, ACCOUNT_SWITCH_REFUSED_LINE,
     };
     // Synthetic (see the 2.1.341 README): Claude Code 2.1.341 stops a
     // `--resume` whose session began on another account or API key.
@@ -2808,7 +2808,7 @@ fn a_resume_refused_for_another_accounts_session_is_its_own_halt() {
 
     let parsed = parse_cli_result(&line, false, ArtifactKind::Diff, &stderr).unwrap();
     assert!(!is_settings_refused(parsed.error.as_deref().unwrap()), "[{fx}] not a settings refusal");
-    let out = apply_account_switch_refused(parsed, true, &format!("{line}\n{stderr}"));
+    let out = apply_account_switch_refused(parsed, true, result_ran_turns(&line), &format!("{line}\n{stderr}"));
     assert_eq!(out.status, StageStatus::Failed, "[{fx}]");
     let err = out.error.clone().unwrap();
     assert!(is_account_switch_refused(&err), "[{fx}] {err}");
@@ -2822,19 +2822,21 @@ fn a_resume_refused_for_another_accounts_session_is_its_own_halt() {
     assert_eq!(after.error, out.error, "[{fx}] keeps its own cause");
     assert!(!is_sign_in_expired(&err) && !is_plan_limit(&err), "[{fx}]");
     // Applied twice, it stays one halt.
-    assert_eq!(apply_account_switch_refused(out.clone(), true, &line).error, out.error);
+    assert_eq!(apply_account_switch_refused(out.clone(), true, false, &line).error, out.error);
 
     // The `errors` entry alone (no stderr) is enough: the error text leaves
     // it out, the result line holds it.
     let quiet = parse_cli_result(&line, false, ArtifactKind::Diff, "").unwrap();
     assert!(!quiet.error.as_deref().unwrap().contains("--allow-account-switch"), "[{fx}]");
-    let out = apply_account_switch_refused(quiet, true, &line);
+    let out = apply_account_switch_refused(quiet, true, false, &line);
     assert!(is_account_switch_refused(out.error.as_deref().unwrap()), "[{fx}]");
 }
 
 #[test]
 fn an_account_switch_refusal_is_read_only_on_a_failed_resume() {
-    use crate::orchestrator::cli_runner::{apply_account_switch_refused, is_account_switch_refused, is_budget_stop, BUDGET_STOP_SUBTYPE};
+    use crate::orchestrator::cli_runner::{
+        apply_account_switch_refused, is_account_switch_refused, is_budget_stop, result_ran_turns, BUDGET_STOP_SUBTYPE,
+    };
     let rec = synthesized("2.1.341");
     let fx = rec.label(ACCOUNT_SWITCH_REL);
     let events = rec.jsonl(ACCOUNT_SWITCH_REL);
@@ -2843,7 +2845,7 @@ fn an_account_switch_refusal_is_read_only_on_a_failed_resume() {
 
     // A fresh run can't continue another account's session.
     let parsed = parse_cli_result(&line, false, ArtifactKind::Diff, "").unwrap();
-    assert!(!is_account_switch_refused(apply_account_switch_refused(parsed, false, &line).error.as_deref().unwrap()));
+    assert!(!is_account_switch_refused(apply_account_switch_refused(parsed, false, false, &line).error.as_deref().unwrap()));
 
     // Finished work that talks about the flag stays finished work.
     let mut done = r.clone();
@@ -2852,7 +2854,7 @@ fn an_account_switch_refusal_is_read_only_on_a_failed_resume() {
     done["num_turns"] = Value::from(4);
     done["result"] = Value::from("Documented --allow-account-switch in the resume guide.");
     let parsed = parse_cli_result(&done.to_string(), true, ArtifactKind::Note, "").unwrap();
-    let out = apply_account_switch_refused(parsed, true, &done.to_string());
+    let out = apply_account_switch_refused(parsed, true, true, &done.to_string());
     assert_eq!(out.status, StageStatus::Done, "[{fx}]");
     assert!(out.error.is_none(), "[{fx}]");
 
@@ -2860,14 +2862,25 @@ fn an_account_switch_refusal_is_read_only_on_a_failed_resume() {
     let mut budget = r.clone();
     budget["subtype"] = Value::from(BUDGET_STOP_SUBTYPE);
     let parsed = parse_cli_result(&budget.to_string(), false, ArtifactKind::Note, "").unwrap();
-    let err = apply_account_switch_refused(parsed, true, &budget.to_string()).error.unwrap();
+    let err = apply_account_switch_refused(parsed, true, false, &budget.to_string()).error.unwrap();
     assert!(is_budget_stop(&err) && !is_account_switch_refused(&err), "[{fx}] {err}");
 
     // Any other failed resume is left alone.
     let mut other = r.clone();
     other["errors"] = serde_json::json!(["No conversation found with session ID: aaaaaaaa"]);
     let parsed = parse_cli_result(&other.to_string(), false, ArtifactKind::Diff, "").unwrap();
-    let err = apply_account_switch_refused(parsed, true, &other.to_string()).error.unwrap();
+    let err = apply_account_switch_refused(parsed, true, false, &other.to_string()).error.unwrap();
+    assert!(!is_account_switch_refused(&err), "[{fx}] {err}");
+
+    // A resume that ran turns and then failed is not the refusal, which
+    // stops before the first turn, even when its line names the flag.
+    let mut ran = r.clone();
+    ran["num_turns"] = Value::from(4);
+    let ran_line = ran.to_string();
+    assert!(result_ran_turns(&ran_line) && !result_ran_turns(&line), "[{fx}]");
+    let parsed = parse_cli_result(&ran_line, false, ArtifactKind::Diff, "").unwrap();
+    assert_eq!(parsed.status, StageStatus::Failed, "[{fx}]");
+    let err = apply_account_switch_refused(parsed, true, result_ran_turns(&ran_line), &ran_line).error.unwrap();
     assert!(!is_account_switch_refused(&err), "[{fx}] {err}");
 }
 

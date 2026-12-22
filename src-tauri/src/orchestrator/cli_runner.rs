@@ -1284,12 +1284,20 @@ pub(crate) fn account_switch_refused_text(text: &str) -> bool {
 /// Mark `outcome` as a refused account switch: a failed Claude `--resume`
 /// (`resuming`) whose error or `evidence` (the raw result line and stderr,
 /// where an `errors` entry the error text leaves out still shows) holds
-/// [`account_switch_refused_text`]. The session is kept so the director can
-/// continue it. A budget or turn stop and every other named halt keep their
-/// own cause. Applied before [`apply_plan_limit`] and
-/// [`apply_sign_in_expired`], whose words a refusal may share.
-pub(crate) fn apply_account_switch_refused(mut outcome: StageOutcome, resuming: bool, evidence: &str) -> StageOutcome {
-    if !resuming || outcome.status != StageStatus::Failed {
+/// [`account_switch_refused_text`]. The refusal stops before the first turn,
+/// so a resume that ran turns (`ran_turns`) and then failed keeps its own
+/// error, whatever its work, `errors` or stderr say about the flag. The
+/// session is kept so the director can continue it. A budget or turn stop
+/// and every other named halt keep their own cause. Applied before
+/// [`apply_plan_limit`] and [`apply_sign_in_expired`], whose words a refusal
+/// may share.
+pub(crate) fn apply_account_switch_refused(
+    mut outcome: StageOutcome,
+    resuming: bool,
+    ran_turns: bool,
+    evidence: &str,
+) -> StageOutcome {
+    if !resuming || ran_turns || outcome.status != StageStatus::Failed {
         return outcome;
     }
     let error = outcome.error.as_deref().unwrap_or_default();
@@ -1313,6 +1321,15 @@ pub(crate) fn apply_account_switch_refused(mut outcome: StageOutcome, resuming: 
     outcome.verdict = None;
     outcome.blocked = None;
     outcome
+}
+
+/// Whether a Claude `result` line reports turns the session ran
+/// (`num_turns` > 0). A missing or unreadable count reads as none. Pure.
+pub(crate) fn result_ran_turns(line: &str) -> bool {
+    serde_json::from_str::<Value>(line)
+        .ok()
+        .and_then(|v| v.get("num_turns")?.as_u64())
+        .is_some_and(|n| n > 0)
 }
 
 /// The argv a stage's process gets for continuing another account's
@@ -5637,8 +5654,12 @@ impl CliRunner {
                         if refused {
                             emitter.notice(INNER_SANDBOX_OFF);
                         }
-                        let outcome =
-                            apply_account_switch_refused(outcome, resuming, &format!("{line}\n{stderr_out}"));
+                        let outcome = apply_account_switch_refused(
+                            outcome,
+                            resuming,
+                            result_ran_turns(&line),
+                            &format!("{line}\n{stderr_out}"),
+                        );
                         let watch = plan_watch.lock();
                         let outcome = name_inner_sandbox_off(
                             apply_sign_in_expired(
@@ -5693,7 +5714,10 @@ impl CliRunner {
                     if refused {
                         emitter.notice(INNER_SANDBOX_OFF);
                     }
-                    let out = apply_account_switch_refused(out, resuming, &stderr_out);
+                    // No result line to count turns: output it streamed
+                    // means a turn ran.
+                    let ran_turns = out.output_tokens > 0;
+                    let out = apply_account_switch_refused(out, resuming, ran_turns, &stderr_out);
                     let watch = plan_watch.lock();
                     Ok(name_inner_sandbox_off(apply_sign_in_expired(apply_plan_limit(out, &watch), &watch), decisive))
                 }
