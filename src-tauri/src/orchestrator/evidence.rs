@@ -94,6 +94,13 @@ fn is_edit(tool: &str) -> bool {
     matches!(tool, "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "edit_file" | "write_file" | "apply_patch")
 }
 
+/// Calls the journal writes once they're done, with no result after them:
+/// Codex's file changes, MCP calls and web searches. An API stage's
+/// `edit_file` result has no call waiting for it, so it is skipped.
+fn has_no_result(tool: &str) -> bool {
+    matches!(tool, "edit_file" | "mcp_tool_call" | "web_search")
+}
+
 /// One finished command of a class, in journal order.
 struct Ran {
     class: CheckClass,
@@ -137,6 +144,9 @@ pub fn from_journal(entries: &[Value], artifact: &str) -> Evidence {
                 let tool = e.get("tool").and_then(Value::as_str).unwrap_or("");
                 if is_edit(tool) {
                     last_edit = Some(i);
+                }
+                if has_no_result(tool) {
+                    continue;
                 }
                 let hint = e.get("hint").and_then(Value::as_str).unwrap_or("");
                 let classes = if is_shell(tool) { classify(hint) } else { Vec::new() };

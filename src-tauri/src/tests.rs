@@ -39540,7 +39540,7 @@ mod entitlement_vector_tests {
 #[cfg(test)]
 mod evidence_tests {
     use crate::orchestrator::evidence::{
-        claims, classify, current_attempt, from_journal, Check, CheckClass::*, CheckResult, ClaimState, Evidence, Unbacked,
+        claims, classify, current_attempt, from_journal, Check, CheckClass, CheckClass::*, CheckResult, ClaimState, Evidence, Unbacked,
     };
     use serde_json::{json, Value};
 
@@ -39550,8 +39550,9 @@ mod evidence_tests {
     fn result(ok: bool, detail: &str, at: u64) -> Value {
         json!({ "kind": "tool_result", "ok": ok, "detail": detail, "at": at })
     }
+    /// A Codex file change: written once done, with no result after it.
     fn edit(at: u64) -> Value {
-        json!({ "kind": "tool", "tool": "Edit", "hint": "src/a.ts", "at": at })
+        json!({ "kind": "tool", "tool": "edit_file", "hint": "src/a.ts", "at": at })
     }
 
     #[test]
@@ -39668,10 +39669,23 @@ mod evidence_tests {
             result(true, "test result: ok", 9),
         ];
         let ev = from_journal(&journal, "");
-        let of = |c| ev.checks.iter().find(|k| k.class == c).map(|k| k.result);
+        let of = |c: CheckClass| ev.checks.iter().find(|k| k.class == c).map(|k| k.result);
         assert_eq!(of(Test), Some(CheckResult::Passed));
         assert_eq!(of(Lint), Some(CheckResult::Failed));
         assert_eq!(ev.checks[0].ms, Some(8));
+
+        // Claude Code's edits get a result of their own; Codex's don't.
+        let claude = [
+            json!({ "kind": "tool", "tool": "Edit", "hint": "src/a.ts" }),
+            bash("npm test", 2),
+            result(true, "The file src/a.ts has been updated", 3),
+            result(false, "1 failed", 4),
+        ];
+        let ev = from_journal(&claude, "Tests pass.");
+        assert_eq!(ev.checks[0].result, CheckResult::Failed);
+        assert_eq!(ev.unbacked, vec![Unbacked { class: Test, state: ClaimState::LastFailed }]);
+        let codex = [edit(1), bash("npm test", 2), result(true, "ok", 3)];
+        assert_eq!(from_journal(&codex, "").checks[0].result, CheckResult::Passed);
     }
 
     #[test]
