@@ -582,7 +582,12 @@ pub(crate) fn codex_cache_root(base: &Path, scope: &str) -> PathBuf {
 /// (`sandbox_cache_env`). Same checks as `prepare`'s cache root.
 pub fn codex_build_cache(scope: &str) -> std::io::Result<(String, Vec<(String, String)>)> {
     let base = build_cache_base().ok_or_else(|| std::io::Error::other("no cache directory for builds"))?;
-    let root = ensure_cache_root(&codex_cache_root(&base, scope))?.to_string_lossy().into_owned();
+    codex_build_cache_in(&base, scope)
+}
+
+/// [`codex_build_cache`] under the build-cache base `base`.
+fn codex_build_cache_in(base: &Path, scope: &str) -> std::io::Result<(String, Vec<(String, String)>)> {
+    let root = ensure_cache_root(&codex_cache_root(base, scope))?.to_string_lossy().into_owned();
     let env = sandbox_cache_env(&root);
     Ok((root, env))
 }
@@ -1255,17 +1260,50 @@ fn private_bases() -> Vec<PathBuf> {
     v
 }
 
-/// Why `real` (a system root's realpath) sits in a user dir no stage may
-/// write: `~/.config`, `~/.ssh`, or `~/Library` outside `~/Library/Caches`
-/// (`$HOME` as given and as its realpath). Credentials and launch agents
-/// live there. Pure over its inputs (`home_real` is `$HOME`'s realpath).
+/// The one of `private` that `p` is or sits inside, if any. Pure.
+fn private_base_of<'a>(p: &Path, private: &'a [PathBuf]) -> Option<&'a PathBuf> {
+    private.iter().find(|b| p.starts_with(b))
+}
+
+/// The user dirs (relative to `$HOME`, `""` for `$HOME` itself) no system
+/// root may be or hold: credentials, git and GitHub CLI config, keychains
+/// and launch agents live there.
+const GUARDED_HOME_DIRS: &[&str] = &[
+    "",
+    ".ssh",
+    ".gnupg",
+    ".config",
+    ".config/git",
+    ".config/gh",
+    "Library",
+    "Library/LaunchAgents",
+    "Library/Keychains",
+];
+
+/// The dirs in `~/Library` a system root may sit in: caches, and the
+/// folders iCloud Drive (`Mobile Documents`) and the cloud-storage apps
+/// (`CloudStorage`: Dropbox, Google Drive, OneDrive) sync, where people keep
+/// their dotfiles.
+const LIBRARY_OPEN_DIRS: &[&str] = &["Caches", "Mobile Documents", "CloudStorage"];
+
+/// Why `real` (a system root's realpath) must not be written, with `$HOME`
+/// as given and as its realpath (`home_real`): it is or holds one of
+/// `GUARDED_HOME_DIRS`, or it sits in `~/Library` outside its
+/// `LIBRARY_OPEN_DIRS`. A dir inside `~/.config` (`~/.config/claude`) is
+/// fine. Pure over its inputs.
 fn guarded_home_dir(real: &Path, home: &str, home_real: &Path) -> Option<String> {
+    let shown_home = home.trim_end_matches('/');
     for base in [Path::new(home), home_real] {
-        for name in [".config", ".ssh", "Library"] {
-            let guarded = base.join(name);
-            if real.starts_with(&guarded) && !(name == "Library" && real.starts_with(base.join("Library/Caches"))) {
-                return Some(format!("{home}/{name}"));
+        for name in GUARDED_HOME_DIRS {
+            let guarded = if name.is_empty() { base.to_path_buf() } else { base.join(name) };
+            if guarded.starts_with(real) {
+                let shown = if name.is_empty() { home.to_string() } else { format!("{shown_home}/{name}") };
+                return Some(format!("resolves to {shown} or above it"));
             }
+        }
+        let library = base.join("Library");
+        if real.starts_with(&library) && !LIBRARY_OPEN_DIRS.iter().any(|d| real.starts_with(library.join(d))) {
+            return Some(format!("resolves under {shown_home}/Library outside its caches and cloud folders"));
         }
     }
     None
@@ -1275,19 +1313,39 @@ fn guarded_home_dir(real: &Path, home: &str, home_real: &Path) -> Option<String>
 /// root as given and, when it differs, its realpath. A root that doesn't exist
 /// yet is granted as given (the root deny keeps a stage from creating it).
 /// Fails closed, with the reason, when the root resolves to `/`, `/Users`,
-/// `$HOME` or an ancestor of `$HOME`, holds one of `private` (the build-cache
-/// and stage temp bases, `private_bases`), resolves under `~/.config`,
-/// `~/.ssh` or `~/Library` outside its `Caches`, doesn't resolve, isn't a
-/// directory, or (with `owner`, for the user-home roots) the entry or what it
-/// resolves to isn't owned by `owner`.
+/// `$HOME` or an ancestor of `$HOME`, is, holds or sits inside one of
+/// `private` (the build-cache, stage temp and Codex home bases,
+/// `private_bases`), is or holds a sensitive user dir or sits in `~/Library`
+/// outside its caches and cloud folders (`guarded_home_dir`), doesn't
+/// resolve, isn't a directory, or (with `owner`, for the user-home roots) the
+/// entry or what it resolves to isn't owned by `owner`.
 fn resolve_system_root(
     root: &str,
     home: Option<&str>,
     owner: Option<u32>,
     private: &[PathBuf],
 ) -> Result<Vec<String>, String> {
+    resolve_system_root_with(root, home, owner, private, false)
+}
+
+/// [`resolve_system_root`], where `in_private_ok` lets the root sit strictly
+/// inside a private base (it still may not be or hold one). Only for the
+/// process's own `$TMPDIR`: when Octopush itself runs in a sandboxed stage,
+/// that is the stage's temp dir under the stage temp base.
+fn resolve_system_root_with(
+    root: &str,
+    home: Option<&str>,
+    owner: Option<u32>,
+    private: &[PathBuf],
+    in_private_ok: bool,
+) -> Result<Vec<String>, String> {
     let path = Path::new(root);
+    let inside = |p: &Path| if in_private_ok { None } else { private_base_of(p, private) };
     let Ok(entry) = std::fs::symlink_metadata(path) else {
+        // Octopush may make the dir later, as another stage's.
+        if let Some(base) = inside(path) {
+            return Err(format!("{root} is inside Octopush's own stage dirs ({})", base.display()));
+        }
         return Ok(vec![root.to_string()]);
     };
     let real = std::fs::canonicalize(path).map_err(|e| format!("{root} doesn't resolve ({e})"))?;
@@ -1297,8 +1355,11 @@ fn resolve_system_root(
     if let Some(base) = private.iter().find(|b| b.starts_with(&real)) {
         return Err(format!("{root} holds Octopush's own stage dirs ({})", base.display()));
     }
-    if let Some(dir) = home.and_then(|h| guarded_home_dir(&real, h, &canonical_lenient(Path::new(h)))) {
-        return Err(format!("{root} resolves under {dir}"));
+    if let Some(base) = inside(&real) {
+        return Err(format!("{root} resolves inside Octopush's own stage dirs ({})", base.display()));
+    }
+    if let Some(why) = home.and_then(|h| guarded_home_dir(&real, h, &canonical_lenient(Path::new(h)))) {
+        return Err(format!("{root} {why}"));
     }
     let target = std::fs::metadata(&real).map_err(|e| format!("{root} can't be read ({e})"))?;
     if !target.is_dir() {
@@ -1372,7 +1433,8 @@ struct WriteRoots {
 /// (seatbelt matches realpaths, so a symlinked root must appear resolved too),
 /// and de-duplicate. The system roots and the state file go through
 /// [`resolve_system_root`] / [`resolve_state_file`] (user-home ones checked
-/// against `owner`, none allowed to hold one of `private`); one that fails is
+/// against `owner`, none allowed to be, hold or sit inside one of `private`,
+/// though `tmpdir` may sit inside one); one that fails is
 /// left out (fail closed) and its reason recorded in `refused`. The CLI's
 /// config dir (`~/.claude`, or `config`, the stage's `CLAUDE_CONFIG_DIR`)
 /// goes through [`resolve_system_root`] too, owner-checked: when it fails,
@@ -1419,7 +1481,10 @@ fn assemble_write_roots(
             continue;
         }
         let check_owner = if in_home(&r) || is_state_dir { owner } else { None };
-        let resolved = resolve_system_root(&r, home, check_owner, private).and_then(|paths| match is_state_dir {
+        // The process's own `$TMPDIR` may sit in a stage temp dir: Octopush
+        // itself running in a sandboxed stage.
+        let own_tmp = tmpdir == Some(r.as_str());
+        let resolved = resolve_system_root_with(&r, home, check_owner, private, own_tmp).and_then(|paths| match is_state_dir {
             true => claude_state_dir_conflict(&r, &paths, &deny_bases).map_or(Ok(paths), Err),
             false => Ok(paths),
         });
@@ -2221,12 +2286,24 @@ impl StageDirs {
         tenant: CacheTenant,
         private_tmp: bool,
     ) -> AppResult<StageDirs> {
+        StageDirs::make_in(build_cache_base(), stage_tmp_base(), write_roots, cache_scope, tenant, private_tmp)
+    }
+
+    /// [`StageDirs::make`] under the build-cache base `base` and the stage
+    /// temp base `tmp_base`.
+    fn make_in(
+        base: Option<PathBuf>,
+        tmp_base: Option<PathBuf>,
+        write_roots: &[String],
+        cache_scope: Option<&str>,
+        tenant: CacheTenant,
+        private_tmp: bool,
+    ) -> AppResult<StageDirs> {
         let Some(scope) = cache_scope else { return Ok(StageDirs::default()) };
-        let base = build_cache_base()
-            .ok_or_else(|| AppError::Other("the sandbox found no cache directory for builds".into()))?;
+        let base = base.ok_or_else(|| AppError::Other("the sandbox found no cache directory for builds".into()))?;
         let no_tmp = || AppError::Other("the sandbox found no directory for the stage's temp files".into());
         let tmp_base = match private_tmp {
-            true => stage_tmp_base().ok_or_else(no_tmp)?,
+            true => tmp_base.ok_or_else(no_tmp)?,
             false => PathBuf::new(),
         };
         let (root, tmp) = stage_dir_paths(&base, &tmp_base, scope, write_roots, tenant, private_tmp);
@@ -3427,7 +3504,21 @@ mod tests {
         let home = std::fs::canonicalize(dir.path()).unwrap().join("home");
         let caches = home.join("Library/Caches");
         let private = vec![caches.join("octopush/build-cache"), caches.join("octopush/tmp")];
-        for d in [".config/gh", ".ssh", "Library/LaunchAgents", "Library/Caches/octopush/tmp", "Library/Caches/other"] {
+        for d in [
+            ".config/gh",
+            ".config/git",
+            ".config/claude",
+            ".ssh",
+            ".gnupg",
+            "Library/LaunchAgents",
+            "Library/Keychains",
+            "Library/Preferences",
+            "Library/Mobile Documents/com~apple~CloudDocs/dotfiles/claude",
+            "Library/CloudStorage/Dropbox/dotfiles/claude",
+            "Library/Caches/octopush/tmp/key",
+            "Library/Caches/octopush/build-cache/ws/key",
+            "Library/Caches/other",
+        ] {
             std::fs::create_dir_all(home.join(d)).unwrap();
         }
         let uid = current_uid();
@@ -3442,25 +3533,100 @@ mod tests {
             let why = ok(&format!(".holds-{i}"), t.clone()).unwrap_err();
             assert!(why.contains("stage dirs"), "{}: {why}", t.display());
         }
-        // A root under `~/.config`, `~/.ssh` or `~/Library` outside its Caches.
-        let guarded = [home.join(".config"), home.join(".config/gh"), home.join(".ssh"), home.join("Library/LaunchAgents")];
+        // A root inside the cache or temp base: another stage's cache root or
+        // temp dir.
+        let inside = [caches.join("octopush/tmp/key"), caches.join("octopush/build-cache/ws"), caches.join("octopush/build-cache/ws/key")];
+        for (i, t) in inside.into_iter().enumerate() {
+            let why = ok(&format!(".inside-{i}"), t.clone()).unwrap_err();
+            assert!(why.contains("inside Octopush's own stage dirs"), "{}: {why}", t.display());
+        }
+        // One not made yet, too: Octopush may make it later, for another stage.
+        let missing = caches.join("octopush/tmp/missing").to_string_lossy().into_owned();
+        let why = resolve_system_root(&missing, h, uid, &private).unwrap_err();
+        assert!(why.contains("inside Octopush's own stage dirs"), "{why}");
+        // ...except for the process's own `$TMPDIR`, which may only sit in one.
+        let own_tmp = home.join(".inside-0").to_string_lossy().into_owned();
+        assert!(resolve_system_root_with(&own_tmp, h, uid, &private, true).is_ok());
+        let holder = home.join(".holds-3").to_string_lossy().into_owned();
+        assert!(resolve_system_root_with(&holder, h, uid, &private, true).is_err(), "never one that is a base");
+        // A root that is or holds a sensitive dir, or sits in `~/Library`
+        // outside its caches and cloud folders.
+        let guarded = [
+            home.join(".config"),
+            home.join(".config/gh"),
+            home.join(".config/git"),
+            home.join(".ssh"),
+            home.join(".gnupg"),
+            home.join("Library/LaunchAgents"),
+            home.join("Library/Keychains"),
+            home.join("Library/Preferences"),
+        ];
         for (i, t) in guarded.into_iter().enumerate() {
             let why = ok(&format!(".guarded-{i}"), t.clone()).unwrap_err();
-            assert!(why.contains("resolves under"), "{}: {why}", t.display());
+            assert!(why.contains("or above it") || why.contains("resolves under"), "{}: {why}", t.display());
         }
-        // Another dir in `~/Library/Caches` is fine, and so is a root as given
-        // without a private base to protect.
-        assert!(ok(".other-cache", caches.join("other")).is_ok());
+        // A dir inside `~/.config`, iCloud Drive or a cloud-storage folder is
+        // fine (dotfiles kept there), as is another dir in `~/Library/Caches`
+        // and a root as given without a private base to protect.
+        let open = [
+            home.join(".config/claude"),
+            home.join("Library/Mobile Documents/com~apple~CloudDocs/dotfiles/claude"),
+            home.join("Library/CloudStorage/Dropbox/dotfiles/claude"),
+            caches.join("other"),
+        ];
+        for (i, t) in open.into_iter().enumerate() {
+            assert!(ok(&format!(".open-{i}"), t.clone()).is_ok(), "{}", t.display());
+        }
         assert!(resolve_system_root(caches.to_str().unwrap(), h, uid, &[]).is_ok());
         assert!(resolve_system_root(home.join(".ssh").to_str().unwrap(), h, uid, &[]).is_err());
         assert!(resolve_system_root(home.join("Library").to_str().unwrap(), h, uid, &[]).is_err());
-        // Pure: the guarded dirs by name, with `$HOME` as given or resolved.
+        // Pure: the guarded dirs by name, with `$HOME` as given or resolved,
+        // and the reason names them as given.
         let g = |p: &str| guarded_home_dir(Path::new(p), "/home/u", Path::new("/real/u"));
-        assert_eq!(g("/home/u/.ssh/keys").as_deref(), Some("/home/u/.ssh"));
-        assert_eq!(g("/real/u/Library/Preferences").as_deref(), Some("/home/u/Library"));
+        assert_eq!(g("/home/u/.ssh").as_deref(), Some("resolves to /home/u/.ssh or above it"));
+        assert_eq!(g("/real/u/.config").as_deref(), Some("resolves to /home/u/.config or above it"));
+        assert_eq!(g("/real/u").as_deref(), Some("resolves to /home/u or above it"));
+        assert_eq!(g("/").as_deref(), Some("resolves to /home/u or above it"));
+        assert_eq!(g("/home/u/Library").as_deref(), Some("resolves to /home/u/Library or above it"));
+        assert_eq!(
+            g("/real/u/Library/Preferences").as_deref(),
+            Some("resolves under /home/u/Library outside its caches and cloud folders")
+        );
+        assert!(g("/home/u/Library/Keychains/login").is_some());
         assert_eq!(g("/real/u/Library/Caches/x"), None);
+        assert_eq!(g("/real/u/Library/Caches"), None);
+        assert_eq!(g("/home/u/Library/Mobile Documents/com~apple~CloudDocs/dotfiles"), None);
+        assert_eq!(g("/home/u/Library/CloudStorage/Dropbox/dotfiles"), None);
+        assert_eq!(g("/home/u/Library/Caches2"), Some("resolves under /home/u/Library outside its caches and cloud folders".into()));
+        assert_eq!(g("/home/u/.config/claude"), None);
         assert_eq!(g("/home/u/.configs"), None, "a path-component prefix, not a string one");
         assert_eq!(g("/home/u/.cache"), None);
+        assert_eq!(g("/home/u/.claude"), None);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_process_tmpdir_may_sit_in_a_stage_temp_dir_but_no_other_root_may() {
+        use std::os::unix::fs::symlink;
+        // Octopush itself running in a sandboxed stage: its `$TMPDIR` is that
+        // stage's temp dir, under the stage temp base.
+        let dir = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(dir.path()).unwrap().join("home");
+        let tmp_base = home.join("Library/Caches/octopush/tmp");
+        let stage_tmp = tmp_base.join("key");
+        std::fs::create_dir_all(&stage_tmp).unwrap();
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        symlink(&stage_tmp, home.join(".claude/projects")).unwrap();
+        let (h, t) = (home.to_string_lossy().into_owned(), stage_tmp.to_string_lossy().into_owned());
+        let roots = assemble_write_roots(&[], Some(&h), Some(&t), None, current_uid(), std::slice::from_ref(&tmp_base));
+        assert!(roots.subpaths.contains(&t), "{:?}", roots.refused);
+        let projects = format!("{h}/.claude/projects");
+        assert!(!roots.subpaths.contains(&projects));
+        assert!(roots.refused.iter().any(|w| w.starts_with(&projects) && w.contains("inside Octopush's own stage dirs")), "{:?}", roots.refused);
+        // A `$TMPDIR` that is the base itself is still refused.
+        let b = tmp_base.to_string_lossy().into_owned();
+        let roots = assemble_write_roots(&[], Some(&h), Some(&b), None, current_uid(), std::slice::from_ref(&tmp_base));
+        assert!(!roots.subpaths.contains(&b));
     }
 
     #[test]
@@ -4179,9 +4345,12 @@ mod tests {
     #[test]
     fn codex_build_cache_makes_a_private_root_and_redirects_into_it() {
         let ws = tempfile::tempdir().unwrap();
+        let caches = tempfile::tempdir().unwrap();
+        let base = caches.path().join("build-cache");
         let scope = ws.path().join("octopush-codex-cache-test").to_string_lossy().into_owned();
-        let Ok((root, env)) = codex_build_cache(&scope) else { return };
+        let (root, env) = codex_build_cache_in(&base, &scope).unwrap();
         assert!(Path::new(&root).is_dir());
+        assert!(Path::new(&root).starts_with(std::fs::canonicalize(&base).unwrap()), "{root} is under the base");
         for (k, v) in &env {
             assert!(v.starts_with(&format!("{root}/")), "{k}={v} escaped the cache root");
         }
@@ -4195,7 +4364,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&root).unwrap().permissions().mode() & 0o777, 0o700);
         }
-        let _ = remove_workspace_build_caches(&scope);
+        remove_workspace_dirs(Some(base.as_path()), None, None, &scope).unwrap();
         assert!(!Path::new(&root).exists(), "deleting the workspace removes its cache");
     }
 
@@ -4364,9 +4533,14 @@ mod tests {
     fn stage_dirs_give_a_claude_stage_its_own_temp_dir_and_nothing_else() {
         use crate::orchestrator::cli_runner::sandbox_read_dir_args;
         let ws = tempfile::tempdir().unwrap();
+        let caches = tempfile::tempdir().unwrap();
+        let (base, tmp_base) = (caches.path().join("build-cache"), caches.path().join("tmp"));
         let roots = vec![ws.path().to_string_lossy().into_owned()];
         let scope = format!("{}-stage-tmp-test", roots[0]);
-        let Ok(claude) = StageDirs::make(&roots, Some(scope.as_str()), RC, true) else { return };
+        let make = |scope: Option<&str>, private_tmp: bool| {
+            StageDirs::make_in(Some(base.clone()), Some(tmp_base.clone()), &roots, scope, RC, private_tmp)
+        };
+        let claude = make(Some(scope.as_str()), true).unwrap();
         let root = claude.cache_root.clone().unwrap();
         let tmp = claude.tmp.clone().unwrap();
         assert_eq!(claude.dirs(), vec![root.clone(), tmp.clone()], "cache root, then temp dir");
@@ -4386,8 +4560,11 @@ mod tests {
         assert_eq!(without_tmp, sandbox_cache_env(&root));
         // Outside every shared write root, so no other workspace's stage can
         // write it (or plant `.claude/skills` in it). (On Linux too, now that
-        // `~/.cache`, Linux's cache dir, is no longer a shared root.)
-        {
+        // `~/.cache`, Linux's cache dir, is no longer a shared root.) Checked
+        // on the paths the real bases give, which nothing here creates.
+        if let (Some(real_base), Some(real_tmp_base)) = (build_cache_base(), stage_tmp_base()) {
+            let (_, tmp) = stage_dir_paths(&real_base, &real_tmp_base, &scope, &roots, RC, true);
+            let tmp = tmp.unwrap();
             let home = std::env::var("HOME").ok();
             let shared = assemble_write_roots(
                 &[],
@@ -4399,7 +4576,7 @@ mod tests {
             )
             .subpaths;
             for r in &shared {
-                assert!(!Path::new(&tmp).starts_with(r), "{tmp} is inside {r}");
+                assert!(!tmp.starts_with(r), "{} is inside {r}", tmp.display());
             }
         }
         // A read-confined stage names exactly these two with `--add-dir`.
@@ -4409,15 +4586,15 @@ mod tests {
         // Without `private_tmp`, for the same tenant: the same cache root, no
         // temp dir, no TMPDIR. (TALK's `run_command` and Codex stages have
         // tenants of their own, so roots of their own.)
-        let plain = StageDirs::make(&roots, Some(scope.as_str()), RC, false).unwrap();
+        let plain = make(Some(scope.as_str()), false).unwrap();
         assert_eq!(plain.dirs(), vec![root.clone()]);
         assert_eq!(plain.env(), sandbox_cache_env(&root));
         // No cache scope: nothing at all, even when a temp dir was asked for.
-        let none = StageDirs::make(&roots, None, RC, true).unwrap();
+        let none = make(None, true).unwrap();
         assert!(none.dirs().is_empty() && none.env().is_empty());
 
         // Deleting the workspace removes its temp dirs with its caches.
-        remove_workspace_build_caches(&scope).unwrap();
+        remove_workspace_dirs(Some(base.as_path()), Some(tmp_base.as_path()), None, &scope).unwrap();
         assert!(!Path::new(&tmp).exists() && !Path::new(&root).exists());
     }
 
