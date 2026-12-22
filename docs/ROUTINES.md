@@ -3,9 +3,10 @@
 Octopush maintains itself in two places:
 
 - **The nightly cycle runs in GitHub Actions** — builder, review and auto-merge, the beta release,
-  the ideas digest and your answers, and the same builder → review → audit loop for the website
-  (octopush-web), which you merge with one word. Nothing runs on your Mac and it can be off. Claude works with
-  your Claude subscription (the `CLAUDE_CODE_OAUTH_TOKEN` secret).
+  the ideas digest and its answers (the PM's, or yours), and the same builder → review → audit
+  loop for the website (octopush-web), which the PM or you merge with one word. Nothing runs on
+  your Mac and it can be off. Claude works with your Claude subscription (the
+  `CLAUDE_CODE_OAUTH_TOKEN` secret).
 - **A few optional, low-impact routines run as Octopush Routines on your Mac** (§1–§3 below) —
   they read, comment or open a PR for you to review, never merge; kept there to dogfood Octopush.
 
@@ -21,7 +22,7 @@ and API are separate routines in those repos (`scripts/deploy-if-ready.sh`, see 
 
 ## The cycle (GitHub Actions)
 
-You approve ideas; everything else runs continuously (VISION.md §8–§9): the builder and the reviewer alternate every hour, betas go out twice a day. GitHub's scheduler can delay crons by hours, and skip them (on 2026-12-08 and 09 the website and Epiku crons fired about twice a day instead of every two hours), so every lane also chains itself and the crons are the fallback. On 2026-12-09 both of `nightly-build`'s cron runs found nothing to do; the issues it could take became `ready` after 20:00 UTC, and then its cron didn't fire for five hours. Each lane's builder and review end with a `chain` job that starts the builder again while it has work and the review while a PR is ready for it, guarded and capped ([Chaining the lanes](#chaining-the-lanes)). A chain only keeps a lane going while it runs: it can't wake an idle one. A lane that has stopped starts again only from a cron, from ci.yml (an agent branch's green CI starts the review, `review-next`; a red CI on `main` starts the builder, `main-red`), or from a manual run. Times are Bogotá (UTC−5).
+The PM approves ideas at its check-ins, and you may too; everything else runs continuously (VISION.md §8–§9): the builder and the reviewer alternate every hour, betas go out twice a day. GitHub's scheduler can delay crons by hours, and skip them (on 2026-12-08 and 09 the website and Epiku crons fired about twice a day instead of every two hours), so every lane also chains itself and the crons are the fallback. On 2026-12-09 both of `nightly-build`'s cron runs found nothing to do; the issues it could take became `ready` after 20:00 UTC, and then its cron didn't fire for five hours. Each lane's builder and review end with a `chain` job that starts the builder again while it has work and the review while a PR is ready for it, guarded and capped ([Chaining the lanes](#chaining-the-lanes)). A chain only keeps a lane going while it runs: it can't wake an idle one. A lane that has stopped starts again only from a cron, from ci.yml (an agent branch's green CI starts the review, `review-next`; a red CI on `main` starts the builder, `main-red`), or from a manual run. Times are Bogotá (UTC−5).
 
 | Time | Workflow | What happens |
 |---|---|---|
@@ -32,10 +33,10 @@ You approve ideas; everything else runs continuously (VISION.md §8–§9): the 
 | every 2 h (even hours, :47) | [`nightly-review.yml`](../.github/workflows/nightly-review.yml) | an independent Claude reviewer judges each green agent PR (up to 3) and says whether users will notice it (`user_visible`); `automerge.mjs` re-checks every rule on that exact commit and merges the approved ones (in a separate job; with a merge queue on `main`, puts them in it at that commit — [The merge queue](#the-merge-queue)) (retrying earlier approvals whose merge was skipped for a transient reason or a pause — main red, a release PR open), or parks them as `needs-owner`. Its `chain` job then starts the builder if it has work (a PR sent back, with red CI or a conflict, a PR that left the merge queue twice, an unclaimed `ready` issue) and the review again if a PR is ready that this run didn't look at ([Chaining](#chaining-the-lanes)) |
 | every 2 h (even hours, :07) | [`web-review.yml`](../.github/workflows/web-review.yml) | an independent Claude reviewer judges each green web PR (up to 3) against octopush-web's CLAUDE.md, the truth rule (the app's `FEATURES.md` at its latest **stable** release), the design rules and the human-only areas, and posts the verdict. It never merges: approved web PRs are listed in the digest, for the PM to merge or for your `merge web#N`. Its `chain` job then starts the web builder if it has work (a PR sent back or with red CI, a `ready` issue) and the review again if a PR is ready that this run didn't look at ([Chaining](#chaining-the-lanes)) |
 | 05:13, 17:13 | [`nightly-release.yml`](../.github/workflows/nightly-release.yml) | if `main` moved and CI is green: notes, What's new tips, clips, version bump, release PR, CI, merge (through `main`'s merge queue once it is on), tag → `release.yml` publishes a **beta** |
-| 06:37 | [`ideas.yml`](../.github/workflows/ideas.yml) | a Claude agent researches; at least 5 ranked ideas across app, API and site are filed — app and API ones here (label `area:app\|api`), website ones in octopush-web — and one digest issue here lists them all |
+| 06:37 | [`ideas.yml`](../.github/workflows/ideas.yml) | a Claude agent researches; at least 5 ranked ideas across app, API and site are filed — app and API ones here (label `area:app\|api`), website ones in octopush-web — and one digest issue here lists them all, then **Needs you** (only what stays yours: the stable promotion and `owner-decision` issues, or "Nothing needs you today.") and **The PM decides** (parked `needs-owner` issues and PRs, website and API PRs to merge) ([Answering the digest](#answering-the-digest)) |
 | 06:47 | [`social.yml`](../.github/workflows/social.yml) | the community routines for octopush-web's `marketing/` work, two jobs (see [Community routines](#community-routines)): `intel` — a Claude agent researches the market and competitors → issue **Market report YYYY-MM-DD**; then `drafts` (also when `intel` failed) — a Claude agent reads that report and the Reddit threads → issue **Social drafts YYYY-MM-DD** with comment drafts. Both issues land in **octopush-web**, label `social`, filed by the App's bot, which closes its earlier open issue of the same kind when it files the new one. Nothing is posted anywhere: you approve each draft in your PM chat |
 | Mon 06:30 · after each promotion | [`social-owned.yml`](../.github/workflows/social-owned.yml) | posts for Octopush's own X, Bluesky and LinkedIn page accounts (see [Owned posts](#owned-posts)): a Claude agent writes 3–5 posts (1–2 after a promotion) → issue "Owned posts YYYY-MM-DD" in octopush-web and one **draft** per post and channel in Buffer; nothing is published until you tap Add to Queue in Buffer |
-| any time | [`answers.yml`](../.github/workflows/answers.yml) | the moment you comment on the digest, your answers are applied and confirmed in a reply |
+| any time | [`answers.yml`](../.github/workflows/answers.yml) | the moment the digest gets an answer (the PM's at its check-in, or yours), it is applied and confirmed in a reply |
 | any time (the PM) | [`pm-merge.yml`](../.github/workflows/pm-merge.yml) | puts one PR in `main`'s merge queue at exactly the reviewed commit and waits for the merge; started by your account only ([The merge queue](#the-merge-queue)) |
 | odd hours, :22 | [`epiku-build.yml`](../.github/workflows/epiku-build.yml) | the builder for **Epiku** (`octopush-sh/epiku`, private): one job per run — an Epiku PR its review sent back or whose CI is red, else the oldest Epiku issue labelled `ready` — built by a Claude agent in a checkout of Epiku (its CLAUDE.md, checks via `octo-check typecheck\|test\|test-py\|agents`, run without network; Epiku's CI builds the PR); the workflow opens or updates the PR there (branch `agent/issue-<n>`, label `agent`). After a job its `chain` job waits for that PR's CI, then starts the Epiku review if a PR is ready for it and this builder again if there is more work ([Chaining](#chaining-the-lanes)). See [The Epiku lane](#the-epiku-lane) |
 | even hours, :22 | [`epiku-review.yml`](../.github/workflows/epiku-review.yml) | an independent, **adversarial** Claude reviewer judges each green Epiku PR (up to 3) against Epiku's data-safety and tenant-isolation rules and classifies it `none` / `additive` / `breaking`; then, in a separate job on a fresh runner, `automerge.mjs --repo octopush-sh/epiku merge` re-checks every rule on that exact commit and merges it, or parks it as `needs-owner`. A dry run unless the repository variable `EPIKU_AUTOMERGE` is `true`. Its `chain` job then starts the Epiku builder if it has work and the review again if a PR is ready that this run didn't look at, such as one the merge job brought up to date with `main` ([Chaining](#chaining-the-lanes)) |
@@ -583,6 +584,20 @@ would never run and nothing could merge. Then:
 
 ### Answering the digest
 
+**Who answers** (VISION.md §8, owner, 2026-12-22): the PM, at each of its check-ins, and you
+whenever you like. The digest (`ideas.mjs`, `digestBody` / `waitingItems`) ends in two sections:
+
+- **Needs you** — only what stays yours: the newest beta not yet on stable (`promote <version>`),
+  and every open issue or PR labelled `owner-decision` (the four decisions a label can mark: a new
+  price or Free/Pro boundary, legal terms, a new place user data goes, a VISION principle), in
+  this repo, octopush-api and octopush-web, each with its link. With none, it reads "Nothing needs
+  you today."
+- **The PM decides** — the rest: issues and PRs parked as `needs-owner` (a builder PR, or an issue,
+  here or in octopush-web), website PRs the web review approved (`merge web#N`) and API PRs to
+  merge. An item that also carries `owner-decision` is listed under **Needs you** only, and an
+  `owner-decision` idea is never numbered in the digest (not among the new ideas, not under
+  "Still waiting from earlier digests", never resurfaced), so no `N yes` can answer it.
+
 One instruction per line (or several on one line), Spanish or English, accents optional:
 
 - `1 sí` · `2 no` · `3 aún no` (`yes`, `later`, `luego`…; `1, 4 y 6 sí — a note` too) → the idea
@@ -590,16 +605,22 @@ One instruction per line (or several on one line), Spanish or English, accents o
   month).
 - `promote 0.4.91` → starts `promote.yml` for that beta; GitHub asks you to approve it (the
   `stable` environment), then it ships to every user.
-- `idea: …` → files your own idea; the next digest estimates it.
+- `idea: …` → files an idea (labels `proposal`, `idea`, `digest-idea`); the next digest estimates
+  it.
 - `merge web#12` → merges a website PR the web review approved (merging publishes it at the next
-  deploy window). Approved ones are listed under **Needs you**. The script first re-checks, on the
-  PR's current head: opened by the web builder from a branch of octopush-web into `main`, labelled
-  `agent`, CI green, the web review's approval on that exact commit, no human-only path, no
-  conflicts — otherwise it replies with the reasons and merges nothing. API PRs: merge them yourself
-  on GitHub; `merge api#5` replies with the link and the checks.
+  deploy window). Approved ones are listed under **The PM decides**. The script first re-checks,
+  on the PR's current head: opened by the web builder from a branch of octopush-web into `main`,
+  labelled `agent`, CI green, the web review's approval on that exact commit, no human-only path,
+  no conflicts — otherwise it replies with the reasons and merges nothing. API PRs: merge them on
+  GitHub; `merge api#5` replies with the link and the checks.
 
-Only your comments count, and the reply echoes what was applied — including your notes — so a
-misread shows at once.
+Only comments from your account (yours, or the PM's under VISION.md §8) are answers, and the
+reply echoes what was applied — including the notes — so a misread shows at once. `answers.mjs`
+can't tell the PM's comments from yours, so its notes on the issues name neither ("Approved in
+<digest>", "Declined in …", "Parked as later in …", "merged from the digest"), and the PM never
+writes `promote <version>`, never approves the `stable` environment's deployment and never
+answers an `owner-decision` line: that rule and the `stable` environment's required reviewer are
+the guards.
 
 ### Community routines
 

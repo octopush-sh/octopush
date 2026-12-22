@@ -1,10 +1,13 @@
 #!/usr/bin/env node
-// Apply the owner's answers to the ideas digest (VISION.md §9).
+// Apply the answers to the ideas digest (VISION.md §8–§9): the owner's, or the
+// PM's, which it writes from the owner's account for the owner.
 //
 //   answers.mjs check   exit 0 when an open digest has an owner comment not applied yet
 //   answers.mjs apply   apply every unapplied owner comment and reply with a summary
 //
-// Only comments by the owner account count; the script acts as the builder.
+// Only comments by the owner account count (his, or the PM's under VISION.md §8:
+// this script can't tell them apart, so the replies name neither); the script
+// acts as the builder.
 // Grammar (one instruction per line or ';'; case and accents don't matter):
 //   1 yes | 2 no | 3 later        also sí/si/ok/dale, aún no/luego/después/not yet;
 //   1, 4 y 6 sí — una nota        several numbers; text after the verb is a note
@@ -97,8 +100,13 @@ function foldedSlice(original, folded, from, to) {
   return original.slice(Math.max(a, lead), b).trim();
 }
 
+/**
+ * The digest's number → issue map. The builder writes its marker last, so the
+ * last one is taken: text earlier in the body (a title, an estimate) can never
+ * stand in for it, even if it slipped past `sanitize`.
+ */
 export const digestMap = (body) => {
-  const m = /<!-- octopush-digest:(\{.*?\}) -->/.exec(body ?? "");
+  const m = [...String(body ?? "").matchAll(/<!-- octopush-digest:(\{.*?\}) -->/g)].at(-1);
   return m ? JSON.parse(m[1]) : {};
 };
 const appliedIds = (comments) => new Set(comments.flatMap((c) => [...(c.body ?? "").matchAll(/<!-- octopush-applied:(\d+) -->/g)].map((m) => m[1])));
@@ -131,18 +139,18 @@ function applyOne(gh, digest, action, ids, ghFor) {
     if (action.verdict === "yes") {
       gh.send("POST", `repos/${repo}/issues/${n}/labels`, { labels: ["ready"] });
       drop("proposal"); drop("later");
-      gh.send("POST", `repos/${repo}/issues/${n}/comments`, { body: `Approved by the owner in ${link} — the nightly builders will pick it up.${note}` });
+      gh.send("POST", `repos/${repo}/issues/${n}/comments`, { body: `Approved in ${link} — the nightly builders will pick it up.${note}` });
       return `${action.n} → **ready** (${ref})${action.note ? ` — note: “${action.note}”` : ""}`;
     }
     if (action.verdict === "no") {
       gh.send("POST", `repos/${repo}/issues/${n}/labels`, { labels: ["wontfix"] });
-      gh.send("POST", `repos/${repo}/issues/${n}/comments`, { body: `Declined by the owner in ${link}.${note}` });
+      gh.send("POST", `repos/${repo}/issues/${n}/comments`, { body: `Declined in ${link}.${note}` });
       gh.send("PATCH", `repos/${repo}/issues/${n}`, { state: "closed", state_reason: "not_planned" });
       return `${action.n} → closed (${ref})${action.note ? ` — note: “${action.note}”` : ""}`;
     }
     gh.send("POST", `repos/${repo}/issues/${n}/labels`, { labels: ["later"] });
     drop("proposal");
-    gh.send("POST", `repos/${repo}/issues/${n}/comments`, { body: `Parked as **later** by the owner in ${link}; it may come back in a month.${note}` });
+    gh.send("POST", `repos/${repo}/issues/${n}/comments`, { body: `Parked as **later** in ${link}; it may come back in a month.${note}` });
     return `${action.n} → later (${ref})${action.note ? ` — note: “${action.note}”` : ""}`;
   }
   if (action.type === "merge" && action.repo === WEB_REPO && (hasWebToken() || !inActions())) return mergeWeb(ghFor(WEB_REPO), action.n, ids, { appGh: ghFor(APP_REPO) });
@@ -178,8 +186,8 @@ function applyOne(gh, digest, action, ids, ghFor) {
   if (action.type === "idea") {
     const title = action.text.length > 80 ? `${action.text.slice(0, 77)}…` : action.text;
     const i = gh.send("POST", `repos/${APP_REPO}/issues`, {
-      title, labels: ["proposal", "idea", "owner-idea"],
-      body: `${action.text}\n\n_Added by the owner in ${link}. Tomorrow's digest estimates its value, difficulty and time._`,
+      title, labels: ["proposal", "idea", "digest-idea"],
+      body: `${action.text}\n\n_Added in ${link}. Tomorrow's digest estimates its value, difficulty and time._`,
     });
     return `new idea filed: #${i.number}`;
   }
@@ -187,7 +195,8 @@ function applyOne(gh, digest, action, ids, ghFor) {
 }
 
 /**
- * `merge web#N`: the owner's OK for a website PR (merging publishes it). Merged
+ * `merge web#N`: the OK for a website PR from the digest, the owner's or the
+ * PM's (merging publishes it). Merged
  * with `webGh` (the App token in Actions) only after re-checking, on the PR's
  * current head, every rule the review relied on.
  */
@@ -224,7 +233,7 @@ export function closeAppIssues(appGh, pr) {
     let issue;
     try { issue = appGh.get(`repos/${APP_REPO}/issues/${k}`); } catch { continue; }
     if (!issue || issue.pull_request || issue.state !== "open" || !labelsOf(issue).includes(WEB_AREA)) continue;
-    appGh.send("POST", `repos/${APP_REPO}/issues/${k}/comments`, { body: `Done in ${WEB_REPO}#${pr.number}${pr.html_url ? ` (${pr.html_url})` : ""}, merged by the owner.` });
+    appGh.send("POST", `repos/${APP_REPO}/issues/${k}/comments`, { body: `Done in ${WEB_REPO}#${pr.number}${pr.html_url ? ` (${pr.html_url})` : ""}, merged from the digest.` });
     try { appGh.send("DELETE", `repos/${APP_REPO}/issues/${k}/labels/ready`); } catch { /* absent */ }
     appGh.send("PATCH", `repos/${APP_REPO}/issues/${k}`, { state: "closed", state_reason: "completed" });
     out.push(k);
