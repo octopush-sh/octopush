@@ -1260,7 +1260,8 @@ impl Reach {
         let mut cd: Option<bool> = None;
         // After a command that may move the shell where the check can't
         // follow (#1860): relative words still land from the last known
-        // folder, and count by name as well, until a `cd` to a fixed place.
+        // folder, and count by name as well, for the rest of the line: a
+        // later `cd` can fail and leave the shell where that command put it.
         let mut unseen = false;
         let mut segment = 0;
         for (i, w) in words.iter().enumerate() {
@@ -1274,7 +1275,6 @@ impl Reach {
                 }
                 if cd.take().is_some() {
                     cwd = self.home.clone().map(&here);
-                    unseen = false;
                 }
                 unseen |= moves.get(segment) == Some(&Moves::Unseen);
                 segment = w.segment;
@@ -1305,7 +1305,6 @@ impl Reach {
                 let physical = cd == Some(true);
                 cwd = leads.map(|p| here(if physical { resolve(&p).unwrap_or(p) } else { p }));
                 cd = None;
-                unseen &= !(text.starts_with('/') || text == "~" || text.starts_with("~/"));
             }
             // The shell's own `cd`, `pushd` or `popd`, wrappers that run it
             // in the shell unwrapped (#1860, [`shell_moves`]).
@@ -1752,7 +1751,7 @@ const LINK_CAPS: LinkCaps = LinkCaps { entries: 100_000, depth: 64, time: std::t
 fn unplaced_cwd() -> LinkCut {
     LinkCut {
         shown: "a folder the check can't place".to_string(),
-        why: "a cd, pushd, popd, subshell, eval, source or function call before it may have moved it".to_string(),
+        why: "a cd, pushd, popd, subshell or a command the check can't follow before it may have moved it".to_string(),
     }
 }
 
@@ -3709,10 +3708,12 @@ mod tests {
             let c = run(&reach, command).unwrap_or_else(|| panic!("{command} asks"));
             assert!(!c.sensitive && c.reason.contains("outside the workspace"), "{command}: {}", c.reason);
         }
-        // A relative `cd` after it doesn't make the folder known again; one to a fixed place does.
+        // No later `cd` makes the folder known again: a relative one lands
+        // somewhere unknown, and one to a fixed place can fail.
         let c = run(&reach, "source ./x.sh; cd sub && cat .ssh/id_ed25519").expect("still by name");
         assert!(c.sensitive && c.reason.contains("from a folder the check can't place"), "{}", c.reason);
-        assert_eq!(run(&reach, &format!("source ./x.sh; cd {} && cat .env.example.txt", ws.display())).map(|c| c.reason), None);
+        let c = run(&reach, &format!("eval cd; cd {}; cat .ssh/id_ed25519", ws.join("missing").display())).expect("a cd that fails");
+        assert!(c.sensitive && c.reason.contains("from a folder the check can't place"), "{}", c.reason);
     }
 
     #[test]
@@ -4058,7 +4059,7 @@ mod tests {
     #[test]
     fn a_walker_that_follows_links_after_a_cd_asks() {
         let (_d, linked, clean, _ws, plain, _home) = linked_and_plain();
-        let why = "a cd, pushd, popd, subshell, eval, source or function call before it may have moved it";
+        let why = "a cd, pushd, popd, subshell or a command the check can't follow before it may have moved it";
         for reach in [&linked, &clean] {
             for command in [
                 "(cd src); zip -r o.zip .",
