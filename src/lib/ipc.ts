@@ -397,6 +397,29 @@ export interface BlockedAsk {
  *  ("…accepted the recommended defaults (from Mission Control)"). */
 export type AnswerSource = "mission_control";
 
+/** A kind of check, from the command that ran it ("lint" covers type
+ *  checks). Mirrors the Rust `evidence::CheckClass`. */
+export type CheckClass = "test" | "build" | "lint" | "install";
+
+/** The last command of one class a stage attempt ran. Mirrors `evidence::Check`. */
+export interface StageCheck {
+  class: CheckClass;
+  command: string;
+  result: "passed" | "failed" | "timed_out" | "backgrounded";
+  /** How long it ran; null when the journal didn't keep both times. */
+  ms: number | null;
+  /** The stage edited a file after it ran. */
+  beforeEdit: boolean;
+}
+
+/** Mirrors `evidence::Evidence` (#1483). */
+export interface StageEvidence {
+  checks: StageCheck[];
+  /** The artifact claims a class passes: no passing run of it after the
+   *  last edit (`not_run`), or its last run didn't pass (`last_failed`). */
+  unbacked: { class: CheckClass; state: "not_run" | "last_failed" }[];
+}
+
 export interface RunStage {
   id: string;
   runId: string;
@@ -434,6 +457,10 @@ export interface RunStage {
    *  (its result event's `permission_denials`; set by `get_run`; #893).
    *  0/absent = none. Each is in the stage's journal as "refused · …". */
   refusedCalls?: number;
+  /** The checks the stage's last attempt ran and the claims of its artifact
+   *  they don't back, read from its own journal (set by `get_run`; #1483).
+   *  null/absent when it ran none and claimed none. */
+  evidence?: StageEvidence | null;
   /** The context size of the stage's latest top-level assistant message —
    *  input + cache read + cache write, Talk's `contextTokens` (set by
    *  `get_run` and `run://context`; #895). Claude CLI stages only; null/absent

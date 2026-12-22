@@ -21,6 +21,7 @@ import {
   changedByLine,
   changedByTitle,
   loadCrewAttribution,
+  lastTouchEvidence,
   runSnapshots,
   trailerMatcher,
   trailerModels,
@@ -194,6 +195,22 @@ describe("the line and its groups", () => {
       { key: OUTSIDE, label: "outside the crew", files: 1 },
     ]);
     expect(changedByGroups(null)).toEqual([]);
+  });
+});
+
+describe("lastTouchEvidence", () => {
+  const ran = { checks: [], unbacked: [{ class: "test" as const, state: "not_run" as const }] };
+  it("is the evidence of the stage that last changed the diff, not a later reader", () => {
+    const withEvidence = detail([
+      ...LOOPED.stages.map((s) => (s.id === "tst" ? { ...s, evidence: ran } : s)),
+      stage({ id: "rev2", position: 4, role: "review", finishedAt: "2026-12-01T11:30:00Z", diffSnapshot: T1, evidence: null }),
+    ]);
+    expect(lastTouchEvidence(runSnapshots(withEvidence, LOOPED_ITERS, ROLES))).toEqual({ stage: "test", evidence: ran });
+  });
+
+  it("says nothing when that attempt kept no evidence", () => {
+    expect(lastTouchEvidence(runSnapshots(LOOPED, LOOPED_ITERS, ROLES))).toBeNull();
+    expect(lastTouchEvidence([])).toBeNull();
   });
 });
 

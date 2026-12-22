@@ -22,6 +22,8 @@ import { Stepper } from "./controls/Stepper";
 import { ModalShell } from "./ModalShell";
 import { haltCause, isCompactionThrash, isDeferredToolUnavailable, thrashFiles } from "../lib/stageHalt";
 import { ThrashCarry } from "./direct/ThrashCarry";
+import { EvidenceLine } from "./direct/EvidenceLine";
+import { unbackedPrefill } from "../lib/evidence";
 import { formatUsd } from "../lib/cost";
 import { isPlanLimitHalt, planWaitSentence, planWaitWhy } from "../lib/planWait";
 import { useRunsStore } from "../stores/runsStore";
@@ -869,6 +871,13 @@ function DecisionBar({
     setFeedback("");
   }
 
+  // A hand-off that claims a check its journal doesn't back (#1483): the
+  // note asks for the run, editable before it goes.
+  function askForChanges(next: "reject" | "sendback") {
+    setMode(next);
+    if (!failed && !secret && feedback === "") setFeedback(unbackedPrefill(blockedStage.evidence));
+  }
+
   function approveGate() {
     // The comments go with the approve either way; the store hands them to
     // the next stage, or sets them aside when none follows, and keeps them
@@ -1041,11 +1050,11 @@ function DecisionBar({
                 <Button variant="quiet" onClick={requestAbort}>
                   Abort
                 </Button>
-                <Button variant="quiet" onClick={() => setMode("reject")}>
+                <Button variant="quiet" onClick={() => askForChanges("reject")}>
                   {failed ? "Re-run" : "Reject"}
                 </Button>
                 {canSendBack && (
-                  <Button variant="ghost" onClick={() => setMode("sendback")}>
+                  <Button variant="ghost" onClick={() => askForChanges("sendback")}>
                     Send back to {loopTargetRole}
                   </Button>
                 )}
@@ -1111,6 +1120,7 @@ function DecisionBar({
           </div>
         )}
       </FadeSwap>
+      {!failed && !secret && <EvidenceLine evidence={blockedStage.evidence} tour={tourId("direct-gate-evidence")} className="mt-2" />}
       {abortDialog}
     </div>
   );

@@ -39536,3 +39536,205 @@ mod entitlement_vector_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod evidence_tests {
+    use crate::orchestrator::evidence::{
+        claims, classify, current_attempt, from_journal, Check, CheckClass::*, CheckResult, ClaimState, Evidence, Unbacked,
+    };
+    use serde_json::{json, Value};
+
+    fn bash(cmd: &str, at: u64) -> Value {
+        json!({ "kind": "tool", "tool": "Bash", "hint": cmd, "at": at })
+    }
+    fn result(ok: bool, detail: &str, at: u64) -> Value {
+        json!({ "kind": "tool_result", "ok": ok, "detail": detail, "at": at })
+    }
+    fn edit(at: u64) -> Value {
+        json!({ "kind": "tool", "tool": "Edit", "hint": "src/a.ts", "at": at })
+    }
+
+    #[test]
+    fn commands_are_classified_by_what_they_run() {
+        for (cmd, want) in [
+            ("npm test", vec![Test]),
+            ("cd app && pnpm run test:unit 2>&1 | tail -20", vec![Test]),
+            ("npx vitest run src/a.test.ts", vec![Test]),
+            ("timeout 300 cargo test --lib", vec![Test]),
+            ("CI=1 yarn jest", vec![Test]),
+            ("python -m pytest -q", vec![Test]),
+            ("npm run build", vec![Build]),
+            ("cargo build --release", vec![Build]),
+            ("npx tsc --noEmit", vec![Lint]),
+            ("npm run typecheck && npm run lint", vec![Lint]),
+            ("cargo clippy -- -D warnings", vec![Lint]),
+            ("npm ci", vec![Install]),
+            ("npm install && npm run build && npm test", vec![Install, Build, Test]),
+            ("ls -la", vec![]),
+            ("git status", vec![]),
+            ("grep -rn test src", vec![]),
+        ] {
+            assert_eq!(classify(cmd), want, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn an_artifact_claims_only_what_it_says_passes() {
+        assert_eq!(claims("Done. All tests pass and the build succeeds."), vec![Test, Build]);
+        assert_eq!(claims("Lint is clean; it type-checks."), vec![Lint]);
+        assert!(claims("I couldn't run the tests, so I don't know if tests pass.").is_empty());
+        assert!(claims("The build passes locally but tests fail.").is_empty());
+        assert!(claims("Added a parser and its tests.").is_empty());
+    }
+
+    #[test]
+    fn claimed_and_run_is_backed() {
+        let journal = [edit(1), bash("npm test", 2_000), result(true, "41 passed", 43_000)];
+        let ev = from_journal(&journal, "Implemented it. All tests pass.");
+        assert_eq!(
+            ev.checks,
+            vec![Check { class: Test, command: "npm test".into(), result: CheckResult::Passed, ms: Some(41_000), before_edit: false }]
+        );
+        assert!(ev.unbacked.is_empty(), "{ev:?}");
+    }
+
+    #[test]
+    fn claimed_but_never_run_is_marked() {
+        let journal = [edit(1), json!({ "kind": "text", "text": "Done." })];
+        let ev = from_journal(&journal, "Tests pass and the build succeeds.");
+        assert!(ev.checks.is_empty());
+        assert_eq!(
+            ev.unbacked,
+            vec![Unbacked { class: Test, state: ClaimState::NotRun }, Unbacked { class: Build, state: ClaimState::NotRun }]
+        );
+    }
+
+    #[test]
+    fn a_run_before_the_last_edit_does_not_back_the_claim() {
+        let before = [bash("npm test", 1), result(true, "ok", 2), edit(3)];
+        let ev = from_journal(&before, "Tests pass.");
+        assert!(ev.checks[0].before_edit);
+        assert_eq!(ev.unbacked, vec![Unbacked { class: Test, state: ClaimState::NotRun }]);
+
+        let after = [edit(1), bash("npm test", 2), result(true, "ok", 3)];
+        let ev = from_journal(&after, "Tests pass.");
+        assert!(!ev.checks[0].before_edit);
+        assert!(ev.unbacked.is_empty());
+    }
+
+    #[test]
+    fn a_claim_after_a_failed_last_run_is_marked() {
+        let journal = [
+            bash("npm test", 1),
+            result(true, "ok", 2),
+            edit(3),
+            bash("npm test", 4),
+            result(false, "1 failed", 5),
+        ];
+        let ev = from_journal(&journal, "All tests pass.");
+        assert_eq!(ev.checks[0].result, CheckResult::Failed);
+        assert_eq!(ev.unbacked, vec![Unbacked { class: Test, state: ClaimState::LastFailed }]);
+        // No claim, no mark: the failed run is still on the line.
+        let ev = from_journal(&journal, "I changed the parser.");
+        assert!(ev.unbacked.is_empty());
+        assert_eq!(ev.checks.len(), 1);
+    }
+
+    #[test]
+    fn timed_out_and_backgrounded_runs_are_told_apart() {
+        let journal = [
+            bash("npm test", 1),
+            result(false, "Command timed out after 2m 0.0s", 2),
+            bash("npm run build", 3),
+            result(true, "Command running in background with ID: b1", 4),
+        ];
+        let ev = from_journal(&journal, "Tests pass. Build succeeds.");
+        assert_eq!(ev.checks[0].result, CheckResult::TimedOut);
+        assert_eq!(ev.checks[1].result, CheckResult::Backgrounded);
+        assert_eq!(
+            ev.unbacked,
+            vec![Unbacked { class: Test, state: ClaimState::LastFailed }, Unbacked { class: Build, state: ClaimState::NotRun }]
+        );
+    }
+
+    #[test]
+    fn results_pair_with_their_calls_across_sub_agents_and_other_tools() {
+        let journal = [
+            json!({ "kind": "tool", "tool": "Read", "hint": "a.ts" }),
+            bash("cargo test", 1),
+            json!({ "kind": "tool", "tool": "Bash", "hint": "npm run lint", "parent": "agent_1" }),
+            json!({ "kind": "tool_result", "ok": false, "detail": "3 problems", "parent": "agent_1" }),
+            result(true, "contents", 2),
+            result(true, "test result: ok", 9),
+        ];
+        let ev = from_journal(&journal, "");
+        let of = |c| ev.checks.iter().find(|k| k.class == c).map(|k| k.result);
+        assert_eq!(of(Test), Some(CheckResult::Passed));
+        assert_eq!(of(Lint), Some(CheckResult::Failed));
+        assert_eq!(ev.checks[0].ms, Some(8));
+    }
+
+    #[test]
+    fn codex_and_api_stages_read_the_same_way() {
+        // Codex: `run_command` / `edit_file` from its `item.*` events.
+        let codex = [
+            json!({ "kind": "tool", "tool": "edit_file", "hint": "src/lib.rs" }),
+            json!({ "kind": "tool", "tool": "run_command", "hint": "cargo test" }),
+            json!({ "kind": "tool_result", "ok": true, "detail": "ok" }),
+        ];
+        assert!(from_journal(&codex, "Tests pass.").unbacked.is_empty());
+        // API: the text reads fine, the exit status says it failed.
+        let api = [
+            json!({ "kind": "tool", "tool": "run_command", "hint": "npm test" }),
+            json!({ "kind": "tool_result", "ok": true, "detail": "FAIL src/a.test.ts", "exitOk": false }),
+        ];
+        assert_eq!(from_journal(&api, "Tests pass.").unbacked, vec![Unbacked { class: Test, state: ClaimState::LastFailed }]);
+    }
+
+    #[test]
+    fn only_the_latest_attempt_counts() {
+        let rows: Vec<String> = [
+            bash("npm test", 1),
+            result(true, "ok", 2),
+            json!({ "kind": "reset" }),
+            json!({ "kind": "text", "text": "again" }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect();
+        let entries = current_attempt(&rows);
+        assert_eq!(entries, vec![json!({ "kind": "text", "text": "again" })]);
+        assert_eq!(from_journal(&entries, "Tests pass.").unbacked, vec![Unbacked { class: Test, state: ClaimState::NotRun }]);
+        assert!(from_journal(&entries, "").is_empty());
+    }
+
+    #[test]
+    fn the_sink_stamps_tool_entries_and_get_run_reads_the_evidence_back() {
+        use crate::orchestrator::events::EventSink;
+        use crate::orchestrator::live::RUN_LOG_EVENT;
+        use crate::orchestrator::persist::PersistingSink;
+        use std::sync::Arc;
+        struct Null;
+        impl EventSink for Null {
+            fn emit(&self, _: &str, _: Value) {}
+        }
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = Arc::new(parking_lot::Mutex::new(crate::db::Db::open(tmp.path()).unwrap()));
+        let sink = PersistingSink::new(Arc::new(Null), Arc::clone(&db));
+        let emit = |entry: Value| sink.emit(RUN_LOG_EVENT, json!({ "runId": "r1", "stageId": "s1", "entry": entry }));
+        emit(json!({ "kind": "tool", "tool": "Bash", "hint": "npm test" }));
+        emit(json!({ "kind": "tool_result", "ok": true, "detail": "ok" }));
+        emit(json!({ "kind": "text", "text": "done" }));
+        let rows = db.lock().list_stage_log("s1").unwrap();
+        let parsed: Vec<Value> = rows.iter().map(|r| serde_json::from_str(r).unwrap()).collect();
+        assert!(parsed[0]["at"].is_u64() && parsed[1]["at"].is_u64(), "{parsed:?}");
+        assert!(parsed[2].get("at").is_none(), "only tool entries are stamped");
+        let ev = from_journal(&current_attempt(&rows), "Tests pass.");
+        assert!(ev.unbacked.is_empty() && ev.checks[0].ms.is_some(), "{ev:?}");
+        let json = serde_json::to_value(&ev).unwrap();
+        assert_eq!(json["checks"][0]["class"], "test");
+        assert_eq!(json["checks"][0]["beforeEdit"], false);
+        let back: Evidence = serde_json::from_value(json).unwrap();
+        assert_eq!(back, ev);
+    }
+}

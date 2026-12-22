@@ -33,6 +33,7 @@ import { isPlanWaiting, planLimitedStage, planWaitLine } from "../lib/planWait";
 import { lastActivity } from "../lib/liveLine";
 import { claudeWaitReason, claudeWaitingCopy, claudeWaitingSentence, type ClaudeWaitReason } from "../lib/claudeWaiting";
 import { stageTitle } from "../lib/stageMeta";
+import { runContradiction } from "../lib/evidence";
 import { formatUsd } from "../lib/cost";
 import { OverlayRoom, RoomClose, RoomHeader } from "./primitives/OverlayRoom";
 import { WINDOW_CONTROLS_ROOM } from "../lib/windowControls";
@@ -1009,7 +1010,7 @@ function CrewCard({
       <MicroTrack stages={stages} />
 
       {/* Row 4 — the live slot: ticker / gate / halt / savings. */}
-      <LiveSlot run={run} band={band} gate={gateStage} failed={failedStage} stalled={stalled} running={runningStage} />
+      <LiveSlot run={run} band={band} gate={gateStage} failed={failedStage} stalled={stalled} running={runningStage} stages={stages} />
 
       {/* A question-block (not a gate) can be answered on-card with the crew's
           own recommended defaults; anything else goes to the full form. */}
@@ -1050,6 +1051,7 @@ function LiveSlot({
   failed,
   stalled,
   running,
+  stages,
 }: {
   run: Run;
   band: Band;
@@ -1057,6 +1059,7 @@ function LiveSlot({
   failed?: RunStage;
   stalled: boolean;
   running?: RunStage;
+  stages: RunStage[];
 }) {
   const entries = useRunsStore((s) => (running ? s.liveByStage[running.id] : undefined));
 
@@ -1106,13 +1109,22 @@ function LiveSlot({
     ? "Paused by your Claude plan — it continues the same session once the window resets"
     : undefined;
   const signIn = band === "needs-you" && !stalled && !!failed && isSignInExpired(failed.error);
+  // A settled crew whose hand-off claims a check its journal doesn't back
+  // (#1483): said after the epitaph, in rouge.
+  const claim = band === "settled" ? runContradiction(stages) : null;
   return (
     <span
       className={`block h-4 truncate text-[12px] leading-4 ${cls}`}
-      title={planTitle ?? (text || undefined)}
+      title={planTitle ?? ([text, claim].filter(Boolean).join(" · ") || undefined)}
       data-tour={planTitle ? "mission-control-plan-wait" : signIn ? tourId("mission-control-sign-in") : undefined}
     >
       {text}
+      {claim && (
+        <span data-tour="mission-control-card-evidence" className="octo-fade-in text-octo-rouge">
+          {" · "}
+          {claim}
+        </span>
+      )}
     </span>
   );
 }

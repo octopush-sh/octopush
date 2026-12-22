@@ -362,6 +362,17 @@ describe("StageFocus live journal", () => {
     expect(screen.queryByText(/tool calls? refused/)).not.toBeInTheDocument();
   });
 
+  it("puts what the stage ran above its hand-off, and hides it while it runs again (#1483)", () => {
+    const artifact = JSON.stringify({ kind: "diff", text: "Tests pass." });
+    const evidence = { checks: [], unbacked: [{ class: "test" as const, state: "not_run" as const }] };
+    const { container, rerender } = render(
+      <StageFocus stage={{ ...baseStage, status: "done", artifact, evidence }} workspacePath="/tmp" />,
+    );
+    expect(container.querySelector('[data-tour="direct-focus-evidence"]')).toHaveTextContent("tests — claimed, not run");
+    rerender(<StageFocus stage={{ ...baseStage, status: "running", artifact, evidence }} workspacePath="/tmp" />);
+    expect(container.querySelector('[data-tour="direct-focus-evidence"]')).toBeNull();
+  });
+
   it("hides a previous attempt's refused count while the stage runs again or an abort cut it (#893)", () => {
     const { rerender } = render(
       <StageFocus stage={{ ...baseStage, status: "running", refusedCalls: 3 }} workspacePath="/tmp" />,

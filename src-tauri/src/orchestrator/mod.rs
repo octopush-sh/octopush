@@ -8,6 +8,7 @@ pub mod cli_runner;
 pub mod cost;
 pub mod crew_report;
 pub mod events;
+pub mod evidence;
 pub mod first_build;
 pub mod launch;
 pub mod git_baseline;
@@ -1694,6 +1695,14 @@ impl Orchestrator {
             &stage.id,
             crate::orchestrator::cli_runner::refused_total(&outcome.cli.refused_calls),
         )?;
+        // The checks the attempt ran and the claims of its artifact they
+        // don't back (#1483), from its own journal. `None` clears an
+        // earlier attempt's. Never fails the stage.
+        let rows = self.db.lock().list_stage_log(&stage.id).unwrap_or_default();
+        let entries = crate::orchestrator::evidence::current_attempt(&rows);
+        let evidence = crate::orchestrator::evidence::from_journal(&entries, &outcome.artifact.text);
+        let evidence = (!evidence.is_empty()).then(|| serde_json::to_string(&evidence).ok()).flatten();
+        let _ = self.db.lock().set_run_stage_evidence(&stage.id, evidence.as_deref());
         // Part of the spend is unknown even if the stage finished (a failed
         // Codex resume before its fresh fallback) — flag it like an error
         // that carries the marker (that path flags and journals it itself).

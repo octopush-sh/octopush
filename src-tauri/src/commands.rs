@@ -3361,7 +3361,7 @@ pub async fn get_run(
     state: State<'_, AppState>,
     run_id: String,
 ) -> AppResult<serde_json::Value> {
-    let (run, stages, unreported, ran, refused, (contexts, compacts), posture, first_build, journal, ends_with, earlier_loops) = {
+    let (run, stages, unreported, ran, (refused, evidence), (contexts, compacts), posture, first_build, journal, ends_with, earlier_loops) = {
         let db = state.db.lock();
         let run = db.get_run(&run_id)?;
         let first_build = match &run {
@@ -3381,7 +3381,7 @@ pub async fn get_run(
             db.list_run_stages(&run_id)?,
             db.usage_unreported_stage_ids(&run_id)?,
             db.ran_models(&run_id)?,
-            db.refused_call_counts(&run_id)?,
+            (db.refused_call_counts(&run_id)?, db.stage_evidence(&run_id)?),
             (db.stage_contexts(&run_id)?, db.stage_compact_points(&run_id)?),
             db.run_posture(&run_id)?,
             first_build,
@@ -3411,6 +3411,10 @@ pub async fn get_run(
                     ran.get(&s.id).map_or(serde_json::Value::Null, |m| serde_json::Value::String(m.clone())),
                 );
                 obj.insert("refusedCalls".into(), serde_json::Value::from(refused.get(&s.id).copied().unwrap_or(0)));
+                // The checks its last attempt ran and the claims they don't
+                // back (#1483); null when it ran none and claimed none.
+                let ev = evidence.get(&s.id).and_then(|e| serde_json::from_str::<serde_json::Value>(e).ok());
+                obj.insert("evidence".into(), ev.unwrap_or(serde_json::Value::Null));
                 // A Claude CLI stage's latest context reading (#895); null
                 // before its first message, for Codex/API stages, and (window)
                 // for a model the catalog doesn't list.

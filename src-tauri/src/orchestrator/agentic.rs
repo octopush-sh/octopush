@@ -1282,7 +1282,7 @@ pub async fn run_agentic_loop_billed(
                 _ => None,
             };
             let denied = denial.is_some();
-            let (result, _, refused) = if let Some(msg) = denial {
+            let (result, exit_ok, refused) = if let Some(msg) = denial {
                 (msg, false, None)
             } else if let Some(refusal) = blind {
                 (refusal, false, None)
@@ -1321,7 +1321,14 @@ pub async fn run_agentic_loop_billed(
             if let Some(action) = refused {
                 emitter.emit_raw_entry(crate::orchestrator::first_build::refused_entry(&action));
             }
-            emitter.tool_result(!denied && !crate::orchestrator::live::looks_like_error(&result), &crate::orchestrator::live::summarize(&result));
+            let ok = !denied && !crate::orchestrator::live::looks_like_error(&result);
+            let detail = crate::orchestrator::live::summarize(&result);
+            if u.name == "run_command" {
+                // The exit status too, for the stage's evidence (#1483).
+                emitter.emit_raw_entry(serde_json::json!({ "kind": "tool_result", "ok": ok, "detail": detail, "exitOk": exit_ok }));
+            } else {
+                emitter.tool_result(ok, &detail);
+            }
             // The journal keeps the FULL result as evidence; only the copy fed
             // back to the model is capped, to bound input-token growth.
             out.tool_calls.push(ToolCallLog {

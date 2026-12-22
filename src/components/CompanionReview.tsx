@@ -31,6 +31,8 @@ import { useReviewSource } from "../stores/reviewSourceStore";
 import { useReviewUnshown } from "../stores/reviewUnshownStore";
 import { useChangedBy } from "../stores/changedByStore";
 import { OUTSIDE } from "../lib/changedBy";
+import { EvidenceLine } from "./direct/EvidenceLine";
+import { tourId } from "../lib/tour/ids";
 import { baseName, commitCount } from "../lib/reviewSource";
 import { Reveal } from "./primitives/Reveal";
 import { collisionTone, useWorkspaceCollisions } from "./CollisionMark";
@@ -127,6 +129,8 @@ export function toReviewText(toReview: number, reading: number, empty: number): 
 export function ChangedBy({ workspaceId }: { workspaceId: string }) {
   const current = useChangedBy((s) => s.shownByWs[workspaceId]);
   const picked = useChangedBy((s) => s.filterByWs[workspaceId] ?? null);
+  // What the stage that last changed the diff ran (#1483).
+  const touch = useChangedBy((s) => s.dataByWs[workspaceId]?.data.lastTouch ?? null);
   const open = !!current && current.length > 0;
   const [shown, setShown] = useState(current);
   useEffect(() => {
@@ -161,6 +165,9 @@ export function ChangedBy({ workspaceId }: { workspaceId: string }) {
             <p className="octo-fade-in mt-1.5 text-[12px] leading-snug text-octo-mute">
               Showing {filter.files} of {total} file{total !== 1 ? "s" : ""}.
             </p>
+          )}
+          {touch && (
+            <EvidenceLine evidence={touch.evidence} stage={touch.stage} tour={tourId("review-companion-evidence")} className="mt-1.5" />
           )}
         </Section>
       )}

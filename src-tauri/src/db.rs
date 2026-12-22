@@ -986,6 +986,10 @@ impl Db {
         // whose tool is gone (`CLAUDE_CODE_DROP_UNAVAILABLE_DEFERRED_TOOL`).
         // Set by the Drop-the-call action, cleared when the run starts.
         add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN drop_deferred_pending INTEGER NOT NULL DEFAULT 0")?;
+        // #1483: the checks the stage's last attempt ran and the claims its
+        // artifact makes that they don't back (`evidence::Evidence`, JSON).
+        // NULL when it ran none and claimed none.
+        add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN evidence TEXT")?;
         self.conn.execute_batch(
             "UPDATE pipelines SET updated_at = created_at WHERE updated_at IS NULL;
              UPDATE roles SET updated_at = created_at WHERE updated_at IS NULL;",
@@ -9113,6 +9117,25 @@ impl Db {
         Ok(())
     }
 
+    /// Record the evidence of a stage's attempt (#1483); `None` clears an
+    /// earlier attempt's.
+    pub fn set_run_stage_evidence(&self, stage_id: &str, evidence: Option<&str>) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE run_stages SET evidence = ?2 WHERE id = ?1",
+            params![stage_id, evidence],
+        )?;
+        Ok(())
+    }
+
+    /// The run's stages with evidence: stage id → its JSON.
+    pub fn stage_evidence(&self, run_id: &str) -> AppResult<std::collections::HashMap<String, String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, evidence FROM run_stages WHERE run_id = ?1 AND evidence IS NOT NULL")?;
+        let rows = stmt.query_map(params![run_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
     /// The run's stages whose last attempt had tool calls refused: stage id →
     /// how many.
     pub fn refused_call_counts(&self, run_id: &str) -> AppResult<std::collections::HashMap<String, u32>> {
@@ -9607,7 +9630,7 @@ impl Db {
             "UPDATE run_stages
              SET status = 'pending', artifact = NULL, error = NULL,
                  started_at = NULL, finished_at = NULL, diff_snapshot = NULL,
-                 blocked_questions = NULL, secret_hold = NULL, ran_model = NULL, inference_geo = NULL, refused_calls = 0,
+                 blocked_questions = NULL, secret_hold = NULL, ran_model = NULL, inference_geo = NULL, refused_calls = 0, evidence = NULL,
                  context_tokens = NULL, context_window = NULL, context_compact_at = NULL,
                  input_tokens = 0, output_tokens = 0, cost_usd = 0, feedback = ?2
              WHERE id = ?1",
