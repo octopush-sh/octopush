@@ -749,11 +749,11 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
               <p
                 data-tour="direct-launcher-codex-read-only"
                 data-testid="launcher-codex-read-only"
-                title="Codex's own read-only sandbox can't run inside Octopush's sandbox, so this stage would fail when it starts. The run can still begin."
+                title={codexReadOnlyLine.title}
                 className={`octo-rise-in ${NOTE} text-octo-warning`}
               >
                 <AlertTriangle size={14} aria-hidden className="mt-px shrink-0" />
-                {codexReadOnlyLine}
+                {codexReadOnlyLine.text}
               </p>
             )}
             {repoHooks && (

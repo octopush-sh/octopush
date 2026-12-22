@@ -293,42 +293,55 @@ describe("codexReadOnlySandboxNote", () => {
     { key: "ship", artifactKind: "note", environment: "action" },
   ];
   const note = "A read-only Codex stage can't run in a sandboxed mission yet. Give this stage a Claude model.";
+  const escalationNote = "A read-only stage escalates onto Codex, which can't run read-only in a sandboxed mission. Pick a Claude escalation model.";
   const stages = [
     { position: 0, role: "implement", substrate: "cli", agentModel: "gpt-5-codex" },
     { position: 1, role: "code_review", substrate: "cli", agentModel: "gpt-5-codex" },
   ];
+  const text = (...args: Parameters<typeof codexReadOnlySandboxNote>) => codexReadOnlySandboxNote(...args)?.text ?? null;
 
   it("warns for a read-only Codex stage in a sandboxed or readonly mission", () => {
-    expect(codexReadOnlySandboxNote(stages, {}, roles, "sandbox", "worktree")).toBe(note);
-    expect(codexReadOnlySandboxNote(stages, {}, roles, "none", "readonly")).toBe(note);
+    expect(text(stages, {}, roles, "sandbox", "worktree")).toBe(note);
+    expect(text(stages, {}, roles, "none", "readonly")).toBe(note);
+    expect(codexReadOnlySandboxNote(stages, {}, roles, "sandbox", null)?.title).toContain("would fail when it starts");
     // A launcher override onto Codex counts.
     const claudeReview = [stages[0], { ...stages[1], agentModel: "claude-sonnet-5-5" }];
-    expect(codexReadOnlySandboxNote(claudeReview, {}, roles, "sandbox", null)).toBeNull();
-    expect(codexReadOnlySandboxNote(claudeReview, { 1: "gpt-5" }, roles, "sandbox", null)).toBe(note);
+    expect(text(claudeReview, {}, roles, "sandbox", null)).toBeNull();
+    expect(text(claudeReview, { 1: "gpt-5" }, roles, "sandbox", null)).toBe(note);
   });
 
   it("stays quiet outside a sandboxed mission, for writers, API stages and Claude models", () => {
-    expect(codexReadOnlySandboxNote(stages, {}, roles, "none", "worktree")).toBeNull();
-    expect(codexReadOnlySandboxNote(stages, {}, roles, null, null)).toBeNull();
-    expect(codexReadOnlySandboxNote(stages.slice(0, 1), {}, roles, "sandbox", null)).toBeNull();
-    expect(codexReadOnlySandboxNote([{ ...stages[1], substrate: "api" }], {}, roles, "sandbox", null)).toBeNull();
-    expect(codexReadOnlySandboxNote(stages, { 1: "claude-opus-5-5" }, roles, "sandbox", null)).toBeNull();
-    expect(codexReadOnlySandboxNote(stages, {}, [], "sandbox", null)).toBeNull();
+    expect(text(stages, {}, roles, "none", "worktree")).toBeNull();
+    expect(text(stages, {}, roles, null, null)).toBeNull();
+    expect(text(stages.slice(0, 1), {}, roles, "sandbox", null)).toBeNull();
+    expect(text([{ ...stages[1], substrate: "api" }], {}, roles, "sandbox", null)).toBeNull();
+    expect(text(stages, { 1: "claude-opus-5-5" }, roles, "sandbox", null)).toBeNull();
+    expect(text(stages, {}, [], "sandbox", null)).toBeNull();
   });
 
-  it("warns for a read-only stage that escalates onto Codex (#979)", () => {
+  it("asks for a Claude escalation model when only the escalation runs on Codex (#979)", () => {
     const claudeReview = [{ ...stages[1], agentModel: "claude-sonnet-5-5", escalateModel: "gpt-5.5" }];
-    expect(codexReadOnlySandboxNote(claudeReview, {}, roles, "sandbox", null)).toBe(note);
-    expect(codexReadOnlySandboxNote([{ ...claudeReview[0], escalateModel: "claude-opus-5-5" }], {}, roles, "sandbox", null)).toBeNull();
-    expect(codexReadOnlySandboxNote([{ ...claudeReview[0], escalateModel: null }], {}, roles, "sandbox", null)).toBeNull();
+    const got = codexReadOnlySandboxNote(claudeReview, {}, roles, "sandbox", null);
+    expect(got?.text).toBe(escalationNote);
+    expect(got?.title).toContain("would fail if it escalates");
+    expect(text(claudeReview, {}, roles, "none", "readonly")).toBe(escalationNote);
+    expect(text([{ ...claudeReview[0], escalateModel: "claude-opus-5-5" }], {}, roles, "sandbox", null)).toBeNull();
+    expect(text([{ ...claudeReview[0], escalateModel: null }], {}, roles, "sandbox", null)).toBeNull();
+    expect(text(claudeReview, {}, roles, "none", "worktree")).toBeNull();
+    // The stage's own model on Codex wins: the stage fails when it starts.
+    expect(text([{ ...claudeReview[0], agentModel: "gpt-5-codex" }], {}, roles, "sandbox", null)).toBe(note);
+    expect(text(claudeReview, { 1: "gpt-5" }, roles, "sandbox", null)).toBe(note);
+    // So does another read-only stage of the crew on Codex.
+    expect(text([...claudeReview, { ...stages[1], position: 2 }], {}, roles, "sandbox", null)).toBe(note);
   });
 
   it("answers each case as the backend's refusal does, by the shared fixture (#979)", () => {
     for (const c of refusalFixtures.cases) {
       const stage = { position: 0, role: "r", substrate: c.substrate, agentModel: c.model, escalateModel: c.escalateModel };
       const known = c.artifactKind && c.environment ? [{ key: "r", artifactKind: c.artifactKind, environment: c.environment }] : [];
-      const got = codexReadOnlySandboxNote([stage], {}, known, c.execIsolation, c.gitIsolation);
-      expect(got, c.name).toBe(c.refused ? note : null);
+      const got = text([stage], {}, known, c.execIsolation, c.gitIsolation);
+      const expected = !c.refused ? null : runsOnClaudeCode(c.model) ? escalationNote : note;
+      expect(got, c.name).toBe(expected);
     }
   });
 });
