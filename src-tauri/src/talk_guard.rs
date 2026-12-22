@@ -1131,7 +1131,8 @@ impl Reach {
     /// against the disk ([`glob_paths`]), and a `cd` followed the way bash
     /// does (logically; `cd -P` physically). `$PWD`, `${PWD}`, `$(pwd)`,
     /// `` `pwd` `` and `~+` are where the command stands, or every place it
-    /// stood once a `cd` or subshell may have moved it (#1843). Each path is
+    /// stood once a `cd` or subshell may have moved it (#1843); one past
+    /// [`MAX_PWD_EXPANSIONS`] or [`MAX_PWD_WORD`] asks ([`unexpanded`]). Each path is
     /// resolved and placed like a file tool's ([`Reach::reached`]).
     ///
     /// A credentials location asks, Deny leading (`sensitive`), and so does a
@@ -1260,8 +1261,15 @@ impl Reach {
         let mut cwd = Some(here(start.to_path_buf()));
         // Every place the command stood, where `$PWD` may be once a `cd`,
         // `pushd`, `popd` or subshell came before it (#1843): a `cd` may
-        // fail, or end with its subshell.
+        // fail, or end with its subshell. Each place once, so a line that
+        // goes back to a folder doesn't reach [`MAX_PWD_EXPANSIONS`].
         let mut stood = vec![start.to_path_buf()];
+        let mut held: HashSet<PathBuf> = HashSet::from([start.to_path_buf()]);
+        let mut stand = |stood: &mut Vec<PathBuf>, place: Option<PathBuf>| {
+            if let Some(p) = place.filter(|p| held.insert(p.clone())) {
+                stood.push(p);
+            }
+        };
         let code = code_strings(&words);
         let mut cd: Option<bool> = None;
         let mut segment = 0;
@@ -1277,7 +1285,7 @@ impl Reach {
                 segment = w.segment;
                 if cd.take().is_some() {
                     cwd = self.home.clone().map(&here);
-                    stood.extend(self.home.clone());
+                    stand(&mut stood, self.home.clone());
                 }
             }
             let text = unescape(&w.pattern);
@@ -1325,9 +1333,11 @@ impl Reach {
                     }
                     let marks = form.matches(crate::chat_engine::PWD_MARK).count();
                     let longest = places.iter().map(|p| p.as_os_str().len()).max().unwrap_or(0);
-                    // Past the caps it isn't expanded: it counts as written.
+                    // Past the caps it isn't expanded: it is read as written,
+                    // and then asks, since where it leads is unknown.
                     let mut found = (None, None);
-                    if marks * places.len() > MAX_PWD_EXPANSIONS || form.len() + marks * longest > MAX_PWD_WORD {
+                    let capped = marks * places.len() > MAX_PWD_EXPANSIONS || form.len() + marks * longest > MAX_PWD_WORD;
+                    if capped {
                         found = self.scan_word(w, &unflagged(text.clone()), lands, ctx, strings, scan);
                     } else {
                         for place in &places {
@@ -1346,6 +1356,10 @@ impl Reach {
                     // sources): a credentials name in it asks, as on main.
                     match found.0.or_else(|| named_credential(&w.pattern, &w.spliced)) {
                         Some(hit) => (Some(hit), None),
+                        None if capped => {
+                            unexpanded(w, scan);
+                            (None, None)
+                        }
                         None => (None, found.1),
                     }
                 }
@@ -1358,7 +1372,7 @@ impl Reach {
                 // `cd -P` stands where the link leads; plain `cd` on its name.
                 let physical = cd == Some(true);
                 cwd = leads.map(|p| here(if physical { resolve(&p).unwrap_or(p) } else { p }));
-                stood.extend(cwd.as_ref().map(|c| c.logical.clone()));
+                stand(&mut stood, cwd.as_ref().map(|c| c.logical.clone()));
                 cd = None;
             }
             if w.role == WordRole::Program {
@@ -1718,9 +1732,44 @@ const MAX_BRACE_WORDS: usize = 64;
 
 /// A `$PWD` word is expanded (#1843) at most this many times in all (its
 /// spellings by the places it may stand), and only while it stays this
-/// short; past either it counts as written, by name.
+/// short; past either it isn't expanded and asks ([`unexpanded`]), Deny
+/// first when it names a credentials location.
 const MAX_PWD_EXPANSIONS: usize = 64;
 const MAX_PWD_WORD: usize = 4096;
+
+/// How much of a word [`unexpanded`] shows in its card's reason.
+const UNEXPANDED_SHOWN_MAX: usize = 80;
+
+/// Note in `scan` a `$PWD`, `$(pwd)` or `~+` word past [`MAX_PWD_EXPANSIONS`]
+/// or [`MAX_PWD_WORD`] that names no credentials location (#1843): where it
+/// leads is unknown, so the command asks, as an ordinary outside path, with
+/// no grant offered or honoured. It takes the place of an earlier path that
+/// would have offered one.
+fn unexpanded(w: &CommandWord, scan: &mut Scan) {
+    let mut shown = unescape(&w.pattern);
+    if shown.len() > UNEXPANDED_SHOWN_MAX {
+        shown = format!("{}\u{2026}", crate::chat_engine::truncate_char_safe(&shown, UNEXPANDED_SHOWN_MAX));
+    }
+    let hit = Reached {
+        real: PathBuf::from(&shown),
+        shown,
+        place: "where the check couldn't expand it",
+        why: Some(format!(
+            "it names where the command stands more often, or in a longer word, than the check expands \
+             (over {MAX_PWD_EXPANSIONS} expansions or {MAX_PWD_WORD} characters)"
+        )),
+        sensitive: false,
+        deep: false,
+        folder: None,
+        read: !w.writes,
+        exec: false,
+        config: false,
+    };
+    scan.ungrantable = true;
+    if scan.outside.as_ref().is_none_or(|r| r.folder.is_some()) {
+        scan.outside = Some(hit);
+    }
+}
 
 /// What splits one word of code or prose into the paths it may hold.
 const WORD_BREAKS: &str = "()'\"`;=:|<>";
@@ -3652,12 +3701,42 @@ mod tests {
         ] {
             assert_eq!(run(&reach, command), None, "{command}");
         }
-        // A word too long to expand counts as written, at once.
+        // A word too long to expand isn't expanded: it asks at once, with no
+        // grant, and a credentials name in it still leads with Deny.
+        let unexpanded = |c: &ToolCard| !c.sensitive && c.grant.is_none() && c.reason.contains("where the check couldn't expand it");
         let long = format!("echo \"{}\"", "$PWD".repeat(10_000));
         let started = std::time::Instant::now();
-        assert_eq!(run(&reach, &long), None);
+        let c = run(&reach, &long).expect("a word too long to expand asks");
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
-        assert!(run(&reach, &format!("cat \"{}/.ssh/id_rsa\"", "$PWD".repeat(10_000))).is_some_and(|c| c.sensitive));
+        assert!(unexpanded(&c), "{}", c.reason);
+        assert!(run(&reach, &format!("cat \"{}/.ssh/id_rsa\"", "$PWD".repeat(10_000))).is_some_and(|c| c.sensitive && c.grant.is_none()));
+        // Padding a word past the cap doesn't let it reach the secrets unseen.
+        let providers = "../../../providers.json";
+        let padded = format!("cat \"$PWD/{}{providers}\"", "./".repeat(2_100));
+        assert!(padded.len() > MAX_PWD_WORD);
+        let c = run(&reach, &padded).expect("a padded word asks");
+        assert!(unexpanded(&c), "{}", c.reason);
+        // A folder the line goes back to counts once: after 64 `cd .` it
+        // stood in one place, so the word is expanded and judged.
+        let back = "cd .; ".repeat(64);
+        let c = run(&reach, &format!("{back}cat \"$PWD/{providers}\"")).expect("64 cd . then $PWD asks");
+        assert!(c.sensitive && c.grant.is_none() && c.reason.contains(".octopush"), "{}", c.reason);
+        assert_eq!(run(&reach, &format!("{back}cat \"$PWD/README.md\"")), None);
+        // Past the cap of places it asks, and no grant is offered or honoured,
+        // even one an earlier path's folder would have offered.
+        let many: String = (0..MAX_PWD_EXPANSIONS).map(|i| format!("cd d{i}; ")).collect();
+        for command in [
+            format!("{many}cat \"$PWD/README.md\""),
+            format!("{many}cat ~+/README.md"),
+            format!("cat ~/.octopush/projects/other/notes.md; {many}cat ~+/README.md"),
+        ] {
+            let c = run(&reach, &command).unwrap_or_else(|| panic!("{command} asks"));
+            assert!(unexpanded(&c), "{command}: {}", c.reason);
+            assert_eq!(reach.command_grant(&command, None), None, "{command}: never offered");
+            if let Some(exact) = reach.exact(&command, &ws) {
+                assert!(reach.command_card(None, &command, None, &[exact]).is_some(), "{command}: never honoured");
+            }
+        }
         // A quoted `$PWD` or `~+` is only text: a folder by that name.
         for command in ["echo '$PWD/../../../settings.json'", "cat \"~+\"/../../../settings.json"] {
             assert!(run(&reach, command).is_some_and(|c| !c.sensitive), "{command}");
