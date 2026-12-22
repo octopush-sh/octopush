@@ -34,10 +34,26 @@ The agent workflow is the product. The editor, terminal, diff and git tooling ex
 
 1. **The human directs, agents execute.** Checkpoints, the escape valve (`ask_director`) and
    review loops beat autonomy for its own sake. Never remove a human gate to look faster.
-   The one exception is a **First build** (#1310): a project born from a prompt or a template may
-   run without gates in between, because the human sets its budget before it starts, it runs inside
-   a sandbox that proves its boundary before each run, and it ends at one human decision (keep it,
-   or ask for changes). Every other pipeline, Greenfield included, keeps its gates.
+   There are three exceptions, each decided by the owner, each holding only under its own
+   conditions:
+   - **First build** (#1310): a project born from a prompt or a template may run without gates in
+     between, because the human sets its budget before it starts, it runs inside a sandbox that
+     proves its boundary before each run, and it ends at one human decision (keep it, or ask for
+     changes).
+   - **Begin on arrival** (#1831): a story the person handed off begins as a Claude Code session
+     with Remote Control, without a click. It is on by default and can be turned off. It is a
+     weaker exception than First build (no sandbox, no decision at its end), so it holds only
+     under all of these: the trust rule (the hand-off was made with the person's own credential,
+     never by an agent Octopush runs unattended); the caps (3 live, 6 an hour, 20 a day, none
+     older than two hours); Claude Code's own permission prompts (the session starts in the
+     asking mode); one click for the first hand-off from each new connection; and a spend limit
+     per begun session (set in Settings, $5 by default), past which Octopush marks it Needs you
+     and says plainly that it can't pause another program's session.
+   - **Eval runs** (#1867): an eval run has no gates, on the condition that each item runs under
+     the First build confinement (confined reads, loopback-only network, an empty environment, a
+     boundary self-test before it runs), ships nothing, and has a spend cap set before it starts.
+
+   Every other pipeline, Greenfield included, keeps its gates.
 2. **Cost is a first-class signal, and it must be true.** Every execution path reports tokens,
    cost and savings. A model the app can't price must show as *unpriced*, never as free, and
    stay out of savings (rolling out with #250; Usage already flags unpriced calls).
@@ -113,10 +129,11 @@ Claude Code release-watch routine checks each new release against this list:
 
 ## 8. Rules for autonomous agents
 
-**The owner's gate is the idea, not the pull request.** The owner approves *what* gets built
-(the daily ideas digest, §9); the nightly cycle builds, reviews, merges and ships it to a
-**beta channel only the owner follows**; the owner promotes a beta to stable. Code reaches
-other users only after that promotion.
+**The gate is the idea, not the pull request.** The PM answers the daily ideas digest for the
+owner (§9) and so decides *what* gets built; the owner may answer it too, and keeps the five
+decisions below. The nightly cycle builds, reviews, merges and ships it to a **beta channel only
+the owner follows**; the owner promotes a beta to stable. Code reaches other users only after
+that promotion.
 
 - **Output is a PR, an issue or a comment.** Routines and the agents they run never merge by
   hand, never tag, never publish a release and never deploy by hand. Their merging, releasing and
@@ -127,10 +144,16 @@ other users only after that promotion.
   any of the four repos, including website, API and release PRs and PRs in human-only areas, when
   CI is green on the PR's head and an independent, adversarial review (an agent that did not
   write the change) has approved that exact commit. The PM merges pinned to that commit. It also
-  decides `needs-owner` issues (delegated on 2026-11-24). Three things stay the owner's: a new
-  price or Free/Pro boundary, legal terms, and a new place user data goes. The PM asks the owner
-  for those decisions in that conversation, then builds and merges the result. Routines keep every
-  restriction in this section, and promoting a beta to stable stays with the owner.
+  decides `needs-owner` issues (delegated on 2026-11-24) and answers the digest (next rule). The
+  PM asks the owner for the five decisions that stay his in that conversation, then builds and
+  merges the result. Routines keep every restriction in this section.
+- **The PM answers the digest** (owner, 2026-12-22). At each of its check-ins the PM decides the
+  digest's ideas (yes → `ready`, no → closed, not yet → `later`) and the `needs-owner` issues and
+  PRs it lists, answering in the digest as the owner would. Five decisions stay the owner's: a new
+  price or Free/Pro boundary, legal terms, a new place user data goes, the principles of this file,
+  and promotion to stable. An issue or PR that needs one of the first four is labelled
+  `owner-decision`; the digest lists those and the stable promotion under **Needs you**, and
+  everything else under **The PM decides**. The owner may still answer any line himself.
 - **App PRs (`octopush`) auto-merge** when *all* hold, verified by `scripts/routines/automerge.mjs`
   on the PR's current head commit: CI green; an approving review from the independent review
   workflow on that exact commit; the PR was opened by the nightly builder workflow from a branch
@@ -198,18 +221,21 @@ other users only after that promotion.
   Fable use each week and reports it to the owner weekly in the PM conversation, as counts only,
   never in the public report issue.
 - **Ideas are welcome, as issues** labelled `proposal` (+ `idea` when they come from the ideas
-  routine); an idea for a capability names its edge (§3.8). The owner answers them in the digest:
-  yes → `ready`, no → closed, not yet → `later`.
+  routine); an idea for a capability names its edge (§3.8). The PM answers them in the digest at
+  its check-ins, and the owner may too: yes → `ready`, no → closed, not yet → `later`. An idea
+  that needs one of the owner's five decisions is labelled `owner-decision` and waits for him.
 - When unsure, stop and write the question in the PR or issue instead of guessing.
 
 ## 9. Owner's loop
 
 **Every morning (minutes):** open Octopush → the update alert shows the overnight beta's notes →
 update if you want, and the What's new modal walks through the changes → open the day's ideas
-digest (label `digest`) and answer each line `yes` / `no` / `later` (Spanish works too: `sí`,
-`no`, `aún no`), `promote <version>` when a beta should go to everyone (then approve it in
-GitHub), or `idea: …` to add your own. The PM merges the website/API PRs the digest lists; you
-can merge them too.
+digest (label `digest`). Its **Needs you** section holds only what is yours: `promote <version>`
+when a beta should go to everyone (then approve it in GitHub), and the `owner-decision` issues;
+it says "Nothing needs you today." when there are none. The PM answers the ideas and everything
+under **The PM decides** at its check-ins (`yes` / `no` / `later`) and merges the website/API PRs
+the digest lists. You can answer any line too (Spanish works: `sí`, `no`, `aún no`), merge those
+PRs, or add your own idea with `idea: …`.
 
 **Every Friday:** read the weekly report (label `report`) and adjust §7 here if priorities
 changed. The PM decides `needs-owner` issues; you can answer them too.
@@ -234,3 +260,7 @@ changed. The PM decides `needs-owner` issues; you can answer them too.
 | 2026-11-26 | The Epiku lane runs on its schedule (builder on even UTC hours, reviewer on odd UTC hours, at :22) after its first manual build → review → merge cycle worked. Auto-merge stays off (`EPIKU_AUTOMERGE`): the PM merges approved Epiku PRs |
 | 2026-11-26 | Innovation and clean room, binding for every agent (§3.8–§3.9, §8; full text in `CLAUDE.md`): competitors show gaps, never the spec; every proposal names its edge or says "Parity"; complement the platforms and look ahead; nothing copied, compatible-license dependencies only, no other company's mark in a name we coin (plainly naming what we integrate with is fine), no logos, screenshots or disparagement. Model use: Opus 5.5 by default, Fable 5.2 only where it adds value, capped weekly by the PM |
 | 2026-11-28 | First build (#1310 slice B) is the one exception to §3.1: no gates in between, with a budget set before the run, a sandbox whose boundary is proven before each run, and one decision at the end (keep it, or ask for changes). It is Free and counts as one Direct run against Free's quota. Greenfield and every other pipeline keep their gates |
+| 2026-12-21 | Begin on arrival (#1831): a story the person handed off begins on its own as a Claude Code session with Remote Control, on by default, and it can be turned off. The second exception to §3.1; its conditions were settled the next day |
+| 2026-12-22 | The PM answers the ideas digest (§8, §9): ideas (yes → `ready`, no → closed, `later`) and `needs-owner` issues and PRs, at its check-ins; the owner may still answer any line. The owner keeps a new price or Free/Pro boundary, legal terms, a new place user data goes, the principles of this file, and promotion to stable. Issues and PRs about the first four are labelled `owner-decision`; the digest's **Needs you** lists only those and the stable promotion, the rest goes under **The PM decides** |
+| 2026-12-22 | Begin on arrival's conditions (§3.1; #1831, the PM's answer to its spec's Q4 under the owner's delegation): the trust rule, the caps (3 live, 6 an hour, 20 a day, none older than two hours), Claude Code's own prompts, one click for the first hand-off from each new connection, and a spend limit per begun session (Settings, $5 by default) past which Octopush marks it Needs you. The spend limit is its own slice, built before the first slice that begins a session. Begin on arrival is Free (owner) |
+| 2026-12-22 | Eval runs (#1867, design PR #1870) are the third exception to §3.1: no gates, on the condition that each item runs under the First build confinement (confined reads, loopback-only network, an empty environment, a boundary self-test), ships nothing, and has a spend cap set before it starts |
