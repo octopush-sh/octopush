@@ -1340,6 +1340,14 @@ impl Reach {
                 ctx.role = WordRole::Data;
             }
             let unflagged = |t: String| flag.and_then(|f| t.strip_prefix(f)).map_or_else(|| t.clone(), str::to_string);
+            // Code written onto its flag, or input an interpreter reads,
+            // where the command may stand somewhere the check can't place
+            // (#1860): a credentials name in it asks, as in any other word.
+            if code[i].is_some() && ctx.role == WordRole::Data && lands.as_ref().is_none_or(|l| l.unseen) {
+                if let Some(hit) = unplaced_credential(&unflagged(text.clone())) {
+                    return Some(hit);
+                }
+            }
             // Where the line started, while a `cd` that may be in a
             // function's body may have moved the check elsewhere (#1860): a
             // word is judged from there first, as any other word, by name as
@@ -1415,6 +1423,12 @@ impl Reach {
                 cwd = leads.map(|p| here(if physical { resolve(&p).unwrap_or(p) } else { p }));
                 stand(&mut stood, cwd.as_ref().map(|c| c.logical.clone()));
                 cd = None;
+                // `PWD` is a variable like any other (`PWD=~; cd "$PWD"`):
+                // the folder it is taken for places the paths that follow,
+                // and names count too for the rest of the line (#1843).
+                if pwd_form(w).is_some() {
+                    unseen = true;
+                }
             }
             // The shell's own `cd`, `pushd` or `popd`, wrappers that run it
             // in the shell unwrapped (#1860, [`shell_moves`]).
@@ -2780,17 +2794,22 @@ const INPUT_READERS: &[&str] = &["python", "node", "ruby", "perl", "sh", "bash",
 /// the word ([`CommandWord::word`]) the code starts (#1843, [`CODE_FLAGS`]):
 /// `python3 -c '…'`, `node -e '…'`, `ruby -e '…'`, `perl -ne '…'` (at 0),
 /// `python3 -c'…'` and `perl -ne'…'` (past the flag), wrappers unwrapped;
-/// and a here-string or here-document body an [`INPUT_READERS`] program
-/// gets (at 0).
+/// a here-string an [`INPUT_READERS`] program gets (at 0); and a
+/// here-document's body (at 0) when the command that opens it is one, or
+/// pipes into one, wherever it sits in its pipeline or list, or when the
+/// last command of its line is one.
 fn code_strings(words: &[CommandWord]) -> Vec<Option<usize>> {
     let bare = |w: &CommandWord| {
         let name = unescape(&w.pattern).rsplit('/').next().unwrap_or_default().to_string();
         name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.').to_string()
     };
+    // A here-document's body comes after the words of the line that opened
+    // it, its lines a segment each; a here-string's word sits in its command.
+    let body = |w: &CommandWord| w.role == WordRole::Data && !w.inline;
     let mut out = vec![None; words.len()];
-    // Whether the last command read reads its input: a here-document's
-    // body comes after the line's words, its lines a segment each.
-    let mut reads = false;
+    // Each command: its first word, whether it opens a here-document,
+    // whether it reads its input, and whether that input is piped in.
+    let mut cmds: Vec<(usize, bool, bool, bool)> = Vec::new();
     let mut from = 0;
     while from < words.len() {
         let to = (from..words.len()).find(|&k| words[k].segment != words[from].segment).unwrap_or(words.len());
@@ -2798,11 +2817,14 @@ fn code_strings(words: &[CommandWord]) -> Vec<Option<usize>> {
         let seg: Vec<&CommandWord> = at.iter().map(|&k| &words[k]).collect();
         let first = seg.iter().position(|w| w.role == WordRole::Program);
         let run = first.and_then(|p| unwrapped(&seg, p));
-        if !seg.is_empty() {
-            reads = first.into_iter().chain(run).any(|p| INPUT_READERS.contains(&bare(seg[p]).as_str()));
-        }
+        let reads = first.into_iter().chain(run).any(|p| INPUT_READERS.contains(&bare(seg[p]).as_str()));
+        let strings = (from..to).filter(|&k| words[k].role == WordRole::Data && words[k].inline);
+        let here_string = strings.clone().next().is_some();
         if reads {
-            (from..to).filter(|&k| words[k].role == WordRole::Data).for_each(|k| out[k] = Some(0));
+            strings.for_each(|k| out[k] = Some(0));
+        }
+        if let Some(&k) = at.first() {
+            cmds.push((k, seg[0].inline && !here_string, reads, seg[0].stdin));
         }
         if let Some(p) = run {
             if let Some((_, short, long)) = CODE_FLAGS.iter().find(|(n, ..)| *n == bare(seg[p])) {
@@ -2824,6 +2846,31 @@ fn code_strings(words: &[CommandWord]) -> Vec<Option<usize>> {
             }
         }
         from = to;
+    }
+    // A body goes to the commands of the line before it: it is read when
+    // one that opens a here-document reads its input, or pipes into one
+    // that does (`cat <<EOF | python3`), wherever the line ends (`python3 -
+    // <<EOF | head`, `bash <<EOF && true`), and when the line's last
+    // command reads its input (`cat > a.py <<EOF && python3 a.py`). `cat >
+    // f <<EOF` and `tee` alone only write it down.
+    let between = |a: usize, b: usize| (a..b).any(|k| body(&words[k]));
+    let (mut reads, mut tail) = (false, false);
+    let mut last = 0;
+    let mut next = cmds.iter().enumerate().peekable();
+    for (k, w) in words.iter().enumerate() {
+        if let Some((c, &(at, doc, ..))) = next.next_if(|(_, cmd)| cmd.0 == k) {
+            // A command after a body starts the next line.
+            if between(last, at) {
+                reads = false;
+            }
+            // The commands its output is piped into, up to the line's end.
+            let mut fed = cmds[c + 1..].iter().zip(&cmds[c..]).take_while(|(n, p)| n.3 && !between(p.0, n.0));
+            reads |= doc && (cmds[c].2 || fed.any(|(n, _)| n.2));
+            (tail, last) = (cmds[c].2, at);
+        }
+        if body(w) && (reads || tail) {
+            out[k] = Some(0);
+        }
     }
     out
 }
@@ -3932,6 +3979,59 @@ mod tests {
         assert!(c.sensitive && c.grant.is_none(), "{}", c.reason);
     }
 
+    /// `PWD` is a variable like any other (#1843): a `cd` to `$PWD` or `~+`
+    /// is followed to place the paths after it, and names count for the rest
+    /// of the line, since the line may have set `PWD` anywhere. Code written
+    /// onto its flag, and input an interpreter reads, count by name after a
+    /// move the check can't follow too.
+    #[test]
+    fn a_cd_to_pwd_keeps_names_counting() {
+        let (_d, ws, home) = octopush_home();
+        let reach = Reach::new(&ws, None, Some(&home));
+        let (_d2, ws2, home2) = setup();
+        let reach2 = Reach::new(&ws2, None, Some(&home2));
+        let set = "PWD=${HOME:-x}";
+        let mut commands: Vec<String> = [
+            "cd \"$PWD\"; cat .aws/credentials",
+            "cd ~+; cat .ssh/id_ed25519",
+            "cd \"$PWD\" && cat .octopush/providers.json",
+            "cd \"$PWD\"; cd .aws; cat credentials",
+            "cd \"$PWD\"; cat .npmrc",
+            "cd \"$PWD\"; cat .docker/config.json",
+            "cd \"$PWD\"; cat .netrc",
+            "cd \"$PWD\"; python3 -c \"print(open('.aws/credentials').read())\"",
+            "pushd \"$PWD\"; cat .aws/credentials",
+        ]
+        .iter()
+        .map(|c| format!("{set}; {c}"))
+        .collect();
+        commands.extend(
+            [
+                "export PWD=${HOME:-x}; cd \"$PWD\"; cat .aws/credentials",
+                "declare PWD=${HOME:-x}; cd \"$PWD\"; cat .aws/credentials",
+                "printf -v PWD %s \"$HOME\"; cd \"$PWD\"; cat .aws/credentials",
+                "f; cd \"$PWD\"; cat .aws/credentials",
+                "cd \"$X\"; python3 -c'print(open(\".aws/credentials\").read())'",
+                "eval cd; xargs cat <<< .aws/credentials",
+            ]
+            .map(String::from),
+        );
+        commands.push(format!("PWD=/; cd \"$PWD\"; cat {}/.ssh/id_ed25519", home.display()));
+        for command in &commands {
+            let c = run(&reach, command).unwrap_or_else(|| panic!("{command} asks"));
+            assert!(c.sensitive && c.grant.is_none(), "{command}: {}", c.reason);
+        }
+        for r in [&reach, &reach2] {
+            let command = "cd $PWD/src; bash -c \"cat ../../../.aws/credentials\"";
+            let c = run(r, command).unwrap_or_else(|| panic!("{command} asks"));
+            assert!(c.sensitive && c.grant.is_none(), "{command}: {}", c.reason);
+        }
+        // Without a credentials name it stays quiet.
+        for command in ["cd \"$PWD\" && ls", "cd \"$PWD\" && cat README.md", "cd ~+/src && cat main.py"] {
+            assert_eq!(run(&reach, command), None, "{command}");
+        }
+    }
+
     /// A `..` path in code an interpreter runs from a string, or in what a
     /// command gets on its input, is judged from where it stands (#1843).
     #[test]
@@ -3994,6 +4094,25 @@ mod tests {
         // A module that isn't there is no credentials read (the word, read
         // whole as one path, still lands outside, as on main).
         assert!(run(&reach, &up("node -e \"require('UP/lib/x')\"")).is_none_or(|c| !c.sensitive));
+        // A here-document goes to the command that opens it, wherever that
+        // sits in its pipeline or list, and to one it pipes into.
+        for command in [
+            "python3 - <<'EOF' | head -5\nprint(open('UP/providers.json').read())\nEOF",
+            "python3 - <<'EOF' 2>&1 | tee log.txt\nprint(open('UP/providers.json').read())\nEOF",
+            "python3 - <<'EOF' && true\nprint(open('UP/providers.json').read())\nEOF",
+            "python3 - <<'EOF'; echo done\nprint(open('UP/providers.json').read())\nEOF",
+            "python3 - <<'EOF' || echo failed\nprint(open('UP/providers.json').read())\nEOF",
+            "bash <<'EOF' | cat\ncat UP/providers.json\nEOF",
+            "cat <<'EOF' | python3 -\nprint(open('UP/providers.json').read())\nEOF",
+        ]
+        .map(up)
+        {
+            let c = run(&reach, &command).unwrap_or_else(|| panic!("{command} asks"));
+            assert!(c.sensitive && c.reason.contains(".octopush"), "{command}: {}", c.reason);
+        }
+        for command in ["tee a.md <<'EOF' | wc -l\nsee UP/settings.json\nEOF", "cat > a.md <<'EOF'\nsee UP/settings.json\nEOF\npython3 x.py"].map(up) {
+            assert_eq!(run(&reach, &command), None, "{command}");
+        }
     }
 
     #[test]
