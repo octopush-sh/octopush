@@ -25,13 +25,15 @@ export interface ApprovalNotification {
 /** What a card is about, as far as a notification may say. */
 export interface ApprovalCardKind {
   secret?: boolean;
+  /** The secret guard found nothing but couldn't check everything. */
+  nothingFound?: boolean;
   kind?: "mcp" | "read" | "write" | "run" | "edit" | "exec" | "config" | "server";
 }
 
 /** Pure: the notification for an approval card. */
 export function decideApprovalNotification(card: ApprovalCardKind, workspaceName: string | null): ApprovalNotification {
   const what = card.secret
-    ? "A commit or push is waiting for your approval (possible secret)"
+    ? `A commit or push is waiting for your approval (${card.nothingFound ? "it couldn't be checked in full for secrets" : "possible secret"})`
     : card.kind === "mcp"
       ? "An MCP tool call is waiting for your approval"
       : card.kind === "read" || card.kind === "write"

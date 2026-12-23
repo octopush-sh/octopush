@@ -23,6 +23,7 @@ const COPY = {
   outside: { eyebrow: "Outside the workspace", title: "⌘↵ allows once · Esc denies", lead: ["Allow once", "Allow once (⌘↵ with the card focused)"], other: ["Deny", "Deny (Esc with the card focused)"] },
   sensitive: { eyebrow: "Possible credentials", title: "⌘↵, Enter or Esc denies", lead: ["Deny", "Deny (⌘↵, Enter or Esc with the card focused)"], other: ["Allow once", "Allow this one access; the next one asks again"] },
   secret: { eyebrow: "Possible secret", title: "⌘↵, Enter or Esc leaves it out", lead: ["Leave it out", "Leave it out (⌘↵, Enter or Esc with the card focused)"], other: ["Run regardless", "Run it as it is, once, for exactly these findings"] },
+  unchecked: { eyebrow: "Not fully checked", title: "⌘↵, Enter or Esc leaves it out", lead: ["Leave it out", "Leave it out (⌘↵, Enter or Esc with the card focused)"], other: ["Run regardless", "Run it as it is, once, with part of it unchecked"] },
   ask: { eyebrow: "Ask first", title: "⌘↵ approves · Esc denies", lead: ["Approve", "Approve this one change (⌘↵ with the card focused)"], other: ["Deny", "Deny (Esc with the card focused)"] },
   config: { eyebrow: "Runs commands", title: "⌘↵, Enter or Esc denies", lead: ["Deny", "Deny (⌘↵, Enter or Esc with the card focused)"], other: ["Allow once", "Allow this one change; the next one asks again"] },
   server: { eyebrow: "Project MCP server", title: "⌘↵, Enter or Esc denies", lead: ["Deny", "Deny (⌘↵, Enter or Esc with the card focused)"], other: ["Allow", "Start it, now and while its entry stays the same"] },
@@ -111,7 +112,7 @@ export function ApprovalCard({ approval, onRespond, talkActive = true }: Props) 
   // A file that runs commands, or a project's MCP server (#1245).
   const code = approval.kind === "config" || approval.kind === "server" ? approval.kind : null;
   const askFirst = approval.kind === "edit" || approval.kind === "exec";
-  const copy = COPY[secret ? "secret" : (code ?? (sensitive ? "sensitive" : outside ? "outside" : askFirst ? "ask" : "command"))];
+  const copy = COPY[secret ? (approval.nothingFound ? "unchecked" : "secret") : (code ?? (sensitive ? "sensitive" : outside ? "outside" : askFirst ? "ask" : "command"))];
   // An MCP card in Edit freely offers to stop asking for good (#1243); never
   // in Ask first, where no answer lasts (#1231).
   const trust =
@@ -175,9 +176,11 @@ export function ApprovalCard({ approval, onRespond, talkActive = true }: Props) 
       {secret && (
         <p className="mt-2 text-[12px] leading-relaxed text-octo-sage">
           {approval.coversUncommitted
-            ? "This command also stages files, so the check covered every uncommitted change, not only what is staged. "
+            ? "This command also stages files, so the check covered uncommitted changes too, not only what is staged. "
             : ""}
-          Approving runs it once, for exactly these findings.
+          {approval.nothingFound
+            ? "Nothing was found in what could be read. Approving runs it once, with the rest unchecked."
+            : "Approving runs it once, for exactly these findings."}
         </p>
       )}
       {code && <p className="mt-2 text-[12px] leading-relaxed text-octo-sage">{CODE_CARD_BODY[code]}</p>}

@@ -26,7 +26,7 @@ import { CommandText } from "./CommandText";
 import { formatUsd } from "../lib/cost";
 import { isPlanLimitHalt, planWaitSentence, planWaitWhy } from "../lib/planWait";
 import { useRunsStore } from "../stores/runsStore";
-import { findingLocation, holdSummary } from "../lib/secretGuard";
+import { findingLocation, guardLabel, holdSummary } from "../lib/secretGuard";
 import { commentCount, composeGateFeedback, gateKey, type GateComment } from "../lib/gateComments";
 import { useGateComments } from "../stores/gateCommentsStore";
 import { Button } from "./controls/Button";
@@ -1061,7 +1061,7 @@ function DecisionBar({
               ) : failed ? (
                 <StateLabel tone="rouge" icon={AlertTriangle}>stage halted</StateLabel>
               ) : secret ? (
-                <StateLabel tone="rouge">possible secret</StateLabel>
+                <StateLabel tone="rouge">{guardLabel(secretCount).toLowerCase()}</StateLabel>
               ) : (
                 <StateLabel tone="brass">⟜ checkpoint</StateLabel>
               )}

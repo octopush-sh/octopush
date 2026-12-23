@@ -18,6 +18,7 @@ import {
   PREVIEW_TIP,
   findingLocation,
   guardHeadline,
+  guardLabel,
   overrideLabel,
   uncheckedNote,
   type GuardedAction,
@@ -46,11 +47,11 @@ export function SecretGuardDialog({ action, refusal, onLeaveOut, onOverride, onC
   const more = Math.max(total, findings.length) - shown.length;
   const yours = findings.some((f) => f.yours);
   return (
-    <ModalShell onClose={onClose ?? onLeaveOut} closeOnBackdrop={false} ariaLabel="Possible secret" panelClassName="w-full max-w-[460px]">
+    <ModalShell onClose={onClose ?? onLeaveOut} closeOnBackdrop={false} ariaLabel={guardLabel(Math.max(total, findings.length))} panelClassName="w-full max-w-[460px]">
       <div data-tour="secret-guard-dialog" className={`${DIALOG_SHEET} w-full`}>
         <div className="flex items-center gap-1.5 text-octo-rouge">
           <ShieldAlert size={14} strokeWidth={1.75} aria-hidden />
-          <span className="octo-label text-octo-rouge">Possible secret</span>
+          <span className="octo-label text-octo-rouge">{guardLabel(Math.max(total, findings.length))}</span>
         </div>
         <h2 className={`mt-2 ${DIALOG_TITLE}`}>
           {guardHeadline(action, findings, total, unchecked)}

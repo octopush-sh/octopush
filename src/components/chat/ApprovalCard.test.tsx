@@ -69,11 +69,21 @@ describe("ApprovalCard", () => {
     expect(container.querySelector('[data-tour="talk-secret-approval"]')).not.toBeNull();
     expect(screen.getByText("Possible secret")).toBeInTheDocument();
     expect(screen.queryByText(/don't ask again/)).toBeNull();
-    expect(screen.getByText(/covered every uncommitted change/)).toBeInTheDocument();
+    expect(screen.getByText(/covered uncommitted changes too/)).toBeInTheDocument();
+    expect(screen.getByText(/for exactly these findings/)).toBeInTheDocument();
     fireEvent.click(screen.getByText("Leave it out"));
     expect(onRespond).toHaveBeenLastCalledWith("deny");
     fireEvent.click(screen.getByText("Run regardless"));
     expect(onRespond).toHaveBeenLastCalledWith("approve");
+  });
+
+  it("says a command couldn't be checked in full when the secret guard found nothing", () => {
+    render(<ApprovalCard approval={{ ...base, secret: true, nothingFound: true }} onRespond={() => {}} />);
+    expect(screen.getByText("Not fully checked")).toBeInTheDocument();
+    expect(screen.queryByText("Possible secret")).toBeNull();
+    expect(screen.getByText(/Nothing was found in what could be read/)).toBeInTheDocument();
+    expect(screen.queryByText(/exactly these findings/)).toBeNull();
+    expect(screen.getByText("Leave it out")).toBeInTheDocument();
   });
 
   it("an MCP tool call reads as a tool call, not a shell command, and may be granted (#1147)", () => {

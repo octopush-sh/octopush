@@ -60,6 +60,8 @@ describe("SecretGuardDialog", () => {
   it("asks even with nothing found when the scan was partial", () => {
     render(<SecretGuardDialog action="commit" refusal={refusal([], { partial: true })} onLeaveOut={() => {}} onOverride={() => {}} />);
     expect(screen.getByText("This change couldn't be checked in full.")).toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "Not fully checked" })).toBeInTheDocument();
+    expect(screen.queryByText("Possible secret")).toBeNull();
     expect(screen.getByText("The scan couldn't finish, so part of this wasn't checked.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Commit regardless" })).toBeInTheDocument();
   });

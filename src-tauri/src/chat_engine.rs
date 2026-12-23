@@ -1932,6 +1932,10 @@ pub struct ApprovalRequestEvent {
     /// The command also stages, so the scan read uncommitted changes.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub covers_uncommitted: bool,
+    /// The secret guard found nothing but couldn't check everything: the card
+    /// says so, not that there is a possible secret.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub nothing_found: bool,
     /// What it asks about when it isn't a shell command (`talk_guard`,
     /// #1147); `command` is then the MCP call or the path.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1963,6 +1967,13 @@ pub struct ApprovalRequestEvent {
     /// trust answers this card, and the card offers none.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub ask_first: bool,
+}
+
+/// What the secret guard's card says about its scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SecretCard {
+    pub covers_uncommitted: bool,
+    pub nothing_found: bool,
 }
 
 /// A Talk approval card waiting on the user, as the Dock badge and the menu
@@ -2297,10 +2308,10 @@ impl ApprovalBroker {
         call_id: &str,
         command: &str,
         reason: &str,
-        covers_uncommitted: bool,
+        secret: SecretCard,
     ) -> ApprovalDecision {
         let decision = self
-            .ask(app, workspace_id, thread_id, call_id, command, reason, Some(covers_uncommitted), None, &Offer::default())
+            .ask(app, workspace_id, thread_id, call_id, command, reason, Some(secret), None, &Offer::default())
             .await;
         self.record(thread_id, decision, true)
     }
@@ -2330,8 +2341,8 @@ impl ApprovalBroker {
         self.auto_approve.lock().contains(thread_id)
     }
 
-    /// Emit the card and wait for its answer. `secret` is `Some(covers
-    /// uncommitted)` for the secret guard's card, `card` the kind and
+    /// Emit the card and wait for its answer. `secret` is what the secret
+    /// guard's card says about its scan, `card` the kind and
     /// sensitivity of a `talk_guard` card, `offer` its grants, trust and
     /// (an Ask first card's) diff.
     #[allow(clippy::too_many_arguments)]
@@ -2343,7 +2354,7 @@ impl ApprovalBroker {
         call_id: &str,
         command: &str,
         reason: &str,
-        secret: Option<bool>,
+        secret: Option<SecretCard>,
         card: Option<(CardKind, bool)>,
         offer: &Offer,
     ) -> ApprovalDecision {
@@ -2357,7 +2368,8 @@ impl ApprovalBroker {
             command: command.to_string(),
             reason: reason.to_string(),
             secret: secret.is_some(),
-            covers_uncommitted: secret.unwrap_or(false),
+            covers_uncommitted: secret.is_some_and(|s| s.covers_uncommitted),
+            nothing_found: secret.is_some_and(|s| s.nothing_found),
             kind: card.map(|(k, _)| k),
             sensitive: card.is_some_and(|(_, s)| s),
             remember_dir: offer.dir.clone(),
@@ -2460,27 +2472,36 @@ where
 
 /// The secret card's reason and the denial fed back to the model (#819):
 /// kinds and `file:line` only, never a value. `label` names the sub-agent.
-/// Pure, so the wording is tested.
-pub(crate) fn secret_gate_texts(label: Option<&str>, summary: &str) -> (String, String) {
+/// `fetches` when the scan stopped short and the command fetches before it
+/// pushes: then both say how to have all of it checked. Pure, so the wording
+/// is tested.
+pub(crate) fn secret_gate_texts(label: Option<&str>, summary: &str, fetches: bool) -> (String, String) {
     // Nothing was found, and not everything was checked.
     let unfinished = summary == crate::secret_scan::PARTIAL_NOTE;
     let what = if unfinished { "secret scan incomplete" } else { "possible secret" };
-    let card = match label {
+    let mut card = match label {
         Some(l) => format!("Sub-agent \u{201c}{l}\u{201d}: {what} \u{b7} {summary}"),
         None => format!("{what} \u{b7} {summary}"),
     };
-    if unfinished {
-        let denial = format!(
+    let mut denial = if unfinished {
+        format!(
             "Command not run — the secret guard checks what a command would commit or push, but {summary}, \
              and the user declined. Ask the user how to proceed; do not retry the same command."
+        )
+    } else {
+        format!(
+            "Command not run — the secret guard found {summary} in what it would commit or push, \
+             and the user declined. Take it out of the change or ask the user how to proceed; \
+             do not retry the same command."
+        )
+    };
+    if fetches {
+        card.push_str(" \u{b7} it fetches first, and what that brings in can't be read yet");
+        denial.push_str(
+            " It fetches commits before it pushes, and the guard can't read them until they are here: \
+             run the fetch or the pull first, and push in the next command.",
         );
-        return (card, denial);
     }
-    let denial = format!(
-        "Command not run — the secret guard found {summary} in what it would commit or push, \
-         and the user declined. Take it out of the change or ask the user how to proceed; \
-         do not retry the same command."
-    );
     (card, denial)
 }
 
@@ -2513,9 +2534,10 @@ pub(crate) async fn guard_agent_command(
             return None;
         }
         let summary = crate::secret_scan::refusal_summary(&report.findings, report.total, report.partial);
-        let (card, denial) = secret_gate_texts(label, &summary);
+        let (card, denial) = secret_gate_texts(label, &summary, report.partial && plan.fetches_first());
+        let secret = SecretCard { covers_uncommitted: plan.covers_uncommitted(), nothing_found: report.total == 0 };
         match broker
-            .await_secret_approval(app, workspace_id, thread_id, call_id, command, &card, plan.covers_uncommitted())
+            .await_secret_approval(app, workspace_id, thread_id, call_id, command, &card, secret)
             .await
         {
             ApprovalDecision::Deny => return Some(denial),
@@ -9969,22 +9991,27 @@ mod tests {
 
     #[test]
     fn secret_gate_texts_name_kind_and_place_never_a_value() {
-        let (card, denial) = secret_gate_texts(None, "Anthropic API key in a.ts:3");
+        let (card, denial) = secret_gate_texts(None, "Anthropic API key in a.ts:3", false);
         assert_eq!(card, "possible secret \u{b7} Anthropic API key in a.ts:3");
         assert!(denial.contains("Anthropic API key in a.ts:3") && denial.contains("do not retry"));
-        let (card, _) = secret_gate_texts(Some("Ship it"), "GitHub token in b.ts:1");
+        let (card, _) = secret_gate_texts(Some("Ship it"), "GitHub token in b.ts:1", false);
         assert!(card.starts_with("Sub-agent \u{201c}Ship it\u{201d}: possible secret"));
         // Nothing found, but not everything checked: neither says it found one.
-        let (card, denial) = secret_gate_texts(None, &crate::secret_scan::refusal_summary(&[], 0, true));
+        let (card, denial) = secret_gate_texts(None, &crate::secret_scan::refusal_summary(&[], 0, true), false);
         assert_eq!(card, "secret scan incomplete \u{b7} the scan couldn't finish, so part of this wasn't checked");
         assert!(!denial.contains("found") && denial.contains("do not retry"), "{denial}");
+        assert!(!denial.contains("fetch"), "{denial}");
+        // A fetch in the same command: how to have all of it checked.
+        let (card, denial) = secret_gate_texts(None, &crate::secret_scan::refusal_summary(&[], 0, true), true);
+        assert!(card.contains("it fetches first"), "{card}");
+        assert!(denial.contains("run the fetch or the pull first, and push in the next command"), "{denial}");
     }
 
     #[test]
     fn approval_event_marks_a_secret_card_only_when_it_is_one() {
         let ev = |secret, covers_uncommitted| ApprovalRequestEvent {
             workspace_id: "w".into(), thread_id: "t".into(), call_id: "c".into(),
-            command: "git commit".into(), reason: "r".into(), secret, covers_uncommitted, kind: None, sensitive: false,
+            command: "git commit".into(), reason: "r".into(), secret, covers_uncommitted, nothing_found: false, kind: None, sensitive: false,
             remember_dir: None, remember_command: false, plan_only: false, diff: None, trust_server: None, trust_tool: None, ask_first: false,
         };
         let plain = serde_json::to_value(ev(false, false)).unwrap();
@@ -9992,6 +10019,9 @@ mod tests {
         assert!(plain.get("kind").is_none() && plain.get("sensitive").is_none());
         let s = serde_json::to_value(ev(true, true)).unwrap();
         assert_eq!((s["secret"].as_bool(), s["coversUncommitted"].as_bool()), (Some(true), Some(true)));
+        assert!(s.get("nothingFound").is_none());
+        let unchecked = serde_json::to_value(ApprovalRequestEvent { nothing_found: true, ..ev(true, false) }).unwrap();
+        assert_eq!(unchecked["nothingFound"].as_bool(), Some(true));
         // A `talk_guard` card names its kind, and a credentials location says so.
         let r = serde_json::to_value(ApprovalRequestEvent { kind: Some(CardKind::Read), sensitive: true, ..ev(false, false) }).unwrap();
         assert_eq!((r["kind"].as_str(), r["sensitive"].as_bool()), (Some("read"), Some(true)));
@@ -10911,6 +10941,7 @@ mod tests {
             reason: "rewrites published history".into(),
             secret: false,
             covers_uncommitted: false,
+            nothing_found: false,
             kind: None,
             sensitive: false,
             remember_dir: None,

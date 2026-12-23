@@ -28949,6 +28949,324 @@ mod secret_guard_tests {
         assert!(push_files(dir.path()).is_err());
     }
 
+    /// An `origin` whose `main` gets a colleague's key and `more` commits
+    /// after a clone pushed `feat`, and that clone, on `feat`, with all of it
+    /// fetched: (temp folder, clone).
+    fn clone_behind_main(more: usize, options: &[&str]) -> (tempfile::TempDir, std::path::PathBuf) {
+        let (origin, up) = repo();
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = tmp.path().join("clone");
+        git(origin.path(), &["config", "uploadpack.allowFilter", "true"]);
+        git(origin.path(), &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        let url = format!("file://{}", origin.path().display());
+        git(tmp.path(), &[&["clone", "-q"], options, &[&url, clone.to_str().unwrap()]].concat());
+        git(&clone, &["config", "commit.gpgsign", "false"]);
+        git(&clone, &["checkout", "-q", "-b", "feat"]);
+        std::fs::write(clone.join("mine.ts"), "ok\n").unwrap();
+        git(&clone, &["add", "."]);
+        git(&clone, &["commit", "-q", "-m", "mine"]);
+        git(&clone, &["push", "-q", "-u", "origin", "feat"]);
+        commit_key(origin.path(), &up, "fixture.ts");
+        for i in 0..more {
+            std::fs::write(origin.path().join("log.txt"), format!("{i}\n")).unwrap();
+            commit_all(&up, "more");
+        }
+        git(&clone, &["fetch", "-q"]);
+        // The clone keeps reading from the origin's folder.
+        std::fs::rename(origin.keep(), tmp.path().join("origin")).unwrap();
+        git(&clone, &["remote", "set-url", "origin", &format!("file://{}", tmp.path().join("origin").display())]);
+        (tmp, clone)
+    }
+
+    /// `feat` is on origin already and is rebased onto, or merged with, a main
+    /// that moved on: what main brought is on origin too, so a colleague's
+    /// fixture key there isn't this push's. In a full clone, past the commit
+    /// limit, and in one that fetched no blobs.
+    #[test]
+    fn a_push_after_a_rebase_or_a_merge_of_main_leaves_mains_commits_out() {
+        for (more, options) in [(0, &[][..]), (420, &[][..]), (3, &["--filter=blob:none"][..])] {
+            for bring in ["rebase", "merge"] {
+                let (_tmp, clone) = clone_behind_main(more, options);
+                git(&clone, &[bring, "-q", "origin/main"]);
+                assert_clean(&clone, &["git push", "git push --force-with-lease origin feat", "git push -u origin HEAD"]);
+                let c = push_files(&clone).unwrap();
+                assert!(scan_added(&c, &[]).is_empty() && !c.partial, "{bring} {options:?}: {:?}", c.unscanned);
+                std::fs::write(clone.join("new.ts"), format!("{}\n", true_positives().remove(4).2)).unwrap();
+                git(&clone, &["add", "."]);
+                git(&clone, &["commit", "-q", "-m", "a key of my own"]);
+                for c in ["git push", "git push origin feat"] {
+                    assert_eq!(typed(&clone, c), (vec!["new.ts".to_string()], false), "{bring} {options:?}: {c}");
+                }
+            }
+        }
+    }
+
+    /// Commits a fetch in the same command brings in can't be read before it
+    /// runs: whatever names them, the scan asks.
+    #[test]
+    fn a_push_of_what_the_same_command_fetches_is_partial() {
+        let (dir, repo) = repo_with_leak();
+        let root = repo.head().unwrap().target().unwrap();
+        for name in ["fork/main", "fork/topic", "origin/other"] {
+            repo.reference(&format!("refs/remotes/{name}"), root, true, "test").unwrap();
+        }
+        for name in ["fork", "origin"] {
+            if repo.find_remote(name).is_err() {
+                repo.remote(name, &format!("https://example.invalid/{name}.git")).unwrap();
+            }
+        }
+        switch(&repo, "feat");
+        for c in [
+            "git fetch fork && git push origin fork/main:main",
+            "git fetch fork && git push origin refs/remotes/fork/main:refs/heads/main",
+            "git fetch fork topic && git push origin FETCH_HEAD:refs/heads/x",
+            "git fetch fork && git merge fork/topic && git push origin feat",
+            "git fetch fork && git merge fork/newer && git push origin feat",
+            "git fetch fork && git checkout topic && git push origin HEAD",
+            "git fetch fork && git merge refs/remotes/fork/main && git push origin feat",
+            "git fetch fork && git merge FETCH_HEAD && git push origin feat",
+            "git fetch --all && git rebase fork/main && git push -f origin feat",
+            "git fetch fork && git cherry-pick origin/main..fork/main && git push origin feat",
+            "git remote add up https://example.invalid/up.git && git fetch up && git merge up/main && git push origin feat",
+            "git remote add -f up https://example.invalid/up.git && git merge up/main && git push origin feat",
+            "git remote update && git merge fork/main && git push origin feat",
+            "git fetch fork && git checkout -b topic fork/main && git push -u origin topic",
+            "git fetch fork && git branch -f feat fork/main && git push origin feat",
+            "git subtree add --prefix=lib https://example.invalid/lib.git main && git push origin feat",
+        ] {
+            assert!(typed(dir.path(), c).1, "{c}");
+            assert!(shell_plan(c).unwrap().fetches_first() || c.contains("subtree"), "{c}");
+        }
+        // A bare pull on the branch switched to reads that branch's remote.
+        repo.branch("synced", &repo.find_commit(root).unwrap(), true).unwrap();
+        track(&repo, "synced", "fork", root);
+        assert!(typed(dir.path(), "git checkout synced && git pull && git push origin synced").1);
+        // Local commits, by way of a fetch of this very repository.
+        assert_finds_leak(dir.path(), &["git fetch . leak && git merge FETCH_HEAD && git push origin feat"]);
+        // What the push's own remote sends, and what is here already.
+        assert_clean(dir.path(), &[
+            "git fetch && git push origin feat",
+            "git fetch origin && git rebase origin/main && git push --force-with-lease origin feat",
+            "git fetch --all --prune && git rebase origin/main && git push -f origin feat",
+            "git fetch origin main && git merge FETCH_HEAD && git push origin feat",
+            "git fetch && git checkout other && git push origin other",
+            "git fetch && git checkout just-pushed-by-someone && git push",
+            "git fetch fork && git push origin feat",
+            "git fetch fork && git merge main && git push origin HEAD",
+            "git fetch fork && git cherry-pick main..feat && git push origin HEAD",
+            "git fetch fork && git checkout -b topic && git push -u origin topic",
+            &format!("git fetch fork && git cherry-pick {root} && git push origin feat"),
+        ]);
+    }
+
+    /// A merge or a rebase stopped by a conflict: what the resolution leaves
+    /// in the worktree is what the commit records, so it is read.
+    #[test]
+    fn files_left_in_conflict_are_read_as_resolved() {
+        let (dir, repo) = repo();
+        let root = repo.head().unwrap().target().unwrap();
+        track(&repo, "main", "origin", root);
+        // Both sides change one file; theirs brings a fixture key along, too.
+        switch(&repo, "theirs");
+        std::fs::write(dir.path().join("README.md"), "theirs\n").unwrap();
+        let theirs = commit_key(dir.path(), &repo, "fixture.ts");
+        repo.reference("refs/remotes/origin/theirs", theirs, true, "test").unwrap();
+        switch(&repo, "main");
+        std::fs::write(dir.path().join("README.md"), "ours\n").unwrap();
+        commit_all(&repo, "ours");
+        let merge = || {
+            git(dir.path(), &["reset", "-q", "--hard"]);
+            let out = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "merge", "theirs"]).current_dir(dir.path()).output().unwrap();
+            assert!(!out.status.success(), "the test's merge conflicts");
+        };
+        merge();
+        std::fs::write(dir.path().join("README.md"), "both\n").unwrap();
+        let commits = [
+            "git add -A && git commit --no-edit && git push",
+            "git commit -am merged && git push origin main",
+            "git add . && git merge --continue && git push",
+        ];
+        assert_clean(dir.path(), &commits);
+        std::fs::write(dir.path().join("README.md"), format!("both\n{}\n", true_positives().remove(4).2)).unwrap();
+        for c in commits {
+            assert_eq!(typed(dir.path(), c).0, ["README.md"], "{c}");
+        }
+        let crew = worktree_files(dir.path(), Some("main")).unwrap();
+        assert!(scan_added(&crew, &[]).iter().any(|f| f.file == "README.md"), "a crew's Action stage");
+        // Resolved and staged: the index holds it.
+        git(dir.path(), &["add", "README.md"]);
+        assert_eq!(typed(dir.path(), "git merge --continue && git push").0, ["README.md"]);
+        assert_eq!(typed(dir.path(), "GIT_EDITOR=true git merge --continue").0, ["README.md"]);
+        // Taken out by the resolution: nothing to read.
+        merge();
+        std::fs::remove_file(dir.path().join("README.md")).unwrap();
+        assert_clean(dir.path(), &["git add -A && git commit --no-edit"]);
+    }
+
+    /// A crew's stage in the middle of a merge could push the merged branch.
+    #[test]
+    fn a_crews_stage_scans_a_merge_in_progress() {
+        let (dir, repo) = repo_with_leak();
+        assert!(worktree_files(dir.path(), Some("main")).unwrap().iter().all(|f| f.lines.is_empty()));
+        let leak = repo.revparse_single("leak").unwrap().id();
+        std::fs::write(repo.path().join("MERGE_HEAD"), format!("{leak}\n")).unwrap();
+        let f = scan_added(&worktree_files(dir.path(), Some("main")).unwrap(), &[]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].file, "leak.ts");
+    }
+
+    /// A blob that isn't here (a partial clone never fetched it) leaves its
+    /// file unscanned and the scan partial. The rest is scanned.
+    #[test]
+    fn a_missing_blob_leaves_only_its_file_unscanned() {
+        let (dir, repo) = repo();
+        std::fs::write(dir.path().join("gone.txt"), "never fetched\n").unwrap();
+        commit_key(dir.path(), &repo, "leak.ts");
+        let blob = repo.head().unwrap().peel_to_tree().unwrap().get_name("gone.txt").unwrap().id();
+        let hex = blob.to_string();
+        std::fs::remove_file(repo.path().join("objects").join(&hex[..2]).join(&hex[2..])).unwrap();
+        let c = push_files(dir.path()).unwrap();
+        assert_eq!(scan_added(&c, &[])[0].file, "leak.ts");
+        assert!(c.partial);
+        assert_eq!(c.unscanned, [format!("gone.txt@{blob}")]);
+        assert_eq!(typed(dir.path(), "git push origin main"), (vec!["leak.ts".to_string()], true));
+    }
+
+    /// Going on after a conflict records a commit, and `git commit <path>`
+    /// records that file as it is in the worktree.
+    #[test]
+    fn a_commit_is_scanned_for_all_it_records() {
+        let (dir, repo) = repo();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        for f in ["src/a.ts", "src/b.ts"] {
+            std::fs::write(dir.path().join(f), "ok\n").unwrap();
+        }
+        commit_all(&repo, "files");
+        std::fs::write(dir.path().join("src/a.ts"), format!("{}\n", true_positives().remove(4).2)).unwrap();
+        for c in [
+            "git commit src/a.ts -m x",
+            "git commit -m x -- src/a.ts",
+            "git commit -m 'a message' ./src",
+            "cd src && git commit -m x a.ts",
+            "git commit -qm x -o src/a.ts",
+            "git commit . -m x",
+            "git commit src/[ab].ts -m x",
+            "git commit SRC/a.ts -m x",
+            "git commit -m x \"$F\"",
+            "git commit -p -m x",
+            "git commit --all -m x",
+            "git add -A && git rebase --continue",
+            "git add src && git cherry-pick --continue",
+        ] {
+            assert_eq!(typed(dir.path(), c).0, ["src/a.ts"], "{c}");
+        }
+        assert_clean(dir.path(), &["git commit src/b.ts -m x", "git commit -m src/a.ts", "git commit --author 'A <a@b.c>' -m x", "git commit --fixup HEAD"]);
+        // Once staged, going on records it.
+        stage(&repo, "src/a.ts");
+        for c in ["git rebase --continue", "git merge --continue", "git cherry-pick --continue", "git revert --continue"] {
+            assert_eq!(typed(dir.path(), c).0, ["src/a.ts"], "{c}");
+        }
+        assert_eq!(shell_plan("git merge --abort"), None, "nothing is recorded");
+    }
+
+    /// The rebase goes on with the branch it started from, and no other.
+    #[test]
+    fn going_on_with_a_rebase_scans_the_branch_it_started_from() {
+        let (dir, repo) = repo_with_leak();
+        let root = repo.head().unwrap().target().unwrap();
+        for (branch, body) in [("base", "base\n"), ("feat", "feat\n")] {
+            repo.set_head("refs/heads/main").unwrap();
+            repo.reset(&repo.find_object(root, None).unwrap(), git2::ResetType::Hard, None).unwrap();
+            switch(&repo, branch);
+            std::fs::write(dir.path().join("README.md"), body).unwrap();
+            commit_all(&repo, branch);
+        }
+        let out = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "rebase", "base"]).current_dir(dir.path()).output().unwrap();
+        assert!(!out.status.success(), "the test's rebase conflicts");
+        std::fs::write(dir.path().join("README.md"), "both\n").unwrap();
+        assert_clean(dir.path(), &["git add -A && git rebase --continue && git push -f origin feat", "git rebase --abort && git push origin feat"]);
+        let feat = repo.revparse_single("feat").unwrap().id();
+        let key = {
+            let blob = repo.blob(format!("{}\n", true_positives().remove(4).2).as_bytes()).unwrap();
+            let parent = repo.find_commit(feat).unwrap();
+            let mut tree = repo.treebuilder(Some(&parent.tree().unwrap())).unwrap();
+            tree.insert("later.ts", blob, 0o100644).unwrap();
+            let tree = repo.find_tree(tree.write().unwrap()).unwrap();
+            repo.commit(None, &sig(), &sig(), "still to be replayed", &tree, &[&parent]).unwrap()
+        };
+        std::fs::write(repo.path().join("rebase-merge/orig-head"), format!("{key}\n")).unwrap();
+        assert_eq!(typed(dir.path(), "git add -A && git rebase --continue && git push -f origin HEAD:feat").0, ["later.ts"]);
+    }
+
+    /// Text that isn't run, a message and a file aren't read as commands or
+    /// branches, and the current branch in a variable is the current branch.
+    #[test]
+    fn text_and_file_names_are_not_read_as_pushes_or_branches() {
+        let (dir, repo) = repo_with_leak();
+        switch(&repo, "feat");
+        std::fs::write(dir.path().join("new.ts"), "ok\n").unwrap();
+        commit_all(&repo, "clean work");
+        for c in [
+            "cat > ci.yml <<'EOF'\nrun: |\n  git push origin leak\nEOF",
+            "cat > release.sh <<EOF\ngit fetch fork\ngit push origin \"\\$1\"\nEOF\nchmod +x release.sh",
+            "tee notes.md <<EOF\ngit commit -am x; git push origin leak\nEOF",
+        ] {
+            assert_eq!(shell_plan(c), None, "{c}");
+        }
+        assert_clean(dir.path(), &[
+            "cat > ci.yml <<'EOF'\nrun: git push origin leak\nEOF\ngit add ci.yml && git commit -m ci && git push -u origin feat",
+            "git merge main -m \"sync\" && git push origin feat",
+            "git merge --no-ff -m 'sync with leak' main && git push origin feat",
+            "git cherry-pick -m 1 HEAD && git push origin feat",
+            "git checkout README.md && git push origin feat",
+            "git checkout HEAD~1 -- README.md && git commit -m back && git push origin feat",
+            "git reset README.md && git push origin feat",
+            "BRANCH=$(git branch --show-current); git push -u origin \"$BRANCH\"",
+            "BRANCH=\"$(git rev-parse --abbrev-ref HEAD)\" && git push -u origin ${BRANCH}",
+            "B=feat\ngit push -u origin $B",
+            "BRANCH=$(git branch --show-current) && git commit -am 'fix (#12) for all' && git push -u origin \"$BRANCH\"",
+            "BRANCH=$(git branch --show-current) && git commit -am \"$(cat <<'EOF'\nRead (or don't)\nEOF\n)\" && git push -u origin \"$BRANCH\"",
+            "git branch -m better-name && git push -u origin better-name",
+            "git branch -m feat better-name && git push -u origin better-name",
+        ]);
+        // A shell gets it, now or later in the command: it runs.
+        assert_finds_leak(dir.path(), &[
+            "bash <<'EOF'\ngit push origin leak\nEOF",
+            "cat <<'EOF' | sh\ngit push origin leak\nEOF",
+            "cat > x.sh <<'EOF'\ngit push origin leak\nEOF\nbash x.sh",
+            "cat > x.sh <<'EOF'\ngit push origin leak\nEOF\nchmod +x x.sh && ./x.sh",
+            "cat > log.txt <<EOF\n$(cd . && git push origin leak)\nEOF",
+            // Set twice, or out of sight: it can't be told.
+            "B=feat; B=leak; git push origin $B",
+            "B=feat; read B <<< leak; git push origin $B",
+            "B=leak; git push origin \"$B\"",
+            "(B=feat); git push origin $B",
+            "git rebase -x 'git merge leak' main && git push origin feat",
+            "git branch -m leak other && git push origin other",
+            "git checkout leak && git push origin HEAD",
+        ]);
+    }
+
+    /// The pushes of every day, in the state each is made in.
+    #[test]
+    fn first_pushes_release_tags_and_small_new_remotes_stay_quiet() {
+        let (dir, repo) = repo_with_leak();
+        switch(&repo, "feat");
+        std::fs::write(dir.path().join("new.ts"), "ok\n").unwrap();
+        commit_all(&repo, "clean work");
+        repo.remote("mirror", "https://example.invalid/mirror.git").unwrap();
+        assert_clean(dir.path(), &[
+            "git push -u origin feat",
+            "git tag -a v1.2.0 -m \"Release 1.2.0\" && git push origin v1.2.0",
+            "git tag v1.2.0 && git push origin feat --tags",
+            "git fetch origin && git push origin feat",
+            "git pull --rebase origin main && git push origin feat",
+            "git push mirror main",
+            "git remote add copy https://example.invalid/copy.git && git push -u copy main",
+            "git push https://example.invalid/new.git main",
+        ]);
+    }
+
     /// A committed blob larger than the scan budget: in a tree-to-tree diff
     /// its size isn't known until the patch is generated, so it must still
     /// make push and PR scans partial (never silently clean).

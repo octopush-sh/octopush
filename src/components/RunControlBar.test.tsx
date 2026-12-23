@@ -416,6 +416,8 @@ describe("RunControlBar", () => {
     });
     const { unmount } = render(<RunControlBar run={run("paused")} blockedStage={unreadable} loopTargetRole={null} loopState={null} {...h} />);
     expect(screen.getByText(/couldn't read the worktree's changes, so nothing was checked/)).toBeInTheDocument();
+    expect(screen.getByText("not fully checked")).toBeInTheDocument();
+    expect(screen.queryByText("possible secret")).toBeNull();
     expect(screen.getByRole("button", { name: "Proceed regardless" })).toBeInTheDocument();
     unmount();
     const partial = stage({

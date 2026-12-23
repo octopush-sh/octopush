@@ -69,6 +69,12 @@ export function secretRefusal(err: unknown): SecretRefusal | null {
 /** The masked preview's tooltip, wherever a finding shows one. */
 export const PREVIEW_TIP = "Only a provider's prefix and the last four characters, to tell keys apart";
 
+/** The label over a guard's question: a finding, or nothing found and not
+ *  everything checked. */
+export function guardLabel(total: number): string {
+  return total > 0 ? "Possible secret" : "Not fully checked";
+}
+
 /** Shown whenever a scan didn't reach the end of the change. */
 export const PARTIAL_NOTE = "The scan couldn't finish, so part of this wasn't checked.";
 

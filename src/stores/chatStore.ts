@@ -229,6 +229,8 @@ export interface PendingApproval {
   secret?: boolean;
   /** The command also stages, so the scan read uncommitted changes. */
   coversUncommitted?: boolean;
+  /** The secret guard found nothing but couldn't check everything. */
+  nothingFound?: boolean;
   /** What the card asks about when it isn't a destructive command (#1147):
    *  an MCP tool call, a file tool reading or writing outside the workspace
    *  (`command` is then the path, and there is no "don't ask again"), or a
@@ -265,7 +267,7 @@ export type ApprovalKind = "mcp" | "read" | "write" | "run" | "edit" | "exec" | 
 function approvalMarks(c: Omit<PendingApproval, "callId" | "threadId" | "command" | "reason">) {
   return {
     ...(c.trustServer && c.trustTool ? { trustServer: c.trustServer, trustTool: c.trustTool } : {}),
-    ...(c.secret ? { secret: true, coversUncommitted: c.coversUncommitted === true } : {}),
+    ...(c.secret ? { secret: true, coversUncommitted: c.coversUncommitted === true, ...(c.nothingFound ? { nothingFound: true } : {}) } : {}),
     ...(c.kind ? { kind: c.kind } : {}),
     ...(c.sensitive ? { sensitive: true } : {}),
     ...(c.rememberDir ? { rememberDir: c.rememberDir } : {}),
@@ -1433,6 +1435,7 @@ export const useChatStore = create<ChatState>((set, get) => {
     reason: string;
     secret?: boolean;
     coversUncommitted?: boolean;
+    nothingFound?: boolean;
     kind?: ApprovalKind;
     sensitive?: boolean;
     rememberDir?: string;
@@ -1462,7 +1465,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       typeof document !== "undefined" &&
       document.hasFocus();
     useAttentionStore.getState().raiseApproval(p.workspaceId, (waiting[0] ?? p).command, !looking);
-    notifyApprovalWaiting(p.workspaceId, { secret: p.secret === true, kind: p.kind });
+    notifyApprovalWaiting(p.workspaceId, { secret: p.secret === true, nothingFound: p.nothingFound === true, kind: p.kind });
     set((s) => {
       const cur = s.pendingApprovalsByWs[p.workspaceId] ?? EMPTY_APPROVALS;
       if (cur.some((a) => a.callId === p.callId)) return {};

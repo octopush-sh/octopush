@@ -37,5 +37,8 @@ describe("decideApprovalNotification", () => {
       title: "Talk needs a decision",
       body: "A workspace — A commit or push is waiting for your approval (possible secret)",
     });
+    expect(decideApprovalNotification({ secret: true, nothingFound: true }, "auth-flow").body).toBe(
+      "auth-flow — A commit or push is waiting for your approval (it couldn't be checked in full for secrets)",
+    );
   });
 });
