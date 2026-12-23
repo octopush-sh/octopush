@@ -397,6 +397,37 @@ export interface BlockedAsk {
  *  ("…accepted the recommended defaults (from Mission Control)"). */
 export type AnswerSource = "mission_control";
 
+/** A kind of check, from the command that ran it ("types" is a type check).
+ *  Mirrors the Rust `evidence::CheckClass`; the shared cases in
+ *  `src-tauri/tests/fixtures/evidence/cases.json` hold the two together. */
+export type CheckClass = "test" | "build" | "lint" | "types";
+
+/** The last command of one class a stage's session ran. Mirrors `evidence::Check`. */
+export interface StageCheck {
+  class: CheckClass;
+  /** Its short label, credentials redacted. */
+  command: string;
+  /** `refused`: stopped before it ran (a denial, the sandbox's boundary).
+   *  `unknown`: it ran, and the journal can't tell how it went. */
+  result: "passed" | "failed" | "timed_out" | "backgrounded" | "refused" | "unknown";
+  /** How long it ran; null when the journal can't tell. */
+  ms: number | null;
+  /** The stage edited a file after the run started. */
+  beforeEdit: boolean;
+}
+
+/** A claim of the artifact the journal doesn't back: the check never ran
+ *  (`not_run`), it passed before the last edit (`stale`), its last run
+ *  didn't pass (`last_failed`), or the journal can't tell (`unknown`).
+ *  Mirrors `evidence::ClaimState`. */
+export type ClaimState = "not_run" | "stale" | "last_failed" | "unknown";
+
+/** Mirrors `evidence::Evidence` (#1483). */
+export interface StageEvidence {
+  checks: StageCheck[];
+  unbacked: { class: CheckClass; state: ClaimState }[];
+}
+
 export interface RunStage {
   id: string;
   runId: string;
@@ -434,6 +465,10 @@ export interface RunStage {
    *  (its result event's `permission_denials`; set by `get_run`; #893).
    *  0/absent = none. Each is in the stage's journal as "refused · …". */
   refusedCalls?: number;
+  /** The checks the stage's session ran and the claims of its artifact they
+   *  don't back, read from its own journal (set by `get_run`; #1483).
+   *  null/absent when it ran none and claimed none. */
+  evidence?: StageEvidence | null;
   /** The context size of the stage's latest top-level assistant message —
    *  input + cache read + cache write, Talk's `contextTokens` (set by
    *  `get_run` and `run://context`; #895). Claude CLI stages only; null/absent

@@ -107,6 +107,23 @@ describe("CompanionReview", () => {
     expect(screen.queryByRole("button", { name: /implement/ })).toBeNull();
   });
 
+  it("shows what the stage that last changed the diff ran, under the chips (#1483)", () => {
+    const { container } = render(<CompanionReview workspaceId="w1" workspacePath="/repo" gitStatus={gitStatus()} />);
+    const line = () => container.querySelector('[data-tour="review-companion-evidence"]');
+    act(() => useChangedBy.getState().publish("w1", [{ key: "implement", label: "implement", files: 1 }]));
+    expect(line()).toBeNull();
+    const lastTouch = {
+      stage: "implement",
+      evidence: {
+        checks: [{ class: "test" as const, command: "npm test", result: "passed" as const, ms: 41_000, beforeEdit: false }],
+        unbacked: [{ class: "lint" as const, state: "stale" as const }],
+      },
+    };
+    act(() => useChangedBy.setState({ dataByWs: { w1: { key: "k", data: { snapshots: {}, trailers: {}, crew: true, lastTouch } } } }));
+    expect(line()).toHaveTextContent("implement ran tests ✓ 41s · lint — claimed, not re-run since the last edit");
+    act(() => resetChangedBy());
+  });
+
   it("words the To review verdict for each mix of files", () => {
     expect(toReviewText(2, 0, 0)).toBe("2 files to review.");
     expect(toReviewText(0, 1, 0)).toBe("1 file still being read.");
