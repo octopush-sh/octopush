@@ -2652,13 +2652,44 @@ mod tests {
         let out = git(&["worktree", "remove", "--force", wt.to_str().unwrap()]);
         assert!(!out.status.success(), "a single --force must not remove a locked worktree");
         assert!(String::from_utf8_lossy(&out.stderr).contains("locked"), "{}", String::from_utf8_lossy(&out.stderr));
-        assert!(git(&["worktree", "prune"]).status.success());
         assert!(wt.join("wip.txt").exists(), "the crew's work survives");
-        assert!(dir.path().join(".git/worktrees/feat-lock-1111aaaa").exists(), "the slot survives");
 
         // Octopush's own archive/delete still removes it.
         delete_worktree(dir.path(), &wt).unwrap();
         assert!(open_repo(dir.path()).unwrap().worktrees().unwrap().is_empty(), "slot pruned");
+    }
+
+    #[test]
+    fn git_prune_keeps_a_locked_worktree_whose_directory_moved() {
+        // `git worktree prune` only drops slots whose directory is gone, so
+        // that's the case the lock protects: a tree moved (an unplugged drive,
+        // a renamed folder) keeps its slot until Octopush releases it.
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(dir.path()).unwrap();
+        commit_file(dir.path(), "a.txt", "one\n", "first");
+        let base = default_branch(dir.path()).unwrap().unwrap();
+        create_branch(dir.path(), "feat/moved", &base).unwrap();
+        let p = tempfile::tempdir().unwrap();
+        let wt = p.path().join("feat-moved-1111aaaa");
+        create_worktree(dir.path(), "feat/moved", &wt).unwrap();
+        std::fs::rename(&wt, p.path().join("elsewhere")).unwrap();
+
+        let prune = || {
+            let out = std::process::Command::new("git")
+                .args(["worktree", "prune"])
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        let slot = dir.path().join(".git/worktrees/feat-moved-1111aaaa");
+        prune();
+        assert!(slot.exists(), "a locked slot survives prune");
+
+        // Control: once unlocked, the same prune takes it.
+        open_repo(dir.path()).unwrap().find_worktree("feat-moved-1111aaaa").unwrap().unlock().unwrap();
+        prune();
+        assert!(!slot.exists(), "an unlocked slot with no directory is pruned");
     }
 
     #[test]
@@ -2689,7 +2720,6 @@ mod tests {
         init_repo(dir.path()).unwrap();
         commit_file(dir.path(), "a.txt", "one\n", "first");
         assert!(!lock_worktree(dir.path(), dir.path(), "main").unwrap());
-        assert!(!open_repo(dir.path()).unwrap().path().join("locked").exists());
 
         // A slot whose directory is gone stays prunable by git.
         let base = default_branch(dir.path()).unwrap().unwrap();

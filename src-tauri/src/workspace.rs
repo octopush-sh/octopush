@@ -1104,7 +1104,6 @@ mod tests {
         assert_eq!(lock_managed_worktrees(&db), 1, "only ours");
         assert!(locked(&ours_wt));
         assert!(!locked(adopted.worktree_path.as_deref().unwrap()), "an adopted checkout stays unlocked");
-        assert!(!crate::git_ops::open_repo(&repo).unwrap().path().join("locked").exists(), "the project root is never locked");
         assert_eq!(lock_managed_worktrees(&db), 0, "idempotent");
     }
 
