@@ -1314,6 +1314,8 @@ fn claude_code_2_1_334_compacts_a_native_1m_stage_near_400k() {
     let m = Some(1_000_000);
     let likely = Some((400_000u64, Certainty::Likely));
     for model in [
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
         "claude-opus-5-5",
         "claude-opus-5-5[1m]",
         "claude-sonnet-5-5",
@@ -1366,11 +1368,13 @@ fn native_1m_models_are_the_documented_families() {
         "claude-fable-5-2",
         "claude-sonnet-5",
         "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
         "claude-sonnet-6",
         "claude-haiku-5-5",
         "claude-opus-4-7",
         "claude-opus-4-8",
         "claude-opus-5-5",
+        "claude-opus-5-6",
         "claude-opus-5-5[1m]",
         "Claude-Opus-5-5",
         "anthropic/claude-sonnet-5-5",
@@ -2125,6 +2129,7 @@ fn a_gateway_named_claude_model_gets_the_full_prompt() {
         "claude-haiku-4.5",
         // prefixed
         "anthropic/claude-sonnet-5.5",
+        "anthropic/claude-opus-5.6",
         "bedrock/claude-haiku-4-5",
         "openrouter/anthropic/claude-haiku-5-5",
         "us.anthropic.claude-sonnet-5-5-v1:0",

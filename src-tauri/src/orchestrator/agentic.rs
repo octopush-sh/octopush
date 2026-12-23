@@ -6,7 +6,7 @@ use crate::chat_engine::{build_llm_tools, execute_tool_with_env};
 use crate::error::{AppResult, ProviderErrorKind};
 use crate::orchestrator::types::{BlockedAsk, BlockedQuestion, ToolCallLog};
 use crate::providers::{
-    complete_with_retry, interruptible_sleep, retry_notice, Effort, LlmContent, LlmMessage,
+    complete_with_retry, forget_thinking, interruptible_sleep, preserves_thinking, retry_notice, Effort, LlmContent, LlmMessage,
     LlmProvider, LlmRequest, LlmResponse, LlmRole, LlmStopReason, LlmTool, LlmToolResult,
     LlmToolUse, truncated_round_turn, DEFAULT_MAX_RETRIES,
 };
@@ -944,6 +944,15 @@ pub async fn run_agentic_loop_billed(
         tools.extend(ext.definitions());
     }
     let mut messages: Vec<LlmMessage> = initial_messages;
+    // A model with preserved thinking answers a 400 to a thinking block whose
+    // system prompt, tools or earlier messages changed since. A saved
+    // conversation (an answered question, a Resume, a continued sub-agent) may
+    // meet another prompt or tool list now, so it goes on without its
+    // thinking; its text, tool calls and results stay.
+    let preserved = preserves_thinking(model);
+    if preserved {
+        forget_thinking(&mut messages);
+    }
     let mut out = AgenticResult::default();
     // What its commands are read against for the stage's evidence (#1483).
     let evidence_scope = crate::orchestrator::evidence::stage_scope(workspace_path);
@@ -1004,6 +1013,10 @@ pub async fn run_agentic_loop_billed(
         // only happens when the alternative is a hard context 400.)
         let n = compact_history(&mut messages, system.len(), context_char_budget);
         if n > 0 {
+            if preserved {
+                // The thinking after a shortened result no longer matches it.
+                forget_thinking(&mut messages);
+            }
             emitter.notice(&format!(
                 "context window filling — compacted {n} older tool result(s) to stay under the model's limit"
             ));

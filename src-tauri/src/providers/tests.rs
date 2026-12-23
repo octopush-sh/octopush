@@ -618,6 +618,10 @@ fn forced_result_request(model: &str) -> LlmRequest {
 fn anthropic_build_request_moves_a_forced_tool_to_structured_outputs_where_forcing_is_rejected() {
     // These reject a tool_choice of `tool` or `any` with a 400.
     for model in [
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+        "anthropic/claude-opus-5.6",
+        "us.anthropic.claude-sonnet-5-6-20261221-v1:0",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
         "claude-fable-5-1",
@@ -640,6 +644,11 @@ fn anthropic_build_request_moves_a_forced_tool_to_structured_outputs_where_forci
         // No effort asked for: thinking held at low, as close as these
         // models get to the forced call's none.
         assert_eq!(body["output_config"]["effort"], "low", "{model}");
+        // `thinking` stays out: a type these refuse (`disabled`, a budget)
+        // would be a 400, and so would a sampling field on the newest.
+        for field in ["thinking", "temperature", "top_p", "top_k"] {
+            assert!(body.get(field).is_none(), "{model}: {field}");
+        }
         // Every object schema gets additionalProperties:false, which the API
         // requires; a property named `type` and enum values are left alone.
         assert_eq!(
@@ -786,7 +795,9 @@ fn strict_result_schema() -> serde_json::Value {
 }
 
 /// Claude ids a gateway passes on to a model that rejects forced tool use.
-const GATEWAY_REJECTING: [&str; 5] = [
+const GATEWAY_REJECTING: [&str; 7] = [
+    "anthropic/claude-opus-5.6",
+    "bedrock/us.anthropic.claude-sonnet-5-6-v1:0",
     "anthropic/claude-opus-5.5",
     "claude-sonnet-5-5",
     "openrouter/anthropic/claude-fable-5.2",
@@ -892,6 +903,45 @@ fn openai_responses_keeps_forcing_the_function_where_the_model_accepts_it() {
     }
 }
 
+#[test]
+fn preserved_thinking_covers_5_6_and_fable_5_1_on_and_forgetting_keeps_the_calls() {
+    use super::{forget_thinking, preserves_thinking, LlmContent, LlmMessage, LlmRole};
+    for m in [
+        "claude-opus-5-6",
+        "claude-sonnet-5-6[1m]",
+        "anthropic/claude-opus-5.6",
+        "global.anthropic.claude-opus-5-6",
+        "us.anthropic.claude-sonnet-5-6-20261221-v1:0",
+        "claude-fable-5-1",
+        "claude-fable-5-2",
+    ] {
+        assert!(preserves_thinking(m), "{m}");
+    }
+    // A budget-thinking model must never lose the thinking a turn starts with.
+    for m in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-haiku-4-5", "claude-fable-5-20260301", "gpt-6-sol"] {
+        assert!(!preserves_thinking(m), "{m}");
+    }
+    let turn = |raw| LlmMessage {
+        role: LlmRole::Assistant,
+        content: LlmContent::AssistantWithTools { raw, text: "Checking.".into(), tool_uses: vec![] },
+    };
+    let text = json!({ "type": "text", "text": "Checking." });
+    let call = json!({ "type": "tool_use", "id": "t1", "name": "read_file", "input": {} });
+    let mut messages = vec![
+        turn(vec![
+            json!({ "type": "thinking", "thinking": "plan", "signature": "s" }),
+            text.clone(),
+            json!({ "type": "redacted_thinking", "data": "d" }),
+            call.clone(),
+        ]),
+        turn(vec![]),
+    ];
+    assert_eq!(forget_thinking(&mut messages), 2);
+    assert_eq!(forget_thinking(&mut messages), 0);
+    let LlmContent::AssistantWithTools { raw, .. } = &messages[0].content else { unreachable!() };
+    assert_eq!(*raw, vec![text, call]);
+}
+
 // ─── reasoning effort (per-stage thinking) ──────────────────────────────
 
 mod effort {
@@ -934,8 +984,8 @@ mod effort {
     }
 
     #[test]
-    fn fable_5_2_and_mythos_5_2_take_the_effort_path_with_xhigh() {
-        for m in ["claude-fable-5-2", "claude-mythos-5-2"] {
+    fn fable_mythos_5_2_and_opus_sonnet_5_6_take_the_effort_path_with_xhigh() {
+        for m in ["claude-fable-5-2", "claude-mythos-5-2", "claude-opus-5-6", "claude-sonnet-5-6"] {
             let (thinking, oc) = plan(m);
             assert_eq!(thinking.unwrap(), json!({ "type": "adaptive" }), "{m} = effort model");
             assert!(oc.is_some(), "{m} must carry output_config");

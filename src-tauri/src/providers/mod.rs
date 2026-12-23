@@ -211,7 +211,9 @@ pub struct LlmTool {
 /// Whether a model rejects forced tool use: a `tool_choice` of `any` or a
 /// named tool is a 400 ("tool_choice: type \"tool\" and \"any\" are not
 /// supported for this model.") on Opus 5.5, Sonnet 5.5, Fable 5.1/5.2 and
-/// Mythos 5.1/5.2 (Claude's "Define tools" page, forcing tool use). Opus 5,
+/// Mythos 5.1/5.2 (Claude's "Define tools" page, forcing tool use), and on
+/// Opus 5.6 and Sonnet 5.6 ("Use auto or none", "Request requirements" on
+/// each one's migration guide, checked 2026-12-23). Opus 5,
 /// Sonnet 5, Haiku 5.5, Fable 5 and Mythos 5 still accept it. On these models
 /// a forced call that only exists to get JSON back moves to structured
 /// outputs, on the Anthropic API and behind an OpenAI-compatible gateway,
@@ -224,9 +226,40 @@ pub struct LlmTool {
 /// (`claude-fable-5-20260301`) is not read as 5.2.
 pub fn rejects_forced_tool(model: &str) -> bool {
     let id = crate::token_engine::normalize_model_id(&model.to_ascii_lowercase());
-    ["opus-5-5", "sonnet-5-5", "fable-5-1", "fable-5-2", "mythos-5-1", "mythos-5-2"]
+    ["opus-5-6", "sonnet-5-6", "opus-5-5", "sonnet-5-5", "fable-5-1", "fable-5-2", "mythos-5-1", "mythos-5-2"]
         .iter()
         .any(|m| id.contains(m))
+}
+
+/// Whether a model has preserved thinking: each signed thinking block belongs
+/// to the system prompt, tools and earlier messages it was written after, and
+/// sending it back once any of them changed is a 400 by default ("bound to a
+/// different conversation"). Opus 5.6 and Sonnet 5.6 (each one's migration
+/// guide, checked 2026-12-23), as on Fable 5.1 and later. A request that
+/// changes what came before drops the blocks instead ([`forget_thinking`]).
+/// Matched on the normalized id, as [`rejects_forced_tool`].
+pub fn preserves_thinking(model: &str) -> bool {
+    let id = crate::token_engine::normalize_model_id(&model.to_ascii_lowercase());
+    ["opus-5-6", "sonnet-5-6", "fable-5-1", "fable-5-2"].iter().any(|m| id.contains(m))
+}
+
+/// Take the `thinking` and `redacted_thinking` blocks out of every assistant
+/// turn in `messages`; the text and tool calls stay, in order. For a
+/// [`preserves_thinking`] model whose earlier context changed: these models
+/// only think adaptively, which doesn't need an assistant turn to start with
+/// its thinking (a budget-thinking model does, so never call it for one). An
+/// OpenAI Responses turn holds no such blocks and is left as it is. Returns
+/// how many blocks went.
+pub fn forget_thinking(messages: &mut [LlmMessage]) -> usize {
+    let mut dropped = 0;
+    for m in messages.iter_mut() {
+        if let LlmContent::AssistantWithTools { raw, .. } = &mut m.content {
+            let before = raw.len();
+            raw.retain(|b| !matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")));
+            dropped += before - raw.len();
+        }
+    }
+    dropped
 }
 
 /// The forced tool whose schema a request sends as its response format

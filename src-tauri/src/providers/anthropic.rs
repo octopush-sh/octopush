@@ -318,7 +318,10 @@ fn parse_rate_limit(headers: &HeaderMap) -> Option<RateLimitSnapshot> {
 /// is a model Claude's thinking table lists as taking `adaptive` and the
 /// effort page lists as taking effort (Opus 4.6–5.5, Sonnet 4.6–5.5, Haiku
 /// 5.5, Fable 5–5.2, Mythos 5–5.2); an id that can't be checked against those
-/// tables stays out of every list.
+/// tables stays out of every list. Opus 5.6 and Sonnet 5.6 (their migration
+/// guides, checked 2026-12-23) have only this path: any other thinking type
+/// (`enabled` with a budget, `disabled`, `between_tools`) is a 400, and with
+/// `thinking` left out they think adaptively, at `medium` effort by default.
 fn is_effort_model(id: &str) -> bool {
     [
         "opus-4-6", "opus-4-7", "opus-4-8", "opus-5",
