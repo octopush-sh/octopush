@@ -4432,8 +4432,8 @@ mod tests {
             "function g", "{", "}", "!", "time", "du -L", "$X", "command cd", "wc -l",
         ];
         const WORDS: &[&str] = &[
-            "notes.md", "a.txt", ".", "..", "../a", "~", "~/.ssh", "~/.ssh/id_ed25519", "sub/dir", "foo(bar)", "baz(qux(1))", "(", ")", "((",
-            "))", "$(pwd)", "$(cat a.txt)", "$(echo $(date))", "`ls`", "`pwd -P`", "$PWD/../a", "${PWD}", "${HOME}/x", "$HOME", "$X",
+            "notes.md", "a.txt", ".", "sub", "~/x", "~", "~/.ssh", "~/.ssh/id_ed25519", "sub/dir", "foo(bar)", "baz(qux(1))", "(", ")", "((",
+            "))", "$(pwd)", "$(cat a.txt)", "$(echo $(date))", "`ls`", "`pwd -P`", "$PWD/sub", "${PWD}", "${HOME}/x", "$HOME", "$X",
             "\"a b\"", "'c d'", "\"$(pwd)\"", "$'\\x7e/k'", "$\"x\"", "{a,b}", "{1..3}", "*.md", "@(a|b)", "\\", "\\(", "#", "# c",
             "2>/dev/null", ">out.txt", ">>~/log", "<a.txt", "<<<word", "&>x", ">&2", "<(ls)", ">(cat)", "--dereference", "--de", "-L", "-R",
             "-c", "-e", "'", "\"", "`", "$(", "${", "\u{e9}", "\u{2192}\u{fc}", "\t", "--in=$PWD/f", "-c'print(1)'", "<<", "<<-",
@@ -4500,7 +4500,10 @@ mod tests {
         }
         let (_d, ws, home) = setup();
         std::fs::create_dir_all(ws.join("sub/dir")).unwrap();
-        // Small link-scan caps: a walker pointed at `..` stays cheap.
+        // Small link-scan caps: a walker pointed at home stays cheap. No
+        // `..` word: the crate's `..` literals are counted
+        // (scripts/ci-changes.test.mjs), and `cd`, `~` and `$PWD` already
+        // take the check out of the workspace.
         let caps = LinkCaps { entries: 2_000, depth: 8, time: std::time::Duration::from_millis(200) };
         let reach = Reach::new(&ws, None, Some(&home)).with_link_caps(caps);
         let mut r = Rng(0x9e37_79b9_7f4a_7c15);
