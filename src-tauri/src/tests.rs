@@ -29247,6 +29247,93 @@ mod secret_guard_tests {
         ]);
     }
 
+    /// A here-document's text is dropped only when nothing in the command can
+    /// run it: a program the reader doesn't know, or one only the shell can
+    /// name, may.
+    #[test]
+    fn a_here_document_the_command_may_run_is_read() {
+        let (dir, _repo) = repo_with_leak();
+        let push = "<<'EOF'\ngit push origin leak\nEOF\n";
+        let runs = [
+            format!("cat > job.sh {push}timeout 60 ./job.sh"),
+            format!("cat > job.sh {push}env CI=1 ./job.sh"),
+            format!("cat > job.sh {push}out=$(./job.sh)"),
+            format!("cat > job.sh {push}echo \"ran: `./job.sh`\""),
+            format!("cat > job.sh {push}./j*"),
+            format!("cat > job.sh {push}git add job.sh && git commit -m job && npm run job"),
+            format!("cat > job.sh {push}git -c alias.job='!./job.sh' job"),
+            format!("cat > .git/hooks/post-commit {push}git commit -m x"),
+            "cat > Makefile <<'EOF'\njob:\n\tgit push origin leak\nEOF\nmake job".to_string(),
+            format!("$SHELL {push}"),
+            format!("\"$BASH\" -s {push}"),
+            format!("while read -r line; do $line; done {push}"),
+            format!("tee >(bash) {push}"),
+            format!("sed 1e {push}"),
+            "python3 - <<'EOF'\nimport os\nos.system('''\ngit push origin leak\n''')\nEOF".to_string(),
+            // In quotes it opens nothing: these are the shell's own lines.
+            "echo \"about <<EOF\nmore\"\ngit push origin leak\nEOF".to_string(),
+        ];
+        assert_finds_leak(dir.path(), &runs.iter().map(String::as_str).collect::<Vec<_>>());
+        for c in [
+            format!("cat > job.sh {push}chmod +x job.sh && head -3 job.sh"),
+            format!("sed -i 's/a/e/' notes.md && cat >> notes.md {push}echo \"wrote $(date)\""),
+            format!("set -e; mkdir -p docs; cat > docs/release.md {push}if [ -f docs/release.md ]; then ls docs; fi"),
+        ] {
+            assert_eq!(shell_plan(&c), None, "{c}");
+        }
+        assert_clean(dir.path(), &[
+            &format!("mkdir -p .github/workflows && cat > .github/workflows/ci.yml {push}git add -A && git commit -m \"add CI\" && git push"),
+            &format!("cat > job.sh {push}git add job.sh && git commit -m \"$(cat <<'EOF'\nAdd it (don't run git push origin leak)\nEOF\n)\" && git push origin main"),
+        ]);
+    }
+
+    /// A merged side that holds the file as binary, or too large to compare,
+    /// says nothing about which lines are new: all of the file is read.
+    #[test]
+    fn a_merge_with_an_uncomparable_side_is_read_whole() {
+        let (dir, repo) = repo();
+        let root = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.reference("refs/remotes/origin/main", root.id(), true, "test").unwrap();
+        let commit = |content: &[u8], parents: &[&git2::Commit]| {
+            let mut tree = repo.treebuilder(Some(&root.tree().unwrap())).unwrap();
+            tree.insert("notes.ts", repo.blob(content).unwrap(), 0o100644).unwrap();
+            let tree = repo.find_tree(tree.write().unwrap()).unwrap();
+            repo.find_commit(repo.commit(None, &sig(), &sig(), "notes", &tree, parents).unwrap()).unwrap()
+        };
+        let key = format!("ok\n{}\n", true_positives().remove(4).2);
+        let ours = commit(b"ok\n", &[&root]);
+        for theirs in [b"\0\x01binary\0".to_vec(), vec![b'y'; 16 * 1024 * 1024 + 10]] {
+            let theirs = commit(&theirs, &[&root]);
+            repo.reference("refs/remotes/origin/theirs", theirs.id(), true, "test").unwrap();
+            let merged = commit(key.as_bytes(), &[&ours, &theirs]);
+            repo.reference("refs/heads/feat", merged.id(), true, "test").unwrap();
+            assert_eq!(typed(dir.path(), "git push origin feat"), (vec!["notes.ts".to_string()], false));
+        }
+    }
+
+    /// A variable the command may not set is unknown, whatever it sets it to.
+    #[test]
+    fn a_variable_set_only_sometimes_is_not_followed() {
+        let (dir, _repo) = repo_with_leak();
+        assert_finds_leak(dir.path(), &[
+            "[ -z \"$B\" ] && B=main; git push origin $B",
+            "test -n \"$B\" || B=main; git push origin \"$B\"",
+            "[ -z \"$B\" ] &&\nB=main; git push origin $B",
+            "[ -z \"$B\" ] && \\\nB=main; git push origin $B",
+            "[ -n \"$B\" ] || { echo unset; B=main; }; git push origin $B",
+            "if [ -z \"$B\" ]; then\nB=main\nfi; git push origin $B",
+            "case $1 in main)\nB=main\n;; esac; git push origin $B",
+        ]);
+        assert_clean(dir.path(), &[
+            "B=main; git push origin $B",
+            "B=main\ngit push origin \"$B\"",
+            "B=$(git branch --show-current) && git push -u origin \"$B\"",
+        ]);
+        // An abbreviated option's value names a branch as well.
+        assert_finds_leak(dir.path(), &["git rebase --ont=leak main && git push", "git rebase --onto=leak main && git push"]);
+        assert_clean(dir.path(), &["git merge --mess=sync main && git push"]);
+    }
+
     /// The pushes of every day, in the state each is made in.
     #[test]
     fn first_pushes_release_tags_and_small_new_remotes_stay_quiet() {

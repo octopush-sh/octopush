@@ -1559,7 +1559,8 @@ fn each_added(patch: &git2::Patch, mut take: impl FnMut(u32, &[u8]) -> bool) -> 
 }
 
 /// The lines of `file` that `tree` doesn't have, by number. `None` when all
-/// may be new: the file isn't in `tree`, or one of the two can't be read.
+/// may be new: the file isn't in `tree`, one of the two can't be read, or
+/// `tree` holds it as binary or too large to compare.
 /// `worktree` is the file's content when git holds no blob for it.
 fn lines_past(repo: &Repository, tree: &git2::Tree, file: &Changed, worktree: Option<&[u8]>) -> Option<HashSet<u32>> {
     let old = tree.get_path(Path::new(&file.path)).ok()?;
@@ -1575,8 +1576,13 @@ fn lines_past(repo: &Repository, tree: &git2::Tree, file: &Changed, worktree: Op
         Some(new) => git2::Patch::from_blobs(&old, None, new, None, Some(&mut opts())),
         None => git2::Patch::from_blob_and_buffer(&old, None, worktree?, None, Some(&mut opts())),
     };
+    let patch = patch.ok()?;
+    let content = new.as_ref().map(|b| b.content()).or(worktree)?;
+    if patch.num_hunks() == 0 && old.content() != content {
+        return None;
+    }
     let mut lines = HashSet::new();
-    each_added(&patch.ok()?, |n, _| lines.insert(n)).ok()?;
+    each_added(&patch, |n, _| lines.insert(n)).ok()?;
     Some(lines)
 }
 
@@ -2705,7 +2711,8 @@ fn made_branch(sub: &str, args: &[&str]) -> Option<(String, Option<String>)> {
 }
 
 /// The words of `git <sub> <args>` that can name a commit: no option, and
-/// nothing one takes, but for `rebase --onto`'s.
+/// nothing one of `valued` takes, abbreviated or not. Any other option's
+/// `=value` may (`rebase --onto=topic`).
 fn commit_words<'a>(sub: &str, args: &[&'a str]) -> Vec<&'a str> {
     let valued: &[&str] = match sub {
         "merge" => &["-m", "-F", "-X", "-s", "--message", "--file", "--strategy", "--strategy-option", "--cleanup", "--into-name"],
@@ -2719,8 +2726,10 @@ fn commit_words<'a>(sub: &str, args: &[&'a str]) -> Vec<&'a str> {
     while let Some(a) = it.next() {
         if valued.contains(&a) {
             it.next();
-        } else if let Some(onto) = a.strip_prefix("--onto=") {
-            out.push(onto);
+        } else if let Some((option, value)) = a.split_once('=').filter(|_| a.starts_with("--")) {
+            if !valued.iter().any(|v| v.starts_with(option)) {
+                out.push(value);
+            }
         } else if !a.starts_with('-') {
             out.push(a);
         }
@@ -2925,7 +2934,7 @@ struct Said {
     /// it may only be text, so it counts for what it could move and never as
     /// a commit, a push or a pull request.
     sends: bool,
-    /// A here-document's body: it counts only when the command runs a shell.
+    /// A here-document's body: it counts when the command may run it.
     body: bool,
 }
 
@@ -2986,10 +2995,14 @@ fn shell_parts(text: &str, said: Said, depth: usize, out: &mut Vec<Part>) {
             at += usize::from(argument(w));
             let marks = w.word.split(MARK).skip(1).step_by(2).filter_map(|n| n.parse::<usize>().ok());
             for body in marks.filter_map(|n| bodies.get(n)) {
-                // On its own as a command, it is a line of the shell's: what
-                // looked like a here-document was in a comment or in quotes.
-                let line = w.role == crate::chat_engine::WordRole::Program && w.word.matches(MARK).count() == 2 && w.word.starts_with(MARK) && w.word.ends_with(MARK);
-                shell_parts(&body.text, Said { body: said.body || (body.ends && !line), ..said }, depth + 1, out);
+                // Neither what the command gets on its input nor inside a
+                // `$(…)`, it opened in a comment or in quotes and is no
+                // here-document: its lines are the shell's.
+                let before = w.word.split(MARK).next().unwrap_or_default();
+                let count = |c: char| before.matches(c).count();
+                let inside = w.unmodeled && (count('(') > count(')') || count('`') % 2 == 1);
+                let real = w.role == crate::chat_engine::WordRole::Data || inside;
+                shell_parts(&body.text, Said { body: said.body || (body.ends && real), ..said }, depth + 1, out);
                 for run in &body.runs {
                     shell_parts(run, said, depth + 1, out);
                 }
@@ -3018,8 +3031,8 @@ struct HereDoc {
     /// The commands bash runs to fill it in (`$(…)`), when its delimiter isn't
     /// quoted.
     runs: Vec<String>,
-    /// Its closing line is there. Without one it may be no here-document at
-    /// all, so its text counts as commands.
+    /// Its closing line is there, and it doesn't open in quotes. Otherwise it
+    /// may be no here-document at all, so its text counts as commands.
     ends: bool,
 }
 
@@ -3045,7 +3058,8 @@ fn filled_by(body: &str) -> Vec<String> {
         });
         let end = end.map_or(body.len(), |i| at + i);
         let end = body[end..].find('\n').map_or(body.len(), |i| end + i);
-        out.push(body[at..end].replace('`', " "));
+        let run = &body[at..end];
+        out.push(if quoted { run.replace('`', ";") } else { run.to_string() });
         at = end;
     }
     out
@@ -3076,6 +3090,11 @@ fn lift_heredocs(text: &str) -> (String, Vec<HereDoc>) {
             if c.get(4).is_some() && line[delimiter.end()..].starts_with(['"', '\'']) {
                 continue;
             }
+            // Nor does it further on in a quoted text, but for a `$(…)` in it.
+            let before = c.get(0).map_or("", |m| &line[..m.start() + m.as_str().find('<').unwrap_or(0)]);
+            let in_quotes = ['"', '\''].iter().any(|q| {
+                before.matches(*q).count() % 2 == 1 && before.rsplit(*q).next().is_some_and(|text| !text.contains(['$', '`']))
+            });
             let ends = at.get(delimiter.as_str()).map(Vec::as_slice).unwrap_or_default();
             let end = ends.get(ends.partition_point(|&e| e < i)).copied();
             let body = lines[i..end.unwrap_or(lines.len())].join("\n");
@@ -3084,7 +3103,7 @@ fn lift_heredocs(text: &str) -> (String, Vec<HereDoc>) {
                 runs: if c.get(4).is_some() { filled_by(&body) } else { Vec::new() },
                 // Without an end every separator counts.
                 text: if end.is_some() { body } else { unquoted(&body) },
-                ends: end.is_some(),
+                ends: end.is_some() && !in_quotes,
             });
             out.extend(end.map(|e| lines[e].to_string()));
             i = end.map_or(lines.len(), |e| e + 1);
@@ -3093,16 +3112,72 @@ fn lift_heredocs(text: &str) -> (String, Vec<HereDoc>) {
     (out.join("\n"), bodies)
 }
 
-/// Whether a part runs text as commands: a shell, or a script the command
-/// names more than once, so may have written (`cat > x.sh`, then `./x.sh`).
-fn runs_text(words: &[String], command: &str) -> bool {
-    const SHELLS: [&str; 8] = ["sh", "bash", "zsh", "dash", "ksh", "fish", "eval", "source"];
-    let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    let Some(at) = program(&words) else { return false };
+/// Programs that write, move or show text and never run it.
+const NEVER_RUNS_TEXT: [&str; 38] = [
+    ":", "[", "basename", "cat", "cd", "chmod", "cp", "cut", "date", "diff", "dirname", "echo", "false", "fi", "gh", "git",
+    "grep", "head", "ln", "ls", "mkdir", "mv", "popd", "printf", "pushd", "pwd", "realpath", "rm", "sed", "set", "sleep",
+    "tail", "tee", "test", "touch", "true", "wc", "}",
+];
+
+/// Whether the command `text` may run a text it holds: true unless every
+/// program in it, those inside `$(…)`, backticks and process substitutions
+/// too, is one of [`NEVER_RUNS_TEXT`]. A program it doesn't know, or one only
+/// the shell can name, may.
+fn runs_text(text: &str, depth: usize) -> bool {
+    if depth == MAX_QUOTED {
+        return true;
+    }
+    let (text, bodies) = lift_heredocs(text);
+    let words = crate::chat_engine::command_words(&text.replace("<(", "$(").replace(">(", "$("));
+    let within = |w: &crate::chat_engine::CommandWord| w.unmodeled && filled_by(&w.word).iter().any(|run| runs_text(run, depth + 1));
+    bodies.iter().any(|b| !b.ends || b.runs.iter().any(|run| runs_text(run, depth + 1)))
+        || words.iter().any(within)
+        || words.chunk_by(|a, b| a.segment == b.segment).any(|seg| {
+            let own = seg.iter().filter(|w| !w.redirect && w.role != crate::chat_engine::WordRole::Data);
+            // What git runs by itself: a hook, or what its settings name.
+            let git_runs = |w: &str| [".git/", ".gitconfig", "hooks", ".husky"].iter().any(|place| w.contains(place));
+            seg.iter().any(|w| git_runs(&w.word) && !w.word.contains(char::is_whitespace))
+                || part_runs_text(&own.map(|w| w.word.as_str()).collect::<Vec<_>>())
+        })
+}
+
+/// [`runs_text`] for the words of one simple command.
+fn part_runs_text(words: &[&str]) -> bool {
+    /// `sed`'s `e` command and flag, which run a line.
+    static SED_RUNS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:^|[^A-Za-z\\])[gIimpMw0-9]*e[gIimpMw0-9]*(?:[\s;}]|$)").unwrap());
+    let at = program(words);
+    // `PATH=…`, `GIT_EDITOR=…` and the like name what a later program runs.
+    let names = |w: &&str| w.starts_with("GIT_") || ["PATH=", "ENV=", "EDITOR=", "VISUAL=", "PAGER="].iter().any(|v| w.contains(v));
+    if words[..at.unwrap_or(words.len())].iter().any(|w| names(w) || *w == "exec") {
+        return true;
+    }
+    let Some(at) = at else { return false };
     let (folder, name) = words[at].rsplit_once('/').unwrap_or(("", words[at]));
-    words.iter().any(|w| SHELLS.iter().any(|s| is_bin(w, s)))
-        || words[at] == "."
-        || (words[at].contains('/') && folder != "/usr/bin" && command.matches(name).count() > 1)
+    let args = &words[at + 1..];
+    let starts = |options: &[&str]| args.iter().any(|a| options.iter().any(|o| a.starts_with(o)));
+    if !matches!(folder, "" | "/bin" | "/usr/bin") || !NEVER_RUNS_TEXT.contains(&name) {
+        return true;
+    }
+    match name {
+        "sed" => args.iter().any(|a| match a.strip_prefix('-') {
+            Some(option) => option.contains('f') || option.contains('='),
+            None => SED_RUNS.is_match(a),
+        }),
+        "gh" => !matches!(args.first(), None | Some(&("pr" | "issue" | "release"))),
+        "git" => match git_subcommand(args) {
+            Some((sub, si)) => {
+                let known = KEEPS_BRANCHES.contains(&sub) || MOVES_TO_NAMED.contains(&sub);
+                let known = known || matches!(sub, "fetch" | "pull" | "remote" | "restore" | "stash" | "tag" | "worktree");
+                !known
+                    || matches!(sub, "config" | "grep" | "submodule")
+                    || args[..si].iter().any(|a| *a == "-c" || a.starts_with("--e") || a.starts_with("--config"))
+                    || starts(&["--ex", "--rec", "--upl"])
+                    || (sub == "rebase" && starts(&["-x"]))
+            }
+            None => false,
+        },
+        _ => false,
+    }
 }
 
 /// How many variables of one command are followed.
@@ -3110,16 +3185,17 @@ const MAX_VARIABLES: usize = 16;
 
 /// `command` with each variable it sets once, to a plain word or to the
 /// branch it is on, written out where it is used: `B=topic; git push origin
-/// "$B"`. Left as it is in a loop or a function, or with anything that could
-/// set the variable out of sight.
+/// "$B"`. Left as it is when it may be set only sometimes (after `&&` or `||`,
+/// in a command with an `if`, a `case`, a loop, a group or a function), or
+/// with anything that could set it out of sight.
 fn written_out(command: &str) -> Cow<'_, str> {
     static SETS: LazyLock<Regex> = LazyLock::new(|| {
         let word = r#"(?:"([\w./@-]+)"|'([\w./@-]+)'|([\w./@-]+))"#;
         let branch = CURRENT_BRANCH.as_str();
-        Regex::new(&format!(r#"(?:^|;|&&|\n)[ \t]*([A-Za-z_]\w*)=(?:{word}|"?({branch})"?)[ \t]*(?:;|&&|\n)"#)).unwrap()
+        Regex::new(&format!(r#"(?:^|[;\n])[ \t]*([A-Za-z_]\w*)=(?:{word}|"?({branch})"?)[ \t]*(?:;|&&|\n)"#)).unwrap()
     });
     static HIDES: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\b(?:for|while|until|select|function|eval|source|read|unset|declare|typeset|local|export|printf|mapfile|readarray|getopts|let|trap|alias)\b|(?:^|[;&|\n{]|\b(?:then|do|else)\s)\s*\.\s|\(\)|(?:^|[^$])\(").unwrap()
+        Regex::new(r"\b(?:if|case|for|while|until|select|function|eval|source|read|unset|declare|typeset|local|export|printf|mapfile|readarray|getopts|let|trap|alias)\b|(?:^|[;&|\n{]|\b(?:then|do|else)\s)\s*\.\s|\(\)|(?:^|[^$])[({]|(?:^|[\s;&|])#").unwrap()
     });
     // A plain quoted text, or a here-document's, sets nothing.
     static QUOTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""[^"$`\\]*"|'[^']*'"#).unwrap());
@@ -3129,6 +3205,10 @@ fn written_out(command: &str) -> Cow<'_, str> {
     }
     for c in SETS.captures_iter(command) {
         let (Some(name), Some(value)) = (c.get(1), (2..6).find_map(|i| c.get(i))) else { continue };
+        // On a line that goes on from `&&`, `||`, `|` or a continued one.
+        if command[..name.start()].trim_end().ends_with(['&', '|', '\\']) {
+            continue;
+        }
         let name = name.as_str();
         let used = Regex::new(&format!(r"\$\{{{name}\}}|\${name}\b")).unwrap();
         // Named anywhere else than to use it, it may be set there.
@@ -3161,7 +3241,7 @@ pub fn shell_plan(command: &str) -> Option<ShellPlan> {
     if text.contains("\\\n") {
         shell_parts(&text.replace("\\\n", ""), all, 0, &mut parts);
     }
-    if !parts.iter().any(|p| !p.said.body && runs_text(&p.words, &text)) {
+    if parts.iter().any(|p| p.said.body) && !runs_text(&text, 0) {
         parts.retain(|p| !p.said.body);
     }
     let parts: Vec<(Vec<&str>, bool)> = parts.iter().map(|p| (p.words.iter().map(String::as_str).collect(), p.said.sends)).collect();
