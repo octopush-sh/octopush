@@ -281,15 +281,19 @@ test("rerun-starved.yml runs main's script on two numbers, with no more rights t
 });
 
 test("ci.yml and release.yml ask for their own run, in a job that holds only actions: write and can't fail the run", () => {
-  for (const [file, needs] of [["ci.yml", "[frontend, changes, backend, repo-rules, sandbox-end]"], ["release.yml", "release"]]) {
+  for (const [file, needs, mac] of [["ci.yml", "[frontend, changes, backend, repo-rules, sandbox-end]", "backend"], ["release.yml", "release", "release"]]) {
     const live = workflow(file), at = live.indexOf("\n  rerun-starved:\n");
     assert.ok(at > 0, file);
     const job = live.slice(at);
     assert.ok(job.includes(`\n    needs: ${needs}\n`), file);
-    assert.match(job, /\n    if: always\(\) && .*'cancelled'/, file);
+    // Not `== 'cancelled'`: a job without a runner reads as something else there.
+    assert.ok(job.includes(`always() && needs.${mac}.result != 'success' && needs.${mac}.result != 'failure'`), file);
+    assert.doesNotMatch(job, /'cancelled'/, file);
     assert.match(job, /\n    permissions:\n      actions: write\n    steps:\n/, file);
     assert.match(job, /-f ref=main -f "inputs\[run_id\]=\$GITHUB_RUN_ID" -f "inputs\[attempt\]=\$GITHUB_RUN_ATTEMPT"/, file);
     assert.match(job, /\|\| echo "::warning::/, `${file}: a refused dispatch is a warning, so the run still reads as starved`);
-    assert.doesNotMatch(job, /secrets\.|uses:|\$\{\{ (?!github\.token)/, file);
+    const steps = job.slice(job.indexOf("\n    steps:\n"));
+    assert.doesNotMatch(steps, /secrets\.|uses:/, file);
+    assert.deepEqual([...steps.matchAll(/\$\{\{ (.*?) \}\}/g)].map((m) => m[1]), ["github.token", `needs.${mac}.result`], file);
   }
 });

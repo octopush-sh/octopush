@@ -284,8 +284,14 @@ jobs:
     # job that hit its timeout, or a run a newer push cancelled, may ask too
     # and is left alone. A refused request is only a warning: a failure here
     # would make the run look like it really failed.
+    # The result it reads for a job without a runner is not "cancelled" (seen
+    # 2026-12-23), so it asks whenever the backend was due (the opposite of its
+    # own `if`) and neither passed nor failed. It needs the other jobs only to
+    # come last: the run ends right after it.
     needs: [frontend, changes, backend, repo-rules, sandbox-end]
-    if: always() && contains(needs.*.result, 'cancelled')
+    if: >-
+      ${{ always() && needs.backend.result != 'success' && needs.backend.result != 'failure'
+      && !(needs.changes.result == 'success' && needs.changes.outputs.rust == 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -294,7 +300,9 @@ jobs:
       - name: Ask for the re-run
         env:
           GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ needs.backend.result }}
         run: >-
+          echo "backend's result: '$RESULT'";
           gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/rerun-starved.yml/dispatches"
           -f ref=main -f "inputs[run_id]=$GITHUB_RUN_ID" -f "inputs[attempt]=$GITHUB_RUN_ATTEMPT" >/dev/null
           && echo "asked rerun-starved.yml to look at this run"
