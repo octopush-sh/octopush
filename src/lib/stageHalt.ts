@@ -43,6 +43,17 @@ export function isSignInExpired(error: string | null): boolean {
   return !!error && error.split("\n").includes(SIGN_IN_MARKER);
 }
 
+/** The marker `cli_runner::apply_account_switch_refused` (`ACCOUNT_SWITCH_REFUSED`)
+ *  puts on a stage whose resume Claude Code refused because the session
+ *  began on another Claude account or API key (#1530). */
+const ACCOUNT_SWITCH_MARKER = "(halt: account_switch_refused)";
+
+/** Whether a stage error is such a refusal: no retry or model fixes it; the
+ *  director continues it on this account or starts the stage fresh. */
+export function isAccountSwitchRefused(error: string | null): boolean {
+  return !!error && error.split("\n").includes(ACCOUNT_SWITCH_MARKER);
+}
+
 /** The instruction files a thrash halt names (its `file: ` lines, in order;
  *  `cli_runner::compaction_thrash_files`). Paths only. */
 export function thrashFiles(error: string | null): string[] {
@@ -81,6 +92,14 @@ export function haltCause(error: string | null, maxIterations: number): HaltCaus
       remedy:
         `Claude Code stopped instead of going on with another sign-in. Run ${CLAUDE_LOGIN_COMMAND} in a terminal, then resume: Resume checks the sign-in first and continues the same session, with its spend and checkpoints kept.`,
       command: CLAUDE_LOGIN_COMMAND,
+    };
+  }
+  if (isAccountSwitchRefused(raw)) {
+    return {
+      title: "This session began on another Claude account or API key",
+      remedy:
+        "Claude Code is signed in to a different one now, so it stopped before going on, and nothing ran. Continue on this account bills the session's remaining turns to the account signed in now, and the journal records the change. Start this stage fresh runs it without the session, on the work in the workspace, with any feedback it was given.",
+      preferRerun: true,
     };
   }
   if (isDeferredToolHalt(raw)) {

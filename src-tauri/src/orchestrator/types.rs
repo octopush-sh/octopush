@@ -310,6 +310,10 @@ pub struct StageSpec {
     /// gone (set only by a Drop-the-call action): the `--resume` runs with
     /// `cli_runner::DROP_DEFERRED_TOOL_ENV` and `cli_runner::DROP_DEFERRED_PROMPT`.
     pub drop_deferred_call: bool,
+    /// The director chose to continue a session that began on another Claude
+    /// account or API key (set only by Continue on this account): the
+    /// `--resume` runs with `cli_runner::ALLOW_ACCOUNT_SWITCH_FLAG`.
+    pub allow_account_switch: bool,
     /// What the session being resumed had already reported spending (its last
     /// archived attempt's cost; `0.0` for a fresh run). A resumed Claude run
     /// reports the conversation's whole total, so its `--max-budget-usd` cap
@@ -564,6 +568,19 @@ pub enum CheckpointAction {
     /// dropping that call: Claude gets an error as its result and carries on.
     /// Refused on any other stage.
     DropDeferredCall {
+        max_turns_override: Option<i64>,
+    },
+    /// Continue a stage whose resume Claude Code refused because the session
+    /// began on another account or API key (`cli_runner::is_account_switch_refused`):
+    /// that one `--resume` runs with `--allow-account-switch`, with the
+    /// feedback the refused resume carried. Refused on any other stage.
+    ContinueOnThisAccount {
+        max_turns_override: Option<i64>,
+    },
+    /// Re-run such a stage without its session, which it forgets (worktree
+    /// kept, every note the stage was given in the prompt). Refused on any
+    /// other stage.
+    StartFresh {
         max_turns_override: Option<i64>,
     },
     /// Revert the worktree to the failed stage's baseline (drop only this
