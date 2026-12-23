@@ -3,7 +3,8 @@
  * push or pull request is refused with `SecretsFound`. Lists what was found
  * (kind · file:line · masked preview like `sk-ant-…9fQ2` — never the value,
  * #820), and says so when the scan stopped
- * at its 16 MB budget, or (a Talk message) which `@` blocks it couldn't
+ * at its 16 MB budget, when part of the change couldn't be read here
+ * (`unread`, #1917), or (a Talk message) which `@` blocks it couldn't
  * scan at all. "Leave it out" is the default focus and Escape's
  * action (for a Talk message, Escape cancels the send instead); the override is an explicit second choice that applies to this one
  * action and these exact findings only (the core rescans and checks the
@@ -16,6 +17,7 @@ import { DIALOG_ACTIONS, DIALOG_SHEET, DIALOG_TITLE } from "../lib/sheetStyles";
 import {
   PARTIAL_NOTE,
   PREVIEW_TIP,
+  UNREAD_NOTE,
   findingLocation,
   guardHeadline,
   overrideLabel,
@@ -53,7 +55,7 @@ export function SecretGuardDialog({ action, refusal, onLeaveOut, onOverride, onC
           <span className="octo-label text-octo-rouge">Possible secret</span>
         </div>
         <h2 className={`mt-2 ${DIALOG_TITLE}`}>
-          {guardHeadline(action, findings, total, unchecked)}
+          {guardHeadline(action, findings, total, unchecked, refusal.unread)}
         </h2>
         {findings.length > 1 || total > findings.length ? (
           <ul className="mt-3 space-y-1" aria-label="What was found">
@@ -83,7 +85,7 @@ export function SecretGuardDialog({ action, refusal, onLeaveOut, onOverride, onC
             was found, else this line does. */}
         {partial && (unchecked.length === 0 || total > 0) && (
           <p data-tour="secret-guard-partial" className="mt-3 font-mono text-[11px] text-octo-mute">
-            {unchecked.length > 0 ? uncheckedNote(unchecked) : PARTIAL_NOTE}
+            {unchecked.length > 0 ? uncheckedNote(unchecked) : refusal.unread ? UNREAD_NOTE : PARTIAL_NOTE}
           </p>
         )}
         <p className="mt-3 text-[13px] leading-[1.5] text-octo-sage">

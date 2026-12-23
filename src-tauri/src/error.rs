@@ -150,11 +150,13 @@ pub enum AppError {
     /// confirm dialog, and echoes `fingerprint` back to override exactly what
     /// it showed. Findings carry the file, line and kind only — never any
     /// part of the value; `findings` is capped, `total` is not.
-    #[error("possible secret: {}", crate::secret_scan::refusal_summary(.findings, *.total, *.partial))]
+    #[error("possible secret: {}", crate::secret_scan::refusal_summary_unread(.findings, *.total, *.partial, *.unread))]
     SecretsFound {
         findings: Vec<crate::secret_scan::SecretFinding>,
         total: usize,
         partial: bool,
+        /// Part of it couldn't be read here (#1917), not the 16 MB budget.
+        unread: bool,
         fingerprint: String,
     },
 
@@ -247,13 +249,14 @@ impl Serialize for AppError {
                 map.serialize_entry("limit", limit)?;
                 map.end()
             }
-            AppError::SecretsFound { findings, total, partial, fingerprint } => {
-                let mut map = ser.serialize_map(Some(6))?;
+            AppError::SecretsFound { findings, total, partial, unread, fingerprint } => {
+                let mut map = ser.serialize_map(Some(7))?;
                 map.serialize_entry("kind", "SecretsFound")?;
                 map.serialize_entry("message", &self.to_string())?;
                 map.serialize_entry("findings", findings)?;
                 map.serialize_entry("total", total)?;
                 map.serialize_entry("partial", partial)?;
+                map.serialize_entry("unread", unread)?;
                 map.serialize_entry("fingerprint", fingerprint)?;
                 map.end()
             }

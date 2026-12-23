@@ -26773,7 +26773,7 @@ mod secret_guard_tests {
 
         let report = scan_report(&[file("src/leak.ts", &refs)], &known, false);
         let err = crate::error::AppError::SecretsFound {
-            findings: findings.clone(), total: report.total, partial: false, fingerprint: report.fingerprint.clone(),
+            findings: findings.clone(), total: report.total, partial: false, unread: false, fingerprint: report.fingerprint.clone(),
         };
         let hold = SecretHold::from_report(report);
         let outputs = [
@@ -28046,6 +28046,162 @@ mod secret_guard_tests {
         assert_eq!(f[0].file, "new.ts");
     }
 
+    /// A blob the object database doesn't hold (a partial clone never
+    /// fetched it) used to fail the whole scan, and the guard let the push
+    /// through (#1917). Now that file is left unscanned, the scan is partial
+    /// and unread, so it asks, and the rest is still scanned.
+    #[test]
+    fn a_missing_blob_leaves_its_file_unscanned_and_the_scan_asks() {
+        let (dir, repo) = repo();
+        std::fs::write(dir.path().join("old.txt"), "first version\n").unwrap();
+        commit_all(&repo, "old");
+        std::fs::write(dir.path().join("old.txt"), "second version\n").unwrap();
+        commit_all(&repo, "edit");
+        std::fs::write(dir.path().join("leak.ts"), format!("{}\n", true_positives().remove(1).2)).unwrap();
+        commit_all(&repo, "leak");
+        let gone = git2::Oid::hash_object(git2::ObjectType::Blob, b"first version\n").unwrap().to_string();
+        std::fs::remove_file(dir.path().join(".git/objects").join(&gone[..2]).join(&gone[2..])).unwrap();
+        // A URL holds nothing we know of: every commit is read from the root.
+        let plan = shell_plan("git push https://example.invalid/r.git main").unwrap();
+        let c = shell_files(dir.path(), &plan).unwrap();
+        assert!(c.partial && c.unread, "{:?}", c.unscanned);
+        assert!(c.unscanned.contains(&format!("old.txt@{gone}")), "{:?}", c.unscanned);
+        let report = scan_collected(&c, &[]);
+        assert!(report.needs_confirmation());
+        assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+        assert_eq!(report.findings[0].file, "leak.ts");
+        assert!(report.summary().ends_with(UNREAD_NOTE), "{}", report.summary());
+        // The confirm is bound to what wasn't read.
+        assert_eq!(scan_collected(&shell_files(dir.path(), &plan).unwrap(), &[]).fingerprint, report.fingerprint);
+    }
+
+    /// A shell command's scan that fails asks instead of letting the command
+    /// through (#1917); the buttons' scans keep skipping, since the git
+    /// command that follows reports the problem there.
+    #[tokio::test]
+    async fn a_shell_scan_that_fails_asks_instead_of_skipping() {
+        let _s = SettingsGuard::new(serde_json::json!({}));
+        let fail = || -> crate::error::AppResult<Collected> {
+            Err(crate::error::AppError::Other("secret scan: object not found".into()))
+        };
+        assert!(guarded_scan(fail).await.is_none());
+        let report = guarded_shell_scan(fail).await.expect("it asks");
+        assert!(report.needs_confirmation() && report.unread && report.total == 0);
+        assert_eq!(report.summary(), UNREAD_NOTE);
+        match guard_shell(None, fail).await {
+            Err(crate::error::AppError::SecretsFound { partial: true, unread: true, total: 0, .. }) => {}
+            other => panic!("expected SecretsFound, got {:?}", other.map(|_| ())),
+        }
+        assert!(guard_shell(Some(report.fingerprint), fail).await.is_ok(), "the confirm lets this one run");
+        let _off = SettingsGuard::new(serde_json::json!({ "secretGuardEnabled": false }));
+        assert!(guarded_shell_scan(fail).await.is_none(), "guard off: nothing is scanned");
+    }
+
+    #[test]
+    fn shell_plan_keeps_what_a_pushing_lines_other_git_segments_name() {
+        let p = shell_plan("git checkout main && git merge --no-ff feature && git push origin main").unwrap();
+        assert_eq!(p.tips, ["feature", "main"]);
+        assert!(p.pulls.is_empty() && !p.applies && !p.every_ref);
+        assert_eq!(shell_plan("git merge feature"), None, "a line that doesn't push sends nothing");
+        assert!(shell_plan("git merge feature && git commit -m x").unwrap().tips.is_empty());
+        assert!(shell_plan("git pull . feature && git push").unwrap().pulls.is_empty(), "`.` is this repo");
+        assert_eq!(shell_plan("git pull --rebase fork main; git push").unwrap().pulls, [Some("fork".to_string())]);
+        assert_eq!(shell_plan("git pull && git push").unwrap().pulls, [None::<String>]);
+        assert!(shell_plan("git am fix.patch && git push").unwrap().applies);
+        for c in [
+            "git push --all origin",
+            "git push --branches",
+            "git push --mirror fork",
+            "git push --tags",
+            "git push --follow-tags origin main",
+            "git push --al origin",
+            "git push origin 'refs/heads/*:refs/heads/*'",
+            "git push origin :",
+        ] {
+            assert!(shell_plan(c).unwrap().every_ref, "{c}");
+        }
+        assert!(!shell_plan("git push --atomic origin main").unwrap().every_ref);
+    }
+
+    /// Commits an earlier segment brings onto HEAD's branch are pushed too,
+    /// though HEAD isn't on them before the line runs (#1917).
+    #[test]
+    fn shell_push_scans_what_the_lines_other_git_segments_bring_in() {
+        let (dir, repo) = repo();
+        let root = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.reference("refs/remotes/origin/main", root.id(), true, "test").unwrap();
+        repo.branch("feature", &root, false).unwrap();
+        repo.set_head("refs/heads/feature").unwrap();
+        std::fs::write(dir.path().join("leak.ts"), format!("{}\n", true_positives().remove(1).2)).unwrap();
+        commit_all(&repo, "leak on feature");
+        repo.set_head("refs/heads/main").unwrap();
+        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force())).unwrap();
+        let scan = |c: &str| scan_added(&shell_files(dir.path(), &shell_plan(c).unwrap()).unwrap(), &[]);
+        for c in [
+            "git merge feature && git push origin main",
+            "git merge feature && git push",
+            "git reset --hard feature && git push origin main",
+            "git pull . feature && git push origin main",
+            "git cherry-pick feature && git push origin main",
+            "git rebase feature && git push origin main",
+            "git checkout feature && git push origin HEAD",
+            "git push --all origin",
+            "git push origin 'refs/heads/*:refs/heads/*'",
+        ] {
+            let f = scan(c);
+            assert_eq!(f.len(), 1, "{c}: {f:?}");
+            assert_eq!(f[0].file, "leak.ts");
+        }
+        assert!(scan("git push origin main").is_empty());
+        // A pull from a remote the line doesn't push to, or `git am`, brings
+        // commits nobody can read here yet: the scan asks.
+        let collected = |c: &str| shell_files(dir.path(), &shell_plan(c).unwrap()).unwrap();
+        for c in ["git pull fork main && git push origin main", "git am fix.patch && git push origin main"] {
+            let got = collected(c);
+            assert!(got.partial && got.unread, "{c}");
+        }
+        let same = collected("git pull origin main && git push origin main");
+        assert!(!same.partial, "{:?}", same.unscanned);
+    }
+
+    /// An unborn HEAD (`git switch --orphan pages`) used to end the scan
+    /// before the named source was read (#1917).
+    #[test]
+    fn shell_push_from_an_unborn_head_still_scans_the_named_branch() {
+        let (dir, repo) = repo();
+        std::fs::write(dir.path().join("leak.ts"), format!("{}\n", true_positives().remove(1).2)).unwrap();
+        commit_all(&repo, "leak on main");
+        repo.set_head("refs/heads/pages").unwrap();
+        assert!(repo.head().is_err(), "HEAD is unborn");
+        let f = scan_added(&shell_files(dir.path(), &shell_plan("git push origin main").unwrap()).unwrap(), &[]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].file, "leak.ts");
+        assert!(scan_added(&shell_files(dir.path(), &shell_plan("git push origin").unwrap()).unwrap(), &[]).is_empty());
+    }
+
+    /// `git push origin feature` from main scans main's commits for what
+    /// origin lacks anywhere, not against `origin/feature` (#1917).
+    #[test]
+    fn shell_push_of_another_branch_reads_head_against_every_remote_ref() {
+        let (dir, repo) = repo();
+        let root = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.reference("refs/remotes/origin/feature", root.id(), true, "test").unwrap();
+        repo.branch("feature", &root, false).unwrap();
+        repo.set_head("refs/heads/feature").unwrap();
+        std::fs::write(dir.path().join("clean.ts"), "export const ok = 1;\n").unwrap();
+        commit_all(&repo, "clean feature work");
+        repo.set_head("refs/heads/main").unwrap();
+        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force())).unwrap();
+        std::fs::write(dir.path().join("leak.ts"), format!("{}\n", true_positives().remove(1).2)).unwrap();
+        let pushed = commit_all(&repo, "on main, already on origin");
+        repo.reference("refs/remotes/origin/main", pushed, true, "test").unwrap();
+        let f = scan_added(&shell_files(dir.path(), &shell_plan("git push origin feature").unwrap()).unwrap(), &[]);
+        assert!(f.is_empty(), "origin/main has main's commit already: {f:?}");
+        // To a remote that lacks it, HEAD's commit is still new.
+        let f = scan_added(&shell_files(dir.path(), &shell_plan("git push nowhere feature").unwrap()).unwrap(), &[]);
+        assert!(f.iter().any(|f| f.file == "leak.ts"), "{f:?}");
+    }
+
     /// A `git push` typed in Talk's shell goes to the branch's upstream, not
     /// necessarily `origin`, so its scan keeps the upstream range: commits
     /// `origin/<branch>` already has are still new to the other remote.
@@ -28756,6 +28912,7 @@ mod secret_guard_tests {
             partial: true,
             scope,
             unscanned: unscanned.iter().map(|s| s.to_string()).collect(),
+            unread: false,
         };
         let fp = |c: Collected| scan_collected(&c, &[]).fingerprint;
         assert_ne!(fp(c("push", &["big.bin@aaaa"])), fp(c("push", &["big.bin@bbbb"])));

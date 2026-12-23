@@ -158,6 +158,12 @@ impl SecretFinding {
 /// The one-line refusal text: the summary, "and N more" counted against the
 /// TOTAL (not the capped list), and the partial-scan note.
 pub fn refusal_summary(findings: &[SecretFinding], total: usize, partial: bool) -> String {
+    refusal_summary_unread(findings, total, partial, false)
+}
+
+/// [`refusal_summary`] of a scan that couldn't read part of what it covers
+/// (`unread`, #1917): its note says so instead of naming the byte budget.
+pub fn refusal_summary_unread(findings: &[SecretFinding], total: usize, partial: bool, unread: bool) -> String {
     let mut out = match findings {
         [] => String::new(),
         [f, ..] if total <= 1 => format!("{} in {}", f.kind, f.location()),
@@ -167,7 +173,7 @@ pub fn refusal_summary(findings: &[SecretFinding], total: usize, partial: bool) 
         if !out.is_empty() {
             out.push_str(" · ");
         }
-        out.push_str(PARTIAL_NOTE);
+        out.push_str(if unread { UNREAD_NOTE } else { PARTIAL_NOTE });
     }
     if out.is_empty() {
         out = "no possible secrets".into();
@@ -177,6 +183,11 @@ pub fn refusal_summary(findings: &[SecretFinding], total: usize, partial: bool) 
 
 /// Shown whenever the byte budget ran out before the scan reached the end.
 pub const PARTIAL_NOTE: &str = "scanned the first 16 MB; the rest wasn't checked";
+
+/// Shown when part of what the action sends couldn't be read here: a blob a
+/// partial clone never fetched, a commit the history walk couldn't reach,
+/// commits a pull from another remote brings in, or a scan that failed.
+pub const UNREAD_NOTE: &str = "part of it couldn't be read here, so it wasn't checked";
 
 // ─── Fingerprint ───────────────────────────────────────────────────────
 
@@ -386,6 +397,8 @@ pub struct ScanReport {
     pub findings: Vec<SecretFinding>,
     pub total: usize,
     pub partial: bool,
+    /// Part of it couldn't be read (always with `partial`), #1917.
+    pub unread: bool,
     pub fingerprint: String,
 }
 
@@ -393,6 +406,11 @@ impl ScanReport {
     /// A finding, or a scan that didn't reach the end: both ask first.
     pub fn needs_confirmation(&self) -> bool {
         self.total > 0 || self.partial
+    }
+
+    /// The one-line refusal text for this report.
+    pub fn summary(&self) -> String {
+        refusal_summary_unread(&self.findings, self.total, self.partial, self.unread)
     }
 }
 
@@ -1406,7 +1424,9 @@ pub fn scan_report(files: &[AddedFile], known: &[KnownSecret], partial: bool) ->
 /// Scan what a collector gathered, binding the fingerprint to its scope and,
 /// when partial, to what it left unscanned. What the guard and Direct use.
 pub fn scan_collected(c: &Collected, known: &[KnownSecret]) -> ScanReport {
-    report_of(&c.files, known, c.scope, c.partial, &c.unscanned)
+    let mut r = report_of(&c.files, known, c.scope, c.partial || c.unread, &c.unscanned);
+    r.unread = c.unread;
+    r
 }
 
 fn report_of(files: &[AddedFile], known: &[KnownSecret], scope: &str, partial: bool, unscanned: &[String]) -> ScanReport {
@@ -1415,7 +1435,21 @@ fn report_of(files: &[AddedFile], known: &[KnownSecret], scope: &str, partial: b
     let shown: Vec<SecretFinding> = hits.into_iter().filter(|h| h.shown).map(|h| h.finding).collect();
     let total = shown.len();
     let findings = shown.into_iter().take(MAX_FINDINGS).collect();
-    ScanReport { findings, total, partial, fingerprint }
+    ScanReport { findings, total, partial, unread: false, fingerprint }
+}
+
+/// The report of a scan that failed outright: nothing was checked, so it
+/// asks (#1917). Its fingerprint is bound to the scope and the error, so a
+/// confirm covers this failure only.
+fn unread_report(scope: &str, why: &str) -> ScanReport {
+    let unscanned = [format!("error {why}")];
+    ScanReport {
+        findings: Vec::new(),
+        total: 0,
+        partial: true,
+        unread: true,
+        fingerprint: fingerprint_hits(&[], scope, true, &unscanned),
+    }
 }
 
 // ─── Collecting the added side of a diff ───────────────────────────────
@@ -1433,6 +1467,10 @@ pub struct Collected {
     /// (or only partly) read (`path@stat:size:mtime_ns:inode:ctime_ns` when git has no
     /// blob id for it yet), `commit <oid>` for a commit it never reached.
     pub unscanned: Vec<String>,
+    /// Part of it couldn't be read here (a blob a partial clone never
+    /// fetched, a commit the walk couldn't reach, a pull from another
+    /// remote): the scan is partial and says why (#1917).
+    pub unread: bool,
 }
 
 impl std::ops::Deref for Collected {
@@ -1447,15 +1485,24 @@ struct Budget {
     left: usize,
     exhausted: bool,
     unscanned: Vec<String>,
+    unread: bool,
 }
 
 impl Budget {
     fn new() -> Self {
-        Budget { left: MAX_SCAN_BYTES, exhausted: false, unscanned: Vec::new() }
+        Budget { left: MAX_SCAN_BYTES, exhausted: false, unscanned: Vec::new(), unread: false }
+    }
+
+    /// Something the scan covers couldn't be read: it is left unscanned, and
+    /// the scan is partial, so it asks (#1917).
+    fn unreadable(&mut self, entry: String) {
+        self.exhausted = true;
+        self.unread = true;
+        self.unscanned.push(entry);
     }
 
     fn into_collected(self, files: Vec<AddedFile>, scope: &'static str) -> Collected {
-        Collected { files, partial: self.exhausted, scope, unscanned: self.unscanned }
+        Collected { files, partial: self.exhausted, scope, unscanned: self.unscanned, unread: self.unread }
     }
 }
 
@@ -1510,14 +1557,19 @@ fn opts() -> DiffOptions {
 /// A blob past `max_size` is never loaded: git flags it binary and no line
 /// callback runs. In a tree-to-tree diff `new_file().size()` is still 0 when
 /// the deltas are listed (libgit2 reads it only while generating the patch),
-/// so the size is checked in the per-file callback, where it is known, and a
+/// so the size is checked once the file's patch is loaded, where it is known, and a
 /// binary-flagged blob whose size is still unknown has it read from the
 /// object database's header. Either way such a file marks the scan partial.
+///
+/// Each file's patch is loaded on its own, so a blob the object database
+/// doesn't hold (a partial clone never fetched it) leaves that one file
+/// unscanned and marks the scan partial and unread, instead of failing the
+/// whole scan (#1917).
 fn collect_added(repo: &Repository, diff: &Diff, files: &mut Vec<AddedFile>, budget: &mut Budget) -> AppResult<()> {
     let mut index: std::collections::HashMap<String, usize> =
         files.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
     let path_of = |d: &git2::DiffDelta| d.new_file().path().map(|p| p.to_string_lossy().replace('\\', "/"));
-    // Every delta in foreach order: (path, new blob id, newly added), None
+    // Every delta in the diff's order: (path, new blob id, newly added), None
     // for a deletion.
     let mut order: Vec<Option<(String, Oid, bool)>> = Vec::new();
     // Register every delta first so a newly added empty or binary file is
@@ -1555,63 +1607,66 @@ fn collect_added(repo: &Repository, diff: &Diff, files: &mut Vec<AddedFile>, bud
     // The bytes this diff's added lines of each file took off the budget.
     let mut charged = vec![0usize; files.len()];
     let odb = repo.odb().ok();
-    // How many file callbacks have run: the delta being read is `pos - 1`.
-    let mut pos = 0usize;
-    let mut stopped = false;
+    // The delta being read when the budget ran out.
+    let mut stopped: Option<usize> = None;
     let mut oversized: Vec<String> = Vec::new();
-    let result = {
-        let stopped = &mut stopped;
-        let pos = &mut pos;
-        let oversized = &mut oversized;
-        let budget = &mut *budget;
-        let files = &mut *files;
-        let charged = &mut charged;
-        diff.foreach(
-            &mut |delta, _| {
-                *pos += 1;
-                if matches!(delta.status(), Delta::Deleted) {
-                    return true;
-                }
-                let new = delta.new_file();
-                let mut size = new.size();
-                if size == 0 && new.is_binary() && !new.id().is_zero() {
-                    size = odb
-                        .as_ref()
-                        .and_then(|o| o.read_header(new.id()).ok())
-                        .map(|(len, _)| len as u64)
-                        .unwrap_or(0);
-                }
-                if size > MAX_SCAN_BYTES as u64 {
-                    // Too large to read as text: the scan didn't see it.
-                    let p = path_of(&delta).unwrap_or_default();
-                    oversized.push(unscanned_entry(repo, &p, new.id()));
-                }
-                true
-            },
-            None,
-            None,
-            Some(&mut |delta, _hunk, line| {
+    let mut unread: Vec<String> = Vec::new();
+    'deltas: for (di, delta) in diff.deltas().enumerate() {
+        if matches!(delta.status(), Delta::Deleted) {
+            continue;
+        }
+        let Some(path) = path_of(&delta) else { continue };
+        let Some(&i) = index.get(&path) else { continue };
+        // Loading the patch reads both sides' blobs.
+        let patch = match git2::Patch::from_diff(diff, di) {
+            Ok(Some(p)) => p,
+            Ok(None) => continue,
+            Err(_) => {
+                unread.push(unscanned_entry(repo, &path, delta.new_file().id()));
+                continue;
+            }
+        };
+        let patched = patch.delta();
+        let new = patched.new_file();
+        let mut size = new.size();
+        if size == 0 && new.is_binary() && !new.id().is_zero() {
+            size = odb.as_ref().and_then(|o| o.read_header(new.id()).ok()).map(|(len, _)| len as u64).unwrap_or(0);
+        }
+        if size > MAX_SCAN_BYTES as u64 {
+            // Too large to read as text: the scan didn't see it.
+            oversized.push(unscanned_entry(repo, &path, new.id()));
+        }
+        let mut failed = false;
+        'hunks: for h in 0..patch.num_hunks() {
+            let Ok(count) = patch.num_lines_in_hunk(h) else {
+                failed = true;
+                break 'hunks;
+            };
+            for l in 0..count {
+                let Ok(line) = patch.line_in_hunk(h, l) else {
+                    failed = true;
+                    break 'hunks;
+                };
                 if line.origin() != '+' {
-                    return true;
+                    continue;
                 }
                 if budget.left == 0 {
                     budget.exhausted = true;
-                    *stopped = true;
-                    return false;
+                    stopped = Some(di);
+                    break 'deltas;
                 }
-                let Some(n) = line.new_lineno() else { return true };
-                let Some(path) = path_of(&delta) else { return true };
+                let Some(n) = line.new_lineno() else { continue };
                 let content = line.content();
                 budget.left = budget.left.saturating_sub(content.len());
                 let text = String::from_utf8_lossy(content).trim_end_matches(['\n', '\r']).to_string();
-                if let Some(&i) = index.get(&path) {
-                    files[i].lines.push((n, text));
-                    charged[i] += content.len();
-                }
-                true
-            }),
-        )
-    };
+                files[i].lines.push((n, text));
+                charged[i] += content.len();
+            }
+        }
+        if failed {
+            unread.push(unscanned_entry(repo, &path, new.id()));
+        }
+    }
     for (i, f) in files.iter_mut().enumerate() {
         let from = starts.get(i).copied().unwrap_or(0);
         if from > 0 && f.lines.len() > from {
@@ -1655,18 +1710,16 @@ fn collect_added(repo: &Repository, diff: &Diff, files: &mut Vec<AddedFile>, bud
         budget.exhausted = true;
         budget.unscanned.extend(oversized);
     }
-    if stopped {
+    for entry in unread {
+        budget.unreadable(entry);
+    }
+    if let Some(at) = stopped {
         // The file being read when the budget ran out, and every one after it.
-        for (p, id, _) in order.into_iter().skip(pos.saturating_sub(1)).flatten() {
+        for (p, id, _) in order.into_iter().skip(at).flatten() {
             budget.unscanned.push(unscanned_entry(repo, &p, id));
         }
     }
-    match result {
-        Ok(()) => Ok(()),
-        // Our own callback stopped it: the byte budget ran out.
-        Err(e) if e.code() == git2::ErrorCode::User => Ok(()),
-        Err(e) => Err(AppError::Other(format!("secret scan: reading the diff failed: {e}"))),
-    }
+    Ok(())
 }
 
 fn tree_of(repo: &Repository, oid: Oid) -> AppResult<git2::Tree<'_>> {
@@ -1731,23 +1784,27 @@ fn range_files(
             RangeBase::Root => {}
         }
     }
-    let commits: Vec<Oid> = match max_commits {
-        Some(cap) => walk.filter_map(|o| o.ok()).take(cap + 1).collect(),
-        None => walk.filter_map(|o| o.ok()).collect(),
-    };
+    // A walk that fails part-way (a commit the object database doesn't
+    // hold) stops there: what it didn't reach is unread, so the scan asks
+    // (#1917).
+    let mut commits: Vec<Oid> = Vec::new();
+    for step in walk {
+        match step {
+            Ok(oid) => commits.push(oid),
+            Err(e) => {
+                budget.unreadable(format!("history {}", e.message()));
+                break;
+            }
+        }
+        if max_commits.is_some_and(|cap| commits.len() > cap) {
+            break;
+        }
+    }
     if max_commits.is_some_and(|cap| commits.len() > cap) {
         for (base, head) in ranges {
-            let from = match base {
-                RangeBase::After(h) => Some(tree_of(repo, *h)?),
-                RangeBase::NotOn(glob) => match glob_merge_base(repo, glob, *head) {
-                    Some(mb) => Some(tree_of(repo, mb)?),
-                    None => None,
-                },
-                RangeBase::Root => None,
-            };
-            let to = tree_of(repo, *head)?;
-            let diff = repo.diff_tree_to_tree(from.as_ref(), Some(&to), Some(&mut opts())).map_err(err)?;
-            collect_added(repo, &diff, &mut files, budget)?;
+            if net_diff(repo, base, *head, &mut files, budget).is_err() {
+                budget.unreadable(format!("commit {head}"));
+            }
         }
         return Ok(files);
     }
@@ -1757,13 +1814,35 @@ fn range_files(
             budget.unscanned.extend(commits[i..].iter().map(|c| format!("commit {c}")));
             break;
         }
-        let commit = repo.find_commit(oid).map_err(err)?;
-        let to = commit.tree().map_err(err)?;
-        let from = commit.parent(0).ok().and_then(|p| p.tree().ok());
-        let diff = repo.diff_tree_to_tree(from.as_ref(), Some(&to), Some(&mut opts())).map_err(err)?;
-        collect_added(repo, &diff, &mut files, budget)?;
+        // A commit or tree that can't be read leaves that commit unscanned.
+        let read = repo.find_commit(oid).and_then(|commit| {
+            let to = commit.tree()?;
+            let from = commit.parent(0).ok().and_then(|p| p.tree().ok());
+            repo.diff_tree_to_tree(from.as_ref(), Some(&to), Some(&mut opts()))
+        });
+        match read {
+            Ok(diff) => collect_added(repo, &diff, &mut files, budget)?,
+            Err(_) => budget.unreadable(format!("commit {oid}")),
+        }
     }
     Ok(files)
+}
+
+/// One range read as a single diff from where it starts to `head`.
+fn net_diff(repo: &Repository, base: &RangeBase, head: Oid, files: &mut Vec<AddedFile>, budget: &mut Budget) -> AppResult<()> {
+    let from = match base {
+        RangeBase::After(h) => Some(tree_of(repo, *h)?),
+        RangeBase::NotOn(glob) => match glob_merge_base(repo, glob, head) {
+            Some(mb) => Some(tree_of(repo, mb)?),
+            None => None,
+        },
+        RangeBase::Root => None,
+    };
+    let to = tree_of(repo, head)?;
+    let diff = repo
+        .diff_tree_to_tree(from.as_ref(), Some(&to), Some(&mut opts()))
+        .map_err(|e| AppError::Other(format!("secret scan: {e}")))?;
+    collect_added(repo, &diff, files, budget)
 }
 
 /// The remote `push_branch` pushes to (`git push --set-upstream origin
@@ -1919,41 +1998,55 @@ pub fn push_files(path: &Path) -> AppResult<Collected> {
 /// the branch's upstream. `target` `None` is a bare push.
 ///
 /// A named source is read before the command runs, so it may not yet be
-/// what is pushed: `git merge feature && git push origin main` moves `main`
-/// to HEAD's commits first. So the range is the source's and HEAD's commits
-/// together, both against the destination's base (#1887). A remote with no
-/// remote-tracking ref (a URL, a path, a remote never fetched) is taken to
-/// hold nothing: every commit is new to it.
-fn shell_push_files(path: &Path, target: Option<&PushTarget>) -> AppResult<Collected> {
-    let repo = crate::git_ops::open_repo(path)?;
-    let Some(head) = repo.head().ok().and_then(|h| h.target()) else {
-        return Ok(Budget::new().into_collected(Vec::new(), "push"));
-    };
-    let Some(t) = target else {
-        return push_range_files(&repo, None, None, head);
-    };
-    // The refspec's source (`git push origin topic`, `HEAD:release`), when it
-    // resolves; HEAD is scanned with it either way.
-    let src = t.src.as_deref().filter(|s| !s.is_empty() && *s != "HEAD");
-    let from = src
-        .and_then(|s| repo.revparse_single(s).ok())
-        .and_then(|o| o.peel_to_commit().ok())
-        .map(|c| c.id())
-        .filter(|&f| f != head);
-    let dst = t
-        .dst
-        .as_deref()
-        .or(src)
-        .filter(|d| *d != "HEAD")
-        .map(|d| d.strip_prefix("refs/heads/").unwrap_or(d).to_string())
-        .or_else(|| head_branch(&repo));
-    let ranges: Vec<(RangeBase, Oid)> = from
-        .into_iter()
-        .chain([head])
-        .map(|tip| (remote_base(&repo, &t.remote, dst.as_deref(), tip).unwrap_or(RangeBase::Root), tip))
-        .collect();
+/// what is pushed: in `git branch -f main HEAD; git push origin main`, `main`
+/// takes HEAD's commits first. So HEAD is scanned with the source, for what
+/// the remote lacks (#1887). `extra` are the line's other commits
+/// ([`extra_tips`], #1917), each against the destination's base. A remote
+/// with no remote-tracking ref (a URL, a path, a remote never fetched) is
+/// taken to hold nothing: every commit is new to it. The source is resolved
+/// before HEAD, so an unborn HEAD (`git switch --orphan`) still scans it.
+fn shell_push_files(repo: &Repository, target: Option<&PushTarget>, extra: &[Oid]) -> AppResult<Collected> {
+    let head = repo.head().ok().and_then(|h| h.target());
+    let mut ranges: Vec<(RangeBase, Oid)> = Vec::new();
+    match target {
+        // A bare push goes to the branch's upstream.
+        None => {
+            for tip in head.into_iter().chain(extra.iter().copied()) {
+                ranges.push((base_or_unpushed(push_base(repo, tip)), tip));
+            }
+        }
+        Some(t) => {
+            // The refspec's source (`git push origin topic`, `HEAD:release`),
+            // when it resolves.
+            let src = t.src.as_deref().filter(|s| !s.is_empty() && *s != "HEAD");
+            let from = src.and_then(|s| commit_of(repo, s)).filter(|&f| Some(f) != head);
+            let dst = t
+                .dst
+                .as_deref()
+                .or(src)
+                .filter(|d| *d != "HEAD")
+                .map(|d| d.strip_prefix("refs/heads/").unwrap_or(d).to_string())
+                .or_else(|| head_branch(repo));
+            let base = |tip| remote_base(repo, &t.remote, dst.as_deref(), tip).unwrap_or(RangeBase::Root);
+            for tip in from.into_iter().chain(extra.iter().copied()) {
+                ranges.push((base(tip), tip));
+            }
+            if let Some(h) = head {
+                // HEAD is the source itself, or rides along with another
+                // one: then only what the remote lacks anywhere is new.
+                let b = match from {
+                    None => base(h),
+                    Some(_) => remote_base(repo, &t.remote, None, h).unwrap_or(RangeBase::Root),
+                };
+                ranges.push((b, h));
+            }
+        }
+    }
     let mut budget = Budget::new();
-    let files = range_files(&repo, &ranges, Some(MAX_RANGE_COMMITS), &mut budget)?;
+    if ranges.is_empty() {
+        return Ok(budget.into_collected(Vec::new(), "push"));
+    }
+    let files = range_files(repo, &ranges, Some(MAX_RANGE_COMMITS), &mut budget)?;
     Ok(budget.into_collected(files, "push"))
 }
 
@@ -2061,6 +2154,23 @@ pub struct ShellPlan {
     pub push_to: Vec<PushTarget>,
     /// A `gh pr create`, with its `--base`/`-B` when given.
     pub pr: Option<Option<String>>,
+    /// In a line that pushes: the arguments of its other git segments
+    /// (`feature` in `git merge feature && git push origin main`). Each that
+    /// resolves to a local commit before the line runs is pushed as well, so
+    /// it is scanned too (#1917).
+    pub tips: Vec<String>,
+    /// In a line that pushes: the remote of each `git pull` (`None` for the
+    /// branch's upstream; `git pull .` is left out, its branches are `tips`).
+    /// A pull from a remote the line doesn't push to brings commits nobody
+    /// can read here yet, so the scan asks.
+    pub pulls: Vec<Option<String>>,
+    /// In a line that pushes: a `git am`, which commits patches from outside
+    /// the repository; the scan asks.
+    pub applies: bool,
+    /// A push of every branch or tag: `--all`, `--branches`, `--mirror`,
+    /// `--tags`, `--follow-tags`, a wildcard refspec or `:`. Every local
+    /// branch and tag is scanned.
+    pub every_ref: bool,
 }
 
 impl ShellPlan {
@@ -2098,30 +2208,44 @@ const PUSH_FLAG_OPTIONS: [&str; 23] = [
 /// stands for, abbreviations included as git reads them; `None` for a flag,
 /// an unknown name or an ambiguous abbreviation.
 fn push_value_option(name: &str) -> Option<&'static str> {
-    if let Some(o) = PUSH_VALUE_OPTIONS.into_iter().find(|o| *o == name) {
+    push_long_option(name).filter(|o| PUSH_VALUE_OPTIONS.contains(o))
+}
+
+/// The long option a name (`al` in `--al`) stands for, abbreviations
+/// included as git reads them; `None` for an unknown name or an ambiguous
+/// abbreviation.
+fn push_long_option(name: &str) -> Option<&'static str> {
+    let all = || PUSH_VALUE_OPTIONS.into_iter().chain(PUSH_FLAG_OPTIONS);
+    if let Some(o) = all().find(|o| *o == name) {
         return Some(o);
     }
-    if name.is_empty() || PUSH_FLAG_OPTIONS.contains(&name) {
+    if name.is_empty() {
         return None;
     }
-    let mut named = PUSH_VALUE_OPTIONS.into_iter().chain(PUSH_FLAG_OPTIONS).filter(|o| o.starts_with(name));
+    let mut named = all().filter(|o| o.starts_with(name));
     match (named.next(), named.next()) {
-        (Some(o), None) if PUSH_VALUE_OPTIONS.contains(&o) => Some(o),
+        (Some(o), None) => Some(o),
         _ => None,
     }
 }
 
+/// The push options that send every branch or tag, not one refspec.
+const PUSH_EVERY_REF_OPTIONS: [&str; 5] = ["all", "branches", "mirror", "tags", "follow-tags"];
+
+fn unquote<'a>(a: &&'a str) -> &'a str {
+    a.trim_matches(['\'', '"'])
+}
+
 /// The targets of `git push`'s arguments (after `push`), or none when it
-/// names no remote. Options are skipped, those that take a value with it.
-/// As in git, a positional repository is the remote and `--repo` only counts
-/// without one (#1883, #1887): `git push --repo=fork origin feat` goes to
-/// origin.
-fn push_targets(args: &[&str]) -> Vec<PushTarget> {
-    fn unquote<'a>(a: &&'a str) -> &'a str {
-        a.trim_matches(['\'', '"'])
-    }
+/// names no remote, and whether it sends every branch or tag
+/// ([`ShellPlan::every_ref`]). Options are skipped, those that take a value
+/// with it. As in git, a positional repository is the remote and `--repo`
+/// only counts without one (#1883, #1887): `git push --repo=fork origin
+/// feat` goes to origin.
+fn push_targets(args: &[&str]) -> (Vec<PushTarget>, bool) {
     let mut positional = Vec::new();
     let mut repo_opt = None;
+    let mut every_ref = false;
     let mut i = 0;
     while i < args.len() {
         let t = unquote(&args[i]);
@@ -2135,6 +2259,7 @@ fn push_targets(args: &[&str]) -> Vec<PushTarget> {
                 Some((n, v)) => (n, Some(v)),
                 None => (long, None),
             };
+            every_ref |= push_long_option(name).is_some_and(|o| PUSH_EVERY_REF_OPTIONS.contains(&o));
             let Some(opt) = push_value_option(name) else { continue };
             let value = attached.or_else(|| {
                 i += 1;
@@ -2157,11 +2282,13 @@ fn push_targets(args: &[&str]) -> Vec<PushTarget> {
         Some((r, rest)) => (Some(*r), rest),
         None => (repo_opt, &[][..]),
     };
-    let Some(remote) = remote.filter(|r| !r.is_empty()) else { return Vec::new() };
+    // `refs/heads/*:refs/heads/*` sends every branch, `:` every matching one.
+    every_ref |= refspecs.iter().any(|s| s.contains('*') || s.trim_start_matches('+') == ":");
+    let Some(remote) = remote.filter(|r| !r.is_empty()) else { return (Vec::new(), every_ref) };
     if refspecs.is_empty() {
-        return vec![PushTarget { remote: remote.to_string(), src: None, dst: None }];
+        return (vec![PushTarget { remote: remote.to_string(), src: None, dst: None }], every_ref);
     }
-    refspecs
+    let targets = refspecs
         .iter()
         .map(|spec| {
             let spec = spec.strip_prefix('+').unwrap_or(spec);
@@ -2171,7 +2298,8 @@ fn push_targets(args: &[&str]) -> Vec<PushTarget> {
             };
             PushTarget { remote: remote.to_string(), src: Some(src.to_string()), dst }
         })
-        .collect()
+        .collect();
+    (targets, every_ref)
 }
 
 /// `git` or a path to it (`/usr/bin/git`).
@@ -2198,11 +2326,14 @@ fn git_subcommand<'a>(rest: &[&'a str]) -> Option<(&'a str, usize)> {
 /// The [`ShellPlan`] of `command`, or `None` when it neither commits, pushes
 /// nor opens a pull request. Each shell segment (split on `;`, `|`, `&` and
 /// newlines, like `chat_engine::dangerous_command`) is read on its own; a
-/// `git add` in any segment makes a commit cover uncommitted changes. A
+/// `git add` in any segment makes a commit cover uncommitted changes. In a
+/// line that pushes, the other git segments' arguments are kept as
+/// [`ShellPlan::tips`], and a `git pull` or `git am` noted (#1917). A
 /// heuristic over the text, not a shell parser: it errs towards scanning.
 pub fn shell_plan(command: &str) -> Option<ShellPlan> {
     let mut plan = ShellPlan::default();
     let (mut commits, mut stages) = (false, false);
+    let (mut tips, mut pulls, mut applies) = (Vec::new(), Vec::new(), false);
     for seg in command.split([';', '|', '&', '\n']) {
         let tokens: Vec<&str> = seg.split_whitespace().collect();
         if let Some(gi) = tokens.iter().position(|t| is_bin(t, "git")) {
@@ -2216,13 +2347,30 @@ pub fn shell_plan(command: &str) -> Option<ShellPlan> {
                 }
                 Some(("add" | "stage", _)) => stages = true,
                 Some(("push", si)) => {
-                    let targets = push_targets(&rest[si + 1..]);
+                    let (targets, every_ref) = push_targets(&rest[si + 1..]);
                     if targets.is_empty() {
                         plan.push = true;
                     }
                     plan.push_to.extend(targets);
+                    plan.every_ref |= every_ref;
                 }
-                _ => {}
+                Some((sub, si)) => {
+                    // `git merge feature`, `git reset --hard feature`,
+                    // `git checkout feature`: what they name may be pushed.
+                    let args: Vec<String> = rest[si + 1..]
+                        .iter()
+                        .map(unquote)
+                        .filter(|t| !t.is_empty() && !t.starts_with('-') && !t.contains(['<', '>']))
+                        .map(str::to_string)
+                        .collect();
+                    match sub {
+                        "pull" if args.first().map(String::as_str) != Some(".") => pulls.push(args.first().cloned()),
+                        "am" => applies = true,
+                        _ => {}
+                    }
+                    tips.extend(args);
+                }
+                None => {}
             }
         }
         if let Some(hi) = tokens.iter().position(|t| is_bin(t, "gh")) {
@@ -2239,6 +2387,11 @@ pub fn shell_plan(command: &str) -> Option<ShellPlan> {
     if commits {
         plan.commit = Some(stages);
     }
+    if plan.push || !plan.push_to.is_empty() {
+        tips.sort();
+        tips.dedup();
+        (plan.tips, plan.pulls, plan.applies) = (tips, pulls, applies);
+    }
     (plan != ShellPlan::default()).then_some(plan)
 }
 
@@ -2253,25 +2406,94 @@ pub fn shell_files(path: &Path, plan: &ShellPlan) -> AppResult<Collected> {
         Some(false) => parts.push(staged_files(path)?),
         None => {}
     }
-    if plan.push {
-        parts.push(shell_push_files(path, None)?);
-    }
-    for t in &plan.push_to {
-        parts.push(shell_push_files(path, Some(t))?);
+    let mut foreign = Vec::new();
+    if plan.push || !plan.push_to.is_empty() {
+        let repo = crate::git_ops::open_repo(path)?;
+        let extra = extra_tips(&repo, plan);
+        if plan.push {
+            parts.push(shell_push_files(&repo, None, &extra)?);
+        }
+        for t in &plan.push_to {
+            parts.push(shell_push_files(&repo, Some(t), &extra)?);
+        }
+        foreign = foreign_sources(&repo, plan);
     }
     if let Some(base) = &plan.pr {
         match base.clone().or_else(|| crate::git_ops::repo_default_branch(path)) {
             Some(b) => parts.push(pr_files(path, &b)?),
-            None => parts.push(shell_push_files(path, None)?),
+            None => parts.push(shell_push_files(&crate::git_ops::open_repo(path)?, None, &[])?),
         }
     }
     let mut out = Collected { scope: "shell", ..Collected::default() };
     for c in parts {
         out.files.extend(c.files);
         out.partial |= c.partial;
+        out.unread |= c.unread;
         out.unscanned.extend(c.unscanned);
     }
+    if !foreign.is_empty() {
+        out.partial = true;
+        out.unread = true;
+        out.unscanned.extend(foreign);
+    }
     Ok(out)
+}
+
+/// The commits a line that pushes may send beyond each refspec's source and
+/// HEAD, resolved before it runs (#1917): what its other git segments name
+/// (`git merge feature && git push origin main` sends `feature`'s commits;
+/// so do `git reset --hard feature`, `git pull . feature`, `git cherry-pick
+/// feature`, `git rebase feature` and `git checkout feature` before a push),
+/// and for `--all`, `--mirror`, `--tags`, `--follow-tags` or a wildcard
+/// refspec, every local branch and tag. A name that resolves to no commit
+/// (a path, a commit message) is ignored.
+fn extra_tips(repo: &Repository, plan: &ShellPlan) -> Vec<Oid> {
+    let mut tips: Vec<Oid> = plan.tips.iter().filter_map(|t| commit_of(repo, t)).collect();
+    if plan.every_ref {
+        for glob in ["refs/heads/*", "refs/tags/*"] {
+            tips.extend(
+                repo.references_glob(glob)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|r| r.ok()?.peel_to_commit().ok().map(|c| c.id())),
+            );
+        }
+    }
+    tips.sort();
+    tips.dedup();
+    tips
+}
+
+/// The commit `spec` names in `repo`, if any.
+fn commit_of(repo: &Repository, spec: &str) -> Option<Oid> {
+    repo.revparse_single(spec).ok()?.peel_to_commit().ok().map(|c| c.id())
+}
+
+/// What a line that pushes brings in from outside this repository before it
+/// pushes, which no scan here can read (#1917): each `git pull` from a remote
+/// it doesn't push to (`pull fork`), and a `git am`. A bare pull and a bare
+/// push both go to the branch's upstream remote.
+fn foreign_sources(repo: &Repository, plan: &ShellPlan) -> Vec<String> {
+    let upstream = || {
+        let branch = head_branch(repo)?;
+        let buf = repo.branch_upstream_remote(&format!("refs/heads/{branch}")).ok()?;
+        buf.as_str().map(str::to_string)
+    };
+    let mut pushed: Vec<Option<String>> = plan.push_to.iter().map(|t| Some(t.remote.clone())).collect();
+    if plan.push {
+        pushed.push(upstream());
+    }
+    let mut out: Vec<String> = plan
+        .pulls
+        .iter()
+        .map(|p| p.clone().or_else(upstream))
+        .filter(|from| from.is_none() || pushed.iter().any(|to| to != from))
+        .map(|from| format!("pull {}", from.unwrap_or_default()))
+        .collect();
+    if plan.applies {
+        out.push("am".into());
+    }
+    out
 }
 
 // ─── Enforcement ───────────────────────────────────────────────────────
@@ -2287,6 +2509,7 @@ pub fn enforce(report: ScanReport, allow: Option<&str>) -> AppResult<()> {
         findings: report.findings,
         total: report.total,
         partial: report.partial,
+        unread: report.unread,
         fingerprint: report.fingerprint,
     })
 }
@@ -2314,23 +2537,61 @@ pub async fn guarded_scan<F>(collect: F) -> Option<ScanReport>
 where
     F: FnOnce() -> AppResult<Collected> + Send + 'static,
 {
-    let settings = crate::settings::load_settings().unwrap_or_default();
-    if !guard_enabled(&settings) {
-        return None;
-    }
-    let known = known_secrets_from(&settings);
-    let scanned = tokio::task::spawn_blocking(move || {
-        collect().map(|c| scan_collected(&c, &known))
-    })
-    .await
-    .unwrap_or_else(|e| Err(AppError::Other(format!("secret scan stopped: {e}"))));
-    match scanned {
+    match scan_when_on(collect).await? {
         Ok(report) => Some(report),
         Err(e) => {
             tracing::warn!("secret guard skipped: {e}");
             None
         }
     }
+}
+
+/// The guard's scan of a command Talk's shell is about to run, the agent's
+/// or a `$` command (#1917): like [`guarded_scan`], but a scan that fails
+/// asks instead of letting the command through. The command can reach what
+/// the scan couldn't read (a partial clone's missing blobs, a broken ref),
+/// so nothing unchecked leaves without a yes. `None` only when the guard is
+/// off.
+pub async fn guarded_shell_scan<F>(collect: F) -> Option<ScanReport>
+where
+    F: FnOnce() -> AppResult<Collected> + Send + 'static,
+{
+    match scan_when_on(collect).await? {
+        Ok(report) => Some(report),
+        Err(e) => {
+            tracing::warn!("secret guard couldn't scan a shell command, so it asks: {e}");
+            Some(unread_report("shell", &e.to_string()))
+        }
+    }
+}
+
+/// [`guard`] for a `$` command typed in Talk: a scan that fails asks too
+/// ([`guarded_shell_scan`]).
+pub async fn guard_shell<F>(allow_findings: Option<String>, collect: F) -> AppResult<()>
+where
+    F: FnOnce() -> AppResult<Collected> + Send + 'static,
+{
+    match guarded_shell_scan(collect).await {
+        Some(report) => enforce(report, allow_findings.as_deref()),
+        None => Ok(()),
+    }
+}
+
+/// Scan what `collect` gathers on a blocking thread when the guard is on;
+/// `None` when it is off.
+async fn scan_when_on<F>(collect: F) -> Option<AppResult<ScanReport>>
+where
+    F: FnOnce() -> AppResult<Collected> + Send + 'static,
+{
+    let settings = crate::settings::load_settings().unwrap_or_default();
+    if !guard_enabled(&settings) {
+        return None;
+    }
+    let known = known_secrets_from(&settings);
+    let scanned = tokio::task::spawn_blocking(move || collect().map(|c| scan_collected(&c, &known)))
+        .await
+        .unwrap_or_else(|e| Err(AppError::Other(format!("secret scan stopped: {e}"))));
+    Some(scanned)
 }
 
 /// What the guard would say about a change, for a surface that shows it
@@ -2393,7 +2654,7 @@ pub fn text_files(blocks: Vec<TextBlock>) -> Collected {
             }
         })
         .collect();
-    Collected { files, partial: false, scope: "talk", unscanned: Vec::new() }
+    Collected { files, partial: false, scope: "talk", unscanned: Vec::new(), unread: false }
 }
 
 /// Scan what `collect` gathers, on a blocking thread, whatever the guard's

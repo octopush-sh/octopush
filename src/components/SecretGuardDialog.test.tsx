@@ -63,4 +63,19 @@ describe("SecretGuardDialog", () => {
     expect(screen.getByText("Scanned the first 16 MB; the rest wasn't checked.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Commit regardless" })).toBeInTheDocument();
   });
+
+  it("says when part of a command couldn't be read, not the 16 MB budget (#1917)", () => {
+    const { unmount } = render(
+      <SecretGuardDialog action="command" refusal={refusal([], { partial: true, unread: true })} onLeaveOut={() => {}} onOverride={() => {}} />,
+    );
+    expect(screen.getByText("This command couldn't be checked in full.")).toBeInTheDocument();
+    expect(screen.getByText("Part of it couldn't be read here, so it wasn't checked.")).toBeInTheDocument();
+    expect(screen.queryByText(/16 MB/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Run regardless" })).toBeInTheDocument();
+    unmount();
+
+    render(<SecretGuardDialog action="command" refusal={refusal([f(2)], { partial: true, unread: true })} onLeaveOut={() => {}} onOverride={() => {}} />);
+    expect(screen.getByText("This command adds what looks like a GitHub token in src/a.ts:2.")).toBeInTheDocument();
+    expect(screen.getByText("Part of it couldn't be read here, so it wasn't checked.")).toBeInTheDocument();
+  });
 });

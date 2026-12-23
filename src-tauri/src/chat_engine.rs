@@ -2478,8 +2478,9 @@ pub(crate) fn secret_gate_texts(label: Option<&str>, summary: &str) -> (String, 
 /// that commits, pushes or opens a pull request is scanned first, and a
 /// finding (or a partial scan) parks it on the secret card. The approval is
 /// bound to the scan's fingerprint: the command runs only if a rescan still
-/// finds exactly what the card showed, else the card asks again. `Some` is
-/// the denial for the model. Guard off, or nothing found: `None`.
+/// finds exactly what the card showed, else the card asks again. A scan that
+/// fails asks too (#1917). `Some` is the denial for the model. Guard off, or
+/// nothing found: `None`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn guard_agent_command(
     broker: &ApprovalBroker,
@@ -2495,14 +2496,14 @@ pub(crate) async fn guard_agent_command(
     let mut approved: Option<String> = None;
     loop {
         let (path, p) = (workspace_path.to_string(), plan.clone());
-        let report = crate::secret_scan::guarded_scan(move || {
+        let report = crate::secret_scan::guarded_shell_scan(move || {
             crate::secret_scan::shell_files(std::path::Path::new(&path), &p)
         })
         .await?;
         if !report.needs_confirmation() || approved.as_deref() == Some(report.fingerprint.as_str()) {
             return None;
         }
-        let summary = crate::secret_scan::refusal_summary(&report.findings, report.total, report.partial);
+        let summary = report.summary();
         let (card, denial) = secret_gate_texts(label, &summary);
         match broker
             .await_secret_approval(app, workspace_id, thread_id, call_id, command, &card, plan.covers_uncommitted())
@@ -5944,9 +5945,10 @@ impl ChatEngine {
         // Secret guard (#819): a command that commits, pushes or opens a pull
         // request is refused with `SecretsFound` before anything is shown or
         // run, unless `allow_findings` is the fingerprint the confirm showed.
+        // A scan that fails asks too (#1917).
         if let Some(plan) = crate::secret_scan::shell_plan(&request.command) {
             let path = request.workspace_path.clone();
-            crate::secret_scan::guard(request.allow_findings.clone(), move || {
+            crate::secret_scan::guard_shell(request.allow_findings.clone(), move || {
                 crate::secret_scan::shell_files(std::path::Path::new(&path), &plan)
             })
             .await?;

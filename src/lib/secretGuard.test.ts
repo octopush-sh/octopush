@@ -33,6 +33,10 @@ describe("secretGuard", () => {
     const want = { findings: [f()], total: 3, partial: true, fingerprint: "abc" };
     expect(secretRefusal(err)).toEqual(want);
     expect(secretRefusal(JSON.stringify(err))).toEqual(want);
+    // A scan that couldn't read part of it says so (#1917).
+    expect(secretRefusal({ ...err, unread: true })).toEqual({ ...want, unread: true });
+    expect(guardHeadline("command", [], 0, [], true)).toBe("This command couldn't be checked in full.");
+    expect(guardHeadline("command", [], 0)).toBe("This command is too large to check in full.");
     // Without a fingerprint there is nothing to confirm against.
     expect(secretRefusal({ kind: "SecretsFound", findings: [f()] })).toBeNull();
     expect(secretRefusal("git commit failed: nothing to commit")).toBeNull();

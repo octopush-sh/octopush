@@ -43,6 +43,10 @@ export interface SecretRefusal {
   /** A Talk message's `@` blocks whose scan couldn't run, by token
    *  (`@diff`), held like a finding (#1046). */
   unchecked?: string[];
+  /** Part of it couldn't be read here, so the scan is partial for that
+   *  reason, not the 16 MB budget: a blob a partial clone never fetched, a
+   *  pull from another remote, a scan of a Talk command that failed (#1917). */
+  unread?: boolean;
 }
 
 /** The refusal when a thrown value is the guard's, else `null`. */
@@ -63,7 +67,9 @@ export function secretRefusal(err: unknown): SecretRefusal | null {
       !!f && typeof f === "object" && typeof (f as SecretFinding).file === "string" && typeof (f as SecretFinding).kind === "string",
   );
   const total = typeof e.total === "number" ? Math.max(e.total, findings.length) : findings.length;
-  return { findings, total, partial: e.partial === true, fingerprint: e.fingerprint };
+  const refusal: SecretRefusal = { findings, total, partial: e.partial === true, fingerprint: e.fingerprint };
+  if (e.unread === true) refusal.unread = true;
+  return refusal;
 }
 
 /** The masked preview's tooltip, wherever a finding shows one. */
@@ -71,6 +77,9 @@ export const PREVIEW_TIP = "Only a provider's prefix and the last four character
 
 /** Shown whenever a scan didn't reach the end of the change. */
 export const PARTIAL_NOTE = "Scanned the first 16 MB; the rest wasn't checked.";
+
+/** Shown instead when part of it couldn't be read here (`unread`). */
+export const UNREAD_NOTE = "Part of it couldn't be read here, so it wasn't checked.";
 
 /** `tests/fixtures.ts:12`, or the file alone for a whole-file finding. */
 export function findingLocation(f: SecretFinding): string {
@@ -107,16 +116,19 @@ export function uncheckedNote(tokens: string[]): string {
  *  API key in tests/fixtures.ts:12." (a message "attaches" it). `total`
  *  defaults to the list's length. With nothing found but Talk blocks the
  *  guard couldn't scan (`unchecked`): "This message's @diff couldn't be
- *  checked." */
+ *  checked."; with nothing found in what could be read (`unread`): "This
+ *  command couldn't be checked in full." */
 export function guardHeadline(
   action: GuardedAction,
   findings: SecretFinding[],
   total = findings.length,
   unchecked: string[] = [],
+  unread = false,
 ): string {
   const noun = NOUN[action];
   const verb = action === "message" ? "attaches" : "adds";
   if (total === 0 && unchecked.length > 0) return `This ${noun}'s ${blockNames(unchecked)} couldn't be checked.`;
+  if (total === 0 && unread) return `This ${noun} couldn't be checked in full.`;
   if (total === 0) return `This ${noun} is too large to check in full.`;
   if (total === 1 && findings.length === 1) {
     const f = findings[0];
