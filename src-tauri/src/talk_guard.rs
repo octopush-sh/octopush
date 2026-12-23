@@ -4420,7 +4420,7 @@ mod tests {
         assert_eq!(run(&reach, command), None);
     }
 
-    /// A few thousand command lines built at random from shell pieces
+    /// A thousand command lines built at random from shell pieces
     /// (here-documents, parens, quotes, operators, `$(…)`, backticks,
     /// unclosed ones too): the check never panics, and each stays within a
     /// time bound (#1874). Seeded, so a failure names a line that repeats.
@@ -4508,7 +4508,9 @@ mod tests {
         let reach = Reach::new(&ws, None, Some(&home)).with_link_caps(caps);
         let mut r = Rng(0x9e37_79b9_7f4a_7c15);
         let started = std::time::Instant::now();
-        for _ in 0..3_000 {
+        // 1,000 lines: 3,000 ran 113 s on a busy macOS runner, past the
+        // 90 s bound, and CI runners are scarce. Seeded, so the lines repeat.
+        for _ in 0..1_000 {
             let command = line(&mut r, 0);
             let one = std::time::Instant::now();
             let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
