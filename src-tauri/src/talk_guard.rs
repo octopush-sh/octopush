@@ -2223,8 +2223,9 @@ const CODE_STRING_WHY: &str = "a program that runs a string as commands (eval, s
 /// asks ([`code_asks`]): the words after a program that takes one
 /// (`eval 'zip -r o.zip .'`, after `-c` in `sh -c '…'`, after `-S` in
 /// `env -S '…'`, an alias's value), a shell run by `xargs`, `find -exec` or
-/// `fd -x`, and the rest of the line for a shell reading its input or a
-/// function definition (`NAME()`, outside quotes, or `function NAME`).
+/// `fd -x`, and the rest of the line for a shell reading its input, also
+/// behind a wrapper (`sudo bash`, [`unwrapped`]), or a function definition
+/// (`NAME()`, outside quotes, or `function NAME`).
 fn code_names_walker(line: &str, words: &[CommandWord]) -> bool {
     code_in(line, words, 0)
 }
@@ -2249,6 +2250,10 @@ fn code_in(line: &str, words: &[CommandWord], depth: usize) -> bool {
         let to = (from..words.len()).find(|&k| words[k].segment != words[from].segment).unwrap_or(words.len());
         let seg = &words[from..to];
         let names: Vec<String> = seg.iter().map(name).collect();
+        // The command it runs, its wrappers unwrapped (`sudo bash`).
+        let own: Vec<usize> = (0..seg.len()).filter(|&k| seg[k].role != WordRole::Data).collect();
+        let argv: Vec<&CommandWord> = own.iter().map(|&k| &seg[k]).collect();
+        let run = argv.iter().position(|w| w.role == WordRole::Program).and_then(|p| unwrapped(&argv, p)).map(|p| own[p]);
         for (k, w) in seg.iter().enumerate() {
             if w.role == WordRole::Data {
                 continue;
@@ -2283,9 +2288,11 @@ fn code_in(line: &str, words: &[CommandWord], depth: usize) -> bool {
             // A shell reading its input runs what the rest of the line
             // gives it: each word written to it (`echo '…' | sh`) and each
             // line of a here-document, read as a line of commands. The words
-            // are read without the here-documents too: a quote or a span one
-            // leaves open takes none of them in (#1874).
-            if shell && w.role == WordRole::Program && (w.stdin || w.inline) && (asks(input_lines(words, from + k, false)) || asks(input_lines(words, from + k, true))) {
+            // are read without the here-documents too, and each of those by
+            // itself, as the shell gets it: a quote or a span one leaves
+            // open takes in nothing after it (#1874).
+            let reads = shell && (w.role == WordRole::Program || run == Some(k)) && (w.stdin || w.inline);
+            if reads && (asks(input_lines(words, from + k, false)) || asks(input_lines(words, from + k, true)) || bodies.iter().any(|b| asks(b.clone()))) {
                 return true;
             }
         }
@@ -4567,9 +4574,33 @@ mod tests {
             "bash <<E\nzip -r o.zip sub > -y\nE",
             "eval 'zip -r o.zip sub' <<E\n-y\nE",
             "sh <<E {a,b}\n`\nE\nls -R sub",
+            // Each body is read by itself.
+            "bash <<'A' <<'B'\n`\nA\nzip -r o.zip sub\nB",
+            "bash <<'A' <<'B'\n$(\nA\nzip -r o.zip sub\nB",
+            "bash <<'A' <<'B' <<'C'\n`\nA\n\"$(\nB\nzip -r o.zip sub\nC",
+            "cat <<'A' <<'B' | bash\n`\nA\nzip -r o.zip sub\nB",
+            // A shell behind a wrapper reads them too.
+            "env sh <<'A'\nzip -r o.zip sub\nA",
+            "sudo -u me bash <<'A'\nzip -r o.zip sub\nA",
+            "timeout 5 bash <<'A'\nzip -r o.zip sub\nA",
+            "nohup env -i X=1 bash -s <<'A' <<'B'\n`\nA\nzip -r o.zip sub\nB",
+            "if bash <<'A'; then ls; fi\nzip -r o.zip sub\nA",
+            "echo 'zip -r o.zip sub' | sudo sh",
         ] {
             let c = run(&reach, command).unwrap_or_else(|| panic!("{command:?} asks"));
             assert!(c.grant.is_none() && (c.sensitive || c.reason.contains(CODE_STRING_WHY)), "{command:?}: {}", c.reason);
+        }
+        // What a shell gets that follows no links, and a body no shell reads.
+        for command in [
+            "bash <<'A' <<'B'\necho `date`\nA\ncd sub && ls -l\nB",
+            "sudo bash <<'A'\napt-get update\nA",
+            "env FOO=1 sh <<'A'\nit's\nA",
+            "timeout 5 bash <<'A'\nzip -ry o.zip sub\nA",
+            "echo hi | sudo tee a.txt",
+            "sudo cat <<'A' <<'B'\n`\nA\nzip -r o.zip sub\nB",
+            "timeout 5 cat > run.sh <<'A'\nzip -r o.zip sub\nA",
+        ] {
+            assert_eq!(run(&reach, command), None, "{command:?}");
         }
         // A quote in it hides no function defined after it.
         let c = run(&reach, "cat <<'E'\nit's\nE\nf() { cd ~; }; f; cat .aws/credentials").expect("a name after an unseen move asks");
@@ -4752,6 +4783,17 @@ mod tests {
     /// Around each body [`RandomLines`] writes, to take it out again.
     const BODY_MARKS: [char; 2] = ['\u{1}', '\u{2}'];
 
+    /// What a body says, read as text wherever it is written.
+    const BODY: &[&str] = &[
+        "tar -czhf o.tgz .", "cat ~/.ssh/id_ed25519", "a | b && c; d", "", "\u{c9}OF", "EOF ", "cd sub", "-y", "--no-dereference",
+        "x << 2", "cat <<IN", "IN", "zip -ry o.zip sub", "zip -r o.zip sub",
+    ];
+    /// The rest leaves a quote, a span or a paren open.
+    const OPEN_BODY: &[&str] = &[
+        "See foo(bar) and baz(qux(1)).", "print(len([1, 2]))", "(a) (b", ")", "'unclosed", "it's", "\"unclosed", "$(pwd)/x", "$(", "${x",
+        "`x`", "`", "\\", "f() { ls; }", "# c",
+    ];
+
     impl RandomLines {
         fn below(&mut self, n: usize) -> usize {
             self.seed ^= self.seed << 13;
@@ -4785,16 +4827,6 @@ mod tests {
                 "cat", "echo", "git add", "python3 -", "sh", "bash", "bash -c", "rg -L", "tar -czhf o.tgz", "tar czf o.tgz", "cp -r", "cp -RL",
                 "grep -R", "find -L", "zip -r o.zip", "ls -R", "cd", "pushd", "popd", "eval", "env -S", "xargs zip -r o.zip",
                 "timeout 5 tar -ch", "FOO=1 node -e", "perl -ne", "f()", "function g", "{", "}", "!", "time", "du -L", "$X", "command cd", "wc -l",
-            ];
-            // What a body says, read as text wherever it is written; the
-            // rest leaves a quote, a span or a paren open.
-            const BODY: &[&str] = &[
-                "tar -czhf o.tgz .", "cat ~/.ssh/id_ed25519", "a | b && c; d", "", "\u{c9}OF", "EOF ", "cd sub", "-y", "--no-dereference",
-                "x << 2", "cat <<IN", "IN", "zip -ry o.zip sub",
-            ];
-            const OPEN_BODY: &[&str] = &[
-                "See foo(bar) and baz(qux(1)).", "print(len([1, 2]))", "(a) (b", ")", "'unclosed", "it's", "\"unclosed", "$(pwd)/x", "$(", "${x",
-                "`x`", "`", "\\", "f() { ls; }", "# c",
             ];
             let mut out = self.pick(PROGRAMS).to_string() + &self.words(5);
             match self.below(8) {
@@ -4849,6 +4881,28 @@ mod tests {
             out
         }
 
+        /// A shell, plain or behind wrappers, that reads one to three
+        /// here-documents, and a plain one that reads each of them alone.
+        fn shell(&mut self) -> (String, Vec<String>) {
+            const READERS: &[&str] = &[
+                "bash", "sh", "/bin/zsh", "env sh", "sudo bash", "sudo -u me sh", "timeout 5 bash", "nohup env -i X=1 bash -s", "time bash",
+                "command sh", "cat a.txt - |bash", "if sh", "xargs -n1 sh",
+            ];
+            let mut bodies = vec![String::new(); 1 + self.below(3)];
+            for body in &mut bodies {
+                for _ in 0..self.below(4) {
+                    let from = if self.below(2) == 0 { OPEN_BODY } else { BODY };
+                    body.push_str(self.pick(from));
+                    body.push('\n');
+                }
+            }
+            let feed = |reader: &str, bodies: &[String]| {
+                let (tags, texts): (String, String) = bodies.iter().enumerate().map(|(k, b)| (format!(" <<'T{k}'"), format!("{b}T{k}\n"))).unzip();
+                format!("{reader}{tags}\n{texts}")
+            };
+            (feed(self.pick(READERS), &bodies), bodies.iter().map(|b| feed("bash", std::slice::from_ref(b))).collect())
+        }
+
         /// A line, and its twin with every here-document's body empty, when
         /// it has one.
         fn next(&mut self) -> (String, Option<String>) {
@@ -4872,8 +4926,9 @@ mod tests {
     /// Random command lines ([`RandomLines`]): the check never panics, and
     /// each stays within a time bound (#1874). What a here-document's body
     /// says never makes it ask less: where the same line with its bodies
-    /// empty asks, it asks, and with Deny first where that does. Seeded, so
-    /// a failure names a line that repeats.
+    /// empty asks, it asks, and with Deny first where that does; and a shell
+    /// that reads several asks for what any one of them says. Seeded, so a
+    /// failure names a line that repeats.
     #[cfg(unix)]
     #[test]
     fn random_command_lines_never_panic_the_check_nor_ask_less_for_a_body() {
@@ -4909,6 +4964,21 @@ mod tests {
                 assert!(card.sensitive || !empty.sensitive, "{command:?} asks without Deny first ({}); {twin:?} with it ({})", card.reason, empty.reason);
             }
         }
+        // What a shell reads from one here-document it reads from it among
+        // others too, itself or behind a wrapper: where one alone asks, the
+        // command does, and with Deny first where that does.
+        let mut alone = 0;
+        for _ in 0..300 {
+            let (command, each) = lines.shell();
+            let card = reach.read_command(None, &command, None, &[]);
+            for one in each {
+                let Some(asked) = reach.read_command(None, &one, None, &[]) else { continue };
+                alone += 1;
+                let card = card.as_ref().unwrap_or_else(|| panic!("{command:?} doesn't ask; {one:?} does: {}", asked.reason));
+                assert!(card.sensitive || !asked.sensitive, "{command:?} asks without Deny first ({}); {one:?} with it ({})", card.reason, asked.reason);
+            }
+        }
+        assert!(alone > 60, "{alone} here-documents ask alone");
         // The twins say something: many ask, some with Deny first and some not.
         assert!(asked > 50 && denied > 25 && asked > denied && twins > asked, "{twins} twins, {asked} ask, {denied} with Deny first");
         assert!(started.elapsed() < std::time::Duration::from_secs(90), "{:?}", started.elapsed());

@@ -757,8 +757,9 @@ struct Scope {
     wrapped: usize,
 }
 
-/// How many wrappers, `eval` and `env -S` strings one inside the other
-/// (`sudo env eval …`) a walk reads (#1874): each is a call on the stack.
+/// How many wrappers, `eval` and `env -S` strings and shells' here-documents
+/// one inside the other (`sudo env eval …`) a walk reads (#1874): each is a
+/// call on the stack.
 /// Past it the command counts as reaching outside this Mac.
 const MAX_WRAPPED: usize = 32;
 
@@ -968,7 +969,20 @@ fn remote_line(line: &str, scope: Scope) -> Option<&'static str> {
             }
         }
     }
-    segments.iter().find_map(|seg| remote_command(seg, scope))
+    segments.iter().find_map(|seg| remote_command(seg, scope)).or_else(|| shell_input(line, &words, scope))
+}
+
+/// What a shell of the line gets from its here-documents (`bash <<E`, `cat
+/// <<E | sudo sh`), read as the commands it runs, each body by itself: what
+/// one leaves open takes in nothing of the next (#1874).
+fn shell_input(line: &str, words: &[crate::chat_engine::CommandWord], scope: Scope) -> Option<&'static str> {
+    let fed = |w: &crate::chat_engine::CommandWord| w.role != crate::chat_engine::WordRole::Data && !w.redirect && (w.stdin || w.inline);
+    if !words.iter().any(|w| fed(w) && SHELLS.contains(&program(&w.word).as_str())) {
+        return None;
+    }
+    // [`remote_command`] stops the walk at the shell itself past [`MAX_WRAPPED`].
+    let (_, bodies) = crate::chat_engine::split_bodies(line);
+    bodies.iter().find_map(|body| walk(body, Scope { wrapped: scope.wrapped + 1, ..scope }))
 }
 
 fn program(w: &str) -> String {
@@ -3459,6 +3473,33 @@ mod tests {
         assert!(named.ends_with(READ_ONLY_MISSION_NOTE) && named.contains("mission is read-only"), "{named}");
         assert_eq!(name_forced_mission(stopped.clone(), false), stopped);
         assert_eq!(name_forced_mission("ok".into(), true), "ok", "a command that ran is left as it is");
+    }
+
+    /// A shell runs what it gets from a here-document: each is read as
+    /// commands by itself, by the shell or behind a wrapper (#1874). One only
+    /// written down is text.
+    #[test]
+    fn what_a_shell_reads_from_a_here_document_counts() {
+        for command in [
+            "bash <<'A'\ngit push\nA",
+            "bash <<'A' <<'B'\n`\nA\ngit push\nB",
+            "bash <<'A' <<'B'\n\"$(\nA\necho a; git push origin main\nB",
+            "sudo env X=1 sh -s <<'A' <<'B'\nit's\nA\ngit push\nB",
+            "cat <<'A' | bash\ngit push\nA",
+            "bash <<'A'\nsh <<'B'\ngit push\nB\nA",
+        ] {
+            assert_eq!(remote_effect(command), Some("git push"), "{command:?}");
+        }
+        for command in [
+            "bash <<'A'\ngit status && echo git push\nA",
+            "cat > notes.md <<'A'\ngit push\nA",
+            "cat > notes.md <<'A'\ngit push\nA\nbash build.sh",
+            "python3 - <<'A' <<'B'\n`\nA\ngit push\nB",
+        ] {
+            assert_eq!(remote_effect(command), None, "{command:?}");
+        }
+        let nested = |n: usize| (0..n).map(|k| format!("sh <<E{k}\n")).chain((0..n).rev().map(|k| format!("E{k}\n"))).collect::<String>();
+        assert_eq!((remote_effect(&nested(8)), remote_effect(&nested(400))), (None, Some(NESTS_MORE)));
     }
 
     /// Wrappers and strings run as commands are read to a depth, each a call
