@@ -29487,6 +29487,41 @@ mod secret_guard_tests {
         assert_eq!(shell_plan("echo \"run git push origin leak\""), None);
     }
 
+    /// A branch a `$(…)` fills in can be any, in a text that runs too.
+    #[test]
+    fn a_push_of_what_a_substitution_fills_in_scans_every_branch() {
+        let (dir, _repo) = repo_with_leak();
+        let push = "git push origin $(echo leak)";
+        assert_finds_leak(dir.path(), &[
+            &format!("bash -c \"{push}\""),
+            &format!("sh -c \"true && {push}\""),
+            &format!("eval \"true && git push origin `echo leak`\""),
+            &format!("sh <<< \"true; {push}\""),
+            &format!("echo \"true; {push}\" | bash"),
+            &format!("trap \"true; {push}\" EXIT"),
+            &format!("su -c \"true; {push}\""),
+            &format!("echo a | xargs -I{{}} sh -c \"{push}\""),
+            &format!("trap 'true; OUT=\"$({push})\"' EXIT"),
+            // Past a comment, which hides neither the push nor its end.
+            &format!("OUT=$(\n# push it\n{push}\n)"),
+            &format!("OUT=\"$(\n# it's (all of it\n{push}\n)\""),
+            &format!("OUT=`\n# push it\n{push}\n`"),
+            &format!("echo \"$(\n# a) b\n{push}\n)\""),
+            &format!("OUT=$(case a in a) {push};; esac)"),
+            // In a here-document a shell reads later.
+            "bash -c \"cat <<EOF\nits \\`git push origin leak\\`\nEOF\n\"",
+            "eval \"\ncat <<EOF\nits \\$(git push origin leak)\nEOF\n\"",
+            "bash -c \"bash -c \\\"\ncat <<EOF\nits \\\\\\`git push origin leak\\\\\\`\nEOF\n\\\"\"",
+            "bash <<EOF\nOUT=\\$(git push origin leak)\nEOF",
+        ]);
+        assert_clean(dir.path(), &[
+            "bash -c \"npm test && git push -u origin $(git branch --show-current)\"",
+            "OUT=$(\n# push it, it's ready\ngit push origin main 2>&1\n); echo \"$OUT\"",
+            "echo \"On $(date): done; see $(git log -1 --format=%h)\" && git push origin main",
+            "cat > README.md <<EOF\nThen run \\`git push origin leak\\` or \\$(git push origin leak).\nEOF\ngit add README.md && git commit -m docs && git push",
+        ]);
+    }
+
     /// A line of a text, or one past the push, sets nothing for it.
     #[test]
     fn text_that_looks_like_a_set_is_not_followed() {

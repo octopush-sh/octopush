@@ -2998,9 +2998,8 @@ fn shell_parts(text: &str, said: Said, depth: usize, out: &mut Vec<Part>) {
             if runs {
                 return shell_parts(text, said, depth + 1, out);
             }
-            let inner = text.replace("$(", " ").replace('`', " ");
-            let (head, rest) = inner.split_at(inner.find([';', '|', '&', '\n']).unwrap_or(inner.len()));
-            shell_parts(head, Said { sends: false, ..said }, depth + 1, out);
+            let (head, rest) = text.split_at(text.find([';', '|', '&', '\n']).unwrap_or(text.len()));
+            shell_parts(&head.replace("$(", " ").replace('`', " "), Said { sends: false, ..said }, depth + 1, out);
             shell_parts(rest, said, depth + 1, out);
         };
         // The arguments, but for what the shell runs in them.
@@ -3039,10 +3038,16 @@ fn shell_parts(text: &str, said: Said, depth: usize, out: &mut Vec<Part>) {
 }
 
 /// `text` with every mark that can hide a separator (a quote, an expansion,
-/// a comment, a here-document) blanked out, so each one in it counts.
+/// a comment, a here-document) blanked out, so each one in it counts. What a
+/// `$(…)` or a backtick span fills in is [`FILLED`].
 fn unquoted(text: &str) -> String {
-    text.replace(['\'', '"', '`', '$', '\\', '#'], " ").replace("<<", " ")
+    let text = text.replace("$(", "\u{2}(").replace('`', "\u{2};");
+    text.replace(['\'', '"', '$', '\\', '#'], " ").replace("<<", " ").replace('\u{2}', FILLED)
 }
+
+/// What stands for a `$(…)` or a backtick span taken out of a text: a word
+/// the shell fills in ([`filled_in`]).
+const FILLED: &str = "${_}";
 
 /// What stands for a lifted here-document in its command: its number between
 /// two of these.
@@ -3061,8 +3066,8 @@ struct HereDoc {
 
 /// Where the quoted text, `$(…)`, `${…}` or backtick span at the start of
 /// `text` ends, with those inside it. `None` when it is left open, or when its
-/// end can't be told: a quote in a comment opens nothing, a `)` in a `case`
-/// closes nothing, and a `'` in a quoted `${…}` may do either.
+/// end can't be told: a `)` in a `case` closes nothing, and a `'` in a quoted
+/// `${…}` may or may not open anything.
 fn closes(text: &[u8]) -> Option<usize> {
     // What is open, by the byte that opened it; a `${` in double quotes is `}`.
     let mut open: Vec<u8> = Vec::new();
@@ -3095,7 +3100,11 @@ fn closes(text: &[u8]) -> Option<usize> {
             b')' if top == Some(b'(') => drop(open.pop()),
             b'{' if before == Some(b'$') => open.push(if quoted { b'}' } else { b'{' }),
             b'}' if matches!(top, Some(b'{' | b'}')) => drop(open.pop()),
-            b'#' if starts => return None,
+            // A comment: up to its newline, or to the backtick that closes.
+            b'#' if starts => {
+                let ticked = open.contains(&b'`');
+                i += text[i..].iter().position(|&b| b == b'\n' || (ticked && b == b'`'))?;
+            }
             b'c' if starts && text[i..].starts_with(b"ase") && text.get(i + 3).is_some_and(u8::is_ascii_whitespace) => return None,
             _ => {}
         }
@@ -3131,9 +3140,10 @@ fn outside(text: &str) -> Option<String> {
 /// What [`outside`] blanks a byte out with: no space, separator or letter.
 const BLANK: u8 = 2;
 
-/// `text` without its `$(…)` and backtick spans, and the commands in each. One
-/// whose end can't be told is read to the end of `text`, every separator in
-/// it counting. `escapes`: `text` is as written, where a backslash hides the
+/// `text` with [`FILLED`] for its `$(…)` and backtick spans, and the commands
+/// in each. One that is only the current branch's name stays as it is; one
+/// whose end can't be told is read to the end of `text`, every separator in it
+/// counting. `escapes`: `text` is as written, where a backslash hides the
 /// next character.
 fn split_spans(text: &str, escapes: bool) -> (String, Vec<String>) {
     let (mut rest, mut spans) = (String::new(), Vec::new());
@@ -3151,12 +3161,15 @@ fn split_spans(text: &str, escapes: bool) -> (String, Vec<String>) {
         rest.push_str(&text[kept..from]);
         match closes(span.as_bytes()) {
             Some(end) => {
+                let branch = CURRENT_BRANCH.find(&span[..end]).is_some_and(|m| m.len() == end);
+                rest.push_str(if branch { &span[..end] } else { FILLED });
                 let run = &span[..end - 1];
                 spans.push(run.strip_prefix("$(").map_or_else(|| unticked(&run[1..]), str::to_string));
                 at = from + end;
             }
             None => {
-                spans.push(unquoted(&span.replace('`', ";")));
+                spans.push(unquoted(span));
+                rest.push_str(&spans[spans.len() - 1]);
                 at = text.len();
             }
         }
@@ -3188,8 +3201,12 @@ fn lift_heredocs(text: &str) -> (String, Vec<HereDoc>) {
         at.entry(l.trim_start_matches('\t')).or_default().push(i);
     }
     let (mut out, mut bodies) = (Vec::new(), Vec::new());
-    // A backtick stands before: the here-document may be in a span of one.
-    let mut ticks = false;
+    // Whether the next here-document may be in a backtick span, or in a quoted
+    // text a shell reads later: a mark of one stands before it, or a line that
+    // leaves a quote open.
+    let mut nested = false;
+    let marks = |text: &str| ["`", "\\\"", "\\$("].iter().any(|mark| text.contains(mark));
+    let odd = |text: &str| text.matches('"').count() % 2 == 1;
     let mut i = 0;
     while let Some(line) = lines.get(i) {
         out.push(line.to_string());
@@ -3205,25 +3222,42 @@ fn lift_heredocs(text: &str) -> (String, Vec<HereDoc>) {
             let in_quotes = ['"', '\''].iter().any(|q| {
                 before.matches(*q).count() % 2 == 1 && before.rsplit(*q).next().is_some_and(|text| !text.contains(['$', '`']))
             });
-            ticks |= before.contains('`');
             let ends = at.get(delimiter.as_str()).map(Vec::as_slice).unwrap_or_default();
             let end = ends.get(ends.partition_point(|&e| e < i)).copied();
             let body = lines[i..end.unwrap_or(lines.len())].join("\n");
             out.push(format!("{MARK}{}{MARK}", bodies.len()));
             let mut runs = if c.get(4).is_some() { split_spans(&body, true).1 } else { Vec::new() };
-            if ticks && c.get(4).is_some() {
-                runs.extend(split_spans(&unticked(&body), true).1);
+            // In a quoted text, but not in a `$(…)` of it.
+            let quoted = || {
+                let last = before.rsplit('"').next().unwrap_or_default();
+                odd(before) && last.matches("$(").count() <= last.matches(')').count()
+            };
+            if c.get(4).is_some() && body.contains('\\') && (nested || in_quotes || marks(before) || quoted()) {
+                // There bash takes a level of escapes out of the body first.
+                let mut read = Cow::Borrowed(&body);
+                for _ in 0..MAX_QUOTED {
+                    let next = unticked(&read.replace("\\\"", "\""));
+                    if next == *read {
+                        break;
+                    }
+                    runs.extend(split_spans(&next, true).1);
+                    read = Cow::Owned(next);
+                }
             }
             bodies.push(HereDoc {
                 runs,
                 // Without an end every separator counts.
-                text: if end.is_some() { body } else { unquoted(&body) },
+                text: match end {
+                    Some(_) if c.get(4).is_some() => unticked(&body),
+                    Some(_) => body,
+                    None => unquoted(&body),
+                },
                 ends: end.is_some() && !in_quotes,
             });
             out.extend(end.map(|e| lines[e].to_string()));
             i = end.map_or(lines.len(), |e| e + 1);
         }
-        ticks |= line.contains('`');
+        nested |= marks(line) || odd(line);
     }
     (out.join("\n"), bodies)
 }
