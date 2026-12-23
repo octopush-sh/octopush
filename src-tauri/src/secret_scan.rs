@@ -2112,18 +2112,10 @@ fn push_value_option(name: &str) -> Option<&'static str> {
 }
 
 /// The targets of `git push`'s arguments (after `push`), or none when it
-<<<<<<< HEAD
-/// names no remote. Options are skipped, those that take a value with it;
-/// `--repo` names the remote only when no positional argument does, as in
-/// git (#1887).
-||||||| d03ac54a
-/// names no remote. Options are skipped, those that take a value with it;
-/// `--repo` names the remote too.
-=======
 /// names no remote. Options are skipped, those that take a value with it.
 /// As in git, a positional repository is the remote and `--repo` only counts
-/// without one (#1883): `git push --repo=fork origin feat` goes to origin.
->>>>>>> origin/main
+/// without one (#1883, #1887): `git push --repo=fork origin feat` goes to
+/// origin.
 fn push_targets(args: &[&str]) -> Vec<PushTarget> {
     fn unquote<'a>(a: &&'a str) -> &'a str {
         a.trim_matches(['\'', '"'])

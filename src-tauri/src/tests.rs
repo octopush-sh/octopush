@@ -27812,10 +27812,12 @@ mod secret_guard_tests {
             vec![t("fork", Some("main"), None), t("fork", Some("topic"), Some("refs/heads/t"))]
         );
         assert_eq!(to("git push --repo=fork"), vec![t("fork", None, None)]);
-<<<<<<< HEAD
         assert_eq!(to("git push --repo fork"), vec![t("fork", None, None)]);
-        // A positional remote wins over `--repo`, as in git (#1887).
+        assert_eq!(to("git push --repo fork -u"), vec![t("fork", None, None)]);
+        // A positional repository wins over `--repo`, as in git (#1883, #1887).
         assert_eq!(to("git push --repo=fork origin main"), vec![t("origin", Some("main"), None)]);
+        assert_eq!(to("git push --repo=fork origin feat"), vec![t("origin", Some("feat"), None)]);
+        assert_eq!(to("git push --repo fork origin"), vec![t("origin", None, None)]);
         assert_eq!(to("git push --repo fork main"), vec![t("main", None, None)]);
         // Abbreviated long options take their value like the full ones.
         assert_eq!(to("git push --rep fork"), vec![t("fork", None, None)]);
@@ -27830,15 +27832,6 @@ mod secret_guard_tests {
         assert_eq!(to("git push -fo ci.skip origin main"), vec![t("origin", Some("main"), None)]);
         assert_eq!(to("git push -oci.skip origin main"), vec![t("origin", Some("main"), None)]);
         assert_eq!(to("git push -fu origin main"), vec![t("origin", Some("main"), None)]);
-||||||| d03ac54a
-        assert_eq!(to("git push --repo fork main"), vec![t("fork", Some("main"), None)]);
-=======
-        assert_eq!(to("git push --repo fork -u"), vec![t("fork", None, None)]);
-        // A positional repository wins over `--repo`, as in git (#1883).
-        assert_eq!(to("git push --repo=fork origin feat"), vec![t("origin", Some("feat"), None)]);
-        assert_eq!(to("git push --repo fork origin"), vec![t("origin", None, None)]);
-        assert_eq!(to("git push --repo fork main"), vec![t("main", None, None)]);
->>>>>>> origin/main
         assert_eq!(to("git push 'origin' \"main\""), vec![t("origin", Some("main"), None)]);
         assert_eq!(to("git push origin main 2>/dev/null"), vec![t("origin", Some("main"), None)]);
         let both = shell_plan("git push; git push fork").unwrap();
