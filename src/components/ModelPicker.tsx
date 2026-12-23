@@ -8,6 +8,7 @@ import { factTriggerClass } from "./genesis/Fact";
 import type { ModelInfo } from "../lib/types";
 import { AUTO_MODEL } from "../lib/policy";
 import { formatContextTokens, formatUsd } from "../lib/cost";
+import { claudeNameFromId } from "../lib/modelName";
 import { useProvidersStore } from "../stores/providersStore";
 
 /** localStorage key for the recently-used model ids (most-recent first). */
@@ -305,7 +306,24 @@ export function ModelPicker({
   // The fact's prompt while nothing is chosen: a label in sans and mute,
   // never a value in the data voice.
   const unset = !activeModel;
-  const factValue = unset ? "Choose a model" : activeInfo.displayName;
+  // The fact names its model in sans, so a model no enabled provider lists
+  // (its provider off, the catalog still loading) reads by the catalog's
+  // name or a Claude id's own, never its slug (#1582). The id stays in the
+  // title.
+  const factName = (() => {
+    if (unset || isAuto || activeInfo.displayName !== activeModel) return activeInfo.displayName;
+    for (const p of catalog) {
+      const m = p.models.find((x) => x.id === activeModel);
+      if (m?.displayName && m.displayName !== activeModel) return m.displayName;
+    }
+    return claudeNameFromId(activeModel) ?? activeModel;
+  })();
+  const factValue = unset ? "Choose a model" : factName;
+  const factTitle = unset
+    ? factValue
+    : !isAuto && factName !== activeModel
+      ? `Model: ${factName} · ${activeModel}`
+      : `Model: ${factName}`;
   const dotColor = isAuto
     ? "var(--color-octo-brass)"
     : activeInfo.providerName
@@ -323,7 +341,7 @@ export function ModelPicker({
           aria-haspopup="listbox"
           aria-expanded={open}
           aria-label={unset ? factValue : `Model: ${factValue}`}
-          title={unset ? factValue : `Model: ${factValue}`}
+          title={factTitle}
           data-tour={tour}
           className={`min-w-0 ${factTriggerClass(open)}`}
         >
