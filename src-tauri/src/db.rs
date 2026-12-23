@@ -986,6 +986,10 @@ impl Db {
         // whose tool is gone (`CLAUDE_CODE_DROP_UNAVAILABLE_DEFERRED_TOOL`).
         // Set by the Drop-the-call action, cleared when the run starts.
         add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN drop_deferred_pending INTEGER NOT NULL DEFAULT 0")?;
+        // #1483: the checks the stage's last attempt ran and the claims its
+        // artifact makes that they don't back (`evidence::Evidence`, JSON).
+        // NULL when it ran none and claimed none.
+        add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN evidence TEXT")?;
         // #1530: 1 ⇒ the stage's pending `--resume` continues a session that
         // began on another Claude account (`--allow-account-switch`). Set by
         // Continue on this account, cleared when the run starts.
@@ -9122,6 +9126,25 @@ impl Db {
         Ok(())
     }
 
+    /// Record the evidence of a stage's attempt (#1483); `None` clears an
+    /// earlier attempt's.
+    pub fn set_run_stage_evidence(&self, stage_id: &str, evidence: Option<&str>) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE run_stages SET evidence = ?2 WHERE id = ?1",
+            params![stage_id, evidence],
+        )?;
+        Ok(())
+    }
+
+    /// The run's stages with evidence: stage id → its JSON.
+    pub fn stage_evidence(&self, run_id: &str) -> AppResult<std::collections::HashMap<String, String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, evidence FROM run_stages WHERE run_id = ?1 AND evidence IS NOT NULL")?;
+        let rows = stmt.query_map(params![run_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
     /// The run's stages whose last attempt had tool calls refused: stage id →
     /// how many.
     pub fn refused_call_counts(&self, run_id: &str) -> AppResult<std::collections::HashMap<String, u32>> {
@@ -9616,7 +9639,7 @@ impl Db {
             "UPDATE run_stages
              SET status = 'pending', artifact = NULL, error = NULL,
                  started_at = NULL, finished_at = NULL, diff_snapshot = NULL,
-                 blocked_questions = NULL, secret_hold = NULL, ran_model = NULL, inference_geo = NULL, refused_calls = 0,
+                 blocked_questions = NULL, secret_hold = NULL, ran_model = NULL, inference_geo = NULL, refused_calls = 0, evidence = NULL,
                  context_tokens = NULL, context_window = NULL, context_compact_at = NULL,
                  input_tokens = 0, output_tokens = 0, cost_usd = 0, feedback = ?2, resume_feedback = NULL
              WHERE id = ?1",
@@ -10207,6 +10230,30 @@ impl Db {
         self.conn.execute(
             "INSERT INTO stage_log (run_id, stage_id, entry)
              SELECT ?1, ?2, '{\"kind\":\"reset\"}'
+             WHERE EXISTS (SELECT 1 FROM stage_log WHERE stage_id = ?2)",
+            params![run_id, stage_id],
+        )?;
+        Ok(())
+    }
+
+    /// [`Self::append_stage_log_marker`] for a start that continues the
+    /// stage's session (#1483): the marker says `resumed`, and `touched` when
+    /// another stage worked in the worktree since this one last did, so what
+    /// this one checked before may no longer hold. Notices are no work.
+    pub fn append_stage_log_resumed(&self, run_id: &str, stage_id: &str) -> AppResult<()> {
+        self.conn.execute(
+            "INSERT INTO stage_log (run_id, stage_id, entry)
+             SELECT ?1, ?2, CASE WHEN EXISTS (
+                 SELECT 1 FROM stage_log other
+                 WHERE other.run_id = ?1 AND other.stage_id <> ?2
+                   AND CASE WHEN json_valid(other.entry) THEN json_extract(other.entry, '$.kind') END IN ('text', 'tool', 'tool_result')
+                   AND other.id > COALESCE((
+                     SELECT MAX(own.id) FROM stage_log own
+                     WHERE own.stage_id = ?2
+                       AND CASE WHEN json_valid(own.entry) THEN json_extract(own.entry, '$.kind') END IN ('text', 'tool', 'tool_result')
+                   ), 0)
+               ) THEN '{\"kind\":\"reset\",\"resumed\":true,\"touched\":true}'
+               ELSE '{\"kind\":\"reset\",\"resumed\":true}' END
              WHERE EXISTS (SELECT 1 FROM stage_log WHERE stage_id = ?2)",
             params![run_id, stage_id],
         )?;

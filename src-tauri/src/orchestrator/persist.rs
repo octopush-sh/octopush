@@ -28,6 +28,19 @@ impl PersistingSink {
     }
 }
 
+/// A journal entry as stored: a tool call and its result carry when they
+/// were written (`at`, epoch ms), so a stage's evidence knows how long a
+/// check ran (#1483). An entry that already has one keeps it.
+fn stamped(entry: &Value) -> String {
+    let kind = entry.get("kind").and_then(Value::as_str);
+    if matches!(kind, Some("tool" | "tool_result")) && entry.get("at").is_none() {
+        let mut e = entry.clone();
+        e["at"] = Value::from(chrono::Utc::now().timestamp_millis());
+        return e.to_string();
+    }
+    entry.to_string()
+}
+
 impl EventSink for PersistingSink {
     fn emit(&self, event: &str, payload: Value) {
         if event == RUN_LOG_EVENT {
@@ -38,8 +51,12 @@ impl EventSink for PersistingSink {
                 if payload.get("reset").and_then(Value::as_bool) == Some(true) {
                     // Conditional insert: a stage's FIRST start emits reset too,
                     // and a leading marker would shift the attempt↔segment mapping.
-                    let _ = self.db.lock().append_stage_log_marker(run_id, stage_id);
-                } else if let Some(entry) = payload.get("entry").map(Value::to_string) {
+                    // A resumed session's marker says so: the checks it ran
+                    // before still count (`evidence::current_attempt`).
+                    let resumed = payload.get("resumed").and_then(Value::as_bool) == Some(true);
+                    let db = self.db.lock();
+                    let _ = if resumed { db.append_stage_log_resumed(run_id, stage_id) } else { db.append_stage_log_marker(run_id, stage_id) };
+                } else if let Some(entry) = payload.get("entry").map(stamped) {
                     let _ = self.db.lock().append_stage_log(run_id, stage_id, &entry);
                 }
             }
