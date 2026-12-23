@@ -314,6 +314,42 @@ describe("ModelPicker", () => {
   });
 });
 
+// #1582: the composer's fact names its model in sans, never its slug.
+describe("ModelPicker — the fact names its model", () => {
+  it("names a Claude model no enabled provider lists, and keeps the id in the title", async () => {
+    listProvidersMock.mockResolvedValue(twoProviders);
+    render(<ModelPicker activeModel="claude-sonnet-5-5" onSelectModel={vi.fn()} variant="fact" />);
+    await act(async () => { await Promise.resolve(); });
+    const fact = screen.getByRole("button", { name: "Model: Claude Sonnet 5.5" });
+    expect(fact).toHaveAttribute("title", "Model: Claude Sonnet 5.5 · claude-sonnet-5-5");
+    expect(fact.textContent).not.toContain("claude-sonnet-5-5");
+  });
+
+  it("takes the name from a provider that is off", async () => {
+    listProvidersMock.mockResolvedValue([
+      ...twoProviders,
+      { ...twoProviders[0], name: "gateway", enabled: false, models: [{ ...twoProviders[0].models[0], id: "house-model", displayName: "House Model" }] },
+    ]);
+    render(<ModelPicker activeModel="house-model" onSelectModel={vi.fn()} variant="fact" />);
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.getByRole("button", { name: "Model: House Model" })).toHaveAttribute("title", "Model: House Model · house-model");
+  });
+
+  it("keeps an id it can't name, once, in the title", async () => {
+    listProvidersMock.mockResolvedValue(twoProviders);
+    render(<ModelPicker activeModel="my-local-model" onSelectModel={vi.fn()} variant="fact" />);
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.getByRole("button", { name: "Model: my-local-model" })).toHaveAttribute("title", "Model: my-local-model");
+  });
+
+  it("names a listed model by its catalog name", async () => {
+    listProvidersMock.mockResolvedValue(twoProviders);
+    render(<ModelPicker activeModel="gpt-4o" onSelectModel={vi.fn()} variant="fact" />);
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.getByRole("button", { name: "Model: GPT-4o" })).toHaveAttribute("title", "Model: GPT-4o · gpt-4o");
+  });
+});
+
 describe("ModelPicker dropdown escapes clipping containers", () => {
   it("renders the open panel OUTSIDE the overflow-clipped container (portal)", async () => {
     listProvidersMock.mockResolvedValue([

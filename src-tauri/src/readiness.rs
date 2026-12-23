@@ -750,7 +750,7 @@ pub fn auth_check_on(has_anthropic_key: bool, login_expires_at: Option<i64>, now
         if has_anthropic_key {
             return ReadinessCheck::ok(ID, LABEL, "API key");
         }
-        let fix = "CLI stages use your claude login. API stages need an Anthropic key in Settings › Models.";
+        let fix = "CLI stages use your Claude Code sign-in. API stages need an Anthropic key in Settings › Models.";
         return ReadinessCheck::not_ok(ID, LABEL, CheckStatus::Warn, "Subscription", fix, None);
     };
     let day = day_label(ends);

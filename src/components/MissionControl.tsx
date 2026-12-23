@@ -29,6 +29,7 @@ import { useMissionsStore } from "../stores/missionsStore";
 import { INTENT_ICON, intentLabel } from "../lib/missionIntent";
 import { runStatusMeta, isTransientHalt } from "../lib/runStatus";
 import { isSignInExpired } from "../lib/stageHalt";
+import { CLAUDE_LOGIN_COMMAND } from "../lib/claudeLogin";
 import { isPlanWaiting, planLimitedStage, planWaitLine } from "../lib/planWait";
 import { lastActivity } from "../lib/liveLine";
 import { claudeWaitReason, claudeWaitingCopy, claudeWaitingSentence, type ClaudeWaitReason } from "../lib/claudeWaiting";
@@ -873,7 +874,7 @@ function CrewCard({
           label: "✕",
           cls: "text-octo-rouge",
           word: "sign-in expired",
-          title: "Claude sign-in expired — run claude /login, then resume",
+          title: `Claude sign-in expired — run ${CLAUDE_LOGIN_COMMAND}, then resume`,
         }
       : band === "needs-you" && failedStage
         ? { label: "✕", cls: "text-octo-rouge", word: "halted" }

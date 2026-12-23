@@ -24,6 +24,7 @@ import { haltCause, isCompactionThrash, isDeferredToolUnavailable, thrashFiles }
 import { ThrashCarry } from "./direct/ThrashCarry";
 import { EvidenceLine } from "./direct/EvidenceLine";
 import { unbackedPrefill } from "../lib/evidence";
+import { CommandText } from "./CommandText";
 import { formatUsd } from "../lib/cost";
 import { isPlanLimitHalt, planWaitSentence, planWaitWhy } from "../lib/planWait";
 import { useRunsStore } from "../stores/runsStore";
@@ -973,7 +974,11 @@ function DecisionBar({
 
               <Reveal open={showWhy}>
                 <div id="halt-why-panel" className="mt-1 rounded-tray bg-octo-panel-2 px-3 py-3">
-                  {cause.remedy && <p className="m-0 mb-2 text-[12.5px] text-octo-sage">{cause.remedy}</p>}
+                  {cause.remedy && (
+                    <p className="m-0 mb-2 text-[12.5px] text-octo-sage">
+                      <CommandText text={cause.remedy} command={cause.command} />
+                    </p>
+                  )}
                   {thrash && <ThrashCarry workspaceId={run.workspaceId} files={thrashFiles(blockedStage.error)} />}
                   <div className="mb-2 flex flex-wrap gap-x-3 gap-y-1 font-mono text-[10.5px] text-octo-mute">
                     {blockedStage.sessionId && <span>session {blockedStage.sessionId.slice(0, 8)}</span>}

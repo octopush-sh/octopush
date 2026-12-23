@@ -11,8 +11,10 @@
  *      one action that sends them to the agent (only while there is one).
  *   1c. Changed by — the crew stages that last changed the files on the
  *      canvas, each a filter to its files (only with a crew record, #1477).
- *   2. Provenance — the agentic story of the diff: which agent turns shaped it,
- *      expandable to the turn's model + message. Octopush's signature.
+ *   2. Provenance — the agentic story of the diff: the crew stages that
+ *      changed it (the same record as Changed by, #1581), which agent turns
+ *      shaped it, expandable to the turn's model + message, and the files
+ *      neither touched. Octopush's signature.
  *   3. Branch & publish — upstream / ahead-behind / last commit at a glance,
  *      and the on-demand "Scan this branch's commits" for secrets.
  */
@@ -357,14 +359,16 @@ function Provenance({
   onJump?: (file: string, line: number | null) => void;
 }) {
   const [edits, setEdits] = useState<FileEdit[] | null>(null);
+  // The canvas's crew attribution, the one "Changed by" and each file
+  // card's line read (#1581): while it is published, its files are the ones
+  // this section tells the story of, so the three never disagree.
+  const published = useChangedBy((s) => s.pathsByWs[workspaceId]);
+  const crew = published && Object.keys(published).length > 0 ? published : null;
 
   // Key the fetch on the set of changed paths so accepting/reverting a file
   // re-derives the story rather than showing a stale snapshot.
-  const changedKey = useMemo(
-    () => files.map((f) => f.path).sort().join("|"),
-    [files],
-  );
-  const changedPaths = useMemo(() => files.map((f) => f.path), [files]);
+  const changedPaths = useMemo(() => (crew ? Object.keys(crew) : files.map((f) => f.path)), [crew, files]);
+  const changedKey = useMemo(() => [...changedPaths].sort().join("|"), [changedPaths]);
 
   useEffect(() => {
     if (!workspaceId) return;
@@ -377,13 +381,9 @@ function Provenance({
 
   const turns = useMemo<Turn[]>(() => {
     if (!edits) return [];
-    const matches = (editPath: string) =>
-      changedPaths.some(
-        (p) => editPath === p || editPath.endsWith("/" + p) || p.endsWith("/" + editPath),
-      );
     const map = new Map<number, Turn>();
     for (const e of edits) {
-      if (e.messageId == null || !matches(e.filePath)) continue;
+      if (e.messageId == null || !changedPaths.some((p) => samePath(e.filePath, p))) continue;
       const t = map.get(e.messageId) ?? { messageId: e.messageId, files: [], tools: new Set(), latest: 0 };
       if (!t.files.includes(e.filePath)) t.files.push(e.filePath);
       t.tools.add(e.toolName);
@@ -395,8 +395,10 @@ function Provenance({
   }, [edits, changedPaths]);
 
   const touched = useMemo(() => new Set(turns.flatMap((t) => t.files)).size, [turns]);
+  const story = useMemo(() => buildStory(changedPaths, crew, turns), [changedPaths, crew, turns]);
 
-  if (files.length === 0) return null;
+  if (changedPaths.length === 0) return null;
+  const nFiles = (n: number) => `${n} file${n !== 1 ? "s" : ""}`;
 
   return (
     <Section title="How this change was built">
@@ -404,24 +406,82 @@ function Provenance({
         <div className="flex items-center gap-2 text-[12.5px] text-octo-sage">
           <Loader2 size={12} className="animate-spin" /> Tracing edits…
         </div>
-      ) : turns.length === 0 ? (
+      ) : story.untracked.length === changedPaths.length ? (
         <p className="text-[12.5px] leading-[1.5] text-octo-mute">
           No agent edits tracked for these files — likely hand-written (or made before edit tracking).
         </p>
       ) : (
         <div className="space-y-1.5">
-          <p className="text-[12.5px] leading-[1.5] text-octo-sage">
-            Shaped by{" "}
-            <span className="text-octo-ivory">{turns.length} agent turn{turns.length !== 1 ? "s" : ""}</span>{" "}
-            across {touched} file{touched !== 1 ? "s" : ""}.
-          </p>
+          {story.crewFiles > 0 && (
+            <p data-tour="review-companion-built-crew" className="text-[12.5px] leading-[1.5] text-octo-sage">
+              The crew changed <span className="text-octo-ivory">{nFiles(story.crewFiles)}</span>:{" "}
+              <span className="font-mono text-[11.5px]">{story.stages.join(", ")}</span>.
+            </p>
+          )}
+          {turns.length > 0 && (
+            <p className="text-[12.5px] leading-[1.5] text-octo-sage">
+              Shaped by{" "}
+              <span className="text-octo-ivory">{turns.length} agent turn{turns.length !== 1 ? "s" : ""}</span>{" "}
+              across {nFiles(touched)}.
+            </p>
+          )}
           {turns.map((t) => (
             <ProvenanceTurn key={t.messageId} turn={t} onJump={onJump} />
           ))}
+          {story.untracked.length > 0 && (
+            <p
+              data-tour="review-companion-built-untracked"
+              className="text-[12.5px] leading-[1.5] text-octo-mute"
+              title={story.untracked.join("\n")}
+            >
+              No agent edits tracked for{" "}
+              <span className="font-mono text-[11.5px] text-octo-sage">{namedFiles(story.untracked)}</span> — likely
+              hand-written (or made before edit tracking).
+            </p>
+          )}
         </div>
       )}
     </Section>
   );
+}
+
+/** An edit's path and a changed path name the same file (one may be
+ *  absolute, or relative to another root). */
+function samePath(editPath: string, p: string): boolean {
+  return editPath === p || editPath.endsWith("/" + p) || p.endsWith("/" + editPath);
+}
+
+/** What "How this change was built" says (#1581): the files a crew stage
+ *  changed last and those stages (the same record as "Changed by"), and the
+ *  files neither a stage nor a Talk turn touched, which alone read as
+ *  hand-written. `crew` maps each file to its "Changed by" key, null outside
+ *  the crew; null with no crew record. Exported for tests. */
+export function buildStory(
+  paths: string[],
+  crew: Record<string, string | null> | null,
+  turns: Pick<Turn, "files">[],
+): { crewFiles: number; stages: string[]; untracked: string[] } {
+  const edited = turns.flatMap((t) => t.files);
+  const stages: string[] = [];
+  let crewFiles = 0;
+  const untracked: string[] = [];
+  for (const p of paths) {
+    const stage = crew?.[p] ?? null;
+    if (stage !== null) {
+      crewFiles += 1;
+      if (!stages.includes(stage)) stages.push(stage);
+    } else if (!edited.some((e) => samePath(e, p))) {
+      untracked.push(p);
+    }
+  }
+  return { crewFiles, stages, untracked };
+}
+
+/** Up to three file names, then "and N more". Exported for tests. */
+export function namedFiles(paths: string[]): string {
+  const names = paths.slice(0, 3).map((p) => p.split("/").pop() ?? p);
+  const more = paths.length - names.length;
+  return more > 0 ? `${names.join(", ")} and ${more} more` : names.join(", ");
 }
 
 function ProvenanceTurn({ turn, onJump }: { turn: Turn; onJump?: (file: string, line: number | null) => void }) {
