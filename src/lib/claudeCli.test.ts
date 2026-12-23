@@ -204,8 +204,8 @@ describe("effortApplies", () => {
   });
 
   it("passes nothing to Codex on a model its catalog doesn't know", () => {
-    // GPT-6.2 Astra/Sol aren't in the catalog copy: no prefix of theirs is a slug.
-    for (const m of ["gpt-5-codex", "o3", "o4-mini", "gpt-5", "gpt-4o", "GPT-6", "gpt-6.2-astra", "gpt-6.2-sol"]) {
+    // GPT-6.2 Astra/Sol and GPT-6.3 Astra aren't in the catalog copy: no prefix of theirs is a slug.
+    for (const m of ["gpt-5-codex", "o3", "o4-mini", "gpt-5", "gpt-4o", "GPT-6", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"]) {
       expect(codexEffortLevels(m)).toBeUndefined();
       for (const e of ["low", "medium", "high", "xhigh", "max"]) expect(codexEffortLevel(m, e)).toBeNull();
     }

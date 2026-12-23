@@ -1023,6 +1023,24 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
                     supports_tools: true,
                     tags: vec!["coding".into()],
                 },
+                // Codex's default since 0.177.3. Prices: its model page, as
+                // quoted in #1646; they must match `token_engine::builtin_prices`.
+                // Untagged, so the OpenAI default and crew picks don't move.
+                ModelInfo {
+                    id: "gpt-6.3-astra".into(),
+                    max_output: Some(128_000),
+                    unpriced: false,
+                    superseded_by: None,
+                    display_name: "GPT-6.3 Astra".into(),
+                    input_cost_per_m: 8.0,
+                    output_cost_per_m: 40.0,
+                    cache_read_cost_per_m: 0.40,
+                    cache_creation_cost_per_m: 10.0,
+                    max_context: 1_050_000,
+                    supports_vision: false,
+                    supports_tools: true,
+                    tags: Vec::new(),
+                },
                 // OpenAI model page (fetched 2026-11-10): 1,050,000-token
                 // context, image input, cached input $0.05, 30-minute cache
                 // writes $1.25. Prices must match `token_engine::builtin_prices`.
@@ -1313,7 +1331,7 @@ mod tests {
         let mut custom = saved.clone();
         custom.name = "corp-gateway".into();
         let mut list = vec![saved, custom];
-        assert_eq!(backfill_max_output(&mut list, &defaults), 5);
+        assert_eq!(backfill_max_output(&mut list, &defaults), defaults["openai"].models.len());
         assert_eq!(list[0].models.iter().find(|m| m.id == "gpt-4o").unwrap().max_output, Some(16_384));
         assert!(list[1].models.iter().all(|m| m.max_output.is_none()), "a custom provider is left alone");
         assert_eq!(backfill_max_output(&mut list, &defaults), 0);
