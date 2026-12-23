@@ -38,13 +38,22 @@ export function useChangedByView(
     [data, view, key],
   );
   const groups = useMemo(() => changedByGroups(byPath), [byPath]);
+  const pathKeys = useMemo(() => changedByPathKeys(byPath), [byPath]);
 
-  useEffect(() => useChangedBy.getState().publish(workspaceId, groups), [workspaceId, groups]);
+  useEffect(() => useChangedBy.getState().publish(workspaceId, groups, pathKeys), [workspaceId, groups, pathKeys]);
   useEffect(() => () => useChangedBy.getState().publish(workspaceId, []), [workspaceId]);
 
   const picked = useChangedBy((s) => s.filterByWs[workspaceId] ?? null);
   const filter = picked !== null && groups.some((g) => g.key === picked) ? picked : null;
   return { byPath, filter };
+}
+
+/** Each file's group key, null for "outside the crew" (#1581). Exported for
+ *  tests. */
+export function changedByPathKeys(byPath: Map<string, FileAttribution | null> | null): Record<string, string | null> {
+  const out: Record<string, string | null> = {};
+  for (const [path, a] of byPath ?? []) out[path] = a ? changedByKey(a) : null;
+  return out;
 }
 
 /** One group per stage (or model) that last changed a file, the most files

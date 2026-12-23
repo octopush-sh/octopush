@@ -12,6 +12,7 @@ import type {
   StageChoice,
   StageSubstrate,
 } from "./ipc";
+import { CLAUDE_LOGIN_COMMAND } from "./claudeLogin";
 
 /** The panel's eyebrow. */
 export const CONNECT_EYEBROW = "Connect a model";
@@ -105,13 +106,14 @@ export function cliInstalledLine(id: "claude-code" | "codex", c: ConnectionCandi
 }
 
 /** What a sign-in check that didn't connect says: the exact next step. The
- *  command (`claude`, `codex login`) is returned apart so it renders as code
- *  with a copy icon. */
+ *  command (`claude auth login`, `codex login`) is returned apart so it renders
+ *  as code with a copy icon. Claude Code's is always `CLAUDE_LOGIN_COMMAND`,
+ *  the one sign-in command every hint names. */
 export function signInNote(result: CliConnect): { before: string; command: string | null; after: string } {
   const label = CLI_LABEL[result.id];
   if (!result.installed) return { before: `${label} wasn't found. Install it, then check again.`, command: null, after: "" };
   if (result.signIn === "signedOut") {
-    const command = result.signInCommand ?? (result.id === "codex" ? "codex login" : "claude");
+    const command = result.id === "codex" ? (result.signInCommand ?? "codex login") : CLAUDE_LOGIN_COMMAND;
     const tail = result.id === "claude-code" ? " in a terminal and sign in, then check again." : " in a terminal, then check again.";
     return { before: `${label} isn't signed in. Run `, command, after: tail };
   }

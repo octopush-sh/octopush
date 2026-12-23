@@ -1131,7 +1131,7 @@ pub(crate) fn apply_plan_limit(mut outcome: StageOutcome, watch: &PlanLimitWatch
 // Since 2.1.340 Claude Code "usually" stops when a Team or Enterprise login
 // expires, instead of carrying on on a saved Console sign-in. The stage ends
 // on an error no model can fix: the director signs in again
-// (`claude /login`), then resumes the same session.
+// (`claude auth login`), then resumes the same session.
 
 /// The `error` of the synthetic assistant message Claude Code writes when the
 /// API refuses its credentials (also a documented `StopFailure` matcher value).
@@ -1143,7 +1143,7 @@ pub const SIGN_IN_EXPIRED: &str = "(halt: sign_in_expired)";
 
 /// The first line of such a halt: what the journal, the run bar, Mission
 /// Control and the menu bar show.
-pub const SIGN_IN_EXPIRED_LINE: &str = "Claude sign-in expired: run `claude /login`, then resume.";
+pub const SIGN_IN_EXPIRED_LINE: &str = "Claude sign-in expired: run `claude auth login`, then resume.";
 
 /// True when a stage error is an expired Claude sign-in: never escalated (a
 /// stronger model meets the same sign-in), never transient, and resumable

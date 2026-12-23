@@ -10088,7 +10088,7 @@ mod orchestrator_tests {
         assert!(!runs_claude_code(&crew("api", "claude-sonnet-5")));
         assert!(!runs_claude_code(&crew("cli", "gpt-5-codex")));
         assert_eq!(SkipReason::SignInExpired.token(), "sign_in_expired");
-        assert_eq!(SkipReason::SignInExpired.label(), "Claude sign-in expired · run claude /login");
+        assert_eq!(SkipReason::SignInExpired.label(), "Claude sign-in expired · run claude auth login");
     }
 
     /// #1620: a Routine on Claude Code whose repo hooks changed since they
@@ -28002,7 +28002,26 @@ mod secret_guard_tests {
             vec![t("fork", Some("main"), None), t("fork", Some("topic"), Some("refs/heads/t"))]
         );
         assert_eq!(to("git push --repo=fork"), vec![t("fork", None, None)]);
-        assert_eq!(to("git push --repo fork main"), vec![t("fork", Some("main"), None)]);
+        assert_eq!(to("git push --repo fork"), vec![t("fork", None, None)]);
+        assert_eq!(to("git push --repo fork -u"), vec![t("fork", None, None)]);
+        // A positional repository wins over `--repo`, as in git (#1883, #1887).
+        assert_eq!(to("git push --repo=fork origin main"), vec![t("origin", Some("main"), None)]);
+        assert_eq!(to("git push --repo=fork origin feat"), vec![t("origin", Some("feat"), None)]);
+        assert_eq!(to("git push --repo fork origin"), vec![t("origin", None, None)]);
+        assert_eq!(to("git push --repo fork main"), vec![t("main", None, None)]);
+        // Abbreviated long options take their value like the full ones.
+        assert_eq!(to("git push --rep fork"), vec![t("fork", None, None)]);
+        assert_eq!(to("git push --rep=fork origin main"), vec![t("origin", Some("main"), None)]);
+        assert_eq!(to("git push --push-o ci.skip origin main"), vec![t("origin", Some("main"), None)]);
+        assert_eq!(to("git push --exe /x/grp origin main"), vec![t("origin", Some("main"), None)]);
+        assert_eq!(to("git push --receive /x/grp origin main"), vec![t("origin", Some("main"), None)]);
+        assert_eq!(to("git push --recurse-submodules check origin main"), vec![t("origin", Some("main"), None)]);
+        // `--force-with-lease` and `--force` are flags, not `--f…` abbreviations.
+        assert_eq!(to("git push --force-with-lease origin main"), vec![t("origin", Some("main"), None)]);
+        // `-o` at the end of a short-flag cluster takes the next argument.
+        assert_eq!(to("git push -fo ci.skip origin main"), vec![t("origin", Some("main"), None)]);
+        assert_eq!(to("git push -oci.skip origin main"), vec![t("origin", Some("main"), None)]);
+        assert_eq!(to("git push -fu origin main"), vec![t("origin", Some("main"), None)]);
         assert_eq!(to("git push 'origin' \"main\""), vec![t("origin", Some("main"), None)]);
         assert_eq!(to("git push origin main 2>/dev/null"), vec![t("origin", Some("main"), None)]);
         let both = shell_plan("git push; git push fork").unwrap();
@@ -28039,10 +28058,37 @@ mod secret_guard_tests {
         let f = scan("git push origin HEAD:release");
         assert_eq!(f.len(), 1, "{f:?}");
         assert_eq!(f[0].file, "new.ts");
-        // A URL or a remote with no refs keeps the earlier fallback (the
-        // upstream): both commits are new to it.
+        // A URL or a remote with no refs holds nothing we know of (#1887):
+        // both commits are new to it.
         assert_eq!(scan("git push https://example.invalid/r.git main").len(), 2);
         assert_eq!(scan("git push nowhere main").len(), 2);
+    }
+
+    /// `git push --repo=fork origin feat` goes to origin, as git reads it
+    /// (#1883): the scan is what origin lacks, not what the up-to-date fork
+    /// lacks.
+    #[test]
+    fn shell_push_with_repo_and_a_positional_remote_scans_against_that_remote() {
+        let (dir, repo) = repo();
+        let root = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.reference("refs/remotes/origin/main", root.id(), true, "test").unwrap();
+        repo.branch("feat", &root, false).unwrap();
+        repo.set_head("refs/heads/feat").unwrap();
+        std::fs::write(dir.path().join("one.ts"), format!("{}\n", true_positives().remove(1).2)).unwrap();
+        commit_all(&repo, "first leak");
+        std::fs::write(dir.path().join("two.ts"), format!("{}\n", true_positives().remove(4).2)).unwrap();
+        let tip = commit_all(&repo, "second leak");
+        track(&repo, "feat", "fork", tip);
+        let scan = |c: &str| scan_added(&shell_files(dir.path(), &shell_plan(c).unwrap()).unwrap(), &[]);
+        for c in ["git push --repo=fork origin feat", "git push --repo fork origin feat", "git push --repo=fork origin"] {
+            let mut files: Vec<String> = scan(c).into_iter().map(|f| f.file).collect();
+            files.sort();
+            assert_eq!(files, ["one.ts", "two.ts"], "{c}");
+        }
+        // The fork has both commits already.
+        for c in ["git push --repo=fork", "git push fork feat"] {
+            assert!(scan(c).is_empty(), "{c}: {:?}", scan(c));
+        }
     }
 
     /// A refspec whose source is another branch scans that branch, not HEAD.
@@ -28062,6 +28108,107 @@ mod secret_guard_tests {
         assert_eq!(f.len(), 1, "{f:?}");
         assert_eq!(f[0].file, "leak.ts");
         assert!(scan_added(&shell_files(dir.path(), &shell_plan("git push origin main").unwrap()).unwrap(), &[]).is_empty());
+    }
+
+    /// A named source is read before the command runs (#1887): in `git merge
+    /// feature && git push origin main`, `main` doesn't hold the branch's
+    /// commits yet but the push sends them. HEAD's commits are scanned with
+    /// the source's, against the same remote base.
+    #[test]
+    fn shell_push_of_a_named_branch_also_scans_head() {
+        let (dir, repo) = repo();
+        let root = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.reference("refs/remotes/origin/main", root.id(), true, "test").unwrap();
+        repo.branch("feature", &root, false).unwrap();
+        repo.set_head("refs/heads/feature").unwrap();
+        std::fs::write(dir.path().join("leak.ts"), format!("{}\n", true_positives().remove(1).2)).unwrap();
+        commit_all(&repo, "leak on an unpushed branch");
+        let main = repo.find_reference("refs/heads/main").unwrap().peel_to_commit().unwrap().id();
+        assert_eq!(main, root.id(), "local main is still what origin has");
+        let scan = |c: &str| scan_added(&shell_files(dir.path(), &shell_plan(c).unwrap()).unwrap(), &[]);
+        for c in [
+            "git checkout main && git merge feature && git push origin main",
+            "git branch -f main HEAD; git push origin main",
+            "git checkout -B release && git push origin release",
+            "git push origin main:main",
+        ] {
+            let f = scan(c);
+            assert_eq!(f.len(), 1, "{c}: {f:?}");
+            assert_eq!(f[0].file, "leak.ts");
+        }
+        // On main itself, nothing is new to origin.
+        repo.set_head("refs/heads/main").unwrap();
+        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force())).unwrap();
+        assert!(scan("git push origin main").is_empty());
+    }
+
+    /// `git push --repo=fork origin main` goes to origin (#1887): the
+    /// positional remote wins, so what the fork already holds is still new.
+    #[test]
+    fn shell_push_with_repo_and_a_positional_remote_scans_the_positional_one() {
+        let (dir, repo) = repo();
+        let root = repo.head().unwrap().peel_to_commit().unwrap().id();
+        repo.reference("refs/remotes/origin/main", root, true, "test").unwrap();
+        std::fs::write(dir.path().join("leak.ts"), format!("{}\n", true_positives().remove(1).2)).unwrap();
+        let on_fork = commit_all(&repo, "on the fork only");
+        repo.reference("refs/remotes/fork/main", on_fork, true, "test").unwrap();
+        let scan = |c: &str| scan_added(&shell_files(dir.path(), &shell_plan(c).unwrap()).unwrap(), &[]);
+        assert!(scan("git push fork main").is_empty(), "the fork has it");
+        for c in ["git push --repo=fork origin main", "git push --rep fork origin main"] {
+            let f = scan(c);
+            assert_eq!(f.len(), 1, "{c}: {f:?}");
+            assert_eq!(f[0].file, "leak.ts");
+        }
+    }
+
+    /// A URL, a path or a remote never fetched is taken to hold nothing
+    /// (#1887): an upstream on another remote that has the commit doesn't
+    /// bound the range.
+    #[test]
+    fn shell_push_to_a_destination_with_no_refs_scans_every_commit() {
+        let (dir, repo) = repo();
+        std::fs::write(dir.path().join("old.ts"), format!("{}\n", true_positives().remove(1).2)).unwrap();
+        let on_fork = commit_all(&repo, "on the fork");
+        track(&repo, "main", "fork", on_fork);
+        let scan = |c: &str| scan_added(&shell_files(dir.path(), &shell_plan(c).unwrap()).unwrap(), &[]);
+        assert!(scan("git push").is_empty(), "the upstream has it");
+        for c in [
+            "git push https://example.invalid/r.git main",
+            "git push ../mirror main",
+            "git push nowhere main",
+            "git push nowhere",
+        ] {
+            let f = scan(c);
+            assert_eq!(f.len(), 1, "{c}: {f:?}");
+            assert_eq!(f[0].file, "old.ts");
+        }
+    }
+
+    /// A remote-tracking ref pointing at a missing object used to fail the
+    /// whole scan, and the guard let the push through unchecked (#1887). The
+    /// refs that still read bound the range; the broken one is skipped.
+    #[test]
+    fn push_past_an_unreadable_remote_ref_still_scans() {
+        let (dir, repo) = repo();
+        std::fs::write(dir.path().join("old.ts"), format!("{}\n", true_positives().remove(1).2)).unwrap();
+        let on_origin = commit_all(&repo, "already on origin");
+        repo.reference("refs/remotes/origin/main", on_origin, true, "test").unwrap();
+        std::fs::write(dir.path().join(".git/refs/remotes/origin/gone"), format!("{}\n", "1".repeat(40))).unwrap();
+        let gone = repo.find_reference("refs/remotes/origin/gone").unwrap();
+        assert!(gone.peel_to_commit().is_err(), "the test's ref points at nothing");
+        std::fs::write(dir.path().join("new.ts"), format!("{}\n", true_positives().remove(4).2)).unwrap();
+        commit_all(&repo, "local leak");
+        let plan = shell_plan("git push origin HEAD:release").unwrap();
+        let f = scan_added(&shell_files(dir.path(), &plan).unwrap(), &[]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].file, "new.ts");
+        // The Push button on a branch not on origin yet reads the same refs.
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.branch("feature", &head, false).unwrap();
+        repo.set_head("refs/heads/feature").unwrap();
+        let f = scan_added(&push_files(dir.path()).unwrap(), &[]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].file, "new.ts");
     }
 
     /// A `git push` typed in Talk's shell goes to the branch's upstream, not

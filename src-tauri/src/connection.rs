@@ -786,7 +786,7 @@ pub struct CliConnect {
     /// See [`Candidate::update_to`].
     pub update_to: Option<String>,
     pub timed_out: bool,
-    /// What to run in a terminal to sign in (`claude`, `codex login`); `None`
+    /// What to run in a terminal to sign in (`claude auth login`, `codex login`); `None`
     /// once signed in.
     pub sign_in_command: Option<String>,
 }
@@ -811,7 +811,7 @@ pub fn claude_connect(sign_in: &ClaudeSignIn, version: Probe) -> CliConnect {
         update_to: version_text.as_deref().and_then(|v| update_to(ConnectionId::ClaudeCode, v)),
         version: version_text,
         timed_out: sign_in.timed_out,
-        sign_in_command: (state != SignIn::SignedIn).then(|| "claude".to_string()),
+        sign_in_command: (state != SignIn::SignedIn).then(|| crate::readiness::CLAUDE_LOGIN.to_string()),
     }
 }
 
@@ -2118,7 +2118,7 @@ mod tests {
         let got = claude_connect(&sign_in(true, false, Some(true)), v());
         assert_eq!((got.installed, got.sign_in, got.version.as_deref(), got.sign_in_command), (true, SignIn::SignedIn, Some("2.1.330"), None));
         let got = claude_connect(&sign_in(true, false, Some(false)), v());
-        assert_eq!((got.sign_in, got.sign_in_command.as_deref()), (SignIn::SignedOut, Some("claude")));
+        assert_eq!((got.sign_in, got.sign_in_command.as_deref()), (SignIn::SignedOut, Some("claude auth login")));
         let got = claude_connect(&sign_in(true, true, None), v());
         assert_eq!((got.sign_in, got.timed_out), (SignIn::Unknown, true));
         let got = claude_connect(&sign_in(false, false, None), Probe::Missing);
