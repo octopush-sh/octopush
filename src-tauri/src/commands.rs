@@ -3361,9 +3361,14 @@ pub async fn get_run(
     state: State<'_, AppState>,
     run_id: String,
 ) -> AppResult<serde_json::Value> {
-    let (run, stages, unreported, ran, refused, (contexts, compacts), posture, first_build, journal, ends_with, earlier_loops) = {
-        let db = state.db.lock();
-        let run = db.get_run(&run_id)?;
+    run_detail(&state.db, &run_id).await
+}
+
+/// What [`get_run`] answers, from the store alone.
+pub(crate) async fn run_detail(store: &parking_lot::Mutex<crate::db::Db>, run_id: &str) -> AppResult<serde_json::Value> {
+    let (run, stages, unreported, ran, (refused, evidence), (contexts, compacts), posture, first_build, journal, ends_with, earlier_loops) = {
+        let db = store.lock();
+        let run = db.get_run(run_id)?;
         let first_build = match &run {
             Some(r) => db.is_first_build_pipeline(&r.pipeline_id)?,
             None => false,
@@ -3378,16 +3383,16 @@ pub async fn get_run(
         };
         (
             run,
-            db.list_run_stages(&run_id)?,
-            db.usage_unreported_stage_ids(&run_id)?,
-            db.ran_models(&run_id)?,
-            db.refused_call_counts(&run_id)?,
-            (db.stage_contexts(&run_id)?, db.stage_compact_points(&run_id)?),
-            db.run_posture(&run_id)?,
+            db.list_run_stages(run_id)?,
+            db.usage_unreported_stage_ids(run_id)?,
+            db.ran_models(run_id)?,
+            (db.refused_call_counts(run_id)?, db.stage_evidence(run_id)?),
+            (db.stage_contexts(run_id)?, db.stage_compact_points(run_id)?),
+            db.run_posture(run_id)?,
             first_build,
-            if first_build { db.first_build_journal(&run_id)? } else { Vec::new() },
+            if first_build { db.first_build_journal(run_id)? } else { Vec::new() },
             ends_with,
-            if first_build { crate::orchestrator::first_build::earlier_loops(&db, &run_id) } else { 0 },
+            if first_build { crate::orchestrator::first_build::earlier_loops(&db, run_id) } else { 0 },
         )
     };
     // Flag stages whose model has no price (resolved after the DB lock), and
@@ -3411,6 +3416,10 @@ pub async fn get_run(
                     ran.get(&s.id).map_or(serde_json::Value::Null, |m| serde_json::Value::String(m.clone())),
                 );
                 obj.insert("refusedCalls".into(), serde_json::Value::from(refused.get(&s.id).copied().unwrap_or(0)));
+                // The checks its last attempt ran and the claims they don't
+                // back (#1483); null when it ran none and claimed none.
+                let ev = evidence.get(&s.id).and_then(|e| serde_json::from_str::<serde_json::Value>(e).ok());
+                obj.insert("evidence".into(), ev.unwrap_or(serde_json::Value::Null));
                 // A Claude CLI stage's latest context reading (#895); null
                 // before its first message, for Codex/API stages, and (window)
                 // for a model the catalog doesn't list.
@@ -3434,7 +3443,7 @@ pub async fn get_run(
     let workspace = run.as_ref().map(|r| r.workspace_id.clone());
     let project_files = match (halted, workspace) {
         (true, Some(ws)) => {
-            let path = state.db.lock().conn_ref_path(&ws)?;
+            let path = store.lock().conn_ref_path(&ws)?;
             match path {
                 Some(path) => tokio::task::spawn_blocking(move || {
                     crate::orchestrator::first_build::project_files(std::path::Path::new(&path), 10_000)
@@ -3450,10 +3459,9 @@ pub async fn get_run(
     // How many commits a provenance export would name (#1425): the export
     // is offered only on a settled run with at least one.
     // Never fails the view: a read error only hides the export.
-    let provenance_subjects = state
-        .db
+    let provenance_subjects = store
         .lock()
-        .list_stage_commits(&run_id)
+        .list_stage_commits(run_id)
         .map(|commits| crate::attestation::subjects(&commits).len())
         .unwrap_or(0);
     Ok(serde_json::json!({

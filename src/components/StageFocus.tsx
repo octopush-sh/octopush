@@ -13,6 +13,7 @@ import { FadeSwap } from "./primitives/FadeSwap";
 import { Reveal } from "./primitives/Reveal";
 import { StageOctoStatus } from "./direct/StageOctoStatus";
 import { buildJournalItems } from "./direct/JournalItems";
+import { EvidenceLine } from "./direct/EvidenceLine";
 import { Button, IconAction } from "./controls/Button";
 import { Switch } from "./settings/shared";
 import { Stepper } from "./controls/Stepper";
@@ -593,6 +594,9 @@ export function StageFocus({ stage, workspacePath, run = null, runBlocked = fals
             </>
           ) : mode === "artifact" ? (
             <>
+              {/* What the hand-off's checks rest on (#1483): a running
+                  attempt's line would still be the last one's. */}
+              {stage.status !== "running" && <EvidenceLine evidence={stage.evidence} tour={tourId("direct-focus-evidence")} />}
               <div className={commentable ? undefined : "whitespace-pre-wrap font-mono text-[12px]"}>
                 {commentable ? (
                   <CommentableDocument

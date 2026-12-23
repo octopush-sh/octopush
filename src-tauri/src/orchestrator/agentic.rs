@@ -945,6 +945,17 @@ pub async fn run_agentic_loop_billed(
     }
     let mut messages: Vec<LlmMessage> = initial_messages;
     let mut out = AgenticResult::default();
+    // What its commands are read against for the stage's evidence (#1483).
+    let evidence_scope = crate::orchestrator::evidence::stage_scope(workspace_path);
+    // A call's journal entry: with its id, so its result pairs with it, and
+    // for a command what its exit status can prove.
+    let call_entry = |u: &crate::providers::LlmToolUse| {
+        let mut entry = serde_json::json!({
+            "kind": "tool", "tool": u.name, "hint": crate::orchestrator::live::tool_hint(&u.input), "callId": u.id,
+        });
+        crate::orchestrator::evidence::note_call(&mut entry, Some(&u.input), &evidence_scope);
+        entry
+    };
     // The files this loop's tools read or wrote, as they saw them, so a
     // `write_file` never overwrites a file blind (`file_seen`).
     let file_seen = std::sync::Arc::new(parking_lot::Mutex::new(crate::file_seen::FileSeen::default()));
@@ -1185,8 +1196,10 @@ pub async fn run_agentic_loop_billed(
             // Arguments that weren't valid JSON never run (they would run on
             // `{}`): the model reads the parse error and calls again.
             if let Some(error) = &u.input_error {
-                emitter.tool(&u.name, &crate::orchestrator::live::tool_hint(&u.input));
-                emitter.tool_result(false, &crate::orchestrator::live::summarize(error));
+                emitter.emit_raw_entry(call_entry(u));
+                emitter.emit_raw_entry(serde_json::json!({
+                    "kind": "tool_result", "ok": false, "detail": crate::orchestrator::live::summarize(error), "callId": u.id, "refused": true,
+                }));
                 out.tool_calls.push(ToolCallLog { name: u.name.clone(), input: u.input.clone(), result: error.clone() });
                 results.push(LlmToolResult { tool_use_id: u.id.clone(), content: error.clone(), is_error: true });
                 continue;
@@ -1250,7 +1263,7 @@ pub async fn run_agentic_loop_billed(
                 results.push(LlmToolResult { tool_use_id: u.id.clone(), content, is_error: !ok });
                 continue;
             }
-            emitter.tool(&u.name, &crate::orchestrator::live::tool_hint(&u.input));
+            emitter.emit_raw_entry(call_entry(u));
             // The chat engine consumes execute_tool's structural `ok`; the
             // orchestrator keeps its own text-based classifier for journal
             // continuity, so it deliberately ignores the bool here.
@@ -1282,7 +1295,8 @@ pub async fn run_agentic_loop_billed(
                 _ => None,
             };
             let denied = denial.is_some();
-            let (result, _, refused) = if let Some(msg) = denial {
+            let stopped_before = denied || blind.is_some();
+            let (result, exit_ok, refused) = if let Some(msg) = denial {
                 (msg, false, None)
             } else if let Some(refusal) = blind {
                 (refusal, false, None)
@@ -1318,10 +1332,23 @@ pub async fn run_agentic_loop_billed(
             };
             // What the first-build boundary refused goes into the journal,
             // counted for the build's receipt (#1318).
+            // A command that ran and met the boundary on the way did run, but
+            // its exit status may be the boundary's.
+            let met_boundary = refused.is_some() && crate::orchestrator::first_build::ran_in_sandbox(&result);
+            let never_ran = stopped_before || (refused.is_some() && !met_boundary);
             if let Some(action) = refused {
                 emitter.emit_raw_entry(crate::orchestrator::first_build::refused_entry(&action));
             }
-            emitter.tool_result(!denied && !crate::orchestrator::live::looks_like_error(&result), &crate::orchestrator::live::summarize(&result));
+            let ok = !denied && !crate::orchestrator::live::looks_like_error(&result);
+            let mut entry = if u.name == "run_command" {
+                // The exit status too, for the stage's evidence (#1483), and
+                // whether it was refused before it ran: that is no failed run.
+                crate::orchestrator::evidence::api_result(ok, &result, (!met_boundary).then_some(exit_ok), never_ran)
+            } else {
+                serde_json::json!({ "kind": "tool_result", "ok": ok, "detail": crate::orchestrator::live::summarize(&result) })
+            };
+            entry["callId"] = serde_json::json!(u.id);
+            emitter.emit_raw_entry(entry);
             // The journal keeps the FULL result as evidence; only the copy fed
             // back to the model is capped, to bound input-token growth.
             out.tool_calls.push(ToolCallLog {
