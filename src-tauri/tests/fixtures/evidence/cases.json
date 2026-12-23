@@ -86,7 +86,11 @@
         ["set -e; npm run lint; npm test", { "lint": "passed", "test": "passed" }, { "lint": "unknown", "test": "unknown" }],
         ["grep -q foo x && npm test", { "test": "passed" }, { "test": "unknown" }],
         ["[ -f package.json ] && npm test", { "test": "passed" }, { "test": "unknown" }],
-        ["make lint test", { "lint": "passed", "test": "passed" }, { "lint": "unknown", "test": "unknown" }]
+        ["make lint test", { "lint": "passed", "test": "passed" }, { "lint": "unknown", "test": "unknown" }],
+        ["make test test-docs", { "test": "unknown" }, { "test": "unknown" }],
+        ["echo start > out.txt && npm test", { "test": "passed" }, { "test": "unknown" }],
+        ["cd app 2>/dev/null && npm test", { "test": "passed" }, { "test": "unknown" }],
+        ["set -o pipefail; npm test | cat notes.txt", { "test": "passed" }, { "test": "unknown" }]
       ]
     },
     {

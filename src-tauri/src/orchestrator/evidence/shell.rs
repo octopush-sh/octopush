@@ -420,8 +420,9 @@ enum Status {
     Set { pipefail: Option<bool>, errexit: Option<bool> },
 }
 
-/// What a check command's own exit status says about its class.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a check command's own exit status says about its class, the
+/// strongest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Proof {
     Full,
     /// Exit 0 proves it; another exit may be something else's.
@@ -462,11 +463,7 @@ impl What {
     }
     fn at_most(mut self, most: Proof) -> Self {
         for (_, proof) in &mut self.runs {
-            *proof = match (*proof, most) {
-                (Proof::Nothing, _) | (_, Proof::Nothing) => Proof::Nothing,
-                (Proof::PassOnly, _) | (_, Proof::PassOnly) => Proof::PassOnly,
-                _ => Proof::Full,
-            };
+            *proof = (*proof).max(most);
         }
         self
     }
@@ -763,7 +760,8 @@ impl Parser<'_> {
         let place = place_of(&words, self.place, self.scope);
         match bin.as_str() {
             "cd" | "pushd" => {
-                cmd.status = Status::Always;
+                // Its failure shows in the output (`note_output`), when that isn't sent away.
+                cmd.status = if redirected { Status::Varies } else { Status::Always };
                 let to = rest[1..].iter().find(|w| !w.text.starts_with('-') || w.text == "-");
                 self.place = to.map_or(Place::Unsure, |w| self.place.join(w, self.scope));
             }
@@ -784,10 +782,12 @@ impl Parser<'_> {
                 self.errexit |= matches!(cmd.status, Status::Set { errexit: Some(true), .. });
             }
             _ => {
-                if ALWAYS.contains(&bin.as_str()) || (bin == "mkdir" && rest.iter().any(|w| w.text == "-p")) {
+                if !redirected && (ALWAYS.contains(&bin.as_str()) || (bin == "mkdir" && rest.iter().any(|w| w.text == "-p"))) {
                     cmd.status = Status::Always;
                 }
-                cmd.relays = RELAYS.contains(&bin.as_str());
+                // With a file to read, it could fail.
+                let reads_pipe = || rest[1..].iter().all(|w| w.text.starts_with('-') || w.text.parse::<u32>().is_ok());
+                cmd.relays = RELAYS.contains(&bin.as_str()) && (bin == "tee" || reads_pipe());
                 if bin == "tee" {
                     let to = rest[1..].iter().filter(|w| !w.text.starts_with('-')).map(|w| output(w, self.scope));
                     cmd.writes = cmd.writes.max(to.max().unwrap_or_default());
@@ -1565,7 +1565,8 @@ fn prove(items: &[Item], cmds: &[Cmd]) -> Facts {
     // Per class, whether 0 and another exit were seen, and still prove it.
     let mut seen = (false, false);
     let mut proved = [(true, true); CLASSES.len()];
-    let runs = |c: &Cmd, class: CheckClass| c.what.runs.iter().find(|(k, _)| *k == class).map(|(_, p)| *p);
+    // One command may run a class twice (`make test test-docs`): the weaker proof counts.
+    let runs = |c: &Cmd, class: CheckClass| c.what.runs.iter().filter(|(k, _)| *k == class).map(|(_, p)| *p).max();
     if cmds.iter().any(|c| !c.what.runs.is_empty()) && varying as usize <= MAX_VARYING {
         for bits in 0..1u32 << varying {
             let mut world = World { cmds, bits, bit: &bit, did: vec![Did::NotRun; cmds.len()], cut_off: false };
