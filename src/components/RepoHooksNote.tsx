@@ -5,8 +5,8 @@
 import { useState } from "react";
 import type { RepoHooksNotice } from "../lib/ipc";
 import {
-  REPO_HOOKS_CHANGED_LINE, RUN_WITH_THESE, RUN_WITH_THESE_TITLE, repoHooksApproval, repoHooksItems, repoHooksLine,
-  repoHooksSkippedLine,
+  REPO_HOOKS_CHANGED_LINE, RUN_WITH_THESE, repoHooksApproval, repoHooksIncompleteLine, repoHooksItems, repoHooksLine,
+  repoHooksSkippedLine, runWithTheseTitle,
 } from "../lib/repoHooks";
 import { Button } from "./controls/Button";
 import { pushToast } from "./Toasts";
@@ -38,12 +38,12 @@ export function RepoHooksNote({
     <div data-tour={tour} data-testid="repo-hooks-note" className="octo-fade-in mt-0.5 flex min-w-0 items-center gap-2">
       <p
         data-tour={skipped ? skipTour : undefined}
-        title={repoHooksItems(notice).join("\n")}
+        title={[...repoHooksItems(notice), repoHooksIncompleteLine(notice)].filter(Boolean).join("\n")}
         className={`m-0 min-w-0 flex-1 truncate text-[12px] leading-[1.5] ${changed || skipped ? "text-octo-warning" : "text-octo-sage"}`}
       >
         {skipped ? repoHooksSkippedLine(notice) : changed ? REPO_HOOKS_CHANGED_LINE : repoHooksLine(notice, false)}
       </p>
-      <Button variant="quiet" size="sm" title={RUN_WITH_THESE_TITLE} disabledReason={busy ? "Approving…" : null} onClick={approve}>
+      <Button variant="quiet" size="sm" title={runWithTheseTitle(notice)} disabledReason={busy ? "Approving…" : null} onClick={approve}>
         {RUN_WITH_THESE}
       </Button>
     </div>

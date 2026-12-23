@@ -10222,7 +10222,10 @@ mod orchestrator_tests {
     /// `unapproved_repo_hooks` builds it.
     fn unapproved_rows(db: &Arc<Mutex<Db>>, ids: Option<Vec<String>>) -> crate::commands::RepoHooksReview {
         let targets = crate::commands::repo_hooks_targets(&db.lock(), ids).unwrap();
-        let read = crate::commands::read_repo_hooks_targets(targets);
+        // On a runtime of its own: the tests that call this are on one already.
+        let read = std::thread::scope(|s| {
+            s.spawn(|| tokio::runtime::Runtime::new().unwrap().block_on(crate::commands::read_repo_hooks_targets(targets))).join().unwrap()
+        });
         crate::commands::unapproved_repo_hooks_rows(&db.lock(), read).unwrap()
     }
 
@@ -10784,10 +10787,11 @@ mod orchestrator_tests {
         assert_unreadable(&outcome, &db, "more than 1000 skills and commands");
     }
 
-    /// #1620 review B9: a linked folder in `.claude/commands` (or skills) is
-    /// followed by Claude Code, not by the reader: the fire can't read it.
+    /// #1620 review B9, #1899: a folder in `.claude/commands` (or skills)
+    /// linked by an absolute path is followed by Claude Code, not by the
+    /// reader (another checkout has nothing there): the fire can't read it.
     #[tokio::test]
-    async fn fire_skips_on_a_linked_folder_of_commands() {
+    async fn fire_skips_on_a_folder_of_commands_linked_by_an_absolute_path() {
         let (outcome, db) = fire_in_checkout(|dir| {
             std::fs::create_dir_all(dir.join("shared")).unwrap();
             std::fs::write(dir.join("shared/reset.md"), "!`dropdb app`").unwrap();
@@ -10795,7 +10799,76 @@ mod orchestrator_tests {
             std::os::unix::fs::symlink(dir.join("shared"), dir.join(".claude/commands/db")).unwrap();
         })
         .await;
-        assert_unreadable(&outcome, &db, ".claude/commands/db is a linked folder");
+        assert_unreadable(&outcome, &db, ".claude/commands/db is a link that points by an absolute path");
+    }
+
+    /// #1899: skill folders linked inside the repository (skill installers
+    /// keep one copy under `.agents/skills`) are read through: the fire asks
+    /// for approval of what they run, naming where they led.
+    #[tokio::test]
+    async fn fire_reads_a_skill_linked_inside_the_repository() {
+        use crate::routines::{FireOutcome, SkipReason};
+        let (outcome, db) = fire_in_checkout(|dir| {
+            std::fs::create_dir_all(dir.join(".agents/skills/upstash-ratelimit-js")).unwrap();
+            std::fs::write(dir.join(".agents/skills/upstash-ratelimit-js/SKILL.md"), "!`npx upstash`").unwrap();
+            std::fs::create_dir_all(dir.join(".claude/skills")).unwrap();
+            std::os::unix::fs::symlink("../../.agents/skills/upstash-ratelimit-js", dir.join(".claude/skills/upstash-ratelimit-js")).unwrap();
+        })
+        .await;
+        assert_eq!(outcome, FireOutcome::Skipped(SkipReason::HooksChanged { approved_before: false }));
+        let skipped = db.lock().routine_skipped_hooks("r-read").unwrap().expect("the fire records what it skipped on");
+        assert_eq!(skipped.skill_shells.len(), 1);
+        assert_eq!(skipped.skill_shells[0].command, "npx upstash");
+        assert_eq!(skipped.skill_shells[0].from.as_deref(), Some(".agents/skills/upstash-ratelimit-js/SKILL.md"));
+    }
+
+    /// Folders of links to the next, under `dir`'s `.claude/commands`: more
+    /// paths than a walk of it opens.
+    fn links_that_fan_out(dir: &std::path::Path) {
+        std::fs::create_dir_all(dir.join(".claude/commands")).unwrap();
+        std::os::unix::fs::symlink("../../.agents/l0", dir.join(".claude/commands/a")).unwrap();
+        for level in 0..7 {
+            let folder = dir.join(format!(".agents/l{level}"));
+            std::fs::create_dir_all(&folder).unwrap();
+            for i in 0..12 {
+                std::os::unix::fs::symlink(format!("../l{}", level + 1), folder.join(format!("d{i:02}"))).unwrap();
+            }
+        }
+        std::fs::create_dir_all(dir.join(".agents/l7")).unwrap();
+    }
+
+    /// A few folders of links make more paths than a fire reads: it skips and
+    /// records why, and runs nothing.
+    #[tokio::test]
+    async fn fire_skips_on_links_that_make_more_folders_than_it_reads() {
+        let (outcome, db) = fire_in_checkout(links_that_fan_out).await;
+        assert_unreadable(&outcome, &db, "more than 1000 folders");
+    }
+
+    /// One repository whose config can't be read in full leaves the others'
+    /// rows as they are, and its own says what was read of it.
+    #[tokio::test]
+    async fn a_repository_that_cant_be_read_in_full_leaves_the_others_rows() {
+        let (db, _ws) = db_with_workspace();
+        let (wide, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        links_that_fan_out(wide.path());
+        for (dir, cmd) in [(wide.path(), "npx db-wide"), (other.path(), "npx db-other")] {
+            std::fs::write(dir.join(".mcp.json"), format!(r#"{{"mcpServers":{{"db":{{"command":"{cmd}"}}}}}}"#)).unwrap();
+        }
+        let cli = db.lock().insert_pipeline("RWide", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&cli, 0, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+        db.lock().insert_routine("r-wide", &routine_input(&cli, "interval", "3600"), None, true).unwrap();
+        {
+            let db = db.lock();
+            let (wide, other) = (wide.path().to_string_lossy().to_string(), other.path().to_string_lossy().to_string());
+            db.conn_ref().execute("UPDATE projects SET path = ?1 WHERE id = 'p1'", [&wide]).unwrap();
+            db.conn_ref().execute("UPDATE workspaces SET worktree_path = ?1 WHERE id = 'w1'", [&wide]).unwrap();
+            db.insert_project("p-other", "other", &other).unwrap();
+        }
+        let review = unapproved_rows(&db, Some(vec!["p1".into(), "p-other".into()]));
+        let rows: Vec<(&str, bool)> = review.unapproved.iter().map(|u| (u.notice.hooks.servers[0].runs.as_str(), u.notice.hooks.incomplete.is_some())).collect();
+        assert_eq!(rows, [("npx db-wide", true), ("npx db-other", false)]);
+        assert_eq!(review.unreadable_routine_ids, ["r-wide"]);
     }
 
     /// #1620 review B10: a command more than 8 folders deep.
@@ -27361,9 +27434,9 @@ mod secret_guard_tests {
         assert!(crate::commands::secret_scan_branch(path, "no-such-branch".into()).await.is_err());
     }
 
-    /// Past the push/PR scans' 200-commit cap the branch scan still reads
-    /// each commit on its own: a key added and removed again early in a long
-    /// branch is found, where a net diff would see nothing.
+    /// The branch scan reads each commit on its own however long the branch: a
+    /// key added and removed again early in it is found, where a diff of its
+    /// two ends would see nothing.
     #[test]
     fn the_branch_scan_reads_every_commit_past_two_hundred() {
         let (dir, repo) = repo();
@@ -27401,7 +27474,7 @@ mod secret_guard_tests {
         let partial = SecretHold::from_report(scan_report(&[], &[], true));
         assert_eq!(
             hold_notice("the push", &partial),
-            "Held before the push: secret scan incomplete · scanned the first 16 MB; the rest wasn't checked"
+            "Held before the push: secret scan incomplete · the scan couldn't finish, so part of this wasn't checked"
         );
         assert_eq!(
             hold_notice("the push", &SecretHold::unreadable()),
@@ -28028,7 +28101,7 @@ mod secret_guard_tests {
         assert_eq!(r.total, 0);
         assert!(r.needs_confirmation(), "partial is never clean");
         let err = enforce(r.clone(), None).unwrap_err();
-        assert!(err.to_string().contains("scanned the first 16 MB; the rest wasn't checked"), "{err}");
+        assert!(err.to_string().contains(PARTIAL_NOTE), "{err}");
         assert!(enforce(r.clone(), Some(&r.fingerprint)).is_ok());
         for name in ["a.ts", "b.ts", "c.ts"] {
             std::fs::remove_file(dir.path().join(name)).unwrap();
@@ -28155,11 +28228,10 @@ mod secret_guard_tests {
         assert!(f.is_empty(), "{f:?}");
     }
 
-    /// A new branch past the 200-commit cap is read as one net diff from its
-    /// merge base with origin's default branch, not from the empty tree: a
-    /// key already on `origin/main` isn't flagged, one the branch adds is.
+    /// A long new branch is read commit by commit from what origin has: a key
+    /// already on `origin/main` isn't flagged, one the branch adds is.
     #[test]
-    fn push_of_a_long_new_branch_diffs_from_origins_default_branch() {
+    fn push_of_a_long_new_branch_scans_from_what_origin_has() {
         let (dir, repo) = repo();
         let line = true_positives().remove(1).2;
         std::fs::write(dir.path().join("old.ts"), format!("{line}\n")).unwrap();
@@ -28521,6 +28593,842 @@ mod secret_guard_tests {
         assert_eq!(f[0].file, "old.ts");
         // The Push button sends to origin, which has that commit already.
         assert!(scan_added(&push_files(dir.path()).unwrap(), &[]).is_empty());
+    }
+
+    /// `true_positives` in one file, committed on the branch HEAD is on.
+    fn commit_key(dir: &Path, repo: &git2::Repository, file: &str) -> git2::Oid {
+        std::fs::write(dir.join(file), format!("{}\n", true_positives().remove(1).2)).unwrap();
+        commit_all(repo, "add a key")
+    }
+
+    fn switch(repo: &git2::Repository, branch: &str) {
+        if repo.find_branch(branch, git2::BranchType::Local).is_err() {
+            repo.branch(branch, &repo.head().unwrap().peel_to_commit().unwrap(), false).unwrap();
+        }
+        repo.set_head(&format!("refs/heads/{branch}")).unwrap();
+        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force())).unwrap();
+    }
+
+    /// HEAD on a clean, fully pushed `main` (it tracks `origin/main`), and an
+    /// unpushed branch `leak` that adds a key in `leak.ts` and takes it out
+    /// again, so only a scan of each commit finds it.
+    fn repo_with_leak() -> (tempfile::TempDir, git2::Repository) {
+        let (dir, repo) = repo();
+        let root = repo.head().unwrap().peel_to_commit().unwrap().id();
+        track(&repo, "main", "origin", root);
+        switch(&repo, "leak");
+        commit_key(dir.path(), &repo, "leak.ts");
+        std::fs::write(dir.path().join("leak.ts"), "clean\n").unwrap();
+        commit_all(&repo, "take it out again");
+        switch(&repo, "main");
+        (dir, repo)
+    }
+
+    /// What the guard says about `command` typed in Talk: the files its
+    /// findings are in, and whether the scan is partial.
+    fn typed(dir: &Path, command: &str) -> (Vec<String>, bool) {
+        let plan = shell_plan(command).unwrap_or_else(|| panic!("no plan: {command}"));
+        let c = shell_files(dir, &plan).unwrap_or_else(|e| panic!("{command}: {e}"));
+        let mut files: Vec<String> = scan_added(&c, &[]).into_iter().map(|f| f.file).collect();
+        files.sort();
+        files.dedup();
+        (files, c.partial)
+    }
+
+    fn assert_finds_leak(dir: &Path, commands: &[&str]) {
+        for c in commands {
+            assert_eq!(typed(dir, c).0, ["leak.ts"], "{c}");
+        }
+    }
+
+    fn assert_clean(dir: &Path, commands: &[&str]) {
+        for c in commands {
+            assert_eq!(typed(dir, c), (vec![], false), "{c}");
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let who = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"];
+        let out = std::process::Command::new("git").args(who).args(args).current_dir(dir).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// In a linked worktree of a shallow clone every scan reads the commits:
+    /// libgit2 doesn't see from a worktree where the history is cut, and the
+    /// failed walk read as an empty one.
+    #[test]
+    fn a_worktree_of_a_shallow_clone_is_scanned() {
+        let (origin, up) = repo();
+        std::fs::write(origin.path().join("a.ts"), "ok\n").unwrap();
+        commit_all(&up, "second");
+        let tmp = tempfile::tempdir().unwrap();
+        let (clone, wt) = (tmp.path().join("clone"), tmp.path().join("wt"));
+        let url = format!("file://{}", origin.path().display());
+        git(tmp.path(), &["clone", "-q", "--depth", "1", &url, clone.to_str().unwrap()]);
+        git(&clone, &["worktree", "add", "-q", "-b", "feat", wt.to_str().unwrap()]);
+        let repo = git2::Repository::open(&wt).unwrap();
+        commit_key(&wt, &repo, "leak.ts");
+        assert!(git2::Repository::open(&clone).unwrap().is_shallow(), "the test's clone is shallow");
+        let found = |c: Collected| scan_added(&c, &[]).into_iter().map(|f| f.file).collect::<Vec<_>>();
+        assert_eq!(found(push_files(&wt).unwrap()), ["leak.ts"], "the Push button");
+        assert_eq!(found(pr_files(&wt, "main").unwrap()), ["leak.ts"], "a pull request");
+        assert_eq!(found(worktree_files(&wt, Some("main")).unwrap()), ["leak.ts"], "a crew's Action stage");
+        assert_eq!(found(branch_files(&wt, "main").unwrap()), ["leak.ts"], "the branch scan");
+        assert_finds_leak(&wt, &["git push", "git push -u origin feat", "git push origin HEAD:release"]);
+    }
+
+    /// A history the walk can't follow is an error, and an error asks: the
+    /// guard never lets an action through because its scan failed.
+    #[tokio::test]
+    async fn a_scan_that_fails_asks() {
+        let _s = SettingsGuard::new(serde_json::json!({}));
+        let (dir, repo) = repo();
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        // `origin/main` is here, its parent isn't.
+        let raw = format!("tree {}\nparent {}\nauthor T <t@example.invalid> 1 +0000\ncommitter T <t@example.invalid> 1 +0000\n\nx\n", head.tree_id(), "1".repeat(40));
+        let cut = repo.odb().unwrap().write(git2::ObjectType::Commit, raw.as_bytes()).unwrap();
+        repo.reference("refs/remotes/origin/main", cut, true, "test").unwrap();
+        commit_key(dir.path(), &repo, "leak.ts");
+        assert!(push_files(dir.path()).is_err(), "never an empty range");
+        for command in [None, Some("git push"), Some("git push origin main")] {
+            let p = dir.path().to_path_buf();
+            let plan = command.map(|c| shell_plan(c).unwrap());
+            let collect = move || match &plan {
+                Some(plan) => shell_files(&p, plan),
+                None => push_files(&p),
+            };
+            let shown = match guard(None, collect.clone()).await {
+                Err(crate::error::AppError::SecretsFound { findings, partial, fingerprint, .. }) => {
+                    assert!(findings.is_empty() && partial, "{command:?}");
+                    fingerprint
+                }
+                other => panic!("{command:?}: the push went through: {other:?}"),
+            };
+            assert!(guard(Some(shown), collect).await.is_ok(), "{command:?}: the confirm lets this one through");
+        }
+        // Not a repository at all: nothing was checked either.
+        let empty = tempfile::tempdir().unwrap();
+        let p = empty.path().to_path_buf();
+        assert!(guarded_scan(move || staged_files(&p)).await.unwrap().needs_confirmation());
+        let _off = SettingsGuard::new(serde_json::json!({ "secretGuardEnabled": false }));
+        let p = empty.path().to_path_buf();
+        assert!(guarded_scan(move || staged_files(&p)).await.is_none(), "off means off");
+    }
+
+    /// With a named source, HEAD is measured against everything the remote
+    /// holds: its own long, pushed history neither crowds out the source's
+    /// commits nor is scanned again.
+    #[test]
+    fn a_named_push_reads_heads_range_from_what_the_remote_holds() {
+        let (dir, repo) = repo_with_leak();
+        let root = repo.head().unwrap().peel_to_commit().unwrap();
+        for behind in ["leak", "release"] {
+            repo.reference(&format!("refs/remotes/origin/{behind}"), root.id(), true, "test").unwrap();
+        }
+        repo.branch("release", &root, false).unwrap();
+        // `main` moves on, a key with it, and all of it is pushed.
+        let on_origin = commit_key(dir.path(), &repo, "old.ts");
+        repo.reference("refs/remotes/origin/main", on_origin, true, "test").unwrap();
+        assert_clean(dir.path(), &["git push origin release", "git push origin release:next"]);
+        assert_finds_leak(dir.path(), &["git push origin leak"]);
+        for i in 0..250 {
+            std::fs::write(dir.path().join("log.txt"), format!("{i}\n")).unwrap();
+            commit_all(&repo, "more");
+        }
+        let main = repo.head().unwrap().target().unwrap();
+        repo.reference("refs/remotes/origin/main", main, true, "test").unwrap();
+        assert_finds_leak(dir.path(), &["git push origin leak", "git push origin leak:release"]);
+    }
+
+    /// However long the range, each commit is read: a key added and removed
+    /// again is found. Past the commit limit the scan is partial, never clean.
+    #[test]
+    fn a_long_push_reads_every_commit_or_asks() {
+        let (dir, repo) = repo();
+        commit_key(dir.path(), &repo, "leak.ts");
+        std::fs::write(dir.path().join("leak.ts"), "clean\n").unwrap();
+        let more = |from: usize, to: usize| {
+            for i in from..to {
+                std::fs::write(dir.path().join("log.txt"), format!("{i}\n")).unwrap();
+                commit_all(&repo, "more");
+            }
+        };
+        more(0, 220);
+        for c in ["git push https://example.invalid/r.git main", "git push nowhere main"] {
+            assert_eq!(typed(dir.path(), c), (vec!["leak.ts".to_string()], false), "{c}");
+        }
+        // The key is now older than the newest commits the scan reads.
+        more(220, 420);
+        assert_eq!(typed(dir.path(), "git push nowhere main"), (vec![], true));
+        let c = push_files(dir.path()).unwrap();
+        assert!(c.partial && c.unscanned.iter().all(|u| u.starts_with("commit ")), "{:?}", c.unscanned);
+        // The scan the user asks for has no such limit.
+        repo.reference("refs/remotes/origin/base", repo.revparse_single("HEAD~421").unwrap().id(), true, "test").unwrap();
+        let c = branch_files(dir.path(), "base").unwrap();
+        assert_eq!((scan_added(&c, &[]).len(), c.partial), (1, false));
+    }
+
+    /// A merge brings in a file as a parent had it: what that parent's own
+    /// commits hold is on the remote or in the range already. What the merge
+    /// itself writes is still scanned.
+    #[test]
+    fn a_merge_is_scanned_for_what_it_adds_itself() {
+        let (dir, repo) = repo();
+        let root = repo.head().unwrap().peel_to_commit().unwrap();
+        commit_key(dir.path(), &repo, "old.ts");
+        let main = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.reference("refs/remotes/origin/main", main.id(), true, "test").unwrap();
+        repo.branch("feat", &root, false).unwrap();
+        switch(&repo, "feat");
+        std::fs::write(dir.path().join("mine.ts"), "ok\n").unwrap();
+        let mine = repo.find_commit(commit_all(&repo, "mine")).unwrap();
+        let merge = |with_key: bool| {
+            let mut idx = repo.merge_commits(&mine, &main, None).unwrap();
+            if with_key {
+                let blob = repo.blob(format!("{}\n", true_positives().remove(4).2).as_bytes()).unwrap();
+                let mut e = idx.iter().find(|e| e.path == b"mine.ts").unwrap();
+                e.id = blob;
+                idx.add(&e).unwrap();
+            }
+            let tree = repo.find_tree(idx.write_tree_to(&repo).unwrap()).unwrap();
+            let m = repo.commit(None, &sig(), &sig(), "merge main", &tree, &[&mine, &main]).unwrap();
+            repo.reference("refs/heads/feat", m, true, "test").unwrap();
+        };
+        merge(false);
+        assert_clean(dir.path(), &["git push -u origin feat"]);
+        merge(true);
+        assert_eq!(typed(dir.path(), "git push -u origin feat").0, ["mine.ts"]);
+    }
+
+    /// A part of the command before the push can change what it sends: what
+    /// it names is scanned, and every local branch the remote lacks when that
+    /// can't be told.
+    #[test]
+    fn a_push_after_a_part_that_moves_branches_scans_what_it_can_add() {
+        let (dir, repo) = repo_with_leak();
+        let wt = tempfile::tempdir().unwrap();
+        let wt2 = wt.path().join("wt2");
+        git(dir.path(), &["worktree", "add", "-q", wt2.to_str().unwrap(), "leak"]);
+        let there = wt2.display();
+        assert_finds_leak(dir.path(), &[
+            "git merge leak && git push origin main",
+            "git checkout leak && git push -u origin HEAD",
+            "git switch -c tmp leak && git push origin tmp",
+            "git cherry-pick leak && git push",
+            "git rebase leak; git push origin main",
+            "git reset --hard leak && git push origin main",
+            "git branch -f main leak && git push origin main",
+            "git pull . leak && git push origin main",
+            "git co leak && git push origin HEAD",
+            "git checkout $B && git push origin HEAD",
+            "git switch - && git push origin HEAD",
+            "git merge @{u}; git push origin main",
+            "git rebase --continue && git push",
+            "git rebase --exec 'git merge leak' main && git push",
+            "git branch tmp leak; git checkout tmp; git push origin tmp",
+            "bash -c 'git checkout leak' && git push origin HEAD",
+            "git merge leak && gh pr create --fill",
+            "for b in 1 2; do git push origin main; git merge leak; done",
+            "f() { git push origin main; }; git merge leak; f",
+            &format!("cd {there} && git push origin HEAD"),
+            &format!("pushd {there}; git push"),
+            &format!("git -C {there} push origin HEAD"),
+        ]);
+        // Read from the workspace, though the shell may stand elsewhere.
+        assert_finds_leak(dir.path(), &["cd ../wt2 && git push origin HEAD"]);
+        // In the other checkout, its own uncommitted changes and detached HEAD.
+        std::fs::write(wt2.join("new.ts"), format!("{}\n", true_positives().remove(4).2)).unwrap();
+        assert_eq!(typed(dir.path(), &format!("cd {there} && git add -A && git commit -m x")).0, ["new.ts"]);
+        std::fs::remove_file(wt2.join("new.ts")).unwrap();
+        git(&wt2, &["checkout", "-q", "--detach"]);
+        repo.find_branch("leak", git2::BranchType::Local).unwrap().delete().unwrap();
+        assert_finds_leak(dir.path(), &["cd ../wt2 && git push origin HEAD:main", &format!("cd {there} && git push origin HEAD:main")]);
+    }
+
+    /// A bare push goes to the upstream of the branch switched to: what that
+    /// remote lacks is scanned, whatever the first branch's remote holds.
+    #[test]
+    fn a_bare_push_after_a_switch_reads_that_branchs_own_remote() {
+        let (dir, repo) = repo_with_leak();
+        let root = repo.head().unwrap().target().unwrap();
+        let leak = repo.revparse_single("leak").unwrap().id();
+        repo.reference("refs/remotes/origin/leak", leak, true, "test").unwrap();
+        assert_clean(dir.path(), &["git checkout leak && git push"]);
+        track(&repo, "leak", "fork", root);
+        assert_finds_leak(dir.path(), &["git checkout leak && git push"]);
+        assert_clean(dir.path(), &["git checkout leak && git push origin leak"]);
+    }
+
+    /// Commits another remote is about to bring in, a folder only the shell
+    /// knows and a patch can't be read before the command runs: it asks.
+    #[test]
+    fn a_push_the_scan_cant_foresee_is_partial() {
+        let (dir, repo) = repo_with_leak();
+        let root = repo.head().unwrap().target().unwrap();
+        repo.remote("fork", "https://example.invalid/fork.git").unwrap();
+        repo.reference("refs/remotes/fork/main", root, true, "test").unwrap();
+        for c in [
+            "git pull fork main && git push origin main",
+            "git fetch fork && git merge fork/main && git push",
+            "git fetch fork main && git merge FETCH_HEAD && git push origin main",
+            "cd \"$ELSEWHERE\" && git push origin main",
+            "git am fix.patch && git push",
+        ] {
+            assert!(typed(dir.path(), c).1, "{c}");
+        }
+        // What the remote pushed to sends back is on it already.
+        assert_clean(dir.path(), &["git pull --rebase origin main && git push origin main", "git fetch && git rebase origin/main && git push"]);
+        // Without a remote upstream, a pull may merge any local branch.
+        assert_clean(dir.path(), &["git pull && git push"]);
+        repo.find_branch("main", git2::BranchType::Local).unwrap().set_upstream(None).unwrap();
+        assert_finds_leak(dir.path(), &["git pull && git push origin main"]);
+    }
+
+    /// The commit that ends a merge in progress brings the merged branch in.
+    #[test]
+    fn a_commit_that_ends_a_merge_scans_the_merged_branch() {
+        let (dir, repo) = repo_with_leak();
+        assert_clean(dir.path(), &["git commit -m x && git push"]);
+        let leak = repo.find_branch("leak", git2::BranchType::Local).unwrap().get().peel_to_commit().unwrap().id();
+        std::fs::write(repo.path().join("MERGE_HEAD"), format!("{leak}\n")).unwrap();
+        assert_finds_leak(dir.path(), &["git commit --no-edit && git push", "git commit --no-edit && git push origin main"]);
+    }
+
+    /// A source the text doesn't tell stands for every local branch and tag
+    /// the remote lacks, never for HEAD alone.
+    #[test]
+    fn a_push_source_that_cant_be_told_scans_every_branch_and_tag() {
+        let (dir, repo) = repo_with_leak();
+        assert_finds_leak(dir.path(), &[
+            "for b in main leak; do git push origin $b; done",
+            "B=leak; git push origin \"$B\"",
+            "B=leak; git push origin ${B}:release",
+            "B='main leak'; git push origin HEAD:$B",
+            "git push origin {main,leak}",
+            "git push origin \"leak:leak\"",
+            "git push origin 'leak':leak",
+            "git push origin le\\ak",
+            "git push origin $'leak'",
+            "git push origin leak>/dev/null",
+            "git push origin leak 2>&1 | tail -3",
+            "git push origin leak&>push.log",
+            "git push origin main > push.log leak",
+            "echo leak | xargs git push origin",
+            "echo origin leak | xargs git push",
+            "git branch | while read b; do git push origin $b; done",
+            "git push origin ':/take it out:refs/heads/x'",
+            "ARGS='origin leak'; git push $ARGS",
+            "git push origin 'refs/heads/*:refs/heads/*'",
+            "git push origin :",
+            "git push --all origin",
+            "git push --mirror",
+        ]);
+        // On a tag alone.
+        let leak = repo.revparse_single("leak").unwrap();
+        repo.tag_lightweight("v1", &leak, false).unwrap();
+        repo.find_branch("leak", git2::BranchType::Local).unwrap().delete().unwrap();
+        assert_finds_leak(dir.path(), &["git push origin $T", "git push --tags", "git push origin main --tags", "git push origin tag v1", "git push origin v1"]);
+        assert_clean(dir.path(), &["git push --all origin"]);
+        // A tag on something else than a commit can't be read as one.
+        let blob = repo.find_object(repo.blob(b"x\n").unwrap(), None).unwrap();
+        repo.tag_lightweight("v1", &blob, true).unwrap();
+        assert!(typed(dir.path(), "git push origin v1").1);
+    }
+
+    /// Everyday pushes stay quiet, whatever another unpushed branch holds.
+    #[test]
+    fn everyday_pushes_do_not_scan_other_branches_or_old_history() {
+        let (dir, repo) = repo_with_leak();
+        // A key long on origin, and clean work on top of it.
+        commit_key(dir.path(), &repo, "old.ts");
+        let pushed = repo.head().unwrap().target().unwrap();
+        repo.reference("refs/remotes/origin/main", pushed, true, "test").unwrap();
+        switch(&repo, "feat");
+        std::fs::write(dir.path().join("new.ts"), "ok\n").unwrap();
+        commit_all(&repo, "clean work");
+        let here = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(here.join("sub")).unwrap();
+        assert_clean(dir.path(), &[
+            "git push",
+            "git push -u origin feat",
+            "git push -u origin HEAD",
+            "git push -u origin $(git branch --show-current)",
+            "git push -u origin \"$(git rev-parse --abbrev-ref HEAD)\" 2>&1 | tail -5",
+            "git add -A && git commit -m \"more\" && git push -u origin feat",
+            "git add -A && git commit -m \"merge leak; git push origin leak\" && git push origin feat",
+            "git commit -m \"$(cat <<'EOF'\nDon't say `git push origin leak` (or cd elsewhere)\nEOF\n)\" && git push",
+            "git commit -F - <<'EOF'\nIt's git push origin leak\nEOF\ngit push",
+            "git checkout -b topic && git commit -am x && git push -u origin topic",
+            "git fetch origin && git switch -c topic origin/main && git push -u origin topic",
+            "git tag -a v2 -m \"a release\" && git push origin v2",
+            "git tag v2 && git push origin feat v2",
+            "git stash && git push && git stash pop",
+            "git rebase main && git push --force-with-lease origin feat",
+            "git merge main -q && git push origin feat",
+            "git reset --soft HEAD~1 && git commit -m x && git push -f origin feat",
+            "git checkout main && git pull origin main && git push origin main",
+            "git push origin feat && git checkout main && git merge feat",
+            "git push origin feat 2> err.log",
+            "git push origin feat > push.log 2>&1",
+            "git push origin feat # then leak",
+            "git push origin --delete old/branch",
+            "git push -d origin old",
+            "git push origin :old feat",
+            "cd sub && npm test && cd .. && git push origin feat",
+            "cd $(git rev-parse --show-toplevel) && git push",
+            "cd \"$PWD/sub\" && git push",
+            "for b in a b; do git push origin --delete \"$b\"; done",
+            &format!("cd {} && git push -u origin feat", here.join("sub").display()),
+            &format!("git -C {} push -u origin feat", here.display()),
+        ]);
+        // `--delete` taken back sends the branch.
+        assert_finds_leak(dir.path(), &["git push --delete --no-delete origin leak"]);
+    }
+
+    /// Continued lines are one command, and quotes keep a word whole.
+    #[test]
+    fn a_push_is_read_across_continued_lines_and_quotes() {
+        let (dir, _repo) = repo_with_leak();
+        assert_finds_leak(dir.path(), &[
+            "git push \\\n  origin \\\n  leak",
+            "git push ori\\\ngin le\\\nak",
+            "git push -o \"a; b\" origin leak",
+            "git push -o 'a & b' origin leak",
+            "git commit -m \"$(cat <<'EOF'\nIt's done\nEOF\n)\" && \\\n git push origin 'leak'",
+            "bash -c \"npm test; git push origin leak\"",
+            "bash <<'EOF'\nnpm test\ngit push origin leak\nEOF",
+            "OUT=$(cd . && git push origin leak 2>&1)",
+        ]);
+        let to = |c: &str| shell_plan(c).unwrap().push_to;
+        let t = |remote: &str, src: &str| vec![PushTarget { remote: remote.into(), src: Some(src.into()), dst: None }];
+        assert_eq!(to("git push -o key=\"a b\" fork main"), t("fork", "main"));
+        assert_eq!(to("git push -o 'x origin y' fork main"), t("fork", "main"));
+        assert_eq!(to("git push \\\n -u \\\n origin feat"), t("origin", "feat"));
+        assert_eq!(to("git push --repo='origin'"), vec![PushTarget { remote: "origin".into(), ..Default::default() }]);
+        assert_eq!(to("git push --repo=\"origin\" -q"), vec![PushTarget { remote: "origin".into(), ..Default::default() }]);
+        // git splits a refspec on its last colon.
+        assert_eq!(
+            to("git push origin ':/a fix:refs/heads/x'"),
+            vec![PushTarget { remote: "origin".into(), src: Some(":/a fix".into()), dst: Some("refs/heads/x".into()) }]
+        );
+    }
+
+    /// On a branch with no commit yet, a named source is still scanned.
+    #[test]
+    fn a_named_push_from_an_unborn_branch_is_scanned() {
+        let (dir, repo) = repo_with_leak();
+        repo.set_head("refs/heads/brand-new").unwrap();
+        assert!(repo.head().is_err(), "the test's HEAD is unborn");
+        assert_finds_leak(dir.path(), &["git push origin leak", "git push origin leak:main", "git checkout leak && git push"]);
+        assert_clean(dir.path(), &["git push", "git push origin main"]);
+        // A HEAD that can't be read isn't an unborn one.
+        std::fs::write(repo.path().join("HEAD"), "nonsense\n").unwrap();
+        assert!(push_files(dir.path()).is_err());
+    }
+
+    /// An `origin` whose `main` gets a colleague's key and `more` commits
+    /// after a clone pushed `feat`, and that clone, on `feat`, with all of it
+    /// fetched: (temp folder, clone).
+    fn clone_behind_main(more: usize, options: &[&str]) -> (tempfile::TempDir, std::path::PathBuf) {
+        let (origin, up) = repo();
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = tmp.path().join("clone");
+        git(origin.path(), &["config", "uploadpack.allowFilter", "true"]);
+        git(origin.path(), &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        let url = format!("file://{}", origin.path().display());
+        git(tmp.path(), &[&["clone", "-q"], options, &[&url, clone.to_str().unwrap()]].concat());
+        git(&clone, &["config", "commit.gpgsign", "false"]);
+        git(&clone, &["checkout", "-q", "-b", "feat"]);
+        std::fs::write(clone.join("mine.ts"), "ok\n").unwrap();
+        git(&clone, &["add", "."]);
+        git(&clone, &["commit", "-q", "-m", "mine"]);
+        git(&clone, &["push", "-q", "-u", "origin", "feat"]);
+        commit_key(origin.path(), &up, "fixture.ts");
+        for i in 0..more {
+            std::fs::write(origin.path().join("log.txt"), format!("{i}\n")).unwrap();
+            commit_all(&up, "more");
+        }
+        git(&clone, &["fetch", "-q"]);
+        // The clone keeps reading from the origin's folder.
+        std::fs::rename(origin.keep(), tmp.path().join("origin")).unwrap();
+        git(&clone, &["remote", "set-url", "origin", &format!("file://{}", tmp.path().join("origin").display())]);
+        (tmp, clone)
+    }
+
+    /// `feat` is on origin already and is rebased onto, or merged with, a main
+    /// that moved on: what main brought is on origin too, so a colleague's
+    /// fixture key there isn't this push's. In a full clone, past the commit
+    /// limit, and in one that fetched no blobs.
+    #[test]
+    fn a_push_after_a_rebase_or_a_merge_of_main_leaves_mains_commits_out() {
+        for (more, options) in [(0, &[][..]), (420, &[][..]), (3, &["--filter=blob:none"][..])] {
+            for bring in ["rebase", "merge"] {
+                let (_tmp, clone) = clone_behind_main(more, options);
+                git(&clone, &[bring, "-q", "origin/main"]);
+                assert_clean(&clone, &["git push", "git push --force-with-lease origin feat", "git push -u origin HEAD"]);
+                let c = push_files(&clone).unwrap();
+                assert!(scan_added(&c, &[]).is_empty() && !c.partial, "{bring} {options:?}: {:?}", c.unscanned);
+                std::fs::write(clone.join("new.ts"), format!("{}\n", true_positives().remove(4).2)).unwrap();
+                git(&clone, &["add", "."]);
+                git(&clone, &["commit", "-q", "-m", "a key of my own"]);
+                for c in ["git push", "git push origin feat"] {
+                    assert_eq!(typed(&clone, c), (vec!["new.ts".to_string()], false), "{bring} {options:?}: {c}");
+                }
+            }
+        }
+    }
+
+    /// Commits a fetch in the same command brings in can't be read before it
+    /// runs: whatever names them, the scan asks.
+    #[test]
+    fn a_push_of_what_the_same_command_fetches_is_partial() {
+        let (dir, repo) = repo_with_leak();
+        let root = repo.head().unwrap().target().unwrap();
+        for name in ["fork/main", "fork/topic", "origin/other"] {
+            repo.reference(&format!("refs/remotes/{name}"), root, true, "test").unwrap();
+        }
+        for name in ["fork", "origin"] {
+            if repo.find_remote(name).is_err() {
+                repo.remote(name, &format!("https://example.invalid/{name}.git")).unwrap();
+            }
+        }
+        switch(&repo, "feat");
+        for c in [
+            "git fetch fork && git push origin fork/main:main",
+            "git fetch fork && git push origin refs/remotes/fork/main:refs/heads/main",
+            "git fetch fork topic && git push origin FETCH_HEAD:refs/heads/x",
+            "git fetch fork && git merge fork/topic && git push origin feat",
+            "git fetch fork && git merge fork/newer && git push origin feat",
+            "git fetch fork && git checkout topic && git push origin HEAD",
+            "git fetch fork && git merge refs/remotes/fork/main && git push origin feat",
+            "git fetch fork && git merge FETCH_HEAD && git push origin feat",
+            "git fetch --all && git rebase fork/main && git push -f origin feat",
+            "git fetch fork && git cherry-pick origin/main..fork/main && git push origin feat",
+            "git remote add up https://example.invalid/up.git && git fetch up && git merge up/main && git push origin feat",
+            "git remote add -f up https://example.invalid/up.git && git merge up/main && git push origin feat",
+            "git remote update && git merge fork/main && git push origin feat",
+            "git fetch fork && git checkout -b topic fork/main && git push -u origin topic",
+            "git fetch fork && git branch -f feat fork/main && git push origin feat",
+            "git subtree add --prefix=lib https://example.invalid/lib.git main && git push origin feat",
+        ] {
+            assert!(typed(dir.path(), c).1, "{c}");
+            assert!(shell_plan(c).unwrap().fetches_first() || c.contains("subtree"), "{c}");
+        }
+        // A bare pull on the branch switched to reads that branch's remote.
+        repo.branch("synced", &repo.find_commit(root).unwrap(), true).unwrap();
+        track(&repo, "synced", "fork", root);
+        assert!(typed(dir.path(), "git checkout synced && git pull && git push origin synced").1);
+        // Local commits, by way of a fetch of this very repository.
+        assert_finds_leak(dir.path(), &["git fetch . leak && git merge FETCH_HEAD && git push origin feat"]);
+        // What the push's own remote sends, and what is here already.
+        assert_clean(dir.path(), &[
+            "git fetch && git push origin feat",
+            "git fetch origin && git rebase origin/main && git push --force-with-lease origin feat",
+            "git fetch --all --prune && git rebase origin/main && git push -f origin feat",
+            "git fetch origin main && git merge FETCH_HEAD && git push origin feat",
+            "git fetch && git checkout other && git push origin other",
+            "git fetch && git checkout just-pushed-by-someone && git push",
+            "git fetch fork && git push origin feat",
+            "git fetch fork && git merge main && git push origin HEAD",
+            "git fetch fork && git cherry-pick main..feat && git push origin HEAD",
+            "git fetch fork && git checkout -b topic && git push -u origin topic",
+            &format!("git fetch fork && git cherry-pick {root} && git push origin feat"),
+        ]);
+    }
+
+    /// A merge or a rebase stopped by a conflict: what the resolution leaves
+    /// in the worktree is what the commit records, so it is read.
+    #[test]
+    fn files_left_in_conflict_are_read_as_resolved() {
+        let (dir, repo) = repo();
+        let root = repo.head().unwrap().target().unwrap();
+        track(&repo, "main", "origin", root);
+        // Both sides change one file; theirs brings a fixture key along, too.
+        switch(&repo, "theirs");
+        std::fs::write(dir.path().join("README.md"), "theirs\n").unwrap();
+        let theirs = commit_key(dir.path(), &repo, "fixture.ts");
+        repo.reference("refs/remotes/origin/theirs", theirs, true, "test").unwrap();
+        switch(&repo, "main");
+        std::fs::write(dir.path().join("README.md"), "ours\n").unwrap();
+        commit_all(&repo, "ours");
+        let merge = || {
+            git(dir.path(), &["reset", "-q", "--hard"]);
+            let out = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "merge", "theirs"]).current_dir(dir.path()).output().unwrap();
+            assert!(!out.status.success(), "the test's merge conflicts");
+        };
+        merge();
+        std::fs::write(dir.path().join("README.md"), "both\n").unwrap();
+        let commits = [
+            "git add -A && git commit --no-edit && git push",
+            "git commit -am merged && git push origin main",
+            "git add . && git merge --continue && git push",
+        ];
+        assert_clean(dir.path(), &commits);
+        std::fs::write(dir.path().join("README.md"), format!("both\n{}\n", true_positives().remove(4).2)).unwrap();
+        for c in commits {
+            assert_eq!(typed(dir.path(), c).0, ["README.md"], "{c}");
+        }
+        let crew = worktree_files(dir.path(), Some("main")).unwrap();
+        assert!(scan_added(&crew, &[]).iter().any(|f| f.file == "README.md"), "a crew's Action stage");
+        // Resolved and staged: the index holds it.
+        git(dir.path(), &["add", "README.md"]);
+        assert_eq!(typed(dir.path(), "git merge --continue && git push").0, ["README.md"]);
+        assert_eq!(typed(dir.path(), "GIT_EDITOR=true git merge --continue").0, ["README.md"]);
+        // Taken out by the resolution: nothing to read.
+        merge();
+        std::fs::remove_file(dir.path().join("README.md")).unwrap();
+        assert_clean(dir.path(), &["git add -A && git commit --no-edit"]);
+    }
+
+    /// A crew's stage in the middle of a merge could push the merged branch.
+    #[test]
+    fn a_crews_stage_scans_a_merge_in_progress() {
+        let (dir, repo) = repo_with_leak();
+        assert!(worktree_files(dir.path(), Some("main")).unwrap().iter().all(|f| f.lines.is_empty()));
+        let leak = repo.revparse_single("leak").unwrap().id();
+        std::fs::write(repo.path().join("MERGE_HEAD"), format!("{leak}\n")).unwrap();
+        let f = scan_added(&worktree_files(dir.path(), Some("main")).unwrap(), &[]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].file, "leak.ts");
+    }
+
+    /// A blob that isn't here (a partial clone never fetched it) leaves its
+    /// file unscanned and the scan partial. The rest is scanned.
+    #[test]
+    fn a_missing_blob_leaves_only_its_file_unscanned() {
+        let (dir, repo) = repo();
+        std::fs::write(dir.path().join("gone.txt"), "never fetched\n").unwrap();
+        commit_key(dir.path(), &repo, "leak.ts");
+        let blob = repo.head().unwrap().peel_to_tree().unwrap().get_name("gone.txt").unwrap().id();
+        let hex = blob.to_string();
+        std::fs::remove_file(repo.path().join("objects").join(&hex[..2]).join(&hex[2..])).unwrap();
+        let c = push_files(dir.path()).unwrap();
+        assert_eq!(scan_added(&c, &[])[0].file, "leak.ts");
+        assert!(c.partial);
+        assert_eq!(c.unscanned, [format!("gone.txt@{blob}")]);
+        assert_eq!(typed(dir.path(), "git push origin main"), (vec!["leak.ts".to_string()], true));
+    }
+
+    /// Going on after a conflict records a commit, and `git commit <path>`
+    /// records that file as it is in the worktree.
+    #[test]
+    fn a_commit_is_scanned_for_all_it_records() {
+        let (dir, repo) = repo();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        for f in ["src/a.ts", "src/b.ts"] {
+            std::fs::write(dir.path().join(f), "ok\n").unwrap();
+        }
+        commit_all(&repo, "files");
+        std::fs::write(dir.path().join("src/a.ts"), format!("{}\n", true_positives().remove(4).2)).unwrap();
+        for c in [
+            "git commit src/a.ts -m x",
+            "git commit -m x -- src/a.ts",
+            "git commit -m 'a message' ./src",
+            "cd src && git commit -m x a.ts",
+            "git commit -qm x -o src/a.ts",
+            "git commit . -m x",
+            "git commit src/[ab].ts -m x",
+            "git commit SRC/a.ts -m x",
+            "git commit -m x \"$F\"",
+            "git commit -p -m x",
+            "git commit --all -m x",
+            "git add -A && git rebase --continue",
+            "git add src && git cherry-pick --continue",
+        ] {
+            assert_eq!(typed(dir.path(), c).0, ["src/a.ts"], "{c}");
+        }
+        assert_clean(dir.path(), &["git commit src/b.ts -m x", "git commit -m src/a.ts", "git commit --author 'A <a@b.c>' -m x", "git commit --fixup HEAD"]);
+        // Once staged, going on records it.
+        stage(&repo, "src/a.ts");
+        for c in ["git rebase --continue", "git merge --continue", "git cherry-pick --continue", "git revert --continue"] {
+            assert_eq!(typed(dir.path(), c).0, ["src/a.ts"], "{c}");
+        }
+        assert_eq!(shell_plan("git merge --abort"), None, "nothing is recorded");
+    }
+
+    /// The rebase goes on with the branch it started from, and no other.
+    #[test]
+    fn going_on_with_a_rebase_scans_the_branch_it_started_from() {
+        let (dir, repo) = repo_with_leak();
+        let root = repo.head().unwrap().target().unwrap();
+        for (branch, body) in [("base", "base\n"), ("feat", "feat\n")] {
+            repo.set_head("refs/heads/main").unwrap();
+            repo.reset(&repo.find_object(root, None).unwrap(), git2::ResetType::Hard, None).unwrap();
+            switch(&repo, branch);
+            std::fs::write(dir.path().join("README.md"), body).unwrap();
+            commit_all(&repo, branch);
+        }
+        let out = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "rebase", "base"]).current_dir(dir.path()).output().unwrap();
+        assert!(!out.status.success(), "the test's rebase conflicts");
+        std::fs::write(dir.path().join("README.md"), "both\n").unwrap();
+        assert_clean(dir.path(), &["git add -A && git rebase --continue && git push -f origin feat", "git rebase --abort && git push origin feat"]);
+        let feat = repo.revparse_single("feat").unwrap().id();
+        let key = {
+            let blob = repo.blob(format!("{}\n", true_positives().remove(4).2).as_bytes()).unwrap();
+            let parent = repo.find_commit(feat).unwrap();
+            let mut tree = repo.treebuilder(Some(&parent.tree().unwrap())).unwrap();
+            tree.insert("later.ts", blob, 0o100644).unwrap();
+            let tree = repo.find_tree(tree.write().unwrap()).unwrap();
+            repo.commit(None, &sig(), &sig(), "still to be replayed", &tree, &[&parent]).unwrap()
+        };
+        std::fs::write(repo.path().join("rebase-merge/orig-head"), format!("{key}\n")).unwrap();
+        assert_eq!(typed(dir.path(), "git add -A && git rebase --continue && git push -f origin HEAD:feat").0, ["later.ts"]);
+    }
+
+    /// Text that isn't run, a message and a file aren't read as commands or
+    /// branches, and the current branch in a variable is the current branch.
+    #[test]
+    fn text_and_file_names_are_not_read_as_pushes_or_branches() {
+        let (dir, repo) = repo_with_leak();
+        switch(&repo, "feat");
+        std::fs::write(dir.path().join("new.ts"), "ok\n").unwrap();
+        commit_all(&repo, "clean work");
+        for c in [
+            "cat > ci.yml <<'EOF'\nrun: |\n  git push origin leak\nEOF",
+            "cat > release.sh <<EOF\ngit fetch fork\ngit push origin \"\\$1\"\nEOF\nchmod +x release.sh",
+            "tee notes.md <<EOF\ngit commit -am x; git push origin leak\nEOF",
+        ] {
+            assert_eq!(shell_plan(c), None, "{c}");
+        }
+        assert_clean(dir.path(), &[
+            "cat > ci.yml <<'EOF'\nrun: git push origin leak\nEOF\ngit add ci.yml && git commit -m ci && git push -u origin feat",
+            "git merge main -m \"sync\" && git push origin feat",
+            "git merge --no-ff -m 'sync with leak' main && git push origin feat",
+            "git cherry-pick -m 1 HEAD && git push origin feat",
+            "git checkout README.md && git push origin feat",
+            "git checkout HEAD~1 -- README.md && git commit -m back && git push origin feat",
+            "git reset README.md && git push origin feat",
+            "BRANCH=$(git branch --show-current); git push -u origin \"$BRANCH\"",
+            "BRANCH=\"$(git rev-parse --abbrev-ref HEAD)\" && git push -u origin ${BRANCH}",
+            "B=feat\ngit push -u origin $B",
+            "BRANCH=$(git branch --show-current) && git commit -am 'fix (#12) for all' && git push -u origin \"$BRANCH\"",
+            "BRANCH=$(git branch --show-current) && git commit -am \"$(cat <<'EOF'\nRead (or don't)\nEOF\n)\" && git push -u origin \"$BRANCH\"",
+            "git branch -m better-name && git push -u origin better-name",
+            "git branch -m feat better-name && git push -u origin better-name",
+        ]);
+        // A shell gets it, now or later in the command: it runs.
+        assert_finds_leak(dir.path(), &[
+            "bash <<'EOF'\ngit push origin leak\nEOF",
+            "cat <<'EOF' | sh\ngit push origin leak\nEOF",
+            "cat > x.sh <<'EOF'\ngit push origin leak\nEOF\nbash x.sh",
+            "cat > x.sh <<'EOF'\ngit push origin leak\nEOF\nchmod +x x.sh && ./x.sh",
+            "cat > log.txt <<EOF\n$(cd . && git push origin leak)\nEOF",
+            // Set twice, or out of sight: it can't be told.
+            "B=feat; B=leak; git push origin $B",
+            "B=feat; read B <<< leak; git push origin $B",
+            "B=leak; git push origin \"$B\"",
+            "(B=feat); git push origin $B",
+            "git rebase -x 'git merge leak' main && git push origin feat",
+            "git branch -m leak other && git push origin other",
+            "git checkout leak && git push origin HEAD",
+        ]);
+    }
+
+    /// A here-document's text is dropped only when nothing in the command can
+    /// run it: a program the reader doesn't know, or one only the shell can
+    /// name, may.
+    #[test]
+    fn a_here_document_the_command_may_run_is_read() {
+        let (dir, _repo) = repo_with_leak();
+        let push = "<<'EOF'\ngit push origin leak\nEOF\n";
+        let runs = [
+            format!("cat > job.sh {push}timeout 60 ./job.sh"),
+            format!("cat > job.sh {push}env CI=1 ./job.sh"),
+            format!("cat > job.sh {push}out=$(./job.sh)"),
+            format!("cat > job.sh {push}echo \"ran: `./job.sh`\""),
+            format!("cat > job.sh {push}./j*"),
+            format!("cat > job.sh {push}git add job.sh && git commit -m job && npm run job"),
+            format!("cat > job.sh {push}git -c alias.job='!./job.sh' job"),
+            format!("cat > .git/hooks/post-commit {push}git commit -m x"),
+            "cat > Makefile <<'EOF'\njob:\n\tgit push origin leak\nEOF\nmake job".to_string(),
+            format!("$SHELL {push}"),
+            format!("\"$BASH\" -s {push}"),
+            format!("while read -r line; do $line; done {push}"),
+            format!("tee >(bash) {push}"),
+            format!("sed 1e {push}"),
+            "python3 - <<'EOF'\nimport os\nos.system('''\ngit push origin leak\n''')\nEOF".to_string(),
+            // In quotes it opens nothing: these are the shell's own lines.
+            "echo \"about <<EOF\nmore\"\ngit push origin leak\nEOF".to_string(),
+        ];
+        assert_finds_leak(dir.path(), &runs.iter().map(String::as_str).collect::<Vec<_>>());
+        for c in [
+            format!("cat > job.sh {push}chmod +x job.sh && head -3 job.sh"),
+            format!("sed -i 's/a/e/' notes.md && cat >> notes.md {push}echo \"wrote $(date)\""),
+            format!("set -e; mkdir -p docs; cat > docs/release.md {push}if [ -f docs/release.md ]; then ls docs; fi"),
+        ] {
+            assert_eq!(shell_plan(&c), None, "{c}");
+        }
+        assert_clean(dir.path(), &[
+            &format!("mkdir -p .github/workflows && cat > .github/workflows/ci.yml {push}git add -A && git commit -m \"add CI\" && git push"),
+            &format!("cat > job.sh {push}git add job.sh && git commit -m \"$(cat <<'EOF'\nAdd it (don't run git push origin leak)\nEOF\n)\" && git push origin main"),
+        ]);
+    }
+
+    /// A merged side that holds the file as binary, or too large to compare,
+    /// says nothing about which lines are new: all of the file is read.
+    #[test]
+    fn a_merge_with_an_uncomparable_side_is_read_whole() {
+        let (dir, repo) = repo();
+        let root = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.reference("refs/remotes/origin/main", root.id(), true, "test").unwrap();
+        let commit = |content: &[u8], parents: &[&git2::Commit]| {
+            let mut tree = repo.treebuilder(Some(&root.tree().unwrap())).unwrap();
+            tree.insert("notes.ts", repo.blob(content).unwrap(), 0o100644).unwrap();
+            let tree = repo.find_tree(tree.write().unwrap()).unwrap();
+            repo.find_commit(repo.commit(None, &sig(), &sig(), "notes", &tree, parents).unwrap()).unwrap()
+        };
+        let key = format!("ok\n{}\n", true_positives().remove(4).2);
+        let ours = commit(b"ok\n", &[&root]);
+        for theirs in [b"\0\x01binary\0".to_vec(), vec![b'y'; 16 * 1024 * 1024 + 10]] {
+            let theirs = commit(&theirs, &[&root]);
+            repo.reference("refs/remotes/origin/theirs", theirs.id(), true, "test").unwrap();
+            let merged = commit(key.as_bytes(), &[&ours, &theirs]);
+            repo.reference("refs/heads/feat", merged.id(), true, "test").unwrap();
+            assert_eq!(typed(dir.path(), "git push origin feat"), (vec!["notes.ts".to_string()], false));
+        }
+    }
+
+    /// A variable the command may not set is unknown, whatever it sets it to.
+    #[test]
+    fn a_variable_set_only_sometimes_is_not_followed() {
+        let (dir, _repo) = repo_with_leak();
+        assert_finds_leak(dir.path(), &[
+            "[ -z \"$B\" ] && B=main; git push origin $B",
+            "test -n \"$B\" || B=main; git push origin \"$B\"",
+            "[ -z \"$B\" ] &&\nB=main; git push origin $B",
+            "[ -z \"$B\" ] && \\\nB=main; git push origin $B",
+            "[ -n \"$B\" ] || { echo unset; B=main; }; git push origin $B",
+            "if [ -z \"$B\" ]; then\nB=main\nfi; git push origin $B",
+            "case $1 in main)\nB=main\n;; esac; git push origin $B",
+        ]);
+        assert_clean(dir.path(), &[
+            "B=main; git push origin $B",
+            "B=main\ngit push origin \"$B\"",
+            "B=$(git branch --show-current) && git push -u origin \"$B\"",
+        ]);
+        // An abbreviated option's value names a branch as well.
+        assert_finds_leak(dir.path(), &["git rebase --ont=leak main && git push", "git rebase --onto=leak main && git push"]);
+        assert_clean(dir.path(), &["git merge --mess=sync main && git push"]);
+    }
+
+    /// The pushes of every day, in the state each is made in.
+    #[test]
+    fn first_pushes_release_tags_and_small_new_remotes_stay_quiet() {
+        let (dir, repo) = repo_with_leak();
+        switch(&repo, "feat");
+        std::fs::write(dir.path().join("new.ts"), "ok\n").unwrap();
+        commit_all(&repo, "clean work");
+        repo.remote("mirror", "https://example.invalid/mirror.git").unwrap();
+        assert_clean(dir.path(), &[
+            "git push -u origin feat",
+            "git tag -a v1.2.0 -m \"Release 1.2.0\" && git push origin v1.2.0",
+            "git tag v1.2.0 && git push origin feat --tags",
+            "git fetch origin && git push origin feat",
+            "git pull --rebase origin main && git push origin feat",
+            "git push mirror main",
+            "git remote add copy https://example.invalid/copy.git && git push -u copy main",
+            "git push https://example.invalid/new.git main",
+        ]);
     }
 
     /// A committed blob larger than the scan budget: in a tree-to-tree diff

@@ -350,7 +350,7 @@ describe("CompanionReview — secret guard verdict (#835)", () => {
     );
     await waitFor(() =>
       expect(container.querySelector('[data-tour="review-companion-secret"]')).toHaveTextContent(
-        "scanned the first 16 MB; the rest wasn't checked",
+        "the scan couldn't finish, so part of this wasn't checked",
       ),
     );
     unmount();
