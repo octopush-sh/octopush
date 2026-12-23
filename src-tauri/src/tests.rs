@@ -10088,7 +10088,7 @@ mod orchestrator_tests {
         assert!(!runs_claude_code(&crew("api", "claude-sonnet-5")));
         assert!(!runs_claude_code(&crew("cli", "gpt-5-codex")));
         assert_eq!(SkipReason::SignInExpired.token(), "sign_in_expired");
-        assert_eq!(SkipReason::SignInExpired.label(), "Claude sign-in expired · run claude /login");
+        assert_eq!(SkipReason::SignInExpired.label(), "Claude sign-in expired · run claude auth login");
     }
 
     /// #1620: a Routine on Claude Code whose repo hooks changed since they

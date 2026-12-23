@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { ipc, type Routine, type RoutineInput, type RoutinePhase } from "../lib/ipc";
 import { pushToast } from "../components/Toasts";
+import { CLAUDE_LOGIN_COMMAND } from "../lib/claudeLogin";
 import { isUpgradeRequired } from "../lib/upgradeError";
 import { useUpgradeStore } from "./upgradeStore";
 
@@ -145,7 +146,8 @@ export const useRoutinesStore = create<RoutinesState>((set, get) => ({
         pushToast({
           level: "info",
           title: "Claude sign-in expired",
-          body: "Run claude /login in a terminal, then run it again. Routines on Claude Code skip their fires until the sign-in check passes.",
+          body: `Run ${CLAUDE_LOGIN_COMMAND} in a terminal, then run it again. Routines on Claude Code skip their fires until the sign-in check passes.`,
+          command: CLAUDE_LOGIN_COMMAND,
           timeout: 10000,
         });
       } else {
