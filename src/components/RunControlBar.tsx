@@ -872,7 +872,7 @@ function DecisionBar({
     setFeedback("");
   }
 
-  // A hand-off that claims a check its journal doesn't back (#1483): the
+  // A hand-off that claims a check its journal contradicts (#1483): the
   // note asks for the run, editable before it goes.
   function askForChanges(next: "reject" | "sendback") {
     setMode(next);

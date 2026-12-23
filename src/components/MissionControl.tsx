@@ -1122,22 +1122,24 @@ function LiveSlot({
     ? "Paused by your Claude plan — it continues the same session once the window resets"
     : undefined;
   const signIn = band === "needs-you" && !stalled && !!failed && isSignInExpired(failed.error);
-  // A settled crew whose hand-off claims a check its journal doesn't back
-  // (#1483): said after the epitaph, in rouge.
+  // A settled crew whose hand-off claims a check its journal contradicts
+  // (#1483): in rouge, and first, so a narrow card never cuts it off.
   const claim = band === "settled" ? runContradiction(stages) : null;
   return (
     <span
       className={`block h-4 truncate text-[12px] leading-4 ${cls}`}
-      title={planTitle ?? ([text, claim].filter(Boolean).join(" · ") || undefined)}
+      title={planTitle ?? ([claim, text].filter(Boolean).join(" · ") || undefined)}
       data-tour={planTitle ? "mission-control-plan-wait" : signIn ? tourId("mission-control-sign-in") : undefined}
     >
-      {text}
       {claim && (
-        <span data-tour="mission-control-card-evidence" className="octo-fade-in text-octo-rouge">
-          {" · "}
-          {claim}
-        </span>
+        <>
+          <span data-tour="mission-control-card-evidence" className="octo-fade-in text-octo-rouge">
+            {claim}
+          </span>
+          {text && " · "}
+        </>
       )}
+      {text}
     </span>
   );
 }

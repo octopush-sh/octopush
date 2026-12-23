@@ -51,7 +51,11 @@ impl EventSink for PersistingSink {
                 if payload.get("reset").and_then(Value::as_bool) == Some(true) {
                     // Conditional insert: a stage's FIRST start emits reset too,
                     // and a leading marker would shift the attempt↔segment mapping.
-                    let _ = self.db.lock().append_stage_log_marker(run_id, stage_id);
+                    // A resumed session's marker says so: the checks it ran
+                    // before still count (`evidence::current_attempt`).
+                    let resumed = payload.get("resumed").and_then(Value::as_bool) == Some(true);
+                    let db = self.db.lock();
+                    let _ = if resumed { db.append_stage_log_resumed(run_id, stage_id) } else { db.append_stage_log_marker(run_id, stage_id) };
                 } else if let Some(entry) = payload.get("entry").map(stamped) {
                     let _ = self.db.lock().append_stage_log(run_id, stage_id, &entry);
                 }

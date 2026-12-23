@@ -116,10 +116,19 @@ describe("RunControlBar", () => {
       unbacked: [{ class: "test" as const, state: "not_run" as const }],
     };
     render(<RunControlBar run={run("paused")} blockedStage={stage({ evidence })} loopTargetRole={null} loopState={null} {...h} />);
-    expect(screen.getByText("build ✓ 12s", { exact: false })).toBeInTheDocument();
-    expect(screen.getByText("tests — claimed, not run", { exact: false }).closest("[data-contradicted]")).toHaveClass("text-octo-rouge");
+    expect(screen.getByTitle("Last run: npm run build")).toHaveTextContent("build ✓ 12s");
+    expect(screen.getByText("tests — claimed, not run").closest("[data-contradicted]")).toHaveClass("text-octo-rouge");
     fireEvent.click(screen.getByRole("button", { name: /^Reject$/i }));
     expect(await screen.findByRole("textbox")).toHaveValue("Run the tests and show the result.");
+  });
+
+  it("checkpoint: asks for nothing when a claim's result is only unknown (#1483)", async () => {
+    const h = handlers();
+    const evidence = { checks: [], unbacked: [{ class: "test" as const, state: "unknown" as const }] };
+    render(<RunControlBar run={run("paused")} blockedStage={stage({ evidence })} loopTargetRole={null} loopState={null} {...h} />);
+    expect(screen.getByText("tests — claimed, result unknown").closest("[data-contradicted]")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /^Reject$/i }));
+    expect(await screen.findByRole("textbox")).toHaveValue("");
   });
 
   it("checkpoint: the beacon pulses the primary CTA — and only when granted", () => {

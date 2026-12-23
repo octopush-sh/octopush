@@ -1035,8 +1035,17 @@ impl Orchestrator {
     /// explains the halt instead of just stopping mid-action. Persisted AND
     /// emitted live (best-effort — a journal write must never mask the failure).
     fn record_halt(&self, run_id: &str, stage_id: &str, error: &str) {
+        self.record_halt_entry(run_id, stage_id, error, false);
+    }
+
+    /// [`Self::record_halt`]; `reverted` says the stage's changes were just
+    /// discarded, so what it checked before no longer holds (#1483).
+    fn record_halt_entry(&self, run_id: &str, stage_id: &str, error: &str, reverted: bool) {
         let first = error.lines().next().unwrap_or("stage halted").trim();
-        let entry = serde_json::json!({ "kind": "notice", "text": format!("⏹ Stage halted — {first}") });
+        let mut entry = serde_json::json!({ "kind": "notice", "text": format!("⏹ Stage halted — {first}") });
+        if reverted {
+            entry["reverted"] = serde_json::json!(true);
+        }
         let json = entry.to_string();
         if let Err(e) = self.db.lock().append_stage_log(run_id, stage_id, &json) {
             tracing::warn!(stage_id = %stage_id, "halt journal write failed: {e}");
@@ -1372,6 +1381,12 @@ impl Orchestrator {
 
         // Clear resume_pending once the run starts so a second re-run is always fresh.
         let resuming = stage.resume_pending;
+        // Whether this start continues the stage's own session: a CLI resume,
+        // or the conversation an API stage parked with (one that can't be
+        // read starts over: `ApiRunner`).
+        let continues = spec.resume_session.is_some()
+            || (stage.substrate == "api"
+                && stage.blocked_transcript.as_deref().is_some_and(|t| serde_json::from_str::<agentic::BlockedTranscript>(t).is_ok()));
         if stage.resume_pending {
             self.db.lock().set_stage_resume_pending(&stage.id, false)?;
         }
@@ -1465,9 +1480,11 @@ impl Orchestrator {
             serde_json::json!({ "runId": run.id, "stageId": stage.id, "contextTokens": null, "contextWindow": null }),
         );
         // Reset any prior live log for this stage (re-runs reuse the same id).
+        // The stored marker keeps whether the session goes on, for the
+        // stage's evidence (#1483).
         self.events.emit(
             crate::orchestrator::live::RUN_LOG_EVENT,
-            serde_json::json!({ "runId": run.id, "stageId": stage.id, "reset": true }),
+            serde_json::json!({ "runId": run.id, "stageId": stage.id, "reset": true, "resumed": continues }),
         );
         self.emit_run_update(&run.id);
 
@@ -1695,8 +1712,8 @@ impl Orchestrator {
             &stage.id,
             crate::orchestrator::cli_runner::refused_total(&outcome.cli.refused_calls),
         )?;
-        // The checks the attempt ran and the claims of its artifact they
-        // don't back (#1483), from its own journal. `None` clears an
+        // The checks the stage's session ran and the claims of its artifact
+        // they don't back (#1483), from its own journal. `None` clears an
         // earlier attempt's. Never fails the stage.
         let rows = self.db.lock().list_stage_log(&stage.id).unwrap_or_default();
         let entries = crate::orchestrator::evidence::current_attempt(&rows);
@@ -3363,7 +3380,9 @@ impl Orchestrator {
                         let ws = self.workspace_path(&run)?;
                         match crate::orchestrator::git_baseline::restore_baseline(&ws, &baseline) {
                             Ok(()) => {
-                                self.record_halt(run_id, &s.id, "changes discarded — worktree reverted to the stage baseline");
+                                self.record_halt_entry(run_id, &s.id, "changes discarded — worktree reverted to the stage baseline", true);
+                                // What it checked is gone with its changes.
+                                self.db.lock().set_run_stage_evidence(&s.id, None)?;
                                 self.note_decision(run_id, Some(s), "discard");
                             }
                             Err(e) => self.record_halt(run_id, &s.id, &format!("discard failed — {e}")),

@@ -10180,6 +10180,30 @@ impl Db {
         Ok(())
     }
 
+    /// [`Self::append_stage_log_marker`] for a start that continues the
+    /// stage's session (#1483): the marker says `resumed`, and `touched` when
+    /// another stage worked in the worktree since this one last did, so what
+    /// this one checked before may no longer hold. Notices are no work.
+    pub fn append_stage_log_resumed(&self, run_id: &str, stage_id: &str) -> AppResult<()> {
+        self.conn.execute(
+            "INSERT INTO stage_log (run_id, stage_id, entry)
+             SELECT ?1, ?2, CASE WHEN EXISTS (
+                 SELECT 1 FROM stage_log other
+                 WHERE other.run_id = ?1 AND other.stage_id <> ?2
+                   AND CASE WHEN json_valid(other.entry) THEN json_extract(other.entry, '$.kind') END IN ('text', 'tool', 'tool_result')
+                   AND other.id > COALESCE((
+                     SELECT MAX(own.id) FROM stage_log own
+                     WHERE own.stage_id = ?2
+                       AND CASE WHEN json_valid(own.entry) THEN json_extract(own.entry, '$.kind') END IN ('text', 'tool', 'tool_result')
+                   ), 0)
+               ) THEN '{\"kind\":\"reset\",\"resumed\":true,\"touched\":true}'
+               ELSE '{\"kind\":\"reset\",\"resumed\":true}' END
+             WHERE EXISTS (SELECT 1 FROM stage_log WHERE stage_id = ?2)",
+            params![run_id, stage_id],
+        )?;
+        Ok(())
+    }
+
     /// All persisted journal entries for a stage, oldest first.
     pub fn list_stage_log(&self, stage_id: &str) -> AppResult<Vec<String>> {
         let mut stmt = self

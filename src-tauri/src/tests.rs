@@ -17465,7 +17465,11 @@ mod live_tests {
         let ce = entries_from_stream_event(&child);
         assert_eq!(ce.len(), 2);
         assert_eq!(ce[0], json!({"kind":"text","text":"running","parent":"toolu_agent_1"}));
-        assert_eq!(ce[1], json!({"kind":"tool","tool":"Bash","hint":"npm test","parent":"toolu_agent_1"}));
+        assert_eq!(
+            ce[1],
+            json!({"kind":"tool","tool":"Bash","hint":"npm test","parent":"toolu_agent_1",
+                "shell":{"checks":[{"class":"test","label":"npm test","pass":true,"fail":true,"alone":true}]}})
+        );
         let child_result = json!({"type":"user","parent_tool_use_id":"toolu_agent_1","message":{"content":[
             {"type":"tool_result","is_error":false,"content":"12 passed"}
         ]}});
@@ -39923,299 +39927,371 @@ mod entitlement_vector_tests {
     }
 }
 
+/// The evidence line's wiring (#1483): what each runner journals, what the
+/// drive stores and what `get_run` answers. The reader itself is tested in
+/// `orchestrator/evidence/tests.rs`.
 #[cfg(test)]
-mod evidence_tests {
-    use crate::orchestrator::evidence::{
-        claims, classify, current_attempt, from_journal, Check, CheckClass, CheckClass::*, CheckResult, ClaimState, Evidence, Unbacked,
-    };
-    use crate::orchestrator::ArtifactKind;
+mod evidence_wiring_tests {
+    use crate::db::Db;
+    use crate::orchestrator::events::EventSink;
+    use crate::orchestrator::evidence::{current_attempt, from_journal, stage_scope, CheckResult};
+    use crate::orchestrator::live::{entries_in, LiveEmitter, RUN_LOG_EVENT};
+    use crate::orchestrator::persist::PersistingSink;
+    use crate::orchestrator::runner::{AgentRunner, StageContext};
+    use crate::orchestrator::types::*;
+    use crate::orchestrator::Orchestrator;
+    use crate::providers::{LlmProvider, LlmRequest, LlmResponse, LlmStopReason, LlmToolUse};
+    use parking_lot::Mutex;
     use serde_json::{json, Value};
+    use std::collections::VecDeque;
+    use std::sync::Arc;
 
-    /// An implement stage's hand-off: the kind whose claims are read.
-    const DIFF: &ArtifactKind = &ArtifactKind::Diff;
-
-    fn bash(cmd: &str, at: u64) -> Value {
-        json!({ "kind": "tool", "tool": "Bash", "hint": cmd, "at": at })
-    }
-    fn result(ok: bool, detail: &str, at: u64) -> Value {
-        json!({ "kind": "tool_result", "ok": ok, "detail": detail, "at": at })
-    }
-    /// A Codex file change: written once done, with no result after it.
-    fn edit(at: u64) -> Value {
-        json!({ "kind": "tool", "tool": "edit_file", "hint": "src/a.ts", "at": at })
+    struct Null;
+    impl EventSink for Null {
+        fn emit(&self, _: &str, _: Value) {}
     }
 
-    #[test]
-    fn commands_are_classified_by_what_they_run() {
-        for (cmd, want) in [
-            ("npm test", vec![Test]),
-            ("cd app && pnpm run test:unit 2>&1 | tail -20", vec![Test]),
-            ("npx vitest run src/a.test.ts", vec![Test]),
-            ("timeout 300 cargo test --lib", vec![Test]),
-            ("CI=1 yarn jest", vec![Test]),
-            ("python -m pytest -q", vec![Test]),
-            ("npm run build", vec![Build]),
-            ("cargo build --release", vec![Build]),
-            ("npx tsc --noEmit", vec![Lint]),
-            ("npm run typecheck && npm run lint", vec![Lint]),
-            ("cargo clippy -- -D warnings", vec![Lint]),
-            ("npm ci", vec![Install]),
-            ("npm install && npm run build && npm test", vec![Install, Build, Test]),
-            ("ls -la", vec![]),
-            ("git status", vec![]),
-            ("grep -rn test src", vec![]),
-        ] {
-            assert_eq!(classify(cmd), want, "{cmd}");
+    /// How a scripted attempt ends.
+    #[derive(Clone, Copy)]
+    enum End {
+        Says(&'static str),
+        Asks,
+        Fails,
+    }
+
+    /// Runs its script, one attempt after another: each command as a Claude
+    /// Code stream reports one that exited 0. A review stage only answers.
+    struct Scripted {
+        attempts: Mutex<VecDeque<(&'static [&'static str], End)>>,
+        reviews: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentRunner for Scripted {
+        async fn run(&self, stage: &StageSpec, _input: &StageInput, ctx: &StageContext) -> crate::error::AppResult<StageOutcome> {
+            let emitter = LiveEmitter::new(ctx.events.as_ref(), &ctx.run_id, &ctx.stage_id);
+            let review = stage.role == "code_review";
+            let none: &'static [&'static str] = &[];
+            let (commands, end) = if review {
+                emitter.text("reviewing");
+                let first = self.reviews.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0;
+                (none, End::Says(if first { "fix it\nVERDICT: CHANGES_REQUESTED" } else { "ok\nVERDICT: PASS" }))
+            } else {
+                self.attempts.lock().pop_front().expect("an attempt")
+            };
+            let scope = stage_scope(&ctx.workspace_path);
+            for (i, command) in commands.iter().enumerate() {
+                let id = format!("toolu_{i}");
+                for event in [
+                    json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": id, "name": "Bash", "input": { "command": command } }] } }),
+                    json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": id, "content": "ok" }] } }),
+                ] {
+                    for entry in entries_in(&event, &scope) {
+                        emitter.emit_raw_entry(entry);
+                    }
+                }
+            }
+            let transcript = || {
+                let t = crate::orchestrator::agentic::BlockedTranscript {
+                    messages: crate::orchestrator::agentic::user_messages("so far"),
+                    ask_tool_use_id: if matches!(end, End::Asks) { "ask-1".into() } else { String::new() },
+                };
+                serde_json::to_string(&t).unwrap()
+            };
+            let api = matches!(stage.substrate, AgentSubstrate::Api);
+            let text = if let End::Says(text) = end { text } else { "" };
+            Ok(StageOutcome {
+                cli: CliOutcomeMeta {
+                    session_usage: Some(SessionUsage { input_tokens: 9, output_tokens: 1, cache_read_tokens: 0, cache_creation_tokens: 0 }),
+                    ..Default::default()
+                },
+                peer_spend: Vec::new(),
+                artifact: StageArtifact {
+                    kind: if review { ArtifactKind::Review } else { ArtifactKind::Diff },
+                    text: text.into(),
+                    payload: None,
+                    refs_worktree: false,
+                },
+                input_tokens: 5,
+                output_tokens: 1,
+                cost_usd: 0.01,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                status: match end {
+                    End::Says(_) => StageStatus::Done,
+                    End::Asks => StageStatus::AwaitingCheckpoint,
+                    End::Fails => StageStatus::Failed,
+                },
+                tool_calls: vec![],
+                error: matches!(end, End::Fails).then(|| crate::orchestrator::runner::unfinished_stage_error(true, 25)),
+                verdict: if review { crate::orchestrator::runner::parse_verdict(text) } else { None },
+                session_id: (!api).then(|| "sess-1".to_string()),
+                blocked: matches!(end, End::Asks).then(|| BlockedAsk {
+                    summary: "which?".into(),
+                    questions: vec![BlockedQuestion { question: "A or B?".into(), why_blocked: String::new(), recommended_default: "A".into() }],
+                }),
+                blocked_transcript: (api && !matches!(end, End::Says(_))).then(transcript),
+            })
         }
     }
 
-    #[test]
-    fn an_artifact_claims_only_what_it_says_passes() {
-        assert_eq!(claims("Done. All tests pass and the build succeeds."), vec![Test, Build]);
-        assert_eq!(claims("Lint is clean; it type-checks."), vec![Lint]);
-        assert!(claims("I couldn't run the tests, so I don't know if tests pass.").is_empty());
-        assert!(claims("The build passes locally but tests fail.").is_empty());
-        assert!(claims("Added a parser and its tests.").is_empty());
-        // An instruction or an intention is no claim; "verified" has no "if".
-        for said in [
-            "Make sure tests pass before merging.",
-            "Please ensure the build succeeds.",
-            "Once tests pass, merge it.",
-            "This should make the tests pass.",
-            "Run it until lint is clean.",
-            "If the build succeeds, ship it.",
-            "It will be done when tests pass.",
-            "Pin the version so that the build succeeds.",
-        ] {
-            assert!(claims(said).is_empty(), "{said}");
-        }
-        assert_eq!(claims("I verified that tests pass."), vec![Test]);
-        assert_eq!(claims("Done. Tests pass. Make sure the build succeeds on CI."), vec![Test]);
+    /// A run of one `implement` stage on `model`, and a looping review after
+    /// it when `review`.
+    fn run_of(model: &str, substrate: &str, review: bool, attempts: &[(&'static [&'static str], End)]) -> (Orchestrator, Arc<Mutex<Db>>, String) {
+        run_at("/tmp", model, substrate, review, attempts)
     }
 
-    #[test]
-    fn only_a_hand_off_of_work_makes_claims() {
-        let journal = [json!({ "kind": "text", "text": "Planned." })];
-        let said = "Acceptance: all tests pass and lint is clean.";
-        for kind in [ArtifactKind::Plan, ArtifactKind::Review, ArtifactKind::Note] {
-            assert!(from_journal(&journal, &kind, said).unbacked.is_empty(), "{kind:?}");
-        }
-        for kind in [ArtifactKind::Diff, ArtifactKind::Tests] {
-            assert_eq!(
-                from_journal(&journal, &kind, said).unbacked,
-                vec![Unbacked { class: Test, state: ClaimState::NotRun }, Unbacked { class: Lint, state: ClaimState::NotRun }],
-                "{kind:?}"
-            );
-        }
-        // A plan stage's checks still show.
-        let ran = [bash("npm test", 1), result(true, "ok", 2)];
-        assert_eq!(from_journal(&ran, &ArtifactKind::Plan, "Tests pass.").checks.len(), 1);
-    }
-
-    #[test]
-    fn a_failed_chain_marks_only_what_its_status_proves() {
-        let of = |ev: &Evidence, c: CheckClass| ev.checks.iter().find(|k| k.class == c).map(|k| k.result);
-        // `&&` stops at the first failure: lint failed, or it passed and the
-        // tests failed. Neither is known, so neither reads as run.
-        let ev = from_journal(&[bash("npm run lint && npm test", 1), result(false, "Exit code 1", 2)], DIFF, "Lint is clean. Tests pass.");
-        assert!(ev.checks.is_empty(), "{ev:?}");
-        assert_eq!(
-            ev.unbacked,
-            vec![Unbacked { class: Test, state: ClaimState::NotRun }, Unbacked { class: Lint, state: ClaimState::NotRun }]
-        );
-        // A step that runs no check is taken to pass: the tests failed.
-        let ev = from_journal(&[bash("cd app && npm test", 1), result(false, "1 failed", 2)], DIFF, "");
-        assert_eq!(of(&ev, Test), Some(CheckResult::Failed));
-        // `;` runs on: its status is the last command's.
-        let ev = from_journal(&[bash("npm run lint; npm test", 1), result(false, "1 failed", 2)], DIFF, "");
-        assert_eq!((of(&ev, Lint), of(&ev, Test)), (None, Some(CheckResult::Failed)));
-        // A passing `||` fallback proves nothing about what it guards.
-        let ev = from_journal(&[bash("npm test || true", 1), result(true, "", 2)], DIFF, "");
-        assert_eq!(of(&ev, Test), None);
-        // A passing `&&` chain proves every part.
-        let ev = from_journal(&[bash("npm ci && npm run build && npm test", 1), result(true, "ok", 2)], DIFF, "");
-        assert_eq!(
-            ev.checks.iter().map(|k| (k.class, k.result)).collect::<Vec<_>>(),
-            vec![(Test, CheckResult::Passed), (Build, CheckResult::Passed), (Install, CheckResult::Passed)]
-        );
-    }
-
-    #[test]
-    fn a_refused_command_never_ran() {
-        let api = [
-            json!({ "kind": "tool", "tool": "run_command", "hint": "npm test" }),
-            json!({ "kind": "tool_result", "ok": false, "detail": "Denied by the director", "exitOk": false, "refused": true }),
-        ];
-        let ev = from_journal(&api, DIFF, "Tests pass.");
-        assert_eq!(ev.checks[0].result, CheckResult::Refused);
-        assert_eq!(ev.unbacked, vec![Unbacked { class: Test, state: ClaimState::NotRun }]);
-        assert_eq!(serde_json::to_value(&ev).unwrap()["checks"][0]["result"], "refused");
-        // One that ran and failed still reads failed.
-        let ran = [api[0].clone(), json!({ "kind": "tool_result", "ok": true, "detail": "FAIL", "exitOk": false, "refused": false })];
-        assert_eq!(from_journal(&ran, DIFF, "").checks[0].result, CheckResult::Failed);
-    }
-
-    #[test]
-    fn claimed_and_run_is_backed() {
-        let journal = [edit(1), bash("npm test", 2_000), result(true, "41 passed", 43_000)];
-        let ev = from_journal(&journal, DIFF, "Implemented it. All tests pass.");
-        assert_eq!(
-            ev.checks,
-            vec![Check { class: Test, command: "npm test".into(), result: CheckResult::Passed, ms: Some(41_000), before_edit: false }]
-        );
-        assert!(ev.unbacked.is_empty(), "{ev:?}");
-    }
-
-    #[test]
-    fn claimed_but_never_run_is_marked() {
-        let journal = [edit(1), json!({ "kind": "text", "text": "Done." })];
-        let ev = from_journal(&journal, DIFF, "Tests pass and the build succeeds.");
-        assert!(ev.checks.is_empty());
-        assert_eq!(
-            ev.unbacked,
-            vec![Unbacked { class: Test, state: ClaimState::NotRun }, Unbacked { class: Build, state: ClaimState::NotRun }]
-        );
-    }
-
-    #[test]
-    fn a_run_before_the_last_edit_does_not_back_the_claim() {
-        let before = [bash("npm test", 1), result(true, "ok", 2), edit(3)];
-        let ev = from_journal(&before, DIFF, "Tests pass.");
-        assert!(ev.checks[0].before_edit);
-        assert_eq!(ev.unbacked, vec![Unbacked { class: Test, state: ClaimState::NotRun }]);
-
-        let after = [edit(1), bash("npm test", 2), result(true, "ok", 3)];
-        let ev = from_journal(&after, DIFF, "Tests pass.");
-        assert!(!ev.checks[0].before_edit);
-        assert!(ev.unbacked.is_empty());
-    }
-
-    #[test]
-    fn a_claim_after_a_failed_last_run_is_marked() {
-        let journal = [
-            bash("npm test", 1),
-            result(true, "ok", 2),
-            edit(3),
-            bash("npm test", 4),
-            result(false, "1 failed", 5),
-        ];
-        let ev = from_journal(&journal, DIFF, "All tests pass.");
-        assert_eq!(ev.checks[0].result, CheckResult::Failed);
-        assert_eq!(ev.unbacked, vec![Unbacked { class: Test, state: ClaimState::LastFailed }]);
-        // No claim, no mark: the failed run is still on the line.
-        let ev = from_journal(&journal, DIFF, "I changed the parser.");
-        assert!(ev.unbacked.is_empty());
-        assert_eq!(ev.checks.len(), 1);
-    }
-
-    #[test]
-    fn timed_out_and_backgrounded_runs_are_told_apart() {
-        let journal = [
-            bash("npm test", 1),
-            result(false, "Command timed out after 2m 0.0s", 2),
-            bash("npm run build", 3),
-            result(true, "Command running in background with ID: b1", 4),
-        ];
-        let ev = from_journal(&journal, DIFF, "Tests pass. Build succeeds.");
-        assert_eq!(ev.checks[0].result, CheckResult::TimedOut);
-        assert_eq!(ev.checks[1].result, CheckResult::Backgrounded);
-        assert_eq!(
-            ev.unbacked,
-            vec![Unbacked { class: Test, state: ClaimState::LastFailed }, Unbacked { class: Build, state: ClaimState::NotRun }]
-        );
-    }
-
-    #[test]
-    fn results_pair_with_their_calls_across_sub_agents_and_other_tools() {
-        let journal = [
-            json!({ "kind": "tool", "tool": "Read", "hint": "a.ts" }),
-            bash("cargo test", 1),
-            json!({ "kind": "tool", "tool": "Bash", "hint": "npm run lint", "parent": "agent_1" }),
-            json!({ "kind": "tool_result", "ok": false, "detail": "3 problems", "parent": "agent_1" }),
-            result(true, "contents", 2),
-            result(true, "test result: ok", 9),
-        ];
-        let ev = from_journal(&journal, DIFF, "");
-        let of = |c: CheckClass| ev.checks.iter().find(|k| k.class == c).map(|k| k.result);
-        assert_eq!(of(Test), Some(CheckResult::Passed));
-        assert_eq!(of(Lint), Some(CheckResult::Failed));
-        assert_eq!(ev.checks[0].ms, Some(8));
-
-        // Claude Code's edits get a result of their own; Codex's don't.
-        let claude = [
-            json!({ "kind": "tool", "tool": "Edit", "hint": "src/a.ts" }),
-            bash("npm test", 2),
-            result(true, "The file src/a.ts has been updated", 3),
-            result(false, "1 failed", 4),
-        ];
-        let ev = from_journal(&claude, DIFF, "Tests pass.");
-        assert_eq!(ev.checks[0].result, CheckResult::Failed);
-        assert_eq!(ev.unbacked, vec![Unbacked { class: Test, state: ClaimState::LastFailed }]);
-        let codex = [edit(1), bash("npm test", 2), result(true, "ok", 3)];
-        assert_eq!(from_journal(&codex, DIFF, "").checks[0].result, CheckResult::Passed);
-    }
-
-    #[test]
-    fn codex_and_api_stages_read_the_same_way() {
-        // Codex: `run_command` / `edit_file` from its `item.*` events.
-        let codex = [
-            json!({ "kind": "tool", "tool": "edit_file", "hint": "src/lib.rs" }),
-            json!({ "kind": "tool", "tool": "run_command", "hint": "cargo test" }),
-            json!({ "kind": "tool_result", "ok": true, "detail": "ok" }),
-        ];
-        assert!(from_journal(&codex, DIFF, "Tests pass.").unbacked.is_empty());
-        // API: the text reads fine, the exit status says it failed.
-        let api = [
-            json!({ "kind": "tool", "tool": "run_command", "hint": "npm test" }),
-            json!({ "kind": "tool_result", "ok": true, "detail": "FAIL src/a.test.ts", "exitOk": false }),
-        ];
-        assert_eq!(from_journal(&api, DIFF, "Tests pass.").unbacked, vec![Unbacked { class: Test, state: ClaimState::LastFailed }]);
-    }
-
-    #[test]
-    fn only_the_latest_attempt_counts() {
-        let rows: Vec<String> = [
-            bash("npm test", 1),
-            result(true, "ok", 2),
-            json!({ "kind": "reset" }),
-            json!({ "kind": "text", "text": "again" }),
-        ]
-        .iter()
-        .map(Value::to_string)
-        .collect();
-        let entries = current_attempt(&rows);
-        assert_eq!(entries, vec![json!({ "kind": "text", "text": "again" })]);
-        assert_eq!(from_journal(&entries, DIFF, "Tests pass.").unbacked, vec![Unbacked { class: Test, state: ClaimState::NotRun }]);
-        assert!(from_journal(&entries, DIFF, "").is_empty());
-    }
-
-    #[test]
-    fn the_sink_stamps_tool_entries_and_get_run_reads_the_evidence_back() {
-        use crate::orchestrator::events::EventSink;
-        use crate::orchestrator::live::RUN_LOG_EVENT;
-        use crate::orchestrator::persist::PersistingSink;
-        use std::sync::Arc;
-        struct Null;
-        impl EventSink for Null {
-            fn emit(&self, _: &str, _: Value) {}
-        }
+    /// [`run_of`] in the worktree at `path`.
+    fn run_at(
+        path: &str,
+        model: &str,
+        substrate: &str,
+        review: bool,
+        attempts: &[(&'static [&'static str], End)],
+    ) -> (Orchestrator, Arc<Mutex<Db>>, String) {
         let tmp = tempfile::NamedTempFile::new().unwrap();
-        let db = Arc::new(parking_lot::Mutex::new(crate::db::Db::open(tmp.path()).unwrap()));
+        let db = Db::open(tmp.path()).unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        db.conn_ref()
+            .execute("INSERT INTO projects (id,name,path,created_at,last_opened) VALUES ('p1','P','/tmp/p',?1,?1)", [&now])
+            .unwrap();
+        db.conn_ref()
+            .execute(
+                "INSERT INTO workspaces (id,project_id,name,branch,worktree_path,created_at,last_active) VALUES ('w1','p1','W','main',?2,?1,?1)",
+                [now.as_str(), path],
+            )
+            .unwrap();
+        db.seed_builtin_pipelines().unwrap();
+        let pid = db.insert_pipeline("Evidence", "d", false).unwrap();
+        db.insert_pipeline_stage(&pid, 0, "implement", model, substrate, false, None, 0, None, 25).unwrap();
+        if review {
+            db.insert_pipeline_stage(&pid, 1, "code_review", "m", "api", false, Some(0), 2, Some("auto"), 25).unwrap();
+        }
+        let run = db.create_run("w1", &pid, "t", None, None, &[]).unwrap();
+        let db = Arc::new(Mutex::new(db));
+        let sink = Arc::new(PersistingSink::new(Arc::new(Null), Arc::clone(&db)));
+        let runner = Scripted { attempts: Mutex::new(attempts.iter().copied().collect()), reviews: Default::default() };
+        (Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(runner)), db, run)
+    }
+
+    /// The first stage's evidence, as `get_run` answers it.
+    async fn evidence_of(db: &Mutex<Db>, run: &str) -> Value {
+        crate::commands::run_detail(db, run).await.unwrap()["stages"][0]["evidence"].clone()
+    }
+
+    #[tokio::test]
+    async fn a_finished_stage_stores_its_evidence_and_get_run_answers_it() {
+        let (orch, db, run) = run_of("claude-sonnet-5", "cli", false, &[(&["npm ci", "npm test"], End::Says("Tests pass and lint is clean."))]);
+        assert_eq!(evidence_of(&db, &run).await, Value::Null, "nothing before it ran");
+        assert_eq!(orch.run_to_pause(&run).await.unwrap(), RunStatus::Completed);
+
+        let ev = evidence_of(&db, &run).await;
+        assert_eq!(ev["unbacked"], json!([{ "class": "lint", "state": "not_run" }]), "{ev}");
+        let check = &ev["checks"][0];
+        assert_eq!((&check["class"], &check["command"], &check["result"]), (&json!("test"), &json!("npm test"), &json!("passed")), "{ev}");
+        // The sink stamps when each call started and ended.
+        assert!(check["ms"].is_u64(), "{ev}");
+
+        // Stored per stage, and cleared by the reset before a re-run.
+        let stage = db.lock().list_run_stages(&run).unwrap()[0].id.clone();
+        assert!(db.lock().stage_evidence(&run).unwrap()[&stage].contains("npm test"));
+        db.lock().reset_run_stage(&stage, None, None).unwrap();
+        assert!(db.lock().stage_evidence(&run).unwrap().is_empty());
+        assert_eq!(evidence_of(&db, &run).await, Value::Null);
+        db.lock().set_run_stage_evidence(&stage, Some("{}")).unwrap();
+        db.lock().set_run_stage_evidence(&stage, None).unwrap();
+        assert!(db.lock().stage_evidence(&run).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_session_keeps_its_checks_through_a_question_and_a_park() {
+        for (model, substrate) in [("claude-sonnet-5", "cli"), ("m", "api")] {
+            for end in [End::Asks, End::Fails] {
+                let script: [(&'static [&'static str], End); 2] = [(&["npm test"], end), (&[], End::Says("Tests pass."))];
+                let (orch, db, run) = run_of(model, substrate, false, &script);
+                assert_eq!(orch.run_to_pause(&run).await.unwrap(), RunStatus::Paused);
+                // The parked attempt shows what it ran so far.
+                assert_eq!(evidence_of(&db, &run).await["checks"][0]["result"], "passed");
+                let go_on = match end {
+                    End::Asks => CheckpointAction::AnswerBlocker { answers: vec!["B".into()], source: None },
+                    _ => CheckpointAction::Resume { max_turns_override: None },
+                };
+                assert_eq!(orch.resolve_checkpoint(&run, go_on).await.unwrap(), RunStatus::Completed);
+                let ev = evidence_of(&db, &run).await;
+                assert_eq!((&ev["checks"][0]["result"], &ev["unbacked"]), (&json!("passed"), &json!([])), "{substrate}: {ev}");
+            }
+            // Rejected: a fresh attempt, which starts from nothing.
+            let script: [(&'static [&'static str], End); 2] = [(&["npm test"], End::Fails), (&[], End::Says("Tests pass."))];
+            let (orch, db, run) = run_of(model, substrate, false, &script);
+            orch.run_to_pause(&run).await.unwrap();
+            let reject = CheckpointAction::Reject { feedback: None, model_override: None, max_turns_override: None };
+            assert_eq!(orch.resolve_checkpoint(&run, reject).await.unwrap(), RunStatus::Completed);
+            let ev = evidence_of(&db, &run).await;
+            assert_eq!(ev, json!({ "checks": [], "unbacked": [{ "class": "test", "state": "not_run" }] }), "{substrate}");
+        }
+    }
+
+    /// A discard reverts the worktree: what the stage checked is gone with
+    /// its changes, and the session it resumes must check again.
+    #[tokio::test]
+    async fn a_discard_voids_what_the_stage_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(dir.path()).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+        let script: [(&'static [&'static str], End); 2] = [(&["npm test"], End::Fails), (&[], End::Says("Tests pass."))];
+        let (orch, db, run) = run_at(&dir.path().to_string_lossy(), "claude-sonnet-5", "cli", false, &script);
+        assert_eq!(orch.run_to_pause(&run).await.unwrap(), RunStatus::Paused);
+        assert_eq!(evidence_of(&db, &run).await["checks"][0]["result"], "passed");
+        orch.resolve_checkpoint(&run, CheckpointAction::Discard).await.unwrap();
+        assert_eq!(evidence_of(&db, &run).await, Value::Null);
+        orch.resolve_checkpoint(&run, CheckpointAction::Resume { max_turns_override: None }).await.unwrap();
+        assert_eq!(evidence_of(&db, &run).await["unbacked"], json!([{ "class": "test", "state": "stale" }]));
+    }
+
+    /// A Codex writer sent back by a review resumes its session, but another
+    /// stage worked in between: what it ran before is no longer certain.
+    #[tokio::test]
+    async fn a_loop_back_leaves_the_earlier_checks_unknown() {
+        let script: [(&'static [&'static str], End); 2] = [(&["npm test"], End::Says("Tests pass.")), (&[], End::Says("Tests pass."))];
+        let (orch, db, run) = run_of("gpt-5.5", "cli", true, &script);
+        assert_eq!(orch.run_to_pause(&run).await.unwrap(), RunStatus::Completed);
+        let ev = evidence_of(&db, &run).await;
+        assert_eq!((&ev["checks"][0]["result"], &ev["unbacked"][0]["state"]), (&json!("unknown"), &json!("unknown")), "{ev}");
+    }
+
+    #[test]
+    fn the_sink_stamps_calls_and_marks_a_resumed_start() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = Arc::new(Mutex::new(Db::open(tmp.path()).unwrap()));
         let sink = PersistingSink::new(Arc::new(Null), Arc::clone(&db));
-        let emit = |entry: Value| sink.emit(RUN_LOG_EVENT, json!({ "runId": "r1", "stageId": "s1", "entry": entry }));
-        emit(json!({ "kind": "tool", "tool": "Bash", "hint": "npm test" }));
-        emit(json!({ "kind": "tool_result", "ok": true, "detail": "ok" }));
-        emit(json!({ "kind": "text", "text": "done" }));
+        let entry = |stage: &str, e: Value| sink.emit(RUN_LOG_EVENT, json!({ "runId": "r1", "stageId": stage, "entry": e }));
+        let start = |resumed: bool| sink.emit(RUN_LOG_EVENT, json!({ "runId": "r1", "stageId": "s1", "reset": true, "resumed": resumed }));
+        let last = || -> Value { serde_json::from_str(db.lock().list_stage_log("s1").unwrap().last().unwrap()).unwrap() };
+        start(true);
+        assert!(db.lock().list_stage_log("s1").unwrap().is_empty(), "no marker before the first row");
+        entry("s1", json!({ "kind": "tool", "tool": "Bash", "hint": "ls" }));
+        assert!(last()["at"].is_u64());
+        entry("s1", json!({ "kind": "text", "text": "done" }));
+        assert!(last().get("at").is_none(), "only calls and results are stamped");
+        start(true);
+        assert_eq!(last(), json!({ "kind": "reset", "resumed": true }));
+        // Another stage's notice is no work; its tool call is, even when this
+        // stage's own journal got a notice after it.
+        entry("s2", json!({ "kind": "notice", "text": "waiting" }));
+        start(true);
+        assert_eq!(last(), json!({ "kind": "reset", "resumed": true }));
+        entry("s2", json!({ "kind": "tool", "tool": "Edit", "hint": "a.ts" }));
+        entry("s1", json!({ "kind": "notice", "text": "sent back" }));
+        start(true);
+        assert_eq!(last(), json!({ "kind": "reset", "resumed": true, "touched": true }));
+        start(false);
+        assert_eq!(last(), json!({ "kind": "reset" }));
+    }
+
+    struct Turns(Mutex<VecDeque<LlmResponse>>);
+    #[async_trait::async_trait]
+    impl LlmProvider for Turns {
+        async fn complete(&self, _b: &str, _k: Option<&str>, _r: &LlmRequest, _c: &reqwest::Client) -> crate::error::AppResult<LlmResponse> {
+            Ok(self.0.lock().pop_front().expect("a turn"))
+        }
+    }
+
+    struct Recorder(Mutex<Vec<Value>>);
+    impl EventSink for Recorder {
+        fn emit(&self, _: &str, payload: Value) {
+            self.0.lock().push(payload["entry"].clone());
+        }
+    }
+
+    /// Denies any command that names `denied`.
+    struct Denies;
+    #[async_trait::async_trait]
+    impl crate::orchestrator::agentic::ToolGate for Denies {
+        async fn check(&self, _name: &str, input: &Value) -> Option<String> {
+            input.to_string().contains("denied").then(|| "Denied by the director".to_string())
+        }
+    }
+
+    /// An API stage's journal carries each command's id, facts, real exit
+    /// status and refusal, whatever the output's text looks like.
+    #[tokio::test]
+    async fn an_api_stage_journals_what_its_commands_prove() {
+        let dir = tempfile::tempdir().unwrap();
+        // A stand-in for the runner: it says all is well and exits as asked.
+        std::fs::write(dir.path().join("pytest"), "#!/bin/bash\necho 'all is well'\nexit \"$1\"\n").unwrap();
+        let turn = |tool_use: LlmToolUse| LlmResponse { tool_uses: vec![tool_use], stop_reason: LlmStopReason::ToolUse, ..Default::default() };
+        let call = |id: &str, input: Value, input_error: Option<String>| LlmToolUse { id: id.into(), name: "run_command".into(), input, input_error };
+        let runs = |code: &str| format!("chmod +x pytest; ./pytest {code}");
+        for (command, want, exit_ok) in [
+            (runs("0"), CheckResult::Passed, json!(true)),
+            (runs("3"), CheckResult::Failed, json!(false)),
+            (runs("3") + " | cat", CheckResult::Unknown, json!(true)),
+            (runs("0") + " denied", CheckResult::Refused, Value::Null),
+        ] {
+            let done = LlmResponse { text: "done".into(), stop_reason: LlmStopReason::EndTurn, ..Default::default() };
+            // The last call's arguments weren't JSON: it never ran, and says
+            // nothing of what did.
+            let garbled = call("call_2", json!({}), Some("Invalid JSON arguments".into()));
+            let provider = Turns(Mutex::new(VecDeque::from([turn(call("call_1", json!({ "command": command }), None)), turn(garbled), done])));
+            let rec = Recorder(Mutex::new(Vec::new()));
+            let emitter = LiveEmitter::new(&rec, "r", "s");
+            crate::orchestrator::agentic::run_agentic_loop(
+                &provider,
+                "http://x",
+                None,
+                &reqwest::Client::new(),
+                "m",
+                "sys",
+                crate::orchestrator::agentic::user_messages("do it"),
+                dir.path(),
+                10,
+                &Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                &emitter,
+                None,
+                None,
+                None,
+                false,
+                None,
+                &[],
+                Some(&Denies),
+                None,
+            )
+            .await
+            .unwrap();
+            let entries = rec.0.lock().clone();
+            let result = entries.iter().find(|e| e["kind"] == "tool_result").expect("a result");
+            assert_eq!(result["exitOk"], exit_ok, "{command}: {entries:?}");
+            assert_eq!(result["refused"] == true, want == CheckResult::Refused, "{command}");
+            assert_eq!(result["callId"], "call_1");
+            let checks = from_journal(&entries, &ArtifactKind::Diff, "").checks;
+            assert_eq!(checks.iter().map(|c| c.result).collect::<Vec<_>>(), [want], "{command}: {entries:?}");
+        }
+    }
+
+    /// The CLI runner's own wiring, read in its source: no test spawns a CLI.
+    #[test]
+    fn the_cli_runner_reads_commands_in_the_stages_scope() {
+        let cli = include_str!("orchestrator/cli_runner.rs");
+        assert_eq!(cli.matches("evidence::stage_scope(&ctx.workspace_path)").count(), 1);
+        assert_eq!(cli.matches("crate::orchestrator::live::entries_in(value, &evidence_scope)").count(), 1);
+        assert_eq!(cli.matches("CodexAccum { scope: evidence_scope.clone(), ..CodexAccum::default() }").count(), 1);
+        // The three ways a resume starts over instead: each says so.
+        assert_eq!(cli.matches("emitter.starts_fresh(").count(), 3);
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = Arc::new(Mutex::new(Db::open(tmp.path()).unwrap()));
+        let sink = PersistingSink::new(Arc::new(Null), Arc::clone(&db));
+        let emitter = LiveEmitter::new(&sink, "r1", "s1");
+        emitter.text("before");
+        emitter.starts_fresh("Running the stage fresh once.");
+        emitter.text("after");
         let rows = db.lock().list_stage_log("s1").unwrap();
-        let parsed: Vec<Value> = rows.iter().map(|r| serde_json::from_str(r).unwrap()).collect();
-        assert!(parsed[0]["at"].is_u64() && parsed[1]["at"].is_u64(), "{parsed:?}");
-        assert!(parsed[2].get("at").is_none(), "only tool entries are stamped");
-        let ev = from_journal(&current_attempt(&rows), DIFF, "Tests pass.");
-        assert!(ev.unbacked.is_empty() && ev.checks[0].ms.is_some(), "{ev:?}");
-        let json = serde_json::to_value(&ev).unwrap();
-        assert_eq!(json["checks"][0]["class"], "test");
-        assert_eq!(json["checks"][0]["beforeEdit"], false);
-        let back: Evidence = serde_json::from_value(json).unwrap();
-        assert_eq!(back, ev);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(current_attempt(&rows), [json!({ "kind": "text", "text": "after" })]);
     }
 }

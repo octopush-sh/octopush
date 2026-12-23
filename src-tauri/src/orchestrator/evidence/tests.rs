@@ -1,0 +1,482 @@
+//! The evidence reader against its shared cases
+//! (`tests/fixtures/evidence/cases.json`, which `src/lib/evidence.test.ts`
+//! draws), the recorded streams, and random commands.
+
+use super::shell::{read, Edits, Facts, Scope, MAX_COMMAND};
+use super::*;
+use crate::orchestrator::cli_runner::{codex_fold_event, CodexAccum};
+use crate::orchestrator::live::{entries_from_stream_event, entries_in};
+use crate::secret_scan::{KnownSecret, REDACTED};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+const DIFF: &ArtifactKind = &ArtifactKind::Diff;
+
+fn read_fixture(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+fn cases() -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/evidence/cases.json");
+    serde_json::from_str(&read_fixture(&path)).expect("cases")
+}
+
+fn scope() -> Scope {
+    Scope::new(Path::new("/work/app"), Vec::new())
+}
+
+/// A Bash call as a Claude Code stage journals it.
+fn bash(id: &str, input: Value) -> Value {
+    let event = json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": id, "name": "Bash", "input": input }] } });
+    entries_in(&event, &scope()).remove(0)
+}
+
+fn answer(id: &str, is_error: bool, text: &str) -> Value {
+    let event = json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": id, "is_error": is_error, "content": text }] } });
+    entries_in(&event, &scope()).remove(0)
+}
+
+fn exit(id: &str, code: i64) -> Value {
+    if code == 0 { answer(id, false, "done") } else { answer(id, true, &format!("Exit code {code}\nsomething broke")) }
+}
+
+fn edit(path: &str) -> Value {
+    json!({ "kind": "tool", "tool": "Edit", "hint": path, "callId": format!("edit-{path}") })
+}
+
+/// One command and its exit code, as a whole journal.
+fn ran(command: &str, code: i64) -> [Value; 2] {
+    [bash("c1", json!({ "command": command })), exit("c1", code)]
+}
+
+/// Each class the journal shows, with its result.
+fn shows(journal: &[Value]) -> BTreeMap<String, String> {
+    let text = |v: Value| v.as_str().unwrap_or_default().to_string();
+    from_journal(journal, DIFF, "").checks.into_iter().map(|c| (text(json!(c.class)), text(json!(c.result)))).collect()
+}
+
+fn result_of(journal: &[Value], class: CheckClass) -> Option<CheckResult> {
+    from_journal(journal, DIFF, "").checks.iter().find(|c| c.class == class).map(|c| c.result)
+}
+
+fn claim_state(journal: &[Value], says: &str) -> Vec<ClaimState> {
+    from_journal(journal, DIFF, says).unbacked.iter().map(|u| u.state).collect()
+}
+
+#[test]
+fn a_command_shows_only_what_its_exit_status_proves() {
+    let mut wrong = Vec::new();
+    for group in cases()["commands"].as_array().expect("groups") {
+        for case in group["cases"].as_array().expect("cases") {
+            let command = case[0].as_str().expect("a command");
+            for (at, code) in [(1, 0), (2, 1)] {
+                let want: BTreeMap<String, String> = serde_json::from_value(case[at].clone()).expect("results");
+                let got = shows(&ran(command, code));
+                if got != want {
+                    wrong.push(format!("{command:?} exit {code} ({}): got {got:?}, want {want:?}", group["about"]));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn an_artifact_claims_only_what_it_says_passes() {
+    for case in cases()["claims"].as_array().expect("claims") {
+        let want: Vec<CheckClass> = serde_json::from_value(case[1].clone()).expect("classes");
+        assert_eq!(claims(case[0].as_str().expect("a sentence")), want, "{}", case[0]);
+    }
+}
+
+#[test]
+fn each_hand_off_reads_as_its_case_says() {
+    for case in cases()["handOffs"].as_array().expect("hand-offs") {
+        let (mut journal, mut clock) = (Vec::new(), 1_000u64);
+        for (i, step) in case["steps"].as_array().expect("steps").iter().enumerate() {
+            let id = format!("c{i}");
+            if let Some(path) = step["edit"].as_str() {
+                journal.push(edit(path));
+                continue;
+            }
+            let mut call = bash(&id, json!({ "command": step["run"], "run_in_background": step["background"] == true }));
+            let mut result = if step["refused"] == true {
+                answer(&id, true, &format!("Permission to use Bash with command {} has been denied.", step["run"]))
+            } else if step["timedOut"] == true {
+                answer(&id, true, "Command timed out after 2m 0.0s")
+            } else {
+                exit(&id, step["exit"].as_i64().unwrap_or(0))
+            };
+            if let Some(ms) = step["ms"].as_u64() {
+                (call["at"], result["at"]) = (json!(clock), json!(clock + ms));
+                clock += ms;
+            }
+            journal.extend([call, result]);
+        }
+        let kind = if case["kind"] == "plan" { ArtifactKind::Plan } else { ArtifactKind::Diff };
+        let got = from_journal(&journal, &kind, case["says"].as_str().expect("what it says"));
+        assert_eq!(serde_json::to_value(&got).unwrap(), case["evidence"], "{}", case["name"]);
+        assert_eq!(serde_json::from_value::<Evidence>(case["evidence"].clone()).unwrap(), got, "{}", case["name"]);
+    }
+}
+
+#[test]
+fn only_a_hand_off_of_work_makes_claims() {
+    let said = "Acceptance: all tests pass and lint is clean.";
+    for kind in [ArtifactKind::Plan, ArtifactKind::Review, ArtifactKind::Note] {
+        assert!(from_journal(&[], &kind, said).unbacked.is_empty(), "{kind:?}");
+    }
+    for kind in [ArtifactKind::Diff, ArtifactKind::Tests] {
+        let not_run = |class| Unbacked { class, state: ClaimState::NotRun };
+        assert_eq!(from_journal(&[], &kind, said).unbacked, [not_run(CheckClass::Test), not_run(CheckClass::Lint)], "{kind:?}");
+    }
+}
+
+#[test]
+fn the_whole_command_is_read_not_the_line_the_journal_shows() {
+    let long = format!("npm test -- {} || true", "src/some/long/path/to/a/file.test.ts ".repeat(8));
+    let entry = bash("c1", json!({ "command": long }));
+    assert!(entry["hint"].as_str().unwrap().chars().count() <= 120, "{entry}");
+    assert!(!entry.to_string().contains("|| true"), "the journal keeps the facts, not the command: {entry}");
+    assert_eq!(result_of(&[entry, exit("c1", 0)], CheckClass::Test), Some(CheckResult::Unknown));
+    // A second line the hint doesn't show.
+    assert_eq!(result_of(&ran("npm test\ntrue", 0), CheckClass::Test), Some(CheckResult::Unknown));
+}
+
+#[test]
+fn a_command_past_the_cap_is_unknown() {
+    let pad = "x".repeat(MAX_COMMAND);
+    for command in [format!("npm test; echo {pad}"), format!("echo {pad}; npm test"), format!("npm test # {pad}")] {
+        let facts = read(&command, &scope());
+        assert_eq!(facts.checks.iter().map(|c| (c.class, c.pass, c.fail)).collect::<Vec<_>>(), [(CheckClass::Test, false, false)]);
+        assert_eq!((facts.maybe.len(), facts.edits), (CLASSES.len(), Edits::Maybe));
+    }
+}
+
+#[test]
+fn reading_is_bounded_for_any_command() {
+    let start = Instant::now();
+    let long = |unit: &str, bytes: usize| unit.repeat(bytes / unit.len() + 1);
+    for bytes in [MAX_COMMAND - 100, 400_000] {
+        for unit in [
+            "npm test && ", "npm test | ", "npm test;", "(", "{ ", "bash -c '", "xargs ", "python -m ", "pnpm yarn ", "npx ", "time ", "a=b ", "$(", "\"", "# ",
+            "find -exec ", "npm test || (", "\\\n", "type-check", "env A=1 ", "--filter x ", "make test ",
+        ] {
+            read(&long(unit, bytes), &scope());
+        }
+        read(&format!("{}npm test{}", "(".repeat(bytes / 3), ")".repeat(bytes / 3)), &scope());
+        claims(&long("tests pass ", bytes));
+        claims(&long("0 failed tests pass. ", bytes));
+    }
+    assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+}
+
+/// Random commands from the pieces that matter: reading never panics, stays
+/// within its bounds, and never lets a check behind `|| true` read as passed.
+#[test]
+fn random_commands_never_panic_or_pass_unproven() {
+    const PIECES: &[&str] = &[
+        "npm test", "npm run lint", "npx tsc", "cargo build", "echo", "cd app", "true", "false", "exit 1", "set -e", "set -o pipefail", "bash -c", "&&",
+        "||", ";", "|", "&", "\n", "(", ")", "{", "}", "'", "\"", "\\", "#", "$", "$(", "`", ">", "<", "<<EOF", "2>&1", "é", "🦑", "=", "-", "--", "FOO=1",
+        "xargs", "timeout 5", " ", "  ", "\t", "\r", "!", "*", "@", "npx", "pnpm", "-C", "--prefix", "/", "~", "\u{0}",
+    ];
+    // xorshift: the same cases on every run.
+    let mut state = 0x1483_u64 | 1;
+    let mut next = |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % n as u64) as usize
+    };
+    let start = Instant::now();
+    for _ in 0..1_000 {
+        let command: String = (0..next(24) + 1).map(|_| PIECES[next(PIECES.len())]).collect::<Vec<_>>().join(if next(2) == 0 { " " } else { "" });
+        read(&command, &scope());
+        // A script that is whole on its own: what follows really follows it.
+        let hidden = format!("{command}\n(npm test) || true");
+        for run in read(&hidden, &scope()).checks.iter().filter(|c| c.class == CheckClass::Test) {
+            assert!(!run.pass, "{hidden:?}");
+        }
+        claims(&command);
+    }
+    assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+}
+
+#[test]
+fn results_pair_with_their_calls_by_id() {
+    // Two calls at once, answered in the other order.
+    let (test, lint) = (bash("t", json!({ "command": "npm test" })), bash("l", json!({ "command": "npm run lint" })));
+    let journal = [test.clone(), lint.clone(), exit("l", 1), exit("t", 0)];
+    assert_eq!(shows(&journal), BTreeMap::from([("lint".into(), "failed".into()), ("test".into(), "passed".into())]));
+
+    // Without ids, one waiting call is the only one it can be; two aren't.
+    let bare = |mut e: Value| {
+        e.as_object_mut().unwrap().remove("callId");
+        e
+    };
+    assert_eq!(result_of(&[bare(test.clone()), bare(exit("t", 0))], CheckClass::Test), Some(CheckResult::Passed));
+    let journal = [bare(test.clone()), bare(lint.clone()), bare(exit("t", 0)), bare(exit("l", 0))];
+    assert_eq!(shows(&journal), BTreeMap::from([("lint".into(), "unknown".into()), ("test".into(), "unknown".into())]));
+    // A sub-agent's calls wait apart.
+    let mut nested = bare(lint);
+    nested["parent"] = json!("agent");
+    let journal = [bare(test.clone()), nested, bare(exit("t", 0))];
+    assert_eq!(shows(&journal), BTreeMap::from([("lint".into(), "unknown".into()), ("test".into(), "passed".into())]));
+
+    // A result of a call the journal doesn't have, and a call with no result.
+    assert_eq!(result_of(&[test, exit("other", 0)], CheckClass::Test), Some(CheckResult::Unknown));
+}
+
+#[test]
+fn an_edit_counts_from_when_the_check_started() {
+    let call = || bash("t", json!({ "command": "npm test" }));
+    // While it ran.
+    let during = [call(), edit("src/a.ts"), exit("t", 0)];
+    assert!(from_journal(&during, DIFF, "").checks[0].before_edit);
+    assert_eq!(claim_state(&during, "Tests pass."), [ClaimState::Stale]);
+    // Before it, and one that failed, change nothing.
+    let refused = [edit("src/a.ts"), call(), exit("t", 0), edit("src/b.ts"), json!({ "kind": "tool_result", "callId": "edit-src/b.ts", "ok": false })];
+    assert_eq!(claim_state(&refused, "Tests pass."), []);
+    // A scratch file is no source.
+    assert_eq!(claim_state(&[call(), exit("t", 0), edit("/tmp/notes.md")], "Tests pass."), []);
+}
+
+#[test]
+fn an_edit_from_the_shell_is_an_edit() {
+    let after = |command: &str| {
+        let journal = [bash("t", json!({ "command": "npm test" })), exit("t", 0), bash("e", json!({ "command": command })), exit("e", 0)];
+        claim_state(&journal, "Tests pass.")
+    };
+    for command in [
+        "sed -i 's/a/b/' src/a.ts", "sed -i.bak -e s/a/b/ src/a.ts", "perl -pi -e s/a/b/ src/a.ts", "echo x > src/a.ts", "echo x >> src/a.ts",
+        "echo x | tee src/a.ts", "git checkout -- src/a.ts", "git checkout main", "git restore src/a.ts", "git apply fix.patch", "git stash pop",
+        "git reset --hard", "npx eslint --fix src", "npx prettier --write .", "npm run lint:fix", "npm run format", "cargo fmt", "npm install left-pad",
+        "(cd app && sed -i s/a/b/ a.ts)", "bash -c 'echo x > a.ts'",
+    ] {
+        assert_eq!(after(command), [ClaimState::Stale], "{command}");
+    }
+    // What may have changed the code leaves the run unknown.
+    for command in ["node scripts/codemod.js", "python3 fix.py", "mv src/a.ts src/b.ts", "rm src/a.ts", "cat > src/a.ts <<EOF\nx\nEOF", "./gen.sh"] {
+        assert_eq!(after(command), [ClaimState::Unknown], "{command}");
+    }
+    for command in [
+        "git status", "git diff > /tmp/d.patch", "npm test 2>/dev/null", "ls src", "cat src/a.ts", "git checkout -b fix", "git add -A && git commit -m x", "rm -rf dist",
+        "git restore --staged .", "sed -n 1,20p src/a.ts", "npm run build", "npm run lint > lint.txt", "mkdir -p out", "npm run dev > dev.log 2>&1 &",
+    ] {
+        assert_eq!(after(command), [], "{command}");
+    }
+    // In one command: the edit's place in it counts, a check's own output doesn't.
+    for (command, want) in [
+        ("npx prettier --write . && npm test", vec![]),
+        ("npm test && npx prettier --write .", vec![ClaimState::Stale]),
+        ("npm test && node scripts/codemod.js", vec![ClaimState::Unknown]),
+        ("npm test > out.txt", vec![]),
+        ("set -o pipefail; npm test | tee out.txt", vec![]),
+        ("(sleep 1; sed -i s/a/b/ a.ts) & npm test", vec![ClaimState::Stale]),
+    ] {
+        assert_eq!(claim_state(&ran(command, 0), "Tests pass."), want, "{command}");
+    }
+}
+
+#[test]
+fn a_call_claude_code_refused_never_ran() {
+    // The fixture: `pytest tests/eval -q`, refused.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude-code/2.1.335/stream-json/worktree-path-refused.jsonl");
+    let entries: Vec<Value> = read_fixture(&path)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .flat_map(|l| entries_from_stream_event(&serde_json::from_str(l).expect("an event")))
+        .collect();
+    assert_eq!(result_of(&entries, CheckClass::Test), Some(CheckResult::Refused));
+    assert_eq!(claim_state(&entries, "Tests pass."), [ClaimState::NotRun]);
+    // What it would have edited, it didn't.
+    let journal = [bash("t", json!({ "command": "npm test" })), exit("t", 0), bash("e", json!({ "command": "git checkout main" })), answer("e", true, "Permission to use Bash with command git checkout main has been denied.")];
+    assert_eq!(claim_state(&journal, "Tests pass."), []);
+}
+
+#[test]
+fn claude_code_results_that_say_nothing_are_unknown() {
+    let shown = |is_error, text: &str| result_of(&[bash("t", json!({ "command": "npm test" })), answer("t", is_error, text)], CheckClass::Test);
+    assert_eq!(shown(true, "Exit code 1\nfailed"), Some(CheckResult::Failed));
+    assert_eq!(shown(true, "Exit code 127\nnpm: command not found"), Some(CheckResult::Unknown));
+    assert_eq!(shown(true, "Exit code 143\nCommand timed out after 2m"), Some(CheckResult::Unknown));
+    assert_eq!(shown(true, "something new"), Some(CheckResult::Unknown));
+    assert_eq!(shown(true, "Command timed out after 2m 0.0s"), Some(CheckResult::TimedOut));
+    // Claude Code moved it to the background; the call didn't ask to.
+    assert_eq!(shown(false, "Command running in background with ID: b1"), Some(CheckResult::Unknown));
+    // A run that prints about the background is a run.
+    assert_eq!(shown(false, "3 jobs running in background: ok"), Some(CheckResult::Passed));
+    assert_eq!(shown(false, "No projects matched the filters in /work/app"), Some(CheckResult::Unknown));
+    for (output, want) in [
+        ("running 0 tests\n\ntest result: ok. 0 passed", CheckResult::Unknown),
+        ("running 12 tests\ntest result: ok\n   Doc-tests app\nrunning 0 tests", CheckResult::Passed),
+        ("ok  \tapp/a\t0.1s [no tests to run]\n", CheckResult::Unknown),
+        ("ok  \tapp/a\t0.1s [no tests to run]\nok  \tapp/b\t0.2s", CheckResult::Passed),
+        ("\n  0 passing (1ms)", CheckResult::Unknown),
+        ("# tests 0\n# pass 0", CheckResult::Unknown),
+    ] {
+        assert_eq!(shown(false, output), Some(want), "{output}");
+    }
+    let failed_cd = [bash("t", json!({ "command": "cd web && npm test" })), answer("t", true, "Exit code 1\nbash: cd: web: No such file or directory")];
+    assert_eq!(result_of(&failed_cd, CheckClass::Test), Some(CheckResult::Unknown));
+}
+
+#[test]
+fn a_codex_command_is_read_through_its_shell_wrapper() {
+    let mut accum = CodexAccum { scope: scope(), ..CodexAccum::default() };
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codex/0.169.0/stream-json/resume.jsonl");
+    let entries: Vec<Value> = read_fixture(&path)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .flat_map(|l| codex_fold_event(&mut accum, &serde_json::from_str(l).expect("an event")))
+        .collect();
+    // It ran its tests, then changed a file.
+    let ev = from_journal(&entries, DIFF, "Tests pass.");
+    assert_eq!((ev.checks[0].class, ev.checks[0].result, ev.checks[0].before_edit), (CheckClass::Test, CheckResult::Passed, true));
+    assert_eq!(ev.checks[0].command, "cargo test --lib parser");
+    assert_eq!(ev.unbacked, [Unbacked { class: CheckClass::Test, state: ClaimState::Stale }]);
+    let call = entries.iter().find(|e| e["tool"] == "run_command").expect("the command");
+    assert_eq!((call["callId"].as_str(), call["hint"].as_str()), (Some("item_1"), Some("/bin/bash -lc 'cargo test --lib parser'")));
+}
+
+/// One Codex command, given how it completed.
+fn codex(command: Value, completed: Value) -> Vec<Value> {
+    let mut accum = CodexAccum { scope: scope(), ..CodexAccum::default() };
+    let mut item = json!({ "id": "item_0", "type": "command_execution", "command": command, "exit_code": null, "status": "in_progress" });
+    let mut out = codex_fold_event(&mut accum, &json!({ "type": "item.started", "item": item }));
+    for (key, value) in completed.as_object().expect("fields") {
+        item[key] = value.clone();
+    }
+    out.extend(codex_fold_event(&mut accum, &json!({ "type": "item.completed", "item": item })));
+    out
+}
+
+#[test]
+fn a_codex_command_without_an_exit_code_never_passes() {
+    let test = || json!("/bin/bash -lc 'npm test'");
+    for (completed, want) in [
+        (json!({ "exit_code": 0, "status": "completed" }), CheckResult::Passed),
+        (json!({ "exit_code": 1, "status": "failed" }), CheckResult::Failed),
+        (json!({ "exit_code": 1, "status": "completed" }), CheckResult::Failed),
+        (json!({ "status": "completed" }), CheckResult::Unknown),
+        (json!({ "status": "failed" }), CheckResult::Unknown),
+        (json!({ "exit_code": 0, "status": "failed" }), CheckResult::Unknown),
+        (json!({ "status": "declined" }), CheckResult::Refused),
+        (json!({ "exit_code": 0, "status": "declined" }), CheckResult::Refused),
+    ] {
+        assert_eq!(result_of(&codex(test(), completed.clone()), CheckClass::Test), Some(want), "{completed}");
+    }
+    // Given as its words, an argument stays one word.
+    let words = |script: &str| codex(json!(["bash", "-lc", script]), json!({ "exit_code": 0, "status": "completed" }));
+    assert_eq!(result_of(&words("npm test"), CheckClass::Test), Some(CheckResult::Passed));
+    assert_eq!(result_of(&words("npm test || true"), CheckClass::Test), Some(CheckResult::Unknown));
+    assert_eq!(result_of(&words("echo 'it'\\''s npm test'"), CheckClass::Test), None);
+
+    // The legacy schema pairs by `call_id`.
+    let mut accum = CodexAccum::default();
+    let mut legacy = codex_fold_event(&mut accum, &json!({ "msg": { "type": "exec_command_begin", "call_id": "k", "command": ["npm", "test"] } }));
+    legacy.extend(codex_fold_event(&mut accum, &json!({ "msg": { "type": "exec_command_end", "call_id": "k", "exit_code": 0 } })));
+    assert_eq!(result_of(&legacy, CheckClass::Test), Some(CheckResult::Passed));
+    legacy[1].as_object_mut().unwrap().remove("exitOk");
+    assert_eq!(result_of(&legacy, CheckClass::Test), Some(CheckResult::Unknown));
+}
+
+#[test]
+fn an_api_result_says_whether_the_command_ran() {
+    let call = {
+        let mut e = json!({ "kind": "tool", "tool": "run_command" });
+        note_command(&mut e, "npm test", &scope());
+        e
+    };
+    for (output, exit, refused, want) in [
+        ("ok", Some(true), false, CheckResult::Passed),
+        ("FAIL src/a.test.ts", Some(false), false, CheckResult::Failed),
+        ("Denied by the director", Some(false), true, CheckResult::Refused),
+        ("Not run: keep_running is only available to Talk's main agent.", Some(false), false, CheckResult::Refused),
+        ("Sandbox unavailable — refusing to run the command unconfined: x", Some(false), false, CheckResult::Refused),
+        ("Command timed out after 120s and was killed.", Some(false), false, CheckResult::TimedOut),
+        ("Command stopped by the director.", Some(false), false, CheckResult::Unknown),
+        ("bash: line 0: cd: web: No such file or directory", Some(false), false, CheckResult::Unknown),
+        ("Operation not permitted", None, false, CheckResult::Unknown),
+        // Its own text is output, once it passed.
+        ("Not run: 0 suites", Some(true), false, CheckResult::Passed),
+    ] {
+        let journal = [call.clone(), api_result(true, output, exit, refused)];
+        assert_eq!(result_of(&journal, CheckClass::Test), Some(want), "{output}");
+    }
+}
+
+#[test]
+fn an_entry_from_before_the_facts_were_kept_is_never_a_pass() {
+    let old = |command: &str| [json!({ "kind": "tool", "tool": "Bash", "hint": command }), json!({ "kind": "tool_result", "ok": true, "detail": "ok" })];
+    assert_eq!(result_of(&old("npm test"), CheckClass::Test), Some(CheckResult::Unknown));
+    assert_eq!(claim_state(&old("npm test"), "Tests pass."), [ClaimState::Unknown]);
+    // Its first line shows no check; the rest of it may have run one.
+    assert_eq!(claim_state(&old("cd app"), "Tests pass."), [ClaimState::Unknown]);
+    // Facts written by hand, or by a later version, without the proof.
+    let mut bare = old("npm test");
+    bare[0]["shell"] = json!({ "checks": [{ "class": "test" }] });
+    assert_eq!(result_of(&bare, CheckClass::Test), Some(CheckResult::Unknown));
+    assert_eq!(serde_json::from_value::<Facts>(json!({})).unwrap(), Facts::default());
+}
+
+#[test]
+fn a_resumed_session_keeps_its_checks_and_a_fresh_start_doesnt() {
+    let rows = |entries: &[Value]| -> Vec<String> { entries.iter().map(Value::to_string).collect() };
+    let [call, passed] = ran("npm test", 0);
+    let after = |marker: Value, rest: &[Value]| {
+        let mut all = vec![call.clone(), passed.clone(), marker];
+        all.extend_from_slice(rest);
+        claim_state(&current_attempt(&rows(&all)), "Tests pass.")
+    };
+    let resumed = json!({ "kind": "reset", "resumed": true });
+    assert_eq!(after(resumed.clone(), &[]), []);
+    assert_eq!(after(resumed.clone(), &[edit("src/a.ts")]), [ClaimState::Stale]);
+    // Another stage worked in between.
+    assert_eq!(after(json!({ "kind": "reset", "resumed": true, "touched": true }), &[]), [ClaimState::Unknown]);
+    assert_eq!(after(json!({ "kind": "reset" }), &[]), [ClaimState::NotRun]);
+    // The director discarded the stage's changes before the resume.
+    let discarded = json!({ "kind": "notice", "text": "changes discarded", "reverted": true });
+    let journal = [call.clone(), passed.clone(), discarded, resumed.clone()];
+    assert_eq!(claim_state(&current_attempt(&rows(&journal)), "Tests pass."), [ClaimState::Stale]);
+    // The resume didn't take.
+    assert_eq!(after(resumed.clone(), &[json!({ "kind": "notice", "text": "Running fresh.", "fresh": true })]), [ClaimState::NotRun]);
+    // The call it was stopped in never answered; the resumed process's ids
+    // may be the same ones again.
+    let stopped = current_attempt(&rows(&[call.clone(), resumed, bash("c1", json!({ "command": "npm run lint" })), passed.clone()]));
+    assert_eq!(shows(&stopped), BTreeMap::from([("lint".into(), "passed".into()), ("test".into(), "unknown".into())]));
+    assert!(current_attempt(&["not json".to_string()]).is_empty());
+}
+
+#[test]
+fn no_credential_reaches_the_journal_or_the_evidence() {
+    // Built here, so no scanner reads a key in this file.
+    let (mine, token) = (format!("own-{}", "k3y".repeat(8)), format!("ghp_{}", "a1B2".repeat(9)));
+    let scope = Scope::new(Path::new("/work/app"), vec![KnownSecret::new("your sample key", mine.clone())]);
+    for command in [
+        format!("API_TOKEN={mine} npm test -- --token {mine}"),
+        format!("npm test -- --header 'Authorization: Bearer {token}'"),
+        format!("npm test -- {} {token}", "x".repeat(70)),
+        format!("npm test -- {} {mine}", "word ".repeat(900)),
+        format!("npm test $(echo {token})"),
+    ] {
+        let event = json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": "c1", "name": "Bash", "input": { "command": command } }] } });
+        let call = entries_in(&event, &scope).remove(0);
+        let refusal = json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": "c1", "is_error": true,
+            "content": format!("Permission to use Bash with command {command} has been denied.") }] } });
+        let refused = entries_in(&refusal, &scope).remove(0);
+        let evidence = serde_json::to_string(&from_journal(&[call.clone(), refused.clone()], DIFF, "")).unwrap();
+        for said in [call.to_string(), refused.to_string(), evidence.clone()] {
+            for secret in [&mine, &token] {
+                assert!(!said.contains(&secret[..12]), "{said}");
+            }
+        }
+        assert!(evidence.contains("npm test"), "{evidence}");
+        assert!(call["shell"]["checks"][0]["label"].as_str().unwrap().chars().count() <= 80);
+    }
+    let shown = bash("c1", json!({ "command": format!("npm test -- --header 'Authorization: Bearer {token}'") }));
+    assert!(shown["hint"].as_str().unwrap().contains(REDACTED), "{shown}");
+    // An install is no check: nothing of it is kept but its hint.
+    assert_eq!(bash("c1", json!({ "command": "npm ci" }))["shell"], json!({}));
+}

@@ -1,10 +1,11 @@
+import { Fragment } from "react";
 import { evidenceItems } from "../../lib/evidence";
 import type { StageEvidence } from "../../lib/ipc";
 
-/** One mono line of what a stage's last attempt ran (#1483): `ran tests ✓ 41s
- *  · build ✓ · lint — claimed, not run`, a claim its journal doesn't back in
- *  rouge. Each item's tooltip names its command. Nothing when the stage ran
- *  no check and claimed none. */
+/** One line of what a stage ran (#1483): `ran tests ✓ 41s · build ✓ · lint —
+ *  claimed, not run`, a claim its journal contradicts in rouge. The words are
+ *  sans; only a time is data, in mono. Each item's tooltip names its command.
+ *  Nothing when the stage ran no check and claimed none. */
 export function EvidenceLine({
   evidence,
   stage,
@@ -25,15 +26,25 @@ export function EvidenceLine({
         {stage ? `${stage} ran` : "ran"}
       </span>
       {items.map((it, i) => (
-        <span
-          key={it.key}
-          title={it.title}
-          data-contradicted={it.contradicted || undefined}
-          className={`font-mono text-[11px] ${it.contradicted ? "text-octo-rouge" : "text-octo-mute"}`}
-        >
-          {i > 0 && <span aria-hidden className="text-octo-mute">· </span>}
-          {it.text}
-        </span>
+        // The space is for a reader of the text: a flex row doesn't draw it.
+        <Fragment key={it.key}>
+          {" "}
+          <span
+            title={it.title}
+            data-contradicted={it.contradicted || undefined}
+            className={`text-[12px] ${it.contradicted ? "text-octo-rouge" : "text-octo-mute"}`}
+          >
+            {i > 0 && <span aria-hidden className="text-octo-mute">· </span>}
+            {it.said}
+            {it.time && (
+              <>
+                {" "}
+                <span className="font-mono text-[11px]">{it.time}</span>
+              </>
+            )}
+            {it.after && ` ${it.after}`}
+          </span>
+        </Fragment>
       ))}
     </div>
   );
