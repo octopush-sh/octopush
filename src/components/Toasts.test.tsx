@@ -96,4 +96,14 @@ describe("ToastContainer", () => {
     });
     expect(screen.getByText("/a/very/long/path/settings.json")).toHaveClass("break-words");
   });
+
+  it("sets the command a body names in mono, selectable to be copied (#1570)", () => {
+    render(<ToastContainer />);
+    act(() => {
+      pushToast({ level: "info", title: "Signed out", body: "Run claude auth login in a terminal.", command: "claude auth login" });
+    });
+    const command = screen.getByText("claude auth login");
+    expect(command).toHaveClass("octo-selectable", "font-mono");
+    expect(command.parentElement).toHaveTextContent("Run claude auth login in a terminal.");
+  });
 });

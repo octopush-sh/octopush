@@ -621,15 +621,15 @@ describe("MissionControl", () => {
     const run = mkRun("a", "paused");
     const stopped = {
       ...mkStage("s1", "a", 0, "failed"),
-      error: "Claude sign-in expired: run `claude /login`, then resume.\n(halt: sign_in_expired)\nOAuth token has expired · request timed out",
+      error: "Claude sign-in expired: run `claude auth login`, then resume.\n(halt: sign_in_expired)\nOAuth token has expired · request timed out",
     };
     useRunsStore.setState({ runsByWs: { "ws-a": [run] }, detailByRun: { a: { run, stages: [stopped] } } });
     const { container } = renderRoom();
     expect(screen.getByText("Needs you")).toBeTruthy();
     const line = container.querySelector('[data-tour="mission-control-sign-in"]')!;
-    expect(line.textContent).toBe("Claude sign-in expired: run `claude /login`, then resume.");
+    expect(line.textContent).toBe("Claude sign-in expired: run `claude auth login`, then resume.");
     expect(line.className).toContain("text-octo-rouge");
-    expect(screen.getByTitle("Claude sign-in expired — run claude /login, then resume")).toBeTruthy();
+    expect(screen.getByTitle("Claude sign-in expired — run claude auth login, then resume")).toBeTruthy();
     // Not a transient stall, whatever its tail says.
     expect(container.textContent).not.toContain("stalled");
   });
