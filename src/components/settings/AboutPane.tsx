@@ -68,7 +68,7 @@ export function AboutPane() {
                   {currentVersion ? `v${currentVersion}` : "—"}
                 </span>
               </div>
-              <div className={ROW_HELP}>The IDE for agentic developers — eight arms, zero wasted tokens.</div>
+              <div className={ROW_HELP}>The IDE for agentic developers — many agents, one direction.</div>
             </div>
             <button
               type="button"
