@@ -29342,6 +29342,15 @@ mod secret_guard_tests {
             format!("while read -r line; do $line; done {push}"),
             format!("tee >(bash) {push}"),
             format!("sed 1e {push}"),
+            format!("sed -e's/a/a/e' {push}"),
+            format!("sed 'sxaxaxe' {push}"),
+            format!("cat > job.sh {push}git rebase -ix ./job.sh main"),
+            format!("cat > job.sh {push}git ls-remote --up=./job.sh ."),
+            // Read to the end of each `$(…)`, wherever a paren stands in it.
+            format!("cat > job.sh {push}echo \"ran $(echo \")\"; ./job.sh) once\""),
+            format!("cat > job.sh {push}echo \"ran $(echo \\); ./job.sh) once\""),
+            format!("cat > job.sh {push}echo \"ran $(case a in a) ./job.sh;; esac) once\""),
+            "cat <<EOF\n\\$(x) $(git push origin leak)\nEOF".to_string(),
             "python3 - <<'EOF'\nimport os\nos.system('''\ngit push origin leak\n''')\nEOF".to_string(),
             // In quotes it opens nothing: these are the shell's own lines.
             "echo \"about <<EOF\nmore\"\ngit push origin leak\nEOF".to_string(),
@@ -29350,6 +29359,8 @@ mod secret_guard_tests {
         for c in [
             format!("cat > job.sh {push}chmod +x job.sh && head -3 job.sh"),
             format!("sed -i 's/a/e/' notes.md && cat >> notes.md {push}echo \"wrote $(date)\""),
+            format!("cat > job.sh {push}echo \"wrote $(wc -l < job.sh) lines, `date +\"%F (%a)\"` or so\""),
+            format!("cat > job.sh {push}sed -i.bak -e's/a/b/' src/server.rs && cat <<EOF\n\\$(x) $(date)\nEOF"),
             format!("set -e; mkdir -p docs; cat > docs/release.md {push}if [ -f docs/release.md ]; then ls docs; fi"),
         ] {
             assert_eq!(shell_plan(&c), None, "{c}");
@@ -29405,6 +29416,46 @@ mod secret_guard_tests {
         // An abbreviated option's value names a branch as well.
         assert_finds_leak(dir.path(), &["git rebase --ont=leak main && git push", "git rebase --onto=leak main && git push"]);
         assert_clean(dir.path(), &["git merge --mess=sync main && git push"]);
+    }
+
+    /// A set after `&&` is known where whatever skips it skips the push too.
+    #[test]
+    fn a_variable_set_after_and_is_followed_while_only_and_leads_to_its_uses() {
+        let (dir, _repo) = repo_with_leak();
+        assert_clean(dir.path(), &[
+            "cd . && BRANCH=$(git branch --show-current) && git push -u origin \"$BRANCH\"",
+            "git add -A && git commit -m \"a; b\" && B=$(git branch --show-current) && git push -u origin \"$B\"",
+            "cd . && B=$(git branch --show-current) && npm test 2>&1 | tail -5 && git push origin \"$B\" 2>&1; git status",
+            "cd . && B=$(git branch --show-current) && git commit -m \"$(cat <<'EOF'\nIt's done; a || b\nEOF\n)\" && git push origin \"$B\"",
+            "cd . &&\nB=main &&\ngit push origin $B",
+            "BASE=main; B=main\ngit push origin $B",
+        ]);
+        assert_finds_leak(dir.path(), &[
+            "[ -z \"$B\" ] && B=main || true; git push origin $B",
+            "[ -z \"$B\" ] && B=main && echo set || git push origin $B",
+            "[ -z \"$B\" ] && B=main && echo set\ngit push origin $B",
+            "[ -z \"$B\" ] && B=main && echo set & git push origin $B",
+            "[ -z \"$B\" ] && B=main && git push origin $B; git push origin $B",
+            "[ -n \"$B\" ] ||\nB=main && git push origin $B",
+            "B=main && echo set & git push origin $B",
+            "cd . && B=main | cat && git push origin $B",
+            "cd . && (B=main) && git push origin $B",
+            "cd . && x=$(cd . && B=main) && git push origin $B",
+        ]);
+    }
+
+    /// A line of a text, or one past the push, sets nothing for it.
+    #[test]
+    fn text_that_looks_like_a_set_is_not_followed() {
+        let (dir, _repo) = repo_with_leak();
+        assert_finds_leak(dir.path(), &[
+            "cat > .env <<'EOF'\nBRANCH=main\nEOF\ngit push origin $BRANCH",
+            "cat > .env <<EOF && git push origin \"$BRANCH\"\nBRANCH=main\nEOF",
+            "git commit -m \"Set it:\nBRANCH=main\n\" && git push origin $BRANCH",
+            "echo 'set it:\nBRANCH=main\n'; git push origin $BRANCH",
+            "git push origin $BRANCH; BRANCH=main; git status",
+            "bash <<EOF; B=main\ngit push origin $B\nEOF",
+        ]);
     }
 
     /// The pushes of every day, in the state each is made in.

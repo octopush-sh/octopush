@@ -2774,6 +2774,12 @@ fn goes_on(sub: &str, args: &[&str]) -> bool {
     matches!(sub, "merge" | "rebase" | "cherry-pick" | "revert" | "am") && args.iter().any(|a| a.starts_with("--cont") || *a == "--resolved")
 }
 
+/// Whether `git rebase <args>` runs a command after each commit (`-x`, `-ix`,
+/// `--exec`).
+fn runs_steps(args: &[&str]) -> bool {
+    args.iter().any(|a| a.starts_with("--ex") || (a.starts_with('-') && !a.starts_with("--") && a.contains('x')))
+}
+
 /// `git pull`'s and `git fetch`'s options that take the next word.
 const FETCH_VALUE_OPTIONS: [&str; 14] = [
     "-s", "-X", "-j", "-o", "--strategy", "--strategy-option", "--jobs", "--server-option", "--depth", "--deepen",
@@ -2912,8 +2918,7 @@ impl Moves {
             before.names.extend((sub == "rebase").then(|| REBASED.to_string()));
             return;
         }
-        let runs = sub == "rebase" && args.iter().any(|a| *a == "-x" || a.starts_with("--ex"));
-        before.moves |= words.is_empty() || runs || args.contains(&"-") || !MOVES_TO_NAMED.contains(&sub);
+        before.moves |= words.is_empty() || (sub == "rebase" && runs_steps(args)) || args.contains(&"-") || !MOVES_TO_NAMED.contains(&sub);
         before.names.extend(words.into_iter().map(str::to_string));
     }
 }
@@ -3036,31 +3041,93 @@ struct HereDoc {
     ends: bool,
 }
 
-/// The commands that fill in `body`: each `$(…)` and backtick span, with the
-/// rest of its line, since a paren in quotes or in a `case` can end it early.
-fn filled_by(body: &str) -> Vec<String> {
+/// Where the quoted text, `$(…)` or backtick span at the start of `text` ends,
+/// with those inside it. `None` when it is left open, or when its end can't
+/// be told: a quote in a comment opens nothing, a `)` in a `case` closes
+/// nothing.
+fn closes(text: &[u8]) -> Option<usize> {
+    let mut open: Vec<u8> = Vec::new();
+    // The byte before, unless a backslash hides it.
+    let mut last = None;
+    let mut i = 0;
+    while let Some(&c) = text.get(i) {
+        let top = open.last().copied();
+        let before = last.replace(c);
+        let starts = top != Some(b'"') && before.is_none_or(|b| b.is_ascii_whitespace() || b";&|(`".contains(&b));
+        i += 1;
+        match c {
+            b'$' if open.is_empty() => continue,
+            b'\\' => {
+                last = None;
+                i += 1;
+            }
+            b'\'' if top != Some(b'"') => {
+                while *text.get(i)? != b'\'' {
+                    i += if before == Some(b'$') && text[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b'"' | b'`' if top == Some(c) => drop(open.pop()),
+            b'"' | b'`' => open.push(c),
+            b'(' if top == Some(b'(') || before == Some(b'$') => open.push(c),
+            b')' if top == Some(b'(') => drop(open.pop()),
+            b'#' if starts => return None,
+            b'c' if starts && text[i..].starts_with(b"ase") && text.get(i + 3).is_some_and(u8::is_ascii_whitespace) => return None,
+            _ => {}
+        }
+        if open.is_empty() {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// `text` with its quoted texts and its `$(…)` and backtick spans blanked
+/// out, byte for byte: what is left is the shell's own, separators included.
+/// `None` when that can't be told.
+fn outside(text: &str) -> Option<String> {
+    let mut out = text.as_bytes().to_vec();
+    let mut i = 0;
+    while i < out.len() {
+        let len = match &text.as_bytes()[i..] {
+            [b'\\', ..] => 2,
+            span @ ([b'\'' | b'"' | b'`', ..] | [b'$', b'(' | b'\'', ..]) => closes(span)?,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let end = (i + len).min(out.len());
+        out[i..end].fill(BLANK);
+        i = end;
+    }
+    String::from_utf8(out).ok()
+}
+
+/// What [`outside`] blanks a byte out with: no space, separator or letter.
+const BLANK: u8 = 2;
+
+/// The commands that fill in `body`: each `$(…)` and backtick span. One whose
+/// end can't be told is read to the end of `body`, every separator in it
+/// counting. `escapes`: `body` is as written, where a backslash hides the
+/// next character.
+fn filled_by(body: &str, escapes: bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut at = 0;
-    while let Some(from) = body[at..].find(['`', '$']).map(|i| at + i) {
-        let quoted = body[from..].starts_with('`');
-        at = from + 1;
-        if !quoted && !body[at..].starts_with('(') {
-            continue;
+    while let Some(from) = body[at..].find(|c| matches!(c, '`' | '$') || (escapes && c == '\\')).map(|i| at + i) {
+        let span = &body[from..];
+        if let Some(hidden) = span.strip_prefix('\\') {
+            at = from + 1 + hidden.chars().next().map_or(0, char::len_utf8);
+        } else if span.starts_with('$') && !span.starts_with("$(") {
+            at = from + 1;
+        } else if let Some(end) = closes(span.as_bytes()) {
+            let run = &span[..end - 1];
+            out.push(run.strip_prefix("$(").map_or_else(|| run[1..].replace("\\`", "`"), str::to_string));
+            at = from + end;
+        } else {
+            out.push(unquoted(span));
+            break;
         }
-        let mut depth = 0usize;
-        let end = body[at..].find(|c| {
-            depth = match c {
-                '(' => depth + 1,
-                ')' => depth.saturating_sub(1),
-                _ => depth,
-            };
-            if quoted { c == '`' } else { depth == 0 }
-        });
-        let end = end.map_or(body.len(), |i| at + i);
-        let end = body[end..].find('\n').map_or(body.len(), |i| end + i);
-        let run = &body[at..end];
-        out.push(if quoted { run.replace('`', ";") } else { run.to_string() });
-        at = end;
     }
     out
 }
@@ -3100,7 +3167,7 @@ fn lift_heredocs(text: &str) -> (String, Vec<HereDoc>) {
             let body = lines[i..end.unwrap_or(lines.len())].join("\n");
             out.push(format!("{MARK}{}{MARK}", bodies.len()));
             bodies.push(HereDoc {
-                runs: if c.get(4).is_some() { filled_by(&body) } else { Vec::new() },
+                runs: if c.get(4).is_some() { filled_by(&body, true) } else { Vec::new() },
                 // Without an end every separator counts.
                 text: if end.is_some() { body } else { unquoted(&body) },
                 ends: end.is_some() && !in_quotes,
@@ -3129,7 +3196,8 @@ fn runs_text(text: &str, depth: usize) -> bool {
     }
     let (text, bodies) = lift_heredocs(text);
     let words = crate::chat_engine::command_words(&text.replace("<(", "$(").replace(">(", "$("));
-    let within = |w: &crate::chat_engine::CommandWord| w.unmodeled && filled_by(&w.word).iter().any(|run| runs_text(run, depth + 1));
+    // `pattern` keeps each `$(…)` as written, backslashes too.
+    let within = |w: &crate::chat_engine::CommandWord| w.unmodeled && filled_by(&w.pattern, false).iter().any(|run| runs_text(run, depth + 1));
     bodies.iter().any(|b| !b.ends || b.runs.iter().any(|run| runs_text(run, depth + 1)))
         || words.iter().any(within)
         || words.chunk_by(|a, b| a.segment == b.segment).any(|seg| {
@@ -3159,10 +3227,18 @@ fn part_runs_text(words: &[&str]) -> bool {
         return true;
     }
     match name {
-        "sed" => args.iter().any(|a| match a.strip_prefix('-') {
-            Some(option) => option.contains('f') || option.contains('='),
-            None => SED_RUNS.is_match(a),
-        }),
+        "sed" => {
+            // `s` with a letter between its parts: `sxaxaxe`.
+            let lettered = |s: &str| {
+                let parts = s.trim().strip_prefix('s').and_then(|s| Some(s.split(s.chars().next()?).collect::<Vec<_>>()));
+                parts.is_some_and(|p| p.len() == 4 && p[3].contains('e'))
+            };
+            let runs = |script: &str| SED_RUNS.is_match(script) || lettered(script);
+            args.iter().any(|a| match a.strip_prefix('-') {
+                Some(option) => option.contains(['f', '=']) || option.split_once('e').is_some_and(|(_, script)| runs(script)),
+                None => runs(a),
+            })
+        }
         "gh" => !matches!(args.first(), None | Some(&("pr" | "issue" | "release"))),
         "git" => match git_subcommand(args) {
             Some((sub, si)) => {
@@ -3171,8 +3247,9 @@ fn part_runs_text(words: &[&str]) -> bool {
                 !known
                     || matches!(sub, "config" | "grep" | "submodule")
                     || args[..si].iter().any(|a| *a == "-c" || a.starts_with("--e") || a.starts_with("--config"))
-                    || starts(&["--ex", "--rec", "--upl"])
-                    || (sub == "rebase" && starts(&["-x"]))
+                    || starts(&["--ex", "--rec", "--upl", "--up=", "--u="])
+                    || args.iter().any(|a| matches!(*a, "--up" | "--u"))
+                    || (sub == "rebase" && runs_steps(args))
             }
             None => false,
         },
@@ -3185,28 +3262,36 @@ const MAX_VARIABLES: usize = 16;
 
 /// `command` with each variable it sets once, to a plain word or to the
 /// branch it is on, written out where it is used: `B=topic; git push origin
-/// "$B"`. Left as it is when it may be set only sometimes (after `&&` or `||`,
-/// in a command with an `if`, a `case`, a loop, a group or a function), or
-/// with anything that could set it out of sight.
+/// "$B"`. Left as it is when a use can run without the set: one that comes
+/// first, or a set after `||`, in a command with an `if`, a `case`, a loop, a
+/// group or a function, or in a text. A set after `&&` counts while only `&&`
+/// leads from it to every use: what skips it skips them too. Left as it is
+/// too with anything that could set it out of sight.
 fn written_out(command: &str) -> Cow<'_, str> {
     static SETS: LazyLock<Regex> = LazyLock::new(|| {
         let word = r#"(?:"([\w./@-]+)"|'([\w./@-]+)'|([\w./@-]+))"#;
         let branch = CURRENT_BRANCH.as_str();
-        Regex::new(&format!(r#"(?:^|[;\n])[ \t]*([A-Za-z_]\w*)=(?:{word}|"?({branch})"?)[ \t]*(?:;|&&|\n)"#)).unwrap()
+        Regex::new(&format!(r#"(?:^|;|&&|\n)[ \t]*([A-Za-z_]\w*)=(?:{word}|"?({branch})"?)[ \t]*(?:;|&&|\n)"#)).unwrap()
     });
     static HIDES: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\b(?:if|case|for|while|until|select|function|eval|source|read|unset|declare|typeset|local|export|printf|mapfile|readarray|getopts|let|trap|alias)\b|(?:^|[;&|\n{]|\b(?:then|do|else)\s)\s*\.\s|\(\)|(?:^|[^$])[({]|(?:^|[\s;&|])#").unwrap()
     });
-    // A plain quoted text, or a here-document's, sets nothing.
-    static QUOTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""[^"$`\\]*"|'[^']*'"#).unwrap());
+    // Where a list of commands ends: at a `;`, a newline or a `&`.
+    static ENDS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r";|[^&|\s]\s*\n|[^&<>|]&(?:[^&>]|$)").unwrap());
     let mut out = Cow::Borrowed(command);
-    if !SETS.is_match(command) || HIDES.is_match(&QUOTED.replace_all(&lift_heredocs(command).0, "")) || SETS.captures_iter(command).count() > MAX_VARIABLES {
+    if !SETS.is_match(command) {
         return out;
     }
-    for c in SETS.captures_iter(command) {
-        let (Some(name), Some(value)) = (c.get(1), (2..6).find_map(|i| c.get(i))) else { continue };
-        // On a line that goes on from `&&`, `||`, `|` or a continued one.
-        if command[..name.start()].trim_end().ends_with(['&', '|', '\\']) {
+    let (text, bodies) = lift_heredocs(command);
+    let Some(own) = outside(&text).filter(|own| !HIDES.is_match(own) && bodies.iter().all(|b| b.ends)) else { return out };
+    let mut at = 0;
+    for _ in 0..MAX_VARIABLES {
+        let Some(c) = SETS.captures_at(&text, at) else { break };
+        let (Some(set), Some(name), Some(value)) = (c.get(0), c.get(1), (2..6).find_map(|i| c.get(i))) else { break };
+        let start = name.start();
+        at = name.end();
+        // In a quoted text it only looks like a set.
+        if own[set.start()..at] != text[set.start()..at] || own.as_bytes()[set.end() - 1] == BLANK {
             continue;
         }
         let name = name.as_str();
@@ -3214,6 +3299,23 @@ fn written_out(command: &str) -> Cow<'_, str> {
         // Named anywhere else than to use it, it may be set there.
         let named = Regex::new(&format!(r"\b{name}\b")).unwrap().find_iter(command).count();
         if named != used.find_iter(command).count() + 1 {
+            continue;
+        }
+        // Where it is used, first and last: a here-document counts at its mark.
+        let reading: Vec<usize> = (0..bodies.len()).filter(|&n| used.is_match(&bodies[n].text)).collect();
+        let marks = [reading.first(), reading.last()].into_iter().flatten().filter_map(|n| text.find(&format!("{MARK}{n}{MARK}")));
+        let uses = used.find_iter(&text).map(|m| m.start()).chain(marks);
+        let (first, last) = uses.fold((usize::MAX, at), |(first, last), u| (first.min(u), last.max(u)));
+        let (before, end) = (own[..start].trim_end(), ENDS.find(&own[at..]));
+        let sure = match before.strip_suffix("&&") {
+            Some(_) => end.is_none_or(|e| last <= at + e.start()) && !own[at..last].contains("||"),
+            None => !before.ends_with(['&', '|']),
+        };
+        // A list that ends in `&` sets it in a shell of its own.
+        let apart = end.is_some_and(|e| e.as_str().contains('&'));
+        // Set past where a here-document opens, it comes after that is read.
+        let late = text[..start].rsplit('\n').next().is_some_and(|line| line.contains("<<"));
+        if first < at || !sure || apart || late {
             continue;
         }
         let filled = used.replace_all(&out, regex::NoExpand(value.as_str())).into_owned();
