@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ipc, type ClaudeCliVersion, type ClaudeModelFloorNote, type CodexTrustNote, type PipelineWithStages, type RepoCrew, type RepoHooksNotice, type RunEstimate, type StageSubstrate } from "../lib/ipc";
 import {
-  REPO_HOOKS_CHANGED_LINE, RUN_WITH_THESE, RUN_WITH_THESE_TITLE, repoHooksApproval, repoHooksApprovedLine, repoHooksItems, repoHooksLine,
-  SKILL_SHELL_OFF_LABEL, SKILL_SHELL_OFF_NOTE, WONT_LOAD_LINE,
+  REPO_HOOKS_CHANGED_LINE, RUN_WITH_THESE, repoHooksApproval, repoHooksApprovedLine, repoHooksIncompleteLine, repoHooksItems, repoHooksLine,
+  runWithTheseTitle, SKILL_SHELL_OFF_LABEL, SKILL_SHELL_OFF_NOTE, WONT_LOAD_LINE,
 } from "../lib/repoHooks";
 import { Switch } from "./settings/shared";
 import { dragHasFiles, openDroppedCrew } from "../lib/crew";
@@ -372,6 +372,7 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
     setPlanAutoResume(selected.pipeline.id, on).catch(() => {});
   };
   const sandboxed = missionRunsSandboxed(execIsolation, gitIsolation);
+  const hooksLine = repoHooks ? repoHooksLine(repoHooks, sandboxed) : "";
   // An Action stage on Codex outside a sandboxed mission can't commit.
   const codexCommitLine = selected ? codexCommitNote(effectiveStages, overrides, roles, execIsolation) : null;
   // A read-only Codex stage in a sandboxed (or readonly) mission is refused
@@ -800,7 +801,7 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                           {REPO_HOOKS_CHANGED_LINE}
                         </p>
                       )}
-                      <p className="m-0 text-[12.5px] leading-[1.5] text-octo-sage">{repoHooksLine(repoHooks, sandboxed)}</p>
+                      {hooksLine && <p className="m-0 text-[12.5px] leading-[1.5] text-octo-sage">{hooksLine}</p>}
                       <ul className="m-0 mt-0.5 list-none p-0">
                         {repoHooksItems(repoHooks).map((item, i) => (
                           <li key={i} title={item} className="truncate font-mono text-[11px] text-octo-mute">{item}</li>
@@ -811,7 +812,7 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                           variant="quiet"
                           size="sm"
                           tour={tourId("direct-launcher-repo-hooks-ack")}
-                          title={RUN_WITH_THESE_TITLE}
+                          title={runWithTheseTitle(repoHooks)}
                           disabledReason={approvingHooks ? "Approving…" : null}
                           onClick={approveRepoHooks}
                           className="-ml-2 mt-1"
@@ -820,6 +821,11 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                         </Button>
                       )}
                     </>
+                  )}
+                  {repoHooks.incomplete && (
+                    <p data-testid="launcher-repo-hooks-incomplete" className="m-0 mt-1 text-[12.5px] leading-[1.5] text-octo-warning">
+                      {repoHooksIncompleteLine(repoHooks)}
+                    </p>
                   )}
                   {repoHooks.wontLoad.length > 0 && (
                     <div data-tour="direct-launcher-wont-load" data-testid="launcher-wont-load" className="mt-1">

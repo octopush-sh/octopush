@@ -1093,8 +1093,9 @@ impl Orchestrator {
     /// the real checkout ([`crate::repo_hooks::read_strict`]: symlinks,
     /// letter case and the initial commit as Claude Code meets them), and
     /// checked once, last, right before the dispatch, so a condition or a
-    /// setup script that changes them is seen. Config it can't read in full
-    /// skips too (`SkipReason::HooksUnreadable`), with nothing to approve. An
+    /// setup script that changes them is seen. Config it can't read in full,
+    /// or in time ([`crate::repo_hooks::bounded`]), skips too
+    /// (`SkipReason::HooksUnreadable`), with nothing to approve. An
     /// unapproved version is recorded (`Db::record_routine_hooks_skip`) for
     /// the row's "Run with these"; any other outcome forgets it. `None` when
     /// they run nothing, or this version is approved, or no stage runs
@@ -1105,9 +1106,7 @@ impl Orchestrator {
             return Ok(None);
         }
         let path = std::path::PathBuf::from(checkout);
-        let read = tokio::task::spawn_blocking(move || crate::repo_hooks::read_strict(&path))
-            .await
-            .map_err(|e| crate::error::AppError::Other(format!("repo hooks task failed: {e}")))?;
+        let read = crate::repo_hooks::bounded(crate::repo_hooks::READ_BOUND, move || crate::repo_hooks::read_strict(&path)).await;
         let db = self.db().lock();
         let hooks = match read {
             Ok(hooks) => hooks,
@@ -1459,7 +1458,7 @@ impl HooksSource {
     /// What it runs, read as the fire reads it: failing closed
     /// ([`crate::repo_hooks::read_strict`], or for a commit
     /// [`crate::repo_hooks::read_at_commit`]). Blocking.
-    pub fn read(&self) -> Result<Option<crate::repo_hooks::RepoHooks>, crate::repo_hooks::Unreadable> {
+    pub fn read(&self) -> crate::repo_hooks::HooksRead {
         match self {
             HooksSource::Checkout(path) => crate::repo_hooks::read_strict(Path::new(path)),
             HooksSource::Commit { repo, base } => crate::repo_hooks::read_at_commit(Path::new(repo), base),

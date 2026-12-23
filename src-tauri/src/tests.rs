@@ -10189,7 +10189,10 @@ mod orchestrator_tests {
     /// `unapproved_repo_hooks` builds it.
     fn unapproved_rows(db: &Arc<Mutex<Db>>, ids: Option<Vec<String>>) -> crate::commands::RepoHooksReview {
         let targets = crate::commands::repo_hooks_targets(&db.lock(), ids).unwrap();
-        let read = crate::commands::read_repo_hooks_targets(targets);
+        // On a runtime of its own: the tests that call this are on one already.
+        let read = std::thread::scope(|s| {
+            s.spawn(|| tokio::runtime::Runtime::new().unwrap().block_on(crate::commands::read_repo_hooks_targets(targets))).join().unwrap()
+        });
         crate::commands::unapproved_repo_hooks_rows(&db.lock(), read).unwrap()
     }
 
@@ -10784,6 +10787,55 @@ mod orchestrator_tests {
         assert_eq!(skipped.skill_shells.len(), 1);
         assert_eq!(skipped.skill_shells[0].command, "npx upstash");
         assert_eq!(skipped.skill_shells[0].from.as_deref(), Some(".agents/skills/upstash-ratelimit-js/SKILL.md"));
+    }
+
+    /// Folders of links to the next, under `dir`'s `.claude/commands`: more
+    /// paths than a walk of it opens.
+    fn links_that_fan_out(dir: &std::path::Path) {
+        std::fs::create_dir_all(dir.join(".claude/commands")).unwrap();
+        std::os::unix::fs::symlink("../../.agents/l0", dir.join(".claude/commands/a")).unwrap();
+        for level in 0..7 {
+            let folder = dir.join(format!(".agents/l{level}"));
+            std::fs::create_dir_all(&folder).unwrap();
+            for i in 0..12 {
+                std::os::unix::fs::symlink(format!("../l{}", level + 1), folder.join(format!("d{i:02}"))).unwrap();
+            }
+        }
+        std::fs::create_dir_all(dir.join(".agents/l7")).unwrap();
+    }
+
+    /// A few folders of links make more paths than a fire reads: it skips and
+    /// records why, and runs nothing.
+    #[tokio::test]
+    async fn fire_skips_on_links_that_make_more_folders_than_it_reads() {
+        let (outcome, db) = fire_in_checkout(links_that_fan_out).await;
+        assert_unreadable(&outcome, &db, "more than 1000 folders");
+    }
+
+    /// One repository whose config can't be read in full leaves the others'
+    /// rows as they are, and its own says what was read of it.
+    #[tokio::test]
+    async fn a_repository_that_cant_be_read_in_full_leaves_the_others_rows() {
+        let (db, _ws) = db_with_workspace();
+        let (wide, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        links_that_fan_out(wide.path());
+        for (dir, cmd) in [(wide.path(), "npx db-wide"), (other.path(), "npx db-other")] {
+            std::fs::write(dir.join(".mcp.json"), format!(r#"{{"mcpServers":{{"db":{{"command":"{cmd}"}}}}}}"#)).unwrap();
+        }
+        let cli = db.lock().insert_pipeline("RWide", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&cli, 0, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+        db.lock().insert_routine("r-wide", &routine_input(&cli, "interval", "3600"), None, true).unwrap();
+        {
+            let db = db.lock();
+            let (wide, other) = (wide.path().to_string_lossy().to_string(), other.path().to_string_lossy().to_string());
+            db.conn_ref().execute("UPDATE projects SET path = ?1 WHERE id = 'p1'", [&wide]).unwrap();
+            db.conn_ref().execute("UPDATE workspaces SET worktree_path = ?1 WHERE id = 'w1'", [&wide]).unwrap();
+            db.insert_project("p-other", "other", &other).unwrap();
+        }
+        let review = unapproved_rows(&db, Some(vec!["p1".into(), "p-other".into()]));
+        let rows: Vec<(&str, bool)> = review.unapproved.iter().map(|u| (u.notice.hooks.servers[0].runs.as_str(), u.notice.hooks.incomplete.is_some())).collect();
+        assert_eq!(rows, [("npx db-wide", true), ("npx db-other", false)]);
+        assert_eq!(review.unreadable_routine_ids, ["r-wide"]);
     }
 
     /// #1620 review B10: a command more than 8 folders deep.

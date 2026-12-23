@@ -2963,6 +2963,13 @@ export interface RepoHooksNotice {
    *  the environment (`env`, its `runs` the `NAME=value` pairs), from either
    *  project settings file (#1620). */
   commandSettings?: { key: string; runs: string }[];
+  /** The skills, commands and agents Claude Code may load that Octopush
+   *  didn't read, by path, and why, as it reads after "it" ("is a link that
+   *  leads outside this worktree"). */
+  unread?: { path: string; why: string }[];
+  /** Why Octopush stopped before it had read every skill, command and agent
+   *  ("there are more than 1000 folders in …"). */
+  incomplete?: string;
   /** SHA-256 over the canonical JSON of every entry. */
   hash: string;
   /** The skill, command and agent files (`.claude/skills/deploy/SKILL.md`)
