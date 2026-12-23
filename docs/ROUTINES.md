@@ -153,7 +153,7 @@ merge queue on `main`), on every push to `main` and on **Run workflow**. Its job
 (typecheck and Vitest, Linux), `backend` (`cargo build --bins`, `cargo test`, `cargo clippy` on a
 macOS runner: 7–14 minutes, plus the wait for one), `repo-rules` (the `AGENTS.md` mirror,
 changesets and the scripts' `node --test` suites) and `sandbox-end`; on `main` also `main-red`,
-on an agent branch `review-next`, and when a job was cancelled `rerun-starved`
+on an agent branch `review-next`, and when a job found no runner `rerun-starved`
 ([Runs that never got a runner](#runs-that-never-got-a-runner)).
 
 **When the backend runs.** A first job, `changes` (Linux, a few seconds), decides:
@@ -244,9 +244,12 @@ timeout, whoever asked for it.
 **How it hears of a run.** GitHub emits no `workflow_run` for the runs `GITHUB_TOKEN` starts (the
 builder's PRs, the release PR, the release build), and nothing here counts on one for the runs it
 re-runs. So the last job of `ci.yml` and `release.yml`, also named `rerun-starved`, dispatches the
-workflow for its own run. The `workflow_run` trigger is there for runs whose token can't: a fork's
-or Dependabot's PR. Such a run may be re-run only once this way; the step before each build and
-review picks up the rest. When both triggers fire, one re-run comes of it.
+workflow for its own run. It starts when a job before it reads `abandoned`, the `needs` result
+GitHub gives a job without a runner. That value is undocumented (the documented ones are `success`,
+`failure`, `cancelled` and `skipped`), so it only decides who asks, not what is re-run. The
+`workflow_run` trigger is there for runs whose token can't ask: a fork's or Dependabot's PR. Such a
+run may be re-run only once this way; the step before each build and review picks up the rest. When
+both triggers fire, one re-run comes of it.
 
 **Why it is safe.**
 

@@ -164,9 +164,9 @@ jobs:
     # (as ci.yml's job of the same name does; release-beta.sh starts this
     # workflow with GITHUB_TOKEN, so no workflow_run says it ended). A build
     # that ran any step is never re-run. No secret and no contents access here.
-    # The result it reads for a job without a runner is not "cancelled" (ci.yml).
+    # "abandoned" is what a job without a runner reads as here (ci.yml).
     needs: release
-    if: ${{ always() && needs.release.result != 'success' && needs.release.result != 'failure' }}
+    if: always() && needs.release.result == 'abandoned'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -175,9 +175,7 @@ jobs:
       - name: Ask for the re-run
         env:
           GH_TOKEN: ${{ github.token }}
-          RESULT: ${{ needs.release.result }}
         run: >-
-          echo "the build's result: '$RESULT'";
           gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/rerun-starved.yml/dispatches"
           -f ref=main -f "inputs[run_id]=$GITHUB_RUN_ID" -f "inputs[attempt]=$GITHUB_RUN_ATTEMPT" >/dev/null
           && echo "asked rerun-starved.yml to look at this run"
