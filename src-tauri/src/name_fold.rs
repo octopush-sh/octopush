@@ -13,8 +13,18 @@ use unicode_normalization::UnicodeNormalization;
 
 /// `name` as the volume compares it: NFD, full case folding, then NFD again
 /// (folding can produce a character that decomposes). Two names are the
-/// same file when their folds are equal.
+/// same file when their folds are equal. In an ASCII name nothing
+/// decomposes and folding only lowercases, which is most names and far
+/// cheaper: the Talk guard folds every component of each path it compares.
 pub fn fold(name: &str) -> String {
+    if name.is_ascii() {
+        return name.to_ascii_lowercase();
+    }
+    fold_any(name)
+}
+
+/// [`fold`] for any name, the whole way.
+fn fold_any(name: &str) -> String {
     name.chars().nfd().default_case_fold().nfd().collect()
 }
 
@@ -67,6 +77,16 @@ mod tests {
         assert_eq!(fold("work\u{FB02}ows"), "workflows");
         assert_eq!(fold("CLAUDE.MD"), "claude.md");
         assert_eq!(fold("Stra\u{DF}e"), fold("STRASSE"));
+    }
+
+    #[test]
+    fn an_ascii_name_folds_as_the_whole_way_does() {
+        let all: String = (0u8..0x80).map(char::from).collect();
+        assert_eq!(fold(&all), fold_any(&all));
+        for c in all.chars() {
+            let name = format!("{c}{c}");
+            assert_eq!(fold(&name), fold_any(&name), "{c:?}");
+        }
     }
 
     #[test]
