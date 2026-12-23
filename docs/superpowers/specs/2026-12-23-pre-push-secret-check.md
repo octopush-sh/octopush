@@ -4,7 +4,7 @@ Design for #1914: run the secret guard's scan from git's own `pre-push` step, wi
 the destination git gives it, instead of working both out from a command's text. This document is a
 design, not code. It ends with the slices to build, one at a time.
 
-**Revised on 2026-12-23** after the independent review of PR #1931, to a smaller first version:
+**Revised on 2026-12-23** after two independent reviews of PR #1931, to a smaller first version:
 attached to push commands only, never keeping git waiting, asking the remote nothing. What was left
 out is in slice 12, each item with its condition.
 
@@ -29,6 +29,7 @@ Not covered by this check, by class:
 
 - a git run by its full path and told to skip or replace its hooks;
 - a process that starts with its environment reset, or runs on another machine;
+- a push started by a program that git itself runs;
 - a client that doesn't run git's hooks;
 - an upload that isn't a push: a web request, a package, a file copy;
 - commit and tag messages, and large files stored outside git (Git LFS): slice 12;
@@ -58,8 +59,8 @@ git knows the answer.
 - Nothing to ask about: the person's own `pre-push` runs, with the same input, and decides.
 - Something to ask about: the push is **refused at once**, everywhere, and a card is left. Once the
   person approves, the same push is run again and goes through. Git never waits for a person.
-- Each shell and each stage **proves** that `git` is our wrapper. Where it isn't, Octopush says so
-  and behaves as it does today.
+- Each Talk command **proves** that `git` is our wrapper, and each stage shows whether it was used.
+  Where it isn't, Octopush says so and behaves as it does today.
 
 ## 4. What was run
 
@@ -91,8 +92,12 @@ git knows the answer.
 commands other than `push` becomes the real git at once, with nothing changed. Anything else goes to
 a helper (`octopush-mcp push-check`, a new mode, probed before use as the barrier's is), which:
 
-1. **Expands aliases** as git does, until it reaches a command. A push goes on to step 2. Anything
-   else, an alias that runs a shell included, becomes the real git as typed.
+1. **Expands aliases** as git does, until it reaches a command. It asks git for each alias, with the
+   caller's own global options, so included and conditional configs count. As in git, an alias named
+   after one of git's commands is ignored, and an external `git-<name>` on PATH wins over an alias. A
+   push goes on to step 2. Anything else, an alias that runs a shell included, becomes the real git as
+   typed. When an alias can't be expanded exactly, the command also runs as typed, and counts as **not
+   proven** (5.4).
 2. **Takes out a `core.hooksPath` the caller gave**, and passes it to our hook in a variable of ours.
    Every other setting stays where it was.
 3. **Notes `--no-verify`** for the hook and puts `--verify` last. The caller asked to skip the
@@ -101,8 +106,8 @@ a helper (`octopush-mcp push-check`, a new mode, probed before use as the barrie
    again; if it can't, it refuses, with a message.
 5. **Adds one `core.hooksPath` entry** to the command's environment (`talk_shell::git_config_after`)
    and asks git which hooks folder it will now use. If the answer isn't ours, it refuses.
-6. **Runs the real git**, and passes on its output, signals and exit code. It draws no conclusion
-   from the code.
+6. **Runs the real git**, and passes on its output, signals and exit code. The code tells the driver
+   one thing only: whether that push went through, which spends its approval (7.2).
 
 A `--dry-run` sends nothing, so it runs as typed.
 
@@ -124,8 +129,9 @@ installer ever sees this folder.
 
 It runs after the check, never before: it may take minutes, and Git LFS uploads from it. The hook
 folder is the caller's own if they gave one, else the one git names once our entry is taken away, in
-the repository being pushed (a submodule has its own). It gets the same arguments, folder, input and
-environment as without us, writes straight to the terminal, and its exit code decides. If there is
+the repository being pushed (a submodule has its own). Our entry and our variables are taken out before
+it runs, so a git command inside it never looks for hooks in our folder. It gets the same arguments,
+folder, input and environment as without us, writes straight to the terminal, and its exit code decides. If there is
 none, or it isn't executable, there is nothing to run, as in git. If the folder can't be worked out,
 the push is refused: skipping the person's hook would be our mistake.
 
@@ -136,7 +142,7 @@ the push is refused: skipping the person's hook would be our mistake.
 | Talk's shell (the agent and `$`) | Slice 4 | A line run before **each** command, tagged with the shell's nonce as `Barrier::report_line` is: the name `git` is a file, not an alias or a function, and the file is ours |
 | Talk's other commands (sub-agents, sandboxed, background), and a crew's API stage | 4, 7 | The same line, run once in the same environment |
 | The Push button | 6 | The app writes the command, and names the wrapper by its path |
-| A crew's Claude Code stage | 7 | The wrapper leaves a marker in the stage's notes folder (section 8) when it is first called. The agent's own shell decides PATH, so nothing is assumed (slice 0 measures it). No marker at the end: the journal says the check saw no git in this stage |
+| A crew's Claude Code stage | 7 | The wrapper leaves a marker in the stage's notes folder (section 8) when it is first called. The agent's own shell decides PATH, so nothing is assumed (slice 0 measures it). A marker shows that the wrapper was used, not that every call used it: the witness (slice 8) covers the rest. No marker at the end: the journal says the check saw no git in this stage |
 | Detached runs and Routines; Codex stages | 9; 10 | As a stage |
 | The person's terminals, setup scripts, dev servers, MCP servers | No | — |
 
@@ -154,7 +160,7 @@ chose, and the person the guard would ask is the one typing.
 | `git push` by name, in a proven shell or stage: typed, in a script, from npm, make or gh, through an alias of a git command | The hook; in Talk, after the text reader's first card |
 | The submodules such a push takes along | The hook |
 | The Push button | The hook (slice 6) |
-| A git run by its full path; a push that git itself starts from a hook or a shell alias; anywhere not proven | Today's text reader and today's hold before an Action stage. Slice 12a widens the hook to them |
+| A git run by its full path; a push started by git itself or by a program git runs (a hook, a shell alias, an external git command); anywhere not proven | No change from today: the text reader and the hold before an Action stage, as far as they see it. Slice 12a widens the hook to them |
 | What section 1 lists | Not this check |
 
 ## 6. What is scanned
@@ -209,7 +215,8 @@ a finding does. A shallow clone's oldest commit is read whole. A project's very 
   its user and password**, and git's lines. The answer is allow, or refuse with the words to print.
   Nothing sent to the socket can approve anything: approvals come only from the app's own controls.
 - **Caps:** 1 MB per message (about 6,000 refs), 2 scans at once per driver with the rest waiting
-  their turn, 5 cards per ticket. A longer list of refs isn't refused for ever: the hook sends its
+  their turn, 5 cards waiting per ticket (one more is refused without a card, and says that five are
+  waiting). A longer list of refs isn't refused for ever: the hook sends its
   hash, its length and the part that fits, the card says "This push sends 9,000 refs, too many to
   check", and the approval is for that hash.
 - **The driver reads the repository with the library** (`git2`). It never runs git in a folder a
@@ -218,10 +225,13 @@ a finding does. A shallow clone's oldest commit is read whole. A project's very 
 ### 7.2 What an approval covers
 
 One push: the **same tips, the same address, the same remote refs and the same findings** (their keyed
-hashes, as the guard makes them today). For a part that wasn't read, the tips are what pins it. It is
-**spent when that push runs**. An unused one is dropped when the conversation is closed or the app
-quits; a crew's, when its run ends. A push that then fails for another reason asks again; that is the
-price of a simple rule.
+hashes, as the guard makes them today). For a part that wasn't read, the tips are what pins it.
+
+It is **spent when that push goes through**: git exits 0. A push that fails for another reason, such as
+the network or an expired sign-in, can be run again without asking the same question, **3 times at
+most**. That is safe because the approval fits nothing else: a new commit, another address or another
+finding asks again. An unused approval is dropped when the conversation is closed or the app quits; a
+crew's, when its run ends.
 
 **The first card's approval** (the text reader's) counts for the hook only if the address and the
 remote refs the hook sees are the ones that card showed, and it finds nothing the card didn't show.
@@ -260,7 +270,9 @@ again with that approval. `push_files`, the button's own estimate, goes.
 3. When the agent's turn ends the stage **parks**. It never completes over a push that was held, so
    needs-you, the notification and the webhook come as for any hold.
 4. **Push regardless** resumes the stage in its own session ("The director approved this push. Run it
-   again."), or starts it again when the session can't be resumed.
+   again."), or starts it again when the session can't be resumed. A stage that starts again is told to
+   push the commits that are already there and to make no new ones: new commits would change the tips
+   and ask the director a second time.
 
 If the agent takes the key out and pushes again, there is nothing left to ask: that push goes through,
 the hold is cleared and the journal says both. Every checked push has a journal line: "secret guard:
@@ -309,17 +321,20 @@ What it finds, it still shows.
 **The condition is measured on one Mac, with no telemetry:**
 
 - **Parity:** every push form in the reader's tests also has a test against the hook.
-- **A comparison in memory.** From slice 4, for each Talk command the app compares the reader's plan
+- **A comparison.** From slice 4, for each Talk command the app compares the reader's plan
   with git's lines: the same, wider, narrower, another destination, or "couldn't tell". Settings ›
-  General › Safety gets a quiet **Copy push check report**: counts since the app started, with no
-  repository, branch, address, path or command in it.
+  General › Safety gets a quiet **Copy push check report**: counts only, kept on disk across restarts
+  and updates, with no repository, branch, address, path or command in it.
 - **The bar:** at least 30 commands the reader couldn't tell, git's lines seen for every one that
-  pushed, and no push in a proven shell that only the witness (slice 8) saw.
+  pushed, every "narrower" and "another destination" explained in the PR, and no push in a proven shell
+  that only the witness (slice 8) saw. It can't be read while the person sets `GIT_TRACE2_EVENT`
+  themselves, and the report says so. One Mac measures one person's shell; the parity tests carry the
+  rest.
 
 ## 10. What is written, and what leaves the Mac
 
 **Nothing is written to the repository**, its config or the global git config. Octopush writes the two
-folders of 5.2, the ticket hashes and Talk's notes in its own folders, and a stage's notes in that
+folders of 5.2, the ticket hashes, Talk's notes and the report's counts in its own folders, and a stage's notes in that
 stage's temporary folder.
 A push that goes through writes what `git push` writes.
 
@@ -359,11 +374,15 @@ The Claude Code question needs a Mac where it is signed in; the rest runs on any
 **1. From git's lines to a scan.** `push_check/given.rs`, `secret_scan::given_files`. No surface.
 *Real git:* new, forced, deleted, `--all`, `--tags`, `--mirror`; tags on anything; 6.2's two rules and
 their limits; a key added and removed again; a merge of the remote's branch; a commit removed by a
-force push; shallow, partial and linked checkouts. *Mac:* no.
+force push; shallow, partial and linked checkouts; a custom fetch refspec and a remote with several
+addresses, which may only widen the range. *Mac:* no.
 
 **2. The wrapper, the folders, the person's hook.** Sections 5.1 to 5.3; the check allows everything.
 Tests attach it, the app doesn't. *Real git:* every row of section 4; a folder put back; signals and
-exit codes passed on; exactly one `git` in a ship-nothing mission. *Mac:* spike rows 1 to 3. **HR**
+exit codes passed on; exactly one `git` in a ship-nothing mission; 5.1's alias rules, included and
+conditional configs among them; a git command inside the person's hook; what is left when our data
+folder is deleted under a live shell (Talk's proof line sees it, a stage doesn't). *Mac:* spike rows 1
+to 3. **HR**
 
 **3. The channel.** `push_check/server.rs`: 7.1, the notes, the versions. Allow and refuse only.
 *Real git:* no driver, a slow one, one that dies, an unknown ticket, a message that is too long,
@@ -377,7 +396,8 @@ an unreachable driver counted and let through. *Mac:* one day of real use, read 
 
 **5. Talk refuses.** 7.2, 7.3 and Talk's half of section 8. The first card names the address and the
 refs. *Real git:* approve and run again; leave out; another destination than the first card's; new
-commits after an approval; an approval spent; Stop; a list of refs over the cap. *Mac:* no. **HR**
+commits after an approval; an approval spent by a push that went through, kept by one that failed, and
+gone after 3; Stop; a sixth card; a list of refs over the cap. *Mac:* no. **HR**
 
 **6. The Push button.** 7.4. *Real git:* a finding, the approval, a key added in between, the person's
 hook refusing with its own output shown, Commit and push. *Mac:* one push by hand.
@@ -392,7 +412,9 @@ abort; a clean push after a held one; an unheard refusal; not proven; a hold sav
 **8. The witness.** Git can report the commands it runs to a socket (`GIT_TRACE2_EVENT`; run here, it
 listed the push and the hook it started). The driver keeps one thing from it, in memory: a push that
 ran no check. Talk's row or the run's journal then says "A push went out without the check." Not set
-when the person uses that variable themselves. *Real git:* seen by name and by path; nobody
+when the person uses that variable themselves. Those events carry each command's arguments, addresses
+with credentials included: the driver reads only the event's name and the hook's, and logs nothing.
+*Real git:* seen by name and by path; nobody
 listening; the cost per command. *Mac:* no.
 
 **9. Detached runs and Routines.** The worker's socket. *Real git:* the app closed; the lease lost
@@ -409,7 +431,7 @@ parity tests. *Mac:* the report. **HR**
 | | Condition |
 |---|---|
 | **a. Every git, not only by name.** The entry in the whole environment, for a full path and for what git starts. Our folder then stands in for every hook, so each must be handed on, and installers must be shown the repository's | The witness shows real pushes that go this way |
-| **b. Ask the remote.** A commit is left out only if the remote says it has it **and** one of the refs it advertises reaches it. In a clone that hasn't fetched, no advertised commit is here to tell that from, so its commits (no files) are fetched into a scratch repository of ours: 140 KB for 50 commits, and nothing written in the person's. (Fetched into theirs, git wrote settings to their config.) **Closes #1884.** It changes privacy copy, so it needs `agent-ok` | Slice 5 on stable; the owner told |
+| **b. Ask the remote.** A commit is left out only if the remote says it has it **and** one of the refs it advertises reaches it. In a clone that hasn't fetched, no advertised commit is here to tell that from, so its commits (no files) are fetched into a scratch repository of ours: 140 KB for 50 commits, and nothing written in the person's. (Fetched into theirs, git wrote settings to their config.) **Closes #1884.** It changes privacy copy, so it needs `agent-ok` | Slice 5 on stable; the owner told; which hosts answer the question measured first, and an answer never judged by git's exit code |
 | **c. First pushes, read whole**, with a time limit instead of 2,000 commits | The report shows them asking |
 | **d. Commit and tag messages, and Git LFS files** | Slice 5 on stable |
 | **e. Sessions Octopush begins on its own** (#1831) | They ship; they then hold as a crew does |
@@ -420,12 +442,13 @@ parity tests. *Mac:* the report. **HR**
 - **git says what it will send**, after every variable, script and setting, for every agent and vendor
   that works through the wrapper. Nothing is installed in the repository, and nobody else who clones it
   notices anything.
-- **It proves itself, or says it didn't.** Each command and each stage knows whether the check was in
-  front of git, and the person reads it where the work is.
+- **It proves itself, or says it didn't.** Each Talk command knows whether the check was in front of
+  git. A stage knows whether it was ever seen, and the witness (slice 8) reports a push that went round
+  it. The person reads both where the work is.
 - **One rule everywhere.** Refuse, leave a card, run it again: in Talk, on the button, and in a crew at
   three in the morning, which parks with its session kept.
 - **The person's hooks keep their place**: same order, same input, same say.
-- **An approval means one push**: these commits, to this place, once.
+- **An approval means one push**: these commits, to this place, once they get there.
 - **Looking ahead:** longer unattended runs and more agents pushing at once need a record a reviewer can
   trust. Each push a crew makes through the wrapper has a journal line saying what was checked and where
   it went.
