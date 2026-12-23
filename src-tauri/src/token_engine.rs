@@ -248,6 +248,9 @@ pub fn builtin_prices(model: &str) -> Option<ModelPrices> {
         // short-context input / 30-minute write / cached input / output
         // columns.
         "gpt-6.2-astra" => (8.0, 10.0, 0.40, 40.0),
+        // GPT-6.3 Astra, Codex's default since 0.177.3: its model page, as
+        // quoted in #1646 — input / cache writes / cached input / output.
+        "gpt-6.3-astra" => (8.0, 10.0, 0.40, 40.0),
         "gpt-6.2-sol" | "gpt-6.1-sol" => (2.0, 2.50, 0.10, 10.0),
         "gpt-6-astra" => (10.0, 12.50, 1.0, 50.0),
         "gpt-6-sol" => (2.0, 2.50, 0.20, 10.0),
@@ -590,10 +593,15 @@ pub struct LongPromptTier {
 ///   / 7.50, GPT-6.2 Astra 16 / 20 / 0.80 / 60.
 ///   OpenAI counts cached input and cache writes as input tokens, so the
 ///   prompt total here matches its threshold.
+/// - GPT-6.3 Astra (its model page, as quoted in #1646): above 272,000 input
+///   tokens "Standard input costs $16, cached input costs $0.80, and output
+///   costs $60" — 2× / 2× / 1.5×. The page states no long-context cache-write
+///   rate, so writes keep the standard $10 rather than an assumed $20.
 pub fn long_prompt_tier(model: &str) -> Option<LongPromptTier> {
     // (threshold, input, cache hit, cache write, output) multipliers.
     let (threshold, input, cache_read, cache_write, output) = match normalize_model_id(model).as_str() {
         "claude-haiku-5-5" => (100_000, 5.0, 5.0, 5.0, 5.0),
+        "gpt-6.3-astra" => (272_000, 2.0, 2.0, 1.0, 1.5),
         "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6.1-terra" | "gpt-6.1-sol" | "gpt-6-astra" | "gpt-6-sol"
         | "gpt-6-luna" => (272_000, 2.0, 2.0, 2.0, 1.5),
         _ => return None,
