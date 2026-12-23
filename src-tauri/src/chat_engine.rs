@@ -749,23 +749,38 @@ pub(crate) struct TooNested;
 /// per level. Shared by the command check and the path check (#1201).
 pub(crate) fn each_command<T>(command: &str, mut check: impl FnMut(&str) -> Option<T>) -> Result<Option<T>, TooNested> {
     let mut budget = MAX_NESTED_COMMANDS;
-    each_command_at(command, 0, &mut budget, &mut check)
+    each_command_at(command, 0, &mut budget, nested_commands, &mut check)
 }
 
+/// The commands [`each_command`] reads in `command`, in its order and with
+/// its caps, but for those a here-document's body nests (#1874): the ones
+/// written outside every body, which hold their bodies as written. Pure.
+pub(crate) fn own_commands(command: &str) -> Result<Vec<String>, TooNested> {
+    let (mut budget, mut own) = (MAX_NESTED_COMMANDS, Vec::new());
+    let mut keep = |line: &str| {
+        own.push(line.to_string());
+        None::<()>
+    };
+    each_command_at(command, 0, &mut budget, |line| spans(&split_bodies(line).0), &mut keep)?;
+    Ok(own)
+}
+
+/// `nested`: the commands a line nests, one level down.
 fn each_command_at<T, F: FnMut(&str) -> Option<T>>(
     command: &str,
     depth: usize,
     budget: &mut usize,
+    nested: fn(&str) -> Vec<String>,
     check: &mut F,
 ) -> Result<Option<T>, TooNested> {
-    let inner = nested_commands(command);
+    let inner = nested(command);
     if !inner.is_empty() {
         if depth >= MAX_COMMAND_NESTING || inner.len() > *budget {
             return Err(TooNested);
         }
         *budget -= inner.len();
         for c in &inner {
-            if let Some(found) = each_command_at(c, depth + 1, budget, check)? {
+            if let Some(found) = each_command_at(c, depth + 1, budget, nested, check)? {
                 return Ok(Some(found));
             }
         }
@@ -917,8 +932,18 @@ fn command_name(t: &str) -> &str {
 /// matching paren, or the end of the line) and backtick span, and the string
 /// a shell runs with `-c` (`bash -c '…'`, `sh -ec "…"`, `/bin/zsh -lc …`)
 /// outside them. Spans inside a span are the next level's, so one pass reads
-/// each byte once. Pure.
+/// each byte once. A here-document's body is read apart from the line and
+/// from the other bodies ([`split_bodies`]), so what it leaves open (a
+/// backtick, a `$(`) ends with it. Pure.
 fn nested_commands(line: &str) -> Vec<String> {
+    let (outside, bodies) = split_bodies(line);
+    let mut out = spans(&outside);
+    out.extend(bodies.iter().flat_map(|b| spans(b)));
+    out
+}
+
+/// [`nested_commands`] for text that holds no here-document's body.
+fn spans(line: &str) -> Vec<String> {
     let bytes = line.as_bytes();
     let mut out = Vec::new();
     // `line` without its spans, for the `-c` strings of this level.
@@ -1031,10 +1056,45 @@ pub(crate) struct CommandWord {
 /// program. A command nested in a word (`$(…)`, a backtick span, `<(…)`) is
 /// read on its own by [`each_command`]. A heuristic, not a shell. Pure.
 pub(crate) fn command_words(line: &str) -> Vec<CommandWord> {
+    command_words_within(line).0
+}
+
+/// [`command_words`], and whether every here-document in it was read as one
+/// (#1874): `false` when they nest deeper than [`MAX_HERE_DOC_NESTING`]. The
+/// bodies past it are read as text of the body that holds them, so what they
+/// are to the program that reads them isn't known, and the check asks.
+pub(crate) fn command_words_within(line: &str) -> (Vec<CommandWord>, bool) {
     let mut lexer = Lexer { s: line.chars().collect(), ..Lexer::default() };
     lexer.run();
-    lexer.out
+    (lexer.out, !lexer.deep)
 }
+
+/// `line` without its here-documents' bodies, and each body as written
+/// (#1874). What reads a line as raw text (spans, `(`, function definitions)
+/// reads them apart: a quote or a backtick a body leaves open ends with it,
+/// and hides nothing of the line after it. Pure.
+pub(crate) fn split_bodies(line: &str) -> (std::borrow::Cow<'_, str>, Vec<String>) {
+    if !line.contains("<<") {
+        return (line.into(), Vec::new());
+    }
+    let mut lexer = Lexer { s: line.chars().collect(), ..Lexer::default() };
+    lexer.run();
+    if lexer.docs.is_empty() {
+        return (line.into(), Vec::new());
+    }
+    let (mut outside, mut bodies, mut from) = (String::with_capacity(line.len()), Vec::new(), 0);
+    for (start, end, next) in lexer.docs {
+        outside.extend(&lexer.s[from..start]);
+        bodies.push(lexer.s[start..end].iter().collect());
+        from = next;
+    }
+    outside.extend(&lexer.s[from..]);
+    (outside.into(), bodies)
+}
+
+/// How many here-documents deep the lexer reads, the outermost included
+/// (#1874). Each level is a lexer of its own on the stack.
+const MAX_HERE_DOC_NESTING: usize = 4;
 
 /// What a per-conversation command grant compares (#1229): `command` as
 /// [`command_words`]' lexer reads it, every word and operator in order. Two
@@ -1128,6 +1188,20 @@ struct Lexer {
     heredocs: Vec<(String, bool)>,
     /// Lexing a here-document's body: every word is `Data`.
     data: bool,
+    /// How many here-documents' bodies it is inside (0: the line itself).
+    depth: usize,
+    /// Here-documents nest past [`MAX_HERE_DOC_NESTING`] (#1874).
+    deep: bool,
+    /// In a body: where the last line of each text starts, as written
+    /// (`false`) and without its leading tabs (`true`, for `<<-`), to tell a
+    /// here-document from any other `<<` ([`Lexer::ends`]).
+    lines: Option<std::collections::HashMap<(bool, String), usize>>,
+    /// Where the body of each here-document the line opened starts and ends
+    /// in `s`, and where the line goes on after its end line
+    /// ([`split_bodies`]).
+    docs: Vec<(usize, usize, usize)>,
+    /// Where the current command's words start in `out`.
+    from: usize,
     /// The current command reads its input from a pipe or `<` ([`CommandWord::stdin`]).
     stdin: bool,
     /// The current command reads its input from a here-document or a here-string.
@@ -1245,8 +1319,10 @@ impl Lexer {
     fn next_segment(&mut self) {
         self.finish();
         self.segment += 1;
+        self.from = self.out.len();
         self.started = false;
         self.target = None;
+        self.delimiter = None;
         self.stdin = false;
         self.inline = false;
     }
@@ -1259,9 +1335,8 @@ impl Lexer {
         if (inline && self.inline) || (!inline && self.stdin) {
             return;
         }
-        let segment = self.segment;
         let mark = |w: &mut CommandWord| if inline { w.inline = true } else { w.stdin = true };
-        self.out.iter_mut().rev().take_while(|w| w.segment == segment).for_each(mark);
+        self.out[self.from..].iter_mut().for_each(mark);
         if inline {
             self.inline = true;
         } else {
@@ -1277,7 +1352,12 @@ impl Lexer {
             // A quoted delimiter leaves the body as written.
             self.shape.push(format!("d{}:{}", u8::from(w.quoted), w.pattern));
             self.heredocs.push((crate::talk_guard::unescape(&w.pattern), dash));
-            return;
+            if !self.data {
+                return;
+            }
+            // In a body, what follows `<<` may be no delimiter (`x << 2`,
+            // `files << 'a'` in Ruby), so it is a word of the body too.
+            self.target = Some(false);
         }
         self.shape.push(format!("w{}", w.pattern));
         let target = self.target.take();
@@ -1329,11 +1409,18 @@ impl Lexer {
                 return;
             }
             ('<', Some('<')) => {
-                self.feeds(true);
+                // A body's `<<` feeds nothing of the line that opened it.
+                if !self.data {
+                    self.feeds(true);
+                }
                 self.i += 1;
                 if self.peek() == Some('<') {
                     self.i += 1;
-                    self.here_string = true;
+                    if self.data {
+                        self.target = Some(false);
+                    } else {
+                        self.here_string = true;
+                    }
                 } else {
                     let dash = self.peek() == Some('-');
                     self.i += usize::from(dash);
@@ -1488,25 +1575,73 @@ impl Lexer {
     }
 
     /// The bodies of the here-documents the line just opened, as `Data`.
+    ///
+    /// Each line of a body is a segment of its own, numbered on from the
+    /// last, and so is the command after them (#1874). Only the first line of
+    /// the first body shares a number: the one of the last command on the
+    /// line that opened it. So no line of a body is read as another
+    /// command's.
+    ///
+    /// In a body, `<<` opens a here-document only when its end line follows:
+    /// a program a body holds has other uses for `<<` (`std::cout << x`).
     fn bodies(&mut self) {
+        let mut segment = self.segment + usize::from(self.data);
         for (delimiter, dash) in std::mem::take(&mut self.heredocs) {
+            if self.data {
+                if !self.ends(&delimiter, dash) {
+                    continue;
+                }
+                if self.depth >= MAX_HERE_DOC_NESTING {
+                    self.deep = true;
+                    continue;
+                }
+            }
+            let start = self.i;
+            let mut end = self.s.len();
             let mut body = String::new();
             while self.i < self.s.len() {
-                let end = (self.i..self.s.len()).find(|&j| self.s[j] == '\n').unwrap_or(self.s.len());
-                let text: String = self.s[self.i..end].iter().collect();
-                self.i = (end + 1).min(self.s.len());
+                let (text, next) = self.line(self.i);
+                let at = std::mem::replace(&mut self.i, next);
                 if (if dash { text.trim_start_matches('\t') } else { text.as_str() }) == delimiter {
+                    end = at;
                     break;
                 }
                 body.push_str(&text);
                 body.push('\n');
             }
-            let mut sub = Lexer { s: body.chars().collect(), data: true, segment: self.segment, ..Lexer::default() };
+            let mut sub = Lexer { s: body.chars().collect(), data: true, depth: self.depth + 1, segment, ..Lexer::default() };
             sub.run();
-            self.opaque |= sub.opaque;
+            self.docs.push((start, end, self.i));
+            self.opaque |= sub.opaque || sub.deep;
+            self.deep |= sub.deep;
             self.shape.push(format!("h{body}"));
+            // Past the body's last word (an open quote takes the newline
+            // that would end its line); the next command's number is this.
+            segment = sub.out.last().map_or(sub.segment, |w| sub.segment.max(w.segment + 1));
+            self.segment = self.segment.max(segment.saturating_sub(1));
             self.out.extend(sub.out);
         }
+    }
+
+    /// The line at `at`, without its newline, and where the next one starts.
+    fn line(&self, at: usize) -> (String, usize) {
+        let end = (at..self.s.len()).find(|&j| self.s[j] == '\n').unwrap_or(self.s.len());
+        (self.s[at..end].iter().collect(), (end + 1).min(self.s.len()))
+    }
+
+    /// Whether a line from here on ends a here-document `delimiter` opens.
+    fn ends(&mut self, delimiter: &str, dash: bool) -> bool {
+        if self.lines.is_none() {
+            let (mut lines, mut at) = (std::collections::HashMap::new(), 0);
+            while at < self.s.len() {
+                let (text, next) = self.line(at);
+                lines.insert((true, text.trim_start_matches('\t').to_string()), at);
+                lines.insert((false, text), at);
+                at = next;
+            }
+            self.lines = Some(lines);
+        }
+        self.lines.as_ref().and_then(|l| l.get(&(dash, delimiter.to_string()))).is_some_and(|&at| at >= self.i)
     }
 }
 
@@ -10872,6 +11007,52 @@ mod tests {
         );
         assert_eq!(here("cat $PWD/$X '$PWD'/a $PWDX/a $(pwd; ls)/a $(/bin/pwd)/a"), [None::<String>, None, None, None, None, None]);
         assert_eq!(here("cat '*'$PWD"), [None, Some(format!("\\*{m}"))]);
+    }
+
+    /// Each line of a here-document's body is a segment of its own, numbered
+    /// on from the last, and so is the command after it (#1874); in a body,
+    /// `<<` opens one only when its end line follows.
+    #[test]
+    fn here_document_bodies_are_numbered_apart_from_every_command() {
+        use WordRole::*;
+        let words = |line: &str| command_words(line).into_iter().map(|w| (w.role, w.segment, w.word)).collect::<Vec<_>>();
+        let want = |v: &[(WordRole, usize, &str)]| v.iter().map(|(r, s, w)| (*r, *s, w.to_string())).collect::<Vec<_>>();
+        assert_eq!(
+            words("cat; zip <<A <<B\nx\ny\nA\nz\nB\nls"),
+            want(&[(Program, 0, "cat"), (Program, 1, "zip"), (Data, 1, "x"), (Data, 2, "y"), (Data, 3, "z"), (Program, 4, "ls")])
+        );
+        assert_eq!(words("cat <<E\nx << 2; y\nz\nE\nls"), want(&[(Program, 0, "cat"), (Data, 0, "x"), (Data, 0, "2"), (Data, 1, "y"), (Data, 2, "z"), (Program, 3, "ls")]));
+        // One written in a body is read as one: its lines are apart too.
+        assert_eq!(
+            words("sh <<E\ncat <<F\nit's\nF\ny 'z'\nE\nls"),
+            want(&[(Program, 0, "sh"), (Data, 0, "cat"), (Data, 0, "F"), (Data, 1, "its\n"), (Data, 2, "y"), (Data, 2, "z"), (Program, 3, "ls")])
+        );
+        // A `<<` with nothing after it on its line names no delimiter.
+        assert_eq!(words("cat <<\nls"), want(&[(Program, 0, "cat"), (Program, 1, "ls")]));
+        // Only the command's own words read what it is given on its input.
+        let inline = |line: &str| command_words(line).into_iter().filter(|w| w.inline).map(|w| w.word).collect::<Vec<_>>();
+        assert_eq!(inline("cat <<E\nx\ny <<< z\nE\nsort <<F\nw\nF"), ["cat", "sort"]);
+        let nested = |n: usize| (0..n).map(|k| format!("cat <<E{k}\n")).chain((0..n).rev().map(|k| format!("E{k}\n"))).collect::<String>();
+        assert!(command_words_within(&nested(MAX_HERE_DOC_NESTING)).1);
+        let (read, whole) = command_words_within(&nested(MAX_HERE_DOC_NESTING + 1));
+        assert!(!whole && read.iter().filter(|w| w.word == "cat").count() == MAX_HERE_DOC_NESTING + 1, "past it, still read as text");
+        assert_eq!(command_key(&nested(MAX_HERE_DOC_NESTING + 1)), None);
+    }
+
+    /// What a body leaves open (a backtick, a `$(`) ends with it (#1874).
+    #[test]
+    fn a_here_documents_body_hides_no_command_after_it() {
+        let (outside, bodies) = split_bodies("cat <<A <<-B; ls\n`\nA\n\tx\n\tB\necho `date`");
+        assert_eq!((outside.as_ref(), bodies.as_slice()), ("cat <<A <<-B; ls\necho `date`", ["`\n".to_string(), "\tx\n".to_string()].as_slice()));
+        for body in ["`", "$(", "x `", "$(a"] {
+            let line = format!("cat <<'E'\n{body}\nE\necho `rm -rf x`");
+            assert_eq!(nested_commands(&line)[0], "rm -rf x", "{body}");
+            assert_eq!(own_commands(&line), Ok(vec!["rm -rf x".to_string(), line.clone()]), "{body}");
+        }
+        // A body's own are read after the line's.
+        assert_eq!(nested_commands("cat <<E\n$(a)\nE\necho $(b)"), ["b", "a"]);
+        let many = format!("cat <<E\n{}\nE\necho $(b)", "`a` ".repeat(MAX_NESTED_COMMANDS + 1));
+        assert!(each_command(&many, |_| None::<()>).is_err() && own_commands(&many).is_ok_and(|own| own[0] == "b"));
     }
 
     #[test]
