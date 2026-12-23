@@ -99,7 +99,7 @@ export function repoHooksSkippedLine(notice: RepoHooksNotice): string {
  *  the line, and its tooltip. */
 export const REPO_HOOKS_UNREADABLE_LINE = "Can't preview this repo's hooks. Each fire checks them in its checkout first.";
 export const REPO_HOOKS_UNREADABLE_TITLE =
-  "Octopush can't read this Routine's repo hooks in full before it fires: a file over 1 MB, not UTF-8 or not valid JSON, a setting it doesn't know that may run a command, a link that leaves the repository or can't be followed, a linked skill, command or agent with hooks or MCP servers in its frontmatter, more skills, folders or files than it reads, a file name that isn't UTF-8, two names told apart only by letter case, or a repository with no commit yet. Each fire reads them in the checkout it runs in, and skips if it can't read them or they run anything you haven't approved.";
+  "Octopush can't read this Routine's repo hooks in full before it fires: a file over 1 MB, not UTF-8 or not valid JSON, a setting it doesn't know that may run a command, a link that leaves the repository or can't be followed, a linked skill, command or agent with hooks or MCP servers in its frontmatter, more skills, shell commands, folders or files than it reads, links that take too long to follow, a file name that isn't UTF-8, two names told apart only by letter case, or a repository with no commit yet. Each fire reads them in the checkout it runs in, and skips if it can't read them or they run anything you haven't approved.";
 
 /** A Routine's `lastOutcome` when its fire skipped on repo hooks it couldn't
  *  read (#1620; `routines::HOOKS_UNREADABLE_PREFIX` in Rust), then why. */
@@ -138,10 +138,12 @@ const COMMAND_SETTING_WORDS: Record<string, string> = {
   env: "Sets environment variables",
 };
 
-/** One row per entry, mono: "PreToolUse Bash · ./scripts/guard.sh",
- *  "Runs as the skill loads · /deploy · git status --short" (a fenced
- *  block's lines joined by "; "; a skill linked inside the repo adds
- *  "· read from .agents/skills/deploy/SKILL.md" before the command, #1899),
+/** One row per entry, mono, on one line (the line breaks of what runs, such
+ *  as a fenced block's, become "; "; a name's come written out from Rust):
+ *  "PreToolUse Bash · ./scripts/guard.sh",
+ *  "Runs as the skill loads · /deploy · git status --short" (a skill linked
+ *  inside the repo adds "· read from .agents/skills/deploy/SKILL.md" before
+ *  the command, #1899),
  *  "Gets the API key with · ./key.sh", "Claude Code may load
  *  .claude/skills/deploy, which Octopush didn't read: it is a link that
  *  leads outside this worktree". */
@@ -150,11 +152,11 @@ export function repoHooksItems(notice: RepoHooksNotice): string[] {
     ...notice.hooks.map((h) => `${h.event}${h.matcher ? ` ${h.matcher}` : ""} · ${h.runs}`),
     ...notice.servers.map((s) => `MCP ${s.name} · ${s.runs}`),
     ...notice.skillShells.map(
-      (s) => `Runs as the skill loads · /${s.skill}${s.from ? ` · read from ${s.from}` : ""} · ${s.command.split("\n").join("; ")}`,
+      (s) => `Runs as the skill loads · /${s.skill}${s.from ? ` · read from ${s.from}` : ""} · ${s.command}`,
     ),
     ...commandSettings(notice).map((s) => `${COMMAND_SETTING_WORDS[s.key] ?? s.key} · ${s.runs}`),
     ...(notice.unread ?? []).map((u) => `Claude Code may load ${u.path}, which Octopush didn't read: it ${u.why}`),
-  ];
+  ].map((row) => row.split("\n").join("; "));
 }
 
 /** The heading over the files Claude Code won't load (`notice.wontLoad`),

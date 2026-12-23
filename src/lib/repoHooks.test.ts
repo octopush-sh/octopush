@@ -202,6 +202,21 @@ describe("repoHooksItems", () => {
     ]);
   });
 
+  it("keeps every entry on one row", () => {
+    const rows = repoHooksItems({
+      ...notice(
+        [{ event: "Stop", matcher: "a\nb", kind: "command", runs: "say one\nsay two" }],
+        [{ name: "db", runs: "npx\ndb" }],
+        [{ skill: "deploy", command: "one\ntwo", from: "x\ny" }],
+      ),
+      commandSettings: [{ key: "env", runs: "A=1\n2" }],
+      unread: [{ path: "p\nq", why: "is over 1 MB" }],
+    });
+    expect(rows).toHaveLength(5);
+    expect(rows.join("")).not.toContain("\n");
+    expect(rows[0]).toBe("Stop a; b · say one; say two");
+  });
+
   it("names where a skill linked inside the repo was read from (#1899)", () => {
     expect(
       repoHooksItems(notice([], [], [

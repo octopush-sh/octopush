@@ -10720,12 +10720,12 @@ pub fn repo_hooks_notice_for(
 /// committed `.claude/settings.json` and `.mcp.json` run in a Claude Code
 /// stage, and whether the user approved them for its project. Read-only;
 /// `None` when they run nothing or are missing or malformed. Config that
-/// can't be read in time (`repo_hooks::bounded`) says so instead.
+/// can't be read whole in time (`repo_hooks::read_within`) says so, beside
+/// what was read.
 #[tauri::command]
 pub async fn repo_hooks_notice(state: State<'_, AppState>, workspace_path: String) -> AppResult<Option<RepoHooksNotice>> {
-    let path = workspace_path.clone();
-    let read = crate::repo_hooks::bounded(crate::repo_hooks::READ_BOUND, move || Ok(crate::repo_hooks::read(std::path::Path::new(&path))));
-    let Some(hooks) = read.await.unwrap_or_else(crate::repo_hooks::RepoHooks::not_read) else { return Ok(None) };
+    let read = crate::repo_hooks::read_within(workspace_path.clone().into(), crate::repo_hooks::READ_BOUND);
+    let Some(hooks) = read.await else { return Ok(None) };
     let db = state.db.lock();
     let project_id = db.project_id_for_worktree(&workspace_path)?;
     repo_hooks_notice_for(&db, hooks, project_id).map(Some)
@@ -10815,7 +10815,7 @@ pub fn repo_hooks_targets(db: &crate::db::Db, project_ids: Option<Vec<String>>) 
 }
 
 /// What each target's hooks run, each source read once: a project's own
-/// checkout as the launcher reads it (`repo_hooks::read`), a Routine's as
+/// checkout as the launcher reads it (`repo_hooks::read_within`), a Routine's as
 /// its fire does (`HooksSource::read`, failing closed), or the Routine's
 /// recorded skip instead. The sources are read side by side, each within a
 /// bound (`repo_hooks::read_each`), so one repository's config can't keep
@@ -10829,9 +10829,12 @@ pub async fn read_repo_hooks_targets(targets: Vec<RepoHooksTarget>) -> Vec<(Repo
             sources.push(key(t));
         }
     }
-    let read = crate::repo_hooks::read_each(sources.clone(), crate::repo_hooks::READ_BOUND, |(source, for_routine)| match &source {
-        HooksSource::Checkout(path) if !for_routine => Ok(crate::repo_hooks::read(std::path::Path::new(path))),
-        source => source.read(),
+    let read = crate::repo_hooks::read_each(sources.clone(), |(source, for_routine)| async move {
+        let bound = crate::repo_hooks::READ_BOUND;
+        match source {
+            HooksSource::Checkout(path) if !for_routine => Ok(crate::repo_hooks::read_within(path.into(), bound).await),
+            source => crate::repo_hooks::bounded(bound, move || source.read()).await,
+        }
     })
     .await;
     targets

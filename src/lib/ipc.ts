@@ -2953,7 +2953,9 @@ export interface CodexTrustNote {
 
 /** What a worktree's committed `.claude/settings.json` (hooks, status line),
  *  `.mcp.json` (servers) and skills and commands (inline shell commands) run
- *  in a Claude Code stage (`commands::repo_hooks_notice`). */
+ *  in a Claude Code stage (`commands::repo_hooks_notice`). Characters that
+ *  could hide or reorder text come written as code points (`\u{202e}`), a
+ *  name's line breaks too; the line breaks of what runs come as they are. */
 export interface RepoHooksNotice {
   hooks: { event: string; matcher: string | null; kind: "command" | "http" | "mcp_tool" | "status_line"; runs: string }[];
   servers: { name: string; runs: string }[];
@@ -2973,7 +2975,8 @@ export interface RepoHooksNotice {
    *  leads outside this worktree"). */
   unread?: { path: string; why: string }[];
   /** Why Octopush stopped before it had read every skill, command and agent
-   *  ("there are more than 1000 folders in …"). */
+   *  ("there are more than 1000 folders in …", "reading them took more than
+   *  5 s"); the entries it had read are listed all the same. */
   incomplete?: string;
   /** SHA-256 over the canonical JSON of every entry. */
   hash: string;

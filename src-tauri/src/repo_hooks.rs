@@ -23,11 +23,11 @@
 //! agent it doesn't read is listed; a Routine's fire reads with
 //! [`read_strict`], which fails closed on all of those instead. A link among
 //! the skills, commands and agents is followed only inside the repository
-//! (#1899), and one walk opens a bounded number of folders, entries and
-//! bytes ([`Walk`]). A leading byte order mark is skipped, as Claude Code
-//! skips it. The hash covers each entry's raw JSON, canonicalised (object
-//! keys sorted), so it ignores key order and formatting but changes whenever
-//! an entry does.
+//! (#1899), and one walk opens, for a bounded time, a bounded number of
+//! folders, entries and bytes ([`Walk`]). A leading byte order mark is
+//! skipped, as Claude Code skips it. The hash covers each entry's raw JSON,
+//! canonicalised (object keys sorted), so it ignores key order and formatting
+//! but changes whenever an entry does.
 
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -36,6 +36,8 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Files bigger than this are not read.
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -53,6 +55,14 @@ const MAX_COMMAND_DEPTH: usize = 8;
 const MAX_FOLDERS: usize = 1000;
 const MAX_ENTRIES: usize = 10_000;
 const MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
+
+/// At most this many skill shell commands are listed, over every file read:
+/// a small file can hold hundreds of thousands of them.
+const MAX_SHELL_COMMANDS: usize = 2000;
+
+/// How long one walk may take ([`Files::late`]). An ordinary one takes
+/// milliseconds; links can make each path take thousands of steps to open.
+const WALK_BOUND: Duration = Duration::from_secs(5);
 
 /// How many entries a lenient walk lists as unread before it stops.
 const MAX_UNREAD: usize = 200;
@@ -180,11 +190,43 @@ impl RepoHooks {
             || !self.unread.is_empty()
     }
 
-    /// The config of a checkout that couldn't be read at all (`why`, a
-    /// sentence).
-    pub fn not_read(why: String) -> Option<Self> {
-        assemble(&Texts { incomplete: Some(why), ..Texts::default() })
+    /// Itself with every string as its row shows it: names by [`shown`],
+    /// and hidden characters in what runs written as code points, its line
+    /// breaks kept. The hash is of what was read.
+    fn into_shown(mut self) -> Self {
+        let visible = crate::crew::escape_hidden;
+        for h in &mut self.hooks {
+            h.event = shown(&h.event);
+            h.matcher = h.matcher.as_deref().map(shown);
+            h.runs = visible(&h.runs);
+        }
+        for s in &mut self.servers {
+            s.name = shown(&s.name);
+            s.runs = visible(&s.runs);
+        }
+        for s in &mut self.command_settings {
+            s.runs = visible(&s.runs);
+        }
+        for s in &mut self.skill_shells {
+            s.skill = shown(&s.skill);
+            s.from = s.from.as_deref().map(shown);
+            s.command = visible(&s.command);
+        }
+        for u in &mut self.unread {
+            u.path = shown(&u.path);
+        }
+        for path in &mut self.wont_load {
+            *path = shown(path);
+        }
+        self
     }
+}
+
+/// `name` (a file's or folder's, or a sentence that has one) on one line,
+/// each character that could hide or reorder it, or break its line, written
+/// as its code point (`\u{202e}`).
+fn shown(name: &str) -> String {
+    crate::crew::escape_hidden(name).replace('\n', "\\u{a}").replace('\t', "\\u{9}")
 }
 
 /// `text` without a leading byte order mark, which Claude Code skips.
@@ -405,49 +447,42 @@ pub fn with_wont_load(
     skills: &[(String, String)],
     wont_load: Vec<String>,
 ) -> Option<RepoHooks> {
-    let skills = skills.iter().map(|(name, text)| (name.clone(), text.clone(), None)).collect();
-    assemble(&Texts { settings: settings.to_string(), mcp: mcp.to_string(), skills, wont_load, ..Texts::default() })
+    let skills = skills
+        .iter()
+        .flat_map(|(name, text)| {
+            parse_skill_shell(text)
+                .into_iter()
+                .map(|command| RepoSkillShell { skill: name.clone(), command, from: None })
+        })
+        .collect();
+    let own = Own { settings: settings.to_string(), mcp: mcp.to_string(), local: None };
+    assemble(&own, Walked { shells: skills, wont_load, ..Walked::default() })
 }
 
-/// The texts Claude Code loads from a checkout, as [`assemble`] reads them.
-#[derive(Default)]
-struct Texts {
+/// The settings and MCP texts Claude Code loads from a checkout. They are
+/// read before the rest, which can take long or stop early.
+#[derive(Clone, Default)]
+struct Own {
     settings: String,
     /// `.claude/settings.local.json`, only when git tracks it.
     local: Option<String>,
     mcp: String,
-    /// `(skill name, file text, where a link led)`, in the order to list them.
-    skills: Vec<(String, String, Option<String>)>,
-    wont_load: Vec<String>,
-    unread: Vec<NotRead>,
-    incomplete: Option<String>,
 }
 
-/// What `texts` run, hashed. A repo without a tracked local settings file,
-/// command settings, skill shell commands or anything unread hashes as
-/// before them. Pure.
-fn assemble(texts: &Texts) -> Option<RepoHooks> {
-    let (mut hooks, hook_raw): (Vec<_>, Vec<_>) = parse_settings(&texts.settings).into_iter().unzip();
-    let local = texts.local.as_deref().unwrap_or_default();
+/// What `own` and the files `walked` run, hashed. A repo without a tracked
+/// local settings file, command settings, skill shell commands or anything
+/// unread hashes as before them. Pure.
+fn assemble(own: &Own, walked: Walked) -> Option<RepoHooks> {
+    let (mut hooks, hook_raw): (Vec<_>, Vec<_>) = parse_settings(&own.settings).into_iter().unzip();
+    let local = own.local.as_deref().unwrap_or_default();
     let (local_hooks, local_raw): (Vec<_>, Vec<_>) = parse_settings(local).into_iter().unzip();
     hooks.extend(local_hooks);
-    let (servers, server_raw): (Vec<_>, Vec<_>) = parse_mcp(&texts.mcp).into_iter().unzip();
-    let (command_settings, setting_raw): (Vec<_>, Vec<_>) = parse_command_settings(&texts.settings)
+    let (servers, server_raw): (Vec<_>, Vec<_>) = parse_mcp(&own.mcp).into_iter().unzip();
+    let (command_settings, setting_raw): (Vec<_>, Vec<_>) = parse_command_settings(&own.settings)
         .into_iter()
         .chain(parse_command_settings(local).into_iter().map(|(s, raw)| (s, serde_json::json!({ "local": raw }))))
         .unzip();
-    let skill_shells: Vec<RepoSkillShell> = texts
-        .skills
-        .iter()
-        .flat_map(|(skill, text, from)| {
-            parse_skill_shell(text)
-                .into_iter()
-                .map(|command| RepoSkillShell { skill: skill.clone(), command, from: from.clone() })
-        })
-        .collect();
-    let wont_load = texts.wont_load.clone();
-    let unread: Vec<RepoUnread> = texts.unread.iter().map(|u| RepoUnread { path: u.path.clone(), why: u.why.clone() }).collect();
-    let incomplete = texts.incomplete.clone();
+    let Walked { shells: skill_shells, wont_load, unread, incomplete, .. } = walked;
     let nothing = hooks.is_empty() && servers.is_empty() && skill_shells.is_empty() && command_settings.is_empty();
     if nothing && wont_load.is_empty() && unread.is_empty() && incomplete.is_none() {
         return None;
@@ -465,14 +500,15 @@ fn assemble(texts: &Texts) -> Option<RepoHooks> {
         covered["commandSettings"] = Value::Array(setting_raw);
     }
     if !unread.is_empty() {
-        covered["unread"] = texts.unread.iter().map(|u| serde_json::json!({ "path": u.path, "seen": u.seen })).collect();
+        covered["unread"] = unread.iter().map(|u| serde_json::json!({ "path": u.path, "seen": u.seen })).collect();
     }
     if incomplete.is_some() {
         covered["incomplete"] = Value::Bool(true);
     }
     let canonical = canonical_json(&covered);
     let hash: String = Sha256::digest(canonical.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
-    Some(RepoHooks { hooks, servers, command_settings, skill_shells, unread, incomplete, hash, wont_load })
+    let unread = unread.into_iter().map(|u| RepoUnread { path: u.path, why: u.why }).collect();
+    Some(RepoHooks { hooks, servers, command_settings, skill_shells, unread, incomplete, hash, wont_load }.into_shown())
 }
 
 fn read_small(path: &Path) -> String {
@@ -530,7 +566,6 @@ struct Found {
     /// Where it is under the root.
     real: PathBuf,
     dir: bool,
-    file: bool,
 }
 
 /// Where [`Walk`] reads from: a checkout ([`Checkout`]), or a commit before
@@ -539,6 +574,9 @@ struct Found {
 /// relative and stays inside the repository, so a preview reads what the
 /// fire will.
 trait Files {
+    /// Whether its time to read is over ([`WALK_BOUND`]). Each step along a
+    /// path checks it too, and then fails with [`took_over`].
+    fn late(&self) -> bool;
     /// What `path` opens; `None` when nothing is there.
     fn find(&self, path: &str) -> Result<Option<Found>, NotRead>;
     /// The names in the folder `path` opened (`found`), in order: `None` for
@@ -558,6 +596,7 @@ trait Files {
 /// folder to it.
 struct Checkout {
     root: PathBuf,
+    until: Instant,
 }
 
 /// Whether `e` says nothing is at a path.
@@ -567,9 +606,12 @@ fn absent(e: &std::io::Error) -> bool {
 
 impl Checkout {
     /// `worktree`, itself when it can't be resolved (then nothing under it
-    /// is there).
-    fn of(worktree: &Path) -> Self {
-        Self { root: std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf()) }
+    /// is there), to be read `within` a time from now.
+    fn of(worktree: &Path, within: Duration) -> Self {
+        Self {
+            root: std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf()),
+            until: Instant::now() + within,
+        }
     }
 
     /// Where `path` is under the root, each link on its way read and
@@ -577,7 +619,8 @@ impl Checkout {
     /// refused when it points by an absolute path (another checkout of the
     /// repository has nothing there), goes up out of the root, leads into a
     /// `.git` folder, or is one of more than [`MAX_LINKS`]. `None` when
-    /// nothing is there (a link to nothing).
+    /// nothing is there (a link to nothing). A `.git` no link leads to is a
+    /// folder like any other: `.claude/skills` can be a clone of its own.
     fn resolve(&self, path: &str) -> Result<Option<PathBuf>, NotRead> {
         let is_link = std::fs::symlink_metadata(self.root.join(path)).is_ok_and(|m| m.file_type().is_symlink());
         let refuse = |why: &str, seen: &str| NotRead {
@@ -590,13 +633,16 @@ impl Checkout {
         let mut pending: VecDeque<Option<OsString>> = path.split('/').filter(|p| !p.is_empty()).map(|p| Some(p.into())).collect();
         let (mut real, mut links, mut target) = (PathBuf::new(), 0, String::new());
         while let Some(part) = pending.pop_front() {
+            if self.late() {
+                return Err(NotRead::sentence(took_over(WALK_BOUND)));
+            }
             let Some(part) = part else {
                 if !real.pop() {
                     return Err(refuse("leads outside this worktree", &target));
                 }
                 continue;
             };
-            if crate::name_fold::fold(&part.to_string_lossy()) == ".git" {
+            if links > 0 && crate::name_fold::fold(&part.to_string_lossy()) == ".git" {
                 return Err(refuse("leads into .git", &target));
             }
             let at = self.root.join(&real).join(&part);
@@ -648,10 +694,14 @@ impl Checkout {
 }
 
 impl Files for Checkout {
+    fn late(&self) -> bool {
+        Instant::now() >= self.until
+    }
+
     fn find(&self, path: &str) -> Result<Option<Found>, NotRead> {
         let Some(real) = self.resolve(path)? else { return Ok(None) };
         match std::fs::symlink_metadata(self.root.join(&real)) {
-            Ok(m) => Ok(Some(Found { real, dir: m.is_dir(), file: m.is_file() })),
+            Ok(m) => Ok(Some(Found { real, dir: m.is_dir() })),
             Err(e) if absent(&e) => Ok(None),
             Err(e) => Err(NotRead::io(path, &e)),
         }
@@ -722,24 +772,32 @@ fn text_of(path: &str, bytes: Vec<u8>) -> Result<String, NotRead> {
 /// Routine can't be asked to approve yet (#1658), as a reason, and that front
 /// matter: hooks or MCP servers, which Claude Code runs. Only keys at the top
 /// level count. Frontmatter not plain enough to tell (quoted keys, braces, a
-/// tab, a line at the margin that is no `key:`) counts too. Pure.
+/// tab, a line at the margin that is no `key:`) counts too, as does one whose
+/// end isn't plain: an indented `---` before its closing line, or a character
+/// only some readers take for a line break. Pure.
 fn frontmatter_runs(text: &str) -> Option<(&'static str, String)> {
     const CANT_TELL: &str = "has frontmatter Octopush can't read, so it can't tell whether it runs anything";
-    let mut lines = strip_bom(text).trim_start().split(['\n', '\r']);
-    match lines.next()?.trim_end().strip_prefix("---") {
-        Some("") => {}
-        Some(rest) if rest.starts_with(char::is_whitespace) => return Some((CANT_TELL, rest.to_string())),
+    let blank = |c: char| c.is_whitespace() || c == '\u{feff}';
+    let mut lines = text.trim_start_matches(blank).split(['\n', '\r']);
+    match lines.next()?.strip_prefix("---") {
+        Some(rest) if rest.trim_matches(blank).is_empty() => {}
+        Some(rest) if rest.starts_with(blank) => return Some((CANT_TELL, rest.to_string())),
         _ => return None,
     }
     // To its closing line; without one, to the first `---` in any line.
     let rest: Vec<&str> = lines.collect();
-    let end = rest.iter().position(|l| l.trim() == "---").or_else(|| rest.iter().position(|l| l.contains("---")).map(|at| at + 1))?;
+    let closing = |l: &&str| l.trim_end_matches([' ', '\t']) == "---";
+    let end = rest.iter().position(closing).or_else(|| rest.iter().position(|l| l.contains("---")).map(|at| at + 1))?;
     let block = &rest[..end];
     let found = |why| Some((why, block.join("\n")));
+    let breaks = |c: char| (c.is_control() && c != '\t') || matches!(c, '\u{2028}' | '\u{2029}');
+    if block.iter().any(|l| l.contains(breaks) || l.trim_matches(blank) == "---") {
+        return found(CANT_TELL);
+    }
     let mut margin = None;
     for line in block {
         let body = line.trim_start_matches(' ');
-        if body.trim().is_empty() || body.starts_with('#') {
+        if body.trim_matches([' ', '\t']).is_empty() || body.starts_with('#') {
             continue;
         }
         let indent = line.len() - body.len();
@@ -760,20 +818,13 @@ fn frontmatter_runs(text: &str) -> Option<(&'static str, String)> {
     None
 }
 
-/// One skill or command file as read.
-struct SkillFile {
-    /// The skill's folder name, or the command's path under
-    /// `.claude/commands` without `.md`.
-    name: String,
-    text: String,
-    /// Where it is under the worktree, when a link led elsewhere.
-    from: Option<String>,
-}
-
 /// What a [`Walk`] read.
 #[derive(Default)]
 struct Walked {
-    skills: Vec<SkillFile>,
+    /// How many skill and command files it read.
+    skills: usize,
+    /// What they run, in the order to list it.
+    shells: Vec<RepoSkillShell>,
     /// The files whose frontmatter Claude Code won't load.
     wont_load: Vec<String>,
     unread: Vec<NotRead>,
@@ -796,8 +847,9 @@ enum Stop {
 ///
 /// Links can make a few folders into any number of paths, so the walk counts
 /// what it opens: [`MAX_FOLDERS`], [`MAX_ENTRIES`] and [`MAX_TOTAL_BYTES`]
-/// over all three, beside the caps on files and depth. A folder two links
-/// lead to is read for each, since each names other commands.
+/// over all three, beside the caps on files, commands and depth. A folder two
+/// links lead to is read for each, since each names other commands. It ends
+/// by itself once its time is over ([`WALK_BOUND`]), as at any other cap.
 struct Walk<'a> {
     files: &'a dyn Files,
     strict: bool,
@@ -819,8 +871,16 @@ impl<'a> Walk<'a> {
         Ok(walk.out)
     }
 
+    /// Stops a walk whose time is over.
+    fn in_time(&self) -> Result<(), Stop> {
+        if self.files.late() { Err(Stop::Cut(took_over(WALK_BOUND))) } else { Ok(()) }
+    }
+
     /// `result`, or, in a lenient walk, `None` with what isn't read noted.
     fn or<T>(&mut self, result: Result<T, NotRead>) -> Result<Option<T>, Stop> {
+        if result.is_err() {
+            self.in_time()?;
+        }
         match result {
             Ok(got) => Ok(Some(got)),
             Err(what) if self.strict => Err(Stop::NotRead(what)),
@@ -837,6 +897,7 @@ impl<'a> Walk<'a> {
     /// What `path` opens. `file`: Claude Code may read a file there, not
     /// only a folder, so a link to one counts too.
     fn found(&mut self, path: &str, file: bool) -> Result<Option<Found>, Stop> {
+        self.in_time()?;
         let found = self.files.find(path);
         if !file && found.as_ref().is_err_and(|e| e.link) && self.files.opens_a_file(path) {
             return Ok(None);
@@ -874,6 +935,7 @@ impl<'a> Walk<'a> {
     /// The text of the file `path` (empty when it isn't there, or a lenient
     /// walk can't read it), and where it is when a link led elsewhere.
     fn text(&mut self, path: &str) -> Result<(String, Option<String>), Stop> {
+        self.in_time()?;
         let read = self.files.text(path);
         let Some((text, real)) = self.or(read)?.flatten() else { return Ok((String::new(), None)) };
         self.count(&text)?;
@@ -894,14 +956,22 @@ impl<'a> Walk<'a> {
 
     /// Reads the skill or command `name` at `path`.
     fn file(&mut self, name: String, path: &str) -> Result<(), Stop> {
-        if self.out.skills.len() >= MAX_SKILL_FILES {
+        if self.out.skills >= MAX_SKILL_FILES {
             return Err(Stop::Cut(format!("there are more than {MAX_SKILL_FILES} skills and commands in .claude")));
         }
         let (text, from) = self.text(path)?;
         if crate::skills::over_cli_frontmatter_limit(&text) {
             self.out.wont_load.push(path.to_string());
         }
-        self.out.skills.push(SkillFile { name, text, from });
+        self.out.skills += 1;
+        let (commands, left) = (parse_skill_shell(&text), MAX_SHELL_COMMANDS - self.out.shells.len());
+        let more = commands.len() > left;
+        self.out.shells.extend(
+            commands.into_iter().take(left).map(|command| RepoSkillShell { skill: name.clone(), command, from: from.clone() }),
+        );
+        if more {
+            return Err(Stop::Cut(format!("the skills and commands in .claude run more than {MAX_SHELL_COMMANDS} shell commands")));
+        }
         Ok(())
     }
 
@@ -935,7 +1005,8 @@ impl<'a> Walk<'a> {
                 } else {
                     self.commands(&format!("{prefix}{name}/"), depth + 1)?;
                 }
-            } else if let Some(stem) = md.filter(|_| found.file) {
+            } else if let Some(stem) = md {
+                // Anything else than a file there can't be read, and says so.
                 self.file(format!("{prefix}{stem}"), &path)?;
             }
         }
@@ -951,7 +1022,7 @@ impl<'a> Walk<'a> {
         let mut read = 0;
         for name in names.iter().filter(|n| Path::new(n).extension().is_some_and(|x| x == "md")) {
             let path = format!(".claude/agents/{name}");
-            let Some(found) = self.found(&path, true)?.filter(|f| f.file) else { continue };
+            let Some(found) = self.found(&path, true)?.filter(|f| !f.dir) else { continue };
             let linked = found.real != Path::new(&path);
             read += 1;
             if read > MAX_SKILL_FILES {
@@ -977,17 +1048,8 @@ impl<'a> Walk<'a> {
 
 /// What the config runs: the settings and `.mcp.json` texts already read,
 /// and what a [`Walk`] over `files` finds.
-fn config(files: &dyn Files, strict: bool, settings: String, local: Option<String>, mcp: String) -> Result<Option<RepoHooks>, Unreadable> {
-    let walked = Walk::read(files, strict)?;
-    Ok(assemble(&Texts {
-        settings,
-        local,
-        mcp,
-        skills: walked.skills.into_iter().map(|f| (f.name, f.text, f.from)).collect(),
-        wont_load: walked.wont_load,
-        unread: walked.unread,
-        incomplete: walked.incomplete,
-    }))
+fn config(files: &dyn Files, strict: bool, own: &Own) -> Result<Option<RepoHooks>, Unreadable> {
+    Ok(assemble(own, Walk::read(files, strict)?))
 }
 
 /// Whether `.claude/settings.local.json` in the checkout at `worktree` came
@@ -1042,15 +1104,24 @@ fn tracks_local_settings(worktree: &Path) -> Result<bool, Unreadable> {
 /// a settings or `.mcp.json` file it can't read reads as empty (see
 /// [`read_strict`]); a skill, command or agent it doesn't read, a link it
 /// won't follow included, is listed ([`RepoHooks::unread`]), and past a cap
-/// of [`Walk`]'s it says so ([`RepoHooks::incomplete`]). Blocking.
+/// of [`Walk`]'s, or its time, it says so ([`RepoHooks::incomplete`]) beside
+/// what it had read. Blocking.
 pub fn read(worktree: &Path) -> Option<RepoHooks> {
+    lenient(worktree, WALK_BOUND, |_| {})
+}
+
+/// [`read`] with a walk of at most `within`, handing the settings and MCP
+/// texts to `keep` before it starts.
+fn lenient(worktree: &Path, within: Duration, keep: impl FnOnce(&Own)) -> Option<RepoHooks> {
     let local = tracks_local_settings(worktree)
         .unwrap_or(false)
         .then(|| read_small(&worktree.join(crate::agent_adapter::LOCAL_SETTINGS_FILE)));
     let settings = read_small(&worktree.join(".claude").join("settings.json"));
     let mcp = read_small(&worktree.join(".mcp.json"));
+    let own = Own { settings, local, mcp };
+    keep(&own);
     // A lenient walk always ends with what it read.
-    config(&Checkout::of(worktree), false, settings, local, mcp).ok().flatten()
+    config(&Checkout::of(worktree, within), false, &own).ok().flatten()
 }
 
 /// [`read`] for a Routine's fire (#1620), which fails closed: [`Unreadable`]
@@ -1067,18 +1138,28 @@ pub fn read(worktree: &Path) -> Option<RepoHooks> {
 /// folder that changed while it was read; or not knowing whether git tracks
 /// `.claude/settings.local.json`. Blocking.
 pub fn read_strict(worktree: &Path) -> Result<Option<RepoHooks>, Unreadable> {
+    strict(worktree, WALK_BOUND).map_err(|why| shown(&why))
+}
+
+/// [`read_strict`] with a walk of at most `within`.
+fn strict(worktree: &Path, within: Duration) -> Result<Option<RepoHooks>, Unreadable> {
     let text = |rel: &str| strict_text(&worktree.join(rel), rel);
     let settings = strict_settings(".claude/settings.json", text(".claude/settings.json")?)?;
     let rel = crate::agent_adapter::LOCAL_SETTINGS_FILE;
     let local = if tracks_local_settings(worktree)? { Some(strict_settings(rel, text(rel)?)?) } else { None };
     let mcp = strict_json(".mcp.json", text(".mcp.json")?)?;
-    config(&Checkout::of(worktree), true, settings, local, mcp)
+    config(&Checkout::of(worktree, within), true, &Own { settings, local, mcp })
 }
 
-/// How long one repository's config may take to read ([`bounded`]). The
-/// caps keep an ordinary read far below it; a volume that doesn't answer
+/// How long one repository's config may take to read ([`bounded`]). A walk
+/// ends well before it ([`WALK_BOUND`]); a volume that doesn't answer
 /// reaches it.
-pub const READ_BOUND: std::time::Duration = std::time::Duration::from_secs(20);
+pub const READ_BOUND: Duration = Duration::from_secs(20);
+
+/// Why a read that took longer than `bound` isn't whole.
+fn took_over(bound: Duration) -> String {
+    format!("reading them took more than {} s", bound.as_secs())
+}
 
 /// What a strict read gives.
 pub type HooksRead = Result<Option<RepoHooks>, Unreadable>;
@@ -1086,19 +1167,39 @@ pub type HooksRead = Result<Option<RepoHooks>, Unreadable>;
 /// Run the blocking `read` on a thread of its own and wait at most `bound`
 /// for it: one that takes longer, or panics, is unreadable, so whoever asked
 /// always gets an answer. A thread past its bound still ends by itself.
-pub async fn bounded(bound: std::time::Duration, read: impl FnOnce() -> HooksRead + Send + 'static) -> HooksRead {
+pub async fn bounded(bound: Duration, read: impl FnOnce() -> HooksRead + Send + 'static) -> HooksRead {
     match tokio::time::timeout(bound, tokio::task::spawn_blocking(read)).await {
         Ok(Ok(read)) => read,
         Ok(Err(_)) => Err("Octopush couldn't finish reading them".into()),
-        Err(_) => Err(format!("reading them took more than {} s", bound.as_secs())),
+        Err(_) => Err(took_over(bound)),
     }
 }
 
-/// [`bounded`] for each of `sources`, side by side and in their order, so
-/// one repository can neither hold up the others nor take their answers with
-/// it.
-pub async fn read_each<S: Send + 'static>(sources: Vec<S>, bound: std::time::Duration, read: fn(S) -> HooksRead) -> Vec<HooksRead> {
-    futures_util::future::join_all(sources.into_iter().map(|source| bounded(bound, move || read(source)))).await
+/// [`read`] for the launcher and Readiness, [`bounded`]: one that can't be
+/// finished still gives what the settings and `.mcp.json` run, when those
+/// were read, and says why the rest isn't there ([`RepoHooks::incomplete`]).
+pub async fn read_within(worktree: PathBuf, bound: Duration) -> Option<RepoHooks> {
+    keeping_own(bound, move |keep| lenient(&worktree, WALK_BOUND, keep)).await
+}
+
+/// `read` [`bounded`], or what it handed to its argument before it was cut.
+async fn keeping_own(bound: Duration, read: impl FnOnce(&dyn Fn(&Own)) -> Option<RepoHooks> + Send + 'static) -> Option<RepoHooks> {
+    let kept = Arc::new(OnceLock::new());
+    let slot = Arc::clone(&kept);
+    let keep = move |own: &Own| {
+        slot.get_or_init(|| own.clone());
+    };
+    match bounded(bound, move || Ok(read(&keep))).await {
+        Ok(hooks) => hooks,
+        Err(why) => assemble(kept.get().unwrap_or(&Own::default()), Walked { incomplete: Some(why), ..Walked::default() }),
+    }
+}
+
+/// `read` (a [`bounded`] one) for each of `sources`, side by side and in
+/// their order, so one repository can neither hold up the others nor take
+/// their answers with it.
+pub async fn read_each<S, F: std::future::Future>(sources: Vec<S>, read: impl Fn(S) -> F) -> Vec<F::Output> {
+    futures_util::future::join_all(sources.into_iter().map(read)).await
 }
 
 /// The text of the settings or `.mcp.json` file at `path` (named `rel` in a
@@ -1191,14 +1292,16 @@ struct Entry {
 struct Commit<'r> {
     repo: &'r git2::Repository,
     root: git2::Oid,
+    until: Instant,
     /// The entries of each folder met so far: every path goes through the
     /// same few.
     folders: RefCell<HashMap<git2::Oid, Rc<Vec<Entry>>>>,
 }
 
 impl<'r> Commit<'r> {
-    fn of(repo: &'r git2::Repository, tree: &git2::Tree<'_>) -> Self {
-        Self { repo, root: tree.id(), folders: RefCell::default() }
+    /// To be read `within` a time from now.
+    fn of(repo: &'r git2::Repository, tree: &git2::Tree<'_>, within: Duration) -> Self {
+        Self { repo, root: tree.id(), until: Instant::now() + within, folders: RefCell::default() }
     }
 
     /// The entries of the folder `id`. Unreadable when a name isn't UTF-8.
@@ -1245,6 +1348,9 @@ impl<'r> Commit<'r> {
         let mut real = PathBuf::new();
         let mut links = 0;
         while let Some((part, in_link)) = pending.pop_front() {
+            if self.late() {
+                return Err(took_over(WALK_BOUND));
+            }
             match Path::new(&part).components().next() {
                 Some(Component::CurDir) => continue,
                 // `..`: a link's, since `path` has none.
@@ -1314,9 +1420,13 @@ impl<'r> Commit<'r> {
 }
 
 impl Files for Commit<'_> {
+    fn late(&self) -> bool {
+        Instant::now() >= self.until
+    }
+
     fn find(&self, path: &str) -> Result<Option<Found>, NotRead> {
         let found = self.at(path).map_err(NotRead::sentence)?;
-        Ok(found.map(|(mode, _, real)| Found { real, dir: mode == MODE_FOLDER, file: mode != MODE_FOLDER }))
+        Ok(found.map(|(mode, _, real)| Found { real, dir: mode == MODE_FOLDER }))
     }
 
     /// Unreadable when two names are one file on a case-insensitive volume.
@@ -1354,6 +1464,11 @@ impl Files for Commit<'_> {
 /// `git_ops::ensure_initial_commit`), a base it can't find, and anything
 /// [`Commit::at`] can't resolve. Blocking.
 pub fn read_at_commit(repo_path: &Path, base: &str) -> Result<Option<RepoHooks>, Unreadable> {
+    at_commit(repo_path, base, WALK_BOUND).map_err(|why| shown(&why))
+}
+
+/// [`read_at_commit`], its files read `within` a time.
+fn at_commit(repo_path: &Path, base: &str, within: Duration) -> Result<Option<RepoHooks>, Unreadable> {
     let repo = git2::Repository::open(repo_path).map_err(|_| "not a git repository".to_string())?;
     let head = repo.head().ok().and_then(|h| h.peel_to_tree().ok());
     if head.is_none_or(|t| t.is_empty()) {
@@ -1361,7 +1476,7 @@ pub fn read_at_commit(repo_path: &Path, base: &str) -> Result<Option<RepoHooks>,
     }
     let commit = base_commit(&repo, base).ok_or_else(|| format!("the base {} isn't found", base.trim()))?;
     let tree = commit.tree().map_err(|_| "can't read the base commit".to_string())?;
-    let files = Commit::of(&repo, &tree);
+    let files = Commit::of(&repo, &tree, within);
     let text = |rel: &str| files.file(rel).map(|f| f.map(|(text, _)| text));
     let mcp = strict_json(".mcp.json", text(".mcp.json")?)?;
     let settings = strict_settings(".claude/settings.json", text(".claude/settings.json")?)?;
@@ -1372,7 +1487,7 @@ pub fn read_at_commit(repo_path: &Path, base: &str) -> Result<Option<RepoHooks>,
         return Err(".claude is a link, so Octopush can't tell whether its settings.local.json came with the repository".into());
     }
     let local = local.map(|text| strict_settings(rel, Some(text))).transpose()?;
-    config(&files, true, settings, local, mcp)
+    config(&files, true, &Own { settings, local, mcp })
 }
 
 #[cfg(test)]
@@ -2260,7 +2375,7 @@ mod tests {
             std::fs::create_dir_all(wt.join(&path).parent().unwrap()).unwrap();
             symlink(target, wt.join(path)).unwrap();
         }
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let why = "there are more than 1000 folders in .claude's skills, commands and agents";
         assert_eq!(read_strict(wt), Err(why.into()));
         let got = read(wt).unwrap();
@@ -2272,7 +2387,10 @@ mod tests {
         };
         assert!(whole.incomplete.is_none() && whole.hash != got.hash);
         // That it is incomplete is part of the version by itself; why isn't.
-        let cut = |why: &str| assemble(&Texts { mcp: MCP.into(), incomplete: Some(why.into()), ..Texts::default() }).unwrap().hash;
+        let cut = |why: &str| {
+            let own = Own { mcp: MCP.into(), ..Own::default() };
+            assemble(&own, Walked { incomplete: Some(why.into()), ..Walked::default() }).unwrap().hash
+        };
         assert!(cut("a") == cut("b") && cut("a") != from_texts("", MCP).unwrap().hash);
 
         // The same in a commit, before any checkout.
@@ -2311,7 +2429,188 @@ mod tests {
         assert!(read_strict(wt).unwrap_err().starts_with("there are more than 10000 files and folders"));
         assert!(read(wt).unwrap().incomplete.is_some());
         // Generous for a debug build on a busy CI runner.
-        assert!(started.elapsed() < std::time::Duration::from_secs(60), "{:?}", started.elapsed());
+        assert!(started.elapsed() < Duration::from_secs(60), "{:?}", started.elapsed());
+    }
+
+    /// A thousand commands, each linked to one file through thirty links
+    /// that go in and out of a folder on their way: as `(path, target)`.
+    fn long_way() -> Vec<(String, String)> {
+        let mut links: Vec<(String, String)> = (0..1000).map(|i| (format!(".claude/commands/c{i:04}.md"), "../../.agents/h00".to_string())).collect();
+        links.extend((0..30).map(|i| (format!(".agents/h{i:02}"), format!("{}h{:02}", "d/../".repeat(190), i + 1))));
+        links
+    }
+
+    /// A walk ends by itself once its time is over, and so does the thread
+    /// it runs on. The hooks and servers are read before it: the launcher
+    /// shows them and says it stopped, also when the whole read is given up
+    /// on. A fire, and a preview, can't read the config.
+    #[tokio::test]
+    async fn a_walk_ends_once_its_time_is_over() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path();
+        put(wt, ".mcp.json", SERVER);
+        put(wt, ".claude/settings.json", STOP.as_bytes());
+        put(wt, ".agents/d/kept.txt", b"");
+        put(wt, ".agents/h30", b"!`ls`");
+        std::fs::create_dir_all(wt.join(".claude/commands")).unwrap();
+        for (path, target) in long_way() {
+            symlink(target, wt.join(path)).unwrap();
+        }
+        let ran = |h: &RepoHooks| (h.hooks[0].runs.clone(), h.servers[0].runs.clone());
+        let (own, late) = (("say done".to_string(), "npx db".to_string()), "reading them took more than 5 s");
+
+        let started = Instant::now();
+        let got = lenient(wt, Duration::from_millis(300), |_| {}).unwrap();
+        assert_eq!((ran(&got), got.incomplete.as_deref(), got.unread.len()), (own.clone(), Some(late), 0));
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        assert_eq!(strict(wt, Duration::from_millis(300)), Err(late.into()));
+        // Nor is one path followed to its end past that time.
+        assert!(Checkout::of(wt, Duration::ZERO).resolve(".claude/commands/c0000.md").is_err());
+        let got = lenient(wt, Duration::ZERO, |_| {}).unwrap();
+        assert_eq!((ran(&got), got.incomplete.as_deref()), (own.clone(), Some(late)));
+
+        // The whole read given up on before its walk ends.
+        let (started, path) = (Instant::now(), wt.to_path_buf());
+        let got = keeping_own(Duration::from_secs(2), move |keep| lenient(&path, Duration::from_secs(5), keep)).await.unwrap();
+        assert_eq!((ran(&got), got.incomplete.as_deref()), (own, Some("reading them took more than 2 s")));
+        assert!(got.skill_shells.is_empty() && started.elapsed() < Duration::from_millis(4_900), "{:?}", started.elapsed());
+        // Before it read anything, it says only that.
+        let got = keeping_own(Duration::from_millis(100), |_| {
+            std::thread::sleep(Duration::from_secs(1));
+            None
+        });
+        assert!(got.await.is_some_and(|h| h.incomplete.is_some() && !h.runs_something()));
+
+        // One that is read in time is what the plain reader gives.
+        let small = tempfile::tempdir().unwrap();
+        put(small.path(), ".claude/settings.json", STOP.as_bytes());
+        put(small.path(), ".claude/commands/run.md", b"!`ls`");
+        let got = read_within(small.path().into(), READ_BOUND).await;
+        assert!(got.is_some() && got == read(small.path()));
+
+        // The same in a commit, before any checkout.
+        let (tmp, repo) = sample_repo();
+        let links = long_way();
+        let mut files: Vec<(&[u8], i32, &[u8])> = links.iter().map(|(p, to)| (p.as_bytes(), MODE_LINK, to.as_bytes())).collect();
+        files.extend([(&b".agents/d/kept.txt"[..], FILE, &b""[..]), (b".agents/h30", FILE, b"!`ls`")]);
+        commit_files(&repo, "long", &files);
+        assert_eq!(at_commit(tmp.path(), "long", Duration::ZERO), Err(late.into()));
+        let tree = base_commit(&repo, "long").unwrap().tree().unwrap();
+        assert!(Commit::of(&repo, &tree, Duration::from_secs(60)).at(".claude/commands/c0000.md").unwrap().is_some());
+        assert_eq!(Commit::of(&repo, &tree, Duration::ZERO).at(".claude/commands/c0000.md"), Err(late.into()));
+    }
+
+    /// One small file can hold any number of commands, and links lead to it
+    /// many times: past a cap the launcher shows those it read and says it
+    /// stopped, and a fire can't read the config.
+    #[test]
+    fn the_shell_commands_it_lists_are_bounded() {
+        let links: Vec<String> = (0..15).map(|i| format!(".claude/commands/c{i:02}.md")).collect();
+        let why = "the skills and commands in .claude run more than 2000 shell commands";
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path();
+        let lines = |n: usize| "!`a`\n".repeat(n).into_bytes();
+        put(wt, "many.md", &lines(200_000));
+        put(wt, ".claude/settings.json", STOP.as_bytes());
+        std::fs::create_dir_all(wt.join(".claude/commands")).unwrap();
+        for link in &links {
+            symlink("../../many.md", wt.join(link)).unwrap();
+        }
+        assert_eq!(read_strict(wt), Err(why.into()));
+        let got = read(wt).unwrap();
+        assert_eq!((got.hooks.len(), got.skill_shells.len(), got.incomplete.as_deref()), (1, MAX_SHELL_COMMANDS, Some(why)));
+        // They count over every file; as many as that are read whole.
+        put(wt, "many.md", &lines(200));
+        assert_eq!(read(wt).unwrap().incomplete.as_deref(), Some(why));
+        for link in &links[10..] {
+            std::fs::remove_file(wt.join(link)).unwrap();
+        }
+        assert_eq!(read_strict(wt).unwrap().unwrap().skill_shells.len(), MAX_SHELL_COMMANDS);
+
+        let (tmp, repo) = sample_repo();
+        let text = lines(200);
+        let mut files: Vec<(&[u8], i32, &[u8])> = links.iter().map(|p| (p.as_bytes(), MODE_LINK, &b"../../many.md"[..])).collect();
+        files.push((b"many.md", FILE, &text));
+        commit_files(&repo, "many", &files);
+        assert_eq!(read_at_commit(tmp.path(), "many"), Err(why.into()));
+    }
+
+    /// A folder no link leads to reads as it did before links were followed:
+    /// `.claude/skills` or `.claude/commands` that is a clone of its own is
+    /// read, a link into its `.git` isn't followed, and a command that is no
+    /// file can't be read.
+    #[test]
+    fn a_folder_no_link_leads_to_reads_as_it_did() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path();
+        for at in [".claude/skills/.git/HEAD", ".claude/skills/.git/refs/heads/main", ".claude/commands/.git/HEAD"] {
+            put(wt, at, b"ref: refs/heads/main\n");
+        }
+        put(wt, ".claude/skills/deploy/SKILL.md", b"!`git log -1`");
+        put(wt, ".claude/commands/run.md", b"!`ls`");
+        let got = read_strict(wt).unwrap().unwrap();
+        assert_eq!(got.skill_shells.iter().map(|s| s.skill.as_str()).collect::<Vec<_>>(), ["deploy", "run"]);
+        assert_eq!(read(wt), Some(got));
+        symlink(".git/refs", wt.join(".claude/skills/x")).unwrap();
+        assert!(read_strict(wt).unwrap_err().starts_with(".claude/skills/x is a link that leads into .git"));
+
+        let pipe = |at: &str| {
+            let at = std::ffi::CString::new(wt.join(at).to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(at.as_ptr(), 0o600) }, 0);
+        };
+        std::fs::remove_file(wt.join(".claude/skills/x")).unwrap();
+        pipe(".claude/commands/p.md");
+        assert_eq!(read_strict(wt), Err(".claude/commands/p.md isn't a file".into()));
+        assert_eq!(unread(wt), [(".claude/commands/p.md".to_string(), "isn't a file".to_string())]);
+        std::fs::remove_file(wt.join(".claude/commands/p.md")).unwrap();
+        // An agent runs nothing as it loads, so one of the folder's own is
+        // passed over; what a link leads to has to be read.
+        std::fs::create_dir_all(wt.join(".claude/agents")).unwrap();
+        pipe(".claude/agents/p.md");
+        assert!(read_strict(wt).is_ok());
+        symlink("p.md", wt.join(".claude/agents/q.md")).unwrap();
+        assert_eq!(read_strict(wt), Err(".claude/agents/q.md isn't a file".into()));
+    }
+
+    /// Each name is shown on one line, with every character that could hide
+    /// or reorder it as its code point, in a row and in a reason; the
+    /// version is of the names as they are.
+    #[test]
+    fn a_name_is_shown_with_its_hidden_characters_written_out() {
+        const ODD: &str = "a\n\u{202e}b\tc";
+        const SHOWN: &str = "a\\u{a}\\u{202e}b\\u{9}c";
+        let settings = format!(
+            r#"{{"hooks":{{"Stop":[{{"matcher":{0},"hooks":[{{"type":"command","command":{0}}}]}}]}},"apiKeyHelper":{0}}}"#,
+            serde_json::to_string(ODD).unwrap()
+        );
+        let mcp = format!(r#"{{"mcpServers":{{{0}:{{"command":{0}}}}}}}"#, serde_json::to_string(ODD).unwrap());
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path();
+        put(wt, ".claude/settings.json", settings.as_bytes());
+        put(wt, ".mcp.json", mcp.as_bytes());
+        put(wt, &format!("vendor/{ODD}/SKILL.md"), format!("---\nname: x\n{}: y\n---\n!`echo {}`", "k".repeat(64 * 1024), "\u{200b}").as_bytes());
+        std::fs::create_dir_all(wt.join(".claude/skills")).unwrap();
+        symlink(format!("../../vendor/{ODD}"), wt.join(format!(".claude/skills/{ODD}"))).unwrap();
+        symlink("/nowhere", wt.join(format!(".claude/skills/{ODD}2"))).unwrap();
+        let got = read(wt).unwrap();
+        // What runs keeps its line breaks.
+        let runs = "a\n\\u{202e}b\tc";
+        assert_eq!((got.hooks[0].matcher.as_deref(), got.hooks[0].runs.as_str()), (Some(SHOWN), runs));
+        assert_eq!((got.servers[0].name.as_str(), got.servers[0].runs.as_str()), (SHOWN, runs));
+        assert_eq!(got.command_settings[0].runs, runs);
+        let shell = &got.skill_shells[0];
+        assert_eq!((shell.skill.as_str(), shell.command.as_str()), (SHOWN, "echo \\u{200b}"));
+        assert_eq!(shell.from, Some(format!("vendor/{SHOWN}/SKILL.md")));
+        assert_eq!(got.unread[0].path, format!(".claude/skills/{SHOWN}2"));
+        assert_eq!(got.wont_load, [format!(".claude/skills/{SHOWN}/SKILL.md")]);
+        assert!(read_strict(wt).unwrap_err().starts_with(&format!(".claude/skills/{SHOWN}2 is a link")));
+
+        // Two names that read alike once written out are two versions.
+        let version = |name: &str| from_sources("", "", &[(name.to_string(), "!`ls`".to_string())]).unwrap();
+        assert_eq!(version(ODD).skill_shells, version(SHOWN).skill_shells);
+        assert_ne!(version(ODD).hash, version(SHOWN).hash);
+        // An ordinary name is as it was.
+        assert_eq!(shown("déploy ✅ équipe"), "déploy ✅ équipe");
     }
 
     /// Hooks and MCP servers in the frontmatter of a file a link leads to
@@ -2340,6 +2639,21 @@ mod tests {
         for front in ["\"hooks\": {}", "{name: x, hooks: {}}", "? hooks\n: {}", "<<: *x", "&a hooks: {}", "!!str hooks: {}", "\thooks: {}", "  name: x\nhooks: {}", "name: x\nstray", "name:x"] {
             assert_eq!(why(&format!("---\n{front}\n---\n")), "has frontmatter Octopush", "{front:?}");
         }
+        // Nor where it ends: an indented fence, one beside a blank that
+        // isn't a space, and what only some readers take for a line break.
+        for end in [" ---", "  ---  ", "\t---", "\u{a0}---", "---\u{a0}", "\u{feff}---", "x: y\u{2028}---", "x: y\u{2029}---", "x: y\u{85}---", "x: y\u{c}---", "x: y\u{b}---", "\u{a0}"] {
+            for text in [format!("---\nname: x\n{end}\nhooks: {{}}\n---\n"), format!("---\nname: x\n{end}\nmore: y\n---\n")] {
+                assert_eq!(why(&text), "has frontmatter Octopush", "{text:?}");
+            }
+        }
+        for open in ["---\u{2028}hooks: {}\n---\n", "--- hooks: {}\n---\n", "---\u{feff}x: y\n---\n", "---\nname: x\n  ---\nbody"] {
+            assert_eq!(why(open), "has frontmatter Octopush", "{open:?}");
+        }
+        for text in ["---\u{feff}\nhooks: {}\n---\n", "\u{feff}\u{feff}---\nhooks: {}\n---\n", "--- \t\nhooks: {}\n---\t\n"] {
+            assert_eq!(why(text), "has hooks in", "{text:?}");
+        }
+        // Past its closing line, and in a value, they are only text.
+        assert_eq!(frontmatter_runs("---\nname: l\u{a0}x\n---\nbody\u{c}\n  ---\nhooks: {}\n"), None);
 
         const RUNS: &str = "---\nname: x\nhooks:\n  Stop: []\n---\n!`git status`";
         for (at, target, file) in [
@@ -2380,8 +2694,11 @@ mod tests {
     struct OddName;
 
     impl Files for OddName {
+        fn late(&self) -> bool {
+            false
+        }
         fn find(&self, path: &str) -> Result<Option<Found>, NotRead> {
-            Ok(Some(Found { real: path.into(), dir: true, file: false }))
+            Ok(Some(Found { real: path.into(), dir: true }))
         }
         fn names(&self, _: &str, _: &Found, _: usize) -> Result<Vec<Option<String>>, NotRead> {
             use std::os::unix::ffi::OsStringExt;
@@ -2396,7 +2713,7 @@ mod tests {
     /// fire can't read the config; the launcher lists its folder.
     #[test]
     fn a_name_that_isnt_utf8_cant_be_read() {
-        let run = |strict| config(&OddName, strict, String::new(), None, String::new());
+        let run = |strict| config(&OddName, strict, &Own::default());
         assert_eq!(run(true), Err(".claude/skills has a file name that isn't valid UTF-8".into()));
         let paths: Vec<String> = run(false).unwrap().unwrap().unread.into_iter().map(|u| u.path).collect();
         assert_eq!(paths, [".claude/skills", ".claude/commands", ".claude/agents"]);
@@ -2435,23 +2752,24 @@ mod tests {
     /// itself: the others' answers come through, in order.
     #[tokio::test]
     async fn one_repository_doesnt_take_the_others_answers() {
-        let bound = std::time::Duration::from_millis(500);
-        let started = std::time::Instant::now();
-        let got = read_each(vec!["a", "panics", "waits", "b"], bound, |name| match name {
-            "panics" => panic!("sample"),
-            "waits" => {
-                std::thread::sleep(std::time::Duration::from_secs(3));
-                Ok(None)
-            }
-            name => Ok(RepoHooks::not_read(name.into())),
+        let started = Instant::now();
+        let read = |name: &str| Ok(from_texts("", &format!(r#"{{"mcpServers":{{"{name}":{{"command":"npx"}}}}}}"#)));
+        let got = read_each(vec!["a", "panics", "waits", "b"], |name| {
+            bounded(Duration::from_millis(500), move || match name {
+                "panics" => panic!("sample"),
+                "waits" => {
+                    std::thread::sleep(Duration::from_secs(3));
+                    Ok(None)
+                }
+                name => read(name),
+            })
         })
         .await;
-        let read = |name: &str| Ok(RepoHooks::not_read(name.into()));
         assert_eq!(got[0], read("a"));
         assert_eq!(got[1], Err("Octopush couldn't finish reading them".into()));
         assert!(got[2].as_ref().is_err_and(|why| why.starts_with("reading them took more than")));
         assert_eq!(got[3], read("b"));
-        assert!(started.elapsed() < std::time::Duration::from_millis(2_900), "{:?}", started.elapsed());
+        assert!(started.elapsed() < Duration::from_millis(2_900), "{:?}", started.elapsed());
     }
 
     /// Runs `swap` once while `at` (its last names) is read or listed, at
