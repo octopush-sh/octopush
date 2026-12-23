@@ -864,7 +864,17 @@ impl Reach {
     /// may be covered by one: no credentials location, no place that runs
     /// code, no folder around credentials, and within the check's caps,
     /// the link scan's too (#1208).
+    /// None when the check can't finish (#1874).
     pub fn command_grant(&self, command: &str, cwd: Option<&Path>) -> Option<Grant> {
+        finished(|| self.grant_for(command, cwd)).flatten()
+    }
+
+    /// [`Reach::command_grant`], which may panic.
+    fn grant_for(&self, command: &str, cwd: Option<&Path>) -> Option<Grant> {
+        #[cfg(test)]
+        if FAIL_CHECK.with(std::cell::Cell::get) {
+            panic!("a check that can't finish (test)");
+        }
         self.fresh();
         let start = cwd.unwrap_or(&self.workspace);
         let exact = self.exact(command, start)?;
@@ -893,8 +903,8 @@ impl Reach {
             "run_command" => {
                 let command = input.get("command").and_then(Value::as_str).unwrap_or("");
                 let start = cwd.unwrap_or(&self.workspace);
-                self.exact(command, start).is_some_and(|e| grants.iter().any(|g| g.kind == GrantKind::Command && g.same(&e)))
-                    && self.command_card(None, command, cwd, grants).is_none()
+                let held = || self.exact(command, start).is_some_and(|e| grants.iter().any(|g| g.kind == GrantKind::Command && g.same(&e)));
+                finished(held).unwrap_or(false) && self.command_card(None, command, cwd, grants).is_none()
             }
             _ => false,
         }
@@ -1163,12 +1173,24 @@ impl Reach {
     /// that leads to or around a credentials location asks, Deny leading,
     /// and a scan cut short by its caps ([`LINK_CAPS`]) or by Stop asks,
     /// with no grant.
+    ///
+    /// A check that can't finish (it panicked, #1874) fails closed: the
+    /// command asks, and is never granted ([`unfinished_card`]).
     pub fn command_card(&self, label: Option<&str>, command: &str, cwd: Option<&Path>, grants: &[Grant]) -> Option<ToolCard> {
+        finished(|| self.read_command(label, command, cwd, grants)).unwrap_or_else(|| Some(unfinished_card(label, command)))
+    }
+
+    /// [`Reach::command_card`], which may panic.
+    fn read_command(&self, label: Option<&str>, command: &str, cwd: Option<&Path>, grants: &[Grant]) -> Option<ToolCard> {
+        #[cfg(test)]
+        if FAIL_CHECK.with(std::cell::Cell::get) {
+            panic!("a check that can't finish (test)");
+        }
         // A line continued with `\` is read as the shell joins it too
         // (#1231); the card still shows the command as written.
         if let Some(joined) = command.contains("\\\n").then(|| crate::chat_engine::bash_joined(command)).flatten() {
             if joined != command {
-                if let Some(card) = self.command_card(label, &joined, cwd, grants) {
+                if let Some(card) = self.read_command(label, &joined, cwd, grants) {
                     return Some(ToolCard { shown: command.to_string(), ..card });
                 }
             }
@@ -1325,7 +1347,11 @@ impl Reach {
                 true => Lands { base: &c.logical, lexical: true, fast: false, careful: c.careful, unseen },
                 false => Lands { base: &c.real, lexical: false, fast: c.fast, careful: c.careful, unseen },
             });
-            let mut ctx = Ctx { role: w.role, walk: walking[w.segment], writes: w.writes, follow: following[w.segment].links, anchored: known(w.segment) };
+            // Both are sized to every segment; past them, read the word as
+            // carefully as the check can (#1874).
+            let walk = walking.get(w.segment).copied().unwrap_or(true);
+            let follow = following.get(w.segment).is_none_or(|f| f.links);
+            let mut ctx = Ctx { role: w.role, walk, writes: w.writes, follow, anchored: known(w.segment) };
             // Code an interpreter runs from a string, and what an interpreter
             // gets on its input, have their `..` paths judged from where it
             // stands (#1843).
@@ -2418,6 +2444,39 @@ impl Reached {
     }
 }
 
+/// `check` run so a panic in it can't end the turn (#1874): `None` when it
+/// panicked. Its callers then fail closed.
+fn finished<T>(check: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(check)).ok()
+}
+
+/// The card of a command the check couldn't finish reading (#1874): it
+/// asks, and offers no grant.
+fn unfinished_card(label: Option<&str>, command: &str) -> ToolCard {
+    ToolCard {
+        kind: CardKind::Run,
+        shown: command.to_string(),
+        reason: sub_agent(label, UNFINISHED.to_string()),
+        denial: "Command not run \u{2014} the check couldn't finish reading it, and the user declined it. \
+                 Split it into smaller commands, or ask the user how to proceed; do not retry it."
+            .to_string(),
+        sensitive: false,
+        grant: None,
+        trust: None,
+        diff: None,
+        bound: None,
+    }
+}
+
+/// [`unfinished_card`]'s reason.
+const UNFINISHED: &str = "stopped the path check before it could finish";
+
+#[cfg(test)]
+thread_local! {
+    /// Makes the command check panic on this thread (tests).
+    static FAIL_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// `reason` with the sub-agent that asks in front, when one does.
 pub(crate) fn sub_agent(label: Option<&str>, reason: String) -> String {
     match label {
@@ -2449,7 +2508,11 @@ fn walking_segments(words: &[CommandWord]) -> Vec<bool> {
         ("zip", "rR", &["--recurse-paths", "--recurse-patterns"]),
         ("ls", "R", &["--recursive"]),
     ];
-    let n = words.last().map_or(0, |w| w.segment + 1);
+    // Sized by the highest segment, not the last word's (#1874): a
+    // here-document's body lines are segments of their own, numbered from
+    // the line that opened it, so a body with parens or several lines runs
+    // past the command on the line after it.
+    let n = words.iter().map(|w| w.segment + 1).max().unwrap_or(0);
     let mut walks = vec![false; n];
     // Each word unescaped, and as written (`--name=value` whole).
     let mut segment: Vec<(String, &str)> = Vec::new();
@@ -4305,6 +4368,156 @@ mod tests {
         assert!(c.sensitive && c.reason.contains("from a folder the check can't place"), "{}", c.reason);
         let c = run(&reach, &format!("eval cd; cd {}; cat .ssh/id_ed25519", ws.join("missing").display())).expect("a cd that fails");
         assert!(c.sensitive && c.reason.contains("from a folder the check can't place"), "{}", c.reason);
+    }
+
+    /// A here-document whose body has parens, or several lines, numbers its
+    /// segments past the command on the line after it (#1874): the check
+    /// reads the whole command without panicking, and what comes after the
+    /// body still counts.
+    #[test]
+    fn a_here_document_with_parens_before_another_line_is_read_to_the_end() {
+        let (_d, ws, home) = setup();
+        let reach = Reach::new(&ws, None, Some(&home));
+        for command in [
+            "cat > notes.md <<END\nSee foo(bar) and baz(qux(1)).\nEND\ngit add notes.md",
+            "echo one\npython3 - <<EOF | head\nprint(len((1, 2)))\nEOF\necho two",
+            "cat <<EOF > notes.md\none\ntwo\nthree\nEOF\nwc -l notes.md",
+            "cat <<-'EOF' | sort\n\t(a) (b)\n\tEOF\necho done",
+        ] {
+            let words = crate::chat_engine::command_words(command);
+            let highest = words.iter().map(|w| w.segment).max().unwrap();
+            let walking = walking_segments(&words);
+            assert!(walking.len() > highest && following_segments(&words, &walking).len() > highest, "{command:?}");
+            // Unwrapped, so a panic fails the test rather than asking.
+            let c = reach.read_command(None, command, None, &[]);
+            assert!(c.as_ref().is_none_or(|c| c.reason != UNFINISHED), "{command:?}");
+            let then = format!("{command}\ncat ~/.ssh/id_ed25519");
+            let c = reach.read_command(None, &then, None, &[]).unwrap_or_else(|| panic!("{then:?} asks"));
+            assert!(c.sensitive && c.reason.contains("~/.ssh"), "{then:?}: {}", c.reason);
+        }
+    }
+
+    /// A check that can't finish fails closed (#1874): the command asks,
+    /// with no grant, and a grant the conversation holds doesn't let it run.
+    #[test]
+    fn a_command_check_that_cant_finish_asks_and_is_never_granted() {
+        let (_d, ws, home) = setup();
+        let reach = Reach::new(&ws, None, Some(&home));
+        let command = "ls a.txt";
+        let input = json!({ "command": command });
+        let held = vec![reach.command_grant(command, None).expect("the command may be granted")];
+        assert_eq!(run(&reach, command), None);
+        assert!(reach.granted("run_command", &input, None, false, &held));
+        FAIL_CHECK.with(|f| f.set(true));
+        let c = run(&reach, command).expect("a check that can't finish asks");
+        assert!(c.kind == CardKind::Run && c.shown == command && c.reason == UNFINISHED && c.grant.is_none(), "{c:?}");
+        assert!(c.denial.starts_with("Command not run"), "{}", c.denial);
+        let c = reach.command_card(Some("scout"), command, None, &held).expect("asks with the grant held too");
+        assert!(c.reason.starts_with("Sub-agent \u{201c}scout\u{201d}: ") && c.grant.is_none(), "{}", c.reason);
+        assert_eq!(reach.command_grant(command, None), None);
+        assert!(!reach.granted("run_command", &input, None, false, &held));
+        FAIL_CHECK.with(|f| f.set(false));
+        assert_eq!(run(&reach, command), None);
+    }
+
+    /// A few thousand command lines built at random from shell pieces
+    /// (here-documents, parens, quotes, operators, `$(…)`, backticks,
+    /// unclosed ones too): the check never panics, and each stays within a
+    /// time bound (#1874). Seeded, so a failure names a line that repeats.
+    #[test]
+    fn random_command_lines_never_panic_the_check() {
+        const PROGRAMS: &[&str] = &[
+            "cat", "echo", "git add", "python3 -", "sh", "bash -c", "rg -L", "tar -czhf o.tgz", "cp -r", "grep -R", "find -L", "zip -r o.zip",
+            "ls -R", "cd", "pushd", "popd", "eval", "env -S", "xargs zip -r o.zip", "timeout 5 tar -ch", "FOO=1 node -e", "perl -ne", "f()",
+            "function g", "{", "}", "!", "time", "du -L", "$X", "command cd", "wc -l",
+        ];
+        const WORDS: &[&str] = &[
+            "notes.md", "a.txt", ".", "..", "../a", "~", "~/.ssh", "~/.ssh/id_ed25519", "sub/dir", "foo(bar)", "baz(qux(1))", "(", ")", "((",
+            "))", "$(pwd)", "$(cat a.txt)", "$(echo $(date))", "`ls`", "`pwd -P`", "$PWD/../a", "${PWD}", "${HOME}/x", "$HOME", "$X",
+            "\"a b\"", "'c d'", "\"$(pwd)\"", "$'\\x7e/k'", "$\"x\"", "{a,b}", "{1..3}", "*.md", "@(a|b)", "\\", "\\(", "#", "# c",
+            "2>/dev/null", ">out.txt", ">>~/log", "<a.txt", "<<<word", "&>x", ">&2", "<(ls)", ">(cat)", "--dereference", "--de", "-L", "-R",
+            "-c", "-e", "'", "\"", "`", "$(", "${", "\u{e9}", "\u{2192}\u{fc}", "\t", "--in=$PWD/f", "-c'print(1)'", "<<", "<<-",
+        ];
+        const OPS: &[&str] = &[" | ", " |& ", " && ", " || ", "; ", " & ", "\n", "\n\n", " \\\n"];
+        const BODY: &[&str] = &[
+            "See foo(bar) and baz(qux(1)).", "print(len([1, 2]))", "cd ..", "tar -czhf o.tgz .", "cat ~/.ssh/id_ed25519", "(a) (b", ")",
+            "'unclosed", "\"unclosed", "$(pwd)/x", "`x`", "", "\tEND", "\u{c9}OF", "EOF ", "\\", "a | b && c; d",
+        ];
+        struct Rng(u64);
+        impl Rng {
+            fn below(&mut self, n: usize) -> usize {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                (self.0 % n as u64) as usize
+            }
+            fn pick(&mut self, from: &[&'static str]) -> &'static str {
+                from[self.below(from.len())]
+            }
+        }
+        fn piece(r: &mut Rng, depth: usize) -> String {
+            let mut out = r.pick(PROGRAMS).to_string();
+            for _ in 0..r.below(5) {
+                out.push(' ');
+                out.push_str(r.pick(WORDS));
+            }
+            match r.below(8) {
+                0 | 1 => {
+                    // A here-document, its delimiter quoted or not, its
+                    // body a few lines, its end line sometimes missing.
+                    let tag = ["END", "EOF", "'EOF'", "\"END\""][r.below(4)];
+                    let dash = if r.below(3) == 0 { "-" } else { "" };
+                    out.push_str(&format!(" <<{dash}{tag}"));
+                    for _ in 0..r.below(3) {
+                        out.push(' ');
+                        out.push_str(r.pick(WORDS));
+                    }
+                    for _ in 0..r.below(5) {
+                        out.push('\n');
+                        out.push_str(r.pick(BODY));
+                    }
+                    if r.below(8) != 0 {
+                        out.push('\n');
+                        out.push_str(&tag.replace(['\'', '"'], ""));
+                    }
+                }
+                2 if depth < 2 => {
+                    let inner = line(r, depth + 1);
+                    let (open, close) = [("$(", ")"), ("(", ")"), ("{ ", "; }"), ("bash -c '", "'"), ("`", "`")][r.below(5)];
+                    out.push_str(&format!(" {open}{inner}{close}"));
+                }
+                _ => {}
+            }
+            out
+        }
+        fn line(r: &mut Rng, depth: usize) -> String {
+            let mut out = piece(r, depth);
+            for _ in 0..r.below(6) {
+                out.push_str(r.pick(OPS));
+                out.push_str(&piece(r, depth));
+            }
+            out
+        }
+        let (_d, ws, home) = setup();
+        std::fs::create_dir_all(ws.join("sub/dir")).unwrap();
+        // Small link-scan caps: a walker pointed at `..` stays cheap.
+        let caps = LinkCaps { entries: 2_000, depth: 8, time: std::time::Duration::from_millis(200) };
+        let reach = Reach::new(&ws, None, Some(&home)).with_link_caps(caps);
+        let mut r = Rng(0x9e37_79b9_7f4a_7c15);
+        let started = std::time::Instant::now();
+        for _ in 0..3_000 {
+            let command = line(&mut r, 0);
+            let one = std::time::Instant::now();
+            let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                reach.read_command(None, &command, None, &[]);
+                reach.grant_for(&command, None);
+            }));
+            assert!(read.is_ok(), "the check panicked on {command:?}");
+            // Generous for a debug build on a busy CI runner; a blowup (a
+            // cap ignored, a scan per repeat) runs far past it.
+            assert!(one.elapsed() < std::time::Duration::from_secs(3), "{command:?} took {:?}", one.elapsed());
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(90), "{:?}", started.elapsed());
     }
 
     #[test]
