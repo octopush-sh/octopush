@@ -490,6 +490,8 @@ pub fn heal_worktree(
             d.set_workspace_worktree_path(&ws.id, &here)?;
             d.set_workspace_managed(&ws.id, false)?;
             ws.worktree_path = Some(here);
+        } else {
+            relock(db, project_path, ws);
         }
         return Ok(false);
     }
@@ -515,7 +517,52 @@ pub fn heal_worktree(
         ws.worktree_path = Some(actual_str);
         return Ok(true);
     }
+    relock(db, project_path, ws);
     Ok(false)
+}
+
+/// A tree of ours that kept its directory (an archive that left it on disk)
+/// is locked again; a rebuilt one was locked by `create_worktree`, and an
+/// adopted one is never locked. The main workspace never gets here.
+fn relock(db: &Mutex<Db>, project_path: &Path, ws: &WorkspaceRow) {
+    let Some(w) = ws.worktree_path.as_deref() else { return };
+    if db.lock().is_workspace_managed(&ws.id).unwrap_or(false) {
+        let _ = crate::git_ops::lock_worktree(project_path, Path::new(w), &ws.branch);
+    }
+}
+
+/// Lock every live workspace worktree Octopush made that isn't locked yet, so
+/// trees created before locking existed are covered too. Never the project's
+/// own checkout or an adopted one. Returns how many it locked.
+pub fn lock_managed_worktrees(db: &Mutex<Db>) -> usize {
+    let rows = {
+        let d = db.lock();
+        let Ok(paths) = d.list_workspace_paths() else { return 0 };
+        paths
+            .into_iter()
+            .filter_map(|(id, project_id, _)| {
+                let ws = d.get_workspace(&id).ok().flatten()?;
+                let project = d.get_project(&project_id).ok().flatten()?;
+                let managed = d.is_workspace_managed(&id).unwrap_or(false);
+                (managed && ws.status != "archived").then_some((ws, project.path))
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut locked = 0;
+    for (ws, project_path) in rows {
+        let Some(wt) = ws.worktree_path.as_deref() else { continue };
+        let project = crate::commands::expand_tilde(&project_path);
+        let project = Path::new(&project);
+        if same_path(Path::new(wt), project) {
+            continue;
+        }
+        match crate::git_ops::lock_worktree(project, Path::new(wt), &ws.branch) {
+            Ok(true) => locked += 1,
+            Ok(false) => {}
+            Err(e) => tracing::warn!(workspace = %ws.id, error = %e, "could not lock the workspace's worktree"),
+        }
+    }
+    locked
 }
 
 fn canonical_or(p: &Path) -> PathBuf {
@@ -1014,5 +1061,72 @@ mod tests {
             db.lock().is_workspace_managed("main-ws").unwrap(),
             "main workspace not disowned"
         );
+    }
+
+    #[test]
+    fn launch_sweep_locks_only_the_worktrees_octopush_made() {
+        let root = test_repo();
+        let repo = root.path().join("proj");
+        let db = test_db();
+        db.lock()
+            .insert_project("p1", "Proj", &repo.to_string_lossy())
+            .unwrap();
+        let base = crate::git_ops::default_branch(&repo).unwrap().unwrap();
+        db.lock()
+            .insert_workspace("main-ws", "p1", &base, "", &base, Some(&repo.to_string_lossy()), "", None)
+            .unwrap();
+        let slot_of = |wt: &str| crate::git_ops::slot_name_for(Path::new(wt).file_name().unwrap().to_str().unwrap());
+        let locked = |wt: &str| {
+            let g = crate::git_ops::open_repo(&repo).unwrap();
+            let status = g.find_worktree(&slot_of(wt)).unwrap().is_locked().unwrap();
+            matches!(status, git2::WorktreeLockStatus::Locked(_))
+        };
+        let unlock = |wt: &str| {
+            let g = crate::git_ops::open_repo(&repo).unwrap();
+            g.find_worktree(&slot_of(wt)).unwrap().unlock().unwrap();
+        };
+
+        // Ours, from before locking existed.
+        let (ours, _) = create(&db, "p1", &repo, "o", "o", "ours", "", "").unwrap();
+        let ours_wt = ours.worktree_path.clone().unwrap();
+        assert!(locked(&ours_wt), "a new workspace is locked");
+        unlock(&ours_wt);
+
+        // Someone else's checkout, adopted.
+        crate::git_ops::create_branch(&repo, "theirs", &base).unwrap();
+        let ext_dir = tempdir().unwrap();
+        let ext = crate::git_ops::create_worktree(&repo, "theirs", &ext_dir.path().join("theirs")).unwrap();
+        let ext = ext.to_string_lossy().to_string();
+        unlock(&ext);
+        let (adopted, outcome) = create(&db, "p1", &repo, "t", "t", "theirs", "", "").unwrap();
+        assert_eq!(outcome, CreateOutcome::Adopted);
+
+        assert_eq!(lock_managed_worktrees(&db), 1, "only ours");
+        assert!(locked(&ours_wt));
+        assert!(!locked(adopted.worktree_path.as_deref().unwrap()), "an adopted checkout stays unlocked");
+        assert!(!crate::git_ops::open_repo(&repo).unwrap().path().join("locked").exists(), "the project root is never locked");
+        assert_eq!(lock_managed_worktrees(&db), 0, "idempotent");
+    }
+
+    #[test]
+    fn restoring_a_kept_tree_locks_it_again() {
+        let root = test_repo();
+        let repo = root.path().join("proj");
+        let db = test_db();
+        db.lock()
+            .insert_project("p1", "Proj", &repo.to_string_lossy())
+            .unwrap();
+        let (ws, _) = create(&db, "p1", &repo, "k", "k", "kept", "", "").unwrap();
+        let wt = ws.worktree_path.clone().unwrap();
+        let slot = crate::git_ops::slot_name_for(Path::new(&wt).file_name().unwrap().to_str().unwrap());
+        let git = crate::git_ops::open_repo(&repo).unwrap();
+        git.find_worktree(&slot).unwrap().unlock().unwrap();
+        db.lock().archive_workspace(&ws.id).unwrap();
+
+        let (restored, outcome) = create(&db, "p1", &repo, "k", "k", "kept", "", "").unwrap();
+        assert_eq!(outcome, CreateOutcome::Restored);
+        assert_eq!(restored.worktree_path.as_deref(), Some(wt.as_str()));
+        let status = git.find_worktree(&slot).unwrap().is_locked().unwrap();
+        assert!(matches!(status, git2::WorktreeLockStatus::Locked(_)));
     }
 }

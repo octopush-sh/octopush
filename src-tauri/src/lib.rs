@@ -703,6 +703,16 @@ pub fn run() {
             epiku_handoffs::spawn_reader(std::sync::Arc::clone(&state.db), handoff_nudge);
             // Existing worktrees follow the setting too, not only new ones.
             commands::sync_claude_hooks_later(&state.db);
+            // Workspaces made before worktrees were locked get their git lock.
+            {
+                let db = std::sync::Arc::clone(&state.db);
+                tauri::async_runtime::spawn_blocking(move || {
+                    let n = workspace::lock_managed_worktrees(&db);
+                    if n > 0 {
+                        tracing::info!(count = n, "locked workspace worktrees");
+                    }
+                });
+            }
 
             // Pricing: give $0 ledger rows a price if their model has one now
             // (e.g. a model this release added to the table) and mark the
