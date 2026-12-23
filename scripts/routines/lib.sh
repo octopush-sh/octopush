@@ -29,50 +29,149 @@ this_repo() {
 # GNU `date` disagree on relative dates).
 days_ago_iso() { node -e "console.log(new Date(Date.now()-$1*864e5).toISOString().replace(/\.\d+Z$/,'Z'))"; }
 
-# The newest CI run for a sha whose failure is only runner starvation: it
-# failed, and every job that didn't succeed or skip was cancelled (GitHub's
-# "job was not acquired by Runner" when macOS capacity runs out). Prints the
-# run id, or nothing.
-ci_starved_run_for() {
-  local id
-  # The run ci_status_for reports (same selection), and only if it failed:
-  # never an older failed run behind a newer green or running one.
-  id="$(gh api "repos/$1/actions/runs?head_sha=$2&per_page=50" --jq '
-    [.workflow_runs[] | select(.name == "CI")
+# One run as a line, "<state> <run id> <attempt> <conclusion>", or "none" when
+# there is no run. State: success | pending | failure. The four come from one
+# answer of GitHub's, so they always belong together.
+RUN_LINE_JQ='if . == null then "none" else
+    (if .status != "completed" then "pending" elif .conclusion == "success" then "success" else "failure" end)
+    + " \(.id) \(.run_attempt) \(.conclusion // "none")" end'
+
+# The "CI" run that speaks for a commit, as such a line: the newest one that is
+# not parked for approval, superseded or skipped. The only place that picks it,
+# so a status, a wait and a re-run are never about two different runs: the
+# release PR's head, for one, has a newer run parked as "action_required".
+# With a branch, only the runs on it count.
+ci_run_for() { # <repo> <sha> [branch]
+  local on=""
+  [[ -z "${3:-}" ]] || on=' and .head_branch == "'"$3"'"'
+  gh api "repos/$1/actions/runs?head_sha=$2&per_page=50" --jq '
+    [.workflow_runs[] | select(.name == "CI"'"$on"')
       | select(.status != "waiting")
       | select((.status == "completed" and ((.conclusion // "") | IN("action_required", "cancelled", "skipped", "stale", "neutral"))) | not)]
-    | sort_by(.created_at) | last
-    | if . != null and .status == "completed" and .conclusion == "failure" then .id else empty end')" || return 1
-  [[ -n "$id" ]] || return 0
-  # Starved = cancelled before any step ran. A job that hit its timeout is also
-  # "cancelled", but it ran steps: that is a real result, never re-run.
-  gh api "repos/$1/actions/runs/$id/jobs?per_page=100" --jq '
-    [.jobs[] | select((.conclusion // "") | IN("success", "skipped") | not)] as $bad
-    | if ($bad | length) > 0 and all($bad[]; .conclusion == "cancelled" and ((.steps // []) | length) == 0) then "'"$id"'" else empty end'
-}
-
-# The newest release.yml run, if it failed only because no job got a runner
-# (the same "cancelled, no step ran" test as above). Empty otherwise.
-release_starved_run() {
-  local id
-  id="$(gh api "repos/$1/actions/workflows/release.yml/runs?per_page=1" --jq '
-    .workflow_runs[0] // empty
-    | if .status == "completed" and .conclusion == "failure" then .id else empty end')" || return 1
-  [[ -n "$id" ]] || return 0
-  gh api "repos/$1/actions/runs/$id/jobs?per_page=100" --jq '
-    [.jobs[] | select((.conclusion // "") | IN("success", "skipped") | not)] as $bad
-    | if ($bad | length) > 0 and all($bad[]; .conclusion == "cancelled" and ((.steps // []) | length) == 0) then "'"$id"'" else empty end'
+    | sort_by(.created_at) | last | '"$RUN_LINE_JQ" </dev/null
 }
 
 # success | pending | failure | none — latest "CI" workflow run for a commit.
-ci_status_for() {
-  gh api "repos/$1/actions/runs?head_sha=$2&per_page=50" --jq '
-    [.workflow_runs[] | select(.name == "CI")
-      | select(.status != "waiting")
-      | select((.status == "completed" and ((.conclusion // "") | IN("action_required", "cancelled", "skipped", "stale", "neutral"))) | not)]
-    | sort_by(.created_at) | last |
-    if . == null then "none"
-    elif .status != "completed" then "pending"
-    elif .conclusion == "success" then "success"
-    else "failure" end'
+ci_status_for() { # <repo> <sha>
+  local run
+  run="$(ci_run_for "$1" "$2")" || return 1
+  echo "${run%% *}"
+}
+
+# What a failed attempt of a run was. "starved": every job that didn't succeed
+# or skip was cancelled before any step ran (GitHub's "job was not acquired by
+# Runner" when macOS capacity runs out). Else "failure": a job that hit its
+# timeout is also "cancelled", but it ran steps, so that is a real result.
+# It reads that attempt's own jobs, which a re-run landing meanwhile doesn't
+# change (the run's latest jobs would then be the new attempt's, still queued).
+# Non-zero, with nothing printed, when that can't be read or a job hasn't
+# settled yet: that means "look again", never "failure".
+failed_attempt() { # <repo> <run id> <attempt>
+  local was
+  was="$(gh api "repos/$1/actions/runs/$2/attempts/$3/jobs?per_page=100" --jq '
+    [.jobs[] | select((.conclusion // "") | IN("success", "skipped") | not)] as $bad
+    | if any($bad[]; .conclusion != null and (.conclusion != "cancelled" or ((.steps // []) | length) > 0)) then "failure"
+      elif any($bad[]; .conclusion == null) then "unsettled"
+      elif ($bad | length) > 0 then "starved"
+      else "failure" end' </dev/null)" || return 1
+  [[ "$was" == starved || "$was" == failure ]] || return 1
+  echo "$was"
+}
+
+# CI's verdict on a commit, "<state> <run id> <attempt>" (or "none"): ci_run_for's
+# line, with one more state, "starved", for a failure that is only lost runners.
+# Everything is about the one run and attempt it names, so act on those two.
+# Non-zero when GitHub can't be read: look again.
+ci_verdict_for() { # <repo> <sha> [branch]
+  local run
+  run="$(ci_run_for "$@")" || return 1
+  run_verdict "$1" "$run"
+}
+
+# The same for the newest release.yml run.
+release_verdict() { # <repo>
+  local run
+  run="$(gh api "repos/$1/actions/workflows/release.yml/runs?per_page=1" --jq '.workflow_runs[0] | '"$RUN_LINE_JQ" </dev/null)" || return 1
+  run_verdict "$1" "$run"
+}
+
+run_verdict() { # <repo> <run line>
+  local state id attempt conclusion
+  read -r state id attempt conclusion <<< "$2"
+  if [[ "$state" == failure && "$conclusion" == failure ]]; then
+    state="$(failed_attempt "$1" "$id" "$attempt")" || return 1
+  fi
+  echo "$state${id:+ $id $attempt}"
+}
+
+# "<run id> <attempt>" of a commit's CI run, or of the newest release.yml run,
+# when it is starved; nothing otherwise.
+ci_starved_run_for() { # <repo> <sha>
+  local verdict
+  verdict="$(ci_verdict_for "$1" "$2")" || return 1
+  [[ "$verdict" != "starved "* ]] || echo "${verdict#starved }"
+}
+release_starved_run() { # <repo>
+  local verdict
+  verdict="$(release_verdict "$1")" || return 1
+  [[ "$verdict" != "starved "* ]] || echo "${verdict#starved }"
+}
+
+# Attempts a run that only lost its runners gets in all. GitHub counts them on
+# the run itself (run_attempt), so everything that re-runs one (rerun-starved.yml,
+# the nightly steps, release-beta.sh's waits) stops at the same number, however
+# their re-runs interleave.
+STARVED_MAX_ATTEMPTS="${OCTOPUSH_STARVED_MAX_ATTEMPTS:-8}"
+
+# Did GitHub itself say it found no runner for every job of an attempt that
+# didn't pass or skip? 0 yes, 1 no, 2 unreadable, 3 no, though each of those jobs
+# ran no step and was cancelled after about the 15 minutes GitHub looks for a
+# runner: its words may have changed. The job's check run says why it was
+# cancelled, as an annotation of level "failure" (recorded in
+# scripts/rerun-starved.fixtures.json):
+#   no runner          The job was not acquired by Runner of type hosted even after multiple attempts
+#   a newer run        Canceling since a higher priority waiting request for ci-refs/… exists
+#   cancelled by hand  The run was canceled by @…
+#   its timeout        The job has exceeded the maximum execution time of …
+run_lost_its_runners() { # <repo> <run id> <attempt>
+  local jobs job waited said other=0 alike=1
+  jobs="$(gh api "repos/$1/actions/runs/$2/attempts/$3/jobs?per_page=100" --jq '
+    .jobs[] | select((.conclusion // "") | IN("success", "skipped") | not)
+    | (try ((.completed_at | fromdateiso8601) - (.created_at | fromdateiso8601)) catch 0) as $s
+    | "\(.id) \(((.steps // []) | length) == 0 and $s >= 600 and $s <= 1200)"' </dev/null)" || return 2
+  [[ -n "$jobs" ]] || return 1
+  while read -r job waited; do
+    [[ "$job" =~ ^[0-9]+$ ]] || return 2
+    said="$(gh api "repos/$1/check-runs/$job/annotations" --jq '
+      [.[] | select(.annotation_level == "failure") | .message // ""]
+      | length > 0 and all(.[]; startswith("The job was not acquired by Runner"))' </dev/null)" || return 2
+    [[ "$said" == true ]] || other=1
+    [[ "$waited" == true ]] || alike=0
+  done <<< "$jobs"
+  if [[ "$other" == 0 ]]; then return 0; fi
+  if [[ "$alike" == 1 ]]; then return 3; fi
+  return 1
+}
+
+# Re-run the jobs a starved attempt of a run lost. 0: a new attempt is under
+# way, this one or one somebody else asked for first (GitHub refuses a second
+# re-run while the run is queued or running, so two at once start one attempt).
+# 1: no more, it had its STARVED_MAX_ATTEMPTS. 2: GitHub couldn't be read or
+# refused; asking again later may work. stderr says why. Prints nothing on stdout.
+rerun_starved_run() { # <repo> <run id> <attempt that starved>
+  local status attempt err
+  read -r status attempt <<< "$(gh api "repos/$1/actions/runs/$2" --jq '"\(.status) \(.run_attempt)"' </dev/null)"
+  [[ "$attempt" =~ ^[0-9]+$ && "$attempt" -ge "$3" ]] || { echo "could not read run $2" >&2; return 2; }
+  # On a later attempt, however that one is going: the starved one has had its re-run.
+  if [[ "$status" != completed || "$attempt" -gt "$3" ]]; then echo "run $2 is already being re-run (attempt $attempt)" >&2; return 0; fi
+  if [[ "$attempt" -ge "$STARVED_MAX_ATTEMPTS" ]]; then
+    echo "run $2 starved $attempt times — leaving it for a person" >&2; return 1
+  fi
+  if err="$(gh api -X POST "repos/$1/actions/runs/$2/rerun-failed-jobs" 2>&1 >/dev/null </dev/null)"; then return 0; fi
+  read -r status attempt <<< "$(gh api "repos/$1/actions/runs/$2" --jq '"\(.status) \(.run_attempt)"' 2>/dev/null </dev/null)"
+  if [[ "$attempt" =~ ^[0-9]+$ ]] && [[ "$status" != completed || "$attempt" -gt "$3" ]]; then
+    echo "run $2 is already being re-run: someone else asked first" >&2; return 0
+  fi
+  echo "could not re-run run $2: $err" >&2
+  return 2
 }

@@ -7,15 +7,18 @@
 // STUB_QUEUE=true main has a merge queue: the stub answers the GraphQL calls of
 // merge-queue.mjs (the enqueue, then the PR's state) and merges the queued
 // head into the origin's main the first time it is asked, as the queue would.
-import { test } from "node:test";
+// Where a test is about CI runs themselves (attempts, re-runs, lost runners),
+// `withActions` puts a small GitHub Actions in front of that stub.
+import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync, execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, copyFileSync, chmodSync, existsSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, copyFileSync, cpSync, chmodSync, existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const RECORDED = JSON.parse(readFileSync(join(REPO_ROOT, "scripts/rerun-starved.fixtures.json"), "utf8"));
 const SLUG = "octo/app";
 const GIT_ENV = {
   GIT_AUTHOR_NAME: "Test", GIT_AUTHOR_EMAIL: "t@example.com",
@@ -97,6 +100,92 @@ case "$1" in
 esac
 `;
 
+// A `gh` that plays GitHub Actions: CI runs with their attempts, jobs and times,
+// each answer through the script's own --jq filter (the real jq). Anything else
+// goes to the `gh` it was put in front of. withActions sets it up.
+const ACTIONS_STUB = String.raw`#!/usr/bin/env node
+const { readFileSync, writeFileSync, appendFileSync, existsSync } = require("node:fs");
+const { spawnSync, execFileSync } = require("node:child_process");
+const args = process.argv.slice(2);
+const path = args.find((a) => a.startsWith("repos/")) ?? "";
+const s = JSON.parse(readFileSync(__dirname + "/actions.json", "utf8"));
+const save = () => writeFileSync(__dirname + "/actions.json", JSON.stringify(s));
+const log = () => appendFileSync(process.env.STUB_LOG, "gh " + args.join(" ") + "\n");
+const fail = (m) => { save(); console.error("gh: " + m); process.exit(1); };
+const clock = existsSync(__dirname + "/clock") ? Number(readFileSync(__dirname + "/clock", "utf8")) : 0;
+
+// A run: { id, branch, sha, event, created, attempts: [what each attempt comes to, the last one repeating], attempt, started }.
+const LASTS = { starved: 900, success: 600, failure: 600, slow: 2640 }; // seconds; a "never" doesn't end
+const what = (r, n = r.attempt) => r.attempts[Math.min(n, r.attempts.length) - 1];
+const end = (r) => r.started + (LASTS[what(r)] ?? Infinity);
+const ended = (r) => clock >= end(r);
+const starved = (r) => what(r) === "starved" && ended(r);
+const again = (r, at) => { r.attempt++; r.started = at; };
+const add = (run) => s.runs.push({ id: 100 + s.runs.length, created: clock, started: clock, attempt: 1, event: "workflow_dispatch", ...run });
+const headOf = (branch) => execFileSync("git", ["-C", process.env.STUB_ORIGIN, "rev-parse", "refs/heads/" + branch], { encoding: "utf8" }).trim();
+if (s.rerunner) for (const r of s.runs) while (starved(r) && r.attempt < 8 && clock >= end(r) + 10) again(r, end(r) + 10);
+
+const asRun = (r) => ({
+  id: r.id, name: "CI", event: r.event, head_branch: r.branch, head_sha: r.sha, run_attempt: r.attempt,
+  created_at: new Date(Date.UTC(2026, 11, 1) + r.created * 1000).toISOString().replace(".000Z", "Z"),
+  ...(r.parked ? { status: "completed", conclusion: "action_required" }
+    : ended(r) ? { status: "completed", conclusion: { starved: "failure", slow: "success" }[what(r)] ?? what(r) }
+    : { status: "in_progress", conclusion: null }),
+});
+const asJobs = (r, n) => {
+  if (n === r.attempt && !ended(r)) return s.jobs.filter((j) => j.conclusion !== "skipped").map((j) => (j.name === "backend" ? { ...j, status: "queued", conclusion: null } : j));
+  if (what(r, n) === "starved") return s.jobs;
+  return s.jobs.map((j) => (j.name === "backend" ? { ...j, conclusion: what(r, n) === "failure" ? "failure" : "success", steps: [{ name: "cargo test" }] } : j));
+};
+const byId = (id) => s.runs.find((r) => String(r.id) === id) ?? fail("Not Found (HTTP 404)");
+
+let m, out, about;
+if (args.includes("-X") && path.endsWith("/actions/workflows/ci.yml/dispatches")) {
+  log();
+  const branch = args.find((a) => a.startsWith("ref=")).slice("ref=".length), check = branch.startsWith("release-check/");
+  add({ branch, sha: headOf(branch), attempts: check ? s.check : s.pr, attempt: s.attempt ?? 1 });
+  if (check && s.mainToo) add({ branch: "main", sha: headOf(branch), event: "push", created: clock + 5, attempts: ["never"] });
+  save();
+  process.exit(0);
+} else if ((m = /\/actions\/runs\/(\d+)\/rerun-failed-jobs$/.exec(path))) {
+  log();
+  const r = byId(m[1]);
+  if (s.refused > 0) { s.refused--; fail("Server Error (HTTP 502)"); }
+  if (!ended(r)) fail("The workflow run " + r.id + " cannot be rerun; This workflow is already running (HTTP 403)");
+  again(r, clock);
+  save();
+  process.exit(0);
+} else if ((m = /\/actions\/runs\?head_sha=([0-9a-f]{40})/.exec(path))) {
+  about = s.runs.filter((r) => r.sha === m[1]);
+  out = { workflow_runs: about.map(asRun) };
+} else if ((m = /\/actions\/runs\/(\d+)(?:\/attempts\/(\d+))?(\/jobs)?(?:\?|$)/.exec(path))) {
+  about = [byId(m[1])];
+  out = m[3] ? { jobs: asJobs(about[0], Number(m[2] ?? about[0].attempt)) } : asRun(about[0]);
+} else {
+  const { status } = spawnSync("bash", [__dirname + "/gh-rest", ...args], { stdio: "inherit" });
+  // A PR opened with GITHUB_TOKEN: its head gets a second CI run, 5 s newer, parked until somebody approves it.
+  const branch = process.env.STUB_BRANCH;
+  if (args.some((a) => a.startsWith("title="))) add({ branch, sha: headOf(branch), event: "pull_request", created: clock + 5, attempts: ["never"], parked: true });
+  save();
+  process.exit(status);
+}
+log();
+const broken = (s.broken ?? []).find((b) => b.times > 0 && new RegExp(b.path).test(path));
+if (broken) { broken.times--; fail("Bad Gateway (HTTP 502)"); }
+const jq = spawnSync("jq", ["-r", args[args.indexOf("--jq") + 1]], { input: JSON.stringify(out), encoding: "utf8" });
+if (jq.status !== 0) fail("jq: " + jq.stderr);
+process.stdout.write(jq.stdout);
+// Somebody's re-run lands right after this answer.
+for (const r of about) if (r.attempt === 1 && starved(r) && (r.reads = (r.reads ?? 0) + 1) === s.rerunAfterRead) again(r, clock);
+save();
+`;
+
+// Time is the script's own: this `sleep` moves ACTIONS_STUB's clock and returns at once.
+const SLEEP_STUB = `#!/usr/bin/env bash
+f="$(dirname "$0")/clock"
+echo $(( $(cat "$f" 2>/dev/null || echo 0) + $1 )) > "$f"
+`;
+
 const CHANGESET = `---
 title: A nicer thing
 kind: feature
@@ -173,6 +262,40 @@ function routine(fx, cmd, env = {}, args = []) {
 
 const originTags = (fx) => git(fx.origin, "tag", "--list");
 
+/**
+ * GitHub Actions for a test: ACTIONS_STUB in front of the fixture's `gh`. What
+ * each CI run comes to, attempt by attempt (the last one repeats): `starved`
+ * after 15 min, `success` or `failure` after 10, `slow` (green after 44) or `never`.
+ *   main    main's head (started an hour ago); none by default
+ *   pr      the release PR's head: the run release-beta.sh dispatches
+ *   check   the release's merge, on release-check/…
+ * And what else goes on:
+ *   rerunner        rerun-starved.yml re-runs each starved attempt 10 s after it ends
+ *   rerunAfterRead  somebody's re-run lands right after that many answers about a starved run
+ *   mainToo         a CI run of main's on the merge starts just after the one on release-check/…
+ *   broken          [{ path, times }]: GETs that fail; refused: re-run requests that fail
+ *   attempt         the attempt those runs are on already
+ * `go` runs the script on the simulated clock; the result also has the runs, the
+ * re-runs the script asked for, and how long it took on that clock.
+ */
+function withActions(fx, { main = [], ...scenario }) {
+  const sha = git(fx.origin, "rev-parse", "main");
+  const runs = main.length ? [{ id: 100, branch: "main", sha, event: "push", created: -3600, started: -3600, attempt: scenario.attempt ?? 1, attempts: main }] : [];
+  copyFileSync(join(fx.bin, "gh"), join(fx.bin, "gh-rest"));
+  writeFileSync(join(fx.bin, "gh"), ACTIONS_STUB);
+  writeFileSync(join(fx.bin, "sleep"), SLEEP_STUB); chmodSync(join(fx.bin, "sleep"), 0o755);
+  writeFileSync(join(fx.bin, "actions.json"), JSON.stringify({ runs, jobs: RECORDED.starved.jobs, ...scenario }));
+  return (cmd, env = {}) => {
+    const r = routine(fx, cmd, { OCTOPUSH_DISPATCH: "1", GH_TOKEN: "", OCTOPUSH_RELEASE_CI_POLL: "900", OCTOPUSH_RELEASE_CI_TIMEOUT: "2700", ...env });
+    return {
+      ...r,
+      runs: JSON.parse(readFileSync(join(fx.bin, "actions.json"), "utf8")).runs,
+      asked: r.calls.filter((c) => /\/rerun-failed-jobs/.test(c)),
+      took: existsSync(join(fx.bin, "clock")) ? Number(readFileSync(join(fx.bin, "clock"), "utf8")) : 0,
+    };
+  };
+}
+
 test("check: nothing since the latest tag → exit 1", () => {
   const fx = fixture({ after: [] });
   const r = routine(fx, "check");
@@ -198,19 +321,11 @@ test("check: CI pending on main → exit 1", () => {
 
 test("check: main's CI still running waits for it; one that lost its runner is re-run", () => {
   const fx = fixture();
-  const gh = join(fx.bin, "gh");
-  // CI reads for main: pending, then failed with only cancelled jobs (no
-  // runner), then green after the re-run.
-  writeFileSync(gh, GH_STUB.replace(
-    '*"actions/runs?head_sha="*) echo "${STUB_CI:-success}" ;;',
-    `*"actions/runs?head_sha="*'.conclusion == "failure"'*) echo 555 ;;
-  *"actions/runs/555/jobs"*) echo 555 ;;
-  *"actions/runs?head_sha="*) n=$(cat "$STUB_LOG.n" 2>/dev/null || echo 0); echo $((n + 1)) > "$STUB_LOG.n"; case "$n" in 0) echo pending ;; 1) echo failure ;; *) echo success ;; esac ;;`,
-  ));
-  const r = routine(fx, "check", { OCTOPUSH_RELEASE_MAIN_CI_WAIT: "30" });
+  const r = withActions(fx, { main: ["starved", "success"] })("check", { OCTOPUSH_RELEASE_MAIN_CI_WAIT: "60" });
   assert.equal(r.code, 0, r.out);
   assert.match(r.out, /re-running it \(1\)/);
-  assert.ok(r.calls.some((c) => /actions\/runs\/555\/rerun-failed-jobs/.test(c)), r.calls.join("\n"));
+  assert.equal(r.asked.length, 1, r.calls.join("\n"));
+  assert.ok(r.took >= 600, "it waited for the second attempt to end");
   rmSync(fx.dir, { recursive: true, force: true });
 });
 
@@ -316,19 +431,10 @@ test("run: CI fails on the PR → exit 2, no tag, PR commented and closed", () =
 
 test("run: a PR CI that only lost its runner is re-run, then the release goes on", () => {
   const fx = fixture();
-  // CI reads: main green (check), the PR's run failed with only cancelled jobs
-  // (no macOS runner), then green after the re-run.
-  const gh = join(fx.bin, "gh");
-  writeFileSync(gh, GH_STUB.replace(
-    '*"actions/runs?head_sha="*) echo "${STUB_CI:-success}" ;;',
-    `*"actions/runs?head_sha="*'.conclusion == "failure"'*) echo 777 ;;
-  *"actions/runs/777/jobs"*) echo 777 ;;
-  *"actions/runs?head_sha="*) n=$(cat "$STUB_LOG.n" 2>/dev/null || echo 0); echo $((n + 1)) > "$STUB_LOG.n"; if [ "$n" = 1 ]; then echo failure; else echo success; fi ;;`,
-  ));
-  const r = routine(fx, "run");
+  const r = withActions(fx, { main: ["success"], pr: ["starved", "success"] })("run");
   assert.equal(r.code, 0, r.out);
-  assert.match(r.out, /re-running them \(1\)/);
-  assert.ok(r.calls.some((c) => /-X POST repos\/octo\/app\/actions\/runs\/777\/rerun-failed-jobs/.test(c)), r.calls.join("\n"));
+  assert.match(r.out, /re-running it \(1\)/);
+  assert.equal(r.asked.length, 1, r.calls.join("\n"));
   assert.match(originTags(fx), /v0\.4\.90/);
   rmSync(fx.dir, { recursive: true, force: true });
 });
@@ -491,20 +597,6 @@ test("resume: the same tree, but the head's CI failed → not tagged on that; CI
   assert.doesNotMatch(originTags(red.fx), /^v0\.4\.90$/m);
   rmSync(fx.dir, { recursive: true, force: true });
   rmSync(red.fx.dir, { recursive: true, force: true });
-});
-
-test("resume: CI on the merge only lost its runners → no verdict: neither tagged nor abandoned, checked again next run", () => {
-  const { fx, head } = mergedUntagged();
-  writeFileSync(`${fx.log}.ci.${head}`, "failure");
-  writeFileSync(join(fx.bin, "gh"), GH_STUB.replace(CI_LINE, `*"actions/runs?head_sha="*'.conclusion == "failure"'*) echo 555 ;;
-  *"actions/runs/555/jobs"*) echo 555 ;;
-  ${PER_SHA_CI}`));
-  const r = routine(fx, "run", { STUB_CI: "none", STUB_CHECK_CI: "failure", OCTOPUSH_RELEASE_CI_STARVED_RETRIES: "1" });
-  assert.equal(r.code, 2, r.out);
-  assert.match(r.out, /only lost its runner — re-running it \(1\)/);
-  assert.match(r.out, /did not give a verdict \(timeout or no runner\) — the next run checks it again/);
-  assert.equal(originTags(fx), "v0.4.89", "no v tag, no abandoned tag");
-  rmSync(fx.dir, { recursive: true, force: true });
 });
 
 test("run: a version that was tagged but never published (its build failed) is carried into the next notes", () => {
@@ -764,4 +856,150 @@ test("queue: rules that can't be read, or a queue that doesn't require CI's chec
     assert.ok(!r.calls.some((c) => /-f title=/.test(c)), "no PR opened");
     rmSync(fx.dir, { recursive: true, force: true });
   }
+});
+
+// ── A CI that never got a runner, and who re-runs it ─────────────────────────
+
+/** The fixture `make` builds, built once and copied for each test that asks. */
+function template(make) {
+  let first;
+  after(() => { if (first) rmSync(first.dir, { recursive: true, force: true }); });
+  return () => {
+    first ??= make();
+    const dir = mkdtempSync(join(tmpdir(), "release-beta-"));
+    cpSync(first.dir, dir, { recursive: true });
+    const [origin, ws, bin, log] = ["origin.git", "ws", "bin", "calls.log"].map((f) => join(dir, f));
+    git(ws, "remote", "set-url", "origin", origin);
+    return { dir, origin, ws, bin, log };
+  };
+}
+const unreleased = template(fixture);
+const mergedOnly = template(() => mergedUntagged().fx);
+
+/** The three places that wait for a CI: a run that has it come to `attempts`, whatever else goes on, and what a green end looks like. */
+const WAITS = {
+  "the release PR's CI": (attempts, scenario = {}, env = {}) => {
+    const fx = unreleased();
+    const r = withActions(fx, { main: ["success"], pr: attempts, ...scenario })("run", env);
+    return { fx, r, ci: r.runs.find((x) => x.branch === "release/v0.4.90" && !x.parked), green: r.code === 0 && /^v0\.4\.90$/m.test(originTags(fx)) };
+  },
+  "CI on the release's merge": (attempts, scenario = {}, env = {}) => {
+    const fx = mergedOnly(), merge = git(fx.origin, "rev-parse", "main");
+    const r = withActions(fx, { check: attempts, ...scenario })("run", env);
+    return { fx, r, ci: r.runs.find((x) => x.branch === "release-check/v0.4.90"), green: r.code === 0 && git(fx.origin, "rev-parse", "v0.4.90^{commit}") === merge };
+  },
+  "main's CI": (attempts, scenario = {}, env = {}) => {
+    const fx = unreleased();
+    const r = withActions(fx, { main: attempts, ...scenario })("check", { OCTOPUSH_RELEASE_MAIN_CI_WAIT: "60", ...env });
+    return { fx, r, ci: r.runs[0], green: r.code === 0 };
+  },
+};
+const RELEASE_WAITS = Object.entries(WAITS).slice(0, 2);
+const gone = (fx) => rmSync(fx.dir, { recursive: true, force: true });
+/** Nothing was merged or tagged, nor the version given up. */
+const untouched = (fx, r, why) => {
+  assert.equal(originTags(fx), "v0.4.89", `${why}: no v tag, no abandoned tag`);
+  assert.ok(!r.calls.some((c) => /-X PUT/.test(c)), why);
+};
+
+test("starved: re-runs somebody else asks for between two looks get the full CI timeout each, beside the PR's parked run", () => {
+  // With looks 290 s apart, none falls in the 10 s between an attempt starving and rerun-starved.yml's re-run.
+  const env = { OCTOPUSH_RELEASE_CI_POLL: "290" };
+  for (const [name, wait] of RELEASE_WAITS) {
+    for (const attempts of [["starved", "slow"], ["starved", "starved", "starved", "starved", "success"]]) {
+      const { fx, r, ci, green } = wait(attempts, { rerunner: true }, env);
+      const why = `${name}, ${attempts}: ${r.out}`;
+      assert.ok(green, why);
+      assert.deepEqual([ci.attempt, r.asked.length], [attempts.length, 0], why);
+      assert.ok(r.took > 2700, `${why}: longer in all than one CI timeout (${r.took} s)`);
+      if (name === "the release PR's CI") {
+        const parked = r.runs.find((x) => x.parked);
+        assert.ok(parked.sha === ci.sha && parked.created > ci.created, "the parked run is the head's newest");
+      }
+      gone(fx);
+    }
+    // An attempt that doesn't end still runs out of time: its own, not the first one's.
+    const { fx, r, ci } = wait(["starved", "never"], { rerunner: true }, env);
+    assert.equal(r.code, 2, `${name}: ${r.out}`);
+    assert.match(r.out, /CI did not finish within 45 min \(last: pending\)/);
+    assert.equal(ci.attempt, 2);
+    assert.ok(r.took >= 910 + 2700 && r.took <= 910 + 2700 + 2 * 290, `${name}: ${r.took} s`);
+    untouched(fx, r, name);
+    gone(fx);
+  }
+});
+
+test("starved: a re-run that lands between two reads of one look is never taken for a failed CI", () => {
+  for (const [name, wait] of Object.entries(WAITS)) {
+    for (const rerunAfterRead of [1, 2, 3]) {
+      const { fx, r, ci, green } = wait(["starved", "success"], { rerunAfterRead });
+      const why = `${name}, after read ${rerunAfterRead}: ${r.out}`;
+      assert.ok(green, why);
+      assert.equal(ci.attempt, 2, `${why}: one re-run, whoever was first`);
+      assert.doesNotMatch(r.out, /CI failed|is failure|abandoned/, why);
+      gone(fx);
+    }
+    // The attempt that re-run started is a result like any other.
+    const { fx, r, green } = wait(["starved", "failure"], { rerunAfterRead: 1 });
+    assert.ok(!green, name);
+    assert.match(r.out, /CI failed on the release PR|abandoned: CI failed on its merge|CI on main \([0-9a-f]{40}\) is failure/, name);
+    assert.equal(r.asked.length, 0, name);
+    gone(fx);
+  }
+});
+
+test("starved: GitHub failing to answer means \"look again\", not red, and not for ever", () => {
+  for (const [name, wait] of Object.entries(WAITS)) {
+    const once = ["head_sha=", "/jobs", "/actions/runs/\\d+$"].map((path) => ({ broken: [{ path, times: 1 }] }));
+    for (const scenario of [...once, { refused: 1 }]) {
+      const { fx, r, green } = wait(["starved", "success"], scenario, { OCTOPUSH_RELEASE_MAIN_CI_WAIT: "60" });
+      assert.ok(green, `${name}, ${JSON.stringify(scenario)}: ${r.out}`);
+      gone(fx);
+    }
+    for (const attempts of [["starved"], ["failure"]]) {
+      const { fx, r } = wait(attempts, { broken: [{ path: "/jobs", times: 1e9 }] }, { OCTOPUSH_RELEASE_MAIN_CI_WAIT: "1" });
+      assert.equal(r.code, 2, `${name}: ${r.out}`);
+      assert.match(r.out, /CI did not finish within 45 min \(last: unreadable\)|could not read CI status for main/, name);
+      assert.doesNotMatch(r.out, /CI failed|abandoned/, name);
+      untouched(fx, r, name);
+      gone(fx);
+    }
+  }
+});
+
+test("starved: a CI that really failed is red at the first look after it ends, and never re-run", () => {
+  for (const [name, wait] of Object.entries(WAITS)) {
+    const { fx, r, green } = wait(["failure"], {}, { OCTOPUSH_RELEASE_CI_POLL: "60" });
+    assert.ok(!green, name);
+    assert.match(r.out, /CI failed on the release PR|abandoned: CI failed on its merge|CI on main \([0-9a-f]{40}\) is failure/, name);
+    assert.equal(r.asked.length, 0, name);
+    assert.equal(r.took, name === "main's CI" ? 0 : 600, name);
+    assert.doesNotMatch(originTags(fx), /^v0\.4\.90$/m, name);
+    gone(fx);
+  }
+});
+
+test("starved: 8 attempts in all, then no verdict: nothing is tagged and the version isn't given up", () => {
+  for (const [name, wait] of Object.entries(WAITS)) {
+    const { fx, r, ci } = wait(["starved"]);
+    assert.equal(r.code, name === "main's CI" ? 1 : 2, `${name}: ${r.out}`);
+    assert.deepEqual([ci.attempt, r.asked.length], [8, 7], name);
+    assert.match(r.out, /CI run 10\d only lost its runner, and 7 re-run|CI on main \([0-9a-f]{40}\) is starved/, name);
+    untouched(fx, r, name);
+    gone(fx);
+    // Somebody else had them already: GitHub's count is the one that says so.
+    const spent = wait(["starved"], { attempt: 8 });
+    assert.equal(spent.r.code, r.code, `${name}: ${spent.r.out}`);
+    assert.match(spent.r.out, /run 10\d starved 8 times/, name);
+    assert.deepEqual([spent.ci.attempt, spent.r.asked.length], [8, 0], name);
+    untouched(spent.fx, spent.r, name);
+    gone(spent.fx);
+  }
+});
+
+test("starved: CI on the release's merge is judged by its own run, not by a newer one of main's on the same commit", () => {
+  const { fx, r, ci, green } = WAITS["CI on the release's merge"](["starved", "success"], { mainToo: true });
+  assert.ok(green, r.out);
+  assert.deepEqual([ci.attempt, r.asked.length], [2, 1], r.out);
+  gone(fx);
 });
