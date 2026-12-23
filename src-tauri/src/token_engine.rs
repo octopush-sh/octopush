@@ -593,17 +593,14 @@ pub struct LongPromptTier {
 ///   / 7.50, GPT-6.2 Astra 16 / 20 / 0.80 / 60.
 ///   OpenAI counts cached input and cache writes as input tokens, so the
 ///   prompt total here matches its threshold.
-/// - GPT-6.3 Astra (its model page, as quoted in #1646): above 272,000 input
-///   tokens "Standard input costs $16, cached input costs $0.80, and output
-///   costs $60" — 2× / 2× / 1.5×. The page states no long-context cache-write
-///   rate, so writes keep the standard $10 rather than an assumed $20.
+///   GPT-6.3 Astra's model page (2026-12-22) states the same tier: 16 / 20 /
+///   0.80 / 60, its cache writes at the 30-minute rate.
 pub fn long_prompt_tier(model: &str) -> Option<LongPromptTier> {
     // (threshold, input, cache hit, cache write, output) multipliers.
     let (threshold, input, cache_read, cache_write, output) = match normalize_model_id(model).as_str() {
         "claude-haiku-5-5" => (100_000, 5.0, 5.0, 5.0, 5.0),
-        "gpt-6.3-astra" => (272_000, 2.0, 2.0, 1.0, 1.5),
-        "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6.1-terra" | "gpt-6.1-sol" | "gpt-6-astra" | "gpt-6-sol"
-        | "gpt-6-luna" => (272_000, 2.0, 2.0, 2.0, 1.5),
+        "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6.1-terra" | "gpt-6.1-sol" | "gpt-6-astra"
+        | "gpt-6-sol" | "gpt-6-luna" => (272_000, 2.0, 2.0, 2.0, 1.5),
         _ => return None,
     };
     Some(LongPromptTier { threshold, input, cache_read, cache_write, output })

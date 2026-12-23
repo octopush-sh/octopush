@@ -1331,7 +1331,7 @@ mod tests {
         let mut custom = saved.clone();
         custom.name = "corp-gateway".into();
         let mut list = vec![saved, custom];
-        assert_eq!(backfill_max_output(&mut list, &defaults), 5);
+        assert_eq!(backfill_max_output(&mut list, &defaults), defaults["openai"].models.len());
         assert_eq!(list[0].models.iter().find(|m| m.id == "gpt-4o").unwrap().max_output, Some(16_384));
         assert!(list[1].models.iter().all(|m| m.max_output.is_none()), "a custom provider is left alone");
         assert_eq!(backfill_max_output(&mut list, &defaults), 0);

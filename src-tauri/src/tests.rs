@@ -22093,18 +22093,18 @@ mod pricing_table_tests {
         // 272,000 total stays short: 1M output at $5.
         let c = request_cost("gpt-6.1-terra", terra, 72_000, 1_000_000, 200_000, 0);
         assert!(near(c, (72_000.0 + 5_000_000.0 + 200_000.0 * 0.05) / 1e6), "{c}");
-        // GPT-6.3 Astra's page (#1646) states $16 input, $0.80 cached input and
-        // $60 output above 272K, and no long-context write rate: writes keep $10.
+        // GPT-6.3 Astra's page states $16 input, $20 cache writes, $0.80 cached
+        // input and $60 output above 272K (#1646).
         let astra = builtin_prices("gpt-6.3-astra").unwrap();
         assert_eq!(request_prices("gpt-6.3-astra", astra, 272_000), astra);
         let long = request_prices("openai/gpt-6.3-astra", astra, 272_001);
         assert!(near(long.input_per_m, 16.0) && near(long.cache_read_per_m, 0.80), "{long:?}");
         assert!(near(long.output_per_m, 60.0), "{long:?}");
-        assert!(near(long.cache_creation_per_m, 10.0) && near(long.cache_creation_1h_per_m, 10.0), "{long:?}");
+        assert!(near(long.cache_creation_per_m, 20.0), "{long:?}");
         let c = request_cost("gpt-6.3-astra", astra, 1, 1_000_000, 272_000, 0);
         assert!(near(c, (16.0 + 60_000_000.0 + 272_000.0 * 0.80) / 1e6), "{c}");
         let c = request_cost("gpt-6.3-astra", astra, 0, 0, 0, 300_000);
-        assert!(near(c, 300_000.0 * 10.0 / 1e6), "{c}");
+        assert!(near(c, 300_000.0 * 20.0 / 1e6), "{c}");
         // A user-edited base price scales.
         let mut edited = terra;
         edited.input_per_m = 3.0;
