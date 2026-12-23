@@ -17,7 +17,7 @@ vi.mock("../lib/ipc", () => ({
 // The comments tray reads the runs and Talk stores; it has its own tests.
 vi.mock("./review/CommentTray", () => ({ CommentTray: () => null }));
 
-import { CompanionReview, SECRET_RESCAN_MS, toReviewText } from "./CompanionReview";
+import { CompanionReview, SECRET_RESCAN_MS, buildStory, namedFiles, toReviewText } from "./CompanionReview";
 import { useReviewUnshown } from "../stores/reviewUnshownStore";
 import { resetChangedBy, useChangedBy } from "../stores/changedByStore";
 import { OUTSIDE } from "../lib/changedBy";
@@ -205,6 +205,87 @@ describe("CompanionReview", () => {
     listFileEdits.mockResolvedValue([]);
     render(<CompanionReview workspaceId="w1" workspacePath="/repo" gitStatus={gitStatus()} />);
     await waitFor(() => expect(screen.getByText(/likely hand-written/i)).toBeInTheDocument());
+  });
+
+  it("tells the crew's story from the record Changed by reads, naming only the files no stage touched (#1581)", async () => {
+    listFileEdits.mockResolvedValue([]);
+    const two = gitStatus({
+      changedFiles: [
+        { path: "src/sync.rs", status: "modified", staged: false, unstaged: true, conflicted: false },
+        { path: "src/AccountPane.tsx", status: "modified", staged: false, unstaged: true, conflicted: false },
+      ],
+    } as Partial<GitStatus>);
+    render(<CompanionReview workspaceId="w1" workspacePath="/repo" gitStatus={two} />);
+    act(() =>
+      useChangedBy.getState().publish(
+        "w1",
+        [
+          { key: "implement", label: "implement", files: 1 },
+          { key: OUTSIDE, label: "outside the crew", files: 1 },
+        ],
+        { "src/sync.rs": "implement", "src/AccountPane.tsx": null },
+      ),
+    );
+    const crewLine = await screen.findByText(/The crew changed/);
+    expect(crewLine).toHaveTextContent("The crew changed 1 file: implement.");
+    const untracked = screen.getByText(/No agent edits tracked for/);
+    expect(untracked).toHaveTextContent("No agent edits tracked for AccountPane.tsx — likely hand-written");
+    expect(untracked).toHaveAttribute("title", "src/AccountPane.tsx");
+    expect(screen.queryByText(/for these files/)).toBeNull();
+
+    // Every file a stage's work: nothing reads as hand-written.
+    act(() =>
+      useChangedBy.getState().publish("w1", [{ key: "implement", label: "implement", files: 2 }], {
+        "src/sync.rs": "implement",
+        "src/AccountPane.tsx": "implement",
+      }),
+    );
+    expect(await screen.findByText(/The crew changed/)).toHaveTextContent("The crew changed 2 files: implement.");
+    expect(screen.queryByText(/likely hand-written/)).toBeNull();
+    act(() => resetChangedBy());
+  });
+
+  it("counts a file a Talk turn edited as an agent's, not hand-written (#1581)", async () => {
+    listFileEdits.mockResolvedValue([
+      { id: 1, workspaceId: "w1", filePath: "/repo/src/AccountPane.tsx", toolName: "edit_file", messageId: 7, createdAt: new Date().toISOString() },
+    ]);
+    const two = gitStatus({
+      changedFiles: [
+        { path: "src/sync.rs", status: "modified", staged: false, unstaged: true, conflicted: false },
+        { path: "src/AccountPane.tsx", status: "modified", staged: false, unstaged: true, conflicted: false },
+      ],
+    } as Partial<GitStatus>);
+    render(<CompanionReview workspaceId="w1" workspacePath="/repo" gitStatus={two} />);
+    act(() =>
+      useChangedBy.getState().publish(
+        "w1",
+        [
+          { key: "implement", label: "implement", files: 1 },
+          { key: OUTSIDE, label: "outside the crew", files: 1 },
+        ],
+        { "src/sync.rs": "implement", "src/AccountPane.tsx": null },
+      ),
+    );
+    await waitFor(() => expect(screen.getByText(/shaped by/i)).toBeInTheDocument());
+    expect(screen.getByText(/The crew changed/)).toHaveTextContent("The crew changed 1 file: implement.");
+    expect(screen.queryByText(/likely hand-written/)).toBeNull();
+    act(() => resetChangedBy());
+  });
+
+  it("builds the story and names files plainly", () => {
+    expect(buildStory(["a.ts", "b.ts", "c.ts"], { "a.ts": "plan", "b.ts": "implement", "c.ts": null }, [])).toEqual({
+      crewFiles: 2,
+      stages: ["plan", "implement"],
+      untracked: ["c.ts"],
+    });
+    // No crew record: only the Talk turns count.
+    expect(buildStory(["a.ts", "src/b.ts"], null, [{ files: ["/repo/src/b.ts"] }])).toEqual({
+      crewFiles: 0,
+      stages: [],
+      untracked: ["a.ts"],
+    });
+    expect(namedFiles(["src/a.ts"])).toBe("a.ts");
+    expect(namedFiles(["a", "b", "c", "d", "e"])).toBe("a, b, c and 2 more");
   });
 
   it("summarises branch publish state", async () => {
