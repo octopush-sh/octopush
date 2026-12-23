@@ -3612,21 +3612,6 @@ impl CodexAccum {
     }
 }
 
-/// A string field that may be a plain string or an array of strings (codex
-/// renders commands both ways across versions).
-fn string_or_join(v: Option<&Value>) -> Option<String> {
-    match v? {
-        Value::String(s) => Some(s.clone()),
-        Value::Array(a) => Some(
-            a.iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(" "),
-        ),
-        _ => None,
-    }
-}
-
 /// The journal's `tool` entry of a Codex command: a redacted hint, the
 /// command's id (its `id` field: `item.id`, or `call_id` in the legacy
 /// schema) and what its exit status can prove (#1483).
@@ -3634,9 +3619,6 @@ fn codex_command_entry(command: &Value, id: &str, scope: &crate::orchestrator::e
     use crate::orchestrator::evidence;
     let mut entry = serde_json::json!({ "kind": "tool", "tool": "run_command" });
     evidence::note_command(&mut entry, &evidence::command_text(command.get("command")), scope);
-    if let Some(shown) = string_or_join(command.get("command")) {
-        entry["hint"] = serde_json::json!(evidence::hint(&shown, scope));
-    }
     if let Some(id) = command.get(id).and_then(Value::as_str) {
         entry["callId"] = serde_json::json!(id);
     }

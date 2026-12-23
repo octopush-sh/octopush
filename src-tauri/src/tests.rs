@@ -40435,6 +40435,8 @@ mod evidence_wiring_tests {
         Says(&'static str),
         Asks,
         Fails,
+        /// The resume was refused: the session began on another account.
+        Refused,
     }
 
     /// Runs its script, one attempt after another: each command as a Claude
@@ -40498,10 +40500,14 @@ mod evidence_wiring_tests {
                 status: match end {
                     End::Says(_) => StageStatus::Done,
                     End::Asks => StageStatus::AwaitingCheckpoint,
-                    End::Fails => StageStatus::Failed,
+                    End::Fails | End::Refused => StageStatus::Failed,
                 },
                 tool_calls: vec![],
-                error: matches!(end, End::Fails).then(|| crate::orchestrator::runner::unfinished_stage_error(true, 25)),
+                error: match end {
+                    End::Fails => Some(crate::orchestrator::runner::unfinished_stage_error(true, 25)),
+                    End::Refused => Some(crate::orchestrator::cli_runner::ACCOUNT_SWITCH_REFUSED.into()),
+                    _ => None,
+                },
                 verdict: if review { crate::orchestrator::runner::parse_verdict(text) } else { None },
                 session_id: (!api).then(|| "sess-1".to_string()),
                 blocked: matches!(end, End::Asks).then(|| BlockedAsk {
@@ -40606,6 +40612,24 @@ mod evidence_wiring_tests {
             assert_eq!(orch.resolve_checkpoint(&run, reject).await.unwrap(), RunStatus::Completed);
             let ev = evidence_of(&db, &run).await;
             assert_eq!(ev, json!({ "checks": [], "unbacked": [{ "class": "test", "state": "not_run" }] }), "{substrate}");
+        }
+    }
+
+    /// After a resume refused for another account's session, continuing it
+    /// keeps what it checked, and a fresh start has checked nothing.
+    #[tokio::test]
+    async fn only_the_session_continued_on_this_account_keeps_its_checks() {
+        for (action, unbacked) in [
+            (CheckpointAction::ContinueOnThisAccount { max_turns_override: None }, json!([])),
+            (CheckpointAction::StartFresh { max_turns_override: None }, json!([{ "class": "test", "state": "not_run" }])),
+        ] {
+            let script: [(&'static [&'static str], End); 3] = [(&["npm test"], End::Fails), (&[], End::Refused), (&[], End::Says("Tests pass."))];
+            let (orch, db, run) = run_of("claude-sonnet-5", "cli", false, &script);
+            orch.run_to_pause(&run).await.unwrap();
+            orch.resolve_checkpoint(&run, CheckpointAction::Resume { max_turns_override: None }).await.unwrap();
+            assert_eq!(evidence_of(&db, &run).await["checks"][0]["result"], "passed", "the refused resume ran nothing");
+            assert_eq!(orch.resolve_checkpoint(&run, action).await.unwrap(), RunStatus::Completed);
+            assert_eq!(evidence_of(&db, &run).await["unbacked"], unbacked);
         }
     }
 

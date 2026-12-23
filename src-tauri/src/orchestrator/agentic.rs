@@ -953,9 +953,7 @@ pub async fn run_agentic_loop_billed(
         let mut entry = serde_json::json!({
             "kind": "tool", "tool": u.name, "hint": crate::orchestrator::live::tool_hint(&u.input), "callId": u.id,
         });
-        if crate::orchestrator::evidence::is_shell(&u.name) {
-            crate::orchestrator::evidence::note_call(&mut entry, Some(&u.input), &evidence_scope);
-        }
+        crate::orchestrator::evidence::note_call(&mut entry, Some(&u.input), &evidence_scope);
         entry
     };
     // The files this loop's tools read or wrote, as they saw them, so a

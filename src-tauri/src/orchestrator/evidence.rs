@@ -14,12 +14,14 @@
 
 mod shell;
 
-pub use shell::{Edits, Facts, Scope, MAX_COMMAND};
+pub use shell::{Edits, Facts, Scope};
 
 use crate::orchestrator::types::ArtifactKind;
 use serde::{Deserialize, Serialize};
+use regex::Regex;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 /// A kind of check. `src/lib/ipc.ts` mirrors these names and the ones below;
 /// `tests/fixtures/evidence/cases.json` holds both sides to the same cases.
@@ -107,79 +109,85 @@ pub fn stage_scope(worktree: &std::path::Path) -> Scope {
     Scope::new(worktree, crate::secret_scan::known_secrets_from(&settings))
 }
 
-/// The most of a command the journal's own hint shows.
-const HINT_CHARS: usize = 120;
-
-pub fn is_shell(tool: &str) -> bool {
+fn is_shell(tool: &str) -> bool {
     matches!(tool, "Bash" | "run_command")
 }
 
-/// A command's first line as the journal shows it, redacted, then cut.
-pub fn hint(command: &str, scope: &Scope) -> String {
-    scope.label(command.trim().lines().next().unwrap_or(""), HINT_CHARS)
+fn is_edit(tool: &str) -> bool {
+    matches!(tool, "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "edit_file" | "write_file" | "apply_patch")
 }
 
-/// Adds to a shell call's `tool` entry its hint, and what the whole command
-/// can prove (`shell`).
+/// Adds to a shell call's `tool` entry its hint, redacted, and what the whole
+/// command can prove (`shell`).
 pub fn note_command(entry: &mut Value, command: &str, scope: &Scope) {
-    entry["hint"] = json!(hint(command, scope));
-    entry["shell"] = json!(shell::read(command, scope));
+    let claude = entry["tool"] == "Bash";
+    entry["hint"] = json!(scope.hint(command));
+    entry["shell"] = json!(shell::read(command, claude, scope));
 }
 
-/// [`note_command`] for a tool input: its `command`, and whether the call
-/// asks to run in the background.
+/// Adds to a call's `tool` entry what its input says: [`note_command`] for a
+/// command, and whether it runs in the background; that a file edit is
+/// `outside` the worktree.
 pub fn note_call(entry: &mut Value, input: Option<&Value>, scope: &Scope) {
     let get = |key: &str| input.and_then(|i| i.get(key));
-    note_command(entry, get("command").and_then(Value::as_str).unwrap_or(""), scope);
-    if get("run_in_background").and_then(Value::as_bool) == Some(true) {
-        entry["background"] = json!(true);
+    let tool = entry["tool"].as_str().unwrap_or("");
+    if is_shell(tool) {
+        note_command(entry, get("command").and_then(Value::as_str).unwrap_or(""), scope);
+        if get("run_in_background").and_then(Value::as_bool) == Some(true) {
+            entry["background"] = json!(true);
+        }
+    } else if is_edit(tool) {
+        let path = ["file_path", "notebook_path", "path"].iter().find_map(|k| get(k)).and_then(Value::as_str);
+        if path.is_some_and(|p| scope.outside(p)) {
+            entry["outside"] = json!(true);
+        }
     }
 }
 
-/// A command given as a string, or as its words (Codex renders both), which
-/// are quoted again so that none of them reads as syntax.
+/// A command given as a string, or as its words (Codex renders both), of
+/// which any that isn't plain is quoted, so that none reads as syntax.
 pub fn command_text(command: Option<&Value>) -> String {
+    let quoted = |w: &str| {
+        let plain = !w.is_empty() && w.chars().all(|c| c.is_ascii_alphanumeric() || "@%+=:,./_-".contains(c));
+        if plain { w.to_string() } else { format!("'{}'", w.replace('\'', "'\\''")) }
+    };
     match command {
         Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(words)) => {
-            let quoted = words.iter().filter_map(Value::as_str).map(|w| format!("'{}'", w.replace('\'', "'\\''")));
-            quoted.collect::<Vec<_>>().join(" ")
-        }
+        Some(Value::Array(words)) => words.iter().filter_map(Value::as_str).map(quoted).collect::<Vec<_>>().join(" "),
         _ => String::new(),
     }
 }
 
 /// Adds to a call's `tool_result` entry what only its whole output says, as
-/// the entry keeps the first line: a `cd` failed, so what came after may
-/// never have run; or the run passed with no test in it.
+/// the entry keeps the first line: the shell itself stopped (a `cd` failed,
+/// a pattern matched nothing), so the check may never have run; or the run
+/// passed with no test in it.
 pub fn note_output(entry: &mut Value, ok: bool, output: &str) {
-    let lower = output.to_ascii_lowercase();
-    if ok && ran_no_test(&lower) {
+    static SHELL_ERROR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^(?:\(eval\)|(?:/\S*/)?(?:zsh|bash|sh)):(?:\w+:)? ?(?:line )?\d+:").expect("shell error pattern"));
+    if ok && ran_no_test(output) {
         entry["noTests"] = json!(true);
     }
-    if !ok && lower.contains("cd:") && (lower.contains("no such file or directory") || lower.contains("not a directory")) {
-        entry["cdFailed"] = json!(true);
+    if !ok && SHELL_ERROR.is_match(output) {
+        entry["shellError"] = json!(true);
     }
 }
 
-/// The test runners' own counts in `output` (lowercase) add up to none:
-/// `cargo test no_such_name` exits 0.
+/// The test runners' own words in `output` say that none ran: a filter that
+/// matched nothing (`cargo test no_such_name` exits 0), or all skipped.
 fn ran_no_test(output: &str) -> bool {
-    let (mut none, mut some) = (false, false);
-    for line in output.lines().map(str::trim) {
-        let words: Vec<&str> = line.split_whitespace().take(3).collect();
-        let count = match words[..] {
-            // cargo, Node's runner, XCTest, Mocha.
-            ["running", n, "test" | "tests"] | ["#" | "ℹ", "tests", n] | ["executed", n, "test" | "tests"] | [n, "passing", ..] => n.parse::<u64>().ok(),
-            // Go, one line per package.
-            ["ok", ..] => Some(u64::from(!line.contains("[no tests to run]"))),
-            _ if ["no projects matched", "no test files found", "no tests found", "no tests ran"].iter().any(|s| line.starts_with(s)) => Some(0),
-            _ => None,
-        };
-        none |= count == Some(0);
-        some |= count.is_some_and(|n| n > 0);
-    }
-    none && !some
+    // Counts of tests that ran, a passing Go package, and what is said of none.
+    static RAN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?im)\b(\d+) (?:passed|passing|examples?)\b|^\W*(?:running|executed|ran|tests) (\d+)(?: tests?\b|$)").expect("test count pattern")
+    });
+    static GO_RAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^ok\s+\S+\s+[^\[\n]*$").expect("go package pattern"));
+    static NONE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b\d+ (?:skipped|ignored|todo|pending|deselected)\b|\bno tests? (?:files?|found|ran|to run|executed)\b|\bno projects matched\b")
+            .expect("no test pattern")
+    });
+    let counts: Vec<bool> = RAN.captures_iter(output).filter_map(|c| c.get(1).or(c.get(2))).map(|n| n.as_str().chars().any(|d| d != '0')).collect();
+    let some = counts.contains(&true) || GO_RAN.is_match(output);
+    !some && (!counts.is_empty() || NONE.is_match(output))
 }
 
 /// An API stage's `run_command` result: its text-based `ok` stays the
@@ -219,21 +227,13 @@ pub fn current_attempt(rows: &[String]) -> Vec<Value> {
     out
 }
 
-fn is_edit(tool: &str) -> bool {
-    matches!(tool, "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "edit_file" | "write_file" | "apply_patch")
-}
-
-/// Another program's tool that may run a check or change a file, going by
-/// its name (Codex journals its MCP calls without one).
-fn may_do_anything(tool: &str) -> bool {
-    let name = tool.to_ascii_lowercase();
-    name == "mcp_tool_call"
-        || name == "powershell"
-        || (name.starts_with("mcp__")
-            && ["run", "exec", "shell", "command", "terminal", "edit", "write", "patch", "replace", "rename", "create_file", "delete_file", "move"]
-                .iter()
-                .any(|w| name.contains(w)))
-}
+/// Tools that run no check and change no file. Any other (an MCP server's, a
+/// new one of a CLI's) may do either.
+const HARMLESS: &[&str] = &[
+    "Read", "Glob", "Grep", "LS", "NotebookRead", "WebFetch", "WebSearch", "TodoWrite", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet", "TaskOutput",
+    "BashOutput", "KillShell", "TaskStop", "ToolSearch", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode", "read_file", "list_files", "grep", "glob",
+    "ask_director", "ask_stage", "submit_verdict", "web_search",
+];
 
 /// Calls Codex journals once they're done, with no result after them.
 fn has_no_result(tool: &str) -> bool {
@@ -262,6 +262,8 @@ struct Call {
     facts: Facts,
     /// A file edit, which a failed result undoes.
     edit: bool,
+    /// Its output counts no test that ran.
+    no_tests: bool,
 }
 
 /// How Claude Code words a call it never ran.
@@ -279,8 +281,9 @@ fn ended(call: &Call, entry: &Value) -> Ended {
     let exit = if call.claude {
         match is("ok") {
             Some(true) if call.background => return Ended::Backgrounded,
-            // Moved to the background by Claude Code itself.
-            Some(true) if lower.starts_with("command ") && lower.contains("background") => None,
+            // Moved to the background by Claude Code itself, or an exit 1
+            // that it doesn't call an error.
+            Some(true) if (lower.starts_with("command ") && lower.contains("background")) || is("exitHidden") == Some(true) => None,
             Some(true) => Some(true),
             _ if NEVER_RAN.iter().any(|s| detail.starts_with(s)) => return Ended::Refused,
             _ => match detail.strip_prefix("Exit code ").map(|code| code.trim()) {
@@ -295,8 +298,7 @@ fn ended(call: &Call, entry: &Value) -> Ended {
         is("exitOk")
     };
     match exit {
-        Some(true) if is("noTests") == Some(true) => Ended::Unknown,
-        Some(false) if is("cdFailed") == Some(true) => Ended::Unknown,
+        Some(false) if is("shellError") == Some(true) => Ended::Unknown,
         Some(ok) => Ended::Exit(ok),
         None if lower.starts_with("command timed out after") => Ended::TimedOut,
         None => Ended::Unknown,
@@ -309,6 +311,8 @@ fn ended(call: &Call, entry: &Value) -> Ended {
 fn calls(entries: &[Value]) -> (Vec<Call>, Vec<(usize, Edits)>) {
     let mut calls: Vec<Call> = Vec::new();
     let mut others: Vec<(usize, Edits)> = Vec::new();
+    // The sub-agents whose own calls are journaled.
+    let agents: HashSet<&str> = entries.iter().filter_map(|e| e.get("parent").and_then(Value::as_str)).collect();
     // The open calls, by id, or by the sub-agent that made them.
     let mut open: HashMap<(bool, String), Vec<usize>> = HashMap::new();
     for (at, e) in entries.iter().enumerate() {
@@ -330,30 +334,30 @@ fn calls(entries: &[Value]) -> (Vec<Call>, Vec<(usize, Edits)>) {
             }
             Some("tool") => {
                 let tool = text("tool").unwrap_or("");
-                let hint = text("hint").unwrap_or("");
                 let facts = if is_shell(tool) {
                     // An entry from before the facts were kept has only a
                     // cut first line.
-                    e.get("shell").and_then(|f| serde_json::from_value(f.clone()).ok()).unwrap_or_else(|| shell::read_cut(hint))
-                } else if may_do_anything(tool) {
-                    Facts { maybe: CLASSES.to_vec(), edits: Edits::Maybe, ..Facts::default() }
-                } else if is_edit(tool) && !shell::temporary(hint) {
-                    Facts { edits: Edits::Yes, ..Facts::default() }
-                } else {
+                    e.get("shell").and_then(|f| serde_json::from_value(f.clone()).ok()).unwrap_or_else(|| shell::read_cut(text("hint").unwrap_or("")))
+                } else if is_edit(tool) {
+                    Facts { edits: if e["outside"] == true { Edits::No } else { Edits::Yes }, ..Facts::default() }
+                } else if HARMLESS.contains(&tool) || text("agentId").is_some_and(|id| agents.contains(id)) {
                     Facts::default()
+                } else {
+                    Facts { maybe: CLASSES.to_vec(), edits: Edits::Maybe, ..Facts::default() }
                 };
                 if text("callId").is_some() || !has_no_result(tool) {
                     open.entry(key()).or_default().push(calls.len());
                 }
                 calls.push(Call {
                     at,
-                    claude: tool == "Bash",
+                    claude: tool != "run_command",
                     background: e["background"] == true,
                     started: time,
                     ended: Ended::Unknown,
                     ms: None,
                     facts,
                     edit: is_edit(tool),
+                    no_tests: false,
                 });
             }
             Some("tool_result") => {
@@ -362,6 +366,7 @@ fn calls(entries: &[Value]) -> (Vec<Call>, Vec<(usize, Edits)>) {
                 let [call] = waiting[..] else { continue };
                 let call = &mut calls[call];
                 call.ended = if call.edit && e["ok"] == false { Ended::Refused } else { ended(call, e) };
+                call.no_tests = e["noTests"] == true;
                 call.ms = call.started.zip(time).map(|(s, t)| t.saturating_sub(s));
             }
             _ => {}
@@ -389,6 +394,7 @@ pub fn from_journal(entries: &[Value], kind: &ArtifactKind, artifact: &str) -> E
                 // From when it started: an edit made while it ran counts.
                 let since = edits.iter().filter(|(at, _)| *at > call.at).map(|(_, e)| *e).max().unwrap_or_default().max(run.then_edits);
                 let result = match call.ended {
+                    Ended::Exit(true) if class == CheckClass::Test && call.no_tests => CheckResult::Unknown,
                     // Something that may have changed the code ran since.
                     Ended::Exit(true) if run.pass && since == Edits::Maybe => CheckResult::Unknown,
                     Ended::Exit(true) if run.pass => CheckResult::Passed,
@@ -465,19 +471,35 @@ const INTENT: &[&[&str]] = &[
 const PARTIAL: &[&str] = &["0", "zero", "no", "none", "some", "most", "few", "only", "half", "many", "nearly", "almost", "neither"];
 
 /// The words of `text`: letters, digits and `'`, with `/` kept in `40/41`.
-fn words(text: &str) -> Vec<&str> {
-    text.split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '/').filter(|w| !w.is_empty()).collect()
+fn words(text: &str) -> impl DoubleEndedIterator<Item = &str> + '_ {
+    text.split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '/').filter(|w| !w.is_empty())
 }
 
 /// What comes before a claim in its sentence leaves some of them out: "0
 /// tests passed", "40 of 41 tests pass", "most tests pass".
 fn is_partial(before: &str) -> bool {
-    let words = words(before);
-    let near = &words[words.len().saturating_sub(4)..];
+    let mut near: Vec<&str> = words(before).rev().take(4).collect();
+    near.reverse();
     let count = |w: &str| w.parse::<u64>().ok();
     let of = near.windows(3).any(|w| w[1] == "of" && count(w[2]).is_some_and(|m| w[0] == "out" || count(w[0]).is_some_and(|n| n != m)));
     let slash = near.iter().filter_map(|w| w.split_once('/')).any(|(n, m)| count(n).is_some() && n != m);
     of || slash || near.iter().any(|w| PARTIAL.contains(w))
+}
+
+/// Words that may follow "tests pass" when that is the claim. Any other makes
+/// it something they do ("the new tests pass a fake clock", "pass in a clock").
+const FOLLOWS: &[&str] = &[
+    "and", "with", "without", "now", "again", "locally", "after", "for", "too", "as", "at", "under", "both", "here", "cleanly", "successfully",
+];
+
+/// `phrase` is said in `sentence` of all of them, and with nothing it is done to.
+fn says(sentence: &str, phrase: &str) -> bool {
+    sentence.match_indices(phrase).any(|(at, _)| {
+        let after = &sentence[at + phrase.len()..];
+        let object = ["pass", "passes", "passed"].iter().any(|v| phrase.ends_with(v))
+            && after.strip_prefix(' ').and_then(|a| words(a).next().filter(|w| a.starts_with(w))).is_some_and(|w| !FOLLOWS.contains(&w));
+        !after.starts_with(|c: char| c.is_alphanumeric()) && !object && (phrase.starts_with("no ") || !is_partial(&sentence[..at]))
+    })
 }
 
 /// The classes whose passing the artifact claims, one sentence at a time. A
@@ -498,14 +520,13 @@ pub fn claims(artifact: &str) -> Vec<CheckClass> {
                 said.replace_range(at..at + nothing.len(), "");
             }
         }
-        let spoken = words(&said);
+        let spoken: Vec<&str> = words(&said).collect();
         let intends = INTENT.iter().any(|m| spoken.windows(m.len()).any(|w| w == *m));
         if intends || DENIES.iter().any(|n| said.contains(n)) {
             continue;
         }
         for (class, phrases) in CLAIMS {
-            let claimed = phrases.iter().any(|p| sentence.find(p).is_some_and(|at| p.starts_with("no ") || !is_partial(&sentence[..at])));
-            if claimed && !out.contains(class) {
+            if phrases.iter().any(|p| says(sentence, p)) && !out.contains(class) {
                 out.push(*class);
             }
         }

@@ -614,6 +614,11 @@ static ENV_CREDENTIAL_NAME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|PWD|PRIVATE|CREDENTIAL|AUTH)").unwrap()
 });
 
+/// Whether a word names a credential, so that its value may follow.
+pub fn names_credential(word: &str) -> bool {
+    ENV_CREDENTIAL_NAME.is_match(word)
+}
+
 /// A `"NAME": "value"` pair with an UPPER_SNAKE name: the shape of an entry
 /// in an MCP server's `env` block.
 static MCP_ENV_PAIR: LazyLock<Regex> = LazyLock::new(|| {

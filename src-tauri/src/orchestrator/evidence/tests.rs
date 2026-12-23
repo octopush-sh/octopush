@@ -2,7 +2,7 @@
 //! (`tests/fixtures/evidence/cases.json`, which `src/lib/evidence.test.ts`
 //! draws), the recorded streams, and random commands.
 
-use super::shell::{read, Edits, Facts, Scope, MAX_COMMAND};
+use super::shell::{read, MAX_COMMAND};
 use super::*;
 use crate::orchestrator::cli_runner::{codex_fold_event, CodexAccum};
 use crate::orchestrator::live::{entries_from_stream_event, entries_in};
@@ -26,10 +26,14 @@ fn scope() -> Scope {
     Scope::new(Path::new("/work/app"), Vec::new())
 }
 
-/// A Bash call as a Claude Code stage journals it.
-fn bash(id: &str, input: Value) -> Value {
-    let event = json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": id, "name": "Bash", "input": input }] } });
+/// A tool call as a Claude Code stage journals it.
+fn call(tool: &str, id: &str, input: Value) -> Value {
+    let event = json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": id, "name": tool, "input": input }] } });
     entries_in(&event, &scope()).remove(0)
+}
+
+fn bash(id: &str, input: Value) -> Value {
+    call("Bash", id, input)
 }
 
 fn answer(id: &str, is_error: bool, text: &str) -> Value {
@@ -42,12 +46,19 @@ fn exit(id: &str, code: i64) -> Value {
 }
 
 fn edit(path: &str) -> Value {
-    json!({ "kind": "tool", "tool": "Edit", "hint": path, "callId": format!("edit-{path}") })
+    call("Edit", &format!("edit-{path}"), json!({ "file_path": path }))
 }
 
 /// One command and its exit code, as a whole journal.
 fn ran(command: &str, code: i64) -> [Value; 2] {
     [bash("c1", json!({ "command": command })), exit("c1", code)]
+}
+
+/// [`ran`], as an API stage journals it.
+fn api_ran(command: &str, code: i64) -> [Value; 2] {
+    let mut call = json!({ "kind": "tool", "tool": "run_command" });
+    note_call(&mut call, Some(&json!({ "command": command })), &scope());
+    [call, api_result(code == 0, "done", Some(code == 0), false)]
 }
 
 /// Each class the journal shows, with its result.
@@ -72,7 +83,7 @@ fn a_command_shows_only_what_its_exit_status_proves() {
             let command = case[0].as_str().expect("a command");
             for (at, code) in [(1, 0), (2, 1)] {
                 let want: BTreeMap<String, String> = serde_json::from_value(case[at].clone()).expect("results");
-                let got = shows(&ran(command, code));
+                let got = shows(&if group["tool"] == "run_command" { api_ran(command, code) } else { ran(command, code) });
                 if got != want {
                     wrong.push(format!("{command:?} exit {code} ({}): got {got:?}, want {want:?}", group["about"]));
                 }
@@ -98,6 +109,16 @@ fn each_hand_off_reads_as_its_case_says() {
             let id = format!("c{i}");
             if let Some(path) = step["edit"].as_str() {
                 journal.push(edit(path));
+                continue;
+            }
+            if let Some(tool) = step["tool"].as_str() {
+                journal.push(call(tool, &id, json!({ "description": "a sample call" })));
+                if let Some(command) = step["calls"].as_str() {
+                    let mut nested = bash("nested", json!({ "command": command }));
+                    nested["parent"] = json!(id);
+                    journal.push(nested);
+                }
+                journal.push(answer(&id, false, "done"));
                 continue;
             }
             let mut call = bash(&id, json!({ "command": step["run"], "run_in_background": step["background"] == true }));
@@ -148,7 +169,7 @@ fn the_whole_command_is_read_not_the_line_the_journal_shows() {
 fn a_command_past_the_cap_is_unknown() {
     let pad = "x".repeat(MAX_COMMAND);
     for command in [format!("npm test; echo {pad}"), format!("echo {pad}; npm test"), format!("npm test # {pad}")] {
-        let facts = read(&command, &scope());
+        let facts = read(&command, false, &scope());
         assert_eq!(facts.checks.iter().map(|c| (c.class, c.pass, c.fail)).collect::<Vec<_>>(), [(CheckClass::Test, false, false)]);
         assert_eq!((facts.maybe.len(), facts.edits), (CLASSES.len(), Edits::Maybe));
     }
@@ -163,10 +184,11 @@ fn reading_is_bounded_for_any_command() {
             "npm test && ", "npm test | ", "npm test;", "(", "{ ", "bash -c '", "xargs ", "python -m ", "pnpm yarn ", "npx ", "time ", "a=b ", "$(", "\"", "# ",
             "find -exec ", "npm test || (", "\\\n", "type-check", "env A=1 ", "--filter x ", "make test ",
         ] {
-            read(&long(unit, bytes), &scope());
+            read(&long(unit, bytes), true, &scope());
         }
-        read(&format!("{}npm test{}", "(".repeat(bytes / 3), ")".repeat(bytes / 3)), &scope());
+        read(&format!("{}npm test{}", "(".repeat(bytes / 3), ")".repeat(bytes / 3)), true, &scope());
         claims(&long("tests pass ", bytes));
+        ran_no_test(&long("0 passed ", bytes));
         claims(&long("0 failed tests pass. ", bytes));
     }
     assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
@@ -192,10 +214,11 @@ fn random_commands_never_panic_or_pass_unproven() {
     let start = Instant::now();
     for _ in 0..1_000 {
         let command: String = (0..next(24) + 1).map(|_| PIECES[next(PIECES.len())]).collect::<Vec<_>>().join(if next(2) == 0 { " " } else { "" });
-        read(&command, &scope());
+        let claude = next(2) == 0;
+        read(&command, claude, &scope());
         // A script that is whole on its own: what follows really follows it.
         let hidden = format!("{command}\n(npm test) || true");
-        for run in read(&hidden, &scope()).checks.iter().filter(|c| c.class == CheckClass::Test) {
+        for run in read(&hidden, claude, &scope()).checks.iter().filter(|c| c.class == CheckClass::Test) {
             assert!(!run.pass, "{hidden:?}");
         }
         claims(&command);
@@ -240,6 +263,8 @@ fn an_edit_counts_from_when_the_check_started() {
     assert_eq!(claim_state(&refused, "Tests pass."), []);
     // A scratch file is no source.
     assert_eq!(claim_state(&[call(), exit("t", 0), edit("/tmp/notes.md")], "Tests pass."), []);
+    // Nor is one whose path only looks like it leaves the worktree.
+    assert_eq!(claim_state(&[call(), exit("t", 0), edit("/work/app/src/a.ts")], "Tests pass."), [ClaimState::Stale]);
 }
 
 #[test]
@@ -279,6 +304,21 @@ fn an_edit_from_the_shell_is_an_edit() {
     }
 }
 
+/// The worktree may be reached through a link, and may itself be a temporary
+/// folder: an edit in it is one all the same.
+#[test]
+fn an_edit_is_outside_only_when_the_worktree_doesnt_hold_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tree, link) = (dir.path().join("tree"), dir.path().join("link"));
+    std::fs::create_dir_all(tree.join("src")).unwrap();
+    std::os::unix::fs::symlink(&tree, &link).unwrap();
+    for (worktree, reached) in [(&tree, &tree), (&link, &tree), (&tree, &link)] {
+        let scope = Scope::new(worktree, Vec::new());
+        assert!(!scope.outside(&reached.join("src/new/a.ts").to_string_lossy()), "{worktree:?} {reached:?}");
+        assert!(scope.outside(&dir.path().join("notes.md").to_string_lossy()), "{worktree:?}");
+    }
+}
+
 #[test]
 fn a_call_claude_code_refused_never_ran() {
     // The fixture: `pytest tests/eval -q`, refused.
@@ -296,30 +336,27 @@ fn a_call_claude_code_refused_never_ran() {
 }
 
 #[test]
-fn claude_code_results_that_say_nothing_are_unknown() {
-    let shown = |is_error, text: &str| result_of(&[bash("t", json!({ "command": "npm test" })), answer("t", is_error, text)], CheckClass::Test);
-    assert_eq!(shown(true, "Exit code 1\nfailed"), Some(CheckResult::Failed));
-    assert_eq!(shown(true, "Exit code 127\nnpm: command not found"), Some(CheckResult::Unknown));
-    assert_eq!(shown(true, "Exit code 143\nCommand timed out after 2m"), Some(CheckResult::Unknown));
-    assert_eq!(shown(true, "something new"), Some(CheckResult::Unknown));
-    assert_eq!(shown(true, "Command timed out after 2m 0.0s"), Some(CheckResult::TimedOut));
-    // Claude Code moved it to the background; the call didn't ask to.
-    assert_eq!(shown(false, "Command running in background with ID: b1"), Some(CheckResult::Unknown));
-    // A run that prints about the background is a run.
-    assert_eq!(shown(false, "3 jobs running in background: ok"), Some(CheckResult::Passed));
-    assert_eq!(shown(false, "No projects matched the filters in /work/app"), Some(CheckResult::Unknown));
-    for (output, want) in [
-        ("running 0 tests\n\ntest result: ok. 0 passed", CheckResult::Unknown),
-        ("running 12 tests\ntest result: ok\n   Doc-tests app\nrunning 0 tests", CheckResult::Passed),
-        ("ok  \tapp/a\t0.1s [no tests to run]\n", CheckResult::Unknown),
-        ("ok  \tapp/a\t0.1s [no tests to run]\nok  \tapp/b\t0.2s", CheckResult::Passed),
-        ("\n  0 passing (1ms)", CheckResult::Unknown),
-        ("# tests 0\n# pass 0", CheckResult::Unknown),
-    ] {
-        assert_eq!(shown(false, output), Some(want), "{output}");
+fn a_result_is_read_from_what_the_call_printed() {
+    for case in cases()["outputs"].as_array().expect("outputs") {
+        let want: CheckResult = serde_json::from_value(case[2].clone()).expect("a result");
+        let journal = [bash("t", json!({ "command": "npm test" })), answer("t", case[1] == true, case[0].as_str().expect("an output"))];
+        assert_eq!(result_of(&journal, CheckClass::Test), Some(want), "{}", case[0]);
     }
-    let failed_cd = [bash("t", json!({ "command": "cd web && npm test" })), answer("t", true, "Exit code 1\nbash: cd: web: No such file or directory")];
-    assert_eq!(result_of(&failed_cd, CheckClass::Test), Some(CheckResult::Unknown));
+    // What says that no test ran says nothing of a build.
+    let build = [bash("b", json!({ "command": "npm run build" })), answer("b", false, "3 skipped")];
+    assert_eq!(result_of(&build, CheckClass::Build), Some(CheckResult::Passed));
+}
+
+/// Claude Code says when it calls an exit of 1 no error, for commands the
+/// reader doesn't know it of.
+#[test]
+fn an_exit_claude_code_calls_no_error_proves_nothing() {
+    let mut event = json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": "t", "content": "done" }] } });
+    let result = |event: &Value| result_of(&[bash("t", json!({ "command": "npm test" })), entries_in(event, &scope()).remove(0)], CheckClass::Test);
+    event["tool_use_result"] = json!({ "stdout": "done", "returnCodeInterpretation": null });
+    assert_eq!(result(&event), Some(CheckResult::Passed));
+    event["tool_use_result"]["returnCodeInterpretation"] = json!("Files differ");
+    assert_eq!(result(&event), Some(CheckResult::Unknown));
 }
 
 #[test]
@@ -398,6 +435,7 @@ fn an_api_result_says_whether_the_command_ran() {
         ("Command timed out after 120s and was killed.", Some(false), false, CheckResult::TimedOut),
         ("Command stopped by the director.", Some(false), false, CheckResult::Unknown),
         ("bash: line 0: cd: web: No such file or directory", Some(false), false, CheckResult::Unknown),
+        ("running 0 tests", Some(true), false, CheckResult::Unknown),
         ("Operation not permitted", None, false, CheckResult::Unknown),
         // Its own text is output, once it passed.
         ("Not run: 0 suites", Some(true), false, CheckResult::Passed),
@@ -453,6 +491,8 @@ fn a_resumed_session_keeps_its_checks_and_a_fresh_start_doesnt() {
 fn no_credential_reaches_the_journal_or_the_evidence() {
     // Built here, so no scanner reads a key in this file.
     let (mine, token) = (format!("own-{}", "k3y".repeat(8)), format!("ghp_{}", "a1B2".repeat(9)));
+    // One with no shape of its own: only the words around it say what it is.
+    let plain = ["Qz7k", "mV2d", "xL9s", "pT4h", "wR6n"].concat();
     let scope = Scope::new(Path::new("/work/app"), vec![KnownSecret::new("your sample key", mine.clone())]);
     for command in [
         format!("API_TOKEN={mine} npm test -- --token {mine}"),
@@ -460,6 +500,11 @@ fn no_credential_reaches_the_journal_or_the_evidence() {
         format!("npm test -- {} {token}", "x".repeat(70)),
         format!("npm test -- {} {mine}", "word ".repeat(900)),
         format!("npm test $(echo {token})"),
+        format!("npm test -- api_key: \"{plain}\""),
+        format!("PASSWORD='a b {plain}' npm test"),
+        format!("npm test $(date) PASSWORD='a b {plain}'"),
+        format!("npm test -- PRIVATE='a b {plain}'"),
+        format!("npm test <<EOF\n{plain}\nEOF"),
     ] {
         let event = json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": "c1", "name": "Bash", "input": { "command": command } }] } });
         let call = entries_in(&event, &scope).remove(0);
@@ -468,7 +513,7 @@ fn no_credential_reaches_the_journal_or_the_evidence() {
         let refused = entries_in(&refusal, &scope).remove(0);
         let evidence = serde_json::to_string(&from_journal(&[call.clone(), refused.clone()], DIFF, "")).unwrap();
         for said in [call.to_string(), refused.to_string(), evidence.clone()] {
-            for secret in [&mine, &token] {
+            for secret in [&mine, &token, &plain] {
                 assert!(!said.contains(&secret[..12]), "{said}");
             }
         }

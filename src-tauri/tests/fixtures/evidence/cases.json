@@ -1,5 +1,5 @@
 {
-  "about": "The evidence line's cases (#1483), for both sides: src-tauri/src/orchestrator/evidence/tests.rs runs the commands, the claims and the hand-offs through the reader, and src/lib/evidence.test.ts draws each hand-off's evidence. A command case is [command, what an exit 0 shows, what an exit 1 shows], run from a stage whose worktree is /work/app; a class left out shows nothing. A hand-off's steps are what the stage did, in order.",
+  "about": "The evidence line's cases (#1483), for both sides: src-tauri/src/orchestrator/evidence/tests.rs runs the commands, the claims and the hand-offs through the reader, and src/lib/evidence.test.ts draws each hand-off's evidence. A command case is [command, what an exit 0 shows, what an exit 1 shows], run from a stage whose worktree is /work/app by Claude Code's Bash tool, or by the group's `tool`; a class left out shows nothing. An output case is [what `npm test` printed, whether Claude Code called it an error, the result]. A hand-off's steps are what the stage did, in order.",
   "commands": [
     {
       "about": "what a plain command proves",
@@ -63,13 +63,54 @@
         ["npm run dev & npm test", { "test": "passed" }, { "test": "failed" }],
         ["set -o pipefail; npm test 2>&1 | tail -20", { "test": "passed" }, { "test": "failed" }],
         ["set -euo pipefail\nnpm test | tee out.log", { "test": "passed" }, { "test": "failed" }],
-        ["set -o pipefail; npm test | grep -v noise", { "test": "passed" }, { "test": "unknown" }],
         ["set -o pipefail; echo y | npm test", { "test": "passed" }, { "test": "unknown" }],
         ["npm test | exit 0; npm run lint", { "test": "unknown", "lint": "unknown" }, { "test": "unknown", "lint": "unknown" }],
         ["npm test | tail -20; set -o pipefail", { "test": "unknown" }, { "test": "unknown" }],
         ["set -o pipefail; set +o pipefail; npm test | tail", { "test": "unknown" }, { "test": "unknown" }],
         ["set -o pipefail; bash -c 'npm test | tail'", { "test": "unknown" }, { "test": "unknown" }],
         ["bash -o pipefail -c 'npm test | tail'", { "test": "passed" }, { "test": "failed" }]
+      ]
+    },
+    {
+      "about": "Claude Code's Bash tool calls an exit 1 of a last grep, find, diff, test or git diff no error",
+      "cases": [
+        ["npm test && git diff --stat", { "test": "unknown" }, { "test": "unknown" }],
+        ["npm test && git --no-pager diff", { "test": "unknown" }, { "test": "unknown" }],
+        ["npm test && git grep TODO", { "test": "unknown" }, { "test": "unknown" }],
+        ["npm test; grep -c ok out.txt", { "test": "unknown" }, { "test": "unknown" }],
+        ["npm test && rg TODO src", { "test": "unknown" }, { "test": "unknown" }],
+        ["npm test && find . -name '*.snap'", { "test": "unknown" }, { "test": "unknown" }],
+        ["npm test && diff a.txt b.txt", { "test": "unknown" }, { "test": "unknown" }],
+        ["npm test && test -f out.txt", { "test": "unknown" }, { "test": "unknown" }],
+        ["npm test && [ -f out.txt ]", { "test": "unknown" }, { "test": "unknown" }],
+        ["npm run build && ls dist | grep js", { "build": "unknown" }, { "build": "unknown" }],
+        ["npm test && (cd app && LC_ALL=C grep -q x y)", { "test": "unknown" }, { "test": "unknown" }],
+        ["set -o pipefail; npm test | grep -v noise", { "test": "unknown" }, { "test": "unknown" }],
+        ["git diff --stat && npm test", { "test": "passed" }, { "test": "unknown" }],
+        ["npm test && git diff | cat", { "test": "passed" }, { "test": "failed" }],
+        ["npm test && bash -c 'grep -q x y'", { "test": "unknown" }, { "test": "unknown" }]
+      ]
+    },
+    {
+      "about": "it runs them in an `eval … && …`, where `set -e` stops nothing; in a shell of its own it does",
+      "cases": [
+        ["set -e; npm run lint; npm test", { "lint": "unknown", "test": "passed" }, { "lint": "unknown", "test": "failed" }],
+        ["set -e\nnpm test\necho done", { "test": "unknown" }, { "test": "unknown" }],
+        ["set -euo pipefail\nnpm test | tail -5\necho done", { "test": "unknown" }, { "test": "unknown" }],
+        ["bash -ec 'npm run lint; npm test'", { "lint": "passed", "test": "passed" }, { "lint": "unknown", "test": "unknown" }],
+        ["bash -c 'set -e; npm test; echo done'", { "test": "passed" }, { "test": "failed" }],
+        ["bash -c 'set -e; set +e; npm test; echo done'", { "test": "unknown" }, { "test": "unknown" }]
+      ]
+    },
+    {
+      "about": "Codex and API stages run a command in a shell of its own, and report its exit as it is",
+      "tool": "run_command",
+      "cases": [
+        ["npm test && git diff --stat", { "test": "passed" }, { "test": "unknown" }],
+        ["set -o pipefail; npm test | grep -v noise", { "test": "passed" }, { "test": "unknown" }],
+        ["set -e; npm run lint; npm test", { "lint": "passed", "test": "passed" }, { "lint": "unknown", "test": "unknown" }],
+        ["/bin/bash -lc 'set -e\nnpm test\necho done'", { "test": "passed" }, { "test": "failed" }],
+        ["npm test 2>&1 | tail -20", { "test": "unknown" }, { "test": "unknown" }]
       ]
     },
     {
@@ -83,7 +124,6 @@
         ["cargo test; npm test", { "test": "unknown" }, { "test": "failed" }],
         ["npm test || exit 1", { "test": "passed" }, { "test": "failed" }],
         ["npm test || { echo broken; exit 1; }", { "test": "passed" }, { "test": "failed" }],
-        ["set -e; npm run lint; npm test", { "lint": "passed", "test": "passed" }, { "lint": "unknown", "test": "unknown" }],
         ["grep -q foo x && npm test", { "test": "passed" }, { "test": "unknown" }],
         ["[ -f package.json ] && npm test", { "test": "passed" }, { "test": "unknown" }],
         ["make lint test", { "lint": "passed", "test": "passed" }, { "lint": "unknown", "test": "unknown" }],
@@ -168,7 +208,7 @@
         ["node --import tsx --test", { "test": "passed" }, { "test": "failed" }],
         ["node scripts/run.js --test", { "test": "unknown" }, { "test": "unknown" }],
         ["python3 manage.py migrate test", { "test": "unknown" }, { "test": "unknown" }],
-        ["xcodebuild -scheme test build", { "build": "passed" }, { "build": "failed" }],
+        ["xcodebuild -scheme App test", { "test": "unknown" }, { "test": "unknown" }],
         ["./test", { "test": "unknown" }, { "test": "unknown" }],
         ["bin/test --all", { "test": "unknown" }, { "test": "unknown" }],
         ["make", { "build": "unknown" }, { "build": "unknown" }]
@@ -185,12 +225,26 @@
         ["pytest --collect-only -q", {}, {}],
         ["make -n test", {}, {}],
         ["command -v eslint", {}, {}],
-        ["go test -run '^$' ./...", {}, {}],
         ["npx playwright install", {}, {}],
         ["npm run test --if-present", { "test": "unknown" }, { "test": "unknown" }],
         ["npx vitest run --passWithNoTests", { "test": "unknown" }, { "test": "unknown" }],
         ["ruff check --exit-zero", { "lint": "unknown" }, { "lint": "unknown" }],
-        ["npx tsc -v", { "types": "unknown" }, { "types": "unknown" }]
+        ["npx tsc -v", { "types": "unknown" }, { "types": "unknown" }],
+        ["make -Bn test", { "test": "unknown" }, { "test": "unknown" }],
+        ["make -j4 -s test", { "test": "passed" }, { "test": "failed" }],
+        ["just --show test", { "test": "unknown" }, { "test": "unknown" }],
+        ["just -n test", {}, {}],
+        ["rake -T test", { "test": "unknown" }, { "test": "unknown" }],
+        ["task --summary test", { "test": "unknown" }, { "test": "unknown" }],
+        ["go test -n ./...", { "test": "unknown" }, { "test": "unknown" }],
+        ["go test -run '^$' ./...", { "test": "unknown" }, { "test": "unknown" }],
+        ["pytest --markers", { "test": "unknown" }, { "test": "unknown" }],
+        ["pytest --fixtures", { "test": "unknown" }, { "test": "unknown" }],
+        ["npx tsc -b --clean", { "types": "unknown" }, { "types": "unknown" }],
+        ["golangci-lint run", { "lint": "passed" }, { "lint": "failed" }],
+        ["golangci-lint run --issues-exit-code=0", { "lint": "unknown" }, { "lint": "unknown" }],
+        ["ruff check -qe", { "lint": "unknown" }, { "lint": "unknown" }],
+        ["bash -nc 'npm test'", { "test": "unknown" }, { "test": "unknown" }]
       ]
     },
     {
@@ -213,6 +267,42 @@
       ]
     }
   ],
+  "outputs": [
+    ["41 passed", false, "passed"],
+    ["running 0 tests\n\ntest result: ok. 0 passed; 0 failed", false, "unknown"],
+    ["running 12 tests\ntest result: ok. 12 passed; 0 failed\n   Doc-tests app\nrunning 0 tests\ntest result: ok. 0 passed", false, "passed"],
+    ["?   \tapp/a\t[no test files]", false, "unknown"],
+    ["ok  \tapp/a\t0.1s [no tests to run]", false, "unknown"],
+    ["ok  \tapp/a\t0.1s [no tests to run]\n?   \tapp/b\t[no test files]\nok  \tapp/c\t(cached)", false, "passed"],
+    ["Test Suite 'All tests' passed\n\t Executed 0 tests, with 0 failures (0 unexpected) in 0.000 seconds", false, "unknown"],
+    ["\t Executed 12 tests, with 0 failures (0 unexpected) in 0.2 seconds", false, "passed"],
+    ["\nRan 0 tests in 0.000s\n\nOK", false, "unknown"],
+    ["\nRan 7 tests in 0.010s\n\nOK", false, "passed"],
+    ["0 examples, 0 failures", false, "unknown"],
+    ["12 examples, 0 failures, 1 pending", false, "passed"],
+    ["  0 passing (1ms)", false, "unknown"],
+    ["# tests 0\n# pass 0", false, "unknown"],
+    ["# tests 3\n# pass 3", false, "passed"],
+    ["Test Suites: 1 skipped, 0 of 1 total\nTests:       3 skipped, 3 total", false, "unknown"],
+    ["Test Suites: 2 passed, 2 total\nTests:       1 skipped, 40 passed, 41 total", false, "passed"],
+    [" Test Files  1 skipped (1)\n      Tests  3 skipped (3)", false, "unknown"],
+    ["====== 3 skipped in 0.02s ======", false, "unknown"],
+    ["No projects matched the filters in \"/work/app\"", false, "unknown"],
+    ["3 jobs running in background: ok", false, "passed"],
+    ["Command running in background with ID: b1", false, "unknown"],
+    ["Exit code 1\nfailed", true, "failed"],
+    ["Exit code 1\n(eval):1: no matches found: *.spec.ts", true, "unknown"],
+    ["Exit code 1\n(eval):cd:1: no such file or directory: web", true, "unknown"],
+    ["Exit code 1\nzsh:1: parse error near `)'", true, "unknown"],
+    ["Exit code 1\nbash: line 1: cd: web: No such file or directory", true, "unknown"],
+    ["Exit code 1\n/bin/bash: line 3: syntax error", true, "unknown"],
+    ["Exit code 124", true, "timed_out"],
+    ["Exit code 127\nnpm: command not found", true, "unknown"],
+    ["Exit code 143\nCommand timed out after 2m", true, "unknown"],
+    ["Command timed out after 2m 0.0s", true, "timed_out"],
+    ["Permission to use Bash with command npm test has been denied.", true, "refused"],
+    ["something new", true, "unknown"]
+  ],
   "claims": [
     ["Done. All tests pass and the build succeeds.", ["test", "build"]],
     ["Lint is clean; it type-checks.", ["lint", "types"]],
@@ -223,6 +313,13 @@
     ["I verified that tests pass.", ["test"]],
     ["Done. Tests pass. Make sure the build succeeds on CI.", ["test"]],
     ["- [x] Tests pass", ["test"]],
+    ["All tests pass (41).", ["test"]],
+    ["Tests pass and the build passes again.", ["test", "build"]],
+    ["The new tests pass a fake clock to the scheduler.", []],
+    ["The build passes VERSION through to the app.", []],
+    ["The tests passed the wrong flag.", []],
+    ["The tests pass in a fake clock.", []],
+    ["I got the tests passing a clock.", []],
     ["No lint errors, no type errors.", ["lint", "types"]],
     ["0 tests passed", []],
     ["40 of 41 tests pass.", []],
@@ -398,6 +495,62 @@
       "says": "Tests pass.",
       "evidence": { "checks": [], "unbacked": [{ "class": "test", "state": "unknown" }] },
       "line": ["tests — claimed, result unknown"],
+      "contradicted": []
+    },
+    {
+      "name": "a tool that may have run them",
+      "steps": [{ "tool": "mcp__xcode__test_app" }],
+      "says": "Tests pass.",
+      "evidence": { "checks": [], "unbacked": [{ "class": "test", "state": "unknown" }] },
+      "line": ["tests — claimed, result unknown"],
+      "contradicted": []
+    },
+    {
+      "name": "tools that run nothing",
+      "steps": [{ "run": "npm test", "exit": 0, "ms": 41000 }, { "tool": "Read" }, { "tool": "TodoWrite" }],
+      "says": "Tests pass. Lint is clean.",
+      "evidence": { "checks": [{ "class": "test", "command": "npm test", "result": "passed", "ms": 41000, "beforeEdit": false }], "unbacked": [{ "class": "lint", "state": "not_run" }] },
+      "line": ["tests ✓ 41s", "lint — claimed, not run"],
+      "contradicted": ["lint"]
+    },
+    {
+      "name": "a sub-agent whose calls the journal doesn't have",
+      "steps": [{ "tool": "Agent" }],
+      "says": "Tests pass.",
+      "evidence": { "checks": [], "unbacked": [{ "class": "test", "state": "unknown" }] },
+      "line": ["tests — claimed, result unknown"],
+      "contradicted": []
+    },
+    {
+      "name": "a sub-agent whose calls it has",
+      "steps": [{ "tool": "Agent", "calls": "ls src" }],
+      "says": "Tests pass.",
+      "evidence": { "checks": [], "unbacked": [{ "class": "test", "state": "not_run" }] },
+      "line": ["tests — claimed, not run"],
+      "contradicted": ["test"]
+    },
+    {
+      "name": "a commit whose hooks may have run them",
+      "steps": [{ "run": "git commit -m 'Fix the parser'", "exit": 0 }],
+      "says": "Lint is clean.",
+      "evidence": { "checks": [], "unbacked": [{ "class": "lint", "state": "unknown" }] },
+      "line": ["lint — claimed, result unknown"],
+      "contradicted": []
+    },
+    {
+      "name": "a commit without its hooks",
+      "steps": [{ "run": "git commit --no-verify -m 'Fix the parser'", "exit": 0 }],
+      "says": "Lint is clean.",
+      "evidence": { "checks": [], "unbacked": [{ "class": "lint", "state": "not_run" }] },
+      "line": ["lint — claimed, not run"],
+      "contradicted": ["lint"]
+    },
+    {
+      "name": "an edit outside the worktree",
+      "steps": [{ "run": "npm test", "exit": 0, "ms": 41000 }, { "edit": "/home/sample/.claude/plans/plan.md" }],
+      "says": "Tests pass.",
+      "evidence": { "checks": [{ "class": "test", "command": "npm test", "result": "passed", "ms": 41000, "beforeEdit": false }], "unbacked": [] },
+      "line": ["tests ✓ 41s"],
       "contradicted": []
     },
     {

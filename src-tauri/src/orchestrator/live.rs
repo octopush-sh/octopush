@@ -372,9 +372,7 @@ pub fn entries_in(v: &Value, scope: &crate::orchestrator::evidence::Scope) -> Ve
                         } else if let Some(id) = block.get("id").and_then(Value::as_str) {
                             entry["callId"] = json!(id);
                         }
-                        if evidence::is_shell(name) {
-                            evidence::note_call(&mut entry, input, scope);
-                        }
+                        evidence::note_call(&mut entry, input, scope);
                         out.push(entry);
                         // Every Claude stage disallows the question tool; an
                         // older CLI may still offer it, and headless nobody answers.
@@ -393,13 +391,17 @@ pub fn entries_in(v: &Value, scope: &crate::orchestrator::evidence::Scope) -> Ve
                     let text = block.get("content").map(content_to_text).unwrap_or_default();
                     // A refusal repeats the command it refused.
                     let detail = if !ok && text.starts_with("Permission to use ") {
-                        scope.label(text.lines().next().unwrap_or(""), 120)
+                        scope.hint(&text)
                     } else {
                         summarize(&text)
                     };
                     let mut entry = json!({ "kind": "tool_result", "ok": ok, "detail": detail });
                     if let Some(id) = block.get("tool_use_id").and_then(Value::as_str) {
                         entry["callId"] = json!(id);
+                    }
+                    // Claude Code calls some exits of 1 no error (`grep`, `diff`).
+                    if ok && v.pointer("/tool_use_result/returnCodeInterpretation").is_some_and(|r| !r.is_null()) {
+                        entry["exitHidden"] = json!(true);
                     }
                     evidence::note_output(&mut entry, ok, &text);
                     out.push(entry);
