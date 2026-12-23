@@ -761,31 +761,67 @@ pub(crate) fn own_commands(command: &str) -> Result<Vec<String>, TooNested> {
         own.push(line.to_string());
         None::<()>
     };
-    each_command_at(command, 0, &mut budget, |line| spans(&split_bodies(line).0), &mut keep)?;
+    each_command_at(command, 0, &mut budget, |read| nested_apart(read).0, &mut keep)?;
     Ok(own)
 }
 
-/// `nested`: the commands a line nests, one level down.
+/// `nested`: the commands a line nests, one level down, given it lexed.
 fn each_command_at<T, F: FnMut(&str) -> Option<T>>(
     command: &str,
     depth: usize,
     budget: &mut usize,
-    nested: fn(&str) -> Vec<String>,
+    nested: fn(Lexer) -> Vec<String>,
     check: &mut F,
 ) -> Result<Option<T>, TooNested> {
-    let inner = nested(command);
-    if !inner.is_empty() {
-        if depth >= MAX_COMMAND_NESTING || inner.len() > *budget {
-            return Err(TooNested);
-        }
-        *budget -= inner.len();
-        for c in &inner {
-            if let Some(found) = each_command_at(c, depth + 1, budget, nested, check)? {
-                return Ok(Some(found));
+    let read = Lexer::read(command, Reading::Plain);
+    let others = other_readings(command, &read).into_iter().map(|line| (Lexer::read(&line, Reading::Plain), line));
+    for (read, command) in std::iter::once((read, command.to_string())).chain(others.collect::<Vec<_>>()) {
+        let inner = nested(read);
+        if !inner.is_empty() {
+            if depth >= MAX_COMMAND_NESTING || inner.len() > *budget {
+                return Err(TooNested);
+            }
+            *budget -= inner.len();
+            for c in &inner {
+                if let Some(found) = each_command_at(c, depth + 1, budget, nested, check)? {
+                    return Ok(Some(found));
+                }
             }
         }
+        if let Some(found) = check(&command) {
+            return Ok(Some(found));
+        }
     }
-    Ok(check(command))
+    Ok(None)
+}
+
+/// `line` written out the other ways a shell may read it, when it may. Each
+/// `<<` that may open no here-document is blanked out: one in arithmetic
+/// (`((x=1<<2))`, `a[1<<2]=x`), or one no end line follows; the lines after
+/// it are then commands. And each `$(…)` is cut to `$(:)` where the bash 3.2
+/// macOS ships ([`flat_end`]) closes it elsewhere than newer shells
+/// ([`span_end`]); what follows is then the line's. `read`: the line lexed.
+/// Pure.
+fn other_readings(line: &str, read: &Lexer) -> Vec<String> {
+    let mut out = Vec::new();
+    if read.shift {
+        let mut lexer = Lexer::read(line, Reading::Shifts);
+        for (from, to) in lexer.cuts {
+            lexer.s[from..to].fill(' ');
+        }
+        out.push(lexer.s.into_iter().collect());
+    }
+    if read.uneven {
+        let (lexer, mut text, mut at) = (Lexer::read(line, Reading::Flat), String::new(), 0);
+        for (from, to) in lexer.cuts {
+            text.extend(&lexer.s[at..from]);
+            text.push(':');
+            at = to;
+        }
+        text.extend(&lexer.s[at..]);
+        out.push(text);
+    }
+    out
 }
 
 /// [`dangerous_command`] for one line, its nested commands aside.
@@ -927,63 +963,99 @@ fn command_name(t: &str) -> &str {
     t.rsplit('/').next().unwrap_or(t)
 }
 
-/// The commands `line` runs inside it, one level down, each to be checked on
-/// its own: the body of every top-level `$(…)`, `<(…)` and `>(…)` (to its
-/// matching paren, or the end of the line) and backtick span, and the string
-/// a shell runs with `-c` (`bash -c '…'`, `sh -ec "…"`, `/bin/zsh -lc …`)
-/// outside them. Spans inside a span are the next level's, so one pass reads
-/// each byte once. A here-document's body is read apart from the line and
-/// from the other bodies ([`split_bodies`]), so what it leaves open (a
-/// backtick, a `$(`) ends with it. Pure.
-fn nested_commands(line: &str) -> Vec<String> {
-    let (outside, bodies) = split_bodies(line);
-    let mut out = spans(&outside);
+/// The commands a line runs inside it, one level down, each to be checked on
+/// its own: the body of every top-level `$(…)`, `<(…)` and `>(…)` (to where
+/// [`span_end`] closes it, or the end of the line) and backtick span, and the
+/// string a shell runs with `-c`. Spans inside a span are the next level's. A
+/// here-document's body is read apart from the line and from the other
+/// bodies, so what it leaves open (a backtick, a `$(`) ends with it. Pure.
+fn nested_commands(read: Lexer) -> Vec<String> {
+    let (mut out, bodies) = nested_apart(read);
     out.extend(bodies.iter().flat_map(|b| spans(b)));
     out
 }
 
-/// [`nested_commands`] for text that holds no here-document's body.
+/// [`nested_commands`] outside the line's here-documents, and those
+/// ([`Lexed::bodies`]).
+fn nested_apart(lexer: Lexer) -> (Vec<String>, Vec<String>) {
+    let mut cuts = lexer.spans;
+    cuts.extend(lexer.docs.iter().map(|&((start, next), _)| (start, next, '\n')));
+    cuts.sort_unstable();
+    // What is left may hold spans the shell reads as text here (in quotes, a
+    // comment) and another one runs: they count, apart from the shell's own.
+    let (mut out, mut inner, mut left, mut at) = (Vec::new(), Vec::new(), String::new(), 0);
+    for (from, to, kind) in cuts {
+        let text = &lexer.s[from..to];
+        // A span goes with the character that opens it and the one that closes it.
+        let around = usize::from(kind != '\n');
+        left.extend(&lexer.s[at..from - around]);
+        left.extend((around == 1).then_some(' '));
+        at = (to + around).min(lexer.s.len());
+        match kind {
+            '(' => out.push(text.iter().collect()),
+            '`' => out.push(unticked(text)),
+            '{' => inner.extend(spans(&text.iter().collect::<String>())),
+            _ => {}
+        }
+    }
+    left.extend(&lexer.s[at..]);
+    out.extend(inner);
+    out.extend(spans(&left));
+    // The string of `bash -c '…'`, however it is quoted.
+    for command in lexer.out.chunk_by(|a, b| a.segment == b.segment) {
+        let words: Vec<&str> = command.iter().filter(|w| w.role != WordRole::Data && !w.redirect).map(|w| w.word.as_str()).collect();
+        let Some(shell) = words.iter().position(|w| crate::talk_guard::SHELLS.contains(&command_name(w))) else { continue };
+        let flag = words[shell..].iter().position(|w| w.starts_with('-') && !w.starts_with("--") && w.contains('c'));
+        let string = flag.and_then(|f| words.get(shell + f + 1)).filter(|s| !out.iter().any(|known| known == *s));
+        out.extend(string.map(|s| s.to_string()));
+    }
+    (out, lexer.docs.into_iter().map(|(_, body)| body).collect())
+}
+
+/// What a backtick span holding `text` runs: in it a `\` keeps one more level
+/// of them, `$` and itself.
+fn unticked(text: &[char]) -> String {
+    let (mut out, mut j) = (String::new(), 0);
+    while let Some(&c) = text.get(j) {
+        j += 1;
+        match text.get(j) {
+            Some(&next @ ('`' | '$' | '\\')) if c == '\\' => {
+                out.push(next);
+                j += 1;
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// What reads as a span or as `bash -c '…'` in text no shell has read yet.
 fn spans(line: &str) -> Vec<String> {
-    let bytes = line.as_bytes();
+    let s: Vec<char> = line.chars().collect();
     let mut out = Vec::new();
     // `line` without its spans, for the `-c` strings of this level.
     let mut outer = String::with_capacity(line.len());
-    let (mut i, mut kept) = (0, 0);
-    while i < bytes.len() {
-        let opens_sub = bytes[i] == b'(' && i > 0 && matches!(bytes[i - 1], b'$' | b'<' | b'>');
-        if !opens_sub && bytes[i] != b'`' {
+    let mut i = 0;
+    while let Some(&c) = s.get(i) {
+        if c == '(' && i > 0 && matches!(s[i - 1], '$' | '<' | '>') {
+            let end = span_end(&s, i, false).unwrap_or(s.len());
+            out.push(s[i + 1..end].iter().collect());
+            i = end;
+        } else if c == '`' {
+            // One written `\`` in a string a shell runs closes at the next.
+            let escaped = i > 0 && s[i - 1] == '\\';
+            let end = if escaped { s[i + 1..].iter().position(|c| *c == '`').map(|n| i + 1 + n) } else { backtick_end(&s, i + 1) };
+            let end = end.unwrap_or(s.len());
+            out.push(unticked(&s[i + 1..end]));
+            i = end;
+        } else {
+            outer.push(c);
             i += 1;
             continue;
         }
-        let start = i + 1;
-        let mut end = bytes.len();
-        let mut j = start;
-        if opens_sub {
-            let mut depth = 1usize;
-            while j < bytes.len() {
-                match bytes[j] {
-                    b'(' => depth += 1,
-                    b')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            end = j;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                j += 1;
-            }
-        } else if let Some(k) = line[start..].find('`') {
-            end = start + k;
-        }
-        out.push(line[start..end].to_string());
-        outer.push_str(&line[kept..i]);
         outer.push(' ');
-        i = (end + 1).min(bytes.len());
-        kept = i;
+        i += 1;
     }
-    outer.push_str(&line[kept.min(line.len())..]);
     static SHELL_C: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = SHELL_C.get_or_init(|| {
         regex::Regex::new(
@@ -993,7 +1065,7 @@ fn spans(line: &str) -> Vec<String> {
     });
     for cap in re.captures_iter(&outer) {
         if let Some(arg) = cap.get(1).or(cap.get(2)).or(cap.get(3)) {
-            out.push(arg.as_str().replace("\\\"", "\""));
+            out.push(arg.as_str().replace("\\\"", "\"").replace("\\`", "`").replace("\\$", "$"));
         }
     }
     out
@@ -1056,40 +1128,46 @@ pub(crate) struct CommandWord {
 /// program. A command nested in a word (`$(…)`, a backtick span, `<(…)`) is
 /// read on its own by [`each_command`]. A heuristic, not a shell. Pure.
 pub(crate) fn command_words(line: &str) -> Vec<CommandWord> {
-    command_words_within(line).0
+    lex(line).words
 }
 
-/// [`command_words`], and whether every here-document in it was read as one
-/// (#1874): `false` when they nest deeper than [`MAX_HERE_DOC_NESTING`]. The
-/// bodies past it are read as text of the body that holds them, so what they
-/// are to the program that reads them isn't known, and the check asks.
-pub(crate) fn command_words_within(line: &str) -> (Vec<CommandWord>, bool) {
-    let mut lexer = Lexer { s: line.chars().collect(), ..Lexer::default() };
-    lexer.run();
-    (lexer.out, !lexer.deep)
+/// A command line as [`lex`] reads it.
+pub(crate) struct Lexed {
+    /// [`command_words`].
+    pub words: Vec<CommandWord>,
+    /// Its here-documents nest deeper than [`MAX_HERE_DOC_NESTING`] (#1874).
+    /// The bodies past it are read as text of the body that holds them, so
+    /// what they are to the program that reads them isn't known, and the
+    /// check asks.
+    pub deep: bool,
+    /// It ends inside a quote, a `$(…)`, a `${…}` or a backtick span. A
+    /// command that runs closes each, so where this one's words end isn't
+    /// known, and the check asks.
+    pub open: bool,
+    /// What the shell reads as syntax: the line with each quoted text,
+    /// escaped character and expansion as one space, without its comments
+    /// and its here-documents' bodies (#1208, #1874).
+    pub bare: String,
+    /// The body of each here-document as its command gets it (`<<-` drops
+    /// the tabs that start a line).
+    pub bodies: Vec<String>,
+    /// What each segment comes after: the operator before it, with `A` for
+    /// `&&` and `O` for `||`.
+    pub starts: Vec<char>,
 }
 
-/// `line` without its here-documents' bodies, and each body as written
-/// (#1874). What reads a line as raw text (spans, `(`, function definitions)
-/// reads them apart: a quote or a backtick a body leaves open ends with it,
-/// and hides nothing of the line after it. Pure.
-pub(crate) fn split_bodies(line: &str) -> (std::borrow::Cow<'_, str>, Vec<String>) {
-    if !line.contains("<<") {
-        return (line.into(), Vec::new());
-    }
-    let mut lexer = Lexer { s: line.chars().collect(), ..Lexer::default() };
-    lexer.run();
-    if lexer.docs.is_empty() {
-        return (line.into(), Vec::new());
-    }
-    let (mut outside, mut bodies, mut from) = (String::with_capacity(line.len()), Vec::new(), 0);
-    for (start, end, next) in lexer.docs {
-        outside.extend(&lexer.s[from..start]);
-        bodies.push(lexer.s[start..end].iter().collect());
-        from = next;
-    }
-    outside.extend(&lexer.s[from..]);
-    (outside.into(), bodies)
+/// Read one command line. Pure.
+pub(crate) fn lex(line: &str) -> Lexed {
+    let lexer = Lexer::read(line, Reading::Plain);
+    let bodies = lexer.docs.into_iter().map(|(_, body)| body).collect();
+    Lexed { words: lexer.out, deep: lexer.deep, open: lexer.open, bare: lexer.bare, bodies, starts: lexer.starts }
+}
+
+/// Whether `word` names the input of the command it is given to
+/// (`/dev/stdin`, `/dev/fd/0`), however its path is written. Pure.
+pub(crate) fn names_input(word: &str) -> bool {
+    let mut parts = word.split('/').filter(|p| !matches!(*p, "" | ".")).rev();
+    matches!((parts.next(), parts.next()), (Some("stdin"), _) | (_, Some("fd")))
 }
 
 /// How many here-documents deep the lexer reads, the outermost included
@@ -1114,8 +1192,7 @@ pub(crate) fn command_key(command: &str) -> Option<String> {
     if command.contains('\r') {
         return None;
     }
-    let mut lexer = Lexer { s: command.chars().collect(), ..Lexer::default() };
-    lexer.run();
+    let lexer = Lexer::read(command, Reading::Plain);
     (!lexer.opaque && !lexer.shape.is_empty()).then(|| serde_json::to_string(&lexer.shape).unwrap_or_default())
 }
 
@@ -1171,6 +1248,210 @@ impl WordBuf {
     }
 }
 
+/// A here-document as the line that opens it writes it.
+#[derive(Clone, Default)]
+struct HereDoc {
+    delimiter: String,
+    /// `<<-`: the tabs a line starts with are dropped.
+    dash: bool,
+    /// Its delimiter is quoted: its body is as written, so a `\` at the end
+    /// of a line doesn't join it to the next.
+    quoted: bool,
+}
+
+/// Where the body of `doc` that starts at `from` in `s` ends, and where what
+/// follows its end line starts; `None` when no line ends it. `within` a
+/// `$(…)`, the `)` that closes it may come right after the delimiter.
+fn body_end(s: &[char], from: usize, doc: &HereDoc, within: bool) -> Option<(usize, usize)> {
+    let mut at = from;
+    while at < s.len() {
+        let (text, next) = body_line(s, at, doc.quoted);
+        let tabs = if doc.dash { text.chars().take_while(|c| *c == '\t').count() } else { 0 };
+        if text[tabs..] == doc.delimiter {
+            return Some((at, next));
+        }
+        let closes = at + tabs + doc.delimiter.chars().count();
+        if within && s.get(closes) == Some(&')') && text[tabs..].starts_with(&doc.delimiter) {
+            return Some((at, closes));
+        }
+        at = next;
+    }
+    None
+}
+
+/// The line of a here-document's body at `at`, without its newline, and where
+/// the next one starts. Unless its delimiter is `quoted`, a line that ends in
+/// a `\` goes on in the next, as the shell reads it before it looks for the
+/// delimiter.
+fn body_line(s: &[char], at: usize, quoted: bool) -> (String, usize) {
+    let (mut text, mut j) = (String::new(), at);
+    while let Some(&c) = s.get(j).filter(|c| **c != '\n') {
+        j += 1;
+        if quoted || c != '\\' {
+            text.push(c);
+        } else if let Some(&next) = s.get(j) {
+            if next != '\n' {
+                text.extend([c, next]);
+            }
+            j += 1;
+        }
+    }
+    (text, (j + 1).min(s.len()))
+}
+
+/// The delimiter written from `at` on, and where it ends.
+fn delimiter_at(s: &[char], at: usize, dash: bool) -> (HereDoc, usize) {
+    let mut doc = HereDoc { dash, ..HereDoc::default() };
+    let mut j = at + s[at.min(s.len())..].iter().take_while(|c| matches!(c, ' ' | '\t')).count();
+    let mut quote = None;
+    while let Some(&c) = s.get(j).filter(|c| quote.is_some() || !(c.is_whitespace() || ";|&<>()".contains(**c))) {
+        j += 1;
+        match (quote, c) {
+            (Some(q), _) if q == c => quote = None,
+            (None, '\'' | '"') => (quote, doc.quoted) = (Some(c), true),
+            (None, '\\') => {
+                doc.quoted = true;
+                doc.delimiter.extend(s.get(j));
+                j += 1;
+            }
+            _ => doc.delimiter.push(c),
+        }
+    }
+    (doc, j.min(s.len()))
+}
+
+/// Where the backtick span whose text starts at `from` closes.
+fn backtick_end(s: &[char], from: usize) -> Option<usize> {
+    let mut j = from;
+    while s.get(j).is_some_and(|c| *c != '`') {
+        j += 1 + usize::from(s[j] == '\\');
+    }
+    (j < s.len()).then_some(j)
+}
+
+/// Where the `(` of a `$(…)` or `<(…)`, or the `{` of a `${…}`, at `at` in `s`
+/// closes, its text read as the shell reads it: quotes, spans one in another,
+/// comments, a `case`'s patterns, and here-documents, whose bodies close
+/// nothing. `quoted`: it is in double quotes. `None` when it doesn't close, or
+/// when the check can't tell: a `'` in a quoted `"${…}"` is a quote in some
+/// and text in others. Pure.
+fn span_end(s: &[char], at: usize, quoted: bool) -> Option<usize> {
+    /// What is open: `(`, `{` or `"`, and in a `(` its own parens (whether
+    /// each touches the one before it), how many were open at each `case`,
+    /// and the here-documents its line opened.
+    #[derive(Default)]
+    struct Open {
+        kind: char,
+        parens: Vec<bool>,
+        cases: Vec<usize>,
+        docs: Vec<HereDoc>,
+    }
+    let opened = |kind: char| Open { kind, ..Open::default() };
+    let quote_end = |from: usize| s[from.min(s.len())..].iter().position(|c| *c == '\'').map(|n| from + n);
+    // Whether a word, and a command, starts at `j`.
+    let word = |j: usize| s[j - 1].is_whitespace() || ";|&()<>`".contains(s[j - 1]);
+    let command = |j: usize| {
+        let before = s[at + 1..j].iter().rposition(|c| !matches!(c, ' ' | '\t')).map(|n| at + 1 + n);
+        before.is_none_or(|b| {
+            ";|&()\n{!".contains(s[b]) || {
+                let from = s[at + 1..=b].iter().rposition(|c| !c.is_ascii_alphabetic()).map_or(at + 1, |n| at + 2 + n);
+                ["then", "do", "else", "elif", "if", "while", "until", "time"].contains(&s[from..=b].iter().collect::<String>().as_str())
+            }
+        })
+    };
+    let named = |j: usize, name: &str| {
+        name.chars().enumerate().all(|(n, c)| s.get(j + n) == Some(&c)) && s.get(j + name.len()).is_none_or(|c| c.is_whitespace() || ";|&()".contains(*c))
+    };
+    let mut open = vec![opened(s[at])];
+    let mut j = at + 1;
+    while let Some(&c) = s.get(j) {
+        let next = s.get(j + 1).copied();
+        let quoted = open.iter().rev().nth(1).map_or(quoted, |o| o.kind == '"');
+        let o = open.last_mut()?;
+        let commands = o.kind == '(';
+        match c {
+            '\\' => j += 1,
+            '\'' if o.kind == '{' && quoted => return None,
+            '\'' if o.kind != '"' => j = quote_end(j + 1)?,
+            '$' if next == Some('\'') && o.kind != '"' => j = ansi_c(s, j + 2).1,
+            '$' if matches!(next, Some('(' | '{')) => {
+                j += 1;
+                open.push(opened(s[j]));
+            }
+            '`' => j = backtick_end(s, j + 1)?,
+            '"' if o.kind != '"' => open.push(opened('"')),
+            '"' | '}' if o.kind == c || (c == '}' && o.kind == '{') => drop(open.pop()),
+            '(' if commands => o.parens.push(s[j - 1] == '('),
+            // In `case x in a) …`, the `)` ends a pattern.
+            ')' if commands && o.cases.last() != Some(&o.parens.len()) => {
+                if o.parens.pop().is_none() {
+                    open.pop();
+                }
+            }
+            '\n' if commands => {
+                for doc in std::mem::take(&mut o.docs) {
+                    j = body_end(s, j + 1, &doc, true)?.1 - 1;
+                }
+            }
+            '#' if commands && word(j) => j += s[j..].iter().position(|c| *c == '\n')? - 1,
+            '<' if commands && next == Some('<') && s.get(j + 2) == Some(&'<') => j += 2,
+            '<' if commands && next == Some('<') && !o.parens.contains(&true) => {
+                let dash = s.get(j + 2) == Some(&'-');
+                let (doc, end) = delimiter_at(s, j + 2 + usize::from(dash), dash);
+                if doc.quoted || !doc.delimiter.is_empty() {
+                    o.docs.push(doc);
+                }
+                j = end - 1;
+            }
+            'c' if commands && word(j) && named(j, "case") && command(j) => o.cases.push(o.parens.len()),
+            'e' if commands && !o.cases.is_empty() && word(j) && named(j, "esac") && command(j) => drop(o.cases.pop()),
+            _ => {}
+        }
+        if open.is_empty() {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Where bash 3.2 closes the `(` at `at` in `s`: at the paren that balances
+/// it, quoted text aside, whatever a comment, a `case` or a here-document
+/// holds. `None` when none does: that bash then runs nothing from there on.
+fn flat_end(s: &[char], at: usize) -> Option<usize> {
+    let (mut depth, mut j) = (0usize, at);
+    while let Some(&c) = s.get(j) {
+        match c {
+            '\\' => j += 1,
+            '\'' | '"' => {
+                j += 1;
+                while s.get(j).is_some_and(|q| *q != c) {
+                    j += 1 + usize::from(c == '"' && s[j] == '\\');
+                }
+            }
+            '(' => depth += 1,
+            ')' if depth == 1 => return Some(j),
+            ')' => depth -= 1,
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
+/// How a [`Lexer`] reads what shells don't all read the same
+/// ([`other_readings`]).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Reading {
+    /// As newer shells do, each `<<` a here-document.
+    #[default]
+    Plain,
+    /// A `<<` that may be a shift is one.
+    Shifts,
+    /// Each `$(…)` closes at its [`flat_end`].
+    Flat,
+}
+
 #[derive(Default)]
 struct Lexer {
     s: Vec<char>,
@@ -1182,24 +1463,43 @@ struct Lexer {
     started: bool,
     /// The next word is a redirection's target: `Some(writes)`.
     target: Option<bool>,
-    /// The next word is a here-document's delimiter: `Some(<<-)`.
-    delimiter: Option<bool>,
+    /// The next word is the delimiter of the here-document this opens, whose
+    /// operator is at these places.
+    delimiter: Option<(HereDoc, (usize, usize))>,
     here_string: bool,
-    heredocs: Vec<(String, bool)>,
+    heredocs: Vec<HereDoc>,
+    /// The parens open here, and whether each touches the one before it, as
+    /// arithmetic's do (`((x=1<<2))`).
+    parens: Vec<bool>,
+    /// A `<<` may open no here-document, and a `$(…)` may close elsewhere
+    /// ([`other_readings`]).
+    shift: bool,
+    uneven: bool,
+    /// Which way it reads them; what that way leaves out goes in `cuts`.
+    reading: Reading,
+    cuts: Vec<(usize, usize)>,
+    /// [`Lexed::open`] and [`Lexed::bare`].
+    open: bool,
+    bare: String,
     /// Lexing a here-document's body: every word is `Data`.
     data: bool,
     /// How many here-documents' bodies it is inside (0: the line itself).
     depth: usize,
     /// Here-documents nest past [`MAX_HERE_DOC_NESTING`] (#1874).
     deep: bool,
-    /// In a body: where the last line of each text starts, as written
-    /// (`false`) and without its leading tabs (`true`, for `<<-`), to tell a
-    /// here-document from any other `<<` ([`Lexer::ends`]).
-    lines: Option<std::collections::HashMap<(bool, String), usize>>,
-    /// Where the body of each here-document the line opened starts and ends
-    /// in `s`, and where the line goes on after its end line
-    /// ([`split_bodies`]).
-    docs: Vec<(usize, usize, usize)>,
+    /// Where the last line of each text starts, read as a here-document with
+    /// these [`HereDoc::dash`] and [`HereDoc::quoted`] reads it, to tell one
+    /// from any other `<<` ([`Lexer::ends`]).
+    lines: Option<std::collections::HashMap<(bool, bool, String), usize>>,
+    /// What each `$(…)`, `<(…)`, backtick span and `${…}` outside them holds:
+    /// where it starts and ends in `s`, and what opens it.
+    spans: Vec<(usize, usize, char)>,
+    /// Where the body of each here-document the line opened starts in `s`,
+    /// where the line goes on after its end line, and what [`Lexed::bodies`]
+    /// has of it.
+    docs: Vec<((usize, usize), String)>,
+    /// [`Lexed::starts`].
+    starts: Vec<char>,
     /// Where the current command's words start in `out`.
     from: usize,
     /// The current command reads its input from a pipe or `<` ([`CommandWord::stdin`]).
@@ -1214,6 +1514,12 @@ struct Lexer {
 }
 
 impl Lexer {
+    fn read(line: &str, reading: Reading) -> Self {
+        let mut lexer = Lexer { s: line.chars().collect(), reading, ..Lexer::default() };
+        lexer.run();
+        lexer
+    }
+
     fn peek(&self) -> Option<char> {
         self.s.get(self.i).copied()
     }
@@ -1231,6 +1537,7 @@ impl Lexer {
     fn run(&mut self) {
         while let Some(c) = self.peek() {
             let next = self.s.get(self.i + 1).copied();
+            let from = self.i;
             match c {
                 ' ' | '\t' | '\r' => {
                     self.finish();
@@ -1241,7 +1548,7 @@ impl Lexer {
                     self.i += 1;
                     self.shape.push("o\n".to_string());
                     self.bodies();
-                    self.next_segment();
+                    self.next_segment(c);
                 }
                 '#' if self.word.is_none() && !self.data => {
                     while self.peek().is_some_and(|c| c != '\n') {
@@ -1253,7 +1560,12 @@ impl Lexer {
                     let from = self.i;
                     self.i += if c == '|' && matches!(next, Some('|' | '&')) { 2 } else { 1 };
                     self.op("", from);
-                    self.next_segment();
+                    match c {
+                        '(' => self.parens.push(from > 0 && self.s[from - 1] == '('),
+                        ')' => drop(self.parens.pop()),
+                        _ => {}
+                    }
+                    self.next_segment(if c == '|' && next == Some('|') { 'O' } else { c });
                     // `|` and `|&` feed the next command; `||` doesn't.
                     self.stdin = c == '|' && next != Some('|');
                 }
@@ -1269,12 +1581,12 @@ impl Lexer {
                     let from = self.i;
                     self.i += if next == Some('&') { 2 } else { 1 };
                     self.op("", from);
-                    self.next_segment();
+                    self.next_segment(if next == Some('&') { 'A' } else { c });
                 }
                 '<' | '>' => self.redirect(c),
                 '@' | '!' | '+' | '*' | '?' if next == Some('(') => {
                     // An extglob: its alternatives stay in `spliced`.
-                    let end = self.span_end(self.i + 1, '(', ')');
+                    let end = self.closed(self.i + 1, false);
                     let inner: String = self.s[self.i + 2..end].iter().collect();
                     let w = self.buf();
                     w.pattern.push_str(&format!("{c}({inner})"));
@@ -1286,6 +1598,7 @@ impl Lexer {
                 }
                 '\'' => {
                     let end = (self.i + 1..self.s.len()).find(|&j| self.s[j] == '\'').unwrap_or(self.s.len());
+                    self.open |= end == self.s.len();
                     let text: Vec<char> = self.s[self.i + 1..end].to_vec();
                     let w = self.buf();
                     w.quoted = true;
@@ -1295,6 +1608,7 @@ impl Lexer {
                 '"' => self.double_quoted(),
                 '\\' => {
                     if let Some(n) = next.filter(|&n| n != '\n') {
+                        self.buf().quoted = true;
                         self.buf().lit(n, true);
                     }
                     self.i += 2;
@@ -1312,13 +1626,48 @@ impl Lexer {
                     self.i += 1;
                 }
             }
+            let read = &self.s[from.min(self.s.len())..self.i.min(self.s.len())];
+            match c {
+                _ if self.data => {}
+                '\n' => self.bare.push('\n'),
+                '\'' | '"' | '\\' | '$' | '`' => self.bare.push(' '),
+                // A comment, or a process substitution.
+                '#' if read.len() > 1 => {}
+                '<' | '>' if read.contains(&'(') => self.bare.push(' '),
+                _ => self.bare.extend(read),
+            }
         }
         self.finish();
     }
 
-    fn next_segment(&mut self) {
+    /// Where the span opened at `at` closes, or the line's end; noted in
+    /// `spans`.
+    fn closes(&mut self, at: usize, quoted: bool) -> usize {
+        let end = self.closed(at, quoted);
+        self.spans.push((at + 1, end, self.s[at]));
+        end
+    }
+
+    /// [`Lexer::closes`], not noted: an extglob's `(` runs nothing.
+    fn closed(&mut self, at: usize, quoted: bool) -> usize {
+        let end = span_end(&self.s, at, quoted);
+        self.open |= end.is_none();
+        if self.s[at] == '(' && !self.data {
+            let flat = flat_end(&self.s, at);
+            self.uneven |= flat != end;
+            if self.reading == Reading::Flat && flat != end {
+                self.cuts.push((at + 1, flat.unwrap_or(self.s.len())));
+                return flat.unwrap_or(self.s.len());
+            }
+        }
+        end.unwrap_or(self.s.len())
+    }
+
+    fn next_segment(&mut self, after: char) {
         self.finish();
         self.segment += 1;
+        self.starts.resize(self.segment, '\n');
+        self.starts.push(after);
         self.from = self.out.len();
         self.started = false;
         self.target = None;
@@ -1348,16 +1697,25 @@ impl Lexer {
         static PREFIX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
         let Some(w) = self.word.take() else { return };
         self.opaque |= w.unmodeled;
-        if let Some(dash) = self.delimiter.take() {
-            // A quoted delimiter leaves the body as written.
-            self.shape.push(format!("d{}:{}", u8::from(w.quoted), w.pattern));
-            self.heredocs.push((crate::talk_guard::unescape(&w.pattern), dash));
-            if !self.data {
-                return;
+        if let Some((mut doc, at)) = self.delimiter.take() {
+            (doc.delimiter, doc.quoted) = (crate::talk_guard::unescape(&w.pattern), w.quoted);
+            // In arithmetic, or an index (`a[1<<2]=x`), it is a shift.
+            let indexes = |w: &CommandWord| w.word.find('[').is_some_and(|n| n > 0) && !w.word.contains(']');
+            let shift = self.parens.contains(&true) || self.out[self.from..].iter().any(indexes);
+            self.shift |= shift;
+            if self.reading == Reading::Shifts && (shift || !self.ends(&doc)) {
+                self.cuts.push(at);
+            } else {
+                // A quoted delimiter leaves the body as written.
+                self.shape.push(format!("d{}:{}", u8::from(w.quoted), w.pattern));
+                self.heredocs.push(doc);
+                if !self.data {
+                    return;
+                }
+                // In a body, what follows `<<` may be no delimiter (`x << 2`,
+                // `files << 'a'` in Ruby), so it is a word of the body too.
+                self.target = Some(false);
             }
-            // In a body, what follows `<<` may be no delimiter (`x << 2`,
-            // `files << 'a'` in Ruby), so it is a word of the body too.
-            self.target = Some(false);
         }
         self.shape.push(format!("w{}", w.pattern));
         let target = self.target.take();
@@ -1374,7 +1732,7 @@ impl Lexer {
         };
         let prefix = PREFIX.get_or_init(|| regex::Regex::new(r"^-{0,2}[A-Za-z_][A-Za-z0-9_.-]*=").unwrap());
         let strip = |p: &str| {
-            let p = prefix.find(p).map_or(p, |m| &p[m.end()..]);
+            let p = Some(p).filter(|p| p.contains('=')).and_then(|p| prefix.find(p)).map_or(p, |m| &p[m.end()..]);
             p.strip_prefix('@').unwrap_or(p).to_string()
         };
         self.out.push(CommandWord {
@@ -1404,7 +1762,7 @@ impl Lexer {
         match (c, self.peek()) {
             // A process substitution: its command is read on its own.
             (_, Some('(')) => {
-                self.i = self.span_end(self.i, '(', ')') + 1;
+                self.i = self.closes(self.i, false) + 1;
                 self.opaque = true;
                 return;
             }
@@ -1424,7 +1782,7 @@ impl Lexer {
                 } else {
                     let dash = self.peek() == Some('-');
                     self.i += usize::from(dash);
-                    self.delimiter = Some(dash);
+                    self.delimiter = Some((HereDoc { dash, ..HereDoc::default() }, (from, self.i)));
                 }
                 self.op(&fd, from);
                 return;
@@ -1470,6 +1828,7 @@ impl Lexer {
                 }
             }
         }
+        self.open |= self.i >= self.s.len();
         self.i += 1;
     }
 
@@ -1481,6 +1840,7 @@ impl Lexer {
         match self.s.get(i + 1).copied() {
             Some('\'') if !quoted => {
                 let (text, end) = ansi_c(&self.s, i + 2);
+                self.open |= end >= len;
                 let w = self.buf();
                 w.quoted = true;
                 text.chars().for_each(|c| w.lit(c, true));
@@ -1491,11 +1851,11 @@ impl Lexer {
                 self.double_quoted();
             }
             Some('(') => {
-                let end = self.span_end(i + 1, '(', ')');
+                let end = self.closes(i + 1, quoted);
                 self.raw(i, end + 1);
             }
             Some('{') => {
-                let end = self.span_end(i + 1, '{', '}');
+                let end = self.closes(i + 1, quoted);
                 let home = self.s[i + 2..end].iter().collect::<String>() == "HOME";
                 self.expansion(i, end + 1, home);
             }
@@ -1540,38 +1900,11 @@ impl Lexer {
     }
 
     fn backtick(&mut self) {
-        let mut j = self.i + 1;
-        while j < self.s.len() && self.s[j] != '`' {
-            j += 1 + usize::from(self.s[j] == '\\');
-        }
-        self.raw(self.i, j + 1);
-    }
-
-    /// Where the span opened by `open` at `at` closes (or the line's end),
-    /// quotes and escapes skipped.
-    fn span_end(&self, at: usize, open: char, close: char) -> usize {
-        let (mut depth, mut j) = (0usize, at);
-        while j < self.s.len() {
-            match self.s[j] {
-                '\\' => j += 1,
-                q @ ('\'' | '"') => {
-                    j += 1;
-                    while j < self.s.len() && self.s[j] != q {
-                        j += 1 + usize::from(q == '"' && self.s[j] == '\\');
-                    }
-                }
-                c if c == open => depth += 1,
-                c if c == close => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        return j;
-                    }
-                }
-                _ => {}
-            }
-            j += 1;
-        }
-        self.s.len()
+        let end = backtick_end(&self.s, self.i + 1);
+        self.open |= end.is_none();
+        let end = end.unwrap_or(self.s.len());
+        self.spans.push(((self.i + 1).min(end), end, '`'));
+        self.raw(self.i, end + 1);
     }
 
     /// The bodies of the here-documents the line just opened, as `Data`.
@@ -1586,9 +1919,9 @@ impl Lexer {
     /// a program a body holds has other uses for `<<` (`std::cout << x`).
     fn bodies(&mut self) {
         let mut segment = self.segment + usize::from(self.data);
-        for (delimiter, dash) in std::mem::take(&mut self.heredocs) {
+        for doc in std::mem::take(&mut self.heredocs) {
             if self.data {
-                if !self.ends(&delimiter, dash) {
+                if !self.ends(&doc) {
                     continue;
                 }
                 if self.depth >= MAX_HERE_DOC_NESTING {
@@ -1597,21 +1930,20 @@ impl Lexer {
                 }
             }
             let start = self.i;
-            let mut end = self.s.len();
-            let mut body = String::new();
-            while self.i < self.s.len() {
-                let (text, next) = self.line(self.i);
-                let at = std::mem::replace(&mut self.i, next);
-                if (if dash { text.trim_start_matches('\t') } else { text.as_str() }) == delimiter {
-                    end = at;
-                    break;
-                }
-                body.push_str(&text);
+            let found = body_end(&self.s, start, &doc, false);
+            self.shift |= found.is_none();
+            let (end, next) = found.unwrap_or((self.s.len(), self.s.len()));
+            self.i = next;
+            let mut body: String = self.s[start.min(end)..end].iter().collect();
+            if doc.dash {
+                body = body.split('\n').map(|l| l.trim_start_matches('\t')).collect::<Vec<_>>().join("\n");
+            }
+            if !body.is_empty() && !body.ends_with('\n') {
                 body.push('\n');
             }
             let mut sub = Lexer { s: body.chars().collect(), data: true, depth: self.depth + 1, segment, ..Lexer::default() };
             sub.run();
-            self.docs.push((start, end, self.i));
+            self.docs.push(((start, self.i), body.clone()));
             self.opaque |= sub.opaque || sub.deep;
             self.deep |= sub.deep;
             self.shape.push(format!("h{body}"));
@@ -1623,25 +1955,22 @@ impl Lexer {
         }
     }
 
-    /// The line at `at`, without its newline, and where the next one starts.
-    fn line(&self, at: usize) -> (String, usize) {
-        let end = (at..self.s.len()).find(|&j| self.s[j] == '\n').unwrap_or(self.s.len());
-        (self.s[at..end].iter().collect(), (end + 1).min(self.s.len()))
-    }
-
-    /// Whether a line from here on ends a here-document `delimiter` opens.
-    fn ends(&mut self, delimiter: &str, dash: bool) -> bool {
+    /// Whether a line from here on ends the here-document `doc`.
+    fn ends(&mut self, doc: &HereDoc) -> bool {
         if self.lines.is_none() {
-            let (mut lines, mut at) = (std::collections::HashMap::new(), 0);
-            while at < self.s.len() {
-                let (text, next) = self.line(at);
-                lines.insert((true, text.trim_start_matches('\t').to_string()), at);
-                lines.insert((false, text), at);
-                at = next;
+            let mut lines = std::collections::HashMap::new();
+            for quoted in [true, false] {
+                let mut at = 0;
+                while at < self.s.len() {
+                    let (text, next) = body_line(&self.s, at, quoted);
+                    lines.insert((true, quoted, text.trim_start_matches('\t').to_string()), at);
+                    lines.insert((false, quoted, text), at);
+                    at = next;
+                }
             }
             self.lines = Some(lines);
         }
-        self.lines.as_ref().and_then(|l| l.get(&(dash, delimiter.to_string()))).is_some_and(|&at| at >= self.i)
+        self.lines.as_ref().and_then(|l| l.get(&(doc.dash, doc.quoted, doc.delimiter.clone()))).is_some_and(|&at| at >= self.i)
     }
 }
 
@@ -11033,17 +11362,17 @@ mod tests {
         let inline = |line: &str| command_words(line).into_iter().filter(|w| w.inline).map(|w| w.word).collect::<Vec<_>>();
         assert_eq!(inline("cat <<E\nx\ny <<< z\nE\nsort <<F\nw\nF"), ["cat", "sort"]);
         let nested = |n: usize| (0..n).map(|k| format!("cat <<E{k}\n")).chain((0..n).rev().map(|k| format!("E{k}\n"))).collect::<String>();
-        assert!(command_words_within(&nested(MAX_HERE_DOC_NESTING)).1);
-        let (read, whole) = command_words_within(&nested(MAX_HERE_DOC_NESTING + 1));
-        assert!(!whole && read.iter().filter(|w| w.word == "cat").count() == MAX_HERE_DOC_NESTING + 1, "past it, still read as text");
+        assert!(!lex(&nested(MAX_HERE_DOC_NESTING)).deep);
+        let past = lex(&nested(MAX_HERE_DOC_NESTING + 1));
+        assert!(past.deep && past.words.iter().filter(|w| w.word == "cat").count() == MAX_HERE_DOC_NESTING + 1, "past it, still read as text");
         assert_eq!(command_key(&nested(MAX_HERE_DOC_NESTING + 1)), None);
     }
 
     /// What a body leaves open (a backtick, a `$(`) ends with it (#1874).
     #[test]
     fn a_here_documents_body_hides_no_command_after_it() {
-        let (outside, bodies) = split_bodies("cat <<A <<-B; ls\n`\nA\n\tx\n\tB\necho `date`");
-        assert_eq!((outside.as_ref(), bodies.as_slice()), ("cat <<A <<-B; ls\necho `date`", ["`\n".to_string(), "\tx\n".to_string()].as_slice()));
+        let (outside, bodies) = nested_apart(Lexer::read("cat <<A <<-B; ls\n`\nA\n\tx\n\tB\necho `date`", Reading::Plain));
+        assert_eq!((outside, bodies), (vec!["date".to_string()], vec!["`\n".to_string(), "x\n".to_string()]));
         for body in ["`", "$(", "x `", "$(a"] {
             let line = format!("cat <<'E'\n{body}\nE\necho `rm -rf x`");
             assert_eq!(nested_commands(&line)[0], "rm -rf x", "{body}");
@@ -11053,6 +11382,74 @@ mod tests {
         assert_eq!(nested_commands("cat <<E\n$(a)\nE\necho $(b)"), ["b", "a"]);
         let many = format!("cat <<E\n{}\nE\necho $(b)", "`a` ".repeat(MAX_NESTED_COMMANDS + 1));
         assert!(each_command(&many, |_| None::<()>).is_err() && own_commands(&many).is_ok_and(|own| own[0] == "b"));
+    }
+
+    fn nested_commands(line: &str) -> Vec<String> {
+        super::nested_commands(Lexer::read(line, Reading::Plain))
+    }
+
+    fn other_readings(line: &str) -> Vec<String> {
+        super::other_readings(line, &Lexer::read(line, Reading::Plain))
+    }
+
+    /// A `$(…)` ends where the shell that runs it ends it: what a
+    /// here-document, a comment, a quote or a `case` in it holds closes
+    /// nothing, and what follows it is the line's.
+    #[test]
+    fn a_substitution_ends_where_the_shell_ends_it() {
+        for text in ["It's done", "say \"hi", "a (b", "c) d", "one ` tick", "$(", "${x", "case x in", "# it's", "x \\\\"] {
+            for (word, close) in [("'E'", "\n)"), ("\"E\"", "\n)"), ("\\E", ")"), ("-'E'", "\n)")] {
+                let inner = format!("cat <<{word}\n{text}\nE{}", close.trim_end_matches(')'));
+                let line = lex(&format!("git commit -m \"$({inner})\"; ls -l"));
+                let words: Vec<&str> = line.words.iter().map(|w| w.word.as_str()).collect();
+                assert!(!line.open && words.ends_with(&["ls", "-l"]), "{inner:?}: {words:?}");
+                assert_eq!(nested_commands(&format!("echo $({inner})"))[0], inner);
+            }
+        }
+        for inner in ["echo ')'", "case a in a) b;; (c) d;; esac", "a # it's )\nb", "echo $'it\\'s)'", "echo \"$(echo \")\")\"", "(a; (b))", "echo ${x:-)}"] {
+            let line = format!("echo \"$({inner})\"; ls");
+            assert_eq!(nested_commands(&line)[0], inner);
+            assert_eq!(command_words(&line).last().map(|w| (w.role, w.word.clone())), Some((WordRole::Program, "ls".to_string())), "{inner}");
+        }
+        // Neither a quote nor a comment before it changes what a span holds.
+        assert_eq!(nested_commands("echo 'a ` b' # c ` d\necho `ls`")[0], "ls");
+        assert_eq!(nested_commands("echo `a \\`b\\``")[0], "a `b`");
+        assert!(nested_commands("bash --norc -c 'echo '\\''a'\\'''").contains(&"echo 'a'".to_string()));
+        for open in ["echo \"${a:-it's}\" b \"${c:-it's}\"", "echo 'a", "echo \"$(a\"", "echo `a", "echo ${a", "echo $'a"] {
+            assert!(lex(open).open, "{open}");
+        }
+        // The bash 3.2 macOS ships ends one at the paren that balances it.
+        assert_eq!(other_readings("x=$(cat <<'E'\na) ; ls\nE\n)"), ["x=$(:) ; ls\nE\n)"]);
+        assert_eq!(other_readings("x=$(cat <<'E'\n(a)\nE\n); ls"), Vec::<String>::new());
+    }
+
+    /// A `<<` in arithmetic or an index is a shift, and one no end line
+    /// follows may be: the lines after it are read as commands too. A
+    /// here-document ends at the line the shell ends it at.
+    #[test]
+    fn a_shift_opens_no_here_document_and_a_joined_line_ends_none() {
+        for (line, read) in [
+            ("((x=1<<2))\nls\n2", "((x=1  2))\nls\n2"),
+            ("a[1<<2]=x\nls\n2]=x", "a[1  2]=x\nls\n2]=x"),
+            ("for ((i=1<<2; i<9; i++)); do a; done\nls", "for ((i=1  2; i<9; i++)); do a; done\nls"),
+            ("cat <<-E\nls", "cat    E\nls"),
+        ] {
+            assert_eq!(other_readings(line), [read], "{line}");
+            let mut seen = Vec::new();
+            let _ = each_command(line, |l| {
+                seen.push(l.to_string());
+                None::<()>
+            });
+            assert_eq!(seen, [line, read]);
+        }
+        for line in ["cat <<E\nls\nE", "echo $((1<<2))\nls", "cat <<< x\nls", "[ -f a ] && cat <<E\nls\nE"] {
+            assert_eq!(other_readings(line), Vec::<String>::new(), "{line}");
+        }
+        let after = |line: &str| command_words(line).into_iter().filter(|w| w.role != WordRole::Data).map(|w| w.word).collect::<Vec<_>>();
+        assert_eq!(after("cat <<E\na\\\nE\nit's\nE\nls"), ["cat", "ls"]);
+        for line in ["cat <<'E'\na\\\nE\nls", "cat <<\\E\na\\\nE\nls", "cat <<E\na\\\\\nE\nls", "cat <<E\n\\\nE\nls"] {
+            assert_eq!(after(line), ["cat", "ls"], "{line:?}");
+        }
     }
 
     #[test]

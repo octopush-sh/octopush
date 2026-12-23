@@ -767,6 +767,9 @@ const MAX_WRAPPED: usize = 32;
 const NESTS_MORE: &str = "nests more commands than the check reads";
 
 fn remote_walk(command: &str, ship_nothing: bool) -> Option<&'static str> {
+    if crate::chat_engine::lex(command).open {
+        return Some("a command that leaves a quote or an expansion open, so the check can't read it");
+    }
     // Something anywhere in the command that can reroute a request (a proxy
     // variable for `bash -c '…'`, a function or alias named `curl`) means
     // no request is local.
@@ -860,59 +863,8 @@ fn bindings(line: &str) -> Bindings {
 /// An empty `()` outside quotes and here-document bodies: a function
 /// definition (`curl() { …; }`).
 fn defines_function(line: &str) -> bool {
-    let chars: Vec<char> = line.chars().collect();
-    let (mut quote, mut open, mut i) = (None::<char>, false, 0);
-    let mut heredocs: Vec<String> = Vec::new();
-    while let Some(&c) = chars.get(i) {
-        i += 1;
-        match (quote, c) {
-            (Some('\''), '\'') => quote = None,
-            (Some('\''), _) => {}
-            (_, '\\') => i += 1,
-            (Some(_), '"') => quote = None,
-            (Some(_), _) => {}
-            (None, '\'' | '"') => quote = Some(c),
-            (None, '(') => {
-                open = true;
-                continue;
-            }
-            (None, ')') if open => return true,
-            (None, ' ' | '\t') if open => continue,
-            // A here-document's delimiter; its body is input, not shell.
-            (None, '<') if chars.get(i) == Some(&'<') && chars.get(i + 1) != Some(&'<') => {
-                i += 1;
-                if chars.get(i) == Some(&'-') {
-                    i += 1;
-                }
-                while chars.get(i).is_some_and(|c| *c == ' ' || *c == '\t') {
-                    i += 1;
-                }
-                let from = i;
-                while chars.get(i).is_some_and(|c| !c.is_whitespace() && !";|&<>()".contains(*c)) {
-                    i += 1;
-                }
-                let delimiter: String = chars[from..i].iter().filter(|c| !"'\"\\".contains(**c)).collect();
-                if !delimiter.is_empty() {
-                    heredocs.push(delimiter);
-                }
-            }
-            (None, '\n') if !heredocs.is_empty() => {
-                for delimiter in std::mem::take(&mut heredocs) {
-                    while i < chars.len() {
-                        let end = chars[i..].iter().position(|c| *c == '\n').map_or(chars.len(), |p| i + p);
-                        let body: String = chars[i..end].iter().collect();
-                        i = end + 1;
-                        if body.trim_start_matches('\t') == delimiter {
-                            break;
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        open = false;
-    }
-    false
+    let bare = crate::chat_engine::lex(line).bare;
+    bare.split('(').skip(1).any(|after| after.trim_start_matches([' ', '\t']).starts_with(')'))
 }
 
 /// A variable that can send a request or a push somewhere other than where
@@ -973,15 +925,21 @@ fn remote_line(line: &str, scope: Scope) -> Option<&'static str> {
 }
 
 /// What a shell of the line gets from its here-documents (`bash <<E`, `cat
-/// <<E | sudo sh`), read as the commands it runs, each body by itself: what
-/// one leaves open takes in nothing of the next (#1874).
+/// <<E | sudo sh`, `source /dev/stdin <<E`), read as the commands it runs,
+/// each body by itself: what one leaves open takes in nothing of the next
+/// (#1874).
 fn shell_input(line: &str, words: &[crate::chat_engine::CommandWord], scope: Scope) -> Option<&'static str> {
     let fed = |w: &crate::chat_engine::CommandWord| w.role != crate::chat_engine::WordRole::Data && !w.redirect && (w.stdin || w.inline);
-    if !words.iter().any(|w| fed(w) && SHELLS.contains(&program(&w.word).as_str())) {
+    let input = |a: &crate::chat_engine::CommandWord| a.unmodeled || crate::chat_engine::names_input(&a.word);
+    let shell = |w: &crate::chat_engine::CommandWord| match program(&w.word).as_str() {
+        "." | "source" => words.iter().any(|a| a.segment == w.segment && input(a)),
+        name => SHELLS.contains(&name),
+    };
+    if !words.iter().any(|w| fed(w) && shell(w)) {
         return None;
     }
     // [`remote_command`] stops the walk at the shell itself past [`MAX_WRAPPED`].
-    let (_, bodies) = crate::chat_engine::split_bodies(line);
+    let bodies = crate::chat_engine::lex(line).bodies;
     bodies.iter().find_map(|body| walk(body, Scope { wrapped: scope.wrapped + 1, ..scope }))
 }
 
@@ -1299,7 +1257,7 @@ const RUNS_COMMANDS: &[&str] = &[
 /// A shell or interpreter that would run code the command doesn't name as a
 /// file: from `-c`/`-e`, from its input, or from `/dev/*`.
 fn runs_inline_code(name: &str, args: &[PlainWord]) -> bool {
-    let shell = SHELLS.contains(&name) || name == "fish";
+    let shell = SHELLS.contains(&name);
     let python = name.starts_with("python");
     let (code, valued): (&str, &[&str]) = match name {
         _ if shell => ("c", &["-o", "+o", "-O", "+O", "-C", "--init-command"][..]),
@@ -1610,7 +1568,7 @@ fn find_commands<'a, 'b>(args: &'b [(&'a str, bool)]) -> Vec<&'b [(&'a str, bool
     out
 }
 
-const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh"];
+const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish"];
 
 /// Whether a shell or interpreter would read its program from its input:
 /// no `-c`/`-e`/`-m`-style code and no script file, or `-`/`-s`.
@@ -3473,6 +3431,24 @@ mod tests {
         assert!(named.ends_with(READ_ONLY_MISSION_NOTE) && named.contains("mission is read-only"), "{named}");
         assert_eq!(name_forced_mission(stopped.clone(), false), stopped);
         assert_eq!(name_forced_mission("ok".into(), true), "ok", "a command that ran is left as it is");
+    }
+
+    /// `fish`, a runner's shell and `source /dev/stdin` read their input as
+    /// `bash` does; what a quote leaves open can't be read at all.
+    #[test]
+    fn every_shell_that_reads_its_input_counts() {
+        for reader in ["fish", "pnpm exec bash", ". /dev/stdin", "source /dev/fd/0", "source \"$X\""] {
+            assert_eq!(remote_effect(&format!("{reader} <<E\ngit push\nE")), Some("git push"), "{reader}");
+            assert_eq!(remote_effect(&format!("{reader} <<E\ngit status\nE")), None, "{reader}");
+        }
+        assert_eq!(remote_effect(". ./env.sh <<E\ngit push\nE"), None);
+        assert!(remote_effect("echo 'a").is_some());
+        // What follows a text is read, and a shift opens no here-document.
+        for before in ["git commit -m \"$(cat <<'E'\nIt's\nE\n)\"", "((x=1<<2))"] {
+            assert_eq!(remote_effect(&format!("{before}\ngit push")), Some("git push"), "{before}");
+            assert!(ship_nothing_shell_refusal(&format!("{before}\ncurl() {{ ls; }}")).is_some_and(|r| r.contains("function")), "{before}");
+        }
+        assert!(!defines_function("echo 'f()' # g()\ncat <<E\nh()\nE"));
     }
 
     /// A shell runs what it gets from a here-document: each is read as
