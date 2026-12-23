@@ -387,7 +387,11 @@ export function PrComposer({ workspace, workspacePath, onClose }: Props) {
           refusal={secretHold.refusal}
           onLeaveOut={() => {
             setSecretHold(null);
-            setCreateError("Held: take the possible secret out of the branch, then open the pull request.");
+            setCreateError(
+              secretHold.refusal.total > 0
+                ? "Held: take the possible secret out of the branch, then open the pull request."
+                : "Held: the branch couldn't be checked in full for secrets.",
+            );
           }}
           onOverride={() => {
             const { action, refusal, allow } = secretHold;

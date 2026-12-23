@@ -26,7 +26,7 @@ import { CommandText } from "./CommandText";
 import { formatUsd } from "../lib/cost";
 import { isPlanLimitHalt, planWaitSentence, planWaitWhy } from "../lib/planWait";
 import { useRunsStore } from "../stores/runsStore";
-import { findingLocation, holdSummary } from "../lib/secretGuard";
+import { findingLocation, guardLabel, holdSummary } from "../lib/secretGuard";
 import { commentCount, composeGateFeedback, gateKey, type GateComment } from "../lib/gateComments";
 import { useGateComments } from "../stores/gateCommentsStore";
 import { Button } from "./controls/Button";
@@ -834,7 +834,7 @@ function DecisionBar({
 
   const failed = blockedStage.status === "failed";
   // Secret guard (#730): an Action stage held before it started because the
-  // worktree holds a possible secret, the scan stopped at its 16 MB budget,
+  // worktree holds a possible secret, the scan couldn't finish,
   // or the worktree couldn't be read (fail closed). Approving is the
   // explicit override.
   const secret = !failed && blockedStage.secretHold && !blockedStage.secretHold.acknowledged
@@ -1061,7 +1061,7 @@ function DecisionBar({
               ) : failed ? (
                 <StateLabel tone="rouge" icon={AlertTriangle}>stage halted</StateLabel>
               ) : secret ? (
-                <StateLabel tone="rouge">possible secret</StateLabel>
+                <StateLabel tone="rouge">{guardLabel(secretCount).toLowerCase()}</StateLabel>
               ) : (
                 <StateLabel tone="brass">⟜ checkpoint</StateLabel>
               )}

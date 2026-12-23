@@ -148,7 +148,14 @@ describe("chatStore — live `$`-direct process lifecycle", () => {
     });
     const [s, d] = useChatStore.getState().getPendingApprovals("ws-1");
     expect(s).toMatchObject({ secret: true, coversUncommitted: true });
+    expect(s.nothingFound).toBeUndefined();
     expect(d.secret).toBeUndefined();
+    emit("chat://approval-request", {
+      workspaceId: "ws-1", threadId: "t1", callId: "call-u",
+      command: "git fetch fork && git push", reason: "secret scan incomplete", secret: true, nothingFound: true,
+    });
+    expect(useChatStore.getState().getPendingApprovals("ws-1")[2]).toMatchObject({ secret: true, nothingFound: true });
+    emit("chat://approval-resolved", { workspaceId: "ws-1", callId: "call-u" });
     emit("chat://approval-resolved", { workspaceId: "ws-1", callId: "call-s" });
     emit("chat://approval-resolved", { workspaceId: "ws-1", callId: "call-d" });
   });

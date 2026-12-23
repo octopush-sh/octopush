@@ -1419,7 +1419,7 @@ export const ipc = {
   /** The approval cards still waiting on a thread, oldest first (a reloaded
    *  webview shows them again: a card waits until it is answered). */
   pendingApprovals: (threadId: string) =>
-    invoke<Array<{ workspaceId: string; threadId: string; callId: string; command: string; reason: string; secret?: boolean; coversUncommitted?: boolean; kind?: "mcp" | "read" | "write" | "run" | "edit" | "exec" | "config" | "server"; sensitive?: boolean; rememberDir?: string; rememberCommand?: boolean; planOnly?: boolean; diff?: string; askFirst?: boolean; trustServer?: string; trustTool?: string }>>(
+    invoke<Array<{ workspaceId: string; threadId: string; callId: string; command: string; reason: string; secret?: boolean; coversUncommitted?: boolean; nothingFound?: boolean; kind?: "mcp" | "read" | "write" | "run" | "edit" | "exec" | "config" | "server"; sensitive?: boolean; rememberDir?: string; rememberCommand?: boolean; planOnly?: boolean; diff?: string; askFirst?: boolean; trustServer?: string; trustTool?: string }>>(
       "pending_approvals",
       { threadId },
     ),
