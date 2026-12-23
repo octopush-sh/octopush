@@ -24,6 +24,7 @@ const sha = (c) => c.repeat(40);
 // The state it answers from: { runs: [recorded…], prs: [head shas], main }, and
 //   finishAfter  a run is still going for that many reads of it
 //   race         somebody else's re-run lands between this one's check and its POST
+//   raceAfter    somebody else's re-run of the first run lands right after that many answers about runs
 //   refuse       GitHub refuses the re-run and the run stays as it is
 //   unreadable   GETs whose path contains this fail
 const STUB = `#!/usr/bin/env node
@@ -35,6 +36,7 @@ const state = JSON.parse(readFileSync(dir + "/state.json", "utf8"));
 const save = () => writeFileSync(dir + "/state.json", JSON.stringify(state));
 const fail = (m) => { console.error("gh: " + m); process.exit(1); };
 const path = args.find((a) => a.startsWith("repos/"));
+const again = (run) => { Object.assign(run, { status: "queued", conclusion: null, run_attempt: run.run_attempt + 1 }); };
 const byId = (id) => state.runs.find((r) => String(r.run.id) === id) ?? fail("Not Found (HTTP 404)");
 let m, out;
 if (args.includes("-X")) {
@@ -42,17 +44,21 @@ if (args.includes("-X")) {
   if (!m || args[args.indexOf("-X") + 1] !== "POST") fail("unexpected write " + args.join(" "));
   const { run } = byId(m[1]);
   if (state.refuse) fail("Server Error (HTTP 502)");
-  const again = () => { run.status = "queued"; run.conclusion = null; run.run_attempt++; save(); };
-  if (state.race && run.status === "completed") again();
+  if (state.race && run.status === "completed") { again(run); save(); }
   if (run.status !== "completed") fail("The workflow run " + run.id + " cannot be rerun; This workflow is already running (HTTP 403)");
-  again();
+  again(run);
+  save();
   process.exit(0);
 }
 if (state.unreadable && path.includes(state.unreadable)) fail("Resource not accessible by integration (HTTP 403)");
 const listed = (want) => ({ workflow_runs: state.runs.map((r) => r.run).filter(want).sort((a, b) => (a.created_at < b.created_at ? 1 : -1)) });
 if ((m = /actions\\/runs\\?head_sha=([0-9a-f]+)/.exec(path))) out = listed((r) => r.head_sha === m[1]);
 else if (/actions\\/workflows\\/release\\.yml\\/runs/.test(path)) out = listed((r) => r.name === "release");
-else if ((m = /actions\\/runs\\/(\\d+)\\/jobs/.exec(path))) out = { jobs: byId(m[1]).jobs };
+else if ((m = /actions\\/runs\\/(\\d+)(?:\\/attempts\\/(\\d+))?\\/jobs/.exec(path))) {
+  // Once a run is re-run its latest jobs are the new attempt's, still queued; an attempt that ended keeps its own.
+  const { run, jobs } = byId(m[1]), going = run.status !== "completed" && Number(m[2] ?? run.run_attempt) === run.run_attempt;
+  out = { jobs: going ? jobs.map((j) => (j.conclusion === "cancelled" ? { ...j, status: "queued", conclusion: null } : j)) : jobs };
+}
 else if ((m = /actions\\/runs\\/(\\d+)$/.exec(path))) {
   out = byId(m[1]).run;
   if (state.finishAfter > 0) { state.finishAfter--; save(); out = { ...out, status: "in_progress", conclusion: null }; }
@@ -63,6 +69,10 @@ else fail("unexpected call " + args.join(" "));
 const jq = spawnSync("jq", ["-r", args[args.indexOf("--jq") + 1]], { input: JSON.stringify(out), encoding: "utf8" });
 if (jq.status !== 0) fail("jq: " + jq.stderr);
 process.stdout.write(jq.stdout);
+if (state.raceAfter > 0 && /actions\\//.test(path) && state.runs[0].run.status === "completed") {
+  if (--state.raceAfter === 0) again(state.runs[0].run);
+  save();
+}
 `;
 
 function run(state, args = [], env = {}) {
@@ -155,7 +165,7 @@ test("run: a superseded run, a hand cancel and a timeout, as recorded, are left 
 
 test("run: the annotation decides too: the same cancelled job with no step is left alone for any other reason", () => {
   // Why the job alone isn't enough: the superseded run's backend looks exactly like a starved one.
-  const backend = (name) => ({ ...RECORDED[name].jobs.find((j) => j.name === "backend"), id: 0 });
+  const backend = (name) => ({ ...RECORDED[name].jobs.find((j) => j.name === "backend"), id: 0, created_at: "", completed_at: "" });
   assert.deepEqual(backend("superseded"), backend("starved"));
   const because = (annotations) => {
     const rec = recorded("starved");
@@ -170,6 +180,27 @@ test("run: the annotation decides too: the same cancelled job with no step is le
     assert.match(r.out, /GitHub doesn't say/);
   }
   assert.equal(because(NO_RUNNER).reruns.length, 1);
+});
+
+test("run: starved in all but GitHub's words: a warning names the run, and nothing is re-run", () => {
+  const reading = (annotations, waited = 901) => {
+    const rec = recorded("starved"), job = rec.jobs.find((j) => j.name === "backend");
+    rec.annotations = { [job.id]: annotations };
+    job.completed_at = new Date(Date.parse(job.created_at) + waited * 1000).toISOString().replace(".000Z", "Z");
+    return one(rec);
+  };
+  const reworded = [{ annotation_level: "failure", message: "No hosted runner picked up this job ::error::x" }];
+  for (const r of [reading(reworded), reading([])]) {
+    assert.equal(r.code, 0, r.out);
+    assert.deepEqual(r.reruns, []);
+    assert.match(r.out, /^::warning::GitHub doesn't say run 51332947639's jobs found no runner, but they look it: .*actions\/runs\/51332947639\/attempts\/1/m);
+    assert.doesNotMatch(r.out, /::error::|picked up/, "what the annotation says is not printed into the log");
+  }
+  // Cancelled sooner or later than GitHub gives up on a runner, or for the reason it knows: no warning.
+  for (const r of [reading(reworded, 120), reading(reworded, 3600), reading(NO_RUNNER)]) {
+    assert.equal(r.code, 0, r.out);
+    assert.doesNotMatch(r.out, /::warning::/);
+  }
 });
 
 test("run: a job that failed, or ran a step, is a result: nothing is re-run", () => {
@@ -229,6 +260,20 @@ test("run: two at once start one attempt, and the second is no error", () => {
   assert.equal(late.code, 0, late.out);
   assert.deepEqual(late.reruns, []);
   assert.match(late.out, /on attempt 2, not 1/);
+});
+
+test("a re-run that lands between any two reads is left to run: one new attempt, no error, and never \"really failed\"", () => {
+  for (const name of ["starved", "releaseStarved"]) {
+    for (let raceAfter = 1; raceAfter <= 4; raceAfter++) {
+      const state = { main: RECORDED[name].run.head_sha, runs: [recorded(name)], raceAfter };
+      for (const [how, r] of [["run", one(recorded(name), state)], ["sweep", run(state)]]) {
+        const why = `${how}, ${name}, after read ${raceAfter}: ${r.out}`;
+        assert.equal(r.code, 0, why);
+        assert.equal(r.runs[0].run_attempt, 2, why);
+        assert.doesNotMatch(r.out, /really failed/, why);
+      }
+    }
+  }
 });
 
 test("run: a starved release build is re-run only while it is the newest release run", () => {

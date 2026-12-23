@@ -30,20 +30,22 @@ live_shas() {
 }
 
 sweep() {
-  local shas sha id said n=0
+  local shas sha starved id attempt said n=0
   shas="$(live_shas)" || die "could not list the commits to look at"
   while read -r sha; do
     [[ -n "$sha" ]] || continue
-    id="$(ci_starved_run_for "$REPO" "$sha")" || continue
-    [[ -n "$id" ]] || continue
-    said="$(rerun_starved_run "$REPO" "$id" 2>&1)" || true
+    starved="$(ci_starved_run_for "$REPO" "$sha")" || continue
+    [[ -n "$starved" ]] || continue
+    read -r id attempt <<< "$starved"
+    said="$(rerun_starved_run "$REPO" "$id" "$attempt" 2>&1)" || true
     if [[ -z "$said" ]]; then said="re-ran it, its jobs never got a runner"; n=$((n + 1)); fi
     echo "CI run $id (${sha:0:7}): $said"
   done <<< "$shas"
   # The newest release build: release-beta.sh dispatches it and exits, so
   # nothing else notices when it starves.
-  if id="$(release_starved_run "$REPO")" && [[ -n "$id" ]]; then
-    said="$(rerun_starved_run "$REPO" "$id" 2>&1)" || true
+  if starved="$(release_starved_run "$REPO")" && [[ -n "$starved" ]]; then
+    read -r id attempt <<< "$starved"
+    said="$(rerun_starved_run "$REPO" "$id" "$attempt" 2>&1)" || true
     if [[ -z "$said" ]]; then said="re-ran it, its jobs never got a runner"; n=$((n + 1)); fi
     echo "release run $id: $said"
   fi
@@ -51,7 +53,7 @@ sweep() {
 }
 
 run_one() {
-  local id="$1" attempt="$2" status now conclusion kind sha newest rc shas waited=0
+  local id="$1" attempt="$2" status now conclusion kind sha verdict was newest rc shas waited=0
   local settle="${OCTOPUSH_STARVED_SETTLE:-180}" poll="${OCTOPUSH_STARVED_POLL:-5}"
   # Both come from an event: numbers, or nothing happens.
   [[ "$id" =~ ^[1-9][0-9]{0,18}$ && "$attempt" =~ ^[1-9][0-9]{0,3}$ ]] || die "usage: rerun-starved.sh run <run-id> <attempt>"
@@ -72,13 +74,17 @@ run_one() {
   # A run cancelled by hand, or by the concurrency group for a newer one, ends
   # "cancelled"; a starved one ends "failure".
   [[ "$conclusion" == failure ]] || { echo "run $id ended \"$conclusion\": not starved"; return 0; }
-  if [[ "$kind" == ci ]]; then newest="$(ci_starved_run_for "$REPO" "$sha")"; else newest="$(release_starved_run "$REPO")"; fi \
+  if [[ "$kind" == ci ]]; then verdict="$(ci_verdict_for "$REPO" "$sha")"; else verdict="$(release_verdict "$REPO")"; fi \
     || die "could not read run $id's jobs"
-  [[ "$newest" == "$id" ]] || { echo "run $id really failed, or a newer run replaced it: left alone"; return 0; }
-  run_lost_its_runners "$REPO" "$id" && rc=0 || rc=$?
+  read -r was newest now <<< "$verdict"
+  if [[ "$newest" == "$id" && "$now" != "$attempt" ]]; then echo "run $id is on attempt $now, not $attempt: already re-run"; return 0; fi
+  [[ "$was $newest" == "starved $id" ]] || { echo "run $id really failed, or a newer run replaced it: left alone"; return 0; }
+  run_lost_its_runners "$REPO" "$id" "$attempt" && rc=0 || rc=$?
   case "$rc" in
     0) ;;
     1) echo "GitHub doesn't say run $id's jobs found no runner: left alone"; return 0 ;;
+    # Everything but the words: were they to change, no run would be re-run again, and nobody would hear of it.
+    3) echo "::warning::GitHub doesn't say run $id's jobs found no runner, but they look it: cancelled after about 15 minutes, with no step run. Nothing was re-run. Read why on https://github.com/$REPO/actions/runs/$id/attempts/$attempt: if GitHub words it differently now, update run_lost_its_runners (scripts/routines/lib.sh)"; return 0 ;;
     *) die "could not read why run $id's jobs were cancelled" ;;
   esac
   # Last, right before the re-run: re-running an older commit's CI would cancel
@@ -87,7 +93,7 @@ run_one() {
     shas="$(live_shas)" || die "could not list the commits whose CI matters"
     grep -qxF -- "$sha" <<< "$shas" || { echo "run $id's commit ${sha:0:7} is no longer main's head or an open PR's: left alone"; return 0; }
   fi
-  if rerun_starved_run "$REPO" "$id"; then
+  if rerun_starved_run "$REPO" "$id" "$attempt"; then
     echo "run $id (${sha:0:7}, attempt $attempt): its jobs never got a runner, a new attempt is under way"
   elif [[ "$attempt" -ge "$STARVED_MAX_ATTEMPTS" ]]; then
     echo "::warning::run $id never got a runner in $attempt attempts. It is left as it is: re-run its failed jobs by hand when GitHub has runners again"

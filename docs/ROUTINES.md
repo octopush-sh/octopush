@@ -233,13 +233,24 @@ ran a step, and the run is left alone. So is one that something replaced: the co
 release run). A merge group's commit is neither, so the queue's own second try covers it
 ([The merge queue](#the-merge-queue)).
 
+GitHub may change those words one day. When the jobs look starved in every other way (cancelled after
+about 15 minutes with no step run) but the message is another, the run is left alone too, and a
+warning on the `rerun-starved` run names it.
+
 **The cap is 8 attempts per run, in all** (`STARVED_MAX_ATTEMPTS` in `lib.sh`), about two hours.
 Past it the run stays as it is, with a warning on the `rerun-starved` run: re-run its failed jobs by
 hand when GitHub has runners again. GitHub counts attempts on the run itself, so everything that
 re-runs one stops at the same number: this workflow, the step before each build and review, and
 `release-beta.sh`'s waits. GitHub also refuses a second re-run while the first is queued or running,
-and all three take that refusal as done. The waits of `release-beta.sh` give each attempt its full CI
-timeout, whoever asked for it.
+and all three take that refusal as done.
+
+**What the release waits for.** `release-beta.sh` waits for the release PR's CI and, when a release's
+merge needs one, for the CI on that merge. Both give each attempt the full CI timeout (45 min),
+whoever asked for it: the count starts again when the run's attempt goes up. What can end them sooner
+is their step's own limit (`nightly-release.yml`; `land` stops itself within its budget). The wait for
+`main`'s CI before a release is one limit of 30 min for everything, re-runs included. All three judge
+one attempt of one run at a time, so a re-run that lands while they look is never read as a failure.
+When GitHub can't be read they look again, and stop without a release if it still can't at the end.
 
 **How it hears of a run.** GitHub emits no `workflow_run` for the runs `GITHUB_TOKEN` starts (the
 builder's PRs, the release PR, the release build), and nothing here counts on one for the runs it

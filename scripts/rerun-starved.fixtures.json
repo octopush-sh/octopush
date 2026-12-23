@@ -3,13 +3,13 @@
   "starved": {
     "run": { "id": 51332947639, "name": "CI", "path": ".github/workflows/ci.yml", "event": "push", "status": "completed", "conclusion": "failure", "run_attempt": 1, "head_branch": "main", "head_sha": "0c8371a655275843933860c470e4aac10756b806", "created_at": "2026-12-23T12:31:58Z", "run_started_at": "2026-12-23T12:31:58Z" },
     "jobs": [
-      { "id": 158584565368, "name": "repo-rules", "status": "completed", "conclusion": "success", "runner_id": 1000019032, "steps": [{ "name": "Set up job", "conclusion": "success" }, { "name": "Complete job", "conclusion": "success" }] },
-      { "id": 158584565862, "name": "changes", "status": "completed", "conclusion": "success", "runner_id": 1000019033, "steps": [{ "name": "Set up job", "conclusion": "success" }, { "name": "Complete job", "conclusion": "success" }] },
-      { "id": 158584566120, "name": "frontend", "status": "completed", "conclusion": "success", "runner_id": 1000019034, "steps": [{ "name": "Set up job", "conclusion": "success" }, { "name": "Complete job", "conclusion": "success" }] },
-      { "id": 158584566495, "name": "sandbox-end", "status": "completed", "conclusion": "success", "runner_id": 1000019035, "steps": [{ "name": "Set up job", "conclusion": "success" }, { "name": "Complete job", "conclusion": "success" }] },
-      { "id": 158584628850, "name": "backend", "status": "completed", "conclusion": "cancelled", "runner_id": 0, "steps": [] },
-      { "id": 158594421510, "name": "main-red", "status": "completed", "conclusion": "skipped", "runner_id": null, "steps": [] },
-      { "id": 158594421768, "name": "review-next", "status": "completed", "conclusion": "skipped", "runner_id": null, "steps": [] }
+      { "id": 158584565368, "name": "repo-rules", "status": "completed", "conclusion": "success", "created_at": "2026-12-23T12:32:00Z", "completed_at": "2026-12-23T12:33:36Z", "runner_id": 1000019032, "steps": [{ "name": "Set up job", "conclusion": "success" }, { "name": "Complete job", "conclusion": "success" }] },
+      { "id": 158584565862, "name": "changes", "status": "completed", "conclusion": "success", "created_at": "2026-12-23T12:32:00Z", "completed_at": "2026-12-23T12:32:05Z", "runner_id": 1000019033, "steps": [{ "name": "Set up job", "conclusion": "success" }, { "name": "Complete job", "conclusion": "success" }] },
+      { "id": 158584566120, "name": "frontend", "status": "completed", "conclusion": "success", "created_at": "2026-12-23T12:32:00Z", "completed_at": "2026-12-23T12:35:47Z", "runner_id": 1000019034, "steps": [{ "name": "Set up job", "conclusion": "success" }, { "name": "Complete job", "conclusion": "success" }] },
+      { "id": 158584566495, "name": "sandbox-end", "status": "completed", "conclusion": "success", "created_at": "2026-12-23T12:32:00Z", "completed_at": "2026-12-23T12:32:27Z", "runner_id": 1000019035, "steps": [{ "name": "Set up job", "conclusion": "success" }, { "name": "Complete job", "conclusion": "success" }] },
+      { "id": 158584628850, "name": "backend", "status": "completed", "conclusion": "cancelled", "created_at": "2026-12-23T12:32:05Z", "completed_at": "2026-12-23T12:47:06Z", "runner_id": 0, "steps": [] },
+      { "id": 158594421510, "name": "main-red", "status": "completed", "conclusion": "skipped", "created_at": "2026-12-23T12:47:07Z", "completed_at": "2026-12-23T12:47:06Z", "runner_id": null, "steps": [] },
+      { "id": 158594421768, "name": "review-next", "status": "completed", "conclusion": "skipped", "created_at": "2026-12-23T12:47:07Z", "completed_at": "2026-12-23T12:47:06Z", "runner_id": null, "steps": [] }
     ],
     "annotations": {
       "158584628850": [
@@ -21,13 +21,13 @@
   "superseded": {
     "run": { "id": 51327980261, "name": "CI", "path": ".github/workflows/ci.yml", "event": "push", "status": "completed", "conclusion": "cancelled", "run_attempt": 2, "head_branch": "main", "head_sha": "335d9671e4ef606c589cd5429653ab2688e88cb0", "created_at": "2026-12-23T12:05:59Z", "run_started_at": "2026-12-23T12:23:19Z" },
     "jobs": [
-      { "id": 158578946086, "name": "frontend", "status": "completed", "conclusion": "success", "runner_id": 1000019019, "steps": [{ "name": "Set up job", "conclusion": "success" }, { "name": "Complete job", "conclusion": "success" }] },
-      { "id": 158578946208, "name": "backend", "status": "completed", "conclusion": "cancelled", "runner_id": 0, "steps": [] },
-      { "id": 158578947223, "name": "sandbox-end", "status": "completed", "conclusion": "success", "runner_id": 1000019018, "steps": [{ "name": "Set up job", "conclusion": "success" }, { "name": "Complete job", "conclusion": "success" }] },
-      { "id": 158579012818, "name": "repo-rules", "status": "completed", "conclusion": "success", "runner_id": 1000019017, "steps": [{ "name": "Set up job", "conclusion": "success" }, { "name": "Complete job", "conclusion": "success" }] },
-      { "id": 158579032781, "name": "changes", "status": "completed", "conclusion": "success", "runner_id": 1000019020, "steps": [{ "name": "Set up job", "conclusion": "success" }, { "name": "Complete job", "conclusion": "success" }] },
-      { "id": 158584561702, "name": "review-next", "status": "completed", "conclusion": "cancelled", "runner_id": null, "steps": [] },
-      { "id": 158584562265, "name": "main-red", "status": "completed", "conclusion": "cancelled", "runner_id": null, "steps": [] }
+      { "id": 158578946086, "name": "frontend", "status": "completed", "conclusion": "success", "created_at": "2026-12-23T12:23:22Z", "completed_at": "2026-12-23T12:10:21Z", "runner_id": 1000019019, "steps": [{ "name": "Set up job", "conclusion": "success" }, { "name": "Complete job", "conclusion": "success" }] },
+      { "id": 158578946208, "name": "backend", "status": "completed", "conclusion": "cancelled", "created_at": "2026-12-23T12:23:22Z", "completed_at": "2026-12-23T12:31:59Z", "runner_id": 0, "steps": [] },
+      { "id": 158578947223, "name": "sandbox-end", "status": "completed", "conclusion": "success", "created_at": "2026-12-23T12:23:22Z", "completed_at": "2026-12-23T12:06:30Z", "runner_id": 1000019018, "steps": [{ "name": "Set up job", "conclusion": "success" }, { "name": "Complete job", "conclusion": "success" }] },
+      { "id": 158579012818, "name": "repo-rules", "status": "completed", "conclusion": "success", "created_at": "2026-12-23T12:23:28Z", "completed_at": "2026-12-23T12:07:36Z", "runner_id": 1000019017, "steps": [{ "name": "Set up job", "conclusion": "success" }, { "name": "Complete job", "conclusion": "success" }] },
+      { "id": 158579032781, "name": "changes", "status": "completed", "conclusion": "success", "created_at": "2026-12-23T12:23:30Z", "completed_at": "2026-12-23T12:06:06Z", "runner_id": 1000019020, "steps": [{ "name": "Set up job", "conclusion": "success" }, { "name": "Complete job", "conclusion": "success" }] },
+      { "id": 158584561702, "name": "review-next", "status": "completed", "conclusion": "cancelled", "created_at": "2026-12-23T12:31:59Z", "completed_at": "2026-12-23T12:31:59Z", "runner_id": null, "steps": [] },
+      { "id": 158584562265, "name": "main-red", "status": "completed", "conclusion": "cancelled", "created_at": "2026-12-23T12:31:59Z", "completed_at": "2026-12-23T12:31:59Z", "runner_id": null, "steps": [] }
     ],
     "annotations": {
       "158578946208": [
@@ -41,12 +41,12 @@
   "cancelledByHand": {
     "run": { "id": 46235660226, "name": "CI", "path": ".github/workflows/ci.yml", "event": "workflow_dispatch", "status": "completed", "conclusion": "cancelled", "run_attempt": 1, "head_branch": "agent/issue-1330-frame-backstop", "head_sha": "795db19055d63854a6408a3b1a61081783e13543", "created_at": "2026-11-29T06:55:36Z", "run_started_at": "2026-11-29T06:55:36Z" },
     "jobs": [
-      { "id": 141260998523, "name": "backend", "status": "completed", "conclusion": "cancelled", "runner_id": 1000010515, "steps": [{ "name": "Set up job", "conclusion": "success" }, { "name": "cargo test", "conclusion": "cancelled" }, { "name": "cargo clippy", "conclusion": "skipped" }, { "name": "Complete job", "conclusion": "success" }] },
-      { "id": 141260998711, "name": "frontend", "status": "completed", "conclusion": "cancelled", "runner_id": 1000010516, "steps": [{ "name": "Set up job", "conclusion": "success" }, { "name": "Run npm test", "conclusion": "cancelled" }, { "name": "Complete job", "conclusion": "success" }] },
-      { "id": 141260998729, "name": "repo-rules", "status": "completed", "conclusion": "success", "runner_id": 1000010517, "steps": [{ "name": "Set up job", "conclusion": "success" }, { "name": "Complete job", "conclusion": "success" }] },
-      { "id": 141260998762, "name": "sandbox-end", "status": "completed", "conclusion": "success", "runner_id": 1000010518, "steps": [{ "name": "Set up job", "conclusion": "success" }, { "name": "Complete job", "conclusion": "success" }] },
-      { "id": 141261548930, "name": "main-red", "status": "completed", "conclusion": "cancelled", "runner_id": null, "steps": [] },
-      { "id": 141261549013, "name": "review-next", "status": "completed", "conclusion": "cancelled", "runner_id": null, "steps": [] }
+      { "id": 141260998523, "name": "backend", "status": "completed", "conclusion": "cancelled", "created_at": "2026-11-29T06:55:38Z", "completed_at": "2026-11-29T06:58:11Z", "runner_id": 1000010515, "steps": [{ "name": "Set up job", "conclusion": "success" }, { "name": "cargo test", "conclusion": "cancelled" }, { "name": "cargo clippy", "conclusion": "skipped" }, { "name": "Complete job", "conclusion": "success" }] },
+      { "id": 141260998711, "name": "frontend", "status": "completed", "conclusion": "cancelled", "created_at": "2026-11-29T06:55:38Z", "completed_at": "2026-11-29T06:58:04Z", "runner_id": 1000010516, "steps": [{ "name": "Set up job", "conclusion": "success" }, { "name": "Run npm test", "conclusion": "cancelled" }, { "name": "Complete job", "conclusion": "success" }] },
+      { "id": 141260998729, "name": "repo-rules", "status": "completed", "conclusion": "success", "created_at": "2026-11-29T06:55:38Z", "completed_at": "2026-11-29T06:56:13Z", "runner_id": 1000010517, "steps": [{ "name": "Set up job", "conclusion": "success" }, { "name": "Complete job", "conclusion": "success" }] },
+      { "id": 141260998762, "name": "sandbox-end", "status": "completed", "conclusion": "success", "created_at": "2026-11-29T06:55:38Z", "completed_at": "2026-11-29T06:56:07Z", "runner_id": 1000010518, "steps": [{ "name": "Set up job", "conclusion": "success" }, { "name": "Complete job", "conclusion": "success" }] },
+      { "id": 141261548930, "name": "main-red", "status": "completed", "conclusion": "cancelled", "created_at": "2026-11-29T06:58:12Z", "completed_at": "2026-11-29T06:58:12Z", "runner_id": null, "steps": [] },
+      { "id": 141261549013, "name": "review-next", "status": "completed", "conclusion": "cancelled", "created_at": "2026-11-29T06:58:12Z", "completed_at": "2026-11-29T06:58:12Z", "runner_id": null, "steps": [] }
     ],
     "annotations": {
       "141260998523": [
@@ -65,10 +65,10 @@
   "timedOut": {
     "run": { "id": 46233992202, "name": "CI", "path": ".github/workflows/ci.yml", "event": "workflow_dispatch", "status": "completed", "conclusion": "cancelled", "run_attempt": 1, "head_branch": "agent/issue-1318-b2-first-build", "head_sha": "61120982959b27105b40bfc4380f59865a6df675", "created_at": "2026-11-29T06:33:14Z", "run_started_at": "2026-11-29T06:33:14Z" },
     "jobs": [
-      { "id": 141255822541, "name": "frontend", "status": "completed", "conclusion": "success", "runner_id": 1000010507, "steps": [{ "name": "Set up job", "conclusion": "success" }, { "name": "Complete job", "conclusion": "success" }] },
-      { "id": 141255822750, "name": "backend", "status": "completed", "conclusion": "cancelled", "runner_id": 1000010510, "steps": [{ "name": "Set up job", "conclusion": "success" }, { "name": "cargo test", "conclusion": "cancelled" }, { "name": "cargo clippy", "conclusion": "skipped" }, { "name": "Complete job", "conclusion": "success" }] },
-      { "id": 141266343465, "name": "main-red", "status": "completed", "conclusion": "skipped", "runner_id": null, "steps": [] },
-      { "id": 141266343577, "name": "review-next", "status": "completed", "conclusion": "skipped", "runner_id": null, "steps": [] }
+      { "id": 141255822541, "name": "frontend", "status": "completed", "conclusion": "success", "created_at": "2026-11-29T06:33:15Z", "completed_at": "2026-11-29T06:36:37Z", "runner_id": 1000010507, "steps": [{ "name": "Set up job", "conclusion": "success" }, { "name": "Complete job", "conclusion": "success" }] },
+      { "id": 141255822750, "name": "backend", "status": "completed", "conclusion": "cancelled", "created_at": "2026-11-29T06:33:15Z", "completed_at": "2026-11-29T07:18:34Z", "runner_id": 1000010510, "steps": [{ "name": "Set up job", "conclusion": "success" }, { "name": "cargo test", "conclusion": "cancelled" }, { "name": "cargo clippy", "conclusion": "skipped" }, { "name": "Complete job", "conclusion": "success" }] },
+      { "id": 141266343465, "name": "main-red", "status": "completed", "conclusion": "skipped", "created_at": "2026-11-29T07:18:35Z", "completed_at": "2026-11-29T07:18:34Z", "runner_id": null, "steps": [] },
+      { "id": 141266343577, "name": "review-next", "status": "completed", "conclusion": "skipped", "created_at": "2026-11-29T07:18:35Z", "completed_at": "2026-11-29T07:18:34Z", "runner_id": null, "steps": [] }
     ],
     "annotations": {
       "141255822750": [
@@ -81,7 +81,7 @@
   "releaseStarved": {
     "run": { "id": 51127601883, "name": "release", "path": ".github/workflows/release.yml", "event": "workflow_dispatch", "status": "completed", "conclusion": "failure", "run_attempt": 1, "head_branch": "v0.4.229", "head_sha": "f12e48fcc1c2e1cf2b798c0c276e15c40b54b1f2", "created_at": "2026-12-22T17:48:26Z", "run_started_at": "2026-12-22T17:48:26Z" },
     "jobs": [
-      { "id": 157889449793, "name": "release", "status": "completed", "conclusion": "cancelled", "runner_id": 0, "steps": [] }
+      { "id": 157889449793, "name": "release", "status": "completed", "conclusion": "cancelled", "created_at": "2026-12-22T17:48:28Z", "completed_at": "2026-12-22T18:03:29Z", "runner_id": 0, "steps": [] }
     ],
     "annotations": {
       "157889449793": [
