@@ -37,6 +37,7 @@ The PM approves ideas at its check-ins, and you may too; everything else runs co
 | 06:47 | [`social.yml`](../.github/workflows/social.yml) | the community routines for octopush-web's `marketing/` work, two jobs (see [Community routines](#community-routines)): `intel` — a Claude agent researches the market and competitors → issue **Market report YYYY-MM-DD**; then `drafts` (also when `intel` failed) — a Claude agent reads that report and the Reddit threads → issue **Social drafts YYYY-MM-DD** with comment drafts. Both issues land in **octopush-web**, label `social`, filed by the App's bot, which closes its earlier open issue of the same kind when it files the new one. Nothing is posted anywhere: you approve each draft in your PM chat |
 | Mon 06:30 · after each promotion | [`social-owned.yml`](../.github/workflows/social-owned.yml) | posts for Octopush's own X, Bluesky and LinkedIn page accounts (see [Owned posts](#owned-posts)): a Claude agent writes 3–5 posts (1–2 after a promotion) → issue "Owned posts YYYY-MM-DD" in octopush-web and one **draft** per post and channel in Buffer; nothing is published until you tap Add to Queue in Buffer |
 | any time | [`answers.yml`](../.github/workflows/answers.yml) | the moment the digest gets an answer (the PM's at its check-in, or yours), it is applied and confirmed in a reply |
+| any time (a CI or release run ends) | [`rerun-starved.yml`](../.github/workflows/rerun-starved.yml) | re-runs the jobs GitHub never gave a macOS runner, up to 8 attempts per run; no agent ([Runs that never got a runner](#runs-that-never-got-a-runner)) |
 | any time (the PM) | [`pm-merge.yml`](../.github/workflows/pm-merge.yml) | puts one PR in `main`'s merge queue at exactly the reviewed commit and waits for the merge; started by your account only ([The merge queue](#the-merge-queue)) |
 | odd hours, :22 | [`epiku-build.yml`](../.github/workflows/epiku-build.yml) | the builder for **Epiku** (`octopush-sh/epiku`, private): one job per run — an Epiku PR its review sent back or whose CI is red, else the oldest Epiku issue labelled `ready` — built by a Claude agent in a checkout of Epiku (its CLAUDE.md, checks via `octo-check typecheck\|test\|test-py\|agents`, run without network; Epiku's CI builds the PR); the workflow opens or updates the PR there (branch `agent/issue-<n>`, label `agent`). After a job its `chain` job waits for that PR's CI, then starts the Epiku review if a PR is ready for it and this builder again if there is more work ([Chaining](#chaining-the-lanes)). See [The Epiku lane](#the-epiku-lane) |
 | even hours, :22 | [`epiku-review.yml`](../.github/workflows/epiku-review.yml) | an independent, **adversarial** Claude reviewer judges each green Epiku PR (up to 3) against Epiku's data-safety and tenant-isolation rules and classifies it `none` / `additive` / `breaking`; then, in a separate job on a fresh runner, `automerge.mjs --repo octopush-sh/epiku merge` re-checks every rule on that exact commit and merges it, or parks it as `needs-owner`. A dry run unless the repository variable `EPIKU_AUTOMERGE` is `true`. Its `chain` job then starts the Epiku builder if it has work and the review again if a PR is ready that this run didn't look at, such as one the merge job brought up to date with `main` ([Chaining](#chaining-the-lanes)) |
@@ -152,7 +153,8 @@ merge queue on `main`), on every push to `main` and on **Run workflow**. Its job
 (typecheck and Vitest, Linux), `backend` (`cargo build --bins`, `cargo test`, `cargo clippy` on a
 macOS runner: 7–14 minutes, plus the wait for one), `repo-rules` (the `AGENTS.md` mirror,
 changesets and the scripts' `node --test` suites) and `sandbox-end`; on `main` also `main-red`,
-and on an agent branch `review-next`.
+on an agent branch `review-next`, and when a job found no runner `rerun-starved`
+([Runs that never got a runner](#runs-that-never-got-a-runner)).
 
 **When the backend runs.** A first job, `changes` (Linux, a few seconds), decides:
 
@@ -206,6 +208,73 @@ and on an agent branch `review-next`.
 A run that skipped the backend says nothing about Rust. The run shows `backend` as skipped, and its
 summary says why, with the path that decided: backend runs: `src-tauri/src/lib.rs (src-tauri/)`.
 
+### Runs that never got a runner
+
+When GitHub is short of macOS runners, a job waits about 15 minutes and is cancelled without
+running a step. The run then reads as red, though nothing failed.
+[`rerun-starved.yml`](../.github/workflows/rerun-starved.yml) re-runs its failed jobs as soon as it
+ends (`rerun-starved.sh run <run-id> <attempt>`, a Linux job of a few seconds), for `ci.yml` and
+`release.yml`.
+
+**What counts.** GitHub leaves the same job behind in three cases (cancelled, no step, no runner),
+so the job alone doesn't tell them apart. The run's conclusion and the job's annotation do:
+
+| What happened | The run ends | The job's annotation (level `failure`) |
+|---|---|---|
+| no runner | `failure` | "The job was not acquired by Runner of type hosted even after multiple attempts" |
+| a newer run in the same concurrency group | `cancelled` | "Canceling since a higher priority waiting request for ci-refs/… exists" |
+| cancelled by hand | `cancelled` | "The run was canceled by @…" |
+| the job's own timeout (it ran steps) | `cancelled` | "The job has exceeded the maximum execution time of …" |
+
+It re-runs only when the run ended `failure`, every job that didn't pass or skip was cancelled with
+no step run, and the first message is the only reason given for each. One job that really failed, or
+ran a step, and the run is left alone. So is one that something replaced: the commit must still be
+`main`'s head or an open PR's, and the run that commit's newest CI (for `release.yml`, the newest
+release run). A merge group's commit is neither, so the queue's own second try covers it
+([The merge queue](#the-merge-queue)).
+
+GitHub may change those words one day. When the jobs look starved in every other way (cancelled after
+about 15 minutes with no step run) but the message is another, the run is left alone too, and a
+warning on the `rerun-starved` run names it.
+
+**The cap is 8 attempts per run, in all** (`STARVED_MAX_ATTEMPTS` in `lib.sh`), about two hours.
+Past it the run stays as it is, with a warning on the `rerun-starved` run: re-run its failed jobs by
+hand when GitHub has runners again. GitHub counts attempts on the run itself, so everything that
+re-runs one stops at the same number: this workflow, the step before each build and review, and
+`release-beta.sh`'s waits. GitHub also refuses a second re-run while the first is queued or running,
+and all three take that refusal as done.
+
+**What the release waits for.** `release-beta.sh` waits for the release PR's CI and, when a release's
+merge needs one, for the CI on that merge. Both give each attempt the full CI timeout (45 min),
+whoever asked for it: the count starts again when the run's attempt goes up. What can end them sooner
+is their step's own limit (`nightly-release.yml`; `land` stops itself within its budget). The wait for
+`main`'s CI before a release is one limit of 30 min for everything, re-runs included. All three judge
+one attempt of one run at a time, so a re-run that lands while they look is never read as a failure.
+When GitHub can't be read they look again, and stop without a release if it still can't at the end.
+
+**How it hears of a run.** GitHub emits no `workflow_run` for the runs `GITHUB_TOKEN` starts (the
+builder's PRs, the release PR, the release build), and nothing here counts on one for the runs it
+re-runs. So the last job of `ci.yml` and `release.yml`, also named `rerun-starved`, dispatches the
+workflow for its own run. It starts when a job before it reads `abandoned`, the `needs` result
+GitHub gives a job without a runner. That value is undocumented (the documented ones are `success`,
+`failure`, `cancelled` and `skipped`), so it only decides who asks, not what is re-run. The
+`workflow_run` trigger is there for runs whose token can't ask: a fork's or Dependabot's PR. Such a
+run may be re-run only once this way; the step before each build and review picks up the rest. When
+both triggers fire, one re-run comes of it.
+
+**Why it is safe.**
+
+- `workflow_run` holds this repo's token whoever started the run, so the job checks out `main`'s
+  scripts only, and takes two values from the event, the run's id and attempt, refused unless they
+  are numbers. No branch name, title or commit message is read. Its token can re-run workflows and
+  read; it can't push, merge or comment.
+- A re-run gives a fork's PR nothing it didn't have: the same commit, the same read-only token, no
+  secrets, and only for a run that was already allowed to start.
+- Re-running `release.yml` is safe because a starved build ran no step: nothing was built, uploaded
+  or tagged. The new attempt runs every guard again (the commit is on `main`, a published stable is
+  never overwritten, the beta manifest never goes back), one release at a time. A build that ran any
+  step is never re-run.
+
 ### Fix rounds
 
 The cycle parks a PR (`needs-owner`) only for what it can't fix itself. These send a builder PR
@@ -215,7 +284,7 @@ before the PR is parked:
 - **The review asked for changes.**
 - **CI is red.** A run whose jobs never got a runner (every job that didn't pass cancelled before
   any step ran, as `lib.sh` `ci_starved_run_for` tests it) is not red: `ciStatus` skips it and
-  `rerun-starved.sh` re-runs it. A fixed step of `nightly-build.yml`, holding the workflow's token,
+  `rerun-starved.sh` re-runs it ([Runs that never got a runner](#runs-that-never-got-a-runner)). A fixed step of `nightly-build.yml`, holding the workflow's token,
   reads the failed jobs' logs through the Actions API (`ci-failures.mjs`; the agent never fetches
   anything) and puts an excerpt in the prompt: the failing step, the first error lines of the
   tools (rustc's whole diagnostic, tsc, Vitest, node:test, panics, `##[error]`), the failing test

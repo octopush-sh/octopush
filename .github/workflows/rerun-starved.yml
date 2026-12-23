@@ -1,0 +1,71 @@
+# Re-run a CI or release run whose jobs GitHub never gave a runner (docs/ROUTINES.md
+# "Runs that never got a runner").
+#
+# When macOS capacity runs out, a job waits about 15 minutes and is cancelled
+# with no step run ("The job was not acquired by Runner of type hosted even
+# after multiple attempts"). Nothing about the code failed, but the run reads
+# as red until its failed jobs are re-run. This does it as soon as the run ends,
+# up to 8 attempts in all; past that the run is left as it is, for a person.
+# The nightly builder and review still sweep for what this misses.
+#
+# Two ways in, because neither hears every run; both at once are harmless (one
+# at a time per run, and the second finds the run on its next attempt):
+#   workflow_dispatch  the last job of ci.yml and release.yml asks for its own
+#                      run. The way in for the builder's PRs, the release PR
+#                      and the release build: GitHub emits no workflow_run for
+#                      a run GITHUB_TOKEN started, nor is one counted on for
+#                      this workflow's own re-runs.
+#   workflow_run       for runs whose own token can't ask: a fork's or
+#                      Dependabot's PR, and branches with an older ci.yml.
+#
+# workflow_run holds this repository's token whatever started the run, so only
+# main's scripts run here, nothing of the run's branch is fetched, and two
+# numbers are all that is taken from the event. A re-run gives a fork's PR
+# nothing it didn't have: the same commit, with the same read-only token and no
+# secrets, and only for a run already allowed to start.
+name: rerun-starved
+
+on:
+  workflow_run:
+    workflows: [CI, release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: The ci.yml or release.yml run
+        required: true
+      attempt:
+        description: The attempt of it that never got a runner
+        required: true
+
+permissions: {}   # the job says what it needs
+
+concurrency:
+  group: rerun-starved-${{ github.event.workflow_run.id || inputs.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  rerun:
+    if: github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'failure')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write        # read the run, re-run its failed jobs
+      contents: read        # main's scripts, and main's head
+      checks: read          # why GitHub cancelled the job
+      pull-requests: read   # the open PRs' heads
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: scripts/routines
+
+      - name: Re-run its jobs, if all they lacked was a runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OCTOPUSH_ROUTINE_REPO: ${{ github.repository }}
+          OCTOPUSH_ROUTINES_KEEP_PATH: "1"
+          RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt || inputs.attempt }}
+        run: bash scripts/routines/rerun-starved.sh run "$RUN_ID" "$ATTEMPT"
