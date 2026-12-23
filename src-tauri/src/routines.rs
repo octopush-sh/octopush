@@ -108,7 +108,7 @@ impl SkipReason {
                 "plan limit · resets {}",
                 crate::orchestrator::plan_wait::clock_label(*resets_at, Utc::now().timestamp())
             ),
-            SkipReason::SignInExpired => "Claude sign-in expired · run claude /login".to_string(),
+            SkipReason::SignInExpired => format!("Claude sign-in expired · run {}", crate::readiness::CLAUDE_LOGIN),
             SkipReason::HooksChanged { approved_before: true } => HOOKS_CHANGED_LABEL.to_string(),
             SkipReason::HooksChanged { approved_before: false } => HOOKS_NOT_APPROVED_LABEL.to_string(),
             SkipReason::HooksUnreadable(why) => format!("{HOOKS_UNREADABLE_PREFIX}{why}"),

@@ -98,13 +98,14 @@ describe("routinesStore — run-now pending state", () => {
     runRoutineNow.mockResolvedValue({
       outcome: "skipped",
       skip: "sign_in_expired",
-      reason: "Claude sign-in expired · run claude /login",
+      reason: "Claude sign-in expired · run claude auth login",
     });
     await useRoutinesStore.getState().runNow("r1");
     expect(pushToast).toHaveBeenCalledTimes(1);
-    const toast = pushToast.mock.calls[0][0] as { title: string; body: string };
+    const toast = pushToast.mock.calls[0][0] as { title: string; body: string; command?: string };
     expect(toast.title).toBe("Claude sign-in expired");
-    expect(toast.body).toContain("claude /login");
+    expect(toast.body).toContain("Run claude auth login in a terminal, then run it again.");
+    expect(toast.command).toBe("claude auth login");
     expect(toast.body).not.toContain("window was skipped");
   });
 

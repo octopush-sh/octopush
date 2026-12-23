@@ -301,14 +301,14 @@ describe("GenesisPrompt connect panel (#1319)", () => {
   it("a CLI that isn't signed in says the exact next step, and Check again runs the check again", async () => {
     m.detect.mockResolvedValue(report(claudeInstalled));
     m.connectClaudeCli.mockResolvedValue({
-      id: "claude-code", installed: true, signIn: "signedOut", version: "2.1.330", updateTo: null, timedOut: false, signInCommand: "claude",
+      id: "claude-code", installed: true, signIn: "signedOut", version: "2.1.330", updateTo: null, timedOut: false, signInCommand: "claude auth login",
     } as never);
     const { container } = render(<GenesisPrompt onSubmit={vi.fn()} />);
     fireEvent.click(await screen.findByRole("button", { name: "Use Claude Code" }));
     await waitFor(() =>
-      expect(container.textContent).toContain("Claude Code isn't signed in. Run claude in a terminal and sign in, then check again."),
+      expect(container.textContent).toContain("Claude Code isn't signed in. Run claude auth login in a terminal and sign in, then check again."),
     );
-    expect(screen.getByRole("button", { name: "Copy the command claude" })).toHaveAttribute("title", "Copy the command");
+    expect(screen.getByRole("button", { name: "Copy the command claude auth login" })).toHaveAttribute("title", "Copy the command");
     fireEvent.click(screen.getByRole("button", { name: "Check again" }));
     await waitFor(() => expect(m.connectClaudeCli).toHaveBeenCalledTimes(2));
     expect(panelHidden(container)).toBe(false);
