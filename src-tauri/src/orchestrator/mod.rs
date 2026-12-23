@@ -1700,7 +1700,7 @@ impl Orchestrator {
         // earlier attempt's. Never fails the stage.
         let rows = self.db.lock().list_stage_log(&stage.id).unwrap_or_default();
         let entries = crate::orchestrator::evidence::current_attempt(&rows);
-        let evidence = crate::orchestrator::evidence::from_journal(&entries, &outcome.artifact.text);
+        let evidence = crate::orchestrator::evidence::from_journal(&entries, &outcome.artifact.kind, &outcome.artifact.text);
         let evidence = (!evidence.is_empty()).then(|| serde_json::to_string(&evidence).ok()).flatten();
         let _ = self.db.lock().set_run_stage_evidence(&stage.id, evidence.as_deref());
         // Part of the spend is unknown even if the stage finished (a failed

@@ -10,6 +10,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::orchestrator::types::ArtifactKind;
+
 /// A kind of check, from the command that ran it.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -31,6 +33,8 @@ pub enum CheckResult {
     TimedOut,
     /// Started in the background: its result never came back to the stage.
     Backgrounded,
+    /// Refused before it ran (a gate's denial, the sandbox's boundary).
+    Refused,
 }
 
 /// The last command of one class in the attempt.
@@ -111,8 +115,11 @@ struct Ran {
 }
 
 fn result_of(entry: &Value) -> CheckResult {
-    // An API stage's `run_command` carries the exit status as `exitOk`;
-    // its `ok` reads the output's text.
+    // An API stage's `run_command` says when it was refused, and carries the
+    // exit status as `exitOk`; its `ok` reads the output's text.
+    if entry.get("refused").and_then(Value::as_bool) == Some(true) {
+        return CheckResult::Refused;
+    }
     let ok = entry.get("exitOk").or_else(|| entry.get("ok")).and_then(Value::as_bool).unwrap_or(true);
     let detail = entry.get("detail").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
     if detail.starts_with("command timed out") || (!ok && detail.contains("timed out")) {
@@ -126,11 +133,13 @@ fn result_of(entry: &Value) -> CheckResult {
     }
 }
 
-/// A shell call that ran a check: its classes, command and start time.
-type CheckCall = (Vec<CheckClass>, String, Option<u64>);
+/// A shell call that ran a check: its chain, command and start time.
+type CheckCall = (Vec<Part>, String, Option<u64>);
 
-/// Read one attempt's journal and its artifact.
-pub fn from_journal(entries: &[Value], artifact: &str) -> Evidence {
+/// Read one attempt's journal and its artifact. Only an artifact that
+/// hands off work (a diff, tests) claims anything: a plan's "acceptance:
+/// tests pass" or a review's "CI says tests pass" is no claim of the stage.
+pub fn from_journal(entries: &[Value], kind: &ArtifactKind, artifact: &str) -> Evidence {
     // Calls wait for their result in order, per (sub-)agent; a call that
     // ran no check waits too, so the next result pairs with the right call.
     let mut pending: Vec<(Option<&str>, Option<CheckCall>)> = Vec::new();
@@ -149,16 +158,15 @@ pub fn from_journal(entries: &[Value], artifact: &str) -> Evidence {
                     continue;
                 }
                 let hint = e.get("hint").and_then(Value::as_str).unwrap_or("");
-                let classes = if is_shell(tool) { classify(hint) } else { Vec::new() };
-                let call = (!classes.is_empty()).then(|| (classes, hint.to_string(), at));
+                let parts = if is_shell(tool) { chain(hint) } else { Vec::new() };
+                let call = parts.iter().any(|p| p.class.is_some()).then(|| (parts, hint.to_string(), at));
                 pending.push((parent, call));
             }
             Some("tool_result") => {
                 let Some(pos) = pending.iter().position(|(p, _)| *p == parent) else { continue };
-                if let (_, Some((classes, command, started))) = pending.remove(pos) {
-                    let result = result_of(e);
+                if let (_, Some((parts, command, started))) = pending.remove(pos) {
                     let ms = started.zip(at).map(|(s, t)| t.saturating_sub(s));
-                    for class in classes {
+                    for (class, result) in chain_results(&parts, result_of(e)) {
                         ran.push(Ran { class, command: command.clone(), result, ms, at: i });
                     }
                 }
@@ -166,7 +174,7 @@ pub fn from_journal(entries: &[Value], artifact: &str) -> Evidence {
             _ => {}
         }
     }
-    let claimed = claims(artifact);
+    let claimed = if matches!(kind, ArtifactKind::Diff | ArtifactKind::Tests) { claims(artifact) } else { Vec::new() };
     let mut out = Evidence::default();
     for class in CLASSES {
         let of: Vec<&Ran> = ran.iter().filter(|r| r.class == class).collect();
@@ -212,14 +220,25 @@ const CLAIMS: &[(CheckClass, &[&str])] = &[
     ),
 ];
 
+/// Words that make a sentence an instruction or an intention ("make sure
+/// tests pass", "once the build succeeds"), not a report of what happened.
+const INTENT: &[&[&str]] = &[&["make", "sure"], &["ensure"], &["should"], &["will"], &["once"], &["until"], &["if"], &["so", "that"]];
+
+/// The sentence says one of `INTENT`, as whole words.
+fn is_intent(sentence: &str) -> bool {
+    let words: Vec<&str> = sentence.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect();
+    INTENT.iter().any(|m| words.windows(m.len()).any(|w| w == *m))
+}
+
 /// The classes whose passing the artifact claims. A sentence that also says
-/// "not", "fail" or "couldn't" is no claim.
+/// "not", "fail" or "couldn't", or that asks or intends ("ensure", "once",
+/// "should"), is no claim.
 pub fn claims(artifact: &str) -> Vec<CheckClass> {
     let lower = artifact.to_lowercase();
     let mut out = Vec::new();
     for sentence in lower.split(['.', '\n', '!', ';', '?']) {
         let negated = ["not ", "n't", "fail", "unable", "cannot"].iter().any(|n| sentence.contains(n));
-        if negated {
+        if negated || is_intent(sentence) {
             continue;
         }
         for (class, phrases) in CLAIMS {
@@ -234,17 +253,122 @@ pub fn claims(artifact: &str) -> Vec<CheckClass> {
 /// Runners whose meaning is in what they run.
 const DELEGATORS: &[&str] = &["npx", "bunx", "pnpx", "dlx", "exec", "sudo", "time", "env", "nohup", "timeout", "xvfb-run"];
 
+/// How a part of a chain follows the one before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Op {
+    /// `;` (and the first part): it always runs.
+    Then,
+    /// `&&`: it runs when the one before passed.
+    And,
+    /// `||`: it runs when the one before failed.
+    Or,
+}
+
+/// One command of a chain, and the check it runs.
+#[derive(Clone, Debug)]
+struct Part {
+    class: Option<CheckClass>,
+    op: Op,
+}
+
+/// The commands of a shell chain (`&&`, `||`, `;`) in order; a pipeline is
+/// its first command.
+fn chain(command: &str) -> Vec<Part> {
+    let mut out = Vec::new();
+    let mut rest = command;
+    let mut op = Op::Then;
+    loop {
+        let next = [("&&", Op::And), ("||", Op::Or), (";", Op::Then)]
+            .into_iter()
+            .filter_map(|(sep, o)| rest.find(sep).map(|i| (i, sep.len(), o)))
+            .min_by_key(|(i, _, _)| *i);
+        let part = next.map_or(rest, |(i, _, _)| &rest[..i]);
+        let head = part.split('|').next().unwrap_or("").to_ascii_lowercase();
+        let tokens: Vec<&str> = head.split_whitespace().collect();
+        if !tokens.is_empty() {
+            out.push(Part { class: classify_tokens(&tokens, 0), op });
+        }
+        let Some((i, n, o)) = next else { break };
+        rest = &rest[i + n..];
+        op = o;
+    }
+    out
+}
+
 /// The check classes of a shell command, each once. Each command of a
 /// chain (`&&`, `||`, `;`) counts; a pipeline is its first command.
 pub fn classify(command: &str) -> Vec<CheckClass> {
     let mut out = Vec::new();
-    for part in command.split("&&").flat_map(|p| p.split("||")).flat_map(|p| p.split(';')) {
-        let head = part.split('|').next().unwrap_or("").to_ascii_lowercase();
-        let tokens: Vec<&str> = head.split_whitespace().collect();
-        if let Some(class) = classify_tokens(&tokens, 0) {
-            if !out.contains(&class) {
-                out.push(class);
+    for class in chain(command).into_iter().filter_map(|p| p.class) {
+        if !out.contains(&class) {
+            out.push(class);
+        }
+    }
+    out
+}
+
+/// The most checks of one chain read part by part.
+const MAX_CHAIN_CHECKS: usize = 10;
+
+/// What each check of a chain did, from the chain's exit status alone:
+/// `Some(true)` passed and `Some(false)` failed in every way the chain could
+/// have ended so; `None` when it may not have run, or could have gone either
+/// way. A part that runs no check (`cd app`, `echo done`) is taken to pass.
+fn part_outcomes(parts: &[Part], ok: bool) -> Vec<Option<bool>> {
+    let checks: Vec<usize> = (0..parts.len()).filter(|&i| parts[i].class.is_some()).collect();
+    if checks.len() > MAX_CHAIN_CHECKS {
+        return vec![None; parts.len()];
+    }
+    // Per part, the bits of what it did across the endings: 1 passed,
+    // 2 failed, 4 didn't run.
+    let mut seen = vec![0u8; parts.len()];
+    for world in 0u32..1 << checks.len() {
+        let mut status = true;
+        let mut did = vec![4u8; parts.len()];
+        for (i, part) in parts.iter().enumerate() {
+            let runs = match part.op {
+                Op::Then => true,
+                Op::And => status,
+                Op::Or => !status,
+            };
+            if runs {
+                status = checks.iter().position(|&c| c == i).is_none_or(|bit| (world >> bit) & 1 == 0);
+                did[i] = if status { 1 } else { 2 };
             }
+        }
+        if status == ok {
+            for (s, d) in seen.iter_mut().zip(&did) {
+                *s |= d;
+            }
+        }
+    }
+    seen.into_iter().map(|s| match s { 1 => Some(true), 2 => Some(false), _ => None }).collect()
+}
+
+/// The result of each class a chain ran. A pass or a failure goes only to
+/// the classes the exit status proves it for (the last such command of the
+/// class): in a failed `npm run lint && npm test`, either may have failed,
+/// so neither reads as run. A timeout, a background start or a refusal
+/// stopped the whole chain, so it is every class's.
+fn chain_results(parts: &[Part], result: CheckResult) -> Vec<(CheckClass, CheckResult)> {
+    let mut out: Vec<(CheckClass, CheckResult)> = Vec::new();
+    let outcomes = match result {
+        CheckResult::Passed => part_outcomes(parts, true),
+        CheckResult::Failed => part_outcomes(parts, false),
+        _ => vec![None; parts.len()],
+    };
+    let mixed = matches!(result, CheckResult::Passed | CheckResult::Failed);
+    for (part, outcome) in parts.iter().zip(outcomes) {
+        let Some(class) = part.class else { continue };
+        let said = match (mixed, outcome) {
+            (false, _) => result,
+            (true, Some(true)) => CheckResult::Passed,
+            (true, Some(false)) => CheckResult::Failed,
+            (true, None) => continue,
+        };
+        match out.iter_mut().find(|(c, _)| *c == class) {
+            Some(slot) => slot.1 = said,
+            None => out.push((class, said)),
         }
     }
     out

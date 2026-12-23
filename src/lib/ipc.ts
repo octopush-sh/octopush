@@ -405,7 +405,8 @@ export type CheckClass = "test" | "build" | "lint" | "install";
 export interface StageCheck {
   class: CheckClass;
   command: string;
-  result: "passed" | "failed" | "timed_out" | "backgrounded";
+  /** `refused`: stopped before it ran (a denial, the sandbox's boundary). */
+  result: "passed" | "failed" | "timed_out" | "backgrounded" | "refused";
   /** How long it ran; null when the journal didn't keep both times. */
   ms: number | null;
   /** The stage edited a file after it ran. */

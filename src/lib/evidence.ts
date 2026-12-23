@@ -38,6 +38,7 @@ function ranText(c: StageCheck): string {
     c.result === "passed" ? `${word} ✓${fmtRan(c.ms)}`
     : c.result === "failed" ? `${word} ✕${fmtRan(c.ms)}`
     : c.result === "timed_out" ? `${word} timed out`
+    : c.result === "refused" ? `${word} refused`
     : `${word} in background`;
   return c.beforeEdit ? `${said} before the last edit` : said;
 }
@@ -50,7 +51,11 @@ export function evidenceItems(ev: StageEvidence | null | undefined): EvidenceIte
   for (const key of SHOWN) {
     const check = ev.checks.find((c) => c.class === key);
     const claim = ev.unbacked.find((u) => u.class === key);
-    const last = check ? `Last run: ${check.command}` : `The stage ran no command for ${NOUN[key]}.`;
+    const last = !check
+      ? `The stage ran no command for ${NOUN[key]}.`
+      : check.result === "refused"
+        ? `Refused before it ran: ${check.command}`
+        : `Last run: ${check.command}`;
     if (claim) {
       const notRun = claim.state === "not_run";
       out.push({

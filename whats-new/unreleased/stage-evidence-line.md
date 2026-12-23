@@ -10,4 +10,4 @@ steps:
   - target: direct-gate-evidence
     caption: The gate shows the same line. Reject or Send back then asks for the run.
 ---
-Each stage's hand-off now shows the tests, build and lint it actually ran, with their result and time. A "tests pass" with no passing run after the last edit, or after a failed one, is marked in red at the gate, in Mission Control and in Review.
+Each stage's hand-off now shows the tests, build and lint it actually ran, with their result and time. When a hand-off of code or tests says "tests pass" with no passing run after the last edit, or after a failed one, that claim is marked in red at the gate, in Mission Control and in Review.

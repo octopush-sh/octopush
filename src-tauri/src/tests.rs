@@ -39781,7 +39781,11 @@ mod evidence_tests {
     use crate::orchestrator::evidence::{
         claims, classify, current_attempt, from_journal, Check, CheckClass, CheckClass::*, CheckResult, ClaimState, Evidence, Unbacked,
     };
+    use crate::orchestrator::ArtifactKind;
     use serde_json::{json, Value};
+
+    /// An implement stage's hand-off: the kind whose claims are read.
+    const DIFF: &ArtifactKind = &ArtifactKind::Diff;
 
     fn bash(cmd: &str, at: u64) -> Value {
         json!({ "kind": "tool", "tool": "Bash", "hint": cmd, "at": at })
@@ -39825,12 +39829,89 @@ mod evidence_tests {
         assert!(claims("I couldn't run the tests, so I don't know if tests pass.").is_empty());
         assert!(claims("The build passes locally but tests fail.").is_empty());
         assert!(claims("Added a parser and its tests.").is_empty());
+        // An instruction or an intention is no claim; "verified" has no "if".
+        for said in [
+            "Make sure tests pass before merging.",
+            "Please ensure the build succeeds.",
+            "Once tests pass, merge it.",
+            "This should make the tests pass.",
+            "Run it until lint is clean.",
+            "If the build succeeds, ship it.",
+            "It will be done when tests pass.",
+            "Pin the version so that the build succeeds.",
+        ] {
+            assert!(claims(said).is_empty(), "{said}");
+        }
+        assert_eq!(claims("I verified that tests pass."), vec![Test]);
+        assert_eq!(claims("Done. Tests pass. Make sure the build succeeds on CI."), vec![Test]);
+    }
+
+    #[test]
+    fn only_a_hand_off_of_work_makes_claims() {
+        let journal = [json!({ "kind": "text", "text": "Planned." })];
+        let said = "Acceptance: all tests pass and lint is clean.";
+        for kind in [ArtifactKind::Plan, ArtifactKind::Review, ArtifactKind::Note] {
+            assert!(from_journal(&journal, &kind, said).unbacked.is_empty(), "{kind:?}");
+        }
+        for kind in [ArtifactKind::Diff, ArtifactKind::Tests] {
+            assert_eq!(
+                from_journal(&journal, &kind, said).unbacked,
+                vec![Unbacked { class: Test, state: ClaimState::NotRun }, Unbacked { class: Lint, state: ClaimState::NotRun }],
+                "{kind:?}"
+            );
+        }
+        // A plan stage's checks still show.
+        let ran = [bash("npm test", 1), result(true, "ok", 2)];
+        assert_eq!(from_journal(&ran, &ArtifactKind::Plan, "Tests pass.").checks.len(), 1);
+    }
+
+    #[test]
+    fn a_failed_chain_marks_only_what_its_status_proves() {
+        let of = |ev: &Evidence, c: CheckClass| ev.checks.iter().find(|k| k.class == c).map(|k| k.result);
+        // `&&` stops at the first failure: lint failed, or it passed and the
+        // tests failed. Neither is known, so neither reads as run.
+        let ev = from_journal(&[bash("npm run lint && npm test", 1), result(false, "Exit code 1", 2)], DIFF, "Lint is clean. Tests pass.");
+        assert!(ev.checks.is_empty(), "{ev:?}");
+        assert_eq!(
+            ev.unbacked,
+            vec![Unbacked { class: Test, state: ClaimState::NotRun }, Unbacked { class: Lint, state: ClaimState::NotRun }]
+        );
+        // A step that runs no check is taken to pass: the tests failed.
+        let ev = from_journal(&[bash("cd app && npm test", 1), result(false, "1 failed", 2)], DIFF, "");
+        assert_eq!(of(&ev, Test), Some(CheckResult::Failed));
+        // `;` runs on: its status is the last command's.
+        let ev = from_journal(&[bash("npm run lint; npm test", 1), result(false, "1 failed", 2)], DIFF, "");
+        assert_eq!((of(&ev, Lint), of(&ev, Test)), (None, Some(CheckResult::Failed)));
+        // A passing `||` fallback proves nothing about what it guards.
+        let ev = from_journal(&[bash("npm test || true", 1), result(true, "", 2)], DIFF, "");
+        assert_eq!(of(&ev, Test), None);
+        // A passing `&&` chain proves every part.
+        let ev = from_journal(&[bash("npm ci && npm run build && npm test", 1), result(true, "ok", 2)], DIFF, "");
+        assert_eq!(
+            ev.checks.iter().map(|k| (k.class, k.result)).collect::<Vec<_>>(),
+            vec![(Test, CheckResult::Passed), (Build, CheckResult::Passed), (Install, CheckResult::Passed)]
+        );
+    }
+
+    #[test]
+    fn a_refused_command_never_ran() {
+        let api = [
+            json!({ "kind": "tool", "tool": "run_command", "hint": "npm test" }),
+            json!({ "kind": "tool_result", "ok": false, "detail": "Denied by the director", "exitOk": false, "refused": true }),
+        ];
+        let ev = from_journal(&api, DIFF, "Tests pass.");
+        assert_eq!(ev.checks[0].result, CheckResult::Refused);
+        assert_eq!(ev.unbacked, vec![Unbacked { class: Test, state: ClaimState::NotRun }]);
+        assert_eq!(serde_json::to_value(&ev).unwrap()["checks"][0]["result"], "refused");
+        // One that ran and failed still reads failed.
+        let ran = [api[0].clone(), json!({ "kind": "tool_result", "ok": true, "detail": "FAIL", "exitOk": false, "refused": false })];
+        assert_eq!(from_journal(&ran, DIFF, "").checks[0].result, CheckResult::Failed);
     }
 
     #[test]
     fn claimed_and_run_is_backed() {
         let journal = [edit(1), bash("npm test", 2_000), result(true, "41 passed", 43_000)];
-        let ev = from_journal(&journal, "Implemented it. All tests pass.");
+        let ev = from_journal(&journal, DIFF, "Implemented it. All tests pass.");
         assert_eq!(
             ev.checks,
             vec![Check { class: Test, command: "npm test".into(), result: CheckResult::Passed, ms: Some(41_000), before_edit: false }]
@@ -39841,7 +39922,7 @@ mod evidence_tests {
     #[test]
     fn claimed_but_never_run_is_marked() {
         let journal = [edit(1), json!({ "kind": "text", "text": "Done." })];
-        let ev = from_journal(&journal, "Tests pass and the build succeeds.");
+        let ev = from_journal(&journal, DIFF, "Tests pass and the build succeeds.");
         assert!(ev.checks.is_empty());
         assert_eq!(
             ev.unbacked,
@@ -39852,12 +39933,12 @@ mod evidence_tests {
     #[test]
     fn a_run_before_the_last_edit_does_not_back_the_claim() {
         let before = [bash("npm test", 1), result(true, "ok", 2), edit(3)];
-        let ev = from_journal(&before, "Tests pass.");
+        let ev = from_journal(&before, DIFF, "Tests pass.");
         assert!(ev.checks[0].before_edit);
         assert_eq!(ev.unbacked, vec![Unbacked { class: Test, state: ClaimState::NotRun }]);
 
         let after = [edit(1), bash("npm test", 2), result(true, "ok", 3)];
-        let ev = from_journal(&after, "Tests pass.");
+        let ev = from_journal(&after, DIFF, "Tests pass.");
         assert!(!ev.checks[0].before_edit);
         assert!(ev.unbacked.is_empty());
     }
@@ -39871,11 +39952,11 @@ mod evidence_tests {
             bash("npm test", 4),
             result(false, "1 failed", 5),
         ];
-        let ev = from_journal(&journal, "All tests pass.");
+        let ev = from_journal(&journal, DIFF, "All tests pass.");
         assert_eq!(ev.checks[0].result, CheckResult::Failed);
         assert_eq!(ev.unbacked, vec![Unbacked { class: Test, state: ClaimState::LastFailed }]);
         // No claim, no mark: the failed run is still on the line.
-        let ev = from_journal(&journal, "I changed the parser.");
+        let ev = from_journal(&journal, DIFF, "I changed the parser.");
         assert!(ev.unbacked.is_empty());
         assert_eq!(ev.checks.len(), 1);
     }
@@ -39888,7 +39969,7 @@ mod evidence_tests {
             bash("npm run build", 3),
             result(true, "Command running in background with ID: b1", 4),
         ];
-        let ev = from_journal(&journal, "Tests pass. Build succeeds.");
+        let ev = from_journal(&journal, DIFF, "Tests pass. Build succeeds.");
         assert_eq!(ev.checks[0].result, CheckResult::TimedOut);
         assert_eq!(ev.checks[1].result, CheckResult::Backgrounded);
         assert_eq!(
@@ -39907,7 +39988,7 @@ mod evidence_tests {
             result(true, "contents", 2),
             result(true, "test result: ok", 9),
         ];
-        let ev = from_journal(&journal, "");
+        let ev = from_journal(&journal, DIFF, "");
         let of = |c: CheckClass| ev.checks.iter().find(|k| k.class == c).map(|k| k.result);
         assert_eq!(of(Test), Some(CheckResult::Passed));
         assert_eq!(of(Lint), Some(CheckResult::Failed));
@@ -39920,11 +40001,11 @@ mod evidence_tests {
             result(true, "The file src/a.ts has been updated", 3),
             result(false, "1 failed", 4),
         ];
-        let ev = from_journal(&claude, "Tests pass.");
+        let ev = from_journal(&claude, DIFF, "Tests pass.");
         assert_eq!(ev.checks[0].result, CheckResult::Failed);
         assert_eq!(ev.unbacked, vec![Unbacked { class: Test, state: ClaimState::LastFailed }]);
         let codex = [edit(1), bash("npm test", 2), result(true, "ok", 3)];
-        assert_eq!(from_journal(&codex, "").checks[0].result, CheckResult::Passed);
+        assert_eq!(from_journal(&codex, DIFF, "").checks[0].result, CheckResult::Passed);
     }
 
     #[test]
@@ -39935,13 +40016,13 @@ mod evidence_tests {
             json!({ "kind": "tool", "tool": "run_command", "hint": "cargo test" }),
             json!({ "kind": "tool_result", "ok": true, "detail": "ok" }),
         ];
-        assert!(from_journal(&codex, "Tests pass.").unbacked.is_empty());
+        assert!(from_journal(&codex, DIFF, "Tests pass.").unbacked.is_empty());
         // API: the text reads fine, the exit status says it failed.
         let api = [
             json!({ "kind": "tool", "tool": "run_command", "hint": "npm test" }),
             json!({ "kind": "tool_result", "ok": true, "detail": "FAIL src/a.test.ts", "exitOk": false }),
         ];
-        assert_eq!(from_journal(&api, "Tests pass.").unbacked, vec![Unbacked { class: Test, state: ClaimState::LastFailed }]);
+        assert_eq!(from_journal(&api, DIFF, "Tests pass.").unbacked, vec![Unbacked { class: Test, state: ClaimState::LastFailed }]);
     }
 
     #[test]
@@ -39957,8 +40038,8 @@ mod evidence_tests {
         .collect();
         let entries = current_attempt(&rows);
         assert_eq!(entries, vec![json!({ "kind": "text", "text": "again" })]);
-        assert_eq!(from_journal(&entries, "Tests pass.").unbacked, vec![Unbacked { class: Test, state: ClaimState::NotRun }]);
-        assert!(from_journal(&entries, "").is_empty());
+        assert_eq!(from_journal(&entries, DIFF, "Tests pass.").unbacked, vec![Unbacked { class: Test, state: ClaimState::NotRun }]);
+        assert!(from_journal(&entries, DIFF, "").is_empty());
     }
 
     #[test]
@@ -39982,7 +40063,7 @@ mod evidence_tests {
         let parsed: Vec<Value> = rows.iter().map(|r| serde_json::from_str(r).unwrap()).collect();
         assert!(parsed[0]["at"].is_u64() && parsed[1]["at"].is_u64(), "{parsed:?}");
         assert!(parsed[2].get("at").is_none(), "only tool entries are stamped");
-        let ev = from_journal(&current_attempt(&rows), "Tests pass.");
+        let ev = from_journal(&current_attempt(&rows), DIFF, "Tests pass.");
         assert!(ev.unbacked.is_empty() && ev.checks[0].ms.is_some(), "{ev:?}");
         let json = serde_json::to_value(&ev).unwrap();
         assert_eq!(json["checks"][0]["class"], "test");

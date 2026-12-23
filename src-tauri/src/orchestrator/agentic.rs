@@ -1282,6 +1282,7 @@ pub async fn run_agentic_loop_billed(
                 _ => None,
             };
             let denied = denial.is_some();
+            let stopped_before = denied || blind.is_some();
             let (result, exit_ok, refused) = if let Some(msg) = denial {
                 (msg, false, None)
             } else if let Some(refusal) = blind {
@@ -1318,14 +1319,18 @@ pub async fn run_agentic_loop_billed(
             };
             // What the first-build boundary refused goes into the journal,
             // counted for the build's receipt (#1318).
+            let never_ran = stopped_before || refused.is_some();
             if let Some(action) = refused {
                 emitter.emit_raw_entry(crate::orchestrator::first_build::refused_entry(&action));
             }
             let ok = !denied && !crate::orchestrator::live::looks_like_error(&result);
             let detail = crate::orchestrator::live::summarize(&result);
             if u.name == "run_command" {
-                // The exit status too, for the stage's evidence (#1483).
-                emitter.emit_raw_entry(serde_json::json!({ "kind": "tool_result", "ok": ok, "detail": detail, "exitOk": exit_ok }));
+                // The exit status too, for the stage's evidence (#1483), and
+                // whether it was refused before it ran: that is no failed run.
+                emitter.emit_raw_entry(
+                    serde_json::json!({ "kind": "tool_result", "ok": ok, "detail": detail, "exitOk": exit_ok, "refused": never_ran }),
+                );
             } else {
                 emitter.tool_result(ok, &detail);
             }

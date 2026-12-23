@@ -30,6 +30,15 @@ describe("evidence line", () => {
     expect(evidenceItems({ checks: [ran({ beforeEdit: true })], unbacked: [] })[0].text).toBe("tests ✓ 41s before the last edit");
   });
 
+  it("says a refused command never ran, not that it failed", () => {
+    const [item] = evidenceItems({ checks: [ran({ result: "refused" })], unbacked: [] });
+    expect(item.text).toBe("tests refused");
+    expect(item.title).toBe("Refused before it ran: npm test");
+    const [claimed] = evidenceItems({ checks: [ran({ result: "refused" })], unbacked: [{ class: "test", state: "not_run" }] });
+    expect(claimed.text).toBe("tests — claimed, not run");
+    expect(claimed.title).toContain("Refused before it ran: npm test");
+  });
+
   it("puts a contradicted claim in place of the run it contradicts", () => {
     const ev: StageEvidence = { checks: [ran({ result: "failed" })], unbacked: [{ class: "test", state: "last_failed" }] };
     const [item] = evidenceItems(ev);
