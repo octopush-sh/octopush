@@ -9022,7 +9022,7 @@ mod tests {
         // OpenAI: Chat Completions (any gateway) and the Responses API (GPT-6 on OpenAI).
         let openai_models = [
             "gpt-4o", "o1", "o3", "o4-mini", "gpt-5", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-terra", "gpt-6-astra",
-            "gpt-6.1-sol",
+            "gpt-6.1-sol", "gpt-6.3-astra",
         ];
         for m in openai_models {
             let standard = openai_compat::build_request(&req(m, STANDARD));

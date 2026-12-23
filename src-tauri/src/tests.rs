@@ -22093,6 +22093,18 @@ mod pricing_table_tests {
         // 272,000 total stays short: 1M output at $5.
         let c = request_cost("gpt-6.1-terra", terra, 72_000, 1_000_000, 200_000, 0);
         assert!(near(c, (72_000.0 + 5_000_000.0 + 200_000.0 * 0.05) / 1e6), "{c}");
+        // GPT-6.3 Astra's page states $16 input, $20 cache writes, $0.80 cached
+        // input and $60 output above 272K (#1646).
+        let astra = builtin_prices("gpt-6.3-astra").unwrap();
+        assert_eq!(request_prices("gpt-6.3-astra", astra, 272_000), astra);
+        let long = request_prices("openai/gpt-6.3-astra", astra, 272_001);
+        assert!(near(long.input_per_m, 16.0) && near(long.cache_read_per_m, 0.80), "{long:?}");
+        assert!(near(long.output_per_m, 60.0), "{long:?}");
+        assert!(near(long.cache_creation_per_m, 20.0), "{long:?}");
+        let c = request_cost("gpt-6.3-astra", astra, 1, 1_000_000, 272_000, 0);
+        assert!(near(c, (16.0 + 60_000_000.0 + 272_000.0 * 0.80) / 1e6), "{c}");
+        let c = request_cost("gpt-6.3-astra", astra, 0, 0, 0, 300_000);
+        assert!(near(c, 300_000.0 * 20.0 / 1e6), "{c}");
         // A user-edited base price scales.
         let mut edited = terra;
         edited.input_per_m = 3.0;
@@ -22605,6 +22617,8 @@ mod pricing_table_tests {
             ("gpt-6-sol", (2.0, 2.50, 0.20, 10.0)),
             ("gpt-6-luna", (0.10, 0.125, 0.01, 0.50)),
             ("gpt-6.1-sol", (2.0, 2.50, 0.10, 10.0)),
+            // Its model page, as quoted in #1646.
+            ("gpt-6.3-astra", (8.0, 10.0, 0.40, 40.0)),
         ] {
             let want = ModelPrices {
                 input_per_m: input,
@@ -22626,6 +22640,8 @@ mod pricing_table_tests {
         // the short tier) = (8 + 10 + 0.40 + 40) / 20.
         let cost = crate::token_engine::request_cost_for("gpt-6.2-astra", 50_000, 50_000, 50_000, 50_000);
         assert!((cost - 2.92).abs() < 1e-9, "astra request cost: {cost}");
+        let cost = crate::token_engine::request_cost_for("gpt-6.3-astra", 50_000, 50_000, 50_000, 50_000);
+        assert!((cost - 2.92).abs() < 1e-9, "6.3 astra request cost: {cost}");
 
         // The two new models lead the OpenAI catalog.
         let providers = crate::provider_router::builtin_providers();
@@ -22639,6 +22655,15 @@ mod pricing_table_tests {
             assert!(crate::providers::openai_compat::uses_responses_api(id, &providers["openai"].api_base));
             assert_eq!(crate::providers::openai_compat::effort_off_level(id), None, "{id} rejects effort none");
         }
+        // GPT-6.3 Astra, Codex's default (#1646), follows them untagged, so the
+        // OpenAI default and the crew's tagged picks don't move.
+        let m = &openai[2];
+        assert_eq!((m.id.as_str(), m.display_name.as_str()), ("gpt-6.3-astra", "GPT-6.3 Astra"));
+        assert_eq!(m.max_context, 1_050_000);
+        assert!(m.supports_tools && m.tags.is_empty());
+        assert_eq!((m.input_cost_per_m, m.cache_creation_cost_per_m, m.cache_read_cost_per_m), (8.0, 10.0, 0.40));
+        assert_eq!(m.output_cost_per_m, 40.0);
+        assert_eq!(crate::providers::openai_compat::effort_off_level(&m.id), None);
         // The older GPT-6 models are priced but not listed (#938): Talk uses
         // them only once added in Settings › Models, as FEATURES.md says.
         for id in ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol"] {
