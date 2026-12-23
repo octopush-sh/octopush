@@ -51,6 +51,12 @@ impl<'a> LiveEmitter<'a> {
             self.emit_entry(json!({ "kind": "notice", "text": t }));
         }
     }
+    /// [`Self::notice`] for a resume that didn't take: the stage starts over
+    /// from here, so the checks its earlier session ran no longer count
+    /// (`evidence::current_attempt`).
+    pub fn starts_fresh(&self, s: &str) {
+        self.emit_entry(json!({ "kind": "notice", "text": s.trim(), "fresh": true }));
+    }
     /// Emit an already-shaped entry value (from `entries_from_stream_event`).
     pub fn emit_raw_entry(&self, entry: serde_json::Value) {
         self.emit_entry(entry);
@@ -293,7 +299,18 @@ pub const STAGE_COMPACTED: &str = "Claude Code compacted this stage's context";
 /// entry itself carries `"agentId": <block id>` and shows the sub-agent's
 /// `description` as its hint (the input's first string would otherwise be
 /// the multi-line prompt).
+///
+/// A tool entry and its result carry the call's id (`callId`), and a Bash
+/// call what its command can prove (`evidence::note_call`, read in `scope`:
+/// [`entries_in`]).
 pub fn entries_from_stream_event(v: &Value) -> Vec<Value> {
+    entries_in(v, &crate::orchestrator::evidence::Scope::default())
+}
+
+/// [`entries_from_stream_event`] for a stage: its shell calls are read
+/// against its worktree, with the credentials Octopush holds redacted.
+pub fn entries_in(v: &Value, scope: &crate::orchestrator::evidence::Scope) -> Vec<Value> {
+    use crate::orchestrator::evidence;
     let mut out = Vec::new();
     let kind = v.get("type").and_then(Value::as_str);
     let parent = v
@@ -352,7 +369,10 @@ pub fn entries_from_stream_event(v: &Value) -> Vec<Value> {
                             if let Some(id) = block.get("id").and_then(Value::as_str) {
                                 entry["agentId"] = json!(id);
                             }
+                        } else if let Some(id) = block.get("id").and_then(Value::as_str) {
+                            entry["callId"] = json!(id);
                         }
+                        evidence::note_call(&mut entry, input, scope);
                         out.push(entry);
                         // Every Claude stage disallows the question tool; an
                         // older CLI may still offer it, and headless nobody answers.
@@ -368,8 +388,23 @@ pub fn entries_from_stream_event(v: &Value) -> Vec<Value> {
             for block in content {
                 if block.get("type").and_then(Value::as_str) == Some("tool_result") {
                     let ok = !block.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-                    let detail = block.get("content").map(content_to_text).map(|s| summarize(&s)).unwrap_or_default();
-                    out.push(json!({ "kind": "tool_result", "ok": ok, "detail": detail }));
+                    let text = block.get("content").map(content_to_text).unwrap_or_default();
+                    // A refusal repeats the command it refused.
+                    let detail = if !ok && text.starts_with("Permission to use ") {
+                        scope.hint(&text)
+                    } else {
+                        summarize(&text)
+                    };
+                    let mut entry = json!({ "kind": "tool_result", "ok": ok, "detail": detail });
+                    if let Some(id) = block.get("tool_use_id").and_then(Value::as_str) {
+                        entry["callId"] = json!(id);
+                    }
+                    // Claude Code calls some exits of 1 no error (`grep`, `diff`).
+                    if ok && v.pointer("/tool_use_result/returnCodeInterpretation").is_some_and(|r| !r.is_null()) {
+                        entry["exitHidden"] = json!(true);
+                    }
+                    evidence::note_output(&mut entry, ok, &text);
+                    out.push(entry);
                 }
             }
         }

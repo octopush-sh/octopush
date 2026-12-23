@@ -17991,7 +17991,11 @@ mod live_tests {
         let ce = entries_from_stream_event(&child);
         assert_eq!(ce.len(), 2);
         assert_eq!(ce[0], json!({"kind":"text","text":"running","parent":"toolu_agent_1"}));
-        assert_eq!(ce[1], json!({"kind":"tool","tool":"Bash","hint":"npm test","parent":"toolu_agent_1"}));
+        assert_eq!(
+            ce[1],
+            json!({"kind":"tool","tool":"Bash","hint":"npm test","parent":"toolu_agent_1",
+                "shell":{"checks":[{"class":"test","label":"npm test","pass":true,"fail":true,"alone":true}]}})
+        );
         let child_result = json!({"type":"user","parent_tool_use_id":"toolu_agent_1","message":{"content":[
             {"type":"tool_result","is_error":false,"content":"12 passed"}
         ]}});
@@ -41306,5 +41310,398 @@ mod entitlement_vector_tests {
             "verify_token disagrees with the API's entitlement vectors:\n{}",
             disagreements.join("\n")
         );
+    }
+}
+
+/// The evidence line's wiring (#1483): what each runner journals, what the
+/// drive stores and what `get_run` answers. The reader itself is tested in
+/// `orchestrator/evidence/tests.rs`.
+#[cfg(test)]
+mod evidence_wiring_tests {
+    use crate::db::Db;
+    use crate::orchestrator::events::EventSink;
+    use crate::orchestrator::evidence::{current_attempt, from_journal, stage_scope, CheckResult};
+    use crate::orchestrator::live::{entries_in, LiveEmitter, RUN_LOG_EVENT};
+    use crate::orchestrator::persist::PersistingSink;
+    use crate::orchestrator::runner::{AgentRunner, StageContext};
+    use crate::orchestrator::types::*;
+    use crate::orchestrator::Orchestrator;
+    use crate::providers::{LlmProvider, LlmRequest, LlmResponse, LlmStopReason, LlmToolUse};
+    use parking_lot::Mutex;
+    use serde_json::{json, Value};
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+
+    struct Null;
+    impl EventSink for Null {
+        fn emit(&self, _: &str, _: Value) {}
+    }
+
+    /// How a scripted attempt ends.
+    #[derive(Clone, Copy)]
+    enum End {
+        Says(&'static str),
+        Asks,
+        Fails,
+        /// The resume was refused: the session began on another account.
+        Refused,
+    }
+
+    /// Runs its script, one attempt after another: each command as a Claude
+    /// Code stream reports one that exited 0. A review stage only answers.
+    struct Scripted {
+        attempts: Mutex<VecDeque<(&'static [&'static str], End)>>,
+        reviews: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentRunner for Scripted {
+        async fn run(&self, stage: &StageSpec, _input: &StageInput, ctx: &StageContext) -> crate::error::AppResult<StageOutcome> {
+            let emitter = LiveEmitter::new(ctx.events.as_ref(), &ctx.run_id, &ctx.stage_id);
+            let review = stage.role == "code_review";
+            let none: &'static [&'static str] = &[];
+            let (commands, end) = if review {
+                emitter.text("reviewing");
+                let first = self.reviews.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0;
+                (none, End::Says(if first { "fix it\nVERDICT: CHANGES_REQUESTED" } else { "ok\nVERDICT: PASS" }))
+            } else {
+                self.attempts.lock().pop_front().expect("an attempt")
+            };
+            let scope = stage_scope(&ctx.workspace_path);
+            for (i, command) in commands.iter().enumerate() {
+                let id = format!("toolu_{i}");
+                for event in [
+                    json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": id, "name": "Bash", "input": { "command": command } }] } }),
+                    json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": id, "content": "ok" }] } }),
+                ] {
+                    for entry in entries_in(&event, &scope) {
+                        emitter.emit_raw_entry(entry);
+                    }
+                }
+            }
+            let transcript = || {
+                let t = crate::orchestrator::agentic::BlockedTranscript {
+                    messages: crate::orchestrator::agentic::user_messages("so far"),
+                    ask_tool_use_id: if matches!(end, End::Asks) { "ask-1".into() } else { String::new() },
+                };
+                serde_json::to_string(&t).unwrap()
+            };
+            let api = matches!(stage.substrate, AgentSubstrate::Api);
+            let text = if let End::Says(text) = end { text } else { "" };
+            Ok(StageOutcome {
+                cli: CliOutcomeMeta {
+                    session_usage: Some(SessionUsage { input_tokens: 9, output_tokens: 1, cache_read_tokens: 0, cache_creation_tokens: 0 }),
+                    ..Default::default()
+                },
+                peer_spend: Vec::new(),
+                artifact: StageArtifact {
+                    kind: if review { ArtifactKind::Review } else { ArtifactKind::Diff },
+                    text: text.into(),
+                    payload: None,
+                    refs_worktree: false,
+                },
+                input_tokens: 5,
+                output_tokens: 1,
+                cost_usd: 0.01,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                status: match end {
+                    End::Says(_) => StageStatus::Done,
+                    End::Asks => StageStatus::AwaitingCheckpoint,
+                    End::Fails | End::Refused => StageStatus::Failed,
+                },
+                tool_calls: vec![],
+                error: match end {
+                    End::Fails => Some(crate::orchestrator::runner::unfinished_stage_error(true, 25)),
+                    End::Refused => Some(crate::orchestrator::cli_runner::ACCOUNT_SWITCH_REFUSED.into()),
+                    _ => None,
+                },
+                verdict: if review { crate::orchestrator::runner::parse_verdict(text) } else { None },
+                session_id: (!api).then(|| "sess-1".to_string()),
+                blocked: matches!(end, End::Asks).then(|| BlockedAsk {
+                    summary: "which?".into(),
+                    questions: vec![BlockedQuestion { question: "A or B?".into(), why_blocked: String::new(), recommended_default: "A".into() }],
+                }),
+                blocked_transcript: (api && !matches!(end, End::Says(_))).then(transcript),
+            })
+        }
+    }
+
+    /// A run of one `implement` stage on `model`, and a looping review after
+    /// it when `review`.
+    fn run_of(model: &str, substrate: &str, review: bool, attempts: &[(&'static [&'static str], End)]) -> (Orchestrator, Arc<Mutex<Db>>, String) {
+        run_at("/tmp", model, substrate, review, attempts)
+    }
+
+    /// [`run_of`] in the worktree at `path`.
+    fn run_at(
+        path: &str,
+        model: &str,
+        substrate: &str,
+        review: bool,
+        attempts: &[(&'static [&'static str], End)],
+    ) -> (Orchestrator, Arc<Mutex<Db>>, String) {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        db.conn_ref()
+            .execute("INSERT INTO projects (id,name,path,created_at,last_opened) VALUES ('p1','P','/tmp/p',?1,?1)", [&now])
+            .unwrap();
+        db.conn_ref()
+            .execute(
+                "INSERT INTO workspaces (id,project_id,name,branch,worktree_path,created_at,last_active) VALUES ('w1','p1','W','main',?2,?1,?1)",
+                [now.as_str(), path],
+            )
+            .unwrap();
+        db.seed_builtin_pipelines().unwrap();
+        let pid = db.insert_pipeline("Evidence", "d", false).unwrap();
+        db.insert_pipeline_stage(&pid, 0, "implement", model, substrate, false, None, 0, None, 25).unwrap();
+        if review {
+            db.insert_pipeline_stage(&pid, 1, "code_review", "m", "api", false, Some(0), 2, Some("auto"), 25).unwrap();
+        }
+        let run = db.create_run("w1", &pid, "t", None, None, &[]).unwrap();
+        let db = Arc::new(Mutex::new(db));
+        let sink = Arc::new(PersistingSink::new(Arc::new(Null), Arc::clone(&db)));
+        let runner = Scripted { attempts: Mutex::new(attempts.iter().copied().collect()), reviews: Default::default() };
+        (Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(runner)), db, run)
+    }
+
+    /// The first stage's evidence, as `get_run` answers it.
+    async fn evidence_of(db: &Mutex<Db>, run: &str) -> Value {
+        crate::commands::run_detail(db, run).await.unwrap()["stages"][0]["evidence"].clone()
+    }
+
+    #[tokio::test]
+    async fn a_finished_stage_stores_its_evidence_and_get_run_answers_it() {
+        let (orch, db, run) = run_of("claude-sonnet-5", "cli", false, &[(&["npm ci", "npm test"], End::Says("Tests pass and lint is clean."))]);
+        assert_eq!(evidence_of(&db, &run).await, Value::Null, "nothing before it ran");
+        assert_eq!(orch.run_to_pause(&run).await.unwrap(), RunStatus::Completed);
+
+        let ev = evidence_of(&db, &run).await;
+        assert_eq!(ev["unbacked"], json!([{ "class": "lint", "state": "not_run" }]), "{ev}");
+        let check = &ev["checks"][0];
+        assert_eq!((&check["class"], &check["command"], &check["result"]), (&json!("test"), &json!("npm test"), &json!("passed")), "{ev}");
+        // The sink stamps when each call started and ended.
+        assert!(check["ms"].is_u64(), "{ev}");
+
+        // Stored per stage, and cleared by the reset before a re-run.
+        let stage = db.lock().list_run_stages(&run).unwrap()[0].id.clone();
+        assert!(db.lock().stage_evidence(&run).unwrap()[&stage].contains("npm test"));
+        db.lock().reset_run_stage(&stage, None, None).unwrap();
+        assert!(db.lock().stage_evidence(&run).unwrap().is_empty());
+        assert_eq!(evidence_of(&db, &run).await, Value::Null);
+        db.lock().set_run_stage_evidence(&stage, Some("{}")).unwrap();
+        db.lock().set_run_stage_evidence(&stage, None).unwrap();
+        assert!(db.lock().stage_evidence(&run).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_session_keeps_its_checks_through_a_question_and_a_park() {
+        for (model, substrate) in [("claude-sonnet-5", "cli"), ("m", "api")] {
+            for end in [End::Asks, End::Fails] {
+                let script: [(&'static [&'static str], End); 2] = [(&["npm test"], end), (&[], End::Says("Tests pass."))];
+                let (orch, db, run) = run_of(model, substrate, false, &script);
+                assert_eq!(orch.run_to_pause(&run).await.unwrap(), RunStatus::Paused);
+                // The parked attempt shows what it ran so far.
+                assert_eq!(evidence_of(&db, &run).await["checks"][0]["result"], "passed");
+                let go_on = match end {
+                    End::Asks => CheckpointAction::AnswerBlocker { answers: vec!["B".into()], source: None },
+                    _ => CheckpointAction::Resume { max_turns_override: None },
+                };
+                assert_eq!(orch.resolve_checkpoint(&run, go_on).await.unwrap(), RunStatus::Completed);
+                let ev = evidence_of(&db, &run).await;
+                assert_eq!((&ev["checks"][0]["result"], &ev["unbacked"]), (&json!("passed"), &json!([])), "{substrate}: {ev}");
+            }
+            // Rejected: a fresh attempt, which starts from nothing.
+            let script: [(&'static [&'static str], End); 2] = [(&["npm test"], End::Fails), (&[], End::Says("Tests pass."))];
+            let (orch, db, run) = run_of(model, substrate, false, &script);
+            orch.run_to_pause(&run).await.unwrap();
+            let reject = CheckpointAction::Reject { feedback: None, model_override: None, max_turns_override: None };
+            assert_eq!(orch.resolve_checkpoint(&run, reject).await.unwrap(), RunStatus::Completed);
+            let ev = evidence_of(&db, &run).await;
+            assert_eq!(ev, json!({ "checks": [], "unbacked": [{ "class": "test", "state": "not_run" }] }), "{substrate}");
+        }
+    }
+
+    /// After a resume refused for another account's session, continuing it
+    /// keeps what it checked, and a fresh start has checked nothing.
+    #[tokio::test]
+    async fn only_the_session_continued_on_this_account_keeps_its_checks() {
+        for (action, unbacked) in [
+            (CheckpointAction::ContinueOnThisAccount { max_turns_override: None }, json!([])),
+            (CheckpointAction::StartFresh { max_turns_override: None }, json!([{ "class": "test", "state": "not_run" }])),
+        ] {
+            let script: [(&'static [&'static str], End); 3] = [(&["npm test"], End::Fails), (&[], End::Refused), (&[], End::Says("Tests pass."))];
+            let (orch, db, run) = run_of("claude-sonnet-5", "cli", false, &script);
+            orch.run_to_pause(&run).await.unwrap();
+            orch.resolve_checkpoint(&run, CheckpointAction::Resume { max_turns_override: None }).await.unwrap();
+            assert_eq!(evidence_of(&db, &run).await["checks"][0]["result"], "passed", "the refused resume ran nothing");
+            assert_eq!(orch.resolve_checkpoint(&run, action).await.unwrap(), RunStatus::Completed);
+            assert_eq!(evidence_of(&db, &run).await["unbacked"], unbacked);
+        }
+    }
+
+    /// A discard reverts the worktree: what the stage checked is gone with
+    /// its changes, and the session it resumes must check again.
+    #[tokio::test]
+    async fn a_discard_voids_what_the_stage_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(dir.path()).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+        let script: [(&'static [&'static str], End); 2] = [(&["npm test"], End::Fails), (&[], End::Says("Tests pass."))];
+        let (orch, db, run) = run_at(&dir.path().to_string_lossy(), "claude-sonnet-5", "cli", false, &script);
+        assert_eq!(orch.run_to_pause(&run).await.unwrap(), RunStatus::Paused);
+        assert_eq!(evidence_of(&db, &run).await["checks"][0]["result"], "passed");
+        orch.resolve_checkpoint(&run, CheckpointAction::Discard).await.unwrap();
+        assert_eq!(evidence_of(&db, &run).await, Value::Null);
+        orch.resolve_checkpoint(&run, CheckpointAction::Resume { max_turns_override: None }).await.unwrap();
+        assert_eq!(evidence_of(&db, &run).await["unbacked"], json!([{ "class": "test", "state": "stale" }]));
+    }
+
+    /// A Codex writer sent back by a review resumes its session, but another
+    /// stage worked in between: what it ran before is no longer certain.
+    #[tokio::test]
+    async fn a_loop_back_leaves_the_earlier_checks_unknown() {
+        let script: [(&'static [&'static str], End); 2] = [(&["npm test"], End::Says("Tests pass.")), (&[], End::Says("Tests pass."))];
+        let (orch, db, run) = run_of("gpt-5.5", "cli", true, &script);
+        assert_eq!(orch.run_to_pause(&run).await.unwrap(), RunStatus::Completed);
+        let ev = evidence_of(&db, &run).await;
+        assert_eq!((&ev["checks"][0]["result"], &ev["unbacked"][0]["state"]), (&json!("unknown"), &json!("unknown")), "{ev}");
+    }
+
+    #[test]
+    fn the_sink_stamps_calls_and_marks_a_resumed_start() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = Arc::new(Mutex::new(Db::open(tmp.path()).unwrap()));
+        let sink = PersistingSink::new(Arc::new(Null), Arc::clone(&db));
+        let entry = |stage: &str, e: Value| sink.emit(RUN_LOG_EVENT, json!({ "runId": "r1", "stageId": stage, "entry": e }));
+        let start = |resumed: bool| sink.emit(RUN_LOG_EVENT, json!({ "runId": "r1", "stageId": "s1", "reset": true, "resumed": resumed }));
+        let last = || -> Value { serde_json::from_str(db.lock().list_stage_log("s1").unwrap().last().unwrap()).unwrap() };
+        start(true);
+        assert!(db.lock().list_stage_log("s1").unwrap().is_empty(), "no marker before the first row");
+        entry("s1", json!({ "kind": "tool", "tool": "Bash", "hint": "ls" }));
+        assert!(last()["at"].is_u64());
+        entry("s1", json!({ "kind": "text", "text": "done" }));
+        assert!(last().get("at").is_none(), "only calls and results are stamped");
+        start(true);
+        assert_eq!(last(), json!({ "kind": "reset", "resumed": true }));
+        // Another stage's notice is no work; its tool call is, even when this
+        // stage's own journal got a notice after it.
+        entry("s2", json!({ "kind": "notice", "text": "waiting" }));
+        start(true);
+        assert_eq!(last(), json!({ "kind": "reset", "resumed": true }));
+        entry("s2", json!({ "kind": "tool", "tool": "Edit", "hint": "a.ts" }));
+        entry("s1", json!({ "kind": "notice", "text": "sent back" }));
+        start(true);
+        assert_eq!(last(), json!({ "kind": "reset", "resumed": true, "touched": true }));
+        start(false);
+        assert_eq!(last(), json!({ "kind": "reset" }));
+    }
+
+    struct Turns(Mutex<VecDeque<LlmResponse>>);
+    #[async_trait::async_trait]
+    impl LlmProvider for Turns {
+        async fn complete(&self, _b: &str, _k: Option<&str>, _r: &LlmRequest, _c: &reqwest::Client) -> crate::error::AppResult<LlmResponse> {
+            Ok(self.0.lock().pop_front().expect("a turn"))
+        }
+    }
+
+    struct Recorder(Mutex<Vec<Value>>);
+    impl EventSink for Recorder {
+        fn emit(&self, _: &str, payload: Value) {
+            self.0.lock().push(payload["entry"].clone());
+        }
+    }
+
+    /// Denies any command that names `denied`.
+    struct Denies;
+    #[async_trait::async_trait]
+    impl crate::orchestrator::agentic::ToolGate for Denies {
+        async fn check(&self, _name: &str, input: &Value) -> Option<String> {
+            input.to_string().contains("denied").then(|| "Denied by the director".to_string())
+        }
+    }
+
+    /// An API stage's journal carries each command's id, facts, real exit
+    /// status and refusal, whatever the output's text looks like.
+    #[tokio::test]
+    async fn an_api_stage_journals_what_its_commands_prove() {
+        let dir = tempfile::tempdir().unwrap();
+        // A stand-in for the runner: it says all is well and exits as asked.
+        std::fs::write(dir.path().join("pytest"), "#!/bin/bash\necho 'all is well'\nexit \"$1\"\n").unwrap();
+        let turn = |tool_use: LlmToolUse| LlmResponse { tool_uses: vec![tool_use], stop_reason: LlmStopReason::ToolUse, ..Default::default() };
+        let call = |id: &str, input: Value, input_error: Option<String>| LlmToolUse { id: id.into(), name: "run_command".into(), input, input_error };
+        let runs = |code: &str| format!("chmod +x pytest; ./pytest {code}");
+        for (command, want, exit_ok) in [
+            (runs("0"), CheckResult::Passed, json!(true)),
+            (runs("3"), CheckResult::Failed, json!(false)),
+            (runs("3") + " | cat", CheckResult::Unknown, json!(true)),
+            (runs("0") + " denied", CheckResult::Refused, Value::Null),
+        ] {
+            let done = LlmResponse { text: "done".into(), stop_reason: LlmStopReason::EndTurn, ..Default::default() };
+            // The last call's arguments weren't JSON: it never ran, and says
+            // nothing of what did.
+            let garbled = call("call_2", json!({}), Some("Invalid JSON arguments".into()));
+            let provider = Turns(Mutex::new(VecDeque::from([turn(call("call_1", json!({ "command": command }), None)), turn(garbled), done])));
+            let rec = Recorder(Mutex::new(Vec::new()));
+            let emitter = LiveEmitter::new(&rec, "r", "s");
+            crate::orchestrator::agentic::run_agentic_loop(
+                &provider,
+                "http://x",
+                None,
+                &reqwest::Client::new(),
+                "m",
+                "sys",
+                crate::orchestrator::agentic::user_messages("do it"),
+                dir.path(),
+                10,
+                &Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                &emitter,
+                None,
+                None,
+                None,
+                false,
+                None,
+                &[],
+                Some(&Denies),
+                None,
+            )
+            .await
+            .unwrap();
+            let entries = rec.0.lock().clone();
+            let result = entries.iter().find(|e| e["kind"] == "tool_result").expect("a result");
+            assert_eq!(result["exitOk"], exit_ok, "{command}: {entries:?}");
+            assert_eq!(result["refused"] == true, want == CheckResult::Refused, "{command}");
+            assert_eq!(result["callId"], "call_1");
+            let checks = from_journal(&entries, &ArtifactKind::Diff, "").checks;
+            assert_eq!(checks.iter().map(|c| c.result).collect::<Vec<_>>(), [want], "{command}: {entries:?}");
+        }
+    }
+
+    /// The CLI runner's own wiring, read in its source: no test spawns a CLI.
+    #[test]
+    fn the_cli_runner_reads_commands_in_the_stages_scope() {
+        let cli = include_str!("orchestrator/cli_runner.rs");
+        assert_eq!(cli.matches("evidence::stage_scope(&ctx.workspace_path)").count(), 1);
+        assert_eq!(cli.matches("crate::orchestrator::live::entries_in(value, &evidence_scope)").count(), 1);
+        assert_eq!(cli.matches("CodexAccum { scope: evidence_scope.clone(), ..CodexAccum::default() }").count(), 1);
+        // The three ways a resume starts over instead: each says so.
+        assert_eq!(cli.matches("emitter.starts_fresh(").count(), 3);
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = Arc::new(Mutex::new(Db::open(tmp.path()).unwrap()));
+        let sink = PersistingSink::new(Arc::new(Null), Arc::clone(&db));
+        let emitter = LiveEmitter::new(&sink, "r1", "s1");
+        emitter.text("before");
+        emitter.starts_fresh("Running the stage fresh once.");
+        emitter.text("after");
+        let rows = db.lock().list_stage_log("s1").unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(current_attempt(&rows), [json!({ "kind": "text", "text": "after" })]);
     }
 }
