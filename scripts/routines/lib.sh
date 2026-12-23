@@ -64,6 +64,65 @@ release_starved_run() {
     | if ($bad | length) > 0 and all($bad[]; .conclusion == "cancelled" and ((.steps // []) | length) == 0) then "'"$id"'" else empty end'
 }
 
+# Attempts a run that only lost its runners gets in all. GitHub counts them on
+# the run itself (run_attempt), so everything that re-runs one (rerun-starved.yml,
+# the nightly steps, release-beta.sh's waits) stops at the same number, however
+# their re-runs interleave.
+STARVED_MAX_ATTEMPTS="${OCTOPUSH_STARVED_MAX_ATTEMPTS:-8}"
+
+# Did GitHub itself say it found no runner for every job of a run that didn't
+# pass or skip? 0 yes, 1 no, 2 unreadable. The job's check run says why it was
+# cancelled, as an annotation of level "failure" (recorded in
+# scripts/rerun-starved.fixtures.json):
+#   no runner          The job was not acquired by Runner of type hosted even after multiple attempts
+#   a newer run        Canceling since a higher priority waiting request for ci-refs/… exists
+#   cancelled by hand  The run was canceled by @…
+#   its timeout        The job has exceeded the maximum execution time of …
+run_lost_its_runners() { # <repo> <run id>
+  local jobs job said
+  jobs="$(gh api "repos/$1/actions/runs/$2/jobs?per_page=100" --jq '
+    .jobs[] | select((.conclusion // "") | IN("success", "skipped") | not) | .id' </dev/null)" || return 2
+  [[ -n "$jobs" ]] || return 1
+  while read -r job; do
+    [[ "$job" =~ ^[0-9]+$ ]] || return 2
+    said="$(gh api "repos/$1/check-runs/$job/annotations" --jq '
+      [.[] | select(.annotation_level == "failure") | .message // ""]
+      | length > 0 and all(.[]; startswith("The job was not acquired by Runner"))' </dev/null)" || return 2
+    [[ "$said" == true ]] || return 1
+  done <<< "$jobs"
+}
+
+# Re-run the jobs a starved run lost. 0: a new attempt is under way, this one or
+# one somebody else asked for first (GitHub refuses a second re-run while the
+# run is queued or running, so two at once start one attempt). 1: it isn't, and
+# stderr says why. Prints nothing on stdout.
+rerun_starved_run() { # <repo> <run id>
+  local status attempt err
+  read -r status attempt <<< "$(gh api "repos/$1/actions/runs/$2" --jq '"\(.status) \(.run_attempt)"' </dev/null)"
+  [[ "$attempt" =~ ^[0-9]+$ ]] || { echo "could not read run $2" >&2; return 1; }
+  if [[ "$status" != completed ]]; then echo "run $2 is already being re-run (attempt $attempt)" >&2; return 0; fi
+  if [[ "$attempt" -ge "$STARVED_MAX_ATTEMPTS" ]]; then
+    echo "run $2 starved $attempt times — leaving it for a person" >&2; return 1
+  fi
+  if err="$(gh api -X POST "repos/$1/actions/runs/$2/rerun-failed-jobs" 2>&1 >/dev/null </dev/null)"; then return 0; fi
+  status="$(gh api "repos/$1/actions/runs/$2" --jq .status 2>/dev/null </dev/null)" || status=""
+  if [[ -n "$status" && "$status" != completed ]]; then
+    echo "run $2 is already being re-run: someone else asked first" >&2; return 0
+  fi
+  echo "could not re-run run $2: $err" >&2
+  return 1
+}
+
+# Seconds the newest CI run for a sha has been on its current attempt, when that
+# is a re-run still going; nothing otherwise. A wait that saw no re-run of its
+# own uses it to give each attempt its full time.
+ci_rerun_age() { # <repo> <sha>
+  gh api "repos/$1/actions/runs?head_sha=$2&per_page=50" --jq '
+    [.workflow_runs[] | select(.name == "CI")] | sort_by(.created_at) | last
+    | if . != null and .status != "completed" and .run_attempt > 1
+      then (now - (.run_started_at | fromdateiso8601) | floor) else empty end' </dev/null
+}
+
 # success | pending | failure | none — latest "CI" workflow run for a commit.
 ci_status_for() {
   gh api "repos/$1/actions/runs?head_sha=$2&per_page=50" --jq '

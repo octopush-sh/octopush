@@ -157,3 +157,25 @@ jobs:
           INPUT_VERSION: ${{ github.event.inputs.version }}
         # Every tag publishes to the beta channel first; promote.yml promotes to stable.
         run: node scripts/release.mjs --ci --channel beta ${INPUT_VERSION:+"$INPUT_VERSION"}
+
+  rerun-starved:
+    # GitHub had no macOS runner for the build: it ends "cancelled" with no step
+    # run, so nothing was built or published. Ask rerun-starved.yml to re-run it
+    # (as ci.yml's job of the same name does; release-beta.sh starts this
+    # workflow with GITHUB_TOKEN, so no workflow_run says it ended). A build
+    # that ran any step is never re-run. No secret and no contents access here.
+    needs: release
+    if: always() && needs.release.result == 'cancelled'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Ask for the re-run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/rerun-starved.yml/dispatches"
+          -f ref=main -f "inputs[run_id]=$GITHUB_RUN_ID" -f "inputs[attempt]=$GITHUB_RUN_ATTEMPT" >/dev/null
+          && echo "asked rerun-starved.yml to look at this run"
+          || echo "::warning::could not ask for a re-run (a fork's token can't): rerun-starved.yml hears of the run by itself"

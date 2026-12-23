@@ -205,6 +205,7 @@ test("check: main's CI still running waits for it; one that lost its runner is r
     '*"actions/runs?head_sha="*) echo "${STUB_CI:-success}" ;;',
     `*"actions/runs?head_sha="*'.conclusion == "failure"'*) echo 555 ;;
   *"actions/runs/555/jobs"*) echo 555 ;;
+  *"actions/runs/555 "*) echo "completed 1" ;;
   *"actions/runs?head_sha="*) n=$(cat "$STUB_LOG.n" 2>/dev/null || echo 0); echo $((n + 1)) > "$STUB_LOG.n"; case "$n" in 0) echo pending ;; 1) echo failure ;; *) echo success ;; esac ;;`,
   ));
   const r = routine(fx, "check", { OCTOPUSH_RELEASE_MAIN_CI_WAIT: "30" });
@@ -323,6 +324,7 @@ test("run: a PR CI that only lost its runner is re-run, then the release goes on
     '*"actions/runs?head_sha="*) echo "${STUB_CI:-success}" ;;',
     `*"actions/runs?head_sha="*'.conclusion == "failure"'*) echo 777 ;;
   *"actions/runs/777/jobs"*) echo 777 ;;
+  *"actions/runs/777 "*) echo "completed 1" ;;
   *"actions/runs?head_sha="*) n=$(cat "$STUB_LOG.n" 2>/dev/null || echo 0); echo $((n + 1)) > "$STUB_LOG.n"; if [ "$n" = 1 ]; then echo failure; else echo success; fi ;;`,
   ));
   const r = routine(fx, "run");
@@ -331,6 +333,54 @@ test("run: a PR CI that only lost its runner is re-run, then the release goes on
   assert.ok(r.calls.some((c) => /-X POST repos\/octo\/app\/actions\/runs\/777\/rerun-failed-jobs/.test(c)), r.calls.join("\n"));
   assert.match(originTags(fx), /v0\.4\.90/);
   rmSync(fx.dir, { recursive: true, force: true });
+});
+
+test("run: a re-run rerun-starved.yml asked for first doesn't fail the release", () => {
+  const fx = fixture();
+  // GitHub refuses the second re-run of a run that is queued again already.
+  writeFileSync(join(fx.bin, "gh"), GH_STUB.replace(CI_LINE, `*"actions/runs?head_sha="*'.conclusion == "failure"'*) echo 777 ;;
+  *"actions/runs/777/jobs"*) echo 777 ;;
+  *"actions/runs/777/rerun-failed-jobs"*) echo "gh: This workflow is already running (HTTP 403)" >&2; touch "$STUB_LOG.refused"; exit 1 ;;
+  *"actions/runs/777 "*) if [ -f "$STUB_LOG.refused" ]; then echo queued; else echo "completed 1"; fi ;;
+  *"actions/runs?head_sha="*) n=$(cat "$STUB_LOG.n" 2>/dev/null || echo 0); echo $((n + 1)) > "$STUB_LOG.n"; if [ "$n" = 1 ]; then echo failure; else echo success; fi ;;`));
+  const r = routine(fx, "run");
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /run 777 is already being re-run/);
+  assert.match(originTags(fx), /v0\.4\.90/);
+  rmSync(fx.dir, { recursive: true, force: true });
+});
+
+test("run: a run starved to the attempt limit stops the release, without another re-run", () => {
+  const fx = fixture();
+  writeFileSync(join(fx.bin, "gh"), GH_STUB.replace(CI_LINE, `*"actions/runs?head_sha="*'.conclusion == "failure"'*) echo 777 ;;
+  *"actions/runs/777/jobs"*) echo 777 ;;
+  *"actions/runs/777 "*) echo "completed 8" ;;
+  *"actions/runs?head_sha="*) if [ -f "$STUB_LOG.seen" ]; then echo failure; else touch "$STUB_LOG.seen"; echo success; fi ;;`));
+  const r = routine(fx, "run");
+  assert.equal(r.code, 2, r.out);
+  assert.match(r.out, /run 777 starved 8 times/);
+  assert.ok(!r.calls.some((c) => /rerun-failed-jobs/.test(c)), r.calls.join("\n"));
+  assert.equal(originTags(fx), "v0.4.89");
+  rmSync(fx.dir, { recursive: true, force: true });
+});
+
+test("run: a CI re-run by someone else while the wait saw only \"pending\" gets the full CI timeout again", () => {
+  const pendingTwice = (age) => {
+    const fx = fixture();
+    // Main green (the check), then the PR's run pending past the 1 s timeout, then green.
+    writeFileSync(join(fx.bin, "gh"), GH_STUB.replace(CI_LINE, `*"actions/runs?head_sha="*"run_attempt > 1"*) echo "${age}" ;;
+  *"actions/runs?head_sha="*) n=$(cat "$STUB_LOG.n" 2>/dev/null || echo 0); echo $((n + 1)) > "$STUB_LOG.n"; case "$n" in 1|2) echo pending ;; *) echo success ;; esac ;;`));
+    const r = routine(fx, "run", { OCTOPUSH_RELEASE_CI_POLL: "1", OCTOPUSH_RELEASE_CI_TIMEOUT: "1" });
+    rmSync(fx.dir, { recursive: true, force: true });
+    return r;
+  };
+  const rerun = pendingTwice("0");
+  assert.equal(rerun.code, 0, rerun.out);
+  for (const none of ["", "5"]) { // no re-run is going, or this attempt has had its time too
+    const r = pendingTwice(none);
+    assert.equal(r.code, 2, r.out);
+    assert.match(r.out, /CI did not finish within/);
+  }
 });
 
 test("run: re-run after a merged-but-untagged release only tags", () => {
@@ -498,6 +548,7 @@ test("resume: CI on the merge only lost its runners → no verdict: neither tagg
   writeFileSync(`${fx.log}.ci.${head}`, "failure");
   writeFileSync(join(fx.bin, "gh"), GH_STUB.replace(CI_LINE, `*"actions/runs?head_sha="*'.conclusion == "failure"'*) echo 555 ;;
   *"actions/runs/555/jobs"*) echo 555 ;;
+  *"actions/runs/555 "*) echo "completed 1" ;;
   ${PER_SHA_CI}`));
   const r = routine(fx, "run", { STUB_CI: "none", STUB_CHECK_CI: "failure", OCTOPUSH_RELEASE_CI_STARVED_RETRIES: "1" });
   assert.equal(r.code, 2, r.out);

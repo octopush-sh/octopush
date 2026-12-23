@@ -50,7 +50,9 @@ REPO="${OCTOPUSH_ROUTINE_REPO:-$(cd "$ROOT" && this_repo)}"
 OWNER="${REPO%%/*}"
 CI_TIMEOUT="${OCTOPUSH_RELEASE_CI_TIMEOUT:-2700}"   # seconds (45 min)
 CI_POLL="${OCTOPUSH_RELEASE_CI_POLL:-30}"           # seconds
-CI_STARVED_RETRIES="${OCTOPUSH_RELEASE_CI_STARVED_RETRIES:-3}"   # re-runs of a CI that only lost its runner
+# Re-runs a wait asks for itself when a CI only lost its runner. rerun-starved.yml
+# asks too: whichever is first, the run stops at STARVED_MAX_ATTEMPTS in all (lib.sh).
+CI_STARVED_RETRIES="${OCTOPUSH_RELEASE_CI_STARVED_RETRIES:-$((STARVED_MAX_ATTEMPTS - 1))}"
 # Times the release is cut again because main moved while CI ran on it (then it stops).
 # Direct merges only: through a merge queue nothing is cut again.
 RECUTS="${OCTOPUSH_RELEASE_RECUTS:-1}"
@@ -141,7 +143,7 @@ main_ci_settled() {
         if [[ -n "$starved" && "$retries" -lt "$CI_STARVED_RETRIES" ]]; then
           retries=$((retries + 1))
           echo "main's CI run $starved only lost its runner — re-running it ($retries)" >&2
-          gh api -X POST "repos/$REPO/actions/runs/$starved/rerun-failed-jobs" >/dev/null || { echo failure; return 0; }
+          rerun_starved_run "$REPO" "$starved" || { echo failure; return 0; }
         else
           echo failure; return 0
         fi ;;
@@ -216,6 +218,14 @@ No tag was pushed. Closing this PR; the next run starts over (\`bash scripts/rou
   exit 2
 }
 
+# How long a CI has really been waited for: each re-run gets the full CI
+# timeout, also one this wait didn't ask for and so never saw (rerun-starved.yml).
+attempt_waited() { # <sha> <seconds waited>
+  local age
+  age="$(ci_rerun_age "$REPO" "$1")" || age=""
+  if [[ "$age" =~ ^[0-9]+$ && "$age" -lt "$2" ]]; then echo "$age"; else echo "$2"; fi
+}
+
 wait_for_ci() {
   local sha="$1" waited=0 ci starved retries=0
   while :; do
@@ -229,7 +239,7 @@ wait_for_ci() {
         if [[ -n "$starved" && "$retries" -lt "$CI_STARVED_RETRIES" ]]; then
           retries=$((retries + 1))
           echo "CI run $starved only had cancelled jobs (no runner) — re-running them ($retries)"
-          gh api -X POST "repos/$REPO/actions/runs/$starved/rerun-failed-jobs" >/dev/null || fail "could not re-run CI run $starved"
+          rerun_starved_run "$REPO" "$starved" || fail "could not re-run CI run $starved"
           waited=0   # each re-run gets the full CI timeout
           sleep "$CI_POLL"; continue
         else
@@ -238,7 +248,10 @@ wait_for_ci() {
       pending|none|error) ;;
       *) fail "unexpected CI status '$ci'" ;;
     esac
-    if [[ "$waited" -ge "$CI_TIMEOUT" ]]; then fail "CI did not finish within $((CI_TIMEOUT / 60)) min (last: $ci)"; fi
+    if [[ "$waited" -ge "$CI_TIMEOUT" ]]; then
+      waited="$(attempt_waited "$sha" "$waited")"
+      if [[ "$waited" -ge "$CI_TIMEOUT" ]]; then fail "CI did not finish within $((CI_TIMEOUT / 60)) min (last: $ci)"; fi
+    fi
     sleep "$CI_POLL"; waited=$((waited + CI_POLL))
   done
 }
@@ -455,13 +468,16 @@ verify_merge() {
         if [[ -n "$starved" && "$retries" -lt "$CI_STARVED_RETRIES" ]]; then
           retries=$((retries + 1))
           echo "CI run $starved on $ref only lost its runner — re-running it ($retries)"
-          gh api -X POST "repos/$REPO/actions/runs/$starved/rerun-failed-jobs" >/dev/null || { rc=2; break; }
+          rerun_starved_run "$REPO" "$starved" || { rc=2; break; }
           waited=0; sleep "$CI_POLL"; continue
         fi
         if [[ -n "$starved" ]]; then rc=2; else rc=1; fi
         break ;;
     esac
-    if [[ "$waited" -ge "$CI_TIMEOUT" ]]; then rc=2; break; fi
+    if [[ "$waited" -ge "$CI_TIMEOUT" ]]; then
+      waited="$(attempt_waited "$merge" "$waited")"
+      if [[ "$waited" -ge "$CI_TIMEOUT" ]]; then rc=2; break; fi
+    fi
     # `land`'s budget: no verdict rather than a step killed mid-way (the next run verifies it).
     if (( VERIFY_DEADLINE > 0 && SECONDS >= VERIFY_DEADLINE )); then echo "out of time waiting for CI on $ref" >&2; rc=2; break; fi
     sleep "$CI_POLL"; waited=$((waited + CI_POLL))

@@ -1,74 +1,295 @@
 // node --test scripts/rerun-starved.test.mjs — scripts/routines/rerun-starved.sh
-// against a stubbed `gh` that answers each REST call by URL.
+// against a stubbed `gh` that answers each REST call from GitHub's recorded
+// answers (rerun-starved.fixtures.json), through the script's own --jq filter.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, readFileSync, chmodSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, chmodSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const RECORDED = JSON.parse(readFileSync(join(ROOT, "scripts/rerun-starved.fixtures.json"), "utf8"));
+const NO_RUNNER = RECORDED.starved.annotations["158584628850"];
 
-function run({ starved = {}, attempts = {}, release = null } = {}) {
+/** A recorded run, as a deep copy, with some of its run fields changed. */
+const recorded = (name, over = {}) => {
+  const r = structuredClone(RECORDED[name]);
+  Object.assign(r.run, over);
+  return r;
+};
+const sha = (c) => c.repeat(40);
+
+// The state it answers from: { runs: [recorded…], prs: [head shas], main }, and
+//   finishAfter  a run is still going for that many reads of it
+//   race         somebody else's re-run lands between this one's check and its POST
+//   refuse       GitHub refuses the re-run and the run stays as it is
+//   unreadable   GETs whose path contains this fail
+const STUB = `#!/usr/bin/env node
+const { readFileSync, writeFileSync, appendFileSync } = require("node:fs");
+const { spawnSync } = require("node:child_process");
+const args = process.argv.slice(2), dir = __dirname;
+appendFileSync(dir + "/calls.log", args.join(" ").replace(/\\s+/g, " ") + "\\n");
+const state = JSON.parse(readFileSync(dir + "/state.json", "utf8"));
+const save = () => writeFileSync(dir + "/state.json", JSON.stringify(state));
+const fail = (m) => { console.error("gh: " + m); process.exit(1); };
+const path = args.find((a) => a.startsWith("repos/"));
+const byId = (id) => state.runs.find((r) => String(r.run.id) === id) ?? fail("Not Found (HTTP 404)");
+let m, out;
+if (args.includes("-X")) {
+  m = /^repos\\/o\\/r\\/actions\\/runs\\/(\\d+)\\/rerun-failed-jobs$/.exec(path);
+  if (!m || args[args.indexOf("-X") + 1] !== "POST") fail("unexpected write " + args.join(" "));
+  const { run } = byId(m[1]);
+  if (state.refuse) fail("Server Error (HTTP 502)");
+  const again = () => { run.status = "queued"; run.conclusion = null; run.run_attempt++; save(); };
+  if (state.race && run.status === "completed") again();
+  if (run.status !== "completed") fail("The workflow run " + run.id + " cannot be rerun; This workflow is already running (HTTP 403)");
+  again();
+  process.exit(0);
+}
+if (state.unreadable && path.includes(state.unreadable)) fail("Resource not accessible by integration (HTTP 403)");
+const listed = (want) => ({ workflow_runs: state.runs.map((r) => r.run).filter(want).sort((a, b) => (a.created_at < b.created_at ? 1 : -1)) });
+if ((m = /actions\\/runs\\?head_sha=([0-9a-f]+)/.exec(path))) out = listed((r) => r.head_sha === m[1]);
+else if (/actions\\/workflows\\/release\\.yml\\/runs/.test(path)) out = listed((r) => r.name === "release");
+else if ((m = /actions\\/runs\\/(\\d+)\\/jobs/.exec(path))) out = { jobs: byId(m[1]).jobs };
+else if ((m = /actions\\/runs\\/(\\d+)$/.exec(path))) {
+  out = byId(m[1]).run;
+  if (state.finishAfter > 0) { state.finishAfter--; save(); out = { ...out, status: "in_progress", conclusion: null }; }
+} else if ((m = /check-runs\\/(\\d+)\\/annotations$/.exec(path))) out = state.runs.map((r) => r.annotations[m[1]]).find(Boolean) ?? [];
+else if (/pulls\\?state=open/.test(path)) out = state.prs.map((s) => ({ head: { sha: s } }));
+else if (/commits\\/main$/.test(path)) out = { sha: state.main };
+else fail("unexpected call " + args.join(" "));
+const jq = spawnSync("jq", ["-r", args[args.indexOf("--jq") + 1]], { input: JSON.stringify(out), encoding: "utf8" });
+if (jq.status !== 0) fail("jq: " + jq.stderr);
+process.stdout.write(jq.stdout);
+`;
+
+function run(state, args = [], env = {}) {
   const dir = mkdtempSync(join(tmpdir(), "starved-"));
-  const log = join(dir, "calls.log");
-  writeFileSync(log, "");
-  // PR heads aaa and bbb, main ccc. `starved` maps a sha to its starved run id.
-  const cases = Object.entries(starved).map(([sha, id]) =>
-    `  *"head_sha=${sha}"*'.conclusion == "failure"'*) echo ${id} ;;\n  *"actions/runs/${id}/jobs"*) echo ${id} ;;\n  *"actions/runs/${id} "*|*"actions/runs/${id}") echo ${attempts[id] ?? 1} ;;`).join("\n");
-  writeFileSync(join(dir, "gh"), `#!/usr/bin/env bash
-echo "gh $*" >> "${log}"
-args="$*"
-case "$args" in
-  *"rerun-failed-jobs"*) echo '{}' ;;
-${release ? `  *"workflows/release.yml/runs"*) echo ${release} ;;\n  *"actions/runs/${release}/jobs"*) echo ${release} ;;\n  *"actions/runs/${release} "*|*"actions/runs/${release}") echo ${attempts[release] ?? 1} ;;` : ""}
-${cases}
-  *"pulls?state=open"*) printf 'aaa\\nbbb\\n' ;;
-  *"commits/main"*) echo ccc ;;
-  *) : ;;
-esac
-`);
+  writeFileSync(join(dir, "calls.log"), "");
+  writeFileSync(join(dir, "state.json"), JSON.stringify({ runs: [], prs: [], main: sha("c"), ...state }));
+  writeFileSync(join(dir, "gh"), STUB);
   chmodSync(join(dir, "gh"), 0o755);
-  const r = spawnSync("bash", [join(ROOT, "scripts/routines/rerun-starved.sh")], {
+  const r = spawnSync("bash", [join(ROOT, "scripts/routines/rerun-starved.sh"), ...args], {
     encoding: "utf8",
-    env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, OCTOPUSH_ROUTINES_KEEP_PATH: "1", OCTOPUSH_ROUTINE_REPO: "o/r" },
+    timeout: 60_000,
+    env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, OCTOPUSH_ROUTINES_KEEP_PATH: "1", OCTOPUSH_ROUTINE_REPO: "o/r", OCTOPUSH_STARVED_POLL: "0", ...env },
   });
-  return { code: r.status, out: r.stdout + r.stderr, calls: readFileSync(log, "utf8").split("\n").filter(Boolean) };
+  const calls = readFileSync(join(dir, "calls.log"), "utf8").split("\n").filter(Boolean);
+  const runs = JSON.parse(readFileSync(join(dir, "state.json"), "utf8")).runs.map((x) => x.run);
+  rmSync(dir, { recursive: true, force: true });
+  return { code: r.status, out: r.stdout + r.stderr, calls, reruns: calls.filter((c) => /rerun-failed-jobs/.test(c)), runs };
 }
 
-test("a starved run on a PR head or main is re-run; healthy ones are left alone", () => {
-  const r = run({ starved: { bbb: 42, ccc: 43 } });
+// ── The sweep: the nightly builder's and review's step ──────────────
+
+test("sweep: a starved run on a PR head or main is re-run; healthy ones are left alone", () => {
+  const r = run({
+    prs: [sha("a"), sha("b")],
+    runs: [recorded("starved", { id: 41, head_sha: sha("a"), conclusion: "success" }), recorded("starved", { id: 42, head_sha: sha("b") }), recorded("starved", { id: 43, head_sha: sha("c") })],
+  });
   assert.equal(r.code, 0, r.out);
-  assert.ok(r.calls.some((c) => /-X POST repos\/o\/r\/actions\/runs\/42\/rerun-failed-jobs/.test(c)), r.calls.join("\n"));
-  assert.ok(r.calls.some((c) => /actions\/runs\/43\/rerun-failed-jobs/.test(c)));
-  assert.equal(r.calls.filter((c) => /rerun-failed-jobs/.test(c)).length, 2);
+  assert.deepEqual(r.reruns, ["api -X POST repos/o/r/actions/runs/42/rerun-failed-jobs", "api -X POST repos/o/r/actions/runs/43/rerun-failed-jobs"]);
   assert.match(r.out, /2 starved run\(s\) re-run/);
 });
 
-test("a run already re-run to the attempt limit is left for a person", () => {
-  const r = run({ starved: { aaa: 7 }, attempts: { 7: 3 } });
-  assert.equal(r.code, 0, r.out);
-  assert.ok(!r.calls.some((c) => /rerun-failed-jobs/.test(c)));
-  assert.match(r.out, /starved 3 times/);
+test("sweep: a run at the attempt limit is left for a person; one below it is re-run", () => {
+  const at = (n) => run({ prs: [sha("a")], runs: [recorded("starved", { id: 7, head_sha: sha("a"), run_attempt: n })] });
+  const spent = at(8);
+  assert.equal(spent.code, 0, spent.out);
+  assert.deepEqual(spent.reruns, []);
+  assert.match(spent.out, /starved 8 times/);
+  assert.equal(at(7).reruns.length, 1);
 });
 
-test("nothing starved → nothing re-run", () => {
-  const r = run();
+test("sweep: nothing starved → nothing re-run", () => {
+  const r = run({ prs: [sha("a")] });
   assert.equal(r.code, 0, r.out);
-  assert.ok(!r.calls.some((c) => /rerun-failed-jobs/.test(c)));
+  assert.deepEqual(r.reruns, []);
 });
 
-test("a release build that never got a runner is re-run", () => {
-  const r = run({ release: 99 });
+test("sweep: a release build that never got a runner is re-run, up to the attempt limit", () => {
+  const r = run({ runs: [recorded("releaseStarved")] });
   assert.equal(r.code, 0, r.out);
-  assert.ok(r.calls.some((c) => /-X POST repos\/o\/r\/actions\/runs\/99\/rerun-failed-jobs/.test(c)), r.calls.join("\n"));
-  assert.match(r.out, /re-ran release run 99/);
+  assert.deepEqual(r.reruns, ["api -X POST repos/o/r/actions/runs/51127601883/rerun-failed-jobs"], r.out);
+  assert.match(r.out, /release run 51127601883: re-ran it/);
+  const spent = run({ runs: [recorded("releaseStarved", { run_attempt: 8 })] });
+  assert.equal(spent.code, 0, spent.out);
+  assert.deepEqual(spent.reruns, []);
+  assert.match(spent.out, /51127601883 starved 8 times/);
 });
 
-test("a release build starved to the attempt limit is left alone", () => {
-  const r = run({ release: 99, attempts: { 99: 3 } });
+test("sweep: a run rerun-starved.yml got to first fails nothing and gets one new attempt, not two", () => {
+  const r = run({ main: RECORDED.starved.run.head_sha, runs: [recorded("starved")], race: true });
   assert.equal(r.code, 0, r.out);
-  assert.ok(!r.calls.some((c) => /rerun-failed-jobs/.test(c)));
-  assert.match(r.out, /release run 99 starved 3 times/);
+  assert.match(r.out, /already being re-run/);
+  assert.match(r.out, /0 starved run\(s\) re-run/);
+  assert.equal(r.runs[0].run_attempt, 2);
+});
+
+// ── One run: rerun-starved.yml ──────────────────────────────────────
+
+/** `rerun-starved.sh run` on a recorded run whose commit is still main's head. */
+const one = (rec, state = {}, attempt = rec.run.run_attempt, env = {}) =>
+  run({ main: rec.run.head_sha, runs: [rec], ...state }, ["run", String(rec.run.id), String(attempt)], env);
+
+test("run: a run whose job GitHub says found no runner is re-run once, for main's head and for an open PR's", () => {
+  const main = one(recorded("starved"));
+  assert.equal(main.code, 0, main.out);
+  assert.deepEqual(main.reruns, ["api -X POST repos/o/r/actions/runs/51332947639/rerun-failed-jobs"]);
+  assert.equal(main.runs[0].run_attempt, 2);
+  const pr = one(recorded("starved", { event: "pull_request" }), { main: sha("c"), prs: [sha("a"), RECORDED.starved.run.head_sha] });
+  assert.equal(pr.code, 0, pr.out);
+  assert.equal(pr.reruns.length, 1, pr.out);
+});
+
+test("run: a superseded run, a hand cancel and a timeout, as recorded, are left alone", () => {
+  for (const name of ["superseded", "cancelledByHand", "timedOut"]) {
+    const r = one(recorded(name));
+    assert.equal(r.code, 0, `${name}: ${r.out}`);
+    assert.deepEqual(r.reruns, [], name);
+    assert.match(r.out, /ended "cancelled": not starved/, name);
+  }
+});
+
+test("run: the annotation decides too: the same cancelled job with no step is left alone for any other reason", () => {
+  // Why the job alone isn't enough: the superseded run's backend looks exactly like a starved one.
+  const backend = (name) => ({ ...RECORDED[name].jobs.find((j) => j.name === "backend"), id: 0 });
+  assert.deepEqual(backend("superseded"), backend("starved"));
+  const because = (annotations) => {
+    const rec = recorded("starved");
+    rec.annotations = { 158584628850: annotations };
+    return one(rec);
+  };
+  const byHand = RECORDED.cancelledByHand.annotations["141260998711"];
+  for (const other of [RECORDED.superseded.annotations["158578946208"], byHand, RECORDED.timedOut.annotations["141255822750"], [], [...NO_RUNNER, ...byHand]]) {
+    const r = because(other);
+    assert.equal(r.code, 0, r.out);
+    assert.deepEqual(r.reruns, [], JSON.stringify(other));
+    assert.match(r.out, /GitHub doesn't say/);
+  }
+  assert.equal(because(NO_RUNNER).reruns.length, 1);
+});
+
+test("run: a job that failed, or ran a step, is a result: nothing is re-run", () => {
+  const failed = recorded("starved"), ran = recorded("starved");
+  failed.jobs.find((j) => j.name === "frontend").conclusion = "failure";
+  ran.jobs.find((j) => j.name === "backend").steps = [{ name: "Set up job", conclusion: "success" }];
+  for (const rec of [failed, ran]) {
+    const r = one(rec);
+    assert.equal(r.code, 0, r.out);
+    assert.deepEqual(r.reruns, []);
+    assert.match(r.out, /really failed/);
+  }
+});
+
+test("run: a green run, another workflow's, and one that something newer replaced are left alone", () => {
+  const newer = (over) => ({ runs: [recorded("starved"), recorded("starved", { id: 9, created_at: "2026-12-23T12:50:00Z", ...over })] });
+  for (const [r, why] of [
+    [one(recorded("starved", { conclusion: "success" })), /ended "success"/],
+    [one(recorded("starved", { path: ".github/workflows/nightly-build.yml" })), /neither ci\.yml's nor release\.yml's/],
+    // A newer push to main or to the PR, or a closed PR.
+    [one(recorded("starved"), { main: sha("c"), prs: [sha("a")] }), /no longer main's head or an open PR's/],
+    // A newer CI run on the same commit.
+    [one(recorded("starved"), newer({ status: "in_progress", conclusion: null })), /a newer run replaced it/],
+    [one(recorded("starved"), newer({ conclusion: "success" })), /a newer run replaced it/],
+  ]) {
+    assert.equal(r.code, 0, r.out);
+    assert.deepEqual(r.reruns, [], r.out);
+    assert.match(r.out, why);
+  }
+});
+
+test("run: 8 attempts in all, then it says so and leaves the run as it is", () => {
+  assert.equal(one(recorded("starved", { run_attempt: 7 })).reruns.length, 1);
+  const r = one(recorded("starved", { run_attempt: 8 }));
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(r.reruns, []);
+  assert.match(r.out, /::warning::run 51332947639 never got a runner in 8 attempts/);
+});
+
+test("run: asked for by the run's own last job, it waits for the run to end, and not for ever", () => {
+  const waits = one(recorded("starved"), { finishAfter: 3 });
+  assert.equal(waits.code, 0, waits.out);
+  assert.equal(waits.reruns.length, 1, waits.out);
+  const goesOn = one(recorded("starved"), { finishAfter: 1e6 }, 1, { OCTOPUSH_STARVED_SETTLE: "0" });
+  assert.equal(goesOn.code, 0, goesOn.out);
+  assert.deepEqual(goesOn.reruns, []);
+  assert.match(goesOn.out, /still in_progress/);
+});
+
+test("run: two at once start one attempt, and the second is no error", () => {
+  const raced = one(recorded("starved"), { race: true });
+  assert.equal(raced.code, 0, raced.out);
+  assert.match(raced.out, /already being re-run/);
+  assert.equal(raced.runs[0].run_attempt, 2);
+  // Later still, the run is on its next attempt: this one asked about the last.
+  const late = one(recorded("starved", { run_attempt: 2, status: "queued", conclusion: null }), {}, 1);
+  assert.equal(late.code, 0, late.out);
+  assert.deepEqual(late.reruns, []);
+  assert.match(late.out, /on attempt 2, not 1/);
+});
+
+test("run: a starved release build is re-run only while it is the newest release run", () => {
+  const r = one(recorded("releaseStarved"), { main: sha("c") });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.reruns.length, 1, r.out);
+  const older = one(recorded("releaseStarved"), {
+    runs: [recorded("releaseStarved"), recorded("releaseStarved", { id: 9, created_at: "2026-12-22T23:33:51Z", conclusion: "success" })],
+  });
+  assert.equal(older.code, 0, older.out);
+  assert.deepEqual(older.reruns, []);
+});
+
+test("run: anything but two numbers reaches neither GitHub nor a shell", () => {
+  for (const args of [["run"], ["run", "1"], ["run", "1;id", "1"], ["run", "$(id)", "1"], ["run", "1", "1 2"], ["run", "../../x", "1"], ["run", "01", "1"], ["run", "1\n2", "1"], ["bogus"]]) {
+    const r = run({}, args);
+    assert.equal(r.code, 2, args.join(" "));
+    assert.deepEqual(r.calls, []);
+  }
+});
+
+test("run: what can't be read, or a refusal that isn't somebody else's re-run, fails the job and re-runs nothing", () => {
+  for (const unreadable of ["/annotations", "/jobs", "/pulls", "/commits/main", "actions/runs/51332947639"]) {
+    const r = one(recorded("starved"), { unreadable });
+    assert.equal(r.code, 2, `${unreadable}: ${r.out}`);
+    assert.deepEqual(r.reruns, [], unreadable);
+  }
+  const r = one(recorded("starved"), { refuse: true });
+  assert.equal(r.code, 2, r.out);
+  assert.match(r.out, /HTTP 502/);
+  assert.equal(r.runs[0].run_attempt, 1);
+});
+
+// ── The workflows ───────────────────────────────────────────────────
+
+const workflow = (f) => readFileSync(join(ROOT, ".github/workflows", f), "utf8").split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+
+test("rerun-starved.yml runs main's script on two numbers, with no more rights than it needs", () => {
+  const live = workflow("rerun-starved.yml");
+  assert.match(live, /\non:\n  workflow_run:\n    workflows: \[CI, release\]\n    types: \[completed\]\n  workflow_dispatch:\n/);
+  assert.match(live, /\npermissions: \{\}/);
+  assert.match(live, /\n    permissions:\n      actions: write[^\n]*\n      contents: read[^\n]*\n      checks: read[^\n]*\n      pull-requests: read[^\n]*\n    steps:\n/);
+  assert.match(live, /\n    if: github\.ref == 'refs\/heads\/main' && /, "a dispatch from another branch runs nothing");
+  assert.match(live, /uses: actions\/checkout@[0-9a-f]{40} # v[\d.]+\n        with:\n          ref: main\n          persist-credentials: false\n/, "main's scripts, a pinned action, no token on disk");
+  assert.equal((live.match(/uses:/g) ?? []).length, 1);
+  assert.deepEqual([...live.matchAll(/\n\s+(?:- )?run: (.*)/g)].map((m) => m[1]), ['bash scripts/routines/rerun-starved.sh run "$RUN_ID" "$ATTEMPT"'], "nothing of the event is written into a shell line");
+  const event = [...live.matchAll(/github\.event\.workflow_run\.(\w+)/g)].map((m) => m[1]);
+  assert.deepEqual([...new Set(event)].sort(), ["conclusion", "id", "run_attempt"], "no branch, title or commit of the run");
+  assert.doesNotMatch(live, /secrets\./);
+});
+
+test("ci.yml and release.yml ask for their own run, in a job that holds only actions: write and can't fail the run", () => {
+  for (const [file, needs] of [["ci.yml", "[frontend, changes, backend, repo-rules, sandbox-end]"], ["release.yml", "release"]]) {
+    const live = workflow(file), at = live.indexOf("\n  rerun-starved:\n");
+    assert.ok(at > 0, file);
+    const job = live.slice(at);
+    assert.ok(job.includes(`\n    needs: ${needs}\n`), file);
+    assert.match(job, /\n    if: always\(\) && .*'cancelled'/, file);
+    assert.match(job, /\n    permissions:\n      actions: write\n    steps:\n/, file);
+    assert.match(job, /-f ref=main -f "inputs\[run_id\]=\$GITHUB_RUN_ID" -f "inputs\[attempt\]=\$GITHUB_RUN_ATTEMPT"/, file);
+    assert.match(job, /\|\| echo "::warning::/, `${file}: a refused dispatch is a warning, so the run still reads as starved`);
+    assert.doesNotMatch(job, /secrets\.|uses:|\$\{\{ (?!github\.token)/, file);
+  }
 });
