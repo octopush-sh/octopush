@@ -1,6 +1,33 @@
 import { describe, it, expect } from "vitest";
-import { haltCause, isCompactionThrash, isDeferredToolUnavailable, isSignInExpired, thrashFiles } from "./stageHalt";
+import {
+  haltCause,
+  isAccountSwitchRefused,
+  isCompactionThrash,
+  isDeferredToolUnavailable,
+  isSignInExpired,
+  thrashFiles,
+} from "./stageHalt";
 import { isTransientHalt } from "./runStatus";
+
+describe("a resume refused for another account's session (#1530)", () => {
+  const refused =
+    "This session began on another Claude account or API key, so Claude Code didn't continue it on this one.\n(halt: account_switch_refused)\nclaude stopped early (error_during_execution)\n— stderr —\nPass --allow-account-switch to continue; request timed out";
+
+  it("names the account change and both ways on, never a plain resume", () => {
+    expect(isAccountSwitchRefused(refused)).toBe(true);
+    const c = haltCause(refused, 25);
+    expect(c.title).toBe("This session began on another Claude account or API key");
+    expect(c.remedy).toContain("Continue on this account bills the session's remaining turns to the account signed in now");
+    expect(c.remedy).toContain("Start this stage fresh");
+    expect(c.preferRerun).toBe(true);
+  });
+
+  it("is never a transient wait, and the words alone are not the halt", () => {
+    expect(isTransientHalt(refused)).toBe(false);
+    expect(isAccountSwitchRefused("Pass --allow-account-switch to continue")).toBe(false);
+    expect(isAccountSwitchRefused(null)).toBe(false);
+  });
+});
 
 describe("expired Claude sign-in (#1501)", () => {
   const signIn =

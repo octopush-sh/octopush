@@ -401,6 +401,12 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
           onDropCall={(maxTurns) => {
             if (blockedStage) void resolve(run.id, blockedStage.id, "drop_call", { maxTurnsOverride: maxTurns });
           }}
+          onContinueOnAccount={(maxTurns) => {
+            if (blockedStage) void resolve(run.id, blockedStage.id, "continue_on_account", { maxTurnsOverride: maxTurns });
+          }}
+          onStartFresh={(maxTurns) => {
+            if (blockedStage) void resolve(run.id, blockedStage.id, "start_fresh", { maxTurnsOverride: maxTurns });
+          }}
           onDiscard={() => {
             if (blockedStage) void resolve(run.id, blockedStage.id, "discard");
           }}

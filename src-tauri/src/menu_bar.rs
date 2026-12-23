@@ -79,6 +79,9 @@ pub enum Reason {
     /// An expired Claude sign-in stopped a stage: sign in again, then
     /// resume (#1501).
     SignInExpired,
+    /// Claude Code refused to resume a stage because its session began on
+    /// another Claude account or API key (#1530).
+    AccountChanged,
     /// A Claude plan limit stopped a stage and it waits for the director.
     PlanLimit,
     /// A stage asked the director questions.
@@ -100,6 +103,7 @@ impl Reason {
             Reason::Stalled => "stalled",
             Reason::Halted => "halted",
             Reason::SignInExpired => "sign-in expired",
+            Reason::AccountChanged => "account changed",
             Reason::PlanLimit => "plan limit",
             Reason::Asked => "asked you",
             Reason::SecretHold => "possible secret",
@@ -122,6 +126,9 @@ pub fn reason(stages: &[&ParkedStage], budget_spent: bool) -> (Reason, Option<St
     if let Some(s) = stages.iter().find(|s| s.status == "failed" && !s.plan_limited) {
         if s.error.as_deref().is_some_and(crate::orchestrator::cli_runner::is_sign_in_expired) {
             return (Reason::SignInExpired, title(s));
+        }
+        if s.error.as_deref().is_some_and(crate::orchestrator::cli_runner::is_account_switch_refused) {
+            return (Reason::AccountChanged, title(s));
         }
         let transient = crate::fleet_status::is_transient_halt(s.error.as_deref());
         return (if transient { Reason::Stalled } else { Reason::Halted }, title(s));
@@ -757,10 +764,21 @@ mod tests {
             ..stage("failed", "Coder")
         };
         assert_eq!(r(&[&gate, &signed_out], false), (Reason::SignInExpired, "Coder".into()));
+        // So does a resume refused for another account's session (#1530).
+        let switched = ParkedStage {
+            error: Some(format!(
+                "{}\n{}\nclaude exited with an error · request timed out",
+                crate::orchestrator::cli_runner::ACCOUNT_SWITCH_REFUSED_LINE,
+                crate::orchestrator::cli_runner::ACCOUNT_SWITCH_REFUSED
+            )),
+            ..stage("failed", "Coder")
+        };
+        assert_eq!(r(&[&gate, &switched], false), (Reason::AccountChanged, "Coder".into()));
         let words: Vec<&str> = [
             Reason::Stalled,
             Reason::Halted,
             Reason::SignInExpired,
+            Reason::AccountChanged,
             Reason::PlanLimit,
             Reason::Asked,
             Reason::SecretHold,
@@ -771,7 +789,19 @@ mod tests {
         .iter()
         .map(|r| r.word())
         .collect();
-        assert_eq!(words, ["stalled", "halted", "sign-in expired", "plan limit", "asked you", "possible secret", "budget reached", "at the gate", "paused"]);
+        let expected = [
+            "stalled",
+            "halted",
+            "sign-in expired",
+            "account changed",
+            "plan limit",
+            "asked you",
+            "possible secret",
+            "budget reached",
+            "at the gate",
+            "paused",
+        ];
+        assert_eq!(words, expected);
     }
 
     #[test]
