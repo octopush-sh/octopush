@@ -689,6 +689,21 @@ test("jobs: ready website/API ideas filed in the app repo aren't built here", ()
   assert.deepEqual(issueJobs(gh, APP_REPO, a, now).map((i) => i.number), [1, 4], "area:app wins over a secondary area:web; area:api still waits");
 });
 
+test("jobs: a priority:high ready issue is taken before older ones", () => {
+  const now = Date.parse("2026-12-23T02:00:00Z");
+  const a = { owner: "johnatan", builder: ACTIONS_BOT, reviewer: ACTIONS_BOT };
+  const { gh } = fakeGh([[/pulls\?state=open/, []], [/issues\?labels=ready/, [
+    { number: 10, labels: [{ name: "ready" }, { name: "area:app" }] },
+    { number: 11, labels: [{ name: "ready" }, { name: "priority:medium" }] },
+    { number: 12, labels: [{ name: "ready" }, { name: "priority:high" }] },
+    { number: 13, labels: [{ name: "ready" }] },
+    { number: 14, labels: [{ name: "ready" }, { name: "priority:high" }, { name: "area:api" }] },
+    { number: 15, labels: [{ name: "ready" }, { name: "priority:high" }] },
+  ]]]);
+  assert.deepEqual(issueJobs(gh, APP_REPO, a, now).map((i) => i.number), [12, 15, 10, 11, 13],
+    "high first, oldest first within each rank; area:api still waits");
+});
+
 test("answers: trailing punctuation is not a note", () => {
   const a = parseAnswers("1 sí.\n2 no — too big.\n3 sí!").actions;
   assert.deepEqual(a.map((x) => [x.n, x.note]), [[1, ""], [2, "too big."], [3, ""]]);

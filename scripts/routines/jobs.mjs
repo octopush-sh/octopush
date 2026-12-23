@@ -164,6 +164,8 @@ export function orderedJobs(gh, repo, ids, now, { health, issue, opened = false 
   return { top, fixes, issues: top ? issues.filter((i) => i.number !== top.number) : issues };
 }
 
+const HIGH = "priority:high";
+
 export function issueJobs(gh, repo, ids, now) {
   const claimed = new Set(builderPrs(gh, repo, ids).flatMap((p) => closingRefs(`${p.title}\n${p.body}`)));
   // In the app repo, website/API work waits for its own builder; in the web repo every issue is web work.
@@ -175,7 +177,12 @@ export function issueJobs(gh, repo, ids, now) {
     // ...but area:api still waits: nothing builds the API half, and shipping UI for a
     // missing endpoint is worse than waiting.
     .filter((i) => !labelsOf(i).some((l) => skip.includes(l) && (l !== WEB_AREA || !labelsOf(i).includes(APP_AREA))))
-    .filter((i) => !isFreshClaim(gh, repo, i, now));
+    .filter((i) => !isFreshClaim(gh, repo, i, now))
+    // A `priority:high` issue goes first; otherwise the oldest. Without this a high bug
+    // filed today waited behind every older ready issue (55 on 2026-12-23).
+    .map((i, at) => ({ i, at, rank: labelsOf(i).includes(HIGH) ? 0 : 1 }))
+    .sort((a, b) => a.rank - b.rank || a.at - b.at)
+    .map(({ i }) => i);
 }
 
 /**
