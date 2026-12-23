@@ -878,6 +878,41 @@ describe("PipelineSetup Claude Code version preflight", () => {
       expect(onBegin).toHaveBeenCalledTimes(1);
     });
 
+    it("lists a link Octopush didn't read among what it asks about", async () => {
+      const unread = [{ path: ".claude/skills/deploy", why: "is a link that leads outside this worktree" }];
+      repoHooksMock.mockResolvedValue(hooksNotice({ hooks: [], servers: [], unread, acknowledged: false, changedSinceAck: true }));
+      storeState.pipelines = [cliPipe("claude-sonnet-5-5")];
+      renderLauncher();
+      const note = await screen.findByTestId("launcher-repo-hooks");
+      expect(note).toHaveAttribute("data-approval", "changed");
+      expect(note).toHaveTextContent(
+        "Claude Code may load .claude/skills/deploy, which Octopush didn't read: it is a link that leads outside this worktree",
+      );
+      expect(screen.getByRole("button", { name: "Run with these" }).getAttribute("title")).toMatch(/It can't tell when something it didn't read changes\.$/);
+    });
+
+    it("says it couldn't read everything, approved or not, beside what it read", async () => {
+      const incomplete = "there are more than 1000 folders in .claude's skills, commands and agents";
+      storeState.pipelines = [cliPipe("claude-sonnet-5-5")];
+      for (const [acknowledged, approval] of [[false, "pending"], [true, "approved"]] as const) {
+        repoHooksMock.mockResolvedValue(hooksNotice({ incomplete, acknowledged, changedSinceAck: false }));
+        const { unmount } = renderLauncher();
+        const line = await screen.findByTestId("launcher-repo-hooks-incomplete");
+        expect(line).toHaveTextContent(`Octopush couldn't read all of this repo's own Claude Code files: ${incomplete}. Claude Code may load the rest.`);
+        const note = screen.getByTestId("launcher-repo-hooks");
+        expect(note).toHaveAttribute("data-approval", approval);
+        expect(note).toHaveTextContent("PreToolUse Bash · ./scripts/guard.sh");
+        unmount();
+      }
+      // With nothing else read, the line stands alone.
+      repoHooksMock.mockResolvedValue(hooksNotice({ hooks: [], servers: [], incomplete }));
+      renderLauncher();
+      await screen.findByTestId("launcher-repo-hooks-incomplete");
+      expect(screen.getByTestId("launcher-repo-hooks")).toHaveAttribute("data-approval", "none");
+      expect(screen.getByTestId("launcher-repo-hooks")).not.toHaveTextContent("won't load");
+      expect(screen.queryByRole("button", { name: "Run with these" })).not.toBeInTheDocument();
+    });
+
     it("offers nothing to approve when only files that won't load are found", async () => {
       repoHooksMock.mockResolvedValue(hooksNotice({ hooks: [], servers: [], wontLoad: [".claude/agents/huge.md"] }));
       storeState.pipelines = [cliPipe("claude-sonnet-5-5")];

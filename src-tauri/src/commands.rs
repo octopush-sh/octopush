@@ -10719,14 +10719,13 @@ pub fn repo_hooks_notice_for(
 /// Direct launcher: the hooks, status line and MCP servers this worktree's
 /// committed `.claude/settings.json` and `.mcp.json` run in a Claude Code
 /// stage, and whether the user approved them for its project. Read-only;
-/// `None` when they run nothing or are missing or malformed.
+/// `None` when they run nothing or are missing or malformed. Config that
+/// can't be read whole in time (`repo_hooks::read_within`) says so, beside
+/// what was read.
 #[tauri::command]
 pub async fn repo_hooks_notice(state: State<'_, AppState>, workspace_path: String) -> AppResult<Option<RepoHooksNotice>> {
-    let path = workspace_path.clone();
-    let hooks = tokio::task::spawn_blocking(move || crate::repo_hooks::read(std::path::Path::new(&path)))
-        .await
-        .map_err(|e| AppError::Other(format!("repo hooks task failed: {e}")))?;
-    let Some(hooks) = hooks else { return Ok(None) };
+    let read = crate::repo_hooks::read_within(workspace_path.clone().into(), crate::repo_hooks::READ_BOUND);
+    let Some(hooks) = read.await else { return Ok(None) };
     let db = state.db.lock();
     let project_id = db.project_id_for_worktree(&workspace_path)?;
     repo_hooks_notice_for(&db, hooks, project_id).map(Some)
@@ -10816,34 +10815,34 @@ pub fn repo_hooks_targets(db: &crate::db::Db, project_ids: Option<Vec<String>>) 
 }
 
 /// What each target's hooks run, each source read once: a project's own
-/// checkout as the launcher reads it (`repo_hooks::read`), a Routine's as
+/// checkout as the launcher reads it (`repo_hooks::read_within`), a Routine's as
 /// its fire does (`HooksSource::read`, failing closed), or the Routine's
-/// recorded skip instead. Blocking.
-pub fn read_repo_hooks_targets(
-    targets: Vec<RepoHooksTarget>,
-) -> Vec<(RepoHooksTarget, Result<Option<crate::repo_hooks::RepoHooks>, crate::repo_hooks::Unreadable>)> {
-    type Read = Result<Option<crate::repo_hooks::RepoHooks>, crate::repo_hooks::Unreadable>;
-    let mut seen: Vec<((crate::routines::HooksSource, bool), Read)> = Vec::new();
+/// recorded skip instead. The sources are read side by side, each within a
+/// bound (`repo_hooks::read_each`), so one repository's config can't keep
+/// the others' from showing.
+pub async fn read_repo_hooks_targets(targets: Vec<RepoHooksTarget>) -> Vec<(RepoHooksTarget, crate::repo_hooks::HooksRead)> {
+    use crate::routines::HooksSource;
+    let key = |t: &RepoHooksTarget| (t.source.clone(), t.routine_id.is_some());
+    let mut sources: Vec<(HooksSource, bool)> = Vec::new();
+    for t in targets.iter().filter(|t| t.skipped_on.is_none()) {
+        if !sources.contains(&key(t)) {
+            sources.push(key(t));
+        }
+    }
+    let read = crate::repo_hooks::read_each(sources.clone(), |(source, for_routine)| async move {
+        let bound = crate::repo_hooks::READ_BOUND;
+        match source {
+            HooksSource::Checkout(path) if !for_routine => Ok(crate::repo_hooks::read_within(path.into(), bound).await),
+            source => crate::repo_hooks::bounded(bound, move || source.read()).await,
+        }
+    })
+    .await;
     targets
         .into_iter()
         .map(|t| {
-            if let Some(hooks) = &t.skipped_on {
-                let hooks = Ok(Some(hooks.clone()));
-                return (t, hooks);
-            }
-            let key = (t.source.clone(), t.routine_id.is_some());
-            let hooks = match seen.iter().find(|(k, _)| *k == key) {
-                Some((_, hooks)) => hooks.clone(),
-                None => {
-                    let hooks = match (&t.source, t.routine_id.is_some()) {
-                        (crate::routines::HooksSource::Checkout(path), false) => {
-                            Ok(crate::repo_hooks::read(std::path::Path::new(path)))
-                        }
-                        (source, _) => source.read(),
-                    };
-                    seen.push((key, hooks.clone()));
-                    hooks
-                }
+            let hooks = match &t.skipped_on {
+                Some(hooks) => Ok(Some(hooks.clone())),
+                None => sources.iter().position(|s| *s == key(&t)).map_or(Ok(None), |at| read[at].clone()),
             };
             (t, hooks)
         })
@@ -10868,7 +10867,7 @@ pub struct RepoHooksReview {
 /// can't be read.
 pub fn unapproved_repo_hooks_rows(
     db: &crate::db::Db,
-    read: Vec<(RepoHooksTarget, Result<Option<crate::repo_hooks::RepoHooks>, crate::repo_hooks::Unreadable>)>,
+    read: Vec<(RepoHooksTarget, crate::repo_hooks::HooksRead)>,
 ) -> AppResult<RepoHooksReview> {
     let mut out = RepoHooksReview::default();
     for (t, hooks) in read {
@@ -10911,9 +10910,7 @@ pub async fn unapproved_repo_hooks(
     project_ids: Option<Vec<String>>,
 ) -> AppResult<RepoHooksReview> {
     let targets = repo_hooks_targets(&state.db.lock(), project_ids)?;
-    let read = tokio::task::spawn_blocking(move || read_repo_hooks_targets(targets))
-        .await
-        .map_err(|e| AppError::Other(format!("repo hooks task failed: {e}")))?;
+    let read = read_repo_hooks_targets(targets).await;
     unapproved_repo_hooks_rows(&state.db.lock(), read)
 }
 

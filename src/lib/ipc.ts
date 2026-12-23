@@ -2953,19 +2953,31 @@ export interface CodexTrustNote {
 
 /** What a worktree's committed `.claude/settings.json` (hooks, status line),
  *  `.mcp.json` (servers) and skills and commands (inline shell commands) run
- *  in a Claude Code stage (`commands::repo_hooks_notice`). */
+ *  in a Claude Code stage (`commands::repo_hooks_notice`). Characters that
+ *  could hide or reorder text come written as code points (`\u{202e}`), a
+ *  name's line breaks too; the line breaks of what runs come as they are. */
 export interface RepoHooksNotice {
   hooks: { event: string; matcher: string | null; kind: "command" | "http" | "mcp_tool" | "status_line"; runs: string }[];
   servers: { name: string; runs: string }[];
   /** Each `!`…`` or ```! block of `.claude/skills/<skill>/SKILL.md` or
-   *  `.claude/commands/<skill>.md`, run as the skill loads. */
-  skillShells: { skill: string; command: string }[];
+   *  `.claude/commands/<skill>.md`, run as the skill loads. `from` is where
+   *  the file resolved when a link inside the repo led elsewhere
+   *  (`.agents/skills/<skill>/SKILL.md`, #1899). */
+  skillShells: { skill: string; command: string; from?: string }[];
   /** Settings keys whose value Claude Code runs (`apiKeyHelper`,
    *  `awsAuthRefresh`, `awsCredentialExport`, `gcpAuthRefresh`,
    *  `otelHeadersHelper`, `proxyAuthHelper`) or puts in
    *  the environment (`env`, its `runs` the `NAME=value` pairs), from either
    *  project settings file (#1620). */
   commandSettings?: { key: string; runs: string }[];
+  /** The skills, commands and agents Claude Code may load that Octopush
+   *  didn't read, by path, and why, as it reads after "it" ("is a link that
+   *  leads outside this worktree"). */
+  unread?: { path: string; why: string }[];
+  /** Why Octopush stopped before it had read every skill, command and agent
+   *  ("there are more than 1000 folders in …", "reading them took more than
+   *  5 s"); the entries it had read are listed all the same. */
+  incomplete?: string;
   /** SHA-256 over the canonical JSON of every entry. */
   hash: string;
   /** The skill, command and agent files (`.claude/skills/deploy/SKILL.md`)

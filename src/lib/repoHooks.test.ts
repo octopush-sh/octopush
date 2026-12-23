@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  repoHooksApprovedLine, repoHooksApproval, repoHooksItems, repoHooksLine, repoHooksSkippedLine, repoHooksUnreadableLine,
-  repoHooksUnreadableReason, skippedOnRepoHooks,
+  RUN_WITH_THESE_TITLE, repoHooksApprovedLine, repoHooksApproval, repoHooksIncompleteLine, repoHooksItems, repoHooksLine, repoHooksSkippedLine,
+  repoHooksUnreadableLine, repoHooksUnreadableReason, runWithTheseTitle, skippedOnRepoHooks,
 } from "./repoHooks";
 import type { RepoHooksNotice } from "./ipc";
 
@@ -31,6 +31,49 @@ describe("a Routine whose fire couldn't read its repo hooks (#1620)", () => {
     );
     expect(repoHooksUnreadableReason("repo hooks not approved")).toBeNull();
     expect(repoHooksUnreadableReason(undefined)).toBeNull();
+  });
+});
+
+describe("what Octopush didn't read (#1899)", () => {
+  const base = { hooks: [], servers: [], skillShells: [], hash: "h", wontLoad: [] };
+  const hook = { event: "Stop", matcher: null, kind: "command" as const, runs: "a" };
+  const link = { path: ".claude/skills/deploy", why: "is a link that leads outside this worktree" };
+  const big = { path: ".claude/commands/big.md", why: "is over 1 MB" };
+
+  it("names each file or folder and why, and asks for its approval", () => {
+    const notice = { ...base, unread: [link, big] };
+    expect(repoHooksItems(notice)).toEqual([
+      "Claude Code may load .claude/skills/deploy, which Octopush didn't read: it is a link that leads outside this worktree",
+      "Claude Code may load .claude/commands/big.md, which Octopush didn't read: it is over 1 MB",
+    ]);
+    expect(repoHooksLine(notice, false)).toBe("This repo's own Claude Code config may load 2 files or folders Octopush didn't read.");
+    expect(repoHooksLine({ ...base, hooks: [hook], unread: [link] }, true)).toBe(
+      "This repo's own Claude Code config runs 1 hook, and may load 1 file or folder Octopush didn't read, and it runs inside the sandbox.",
+    );
+    expect(repoHooksApproval(notice)).toBe("pending");
+    expect(repoHooksApproval({ ...notice, changedSinceAck: true })).toBe("changed");
+    expect(repoHooksApprovedLine({ ...base, hooks: [hook], unread: [link] })).toBe(
+      "Runs 1 hook you approved, and may load 1 file or folder Octopush didn't read",
+    );
+    expect(repoHooksApprovedLine(notice)).toBe("May load 2 files or folders Octopush didn't read");
+  });
+
+  it("says when it stopped before it had read everything, with nothing to approve in that alone", () => {
+    const incomplete = "there are more than 1000 folders in .claude's skills, commands and agents";
+    expect(repoHooksIncompleteLine({ ...base, incomplete })).toBe(
+      `Octopush couldn't read all of this repo's own Claude Code files: ${incomplete}. Claude Code may load the rest.`,
+    );
+    expect(repoHooksIncompleteLine(base)).toBe("");
+    expect(repoHooksApproval({ ...base, incomplete })).toBe("none");
+    expect(repoHooksLine({ ...base, incomplete }, false)).toBe("");
+    expect(repoHooksLine({ ...base, incomplete, hooks: [hook] }, false)).toBe("This repo's own Claude Code config runs 1 hook.");
+  });
+
+  it("says approval doesn't cover a change in what it didn't read", () => {
+    expect(runWithTheseTitle({ ...base, hooks: [hook] })).toBe(RUN_WITH_THESE_TITLE);
+    for (const notice of [{ ...base, unread: [link] }, { ...base, incomplete: "x" }]) {
+      expect(runWithTheseTitle(notice)).toBe(`${RUN_WITH_THESE_TITLE} It can't tell when something it didn't read changes.`);
+    }
   });
 });
 
@@ -156,6 +199,31 @@ describe("repoHooksItems", () => {
       "MCP db · npx db",
       "Runs as the skill loads · /deploy · git status --short",
       "Runs as the skill loads · /db/reset · dropdb app; createdb app",
+    ]);
+  });
+
+  it("keeps every entry on one row", () => {
+    const rows = repoHooksItems({
+      ...notice(
+        [{ event: "Stop", matcher: "a\nb", kind: "command", runs: "say one\nsay two" }],
+        [{ name: "db", runs: "npx\ndb" }],
+        [{ skill: "deploy", command: "one\ntwo", from: "x\ny" }],
+      ),
+      commandSettings: [{ key: "env", runs: "A=1\n2" }],
+      unread: [{ path: "p\nq", why: "is over 1 MB" }],
+    });
+    expect(rows).toHaveLength(5);
+    expect(rows.join("")).not.toContain("\n");
+    expect(rows[0]).toBe("Stop a; b · say one; say two");
+  });
+
+  it("names where a skill linked inside the repo was read from (#1899)", () => {
+    expect(
+      repoHooksItems(notice([], [], [
+        { skill: "upstash-ratelimit-js", command: "npx upstash", from: ".agents/skills/upstash-ratelimit-js/SKILL.md" },
+      ])),
+    ).toEqual([
+      "Runs as the skill loads · /upstash-ratelimit-js · read from .agents/skills/upstash-ratelimit-js/SKILL.md · npx upstash",
     ]);
   });
 });
