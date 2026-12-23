@@ -416,6 +416,8 @@ describe("RunControlBar", () => {
     });
     const { unmount } = render(<RunControlBar run={run("paused")} blockedStage={unreadable} loopTargetRole={null} loopState={null} {...h} />);
     expect(screen.getByText(/couldn't read the worktree's changes, so nothing was checked/)).toBeInTheDocument();
+    expect(screen.getByText("not fully checked")).toBeInTheDocument();
+    expect(screen.queryByText("possible secret")).toBeNull();
     expect(screen.getByRole("button", { name: "Proceed regardless" })).toBeInTheDocument();
     unmount();
     const partial = stage({
@@ -425,7 +427,7 @@ describe("RunControlBar", () => {
       ], total: 3, partial: true },
     });
     render(<RunControlBar run={run("paused")} blockedStage={partial} loopTargetRole={null} loopState={null} {...h} />);
-    expect(screen.getByText(/GitHub token in a\.ts:1 and 2 more · scanned the first 16 MB; the rest wasn't checked/)).toBeInTheDocument();
+    expect(screen.getByText(/GitHub token in a\.ts:1 and 2 more · the scan couldn't finish, so part of this wasn't checked/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Proceed past them" })).toBeInTheDocument();
   });
 
