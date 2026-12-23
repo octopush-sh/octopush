@@ -2462,10 +2462,20 @@ where
 /// kinds and `file:line` only, never a value. `label` names the sub-agent.
 /// Pure, so the wording is tested.
 pub(crate) fn secret_gate_texts(label: Option<&str>, summary: &str) -> (String, String) {
+    // Nothing was found, and not everything was checked.
+    let unfinished = summary == crate::secret_scan::PARTIAL_NOTE;
+    let what = if unfinished { "secret scan incomplete" } else { "possible secret" };
     let card = match label {
-        Some(l) => format!("Sub-agent \u{201c}{l}\u{201d}: possible secret \u{b7} {summary}"),
-        None => format!("possible secret \u{b7} {summary}"),
+        Some(l) => format!("Sub-agent \u{201c}{l}\u{201d}: {what} \u{b7} {summary}"),
+        None => format!("{what} \u{b7} {summary}"),
     };
+    if unfinished {
+        let denial = format!(
+            "Command not run — the secret guard checks what a command would commit or push, but {summary}, \
+             and the user declined. Ask the user how to proceed; do not retry the same command."
+        );
+        return (card, denial);
+    }
     let denial = format!(
         "Command not run — the secret guard found {summary} in what it would commit or push, \
          and the user declined. Take it out of the change or ask the user how to proceed; \
@@ -9964,6 +9974,10 @@ mod tests {
         assert!(denial.contains("Anthropic API key in a.ts:3") && denial.contains("do not retry"));
         let (card, _) = secret_gate_texts(Some("Ship it"), "GitHub token in b.ts:1");
         assert!(card.starts_with("Sub-agent \u{201c}Ship it\u{201d}: possible secret"));
+        // Nothing found, but not everything checked: neither says it found one.
+        let (card, denial) = secret_gate_texts(None, &crate::secret_scan::refusal_summary(&[], 0, true));
+        assert_eq!(card, "secret scan incomplete \u{b7} the scan couldn't finish, so part of this wasn't checked");
+        assert!(!denial.contains("found") && denial.contains("do not retry"), "{denial}");
     }
 
     #[test]

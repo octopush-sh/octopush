@@ -2,8 +2,8 @@
  * SecretGuardDialog — the secret guard's confirm (#730). Shown when a commit,
  * push or pull request is refused with `SecretsFound`. Lists what was found
  * (kind · file:line · masked preview like `sk-ant-…9fQ2` — never the value,
- * #820), and says so when the scan stopped
- * at its 16 MB budget, or (a Talk message) which `@` blocks it couldn't
+ * #820), and says so when the scan
+ * couldn't finish, or (a Talk message) which `@` blocks it couldn't
  * scan at all. "Leave it out" is the default focus and Escape's
  * action (for a Talk message, Escape cancels the send instead); the override is an explicit second choice that applies to this one
  * action and these exact findings only (the core rescans and checks the

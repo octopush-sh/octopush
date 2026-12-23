@@ -1518,7 +1518,7 @@ describe("ChatView — context guard and limits (#1046)", () => {
     vi.mocked(ipcMock.secretScanText).mockRejectedValue(new Error("secret scan stopped"));
     await sendDraft("check @diff now");
     expect(await screen.findByText("This message's @diff couldn't be checked.")).toBeInTheDocument();
-    expect(screen.queryByText(/16 MB/)).toBeNull();
+    expect(screen.queryByText(/couldn't finish/)).toBeNull();
     expect(ipcMock.sendChatMessage).not.toHaveBeenCalled();
     const leaveOut = screen.getByRole("button", { name: "Leave it out" });
     expect(leaveOut).toHaveFocus();

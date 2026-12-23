@@ -36,7 +36,7 @@ export interface SecretRefusal {
   findings: SecretFinding[];
   /** Every finding, including those past the cap. */
   total: number;
-  /** The 16 MB budget ran out: the rest of the change wasn't checked. For a
+  /** The scan couldn't finish: part of the change wasn't checked. For a
    *  Talk message: a block couldn't be scanned (see `unchecked`). */
   partial: boolean;
   fingerprint: string;
@@ -70,7 +70,7 @@ export function secretRefusal(err: unknown): SecretRefusal | null {
 export const PREVIEW_TIP = "Only a provider's prefix and the last four characters, to tell keys apart";
 
 /** Shown whenever a scan didn't reach the end of the change. */
-export const PARTIAL_NOTE = "Scanned the first 16 MB; the rest wasn't checked.";
+export const PARTIAL_NOTE = "The scan couldn't finish, so part of this wasn't checked.";
 
 /** `tests/fixtures.ts:12`, or the file alone for a whole-file finding. */
 export function findingLocation(f: SecretFinding): string {
@@ -117,7 +117,7 @@ export function guardHeadline(
   const noun = NOUN[action];
   const verb = action === "message" ? "attaches" : "adds";
   if (total === 0 && unchecked.length > 0) return `This ${noun}'s ${blockNames(unchecked)} couldn't be checked.`;
-  if (total === 0) return `This ${noun} is too large to check in full.`;
+  if (total === 0) return `This ${noun} couldn't be checked in full.`;
   if (total === 1 && findings.length === 1) {
     const f = findings[0];
     return `This ${noun} ${verb} what looks like ${withArticle(f.kind)} in ${findingLocation(f)}.`;
@@ -166,7 +166,7 @@ export function branchScanSummary(p: SecretPreview, commits: number): string {
   const total = Math.max(p.total, p.findings.length);
   if (total === 0) {
     return p.partial
-      ? "Nothing found in the first 16 MB; the rest wasn't checked."
+      ? "Nothing found in what was read, but the scan couldn't finish."
       : `No possible secrets in ${commits === 1 ? "1 commit" : `${commits} commits`}.`;
   }
   return `${total} possible secret${total === 1 ? "" : "s"} in this branch's commits.`;
@@ -187,7 +187,7 @@ export interface SecretHold {
 export function holdSummary(hold: SecretHold): string {
   if (hold.unreadable) return "couldn't read the worktree's changes, so nothing was checked";
   const total = Math.max(hold.total ?? 0, hold.findings.length);
-  const note = hold.partial ? "scanned the first 16 MB; the rest wasn't checked" : "";
+  const note = hold.partial ? "the scan couldn't finish, so part of this wasn't checked" : "";
   if (total === 0) return note || "possible secret";
   return note ? `${secretSummary(hold.findings, total)} · ${note}` : secretSummary(hold.findings, total);
 }

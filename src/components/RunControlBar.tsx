@@ -826,7 +826,7 @@ function DecisionBar({
 
   const failed = blockedStage.status === "failed";
   // Secret guard (#730): an Action stage held before it started because the
-  // worktree holds a possible secret, the scan stopped at its 16 MB budget,
+  // worktree holds a possible secret, the scan couldn't finish,
   // or the worktree couldn't be read (fail closed). Approving is the
   // explicit override.
   const secret = !failed && blockedStage.secretHold && !blockedStage.secretHold.acknowledged

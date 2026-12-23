@@ -3,4 +3,4 @@ title: The secret guard reads a Talk push the way git sends it
 kind: fix
 area: app
 ---
-A `git push origin main` typed in Talk now also checks the commits on your current branch, so `git merge feature && git push origin main` is caught. A URL or an unfetched remote counts as having nothing yet, and one damaged remote ref no longer skips the check.
+A `git push` typed in Talk is now checked for all the command can send: the branch it names, your current one and, after a merge, a checkout or a change of folder, every local branch. A secret scan that can't finish, for a commit, a push or a pull request, now asks instead of passing. A URL or an unfetched remote counts as having nothing yet.

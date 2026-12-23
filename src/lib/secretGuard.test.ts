@@ -22,7 +22,7 @@ describe("secretGuard", () => {
     expect(branchScanSummary({ findings: [], total: 0, partial: false }, 3)).toBe("No possible secrets in 3 commits.");
     expect(branchScanSummary({ findings: [], total: 0, partial: false }, 1)).toBe("No possible secrets in 1 commit.");
     expect(branchScanSummary({ findings: [], total: 0, partial: true }, 3)).toBe(
-      "Nothing found in the first 16 MB; the rest wasn't checked.",
+      "Nothing found in what was read, but the scan couldn't finish.",
     );
     expect(branchScanSummary({ findings: [f()], total: 1, partial: false }, 3)).toBe("1 possible secret in this branch's commits.");
     expect(branchScanSummary({ findings: [f(), f()], total: 60, partial: true }, 3)).toBe("60 possible secrets in this branch's commits.");
@@ -57,7 +57,7 @@ describe("secretGuard", () => {
       "couldn't read the worktree's changes, so nothing was checked",
     );
     expect(holdSummary({ acknowledged: false, fingerprint: "x", findings: [], total: 0, partial: true })).toBe(
-      "scanned the first 16 MB; the rest wasn't checked",
+      "the scan couldn't finish, so part of this wasn't checked",
     );
   });
 
@@ -68,9 +68,9 @@ describe("secretGuard", () => {
       "possible secret · GitHub token in a.ts:3",
     );
     expect(previewSummary({ findings: [f()], total: 2, partial: true })).toBe(
-      "possible secrets · Anthropic API key in tests/fixtures.ts:12 and 1 more · scanned the first 16 MB; the rest wasn't checked",
+      "possible secrets · Anthropic API key in tests/fixtures.ts:12 and 1 more · the scan couldn't finish, so part of this wasn't checked",
     );
-    expect(previewSummary({ findings: [], total: 0, partial: true })).toBe("scanned the first 16 MB; the rest wasn't checked");
+    expect(previewSummary({ findings: [], total: 0, partial: true })).toBe("the scan couldn't finish, so part of this wasn't checked");
   });
 
   it("names each override", () => {

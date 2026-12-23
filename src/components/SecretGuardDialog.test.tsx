@@ -36,7 +36,7 @@ describe("SecretGuardDialog", () => {
     render(<SecretGuardDialog action="push" refusal={refusal([f(1), f(2)], { total: 60, partial: true })} onLeaveOut={() => {}} onOverride={() => {}} />);
     expect(screen.getByText("This push adds 60 things that look like secrets.")).toBeInTheDocument();
     expect(screen.getByText("and 58 more")).toBeInTheDocument();
-    expect(screen.getByText("Scanned the first 16 MB; the rest wasn't checked.")).toBeInTheDocument();
+    expect(screen.getByText("The scan couldn't finish, so part of this wasn't checked.")).toBeInTheDocument();
   });
 
   it("shows a masked preview to tell keys apart, never more (#820)", () => {
@@ -59,8 +59,8 @@ describe("SecretGuardDialog", () => {
 
   it("asks even with nothing found when the scan was partial", () => {
     render(<SecretGuardDialog action="commit" refusal={refusal([], { partial: true })} onLeaveOut={() => {}} onOverride={() => {}} />);
-    expect(screen.getByText("This change is too large to check in full.")).toBeInTheDocument();
-    expect(screen.getByText("Scanned the first 16 MB; the rest wasn't checked.")).toBeInTheDocument();
+    expect(screen.getByText("This change couldn't be checked in full.")).toBeInTheDocument();
+    expect(screen.getByText("The scan couldn't finish, so part of this wasn't checked.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Commit regardless" })).toBeInTheDocument();
   });
 });

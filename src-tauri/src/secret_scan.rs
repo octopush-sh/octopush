@@ -42,15 +42,15 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 /// At most this many findings are reported: enough to act on, never a wall.
 pub const MAX_FINDINGS: usize = 50;
-/// A push/PR range longer than this is scanned as one net diff instead of
-/// commit by commit (keeps a long-lived branch fast). The on-demand branch
-/// scan has no cap: it promises every commit.
-const MAX_RANGE_COMMITS: usize = 200;
+/// A push, PR or crew scan reads at most this many commits, the newest
+/// first, so it always ends in seconds; what is left makes it partial, which
+/// asks. The on-demand branch scan has no cap: it promises every commit.
+const MAX_RANGE_COMMITS: usize = if cfg!(test) { 400 } else { 2_000 };
 /// The generic assignment rule looks at the first N bytes of a line only (a
 /// minified bundle line must never stall the commit button). Every other rule
 /// — the prefixed provider keys, your own credentials, AWS, private keys and
@@ -175,8 +175,9 @@ pub fn refusal_summary(findings: &[SecretFinding], total: usize, partial: bool) 
     out
 }
 
-/// Shown whenever the byte budget ran out before the scan reached the end.
-pub const PARTIAL_NOTE: &str = "scanned the first 16 MB; the rest wasn't checked";
+/// Shown whenever the scan didn't reach the end: a limit ran out, a part of
+/// the history couldn't be read, or what is sent can't be told beforehand.
+pub const PARTIAL_NOTE: &str = "the scan couldn't finish, so part of this wasn't checked";
 
 // ─── Fingerprint ───────────────────────────────────────────────────────
 
@@ -379,8 +380,8 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// What one scan found: the first [`MAX_FINDINGS`] findings to show, the
-/// total, whether the byte budget cut the scan short, and the fingerprint of
-/// all of it (what an override must echo back).
+/// total, whether the scan stopped short, and the fingerprint of all of it
+/// (what an override must echo back).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanReport {
     pub findings: Vec<SecretFinding>,
@@ -390,6 +391,14 @@ pub struct ScanReport {
 }
 
 impl ScanReport {
+    /// The report of a scan that failed: nothing was checked, so it asks.
+    /// Its fingerprint is a constant, as for a crew's unreadable worktree: the
+    /// confirm lets one action past "nothing was checked", and a rescan that
+    /// can read the change asks again with what it finds.
+    fn unread() -> Self {
+        ScanReport { findings: Vec::new(), total: 0, partial: true, fingerprint: UNREADABLE_FINGERPRINT.into() }
+    }
+
     /// A finding, or a scan that didn't reach the end: both ask first.
     pub fn needs_confirmation(&self) -> bool {
         self.total > 0 || self.partial
@@ -1421,7 +1430,8 @@ fn report_of(files: &[AddedFile], known: &[KnownSecret], scope: &str, partial: b
 // ─── Collecting the added side of a diff ───────────────────────────────
 
 /// The added side of a change, and whether collecting it stopped early
-/// (the byte budget ran out, or a file was too large to read as text).
+/// (a limit ran out, a file was too large to read as text, or a part of what
+/// is sent couldn't be read or told).
 #[derive(Debug, Clone, Default)]
 pub struct Collected {
     pub files: Vec<AddedFile>,
@@ -1431,7 +1441,8 @@ pub struct Collected {
     pub scope: &'static str,
     /// What a partial scan didn't read: `path@blob` for a file it couldn't
     /// (or only partly) read (`path@stat:size:mtime_ns:inode:ctime_ns` when git has no
-    /// blob id for it yet), `commit <oid>` for a commit it never reached.
+    /// blob id for it yet), `commit <oid>` for a commit it never reached, or
+    /// the name of a ref or a remote it couldn't read.
     pub unscanned: Vec<String>,
 }
 
@@ -1442,7 +1453,7 @@ impl std::ops::Deref for Collected {
     }
 }
 
-/// The scanned-bytes budget for one scan.
+/// The scanned-bytes budget for one scan, and what the scan couldn't read.
 struct Budget {
     left: usize,
     exhausted: bool,
@@ -1452,6 +1463,12 @@ struct Budget {
 impl Budget {
     fn new() -> Self {
         Budget { left: MAX_SCAN_BYTES, exhausted: false, unscanned: Vec::new() }
+    }
+
+    /// Something that is (or may be) sent can't be read: the scan is partial.
+    fn miss(&mut self, what: impl Into<String>) {
+        self.exhausted = true;
+        self.unscanned.push(what.into());
     }
 
     fn into_collected(self, files: Vec<AddedFile>, scope: &'static str) -> Collected {
@@ -1702,68 +1719,122 @@ enum RangeBase {
     Root,
 }
 
+/// Commits to scan: what `tips` reach and `base` doesn't.
+struct Range {
+    base: RangeBase,
+    tips: Vec<Oid>,
+}
+
 /// Every remote's remote-tracking refs.
 const ALL_REMOTES: &str = "refs/remotes/*";
 
+fn failed(e: git2::Error) -> AppError {
+    AppError::Other(format!("secret scan: {e}"))
+}
+
+/// The repository to walk history on: `repo`, or the main one behind a
+/// linked worktree. A shallow clone records where its history stops in the
+/// main repository's folder, and libgit2 doesn't look there from a worktree,
+/// so a walk on the worktree would fail at the first commit cut off.
+fn history(repo: &Repository) -> AppResult<Repository> {
+    Repository::open(repo.commondir()).map_err(failed)
+}
+
+/// The merge base of `a` and `b`, read where the whole history is.
+fn merge_base(repo: &Repository, a: Oid, b: Oid) -> Option<Oid> {
+    history(repo).ok()?.merge_base(a, b).ok()
+}
+
+/// HEAD's commit, `None` only while its branch has no commit yet. A HEAD that
+/// can't be read is an error, never "nothing to send".
+fn head_commit(repo: &Repository) -> AppResult<Option<Oid>> {
+    match repo.head() {
+        Ok(h) => h.peel_to_commit().map(|c| Some(c.id())).map_err(failed),
+        Err(e) if e.code() == git2::ErrorCode::UnbornBranch => Ok(None),
+        Err(e) => Err(failed(e)),
+    }
+}
+
 /// The added lines of every commit in the ranges (each commit against its
 /// first parent), so a secret added in one commit and removed in the next is
-/// still caught. Each range is a tip and where it starts; a commit in more
-/// than one is read once. Every base only hides commits a remote already
-/// holds, so hiding them all in one walk never hides one of another range's
-/// new commits. A walk longer than `max_commits` (`Some(MAX_RANGE_COMMITS)`
-/// for a push, a PR or a crew's worktree) is scanned as one net diff per
-/// range; with `None` (the branch scan, which promises every commit) only the
-/// byte budget bounds it, and running out of it marks the scan partial.
+/// still caught, however long the range. Each range is walked on its own, so
+/// what one remote holds never hides a commit from another range; a commit
+/// in more than one is read once. Past `max_commits` (`Some` for a push, a PR
+/// or a crew's worktree) or the byte budget the rest is left unscanned and
+/// the scan is partial. A walk that fails (a commit is missing) is an error:
+/// its commits would read as nothing to scan.
 fn range_files(
     repo: &Repository,
-    ranges: &[(RangeBase, Oid)],
+    ranges: &[Range],
     max_commits: Option<usize>,
     budget: &mut Budget,
 ) -> AppResult<Vec<AddedFile>> {
-    let err = |e: git2::Error| AppError::Other(format!("secret scan: {e}"));
-    let mut files = Vec::new();
-    let mut walk = repo.revwalk().map_err(err)?;
-    for (base, head) in ranges {
-        walk.push(*head).map_err(err)?;
-        match base {
-            RangeBase::After(h) => walk.hide(*h).map_err(err)?,
-            RangeBase::NotOn(glob) => hide_refs(repo, &mut walk, glob),
+    let hist = history(repo)?;
+    let mut commits: Vec<Oid> = Vec::new();
+    let mut seen = HashSet::new();
+    for range in ranges.iter().filter(|r| !r.tips.is_empty()) {
+        let mut walk = hist.revwalk().map_err(failed)?;
+        for tip in &range.tips {
+            walk.push(*tip).map_err(failed)?;
+        }
+        match &range.base {
+            RangeBase::After(h) => walk.hide(*h).map_err(failed)?,
+            RangeBase::NotOn(glob) => hide_refs(&hist, &mut walk, glob),
             RangeBase::Root => {}
         }
-    }
-    let commits: Vec<Oid> = match max_commits {
-        Some(cap) => walk.filter_map(|o| o.ok()).take(cap + 1).collect(),
-        None => walk.filter_map(|o| o.ok()).collect(),
-    };
-    if max_commits.is_some_and(|cap| commits.len() > cap) {
-        for (base, head) in ranges {
-            let from = match base {
-                RangeBase::After(h) => Some(tree_of(repo, *h)?),
-                RangeBase::NotOn(glob) => match glob_merge_base(repo, glob, *head) {
-                    Some(mb) => Some(tree_of(repo, mb)?),
-                    None => None,
-                },
-                RangeBase::Root => None,
-            };
-            let to = tree_of(repo, *head)?;
-            let diff = repo.diff_tree_to_tree(from.as_ref(), Some(&to), Some(&mut opts())).map_err(err)?;
-            collect_added(repo, &diff, &mut files, budget)?;
+        for oid in walk {
+            let oid = oid.map_err(failed)?;
+            if seen.insert(oid) {
+                commits.push(oid);
+            }
         }
-        return Ok(files);
     }
+    let mut files = Vec::new();
     for (i, &oid) in commits.iter().enumerate() {
-        if budget.left == 0 {
+        if budget.left == 0 || max_commits.is_some_and(|cap| i >= cap) {
             budget.exhausted = true;
             budget.unscanned.extend(commits[i..].iter().map(|c| format!("commit {c}")));
             break;
         }
-        let commit = repo.find_commit(oid).map_err(err)?;
-        let to = commit.tree().map_err(err)?;
-        let from = commit.parent(0).ok().and_then(|p| p.tree().ok());
-        let diff = repo.diff_tree_to_tree(from.as_ref(), Some(&to), Some(&mut opts())).map_err(err)?;
+        let commit = hist.find_commit(oid).map_err(failed)?;
+        let mut o = opts();
+        if commit.parent_count() > 1 {
+            // Merged in as it was on a parent: that parent's own commits are
+            // in the range, or on the remote already.
+            if let Some(changed) = merge_changes(repo, &commit) {
+                if changed.is_empty() {
+                    continue;
+                }
+                o.disable_pathspec_match(true);
+                for path in changed {
+                    o.pathspec(path);
+                }
+            }
+        }
+        let to = repo.find_tree(commit.tree_id()).map_err(failed)?;
+        let from = commit.parent_id(0).ok().and_then(|p| tree_of(repo, p).ok());
+        let diff = repo.diff_tree_to_tree(from.as_ref(), Some(&to), Some(&mut o)).map_err(failed)?;
         collect_added(repo, &diff, &mut files, budget)?;
     }
     Ok(files)
+}
+
+/// The files a merge commit leaves unlike they were on every parent past the
+/// first, the only ones where it can hold a line none of those parents had.
+/// `None` when a parent can't be read: the whole merge is scanned then.
+fn merge_changes(repo: &Repository, merge: &git2::Commit) -> Option<Vec<PathBuf>> {
+    let to = repo.find_tree(merge.tree_id()).ok()?;
+    let mut changed: Option<HashSet<PathBuf>> = None;
+    for parent in merge.parent_ids().skip(1) {
+        let from = tree_of(repo, parent).ok()?;
+        let diff = repo.diff_tree_to_tree(Some(&from), Some(&to), Some(&mut opts())).ok()?;
+        let paths: HashSet<_> = diff.deltas().filter_map(|d| d.new_file().path().map(Path::to_path_buf)).collect();
+        changed = Some(match changed {
+            Some(c) => c.intersection(&paths).cloned().collect(),
+            None => paths,
+        });
+    }
+    changed.map(|c| c.into_iter().collect())
 }
 
 /// The remote `push_branch` pushes to (`git push --set-upstream origin
@@ -1794,27 +1865,6 @@ fn hide_refs(repo: &Repository, walk: &mut git2::Revwalk<'_>, glob: &str) {
     }
 }
 
-/// Where the net diff of a `NotOn(glob)` range too long to read commit by
-/// commit starts: the merge base of `head` with the glob's default branch
-/// (`<remote>/HEAD`, `main`, `master`), else with the first ref it matches
-/// that shares history with `head`. Everything before it is on a remote, so
-/// the diff skips what's already there. `None` when no ref shares history
-/// with `head`: the diff then starts from the empty tree.
-fn glob_merge_base(repo: &Repository, glob: &str, head: Oid) -> Option<Oid> {
-    let prefix = glob.trim_end_matches('*');
-    let defaults = ["HEAD", "main", "master"]
-        .iter()
-        .filter_map(|n| repo.find_reference(&format!("{prefix}{n}")).ok())
-        .filter_map(|r| r.peel_to_commit().ok().map(|c| c.id()));
-    let rest = repo
-        .references_glob(glob)
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(|r| r.ok()?.peel_to_commit().ok().map(|c| c.id()));
-    defaults.chain(rest).find_map(|c| repo.merge_base(c, head).ok())
-}
-
 /// The branch HEAD is on (`feat/x` for `refs/heads/feat/x`), `None` when
 /// detached.
 fn head_branch(repo: &Repository) -> Option<String> {
@@ -1825,15 +1875,29 @@ fn head_branch(repo: &Repository) -> Option<String> {
     head.shorthand().ok().map(str::to_string)
 }
 
+/// Everything `remote` is known to hold: every commit one of its own refs
+/// has (#1033). `None` when `remote` isn't a remote name (a URL, a path) or
+/// has no remote-tracking ref at all (never fetched).
+fn held_by(repo: &Repository, remote: &str) -> Option<RangeBase> {
+    // Control bytes first: `is_valid_name` panics on an interior NUL.
+    if remote.is_empty()
+        || remote.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || !git2::Reference::is_valid_name(&format!("refs/remotes/{remote}/HEAD"))
+    {
+        return None;
+    }
+    let glob = format!("refs/remotes/{remote}/*");
+    has_refs(repo, &glob).then_some(RangeBase::NotOn(glob))
+}
+
 /// Where a push of `head` to `<remote>/<branch>` starts, read from that
 /// remote's own refs only (#1033): after the merge base with
 /// `<remote>/<branch>`, else — the branch isn't on the remote yet, HEAD is
 /// detached, or the two share no history — after everything any ref of that
-/// remote holds. An upstream on another remote never bounds it: what that
-/// remote has can still be new to this one. `None` when `remote` isn't a
-/// remote name (a URL, a path) or has no remote-tracking ref at all (never
-/// fetched); the Push button then falls back to [`push_base`], and a push
-/// typed in Talk scans from the root ([`shell_push_files`]).
+/// remote holds ([`held_by`]). An upstream on another remote never bounds it:
+/// what that remote has can still be new to this one. `None` when `held_by`
+/// is; the Push button then falls back to [`push_base`], and a push typed in
+/// Talk scans from the root ([`shell_push_files`]).
 ///
 /// The local refs are trusted as they are, with no fetch first: the guard
 /// works offline. A ref that is behind the remote only widens the range. One
@@ -1843,22 +1907,12 @@ fn head_branch(repo: &Repository) -> Option<String> {
 /// catch that (in the default setup the upstream is this same ref), so it
 /// isn't done.
 fn remote_base(repo: &Repository, remote: &str, branch: Option<&str>, head: Oid) -> Option<RangeBase> {
-    // Control bytes first: `is_valid_name` panics on an interior NUL.
-    if remote.is_empty()
-        || remote.bytes().any(|b| b < 0x20 || b == 0x7f)
-        || !git2::Reference::is_valid_name(&format!("refs/remotes/{remote}/HEAD"))
-    {
-        return None;
-    }
+    let held = held_by(repo, remote)?;
     let tracked = branch
         .and_then(|b| repo.find_reference(&format!("refs/remotes/{remote}/{b}")).ok())
         .and_then(|r| r.peel_to_commit().ok())
-        .and_then(|tip| repo.merge_base(tip.id(), head).ok());
-    if let Some(mb) = tracked {
-        return Some(RangeBase::After(mb));
-    }
-    let glob = format!("refs/remotes/{remote}/*");
-    has_refs(repo, &glob).then_some(RangeBase::NotOn(glob))
+        .and_then(|tip| merge_base(repo, tip.id(), head));
+    Some(tracked.map_or(held, RangeBase::After))
 }
 
 /// The fallback base when the pushed-to ref doesn't exist yet (and the
@@ -1866,10 +1920,7 @@ fn remote_base(repo: &Repository, remote: &str, branch: Option<&str>, head: Oid)
 /// branch's upstream, else the remote's default branch. `None` when neither
 /// exists (the range then is every commit not on any remote ref).
 fn push_base(repo: &Repository, head: Oid) -> Option<Oid> {
-    let upstream = repo
-        .head()
-        .ok()
-        .and_then(|h| h.shorthand().ok().map(str::to_string))
+    let upstream = head_branch(repo)
         .and_then(|b| repo.find_branch(&b, git2::BranchType::Local).ok())
         .and_then(|b| b.upstream().ok())
         .and_then(|u| u.get().target());
@@ -1878,83 +1929,252 @@ fn push_base(repo: &Repository, head: Oid) -> Option<Oid> {
             .iter()
             .filter_map(|r| repo.revparse_single(r).ok().and_then(|o| o.peel_to_commit().ok()).map(|c| c.id())),
     );
-    for c in candidates {
-        if let Ok(mb) = repo.merge_base(c, head) {
-            return Some(mb);
-        }
-    }
-    None
+    candidates.into_iter().find_map(|c| merge_base(repo, c, head))
 }
 
 fn base_or_unpushed(base: Option<Oid>) -> RangeBase {
     base.map(RangeBase::After).unwrap_or_else(|| RangeBase::NotOn(ALL_REMOTES.into()))
 }
 
-/// The commits a push of `head` would send. With a `remote`, the range is
-/// read from that remote's refs ([`remote_base`]) when it has any; without
-/// one (a bare `git push` goes to the branch's upstream, whichever remote
-/// that is), or when the remote's side is unknown, it starts from
+/// The commits a push of the current branch would send: what `origin`
+/// lacks, since that is where `push_branch` pushes. The range is read from
+/// `origin`'s refs ([`remote_base`]) when it has any, else from
 /// [`push_base`].
-fn push_range_files(repo: &Repository, remote: Option<&str>, branch: Option<&str>, head: Oid) -> AppResult<Collected> {
-    let base = remote
-        .and_then(|r| remote_base(repo, r, branch, head))
-        .unwrap_or_else(|| base_or_unpushed(push_base(repo, head)));
+pub fn push_files(path: &Path) -> AppResult<Collected> {
+    let repo = crate::git_ops::open_repo(path)?;
     let mut budget = Budget::new();
-    let files = range_files(repo, &[(base, head)], Some(MAX_RANGE_COMMITS), &mut budget)?;
+    let Some(head) = head_commit(&repo)? else {
+        return Ok(budget.into_collected(Vec::new(), "push"));
+    };
+    let base = remote_base(&repo, PUSH_REMOTE, head_branch(&repo).as_deref(), head)
+        .unwrap_or_else(|| base_or_unpushed(push_base(&repo, head)));
+    let files = range_files(&repo, &[Range { base, tips: vec![head] }], Some(MAX_RANGE_COMMITS), &mut budget)?;
     Ok(budget.into_collected(files, "push"))
 }
 
-/// The commits a push of the current branch would send: what `origin`
-/// lacks, since that is where `push_branch` pushes.
-pub fn push_files(path: &Path) -> AppResult<Collected> {
-    let repo = crate::git_ops::open_repo(path)?;
-    let Some(head) = repo.head().ok().and_then(|h| h.target()) else {
-        return Ok(Budget::new().into_collected(Vec::new(), "push"));
+/// The commits the refs `glob` matches point at. A ref that can't be read,
+/// or that points at something else than a commit, makes the scan partial.
+fn ref_tips(repo: &Repository, glob: &str, budget: &mut Budget) -> Vec<Oid> {
+    let refs = match repo.references_glob(glob) {
+        Ok(refs) => refs,
+        Err(_) => {
+            budget.miss(glob);
+            return Vec::new();
+        }
     };
-    push_range_files(&repo, Some(PUSH_REMOTE), head_branch(&repo).as_deref(), head)
+    let mut tips = Vec::new();
+    for r in refs {
+        let name = r.as_ref().ok().and_then(|r| r.name().ok()).unwrap_or(glob).to_string();
+        match r.and_then(|r| r.peel_to_commit()) {
+            Ok(c) => tips.push(c.id()),
+            Err(_) => budget.miss(name),
+        }
+    }
+    tips
+}
+
+/// The commits `word`, a word of a git command, may stand for: a revision,
+/// both sides of a range or of a fetch's refspec, or the branch
+/// `git checkout topic` starts from another remote's `topic`.
+fn named_commits(repo: &Repository, word: &str) -> Vec<Oid> {
+    let mut out = Vec::new();
+    for name in word.trim_start_matches('+').split(':').filter(|n| !n.is_empty()) {
+        if let Ok(spec) = repo.revparse(name) {
+            out.extend([spec.from(), spec.to()].into_iter().flatten().filter_map(|o| Some(o.peel_to_commit().ok()?.id())));
+            continue;
+        }
+        let Ok(remotes) = repo.remotes() else { continue };
+        for remote in remotes.iter().filter_map(|r| r.ok().flatten()) {
+            let there = repo.find_reference(&format!("refs/remotes/{remote}/{name}")).ok();
+            out.extend(there.and_then(|r| Some(r.peel_to_commit().ok()?.id())));
+        }
+    }
+    out
+}
+
+/// The remote `branch`'s upstream is on, when that remote was ever fetched.
+fn upstream_remote(repo: &Repository, branch: &str) -> Option<String> {
+    let name = repo.branch_upstream_remote(&format!("refs/heads/{branch}")).ok()?;
+    let name = name.as_str().ok()?.to_string();
+    held_by(repo, &name).is_some().then_some(name)
+}
+
+/// What a push's source stands for, read before the command runs.
+enum Source {
+    /// HEAD, or a branch or tag an earlier part of the command makes there.
+    Head,
+    Commits(Vec<Oid>),
+    /// It deletes a branch (`:old`): no commit is sent.
+    Nothing,
+    /// It can't be told: a variable, a name that doesn't resolve.
+    Unknown,
+}
+
+/// Whether the shell fills in part of `word` when the command runs.
+fn filled_in(word: &str) -> bool {
+    word.contains(['$', '`'])
+}
+
+fn push_source(repo: &Repository, t: &PushTarget, before: &Before, budget: &mut Budget) -> Source {
+    let Some(src) = t.src.as_deref() else { return Source::Head };
+    // What the shell fills in may be more words, so more refspecs.
+    if [Some(src), t.dst.as_deref()].into_iter().flatten().any(filled_in) {
+        return Source::Unknown;
+    }
+    if src.is_empty() {
+        return match t.dst {
+            Some(_) => Source::Nothing,
+            // `:` sends every branch the remote has one of the same name for.
+            None => Source::Commits(ref_tips(repo, "refs/heads/*", budget)),
+        };
+    }
+    let name = src.strip_prefix("refs/heads/").unwrap_or(src);
+    if matches!(name, "HEAD" | "@") {
+        return Source::Head;
+    }
+    if src.starts_with("refs/") && src.contains('*') {
+        return Source::Commits(ref_tips(repo, src, budget));
+    }
+    // `:/text` is a search, which may not settle on the commit git picks.
+    if src.starts_with(":/") || src.contains("^{/") {
+        return Source::Unknown;
+    }
+    if let Some(c) = repo.revparse_single(src).ok().and_then(|o| o.peel_to_commit().ok()) {
+        return Source::Commits(vec![c.id()]);
+    }
+    let name = name.strip_prefix("refs/tags/").unwrap_or(name);
+    match before.made.iter().rev().find(|(made, _)| made == name) {
+        // Its start is one of the words `named_commits` reads.
+        Some(_) => Source::Head,
+        None => Source::Unknown,
+    }
 }
 
 /// The commits a `git push` typed in Talk's shell would send (#819), to the
-/// remote and branch the command names (#1033), or for a bare `git push` to
-/// the branch's upstream. `target` `None` is a bare push.
+/// remotes and branches the command names (#1033), or for a bare `git push`
+/// to the branch's upstream.
 ///
-/// A named source is read before the command runs, so it may not yet be
-/// what is pushed: `git merge feature && git push origin main` moves `main`
-/// to HEAD's commits first. So the range is the source's and HEAD's commits
-/// together, both against the destination's base (#1887). A remote with no
-/// remote-tracking ref (a URL, a path, a remote never fetched) is taken to
-/// hold nothing: every commit is new to it.
-fn shell_push_files(path: &Path, target: Option<&PushTarget>) -> AppResult<Collected> {
-    let repo = crate::git_ops::open_repo(path)?;
-    let Some(head) = repo.head().ok().and_then(|h| h.target()) else {
-        return Ok(Budget::new().into_collected(Vec::new(), "push"));
-    };
-    let Some(t) = target else {
-        return push_range_files(&repo, None, None, head);
-    };
-    // The refspec's source (`git push origin topic`, `HEAD:release`), when it
-    // resolves; HEAD is scanned with it either way.
-    let src = t.src.as_deref().filter(|s| !s.is_empty() && *s != "HEAD");
-    let from = src
-        .and_then(|s| repo.revparse_single(s).ok())
-        .and_then(|o| o.peel_to_commit().ok())
-        .map(|c| c.id())
-        .filter(|&f| f != head);
-    let dst = t
-        .dst
-        .as_deref()
-        .or(src)
-        .filter(|d| *d != "HEAD")
-        .map(|d| d.strip_prefix("refs/heads/").unwrap_or(d).to_string())
-        .or_else(|| head_branch(&repo));
-    let ranges: Vec<(RangeBase, Oid)> = from
-        .into_iter()
-        .chain([head])
-        .map(|tip| (remote_base(&repo, &t.remote, dst.as_deref(), tip).unwrap_or(RangeBase::Root), tip))
-        .collect();
+/// The command is read before it runs, so a named source may not yet be what
+/// is pushed (#1887). Each push scans its source, against the destination's
+/// own ref, and with a named source HEAD too, against everything that remote
+/// is known to hold. When a part before the push can move a branch, switch
+/// to another or change folder (`left`: to one that may be any checkout),
+/// every local branch is scanned against the same. A source that can't be
+/// told, or doesn't resolve, stands for every local branch and tag. A remote
+/// with no remote-tracking ref (a URL, a path, a remote never fetched) is
+/// taken to hold nothing: every commit is new to it. Commits a part before
+/// the push brings in from another remote can't be read yet, so they make
+/// the scan partial.
+fn shell_push_files(path: &Path, plan: &ShellPlan, left: bool) -> AppResult<Collected> {
+    let mut repo = crate::git_ops::open_repo(path)?;
+    let before = &plan.before;
     let mut budget = Budget::new();
+    let mut merging = Vec::new();
+    if plan.commit.is_some() || before.moves {
+        // A merge in progress: the commit that ends it brings these in.
+        let read = repo.mergehead_foreach(|oid| {
+            merging.push(*oid);
+            true
+        });
+        if read.is_err_and(|e| e.code() != git2::ErrorCode::NotFound) {
+            budget.miss("MERGE_HEAD");
+        }
+    }
+    let repo = repo;
+    let head = head_commit(&repo)?;
+    let own = head_branch(&repo).and_then(|b| upstream_remote(&repo, &b)).unwrap_or_else(|| PUSH_REMOTE.into());
+    let named: Vec<Vec<Oid>> = before.names.iter().map(|n| named_commits(&repo, n)).collect();
+    let started = |start: &Option<String>| start.as_ref().is_none_or(|s| !named_commits(&repo, s).is_empty());
+    let moves = left || before.moves || !before.made.iter().all(|(_, start)| started(start));
+    let mut others: Vec<Oid> = named.into_iter().flatten().chain(merging).collect();
+    if moves {
+        others.extend(ref_tips(&repo, "refs/heads/*", &mut budget));
+    }
+    if left {
+        others.extend(worktree_heads(&repo));
+    }
+
+    let mut ranges = Vec::new();
+    let mut remotes = HashSet::new();
+    let bare = PushTarget::default();
+    // `gh pr create` pushes to the branch's own remote; [`pr_files`] reads
+    // HEAD's commits for it, and this what the parts before it can add.
+    let targets = plan.push.then_some((&bare, false)).into_iter().chain(plan.push_to.iter().map(|t| (t, false)));
+    for (t, pr) in targets.chain(plan.pr.is_some().then_some((&bare, true))) {
+        let source = push_source(&repo, t, before, &mut budget);
+        if matches!(source, Source::Nothing) {
+            continue;
+        }
+        let bare = t.remote.is_empty();
+        let remote = if bare { own.as_str() } else { t.remote.as_str() };
+        let held = held_by(&repo, remote).unwrap_or(if bare { RangeBase::NotOn(ALL_REMOTES.into()) } else { RangeBase::Root });
+        // Where a push of `tip` alone starts: the ref it updates.
+        let dst = t.dst.as_deref().or(t.src.as_deref()).map(|d| d.strip_prefix("refs/heads/").unwrap_or(d));
+        let dst = dst.filter(|d| !matches!(*d, "HEAD" | "@")).map(str::to_string).or_else(|| head_branch(&repo));
+        let base = |tip: Oid| match bare {
+            true => base_or_unpushed(push_base(&repo, tip)),
+            false => remote_base(&repo, remote, dst.as_deref(), tip).unwrap_or(RangeBase::Root),
+        };
+        match source {
+            Source::Commits(tips) if tips.len() != 1 || tips.first() != head.as_ref() => {
+                match tips[..] {
+                    [tip] if !bare => ranges.push(Range { base: base(tip), tips }),
+                    _ => ranges.push(Range { base: held.clone(), tips }),
+                }
+                ranges.push(Range { base: held.clone(), tips: head.into_iter().collect() });
+            }
+            Source::Unknown => {
+                let mut tips = ref_tips(&repo, "refs/heads/*", &mut budget);
+                tips.extend(ref_tips(&repo, "refs/tags/*", &mut budget));
+                tips.extend(t.src.iter().flat_map(|s| named_commits(&repo, s)));
+                tips.extend(head);
+                ranges.push(Range { base: held.clone(), tips });
+            }
+            _ if pr => {}
+            _ => ranges.extend(head.map(|h| Range { base: base(h), tips: vec![h] })),
+        }
+        if moves && bare {
+            // The branch switched to may push to a remote of its own.
+            for (branch, _) in repo.branches(Some(git2::BranchType::Local)).into_iter().flatten().flatten() {
+                let Some(name) = branch.name().ok().flatten() else { continue };
+                let theirs = upstream_remote(&repo, name).filter(|r| r != remote).and_then(|r| held_by(&repo, &r));
+                if let (Some(base), Ok(tip)) = (theirs, branch.get().peel_to_commit()) {
+                    ranges.push(Range { base, tips: vec![tip.id()] });
+                }
+            }
+        }
+        if !remotes.insert(remote.to_string()) {
+            continue;
+        }
+        ranges.push(Range { base: held, tips: others.clone() });
+        for from in &before.pulls {
+            let from = if from.is_empty() { own.as_str() } else { from.as_str() };
+            if from != "." && from != remote {
+                budget.miss(format!("commits from {from}"));
+            }
+        }
+        for name in before.names.iter().filter(|_| before.fetched) {
+            if repo.find_reference(&format!("refs/remotes/{name}")).is_ok() && !name.starts_with(&format!("{remote}/")) {
+                budget.miss(format!("commits from {name}"));
+            }
+        }
+    }
     let files = range_files(&repo, &ranges, Some(MAX_RANGE_COMMITS), &mut budget)?;
     Ok(budget.into_collected(files, "push"))
+}
+
+/// The commit each checkout of the repository is on: a detached one is on no
+/// branch. A linked worktree whose folder is gone has nothing to push from.
+fn worktree_heads(repo: &Repository) -> Vec<Oid> {
+    let Ok(main) = history(repo) else { return Vec::new() };
+    let names: Vec<String> = main
+        .worktrees()
+        .map(|w| w.iter().filter_map(|n| n.ok().flatten()).map(String::from).collect())
+        .unwrap_or_default();
+    let linked = names.iter().filter_map(|n| Repository::open_from_worktree(&main.find_worktree(n).ok()?).ok());
+    let mut heads: Vec<Oid> = linked.filter_map(|r| head_commit(&r).ok().flatten()).collect();
+    heads.extend(head_commit(&main).ok().flatten());
+    heads
 }
 
 /// The merge base of HEAD with `base` (resolved like the PR it opens:
@@ -1968,18 +2188,19 @@ fn pr_merge_base(repo: &Repository, base: &str, head: Oid) -> Option<Oid> {
     refs.push(base.to_string());
     refs.iter()
         .find_map(|r| repo.revparse_single(r).ok().and_then(|o| o.peel_to_commit().ok()))
-        .and_then(|c| repo.merge_base(c.id(), head).ok())
+        .and_then(|c| merge_base(repo, c.id(), head))
 }
 
 /// The commits a pull request from HEAD onto `base` contains.
 pub fn pr_files(path: &Path, base: &str) -> AppResult<Collected> {
     let repo = crate::git_ops::open_repo(path)?;
-    let Some(head) = repo.head().ok().and_then(|h| h.target()) else {
+    let Some(head) = head_commit(&repo)? else {
         return Ok(Budget::new().into_collected(Vec::new(), "pr"));
     };
     let mb = pr_merge_base(&repo, base, head).or_else(|| push_base(&repo, head));
     let mut budget = Budget::new();
-    let files = range_files(&repo, &[(base_or_unpushed(mb), head)], Some(MAX_RANGE_COMMITS), &mut budget)?;
+    let range = Range { base: base_or_unpushed(mb), tips: vec![head] };
+    let files = range_files(&repo, &[range], Some(MAX_RANGE_COMMITS), &mut budget)?;
     Ok(budget.into_collected(files, "pr"))
 }
 
@@ -1989,14 +2210,14 @@ pub fn pr_files(path: &Path, base: &str) -> AppResult<Collected> {
 /// and removed again is still found. An error when no merge base resolves.
 pub fn branch_files(path: &Path, base: &str) -> AppResult<Collected> {
     let repo = crate::git_ops::open_repo(path)?;
-    let Some(head) = repo.head().ok().and_then(|h| h.target()) else {
+    let Some(head) = head_commit(&repo)? else {
         return Ok(Budget::new().into_collected(Vec::new(), "history"));
     };
-    let Some(mb) = crate::collisions::resolve_merge_base(&repo, head, base) else {
+    let Some(mb) = crate::collisions::resolve_merge_base(&history(&repo)?, head, base) else {
         return Err(AppError::Other(format!("secret scan: this branch shares no history with {base}")));
     };
     let mut budget = Budget::new();
-    let files = if mb == head { Vec::new() } else { range_files(&repo, &[(RangeBase::After(mb), head)], None, &mut budget)? };
+    let files = range_files(&repo, &[Range { base: RangeBase::After(mb), tips: vec![head] }], None, &mut budget)?;
     Ok(budget.into_collected(files, "history"))
 }
 
@@ -2007,12 +2228,12 @@ pub fn branch_files(path: &Path, base: &str) -> AppResult<Collected> {
 pub fn worktree_files(path: &Path, base: Option<&str>) -> AppResult<Collected> {
     let repo = crate::git_ops::open_repo(path)?;
     let mut budget = Budget::new();
-    let head = repo.head().ok().and_then(|h| h.target());
+    let head = head_commit(&repo)?;
     let mut files = match head {
         Some(h) => {
             let mb = base.and_then(|b| pr_merge_base(&repo, b, h)).or_else(|| push_base(&repo, h));
-            // HEAD's own commits only when they aren't on the base already.
-            if mb == Some(h) { Vec::new() } else { range_files(&repo, &[(base_or_unpushed(mb), h)], Some(MAX_RANGE_COMMITS), &mut budget)? }
+            let range = Range { base: base_or_unpushed(mb), tips: vec![h] };
+            range_files(&repo, &[range], Some(MAX_RANGE_COMMITS), &mut budget)?
         }
         None => Vec::new(),
     };
@@ -2061,6 +2282,32 @@ pub struct ShellPlan {
     pub push_to: Vec<PushTarget>,
     /// A `gh pr create`, with its `--base`/`-B` when given.
     pub pr: Option<Option<String>>,
+    /// What the parts before the last of these can change about them.
+    pub before: Before,
+}
+
+/// What the parts of a command before its push can change about what the
+/// push sends: the scan reads the repository before any of them runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Before {
+    /// One can move a branch or switch to another (`merge`, `checkout`,
+    /// `rebase`, `reset`…): what is sent may be any local branch's.
+    pub moves: bool,
+    /// The words those parts name commits with (`merge topic`).
+    pub names: Vec<String>,
+    /// Branches and tags made at HEAD, or at the revision named with them:
+    /// `checkout -b topic`, `tag v1 a1b2c3`.
+    pub made: Vec<(String, Option<String>)>,
+    /// Folders gone into (`cd`, `git -C`), from the workspace.
+    pub dirs: Vec<PathBuf>,
+    /// Remotes commits are brought in from (`pull fork main`), `""` for the
+    /// branch's own.
+    pub pulls: Vec<String>,
+    /// A `git fetch` ran, so `fork/main` may name commits that aren't here yet.
+    pub fetched: bool,
+    /// One can't be followed: a folder in a variable, a patch applied with
+    /// `git am`. The scan is partial.
+    pub unread: bool,
 }
 
 impl ShellPlan {
@@ -2074,8 +2321,11 @@ impl ShellPlan {
 /// HEAD:release` is `{ remote: "origin", src: "HEAD", dst: "release" }`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PushTarget {
+    /// `""` for the branch's own remote (`git push --tags`).
     pub remote: String,
-    /// The refspec's source, `None` with no refspec (the current branch).
+    /// The refspec's source, `None` with no refspec (the current branch),
+    /// `""` for a deletion (`:old`, `--delete old`), a glob for `--all`,
+    /// `--tags` and `--mirror`.
     pub src: Option<String>,
     /// The refspec's destination when it has one (`src:dst`); otherwise the
     /// source's name.
@@ -2094,40 +2344,45 @@ const PUSH_FLAG_OPTIONS: [&str; 23] = [
     "verify", "follow-tags", "signed", "atomic", "ipv4", "ipv6",
 ];
 
-/// The value-taking option a long option's name (`rep` in `--rep=fork`)
-/// stands for, abbreviations included as git reads them; `None` for a flag,
-/// an unknown name or an ambiguous abbreviation.
-fn push_value_option(name: &str) -> Option<&'static str> {
-    if let Some(o) = PUSH_VALUE_OPTIONS.into_iter().find(|o| *o == name) {
+/// The option a long option's name (`rep` in `--rep=fork`) stands for,
+/// abbreviations included as git reads them; `None` for an unknown name or an
+/// ambiguous abbreviation.
+fn push_option(name: &str) -> Option<&'static str> {
+    let all = || PUSH_VALUE_OPTIONS.into_iter().chain(PUSH_FLAG_OPTIONS);
+    if let Some(o) = all().find(|o| *o == name) {
         return Some(o);
     }
-    if name.is_empty() || PUSH_FLAG_OPTIONS.contains(&name) {
-        return None;
-    }
-    let mut named = PUSH_VALUE_OPTIONS.into_iter().chain(PUSH_FLAG_OPTIONS).filter(|o| o.starts_with(name));
+    let mut named = all().filter(|o| !name.is_empty() && o.starts_with(name));
     match (named.next(), named.next()) {
-        (Some(o), None) if PUSH_VALUE_OPTIONS.contains(&o) => Some(o),
+        (Some(o), None) => Some(o),
         _ => None,
     }
 }
 
+/// A source no ref can have, for a push whose refspecs can't be told.
+const UNTOLD: &str = "{}";
+
+/// How a command spells the branch it is on, for the shell to fill in.
+static CURRENT_BRANCH: LazyLock<Regex> = LazyLock::new(|| {
+    let git = r"\s*git\s+(?:branch\s+--show-current|rev-parse\s+--abbrev-ref\s+HEAD|symbolic-ref\s+(?:-q\s+)?--short\s+HEAD)\s*";
+    Regex::new(&format!(r"\$\({git}\)|`{git}`")).unwrap()
+});
+
 /// The targets of `git push`'s arguments (after `push`), or none when it
-/// names no remote. Options are skipped, those that take a value with it.
-/// As in git, a positional repository is the remote and `--repo` only counts
-/// without one (#1883, #1887): `git push --repo=fork origin feat` goes to
-/// origin.
-fn push_targets(args: &[&str]) -> Vec<PushTarget> {
-    fn unquote<'a>(a: &&'a str) -> &'a str {
-        a.trim_matches(['\'', '"'])
-    }
-    let mut positional = Vec::new();
+/// names neither a remote nor what to send. Options are skipped, those that
+/// take a value with it. As in git, a positional repository is the remote and
+/// `--repo` only counts without one (#1883, #1887): `git push --repo=fork
+/// origin feat` goes to origin. `fed` when `xargs` adds arguments of its own.
+fn push_targets(args: &[&str], fed: bool) -> Vec<PushTarget> {
+    let mut positional: Vec<&str> = Vec::new();
     let mut repo_opt = None;
+    let mut deletes = false;
+    let mut globs = Vec::new();
     let mut i = 0;
-    while i < args.len() {
-        let t = unquote(&args[i]);
+    while let Some(&t) = args.get(i) {
         i += 1;
         if t == "--" {
-            positional.extend(args[i..].iter().map(unquote));
+            positional.extend(&args[i..]);
             break;
         }
         if let Some(long) = t.strip_prefix("--") {
@@ -2135,43 +2390,73 @@ fn push_targets(args: &[&str]) -> Vec<PushTarget> {
                 Some((n, v)) => (n, Some(v)),
                 None => (long, None),
             };
-            let Some(opt) = push_value_option(name) else { continue };
-            let value = attached.or_else(|| {
-                i += 1;
-                args.get(i - 1).map(unquote)
-            });
-            if opt == "repo" {
-                repo_opt = value;
+            match push_option(name) {
+                Some("delete") => deletes = true,
+                Some("all" | "branches") => globs.push("refs/heads/*"),
+                Some("mirror") => globs.push("refs/*"),
+                Some("tags") => globs.push("refs/tags/*"),
+                Some(opt) if PUSH_VALUE_OPTIONS.contains(&opt) => {
+                    let value = attached.or_else(|| {
+                        i += 1;
+                        args.get(i - 1).copied()
+                    });
+                    if opt == "repo" {
+                        repo_opt = value;
+                    }
+                }
+                _ => {}
             }
         } else if let Some(short) = t.strip_prefix('-') {
             // A cluster of short flags (`-fu`); `-o` takes the rest of it as
             // its value, or the next argument when it ends the cluster.
-            if short.find('o').is_some_and(|at| at + 1 == short.len()) {
-                i += 1;
-            }
-        } else if !t.contains(['<', '>']) {
+            let flags = short.split('o').next().unwrap_or(short);
+            deletes |= flags.contains('d');
+            i += usize::from(flags.len() + 1 == short.len());
+        } else {
             positional.push(t);
         }
     }
+    // `--no-delete` takes `--delete` back.
+    deletes &= !args.iter().any(|a| a.starts_with("--no-d"));
     let (remote, refspecs) = match positional.split_first() {
         Some((r, rest)) => (Some(*r), rest),
         None => (repo_opt, &[][..]),
     };
-    let Some(remote) = remote.filter(|r| !r.is_empty()) else { return Vec::new() };
-    if refspecs.is_empty() {
-        return vec![PushTarget { remote: remote.to_string(), src: None, dst: None }];
+    let remote = remote.filter(|r| !r.is_empty());
+    let to = |src: Option<&str>, dst: Option<&str>| PushTarget {
+        remote: remote.unwrap_or_default().to_string(),
+        src: src.map(str::to_string),
+        dst: dst.map(str::to_string),
+    };
+    let mut out: Vec<PushTarget> = globs.into_iter().map(|g| to(Some(g), None)).collect();
+    // The shell fills it in: it may bring refspecs with it.
+    if fed || remote.is_some_and(|r| r.contains(['$', '`', '{', '*'])) {
+        let mut any = to(Some(UNTOLD), None);
+        if remote.is_none() {
+            any.remote = UNTOLD.into();
+        }
+        out.push(any);
     }
-    refspecs
-        .iter()
-        .map(|spec| {
-            let spec = spec.strip_prefix('+').unwrap_or(spec);
-            let (src, dst) = match spec.split_once(':') {
-                Some((s, d)) => (s, Some(d.to_string()).filter(|d| !d.is_empty())),
-                None => (spec, None),
-            };
-            PushTarget { remote: remote.to_string(), src: Some(src.to_string()), dst }
-        })
-        .collect()
+    if refspecs.is_empty() {
+        out.extend(remote.map(|_| to(None, None)));
+    }
+    let mut specs = refspecs.iter();
+    while let Some(spec) = specs.next() {
+        let spec = CURRENT_BRANCH.replace_all(spec.strip_prefix('+').unwrap_or(spec), "HEAD");
+        // `tag v1` is `refs/tags/v1`.
+        if let Some(name) = (spec == "tag").then(|| specs.next()).flatten() {
+            out.push(to(Some(&format!("refs/tags/{name}")), None));
+            continue;
+        }
+        // git splits on the last colon.
+        out.push(match spec.rsplit_once(':') {
+            // Whatever the shell fills in, it is deleted.
+            _ if deletes => to(Some(""), Some(if filled_in(&spec) { UNTOLD } else { &spec })),
+            Some((src, dst)) => to(Some(src), Some(dst).filter(|d| !d.is_empty())),
+            None => to(Some(&spec), None),
+        });
+    }
+    out
 }
 
 /// `git` or a path to it (`/usr/bin/git`).
@@ -2195,77 +2480,478 @@ fn git_subcommand<'a>(rest: &[&'a str]) -> Option<(&'a str, usize)> {
     None
 }
 
+/// Git subcommands that leave every branch, and the one HEAD is on, where
+/// they were. `commit` adds to HEAD only what the commit scan reads, and
+/// what a merge in progress brings ([`shell_push_files`]).
+const KEEPS_BRANCHES: [&str; 41] = [
+    "add", "archive", "blame", "cat-file", "check-ignore", "clean", "commit", "config", "count-objects", "describe",
+    "diff", "for-each-ref", "fsck", "gc", "grep", "help", "init", "lfs", "log", "ls-files", "ls-remote", "ls-tree",
+    "maintenance", "merge-base", "mv", "notes", "push", "reflog", "remote", "rev-list", "rev-parse", "rm", "shortlog",
+    "show", "show-ref", "stage", "status", "submodule", "var", "version", "whatchanged",
+];
+
+/// Whether `git <sub> <args>` leaves every branch, and the one HEAD is on,
+/// where they were. A name it doesn't know, such as an alias, may not.
+fn keeps_branches(sub: &str, args: &[&str]) -> bool {
+    let starts = |flags: &[&str]| args.iter().any(|a| flags.iter().any(|f| a.starts_with(f)));
+    let short = |letters: &[char]| args.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains(letters));
+    let first = args.iter().find(|a| !a.starts_with('-') || **a == "--").copied();
+    match sub {
+        // Listing, deleting and setting an upstream.
+        "branch" => {
+            !short(&['f', 'm', 'M', 'c', 'C'])
+                && !starts(&["--forc", "--mo", "--cop"])
+                && (args.is_empty() || short(&['d', 'D', 'l', 'a', 'r', 'v', 'u']) || starts(&["--"]))
+        }
+        "tag" => first.is_none() || short(&['d', 'l', 'n', 'v']) || starts(&["--delete", "--list", "--verify"]),
+        // Putting files back.
+        "checkout" => matches!(first, Some("--" | ".")),
+        "restore" => !starts(&["-s", "--so"]),
+        "reset" => matches!(first, None | Some("HEAD" | "--")),
+        "stash" => first != Some("branch"),
+        "symbolic-ref" => args.iter().filter(|a| !a.starts_with('-')).count() < 2 && !starts(&["-d", "--d"]),
+        "worktree" => first != Some("add"),
+        _ => KEEPS_BRANCHES.contains(&sub),
+    }
+}
+
+/// The branch or tag `git <sub> <args>` makes, and the revision it starts at
+/// when it names one: `checkout -b topic`, `switch -c topic main`,
+/// `branch topic`, `tag -m "…" v1`.
+fn made_branch(sub: &str, args: &[&str]) -> Option<(String, Option<String>)> {
+    let mut makes = matches!(sub, "branch" | "tag");
+    let mut names = Vec::new();
+    let mut it = args.iter().copied();
+    while let Some(a) = it.next() {
+        match (sub, a) {
+            ("checkout", "-b" | "-B") | ("switch", "-c" | "-C" | "--create" | "--force-create") => makes = true,
+            ("tag", "-m" | "-am" | "-sm" | "-F" | "-u" | "--message" | "--file" | "--local-user") => {
+                it.next();
+            }
+            ("tag", "-a" | "-s" | "-f" | "--annotate" | "--sign" | "--force") => {}
+            ("tag", a) if a.starts_with("--message=") => {}
+            (_, "-q" | "--quiet" | "--track" | "-t" | "--no-track") => {}
+            (_, a) if a.starts_with('-') || filled_in(a) => return None,
+            (_, a) => names.push(a.to_string()),
+        }
+    }
+    let mut names = names.into_iter();
+    match (makes, names.next(), names.next(), names.next()) {
+        (true, Some(name), start, None) => Some((name, start)),
+        _ => None,
+    }
+}
+
+/// `git pull`'s and `git fetch`'s options that take the next word.
+const FETCH_VALUE_OPTIONS: [&str; 14] = [
+    "-s", "-X", "-j", "-o", "--strategy", "--strategy-option", "--jobs", "--server-option", "--depth", "--deepen",
+    "--shallow-since", "--shallow-exclude", "--refmap", "--upload-pack",
+];
+
+/// Words of the shell's own before the command it runs.
+const SHELL_LEADS: [&str; 13] =
+    ["{", "!", "if", "then", "elif", "else", "while", "until", "do", "time", "builtin", "command", "exec"];
+
+/// Where the command `words` run is among them, past the shell's own words
+/// and assignments.
+fn program(words: &[&str]) -> Option<usize> {
+    let assigns = |w: &str| w.split_once('=').is_some_and(|(n, _)| n.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric()));
+    words.iter().position(|w| !SHELL_LEADS.contains(w) && !assigns(w))
+}
+
+/// How many folders one command can go into before the scan stops following.
+const MAX_DIRS: usize = 32;
+
+/// Reads the parts of a command for what each can change about a later push.
+#[derive(Default)]
+struct Moves {
+    before: Before,
+    /// Where the shell stands, from the workspace; `None` once that can't be
+    /// told (`cd -`).
+    cwd: Option<PathBuf>,
+    /// Remotes fetched from, for a later `FETCH_HEAD`.
+    fetches: Vec<String>,
+}
+
+impl Moves {
+    fn read(&mut self, words: &[&str]) {
+        for dir in words.iter().filter_map(|w| w.strip_prefix("GIT_DIR=")) {
+            self.go(self.cwd.clone(), dir);
+        }
+        let mut run = words[program(words).unwrap_or(words.len())..].iter().copied();
+        match run.next() {
+            Some("cd" | "chdir" | "pushd") => {
+                self.cwd = match run.find(|w| !w.starts_with('-') || *w == "-") {
+                    Some("-") => None,
+                    dir => self.go(self.cwd.clone(), dir.unwrap_or("~")),
+                };
+            }
+            Some("popd") => self.cwd = None,
+            _ => {}
+        }
+        if let Some(at) = words.iter().position(|t| is_bin(t, "gh")) {
+            self.before.moves |= matches!(words[at + 1..], ["pr", "checkout", ..] | ["repo", "sync", ..]);
+        }
+        if let Some(at) = words.iter().position(|t| is_bin(t, "git")) {
+            self.git(&words[at + 1..], fed(&words[..at]));
+        }
+    }
+
+    /// Goes into `dir` from `from`: where that is.
+    fn go(&mut self, from: Option<PathBuf>, dir: &str) -> Option<PathBuf> {
+        const HERE: [&str; 4] = ["$PWD", "${PWD}", "$(pwd)", "`pwd`"];
+        const TOP: [&str; 2] = ["$(git rev-parse --show-toplevel)", "`git rev-parse --show-toplevel`"];
+        let after = |spelled: &[&str]| {
+            let rest = spelled.iter().find_map(|s| dir.strip_prefix(s))?;
+            (rest.is_empty() || rest.starts_with('/')).then(|| rest.trim_start_matches('/'))
+        };
+        let (from, dir) = match (after(&HERE), after(&TOP)) {
+            (Some(rest), _) => (from, rest),
+            (_, Some(rest)) => (Some(PathBuf::new()), rest),
+            _ => (from, dir),
+        };
+        if filled_in(dir) || self.before.dirs.len() == MAX_DIRS {
+            self.before.unread = true;
+            return None;
+        }
+        let dir = PathBuf::from(crate::commands::expand_tilde(dir));
+        let at = if dir.is_absolute() { Some(dir) } else { from.map(|f| f.join(dir)) };
+        match &at {
+            Some(at) => self.before.dirs.push(at.clone()),
+            None => self.before.moves = true,
+        }
+        at
+    }
+
+    fn git(&mut self, rest: &[&str], fed: bool) {
+        let Some((sub, si)) = git_subcommand(rest) else { return };
+        let mut at = self.cwd.clone();
+        for (i, t) in rest[..si].iter().enumerate() {
+            let next = rest.get(i + 1).copied().unwrap_or_default();
+            match t.split_once('=') {
+                _ if *t == "-C" => at = self.go(at, next),
+                _ if *t == "--git-dir" => drop(self.go(at.clone(), next)),
+                Some(("--git-dir", dir)) => drop(self.go(at.clone(), dir)),
+                _ => {}
+            }
+        }
+        let args = &rest[si + 1..];
+        let before = &mut self.before;
+        if matches!(sub, "pull" | "fetch") {
+            let mut words = Vec::new();
+            let mut it = args.iter();
+            while let Some(a) = it.next() {
+                if FETCH_VALUE_OPTIONS.contains(a) {
+                    it.next();
+                } else if !a.starts_with('-') {
+                    words.push(a.to_string());
+                }
+            }
+            let mut words = words.into_iter();
+            let from = words.next().unwrap_or_default();
+            let refs: Vec<String> = words.collect();
+            // A plain fetch moves remote-tracking refs only.
+            if sub == "fetch" && !refs.iter().any(|r| r.contains(':')) {
+                before.fetched = true;
+                self.fetches.push(from);
+                return;
+            }
+            before.moves = true;
+            before.names.extend(refs);
+            before.pulls.push(from);
+            return;
+        }
+        if keeps_branches(sub, args) {
+            before.fetched |= sub == "remote" && args.first() == Some(&"update");
+            return;
+        }
+        before.unread |= sub == "am" || fed;
+        if let Some((name, start)) = made_branch(sub, args) {
+            before.names.extend(start.clone());
+            before.made.push((name, start));
+            return;
+        }
+        before.moves = true;
+        for a in args {
+            let name = if a.starts_with('-') { a.split_once('=').map_or("", |(_, v)| v) } else { a };
+            if name == "FETCH_HEAD" {
+                before.pulls.append(&mut self.fetches);
+            } else if !name.is_empty() {
+                before.names.push(name.to_string());
+            }
+        }
+    }
+}
+
+/// Whether `xargs` or `parallel`, among the words before a command, gives it
+/// arguments the text doesn't show.
+fn fed(lead: &[&str]) -> bool {
+    lead.iter().any(|t| is_bin(t, "xargs") || is_bin(t, "parallel"))
+}
+
+/// One simple command of a shell line, its words as the command gets them.
+struct Part {
+    words: Vec<String>,
+    /// `false` for the start of a quoted text, up to its first separator:
+    /// it may only be text, so it counts for what it could move and never as
+    /// a commit, a push or a pull request.
+    sends: bool,
+}
+
+/// How many quoted texts inside one another are read.
+const MAX_QUOTED: usize = 8;
+
+/// Where the words of a git or gh command are only text to it (a message, a
+/// title, a body): from its subcommand on. `None` for any other command,
+/// which may run a text it is given.
+fn text_from(words: &[&str]) -> Option<usize> {
+    let at = program(words)?;
+    let rest = &words[at + 1..];
+    if is_bin(words[at], "gh") {
+        return matches!(rest.first(), Some(&("pr" | "issue" | "release"))).then_some(at + 2);
+    }
+    let (sub, si) = git_subcommand(rest).filter(|_| is_bin(words[at], "git"))?;
+    matches!(sub, "commit" | "tag" | "merge" | "notes" | "stash").then_some(at + si + 2)
+}
+
+/// The simple commands of `text`, in order, read as bash words
+/// (`chat_engine::command_words`): quotes keep a separator in its word, and a
+/// redirection is no argument, however it is written. A quoted text or a
+/// `$(…)` may run commands of its own (`bash -c "npm test; git push"`), so
+/// what it holds is read as parts before the one it is in; a message given
+/// to git or gh is only text ([`text_from`]).
+fn shell_parts(text: &str, sends: bool, depth: usize, out: &mut Vec<Part>) {
+    let deepest = depth == MAX_QUOTED;
+    let (text, bodies) = if deepest { (unquoted(text), Vec::new()) } else { lift_heredocs(text) };
+    // `<(…)` runs its commands as `$(…)` does; the word reader skips it.
+    let words = crate::chat_engine::command_words(&text.replace("<(", "$(").replace(">(", "$("));
+    for seg in words.chunk_by(|a, b| a.segment == b.segment) {
+        let argument = |w: &crate::chat_engine::CommandWord| !w.redirect && w.role != crate::chat_engine::WordRole::Data;
+        let own: Vec<&str> = seg.iter().filter(|w| argument(w)).map(|w| w.word.as_str()).collect();
+        let text_from = text_from(&own).unwrap_or(usize::MAX);
+        // `eval` and `echo` put their words back together.
+        let says = program(&own).filter(|&i| matches!(own[i], "eval" | "echo" | "printf"));
+        let read = |text: &str, out: &mut Vec<Part>| {
+            if deepest || !text.contains(char::is_whitespace) {
+                return;
+            }
+            let inner = text.replace("$(", " ").replace('`', " ");
+            let (head, rest) = inner.split_at(inner.find([';', '|', '&', '\n']).unwrap_or(inner.len()));
+            shell_parts(head, false, depth + 1, out);
+            shell_parts(rest, sends, depth + 1, out);
+        };
+        if let Some(i) = says {
+            read(&own[i + 1..].join(" "), out);
+        }
+        let mut at = 0;
+        for w in seg {
+            let message = argument(w) && at >= text_from;
+            at += usize::from(argument(w));
+            let marks = w.word.split(MARK).skip(1).step_by(2).filter_map(|n| n.parse::<usize>().ok());
+            for (n, body) in marks.filter_map(|n| Some((n, bodies.get(n)?))) {
+                let to_git = if argument(w) { message && in_cat(&w.word, n) } else { body.alone && text_from != usize::MAX };
+                if !(to_git && body.only_text) {
+                    shell_parts(&body.text, sends, depth + 1, out);
+                }
+            }
+            if !(argument(w) && (says.is_some() || message && !w.unmodeled)) {
+                read(&w.word, out);
+            }
+        }
+        out.push(Part { words: own.into_iter().map(str::to_string).collect(), sends });
+    }
+}
+
+/// `text` with every mark that can hide a separator (a quote, an expansion,
+/// a comment, a here-document) blanked out, so each one in it counts.
+fn unquoted(text: &str) -> String {
+    text.replace(['\'', '"', '`', '$', '\\', '#'], " ").replace("<<", " ")
+}
+
+/// What stands for a lifted here-document in its command: its number between
+/// two of these.
+const MARK: char = '\u{1}';
+
+/// A here-document's body, lifted out of a command.
+struct HereDoc {
+    text: String,
+    /// Nothing in it runs, and nothing else on its line gets it: it is the
+    /// line's only one, bash expands nothing in it (its delimiter is quoted,
+    /// or it holds no expansion) and no pipe follows.
+    only_text: bool,
+    /// The line it opens on is one command.
+    alone: bool,
+}
+
+/// Whether `word` holds here-document `n` as `$(cat <<…)`, the way to write a
+/// long message.
+fn in_cat(word: &str, n: usize) -> bool {
+    let before = word.find(&format!("{MARK}{n}{MARK}")).map_or("", |i| &word[..i]);
+    before.rfind("<<").is_some_and(|i| before[..i].trim_end().ends_with("$(cat"))
+}
+
+/// `text` with the body of each here-document replaced by a mark, and the
+/// bodies: a quote or a paren in one, such as an apostrophe in a commit
+/// message, would otherwise be read as the shell's.
+fn lift_heredocs(text: &str) -> (String, Vec<HereDoc>) {
+    static OPENS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?:^|[^<])<<-?[ \t]*(?:'([^']+)'|"([^"]+)"|\\([\w.+-]+)|([\w.+-]+))"#).unwrap());
+    if !text.contains("<<") {
+        return (text.to_string(), Vec::new());
+    }
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut at: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    for (i, l) in lines.iter().enumerate() {
+        at.entry(l.trim_start_matches('\t')).or_default().push(i);
+    }
+    let (mut out, mut bodies) = (Vec::new(), Vec::new());
+    let mut i = 0;
+    while let Some(line) = lines.get(i) {
+        out.push(line.to_string());
+        i += 1;
+        let only = line.matches("<<").count() == 1;
+        let separates = |s: &str| s.contains([';', '|', '&']);
+        let alone = !separates(line);
+        for c in OPENS.captures_iter(line) {
+            let Some(delimiter) = (1..5).find_map(|n| c.get(n)) else { continue };
+            // `"… <<EOF"`: in quotes, it opens nothing.
+            if c.get(4).is_some() && line[delimiter.end()..].starts_with(['"', '\'']) {
+                continue;
+            }
+            let ends = at.get(delimiter.as_str()).map(Vec::as_slice).unwrap_or_default();
+            let end = ends.get(ends.partition_point(|&e| e < i)).copied();
+            let body = lines[i..end.unwrap_or(lines.len())].join("\n");
+            out.push(format!("{MARK}{}{MARK}", bodies.len()));
+            bodies.push(HereDoc {
+                only_text: only && end.is_some() && (c.get(4).is_none() || !filled_in(&body)) && !separates(&line[delimiter.end()..]),
+                alone,
+                // One that never ends may not be one: every separator counts.
+                text: if end.is_some() { body } else { unquoted(&body) },
+            });
+            out.extend(end.map(|e| lines[e].to_string()));
+            i = end.map_or(lines.len(), |e| e + 1);
+        }
+    }
+    (out.join("\n"), bodies)
+}
+
 /// The [`ShellPlan`] of `command`, or `None` when it neither commits, pushes
-/// nor opens a pull request. Each shell segment (split on `;`, `|`, `&` and
-/// newlines, like `chat_engine::dangerous_command`) is read on its own; a
-/// `git add` in any segment makes a commit cover uncommitted changes. A
-/// heuristic over the text, not a shell parser: it errs towards scanning.
+/// nor opens a pull request. Continued lines are joined first
+/// (`chat_engine::bash_joined`), then each simple command is read on its own
+/// ([`shell_parts`]); a `git add` in any of them makes a commit cover
+/// uncommitted changes, and what the ones before the last push, commit or
+/// pull request can change is kept with them ([`Before`]; in a loop or a
+/// function, what any of them can). A heuristic over the text, not a shell parser: it errs
+/// towards scanning.
 pub fn shell_plan(command: &str) -> Option<ShellPlan> {
+    let joined = crate::chat_engine::bash_joined(command);
+    let text = joined.as_deref().unwrap_or(command);
+    let mut parts = Vec::new();
+    shell_parts(text, true, 0, &mut parts);
+    // What is left is in single quotes, for another shell to join, or where
+    // the join can't be followed: it is read joined as well.
+    if text.contains("\\\n") {
+        shell_parts(&text.replace("\\\n", ""), true, 0, &mut parts);
+    }
+    let parts: Vec<(Vec<&str>, bool)> = parts.iter().map(|p| (p.words.iter().map(String::as_str).collect(), p.sends)).collect();
     let mut plan = ShellPlan::default();
     let (mut commits, mut stages) = (false, false);
-    for seg in command.split([';', '|', '&', '\n']) {
-        let tokens: Vec<&str> = seg.split_whitespace().collect();
+    let mut last = None;
+    for (n, (tokens, sends)) in parts.iter().enumerate() {
         if let Some(gi) = tokens.iter().position(|t| is_bin(t, "git")) {
             let rest = &tokens[gi + 1..];
             match git_subcommand(rest) {
-                Some(("commit", si)) => {
+                Some(("add" | "stage", _)) => stages = true,
+                Some(("commit", si)) if *sends => {
                     commits = true;
+                    last = Some(n);
                     stages |= rest[si + 1..].iter().any(|t| {
                         *t == "--all" || (t.starts_with('-') && !t.starts_with("--") && t.contains('a'))
                     });
                 }
-                Some(("add" | "stage", _)) => stages = true,
-                Some(("push", si)) => {
-                    let targets = push_targets(&rest[si + 1..]);
-                    if targets.is_empty() {
-                        plan.push = true;
-                    }
+                Some(("push", si)) if *sends => {
+                    let targets = push_targets(&rest[si + 1..], fed(&tokens[..gi]));
+                    plan.push |= targets.iter().all(|t| t.remote.is_empty());
                     plan.push_to.extend(targets);
+                    last = Some(n);
                 }
                 _ => {}
             }
         }
         if let Some(hi) = tokens.iter().position(|t| is_bin(t, "gh")) {
-            if tokens.get(hi + 1) == Some(&"pr") && tokens.get(hi + 2) == Some(&"create") {
+            if *sends && tokens.get(hi + 1) == Some(&"pr") && tokens.get(hi + 2) == Some(&"create") {
                 let args = &tokens[hi + 3..];
                 let base = args.iter().enumerate().find_map(|(i, t)| match *t {
                     "--base" | "-B" => args.get(i + 1).map(|b| b.to_string()),
                     _ => t.strip_prefix("--base=").map(str::to_string),
                 });
                 plan.pr = Some(base.filter(|b| !b.is_empty()));
+                last = Some(n);
             }
         }
     }
+    let last = last?;
     if commits {
         plan.commit = Some(stages);
     }
-    (plan != ShellPlan::default()).then_some(plan)
+    // In a loop or a function, a later part can run before the push.
+    let looped = text.contains("()") || parts.iter().any(|(w, _)| w.iter().take(3).any(|t| matches!(*t, "for" | "while" | "until" | "function")));
+    let mut moves = Moves { cwd: Some(PathBuf::new()), ..Moves::default() };
+    for (words, _) in parts.iter().take(if looped { parts.len() } else { last + 1 }) {
+        moves.read(words);
+    }
+    plan.before = moves.before;
+    Some(plan)
+}
+
+/// The checkouts `dirs` (folders a command goes into) add to the
+/// workspace's, and whether the shell may be in one this can't name: a folder
+/// that isn't there (yet), or a path from where the shell stands, which may
+/// not be the workspace.
+fn places(path: &Path, dirs: &[PathBuf]) -> AppResult<(Vec<PathBuf>, bool)> {
+    let mut places = vec![path.to_path_buf()];
+    let mut left = false;
+    if dirs.is_empty() {
+        return Ok((places, left));
+    }
+    let here = crate::git_ops::open_repo(path)?;
+    for dir in dirs {
+        let there = Repository::discover(path.join(dir)).ok();
+        if there.as_ref().is_some_and(|r| r.path() == here.path()) {
+            continue;
+        }
+        left |= there.is_none() || dir.is_relative();
+        let at = there.map(|r| r.workdir().unwrap_or(r.path()).to_path_buf());
+        places.extend(at.filter(|at| !places.contains(at)));
+    }
+    Ok((places, left))
 }
 
 /// Everything `plan` would send out of `path`, as one scan: the staged diff
 /// (or every uncommitted change) for a commit, the unpushed commits for a
 /// push, and the pull request's commits for `gh pr create` (onto its
-/// `--base`, else the repo's default branch).
+/// `--base`, else the repo's default branch). A command that goes into
+/// another checkout or repository is read there too.
 pub fn shell_files(path: &Path, plan: &ShellPlan) -> AppResult<Collected> {
+    let (places, left) = places(path, &plan.before.dirs)?;
     let mut parts = Vec::new();
-    match plan.commit {
-        Some(true) => parts.push(uncommitted_files(path)?),
-        Some(false) => parts.push(staged_files(path)?),
-        None => {}
-    }
-    if plan.push {
-        parts.push(shell_push_files(path, None)?);
-    }
-    for t in &plan.push_to {
-        parts.push(shell_push_files(path, Some(t))?);
-    }
-    if let Some(base) = &plan.pr {
-        match base.clone().or_else(|| crate::git_ops::repo_default_branch(path)) {
-            Some(b) => parts.push(pr_files(path, &b)?),
-            None => parts.push(shell_push_files(path, None)?),
+    for at in &places {
+        match plan.commit {
+            Some(true) => parts.push(uncommitted_files(at)?),
+            Some(false) => parts.push(staged_files(at)?),
+            None => {}
+        }
+        if plan.push || !plan.push_to.is_empty() || plan.pr.is_some() {
+            parts.push(shell_push_files(at, plan, left)?);
+        }
+        if let Some(base) = &plan.pr {
+            match base.clone().or_else(|| crate::git_ops::repo_default_branch(at)) {
+                Some(b) => parts.push(pr_files(at, &b)?),
+                None => parts.push(shell_push_files(at, &ShellPlan { push: true, ..ShellPlan::default() }, false)?),
+            }
         }
     }
-    let mut out = Collected { scope: "shell", ..Collected::default() };
+    let mut out = Collected { scope: "shell", partial: plan.before.unread, ..Collected::default() };
     for c in parts {
         out.files.extend(c.files);
         out.partial |= c.partial;
@@ -2293,9 +2979,8 @@ pub fn enforce(report: ScanReport, allow: Option<&str>) -> AppResult<()> {
 
 /// The commands' entry point: when the guard is on, collect with `collect`
 /// on a blocking thread, rescan, and block unless `allow_findings` matches
-/// the fresh fingerprint. A scan that can't read the repository never blocks
-/// an interactive action (the git command that follows reports the real
-/// problem); it is logged without any diff content.
+/// the fresh fingerprint. A scan that fails asks like one that finds
+/// something: nothing was checked.
 pub async fn guard<F>(allow_findings: Option<String>, collect: F) -> AppResult<()>
 where
     F: FnOnce() -> AppResult<Collected> + Send + 'static,
@@ -2306,10 +2991,11 @@ where
     }
 }
 
-/// The guard's scan of what `collect` gathers when the guard is on: `None`
-/// when it is off, or when the repository can't be read (logged without any
-/// diff content). The caller decides what a report that
-/// [`ScanReport::needs_confirmation`] means.
+/// The guard's scan of what `collect` gathers when the guard is on, `None`
+/// only when it is off. A scan that fails is logged without any diff content
+/// and is a partial report ([`ScanReport::unread`]), never a clean one. The
+/// caller decides what a report that [`ScanReport::needs_confirmation`]
+/// means.
 pub async fn guarded_scan<F>(collect: F) -> Option<ScanReport>
 where
     F: FnOnce() -> AppResult<Collected> + Send + 'static,
@@ -2324,13 +3010,10 @@ where
     })
     .await
     .unwrap_or_else(|e| Err(AppError::Other(format!("secret scan stopped: {e}"))));
-    match scanned {
-        Ok(report) => Some(report),
-        Err(e) => {
-            tracing::warn!("secret guard skipped: {e}");
-            None
-        }
-    }
+    Some(scanned.unwrap_or_else(|e| {
+        tracing::warn!("secret guard couldn't finish, so it asks: {e}");
+        ScanReport::unread()
+    }))
 }
 
 /// What the guard would say about a change, for a surface that shows it
@@ -2422,7 +3105,7 @@ pub struct SecretHold {
     /// Every finding, including those past the cap.
     #[serde(default)]
     pub total: usize,
-    /// The byte budget ran out: the rest of the change wasn't checked.
+    /// The scan couldn't finish: part of the change wasn't checked.
     #[serde(default)]
     pub partial: bool,
     /// The worktree couldn't be read at all: nothing was checked.
