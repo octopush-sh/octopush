@@ -176,18 +176,36 @@ pub fn note_output(entry: &mut Value, ok: bool, output: &str) {
 /// The test runners' own words in `output` say that none ran: a filter that
 /// matched nothing (`cargo test no_such_name` exits 0), or all skipped.
 fn ran_no_test(output: &str) -> bool {
-    // Counts of tests that ran, a passing Go package, and what is said of none.
-    static RAN: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?im)\b(\d+) (?:passed|passing|examples?)\b|^\W*(?:running|executed|ran|tests) (\d+)(?: tests?\b|$)").expect("test count pattern")
+    fn regex(pattern: &str) -> Regex {
+        Regex::new(pattern).expect("test output pattern")
+    }
+    // How many passed. The line that counts files or suites isn't read.
+    static PASSED: LazyLock<Regex> = LazyLock::new(|| {
+        regex(r"(?im)^\W*test (?:suites|files)\b.*$|\b(\d+) (?:tests? )?(?:passed|passing)\b|\bpass +(\d+)$|^\s*(\d+) pass$")
     });
-    static GO_RAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^ok\s+\S+\s+[^\[\n]*$").expect("go package pattern"));
+    // How many ran, the skipped ones too, and how many of those were skipped.
+    static RAN: LazyLock<Regex> =
+        LazyLock::new(|| regex(r"(?im)\b(\d+) examples?\b|^[\Wℹ]*(?:running|executed|ran|tests) (\d+)(?: tests?\b|$)"));
+    static SKIPPED: LazyLock<Regex> = LazyLock::new(|| regex(r"(?i)\bskipped=(\d+)|\b(\d+) (?:pending|tests? skipped)\b"));
+    static GO_RAN: LazyLock<Regex> = LazyLock::new(|| regex(r"(?m)^ok\s+\S+\s+(?:\(cached\)|\d[\d.]*s)[^\[\n]*$"));
     static NONE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\b\d+ (?:skipped|ignored|todo|pending|deselected)\b|\bno tests? (?:files?|found|ran|to run|executed)\b|\bno projects matched\b")
-            .expect("no test pattern")
+        regex(r"(?i)\b\d+ (?:tests? )?(?:skipped|ignored|todo|pending|deselected)\b|\bno tests? (?:files?|found|ran|to run|executed)\b|\bno projects matched\b|--- skip: ")
     });
-    let counts: Vec<bool> = RAN.captures_iter(output).filter_map(|c| c.get(1).or(c.get(2))).map(|n| n.as_str().chars().any(|d| d != '0')).collect();
-    let some = counts.contains(&true) || GO_RAN.is_match(output);
-    !some && (!counts.is_empty() || NONE.is_match(output))
+    let counts = |of: &Regex| -> Vec<u64> {
+        let first = |c: regex::Captures| c.iter().skip(1).flatten().next().map(|n| n.as_str().parse::<u32>().unwrap_or(u32::MAX).into());
+        of.captures_iter(output).filter_map(first).collect()
+    };
+    // `go test -v` names what it skipped.
+    let go = GO_RAN.is_match(output) && (output.contains("--- PASS: ") || !output.contains("--- SKIP: "));
+    let (passed, ran) = (counts(&PASSED), counts(&RAN));
+    if go || passed.iter().any(|n| *n > 0) {
+        return false;
+    }
+    match (&passed[..], &ran[..]) {
+        ([], []) => NONE.is_match(output),
+        ([], ran) => ran.iter().sum::<u64>() <= counts(&SKIPPED).iter().sum(),
+        _ => true,
+    }
 }
 
 /// An API stage's `run_command` result: its text-based `ok` stays the

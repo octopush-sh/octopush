@@ -917,11 +917,16 @@ fn output(to: &Word, scope: &Scope) -> Edits {
     if scope.outside(&to.text) || to.text.ends_with(".log") { Edits::No } else { Edits::Yes }
 }
 
-/// What a build or a test run leaves behind: removing it edits no source.
-fn left_over(path: &str) -> bool {
+/// A command that removes or moves only what a build or a test run leaves
+/// behind, or what is outside the worktree: it edits no source.
+fn left_over(words: &[Word], scope: &Scope) -> bool {
     const LEFT: &[&str] = &["dist", "build", "coverage", "target", "node_modules", ".cache", ".next", ".turbo", "tmp"];
-    let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
-    temporary(path) || LEFT.contains(&last) || last.ends_with(".log")
+    let left = |w: &Word| {
+        let last = w.text.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+        scope.outside(&w.text) || LEFT.contains(&last) || last.ends_with(".log")
+    };
+    let mut paths = words[1..].iter().filter(|w| !w.text.starts_with('-')).peekable();
+    matches!(words[0].bin().as_str(), "rm" | "mv" | "cp" | "rsync") && paths.peek().is_some() && paths.all(left)
 }
 
 // ─── What each command is ────────────────────────────────────────────────
@@ -1054,6 +1059,9 @@ fn settled(mut found: What, words: &[Word], place: Place, scope: &Scope) -> What
             value != "false" && flags.contains(&flag.to_ascii_lowercase().as_str())
         })
     };
+    if left_over(words, scope) {
+        found.edits = Edits::No;
+    }
     if found.maybe.len() < CLASSES.len() {
         if has(CHECKS_ONLY) {
             found.edits = Edits::No;
@@ -1192,10 +1200,7 @@ fn tool(words: &[Word], depth: usize) -> Option<What> {
         }
         "sed" => What::default(),
         "patch" => edits(Edits::Yes),
-        "rm" | "mv" | "cp" | "ln" | "rsync" | "tar" | "unzip" => {
-            let paths: Vec<&&str> = args.iter().filter(|a| !a.starts_with('-')).collect();
-            edits(if !paths.is_empty() && paths.iter().all(|p| left_over(p)) { Edits::No } else { Edits::Maybe })
-        }
+        "rm" | "mv" | "cp" | "ln" | "rsync" | "tar" | "unzip" => edits(Edits::Maybe),
         "find" => match args.iter().position(|a| matches!(*a, "-exec" | "-execdir")) {
             Some(at) => started(&words[at + 2..], depth),
             None => edits(if args.contains(&"-delete") { Edits::Maybe } else { Edits::No }),

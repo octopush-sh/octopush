@@ -316,6 +316,12 @@ fn an_edit_is_outside_only_when_the_worktree_doesnt_hold_it() {
         let scope = Scope::new(worktree, Vec::new());
         assert!(!scope.outside(&reached.join("src/new/a.ts").to_string_lossy()), "{worktree:?} {reached:?}");
         assert!(scope.outside(&dir.path().join("notes.md").to_string_lossy()), "{worktree:?}");
+        // The same for what a shell command removes, moves or copies.
+        for (command, edits) in [("rm {in}", Edits::Maybe), ("mv {out} {in}", Edits::Maybe), ("cp {in} {in}", Edits::Maybe), ("rm {out}", Edits::No)] {
+            let path = |at: std::path::PathBuf| at.to_string_lossy().into_owned();
+            let command = command.replace("{in}", &path(reached.join("src/a.ts"))).replace("{out}", &path(dir.path().join("notes.md")));
+            assert_eq!(read(&command, true, &scope).edits, edits, "{worktree:?}: {command}");
+        }
     }
 }
 
