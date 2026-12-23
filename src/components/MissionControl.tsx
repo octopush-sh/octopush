@@ -267,14 +267,19 @@ export function MissionControl({ open, onClose, onJumpToRun, onJumpToAttention, 
           <span data-testid="mission-control-identity" className={`flex min-w-0 items-center gap-2.5 ${HEADER_LINE}`}>
             <OctoMark size={18} />
             <h1 className="octo-label shrink-0">Mission Control</h1>
-            <span className="ml-2 flex min-w-0 items-baseline gap-2 overflow-hidden font-mono text-[11.5px]">
+            {/* Words in sans, the figures in mono (data only), as the away
+                line under it reads (#1555). */}
+            <span
+              data-testid="mission-control-counts"
+              className="ml-2 flex min-w-0 items-baseline gap-2 overflow-hidden text-[12.5px]"
+            >
               {counts
                 .filter((c) => c.n > 0)
                 .map((c, i) => (
                   <span key={c.label} className="flex items-baseline gap-2 whitespace-nowrap">
                     {i > 0 && <span className="text-octo-mute">·</span>}
-                    <span className={`octo-tabular ${c.cls}`}>
-                      {c.n} {c.label}
+                    <span className={c.cls}>
+                      <span className="octo-tabular font-mono text-[11.5px]">{c.n}</span> {c.label}
                     </span>
                   </span>
                 ))}
@@ -283,16 +288,23 @@ export function MissionControl({ open, onClose, onJumpToRun, onJumpToAttention, 
           <span data-testid="mission-control-ledger" className={`ml-auto flex shrink-0 items-center gap-2 ${HEADER_LINE}`}>
             {activeRuns.length > 0 && (
               <span
-                className="mr-1 hidden items-baseline gap-2 font-mono text-[11.5px] sm:flex"
+                data-testid="mission-control-spend"
+                className="mr-1 hidden items-baseline gap-2 text-[12.5px] sm:flex"
                 title="Combined live cost across all active runs"
               >
                 {baseline > 0 && (
                   <>
-                    <span className="octo-tabular text-octo-verdigris">saved {formatUsd(saved)}</span>
-                    <span className="text-octo-mute">· {savedPct}% under all-premium ·</span>
+                    <span className="text-octo-verdigris">
+                      saved <span className="octo-tabular font-mono text-[11.5px]">{formatUsd(saved)}</span>
+                    </span>
+                    <span className="text-octo-mute">
+                      · <span className="octo-tabular font-mono text-[11.5px]">{savedPct}%</span> under all-premium ·
+                    </span>
                   </>
                 )}
-                <span className="octo-tabular text-octo-ivory">spent {formatUsd(spent)}</span>
+                <span className="text-octo-ivory">
+                  spent <span className="octo-tabular font-mono text-[11.5px]">{formatUsd(spent)}</span>
+                </span>
               </span>
             )}
             <IconAction icon={Plus} label="Send out a crew" onClick={onDispatch} />
