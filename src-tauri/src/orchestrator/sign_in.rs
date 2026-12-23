@@ -17,11 +17,11 @@ use crate::orchestrator::Orchestrator;
 /// The journal line of the park: the stop, and that nothing after it ran on
 /// another sign-in, so the ledger's spend for the stage is the plan's alone.
 pub const SIGN_IN_PARK_NOTICE: &str =
-    "Parked: Claude sign-in expired. Claude Code stopped here, so nothing after this ran on another sign-in. Run `claude /login`, then Resume.";
+    "Parked: Claude sign-in expired. Claude Code stopped here, so nothing after this ran on another sign-in. Run `claude auth login`, then Resume.";
 
 /// What a Resume refused by the sign-in check says.
 pub const STILL_SIGNED_OUT: &str =
-    "Claude Code still isn't signed in. Run `claude /login` in a terminal, then resume.";
+    "Claude Code still isn't signed in. Run `claude auth login` in a terminal, then resume.";
 
 /// Whether the stages of a run, `(status, error)` each, hold one an expired
 /// sign-in stopped. Pure.
@@ -69,8 +69,11 @@ mod tests {
 
     #[test]
     fn the_copy_names_the_fix() {
-        assert!(SIGN_IN_EXPIRED_LINE.contains("claude /login"));
-        assert!(SIGN_IN_PARK_NOTICE.contains("claude /login") && SIGN_IN_PARK_NOTICE.contains("another sign-in"));
-        assert!(STILL_SIGNED_OUT.contains("claude /login"));
+        // The one sign-in command every hint names (#1570).
+        let login = crate::readiness::CLAUDE_LOGIN;
+        assert!(SIGN_IN_EXPIRED_LINE.contains(login));
+        assert!(SIGN_IN_PARK_NOTICE.contains(login) && SIGN_IN_PARK_NOTICE.contains("another sign-in"));
+        assert!(STILL_SIGNED_OUT.contains(login));
+        assert!(![SIGN_IN_EXPIRED_LINE, SIGN_IN_PARK_NOTICE, STILL_SIGNED_OUT].iter().any(|s| s.contains("claude /login")));
     }
 }

@@ -33,6 +33,15 @@ export const TOOL_LABELS: Record<string, string> = {
   Skill: "SKILL",
   read_output: "OUTPUT",
   stop: "STOP",
+  submit_findings: "FINDINGS",
+};
+
+/** A `submit_findings` verdict as the card reads it (`couldnt_test` → `couldn't test`). */
+const FINDINGS_VERDICTS: Record<string, string> = {
+  works: "works",
+  broken: "broken",
+  partly: "partly",
+  couldnt_test: "couldn't test",
 };
 
 /** The card header label for a tool name (e.g. `write_file` → `WRITE`,
@@ -75,6 +84,11 @@ export function summarizeTool(
     }
     case "recall_tool_output":
       return `#${String(toolInput?.message_id ?? "")}`;
+    case "submit_findings": {
+      // A ship-nothing mission's report (#1597): its verdict, never the summary.
+      const verdict = String(toolInput?.verdict ?? "");
+      return `verdict: ${FINDINGS_VERDICTS[verdict] ?? verdict}`;
+    }
     case "Skill":
       // The model loaded a skill on its own (#1135).
       return `used skill ${String(toolInput?.name ?? toolInput?.skill ?? "")}`.trim();

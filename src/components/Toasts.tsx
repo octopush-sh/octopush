@@ -2,6 +2,7 @@ import { useEffect, useSyncExternalStore } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { AlertTriangle, CheckCircle, XCircle, Info, X } from "lucide-react";
 import { Button, IconAction } from "./controls/Button";
+import { CommandText } from "./CommandText";
 
 export type ToastLevel = "info" | "success" | "warning" | "error";
 
@@ -10,6 +11,8 @@ export interface Toast {
   level: ToastLevel;
   title: string;
   body?: string;
+  /** A command `body` names, set in mono and selectable so it can be copied. */
+  command?: string;
   timeout?: number;
   /** Optional primary action (e.g. "Rename"). Clicking it runs `onClick` and
    *  dismisses the toast. */
@@ -136,7 +139,9 @@ export function ToastContainer() {
           <div className="min-w-0 flex-1 py-px">
             <div className="text-[12.5px] font-medium leading-[1.4] text-octo-ivory">{t.title}</div>
             {t.body && (
-              <div className="mt-0.5 break-words text-[12px] leading-[1.45] text-octo-sage">{t.body}</div>
+              <div className="mt-0.5 break-words text-[12px] leading-[1.45] text-octo-sage">
+                <CommandText text={t.body} command={t.command} />
+              </div>
             )}
             {t.action && (
               <Button

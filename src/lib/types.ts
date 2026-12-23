@@ -61,6 +61,10 @@ export interface PtyDataEvent {
   /** True while the chunk is replayed scrollback (history shown again after a
    *  reattach) rather than live output; absent from builds that predate it. */
   replay?: boolean;
+  /** The daemon is known to mark where its replay ends, so `replay` is exact.
+   *  False (or absent) when it may not: then `replay` stays true for good on
+   *  a reattached pane and also covers live output (#1739). */
+  replayEnds?: boolean;
 }
 
 export interface PtyExitEvent {
@@ -279,6 +283,56 @@ export interface LogbookMissionRow {
   perSurface: LogbookSurfaceSecs[];
 }
 
+// ─── Ship-nothing findings (#1238) ────────────────────────────────
+
+export type FindingsVerdict = "works" | "broken" | "partly" | "couldnt_test";
+
+/** One tool call a report cites, as the engine captured it, secrets redacted. */
+export interface FindingsEvidence {
+  callId: string;
+  tool: string;
+  /** The command, for `run_command`. */
+  command?: string;
+  /** `ok` · `failed` · `denied`, when its row recorded it. */
+  outcome?: string;
+  exitCode?: number;
+  /** The last 40 lines or 4 KB of its result. */
+  output: string;
+}
+
+/** A findings report the director stored with `submit_findings`. */
+export interface FindingsReport {
+  id: string;
+  missionId: string;
+  workspaceId: string;
+  threadId: string;
+  verdict: FindingsVerdict;
+  summary: string;
+  steps: string[];
+  notChecked: string[];
+  evidence: FindingsEvidence[];
+  /** The mission's priced spend; `null` when all of it was unpriced. */
+  costUsd: number | null;
+  /** The models the ledger couldn't price, by name. */
+  unpriced: string[];
+  createdAt: string;
+}
+
+/** `get_mission_findings`: the newest report and how many came before it. */
+export interface MissionFindings {
+  report: FindingsReport;
+  earlier: number;
+}
+
+/** `chat://findings`: a report was stored. */
+export interface FindingsEvent {
+  missionId: string;
+  workspaceId: string;
+  threadId: string;
+  findingsId: string;
+  verdict: FindingsVerdict;
+}
+
 // ─── File edits ───────────────────────────────────────────────────
 
 export interface FileEdit {
@@ -327,6 +381,37 @@ export interface PtyRestartedEvent {
 export interface PtyReattachedEvent {
   sessionId: string;
 }
+
+/** `pty://barrier` (#1786): what the process barrier of a ship-nothing
+ *  terminal holds in its shell. `unwrapped`: `shell`, as the OS says the
+ *  terminal's shell process runs it, has startup files the barrier doesn't
+ *  wrap, so they can move its folder off the front of PATH. Sent once per
+ *  shell process and attachment. */
+export interface PtyBarrierUnwrappedEvent {
+  sessionId: string;
+  state: "unwrapped";
+  shell: string;
+}
+
+/** What a ship-nothing terminal's shell proved about the process barrier
+ *  once its startup files ran (#1787, `ship_barrier::Proof`). */
+export type PtyBarrierState = "proven" | "fell" | "unproven" | "replaced";
+
+/** `pty://barrier` (#1787): terminal `sessionId`'s proof changed to `state`.
+ *  `missing` says what a `fell` shell lacks, in words; `pushHeld` whether a
+ *  `git push` is still refused there; `late` that a `proven` came after
+ *  `unproven`. The pane writes one line for it; it never spawns or restarts
+ *  anything. */
+export interface PtyBarrierProofEvent {
+  sessionId: string;
+  state: PtyBarrierState;
+  missing?: string;
+  pushHeld: boolean;
+  late: boolean;
+}
+
+/** Every `pty://barrier` payload, told apart by `state`. */
+export type PtyBarrierEvent = PtyBarrierUnwrappedEvent | PtyBarrierProofEvent;
 
 /** Why a terminal wants the user: `idle` from the daemon's heuristic, or from
  *  Claude Code's own hooks (#287) `permission` (a tool use to approve) or
@@ -719,6 +804,8 @@ export interface ChatStreamEvent {
   done: boolean;
   inputTokens: number | null;
   outputTokens: number | null;
+  /** On `done`: the id the composer sent with the turn (#1681). */
+  turnId?: string;
 }
 
 // ─── Git ──────────────────────────────────────────────────────────
@@ -1483,6 +1570,8 @@ export interface ProjectIssueTracker {
   /** The Epiku project it reads; null = the one in Settings. */
   epikuProject: string | null;
   active: TrackerKind | null;
+  /** "Receive hand-offs from Epiku" (#1698); absent from an older core. */
+  epikuHandoffs?: boolean;
 }
 
 /** Settings' view of the Epiku connection. The token never comes back. */

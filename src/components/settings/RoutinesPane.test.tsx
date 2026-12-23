@@ -1,14 +1,16 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import type { ModelRetirement, PipelineWithStages, Routine } from "../../lib/ipc";
 
 const retirementsMock = vi.hoisted(() => ({ value: [] as ModelRetirement[] }));
 vi.mock("../../hooks/useModelRetirements", () => ({ useModelRetirements: () => retirementsMock.value }));
-const hooksMock = vi.hoisted(() => ({ list: [] as unknown[], approve: vi.fn(async () => {}), ids: [] as (string[] | null)[] }));
+const hooksMock = vi.hoisted(() => ({
+  list: [] as unknown[], unreadable: [] as string[], approve: vi.fn(async () => {}), ids: [] as (string[] | null)[],
+}));
 vi.mock("../../hooks/useUnapprovedRepoHooks", () => ({
   useUnapprovedRepoHooks: (ids: string[] | null) => {
     hooksMock.ids.push(ids);
-    return { list: hooksMock.list, approve: hooksMock.approve };
+    return { list: hooksMock.list, unreadable: hooksMock.unreadable, approve: hooksMock.approve };
   },
 }));
 
@@ -36,6 +38,7 @@ beforeEach(() => {
   usePipelineStore.setState({ pipelines: [], load: vi.fn(async () => {}) });
   retirementsMock.value = [];
   hooksMock.list = [];
+  hooksMock.unreadable = [];
   hooksMock.ids = [];
   hooksMock.approve.mockClear();
 });
@@ -47,10 +50,11 @@ describe("RoutinesPane repo hooks (#1596)", () => {
     branchPrefix: null, enabled: true, lastFiredAt: null, nextDueAt: null, lastRunId: null, createdAt: "t",
   });
 
-  it("puts the one-line note and Run with these on each row whose project's hooks aren't approved", async () => {
+  it("puts the one-line note and Run with these on each row whose repo hooks aren't approved", async () => {
     setPlan(["routines.scheduled"]);
     const unapproved = {
-      projectId: "pa", projectName: "alpha", hash: "ab".repeat(32), acknowledged: false, changedSinceAck: false, wontLoad: [],
+      projectId: "pa", projectName: "alpha", routineIds: ["Nightly", "Weekly"],
+      hash: "ab".repeat(32), acknowledged: false, changedSinceAck: false, wontLoad: [],
       hooks: [{ event: "Stop", matcher: null, kind: "command", runs: "say done" }], servers: [{ name: "db", runs: "npx db" }], skillShells: [],
     };
     hooksMock.list = [unapproved];
@@ -71,13 +75,117 @@ describe("RoutinesPane repo hooks (#1596)", () => {
   it("says the hooks changed since approved, in the warning tone", () => {
     setPlan(["routines.scheduled"]);
     hooksMock.list = [{
-      projectId: "pa", projectName: "alpha", hash: "cd".repeat(32), acknowledged: false, changedSinceAck: true, wontLoad: [],
+      projectId: "pa", projectName: "alpha", routineIds: ["Nightly"],
+      hash: "cd".repeat(32), acknowledged: false, changedSinceAck: true, wontLoad: [],
       hooks: [], servers: [{ name: "db", runs: "npx db" }], skillShells: [],
     }];
     useRoutinesStore.setState({ routines: [routine("Nightly", "pa")] });
     render(<RoutinesPane />);
     const line = screen.getByText("This repo's hooks changed since you approved them.");
     expect(line).toHaveClass("text-octo-warning");
+  });
+
+  it("shows each Routine the version its own fire reads, and approves that one (#1620)", async () => {
+    setPlan(["routines.scheduled"]);
+    const branch = {
+      projectId: "pa", projectName: "alpha", routineIds: ["Fixed"],
+      hash: "ef".repeat(32), acknowledged: false, changedSinceAck: true, wontLoad: [],
+      hooks: [], servers: [{ name: "db", runs: "npx db-branch" }], skillShells: [],
+    };
+    hooksMock.list = [branch];
+    useRoutinesStore.setState({
+      routines: [routine("Fresh", "pa"), { ...routine("Fixed", "pa"), lastCheckedAt: new Date().toISOString(), lastOutcome: "repo hooks changed since approved" }],
+    });
+    render(<RoutinesPane />);
+    const notes = screen.getAllByTestId("repo-hooks-note");
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toHaveTextContent("Skipped: this repo's hooks changed since you approved them.");
+    await act(async () => fireEvent.click(within(notes[0]).getByRole("button", { name: "Run with these" })));
+    expect(hooksMock.approve).toHaveBeenCalledWith(branch);
+  });
+
+  it("says a fire skipped on changed hooks, with Run with these (#1620)", async () => {
+    setPlan(["routines.scheduled"]);
+    const changed = {
+      projectId: "pa", projectName: "alpha", routineIds: ["Weekly", "Nightly"],
+      hash: "cd".repeat(32), acknowledged: false, changedSinceAck: true, wontLoad: [],
+      hooks: [], servers: [{ name: "db", runs: "npx db" }], skillShells: [],
+    };
+    hooksMock.list = [changed];
+    const skipped = { ...routine("Nightly", "pa"), lastCheckedAt: new Date().toISOString(), lastOutcome: "repo hooks changed since approved" };
+    useRoutinesStore.setState({ routines: [routine("Weekly", "pa"), skipped] });
+    render(<RoutinesPane />);
+    const line = screen.getByText("Skipped: this repo's hooks changed since you approved them.");
+    expect(line).toHaveClass("text-octo-warning");
+    expect(line).toHaveAttribute("data-tour", "routines-skip-hooks-changed");
+    // The row that hasn't fired since only warns.
+    expect(screen.getByText("This repo's hooks changed since you approved them.")).not.toHaveAttribute("data-tour");
+    const note = line.closest("[data-testid='repo-hooks-note']") as HTMLElement;
+    await act(async () => fireEvent.click(within(note).getByRole("button", { name: "Run with these" })));
+    expect(hooksMock.approve).toHaveBeenCalledWith(changed);
+  });
+
+  it("says a fire skipped on hooks nobody approved yet", () => {
+    setPlan(["routines.scheduled"]);
+    hooksMock.list = [{
+      projectId: "pa", projectName: "alpha", routineIds: ["Nightly"],
+      hash: "ab".repeat(32), acknowledged: false, changedSinceAck: false, wontLoad: [],
+      hooks: [{ event: "Stop", matcher: null, kind: "command", runs: "say done" }], servers: [], skillShells: [],
+    }];
+    useRoutinesStore.setState({
+      routines: [{ ...routine("Nightly", "pa"), lastCheckedAt: new Date().toISOString(), lastOutcome: "repo hooks not approved" }],
+    });
+    render(<RoutinesPane />);
+    expect(screen.getByText("Skipped: this repo's hooks aren't approved yet.")).toHaveClass("text-octo-warning");
+  });
+
+  it("says a fire couldn't read the repo's hooks, with nothing to approve (#1620)", () => {
+    setPlan(["routines.scheduled"]);
+    hooksMock.list = [{
+      projectId: "pa", projectName: "alpha", routineIds: ["Nightly"],
+      hash: "ab".repeat(32), acknowledged: false, changedSinceAck: false, wontLoad: [],
+      hooks: [], servers: [{ name: "db", runs: "npx db" }], skillShells: [],
+    }];
+    hooksMock.unreadable = ["Nightly"];
+    useRoutinesStore.setState({
+      routines: [{
+        ...routine("Nightly", "pa"), lastCheckedAt: new Date().toISOString(),
+        lastOutcome: "repo hooks unreadable: .claude/settings.json is over 1 MB",
+      }],
+    });
+    render(<RoutinesPane />);
+    const line = screen.getByTestId("repo-hooks-unreadable-skip");
+    expect(line).toHaveTextContent("Can't read this repo's hooks: .claude/settings.json is over 1 MB. Fix the file to run this Routine.");
+    expect(line).toHaveClass("text-octo-warning");
+    expect(screen.queryByRole("button", { name: "Run with these" })).toBeNull();
+    expect(screen.queryByTestId("repo-hooks-note")).toBeNull();
+    expect(screen.queryByTestId("repo-hooks-unreadable")).toBeNull();
+  });
+
+  it("says when a Routine's hooks can't be previewed, with nothing to approve, unless its fire skipped on a version (#1620)", () => {
+    setPlan(["routines.scheduled"]);
+    hooksMock.list = [{
+      projectId: "pa", projectName: "alpha", routineIds: ["Skipped"],
+      hash: "ab".repeat(32), acknowledged: false, changedSinceAck: false, wontLoad: [],
+      hooks: [], servers: [{ name: "db", runs: "npx db" }], skillShells: [],
+    }];
+    hooksMock.unreadable = ["Fresh", "Skipped"];
+    useRoutinesStore.setState({
+      routines: [
+        routine("Fresh", "pa"),
+        { ...routine("Skipped", "pa"), lastCheckedAt: new Date().toISOString(), lastOutcome: "repo hooks not approved" },
+        routine("Other", "pa"),
+      ],
+    });
+    render(<RoutinesPane />);
+    const unreadable = screen.getAllByTestId("repo-hooks-unreadable");
+    expect(unreadable).toHaveLength(1);
+    expect(unreadable[0]).toHaveTextContent("Can't preview this repo's hooks. Each fire checks them in its checkout first.");
+    expect(unreadable[0]).toHaveAttribute("title", expect.stringContaining("they run anything you haven't approved"));
+    expect(within(unreadable[0].parentElement as HTMLElement).queryByRole("button", { name: "Run with these" })).toBeNull();
+    // The version a fire skipped on wins: the row approves exactly that.
+    expect(screen.getByText("Skipped: this repo's hooks aren't approved yet.")).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "Run with these" })).toHaveLength(1);
   });
 });
 

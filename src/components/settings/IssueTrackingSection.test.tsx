@@ -17,7 +17,7 @@ const { ipcMock } = vi.hoisted(() => ({
 vi.mock("../../lib/ipc", () => ({ ipc: ipcMock }));
 vi.mock("../Toasts", () => ({ pushToast: vi.fn() }));
 
-import { IssueTrackingSection } from "./IssueTrackingSection";
+import { EPIKU_READS_COPY, IssueTrackingSection } from "./IssueTrackingSection";
 
 describe("IssueTrackingSection — project links", () => {
   it("words each row's save as a phrase, not a bare \"Save\"", async () => {
@@ -45,6 +45,19 @@ describe("IssueTrackingSection — project links", () => {
 
 describe("IssueTrackingSection — Epiku", () => {
   const view = { baseUrl: "https://epiku.example.com", project: "sample-project", hasToken: true };
+
+  /** Privacy copy (#1698 adds the hand-offs, #1784 the pick-up): what is
+   *  read and what is sent, word for word. */
+  it("says what Octopush reads from Epiku, the hand-offs included, and its one write, the pick-up", () => {
+    render(<IssueTrackingSection />);
+    fireEvent.click(screen.getByRole("button", { name: "Epiku" }));
+    expect(screen.getByTestId("settings-epiku-reads")).toHaveTextContent(EPIKU_READS_COPY);
+    expect(EPIKU_READS_COPY).toBe(
+      "Octopush reads the project's stories for the backlog and the ticket chip and, for a project that turns them on in its Issue tracking, the hand-offs addressed to you, and tells Epiku when it has picked one up. Requests carry only the token, the project id and a story, epic or hand-off id, and a pick-up also the name Octopush. The token is kept in the macOS Keychain.",
+    );
+    // No longer read-only once hand-offs are on: the card makes no such claim.
+    expect(screen.queryByText("Read-only")).toBeNull();
+  });
 
   it("saves the connection and says Connected only once the project's read answered", async () => {
     render(<IssueTrackingSection />);

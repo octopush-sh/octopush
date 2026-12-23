@@ -164,7 +164,8 @@ describe("chatStore — live `$`-direct process lifecycle", () => {
       .mockResolvedValueOnce({ output: "", exitCode: 0, ok: true, cwd: "/r", cwdLabel: "", live: false });
     Object.assign(ipc, { runShellCommand: run, listShellHistory: vi.fn().mockResolvedValue([]) });
 
-    await useChatStore.getState().runShell("ws-1", "/r", "git commit -m x");
+    // Held for the confirm, not run: the caller mustn't count it as sent.
+    await expect(useChatStore.getState().runShell("ws-1", "/r", "git commit -m x")).resolves.toBe("held");
     const pending = useChatStore.getState().shellSecretByWs["ws-1"];
     expect(pending?.refusal.fingerprint).toBe("fp-1");
     expect(pending?.command).toBe("git commit -m x");
@@ -497,6 +498,49 @@ describe("chatStore — the director's retry notice", () => {
       emit(event, payload);
       expect(useChatStore.getState().turnNoticeByThread.t1, event).toBeUndefined();
       expect(useChatStore.getState().turnNoticeByThread.t2, `${event} leaves other threads alone`).toBeDefined();
+    }
+  });
+});
+
+describe("chatStore — a tool call the director is still writing", () => {
+  beforeEach(() => {
+    resetStore();
+    useChatStore.setState({ toolDraftByThread: {} });
+  });
+
+  const draft = (threadId: string, index: number, bytes: number, target: string | null, done = false) =>
+    emit("chat://tool-draft", { workspaceId: "ws-1", threadId, index, toolName: "write_file", target, bytes, done });
+
+  it("names the call as it grows, keeps when it began, and clears at its end", () => {
+    draft("t1", 1, 0, null);
+    const first = useChatStore.getState().toolDraftByThread.t1;
+    expect(first).toMatchObject({ index: 1, toolName: "write_file", target: null, bytes: 0 });
+    draft("t1", 1, 14_336, "docs/report.md");
+    const grown = useChatStore.getState().toolDraftByThread.t1;
+    expect(grown).toMatchObject({ target: "docs/report.md", bytes: 14_336 });
+    expect(grown.since).toBe(first.since);
+    expect(useChatStore.getState().toolDraftByThread.t2).toBeUndefined();
+
+    // The end of an older call leaves the newer one shown.
+    draft("t1", 2, 10, null);
+    draft("t1", 1, 20_000, "docs/report.md", true);
+    expect(useChatStore.getState().toolDraftByThread.t1?.index).toBe(2);
+    draft("t1", 2, 40, null, true);
+    expect(useChatStore.getState().toolDraftByThread.t1).toBeUndefined();
+  });
+
+  it("the turn moving on (a row, a delta, a tool, the end) clears it", () => {
+    const moves: Array<[string, unknown]> = [
+      ["chat://message-added", makeMsg({ threadId: "t1", id: 9, role: "assistant", content: "done" })],
+      ["chat://stream", { workspaceId: "ws-1", threadId: "t1", delta: "", done: true, inputTokens: null, outputTokens: null }],
+      ["chat://tool-start", { workspaceId: "ws-1", threadId: "t1", callId: "c", toolName: "write_file", toolInput: {}, startedAt: "" }],
+    ];
+    for (const [event, payload] of moves) {
+      draft("t1", 1, 100, "a.md");
+      draft("t2", 1, 100, "b.md");
+      emit(event, payload);
+      expect(useChatStore.getState().toolDraftByThread.t1, event).toBeUndefined();
+      expect(useChatStore.getState().toolDraftByThread.t2, `${event} leaves other threads alone`).toBeDefined();
     }
   });
 });
@@ -887,7 +931,7 @@ describe("chatStore — message actions (regenerate / edit-and-resend)", () => {
     expect(useChatStore.getState().getStreaming("ws-1")).toBe(true);
     expect(useChatStore.getState().streamSinceByWs["ws-1"]).toBe(2);
     release({ output: "", exitCode: 0, ok: true, cwd: "/r", cwdLabel: "", live: false });
-    await pending;
+    await expect(pending).resolves.toBe("ran");
   });
 
   it("editAndResend is a no-op for blank content", async () => {
@@ -1368,5 +1412,172 @@ describe("chatStore — budget caps name their scope and never block unreached",
     expect(useChatStore.getState().budgetCapByWs["ws-1"]).toMatchObject({
       scope: "project", scopeId: "p-b", period: "monthly", spentUsd: 6, limitUsd: 5,
     });
+  });
+});
+
+describe("chatStore — Stop always ends the turn (#1681)", () => {
+  const sendMock = () => ipc.sendChatMessage as ReturnType<typeof vi.fn>;
+  const lastTurnId = () => (sendMock().mock.calls.at(-1)?.[0] as { turnId?: string }).turnId;
+  const done = (threadId: string, turnId?: string) =>
+    emit("chat://stream", { workspaceId: "ws-1", threadId, delta: "", done: true, inputTokens: null, outputTokens: null, turnId });
+  const running = () => useChatStore.getState().streamingThreadsByWs["ws-1"] ?? [];
+
+  beforeEach(() => {
+    resetStore();
+    vi.clearAllMocks();
+    useChatStore.setState({ activeThreadByWs: { "ws-1": "t1" }, stopUnconfirmedByThread: {}, stopRequestedByThread: {} });
+    vi.useFakeTimers();
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it("sends each turn with its own id", async () => {
+    await useChatStore.getState().runTurn("ws-1", "/r", "t1", { userMessage: "a" });
+    const first = lastTurnId();
+    done("t1", first);
+    await useChatStore.getState().runTurn("ws-1", "/r", "t1", { userMessage: "b" });
+    expect(first).toBeTruthy();
+    expect(lastTurnId()).toBeTruthy();
+    expect(lastTurnId()).not.toBe(first);
+  });
+
+  it("unlocks the composer 5 s after Stop when no done arrives, and ignores that turn's late done", async () => {
+    await useChatStore.getState().runTurn("ws-1", "/r", "t1", { userMessage: "check the activity" });
+    const stuck = lastTurnId();
+    expect(useChatStore.getState().getStreaming("ws-1")).toBe(true);
+
+    useChatStore.getState().stop("ws-1");
+    expect(ipc.cancelChat).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(4_999);
+    expect(useChatStore.getState().getStreaming("ws-1")).toBe(true);
+    expect(useChatStore.getState().stopUnconfirmedByThread.t1).toBeFalsy();
+
+    vi.advanceTimersByTime(1);
+    expect(useChatStore.getState().getStreaming("ws-1")).toBe(false);
+    expect(running()).toEqual([]);
+    expect(useChatStore.getState().stopUnconfirmedByThread.t1).toBe(true);
+    // Stop is sent once more, for a turn that hadn't begun at the first.
+    expect(ipc.cancelChat).toHaveBeenCalledTimes(2);
+
+    // The next message starts a new turn; the stuck one's late done can't end it.
+    await useChatStore.getState().runTurn("ws-1", "/r", "t1", { userMessage: "again" });
+    const next = lastTurnId();
+    expect(useChatStore.getState().stopUnconfirmedByThread.t1).toBe(false);
+    done("t1", stuck);
+    expect(useChatStore.getState().getStreaming("ws-1")).toBe(true);
+    done("t1", next);
+    expect(useChatStore.getState().getStreaming("ws-1")).toBe(false);
+  });
+
+  it("a done in time cancels the fallback, so it never ends a later turn", async () => {
+    await useChatStore.getState().runTurn("ws-1", "/r", "t1", { userMessage: "a" });
+    const first = lastTurnId();
+    useChatStore.getState().stop("ws-1");
+    vi.advanceTimersByTime(3_000);
+    done("t1", first);
+    expect(useChatStore.getState().getStreaming("ws-1")).toBe(false);
+
+    await useChatStore.getState().runTurn("ws-1", "/r", "t1", { userMessage: "b" });
+    vi.advanceTimersByTime(5_000);
+    expect(useChatStore.getState().getStreaming("ws-1")).toBe(true);
+    expect(useChatStore.getState().stopUnconfirmedByThread.t1).toBeFalsy();
+  });
+
+  it("a stopped turn's late done still ends its thread once a view re-read it as running", async () => {
+    await useChatStore.getState().runTurn("ws-1", "/r", "t1", { userMessage: "a" });
+    const stuck = lastTurnId();
+    useChatStore.getState().stop("ws-1");
+    vi.advanceTimersByTime(5_000);
+    expect(useChatStore.getState().getStreaming("ws-1")).toBe(false);
+
+    // The user looks at another conversation and comes back while the
+    // backend still lists the turn as running: the thread reads as running.
+    (ipc.listRunningThreads as ReturnType<typeof vi.fn>).mockResolvedValue(["t1"]);
+    try {
+      await useChatStore.getState().selectThread("ws-1", "t2");
+      await useChatStore.getState().selectThread("ws-1", "t1");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(useChatStore.getState().getStreaming("ws-1")).toBe(true);
+    } finally {
+      (ipc.listRunningThreads as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    }
+    // No newer turn runs there: the stuck turn's done ends it, so the
+    // composer can't stay locked.
+    done("t1", stuck);
+    expect(useChatStore.getState().getStreaming("ws-1")).toBe(false);
+  });
+
+  it("ignores a done whose id isn't the thread's current turn", async () => {
+    await useChatStore.getState().runTurn("ws-1", "/r", "t1", { userMessage: "a" });
+    const current = lastTurnId();
+    done("t1", "turn-from-elsewhere");
+    expect(useChatStore.getState().getStreaming("ws-1")).toBe(true);
+    done("t1", current);
+    expect(useChatStore.getState().getStreaming("ws-1")).toBe(false);
+  });
+
+  it("waits as long as the backend says the turn winds down after Stop", async () => {
+    await useChatStore.getState().runTurn("ws-1", "/r", "t1", { userMessage: "run the build" });
+    const turn = lastTurnId();
+    useChatStore.getState().stop("ws-1");
+    vi.advanceTimersByTime(3_000);
+    // The command is exiting after Ctrl-C: the backend waits up to 17 s more.
+    emit("chat://notice", { workspaceId: "ws-1", threadId: "t1", text: "Stopping — waiting for the command to exit", delaySecs: 17, stopping: true });
+    vi.advanceTimersByTime(5_000);
+    expect(useChatStore.getState().getStreaming("ws-1")).toBe(true);
+    expect(useChatStore.getState().stopUnconfirmedByThread.t1).toBeFalsy();
+    // It exits; its done ends the turn and the fallback with it.
+    done("t1", turn);
+    expect(useChatStore.getState().getStreaming("ws-1")).toBe(false);
+    vi.advanceTimersByTime(30_000);
+    expect(useChatStore.getState().stopUnconfirmedByThread.t1).toBeFalsy();
+
+    // With no done at all, the composer unlocks once that wait is over too.
+    await useChatStore.getState().runTurn("ws-1", "/r", "t1", { userMessage: "again" });
+    useChatStore.getState().stop("ws-1");
+    vi.advanceTimersByTime(3_000);
+    emit("chat://notice", { workspaceId: "ws-1", threadId: "t1", text: "Stopping — waiting for the command to exit", delaySecs: 17, stopping: true });
+    vi.advanceTimersByTime(21_999);
+    expect(useChatStore.getState().getStreaming("ws-1")).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(useChatStore.getState().getStreaming("ws-1")).toBe(false);
+    expect(useChatStore.getState().stopUnconfirmedByThread.t1).toBe(true);
+  });
+
+  it("a retry notice after Stop doesn't move the composer's own unlock", async () => {
+    await useChatStore.getState().runTurn("ws-1", "/r", "t1", { userMessage: "a" });
+    useChatStore.getState().stop("ws-1");
+    vi.advanceTimersByTime(1_000);
+    // The request it was retrying says so as Stop lands: the backend still
+    // ends the turn on Stop's own clock.
+    emit("chat://notice", { workspaceId: "ws-1", threadId: "t1", text: "Model overloaded — retrying in 8s (retry 1 of 5)", delaySecs: 8 });
+    vi.advanceTimersByTime(3_999);
+    expect(useChatStore.getState().getStreaming("ws-1")).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(useChatStore.getState().getStreaming("ws-1")).toBe(false);
+    expect(useChatStore.getState().stopUnconfirmedByThread.t1).toBe(true);
+  });
+
+  it("a shorter notice after the winding one never brings the unlock forward", async () => {
+    await useChatStore.getState().runTurn("ws-1", "/r", "t1", { userMessage: "a" });
+    useChatStore.getState().stop("ws-1");
+    vi.advanceTimersByTime(3_000);
+    emit("chat://notice", { workspaceId: "ws-1", threadId: "t1", text: "Stopping — waiting for the sub-agents to stop", delaySecs: 17, stopping: true });
+    vi.advanceTimersByTime(1_000);
+    emit("chat://notice", { workspaceId: "ws-1", threadId: "t1", text: "Model overloaded — retrying in 2s (retry 1 of 5)", delaySecs: 2 });
+    emit("chat://notice", { workspaceId: "ws-1", threadId: "t1", text: "Stopping — waiting for the command to exit", delaySecs: 1, stopping: true });
+    // Still 22 s from the winding notice, as the backend may wait 17 s.
+    vi.advanceTimersByTime(20_999);
+    expect(useChatStore.getState().getStreaming("ws-1")).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(useChatStore.getState().getStreaming("ws-1")).toBe(false);
+  });
+
+  it("the turn's own stopped note replaces the quiet row", async () => {
+    await useChatStore.getState().runTurn("ws-1", "/r", "t1", { userMessage: "a" });
+    useChatStore.getState().stop("ws-1");
+    vi.advanceTimersByTime(5_000);
+    expect(useChatStore.getState().stopUnconfirmedByThread.t1).toBe(true);
+    emit("chat://message-added", makeMsg({ threadId: "t1", id: 7, role: "stopped", content: "Stopped." }));
+    expect(useChatStore.getState().stopUnconfirmedByThread.t1).toBeUndefined();
   });
 });

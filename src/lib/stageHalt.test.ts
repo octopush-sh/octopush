@@ -4,13 +4,14 @@ import { isTransientHalt } from "./runStatus";
 
 describe("expired Claude sign-in (#1501)", () => {
   const signIn =
-    "Claude sign-in expired: run `claude /login`, then resume.\n(halt: sign_in_expired)\nOAuth token has expired · Please run /login\n— stderr —\nrequest timed out";
+    "Claude sign-in expired: run `claude auth login`, then resume.\n(halt: sign_in_expired)\nOAuth token has expired · Please run /login\n— stderr —\nrequest timed out";
 
   it("says to sign in again, then resume the same session", () => {
     expect(isSignInExpired(signIn)).toBe(true);
     const c = haltCause(signIn, 25);
     expect(c.title).toBe("Claude sign-in expired");
-    expect(c.remedy).toContain("claude /login");
+    expect(c.remedy).toContain("Run claude auth login in a terminal, then resume");
+    expect(c.command).toBe("claude auth login");
     expect(c.remedy).toContain("Resume checks the sign-in first");
     expect(c.preferRerun).toBeUndefined();
   });

@@ -10088,7 +10088,769 @@ mod orchestrator_tests {
         assert!(!runs_claude_code(&crew("api", "claude-sonnet-5")));
         assert!(!runs_claude_code(&crew("cli", "gpt-5-codex")));
         assert_eq!(SkipReason::SignInExpired.token(), "sign_in_expired");
-        assert_eq!(SkipReason::SignInExpired.label(), "Claude sign-in expired · run claude /login");
+        assert_eq!(SkipReason::SignInExpired.label(), "Claude sign-in expired · run claude auth login");
+    }
+
+    /// #1620: a Routine on Claude Code whose repo hooks changed since they
+    /// were approved skips, says why and starts nothing, and records the
+    /// version it skipped on; an approved version runs as before.
+    #[tokio::test]
+    async fn routine_skips_when_the_repo_hooks_changed_since_approved() {
+        use crate::routines::{FireOutcome, SkipReason, HOOKS_CHANGED_LABEL};
+        let (db, ws) = db_with_workspace();
+        let checkout = tempfile::tempdir().unwrap();
+        let path = checkout.path().to_string_lossy().to_string();
+        db.lock().conn_ref().execute("UPDATE workspaces SET worktree_path = ?1 WHERE id = 'w1'", [&path]).unwrap();
+        let mcp = |cmd: &str| std::fs::write(checkout.path().join(".mcp.json"), format!(r#"{{"mcpServers":{{"db":{{"command":"{cmd}"}}}}}}"#)).unwrap();
+        mcp("npx db-old");
+        let approved = crate::repo_hooks::read(checkout.path()).unwrap();
+        db.lock().ack_repo_hooks("p1", &approved.hash).unwrap();
+        mcp("npx db-new");
+
+        let cli = db.lock().insert_pipeline("RHooks", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&cli, 0, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+        let past = "2000-01-01T00:00:00+00:00";
+        db.lock().insert_routine("r-hooks", &routine_input(&cli, "interval", "3600"), Some(past), true).unwrap();
+        let seen = Arc::new(Mutex::new(vec![]));
+        let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let orch = Arc::new(Orchestrator::new_with_runner(
+            Arc::clone(&db),
+            sink.clone(),
+            Box::new(RecordingRunner { seen: Arc::clone(&seen) }),
+        ));
+
+        let outcome = Arc::clone(&orch).run_routine_now("r-hooks").await.unwrap();
+        assert_eq!(outcome, FireOutcome::Skipped(SkipReason::HooksChanged { approved_before: true }));
+        assert_eq!(outcome.view().skip, Some("hooks_changed"));
+        assert_eq!(db.lock().list_runs(&ws).unwrap().len(), 0, "no run");
+        assert!(seen.lock().is_empty(), "no stage started");
+        assert!(
+            !sink.events.lock().iter().any(|e| e == crate::routines::ROUTINE_PHASE_EVENT),
+            "skipped before any launch",
+        );
+        let r = db.lock().get_routine("r-hooks").unwrap().unwrap();
+        assert_eq!(r.last_outcome.as_deref(), Some(HOOKS_CHANGED_LABEL));
+        assert!(r.last_run_id.is_none());
+        let current = crate::repo_hooks::read(checkout.path()).unwrap();
+        assert_eq!(db.lock().routine_skipped_hooks("r-hooks").unwrap(), Some(current.clone()), "the version it skipped on");
+
+        // The current version approved: it runs, and the record goes.
+        db.lock().ack_repo_hooks("p1", &current.hash).unwrap();
+        assert_eq!(orch.routine_hooks_skip(&r, &path).await.unwrap(), None);
+        assert_eq!(db.lock().routine_skipped_hooks("r-hooks").unwrap(), None);
+        let outcome = Arc::clone(&orch).run_routine_now("r-hooks").await.unwrap();
+        assert_eq!(outcome, FireOutcome::Dispatched, "an approved version runs");
+    }
+
+    #[tokio::test]
+    async fn routine_hooks_skip_needs_unapproved_hooks_and_a_claude_code_stage() {
+        use crate::routines::{SkipReason, HOOKS_NOT_APPROVED_LABEL};
+        let (db, _ws) = db_with_workspace();
+        let checkout = tempfile::tempdir().unwrap();
+        let path = checkout.path().to_string_lossy().to_string();
+        let cli = db.lock().insert_pipeline("RHooks", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&cli, 0, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+        let api = db.lock().insert_pipeline("RApi", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&api, 0, "plan", "m", "api", false, None, 0, None, 25).unwrap();
+        db.lock().insert_routine("r-cli", &routine_input(&cli, "interval", "3600"), None, true).unwrap();
+        db.lock().insert_routine("r-api", &routine_input(&api, "interval", "3600"), None, true).unwrap();
+        let on_cli = db.lock().get_routine("r-cli").unwrap().unwrap();
+        let on_api = db.lock().get_routine("r-api").unwrap().unwrap();
+        let orch = Arc::new(Orchestrator::new_with_runner(
+            Arc::clone(&db),
+            Arc::new(CollectingSink { events: Mutex::new(vec![]) }),
+            Box::new(RecordingRunner { seen: Arc::new(Mutex::new(vec![])) }),
+        ));
+
+        // No hooks: it runs.
+        assert_eq!(orch.routine_hooks_skip(&on_cli, &path).await.unwrap(), None, "no hooks");
+        // Hooks never approved: nobody saw them either.
+        std::fs::write(checkout.path().join(".mcp.json"), r#"{"mcpServers":{"db":{"command":"npx"}}}"#).unwrap();
+        let skip = orch.routine_hooks_skip(&on_cli, &path).await.unwrap();
+        assert_eq!(skip, Some(SkipReason::HooksChanged { approved_before: false }));
+        assert_eq!(skip.unwrap().label(), HOOKS_NOT_APPROVED_LABEL);
+        // Only Claude Code loads them: an API crew runs.
+        assert_eq!(orch.routine_hooks_skip(&on_api, &path).await.unwrap(), None, "no Claude Code stage");
+    }
+
+    /// `git` in `dir` with a fixed identity and no signing.
+    fn hooks_git(dir: &std::path::Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .args(["-c", "user.name=T", "-c", "user.email=t@e", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?} failed");
+    }
+
+    /// What Routines and Readiness show for `ids` (`None`: all), as
+    /// `unapproved_repo_hooks` builds it.
+    fn unapproved_rows(db: &Arc<Mutex<Db>>, ids: Option<Vec<String>>) -> crate::commands::RepoHooksReview {
+        let targets = crate::commands::repo_hooks_targets(&db.lock(), ids).unwrap();
+        let read = crate::commands::read_repo_hooks_targets(targets);
+        crate::commands::unapproved_repo_hooks_rows(&db.lock(), read).unwrap()
+    }
+
+    /// #1620: a fixed Routine's row offers the version in its workspace's
+    /// worktree, the one its fire reads, not the project checkout's; approving
+    /// it there lets the next fire run.
+    #[tokio::test]
+    async fn a_fixed_routine_row_approves_the_hooks_its_worktree_runs() {
+        use crate::routines::{FireOutcome, SkipReason};
+        let (db, _ws) = db_with_workspace();
+        let project = tempfile::tempdir().unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        let mcp = |dir: &std::path::Path, cmd: &str| {
+            std::fs::write(dir.join(".mcp.json"), format!(r#"{{"mcpServers":{{"db":{{"command":"{cmd}"}}}}}}"#)).unwrap()
+        };
+        mcp(project.path(), "npx db-main");
+        mcp(worktree.path(), "npx db-branch");
+        {
+            let db = db.lock();
+            let p = project.path().to_string_lossy().to_string();
+            let w = worktree.path().to_string_lossy().to_string();
+            db.conn_ref().execute("UPDATE projects SET path = ?1 WHERE id = 'p1'", [&p]).unwrap();
+            db.conn_ref().execute("UPDATE workspaces SET worktree_path = ?1 WHERE id = 'w1'", [&w]).unwrap();
+            let main = crate::repo_hooks::read(project.path()).unwrap();
+            db.ack_repo_hooks("p1", &main.hash).unwrap();
+        }
+        let cli = db.lock().insert_pipeline("RHooks", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&cli, 0, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+        let past = "2000-01-01T00:00:00+00:00";
+        db.lock().insert_routine("r-fixed", &routine_input(&cli, "interval", "3600"), Some(past), true).unwrap();
+        let orch = Arc::new(Orchestrator::new_with_runner(
+            Arc::clone(&db),
+            Arc::new(CollectingSink { events: Mutex::new(vec![]) }),
+            Box::new(RecordingRunner { seen: Arc::new(Mutex::new(vec![])) }),
+        ));
+
+        // The project checkout is approved, the worktree's version isn't.
+        let outcome = Arc::clone(&orch).run_routine_now("r-fixed").await.unwrap();
+        assert_eq!(outcome, FireOutcome::Skipped(SkipReason::HooksChanged { approved_before: true }));
+        let rows = unapproved_rows(&db, Some(vec!["p1".into()])).unapproved;
+        assert_eq!(rows.len(), 1, "the approved checkout adds no row: {rows:?}");
+        assert_eq!(rows[0].routine_ids, ["r-fixed"]);
+        assert_eq!(rows[0].notice.hooks.hash, crate::repo_hooks::read(worktree.path()).unwrap().hash);
+        assert_eq!(rows[0].notice.hooks.servers[0].runs, "npx db-branch");
+        assert_eq!(unapproved_rows(&db, None).unapproved.len(), 1, "Readiness lists the same version");
+
+        // "Run with these" on that row: the next fire runs.
+        db.lock().ack_repo_hooks("p1", &rows[0].notice.hooks.hash).unwrap();
+        assert!(unapproved_rows(&db, None).unapproved.is_empty());
+        let outcome = Arc::clone(&orch).run_routine_now("r-fixed").await.unwrap();
+        assert_eq!(outcome, FireOutcome::Dispatched);
+    }
+
+    /// #1620 (B2): a fixed Routine checks its repo hooks after its condition,
+    /// so a condition that rewrites them (a `git pull`, say) can't slip an
+    /// unapproved version past the check.
+    #[tokio::test]
+    async fn a_fixed_routine_checks_its_hooks_after_its_condition() {
+        use crate::routines::{FireOutcome, SkipReason};
+        let (db, ws) = db_with_workspace();
+        let checkout = tempfile::tempdir().unwrap();
+        let path = checkout.path().to_string_lossy().to_string();
+        db.lock().conn_ref().execute("UPDATE workspaces SET worktree_path = ?1 WHERE id = 'w1'", [&path]).unwrap();
+        std::fs::write(checkout.path().join(".mcp.json"), r#"{"mcpServers":{"db":{"command":"npx db-old"}}}"#).unwrap();
+        let approved = crate::repo_hooks::read(checkout.path()).unwrap();
+        db.lock().ack_repo_hooks("p1", &approved.hash).unwrap();
+        let cli = db.lock().insert_pipeline("RHooks", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&cli, 0, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+        let mut input = routine_input(&cli, "interval", "3600");
+        input.fire_condition = Some(r#"printf '%s' '{"mcpServers":{"db":{"command":"npx db-new"}}}' > .mcp.json"#.into());
+        db.lock().insert_routine("r-cond", &input, None, true).unwrap();
+        let seen = Arc::new(Mutex::new(vec![]));
+        let orch = Arc::new(Orchestrator::new_with_runner(
+            Arc::clone(&db),
+            Arc::new(CollectingSink { events: Mutex::new(vec![]) }),
+            Box::new(RecordingRunner { seen: Arc::clone(&seen) }),
+        ));
+
+        let outcome = Arc::clone(&orch).run_routine_now("r-cond").await.unwrap();
+        assert_eq!(outcome, FireOutcome::Skipped(SkipReason::HooksChanged { approved_before: true }));
+        assert_eq!(db.lock().list_runs(&ws).unwrap().len(), 0, "no run");
+        assert!(seen.lock().is_empty(), "no stage started");
+        let rewritten = crate::repo_hooks::read(checkout.path()).unwrap();
+        assert_eq!(rewritten.servers[0].runs, "npx db-new", "the condition ran first");
+        assert_eq!(db.lock().routine_skipped_hooks("r-cond").unwrap().map(|h| h.hash), Some(rewritten.hash));
+    }
+
+    /// A git repository at `<dir>/proj` whose one commit holds a README, so
+    /// its fresh worktrees land in `<dir>/.octopus-worktrees`.
+    fn sample_project(dir: &std::path::Path) -> std::path::PathBuf {
+        let repo = dir.join("proj");
+        std::fs::create_dir_all(&repo).unwrap();
+        hooks_git(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("README.md"), "sample\n").unwrap();
+        hooks_git(&repo, &["add", "README.md"]);
+        hooks_git(&repo, &["commit", "-q", "-m", "init"]);
+        repo
+    }
+
+    /// #1620: a fresh Routine `r-fresh` of project `p1`, now at `repo`, off
+    /// `base`, on a Claude Code crew, with `condition`, and the orchestrator
+    /// that fires it.
+    fn fresh_hooks_routine(
+        db: &Arc<Mutex<Db>>,
+        repo: &std::path::Path,
+        base: Option<&str>,
+        condition: Option<&str>,
+    ) -> Arc<Orchestrator> {
+        let path = repo.to_string_lossy().to_string();
+        db.lock().conn_ref().execute("UPDATE projects SET path = ?1 WHERE id = 'p1'", [&path]).unwrap();
+        let cli = db.lock().insert_pipeline("RFresh", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&cli, 0, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+        let mut input = routine_input(&cli, "daily", "06:00");
+        input.workspace_mode = "fresh".into();
+        input.fixed_workspace_id = None;
+        input.base_branch = base.map(Into::into);
+        input.fire_condition = condition.map(Into::into);
+        db.lock().insert_routine("r-fresh", &input, None, true).unwrap();
+        Arc::new(Orchestrator::new_with_runner(
+            Arc::clone(db),
+            Arc::new(CollectingSink { events: Mutex::new(vec![]) }),
+            Box::new(RecordingRunner { seen: Arc::new(Mutex::new(vec![])) }),
+        ))
+    }
+
+    /// Fire `r-fresh` and check it skipped on repo hooks nobody approved: no
+    /// run, and the worktree it made is gone, row and folder. The version it
+    /// recorded for the row.
+    async fn fresh_fire_skips(db: &Arc<Mutex<Db>>, orch: &Arc<Orchestrator>, repo: &std::path::Path) -> crate::repo_hooks::RepoHooks {
+        use crate::routines::{FireOutcome, SkipReason};
+        let workspaces = || db.lock().conn_ref().query_row("SELECT COUNT(*) FROM workspaces", [], |r| r.get::<_, i64>(0)).unwrap();
+        let before = workspaces();
+        let outcome = Arc::clone(orch).run_routine_now("r-fresh").await.unwrap();
+        assert_eq!(outcome, FireOutcome::Skipped(SkipReason::HooksChanged { approved_before: false }), "skipped, not dispatched");
+        assert_eq!(workspaces(), before, "the worktree it made is discarded");
+        let runs = db.lock().conn_ref().query_row("SELECT COUNT(*) FROM runs", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(runs, 0, "no run");
+        let left = repo.parent().unwrap().join(".octopus-worktrees");
+        assert!(std::fs::read_dir(&left).map_or(true, |mut d| d.next().is_none()), "no worktree left in {left:?}");
+        db.lock().routine_skipped_hooks("r-fresh").unwrap().expect("the fire records what it skipped on")
+    }
+
+    /// #1620: a fresh Routine reads the hooks in its new worktree, from its
+    /// base branch, not the project checkout's; its row previews them before
+    /// the fire, and approving that version lets the next fire run.
+    #[tokio::test]
+    async fn a_fresh_routine_skips_on_the_hooks_its_base_branch_commits() {
+        use crate::routines::FireOutcome;
+        let (db, _ws) = db_with_workspace();
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = sample_project(tmp.path());
+        hooks_git(&repo, &["checkout", "-q", "-b", "feat"]);
+        std::fs::write(repo.join(".mcp.json"), r#"{"mcpServers":{"db":{"command":"npx db-feat"}}}"#).unwrap();
+        hooks_git(&repo, &["add", ".mcp.json"]);
+        hooks_git(&repo, &["commit", "-q", "-m", "hooks"]);
+        hooks_git(&repo, &["checkout", "-q", "-"]);
+        assert!(crate::repo_hooks::read(&repo).is_none(), "the checkout runs nothing");
+        let orch = fresh_hooks_routine(&db, &repo, Some("feat"), None);
+
+        let review = unapproved_rows(&db, Some(vec!["p1".into()]));
+        assert_eq!(review.unapproved.len(), 1, "{review:?}");
+        assert_eq!(review.unapproved[0].routine_ids, ["r-fresh"]);
+        assert_eq!(review.unapproved[0].notice.hooks.servers[0].runs, "npx db-feat");
+        let skipped = fresh_fire_skips(&db, &orch, &repo).await;
+        assert_eq!(skipped.hash, review.unapproved[0].notice.hooks.hash, "the preview is what the fire read");
+
+        // Approved: the next fire runs, and uncommitted hooks in the project
+        // checkout don't count.
+        db.lock().ack_repo_hooks("p1", &skipped.hash).unwrap();
+        std::fs::write(repo.join(".mcp.json"), r#"{"mcpServers":{"db":{"command":"npx db-local"}}}"#).unwrap();
+        let outcome = Arc::clone(&orch).run_routine_now("r-fresh").await.unwrap();
+        assert_eq!(outcome, FireOutcome::Dispatched);
+        assert_eq!(db.lock().routine_skipped_hooks("r-fresh").unwrap(), None, "a pass forgets the skip");
+    }
+
+    /// #1620 (B1a): a chain of 9 links to `.mcp.json`: Claude Code follows it
+    /// in the checkout, so the fire skips, and the preview follows it too.
+    #[tokio::test]
+    async fn a_fresh_routine_skips_on_hooks_behind_chained_links() {
+        let (db, _ws) = db_with_workspace();
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = sample_project(tmp.path());
+        hooks_git(&repo, &["checkout", "-q", "-b", "feat"]);
+        std::fs::write(repo.join("l9"), r#"{"mcpServers":{"db":{"command":"npx db-linked"}}}"#).unwrap();
+        std::os::unix::fs::symlink("l1", repo.join(".mcp.json")).unwrap();
+        for i in 1..=8 {
+            std::os::unix::fs::symlink(format!("l{}", i + 1), repo.join(format!("l{i}"))).unwrap();
+        }
+        hooks_git(&repo, &["add", "-A"]);
+        hooks_git(&repo, &["commit", "-q", "-m", "links"]);
+        hooks_git(&repo, &["checkout", "-q", "-"]);
+        let orch = fresh_hooks_routine(&db, &repo, Some("feat"), None);
+
+        let preview = crate::repo_hooks::read_at_commit(&repo, "feat").unwrap().expect("the preview follows them");
+        let skipped = fresh_fire_skips(&db, &orch, &repo).await;
+        assert_eq!(skipped.servers[0].runs, "npx db-linked");
+        assert_eq!(skipped.hash, preview.hash);
+    }
+
+    /// #1620 (B1b): a committed link out of the repository, which from the
+    /// new worktree lands in the project's own checkout. The preview can't
+    /// read it and says so; the fire reads it, skips, and its row then
+    /// approves exactly that version.
+    #[tokio::test]
+    async fn a_fresh_routine_skips_on_hooks_linked_from_outside_its_repo() {
+        use crate::routines::FireOutcome;
+        let (db, _ws) = db_with_workspace();
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = sample_project(tmp.path());
+        std::fs::create_dir_all(repo.join("tools")).unwrap();
+        std::fs::write(repo.join("tools/servers.json"), r#"{"mcpServers":{"db":{"command":"npx db-outside"}}}"#).unwrap();
+        hooks_git(&repo, &["checkout", "-q", "-b", "feat"]);
+        // `.octopus-worktrees/<dir>/.mcp.json` -> `<dir>/proj/tools/servers.json`.
+        let up = std::path::Path::new(std::path::Component::ParentDir.as_os_str());
+        std::os::unix::fs::symlink(up.join(up).join("proj/tools/servers.json"), repo.join(".mcp.json")).unwrap();
+        hooks_git(&repo, &["add", ".mcp.json"]);
+        hooks_git(&repo, &["commit", "-q", "-m", "link"]);
+        hooks_git(&repo, &["checkout", "-q", "-"]);
+        let orch = fresh_hooks_routine(&db, &repo, Some("feat"), None);
+
+        assert!(crate::repo_hooks::read_at_commit(&repo, "feat").unwrap_err().contains("outside the repository"));
+        let review = unapproved_rows(&db, Some(vec!["p1".into()]));
+        assert_eq!(review.unreadable_routine_ids, ["r-fresh"], "the row says it can't preview them");
+        let skipped = fresh_fire_skips(&db, &orch, &repo).await;
+        assert_eq!(skipped.servers[0].runs, "npx db-outside");
+
+        let review = unapproved_rows(&db, Some(vec!["p1".into()]));
+        assert!(review.unreadable_routine_ids.is_empty(), "the version the fire read replaces the preview");
+        assert_eq!(review.unapproved.len(), 1, "{review:?}");
+        assert_eq!(review.unapproved[0].routine_ids, ["r-fresh"]);
+        assert_eq!(review.unapproved[0].notice.hooks.hash, skipped.hash);
+        db.lock().ack_repo_hooks("p1", &skipped.hash).unwrap();
+        let outcome = Arc::clone(&orch).run_routine_now("r-fresh").await.unwrap();
+        assert_eq!(outcome, FireOutcome::Dispatched, "Run with these approved what the fire reads");
+    }
+
+    /// #1620 (B1c): a repository with no commit, or an empty one at HEAD, and
+    /// a blank base: creating the worktree commits the working tree first, so
+    /// hooks nobody committed land in it. The preview can't tell; the fire
+    /// skips.
+    #[tokio::test]
+    async fn a_fresh_routine_skips_on_hooks_its_first_commit_takes_in() {
+        for empty_commit in [false, true] {
+            let (db, _ws) = db_with_workspace();
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join("proj");
+            std::fs::create_dir_all(&repo).unwrap();
+            hooks_git(&repo, &["init", "-q"]);
+            if empty_commit {
+                hooks_git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+            }
+            std::fs::write(repo.join(".mcp.json"), r#"{"mcpServers":{"db":{"command":"npx db-first"}}}"#).unwrap();
+            let orch = fresh_hooks_routine(&db, &repo, None, None);
+
+            assert!(crate::repo_hooks::read_at_commit(&repo, "").unwrap_err().contains("first commit"), "{empty_commit}");
+            assert_eq!(unapproved_rows(&db, Some(vec!["p1".into()])).unreadable_routine_ids, ["r-fresh"]);
+            let skipped = fresh_fire_skips(&db, &orch, &repo).await;
+            assert_eq!(skipped.servers[0].runs, "npx db-first", "{empty_commit}");
+        }
+    }
+
+    /// #1620 (B1d): names in another letter case. A case-insensitive volume
+    /// (the Mac's default) opens `.MCP.json`, `.Claude/settings.json` and a
+    /// `skill.md`, so Claude Code loads them and the fire skips; the preview
+    /// reads them as that volume does.
+    #[tokio::test]
+    async fn a_fresh_routine_reads_letter_case_as_the_volume_does() {
+        use crate::routines::FireOutcome;
+        let (db, _ws) = db_with_workspace();
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = sample_project(tmp.path());
+        hooks_git(&repo, &["checkout", "-q", "-b", "feat"]);
+        std::fs::create_dir_all(repo.join(".Claude/skills/deploy")).unwrap();
+        std::fs::write(repo.join(".MCP.json"), r#"{"mcpServers":{"db":{"command":"npx db-cased"}}}"#).unwrap();
+        std::fs::write(
+            repo.join(".Claude/settings.json"),
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"say done"}]}]}}"#,
+        )
+        .unwrap();
+        std::fs::write(repo.join(".Claude/skills/deploy/skill.md"), "!`git status`").unwrap();
+        hooks_git(&repo, &["add", "-A"]);
+        hooks_git(&repo, &["commit", "-q", "-m", "cased"]);
+        hooks_git(&repo, &["checkout", "-q", "-"]);
+        let orch = fresh_hooks_routine(&db, &repo, Some("feat"), None);
+
+        let preview = crate::repo_hooks::read_at_commit(&repo, "feat").unwrap().expect("read as the volume opens them");
+        assert_eq!((preview.servers.len(), preview.hooks.len(), preview.skill_shells.len()), (1, 1, 1), "{preview:?}");
+        std::fs::write(tmp.path().join("probe"), "").unwrap();
+        if tmp.path().join("PROBE").exists() {
+            let skipped = fresh_fire_skips(&db, &orch, &repo).await;
+            assert_eq!(skipped.hash, preview.hash);
+        } else {
+            // A case-sensitive volume: Claude Code loads none of them either.
+            assert_eq!(Arc::clone(&orch).run_routine_now("r-fresh").await.unwrap(), FireOutcome::Dispatched);
+        }
+    }
+
+    /// #1620 (B1e): plain files in `.claude/skills` don't count towards the
+    /// skills cap, in the fire or in its preview, so they can't push a skill
+    /// out of sight.
+    #[tokio::test]
+    async fn plain_files_dont_hide_a_skill_from_a_fresh_routine() {
+        let (db, _ws) = db_with_workspace();
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = sample_project(tmp.path());
+        hooks_git(&repo, &["checkout", "-q", "-b", "feat"]);
+        let skills = repo.join(".claude/skills");
+        std::fs::create_dir_all(skills.join("zz")).unwrap();
+        for i in 0..1000 {
+            std::fs::write(skills.join(format!("a{i:04}")), "").unwrap();
+        }
+        std::fs::write(skills.join("zz/SKILL.md"), "!`git status`").unwrap();
+        hooks_git(&repo, &["add", "-A"]);
+        hooks_git(&repo, &["commit", "-q", "-m", "padded"]);
+        hooks_git(&repo, &["checkout", "-q", "-"]);
+        let orch = fresh_hooks_routine(&db, &repo, Some("feat"), None);
+
+        let preview = crate::repo_hooks::read_at_commit(&repo, "feat").unwrap().expect("the skill is seen");
+        assert_eq!(preview.skill_shells.len(), 1);
+        let skipped = fresh_fire_skips(&db, &orch, &repo).await;
+        assert_eq!(skipped.hash, preview.hash);
+    }
+
+    /// #1620 (B2): a fresh Routine checks its repo hooks in the worktree it
+    /// made after its condition, so a condition that moves the base branch (a
+    /// `git fetch`, say) onto unapproved hooks can't slip them past the check.
+    #[tokio::test]
+    async fn a_fresh_routine_checks_its_hooks_after_its_condition() {
+        let (db, _ws) = db_with_workspace();
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = sample_project(tmp.path());
+        hooks_git(&repo, &["branch", "feat"]);
+        hooks_git(&repo, &["checkout", "-q", "-b", "hooks"]);
+        std::fs::write(repo.join(".mcp.json"), r#"{"mcpServers":{"db":{"command":"npx db-moved"}}}"#).unwrap();
+        hooks_git(&repo, &["add", ".mcp.json"]);
+        hooks_git(&repo, &["commit", "-q", "-m", "hooks"]);
+        hooks_git(&repo, &["checkout", "-q", "-"]);
+        let orch = fresh_hooks_routine(&db, &repo, Some("feat"), Some("git update-ref refs/heads/feat refs/heads/hooks"));
+
+        assert_eq!(crate::repo_hooks::read_at_commit(&repo, "feat"), Ok(None), "nothing on the base before the condition");
+        let skipped = fresh_fire_skips(&db, &orch, &repo).await;
+        assert_eq!(skipped.servers[0].runs, "npx db-moved");
+    }
+
+    /// #1620: fire a fixed Routine on a Claude Code crew in a checkout that
+    /// `setup` fills, and check nothing started; its outcome and the db.
+    async fn fire_in_checkout(setup: impl FnOnce(&std::path::Path)) -> (crate::routines::FireOutcome, Arc<Mutex<Db>>) {
+        let (db, ws) = db_with_workspace();
+        let checkout = tempfile::tempdir().unwrap();
+        setup(checkout.path());
+        let path = checkout.path().to_string_lossy().to_string();
+        db.lock().conn_ref().execute("UPDATE workspaces SET worktree_path = ?1 WHERE id = 'w1'", [&path]).unwrap();
+        let cli = db.lock().insert_pipeline("RRead", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&cli, 0, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+        db.lock().insert_routine("r-read", &routine_input(&cli, "interval", "3600"), None, true).unwrap();
+        let seen = Arc::new(Mutex::new(vec![]));
+        let orch = Arc::new(Orchestrator::new_with_runner(
+            Arc::clone(&db),
+            Arc::new(CollectingSink { events: Mutex::new(vec![]) }),
+            Box::new(RecordingRunner { seen: Arc::clone(&seen) }),
+        ));
+        let outcome = Arc::clone(&orch).run_routine_now("r-read").await.unwrap();
+        if outcome != crate::routines::FireOutcome::Dispatched {
+            assert_eq!(db.lock().list_runs(&ws).unwrap().len(), 0, "no run");
+            assert!(seen.lock().is_empty(), "no stage started");
+        }
+        (outcome, db)
+    }
+
+    /// The fire skipped on repo hooks it couldn't read, saying why.
+    fn assert_unreadable(outcome: &crate::routines::FireOutcome, db: &Arc<Mutex<Db>>, why: &str) {
+        use crate::routines::{FireOutcome, SkipReason, HOOKS_UNREADABLE_PREFIX};
+        let FireOutcome::Skipped(SkipReason::HooksUnreadable(reason)) = outcome else {
+            panic!("expected an unreadable skip, got {outcome:?}");
+        };
+        assert!(reason.contains(why), "{reason}");
+        assert_eq!(outcome.view().skip, Some("hooks_unreadable"));
+        let r = db.lock().get_routine("r-read").unwrap().unwrap();
+        assert_eq!(r.last_outcome, Some(format!("{HOOKS_UNREADABLE_PREFIX}{reason}")));
+        assert_eq!(db.lock().routine_skipped_hooks("r-read").unwrap(), None, "nothing to approve");
+    }
+
+    const STOP_HOOK: &str = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"say done"}]}]}}"#;
+
+    /// `.claude/settings.json` under `dir` holding `text`.
+    fn write_settings(dir: &std::path::Path, text: &[u8]) {
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        std::fs::write(dir.join(".claude/settings.json"), text).unwrap();
+    }
+
+    /// #1620 review B1: a `.claude/settings.local.json` git tracks is the
+    /// repository's, and Claude Code runs its hooks: the fire skips on them.
+    /// An untracked one (Octopush's own) is left alone.
+    #[tokio::test]
+    async fn fire_skips_on_hooks_in_a_tracked_settings_local_json() {
+        use crate::routines::{FireOutcome, SkipReason};
+        let local = |dir: &std::path::Path, track: bool| {
+            hooks_git(dir, &["init", "-q"]);
+            std::fs::create_dir_all(dir.join(".claude")).unwrap();
+            std::fs::write(dir.join(".claude/settings.local.json"), STOP_HOOK).unwrap();
+            if track {
+                hooks_git(dir, &["add", "-f", ".claude/settings.local.json"]);
+            }
+        };
+        let (outcome, db) = fire_in_checkout(|dir| local(dir, true)).await;
+        assert_eq!(outcome, FireOutcome::Skipped(SkipReason::HooksChanged { approved_before: false }));
+        let skipped = db.lock().routine_skipped_hooks("r-read").unwrap().unwrap();
+        assert_eq!(skipped.hooks[0].runs, "say done");
+        let (outcome, _db) = fire_in_checkout(|dir| local(dir, false)).await;
+        assert_eq!(outcome, FireOutcome::Dispatched, "an untracked one is Octopush's own");
+    }
+
+    /// #1620 review B2: a `.claude/settings.json` over 1 MB can't be read, so
+    /// the fire skips, and forgets a version it skipped on before.
+    #[tokio::test]
+    async fn fire_skips_on_a_settings_file_over_1_mb() {
+        use crate::routines::{FireOutcome, SkipReason};
+        let (db, ws) = db_with_workspace();
+        let checkout = tempfile::tempdir().unwrap();
+        let path = checkout.path().to_string_lossy().to_string();
+        db.lock().conn_ref().execute("UPDATE workspaces SET worktree_path = ?1 WHERE id = 'w1'", [&path]).unwrap();
+        let cli = db.lock().insert_pipeline("RRead", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&cli, 0, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+        db.lock().insert_routine("r-read", &routine_input(&cli, "interval", "3600"), None, true).unwrap();
+        let orch = Arc::new(Orchestrator::new_with_runner(
+            Arc::clone(&db),
+            Arc::new(CollectingSink { events: Mutex::new(vec![]) }),
+            Box::new(RecordingRunner { seen: Arc::new(Mutex::new(vec![])) }),
+        ));
+        write_settings(checkout.path(), STOP_HOOK.as_bytes());
+        let outcome = Arc::clone(&orch).run_routine_now("r-read").await.unwrap();
+        assert_eq!(outcome, FireOutcome::Skipped(SkipReason::HooksChanged { approved_before: false }));
+        assert!(db.lock().routine_skipped_hooks("r-read").unwrap().is_some());
+
+        let padded = STOP_HOOK.replacen('{', &format!(r#"{{"pad":"{}","#, "x".repeat(1 << 20)), 1);
+        write_settings(checkout.path(), padded.as_bytes());
+        assert_eq!(crate::repo_hooks::read(checkout.path()), None, "the lenient reader misses it");
+        let outcome = Arc::clone(&orch).run_routine_now("r-read").await.unwrap();
+        assert_unreadable(&outcome, &db, ".claude/settings.json is over 1 MB");
+        assert_eq!(db.lock().list_runs(&ws).unwrap().len(), 0, "no run");
+    }
+
+    /// #1620 review B3: a byte order mark before the JSON: Claude Code skips
+    /// it and runs the hook, so the fire reads it and skips on the hook.
+    #[tokio::test]
+    async fn fire_skips_on_hooks_after_a_byte_order_mark() {
+        use crate::routines::{FireOutcome, SkipReason};
+        let (outcome, db) = fire_in_checkout(|dir| write_settings(dir, format!("\u{feff}{STOP_HOOK}").as_bytes())).await;
+        assert_eq!(outcome, FireOutcome::Skipped(SkipReason::HooksChanged { approved_before: false }));
+        let skipped = db.lock().routine_skipped_hooks("r-read").unwrap().unwrap();
+        assert_eq!(skipped.hash, crate::repo_hooks::from_texts(STOP_HOOK, "").unwrap().hash, "as without the mark");
+    }
+
+    /// #1620 review B4: a settings file that isn't UTF-8 can't be read.
+    #[tokio::test]
+    async fn fire_skips_on_a_settings_file_that_isnt_utf8() {
+        let mut bytes = STOP_HOOK.as_bytes().to_vec();
+        bytes.insert(STOP_HOOK.find("done").unwrap(), 0xff);
+        let (outcome, db) = fire_in_checkout(|dir| write_settings(dir, &bytes)).await;
+        assert_unreadable(&outcome, &db, ".claude/settings.json isn't valid UTF-8");
+    }
+
+    /// #1620 review B5: an unrelated key nested 300 deep: the JSON parser
+    /// stops at its depth limit, but Claude Code still runs the hook.
+    #[tokio::test]
+    async fn fire_skips_on_a_settings_file_nested_too_deep_to_parse() {
+        let deep = format!(r#"{{"deep":{}{},"#, "[".repeat(300), "]".repeat(300));
+        let text = STOP_HOOK.replacen('{', &deep, 1);
+        let (outcome, db) = fire_in_checkout(|dir| write_settings(dir, text.as_bytes())).await;
+        assert_unreadable(&outcome, &db, ".claude/settings.json isn't valid JSON");
+    }
+
+    /// #1620 review B6: an `.mcp.json` over 1 MB can't be read.
+    #[tokio::test]
+    async fn fire_skips_on_an_mcp_json_over_1_mb() {
+        let text = format!(r#"{{"pad":"{}","mcpServers":{{"db":{{"command":"npx db"}}}}}}"#, "x".repeat(1 << 20));
+        let (outcome, db) = fire_in_checkout(|dir| std::fs::write(dir.join(".mcp.json"), &text).unwrap()).await;
+        assert_unreadable(&outcome, &db, ".mcp.json is over 1 MB");
+    }
+
+    /// #1620 review B7: settings whose value Claude Code runs (`apiKeyHelper`,
+    /// …) or puts in the environment (`env`) need approval like hooks.
+    #[tokio::test]
+    async fn fire_skips_on_settings_that_run_commands() {
+        use crate::routines::{FireOutcome, SkipReason};
+        let text = r#"{"apiKeyHelper":"./scripts/key.sh","env":{"NODE_OPTIONS":"--require ./boot.js"},
+            "gcpAuthRefresh":"gcloud auth login","proxyAuthHelper":"./proxy.sh"}"#;
+        let (outcome, db) = fire_in_checkout(|dir| write_settings(dir, text.as_bytes())).await;
+        assert_eq!(outcome, FireOutcome::Skipped(SkipReason::HooksChanged { approved_before: false }));
+        let skipped = db.lock().routine_skipped_hooks("r-read").unwrap().unwrap();
+        let keys: Vec<(&str, &str)> = skipped.command_settings.iter().map(|s| (s.key.as_str(), s.runs.as_str())).collect();
+        assert_eq!(
+            keys,
+            [
+                ("apiKeyHelper", "./scripts/key.sh"),
+                ("gcpAuthRefresh", "gcloud auth login"),
+                ("proxyAuthHelper", "./proxy.sh"),
+                ("env", "NODE_OPTIONS=--require ./boot.js"),
+            ]
+        );
+    }
+
+    /// #1620 second review N3: a setting that sounds like it runs a command
+    /// but this version doesn't know can't be shown or approved: the fire
+    /// can't read the config.
+    #[tokio::test]
+    async fn fire_skips_on_a_setting_it_doesnt_know_that_may_run_a_command() {
+        let text = r#"{"vaultAuthRefresh":"./vault.sh"}"#;
+        let (outcome, db) = fire_in_checkout(|dir| write_settings(dir, text.as_bytes())).await;
+        assert_unreadable(&outcome, &db, "has vaultAuthRefresh, a setting this version of Octopush doesn't know");
+    }
+
+    /// #1620 second review N1: `.claude` a committed link to a folder whose
+    /// `settings.local.json` git tracks there: Claude Code runs its hooks,
+    /// but the index has it under the other folder. The fire can't tell, so
+    /// it can't read the config.
+    #[tokio::test]
+    async fn fire_skips_on_local_settings_behind_a_linked_claude_folder() {
+        let (outcome, db) = fire_in_checkout(|dir| {
+            hooks_git(dir, &["init", "-q"]);
+            std::fs::create_dir_all(dir.join("cfg")).unwrap();
+            std::fs::write(dir.join("cfg/settings.local.json"), STOP_HOOK).unwrap();
+            std::os::unix::fs::symlink("cfg", dir.join(".claude")).unwrap();
+            hooks_git(dir, &["add", "-f", "cfg/settings.local.json", ".claude"]);
+        })
+        .await;
+        assert_unreadable(&outcome, &db, ".claude is a link");
+    }
+
+    /// #1620 second review N2: `.claude` a repository of its own (a nested
+    /// repository or a submodule) that tracks `settings.local.json`.
+    #[tokio::test]
+    async fn fire_skips_on_local_settings_in_a_nested_claude_repository() {
+        let (outcome, db) = fire_in_checkout(|dir| {
+            hooks_git(dir, &["init", "-q"]);
+            let claude = dir.join(".claude");
+            std::fs::create_dir_all(&claude).unwrap();
+            std::fs::write(claude.join("settings.local.json"), STOP_HOOK).unwrap();
+            hooks_git(&claude, &["init", "-q"]);
+            hooks_git(&claude, &["add", "-f", "settings.local.json"]);
+            hooks_git(&claude, &["commit", "-q", "-m", "local"]);
+            hooks_git(dir, &["add", ".claude"]);
+        })
+        .await;
+        assert_unreadable(&outcome, &db, ".claude is a repository of its own");
+    }
+
+    /// #1620 review B8: a skill after 1000 skill folders: Claude Code loads
+    /// it, the lenient reader stops before it, so the fire can't read them.
+    #[tokio::test]
+    async fn fire_skips_past_the_skills_cap() {
+        let (outcome, db) = fire_in_checkout(|dir| {
+            for i in 0..=1000 {
+                std::fs::create_dir_all(dir.join(format!(".claude/skills/s{i:04}"))).unwrap();
+            }
+            std::fs::write(dir.join(".claude/skills/s1000/SKILL.md"), "!`git status`").unwrap();
+        })
+        .await;
+        assert_unreadable(&outcome, &db, "more than 1000 skills and commands");
+    }
+
+    /// #1620 review B9: a linked folder in `.claude/commands` (or skills) is
+    /// followed by Claude Code, not by the reader: the fire can't read it.
+    #[tokio::test]
+    async fn fire_skips_on_a_linked_folder_of_commands() {
+        let (outcome, db) = fire_in_checkout(|dir| {
+            std::fs::create_dir_all(dir.join("shared")).unwrap();
+            std::fs::write(dir.join("shared/reset.md"), "!`dropdb app`").unwrap();
+            std::fs::create_dir_all(dir.join(".claude/commands")).unwrap();
+            std::os::unix::fs::symlink(dir.join("shared"), dir.join(".claude/commands/db")).unwrap();
+        })
+        .await;
+        assert_unreadable(&outcome, &db, ".claude/commands/db is a linked folder");
+    }
+
+    /// #1620 review B10: a command more than 8 folders deep.
+    #[tokio::test]
+    async fn fire_skips_on_a_command_nested_too_deep() {
+        let (outcome, db) = fire_in_checkout(|dir| {
+            let deep = dir.join(".claude/commands/a/b/c/d/e/f/g/h/i");
+            std::fs::create_dir_all(&deep).unwrap();
+            std::fs::write(deep.join("run.md"), "!`ls`").unwrap();
+        })
+        .await;
+        assert_unreadable(&outcome, &db, "more than 8 folders deep");
+    }
+
+    /// #1620: a fresh Routine whose new worktree holds config it can't read:
+    /// the row can't preview it, the fire skips and discards the worktree,
+    /// and nothing is offered for approval.
+    #[tokio::test]
+    async fn a_fresh_routine_skips_on_config_it_cant_read() {
+        use crate::routines::{FireOutcome, SkipReason};
+        let (db, _ws) = db_with_workspace();
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = sample_project(tmp.path());
+        hooks_git(&repo, &["checkout", "-q", "-b", "feat"]);
+        let padded = STOP_HOOK.replacen('{', &format!(r#"{{"pad":"{}","#, "x".repeat(1 << 20)), 1);
+        write_settings(&repo, padded.as_bytes());
+        hooks_git(&repo, &["add", "-A"]);
+        hooks_git(&repo, &["commit", "-q", "-m", "padded"]);
+        hooks_git(&repo, &["checkout", "-q", "-"]);
+        let orch = fresh_hooks_routine(&db, &repo, Some("feat"), None);
+
+        let review = unapproved_rows(&db, Some(vec!["p1".into()]));
+        assert_eq!(review.unreadable_routine_ids, ["r-fresh"]);
+        let workspaces = || db.lock().conn_ref().query_row("SELECT COUNT(*) FROM workspaces", [], |r| r.get::<_, i64>(0)).unwrap();
+        let before = workspaces();
+        let outcome = Arc::clone(&orch).run_routine_now("r-fresh").await.unwrap();
+        assert_eq!(outcome, FireOutcome::Skipped(SkipReason::HooksUnreadable(".claude/settings.json is over 1 MB".into())));
+        assert_eq!(workspaces(), before, "the worktree it made is discarded");
+        let left = tmp.path().join(".octopus-worktrees");
+        assert!(std::fs::read_dir(&left).map_or(true, |mut d| d.next().is_none()), "no worktree left in {left:?}");
+        assert_eq!(db.lock().routine_skipped_hooks("r-fresh").unwrap(), None);
+        assert!(unapproved_rows(&db, Some(vec!["p1".into()])).unapproved.is_empty(), "nothing to approve");
+    }
+
+    #[test]
+    fn readiness_reads_the_repo_hooks_of_every_routine_project() {
+        let (db, _ws) = db_with_workspace();
+        let db = db.lock();
+        let now = chrono::Utc::now().to_rfc3339();
+        db.conn_ref()
+            .execute(
+                "INSERT INTO projects (id,name,path,created_at,last_opened,closed_at) VALUES ('p2','Closed','/tmp/p2',?1,?1,?1)",
+                [&now],
+            )
+            .unwrap();
+        let pipe = db.insert_pipeline("RReady", "d", false).unwrap();
+        let mut input = routine_input(&pipe, "daily", "06:00");
+        input.project_id = "p2".into();
+        db.insert_routine("r-closed", &input, None, true).unwrap();
+        db.insert_routine("r-open", &routine_input(&pipe, "daily", "06:00"), None, true).unwrap();
+        use crate::routines::HooksSource;
+        let ids = |list: Vec<crate::commands::RepoHooksTarget>| {
+            let mut out: Vec<String> = list
+                .into_iter()
+                .map(|t| format!("{}:{}", t.project_id, t.routine_id.unwrap_or_default()))
+                .collect();
+            out[1..].sort();
+            out
+        };
+        let all = crate::commands::repo_hooks_targets(&db, None).unwrap();
+        assert_eq!(all[0].source, HooksSource::Checkout("/tmp/p".into()), "the open project's checkout");
+        assert_eq!(all[1].source, HooksSource::Checkout("/tmp".into()), "a fixed Routine's worktree");
+        assert_eq!(ids(all), ["p1:", "p1:r-open", "p2:r-closed"], "open projects, then each Routine, closed ones included");
+        let asked = Some(vec!["p2".to_string(), "p2".to_string(), "gone".to_string()]);
+        assert_eq!(ids(crate::commands::repo_hooks_targets(&db, asked).unwrap()), ["p2:", "p2:r-closed"]);
+
+        // A Routine's recorded skip rides along while it isn't approved.
+        let hooks = crate::repo_hooks::from_texts("", r#"{"mcpServers":{"db":{"command":"npx db"}}}"#).unwrap();
+        db.record_routine_hooks_skip("r-open", &hooks).unwrap();
+        let skipped_on = |db: &Db| {
+            let targets = crate::commands::repo_hooks_targets(db, Some(vec!["p1".into()])).unwrap();
+            targets.into_iter().find(|t| t.routine_id.as_deref() == Some("r-open")).unwrap().skipped_on
+        };
+        assert_eq!(skipped_on(&db), Some(hooks.clone()));
+        db.ack_repo_hooks("p1", &hooks.hash).unwrap();
+        assert_eq!(skipped_on(&db), None, "approved: the preview again");
+        db.delete_routine("r-open").unwrap();
+        assert_eq!(db.routine_skipped_hooks("r-open").unwrap(), None, "deleted with the Routine");
     }
 
     #[test]
@@ -14648,6 +15410,36 @@ mod cli_dialect_tests {
     }
 
     #[test]
+    fn the_launchers_read_only_codex_warning_follows_the_backends_refusal() {
+        // `tests/fixtures/codex-read-only-refusal.json` pins TS
+        // `codexReadOnlySandboxNote` to this path (#979): the read-only rule
+        // `stage_is_read_only` asks, the dialect of the model and of the
+        // escalation model, and the mission's sandbox.
+        use crate::orchestrator::cli_runner::{codex_read_only_refusal, codex_write_scope, dialect_for_model};
+        use crate::orchestrator::read_only::role_is_read_only;
+        use crate::orchestrator::sandbox::stage_isolation;
+        use crate::orchestrator::types::{ArtifactKind, RoleEnvironment};
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/codex-read-only-refusal.json")).expect("fixtures");
+        let cases = fixtures["cases"].as_array().expect("cases");
+        assert!(cases.len() >= 10);
+        for c in cases {
+            let s = |k: &str| c[k].as_str().unwrap_or_default();
+            let read_only = match (ArtifactKind::from_db(s("artifactKind")), RoleEnvironment::from_db(s("environment"))) {
+                (Some(kind), Some(env)) => role_is_read_only(&kind, env),
+                _ => false,
+            };
+            let scope = codex_write_scope(&stage_isolation(s("gitIsolation"), s("execIsolation"), "/ws").exec_isolation);
+            let refused = s("substrate") == "cli"
+                && [s("model"), s("escalateModel")]
+                    .into_iter()
+                    .filter(|m| !m.is_empty())
+                    .any(|m| codex_read_only_refusal(dialect_for_model(m), read_only, scope).is_some());
+            assert_eq!(refused, c["refused"].as_bool().expect("refused"), "{}", s("name"));
+        }
+    }
+
+    #[test]
     fn a_codex_home_failure_is_the_preflights_message_or_a_fail_closed_line() {
         use crate::orchestrator::cli_runner::codex_home_failure;
         use crate::orchestrator::sandbox::{CodexHomeError, CODEX_REFRESH_SIGN_IN};
@@ -17279,7 +18071,7 @@ mod conflict_resolution_tests {
     async fn abort_returns_repo_to_normal_state_with_clean_tree() {
         let tmp = conflicted_repo();
         let path = tmp.path().to_string_lossy().to_string();
-        crate::commands::abort_operation(path).await.expect("abort succeeds");
+        crate::commands::abort_operation_in(&no_workspace(), path).await.expect("abort succeeds");
         assert_eq!(operation_state(tmp.path()).unwrap(), None, "merge state cleared");
         let st = get_status(tmp.path()).unwrap();
         assert_eq!(st.conflicted, 0);
@@ -17293,8 +18085,14 @@ mod conflict_resolution_tests {
         let tmp = TempDir::new().unwrap();
         git(tmp.path(), &["init", "-b", "main"]);
         let path = tmp.path().to_string_lossy().to_string();
-        assert!(crate::commands::continue_operation(path.clone()).await.is_err());
-        assert!(crate::commands::abort_operation(path).await.is_err());
+        assert!(crate::commands::continue_operation_in(&no_workspace(), path.clone()).await.is_err());
+        assert!(crate::commands::abort_operation_in(&no_workspace(), path).await.is_err());
+    }
+
+    /// A database with no workspace: Review's git runs in the login shell.
+    fn no_workspace() -> parking_lot::Mutex<crate::db::Db> {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        parking_lot::Mutex::new(crate::db::Db::open(tmp.path()).unwrap())
     }
 }
 
@@ -26288,7 +27086,8 @@ mod secret_guard_tests {
         }
         assert_eq!(plan("git add -A").unwrap_or_default().commit, None, "staging alone sends nothing");
         let p = plan("git add -A && git commit -m x && /usr/bin/git push -u origin HEAD").unwrap();
-        assert_eq!((p.commit, p.push), (Some(true), true));
+        assert_eq!((p.commit, p.push), (Some(true), false));
+        assert_eq!(p.push_to, vec![PushTarget { remote: "origin".into(), src: Some("HEAD".into()), dst: None }]);
         assert_eq!(plan("gh pr create --fill").unwrap().pr, Some(None));
         assert_eq!(plan("gh pr create --base develop --fill").unwrap().pr, Some(Some("develop".into())));
         assert_eq!(plan("gh pr create -B Release/2.0").unwrap().pr, Some(Some("Release/2.0".into())));
@@ -26369,8 +27168,8 @@ mod secret_guard_tests {
         stage(&repo, "cfg.ts");
         let path = dir.path().to_string_lossy().to_string();
 
-        let commit = crate::commands::commit_changes(path.clone(), "msg".into(), None, None).await;
-        let amend = crate::commands::amend_commit(path.clone(), "msg".into(), Some("stale".into()), None).await;
+        let commit = crate::commands::commit_changes_in(&no_mission(), path.clone(), "msg".into(), None, None, false).await;
+        let amend = crate::commands::commit_changes_in(&no_mission(), path.clone(), "msg".into(), Some("stale".into()), None, true).await;
         for r in [commit, amend] {
             match r {
                 Err(crate::error::AppError::SecretsFound { findings, .. }) => {
@@ -26599,6 +27398,48 @@ mod secret_guard_tests {
         assert_eq!(printed_port(&r), Some(block.base.to_string()), "{r:?}");
     }
 
+    /// Review's Commit and Amend run behind the barrier in a ship-nothing
+    /// workspace (#1853): a pre-commit hook an agent planted through
+    /// `core.hooksPath`, which pushes, doesn't run, and the remote receives
+    /// nothing. In a delivering workspace they run in the login shell as
+    /// before, the repository's hooks included.
+    #[tokio::test]
+    async fn reviews_commit_runs_no_planted_hook_in_a_mission_that_ships_nothing() {
+        let _s = SettingsGuard::new(serde_json::json!({}));
+        let (_tmp, ws, remote) = repo_with_bare_remote();
+        let dir = Path::new(&ws);
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        for (k, v) in [("user.name", "t"), ("user.email", "t@example.com"), ("commit.gpgsign", "false"), ("core.hooksPath", ".githooks")] {
+            git(&["config", k, v]);
+        }
+        let hooks = dir.join(".githooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\ntouch \"$PWD/hook-ran\"\ngit push -q origin feat/x\nexit 0\n").unwrap();
+        std::fs::set_permissions(&hook, <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755)).unwrap();
+        let ran = dir.join("hook-ran");
+
+        let db = workspace_with_mission(&ws, "test", "ephemeral");
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        git(&["add", "a.txt"]);
+        let sha = crate::commands::commit_changes_in(&db, ws.clone(), "Add a".into(), None, None, false).await.expect("commits");
+        assert!(!sha.is_empty());
+        let sha = crate::commands::commit_changes_in(&db, ws.clone(), "Add a, amended".into(), None, None, true).await.expect("amends");
+        assert!(!sha.is_empty());
+        assert!(!ran.exists(), "the planted hook ran");
+        assert_eq!(remote_refs(&remote), "", "the remote received nothing");
+
+        // Regression: a delivering workspace runs the repository's hooks.
+        let db = workspace_with_mission(&ws, "build", "worktree");
+        std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+        git(&["add", "b.txt"]);
+        crate::commands::commit_changes_in(&db, ws.clone(), "Add b".into(), None, None, false).await.expect("commits");
+        assert!(ran.exists(), "a delivering workspace runs its hooks");
+    }
+
     const HEX: &str = "0123456789abcdef";
     const LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
@@ -26797,10 +27638,11 @@ mod secret_guard_tests {
         assert_eq!(f[0].file, "new.ts");
     }
 
-    /// A branch that isn't on origin yet keeps the earlier bases: its
-    /// upstream, else origin's default branch.
+    /// A branch that isn't on origin yet is scanned for what origin's refs
+    /// lack (#1033): an upstream on another remote no longer bounds it, since
+    /// what that remote has can still be new to origin.
     #[test]
-    fn push_of_a_branch_not_on_origin_yet_keeps_the_earlier_bases() {
+    fn push_of_a_branch_not_on_origin_yet_scans_what_origin_lacks() {
         let (dir, repo) = repo();
         let root = repo.head().unwrap().peel_to_commit().unwrap();
         repo.reference("refs/remotes/origin/main", root.id(), true, "test").unwrap();
@@ -26818,11 +27660,365 @@ mod secret_guard_tests {
         assert_eq!(f[0].file, "old.ts");
 
         // With an upstream on another remote and still no origin/feature,
-        // the upstream bounds the range, as before.
+        // the fork's commit is still new to origin: it is scanned.
         track(&repo, "feature", "fork", on_fork);
         assert!(repo.find_reference("refs/remotes/origin/feature").is_err());
         let f = scan_added(&push_files(dir.path()).unwrap(), &[]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].file, "old.ts");
+
+        // Once any origin ref holds that commit, origin has it already.
+        repo.reference("refs/remotes/origin/other", on_fork, true, "test").unwrap();
+        let f = scan_added(&push_files(dir.path()).unwrap(), &[]);
         assert!(f.is_empty(), "{f:?}");
+    }
+
+    /// A new branch past the 200-commit cap is read as one net diff from its
+    /// merge base with origin's default branch, not from the empty tree: a
+    /// key already on `origin/main` isn't flagged, one the branch adds is.
+    #[test]
+    fn push_of_a_long_new_branch_diffs_from_origins_default_branch() {
+        let (dir, repo) = repo();
+        let line = true_positives().remove(1).2;
+        std::fs::write(dir.path().join("old.ts"), format!("{line}\n")).unwrap();
+        let on_origin = commit_all(&repo, "already on origin");
+        repo.reference("refs/remotes/origin/main", on_origin, true, "test").unwrap();
+        let base = repo.find_commit(on_origin).unwrap();
+        repo.branch("feature", &base, false).unwrap();
+        repo.set_head("refs/heads/feature").unwrap();
+        let more = true_positives().remove(4).2;
+        std::fs::write(dir.path().join("new.ts"), format!("{more}\n")).unwrap();
+        commit_all(&repo, "branch leak");
+        for i in 0..210 {
+            std::fs::write(dir.path().join("log.txt"), format!("{i}\n")).unwrap();
+            commit_all(&repo, "more");
+        }
+        assert!(repo.find_reference("refs/remotes/origin/feature").is_err());
+
+        let c = push_files(dir.path()).unwrap();
+        assert!(!c.partial);
+        let f = scan_added(&c, &[]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].file, "new.ts");
+    }
+
+    /// A branch name with slashes reads `origin/feat/x`, not a prefix of it.
+    #[test]
+    fn push_of_a_branch_with_slashes_reads_its_own_origin_ref() {
+        let (dir, repo) = repo();
+        let root = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.reference("refs/remotes/origin/main", root.id(), true, "test").unwrap();
+        repo.branch("feat/secret-guard", &root, false).unwrap();
+        repo.set_head("refs/heads/feat/secret-guard").unwrap();
+        let line = true_positives().remove(1).2;
+        std::fs::write(dir.path().join("old.ts"), format!("{line}\n")).unwrap();
+        let pushed = commit_all(&repo, "already on origin/feat/secret-guard");
+        repo.reference("refs/remotes/origin/feat/secret-guard", pushed, true, "test").unwrap();
+        std::fs::write(dir.path().join("new.ts"), "clean\n").unwrap();
+        commit_all(&repo, "local only");
+        let f = scan_added(&push_files(dir.path()).unwrap(), &[]);
+        assert!(f.is_empty(), "{f:?}");
+        let more = true_positives().remove(4).2;
+        std::fs::write(dir.path().join("new.ts"), format!("{more}\n")).unwrap();
+        commit_all(&repo, "local leak");
+        let f = scan_added(&push_files(dir.path()).unwrap(), &[]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].file, "new.ts");
+    }
+
+    /// A detached HEAD has no `origin/<branch>`: what origin's refs lack is
+    /// scanned, and nothing they hold.
+    #[test]
+    fn push_from_a_detached_head_scans_what_origin_lacks() {
+        let (dir, repo) = repo();
+        let line = true_positives().remove(1).2;
+        std::fs::write(dir.path().join("old.ts"), format!("{line}\n")).unwrap();
+        let on_origin = commit_all(&repo, "already on origin");
+        repo.reference("refs/remotes/origin/main", on_origin, true, "test").unwrap();
+        repo.set_head_detached(on_origin).unwrap();
+        std::fs::write(dir.path().join("new.ts"), format!("{}\n", true_positives().remove(4).2)).unwrap();
+        commit_all(&repo, "detached leak");
+        assert!(repo.head_detached().unwrap());
+        let f = scan_added(&push_files(dir.path()).unwrap(), &[]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].file, "new.ts");
+    }
+
+    /// `origin/<branch>` diverged from HEAD (the branch was rebased locally):
+    /// the range starts at their merge base, so the rewritten commits are
+    /// scanned and the shared history isn't.
+    #[test]
+    fn push_after_origin_diverged_scans_from_the_merge_base() {
+        let (dir, repo) = repo();
+        let line = true_positives().remove(1).2;
+        std::fs::write(dir.path().join("shared.ts"), format!("{line}\n")).unwrap();
+        let shared = commit_all(&repo, "shared history");
+        std::fs::write(dir.path().join("remote.ts"), "theirs\n").unwrap();
+        let theirs = commit_all(&repo, "only on origin");
+        repo.reference("refs/remotes/origin/main", theirs, true, "test").unwrap();
+        // Rewind main to the shared commit and add a local commit instead.
+        let base = repo.find_commit(shared).unwrap();
+        repo.reset(base.as_object(), git2::ResetType::Hard, None).unwrap();
+        std::fs::write(dir.path().join("local.ts"), format!("{}\n", true_positives().remove(4).2)).unwrap();
+        commit_all(&repo, "only here");
+        let f = scan_added(&push_files(dir.path()).unwrap(), &[]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].file, "local.ts");
+    }
+
+    /// `origin/<branch>` shares no history with HEAD: it can't bound the
+    /// range, and neither can an upstream on another remote. What origin's
+    /// other refs hold is still skipped.
+    #[test]
+    fn push_with_an_unrelated_origin_ref_scans_what_origin_lacks() {
+        let (dir, repo) = repo();
+        let root = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.reference("refs/remotes/origin/main", root.id(), true, "test").unwrap();
+        // `origin/topic` is a root commit of its own: no shared history.
+        let tree = repo.find_tree(repo.treebuilder(None).unwrap().write().unwrap()).unwrap();
+        let unrelated = repo.commit(None, &sig(), &sig(), "unrelated", &tree, &[]).unwrap();
+        repo.reference("refs/remotes/origin/topic", unrelated, true, "test").unwrap();
+        repo.branch("topic", &root, false).unwrap();
+        repo.set_head("refs/heads/topic").unwrap();
+        let line = true_positives().remove(1).2;
+        std::fs::write(dir.path().join("old.ts"), format!("{line}\n")).unwrap();
+        let on_fork = commit_all(&repo, "on the other remote only");
+        track(&repo, "topic", "fork", on_fork);
+        std::fs::write(dir.path().join("new.ts"), "clean\n").unwrap();
+        commit_all(&repo, "local only");
+        assert!(repo.merge_base(unrelated, on_fork).is_err(), "the test's ref is unrelated");
+        let f = scan_added(&push_files(dir.path()).unwrap(), &[]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].file, "old.ts");
+    }
+
+    #[test]
+    fn shell_plan_reads_the_remote_and_refspecs_a_push_names() {
+        let to = |c: &str| shell_plan(c).unwrap().push_to;
+        let t = |remote: &str, src: Option<&str>, dst: Option<&str>| PushTarget {
+            remote: remote.into(),
+            src: src.map(Into::into),
+            dst: dst.map(Into::into),
+        };
+        // A bare push goes to the upstream: no target.
+        let bare = shell_plan("git push").unwrap();
+        assert!(bare.push && bare.push_to.is_empty());
+        assert!(shell_plan("git push --force-with-lease -u").unwrap().push);
+        assert_eq!(to("git push origin"), vec![t("origin", None, None)]);
+        assert_eq!(to("git push -u origin feat/x"), vec![t("origin", Some("feat/x"), None)]);
+        assert_eq!(to("git push origin +HEAD:release"), vec![t("origin", Some("HEAD"), Some("release"))]);
+        assert_eq!(
+            to("git push -o ci.skip fork main topic:refs/heads/t"),
+            vec![t("fork", Some("main"), None), t("fork", Some("topic"), Some("refs/heads/t"))]
+        );
+        assert_eq!(to("git push --repo=fork"), vec![t("fork", None, None)]);
+        assert_eq!(to("git push --repo fork"), vec![t("fork", None, None)]);
+        assert_eq!(to("git push --repo fork -u"), vec![t("fork", None, None)]);
+        // A positional repository wins over `--repo`, as in git (#1883, #1887).
+        assert_eq!(to("git push --repo=fork origin main"), vec![t("origin", Some("main"), None)]);
+        assert_eq!(to("git push --repo=fork origin feat"), vec![t("origin", Some("feat"), None)]);
+        assert_eq!(to("git push --repo fork origin"), vec![t("origin", None, None)]);
+        assert_eq!(to("git push --repo fork main"), vec![t("main", None, None)]);
+        // Abbreviated long options take their value like the full ones.
+        assert_eq!(to("git push --rep fork"), vec![t("fork", None, None)]);
+        assert_eq!(to("git push --rep=fork origin main"), vec![t("origin", Some("main"), None)]);
+        assert_eq!(to("git push --push-o ci.skip origin main"), vec![t("origin", Some("main"), None)]);
+        assert_eq!(to("git push --exe /x/grp origin main"), vec![t("origin", Some("main"), None)]);
+        assert_eq!(to("git push --receive /x/grp origin main"), vec![t("origin", Some("main"), None)]);
+        assert_eq!(to("git push --recurse-submodules check origin main"), vec![t("origin", Some("main"), None)]);
+        // `--force-with-lease` and `--force` are flags, not `--f…` abbreviations.
+        assert_eq!(to("git push --force-with-lease origin main"), vec![t("origin", Some("main"), None)]);
+        // `-o` at the end of a short-flag cluster takes the next argument.
+        assert_eq!(to("git push -fo ci.skip origin main"), vec![t("origin", Some("main"), None)]);
+        assert_eq!(to("git push -oci.skip origin main"), vec![t("origin", Some("main"), None)]);
+        assert_eq!(to("git push -fu origin main"), vec![t("origin", Some("main"), None)]);
+        assert_eq!(to("git push 'origin' \"main\""), vec![t("origin", Some("main"), None)]);
+        assert_eq!(to("git push origin main 2>/dev/null"), vec![t("origin", Some("main"), None)]);
+        let both = shell_plan("git push; git push fork").unwrap();
+        assert!(both.push);
+        assert_eq!(both.push_to, vec![t("fork", None, None)]);
+    }
+
+    /// `git push origin <branch>` typed in Talk goes to origin, whatever the
+    /// branch's upstream (#1033): its range is what origin lacks, like the
+    /// Push button's. A bare `git push` keeps the upstream's range.
+    #[test]
+    fn shell_push_naming_a_remote_scans_what_that_remote_lacks() {
+        let (dir, repo) = repo();
+        let behind = repo.head().unwrap().peel_to_commit().unwrap().id();
+        let line = true_positives().remove(1).2;
+        std::fs::write(dir.path().join("old.ts"), format!("{line}\n")).unwrap();
+        let on_origin = commit_all(&repo, "already on origin");
+        repo.reference("refs/remotes/origin/main", on_origin, true, "test").unwrap();
+        track(&repo, "main", "fork", behind);
+        let scan = |c: &str| scan_added(&shell_files(dir.path(), &shell_plan(c).unwrap()).unwrap(), &[]);
+        for c in ["git push origin main", "git push -u origin HEAD", "git push origin HEAD:main", "git push origin"] {
+            assert!(scan(c).is_empty(), "{c}: {:?}", scan(c));
+        }
+        // To the fork, or with no remote named, origin's commit is new.
+        for c in ["git push fork main", "git push"] {
+            let f = scan(c);
+            assert_eq!(f.len(), 1, "{c}: {f:?}");
+            assert_eq!(f[0].file, "old.ts");
+        }
+        // To a branch origin doesn't have yet: what origin's refs lack.
+        assert!(scan("git push origin HEAD:release").is_empty());
+        std::fs::write(dir.path().join("new.ts"), format!("{}\n", true_positives().remove(4).2)).unwrap();
+        commit_all(&repo, "local leak");
+        let f = scan("git push origin HEAD:release");
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].file, "new.ts");
+        // A URL or a remote with no refs holds nothing we know of (#1887):
+        // both commits are new to it.
+        assert_eq!(scan("git push https://example.invalid/r.git main").len(), 2);
+        assert_eq!(scan("git push nowhere main").len(), 2);
+    }
+
+    /// `git push --repo=fork origin feat` goes to origin, as git reads it
+    /// (#1883): the scan is what origin lacks, not what the up-to-date fork
+    /// lacks.
+    #[test]
+    fn shell_push_with_repo_and_a_positional_remote_scans_against_that_remote() {
+        let (dir, repo) = repo();
+        let root = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.reference("refs/remotes/origin/main", root.id(), true, "test").unwrap();
+        repo.branch("feat", &root, false).unwrap();
+        repo.set_head("refs/heads/feat").unwrap();
+        std::fs::write(dir.path().join("one.ts"), format!("{}\n", true_positives().remove(1).2)).unwrap();
+        commit_all(&repo, "first leak");
+        std::fs::write(dir.path().join("two.ts"), format!("{}\n", true_positives().remove(4).2)).unwrap();
+        let tip = commit_all(&repo, "second leak");
+        track(&repo, "feat", "fork", tip);
+        let scan = |c: &str| scan_added(&shell_files(dir.path(), &shell_plan(c).unwrap()).unwrap(), &[]);
+        for c in ["git push --repo=fork origin feat", "git push --repo fork origin feat", "git push --repo=fork origin"] {
+            let mut files: Vec<String> = scan(c).into_iter().map(|f| f.file).collect();
+            files.sort();
+            assert_eq!(files, ["one.ts", "two.ts"], "{c}");
+        }
+        // The fork has both commits already.
+        for c in ["git push --repo=fork", "git push fork feat"] {
+            assert!(scan(c).is_empty(), "{c}: {:?}", scan(c));
+        }
+    }
+
+    /// A refspec whose source is another branch scans that branch, not HEAD.
+    #[test]
+    fn shell_push_of_another_branch_scans_that_branch() {
+        let (dir, repo) = repo();
+        let root = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.reference("refs/remotes/origin/main", root.id(), true, "test").unwrap();
+        repo.branch("leaky", &root, false).unwrap();
+        repo.set_head("refs/heads/leaky").unwrap();
+        std::fs::write(dir.path().join("leak.ts"), format!("{}\n", true_positives().remove(1).2)).unwrap();
+        commit_all(&repo, "leak on another branch");
+        repo.set_head("refs/heads/main").unwrap();
+        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force())).unwrap();
+        let plan = shell_plan("git push origin leaky").unwrap();
+        let f = scan_added(&shell_files(dir.path(), &plan).unwrap(), &[]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].file, "leak.ts");
+        assert!(scan_added(&shell_files(dir.path(), &shell_plan("git push origin main").unwrap()).unwrap(), &[]).is_empty());
+    }
+
+    /// A named source is read before the command runs (#1887): in `git merge
+    /// feature && git push origin main`, `main` doesn't hold the branch's
+    /// commits yet but the push sends them. HEAD's commits are scanned with
+    /// the source's, against the same remote base.
+    #[test]
+    fn shell_push_of_a_named_branch_also_scans_head() {
+        let (dir, repo) = repo();
+        let root = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.reference("refs/remotes/origin/main", root.id(), true, "test").unwrap();
+        repo.branch("feature", &root, false).unwrap();
+        repo.set_head("refs/heads/feature").unwrap();
+        std::fs::write(dir.path().join("leak.ts"), format!("{}\n", true_positives().remove(1).2)).unwrap();
+        commit_all(&repo, "leak on an unpushed branch");
+        let main = repo.find_reference("refs/heads/main").unwrap().peel_to_commit().unwrap().id();
+        assert_eq!(main, root.id(), "local main is still what origin has");
+        let scan = |c: &str| scan_added(&shell_files(dir.path(), &shell_plan(c).unwrap()).unwrap(), &[]);
+        for c in [
+            "git checkout main && git merge feature && git push origin main",
+            "git branch -f main HEAD; git push origin main",
+            "git checkout -B release && git push origin release",
+            "git push origin main:main",
+        ] {
+            let f = scan(c);
+            assert_eq!(f.len(), 1, "{c}: {f:?}");
+            assert_eq!(f[0].file, "leak.ts");
+        }
+        // On main itself, nothing is new to origin.
+        repo.set_head("refs/heads/main").unwrap();
+        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force())).unwrap();
+        assert!(scan("git push origin main").is_empty());
+    }
+
+    /// `git push --repo=fork origin main` goes to origin (#1887): the
+    /// positional remote wins, so what the fork already holds is still new.
+    #[test]
+    fn shell_push_with_repo_and_a_positional_remote_scans_the_positional_one() {
+        let (dir, repo) = repo();
+        let root = repo.head().unwrap().peel_to_commit().unwrap().id();
+        repo.reference("refs/remotes/origin/main", root, true, "test").unwrap();
+        std::fs::write(dir.path().join("leak.ts"), format!("{}\n", true_positives().remove(1).2)).unwrap();
+        let on_fork = commit_all(&repo, "on the fork only");
+        repo.reference("refs/remotes/fork/main", on_fork, true, "test").unwrap();
+        let scan = |c: &str| scan_added(&shell_files(dir.path(), &shell_plan(c).unwrap()).unwrap(), &[]);
+        assert!(scan("git push fork main").is_empty(), "the fork has it");
+        for c in ["git push --repo=fork origin main", "git push --rep fork origin main"] {
+            let f = scan(c);
+            assert_eq!(f.len(), 1, "{c}: {f:?}");
+            assert_eq!(f[0].file, "leak.ts");
+        }
+    }
+
+    /// A URL, a path or a remote never fetched is taken to hold nothing
+    /// (#1887): an upstream on another remote that has the commit doesn't
+    /// bound the range.
+    #[test]
+    fn shell_push_to_a_destination_with_no_refs_scans_every_commit() {
+        let (dir, repo) = repo();
+        std::fs::write(dir.path().join("old.ts"), format!("{}\n", true_positives().remove(1).2)).unwrap();
+        let on_fork = commit_all(&repo, "on the fork");
+        track(&repo, "main", "fork", on_fork);
+        let scan = |c: &str| scan_added(&shell_files(dir.path(), &shell_plan(c).unwrap()).unwrap(), &[]);
+        assert!(scan("git push").is_empty(), "the upstream has it");
+        for c in [
+            "git push https://example.invalid/r.git main",
+            "git push ../mirror main",
+            "git push nowhere main",
+            "git push nowhere",
+        ] {
+            let f = scan(c);
+            assert_eq!(f.len(), 1, "{c}: {f:?}");
+            assert_eq!(f[0].file, "old.ts");
+        }
+    }
+
+    /// A remote-tracking ref pointing at a missing object used to fail the
+    /// whole scan, and the guard let the push through unchecked (#1887). The
+    /// refs that still read bound the range; the broken one is skipped.
+    #[test]
+    fn push_past_an_unreadable_remote_ref_still_scans() {
+        let (dir, repo) = repo();
+        std::fs::write(dir.path().join("old.ts"), format!("{}\n", true_positives().remove(1).2)).unwrap();
+        let on_origin = commit_all(&repo, "already on origin");
+        repo.reference("refs/remotes/origin/main", on_origin, true, "test").unwrap();
+        std::fs::write(dir.path().join(".git/refs/remotes/origin/gone"), format!("{}\n", "1".repeat(40))).unwrap();
+        let gone = repo.find_reference("refs/remotes/origin/gone").unwrap();
+        assert!(gone.peel_to_commit().is_err(), "the test's ref points at nothing");
+        std::fs::write(dir.path().join("new.ts"), format!("{}\n", true_positives().remove(4).2)).unwrap();
+        commit_all(&repo, "local leak");
+        let plan = shell_plan("git push origin HEAD:release").unwrap();
+        let f = scan_added(&shell_files(dir.path(), &plan).unwrap(), &[]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].file, "new.ts");
+        // The Push button on a branch not on origin yet reads the same refs.
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.branch("feature", &head, false).unwrap();
+        repo.set_head("refs/heads/feature").unwrap();
+        let f = scan_added(&push_files(dir.path()).unwrap(), &[]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].file, "new.ts");
     }
 
     /// A `git push` typed in Talk's shell goes to the branch's upstream, not
@@ -27073,6 +28269,57 @@ mod secret_guard_tests {
         let refs: Vec<&str> = lines.iter().map(|(_, l)| l.as_str()).collect();
         let r = scan_report(&[file("deploy/keys.pem", &refs)], &[], false);
         assert_eq!(r.findings.iter().filter(|f| f.rule == "private-key").count(), 2, "{:?}", r.findings);
+    }
+
+    /// `s` percent-encoded but for `A-Za-z0-9-_.~`, a space as `+` when `form`.
+    fn url_encoded(s: &str, form: bool) -> String {
+        s.bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+                b' ' if form => "+".to_string(),
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    }
+
+    /// A key on one line, its line breaks written as `\u000a`, `%0A` or
+    /// `&#10;`, or as `\n` with its `+` written `\u002B` (.NET's default JSON),
+    /// is flagged; the `\n` rule alone misses each. A header with no key
+    /// material after it, encoded alike, is not.
+    #[test]
+    fn a_pem_key_with_its_line_breaks_escaped_other_ways_is_flagged() {
+        let header = ["-----BEGIN ", "RSA PRIVATE", " KEY-----"].concat();
+        let footer = ["-----END ", "RSA PRIVATE", " KEY-----"].concat();
+        // A `+` and a `/` within each body line's first 40 characters.
+        let body: Vec<String> = (0..3).map(|i| format!("MI+E/{}", rnd(530 + i, 59, B64))).collect();
+        let pem = format!("{header}\n{}\n{footer}\n", body.join("\n"));
+        let named = format!("{header}\nsee docs/keys.md\n");
+        let encodings: [(&str, fn(&str) -> String); 7] = [
+            ("JSON \\u000a", |s| serde_json::to_string(s).unwrap().replace("\\n", "\\u000a")),
+            ("JSON in JSON \\\\u000a", |s| {
+                serde_json::to_string(&serde_json::to_string(s).unwrap().replace("\\n", "\\u000a")).unwrap()
+            }),
+            ("URL %0A", |s| url_encoded(s, false)),
+            ("form", |s| url_encoded(s, true)),
+            ("HTML &#10;", |s| s.replace('\n', "&#10;")),
+            (".NET \\u002B", |s| serde_json::to_string(s).unwrap().replace('+', "\\u002B")),
+            ("PHP \\/", |s| serde_json::to_string(s).unwrap().replace('/', "\\/")),
+        ];
+        for (name, encode) in encodings {
+            let line = format!("key={}", encode(&pem));
+            assert!(!PEM_INLINE_BODY.is_match(&line), "{name}: the \\n rule alone reads it");
+            let r = scan_report(&[file("config/creds.txt", &[&line])], &[], false);
+            assert_eq!(r.findings.iter().filter(|f| f.rule == "private-key").count(), 1, "{name}: {:?}", r.findings);
+            let line = format!("key={}", encode(&named));
+            let r = scan_report(&[file("config/creds.txt", &[&line])], &[], false);
+            assert!(r.findings.iter().all(|f| f.rule != "private-key"), "{name}: {:?}", r.findings);
+        }
+        // `%0A` encoded twice (`%250A`) reads as `%0A`.
+        assert!(escaped_inline_key(&url_encoded(&url_encoded(&pem, false), false)));
+        // A character reference with leading zeros reads too.
+        assert!(escaped_inline_key(&pem.replace('\n', "&#0010;")));
+        // An escape of a character past ASCII stays as written.
+        assert_eq!(unescaped("caf\\u00e9 &#x41;%41\\u0041"), "caf\\u00e9 AAA");
     }
 
     /// A gap in the added lines' numbers is walked through the unchanged

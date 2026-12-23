@@ -1,6 +1,9 @@
 // Mission Control — the fleet cockpit. Every Direct run across every workspace
 // as a live crew card in one full-screen room: triage bands (Needs you / In
 // flight / Settled), a live activity ticker per crew, and the fleet ledger.
+// Between Needs you and In flight, "Waiting to begin" lists what an outside
+// agent handed over through octopush-mcp and nobody has begun (#1686), and
+// the hand-offs an assistant elsewhere left through Epiku (#1698).
 // Design record: docs/superpowers/plans/2026-07-09-mission-control-design.md.
 //
 // Deliberate non-goals (v1): no checkpoint resolution on-card (approving a gate
@@ -12,8 +15,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { PrerequisiteCardLine } from "./PrerequisiteMark";
-import { ArrowDownUp, Check, ChevronRight, GitCompareArrows, Hammer, MessageSquare, Moon, Play, Plus, Square, Terminal, TimerOff, Hourglass, X } from "lucide-react";
-import type { DiffSize, Run, RunStage } from "../lib/ipc";
+import { ArrowDownUp, Check, ChevronRight, GitCompareArrows, Hammer, Inbox, MessageSquare, Moon, Play, Plus, Square, Terminal, TimerOff, Hourglass, Waypoints, X } from "lucide-react";
+import { useHandoffStore } from "../stores/handoffStore";
+import { runStatusOf, waitingItems, type WaitingItem } from "../lib/handoffs";
+import type { DiffSize, EpikuHandoff, Run, RunStage } from "../lib/ipc";
+import { SegmentedControl } from "./controls/SegmentedControl";
 import { useRunsStore } from "../stores/runsStore";
 import { useWorkspaceStore, findWorkspaceName } from "../stores/workspaceStore";
 import { useGroupsStore } from "../stores/groupsStore";
@@ -23,6 +29,7 @@ import { useMissionsStore } from "../stores/missionsStore";
 import { INTENT_ICON, intentLabel } from "../lib/missionIntent";
 import { runStatusMeta, isTransientHalt } from "../lib/runStatus";
 import { isSignInExpired } from "../lib/stageHalt";
+import { CLAUDE_LOGIN_COMMAND } from "../lib/claudeLogin";
 import { isPlanWaiting, planLimitedStage, planWaitLine } from "../lib/planWait";
 import { lastActivity } from "../lib/liveLine";
 import { claudeWaitReason, claudeWaitingCopy, claudeWaitingSentence, type ClaudeWaitReason } from "../lib/claudeWaiting";
@@ -53,6 +60,12 @@ interface Props {
   onJumpToAttention: (workspaceId: string, kind: "chat" | "terminal") => void;
   /** "Send out a crew" — Direct mode in the current workspace. */
   onDispatch: () => void;
+  /** Open a hand-off waiting to begin (#1686): the workspace on Talk with its
+   *  brief in the composer, or the staged run on Direct, ready to begin. */
+  onOpenHandoff?: (item: WaitingItem) => void;
+  /** Open a hand-off from Epiku in a project (#1698): the workspace is made
+   *  and lands on Talk with the brief, unsent. Rejects with the reason. */
+  onOpenEpikuHandoff?: (handoff: EpikuHandoff, projectId: string) => Promise<void>;
 }
 
 /** A run's board band. `paused` always means a human must act in this engine
@@ -79,8 +92,12 @@ type BoardItem = { kind: "run"; run: Run } | AttentionItem;
 
 const EMPTY_STAGES: RunStage[] = [];
 
-export function MissionControl({ open, onClose, onJumpToRun, onJumpToAttention, onDispatch }: Props) {
+export function MissionControl({ open, onClose, onJumpToRun, onJumpToAttention, onDispatch, onOpenHandoff, onOpenEpikuHandoff }: Props) {
   const runsByWs = useRunsStore((s) => s.runsByWs);
+  const handoffWorkspaces = useHandoffStore((s) => s.workspaces);
+  const handoffRuns = useHandoffStore((s) => s.runs);
+  const handoffEpiku = useHandoffStore((s) => s.epiku);
+  const handoffAside = useHandoffStore((s) => s.aside);
   const settledAt = useRunsStore((s) => s.settledAt);
   const statusSince = useRunsStore((s) => s.statusSince);
   const refreshDetail = useRunsStore((s) => s.refreshDetail);
@@ -129,6 +146,25 @@ export function MissionControl({ open, onClose, onJumpToRun, onJumpToAttention, 
       paused,
     };
   }, [runsByWs, settledAt, statusSince, flagsByWs, missionByWorkspaceId]);
+
+  // Waiting to begin (#1686): what an outside agent handed over that nobody
+  // has begun, oldest first. A staged run the app has seen leave its draft
+  // (begun or discarded here) is gone before the backend's next look.
+  const waiting = useMemo(
+    () =>
+      waitingItems(
+        { workspaces: handoffWorkspaces, runs: handoffRuns, epiku: handoffEpiku },
+        runStatusOf(runsByWs),
+        new Set(handoffAside),
+      ),
+    [handoffWorkspaces, handoffRuns, handoffEpiku, handoffAside, runsByWs],
+  );
+
+  // The list is re-read as the room opens (the backend's watch keeps it
+  // current while it stays open).
+  useEffect(() => {
+    if (open) void useHandoffStore.getState().load();
+  }, [open]);
 
   // Runs only, for stage hydration + the fleet ledger (attention items carry no
   // run/cost of their own).
@@ -197,13 +233,18 @@ export function MissionControl({ open, onClose, onJumpToRun, onJumpToAttention, 
 
   const counts: Array<{ n: number; label: string; cls: string }> = [
     { n: board.needsYou.length, label: "need you", cls: "text-octo-brass" },
+    { n: waiting.length, label: "waiting", cls: "text-octo-sage" },
     { n: board.inFlight.length, label: "in flight", cls: "text-octo-verdigris" },
     { n: board.settled.length, label: "settled", cls: "text-octo-mute" },
   ];
 
-  // Empty covers runs AND attention — an attention-only board is not "quiet".
+  // Empty covers runs, attention AND hand-offs — an attention-only board is
+  // not "quiet", and neither is one where a hand-off waits.
   const isEmpty =
-    board.needsYou.length === 0 && board.inFlight.length === 0 && board.settled.length === 0;
+    board.needsYou.length === 0 &&
+    waiting.length === 0 &&
+    board.inFlight.length === 0 &&
+    board.settled.length === 0;
 
   // "While you were away" — the settled cards seeded at launch that are still
   // on the board. Dismissing a card takes it off this line too.
@@ -226,14 +267,19 @@ export function MissionControl({ open, onClose, onJumpToRun, onJumpToAttention, 
           <span data-testid="mission-control-identity" className={`flex min-w-0 items-center gap-2.5 ${HEADER_LINE}`}>
             <OctoMark size={18} />
             <h1 className="octo-label shrink-0">Mission Control</h1>
-            <span className="ml-2 flex min-w-0 items-baseline gap-2 overflow-hidden font-mono text-[11.5px]">
+            {/* Words in sans, the figures in mono (data only), as the away
+                line under it reads (#1555). */}
+            <span
+              data-testid="mission-control-counts"
+              className="ml-2 flex min-w-0 items-baseline gap-2 overflow-hidden text-[12.5px]"
+            >
               {counts
                 .filter((c) => c.n > 0)
                 .map((c, i) => (
                   <span key={c.label} className="flex items-baseline gap-2 whitespace-nowrap">
                     {i > 0 && <span className="text-octo-mute">·</span>}
-                    <span className={`octo-tabular ${c.cls}`}>
-                      {c.n} {c.label}
+                    <span className={c.cls}>
+                      <span className="octo-tabular font-mono text-[11.5px]">{c.n}</span> {c.label}
                     </span>
                   </span>
                 ))}
@@ -242,16 +288,23 @@ export function MissionControl({ open, onClose, onJumpToRun, onJumpToAttention, 
           <span data-testid="mission-control-ledger" className={`ml-auto flex shrink-0 items-center gap-2 ${HEADER_LINE}`}>
             {activeRuns.length > 0 && (
               <span
-                className="mr-1 hidden items-baseline gap-2 font-mono text-[11.5px] sm:flex"
+                data-testid="mission-control-spend"
+                className="mr-1 hidden items-baseline gap-2 text-[12.5px] sm:flex"
                 title="Combined live cost across all active runs"
               >
                 {baseline > 0 && (
                   <>
-                    <span className="octo-tabular text-octo-verdigris">saved {formatUsd(saved)}</span>
-                    <span className="text-octo-mute">· {savedPct}% under all-premium ·</span>
+                    <span className="text-octo-verdigris">
+                      saved <span className="octo-tabular font-mono text-[11.5px]">{formatUsd(saved)}</span>
+                    </span>
+                    <span className="text-octo-mute">
+                      · <span className="octo-tabular font-mono text-[11.5px]">{savedPct}%</span> under all-premium ·
+                    </span>
                   </>
                 )}
-                <span className="octo-tabular text-octo-ivory">spent {formatUsd(spent)}</span>
+                <span className="text-octo-ivory">
+                  spent <span className="octo-tabular font-mono text-[11.5px]">{formatUsd(spent)}</span>
+                </span>
               </span>
             )}
             <IconAction icon={Plus} label="Send out a crew" onClick={onDispatch} />
@@ -285,6 +338,31 @@ export function MissionControl({ open, onClose, onJumpToRun, onJumpToAttention, 
       ) : (
         <div className="flex-1 overflow-y-auto px-6 pb-8">
           <BandSection title="Needs you" items={board.needsYou} band="needs-you" onJumpToRun={onJumpToRun} onJumpToAttention={onJumpToAttention} />
+          {waiting.length > 0 && (
+            <section data-tour="mission-control-waiting" className="mt-8 first:mt-4">
+              <div className="octo-label mb-3 flex h-3 items-center justify-between">Waiting to begin</div>
+              <div className="grid grid-cols-[repeat(auto-fill,minmax(380px,1fr))] items-start gap-4">
+                {waiting.map((item, i) =>
+                  item.kind === "epiku" ? (
+                    <EpikuHandoffCard
+                      key={item.key}
+                      handoff={item.epiku}
+                      aside={item.aside}
+                      index={i}
+                      onOpen={onOpenEpikuHandoff}
+                    />
+                  ) : (
+                    <HandoffCard
+                      key={item.key}
+                      item={item}
+                      index={i}
+                      onOpen={onOpenHandoff}
+                    />
+                  ),
+                )}
+              </div>
+            </section>
+          )}
           <BandSection title="In flight" items={board.inFlight.map((r) => ({ kind: "run" as const, run: r }))} band="in-flight" onJumpToRun={onJumpToRun} onJumpToAttention={onJumpToAttention} />
           <BandSection
             title="Settled"
@@ -429,6 +507,279 @@ function AttentionCard({
   );
 }
 
+/** A hand-off waiting to begin (#1686): a workspace an outside agent created
+ *  with a brief, or a run it staged. The card's geometry is the crew card's,
+ *  on the soft hairline: it never pulses (Law 2's fleet scope keeps its one
+ *  beacon on the longest-waiting needs-you card; the notification already
+ *  said a hand-off arrived). One click opens it; nothing is sent, started or
+ *  approved from here. */
+function HandoffCard({
+  item,
+  index,
+  onOpen,
+}: {
+  item: Extract<WaitingItem, { kind: "brief" | "run" }>;
+  index: number;
+  onOpen?: (item: WaitingItem) => void;
+}) {
+  const brief = item.kind === "brief";
+  const viaEpiku = item.kind === "brief" && item.workspace.via?.source === "epiku";
+  const inState = useTimeInState(brief ? item.workspace.handoffAt : item.run.handoffAt);
+  const Icon = brief ? MessageSquare : Waypoints;
+  const word = handoffWord(item);
+  const title = brief ? item.workspace.name : item.run.task || "A staged run";
+  const where = brief ? item.workspace.projectName : `${item.run.projectName} · ${item.run.workspaceName}`;
+  const line = brief
+    ? item.workspace.preview
+    : `${item.run.pipelineName ?? "A crew"} · staged by an agent, nothing has run yet`;
+  const open = () => onOpen?.(item);
+
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      data-tour="mission-control-waiting-card"
+      onClick={open}
+      onKeyDown={(e) => {
+        if (e.target !== e.currentTarget || e.repeat) return;
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          open();
+        }
+      }}
+      aria-label={brief ? `Open ${title}: a brief from an agent waits in Talk` : `Open the staged run in Direct: ${title}`}
+      title={
+        viaEpiku
+          ? "Handed off through Epiku. Opening it puts the brief in Talk; nothing is sent until you send it."
+          : brief
+            ? "Handed over by an agent through Octopush's MCP server. Opening it puts the brief in Talk; nothing is sent until you send it."
+            : "Staged by an agent through Octopush's MCP server. Opening it shows the run in Direct; it begins only when you begin it."
+      }
+      style={{ animationDelay: `${Math.min(index, 8) * 45}ms` }}
+      className={`octo-rise-in group relative flex cursor-pointer flex-col gap-1.5 rounded-card border bg-octo-panel px-4 py-3 text-left shadow-[var(--lift-soft)] transition duration-[var(--dur-quick)] ${FOCUS_RING} border-octo-hairline-soft hover:border-octo-border-strong`}
+    >
+      {/* Row 1 — glyph · word · where · time waiting. */}
+      <span className="flex h-4 items-center gap-1.5 font-mono text-[11px]">
+        <Icon size={12} aria-hidden className="shrink-0 text-octo-mute" />
+        <span className="shrink-0 font-sans text-[12px] text-octo-mute">{word}</span>
+        <span aria-hidden className="shrink-0 text-octo-mute">·</span>
+        <span className="min-w-0 truncate text-octo-mute" title={where}>
+          {where}
+        </span>
+        <span className="octo-tabular ml-auto w-[7ch] shrink-0 text-right text-octo-mute" title="Time waiting">
+          {inState}
+        </span>
+      </span>
+
+      {/* Row 2 — the mission (a brief) or the run's task. */}
+      <span className="flex h-5 items-baseline gap-2">
+        <span className="min-w-0 truncate text-[14px] font-medium text-octo-ivory" title={title}>
+          {title}
+        </span>
+      </span>
+
+      {/* Row 3 — the brief's first line, or the crew and that nothing ran. */}
+      <span className="block h-4 truncate text-[12px] leading-4 text-octo-sage" title={line}>
+        {line}
+      </span>
+    </div>
+  );
+}
+
+/** A hand-off card's status word. */
+function handoffWord(item: Pick<WaitingItem, "kind">): string {
+  if (item.kind === "epiku") return "handed off through Epiku";
+  return item.kind === "brief" ? "brief waiting in Talk" : "run staged in Direct";
+}
+
+/** A hand-off from Epiku waiting to be opened (#1698): an assistant
+ *  elsewhere handed it to the person through the plan the project reads.
+ *  Nothing exists in git yet. The crew card's geometry on the soft hairline,
+ *  never a beacon. **Open** makes the workspace (its branch from the title,
+ *  the story linked) and lands on Talk with the brief, unsent; when two or
+ *  more projects read its Epiku project, the card asks which first. **Not
+ *  now** keeps it waiting, after the others, for this session. **Dismiss**
+ *  (twice, it can't be undone) removes it from this Mac. Nothing is sent,
+ *  started or approved, and nothing is written to Epiku. */
+function EpikuHandoffCard({
+  handoff,
+  aside,
+  index,
+  onOpen,
+}: {
+  handoff: EpikuHandoff;
+  aside: boolean;
+  index: number;
+  onOpen?: (handoff: EpikuHandoff, projectId: string) => Promise<void>;
+}) {
+  const inState = useTimeInState(handoff.receivedAt);
+  // The choice is read against the projects that receive it now: with one,
+  // it is that one; with two or more, the one chosen while it is still
+  // among them, else none (the list can change while the card is open).
+  // A choice whose project left, or made while only one received it, is
+  // dropped for good: the card asks again once two or more receive it.
+  const [chosen, setChosen] = useState("");
+  const projectId =
+    handoff.projects.length === 1
+      ? handoff.projects[0].projectId
+      : handoff.projects.some((p) => p.projectId === chosen)
+        ? chosen
+        : "";
+  const projectIds = handoff.projects.map((p) => p.projectId).join("\n");
+  useEffect(() => {
+    const ids = projectIds.split("\n");
+    setChosen((c) => (ids.length < 2 || !ids.includes(c) ? "" : c));
+  }, [projectIds]);
+  const [busy, setBusy] = useState<"open" | "dismiss" | null>(null);
+  const [failure, setFailure] = useState<string | null>(null);
+  const [arming, setArming] = useState(false);
+  const armTimer = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (armTimer.current !== null) window.clearTimeout(armTimer.current);
+    },
+    [],
+  );
+  const where = handoff.projects.length === 1 ? handoff.projects[0].projectName : handoff.epikuProject;
+  const provenance = handoff.by ? `Handed off through Epiku by ${handoff.by}.` : "Handed off through Epiku.";
+
+  const open = async () => {
+    if (!onOpen || !projectId || busy) return;
+    setBusy("open");
+    setFailure(null);
+    try {
+      await onOpen(handoff, projectId);
+    } catch (e) {
+      setFailure(`Couldn't open it: ${errorText(e)}`);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const dismiss = async () => {
+    if (busy) return;
+    if (!arming) {
+      setArming(true);
+      armTimer.current = window.setTimeout(() => setArming(false), 3000);
+      return;
+    }
+    if (armTimer.current !== null) window.clearTimeout(armTimer.current);
+    setArming(false);
+    setBusy("dismiss");
+    setFailure(null);
+    try {
+      await useHandoffStore.getState().dismissEpiku(handoff);
+    } catch (e) {
+      setFailure(`Couldn't dismiss it: ${errorText(e)}`);
+      setBusy(null);
+    }
+  };
+
+  const openReason = !onOpen
+    ? "Open it from the main window"
+    : !projectId
+      ? "Choose the project to open it in"
+      : null;
+
+  return (
+    <div
+      data-tour="mission-control-epiku-card"
+      data-testid="mission-control-epiku-card"
+      role="group"
+      aria-label={`${handoff.title}: a hand-off through Epiku waits to be opened`}
+      title={`${provenance} Opening it makes a workspace and puts the brief in Talk; nothing is sent until you send it.`}
+      style={{ animationDelay: `${Math.min(index, 8) * 45}ms` }}
+      className={`octo-rise-in group relative flex flex-col gap-1.5 rounded-card border border-octo-hairline-soft bg-octo-panel px-4 py-3 text-left shadow-[var(--lift-soft)] transition duration-[var(--dur-quick)] hover:border-octo-border-strong ${
+        aside ? "opacity-45 hover:opacity-85 focus-within:opacity-85" : ""
+      }`}
+    >
+      {/* Row 1 — glyph · word · where · time waiting. */}
+      <span className="flex h-4 items-center gap-1.5 font-mono text-[11px]">
+        <Inbox size={12} aria-hidden className="shrink-0 text-octo-mute" />
+        <span className="shrink-0 font-sans text-[12px] text-octo-mute">{handoffWord({ kind: "epiku" })}</span>
+        <span aria-hidden className="shrink-0 text-octo-mute">·</span>
+        <span className="min-w-0 truncate text-octo-mute" title={where}>
+          {where}
+        </span>
+        <span className="octo-tabular ml-auto w-[7ch] shrink-0 text-right text-octo-mute" title="Time waiting">
+          {inState}
+        </span>
+      </span>
+
+      {/* Row 2 — the title, and the story it names. */}
+      <span className="flex h-5 min-w-0 items-baseline gap-2">
+        <span className="min-w-0 truncate text-[14px] font-medium text-octo-ivory" title={handoff.title}>
+          {handoff.title}
+        </span>
+        {handoff.story && (
+          <span className="shrink-0 font-mono text-[11px] text-octo-mute" title={`Linked to ${handoff.story} once opened`}>
+            {handoff.story}
+          </span>
+        )}
+      </span>
+
+      {/* Row 3 — the brief's first line. */}
+      <span className="block h-4 truncate text-[12px] leading-4 text-octo-sage" title={handoff.preview}>
+        {aside ? `Set aside · ${handoff.preview}` : handoff.preview}
+      </span>
+
+      {/* Two projects read its Epiku project: which one. */}
+      {handoff.projects.length > 1 && (
+        <span className="octo-fade-in mt-1 flex min-w-0 items-center gap-2" data-tour="mission-control-epiku-project">
+          <span className="octo-label shrink-0">Open in</span>
+          <SegmentedControl
+            size="sm"
+            ariaLabel={`Project to open ${handoff.title} in`}
+            value={projectId}
+            onChange={setChosen}
+            options={handoff.projects.map((p) => ({ value: p.projectId, label: p.projectName, title: p.projectPath }))}
+          />
+        </span>
+      )}
+
+      {/* The actions. Nothing here sends, starts or approves anything. */}
+      <span className="mt-1 flex items-center gap-1.5">
+        <Button
+          variant="ink"
+          size="sm"
+          tour={tourId("mission-control-epiku-open")}
+          disabledReason={openReason}
+          aria-busy={busy === "open" || undefined}
+          onClick={() => void open()}
+        >
+          {busy === "open" ? "Opening…" : "Open"}
+        </Button>
+        <Button
+          variant="quiet"
+          size="sm"
+          disabledReason={aside ? "Set aside: it waits here until you open or dismiss it" : null}
+          onClick={() => useHandoffStore.getState().setAside(handoff)}
+        >
+          Not now
+        </Button>
+        <Button
+          variant="quiet"
+          size="sm"
+          title={arming ? "Click again: it's removed from this Mac and won't come back" : "Remove it from this Mac"}
+          onClick={() => void dismiss()}
+        >
+          {arming ? "Dismiss for good" : "Dismiss"}
+        </Button>
+      </span>
+      {failure && (
+        <span role="status" className="octo-fade-in block text-[12px] leading-4 text-octo-rouge">
+          {failure}
+        </span>
+      )}
+    </div>
+  );
+}
+
+/** An IPC error in the words the user reads. */
+function errorText(e: unknown): string {
+  return (e instanceof Error ? e.message : String(e)).replace(/^other: /, "");
+}
+
 /** An attention card's status word and brief. A terminal whose Claude Code
  *  hooks said what it waits on gets that copy; a bell or idle ping keeps the
  *  generic one. */
@@ -522,7 +873,7 @@ function CrewCard({
           label: "✕",
           cls: "text-octo-rouge",
           word: "sign-in expired",
-          title: "Claude sign-in expired — run claude /login, then resume",
+          title: `Claude sign-in expired — run ${CLAUDE_LOGIN_COMMAND}, then resume`,
         }
       : band === "needs-you" && failedStage
         ? { label: "✕", cls: "text-octo-rouge", word: "halted" }

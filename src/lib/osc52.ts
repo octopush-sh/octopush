@@ -64,8 +64,16 @@ export interface Osc52Options {
 
 export interface Osc52Clipboard {
   /** Feed PTY output to the terminal. `history` marks replayed scrollback:
-   *  an OSC 52 inside it — or inside anything queued behind it — is ignored. */
-  write(bytes: Uint8Array, history: boolean): void;
+   *  an OSC 52 inside it — or inside anything queued behind it — is ignored.
+   *  `marked`: the daemon marks where its replay ends, so the chunk is surely
+   *  history; without it, `history` may also cover live output (a daemon
+   *  from before the marker tags a reattached pane's output for good). */
+  write(bytes: Uint8Array, history: boolean, marked?: boolean): void;
+  /** Whether marked history (`write`'s `marked`) is still queued or being
+   *  parsed: what xterm says on its own meanwhile (its answers to the
+   *  queries in that history) answers programs that asked long ago, not the
+   *  one running now. Never true for unmarked history, which may be live. */
+  inMarkedHistory(): boolean;
   dispose(): void;
 }
 
@@ -91,6 +99,7 @@ export interface Osc52Clipboard {
  */
 export function attachOsc52Clipboard(term: Terminal, opts: Osc52Options): Osc52Clipboard {
   let historyPending = 0;
+  let markedPending = 0;
   let queued: string | null = null;
   let lastCopyAt = -Infinity;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -118,17 +127,34 @@ export function attachOsc52Clipboard(term: Terminal, opts: Osc52Options): Osc52C
   });
 
   return {
-    write(bytes, history) {
+    write(bytes, history, marked = false) {
       if (!history) {
         term.write(bytes);
         return;
       }
-      term.write(bytes, () => {
+      // Counted before the call: right after a key or a paste, xterm parses
+      // the next write at once, inside `term.write`, answering the queries
+      // and running the OSC handlers in it before the call returns (#1795).
+      // Settled once, whether xterm runs the callback (now or later) or the
+      // write throws, so the gate is never stuck shut or opened early.
+      let settled = false;
+      const settle = () => {
+        if (settled) return;
+        settled = true;
         historyPending--;
-      });
-      // Counted after the call: xterm never runs the callback synchronously
-      // from here, and a write that throws must not leave the gate stuck.
+        if (marked) markedPending--;
+      };
       historyPending++;
+      if (marked) markedPending++;
+      try {
+        term.write(bytes, settle);
+      } catch (e) {
+        settle();
+        throw e;
+      }
+    },
+    inMarkedHistory() {
+      return markedPending > 0;
     },
     dispose() {
       if (timer !== undefined) clearTimeout(timer);

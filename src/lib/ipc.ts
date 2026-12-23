@@ -225,7 +225,9 @@ export interface FireOutcomeView {
     | "launch_refused"
     | "setup_failed"
     | "plan_limit"
-    | "sign_in_expired";
+    | "sign_in_expired"
+    | "hooks_changed"
+    | "hooks_unreadable";
 }
 
 /** The phase a routine fire is in (`routine://phase`, `routines::PHASE_*`). */
@@ -663,6 +665,122 @@ export interface OpenRunPayload {
   projectPath: string;
 }
 
+/** Where a brief came from when it wasn't octopush-mcp (#1698,
+ *  `handoff::HandoffVia`): an Epiku hand-off opened into the workspace, with
+ *  the client (else the agent) it named, self-reported and never verified. */
+export interface HandoffVia {
+  source: "epiku";
+  by: string | null;
+}
+
+/** A workspace an outside agent handed over with a brief that still waits
+ *  (#1686, `handoff::HandoffWorkspace`). The brief itself comes out only
+ *  through `getWorkspaceHandoff`. */
+export interface HandoffWorkspace {
+  workspaceId: string;
+  projectId: string;
+  projectName: string;
+  projectPath: string;
+  name: string;
+  branch: string;
+  /** The brief's first line, cut at 120 characters. */
+  preview: string;
+  handoffAt: string;
+  /** Null (or absent, from an older core) for a brief octopush-mcp left. */
+  via?: HandoffVia | null;
+}
+
+/** Which hand-off from Epiku (#1698): the connection's base URL, the Epiku
+ *  project and its id. */
+export interface EpikuHandoffKey {
+  baseUrl: string;
+  epikuProject: string;
+  handoffId: string;
+}
+
+/** A project an Epiku hand-off can be opened in. */
+export interface HandoffProject {
+  projectId: string;
+  projectName: string;
+  projectPath: string;
+}
+
+/** A hand-off read from Epiku that waits to be opened (#1698,
+ *  `epiku_handoffs::WaitingHandoff`): no workspace yet. */
+export interface EpikuHandoff extends EpikuHandoffKey {
+  title: string;
+  /** The brief's first line, cut at 120 characters. */
+  preview: string;
+  intent: "build" | "fix";
+  story: string | null;
+  /** The client it named, else the agent; self-reported. */
+  by: string | null;
+  receivedAt: string;
+  /** The projects that receive from its Epiku project now; two or more and
+   *  the card asks which. */
+  projects: HandoffProject[];
+}
+
+/** What `openEpikuHandoff` made: the workspace whose Talk holds the brief. */
+export interface OpenedHandoff {
+  workspaceId: string;
+  projectId: string;
+  projectPath: string;
+  handoffAt: string;
+}
+
+/** The quiet status line of a project's hand-offs from Epiku
+ *  (`get_epiku_handoff_status`). */
+export interface EpikuHandoffStatus {
+  /** Its tracker is Epiku and its switch is on. */
+  receiving: boolean;
+  readAt: string | null;
+  error: string | null;
+  retryAt: string | null;
+  refused: number;
+  refusedWhy: string | null;
+  /** The latest pick-up told to Epiku was refused because the token can
+   *  only read (#1784); absent from an older core. */
+  ackReadOnly?: boolean;
+}
+
+/** A draft an outside agent staged with `create_run`, never started (#1686). */
+export interface HandoffRun {
+  runId: string;
+  workspaceId: string;
+  projectId: string;
+  projectName: string;
+  projectPath: string;
+  workspaceName: string;
+  /** The task's first line, cut at 120 characters. */
+  task: string;
+  pipelineName: string | null;
+  handoffAt: string;
+}
+
+/** A workspace's waiting brief and its stamp (`get_workspace_handoff`). */
+export interface WorkspaceBrief {
+  brief: string;
+  handoffAt: string;
+  via?: HandoffVia | null;
+}
+
+/** What waits to begin (`list_handoffs`). */
+export interface Handoffs {
+  workspaces: HandoffWorkspace[];
+  runs: HandoffRun[];
+  /** Absent from an older core. */
+  epiku?: EpikuHandoff[];
+}
+
+/** Payload of `handoff://changed`: the list, and the keys of the hand-offs
+ *  that arrived since the app last looked (`workspace:<id>@<handoffAt>`,
+ *  `run:<id>`, `epiku:<baseUrl>|<project>|<id>`). */
+export interface HandoffChanged {
+  handoffs: Handoffs;
+  added: string[];
+}
+
 /** Payload of `octo://open-talk`: a Talk conversation whose approval card
  *  waits, chosen in the menu bar Octo's menu. Rust has already shown the window. */
 export interface OpenTalkPayload {
@@ -764,6 +882,7 @@ import { invoke, Channel } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { emit, listen } from "@tauri-apps/api/event";
+import { homeDir as tauriHomeDir } from "@tauri-apps/api/path";
 import type {
   AdapterInfo,
   AppSettings,
@@ -809,6 +928,8 @@ import type {
   Mission,
   UpdatedMission,
   LogbookMissionRow,
+  MissionFindings,
+  FindingsEvent,
   ModelSuggestion,
   ModelWithProvider,
   GhIssue,
@@ -925,6 +1046,9 @@ export interface SyncedRun {
 export type FileDropEvent =
   | { type: "enter" | "over" | "leave" }
   | { type: "drop"; paths: string[] };
+
+/** The home folder, once read (`ipc.homeDir`). */
+let homeDirRead: Promise<string> | null = null;
 
 export const ipc = {
   // ─── Sessions ─────────────────────────────────────────────────
@@ -1183,6 +1307,15 @@ export const ipc = {
   logbookSummary: (scopeType: string, scopeId: string | null, from: string, to: string) =>
     invoke<LogbookMissionRow[]>("logbook_summary", { scopeType, scopeId, from, to }),
 
+  // ─── Ship-nothing findings (#1238) ──────────────────────────────
+  /** A mission's newest findings report and how many came before it; `null`
+   *  until its director files one. Reports outlive the workspace. */
+  getMissionFindings: (missionId: string) =>
+    invoke<MissionFindings | null>("get_mission_findings", { missionId }),
+  /** A findings report was stored (`submit_findings`). */
+  onFindings: (handler: (event: FindingsEvent) => void) =>
+    listen<FindingsEvent>("chat://findings", (e) => handler(e.payload)),
+
   workspacesGitSummary: (projectId: string) =>
     invoke<WorkspaceGitSummary[]>("workspaces_git_summary", { projectId }),
   /** Collision radar (#732): live workspaces of a project changing the same
@@ -1228,6 +1361,8 @@ export const ipc = {
     overrideBudget?: boolean;
     /** Where the `@` context blocks sit in `userMessage` (`SentContextBlock[]` as JSON). */
     contextBlocks?: string;
+    /** This turn's id, sent back on its `done` (#1681). */
+    turnId?: string;
   }) => invoke<void>("send_chat_message", { request }),
   listChatMessages: (threadId: string) => invoke<ChatMessage[]>("list_chat_messages", { threadId }),
   /** What `@chat:` attaches of another conversation (#1162): its summary
@@ -1536,6 +1671,13 @@ export const ipc = {
   // ─── File operations ───────────────────────────────────────────
   openFileInSystem: (path: string) => invoke<void>("open_file_in_system", { path }),
   revealInFinder: (path: string) => invoke<void>("reveal_in_finder", { path }),
+  /** The user's home folder (`/Users/<name>`), from Tauri's path API: read
+   *  once, and again only after a read that failed. */
+  homeDir: (): Promise<string> =>
+    (homeDirRead ??= tauriHomeDir().catch((e: unknown) => {
+      homeDirRead = null;
+      throw e;
+    })),
   openInTerminal: (path: string) => invoke<void>("open_in_terminal", { path }),
   openInEditor: (path: string) => invoke<void>("open_in_editor", { path }),
   detectEditors: () => invoke<EditorChoice[]>("detect_editors"),
@@ -2022,6 +2164,11 @@ export const ipc = {
     invoke<ProjectIssueTracker>("get_project_issue_tracker", { projectId }),
   setProjectIssueTracker: (projectId: string, choice: string | null, epikuProject: string | null) =>
     invoke<void>("set_project_issue_tracker", { projectId, choice, epikuProject }),
+  /** "Receive hand-offs from Epiku" for one project (#1698). */
+  setProjectEpikuHandoffs: (projectId: string, on: boolean) =>
+    invoke<void>("set_project_epiku_handoffs", { projectId, on }),
+  getEpikuHandoffStatus: (projectId: string) =>
+    invoke<EpikuHandoffStatus>("get_epiku_handoff_status", { projectId }),
   getEpikuConfig: () => invoke<EpikuConfigView | null>("get_epiku_config"),
   /** `token` null keeps the saved one (same base URL only). */
   saveEpikuConfig: (baseUrl: string, project: string, token: string | null) =>
@@ -2138,6 +2285,37 @@ export const ipc = {
    *  (falling back to 24 h ago). Seeds Mission Control's "While you were away". */
   listRunsSettledSince: (since?: string) =>
     invoke<Run[]>("list_runs_settled_since", { since: since ?? null }),
+
+  /** What outside agents handed over through octopush-mcp that nobody has
+   *  begun (#1686): Mission Control's "Waiting to begin". */
+  listHandoffs: () => invoke<Handoffs>("list_handoffs"),
+
+  /** The brief waiting on a workspace and its stamp, read without clearing
+   *  it (`null` when there is none). Never sent from here. */
+  getWorkspaceHandoff: (workspaceId: string) =>
+    invoke<WorkspaceBrief | null>("get_workspace_handoff", { workspaceId }),
+
+  /** Clear the brief stamped `handoffAt`: Talk accepted the draft holding
+   *  it, or the draft was emptied. A newer brief stays. */
+  clearWorkspaceHandoff: (workspaceId: string, handoffAt: string) =>
+    invoke<boolean>("clear_workspace_handoff", { workspaceId, handoffAt }),
+
+  /** Open a hand-off from Epiku in `projectId` (#1698): the workspace is
+   *  created as `create_workspace` with a brief does, and the brief waits in
+   *  its Talk composer, unsent. Nothing is written to Epiku. */
+  openEpikuHandoff: (key: EpikuHandoffKey, projectId: string) =>
+    invoke<OpenedHandoff>("open_epiku_handoff", { key, projectId }),
+
+  /** Dismiss a hand-off from Epiku: its text is removed from this Mac, its key stays
+   *  so it never lands again. Epiku is not told. */
+  dismissEpikuHandoff: (key: EpikuHandoffKey) => invoke<boolean>("dismiss_epiku_handoff", { key }),
+
+  /** The window got focus: read hand-offs from Epiku now. */
+  pokeEpikuHandoffs: () => invoke<void>("poke_epiku_handoffs"),
+
+  /** The app noticed hand-offs change under it (octopush-mcp wrote). */
+  onHandoffsChanged: (handler: (changed: HandoffChanged) => void) =>
+    listen<HandoffChanged>("handoff://changed", (ev) => handler(ev.payload)),
 
   resolveCheckpoint: (
     runId: string,
@@ -2400,10 +2578,13 @@ export const ipc = {
   /** "Run with these" (#1596): approve this version (`hash`) of the project's repo hooks. */
   acknowledgeRepoHooks: (projectId: string, hash: string) =>
     invoke<void>("acknowledge_repo_hooks", { projectId, hash }),
-  /** The projects whose repo hooks run something not approved: those of
-   *  `projectIds`, or every open project when null. Read from each project's path. */
+  /** The repo hooks that run something not approved, one per project and
+   *  version: read from the checkouts of `projectIds` (every open project
+   *  when null) and, for each of their Routines, the version its last fire
+   *  skipped on or a preview of where its crew loads them; plus the Routines
+   *  whose preview can't be read. */
   unapprovedRepoHooks: (projectIds: string[] | null = null) =>
-    invoke<UnapprovedRepoHooks[]>("unapproved_repo_hooks", { projectIds }),
+    invoke<RepoHooksReview>("unapproved_repo_hooks", { projectIds }),
   /** Whether the workspace's project turned on "Don't run skill shell commands in crews". */
   skillShellOff: (workspaceId: string) =>
     invoke<boolean>("skill_shell_off", { workspaceId }),
@@ -2774,6 +2955,12 @@ export interface RepoHooksNotice {
   /** Each `!`…`` or ```! block of `.claude/skills/<skill>/SKILL.md` or
    *  `.claude/commands/<skill>.md`, run as the skill loads. */
   skillShells: { skill: string; command: string }[];
+  /** Settings keys whose value Claude Code runs (`apiKeyHelper`,
+   *  `awsAuthRefresh`, `awsCredentialExport`, `gcpAuthRefresh`,
+   *  `otelHeadersHelper`, `proxyAuthHelper`) or puts in
+   *  the environment (`env`, its `runs` the `NAME=value` pairs), from either
+   *  project settings file (#1620). */
+  commandSettings?: { key: string; runs: string }[];
   /** SHA-256 over the canonical JSON of every entry. */
   hash: string;
   /** The skill, command and agent files (`.claude/skills/deploy/SKILL.md`)
@@ -2787,11 +2974,21 @@ export interface RepoHooksNotice {
   changedSinceAck?: boolean;
 }
 
-/** A project whose checkout's repo hooks run something the user hasn't
+/** A version of a project's repo hooks that runs something the user hasn't
  *  approved (`commands::unapproved_repo_hooks`, #1596). */
 export interface UnapprovedRepoHooks extends RepoHooksNotice {
   projectId: string;
   projectName: string;
+  /** The Routines whose fire reads this version and skips on it (#1620). */
+  routineIds: string[];
+}
+
+/** What `unapprovedRepoHooks` reads (`commands::RepoHooksReview`, #1620). */
+export interface RepoHooksReview {
+  unapproved: UnapprovedRepoHooks[];
+  /** The Routines whose repo hooks can't be previewed before a fire: each
+   *  fire checks them in its own checkout. */
+  unreadableRoutineIds: string[];
 }
 
 /** A crew model the installed Claude Code is too old for (mirrors Rust

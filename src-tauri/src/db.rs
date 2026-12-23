@@ -1494,6 +1494,20 @@ impl Db {
             "#,
         )?;
 
+        // ── Routine hooks skips (#1620): the repo hooks (`repo_hooks::RepoHooks`
+        // as JSON) a Routine's last fire read in its checkout and skipped on,
+        // so the Routine's row approves exactly that version. Deleted with the
+        // Routine.
+        self.conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS routine_hooks_skips (
+                routine_id  TEXT PRIMARY KEY REFERENCES routines(id) ON DELETE CASCADE,
+                hooks       TEXT NOT NULL,
+                skipped_at  TEXT NOT NULL
+            );
+            "#,
+        )?;
+
         // ── Starts after (#960): a mission that waits on another mission of
         // the same project. `after_workspace_id` names the prerequisite (no
         // foreign key: deleting or archiving it clears the link in
@@ -1517,6 +1531,106 @@ impl Db {
         self.conn.execute_batch(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_workspaces_port_base
                  ON workspaces(port_base) WHERE port_base IS NOT NULL;",
+        )?;
+
+        // ── Hand-offs from outside agents (#1686): a brief `octopush-mcp`
+        // `create_workspace` left for the person (`handoff_brief`, cleared
+        // once when the person opens it) and when it arrived (`handoff_at`);
+        // a run `create_run` staged (`runs.handoff_at`). All nullable: a row
+        // from before reads as no hand-off.
+        add_column_if_missing(&self.conn, "ALTER TABLE workspaces ADD COLUMN handoff_brief TEXT")?;
+        add_column_if_missing(&self.conn, "ALTER TABLE workspaces ADD COLUMN handoff_at TEXT")?;
+        add_column_if_missing(&self.conn, "ALTER TABLE runs ADD COLUMN handoff_at TEXT")?;
+        // `list_handoffs` reads only the few rows that carry one.
+        self.conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_workspaces_handoff
+                 ON workspaces(handoff_at) WHERE handoff_brief IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_runs_handoff
+                 ON runs(handoff_at) WHERE handoff_at IS NOT NULL;",
+        )?;
+
+        // ── Hand-offs through Epiku (#1698). A project's "Receive hand-offs
+        // from Epiku" switch: NULL or 0 = off (every project before this),
+        // 1 = on. Each hand-off read from Epiku is kept once, keyed by the
+        // connection's base URL, the Epiku project and its id, whatever
+        // becomes of it: `waiting` (title and brief kept until opened or
+        // dismissed), `opened` (the brief moved to `workspace_id`'s
+        // `handoff_brief`, stamped `handoff_at`), `dismissed` or `refused`
+        // (no text kept, only the key), so the same id never lands twice.
+        add_column_if_missing(&self.conn, "ALTER TABLE projects ADD COLUMN epiku_handoffs INTEGER")?;
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS epiku_handoffs (
+                 base_url      TEXT NOT NULL,
+                 epiku_project TEXT NOT NULL,
+                 handoff_id    TEXT NOT NULL,
+                 state         TEXT NOT NULL,
+                 title         TEXT,
+                 brief         TEXT,
+                 intent        TEXT NOT NULL DEFAULT 'build',
+                 story         TEXT,
+                 client        TEXT,
+                 agent         TEXT,
+                 created_at    TEXT,
+                 received_at   TEXT NOT NULL,
+                 refused       TEXT,
+                 workspace_id  TEXT,
+                 handoff_at    TEXT,
+                 PRIMARY KEY (base_url, epiku_project, handoff_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_epiku_handoffs_waiting
+                 ON epiku_handoffs(received_at) WHERE state = 'waiting';
+             CREATE INDEX IF NOT EXISTS idx_epiku_handoffs_opened
+                 ON epiku_handoffs(workspace_id, handoff_at) WHERE workspace_id IS NOT NULL;",
+        )?;
+        // Telling Epiku a hand-off was picked up (#1784): `ack` is what is
+        // owed or what came of it, `ack_at` when it settled. NULL = not
+        // acknowledged and nothing owed: every row kept before, and a
+        // hand-off kept out. `due` (a hand-off kept to wait: send it, or try
+        // again), `sent`, `read_only` (the token can only read) or
+        // `http_<status>` (a final answer: 401, 404, 409, …).
+        add_column_if_missing(&self.conn, "ALTER TABLE epiku_handoffs ADD COLUMN ack TEXT")?;
+        add_column_if_missing(&self.conn, "ALTER TABLE epiku_handoffs ADD COLUMN ack_at TEXT")?;
+        self.conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_epiku_handoffs_ack_due
+                 ON epiku_handoffs(base_url, epiku_project) WHERE ack = 'due';",
+        )?;
+        self.canonicalize_epiku_handoff_keys()?;
+        // The usage lines the PTY scanner has accounted for, per terminal or
+        // session (#1799): one row per distinct line, keyed by its parsed
+        // running total or a SHA-256 of its JSON block, never the text. A
+        // replay of the daemon's disk log carries no live seq, so this is how
+        // the scanner tells a line already in the ledger from one printed
+        // while the app was closed (`TokenEngine::scan_and_record`).
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS pty_scan_seen (
+                 source_id TEXT NOT NULL,
+                 usage_key TEXT NOT NULL,
+                 seen_at   TEXT NOT NULL,
+                 PRIMARY KEY (source_id, usage_key)
+             );",
+        )?;
+
+        // ── Ship-nothing findings (#1238, slice 3b): the reports Talk's
+        // director stores with `submit_findings` (`findings.rs`). Each call
+        // adds a row; the newest is the mission's report. No foreign keys:
+        // a report outlives its workspace, archived or deleted.
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS mission_findings (
+                 id                TEXT PRIMARY KEY,
+                 mission_id        TEXT NOT NULL,
+                 workspace_id      TEXT NOT NULL,
+                 thread_id         TEXT NOT NULL,
+                 verdict           TEXT NOT NULL,
+                 summary           TEXT NOT NULL,
+                 steps_json        TEXT NOT NULL,
+                 not_checked_json  TEXT NOT NULL,
+                 evidence_json     TEXT NOT NULL,
+                 cost_usd          REAL,
+                 unpriced_json     TEXT NOT NULL,
+                 created_at        TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_mission_findings_mission
+                 ON mission_findings(mission_id, created_at);",
         )?;
 
         self.backfill_default_threads()?;
@@ -2208,7 +2322,8 @@ impl Db {
             // Usage page flags it and savings leave it out.
             cost_basis: cost_basis.to_string(),
             // No idempotency key: these are distinct billed calls (the PTY scanner
-            // already deduped via its seq high-water before we get here).
+            // dedupes before it gets here: its seq high-water mark and
+            // `pty_scan_seen`).
             idempotency_key: None,
             thread_id: thread_id.map(str::to_string),
             origin: origin.map(str::to_string),
@@ -2769,6 +2884,49 @@ impl Db {
             params![tracker, epiku_project, project_id],
         )?;
         Ok(())
+    }
+
+    /// Whether a project receives hand-offs from Epiku (#1698): its "Receive
+    /// hand-offs from Epiku" switch, off unless turned on.
+    pub fn project_epiku_handoffs(&self, project_id: &str) -> AppResult<bool> {
+        let on: Option<Option<i64>> = self
+            .conn
+            .query_row("SELECT epiku_handoffs FROM projects WHERE id = ?1", params![project_id], |r| r.get(0))
+            .optional()?;
+        Ok(on.flatten() == Some(1))
+    }
+
+    /// Turn a project's "Receive hand-offs from Epiku" on or off.
+    pub fn set_project_epiku_handoffs(&self, project_id: &str, on: bool) -> AppResult<()> {
+        let n = self.conn.execute(
+            "UPDATE projects SET epiku_handoffs = ?1 WHERE id = ?2",
+            params![i64::from(on), project_id],
+        )?;
+        if n == 0 {
+            return Err(crate::error::AppError::Other(format!("no project with id '{project_id}'")));
+        }
+        Ok(())
+    }
+
+    /// Every open project's tracker choice, Epiku project and hand-off
+    /// switch: what the Epiku hand-off reader routes by
+    /// (`epiku_handoffs::routes`).
+    pub fn list_project_trackers(&self) -> AppResult<Vec<crate::epiku_handoffs::ProjectTracker>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, path, issue_tracker, epiku_project, epiku_handoffs FROM projects
+             WHERE closed_at IS NULL ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(crate::epiku_handoffs::ProjectTracker {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                path: r.get(2)?,
+                choice: r.get(3)?,
+                epiku_project: r.get(4)?,
+                receive_handoffs: r.get::<_, Option<i64>>(5)? == Some(1),
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     pub fn get_project_by_path(&self, path: &str) -> AppResult<Option<(String, String, String)>> {
@@ -3588,6 +3746,451 @@ impl Db {
         Ok(row)
     }
 
+    // ── Hand-offs from outside agents (#1686) ───────────────────────────────
+
+    /// Leave `brief` on a workspace for the person, stamped now: an outside
+    /// agent's hand-off through `octopush-mcp`. The brief is checked here too
+    /// ([`crate::handoff::clean_brief`]), whoever calls: a blank, oversize,
+    /// hidden-character or shell-command brief is refused. A brief still
+    /// waiting there is replaced, so the person gets the newest one. Returns
+    /// the stamp.
+    pub fn set_workspace_handoff(&self, workspace_id: &str, brief: &str) -> AppResult<String> {
+        let brief = crate::handoff::clean_brief(brief)
+            .map_err(crate::error::AppError::Other)?
+            .ok_or_else(|| crate::error::AppError::Other("brief is blank".into()))?;
+        let at = Utc::now().to_rfc3339();
+        let n = self.conn.execute(
+            "UPDATE workspaces SET handoff_brief = ?2, handoff_at = ?3 WHERE id = ?1",
+            params![workspace_id, brief, at],
+        )?;
+        if n == 0 {
+            return Err(crate::error::AppError::Other(format!("no workspace with id '{workspace_id}'")));
+        }
+        Ok(at)
+    }
+
+    /// The brief waiting on a workspace and its stamp, read without clearing
+    /// it: it stays stored until the draft holding it is sent or emptied
+    /// ([`Db::clear_workspace_handoff`]), so a workspace switch, a
+    /// reload or a quit never loses it.
+    pub fn workspace_handoff(&self, workspace_id: &str) -> AppResult<Option<(String, String)>> {
+        let row: Option<(Option<String>, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT handoff_brief, handoff_at FROM workspaces WHERE id = ?1",
+                params![workspace_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            Some((Some(brief), at)) => Some((brief, at.unwrap_or_default())),
+            _ => None,
+        })
+    }
+
+    /// Clear the brief stamped `handoff_at` on a workspace: the draft holding
+    /// it was sent or emptied. One statement, compared on the
+    /// stamp, so a newer brief that arrived meanwhile stays waiting. True when
+    /// it cleared one. `handoff_at` itself stays: it says where the workspace
+    /// came from.
+    pub fn clear_workspace_handoff(&self, workspace_id: &str, handoff_at: &str) -> AppResult<bool> {
+        let n = self.conn.execute(
+            "UPDATE workspaces SET handoff_brief = NULL
+             WHERE id = ?1 AND handoff_at = ?2 AND handoff_brief IS NOT NULL",
+            params![workspace_id, handoff_at],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Mark a run as staged by an outside agent (`octopush-mcp` `create_run`):
+    /// it waits to begin while it is a draft.
+    pub fn mark_run_handoff(&self, run_id: &str) -> AppResult<()> {
+        let n = self.conn.execute(
+            "UPDATE runs SET handoff_at = ?2 WHERE id = ?1",
+            params![run_id, Utc::now().to_rfc3339()],
+        )?;
+        if n == 0 {
+            return Err(crate::error::AppError::Other(format!("no run with id '{run_id}'")));
+        }
+        Ok(())
+    }
+
+    /// What outside agents handed over that nobody has begun: workspaces
+    /// whose brief is still waiting, and drafts `create_run` staged that were
+    /// never started. Archived workspaces and their runs wait out of sight
+    /// (a restore brings them back). Oldest first.
+    pub fn list_handoffs(&self) -> AppResult<crate::handoff::Handoffs> {
+        // A brief opened from an Epiku hand-off (#1698) says so: the hand-off
+        // that was opened into this workspace with this very stamp.
+        let mut stmt = self.conn.prepare(
+            "SELECT w.id, w.project_id, p.name, p.path, w.name, w.branch,
+                    substr(w.handoff_brief, 1, 400), w.handoff_at,
+                    (SELECT 1 FROM epiku_handoffs e
+                      WHERE e.workspace_id = w.id AND e.handoff_at = w.handoff_at LIMIT 1),
+                    (SELECT COALESCE(e.client, e.agent) FROM epiku_handoffs e
+                      WHERE e.workspace_id = w.id AND e.handoff_at = w.handoff_at LIMIT 1)
+             FROM workspaces w JOIN projects p ON p.id = w.project_id
+             WHERE w.handoff_brief IS NOT NULL AND w.status != 'archived'
+             ORDER BY w.handoff_at ASC, w.id ASC",
+        )?;
+        let workspaces = stmt
+            .query_map([], |r| {
+                let via_epiku = r.get::<_, Option<i64>>(8)?.is_some();
+                Ok(crate::handoff::HandoffWorkspace {
+                    workspace_id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    project_name: r.get(2)?,
+                    project_path: r.get(3)?,
+                    name: r.get(4)?,
+                    branch: r.get(5)?,
+                    preview: crate::handoff::preview(&r.get::<_, String>(6)?),
+                    handoff_at: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                    via: via_epiku.then(|| crate::handoff::HandoffVia::epiku(r.get(9).ok().flatten())),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT r.id, r.workspace_id, w.project_id, p.name, p.path, w.name,
+                    substr(r.task, 1, 400), pl.name, r.handoff_at
+             FROM runs r
+             JOIN workspaces w ON w.id = r.workspace_id
+             JOIN projects p ON p.id = w.project_id
+             LEFT JOIN pipelines pl ON pl.id = r.pipeline_id
+             WHERE r.handoff_at IS NOT NULL AND r.status = 'draft' AND w.status != 'archived'
+             ORDER BY r.handoff_at ASC, r.id ASC",
+        )?;
+        let runs = stmt
+            .query_map([], |r| {
+                Ok(crate::handoff::HandoffRun {
+                    run_id: r.get(0)?,
+                    workspace_id: r.get(1)?,
+                    project_id: r.get(2)?,
+                    project_name: r.get(3)?,
+                    project_path: r.get(4)?,
+                    workspace_name: r.get(5)?,
+                    task: crate::handoff::preview(&r.get::<_, String>(6)?),
+                    pipeline_name: r.get(7)?,
+                    handoff_at: r.get(8)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(crate::handoff::Handoffs { workspaces, runs, epiku: Vec::new() })
+    }
+
+    /// SQLite's `PRAGMA data_version` on this connection: a number that
+    /// changes only when another connection (another process, such as
+    /// `octopush-mcp` or a run worker) commits. This connection's own writes
+    /// leave it as it is.
+    pub fn data_version(&self) -> AppResult<i64> {
+        Ok(self.conn.query_row("PRAGMA data_version", [], |r| r.get(0))?)
+    }
+
+    // ── Hand-offs through Epiku (#1698) ─────────────────────────────────────
+
+    /// Keep a hand-off read from Epiku, once: `INSERT OR IGNORE` on its key,
+    /// so an id already kept, in any state, is never kept again. True when
+    /// it was new. `refused` keeps only the key and why. One kept to wait
+    /// owes Epiku its pick-up (`ack = 'due'`, #1784); one kept out owes
+    /// nothing.
+    pub fn insert_epiku_handoff(&self, h: &crate::epiku_handoffs::NewHandoff) -> AppResult<bool> {
+        let n = self.conn.execute(
+            "INSERT OR IGNORE INTO epiku_handoffs
+                 (base_url, epiku_project, handoff_id, state, title, brief, intent, story, client, agent,
+                  created_at, received_at, refused, ack)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                h.key.base_url,
+                h.key.epiku_project,
+                h.key.handoff_id,
+                if h.refused.is_some() { "refused" } else { "waiting" },
+                h.title,
+                h.brief,
+                h.intent,
+                h.story,
+                h.client,
+                h.agent,
+                h.created_at,
+                h.received_at,
+                h.refused,
+                if h.refused.is_some() { None } else { Some(crate::epiku_handoffs::ACK_DUE) },
+            ],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// The Epiku projects (key form) that are owed a pick-up (#1784).
+    pub fn epiku_sources_owed_acks(&self) -> AppResult<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT base_url, epiku_project FROM epiku_handoffs WHERE ack = 'due'
+             ORDER BY base_url, epiku_project",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// The hand-offs from one Epiku project whose pick-up is owed, oldest
+    /// arrival first.
+    pub fn due_epiku_acks(&self, base_url: &str, epiku_project: &str) -> AppResult<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT handoff_id FROM epiku_handoffs
+              WHERE base_url = ?1 AND epiku_project = ?2 AND ack = 'due'
+              ORDER BY received_at ASC, handoff_id ASC",
+        )?;
+        let rows = stmt.query_map(params![base_url, epiku_project], |r| r.get(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// What came of one owed pick-up (`epiku_handoffs::ack_code`). Only a
+    /// pick-up still owed is settled, so an answer is never overwritten.
+    /// True when it was owed.
+    pub fn settle_epiku_ack(&self, key: &crate::epiku_handoffs::HandoffKey, ack: &str, at: &str) -> AppResult<bool> {
+        let n = self.conn.execute(
+            "UPDATE epiku_handoffs SET ack = ?4, ack_at = ?5
+              WHERE base_url = ?1 AND epiku_project = ?2 AND handoff_id = ?3 AND ack = 'due'",
+            params![key.base_url, key.epiku_project, key.handoff_id, ack, at],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Settle every pick-up one Epiku project is owed with the same answer
+    /// (a read-only token: none of them is sent). How many were owed.
+    pub fn settle_due_epiku_acks(&self, base_url: &str, epiku_project: &str, ack: &str, at: &str) -> AppResult<usize> {
+        Ok(self.conn.execute(
+            "UPDATE epiku_handoffs SET ack = ?3, ack_at = ?4
+              WHERE base_url = ?1 AND epiku_project = ?2 AND ack = 'due'",
+            params![base_url, epiku_project, ack, at],
+        )?)
+    }
+
+    /// A new token was saved for the Epiku at `base_url` (key form): the
+    /// pick-ups settled as `read_only` keep their code but lose their time,
+    /// so they no longer stand for the token kept now ([`Self::last_epiku_ack`]
+    /// skips them). How many there were.
+    pub fn retire_epiku_read_only_acks(&self, base_url: &str) -> AppResult<usize> {
+        Ok(self.conn.execute(
+            "UPDATE epiku_handoffs SET ack_at = NULL
+              WHERE base_url = ?1 AND ack = 'read_only' AND ack_at IS NOT NULL",
+            params![base_url],
+        )?)
+    }
+
+    /// The latest settled pick-up of one Epiku project, `None` before any.
+    pub fn last_epiku_ack(&self, base_url: &str, epiku_project: &str) -> AppResult<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT ack FROM epiku_handoffs
+                  WHERE base_url = ?1 AND epiku_project = ?2 AND ack IS NOT NULL AND ack <> 'due'
+                    AND ack_at IS NOT NULL
+                  ORDER BY ack_at DESC, received_at DESC, handoff_id DESC LIMIT 1",
+                params![base_url, epiku_project],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// One hand-off's pick-up: `ack` and `ack_at` (`None` for each when
+    /// not acknowledged).
+    pub fn epiku_ack(&self, key: &crate::epiku_handoffs::HandoffKey) -> AppResult<Option<(Option<String>, Option<String>)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT ack, ack_at FROM epiku_handoffs WHERE base_url = ?1 AND epiku_project = ?2 AND handoff_id = ?3",
+                params![key.base_url, key.epiku_project, key.handoff_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Fold the base URL of every hand-off key kept before keys were folded
+    /// (#1710) into key form (`epiku_handoffs::key_base_url`: scheme and host
+    /// lower-cased), so a hand-off kept under another host casing is still
+    /// known and never lands again. Where the folded key is already kept
+    /// (the same hand-off landed twice under two casings), the person's
+    /// answer wins: a folded copy that only waits or was kept out goes when
+    /// the old-casing copy was opened or dismissed (it landed again after
+    /// the URL was re-saved), and then takes its key; otherwise the copy
+    /// under the old casing goes when it only waits or was kept out, and one
+    /// that was opened or dismissed stays as it is, out of sight. Idempotent.
+    fn canonicalize_epiku_handoff_keys(&self) -> AppResult<()> {
+        let urls: Vec<String> = {
+            let mut stmt = self.conn.prepare("SELECT DISTINCT base_url FROM epiku_handoffs")?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for old in urls {
+            let new = crate::epiku_handoffs::key_base_url(&old);
+            if new == old {
+                continue;
+            }
+            self.conn.execute(
+                "DELETE FROM epiku_handoffs
+                  WHERE base_url = ?2 AND state IN ('waiting', 'refused')
+                    AND EXISTS (SELECT 1 FROM epiku_handoffs o
+                                 WHERE o.base_url = ?1
+                                   AND o.epiku_project = epiku_handoffs.epiku_project
+                                   AND o.handoff_id = epiku_handoffs.handoff_id
+                                   AND o.state IN ('opened', 'dismissed'))",
+                params![old, new],
+            )?;
+            self.conn.execute(
+                "UPDATE OR IGNORE epiku_handoffs SET base_url = ?2 WHERE base_url = ?1",
+                params![old, new],
+            )?;
+            self.conn.execute(
+                "DELETE FROM epiku_handoffs WHERE base_url = ?1 AND state IN ('waiting', 'refused')",
+                params![old],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// How many hand-offs from one Epiku project wait on this Mac.
+    pub fn count_waiting_epiku_handoffs(&self, base_url: &str, epiku_project: &str) -> AppResult<usize> {
+        let n: i64 = self.conn.query_row(
+            "SELECT count(*) FROM epiku_handoffs WHERE base_url = ?1 AND epiku_project = ?2 AND state = 'waiting'",
+            params![base_url, epiku_project],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(n).unwrap_or(0))
+    }
+
+    /// The hand-offs from Epiku that wait to be opened, oldest arrival first;
+    /// those that arrived in the same read in Epiku's `created_at` order
+    /// (one without it after those with it), then by id.
+    /// The brief comes out cut to its first 400 bytes' worth (the card shows
+    /// its first line); [`Db::get_epiku_handoff`] reads it whole.
+    pub fn list_waiting_epiku_handoffs(&self) -> AppResult<Vec<crate::epiku_handoffs::StoredHandoff>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT base_url, epiku_project, handoff_id, state, title, substr(brief, 1, 400), intent, story,
+                    client, agent, received_at
+             FROM epiku_handoffs WHERE state = 'waiting'
+             ORDER BY received_at ASC, created_at IS NULL, created_at ASC, handoff_id ASC",
+        )?;
+        let rows = stmt.query_map([], Self::stored_epiku_handoff)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// One hand-off from Epiku, whole, in any state.
+    pub fn get_epiku_handoff(
+        &self,
+        key: &crate::epiku_handoffs::HandoffKey,
+    ) -> AppResult<Option<crate::epiku_handoffs::StoredHandoff>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT base_url, epiku_project, handoff_id, state, title, brief, intent, story,
+                        client, agent, received_at
+                 FROM epiku_handoffs WHERE base_url = ?1 AND epiku_project = ?2 AND handoff_id = ?3",
+                params![key.base_url, key.epiku_project, key.handoff_id],
+                Self::stored_epiku_handoff,
+            )
+            .optional()?)
+    }
+
+    fn stored_epiku_handoff(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::epiku_handoffs::StoredHandoff> {
+        Ok(crate::epiku_handoffs::StoredHandoff {
+            key: crate::epiku_handoffs::HandoffKey {
+                base_url: r.get(0)?,
+                epiku_project: r.get(1)?,
+                handoff_id: r.get(2)?,
+            },
+            state: r.get(3)?,
+            title: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            brief: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+            intent: r.get(6)?,
+            story: r.get(7)?,
+            client: r.get(8)?,
+            agent: r.get(9)?,
+            received_at: r.get(10)?,
+        })
+    }
+
+    /// Dismiss a waiting hand-off: its text is removed from this Mac (title,
+    /// brief, story and labels are cleared) and only its key stays, so it
+    /// never lands again. The write runs under `secure_delete`, so SQLite
+    /// overwrites the cleared bytes instead of leaving them in free pages,
+    /// then the WAL is checkpointed and truncated (best effort, and without
+    /// waiting: the run worker and the MCP server open this file too, so a
+    /// reader that holds the WAL keeps its frames until a later checkpoint,
+    /// rather than stalling the app behind the busy timeout). True when one
+    /// waited.
+    pub fn dismiss_epiku_handoff(&self, key: &crate::epiku_handoffs::HandoffKey) -> AppResult<bool> {
+        let was: i64 = self.conn.query_row("PRAGMA secure_delete", [], |r| r.get(0))?;
+        self.conn.pragma_update(None, "secure_delete", 1)?;
+        let n = self.conn.execute(
+            "UPDATE epiku_handoffs
+                SET state = 'dismissed', title = NULL, brief = NULL, story = NULL, client = NULL, agent = NULL
+              WHERE base_url = ?1 AND epiku_project = ?2 AND handoff_id = ?3 AND state = 'waiting'",
+            params![key.base_url, key.epiku_project, key.handoff_id],
+        );
+        self.conn.pragma_update(None, "secure_delete", was)?;
+        let n = n?;
+        if n == 1 {
+            // TRUNCATE waits on the busy handler for every reader; with no
+            // handler it gives up at once. The app-wide lock is held here.
+            let wait: i64 = self.conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+            self.conn.busy_timeout(std::time::Duration::ZERO)?;
+            let _ = self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            self.conn.busy_timeout(std::time::Duration::from_millis(u64::try_from(wait).unwrap_or(0)))?;
+        }
+        Ok(n == 1)
+    }
+
+    /// A waiting hand-off was opened into `workspace_id`, whose brief is now
+    /// stamped `handoff_at`: the brief lives on the workspace from here, so
+    /// it is cleared here. The labels stay, for the brief's provenance line.
+    /// True when one waited.
+    pub fn mark_epiku_handoff_opened(
+        &self,
+        key: &crate::epiku_handoffs::HandoffKey,
+        workspace_id: &str,
+        handoff_at: &str,
+    ) -> AppResult<bool> {
+        let n = self.conn.execute(
+            "UPDATE epiku_handoffs SET state = 'opened', brief = NULL, workspace_id = ?4, handoff_at = ?5
+              WHERE base_url = ?1 AND epiku_project = ?2 AND handoff_id = ?3 AND state = 'waiting'",
+            params![key.base_url, key.epiku_project, key.handoff_id, workspace_id, handoff_at],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// The hand-offs from one Epiku project that were kept out, and why the
+    /// latest one was (`epiku_handoffs::Refusal::code`).
+    pub fn epiku_refusals(&self, base_url: &str, epiku_project: &str) -> AppResult<(usize, Option<String>)> {
+        let n: i64 = self.conn.query_row(
+            "SELECT count(*) FROM epiku_handoffs WHERE base_url = ?1 AND epiku_project = ?2 AND state = 'refused'",
+            params![base_url, epiku_project],
+            |r| r.get(0),
+        )?;
+        let last: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT refused FROM epiku_handoffs WHERE base_url = ?1 AND epiku_project = ?2 AND state = 'refused'
+                 ORDER BY received_at DESC, handoff_id DESC LIMIT 1",
+                params![base_url, epiku_project],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok((usize::try_from(n).unwrap_or(0), last.flatten()))
+    }
+
+    /// Where a workspace's waiting brief came from, when an Epiku hand-off
+    /// was opened into it with that very stamp: the client or agent label it
+    /// carried, if any. `None` for any other brief (octopush-mcp's).
+    pub fn workspace_handoff_via(&self, workspace_id: &str, handoff_at: &str) -> AppResult<Option<crate::handoff::HandoffVia>> {
+        let row: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(client, agent) FROM epiku_handoffs
+                  WHERE workspace_id = ?1 AND handoff_at = ?2 LIMIT 1",
+                params![workspace_id, handoff_at],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(row.map(crate::handoff::HandoffVia::epiku))
+    }
+
     // ── Missions ────────────────────────────────────────────────────────────
 
     #[allow(clippy::too_many_arguments)]
@@ -3777,6 +4380,98 @@ impl Db {
             |r| Ok((r.get::<_, f64>(0)?, r.get::<_, i64>(1)?)),
         )?;
         Ok(row)
+    }
+
+    /// A mission's spend so far, for its findings report (#1238): the
+    /// Logbook's [`Self::mission_spend`] over all time, how many of its
+    /// ledger rows were priced, and the models it couldn't price (by name,
+    /// sorted), which the report names instead of counting them as $0.
+    pub fn mission_spend_so_far(&self, mission_id: &str) -> AppResult<(f64, i64, Vec<String>)> {
+        let (cost, _tokens) = self.mission_spend(mission_id, "", "9999-12-31T23:59:59Z")?;
+        let priced: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM spend_events WHERE mission_id = ?1 AND cost_basis <> 'unpriced'",
+            params![mission_id],
+            |r| r.get(0),
+        )?;
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT model FROM spend_events
+             WHERE mission_id = ?1 AND cost_basis = 'unpriced' ORDER BY model",
+        )?;
+        let unpriced = stmt
+            .query_map(params![mission_id], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((cost, priced, unpriced))
+    }
+
+    /// Store one findings report (`findings.rs`). Additive: earlier reports stay.
+    pub fn insert_mission_findings(&self, row: &MissionFindingsRow) -> AppResult<()> {
+        self.conn.execute(
+            "INSERT INTO mission_findings (id, mission_id, workspace_id, thread_id, verdict, summary, steps_json,
+                                           not_checked_json, evidence_json, cost_usd, unpriced_json, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![
+                row.id,
+                row.mission_id,
+                row.workspace_id,
+                row.thread_id,
+                row.verdict,
+                row.summary,
+                row.steps_json,
+                row.not_checked_json,
+                row.evidence_json,
+                row.cost_usd,
+                row.unpriced_json,
+                row.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// A mission's newest findings report and how many it had before it.
+    pub fn latest_mission_findings(&self, mission_id: &str) -> AppResult<Option<(MissionFindingsRow, i64)>> {
+        let latest = self
+            .conn
+            .query_row(
+                "SELECT id, mission_id, workspace_id, thread_id, verdict, summary, steps_json, not_checked_json,
+                        evidence_json, cost_usd, unpriced_json, created_at
+                 FROM mission_findings WHERE mission_id = ?1
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![mission_id],
+                |r| {
+                    Ok(MissionFindingsRow {
+                        id: r.get(0)?,
+                        mission_id: r.get(1)?,
+                        workspace_id: r.get(2)?,
+                        thread_id: r.get(3)?,
+                        verdict: r.get(4)?,
+                        summary: r.get(5)?,
+                        steps_json: r.get(6)?,
+                        not_checked_json: r.get(7)?,
+                        evidence_json: r.get(8)?,
+                        cost_usd: r.get(9)?,
+                        unpriced_json: r.get(10)?,
+                        created_at: r.get(11)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(latest) = latest else { return Ok(None) };
+        let total: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM mission_findings WHERE mission_id = ?1",
+            params![mission_id],
+            |r| r.get(0),
+        )?;
+        Ok(Some((latest, total - 1)))
+    }
+
+    /// Every `role="tool"` row of a thread, in order, as stored (JSON with
+    /// `callId`): what a findings report's evidence ids resolve against.
+    pub fn list_chat_tool_rows(&self, thread_id: &str) -> AppResult<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT content FROM chat_messages WHERE thread_id = ?1 AND role = 'tool' ORDER BY id")?;
+        let rows = stmt.query_map(params![thread_id], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     /// Record a coalesced activity beat for a workspace (Logbook hours). Extends
@@ -4361,6 +5056,33 @@ impl Db {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         Ok(RepoHooksAck { acknowledged: this > 0, changed_since_ack: this == 0 && any > 0 })
+    }
+
+    /// Record the repo hooks a Routine's fire skipped on (#1620), replacing
+    /// the last ones.
+    pub fn record_routine_hooks_skip(&self, routine_id: &str, hooks: &crate::repo_hooks::RepoHooks) -> AppResult<()> {
+        let json = serde_json::to_string(hooks).map_err(|e| crate::error::AppError::Other(format!("repo hooks: {e}")))?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO routine_hooks_skips (routine_id, hooks, skipped_at) VALUES (?1, ?2, ?3)",
+            params![routine_id, json, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Forget them: the Routine's fire passed its repo hooks check.
+    pub fn clear_routine_hooks_skip(&self, routine_id: &str) -> AppResult<()> {
+        self.conn.execute("DELETE FROM routine_hooks_skips WHERE routine_id = ?1", params![routine_id])?;
+        Ok(())
+    }
+
+    /// The repo hooks the Routine's last fire skipped on, if it did; `None`
+    /// for a record this build can't read.
+    pub fn routine_skipped_hooks(&self, routine_id: &str) -> AppResult<Option<crate::repo_hooks::RepoHooks>> {
+        let json: Option<String> = self
+            .conn
+            .query_row("SELECT hooks FROM routine_hooks_skips WHERE routine_id = ?1", params![routine_id], |r| r.get(0))
+            .optional()?;
+        Ok(json.and_then(|j| serde_json::from_str(&j).ok()))
     }
 
     /// Every approval, for Settings: project id and name, server, when.
@@ -7080,6 +7802,50 @@ impl Db {
     /// one-shot migration (e.g. tests simulating an upgrade from an older DB).
     pub fn meta_delete(&self, key: &str) -> AppResult<()> {
         self.conn.execute("DELETE FROM app_meta WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
+    /// Whether the PTY scanner has accounted for usage line `key` of
+    /// `source` (#1799).
+    pub fn pty_scan_seen(&self, source: &str, key: &str) -> AppResult<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM pty_scan_seen WHERE source_id = ?1 AND usage_key = ?2",
+                params![source, key],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Whether the PTY scanner has kept any usage line of `source`.
+    pub fn pty_scan_has_lines(&self, source: &str) -> AppResult<bool> {
+        Ok(self
+            .conn
+            .query_row("SELECT 1 FROM pty_scan_seen WHERE source_id = ?1 LIMIT 1", params![source], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
+    /// Remember that the PTY scanner accounted for usage line `key` of
+    /// `source`: true when this call added it, false when it was already
+    /// there, so of two callers only one wins the line.
+    pub fn claim_pty_scan_line(&self, source: &str, key: &str) -> AppResult<bool> {
+        let added = self.conn.execute(
+            "INSERT OR IGNORE INTO pty_scan_seen (source_id, usage_key, seen_at) VALUES (?1, ?2, ?3)",
+            params![source, key, Utc::now().to_rfc3339()],
+        )?;
+        Ok(added == 1)
+    }
+
+    /// Give back a line [`claim_pty_scan_line`](Self::claim_pty_scan_line)
+    /// just took when recording it then failed, so a later replay records it.
+    pub fn release_pty_scan_line(&self, source: &str, key: &str) -> AppResult<()> {
+        self.conn.execute(
+            "DELETE FROM pty_scan_seen WHERE source_id = ?1 AND usage_key = ?2",
+            params![source, key],
+        )?;
         Ok(())
     }
 
@@ -10720,6 +11486,25 @@ fn row_to_routine(r: &rusqlite::Row) -> rusqlite::Result<RoutineRow> {
 pub struct LogbookSurfaceSecs {
     pub surface: String,
     pub secs: i64,
+}
+
+/// One stored findings report (`mission_findings`, #1238). The lists are
+/// JSON as stored; `findings::Report` is what the frontend reads.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MissionFindingsRow {
+    pub id: String,
+    pub mission_id: String,
+    pub workspace_id: String,
+    pub thread_id: String,
+    pub verdict: String,
+    pub summary: String,
+    pub steps_json: String,
+    pub not_checked_json: String,
+    pub evidence_json: String,
+    /// `None` when every ledger row of the mission was unpriced.
+    pub cost_usd: Option<f64>,
+    pub unpriced_json: String,
+    pub created_at: String,
 }
 
 /// One Logbook row: worked hours (span union) + cost + savings + counts for a

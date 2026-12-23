@@ -1,7 +1,10 @@
+import { useMemo } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { Activity, Check, Square } from "lucide-react";
+import { Activity, Check, Inbox, Square } from "lucide-react";
 import { useRunsStore } from "../stores/runsStore";
+import { useHandoffStore } from "../stores/handoffStore";
 import { fleetCounts, settledCounts } from "../lib/runStatus";
+import { runStatusOf, waitingItems } from "../lib/handoffs";
 import { FOCUS_RING } from "./controls/Button";
 
 /** The fleet chip's frame (Atelier, refined, #1352): 26px, 6px, sans 12px. */
@@ -11,7 +14,9 @@ const CHIP = `octo-pop-in flex h-[26px] flex-none items-center gap-1.5 whitespac
  *  Atelier, refined, #1352). Attention split,
  *  per Law 2's fleet scope (the chip is the ONE thing outside Mission Control
  *  that may pulse): a run waiting on the director → `{n} needs you` on a
- *  brass-dim edge with a pulsing brass dot, the chip's only pulse trigger; else a run running with nobody waiting →
+ *  brass-dim edge with a pulsing brass dot, the chip's only pulse trigger; else
+ *  a hand-off an outside agent made that waits to begin (#1686) → quiet
+ *  hairline `{n} waiting`, no pulse; else a run running with nobody waiting →
  *  quiet hairline `{n} in flight`, no pulse (sage — nothing needs you *yet*);
  *  else runs settled this session or while the app was closed (undismissed) →
  *  verdigris `✓ {n} done` (completed runs only — an aborted or failed run is
@@ -31,8 +36,18 @@ export function RunsTray({ onOpen }: { onOpen: () => void }) {
       return [needsYou, inFlight, done, ended];
     }),
   );
+  // Hand-offs waiting to begin (#1686, and through Epiku, #1698), counted as
+  // Mission Control lists them.
+  const handoffWorkspaces = useHandoffStore((s) => s.workspaces);
+  const handoffRuns = useHandoffStore((s) => s.runs);
+  const handoffEpiku = useHandoffStore((s) => s.epiku);
+  const runsByWs = useRunsStore((s) => s.runsByWs);
+  const waitingCount = useMemo(
+    () => waitingItems({ workspaces: handoffWorkspaces, runs: handoffRuns, epiku: handoffEpiku }, runStatusOf(runsByWs)).length,
+    [handoffWorkspaces, handoffRuns, handoffEpiku, runsByWs],
+  );
 
-  if (needsYouCount === 0 && inFlightCount === 0 && doneCount === 0 && endedCount === 0) return null;
+  if (needsYouCount === 0 && waitingCount === 0 && inFlightCount === 0 && doneCount === 0 && endedCount === 0) return null;
 
   if (needsYouCount > 0) {
     const label = `${needsYouCount} run${needsYouCount > 1 ? "s" : ""} need${needsYouCount > 1 ? "" : "s"} you — open Mission Control`;
@@ -49,6 +64,25 @@ export function RunsTray({ onOpen }: { onOpen: () => void }) {
             dot that pulses, a static ring under reduced motion. */}
         <span aria-hidden className="octo-stage-pulse h-1.5 w-1.5 flex-none rounded-full bg-octo-brass" />
         {needsYouCount} needs you
+      </button>
+    );
+  }
+
+  // Work an outside agent handed over waits on you to begin it: quiet (the
+  // notification already said so), never a pulse here.
+  if (waitingCount > 0) {
+    const label = `${waitingCount} hand-off${waitingCount > 1 ? "s" : ""} waiting to begin — open Mission Control`;
+    return (
+      <button
+        type="button"
+        onClick={onOpen}
+        aria-label={label}
+        title={label}
+        data-tour="fleet-chip"
+        className={`${CHIP} border-octo-hairline-soft text-octo-sage hover:bg-octo-panel-2 hover:text-octo-ivory`}
+      >
+        <Inbox size={13} aria-hidden className="shrink-0" />
+        {waitingCount} waiting
       </button>
     );
   }

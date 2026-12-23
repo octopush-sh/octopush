@@ -88,8 +88,9 @@ pub fn resolve(db: &Db, workspace_id: &str) -> AppResult<Target> {
 
 /// Move the waiting branch to the prerequisite's tip with
 /// `git merge --ff-only`: `Ok(sha)` once it points there, `Err(reason)` when
-/// it was left as it was. The caller holds the worktree's git lock.
-fn fast_forward(t: &Target) -> AppResult<Result<String, String>> {
+/// it was left as it was. The caller holds the worktree's git lock. Behind
+/// `barrier` when the waiting mission ships nothing (#1853), so no hook runs.
+fn fast_forward(t: &Target, barrier: Option<&crate::ship_barrier::Barrier>) -> AppResult<Result<String, String>> {
     let path = Path::new(&t.worktree);
     let stays = format!("so it stays on {}.", t.base);
     if crate::git_ops::head_branch(path).as_deref() != Some(t.branch.as_str()) {
@@ -119,9 +120,18 @@ fn fast_forward(t: &Target) -> AppResult<Result<String, String>> {
     if crate::git_ops::is_dirty(path)? {
         return Ok(Err(format!("{} has uncommitted changes, {stays}", t.name)));
     }
-    let out = std::process::Command::new("git")
-        .args(["merge", "--ff-only"])
-        .arg(format!("refs/heads/{}", t.after_branch))
+    let mut merge = match barrier {
+        Some(barrier) => barrier.git_line(&format!(
+            "git merge --ff-only {}",
+            crate::git_ops::quote_git_ref(&format!("refs/heads/{}", t.after_branch))
+        )),
+        None => {
+            let mut git = std::process::Command::new("git");
+            git.args(["merge", "--ff-only"]).arg(format!("refs/heads/{}", t.after_branch));
+            git
+        }
+    };
+    let out = merge
         .current_dir(path)
         .output()
         .map_err(|e| refuse(format!("failed to run git merge: {e}")))?;
@@ -136,7 +146,9 @@ fn fast_forward(t: &Target) -> AppResult<Result<String, String>> {
 /// lock is not held while git runs.
 pub fn run(db: &Mutex<Db>, workspace_id: &str) -> AppResult<StartOutcome> {
     let target = resolve(&db.lock(), workspace_id)?;
-    match fast_forward(&target)? {
+    let barrier = crate::ship_barrier::barrier_for(db, workspace_id)
+        .map_err(|why| refuse(crate::ship_barrier::git_refusal(&why)))?;
+    match fast_forward(&target, barrier.as_ref())? {
         Ok(sha) => {
             let record = StartedFrom { workspace: target.after_name, branch: target.after_branch, sha };
             let json = serde_json::to_string(&record).map_err(|e| refuse(e.to_string()))?;

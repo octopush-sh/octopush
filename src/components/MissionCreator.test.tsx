@@ -483,7 +483,7 @@ describe("MissionCreator", () => {
       expect([call[4], call[5], call[7], call[8]]).toEqual(["test/ENG-42", "origin/ENG-42-sign-in", "test", "ephemeral"]);
       // The brief waits in the composer, unsent, read from the project's tracker.
       expect(ipcModule.ipc.getIssue).toHaveBeenCalledWith("ENG-42", "proj-1");
-      expect(mockSeedComposer).toHaveBeenCalledWith(mockWorkspace.id, expect.stringContaining("Open /login?next=/billing and sign in."));
+      expect(mockSeedComposer).toHaveBeenCalledWith(mockWorkspace.id, expect.stringContaining("Open /login?next=/billing and sign in."), { brief: true });
     });
 
     it("tests an Epiku story: from its dotted branch onto `test/ST-1.1`, with the story's text in the brief", async () => {
@@ -517,6 +517,7 @@ describe("MissionCreator", () => {
       expect(mockSeedComposer).toHaveBeenCalledWith(
         mockWorkspace.id,
         expect.stringContaining("Test ST-1.1: Sample story title\nhttps://epiku.example.com/?proyecto=sample-project\n\nDescription:\nSample story markdown"),
+        { brief: true },
       );
     });
 
@@ -544,7 +545,7 @@ describe("MissionCreator", () => {
       await gotoTask();
       await beginMission();
       await waitFor(() => expect(onCreated).toHaveBeenCalled());
-      expect(mockSeedComposer).toHaveBeenCalledWith(mockWorkspace.id, expect.stringContaining("couldn't be read"));
+      expect(mockSeedComposer).toHaveBeenCalledWith(mockWorkspace.id, expect.stringContaining("couldn't be read"), { brief: true });
     });
   });
 
@@ -1365,6 +1366,11 @@ describe("MissionCreator · the sheet (#1352)", () => {
     expect(region).toHaveAttribute("tabindex", "0");
     expect(region).toHaveClass("overflow-y-auto");
     expect(region).toHaveTextContent(/Octopush refuses the git pushes/);
+    // Where the tools on PATH are checked, and where only git push is
+    // (#1786; bash, sh and dash terminals joined zsh in #1788).
+    expect(region).toHaveTextContent(
+      "Programs this workspace starts find git, gh and the publish and deploy tools on PATH behind the same check, in Talk, in crews and in zsh, bash, sh and dash terminals. In a fish terminal in Run, or one whose shell the barrier doesn't wrap, only git push is refused once the shell's startup files have run.",
+    );
     region.focus();
     expect(region).toHaveFocus();
     // Focus inside the popover keeps it open.

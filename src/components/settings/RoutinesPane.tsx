@@ -30,6 +30,9 @@ import {
 import { useModelRetirements } from "../../hooks/useModelRetirements";
 import { useUnapprovedRepoHooks } from "../../hooks/useUnapprovedRepoHooks";
 import { RepoHooksNote } from "../RepoHooksNote";
+import {
+  REPO_HOOKS_UNREADABLE_LINE, REPO_HOOKS_UNREADABLE_TITLE, repoHooksUnreadableLine, repoHooksUnreadableReason, skippedOnRepoHooks,
+} from "../../lib/repoHooks";
 import { launchablePipelines } from "../../lib/firstBuild";
 import {
   draftFromRoutine,
@@ -92,10 +95,25 @@ export function RoutinesPane() {
   );
   const firstRetiring = routines.find((r) => retiringById.has(r.id))?.id;
 
-  // A Routine whose project's repo hooks aren't approved: "Run with these".
+  // A Routine whose repo hooks aren't approved, read where its crew loads
+  // them (its fire reads the same, #1620): "Run with these".
   const unapprovedHooks = useUnapprovedRepoHooks(routines.map((r) => r.projectId));
-  const hooksByProject = new Map(unapprovedHooks.list.map((u) => [u.projectId, u]));
-  const firstUnapproved = routines.find((r) => hooksByProject.has(r.projectId))?.id;
+  // A fire that couldn't read them leaves nothing to approve (#1620): its
+  // row says why instead, without "Run with these".
+  const hooksUnreadableOn = new Map(
+    routines.flatMap((r) => {
+      const why = repoHooksUnreadableReason(r.lastOutcome);
+      return why === null ? [] : [[r.id, why] as const];
+    }),
+  );
+  const hooksByRoutine = new Map(
+    unapprovedHooks.list.flatMap((u) => u.routineIds.filter((id) => !hooksUnreadableOn.has(id)).map((id) => [id, u] as const)),
+  );
+  const firstUnapproved = routines.find((r) => hooksByRoutine.has(r.id))?.id;
+  // Its fires skip while they stay unapproved (#1620): the row says so.
+  const firstSkipped = routines.find((r) => hooksByRoutine.has(r.id) && skippedOnRepoHooks(r.lastOutcome))?.id;
+  // Hooks that can't be read in full before the fire: the fire checks its checkout.
+  const unreadableHooks = new Set(unapprovedHooks.unreadable);
 
   const projectName = useMemo(() => {
     const m = new Map(recent.map((p) => [p.id, p.name]));
@@ -198,12 +216,32 @@ export function RoutinesPane() {
                       {retiringById.has(r.id) && (
                         <RetirementLine notice={retiringById.get(r.id)!} now={now} tour={r.id === firstRetiring} />
                       )}
-                      {hooksByProject.has(r.projectId) && (
+                      {hooksUnreadableOn.has(r.id) && (
+                        <p
+                          data-testid="repo-hooks-unreadable-skip"
+                          className="octo-fade-in mt-0.5 truncate text-[12px] leading-[1.5] text-octo-warning"
+                          title={repoHooksUnreadableLine(hooksUnreadableOn.get(r.id)!)}
+                        >
+                          {repoHooksUnreadableLine(hooksUnreadableOn.get(r.id)!)}
+                        </p>
+                      )}
+                      {hooksByRoutine.has(r.id) && (
                         <RepoHooksNote
-                          notice={hooksByProject.get(r.projectId)!}
-                          onApprove={() => unapprovedHooks.approve(hooksByProject.get(r.projectId)!)}
+                          notice={hooksByRoutine.get(r.id)!}
+                          onApprove={() => unapprovedHooks.approve(hooksByRoutine.get(r.id)!)}
                           tour={r.id === firstUnapproved ? tourId("routines-repo-hooks") : undefined}
+                          skipped={skippedOnRepoHooks(r.lastOutcome)}
+                          skipTour={r.id === firstSkipped ? tourId("routines-skip-hooks-changed") : undefined}
                         />
+                      )}
+                      {!hooksUnreadableOn.has(r.id) && !hooksByRoutine.has(r.id) && unreadableHooks.has(r.id) && (
+                        <p
+                          data-testid="repo-hooks-unreadable"
+                          title={REPO_HOOKS_UNREADABLE_TITLE}
+                          className="octo-fade-in mt-0.5 truncate text-[12px] leading-[1.5] text-octo-sage"
+                        >
+                          {REPO_HOOKS_UNREADABLE_LINE}
+                        </p>
                       )}
                     </div>
                     <div className="flex shrink-0 items-center gap-1">

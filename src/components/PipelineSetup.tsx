@@ -8,7 +8,7 @@ import { Switch } from "./settings/shared";
 import { dragHasFiles, openDroppedCrew } from "../lib/crew";
 import { useCrewImportStore } from "../stores/crewImportStore";
 import {
-  CLAUDE_UPDATE_REASON, claudeSecurityLabel, claudeUpdateLabel, codexCommitNote, codexReadOnlySandboxNote, crewClaudeModels, crewUsesClaudeCode, crewUsesCodex, loadClaudeCliVersion, modelFloorLabel,
+  CLAUDE_UPDATE_REASON, claudeSecurityLabel, claudeUpdateLabel, codexCommitNote, codexReadOnlySandboxNote, crewClaudeModels, missionRunsSandboxed, crewUsesClaudeCode, crewUsesCodex, loadClaudeCliVersion, modelFloorLabel,
 } from "../lib/claudeCli";
 import { usePipelineStore } from "../stores/pipelineStore";
 import { useRolesStore } from "../stores/rolesStore";
@@ -371,7 +371,7 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
     if (!selected) return;
     setPlanAutoResume(selected.pipeline.id, on).catch(() => {});
   };
-  const sandboxed = execIsolation === "sandbox" || gitIsolation === "readonly";
+  const sandboxed = missionRunsSandboxed(execIsolation, gitIsolation);
   // An Action stage on Codex outside a sandboxed mission can't commit.
   const codexCommitLine = selected ? codexCommitNote(effectiveStages, overrides, roles, execIsolation) : null;
   // A read-only Codex stage in a sandboxed (or readonly) mission is refused
@@ -749,11 +749,11 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
               <p
                 data-tour="direct-launcher-codex-read-only"
                 data-testid="launcher-codex-read-only"
-                title="Codex's own read-only sandbox can't run inside Octopush's sandbox, so this stage would fail when it starts. The run can still begin."
+                title={codexReadOnlyLine.title}
                 className={`octo-rise-in ${NOTE} text-octo-warning`}
               >
                 <AlertTriangle size={14} aria-hidden className="mt-px shrink-0" />
-                {codexReadOnlyLine}
+                {codexReadOnlyLine.text}
               </p>
             )}
             {repoHooks && (

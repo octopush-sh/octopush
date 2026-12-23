@@ -4,7 +4,7 @@ use crate::protocol::{
     AttachParams, DetachParams, KillParams, RemoveParams, Request, RequestPayload, ResizeParams,
     Response, ResponsePayload, SpawnParams, TerminalInfo, WriteParams,
 };
-use crate::session::{ClientSender, PtyHandles, Session, TerminalId};
+use crate::session::{ClientSender, InputRefused, PtyHandles, PtyInput, Session, TerminalId};
 use crate::storage::{delete_pty_log, read_pty_log};
 use anyhow::Result;
 use base64::Engine as _;
@@ -423,9 +423,19 @@ fn cmd_spawn(params: SpawnParams, state: &SharedState, _tx: ClientSender) -> Res
         }
     };
 
+    let input = match PtyInput::spawn(&id, writer) {
+        Ok(i) => i,
+        Err(e) => {
+            warn!(id = %id, error = %e, "spawn failed at the writer thread");
+            return ResponsePayload::Error {
+                message: format!("writer thread: {e}"),
+            };
+        }
+    };
+
     let handles = Arc::new(Mutex::new(PtyHandles {
         master: pair.master,
-        writer,
+        input,
         child,
     }));
 
@@ -511,13 +521,20 @@ fn cmd_spawn(params: SpawnParams, state: &SharedState, _tx: ClientSender) -> Res
     ResponsePayload::Spawned { id, pid }
 }
 
+/// The history an attach replays: the disk log when the ring no longer
+/// reaches back to the requested seq, else the ring's chunks from it.
+enum Replay {
+    Disk(Vec<u8>),
+    Ring(Vec<(u64, Vec<u8>)>),
+}
+
 fn cmd_attach(
     params: AttachParams,
     reqid: Option<u64>,
     state: &SharedState,
     tx: ClientSender,
 ) -> ResponsePayload {
-    let AttachParams { id, since_seq } = params;
+    let AttachParams { id, since_seq, ring_only } = params;
     let since = since_seq.unwrap_or(0);
 
     // Clone tx for replaying backlog; the original is given to the session.
@@ -534,14 +551,16 @@ fn cmd_attach(
     // while holding the lock, the disk/ring replay covers exactly the bytes that
     // existed at attach time (seqs [0, current-1]) and the live stream covers
     // seq >= current, with no overlap.
-    enum Replay {
-        Disk(Vec<u8>),
-        Ring(Vec<(u64, Vec<u8>)>),
-    }
-    let replay = {
-        let mut st = state.lock();
+    //
+    // The replay is also QUEUED under the lock (#1743): the session sends live
+    // chunks into the same client channel the moment it is attached, so a
+    // replay queued after the lock is released lands behind any chunk the
+    // shell printed in between, and the client sees live output before its
+    // history. The channel is unbounded, so queuing never blocks the lock.
+    let mut st = state.lock();
+    let (replay, next_seq) = {
         st.touch();
-        let (oldest, backlog) = match st.sessions.get_mut(&id) {
+        let (oldest, backlog, next_seq) = match st.sessions.get_mut(&id) {
             None => {
                 return ResponsePayload::Error {
                     message: format!("terminal {id} not found"),
@@ -549,6 +568,7 @@ fn cmd_attach(
             }
             Some(sess) => {
                 let oldest = sess.ring_oldest_seq();
+                let next_seq = sess.current_seq();
                 // Attaching registers the live client; from here on new output
                 // is delivered live (seq >= current).
                 let backlog = sess.attach(tx, since);
@@ -556,13 +576,14 @@ fn cmd_attach(
                 // reattach redraw (and any already-parked TUI) doesn't fire a
                 // spurious alert. See `Session::on_attach`.
                 sess.on_attach();
-                (oldest, backlog)
+                (oldest, backlog, next_seq)
             }
         };
 
         // A gap exists when the client requests a seq older than what the ring
-        // still holds — then we must replay from the disk log instead.
-        if since < oldest {
+        // still holds — then we must replay from the disk log instead, unless
+        // the client asked for the ring only (`backlog` is then all of it).
+        let replay = if since < oldest && !ring_only {
             let bytes = match read_pty_log(&id) {
                 Ok(b) => b,
                 Err(e) => {
@@ -575,9 +596,23 @@ fn cmd_attach(
         } else {
             debug!(id = %id, since_seq = since, ring_oldest = oldest, backlog_len = backlog.len(), "attached client for ring replay");
             Replay::Ring(backlog)
-        }
+        };
+        (replay, next_seq)
     };
 
+    queue_replay(&id, reqid, replay, next_seq, &replay_tx);
+    drop(st);
+
+    // Return SentDirectly so handle_connection doesn't send a duplicate Ok{}.
+    ResponsePayload::SentDirectly
+}
+
+/// Queues an attach's answer for its client: `Ok`, then the history, then
+/// `replay_done`. [`cmd_attach`] calls it under the state lock, before any
+/// live chunk can reach the client. `next_seq` is the seq live output starts
+/// at.
+fn queue_replay(id: &str, reqid: Option<u64>, replay: Replay, next_seq: u64, replay_tx: &ClientSender) {
+    let id = id.to_string();
     // Send Ok{} FIRST (with reqid echoed) so the client's send_recv call sees
     // it before any events.
     let ok_resp = Response::with_reqid(ResponsePayload::Ok {}, reqid);
@@ -620,11 +655,8 @@ fn cmd_attach(
 
     // End of history for this attachment: everything after this is live
     // output. See `Event::ReplayDone`.
-    let done = crate::protocol::Event::ReplayDone { id: id.clone() };
+    let done = crate::protocol::Event::ReplayDone { id: id.clone(), next_seq };
     let _ = replay_tx.send(done.to_line());
-
-    // Return SentDirectly so handle_connection doesn't send a duplicate Ok{}.
-    ResponsePayload::SentDirectly
 }
 
 fn cmd_detach(params: DetachParams, state: &SharedState) -> ResponsePayload {
@@ -650,22 +682,30 @@ fn cmd_write(params: WriteParams, state: &SharedState) -> ResponsePayload {
         }
     };
 
-    let st = state.lock();
-    match st.handles.get(&params.id) {
+    // Only the session's input queue is taken under the locks. The bytes go
+    // through its writer thread, so a program that stops reading backs up its
+    // own input and never the daemon's lock or this connection (#1741).
+    let input = {
+        let st = state.lock();
+        st.handles.get(&params.id).map(|h| h.lock().input.clone())
+    };
+    match input {
         None => ResponsePayload::Error {
             message: format!("terminal {} not found", params.id),
         },
-        Some(h) => {
-            let mut hg = h.lock();
-            if let Err(e) = hg.writer.write_all(&data) {
-                ResponsePayload::Error {
-                    message: format!("write: {e}"),
-                }
-            } else {
-                let _ = hg.writer.flush();
-                ResponsePayload::Ok {}
-            }
-        }
+        Some(input) => match input.send(data) {
+            Ok(()) => ResponsePayload::Ok {},
+            Err(InputRefused::Full) => ResponsePayload::Error {
+                message: format!(
+                    "write: terminal {} is not reading its input; {} bytes are still waiting",
+                    params.id,
+                    input.pending()
+                ),
+            },
+            Err(InputRefused::Closed) => ResponsePayload::Error {
+                message: format!("write: terminal {} no longer takes input", params.id),
+            },
+        },
     }
 }
 

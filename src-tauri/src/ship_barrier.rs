@@ -36,8 +36,19 @@
 //!   (`npm_config_script_shell`, [`script_shell`]) that puts the shims back
 //!   ahead of the `node_modules/.bin` npm, pnpm and Yarn 1 put first.
 //! - **Terminals opened before the posture changed** are restarted behind it
-//!   where the OS says they sat ([`unheld_cwd`], [`started_behind`]; the
-//!   app's sweep is `commands::restart_unheld_terminals`).
+//!   where the OS says they sat ([`unheld_cwd`], [`read_shell`]; the app's
+//!   sweep is `commands::restart_unheld_terminals`), once per posture change
+//!   and never the shell the app itself put behind it unless the OS says it
+//!   started outside ([`Ledger`], #1713, #1720).
+//! - **Each terminal proves it** (#1787): a zsh terminal's last startup
+//!   file reports what it left through a private terminal sequence carrying
+//!   the spawn's nonce and the shell's own pid ([`zsh_finish`],
+//!   [`NONCE_ENV`]), the PTY reader scans for it ([`ReportScanner`]), and
+//!   the ledger keeps a [`Proof`] per
+//!   terminal, which only ever writes a line in the pane: a proof never
+//!   restarts a terminal. A bash, sh or dash terminal starts through the
+//!   barrier's login wrapper (#1788, [`spawn_shell`], [`shell_files`]),
+//!   whose finish step does the same after the user's files.
 //!
 //! The shims live in the app's data folder, one read-only folder per
 //! workspace, checked and rewritten where they differ each time a barrier
@@ -113,6 +124,10 @@ pub struct Barrier {
     /// [`script_shell`]), which puts the shims back ahead of
     /// `node_modules/.bin`.
     script_shell: PathBuf,
+    /// The workspace's login wrapper folder (`shell-<key>/`,
+    /// [`shell_files`]): the wrapper a terminal's spawn names as its shell,
+    /// and bash's, sh's and dash's startup files.
+    shell_dir: PathBuf,
 }
 
 /// One install at a time in this process: two would race on the read-only
@@ -155,6 +170,16 @@ pub(crate) fn helper() -> Result<PathBuf, String> {
 /// ships nothing (`permissions::mission_ships_nothing`). `Err` when the
 /// barrier can't be set up: the terminal doesn't start.
 pub fn terminal_env_for(db: &parking_lot::Mutex<crate::db::Db>, workspace_id: &str) -> Result<HashMap<String, String>, String> {
+    Ok(match barrier_for(db, workspace_id)? {
+        Some(barrier) => barrier.terminal_env(&std::env::var("PATH").unwrap_or_default()),
+        None => HashMap::new(),
+    })
+}
+
+/// The barrier of workspace `workspace_id` when its active mission ships
+/// nothing (one that can't be read counts as one that does), else `None`.
+/// `Err` when the barrier can't be set up.
+pub(crate) fn barrier_for(db: &parking_lot::Mutex<crate::db::Db>, workspace_id: &str) -> Result<Option<Barrier>, String> {
     let (mission, worktree) = {
         let db = db.lock();
         let mission = db.active_mission_for_workspace(workspace_id);
@@ -162,11 +187,30 @@ pub fn terminal_env_for(db: &parking_lot::Mutex<crate::db::Db>, workspace_id: &s
         (mission, worktree)
     };
     if !crate::permissions::mission_ships_nothing(&mission) {
-        return Ok(HashMap::new());
+        return Ok(None);
     }
     let worktree = worktree.ok_or_else(|| "the workspace has no worktree".to_string())?;
-    let barrier = Barrier::for_workspace(Path::new(&worktree))?;
-    Ok(barrier.terminal_env(&std::env::var("PATH").unwrap_or_default()))
+    Barrier::for_workspace(Path::new(&worktree)).map(Some)
+}
+
+/// The barrier Review's own git actions run behind in `root` (#1853):
+/// Commit, Amend, Continue, Abort, Fetch, Pull, switching branch and
+/// cherry-pick, which otherwise run in the user's login shell. Its
+/// workspace's ([`barrier_for`]) when `root` is the worktree of a workspace
+/// whose mission ships nothing; `None` for any other folder, as for its
+/// terminals. `Err` when the barrier can't be set up: the action doesn't run
+/// ([`git_refusal`]).
+pub fn review_git_barrier(db: &parking_lot::Mutex<crate::db::Db>, root: &str) -> Result<Option<Barrier>, String> {
+    let workspace = db.lock().workspace_by_path(root).ok().flatten().map(|(id, _)| id);
+    match workspace {
+        Some(id) => barrier_for(db, &id),
+        None => Ok(None),
+    }
+}
+
+/// Why one of Review's git actions didn't run in a ship-nothing workspace.
+pub fn git_refusal(why: &str) -> String {
+    format!("This workspace's mission ships nothing, and Review's git couldn't be put behind the process barrier ({why}).")
 }
 
 /// [`terminal_env_for`] for a Run session opened on `root`, when `root` is
@@ -217,11 +261,12 @@ pub fn test_command_env(db: &parking_lot::Mutex<crate::db::Db>, root: &str) -> R
     Ok(env)
 }
 
-/// The environment `pid` started with, from the kernel (`KERN_PROCARGS2`
-/// on macOS, `/proc/<pid>/environ` on Linux): read without touching the
-/// process. `None` when the OS can't say.
+/// The `KERN_PROCARGS2` buffer of `pid`. `None` when the OS can't say, and
+/// when the buffer comes back exactly `KERN_ARGMAX` long: it may then hold
+/// only the tail of what the process has, which would read as another
+/// layout (#1773 review).
 #[cfg(target_os = "macos")]
-pub(crate) fn initial_env(pid: u32) -> Option<Vec<String>> {
+fn procargs(pid: u32) -> Option<Vec<u8>> {
     let pid = libc::c_int::try_from(pid).ok()?;
     let mut argmax: libc::c_int = 0;
     let mut size = std::mem::size_of::<libc::c_int>();
@@ -236,47 +281,690 @@ pub(crate) fn initial_env(pid: u32) -> Option<Vec<String>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     // SAFETY: the kernel writes at most `size` bytes, the buffer's length.
     let rc = unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0) };
-    if rc != 0 {
+    if rc != 0 || size >= buf.len() {
         return None;
     }
     buf.truncate(size);
-    procargs_env(&buf)
+    Some(buf)
 }
 
+/// What a process runs, read from the kernel at once ([`image_of`]) without
+/// touching the process: its executable, its arguments (`argv[0]` first; a
+/// script run through its `#!` line shows its interpreter, then the
+/// script's path) and the environment it started with, each `None` when
+/// the OS can't say.
+#[derive(Debug, Default)]
+struct Image {
+    exe: Option<PathBuf>,
+    args: Option<Vec<String>>,
+    env: Option<Vec<String>>,
+}
+
+impl Image {
+    /// Whether this is the setup runner at `runner` as the PTY daemon
+    /// starts it: its arguments are exactly the runner's ([`runs_runner`]),
+    /// and its executable is one `/bin/sh` runs as (`shells`,
+    /// [`runner_shells`]), since `argv[0]` is the caller's choice. Pure.
+    fn is_runner(&self, runner: &Path, shells: &[PathBuf]) -> bool {
+        self.exe.as_ref().is_some_and(|exe| shells.contains(exe)) && self.args.as_deref().is_some_and(|args| runs_runner(args, runner))
+    }
+}
+
+/// [`Image`] of `pid`: on macOS its executable (`proc_pidpath`) and one
+/// `KERN_PROCARGS2` buffer for its arguments and environment, so an exec
+/// between reads can't pair one program's environment with another's
+/// arguments; the executable is read again after the buffer and dropped
+/// when it changed.
+#[cfg(target_os = "macos")]
+fn image_of(pid: u32) -> Image {
+    let exe = exe_of(pid);
+    let Some(buf) = procargs(pid) else { return Image::default() };
+    let exe = exe.filter(|e| exe_of(pid).as_ref() == Some(e));
+    Image { exe, args: procargs_args(&buf).map(|all| all.into_iter().skip(1).collect()), env: procargs_env(&buf) }
+}
+
+/// The longest path `proc_pidpath` writes (`PROC_PIDPATHINFO_MAXSIZE`).
+#[cfg(target_os = "macos")]
+const PIDPATH_MAX: u32 = 4096;
+
+/// The executable `pid` runs, from the kernel (`proc_pidpath`).
+#[cfg(target_os = "macos")]
+fn exe_of(pid: u32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let pid = libc::c_int::try_from(pid).ok()?;
+    let mut buf = vec![0u8; PIDPATH_MAX as usize];
+    // SAFETY: the kernel writes at most `PIDPATH_MAX` bytes, the buffer's
+    // length, and returns how many (0 on failure).
+    let wrote = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), PIDPATH_MAX) };
+    let wrote = usize::try_from(wrote).ok().filter(|n| *n > 0)?;
+    buf.truncate(wrote);
+    Some(PathBuf::from(std::ffi::OsString::from_vec(buf)))
+}
+
+/// [`Image`] of `pid` on Linux: `/proc/<pid>/exe`, `cmdline` and `environ`,
+/// the executable read again after the others and dropped when it changed.
 #[cfg(target_os = "linux")]
-pub(crate) fn initial_env(pid: u32) -> Option<Vec<String>> {
-    let bytes = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
-    Some(bytes.split(|b| *b == 0).filter(|e| !e.is_empty()).map(|e| String::from_utf8_lossy(e).into_owned()).collect())
+fn image_of(pid: u32) -> Image {
+    let exe_of = |pid: u32| std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+    let exe = exe_of(pid);
+    let args = std::fs::read(format!("/proc/{pid}/cmdline")).ok().filter(|b| !b.is_empty()).map(|bytes| {
+        let bytes = bytes.strip_suffix(&[0u8]).unwrap_or(&bytes[..]);
+        bytes.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect::<Vec<_>>()
+    });
+    let env = std::fs::read(format!("/proc/{pid}/environ")).ok().map(|bytes| {
+        bytes.split(|b| *b == 0).filter(|e| !e.is_empty()).map(|e| String::from_utf8_lossy(e).into_owned()).collect::<Vec<_>>()
+    });
+    let exe = exe.filter(|e| exe_of(pid).as_ref() == Some(e));
+    Image { exe, args, env }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(crate) fn initial_env(_pid: u32) -> Option<Vec<String>> {
-    None
+fn image_of(_pid: u32) -> Image {
+    Image::default()
 }
 
-/// The environment in a `KERN_PROCARGS2` buffer: the argument count, the
-/// executable's path and its padding, the arguments, then the environment,
-/// each NUL-terminated. Pure.
+/// The interpreter the runner's `#!` line names (`workspace_setup::RUNNER`).
+const RUNNER_SHELL: &str = "/bin/sh";
+
+/// The executables a process started as [`RUNNER_SHELL`] runs as: that
+/// file, links resolved (Linux's `/bin/sh` is often a link to `dash`), and
+/// on macOS, where `/bin/sh` re-execs as the shell `/private/var/select/sh`
+/// links to, that shell too.
+fn runner_shells() -> Vec<PathBuf> {
+    let selected: &[&str] = if cfg!(target_os = "macos") { &["/private/var/select/sh"] } else { &[] };
+    [RUNNER_SHELL].iter().chain(selected).filter_map(|p| std::fs::canonicalize(p).ok()).collect()
+}
+
+/// Whether a process started with `args` runs the setup runner at `runner`
+/// as the PTY daemon starts it (`runner -l`, run by the kernel through its
+/// `#!` line): exactly `[/bin/sh, <runner>, -l]`. Pure.
+fn runs_runner(args: &[String], runner: &Path) -> bool {
+    matches!(args, [shell, script, login] if shell == RUNNER_SHELL && Path::new(script) == runner && login == "-l")
+}
+
+/// Whether `pid`, which runs `image`, is the setup runner at `runner`
+/// ([`Image::is_runner`]) and still leads its session, as the shell of a
+/// setup terminal does until it hands over to the login shell (an `exec`,
+/// which replaces what the process runs).
+fn is_runner(pid: u32, image: &Image, runner: &Path) -> bool {
+    session_of(pid) == Some(pid) && image.is_runner(runner, &runner_shells())
+}
+
+/// The argument count, the executable's path and what follows its padding
+/// in a `KERN_PROCARGS2` buffer ([`procargs_env`]). The kernel pads the
+/// path with NULs until it and its padding fill a whole number of pointers,
+/// so the padding is skipped by that length, never as "every NUL": an
+/// empty argument is a NUL too, and skipped with the padding it would make
+/// the count end one string late, on the environment's first entry
+/// (#1772). `None` when a byte of that padding isn't NUL: the buffer isn't
+/// laid out as this reads it. Pure.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn procargs_env(buf: &[u8]) -> Option<Vec<String>> {
+fn procargs_parts(buf: &[u8]) -> Option<(usize, &[u8], &[u8])> {
     let argc = usize::try_from(i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?)).ok()?;
     let rest = &buf[4..];
     let path_end = rest.iter().position(|b| *b == 0)?;
-    let rest = &rest[path_end..];
-    let start = rest.iter().position(|b| *b != 0)?;
-    let mut items = rest[start..].split(|b| *b == 0);
+    let start = (path_end + 1).next_multiple_of(std::mem::size_of::<usize>());
+    if rest.get(path_end..start)?.iter().any(|b| *b != 0) {
+        return None;
+    }
+    Some((argc, &rest[..path_end], &rest[start..]))
+}
+
+/// The executable's path and the arguments in a `KERN_PROCARGS2` buffer
+/// ([`procargs_env`]): exactly the argument count's strings after the
+/// path's padding, empty ones included. Pure.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn procargs_args(buf: &[u8]) -> Option<Vec<String>> {
+    let (argc, path, body) = procargs_parts(buf)?;
+    let mut all = vec![String::from_utf8_lossy(path).into_owned()];
+    let mut items = body.split(|b| *b == 0);
+    for _ in 0..argc {
+        all.push(String::from_utf8_lossy(items.next()?).into_owned());
+    }
+    Some(all)
+}
+
+/// The environment in a `KERN_PROCARGS2` buffer: the argument count, the
+/// executable's path and its padding ([`procargs_parts`]), the arguments,
+/// exactly as many as the count, empty ones included (#1772), then the
+/// environment, each NUL-terminated. An empty string in the environment is
+/// skipped, not taken for the end (#1761): `execve` keeps one there, and
+/// bash and dash search a `PATH` after it, as the Linux reader sees. The
+/// kernel's apple strings follow the environment, likely after padding to a
+/// whole pointer (empty strings, so skipped), then more padding. They are
+/// not environment, and counted as entries they would make an environment
+/// the OS doesn't show non-empty, reading `Outside` instead of `Unknown`
+/// (#1764). Their first, `executable_path=`, is the buffer's first string,
+/// which the kernel hands back as the bare path, so none of it marks where
+/// the environment ends, and which keys follow changes with the macOS
+/// version: the trailing run of entries shaped like the ones known
+/// ([`kernel_shaped`]: a key in lowercase snake case, a key starting with
+/// `Malloc`, or no `=`) is dropped instead. A key of another shape, which a
+/// later macOS could write, stays an entry and fails safe: it is neither
+/// `PATH` nor [`BIN_ENV`], so an environment holding anything else reads
+/// as it would without it, and an otherwise-empty one reads `Outside`
+/// instead of `Unknown` (its terminal restarted once). The dropped run
+/// never holds `PATH` or [`BIN_ENV`], so what an environment reads as only
+/// changes when it holds nothing else. Pure.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn procargs_env(buf: &[u8]) -> Option<Vec<String>> {
+    let (argc, _, body) = procargs_parts(buf)?;
+    let mut items = body.split(|b| *b == 0);
     for _ in 0..argc {
         items.next()?;
     }
-    Some(items.take_while(|e| !e.is_empty()).map(|e| String::from_utf8_lossy(e).into_owned()).collect())
+    let mut env: Vec<&[u8]> = items.filter(|e| !e.is_empty()).collect();
+    while env.last().is_some_and(|e| kernel_shaped(e)) {
+        env.pop();
+    }
+    Some(env.into_iter().map(|e| String::from_utf8_lossy(e).into_owned()).collect())
+}
+
+/// Whether `entry` is shaped like one of the apple strings the macOS kernel
+/// writes after a process's environment, for dyld and libc
+/// ([`procargs_env`]): a key in lowercase snake case (`ptr_munge`,
+/// `main_stack`, `executable_cdhash`, `arm64e_abi`, `th_port`…) or
+/// libmalloc's (`MallocNanoZone`), or no `=` at all, which no variable
+/// lacks. Pure.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn kernel_shaped(entry: &[u8]) -> bool {
+    let Some(eq) = entry.iter().position(|b| *b == b'=') else { return true };
+    let key = &entry[..eq];
+    key.starts_with(b"Malloc") || (key.first().is_some_and(u8::is_ascii_lowercase) && key.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_'))
 }
 
 /// Whether the shell `pid` started behind the barrier whose shims are in
-/// `bin`: its first environment names them ([`BIN_ENV`], which
-/// [`Barrier::terminal_env`] sets). `false` when the OS can't say.
+/// `bin` ([`read_shell`] says [`ShellRead::Behind`]). `false` when the OS
+/// can't say.
 pub fn started_behind(pid: u32, bin: &str) -> bool {
+    read_shell(pid, bin) == ShellRead::Behind
+}
+
+/// What the OS says about how a terminal's shell started (#1713).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellRead {
+    /// Its first environment names the barrier's shims ([`BIN_ENV`], which
+    /// [`Barrier::terminal_env`] sets) and its PATH puts them first, as that
+    /// environment does (#1751), in every `PATH=` entry it holds (#1756): the
+    /// barrier's other parts stop a push only, so a shell exec'd with the
+    /// variable kept and a PATH of its own is outside.
+    Behind,
+    /// Its first environment reads, and names no barrier or has a PATH that
+    /// doesn't start with the shims: it started outside.
+    Outside,
+    /// Its first environment reads and isn't [`Self::Behind`]'s, but it is
+    /// still the app's setup runner leading its session ([`is_runner`]):
+    /// what it runs, not what its environment says, which anything could
+    /// set. One whose environment can't be read stays [`Self::Unknown`]. It
+    /// stops being one when it hands over to the login shell. Its script may
+    /// be running (#1725), so the app's own shell, spawned as the runner, is
+    /// spared on this read only until it first reads as anything else, from
+    /// its read right after the spawn on ([`Ledger::first_read`],
+    /// [`Ledger::must_restart`]): an exec of the runner after that reads
+    /// `Setup` again and isn't spared. The app's runner starts behind the
+    /// barrier, so it first reads `Behind` (or `Unknown`, before the OS
+    /// shows it) and is almost never spared (#1751): only when the OS
+    /// reports it outside from that very first read.
+    Setup,
+    /// The OS doesn't say: the process is gone, belongs to another user (a
+    /// set-uid `login` wrapper does) or shows an empty environment. On
+    /// macOS that includes an environment holding only entries shaped like
+    /// the kernel's apple strings ([`kernel_shaped`]: say, nothing but
+    /// lowercase snake_case keys), which can't be told from them (#1764). The trade-off:
+    /// such a shell isn't read as started outside, so the app's own shell,
+    /// trusted while it holds its terminal ([`Ledger`]), isn't restarted.
+    Unknown,
+}
+
+/// What the OS says about process `pid` and the barrier whose shims are in
+/// `bin`: its own first environment, and whether it is the setup runner
+/// ([`is_runner`], at [`crate::workspace_setup::runner_path`]), both from
+/// one read of what it runs ([`image_of`]), and nothing else. A process it
+/// started never answers for it (#1720): the daemon starts the shell
+/// itself, with no wrapper between, and a child could vouch for a parent it
+/// doesn't speak for.
+pub fn read_shell(pid: u32, bin: &str) -> ShellRead {
+    let image = image_of(pid);
+    let runner = crate::workspace_setup::runner_path();
+    read_with(pid, bin, &|_: u32| image.env.clone(), &|p: u32| is_runner(p, &image, &runner))
+}
+
+/// [`read_shell`] with the OS's answers given: `env_of` a process's first
+/// environment, `runner` whether it is the setup runner. Pure.
+fn read_with(pid: u32, bin: &str, env_of: &dyn Fn(u32) -> Option<Vec<String>>, runner: &dyn Fn(u32) -> bool) -> ShellRead {
     let want = format!("{BIN_ENV}={bin}");
-    initial_env(pid).is_some_and(|env| env.iter().any(|e| *e == want))
+    let path = format!("PATH={bin}");
+    let shims_first = |e: &String| e.strip_prefix(&path).is_some_and(|rest| rest.is_empty() || rest.starts_with(':'));
+    // A shell always starts with some environment: an empty one is the OS
+    // not showing it. On macOS that includes one of only lowercase
+    // snake_case keys, whose entries `procargs_env` drops as apple strings:
+    // it reads `Unknown`, not `Outside`, so the app's own shell isn't
+    // restarted.
+    match env_of(pid).filter(|env| !env.is_empty()) {
+        // Every PATH entry (#1756): `getenv` finds the first, but bash and
+        // dash (and macOS `/bin/sh`, which is bash) search the last.
+        Some(env) if env.contains(&want) && env.iter().any(|e| e.starts_with("PATH=")) && env.iter().filter(|e| e.starts_with("PATH=")).all(shims_first) => ShellRead::Behind,
+        Some(_) if runner(pid) => ShellRead::Setup,
+        Some(_) => ShellRead::Outside,
+        None => ShellRead::Unknown,
+    }
+}
+
+/// The shells [`shell_kind`] names, by the file name of the program a
+/// terminal's process runs. Anything else (`exec tmux`, `exec sleep`) is
+/// no shell, and gets no line.
+const SHELLS: &[&str] = &[
+    "sh", "bash", "dash", "ash", "zsh", "fish", "ksh", "ksh93", "mksh", "oksh", "pdksh", "yash", "posh", "csh", "tcsh",
+    "nu", "xonsh", "elvish", "pwsh", "osh", "ysh",
+];
+
+/// The shells whose startup files the barrier wraps, so their last step
+/// puts the shims first again and reports: zsh through `ZDOTDIR`
+/// ([`zsh_files`]), bash, sh and dash through the login wrapper
+/// ([`shell_files`], #1788).
+pub const WRAPPED_SHELLS: &[&str] = &["zsh", "bash", "sh", "dash"];
+
+/// The login wrapper ([`login_script`]), in a folder of the barrier's root
+/// named [`LOGIN_FOLDER`] and the workspace's key (#1788).
+const LOGIN_WRAPPER: &str = "login";
+const LOGIN_FOLDER: &str = "shell-";
+
+/// Whether a process started with `args` runs the barrier's login wrapper
+/// under `root` (`<root>/shell-<key>/login -l`, as the daemon starts a
+/// shell, run by the kernel through its `#!` line or on its own): it hands
+/// over to the real shell, which is the one to name. Pure.
+fn runs_login_wrapper(args: &[String], root: &Path) -> bool {
+    let wrapper = |arg: &String| {
+        let path = Path::new(arg);
+        let folder = path.parent();
+        path.file_name().is_some_and(|n| n == LOGIN_WRAPPER)
+            && folder.and_then(Path::parent) == Some(root)
+            && folder.and_then(Path::file_name).and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(LOGIN_FOLDER))
+    };
+    args.iter().take(2).enumerate().any(|(i, arg)| wrapper(arg) && args.get(i + 1).is_some_and(|a| a == "-l"))
+}
+
+/// Which shell a terminal's process runs, from what the OS says it runs
+/// (`image`), never from what the app asked for: a setup terminal's spawn
+/// names the runner, and the PTY daemon resolves its own `$SHELL`. The name
+/// of its executable ([`SHELLS`]), with `argv[0]` telling `sh` from the
+/// bash or zsh that runs as it (macOS's `/bin/sh` re-execs bash, which then
+/// starts as `sh` does) and a zsh run as `ksh`; a shell that is a script
+/// (xonsh) shows its interpreter, then its path. `None` while it isn't a
+/// shell yet: the setup runner at `runner` ([`Image::is_runner`], with
+/// `runner_shells`), the login wrapper under `root` ([`runs_login_wrapper`]),
+/// an executable the OS doesn't show, or a program that is no shell. Pure.
+fn shell_kind(image: &Image, runner: &Path, runner_shells: &[PathBuf], root: &Path) -> Option<&'static str> {
+    if image.is_runner(runner, runner_shells) {
+        return None;
+    }
+    let args = image.args.as_deref().unwrap_or(&[]);
+    if runs_login_wrapper(args, root) {
+        return None;
+    }
+    let known = |p: &str| {
+        let name = Path::new(p).file_name()?.to_str()?;
+        let name = name.strip_prefix('-').unwrap_or(name);
+        SHELLS.iter().copied().find(|s| *s == name)
+    };
+    let argv0 = args.first().and_then(|a| known(a.as_str()));
+    match known(image.exe.as_ref()?.to_str()?) {
+        Some("bash" | "zsh") if argv0 == Some("sh") => Some("sh"),
+        Some("zsh") if argv0 == Some("ksh") => Some("ksh"),
+        Some(kind) => Some(kind),
+        None => args.get(1).and_then(|a| known(a.as_str())),
+    }
+}
+
+/// [`shell_kind`] of process `pid`, read from the OS ([`image_of`]).
+pub fn shell_of(pid: u32) -> Option<&'static str> {
+    shell_kind(&image_of(pid), &crate::workspace_setup::runner_path(), &runner_shells(), &root())
+}
+
+/// The session `pid` runs in, named by its leader's pid: a terminal's
+/// shell leads its own (the PTY daemon starts it with `setsid`), and every
+/// job typed into it runs in it. `None` when there is no such process.
+#[cfg(unix)]
+pub(crate) fn session_of(pid: u32) -> Option<u32> {
+    let pid = libc::pid_t::try_from(pid).ok().filter(|p| *p > 0)?;
+    // SAFETY: getsid only reads the process table.
+    let sid = unsafe { libc::getsid(pid) };
+    u32::try_from(sid).ok().filter(|s| *s > 0)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn session_of(_pid: u32) -> Option<u32> {
+    None
+}
+
+/// What the app knows of the shells it put behind a barrier (#1713), so a
+/// terminal's restart never feeds on itself. `PtyManager` keeps one for the
+/// Run and setup terminals and Run sessions it spawns.
+///
+/// The OS can fail to say how a shell started (#1490: a moment's failure, or
+/// for good where its first environment can't be read), and the app asks
+/// every 2 seconds, so a "no" that restarted the terminal each time restarted
+/// it forever, the shell the app had just put behind the barrier included.
+/// So a shell the app spawned behind a barrier is trusted as that barrier's
+/// for as long as it holds its terminal, unless the OS says outright that it
+/// started outside (#1720), and a terminal is restarted at most once per
+/// posture change, whatever the OS says.
+#[derive(Debug, Default)]
+pub struct Ledger {
+    /// The shell the app last spawned for each terminal behind a barrier:
+    /// its shims folder, its pid, and whether it was spawned as the setup
+    /// runner ([`spawns_runner`]), the only shell ever spared as one.
+    spawned: HashMap<String, (String, u32, bool)>,
+    /// The barrier (its shims folder) each terminal was restarted behind.
+    restarted: HashMap<String, String>,
+    /// The terminals already warned about as left outside the barrier, or
+    /// as about to be restarted ([`Self::must_restart`]), so each warning
+    /// shows once per terminal and posture, not every 2 seconds.
+    warned: parking_lot::Mutex<std::collections::HashSet<String>>,
+    /// The terminals already warned about as spared while their setup
+    /// runner may still run its script, so that warning shows once too.
+    spared: parking_lot::Mutex<std::collections::HashSet<String>>,
+    /// The spawned shell (its pid) of each terminal that has read as
+    /// anything but the setup runner: it handed over, or was replaced by an
+    /// exec, so it is never spared as the runner again, even if a later exec
+    /// runs the runner once more ([`Self::must_restart`]).
+    handed_over: parking_lot::Mutex<HashMap<String, u32>>,
+    /// What each terminal's shell proved after its startup files (#1787),
+    /// shared with the PTY readers that scan for its report. Beside the
+    /// rest, never read by [`Self::must_restart`]: a proof never restarts
+    /// a terminal.
+    proofs: Proofs,
+    /// The shell process (its pid) of each terminal whose shell was named
+    /// already ([`Self::unwrapped`]), so its pane is told once per shell.
+    named: parking_lot::Mutex<HashMap<String, u32>>,
+}
+
+impl Ledger {
+    /// Note the shell the app spawned for terminal `id` with `env` as `pid`,
+    /// running `shell` (`None`: the login shell). One spawned outside any
+    /// barrier puts the terminal back where it was before a posture change,
+    /// which restarts it once more.
+    pub fn spawned(&mut self, id: &str, env: &HashMap<String, String>, pid: u32, shell: Option<&str>) {
+        match terminal_bin(env) {
+            Some(bin) => {
+                self.spawned.insert(id.to_string(), (bin.to_string(), pid, spawns_runner(shell)));
+                self.spared.get_mut().remove(id);
+                self.handed_over.get_mut().remove(id);
+                self.named.get_mut().remove(id);
+                self.watch(id, env, pid, spawns_runner(shell));
+            }
+            None => self.forget(id),
+        }
+    }
+
+    /// Wait for the report of terminal `id`'s new shell `pid`, which `env`
+    /// gives its nonce ([`NONCE_ENV`]), forgetting the last shell's proof.
+    /// Its wait begins now, or, spawned as the setup runner, once the runner
+    /// no longer leads its session ([`Self::judge_proofs`]), so a long setup
+    /// script is never called unproven. A spawn without a nonce expects no
+    /// report.
+    fn watch(&self, id: &str, env: &HashMap<String, String>, pid: u32, runner: bool) {
+        let mut proofs = self.proofs.lock();
+        match env.get(NONCE_ENV).filter(|n| !n.is_empty()) {
+            Some(nonce) => {
+                let since = (!runner).then(std::time::Instant::now);
+                proofs.insert(id.to_string(), Proving::new(pid, nonce.clone(), since, true));
+            }
+            None => {
+                proofs.remove(id);
+            }
+        }
+    }
+
+    /// The proofs, for the PTY readers that scan for the reports.
+    pub fn proofs(&self) -> Proofs {
+        std::sync::Arc::clone(&self.proofs)
+    }
+
+    /// Terminal `id`'s proof, if one is kept.
+    #[cfg(test)]
+    pub(crate) fn proof(&self, id: &str) -> Option<Proof> {
+        self.proofs.lock().get(id).map(|p| p.proof)
+    }
+
+    /// Wait for the report of terminal `id`, reattached as the shell `pid`
+    /// (after the app restarted, or a pane opened again), whose first
+    /// environment the OS shows as `env`: the nonce there is the one to
+    /// scan the replayed output for. A shell already watched keeps its
+    /// proof. With no nonce to match (a shell from before this build, or an
+    /// environment the OS doesn't show), nothing it prints proves it, and
+    /// it reads `Unproven` once its wait is over. With one, its wait begins
+    /// only once its reader sees the replay reach back to the shell's start
+    /// ([`replayed_whole`]): a report that scrolled out of the daemon's
+    /// replay is never taken for a missing one, and such a shell stays
+    /// `Waiting`, with no line in its pane. Either way the wait begins once
+    /// the shell reads as anything but the setup runner. A shell already
+    /// judged `Fell`, `Unproven` or `Replaced` (a pane closed and opened
+    /// again in the same app run) has its verdict told once more on the
+    /// sweep's next pass ([`Self::judge_proofs`]), for the pane that is new:
+    /// its report, read again from the replay, changes nothing
+    /// ([`reported`]). Returns the nonce.
+    pub fn rewatch(&self, id: &str, pid: u32, env: Option<Vec<String>>) -> Option<String> {
+        let mut proofs = self.proofs.lock();
+        if let Some(p) = proofs.get_mut(id).filter(|p| p.pid == pid) {
+            p.retell = true;
+            return Some(p.nonce.clone()).filter(|n| !n.is_empty());
+        }
+        let key = format!("{NONCE_ENV}=");
+        let nonce = env.unwrap_or_default().iter().find_map(|e| e.strip_prefix(key.as_str()).map(str::to_string)).unwrap_or_default();
+        let whole = nonce.is_empty();
+        proofs.insert(id.to_string(), Proving::new(pid, nonce.clone(), None, whole));
+        Some(nonce).filter(|n| !n.is_empty())
+    }
+
+    /// Judge each proof of a terminal the daemon still runs (`running`) at
+    /// `now`, the OS showing each shell as `seen` ([`seen`]), and say what
+    /// changed: a shell whose first environment reads and no longer holds
+    /// its nonce was replaced by an exec (never when the OS doesn't show
+    /// it: then nothing changes); one still waiting past [`PROOF_WAIT`] is
+    /// unproven, its wait begun once it no longer runs the setup runner and
+    /// its output is known to reach back to its start ([`Proving`]'s
+    /// `whole`). A verdict of a shell reattached since ([`Self::rewatch`])
+    /// is said once more, for its new pane; `Proven` and `Waiting` say
+    /// nothing. Nothing here restarts a terminal, or is read by
+    /// [`Self::must_restart`].
+    pub fn judge_proofs(&self, now: std::time::Instant, running: impl Fn(&str) -> bool, seen: impl Fn(u32) -> Seen) -> Vec<ProofNote> {
+        let mut notes = Vec::new();
+        for (id, p) in self.proofs.lock().iter_mut() {
+            if !running(id.as_str()) {
+                continue;
+            }
+            if std::mem::take(&mut p.retell) && matches!(p.proof, Proof::Fell | Proof::Unproven | Proof::Replaced) {
+                notes.push(ProofNote { id: id.clone(), state: p.proof.name(), missing: p.missing.clone(), push_held: p.push_held, late: false });
+            }
+            if p.proof == Proof::Replaced {
+                continue;
+            }
+            let shown = seen(p.pid);
+            let want = format!("{NONCE_ENV}={}", p.nonce);
+            if !p.nonce.is_empty() && shown.env.as_ref().is_some_and(|env| !env.is_empty() && !env.contains(&want)) {
+                p.proof = Proof::Replaced;
+                notes.push(ProofNote { id: id.clone(), state: p.proof.name(), missing: None, push_held: false, late: false });
+                continue;
+            }
+            if p.proof != Proof::Waiting {
+                continue;
+            }
+            if p.since.is_none() && p.whole && shown.runner == Some(false) {
+                p.since = Some(now);
+            }
+            if p.since.is_some_and(|since| now.saturating_duration_since(since) >= PROOF_WAIT) {
+                p.proof = Proof::Unproven;
+                notes.push(ProofNote { id: id.clone(), state: p.proof.name(), missing: None, push_held: false, late: false });
+            }
+        }
+        notes
+    }
+
+    /// The shell terminal `id` runs when the barrier has no wrapper for its
+    /// startup files (anything but [`WRAPPED_SHELLS`]), once per shell
+    /// process: the leader of the session the process the daemon names
+    /// `pid` runs in, `kind` saying which shell it runs ([`shell_of`]). A
+    /// process that isn't a shell yet (the setup runner, the login wrapper,
+    /// one the OS doesn't show) is asked again on the next call; a wrapped
+    /// shell is named too, so it isn't asked again. Called on the sweep's
+    /// pass for a terminal behind the barrier.
+    pub fn unwrapped(&self, id: &str, pid: Option<u32>, kind: impl Fn(u32) -> Option<&'static str>) -> Option<&'static str> {
+        let shell = pid.map(|p| session_of(p).unwrap_or(p))?;
+        if self.named.lock().get(id) == Some(&shell) {
+            return None;
+        }
+        let kind = kind(shell)?;
+        self.named.lock().insert(id.to_string(), shell);
+        (!WRAPPED_SHELLS.contains(&kind)).then_some(kind)
+    }
+
+    /// Terminal `id` was attached again (a pane opened on a shell that ran
+    /// on): its shell is named once more, for the pane that is new.
+    pub fn reattached(&self, id: &str) {
+        self.named.lock().remove(id);
+    }
+
+    /// Read the shell just noted for terminal `id` as `pid` once, right after
+    /// its spawn, when it was spawned as the setup runner, `read` saying how
+    /// it started ([`read_shell`]). The app's runner always starts behind the
+    /// barrier, so a read that isn't [`ShellRead::Setup`] ends its spare at
+    /// once: a leader that re-execs into the runner without the barrier's
+    /// variable before the sweep's first read isn't spared
+    /// ([`Self::must_restart`]). The read only asks the kernel, never the
+    /// process, so it doesn't wait on it.
+    pub fn first_read(&self, id: &str, pid: u32, read: impl Fn(u32, &str) -> ShellRead) {
+        let Some((bin, ours, true)) = self.spawned.get(id) else { return };
+        if *ours == pid && read(pid, bin.as_str()) != ShellRead::Setup {
+            self.handed_over.lock().insert(id.to_string(), pid);
+        }
+    }
+
+    /// Whether terminal `id`'s noted shell was spawned as the setup runner.
+    #[cfg(test)]
+    pub(crate) fn spawned_as_runner(&self, id: &str) -> bool {
+        self.spawned.get(id).is_some_and(|(_, _, runner)| *runner)
+    }
+
+    /// Whether terminal `id`'s noted shell has read as anything but the
+    /// setup runner, so it is never spared as one.
+    #[cfg(test)]
+    pub(crate) fn handed_over(&self, id: &str) -> bool {
+        self.spawned.get(id).is_some_and(|(_, ours, _)| self.handed_over.lock().get(id) == Some(ours))
+    }
+
+    /// Note that terminal `id` was restarted behind the barrier `env` names,
+    /// as the fresh shell `pid` running `shell`.
+    pub fn restarted(&mut self, id: &str, env: &HashMap<String, String>, pid: u32, shell: Option<&str>) {
+        if let Some(bin) = terminal_bin(env) {
+            self.restarted.insert(id.to_string(), bin.to_string());
+        }
+        self.warned.get_mut().remove(id);
+        self.spawned(id, env, pid, shell);
+    }
+
+    /// Whether terminal `id` was restarted behind the barrier `env` names
+    /// already, so its posture's one restart is spent.
+    pub fn restarted_behind(&self, id: &str, env: &HashMap<String, String>) -> bool {
+        terminal_bin(env).is_some_and(|bin| self.restarted.get(id).is_some_and(|b| b == bin))
+    }
+
+    /// Forget terminal `id` (it was deleted).
+    pub fn forget(&mut self, id: &str) {
+        self.spawned.remove(id);
+        self.restarted.remove(id);
+        self.warned.get_mut().remove(id);
+        self.spared.get_mut().remove(id);
+        self.handed_over.get_mut().remove(id);
+        self.proofs.lock().remove(id);
+        self.named.get_mut().remove(id);
+    }
+
+    /// Whether terminal `id`, whose process the PTY daemon names `pid`, must
+    /// be restarted behind the barrier whose shims are in `bin`, `read`
+    /// saying how a process started ([`read_shell`]).
+    ///
+    /// The shell is judged, never a job in it: the shell the app spawned
+    /// behind that barrier while it holds the terminal (it is the process
+    /// the daemon names, or it still leads its session and that process is a
+    /// job in it or is gone), else the leader of the session the named
+    /// process runs in ([`session_of`]). One that started behind the barrier
+    /// stays, and so does the app's own shell when the OS can't say, or,
+    /// spawned as the setup runner, while it is still that runner leading
+    /// its session ([`ShellRead::Setup`], with one warning in the log) and
+    /// has read as nothing else since it was spawned, its read right after
+    /// the spawn included ([`Self::first_read`]): once it reads as anything
+    /// else (it handed over to the login shell, or an exec replaced it), it
+    /// is never spared again, even if an exec runs the runner once more. One
+    /// that started outside it, the app's own included (its environment was
+    /// replaced), or that the OS can't say about, is restarted the first
+    /// time, and after that it is left as it is until the posture changes
+    /// again, so no answer restarts it twice.
+    pub fn must_restart(&self, id: &str, pid: Option<u32>, bin: &str, read: impl Fn(u32, &str) -> ShellRead) -> bool {
+        let spawned = self.spawned.get(id).filter(|(spawned_bin, ours, _)| spawned_bin == bin && Self::holds(*ours, pid));
+        let ours = spawned.map(|(_, ours, _)| *ours);
+        let as_runner = spawned.is_some_and(|(_, _, runner)| *runner);
+        let shell = ours.or_else(|| pid.map(|p| session_of(p).unwrap_or(p)));
+        let said = shell.map_or(ShellRead::Unknown, |p| read(p, bin));
+        if let Some(ours) = ours.filter(|_| said != ShellRead::Setup) {
+            self.handed_over.lock().insert(id.to_string(), ours);
+        }
+        if said == ShellRead::Behind || (said == ShellRead::Unknown && ours.is_some()) {
+            return false;
+        }
+        let handed_over = ours.is_some_and(|ours| self.handed_over.lock().get(id) == Some(&ours));
+        if said == ShellRead::Setup && as_runner && !handed_over {
+            // The app's own setup terminal, its runner still leading the
+            // session and its script maybe running: a restart would kill it
+            // and start a plain login shell, so it is judged once the runner
+            // hands over to that shell (#1725). Anything else that reads
+            // outside is judged at once: an exec that replaced the runner,
+            // and an exec of the runner itself after the hand-over, which
+            // the shell's earlier reads give away.
+            if self.spared.lock().insert(id.to_string()) {
+                tracing::warn!(terminal = %id, "the app's setup terminal reads as started outside the process barrier: left to finish its script, then judged");
+            }
+            return false;
+        }
+        let outside = matches!(said, ShellRead::Outside | ShellRead::Setup);
+        if self.restarted.get(id).is_some_and(|b| b == bin) {
+            if outside && self.warned.lock().insert(id.to_string()) {
+                tracing::warn!(terminal = %id, "a terminal's shell reads as started outside the process barrier, but it was restarted behind it once already for this posture, so it is left as it is");
+            } else {
+                // Asked every 2 seconds: quiet, or it would fill the log.
+                tracing::debug!(terminal = %id, "a terminal restarted behind the process barrier once isn't restarted again for the same posture");
+            }
+            return false;
+        }
+        // Once per restart: the sweep and the spawn that follows can both
+        // ask before it happens; the restart clears the mark.
+        if ours.is_some() && self.warned.lock().insert(id.to_string()) {
+            tracing::warn!(terminal = %id, "the shell the app put behind the process barrier reads as started outside it: restarting it once");
+        }
+        true
+    }
+
+    /// Whether the shell `ours` still holds a terminal whose process the
+    /// daemon names `named`: it is that process, or it still leads its
+    /// session and `named` runs in it or is gone (a job that ended).
+    fn holds(ours: u32, named: Option<u32>) -> bool {
+        if named == Some(ours) {
+            return true;
+        }
+        if session_of(ours) != Some(ours) {
+            return false;
+        }
+        match named.map(session_of) {
+            Some(Some(session)) => session == ours,
+            _ => true,
+        }
+    }
+}
+
+/// Whether a terminal spawned with `shell` starts the setup runner: the
+/// shell is exactly [`crate::workspace_setup::runner_path`].
+pub fn spawns_runner(shell: Option<&str>) -> bool {
+    shell.is_some_and(|s| Path::new(s) == crate::workspace_setup::runner_path())
 }
 
 /// The shims folder a terminal's barrier environment names, if it has one
@@ -285,45 +973,97 @@ pub fn terminal_bin(env: &HashMap<String, String>) -> Option<&str> {
     env.get(BIN_ENV).map(String::as_str).filter(|b| !b.is_empty())
 }
 
+/// The shell a terminal spawned with `env` names to the PTY daemon (#1788):
+/// the caller's `shell` when it gives one (the setup runner, which hands
+/// over to the wrapper itself), else, when `env` names a barrier and its
+/// login wrapper ([`LOGIN_ENV`]), that wrapper, which starts the daemon's
+/// own `$SHELL` through the barrier's files ([`login_script`]); else none,
+/// the daemon's login shell. The only place a terminal's wrapper is chosen:
+/// `PtyManager`'s one spawn path and [`restart_unheld`] ask it. Pure.
+pub fn spawn_shell(env: &HashMap<String, String>, shell: Option<&str>) -> Option<String> {
+    if let Some(shell) = shell {
+        return Some(shell.to_string());
+    }
+    terminal_bin(env)?;
+    env.get(LOGIN_ENV).filter(|l| !l.is_empty()).cloned()
+}
+
+/// What the setup runner puts in front of the setup script when the
+/// terminal's shell is bash, sh or dash (#1788,
+/// `workspace_setup::PRELUDE_ENV`): the line that reads the barrier's
+/// finish step ([`finish_script`]) in the script's own shell, after its
+/// profile, from the folder of the login wrapper `env` names. `None`
+/// outside a barrier. zsh needs none: `.zlogin` already finishes. Pure.
+pub fn setup_prelude(env: &HashMap<String, String>) -> Option<String> {
+    terminal_bin(env)?;
+    let login = env.get(LOGIN_ENV).filter(|l| !l.is_empty())?;
+    let finish = Path::new(login).parent()?.join(FINISH_FILE);
+    Some(format!(". {}\n", sh_quote(&finish.to_string_lossy())))
+}
+
+/// What Review's test drawer hands `<shell> -lc` (#1842): `command`, with
+/// the setup runner's prelude ([`setup_prelude`]) in front when `env` names
+/// a barrier and `shell` is bash, sh or dash, whose `/etc/profile` may put
+/// the system's folders ahead of the shims (macOS's `path_helper`). zsh's
+/// `.zlogin` already finishes, as in the runner. Pure.
+pub fn test_command_script(env: &HashMap<String, String>, shell: &str, command: &str) -> String {
+    let name = Path::new(shell).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    match (name.as_str(), setup_prelude(env)) {
+        ("bash" | "sh" | "dash", Some(prelude)) => format!("{prelude}{command}"),
+        _ => command.to_string(),
+    }
+}
+
 /// Where a terminal of a workspace whose mission ships nothing sits, when
-/// the PTY daemon runs it from before the posture changed (#1275): one whose
-/// shell didn't start behind the barrier `env` names ([`started_behind`]),
-/// or whose shell the daemon can't name. Read from the OS, never by typing
-/// into it (`talk_shell::process_cwd`, else `cwd`). `Ok(None)` when there is
-/// nothing to restart: `env` names no barrier, no such terminal runs, or it
-/// runs behind the barrier already.
+/// the PTY daemon runs it from before the posture changed (#1275): one the
+/// `ledger` says must be restarted behind the barrier `env` names
+/// ([`Ledger::must_restart`], with `read`, [`read_shell`] in the app).
+/// Read from the OS, never by typing into it (`talk_shell::process_cwd`,
+/// else `cwd`). `Ok(None)` when there is nothing to restart: `env` names no
+/// barrier, no such terminal runs, or it runs behind the barrier already.
 pub fn unheld_cwd(
     client: &crate::pty_client::DaemonClient,
+    ledger: &Ledger,
     id: &str,
     env: &HashMap<String, String>,
     cwd: &str,
+    read: impl Fn(u32, &str) -> ShellRead,
 ) -> Result<Option<String>, String> {
     let Some(bin) = terminal_bin(env) else { return Ok(None) };
     let live = client.list_terminals().map_err(|e| e.to_string())?.into_iter().find(|t| t.id == id && t.running);
     let Some(live) = live else { return Ok(None) };
-    if live.pid.is_some_and(|pid| started_behind(pid, bin)) {
+    if !ledger.must_restart(id, live.pid, bin, read) {
         return Ok(None);
     }
-    Ok(Some(
-        live.pid.and_then(crate::talk_shell::process_cwd).filter(|d| Path::new(d).is_dir()).unwrap_or_else(|| cwd.to_string()),
-    ))
+    Ok(Some(sat_in(live.pid, cwd)))
+}
+
+/// Where the terminal process the daemon names `pid` sits, read from the OS
+/// (`talk_shell::process_cwd`), else `cwd`.
+pub fn sat_in(pid: Option<u32>, cwd: &str) -> String {
+    pid.and_then(crate::talk_shell::process_cwd).filter(|d| Path::new(d).is_dir()).unwrap_or_else(|| cwd.to_string())
 }
 
 /// Restart a terminal [`unheld_cwd`] finds as the Talk shell is restarted:
 /// removed, and a fresh shell (`shell`, or the login shell) started where
-/// it sat with `env`. `Ok(Some((pid, cwd)))` for the new shell; `Ok(None)`
-/// when there was nothing to restart. The app's own path is
-/// `PtyManager::restart_or_attach`, which attaches the new shell too.
+/// it sat with `env`, noted in `ledger` and read once ([`Ledger::first_read`]).
+/// `Ok(Some((pid, cwd)))` for the new shell; `Ok(None)` when there was
+/// nothing to restart. The app's own path is `PtyManager::restart_or_attach`,
+/// which attaches the new shell too.
 pub fn restart_unheld(
     client: &crate::pty_client::DaemonClient,
+    ledger: &mut Ledger,
     id: &str,
     env: &HashMap<String, String>,
     cwd: &str,
     shell: Option<&str>,
+    read: impl Fn(u32, &str) -> ShellRead,
 ) -> Result<Option<(u32, String)>, String> {
-    let Some(here) = unheld_cwd(client, id, env, cwd)? else { return Ok(None) };
+    let Some(here) = unheld_cwd(client, ledger, id, env, cwd, &read)? else { return Ok(None) };
     client.remove(id).map_err(|e| e.to_string())?;
-    let pid = client.spawn(id, &here, env, shell, 24, 80).map_err(|e| e.to_string())?;
+    let pid = client.spawn(id, &here, env, spawn_shell(env, shell).as_deref(), 24, 80).map_err(|e| e.to_string())?;
+    ledger.restarted(id, env, pid, shell);
+    ledger.first_read(id, pid, read);
     Ok(Some((pid, here)))
 }
 
@@ -348,7 +1088,8 @@ impl Barrier {
     /// Install the barrier of `workspace` under `root`: one shim per
     /// [`SHIMMED`] program, each naming `helper` and the real program found
     /// on `path_env` ([`resolve_real`]); the askpass refuser; the zsh
-    /// startup files. Each folder ends read-only and holds only what it
+    /// startup files; the login wrapper and bash's, sh's and dash's startup
+    /// files ([`shell_files`]). Each folder ends read-only and holds only what it
     /// should: a file that differs is rewritten, one that shouldn't be there
     /// is removed, and a link where a folder belongs is replaced.
     pub fn install(root: &Path, workspace: &Path, path_env: &str, helper: &Path) -> Result<Self, String> {
@@ -369,7 +1110,10 @@ impl Barrier {
         sync_folder(&root.join(EMPTY), &[]).map_err(|e| fail("empty folder", e))?;
         let scripts = root.join(format!("sh-{}", workspace_key(workspace)));
         sync_folder(&scripts, &[("sh".to_string(), script_shell(&bin))]).map_err(|e| fail("package script shell", e))?;
-        Ok(Self { bin, askpass: refuser.join("refuse"), zdotdir, script_shell: scripts.join("sh") })
+        let shell_dir = root.join(format!("{LOGIN_FOLDER}{}", workspace_key(workspace)));
+        let barrier = Self { bin, askpass: refuser.join("refuse"), zdotdir, script_shell: scripts.join("sh"), shell_dir };
+        sync_folder(&barrier.shell_dir, &shell_files(&barrier)).map_err(|e| fail("shell startup files", e))?;
+        Ok(barrier)
     }
 
     /// The shim folder.
@@ -442,6 +1186,22 @@ impl Barrier {
         }
     }
 
+    /// A `git …` line of Review's own (#1853, [`review_git_barrier`]) as it
+    /// runs behind the barrier: in `/bin/sh -c`, which reads no startup file
+    /// (and with neither `ENV` nor `BASH_ENV`), so no profile can put PATH
+    /// back in its own order and `git` is the git shim, which runs no hook
+    /// and no program a setting names, refuses a push and asks for no
+    /// credential; [`Self::apply`] over the app's PATH. The line passes no
+    /// `-c` of its own: the shim takes display and identity ones only, and
+    /// sets the editor itself.
+    pub fn git_line(&self, line: &str) -> std::process::Command {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.arg("-c").arg(line);
+        self.apply(&mut command, &std::env::var("PATH").unwrap_or_default());
+        command.env_remove("ENV").env_remove("BASH_ENV");
+        command
+    }
+
     /// [`Self::apply`] for a CLI stage's process, whose `GIT_CONFIG_*`
     /// entries may come from the login shell (`count`).
     pub fn apply_tokio(&self, command: &mut tokio::process::Command, path: &str, count: Option<&str>) {
@@ -472,7 +1232,12 @@ impl Barrier {
     /// files after that, and they can put PATH back in their own order or
     /// export a token again; a zsh (the macOS default) starts through
     /// [`zsh_files`] (`ZDOTDIR`), which runs the user's own files and then
-    /// puts the shims first again and unsets the tokens.
+    /// puts the shims first again, unsets the tokens and reports
+    /// ([`zsh_finish`]). [`LOGIN_ENV`] names the login wrapper, which
+    /// `PtyManager` spawns as the shell ([`spawn_shell`]), so a bash, sh or
+    /// dash does the same through [`shell_files`] (#1788). The report's
+    /// nonce is the spawn's own, added by `PtyManager` ([`NONCE_ENV`]), not
+    /// here.
     pub fn terminal_env(&self, path: &str) -> HashMap<String, String> {
         let count = std::env::var("GIT_CONFIG_COUNT").ok();
         let mut env: HashMap<String, String> = self.env(path, count.as_deref()).into_iter().collect();
@@ -485,7 +1250,14 @@ impl Barrier {
         env.insert(ASKPASS_ENV.to_string(), self.askpass.to_string_lossy().into_owned());
         env.insert(SCRIPT_SHELL_KEPT_ENV.to_string(), self.script_shell.to_string_lossy().into_owned());
         env.insert(SSH_KEPT_ENV.to_string(), self.ssh_command());
+        env.insert(LOGIN_ENV.to_string(), self.login().to_string_lossy().into_owned());
         env
+    }
+
+    /// The login wrapper a terminal's spawn names as its shell (#1788,
+    /// [`login_script`]).
+    pub fn login(&self) -> PathBuf {
+        self.shell_dir.join(LOGIN_WRAPPER)
     }
 
     /// The lines that put a Talk shell behind the barrier once its profile
@@ -556,6 +1328,12 @@ impl BarrierReport {
     /// What is missing, as the end of a refusal (`None` when nothing is).
     /// Pure.
     pub fn missing(&self) -> Option<String> {
+        let held = and_list(&self.parts())?;
+        Some(format!("doesn't hold the process barrier after it was set: {held} (a variable marked readonly can't be changed)"))
+    }
+
+    /// Each thing missing, in words. Pure.
+    fn parts(&self) -> Vec<String> {
         let mut parts = Vec::new();
         if !self.shims_first {
             parts.push("its PATH doesn't start with the shims".to_string());
@@ -571,13 +1349,303 @@ impl BarrierReport {
         if !self.rewrite {
             parts.push("git's push rewrite is missing".to_string());
         }
-        let held = match parts.as_slice() {
-            [] => return None,
-            [one] => one.clone(),
-            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-        };
-        Some(format!("doesn't hold the process barrier after it was set: {held} (a variable marked readonly can't be changed)"))
+        parts
     }
+}
+
+/// `parts` as one phrase: `a`, `a and b`, `a, b and c`; `None` when empty.
+/// Pure.
+fn and_list(parts: &[String]) -> Option<String> {
+    match parts {
+        [] => None,
+        [one] => Some(one.clone()),
+        [rest @ .., last] => Some(format!("{} and {last}", rest.join(", "))),
+    }
+}
+
+/// What a terminal's shell reported about its barrier after its startup
+/// files (#1787, [`zsh_finish`]): the reporting shell's pid (`$$`),
+/// [`BarrierReport`]'s fields and whether `GIT_SSH_COMMAND` names the ssh
+/// shim.
+#[derive(Debug, PartialEq)]
+pub struct TerminalReport {
+    /// The pid of the zsh that printed it. The nonce and the barrier's
+    /// `ZDOTDIR` stay in every child's environment of a shell whose finish
+    /// step never ran (bash, sh, fish, a zsh with `unsetopt rcs`), so an
+    /// interactive zsh started inside it reads the barrier's files and
+    /// reports too, with the terminal's nonce but about itself: only the
+    /// terminal's own shell's pid makes a report the terminal's.
+    pub pid: u32,
+    pub held: BarrierReport,
+    pub ssh: bool,
+}
+
+/// A decimal field of a report: digits only, never empty. Pure.
+fn decimal(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+impl TerminalReport {
+    /// The report in a sequence's body, `<nonce>:<pid>:<shims first
+    /// 0|1>:<tokens set>:<askpass 0|1>:<push rewrite 0|1>:<ssh 0|1>`, when
+    /// it carries `nonce` (never an empty one) and `pid` (never 0) and every
+    /// field reads. A report without the pid doesn't read. Pure.
+    fn parse(body: &[u8], nonce: &str, pid: u32) -> Option<Self> {
+        let body = std::str::from_utf8(body).ok()?;
+        let mut fields = body.split(':');
+        if nonce.is_empty() || fields.next()? != nonce {
+            return None;
+        }
+        if pid == 0 || decimal(fields.next()?)? != pid {
+            return None;
+        }
+        let flag = |s: &str| match s {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => None,
+        };
+        let shims_first = flag(fields.next()?)?;
+        let tokens = decimal(fields.next()?)?;
+        let askpass = flag(fields.next()?)?;
+        let rewrite = flag(fields.next()?)?;
+        let ssh = flag(fields.next()?)?;
+        if fields.next().is_some() {
+            return None;
+        }
+        Some(Self { pid, held: BarrierReport { shims_first, tokens, askpass, rewrite }, ssh })
+    }
+
+    /// What is missing, in words (`None` when nothing is): the end of the
+    /// pane's line, "after this shell's startup files, …". Pure.
+    pub fn missing(&self) -> Option<String> {
+        let mut parts = self.held.parts();
+        if !self.ssh {
+            parts.push("GIT_SSH_COMMAND isn't the ssh shim".to_string());
+        }
+        and_list(&parts)
+    }
+
+    /// Whether a `git push` is still refused there: by the git shim, first
+    /// on PATH, or by the push rewrite with `GIT_SSH_COMMAND` in place. Pure.
+    fn push_held(&self) -> bool {
+        self.held.shims_first || (self.held.rewrite && self.ssh)
+    }
+}
+
+/// The start of a terminal's report: the setup runner's private OSC
+/// (`workspace_setup::EXIT_OSC`, which xterm doesn't draw) with a `barrier=`
+/// body, ended by BEL or ST.
+const REPORT_HEAD: &[u8] = b"\x1b]6973;barrier=";
+
+/// The most of an unfinished report the scanner keeps between chunks.
+const REPORT_MAX: usize = 256;
+
+/// Reads a terminal's report ([`TerminalReport`]) out of its output, chunk
+/// by chunk, as the PTY reader gets it (#1787): a sequence split across
+/// chunks is joined (at most [`REPORT_MAX`] bytes kept), one with another
+/// nonce or another pid (a zsh started inside the terminal's shell), or
+/// that doesn't read, is skipped, and only the first report with this
+/// scanner's nonce and the terminal's shell's pid is taken; every later
+/// one is ignored, so a program in the terminal that prints a report can't
+/// overturn the shell's own.
+#[derive(Debug)]
+pub struct ReportScanner {
+    nonce: String,
+    pid: u32,
+    tail: Vec<u8>,
+    done: bool,
+}
+
+impl ReportScanner {
+    /// A scanner for the report of the shell `pid` spawned with `nonce`.
+    pub fn new(nonce: &str, pid: u32) -> Self {
+        Self { nonce: nonce.to_string(), pid, tail: Vec::new(), done: false }
+    }
+
+    /// The report in `bytes`, with what the last chunks left unfinished,
+    /// the first time one with this nonce and pid reads. Pure.
+    pub fn feed(&mut self, bytes: &[u8]) -> Option<TerminalReport> {
+        if self.done {
+            return None;
+        }
+        let mut buf = std::mem::take(&mut self.tail);
+        buf.extend_from_slice(bytes);
+        let mut from = 0;
+        while let Some(at) = buf[from..].windows(REPORT_HEAD.len()).position(|w| w == REPORT_HEAD).map(|i| from + i) {
+            let body = at + REPORT_HEAD.len();
+            let Some(end) = buf[body..].iter().position(|b| *b == 0x07 || *b == 0x1b).map(|i| body + i) else {
+                // Unfinished: kept for the next chunk, unless it is already
+                // longer than any report.
+                if buf.len() - at <= REPORT_MAX {
+                    self.tail = buf[at..].to_vec();
+                }
+                return None;
+            };
+            if let Some(report) = TerminalReport::parse(&buf[body..end], &self.nonce, self.pid) {
+                self.done = true;
+                return Some(report);
+            }
+            from = end;
+        }
+        // The first bytes of a head the next chunk may finish.
+        let keep = buf.len().saturating_sub(REPORT_HEAD.len() - 1).max(from);
+        self.tail = buf[keep..].to_vec();
+        None
+    }
+}
+
+/// How long a terminal's shell has to report after its spawn (or, for the
+/// setup terminal, after its runner hands over) before the pane says it
+/// isn't proven (#1787).
+pub const PROOF_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What a ship-nothing terminal's shell proved about its barrier once its
+/// startup files ran (#1787). It never restarts a terminal: a restart would
+/// run the same files and end the same way. It only writes the pane's line
+/// (`pty://barrier`, [`ProofNote`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Proof {
+    /// No report yet, and its wait isn't over (or hasn't begun: the setup
+    /// runner still leads its session).
+    Waiting,
+    /// Its first report: shims first, no token, the refuser, the push
+    /// rewrite and the ssh shim in place.
+    Proven,
+    /// Its first report names something missing.
+    Fell,
+    /// No report within [`PROOF_WAIT`]: a shell with no finish step (fish,
+    /// ksh, a bash or sh started before #1788, an sh or dash whose profile
+    /// set `ENV` itself), a zsh whose user turned its startup files off
+    /// (`unsetopt rcs`) or exec'd another program, or a shell from before
+    /// this build, with no nonce to match. A zsh started inside such a
+    /// shell reports its own pid, which doesn't count. A reattached shell
+    /// whose report may have scrolled out of the daemon's replay stays
+    /// `Waiting` instead ([`Ledger::rewatch`]).
+    Unproven,
+    /// The shell's first environment reads and no longer holds its nonce:
+    /// something exec'd over it.
+    Replaced,
+}
+
+impl Proof {
+    /// The state's name on `pty://barrier`.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::Proven => "proven",
+            Self::Fell => "fell",
+            Self::Unproven => "unproven",
+            Self::Replaced => "replaced",
+        }
+    }
+}
+
+/// One terminal's proof: the shell it is for, the nonce its report must
+/// carry, where it stands, when its wait began, and whether the output
+/// scanned for its report reaches back to the shell's start (`whole`):
+/// false for a reattached shell until its reader sees the daemon replay
+/// it from its first output ([`replayed_whole`]), since a report that
+/// scrolled out of the replay can't be read again. A `Fell` proof keeps
+/// what its report said is `missing` and whether a push is still held,
+/// and `retell` says a new pane is to be told the verdict again
+/// ([`Ledger::rewatch`]).
+#[derive(Debug)]
+pub struct Proving {
+    pid: u32,
+    nonce: String,
+    proof: Proof,
+    since: Option<std::time::Instant>,
+    whole: bool,
+    missing: Option<String>,
+    push_held: bool,
+    retell: bool,
+}
+
+impl Proving {
+    fn new(pid: u32, nonce: String, since: Option<std::time::Instant>, whole: bool) -> Self {
+        Self { pid, nonce, proof: Proof::Waiting, since, whole, missing: None, push_held: false, retell: false }
+    }
+}
+
+/// Every terminal's proof, by terminal id: kept by the [`Ledger`] and
+/// shared with the PTY readers that scan for the reports.
+pub type Proofs = std::sync::Arc<parking_lot::Mutex<HashMap<String, Proving>>>;
+
+/// `pty://barrier`'s payload for a proof (#1787): terminal `id` (sent as
+/// `sessionId`, as the `unwrapped` state's is) changed to `state`
+/// ([`Proof::name`]). `missing` says what a `fell` shell lacks
+/// ([`TerminalReport::missing`]); `pushHeld` whether a `git push` is still
+/// refused there; `late` that a `proven` came after `unproven`.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct ProofNote {
+    #[serde(rename = "sessionId")]
+    pub id: String,
+    pub state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing: Option<String>,
+    #[serde(rename = "pushHeld")]
+    pub push_held: bool,
+    pub late: bool,
+}
+
+/// The note for terminal `id`'s report, read by its scanner for `nonce`:
+/// the first report of the shell the proof is for proves it or says it
+/// fell, and a later one after `Unproven` settles it. A report of a shell
+/// replaced since (another nonce), of another process than the proof's
+/// shell (a zsh started inside it, with the same nonce in its
+/// environment), or once it stands proven, fell or was replaced, changes
+/// nothing.
+pub fn reported(proofs: &Proofs, id: &str, nonce: &str, report: &TerminalReport) -> Option<ProofNote> {
+    let mut all = proofs.lock();
+    let p = all.get_mut(id).filter(|p| !p.nonce.is_empty() && p.nonce == nonce && p.pid != 0 && p.pid == report.pid)?;
+    let late = match p.proof {
+        Proof::Waiting => false,
+        Proof::Unproven => true,
+        Proof::Proven | Proof::Fell | Proof::Replaced => return None,
+    };
+    let missing = report.missing();
+    p.proof = if missing.is_none() { Proof::Proven } else { Proof::Fell };
+    p.missing = missing.clone();
+    p.push_held = report.push_held();
+    Some(ProofNote { id: id.to_string(), state: p.proof.name(), missing, push_held: p.push_held, late })
+}
+
+/// Terminal `id`'s reader, reattached and scanning for `nonce`, saw the
+/// daemon replay its shell's output from the start (the ring's first
+/// chunk, seq 0): a report missing from it was never printed, so the
+/// shell's wait may begin ([`Ledger::rewatch`]). A replay of the disk log,
+/// or of a ring that no longer holds the first chunk, never calls this.
+pub fn replayed_whole(proofs: &Proofs, id: &str, nonce: &str) {
+    if let Some(p) = proofs.lock().get_mut(id).filter(|p| !p.nonce.is_empty() && p.nonce == nonce) {
+        p.whole = true;
+    }
+}
+
+/// What the OS shows of a terminal's shell for its proof
+/// ([`Ledger::judge_proofs`]).
+#[derive(Debug, Default)]
+pub struct Seen {
+    /// Its first environment; `None` when the OS doesn't say, or the
+    /// process no longer leads its session (it ended, or the pid is now
+    /// another's).
+    pub env: Option<Vec<String>>,
+    /// Whether it still runs the app's setup runner ([`is_runner`]);
+    /// `None` when the OS doesn't show what it runs.
+    pub runner: Option<bool>,
+}
+
+/// [`Seen`] of the shell `pid`, from one read of what it runs
+/// ([`image_of`]).
+pub fn seen(pid: u32) -> Seen {
+    if session_of(pid) != Some(pid) {
+        return Seen::default();
+    }
+    let image = image_of(pid);
+    let runner = image.args.is_some().then(|| is_runner(pid, &image, &crate::workspace_setup::runner_path()));
+    Seen { env: image.env, runner }
 }
 
 /// The `GIT_CONFIG_*` pairs of the barrier, in order: git's hardening
@@ -1137,12 +2205,24 @@ pub fn git_env(count: Option<&str>) -> Vec<(String, String)> {
 /// The variable a terminal's `ZDOTDIR` the user had is kept in.
 const USER_ZDOTDIR: &str = "OCTOPUSH_USER_ZDOTDIR";
 /// The variables the zsh startup files read the shims and the refuser from.
-const BIN_ENV: &str = "OCTOPUSH_SHIP_NOTHING_BIN";
+pub(crate) const BIN_ENV: &str = "OCTOPUSH_SHIP_NOTHING_BIN";
 const ASKPASS_ENV: &str = "OCTOPUSH_SHIP_NOTHING_ASKPASS";
 /// The variable the zsh startup files read the package script shell from.
 const SCRIPT_SHELL_KEPT_ENV: &str = "OCTOPUSH_SHIP_NOTHING_SCRIPT_SHELL";
 /// The variable the zsh startup files read `GIT_SSH_COMMAND` from.
 const SSH_KEPT_ENV: &str = "OCTOPUSH_SHIP_NOTHING_SSH";
+/// The variable a terminal's spawn carries its proof's nonce in (#1787):
+/// a fresh one per spawn (`PtyManager`, [`new_nonce`]), which the shell's
+/// report carries back ([`ReportScanner`]) and its finish step unsets. It
+/// stays in the shell's first environment, so the app can match a report
+/// read back after it restarted, and tell an `exec` that replaced the shell
+/// ([`Ledger::judge_proofs`]).
+pub(crate) const NONCE_ENV: &str = "OCTOPUSH_SHIP_NOTHING_NONCE";
+
+/// A fresh proof nonce ([`NONCE_ENV`]).
+pub fn new_nonce() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
 
 /// npm's `script-shell` setting as a variable, which npm, pnpm and Yarn 1
 /// read ahead of any `.npmrc`.
@@ -1179,20 +2259,81 @@ fn zsh_runs_user(file: &str) -> String {
     )
 }
 
+/// The end of zsh's startup ([`zsh_finish`]), with `@NAME@` for what
+/// [`zsh_finish`] fills in. It runs in an anonymous function under zsh's
+/// own options (`emulate -L zsh`), so a user's `setopt` (`nounset`,
+/// `err_exit`, `ksh_arrays`) neither breaks it nor outlives it, and what it
+/// sets is global all the same (`export` is `typeset -gx`). A variable the
+/// user's files made read-only is left as it is and reported: the change is
+/// tried in a subshell first (PATH) or the variable's type read (`(t)`), so
+/// an error never ends the file before its report (#1787).
+const ZSH_FINISH: &str = r#"() {
+builtin emulate -L zsh
+if [[ ${@USER_ZDOTDIR@:-$HOME} == "$HOME" ]]; then builtin unset ZDOTDIR; else builtin export ZDOTDIR=$@USER_ZDOTDIR@; fi
+builtin unset @USER_ZDOTDIR@
+local bin=${@BIN@-} askpass=${@ASKPASS@-} script=${@SCRIPT_SHELL@-} ssh=${@SSH@-} nonce=${@NONCE@-}
+local name key value k v i n found shims=0 tokens=0 refuser=0 rewrite=0 sshed=0
+local -a pairs
+pairs=(@PAIRS@)
+if [[ -n $bin ]] && ( path=("$bin" "${(@)path:#$bin}") ) 2>/dev/null; then path=("$bin" "${(@)path:#$bin}"); builtin export PATH; fi
+for name in @TOKENS@; do [[ ${(tP)name} == *readonly* ]] || builtin unset $name; done
+if [[ -n $askpass && ${(t)GIT_ASKPASS}${(t)SSH_ASKPASS} != *readonly* ]]; then builtin export GIT_ASKPASS=$askpass SSH_ASKPASS=$askpass; fi
+if [[ -n $script && ${(t)@SCRIPT_SHELL_VAR@} != *readonly* ]]; then builtin export @SCRIPT_SHELL_VAR@=$script; fi
+if [[ -n $ssh && ${(t)GIT_SSH_COMMAND} != *readonly* ]]; then builtin export GIT_SSH_COMMAND=$ssh; fi
+for key value in "${pairs[@]}"; do
+  n=${GIT_CONFIG_COUNT:-0}; [[ $n == <-> ]] || n=0
+  found=0; i=0
+  while (( i < n )); do
+    k=GIT_CONFIG_KEY_$i; v=GIT_CONFIG_VALUE_$i
+    if [[ ${(P)k} == "$key" && ${(P)v} == "$value" ]]; then found=1; break; fi
+    i=$(( i + 1 ))
+  done
+  k=GIT_CONFIG_KEY_$n; v=GIT_CONFIG_VALUE_$n
+  if (( ! found )) && [[ ${(t)GIT_CONFIG_COUNT}${(tP)k}${(tP)v} != *readonly* ]]; then builtin export $k=$key $v=$value GIT_CONFIG_COUNT=$(( n + 1 )); fi
+done
+[[ -n $bin && ${PATH%%:*} == "$bin" ]] && shims=1
+for name in @TOKENS@; do [[ -v $name ]] && tokens=$(( tokens + 1 )); done
+[[ -n $askpass && ${GIT_ASKPASS-} == "$askpass" && ${SSH_ASKPASS-} == "$askpass" ]] && refuser=1
+n=${GIT_CONFIG_COUNT:-0}; [[ $n == <-> ]] || n=0
+i=0
+while (( i < n )); do
+  k=GIT_CONFIG_KEY_$i; v=GIT_CONFIG_VALUE_$i
+  [[ ${(P)k} == @REWRITE@ && -z ${(P)v} ]] && rewrite=1
+  i=$(( i + 1 ))
+done
+[[ -n $ssh && ${GIT_SSH_COMMAND-} == "$ssh" ]] && sshed=1
+if [[ -o interactive && -n $nonce ]]; then builtin printf '\033]@OSC@;barrier=%s:%s:%s:%s:%s:%s:%s\007' "$nonce" $$ $shims $tokens $refuser $rewrite $sshed; fi
+[[ ${(t)@NONCE@} == *readonly* ]] || builtin unset @NONCE@
+}
+"#;
+
 /// The end of zsh's startup (`.zlogin` for a login shell, else `.zshrc`):
 /// `ZDOTDIR` back to the user's, the shims first on PATH (once), the
-/// tokens unset, the askpass refuser.
+/// tokens unset, the askpass refuser, the package script shell,
+/// `GIT_SSH_COMMAND` and each entry of the push rewrite the environment
+/// lost ([`git_pairs`]); then, in an interactive shell with a nonce
+/// ([`NONCE_ENV`]), the report of what it left ([`ReportScanner`]), with
+/// the shell's own pid (`$$`: a zsh started inside a shell that never
+/// unset the nonce reports as itself, [`TerminalReport::pid`]), and the
+/// nonce unset. A shell that isn't interactive (a setup script's
+/// `zsh -l -c`, a test command) never reports, so nothing is printed into
+/// a program's output. The literal paths come from the environment, since
+/// one folder serves every workspace; a user file that unsets them leaves a
+/// report that says so.
 fn zsh_finish() -> String {
-    format!(
-        "if [[ ${{{USER_ZDOTDIR}:-$HOME}} == \"$HOME\" ]]; then builtin unset ZDOTDIR; else builtin export ZDOTDIR=${USER_ZDOTDIR}; fi\n\
-         builtin unset {USER_ZDOTDIR}\n\
-         if [[ -n ${BIN_ENV} ]]; then path=(\"${BIN_ENV}\" \"${{(@)path:#${BIN_ENV}}}\"); builtin export PATH; fi\n\
-         builtin unset {} 2>/dev/null\n\
-         if [[ -n ${ASKPASS_ENV} ]]; then builtin export GIT_ASKPASS=${ASKPASS_ENV} SSH_ASKPASS=${ASKPASS_ENV}; fi\n\
-         if [[ -n ${SCRIPT_SHELL_KEPT_ENV} ]]; then builtin export {SCRIPT_SHELL_ENV}=${SCRIPT_SHELL_KEPT_ENV}; fi\n\
-         if [[ -n ${SSH_KEPT_ENV} ]]; then builtin export GIT_SSH_COMMAND=${SSH_KEPT_ENV}; fi\n",
-        SCRUBBED.join(" ")
-    )
+    let pairs: Vec<String> = git_pairs().iter().flat_map(|(k, v)| [sh_quote(k), sh_quote(v)]).collect();
+    ZSH_FINISH
+        .replace("@USER_ZDOTDIR@", USER_ZDOTDIR)
+        .replace("@BIN@", BIN_ENV)
+        .replace("@ASKPASS@", ASKPASS_ENV)
+        .replace("@SCRIPT_SHELL@", SCRIPT_SHELL_KEPT_ENV)
+        .replace("@SCRIPT_SHELL_VAR@", SCRIPT_SHELL_ENV)
+        .replace("@SSH@", SSH_KEPT_ENV)
+        .replace("@NONCE@", NONCE_ENV)
+        .replace("@PAIRS@", &pairs.join(" "))
+        .replace("@TOKENS@", &SCRUBBED.join(" "))
+        .replace("@REWRITE@", &sh_quote(&rewrite_key()))
+        .replace("@OSC@", &crate::workspace_setup::EXIT_OSC.to_string())
 }
 
 /// The zsh startup files a terminal's `ZDOTDIR` names: each runs the user's
@@ -1206,6 +2347,204 @@ fn zsh_files() -> Vec<(String, String)> {
         (".zprofile".to_string(), format!("{HEAD}{}", zsh_runs_user(".zprofile"))),
         (".zshrc".to_string(), format!("{HEAD}{}if [[ ! -o login ]]; then\n{}fi\n", zsh_runs_user(".zshrc"), zsh_finish())),
         (".zlogin".to_string(), format!("{HEAD}{}{}", zsh_runs_user(".zlogin"), zsh_finish())),
+    ]
+}
+
+/// The variable a terminal's spawn names its login wrapper in (#1788,
+/// [`Barrier::login`]): `PtyManager` spawns it as the shell
+/// ([`spawn_shell`]), and the setup runner hands over to it.
+pub(crate) const LOGIN_ENV: &str = "OCTOPUSH_SHIP_NOTHING_LOGIN";
+/// Where the login wrapper keeps an sh or dash terminal's own `ENV` while
+/// `ENV` names the barrier's [`ENV_FILE`], which gives it back.
+const USER_ENV: &str = "OCTOPUSH_SHIP_NOTHING_USER_ENV";
+/// The files of the login wrapper's folder besides the wrapper itself.
+const BASHRC_FILE: &str = "bashrc";
+const ENV_FILE: &str = "env.sh";
+const FINISH_FILE: &str = "finish.sh";
+
+/// The login wrapper (#1788), with `@NAME@` for what [`login_script`]
+/// fills in. The PTY daemon runs it as the terminal's shell (`login -l`,
+/// `$1` ignored) in the environment it gives every shell, so the real shell
+/// is the daemon's own `$SHELL` (else zsh, as the daemon resolves it), and
+/// it `exec`s that shell under the same pid: zsh as `zsh -l`, which
+/// `ZDOTDIR` already wraps; bash as an interactive shell that reads
+/// [`BASHRC_FILE`] in place of a login shell's files (bash reads nothing
+/// after a login shell's profile, and ignores `--rcfile` in one); sh and
+/// dash as the login shells they are, with `ENV` naming [`ENV_FILE`],
+/// which an interactive one reads after its profile; any other shell as
+/// `<shell> -l`, unwrapped. A `$SHELL` naming the wrapper itself starts
+/// zsh, so it never runs itself.
+const LOGIN_SH: &str = r#"real=${SHELL:-/bin/zsh}
+case $real in
+  @LOGIN@) real=/bin/zsh ;;
+esac
+case ${real##*/} in
+  bash)
+    exec "$real" --rcfile @BASHRC@ -i
+    ;;
+  sh|dash)
+    if [ -n "${ENV+set}" ]; then @USER_ENV@=$ENV; export @USER_ENV@; else unset @USER_ENV@; fi
+    ENV=@ENV_FILE@
+    export ENV
+    exec "$real" -l
+    ;;
+esac
+exec "$real" -l
+"#;
+
+/// What bash reads under the login wrapper (#1788): the files a login
+/// bash reads, in its order (`/etc/profile`, then the first readable of
+/// `~/.bash_profile`, `~/.bash_login` and `~/.profile`), in the shell
+/// itself, then the finish step ([`FINISH_FILE`]). The shell is not a
+/// login shell by `shopt` (docs/FEATURES.md lists what that changes). Each
+/// file is read as an `if` condition, so its last status never ends the
+/// shell under a profile's `set -e`, as a login shell ignores it (#1841).
+const BASHRC_SH: &str = r#"if [ -r /etc/profile ]; then if . /etc/profile; then :; fi; fi
+if [ -r "$HOME/.bash_profile" ]; then if . "$HOME/.bash_profile"; then :; fi
+elif [ -r "$HOME/.bash_login" ]; then if . "$HOME/.bash_login"; then :; fi
+elif [ -r "$HOME/.profile" ]; then if . "$HOME/.profile"; then :; fi
+fi
+. @FINISH@
+"#;
+
+/// What an interactive sh or dash reads under the login wrapper (#1788),
+/// as the file `ENV` names, after its profile: `ENV` goes back to the
+/// user's (or unset), their own `ENV` file is read, then the finish step.
+/// A profile that sets `ENV` itself replaces this file, so the shell never
+/// reports and reads `Unproven`. A profile that made `ENV` read-only keeps
+/// it naming this file, which is then not read again, so it can't recurse;
+/// the user's file is read as an `if` condition, so its status never ends
+/// the shell under `set -e` (#1841). `ENV` is tried as [`FINISH_SH`] tries
+/// a variable: by `export` in a subshell reading nothing.
+const ENV_SH: &str = r#"if [ -n "${@USER_ENV@+set}" ]; then if (\command export ENV="$@USER_ENV@") </dev/null 2>/dev/null; then ENV=$@USER_ENV@; fi; \command unset -v @USER_ENV@ 2>/dev/null || :; else \command unset -v ENV 2>/dev/null || :; fi
+if [ -n "${ENV-}" ] && [ "$ENV" != @ENV_FILE@ ] && [ -r "$ENV" ]; then if . "$ENV"; then :; fi; fi
+. @FINISH@
+"#;
+
+/// The end of a bash, sh or dash terminal's startup, and the setup
+/// script's prelude (#1788): what [`zsh_finish`] does, in POSIX sh, with
+/// the barrier's paths written in, so a user file that unsets an
+/// `OCTOPUSH_*` variable can't blank it. The shims first on PATH (once),
+/// each token unset, the askpass refuser, the package script shell,
+/// `GIT_SSH_COMMAND` and each entry of the push rewrite the environment
+/// lost; then, in an interactive shell with a nonce, the report
+/// ([`ReportScanner`], `$$` the shell's own pid), and the nonce unset. It
+/// never ends the shell: each assignment is tried in a subshell first, and
+/// each unset is `command unset`, one name at a time, so a read-only PATH
+/// or token under `set -e` and `set -u` (which a non-interactive sh or dash
+/// would otherwise die of) is left as it is and reported, and the rest
+/// still happens. The trial is `command export`, never a bare assignment,
+/// with its input from `/dev/null`: in an interactive bash (macOS's
+/// `/bin/sh` too) a bare assignment to a read-only variable jumps back to
+/// the shell's top level, so the trial's subshell would go on reading the
+/// terminal outside the barrier while the shell itself still reports
+/// (#1841); a failed `export` is only a status. `@PAIRS@` is one
+/// `__octo_gc <key> <value>` line per entry of [`git_pairs`].
+const FINISH_SH: &str = r#"__octo_bin=@BIN@
+__octo_askpass=@ASKPASS@
+__octo_script=@SCRIPT_SHELL@
+__octo_ssh=@SSH@
+__octo_p=:${PATH-}:
+while :; do
+  case $__octo_p in
+    *":$__octo_bin:"*) __octo_p=${__octo_p%%":$__octo_bin:"*}:${__octo_p#*":$__octo_bin:"} ;;
+    *) break ;;
+  esac
+done
+__octo_p=${__octo_p#:}
+__octo_p=${__octo_p%:}
+__octo_p=$__octo_bin${__octo_p:+:$__octo_p}
+if (\command export PATH="$__octo_p") </dev/null 2>/dev/null; then PATH=$__octo_p; \command export PATH; fi
+for __octo_n in @TOKENS@; do \command unset -v "$__octo_n" 2>/dev/null || :; done
+if (\command export GIT_ASKPASS="$__octo_askpass" SSH_ASKPASS="$__octo_askpass") </dev/null 2>/dev/null; then GIT_ASKPASS=$__octo_askpass; SSH_ASKPASS=$__octo_askpass; \command export GIT_ASKPASS SSH_ASKPASS; fi
+if (\command export @SCRIPT_SHELL_VAR@="$__octo_script") </dev/null 2>/dev/null; then @SCRIPT_SHELL_VAR@=$__octo_script; \command export @SCRIPT_SHELL_VAR@; fi
+if (\command export GIT_SSH_COMMAND="$__octo_ssh") </dev/null 2>/dev/null; then GIT_SSH_COMMAND=$__octo_ssh; \command export GIT_SSH_COMMAND; fi
+__octo_gc() {
+  __octo_n=${GIT_CONFIG_COUNT:-0}
+  case $__octo_n in ''|*[!0-9]*) __octo_n=0 ;; esac
+  __octo_i=0
+  while [ "$__octo_i" -lt "$__octo_n" ]; do
+    eval "__octo_k=\${GIT_CONFIG_KEY_$__octo_i-} __octo_v=\${GIT_CONFIG_VALUE_$__octo_i-}"
+    if [ "$__octo_k" = "$1" ] && [ "$__octo_v" = "$2" ]; then return 0; fi
+    __octo_i=$((__octo_i + 1))
+  done
+  if (\command export "GIT_CONFIG_KEY_$__octo_n=$1" "GIT_CONFIG_VALUE_$__octo_n=$2" "GIT_CONFIG_COUNT=$((__octo_n + 1))") </dev/null 2>/dev/null; then
+    eval "GIT_CONFIG_KEY_$__octo_n=\$1 GIT_CONFIG_VALUE_$__octo_n=\$2"
+    GIT_CONFIG_COUNT=$((__octo_n + 1))
+    \command export "GIT_CONFIG_KEY_$__octo_n" "GIT_CONFIG_VALUE_$__octo_n" GIT_CONFIG_COUNT
+  fi
+}
+@PAIRS@
+\command unset -f __octo_gc 2>/dev/null || :
+__octo_s=0
+case ${PATH-} in "$__octo_bin"|"$__octo_bin":*) __octo_s=1 ;; esac
+__octo_t=0
+for __octo_n in @TOKENS@; do
+  eval "__octo_x=\${$__octo_n+set}"
+  if [ -n "$__octo_x" ]; then __octo_t=$((__octo_t + 1)); fi
+done
+__octo_a=0
+if [ "${GIT_ASKPASS-}" = "$__octo_askpass" ] && [ "${SSH_ASKPASS-}" = "$__octo_askpass" ]; then __octo_a=1; fi
+__octo_r=0
+__octo_n=${GIT_CONFIG_COUNT:-0}
+case $__octo_n in ''|*[!0-9]*) __octo_n=0 ;; esac
+__octo_i=0
+while [ "$__octo_i" -lt "$__octo_n" ]; do
+  eval "__octo_k=\${GIT_CONFIG_KEY_$__octo_i-} __octo_v=\${GIT_CONFIG_VALUE_$__octo_i-}"
+  if [ "$__octo_k" = @REWRITE@ ] && [ -z "$__octo_v" ]; then __octo_r=1; fi
+  __octo_i=$((__octo_i + 1))
+done
+__octo_h=0
+if [ "${GIT_SSH_COMMAND-}" = "$__octo_ssh" ]; then __octo_h=1; fi
+case $- in
+  *i*) if [ -n "${@NONCE@-}" ]; then \command printf '\033]@OSC@;barrier=%s:%s:%s:%s:%s:%s:%s\007' "$@NONCE@" "$$" "$__octo_s" "$__octo_t" "$__octo_a" "$__octo_r" "$__octo_h"; fi ;;
+esac
+\command unset -v @NONCE@ 2>/dev/null || :
+\command unset -v __octo_bin __octo_askpass __octo_script __octo_ssh __octo_p __octo_n __octo_i __octo_k __octo_v __octo_x __octo_s __octo_t __octo_a __octo_r __octo_h 2>/dev/null || :
+"#;
+
+/// The header of each file of the login wrapper's folder.
+const SHELL_HEAD: &str = "# Octopush: this workspace's mission ships nothing, so a terminal's shell starts through these files. Written by the app; read-only.\n";
+
+/// [`LOGIN_SH`] for `barrier`, its folder's paths written in.
+fn login_script(barrier: &Barrier) -> String {
+    let path = |name: &str| sh_quote(&barrier.shell_dir.join(name).to_string_lossy());
+    let body = LOGIN_SH
+        .replace("@LOGIN@", &path(LOGIN_WRAPPER))
+        .replace("@BASHRC@", &path(BASHRC_FILE))
+        .replace("@ENV_FILE@", &path(ENV_FILE))
+        .replace("@USER_ENV@", USER_ENV);
+    format!("#!/bin/sh\n{SHELL_HEAD}{body}")
+}
+
+/// [`FINISH_SH`] for `barrier`, its paths and lists written in.
+fn finish_script(barrier: &Barrier) -> String {
+    let pairs: Vec<String> = git_pairs().iter().map(|(k, v)| format!("__octo_gc {} {}", sh_quote(k), sh_quote(v))).collect();
+    let body = FINISH_SH
+        .replace("@BIN@", &sh_quote(&barrier.bin.to_string_lossy()))
+        .replace("@ASKPASS@", &sh_quote(&barrier.askpass.to_string_lossy()))
+        .replace("@SCRIPT_SHELL@", &sh_quote(&barrier.script_shell.to_string_lossy()))
+        .replace("@SCRIPT_SHELL_VAR@", SCRIPT_SHELL_ENV)
+        .replace("@SSH@", &sh_quote(&barrier.ssh_command()))
+        .replace("@TOKENS@", &SCRUBBED.join(" "))
+        .replace("@PAIRS@", &pairs.join("\n"))
+        .replace("@REWRITE@", &sh_quote(&rewrite_key()))
+        .replace("@NONCE@", NONCE_ENV)
+        .replace("@OSC@", &crate::workspace_setup::EXIT_OSC.to_string());
+    format!("{SHELL_HEAD}{body}")
+}
+
+/// The login wrapper's folder (#1788): the wrapper ([`login_script`]),
+/// bash's file ([`BASHRC_SH`]), sh's and dash's ([`ENV_SH`]) and the
+/// finish step they and the setup prelude read ([`finish_script`]).
+fn shell_files(barrier: &Barrier) -> Vec<(String, String)> {
+    let finish = sh_quote(&barrier.shell_dir.join(FINISH_FILE).to_string_lossy());
+    let env_file = sh_quote(&barrier.shell_dir.join(ENV_FILE).to_string_lossy());
+    vec![
+        (LOGIN_WRAPPER.to_string(), login_script(barrier)),
+        (BASHRC_FILE.to_string(), format!("{SHELL_HEAD}{}", BASHRC_SH.replace("@FINISH@", &finish))),
+        (ENV_FILE.to_string(), format!("{SHELL_HEAD}{}", ENV_SH.replace("@USER_ENV@", USER_ENV).replace("@ENV_FILE@", &env_file).replace("@FINISH@", &finish))),
+        (FINISH_FILE.to_string(), finish_script(barrier)),
     ]
 }
 
@@ -1448,6 +2787,21 @@ mod tests {
     fn git(dir: &Path, args: &[&str]) {
         let out = Command::new("git").args(args).current_dir(dir).env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// Wait until `done` holds, and say whether it did. The tests that read
+    /// real processes from the OS share it: a loaded macOS runner can take
+    /// well over 20 seconds to start a few shells (#1760), so the ceiling is
+    /// generous, and a test that passes returns as soon as it holds.
+    fn settle(done: &dyn Fn() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        while !done() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        true
     }
 
     fn repo() -> Repo {
@@ -1869,18 +3223,778 @@ mod tests {
         }
     }
 
-    /// A process's first environment reads back from the OS, and a
-    /// `KERN_PROCARGS2` buffer parses to its environment.
+    /// A process's first environment, arguments and executable read back
+    /// from the OS, and a `KERN_PROCARGS2` buffer parses to its environment.
     #[test]
     fn a_processs_first_environment_reads_back() {
         let mut child = Command::new("/bin/sleep").arg("5").env("OCTOPUSH_SAMPLE", "seen").spawn().unwrap();
-        let env = initial_env(child.id()).unwrap_or_default();
+        // A read right after the spawn can find the environment empty (seen
+        // on Linux under load, while the program is still being set up),
+        // which `read_shell` takes for the OS not saying: asked again until
+        // it shows.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut image = image_of(child.id());
+        while image.env.as_ref().filter(|e| !e.is_empty()).is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            image = image_of(child.id());
+        }
         let _ = child.kill();
         let _ = child.wait();
+        let env = image.env.unwrap_or_default();
         assert!(env.iter().any(|e| e == "OCTOPUSH_SAMPLE=seen"), "{env:?}");
-        let mut buf = 2i32.to_ne_bytes().to_vec();
-        buf.extend_from_slice(b"/bin/zsh\0\0\0zsh\0-l\0A=1\0B=2\0\0");
+        assert_eq!(image.args, Some(vec!["/bin/sleep".to_string(), "5".to_string()]));
+        assert_eq!(image.exe, std::fs::canonicalize("/bin/sleep").ok(), "the executable, links resolved");
+        let buf = procbuf(2, "/bin/zsh", "zsh\0-l\0A=1\0B=2\0\0");
         assert_eq!(procargs_env(&buf), Some(vec!["A=1".to_string(), "B=2".to_string()]));
+    }
+
+    /// A `KERN_PROCARGS2` buffer as the kernel lays it out: `argc`, the
+    /// executable's path padded with NULs to a whole number of pointers,
+    /// then `rest` (the arguments, the environment, the apple strings).
+    fn procbuf(argc: i32, path: &str, rest: &str) -> Vec<u8> {
+        let mut buf = argc.to_ne_bytes().to_vec();
+        let padded = (path.len() + 1).next_multiple_of(std::mem::size_of::<usize>());
+        buf.extend_from_slice(path.as_bytes());
+        buf.resize(4 + padded, 0);
+        buf.extend_from_slice(rest.as_bytes());
+        buf
+    }
+
+    /// Empty arguments are arguments (#1772): exactly `argc` strings follow
+    /// the path's padding, so an empty `argv[0]` doesn't make the count end
+    /// on the environment's first entry, which would hide a `PATH` that zsh
+    /// searches. Read from a `KERN_PROCARGS2` buffer and from the OS.
+    #[test]
+    fn empty_arguments_hide_no_environment_entry() {
+        let bin = "/data/ship-nothing/ws-1";
+        let apple = "ptr_munge=\0main_stack=\0th_port=\0\0\0\0";
+        let buf = procbuf(2, "/bin/zsh", &format!("\0-l\0PATH=/outside\0{BIN_ENV}={bin}\0PATH={bin}\0{apple}"));
+        assert_eq!(procargs_args(&buf), Some(vec!["/bin/zsh".to_string(), String::new(), "-l".to_string()]));
+        let env = procargs_env(&buf).unwrap();
+        assert_eq!(env, vec!["PATH=/outside".to_string(), format!("{BIN_ENV}={bin}"), format!("PATH={bin}")]);
+        assert_eq!(read_with(NO_PID, bin, &|_: u32| Some(env.clone()), &|_: u32| false), ShellRead::Outside);
+        // Every argument empty after a path that needs no padding (its
+        // length with its NUL a whole number of pointers), and a longer path.
+        let buf = procbuf(3, "/bin/sh", &format!("\0\0\0{BIN_ENV}={bin}\0PATH={bin}\0{apple}"));
+        assert_eq!(procargs_args(&buf), Some(vec!["/bin/sh".to_string(), String::new(), String::new(), String::new()]));
+        assert_eq!(procargs_env(&buf), Some(vec![format!("{BIN_ENV}={bin}"), format!("PATH={bin}")]));
+        let buf = procbuf(1, "/usr/bin/zsh", &format!("\0PATH=/outside\0{apple}"));
+        assert_eq!(procargs_env(&buf), Some(vec!["PATH=/outside".to_string()]));
+        // A buffer whose padding isn't NULs isn't laid out as read: the OS
+        // doesn't say.
+        let mut odd = procbuf(1, "/bin/zsh", "zsh\0PATH=/outside\0");
+        odd[4 + 12] = b'x';
+        assert_eq!(procargs_args(&odd), None);
+        assert_eq!(procargs_env(&odd), None);
+
+        // The OS's own read of a process started with an empty `argv[0]`.
+        let image = spawned_sleep(&["", "5"], &["PATH=/outside", "OCTOPUSH_SAMPLE=seen"]);
+        assert_eq!(image.args, Some(vec![String::new(), "5".to_string()]));
+        assert_eq!(image.env, Some(vec!["PATH=/outside".to_string(), "OCTOPUSH_SAMPLE=seen".to_string()]));
+        // Through a 15-byte path, which with its NUL fills two pointers
+        // exactly: no padding follows it (#1773 review).
+        let exact = "/bin/././/sleep";
+        assert_eq!((exact.len() + 1) % std::mem::size_of::<usize>(), 0, "a path that needs no padding");
+        let image = spawned_at(exact, &["", "5"], &["PATH=/outside", "OCTOPUSH_SAMPLE=seen"]);
+        assert_eq!(image.args, Some(vec![String::new(), "5".to_string()]), "through {exact}");
+        assert_eq!(image.env, Some(vec!["PATH=/outside".to_string(), "OCTOPUSH_SAMPLE=seen".to_string()]), "through {exact}");
+    }
+
+    /// An empty string in a process's first environment is skipped, not its
+    /// end (#1761): a `PATH` after it, which bash and dash search, still
+    /// reads, from the OS and from a `KERN_PROCARGS2` buffer. The kernel's
+    /// apple strings after the environment are never entries (#1764): an
+    /// environment the OS doesn't show still reads `Unknown`.
+    #[test]
+    fn an_empty_environment_string_hides_no_path_after_it() {
+        let bin = "/data/ship-nothing/ws-1";
+        // The kernel's apple strings as a real buffer has them after the
+        // environment: its `executable_path=` is the buffer's first string,
+        // handed back as the bare path, so none follows the environment.
+        let apple = "ptr_munge=\0main_stack=\0executable_file=0x1a01000009,0x2f2c3\0dyld_file=0x1a01000009,0xfffffff000\0executable_cdhash=4b1e\0th_port=\0arm64e_abi=os\0\0\0\0";
+        let buf = procbuf(1, "/bin/zsh", &format!("zsh\0{BIN_ENV}={bin}\0PATH={bin}:/usr/bin\0\0PATH=/opt/homebrew/bin:/usr/bin\0\0\0"));
+        let env = procargs_env(&buf).unwrap();
+        assert_eq!(env, vec![format!("{BIN_ENV}={bin}"), format!("PATH={bin}:/usr/bin"), "PATH=/opt/homebrew/bin:/usr/bin".to_string()]);
+        assert_eq!(read_with(NO_PID, bin, &|_: u32| Some(env.clone()), &|_: u32| false), ShellRead::Outside);
+        // The same environment followed by the kernel's apple strings, as a
+        // real macOS buffer has it: they aren't entries.
+        let real = procbuf(1, "/bin/zsh", &format!("zsh\0{BIN_ENV}={bin}\0PATH={bin}:/usr/bin\0\0PATH=/opt/homebrew/bin:/usr/bin\0{apple}"));
+        assert_eq!(procargs_env(&real), Some(env.clone()));
+        // An environment that sets an apple-shaped key itself keeps it
+        // before its last PATH: only the trailing run is dropped.
+        let named = procbuf(1, "/bin/zsh", &format!("zsh\0{BIN_ENV}={bin}\0PATH={bin}\0executable_path=x\0PATH=/usr/bin\0executable_path=/bin/zsh\0{apple}"));
+        let env = procargs_env(&named).unwrap();
+        assert_eq!(env, vec![format!("{BIN_ENV}={bin}"), format!("PATH={bin}"), "executable_path=x".to_string(), "PATH=/usr/bin".to_string()]);
+        assert_eq!(read_with(NO_PID, bin, &|_: u32| Some(env.clone()), &|_: u32| false), ShellRead::Outside);
+        // Nothing after the arguments but NULs, or but the apple strings,
+        // keys this file doesn't know and a string with no `=` included:
+        // the OS shows nothing. So does an environment of lowercase keys
+        // only, which no shell starts with.
+        let bare = procbuf(1, "/bin/zsh", "zsh\0\0\0\0");
+        let apple_only = procbuf(1, "/bin/zsh", &format!("zsh\0\0{apple}"));
+        let keyed = procbuf(1, "/bin/zsh", &format!("zsh\0executable_path=/bin/zsh\0MallocNanoZone=1\0{apple}"));
+        let unlisted = procbuf(1, "/bin/zsh", &format!("zsh\0{apple}next_key2=1\0MallocLater=0\00x16f\0\0"));
+        let lowercase = procbuf(1, "/bin/zsh", &format!("zsh\0http_proxy=x\0{apple}"));
+        for buf in [bare, apple_only, keyed, unlisted, lowercase] {
+            assert_eq!(procargs_env(&buf), Some(vec![]));
+            assert_eq!(read_with(NO_PID, bin, &|_: u32| procargs_env(&buf), &|_: u32| false), ShellRead::Unknown);
+        }
+        // An apple string of a shape not known (a later macOS's) stays an
+        // entry, with the run before it, and fails safe: an otherwise-empty
+        // environment reads `Outside`, not `Behind`.
+        let future = procbuf(1, "/bin/zsh", &format!("zsh\0{apple}FutureKey=1\0\0"));
+        let env = procargs_env(&future).unwrap();
+        assert_eq!(env.last().map(String::as_str), Some("FutureKey=1"), "{env:?}");
+        assert_eq!(read_with(NO_PID, bin, &|_: u32| Some(env.clone()), &|_: u32| false), ShellRead::Outside);
+
+        // The OS's own read of a process started with such an environment.
+        let image = spawned_sleep(&["/bin/sleep", "5"], &["OCTOPUSH_SAMPLE=seen", "", "PATH=/opt/homebrew/bin"]);
+        let env = image.env.unwrap_or_default();
+        assert!(env.iter().any(|e| e == "PATH=/opt/homebrew/bin"), "the PATH after the empty string: {env:?}");
+        assert_eq!(env, vec!["OCTOPUSH_SAMPLE=seen".to_string(), "PATH=/opt/homebrew/bin".to_string()], "no apple string");
+        // And of one started with an empty environment: on macOS, this shows
+        // whether the apple strings reach the parsed environment.
+        let image = spawned_sleep(&["/bin/sleep", "5"], &[]);
+        assert_eq!(image.args, Some(vec!["/bin/sleep".to_string(), "5".to_string()]), "read after the exec");
+        assert_eq!(image.env, Some(vec![]), "an empty environment");
+        assert_eq!(read_with(NO_PID, bin, &|_: u32| image.env.clone(), &|_: u32| false), ShellRead::Unknown);
+    }
+
+    /// [`image_of`] `/bin/sleep` started by `posix_spawn` with exactly
+    /// `args` as its arguments (`argv[0]` first) and `envs` as its
+    /// environment, read once it shows those arguments and the first of
+    /// `envs`, then killed.
+    fn spawned_sleep(args: &[&str], envs: &[&str]) -> Image {
+        spawned_at("/bin/sleep", args, envs)
+    }
+
+    /// [`spawned_sleep`] through the path `prog`, which names `/bin/sleep`.
+    fn spawned_at(prog: &str, args: &[&str], envs: &[&str]) -> Image {
+        use std::ffi::CString;
+        let prog = CString::new(prog).unwrap();
+        let want_args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let args: Vec<CString> = args.iter().map(|a| CString::new(*a).unwrap()).collect();
+        let envs: Vec<CString> = envs.iter().map(|e| CString::new(*e).unwrap()).collect();
+        let mut argv: Vec<*mut libc::c_char> = args.iter().map(|a| a.as_ptr().cast_mut()).collect();
+        argv.push(std::ptr::null_mut());
+        let mut envp: Vec<*mut libc::c_char> = envs.iter().map(|e| e.as_ptr().cast_mut()).collect();
+        envp.push(std::ptr::null_mut());
+        let mut pid: libc::pid_t = 0;
+        // SAFETY: every pointer is to a NUL-terminated string that outlives
+        // the call, and both arrays end with a null pointer.
+        let rc = unsafe { libc::posix_spawn(&mut pid, prog.as_ptr(), std::ptr::null(), std::ptr::null(), argv.as_ptr(), envp.as_ptr()) };
+        assert_eq!(rc, 0, "spawned");
+        let child = u32::try_from(pid).unwrap();
+        let first = envs.first().map(|e| e.to_string_lossy().into_owned());
+        let ready = |image: &Image| {
+            image.args.as_ref() == Some(&want_args) && image.env.as_ref().is_some_and(|env| !first.as_ref().is_some_and(|f| !env.contains(f)))
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut image = image_of(child);
+        while !ready(&image) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            image = image_of(child);
+        }
+        // SAFETY: kill only signals and waitpid only reaps `pid`, this
+        // test's own child.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        }
+        image
+    }
+
+    /// Pids no process can have (above every OS's limit), so the OS says
+    /// nothing about them.
+    const NO_PID: u32 = 2_000_000_000;
+
+    /// How a process reads (#1713, #1720): its own first environment when
+    /// the OS shows it, and nothing else. One the OS doesn't show (a set-uid
+    /// `login` of another user's, an empty environment) is unknown, whatever
+    /// a process it started says: no child vouches for its parent.
+    #[test]
+    fn a_process_is_read_by_its_own_environment_never_a_childs() {
+        let bin = "/data/ship-nothing/ws-1";
+        let behind = vec!["HOME=/h".to_string(), format!("PATH={bin}:/usr/bin:/bin"), format!("{BIN_ENV}={bin}")];
+        let outside = vec!["HOME=/h".to_string()];
+        let other = vec!["HOME=/h".to_string(), format!("{BIN_ENV}=/data/ship-nothing/ws-2")];
+        let (shell, wrapper, child) = (NO_PID, NO_PID + 1, NO_PID + 2);
+        let no_runner = |_: u32| false;
+        let env_of = |pid: u32| -> Option<Vec<String>> {
+            match pid {
+                p if p == shell => Some(behind.clone()),
+                p if p == child => Some(behind.clone()),
+                _ => None,
+            }
+        };
+        assert_eq!(read_with(shell, bin, &env_of, &no_runner), ShellRead::Behind);
+        assert_eq!(read_with(wrapper, bin, &env_of, &no_runner), ShellRead::Unknown, "unreadable: a child behind the barrier doesn't vouch for it");
+        let unheld = |pid: u32| -> Option<Vec<String>> { (pid == shell).then(|| outside.clone()) };
+        assert_eq!(read_with(shell, bin, &unheld, &no_runner), ShellRead::Outside);
+        let another = |_: u32| -> Option<Vec<String>> { Some(other.clone()) };
+        assert_eq!(read_with(child, bin, &another, &no_runner), ShellRead::Outside, "another workspace's barrier");
+        let empty = |pid: u32| -> Option<Vec<String>> { Some(if pid == wrapper { Vec::new() } else { behind.clone() }) };
+        assert_eq!(read_with(wrapper, bin, &empty, &no_runner), ShellRead::Unknown, "an empty environment is the OS not showing it");
+        // The setup runner, while it leads its session, by what it runs:
+        // never by the setup script's variable, which any exec can set.
+        let script = format!("{}=npm install", crate::workspace_setup::SCRIPT_ENV);
+        let runner = |pid: u32| pid == shell;
+        let with_script = |_: u32| -> Option<Vec<String>> { Some(vec!["HOME=/h".to_string(), script.clone()]) };
+        assert_eq!(read_with(shell, bin, &unheld, &runner), ShellRead::Setup);
+        assert_eq!(read_with(shell, bin, &|_: u32| -> Option<Vec<String>> { None }, &runner), ShellRead::Unknown, "the runner, its environment unread");
+        assert_eq!(read_with(shell, bin, &|_: u32| -> Option<Vec<String>> { Some(Vec::new()) }, &runner), ShellRead::Unknown, "the runner, its environment empty");
+        assert_eq!(read_with(shell, bin, &env_of, &runner), ShellRead::Behind);
+        assert_eq!(read_with(shell, bin, &with_script, &no_runner), ShellRead::Outside, "the variable alone: an exec that set it");
+        assert_eq!(read_with(child, bin, &with_script, &runner), ShellRead::Outside, "another process than the runner");
+    }
+
+    /// The barrier's variable alone isn't enough (#1751): the push rewrite,
+    /// `GIT_SSH_COMMAND` and the scrub stop a push, but `gh`, `npm publish`
+    /// or `vercel` meet their rules only through the shims, so a shell is
+    /// behind the barrier only when every PATH it holds starts with them, as
+    /// [`Barrier::terminal_env`] sets it. A shell exec'd with the variable
+    /// kept and a PATH of its own (`exec env PATH=/opt/homebrew/bin:$PATH
+    /// zsh`) reads outside. Pure.
+    #[test]
+    fn a_shell_is_behind_only_while_its_path_starts_with_the_shims() {
+        let bin = "/data/ship-nothing/ws-1";
+        let named = format!("{BIN_ENV}={bin}");
+        let no_runner = |_: u32| false;
+        let read = |path: Option<&str>, runner: &dyn Fn(u32) -> bool| {
+            let mut env = vec!["HOME=/h".to_string(), named.clone()];
+            env.extend(path.map(|p| format!("PATH={p}")));
+            read_with(NO_PID, bin, &|_: u32| Some(env.clone()), runner)
+        };
+        assert_eq!(read(Some(format!("{bin}:/usr/bin:/bin").as_str()), &no_runner), ShellRead::Behind);
+        assert_eq!(read(Some(bin), &no_runner), ShellRead::Behind, "the shims alone");
+        for (path, why) in [
+            (Some(format!("/opt/homebrew/bin:{bin}:/usr/bin")), "another folder ahead of the shims"),
+            (Some("/usr/bin:/bin".to_string()), "no shims"),
+            (Some(format!("{bin}-other:/usr/bin")), "a folder whose name starts with the shims'"),
+            (Some(format!("{bin}/sub:/usr/bin")), "a folder under the shims'"),
+            (Some(String::new()), "an empty PATH"),
+            (Some(format!(":{bin}:/usr/bin")), "an empty entry first: the current folder"),
+            (Some(format!(".:{bin}:/usr/bin")), "the current folder first"),
+            (None, "no PATH"),
+        ] {
+            assert_eq!(read(path.as_deref(), &no_runner), ShellRead::Outside, "{why}");
+        }
+        assert_eq!(read(Some("/usr/bin:/bin"), &|_: u32| true), ShellRead::Setup, "the runner, by what it runs");
+        // Every PATH entry counts (#1756): a program's `getenv` finds the
+        // first, but bash and dash search the last.
+        let entries = |paths: &[String]| {
+            let mut env = vec![named.clone()];
+            env.extend(paths.iter().map(|p| format!("PATH={p}")));
+            read_with(NO_PID, bin, &|_: u32| Some(env.clone()), &no_runner)
+        };
+        let shims_path = format!("{bin}:/usr/bin");
+        assert_eq!(entries(&["/usr/bin".to_string(), shims_path.clone()]), ShellRead::Outside, "the shims only in a second PATH entry");
+        assert_eq!(entries(&[shims_path.clone(), "/opt/homebrew/bin:/usr/bin".to_string()]), ShellRead::Outside, "a second PATH entry without the shims, which sh and bash search");
+        let split = vec![format!("PATH={shims_path}"), named.clone(), "PATH=/opt/homebrew/bin:/usr/bin".to_string()];
+        assert_eq!(read_with(NO_PID, bin, &|_: u32| Some(split.clone()), &no_runner), ShellRead::Outside, "the barrier's variable between two PATH entries");
+        assert_eq!(entries(&[shims_path.clone(), format!("{bin}:/bin")]), ShellRead::Behind, "every PATH entry starts with the shims");
+        // Every terminal the app spawns behind the barrier starts with its
+        // PATH, so the app's own shells read behind.
+        let r = repo();
+        let env = r.barrier.terminal_env(&r.path);
+        let spawned: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let shims = r.barrier.bin().to_string_lossy().into_owned();
+        assert_eq!(read_with(NO_PID, &shims, &|_: u32| Some(spawned.clone()), &no_runner), ShellRead::Behind);
+        let empty = r.barrier.terminal_env("");
+        let spawned: Vec<String> = empty.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        assert_eq!(read_with(NO_PID, &shims, &|_: u32| Some(spawned.clone()), &no_runner), ShellRead::Behind, "with no PATH to inherit");
+    }
+
+    /// The same, read from the OS: a process started with the barrier's
+    /// variable and its PATH reads behind, one started with the variable and
+    /// another folder ahead of the shims reads outside (#1751).
+    #[test]
+    fn a_process_with_the_shims_behind_another_folder_reads_outside() {
+        let bin = "/data/ship-nothing/ws-1";
+        let start = |path: String| Command::new("/bin/sleep").arg("30").env(BIN_ENV, bin).env("PATH", path).spawn().unwrap();
+        let mut held = start(format!("{bin}:/usr/bin:/bin"));
+        let mut reordered = start(format!("/opt/homebrew/bin:{bin}:/usr/bin:/bin"));
+        let behind = settle(&|| read_shell(held.id(), bin) == ShellRead::Behind);
+        let outside = settle(&|| read_shell(reordered.id(), bin) == ShellRead::Outside);
+        for child in [&mut held, &mut reordered] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(behind, "the shims first");
+        assert!(outside, "another folder ahead of the shims");
+    }
+
+    /// The setup runner is exactly `[/bin/sh, <runner>, -l]`, as the kernel
+    /// runs it through its `#!` line: not the runner's path as `argv[0]`
+    /// (`exec -a`), nor anywhere else among the arguments, nor a file of the
+    /// same name in another folder, nor other flags. Pure.
+    #[test]
+    fn the_runner_is_matched_by_its_exact_arguments() {
+        assert!(crate::workspace_setup::RUNNER.starts_with(&format!("#!{RUNNER_SHELL}\n")), "the runner's `#!` line names the shell matched");
+        let runner = Path::new("/data/octopush/setup-runner.sh");
+        let args = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert!(runs_runner(&args(&["/bin/sh", "/data/octopush/setup-runner.sh", "-l"]), runner));
+        for (other, why) in [
+            (&["/data/octopush/setup-runner.sh", "-i"][..], "the runner's path as argv[0] (exec -a)"),
+            (&["/data/octopush/setup-runner.sh", "/data/octopush/setup-runner.sh", "-l"][..], "argv[0] isn't the runner's shell"),
+            (&["/bin/zsh", "/data/octopush/setup-runner.sh", "-l"][..], "another shell"),
+            (&["tail", "/data/octopush/setup-runner.sh", "-f"][..], "another program reading the runner"),
+            (&["/bin/sh", "/data/octopush/setup-runner.sh"][..], "without -l"),
+            (&["/bin/sh", "/data/octopush/setup-runner.sh", "-l", "-x"][..], "with more arguments"),
+            (&["/bin/sh", "-c", ":", "/data/octopush/setup-runner.sh", "-l"][..], "the runner's path later among the arguments"),
+            (&["/bin/sh", "/elsewhere/setup-runner.sh", "-l"][..], "the same file name in another folder"),
+            (&["/bin/sh", "setup-runner.sh", "-l"][..], "the file name alone"),
+            (&[][..], "no arguments"),
+        ] {
+            assert!(!runs_runner(&args(other), runner), "{why}");
+        }
+    }
+
+    /// The runner is matched by its executable too (#1742): `argv[0]` is the
+    /// caller's choice, so another program started as `exec -a /bin/sh
+    /// <program> <runner> -l` isn't the runner, nor a process whose
+    /// executable or arguments the OS doesn't show. `/bin/sh` is matched
+    /// with its links resolved.
+    #[test]
+    fn the_runner_is_matched_by_its_executable_too() {
+        let runner = Path::new("/data/octopush/setup-runner.sh");
+        let shells = vec![PathBuf::from("/usr/bin/dash")];
+        let args = Some(["/bin/sh", "/data/octopush/setup-runner.sh", "-l"].map(String::from).to_vec());
+        let image = |exe: Option<&str>| Image { exe: exe.map(PathBuf::from), args: args.clone(), env: None };
+        assert!(image(Some("/usr/bin/dash")).is_runner(runner, &shells));
+        assert!(!image(Some("/usr/bin/python3")).is_runner(runner, &shells), "another program named /bin/sh (exec -a)");
+        assert!(!image(None).is_runner(runner, &shells), "an executable the OS doesn't show");
+        assert!(!Image { args: None, ..image(Some("/usr/bin/dash")) }.is_runner(runner, &shells), "arguments the OS doesn't show");
+        assert!(runner_shells().contains(&std::fs::canonicalize(RUNNER_SHELL).unwrap()), "/bin/sh, links resolved");
+    }
+
+    /// #1786: a terminal's shell is named from what the OS says its process
+    /// runs, never from what the app asked for: its executable, `argv[0]`
+    /// telling `sh` from the bash (macOS's `/bin/sh`) or zsh that runs as
+    /// it. The setup runner and the login wrapper aren't a shell yet, nor is
+    /// a program that is no shell, or one the OS doesn't show.
+    #[test]
+    fn a_terminals_shell_is_named_from_what_it_runs() {
+        let runner = Path::new("/data/octopush/setup-runner.sh");
+        let shells = vec![PathBuf::from("/bin/bash")];
+        let root = Path::new("/data/octopush/ship-nothing");
+        let image = |exe: Option<&str>, args: &[&str]| Image {
+            exe: exe.map(PathBuf::from),
+            args: Some(args.iter().map(|a| a.to_string()).collect()),
+            env: None,
+        };
+        let kind = |img: Image| shell_kind(&img, runner, &shells, root);
+        assert_eq!(kind(image(Some("/bin/zsh"), &["/bin/zsh", "-l"])), Some("zsh"));
+        assert_eq!(kind(image(Some("/bin/bash"), &["/bin/bash", "-l"])), Some("bash"));
+        assert_eq!(kind(image(Some("/opt/homebrew/bin/bash"), &["-bash"])), Some("bash"), "a login shell's `-` dropped");
+        assert_eq!(kind(image(Some("/opt/homebrew/bin/fish"), &["/opt/homebrew/bin/fish", "-l"])), Some("fish"));
+        assert_eq!(kind(image(Some("/bin/ksh"), &["/bin/ksh", "-l"])), Some("ksh"));
+        assert_eq!(kind(image(Some("/bin/tcsh"), &["/bin/tcsh", "-l"])), Some("tcsh"));
+        assert_eq!(kind(image(Some("/usr/bin/dash"), &["/bin/sh", "-l"])), Some("dash"), "Linux's /bin/sh");
+        // macOS's /bin/sh re-execs the shell it selects, argv kept.
+        assert_eq!(kind(image(Some("/bin/bash"), &["/bin/sh", "-l"])), Some("sh"), "bash as sh");
+        assert_eq!(kind(image(Some("/bin/zsh"), &["/bin/sh", "-l"])), Some("sh"), "zsh as sh reads no ZDOTDIR file");
+        assert_eq!(kind(image(Some("/bin/zsh"), &["ksh", "-l"])), Some("ksh"), "zsh as ksh");
+        assert_eq!(kind(image(Some("/usr/bin/python3"), &["/usr/bin/python3", "/usr/local/bin/xonsh", "-l"])), Some("xonsh"), "a shell that is a script");
+        // What the app asked for doesn't count: argv[0] alone names nothing.
+        assert_eq!(kind(image(Some("/usr/bin/tmux"), &["zsh", "-l"])), None, "no shell");
+        assert_eq!(kind(image(Some("/bin/sleep"), &["/bin/sleep", "100"])), None, "no shell");
+        assert_eq!(kind(image(None, &["/bin/zsh", "-l"])), None, "an executable the OS doesn't show");
+        assert_eq!(kind(Image { exe: Some(PathBuf::from("/bin/zsh")), args: None, env: None }), Some("zsh"), "arguments the OS doesn't show");
+        // The setup runner, still leading its terminal, isn't a shell yet.
+        assert_eq!(kind(image(Some("/bin/bash"), &["/bin/sh", "/data/octopush/setup-runner.sh", "-l"])), None, "the runner");
+        // Nor the login wrapper, which hands over to the real shell.
+        let wrapper = "/data/octopush/ship-nothing/shell-ab12/login";
+        assert_eq!(kind(image(Some("/bin/bash"), &["/bin/sh", wrapper, "-l"])), None, "the wrapper, through its #! line");
+        assert_eq!(kind(image(Some("/bin/bash"), &[wrapper, "-l"])), None, "the wrapper, on its own");
+        assert_eq!(kind(image(Some("/bin/bash"), &["/bin/sh", "/elsewhere/shell-ab12/login", "-l"])), Some("sh"), "another folder's login");
+        assert_eq!(kind(image(Some("/bin/bash"), &["/bin/sh", "/data/octopush/ship-nothing/ws-ab12/login", "-l"])), Some("sh"), "not a wrapper folder");
+    }
+
+    /// #1786: the sweep names a terminal's shell to its pane once per shell
+    /// process, and only one the barrier has no wrapper for: a zsh is named
+    /// (so not asked again) but not told. A process that isn't a shell yet
+    /// is asked again. A new shell, a reattach, or a terminal forgotten,
+    /// names it again.
+    #[test]
+    fn an_unwrapped_shell_is_named_once_per_shell() {
+        let bin = "/data/ship-nothing/ws-1";
+        let env: HashMap<String, String> = [(BIN_ENV.to_string(), bin.to_string())].into();
+        let asked = std::cell::Cell::new(0);
+        let fish = |_: u32| {
+            asked.set(asked.get() + 1);
+            Some("fish")
+        };
+        let mut ledger = Ledger::default();
+        ledger.spawned("term-1", &env, NO_PID, None);
+        assert_eq!(ledger.unwrapped("term-1", None, fish), None, "no process named");
+        assert_eq!(ledger.unwrapped("term-1", Some(NO_PID), |_| None), None, "not a shell yet");
+        assert_eq!(ledger.unwrapped("term-1", Some(NO_PID), fish), Some("fish"), "named once it is a shell");
+        for _ in 0..5 {
+            assert_eq!(ledger.unwrapped("term-1", Some(NO_PID), fish), None, "once per shell");
+        }
+        assert_eq!(asked.get(), 1, "a shell named isn't read again");
+        assert_eq!(ledger.unwrapped("term-1", Some(NO_PID - 1), fish), Some("fish"), "another shell process");
+        ledger.reattached("term-1");
+        assert_eq!(ledger.unwrapped("term-1", Some(NO_PID - 1), fish), Some("fish"), "a reattach names it again");
+        ledger.restarted("term-1", &env, NO_PID - 1, None);
+        assert_eq!(ledger.unwrapped("term-1", Some(NO_PID - 1), fish), Some("fish"), "a restart names it again");
+        ledger.forget("term-1");
+        assert_eq!(ledger.unwrapped("term-1", Some(NO_PID - 1), fish), Some("fish"), "a forgotten terminal is named again");
+
+        // zsh's files, and bash's, sh's and dash's through the login
+        // wrapper (#1788), put the shims back: named, never told.
+        for (i, shell) in WRAPPED_SHELLS.iter().copied().enumerate() {
+            let id = format!("term-w{i}");
+            assert_eq!(ledger.unwrapped(&id, Some(NO_PID), |_| Some(shell)), None, "{shell} is wrapped");
+            assert_eq!(ledger.unwrapped(&id, Some(NO_PID), fish), None, "{shell}: named already, not read again");
+        }
+        assert_eq!(ledger.unwrapped("term-ksh", Some(NO_PID), |_| Some("ksh")), Some("ksh"), "ksh has no wrapper");
+    }
+
+    /// What a process runs reads back from the OS while it runs it, and
+    /// stops reading so once it execs another program: the setup runner
+    /// handing over to the login shell, or an exec typed into it. Only the
+    /// runner itself, leading its session, is the setup runner: not the
+    /// same arguments in a process that doesn't lead its session, not a
+    /// session leader that names the runner's path elsewhere in its
+    /// arguments, not another folder's file of the same name. A
+    /// `KERN_PROCARGS2` buffer parses to the executable and its arguments.
+    #[test]
+    fn what_a_process_runs_reads_back_until_it_execs() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(crate::workspace_setup::RUNNER_FILE);
+        let file_arg = file.to_string_lossy().into_owned();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("exec-now");
+        // Each process says it runs what it was started with by leaving a
+        // file named after its pid, so no read races its exec (#1760).
+        let signal = format!(": > '{}/started-'$$", dir.path().display());
+        std::fs::write(&file, format!("#!/bin/sh\n{signal}\nwhile [ ! -e '{}' ]; do /bin/sleep 0.05; done\nexec /bin/sleep 30\n", marker.display())).unwrap();
+        // Each leads its session, as the PTY daemon's shells do.
+        let lead = |cmd: &mut Command| {
+            // SAFETY: setsid is async-signal-safe.
+            unsafe {
+                cmd.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+            }
+            cmd.spawn().unwrap()
+        };
+        // As the kernel runs it through its `#!` line (and without exec'ing
+        // a file just written, which another test's fork can hold open).
+        let mut runner = lead(Command::new("/bin/sh").arg(&file).arg("-l"));
+        let mut follower = Command::new("/bin/sh").arg(&file).arg("-l").spawn().unwrap();
+        let looping = format!("{signal}; while :; do /bin/sleep 0.05; done");
+        let looping = looping.as_str();
+        let mut named = lead(Command::new("/bin/sh").arg0(&file).arg("-c").arg(looping));
+        let mut later = lead(Command::new("/bin/sh").arg("-c").arg(looping).arg(&file).arg("-l"));
+        let pid = runner.id();
+        // Read once each has signalled, and its arguments are what it was
+        // started with.
+        let signalled = |pid: u32| settle(&|| dir.path().join(format!("started-{pid}")).exists());
+        let started = |pid: u32, want: &[&str]| signalled(pid) && settle(&|| image_of(pid).args.is_some_and(|a| a == want));
+        let reads_as = |pid: u32, runner: &Path| is_runner(pid, &image_of(pid), runner);
+        let runs = signalled(pid) && settle(&|| reads_as(pid, &file));
+        let other = reads_as(pid, &elsewhere.path().join(crate::workspace_setup::RUNNER_FILE));
+        let ready = started(follower.id(), &["/bin/sh", file_arg.as_str(), "-l"])
+            && started(named.id(), &[file_arg.as_str(), "-c", looping])
+            && started(later.id(), &["/bin/sh", "-c", looping, file_arg.as_str(), "-l"]);
+        let follows = reads_as(follower.id(), &file);
+        let as_argv0 = reads_as(named.id(), &file);
+        let later_on = reads_as(later.id(), &file);
+        let leaders = [named.id(), later.id()].iter().all(|p| session_of(*p) == Some(*p));
+        std::fs::write(&marker, "").unwrap();
+        let handed_over = settle(&|| !reads_as(pid, &file));
+        for child in [&mut runner, &mut follower, &mut named, &mut later] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(runs, "the runner, leading its session, reads as the runner");
+        assert!(!other, "another folder's file of the same name doesn't match");
+        assert!(ready, "each runs what it was started with");
+        assert!(!follows, "the runner's arguments, not leading its session");
+        assert!(leaders, "the other processes lead their sessions");
+        assert!(!as_argv0, "a session leader named after the runner (exec -a)");
+        assert!(!later_on, "a session leader with the runner's path later among its arguments");
+        assert!(handed_over, "after its exec it runs another program");
+        let buf = procbuf(2, "/bin/sh", "sh\0/data/octopush/setup-runner.sh\0A=1\0\0");
+        assert_eq!(
+            procargs_args(&buf),
+            Some(vec!["/bin/sh".to_string(), "sh".to_string(), "/data/octopush/setup-runner.sh".to_string()])
+        );
+    }
+
+    /// The app's own setup terminal isn't restarted while it is still the
+    /// setup runner (#1725): a restart would kill its script and start a
+    /// plain login shell that never runs it again. It is judged once the
+    /// runner hands over to the login shell. One from before the posture
+    /// changed is restarted as any other. And the warning that the app's
+    /// own shell is restarted is logged once per restart, however many
+    /// times it is asked before the restart happens.
+    #[test]
+    fn the_apps_setup_terminal_is_judged_once_its_script_ends() {
+        let bin = "/data/ship-nothing/ws-1";
+        let env: HashMap<String, String> = [(BIN_ENV.to_string(), bin.to_string())].into();
+        let setup = |_: u32, _: &str| ShellRead::Setup;
+        let outside = |_: u32, _: &str| ShellRead::Outside;
+        let runner_path = crate::workspace_setup::runner_path();
+        let runner = runner_path.to_str();
+        let mut ledger = Ledger::default();
+        ledger.spawned("setup-1", &env, NO_PID, runner);
+        for _ in 0..20 {
+            assert!(!ledger.must_restart("setup-1", Some(NO_PID), bin, setup), "its script may be running");
+        }
+        assert!(!ledger.warned.lock().contains("setup-1"), "nothing to warn about yet");
+        assert!(ledger.spared.lock().contains("setup-1"), "the spare warned about, once");
+        assert!(Ledger::default().must_restart("setup-1", Some(NO_PID), bin, setup), "one from before the posture");
+        // Only the app's own shell spawned as the runner, behind this same
+        // barrier, while it holds the terminal, is spared: a terminal the
+        // app started another shell in reads as the runner only once an
+        // exec runs it, before or after the first read.
+        let elsewhere_runner = Path::new("/elsewhere").join(crate::workspace_setup::RUNNER_FILE);
+        for (shell, why) in [(None, "the login shell"), (Some("/bin/sh"), "another shell"), (elsewhere_runner.to_str(), "another folder's runner")] {
+            let mut plain = Ledger::default();
+            plain.spawned("setup-1", &env, NO_PID, shell);
+            assert!(plain.must_restart("setup-1", Some(NO_PID), bin, setup), "{why}: not spawned as the runner");
+            assert!(plain.spared.lock().is_empty(), "{why}: not spared");
+        }
+        let other: HashMap<String, String> = [(BIN_ENV.to_string(), "/data/ship-nothing/ws-2".to_string())].into();
+        let mut elsewhere = Ledger::default();
+        elsewhere.spawned("setup-1", &other, NO_PID, runner);
+        assert!(elsewhere.must_restart("setup-1", Some(NO_PID), bin, setup), "recorded under another barrier");
+        let mut replaced = Ledger::default();
+        replaced.spawned("setup-1", &env, NO_PID, runner);
+        assert!(replaced.must_restart("setup-1", Some(NO_PID + 7), bin, setup), "its recorded shell no longer holds the terminal");
+        // A leader that isn't the runner (an exec that set the setup
+        // script's variable and dropped the barrier's) is judged at once.
+        let script = format!("{}=sleep 600", crate::workspace_setup::SCRIPT_ENV);
+        let exec_env = |_: u32| -> Option<Vec<String>> { Some(vec!["HOME=/h".to_string(), script.clone()]) };
+        let exec_read = |p: u32, b: &str| read_with(p, b, &exec_env, &|_: u32| false);
+        let mut execed = Ledger::default();
+        execed.spawned("setup-1", &env, NO_PID, runner);
+        assert!(execed.must_restart("setup-1", Some(NO_PID), bin, exec_read), "not the runner: judged at once");
+        // Spared as the runner, then read as anything else (it handed over),
+        // then as the runner again (an exec of the runner itself, dropping
+        // the barrier): never spared again, until a new shell is spawned.
+        let afters: [fn(u32, &str) -> ShellRead; 3] = [|_, _| ShellRead::Behind, |_, _| ShellRead::Outside, |_, _| ShellRead::Unknown];
+        for after in afters {
+            let mut reexec = Ledger::default();
+            reexec.spawned("setup-1", &env, NO_PID, runner);
+            assert!(!reexec.must_restart("setup-1", Some(NO_PID), bin, setup), "spared as the runner");
+            let _ = reexec.must_restart("setup-1", Some(NO_PID), bin, after);
+            assert!(reexec.must_restart("setup-1", Some(NO_PID), bin, setup), "the runner exec'd after the hand-over: judged at once");
+            reexec.spawned("setup-1", &env, NO_PID + 3, runner);
+            assert!(reexec.spared.lock().is_empty(), "a new shell clears the spare's warning");
+            assert!(!reexec.must_restart("setup-1", Some(NO_PID + 3), bin, setup), "a new shell is spared again");
+            assert!(reexec.spared.lock().contains("setup-1"), "and warned about again");
+            reexec.forget("setup-1");
+            assert!(reexec.handed_over.lock().is_empty(), "forgotten");
+        }
+        // Read once right after the spawn (#1742): the app's runner starts
+        // behind the barrier, so a first read that isn't the runner's ends
+        // the spare, though every later read is (an exec into the runner
+        // without the barrier's variable, before the sweep's first read).
+        let firsts: [fn(u32, &str) -> ShellRead; 3] = [|_, _| ShellRead::Behind, |_, _| ShellRead::Outside, |_, _| ShellRead::Unknown];
+        for first in firsts {
+            let mut early = Ledger::default();
+            early.spawned("setup-1", &env, NO_PID, runner);
+            // Another pid than the shell noted is neither read nor marked
+            // (#1751): not even under the noted shell's own pid.
+            early.first_read("setup-1", NO_PID + 9, |_, _| panic!("only the noted shell is read"));
+            assert!(early.handed_over.lock().is_empty(), "another pid: nothing marked");
+            assert!(!early.must_restart("setup-1", Some(NO_PID), bin, setup), "another pid's read: still spared");
+            early.spawned("setup-1", &env, NO_PID, runner);
+            early.first_read("setup-1", NO_PID, first);
+            assert!(early.must_restart("setup-1", Some(NO_PID), bin, setup), "re-exec'd into the runner before the sweep: judged");
+        }
+        let mut from_start = Ledger::default();
+        from_start.spawned("setup-1", &env, NO_PID, runner);
+        from_start.first_read("setup-1", NO_PID, setup);
+        assert!(!from_start.must_restart("setup-1", Some(NO_PID), bin, setup), "the runner from the first read on: spared");
+        let mut plain = Ledger::default();
+        plain.spawned("setup-1", &env, NO_PID, Some("/bin/sh"));
+        plain.first_read("setup-1", NO_PID, |_, _| panic!("only a shell spawned as the runner is read"));
+        // The script ended: the login shell reads outside, so it is
+        // restarted once, warned about once.
+        assert!(ledger.must_restart("setup-1", Some(NO_PID), bin, outside));
+        assert!(ledger.warned.lock().contains("setup-1"), "warned");
+        assert!(ledger.must_restart("setup-1", Some(NO_PID), bin, outside), "asked again before the restart");
+        ledger.restarted("setup-1", &env, NO_PID + 1, None);
+        assert!(!ledger.warned.lock().contains("setup-1"), "the restart clears the mark");
+        assert!(ledger.spared.lock().is_empty(), "and the spare's");
+        assert!(!ledger.must_restart("setup-1", Some(NO_PID + 1), bin, setup));
+        assert!(!ledger.must_restart("setup-1", Some(NO_PID + 1), bin, outside), "once per posture");
+    }
+
+    /// The OS doesn't show a process of another user's: it reads as
+    /// unknown, never as outside (macOS: launchd, root's).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_process_the_os_wont_show_reads_as_unknown() {
+        if image_of(1).env.is_some() {
+            return; // run as root, which reads every process
+        }
+        assert_eq!(read_shell(1, "/data/ship-nothing/ws-1"), ShellRead::Unknown);
+    }
+
+    /// The loop of #1713, as the sweep and every spawn or reattach ask it:
+    /// the OS never says how the terminal's shell started (its first
+    /// environment can't be read). Asked 20 times, the shell the app spawned
+    /// behind the barrier is never restarted, unless the OS says outright it
+    /// started outside (#1720: once), and one from before the posture
+    /// changed is restarted once; a spawn outside the barrier puts the
+    /// terminal back, so the next posture change restarts it once more.
+    #[test]
+    fn a_shell_the_os_cant_read_is_restarted_at_most_once_per_posture() {
+        let bin = "/data/ship-nothing/ws-1";
+        let env: HashMap<String, String> = [(BIN_ENV.to_string(), bin.to_string())].into();
+        let unknown = |_: u32, _: &str| ShellRead::Unknown;
+        let outside = |_: u32, _: &str| ShellRead::Outside;
+        // The sweep: each time the daemon names the shell that runs, and a
+        // restart puts a fresh one in its place.
+        let sweep = |ledger: &mut Ledger, pid: &mut u32, read: &dyn Fn(u32, &str) -> ShellRead| -> usize {
+            let mut restarts = 0;
+            for _ in 0..20 {
+                if ledger.must_restart("term-1", Some(*pid), bin, read) {
+                    restarts += 1;
+                    *pid += 1;
+                    ledger.restarted("term-1", &env, *pid, None);
+                }
+            }
+            restarts
+        };
+        // Spawned by the app behind the barrier ("Test this ticket").
+        let mut ledger = Ledger::default();
+        let mut pid = NO_PID;
+        ledger.spawned("term-1", &env, pid, None);
+        assert_eq!(sweep(&mut ledger, &mut pid, &unknown), 0, "the app's own shell");
+        let behind = |_: u32, _: &str| ShellRead::Behind;
+        assert_eq!(sweep(&mut ledger, &mut pid, &behind), 0);
+        // Its environment replaced (same pid): read, restarted once, and the
+        // restarted mark keeps it from looping.
+        let read_ours = std::cell::Cell::new(None);
+        let spy = |p: u32, b: &str| {
+            read_ours.set(Some(p));
+            outside(p, b)
+        };
+        assert_eq!(sweep(&mut ledger, &mut pid, &spy), 1, "the app's own shell, read outside: once");
+        assert_eq!(read_ours.get(), Some(pid), "the app's own shell is the one read");
+        assert_eq!(sweep(&mut ledger, &mut pid, &unknown), 0);
+        // From before the posture changed (or before the app restarted).
+        let mut ledger = Ledger::default();
+        assert_eq!(sweep(&mut ledger, &mut pid, &unknown), 1, "unreadable: once");
+        let mut ledger = Ledger::default();
+        assert_eq!(sweep(&mut ledger, &mut pid, &outside), 1, "outside: once, behind the barrier");
+        // Even if the daemon then names another process for it every time.
+        let mut renamed = 0;
+        for _ in 0..20 {
+            pid += 1;
+            if ledger.must_restart("term-1", Some(pid), bin, unknown) {
+                renamed += 1;
+            }
+        }
+        assert_eq!(renamed, 0, "never twice for one posture");
+        // A spawn outside the barrier (the mission delivered meanwhile) and
+        // the posture changes again: restarted once more.
+        ledger.spawned("term-1", &HashMap::new(), pid, None);
+        assert_eq!(sweep(&mut ledger, &mut pid, &outside), 1, "the next posture change");
+        // A shell that reads behind the barrier is never restarted.
+        let behind = |_: u32, _: &str| ShellRead::Behind;
+        assert_eq!(sweep(&mut Ledger::default(), &mut pid, &behind), 0);
+        // Another workspace's barrier is another posture.
+        assert!(ledger.must_restart("term-1", Some(pid), "/data/ship-nothing/ws-2", outside));
+        ledger.forget("term-1");
+        assert!(ledger.must_restart("term-1", Some(pid), bin, unknown), "a deleted terminal is forgotten");
+    }
+
+    /// The daemon names a terminal by its shell, and the shell is judged,
+    /// never a job typed into it (#1713): here the process named is a
+    /// short-lived foreground job started without the barrier's variable
+    /// (as a shell's startup runs `jenv rehash`), in the session of a shell
+    /// that started behind the barrier. While the job runs and once it has
+    /// ended, the shell is left alone, by the ledger and by the OS alike;
+    /// without either, it is restarted at most once. The job runs until the
+    /// test ends it: one that ended on a timer could end before the reads
+    /// that need it running, on a loaded runner (#1742).
+    #[test]
+    fn a_foreground_job_without_the_barrier_never_restarts_its_shell() {
+        use std::os::unix::process::CommandExt;
+        let bin = "/data/ship-nothing/ws-1";
+        let env: HashMap<String, String> = [(BIN_ENV.to_string(), bin.to_string())].into();
+        let mut shell = Command::new("/bin/sh");
+        shell
+            .arg("-c")
+            .arg(format!("/usr/bin/env -u {BIN_ENV} /bin/sleep 120 & echo $!; wait; /bin/sleep 30"))
+            .env(BIN_ENV, bin)
+            .env("PATH", format!("{bin}:/usr/bin:/bin"))
+            .stdout(std::process::Stdio::piped());
+        // SAFETY: setsid is async-signal-safe; the shell leads its session,
+        // as the PTY daemon's do.
+        unsafe {
+            shell.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+        }
+        let mut shell = shell.spawn().unwrap();
+        let leader = shell.id();
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(shell.stdout.take().unwrap()), &mut line).unwrap();
+        let job: u32 = line.trim().parse().unwrap();
+        assert!(settle(&|| read_shell(job, bin) == ShellRead::Outside), "the job alone reads as outside");
+        assert!(settle(&|| started_behind(leader, bin)), "the shell started behind the barrier");
+        assert_eq!(session_of(job), Some(leader));
+        // While the job runs.
+        let mut ours = Ledger::default();
+        ours.spawned("term-1", &env, leader, None);
+        assert!(!ours.must_restart("term-1", Some(job), bin, read_shell), "the app's own shell");
+        assert!(settle(&|| !Ledger::default().must_restart("term-1", Some(job), bin, read_shell)), "the shell read, not the job");
+        // Once it has ended, the daemon still naming it. The shell's `wait`
+        // reaps it.
+        let pid = libc::pid_t::try_from(job).unwrap();
+        // SAFETY: kill only signals; `job` is this test's own grandchild,
+        // still running in the shell's session (asserted above).
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        assert!(settle(&|| session_of(job).is_none()), "the job ends");
+        assert!(!ours.must_restart("term-1", Some(job), bin, read_shell), "the app's own shell holds the terminal");
+        let mut fresh = Ledger::default();
+        let mut restarts = 0;
+        for _ in 0..20 {
+            if fresh.must_restart("term-1", Some(job), bin, read_shell) {
+                restarts += 1;
+                fresh.restarted("term-1", &env, NO_PID, None);
+            }
+        }
+        assert_eq!(restarts, 1, "a gone process is unknown: restarted once at most");
+        let _ = shell.kill();
+        let _ = shell.wait();
+    }
+
+    /// The app's own shell holds its terminal only while it leads its
+    /// session (#1720): once it has ended it loses its trust, and a process
+    /// the daemon names in another session doesn't inherit it.
+    #[test]
+    fn a_recorded_shell_holds_its_terminal_only_while_it_leads_its_session() {
+        use std::os::unix::process::CommandExt;
+        let mut shell = Command::new("/bin/sleep");
+        shell.arg("30");
+        // SAFETY: setsid is async-signal-safe; the shell leads its session,
+        // as the PTY daemon's do.
+        unsafe {
+            shell.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+        }
+        let mut shell = shell.spawn().unwrap();
+        let ours = shell.id();
+        assert!(settle(&|| session_of(ours) == Some(ours)), "the shell leads its session");
+        // This test's own process runs in another session.
+        let elsewhere = std::process::id();
+        assert_ne!(session_of(elsewhere), Some(ours));
+        assert!(Ledger::holds(ours, Some(ours)));
+        assert!(Ledger::holds(ours, Some(NO_PID)), "a job that ended");
+        assert!(!Ledger::holds(ours, Some(elsewhere)), "a process in another session doesn't inherit its trust");
+        let _ = shell.kill();
+        let _ = shell.wait();
+        assert_eq!(session_of(ours), None, "the shell has ended");
+        assert!(!Ledger::holds(ours, Some(NO_PID)), "an ended shell loses its trust");
+        assert!(!Ledger::holds(ours, None), "an ended shell loses its trust");
+        assert!(!Ledger::holds(ours, Some(elsewhere)));
     }
 
     /// A terminal opened before its mission came to ship nothing (#1275) is
@@ -1899,17 +4013,8 @@ mod tests {
         let old = client.spawn("term-1", sub.to_str().unwrap(), &HashMap::new(), Some("/bin/sh"), 24, 80).unwrap();
         // The daemon names the shell as it forks it: wait until it runs there.
         // A busy CI runner can take seconds to get there (#1409), so the
-        // ceiling is generous and each wait is asserted where it ends.
-        let settle = |done: &dyn Fn() -> bool| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-            while !done() {
-                if std::time::Instant::now() >= deadline {
-                    return false;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            true
-        };
+        // ceiling is generous (`settle`) and each wait is asserted where it
+        // ends.
         assert!(
             settle(&|| crate::talk_shell::process_cwd(old).is_some_and(|c| std::fs::canonicalize(c).ok().as_deref() == Some(sub.as_path()))),
             "the old shell never settled in {}",
@@ -1919,25 +4024,41 @@ mod tests {
         let bin = r.barrier.bin().to_string_lossy().into_owned();
         assert!(!started_behind(old, &bin));
         let ws = r.ws.to_string_lossy().into_owned();
-        assert_eq!(restart_unheld(&client, "term-1", &HashMap::new(), &ws, Some("/bin/sh")).unwrap(), None, "a workspace that delivers");
-        let (pid, cwd) = restart_unheld(&client, "term-1", &env, &ws, Some("/bin/sh")).unwrap().expect("restarted");
+        let mut ledger = Ledger::default();
+        assert_eq!(
+            restart_unheld(&client, &mut ledger, "term-1", &HashMap::new(), &ws, Some("/bin/sh"), read_shell).unwrap(),
+            None,
+            "a workspace that delivers"
+        );
+        let (pid, cwd) = restart_unheld(&client, &mut ledger, "term-1", &env, &ws, Some("/bin/sh"), read_shell).unwrap().expect("restarted");
         assert_ne!(pid, old);
         assert_eq!(std::fs::canonicalize(&cwd).unwrap(), sub, "where the old shell sat");
         assert!(settle(&|| started_behind(pid, &bin)), "the new shell starts behind the barrier");
-        // The OS can fail to say how a shell started for a moment, even after
-        // it said so once (#1490), and `started_behind` reads that as "not
-        // behind". So the shell behind the barrier is asked about without
-        // restarting it, until the answer settles, and it must still be the
-        // very shell that runs, so a terminal that went away doesn't pass.
         let still_runs = || client.list_terminals().unwrap().into_iter().any(|t| t.id == "term-1" && t.running && t.pid == Some(pid));
-        assert!(
-            settle(&|| still_runs() && unheld_cwd(&client, "term-1", &env, &ws).unwrap().is_none()),
-            "a shell behind the barrier is left where it is"
-        );
+        // The loop of #1713: the OS can fail to say how a shell started (for
+        // a moment, #1490, or for good), and the app asks every 2 seconds.
+        // The shell the app put behind the barrier is its own, so no answer
+        // restarts it, sweep after sweep.
+        let unknown = |_: u32, _: &str| ShellRead::Unknown;
+        for _ in 0..10 {
+            assert_eq!(restart_unheld(&client, &mut ledger, "term-1", &env, &ws, Some("/bin/sh"), unknown).unwrap(), None);
+            assert_eq!(restart_unheld(&client, &mut ledger, "term-1", &env, &ws, Some("/bin/sh"), read_shell).unwrap(), None);
+        }
         assert!(still_runs(), "a shell behind the barrier stays");
+        // After the app restarts it knows none of its shells: one the OS
+        // can't say about is restarted once, and only once.
+        let mut fresh = Ledger::default();
+        let (again, _) = restart_unheld(&client, &mut fresh, "term-1", &env, &ws, Some("/bin/sh"), unknown).unwrap().expect("restarted once");
+        for _ in 0..10 {
+            assert_eq!(restart_unheld(&client, &mut fresh, "term-1", &env, &ws, Some("/bin/sh"), unknown).unwrap(), None);
+        }
+        assert!(client.list_terminals().unwrap().into_iter().any(|t| t.id == "term-1" && t.running && t.pid == Some(again)));
         // The app's own path takes it from there.
         let commands = include_str!("commands.rs");
         assert!(commands.contains("state.pty.lock().restart_or_attach("));
+        assert!(commands.contains("let pty = state.pty.lock();\n    if !pty.must_restart(&t.id, t.pid, bin) {"), "the sweep asks the same ledger");
+        assert!(commands.contains("pty.tell_unwrapped(app.clone(), &t.id, t.pid);"), "and names a shell it leaves to its pane (#1786)");
+        assert_eq!(commands.matches("state.pty.lock().restart_judged(").count(), 2, "and its verdict stands for both kinds of terminal");
         assert!(include_str!("lib.rs").contains("crate::commands::restart_unheld_terminals(&handle);"));
         let _ = client.remove("term-1");
     }
@@ -2163,5 +4284,994 @@ mod tests {
             let rc = if how == "login" { "" } else { "1" };
             assert_eq!(last, format!("{}|unset|unset|unset|1|{rc}", r.barrier.bin.display()), "{how}: {text}");
         }
+    }
+
+    /// A terminal's report as its shell prints it ([`zsh_finish`]).
+    fn report_seq(nonce: &str, body: &str) -> String {
+        format!("\x1b]6973;barrier={nonce}:{body}\x07")
+    }
+
+    /// The PTY reader's scanner (#1787): a report reads whole or split
+    /// across chunks anywhere, one byte at a time included; one with another
+    /// nonce or another pid (a zsh started inside the terminal's shell), or
+    /// that doesn't read, is skipped, a report without the pid included;
+    /// only the first with the scanner's nonce and pid counts, so a program
+    /// that prints one later can't overturn it; an unfinished sequence
+    /// longer than any report isn't kept. Pure.
+    #[test]
+    fn a_terminals_report_is_scanned_once_whatever_the_chunks() {
+        let good = report_seq("n0", "7:1:0:1:1:1");
+        let r = ReportScanner::new("n0", 7).feed(format!("prompt$ {good}more").as_bytes()).expect("whole");
+        assert_eq!((r.pid, r.missing()), (7, None));
+        assert!(r.push_held());
+        let text = format!("hello{good}");
+        for cut in 0..text.len() {
+            let mut s = ReportScanner::new("n0", 7);
+            let (a, b) = text.as_bytes().split_at(cut);
+            let got = s.feed(a).or_else(|| s.feed(b));
+            assert!(got.is_some(), "split at {cut}");
+        }
+        let mut s = ReportScanner::new("n0", 7);
+        assert_eq!(text.bytes().filter(|b| s.feed(&[*b]).is_some()).count(), 1, "one byte at a time");
+        // Another nonce is skipped, in the same chunk as this one's.
+        let mut s = ReportScanner::new("n0", 7);
+        assert!(s.feed(report_seq("n1", "7:1:0:1:1:1").as_bytes()).is_none(), "another nonce");
+        let fell = s.feed(format!("{}{}", report_seq("n1", "7:1:0:1:1:1"), report_seq("n0", "7:0:2:1:0:1")).as_bytes()).expect("this nonce's");
+        assert_eq!(fell.missing().as_deref(), Some("its PATH doesn't start with the shims, 2 tokens are still set and git's push rewrite is missing"));
+        assert!(!fell.push_held(), "neither the shims nor the rewrite");
+        assert!(s.feed(good.as_bytes()).is_none(), "a second report is ignored");
+        // Another pid, this nonce (a zsh started inside the shell): skipped,
+        // and the shell's own still reads after it, in the same chunk too.
+        let mut s = ReportScanner::new("n0", 7);
+        assert!(s.feed(report_seq("n0", "8:1:0:1:1:1").as_bytes()).is_none(), "another pid");
+        let own = s.feed(format!("{}{}", report_seq("n0", "70:1:0:1:1:1"), report_seq("n0", "7:0:1:1:1:1")).as_bytes()).expect("the shell's own");
+        assert_eq!((own.pid, own.missing().as_deref()), (7, Some("its PATH doesn't start with the shims and 1 token is still set")));
+        // Ended by ST as well as BEL.
+        assert!(ReportScanner::new("n0", 7).feed(b"\x1b]6973;barrier=n0:7:1:0:1:1:1\x1b\\").is_some());
+        for body in ["7:1:0:1:1", "7:1:0:1:1:1:1", "7:2:0:1:1:1", "7:1:-1:1:1:1", "7:1:+1:1:1:1", "7:1::1:1:1", "+7:1:0:1:1:1", ":1:0:1:1:1", ""] {
+            assert!(ReportScanner::new("n0", 7).feed(report_seq("n0", body).as_bytes()).is_none(), "doesn't read: {body:?}");
+        }
+        // A report without the pid (this slice's first format) never reads,
+        // whatever its fields say.
+        assert!(ReportScanner::new("n0", 7).feed(report_seq("n0", "1:0:1:1:1").as_bytes()).is_none(), "no pid");
+        assert!(ReportScanner::new("n0", 1).feed(report_seq("n0", "1:0:1:1:1").as_bytes()).is_none(), "no pid, read as one");
+        assert!(ReportScanner::new("n0", 0).feed(report_seq("n0", "0:1:0:1:1:1").as_bytes()).is_none(), "pid 0 never matches");
+        assert!(ReportScanner::new("", 7).feed(report_seq("", "7:1:0:1:1:1").as_bytes()).is_none(), "an empty nonce never matches");
+        // The setup runner's exit report shares the OSC and is no report.
+        assert!(ReportScanner::new("n0", 7).feed(b"\x1b]6973;exit=0\x07").is_none());
+        // Oversized: not kept, and its end alone isn't a report.
+        let mut s = ReportScanner::new("n0", 7);
+        let mut long = b"\x1b]6973;barrier=n0:7:".to_vec();
+        long.resize(long.len() + REPORT_MAX, b'1');
+        assert!(s.feed(&long).is_none());
+        assert!(s.tail.is_empty(), "an unfinished sequence that long isn't kept");
+        assert!(s.feed(b":0:1:1:1\x07").is_none(), "its end alone");
+        assert!(s.feed(good.as_bytes()).is_some(), "a later whole report still reads");
+        let no_ssh = ReportScanner::new("n0", 7).feed(report_seq("n0", "7:0:0:1:1:0").as_bytes()).unwrap();
+        assert_eq!(no_ssh.missing().as_deref(), Some("its PATH doesn't start with the shims and GIT_SSH_COMMAND isn't the ssh shim"));
+        assert!(!no_ssh.push_held());
+        let rewrite_only = ReportScanner::new("n0", 7).feed(report_seq("n0", "7:0:0:1:1:1").as_bytes()).unwrap();
+        assert!(rewrite_only.push_held(), "the push rewrite and the ssh shim still refuse a push");
+    }
+
+    /// A barrier terminal's spawn environment with `nonce`.
+    fn proof_env(nonce: &str) -> HashMap<String, String> {
+        [(BIN_ENV.to_string(), "/data/ship-nothing/ws-1".to_string()), (NONCE_ENV.to_string(), nonce.to_string())].into()
+    }
+
+    /// What the OS shows of a shell that started with `nonce` and no longer
+    /// runs the setup runner.
+    fn shows(nonce: &str) -> impl Fn(u32) -> Seen + '_ {
+        move |_: u32| Seen { env: Some(vec!["HOME=/h".to_string(), format!("{NONCE_ENV}={nonce}")]), runner: Some(false) }
+    }
+
+    /// The report `body` of the shell [`NO_PID`] read for nonce `n1`.
+    fn n1_report(body: &str) -> TerminalReport {
+        ReportScanner::new("n1", NO_PID).feed(report_seq("n1", &format!("{NO_PID}:{body}")).as_bytes()).unwrap()
+    }
+
+    /// Each terminal's proof (#1787): its first report proves it or says it
+    /// fell, and nothing after overturns that; no report within the wait is
+    /// `Unproven`, which a later good report settles (`late`); an exec that
+    /// replaced the shell is `Replaced`, but only when its first environment
+    /// reads; a restart forgets the last shell's proof and a report of it;
+    /// a spawn without a nonce or outside a barrier expects none; a terminal
+    /// the daemon no longer runs isn't judged. Pure.
+    #[test]
+    fn a_terminals_proof_follows_its_first_report_or_its_silence() {
+        let all = |_: &str| true;
+        let wait_over = || std::time::Instant::now() + PROOF_WAIT + std::time::Duration::from_secs(1);
+        let note = |ledger: &Ledger, id: &str, nonce: &str, body: &str| reported(&ledger.proofs(), id, nonce, &n1_report(body));
+        // Proven, silently, and for good.
+        let mut ledger = Ledger::default();
+        ledger.spawned("t", &proof_env("n1"), NO_PID, None);
+        assert_eq!(ledger.proof("t"), Some(Proof::Waiting));
+        let proven = note(&ledger, "t", "n1", "1:0:1:1:1").expect("a note");
+        assert_eq!((proven.state, proven.late, proven.missing.clone()), ("proven", false, None));
+        assert_eq!(note(&ledger, "t", "n1", "0:3:0:0:0"), None, "a later report changes nothing");
+        assert!(ledger.judge_proofs(wait_over(), all, shows("n1")).is_empty());
+        assert_eq!(ledger.proof("t"), Some(Proof::Proven));
+        // Fell, and a later good report doesn't overturn it.
+        let mut ledger = Ledger::default();
+        ledger.spawned("t", &proof_env("n1"), NO_PID, None);
+        let fell = note(&ledger, "t", "n1", "0:1:1:1:1").expect("a note");
+        assert_eq!(fell.state, "fell");
+        assert_eq!(fell.missing.as_deref(), Some("its PATH doesn't start with the shims and 1 token is still set"));
+        assert!(fell.push_held, "the push rewrite and the ssh shim hold");
+        assert_eq!(note(&ledger, "t", "n1", "1:0:1:1:1"), None, "a forged good report later");
+        assert!(ledger.judge_proofs(wait_over(), all, shows("n1")).is_empty());
+        assert_eq!(ledger.proof("t"), Some(Proof::Fell));
+        // Unproven once the wait is over, once; then proven late. A report
+        // with its nonce from another process (a zsh started inside a shell
+        // that never unset it) proves nothing, before or after.
+        let nested = || {
+            let pid = NO_PID + 7;
+            ReportScanner::new("n1", pid).feed(report_seq("n1", &format!("{pid}:1:0:1:1:1")).as_bytes()).unwrap()
+        };
+        let mut ledger = Ledger::default();
+        ledger.spawned("t", &proof_env("n1"), NO_PID, None);
+        assert_eq!(reported(&ledger.proofs(), "t", "n1", &nested()), None, "another process's report");
+        assert!(ledger.judge_proofs(std::time::Instant::now(), all, shows("n1")).is_empty(), "still waiting");
+        let notes = ledger.judge_proofs(wait_over(), all, shows("n1"));
+        assert_eq!(notes.iter().map(|n| (n.id.as_str(), n.state)).collect::<Vec<_>>(), [("t", "unproven")]);
+        assert!(ledger.judge_proofs(wait_over(), all, shows("n1")).is_empty(), "said once");
+        assert_eq!(reported(&ledger.proofs(), "t", "n1", &nested()), None, "another process's report, late");
+        assert_eq!(ledger.proof("t"), Some(Proof::Unproven));
+        let late = note(&ledger, "t", "n1", "1:0:1:1:1").expect("a late report");
+        assert_eq!((late.state, late.late), ("proven", true));
+        // Replaced: its first environment reads without its nonce. Not when
+        // the OS doesn't show it, nor when it shows an empty one.
+        let mut ledger = Ledger::default();
+        ledger.spawned("t", &proof_env("n1"), NO_PID, None);
+        let _ = note(&ledger, "t", "n1", "1:0:1:1:1");
+        assert!(ledger.judge_proofs(wait_over(), all, |_: u32| Seen::default()).is_empty(), "an environment the OS doesn't show changes nothing");
+        assert!(ledger.judge_proofs(wait_over(), all, |_: u32| Seen { env: Some(vec![]), runner: None }).is_empty(), "nor an empty one");
+        assert_eq!(ledger.proof("t"), Some(Proof::Proven));
+        let notes = ledger.judge_proofs(std::time::Instant::now(), all, shows("n9"));
+        assert_eq!(notes.iter().map(|n| n.state).collect::<Vec<_>>(), ["replaced"]);
+        assert!(ledger.judge_proofs(std::time::Instant::now(), all, shows("n9")).is_empty(), "said once");
+        assert_eq!(note(&ledger, "t", "n1", "1:0:1:1:1"), None, "nothing after it was replaced");
+        // A terminal the daemon no longer runs isn't judged.
+        let mut ledger = Ledger::default();
+        ledger.spawned("t", &proof_env("n1"), NO_PID, None);
+        assert!(ledger.judge_proofs(wait_over(), |_: &str| false, shows("n9")).is_empty());
+        // A restart forgets the last shell's proof and its report.
+        ledger.restarted("t", &proof_env("n2"), NO_PID + 1, None);
+        assert_eq!(ledger.proof("t"), Some(Proof::Waiting));
+        assert_eq!(note(&ledger, "t", "n1", "1:0:1:1:1"), None, "the replaced shell's report");
+        // No nonce, no barrier, forgotten: nothing expected.
+        let no_nonce: HashMap<String, String> = [(BIN_ENV.to_string(), "/data/ship-nothing/ws-1".to_string())].into();
+        ledger.spawned("t", &no_nonce, NO_PID, None);
+        assert_eq!(ledger.proof("t"), None, "a spawn without a nonce");
+        ledger.spawned("t", &proof_env("n3"), NO_PID, None);
+        ledger.spawned("t", &HashMap::new(), NO_PID, None);
+        assert_eq!(ledger.proof("t"), None, "a spawn outside the barrier");
+        ledger.spawned("t", &proof_env("n3"), NO_PID, None);
+        ledger.forget("t");
+        assert_eq!(ledger.proof("t"), None, "forgotten");
+    }
+
+    /// A proof never restarts a terminal (#1787): whatever it says, `Fell`,
+    /// `Unproven` or `Replaced`, sweep after sweep, the ledger's verdict is
+    /// what the OS says of how the shell started, as before, so a shell
+    /// that started behind the barrier, or that the app spawned and the OS
+    /// can't read, is never restarted, and the one restart per posture
+    /// holds.
+    #[test]
+    fn a_proof_never_restarts_a_terminal() {
+        let bin = "/data/ship-nothing/ws-1";
+        let all = |_: &str| true;
+        let late = std::time::Instant::now() + PROOF_WAIT * 100;
+        for (how, body) in [("fell", Some("0:4:0:0:0")), ("unproven", None), ("replaced", Some("1:0:1:1:1"))] {
+            let mut ledger = Ledger::default();
+            ledger.spawned("t", &proof_env("n1"), NO_PID, None);
+            if let Some(body) = body {
+                let _ = reported(&ledger.proofs(), "t", "n1", &n1_report(body));
+            }
+            let seen = if how == "replaced" { shows("n9") } else { shows("n1") };
+            let notes = ledger.judge_proofs(late, all, &seen);
+            assert!(how == "fell" || notes.iter().any(|n| n.state == how), "{how}: {notes:?}");
+            let mut restarts = 0;
+            let reads: [fn(u32, &str) -> ShellRead; 2] = [|_, _| ShellRead::Behind, |_, _| ShellRead::Unknown];
+            for _ in 0..20 {
+                let _ = ledger.judge_proofs(late, all, &seen);
+                for read in reads {
+                    if ledger.must_restart("t", Some(NO_PID), bin, read) {
+                        restarts += 1;
+                    }
+                }
+            }
+            assert_eq!(restarts, 0, "{how}: a proof restarted the terminal");
+            assert!(ledger.restarted.is_empty() && ledger.warned.lock().is_empty(), "{how}: no restart noted or warned of");
+        }
+    }
+
+    /// The setup terminal (#1787): its runner leads the session while the
+    /// setup script runs, and the runner itself reports nothing, so its wait
+    /// begins only once the OS shows it no longer runs the runner (it handed
+    /// over to the login shell): a long setup is never called unproven, nor
+    /// one whose process the OS doesn't show. A login shell that reports
+    /// before the sweep sees the hand-over is proven all the same. Pure.
+    #[test]
+    fn a_setup_terminal_is_not_called_unproven_while_its_runner_leads() {
+        let all = |_: &str| true;
+        let runner = crate::workspace_setup::runner_path();
+        let nonce = format!("{NONCE_ENV}=n1");
+        let leads = |_: u32| Seen { env: Some(vec![nonce.clone()]), runner: Some(true) };
+        let unread = |_: u32| Seen { env: None, runner: None };
+        let hour = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+        let mut ledger = Ledger::default();
+        ledger.spawned("setup-1", &proof_env("n1"), NO_PID, runner.to_str());
+        assert!(ledger.judge_proofs(hour, all, leads).is_empty(), "its runner leads: an hour of setup");
+        assert!(ledger.judge_proofs(hour, all, unread).is_empty(), "what it runs can't be read: its wait doesn't begin");
+        assert_eq!(ledger.proof("setup-1"), Some(Proof::Waiting));
+        let at = std::time::Instant::now();
+        assert!(ledger.judge_proofs(at, all, shows("n1")).is_empty(), "handed over: its wait begins");
+        assert!(ledger.judge_proofs(at + PROOF_WAIT - std::time::Duration::from_secs(1), all, shows("n1")).is_empty());
+        let notes = ledger.judge_proofs(at + PROOF_WAIT, all, shows("n1"));
+        assert_eq!(notes.iter().map(|n| n.state).collect::<Vec<_>>(), ["unproven"]);
+        let mut quick = Ledger::default();
+        quick.spawned("setup-1", &proof_env("n1"), NO_PID, runner.to_str());
+        assert_eq!(reported(&quick.proofs(), "setup-1", "n1", &n1_report("1:0:1:1:1")).map(|n| n.state), Some("proven"));
+        assert!(quick.judge_proofs(hour, all, shows("n1")).is_empty());
+        // A Run terminal's wait begins at its spawn.
+        let mut run = Ledger::default();
+        run.spawned("term-1", &proof_env("n1"), NO_PID, None);
+        assert_eq!(run.judge_proofs(hour, all, leads).iter().map(|n| n.state).collect::<Vec<_>>(), ["unproven"]);
+    }
+
+    /// A shell reattached after the app restarted (#1787) is proven by the
+    /// nonce in its own first environment, from the report the daemon
+    /// replays; one already watched keeps its proof; one with no nonce to
+    /// match reads `Unproven` once its wait is over, never `Replaced`.
+    #[test]
+    fn a_reattached_shell_is_proven_by_its_own_nonce() {
+        let all = |_: &str| true;
+        let ledger = Ledger::default();
+        let env = Some(vec!["HOME=/h".to_string(), format!("{NONCE_ENV}=n1")]);
+        assert_eq!(ledger.rewatch("t", NO_PID, env), Some("n1".to_string()));
+        assert_eq!(reported(&ledger.proofs(), "t", "n1", &n1_report("1:0:1:1:1")).map(|n| n.state), Some("proven"));
+        assert_eq!(ledger.rewatch("t", NO_PID, None), Some("n1".to_string()), "already watched");
+        assert_eq!(ledger.proof("t"), Some(Proof::Proven));
+        let old = Ledger::default();
+        assert_eq!(old.rewatch("t", NO_PID, Some(vec!["HOME=/h".to_string()])), None, "a shell from before this build");
+        let plain = |_: u32| Seen { env: Some(vec!["HOME=/h".to_string()]), runner: Some(false) };
+        let at = std::time::Instant::now();
+        assert!(old.judge_proofs(at, all, plain).is_empty(), "its wait begins");
+        assert_eq!(old.judge_proofs(at + PROOF_WAIT, all, plain).iter().map(|n| n.state).collect::<Vec<_>>(), ["unproven"]);
+        let unread = Ledger::default();
+        assert_eq!(unread.rewatch("t", NO_PID, None), None);
+        assert!(unread.judge_proofs(at + PROOF_WAIT * 100, all, |_: u32| Seen::default()).is_empty(), "nothing read: no verdict");
+    }
+
+    /// A reattached shell whose report scrolled out of the daemon's replay
+    /// (#1787: a dev server printed more than the ring holds) is never
+    /// called unproven: its wait begins only once its reader saw the replay
+    /// reach back to the shell's start. Then a missing report was never
+    /// printed, and it reads `Unproven` as a fresh shell would. A reader
+    /// for another nonce changes nothing, and a replaced shell still reads
+    /// `Replaced`. Pure.
+    #[test]
+    fn a_reattached_shell_whose_report_left_the_replay_is_not_called_unproven() {
+        let all = |_: &str| true;
+        let env = Some(vec![format!("{NONCE_ENV}=n1")]);
+        let at = std::time::Instant::now();
+        let ledger = Ledger::default();
+        assert_eq!(ledger.rewatch("t", NO_PID, env.clone()), Some("n1".to_string()));
+        assert!(ledger.judge_proofs(at, all, shows("n1")).is_empty());
+        assert!(ledger.judge_proofs(at + PROOF_WAIT * 100, all, shows("n1")).is_empty(), "the replay lacks its start: no verdict");
+        assert_eq!(ledger.proof("t"), Some(Proof::Waiting));
+        replayed_whole(&ledger.proofs(), "t", "n2");
+        assert!(ledger.judge_proofs(at + PROOF_WAIT * 200, all, shows("n1")).is_empty(), "another nonce's reader changes nothing");
+        replayed_whole(&ledger.proofs(), "t", "n1");
+        let from = at + PROOF_WAIT * 300;
+        assert!(ledger.judge_proofs(from, all, shows("n1")).is_empty(), "replayed whole: its wait begins");
+        assert_eq!(ledger.judge_proofs(from + PROOF_WAIT, all, shows("n1")).iter().map(|n| n.state).collect::<Vec<_>>(), ["unproven"]);
+        let replaced = Ledger::default();
+        replaced.rewatch("t", NO_PID, env);
+        assert_eq!(replaced.judge_proofs(at, all, shows("n9")).iter().map(|n| n.state).collect::<Vec<_>>(), ["replaced"]);
+    }
+
+    /// A pane opened again on a shell already judged in the same app run
+    /// (#1787: closed and reopened, or first opened after the sweep judged
+    /// it) is told the verdict once more on the sweep's next pass, a fallen
+    /// shell with what it lacks, once per attachment; its report, read
+    /// again from the replay, changes nothing. A proven or still waiting
+    /// shell's new pane hears nothing, nor does a terminal the daemon no
+    /// longer runs, until it runs. Pure.
+    #[test]
+    fn a_reattached_pane_is_told_its_shells_verdict_again() {
+        let all = |_: &str| true;
+        let late = std::time::Instant::now() + PROOF_WAIT * 2;
+        let judged = |ledger: &Ledger, seen: &dyn Fn(u32) -> Seen| ledger.judge_proofs(late, all, seen);
+        let states = |notes: Vec<ProofNote>| notes.iter().map(|n| n.state).collect::<Vec<_>>();
+        // Fell: told again with what it lacks, and whether a push is held.
+        let mut ledger = Ledger::default();
+        ledger.spawned("t", &proof_env("n1"), NO_PID, None);
+        let fell = reported(&ledger.proofs(), "t", "n1", &n1_report("0:1:1:1:1")).expect("a note");
+        assert_eq!(fell.state, "fell");
+        assert!(judged(&ledger, &shows("n1")).is_empty(), "said once");
+        assert_eq!(ledger.rewatch("t", NO_PID, None), Some("n1".to_string()));
+        assert_eq!(reported(&ledger.proofs(), "t", "n1", &n1_report("0:1:1:1:1")), None, "the replayed report changes nothing");
+        assert_eq!(judged(&ledger, &shows("n1")), vec![fell.clone()], "the new pane is told");
+        assert!(judged(&ledger, &shows("n1")).is_empty(), "once per attachment");
+        ledger.rewatch("t", NO_PID, None);
+        assert!(ledger.judge_proofs(late, |_: &str| false, shows("n1")).is_empty(), "not while the daemon doesn't run it");
+        assert_eq!(judged(&ledger, &shows("n1")), vec![fell], "told once it runs");
+        // Unproven: told again.
+        let mut ledger = Ledger::default();
+        ledger.spawned("t", &proof_env("n1"), NO_PID, None);
+        assert_eq!(states(judged(&ledger, &shows("n1"))), ["unproven"]);
+        ledger.rewatch("t", NO_PID, None);
+        assert_eq!(states(judged(&ledger, &shows("n1"))), ["unproven"]);
+        assert!(judged(&ledger, &shows("n1")).is_empty());
+        // Replaced: told again.
+        let mut ledger = Ledger::default();
+        ledger.spawned("t", &proof_env("n1"), NO_PID, None);
+        assert_eq!(states(judged(&ledger, &shows("n9"))), ["replaced"]);
+        ledger.rewatch("t", NO_PID, None);
+        assert_eq!(states(judged(&ledger, &shows("n9"))), ["replaced"]);
+        assert!(judged(&ledger, &shows("n9")).is_empty());
+        // Proven, or still waiting: nothing to tell.
+        let mut ledger = Ledger::default();
+        ledger.spawned("t", &proof_env("n1"), NO_PID, None);
+        ledger.spawned("w", &proof_env("n2"), NO_PID, None);
+        let _ = reported(&ledger.proofs(), "t", "n1", &n1_report("1:0:1:1:1"));
+        ledger.rewatch("t", NO_PID, None);
+        ledger.rewatch("w", NO_PID, None);
+        assert!(ledger.judge_proofs(std::time::Instant::now(), all, |_: u32| Seen::default()).is_empty());
+        assert_eq!(ledger.proof("w"), Some(Proof::Waiting));
+    }
+
+    /// A login zsh started through the barrier's files, interactive as a
+    /// terminal's is, with the user's own crafted files (#1787): it reports
+    /// once what it left, with its nonce and its own pid, and unsets the
+    /// nonce; the push rewrite and `GIT_SSH_COMMAND` are put back when a file
+    /// dropped them. A read-only PATH or token is left, reported (`Fell`),
+    /// and the shell goes on. A zsh whose files turn the rest off (`unsetopt
+    /// rcs`) or exec another program reports nothing (`Unproven`), and one
+    /// that isn't interactive (a setup script, a test command) never prints
+    /// a report.
+    #[test]
+    fn a_zsh_terminal_reports_what_its_startup_files_left() {
+        let Some(zsh) = ["/bin/zsh", "/usr/bin/zsh"].into_iter().map(Path::new).find(|p| p.exists()) else {
+            return;
+        };
+        let r = repo();
+        let bin = r.barrier.bin.display().to_string();
+        let probe = "print -r -- \"after|${PATH%%:*}|${GITHUB_TOKEN-unset}|${OCTOPUSH_SHIP_NOTHING_NONCE-unset}\"";
+        let run = |case: &str, zprofile: &str, interactive: bool| -> (Option<TerminalReport>, String) {
+            let mut args = vec!["-l"];
+            if interactive {
+                args.push("-i");
+            }
+            args.extend(["-c", probe]);
+            let (pid, out) = terminal(&r, case, &[(".zprofile", zprofile), (".zlogin", "export GITLAB_TOKEN=glpat_login\n")], zsh, &args);
+            let text = String::from_utf8_lossy(&out).into_owned();
+            (ReportScanner::new("n1", pid).feed(&out), text)
+        };
+        let reorders = "export PATH=/usr/bin:/bin:$PATH\nexport GITHUB_TOKEN=ghp_profile\nexport GIT_CONFIG_COUNT=0\nunset GIT_SSH_COMMAND GIT_ASKPASS\n";
+        let (report, text) = run("held", reorders, true);
+        let report = report.unwrap_or_else(|| panic!("no report: {text:?}"));
+        assert_eq!(report.missing(), None, "{text:?}");
+        assert!(text.lines().last().unwrap_or_default().ends_with(&format!("after|{bin}|unset|unset")), "{text:?}");
+        assert_eq!(text.matches("\x1b]6973;barrier=").count(), 1, "one report: {text:?}");
+        let (report, text) = run("script", reorders, false);
+        assert!(report.is_none() && !text.contains("\x1b]6973"), "not interactive: no report: {text:?}");
+        assert!(text.ends_with(&format!("after|{bin}|unset|unset\n")), "{text:?}");
+        // `path` too: zsh may still assign the array tied to a read-only PATH.
+        let readonly = "export PATH=/usr/bin:/bin:$PATH\nreadonly PATH path\ntypeset -rx GITHUB_TOKEN=ghp_profile\n";
+        let (report, text) = run("readonly", readonly, true);
+        let report = report.unwrap_or_else(|| panic!("no report: {text:?}"));
+        assert_eq!(report.missing().as_deref(), Some("its PATH doesn't start with the shims and 1 token is still set"), "{text:?}");
+        assert!(text.contains("after|/usr/bin|ghp_profile|unset"), "the shell goes on: {text:?}");
+        let (report, text) = run("rcs", "unsetopt rcs\n", true);
+        assert!(report.is_none(), "unsetopt rcs: no report: {text:?}");
+        let (report, text) = run("exec", "exec /bin/sh -c 'echo exec-ran'\n", true);
+        assert!(report.is_none() && text.contains("exec-ran") && !text.contains("after|"), "exec: no report: {text:?}");
+    }
+
+    /// Start `shell` with `args` as a barrier terminal of `r` would be, with
+    /// nonce `n1`, its home holding `files`, and return its pid and output.
+    fn terminal(r: &Repo, case: &str, files: &[(&str, &str)], shell: &Path, args: &[&str]) -> (u32, Vec<u8>) {
+        let home = r.ws.parent().unwrap().join(format!("home-{case}"));
+        std::fs::create_dir_all(&home).unwrap();
+        for (name, text) in files {
+            std::fs::write(home.join(name), text).unwrap();
+        }
+        let child = Command::new(shell)
+            .args(args)
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .envs(r.barrier.terminal_env("/usr/bin:/bin"))
+            .env(USER_ZDOTDIR, "")
+            .env(NONCE_ENV, "n1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        (pid, child.wait_with_output().unwrap().stdout)
+    }
+
+    /// A shell with no finish step leaves the nonce and the barrier's
+    /// `ZDOTDIR` to every child (#1787): an interactive zsh started inside a
+    /// bash terminal, or inside a zsh whose files ran `unsetopt rcs`, reads
+    /// the barrier's files and prints a report with the terminal's nonce,
+    /// about itself. It carries its own pid, so it never proves the
+    /// terminal's shell, which stays waiting, then `Unproven`.
+    #[test]
+    fn a_zsh_started_inside_a_terminals_shell_does_not_prove_it() {
+        let Some(zsh) = ["/bin/zsh", "/usr/bin/zsh"].into_iter().map(Path::new).find(|p| p.exists()) else {
+            return;
+        };
+        let r = repo();
+        // A command after it, so the outer shell forks the nested zsh rather
+        // than `exec` it as its last command (then it would be the
+        // terminal's shell, under the same pid).
+        let nested = format!("{} -i -c 'print -r -- nested-ran'; echo outer-ran", zsh.display());
+        let under_bash = (
+            "bash",
+            vec![(".bash_profile", "export PATH=/usr/bin:/bin:$PATH\n")],
+            Path::new(crate::talk_shell::TALK_BASH),
+            vec!["-l", "-c", nested.as_str()],
+        );
+        let under_rcs = ("rcs-nested", vec![(".zprofile", "unsetopt rcs\n")], zsh, vec!["-l", "-i", "-c", nested.as_str()]);
+        for (case, files, shell, args) in [under_bash, under_rcs] {
+            let (pid, out) = terminal(&r, case, &files, shell, &args);
+            let text = String::from_utf8_lossy(&out).into_owned();
+            assert!(text.contains("nested-ran") && text.contains("outer-ran"), "{case}: the nested zsh ran inside: {text:?}");
+            // The nested zsh did report, with the terminal's nonce: the case
+            // this guards against.
+            let head = "\x1b]6973;barrier=n1:";
+            let at = text.find(head).unwrap_or_else(|| panic!("{case}: the nested zsh reported: {text:?}"));
+            let theirs: u32 = text[at + head.len()..].split(':').next().and_then(|p| p.parse().ok()).expect("a pid");
+            assert_ne!(theirs, pid, "{case}: the nested zsh is another process");
+            let report = ReportScanner::new("n1", theirs).feed(&out).expect("the nested report reads for its own pid");
+            assert_eq!(report.missing(), None, "{case}: the nested zsh holds the barrier itself");
+            // The terminal's scanner skips it, and the ledger takes nothing
+            // from it: the terminal's shell is still waiting.
+            assert!(ReportScanner::new("n1", pid).feed(&out).is_none(), "{case}: not the terminal's report: {text:?}");
+            let mut ledger = Ledger::default();
+            ledger.spawned(case, &proof_env("n1"), pid, None);
+            assert_eq!(reported(&ledger.proofs(), case, "n1", &report), None, "{case}");
+            assert_eq!(ledger.proof(case), Some(Proof::Waiting), "{case}");
+            let late = std::time::Instant::now() + PROOF_WAIT;
+            let notes = ledger.judge_proofs(late, |_: &str| true, shows("n1"));
+            assert_eq!(notes.iter().map(|n| n.state).collect::<Vec<_>>(), ["unproven"], "{case}");
+            assert_eq!(reported(&ledger.proofs(), case, "n1", &report), None, "{case}: nor late");
+        }
+    }
+
+    /// `zsh_finish`'s text: it reports only in an interactive shell, puts
+    /// every entry of the push rewrite back, and never leaves an
+    /// `@NAME@` unfilled. Pure.
+    #[test]
+    fn the_zsh_finish_step_reports_only_when_interactive() {
+        let text = zsh_finish();
+        assert!(!regex::Regex::new("@[A-Z_]+@").unwrap().is_match(&text), "{text}");
+        assert!(text.contains("if [[ -o interactive && -n $nonce ]]; then builtin printf '\\033]6973;barrier="), "{text}");
+        for (k, v) in git_pairs() {
+            assert!(text.contains(&format!("{} {}", sh_quote(&k), sh_quote(&v))), "{k}={v}");
+        }
+        assert!(text.contains(NONCE_ENV) && text.contains("builtin emulate -L zsh"));
+    }
+
+    /// A barrier with fixed paths, for the generated files' text.
+    fn fixed_barrier() -> Barrier {
+        Barrier {
+            bin: PathBuf::from("/data/ship-nothing/ws-ab12"),
+            askpass: PathBuf::from("/data/ship-nothing/askpass/refuse"),
+            zdotdir: PathBuf::from("/data/ship-nothing/zsh"),
+            script_shell: PathBuf::from("/data/ship-nothing/sh-ab12/sh"),
+            shell_dir: PathBuf::from("/data/ship-nothing/shell-ab12"),
+        }
+    }
+
+    /// #1788: the wrapper is chosen in one place. A spawn whose environment
+    /// names a barrier and its login wrapper, with no shell of the caller's,
+    /// starts the wrapper; a shell the caller names (the setup runner) is
+    /// kept; outside a barrier nothing changes. The setup prelude reads the
+    /// wrapper folder's finish step, quoted. Pure.
+    #[test]
+    fn a_terminal_behind_a_barrier_starts_through_the_login_wrapper() {
+        let b = fixed_barrier();
+        let env = b.terminal_env("/usr/bin:/bin");
+        let login = "/data/ship-nothing/shell-ab12/login".to_string();
+        assert_eq!(env.get(LOGIN_ENV), Some(&login));
+        assert_eq!(spawn_shell(&env, None), Some(login.clone()), "no shell given: the wrapper");
+        assert_eq!(spawn_shell(&env, Some("/data/octopush/setup-runner.sh")).as_deref(), Some("/data/octopush/setup-runner.sh"), "the caller's shell");
+        assert_eq!(spawn_shell(&HashMap::new(), None), None, "outside a barrier: the daemon's login shell");
+        assert_eq!(spawn_shell(&HashMap::new(), Some("/bin/sh")).as_deref(), Some("/bin/sh"));
+        let no_bin: HashMap<String, String> = [(LOGIN_ENV.to_string(), login.clone())].into();
+        assert_eq!(spawn_shell(&no_bin, None), None, "a wrapper only behind a barrier");
+        let no_login: HashMap<String, String> = [(BIN_ENV.to_string(), "/data/ship-nothing/ws-ab12".to_string())].into();
+        assert_eq!(spawn_shell(&no_login, None), None, "a barrier that names no wrapper");
+        assert_eq!(setup_prelude(&env).as_deref(), Some(". '/data/ship-nothing/shell-ab12/finish.sh'\n"));
+        assert_eq!(setup_prelude(&no_login), None);
+        assert_eq!(setup_prelude(&HashMap::new()), None);
+        // The image the wrapper runs is never named as the terminal's shell.
+        assert!(runs_login_wrapper(&["/bin/sh".to_string(), login, "-l".to_string()], Path::new("/data/ship-nothing")));
+    }
+
+    /// #1788: the generated files of the login wrapper's folder, whole
+    /// (the wrapper, bash's file, sh's and dash's), and the finish step's
+    /// parts: every path written in, every token and push rewrite entry,
+    /// the report only when interactive, and no `@NAME@` left. Pure.
+    #[test]
+    fn the_login_wrappers_files_are_as_written() {
+        let b = fixed_barrier();
+        let files: HashMap<String, String> = shell_files(&b).into_iter().collect();
+        let mut names: Vec<&str> = files.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["bashrc", "env.sh", "finish.sh", "login"]);
+        let head = "# Octopush: this workspace's mission ships nothing, so a terminal's shell starts through these files. Written by the app; read-only.\n";
+        let login = [
+            "#!/bin/sh\n",
+            head,
+            "real=${SHELL:-/bin/zsh}\n",
+            "case $real in\n",
+            "  '/data/ship-nothing/shell-ab12/login') real=/bin/zsh ;;\n",
+            "esac\n",
+            "case ${real##*/} in\n",
+            "  bash)\n",
+            "    exec \"$real\" --rcfile '/data/ship-nothing/shell-ab12/bashrc' -i\n",
+            "    ;;\n",
+            "  sh|dash)\n",
+            "    if [ -n \"${ENV+set}\" ]; then OCTOPUSH_SHIP_NOTHING_USER_ENV=$ENV; export OCTOPUSH_SHIP_NOTHING_USER_ENV; else unset OCTOPUSH_SHIP_NOTHING_USER_ENV; fi\n",
+            "    ENV='/data/ship-nothing/shell-ab12/env.sh'\n",
+            "    export ENV\n",
+            "    exec \"$real\" -l\n",
+            "    ;;\n",
+            "esac\n",
+            "exec \"$real\" -l\n",
+        ]
+        .concat();
+        assert_eq!(files["login"], login);
+        let bashrc = [
+            head,
+            "if [ -r /etc/profile ]; then if . /etc/profile; then :; fi; fi\n",
+            "if [ -r \"$HOME/.bash_profile\" ]; then if . \"$HOME/.bash_profile\"; then :; fi\n",
+            "elif [ -r \"$HOME/.bash_login\" ]; then if . \"$HOME/.bash_login\"; then :; fi\n",
+            "elif [ -r \"$HOME/.profile\" ]; then if . \"$HOME/.profile\"; then :; fi\n",
+            "fi\n",
+            ". '/data/ship-nothing/shell-ab12/finish.sh'\n",
+        ]
+        .concat();
+        assert_eq!(files["bashrc"], bashrc);
+        let env_sh = [
+            head,
+            "if [ -n \"${OCTOPUSH_SHIP_NOTHING_USER_ENV+set}\" ]; then if (\\command export ENV=\"$OCTOPUSH_SHIP_NOTHING_USER_ENV\") </dev/null 2>/dev/null; then ENV=$OCTOPUSH_SHIP_NOTHING_USER_ENV; fi; \\command unset -v OCTOPUSH_SHIP_NOTHING_USER_ENV 2>/dev/null || :; else \\command unset -v ENV 2>/dev/null || :; fi\n",
+            "if [ -n \"${ENV-}\" ] && [ \"$ENV\" != '/data/ship-nothing/shell-ab12/env.sh' ] && [ -r \"$ENV\" ]; then if . \"$ENV\"; then :; fi; fi\n",
+            ". '/data/ship-nothing/shell-ab12/finish.sh'\n",
+        ]
+        .concat();
+        assert_eq!(files["env.sh"], env_sh);
+
+        let finish = &files["finish.sh"];
+        assert!(finish.starts_with(head), "{finish}");
+        assert!(!regex::Regex::new("@[A-Z_]+@").unwrap().is_match(finish), "{finish}");
+        for line in [
+            "__octo_bin='/data/ship-nothing/ws-ab12'\n",
+            "__octo_askpass='/data/ship-nothing/askpass/refuse'\n",
+            "__octo_script='/data/ship-nothing/sh-ab12/sh'\n",
+            "__octo_ssh=''\\''/data/ship-nothing/ws-ab12/ssh'\\'''\n",
+            "if (\\command export PATH=\"$__octo_p\") </dev/null 2>/dev/null; then PATH=$__octo_p; \\command export PATH; fi\n",
+            "if (\\command export GIT_ASKPASS=\"$__octo_askpass\" SSH_ASKPASS=\"$__octo_askpass\") </dev/null 2>/dev/null; then ",
+            "if (\\command export npm_config_script_shell=\"$__octo_script\") </dev/null 2>/dev/null; then npm_config_script_shell=$__octo_script; \\command export npm_config_script_shell; fi\n",
+            "if (\\command export GIT_SSH_COMMAND=\"$__octo_ssh\") </dev/null 2>/dev/null; then ",
+            "  if (\\command export \"GIT_CONFIG_KEY_$__octo_n=$1\" \"GIT_CONFIG_VALUE_$__octo_n=$2\" \"GIT_CONFIG_COUNT=$((__octo_n + 1))\") </dev/null 2>/dev/null; then\n",
+            "\\command unset -f __octo_gc 2>/dev/null || :\n",
+            "  *i*) if [ -n \"${OCTOPUSH_SHIP_NOTHING_NONCE-}\" ]; then \\command printf '\\033]6973;barrier=%s:%s:%s:%s:%s:%s:%s\\007' \"$OCTOPUSH_SHIP_NOTHING_NONCE\" \"$$\" ",
+            "\\command unset -v OCTOPUSH_SHIP_NOTHING_NONCE 2>/dev/null || :\n",
+        ] {
+            assert!(finish.contains(line), "{line:?} in {finish}");
+        }
+        assert!(finish.contains(&format!("for __octo_n in {}; do \\command unset -v \"$__octo_n\" 2>/dev/null || :; done\n", SCRUBBED.join(" "))), "one token at a time");
+        for (k, v) in git_pairs() {
+            assert!(finish.contains(&format!("\n__octo_gc {} {}\n", sh_quote(&k), sh_quote(&v))), "{k}={v}");
+        }
+        assert!(finish.contains(&format!("if [ \"$__octo_k\" = {} ] && [ -z \"$__octo_v\" ]; then __octo_r=1; fi", sh_quote(&rewrite_key()))));
+        // Nothing in it ends a shell on a read-only variable: every unset
+        // is `command unset`, and every assignment of the user's variables
+        // is tried in a subshell first.
+        for line in finish.lines().filter(|l| l.contains("unset ")) {
+            assert!(line.contains("\\command unset"), "{line}");
+        }
+    }
+
+    /// The installed wrapper folder: read-only, the files [`shell_files`]
+    /// renders for the barrier, and the wrapper named by the terminal's
+    /// environment (#1788).
+    #[test]
+    fn the_install_writes_the_login_wrappers_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = repo();
+        let login = r.barrier.login();
+        assert_eq!(r.barrier.terminal_env("/usr/bin")[LOGIN_ENV], login.to_string_lossy());
+        let dir = login.parent().unwrap();
+        assert_eq!(std::fs::metadata(dir).unwrap().permissions().mode() & 0o777, 0o555);
+        for (name, text) in shell_files(&r.barrier) {
+            let path = dir.join(&name);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "{name}");
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o555, "{name}");
+        }
+        assert!(runs_login_wrapper(&[RUNNER_SHELL.to_string(), login.to_string_lossy().into_owned(), "-l".to_string()], dir.parent().unwrap()));
+    }
+
+    /// The shells the real-shell tests of #1788 run as the daemon's
+    /// `$SHELL`, where this machine has them: bash (`/bin/bash` 3.2 on
+    /// macOS), `/bin/sh` (bash as sh on macOS, often dash on Linux) and
+    /// dash.
+    fn real(paths: &[&'static str]) -> Option<&'static str> {
+        paths.iter().copied().find(|p| Path::new(p).exists())
+    }
+
+    /// What a probe typed into a terminal prints: the first PATH entry,
+    /// `GITHUB_TOKEN` and the nonce. Its echo (`af""ter`) never reads as
+    /// its output (`after`).
+    const PROBE_TYPED: &str = "echo af\"\"ter\"|${PATH%%:*}|${GITHUB_TOKEN-unset}|${OCTOPUSH_SHIP_NOTHING_NONCE-unset}|\"; exit\n";
+
+    /// Start terminal `case` of `r` in a real PTY through the PTY daemon
+    /// `client` (its own `build_shell_command`), as the app starts one
+    /// (#1788): the barrier's spawn environment with nonce `n1`, its home
+    /// holding `files`, the daemon's `$SHELL` standing as `shell`; through
+    /// the login wrapper ([`spawn_shell`]) when `wrapped`, else as the
+    /// daemon starts a bare login shell (the control run). [`PROBE_TYPED`]
+    /// is typed into it at once, as a user would. Returns the shell's pid
+    /// and all the terminal showed until it ended.
+    fn pty_terminal(client: &crate::pty_client::DaemonClient, r: &Repo, case: &str, files: &[(&str, &str)], shell: &str, wrapped: bool) -> (u32, String) {
+        pty_terminal_naming(client, r, case, files, shell, wrapped, &[])
+    }
+
+    /// [`pty_terminal`], with each of `named` (a variable, a file name) set
+    /// in the spawn's environment to that file's path in the home (#1841:
+    /// the user's own `ENV`).
+    fn pty_terminal_naming(
+        client: &crate::pty_client::DaemonClient,
+        r: &Repo,
+        case: &str,
+        files: &[(&str, &str)],
+        shell: &str,
+        wrapped: bool,
+        named: &[(&str, &str)],
+    ) -> (u32, String) {
+        use crate::pty_client::TermEvent;
+        let home = r.ws.parent().unwrap().join(format!("pty-home-{case}"));
+        std::fs::create_dir_all(&home).unwrap();
+        for (name, text) in files {
+            std::fs::write(home.join(name), text).unwrap();
+        }
+        let mut env = r.barrier.terminal_env("/usr/bin:/bin");
+        env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+        for (key, file) in named {
+            env.insert(key.to_string(), home.join(file).to_string_lossy().into_owned());
+        }
+        env.insert("SHELL".to_string(), shell.to_string());
+        env.insert(USER_ZDOTDIR.to_string(), String::new());
+        env.insert(NONCE_ENV.to_string(), "n1".to_string());
+        let start = if wrapped { spawn_shell(&env, None) } else { Some(shell.to_string()) };
+        if wrapped {
+            assert_eq!(start.as_deref().map(PathBuf::from), Some(r.barrier.login()), "{case}: the wrapper");
+        }
+        let cwd = r.ws.to_string_lossy().into_owned();
+        let pid = client.spawn(case, &cwd, &env, start.as_deref(), 24, 200).unwrap();
+        let rx = client.attach(case, 0).unwrap();
+        client.write(case, PROBE_TYPED.as_bytes()).unwrap();
+        let mut out = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        while std::time::Instant::now() < deadline {
+            match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(TermEvent::Data { bytes, .. }) => out.extend(bytes),
+                Ok(TermEvent::Exit { .. }) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                _ => {}
+            }
+        }
+        let _ = client.remove(case);
+        (pid, String::from_utf8_lossy(&out).into_owned())
+    }
+
+    /// A profile that puts `/usr/bin` first and exports a token.
+    const REORDERS: &str = "export PATH=/usr/bin:/bin:$PATH\nexport GITHUB_TOKEN=ghp_profile\n";
+    /// A profile under `set -e` and `set -u` that marks PATH (reordered)
+    /// and a token read-only.
+    const READONLY: &str = "set -eu\nPATH=/usr/bin:/bin:$PATH\nexport PATH\nreadonly PATH\nGITHUB_TOKEN=ghp_profile\nexport GITHUB_TOKEN\nreadonly GITHUB_TOKEN\n";
+    /// [`READONLY`] without `set -eu`, where an interactive bash meets a
+    /// failed assignment by going back to its top level (#1841).
+    const READONLY_PLAIN: &str = "PATH=/usr/bin:/bin:$PATH\nexport PATH\nreadonly PATH\nGITHUB_TOKEN=ghp_profile\nexport GITHUB_TOKEN\nreadonly GITHUB_TOKEN\n";
+
+    /// Whether the shell's report came before the probe's answer (`answer`):
+    /// the shell that answered the prompt is the one that ran the finish
+    /// step, not a subshell that went on reading the terminal (#1841).
+    fn reported_first(text: &str, answer: &str) -> bool {
+        matches!((text.find("\x1b]6973;barrier="), text.find(answer)), (Some(report), Some(answer)) if report < answer)
+    }
+    /// The end of a startup file under `set -e` whose last status is 1: a
+    /// common last line, with the file it sources missing (#1841).
+    const ERREXIT_LAST: &str = "set -e\n[ -s \"$HOME/.missing\" ] && . \"$HOME/.missing\"\n";
+
+    /// #1788: a bash terminal in a real PTY, through the login wrapper, with
+    /// crafted startup files. Without the wrapper (the control run) macOS's
+    /// `path_helper` puts the system folders ahead of the shims and nothing
+    /// reports. Through it, whichever profile name bash reads (and a
+    /// `.bashrc` it sources, which sets `PROMPT_COMMAND`: kept, and run at
+    /// each prompt; one that changes PATH would run after the report and
+    /// isn't held, spec §3.6), a profile that
+    /// `return`s early: the first prompt has the shims first, no token and
+    /// no nonce, and the shell reported once, with its nonce and its own
+    /// pid, proven; so does one under `set -e` whose last status is 1
+    /// (#1841). A read-only PATH and token under `set -eu`: left,
+    /// reported (`Fell`), and the shell goes on. A profile that `exec`s zsh:
+    /// that zsh reports (`ZDOTDIR` still names the barrier's files). One
+    /// that `exec`s another program: no report (`Unproven`).
+    #[test]
+    #[serial_test::serial]
+    fn a_bash_terminal_holds_the_barrier_through_the_login_wrapper() {
+        let Some(bash) = real(&["/bin/bash", "/usr/bin/bash"]) else { return };
+        let d = crate::talk_procs::e2e::boot();
+        let client = crate::pty_client::DaemonClient::connect_to(d.sock.to_str().unwrap()).unwrap();
+        let r = repo();
+        let bin = r.barrier.bin.display().to_string();
+        let held = format!("after|{bin}|unset|unset|");
+
+        let (pid, text) = pty_terminal(&client, &r, "control", &[(".bash_profile", "export GITHUB_TOKEN=ghp_profile\n")], bash, false);
+        assert!(ReportScanner::new("n1", pid).feed(text.as_bytes()).is_none(), "control: no report: {text:?}");
+        assert!(text.contains("|ghp_profile|n1|"), "control: the token and the nonce stay: {text:?}");
+        if cfg!(target_os = "macos") {
+            assert!(!text.contains(&format!("after|{bin}|")), "control: path_helper put the system folders first: {text:?}");
+        }
+
+        let bashrc = ("bashrc-ran", ".bashrc");
+        for (case, profile) in [("bash-profile", ".bash_profile"), ("bash-login", ".bash_login"), ("profile", ".profile")] {
+            let sources = format!("{REORDERS}[ -r \"$HOME/.bashrc\" ] && . \"$HOME/.bashrc\"\n");
+            let files = [(profile, sources.as_str()), (bashrc.1, "PROMPT_COMMAND='echo prompt-kept'\necho bashrc-ran\n")];
+            let (pid, text) = pty_terminal(&client, &r, case, &files, bash, true);
+            let report = ReportScanner::new("n1", pid).feed(text.as_bytes()).unwrap_or_else(|| panic!("{case}: no report: {text:?}"));
+            assert_eq!(report.missing(), None, "{case}: {text:?}");
+            assert_eq!(text.matches("\x1b]6973;barrier=").count(), 1, "{case}: one report: {text:?}");
+            assert!(text.contains(bashrc.0), "{case}: .bashrc read through the profile: {text:?}");
+            assert!(text.contains("prompt-kept"), "{case}: the user's PROMPT_COMMAND kept: {text:?}");
+            assert!(text.contains(&held), "{case}: {text:?}");
+        }
+
+        let returns = format!("{REORDERS}return\necho never-here\n");
+        let (pid, text) = pty_terminal(&client, &r, "return", &[(".bash_profile", returns.as_str())], bash, true);
+        let report = ReportScanner::new("n1", pid).feed(text.as_bytes()).unwrap_or_else(|| panic!("return: no report: {text:?}"));
+        assert_eq!(report.missing(), None, "return: {text:?}");
+        assert!(text.contains(&held) && !text.contains("never-here"), "return: {text:?}");
+
+        let errexit = format!("{REORDERS}{ERREXIT_LAST}");
+        let (pid, text) = pty_terminal(&client, &r, "errexit", &[(".bash_profile", errexit.as_str())], bash, true);
+        let report = ReportScanner::new("n1", pid).feed(text.as_bytes()).unwrap_or_else(|| panic!("set -e: no report: {text:?}"));
+        assert_eq!(report.missing(), None, "set -e: {text:?}");
+        assert!(text.contains(&held), "set -e: the profile's last status doesn't end the shell: {text:?}");
+
+        for (case, profile) in [("readonly", READONLY), ("readonly-plain", READONLY_PLAIN)] {
+            let (pid, text) = pty_terminal(&client, &r, case, &[(".bash_profile", profile)], bash, true);
+            let report = ReportScanner::new("n1", pid).feed(text.as_bytes()).unwrap_or_else(|| panic!("{case}: no report: {text:?}"));
+            assert_eq!(report.missing().as_deref(), Some("its PATH doesn't start with the shims and 1 token is still set"), "{case}: {text:?}");
+            let answer = "after|/usr/bin|ghp_profile|unset|";
+            assert!(text.contains(answer), "{case}: the shell goes on: {text:?}");
+            assert!(reported_first(&text, answer), "{case}: the shell that reported answered: {text:?}");
+        }
+
+        if let Some(zsh) = real(&["/bin/zsh", "/usr/bin/zsh"]) {
+            let execs = format!("{REORDERS}exec {zsh}\n");
+            let (pid, text) = pty_terminal(&client, &r, "exec-zsh", &[(".bash_profile", execs.as_str())], bash, true);
+            let report = ReportScanner::new("n1", pid).feed(text.as_bytes()).unwrap_or_else(|| panic!("exec zsh: zsh reports: {text:?}"));
+            assert_eq!(report.missing(), None, "exec zsh: {text:?}");
+            assert!(text.contains(&held), "exec zsh: {text:?}");
+        }
+
+        let (pid, text) = pty_terminal(&client, &r, "exec-sleep", &[(".bash_profile", "exec /bin/sleep 1\n")], bash, true);
+        assert!(ReportScanner::new("n1", pid).feed(text.as_bytes()).is_none() && !text.contains("after|"), "exec sleep: no report: {text:?}");
+    }
+
+    /// #1788: an sh and a dash terminal in a real PTY, through the login
+    /// wrapper (`ENV` names the barrier's file, read after the profile):
+    /// held and proven after a profile that reorders PATH and exports a
+    /// token; `Fell`, and the shell goes on, after one that marks PATH and a
+    /// token read-only under `set -eu`; no report (`Unproven`) after one
+    /// that sets `ENV` itself, whose file is read in place of the barrier's.
+    /// #1841: held and proven after a profile that makes `ENV` read-only
+    /// (no recursion), after a user's `ENV` file that ends with a status of
+    /// 1 under `set -e`, and after a profile that defaults `ENV` (whose file
+    /// is then not read, a stated limit). Each read-only case, with and
+    /// without `set -eu`, reports before the probe's answer: the shell that
+    /// reported is the one that answered, never a trial's subshell that went
+    /// on reading the terminal (macOS's sh). The sh one reads as `sh` (macOS's `/bin/sh` keeps `argv[0]` when it
+    /// re-execs the shell it selects, so bash runs as sh and reads `ENV`)
+    /// or, where `/bin/sh` is dash, as `dash`: a wrapped shell either way.
+    #[test]
+    #[serial_test::serial]
+    fn an_sh_or_dash_terminal_holds_the_barrier_through_the_login_wrapper() {
+        let d = crate::talk_procs::e2e::boot();
+        let client = crate::pty_client::DaemonClient::connect_to(d.sock.to_str().unwrap()).unwrap();
+        let r = repo();
+        let bin = r.barrier.bin.display().to_string();
+        for shell in [real(&["/bin/sh"]), real(&["/bin/dash", "/usr/bin/dash"])].into_iter().flatten() {
+            let name = Path::new(shell).file_name().unwrap().to_string_lossy().into_owned();
+            let (pid, text) = pty_terminal(&client, &r, &format!("{name}-held"), &[(".profile", REORDERS)], shell, true);
+            let report = ReportScanner::new("n1", pid).feed(text.as_bytes()).unwrap_or_else(|| panic!("{shell}: no report: {text:?}"));
+            assert_eq!(report.missing(), None, "{shell}: {text:?}");
+            assert!(text.contains(&format!("after|{bin}|unset|unset|")), "{shell}: {text:?}");
+
+            for (case, profile) in [("readonly", READONLY), ("readonly-plain", READONLY_PLAIN)] {
+                let (pid, text) = pty_terminal(&client, &r, &format!("{name}-{case}"), &[(".profile", profile)], shell, true);
+                let report = ReportScanner::new("n1", pid).feed(text.as_bytes()).unwrap_or_else(|| panic!("{shell} {case}: no report: {text:?}"));
+                assert_eq!(report.missing().as_deref(), Some("its PATH doesn't start with the shims and 1 token is still set"), "{shell} {case}: {text:?}");
+                let answer = "after|/usr/bin|ghp_profile|unset|";
+                assert!(text.contains(answer), "{shell} {case}: the shell goes on: {text:?}");
+                assert!(reported_first(&text, answer), "{shell} {case}: the shell that reported answered: {text:?}");
+            }
+
+            let own_env = format!("{REORDERS}ENV=$HOME/.shrc\nexport ENV\n");
+            let files = [(".profile", own_env.as_str()), (".shrc", "echo shrc-ran\n")];
+            let (pid, text) = pty_terminal(&client, &r, &format!("{name}-env"), &files, shell, true);
+            assert!(ReportScanner::new("n1", pid).feed(text.as_bytes()).is_none(), "{shell}: the profile's ENV replaced the barrier's: {text:?}");
+            assert!(text.contains("shrc-ran"), "{shell}: {text:?}");
+
+            // #1841: a profile that makes ENV read-only, with or without an
+            // ENV of the user's: the barrier's file isn't read again (no
+            // recursion), and the shell holds and proves the barrier.
+            let readonly_env = format!("{REORDERS}readonly ENV\n");
+            for (case, named) in [("readonly-env", &[][..]), ("readonly-user-env", &[("ENV", ".shrc")][..])] {
+                let files = [(".profile", readonly_env.as_str()), (".shrc", "echo shrc-ran\n")];
+                let (pid, text) = pty_terminal_naming(&client, &r, &format!("{name}-{case}"), &files, shell, true, named);
+                let report = ReportScanner::new("n1", pid).feed(text.as_bytes()).unwrap_or_else(|| panic!("{shell} {case}: no report: {text:?}"));
+                assert_eq!(report.missing(), None, "{shell} {case}: {text:?}");
+                let answer = format!("after|{bin}|unset|unset|");
+                assert!(text.contains(&answer), "{shell} {case}: {text:?}");
+                assert!(reported_first(&text, &answer), "{shell} {case}: proven only by the shell that answered: {text:?}");
+                assert!(!text.contains("readonly variable"), "{shell} {case}: ENV tried without an error: {text:?}");
+            }
+
+            // #1841: the user's own ENV file ends under `set -e` with a status
+            // of 1: it is read, and the shell goes on.
+            let shrc = format!("echo shrc-ran\n{ERREXIT_LAST}");
+            let files = [(".profile", REORDERS), (".shrc", shrc.as_str())];
+            let (pid, text) = pty_terminal_naming(&client, &r, &format!("{name}-errexit"), &files, shell, true, &[("ENV", ".shrc")]);
+            let report = ReportScanner::new("n1", pid).feed(text.as_bytes()).unwrap_or_else(|| panic!("{shell} set -e: no report: {text:?}"));
+            assert_eq!(report.missing(), None, "{shell} set -e: {text:?}");
+            assert!(text.contains("shrc-ran"), "{shell} set -e: the user's ENV file read: {text:?}");
+            assert!(text.contains(&format!("after|{bin}|unset|unset|")), "{shell} set -e: the shell goes on: {text:?}");
+
+            // #1841, a stated limit (docs/FEATURES.md): a profile's default
+            // for ENV sees the barrier's file and keeps it, so the barrier
+            // holds and the file the default names isn't read.
+            let default_env = format!("{REORDERS}ENV=${{ENV:-$HOME/.shrc}}\nexport ENV\n");
+            let files = [(".profile", default_env.as_str()), (".shrc", "echo shrc-ran\n")];
+            let (pid, text) = pty_terminal(&client, &r, &format!("{name}-default-env"), &files, shell, true);
+            let report = ReportScanner::new("n1", pid).feed(text.as_bytes()).unwrap_or_else(|| panic!("{shell} default ENV: no report: {text:?}"));
+            assert_eq!(report.missing(), None, "{shell} default ENV: {text:?}");
+            assert!(text.contains(&format!("after|{bin}|unset|unset|")), "{shell} default ENV: {text:?}");
+            assert!(!text.contains("shrc-ran"), "{shell} default ENV: the default's file isn't read: {text:?}");
+        }
+
+        // What the OS shows the wrapped /bin/sh run as, once it reported
+        // (so the wrapper has exec'd it), read with the barrier's own root,
+        // so the wrapper's image would read as no shell.
+        let Some(sh) = real(&["/bin/sh"]) else { return };
+        let home = r.ws.parent().unwrap().join("pty-home-kind");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut env = r.barrier.terminal_env("/usr/bin:/bin");
+        env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+        env.insert("SHELL".to_string(), sh.to_string());
+        env.insert(NONCE_ENV.to_string(), "n1".to_string());
+        let cwd = r.ws.to_string_lossy().into_owned();
+        let pid = client.spawn("kind", &cwd, &env, spawn_shell(&env, None).as_deref(), 24, 200).unwrap();
+        let rx = client.attach("kind", 0).unwrap();
+        let mut scanner = ReportScanner::new("n1", pid);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        let mut proven = false;
+        while !proven && std::time::Instant::now() < deadline {
+            if let Ok(crate::pty_client::TermEvent::Data { bytes, .. }) = rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                proven = scanner.feed(&bytes).is_some_and(|report| report.missing().is_none());
+            }
+        }
+        let root = r.barrier.shell_dir.parent().unwrap().to_path_buf();
+        let kind = std::cell::Cell::new(None);
+        let named = settle(&|| {
+            kind.set(shell_kind(&image_of(pid), &crate::workspace_setup::runner_path(), &runner_shells(), &root));
+            kind.get().is_some()
+        });
+        let _ = client.remove("kind");
+        assert!(proven, "the wrapped sh proved itself");
+        assert!(named, "the wrapped sh reads as a shell");
+        let kind = kind.get().unwrap_or_default();
+        assert!(WRAPPED_SHELLS.contains(&kind), "{kind}");
+        if cfg!(target_os = "macos") {
+            assert_eq!(kind, "sh", "macOS's /bin/sh keeps argv[0]");
+        }
+    }
+
+    /// #1788: the setup script's shell, as the runner starts it (`<shell>
+    /// -l -c "<prelude><script>"`, the prelude [`setup_prelude`]): under bash
+    /// and sh the script finds the shims first and no token after a profile
+    /// that reorders PATH and exports one, and prints no report (it isn't
+    /// interactive). Under sh and dash, a profile that marks PATH and a
+    /// token read-only under `set -eu` never ends the script: it runs to
+    /// its end.
+    #[test]
+    fn the_setup_script_runs_behind_the_barrier_after_its_prelude() {
+        let r = repo();
+        let bin = r.barrier.bin.display().to_string();
+        let env = r.barrier.terminal_env("/usr/bin:/bin");
+        let prelude = setup_prelude(&env).expect("a prelude");
+        let script = "echo \"af\"\"ter|${PATH%%:*}|${GITHUB_TOKEN-unset}|\"\necho script-end\n";
+        let run = |case: &str, shell: &str, profile: (&str, &str)| -> String {
+            let home = r.ws.parent().unwrap().join(format!("setup-home-{case}"));
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::write(home.join(profile.0), profile.1).unwrap();
+            let out = Command::new(shell)
+                .args(["-l", "-c", &format!("{prelude}{script}")])
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", "/usr/bin:/bin")
+                .envs(&env)
+                .env(NONCE_ENV, "n1")
+                .current_dir(&r.ws)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+        };
+        let shells = [("bash", real(&["/bin/bash", "/usr/bin/bash"]), ".bash_profile"), ("sh", real(&["/bin/sh"]), ".profile")];
+        for (name, shell, profile) in shells {
+            let Some(shell) = shell else { continue };
+            let text = run(&format!("{name}-held"), shell, (profile, REORDERS));
+            assert!(text.contains(&format!("after|{bin}|unset|\nscript-end\n")), "{name}: {text:?}");
+            assert!(!text.contains("\x1b]6973"), "{name}: not interactive, no report: {text:?}");
+        }
+        for (name, shell) in [("sh", real(&["/bin/sh"])), ("dash", real(&["/bin/dash", "/usr/bin/dash"]))] {
+            let Some(shell) = shell else { continue };
+            let text = run(&format!("{name}-readonly"), shell, (".profile", READONLY));
+            assert!(text.contains("after|/usr/bin|ghp_profile|\nscript-end\n"), "{name}: the script runs to its end: {text:?}");
+        }
+    }
+
+    /// #1842: Review's test drawer runs `<shell> -lc <script>`, the script
+    /// [`test_command_script`]. Under real bash and sh, after a profile that
+    /// puts the system's folders first (as macOS's `path_helper` does), a
+    /// ship-nothing workspace's command resolves `git` to the shim; the bare
+    /// command (the control run) finds the system's. zsh and a delivering
+    /// workspace get the command as it is.
+    #[test]
+    fn the_test_drawer_command_resolves_git_to_the_shim_under_bash_and_sh() {
+        let r = repo();
+        let shim = r.barrier.bin.join("git").display().to_string();
+        let env = r.barrier.terminal_env("/usr/bin:/bin");
+        let command = "echo \"git=$(command -v git)\"";
+        let run = |case: &str, shell: &str, profile: &str, script: &str| -> String {
+            let home = r.ws.parent().unwrap().join(format!("drawer-home-{case}"));
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::write(home.join(profile), REORDERS).unwrap();
+            let out = Command::new(shell)
+                .args(["-lc", script])
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", "/usr/bin:/bin")
+                .envs(&env)
+                .current_dir(&r.ws)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).lines().find_map(|l| l.strip_prefix("git=")).unwrap_or_default().to_string()
+        };
+        let system_git = ["/usr/bin/git", "/bin/git"].iter().any(|p| Path::new(p).exists());
+        let shells = [("bash", real(&["/bin/bash", "/usr/bin/bash"]), ".bash_profile"), ("sh", real(&["/bin/sh"]), ".profile")];
+        for (name, shell, profile) in shells {
+            let Some(shell) = shell else { continue };
+            let script = test_command_script(&env, shell, command);
+            assert_ne!(script, command, "{name}: the prelude goes first");
+            assert_eq!(run(&format!("{name}-held"), shell, profile, &script), shim, "{name}");
+            if system_git {
+                assert_ne!(run(&format!("{name}-bare"), shell, profile, command), shim, "{name}: the control run finds the system's git");
+            }
+        }
+        assert_eq!(test_command_script(&env, "/bin/zsh", command), command, "zsh's .zlogin finishes");
+        assert_eq!(test_command_script(&HashMap::new(), "/bin/bash", command), command, "no barrier, no prelude");
     }
 }

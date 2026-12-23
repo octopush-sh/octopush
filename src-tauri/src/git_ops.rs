@@ -722,7 +722,7 @@ pub fn create_worktree(repo_path: &Path, branch: &str, worktree_path: &Path) -> 
     let mut opts = WorktreeAddOptions::new();
     opts.reference(Some(&branch_ref));
 
-    repo.worktree(&slot_name, worktree_path, Some(&opts)).map_err(|e| {
+    let wt = repo.worktree(&slot_name, worktree_path, Some(&opts)).map_err(|e| {
         let msg = e.to_string();
         if msg.contains("already checked out") || msg.contains("already used by worktree") {
             AppError::Other(friendly_switch_error(branch, &msg))
@@ -731,7 +731,43 @@ pub fn create_worktree(repo_path: &Path, branch: &str, worktree_path: &Path) -> 
         }
     })?;
 
+    // Lock it, so `git worktree prune`/`remove` (and any tool going through git)
+    // leave a crew's uncommitted work alone. Best-effort: an unlocked workspace
+    // still works, and the launch sweep tries again.
+    if let Err(e) = wt.lock(Some(&worktree_lock_reason(branch))) {
+        tracing::warn!(error = %e, "could not lock the new worktree");
+    }
+
     Ok(worktree_path.to_path_buf())
+}
+
+/// The reason git shows for a workspace's lock (`git worktree list --verbose`,
+/// and the refusal of `git worktree remove`).
+pub fn worktree_lock_reason(name: &str) -> String {
+    format!("Octopush workspace {name}; archive it in Octopush to release")
+}
+
+/// Lock the linked worktree at `worktree_path` unless it is locked already;
+/// `true` when this call locked it. Only linked worktrees are listed, so the
+/// repo's own checkout is never locked; a slot whose directory is gone is left
+/// unlocked, so git can still prune it.
+pub fn lock_worktree(repo_path: &Path, worktree_path: &Path, name: &str) -> AppResult<bool> {
+    let repo = open_repo(repo_path)?;
+    let target = canonical(worktree_path);
+    let Ok(names) = repo.worktrees() else { return Ok(false) };
+    for slot in names.iter().filter_map(|n| n.ok().flatten()) {
+        let Ok(wt) = repo.find_worktree(slot) else { continue };
+        if canonical(wt.path()) != target || wt.validate().is_err() {
+            continue;
+        }
+        if matches!(wt.is_locked(), Ok(git2::WorktreeLockStatus::Unlocked)) {
+            wt.lock(Some(&worktree_lock_reason(name)))
+                .map_err(|e| AppError::Other(format!("lock worktree: {e}")))?;
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    Ok(false)
 }
 
 /// Prune the registry slot for the worktree living at `worktree_path`. We match
@@ -745,6 +781,10 @@ pub fn delete_worktree(repo_path: &Path, worktree_path: &Path) -> AppResult<()> 
     for name in names.iter().filter_map(|n| n.ok().flatten()) {
         if let Ok(wt) = repo.find_worktree(name) {
             if canonical(wt.path()) == target {
+                // Release Octopush's lock first, so a tree kept on disk after
+                // an archive isn't left locked (the prune below would also
+                // take a locked slot).
+                let _ = wt.unlock();
                 let mut opts = git2::WorktreePruneOptions::new();
                 opts.valid(true);
                 opts.locked(true);
@@ -1508,15 +1548,18 @@ pub fn is_git_ref_arg(s: &str) -> bool {
 /// filters behave like the user's terminal). Returns the trimmed combined
 /// output; failures come back as friendly errors via `friendly_switch_error`.
 pub fn switch_branch(path: &Path, name: &str) -> AppResult<String> {
+    switch_branch_behind(None, path, name)
+}
+
+/// [`switch_branch`], behind `barrier` when there is one (#1853,
+/// `commands::git_shell_output`): then no hook runs.
+pub fn switch_branch_behind(barrier: Option<&crate::ship_barrier::Barrier>, path: &Path, name: &str) -> AppResult<String> {
     if !is_git_ref_arg(name) {
         return Err(AppError::Other(format!("'{name}' isn't a valid branch name.")));
     }
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
     let cmd = format!("git switch {} 2>&1", quote_git_ref(name));
-    let output = std::process::Command::new(&shell)
-        .arg("-l").arg("-c").arg(&cmd)
-        .current_dir(path)
-        .output()
+    let output = crate::commands::git_shell_output(barrier, &shell, &path.to_string_lossy(), &cmd, &[])
         .map_err(|e| AppError::Other(format!("failed to spawn git switch: {e}")))?;
     let combined = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if !output.status.success() {
@@ -1673,15 +1716,18 @@ pub fn clean_untracked(path: &Path) -> AppResult<Vec<String>> {
 /// `classify_pull` is reused: cherry-pick output never matches its diverged
 /// patterns, so the kinds collapse to Ok / Conflict / Error.
 pub fn cherry_pick(path: &Path, sha: &str) -> AppResult<PullOutcome> {
+    cherry_pick_behind(None, path, sha)
+}
+
+/// [`cherry_pick`], behind `barrier` when there is one (#1853,
+/// `commands::git_shell_output`): then no hook runs.
+pub fn cherry_pick_behind(barrier: Option<&crate::ship_barrier::Barrier>, path: &Path, sha: &str) -> AppResult<PullOutcome> {
     if !is_hex_sha(sha) {
         return Err(AppError::Other(format!("'{sha}' isn't a commit id.")));
     }
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-    let cmd = format!("git -c core.editor=true cherry-pick {} 2>&1", quote_git_ref(sha));
-    let output = std::process::Command::new(&shell)
-        .arg("-l").arg("-c").arg(&cmd)
-        .current_dir(path)
-        .output()
+    let cmd = format!("git {}cherry-pick {} 2>&1", crate::commands::no_editor(barrier), quote_git_ref(sha));
+    let output = crate::commands::git_shell_output(barrier, &shell, &path.to_string_lossy(), &cmd, &[])
         .map_err(|e| AppError::Other(format!("failed to spawn git cherry-pick: {e}")))?;
     let combined = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let kind = classify_pull(output.status.success(), &combined);
@@ -2572,6 +2618,118 @@ mod tests {
             vec![slot_name_for("guide-a-1111aaaa")],
             "only A's slot remains"
         );
+    }
+
+    fn lock_status(repo_path: &Path, worktree_path: &Path) -> git2::WorktreeLockStatus {
+        let slot = slot_name_for(worktree_path.file_name().unwrap().to_str().unwrap());
+        open_repo(repo_path).unwrap().find_worktree(&slot).unwrap().is_locked().unwrap()
+    }
+
+    #[test]
+    fn a_new_worktree_is_locked_and_the_git_cli_refuses_to_remove_it() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(dir.path()).unwrap();
+        commit_file(dir.path(), "a.txt", "one\n", "first");
+        let base = default_branch(dir.path()).unwrap().unwrap();
+        create_branch(dir.path(), "feat/lock", &base).unwrap();
+
+        let p = tempfile::tempdir().unwrap();
+        let wt = p.path().join("feat-lock-1111aaaa");
+        create_worktree(dir.path(), "feat/lock", &wt).unwrap();
+        std::fs::write(wt.join("wip.txt"), "uncommitted\n").unwrap();
+        match lock_status(dir.path(), &wt) {
+            git2::WorktreeLockStatus::Locked(reason) => assert_eq!(
+                reason.as_deref().map(str::trim_end),
+                Some("Octopush workspace feat/lock; archive it in Octopush to release")
+            ),
+            other => panic!("not locked: {other:?}"),
+        }
+
+        // Another tool going through git can't take it (no `-f -f`).
+        let git = |args: &[&str]| {
+            std::process::Command::new("git").args(args).current_dir(dir.path()).output().unwrap()
+        };
+        let out = git(&["worktree", "remove", "--force", wt.to_str().unwrap()]);
+        assert!(!out.status.success(), "a single --force must not remove a locked worktree");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("locked"), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(wt.join("wip.txt").exists(), "the crew's work survives");
+
+        // Octopush's own archive/delete still removes it.
+        delete_worktree(dir.path(), &wt).unwrap();
+        assert!(open_repo(dir.path()).unwrap().worktrees().unwrap().is_empty(), "slot pruned");
+    }
+
+    #[test]
+    fn git_prune_keeps_a_locked_worktree_whose_directory_moved() {
+        // `git worktree prune` only drops slots whose directory is gone, so
+        // that's the case the lock protects: a tree moved (an unplugged drive,
+        // a renamed folder) keeps its slot until Octopush releases it.
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(dir.path()).unwrap();
+        commit_file(dir.path(), "a.txt", "one\n", "first");
+        let base = default_branch(dir.path()).unwrap().unwrap();
+        create_branch(dir.path(), "feat/moved", &base).unwrap();
+        let p = tempfile::tempdir().unwrap();
+        let wt = p.path().join("feat-moved-1111aaaa");
+        create_worktree(dir.path(), "feat/moved", &wt).unwrap();
+        std::fs::rename(&wt, p.path().join("elsewhere")).unwrap();
+
+        let prune = || {
+            let out = std::process::Command::new("git")
+                .args(["worktree", "prune"])
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        let slot = dir.path().join(".git/worktrees/feat-moved-1111aaaa");
+        prune();
+        assert!(slot.exists(), "a locked slot survives prune");
+
+        // Control: once unlocked, the same prune takes it.
+        open_repo(dir.path()).unwrap().find_worktree("feat-moved-1111aaaa").unwrap().unlock().unwrap();
+        prune();
+        assert!(!slot.exists(), "an unlocked slot with no directory is pruned");
+    }
+
+    #[test]
+    fn lock_worktree_locks_an_unlocked_workspace_once() {
+        // The launch sweep's step: a workspace from before locking existed.
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(dir.path()).unwrap();
+        commit_file(dir.path(), "a.txt", "one\n", "first");
+        let base = default_branch(dir.path()).unwrap().unwrap();
+        create_branch(dir.path(), "keep", &base).unwrap();
+        let p = tempfile::tempdir().unwrap();
+        let wt = p.path().join("keep-1111aaaa");
+        create_worktree(dir.path(), "keep", &wt).unwrap();
+
+        let repo = open_repo(dir.path()).unwrap();
+        let handle = repo.find_worktree("keep-1111aaaa").unwrap();
+        handle.unlock().unwrap();
+        assert!(matches!(handle.is_locked().unwrap(), git2::WorktreeLockStatus::Unlocked));
+        // `lock_worktree` locks it again once, then reports it already locked.
+        assert!(lock_worktree(dir.path(), &wt, "keep").unwrap());
+        assert!(!lock_worktree(dir.path(), &wt, "keep").unwrap());
+        assert!(matches!(lock_status(dir.path(), &wt), git2::WorktreeLockStatus::Locked(_)));
+    }
+
+    #[test]
+    fn lock_worktree_never_locks_the_main_checkout_or_a_missing_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(dir.path()).unwrap();
+        commit_file(dir.path(), "a.txt", "one\n", "first");
+        assert!(!lock_worktree(dir.path(), dir.path(), "main").unwrap());
+
+        // A slot whose directory is gone stays prunable by git.
+        let base = default_branch(dir.path()).unwrap().unwrap();
+        create_branch(dir.path(), "gone", &base).unwrap();
+        let p = tempfile::tempdir().unwrap();
+        let wt = p.path().join("gone-1111aaaa");
+        create_worktree(dir.path(), "gone", &wt).unwrap();
+        open_repo(dir.path()).unwrap().find_worktree("gone-1111aaaa").unwrap().unlock().unwrap();
+        std::fs::remove_dir_all(&wt).unwrap();
+        assert!(!lock_worktree(dir.path(), &wt, "gone").unwrap());
     }
 
     #[test]

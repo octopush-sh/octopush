@@ -147,7 +147,7 @@ const EXEC_OPTIONS: OptionItem<ExecIsolation>[] = [
 /** What a "Test a ticket" mission may do, in full (the Ships nothing fact's
  *  popover). */
 const SHIPS_NOTHING =
-  "This workspace is thrown away when the mission is done. Talk's agents can build, run and edit config here. Octopush refuses the git pushes, pull requests, publishes, deploys, image pushes, cluster changes and remote shells their commands ask for. Talk runs plain commands only here, in a shell without your profile's aliases and functions: no shell expansions, nested shells or wrappers like sudo, env or xargs. Programs this workspace starts find git, gh and the publish and deploy tools on PATH behind the same check, without publish or deploy tokens or saved git credentials, so a private remote over https can't be fetched here. Package scripts under npm, pnpm and Yarn 1 meet the check too, and terminals already open restart behind it. Crews run here, without Codex stages or the pull request, merge and release roles; their API and Claude Code stages meet the same check. A program run by its full path, a script under Bun or a later Yarn, or a program that opens its own connection, isn't caught.";
+  "This workspace is thrown away when the mission is done. Talk's agents can build, run and edit config here. Octopush refuses the git pushes, pull requests, publishes, deploys, image pushes, cluster changes and remote shells their commands ask for. Talk runs plain commands only here, in a shell without your profile's aliases and functions: no shell expansions, nested shells or wrappers like sudo, env or xargs. Programs this workspace starts find git, gh and the publish and deploy tools on PATH behind the same check, in Talk, in crews and in zsh, bash, sh and dash terminals. In a fish terminal in Run, or one whose shell the barrier doesn't wrap, only git push is refused once the shell's startup files have run. Programs start without publish or deploy tokens or saved git credentials, so a private remote over https can't be fetched here. Package scripts under npm, pnpm and Yarn 1 meet the check too, and terminals already open restart behind it. Crews run here, without Codex stages or the pull request, merge and release roles; their API and Claude Code stages meet the same check. A program run by its full path, a script under Bun or a later Yarn, or a program that opens its own connection, isn't caught.";
 
 /** Git: the choice of a mission that never delivers (review, spike, perf). */
 const NO_SHIP_GIT_OPTIONS: OptionItem<NoShipGit>[] = [
@@ -454,7 +454,9 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
           .getIssue(linkIssueKeyOnCreate, projectId)
           .then((issue) => testBrief(issue))
           .catch(() => testBrief({ key: linkIssueKeyOnCreate, summary: task.trim() }, true));
-        useChatStore.getState().seedComposer(newWs.id, brief);
+        // A brief to read before sending: the composer opens it at its
+        // start (#1714).
+        useChatStore.getState().seedComposer(newWs.id, brief, { brief: true });
       }
     }
     setCreating(false);

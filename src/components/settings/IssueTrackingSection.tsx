@@ -1,7 +1,8 @@
 // Settings → Integrations → Issue tracking. A master-detail over the supported
 // trackers: pick a provider on the left, configure its connection and per-project
-// links on the right. Jira and Epiku (read-only, #1127) are wired; Linear and
-// Azure DevOps are shown as upcoming so the layout is honestly built to scale
+// links on the right. Jira and Epiku (#1127; it reads, and tells Epiku a
+// hand-off was picked up, #1784) are wired; Linear and Azure DevOps are shown
+// as upcoming so the layout is honestly built to scale
 // (linking depends on the tracker, so project links live inside the tracker's
 // own detail, not beside it).
 import { useEffect, useRef, useState } from "react";
@@ -319,6 +320,12 @@ function JiraDetail({ onConfigSaved, onConnectedChange }: {
   );
 }
 
+/** What Octopush reads from Epiku and sends it (#1127; the hand-offs,
+ *  #1698; the pick-up, its one write, #1784). Privacy copy: it must stay
+ *  exactly true. */
+export const EPIKU_READS_COPY =
+  "Octopush reads the project's stories for the backlog and the ticket chip and, for a project that turns them on in its Issue tracking, the hand-offs addressed to you, and tells Epiku when it has picked one up. Requests carry only the token, the project id and a story, epic or hand-off id, and a pick-up also the name Octopush. The token is kept in the macOS Keychain.";
+
 type EpikuStatus =
   | { kind: "none" }
   | { kind: "checking" }
@@ -402,12 +409,9 @@ function EpikuDetail({ connection, onConfigSaved }: {
      <div className={ROW_PAD}>
       <div className="flex items-center gap-2.5">
         <h4 className="text-[13.5px] font-semibold text-octo-ivory">Epiku</h4>
-        <Chip>Read-only</Chip>
       </div>
-      <p className={ROW_HELP}>
-        Octopush reads the project&apos;s stories for the backlog and the ticket chip, and never writes to
-        Epiku. Requests carry only the token, the project id and a story or epic id. The token is kept in
-        the macOS Keychain.
+      <p className={ROW_HELP} data-testid="settings-epiku-reads">
+        {EPIKU_READS_COPY}
       </p>
 
       <div className="mt-4 space-y-3">

@@ -1,5 +1,6 @@
 //! Tracker-agnostic issue model + helpers. The adapters are Jira
-//! (`jira.rs`) and Epiku (`epiku.rs`, read-only); the normalized `Issue` here
+//! (`jira.rs`) and Epiku (`epiku.rs`: reads, and tells Epiku a hand-off was
+//! picked up, #1784); the normalized `Issue` here
 //! is what the UI and (later) the Octopush MCP consume, independent of the
 //! provider.
 
@@ -104,6 +105,18 @@ pub fn resolve_tracker(choice: Option<&str>, jira_configured: bool, epiku_config
         Some("epiku") => epiku_configured.then_some(TrackerKind::Epiku),
         _ => jira_configured.then_some(TrackerKind::Jira),
     }
+}
+
+/// Whether Jira and Epiku each have a saved connection, from settings.json.
+/// Epiku's token is looked up only when its client is built (a Keychain
+/// read).
+pub fn configured(settings: &crate::settings::AppSettings) -> (bool, bool) {
+    let jira = settings.issue_tracker.as_ref().is_some_and(|j| j.is_complete());
+    let epiku = settings
+        .epiku
+        .as_ref()
+        .is_some_and(|e| !e.base_url.trim().is_empty() && !e.project.trim().is_empty());
+    (jira, epiku)
 }
 
 /// A project's choice as stored: empty means the default, any other value

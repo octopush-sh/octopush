@@ -3,9 +3,10 @@
 Octopush maintains itself in two places:
 
 - **The nightly cycle runs in GitHub Actions** — builder, review and auto-merge, the beta release,
-  the ideas digest and your answers, and the same builder → review → audit loop for the website
-  (octopush-web), which you merge with one word. Nothing runs on your Mac and it can be off. Claude works with
-  your Claude subscription (the `CLAUDE_CODE_OAUTH_TOKEN` secret).
+  the ideas digest and its answers (the PM's, or yours), and the same builder → review → audit
+  loop for the website (octopush-web), which the PM or you merge with one word. Nothing runs on
+  your Mac and it can be off. Claude works with your Claude subscription (the
+  `CLAUDE_CODE_OAUTH_TOKEN` secret).
 - **A few optional, low-impact routines run as Octopush Routines on your Mac** (§1–§3 below) —
   they read, comment or open a PR for you to review, never merge; kept there to dogfood Octopush.
 
@@ -21,20 +22,21 @@ and API are separate routines in those repos (`scripts/deploy-if-ready.sh`, see 
 
 ## The cycle (GitHub Actions)
 
-You approve ideas; everything else runs continuously (VISION.md §8–§9): the builder and the reviewer alternate every hour, betas go out twice a day. GitHub's scheduler can delay crons by hours, and skip them (on 2026-12-08 and 09 the website and Epiku crons fired about twice a day instead of every two hours), so every lane also chains itself and the crons are the fallback. On 2026-12-09 both of `nightly-build`'s cron runs found nothing to do; the issues it could take became `ready` after 20:00 UTC, and then its cron didn't fire for five hours. Each lane's builder and review end with a `chain` job that starts the builder again while it has work and the review while a PR is ready for it, guarded and capped ([Chaining the lanes](#chaining-the-lanes)). A chain only keeps a lane going while it runs: it can't wake an idle one. A lane that has stopped starts again only from a cron, from ci.yml (an agent branch's green CI starts the review, `review-next`; a red CI on `main` starts the builder, `main-red`), or from a manual run. Times are Bogotá (UTC−5).
+The PM approves ideas at its check-ins, and you may too; everything else runs continuously (VISION.md §8–§9): the builder and the reviewer alternate every hour, betas go out twice a day. GitHub's scheduler can delay crons by hours, and skip them (on 2026-12-08 and 09 the website and Epiku crons fired about twice a day instead of every two hours), so every lane also chains itself and the crons are the fallback. On 2026-12-09 both of `nightly-build`'s cron runs found nothing to do; the issues it could take became `ready` after 20:00 UTC, and then its cron didn't fire for five hours. Each lane's builder and review end with a `chain` job that starts the builder again while it has work and the review while a PR is ready for it, guarded and capped ([Chaining the lanes](#chaining-the-lanes)). A chain only keeps a lane going while it runs: it can't wake an idle one. A lane that has stopped starts again only from a cron, from ci.yml (an agent branch's green CI starts the review, `review-next`; a red CI on `main` starts the builder, `main-red`), or from a manual run. Times are Bogotá (UTC−5).
 
 | Time | Workflow | What happens |
 |---|---|---|
 | 00:29 | [`visual-audit.yml`](../.github/workflows/visual-audit.yml) | renders every surface in **WebKit** (the macOS engine) with real-world data at three window sizes and runs layout checks (text escaping its box, text over text, sideways scroll, unlabeled controls); new defects become `visual` issues, the first two `ready` for the builder; then a Claude design reviewer reads the screenshots against the design system and files at most 3 findings as `proposal` ([scripts/visual-audit/](../scripts/visual-audit/README.md)) |
 | 00:49 | [`web-audit.yml`](../.github/workflows/web-audit.yml) | builds octopush-web's `main`, renders every page in **Chromium** at 1440×900, 1024×700 and 390×844 and runs the layout checks plus website ones (content past the window edge on mobile, placeholder copy, retired glyphs, italics, missing title/description/social tags, broken internal links and anchors); new defects become `visual` issues **in octopush-web**, the first two `ready` for the web builder, never on legal/pricing pages ([scripts/web-audit/](../scripts/web-audit/README.md)) |
-| every 2 h (odd hours, :07) | [`nightly-build.yml`](../.github/workflows/nightly-build.yml) | each run takes one job — the cycle's "main is red" issue while main's CI fails, else a PR the review sent back, whose CI is red or that conflicts with main, else the oldest `ready` issue — and a Claude agent builds it (first, CI runs whose jobs never got a macOS runner are re-run — `rerun-starved.sh`, also before each review — so they don't read as red, and so is the newest `release.yml` build, so a starved beta still ships; a PR job first gets main merged in, with any conflicts left for the agent to resolve, and the failed CI jobs' log excerpt — see [Fix rounds](#fix-rounds)); the workflow opens or updates the PR (label `agent`) and starts CI; its green CI starts the review (ci.yml `review-next`). After a job its `chain` job starts this builder again if there is more work (`jobs.mjs check`: what the next run's `next` would take, its pauses included) ([Chaining](#chaining-the-lanes)) |
+| every 2 h (odd hours, :07) | [`nightly-build.yml`](../.github/workflows/nightly-build.yml) | each run takes one job — the cycle's "main is red" issue while main's CI fails, else a PR the review sent back, whose CI is red or that conflicts with main, else the oldest `ready` issue, a `priority:high` one before the rest — and a Claude agent builds it (first, CI runs whose jobs never got a macOS runner are re-run — `rerun-starved.sh`, also before each review — so they don't read as red, and so is the newest `release.yml` build, so a starved beta still ships; a PR job first gets main merged in, with any conflicts left for the agent to resolve, and the failed CI jobs' log excerpt — see [Fix rounds](#fix-rounds)); the workflow opens or updates the PR (label `agent`) and starts CI; its green CI starts the review (ci.yml `review-next`). After a job its `chain` job starts this builder again if there is more work (`jobs.mjs check`: what the next run's `next` would take, its pauses included) ([Chaining](#chaining-the-lanes)) |
 | every 2 h (odd hours, :37) | [`web-build.yml`](../.github/workflows/web-build.yml) | the website's builder: one job per run — a web PR the web review sent back or whose CI is red, else the oldest `ready` octopush-web issue, else the oldest app-repo issue labelled `area:web` + `ready` (not `area:app`: that is app work) — built by a Claude agent in a checkout of octopush-web (its CLAUDE.md, checks via `octo-check build\|check\|consistency`, the app's stable `FEATURES.md` as the truth reference); the workflow opens or updates the PR in octopush-web (label `agent`) and, for an app-repo issue, comments the link there. After a job its `chain` job waits for that PR's CI, then starts the web review if a PR is ready for it and this builder again if there is more work ([Chaining](#chaining-the-lanes)) |
 | every 2 h (even hours, :47) | [`nightly-review.yml`](../.github/workflows/nightly-review.yml) | an independent Claude reviewer judges each green agent PR (up to 3) and says whether users will notice it (`user_visible`); `automerge.mjs` re-checks every rule on that exact commit and merges the approved ones (in a separate job; with a merge queue on `main`, puts them in it at that commit — [The merge queue](#the-merge-queue)) (retrying earlier approvals whose merge was skipped for a transient reason or a pause — main red, a release PR open), or parks them as `needs-owner`. Its `chain` job then starts the builder if it has work (a PR sent back, with red CI or a conflict, a PR that left the merge queue twice, an unclaimed `ready` issue) and the review again if a PR is ready that this run didn't look at ([Chaining](#chaining-the-lanes)) |
 | every 2 h (even hours, :07) | [`web-review.yml`](../.github/workflows/web-review.yml) | an independent Claude reviewer judges each green web PR (up to 3) against octopush-web's CLAUDE.md, the truth rule (the app's `FEATURES.md` at its latest **stable** release), the design rules and the human-only areas, and posts the verdict. It never merges: approved web PRs are listed in the digest, for the PM to merge or for your `merge web#N`. Its `chain` job then starts the web builder if it has work (a PR sent back or with red CI, a `ready` issue) and the review again if a PR is ready that this run didn't look at ([Chaining](#chaining-the-lanes)) |
 | 05:13, 17:13 | [`nightly-release.yml`](../.github/workflows/nightly-release.yml) | if `main` moved and CI is green: notes, What's new tips, clips, version bump, release PR, CI, merge (through `main`'s merge queue once it is on), tag → `release.yml` publishes a **beta** |
-| 06:37 | [`ideas.yml`](../.github/workflows/ideas.yml) | a Claude agent researches; at least 5 ranked ideas across app, API and site are filed — app and API ones here (label `area:app\|api`), website ones in octopush-web — and one digest issue here lists them all |
+| 06:37 | [`ideas.yml`](../.github/workflows/ideas.yml) | a Claude agent researches; at least 5 ranked ideas across app, API and site are filed — app and API ones here (label `area:app\|api`), website ones in octopush-web — and one digest issue here lists them all, then **Needs you** (only what stays yours: the stable promotion and `owner-decision` issues, or "Nothing needs you today.") and **The PM decides** (parked `needs-owner` issues and PRs, website and API PRs to merge) ([Answering the digest](#answering-the-digest)) |
 | 06:47 | [`social.yml`](../.github/workflows/social.yml) | the community routines for octopush-web's `marketing/` work, two jobs (see [Community routines](#community-routines)): `intel` — a Claude agent researches the market and competitors → issue **Market report YYYY-MM-DD**; then `drafts` (also when `intel` failed) — a Claude agent reads that report and the Reddit threads → issue **Social drafts YYYY-MM-DD** with comment drafts. Both issues land in **octopush-web**, label `social`, filed by the App's bot, which closes its earlier open issue of the same kind when it files the new one. Nothing is posted anywhere: you approve each draft in your PM chat |
-| any time | [`answers.yml`](../.github/workflows/answers.yml) | the moment you comment on the digest, your answers are applied and confirmed in a reply |
+| Mon 06:30 · after each promotion | [`social-owned.yml`](../.github/workflows/social-owned.yml) | posts for Octopush's own X, Bluesky and LinkedIn page accounts (see [Owned posts](#owned-posts)): a Claude agent writes 3–5 posts (1–2 after a promotion) → issue "Owned posts YYYY-MM-DD" in octopush-web and one **draft** per post and channel in Buffer; nothing is published until you tap Add to Queue in Buffer |
+| any time | [`answers.yml`](../.github/workflows/answers.yml) | the moment the digest gets an answer (the PM's at its check-in, or yours), it is applied and confirmed in a reply |
 | any time (the PM) | [`pm-merge.yml`](../.github/workflows/pm-merge.yml) | puts one PR in `main`'s merge queue at exactly the reviewed commit and waits for the merge; started by your account only ([The merge queue](#the-merge-queue)) |
 | odd hours, :22 | [`epiku-build.yml`](../.github/workflows/epiku-build.yml) | the builder for **Epiku** (`octopush-sh/epiku`, private): one job per run — an Epiku PR its review sent back or whose CI is red, else the oldest Epiku issue labelled `ready` — built by a Claude agent in a checkout of Epiku (its CLAUDE.md, checks via `octo-check typecheck\|test\|test-py\|agents`, run without network; Epiku's CI builds the PR); the workflow opens or updates the PR there (branch `agent/issue-<n>`, label `agent`). After a job its `chain` job waits for that PR's CI, then starts the Epiku review if a PR is ready for it and this builder again if there is more work ([Chaining](#chaining-the-lanes)). See [The Epiku lane](#the-epiku-lane) |
 | even hours, :22 | [`epiku-review.yml`](../.github/workflows/epiku-review.yml) | an independent, **adversarial** Claude reviewer judges each green Epiku PR (up to 3) against Epiku's data-safety and tenant-isolation rules and classifies it `none` / `additive` / `breaking`; then, in a separate job on a fresh runner, `automerge.mjs --repo octopush-sh/epiku merge` re-checks every rule on that exact commit and merges it, or parks it as `needs-owner`. A dry run unless the repository variable `EPIKU_AUTOMERGE` is `true`. Its `chain` job then starts the Epiku builder if it has work and the review again if a PR is ready that this run didn't look at, such as one the merge job brought up to date with `main` ([Chaining](#chaining-the-lanes)) |
@@ -582,6 +584,20 @@ would never run and nothing could merge. Then:
 
 ### Answering the digest
 
+**Who answers** (VISION.md §8, owner, 2026-12-22): the PM, at each of its check-ins, and you
+whenever you like. The digest (`ideas.mjs`, `digestBody` / `waitingItems`) ends in two sections:
+
+- **Needs you** — only what stays yours: the newest beta not yet on stable (`promote <version>`),
+  and every open issue or PR labelled `owner-decision` (the four decisions a label can mark: a new
+  price or Free/Pro boundary, legal terms, a new place user data goes, a VISION principle), in
+  this repo, octopush-api and octopush-web, each with its link. With none, it reads "Nothing needs
+  you today."
+- **The PM decides** — the rest: issues and PRs parked as `needs-owner` (a builder PR, or an issue,
+  here or in octopush-web), website PRs the web review approved (`merge web#N`) and API PRs to
+  merge. An item that also carries `owner-decision` is listed under **Needs you** only, and an
+  `owner-decision` idea is never numbered in the digest (not among the new ideas, not under
+  "Still waiting from earlier digests", never resurfaced), so no `N yes` can answer it.
+
 One instruction per line (or several on one line), Spanish or English, accents optional:
 
 - `1 sí` · `2 no` · `3 aún no` (`yes`, `later`, `luego`…; `1, 4 y 6 sí — a note` too) → the idea
@@ -589,16 +605,22 @@ One instruction per line (or several on one line), Spanish or English, accents o
   month).
 - `promote 0.4.91` → starts `promote.yml` for that beta; GitHub asks you to approve it (the
   `stable` environment), then it ships to every user.
-- `idea: …` → files your own idea; the next digest estimates it.
+- `idea: …` → files an idea (labels `proposal`, `idea`, `digest-idea`); the next digest estimates
+  it.
 - `merge web#12` → merges a website PR the web review approved (merging publishes it at the next
-  deploy window). Approved ones are listed under **Needs you**. The script first re-checks, on the
-  PR's current head: opened by the web builder from a branch of octopush-web into `main`, labelled
-  `agent`, CI green, the web review's approval on that exact commit, no human-only path, no
-  conflicts — otherwise it replies with the reasons and merges nothing. API PRs: merge them yourself
-  on GitHub; `merge api#5` replies with the link and the checks.
+  deploy window). Approved ones are listed under **The PM decides**. The script first re-checks,
+  on the PR's current head: opened by the web builder from a branch of octopush-web into `main`,
+  labelled `agent`, CI green, the web review's approval on that exact commit, no human-only path,
+  no conflicts — otherwise it replies with the reasons and merges nothing. API PRs: merge them on
+  GitHub; `merge api#5` replies with the link and the checks.
 
-Only your comments count, and the reply echoes what was applied — including your notes — so a
-misread shows at once.
+Only comments from your account (yours, or the PM's under VISION.md §8) are answers, and the
+reply echoes what was applied — including the notes — so a misread shows at once. `answers.mjs`
+can't tell the PM's comments from yours, so its notes on the issues name neither ("Approved in
+<digest>", "Declined in …", "Parked as later in …", "merged from the digest"), and the PM never
+writes `promote <version>`, never approves the `stable` environment's deployment and never
+answers an `owner-decision` line: that rule and the `stable` environment's required reviewer are
+the guards.
 
 ### Community routines
 
@@ -669,6 +691,80 @@ anything else fails the job.
   write their output file, and every draft passes the deterministic rules above and your approval
   before anything is posted, so the worst case is a bad draft or a misleading report in a private
   issue.
+
+### Owned posts
+
+[`social-owned.yml`](../.github/workflows/social-owned.yml) writes the posts for Octopush's own
+accounts (X, Bluesky, the LinkedIn company page) around
+[`scripts/routines/owned.mjs`](../scripts/routines/owned.mjs). It runs Mondays at 06:30 Bogotá (a
+backup schedule at 11:10 skips a week already filed), and once after each successful
+`promote.yml` (kind `release`, about the latest stable release; `promote.yml` edits the release
+with `GITHUB_TOKEN`, which fires no `release` event, so the job listens for its completion).
+**Run workflow** takes `mode` (`agent`; `seed` to file the hand-written first batch
+[`owned-seed.json`](../scripts/routines/owned-seed.json) with no agent; or `clips` to record
+every clip of the catalog as a workflow artifact, filing nothing) and `kind`.
+
+- **The agent** (role `social`, brief `briefs/social-owned.md`) has web search, the checkout
+  read-only and one output file, `.agent-out/social-owned.json`. No GitHub, no Buffer, no shell.
+  Its context (`owned.mjs context`) is the `marketing/` rulebook, `free-vs-pro.md`, the last four
+  stable releases, the blog's slugs, the last six owned issues and VISION §2, §3 and §5, fenced as
+  untrusted data and read with an App token revoked before the agent starts.
+- **Inert until allowed:** while octopush-web's `marketing/README.md` on `main` has no
+  `## Owned accounts` section, `check` exits 3 and `post` files and drafts nothing.
+- **`owned.mjs post`** validates the file (NFKC; invisible and look-alike characters refused) and
+  leaves out, with the reason in the issue, any post that: is over X's 280 (a link counts 23),
+  Bluesky's 300 graphemes (a link counted whole) or LinkedIn's 3,000; isn't English; has hype
+  words, emoji, an `@mention`, more than two hashtags, HTML, a competitor's name or a bare domain;
+  links anything but `https://octopush.sh/`, `/blog|docs|guides|vs|alternatives/…` with no query,
+  or `/download?src=<that text's channel>`; talks about plans, prices, accounts or privacy (the
+  `social.mjs` rule, plus any currency) without the `plan-boundary` flag; has a claim whose source
+  isn't a release, a file at a release tag, or an octopush.sh page; repeats the X text of an owned
+  post (issue or bot comment) from the last 12 weeks; or goes past the link budget (one kept post
+  in three, a link on any channel counting). A secret value anywhere in the file stops the run.
+- It files the issue "Owned posts YYYY-MM-DD" (or "… · vX.Y.Z") with a fresh issues-write App
+  token **first**, then, when the `BUFFER_API_KEY` secret is set, saves each unflagged post as a
+  **Buffer draft** on each channel (`saveToDraft: true`, fixed in `DRAFT_INPUT`; the script
+  defines no other Buffer mutation), and comments the result on the issue. A post with a flag
+  (`plan-boundary`, `verify`) stays in the issue only, since flags don't show in Buffer; the seed's
+  `plan-boundary` posts are the exception, reviewed in their PR. X and Bluesky use the one channel
+  of that service, or the id pinned in the repo variable `BUFFER_CHANNEL_X` /
+  `BUFFER_CHANNEL_BLUESKY`; **LinkedIn is used only when `BUFFER_CHANNEL_LINKEDIN` is pinned**,
+  because Buffer can't tell the company page from a personal profile. With several Buffer
+  organizations, set `BUFFER_ORGANIZATION_ID`. The key reaches only that last step, after the
+  agent has exited, and is checked against the file and the issue like the other secrets. A
+  refused draft fails the run. The public log gets post ids, fingerprints and counts, never texts.
+- **Media:** each post names one `media` value from a fixed list
+  ([`owned-media.json`](../scripts/routines/owned-media.json), read by
+  [`owned-media.mjs`](../scripts/routines/owned-media.mjs)): `clip:<key>` (a released What's
+  new changeset with steps), `change:<slug>` (release runs: one of that release's changesets with
+  steps), `shot:<key>` (a `docs/screenshots/` file), `blog` (the cover image of the octopush.sh
+  blog post the text links to) or `none`. A first job, `record`, records every clip a post may
+  name (the whole catalog, and on a release run that release's changes) before the agent writes
+  anything. It checks out `main`, gets no secret (only the read-only `GITHUB_TOKEN`, to find a release, before any
+  dependency is installed), no write permission and nothing from the agent,
+  because it runs `npm ci` and a browser: the What's new recorder
+  ([`scripts/clips`](../scripts/clips/README.md): the real frontend on mocked data, headless
+  Chromium, `--max-mb 8`) and a conversion to H.264 MP4 for X. It hands the clips on as an
+  artifact, so they are public for three days (fourteen after a `clips` run); the posts never leave the job that writes them,
+  because this repo's artifacts are public. The clips are downloaded before the agent's context
+  is written, and the agent is offered only the clips that recorded this run (with none, only
+  screenshots, the blog cover or text). The agent picks a key; it never chooses what is
+  recorded. After the agent exits, `post` uploads each post's file once to Buffer's media store
+  (`uploads.buffer.com`, one tus request; a video is polled until Buffer has processed it; every
+  request has a timeout, and all the run's media share eight minutes) and attaches it to the
+  post's drafts. The posts are filed even when recording failed. A clip that fails to record or
+  upload, or a draft Buffer refuses with its media, leaves that post as text (a picture over
+  Bluesky's size limit goes there as text), and the issue's Buffer line names it. Assets no
+  draft uses are deleted by Buffer after seven days.
+- **Approval is in Buffer:** open Drafts, edit if you like, tap **Add to Queue**, or delete the
+  draft. Comments on the issue are not approvals (octopush-web `marketing/README.md`, "Owned
+  accounts"). Without the secret the posts are in the issue only.
+
+Setup: create the X, Bluesky and LinkedIn page accounts, connect them in Buffer (the free plan
+takes three channels), create a key at publish.buffer.com → Settings → API and save it as the
+repo secret `BUFFER_API_KEY` (it needs the `assets:write` and `assets:read` scopes for media;
+without them every post is drafted as text); set `BUFFER_CHANNEL_LINKEDIN` to the company page's channel id
+(it is in the channel's URL in Buffer). Then **Run workflow** with `mode: seed` once.
 
 ### What keeps it safe
 

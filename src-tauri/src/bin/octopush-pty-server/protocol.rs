@@ -24,7 +24,10 @@ pub const DAEMON_PROTOCOL_VERSION: u32 = 2;
 /// the protocol matches) can tell, when it attaches, what to expect.
 ///
 /// - `foreground_job`: `Event::Foreground` carries `job`.
-pub const DAEMON_FEATURES: &[&str] = &["foreground_job"];
+/// - `replay_done`: every `attach` ends its replay with `Event::ReplayDone`.
+///   Daemons have sent it since before this list existed; it is named so the
+///   app can rely on it (#1739).
+pub const DAEMON_FEATURES: &[&str] = &["foreground_job", "replay_done"];
 
 // ---------------------------------------------------------------------------
 // Requests
@@ -85,6 +88,11 @@ pub struct AttachParams {
     pub id: String,
     /// If set, replay all buffered chunks with seq >= since_seq before live data.
     pub since_seq: Option<u64>,
+    /// Never replay the disk log: when the ring no longer reaches back to
+    /// `since_seq`, replay what it holds. The app's re-attach after a
+    /// reconnect sets it, since the pane already shows its history (#1743).
+    #[serde(default)]
+    pub ring_only: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -261,12 +269,11 @@ pub enum Event {
     /// Sent once per `attach`, after the last replayed scrollback chunk:
     /// every `Data` event the attachment receives after it is live output.
     /// Lets the app tell history from new output (its OSC 52 clipboard guard
-    /// refuses to act on history). The replay is queued on this connection's
-    /// FIFO before this marker, so no history can follow it; live output
-    /// produced in the instant of the attach can *precede* it (the PTY reader
-    /// enqueues it concurrently), which only ever errs toward treating live
-    /// output as history — never the reverse.
-    ReplayDone { id: String },
+    /// refuses to act on history). The `ok`, the replay and this marker are
+    /// queued on this connection's FIFO under the state lock, before any live
+    /// chunk (#1743). `next_seq` is the seq live output starts at: the replay
+    /// covered everything before it, so a later attach can resume from it.
+    ReplayDone { id: String, next_seq: u64 },
 }
 
 // ---------------------------------------------------------------------------
@@ -317,7 +324,7 @@ mod tests {
         assert!(s.contains("\"type\":\"version\""), "got: {s}");
         assert!(s.contains(&format!("\"protocol_version\":{DAEMON_PROTOCOL_VERSION}")), "got: {s}");
         assert!(s.contains("\"version\":\"9.9.9\""), "got: {s}");
-        assert!(s.contains("\"features\":[\"foreground_job\"]"), "got: {s}");
+        assert!(s.contains("\"features\":[\"foreground_job\",\"replay_done\"]"), "got: {s}");
     }
 
     #[test]

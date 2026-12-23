@@ -49,11 +49,14 @@ describe("connection copy", () => {
   });
 
   it("a CLI that didn't connect says the exact next step", () => {
-    expect(signInNote(result({ signInCommand: "claude" }))).toEqual({
-      before: "Claude Code isn't signed in. Run ",
-      command: "claude",
-      after: " in a terminal and sign in, then check again.",
-    });
+    // Claude Code's command is the one every sign-in hint names (#1570).
+    for (const signInCommand of ["claude auth login", "claude", null]) {
+      expect(signInNote(result({ signInCommand }))).toEqual({
+        before: "Claude Code isn't signed in. Run ",
+        command: "claude auth login",
+        after: " in a terminal and sign in, then check again.",
+      });
+    }
     const codex = signInNote(result({ id: "codex", signInCommand: "codex login" }));
     expect(codex.before + codex.command + codex.after).toBe("Codex isn't signed in. Run codex login in a terminal, then check again.");
     expect(signInNote(result({ signIn: "unknown" })).before).toBe(

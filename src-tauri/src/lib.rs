@@ -24,11 +24,14 @@ pub mod crew;
 pub mod db;
 pub mod entitlement;
 pub mod entitlement_token;
+pub mod epiku_handoffs;
 pub mod error;
 mod file_open;
 mod file_seen;
+pub mod findings;
 mod fleet_status;
 pub mod fs_safe;
+pub mod handoff;
 mod menu_bar;
 pub mod gateway;
 pub mod git_ops;
@@ -58,10 +61,12 @@ pub mod skills;
 mod state;
 pub mod sync;
 pub mod talk_checkpoints;
+pub mod talk_draft;
 pub mod talk_guard;
 pub mod permissions;
 pub mod talk_procs;
 pub mod talk_shell;
+pub mod talk_stop;
 pub mod workspace;
 pub mod workspace_ports;
 pub mod workspace_setup;
@@ -288,6 +293,7 @@ pub fn run() {
             commands::update_mission,
             commands::archive_mission,
             commands::logbook_summary,
+            commands::get_mission_findings,
             commands::get_git_status,
             commands::list_branches,
             commands::workspaces_git_summary,
@@ -372,6 +378,12 @@ pub fn run() {
             commands::list_runs,
             commands::list_active_runs,
             commands::list_runs_settled_since,
+            commands::list_handoffs,
+            commands::get_workspace_handoff,
+            commands::clear_workspace_handoff,
+            commands::open_epiku_handoff,
+            commands::dismiss_epiku_handoff,
+            commands::poke_epiku_handoffs,
             commands::resolve_checkpoint,
             commands::answer_blocker,
             commands::abort_run,
@@ -533,6 +545,8 @@ pub fn run() {
             commands::save_issue_tracker_config,
             commands::get_project_issue_tracker,
             commands::set_project_issue_tracker,
+            commands::set_project_epiku_handoffs,
+            commands::get_epiku_handoff_status,
             commands::get_epiku_config,
             commands::save_epiku_config,
             commands::remove_epiku_config,
@@ -680,8 +694,25 @@ pub fn run() {
 
             // Claude Code hook signals from Run terminals → attention events.
             claude_hooks::spawn_poller(app.handle().clone(), std::sync::Arc::clone(&state.db));
+            // Hand-offs from outside agents (#1686): octopush-mcp writes from
+            // another process, so the app watches the store for them. Those
+            // that come through Epiku (#1698) are read by the app itself,
+            // which nudges the watcher when it kept one.
+            let handoff_nudge = handoff::Nudge::default();
+            handoff::spawn_watcher(app.handle().clone(), std::sync::Arc::clone(&state.db), handoff_nudge.clone());
+            epiku_handoffs::spawn_reader(std::sync::Arc::clone(&state.db), handoff_nudge);
             // Existing worktrees follow the setting too, not only new ones.
             commands::sync_claude_hooks_later(&state.db);
+            // Workspaces made before worktrees were locked get their git lock.
+            {
+                let db = std::sync::Arc::clone(&state.db);
+                tauri::async_runtime::spawn_blocking(move || {
+                    let n = workspace::lock_managed_worktrees(&db);
+                    if n > 0 {
+                        tracing::info!(count = n, "locked workspace worktrees");
+                    }
+                });
+            }
 
             // Pricing: give $0 ledger rows a price if their model has one now
             // (e.g. a model this release added to the table) and mark the
@@ -907,11 +938,10 @@ fn restore_active_sessions(app: tauri::AppHandle, state: &AppState) {
             }
         }
 
-        let db_for_hook = std::sync::Arc::clone(&state.db);
-        let scanner_hook: crate::pty_manager::OutputHook = Box::new(move |sid, seq, bytes| {
-            let engine =
-                crate::token_engine::TokenEngine::new(std::sync::Arc::clone(&db_for_hook));
-            engine.scan_and_record(sid, seq, bytes);
+        // One engine for the hook's life (#1799).
+        let engine = crate::token_engine::TokenEngine::new(std::sync::Arc::clone(&state.db));
+        let scanner_hook: crate::pty_manager::OutputHook = Box::new(move |sid, out| {
+            engine.scan_output(sid, out);
         });
 
         if let Err(e) = state.pty.lock().spawn(

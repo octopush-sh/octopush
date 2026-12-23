@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { branchFloorChars, BRANCH_FLOOR_CH, ContextHeader, outsideLine } from "./ContextHeader";
+import { branchFloorChars, BRANCH_FLOOR_CH, ContextHeader, outsideLine, SHIPS_NOTHING_TITLE } from "./ContextHeader";
 import { useWorkspaceListenersStore } from "../stores/workspaceListenersStore";
 import { MidTruncate } from "./primitives/MidTruncate";
 import { useIssuesStore } from "../stores/issuesStore";
@@ -225,6 +225,14 @@ describe("ContextHeader", () => {
     );
     expect(screen.getByText("test")).toBeInTheDocument();
     expect(screen.getByTitle(/ships nothing/i)).toHaveAttribute("data-tour", "context-ships-nothing");
+    // It says where the tools on PATH are checked, and where only git push
+    // is refused (#1786): "terminal", since Talk's own bash holds it.
+    const title = screen.getByTitle(/ships nothing/i).getAttribute("title");
+    expect(title).toBe(SHIPS_NOTHING_TITLE);
+    expect(title).toContain("In Talk, in crews and in zsh, bash, sh and dash terminals, git, gh and the publish and deploy tools found on PATH are checked too");
+    expect(title).toContain("in a fish terminal, or one whose shell the barrier doesn't wrap, only git push is.");
+    expect(title).toContain("or a tool called by its full path, isn't.");
+    expect(title).not.toMatch(/a script finds on PATH/);
     rerender(<ContextHeader {...baseProps} workspaceName="X" branch="x" gitStatus={null} missionIntent="review" missionGitIsolation="readonly" />);
     expect(screen.queryByTitle(/ships nothing/i)).not.toBeInTheDocument();
     rerender(<ContextHeader {...baseProps} workspaceName="X" branch="x" gitStatus={null} missionIntent="build" missionGitIsolation="ephemeral" />);

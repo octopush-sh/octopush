@@ -9,8 +9,11 @@ import { copyToClipboard } from "../lib/clipboard";
 import { attachOsc52Clipboard } from "../lib/osc52";
 import { registerTerminalBuffer } from "../lib/terminalBuffers";
 import { joinWrappedRows } from "../lib/talkContext";
+import { activatePathLink, activateWebLink, pathLinksAt } from "../lib/terminalPathLinks";
 import type {
   PtyAttentionEvent,
+  PtyBarrierEvent,
+  PtyBarrierProofEvent,
   PtyDataEvent,
   PtyExitEvent,
   PtyForegroundEvent,
@@ -38,6 +41,7 @@ import { remeasureOnFontLoad } from "../lib/xtermFontLoad";
 import { Reveal } from "./primitives/Reveal";
 import { OctoMark } from "./icons/OctoMark";
 import { Button, FOCUS_RING } from "./controls/Button";
+import { pushToast } from "./Toasts";
 import { SessionHeader } from "./run/SessionHeader";
 
 // Terminal zoom bounds. The zoom is session-local (not persisted): each pane
@@ -96,6 +100,40 @@ const BUSY_OFF_LINGER_MS = 1500;
 export const RESTARTED_NOTE =
   "[restarted behind the process barrier: this workspace's mission now ships nothing]";
 
+/** What still holds in a ship-nothing terminal the barrier isn't proven in. */
+const STILL_REFUSED = "git push is still refused; gh and the publish and deploy tools may run unchecked here.";
+
+/** The line a pane shows for its shell's barrier proof (`pty://barrier`,
+ *  #1787), or null for none: a proven shell is quiet, unless it proves itself
+ *  after the pane said it wasn't. */
+export function barrierLine(ev: PtyBarrierProofEvent): string | null {
+  switch (ev.state) {
+    case "proven":
+      return ev.late ? "[process barrier proven.]" : null;
+    case "fell": {
+      const still = ev.pushHeld ? STILL_REFUSED : "git push, gh and the publish and deploy tools may run unchecked here.";
+      return `[process barrier not held: after this shell's startup files, ${ev.missing ?? "something is missing"}. ${still}]`;
+    }
+    case "unproven":
+      return `[process barrier not proven: this shell hasn't reported after its startup files. ${STILL_REFUSED}]`;
+    case "replaced":
+      return "[process barrier not proven: this terminal's shell was replaced by another program.]";
+    default:
+      return null;
+  }
+}
+
+/** The line a pane shows when its terminal's shell is one the process
+ *  barrier has no wrapper for (`pty://barrier`, `unwrapped`, #1786): what
+ *  still holds there, and what its startup files can undo. */
+export function barrierNote(shell: string): string {
+  return (
+    `[process barrier: this terminal runs ${shell}. git push is refused here. ` +
+    "gh and the publish and deploy tools are checked only while the barrier's folder stays first on PATH, " +
+    `and ${shell}'s startup files can move it. A zsh, bash, sh or dash terminal puts it back first after its startup files.]`
+  );
+}
+
 interface Props {
   /** Stable terminal record id — used as React key; never changes for this tab. */
   terminalId: string;
@@ -134,11 +172,13 @@ interface Props {
    */
   onReattach?: () => void;
   /**
-   * Called when the user clicks a file-path link rendered in the terminal
-   * output. Receives the raw matched path (may be relative to the workspace
-   * or absolute). The parent typically routes this through Review → Editor.
+   * Called when the user ⌘/Ctrl-clicks a file-path link in the terminal
+   * output. Receives the path as printed, relative to the workspace or
+   * absolute (a `~/` path arrives with the home folder put in), and the
+   * 1-based `line` and `col` of a `:line[:col]` suffix. The parent routes it
+   * through Review → Editor.
    */
-  onOpenFile?: (path: string) => void;
+  onOpenFile?: (path: string, line?: number, col?: number) => void;
 }
 
 export function TerminalPane({
@@ -336,7 +376,20 @@ export function TerminalPane({
 
     const fit = new FitAddon();
     term.loadAddon(fit);
-    term.loadAddon(new WebLinksAddon());
+    // Whether the pointer is over a link, a path or a URL (each provider's
+    // hover/leave). A macOS Ctrl-click on one is the link's, not a secondary
+    // click: see the `contextmenu` guard below.
+    let overLink = false;
+    const linkHover = {
+      hover: () => {
+        overLink = true;
+      },
+      leave: () => {
+        overLink = false;
+      },
+    };
+    // URLs open on ⌘/Ctrl-click, like the path links below.
+    term.loadAddon(new WebLinksAddon((event, uri) => activateWebLink(event, uri), linkHover));
     term.open(hostRef.current);
     termRef.current = term;
     fitRef.current = fit;
@@ -459,6 +512,16 @@ export function TerminalPane({
       });
     }
     const copyEl = containerRef.current;
+    // On macOS a Ctrl-click is also a secondary click and fires `contextmenu`
+    // before the link opens on mouseup. Over a link that click is the link's:
+    // no native menu, no copy, and xterm doesn't select the word under it
+    // (this runs in the capture phase, ahead of xterm's own listener).
+    const onLinkContextMenu = (e: MouseEvent) => {
+      if (!overLink || !e.ctrlKey || !isMac()) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    };
+    copyEl.addEventListener("contextmenu", onLinkContextMenu, true);
     const onContextMenu = (e: MouseEvent) => {
       const sel = term.getSelection?.();
       if (sel) {
@@ -520,66 +583,40 @@ export function TerminalPane({
     };
     copyEl.addEventListener("wheel", onWheel, { passive: false });
 
-    // File-path link provider — scans each rendered terminal line for
-    // path-shaped tokens (anything with at least one slash + a short
-    // extension) and turns them into clickable links. Excludes URL
-    // fragments (the WebLinksAddon already handles those).
+    // File-path links: ⌘/Ctrl-click a path the terminal printed to open it
+    // (lib/terminalPathLinks). Absolute paths link from their root, `~/` is
+    // the home folder, relative ones resolve against the workspace, a
+    // `:line[:col]` lands the cursor there, and a path wrapped across rows is
+    // one link. URLs stay the WebLinksAddon's (same modifier). A plain click does nothing:
+    // agent output is full of paths, and selecting text in it must not jump
+    // to Review.
     //
-    // Pattern intent:
-    //   - optional `./` or `../` prefix
-    //   - one or more `<chunk>/` segments
-    //   - a final `<chunk>.<ext>` token
-    //   - optional `:line` or `:line:col` suffix (Vite/TS error format)
-    const filePathRegex =
-      /(?<![\w/:])(?:\.{1,2}\/)?(?:[\w@.\-]+\/)+[\w@.\-]+\.[A-Za-z0-9]{1,8}(?::\d+(?::\d+)?)?/g;
-
     // Some test environments stub Terminal without `registerLinkProvider`;
     // skip the link-provider registration there.
     if (typeof term.registerLinkProvider === "function") {
-    term.registerLinkProvider({
-      provideLinks(bufferLineNumber, callback) {
-        const line = term.buffer.active.getLine(bufferLineNumber - 1);
-        if (!line) {
-          callback(undefined);
-          return;
-        }
-        const text = line.translateToString(true);
-        if (!text) {
-          callback([]);
-          return;
-        }
-        const links: Array<{
-          range: {
-            start: { x: number; y: number };
-            end: { x: number; y: number };
-          };
-          text: string;
-          activate: (_e: MouseEvent, txt: string) => void;
-          hover?: () => void;
-          leave?: () => void;
-        }> = [];
-        let match: RegExpExecArray | null;
-        filePathRegex.lastIndex = 0;
-        while ((match = filePathRegex.exec(text)) !== null) {
-          const startCol = match.index + 1;
-          const endCol = startCol + match[0].length - 1;
-          links.push({
-            range: {
-              start: { x: startCol, y: bufferLineNumber },
-              end: { x: endCol, y: bufferLineNumber },
-            },
-            text: match[0],
-            activate: (_e, txt) => {
-              // Strip any `:line[:col]` suffix — the editor opens at top
-              // for now; jumping to a line is a future enhancement.
-              const pathOnly = txt.replace(/:\d+(?::\d+)?$/, "");
-              onOpenFileRef.current?.(pathOnly);
-            },
-          });
-        }
-        callback(links);
-      },
-    });
+      term.registerLinkProvider({
+        provideLinks(bufferLineNumber, callback) {
+          const links = pathLinksAt(term.buffer.active, bufferLineNumber);
+          callback(
+            links.map((link) => ({
+              range: link.range,
+              text: link.text,
+              ...linkHover,
+              activate: (event) =>
+                void activatePathLink(link, event, {
+                  open: (path, line, col) => onOpenFileRef.current?.(path, line, col),
+                  homeDir: ipc.homeDir,
+                  fail: (path, e) =>
+                    pushToast({
+                      level: "error",
+                      title: "Could not open file",
+                      body: `${path}: ${String(e)}`,
+                    }),
+                }),
+            })),
+          );
+        },
+      });
     }
 
     // Debounced ResizeObserver — observe the WRAPPER (the pane's stable outer
@@ -624,6 +661,10 @@ export function TerminalPane({
     let unlistenExit: UnlistenFn | undefined;
     let unlistenRestarted: UnlistenFn | undefined;
     let unlistenReattached: UnlistenFn | undefined;
+    let unlistenBarrier: UnlistenFn | undefined;
+    // The last barrier state this pane wrote a line for, so each shows once
+    // per shell; a restart starts a new shell.
+    let barrierShown: string | null = null;
 
     const markOutput = () => {
       if (hasOutputRef.current) return;
@@ -637,8 +678,9 @@ export function TerminalPane({
       if (ev.payload.sessionId !== ptySessionIdRef.current) return;
       markOutput();
       // `replay` marks scrollback the daemon is showing again after a
-      // reattach; the OSC 52 gate must not act on it.
-      osc52.write(new Uint8Array(ev.payload.bytes), ev.payload.replay === true);
+      // reattach; the OSC 52 gate must not act on it. `replayEnds` says the
+      // daemon marks where that ends, so the tag is exact (see onData below).
+      osc52.write(new Uint8Array(ev.payload.bytes), ev.payload.replay === true, ev.payload.replayEnds === true);
     }).then((u) => {
       unlistenData = u;
     });
@@ -735,18 +777,54 @@ export function TerminalPane({
       unlistenExit = u;
     });
 
+    // Whether this pane said what the barrier holds in the shell it started
+    // or attached to (`pty://barrier`).
+    let barrierTold = false;
+
     // A terminal of a workspace whose mission ships nothing that ran from
     // before the posture changed: the backend replaced its shell with a fresh
     // one behind the process barrier, where the old one sat (#1275). The
-    // output that follows is the new shell's.
+    // output that follows is the new shell's, which may be told what the
+    // barrier holds in it again (`pty://barrier`, below).
     listen<PtyRestartedEvent>("pty://restarted", (ev) => {
       if (ev.payload.sessionId !== ptySessionIdRef.current) return;
       markOutput();
       term.writeln(`\r\n\x1b[2;37m${RESTARTED_NOTE}\x1b[0m`);
+      barrierShown = null;
+      barrierTold = false;
       // A fresh shell holds the terminal: no agent from before holds it.
       useTerminalsStore.getState().setJob(workspaceIdRef.current, ev.payload.sessionId, null);
     }).then((u) => {
       unlistenRestarted = u;
+    });
+
+    // What the process barrier holds in this ship-nothing terminal's shell.
+    // `unwrapped` (#1786): the shell, as the OS says it runs, is one the
+    // barrier has no wrapper for; say what still holds there, once per shell.
+    // The backend reads it on the sweep's pass and sends it once per shell
+    // and attachment; its name is one of the shells it knows.
+    // A proof (#1787): what the shell proved once its startup files ran; one
+    // line when it isn't held, isn't proven, or was replaced, and when it
+    // proves itself late. The line is all it does: a proof never restarts a
+    // terminal.
+    listen<PtyBarrierEvent>("pty://barrier", (ev) => {
+      const p = ev.payload;
+      if (p.sessionId !== ptySessionIdRef.current) return;
+      if (p.state === "unwrapped") {
+        if (barrierTold || !/^[a-z0-9]+$/.test(p.shell)) return;
+        barrierTold = true;
+        markOutput();
+        term.writeln(`\r\n\x1b[2;37m${barrierNote(p.shell)}\x1b[0m`);
+        return;
+      }
+      if (p.state === barrierShown) return;
+      const line = barrierLine(p);
+      barrierShown = p.state;
+      if (!line) return;
+      markOutput();
+      term.writeln(`\r\n\x1b[2;37m${line}\x1b[0m`);
+    }).then((u) => {
+      unlistenBarrier = u;
     });
 
     // Fired by the backend when spawn_or_attach chose the reattach path.
@@ -798,7 +876,17 @@ export function TerminalPane({
       if (!ptyId) return;
       // Only a key or paste answers a prompt — not xterm's own query replies
       // or mouse reports, which arrive here too.
-      if (isTypedInput(data)) applyShownWaiting({ type: "input" });
+      const typed = isTypedInput(data);
+      // Replayed scrollback holds the queries programs once sent (a prompt's
+      // or a CLI's device-attribute, cursor-position and colour queries);
+      // xterm answers them again as it parses the history. Nobody asked now,
+      // so the shell would take the answers as typed text: stray characters
+      // at the prompt (#1739). Keys and pastes always go through. Only while
+      // the history is marked as such: a daemon that doesn't mark the end of
+      // its replay leaves live output tagged as history, and a live
+      // program's queries and mouse reports must reach it.
+      if (!typed && osc52.inMarkedHistory()) return;
+      if (typed) applyShownWaiting({ type: "input" });
       ipc.writeTextToSession(ptyId, data).catch(() => {});
     });
 
@@ -826,6 +914,8 @@ export function TerminalPane({
     // never a raw error line inside the terminal.
     const spawn = () => {
       jobSeen = false;
+      barrierTold = false;
+      barrierShown = null;
       ipc.spawnOrAttachTerminal(terminalId, workspacePath, label).then(
         (result) => {
           if (cancelled) return;
@@ -870,6 +960,7 @@ export function TerminalPane({
       unlistenData?.();
       unlistenExit?.();
       unlistenRestarted?.();
+      unlistenBarrier?.();
       unlistenReattached?.();
       unlistenAttention?.();
       unlistenSettled?.();
@@ -881,6 +972,7 @@ export function TerminalPane({
       unsubscribePrefs();
       motionQuery?.removeEventListener?.("change", onMotionChange);
       copyEl.removeEventListener("contextmenu", onContextMenu);
+      copyEl.removeEventListener("contextmenu", onLinkContextMenu, true);
       copyEl.removeEventListener("mousedown", onMouseDownCapture, true);
       copyEl.removeEventListener("wheel", onWheel);
       unregisterBuffer();

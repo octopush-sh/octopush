@@ -108,6 +108,10 @@ const APPROVED_INVENTORY = [
     "Integrations you connect — Jira, Epiku, GitHub, a LiteLLM gateway, MCP servers — and your git remotes." +
     "Update checks — octopush.sh/update/latest.json and GitHub releases." +
     "LiteLLM's public pricing table on GitHub, when you refresh pricing.",
+  // #1698 (the PM builds this under the owner's delegation; the destination
+  // and payload are the ones Epiku already has: no new place data goes).
+  // #1784: the pick-up told back to the same Epiku (owner's decision, 2026-12-19).
+  "Hand-offs from Epiku: only for a project where you turn on Receive hand-offs from Epiku. Octopush asks your Epiku for the hand-offs addressed to you every minute while it is open (less often after a failed read, and at once when its window gets focus), sending only your token and the project id. Each is kept in octopush.db; dismissing one removes its text and keeps its id, so it never arrives twice. When one arrives to wait in Mission Control, Octopush tells your Epiku it picked it up, sending only your token, the project id, the hand-off's id and the name Octopush. Nothing else is written to Epiku.",
   // #1319 (PM decision: the Privacy pane's two sentences ship with C2).
   "Setup: Detection looks only at this Mac: it asks each CLI for its version and Ollama for its models, and checks whether your shell sets key variables. Nothing it finds leaves the Mac. Use that key copies a key from your shell into ~/.octopush/settings.json, and only when you click it.",
   "No analytics, no telemetry.",
@@ -126,7 +130,7 @@ describe("PrivacyPane — the data inventory is a real list (#875)", () => {
     expect(items().map((li) => li.textContent)).toEqual(APPROVED_INVENTORY);
     expect(list.textContent).not.toContain("·");
     expect(OUTBOUND.join("")).toBe(APPROVED_INVENTORY[2].slice("Outbound traffic, only to:".length));
-    expect(AGENT_CLI_NOTE).toBe(APPROVED_INVENTORY[5]);
+    expect(AGENT_CLI_NOTE).toBe(APPROVED_INVENTORY[6]);
   });
 
   it("gives every item the same native marker and a hanging indent", () => {
@@ -135,7 +139,7 @@ describe("PrivacyPane — the data inventory is a real list (#875)", () => {
     expect(list.tagName).toBe("UL");
     expect(list).toHaveClass("list-disc", "pl-4");
     expect(list).not.toHaveClass("list-inside");
-    expect(items()).toHaveLength(7);
+    expect(items()).toHaveLength(8);
     for (const li of items()) expect(li.tagName).toBe("LI");
   });
 
@@ -152,6 +156,7 @@ describe("PrivacyPane — the data inventory is a real list (#875)", () => {
       "Stored on this Mac:",
       "API keys:",
       "Outbound traffic, only to:",
+      "Hand-offs from Epiku:",
       "Setup:",
       "No analytics, no telemetry.",
       AGENT_CLI_LEAD_IN,

@@ -9,7 +9,7 @@
  * 6. Empty board → "The floor is quiet." + dispatch CTA
  */
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { render, screen, fireEvent, act } from "@testing-library/react";
+import { render, screen, fireEvent, act, within } from "@testing-library/react";
 import type { Run, RunStage, RunStatus } from "../lib/ipc";
 
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn().mockResolvedValue(() => {}) }));
@@ -501,12 +501,35 @@ describe("MissionControl", () => {
     // The identity may shrink, and its counts clip inside it rather than
     // spilling under the ledger; the ledger keeps its width and its side.
     expect(identity).toHaveClass("min-w-0");
-    const countsLine = screen.getByText("3 need you").closest("span.font-mono")!;
+    const countsLine = screen.getByTestId("mission-control-counts");
     expect(countsLine).toHaveClass("min-w-0", "overflow-hidden");
     expect(ledger).toHaveClass("ml-auto", "shrink-0");
     expect(ledger).toHaveTextContent(/saved \$.*under all-premium ·spent \$/);
     expect(ledger).toContainElement(screen.getByRole("button", { name: "Send out a crew" }));
     expect(ledger).toContainElement(screen.getByRole("button", { name: "Close Mission Control" }));
+  });
+
+  it("sets the header's words in sans and only its figures in mono (#1555)", () => {
+    useRunsStore.setState({
+      runsByWs: {
+        "ws-a": [mkRun("a", "paused"), mkRun("b", "paused"), mkRun("c", "paused")],
+        "ws-r": [mkRun("r1", "running", { costUsd: 0.7, baselineUsd: 3.2 })],
+      },
+    });
+    renderRoom();
+    const counts = screen.getByTestId("mission-control-counts");
+    expect(counts).toHaveTextContent("3 need you·1 in flight");
+    expect(counts.className).not.toContain("font-mono");
+    const figures = [...counts.querySelectorAll(".font-mono")].map((el) => el.textContent);
+    expect(figures).toEqual(["3", "1"]);
+    const spend = screen.getByTestId("mission-control-spend");
+    expect(spend.className).not.toContain("font-mono");
+    expect(spend).toHaveTextContent(/^saved \$[\d.]+· \d+% under all-premium ·spent \$[\d.]+$/);
+    expect([...spend.querySelectorAll(".font-mono")].map((el) => el.textContent)).toEqual([
+      expect.stringMatching(/^\$[\d.]+$/),
+      expect.stringMatching(/^\d+%$/),
+      expect.stringMatching(/^\$[\d.]+$/),
+    ]);
   });
 
   it("has no away line while loading, when nothing settled, or for session-only settles", () => {
@@ -598,15 +621,15 @@ describe("MissionControl", () => {
     const run = mkRun("a", "paused");
     const stopped = {
       ...mkStage("s1", "a", 0, "failed"),
-      error: "Claude sign-in expired: run `claude /login`, then resume.\n(halt: sign_in_expired)\nOAuth token has expired · request timed out",
+      error: "Claude sign-in expired: run `claude auth login`, then resume.\n(halt: sign_in_expired)\nOAuth token has expired · request timed out",
     };
     useRunsStore.setState({ runsByWs: { "ws-a": [run] }, detailByRun: { a: { run, stages: [stopped] } } });
     const { container } = renderRoom();
     expect(screen.getByText("Needs you")).toBeTruthy();
     const line = container.querySelector('[data-tour="mission-control-sign-in"]')!;
-    expect(line.textContent).toBe("Claude sign-in expired: run `claude /login`, then resume.");
+    expect(line.textContent).toBe("Claude sign-in expired: run `claude auth login`, then resume.");
     expect(line.className).toContain("text-octo-rouge");
-    expect(screen.getByTitle("Claude sign-in expired — run claude /login, then resume")).toBeTruthy();
+    expect(screen.getByTitle("Claude sign-in expired — run claude auth login, then resume")).toBeTruthy();
     // Not a transient stall, whatever its tail says.
     expect(container.textContent).not.toContain("stalled");
   });
@@ -778,9 +801,14 @@ describe("MissionControl", () => {
       detailByRun: { a: { run, stages: [mkStage("s1", "a", 0, "running")] } },
     });
     renderRoom();
-    const total = screen.getByText("spent $2.87");
-    expect(total).toHaveClass("octo-tabular", "text-octo-ivory");
+    const amount = within(screen.getByTestId("mission-control-spend")).getByText("$2.87");
+    const total = amount.parentElement!;
+    expect(total).toHaveTextContent("spent $2.87");
+    expect(total).toHaveClass("text-octo-ivory");
     expect(total.className).not.toContain("brass");
+    // The word is sans, the amount mono (#1555).
+    expect(total.className).not.toContain("font-mono");
+    expect(amount).toHaveClass("octo-tabular", "font-mono");
   });
 
   it("a question-block reads distinctly from an approval gate (asked you, not the gate)", () => {

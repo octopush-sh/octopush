@@ -82,10 +82,11 @@ pub async fn create_session(
 
     // Build a token scanner hook wired to the shared TokenEngine. `scan_and_record`
     // gates on the daemon `seq` so a reattach's replayed scrollback isn't re-counted.
-    let db_for_hook = std::sync::Arc::clone(&state.db);
-    let scanner_hook: crate::pty_manager::OutputHook = Box::new(move |sid, seq, bytes| {
-        let engine = crate::token_engine::TokenEngine::new(std::sync::Arc::clone(&db_for_hook));
-        engine.scan_and_record(sid, seq, bytes);
+    // One engine for the hook's life: a disk-log replay's chunks all reach
+    // the same one, which holds its usage lines until the replay ends (#1799).
+    let engine = crate::token_engine::TokenEngine::new(std::sync::Arc::clone(&state.db));
+    let scanner_hook: crate::pty_manager::OutputHook = Box::new(move |sid, out| {
+        engine.scan_output(sid, out);
     });
 
     let mut env = run_terminal_env(&guard, &session.agent.model);
@@ -1448,13 +1449,22 @@ pub async fn update_mission(
 /// ephemeral-mission auto-archive; mirrors the guarded removal the
 /// `archive_workspace` command performs. Best-effort on the filesystem.
 fn archive_workspace_internal(state: &AppState, workspace_id: &str) -> AppResult<()> {
-    let ws = { state.db.lock().get_workspace(workspace_id)? };
+    archive_workspace_with(&state.db, &state.chat.procs, workspace_id)
+}
+
+/// [`archive_workspace_internal`] on the parts of the state it uses.
+pub(crate) fn archive_workspace_with(
+    db: &parking_lot::Mutex<crate::db::Db>,
+    procs: &Arc<crate::talk_procs::TalkProcs>,
+    workspace_id: &str,
+) -> AppResult<()> {
+    let ws = { db.lock().get_workspace(workspace_id)? };
     let Some(ws) = ws else { return Ok(()) };
-    let project_path = { state.db.lock().get_project(&ws.project_id)?.map(|p| p.path) };
+    let project_path = { db.lock().get_project(&ws.project_id)?.map(|p| p.path) };
     let Some(project_path) = project_path else { return Ok(()) };
     // Its conversations' Talk checkpoints go first (#958), while the worktree
     // is still there to run git in. Best-effort; a few ref deletions.
-    let threads = state.db.lock().chat_thread_ids(workspace_id).unwrap_or_default();
+    let threads = db.lock().chat_thread_ids(workspace_id).unwrap_or_default();
     if !threads.is_empty() {
         let root = expand_tilde(&project_path);
         let dir = ws
@@ -1465,8 +1475,8 @@ fn archive_workspace_internal(state: &AppState, workspace_id: &str) -> AppResult
             .unwrap_or_else(|| std::path::Path::new(&root));
         crate::talk_checkpoints::prune_threads(dir, &threads);
     }
-    if owns_worktree_on_disk(&state.db, workspace_id, &project_path, ws.worktree_path.as_deref()) {
-        crate::claude_hooks::remove_for_workspace(&state.db, workspace_id, ws.worktree_path.as_deref());
+    if owns_worktree_on_disk(db, workspace_id, &project_path, ws.worktree_path.as_deref()) {
+        crate::claude_hooks::remove_for_workspace(db, workspace_id, ws.worktree_path.as_deref());
         if let Some(wt) = &ws.worktree_path {
             let _ = crate::git_ops::delete_worktree(
                 std::path::Path::new(&project_path),
@@ -1478,9 +1488,9 @@ fn archive_workspace_internal(state: &AppState, workspace_id: &str) -> AppResult
             }
         }
     }
-    state.db.lock().archive_workspace(workspace_id)?;
+    db.lock().archive_workspace(workspace_id)?;
     // Its conversations' background processes stop (#1160), off this thread.
-    let procs = std::sync::Arc::clone(&state.chat.procs);
+    let procs = std::sync::Arc::clone(procs);
     std::thread::spawn(move || {
         for thread in threads {
             procs.close_thread(&thread);
@@ -1522,6 +1532,17 @@ pub async fn logbook_summary(
         .db
         .lock()
         .logbook_summary(&scope_type, scope_id.as_deref(), &from, &to)
+}
+
+/// A ship-nothing mission's findings (#1238): its newest report and how many
+/// came before it; `None` until its director files one. Free, like the
+/// mission itself (owner, 2026-12-19). Reports outlive the workspace.
+#[tauri::command]
+pub async fn get_mission_findings(
+    state: State<'_, AppState>,
+    mission_id: String,
+) -> AppResult<Option<crate::findings::MissionFindings>> {
+    crate::findings::latest(&state.db.lock(), &mission_id)
 }
 
 /// Local + remote-tracking branches for the workspace creator's base picker.
@@ -2324,6 +2345,14 @@ fn ensure_worktree_is_idle(state: &AppState, thread_id: &str, worktree: &std::pa
         return Err(AppError::Other(
             "Another conversation is running a turn in this workspace. Wait for it or stop it before rewinding files.".into(),
         ));
+    }
+    // A turn Stop ended from outside may still write files until it comes
+    // back from where it was blocked (#1684).
+    if state.chat.is_unwinding(thread_id) {
+        return Err(AppError::Other(crate::chat_engine::TURN_UNWINDING.into()));
+    }
+    if state.chat.any_unwinding(&threads) {
+        return Err(AppError::Other(crate::chat_engine::WORKTREE_TURN_UNWINDING.into()));
     }
     if run {
         return Err(AppError::Other(
@@ -3473,6 +3502,78 @@ pub async fn list_runs_settled_since(
         None => db.away_since(chrono::Utc::now())?,
     };
     db.list_runs_settled_since(&since)
+}
+
+/// What outside agents handed over through `octopush-mcp` that nobody has
+/// begun (#1686), and the hand-offs from Epiku a project receives (#1698):
+/// Mission Control's "Waiting to begin". Read-only.
+#[tauri::command]
+pub async fn list_handoffs(state: State<'_, AppState>) -> AppResult<crate::handoff::Handoffs> {
+    let settings = crate::epiku_handoffs::ReaderSettings::load();
+    crate::handoff::list_all(&state.db.lock(), &settings)
+}
+
+/// Open a hand-off from Epiku in `projectId` (#1698): the workspace is
+/// created the way `create_workspace` with a brief does, and the brief
+/// waits in its Talk composer, unsent. Nothing is sent, started or approved,
+/// and nothing is written to Epiku.
+#[tauri::command]
+pub async fn open_epiku_handoff(
+    state: State<'_, AppState>,
+    key: crate::epiku_handoffs::HandoffKey,
+    project_id: String,
+) -> AppResult<crate::epiku_handoffs::OpenedHandoff> {
+    let settings = crate::epiku_handoffs::ReaderSettings::load();
+    let (opened, ws) = crate::epiku_handoffs::open(&state.db, &settings, &key, &project_id)?;
+    install_claude_hooks_later(state.inner(), ws);
+    Ok(opened)
+}
+
+/// Dismiss a hand-off from Epiku (#1698): its text is removed from this Mac and only
+/// its key stays, so it never lands again. Epiku is not told. True when one
+/// waited.
+#[tauri::command]
+pub async fn dismiss_epiku_handoff(
+    state: State<'_, AppState>,
+    key: crate::epiku_handoffs::HandoffKey,
+) -> AppResult<bool> {
+    state.db.lock().dismiss_epiku_handoff(&key)
+}
+
+/// The window got focus: read hand-offs from Epiku now (#1698), at most once
+/// in `FOCUS_GAP` per Epiku project.
+#[tauri::command]
+pub fn poke_epiku_handoffs() {
+    crate::epiku_handoffs::poke(true);
+}
+
+/// The brief an outside agent left on a workspace and its stamp (#1686),
+/// read without clearing it: the composer it seeds clears it once the draft
+/// holding it is sent or emptied. `None` when there is none. It
+/// is never sent from here.
+#[tauri::command]
+pub async fn get_workspace_handoff(
+    state: State<'_, AppState>,
+    workspace_id: String,
+) -> AppResult<Option<crate::handoff::WorkspaceBrief>> {
+    let db = state.db.lock();
+    let Some((brief, handoff_at)) = db.workspace_handoff(&workspace_id)? else {
+        return Ok(None);
+    };
+    // An Epiku hand-off opened into it says so (#1698).
+    let via = db.workspace_handoff_via(&workspace_id, &handoff_at)?;
+    Ok(Some(crate::handoff::WorkspaceBrief { brief, handoff_at, via }))
+}
+
+/// Clear the brief stamped `handoffAt` (#1686): the draft holding it was
+/// sent or emptied. A newer brief stays. True when one was cleared.
+#[tauri::command]
+pub async fn clear_workspace_handoff(
+    state: State<'_, AppState>,
+    workspace_id: String,
+    handoff_at: String,
+) -> AppResult<bool> {
+    state.db.lock().clear_workspace_handoff(&workspace_id, &handoff_at)
 }
 
 /// The current entitlement (derived from the signed-in user's Clerk plan). The
@@ -4890,15 +4991,34 @@ fn spawn_terminal_session(
     id: String,
     cwd: String,
     label: String,
-    mut env: std::collections::HashMap<String, String>,
+    env: std::collections::HashMap<String, String>,
     shell: Option<String>,
 ) -> AppResult<crate::pty_manager::SpawnMode> {
+    let opts = terminal_session_options(state, id, cwd, label, env, shell)?;
+    // Behind the barrier, one the daemon runs from before the posture
+    // changed is restarted rather than reattached (#1275).
+    state.pty.lock().restart_or_attach(app, opts)
+}
+
+/// What [`spawn_terminal_session`] starts terminal record `id` with: its
+/// workspace's port block and, when the mission ships nothing, the barrier
+/// (or an error: it doesn't start), and the output hook.
+fn terminal_session_options(
+    state: &AppState,
+    id: String,
+    cwd: String,
+    label: String,
+    mut env: std::collections::HashMap<String, String>,
+    shell: Option<String>,
+) -> AppResult<crate::pty_manager::SpawnOptions> {
     use crate::pty_manager::SpawnOptions;
 
     // Names the terminal to `octopush-mcp hook` (Claude Code hooks, #287).
     env.insert(crate::claude_hooks::TERMINAL_ENV.to_string(), id.clone());
 
-    let db_for_hook = std::sync::Arc::clone(&state.db);
+    // One engine for the hook's life: a disk-log replay's chunks all reach
+    // the same one, which holds its usage lines until the last (#1799).
+    let engine = crate::token_engine::TokenEngine::new(std::sync::Arc::clone(&state.db));
     // Logbook: resolve the terminal's workspace once, then beat coalesced PTY
     // activity from the output hook — throttled to ≤1 write/min per terminal
     // (record_activity coalesces into one span, so a beat a minute keeps a live
@@ -4916,15 +5036,22 @@ fn spawn_terminal_session(
         // or not at all. An agent CLI started in one is an agent too.
         let barrier = crate::ship_barrier::terminal_env_for(&state.db, ws)
             .map_err(|why| AppError::Other(crate::ship_barrier::terminal_refusal(&why)))?;
+        // The setup runner puts the barrier's finish step in front of the
+        // script when its shell is bash, sh or dash (#1788); the runner
+        // hands over to the login wrapper the barrier names itself.
+        if crate::ship_barrier::spawns_runner(shell.as_deref()) {
+            if let Some(prelude) = crate::ship_barrier::setup_prelude(&barrier) {
+                env.insert(crate::workspace_setup::PRELUDE_ENV.to_string(), prelude);
+            }
+        }
         env.extend(barrier);
     }
     let db_for_activity = std::sync::Arc::clone(&state.db);
     let last_beat = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
-    let scanner_hook: crate::pty_manager::OutputHook = Box::new(move |sid, seq, bytes| {
-        let engine =
-            crate::token_engine::TokenEngine::new(std::sync::Arc::clone(&db_for_hook));
-        engine.scan_and_record(sid, seq, bytes);
-        if let Some(ws) = &ws_for_activity {
+    let scanner_hook: crate::pty_manager::OutputHook = Box::new(move |sid, out| {
+        engine.scan_output(sid, out);
+        let chunk = matches!(out, crate::pty_manager::Output::Data { .. });
+        if let Some(ws) = ws_for_activity.as_ref().filter(|_| chunk) {
             let now = chrono::Utc::now().timestamp();
             let prev = last_beat.load(std::sync::atomic::Ordering::Relaxed);
             if now - prev >= 60 {
@@ -4934,37 +5061,38 @@ fn spawn_terminal_session(
         }
     });
 
-    // Behind the barrier, one the daemon runs from before the posture
-    // changed is restarted rather than reattached (#1275).
-    state.pty.lock().restart_or_attach(
-        app,
-        SpawnOptions {
-            id: id.clone(),
-            session_name: label,
-            cwd,
-            env,
-            rows: 24,
-            cols: 80,
-            shell,
-            on_output: Some(scanner_hook),
-        },
-    )
+    Ok(SpawnOptions {
+        id,
+        session_name: label,
+        cwd,
+        env,
+        rows: 24,
+        cols: 80,
+        shell,
+        on_output: Some(scanner_hook),
+    })
 }
 
 /// Restart every Run and setup terminal, and every Run session, of a
 /// workspace whose mission ships nothing that the PTY daemon runs from
 /// before the posture changed (#1275), as the Talk shell is: nothing is
 /// typed into the old shell, a fresh one starts behind the barrier where the
-/// OS says the old one sat (`PtyManager::restart_or_attach`), and the pane
+/// OS says the old one sat (`PtyManager::restart_judged`), and the pane
 /// says so. Called every few seconds (`lib.rs`), so a mission that comes to
 /// ship nothing, in the app or through `octopush-mcp`, reaches terminals
 /// already open, attached or not. A terminal whose barrier can't be set up
 /// is stopped rather than left running outside it. Talk's own shells and
-/// background commands keep their own rules.
+/// background commands keep their own rules. Then each terminal's proof is
+/// judged (#1787, `PtyManager::judge_proofs`): a shell that hasn't reported
+/// after its startup files, or that an exec replaced, gets its pane's line,
+/// and nothing more. Only while its mission still ships nothing: a terminal
+/// whose mission came to deliver keeps its proof but isn't judged, so its
+/// pane gets no barrier line there.
 pub(crate) fn restart_unheld_terminals(app: &AppHandle) {
     use tauri::Manager;
     let state = app.state::<AppState>();
     let Ok(live) = state.pty.lock().list_live_sessions() else { return };
+    let mut judged = std::collections::HashSet::new();
     let talk = |id: &str| id.starts_with("talk-") || id.starts_with("talkproc-");
     for t in live.into_iter().filter(|t| t.running && !talk(&t.id)) {
         let ws = state.db.lock().workspace_for_terminal(&t.id).ok().flatten();
@@ -4978,17 +5106,29 @@ pub(crate) fn restart_unheld_terminals(app: &AppHandle) {
                 }
             }
         };
-        if let Err(e) = outcome {
-            tracing::warn!(terminal = %t.id, error = %e, "a terminal opened before its mission came to ship nothing wasn't restarted");
+        match outcome {
+            Ok(false) => {}
+            Ok(true) => {
+                judged.insert(t.id);
+            }
+            Err(e) => {
+                tracing::warn!(terminal = %t.id, error = %e, "a terminal opened before its mission came to ship nothing wasn't restarted");
+                judged.insert(t.id);
+            }
         }
     }
+    state.pty.lock().judge_proofs(app.clone(), &judged);
 }
 
 /// The barrier environment a live terminal of workspace `ws` must be
-/// restarted with, or `None` when it needn't be: the mission delivers, or
-/// its shell started behind the barrier. Stops the terminal and errs when
+/// restarted with, or `None` when it needn't be: the mission delivers, its
+/// shell started behind the barrier, or it was restarted behind it once
+/// already (`PtyManager::must_restart`, #1713). One left behind the barrier
+/// has its pane told when its shell has no wrapper of the barrier's
+/// (`PtyManager::tell_unwrapped`, #1786). Stops the terminal and errs when
 /// the barrier can't be set up.
 fn unheld_barrier(
+    app: &AppHandle,
     state: &AppState,
     t: &crate::pty_client::TerminalInfo,
     barrier: Result<std::collections::HashMap<String, String>, String>,
@@ -5001,21 +5141,29 @@ fn unheld_barrier(
         }
     };
     let Some(bin) = crate::ship_barrier::terminal_bin(&env) else { return Ok(None) };
-    if t.pid.is_some_and(|pid| crate::ship_barrier::started_behind(pid, bin)) {
+    let pty = state.pty.lock();
+    if !pty.must_restart(&t.id, t.pid, bin) {
+        pty.tell_unwrapped(app.clone(), &t.id, t.pid);
         return Ok(None);
     }
     Ok(Some(env))
 }
 
 /// [`restart_unheld_terminals`] for a Run or setup terminal of workspace
-/// `ws`: spawned again through [`spawn_terminal_session`] with the user's
-/// login shell, so a setup terminal's script isn't run a second time.
-fn restart_terminal_if_unheld(app: &AppHandle, state: &AppState, t: &crate::pty_client::TerminalInfo, ws: &str) -> AppResult<()> {
+/// `ws`: started again with what [`spawn_terminal_session`] gives one and
+/// the user's login shell, so a setup terminal's script isn't run a second
+/// time (the app's own setup terminal isn't judged while its runner still
+/// leads the session, `ship_barrier::ShellRead::Setup`, and only until it
+/// first hands over). The sweep's verdict
+/// stands: the shell isn't read again, nor restarted twice for a posture
+/// (`PtyManager::restart_judged`, #1725). `Ok(true)` while the mission
+/// ships nothing.
+fn restart_terminal_if_unheld(app: &AppHandle, state: &AppState, t: &crate::pty_client::TerminalInfo, ws: &str) -> AppResult<bool> {
     if !crate::permissions::mission_ships_nothing(&state.db.lock().active_mission_for_workspace(ws)) {
-        return Ok(());
+        return Ok(false);
     }
-    if unheld_barrier(state, t, crate::ship_barrier::terminal_env_for(&state.db, ws))?.is_none() {
-        return Ok(());
+    if unheld_barrier(app, state, t, crate::ship_barrier::terminal_env_for(&state.db, ws))?.is_none() {
+        return Ok(true);
     }
     let (label, cwd) = {
         let db = state.db.lock();
@@ -5025,25 +5173,27 @@ fn restart_terminal_if_unheld(app: &AppHandle, state: &AppState, t: &crate::pty_
     };
     // On the restart loop's own thread, so the blocking telemetry check is fine here.
     let telemetry = crate::otel_run_cost::run_terminal_env(&state.db, &t.id);
-    spawn_terminal_session(app.clone(), state, t.id.clone(), cwd, label, telemetry, None)?;
-    Ok(())
+    let opts = terminal_session_options(state, t.id.clone(), cwd, label, telemetry, None)?;
+    state.pty.lock().restart_judged(app.clone(), opts, t.pid)?;
+    Ok(true)
 }
 
 /// [`restart_unheld_terminals`] for a Run session opened on a workspace's
-/// worktree, with the environment `create_session` gives one.
+/// worktree, with the environment `create_session` gives one. `Ok(true)`
+/// while the workspace's mission ships nothing.
 fn restart_session_if_unheld(
     app: &AppHandle,
     state: &AppState,
     t: &crate::pty_client::TerminalInfo,
     session: &Session,
-) -> AppResult<()> {
+) -> AppResult<bool> {
     let ws = state.db.lock().workspace_by_path(&session.project_root).ok().flatten().map(|(id, _)| id);
-    let Some(ws) = ws else { return Ok(()) };
+    let Some(ws) = ws else { return Ok(false) };
     if !crate::permissions::mission_ships_nothing(&state.db.lock().active_mission_for_workspace(&ws)) {
-        return Ok(());
+        return Ok(false);
     }
-    let Some(barrier) = unheld_barrier(state, t, crate::ship_barrier::terminal_env_for(&state.db, &ws))? else {
-        return Ok(());
+    let Some(barrier) = unheld_barrier(app, state, t, crate::ship_barrier::terminal_env_for(&state.db, &ws))? else {
+        return Ok(true);
     };
     let mut guard = ContextGuard::auto_configure(&session.id, Path::new(&session.project_root));
     if let Some(block) = crate::workspace_ports::ensure_for_root(&state.db.lock(), &session.project_root) {
@@ -5051,11 +5201,12 @@ fn restart_session_if_unheld(
     }
     let mut env = run_terminal_env(&guard, &session.agent.model);
     env.extend(barrier);
-    let db_for_hook = std::sync::Arc::clone(&state.db);
-    let scanner_hook: crate::pty_manager::OutputHook = Box::new(move |sid, seq, bytes| {
-        crate::token_engine::TokenEngine::new(std::sync::Arc::clone(&db_for_hook)).scan_and_record(sid, seq, bytes);
+    // One engine for the hook's life (#1799).
+    let engine = crate::token_engine::TokenEngine::new(std::sync::Arc::clone(&state.db));
+    let scanner_hook: crate::pty_manager::OutputHook = Box::new(move |sid, out| {
+        engine.scan_output(sid, out);
     });
-    state.pty.lock().restart_or_attach(
+    state.pty.lock().restart_judged(
         app.clone(),
         crate::pty_manager::SpawnOptions {
             id: session.id.clone(),
@@ -5067,8 +5218,9 @@ fn restart_session_if_unheld(
             shell: None,
             on_output: Some(scanner_hook),
         },
+        t.pid,
     )?;
-    Ok(())
+    Ok(true)
 }
 
 /// List all PTY sessions currently known to the daemon.
@@ -6899,15 +7051,10 @@ enum ProjectTracker {
     Epiku(crate::issue_tracker::epiku::EpikuClient),
 }
 
-/// Whether Jira and Epiku each have a saved connection. Epiku's token is
-/// looked up only when its client is built (a Keychain read).
+/// Whether Jira and Epiku each have a saved connection
+/// (`issue_tracker::configured`).
 fn trackers_configured(settings: &crate::settings::AppSettings) -> (bool, bool) {
-    let jira = settings.issue_tracker.as_ref().is_some_and(|j| j.is_complete());
-    let epiku = settings
-        .epiku
-        .as_ref()
-        .is_some_and(|e| !e.base_url.trim().is_empty() && !e.project.trim().is_empty());
-    (jira, epiku)
+    crate::issue_tracker::configured(settings)
 }
 
 /// The client for `project_id`'s tracker (`resolve_tracker`). Without a
@@ -6987,6 +7134,8 @@ pub struct ProjectIssueTracker {
     pub epiku_project: Option<String>,
     /// The choice resolved against what is configured; `None` = no tracker.
     pub active: Option<crate::issue_tracker::TrackerKind>,
+    /// "Receive hand-offs from Epiku" (#1698): off unless turned on.
+    pub epiku_handoffs: bool,
 }
 
 #[tauri::command]
@@ -6994,10 +7143,14 @@ pub async fn get_project_issue_tracker(
     state: State<'_, AppState>,
     project_id: String,
 ) -> AppResult<ProjectIssueTracker> {
-    let (choice, epiku_project) = state.db.lock().project_issue_tracker(&project_id)?;
+    let (choice, epiku_project, epiku_handoffs) = {
+        let db = state.db.lock();
+        let (choice, epiku_project) = db.project_issue_tracker(&project_id)?;
+        (choice, epiku_project, db.project_epiku_handoffs(&project_id)?)
+    };
     let (jira, epiku) = trackers_configured(&crate::settings::load_settings()?);
     let active = crate::issue_tracker::resolve_tracker(choice.as_deref(), jira, epiku);
-    Ok(ProjectIssueTracker { choice, epiku_project, active })
+    Ok(ProjectIssueTracker { choice, epiku_project, active, epiku_handoffs })
 }
 
 #[tauri::command]
@@ -7013,7 +7166,36 @@ pub async fn set_project_issue_tracker(
     state
         .db
         .lock()
-        .update_project_issue_tracker(&project_id, choice.as_deref(), epiku_project.as_deref())
+        .update_project_issue_tracker(&project_id, choice.as_deref(), epiku_project.as_deref())?;
+    // A new tracker or Epiku project is a new route for hand-offs.
+    crate::epiku_handoffs::poke(false);
+    Ok(())
+}
+
+/// Turn a project's "Receive hand-offs from Epiku" on or off (#1698). On, the
+/// reader asks Epiku at once.
+#[tauri::command]
+pub async fn set_project_epiku_handoffs(
+    state: State<'_, AppState>,
+    project_id: String,
+    on: bool,
+) -> AppResult<()> {
+    state.db.lock().set_project_epiku_handoffs(&project_id, on)?;
+    crate::epiku_handoffs::poke(false);
+    Ok(())
+}
+
+/// The quiet status line of a project's hand-offs from Epiku (#1698): when
+/// they were last read, why a read failed and when it is tried again, how
+/// many were kept out and why, and whether Epiku refused a pick-up because
+/// the token can only read (#1784).
+#[tauri::command]
+pub async fn get_epiku_handoff_status(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> AppResult<crate::epiku_handoffs::ReadStatus> {
+    let settings = crate::epiku_handoffs::ReaderSettings::load();
+    crate::epiku_handoffs::status_for(&state.db.lock(), &settings, &project_id)
 }
 
 /// Settings' view of the Epiku connection: base URL, project, and whether a
@@ -7029,6 +7211,7 @@ pub async fn get_epiku_config() -> AppResult<Option<crate::issue_tracker::epiku:
 /// the same base URL only. Nothing is sent to Epiku here.
 #[tauri::command]
 pub async fn save_epiku_config(
+    state: State<'_, AppState>,
     base_url: String,
     project: String,
     token: Option<String>,
@@ -7039,6 +7222,10 @@ pub async fn save_epiku_config(
     let cfg = epiku::save_connection(prev.as_ref(), &base_url, &project, token.as_deref(), &*store)
         .map_err(AppError::Other)?;
     crate::settings::save_epiku_config(Some(cfg.clone()))?;
+    // A new token: what the old one could do no longer says anything (#1794).
+    if token.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+        crate::epiku_handoffs::token_saved(&state.db.lock(), &cfg.base_url)?;
+    }
     Ok(epiku::EpikuSettingsView { base_url: cfg.base_url, project: cfg.project, has_token: true })
 }
 
@@ -7706,18 +7893,25 @@ pub async fn mark_conflict_resolved(workspace_path: String, file: String) -> App
 /// `-c core.editor=true` so git never opens an interactive editor for the
 /// merge/rebase commit message. MoreConflicts = a later rebase step conflicted.
 #[tauri::command]
-pub async fn continue_operation(workspace_path: String) -> AppResult<crate::git_ops::ContinueOutcome> {
+pub async fn continue_operation(state: State<'_, AppState>, workspace_path: String) -> AppResult<crate::git_ops::ContinueOutcome> {
+    continue_operation_in(&state.db, workspace_path).await
+}
+
+/// [`continue_operation`] against `db`: behind the process barrier in a
+/// workspace whose mission ships nothing (#1853, [`review_barrier`]).
+pub async fn continue_operation_in(
+    db: &parking_lot::Mutex<crate::db::Db>,
+    workspace_path: String,
+) -> AppResult<crate::git_ops::ContinueOutcome> {
     let workspace_path = expand_tilde(&workspace_path);
     let _guard = crate::git_lock::git_lock(&workspace_path).await;
     let op = crate::git_ops::operation_state(std::path::Path::new(&workspace_path))?
         .ok_or_else(|| AppError::Other("no merge or rebase in progress".into()))?;
+    let barrier = review_barrier(db, &workspace_path)?;
 
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-    let cmd = format!("git -c core.editor=true {op} --continue 2>&1");
-    let output = std::process::Command::new(&shell)
-        .arg("-l").arg("-c").arg(&cmd)
-        .current_dir(&workspace_path)
-        .output()
+    let cmd = format!("git {}{op} --continue 2>&1", no_editor(barrier.as_ref()));
+    let output = git_shell_output(barrier.as_ref(), &shell, &workspace_path, &cmd, &[])
         .map_err(|e| AppError::Other(format!("failed to spawn git {op} --continue: {e}")))?;
     let combined = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let kind = crate::git_ops::classify_continue(output.status.success(), &combined);
@@ -7727,18 +7921,22 @@ pub async fn continue_operation(workspace_path: String) -> AppResult<crate::git_
 /// Abort the in-progress merge/rebase, restoring the pre-operation state.
 /// Returns the trimmed combined output.
 #[tauri::command]
-pub async fn abort_operation(workspace_path: String) -> AppResult<String> {
+pub async fn abort_operation(state: State<'_, AppState>, workspace_path: String) -> AppResult<String> {
+    abort_operation_in(&state.db, workspace_path).await
+}
+
+/// [`abort_operation`] against `db`: behind the process barrier in a
+/// workspace whose mission ships nothing (#1853, [`review_barrier`]).
+pub async fn abort_operation_in(db: &parking_lot::Mutex<crate::db::Db>, workspace_path: String) -> AppResult<String> {
     let workspace_path = expand_tilde(&workspace_path);
     let _guard = crate::git_lock::git_lock(&workspace_path).await;
     let op = crate::git_ops::operation_state(std::path::Path::new(&workspace_path))?
         .ok_or_else(|| AppError::Other("no merge or rebase in progress".into()))?;
+    let barrier = review_barrier(db, &workspace_path)?;
 
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
     let cmd = format!("git {op} --abort 2>&1");
-    let output = std::process::Command::new(&shell)
-        .arg("-l").arg("-c").arg(&cmd)
-        .current_dir(&workspace_path)
-        .output()
+    let output = git_shell_output(barrier.as_ref(), &shell, &workspace_path, &cmd, &[])
         .map_err(|e| AppError::Other(format!("failed to spawn git {op} --abort: {e}")))?;
     let combined = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if !output.status.success() {
@@ -7783,10 +7981,25 @@ pub async fn secret_scan_branch(workspace_path: String, base: String) -> AppResu
 /// showed — the user's "commit regardless" for this one commit.
 #[tauri::command]
 pub async fn commit_changes(
+    state: State<'_, AppState>,
     workspace_path: String,
     message: String,
     allow_findings: Option<String>,
     trailers: Option<Vec<String>>,
+) -> AppResult<String> {
+    commit_changes_in(&state.db, workspace_path, message, allow_findings, trailers, false).await
+}
+
+/// [`commit_changes`] (or, with `amend`, [`amend_commit`]) against `db`. In a
+/// workspace whose mission ships nothing git runs behind the process barrier
+/// (#1853, [`review_barrier`]), so a hook planted there doesn't run.
+pub async fn commit_changes_in(
+    db: &parking_lot::Mutex<crate::db::Db>,
+    workspace_path: String,
+    message: String,
+    allow_findings: Option<String>,
+    trailers: Option<Vec<String>>,
+    amend: bool,
 ) -> AppResult<String> {
     if message.trim().is_empty() {
         return Err(AppError::Other("commit message cannot be empty".into()));
@@ -7794,6 +8007,7 @@ pub async fn commit_changes(
     let trailers = checked_trailers(&trailers.unwrap_or_default())?;
     let workspace_path = expand_tilde(&workspace_path);
     let _guard = crate::git_lock::git_lock(&workspace_path).await;
+    // The amend records the staged diff too, so both get the guard.
     {
         let p = workspace_path.clone();
         crate::secret_scan::guard(allow_findings, move || {
@@ -7801,9 +8015,10 @@ pub async fn commit_changes(
         })
         .await?;
     }
+    let barrier = review_barrier(db, &workspace_path)?;
 
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-    commit_with_trailers_in_login_shell(&shell, &workspace_path, &message, false, &trailers)
+    commit_with_trailers(barrier.as_ref(), &shell, &workspace_path, &message, amend, &trailers)
 }
 
 /// Environment variable naming the file `git commit -F` reads the message from.
@@ -7885,6 +8100,45 @@ pub(crate) fn login_shell_output(
         .output()
 }
 
+/// [`login_shell_output`] for one of Review's git actions (#1853): behind
+/// `barrier` when its workspace's mission ships nothing
+/// (`ship_barrier::review_git_barrier`, `Barrier::git_line`), so no hook
+/// runs; in the user's login shell otherwise, as before.
+pub(crate) fn git_shell_output(
+    barrier: Option<&crate::ship_barrier::Barrier>,
+    shell: &str,
+    cwd: &str,
+    cmd: &str,
+    env: &[(&str, String)],
+) -> std::io::Result<std::process::Output> {
+    match barrier {
+        Some(barrier) => barrier
+            .git_line(cmd)
+            .envs(env.iter().map(|(k, v)| (*k, v.as_str())))
+            .current_dir(cwd)
+            .output(),
+        None => login_shell_output(shell, cwd, cmd, env),
+    }
+}
+
+/// `-c core.editor=true ` for a git line in the login shell, so git never
+/// opens an editor; behind the barrier the git shim sets it and refuses it
+/// from the caller.
+pub(crate) fn no_editor(barrier: Option<&crate::ship_barrier::Barrier>) -> &'static str {
+    if barrier.is_some() { "" } else { "-c core.editor=true " }
+}
+
+/// The barrier Review's git actions in `workspace_path` run behind
+/// (`ship_barrier::review_git_barrier`), as an `AppError` when it can't be
+/// set up.
+fn review_barrier(
+    db: &parking_lot::Mutex<crate::db::Db>,
+    workspace_path: &str,
+) -> AppResult<Option<crate::ship_barrier::Barrier>> {
+    crate::ship_barrier::review_git_barrier(db, workspace_path)
+        .map_err(|why| AppError::Other(crate::ship_barrier::git_refusal(&why)))
+}
+
 /// `git commit` (or `--amend`) with `message` in `shell`, the shared core of
 /// `commit_changes` and `amend_commit`. The message goes to a temp file passed
 /// with `-F` through the environment, deleted once git is done; `-F` keeps the
@@ -7902,6 +8156,20 @@ pub(crate) fn commit_in_login_shell(
 /// `checked_trailers`) appended by `git interpret-trailers`, which leaves an
 /// existing trailer block, `Signed-off-by` included, where it is.
 pub(crate) fn commit_with_trailers_in_login_shell(
+    shell: &str,
+    workspace_path: &str,
+    message: &str,
+    amend: bool,
+    trailers: &[String],
+) -> AppResult<String> {
+    commit_with_trailers(None, shell, workspace_path, message, amend, trailers)
+}
+
+/// [`commit_with_trailers_in_login_shell`], behind `barrier` when there is
+/// one ([`git_shell_output`]): then no hook of the repository runs and the
+/// commit isn't signed, as everywhere else in a ship-nothing workspace.
+pub(crate) fn commit_with_trailers(
+    barrier: Option<&crate::ship_barrier::Barrier>,
     shell: &str,
     workspace_path: &str,
     message: &str,
@@ -7928,7 +8196,7 @@ pub(crate) fn commit_with_trailers_in_login_shell(
     env.extend(names.iter().map(String::as_str).zip(trailers.iter().cloned()));
 
     let cmd = git_commit_command_with_trailers(amend, trailers.len());
-    let output = login_shell_output(shell, workspace_path, &cmd, &env)
+    let output = git_shell_output(barrier, shell, workspace_path, &cmd, &env)
         .map_err(|e| AppError::Other(format!("failed to spawn {what}: {e}")))?;
     drop(msg_file);
 
@@ -8905,15 +9173,15 @@ pub async fn push_branch_in(
     Ok(combined.trim().to_string())
 }
 
+/// `git fetch` in the login shell, or behind the process barrier in a
+/// workspace whose mission ships nothing (#1853, [`review_barrier`]).
 #[tauri::command]
-pub async fn fetch_changes(workspace_path: String) -> AppResult<String> {
+pub async fn fetch_changes(state: State<'_, AppState>, workspace_path: String) -> AppResult<String> {
     let workspace_path = expand_tilde(&workspace_path);
     let _guard = crate::git_lock::git_lock(&workspace_path).await;
+    let barrier = review_barrier(&state.db, &workspace_path)?;
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-    let output = std::process::Command::new(&shell)
-        .arg("-l").arg("-c").arg("git fetch 2>&1")
-        .current_dir(&workspace_path)
-        .output()
+    let output = git_shell_output(barrier.as_ref(), &shell, &workspace_path, "git fetch 2>&1", &[])
         .map_err(|e| AppError::Other(format!("failed to spawn git fetch: {e}")))?;
     let combined = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if !output.status.success() {
@@ -8923,7 +9191,17 @@ pub async fn fetch_changes(workspace_path: String) -> AppResult<String> {
 }
 
 #[tauri::command]
-pub async fn pull(workspace_path: String, strategy: String) -> AppResult<crate::git_ops::PullOutcome> {
+pub async fn pull(state: State<'_, AppState>, workspace_path: String, strategy: String) -> AppResult<crate::git_ops::PullOutcome> {
+    pull_in(&state.db, workspace_path, strategy).await
+}
+
+/// [`pull`] against `db`: behind the process barrier in a workspace whose
+/// mission ships nothing (#1853, [`review_barrier`]).
+pub async fn pull_in(
+    db: &parking_lot::Mutex<crate::db::Db>,
+    workspace_path: String,
+    strategy: String,
+) -> AppResult<crate::git_ops::PullOutcome> {
     let workspace_path = expand_tilde(&workspace_path);
     let _guard = crate::git_lock::git_lock(&workspace_path).await;
     let flag = match strategy.as_str() {
@@ -8932,12 +9210,10 @@ pub async fn pull(workspace_path: String, strategy: String) -> AppResult<crate::
         "merge" => "--no-rebase",
         other => return Err(AppError::Other(format!("unknown pull strategy: {other}"))),
     };
+    let barrier = review_barrier(db, &workspace_path)?;
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
     let cmd = format!("git pull {flag} 2>&1");
-    let output = std::process::Command::new(&shell)
-        .arg("-l").arg("-c").arg(&cmd)
-        .current_dir(&workspace_path)
-        .output()
+    let output = git_shell_output(barrier.as_ref(), &shell, &workspace_path, &cmd, &[])
         .map_err(|e| AppError::Other(format!("failed to spawn git pull: {e}")))?;
     let combined = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let kind = crate::git_ops::classify_pull(output.status.success(), &combined);
@@ -8950,26 +9226,27 @@ pub async fn pull(workspace_path: String, strategy: String) -> AppResult<crate::
 /// branch checked out in another workspace errors with a friendly message
 /// (workspaces are worktrees — git forbids double checkouts).
 #[tauri::command]
-pub async fn switch_branch(workspace_path: String, name: String) -> AppResult<String> {
+pub async fn switch_branch(state: State<'_, AppState>, workspace_path: String, name: String) -> AppResult<String> {
     let workspace_path = expand_tilde(&workspace_path);
     let _guard = crate::git_lock::git_lock(&workspace_path).await;
-    crate::git_ops::switch_branch(std::path::Path::new(&workspace_path), &name)
+    let barrier = review_barrier(&state.db, &workspace_path)?;
+    crate::git_ops::switch_branch_behind(barrier.as_ref(), std::path::Path::new(&workspace_path), &name)
 }
 
 /// Create `name` off `base` and switch to it, under one git_lock guard.
 #[tauri::command]
 pub async fn create_and_switch_branch(
+    state: State<'_, AppState>,
     workspace_path: String,
     name: String,
     base: String,
 ) -> AppResult<String> {
     let workspace_path = expand_tilde(&workspace_path);
     let _guard = crate::git_lock::git_lock(&workspace_path).await;
-    crate::git_ops::create_and_switch_branch(
-        std::path::Path::new(&workspace_path),
-        &name,
-        &base,
-    )
+    let barrier = review_barrier(&state.db, &workspace_path)?;
+    let path = std::path::Path::new(&workspace_path);
+    crate::git_ops::create_branch(path, &name, &base)?;
+    crate::git_ops::switch_branch_behind(barrier.as_ref(), path, &name)
 }
 
 // ─── G7 slice IV: stash ───────────────────────────────────────────
@@ -9037,12 +9314,14 @@ pub async fn clean_untracked(workspace_path: String) -> AppResult<Vec<String>> {
 /// conflict section takes over), never an Err.
 #[tauri::command]
 pub async fn cherry_pick(
+    state: State<'_, AppState>,
     workspace_path: String,
     sha: String,
 ) -> AppResult<crate::git_ops::PullOutcome> {
     let workspace_path = expand_tilde(&workspace_path);
     let _guard = crate::git_lock::git_lock(&workspace_path).await;
-    crate::git_ops::cherry_pick(std::path::Path::new(&workspace_path), &sha)
+    let barrier = review_barrier(&state.db, &workspace_path)?;
+    crate::git_ops::cherry_pick_behind(barrier.as_ref(), std::path::Path::new(&workspace_path), &sha)
 }
 
 /// Create a lightweight tag at `sha` (or HEAD when omitted).
@@ -9088,7 +9367,9 @@ pub async fn run_test_command(state: State<'_, AppState>, workspace_path: String
 /// [`run_test_command`] against `db`. The command starts as a Run terminal
 /// of the workspace does (#1592): with its port block and, when its mission
 /// ships nothing, behind the process barrier, or not at all
-/// (`ship_barrier::test_command_env`).
+/// (`ship_barrier::test_command_env`); under bash, sh or dash the barrier's
+/// prelude runs first, after the profile (#1842,
+/// `ship_barrier::test_command_script`).
 pub async fn run_test_command_in(
     db: &parking_lot::Mutex<crate::db::Db>,
     workspace_path: String,
@@ -9101,11 +9382,12 @@ pub async fn run_test_command_in(
     let env = crate::ship_barrier::test_command_env(db, &workspace_path)
         .map_err(|why| AppError::Other(crate::ship_barrier::terminal_refusal(&why)))?;
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
+    let script = crate::ship_barrier::test_command_script(&env, &shell, &command);
 
     let run = async {
         TokioCommand::new(&shell)
             .arg("-lc")
-            .arg(&command)
+            .arg(&script)
             .envs(&env)
             .current_dir(&workspace_path)
             .output()
@@ -10093,27 +10375,13 @@ pub async fn blame_file(path: String, file: String) -> AppResult<Vec<crate::git_
 
 #[tauri::command]
 pub async fn amend_commit(
+    state: State<'_, AppState>,
     workspace_path: String,
     message: String,
     allow_findings: Option<String>,
     trailers: Option<Vec<String>>,
 ) -> AppResult<String> {
-    if message.trim().is_empty() {
-        return Err(AppError::Other("commit message cannot be empty".into()));
-    }
-    let trailers = checked_trailers(&trailers.unwrap_or_default())?;
-    let workspace_path = expand_tilde(&workspace_path);
-    let _guard = crate::git_lock::git_lock(&workspace_path).await;
-    // Same secret guard as `commit_changes`: the amend records the staged diff.
-    {
-        let p = workspace_path.clone();
-        crate::secret_scan::guard(allow_findings, move || {
-            crate::secret_scan::staged_files(std::path::Path::new(&p))
-        })
-        .await?;
-    }
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-    commit_with_trailers_in_login_shell(&shell, &workspace_path, &message, true, &trailers)
+    commit_changes_in(&state.db, workspace_path, message, allow_findings, trailers, true).await
 }
 
 /// Sync core of `discard_file` (testable). Tracked → restore to HEAD; untracked → delete.
@@ -10479,54 +10747,172 @@ pub async fn acknowledge_repo_hooks(state: State<'_, AppState>, project_id: Stri
 #[serde(rename_all = "camelCase")]
 pub struct UnapprovedRepoHooks {
     pub project_name: String,
+    /// The Routines whose fire reads this version and skips on it (#1620).
+    pub routine_ids: Vec<String>,
     #[serde(flatten)]
     pub notice: RepoHooksNotice,
 }
 
-/// Routines and Readiness (#1596): the projects whose checkout's repo hooks
-/// run something not approved: those of `project_ids`, or every open
-/// project when `None`. Read from each project's own path.
+/// One place [`unapproved_repo_hooks`] reads: a project's own checkout
+/// (`routine_id` `None`), or where a Routine's crew loads them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RepoHooksTarget {
+    pub project_id: String,
+    pub project_name: String,
+    pub source: crate::routines::HooksSource,
+    pub routine_id: Option<String>,
+    /// The version the Routine's last fire read in its checkout and skipped
+    /// on, while it still isn't approved: shown instead of the preview, so
+    /// "Run with these" approves exactly what the fire saw (#1620).
+    pub skipped_on: Option<crate::repo_hooks::RepoHooks>,
+}
+
+/// What [`unapproved_repo_hooks`] reads: the checkouts of the projects of
+/// `project_ids` (each once), or of every open project when `None`, then
+/// each of their Routines' own [`crate::routines::routine_hooks_source`]
+/// (every Routine's, closed projects included, when `None`), as its row
+/// previews it, with the version its last fire skipped on (#1620).
+pub fn repo_hooks_targets(db: &crate::db::Db, project_ids: Option<Vec<String>>) -> AppResult<Vec<RepoHooksTarget>> {
+    let mut projects: Vec<(String, String, String)> = Vec::new();
+    match &project_ids {
+        None => projects.extend(db.list_projects()?.into_iter().map(|p| (p.0, p.1, p.2))),
+        Some(ids) => {
+            for id in ids {
+                if projects.iter().any(|(known, _, _)| known == id) {
+                    continue;
+                }
+                if let Some(p) = db.get_project(id)? {
+                    projects.push((p.id, p.name, p.path));
+                }
+            }
+        }
+    }
+    let mut out: Vec<RepoHooksTarget> = projects
+        .into_iter()
+        .map(|(project_id, project_name, path)| RepoHooksTarget {
+            project_id,
+            project_name,
+            source: crate::routines::HooksSource::Checkout(path),
+            routine_id: None,
+            skipped_on: None,
+        })
+        .collect();
+    for r in db.list_routines()? {
+        if project_ids.as_ref().is_some_and(|ids| !ids.contains(&r.project_id)) {
+            continue;
+        }
+        let (Some(source), Some(p)) = (crate::routines::routine_hooks_source(db, &r)?, db.get_project(&r.project_id)?) else {
+            continue;
+        };
+        let skipped_on = match db.routine_skipped_hooks(&r.id)? {
+            Some(hooks) if !db.repo_hooks_ack(&r.project_id, &hooks.hash)?.acknowledged => Some(hooks),
+            _ => None,
+        };
+        out.push(RepoHooksTarget { project_id: p.id, project_name: p.name, source, routine_id: Some(r.id), skipped_on });
+    }
+    Ok(out)
+}
+
+/// What each target's hooks run, each source read once: a project's own
+/// checkout as the launcher reads it (`repo_hooks::read`), a Routine's as
+/// its fire does (`HooksSource::read`, failing closed), or the Routine's
+/// recorded skip instead. Blocking.
+pub fn read_repo_hooks_targets(
+    targets: Vec<RepoHooksTarget>,
+) -> Vec<(RepoHooksTarget, Result<Option<crate::repo_hooks::RepoHooks>, crate::repo_hooks::Unreadable>)> {
+    type Read = Result<Option<crate::repo_hooks::RepoHooks>, crate::repo_hooks::Unreadable>;
+    let mut seen: Vec<((crate::routines::HooksSource, bool), Read)> = Vec::new();
+    targets
+        .into_iter()
+        .map(|t| {
+            if let Some(hooks) = &t.skipped_on {
+                let hooks = Ok(Some(hooks.clone()));
+                return (t, hooks);
+            }
+            let key = (t.source.clone(), t.routine_id.is_some());
+            let hooks = match seen.iter().find(|(k, _)| *k == key) {
+                Some((_, hooks)) => hooks.clone(),
+                None => {
+                    let hooks = match (&t.source, t.routine_id.is_some()) {
+                        (crate::routines::HooksSource::Checkout(path), false) => {
+                            Ok(crate::repo_hooks::read(std::path::Path::new(path)))
+                        }
+                        (source, _) => source.read(),
+                    };
+                    seen.push((key, hooks.clone()));
+                    hooks
+                }
+            };
+            (t, hooks)
+        })
+        .collect()
+}
+
+/// What Routines and Readiness show for the repo hooks (#1596, #1620).
+#[derive(serde::Serialize, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoHooksReview {
+    /// The versions that run something not approved, one per project and
+    /// version.
+    pub unapproved: Vec<UnapprovedRepoHooks>,
+    /// The Routines whose repo hooks can't be previewed before a fire
+    /// (`HooksSource::read` failed closed): each fire checks them in its own
+    /// checkout.
+    pub unreadable_routine_ids: Vec<String>,
+}
+
+/// The unapproved versions among `read`, one row per project and version,
+/// each naming the Routines that read it, and the Routines whose preview
+/// can't be read.
+pub fn unapproved_repo_hooks_rows(
+    db: &crate::db::Db,
+    read: Vec<(RepoHooksTarget, Result<Option<crate::repo_hooks::RepoHooks>, crate::repo_hooks::Unreadable>)>,
+) -> AppResult<RepoHooksReview> {
+    let mut out = RepoHooksReview::default();
+    for (t, hooks) in read {
+        let hooks = match hooks {
+            Ok(hooks) => hooks,
+            Err(_) => {
+                out.unreadable_routine_ids.extend(t.routine_id);
+                continue;
+            }
+        };
+        let Some(hooks) = hooks.filter(crate::repo_hooks::RepoHooks::runs_something) else { continue };
+        let same = out
+            .unapproved
+            .iter_mut()
+            .find(|u| u.notice.project_id.as_deref() == Some(t.project_id.as_str()) && u.notice.hooks.hash == hooks.hash);
+        if let Some(row) = same {
+            row.routine_ids.extend(t.routine_id);
+            continue;
+        }
+        let notice = repo_hooks_notice_for(db, hooks, Some(t.project_id))?;
+        if !notice.ack.acknowledged {
+            out.unapproved.push(UnapprovedRepoHooks {
+                project_name: t.project_name,
+                routine_ids: t.routine_id.into_iter().collect(),
+                notice,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Routines and Readiness (#1596): the repo hooks that run something not
+/// approved, read from the checkouts of the projects of `project_ids` (every
+/// open project when `None`) and, for each of their Routines, the version
+/// its last fire skipped on or else a preview of where its crew loads them
+/// (#1620), plus the Routines whose preview can't be read.
 #[tauri::command]
 pub async fn unapproved_repo_hooks(
     state: State<'_, AppState>,
     project_ids: Option<Vec<String>>,
-) -> AppResult<Vec<UnapprovedRepoHooks>> {
-    let projects: Vec<(String, String, String)> = {
-        let db = state.db.lock();
-        match project_ids {
-            None => db.list_projects()?.into_iter().map(|p| (p.0, p.1, p.2)).collect(),
-            Some(ids) => {
-                let mut out = Vec::new();
-                for id in ids {
-                    if let Some(p) = db.get_project(&id)? {
-                        out.push((p.id, p.name, p.path));
-                    }
-                }
-                out
-            }
-        }
-    };
-    let read = tokio::task::spawn_blocking(move || {
-        projects
-            .into_iter()
-            .filter_map(|(id, name, path)| {
-                crate::repo_hooks::read(std::path::Path::new(&path))
-                    .filter(crate::repo_hooks::RepoHooks::runs_something)
-                    .map(|hooks| (id, name, hooks))
-            })
-            .collect::<Vec<_>>()
-    })
-    .await
-    .map_err(|e| AppError::Other(format!("repo hooks task failed: {e}")))?;
-    let db = state.db.lock();
-    let mut out = Vec::new();
-    for (id, project_name, hooks) in read {
-        let notice = repo_hooks_notice_for(&db, hooks, Some(id))?;
-        if !notice.ack.acknowledged {
-            out.push(UnapprovedRepoHooks { project_name, notice });
-        }
-    }
-    Ok(out)
+) -> AppResult<RepoHooksReview> {
+    let targets = repo_hooks_targets(&state.db.lock(), project_ids)?;
+    let read = tokio::task::spawn_blocking(move || read_repo_hooks_targets(targets))
+        .await
+        .map_err(|e| AppError::Other(format!("repo hooks task failed: {e}")))?;
+    unapproved_repo_hooks_rows(&state.db.lock(), read)
 }
 
 /// Direct launcher: whether the project of `workspace_id` turned on "Don't

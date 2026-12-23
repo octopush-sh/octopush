@@ -1,6 +1,10 @@
+import { CLAUDE_LOGIN_COMMAND } from "./claudeLogin";
+
 export interface HaltCause {
   title: string;
   remedy?: string;
+  /** A command `remedy` names, set in mono and selectable so it can be copied. */
+  command?: string;
   /** Re-run is the primary action even when the session can be resumed. */
   preferRerun?: boolean;
 }
@@ -75,7 +79,8 @@ export function haltCause(error: string | null, maxIterations: number): HaltCaus
     return {
       title: "Claude sign-in expired",
       remedy:
-        "Claude Code stopped instead of going on with another sign-in. Run claude /login in a terminal, then resume: Resume checks the sign-in first and continues the same session, with its spend and checkpoints kept.",
+        `Claude Code stopped instead of going on with another sign-in. Run ${CLAUDE_LOGIN_COMMAND} in a terminal, then resume: Resume checks the sign-in first and continues the same session, with its spend and checkpoints kept.`,
+      command: CLAUDE_LOGIN_COMMAND,
     };
   }
   if (isDeferredToolHalt(raw)) {

@@ -109,7 +109,8 @@ pub fn classify(name: &str) -> Class {
         | SUBMIT_VERDICT_TOOL
         | ASK_STAGE_TOOL
         | crate::talk_procs::READ_OUTPUT_TOOL
-        | crate::talk_procs::STOP_TOOL => Class::Meta,
+        | crate::talk_procs::STOP_TOOL
+        | crate::findings::SUBMIT_FINDINGS_TOOL => Class::Meta,
         n if crate::chat_agents::is_agent_tool(n) => Class::Delegate,
         n if crate::mcp::is_mcp_tool(n) => Class::Net,
         _ => Class::Write,
@@ -1755,6 +1756,18 @@ fn wrapped_config_prefix(words: &[(&str, bool)]) -> bool {
 const GIT_CONFIG_ENV: &str = "git configuration set through GIT_CONFIG_* variables";
 /// What a mission that ships nothing gets for a git config change that can redirect.
 const GIT_CONFIG_REDIRECT: &str = "git configuration that can send a push or a request elsewhere";
+/// What a mission that ships nothing gets for a git config change that makes git run a program.
+const GIT_CONFIG_RUNS: &str = "git configuration that makes git run a program (core.hooksPath, core.fsmonitor, hook.*)";
+
+/// Git keys that make git run a program of the config's choosing on its
+/// own: the hooks folder, the file-system monitor and a configured hook
+/// (`hook.<name>.command`). The git shim turns each off, but a git outside
+/// it would run them (#1853). Read with or without its `=value`.
+fn running_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    let k = k.split('=').next().unwrap_or_default();
+    matches!(k, "core.hookspath" | "core.fsmonitor") || k.starts_with("hook.")
+}
 
 /// Git keys that can send a push or a request somewhere else, or run
 /// something in its place: aliases, includes, URL rewrites, `http.*`, the
@@ -1773,8 +1786,9 @@ fn redirecting_key(key: &str) -> bool {
 
 /// In a mission that ships nothing: a git command that sets a redirecting
 /// key, for itself (`-c url.x.insteadOf=…`) or in a config file
-/// (`git config alias.p push`, `git config set …`, `--unset`, `--edit`).
-/// Reading the config passes.
+/// (`git config alias.p push`, `git config set …`, `--unset`, `--edit`), or
+/// writes a key that runs a program ([`running_key`], `git config --local
+/// core.hooksPath .githooks`). Reading the config passes.
 fn git_rebinds(args: &[&str]) -> Option<&'static str> {
     if args.windows(2).any(|w| matches!(w[0], "-c" | "--config-env") && redirecting_key(w[1])) {
         return Some(GIT_CONFIG_REDIRECT);
@@ -1796,7 +1810,13 @@ fn git_rebinds(args: &[&str]) -> Option<&'static str> {
         Some("get" | "list") => (false, None),
         _ => (flag_writes || (!flag_reads && ops.len() >= 2), ops.first().copied()),
     };
-    (writes && (edits || key.is_some_and(redirecting_key))).then_some(GIT_CONFIG_REDIRECT)
+    if !writes {
+        return None;
+    }
+    if edits || key.is_some_and(redirecting_key) {
+        return Some(GIT_CONFIG_REDIRECT);
+    }
+    key.is_some_and(running_key).then_some(GIT_CONFIG_RUNS)
 }
 
 /// How a request tool's flags read, for [`only_loopback`]: the flags that
@@ -2945,6 +2965,7 @@ mod tests {
             ("ask_director", allow.clone(), allow.clone(), allow.clone()),
             ("submit_verdict", allow.clone(), allow.clone(), allow.clone()),
             ("ask_stage", allow.clone(), allow.clone(), allow.clone()),
+            ("submit_findings", allow.clone(), allow.clone(), allow.clone()),
             ("Skill", allow.clone(), allow.clone(), allow.clone()),
         ];
         for (tool, plan, ask_first, edit) in table {
@@ -4182,14 +4203,28 @@ mod tests {
             ("GIT_CONFIG_PARAMETERS=\"'alias.p=push'\" git p", GIT_CONFIG_ENV),
             ("env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push git p", GIT_CONFIG_ENV),
             ("export GIT_CONFIG_COUNT=1; git p", GIT_CONFIG_ENV),
+            // Keys that make a git outside the shim run a program (#1853).
+            ("git config core.hooksPath .githooks", GIT_CONFIG_RUNS),
+            ("git config --local core.hooksPath .githooks", GIT_CONFIG_RUNS),
+            ("git config --worktree core.fsmonitor ./watch.sh", GIT_CONFIG_RUNS),
+            ("git config set core.hooksPath .githooks", GIT_CONFIG_RUNS),
+            ("git config --add hook.pre-commit.command ./publish.sh", GIT_CONFIG_RUNS),
+            ("git config --local credential.helper store", GIT_CONFIG_REDIRECT),
+            ("git config --worktree alias.ci commit", GIT_CONFIG_REDIRECT),
         ];
         for (command, why) in refused {
             assert_eq!(remote_effect_local(command), Some(why), "{command}");
+            if why == GIT_CONFIG_RUNS {
+                let words: Vec<&str> = command.split_whitespace().collect();
+                assert_eq!(shim_refusal("git", &words[1..]), Some(why), "the git shim: {command}");
+            }
         }
+        assert_eq!(remote_effect("git config core.hooksPath .githooks"), None, "Plan only's own sandbox stops the write");
         assert_eq!(remote_effect("git config http.proxy http://proxy.example.com"), None, "Plan only's own sandbox stops the write");
         for command in [
             "git config user.email test@example.com",
             "git config --get alias.p",
+            "git config --get core.hooksPath",
             "git config get url.x.insteadOf",
             "git config --list",
             "GIT_CONFIG_GLOBAL=/dev/null npm test",

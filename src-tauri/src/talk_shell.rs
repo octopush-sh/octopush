@@ -20,11 +20,11 @@
 //! long command in one thread never blocks another.
 
 use crate::error::{AppError, AppResult};
-use crate::pty_client::{DaemonClient, TermEvent};
+use crate::pty_client::{CaptureLimits, CaptureRx, DaemonClient, TermEvent};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -107,7 +107,7 @@ pub enum CaptureOutcome {
 /// [`LiveRun::stream`] to pump output until the process exits, then the session
 /// is restored for the next command.
 pub struct LiveRun {
-    rx: Receiver<TermEvent>,
+    rx: CaptureRx,
     /// Raw output already seen during the promotion window, to paint first.
     pub initial: String,
     nonce: String,
@@ -131,7 +131,7 @@ pub struct LiveExit {
 struct Session {
     id: String,
     /// The sole capture subscriber. `None` while a live process owns it.
-    rx: Option<Receiver<TermEvent>>,
+    rx: Option<CaptureRx>,
     cwd: String,
     /// Per-session random token mixed into the prompt marker.
     nonce: String,
@@ -567,7 +567,10 @@ impl TalkShell {
             Self::spawn_bash(client, &id, &cwd, &spawn_env(&path, extra), barrier)?;
         }
         let nonce = gen_nonce();
-        let rx = client.attach(&id, 0)?;
+        // A capture: between two commands nobody reads it while a job the
+        // shell left running may print, so it keeps only the newest output
+        // (#1739), which `drain_pending` throws away before the next command.
+        let rx = client.attach_capture(&id, 0, CaptureLimits::TALK_SHELL)?;
 
         match init_and_wait_ready(client, &id, &rx, &nonce) {
             Ok(ready_cwd) => {
@@ -856,7 +859,7 @@ fn login_path_line(path: &str) -> String {
 /// that already ran it keeps any PATH change made in it across a restart,
 /// and one spawned by an older build gets it on its first reattach. Best
 /// effort: a shell that doesn't answer keeps the spawn PATH.
-fn apply_login_path(client: &Arc<DaemonClient>, id: &str, rx: &Receiver<TermEvent>, nonce: &str, path: &str) {
+fn apply_login_path(client: &Arc<DaemonClient>, id: &str, rx: &CaptureRx, nonce: &str, path: &str) {
     drain_pending(rx);
     if client.write(id, login_path_line(path).as_bytes()).is_err() {
         return;
@@ -880,7 +883,7 @@ const GIT_HARDENING_LINE: &str = "__octo_gh() { local i=0 n=\"${GIT_CONFIG_COUNT
 /// is given (see [`apply_login_path`]): a shell an older build spawned, or
 /// one whose environment lost it, gets it back on reattach. Best effort, as
 /// that is.
-fn apply_git_hardening(client: &Arc<DaemonClient>, id: &str, rx: &Receiver<TermEvent>, nonce: &str) {
+fn apply_git_hardening(client: &Arc<DaemonClient>, id: &str, rx: &CaptureRx, nonce: &str) {
     drain_pending(rx);
     if client.write(id, GIT_HARDENING_LINE.as_bytes()).is_err() {
         return;
@@ -947,7 +950,7 @@ fn restart_note_line(why: StrictFor) -> String {
 
 /// Print [`restart_note_line`] in a shell just made strict, and wait for its
 /// prompt. Best effort, as the login PATH is ([`apply_login_path`]).
-fn note_restart(client: &Arc<DaemonClient>, id: &str, rx: &Receiver<TermEvent>, nonce: &str, why: StrictFor) {
+fn note_restart(client: &Arc<DaemonClient>, id: &str, rx: &CaptureRx, nonce: &str, why: StrictFor) {
     drain_pending(rx);
     if client.write(id, restart_note_line(why).as_bytes()).is_err() {
         return;
@@ -1065,7 +1068,7 @@ impl StrictReport {
 fn apply_strict_shell(
     client: &Arc<DaemonClient>,
     id: &str,
-    rx: &Receiver<TermEvent>,
+    rx: &CaptureRx,
     nonce: &str,
     barrier: Option<&crate::ship_barrier::Barrier>,
 ) -> Result<(), String> {
@@ -1145,7 +1148,15 @@ impl LiveRun {
         }
 
         loop {
-            match self.rx.recv_timeout(Duration::from_millis(500)) {
+            let event = self.rx.recv_timeout(Duration::from_millis(500));
+            if event.is_ok() && self.rx.skipped() > 0 {
+                // What the filter held came before the gap (a marker it was
+                // forming can't complete across it).
+                let held = filter.flush();
+                push(&held, &mut full, &mut on_chunk);
+                push(&skipped_note(self.rx.skipped()), &mut full, &mut on_chunk);
+            }
+            match event {
                 Ok(TermEvent::Data { bytes, .. }) => {
                     let chunk = String::from_utf8_lossy(&bytes);
                     let (emit, done) = filter.feed(&chunk);
@@ -1167,7 +1178,7 @@ impl LiveRun {
                     push(&tail, &mut full, &mut on_chunk);
                     break;
                 }
-                Ok(TermEvent::Attention) | Ok(TermEvent::Foreground { .. }) | Ok(TermEvent::ReplayDone) | Err(RecvTimeoutError::Timeout) => {}
+                Ok(TermEvent::Attention) | Ok(TermEvent::Foreground { .. }) | Ok(TermEvent::ReplayDone { .. }) | Ok(TermEvent::Reattaching { .. }) | Err(RecvTimeoutError::Timeout) => {}
             }
         }
 
@@ -1211,7 +1222,7 @@ enum Probe {
 /// quiet for a short window rather than snapshotting it with try_recv — the idle
 /// prompt arrives asynchronously and a bare try_recv loop races it, which would
 /// make `probe` match the stale idle marker as this command's completion.
-fn drain_pending(rx: &Receiver<TermEvent>) {
+fn drain_pending(rx: &CaptureRx) {
     // First clear whatever is already buffered.
     while rx.try_recv().is_ok() {}
     // Then wait briefly for a late idle prompt; stop once the channel goes quiet.
@@ -1228,23 +1239,26 @@ fn drain_pending(rx: &Receiver<TermEvent>) {
 }
 
 /// Drain until the prompt marker (command done) or `timeout`, accumulating raw
-/// output (kept verbatim so a promoted stream can render ANSI).
-fn probe(rx: &Receiver<TermEvent>, timeout: Duration, nonce: &str) -> Probe {
+/// output (kept verbatim so a promoted stream can render ANSI). Output the
+/// capture dropped while this fell behind is marked where it was
+/// ([`skipped_note`]), so a truncated log never reads as complete (#1747).
+fn probe(rx: &CaptureRx, timeout: Duration, nonce: &str) -> Probe {
     let deadline = Instant::now() + timeout;
-    let re = done_re(nonce);
+    let mut scan = MarkerScan::new(nonce);
     let mut buf = String::new();
     loop {
         if Instant::now() >= deadline {
             return Probe::NotYet { raw: buf };
         }
-        match rx.recv_timeout(Duration::from_millis(100)) {
+        let event = rx.recv_timeout(Duration::from_millis(100));
+        if event.is_ok() && rx.skipped() > 0 {
+            buf.push_str(&skipped_note(rx.skipped()));
+        }
+        match event {
             Ok(TermEvent::Data { bytes, .. }) => {
                 buf.push_str(&String::from_utf8_lossy(&bytes));
-                if let Some(caps) = re.captures(&buf) {
-                    let whole = caps.get(0).unwrap();
-                    let output = clean_output(&buf[..whole.start()]);
-                    let exit_code = caps[1].parse().unwrap_or(-1);
-                    let cwd = caps[2].to_string();
+                if let Some((start, exit_code, cwd)) = scan.find(&buf) {
+                    let output = clean_output(&buf[..start]);
                     return Probe::Done { output, exit_code, cwd };
                 }
             }
@@ -1253,13 +1267,49 @@ fn probe(rx: &Receiver<TermEvent>, timeout: Duration, nonce: &str) -> Probe {
                 // partial OCTO_DONE marker that clean_output alone wouldn't remove.
                 return Probe::Dead { output: strip_octo_markers(&clean_output(&buf), nonce) };
             }
-            Ok(TermEvent::Attention) | Ok(TermEvent::Foreground { .. }) | Ok(TermEvent::ReplayDone) => {}
+            Ok(TermEvent::Attention) | Ok(TermEvent::Foreground { .. }) | Ok(TermEvent::ReplayDone { .. }) | Ok(TermEvent::Reattaching { .. }) => {}
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
                 return Probe::Dead { output: strip_octo_markers(&clean_output(&buf), nonce) };
             }
         }
     }
+}
+
+/// Finds the prompt marker in a buffer that only grows, searching each time
+/// only what could hold a marker it hasn't seen whole yet (#1747): the last
+/// [`MAX_MARKER_LEN`] bytes searched before and what came since. A search of
+/// the whole buffer on every chunk made a large output quadratic, and the
+/// probe fell so far behind that the capture dropped the output's middle.
+struct MarkerScan {
+    re: regex::Regex,
+    /// Where a marker not found yet can start, at the earliest.
+    from: usize,
+}
+
+impl MarkerScan {
+    fn new(nonce: &str) -> Self {
+        Self { re: done_re(nonce), from: 0 }
+    }
+
+    /// The marker's start in `buf`, its exit code and cwd, once it's whole.
+    /// `buf` must be the buffer of the last call, grown.
+    fn find(&mut self, buf: &str) -> Option<(usize, i32, String)> {
+        let mut start = self.from.min(buf.len());
+        while !buf.is_char_boundary(start) {
+            start -= 1;
+        }
+        self.from = buf.len().saturating_sub(MAX_MARKER_LEN);
+        let caps = self.re.captures(&buf[start..])?;
+        let at = start + caps.get(0).unwrap().start();
+        Some((at, caps[1].parse().unwrap_or(-1), caps[2].to_string()))
+    }
+}
+
+/// The line put where the capture dropped `bytes` of output: they came faster
+/// than they were read, past `CaptureLimits::TALK_SHELL`.
+fn skipped_note(bytes: usize) -> String {
+    format!("\r\n… {} of output skipped …\r\n", crate::readiness::format_bytes(bytes as u64))
 }
 
 /// Progressive prompt-marker filter for the live-stream path: emits output as it
@@ -1343,7 +1393,7 @@ fn done_re(nonce: &str) -> regex::Regex {
 fn init_and_wait_ready(
     client: &Arc<DaemonClient>,
     id: &str,
-    rx: &Receiver<TermEvent>,
+    rx: &CaptureRx,
     nonce: &str,
 ) -> AppResult<Option<String>> {
     // Leading newline flushes any partial line a reattached shell left behind.
@@ -1400,7 +1450,7 @@ fn init_and_wait_ready(
             Ok(TermEvent::Exit { .. }) | Ok(TermEvent::Error { .. }) => {
                 return Err(AppError::Other("talk shell exited during init".into()));
             }
-            Ok(TermEvent::Attention) | Ok(TermEvent::Foreground { .. }) | Ok(TermEvent::ReplayDone) => {}
+            Ok(TermEvent::Attention) | Ok(TermEvent::Foreground { .. }) | Ok(TermEvent::ReplayDone { .. }) | Ok(TermEvent::Reattaching { .. }) => {}
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
                 return Err(AppError::Other("talk shell channel closed during init".into()));
@@ -1553,6 +1603,63 @@ mod tests {
         let (e2, d2) = f.feed(b);
         assert_eq!(d2.expect("reassembled").0, 7);
         assert!(!e2.contains("OCTO_DONE"));
+    }
+
+    /// #1747: the probe's marker search covers only what's new (and a marker's
+    /// length before it), and still finds a marker split anywhere, a long cwd's
+    /// included, after multibyte output.
+    #[test]
+    fn marker_scan_searches_only_the_new_end() {
+        let cwd = format!("/{}", "d".repeat(4000));
+        let whole = format!("{}{}", "é".repeat(50_000), stream_buf("done\r\n", 3, &cwd));
+        let marker_at = whole.find(RS).unwrap();
+        let mut scan = MarkerScan::new(N);
+        let mut buf = String::new();
+        let mut found = None;
+        let mut pieces = whole.chars().peekable();
+        while pieces.peek().is_some() {
+            buf.extend(pieces.by_ref().take(997));
+            if let Some(hit) = scan.find(&buf) {
+                found = Some(hit);
+                break;
+            }
+            assert_eq!(scan.from, buf.len().saturating_sub(MAX_MARKER_LEN), "the next search starts near the end");
+        }
+        assert_eq!(found, Some((marker_at, 3, cwd)));
+    }
+
+    /// #1747: output the capture dropped while the probe was behind is marked
+    /// where it was, with its size; a probe that kept up adds nothing.
+    #[test]
+    fn probe_says_where_the_capture_dropped_output() {
+        let line = |seq: u64| TermEvent::Data { seq, bytes: format!("{seq}{}\r\n", "-".repeat(1021)).into_bytes() };
+        let marker = |seq| TermEvent::Data { seq, bytes: format!("{RS}{RS}OCTO_DONE_{N}:0:/w{RS}{RS}").into_bytes() };
+
+        let (push, rx) = crate::pty_client::test_capture(CaptureLimits { bytes: 3 * 1024, events: 100 });
+        for seq in 0..10 {
+            push(line(seq));
+        }
+        push(marker(10));
+        match probe(&rx, Duration::from_secs(5), N) {
+            Probe::Done { output, exit_code, cwd } => {
+                assert!(output.starts_with("… 8.0 KB of output skipped …\n8-"), "{output:?}");
+                assert!(output.contains("\n9-") && !output.contains("7-"), "{output:?}");
+                assert_eq!((exit_code, cwd.as_str()), (0, "/w"));
+            }
+            _ => panic!("expected the command done"),
+        }
+
+        let (push, rx) = crate::pty_client::test_capture(CaptureLimits::TALK_SHELL);
+        for seq in 0..10 {
+            push(line(seq));
+        }
+        push(marker(10));
+        match probe(&rx, Duration::from_secs(5), N) {
+            Probe::Done { output, .. } => {
+                assert!(!output.contains("skipped") && output.starts_with("0-"), "{output:?}");
+            }
+            _ => panic!("expected the command done"),
+        }
     }
 
     #[test]

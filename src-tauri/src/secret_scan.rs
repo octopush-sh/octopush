@@ -508,19 +508,89 @@ static AWS_SECRET_NAMED: LazyLock<Regex> = LazyLock::new(|| {
 static AWS_SECRET_BARE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:^|[^A-Za-z0-9/+=])([A-Za-z0-9/+]{40})(?:[^A-Za-z0-9/+=]|$)").unwrap());
 
-static PEM_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static PEM_HEADER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----").unwrap()
 });
 /// Key material inline after the header (`…-----\nMIIEv…` in JSON/YAML).
 /// Key material, or an encrypted key's `Proc-Type:` header, inline after the
 /// header (`…-----\nMIIEv…` in JSON/YAML).
-static PEM_INLINE_BODY: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static PEM_INLINE_BODY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"PRIVATE KEY(?: BLOCK)?-----(?:\\r)?\\n(?:Proc-Type:|[A-Za-z0-9+/=]{40,})").unwrap()
 });
 /// A line of key material — or a legacy encrypted key's `Proc-Type: 4,ENCRYPTED`
 /// header — on the next line.
-static PEM_BODY_LINE: LazyLock<Regex> =
+pub(crate) static PEM_BODY_LINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"^[\s"'+]*(?:Proc-Type:|[A-Za-z0-9+/=]{40,})"#).unwrap());
+/// One character written as an escape: `\u000a`, `\n` and `\/` (PHP's
+/// `json_encode` writes `/` so) in a JSON string, at any depth (`\\u000a`,
+/// `\\n`), `%0A` in URL or form encoding, and a numeric character reference
+/// in HTML (`&#10;`, `&#x0A;`), with any number of leading zeros (`&#0010;`,
+/// `&#x0000000A;`) and up to the digits a Unicode code point takes.
+/// [`unescaped`] reads them.
+static CHAR_ESCAPE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\\+u([0-9a-fA-F]{4})|\\+([rn/])|%([0-9A-Fa-f]{2})|&#(?:0*([0-9]{1,7})|[xX]0*([0-9a-fA-F]{1,6}));")
+        .unwrap()
+});
+/// How many times [`unescaped`] reads a line: `%250A` is `%0A` encoded again.
+const UNESCAPE_PASSES: usize = 3;
+/// A private key's header in text that went through [`unescaped`], its
+/// spaces written as `+` too (form encoding), with key material, or an
+/// encrypted key's `Proc-Type:` header, on the line below it.
+static PEM_UNESCAPED_INLINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"-----BEGIN[ +](?:[A-Z0-9]+[ +])*PRIVATE[ +]KEY(?:[ +]BLOCK)?-----\r?\n(?:Proc-Type:|[A-Za-z0-9+/=]{40,})")
+        .unwrap()
+});
+
+/// `line` with the escapes [`CHAR_ESCAPE`] knows read as the ASCII
+/// characters they stand for, so a key whose line breaks (and `+`, `/`, `=`)
+/// a format escaped reads as key material again. An escape of anything
+/// beyond ASCII stays as written. A `+` that form encoding wrote for a space
+/// stays a `+`: base64 has no space, and the header rules take either.
+pub(crate) fn unescaped(line: &str) -> Cow<'_, str> {
+    let mut out = Cow::Borrowed(line);
+    for _ in 0..UNESCAPE_PASSES {
+        let next = CHAR_ESCAPE.replace_all(&out, |c: &regex::Captures| {
+            let code = if let Some(m) = c.get(1).or_else(|| c.get(3)).or_else(|| c.get(5)) {
+                u32::from_str_radix(m.as_str(), 16).ok()
+            } else if let Some(m) = c.get(2) {
+                Some(match m.as_str() {
+                    "n" => 0x0a,
+                    "r" => 0x0d,
+                    _ => 0x2f,
+                })
+            } else {
+                c.get(4).and_then(|m| m.as_str().parse::<u32>().ok())
+            };
+            match code.filter(|c| *c < 0x80).and_then(char::from_u32) {
+                Some(ch) => ch.to_string(),
+                None => c[0].to_string(),
+            }
+        });
+        let next = match next {
+            Cow::Borrowed(_) => break,
+            Cow::Owned(s) => s,
+        };
+        if next == *out {
+            break;
+        }
+        out = Cow::Owned(next);
+    }
+    out
+}
+
+/// Whether `line` holds a private key inline whose line breaks a format
+/// escaped other than as [`PEM_INLINE_BODY`] reads them: `\u000a`, `%0A`,
+/// `&#10;`, or `\n` with a `+` in the key material written `\u002B` or a `/`
+/// written `\/`.
+pub(crate) fn escaped_inline_key(line: &str) -> bool {
+    if !line.contains("BEGIN") {
+        return false;
+    }
+    match unescaped(line) {
+        Cow::Borrowed(_) => false,
+        Cow::Owned(v) => PEM_UNESCAPED_INLINE.is_match(&v),
+    }
+}
 
 /// A `NEXT_PUBLIC_*` assignment: Next.js inlines these into the browser
 /// bundle, so they are public by design (a prefixed provider key there is
@@ -1186,8 +1256,9 @@ fn scan_hits(files: &[AddedFile], known: &[KnownSecret]) -> Vec<Hit> {
                     push_hit(&mut out, &mut seen, f, &v, true);
                 }
             }
-            if PEM_HEADER.is_match(line) {
-                let inline = PEM_INLINE_BODY.is_match(line);
+            let escaped = escaped_inline_key(line);
+            if PEM_HEADER.is_match(line) || escaped {
+                let inline = escaped || PEM_INLINE_BODY.is_match(line);
                 // This diff's lines only: the next commit's are another file.
                 let block = &file.lines[..file.segment_end(idx)];
                 // The file's next line, added or unchanged: an added header
@@ -1199,11 +1270,15 @@ fn scan_hits(files: &[AddedFile], known: &[KnownSecret]) -> Vec<Hit> {
                     .or_else(|| file.unchanged.get(&idx).and_then(|u| u.first()).map(String::as_str))
                     .filter(|l| PEM_BODY_LINE.is_match(l));
                 if inline || next.is_some() {
-                    let h = PEM_HEADER.find(line);
-                    let v = pem_block(block, &file.unchanged, idx, h.map(|h| h.start()).unwrap_or(0), h.map(|h| h.as_str()).unwrap_or(""));
-                    if let Some(h) = h {
-                        claimed.claim(h.start(), h.end());
-                    }
+                    // A header only its escapes spell (`BEGIN%20RSA…`) has
+                    // its whole key on this line.
+                    let v = match PEM_HEADER.find(line) {
+                        Some(h) => {
+                            claimed.claim(h.start(), h.end());
+                            pem_block(block, &file.unchanged, idx, h.start(), h.as_str())
+                        }
+                        None => line.to_string(),
+                    };
                     push_hit(&mut out, &mut seen, at("private-key", "private key".into(), false), &v, true);
                 }
             }
@@ -1615,37 +1690,45 @@ pub fn staged_files(path: &Path) -> AppResult<Collected> {
 }
 
 /// Where a range starts: after one commit already on the remote, or — when
-/// nothing marks the remote's side — after every remote-tracking ref
-/// (`git log HEAD --not --remotes`).
-#[derive(Clone, Copy)]
+/// nothing marks the remote's side — after every remote-tracking ref the
+/// glob matches: `refs/remotes/*` (`git log HEAD --not --remotes`), or one
+/// remote's `refs/remotes/origin/*` (`--remotes=origin`). `Root` when the
+/// destination is known to hold nothing (a URL, a path, a remote never
+/// fetched): every commit is new to it.
+#[derive(Clone)]
 enum RangeBase {
     After(Oid),
-    NotOnAnyRemote,
+    NotOn(String),
+    Root,
 }
 
-/// The added lines of every commit in the range (each against its first
-/// parent), so a secret added in one commit and removed in the next is still
-/// caught. A range longer than `max_commits` (`Some(MAX_RANGE_COMMITS)` for a
-/// push, a PR or a crew's worktree) is scanned as one net diff; with `None`
-/// (the branch scan, which promises every commit) only the byte budget bounds
-/// it, and running out of it marks the scan partial.
+/// Every remote's remote-tracking refs.
+const ALL_REMOTES: &str = "refs/remotes/*";
+
+/// The added lines of every commit in the ranges (each commit against its
+/// first parent), so a secret added in one commit and removed in the next is
+/// still caught. Each range is a tip and where it starts; a commit in more
+/// than one is read once. Every base only hides commits a remote already
+/// holds, so hiding them all in one walk never hides one of another range's
+/// new commits. A walk longer than `max_commits` (`Some(MAX_RANGE_COMMITS)`
+/// for a push, a PR or a crew's worktree) is scanned as one net diff per
+/// range; with `None` (the branch scan, which promises every commit) only the
+/// byte budget bounds it, and running out of it marks the scan partial.
 fn range_files(
     repo: &Repository,
-    base: RangeBase,
-    head: Oid,
+    ranges: &[(RangeBase, Oid)],
     max_commits: Option<usize>,
     budget: &mut Budget,
 ) -> AppResult<Vec<AddedFile>> {
     let err = |e: git2::Error| AppError::Other(format!("secret scan: {e}"));
     let mut files = Vec::new();
     let mut walk = repo.revwalk().map_err(err)?;
-    walk.push(head).map_err(err)?;
-    match base {
-        RangeBase::After(h) => walk.hide(h).map_err(err)?,
-        RangeBase::NotOnAnyRemote => {
-            if repo.references_glob("refs/remotes/*").map(|mut r| r.next().is_some()).unwrap_or(false) {
-                walk.hide_glob("refs/remotes/*").map_err(err)?;
-            }
+    for (base, head) in ranges {
+        walk.push(*head).map_err(err)?;
+        match base {
+            RangeBase::After(h) => walk.hide(*h).map_err(err)?,
+            RangeBase::NotOn(glob) => hide_refs(repo, &mut walk, glob),
+            RangeBase::Root => {}
         }
     }
     let commits: Vec<Oid> = match max_commits {
@@ -1653,13 +1736,19 @@ fn range_files(
         None => walk.filter_map(|o| o.ok()).collect(),
     };
     if max_commits.is_some_and(|cap| commits.len() > cap) {
-        let from = match base {
-            RangeBase::After(h) => Some(tree_of(repo, h)?),
-            RangeBase::NotOnAnyRemote => None,
-        };
-        let to = tree_of(repo, head)?;
-        let diff = repo.diff_tree_to_tree(from.as_ref(), Some(&to), Some(&mut opts())).map_err(err)?;
-        collect_added(repo, &diff, &mut files, budget)?;
+        for (base, head) in ranges {
+            let from = match base {
+                RangeBase::After(h) => Some(tree_of(repo, *h)?),
+                RangeBase::NotOn(glob) => match glob_merge_base(repo, glob, *head) {
+                    Some(mb) => Some(tree_of(repo, mb)?),
+                    None => None,
+                },
+                RangeBase::Root => None,
+            };
+            let to = tree_of(repo, *head)?;
+            let diff = repo.diff_tree_to_tree(from.as_ref(), Some(&to), Some(&mut opts())).map_err(err)?;
+            collect_added(repo, &diff, &mut files, budget)?;
+        }
         return Ok(files);
     }
     for (i, &oid) in commits.iter().enumerate() {
@@ -1681,23 +1770,95 @@ fn range_files(
 /// <branch>`), whatever upstream the branch tracks.
 pub const PUSH_REMOTE: &str = "origin";
 
-/// The commit a push of the current branch starts after, on the ref that
-/// push updates: `origin/<branch>`. `None` when HEAD isn't on a branch, the
-/// branch isn't on that remote yet, or the two share no history; the caller
-/// then falls back to [`push_base`].
-fn push_target_base(repo: &Repository, head: Oid) -> Option<Oid> {
-    let head_ref = repo.head().ok()?;
-    if !head_ref.is_branch() {
+fn has_refs(repo: &Repository, glob: &str) -> bool {
+    repo.references_glob(glob).map(|mut r| r.next().is_some()).unwrap_or(false)
+}
+
+/// Hide from `walk` every commit a ref `glob` matches holds. `hide_glob`
+/// fails on the first ref it can't read (one pointing at a missing object),
+/// which would fail the whole scan; then each ref that peels to a commit is
+/// hidden on its own and the rest are skipped, which only widens the range
+/// (#1887).
+fn hide_refs(repo: &Repository, walk: &mut git2::Revwalk<'_>, glob: &str) {
+    if !has_refs(repo, glob) || walk.hide_glob(glob).is_ok() {
+        return;
+    }
+    let tips: Vec<Oid> = repo
+        .references_glob(glob)
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r.ok()?.peel_to_commit().ok().map(|c| c.id()))
+        .collect();
+    for tip in tips {
+        let _ = walk.hide(tip);
+    }
+}
+
+/// Where the net diff of a `NotOn(glob)` range too long to read commit by
+/// commit starts: the merge base of `head` with the glob's default branch
+/// (`<remote>/HEAD`, `main`, `master`), else with the first ref it matches
+/// that shares history with `head`. Everything before it is on a remote, so
+/// the diff skips what's already there. `None` when no ref shares history
+/// with `head`: the diff then starts from the empty tree.
+fn glob_merge_base(repo: &Repository, glob: &str, head: Oid) -> Option<Oid> {
+    let prefix = glob.trim_end_matches('*');
+    let defaults = ["HEAD", "main", "master"]
+        .iter()
+        .filter_map(|n| repo.find_reference(&format!("{prefix}{n}")).ok())
+        .filter_map(|r| r.peel_to_commit().ok().map(|c| c.id()));
+    let rest = repo
+        .references_glob(glob)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r.ok()?.peel_to_commit().ok().map(|c| c.id()));
+    defaults.chain(rest).find_map(|c| repo.merge_base(c, head).ok())
+}
+
+/// The branch HEAD is on (`feat/x` for `refs/heads/feat/x`), `None` when
+/// detached.
+fn head_branch(repo: &Repository) -> Option<String> {
+    let head = repo.head().ok()?;
+    if !head.is_branch() {
         return None;
     }
-    let branch = head_ref.shorthand().ok()?;
-    let tip = repo
-        .find_reference(&format!("refs/remotes/{PUSH_REMOTE}/{branch}"))
-        .ok()?
-        .peel_to_commit()
-        .ok()?
-        .id();
-    repo.merge_base(tip, head).ok()
+    head.shorthand().ok().map(str::to_string)
+}
+
+/// Where a push of `head` to `<remote>/<branch>` starts, read from that
+/// remote's own refs only (#1033): after the merge base with
+/// `<remote>/<branch>`, else — the branch isn't on the remote yet, HEAD is
+/// detached, or the two share no history — after everything any ref of that
+/// remote holds. An upstream on another remote never bounds it: what that
+/// remote has can still be new to this one. `None` when `remote` isn't a
+/// remote name (a URL, a path) or has no remote-tracking ref at all (never
+/// fetched); the Push button then falls back to [`push_base`], and a push
+/// typed in Talk scans from the root ([`shell_push_files`]).
+///
+/// The local refs are trusted as they are, with no fetch first: the guard
+/// works offline. A ref that is behind the remote only widens the range. One
+/// that is ahead of it (the remote branch was rewritten since the last
+/// fetch) can hide a commit that was pushed once and later removed there;
+/// counting a commit as pushed only when the upstream holds it too would not
+/// catch that (in the default setup the upstream is this same ref), so it
+/// isn't done.
+fn remote_base(repo: &Repository, remote: &str, branch: Option<&str>, head: Oid) -> Option<RangeBase> {
+    // Control bytes first: `is_valid_name` panics on an interior NUL.
+    if remote.is_empty()
+        || remote.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || !git2::Reference::is_valid_name(&format!("refs/remotes/{remote}/HEAD"))
+    {
+        return None;
+    }
+    let tracked = branch
+        .and_then(|b| repo.find_reference(&format!("refs/remotes/{remote}/{b}")).ok())
+        .and_then(|r| r.peel_to_commit().ok())
+        .and_then(|tip| repo.merge_base(tip.id(), head).ok());
+    if let Some(mb) = tracked {
+        return Some(RangeBase::After(mb));
+    }
+    let glob = format!("refs/remotes/{remote}/*");
+    has_refs(repo, &glob).then_some(RangeBase::NotOn(glob))
 }
 
 /// The fallback base when the pushed-to ref doesn't exist yet (and the
@@ -1726,36 +1887,73 @@ fn push_base(repo: &Repository, head: Oid) -> Option<Oid> {
 }
 
 fn base_or_unpushed(base: Option<Oid>) -> RangeBase {
-    base.map(RangeBase::After).unwrap_or(RangeBase::NotOnAnyRemote)
+    base.map(RangeBase::After).unwrap_or_else(|| RangeBase::NotOn(ALL_REMOTES.into()))
 }
 
-/// The commits a push of the current branch would send.
+/// The commits a push of `head` would send. With a `remote`, the range is
+/// read from that remote's refs ([`remote_base`]) when it has any; without
+/// one (a bare `git push` goes to the branch's upstream, whichever remote
+/// that is), or when the remote's side is unknown, it starts from
+/// [`push_base`].
+fn push_range_files(repo: &Repository, remote: Option<&str>, branch: Option<&str>, head: Oid) -> AppResult<Collected> {
+    let base = remote
+        .and_then(|r| remote_base(repo, r, branch, head))
+        .unwrap_or_else(|| base_or_unpushed(push_base(repo, head)));
+    let mut budget = Budget::new();
+    let files = range_files(repo, &[(base, head)], Some(MAX_RANGE_COMMITS), &mut budget)?;
+    Ok(budget.into_collected(files, "push"))
+}
+
+/// The commits a push of the current branch would send: what `origin`
+/// lacks, since that is where `push_branch` pushes.
 pub fn push_files(path: &Path) -> AppResult<Collected> {
     let repo = crate::git_ops::open_repo(path)?;
     let Some(head) = repo.head().ok().and_then(|h| h.target()) else {
         return Ok(Budget::new().into_collected(Vec::new(), "push"));
     };
-    // What the push actually sends: the commits not yet on `origin/<branch>`.
-    // The branch's upstream may be another remote, so it is only a fallback.
-    let base = base_or_unpushed(push_target_base(&repo, head).or_else(|| push_base(&repo, head)));
-    let mut budget = Budget::new();
-    let files = range_files(&repo, base, head, Some(MAX_RANGE_COMMITS), &mut budget)?;
-    Ok(budget.into_collected(files, "push"))
+    push_range_files(&repo, Some(PUSH_REMOTE), head_branch(&repo).as_deref(), head)
 }
 
-/// The commits a `git push` typed in Talk's shell would send (#819). That
-/// command isn't `push_branch`: a bare `git push` goes to the branch's
-/// upstream, which may not be `origin`, so the range starts from
-/// [`push_base`] rather than `origin/<branch>` (commits `origin` already has
-/// can still be new to the remote the command pushes to).
-fn shell_push_files(path: &Path) -> AppResult<Collected> {
+/// The commits a `git push` typed in Talk's shell would send (#819), to the
+/// remote and branch the command names (#1033), or for a bare `git push` to
+/// the branch's upstream. `target` `None` is a bare push.
+///
+/// A named source is read before the command runs, so it may not yet be
+/// what is pushed: `git merge feature && git push origin main` moves `main`
+/// to HEAD's commits first. So the range is the source's and HEAD's commits
+/// together, both against the destination's base (#1887). A remote with no
+/// remote-tracking ref (a URL, a path, a remote never fetched) is taken to
+/// hold nothing: every commit is new to it.
+fn shell_push_files(path: &Path, target: Option<&PushTarget>) -> AppResult<Collected> {
     let repo = crate::git_ops::open_repo(path)?;
     let Some(head) = repo.head().ok().and_then(|h| h.target()) else {
         return Ok(Budget::new().into_collected(Vec::new(), "push"));
     };
-    let base = base_or_unpushed(push_base(&repo, head));
+    let Some(t) = target else {
+        return push_range_files(&repo, None, None, head);
+    };
+    // The refspec's source (`git push origin topic`, `HEAD:release`), when it
+    // resolves; HEAD is scanned with it either way.
+    let src = t.src.as_deref().filter(|s| !s.is_empty() && *s != "HEAD");
+    let from = src
+        .and_then(|s| repo.revparse_single(s).ok())
+        .and_then(|o| o.peel_to_commit().ok())
+        .map(|c| c.id())
+        .filter(|&f| f != head);
+    let dst = t
+        .dst
+        .as_deref()
+        .or(src)
+        .filter(|d| *d != "HEAD")
+        .map(|d| d.strip_prefix("refs/heads/").unwrap_or(d).to_string())
+        .or_else(|| head_branch(&repo));
+    let ranges: Vec<(RangeBase, Oid)> = from
+        .into_iter()
+        .chain([head])
+        .map(|tip| (remote_base(&repo, &t.remote, dst.as_deref(), tip).unwrap_or(RangeBase::Root), tip))
+        .collect();
     let mut budget = Budget::new();
-    let files = range_files(&repo, base, head, Some(MAX_RANGE_COMMITS), &mut budget)?;
+    let files = range_files(&repo, &ranges, Some(MAX_RANGE_COMMITS), &mut budget)?;
     Ok(budget.into_collected(files, "push"))
 }
 
@@ -1781,7 +1979,7 @@ pub fn pr_files(path: &Path, base: &str) -> AppResult<Collected> {
     };
     let mb = pr_merge_base(&repo, base, head).or_else(|| push_base(&repo, head));
     let mut budget = Budget::new();
-    let files = range_files(&repo, base_or_unpushed(mb), head, Some(MAX_RANGE_COMMITS), &mut budget)?;
+    let files = range_files(&repo, &[(base_or_unpushed(mb), head)], Some(MAX_RANGE_COMMITS), &mut budget)?;
     Ok(budget.into_collected(files, "pr"))
 }
 
@@ -1798,7 +1996,7 @@ pub fn branch_files(path: &Path, base: &str) -> AppResult<Collected> {
         return Err(AppError::Other(format!("secret scan: this branch shares no history with {base}")));
     };
     let mut budget = Budget::new();
-    let files = if mb == head { Vec::new() } else { range_files(&repo, RangeBase::After(mb), head, None, &mut budget)? };
+    let files = if mb == head { Vec::new() } else { range_files(&repo, &[(RangeBase::After(mb), head)], None, &mut budget)? };
     Ok(budget.into_collected(files, "history"))
 }
 
@@ -1814,7 +2012,7 @@ pub fn worktree_files(path: &Path, base: Option<&str>) -> AppResult<Collected> {
         Some(h) => {
             let mb = base.and_then(|b| pr_merge_base(&repo, b, h)).or_else(|| push_base(&repo, h));
             // HEAD's own commits only when they aren't on the base already.
-            if mb == Some(h) { Vec::new() } else { range_files(&repo, base_or_unpushed(mb), h, Some(MAX_RANGE_COMMITS), &mut budget)? }
+            if mb == Some(h) { Vec::new() } else { range_files(&repo, &[(base_or_unpushed(mb), h)], Some(MAX_RANGE_COMMITS), &mut budget)? }
         }
         None => Vec::new(),
     };
@@ -1856,8 +2054,11 @@ pub struct ShellPlan {
     /// (`git add`, `git stage`, `commit -a`/`--all`), so the scan covers every
     /// uncommitted change; `Some(false)` scans the staged diff only.
     pub commit: Option<bool>,
-    /// A `git push`.
+    /// A `git push` that names no remote: it goes to the branch's upstream.
     pub push: bool,
+    /// A `git push` naming its remote (#1033), one entry per refspec (one
+    /// with no refspec for `git push origin`).
+    pub push_to: Vec<PushTarget>,
     /// A `gh pr create`, with its `--base`/`-B` when given.
     pub pr: Option<Option<String>>,
 }
@@ -1867,6 +2068,110 @@ impl ShellPlan {
     pub fn covers_uncommitted(&self) -> bool {
         self.commit == Some(true)
     }
+}
+
+/// Where a `git push` naming its remote sends: `git push origin
+/// HEAD:release` is `{ remote: "origin", src: "HEAD", dst: "release" }`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PushTarget {
+    pub remote: String,
+    /// The refspec's source, `None` with no refspec (the current branch).
+    pub src: Option<String>,
+    /// The refspec's destination when it has one (`src:dst`); otherwise the
+    /// source's name.
+    pub dst: Option<String>,
+}
+
+/// `git push`'s long options that take a value, given as `--opt=value` or as
+/// the next argument.
+const PUSH_VALUE_OPTIONS: [&str; 5] = ["repo", "receive-pack", "exec", "push-option", "recurse-submodules"];
+
+/// Its other long options: an abbreviation git accepts (`--rep`) names one
+/// option only, and `--re` is refused as ambiguous.
+const PUSH_FLAG_OPTIONS: [&str; 23] = [
+    "verbose", "quiet", "all", "branches", "mirror", "delete", "tags", "dry-run", "porcelain", "force",
+    "force-with-lease", "force-if-includes", "thin", "set-upstream", "progress", "prune", "no-verify",
+    "verify", "follow-tags", "signed", "atomic", "ipv4", "ipv6",
+];
+
+/// The value-taking option a long option's name (`rep` in `--rep=fork`)
+/// stands for, abbreviations included as git reads them; `None` for a flag,
+/// an unknown name or an ambiguous abbreviation.
+fn push_value_option(name: &str) -> Option<&'static str> {
+    if let Some(o) = PUSH_VALUE_OPTIONS.into_iter().find(|o| *o == name) {
+        return Some(o);
+    }
+    if name.is_empty() || PUSH_FLAG_OPTIONS.contains(&name) {
+        return None;
+    }
+    let mut named = PUSH_VALUE_OPTIONS.into_iter().chain(PUSH_FLAG_OPTIONS).filter(|o| o.starts_with(name));
+    match (named.next(), named.next()) {
+        (Some(o), None) if PUSH_VALUE_OPTIONS.contains(&o) => Some(o),
+        _ => None,
+    }
+}
+
+/// The targets of `git push`'s arguments (after `push`), or none when it
+/// names no remote. Options are skipped, those that take a value with it.
+/// As in git, a positional repository is the remote and `--repo` only counts
+/// without one (#1883, #1887): `git push --repo=fork origin feat` goes to
+/// origin.
+fn push_targets(args: &[&str]) -> Vec<PushTarget> {
+    fn unquote<'a>(a: &&'a str) -> &'a str {
+        a.trim_matches(['\'', '"'])
+    }
+    let mut positional = Vec::new();
+    let mut repo_opt = None;
+    let mut i = 0;
+    while i < args.len() {
+        let t = unquote(&args[i]);
+        i += 1;
+        if t == "--" {
+            positional.extend(args[i..].iter().map(unquote));
+            break;
+        }
+        if let Some(long) = t.strip_prefix("--") {
+            let (name, attached) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (long, None),
+            };
+            let Some(opt) = push_value_option(name) else { continue };
+            let value = attached.or_else(|| {
+                i += 1;
+                args.get(i - 1).map(unquote)
+            });
+            if opt == "repo" {
+                repo_opt = value;
+            }
+        } else if let Some(short) = t.strip_prefix('-') {
+            // A cluster of short flags (`-fu`); `-o` takes the rest of it as
+            // its value, or the next argument when it ends the cluster.
+            if short.find('o').is_some_and(|at| at + 1 == short.len()) {
+                i += 1;
+            }
+        } else if !t.contains(['<', '>']) {
+            positional.push(t);
+        }
+    }
+    let (remote, refspecs) = match positional.split_first() {
+        Some((r, rest)) => (Some(*r), rest),
+        None => (repo_opt, &[][..]),
+    };
+    let Some(remote) = remote.filter(|r| !r.is_empty()) else { return Vec::new() };
+    if refspecs.is_empty() {
+        return vec![PushTarget { remote: remote.to_string(), src: None, dst: None }];
+    }
+    refspecs
+        .iter()
+        .map(|spec| {
+            let spec = spec.strip_prefix('+').unwrap_or(spec);
+            let (src, dst) = match spec.split_once(':') {
+                Some((s, d)) => (s, Some(d.to_string()).filter(|d| !d.is_empty())),
+                None => (spec, None),
+            };
+            PushTarget { remote: remote.to_string(), src: Some(src.to_string()), dst }
+        })
+        .collect()
 }
 
 /// `git` or a path to it (`/usr/bin/git`).
@@ -1910,7 +2215,13 @@ pub fn shell_plan(command: &str) -> Option<ShellPlan> {
                     });
                 }
                 Some(("add" | "stage", _)) => stages = true,
-                Some(("push", _)) => plan.push = true,
+                Some(("push", si)) => {
+                    let targets = push_targets(&rest[si + 1..]);
+                    if targets.is_empty() {
+                        plan.push = true;
+                    }
+                    plan.push_to.extend(targets);
+                }
                 _ => {}
             }
         }
@@ -1943,12 +2254,15 @@ pub fn shell_files(path: &Path, plan: &ShellPlan) -> AppResult<Collected> {
         None => {}
     }
     if plan.push {
-        parts.push(shell_push_files(path)?);
+        parts.push(shell_push_files(path, None)?);
+    }
+    for t in &plan.push_to {
+        parts.push(shell_push_files(path, Some(t))?);
     }
     if let Some(base) = &plan.pr {
         match base.clone().or_else(|| crate::git_ops::repo_default_branch(path)) {
             Some(b) => parts.push(pr_files(path, &b)?),
-            None => parts.push(shell_push_files(path)?),
+            None => parts.push(shell_push_files(path, None)?),
         }
     }
     let mut out = Collected { scope: "shell", ..Collected::default() };

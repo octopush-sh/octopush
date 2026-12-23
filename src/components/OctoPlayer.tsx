@@ -60,6 +60,12 @@ interface Props {
    *  "inline" (DIRECT): a row in the flow at the journal's tail — the
    *  octopus leads and the label follows, so its width still can't move it. */
   placement?: "pinned" | "inline";
+  /** Data after the label ("14 KB · 42s"): mono, and never crossfaded, so it
+   *  can tick without the label flickering. Hidden from screen readers: it
+   *  ticks every second, and the root is a live region. */
+  detail?: string | null;
+  /** The root's `data-tour` id, for a surface whose tours point at it. */
+  tour?: string;
 }
 
 /** The Player — the figure that acts out live work (spec 2026-07-19 §4).
@@ -67,7 +73,7 @@ interface Props {
  *  identity/active/role/skipBeat. Pinned, it is stacked on one axis so the
  *  label's width can never move the octopus; manages its own exit (✓ beat
  *  then fade). */
-export function OctoPlayer({ identity, active, role, skipBeat, placement = "pinned" }: Props) {
+export function OctoPlayer({ identity, active, role, skipBeat, placement = "pinned", detail = null, tour }: Props) {
   const reduced = useReducedMotion();
   const [phase, setPhase] = useState<"hidden" | "live" | "beat" | "fading">(
     active ? "live" : "hidden",
@@ -160,6 +166,7 @@ export function OctoPlayer({ identity, active, role, skipBeat, placement = "pinn
     <div
       aria-live="polite"
       data-placement={placement}
+      data-tour={tour}
       className={`pointer-events-none flex ${
         placement === "inline"
           ? "items-center gap-2"
@@ -177,12 +184,22 @@ export function OctoPlayer({ identity, active, role, skipBeat, placement = "pinn
         <OctoRig eyeR={3.6} showBack={false} withHappy />
       </svg>
       {shownLabel && (
-        <span
-          className={`whitespace-nowrap font-sans text-[12px] transition-opacity duration-[220ms] ${
-            labelSwap ? "opacity-0" : "opacity-100"
-          } ${role.key === "wait" ? "text-octo-brass" : "text-octo-sage"}`}
-        >
-          {shownLabel}
+        <span className="flex items-baseline gap-1.5">
+          <span
+            className={`whitespace-nowrap font-sans text-[12px] transition-opacity duration-[220ms] ${
+              labelSwap ? "opacity-0" : "opacity-100"
+            } ${role.key === "wait" ? "text-octo-brass" : "text-octo-sage"}`}
+          >
+            {shownLabel}
+          </span>
+          {detail && (
+            <span
+              aria-hidden="true"
+              className="octo-fade-in octo-tabular whitespace-nowrap font-mono text-[11px] text-octo-mute"
+            >
+              {detail}
+            </span>
+          )}
         </span>
       )}
     </div>

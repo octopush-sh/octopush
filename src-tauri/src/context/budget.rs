@@ -191,7 +191,7 @@ pub struct AfterFailure {
 }
 
 /// One model's guard for one turn.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ContextGuard {
     budget: ContextBudget,
     /// The catalog's window (or the assumed one), before any learned one.

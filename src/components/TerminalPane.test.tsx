@@ -63,7 +63,18 @@ const xtermHoisted = vi.hoisted(() => ({
     dataHandler: ((data: string) => void) | null;
     /** The options passed to `new Terminal(...)`. */
     ctorOptions: Record<string, unknown>;
+    /** The rows `term.buffer.active` holds, one text per row. */
+    rows: string[];
+    /** The link provider the pane registered (file paths). */
+    linkProvider: {
+      provideLinks(y: number, cb: (links: unknown[] | undefined) => void): void;
+    } | null;
   } | null,
+  /** The WebLinksAddon the pane loaded: its click handler and options. */
+  webLinks: null as null | {
+    handler?: (event: Partial<MouseEvent>, uri: string) => void;
+    options?: { hover?: () => void; leave?: () => void };
+  },
 }));
 
 vi.mock("@xterm/xterm", () => {
@@ -102,6 +113,30 @@ vi.mock("@xterm/xterm", () => {
     };
     options = { fontSize: 13, altClickMovesCursor: true };
     modes = { mouseTrackingMode: "none" };
+    rows: string[] = [];
+    linkProvider: { provideLinks(y: number, cb: (links: unknown[] | undefined) => void): void } | null = null;
+    registerLinkProvider = vi.fn((p: NonNullable<Terminal["linkProvider"]>) => {
+      this.linkProvider = p;
+      return { dispose: vi.fn() };
+    });
+    // One cell per character, nothing wrapped: enough for the path links.
+    buffer = {
+      active: {
+        getLine: (y: number) => {
+          const text = this.rows[y];
+          if (text === undefined) return undefined;
+          return {
+            isWrapped: false,
+            length: text.length,
+            getCell: (x: number) => ({ getChars: () => text[x] ?? "", getWidth: () => 1 }),
+            translateToString: () => text,
+          };
+        },
+        get length() {
+          return 0;
+        },
+      },
+    };
     // What the FitAddon and the pane read off xterm's private core: the cell
     // as laid out.
     get _core() {
@@ -124,7 +159,14 @@ vi.mock("@xterm/addon-fit", () => {
 });
 
 vi.mock("@xterm/addon-web-links", () => {
-  class WebLinksAddon {}
+  class WebLinksAddon {
+    constructor(
+      public handler?: (event: Partial<MouseEvent>, uri: string) => void,
+      public options?: { hover?: () => void; leave?: () => void },
+    ) {
+      xtermHoisted.webLinks = this;
+    }
+  }
   return { WebLinksAddon };
 });
 
@@ -152,7 +194,7 @@ function emitEvent<T>(event: string, payload: T) {
 
 /** Emits inside act(): the first `pty://data` chunk updates the pane's state
  *  (it retires the "Starting shell" line). */
-function emitData(payload: { sessionId: string; bytes: number[]; replay?: boolean }) {
+function emitData(payload: { sessionId: string; bytes: number[]; replay?: boolean; replayEnds?: boolean }) {
   act(() => emitEvent("pty://data", payload));
 }
 
@@ -179,6 +221,7 @@ const mockIpc = {
   onPtySettled: vi.fn(() => Promise.resolve(() => {})),
   onSpendIngested: vi.fn(() => Promise.resolve(() => {})),
   listProviders: vi.fn(() => Promise.resolve([])),
+  homeDir: vi.fn(() => Promise.resolve("/Users/sample")),
 };
 
 vi.mock("../lib/ipc", () => ({ ipc: mockIpc }));
@@ -197,7 +240,7 @@ vi.mock("../lib/claudeWaiting", async (importOriginal) => ({
 
 // ─── Import component after mocks ─────────────────────────────────
 
-const { TerminalPane, RESTARTED_NOTE, HEADER_GLIDE_MS } = await import("./TerminalPane");
+const { TerminalPane, RESTARTED_NOTE, HEADER_GLIDE_MS, barrierLine, barrierNote } = await import("./TerminalPane");
 const { useTerminalPrefs, TERMINAL_DEFAULTS } = await import("../stores/terminalPrefsStore");
 const { useTerminalsStore } = await import("../stores/terminalsStore");
 
@@ -248,6 +291,100 @@ describe("TerminalPane — clipboard", () => {
 
     expect(writeText).not.toHaveBeenCalled();
     expect(ev.defaultPrevented).toBe(false);
+  });
+});
+
+// ─── Links: file paths and URLs ───────────────────────────────────
+
+type ProvidedLink = {
+  text: string;
+  activate: (event: Partial<MouseEvent>, text: string) => void;
+  hover?: (event: Partial<MouseEvent>, text: string) => void;
+  leave?: (event: Partial<MouseEvent>, text: string) => void;
+};
+
+describe("TerminalPane — links", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function mountWithRow(id: string, row: string) {
+    const onOpenFile = vi.fn();
+    const writeText = vi.fn();
+    Object.assign(navigator, { clipboard: { writeText } });
+    const { container } = render(
+      <TerminalPane terminalId={id} workspaceId="ws" workspacePath="/p" label="L" shown focused onOpenFile={onOpenFile} />,
+    );
+    await act(async () => { await Promise.resolve(); });
+    const term = xtermHoisted.last!;
+    term.rows = [row];
+    let links: ProvidedLink[] = [];
+    term.linkProvider!.provideLinks(1, (l) => {
+      links = (l ?? []) as ProvidedLink[];
+    });
+    const el = container.querySelector(".xterm-container") as HTMLElement;
+    return { onOpenFile, writeText, term, links, el };
+  }
+
+  it("opens a path the terminal printed on ⌘/Ctrl-click, never on a plain click", async () => {
+    const { onOpenFile, links } = await mountWithRow("lk1", "error in src/a.ts:12:3 and ~/notes/b.md");
+    expect(links.map((l) => l.text)).toEqual(["src/a.ts:12:3", "~/notes/b.md"]);
+
+    links[0].activate({ metaKey: false, ctrlKey: false }, links[0].text);
+    await act(async () => { await Promise.resolve(); });
+    expect(onOpenFile).not.toHaveBeenCalled();
+
+    links[0].activate({ metaKey: true, ctrlKey: false }, links[0].text);
+    links[1].activate({ metaKey: false, ctrlKey: true }, links[1].text);
+    await vi.waitFor(() => expect(onOpenFile).toHaveBeenCalledTimes(2));
+    expect(onOpenFile).toHaveBeenCalledWith("src/a.ts", 12, 3);
+    expect(onOpenFile).toHaveBeenCalledWith("/Users/sample/notes/b.md", undefined, undefined);
+  });
+
+  it("opens a URL on ⌘/Ctrl-click only, like a path", async () => {
+    await mountWithRow("lk2", "");
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    const { handler } = xtermHoisted.webLinks!;
+    handler!({ metaKey: false, ctrlKey: false }, "https://example.com/");
+    expect(open).not.toHaveBeenCalled();
+    handler!({ metaKey: true, ctrlKey: false }, "https://example.com/");
+    expect(open).toHaveBeenCalledTimes(1);
+  });
+
+  it("on macOS, keeps a Ctrl-click on a link from opening the menu or copying", async () => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    const { writeText, term, links, el } = await mountWithRow("lk3", "see src/a.ts");
+    term.getSelection.mockReturnValue("selected text");
+    const ctrlMenu = () => {
+      const ev = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, ctrlKey: true });
+      el.dispatchEvent(ev);
+      return ev;
+    };
+
+    // Over the path link: the Ctrl-click is the link's.
+    links[0].hover!({}, links[0].text);
+    expect(ctrlMenu().defaultPrevented).toBe(true);
+    expect(writeText).not.toHaveBeenCalled();
+
+    // Off it: a Ctrl-click is a secondary click again, and copies.
+    links[0].leave!({}, links[0].text);
+    ctrlMenu();
+    expect(writeText).toHaveBeenCalledWith("selected text");
+
+    // A URL counts the same.
+    writeText.mockClear();
+    xtermHoisted.webLinks!.options!.hover!();
+    expect(ctrlMenu().defaultPrevented).toBe(true);
+    expect(writeText).not.toHaveBeenCalled();
+  });
+
+  it("leaves a right-click over a link alone off macOS", async () => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+    const { writeText, term, links, el } = await mountWithRow("lk4", "see src/a.ts");
+    term.getSelection.mockReturnValue("selected text");
+    links[0].hover!({}, links[0].text);
+    el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, ctrlKey: true }));
+    expect(writeText).toHaveBeenCalledWith("selected text");
   });
 });
 
@@ -387,6 +524,75 @@ describe("TerminalPane — OSC 52", () => {
     vi.spyOn(document, "hasFocus").mockReturnValue(false);
     expect(handler(osc52("background"))).toBe(true);
     expect(writeText).not.toHaveBeenCalled();
+  });
+});
+
+// ─── Replayed history: xterm's answers stay out of the shell (#1739) ──
+// The gate's timing against the real xterm parser is proven in
+// lib/osc52.test.ts; here, the pane's wiring: what xterm says on its own
+// while history is parsed is dropped, keys are not.
+
+describe("TerminalPane — replayed history", () => {
+  async function mountWithPendingWrites(id: string) {
+    render(<TerminalPane terminalId={id} workspaceId="ws" workspacePath="/p" label="L" shown focused />);
+    await act(async () => { await Promise.resolve(); });
+    const term = xtermHoisted.last!;
+    const pending: Array<() => void> = [];
+    term.write.mockImplementation((_data: unknown, cb?: () => void) => {
+      if (cb) pending.push(cb);
+    });
+    return { term, pending };
+  }
+
+  it("never types xterm's answers to replayed queries into the shell; keys and live answers go through", async () => {
+    const { term, pending } = await mountWithPendingWrites("rh1");
+
+    // A reattach to a daemon that marks the end of its replay replays a
+    // prompt that once asked for the device attributes and the background
+    // colour; xterm answers both while parsing it.
+    emitData({
+      sessionId: "rh1",
+      bytes: [...new TextEncoder().encode("\x1b[c\x1b]11;?\x1b\\")],
+      replay: true,
+      replayEnds: true,
+    });
+    expect(pending).toHaveLength(1);
+    term.dataHandler!("\x1b[?1;2c");
+    term.dataHandler!("\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\");
+    expect(mockIpc.writeTextToSession).not.toHaveBeenCalled();
+
+    // A key pressed meanwhile is the user's: it reaches the shell.
+    term.dataHandler!("l");
+    expect(mockIpc.writeTextToSession).toHaveBeenCalledWith("rh1", "l");
+
+    // History parsed: a live program's query gets its answer.
+    pending.shift()!();
+    term.dataHandler!("\x1b[?1;2c");
+    expect(mockIpc.writeTextToSession).toHaveBeenLastCalledWith("rh1", "\x1b[?1;2c");
+    expect(mockIpc.writeTextToSession).toHaveBeenCalledTimes(2);
+  });
+
+  it("answers a live program on a daemon that doesn't mark the end of its replay", async () => {
+    // Such a daemon leaves every chunk of a reattached pane tagged as
+    // history, live output included, so nothing there is held back: the
+    // running program's queries, mouse-wheel and focus reports reach it.
+    const { term, pending } = await mountWithPendingWrites("rh3");
+    emitData({ sessionId: "rh3", bytes: [0x1b, 0x5b, 0x63], replay: true });
+    emitData({ sessionId: "rh3", bytes: [0x1b, 0x5b, 0x36, 0x6e], replay: true, replayEnds: false });
+    expect(pending).toHaveLength(2);
+    for (const reply of ["\x1b[?1;2c", "\x1b[2;1R", "\x1b[<65;10;5M", "\x1b[I"]) {
+      term.dataHandler!(reply);
+      expect(mockIpc.writeTextToSession).toHaveBeenLastCalledWith("rh3", reply);
+    }
+    expect(mockIpc.writeTextToSession).toHaveBeenCalledTimes(4);
+  });
+
+  it("answers live queries at once on a pane with no history", async () => {
+    render(<TerminalPane terminalId="rh2" workspaceId="ws" workspacePath="/p" label="L" shown focused />);
+    await act(async () => { await Promise.resolve(); });
+    emitData({ sessionId: "rh2", bytes: [0x1b, 0x5b, 0x63] });
+    xtermHoisted.last!.dataHandler!("\x1b[?1;2c");
+    expect(mockIpc.writeTextToSession).toHaveBeenCalledWith("rh2", "\x1b[?1;2c");
   });
 });
 
@@ -823,6 +1029,186 @@ describe("TerminalPane — restarted behind the barrier", () => {
     expect(term.writeln).toHaveBeenCalledTimes(1);
     expect(String(term.writeln.mock.calls[0][0])).toContain(RESTARTED_NOTE);
     expect(onExit).not.toHaveBeenCalled();
+  });
+
+  // #1713: the backend already attached the fresh shell when it says so. A
+  // pane that spawned or attached again on the event would ask the backend
+  // to judge the terminal again, and a restart would feed on itself.
+  it("never spawns or attaches again because of pty://restarted", async () => {
+    const onSpawn = vi.fn();
+    const pane = () => (
+      <TerminalPane
+        terminalId="t-loop"
+        workspaceId="ws-test"
+        workspacePath="/ws"
+        label="Main"
+        shown focused
+        onSpawn={onSpawn}
+      />
+    );
+    const { rerender } = render(pane());
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mockIpc.spawnOrAttachTerminal).toHaveBeenCalledTimes(1);
+    expect(onSpawn).toHaveBeenCalledTimes(1);
+    for (let i = 0; i < 5; i++) {
+      act(() => {
+        emitEvent("pty://restarted", { sessionId: "t-loop", cwd: "/ws" });
+      });
+      emitData({ sessionId: "t-loop", bytes: [36, 32] });
+    }
+    // A re-render with the store's changes (the job the event clears).
+    rerender(pane());
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(xtermHoisted.last!.writeln).toHaveBeenCalledTimes(5);
+    expect(mockIpc.spawnOrAttachTerminal).toHaveBeenCalledTimes(1);
+    expect(onSpawn).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("TerminalPane — the barrier's proof (#1787)", () => {
+  const barrier = (sessionId: string, state: string, extra: Record<string, unknown> = {}) =>
+    act(() => emitEvent("pty://barrier", { sessionId, state, pushHeld: true, late: false, ...extra }));
+
+  it("writes each state's line once, for this terminal only, and nothing for a proven shell", async () => {
+    const onSpawn = vi.fn();
+    render(
+      <TerminalPane terminalId="t-proof" workspaceId="ws-test" workspacePath="/ws" label="Main" shown focused onSpawn={onSpawn} />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const term = xtermHoisted.last!;
+    barrier("another-terminal", "unproven");
+    barrier("t-proof", "proven");
+    expect(term.writeln).not.toHaveBeenCalled();
+    barrier("t-proof", "unproven");
+    barrier("t-proof", "unproven");
+    expect(term.writeln).toHaveBeenCalledTimes(1);
+    expect(String(term.writeln.mock.calls[0][0])).toContain("[process barrier not proven: this shell hasn't reported after its startup files.");
+    barrier("t-proof", "proven", { late: true });
+    expect(term.writeln).toHaveBeenCalledTimes(2);
+    expect(String(term.writeln.mock.calls[1][0])).toContain("[process barrier proven.]");
+    // A proof only writes its line: it never spawns or attaches again.
+    expect(mockIpc.spawnOrAttachTerminal).toHaveBeenCalledTimes(1);
+    expect(onSpawn).toHaveBeenCalledTimes(1);
+  });
+
+  it("starts again after a restart, which is a new shell", async () => {
+    render(<TerminalPane terminalId="t-proof-2" workspaceId="ws-test" workspacePath="/ws" label="Main" shown focused />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const term = xtermHoisted.last!;
+    barrier("t-proof-2", "replaced");
+    act(() => emitEvent("pty://restarted", { sessionId: "t-proof-2", cwd: "/ws" }));
+    barrier("t-proof-2", "replaced");
+    const lines = term.writeln.mock.calls.map((c: unknown[]) => String(c[0]));
+    expect(lines.filter((l: string) => l.includes("replaced by another program"))).toHaveLength(2);
+  });
+
+  it("writes the verdict again in a pane opened again on the same shell", async () => {
+    const missing = "its PATH doesn't start with the shims";
+    const open = async () => {
+      const view = render(<TerminalPane terminalId="t-again" workspaceId="ws-test" workspacePath="/ws" label="Main" shown focused />);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      return { view, term: xtermHoisted.last! };
+    };
+    const first = await open();
+    barrier("t-again", "fell", { missing });
+    expect(first.term.writeln).toHaveBeenCalledTimes(1);
+    first.view.unmount();
+    mockIpc.spawnOrAttachTerminal.mockResolvedValueOnce({ mode: "Reattached" } as never);
+    const again = await open();
+    // The backend tells the new pane once more (`Ledger::rewatch`).
+    barrier("t-again", "fell", { missing });
+    barrier("t-again", "fell", { missing });
+    expect(again.term.writeln).toHaveBeenCalledTimes(1);
+    expect(String(again.term.writeln.mock.calls[0][0])).toContain(`[process barrier not held: after this shell's startup files, ${missing}.`);
+  });
+
+  it("says what a fallen shell lacks, and whether git push still holds", () => {
+    const fell = { sessionId: "t", state: "fell", missing: "its PATH doesn't start with the shims and 1 token is still set", late: false } as const;
+    expect(barrierLine({ ...fell, pushHeld: true })).toBe(
+      "[process barrier not held: after this shell's startup files, its PATH doesn't start with the shims and 1 token is still set. git push is still refused; gh and the publish and deploy tools may run unchecked here.]",
+    );
+    expect(barrierLine({ ...fell, pushHeld: false })).toContain("git push, gh and the publish and deploy tools may run unchecked here.]");
+    expect(barrierLine({ sessionId: "t", state: "proven", pushHeld: true, late: false })).toBeNull();
+    expect(barrierLine({ sessionId: "t", state: "replaced", pushHeld: false, late: false })).toBe(
+      "[process barrier not proven: this terminal's shell was replaced by another program.]",
+    );
+  });
+
+  it("shows an unwrapped shell's line and its proof's line side by side", async () => {
+    render(<TerminalPane terminalId="t-both" workspaceId="ws-test" workspacePath="/ws" label="Main" shown focused />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const term = xtermHoisted.last!;
+    act(() => emitEvent("pty://barrier", { sessionId: "t-both", state: "unwrapped", shell: "bash" }));
+    barrier("t-both", "unproven");
+    act(() => emitEvent("pty://barrier", { sessionId: "t-both", state: "unwrapped", shell: "bash" }));
+    barrier("t-both", "unproven");
+    const lines = term.writeln.mock.calls.map((c: unknown[]) => String(c[0]));
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toContain(barrierNote("bash"));
+    expect(lines[1]).toContain("[process barrier not proven: this shell hasn't reported after its startup files.");
+  });
+});
+
+describe("TerminalPane — what the barrier holds in its shell (#1786)", () => {
+  it("the line names the shell and says what still holds", () => {
+    // Since #1788 only a shell the barrier doesn't wrap gets the line.
+    expect(barrierNote("fish")).toBe(
+      "[process barrier: this terminal runs fish. git push is refused here. gh and the publish and deploy tools are checked only while the barrier's folder stays first on PATH, and fish's startup files can move it. A zsh, bash, sh or dash terminal puts it back first after its startup files.]",
+    );
+    expect(barrierNote("ksh")).toContain("this terminal runs ksh.");
+    expect(barrierNote("fish")).toContain("this terminal runs fish.");
+    expect(barrierNote("fish")).toContain("and fish's startup files can move it.");
+  });
+
+  it("writes the line once per shell, for this session only", async () => {
+    render(<TerminalPane terminalId="t-bash" workspaceId="ws-test" workspacePath="/ws" label="Main" shown focused />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const term = xtermHoisted.last!;
+    const unwrapped = (sessionId: string, shell = "bash") => act(() => emitEvent("pty://barrier", { sessionId, state: "unwrapped", shell }));
+    unwrapped("another-terminal");
+    expect(term.writeln).not.toHaveBeenCalled();
+    act(() => emitEvent("pty://barrier", { sessionId: "t-bash", state: "proven", shell: "bash" }));
+    expect(term.writeln).not.toHaveBeenCalled();
+    for (let i = 0; i < 3; i++) unwrapped("t-bash");
+    expect(term.writeln).toHaveBeenCalledTimes(1);
+    expect(String(term.writeln.mock.calls[0][0])).toContain(barrierNote("bash"));
+    // A shell restarted behind the barrier is a new shell: told again, once.
+    act(() => emitEvent("pty://restarted", { sessionId: "t-bash", cwd: "/ws" }));
+    unwrapped("t-bash", "sh");
+    unwrapped("t-bash", "sh");
+    expect(term.writeln).toHaveBeenCalledTimes(3);
+    expect(String(term.writeln.mock.calls[2][0])).toContain(barrierNote("sh"));
+  });
+
+  it("never writes a shell name that isn't a plain word", async () => {
+    render(<TerminalPane terminalId="t-odd" workspaceId="ws-test" workspacePath="/ws" label="Main" shown focused />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    act(() => emitEvent("pty://barrier", { sessionId: "t-odd", state: "unwrapped", shell: "bash\x1b[2J" }));
+    expect(xtermHoisted.last!.writeln).not.toHaveBeenCalled();
   });
 });
 

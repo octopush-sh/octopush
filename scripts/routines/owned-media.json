@@ -1,0 +1,23 @@
+{
+  "_": "Clips and pictures the owned posts may carry (owned-media.mjs, docs/ROUTINES.md \"Owned posts\"). A clip is a released What's new changeset with steps, recorded by scripts/clips on the real frontend with mocked data. A shot is a file of this repo. `about` tells the agent what it shows; `alt` is the picture's alt text.",
+  "clips": {
+    "four-panes": { "changeset": "whats-new/0.4.104/run-three-and-four-panes.md", "about": "Run mode opens one, two, three and then four terminal sessions side by side" },
+    "run-grids": { "changeset": "whats-new/0.4.189/run-several-grids.md", "about": "Run mode keeps several grids of sessions in one workspace" },
+    "mission-groups": { "changeset": "whats-new/0.4.131/rail-mission-groups.md", "about": "A project's missions grouped in the rail, each in its own workspace" },
+    "review-comments": { "changeset": "whats-new/0.4.142/review-ask-for-a-change.md", "about": "Comment on the diff in Review and send it back to the agent" },
+    "first-build": { "changeset": "whats-new/0.4.157/first-build-promise.md", "about": "A first build that states how it ends, the most it may cost and where it runs" },
+    "first-build-decision": { "changeset": "whats-new/0.4.158/first-build-decision.md", "about": "A build that waits for one decision from you, with what it took and what it spent" },
+    "talk-ask-first": { "changeset": "whats-new/0.4.154/talk-ask-first.md", "about": "Talk asks before each change: Plan only, Ask first or Edit freely" },
+    "direct-run": { "changeset": "whats-new/0.4.166/direct-run-refined.md", "about": "A Direct run's stages, and one line with what it cost and saved" },
+    "context-meter": { "changeset": "whats-new/0.4.137/direct-stage-context-meter.md", "about": "A running Claude Code stage shows how full its context is" },
+    "connect-ollama": { "changeset": "whats-new/0.4.157/connect-ollama-or-your-own-server.md", "about": "Connect Ollama or your own OpenAI-compatible server" },
+    "secret-guard": { "changeset": "whats-new/0.4.128/secret-guard.md", "about": "The secret guard that checks commits, pushes and pull requests for keys" }
+  },
+  "shots": {
+    "welcome": { "file": "docs/screenshots/01-welcome.png", "about": "The welcome screen", "alt": "Octopush's welcome screen, a single prompt to start a project" },
+    "talk": { "file": "docs/screenshots/02-talk.png", "about": "Talk mode: a conversation with an agent in a workspace", "alt": "Octopush in Talk mode, a conversation with a coding agent beside the workspace" },
+    "review": { "file": "docs/screenshots/03-review.png", "about": "Review mode: the diff, one card per file", "alt": "Octopush in Review mode, a diff shown one card per changed file" },
+    "direct": { "file": "docs/screenshots/04-direct.png", "about": "Direct mode: a crew's run, stage by stage", "alt": "Octopush in Direct mode, a crew's run shown stage by stage with its cost" },
+    "builder": { "file": "docs/screenshots/05-builder.png", "about": "The crew builder: stages and the model for each", "alt": "Octopush's crew builder, a pipeline of stages each with its own model" }
+  }
+}

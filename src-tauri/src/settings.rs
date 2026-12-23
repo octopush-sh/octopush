@@ -34,7 +34,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub issue_tracker: Option<crate::issue_tracker::jira::JiraConfig>,
 
-    /// Epiku, read-only (#1127): base URL and project. The token is in the
+    /// Epiku (#1127; its one write is the hand-off pick-up, #1784): base URL
+    /// and project. The token is in the
     /// Keychain (`issue_tracker::epiku::token_store`), never here. Owned by
     /// `save_epiku_config`; whole-file saves carry it over.
     #[serde(default, skip_serializing_if = "Option::is_none")]

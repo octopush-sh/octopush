@@ -7,6 +7,12 @@ import type { ClaudeLoginExpiry } from "./ipc";
 /** A stage reported the sign-in end; mirrors `claude_login::LOGIN_EVENT`. */
 export const LOGIN_EVENT = "claude-login://updated";
 
+/** The command a person runs to sign in again; every sign-in hint names it
+ *  (mirrors `readiness::CLAUDE_LOGIN`). It signs in without opening a session.
+ *  Shown selectable (`.octo-selectable`; the app's body is `user-select:
+ *  none`), since it is there to be copied. */
+export const CLAUDE_LOGIN_COMMAND = "claude auth login";
+
 /** Within this many days the note appears; mirrors `claude_login::WARN_DAYS`. */
 export const WARN_DAYS = 10;
 

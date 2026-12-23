@@ -227,6 +227,20 @@ describe("RunControlBar", () => {
     expect(screen.getByRole("button", { name: /^Re-run · 50 turns$/i })).toBeInTheDocument();
   });
 
+  it("expired sign-in: the remedy sets claude auth login in mono, selectable (#1570)", () => {
+    const h = handlers();
+    render(<RunControlBar run={run("paused")}
+      blockedStage={stage({
+        status: "failed", substrate: "cli", sessionId: "abc123", maxIterations: 25,
+        error: "Claude sign-in expired: run `claude auth login`, then resume.\n(halt: sign_in_expired)\nOAuth token has expired",
+      })}
+      loopTargetRole={null} loopState={null} {...h} />);
+    fireEvent.click(screen.getByRole("button", { name: /why this halted/i }));
+    const command = screen.getByText("claude auth login");
+    expect(command).toHaveClass("octo-selectable", "font-mono");
+    expect(command.parentElement).toHaveTextContent(/Run claude auth login in a terminal, then resume: Resume checks the sign-in first/);
+  });
+
   it("compaction thrash: names the files, offers Resume first, and never reads as a retry (#1455)", () => {
     const h = handlers();
     render(<RunControlBar run={run("paused")}
