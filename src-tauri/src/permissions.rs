@@ -752,7 +752,19 @@ pub fn remote_effect_local(command: &str) -> Option<&'static str> {
 struct Scope {
     ship_nothing: bool,
     loopback_ok: bool,
+    /// How many wrappers and strings run as commands the walk is in
+    /// ([`MAX_WRAPPED`]).
+    wrapped: usize,
 }
+
+/// How many wrappers, `eval` and `env -S` strings and shells' here-documents
+/// one inside the other (`sudo env eval …`) a walk reads (#1874): each is a
+/// call on the stack.
+/// Past it the command counts as reaching outside this Mac.
+const MAX_WRAPPED: usize = 32;
+
+/// The reason when a command nests more than the walk reads.
+const NESTS_MORE: &str = "nests more commands than the check reads";
 
 fn remote_walk(command: &str, ship_nothing: bool) -> Option<&'static str> {
     // Something anywhere in the command that can reroute a request (a proxy
@@ -761,12 +773,12 @@ fn remote_walk(command: &str, ship_nothing: bool) -> Option<&'static str> {
     // Only a mission that ships nothing reads it: Plan only and the command
     // check (`talk_guard`) call this on every command and needn't pay twice.
     let rerouted = ship_nothing && matches!(crate::chat_engine::each_command(command, |l| reroutes(l).then_some(())), Ok(Some(())));
-    walk(command, Scope { ship_nothing, loopback_ok: ship_nothing && !rerouted })
+    walk(command, Scope { ship_nothing, loopback_ok: ship_nothing && !rerouted, wrapped: 0 })
 }
 
 fn walk(command: &str, scope: Scope) -> Option<&'static str> {
     crate::chat_engine::each_command(command, |line| remote_line(line, scope))
-        .unwrap_or(Some("nests more commands than the check reads"))
+        .unwrap_or(Some(NESTS_MORE))
 }
 
 /// Builtins that set or export variables.
@@ -957,7 +969,20 @@ fn remote_line(line: &str, scope: Scope) -> Option<&'static str> {
             }
         }
     }
-    segments.iter().find_map(|seg| remote_command(seg, scope))
+    segments.iter().find_map(|seg| remote_command(seg, scope)).or_else(|| shell_input(line, &words, scope))
+}
+
+/// What a shell of the line gets from its here-documents (`bash <<E`, `cat
+/// <<E | sudo sh`), read as the commands it runs, each body by itself: what
+/// one leaves open takes in nothing of the next (#1874).
+fn shell_input(line: &str, words: &[crate::chat_engine::CommandWord], scope: Scope) -> Option<&'static str> {
+    let fed = |w: &crate::chat_engine::CommandWord| w.role != crate::chat_engine::WordRole::Data && !w.redirect && (w.stdin || w.inline);
+    if !words.iter().any(|w| fed(w) && SHELLS.contains(&program(&w.word).as_str())) {
+        return None;
+    }
+    // [`remote_command`] stops the walk at the shell itself past [`MAX_WRAPPED`].
+    let (_, bodies) = crate::chat_engine::split_bodies(line);
+    bodies.iter().find_map(|body| walk(body, Scope { wrapped: scope.wrapped + 1, ..scope }))
 }
 
 fn program(w: &str) -> String {
@@ -966,6 +991,10 @@ fn program(w: &str) -> String {
 
 /// `words` from the program on.
 fn remote_command(words: &[&str], scope: Scope) -> Option<&'static str> {
+    if scope.wrapped > MAX_WRAPPED {
+        return Some(NESTS_MORE);
+    }
+    let scope = Scope { wrapped: scope.wrapped + 1, ..scope };
     let (first, rest) = words.split_first()?;
     let name = program(first);
     if name == "eval" {
@@ -2564,7 +2593,7 @@ fn git_fetch_command(command: &str) -> bool {
 pub fn shim_refusal(program: &str, args: &[&str]) -> Option<&'static str> {
     let mut words = vec![program];
     words.extend_from_slice(args);
-    remote_command(&words, Scope { ship_nothing: true, loopback_ok: false })
+    remote_command(&words, Scope { ship_nothing: true, loopback_ok: false, wrapped: 0 })
 }
 
 /// `gh` verbs that change GitHub, in groups other than the local ones.
@@ -3444,6 +3473,46 @@ mod tests {
         assert!(named.ends_with(READ_ONLY_MISSION_NOTE) && named.contains("mission is read-only"), "{named}");
         assert_eq!(name_forced_mission(stopped.clone(), false), stopped);
         assert_eq!(name_forced_mission("ok".into(), true), "ok", "a command that ran is left as it is");
+    }
+
+    /// A shell runs what it gets from a here-document: each is read as
+    /// commands by itself, by the shell or behind a wrapper (#1874). One only
+    /// written down is text.
+    #[test]
+    fn what_a_shell_reads_from_a_here_document_counts() {
+        for command in [
+            "bash <<'A'\ngit push\nA",
+            "bash <<'A' <<'B'\n`\nA\ngit push\nB",
+            "bash <<'A' <<'B'\n\"$(\nA\necho a; git push origin main\nB",
+            "sudo env X=1 sh -s <<'A' <<'B'\nit's\nA\ngit push\nB",
+            "cat <<'A' | bash\ngit push\nA",
+            "bash <<'A'\nsh <<'B'\ngit push\nB\nA",
+        ] {
+            assert_eq!(remote_effect(command), Some("git push"), "{command:?}");
+        }
+        for command in [
+            "bash <<'A'\ngit status && echo git push\nA",
+            "cat > notes.md <<'A'\ngit push\nA",
+            "cat > notes.md <<'A'\ngit push\nA\nbash build.sh",
+            "python3 - <<'A' <<'B'\n`\nA\ngit push\nB",
+        ] {
+            assert_eq!(remote_effect(command), None, "{command:?}");
+        }
+        let nested = |n: usize| (0..n).map(|k| format!("sh <<E{k}\n")).chain((0..n).rev().map(|k| format!("E{k}\n"))).collect::<String>();
+        assert_eq!((remote_effect(&nested(8)), remote_effect(&nested(400))), (None, Some(NESTS_MORE)));
+    }
+
+    /// Wrappers and strings run as commands are read to a depth, each a call
+    /// on the stack (#1874); past it the command counts as remote.
+    #[test]
+    fn wrapped_commands_are_read_to_a_depth() {
+        for wrapper in ["eval ", "sudo ", "env ", "nohup eval "] {
+            assert_eq!(remote_effect(&format!("{}ls", wrapper.repeat(8))), None, "{wrapper}");
+            assert_eq!(remote_effect(&format!("{}git push", wrapper.repeat(8))), Some("git push"), "{wrapper}");
+        }
+        for deep in ["eval ".repeat(3_000), "env ".repeat(20_000)] {
+            assert_eq!(remote_effect(&format!("{deep}ls")), Some(NESTS_MORE));
+        }
     }
 
     /// Plan only means no changes to the world: a command that pushes,
