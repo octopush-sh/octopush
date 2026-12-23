@@ -1692,39 +1692,43 @@ pub fn staged_files(path: &Path) -> AppResult<Collected> {
 /// Where a range starts: after one commit already on the remote, or — when
 /// nothing marks the remote's side — after every remote-tracking ref the
 /// glob matches: `refs/remotes/*` (`git log HEAD --not --remotes`), or one
-/// remote's `refs/remotes/origin/*` (`--remotes=origin`).
+/// remote's `refs/remotes/origin/*` (`--remotes=origin`). `Root` when the
+/// destination is known to hold nothing (a URL, a path, a remote never
+/// fetched): every commit is new to it.
 #[derive(Clone)]
 enum RangeBase {
     After(Oid),
     NotOn(String),
+    Root,
 }
 
 /// Every remote's remote-tracking refs.
 const ALL_REMOTES: &str = "refs/remotes/*";
 
-/// The added lines of every commit in the range (each against its first
-/// parent), so a secret added in one commit and removed in the next is still
-/// caught. A range longer than `max_commits` (`Some(MAX_RANGE_COMMITS)` for a
-/// push, a PR or a crew's worktree) is scanned as one net diff; with `None`
-/// (the branch scan, which promises every commit) only the byte budget bounds
-/// it, and running out of it marks the scan partial.
+/// The added lines of every commit in the ranges (each commit against its
+/// first parent), so a secret added in one commit and removed in the next is
+/// still caught. Each range is a tip and where it starts; a commit in more
+/// than one is read once. Every base only hides commits a remote already
+/// holds, so hiding them all in one walk never hides one of another range's
+/// new commits. A walk longer than `max_commits` (`Some(MAX_RANGE_COMMITS)`
+/// for a push, a PR or a crew's worktree) is scanned as one net diff per
+/// range; with `None` (the branch scan, which promises every commit) only the
+/// byte budget bounds it, and running out of it marks the scan partial.
 fn range_files(
     repo: &Repository,
-    base: RangeBase,
-    head: Oid,
+    ranges: &[(RangeBase, Oid)],
     max_commits: Option<usize>,
     budget: &mut Budget,
 ) -> AppResult<Vec<AddedFile>> {
     let err = |e: git2::Error| AppError::Other(format!("secret scan: {e}"));
     let mut files = Vec::new();
     let mut walk = repo.revwalk().map_err(err)?;
-    walk.push(head).map_err(err)?;
-    match &base {
-        RangeBase::After(h) => walk.hide(*h).map_err(err)?,
-        RangeBase::NotOn(glob) => {
-            if has_refs(repo, glob) {
-                walk.hide_glob(glob).map_err(err)?;
-            }
+    for (base, head) in ranges {
+        walk.push(*head).map_err(err)?;
+        match base {
+            RangeBase::After(h) => walk.hide(*h).map_err(err)?,
+            RangeBase::NotOn(glob) => hide_refs(repo, &mut walk, glob),
+            RangeBase::Root => {}
         }
     }
     let commits: Vec<Oid> = match max_commits {
@@ -1732,16 +1736,19 @@ fn range_files(
         None => walk.filter_map(|o| o.ok()).collect(),
     };
     if max_commits.is_some_and(|cap| commits.len() > cap) {
-        let from = match base {
-            RangeBase::After(h) => Some(tree_of(repo, h)?),
-            RangeBase::NotOn(glob) => match glob_merge_base(repo, &glob, head) {
-                Some(mb) => Some(tree_of(repo, mb)?),
-                None => None,
-            },
-        };
-        let to = tree_of(repo, head)?;
-        let diff = repo.diff_tree_to_tree(from.as_ref(), Some(&to), Some(&mut opts())).map_err(err)?;
-        collect_added(repo, &diff, &mut files, budget)?;
+        for (base, head) in ranges {
+            let from = match base {
+                RangeBase::After(h) => Some(tree_of(repo, *h)?),
+                RangeBase::NotOn(glob) => match glob_merge_base(repo, glob, *head) {
+                    Some(mb) => Some(tree_of(repo, mb)?),
+                    None => None,
+                },
+                RangeBase::Root => None,
+            };
+            let to = tree_of(repo, *head)?;
+            let diff = repo.diff_tree_to_tree(from.as_ref(), Some(&to), Some(&mut opts())).map_err(err)?;
+            collect_added(repo, &diff, &mut files, budget)?;
+        }
         return Ok(files);
     }
     for (i, &oid) in commits.iter().enumerate() {
@@ -1765,6 +1772,26 @@ pub const PUSH_REMOTE: &str = "origin";
 
 fn has_refs(repo: &Repository, glob: &str) -> bool {
     repo.references_glob(glob).map(|mut r| r.next().is_some()).unwrap_or(false)
+}
+
+/// Hide from `walk` every commit a ref `glob` matches holds. `hide_glob`
+/// fails on the first ref it can't read (one pointing at a missing object),
+/// which would fail the whole scan; then each ref that peels to a commit is
+/// hidden on its own and the rest are skipped, which only widens the range
+/// (#1887).
+fn hide_refs(repo: &Repository, walk: &mut git2::Revwalk<'_>, glob: &str) {
+    if !has_refs(repo, glob) || walk.hide_glob(glob).is_ok() {
+        return;
+    }
+    let tips: Vec<Oid> = repo
+        .references_glob(glob)
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r.ok()?.peel_to_commit().ok().map(|c| c.id()))
+        .collect();
+    for tip in tips {
+        let _ = walk.hide(tip);
+    }
 }
 
 /// Where the net diff of a `NotOn(glob)` range too long to read commit by
@@ -1805,7 +1832,8 @@ fn head_branch(repo: &Repository) -> Option<String> {
 /// remote holds. An upstream on another remote never bounds it: what that
 /// remote has can still be new to this one. `None` when `remote` isn't a
 /// remote name (a URL, a path) or has no remote-tracking ref at all (never
-/// fetched); the caller then falls back to [`push_base`].
+/// fetched); the Push button then falls back to [`push_base`], and a push
+/// typed in Talk scans from the root ([`shell_push_files`]).
 ///
 /// The local refs are trusted as they are, with no fetch first: the guard
 /// works offline. A ref that is behind the remote only widens the range. One
@@ -1872,7 +1900,7 @@ fn push_range_files(repo: &Repository, remote: Option<&str>, branch: Option<&str
         .and_then(|r| remote_base(repo, r, branch, head))
         .unwrap_or_else(|| base_or_unpushed(push_base(repo, head)));
     let mut budget = Budget::new();
-    let files = range_files(repo, base, head, Some(MAX_RANGE_COMMITS), &mut budget)?;
+    let files = range_files(repo, &[(base, head)], Some(MAX_RANGE_COMMITS), &mut budget)?;
     Ok(budget.into_collected(files, "push"))
 }
 
@@ -1889,6 +1917,13 @@ pub fn push_files(path: &Path) -> AppResult<Collected> {
 /// The commits a `git push` typed in Talk's shell would send (#819), to the
 /// remote and branch the command names (#1033), or for a bare `git push` to
 /// the branch's upstream. `target` `None` is a bare push.
+///
+/// A named source is read before the command runs, so it may not yet be
+/// what is pushed: `git merge feature && git push origin main` moves `main`
+/// to HEAD's commits first. So the range is the source's and HEAD's commits
+/// together, both against the destination's base (#1887). A remote with no
+/// remote-tracking ref (a URL, a path, a remote never fetched) is taken to
+/// hold nothing: every commit is new to it.
 fn shell_push_files(path: &Path, target: Option<&PushTarget>) -> AppResult<Collected> {
     let repo = crate::git_ops::open_repo(path)?;
     let Some(head) = repo.head().ok().and_then(|h| h.target()) else {
@@ -1898,13 +1933,13 @@ fn shell_push_files(path: &Path, target: Option<&PushTarget>) -> AppResult<Colle
         return push_range_files(&repo, None, None, head);
     };
     // The refspec's source (`git push origin topic`, `HEAD:release`), when it
-    // resolves; otherwise HEAD, which errs towards scanning.
+    // resolves; HEAD is scanned with it either way.
     let src = t.src.as_deref().filter(|s| !s.is_empty() && *s != "HEAD");
     let from = src
         .and_then(|s| repo.revparse_single(s).ok())
         .and_then(|o| o.peel_to_commit().ok())
         .map(|c| c.id())
-        .unwrap_or(head);
+        .filter(|&f| f != head);
     let dst = t
         .dst
         .as_deref()
@@ -1912,7 +1947,14 @@ fn shell_push_files(path: &Path, target: Option<&PushTarget>) -> AppResult<Colle
         .filter(|d| *d != "HEAD")
         .map(|d| d.strip_prefix("refs/heads/").unwrap_or(d).to_string())
         .or_else(|| head_branch(&repo));
-    push_range_files(&repo, Some(&t.remote), dst.as_deref(), from)
+    let ranges: Vec<(RangeBase, Oid)> = from
+        .into_iter()
+        .chain([head])
+        .map(|tip| (remote_base(&repo, &t.remote, dst.as_deref(), tip).unwrap_or(RangeBase::Root), tip))
+        .collect();
+    let mut budget = Budget::new();
+    let files = range_files(&repo, &ranges, Some(MAX_RANGE_COMMITS), &mut budget)?;
+    Ok(budget.into_collected(files, "push"))
 }
 
 /// The merge base of HEAD with `base` (resolved like the PR it opens:
@@ -1937,7 +1979,7 @@ pub fn pr_files(path: &Path, base: &str) -> AppResult<Collected> {
     };
     let mb = pr_merge_base(&repo, base, head).or_else(|| push_base(&repo, head));
     let mut budget = Budget::new();
-    let files = range_files(&repo, base_or_unpushed(mb), head, Some(MAX_RANGE_COMMITS), &mut budget)?;
+    let files = range_files(&repo, &[(base_or_unpushed(mb), head)], Some(MAX_RANGE_COMMITS), &mut budget)?;
     Ok(budget.into_collected(files, "pr"))
 }
 
@@ -1954,7 +1996,7 @@ pub fn branch_files(path: &Path, base: &str) -> AppResult<Collected> {
         return Err(AppError::Other(format!("secret scan: this branch shares no history with {base}")));
     };
     let mut budget = Budget::new();
-    let files = if mb == head { Vec::new() } else { range_files(&repo, RangeBase::After(mb), head, None, &mut budget)? };
+    let files = if mb == head { Vec::new() } else { range_files(&repo, &[(RangeBase::After(mb), head)], None, &mut budget)? };
     Ok(budget.into_collected(files, "history"))
 }
 
@@ -1970,7 +2012,7 @@ pub fn worktree_files(path: &Path, base: Option<&str>) -> AppResult<Collected> {
         Some(h) => {
             let mb = base.and_then(|b| pr_merge_base(&repo, b, h)).or_else(|| push_base(&repo, h));
             // HEAD's own commits only when they aren't on the base already.
-            if mb == Some(h) { Vec::new() } else { range_files(&repo, base_or_unpushed(mb), h, Some(MAX_RANGE_COMMITS), &mut budget)? }
+            if mb == Some(h) { Vec::new() } else { range_files(&repo, &[(base_or_unpushed(mb), h)], Some(MAX_RANGE_COMMITS), &mut budget)? }
         }
         None => Vec::new(),
     };
@@ -2040,37 +2082,80 @@ pub struct PushTarget {
     pub dst: Option<String>,
 }
 
+/// `git push`'s long options that take a value, given as `--opt=value` or as
+/// the next argument.
+const PUSH_VALUE_OPTIONS: [&str; 5] = ["repo", "receive-pack", "exec", "push-option", "recurse-submodules"];
+
+/// Its other long options: an abbreviation git accepts (`--rep`) names one
+/// option only, and `--re` is refused as ambiguous.
+const PUSH_FLAG_OPTIONS: [&str; 23] = [
+    "verbose", "quiet", "all", "branches", "mirror", "delete", "tags", "dry-run", "porcelain", "force",
+    "force-with-lease", "force-if-includes", "thin", "set-upstream", "progress", "prune", "no-verify",
+    "verify", "follow-tags", "signed", "atomic", "ipv4", "ipv6",
+];
+
+/// The value-taking option a long option's name (`rep` in `--rep=fork`)
+/// stands for, abbreviations included as git reads them; `None` for a flag,
+/// an unknown name or an ambiguous abbreviation.
+fn push_value_option(name: &str) -> Option<&'static str> {
+    if let Some(o) = PUSH_VALUE_OPTIONS.into_iter().find(|o| *o == name) {
+        return Some(o);
+    }
+    if name.is_empty() || PUSH_FLAG_OPTIONS.contains(&name) {
+        return None;
+    }
+    let mut named = PUSH_VALUE_OPTIONS.into_iter().chain(PUSH_FLAG_OPTIONS).filter(|o| o.starts_with(name));
+    match (named.next(), named.next()) {
+        (Some(o), None) if PUSH_VALUE_OPTIONS.contains(&o) => Some(o),
+        _ => None,
+    }
+}
+
 /// The targets of `git push`'s arguments (after `push`), or none when it
-/// names no remote. Options are skipped, those that take a value with it;
-/// `--repo` names the remote too.
+/// names no remote. Options are skipped, those that take a value with it.
+/// As in git, a positional repository is the remote and `--repo` only counts
+/// without one (#1883, #1887): `git push --repo=fork origin feat` goes to
+/// origin.
 fn push_targets(args: &[&str]) -> Vec<PushTarget> {
+    fn unquote<'a>(a: &&'a str) -> &'a str {
+        a.trim_matches(['\'', '"'])
+    }
     let mut positional = Vec::new();
     let mut repo_opt = None;
     let mut i = 0;
     while i < args.len() {
-        let t = args[i].trim_matches(['\'', '"']);
+        let t = unquote(&args[i]);
         i += 1;
         if t == "--" {
-            positional.extend(args[i..].iter().map(|a| a.trim_matches(['\'', '"'])));
+            positional.extend(args[i..].iter().map(unquote));
             break;
         }
-        if let Some(r) = t.strip_prefix("--repo=") {
-            repo_opt = Some(r);
-        } else if t == "--repo" {
-            repo_opt = args.get(i).map(|a| a.trim_matches(['\'', '"']));
-            i += 1;
-        } else if matches!(t, "-o" | "--push-option" | "--receive-pack" | "--exec") {
-            i += 1;
-        } else if !t.starts_with('-') && !t.contains(['<', '>']) {
+        if let Some(long) = t.strip_prefix("--") {
+            let (name, attached) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (long, None),
+            };
+            let Some(opt) = push_value_option(name) else { continue };
+            let value = attached.or_else(|| {
+                i += 1;
+                args.get(i - 1).map(unquote)
+            });
+            if opt == "repo" {
+                repo_opt = value;
+            }
+        } else if let Some(short) = t.strip_prefix('-') {
+            // A cluster of short flags (`-fu`); `-o` takes the rest of it as
+            // its value, or the next argument when it ends the cluster.
+            if short.find('o').is_some_and(|at| at + 1 == short.len()) {
+                i += 1;
+            }
+        } else if !t.contains(['<', '>']) {
             positional.push(t);
         }
     }
-    let (remote, refspecs) = match repo_opt {
-        Some(r) => (Some(r), &positional[..]),
-        None => match positional.split_first() {
-            Some((r, rest)) => (Some(*r), rest),
-            None => (None, &[][..]),
-        },
+    let (remote, refspecs) = match positional.split_first() {
+        Some((r, rest)) => (Some(*r), rest),
+        None => (repo_opt, &[][..]),
     };
     let Some(remote) = remote.filter(|r| !r.is_empty()) else { return Vec::new() };
     if refspecs.is_empty() {

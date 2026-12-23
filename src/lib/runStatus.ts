@@ -1,5 +1,5 @@
 import type { Run, RunStageStatus, RunStatus } from "./ipc";
-import { isCompactionThrash, isDeferredToolHalt, isSignInExpired } from "./stageHalt";
+import { isAccountSwitchRefused, isCompactionThrash, isDeferredToolHalt, isSignInExpired } from "./stageHalt";
 import { isPlanLimitHalt, isPlanWaiting } from "./planWait";
 
 const TERMINAL: ReadonlySet<string> = new Set(["completed", "aborted", "failed"]);
@@ -121,6 +121,8 @@ export function isTransientHalt(error: string | null): boolean {
   if (isCompactionThrash(error)) return false;
   // Nor is an expired sign-in: it stops again until you sign in.
   if (isSignInExpired(error)) return false;
+  // Nor is a resume refused for another account's session: the director chooses.
+  if (isAccountSwitchRefused(error)) return false;
   // A Claude plan limit is the clearest wait-and-resume there is.
   if (isPlanLimitHalt(error)) return true;
   const e = error.toLowerCase();
