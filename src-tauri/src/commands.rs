@@ -4325,6 +4325,8 @@ pub async fn resolve_checkpoint(
         "reject" => CheckpointAction::Reject { feedback, model_override, max_turns_override },
         "resume" => CheckpointAction::Resume { max_turns_override },
         "drop_call" => CheckpointAction::DropDeferredCall { max_turns_override },
+        "continue_on_account" => CheckpointAction::ContinueOnThisAccount { max_turns_override },
+        "start_fresh" => CheckpointAction::StartFresh { max_turns_override },
         "send_back" => CheckpointAction::SendBack { feedback },
         "discard" => CheckpointAction::Discard,
         other => return Err(crate::error::AppError::Other(format!("unknown action: {other}"))),

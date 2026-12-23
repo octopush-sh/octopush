@@ -26,8 +26,12 @@ const stage = (over: Partial<RunStage>): RunStage => ({
 const handlers = () => ({
   onStart: vi.fn(), onPause: vi.fn(), onStopStage: vi.fn(), onAbort: vi.fn(), onApprove: vi.fn(),
   onReject: vi.fn(), onResume: vi.fn(), onDropCall: vi.fn(), onDiscard: vi.fn(), onSendBack: vi.fn(), onAnswerBlocker: vi.fn(),
+  onContinueOnAccount: vi.fn(), onStartFresh: vi.fn(),
   onRunAgain: vi.fn(),
 });
+
+const ACCOUNT_SWITCH_ERROR =
+  "This session began on another Claude account or API key, so Claude Code didn't continue it on this one.\n(halt: account_switch_refused)\nclaude stopped early (error_during_execution)\n— stderr —\nrequest timed out";
 
 describe("RunControlBar", () => {
   it("draft: offers Begin this run and a discard — a staged run is never a dead end", () => {
@@ -210,6 +214,44 @@ describe("RunControlBar", () => {
     expect(h.onResume).toHaveBeenCalledTimes(1);
     fireEvent.click(primary);
     expect(h.onReject).toHaveBeenCalledWith("", 50);
+  });
+
+  it("resume refused for another account's session: Continue on this account or Start fresh, no plain Resume (#1530)", async () => {
+    const h = handlers();
+    render(<RunControlBar run={run("paused")}
+      blockedStage={stage({ status: "failed", substrate: "cli", sessionId: "abc123", maxIterations: 25, error: ACCOUNT_SWITCH_ERROR })}
+      loopTargetRole={null} loopState={null} beacon {...h} />);
+    expect(screen.getByText(/This session began on another Claude account or API key$/)).toBeInTheDocument();
+    // Its stderr tail says "timed out", yet it is no retry.
+    expect(screen.queryByText(/awaiting retry/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Resume/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Re-run/i })).not.toBeInTheDocument();
+    const go = screen.getByRole("button", { name: "Continue on this account" });
+    expect(go).toHaveAttribute("data-tour", "direct-halt-account-continue");
+    expect(go.className).toContain("octo-stage-pulse");
+    fireEvent.click(go);
+    expect(h.onContinueOnAccount).toHaveBeenCalledWith(50);
+    const fresh = screen.getByRole("button", { name: "Start this stage fresh" });
+    expect(fresh).toHaveAttribute("data-tour", "direct-halt-account-fresh");
+    fireEvent.click(fresh);
+    expect(h.onStartFresh).toHaveBeenCalledWith(50);
+    expect(h.onResume).not.toHaveBeenCalled();
+    expect(h.onReject).not.toHaveBeenCalled();
+    // The why panel keeps the budget and accept/discard, but no resume.
+    fireEvent.click(screen.getByRole("button", { name: /why this halted/i }));
+    expect(await screen.findByRole("button", { name: /Accept partial work/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Resume with/i })).not.toBeInTheDocument();
+  });
+
+  it("resume refused for another account's session, with no session left: Start fresh is the primary", () => {
+    const h = handlers();
+    render(<RunControlBar run={run("paused")}
+      blockedStage={stage({ status: "failed", substrate: "cli", sessionId: null, maxIterations: 25, error: ACCOUNT_SWITCH_ERROR })}
+      loopTargetRole={null} loopState={null} beacon {...h} />);
+    expect(screen.queryByRole("button", { name: "Continue on this account" })).not.toBeInTheDocument();
+    const fresh = screen.getByRole("button", { name: "Start this stage fresh" });
+    expect(fresh).toHaveAttribute("data-variant", "ink");
+    expect(fresh.className).toContain("octo-stage-pulse");
   });
 
   it("hook-deferred tool: a paused call (not a gone tool) offers no drop", () => {

@@ -1,0 +1,1 @@
+Error: this session was started with a different account or API key than the one in use now. Pass --allow-account-switch to continue it with the current one.

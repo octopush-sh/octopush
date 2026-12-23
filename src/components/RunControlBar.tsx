@@ -20,7 +20,7 @@ import { FadeSwap } from "./primitives/FadeSwap";
 import { Reveal } from "./primitives/Reveal";
 import { Stepper } from "./controls/Stepper";
 import { ModalShell } from "./ModalShell";
-import { haltCause, isCompactionThrash, isDeferredToolUnavailable, thrashFiles } from "../lib/stageHalt";
+import { haltCause, isAccountSwitchRefused, isCompactionThrash, isDeferredToolUnavailable, thrashFiles } from "../lib/stageHalt";
 import { ThrashCarry } from "./direct/ThrashCarry";
 import { EvidenceLine } from "./direct/EvidenceLine";
 import { unbackedPrefill } from "../lib/evidence";
@@ -116,6 +116,12 @@ interface Props {
   /** Resume a stage whose deferred tool is gone, dropping that call. Offered
    *  only on that halt, beside "Reconnect and resume". */
   onDropCall?: (maxTurns?: number) => void;
+  /** A resume Claude Code refused because the session began on another
+   *  Claude account or API key (#1530): continue that session on the
+   *  account signed in now, this once. Offered only on that halt. */
+  onContinueOnAccount?: (maxTurns?: number) => void;
+  /** …or re-run the stage without its session, its feedback kept. */
+  onStartFresh?: (maxTurns?: number) => void;
   onDiscard: () => void;
   onSendBack: (feedback: string) => void;
   /** Answer a stage parked via the `ask_director` escape valve (positional). */
@@ -811,6 +817,8 @@ function DecisionBar({
   onReject,
   onResume,
   onDropCall,
+  onContinueOnAccount,
+  onStartFresh,
   onDiscard,
   onSendBack,
   onAbort,
@@ -849,6 +857,11 @@ function DecisionBar({
   // Claude Code kept compacting (#1455): the panel shows what every request
   // carries, so the director knows what to trim before resuming.
   const thrash = failed && isCompactionThrash(blockedStage.error);
+  // A resume refused because the session began on another Claude account
+  // (#1530): the director continues it on this account, or starts fresh. A
+  // plain Resume would only be refused again, so it isn't offered.
+  const accountSwitch = failed && isAccountSwitchRefused(blockedStage.error);
+  const startFresh = (t: number) => (onStartFresh ? onStartFresh(t) : onReject("", t));
 
   // Reset the editor whenever a new checkpoint arrives (the bar stays mounted).
   useEffect(() => {
@@ -931,6 +944,31 @@ function DecisionBar({
                   <Button variant="quiet" onClick={requestAbort}>
                     Abort
                   </Button>
+                  {accountSwitch ? (
+                    <>
+                      <Button
+                        variant={canResume ? "ghost" : "ink"}
+                        onClick={() => startFresh(turns)}
+                        tour={tourId("direct-halt-account-fresh")}
+                        title="Run the stage again without its session: the work in the workspace stays, and its feedback goes in the prompt"
+                        className={canResume ? undefined : pulse}
+                      >
+                        Start this stage fresh
+                      </Button>
+                      {canResume && onContinueOnAccount && (
+                        <Button
+                          variant="ink"
+                          onClick={() => onContinueOnAccount(turns)}
+                          tour={tourId("direct-halt-account-continue")}
+                          title="Resume the same session on the account Claude Code is signed in to now: its remaining turns are billed there"
+                          className={pulse}
+                        >
+                          Continue on this account
+                        </Button>
+                      )}
+                    </>
+                  ) : (
+                  <>
                   {toolGone && onDropCall && (
                     <Button
                       variant="quiet"
@@ -962,6 +1000,8 @@ function DecisionBar({
                   <Button variant="ink" onClick={() => (resumeFirst ? onResume(turns) : onReject("", turns))} className={pulse}>
                     {resumeFirst ? `Resume · ${turns} turns` : `Re-run · ${turns} turns`}
                   </Button>
+                  </>
+                  )}
                 </span>
               </div>
 
@@ -991,9 +1031,12 @@ function DecisionBar({
                       Turn budget
                       <Stepper value={turns} min={5} max={100} step={5} ariaLabel="Turn budget" onChange={setTurns} />
                     </span>
-                    <Button variant="ghost" onClick={() => (resumeFirst ? onResume(turns) : onReject("", turns))}>
-                      {resumeFirst ? `Resume with ${turns} turns` : `Re-run with ${turns} turns`}
-                    </Button>
+                    {/* The account-switch halt's two actions above take this budget. */}
+                    {!accountSwitch && (
+                      <Button variant="ghost" onClick={() => (resumeFirst ? onResume(turns) : onReject("", turns))}>
+                        {resumeFirst ? `Resume with ${turns} turns` : `Re-run with ${turns} turns`}
+                      </Button>
+                    )}
                     <span className="flex-1" />
                     {canDiscard && (
                       <Button variant="quiet" onClick={() => setConfirmDiscard(true)}>
