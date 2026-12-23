@@ -2953,8 +2953,10 @@ export interface RepoHooksNotice {
   hooks: { event: string; matcher: string | null; kind: "command" | "http" | "mcp_tool" | "status_line"; runs: string }[];
   servers: { name: string; runs: string }[];
   /** Each `!`…`` or ```! block of `.claude/skills/<skill>/SKILL.md` or
-   *  `.claude/commands/<skill>.md`, run as the skill loads. */
-  skillShells: { skill: string; command: string }[];
+   *  `.claude/commands/<skill>.md`, run as the skill loads. `from` is where
+   *  the file resolved when a link inside the repo led elsewhere
+   *  (`.agents/skills/<skill>/SKILL.md`, #1899). */
+  skillShells: { skill: string; command: string; from?: string }[];
   /** Settings keys whose value Claude Code runs (`apiKeyHelper`,
    *  `awsAuthRefresh`, `awsCredentialExport`, `gcpAuthRefresh`,
    *  `otelHeadersHelper`, `proxyAuthHelper`) or puts in

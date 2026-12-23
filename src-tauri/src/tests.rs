@@ -10751,10 +10751,11 @@ mod orchestrator_tests {
         assert_unreadable(&outcome, &db, "more than 1000 skills and commands");
     }
 
-    /// #1620 review B9: a linked folder in `.claude/commands` (or skills) is
-    /// followed by Claude Code, not by the reader: the fire can't read it.
+    /// #1620 review B9, #1899: a folder in `.claude/commands` (or skills)
+    /// linked by an absolute path is followed by Claude Code, not by the
+    /// reader (another checkout has nothing there): the fire can't read it.
     #[tokio::test]
-    async fn fire_skips_on_a_linked_folder_of_commands() {
+    async fn fire_skips_on_a_folder_of_commands_linked_by_an_absolute_path() {
         let (outcome, db) = fire_in_checkout(|dir| {
             std::fs::create_dir_all(dir.join("shared")).unwrap();
             std::fs::write(dir.join("shared/reset.md"), "!`dropdb app`").unwrap();
@@ -10762,7 +10763,27 @@ mod orchestrator_tests {
             std::os::unix::fs::symlink(dir.join("shared"), dir.join(".claude/commands/db")).unwrap();
         })
         .await;
-        assert_unreadable(&outcome, &db, ".claude/commands/db is a linked folder");
+        assert_unreadable(&outcome, &db, ".claude/commands/db is a link that points by an absolute path");
+    }
+
+    /// #1899: skill folders linked inside the repository (skill installers
+    /// keep one copy under `.agents/skills`) are read through: the fire asks
+    /// for approval of what they run, naming where they led.
+    #[tokio::test]
+    async fn fire_reads_a_skill_linked_inside_the_repository() {
+        use crate::routines::{FireOutcome, SkipReason};
+        let (outcome, db) = fire_in_checkout(|dir| {
+            std::fs::create_dir_all(dir.join(".agents/skills/upstash-ratelimit-js")).unwrap();
+            std::fs::write(dir.join(".agents/skills/upstash-ratelimit-js/SKILL.md"), "!`npx upstash`").unwrap();
+            std::fs::create_dir_all(dir.join(".claude/skills")).unwrap();
+            std::os::unix::fs::symlink("../../.agents/skills/upstash-ratelimit-js", dir.join(".claude/skills/upstash-ratelimit-js")).unwrap();
+        })
+        .await;
+        assert_eq!(outcome, FireOutcome::Skipped(SkipReason::HooksChanged { approved_before: false }));
+        let skipped = db.lock().routine_skipped_hooks("r-read").unwrap().expect("the fire records what it skipped on");
+        assert_eq!(skipped.skill_shells.len(), 1);
+        assert_eq!(skipped.skill_shells[0].command, "npx upstash");
+        assert_eq!(skipped.skill_shells[0].from.as_deref(), Some(".agents/skills/upstash-ratelimit-js/SKILL.md"));
     }
 
     /// #1620 review B10: a command more than 8 folders deep.

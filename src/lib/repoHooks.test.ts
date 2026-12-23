@@ -158,4 +158,14 @@ describe("repoHooksItems", () => {
       "Runs as the skill loads · /db/reset · dropdb app; createdb app",
     ]);
   });
+
+  it("names where a skill linked inside the repo was read from (#1899)", () => {
+    expect(
+      repoHooksItems(notice([], [], [
+        { skill: "upstash-ratelimit-js", command: "npx upstash", from: ".agents/skills/upstash-ratelimit-js/SKILL.md" },
+      ])),
+    ).toEqual([
+      "Runs as the skill loads · /upstash-ratelimit-js · read from .agents/skills/upstash-ratelimit-js/SKILL.md · npx upstash",
+    ]);
+  });
 });

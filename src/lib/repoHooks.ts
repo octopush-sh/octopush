@@ -77,7 +77,7 @@ export function repoHooksSkippedLine(notice: RepoHooksNotice): string {
  *  the line, and its tooltip. */
 export const REPO_HOOKS_UNREADABLE_LINE = "Can't preview this repo's hooks. Each fire checks them in its checkout first.";
 export const REPO_HOOKS_UNREADABLE_TITLE =
-  "Octopush can't read this Routine's repo hooks in full before it fires: a file over 1 MB, not UTF-8 or not valid JSON, a setting it doesn't know that may run a command, a linked folder, more skills than it reads, a link it can't follow, two names told apart only by letter case, or a repository with no commit yet. Each fire reads them in the checkout it runs in, and skips if it can't read them or they run anything you haven't approved.";
+  "Octopush can't read this Routine's repo hooks in full before it fires: a file over 1 MB, not UTF-8 or not valid JSON, a setting it doesn't know that may run a command, a link that leaves the repository, more skills than it reads, a link it can't follow, two names told apart only by letter case, or a repository with no commit yet. Each fire reads them in the checkout it runs in, and skips if it can't read them or they run anything you haven't approved.";
 
 /** A Routine's `lastOutcome` when its fire skipped on repo hooks it couldn't
  *  read (#1620; `routines::HOOKS_UNREADABLE_PREFIX` in Rust), then why. */
@@ -110,12 +110,16 @@ const COMMAND_SETTING_WORDS: Record<string, string> = {
 
 /** One row per entry, mono: "PreToolUse Bash · ./scripts/guard.sh",
  *  "Runs as the skill loads · /deploy · git status --short" (a fenced
- *  block's lines joined by "; "), "Gets the API key with · ./key.sh". */
+ *  block's lines joined by "; "; a skill linked inside the repo adds
+ *  "· read from .agents/skills/deploy/SKILL.md" before the command, #1899),
+ *  "Gets the API key with · ./key.sh". */
 export function repoHooksItems(notice: RepoHooksNotice): string[] {
   return [
     ...notice.hooks.map((h) => `${h.event}${h.matcher ? ` ${h.matcher}` : ""} · ${h.runs}`),
     ...notice.servers.map((s) => `MCP ${s.name} · ${s.runs}`),
-    ...notice.skillShells.map((s) => `Runs as the skill loads · /${s.skill} · ${s.command.split("\n").join("; ")}`),
+    ...notice.skillShells.map(
+      (s) => `Runs as the skill loads · /${s.skill}${s.from ? ` · read from ${s.from}` : ""} · ${s.command.split("\n").join("; ")}`,
+    ),
     ...commandSettings(notice).map((s) => `${COMMAND_SETTING_WORDS[s.key] ?? s.key} · ${s.runs}`),
   ];
 }
