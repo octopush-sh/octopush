@@ -4217,6 +4217,39 @@ fn definitions_missing_fields_are_rejected_not_a_panic() {
     assert_eq!(crate::skills::agents::parse_agent_definition(&drop_line(&agent, "effort:"), "project").unwrap().effort, None);
 }
 
+#[test]
+fn home_instructions_fixture_names_what_the_check_reads() {
+    use crate::agent_adapter::{home_instructions_skipped, instruction_files, InstructionFiles, CLAUDE_CONFIG_DIR_DROPS_HOME_INSTRUCTIONS};
+    // Synthetic (see the 2.1.347 README): with CLAUDE_CONFIG_DIR set, Claude
+    // Code 2.1.347+ doesn't load these ~/.claude instruction files.
+    const REL: &str = "config-dir/home-instructions.txt";
+    let rec = synthesized(CLAUDE_CONFIG_DIR_DROPS_HOME_INSTRUCTIONS);
+    let fx = rec.label(REL);
+    let names: Vec<String> = rec.text(REL).lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+    assert_eq!(names, ["CLAUDE.md", "rules/"], "[{fx}] lists another file set: update agent_adapter::InstructionFiles to match");
+    for name in &names {
+        let home = tempfile::tempdir().unwrap();
+        let claude = home.path().join(".claude");
+        std::fs::create_dir(&claude).unwrap();
+        match name.strip_suffix('/') {
+            Some(dir) => std::fs::create_dir(claude.join(dir)).unwrap(),
+            None => std::fs::write(claude.join(name), "Say the code word.").unwrap(),
+        }
+        let found = instruction_files(&claude);
+        assert_ne!(found, InstructionFiles::default(), "[{fx}] `{name}` isn't read as an instruction file");
+        let config = home.path().join(".claude-work");
+        std::fs::create_dir(&config).unwrap();
+        let skipped = home_instructions_skipped(
+            Some(rec.version.as_str()),
+            config.to_str(),
+            &home.path().to_string_lossy(),
+            found,
+            instruction_files(&config),
+        );
+        assert_eq!(skipped.map(|s| s.files), Some(found), "[{fx}] `{name}` alone is skipped");
+    }
+}
+
 const FRONTMATTER_LIMIT_VERSION: &str = "2.1.340";
 const LIMIT_SKILL_REL: &str = "skills/frontmatter-limit/SKILL.md";
 const LIMIT_AGENT_REL: &str = "agents/frontmatter-limit.md";

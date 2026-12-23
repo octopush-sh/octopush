@@ -5226,6 +5226,17 @@ impl CliRunner {
         for note in cli_version.as_ref().map(|v| v.stage_notices()).unwrap_or_default() {
             emitter.notice(&note);
         }
+        // Claude Code 2.1.347+ with the user's CLAUDE_CONFIG_DIR doesn't load
+        // ~/.claude's instructions (#1693). Once per stage: a resumed attempt's
+        // journal already says it.
+        if dialect == CliDialect::Claude && !resuming {
+            let version = cli_version.as_ref().and_then(|v| v.version.clone());
+            if let Ok(Some(note)) =
+                tokio::task::spawn_blocking(move || crate::agent_adapter::home_instructions_note(version.as_deref())).await
+            {
+                emitter.notice(&note);
+            }
+        }
         if let (Some(e), true) = (stage.effort, old_cli) {
             emitter.notice(&format!(
                 "This stage's {} effort is not passed to the older Claude Code; it runs at the CLI's default effort.",
