@@ -754,8 +754,15 @@ impl Orchestrator {
         // The same for continuing on this account (#1530).
         self.db.lock().set_stage_account_switch(&s.id, account_switch && can_resume)?;
         // The session's spend so far, taken from THIS row: the resumed run's
-        // budget cap sits on top of it.
-        self.db.lock().set_stage_resume_prior_cost(&s.id, if can_resume { s.cost_usd } else { 0.0 })?;
+        // budget cap sits on top of it. A refused resume ran nothing, so on
+        // continuing on this account the baseline stays the one that resume
+        // carried (from the last attempt that ran), never the refusal's 0.
+        let prior_cost = match (can_resume, account_switch) {
+            (false, _) => 0.0,
+            (true, false) => s.cost_usd,
+            (true, true) => self.db.lock().get_stage_resume_prior_cost(&s.id)?.max(s.cost_usd),
+        };
+        self.db.lock().set_stage_resume_prior_cost(&s.id, prior_cost)?;
         self.db.lock().keep_stage_resume_context(&s.id)?;
         let feedback = if account_switch { s.feedback.as_deref() } else { None };
         self.db.lock().reset_run_stage(&s.id, None, feedback)?;

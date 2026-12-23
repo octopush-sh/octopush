@@ -12973,9 +12973,11 @@ mod orchestrator_tests {
     }
 
     /// Run `n` (from 0) of the one stage ends the way `step(n)` says: status,
-    /// error, block and the session it reports. Records every built `StageSpec`.
+    /// error, block and the session it reports, and costs `cost(n)`. Records
+    /// every built `StageSpec`.
     struct ScriptedRunner {
         step: fn(usize) -> (StageStatus, Option<String>, Option<BlockedAsk>, Option<&'static str>),
+        cost: fn(usize) -> f64,
         seen: Arc<Mutex<Vec<StageSpec>>>,
     }
     #[async_trait::async_trait]
@@ -13002,7 +13004,7 @@ mod orchestrator_tests {
                 output_tokens: 2,
                 cache_read_tokens: 0,
                 cache_creation_tokens: 0,
-                cost_usd: 0.01,
+                cost_usd: (self.cost)(n),
                 status,
                 tool_calls: vec![],
                 error,
@@ -13034,6 +13036,12 @@ mod orchestrator_tests {
                 0 => (StageStatus::Failed, Some("claude stopped early (error_max_turns) — review…".into()), None, Some("sess-a")),
                 1 => (StageStatus::Failed, Some(account_switch_error()), None, None),
                 _ => (StageStatus::Done, None, None, Some("sess-a")),
+            },
+            // The refused resume ran nothing and costs nothing.
+            cost: |n| match n {
+                0 => 0.25,
+                1 => 0.0,
+                _ => 0.01,
             },
             seen: Arc::clone(&seen),
         };
@@ -13071,6 +13079,10 @@ mod orchestrator_tests {
         assert_eq!(seen[1].resume_session.as_deref(), Some("sess-a"));
         assert_eq!(seen[2].resume_session.as_deref(), Some("sess-a"), "the same session");
         assert!(seen[2].allow_account_switch, "the chosen resume carries the flag");
+        // The budget baseline is the session's spend before the refusal,
+        // never the refused attempt's 0.
+        assert_eq!(seen[1].resume_prior_cost_usd, 0.25);
+        assert_eq!(seen[2].resume_prior_cost_usd, 0.25, "the baseline of the last attempt that ran");
         assert!(!db.lock().get_stage_account_switch(&stage.id).unwrap(), "only that run carries it");
         let log = db.lock().list_stage_log(&stage.id).unwrap();
         assert!(log.iter().any(|e| e.contains(ACCOUNT_SWITCH_CONTINUED_NOTICE)), "the account change is journaled: {log:?}");
@@ -13101,6 +13113,7 @@ mod orchestrator_tests {
                 1 => (StageStatus::Failed, Some(account_switch_error()), None, Some("sess-other")),
                 _ => (StageStatus::Done, None, None, Some("sess-new")),
             },
+            cost: |_| 0.01,
             seen: Arc::clone(&seen),
         };
         let (db, ws) = db_with_workspace();
