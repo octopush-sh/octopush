@@ -5202,6 +5202,39 @@ mod run_crud_tests {
     }
 
     #[test]
+    fn migrate_adds_the_account_switch_columns_to_an_older_database() {
+        // #1530: a stage from before these columns loads as it was, with no
+        // note held back and no switch pending.
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let (run, stage) = {
+            let db = Db::open(tmp.path()).unwrap();
+            let ws = seed_workspace(&db);
+            let pid = db.insert_pipeline("P", "d", false).unwrap();
+            db.insert_pipeline_stage(&pid, 0, "implement", "claude-opus-5-5", "cli", false, None, 0, None, 25)
+                .unwrap();
+            let run = db.create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+            let stage = db.list_run_stages(&run).unwrap()[0].id.clone();
+            db.set_stage_feedback(&stage, Some("Rename the column.")).unwrap();
+            db.conn_ref()
+                .execute_batch(
+                    "ALTER TABLE run_stages DROP COLUMN resume_feedback;
+                     ALTER TABLE run_stages DROP COLUMN account_switch_pending;",
+                )
+                .unwrap();
+            (run, stage)
+        };
+        let db = Db::open(tmp.path()).unwrap();
+        assert_eq!(db.list_run_stages(&run).unwrap()[0].feedback.as_deref(), Some("Rename the column."));
+        assert_eq!(db.get_stage_resume_feedback(&stage).unwrap(), None);
+        assert!(!db.get_stage_account_switch(&stage).unwrap());
+        // The reset every loop-back, re-run and escalation goes through clears a note.
+        db.set_stage_resume_feedback(&stage, Some("Add an index.")).unwrap();
+        assert_eq!(db.get_stage_resume_feedback(&stage).unwrap().as_deref(), Some("Add an index."));
+        db.reset_run_stage(&stage, None, Some("Drop it.")).unwrap();
+        assert_eq!(db.get_stage_resume_feedback(&stage).unwrap(), None);
+    }
+
+    #[test]
     fn migrate_adds_the_mcp_pin_and_routine_columns_to_an_older_database() {
         // #1134: a database from before the MCP pin and the Routine stamp has
         // neither column. Opening it adds both, nullable: its runs read as no
@@ -13043,6 +13076,426 @@ mod orchestrator_tests {
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[1].resume_session.as_deref(), Some("sess-b"));
         assert!(!seen[1].drop_deferred_call);
+    }
+
+    /// Run `n` (from 0) of the one stage ends the way `step(n)` says: status,
+    /// error, block and the session it reports, and costs `cost(n)`. Records
+    /// every built `StageSpec`.
+    struct ScriptedRunner {
+        step: fn(usize) -> (StageStatus, Option<String>, Option<BlockedAsk>, Option<&'static str>),
+        cost: fn(usize) -> f64,
+        seen: Arc<Mutex<Vec<StageSpec>>>,
+    }
+    #[async_trait::async_trait]
+    impl AgentRunner for ScriptedRunner {
+        async fn run(
+            &self,
+            stage: &StageSpec,
+            _input: &StageInput,
+            _ctx: &StageContext,
+        ) -> crate::error::AppResult<StageOutcome> {
+            let n = self.seen.lock().len();
+            self.seen.lock().push(stage.clone());
+            let (status, error, blocked, session) = (self.step)(n);
+            Ok(StageOutcome {
+                cli: Default::default(),
+                peer_spend: Vec::new(),
+                artifact: StageArtifact {
+                    kind: ArtifactKind::Note,
+                    text: format!("did {}", stage.role),
+                    payload: None,
+                    refs_worktree: false,
+                },
+                input_tokens: 10,
+                output_tokens: 2,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                cost_usd: (self.cost)(n),
+                status,
+                tool_calls: vec![],
+                error,
+                verdict: None,
+                session_id: session.map(str::to_string),
+                blocked,
+                blocked_transcript: None,
+            })
+        }
+    }
+
+    /// The error `cli_runner::apply_account_switch_refused` makes of a
+    /// refused `--resume` (#1530).
+    fn account_switch_error() -> String {
+        use crate::orchestrator::cli_runner::{ACCOUNT_SWITCH_REFUSED, ACCOUNT_SWITCH_REFUSED_LINE};
+        format!("{ACCOUNT_SWITCH_REFUSED_LINE}\n{ACCOUNT_SWITCH_REFUSED}\nclaude stopped early (error_during_execution)")
+    }
+
+    #[tokio::test]
+    async fn continuing_on_this_account_resumes_the_refused_session_once_with_the_flag() {
+        // #1530: a turn-cap halt is resumed; Claude Code refuses the resume
+        // because the session began on another account and reports no
+        // session. The stage parks with its session kept, and Continue on
+        // this account resumes exactly that session, once, with the flag.
+        use crate::orchestrator::cli_runner::{ACCOUNT_SWITCH_CONTINUED_NOTICE, ACCOUNT_SWITCH_PARK_NOTICE};
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let runner = ScriptedRunner {
+            step: |n| match n {
+                0 => (StageStatus::Failed, Some("claude stopped early (error_max_turns) — review…".into()), None, Some("sess-a")),
+                1 => (StageStatus::Failed, Some(account_switch_error()), None, None),
+                _ => (StageStatus::Done, None, None, Some("sess-a")),
+            },
+            // The refused resume ran nothing and costs nothing.
+            cost: |n| match n {
+                0 => 0.25,
+                1 => 0.0,
+                _ => 0.01,
+            },
+            seen: Arc::clone(&seen),
+        };
+        let (db, ws) = db_with_workspace();
+        let pid = db.lock().insert_pipeline("P", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&pid, 0, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+        let run_id = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        let sink: Arc<dyn EventSink> = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let sink = Arc::new(crate::orchestrator::persist::PersistingSink::new(sink, Arc::clone(&db)));
+        let orch = Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(runner));
+        assert_eq!(orch.run_to_pause(&run_id).await.unwrap(), RunStatus::Paused);
+        let stage = db.lock().list_run_stages(&run_id).unwrap()[0].clone();
+        db.lock().set_run_stage_context(&stage.id, 120_000, Some(200_000)).unwrap();
+
+        orch.resolve_checkpoint(&run_id, CheckpointAction::Resume { max_turns_override: None }).await.unwrap();
+        let stage = db.lock().list_run_stages(&run_id).unwrap()[0].clone();
+        assert_eq!(stage.status, "failed", "parked for the director, never retried");
+        assert_eq!(seen.lock().len(), 2);
+        assert_eq!(stage.session_id.as_deref(), Some("sess-a"), "the refused session is kept");
+        let log = db.lock().list_stage_log(&stage.id).unwrap();
+        assert!(log.iter().any(|e| e.contains(ACCOUNT_SWITCH_PARK_NOTICE)), "{log:?}");
+
+        // A plain Resume is not how this halt is answered elsewhere, and the
+        // drop action is refused on it.
+        let err = orch
+            .resolve_checkpoint(&run_id, CheckpointAction::DropDeferredCall { max_turns_override: None })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("can be dropped"), "{err}");
+
+        orch.resolve_checkpoint(&run_id, CheckpointAction::ContinueOnThisAccount { max_turns_override: None })
+            .await
+            .unwrap();
+        let seen = seen.lock();
+        assert_eq!(seen.len(), 3, "the stage ran again after Continue");
+        assert!(!seen[0].allow_account_switch && !seen[1].allow_account_switch, "never on its own");
+        assert_eq!(seen[1].resume_session.as_deref(), Some("sess-a"));
+        assert_eq!(seen[2].resume_session.as_deref(), Some("sess-a"), "the same session");
+        assert!(seen[2].allow_account_switch, "the chosen resume carries the flag");
+        // The budget baseline is the session's spend before the refusal,
+        // never the refused attempt's 0.
+        assert_eq!(seen[1].resume_prior_cost_usd, 0.25);
+        assert_eq!(seen[2].resume_prior_cost_usd, 0.25, "the baseline of the last attempt that ran");
+        // So is the context the resumed reply must come back near.
+        assert_eq!(seen[1].resume_context_tokens, Some(120_000));
+        assert_eq!(seen[2].resume_context_tokens, Some(120_000), "never the refusal's missing reading");
+        assert!(!db.lock().get_stage_account_switch(&stage.id).unwrap(), "only that run carries it");
+        let log = db.lock().list_stage_log(&stage.id).unwrap();
+        assert!(log.iter().any(|e| e.contains(ACCOUNT_SWITCH_CONTINUED_NOTICE)), "the account change is journaled: {log:?}");
+        assert_eq!(db.lock().list_run_stages(&run_id).unwrap()[0].status, "done");
+    }
+
+    #[tokio::test]
+    async fn starting_fresh_after_a_refused_answered_resume_keeps_the_answers() {
+        // #1530: the director answered a question; the resume that carried
+        // the answers was refused for another account's session. Starting
+        // the stage fresh runs without the session, the answers in its prompt
+        // after the feedback the asking session had been given.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let runner = ScriptedRunner {
+            step: |n| match n {
+                0 => (
+                    StageStatus::Done,
+                    None,
+                    Some(BlockedAsk {
+                        summary: "which db?".into(),
+                        questions: vec![BlockedQuestion {
+                            question: "SQLite or Postgres?".into(),
+                            why_blocked: "both fit".into(),
+                            recommended_default: "SQLite".into(),
+                        }],
+                    }),
+                    Some("sess-a"),
+                ),
+                1 => (StageStatus::Failed, Some(account_switch_error()), None, Some("sess-other")),
+                _ => (StageStatus::Done, None, None, Some("sess-new")),
+            },
+            cost: |_| 0.01,
+            seen: Arc::clone(&seen),
+        };
+        let (db, ws) = db_with_workspace();
+        let pid = db.lock().insert_pipeline("P", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&pid, 0, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+        let run_id = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        let sink: Arc<dyn EventSink> = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let sink = Arc::new(crate::orchestrator::persist::PersistingSink::new(sink, Arc::clone(&db)));
+        let orch = Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(runner));
+        let stage = db.lock().list_run_stages(&run_id).unwrap()[0].clone();
+        db.lock().set_stage_feedback(&stage.id, Some("Rename the column.")).unwrap();
+        assert_eq!(orch.run_to_pause(&run_id).await.unwrap(), RunStatus::Paused);
+        orch.resolve_checkpoint(&run_id, CheckpointAction::AnswerBlocker { answers: vec!["SQLite".into()], source: None })
+            .await
+            .unwrap();
+        let stage = db.lock().list_run_stages(&run_id).unwrap()[0].clone();
+        assert_eq!(stage.status, "failed");
+        assert_eq!(stage.session_id.as_deref(), Some("sess-a"), "the refused run's report never replaces it");
+
+        orch.resolve_checkpoint(&run_id, CheckpointAction::StartFresh { max_turns_override: Some(40) }).await.unwrap();
+        let seen = seen.lock();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[1].resume_session.as_deref(), Some("sess-a"));
+        let answers = seen[1].feedback.clone().unwrap();
+        assert!(answers.contains("SQLite") && !answers.contains("Rename the column."), "{answers}");
+        assert_eq!(seen[2].resume_session, None, "a fresh run");
+        assert!(!seen[2].allow_account_switch);
+        let feedback = seen[2].feedback.clone().unwrap();
+        assert_eq!(feedback, format!("Rename the column.\n\n{answers}"), "both notes ride the prompt");
+        assert_eq!(seen[2].max_iterations, 40);
+    }
+
+    /// One Claude CLI implement stage, and with `review` a gated code review
+    /// that loops back to it, driven by `runner`.
+    fn scripted_cli_run(runner: ScriptedRunner, review: bool) -> (Orchestrator, String, Arc<Mutex<Db>>) {
+        let (db, ws) = db_with_workspace();
+        let pid = db.lock().insert_pipeline("P", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&pid, 0, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+        if review {
+            db.lock().insert_pipeline_stage(&pid, 1, "code_review", "m", "api", false, Some(0), 3, Some("gated"), 25).unwrap();
+        }
+        let run_id = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        let sink: Arc<dyn EventSink> = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let orch = Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(runner));
+        (orch, run_id, db)
+    }
+
+    /// The first attempt of a stage that used its tool turns, on `session`.
+    fn out_of_turns(session: &'static str) -> (StageStatus, Option<String>, Option<BlockedAsk>, Option<&'static str>) {
+        (StageStatus::Failed, Some("claude stopped early (error_max_turns) — review…".into()), None, Some(session))
+    }
+
+    #[tokio::test]
+    async fn starting_fresh_keeps_the_review_findings_a_resume_left_out() {
+        // #1530: a review sends Implement back with findings; it halts, and
+        // the Resume (whose prompt leaves the findings out, since the session
+        // has them) is refused for another account's session. The fresh run
+        // has no such session: it gets the findings again.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (orch, run_id, db) = scripted_cli_run(
+            ScriptedRunner {
+                step: |n| match n {
+                    // Implement, review; sent back.
+                    2 => out_of_turns("sess-a"),
+                    3 => (StageStatus::Failed, Some(account_switch_error()), None, None),
+                    // Fresh implement, review; sent back again.
+                    6 => out_of_turns("sess-b"),
+                    7 => (StageStatus::Failed, Some(account_switch_error()), None, None),
+                    _ => (StageStatus::Done, None, None, None),
+                },
+                cost: |_| 0.01,
+                seen: Arc::clone(&seen),
+            },
+            true,
+        );
+        assert_eq!(orch.run_to_pause(&run_id).await.unwrap(), RunStatus::Paused);
+        let implement = db.lock().list_run_stages(&run_id).unwrap()[0].id.clone();
+        let findings = |note: &str| format!("did code_review\n\nDirector's note: {note}");
+
+        orch.resolve_checkpoint(&run_id, CheckpointAction::SendBack { feedback: Some("rename the column".into()) }).await.unwrap();
+        orch.resolve_checkpoint(&run_id, CheckpointAction::Resume { max_turns_override: None }).await.unwrap();
+        assert_eq!(
+            db.lock().get_stage_resume_feedback(&implement).unwrap(),
+            Some(findings("rename the column")),
+            "the row keeps what the resume left out"
+        );
+        orch.resolve_checkpoint(&run_id, CheckpointAction::StartFresh { max_turns_override: None }).await.unwrap();
+        {
+            let seen = seen.lock();
+            assert_eq!(seen.len(), 6, "the fresh implement ran, then the review");
+            assert_eq!(seen[2].feedback, Some(findings("rename the column")));
+            assert_eq!((seen[3].resume_session.as_deref(), seen[3].feedback.as_deref()), (Some("sess-a"), None));
+            assert_eq!((seen[4].role.as_str(), seen[4].resume_session.as_deref()), ("implement", None));
+            assert_eq!(seen[4].feedback, Some(findings("rename the column")), "the findings ride the fresh prompt");
+        }
+        assert_eq!(db.lock().get_stage_resume_feedback(&implement).unwrap(), None, "it is in the prompt now");
+
+        // The next round starts over: only its own findings, never the first's.
+        orch.resolve_checkpoint(&run_id, CheckpointAction::SendBack { feedback: Some("add an index".into()) }).await.unwrap();
+        orch.resolve_checkpoint(&run_id, CheckpointAction::Resume { max_turns_override: None }).await.unwrap();
+        orch.resolve_checkpoint(&run_id, CheckpointAction::StartFresh { max_turns_override: None }).await.unwrap();
+        let seen = seen.lock();
+        assert_eq!(seen.len(), 10);
+        assert_eq!(seen[7].resume_session.as_deref(), Some("sess-b"));
+        assert_eq!(seen[8].feedback, Some(findings("add an index")));
+    }
+
+    #[tokio::test]
+    async fn a_note_a_resume_left_out_never_reaches_a_later_loop_back() {
+        // #1530: Implement runs on after a Resume and finishes. The findings
+        // its row kept for a fresh run belong to that round: the next
+        // loop-back clears them.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (orch, run_id, db) = scripted_cli_run(
+            ScriptedRunner {
+                step: |n| match n {
+                    2 => out_of_turns("sess-a"),
+                    _ => (StageStatus::Done, None, None, Some("sess-a")),
+                },
+                cost: |_| 0.01,
+                seen: Arc::clone(&seen),
+            },
+            true,
+        );
+        orch.run_to_pause(&run_id).await.unwrap();
+        let implement = db.lock().list_run_stages(&run_id).unwrap()[0].id.clone();
+        orch.resolve_checkpoint(&run_id, CheckpointAction::SendBack { feedback: Some("rename the column".into()) }).await.unwrap();
+        orch.resolve_checkpoint(&run_id, CheckpointAction::Resume { max_turns_override: None }).await.unwrap();
+        assert!(db.lock().get_stage_resume_feedback(&implement).unwrap().is_some());
+        orch.resolve_checkpoint(&run_id, CheckpointAction::SendBack { feedback: Some("add an index".into()) }).await.unwrap();
+        assert_eq!(db.lock().get_stage_resume_feedback(&implement).unwrap(), None);
+        let last = seen.lock().iter().rfind(|s| s.role == "implement").cloned().unwrap();
+        assert_eq!(last.feedback.as_deref(), Some("did code_review\n\nDirector's note: add an index"));
+    }
+
+    #[tokio::test]
+    async fn stopping_a_fresh_start_never_offers_the_refused_session_again() {
+        // #1530: the fresh run is stopped before Claude Code reported a
+        // session. The row must not still name the refused one, or the next
+        // Resume would meet the same refusal.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (orch, run_id, db) = scripted_cli_run(
+            ScriptedRunner {
+                step: |n| match n {
+                    0 => out_of_turns("sess-a"),
+                    1 => (StageStatus::Failed, Some(account_switch_error()), None, None),
+                    2 => (StageStatus::Failed, Some("stopped by the director".into()), None, None),
+                    _ => (StageStatus::Done, None, None, Some("sess-b")),
+                },
+                cost: |_| 0.01,
+                seen: Arc::clone(&seen),
+            },
+            false,
+        );
+        orch.run_to_pause(&run_id).await.unwrap();
+        orch.resolve_checkpoint(&run_id, CheckpointAction::Resume { max_turns_override: None }).await.unwrap();
+        orch.resolve_checkpoint(&run_id, CheckpointAction::StartFresh { max_turns_override: None }).await.unwrap();
+        let stage = db.lock().list_run_stages(&run_id).unwrap()[0].clone();
+        assert_eq!((stage.status.as_str(), stage.error.as_deref()), ("failed", Some("stopped by the director")));
+        assert_eq!(stage.session_id, None, "the refused session is forgotten");
+
+        orch.resolve_checkpoint(&run_id, CheckpointAction::Resume { max_turns_override: None }).await.unwrap();
+        let seen = seen.lock();
+        assert_eq!(seen.len(), 4);
+        assert_eq!(seen[3].resume_session, None, "nothing to resume: it runs fresh");
+    }
+
+    #[tokio::test]
+    async fn a_plain_resume_of_a_refused_stage_keeps_what_the_refused_one_carried() {
+        // #1530: other surfaces offer a plain Resume on this halt. It never
+        // passes the flag, but it loses nothing either: the answers, the
+        // budget baseline and the context reading are the refused resume's.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (orch, run_id, db) = scripted_cli_run(
+            ScriptedRunner {
+                step: |n| match n {
+                    0 => (
+                        StageStatus::Done,
+                        None,
+                        Some(BlockedAsk {
+                            summary: "which db?".into(),
+                            questions: vec![BlockedQuestion {
+                                question: "SQLite or Postgres?".into(),
+                                why_blocked: "both fit".into(),
+                                recommended_default: "SQLite".into(),
+                            }],
+                        }),
+                        Some("sess-a"),
+                    ),
+                    1 => (StageStatus::Failed, Some(account_switch_error()), None, None),
+                    _ => (StageStatus::Done, None, None, Some("sess-a")),
+                },
+                cost: |n| if n == 0 { 0.25 } else { 0.0 },
+                seen: Arc::clone(&seen),
+            },
+            false,
+        );
+        orch.run_to_pause(&run_id).await.unwrap();
+        let stage = db.lock().list_run_stages(&run_id).unwrap()[0].clone();
+        db.lock().set_run_stage_context(&stage.id, 120_000, Some(200_000)).unwrap();
+        orch.resolve_checkpoint(&run_id, CheckpointAction::AnswerBlocker { answers: vec!["Postgres".into()], source: None })
+            .await
+            .unwrap();
+        orch.resolve_checkpoint(&run_id, CheckpointAction::Resume { max_turns_override: None }).await.unwrap();
+        let seen = seen.lock();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[2].resume_session.as_deref(), Some("sess-a"));
+        assert!(!seen[2].allow_account_switch, "only Continue on this account passes the flag");
+        assert!(seen[2].feedback.as_deref().is_some_and(|f| f.contains("Postgres")), "{:?}", seen[2].feedback);
+        assert_eq!(seen[2].feedback, seen[1].feedback);
+        assert_eq!(seen[2].resume_prior_cost_usd, 0.25);
+        assert_eq!(seen[2].resume_context_tokens, Some(120_000));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_call_survives_a_refused_resume_and_continues_with_it() {
+        // #973 with #1530: the director drops a gone deferred call; that
+        // resume is refused for another account's session before it could.
+        // Continue on this account still drops the call, once.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (orch, run_id, db) = scripted_cli_run(
+            ScriptedRunner {
+                step: |n| match n {
+                    0 => (
+                        StageStatus::Failed,
+                        Some(format!(
+                            "The resumed session was waiting to run Edit, which isn't available anymore.\n(terminal_reason: {})",
+                            crate::orchestrator::cli_runner::DEFERRED_TOOL_UNAVAILABLE
+                        )),
+                        None,
+                        Some("sess-a"),
+                    ),
+                    1 => (StageStatus::Failed, Some(account_switch_error()), None, None),
+                    _ => out_of_turns("sess-a"),
+                },
+                cost: |_| 0.01,
+                seen: Arc::clone(&seen),
+            },
+            false,
+        );
+        orch.run_to_pause(&run_id).await.unwrap();
+        let stage = db.lock().list_run_stages(&run_id).unwrap()[0].id.clone();
+        orch.resolve_checkpoint(&run_id, CheckpointAction::DropDeferredCall { max_turns_override: None }).await.unwrap();
+        assert!(db.lock().get_stage_drop_deferred(&stage).unwrap(), "the refused resume never dropped it");
+        orch.resolve_checkpoint(&run_id, CheckpointAction::ContinueOnThisAccount { max_turns_override: None }).await.unwrap();
+        assert!(!db.lock().get_stage_drop_deferred(&stage).unwrap(), "only that run drops it");
+        orch.resolve_checkpoint(&run_id, CheckpointAction::Resume { max_turns_override: None }).await.unwrap();
+        let seen = seen.lock();
+        let carried: Vec<(bool, bool)> = seen.iter().map(|s| (s.drop_deferred_call, s.allow_account_switch)).collect();
+        assert_eq!(carried, [(false, false), (true, false), (true, true), (false, false)]);
+    }
+
+    #[tokio::test]
+    async fn the_account_switch_actions_are_refused_on_any_other_halt() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (orch, run_id, db) = budgeted_cli_run(FirstRunThenDoneRunner {
+            first: || (StageStatus::Failed, Some("compile error".into()), None),
+            first_cost: 0.01,
+            seen: Arc::clone(&seen),
+        });
+        assert_eq!(orch.run_to_pause(&run_id).await.unwrap(), RunStatus::Paused);
+        for action in [
+            CheckpointAction::ContinueOnThisAccount { max_turns_override: None },
+            CheckpointAction::StartFresh { max_turns_override: None },
+        ] {
+            let err = orch.resolve_checkpoint(&run_id, action).await.unwrap_err();
+            assert!(err.to_string().contains("another Claude account"), "{err}");
+        }
+        assert_eq!(db.lock().list_run_stages(&run_id).unwrap()[0].status, "failed", "nothing changed");
+        assert_eq!(seen.lock().len(), 1);
     }
 
     #[tokio::test]
@@ -22166,6 +22619,18 @@ mod pricing_table_tests {
         // 272,000 total stays short: 1M output at $5.
         let c = request_cost("gpt-6.1-terra", terra, 72_000, 1_000_000, 200_000, 0);
         assert!(near(c, (72_000.0 + 5_000_000.0 + 200_000.0 * 0.05) / 1e6), "{c}");
+        // GPT-6.3 Astra's page states $16 input, $20 cache writes, $0.80 cached
+        // input and $60 output above 272K (#1646).
+        let astra = builtin_prices("gpt-6.3-astra").unwrap();
+        assert_eq!(request_prices("gpt-6.3-astra", astra, 272_000), astra);
+        let long = request_prices("openai/gpt-6.3-astra", astra, 272_001);
+        assert!(near(long.input_per_m, 16.0) && near(long.cache_read_per_m, 0.80), "{long:?}");
+        assert!(near(long.output_per_m, 60.0), "{long:?}");
+        assert!(near(long.cache_creation_per_m, 20.0), "{long:?}");
+        let c = request_cost("gpt-6.3-astra", astra, 1, 1_000_000, 272_000, 0);
+        assert!(near(c, (16.0 + 60_000_000.0 + 272_000.0 * 0.80) / 1e6), "{c}");
+        let c = request_cost("gpt-6.3-astra", astra, 0, 0, 0, 300_000);
+        assert!(near(c, 300_000.0 * 20.0 / 1e6), "{c}");
         // A user-edited base price scales.
         let mut edited = terra;
         edited.input_per_m = 3.0;
@@ -22678,6 +23143,8 @@ mod pricing_table_tests {
             ("gpt-6-sol", (2.0, 2.50, 0.20, 10.0)),
             ("gpt-6-luna", (0.10, 0.125, 0.01, 0.50)),
             ("gpt-6.1-sol", (2.0, 2.50, 0.10, 10.0)),
+            // Its model page, as quoted in #1646.
+            ("gpt-6.3-astra", (8.0, 10.0, 0.40, 40.0)),
         ] {
             let want = ModelPrices {
                 input_per_m: input,
@@ -22699,6 +23166,8 @@ mod pricing_table_tests {
         // the short tier) = (8 + 10 + 0.40 + 40) / 20.
         let cost = crate::token_engine::request_cost_for("gpt-6.2-astra", 50_000, 50_000, 50_000, 50_000);
         assert!((cost - 2.92).abs() < 1e-9, "astra request cost: {cost}");
+        let cost = crate::token_engine::request_cost_for("gpt-6.3-astra", 50_000, 50_000, 50_000, 50_000);
+        assert!((cost - 2.92).abs() < 1e-9, "6.3 astra request cost: {cost}");
 
         // The two new models lead the OpenAI catalog.
         let providers = crate::provider_router::builtin_providers();
@@ -22712,6 +23181,15 @@ mod pricing_table_tests {
             assert!(crate::providers::openai_compat::uses_responses_api(id, &providers["openai"].api_base));
             assert_eq!(crate::providers::openai_compat::effort_off_level(id), None, "{id} rejects effort none");
         }
+        // GPT-6.3 Astra, Codex's default (#1646), follows them untagged, so the
+        // OpenAI default and the crew's tagged picks don't move.
+        let m = &openai[2];
+        assert_eq!((m.id.as_str(), m.display_name.as_str()), ("gpt-6.3-astra", "GPT-6.3 Astra"));
+        assert_eq!(m.max_context, 1_050_000);
+        assert!(m.supports_tools && m.tags.is_empty());
+        assert_eq!((m.input_cost_per_m, m.cache_creation_cost_per_m, m.cache_read_cost_per_m), (8.0, 10.0, 0.40));
+        assert_eq!(m.output_cost_per_m, 40.0);
+        assert_eq!(crate::providers::openai_compat::effort_off_level(&m.id), None);
         // The older GPT-6 models are priced but not listed (#938): Talk uses
         // them only once added in Settings › Models, as FEATURES.md says.
         for id in ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol"] {
@@ -27885,7 +28363,26 @@ mod secret_guard_tests {
             vec![t("fork", Some("main"), None), t("fork", Some("topic"), Some("refs/heads/t"))]
         );
         assert_eq!(to("git push --repo=fork"), vec![t("fork", None, None)]);
-        assert_eq!(to("git push --repo fork main"), vec![t("fork", Some("main"), None)]);
+        assert_eq!(to("git push --repo fork"), vec![t("fork", None, None)]);
+        assert_eq!(to("git push --repo fork -u"), vec![t("fork", None, None)]);
+        // A positional repository wins over `--repo`, as in git (#1883, #1887).
+        assert_eq!(to("git push --repo=fork origin main"), vec![t("origin", Some("main"), None)]);
+        assert_eq!(to("git push --repo=fork origin feat"), vec![t("origin", Some("feat"), None)]);
+        assert_eq!(to("git push --repo fork origin"), vec![t("origin", None, None)]);
+        assert_eq!(to("git push --repo fork main"), vec![t("main", None, None)]);
+        // Abbreviated long options take their value like the full ones.
+        assert_eq!(to("git push --rep fork"), vec![t("fork", None, None)]);
+        assert_eq!(to("git push --rep=fork origin main"), vec![t("origin", Some("main"), None)]);
+        assert_eq!(to("git push --push-o ci.skip origin main"), vec![t("origin", Some("main"), None)]);
+        assert_eq!(to("git push --exe /x/grp origin main"), vec![t("origin", Some("main"), None)]);
+        assert_eq!(to("git push --receive /x/grp origin main"), vec![t("origin", Some("main"), None)]);
+        assert_eq!(to("git push --recurse-submodules check origin main"), vec![t("origin", Some("main"), None)]);
+        // `--force-with-lease` and `--force` are flags, not `--f…` abbreviations.
+        assert_eq!(to("git push --force-with-lease origin main"), vec![t("origin", Some("main"), None)]);
+        // `-o` at the end of a short-flag cluster takes the next argument.
+        assert_eq!(to("git push -fo ci.skip origin main"), vec![t("origin", Some("main"), None)]);
+        assert_eq!(to("git push -oci.skip origin main"), vec![t("origin", Some("main"), None)]);
+        assert_eq!(to("git push -fu origin main"), vec![t("origin", Some("main"), None)]);
         assert_eq!(to("git push 'origin' \"main\""), vec![t("origin", Some("main"), None)]);
         assert_eq!(to("git push origin main 2>/dev/null"), vec![t("origin", Some("main"), None)]);
         let both = shell_plan("git push; git push fork").unwrap();
@@ -27922,10 +28419,37 @@ mod secret_guard_tests {
         let f = scan("git push origin HEAD:release");
         assert_eq!(f.len(), 1, "{f:?}");
         assert_eq!(f[0].file, "new.ts");
-        // A URL or a remote with no refs keeps the earlier fallback (the
-        // upstream): both commits are new to it.
+        // A URL or a remote with no refs holds nothing we know of (#1887):
+        // both commits are new to it.
         assert_eq!(scan("git push https://example.invalid/r.git main").len(), 2);
         assert_eq!(scan("git push nowhere main").len(), 2);
+    }
+
+    /// `git push --repo=fork origin feat` goes to origin, as git reads it
+    /// (#1883): the scan is what origin lacks, not what the up-to-date fork
+    /// lacks.
+    #[test]
+    fn shell_push_with_repo_and_a_positional_remote_scans_against_that_remote() {
+        let (dir, repo) = repo();
+        let root = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.reference("refs/remotes/origin/main", root.id(), true, "test").unwrap();
+        repo.branch("feat", &root, false).unwrap();
+        repo.set_head("refs/heads/feat").unwrap();
+        std::fs::write(dir.path().join("one.ts"), format!("{}\n", true_positives().remove(1).2)).unwrap();
+        commit_all(&repo, "first leak");
+        std::fs::write(dir.path().join("two.ts"), format!("{}\n", true_positives().remove(4).2)).unwrap();
+        let tip = commit_all(&repo, "second leak");
+        track(&repo, "feat", "fork", tip);
+        let scan = |c: &str| scan_added(&shell_files(dir.path(), &shell_plan(c).unwrap()).unwrap(), &[]);
+        for c in ["git push --repo=fork origin feat", "git push --repo fork origin feat", "git push --repo=fork origin"] {
+            let mut files: Vec<String> = scan(c).into_iter().map(|f| f.file).collect();
+            files.sort();
+            assert_eq!(files, ["one.ts", "two.ts"], "{c}");
+        }
+        // The fork has both commits already.
+        for c in ["git push --repo=fork", "git push fork feat"] {
+            assert!(scan(c).is_empty(), "{c}: {:?}", scan(c));
+        }
     }
 
     /// A refspec whose source is another branch scans that branch, not HEAD.
@@ -27945,6 +28469,107 @@ mod secret_guard_tests {
         assert_eq!(f.len(), 1, "{f:?}");
         assert_eq!(f[0].file, "leak.ts");
         assert!(scan_added(&shell_files(dir.path(), &shell_plan("git push origin main").unwrap()).unwrap(), &[]).is_empty());
+    }
+
+    /// A named source is read before the command runs (#1887): in `git merge
+    /// feature && git push origin main`, `main` doesn't hold the branch's
+    /// commits yet but the push sends them. HEAD's commits are scanned with
+    /// the source's, against the same remote base.
+    #[test]
+    fn shell_push_of_a_named_branch_also_scans_head() {
+        let (dir, repo) = repo();
+        let root = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.reference("refs/remotes/origin/main", root.id(), true, "test").unwrap();
+        repo.branch("feature", &root, false).unwrap();
+        repo.set_head("refs/heads/feature").unwrap();
+        std::fs::write(dir.path().join("leak.ts"), format!("{}\n", true_positives().remove(1).2)).unwrap();
+        commit_all(&repo, "leak on an unpushed branch");
+        let main = repo.find_reference("refs/heads/main").unwrap().peel_to_commit().unwrap().id();
+        assert_eq!(main, root.id(), "local main is still what origin has");
+        let scan = |c: &str| scan_added(&shell_files(dir.path(), &shell_plan(c).unwrap()).unwrap(), &[]);
+        for c in [
+            "git checkout main && git merge feature && git push origin main",
+            "git branch -f main HEAD; git push origin main",
+            "git checkout -B release && git push origin release",
+            "git push origin main:main",
+        ] {
+            let f = scan(c);
+            assert_eq!(f.len(), 1, "{c}: {f:?}");
+            assert_eq!(f[0].file, "leak.ts");
+        }
+        // On main itself, nothing is new to origin.
+        repo.set_head("refs/heads/main").unwrap();
+        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force())).unwrap();
+        assert!(scan("git push origin main").is_empty());
+    }
+
+    /// `git push --repo=fork origin main` goes to origin (#1887): the
+    /// positional remote wins, so what the fork already holds is still new.
+    #[test]
+    fn shell_push_with_repo_and_a_positional_remote_scans_the_positional_one() {
+        let (dir, repo) = repo();
+        let root = repo.head().unwrap().peel_to_commit().unwrap().id();
+        repo.reference("refs/remotes/origin/main", root, true, "test").unwrap();
+        std::fs::write(dir.path().join("leak.ts"), format!("{}\n", true_positives().remove(1).2)).unwrap();
+        let on_fork = commit_all(&repo, "on the fork only");
+        repo.reference("refs/remotes/fork/main", on_fork, true, "test").unwrap();
+        let scan = |c: &str| scan_added(&shell_files(dir.path(), &shell_plan(c).unwrap()).unwrap(), &[]);
+        assert!(scan("git push fork main").is_empty(), "the fork has it");
+        for c in ["git push --repo=fork origin main", "git push --rep fork origin main"] {
+            let f = scan(c);
+            assert_eq!(f.len(), 1, "{c}: {f:?}");
+            assert_eq!(f[0].file, "leak.ts");
+        }
+    }
+
+    /// A URL, a path or a remote never fetched is taken to hold nothing
+    /// (#1887): an upstream on another remote that has the commit doesn't
+    /// bound the range.
+    #[test]
+    fn shell_push_to_a_destination_with_no_refs_scans_every_commit() {
+        let (dir, repo) = repo();
+        std::fs::write(dir.path().join("old.ts"), format!("{}\n", true_positives().remove(1).2)).unwrap();
+        let on_fork = commit_all(&repo, "on the fork");
+        track(&repo, "main", "fork", on_fork);
+        let scan = |c: &str| scan_added(&shell_files(dir.path(), &shell_plan(c).unwrap()).unwrap(), &[]);
+        assert!(scan("git push").is_empty(), "the upstream has it");
+        for c in [
+            "git push https://example.invalid/r.git main",
+            "git push ../mirror main",
+            "git push nowhere main",
+            "git push nowhere",
+        ] {
+            let f = scan(c);
+            assert_eq!(f.len(), 1, "{c}: {f:?}");
+            assert_eq!(f[0].file, "old.ts");
+        }
+    }
+
+    /// A remote-tracking ref pointing at a missing object used to fail the
+    /// whole scan, and the guard let the push through unchecked (#1887). The
+    /// refs that still read bound the range; the broken one is skipped.
+    #[test]
+    fn push_past_an_unreadable_remote_ref_still_scans() {
+        let (dir, repo) = repo();
+        std::fs::write(dir.path().join("old.ts"), format!("{}\n", true_positives().remove(1).2)).unwrap();
+        let on_origin = commit_all(&repo, "already on origin");
+        repo.reference("refs/remotes/origin/main", on_origin, true, "test").unwrap();
+        std::fs::write(dir.path().join(".git/refs/remotes/origin/gone"), format!("{}\n", "1".repeat(40))).unwrap();
+        let gone = repo.find_reference("refs/remotes/origin/gone").unwrap();
+        assert!(gone.peel_to_commit().is_err(), "the test's ref points at nothing");
+        std::fs::write(dir.path().join("new.ts"), format!("{}\n", true_positives().remove(4).2)).unwrap();
+        commit_all(&repo, "local leak");
+        let plan = shell_plan("git push origin HEAD:release").unwrap();
+        let f = scan_added(&shell_files(dir.path(), &plan).unwrap(), &[]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].file, "new.ts");
+        // The Push button on a branch not on origin yet reads the same refs.
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.branch("feature", &head, false).unwrap();
+        repo.set_head("refs/heads/feature").unwrap();
+        let f = scan_added(&push_files(dir.path()).unwrap(), &[]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].file, "new.ts");
     }
 
     /// A `git push` typed in Talk's shell goes to the branch's upstream, not

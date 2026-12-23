@@ -25,7 +25,7 @@ import {
   trailerMatcher,
   trailerModels,
 } from "./changedBy";
-import { changedByGroups } from "../hooks/useChangedByView";
+import { changedByGroups, changedByPathKeys } from "../hooks/useChangedByView";
 
 const STAGE: RunStage = {
   id: "st", runId: "r1", position: 0, role: "plan", agentModel: "m", substrate: "api",
@@ -194,6 +194,20 @@ describe("the line and its groups", () => {
       { key: OUTSIDE, label: "outside the crew", files: 1 },
     ]);
     expect(changedByGroups(null)).toEqual([]);
+  });
+
+  it("keys each file by its group, null outside the crew (#1581)", () => {
+    const touch = (stage: string | null, model = "m") => ({ last: { stage, model, loop: 1, task: null, commit: null }, earlier: [] });
+    expect(
+      changedByPathKeys(
+        new Map([
+          ["a", touch("implement")],
+          ["b", null],
+          ["c", touch(null, "claude-sonnet-5-5")],
+        ]),
+      ),
+    ).toEqual({ a: "implement", b: null, c: "claude-sonnet-5-5" });
+    expect(changedByPathKeys(null)).toEqual({});
   });
 });
 

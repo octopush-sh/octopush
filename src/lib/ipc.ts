@@ -561,8 +561,13 @@ function stagePatchArgs(patch?: RunStagePatch) {
   };
 }
 /** `drop_call`: resume a stage whose deferred tool is gone, dropping that call
- *  (Claude gets an error as its result and carries on). */
-export type CheckpointActionName = "approve" | "reject" | "edit" | "abort" | "send_back" | "resume" | "drop_call" | "discard";
+ *  (Claude gets an error as its result and carries on). `continue_on_account`
+ *  / `start_fresh`: answer a resume refused because the session began on
+ *  another Claude account (#1530) — resume it once with
+ *  `--allow-account-switch`, or re-run it without the session. */
+export type CheckpointActionName =
+  | "approve" | "reject" | "edit" | "abort" | "send_back" | "resume" | "drop_call"
+  | "continue_on_account" | "start_fresh" | "discard";
 
 /** What a checkpoint decision carries besides its stage and action. */
 export interface CheckpointOptions {
