@@ -881,7 +881,7 @@ impl Reach {
         let exact = self.exact(command, start)?;
         let mut scan = Scan { glob_names: MAX_GLOB_NAMES, ..Scan::default() };
         let first = self.scan(command, start, &mut scan);
-        (first.is_none() && !scan.over && !scan.deep && !scan.ungrantable && scan.cut.is_none()).then_some(exact)
+        (first.is_none() && !scan.over && !scan.deep && !scan.open && !scan.ungrantable && scan.cut.is_none()).then_some(exact)
     }
 
     /// Whether one of the conversation's `grants` is the user's yes for this
@@ -1214,7 +1214,7 @@ impl Reach {
         let start = cwd.unwrap_or(&self.workspace);
         let exact = self.exact(command, start);
         let granted = exact.as_ref().is_some_and(|e| grants.iter().any(|g| g.same(e)));
-        let mut scan = Scan { grants, granted, glob_names: MAX_GLOB_NAMES, code_left: Cell::new(MAX_CODE_READ), ..Scan::default() };
+        let mut scan = Scan { grants, granted, glob_names: MAX_GLOB_NAMES, ..Scan::default() };
         let first = self.scan(command, start, &mut scan);
         let ungrantable = scan.ungrantable;
         let kind = if first.as_ref().is_some_and(|r| r.config) { CardKind::Config } else { CardKind::Run };
@@ -1281,7 +1281,7 @@ impl Reach {
         let walking = walking_segments(words);
         let following = following_segments(words, &walking);
         // Code run as a string, naming a walker that follows links, asks (#1208).
-        if code_names_walker(line, &scan.code_left) {
+        if code_names_walker(line, &scan.code_read) {
             scan.cut.get_or_insert(LinkCut { shown: "code it runs from a string".to_string(), why: CODE_STRING_WHY.to_string() });
         }
         // A program named at run time, told to recurse or follow links, asks (#1208).
@@ -2125,8 +2125,8 @@ struct Scan<'a> {
     resolved: usize,
     /// How many paths [`inner_parts`] gave it, at most [`MAX_COMMAND_WORDS`].
     inner: usize,
-    /// How much more code run from a string it reads ([`MAX_CODE_READ`]).
-    code_left: Cell<usize>,
+    /// How much code run from strings it read, at most [`MAX_CODE_READ`].
+    code_read: Cell<usize>,
     glob_names: usize,
     outside: Option<Reached>,
     over: bool,
@@ -2343,8 +2343,8 @@ const CODE_STRING_WHY: &str = "a program that runs a string as commands (eval, s
 /// `fd -x`, and the rest of the line for a shell reading its input, whatever
 /// runs it (`sudo bash`, `pnpm exec bash`), or a function definition
 /// (`NAME()`, outside quotes, or `function NAME`).
-fn code_names_walker(line: &Lexed, left: &Cell<usize>) -> bool {
-    code_in(line, 0, left)
+fn code_names_walker(line: &Lexed, read: &Cell<usize>) -> bool {
+    code_in(line, 0, read)
 }
 
 /// How many bytes of code run from strings one check reads in all: a string
@@ -2352,20 +2352,19 @@ fn code_names_walker(line: &Lexed, left: &Cell<usize>) -> bool {
 /// command asks.
 const MAX_CODE_READ: usize = 512 * 1024;
 
-/// [`code_names_walker`] `depth` strings deep, with `left` to read; past 4,
-/// or with nothing left, it asks.
-fn code_in(line: &Lexed, depth: usize, left: &Cell<usize>) -> bool {
+/// [`code_names_walker`] `depth` strings deep, with `read` read so far; past
+/// 4, or [`MAX_CODE_READ`], it asks.
+fn code_in(line: &Lexed, depth: usize, read: &Cell<usize>) -> bool {
     let words = line.words.as_slice();
     static DEFINES: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let defines = DEFINES.get_or_init(|| regex::Regex::new(r"(?:^|[\s;&|({])[A-Za-z_][A-Za-z0-9_.:-]*[ \t]*\([ \t]*\)").unwrap());
     let name = |w: &CommandWord| unescape(&w.pattern).rsplit('/').next().unwrap_or_default().to_string();
-    // Whether there is no more to read once `n` more is.
+    // Whether reading `n` more is past the bound.
     let spent = |n: usize| {
-        let after = left.get().checked_sub(n);
-        left.set(after.unwrap_or(0));
-        after.is_none()
+        read.set(read.get().saturating_add(n));
+        read.get() > MAX_CODE_READ
     };
-    let asks = |code: String| depth >= 4 || spent(code.len()) || code_asks(&code, depth + 1, left);
+    let asks = |code: String| depth >= 4 || spent(code.len()) || code_asks(&code, depth + 1, read);
     let joined = |ws: &[&CommandWord]| ws.iter().map(|w| w.word.as_str()).collect::<Vec<_>>().join(" ");
     // A function definition: its body may span the line, read as it is
     // written there.
@@ -2443,10 +2442,10 @@ fn code_in(line: &Lexed, depth: usize, left: &Cell<usize>) -> bool {
 /// check can't know (a `$`, a backtick, `$(…)`, a glob; not the test
 /// builtins `[` and `[[`) beside a recursion or link-following flag
 /// ([`WALK_FLAGS`]), or such code of its own.
-fn code_asks(code: &str, depth: usize, left: &Cell<usize>) -> bool {
+fn code_asks(code: &str, depth: usize, read: &Cell<usize>) -> bool {
     let asks = |line: &str| {
         let line = crate::chat_engine::lex(line);
-        (line.deep || words_ask(&line.words) || code_in(&line, depth, left)).then_some(())
+        (line.deep || words_ask(&line.words) || code_in(&line, depth, read)).then_some(())
     };
     crate::chat_engine::each_command(code, asks) != Ok(None)
 }
@@ -5009,6 +5008,12 @@ mod tests {
             assert_eq!(run(&reach, command), None, "{command}");
             assert_eq!(crate::chat_engine::dangerous_command(command), None, "{command}");
         }
+        // One that runs code, or names what may, can still be allowed for the
+        // conversation.
+        for command in ["npm run build", "bash -c 'npm test'", "sudo ls", "cd web && npm test"] {
+            assert!(reach.command_grant(command, None).is_some(), "{command}");
+        }
+        assert_eq!(reach.command_grant("echo 'left open", None), None);
     }
 
     /// Shells by the thousand, and strings in strings, are read within a
