@@ -1253,8 +1253,8 @@ pub const ACCOUNT_SWITCH_PARK_NOTICE: &str = "Parked: this session began on anot
      Nothing ran on this one. Continue it on this account, or start the stage fresh.";
 
 /// The journal line of a stage the director continued on this account.
-pub const ACCOUNT_SWITCH_CONTINUED_NOTICE: &str = "Continued on this Claude account: the session began on another \
-     account or API key, so from here its turns are billed to the one Claude Code is signed in to now.";
+pub const ACCOUNT_SWITCH_CONTINUED_NOTICE: &str = "Continued on the Claude account or API key in use now: from here \
+     the session's turns are billed to it. Claude Code had stopped because the session began on another one.";
 
 /// True when a stage error is a resume refused because its session began on
 /// another account: never escalated, never transient, never retried on its
@@ -1267,14 +1267,14 @@ pub fn is_account_switch_refused(error: &str) -> bool {
 /// session. The exact 2.1.341 wording isn't recorded yet, so this keys on the
 /// two switches the changelog says let it continue (`--allow-account-switch`,
 /// `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`), which a refusal that says how to go
-/// on names, and on a session that belongs to, or began on, another account
-/// or API key. Pure.
+/// on names, and on a session that belongs to, or was started with, another
+/// account or API key. Pure.
 pub(crate) fn account_switch_refused_text(text: &str) -> bool {
     static REFUSAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(concat!(
             r"--allow-account-switch\b|\bCLAUDE_CODE_DISABLE_ACCOUNT_DIALOG\b",
-            r"|(?i:\b(?:another|a different) (?:claude )?(?:account|api key)'s session\b)",
-            r"|(?i:\bsession (?:was )?(?:started|created|began|belongs) (?:on|with|by|under|to) (?:another|a different) (?:claude )?(?:account|api key)\b)",
+            r"|(?i:\b(?:another|a different) (?:claude )?(?:account|api key)(?:(?:'s)? or (?:an? )?(?:account|api key))?'s session\b)",
+            r"|(?i:\bsession (?:that |which )?(?:was )?(?:started|created|began|belongs) (?:on|with|by|under|to) (?:another|a different) (?:claude )?(?:account|api key)\b)",
         ))
         .expect("account switch pattern")
     });
@@ -1284,7 +1284,11 @@ pub(crate) fn account_switch_refused_text(text: &str) -> bool {
 /// Mark `outcome` as a refused account switch: a failed Claude `--resume`
 /// (`resuming`) whose error or `evidence` (the raw result line and stderr,
 /// where an `errors` entry the error text leaves out still shows) holds
-/// [`account_switch_refused_text`]. The refusal stops before the first turn,
+/// [`account_switch_refused_text`]. A run that carried
+/// [`ALLOW_ACCOUNT_SWITCH_FLAG`] (`switch_allowed`) can't meet the refusal: a
+/// failure of it that names the flag has another cause (an older CLI prints
+/// `unknown option '--allow-account-switch'`), and offering to continue again
+/// would only repeat it. The refusal stops before the first turn,
 /// so a resume that ran turns (`ran_turns`) and then failed keeps its own
 /// error, whatever its work, `errors` or stderr say about the flag. The
 /// session is kept so the director can continue it. A budget or turn stop
@@ -1294,10 +1298,11 @@ pub(crate) fn account_switch_refused_text(text: &str) -> bool {
 pub(crate) fn apply_account_switch_refused(
     mut outcome: StageOutcome,
     resuming: bool,
+    switch_allowed: bool,
     ran_turns: bool,
     evidence: &str,
 ) -> StageOutcome {
-    if !resuming || ran_turns || outcome.status != StageStatus::Failed {
+    if !resuming || switch_allowed || ran_turns || outcome.status != StageStatus::Failed {
         return outcome;
     }
     let error = outcome.error.as_deref().unwrap_or_default();
@@ -4985,7 +4990,9 @@ impl CliRunner {
         };
         // The director chose to continue another account's session (#1530):
         // this resume only.
-        args.extend(account_switch_args(dialect, resuming, stage.allow_account_switch));
+        let switch_args = account_switch_args(dialect, resuming, stage.allow_account_switch);
+        let switch_allowed = !switch_args.is_empty();
+        args.extend(switch_args);
         // A mission the user chose to sandbox also confines the file tools'
         // reads (fresh and resumed). Keyed on the choice, not the effective
         // tier: a readonly mission's forced sandbox keeps the write guard only.
@@ -5657,6 +5664,7 @@ impl CliRunner {
                         let outcome = apply_account_switch_refused(
                             outcome,
                             resuming,
+                            switch_allowed,
                             result_ran_turns(&line),
                             &format!("{line}\n{stderr_out}"),
                         );
@@ -5717,7 +5725,7 @@ impl CliRunner {
                     // No result line to count turns: output it streamed
                     // means a turn ran.
                     let ran_turns = out.output_tokens > 0;
-                    let out = apply_account_switch_refused(out, resuming, ran_turns, &stderr_out);
+                    let out = apply_account_switch_refused(out, resuming, switch_allowed, ran_turns, &stderr_out);
                     let watch = plan_watch.lock();
                     Ok(name_inner_sandbox_off(apply_sign_in_expired(apply_plan_limit(out, &watch), &watch), decisive))
                 }

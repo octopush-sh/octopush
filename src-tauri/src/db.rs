@@ -990,6 +990,11 @@ impl Db {
         // began on another Claude account (`--allow-account-switch`). Set by
         // Continue on this account, cleared when the run starts.
         add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN account_switch_pending INTEGER NOT NULL DEFAULT 0")?;
+        // #1530: the notes a stage was given (a review's findings, earlier
+        // answers) that its resume left out of the prompt, since the session
+        // already has them. NULL ⇒ none. Start this stage fresh puts them
+        // back in the prompt; every other reset clears them.
+        add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN resume_feedback TEXT")?;
         self.conn.execute_batch(
             "UPDATE pipelines SET updated_at = created_at WHERE updated_at IS NULL;
              UPDATE roles SET updated_at = created_at WHERE updated_at IS NULL;",
@@ -9613,7 +9618,7 @@ impl Db {
                  started_at = NULL, finished_at = NULL, diff_snapshot = NULL,
                  blocked_questions = NULL, secret_hold = NULL, ran_model = NULL, inference_geo = NULL, refused_calls = 0,
                  context_tokens = NULL, context_window = NULL, context_compact_at = NULL,
-                 input_tokens = 0, output_tokens = 0, cost_usd = 0, feedback = ?2
+                 input_tokens = 0, output_tokens = 0, cost_usd = 0, feedback = ?2, resume_feedback = NULL
              WHERE id = ?1",
             params![stage_id, feedback],
         )?;
@@ -9996,6 +10001,31 @@ impl Db {
             )
             .optional()?;
         Ok(v.unwrap_or(0) != 0)
+    }
+
+    /// Keep the notes the stage's session was given and its resume leaves out
+    /// of the prompt (read back by [`Self::get_stage_resume_feedback`]). Set
+    /// after the reset of a resume: [`Self::reset_run_stage`] clears them, so
+    /// a loop-back, a re-run or an escalation never sees an older note.
+    pub fn set_stage_resume_feedback(&self, stage_id: &str, feedback: Option<&str>) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE run_stages SET resume_feedback = ?2 WHERE id = ?1",
+            params![stage_id, feedback],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_stage_resume_feedback(&self, stage_id: &str) -> AppResult<Option<String>> {
+        let notes: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT resume_feedback FROM run_stages WHERE id = ?1",
+                params![stage_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(notes)
     }
 
     /// Record the spend the session had reported when `resume_pending` was

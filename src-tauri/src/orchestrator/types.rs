@@ -577,8 +577,9 @@ pub enum CheckpointAction {
     ContinueOnThisAccount {
         max_turns_override: Option<i64>,
     },
-    /// Re-run such a stage without its session (worktree kept, the feedback
-    /// the refused resume carried in the prompt). Refused on any other stage.
+    /// Re-run such a stage without its session, which it forgets (worktree
+    /// kept, every note the stage was given in the prompt). Refused on any
+    /// other stage.
     StartFresh {
         max_turns_override: Option<i64>,
     },
