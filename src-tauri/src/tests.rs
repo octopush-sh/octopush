@@ -27812,7 +27812,11 @@ mod secret_guard_tests {
             vec![t("fork", Some("main"), None), t("fork", Some("topic"), Some("refs/heads/t"))]
         );
         assert_eq!(to("git push --repo=fork"), vec![t("fork", None, None)]);
-        assert_eq!(to("git push --repo fork main"), vec![t("fork", Some("main"), None)]);
+        assert_eq!(to("git push --repo fork -u"), vec![t("fork", None, None)]);
+        // A positional repository wins over `--repo`, as in git (#1883).
+        assert_eq!(to("git push --repo=fork origin feat"), vec![t("origin", Some("feat"), None)]);
+        assert_eq!(to("git push --repo fork origin"), vec![t("origin", None, None)]);
+        assert_eq!(to("git push --repo fork main"), vec![t("main", None, None)]);
         assert_eq!(to("git push 'origin' \"main\""), vec![t("origin", Some("main"), None)]);
         assert_eq!(to("git push origin main 2>/dev/null"), vec![t("origin", Some("main"), None)]);
         let both = shell_plan("git push; git push fork").unwrap();
@@ -27853,6 +27857,33 @@ mod secret_guard_tests {
         // upstream): both commits are new to it.
         assert_eq!(scan("git push https://example.invalid/r.git main").len(), 2);
         assert_eq!(scan("git push nowhere main").len(), 2);
+    }
+
+    /// `git push --repo=fork origin feat` goes to origin, as git reads it
+    /// (#1883): the scan is what origin lacks, not what the up-to-date fork
+    /// lacks.
+    #[test]
+    fn shell_push_with_repo_and_a_positional_remote_scans_against_that_remote() {
+        let (dir, repo) = repo();
+        let root = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.reference("refs/remotes/origin/main", root.id(), true, "test").unwrap();
+        repo.branch("feat", &root, false).unwrap();
+        repo.set_head("refs/heads/feat").unwrap();
+        std::fs::write(dir.path().join("one.ts"), format!("{}\n", true_positives().remove(1).2)).unwrap();
+        commit_all(&repo, "first leak");
+        std::fs::write(dir.path().join("two.ts"), format!("{}\n", true_positives().remove(4).2)).unwrap();
+        let tip = commit_all(&repo, "second leak");
+        track(&repo, "feat", "fork", tip);
+        let scan = |c: &str| scan_added(&shell_files(dir.path(), &shell_plan(c).unwrap()).unwrap(), &[]);
+        for c in ["git push --repo=fork origin feat", "git push --repo fork origin feat", "git push --repo=fork origin"] {
+            let mut files: Vec<String> = scan(c).into_iter().map(|f| f.file).collect();
+            files.sort();
+            assert_eq!(files, ["one.ts", "two.ts"], "{c}");
+        }
+        // The fork has both commits already.
+        for c in ["git push --repo=fork", "git push fork feat"] {
+            assert!(scan(c).is_empty(), "{c}: {:?}", scan(c));
+        }
     }
 
     /// A refspec whose source is another branch scans that branch, not HEAD.

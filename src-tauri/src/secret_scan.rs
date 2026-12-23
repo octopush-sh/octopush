@@ -2041,8 +2041,9 @@ pub struct PushTarget {
 }
 
 /// The targets of `git push`'s arguments (after `push`), or none when it
-/// names no remote. Options are skipped, those that take a value with it;
-/// `--repo` names the remote too.
+/// names no remote. Options are skipped, those that take a value with it.
+/// As in git, a positional repository is the remote and `--repo` only counts
+/// without one (#1883): `git push --repo=fork origin feat` goes to origin.
 fn push_targets(args: &[&str]) -> Vec<PushTarget> {
     let mut positional = Vec::new();
     let mut repo_opt = None;
@@ -2065,12 +2066,9 @@ fn push_targets(args: &[&str]) -> Vec<PushTarget> {
             positional.push(t);
         }
     }
-    let (remote, refspecs) = match repo_opt {
-        Some(r) => (Some(r), &positional[..]),
-        None => match positional.split_first() {
-            Some((r, rest)) => (Some(*r), rest),
-            None => (None, &[][..]),
-        },
+    let (remote, refspecs) = match positional.split_first() {
+        Some((r, rest)) => (Some(*r), rest),
+        None => (repo_opt, &[][..]),
     };
     let Some(remote) = remote.filter(|r| !r.is_empty()) else { return Vec::new() };
     if refspecs.is_empty() {
