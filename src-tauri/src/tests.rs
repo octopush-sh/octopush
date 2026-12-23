@@ -28245,10 +28245,11 @@ mod secret_guard_tests {
         assert_eq!(typed(dir.path(), "git push -u origin feat").0, ["mine.ts"]);
     }
 
-    /// A part of the command before the push can change what it sends: every
-    /// local branch the remote lacks is scanned.
+    /// A part of the command before the push can change what it sends: what
+    /// it names is scanned, and every local branch the remote lacks when that
+    /// can't be told.
     #[test]
-    fn a_push_after_a_part_that_moves_branches_scans_every_local_branch() {
+    fn a_push_after_a_part_that_moves_branches_scans_what_it_can_add() {
         let (dir, repo) = repo_with_leak();
         let wt = tempfile::tempdir().unwrap();
         let wt2 = wt.path().join("wt2");
@@ -28264,6 +28265,12 @@ mod secret_guard_tests {
             "git branch -f main leak && git push origin main",
             "git pull . leak && git push origin main",
             "git co leak && git push origin HEAD",
+            "git checkout $B && git push origin HEAD",
+            "git switch - && git push origin HEAD",
+            "git merge @{u}; git push origin main",
+            "git rebase --continue && git push",
+            "git rebase --exec 'git merge leak' main && git push",
+            "git branch tmp leak; git checkout tmp; git push origin tmp",
             "bash -c 'git checkout leak' && git push origin HEAD",
             "git merge leak && gh pr create --fill",
             "for b in 1 2; do git push origin main; git merge leak; done",
@@ -28281,6 +28288,20 @@ mod secret_guard_tests {
         git(&wt2, &["checkout", "-q", "--detach"]);
         repo.find_branch("leak", git2::BranchType::Local).unwrap().delete().unwrap();
         assert_finds_leak(dir.path(), &["cd ../wt2 && git push origin HEAD:main", &format!("cd {there} && git push origin HEAD:main")]);
+    }
+
+    /// A bare push goes to the upstream of the branch switched to: what that
+    /// remote lacks is scanned, whatever the first branch's remote holds.
+    #[test]
+    fn a_bare_push_after_a_switch_reads_that_branchs_own_remote() {
+        let (dir, repo) = repo_with_leak();
+        let root = repo.head().unwrap().target().unwrap();
+        let leak = repo.revparse_single("leak").unwrap().id();
+        repo.reference("refs/remotes/origin/leak", leak, true, "test").unwrap();
+        assert_clean(dir.path(), &["git checkout leak && git push"]);
+        track(&repo, "leak", "fork", root);
+        assert_finds_leak(dir.path(), &["git checkout leak && git push"]);
+        assert_clean(dir.path(), &["git checkout leak && git push origin leak"]);
     }
 
     /// Commits another remote is about to bring in, a folder only the shell
@@ -28301,8 +28322,11 @@ mod secret_guard_tests {
             assert!(typed(dir.path(), c).1, "{c}");
         }
         // What the remote pushed to sends back is on it already.
-        repo.find_branch("leak", git2::BranchType::Local).unwrap().delete().unwrap();
-        assert_clean(dir.path(), &["git pull && git push", "git pull --rebase origin main && git push origin main", "git fetch && git rebase origin/main && git push"]);
+        assert_clean(dir.path(), &["git pull --rebase origin main && git push origin main", "git fetch && git rebase origin/main && git push"]);
+        // Without a remote upstream, a pull may merge any local branch.
+        assert_clean(dir.path(), &["git pull && git push"]);
+        repo.find_branch("main", git2::BranchType::Local).unwrap().set_upstream(None).unwrap();
+        assert_finds_leak(dir.path(), &["git pull && git push origin main"]);
     }
 
     /// The commit that ends a merge in progress brings the merged branch in.
@@ -28384,6 +28408,10 @@ mod secret_guard_tests {
             "git tag -a v2 -m \"a release\" && git push origin v2",
             "git tag v2 && git push origin feat v2",
             "git stash && git push && git stash pop",
+            "git rebase main && git push --force-with-lease origin feat",
+            "git merge main -q && git push origin feat",
+            "git reset --soft HEAD~1 && git commit -m x && git push -f origin feat",
+            "git checkout main && git pull origin main && git push origin main",
             "git push origin feat && git checkout main && git merge feat",
             "git push origin feat 2> err.log",
             "git push origin feat > push.log 2>&1",

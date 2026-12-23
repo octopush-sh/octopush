@@ -1974,22 +1974,15 @@ fn ref_tips(repo: &Repository, glob: &str, budget: &mut Budget) -> Vec<Oid> {
 }
 
 /// The commits `word`, a word of a git command, may stand for: a revision,
-/// both sides of a range or of a fetch's refspec, or the branch
-/// `git checkout topic` starts from another remote's `topic`.
+/// both sides of a range, or the branch `git checkout topic` starts from a
+/// remote's `topic`. Empty when it doesn't resolve.
 fn named_commits(repo: &Repository, word: &str) -> Vec<Oid> {
-    let mut out = Vec::new();
-    for name in word.trim_start_matches('+').split(':').filter(|n| !n.is_empty()) {
-        if let Ok(spec) = repo.revparse(name) {
-            out.extend([spec.from(), spec.to()].into_iter().flatten().filter_map(|o| Some(o.peel_to_commit().ok()?.id())));
-            continue;
-        }
-        let Ok(remotes) = repo.remotes() else { continue };
-        for remote in remotes.iter().filter_map(|r| r.ok().flatten()) {
-            let there = repo.find_reference(&format!("refs/remotes/{remote}/{name}")).ok();
-            out.extend(there.and_then(|r| Some(r.peel_to_commit().ok()?.id())));
-        }
+    if let Ok(spec) = repo.revparse(word) {
+        return [spec.from(), spec.to()].into_iter().flatten().filter_map(|o| Some(o.peel_to_commit().ok()?.id())).collect();
     }
-    out
+    let Ok(remotes) = repo.remotes() else { return Vec::new() };
+    let there = remotes.iter().filter_map(|r| r.ok().flatten()).filter_map(|r| repo.find_reference(&format!("refs/remotes/{r}/{word}")).ok());
+    there.filter_map(|r| Some(r.peel_to_commit().ok()?.id())).collect()
 }
 
 /// The remote `branch`'s upstream is on, when that remote was ever fetched.
@@ -2043,11 +2036,8 @@ fn push_source(repo: &Repository, t: &PushTarget, before: &Before, budget: &mut 
         return Source::Commits(vec![c.id()]);
     }
     let name = name.strip_prefix("refs/tags/").unwrap_or(name);
-    match before.made.iter().rev().find(|(made, _)| made == name) {
-        // Its start is one of the words `named_commits` reads.
-        Some(_) => Source::Head,
-        None => Source::Unknown,
-    }
+    // Where it starts, when that isn't HEAD, is one of `before.names`.
+    if before.made.iter().any(|made| made == name) { Source::Head } else { Source::Unknown }
 }
 
 /// The commits a `git push` typed in Talk's shell would send (#819), to the
@@ -2057,10 +2047,11 @@ fn push_source(repo: &Repository, t: &PushTarget, before: &Before, budget: &mut 
 /// The command is read before it runs, so a named source may not yet be what
 /// is pushed (#1887). Each push scans its source, against the destination's
 /// own ref, and with a named source HEAD too, against everything that remote
-/// is known to hold. When a part before the push can move a branch, switch
-/// to another or change folder (`left`: to one that may be any checkout),
-/// every local branch is scanned against the same. A source that can't be
-/// told, or doesn't resolve, stands for every local branch and tag. A remote
+/// is known to hold. A part before the push that merges, switches to or
+/// resets to something can only add the commits it names, so those are
+/// scanned against the same; every local branch is when they can't be told,
+/// or when the shell may be in another checkout (`left`). A source that can't
+/// be told, or doesn't resolve, stands for every local branch and tag. A remote
 /// with no remote-tracking ref (a URL, a path, a remote never fetched) is
 /// taken to hold nothing: every commit is new to it. Commits a part before
 /// the push brings in from another remote can't be read yet, so they make
@@ -2070,7 +2061,7 @@ fn shell_push_files(path: &Path, plan: &ShellPlan, left: bool) -> AppResult<Coll
     let before = &plan.before;
     let mut budget = Budget::new();
     let mut merging = Vec::new();
-    if plan.commit.is_some() || before.moves {
+    if plan.commit.is_some() || *before != Before::default() {
         // A merge in progress: the commit that ends it brings these in.
         let read = repo.mergehead_foreach(|oid| {
             merging.push(*oid);
@@ -2082,11 +2073,17 @@ fn shell_push_files(path: &Path, plan: &ShellPlan, left: bool) -> AppResult<Coll
     }
     let repo = repo;
     let head = head_commit(&repo)?;
-    let own = head_branch(&repo).and_then(|b| upstream_remote(&repo, &b)).unwrap_or_else(|| PUSH_REMOTE.into());
-    let named: Vec<Vec<Oid>> = before.names.iter().map(|n| named_commits(&repo, n)).collect();
-    let started = |start: &Option<String>| start.as_ref().is_none_or(|s| !named_commits(&repo, s).is_empty());
-    let moves = left || before.moves || !before.made.iter().all(|(_, start)| started(start));
-    let mut others: Vec<Oid> = named.into_iter().flatten().chain(merging).collect();
+    let upstream = head_branch(&repo).and_then(|b| upstream_remote(&repo, &b));
+    // `@{u}` and `-` depend on the branch the command is on by then, and a
+    // bare pull without a remote upstream may merge a local branch.
+    let mut moves = left || before.moves || (upstream.is_none() && before.pulls.iter().any(String::is_empty));
+    let own = upstream.unwrap_or_else(|| PUSH_REMOTE.into());
+    let mut others = merging;
+    for name in &before.names {
+        let named = named_commits(&repo, name);
+        moves |= named.is_empty() || name.contains("@{");
+        others.extend(named);
+    }
     if moves {
         others.extend(ref_tips(&repo, "refs/heads/*", &mut budget));
     }
@@ -2133,14 +2130,12 @@ fn shell_push_files(path: &Path, plan: &ShellPlan, left: bool) -> AppResult<Coll
             _ if pr => {}
             _ => ranges.extend(head.map(|h| Range { base: base(h), tips: vec![h] })),
         }
-        if moves && bare {
+        if bare && !others.is_empty() {
             // The branch switched to may push to a remote of its own.
             for (branch, _) in repo.branches(Some(git2::BranchType::Local)).into_iter().flatten().flatten() {
-                let Some(name) = branch.name().ok().flatten() else { continue };
-                let theirs = upstream_remote(&repo, name).filter(|r| r != remote).and_then(|r| held_by(&repo, &r));
-                if let (Some(base), Ok(tip)) = (theirs, branch.get().peel_to_commit()) {
-                    ranges.push(Range { base, tips: vec![tip.id()] });
-                }
+                let Some(tip) = branch.get().peel_to_commit().ok().map(|c| c.id()).filter(|t| others.contains(t)) else { continue };
+                let theirs = branch.name().ok().flatten().and_then(|b| upstream_remote(&repo, b)).filter(|r| r != remote);
+                ranges.extend(theirs.and_then(|r| held_by(&repo, &r)).map(|base| Range { base, tips: vec![tip] }));
             }
         }
         if !remotes.insert(remote.to_string()) {
@@ -2290,14 +2285,17 @@ pub struct ShellPlan {
 /// push sends: the scan reads the repository before any of them runs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Before {
-    /// One can move a branch or switch to another (`merge`, `checkout`,
-    /// `rebase`, `reset`…): what is sent may be any local branch's.
-    pub moves: bool,
-    /// The words those parts name commits with (`merge topic`).
+    /// The words that name what one merges, switches to, resets to or starts
+    /// a branch at (`merge topic`): those commits may be sent too. When one
+    /// doesn't resolve, any local branch may be.
     pub names: Vec<String>,
-    /// Branches and tags made at HEAD, or at the revision named with them:
+    /// One moves a branch or switches to another without naming it in a way
+    /// the scan follows (`rebase --continue`, an alias): what is sent may be
+    /// any local branch's.
+    pub moves: bool,
+    /// Branches and tags it makes, at HEAD or at one of `names`:
     /// `checkout -b topic`, `tag v1 a1b2c3`.
-    pub made: Vec<(String, Option<String>)>,
+    pub made: Vec<String>,
     /// Folders gone into (`cd`, `git -C`), from the workspace.
     pub dirs: Vec<PathBuf>,
     /// Remotes commits are brought in from (`pull fork main`), `""` for the
@@ -2490,6 +2488,11 @@ const KEEPS_BRANCHES: [&str; 41] = [
     "show", "show-ref", "stage", "status", "submodule", "var", "version", "whatchanged",
 ];
 
+/// Git subcommands that give a branch, or HEAD, only commits it had and those
+/// of what they name.
+const MOVES_TO_NAMED: [&str; 10] =
+    ["branch", "checkout", "cherry-pick", "merge", "rebase", "reset", "revert", "switch", "symbolic-ref", "update-ref"];
+
 /// Whether `git <sub> <args>` leaves every branch, and the one HEAD is on,
 /// where they were. A name it doesn't know, such as an alias, may not.
 fn keeps_branches(sub: &str, args: &[&str]) -> bool {
@@ -2654,11 +2657,12 @@ impl Moves {
             if sub == "fetch" && !refs.iter().any(|r| r.contains(':')) {
                 before.fetched = true;
                 self.fetches.push(from);
-                return;
+            } else if from == "." {
+                // Local branches, by the source of each refspec.
+                before.names.extend(refs.iter().map(|r| r.trim_start_matches('+').split(':').next().unwrap_or(r).to_string()));
+            } else {
+                before.pulls.push(from);
             }
-            before.moves = true;
-            before.names.extend(refs);
-            before.pulls.push(from);
             return;
         }
         if keeps_branches(sub, args) {
@@ -2667,19 +2671,21 @@ impl Moves {
         }
         before.unread |= sub == "am" || fed;
         if let Some((name, start)) = made_branch(sub, args) {
-            before.names.extend(start.clone());
-            before.made.push((name, start));
+            before.names.extend(start);
+            before.made.push(name);
             return;
         }
-        before.moves = true;
+        let mut named = false;
         for a in args {
             let name = if a.starts_with('-') { a.split_once('=').map_or("", |(_, v)| v) } else { a };
-            if name == "FETCH_HEAD" {
+            named |= !name.is_empty();
+            if name == "FETCH_HEAD" && !self.fetches.is_empty() {
                 before.pulls.append(&mut self.fetches);
             } else if !name.is_empty() {
                 before.names.push(name.to_string());
             }
         }
+        before.moves |= !named || args.contains(&"-") || !MOVES_TO_NAMED.contains(&sub);
     }
 }
 
