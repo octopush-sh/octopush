@@ -576,6 +576,71 @@ fn stream_json_refused_settings_name_the_setting() {
     assert!(!is_settings_refused(outcome.error.as_deref().unwrap_or_default()), "[{fx}]");
 }
 
+const SKILL_PROMPT_VERSION: &str = "2.1.346";
+const SKILL_PROMPT_REL: &str = "stream-json/skill-prompt-failed.jsonl";
+const SKILL_PROMPT_STDERR_REL: &str = "stream-json/skill-prompt-failed.stderr.txt";
+const SKILL_PROMPT_SKILL_REL: &str = "skills/release-notes/SKILL.md";
+
+#[test]
+fn stream_json_a_skill_that_cant_build_its_prompt_is_named() {
+    use crate::orchestrator::cli_runner::{
+        apply_plan_limit, apply_sign_in_expired, is_settings_refused, is_skill_prompt_failed, SKILL_PROMPT_FAILED,
+    };
+    // Synthetic (see the 2.1.346 README): since 2.1.346 `claude -p` exits 1
+    // when a skill or custom command can't build its prompt.
+    let rec = synthesized(SKILL_PROMPT_VERSION);
+    let fx = rec.label(SKILL_PROMPT_REL);
+    let events = rec.jsonl(SKILL_PROMPT_REL);
+    let r = result_event(&fx, &events).clone();
+    for f in ["subtype", "is_error", "errors.0", "session_id"] {
+        require(&fx, &r, f);
+    }
+    assert_eq!(require_u64(&fx, &r, "num_turns"), 0, "[{fx}] stops before any turn");
+    // The skill does run a shell command as it loads.
+    let skill = rec.label(SKILL_PROMPT_SKILL_REL);
+    let commands = crate::repo_hooks::parse_skill_shell(&rec.text(SKILL_PROMPT_SKILL_REL));
+    assert_eq!(commands, ["git describe --tags --abbrev=0"], "[{skill}]");
+
+    let stderr = rec.text(SKILL_PROMPT_STDERR_REL);
+    let line = serde_json::to_string(&r).unwrap();
+    let first = "The skill /release-notes couldn't build its prompt: its shell command failed. \
+                 Fix the skill in .claude/skills (or ask the repo's owner), then re-run.";
+    // From `errors`, with or without stderr.
+    for err_text in [stderr.as_str(), ""] {
+        let outcome = parse_cli_result(&line, false, ArtifactKind::Diff, err_text)
+            .unwrap_or_else(|e| panic!("[{fx}] parse_cli_result rejected the result event: {e}"));
+        assert_eq!(outcome.status, StageStatus::Failed, "[{fx}]");
+        let err = outcome.error.clone().unwrap_or_default();
+        assert_eq!(err.lines().next(), Some(first), "[{fx}] {err}");
+        assert_eq!(err.lines().nth(1), Some(SKILL_PROMPT_FAILED), "[{fx}] {err}");
+        assert!(is_skill_prompt_failed(&err) && !is_settings_refused(&err), "[{fx}] {err}");
+        assert!(err.contains("git describe --tags --abbrev=0"), "[{fx}] Claude Code's own line is kept: {err}");
+        assert!(!err.contains("error_during_execution"), "[{fx}] not the generic stop: {err}");
+        assert_eq!(outcome.session_id, None, "[{fx}] no turn ran: nothing to resume");
+        assert!(outcome.artifact.text.is_empty(), "[{fx}]");
+        assert!(!crate::fleet_status::is_transient_halt(Some(&err)), "[{fx}] a retry meets the same skill");
+        // A plan limit or an expired sign-in never takes it over.
+        let fed = plan_watch(&synthesized("2.1.340").jsonl(SIGN_IN_REL));
+        let after = apply_sign_in_expired(apply_plan_limit(outcome.clone(), &fed), &fed);
+        assert_eq!(after.error, outcome.error, "[{fx}] keeps its own cause");
+    }
+    // The stderr tail rides along.
+    let err = parse_cli_result(&line, false, ArtifactKind::Diff, &stderr).unwrap().error.unwrap();
+    assert!(err.contains("— stderr —\nError: /release-notes: shell command failed"), "[{fx}] {err}");
+    // stderr alone (no `errors` field) still names it.
+    let mut bare = r.clone();
+    bare.as_object_mut().unwrap().remove("errors");
+    let bare = serde_json::to_string(&bare).unwrap();
+    let err = parse_cli_result(&bare, false, ArtifactKind::Diff, &stderr).unwrap().error.unwrap();
+    assert!(is_skill_prompt_failed(&err), "[{fx}] {err}");
+    assert!(err.starts_with("The skill or command /release-notes couldn't build its prompt: its shell command failed."), "[{fx}] {err}");
+    // With neither, it is an ordinary exit 1 on the generic path.
+    let outcome = parse_cli_result(&bare, false, ArtifactKind::Diff, "").unwrap();
+    let err = outcome.error.unwrap();
+    assert!(!is_skill_prompt_failed(&err) && err.starts_with("claude stopped early"), "[{fx}] {err}");
+    assert!(outcome.session_id.is_some(), "[{fx}]");
+}
+
 const THRASH_REL: &str = "stream-json/autocompact-thrashing.jsonl";
 
 /// A thrash result line (synthetic, see the 2.1.335 README) through

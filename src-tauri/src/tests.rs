@@ -7197,6 +7197,95 @@ mod orchestrator_tests {
         assert!(!crate::fleet_status::is_transient_halt(stage.error.as_deref()), "never a transient wait");
     }
 
+    #[tokio::test]
+    async fn a_skill_that_cant_build_its_prompt_halts_without_escalating() {
+        // #1669: the prompt never builds, on any model, so neither an
+        // escalation nor a retry runs, and no session ran to resume.
+        use crate::orchestrator::cli_runner::is_skill_prompt_failed;
+        let line = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,
+            "session_id":"sess-skill","total_cost_usd":0,
+            "errors":["Skill /release-notes could not build its prompt: shell command `git describe` exited with code 128"]}"#;
+        let (db, run) = esc_run(None, Some("strong-m"), None);
+        let calls = Arc::new(Mutex::new(0));
+        let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let orch = Orchestrator::new_with_runner(
+            Arc::clone(&db), sink, Box::new(DeferredRunner { line, exit_success: false, calls: Arc::clone(&calls) }));
+        let status = orch.run_to_pause(&run).await.unwrap();
+        assert_eq!(status, RunStatus::Paused);
+        assert_eq!(*calls.lock(), 1, "no escalation and no retry");
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert_eq!(stage.status, "failed");
+        assert!(!stage.escalated);
+        assert!(stage.error.as_deref().is_some_and(is_skill_prompt_failed), "{:?}", stage.error);
+        assert_eq!(stage.session_id, None, "no turn ran: nothing to resume");
+        let log = db.lock().list_stage_log(&stage.id).unwrap();
+        assert!(
+            log.iter().any(|e| e.contains(
+                "Stage halted — The skill /release-notes couldn't build its prompt: its shell command failed. \
+                 Fix the skill in .claude/skills (or ask the repo's owner), then re-run."
+            )),
+            "{log:?}"
+        );
+        assert!(!crate::fleet_status::is_transient_halt(stage.error.as_deref()), "never a transient wait");
+    }
+
+    #[test]
+    fn try_escalate_refuses_a_skill_that_cant_build_its_prompt() {
+        let (db, run) = esc_run(None, Some("strong-m"), None);
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        let error = "The command /ship couldn't build its prompt. Fix the command in .claude/commands (or ask the \
+                     repo's owner), then re-run.\n(halt: skill_prompt_failed)";
+        db.lock().fail_run_stage(&stage.id, error).unwrap();
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert!(!orch_for(&db).try_escalate(&run, &stage).unwrap(), "a stronger model gets the same prompt");
+        let reloaded = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert!(!reloaded.escalated && reloaded.status == "failed");
+    }
+
+    #[test]
+    fn a_skill_prompt_failure_is_read_only_on_a_stop_before_any_turn() {
+        use crate::orchestrator::cli_runner::{is_budget_stop, is_skill_prompt_failed, parse_cli_result};
+        let stop = |errors: &str, turns: u64| {
+            format!(
+                r#"{{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":{turns},
+                "session_id":"s","total_cost_usd":0,"errors":{errors}}}"#
+            )
+        };
+        // A plain exit 1 with no turns keeps the generic path and its session.
+        let plain = parse_cli_result(&stop("[]", 0), false, ArtifactKind::Diff, "Error: boom").unwrap();
+        let err = plain.error.as_deref().unwrap();
+        assert!(!is_skill_prompt_failed(err) && err.starts_with("claude stopped early"), "{err}");
+        assert_eq!(plain.session_id.as_deref(), Some("s"));
+        // Nor does a shell command that names no skill or command, or a hook.
+        for stderr in ["Error: shell command `false` exited with code 1", "Error: hook command failed"] {
+            let out = parse_cli_result(&stop("[]", 0), false, ArtifactKind::Diff, stderr).unwrap();
+            assert!(!is_skill_prompt_failed(out.error.as_deref().unwrap()), "{stderr}");
+        }
+        // A stage that ran turns keeps its own error, whatever it says.
+        let named = r#"["Skill /x could not build its prompt"]"#;
+        let ran = parse_cli_result(&stop(named, 3), false, ArtifactKind::Diff, "").unwrap();
+        assert!(!is_skill_prompt_failed(ran.error.as_deref().unwrap()));
+        // A budget stop keeps its cause.
+        let budget = r#"{"type":"result","subtype":"error_max_budget_usd","is_error":true,"num_turns":0,"total_cost_usd":1.0}"#;
+        let err = parse_cli_result(budget, false, ArtifactKind::Diff, "Error: /x: shell command failed").unwrap().error.unwrap();
+        assert!(is_budget_stop(&err) && !is_skill_prompt_failed(&err), "{err}");
+        // From stderr alone: a line that starts with `/name`.
+        let out = parse_cli_result(&stop("[]", 0), false, ArtifactKind::Diff, "Error: /lint-fix: shell command failed (exit code 2)").unwrap();
+        let err = out.error.as_deref().unwrap();
+        assert!(is_skill_prompt_failed(err), "{err}");
+        assert!(err.starts_with(
+            "The skill or command /lint-fix couldn't build its prompt: its shell command failed. \
+             Fix it in .claude/skills or .claude/commands (or ask the repo's owner), then re-run.\n"
+        ), "{err}");
+        assert_eq!(out.session_id, None);
+        // A custom command with a quoted name and no shell wording.
+        let quoted = r#"["Failed to expand the prompt of custom command \"ship\""]"#;
+        let err = parse_cli_result(&stop(quoted, 0), true, ArtifactKind::Diff, "").unwrap().error.unwrap();
+        assert!(err.starts_with(
+            "The command /ship couldn't build its prompt. Fix the command in .claude/commands (or ask the repo's owner), then re-run.\n"
+        ), "{err}");
+    }
+
     #[test]
     fn thrash_files_keep_only_the_paths_each_once() {
         use crate::orchestrator::cli_runner::{compaction_thrash_line, thrash_files};
