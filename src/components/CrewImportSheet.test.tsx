@@ -87,7 +87,8 @@ describe("CrewImportSheet", () => {
   });
 
   it("shows beside the verdict which stages their author lets run side by side (#1944)", async () => {
-    previewMock.mockResolvedValue({ ...GOOD, stages: GOOD.stages.map((s) => ({ ...s, parallelSafe: s.position === 1 })) });
+    // Plan can't write, so its mark changes nothing and isn't shown.
+    previewMock.mockResolvedValue({ ...GOOD, stages: GOOD.stages.map((s) => ({ ...s, parallelSafe: s.position < 2 })) });
     useCrewImportStore.getState().show("{crew}", null);
     render(<CrewImportHost />);
     const said = await screen.findAllByTestId("crew-stage-side-by-side");

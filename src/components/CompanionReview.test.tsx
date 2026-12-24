@@ -121,6 +121,11 @@ describe("CompanionReview", () => {
     };
     act(() => useChangedBy.setState({ dataByWs: { w1: { key: "k", data: { snapshots: {}, trailers: {}, crew: true, lastTouch } } } }));
     expect(line()).toHaveTextContent("implement ran tests ✓ 41s · lint — claimed, not re-run since the last edit");
+    expect(line()).not.toHaveTextContent("side by side");
+    // Another stage was writing meanwhile (#1944).
+    const beside = { ...lastTouch, beside: "docs (stage 4)" };
+    act(() => useChangedBy.setState({ dataByWs: { w1: { key: "k2", data: { snapshots: {}, trailers: {}, crew: true, lastTouch: beside } } } }));
+    expect(line()).toHaveTextContent(/since the last edit · side by side with docs \(stage 4\)$/);
     act(() => resetChangedBy());
   });
 

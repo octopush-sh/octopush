@@ -56,9 +56,22 @@ describe("RunControlBar", () => {
     rerender(bar(halted({ coWriters })));
     expect(screen.queryByRole("button", { name: "Discard changes" })).not.toBeInTheDocument();
     expect(screen.getByText(/Discard isn't offered: Build the API \(stage 3\) and docs \(stage 4\) worked in the same worktree/)).toBeInTheDocument();
-    // One that stopped before it started has only an older attempt's baseline.
-    rerender(bar(halted({ startedAt: null })));
-    expect(screen.queryByText(/Discard/)).not.toBeInTheDocument();
+    // The reason is there without a baseline too, and nothing to say without either.
+    rerender(bar(halted({ coWriters, baselineCommit: null })));
+    expect(screen.getByText(/Discard isn't offered: Build the API/)).toBeInTheDocument();
+    for (const over of [{ baselineCommit: null }, { startedAt: null, coWriters }]) {
+      rerender(bar(halted(over)));
+      expect(screen.queryByText(/Discard/)).not.toBeInTheDocument();
+    }
+  });
+
+  it("a gate's evidence says which stages were writing meanwhile, not those that came after (#1944)", () => {
+    const evidence = { checks: [{ class: "test" as const, command: "npm test", result: "passed" as const, ms: 41_000, beforeEdit: false }], unbacked: [] };
+    const coWriters = [{ stageId: "b", position: 2, name: "Build the API", beside: true }, { stageId: "c", position: 3, name: "docs", beside: false }];
+    const { container } = render(
+      <RunControlBar run={run("paused")} blockedStage={stage({ evidence, coWriters })} loopTargetRole={null} loopState={null} {...handlers()} />,
+    );
+    expect(container.querySelector('[data-tour="direct-gate-evidence"]')).toHaveTextContent(/tests ✓ 41s · side by side with Build the API \(stage 3\)$/);
   });
 
   it("running: renders nothing — pause / stop / abort live in the run header", () => {

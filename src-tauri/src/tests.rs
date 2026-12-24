@@ -3885,6 +3885,7 @@ mod runner_helpers_tests {
             worktree_diff: None,
             history: None,
             concurrent_work: None,
+            side_by_side: None,
             review_rubric: None,
         }
     }
@@ -4027,6 +4028,7 @@ mod runner_helpers_tests {
             worktree_diff: None,
             history: None,
             concurrent_work: None,
+            side_by_side: None,
             review_rubric: None,
         };
         let s = user_input_for("implement", "Add a dark-mode toggle", &input, None);
@@ -4198,6 +4200,7 @@ mod runner_helpers_tests {
             worktree_diff: None,
             history: None,
             concurrent_work: None,
+            side_by_side: None,
             review_rubric: None,
         };
         let s = user_input_for("code_review", "T", &input, None);

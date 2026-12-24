@@ -282,6 +282,16 @@ describe("stages at work side by side (#1944)", () => {
     expect(changedByTitle(a)).toContain("B (stage 3) worked in the same worktree at the same time, so the change may come from there.");
   });
 
+  it("carries the sibling with the last touch's evidence, and nothing when it ran alone", () => {
+    const evidence = { checks: [], unbacked: [{ class: "test" as const, state: "not_run" as const }] };
+    const last = (coWriters: ReturnType<typeof co>) =>
+      lastTouchEvidence(runSnapshots(detail([
+        stage({ id: "a", position: 1, role: "implement", finishedAt: "2026-12-01T11:00:00Z", diffSnapshot: both, evidence, coWriters }),
+      ]), {}, ROLES));
+    expect(last(co("b", 2))).toEqual({ stage: "implement", evidence, beside: "B (stage 3)" });
+    expect(last(co("b", 2, false))).toEqual({ stage: "implement", evidence });
+  });
+
   it("reads an archived attempt's own record, and says nothing of a stage that only ran after", () => {
     const d = detail([
       stage({ id: "a", position: 1, role: "implement", finishedAt: "2026-12-01T12:00:00Z", diffSnapshot: both, coWriters: co("b", 2, false) }),

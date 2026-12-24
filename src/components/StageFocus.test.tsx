@@ -957,4 +957,16 @@ describe("StageFocus: a stage that ran beside another (#1944)", () => {
     rerender(at({ status: "done", coWriters: [{ ...coWriters[0], beside: false }] }));
     expect(screen.queryByText(/side by side/)).not.toBeInTheDocument();
   });
+
+  it("says it of the attempt on screen: an archived one has its own record", async () => {
+    vi.mocked(ipc.listStageIterations).mockResolvedValueOnce([
+      { id: "i1", runId: "r1", stageId: "st1", iteration: 1, role: "implement", agentModel: "m", status: "done", artifact: null, error: null,
+        costUsd: 0, inputTokens: 0, outputTokens: 0, closingFeedback: null, createdAt: "t", diffSnapshot: null, coWriters },
+    ]);
+    render(<StageFocus stage={{ ...baseStage, status: "done", startedAt: "t", coWriters: [] }} workspacePath="/tmp" />);
+    const previous = await screen.findByRole("button", { name: "Previous attempt" });
+    expect(screen.queryByText(note)).not.toBeInTheDocument();
+    fireEvent.click(previous);
+    expect(screen.getByText(note)).toBeInTheDocument();
+  });
 });

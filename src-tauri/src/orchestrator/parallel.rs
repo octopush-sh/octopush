@@ -12,9 +12,10 @@
 //!
 //! What overlapped is recorded on each stage's row ([`CoWriter`]) as the
 //! batch starts, never worked out from the graph afterwards: a stage may have
-//! been edited, re-run or escalated onto another model since.
+//! been edited, re-run or escalated onto another model since. Only a halted
+//! stage from before the record was kept goes by its times ([`by_time`]).
 
-use crate::db::RunStageRow;
+use crate::db::{Db, RunStageRow};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -25,7 +26,7 @@ use std::collections::HashSet;
 pub struct CoWriter {
     pub stage_id: String,
     pub position: i64,
-    /// Its custom name, else its role.
+    /// Its custom name on one line, else its role.
     pub name: String,
     /// It ran at the same time. False: it ran after the attempt had ended.
     pub beside: bool,
@@ -33,14 +34,44 @@ pub struct CoWriter {
 
 impl CoWriter {
     pub fn new(s: &RunStageRow, beside: bool) -> Self {
-        let custom = s.custom_name.as_deref().map(str::trim).filter(|n| !n.is_empty());
-        Self {
-            stage_id: s.id.clone(),
-            position: s.position,
-            name: custom.map(str::to_string).unwrap_or_else(|| s.role.replace('_', " ")),
-            beside,
-        }
+        // It goes in a sibling's prompt: a line break must not start a new one.
+        let custom = s.custom_name.as_deref().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
+        let name = if custom.is_empty() { s.role.replace('_', " ") } else { custom };
+        Self { stage_id: s.id.clone(), position: s.position, name, beside }
     }
+}
+
+/// Whether `s` can't change the worktree: [`super::stage_read_only`] on its
+/// EFFECTIVE model (escalation applied), the one `Orchestrator::is_codex_cli`
+/// uses, so an escalated stage isn't classed on a dialect it no longer runs.
+pub(crate) fn read_only(db: &Db, s: &RunStageRow) -> bool {
+    use super::cli_runner::{dialect_for_model, CliDialect};
+    let model = super::Orchestrator::effective_model(s);
+    // The role matters only for a Codex CLI stage; skip the lookup otherwise.
+    let needs_role = s.substrate == "cli" && dialect_for_model(model) == CliDialect::Codex;
+    let role = if needs_role { db.get_role(&s.role).ok().flatten() } else { None };
+    super::stage_read_only(&s.substrate, model, s.tools.as_deref(), role.as_ref())
+}
+
+/// The co-writers of `s`, whose row is from before they were recorded: every
+/// other of the run's `stages` that can write and was still at work after `s`
+/// started, by the times on the rows. One reset since goes by when its last
+/// attempt was archived.
+pub(crate) fn by_time(db: &Db, stages: &[RunStageRow], s: &RunStageRow) -> Vec<CoWriter> {
+    let Some(began) = s.started_at.as_deref() else { return Vec::new() };
+    let after = |end: &str| end > began;
+    stages
+        .iter()
+        .filter(|w| w.id != s.id && !read_only(db, w))
+        .filter(|w| match (&w.started_at, &w.finished_at) {
+            (Some(_), end) => end.as_deref().is_none_or(after),
+            (None, _) => db.last_attempt_archived_at(&w.id).as_deref().is_some_and(after),
+        })
+        .map(|w| {
+            let overlapped = |start: &str| s.finished_at.as_deref().is_none_or(|end| start < end);
+            CoWriter::new(w, w.started_at.as_deref().is_some_and(overlapped))
+        })
+        .collect()
 }
 
 /// How a ready stage may share the worktree.
@@ -152,20 +183,24 @@ pub fn commit_notice(before: &str, after: &str, co: &[&CoWriter]) -> String {
 }
 
 /// The positions a loop-back from the review at `review` to `target` leaves
-/// alone, in an authored graph: the stages that feed the review from beside
-/// the target's branch, when the target or one of them is marked. Their
-/// author said they don't depend on each other, so sending one back never
-/// restarts the other. Empty without a mark. Pure.
-pub fn spared_by_loop(stages: &[RunStageRow], target: i64, review: i64) -> HashSet<i64> {
-    let feeds = super::ancestors_of(stages, review);
+/// alone, in an authored graph: of the stages that feed the review from
+/// beside the target's branch, each one whose author, or the target's, said
+/// that the two don't clash. `marked` holds the positions in [`Lane::Marked`],
+/// so a mark on any other stage counts for nothing. One that is fed by a
+/// stage that restarts restarts with it: its input changed. Pure.
+pub fn spared_by_loop(stages: &[RunStageRow], target: i64, review: i64, marked: &HashSet<i64>) -> HashSet<i64> {
     let branch: HashSet<i64> = super::downstream_of(stages, target).iter().map(|s| s.position).collect();
-    let marked = |p: i64| stages.iter().any(|s| s.position == p && s.parallel_safe);
-    let apart: HashSet<i64> = feeds.into_iter().filter(|p| *p > target && !branch.contains(p)).collect();
-    if marked(target) || apart.iter().any(|p| marked(*p)) {
-        apart
-    } else {
-        HashSet::new()
+    let mut apart: Vec<i64> =
+        super::ancestors_of(stages, review).into_iter().filter(|p| *p > target && !branch.contains(p)).collect();
+    apart.sort_unstable();
+    let (mut spared, mut restarts) = (HashSet::new(), HashSet::new());
+    for p in apart {
+        let fed_anew = !super::ancestors_of(stages, p).is_disjoint(&restarts);
+        let kept = !fed_anew && (marked.contains(&target) || marked.contains(&p));
+        let set = if kept { &mut spared } else { &mut restarts };
+        set.insert(p);
     }
+    spared
 }
 
 #[cfg(test)]

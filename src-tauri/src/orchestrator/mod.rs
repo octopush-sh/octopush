@@ -858,8 +858,10 @@ impl Orchestrator {
         // full-contiguous reset — every stage in the window is on the path.
         let authored = stages.iter().any(|s| !s.parents.is_empty());
         let on_path = if authored { Some(ancestors_of(&stages, review.position)) } else { None };
-        // A marked sibling of the target keeps its finished work (#1944).
-        let spared = if authored { parallel::spared_by_loop(&stages, target_pos, review.position) } else { Default::default() };
+        // Siblings said not to clash with the target keep their finished
+        // work (#1944).
+        let marked = stages.iter().filter(|s| self.lane(s).0 == parallel::Lane::Marked).map(|s| s.position).collect();
+        let spared = if authored { parallel::spared_by_loop(&stages, target_pos, review.position, &marked) } else { Default::default() };
         for s in &stages {
             let in_window = s.position >= target_pos && s.position <= review.position && !spared.contains(&s.position);
             let feeds_review = match &on_path {
@@ -1494,15 +1496,13 @@ impl Orchestrator {
             input.concurrent_work = self.concurrent_work_note(run);
         }
         // Other stages writing beside this one, when it can write too
-        // (#1944): only a marked stage's batch has them.
+        // (#1944): only a marked stage's batch has them. The note goes with
+        // a session that is resumed too: it may have run alone before.
         let sharing = match self.stage_is_read_only(stage) {
             true => Vec::new(),
             false => parallel::beside(&stage.co_writers),
         };
-        if !sharing.is_empty() {
-            let notes = [input.concurrent_work.take(), Some(parallel::prompt_note(&sharing))];
-            input.concurrent_work = Some(notes.into_iter().flatten().collect::<Vec<_>>().join("\n"));
-        }
+        input.side_by_side = (!sharing.is_empty()).then(|| parallel::prompt_note(&sharing));
         // A review stage follows the repo's REVIEW.md from the default branch
         // (#1361), never the worktree's copy the crew may have edited.
         let rubric = self.review_rubric_for(run, &stage.role);
@@ -2162,7 +2162,7 @@ impl Orchestrator {
             .find(|s| s.position == position)
             .and_then(|s| self.attempt_history_digest(&s.id));
 
-        Ok(StageInput { breadcrumb, sections, refs_worktree, worktree_diff, history, concurrent_work: None, review_rubric: None })
+        Ok(StageInput { breadcrumb, sections, refs_worktree, worktree_diff, history, concurrent_work: None, side_by_side: None, review_rubric: None })
     }
 
     /// The REVIEW.md a `code_review` / `security_review` stage of `run`
@@ -2812,17 +2812,9 @@ impl Orchestrator {
             .is_some_and(|s| s.status == "failed" && s.error.as_deref().is_some_and(crate::orchestrator::cli_runner::is_plan_limit))
     }
 
-    /// [`stage_read_only`] for a run stage, judged on its EFFECTIVE model
-    /// (escalation applied) — the same model [`Self::is_codex_cli`] uses, so
-    /// an escalated stage isn't classed on a dialect it no longer runs.
+    /// [`parallel::read_only`] for a run stage.
     fn stage_is_read_only(&self, s: &crate::db::RunStageRow) -> bool {
-        use crate::orchestrator::cli_runner::{dialect_for_model, CliDialect};
-        let model = Self::effective_model(s);
-        // The role matters only for a Codex CLI stage; skip the lookup otherwise.
-        let needs_role = matches!(AgentSubstrate::from_db(&s.substrate), Some(AgentSubstrate::Cli))
-            && matches!(dialect_for_model(model), CliDialect::Codex);
-        let role = if needs_role { self.db.lock().get_role(&s.role).ok().flatten() } else { None };
-        stage_read_only(&s.substrate, model, s.tools.as_deref(), role.as_ref())
+        parallel::read_only(&self.db.lock(), s)
     }
 
     /// How `s` may share the worktree with other stages, and whether it is a

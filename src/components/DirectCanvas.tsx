@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactElement } from "react";
 import { Ban, CircleStop, Maximize2, Pause } from "lucide-react";
-import { useRunsStore } from "../stores/runsStore";
+import { toastRefusal, useRunsStore } from "../stores/runsStore";
 import { usePipelineStore } from "../stores/pipelineStore";
 import { beaconAnchor } from "../lib/beacon";
 import { DIRECT_CARD, iconButtonClass } from "../lib/directStyles";
@@ -415,7 +415,13 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
             if (blockedStage) void resolveGate(run.id, blockedStage.id, "send_back", { feedback: fb || undefined });
           }}
           onAnswerBlocker={(answers) => {
-            if (blockedStage) void answerBlocker(run.id, blockedStage.id, answers);
+            // Refused while a sibling is still at work (#1944), say: the
+            // answers stay in the form.
+            if (blockedStage)
+              void answerBlocker(run.id, blockedStage.id, answers).catch((e) => {
+                toastRefusal(e);
+                return refreshDetail(run.id).catch(() => {});
+              });
           }}
           onRunAgain={onRunAgain}
         />

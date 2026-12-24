@@ -214,7 +214,7 @@ export function CrewImportSheet({ text, origin }: { text: string; origin: string
                         >
                           {s.readOnly ? "read-only" : "writer"}
                         </span>
-                        {s.parallelSafe && (
+                        {s.parallelSafe && !s.readOnly && (
                           <span
                             className="shrink-0 text-[12px] text-octo-warning"
                             title="Its author says that what it writes doesn't clash with the stages beside it, so it may run while another one writes"

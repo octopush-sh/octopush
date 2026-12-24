@@ -22,11 +22,12 @@ export function sideBySideNote(s: { coWriters?: CoWriter[] }): string | null {
 }
 
 /** Discard on a halted stage: `offered`, or why it isn't (`why`, null when
- *  there is nothing to say: it never started, or has no baseline). */
+ *  there is nothing to say: it never started, or has no baseline and wrote
+ *  alone). */
 export function discardOffer(s: Pick<RunStage, "baselineCommit" | "startedAt" | "coWriters">): { offered: boolean; why: string | null } {
-  if (!s.baselineCommit || !s.startedAt) return { offered: false, why: null };
+  if (!s.startedAt) return { offered: false, why: null };
   const names = coWriterNames(s.coWriters ?? []);
-  if (!names) return { offered: true, why: null };
+  if (!names) return { offered: !!s.baselineCommit, why: null };
   return {
     offered: false,
     why: `Discard isn't offered: ${names} worked in the same worktree since this stage started, and it would delete that work too. Undo what you don't want in Review.`,

@@ -143,9 +143,6 @@ fn parse_co_writers(raw: Option<String>) -> Vec<crate::orchestrator::parallel::C
     raw.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()
 }
 
-fn co_writers_to_json(co: &[crate::orchestrator::parallel::CoWriter]) -> Option<String> {
-    (!co.is_empty()).then(|| serde_json::to_string(co).ok()).flatten()
-}
 
 /// A stage's MCP server names as stored: trimmed, sorted, each once; NULL
 /// when there are none.
@@ -937,8 +934,10 @@ impl Db {
         add_column_if_missing(&self.conn, "ALTER TABLE pipeline_stages ADD COLUMN parallel_safe INTEGER NOT NULL DEFAULT 0")?;
         add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN parallel_safe INTEGER NOT NULL DEFAULT 0")?;
         // #1944: the other stages that could write in the worktree since this
-        // stage's attempt began (JSON `parallel::CoWriter[]`), and the same
-        // for an archived attempt. NULL ⇒ none, or a row from before this.
+        // stage's attempt began (JSON `parallel::CoWriter[]`, `[]` for none),
+        // and the same for an archived attempt. NULL ⇒ a stage that hasn't
+        // started since its last reset, or a row from before this: a halted
+        // one then goes by the stages' times (`parallel::by_time`).
         add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN co_writers TEXT")?;
         add_column_if_missing(&self.conn, "ALTER TABLE stage_iterations ADD COLUMN co_writers TEXT")?;
         // The Routine that dispatched the run, stamped once at dispatch and
@@ -8173,7 +8172,8 @@ impl Db {
              FROM run_stages WHERE run_id = ?1 ORDER BY position",
         )?;
         let rows = stmt.query_map(params![run_id], |r| {
-            Ok(RunStageRow {
+            let co_writers: Option<String> = r.get(37)?;
+            Ok((co_writers.is_some(), RunStageRow {
                 id: r.get(0)?,
                 run_id: r.get(1)?,
                 position: r.get(2)?,
@@ -8213,10 +8213,17 @@ impl Db {
                     .get::<_, Option<String>>(35)?
                     .and_then(|j| serde_json::from_str(&j).ok()),
                 parallel_safe: r.get(36)?,
-                co_writers: parse_co_writers(r.get(37)?),
-            })
+                co_writers: parse_co_writers(co_writers),
+            }))
         })?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        let (recorded, mut stages): (Vec<bool>, Vec<RunStageRow>) = rows.collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
+        // Only a stage waiting for a decision can be discarded.
+        for i in 0..stages.len() {
+            if !recorded[i] && matches!(stages[i].status.as_str(), "failed" | "awaiting_checkpoint") {
+                stages[i].co_writers = crate::orchestrator::parallel::by_time(self, &stages, &stages[i]);
+            }
+        }
+        Ok(stages)
     }
 
     pub fn set_run_status(&self, run_id: &str, status: &str, finished: bool) -> AppResult<()> {
@@ -9624,14 +9631,6 @@ impl Db {
         Ok(())
     }
 
-    /// Reset a stage to pending (for re-run), optionally overriding its model and
-    /// recording reviewer feedback. Clears the prior artifact/error/finish time,
-    /// and any `blocked_questions` — a re-run never carries a stale escape-valve
-    /// block, whatever path (reject / answer / loop-back / re-run) triggered it.
-    /// NOTE: `session_id`, `resume_pending`, and `baseline_commit` are intentionally
-    /// preserved — the UPDATE below does not list them. `resume_pending` is cleared
-    /// separately by the Resume action handler after it sets it, and `session_id` /
-    /// `baseline_commit` carry forward for the next run's `--resume` / Discard path.
     /// Replace a stage's pending re-run feedback in place (no reset). Used by
     /// the same-batch loop-back merge: a sibling review appends its findings
     /// to a target another review already reset.
@@ -9643,6 +9642,17 @@ impl Db {
         Ok(())
     }
 
+    /// Reset a stage to pending (for re-run), optionally overriding its model and
+    /// recording reviewer feedback. Clears the prior artifact/error/finish time,
+    /// and any `blocked_questions` — a re-run never carries a stale escape-valve
+    /// block, whatever path (reject / answer / loop-back / re-run) triggered it.
+    /// `baseline_commit` and `co_writers` go together (#1944): if the next
+    /// attempt is cut off before it takes its own baseline, there is none to
+    /// go back to, rather than one from before a sibling's work.
+    /// NOTE: `session_id` and `resume_pending` are intentionally preserved — the
+    /// UPDATE below does not list them. `resume_pending` is cleared separately by
+    /// the Resume action handler after it sets it, and `session_id` carries
+    /// forward for the next run's `--resume`.
     pub fn reset_run_stage(
         &self,
         stage_id: &str,
@@ -9664,7 +9674,8 @@ impl Db {
             "UPDATE run_stages
              SET status = 'pending', artifact = NULL, error = NULL,
                  started_at = NULL, finished_at = NULL, diff_snapshot = NULL,
-                 blocked_questions = NULL, secret_hold = NULL, ran_model = NULL, inference_geo = NULL, refused_calls = 0, evidence = NULL, co_writers = NULL,
+                 blocked_questions = NULL, secret_hold = NULL, ran_model = NULL, inference_geo = NULL, refused_calls = 0, evidence = NULL,
+                 baseline_commit = NULL, co_writers = NULL,
                  context_tokens = NULL, context_window = NULL, context_compact_at = NULL,
                  input_tokens = 0, output_tokens = 0, cost_usd = 0, feedback = ?2, resume_feedback = NULL
              WHERE id = ?1",
@@ -10239,10 +10250,10 @@ impl Db {
     }
 
     /// Record which other stages could write in the worktree since this
-    /// stage's attempt began (#1944).
+    /// stage's attempt began (#1944); none is recorded too.
     pub fn set_stage_co_writers(&self, stage_id: &str, co: &[crate::orchestrator::parallel::CoWriter]) -> AppResult<()> {
         self.conn
-            .execute("UPDATE run_stages SET co_writers = ?2 WHERE id = ?1", params![stage_id, co_writers_to_json(co)])?;
+            .execute("UPDATE run_stages SET co_writers = ?2 WHERE id = ?1", params![stage_id, serde_json::to_string(co)?])?;
         Ok(())
     }
 
@@ -10382,13 +10393,21 @@ impl Db {
                 closing_feedback,
                 now,
                 stage.diff_snapshot,
-                co_writers_to_json(&stage.co_writers)
+                serde_json::to_string(&stage.co_writers)?
             ],
         )?;
         Ok(())
     }
 
     /// All archived attempts for a stage, oldest first.
+    /// When a stage's latest attempt was archived, if any was.
+    pub(crate) fn last_attempt_archived_at(&self, stage_id: &str) -> Option<String> {
+        self.conn
+            .query_row("SELECT MAX(created_at) FROM stage_iterations WHERE stage_id = ?1", params![stage_id], |r| r.get(0))
+            .ok()
+            .flatten()
+    }
+
     pub fn list_stage_iterations(&self, stage_id: &str) -> AppResult<Vec<StageIterationRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, run_id, stage_id, iteration, role, agent_model, status, artifact, error,
