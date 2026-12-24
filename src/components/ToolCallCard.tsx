@@ -5,6 +5,7 @@ import { ChevronRight, ExternalLink, FilePen, FolderOpen, Terminal } from "lucid
 import { iconForTool } from "../lib/roleIcons";
 import { tourId } from "../lib/tour/ids";
 import { toolVerdict } from "../lib/toolVerdict";
+import { withoutWorkspaceCd } from "../lib/commandLabel";
 import type { ToolExecution } from "../stores/chatStore";
 
 interface Props {
@@ -52,10 +53,12 @@ export function toolLabel(toolName: string): string {
 }
 
 /** One-line summary of a tool call from its input (path or command). Shared by
- *  the resolved ToolCallCard and the live "running" card. */
+ *  the resolved ToolCallCard and the live "running" card. With the
+ *  conversation's `workspacePath`, a command drops a leading `cd` to it. */
 export function summarizeTool(
   toolName: string,
   toolInput: Record<string, unknown>,
+  workspacePath?: string,
 ): string {
   // MCP tools render as `server · tool` so the namespaced name is readable.
   if (toolName.startsWith("mcp__")) {
@@ -65,7 +68,7 @@ export function summarizeTool(
   }
   switch (toolName) {
     case "run_command": {
-      const cmd = String(toolInput?.command ?? "");
+      const cmd = withoutWorkspaceCd(String(toolInput?.command ?? ""), workspacePath);
       const shown = cmd.length > 60 ? cmd.slice(0, 57) + "..." : cmd;
       // Started to keep running in the background (#1160).
       return toolInput?.keep_running === true ? `${shown} · in the background` : shown;
@@ -230,6 +233,20 @@ const actionStyle: CSSProperties = {
   flexShrink: 0,
 };
 
+/** The whole command of an opened `run_command` row, above its output. */
+const commandStyle: CSSProperties = {
+  maxHeight: 256,
+  overflow: "auto",
+  whiteSpace: "pre-wrap",
+  wordBreak: "break-word",
+  fontFamily: MONO,
+  fontSize: 11,
+  lineHeight: 1.55,
+  color: SAGE,
+  margin: 0,
+  padding: "2px 12px",
+};
+
 export function ToolCallCard({ tool, workspacePath, onOpenInEditor, onRunInTerminal }: Props) {
   const [expanded, setExpanded] = useState(false);
   // Result output is capped (COLLAPSED_OUTPUT_PX) until the user opts to see it
@@ -240,7 +257,7 @@ export function ToolCallCard({ tool, workspacePath, onOpenInEditor, onRunInTermi
   const { copied, copy } = useCopyFeedback();
 
   const label = toolLabel(tool.toolName);
-  const summary = summarizeTool(tool.toolName, tool.toolInput);
+  const summary = summarizeTool(tool.toolName, tool.toolInput, workspacePath);
   const verdict = toolVerdict(tool);
   const verdictInk = verdict.kind === "failed" ? ROUGE : MUTE;
   const ToolIcon = iconForTool(tool.toolName);
@@ -442,6 +459,13 @@ export function ToolCallCard({ tool, workspacePath, onOpenInEditor, onRunInTermi
 
       {expanded && (
         <div style={{ padding: "4px 0 10px" }}>
+          {/* The row's label is cut short and drops a `cd` to the workspace:
+              the opened row says the whole command, as it was sent. */}
+          {command && (
+            <pre data-role="tool-command" style={commandStyle}>
+              {command}
+            </pre>
+          )}
           <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 6 }}>
             <span
               role="button"

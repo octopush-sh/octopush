@@ -13,7 +13,7 @@ use crate::mcp::trust::TrustView;
 use crate::permissions::Mode;
 // Where credentials live, under home and outside it: one list with the
 // first-build boundary's (#1318).
-use crate::secret_places::{HOME_OPEN_INSIDE, HOME_SECRETS, SYSTEM_SECRETS};
+use crate::secret_places::{HOME_OPEN, HOME_SECRETS, SYSTEM_SECRETS};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -550,7 +550,7 @@ pub struct Reach {
     linked: Vec<PathBuf>,
     home: Option<PathBuf>,
     secrets: Vec<(PathBuf, Option<PathBuf>, &'static str)>,
-    /// [`HOME_OPEN_INSIDE`]: as named, and with the folders above it
+    /// [`HOME_OPEN`]: as named, and with the folders above it
     /// resolved (a linked `~/.octopush`), never where it resolves itself.
     open: Vec<PathBuf>,
     /// [`HOME_RUNS_CODE`] and [`SYSTEM_RUNS_CODE`], as named and resolved.
@@ -613,9 +613,9 @@ impl Reach {
             .chain(SYSTEM_SECRETS.iter().map(|(p, why)| (PathBuf::from(*p), *why)))
             .map(|(place, why)| (place.clone(), std::fs::canonicalize(&place).ok(), why))
             .collect();
-        let open = HOME_OPEN_INSIDE
+        let open = HOME_OPEN
             .iter()
-            .filter_map(|rel| home.as_deref().map(|h| h.join(rel)))
+            .filter_map(|o| home.as_deref().map(|h| h.join(o.rel)))
             .flat_map(|named| {
                 let above = named.parent().and_then(|p| std::fs::canonicalize(p).ok()).zip(named.file_name()).map(|(p, n)| p.join(n));
                 std::iter::once(named).chain(above)
@@ -785,12 +785,12 @@ impl Reach {
 
     /// Whether `path` is inside the credentials location `place` (as named,
     /// or where it resolves), outside the folders in it that hold ordinary
-    /// work ([`HOME_OPEN_INSIDE`], #1830).
+    /// work ([`HOME_OPEN`], #1830).
     fn in_secret(&self, path: &Path, place: &Path, resolved: Option<&Path>) -> bool {
         std::iter::once(place).chain(resolved).any(|p| under(path, p) && !self.opened(path, p))
     }
 
-    /// Whether `path` sits in a [`HOME_OPEN_INSIDE`] folder of the
+    /// Whether `path` is or sits in a [`HOME_OPEN`] folder of the
     /// credentials location at `spot` (#1830). By components and without
     /// case; a path holding `.` or `..` never does. Every caller also
     /// judges the path as [`resolve`] leaves it (no link left in it), so a

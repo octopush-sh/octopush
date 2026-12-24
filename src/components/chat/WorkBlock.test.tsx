@@ -46,6 +46,34 @@ describe("roundSummary", () => {
   });
 });
 
+describe("a command that starts with a cd to its own workspace (#1948)", () => {
+  const WS = "/Users/sample-person/.octopush/sketchbook";
+  const command = `cd ${WS} && npm test`;
+
+  it("reads without it on its row, and whole once the row is opened", () => {
+    const { container } = render(<WorkBlock calls={1} workspacePath={WS} entries={[round(1, [t("run_command", { command })])]} />);
+    const head = screen.getByRole("button", { name: "RUN npm test" });
+    expect(container.textContent).not.toContain(WS);
+    fireEvent.click(head);
+    expect(container.querySelector('[data-role="tool-command"]')!.textContent).toBe(command);
+    // Any other tool has no command to show.
+    expect(container.querySelectorAll('[data-role="tool-command"]')).toHaveLength(1);
+  });
+
+  it("keeps the cd to any other folder", () => {
+    render(<WorkBlock calls={1} workspacePath={`${WS}-old`} entries={[round(1, [t("run_command", { command: `cd ${WS} && ls` })])]} />);
+    expect(screen.getByRole("button", { name: `RUN cd ${WS} && ls` })).toBeInTheDocument();
+  });
+
+  it("reads without it in a folded round, and still sends the whole command to the terminal", () => {
+    expect(roundSummary([t("run_command", { command })], WS)).toEqual([{ verb: "run", objects: ["npm test"] }]);
+    const onRunInTerminal = vi.fn();
+    render(<WorkBlock calls={1} workspacePath={WS} onRunInTerminal={onRunInTerminal} entries={[round(1, [t("run_command", { command })])]} />);
+    fireEvent.click(screen.getByRole("button", { name: "Send to terminal" }));
+    expect(onRunInTerminal).toHaveBeenCalledWith(command);
+  });
+});
+
 describe("WorkBlock", () => {
   it("is one article whose narration and calls hang on a single hairline", () => {
     const { container } = render(

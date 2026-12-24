@@ -646,13 +646,13 @@ pub async fn open_project(state: State<'_, AppState>, path: String) -> AppResult
 }
 
 /// Find-or-create the canonical **Sketchbook** — a real git project at
-/// `~/.octopush/sketchbook` where "think it through first" missions live as TALK
+/// `~/.octopush/sketchbook` ([`sketchbook_path`]) where "think it through first" missions live as TALK
 /// threads (genesis G5). A normal project in every respect (so sketches are
 /// versioned for free and there is NO special "design mission" surface) — it's
 /// just singleton + named, unlike `create_project` which suffixes collisions.
 #[tauri::command]
 pub async fn ensure_sketchbook(state: State<'_, AppState>) -> AppResult<ProjectInfo> {
-    let path = expand_tilde("~/.octopush/sketchbook");
+    let path = sketchbook_path();
     let path_buf = std::path::PathBuf::from(&path);
     if !path_buf.exists() || !crate::git_ops::is_git_repo(&path_buf) {
         std::fs::create_dir_all(&path_buf)?;
@@ -964,7 +964,7 @@ pub async fn list_project_templates() -> AppResult<Vec<crate::project_template::
 /// from a subfolder inside it) and OS-correctly (the backend owns the separator).
 #[tauri::command]
 pub fn sketchbook_path() -> String {
-    expand_tilde("~/.octopush/sketchbook")
+    expand_tilde(&format!("~/{}", crate::secret_places::SKETCHBOOK))
 }
 
 /// Atomically CLAIM a genesis project's one-shot post-build rename (G6),

@@ -445,7 +445,7 @@ export function ChatCanvas({
               className={`flex flex-col border-l border-octo-hairline pl-3 ${liveContinues}`}
             >
               {liveOthers.map((t) => (
-                <LiveToolCard key={`live-${t.callId}`} tool={t} />
+                <LiveToolCard key={`live-${t.callId}`} tool={t} workspacePath={workspacePath} />
               ))}
             </div>
           )}
