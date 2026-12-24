@@ -18,9 +18,11 @@ export function stackedPrBase(stack: Stack | null | undefined): { base: string; 
 
 /** The branch an open stacked PR should move to once the layer below it
  *  merged: its own base, while the PR still targets the branch it started
- *  from. `null` when there is nothing to retarget. */
+ *  from. `null` when there is nothing to retarget, and when the stack ended
+ *  only because the lower mission was archived or deleted: its commits never
+ *  reached the own base, so moving the PR there would carry them along. */
 export function retargetTo(stack: Stack | null | undefined, pr: Pr | null | undefined): string | null {
-  if (!stack || stack.on || !pr || !stack.ownBase) return null;
+  if (!stack || stack.on || !stack.landed || !pr || !stack.ownBase) return null;
   if (pr.state !== "open" && pr.state !== "draft") return null;
   if (pr.base !== stack.startedFrom || stack.ownBase === pr.base) return null;
   return stack.ownBase;

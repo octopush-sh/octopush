@@ -613,7 +613,7 @@ export function ContextHeader({
                 <Wrench size={12} aria-hidden />
               </button>
             )}
-            {retarget && workspace?.worktreePath && (
+            {retarget && stack && workspace?.worktreePath && (
               <button
                 type="button"
                 data-tour="pr-chip-retarget"
@@ -621,7 +621,7 @@ export function ContextHeader({
                 title={
                   retargeting
                     ? `Moving #${pr.number} onto ${retarget}…`
-                    : `Retarget to ${retarget}: ${stack?.startedFrom ?? "the branch below"} merged, so this PR can merge into ${retarget}. Nothing is rebased.`
+                    : `Retarget to ${retarget}: the PR from ${stack.startedFrom} merged, so this PR can merge into ${retarget}. Nothing is rebased.`
                 }
                 aria-busy={retargeting}
                 disabled={retargeting}

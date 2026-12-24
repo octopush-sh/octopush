@@ -33098,7 +33098,7 @@ mod prerequisite_tests {
 #[cfg(test)]
 mod start_from_tests {
     use crate::db::Db;
-    use crate::start_from::{mark_landed, read, run, stack_base, stack_branches, StackBase, StartedFrom};
+    use crate::start_from::{landed, mark_landed, read, run, stack_base, stack_branches, StackBase, StartedFrom};
     use parking_lot::Mutex;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -33269,13 +33269,16 @@ mod start_from_tests {
     fn a_merged_prerequisite_falls_back_until_the_next_start() {
         let f = fixture();
         run(&f.db, "billing").unwrap();
+        assert!(!landed(&f.db.lock(), "billing").unwrap());
         mark_landed(&f.db.lock(), "billing").unwrap();
+        assert!(landed(&f.db.lock(), "billing").unwrap());
         assert_eq!(stack_base(&f.db.lock(), "billing").unwrap(), None);
         let rows = f.db.lock().list_workspaces("p1").unwrap();
         assert!(stack_branches(&f.db.lock(), &rows).is_empty());
         // A new start from the branch stacks it again.
         f.db.lock().set_workspace_prerequisite("billing", "auth", "run_finished", true, false).unwrap();
         run(&f.db, "billing").unwrap();
+        assert!(!landed(&f.db.lock(), "billing").unwrap());
         assert_eq!(stack_base(&f.db.lock(), "billing").unwrap(), Some(auth_base()));
     }
 
@@ -33285,6 +33288,8 @@ mod start_from_tests {
         run(&f.db, "billing").unwrap();
         f.db.lock().archive_workspace("auth").unwrap();
         assert_eq!(stack_base(&f.db.lock(), "billing").unwrap(), None);
+        // Archived, not merged: the stack ended without landing.
+        assert!(!landed(&f.db.lock(), "billing").unwrap());
     }
 }
 

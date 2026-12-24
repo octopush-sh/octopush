@@ -14,8 +14,9 @@ vi.mock("../lib/ipc", () => ({ ipc: ipcMock }));
 const { useStackStore } = await import("./stackStore");
 const { baseLabel, retargetTo, stackedPrBase } = await import("../lib/stack");
 
-const ON: Stack = { on: { workspace: "auth", workspaceId: "w1", branch: "auth-flow" }, startedFrom: "auth-flow", ownBase: "main" };
-const LANDED: Stack = { ...ON, on: null };
+const ON: Stack = { on: { workspace: "auth", workspaceId: "w1", branch: "auth-flow" }, landed: false, startedFrom: "auth-flow", ownBase: "main" };
+const LANDED: Stack = { ...ON, on: null, landed: true };
+const ARCHIVED: Stack = { ...ON, on: null, landed: false };
 const pr = (state: Pr["state"], base?: string): Pr => ({ number: 9, title: "t", url: "u", isDraft: state === "draft", state, base });
 const worktreeOf = (id: string) => (id === "w1" ? "/wt/auth" : null);
 
@@ -71,6 +72,7 @@ describe("stack helpers", () => {
     expect(retargetTo(LANDED, pr("open", "auth-flow"))).toBe("main");
     expect(retargetTo(LANDED, pr("draft", "auth-flow"))).toBe("main");
     expect(retargetTo(ON, pr("open", "auth-flow"))).toBeNull(); // Still stacked.
+    expect(retargetTo(ARCHIVED, pr("open", "auth-flow"))).toBeNull(); // Ended without merging.
     expect(retargetTo(LANDED, pr("open", "main"))).toBeNull(); // Already moved.
     expect(retargetTo(LANDED, pr("merged", "auth-flow"))).toBeNull();
     expect(retargetTo(LANDED, pr("open"))).toBeNull(); // Base unknown.

@@ -279,6 +279,7 @@ describe("PrComposer", () => {
     ipcMock.listBranches.mockResolvedValue({ local: ["main", "auth-flow", "feat/csv"], remote: ["origin/main"], repoDefault: "main" });
     ipcMock.getStack.mockResolvedValue({
       on: { workspace: "auth", workspaceId: "ws-0", branch: "auth-flow" },
+      landed: false,
       startedFrom: "auth-flow",
       ownBase: "main",
     });
@@ -299,7 +300,7 @@ describe("PrComposer", () => {
 
   it("a mission that isn't stacked keeps its own base and says nothing", async () => {
     ready();
-    ipcMock.getStack.mockResolvedValue({ on: null, startedFrom: "auth-flow", ownBase: "main" });
+    ipcMock.getStack.mockResolvedValue({ on: null, landed: true, startedFrom: "auth-flow", ownBase: "main" });
     renderComposer();
     await screen.findByText(/Drafted by/);
     expect(ipcMock.prDraftContext).toHaveBeenCalledWith("/w", "main");

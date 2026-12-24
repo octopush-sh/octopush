@@ -1202,11 +1202,15 @@ describe("ContextHeader — a stacked PR whose lower layer merged (#1767)", () =
     vi.mocked(ipc.retargetPullRequest).mockClear();
   });
 
-  it("offers Retarget to main once the stack ended, and moves only the PR's base", async () => {
-    useStackStore.setState({ byWs: { "w-stack": { on: null, startedFrom: "auth-flow", ownBase: "main" } } });
+  it("offers Retarget to main once the layer below merged, and moves only the PR's base", async () => {
+    useStackStore.setState({ byWs: { "w-stack": { on: null, landed: true, startedFrom: "auth-flow", ownBase: "main" } } });
     renderChip(stacked);
     const button = screen.getByRole("button", { name: "Retarget to main" });
     expect(button).toHaveAttribute("data-tour", "pr-chip-retarget");
+    expect(button).toHaveAttribute(
+      "title",
+      "Retarget to main: the PR from auth-flow merged, so this PR can merge into main. Nothing is rebased.",
+    );
     await userEvent.click(button);
     expect(ipc.retargetPullRequest).toHaveBeenCalledWith("/wt/billing", 9, "main");
     await waitFor(() => expect(usePrStore.getState().byWorkspace["w-stack"]?.base).toBe("main"));
@@ -1215,8 +1219,14 @@ describe("ContextHeader — a stacked PR whose lower layer merged (#1767)", () =
 
   it("offers nothing while the mission is still stacked", () => {
     useStackStore.setState({
-      byWs: { "w-stack": { on: { workspace: "auth", workspaceId: "w-auth", branch: "auth-flow" }, startedFrom: "auth-flow", ownBase: "main" } },
+      byWs: { "w-stack": { on: { workspace: "auth", workspaceId: "w-auth", branch: "auth-flow" }, landed: false, startedFrom: "auth-flow", ownBase: "main" } },
     });
+    renderChip(stacked);
+    expect(screen.queryByRole("button", { name: /Retarget/ })).not.toBeInTheDocument();
+  });
+
+  it("offers nothing when the layer below was archived without merging", () => {
+    useStackStore.setState({ byWs: { "w-stack": { on: null, landed: false, startedFrom: "auth-flow", ownBase: "main" } } });
     renderChip(stacked);
     expect(screen.queryByRole("button", { name: /Retarget/ })).not.toBeInTheDocument();
   });

@@ -100,9 +100,11 @@ export interface StackBase {
 
 /** `get_stack`: a mission that started from another's branch. `on` is the
  *  mission it is stacked on now (`null` once that PR merged or the mission is
- *  gone); `ownBase` the base it falls back to. */
+ *  gone); `landed` whether it ended because that PR merged (not when the
+ *  mission was only archived or deleted); `ownBase` the base it falls back to. */
 export interface Stack {
   on: StackBase | null;
+  landed: boolean;
   startedFrom: string;
   ownBase: string | null;
 }

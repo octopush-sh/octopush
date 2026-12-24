@@ -6033,19 +6033,21 @@ pub async fn get_stack(
     state: State<'_, AppState>,
     workspace_id: String,
 ) -> AppResult<Option<crate::start_from::Stack>> {
-    let (row, project_path, record, on) = {
+    let (row, project_path, record, on, landed) = {
         let db = state.db.lock();
         let Some(record) = crate::start_from::read(&db, &workspace_id)? else { return Ok(None) };
         let Some(row) = db.get_workspace(&workspace_id)? else { return Ok(None) };
         let project_path = db.get_project(&row.project_id)?.map(|p| p.path);
         let on = crate::start_from::stack_base(&db, &workspace_id)?;
-        (row, project_path, record, on)
+        let landed = crate::start_from::landed(&db, &workspace_id)?;
+        (row, project_path, record, on, landed)
     };
     let default_base = project_path
         .as_deref()
         .and_then(|p| crate::git_ops::repo_default_branch(std::path::Path::new(&expand_tilde(p))));
     Ok(Some(crate::start_from::Stack {
         on,
+        landed,
         started_from: record.branch,
         own_base: crate::collisions::workspace_base(None, row.from_branch, default_base.as_deref()),
     }))

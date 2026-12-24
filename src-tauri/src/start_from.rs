@@ -185,11 +185,14 @@ pub struct StackBase {
 
 /// A mission that started from another's branch, for the frontend: the
 /// mission it is stacked on now (`None` once that PR merged or the mission is
-/// gone), the branch it started from, and the base it falls back to.
+/// gone), whether it ended because that PR merged (`landed`; false when the
+/// mission was only archived or deleted), the branch it started from, and the
+/// base it falls back to.
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Stack {
     pub on: Option<StackBase>,
+    pub landed: bool,
     pub started_from: String,
     pub own_base: Option<String>,
 }
@@ -200,7 +203,7 @@ pub struct Stack {
 /// mission is on the recorded branch (archived, deleted or renamed).
 fn stack_among(db: &Db, workspace_id: &str, rows: &[crate::db::WorkspaceRow]) -> AppResult<Option<StackBase>> {
     let Some(record) = read(db, workspace_id)? else { return Ok(None) };
-    if db.meta_get(&format!("{LANDED_PREFIX}{workspace_id}"))?.is_some() {
+    if landed(db, workspace_id)? {
         return Ok(None);
     }
     Ok(rows
@@ -221,6 +224,12 @@ pub fn stack_branches(db: &Db, rows: &[crate::db::WorkspaceRow]) -> std::collect
     rows.iter()
         .filter_map(|r| Some((r.id.clone(), stack_among(db, &r.id, rows).ok()??.branch)))
         .collect()
+}
+
+/// Whether the PR of the mission `workspace_id` was stacked on merged
+/// ([`mark_landed`] since its last start).
+pub fn landed(db: &Db, workspace_id: &str) -> AppResult<bool> {
+    Ok(db.meta_get(&format!("{LANDED_PREFIX}{workspace_id}"))?.is_some())
 }
 
 /// The lower layer's PR merged: `workspace_id` goes back to its own base.
