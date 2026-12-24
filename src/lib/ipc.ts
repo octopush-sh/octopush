@@ -90,6 +90,25 @@ export interface StartedFrom {
   sha: string;
 }
 
+/** The mission a stacked mission diffs and opens its PR against (#1767):
+ *  the prerequisite it started from, while live and unmerged. */
+export interface StackBase {
+  workspace: string;
+  workspaceId: string;
+  branch: string;
+}
+
+/** `get_stack`: a mission that started from another's branch. `on` is the
+ *  mission it is stacked on now (`null` once that PR merged or the mission is
+ *  gone); `landed` whether it ended because that PR merged (not when the
+ *  mission was only archived or deleted); `ownBase` the base it falls back to. */
+export interface Stack {
+  on: StackBase | null;
+  landed: boolean;
+  startedFrom: string;
+  ownBase: string | null;
+}
+
 /** `start_from_prerequisite_branch`: the record, or why it didn't move. */
 export interface StartFromOutcome {
   startedFrom: StartedFrom | null;
@@ -145,6 +164,10 @@ export interface PipelineStage {
   instructions: string | null;
   /** The MCP servers (by name) an API stage may use; empty/absent = none. */
   mcpServers?: string[];
+  /** The author says that what this stage writes doesn't clash with its
+   *  siblings, so it may run beside another writer (#1944); absent = no.
+   *  Refused on an Action role. */
+  parallelSafe?: boolean;
 }
 export interface Pipeline {
   id: string;
@@ -190,6 +213,8 @@ export interface Routine {
   lastCheckedAt?: string | null;
   /** The last evaluation's outcome ("dispatched" / "condition not met" / …). */
   lastOutcome?: string | null;
+  /** How long the condition may run, in seconds. Null = the default, 30. */
+  conditionTimeoutSecs?: number | null;
 }
 
 /** The mutable fields sent on create/update (camelCase → serde). */
@@ -209,6 +234,8 @@ export interface RoutineInput {
   branchPrefix?: string | null;
   /** Optional pre-fire shell command; trimmed, empty → omitted (always fire). */
   fireCondition?: string | null;
+  /** The condition's time limit in seconds, 1 to 600; omitted ⇒ 30. */
+  conditionTimeoutSecs?: number | null;
 }
 
 /** The outcome of a routine fire (from `runRoutineNow`): dispatched, or a skip
@@ -227,7 +254,11 @@ export interface FireOutcomeView {
     | "plan_limit"
     | "sign_in_expired"
     | "hooks_changed"
-    | "hooks_unreadable";
+    | "hooks_unreadable"
+    | "still_firing"
+    | "turned_off"
+    | "deleted"
+    | "interrupted";
 }
 
 /** The phase a routine fire is in (`routine://phase`, `routines::PHASE_*`). */
@@ -271,6 +302,10 @@ export interface StageDraft {
   /** The MCP servers (by name) an API stage may use; empty/absent = none,
    *  the default. Never carried in a crew file. */
   mcpServers?: string[];
+  /** The author says that what this stage writes doesn't clash with its
+   *  siblings, so it may run beside another writer (#1944); absent = no.
+   *  Refused on an Action role. */
+  parallelSafe?: boolean;
 }
 /** One stage of a crew import's review sheet (mirrors Rust `crew::CrewStagePreview`). */
 export interface CrewStagePreview {
@@ -289,6 +324,8 @@ export interface CrewStagePreview {
   readOnly: boolean;
   /** The role may commit, push and run release commands. */
   actionRole: boolean;
+  /** Its author marked it to run beside other writers (#1944). */
+  parallelSafe?: boolean;
   /** The tools an API stage gets; empty for a CLI stage. */
   tools: string[];
   instructions: string | null;
@@ -428,6 +465,17 @@ export interface StageEvidence {
   unbacked: { class: CheckClass; state: ClaimState }[];
 }
 
+/** Another stage that could write in the worktree since a stage's attempt
+ *  began (Rust `parallel::CoWriter`, #1944). */
+export interface CoWriter {
+  stageId: string;
+  position: number;
+  /** Its custom name, else its role. */
+  name: string;
+  /** It ran at the same time; false = after the attempt had ended. */
+  beside: boolean;
+}
+
 export interface RunStage {
   id: string;
   runId: string;
@@ -524,6 +572,9 @@ export interface RunStage {
    *  `acknowledged` once the director approved proceeding past exactly these
    *  findings. Findings carry file, line and kind only — never the value. */
   secretHold?: SecretHold | null;
+  /** The other stages that could write in the worktree while this attempt
+   *  ran, or since (#1944): what a Discard would take with it. */
+  coWriters?: CoWriter[];
 }
 export interface RunDetail {
   run: Run | null;
@@ -632,6 +683,8 @@ export interface StageIteration {
   createdAt: string;
   /** The worktree diff as THIS attempt saw it; null for pre-snapshot archives. */
   diffSnapshot: string | null;
+  /** [`RunStage.coWriters`] of the attempt. */
+  coWriters?: CoWriter[];
 }
 
 /** Hierarchy tags a Claude Code (CLI-substrate) journal carries: an entry
@@ -1300,6 +1353,8 @@ export const ipc = {
     invoke<StartFromOutcome>("start_from_prerequisite_branch", { workspaceId }),
   /** What a mission started from, when it started from another's branch. */
   getStartedFrom: (workspaceId: string) => invoke<StartedFrom | null>("get_started_from", { workspaceId }),
+  getStack: (workspaceId: string) => invoke<Stack | null>("get_stack", { workspaceId }),
+  markStackLanded: (workspaceId: string) => invoke<void>("mark_stack_landed", { workspaceId }),
 
   // ─── Workspaces ─────────────────────────────────────────────────
   createWorkspace: (projectId: string, projectPath: string, name: string, task: string,
@@ -2149,6 +2204,9 @@ export const ipc = {
    *  confirms only the fingerprint the PR dialog showed. */
   createPullRequest: (workspacePath: string, base: string, title: string, body: string, draft: boolean, allowFindings?: string) =>
     invoke<Pr>("create_pull_request", { workspacePath, base, title, body, draft, allowFindings: allowFindings ?? null }),
+  /** `gh pr edit <number> --base <base>`: only the PR's base moves (#1767). */
+  retargetPullRequest: (workspacePath: string, number: number, base: string) =>
+    invoke<void>("retarget_pull_request", { workspacePath, number, base }),
 
   /** Fetch a PR's head ref as a local branch (no-op if it already exists),
    *  so it can serve as the base of a new workspace. */
@@ -2609,6 +2667,12 @@ export const ipc = {
    *  gateway model, read from the cached version without probing; null otherwise. */
   claudeKnownBadNote: (models: string[]) =>
     invoke<string | null>("claude_known_bad_note", { models }),
+  /** Direct launcher, on a crew with a Claude Code CLI stage: the line saying
+   *  Claude Code 2.1.347+ skips ~/.claude's instructions because the user's
+   *  CLAUDE_CONFIG_DIR points elsewhere (#1693), read from the cached version
+   *  without probing; null otherwise. */
+  claudeHomeInstructionsNote: () =>
+    invoke<string | null>("claude_home_instructions_note"),
   /** The launcher's untrusted-Codex-project line for `workspacePath`, or null. Reads Codex's config only. */
   codexTrustNote: (workspacePath: string) =>
     invoke<CodexTrustNote | null>("codex_trust_note", { workspacePath }),
@@ -2813,6 +2877,9 @@ export interface ReadinessCheck {
    *  `agent_adapter::CLAUDE_RECOMMENDED_FIXES` rows, oldest first; the card
    *  decides by audience which show. */
   recommended?: RecommendedFix[];
+  /** A fact that is no verdict: the Claude Code row's "Claude Code 2.1.347+
+   *  skips ~/.claude/CLAUDE.md because CLAUDE_CONFIG_DIR points at …" (#1693). */
+  notice?: string | null;
 }
 
 /** A Claude Code fix worth updating for (mirrors Rust `agent_adapter::RecommendedFix`).
@@ -3060,11 +3127,18 @@ export interface ModelRetirement {
   model: string;
   /** Display name, e.g. "Sonnet 4.5". */
   label: string;
+  /** Where the id is served, read from its shape: the date is that platform's. */
+  platform: ModelPlatform;
   /** `YYYY-MM-DD`; requests fail after this day. */
   retires: string;
-  replacement: string;
-  replacementLabel: string;
+  /** Null on a partner platform: Octopush never offers a first-party model
+   *  there, so the user picks one on the same platform. */
+  replacement: string | null;
+  replacementLabel: string | null;
 }
+
+/** `token_engine::ModelPlatform`. */
+export type ModelPlatform = "firstParty" | "bedrock" | "vertex";
 
 /** Result of a one-click "Connect to Claude Code". */
 export interface McpConnectResult {

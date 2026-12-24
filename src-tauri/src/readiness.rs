@@ -56,17 +56,21 @@ pub struct ReadinessCheck {
     /// Code row's missing [`crate::agent_adapter::CLAUDE_RECOMMENDED_FIXES`]
     /// rows, oldest first. The card decides, by audience, which show.
     pub recommended: Vec<RecommendedFix>,
+    /// A fact that is no verdict, whatever the status: the Claude Code row's
+    /// "Claude Code 2.1.347+ skips ~/.claude/CLAUDE.md because
+    /// CLAUDE_CONFIG_DIR points at …" (#1693).
+    pub notice: Option<String>,
 }
 
 impl ReadinessCheck {
     fn ok(id: &str, label: &str, value: impl Into<String>) -> Self {
         let (id, label, value) = (id.into(), label.into(), value.into());
-        Self { id, label, status: CheckStatus::Ok, value, fix: None, command: None, timed_out: false, recommended: vec![] }
+        Self { id, label, status: CheckStatus::Ok, value, fix: None, command: None, timed_out: false, recommended: vec![], notice: None }
     }
 
     fn not_ok(id: &str, label: &str, status: CheckStatus, value: &str, fix: &str, command: Option<&str>) -> Self {
         let (id, label, value, fix) = (id.into(), label.into(), value.into(), Some(fix.into()));
-        Self { id, label, status, value, fix, command: command.map(Into::into), timed_out: false, recommended: vec![] }
+        Self { id, label, status, value, fix, command: command.map(Into::into), timed_out: false, recommended: vec![], notice: None }
     }
 
     fn timed_out(id: &str, label: &str, command: &str) -> Self {
@@ -924,7 +928,9 @@ pub fn run_all(stored_login: Option<i64>, ask_claude: bool, want_codex: bool) ->
             Probe::Exited { success: true, output } => parse_claude_version(output),
             _ => None,
         };
-        (claude_check(probe, TESTED_CLAUDE_FLOOR), version)
+        let row = claude_check(probe, TESTED_CLAUDE_FLOOR);
+        let notice = crate::agent_adapter::home_instructions_note(version.as_deref());
+        (ReadinessCheck { notice, ..row }, version)
     });
     let git = std::thread::spawn(|| git_check(run_probe(local_command("git", &["--version"]), CHECK_TIMEOUT)));
     let gh = std::thread::spawn(|| {
@@ -1472,7 +1478,7 @@ mod tests {
             effort: None,
             escalate_model: escalate.map(Into::into),
             escalate_effort: None,
-            mcp_servers: vec![],
+            mcp_servers: vec![], parallel_safe: false,
         }
     }
 
@@ -1509,7 +1515,7 @@ mod tests {
             checkpoint: false, loop_target_position: None, loop_max_iterations: 0,
             loop_mode: None, max_iterations: 25, pos_x: None, pos_y: None,
             parents: vec![], tools: None, custom_name: None, instructions: None,
-            effort: None, escalate_model: None, escalate_effort: None, mcp_servers: vec![],
+            effort: None, escalate_model: None, escalate_effort: None, mcp_servers: vec![], parallel_safe: false,
         };
         db.save_pipeline(None, "API only", "d", &[draft("api", "gpt-6.1-terra")]).unwrap();
         assert!(!wants_codex(&db));
@@ -1520,9 +1526,9 @@ mod tests {
     #[test]
     fn codex_found_signed_in_signed_out_missing_and_timeout() {
         // The automatic pass never asks: found is all it knows.
-        let found = codex_check(true, None, Some("0.174.0"));
+        let found = codex_check(true, None, Some("0.179.0"));
         assert_eq!((found.id.as_str(), found.label.as_str()), ("codex", "Codex CLI"));
-        assert_eq!((found.status, found.value.as_str(), found.fix), (CheckStatus::Ok, "Found · 0.174.0", None));
+        assert_eq!((found.status, found.value.as_str(), found.fix), (CheckStatus::Ok, "Found · 0.179.0", None));
 
         let missing = codex_check(false, None, None);
         assert_eq!((missing.status, missing.value.as_str()), (CheckStatus::Warn, "Not found"));
@@ -1533,8 +1539,8 @@ mod tests {
         let ask = |script: &str| run_status_probe_terminating(sh(script), CHECK_TIMEOUT, CODEX_TERM_GRACE, OnQuit::Kill);
         let printed = ask("echo 'Logged in using ChatGPT'; exit 0");
         assert_eq!(printed, Probe::Exited { success: true, output: String::new() });
-        let signed_in = codex_check(true, Some(printed), Some("0.174.0"));
-        assert_eq!((signed_in.status, signed_in.value.as_str(), signed_in.command), (CheckStatus::Ok, "Signed in · 0.174.0", None));
+        let signed_in = codex_check(true, Some(printed), Some("0.179.0"));
+        assert_eq!((signed_in.status, signed_in.value.as_str(), signed_in.command), (CheckStatus::Ok, "Signed in · 0.179.0", None));
 
         // Signing in comes before the version.
         let signed_out = codex_check(true, Some(ask("echo 'Not logged in' >&2; exit 1")), Some("0.169.0"));
@@ -1558,34 +1564,47 @@ mod tests {
             Some(
                 "Update Codex: 0.170.0 fixes permission updates and child threads losing sandbox restrictions; \
                  0.172.0 names which OpenAI spend limit stopped a stage; \
-                 0.174.0 keeps a read-only review stage read-only when a review loop resumes it again."
+                 0.174.0 keeps a read-only review stage read-only when a review loop resumes it again; \
+                 0.179.0 keeps a read-only Codex stage from writing through a symlinked folder."
             )
         );
         assert_eq!(old.command.as_deref(), Some(INSTALL_CODEX));
         // The automatic pass (no login probe) warns too.
         assert_eq!(codex_check(true, None, Some("0.169.0")).status, CheckStatus::Warn);
 
-        // Past the sandbox fix, 0.172.0 and 0.174.0 are still recommended.
+        // Past the sandbox fix, 0.172.0, 0.174.0 and 0.179.0 are still recommended.
         let past_sandbox = codex_check(true, None, Some("0.171.0"));
         assert_eq!((past_sandbox.status, past_sandbox.value.as_str()), (CheckStatus::Warn, "Found · 0.171.0"));
         assert_eq!(
             past_sandbox.fix.as_deref(),
             Some(
                 "Update Codex: 0.172.0 names which OpenAI spend limit stopped a stage; \
-                 0.174.0 keeps a read-only review stage read-only when a review loop resumes it again."
+                 0.174.0 keeps a read-only review stage read-only when a review loop resumes it again; \
+                 0.179.0 keeps a read-only Codex stage from writing through a symlinked folder."
             )
         );
         assert_eq!(past_sandbox.command.as_deref(), Some(INSTALL_CODEX));
 
-        // Past the spend-limit fix, the read-only resume is the one left.
+        // Past the spend-limit fix, the read-only resume and symlink fixes are left.
         let past_spend = codex_check(true, None, Some("0.172.0"));
         assert_eq!((past_spend.status, past_spend.value.as_str()), (CheckStatus::Warn, "Found · 0.172.0"));
         assert_eq!(
             past_spend.fix.as_deref(),
-            Some("Update Codex: 0.174.0 keeps a read-only review stage read-only when a review loop resumes it again.")
+            Some(
+                "Update Codex: 0.174.0 keeps a read-only review stage read-only when a review loop resumes it again; \
+                 0.179.0 keeps a read-only Codex stage from writing through a symlinked folder."
+            )
         );
 
-        let at_fix = codex_check(true, None, Some("0.174.0"));
+        // Past the resume fix, the read-only symlink fix is the one left.
+        let past_resume = codex_check(true, None, Some("0.174.0"));
+        assert_eq!((past_resume.status, past_resume.value.as_str()), (CheckStatus::Warn, "Found · 0.174.0"));
+        assert_eq!(
+            past_resume.fix.as_deref(),
+            Some("Update Codex: 0.179.0 keeps a read-only Codex stage from writing through a symlinked folder.")
+        );
+
+        let at_fix = codex_check(true, None, Some("0.179.0"));
         assert_eq!((at_fix.status, at_fix.fix), (CheckStatus::Ok, None));
 
         let unknown = codex_check(true, Some(Probe::Exited { success: true, output: String::new() }), None);

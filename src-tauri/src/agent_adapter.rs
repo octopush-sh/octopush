@@ -350,6 +350,107 @@ pub fn claude_recommended_fixes(version: &str, table: &[(&str, &str, Recommended
         .collect()
 }
 
+/// Since this release, Claude Code no longer loads `~/.claude`'s
+/// instructions when `CLAUDE_CONFIG_DIR` is set (#1693): its changelog lists
+/// it as a breaking change. Which files that covers is assumed from the
+/// changelog (`tests/fixtures/claude-code/2.1.347/README.md`).
+pub const CLAUDE_CONFIG_DIR_DROPS_HOME_INSTRUCTIONS: &str = "2.1.347";
+
+/// The instruction files a Claude Code config dir holds: `CLAUDE.md`, and
+/// `rules/`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InstructionFiles {
+    pub claude_md: bool,
+    pub rules: bool,
+}
+
+/// What a Claude Code stage stops following: `files` of `~/.claude`, which
+/// `dir` (the absolute `CLAUDE_CONFIG_DIR`) has no copy of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkippedHomeInstructions {
+    pub dir: String,
+    pub files: InstructionFiles,
+}
+
+impl SkippedHomeInstructions {
+    /// The one line Readiness, the Direct launcher and a stage's journal show.
+    pub fn line(&self) -> String {
+        let (what, it) = match (self.files.claude_md, self.files.rules) {
+            (true, true) => ("~/.claude/CLAUDE.md and ~/.claude/rules/", "them"),
+            (false, true) => ("~/.claude/rules/", "it"),
+            _ => ("~/.claude/CLAUDE.md", "it"),
+        };
+        format!(
+            "Claude Code {CLAUDE_CONFIG_DIR_DROPS_HOME_INSTRUCTIONS}+ skips {what} because CLAUDE_CONFIG_DIR points at {}. \
+             Copy {it} there, or unset CLAUDE_CONFIG_DIR for Octopush.",
+            self.dir
+        )
+    }
+}
+
+/// Which of `~/.claude`'s instructions (`in_home`) a Claude Code stage skips:
+/// only on a known `cli_version` at [`CLAUDE_CONFIG_DIR_DROPS_HOME_INSTRUCTIONS`]
+/// or later, with an absolute `config_dir` (the stage's raw
+/// `CLAUDE_CONFIG_DIR`; a relative one is ignored, as the sandbox does) that
+/// isn't `home`'s `.claude`, and for each file only when the config dir has
+/// none of its own (`in_config`). Pure.
+pub fn home_instructions_skipped(
+    cli_version: Option<&str>,
+    config_dir: Option<&str>,
+    home: &str,
+    in_home: InstructionFiles,
+    in_config: InstructionFiles,
+) -> Option<SkippedHomeInstructions> {
+    if !version_at_least(cli_version?, CLAUDE_CONFIG_DIR_DROPS_HOME_INSTRUCTIONS) {
+        return None;
+    }
+    let dir = crate::orchestrator::sandbox::claude_config_dir(config_dir).0?;
+    let dir = match dir.trim_end_matches('/') {
+        "" => "/".to_string(),
+        d => d.to_string(),
+    };
+    if dir == format!("{}/.claude", home.trim_end_matches('/')) {
+        return None;
+    }
+    let files = InstructionFiles {
+        claude_md: in_home.claude_md && !in_config.claude_md,
+        rules: in_home.rules && !in_config.rules,
+    };
+    (files.claude_md || files.rules).then_some(SkippedHomeInstructions { dir, files })
+}
+
+/// The [`InstructionFiles`] `dir` holds, read from disk.
+pub(crate) fn instruction_files(dir: &Path) -> InstructionFiles {
+    InstructionFiles { claude_md: dir.join("CLAUDE.md").is_file(), rules: dir.join("rules").is_dir() }
+}
+
+/// [`home_instructions_skipped`]'s line for this Mac: the stage env's
+/// `CLAUDE_CONFIG_DIR` (`cli_runner::stage_env_value`), the home folder and
+/// both dirs' files. A config dir that resolves to `~/.claude` through a link
+/// counts as `~/.claude`. Blocking (it may resolve the login shell's env).
+pub fn home_instructions_note(cli_version: Option<&str>) -> Option<String> {
+    if !version_at_least(cli_version?, CLAUDE_CONFIG_DIR_DROPS_HOME_INSTRUCTIONS) {
+        return None;
+    }
+    let home = dirs::home_dir()?;
+    let raw = crate::orchestrator::cli_runner::stage_env_value("CLAUDE_CONFIG_DIR");
+    let (dir, _) = crate::orchestrator::sandbox::claude_config_dir(raw.as_deref());
+    let dir = dir?;
+    let home_claude = home.join(".claude");
+    let same = |a: &Path, b: &Path| matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b);
+    if same(Path::new(&dir), &home_claude) {
+        return None;
+    }
+    home_instructions_skipped(
+        cli_version,
+        Some(dir.as_str()),
+        &home.to_string_lossy(),
+        instruction_files(&home_claude),
+        instruction_files(Path::new(&dir)),
+    )
+    .map(|s| s.line())
+}
+
 /// Codex CLI releases worth updating to, oldest first: (version, why it
 /// matters in one line). 0.170.0 fixes a sandbox escape (Codex writer stages
 /// run in Codex's own `workspace-write` sandbox); 0.172.0 names the OpenAI
@@ -357,13 +458,18 @@ pub fn claude_recommended_fixes(version: &str, table: &[(&str, &str, Recommended
 /// reads to stop the stage once; 0.174.0 keeps a read-only thread read-only
 /// across repeated resumes, which a review loop does to a Codex reviewer
 /// (`cli_runner::resume_argv` still passes `--sandbox read-only` on every
-/// resume; this is defence in depth). The Readiness card's Codex row warns
+/// resume; this is defence in depth); 0.179.0 ("Preserve read-only sandbox
+/// restrictions when accessing directories through symlinks", Codex
+/// changelog) keeps a review stage's `--sandbox read-only` from writing
+/// through a symlinked folder in its worktree, such as a linked dependency
+/// folder (#961). The Readiness card's Codex row warns
 /// below the newest and names every row missing. Codex has no tested floor;
 /// this list is all it gets.
 pub const CODEX_RECOMMENDED_FIXES: &[(&str, &str)] = &[
     ("0.170.0", "fixes permission updates and child threads losing sandbox restrictions"),
     ("0.172.0", "names which OpenAI spend limit stopped a stage"),
     ("0.174.0", "keeps a read-only review stage read-only when a review loop resumes it again"),
+    ("0.179.0", "keeps a read-only Codex stage from writing through a symlinked folder"),
 ];
 
 /// Models a Claude Code CLI stage can only launch on a new enough CLI:
@@ -760,12 +866,14 @@ pub fn codex_exec_resume_supported() -> bool {
 /// `codex exec resume --help` lists what the resumed argv relies on: the
 /// subcommand's usage line, the `SESSION_ID` and `PROMPT` positionals, `-`
 /// reading the prompt from stdin, and `--json`. Pinned by the recorded help
-/// in `tests/fixtures/codex/<version>/exec-resume-help.txt`. Pure.
+/// in `tests/fixtures/codex/<version>/exec-resume-help.txt`: 0.169.0 words
+/// stdin "If `-` is used, read from stdin", 0.180.0 "If omitted or `-`, read
+/// the prompt from stdin". Pure.
 pub fn codex_help_lists_exec_resume(help: &str) -> bool {
     help.contains("Usage: codex exec resume")
         && help.contains("[SESSION_ID]")
         && help.contains("[PROMPT]")
-        && help.contains("If `-` is used, read from stdin")
+        && (help.contains("If `-` is used, read from stdin") || help.contains("If omitted or `-`, read the prompt from stdin"))
         && help.contains("--json")
 }
 
@@ -2295,6 +2403,61 @@ mod tests {
     }
 
     #[test]
+    fn home_instructions_are_skipped_only_from_2_1_347_with_another_absolute_config_dir() {
+        let md = InstructionFiles { claude_md: true, rules: false };
+        let rules = InstructionFiles { claude_md: false, rules: true };
+        let both = InstructionFiles { claude_md: true, rules: true };
+        let none = InstructionFiles::default();
+        let skipped = |v: Option<&str>, dir: Option<&str>, home: InstructionFiles, config: InstructionFiles| {
+            home_instructions_skipped(v, dir, "/Users/dev", home, config)
+        };
+        let alt = Some("/Users/dev/.claude-work");
+
+        // The version boundary; an unknown version never says it.
+        assert_eq!(CLAUDE_CONFIG_DIR_DROPS_HOME_INSTRUCTIONS, "2.1.347");
+        assert_eq!(skipped(Some("2.1.346"), alt, md, none), None);
+        for v in ["2.1.347", "2.1.347-beta.1", "2.1.350", "2.2.0"] {
+            assert_eq!(skipped(Some(v), alt, md, none).map(|s| s.files), Some(md), "{v}");
+        }
+        assert_eq!(skipped(None, alt, md, none), None);
+        assert_eq!(skipped(Some("dev"), alt, md, none), None);
+
+        // CLAUDE_CONFIG_DIR unset, empty or relative (ignored, as the sandbox does).
+        for dir in [None, Some(""), Some("  "), Some("rel/claude"), Some("~/.claude-work")] {
+            assert_eq!(skipped(Some("2.1.347"), dir, md, none), None, "{dir:?}");
+        }
+        // It is ~/.claude itself.
+        for dir in ["/Users/dev/.claude", "/Users/dev/.claude/"] {
+            assert_eq!(skipped(Some("2.1.347"), Some(dir), both, none), None, "{dir}");
+        }
+        // Nothing in ~/.claude to skip.
+        assert_eq!(skipped(Some("2.1.347"), alt, none, none), None);
+        // The config dir has its own copy.
+        assert_eq!(skipped(Some("2.1.347"), alt, md, md), None);
+        assert_eq!(skipped(Some("2.1.347"), alt, both, both), None);
+        assert_eq!(skipped(Some("2.1.347"), alt, both, md).map(|s| s.files), Some(rules), "only what it lacks");
+
+        let line = |home, config| skipped(Some("2.1.347"), Some("/Users/dev/.claude-work/"), home, config).unwrap().line();
+        assert_eq!(
+            line(md, none),
+            "Claude Code 2.1.347+ skips ~/.claude/CLAUDE.md because CLAUDE_CONFIG_DIR points at /Users/dev/.claude-work. \
+             Copy it there, or unset CLAUDE_CONFIG_DIR for Octopush."
+        );
+        assert!(line(rules, none).contains("skips ~/.claude/rules/ because") && line(rules, none).contains("Copy it there"));
+        assert!(line(both, none).contains("skips ~/.claude/CLAUDE.md and ~/.claude/rules/ because"));
+        assert!(line(both, none).contains("Copy them there"));
+    }
+
+    #[test]
+    fn home_instructions_files_are_read_from_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(instruction_files(tmp.path()), InstructionFiles::default());
+        std::fs::write(tmp.path().join("CLAUDE.md"), "rules").unwrap();
+        std::fs::create_dir(tmp.path().join("rules")).unwrap();
+        assert_eq!(instruction_files(tmp.path()), InstructionFiles { claude_md: true, rules: true });
+    }
+
+    #[test]
     fn known_bad_stage_error_names_the_release_on_a_gateway_max_tokens_failure() {
         let table = [("1.2.3", "drops a retry; 1.2.4 restores it", KnownBadScope::GatewayStages)];
         let err = "API Error: 400 max_tokens: 64000 > 32768, the maximum allowed";
@@ -2338,14 +2501,15 @@ mod tests {
         for (v, reason) in CODEX_RECOMMENDED_FIXES {
             assert!(!reason.trim().is_empty() && !reason.ends_with('.') && !reason.contains(';'), "{v}: one line, no full stop");
         }
-        // Below all three: the sandbox fix is still named, then the spend
-        // limit, then the read-only resume.
+        // Below all four: the sandbox fix is still named, then the spend
+        // limit, the read-only resume and the read-only symlink fix.
         assert_eq!(
             codex_update_notice("0.169.0").as_deref(),
             Some(
                 "Update Codex: 0.170.0 fixes permission updates and child threads losing sandbox restrictions; \
                  0.172.0 names which OpenAI spend limit stopped a stage; \
-                 0.174.0 keeps a read-only review stage read-only when a review loop resumes it again"
+                 0.174.0 keeps a read-only review stage read-only when a review loop resumes it again; \
+                 0.179.0 keeps a read-only Codex stage from writing through a symlinked folder"
             )
         );
         for v in ["0.170.0", "0.171.3"] {
@@ -2353,7 +2517,8 @@ mod tests {
                 codex_update_notice(v).as_deref(),
                 Some(
                     "Update Codex: 0.172.0 names which OpenAI spend limit stopped a stage; \
-                     0.174.0 keeps a read-only review stage read-only when a review loop resumes it again"
+                     0.174.0 keeps a read-only review stage read-only when a review loop resumes it again; \
+                     0.179.0 keeps a read-only Codex stage from writing through a symlinked folder"
                 ),
                 "{v}"
             );
@@ -2361,13 +2526,23 @@ mod tests {
         for v in ["0.172.0", "0.173.1"] {
             assert_eq!(
                 codex_update_notice(v).as_deref(),
-                Some("Update Codex: 0.174.0 keeps a read-only review stage read-only when a review loop resumes it again"),
+                Some(
+                    "Update Codex: 0.174.0 keeps a read-only review stage read-only when a review loop resumes it again; \
+                     0.179.0 keeps a read-only Codex stage from writing through a symlinked folder"
+                ),
+                "{v}"
+            );
+        }
+        for v in ["0.174.0", "0.178.4"] {
+            assert_eq!(
+                codex_update_notice(v).as_deref(),
+                Some("Update Codex: 0.179.0 keeps a read-only Codex stage from writing through a symlinked folder"),
                 "{v}"
             );
         }
         assert!(codex_update_notice("0.9.99").is_some());
-        assert_eq!(codex_update_notice("0.174.0"), None);
-        assert_eq!(codex_update_notice("0.175.2"), None);
+        assert_eq!(codex_update_notice("0.179.0"), None);
+        assert_eq!(codex_update_notice("0.180.2"), None);
         assert_eq!(codex_update_notice("1.0.0"), None);
         assert_eq!(codex_update_notice("version unknown"), None, "an unparseable version never warns");
         // Every missing fix, oldest first.

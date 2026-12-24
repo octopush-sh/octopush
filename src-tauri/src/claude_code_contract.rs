@@ -22,6 +22,7 @@
 //! | `claude auth status --json` (`loggedIn`, `loginExpiresAt`) | `agent_adapter::parse_claude_auth_status`, `agent_adapter::parse_claude_logged_in` |
 //! | managed settings `modelPricing` (profile, `managed-settings.json`, `managed-settings.d/`) | `agent_adapter::managed_model_pricing`, `agent_adapter::read_managed_settings_files` |
 //! | managed settings `lockedEffortLevel`, `maxEffortLevel` (same sources) | `agent_adapter::managed_effort`, `orchestrator::managed_stage_effort` |
+//! | `--settings` `sandbox.network.allowLocalPorts` (the value shape 2.1.358 loads) | `orchestrator::cli_runner::open_workspace_ports`, `cli_runner::allow_local_ports_value` |
 //! | OpenTelemetry logs export, OTLP/HTTP JSON (`claude_code.api_request`) | `otel_receiver::parse_logs` |
 //! | the begin line of a handed-off story, and what `verify.sh` records under `<version>/begin-on-arrival/` | `tests/begin-on-arrival/begin-lines.tsv` (its code arrives with slice 2 of #1831), `ship_guard::reply_for` |
 
@@ -574,6 +575,71 @@ fn stream_json_refused_settings_name_the_setting() {
     let unrelated = "[Bootstrap] Gateway /v1/models failed validation: expected a list";
     let outcome = parse_cli_result(&serde_json::to_string(&bare).unwrap(), false, ArtifactKind::Diff, unrelated).unwrap();
     assert!(!is_settings_refused(outcome.error.as_deref().unwrap_or_default()), "[{fx}]");
+}
+
+const SKILL_PROMPT_VERSION: &str = "2.1.346";
+const SKILL_PROMPT_REL: &str = "stream-json/skill-prompt-failed.jsonl";
+const SKILL_PROMPT_STDERR_REL: &str = "stream-json/skill-prompt-failed.stderr.txt";
+const SKILL_PROMPT_SKILL_REL: &str = "skills/release-notes/SKILL.md";
+
+#[test]
+fn stream_json_a_skill_that_cant_build_its_prompt_is_named() {
+    use crate::orchestrator::cli_runner::{
+        apply_plan_limit, apply_sign_in_expired, is_settings_refused, is_skill_prompt_failed, SKILL_PROMPT_FAILED,
+    };
+    // Synthetic (see the 2.1.346 README): since 2.1.346 `claude -p` exits 1
+    // when a skill or custom command can't build its prompt.
+    let rec = synthesized(SKILL_PROMPT_VERSION);
+    let fx = rec.label(SKILL_PROMPT_REL);
+    let events = rec.jsonl(SKILL_PROMPT_REL);
+    let r = result_event(&fx, &events).clone();
+    for f in ["subtype", "is_error", "errors.0", "session_id"] {
+        require(&fx, &r, f);
+    }
+    assert_eq!(require_u64(&fx, &r, "num_turns"), 0, "[{fx}] stops before any turn");
+    // The skill does run a shell command as it loads.
+    let skill = rec.label(SKILL_PROMPT_SKILL_REL);
+    let commands = crate::repo_hooks::parse_skill_shell(&rec.text(SKILL_PROMPT_SKILL_REL));
+    assert_eq!(commands, ["git describe --tags --abbrev=0"], "[{skill}]");
+
+    let stderr = rec.text(SKILL_PROMPT_STDERR_REL);
+    let line = serde_json::to_string(&r).unwrap();
+    let first = "The skill /release-notes couldn't build its prompt: its shell command failed. \
+                 Fix the skill in .claude/skills (or ask the repo's owner), then re-run.";
+    // From `errors`, with or without stderr.
+    for err_text in [stderr.as_str(), ""] {
+        let outcome = parse_cli_result(&line, false, ArtifactKind::Diff, err_text)
+            .unwrap_or_else(|e| panic!("[{fx}] parse_cli_result rejected the result event: {e}"));
+        assert_eq!(outcome.status, StageStatus::Failed, "[{fx}]");
+        let err = outcome.error.clone().unwrap_or_default();
+        assert_eq!(err.lines().next(), Some(first), "[{fx}] {err}");
+        assert_eq!(err.lines().nth(1), Some(SKILL_PROMPT_FAILED), "[{fx}] {err}");
+        assert!(is_skill_prompt_failed(&err) && !is_settings_refused(&err), "[{fx}] {err}");
+        assert!(err.contains("git describe --tags --abbrev=0"), "[{fx}] Claude Code's own line is kept: {err}");
+        assert!(!err.contains("error_during_execution"), "[{fx}] not the generic stop: {err}");
+        assert_eq!(outcome.session_id, None, "[{fx}] no turn ran: nothing to resume");
+        assert!(outcome.artifact.text.is_empty(), "[{fx}]");
+        assert!(!crate::fleet_status::is_transient_halt(Some(&err)), "[{fx}] a retry meets the same skill");
+        // A plan limit or an expired sign-in never takes it over.
+        let fed = plan_watch(&synthesized("2.1.340").jsonl(SIGN_IN_REL));
+        let after = apply_sign_in_expired(apply_plan_limit(outcome.clone(), &fed), &fed);
+        assert_eq!(after.error, outcome.error, "[{fx}] keeps its own cause");
+    }
+    // The stderr tail rides along.
+    let err = parse_cli_result(&line, false, ArtifactKind::Diff, &stderr).unwrap().error.unwrap();
+    assert!(err.contains("— stderr —\nError: /release-notes: shell command failed"), "[{fx}] {err}");
+    // stderr alone (no `errors` field) still names it.
+    let mut bare = r.clone();
+    bare.as_object_mut().unwrap().remove("errors");
+    let bare = serde_json::to_string(&bare).unwrap();
+    let err = parse_cli_result(&bare, false, ArtifactKind::Diff, &stderr).unwrap().error.unwrap();
+    assert!(is_skill_prompt_failed(&err), "[{fx}] {err}");
+    assert!(err.starts_with("The skill or command /release-notes couldn't build its prompt: its shell command failed."), "[{fx}] {err}");
+    // With neither, it is an ordinary exit 1 on the generic path.
+    let outcome = parse_cli_result(&bare, false, ArtifactKind::Diff, "").unwrap();
+    let err = outcome.error.unwrap();
+    assert!(!is_skill_prompt_failed(&err) && err.starts_with("claude stopped early"), "[{fx}] {err}");
+    assert!(outcome.session_id.is_some(), "[{fx}]");
 }
 
 const THRASH_REL: &str = "stream-json/autocompact-thrashing.jsonl";
@@ -2455,7 +2521,7 @@ fn codex_writer_runs_in_its_workspace_write_sandbox() {
     assert!(!plain.iter().any(|a| a.contains("writable_roots") || a.contains(".git")), "{plain:?}");
     // The effort override sits after the sandbox settings, before the stdin marker.
     let mut argv = plain.clone();
-    CliDialect::Codex.push_effort_args(&mut argv, "gpt-6.1-terra", Some(Effort::High));
+    CliDialect::Codex.push_effort_args(&mut argv, "gpt-6.1-terra", Some(Effort::High), None);
     let effort = ["-c", "model_reasoning_effort=\"high\""];
     assert_eq!(argv, [&head[..], &sandbox[..], &effort[..], &["-"][..]].concat(), "{argv:?}");
     // Inside a sandboxed mission the bypass flag stays (Seatbelt confines it).
@@ -2476,7 +2542,7 @@ fn codex_argv_carries_the_effort_override_before_the_stdin_marker() {
     use crate::providers::Effort;
     for read_only in [false, true] {
         let mut argv = CliDialect::Codex.argv("gpt-5.5", "system", 25, read_only, CODEX_WS, "/ws");
-        CliDialect::Codex.push_effort_args(&mut argv, "gpt-5.5", Some(Effort::High));
+        CliDialect::Codex.push_effort_args(&mut argv, "gpt-5.5", Some(Effort::High), None);
         let n = argv.len();
         assert_eq!(argv[n - 1], "-", "the prompt still comes from stdin: {argv:?}");
         assert_eq!(argv[n - 3..n - 1], ["-c", "model_reasoning_effort=\"high\""], "{argv:?}");
@@ -2491,7 +2557,7 @@ fn codex_argv_carries_the_effort_override_before_the_stdin_marker() {
 fn codex_argv_without_an_effort_keeps_codexs_own_default() {
     let plain = CliDialect::Codex.argv("gpt-5.5", "system", 25, false, CODEX_WS, "/ws");
     let mut argv = plain.clone();
-    CliDialect::Codex.push_effort_args(&mut argv, "gpt-5.5", None);
+    CliDialect::Codex.push_effort_args(&mut argv, "gpt-5.5", None, Some("0.180.0"));
     assert_eq!(argv, plain);
     assert!(!argv.iter().any(|a| a.contains("model_reasoning_effort")), "{argv:?}");
 }
@@ -2505,10 +2571,11 @@ fn codex_argv_on_a_model_outside_the_catalog_carries_no_override() {
     for model in ["gpt-5-codex", "o3", "o4-mini", "gpt-4o"] {
         for effort in [Effort::Low, Effort::High, Effort::Xhigh, Effort::Max] {
             let plain = CliDialect::Codex.argv(model, "system", 25, false, CODEX_WS, "/ws");
-            let mut argv = plain.clone();
-            CliDialect::Codex.push_effort_args(&mut argv, model, Some(effort));
-            assert_eq!(argv, plain, "[{model} {effort:?}]");
-            assert!(!argv.iter().any(|a| a.contains("model_reasoning_effort")), "{argv:?}");
+            for version in [None, Some("0.180.0")] {
+                let mut argv = plain.clone();
+                CliDialect::Codex.push_effort_args(&mut argv, model, Some(effort), version);
+                assert_eq!(argv, plain, "[{model} {effort:?} {version:?}]");
+            }
         }
     }
 }
@@ -2520,9 +2587,43 @@ fn codex_argv_maps_max_to_the_models_top_level() {
     // xhigh; gpt-5.6-sol, gpt-6.1-terra and codex-auto-review list max.
     for (model, level) in [("gpt-5.5", "xhigh"), ("gpt-6.1-terra", "max"), ("gpt-5.6-sol", "max"), ("codex-auto-review", "max")] {
         let mut argv = CliDialect::Codex.argv(model, "system", 25, false, CODEX_WS, "/ws");
-        CliDialect::Codex.push_effort_args(&mut argv, model, Some(Effort::Max));
+        CliDialect::Codex.push_effort_args(&mut argv, model, Some(Effort::Max), None);
         let want = format!("model_reasoning_effort=\"{level}\"");
         assert!(argv.contains(&want), "[{model}] {argv:?}");
+    }
+}
+
+/// From Codex 0.180.0 the effort is `--effort <level>` (`-c
+/// model_reasoning_effort` warns it is deprecated there); 0.175.0–0.179.0
+/// refuse the flag, and an unknown version keeps `-c`, which all accept.
+#[test]
+fn codex_effort_is_a_flag_from_0_180_0_only() {
+    use crate::orchestrator::cli_runner::codex_takes_effort_flag;
+    use crate::providers::Effort;
+    let override_ = ["-c", "model_reasoning_effort=\"xhigh\""];
+    for (version, want) in [
+        (None, &override_[..]),
+        (Some("not-a-version"), &override_[..]),
+        (Some("0.169.0"), &override_[..]),
+        (Some("0.179.0"), &override_[..]),
+        (Some("0.180.0"), &["--effort", "xhigh"][..]),
+        (Some("0.181.2"), &["--effort", "xhigh"][..]),
+    ] {
+        assert_eq!(codex_takes_effort_flag(version), want[0] == "--effort", "{version:?}");
+        for read_only in [false, true] {
+            let fresh = CliDialect::Codex.argv("gpt-5.5", "system", 25, read_only, CODEX_WS, "/ws");
+            let resumed = CliDialect::Codex.resume_argv("gpt-5.5", "s-1", 25, read_only, CODEX_WS, "/ws").unwrap();
+            for mut argv in [fresh, resumed] {
+                CliDialect::Codex.push_effort_args(&mut argv, "gpt-5.5", Some(Effort::Max), version);
+                let n = argv.len();
+                assert_eq!(argv[n - 1], "-", "{argv:?}");
+                assert_eq!(argv[n - 3..n - 1], *want, "[{version:?}] {argv:?}");
+                // Never both.
+                let flag = argv.iter().any(|a| a == "--effort");
+                let config = argv.iter().any(|a| a.starts_with("model_reasoning_effort="));
+                assert!(flag != config, "[{version:?}] {argv:?}");
+            }
+        }
     }
 }
 
@@ -2530,7 +2631,7 @@ fn codex_argv_maps_max_to_the_models_top_level() {
 fn claude_argv_appends_the_effort_flag_at_the_end() {
     use crate::providers::Effort;
     let mut argv = build_cli_args_resume("claude-haiku-4-5", "aaaaaaaa-0000-4000-8000-000000000001", 3, false);
-    CliDialect::Claude.push_effort_args(&mut argv, "claude-haiku-4-5", Some(Effort::Low));
+    CliDialect::Claude.push_effort_args(&mut argv, "claude-haiku-4-5", Some(Effort::Low), None);
     assert_eq!(argv[argv.len() - 2..], ["--effort", "low"], "{argv:?}");
 }
 
@@ -4251,6 +4352,90 @@ fn definitions_missing_fields_are_rejected_not_a_panic() {
     assert_eq!(d.max_turns, Some(4));
     // Removing `effort:` altogether is also fine.
     assert_eq!(crate::skills::agents::parse_agent_definition(&drop_line(&agent, "effort:"), "project").unwrap().effort, None);
+}
+
+#[test]
+fn home_instructions_fixture_names_what_the_check_reads() {
+    use crate::agent_adapter::{home_instructions_skipped, instruction_files, InstructionFiles, CLAUDE_CONFIG_DIR_DROPS_HOME_INSTRUCTIONS};
+    // Synthetic (see the 2.1.347 README): with CLAUDE_CONFIG_DIR set, Claude
+    // Code 2.1.347+ doesn't load these ~/.claude instruction files.
+    const REL: &str = "config-dir/home-instructions.txt";
+    let rec = synthesized(CLAUDE_CONFIG_DIR_DROPS_HOME_INSTRUCTIONS);
+    let fx = rec.label(REL);
+    let names: Vec<String> = rec.text(REL).lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+    assert_eq!(names, ["CLAUDE.md", "rules/"], "[{fx}] lists another file set: update agent_adapter::InstructionFiles to match");
+    for name in &names {
+        let home = tempfile::tempdir().unwrap();
+        let claude = home.path().join(".claude");
+        std::fs::create_dir(&claude).unwrap();
+        match name.strip_suffix('/') {
+            Some(dir) => std::fs::create_dir(claude.join(dir)).unwrap(),
+            None => std::fs::write(claude.join(name), "Say the code word.").unwrap(),
+        }
+        let found = instruction_files(&claude);
+        assert_ne!(found, InstructionFiles::default(), "[{fx}] `{name}` isn't read as an instruction file");
+        let config = home.path().join(".claude-work");
+        std::fs::create_dir(&config).unwrap();
+        let skipped = home_instructions_skipped(
+            Some(rec.version.as_str()),
+            config.to_str(),
+            &home.path().to_string_lossy(),
+            found,
+            instruction_files(&config),
+        );
+        assert_eq!(skipped.map(|s| s.files), Some(found), "[{fx}] `{name}` alone is skipped");
+    }
+}
+
+/// The shape Claude Code 2.1.358 loads for `sandbox.network.allowLocalPorts`
+/// (see the 2.1.358 README): an array of whole numbers from 1 to 65535.
+fn allow_local_ports_loads(value: &Value) -> bool {
+    value.as_array().is_some_and(|ports| {
+        ports.iter().all(|p| p.as_u64().is_some_and(|n| (1..=65535).contains(&n)))
+    })
+}
+
+#[test]
+fn allow_local_ports_fixture_pins_the_shape_we_write() {
+    use crate::orchestrator::cli_runner::{allow_local_ports_value, open_workspace_ports, LocalPorts, ALLOW_LOCAL_PORTS_FLOOR};
+    use crate::workspace_ports::{PortBlock, BLOCK_SIZE, RANGE_END, RANGE_START};
+    // Observed by hand (see the 2.1.358 README): which values Claude Code
+    // loads, and which make it refuse the whole settings value.
+    const REL: &str = "settings/allow-local-ports.txt";
+    let rec = synthesized("2.1.358");
+    let fx = rec.label(REL);
+    let rows: Vec<(bool, Value)> = rec
+        .text(REL)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let (outcome, json) = l.split_once(' ').unwrap_or_else(|| panic!("[{fx}] `{l}` has no value"));
+            let loads = match outcome {
+                "loads" => true,
+                "refused" => false,
+                other => panic!("[{fx}] `{other}` is neither loads nor refused"),
+            };
+            (loads, serde_json::from_str(json).unwrap_or_else(|e| panic!("[{fx}] `{json}` is not JSON: {e}")))
+        })
+        .collect();
+    assert!(rows.iter().any(|(l, _)| *l) && rows.iter().any(|(l, _)| !*l), "[{fx}] needs both outcomes");
+    for (loads, value) in &rows {
+        assert_eq!(allow_local_ports_loads(value), *loads, "[{fx}] {value} reads otherwise than Claude Code did");
+    }
+    // What we write, for the first and the last block of the range, loads.
+    for base in [RANGE_START, RANGE_END - BLOCK_SIZE] {
+        let block = PortBlock::new(base);
+        let value = allow_local_ports_value(block);
+        assert!(allow_local_ports_loads(&value), "[{fx}] we write {value}");
+        assert_eq!(value.as_array().map(Vec::len), Some(BLOCK_SIZE as usize));
+        let mut args = build_cli_args("m", "sys", 10, false);
+        let got = open_workspace_ports(CliDialect::Claude, "none", true, Some(rec.version.as_str()), Some(block), &mut args);
+        assert_eq!(got, LocalPorts::Opened(block));
+        let at = args.iter().position(|a| a == "--settings").unwrap() + 1;
+        let settings: Value = serde_json::from_str(&args[at]).unwrap();
+        assert!(allow_local_ports_loads(&settings["sandbox"]["network"]["allowLocalPorts"]), "[{fx}] {settings}");
+    }
+    assert!(crate::agent_adapter::version_at_least(&rec.version, ALLOW_LOCAL_PORTS_FLOOR));
 }
 
 const FRONTMATTER_LIMIT_VERSION: &str = "2.1.340";

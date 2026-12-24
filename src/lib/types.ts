@@ -867,6 +867,8 @@ export interface Pr {
   /** CI checks on the head commit (open/draft PRs). Absent when the PR has
    *  none or they couldn't be read (no `gh`, no token). */
   checks?: PrChecks;
+  /** The branch the PR merges into, when the answer carried it (#1767). */
+  base?: string;
 }
 
 export type ChecksState = "passing" | "pending" | "failing";

@@ -354,13 +354,20 @@ fn provision_worktree(
     // slashes (a `feat/foo` branch must NOT nest as `.octopus-worktrees/feat/foo`),
     // and the id suffix guarantees two workspaces never share one directory — so a
     // later workspace can never rm -rf an earlier one's tree.
-    let worktrees = project_path.parent().unwrap_or(project_path).join(".octopus-worktrees");
+    let worktrees = worktrees_dir(project_path);
     let dir_name = worktree_dir_name_under(&worktrees, branch, workspace_id);
     let desired = worktrees.join(&dir_name);
     // create_worktree returns where the worktree ACTUALLY landed.
     let actual = crate::git_ops::create_worktree(project_path, branch, &desired)?;
 
     Ok((base, actual, created_branch))
+}
+
+/// The folder a project's worktrees go in: `.octopus-worktrees`, beside the
+/// project. For the Sketchbook that is in `~/.octopush` itself, so it is one
+/// of the folders there that hold work (`secret_places::HOME_OPEN`, #1948).
+pub(crate) fn worktrees_dir(project_path: &Path) -> PathBuf {
+    project_path.parent().unwrap_or(project_path).join(".octopus-worktrees")
 }
 
 /// The directory basename for a workspace's worktree: `<branch-slug>-<id8>`.
@@ -506,7 +513,7 @@ pub fn heal_worktree(
         // Rebuild at this workspace's unique directory. The branch already exists,
         // so create_branch reuses it (created_branch is irrelevant here — we don't
         // change branch ownership on a heal). A rebuilt tree is ours → managed.
-        let worktrees = project_path.parent().unwrap_or(project_path).join(".octopus-worktrees");
+        let worktrees = worktrees_dir(project_path);
         let dir_name = worktree_dir_name_under(&worktrees, &ws.branch, &ws.id);
         let desired = worktrees.join(&dir_name);
         let actual = crate::git_ops::create_worktree(project_path, &ws.branch, &desired)?;

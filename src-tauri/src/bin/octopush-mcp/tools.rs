@@ -343,8 +343,12 @@ pub fn tool_definitions() -> Value {
         def(
             "update_routine",
             "Update an existing routine's fields by id and recompute its next due \
-             time. `enabled` is NOT changed by update (use set_routine_enabled to \
-             toggle it). Same validation as create_routine.",
+             time. An update replaces the whole routine: send every field you want \
+             to keep, because an optional one you leave out goes back to its default \
+             (no fireCondition, conditionTimeoutSecs back to 30). `enabled` is NOT \
+             changed by update (use set_routine_enabled to toggle it). An update made \
+             while the routine is firing applies to its next fire. Same validation as \
+             create_routine.",
             ROUTINE_INPUT_SCHEMA(true),
         ),
         def(
@@ -397,6 +401,7 @@ fn ROUTINE_INPUT_SCHEMA(edit: bool) -> Value {
         "referenceModel": { "type": ["string", "null"], "description": "Optional model for the comparative cost baseline." },
         "budgetUsd": { "type": ["number", "null"], "description": "Optional per-run USD budget cap." },
         "fireCondition": { "type": ["string", "null"], "description": "Optional pre-fire shell command run in the routine's workspace before each fire; the routine fires ONLY if it exits 0 (non-zero ⇒ skip with zero tokens and no run). Leave empty to always fire. e.g. `gh pr view --json reviewThreads -q '…' | grep -q .`." },
+        "conditionTimeoutSecs": { "type": ["integer", "null"], "minimum": 1, "maximum": octopush_lib::routines::CONDITION_TIMEOUT_MAX_SECS, "description": "How many seconds fireCondition may run, 1 to 600 (10 minutes). Omit for the default, 30. Past it the condition is stopped and the window is skipped. Not kept without a fireCondition. While a fire is still in progress (its condition included), another fire of the same routine is skipped." },
         "stageModelOverrides": {
             "type": ["array", "null"],
             "description": "Optional [position, modelId] pairs to override specific stages' models for the fired runs.",
@@ -449,6 +454,7 @@ fn STAGE_ARRAY_SCHEMA() -> Value {
                 "tools": { "type": "array", "items": { "type": "string", "enum": ["read_file", "list_files", "write_file", "run_command"] }, "description": "Tool allowlist; omit to use the role's default set." },
                 "customName": { "type": ["string", "null"], "description": "Optional display label override." },
                 "instructions": { "type": ["string", "null"], "description": "Optional free-form additions to the role's prompt (max 8000 chars)." },
+                "parallelSafe": { "type": "boolean", "description": "You state that the files this stage writes don't clash with the stages beside it, so it may run at the same time as another writer. Refused on an action role. Default false." },
                 "loopTargetPosition": { "type": ["integer", "null"], "description": "Review roles only: earlier stage to loop back to on rejection. Null = no loop." },
                 "loopMaxIterations": { "type": "integer", "description": "Max loop-backs (1-9 when looping, else 0). Default 0." },
                 "loopMode": { "type": ["string", "null"], "enum": ["gated", "auto", null], "description": "'gated' (human-approved) or 'auto'. Required when looping." },
@@ -1169,6 +1175,10 @@ fn build_routine_input(
             obj.insert("stageOverrides".to_string(), json!(encoded));
         }
     }
+    // Said here, naming the field and its range: serde's message has neither.
+    if let Some(limit) = obj.get("conditionTimeoutSecs").filter(|v| !v.is_null() && v.as_i64().is_none()) {
+        return Err(octopush_lib::routines::condition_limit_error(limit));
+    }
     let mut input: octopush_lib::db::RoutineInput = serde_json::from_value(Value::Object(obj))
         .map_err(|e| format!("routine is malformed: {e}"))?;
 
@@ -1227,19 +1237,8 @@ fn build_routine_input(
         }
     }
 
-    // Shared schedule-shape then cross-field validation, then compute next_due —
-    // the exact order the app's validate_routine_input uses (shape errors first).
-    octopush_lib::routines::validate_schedule(&input.schedule_kind, &input.schedule_spec)?;
-    octopush_lib::routines::validate_routine(
-        &input.workspace_mode,
-        &input.schedule_kind,
-        &input.schedule_spec,
-    )?;
-    let next_due = octopush_lib::routines::next_due(
-        &input.schedule_kind,
-        &input.schedule_spec,
-        chrono::Local::now(),
-    );
+    // The same validation, in the same order, as the app's own commands.
+    let next_due = octopush_lib::routines::validate_input(&input)?;
     Ok((input, next_due))
 }
 
@@ -1371,6 +1370,7 @@ fn describe_pipeline_schema() -> Value {
             "tools": "optional allowlist subset of the available tools.",
             "customName": "optional display label.",
             "instructions": "optional free-form prompt additions (<= 8000 chars).",
+            "parallelSafe": "true when the files this stage writes don't clash with the stages beside it: it may then run at the same time as another writer. Not on an action role. Default false.",
             "loopTargetPosition": "review roles only — an EARLIER stage to loop back to on rejection; null = no loop.",
             "loopMaxIterations": "1 to 9 when looping, otherwise 0.",
             "loopMode": "'gated' (human approves each loop) or 'auto'; required when looping.",
@@ -1492,6 +1492,25 @@ mod tests {
             assert!(!text.contains(stale), "describe_pipeline_schema still says '{stale}'");
         }
         assert!(fields["effort"].as_str().unwrap().contains("--effort"));
+    }
+
+    /// `parallelSafe` is advertised, documented and saved, and refused on a
+    /// role that ships, as in the app (#1944).
+    #[test]
+    fn a_stage_can_be_marked_parallel_safe_but_not_one_that_ships() {
+        assert_eq!(STAGE_ARRAY_SCHEMA()["items"]["properties"]["parallelSafe"]["type"], "boolean");
+        assert!(describe_pipeline_schema()["stageFields"]["parallelSafe"].is_string());
+        let db = test_db();
+        let crew = |role: &str| {
+            json!({ "name": "Side by side", "description": "d", "stages": [
+                { "role": "plan", "agentModel": "claude-sonnet-5-5" },
+                { "role": role, "agentModel": "claude-sonnet-5-5", "substrate": "cli", "parents": [0], "parallelSafe": true }
+            ] })
+        };
+        let saved = save_pipeline(&db, &crew("implement"), None).unwrap();
+        assert_eq!((&saved["stages"][0]["parallelSafe"], &saved["stages"][1]["parallelSafe"]), (&json!(false), &json!(true)));
+        let why = save_pipeline(&db, &crew("merge"), None).unwrap_err();
+        assert!(why.contains("its role commits or ships"), "{why}");
     }
 
     /// A stage carrying effort + escalateModel + escalateEffort is accepted by
@@ -2030,6 +2049,32 @@ mod tests {
             Some(seated.as_str()),
             "disable must preserve the exact next_due, not recompute or clear it"
         );
+    }
+
+    /// conditionTimeoutSecs (#1943) is stored, refused out of range by the
+    /// app's own validation, and, like every optional field, back to its
+    /// default when an update leaves it out.
+    #[test]
+    fn routine_condition_limit_round_trips_and_is_checked() {
+        let (db, proj, pipe, ws) = seeded_routine_db();
+        let mut a = fixed_routine_args(&proj, &pipe, &ws);
+        a["fireCondition"] = json!("./ready.sh");
+        a["conditionTimeoutSecs"] = json!(90);
+        let id = create_routine(&db, &a).unwrap()["routineId"].as_str().unwrap().to_string();
+        let stored = || db.get_routine(&id).unwrap().unwrap().condition_timeout_secs;
+        assert_eq!(stored(), Some(90));
+
+        a["routineId"] = json!(id);
+        for bad in [json!(0), json!(-1), json!(601), json!(1.5), json!("90")] {
+            a["conditionTimeoutSecs"] = bad.clone();
+            for err in [create_routine(&db, &a).unwrap_err(), update_routine(&db, &a).unwrap_err()] {
+                assert!(err.contains("conditionTimeoutSecs) must be a whole number from 1 to 600 seconds"), "{bad}: {err}");
+            }
+        }
+        assert_eq!(stored(), Some(90), "a refused update changes nothing");
+        a.as_object_mut().unwrap().remove("conditionTimeoutSecs");
+        update_routine(&db, &a).unwrap();
+        assert_eq!(stored(), None);
     }
 
     /// fireCondition round-trips into the stored column, and empty normalizes to

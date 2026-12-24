@@ -1202,13 +1202,10 @@ impl super::Orchestrator {
             return Ok(Gate::Go);
         }
         let workspace = self.workspace_path(run)?;
-        // The run's stop flag while the boundary is proven: Stop and Abort
-        // (`stop_current_stage`, in the app or the detached worker) cancel
-        // the self-test.
-        let stop = Arc::new(AtomicBool::new(false));
-        self.cancels.lock().insert(run.id.clone(), Arc::clone(&stop));
+        // The drive's stop flag: Stop and Abort (`stop_current_stage`, in the
+        // app or the detached worker) cancel the self-test.
+        let stop = self.cancels.lock().get(&run.id).cloned().unwrap_or_default();
         let proven = self.prove_boundary(&run.id, &workspace, &stop).await;
-        self.cancels.lock().remove(&run.id);
         if self.first_build_aborted(&run.id)? {
             return Ok(Gate::Aborted);
         }

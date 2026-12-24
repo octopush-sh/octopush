@@ -32,6 +32,7 @@ const estimateMock = vi.hoisted(() => vi.fn());
 const cliVersionMock = vi.hoisted(() => vi.fn());
 const floorNoteMock = vi.hoisted(() => vi.fn());
 const knownBadMock = vi.hoisted(() => vi.fn());
+const homeInstructionsMock = vi.hoisted(() => vi.fn());
 const codexTrustMock = vi.hoisted(() => vi.fn());
 const repoHooksMock = vi.hoisted(() => vi.fn());
 const skillShellOffMock = vi.hoisted(() => vi.fn());
@@ -40,15 +41,16 @@ const acknowledgeHooksMock = vi.hoisted(() => vi.fn());
 const repoCrewsMock = vi.hoisted(() => vi.fn());
 const readRepoCrewMock = vi.hoisted(() => vi.fn());
 const planResumeDefaultMock = vi.hoisted(() => vi.fn());
+const retirementsMock = vi.hoisted(() => vi.fn());
 vi.mock("../lib/ipc", async (importOriginal) => {
   const actual = await importOriginal<any>();
   return {
     ...actual,
     ipc: {
-      ...actual.ipc, estimateRunCost: estimateMock, claudeCliVersion: cliVersionMock, claudeModelFloorNote: floorNoteMock, claudeKnownBadNote: knownBadMock, codexTrustNote: codexTrustMock, repoHooksNotice: repoHooksMock,
+      ...actual.ipc, estimateRunCost: estimateMock, claudeCliVersion: cliVersionMock, claudeModelFloorNote: floorNoteMock, claudeKnownBadNote: knownBadMock, claudeHomeInstructionsNote: homeInstructionsMock, codexTrustNote: codexTrustMock, repoHooksNotice: repoHooksMock,
       skillShellOff: skillShellOffMock, setSkillShellOff: setSkillShellOffMock, acknowledgeRepoHooks: acknowledgeHooksMock,
       listRepoCrews: repoCrewsMock, readRepoCrew: readRepoCrewMock,
-      planAutoResumeDefault: planResumeDefaultMock,
+      planAutoResumeDefault: planResumeDefaultMock, modelRetirements: retirementsMock,
     },
   };
 });
@@ -85,6 +87,8 @@ beforeEach(() => {
   floorNoteMock.mockResolvedValue(null);
   knownBadMock.mockReset();
   knownBadMock.mockResolvedValue(null);
+  homeInstructionsMock.mockReset();
+  homeInstructionsMock.mockResolvedValue(null);
   codexTrustMock.mockReset();
   codexTrustMock.mockResolvedValue(null);
   repoHooksMock.mockReset();
@@ -97,6 +101,8 @@ beforeEach(() => {
   acknowledgeHooksMock.mockResolvedValue(undefined);
   planResumeDefaultMock.mockReset();
   planResumeDefaultMock.mockResolvedValue(true);
+  retirementsMock.mockReset();
+  retirementsMock.mockResolvedValue([]);
   storeState.setPlanAutoResume.mockReset();
   storeState.setPlanAutoResume.mockResolvedValue(undefined);
 });
@@ -677,6 +683,32 @@ describe("PipelineSetup Claude Code version preflight", () => {
     expect(screen.queryByTestId("launcher-claude-known-bad")).not.toBeInTheDocument();
   });
 
+  it("notes quietly when Claude Code skips ~/.claude's instructions for a crew with a Claude Code stage", async () => {
+    storeState.pipelines = [cliPipe("claude-sonnet-5-5")];
+    cliVersionMock.mockResolvedValue({ version: "2.1.347", floor: "2.1.314", belowFloor: false, knownBad: null });
+    const note =
+      "Claude Code 2.1.347+ skips ~/.claude/CLAUDE.md because CLAUDE_CONFIG_DIR points at /Users/dev/.claude-work. Copy it there, or unset CLAUDE_CONFIG_DIR for Octopush.";
+    homeInstructionsMock.mockResolvedValue(note);
+    const onBegin = vi.fn();
+    render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={onBegin} executingRun={false} onEditPipeline={vi.fn()} />);
+    const line = await screen.findByTestId("launcher-claude-home-instructions");
+    expect(line).toHaveTextContent(note);
+    expect(line).toHaveAttribute("data-tour", "direct-launcher-home-instructions");
+    expect(line).toHaveClass("text-octo-sage");
+    expect(line).not.toHaveClass("text-octo-warning");
+    fireEvent.click(screen.getByRole("button", { name: /Begin the run/i }));
+    expect(onBegin).toHaveBeenCalled();
+  });
+
+  it("never asks whether ~/.claude's instructions are skipped for a crew with no Claude Code stage", async () => {
+    homeInstructionsMock.mockResolvedValue("Claude Code 2.1.347+ skips ~/.claude/CLAUDE.md …");
+    cliVersionMock.mockResolvedValue({ version: "2.1.347", floor: "2.1.314", belowFloor: false, knownBad: null });
+    render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={vi.fn()} executingRun={false} onEditPipeline={vi.fn()} />);
+    await screen.findByTestId("estimate-range");
+    expect(homeInstructionsMock).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("launcher-claude-home-instructions")).not.toBeInTheDocument();
+  });
+
   it("reads the version for a Codex stage escalating to Claude, and names the model", async () => {
     const pipe = cliPipe("gpt-5-codex");
     (pipe.stages[0] as any).escalateModel = "claude-fable-5-2";
@@ -1169,6 +1201,28 @@ describe("PipelineSetup, Atelier refined (#1352 PR 7)", () => {
   it("says every reason Begin can't be used in the line under the card", () => {
     render0("");
     expect(screen.getByText("Write the brief first")).toBeInTheDocument();
+  });
+
+  it("holds Begin back while a stage runs on a Vertex model past its retirement date", async () => {
+    // A fixed past date on Vertex (Claude Code 2.1.353's changelog): retired
+    // whenever this test runs.
+    const vertex = "claude-opus-4-1@20250805";
+    retirementsMock.mockImplementation(async (models: string[]) =>
+      models.filter((m) => m === vertex).map((model) => ({
+        model, label: "Opus 4.1", platform: "vertex", retires: "2026-09-14", replacement: null, replacementLabel: null,
+      })),
+    );
+    storeState.pipelines = [{ ...PIPE, stages: PIPE.stages.map((s, i) => (i === 1 ? { ...s, agentModel: vertex } : s)) }];
+    const onBegin = vi.fn();
+    render0("build it", onBegin);
+    const reason = "Opus 4.1 retired on Vertex: pick another model there for its stages";
+    const begin = screen.getByRole("button", { name: "Begin the run" });
+    await waitFor(() => expect(begin).toHaveAttribute("title", reason));
+    expect(begin).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByText(reason)).toBeInTheDocument();
+    expect(await screen.findByTestId("launcher-model-retirement")).toHaveAttribute("data-phase", "retired");
+    fireEvent.keyDown(screen.getByLabelText("The brief"), { key: "Enter", metaKey: true });
+    expect(onBegin).not.toHaveBeenCalled();
   });
 
   it("keeps the arrow keys to the tickets: the pencil and a ticket's menu keep theirs", async () => {

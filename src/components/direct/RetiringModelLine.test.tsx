@@ -15,7 +15,12 @@ const { RetiringModelLine } = await import("./RetiringModelLine");
 const { resetModelRetirementCache } = await import("../../lib/modelRetirement");
 
 const retirement = (model: string): ModelRetirement => ({
-  model, label: "Sonnet 4.5", retires: "2026-11-30", replacement: "claude-sonnet-5-5", replacementLabel: "Sonnet 5.5",
+  model, label: "Sonnet 4.5", platform: "firstParty", retires: "2026-11-30", replacement: "claude-sonnet-5-5", replacementLabel: "Sonnet 5.5",
+});
+
+const VERTEX_OPUS_41 = "claude-opus-4-1@20250805";
+const vertexOpus41 = (model: string): ModelRetirement => ({
+  model, label: "Opus 4.1", platform: "vertex", retires: "2026-09-14", replacement: null, replacementLabel: null,
 });
 
 function stage(position: number, agentModel: string, escalateModel: string | null = null): PipelineStage {
@@ -121,6 +126,21 @@ describe("RetiringModelLine", () => {
       expect.objectContaining({ title: "Couldn't switch this crew", body: "a stage needs a model" }),
     ));
     expect(screen.getByTestId("launcher-model-retirement")).toBeInTheDocument();
+  });
+
+  it("a Vertex model past its date names the platform, offers no switch and says Begin waits", async () => {
+    vi.setSystemTime(new Date("2026-12-24T09:00:00Z"));
+    ipcMock.modelRetirements.mockImplementation(async (models: string[]) =>
+      models.filter((m) => m === VERTEX_OPUS_41).map(vertexOpus41),
+    );
+    render(<RetiringModelLine pipeline={crew("p", [stage(0, VERTEX_OPUS_41)])} overrides={{}} onSwitched={vi.fn()} />);
+    const text = await screen.findByText("Opus 4.1 retired on Vertex on Sep 14, so a stage on it will fail.");
+    expect(text).toHaveClass("text-octo-rouge");
+    expect(text.getAttribute("title")).toContain("can't begin");
+    expect(screen.getByTestId("launcher-model-retirement-ask")).toHaveTextContent(
+      "Pick another model on Vertex for that stage in the crew builder; Octopush won't move it to another provider.",
+    );
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
   });
 
   it("a launcher pick alone warns but offers no switch of the saved crew", async () => {

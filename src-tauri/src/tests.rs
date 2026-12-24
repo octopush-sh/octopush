@@ -860,7 +860,7 @@ mod workspace_tests {
             loop_target_position: None, loop_max_iterations: 0, loop_mode: None,
             loop_iterations: 0, diff_snapshot: None, max_iterations: 25, parents: vec![],
             tools: None, custom_name: None, instructions: None, session_id: None,
-            resume_pending: false, baseline_commit: None, blocked_questions: None, blocked_transcript: None, secret_hold: None,
+            resume_pending: false, baseline_commit: None, blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![],
             escalate_model: None, escalate_effort: None, escalated: false,
         };
         let huge = format!(
@@ -891,7 +891,7 @@ mod workspace_tests {
             loop_target_position: None, loop_max_iterations: 0, loop_mode: None,
             loop_iterations: 0, diff_snapshot: Some("+line\n".repeat(15_000)), max_iterations: 25,
             parents: vec![], tools: None, custom_name: None, instructions: None,
-            session_id: None, resume_pending: false, baseline_commit: None, blocked_questions: None, blocked_transcript: None, secret_hold: None,
+            session_id: None, resume_pending: false, baseline_commit: None, blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![],
             escalate_model: None, escalate_effort: None, escalated: false,
         };
         // 16 stages ≈ 16 × ~96KB capped diffs ≈ >1.5MB serialized before the budget.
@@ -983,7 +983,7 @@ mod workspace_tests {
             loop_mode: None, max_iterations: 30, pos_x: Some(10.0), pos_y: Some(20.0),
             parents: vec![], tools: Some(vec!["read_file".into(), "list_files".into()]),
             custom_name: Some("The Plan".into()), instructions: Some("be terse".into()),
-            effort: None, escalate_model: None, escalate_effort: None, mcp_servers: vec![],
+            effort: None, escalate_model: None, escalate_effort: None, mcp_servers: vec![], parallel_safe: false,
         };
         let pid = a.save_pipeline(None, "My Pipe", "d", &[draft.clone()]).unwrap();
         let synced = a.list_custom_pipelines_for_sync().unwrap();
@@ -1013,7 +1013,7 @@ mod workspace_tests {
             checkpoint: false, loop_target_position: None, loop_max_iterations: 0,
             loop_mode: None, max_iterations: 25, pos_x: None, pos_y: None,
             parents: vec![], tools: None, custom_name: None, instructions: None,
-            effort: None, escalate_model: None, escalate_effort: None, mcp_servers: vec![],
+            effort: None, escalate_model: None, escalate_effort: None, mcp_servers: vec![], parallel_safe: false,
         };
         let pid = db.save_pipeline(None, "Local Newer", "d", &[draft.clone()]).unwrap();
         // A pulled copy stamped in the past must be skipped…
@@ -1076,7 +1076,7 @@ mod workspace_tests {
             checkpoint: false, loop_target_position: None, loop_max_iterations: 0,
             loop_mode: None, max_iterations: 25, pos_x: None, pos_y: None,
             parents: vec![], tools: None, custom_name: None, instructions: None,
-            effort: None, escalate_model: None, escalate_effort: None, mcp_servers: vec![],
+            effort: None, escalate_model: None, escalate_effort: None, mcp_servers: vec![], parallel_safe: false,
         };
         let pid = db.save_pipeline(None, "P", "d", &[draft.clone()]).unwrap();
         let (t1, _) = db.pipeline_sync_state(&pid).unwrap().unwrap();
@@ -1099,7 +1099,7 @@ mod workspace_tests {
             loop_mode: None, max_iterations: 25, pos_x: None, pos_y: None,
             parents: vec![], tools: None, custom_name: None, instructions: None,
             effort: None, escalate_model: None, escalate_effort: None,
-            mcp_servers: vec![" tracker ".into(), "docs".into(), "tracker".into(), "".into()],
+            mcp_servers: vec![" tracker ".into(), "docs".into(), "tracker".into(), "".into()], parallel_safe: false,
         };
         let pid = a.save_pipeline(None, "With MCP", "d", &[draft.clone()]).unwrap();
         let both = vec!["docs".to_string(), "tracker".to_string()];
@@ -3443,6 +3443,16 @@ mod pr_state_tests {
     }
 
     #[test]
+    fn pr_base_is_read_from_gh_and_rest_answers() {
+        let gh = serde_json::json!({ "number": 7, "url": "u", "title": "t", "state": "open", "baseRefName": "auth-flow" });
+        assert_eq!(crate::github::pr_from_json(&gh).base.as_deref(), Some("auth-flow"));
+        let rest = serde_json::json!({ "number": 7, "html_url": "u", "title": "t", "state": "open", "base": { "ref": "main" } });
+        assert_eq!(crate::github::pr_from_json(&rest).base.as_deref(), Some("main"));
+        let none = serde_json::json!({ "number": 7, "html_url": "u", "title": "t", "state": "open" });
+        assert_eq!(crate::github::pr_from_json(&none).base, None);
+    }
+
+    #[test]
     fn pr_state_merged_when_closed_and_merged_at_set() {
         let raw = serde_json::json!({
             "number": 41, "html_url": "https://x/pr/41", "title": "Ship",
@@ -3885,6 +3895,7 @@ mod runner_helpers_tests {
             worktree_diff: None,
             history: None,
             concurrent_work: None,
+            side_by_side: None,
             review_rubric: None,
         }
     }
@@ -4027,6 +4038,7 @@ mod runner_helpers_tests {
             worktree_diff: None,
             history: None,
             concurrent_work: None,
+            side_by_side: None,
             review_rubric: None,
         };
         let s = user_input_for("implement", "Add a dark-mode toggle", &input, None);
@@ -4198,6 +4210,7 @@ mod runner_helpers_tests {
             worktree_diff: None,
             history: None,
             concurrent_work: None,
+            side_by_side: None,
             review_rubric: None,
         };
         let s = user_input_for("code_review", "T", &input, None);
@@ -4260,7 +4273,7 @@ mod pipeline_crud_tests {
             max_iterations: 25,
             pos_x: None, pos_y: None, parents: Vec::new(), tools: None,
             custom_name: None, instructions: None, effort: None,
-            escalate_model: None, escalate_effort: None, mcp_servers: vec![],
+            escalate_model: None, escalate_effort: None, mcp_servers: vec![], parallel_safe: false,
         }
     }
 
@@ -4497,7 +4510,7 @@ mod pipeline_crud_tests {
             checkpoint: false, loop_target_position: None, loop_max_iterations: 0, loop_mode: None,
             max_iterations: 25, pos_x: None, pos_y: None, parents: vec![], tools: None,
             custom_name: None, instructions: None, effort: None,
-            escalate_model: None, escalate_effort: None, mcp_servers: vec![],
+            escalate_model: None, escalate_effort: None, mcp_servers: vec![], parallel_safe: false,
         };
         assert!(db.validate_pipeline_stages(&[mk("code_review")]).is_ok());
         assert!(db.validate_pipeline_stages(&[mk("bogus_role")]).is_err());
@@ -5287,7 +5300,7 @@ mod run_crud_tests {
             max_iterations: 25, pos_x: None, pos_y: None, parents: vec![], tools: None,
             custom_name: None, instructions: None, effort: None,
             escalate_model: None, escalate_effort: None,
-            mcp_servers: servers.iter().map(|s| s.to_string()).collect(),
+            mcp_servers: servers.iter().map(|s| s.to_string()).collect(), parallel_safe: false,
         };
         let cfg = |command: &str| McpServerConfig {
             command: command.into(),
@@ -6213,7 +6226,7 @@ mod orchestrator_tests {
 
     /// A stage launched before its workspace's mission came to ship nothing
     /// is stopped once it does (#1275): the run pauses for recovery and the
-    /// journal says why.
+    /// journal says why. A stage with an escalation policy too (#1955).
     #[tokio::test]
     async fn a_stage_running_when_the_posture_tightens_is_stopped() {
         /// Runs until its cancel flag is raised (up to 30 s).
@@ -6240,6 +6253,7 @@ mod orchestrator_tests {
         let pid = db.lock().insert_pipeline("Stoppable", "d", false).unwrap();
         db.lock().insert_pipeline_stage(&pid, 0, "plan", "m", "api", false, None, 0, None, 25).unwrap();
         let run_id = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        db.lock().conn_ref().execute("UPDATE run_stages SET escalate_model = 'strong-m' WHERE run_id = ?1", [&run_id]).unwrap();
         let captured = Arc::new(Mutex::new(None));
         let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
         let orch = Arc::new(Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(PatientRunner { captured: Arc::clone(&captured) })));
@@ -6852,6 +6866,48 @@ mod orchestrator_tests {
         assert!(orch_for(&db).try_escalate(&run, &stage).unwrap());
     }
 
+    /// A Codex stage stopped because Codex isn't signed in: the recorded
+    /// `codex/0.180.0` stderr through the real outcome, with no stream.
+    struct CodexSignedOutRunner {
+        calls: Arc<Mutex<usize>>,
+    }
+    #[async_trait::async_trait]
+    impl AgentRunner for CodexSignedOutRunner {
+        async fn run(
+            &self,
+            stage: &StageSpec,
+            _input: &StageInput,
+            _ctx: &StageContext,
+        ) -> crate::error::AppResult<StageOutcome> {
+            use crate::orchestrator::cli_runner::{build_codex_outcome, CliUsage, CodexAccum};
+            *self.calls.lock() += 1;
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/codex/0.180.0/config/approval_policy.stderr");
+            let stderr = std::fs::read_to_string(path).unwrap();
+            Ok(build_codex_outcome(&CodexAccum::default(), CliUsage::default(), false, ArtifactKind::Diff, &stage.agent_model, &stderr))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_signed_out_codex_stage_halts_once_and_never_escalates() {
+        // A Codex stage with a model escalation: a stronger model meets the
+        // same missing sign-in, so the run stops after one attempt.
+        let (db, run) = esc_run_on("cli", "gpt-5.5", None, Some("gpt-5.5-pro"), None);
+        let calls = Arc::new(Mutex::new(0));
+        let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let orch = Orchestrator::new_with_runner(
+            Arc::clone(&db), sink, Box::new(CodexSignedOutRunner { calls: Arc::clone(&calls) }));
+        let status = orch.run_to_pause(&run).await.unwrap();
+        assert_eq!(status, RunStatus::Paused);
+        assert_eq!(*calls.lock(), 1, "no escalation, no retry");
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert_eq!(stage.status, "failed");
+        assert!(!stage.escalated);
+        let err = stage.error.as_deref().unwrap();
+        assert!(crate::orchestrator::cli_runner::is_codex_signed_out(err), "{err}");
+        assert!(!orch.try_escalate(&run, &stage).unwrap(), "asked again, it still refuses");
+    }
+
     /// A Codex stage that stalled before any `turn.completed`, through the
     /// real stopped-stage path: `map` is the usage it streamed (none).
     struct CodexStalledRunner;
@@ -7247,6 +7303,95 @@ mod orchestrator_tests {
             "{log:?}"
         );
         assert!(!crate::fleet_status::is_transient_halt(stage.error.as_deref()), "never a transient wait");
+    }
+
+    #[tokio::test]
+    async fn a_skill_that_cant_build_its_prompt_halts_without_escalating() {
+        // #1669: the prompt never builds, on any model, so neither an
+        // escalation nor a retry runs, and no session ran to resume.
+        use crate::orchestrator::cli_runner::is_skill_prompt_failed;
+        let line = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,
+            "session_id":"sess-skill","total_cost_usd":0,
+            "errors":["Skill /release-notes could not build its prompt: shell command `git describe` exited with code 128"]}"#;
+        let (db, run) = esc_run(None, Some("strong-m"), None);
+        let calls = Arc::new(Mutex::new(0));
+        let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let orch = Orchestrator::new_with_runner(
+            Arc::clone(&db), sink, Box::new(DeferredRunner { line, exit_success: false, calls: Arc::clone(&calls) }));
+        let status = orch.run_to_pause(&run).await.unwrap();
+        assert_eq!(status, RunStatus::Paused);
+        assert_eq!(*calls.lock(), 1, "no escalation and no retry");
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert_eq!(stage.status, "failed");
+        assert!(!stage.escalated);
+        assert!(stage.error.as_deref().is_some_and(is_skill_prompt_failed), "{:?}", stage.error);
+        assert_eq!(stage.session_id, None, "no turn ran: nothing to resume");
+        let log = db.lock().list_stage_log(&stage.id).unwrap();
+        assert!(
+            log.iter().any(|e| e.contains(
+                "Stage halted — The skill /release-notes couldn't build its prompt: its shell command failed. \
+                 Fix the skill in .claude/skills (or ask the repo's owner), then re-run."
+            )),
+            "{log:?}"
+        );
+        assert!(!crate::fleet_status::is_transient_halt(stage.error.as_deref()), "never a transient wait");
+    }
+
+    #[test]
+    fn try_escalate_refuses_a_skill_that_cant_build_its_prompt() {
+        let (db, run) = esc_run(None, Some("strong-m"), None);
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        let error = "The command /ship couldn't build its prompt. Fix the command in .claude/commands (or ask the \
+                     repo's owner), then re-run.\n(halt: skill_prompt_failed)";
+        db.lock().fail_run_stage(&stage.id, error).unwrap();
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert!(!orch_for(&db).try_escalate(&run, &stage).unwrap(), "a stronger model gets the same prompt");
+        let reloaded = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert!(!reloaded.escalated && reloaded.status == "failed");
+    }
+
+    #[test]
+    fn a_skill_prompt_failure_is_read_only_on_a_stop_before_any_turn() {
+        use crate::orchestrator::cli_runner::{is_budget_stop, is_skill_prompt_failed, parse_cli_result};
+        let stop = |errors: &str, turns: u64| {
+            format!(
+                r#"{{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":{turns},
+                "session_id":"s","total_cost_usd":0,"errors":{errors}}}"#
+            )
+        };
+        // A plain exit 1 with no turns keeps the generic path and its session.
+        let plain = parse_cli_result(&stop("[]", 0), false, ArtifactKind::Diff, "Error: boom").unwrap();
+        let err = plain.error.as_deref().unwrap();
+        assert!(!is_skill_prompt_failed(err) && err.starts_with("claude stopped early"), "{err}");
+        assert_eq!(plain.session_id.as_deref(), Some("s"));
+        // Nor does a shell command that names no skill or command, or a hook.
+        for stderr in ["Error: shell command `false` exited with code 1", "Error: hook command failed"] {
+            let out = parse_cli_result(&stop("[]", 0), false, ArtifactKind::Diff, stderr).unwrap();
+            assert!(!is_skill_prompt_failed(out.error.as_deref().unwrap()), "{stderr}");
+        }
+        // A stage that ran turns keeps its own error, whatever it says.
+        let named = r#"["Skill /x could not build its prompt"]"#;
+        let ran = parse_cli_result(&stop(named, 3), false, ArtifactKind::Diff, "").unwrap();
+        assert!(!is_skill_prompt_failed(ran.error.as_deref().unwrap()));
+        // A budget stop keeps its cause.
+        let budget = r#"{"type":"result","subtype":"error_max_budget_usd","is_error":true,"num_turns":0,"total_cost_usd":1.0}"#;
+        let err = parse_cli_result(budget, false, ArtifactKind::Diff, "Error: /x: shell command failed").unwrap().error.unwrap();
+        assert!(is_budget_stop(&err) && !is_skill_prompt_failed(&err), "{err}");
+        // From stderr alone: a line that starts with `/name`.
+        let out = parse_cli_result(&stop("[]", 0), false, ArtifactKind::Diff, "Error: /lint-fix: shell command failed (exit code 2)").unwrap();
+        let err = out.error.as_deref().unwrap();
+        assert!(is_skill_prompt_failed(err), "{err}");
+        assert!(err.starts_with(
+            "The skill or command /lint-fix couldn't build its prompt: its shell command failed. \
+             Fix it in .claude/skills or .claude/commands (or ask the repo's owner), then re-run.\n"
+        ), "{err}");
+        assert_eq!(out.session_id, None);
+        // A custom command with a quoted name and no shell wording.
+        let quoted = r#"["Failed to expand the prompt of custom command \"ship\""]"#;
+        let err = parse_cli_result(&stop(quoted, 0), true, ArtifactKind::Diff, "").unwrap().error.unwrap();
+        assert!(err.starts_with(
+            "The command /ship couldn't build its prompt. Fix the command in .claude/commands (or ask the repo's owner), then re-run.\n"
+        ), "{err}");
     }
 
     #[test]
@@ -9303,6 +9448,7 @@ mod orchestrator_tests {
             base_branch: None,
             branch_prefix: None,
             fire_condition: None,
+            condition_timeout_secs: None,
         }
     }
 
@@ -11304,6 +11450,521 @@ mod orchestrator_tests {
         assert_eq!(db.lock().list_runs("w2").unwrap().len(), 1);
     }
 
+    // ── A condition's time limit, and one fire at a time (#1943) ────────────
+
+    fn firing_orch(db: &Arc<Mutex<Db>>) -> Arc<Orchestrator> {
+        firing_orch_with(db, Arc::new(CollectingSink { events: Mutex::new(vec![]) }))
+    }
+
+    fn firing_orch_with(db: &Arc<Mutex<Db>>, sink: Arc<dyn EventSink>) -> Arc<Orchestrator> {
+        let runner = RecordingRunner { seen: Arc::new(Mutex::new(vec![])) };
+        Arc::new(Orchestrator::new_with_runner(Arc::clone(db), sink, Box::new(runner)))
+    }
+
+    fn count(db: &Arc<Mutex<Db>>, table: &str) -> i64 {
+        db.lock().conn_ref().query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap()
+    }
+
+    /// A due hourly Routine `id` in workspace `ws` with `condition`.
+    fn due_routine(db: &Arc<Mutex<Db>>, id: &str, ws: &str, condition: &str, limit: Option<i64>) {
+        let db = db.lock();
+        let pid = db.insert_pipeline(id, "d", false).unwrap();
+        db.insert_pipeline_stage(&pid, 0, "plan", "m", "api", false, None, 0, None, 25).unwrap();
+        let mut input = routine_input(&pid, "interval", "3600");
+        input.fixed_workspace_id = Some(ws.into());
+        input.fire_condition = Some(condition.into());
+        input.condition_timeout_secs = limit;
+        db.insert_routine(id, &input, Some(LONG_PAST), true).unwrap();
+    }
+
+    const LONG_PAST: &str = "2000-01-01T00:00:00+00:00";
+
+    /// A command held open by the test: it notes its start in `dir/started`
+    /// and ends, with `exit`, once `dir/go` exists.
+    fn held(dir: &std::path::Path, exit: i32) -> String {
+        format!("echo x >> '{0}/started'; until [ -e '{0}/go' ]; do sleep 0.02; done; exit {exit}", dir.display())
+    }
+
+    /// Wait (in real time, up to 10 s) for `check`.
+    async fn wait_until(what: &str, check: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if check() {
+                return;
+            }
+            tokio::task::spawn_blocking(|| std::thread::sleep(std::time::Duration::from_millis(20))).await.unwrap();
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    fn last_outcome(db: &Arc<Mutex<Db>>, id: &str) -> String {
+        db.lock().get_routine(id).unwrap().and_then(|r| r.last_outcome).unwrap_or_default()
+    }
+
+    fn second_workspace(db: &Arc<Mutex<Db>>) {
+        db.lock().insert_workspace("w2", "p1", "W2", "t", "b2", Some("/tmp"), "", None).unwrap();
+    }
+
+    /// The limit is the Routine's own, in both workspace modes: a condition
+    /// past the default 30 s and inside its limit fires, and past its limit it
+    /// is skipped with that number. On a paused clock, so nothing waits: the
+    /// blocking task keeps tokio from advancing it by itself.
+    #[tokio::test(start_paused = true)]
+    async fn a_condition_runs_up_to_its_own_limit() {
+        use crate::routines::{FireOutcome, SkipReason};
+        use std::time::Duration;
+        let (_hold, held_open) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || held_open.recv());
+        // (fresh mode, its limit, how long the condition runs, the limit it meets)
+        for (fresh, limit, elapsed, met) in [
+            (false, None, 31, Some(30)),
+            (false, Some(60), 45, None),
+            (false, Some(60), 61, Some(60)),
+            (false, Some(600), 599, None),
+            (true, Some(60), 45, None),
+            (true, Some(60), 61, Some(60)),
+        ] {
+            let case = format!("fresh: {fresh}, limit {limit:?} after {elapsed}s");
+            let (db, _ws) = db_with_workspace();
+            let (dir, tmp) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let condition = held(dir.path(), 0);
+            let (orch, id) = if fresh {
+                (fresh_hooks_routine(&db, &sample_project(tmp.path()), None, Some(&condition)), "r-fresh")
+            } else {
+                due_routine(&db, "r", "w1", &condition, None);
+                (firing_orch(&db), "r")
+            };
+            db.lock().conn_ref().execute("UPDATE routines SET condition_timeout_secs = ?1", [limit]).unwrap();
+            let fire = tokio::spawn(orch.run_routine_now(id));
+            wait_until("the condition to start", || dir.path().join("started").exists()).await;
+            tokio::time::advance(Duration::from_secs(elapsed)).await;
+            if let Some(secs) = met {
+                wait_until("the limit", || fire.is_finished()).await;
+                let timed_out = SkipReason::ConditionError(format!("condition timed out after {secs}s"));
+                assert_eq!(fire.await.unwrap().unwrap(), FireOutcome::Skipped(timed_out), "{case}");
+            } else {
+                // Time for a wrong limit to end it; a slow machine only makes
+                // this miss one, never fail.
+                tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(50))).await.unwrap();
+                assert!(!fire.is_finished(), "{case}");
+                std::fs::write(dir.path().join("go"), "").unwrap();
+                assert_eq!(fire.await.unwrap().unwrap(), FireOutcome::Dispatched, "{case}");
+            }
+        }
+    }
+
+    /// A timed-out command the kill can't reach (a root-owned child) or end (a
+    /// dead mount) is left behind after 2 s, so its Routine can fire again, and
+    /// the row says it couldn't be stopped. The clock is paused and nothing
+    /// holds it, so tokio skips the waits; one without a bound would meet the
+    /// outer minute.
+    #[tokio::test(start_paused = true)]
+    async fn a_command_that_cant_be_killed_doesnt_hold_its_fire() {
+        use crate::routines::{evaluate_condition_with_path, login_shell_path, ConditionEval, TEST_UNKILLABLE};
+        use std::time::Duration;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let shell = dir.path().join("stuck-shell");
+        std::fs::write(&shell, "#!/bin/sh\nexec sleep 3\n").unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (second, minute) = (Duration::from_secs(1), Duration::from_secs(60));
+        TEST_UNKILLABLE.set(true);
+        let condition = tokio::time::timeout(minute, evaluate_condition_with_path("sleep 3", dir.path(), second, "/usr/bin:/bin")).await;
+        let path = tokio::time::timeout(minute, login_shell_path(shell.to_str().unwrap(), second)).await;
+        TEST_UNKILLABLE.set(false);
+        assert_eq!(condition, Ok(ConditionEval::Error("condition timed out after 1s and couldn't be stopped".into())));
+        assert_eq!(path, Ok(None));
+    }
+
+    /// The stored limit: unset reads as 30 s, and a value nothing validated
+    /// is clamped. The app's commands refuse one out of range by naming it
+    /// (the MCP server's test is beside its tools).
+    #[test]
+    fn a_condition_limit_is_1_to_600_seconds_and_defaults_to_30() {
+        use crate::routines::condition_timeout;
+        let secs = [None, Some(1), Some(600), Some(9_000), Some(-3)].map(|s| condition_timeout(s).as_secs());
+        assert_eq!(secs, [30, 1, 600, 600, 1]);
+        let check = |limit| {
+            let mut input = routine_input("pl", "interval", "3600");
+            input.condition_timeout_secs = limit;
+            crate::commands::validate_routine_input(&input).map_err(|e| e.to_string())
+        };
+        for ok in [None, Some(1), Some(600)] {
+            assert!(check(ok).unwrap().is_some(), "{ok:?} is accepted, with its next due time");
+        }
+        for bad in [0, -1, 601] {
+            let err = check(Some(bad)).unwrap_err();
+            assert!(err.contains("from 1 to 600 seconds"), "{bad}: {err}");
+        }
+    }
+
+    /// A database from before the column: its Routine reads as the default,
+    /// then keeps the limit it's given, only while it has a condition.
+    #[test]
+    fn a_routine_saved_before_the_limit_reads_as_the_default() {
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        db.insert_project("p1", "P", "/tmp/p").unwrap();
+        let pid = db.insert_pipeline("RP", "d", false).unwrap();
+        let mut input = routine_input(&pid, "daily", "09:00");
+        input.fire_condition = Some("./ready.sh".into());
+        db.insert_routine("r", &input, None, true).unwrap();
+        db.conn_ref().execute("ALTER TABLE routines DROP COLUMN condition_timeout_secs", []).unwrap();
+        drop(db);
+
+        let db = Db::open(tmp.path()).unwrap();
+        let stored = || db.get_routine("r").unwrap().unwrap();
+        assert_eq!(stored().fire_condition.as_deref(), Some("./ready.sh"));
+        assert_eq!(crate::routines::condition_timeout(stored().condition_timeout_secs).as_secs(), 30);
+        input.condition_timeout_secs = Some(90);
+        db.update_routine("r", &input, None).unwrap();
+        assert_eq!(stored().condition_timeout_secs, Some(90));
+        input.fire_condition = Some("  ".into());
+        db.update_routine("r", &input, None).unwrap();
+        assert_eq!(stored().condition_timeout_secs, None, "no condition, no limit");
+        input.condition_timeout_secs = Some(90);
+        db.insert_routine("new", &input, None, true).unwrap();
+        assert_eq!(db.get_routine("new").unwrap().unwrap().condition_timeout_secs, None, "nor in a new one");
+    }
+
+    /// While a Routine fires, its next window and a "Run now" are skipped,
+    /// saying what the fire is on; the window is consumed, and the first
+    /// fire's outcome is the one that stays. Another Routine isn't held up,
+    /// and "Run now" runs it though it is off.
+    #[tokio::test]
+    async fn a_routine_fires_one_at_a_time() {
+        use crate::routines::{FireOutcome, SkipReason, PHASE_CONDITION};
+        let (db, w1) = db_with_workspace();
+        second_workspace(&db);
+        let dir = tempfile::tempdir().unwrap();
+        due_routine(&db, "r", "w1", &held(dir.path(), 0), None);
+        let orch = firing_orch(&db);
+        orch.fire_due_routines();
+        wait_until("the condition to start", || dir.path().join("started").exists()).await;
+
+        // Scheduled over scheduled.
+        db.lock().set_routine_next_due("r", Some(LONG_PAST)).unwrap();
+        orch.fire_due_routines();
+        wait_until("the second window's skip", || last_outcome(&db, "r") == "condition still running").await;
+        assert_ne!(db.lock().get_routine("r").unwrap().unwrap().next_due_at.as_deref(), Some(LONG_PAST), "window consumed");
+
+        // By hand over scheduled.
+        let by_hand = Arc::clone(&orch).run_routine_now("r").await.unwrap();
+        assert_eq!(by_hand, FireOutcome::Skipped(SkipReason::StillFiring(PHASE_CONDITION)));
+        assert_eq!(by_hand.view().skip, Some("still_firing"));
+        assert_eq!(by_hand.view().reason.as_deref(), Some("condition still running"));
+
+        due_routine(&db, "other", "w2", "true", None);
+        db.lock().set_routine_enabled("other", false, None).unwrap();
+        assert_eq!(Arc::clone(&orch).run_routine_now("other").await.unwrap(), FireOutcome::Dispatched);
+
+        assert_eq!(last_outcome(&db, "r"), "condition still running");
+        std::fs::write(dir.path().join("go"), "").unwrap();
+        wait_until("the first fire's outcome", || last_outcome(&db, "r") == "dispatched").await;
+        assert_eq!(db.lock().list_runs(&w1).unwrap().len(), 1, "one run");
+        assert_eq!(std::fs::read_to_string(dir.path().join("started")).unwrap(), "x\n", "the condition ran once");
+    }
+
+    /// Panics on the first event it gets.
+    struct PanicOnceSink(std::sync::atomic::AtomicBool);
+    impl EventSink for PanicOnceSink {
+        fn emit(&self, _event: &str, _payload: Value) {
+            if !self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                panic!("the first event");
+            }
+        }
+    }
+
+    /// However a fire ends (done, skipped, failed, dropped or panicked), its
+    /// Routine can fire again.
+    #[tokio::test]
+    async fn a_routine_can_fire_again_however_its_fire_ended() {
+        use crate::routines::{FireOutcome, SkipReason};
+        use std::time::Duration;
+        let not_met = FireOutcome::Skipped(SkipReason::ConditionNotMet);
+        let (db, _ws) = db_with_workspace();
+        let set = |column: &str, value: Option<&str>| {
+            db.lock().conn_ref().execute(&format!("UPDATE routines SET {column} = ?1"), [value]).unwrap();
+        };
+        due_routine(&db, "r", "w1", "exit 1", None);
+        let orch = firing_orch_with(&db, Arc::new(PanicOnceSink(false.into())));
+
+        let panicked = tokio::spawn(Arc::clone(&orch).run_routine_now("r")).await;
+        assert!(panicked.unwrap_err().is_panic());
+        assert_eq!(last_outcome(&db, "r"), "error: the fire stopped before it ended");
+        assert_eq!(Arc::clone(&orch).run_routine_now("r").await.unwrap(), not_met, "after a panic");
+        assert_eq!(Arc::clone(&orch).run_routine_now("r").await.unwrap(), not_met, "after a skip");
+
+        set("fixed_workspace_id", None);
+        assert!(Arc::clone(&orch).run_routine_now("r").await.is_err(), "no workspace is a hard error");
+        set("fixed_workspace_id", Some("w1"));
+        assert_eq!(Arc::clone(&orch).run_routine_now("r").await.unwrap(), not_met, "after an error");
+
+        let dir = tempfile::tempdir().unwrap();
+        set("fire_condition", Some(&held(dir.path(), 0)));
+        let dropped = tokio::time::timeout(Duration::from_millis(200), Arc::clone(&orch).run_routine_now("r")).await;
+        assert!(dropped.is_err(), "still in its condition, and dropped");
+        set("fire_condition", Some("true"));
+        assert_eq!(Arc::clone(&orch).run_routine_now("r").await.unwrap(), FireOutcome::Dispatched, "after a drop");
+    }
+
+    /// What was checked before the condition is checked again after it: the
+    /// Routine and its workspace may have changed in those minutes.
+    #[tokio::test]
+    async fn a_fire_looks_again_after_its_condition() {
+        use crate::routines::{FireOutcome, FireTrigger::*, SkipReason};
+        let turn_off = |db: &Db| db.set_routine_enabled("r", false, None).unwrap();
+        let delete = |db: &Db| db.delete_routine("r").unwrap();
+        let busy = |db: &Db| {
+            let run = db.create_run("w1", &db.get_routine("r").unwrap().unwrap().pipeline_id, "t", None, None, &[]).unwrap();
+            db.set_run_status(&run, "running", false).unwrap();
+        };
+        let drop_workspace = |db: &Db| drop(db.delete_workspace("w1").unwrap());
+        // An edit is the next fire's: this one ends on the workspace it
+        // started in, and doesn't turn off a Routine that moved to another.
+        let move_then_drop = |db: &Db| {
+            db.conn_ref().execute("UPDATE routines SET fixed_workspace_id = 'w2'", []).unwrap();
+            db.delete_workspace("w1").unwrap();
+        };
+        // The workspace's worktree is another folder now, whose repo hooks
+        // nobody approved: the crew (on Claude Code) would load those.
+        let hooked = tempfile::tempdir().unwrap();
+        std::fs::write(hooked.path().join(".mcp.json"), r#"{"mcpServers":{"db":{"command":"npx db"}}}"#).unwrap();
+        let move_worktree = |db: &Db| {
+            db.conn_ref().execute("UPDATE workspaces SET worktree_path = ?1 WHERE id = 'w1'", [hooked.path().to_str()]).unwrap();
+            db.conn_ref().execute("UPDATE pipeline_stages SET substrate = 'cli', agent_model = 'claude-sonnet-5'", []).unwrap();
+        };
+        let skipped = FireOutcome::Skipped;
+        // (what happens meanwhile, the fire, its outcome, on afterwards)
+        let cases: [(&dyn Fn(&Db), _, _, _); 8] = [
+            (&turn_off, Scheduled, skipped(SkipReason::TurnedOff), Some(false)),
+            (&turn_off, ByHand, FireOutcome::Dispatched, Some(false)),
+            (&delete, Scheduled, skipped(SkipReason::Deleted), None),
+            (&delete, ByHand, skipped(SkipReason::Deleted), None),
+            (&busy, Scheduled, skipped(SkipReason::Busy), Some(true)),
+            (&drop_workspace, Scheduled, skipped(SkipReason::WorkspaceUnavailable), Some(false)),
+            (&move_then_drop, Scheduled, skipped(SkipReason::WorkspaceUnavailable), Some(true)),
+            (&move_worktree, Scheduled, skipped(SkipReason::HooksChanged { approved_before: false }), Some(true)),
+        ];
+        for (n, (change, trigger, outcome, on)) in cases
+        .into_iter()
+        .enumerate()
+        {
+            let (db, _ws) = db_with_workspace();
+            second_workspace(&db);
+            let dir = tempfile::tempdir().unwrap();
+            due_routine(&db, "r", "w1", &held(dir.path(), 0), None);
+            let orch = firing_orch(&db);
+            let fire = tokio::spawn(async move { orch.fire_routine("r", trigger).await });
+            wait_until("the condition to start", || dir.path().join("started").exists()).await;
+            change(&db.lock());
+            let before = count(&db, "runs");
+            std::fs::write(dir.path().join("go"), "").unwrap();
+            assert_eq!(fire.await.unwrap().unwrap(), outcome, "case {n}");
+            assert_eq!(count(&db, "runs") - before, i64::from(outcome == FireOutcome::Dispatched), "case {n}");
+            let after = db.lock().get_routine("r").unwrap();
+            assert_eq!(after.as_ref().map(|r| r.enabled), on, "case {n}");
+            assert!(after.is_none_or(|r| r.last_outcome == Some(outcome.last_outcome_label())), "case {n}");
+        }
+    }
+
+    /// A fresh Routine: its previous crew resumed during the condition holds
+    /// it, before any worktree; and turned off while its setup script runs, it
+    /// launches nothing and leaves no worktree, unless somebody began a run in
+    /// it meanwhile, which the row says (a failed setup too). A fire meanwhile
+    /// says it is on the setup.
+    #[tokio::test]
+    async fn a_fresh_routine_looks_again_after_its_condition_and_its_setup() {
+        use crate::routines::{FireOutcome, SkipReason, PHASE_SETUP};
+        let (db, ws) = db_with_workspace();
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = sample_project(tmp.path());
+        let dir = tempfile::tempdir().unwrap();
+        let orch = fresh_hooks_routine(&db, &repo, None, Some(&held(dir.path(), 0)));
+        let previous = {
+            let db = db.lock();
+            let pid = db.get_routine("r-fresh").unwrap().unwrap().pipeline_id;
+            let run = db.create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+            db.set_run_status(&run, "completed", true).unwrap();
+            db.stamp_routine_run("r-fresh", &run, LONG_PAST).unwrap();
+            run
+        };
+        let workspaces = || count(&db, "workspaces");
+
+        let fire = tokio::spawn(Arc::clone(&orch).run_routine_now("r-fresh"));
+        wait_until("the condition to start", || dir.path().join("started").exists()).await;
+        db.lock().set_run_status(&previous, "running", false).unwrap();
+        std::fs::write(dir.path().join("go"), "").unwrap();
+        assert_eq!(fire.await.unwrap().unwrap(), FireOutcome::Skipped(SkipReason::Busy));
+        assert_eq!(workspaces(), 1, "no worktree was made");
+
+        // The condition now passes at once; the setup script is held.
+        db.lock().set_run_status(&previous, "completed", true).unwrap();
+        // (the setup's exit, a run begun in the workspace, the outcome)
+        for (exit, used, outcome) in [
+            (0, false, "turned off before it launched"),
+            (0, true, "turned off before it launched · workspace kept: it has a run"),
+            (4, true, "setup failed: exit 4 · workspace kept: it has a run"),
+        ] {
+            let setup = tempfile::tempdir().unwrap();
+            let before = workspaces();
+            db.lock().set_project_setup_script("p1", &held(setup.path(), exit)).unwrap();
+            db.lock().set_routine_enabled("r-fresh", true, Some(LONG_PAST)).unwrap();
+            orch.fire_due_routines();
+            wait_until("the setup to start", || setup.path().join("started").exists()).await;
+            assert_eq!(workspaces(), before + 1);
+            let second = Arc::clone(&orch).run_routine_now("r-fresh").await.unwrap();
+            assert_eq!(second, FireOutcome::Skipped(SkipReason::StillFiring(PHASE_SETUP)));
+            assert_eq!(second.view().reason.as_deref(), Some("setup still running"));
+            let made: String =
+                db.lock().conn_ref().query_row("SELECT id FROM workspaces ORDER BY rowid DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+            if used {
+                let db = db.lock();
+                let pid = db.get_routine("r-fresh").unwrap().unwrap().pipeline_id;
+                db.create_run(&made, &pid, "t", None, None, &[]).unwrap();
+            }
+            db.lock().set_routine_enabled("r-fresh", false, None).unwrap();
+            std::fs::write(setup.path().join("go"), "").unwrap();
+            wait_until("the fire to end", || last_outcome(&db, "r-fresh") != "setup still running").await;
+            assert_eq!(last_outcome(&db, "r-fresh"), outcome);
+            assert_eq!(db.lock().get_workspace(&made).unwrap().is_some(), used, "{outcome}");
+            assert_eq!(workspaces(), before + i64::from(used), "{outcome}");
+        }
+    }
+
+    /// The one place a fresh workspace is discarded: only one the fire created,
+    /// and only without a run in it.
+    #[tokio::test]
+    async fn only_an_unused_workspace_the_fire_made_is_discarded() {
+        use crate::workspace::CreateOutcome::*;
+        let (db, _ws) = db_with_workspace();
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = sample_project(tmp.path());
+        let orch = fresh_hooks_routine(&db, &repo, None, None);
+        let (ws, made) = crate::workspace::create(&db, "p1", &repo, "W", "t", "routine/a", "", "").unwrap();
+        assert_eq!(made, Created);
+        let path = repo.to_str().unwrap();
+        let there = || db.lock().get_workspace(&ws.id).unwrap().is_some() && std::path::Path::new(ws.worktree_path.as_deref().unwrap()).is_dir();
+        for somebodys in [Adopted, Existed, Restored] {
+            assert!(!orch.discard_fresh_workspace(path, &ws, somebodys), "nothing to say: it wasn't the fire's");
+            assert!(there(), "{somebodys:?}");
+        }
+        let pid = db.lock().get_routine("r-fresh").unwrap().unwrap().pipeline_id;
+        let run = db.lock().create_run(&ws.id, &pid, "t", None, None, &[]).unwrap();
+        assert!(orch.discard_fresh_workspace(path, &ws, Created) && there(), "kept for its run");
+        db.lock().delete_run(&run).unwrap();
+        assert!(!orch.discard_fresh_workspace(path, &ws, Created) && !there(), "discarded");
+    }
+
+    /// Quitting during a condition: the row says the quit cut the fire short,
+    /// whatever the killed condition then reads as and whatever it made skip;
+    /// nothing says it ran, and its window isn't due again.
+    #[tokio::test]
+    async fn quitting_during_a_condition_is_said_on_the_row() {
+        let (db, ws) = db_with_workspace();
+        let dir = tempfile::tempdir().unwrap();
+        due_routine(&db, "r", "w1", &held(dir.path(), 1), None);
+        let orch = firing_orch(&db);
+        let fire = tokio::spawn(Arc::clone(&orch).run_routine_now("r"));
+        wait_until("the condition to start", || dir.path().join("started").exists()).await;
+        Arc::clone(&orch).run_routine_now("r").await.unwrap();
+        orch.interrupt_routine_fires();
+        std::fs::write(dir.path().join("go"), "").unwrap();
+        fire.await.unwrap().unwrap();
+        assert_eq!(last_outcome(&db, "r"), crate::routines::INTERRUPTED_LABEL);
+        let r = db.lock().get_routine("r").unwrap().unwrap();
+        assert!(r.last_run_id.is_none() && r.last_fired_at.is_none(), "{r:?}");
+        assert!(db.lock().list_runs(&ws).unwrap().is_empty());
+        assert!(db.lock().list_due_routines(&chrono::Utc::now().to_rfc3339()).unwrap().is_empty());
+    }
+
+    /// Quitting while a fire only checks whether it may go on, after its
+    /// condition or a fresh one's setup: no crew is launched (a detached one
+    /// would outlive the app), and the row says so. The db lock holds the fire
+    /// at that check, and the quit takes the fires' lock before the test lets
+    /// go of it, so the fire can't get ahead.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quitting_during_a_fires_checks_launches_nothing() {
+        use crate::routines::{FireOutcome, SkipReason, INTERRUPTED_LABEL};
+        let spin = |what: &str, check: &dyn Fn() -> bool| {
+            let since = std::time::Instant::now();
+            while !check() {
+                assert!(since.elapsed().as_secs() < 10, "timed out waiting for {what}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        for fresh in [false, true] {
+            let (db, _ws) = db_with_workspace();
+            let (dir, tmp) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (orch, id) = if fresh {
+                db.lock().set_project_setup_script("p1", &held(dir.path(), 0)).unwrap();
+                (fresh_hooks_routine(&db, &sample_project(tmp.path()), None, None), "r-fresh")
+            } else {
+                due_routine(&db, "r", "w1", &held(dir.path(), 0), None);
+                (firing_orch(&db), "r")
+            };
+            let fire = tokio::spawn(Arc::clone(&orch).run_routine_now(id));
+            wait_until("the command to start", || dir.path().join("started").exists()).await;
+            let quit = {
+                let _held = db.lock();
+                std::fs::write(dir.path().join("go"), "").unwrap();
+                spin("the checks", &|| orch.routine_fires.lock().get(id) == Some(&"checks"));
+                let quitting = Arc::clone(&orch);
+                let quit = std::thread::spawn(move || quitting.interrupt_routine_fires());
+                spin("the quit", &|| orch.routine_fires.try_lock().is_none());
+                quit
+            };
+            quit.join().unwrap();
+            assert_eq!(fire.await.unwrap().unwrap(), FireOutcome::Skipped(SkipReason::Interrupted), "fresh: {fresh}");
+            assert_eq!(count(&db, "runs"), 0, "fresh: {fresh}");
+            assert_eq!(last_outcome(&db, id), INTERRUPTED_LABEL, "fresh: {fresh}");
+        }
+    }
+
+    /// Quits when a fire says it is launching.
+    struct QuitAtLaunch(std::sync::OnceLock<std::sync::Weak<Orchestrator>>);
+    impl EventSink for QuitAtLaunch {
+        fn emit(&self, _event: &str, payload: Value) {
+            if payload["phase"] == crate::routines::PHASE_LAUNCHING {
+                self.0.get().unwrap().upgrade().unwrap().interrupt_routine_fires();
+            }
+        }
+    }
+
+    /// Quitting once a crew is launching: it exists and may outlive the app, so
+    /// the row never says the fire was interrupted.
+    #[tokio::test]
+    async fn quitting_during_a_launch_leaves_the_fire_alone() {
+        let (db, _ws) = db_with_workspace();
+        due_routine(&db, "r", "w1", "true", None);
+        let sink = Arc::new(QuitAtLaunch(std::sync::OnceLock::new()));
+        let orch = firing_orch_with(&db, sink.clone());
+        sink.0.set(Arc::downgrade(&orch)).unwrap();
+        assert_eq!(Arc::clone(&orch).run_routine_now("r").await.unwrap(), crate::routines::FireOutcome::Dispatched);
+        assert_eq!((count(&db, "runs"), last_outcome(&db, "r").as_str()), (1, "dispatched"));
+    }
+
+    /// At startup no fire is in progress: a row a crash left saying one is
+    /// still going says it was interrupted, or nothing if it may have launched.
+    #[test]
+    fn a_fire_a_crash_cut_short_is_settled_at_startup() {
+        let (db, _ws) = db_with_workspace();
+        let interrupted = crate::routines::INTERRUPTED_LABEL;
+        let rows = [
+            ("last fire still starting", interrupted),
+            ("condition still running", interrupted),
+            ("workspace still being made", interrupted),
+            ("setup still running", interrupted),
+            ("crew still launching", ""),
+            ("condition not met", "condition not met"),
+        ];
+        for (left, _) in rows {
+            due_routine(&db, left, "w1", "true", None);
+            db.lock().set_routine_fire_result(left, LONG_PAST, left).unwrap();
+        }
+        firing_orch(&db).settle_cut_short_fires();
+        assert_eq!(rows.map(|(left, _)| last_outcome(&db, left)), rows.map(|(_, now)| now.to_string()));
+    }
+
     /// The fixed-mode overlap guard reads active runs in the target workspace.
     #[test]
     fn workspace_has_active_run_reflects_running_peers() {
@@ -11482,7 +12143,7 @@ mod orchestrator_tests {
             checkpoint, loop_target_position: None, loop_max_iterations: 0, loop_mode: None,
             max_iterations: 25, pos_x: None, pos_y: None, parents, tools,
             custom_name: None, instructions: None, effort: None,
-            escalate_model: None, escalate_effort: None, mcp_servers: vec![],
+            escalate_model: None, escalate_effort: None, mcp_servers: vec![], parallel_safe: false,
         }
     }
     fn ro_tools() -> Option<Vec<String>> {
@@ -12072,7 +12733,7 @@ mod orchestrator_tests {
             checkpoint: false, loop_target_position: None, loop_max_iterations: 0, loop_mode: None,
             max_iterations: 25, pos_x: None, pos_y: None, parents: Vec::new(), tools: None,
             custom_name: None, instructions: None, effort: None,
-            escalate_model: None, escalate_effort: None, mcp_servers: vec![],
+            escalate_model: None, escalate_effort: None, mcp_servers: vec![], parallel_safe: false,
         };
         let mut impl_d = mk("implement");
         impl_d.escalate_model = Some("strong-model".into());
@@ -14387,7 +15048,7 @@ mod orchestrator_tests {
     fn mcp_crew(db: &Arc<Mutex<Db>>, stages: usize) -> String {
         let drafts: Vec<crate::db::StageDraft> = (0..stages)
             .map(|i| crate::db::StageDraft {
-                mcp_servers: vec!["tracker".into(), "project-only".into()],
+                mcp_servers: vec!["tracker".into(), "project-only".into()], parallel_safe: false,
                 ..draft_with(if i == 0 { "plan" } else { "implement" }, if i == 0 { vec![] } else { vec![i as i64 - 1] }, None, false)
             })
             .collect();
@@ -15322,6 +15983,121 @@ mod cli_args_tests {
         let mut same = codex.clone();
         assert!(!disable_skill_shell(CliDialect::Codex, true, &mut same));
         assert_eq!(same, codex);
+    }
+
+    #[test]
+    fn a_claude_stage_under_its_own_sandbox_may_reach_only_its_workspaces_ports() {
+        use crate::orchestrator::cli_runner::{
+            disable_skill_shell, local_ports_label, local_ports_too_old_notice, open_workspace_ports,
+            turn_off_inner_sandbox, CliDialect, CodexWriteScope, LocalPorts, ALLOW_LOCAL_PORTS_FLOOR,
+        };
+        use crate::orchestrator::sandbox::stage_isolation;
+        use crate::workspace_ports::PortBlock;
+        // #1768: outside Octopush's sandbox, with Claude Code's own sandbox on,
+        // a stage's settings list its workspace's ten ports, fresh and resumed.
+        let settings = |args: &[String]| -> serde_json::Value {
+            let at: Vec<usize> = args.iter().enumerate().filter(|(_, a)| *a == "--settings").map(|(i, _)| i).collect();
+            assert_eq!(at.len(), 1, "exactly one --settings: {args:?}");
+            serde_json::from_str(&args[at[0] + 1]).expect("--settings value is valid JSON")
+        };
+        let block = PortBlock::new(40020);
+        let ports: Vec<u64> = (40020..=40029).collect();
+        assert_eq!(ALLOW_LOCAL_PORTS_FLOOR, "2.1.352");
+        for mut args in [build_cli_args("m", "sys", 10, false), build_cli_args_resume("m", "sess", 10, true)] {
+            assert!(!turn_off_inner_sandbox(CliDialect::Claude, "none", &mut args));
+            let got = open_workspace_ports(CliDialect::Claude, "none", true, Some("2.1.352"), Some(block), &mut args);
+            assert_eq!(got, LocalPorts::Opened(block));
+            // Other keys merged after it keep it.
+            assert!(disable_skill_shell(CliDialect::Claude, true, &mut args));
+            let v = settings(&args);
+            assert_eq!(v["permissions"]["blockWritesOutsideWorkingDirectories"], serde_json::json!(true), "guards kept");
+            assert_eq!(v["sandbox"]["network"]["allowLocalPorts"], serde_json::json!(ports), "{args:?}");
+            assert!(v["sandbox"].get("enabled").is_none(), "the user's own choice stays theirs: {args:?}");
+            assert!(!args.iter().any(|a| a.contains("allowLocalBinding")), "never every port: {args:?}");
+        }
+        // A newer release and a pre-release of a newer one open them too.
+        for version in ["2.1.358", "2.2.0", "2.1.353-beta.1"] {
+            let mut args = build_cli_args("m", "sys", 10, false);
+            assert_eq!(open_workspace_ports(CliDialect::Claude, "none", true, Some(version), Some(block), &mut args), LocalPorts::Opened(block), "{version}");
+        }
+        // Keys already under `sandbox` are kept.
+        let mut args = build_cli_args("m", "sys", 10, false);
+        let at = args.iter().position(|a| a == "--settings").unwrap() + 1;
+        args[at] = r#"{"permissions":{},"sandbox":{"excludedCommands":["docker"],"network":{"allowUnixSockets":["/tmp/s"]}}}"#.into();
+        assert_eq!(open_workspace_ports(CliDialect::Claude, "none", true, Some("2.1.352"), Some(block), &mut args), LocalPorts::Opened(block));
+        let v = settings(&args);
+        assert_eq!(v["sandbox"]["excludedCommands"], serde_json::json!(["docker"]));
+        assert_eq!(v["sandbox"]["network"]["allowUnixSockets"], serde_json::json!(["/tmp/s"]));
+        assert_eq!(v["sandbox"]["network"]["allowLocalPorts"], serde_json::json!(ports));
+
+        // Older or unknown Claude Code: nothing changes, and the journal says so.
+        for version in [Some("2.1.351"), Some("2.1.340"), None] {
+            let mut args = build_cli_args("m", "sys", 10, false);
+            let before = args.clone();
+            assert_eq!(open_workspace_ports(CliDialect::Claude, "none", true, version, Some(block), &mut args), LocalPorts::TooOld(block), "{version:?}");
+            assert_eq!(args, before, "{version:?}");
+        }
+        assert_eq!(
+            local_ports_too_old_notice(block),
+            "Claude Code's own Bash sandbox is on, and before Claude Code 2.1.352 it can't let this stage's commands \
+             reach this workspace's ports (40020–40029): its tests can't reach a server there. Update Claude Code."
+        );
+        assert_eq!(
+            local_ports_label(block),
+            "Claude Code's own Bash sandbox may reach this workspace's ports 40020–40029, and no other workspace's"
+        );
+
+        // Nothing to do: Claude Code's sandbox off, no port block, Octopush's
+        // sandbox (which turns Claude Code's off), or a Codex stage.
+        let untouched = |dialect: CliDialect, exec: &str, on: bool, ports: Option<PortBlock>, mut args: Vec<String>| {
+            let before = args.clone();
+            assert_eq!(open_workspace_ports(dialect, exec, on, Some("2.1.358"), ports, &mut args), LocalPorts::NotNeeded, "{exec}/{on}");
+            assert_eq!(args, before);
+        };
+        untouched(CliDialect::Claude, "none", false, Some(block), build_cli_args("m", "sys", 10, false));
+        untouched(CliDialect::Claude, "none", true, None, build_cli_args("m", "sys", 10, false));
+        for (git, exec) in [("worktree", "sandbox"), ("readonly", "sandbox"), ("readonly", "none")] {
+            let iso = stage_isolation(git, exec, "/ws");
+            let mut args = build_cli_args("m", "sys", 10, false);
+            assert!(turn_off_inner_sandbox(CliDialect::Claude, &iso.exec_isolation, &mut args));
+            untouched(CliDialect::Claude, iso.exec_isolation.as_str(), true, Some(block), args);
+        }
+        let codex = CliDialect::Codex.argv("gpt-5", "sys", 10, false, CodexWriteScope::Workspace, "/ws");
+        untouched(CliDialect::Codex, "none", true, Some(block), codex);
+    }
+
+    #[test]
+    fn claude_codes_own_sandbox_is_on_where_the_highest_settings_say_so() {
+        use crate::orchestrator::cli_runner::{inner_sandbox_on, stage_inner_sandbox_on};
+        use serde_json::json;
+        assert!(!inner_sandbox_on(&[]), "off by default");
+        assert!(inner_sandbox_on(&[json!({ "sandbox": { "enabled": true } })]));
+        assert!(!inner_sandbox_on(&[json!({ "sandbox": { "enabled": false } }), json!({ "sandbox": { "enabled": true } })]));
+        assert!(inner_sandbox_on(&[json!({ "sandbox": {} }), json!({ "env": {} }), json!({ "sandbox": { "enabled": true } })]));
+        assert!(!inner_sandbox_on(&[json!({ "sandbox": { "enabled": "true" } })]), "not a boolean: not on");
+        // The worktree's local file ranks above its shared one.
+        let ws = tempfile::tempdir().unwrap();
+        let claude = ws.path().join(".claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::write(claude.join("settings.json"), r#"{"sandbox": {"enabled": true}}"#).unwrap();
+        assert!(stage_inner_sandbox_on(ws.path()));
+        std::fs::write(claude.join("settings.local.json"), r#"{"sandbox": {"enabled": false}}"#).unwrap();
+        assert!(!stage_inner_sandbox_on(ws.path()));
+    }
+
+    #[test]
+    fn a_refused_allow_local_ports_setting_is_recorded_like_any_refused_setting() {
+        use crate::orchestrator::cli_runner::{is_settings_refused, parse_cli_result, SETTINGS_REFUSED};
+        use crate::orchestrator::types::ArtifactKind;
+        // #721: when Claude Code (or a managed policy) refuses the stage's
+        // settings, the stage halts naming the setting, not escalated.
+        let line = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,
+            "session_id":"s","total_cost_usd":0,"errors":["Sandbox required but unavailable: settings failed validation (sandbox.network.allowLocalPorts: Expected array)."]}"#;
+        let outcome = parse_cli_result(line, false, ArtifactKind::Diff, "").unwrap();
+        let err = outcome.error.as_deref().unwrap();
+        assert!(is_settings_refused(err) && err.starts_with(SETTINGS_REFUSED), "{err}");
+        assert!(err.contains("sandbox.network.allowLocalPorts"), "{err}");
+        assert_eq!(outcome.session_id, None);
     }
 
     #[test]
@@ -19340,7 +20116,7 @@ mod ancestry_tests {
             session_id: None,
             resume_pending: false,
             baseline_commit: None,
-            blocked_questions: None, blocked_transcript: None, secret_hold: None,
+            blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![],
         }
     }
 
@@ -24928,6 +25704,13 @@ mod open_pull_request_tests {
     }
 
     #[test]
+    fn pr_retarget_command_only_changes_the_base_through_the_environment() {
+        let (cmd, env) = crate::github::pr_retarget_command(42, "main");
+        assert_eq!(cmd, "gh pr edit 42 --base \"$OCTOPUSH_PR_BASE\"");
+        assert_eq!(env, vec![("OCTOPUSH_PR_BASE", "main".to_string())]);
+    }
+
+    #[test]
     fn a_pr_never_goes_from_a_branch_onto_itself() {
         use crate::github::pr_head_is_valid;
         assert!(pr_head_is_valid("main", "feat/x"));
@@ -25147,10 +25930,19 @@ mod open_pull_request_tests {
     #[test]
     fn workspace_base_falls_back_to_the_projects_default_branch() {
         use crate::collisions::workspace_base;
-        assert_eq!(workspace_base(Some("dev".into()), Some("main")).as_deref(), Some("dev"));
-        assert_eq!(workspace_base(None, Some("main")).as_deref(), Some("main"));
-        assert_eq!(workspace_base(Some("  ".into()), Some("main")).as_deref(), Some("main"));
-        assert_eq!(workspace_base(None, None), None);
+        assert_eq!(workspace_base(None, Some("dev".into()), Some("main")).as_deref(), Some("dev"));
+        assert_eq!(workspace_base(None, None, Some("main")).as_deref(), Some("main"));
+        assert_eq!(workspace_base(None, Some("  ".into()), Some("main")).as_deref(), Some("main"));
+        assert_eq!(workspace_base(None, None, None), None);
+    }
+
+    #[test]
+    fn workspace_base_prefers_the_mission_it_is_stacked_on() {
+        use crate::collisions::workspace_base;
+        let stacked = || Some("auth-flow".to_string());
+        assert_eq!(workspace_base(stacked(), Some("dev".into()), Some("main")).as_deref(), Some("auth-flow"));
+        assert_eq!(workspace_base(stacked(), None, Some("main")).as_deref(), Some("auth-flow"));
+        assert_eq!(workspace_base(Some(" ".into()), None, Some("main")).as_deref(), Some("main"));
     }
 
     #[test]
@@ -25311,7 +26103,7 @@ mod crew_tests {
             checkpoint: false, loop_target_position: None, loop_max_iterations: 0, loop_mode: None,
             max_iterations: 25, pos_x: None, pos_y: None, parents: Vec::new(), tools: None,
             custom_name: None, instructions: None, effort: None,
-            escalate_model: None, escalate_effort: None, mcp_servers: vec![],
+            escalate_model: None, escalate_effort: None, mcp_servers: vec![], parallel_safe: false,
         }
     }
 
@@ -31171,7 +31963,7 @@ mod plan_wait_tests {
             max_iterations: 25, pos_x: None, pos_y: None, parents,
             tools: (!parents_is_root(role)).then(|| vec!["read_file".into(), "list_files".into()]),
             custom_name: None, instructions: None, effort: None,
-            escalate_model: None, escalate_effort: None, mcp_servers: vec![],
+            escalate_model: None, escalate_effort: None, mcp_servers: vec![], parallel_safe: false,
         }
     }
     fn parents_is_root(role: &str) -> bool {
@@ -32983,7 +33775,7 @@ mod prerequisite_tests {
 #[cfg(test)]
 mod start_from_tests {
     use crate::db::Db;
-    use crate::start_from::{read, run, StartedFrom};
+    use crate::start_from::{landed, mark_landed, read, run, stack_base, stack_branches, StackBase, StartedFrom};
     use parking_lot::Mutex;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -33120,6 +33912,61 @@ mod start_from_tests {
         // Nothing moved and nothing was recorded.
         assert_eq!(head(&f.billing), f.main_tip);
         assert_eq!(f.db.lock().meta_get("started_from:billing").unwrap(), None);
+    }
+
+    fn auth_base() -> StackBase {
+        StackBase { workspace: "auth-flow".into(), workspace_id: "auth".into(), branch: "auth-flow".into() }
+    }
+
+    #[test]
+    fn a_started_mission_is_stacked_on_its_prerequisites_branch() {
+        let f = fixture();
+        run(&f.db, "billing").unwrap();
+        let db = f.db.lock();
+        assert_eq!(stack_base(&db, "billing").unwrap(), Some(auth_base()));
+        assert_eq!(stack_base(&db, "auth").unwrap(), None);
+        let rows = db.list_workspaces("p1").unwrap();
+        let stacks = stack_branches(&db, &rows);
+        assert_eq!(stacks.get("billing").map(String::as_str), Some("auth-flow"));
+        assert_eq!(stacks.len(), 1);
+    }
+
+    #[test]
+    fn a_missing_record_leaves_the_mission_on_its_own_base() {
+        let f = fixture();
+        let db = f.db.lock();
+        assert_eq!(stack_base(&db, "billing").unwrap(), None);
+        assert_eq!(stack_base(&db, "nope").unwrap(), None);
+        // Marking a mission with no record writes nothing.
+        mark_landed(&db, "billing").unwrap();
+        assert_eq!(db.meta_get("stack_landed:billing").unwrap(), None);
+    }
+
+    #[test]
+    fn a_merged_prerequisite_falls_back_until_the_next_start() {
+        let f = fixture();
+        run(&f.db, "billing").unwrap();
+        assert!(!landed(&f.db.lock(), "billing").unwrap());
+        mark_landed(&f.db.lock(), "billing").unwrap();
+        assert!(landed(&f.db.lock(), "billing").unwrap());
+        assert_eq!(stack_base(&f.db.lock(), "billing").unwrap(), None);
+        let rows = f.db.lock().list_workspaces("p1").unwrap();
+        assert!(stack_branches(&f.db.lock(), &rows).is_empty());
+        // A new start from the branch stacks it again.
+        f.db.lock().set_workspace_prerequisite("billing", "auth", "run_finished", true, false).unwrap();
+        run(&f.db, "billing").unwrap();
+        assert!(!landed(&f.db.lock(), "billing").unwrap());
+        assert_eq!(stack_base(&f.db.lock(), "billing").unwrap(), Some(auth_base()));
+    }
+
+    #[test]
+    fn an_archived_prerequisite_falls_back() {
+        let f = fixture();
+        run(&f.db, "billing").unwrap();
+        f.db.lock().archive_workspace("auth").unwrap();
+        assert_eq!(stack_base(&f.db.lock(), "billing").unwrap(), None);
+        // Archived, not merged: the stack ended without landing.
+        assert!(!landed(&f.db.lock(), "billing").unwrap());
     }
 }
 
@@ -33862,7 +34709,7 @@ mod sync_contract_tests {
             checkpoint: false, loop_target_position: None, loop_max_iterations: 0,
             loop_mode: None, max_iterations: 30, pos_x: None, pos_y: None,
             parents: vec![], tools: None, custom_name: None, instructions: None,
-            effort: None, escalate_model: None, escalate_effort: None, mcp_servers: vec![],
+            effort: None, escalate_model: None, escalate_effort: None, mcp_servers: vec![], parallel_safe: false,
         }
     }
 
@@ -34578,7 +35425,7 @@ mod sync_contract_tests {
             loop_target_position: None, loop_max_iterations: 0, loop_mode: None,
             loop_iterations: 0, diff_snapshot: None, max_iterations: 25, parents: vec![],
             tools: None, custom_name: None, instructions: None, session_id: None,
-            resume_pending: false, baseline_commit: None, blocked_questions: None, blocked_transcript: None, secret_hold: None,
+            resume_pending: false, baseline_commit: None, blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![],
             escalate_model: None, escalate_effort: None, escalated: false,
         }
     }

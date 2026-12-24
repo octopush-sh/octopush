@@ -23,6 +23,8 @@ import { PipelineTicket } from "./direct/PipelineTicket";
 import { StageFlow } from "./direct/StageFlow";
 import { SupersededModelLine } from "./direct/SupersededModelLine";
 import { RetiringModelLine } from "./direct/RetiringModelLine";
+import { blockingRetirement, crewModels, crewRetirements, platformName } from "../lib/modelRetirement";
+import { useModelRetirements } from "../hooks/useModelRetirements";
 import { CrewSuggestionLine } from "./direct/CrewSuggestionLine";
 import { GithubIssuePicker } from "./GithubIssuePicker";
 import { composeIssueTask } from "../lib/shipIssue";
@@ -298,6 +300,18 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
       .catch(() => {});
     return () => { alive = false; };
   }, [knownBad, claudeModelsKey]);
+  // Claude Code 2.1.347+ with the user's CLAUDE_CONFIG_DIR skips ~/.claude's
+  // instructions (#1693): a quiet note, since the crew still runs.
+  const [homeInstructionsLine, setHomeInstructionsLine] = useState<string | null>(null);
+  useEffect(() => {
+    setHomeInstructionsLine(null);
+    if (!usesClaudeCode || !cli?.version) return;
+    let alive = true;
+    ipc.claudeHomeInstructionsNote()
+      .then((n) => { if (alive) setHomeInstructionsLine(n); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [usesClaudeCode, cli?.version]);
   // A Codex stage in a repo whose .codex/ config Codex will skip, because the
   // project isn't trusted in Codex. Octopush never trusts it for the user.
   const usesCodex = !!selected && crewUsesCodex(effectiveStages, overrides);
@@ -412,12 +426,18 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
     );
   }, [selected, effectiveStages, overrides, providers]);
   const offlineBlocks = !online && needsNetwork;
+  // A stage on a Bedrock or Vertex model past that platform's retirement date
+  // would only be refused there: Begin waits until the crew moves off it.
+  const retirementTable = useModelRetirements(selected ? crewModels(selected.stages, overrides) : []);
+  const retiredBlock = selected
+    ? blockingRetirement(crewRetirements(selected.stages, retirementTable, new Date(), overrides))
+    : null;
 
   // Law 2 — the launcher is ready when brief + ensemble + concurrency + quota
   // (+ the network, offline) all hold; only then does the beacon land on the
   // CTA. Not ready, ⌘⏎ does nothing either (`beginNow`).
   const quotaExhausted = !!usage && usage.limit != null && usage.used >= usage.limit;
-  const ready = !!selected && task.trim().length > 0 && !executingRun && !quotaExhausted && !offlineBlocks;
+  const ready = !!selected && task.trim().length > 0 && !executingRun && !quotaExhausted && !offlineBlocks && !retiredBlock;
   const beacon =
     beaconAnchor({ run: null, blockedStage: null, runningStage: null, launcherReady: ready })?.kind === "launcher";
 
@@ -488,13 +508,15 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
       ? "Monthly Direct runs are used up."
       : offlineBlocks
         ? "Offline: pick a crew that runs on Claude Code or a local model"
-        : !loaded
-          ? "Reading the crews…"
-          : !selected
-            ? "Choose a crew first"
-            : !task.trim()
-              ? "Write the brief first"
-              : null;
+        : retiredBlock
+          ? `${retiredBlock.retirement.label} retired on ${platformName(retiredBlock.retirement)}: pick another model there for its stages`
+          : !loaded
+            ? "Reading the crews…"
+            : !selected
+              ? "Choose a crew first"
+              : !task.trim()
+                ? "Write the brief first"
+                : null;
   // The reason sits beside the CTA too, whatever it is (spec §3.8).
   const reasonLine = beginReason;
   const runsLeft = usage
@@ -662,7 +684,8 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
 
         {/* The notes (spec §4.4): preflight lines between the brief card and
             Crew. Each says what is wrong and that the run can still begin;
-            none blocks. */}
+            none blocks, but a stage on a Bedrock or Vertex model past its
+            retirement date (the retiring-model line, rouge). */}
         {selected && (
           <div className="flex flex-col gap-2">
             {lowDisk && (
@@ -713,6 +736,17 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
               >
                 <AlertTriangle size={14} aria-hidden className="mt-px shrink-0" />
                 {knownBadLine}
+              </p>
+            )}
+            {homeInstructionsLine && (
+              <p
+                data-tour="direct-launcher-home-instructions"
+                data-testid="launcher-claude-home-instructions"
+                title="Your personal Claude Code instructions won't reach this crew's Claude Code stages. The run can still begin."
+                className={`octo-rise-in ${NOTE} text-octo-sage`}
+              >
+                <Info size={14} aria-hidden className="mt-px shrink-0 text-octo-mute" />
+                <span className="min-w-0 break-words">{homeInstructionsLine}</span>
               </p>
             )}
             <RetiringModelLine

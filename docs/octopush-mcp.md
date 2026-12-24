@@ -129,6 +129,9 @@ A pipeline is a DAG of role-specialized agent stages. Only `role` and
   different/stronger model than `agentModel` (and/or `escalateEffort` higher than
   the base effort); if the escalated tier would equal the base, no retry happens
   and the stage halts on failure. `escalateModel` applies to `api` and `cli`.
+- `parallelSafe: true` states that the files the stage writes don't clash with the
+  stages beside it, so it may run at the same time as another writer. Refused on
+  an action role. Default false.
 
 Two **runtime** behaviors need no authoring. **Escape valve (API stages only):**
 an API-substrate stage may pause to **ask the director** (`ask_director`) when
@@ -192,10 +195,14 @@ feature; `create_routine`/`update_routine` share one validated payload). It stay
   live run) or `fresh` (a new worktree per fire — fires **at most once a day**, so
   `daily` or `recurring` with a single `once` time; takes `baseBranch`/`branchPrefix`).
 - **Optional:** `task`, `referenceModel`, `budgetUsd`, `stageModelOverrides`
-  (`[position, model]` pairs, like `create_run`), and `fireCondition` — a pre-fire
+  (`[position, model]` pairs, like `create_run`), `fireCondition` — a pre-fire
   shell command run in the workspace; the routine fires only if it **exits 0**
-  (non-zero ⇒ skip with zero tokens, no run). `update_routine` leaves `enabled`
-  unchanged.
+  (non-zero ⇒ skip with zero tokens, no run) — and `conditionTimeoutSecs`, how
+  long that command may run (1 to 600 seconds, default 30; past it the window is
+  skipped). While a routine's fire is in progress, another fire of it is skipped.
+- **`update_routine` replaces the whole routine:** send every field you want to
+  keep. An optional one left out goes back to its default (no `fireCondition`,
+  `conditionTimeoutSecs` back to 30). Only `enabled` is left as it was.
 
 ## Build
 

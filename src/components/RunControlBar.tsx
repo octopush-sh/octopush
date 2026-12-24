@@ -20,10 +20,13 @@ import { FadeSwap } from "./primitives/FadeSwap";
 import { Reveal } from "./primitives/Reveal";
 import { Stepper } from "./controls/Stepper";
 import { ModalShell } from "./ModalShell";
-import { haltCause, isAccountSwitchRefused, isCompactionThrash, isDeferredToolUnavailable, thrashFiles } from "../lib/stageHalt";
+import { haltCause, type HaltCause, isAccountSwitchRefused, isCompactionThrash, isDeferredToolUnavailable, thrashFiles } from "../lib/stageHalt";
+import { retiredStageCause } from "../lib/modelRetirement";
+import { useModelRetirements } from "../hooks/useModelRetirements";
 import { ThrashCarry } from "./direct/ThrashCarry";
 import { EvidenceLine } from "./direct/EvidenceLine";
 import { unbackedPrefill } from "../lib/evidence";
+import { besideNames, discardOffer } from "../lib/coWriters";
 import { CommandText } from "./CommandText";
 import { formatUsd } from "../lib/cost";
 import { isPlanLimitHalt, planWaitSentence, planWaitWhy } from "../lib/planWait";
@@ -843,11 +846,16 @@ function DecisionBar({
     ? blockedStage.secretHold
     : null;
   const secretCount = secret ? Math.max(secret.total ?? 0, secret.findings.length) : 0;
-  const cause = haltCause(blockedStage.error, blockedStage.maxIterations);
+  // A stage that failed on a model past its retirement date (on its own
+  // platform, for a Bedrock or Vertex id) says so, rather than the raw error.
+  const ranOn = blockedStage.escalated && blockedStage.escalateModel ? blockedStage.escalateModel : blockedStage.agentModel;
+  const retirements = useModelRetirements(failed ? [ranOn] : []);
+  const cause: HaltCause = (failed ? retiredStageCause(blockedStage, retirements, new Date()) : null)
+    ?? haltCause(blockedStage.error, blockedStage.maxIterations);
   // A cause that prefers a re-run (a deferred tool) is never a transient wait.
   const transient = failed && !cause.preferRerun && isTransientHalt(blockedStage.error);
   const canResume = blockedStage.substrate === "cli" && !!blockedStage.sessionId;
-  const canDiscard = !!blockedStage.baselineCommit;
+  const discard = discardOffer(blockedStage);
   // Resume is the primary action when it can continue the session, unless the
   // cause says a fresh attempt is the likelier way forward (a deferred tool).
   const resumeFirst = canResume && !cause.preferRerun;
@@ -1038,7 +1046,7 @@ function DecisionBar({
                       </Button>
                     )}
                     <span className="flex-1" />
-                    {canDiscard && (
+                    {discard.offered && (
                       <Button variant="quiet" onClick={() => setConfirmDiscard(true)}>
                         Discard changes
                       </Button>
@@ -1047,6 +1055,7 @@ function DecisionBar({
                       Accept partial work
                     </Button>
                   </div>
+                  {discard.why && <p className="m-0 mt-2 text-[12px] leading-snug text-octo-mute">{discard.why}</p>}
                 </div>
               </Reveal>
 
@@ -1168,7 +1177,7 @@ function DecisionBar({
           </div>
         )}
       </FadeSwap>
-      {!failed && !secret && <EvidenceLine evidence={blockedStage.evidence} tour={tourId("direct-gate-evidence")} className="mt-2" />}
+      {!failed && !secret && <EvidenceLine evidence={blockedStage.evidence} beside={besideNames(blockedStage)} tour={tourId("direct-gate-evidence")} className="mt-2" />}
       {abortDialog}
     </div>
   );

@@ -62,7 +62,7 @@ beforeEach(() => {
   acknowledgeRepoHooks.mockReset().mockResolvedValue(undefined);
   modelRetirements.mockReset().mockImplementation(async (models: string[]) =>
     models.filter((m) => m.startsWith("claude-sonnet-4-5")).map((model) => ({
-      model, label: "Sonnet 4.5", retires: "2026-11-30", replacement: "claude-sonnet-5-5", replacementLabel: "Sonnet 5.5",
+      model, label: "Sonnet 4.5", platform: "firstParty", retires: "2026-11-30", replacement: "claude-sonnet-5-5", replacementLabel: "Sonnet 5.5",
     })),
   );
 });
@@ -166,6 +166,26 @@ describe("ReadinessCard · recommended Claude Code note", () => {
     );
     expect(line).toHaveAttribute("data-tour", "settings-readiness-claude-note");
     expect(line).toHaveClass("text-octo-sage");
+  });
+
+  it("says under a ready Claude Code row that ~/.claude's instructions are skipped", async () => {
+    const notice =
+      "Claude Code 2.1.347+ skips ~/.claude/CLAUDE.md because CLAUDE_CONFIG_DIR points at /Users/dev/.claude-work. Copy it there, or unset CLAUDE_CONFIG_DIR for Octopush.";
+    readinessCheck.mockResolvedValue([row({ id: "claude", label: "Claude Code", value: "2.1.347", notice })]);
+    render(<ReadinessCard />);
+    const r = await screen.findByTestId("readiness-row-claude");
+    expect(r).toHaveAttribute("data-status", "ok");
+    const line = within(r).getByTestId("readiness-notice");
+    expect(line).toHaveTextContent(notice);
+    expect(line).toHaveAttribute("data-tour", "settings-readiness-home-instructions");
+    expect(within(r).queryByTestId("readiness-note")).not.toBeInTheDocument();
+  });
+
+  it("shows no notice line when the row has none", async () => {
+    readinessCheck.mockResolvedValue([row({ id: "claude", label: "Claude Code", value: "2.1.347", notice: null })]);
+    render(<ReadinessCard />);
+    const r = await screen.findByTestId("readiness-row-claude");
+    expect(within(r).queryByTestId("readiness-notice")).not.toBeInTheDocument();
   });
 
   it("shows the fixes for everyone on Claude Code with no Run session, whatever the crews", async () => {
