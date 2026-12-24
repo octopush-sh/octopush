@@ -113,12 +113,52 @@ jobs:
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
           printf 'backend %s: `%s`\n' "$state" "$why" >> "$GITHUB_STEP_SUMMARY"
 
+  macos-turn:
+    # GitHub mostly gives this repo one macOS runner, and cancels a job that
+    # finds none in about 15 minutes. So the backend of a pull request (the
+    # builder's are dispatched on agent/…) waits here, on Linux, while main, a
+    # release or the merge queue needs that runner, or two older pull requests
+    # do (scripts/macos-turn.mjs; docs/ROUTINES.md "Whose turn it is on macOS").
+    # Nothing else ever waits: this is skipped, and backend starts at once.
+    #
+    # It must end by itself and pass: the script lets the job through after 45
+    # minutes, before its step's limit, and the steps' limits come before the
+    # job's (a job that hits its own ends the run "cancelled"). The steps may
+    # fail, but never give the job itself continue-on-error: a run in which
+    # GitHub lost this job must not read green. No always() either: a cancelled
+    # run stops the wait.
+    needs: changes
+    if: ${{ !cancelled() && !(needs.changes.result == 'success' && needs.changes.outputs.rust == 'false') && (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/agent/'))) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    permissions:
+      actions: read     # the runs and their jobs
+      contents: read    # the script, and how far the head is behind main
+    steps:
+      - uses: actions/checkout@v7
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/macos-turn.mjs
+            scripts/routines/gh.mjs
+          sparse-checkout-cone-mode: false
+      - name: Wait for this run's turn on macOS
+        continue-on-error: true
+        timeout-minutes: 50
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # exec: a cancelled run signals the step's first process, not its children.
+        run: exec node scripts/macos-turn.mjs
+
   backend:
     # Keychain, the seatbelt sandbox and PTY code are macOS-only.
     # Skipped only when `changes` succeeded and said `false`. A skipped job
     # counts as passed for a required check, so when `changes` fails or times
-    # out this runs rather than skip on a guess.
-    needs: changes
+    # out this runs rather than skip on a guess. The same whatever became of
+    # `macos-turn`, which only says when: its result is not read here, on purpose.
+    needs: [changes, macos-turn]
     if: ${{ !cancelled() && !(needs.changes.result == 'success' && needs.changes.outputs.rust == 'false') }}
     runs-on: macos-15
     timeout-minutes: 45
@@ -183,6 +223,8 @@ jobs:
         run: node --test scripts/clips/lib.test.mjs
       - name: CI path classifier (the backend skip)
         run: node --test scripts/ci-changes.test.mjs
+      - name: whose turn it is on macOS (the backend's wait)
+        run: node --test scripts/macos-turn.test.mjs
       - name: release helpers and the nightly beta routine
         run: node --test scripts/release.test.mjs scripts/release-beta.test.mjs scripts/web-version.test.mjs scripts/rerun-starved.test.mjs scripts/homebrew-cask.test.mjs
       - name: routine scripts
@@ -285,7 +327,7 @@ jobs:
     # here because GitHub emits no workflow_run for a run GITHUB_TOKEN started
     # (an agent PR's, the release PR's). A refused request is only a warning: a
     # failure here would make the run look like it really failed.
-    needs: [frontend, changes, backend, repo-rules, sandbox-end]
+    needs: [frontend, changes, macos-turn, backend, repo-rules, sandbox-end]
     if: always() && contains(needs.*.result, 'abandoned')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
