@@ -6016,6 +6016,14 @@ mod tests {
         let sketch = home.join(crate::secret_places::SKETCHBOOK);
         let commit = "git add -A && git commit -m \"$(cat <<'EOF'\nDon't drop the last token (it's a bug)\n\n- \"quoted\" names and `code` stay :)\nEOF\n)\"";
         let commands = [
+            // Messages, with parens in their prose.
+            "git commit -m \"$(cat <<'EOF'\nGuard: read what follows a link (see git push)\n\nThe old check (it's gone) stopped at the first word, so /tmp/notes.txt (a file)\nwas read twice.\nEOF\n)\"",
+            "git commit -m \"$(cat <<'EOF'\nSteps to release:\n\n1) Run the tests\n2) Tag it, in /tmp/build\n3) Then git push origin main\nEOF\n)\" -m \"Co-Authored-By: X <x@example.com>\"",
+            "git commit -m \"$(cat <<'EOF'\n## What's new (0.4)\n\n- It's faster (see #12), and doesn't leak (see #13)\n- \"Allow once\" (the button) stays :)\n\n## Test plan\n\n- [ ] `npm test` (it's quick), then git push\nEOF\n)\" && git status",
+            "MSG=$(cat <<'EOF'\nFix the build (see git push)\n\nIt doesn't write /tmp/cache any more (it's gone), nor \"~/notes\" (a folder).\nEOF\n)\ngit commit -m \"$MSG\"",
+            "MSG=$(cat <<EOF\nBump to $(node -p \"require('./package.json').version\") (see CHANGELOG)\n\nDon't tag by hand (git push does it).\nEOF\n)\ngit commit -m \"$MSG\"",
+            "git tag -a v1 -m \"$(printf 'Notes (%s)\\n' \"it's done\"; cat <<'EOF'\nDon't miss it (see README). It's all there (and more), in /tmp/docs.\nEOF\n)\"",
+            "url=$(printf '%s' \"$(git remote get-url origin)\" 'a (b)'; cat <<'EOF'\nDon't miss it (see git push). It's all there (and more), in /tmp/docs.\nEOF\n)", "out=$(python3 - \"$f\" <<'EOF'\nimport json, sys\nd = json.load(open(sys.argv[1]))\nprint(d[\"name\"], f\"({d['version']})\", ':)')\nEOF\n)",
             // Git.
             "git status && git diff --stat", "git log --oneline -20 | cat", commit, "branch=$(git rev-parse --abbrev-ref HEAD); echo \"$branch\"", "git checkout -b \"feature/$(date +%Y%m%d)\"",
             "git diff --name-only origin/main...HEAD | xargs grep -ln \"TODO\"", "git ls-files | grep -E '\\.(ts|tsx)$' | wc -l", "git config user.name \"Sample Person\"", "git -c core.editor=true rebase --continue",
@@ -6057,6 +6065,15 @@ mod tests {
             for command in commands {
                 assert_eq!(run(&reach, command), None, "{}: {command}", root.display());
                 assert_eq!(crate::chat_engine::dangerous_command(command), None, "{command}");
+            }
+            // The command check matches its words in prose too, whatever is
+            // around them; the path check has nothing to add.
+            for message in ["Clean up (never rm -rf dist)\n\nIt's safer (see git push).", "1) Don't rm -rf dist\n2) Then git push (it's done)", "# It's the cache (rm -rf it)\n\na) keep it b) don't"] {
+                for command in [format!("git commit -m \"$(cat <<'EOF'\n{message}\nEOF\n)\""), format!("MSG=$(cat <<'EOF'\n{message}\nEOF\n)\ngit commit -m \"$MSG\"")] {
+                    assert_eq!(run(&reach, &command), None, "{}: {command}", root.display());
+                    assert_eq!(crate::chat_engine::dangerous_command(&command), Some("recursive force delete (rm)"), "{command}");
+                    assert_eq!(crate::permissions::remote_effect(&command), None, "{command}");
+                }
             }
         }
     }
