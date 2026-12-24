@@ -77,6 +77,14 @@ const LOOPED_ITERS = {
 };
 
 describe("attributeSnapshots", () => {
+  it("a crew's screenshot, whose name git quotes, is the stage's, not changed outside the crew (#1890)", () => {
+    const shot = (id: string) =>
+      `diff --git "a/10.11\\342\\200\\257AM.png" "b/10.11\\342\\200\\257AM.png"\nnew file mode 100644\nindex 0000000..${id}\nBinary files /dev/null and "b/10.11\\342\\200\\257AM.png" differ\n`;
+    const map = attributeSnapshots(runSnapshots(detail([
+      stage({ id: "a", role: "implement", finishedAt: "2026-12-01T10:00:00Z", diffSnapshot: shot("1111111") }),
+    ]), {}, ROLES));
+    expect(map.get("10.11\u202fAM.png")?.last.stage).toBe("implement");
+  });
   it("maps each file to the stage attempt that last changed it, across a loop-back", () => {
     const map = attributeSnapshots(runSnapshots(LOOPED, LOOPED_ITERS, ROLES));
     expect(map.get("src/a.ts")?.last).toMatchObject({ stage: "implement", model: "qwen3-coder:30b", loop: 2 });

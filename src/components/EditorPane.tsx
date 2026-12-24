@@ -830,7 +830,9 @@ export function EditorPane({ workspaceId, workspacePath, diffText }: Props) {
             <EditorBinaryPane
               path={activeFile.path}
               size={activeFile.size}
+              mtime={activeFile.mtime}
               reason={activeFile.binaryReason ?? "binary"}
+              workspacePath={workspacePath}
             />
           </div>
         )}

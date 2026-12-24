@@ -578,7 +578,7 @@ export const useEditorStore = create<EditorStore>((set, get) => {
     if (!activePath) return;
 
     const file = findFile(workspaceId, activePath);
-    if (!file || file.kind !== "text") return;
+    if (!file) return;
 
     let meta;
     try {
@@ -591,7 +591,13 @@ export const useEditorStore = create<EditorStore>((set, get) => {
     // dirtiness (and everything else) from the CURRENT state, never from the
     // pre-await snapshot.
     const fresh = findFile(workspaceId, activePath);
-    if (!fresh || fresh.kind !== "text") return;
+    if (!fresh) return;
+    if (fresh.kind === "binary") {
+      // Nothing to lose: an image on screen reads itself again at its new mtime.
+      if (meta && meta.mtimeMs !== fresh.mtime)
+        patchFile(workspaceId, activePath, (f) => ({ ...f, mtime: meta.mtimeMs, size: meta.size }));
+      return;
+    }
 
     const setStale = (stale: boolean) => {
       if (fresh.diskStale !== stale)

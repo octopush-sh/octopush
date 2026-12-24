@@ -953,6 +953,27 @@
   }
 }
 
+/* What shows through a transparent image (#1890): a checker of two mid-tones
+   between the theme's ink and its ground, so black art and white art both
+   stand out on it, on a dark theme and on a light one. An opaque image covers
+   it whole. */
+.octo-checker {
+  background: repeating-conic-gradient(
+      color-mix(in srgb, var(--color-octo-ivory) 36%, var(--color-octo-onyx)) 0% 25%,
+      color-mix(in srgb, var(--color-octo-ivory) 46%, var(--color-octo-onyx)) 0% 50%
+    ) 0 0 / 16px 16px;
+}
+
+/* The slider over two images: the whole frame is its track, and the divider
+   under it is its thumb. The thumb it is born with is 1px wide, so the
+   pointer and the divider agree from edge to edge. */
+.octo-swipe {
+  appearance: none; margin: 0; width: 100%; height: 100%;
+  background: transparent; opacity: 0; cursor: ew-resize;
+}
+.octo-swipe::-webkit-slider-runnable-track { height: 100%; background: transparent; }
+.octo-swipe::-webkit-slider-thumb { appearance: none; width: 1px; height: 100%; background: transparent; }
+
 /* The Review canvas toolbar is a one-rung ladder too. The view toggle, AI and
    Accept all are the floor; below 600px the secondary toggles (inline/split,
    ±WS, tests) shed together and a "More" button grows in their place, opening

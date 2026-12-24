@@ -13,6 +13,7 @@
 
 import { describe, it, expect, vi, beforeEach, type MockedFunction } from "vitest";
 import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
+import { ModalShell } from "./ModalShell";
 import { ReviewCanvas, REVIEWBAR_MORE_BELOW } from "./ReviewCanvas";
 import { ipc } from "../lib/ipc";
 import { useReviewPrefs } from "../stores/reviewPrefsStore";
@@ -495,6 +496,27 @@ describe("ReviewCanvas Why? drawer", () => {
     await screen.findByTestId("review-why-drawer");
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByTestId("review-why-drawer")).toBeNull();
+  });
+
+  it("under a dialog, neither the Why? drawer nor the review pass takes its Escape (#1890)", async () => {
+    renderCanvas();
+    fireEvent.click(screen.getByRole("button", { name: /review this change with a model/i }));
+    fireEvent.click(await waitFor(() => screen.getByRole("button", { name: /why this change/i })));
+    await screen.findByTestId("review-why-drawer");
+    const onClose = vi.fn();
+    const dialog = render(<ModalShell onClose={onClose} ariaLabel="An image"><p /></ModalShell>);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("review-why-drawer")).toBeInTheDocument();
+    dialog.unmount();
+    // Then one surface at a time, as before.
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("review-why-drawer")).toBeNull();
+    expect(screen.getByRole("complementary", { name: "Review pass" })).toBeInTheDocument();
+    const again = render(<ModalShell onClose={onClose} ariaLabel="An image"><p /></ModalShell>);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.getByRole("complementary", { name: "Review pass" })).toBeInTheDocument();
+    again.unmount();
   });
 
   it("the Why? drawer leaves an Escape another surface already took (#1352 review)", async () => {
