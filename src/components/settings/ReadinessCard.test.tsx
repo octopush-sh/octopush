@@ -168,6 +168,26 @@ describe("ReadinessCard · recommended Claude Code note", () => {
     expect(line).toHaveClass("text-octo-sage");
   });
 
+  it("says under a ready Claude Code row that ~/.claude's instructions are skipped", async () => {
+    const notice =
+      "Claude Code 2.1.347+ skips ~/.claude/CLAUDE.md because CLAUDE_CONFIG_DIR points at /Users/dev/.claude-work. Copy it there, or unset CLAUDE_CONFIG_DIR for Octopush.";
+    readinessCheck.mockResolvedValue([row({ id: "claude", label: "Claude Code", value: "2.1.347", notice })]);
+    render(<ReadinessCard />);
+    const r = await screen.findByTestId("readiness-row-claude");
+    expect(r).toHaveAttribute("data-status", "ok");
+    const line = within(r).getByTestId("readiness-notice");
+    expect(line).toHaveTextContent(notice);
+    expect(line).toHaveAttribute("data-tour", "settings-readiness-home-instructions");
+    expect(within(r).queryByTestId("readiness-note")).not.toBeInTheDocument();
+  });
+
+  it("shows no notice line when the row has none", async () => {
+    readinessCheck.mockResolvedValue([row({ id: "claude", label: "Claude Code", value: "2.1.347", notice: null })]);
+    render(<ReadinessCard />);
+    const r = await screen.findByTestId("readiness-row-claude");
+    expect(within(r).queryByTestId("readiness-notice")).not.toBeInTheDocument();
+  });
+
   it("shows the fixes for everyone on Claude Code with no Run session, whatever the crews", async () => {
     // Every install has builtin crews with Claude Code CLI stages, so the
     // crews don't gate the note: a library with none on Claude Code still shows it.

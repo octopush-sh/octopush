@@ -32,6 +32,7 @@ const estimateMock = vi.hoisted(() => vi.fn());
 const cliVersionMock = vi.hoisted(() => vi.fn());
 const floorNoteMock = vi.hoisted(() => vi.fn());
 const knownBadMock = vi.hoisted(() => vi.fn());
+const homeInstructionsMock = vi.hoisted(() => vi.fn());
 const codexTrustMock = vi.hoisted(() => vi.fn());
 const repoHooksMock = vi.hoisted(() => vi.fn());
 const skillShellOffMock = vi.hoisted(() => vi.fn());
@@ -46,7 +47,7 @@ vi.mock("../lib/ipc", async (importOriginal) => {
   return {
     ...actual,
     ipc: {
-      ...actual.ipc, estimateRunCost: estimateMock, claudeCliVersion: cliVersionMock, claudeModelFloorNote: floorNoteMock, claudeKnownBadNote: knownBadMock, codexTrustNote: codexTrustMock, repoHooksNotice: repoHooksMock,
+      ...actual.ipc, estimateRunCost: estimateMock, claudeCliVersion: cliVersionMock, claudeModelFloorNote: floorNoteMock, claudeKnownBadNote: knownBadMock, claudeHomeInstructionsNote: homeInstructionsMock, codexTrustNote: codexTrustMock, repoHooksNotice: repoHooksMock,
       skillShellOff: skillShellOffMock, setSkillShellOff: setSkillShellOffMock, acknowledgeRepoHooks: acknowledgeHooksMock,
       listRepoCrews: repoCrewsMock, readRepoCrew: readRepoCrewMock,
       planAutoResumeDefault: planResumeDefaultMock, modelRetirements: retirementsMock,
@@ -86,6 +87,8 @@ beforeEach(() => {
   floorNoteMock.mockResolvedValue(null);
   knownBadMock.mockReset();
   knownBadMock.mockResolvedValue(null);
+  homeInstructionsMock.mockReset();
+  homeInstructionsMock.mockResolvedValue(null);
   codexTrustMock.mockReset();
   codexTrustMock.mockResolvedValue(null);
   repoHooksMock.mockReset();
@@ -678,6 +681,32 @@ describe("PipelineSetup Claude Code version preflight", () => {
     await vi.waitFor(() => expect(floorNoteMock).toHaveBeenCalled());
     expect(knownBadMock).not.toHaveBeenCalled();
     expect(screen.queryByTestId("launcher-claude-known-bad")).not.toBeInTheDocument();
+  });
+
+  it("notes quietly when Claude Code skips ~/.claude's instructions for a crew with a Claude Code stage", async () => {
+    storeState.pipelines = [cliPipe("claude-sonnet-5-5")];
+    cliVersionMock.mockResolvedValue({ version: "2.1.347", floor: "2.1.314", belowFloor: false, knownBad: null });
+    const note =
+      "Claude Code 2.1.347+ skips ~/.claude/CLAUDE.md because CLAUDE_CONFIG_DIR points at /Users/dev/.claude-work. Copy it there, or unset CLAUDE_CONFIG_DIR for Octopush.";
+    homeInstructionsMock.mockResolvedValue(note);
+    const onBegin = vi.fn();
+    render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={onBegin} executingRun={false} onEditPipeline={vi.fn()} />);
+    const line = await screen.findByTestId("launcher-claude-home-instructions");
+    expect(line).toHaveTextContent(note);
+    expect(line).toHaveAttribute("data-tour", "direct-launcher-home-instructions");
+    expect(line).toHaveClass("text-octo-sage");
+    expect(line).not.toHaveClass("text-octo-warning");
+    fireEvent.click(screen.getByRole("button", { name: /Begin the run/i }));
+    expect(onBegin).toHaveBeenCalled();
+  });
+
+  it("never asks whether ~/.claude's instructions are skipped for a crew with no Claude Code stage", async () => {
+    homeInstructionsMock.mockResolvedValue("Claude Code 2.1.347+ skips ~/.claude/CLAUDE.md …");
+    cliVersionMock.mockResolvedValue({ version: "2.1.347", floor: "2.1.314", belowFloor: false, knownBad: null });
+    render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={vi.fn()} executingRun={false} onEditPipeline={vi.fn()} />);
+    await screen.findByTestId("estimate-range");
+    expect(homeInstructionsMock).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("launcher-claude-home-instructions")).not.toBeInTheDocument();
   });
 
   it("reads the version for a Codex stage escalating to Claude, and names the model", async () => {

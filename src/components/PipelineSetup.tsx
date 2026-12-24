@@ -300,6 +300,18 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
       .catch(() => {});
     return () => { alive = false; };
   }, [knownBad, claudeModelsKey]);
+  // Claude Code 2.1.347+ with the user's CLAUDE_CONFIG_DIR skips ~/.claude's
+  // instructions (#1693): a quiet note, since the crew still runs.
+  const [homeInstructionsLine, setHomeInstructionsLine] = useState<string | null>(null);
+  useEffect(() => {
+    setHomeInstructionsLine(null);
+    if (!usesClaudeCode || !cli?.version) return;
+    let alive = true;
+    ipc.claudeHomeInstructionsNote()
+      .then((n) => { if (alive) setHomeInstructionsLine(n); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [usesClaudeCode, cli?.version]);
   // A Codex stage in a repo whose .codex/ config Codex will skip, because the
   // project isn't trusted in Codex. Octopush never trusts it for the user.
   const usesCodex = !!selected && crewUsesCodex(effectiveStages, overrides);
@@ -724,6 +736,17 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
               >
                 <AlertTriangle size={14} aria-hidden className="mt-px shrink-0" />
                 {knownBadLine}
+              </p>
+            )}
+            {homeInstructionsLine && (
+              <p
+                data-tour="direct-launcher-home-instructions"
+                data-testid="launcher-claude-home-instructions"
+                title="Your personal Claude Code instructions won't reach this crew's Claude Code stages. The run can still begin."
+                className={`octo-rise-in ${NOTE} text-octo-sage`}
+              >
+                <Info size={14} aria-hidden className="mt-px shrink-0 text-octo-mute" />
+                <span className="min-w-0 break-words">{homeInstructionsLine}</span>
               </p>
             )}
             <RetiringModelLine
