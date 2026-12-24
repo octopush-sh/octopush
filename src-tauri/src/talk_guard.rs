@@ -8,6 +8,8 @@
 //! that follows links has the folders it walks scanned for links that lead
 //! to credentials first (#1208, [`Reach::links_hit`]).
 
+mod words;
+
 use crate::chat_engine::{CommandWord, HereText, Lexed, Nested, Nests, Run, WordRole};
 use crate::mcp::trust::TrustView;
 use crate::permissions::Mode;
@@ -925,10 +927,13 @@ impl Reach {
         let runs = crate::chat_engine::runs(command);
         scan.open = runs.first().is_some_and(|r| r.line.open);
         scan.rereads = rereads(&runs);
+        let (nests, wraps) = past_caps(&runs);
         moving(&runs, false, &mut scan.moves);
         let from = Stand { cwd: Some(self.here(start.to_path_buf())), stood: vec![start.to_path_buf()], known: true, ..Stand::default() };
         let hit = self.scan_runs(&runs, &from, Within::default(), scan).err();
-        scan.near = hit.is_none() && (scan.over || scan.deep || scan.open || scan.rereads) && (self.names_near(command, start) || self.near(&runs, start, &mut HashSet::new()));
+        scan.near = hit.is_none() && (scan.over || scan.deep || scan.open || scan.rereads || nests || wraps) && (self.names_near(command, start) || self.near(&runs, start, &mut HashSet::new()));
+        // The command check asks for one that nests too much.
+        scan.unread = wraps || (nests && scan.near);
         hit
     }
 
@@ -1268,6 +1273,12 @@ impl Reach {
         if FAIL_CHECK.with(std::cell::Cell::get) {
             panic!("a check that can't finish on {command:?} (test)");
         }
+        if command.len() > crate::chat_engine::MAX_COMMAND_BYTES {
+            let what = crate::chat_engine::TOO_LONG;
+            let denial = format!("Command not run \u{2014} it {what}, and the user declined it. Split it into smaller commands, or write the file with write_file; do not retry it.");
+            let sensitive = self.names_near(command, cwd.unwrap_or(&self.workspace));
+            return Some(ToolCard { reason: sub_agent(label, what.to_string()), denial, sensitive, ..unfinished_card(label, command) });
+        }
         // A line continued with `\` is read as the shell joins it too
         // (#1231); the card still shows the command as written.
         if let Some(joined) = command.contains("\\\n").then(|| crate::chat_engine::bash_joined(command)).flatten() {
@@ -1286,13 +1297,13 @@ impl Reach {
         let ungrantable = scan.ungrantable;
         let kind = if first.as_ref().is_some_and(|r| r.config) { CardKind::Config } else { CardKind::Run };
         // What the check stopped short of reading: the card's words for it.
-        let unread = match (scan.over, scan.deep, scan.open || scan.rereads) {
+        let unread = match (scan.over, scan.deep, scan.open || scan.rereads || scan.unread) {
             (true, ..) => Some((
                 format!("names more paths than the check reads (over {MAX_COMMAND_PATHS}, or {MAX_COMMAND_WORDS} words)"),
                 "names more paths than the check reads",
             )),
             (_, true, _) => Some((HERE_DOCS_DEEP.to_string(), HERE_DOCS_DEEP)),
-            (.., true) => Some(if scan.open { LEFT_OPEN } else { REREADS }).map(|why| (why.to_string(), why)),
+            (.., true) => Some([PAST_CAPS, REREADS, LEFT_OPEN][if scan.open { 2 } else { usize::from(scan.rereads) }]).map(|why| (why.to_string(), why)),
             _ => None,
         };
         let (reason, denial, sensitive, grant) = match (first, unread, scan.cut, scan.outside) {
@@ -1349,6 +1360,40 @@ impl Reach {
             }
         }
         Ok(left)
+    }
+
+    /// The folders a command that stands at `now` runs in when it is told to
+    /// work in `into` ([`words::Taken::into`]), judged as any other path, and
+    /// whether one is named while it runs: then it is any the line stood in,
+    /// and names count too.
+    fn told(&self, into: &[Vec<CommandWord>], now: &Stand, quiet: bool, scan: &mut Scan) -> Result<(Vec<Cwd>, bool), Reached> {
+        let ctx = Ctx { role: WordRole::Argument, walk: false, writes: false, follow: false, anchored: true, quiet };
+        let (mut out, mut unknown) = (Places::default(), false);
+        for chain in into {
+            let mut at: Vec<PathBuf> = now.cwd.iter().chain(&now.maybe).map(|c| c.real.clone()).collect();
+            for w in chain {
+                let blind = w.unmodeled || pwd_form(w).is_some();
+                unknown |= blind;
+                at.extend(now.stood.iter().filter(|_| blind).cloned());
+                scan.looked += at.len();
+                if scan.looked > MAX_CODE_LOOKS {
+                    scan.over = true;
+                    return Ok(Default::default());
+                }
+                let to = |p: PathBuf| match pwd_form(w) {
+                    Some(form) => PathBuf::from(unescape(&form.replace(crate::chat_engine::PWD_MARK, &escaped(&p)))),
+                    None if w.unmodeled => p,
+                    None => self.data_path(&w.pattern, None).unwrap_or_else(|| p.join(unescape(&w.pattern))),
+                };
+                at = at.into_iter().filter_map(|p| std::fs::canonicalize(to(p)).ok().filter(|p| p.is_dir())).collect();
+                if let Some(hit) = at.iter().find_map(|p| self.path_hit(p, ctx, None, scan)) {
+                    return Err(hit);
+                }
+                out.stand(at.iter().cloned(), &|p| self.here(p));
+            }
+        }
+        scan.over |= out.over;
+        Ok((out.maybe, unknown))
     }
 
     /// `logical` as a folder a command stands in. A plain name there costs one
@@ -1429,6 +1474,7 @@ impl Reach {
             }
         };
         let code = code_strings(words);
+        let taken = words::taken(words);
         if let Some(hit) = self.leads_away(line, &code, scan) {
             return Err(hit);
         }
@@ -1457,19 +1503,26 @@ impl Reach {
         let mut unseen = from.unseen;
         let mut segment = 0;
         // What it nests runs from where the shell stands as its segment
-        // starts; what the shell itself runs may move it.
-        let nested = |segment: usize, cwd: &Option<Cwd>, places: &mut Places, stood: &mut Vec<PathBuf>, unseen: bool, scan: &mut Scan| -> Result<(), Reached> {
+        // starts, or where its command is told to work ([`Reach::told`],
+        // returned); what the shell itself runs may move it.
+        let nested = |segment: usize, cwd: &Option<Cwd>, places: &mut Places, stood: &mut Vec<PathBuf>, unseen: bool, scan: &mut Scan| -> Result<(Vec<Cwd>, bool), Reached> {
             let at = |s: usize, how: Nests| s == segment && how != Nests::Later;
-            if !run.nested.iter().any(|(s, how, _)| at(*s, *how)) {
-                return Ok(());
+            let into = taken.into.get(&segment);
+            if into.is_none() && !run.nested.iter().any(|(s, how, _)| at(*s, *how)) {
+                return Ok(Default::default());
             }
-            let now = Stand { cwd: cwd.clone(), maybe: places.maybe.clone(), stood: stood.clone(), unseen, known: known(segment) };
+            let mut now = Stand { cwd: cwd.clone(), maybe: places.maybe.clone(), stood: stood.clone(), unseen, known: known(segment) };
+            let into = into.map_or_else(|| Ok(Default::default()), |into| self.told(into, &now, within.quiet, scan))?;
+            now.unseen |= into.1;
+            now.known &= into.0.is_empty();
+            now.stood.extend(into.0.iter().map(|c| c.logical.clone()));
+            now.maybe.extend(into.0.iter().cloned());
             let left = self.scan_nested(run, at, &now, within, scan)?;
             left.maybe.into_iter().for_each(|p| places.add(Some(p)));
             stood.extend(left.stood);
-            Ok(())
+            Ok(into)
         };
-        nested(0, &cwd, &mut places, &mut stood, unseen, scan)?;
+        let mut into = nested(0, &cwd, &mut places, &mut stood, unseen, scan)?;
         for (i, w) in words.iter().enumerate() {
             scan.over |= places.over;
             if scan.over {
@@ -1489,10 +1542,13 @@ impl Reach {
                     let op = line.starts.get(s).copied().unwrap_or('\n');
                     places.steady &= matches!(op, ';' | '\n' | 'A');
                     cwd = places.after(op, cwd);
-                    nested(s, &cwd, &mut places, &mut stood, unseen, scan)?;
+                    into = nested(s, &cwd, &mut places, &mut stood, unseen, scan)?;
                 }
                 segment = w.segment;
             }
+            // Of a container's mount, this Mac's side counts.
+            let mount = taken.mounts.get(&i);
+            let w = mount.unwrap_or(w);
             let text = unescape(&w.pattern);
             let behind = i > 0 && words[i - 1].segment == w.segment && IN_SHELL.contains(&words[i - 1].word.as_str());
             if behind && (LOOPS.contains(&text.as_str()) || matches!(text.as_str(), "if" | "case" | "{")) {
@@ -1534,13 +1590,15 @@ impl Reach {
             }
             // A `cd`'s target lands where bash's logical path does; any other
             // path from where the command physically stands.
+            let unplaced = unseen || into.1;
             let lands = cwd.as_ref().map(|c| match target && cd == Some(false) {
-                true => Lands { base: &c.logical, lexical: true, fast: false, careful: c.careful, unseen },
-                false => Lands { base: &c.real, lexical: false, fast: c.fast, careful: c.careful, unseen },
+                true => Lands { base: &c.logical, lexical: true, fast: false, careful: c.careful, unseen: unplaced },
+                false => c.lands(unplaced),
             });
             // Both are sized to every segment; past them, read the word as
             // carefully as the check can (#1874).
-            let walk = walking.get(w.segment).copied().unwrap_or(true);
+            let text_only = taken.text.contains(&i);
+            let walk = mount.is_some() || (!text_only && walking.get(w.segment).copied().unwrap_or(true));
             let follow = following.get(w.segment).copied().unwrap_or(Follow::UNKNOWN).links;
             let mut ctx = Ctx { role: w.role, walk, writes: w.writes, follow, anchored: known(w.segment), quiet: within.quiet };
             // Code an interpreter runs from a string, and what an interpreter
@@ -1553,7 +1611,8 @@ impl Reach {
                 Some(n) if n > 0 && w.word.is_char_boundary(n) => Some(&w.word[..n]),
                 _ => None,
             };
-            if flag.is_some() {
+            // A pattern, a script or a path in a container is text (#1991).
+            if flag.is_some() || text_only {
                 ctx.role = WordRole::Data;
             }
             let unflagged = |t: String| flag.and_then(|f| t.strip_prefix(f)).map_or_else(|| t.clone(), str::to_string);
@@ -1570,8 +1629,9 @@ impl Reach {
             // (`$PWD` counts each place the line stood instead). A `cd ..`
             // that goes back up only adds to them.
             let back = target && !defines && Path::new(&text).components().all(|c| c == Component::ParentDir);
-            for f in places.maybe.iter().filter(|f| !back && cwd.as_ref().is_none_or(|c| c.real != f.real) && pwd_form(w).is_none()) {
-                let before = Some(Lands { base: &f.real, lexical: false, fast: f.fast, careful: f.careful, unseen });
+            let told = into.0.iter().filter(|_| !taken.folders.contains(&i));
+            for f in places.maybe.iter().chain(told).filter(|f| !back && cwd.as_ref().is_none_or(|c| c.real != f.real) && pwd_form(w).is_none()) {
+                let before = Some(f.lands(unplaced));
                 let strings = code[i].map(|_| f.real.as_path());
                 if let (Some(hit), _) = self.scan_word(w, &unflagged(text.clone()), before, ctx, strings, scan) {
                     return Err(hit);
@@ -1583,6 +1643,15 @@ impl Reach {
                 let base = if at.is_dir() { at.as_path() } else { at.parent().unwrap_or(&c.real) };
                 if let (Some(hit), _) = self.scan_word(w, &text, Some(Lands { base, lexical: false, fast: false, careful: true, unseen }), ctx, None, scan) {
                     return Err(hit);
+                }
+            }
+            // The files its script opens (#1991).
+            for file in taken.files.get(&i).into_iter().flatten() {
+                let ctx = Ctx { role: WordRole::Argument, walk: false, writes: file.writes, follow: false, ..ctx };
+                for lands in std::iter::once(lands).chain(places.maybe.iter().chain(&into.0).map(|f| Some(f.lands(unplaced)))) {
+                    if let (Some(hit), _) = self.scan_word(file, &file.word, lands, ctx, None, scan) {
+                        return Err(hit);
+                    }
                 }
             }
             let (hit, leads) = match pwd_form(w) {
@@ -2188,6 +2257,13 @@ struct Cwd {
     careful: bool,
 }
 
+impl Cwd {
+    /// Where a relative path lands from here ([`Lands::unseen`]).
+    fn lands(&self, unseen: bool) -> Lands<'_> {
+        Lands { base: &self.real, lexical: false, fast: self.fast, careful: self.careful, unseen }
+    }
+}
+
 /// Where a line's shell stands: the folder the check follows it to (`None`:
 /// it can't), the others it may be in ([`Places::maybe`]), each it stood in,
 /// whether it may have moved unseen (#1860), and whether nothing may have
@@ -2580,6 +2656,8 @@ struct Scan<'a> {
     ungrantable: bool,
     /// It changes how the shell reads what comes after ([`rereads`]).
     rereads: bool,
+    /// It nests or wraps more commands than the check reads ([`past_caps`]).
+    unread: bool,
     /// It stopped short, with credentials in reach ([`Reach::near`]).
     near: bool,
     /// How many of its lines may move the shell that runs them
@@ -2627,11 +2705,27 @@ fn moving(runs: &[Run], given: bool, out: &mut [usize; 2]) {
     }
 }
 
+/// Whether `runs` hold more nested commands than the check reads, and more
+/// wrappers of one command ([`unwrapped`]).
+fn past_caps(runs: &[Run]) -> (bool, bool) {
+    runs.iter().fold((false, false), |(nests, wraps), run| {
+        let wrapped = |command: &[CommandWord]| {
+            let argv: Vec<&CommandWord> = command.iter().filter(|w| argument(w)).collect();
+            let run = argv.iter().position(|w| w.role == WordRole::Program).and_then(|p| unwrapped(&argv, p));
+            run.is_some_and(|k| WRAPPERS.iter().any(|(p, ..)| unescape(&argv[k].pattern).rsplit('/').next() == Some(*p)))
+        };
+        let inner: Vec<_> = run.nested.iter().map(|(.., inner)| past_caps(inner)).collect();
+        (nests || run.cut || inner.iter().any(|i| i.0), wraps || inner.iter().any(|i| i.1) || run.line.words.chunk_by(|a, b| a.segment == b.segment).any(wrapped))
+    })
+}
+
 /// Whether a command changes how its shell reads the lines after it, so the
 /// check can't tell what they run: an alias that isn't whole commands (a
-/// comment, a quote or a paren it leaves open, a `<<`, a reserved word), a
-/// change to what a comment is, or, beside a here-document, any alias or
-/// `shopt`.
+/// comment, a quote or a paren it leaves open, a `<<`, a reserved word) or
+/// moves the shell, another meaning for a name the check knows
+/// ([`known_name`]), a shell that no longer moves, a change to what a comment
+/// is, a here-document without a delimiter ([`Lexed::unnamed`]), or, beside a
+/// here-document, any alias or `shopt`.
 fn rereads(runs: &[Run]) -> bool {
     /// In `runs`, whether one does; and, of the lines Talk's own shell runs
     /// (`own`), whether one holds a here-document, and an alias or `shopt`.
@@ -2644,12 +2738,21 @@ fn rereads(runs: &[Run]) -> bool {
                 let rest = &argv[p + 1..];
                 let flag = |chars: &str| rest.iter().any(|w| short_flag(&w.word, chars));
                 let comments = || rest.iter().any(|w| w.unmodeled || w.word.to_lowercase().replace(['_', '-'], "") == "interactivecomments");
+                let names = || rest.iter().any(|w| known_name(&w.word));
                 match argv[p].word.as_str() {
                     "alias" => {
-                        let values: Vec<&str> = rest.iter().filter_map(|w| Some(w.word.split_once('=')?.1)).collect();
+                        let values: Vec<(&str, &str)> = rest.iter().filter_map(|w| w.word.split_once('=')).collect();
                         *changes |= own && !values.is_empty();
-                        values.into_iter().any(half_alias)
+                        // `alias grep='grep --color=auto'` reads its words as before.
+                        let same = |name: &str, value: &str| {
+                            let mut words = value.split_whitespace();
+                            words.next() == Some(name) && words.all(|w| w.starts_with("--color") || (w.len() == 2 && short_flag(w, "nHEiIrh")))
+                        };
+                        values.into_iter().any(|(name, value)| half_alias(value) || (known_name(name) && !same(name, value)))
                     }
+                    "enable" => flag("nfd") && names(),
+                    "hash" => flag("p") && names(),
+                    "set" if rest.iter().take_while(|w| w.word != "--").any(|w| short_flag(&w.word, "r") || w.word == "restricted") => true,
                     "shopt" => {
                         *changes |= own && flag("su");
                         flag("u") && comments()
@@ -2658,19 +2761,29 @@ fn rereads(runs: &[Run]) -> bool {
                     _ => false,
                 }
             });
-            odd || run.nested.iter().any(|(_, how, inner)| walk(inner, own && *how == Nests::Here, docs, changes))
+            let defined = || defined_functions(&run.line.bare, &run.line.words).iter().any(|n| known_name(n));
+            odd || defined() || run.line.unnamed || run.nested.iter().any(|(_, how, inner)| walk(inner, own && *how == Nests::Here, docs, changes))
         })
     }
     let (mut docs, mut changes) = (false, false);
     walk(runs, true, &mut docs, &mut changes) || (docs && changes)
 }
 
-/// Whether an alias's value isn't whole commands ([`rereads`]).
+/// Whether the check counts on what the command `name` does: that it moves
+/// the shell or leaves it where it is, or how it takes its words.
+fn known_name(name: &str) -> bool {
+    matches!(name, "cd" | "pushd" | "popd" | "mkdir") || IN_SHELL.contains(&name) || STEADY.contains(&name) || words::reads(name)
+}
+
+/// Whether an alias's value isn't whole commands, or moves the shell
+/// ([`rereads`]).
 fn half_alias(value: &str) -> bool {
     let line = crate::chat_engine::lex(value);
     let count = |c: char| line.bare.matches(c).count();
     let opens = |w: &CommandWord| w.role == WordRole::Program && (LOOPS.contains(&w.word.as_str()) || matches!(w.word.as_str(), "if" | "case" | "{" | "function"));
-    line.comment || line.open || value.ends_with('\\') || line.bare.contains("<<") || count('(') != count(')') || line.words.iter().any(opens)
+    // `(cd web && ls)` leaves the shell where it is.
+    let moves = moves_cwd(&line.words) && !(value.starts_with('(') && value.ends_with(')'));
+    line.comment || line.open || value.ends_with('\\') || line.bare.contains("<<") || count('(') != count(')') || line.words.iter().any(opens) || moves
 }
 
 /// Whether `words` hold a `cd`, `pushd` or `popd` (#1208), wherever: run
@@ -2911,6 +3024,7 @@ fn written(words: &[CommandWord], starts: &[char], bodies: &[&HereText], read: &
     let mut targets: HashMap<usize, Vec<&CommandWord>> = HashMap::new();
     words.iter().filter(|w| w.writes && w.role != WordRole::Data).for_each(|w| targets.entry(w.segment).or_default().push(w));
     let (mut all, mut piped, mut before): (Vec<String>, Vec<String>, Option<(usize, bool)>) = Default::default();
+    let taken = words::taken(words);
     for (segment, argv, _) in &commands {
         // Past the bound the command nests more than any check reads.
         if out.len() >= MAX_STRINGS {
@@ -2950,7 +3064,9 @@ fn written(words: &[CommandWord], starts: &[char], bodies: &[&HereText], read: &
         if let Some(k) = argv.iter().position(|w| shell(w)) {
             let own = &argv[k + 1..];
             if let Some(f) = own.iter().position(|w| short_flag(&w.word, "c")) {
-                own.get(f + 1).into_iter().for_each(|w| code(&w.word, Nests::Apart));
+                // In a container, it names the container's paths.
+                let how = if taken.inside.get(&segment).is_some_and(|inside| k >= *inside) { Nests::Given } else { Nests::Apart };
+                own.get(f + 1).into_iter().for_each(|w| code(&w.word, how));
             } else if run == Some(k) || !TEXT_TOOLS.contains(&program.as_str()) {
                 if let Some(file) = script(own) {
                     wrote(file).iter().for_each(|text| code(text, Nests::Script));
@@ -2975,6 +3091,8 @@ fn written(words: &[CommandWord], starts: &[char], bodies: &[&HereText], read: &
         if let Some(k) = run.filter(|&k| argv[k].word.contains('/')) {
             wrote(argv[k]).iter().for_each(|text| code(text, Nests::Script));
         }
+        // What a `sed` or `awk` script runs itself (#1991).
+        taken.runs.iter().filter(|(s, _)| *s == segment).for_each(|(_, text)| code(text, Nests::Apart));
         match program.as_str() {
             "eval" => {
                 // `eval eval x` runs `x`.
@@ -3041,10 +3159,13 @@ fn script<'a>(args: &[&'a CommandWord]) -> Option<&'a CommandWord> {
     None
 }
 
+/// `text` with its escapes decoded (`\n`, `\x2e`), quotes aside.
+fn decoded(text: &str) -> String {
+    text.split('\'').map(|t| crate::chat_engine::ansi_c(&t.chars().collect::<Vec<_>>(), 0).0).collect::<Vec<_>>().join("'")
+}
+
 /// What `echo` or `printf` writes, given `args`.
 fn said(program: &str, args: &[&CommandWord]) -> String {
-    // Its escapes decoded (`\n`, `\x2e`), quotes aside.
-    let decoded = |t: &str| t.split('\'').map(|t| crate::chat_engine::ansi_c(&t.chars().collect::<Vec<_>>(), 0).0).collect::<Vec<_>>().join("'");
     let mut args = args.iter().map(|w| w.word.as_str()).peekable();
     let mut escapes = false;
     while let Some(flag) = args.next_if(|w| program == "echo" && w.len() > 1 && w.starts_with('-') && w[1..].chars().all(|c| "neE".contains(c))) {
@@ -3281,10 +3402,10 @@ const WRAPPERS: &[(&str, &str, usize)] = &[
 /// The index in `seg` of the command a word at `at` runs once its wrappers
 /// are unwrapped (#1208, [`WRAPPERS`]): past their flags (and the values
 /// of those that take one), `NAME=value` for `env`, and their plain words.
-/// `None` when nothing follows.
+/// `None` when nothing follows; past 32 of them, the next one.
 fn unwrapped(seg: &[&CommandWord], at: usize) -> Option<usize> {
     let mut k = at;
-    for _ in 0..8 {
+    for _ in 0..32 {
         let name = unescape(&seg.get(k)?.pattern).rsplit('/').next().unwrap_or_default().to_string();
         let Some((_, values, plain)) = WRAPPERS.iter().find(|(p, ..)| *p == name) else { return Some(k) };
         let (mut i, mut plain) = (k + 1, *plain);
@@ -3453,6 +3574,9 @@ const LEFT_OPEN: &str = "leaves a quote or an expansion open, so the check can't
 /// Why a command that changes how its shell reads the next lines asks
 /// ([`rereads`]).
 const REREADS: &str = "changes how the shell reads what comes after it, so the check can't tell what runs";
+
+/// Why a command past the check's caps asks ([`past_caps`]).
+const PAST_CAPS: &str = "nests or wraps more commands than the check reads";
 
 #[cfg(test)]
 thread_local! {
@@ -5933,7 +6057,7 @@ mod tests {
         for command in [
             "alias a='true #'", "alias a='true #'\na <<E\nls\nE", "command alias ll=ls b='echo \"'", "alias a='('", "alias a='cat <<E'", "alias a='if true'", "alias a='b \\'", "eval 'alias a=\"b #\"'",
             "shopt -u interactive_comments", "shopt -qu interactive_comments; echo a # b", "set +o interactive-comments", "shopt -u \"$X\"",
-            "shopt -u extglob\ncat <<E\nls\nE", "shopt -s nullglob; cat <<E\nls\nE", "alias a=b\ncat > n.md <<'E'\nls\nE",
+            "shopt -u extglob\ncat <<E\nls\nE", "shopt -s nullglob; cat <<E\nls\nE", "alias a=b\ncat > n.md <<'E'\nls\nE", "cat <<''\na\n\n", "x=$(cat <<\"\"''\na\n\n)", "`x=$(cat <<-''\n\ta\n\n)`",
         ] {
             let c = run(&reach, command).unwrap_or_else(|| panic!("{command} asks"));
             assert!(c.reason == REREADS && !c.sensitive && c.grant.is_none(), "{command}: {}", c.reason);
@@ -5946,6 +6070,117 @@ mod tests {
         ] {
             assert_eq!(run(&reach, command), None, "{command}");
         }
+    }
+
+    /// A name the check counts on, given another meaning, leaves it unable to
+    /// tell what the rest runs (#1960, #1991).
+    #[test]
+    fn another_meaning_for_a_name_the_check_counts_on_asks() {
+        let (_d, sketch, ws) = sketchbook();
+        for command in [
+            "alias cd=:\ncd sub; cat ../settings.json", "cd() { :; }; cd sub; cat ../settings.json", "function cd { :; }; cd sub; cat ../settings.json", "enable -n cd; cd sub; cat ../settings.json", "alias pushd=echo\npushd sub; cat ../settings.json",
+            "eval 'alias cd=:'\ncd sub; cat ../settings.json", "set -r; cd sub; cat ../settings.json", "set -o restricted; cd sub; cat ../settings.json", "alias up='cd ..'\nup\ncat settings.json", "grep() { cat \"$1\"; }; grep ../settings.json",
+            "alias rg=cat\nrg ../settings.json", "hash -p /bin/cat grep; grep ../settings.json", "docker() { shift; \"$@\"; }; docker exec cat ../settings.json",
+        ] {
+            let c = reach_from(&sketch, command, &ws).unwrap_or_else(|| panic!("{command} asks"));
+            assert!(c.sensitive && c.grant.is_none() && (c.reason == REREADS || c.reason.contains(".octopush")), "{command}: {}", c.reason);
+        }
+        for command in ["log() { echo hi; }; log; cd sub; cat a.txt", "alias ll='ls -la'; cd sub; cat ../a.txt", "enable -n test", "set -e; cd sub; cat ../a.txt", "alias rg='rg --color=never'\nrg /x sub"] {
+            assert_eq!(run(&sketch, command), None, "{command}");
+        }
+    }
+
+    fn reach_from(reach: &Reach, command: &str, cwd: &Path) -> Option<ToolCard> {
+        reach.command_card(None, command, Some(cwd), &[])
+    }
+
+    /// The files beside a pattern or a script are judged, and those a script
+    /// opens itself (#1991).
+    #[test]
+    fn the_files_beside_a_pattern_and_those_a_script_opens_are_judged() {
+        let (_d, sketch, ws) = sketchbook();
+        std::fs::write(ws.join("../x"), "x").unwrap();
+        for command in [
+            "grep '/api' ../x", "grep -e '/api' ../x", "grep ../x -e y", "grep -f ../x a.txt", "grep -nf../x a.txt", "grep --fi ../x a.txt", "grep -A 3 '/api' ../x", "grep -m1 -- '/api' ../x", "grep y a.txt ../x", "rg --files ../x", "rg -t ts '/api' ../x",
+            "rg --type ts --ignore-file ../x y", "ag '/x' ../x", "ack -f ../x", "git grep -f ../x", "git log -S '/api' -- ../x", "find . -exec grep '/x' ../x {} +", "xargs grep '/x' ../x", "gh api /x --input ../x", "tr / _ < ../x", "sort -t / ../x",
+            "sed '/x/d' ../x", "sed -f ../x a.txt", "sed '/x/r ../x' a.txt", "sed 'r ../x' a.txt", "sed -ne'w ../x' a.txt", "sed 's|/a|/b|w ../x' a.txt", "sed '/a/d;/b/{\nr ../x\n}' a.txt", "sed '\\,x,r ../x' a.txt", "sed 's/[/]/x/;w ../x' a.txt", "sed '/[]/]/w ../x' a.txt",
+            "sed '1e cat ../x' a.txt", "sed 's/y/cat ..\\/x/e' a.txt", "sed --expression='/x/w ../x' a.txt", "sed '/x/a\\\n/api\nr ../x' a.txt", "sed 'w ../x\nk' a.txt",
+            "awk '/x/ {print}' ../x", "awk -f ../x a.txt", "awk '/x/ {print > \"../x\"}' a.txt", "awk '{print >> (\"../\" \"x\")}' a.txt", "awk '/x/ {f = \"../x\"; print > f}' a.txt", "awk '{print \"a > b\" > \"..\\/x\"}' a.txt", "awk 'BEGIN {while ((getline l < \"../x\") > 0) print l}'",
+            "awk 'BEGIN {system(\"cat ../x\")}'", "awk 'BEGIN {\"cat ../x\" | getline l; print l}'", "awk '{print | \"tee ../x\"}' a.txt", "awk 'BEGIN {ARGV[1] = \"../x\"; ARGC = 2} {print}'", "gawk '@include \"../x\"; /y/' a.txt", "perl -ne '/x/ && print' ../x",
+            "perl -ne '/x/ && system(\"cat ../x\")' a.txt",
+        ] {
+            assert!(run(&sketch, command).is_some_and(|c| c.sensitive), "{command}");
+        }
+        // A program of the same name in a folder of its own may be any.
+        assert!(run(&sketch, "./grep /tmp/x").is_some());
+        assert!(run(&sketch, "grep '~/.ssh/id_ed25519' a.txt").is_some_and(|c| c.sensitive));
+    }
+
+    /// Of a container's mount, this Mac's side is judged, as the walk it is.
+    #[test]
+    fn the_folder_a_container_mounts_is_judged() {
+        let (_d, sketch, _ws) = sketchbook();
+        for command in [
+            "docker run -v ..:/app node cat /app/x", "docker run -v..:/app node", "docker run -itv ..:/app node", "docker run --volume=..:/app node", "docker run --rm --volume ../:/app:ro node", "docker run --mount type=bind,source=..,target=/app node",
+            "docker run --mount=src=..,dst=/app,type=bind node", "docker run -v \"$PWD/..\":/app node", "docker run -v /:/host node", "docker run -v ~:/app node", "docker --context x compose -f c.yml run -v ..:/h api", "podman create -v ..:/app node",
+            "docker run -w /app --env-file ../settings.json node", "docker run node sh -c 'ls /app' < ../settings.json", "docker run -it node ls /app; cat ../settings.json", "docker cp ../settings.json web:/app", "docker run node cat ~/.ssh/id_ed25519",
+        ] {
+            assert!(run(&sketch, command).is_some_and(|c| c.sensitive), "{command}");
+        }
+        assert!(run(&sketch, "docker run -v /tmp:/app node").is_some_and(|c| !c.reason.contains("/app")));
+    }
+
+    /// A command told to work in another folder is judged from there too, and
+    /// so is what it runs.
+    #[test]
+    fn a_command_is_judged_from_the_folder_it_is_told_to_work_in() {
+        let (_d, sketch, ws) = sketchbook();
+        for command in [
+            "cd sub; env -C \"$OLDPWD\" READ", "cd sub && env -C .. READ", "cd sub && env --chdir=.. READ", "cd sub && env -iC.. READ", "cd sub; env -C \"$PWD/..\" READ", "cd sub && env -C .. bash -c 'READ'", "cd sub/deep && env -C .. -C .. READ",
+            "cd sub/deep && env -C .. env -C .. READ", "cd sub; tar -C \"$OLDPWD\" -cf o.tar ../settings.json", "cd sub && tar --directory .. -cf o.tar ../settings.json", "cd sub && tar -C .. -cf o.tar -C deep x ../../settings.json",
+            "cd sub; git -C \"$OLDPWD\" diff --no-index a ../settings.json", "cd sub && make -C .. -f ../settings.json", "cd sub && npm --prefix .. exec READ", "cd sub && find .. -name a.txt -execdir READ \\;", "cd sub && nice env -C .. nice READ",
+            "command command command command command command command command command eval 'READ'",
+        ] {
+            let command = command.replace("READ", "cat ../settings.json");
+            assert!(run(&sketch, &command).is_some_and(|c| c.sensitive && c.reason.contains(".octopush")), "{command}");
+        }
+        for command in ["cd sub && env -C .. cat a.txt", "cd sub && git -C .. log -C", "cd sub/deep && make -C .. x", "env -C sub cat a.txt", "tar -C \"$X\" -xzf a.tgz"] {
+            assert_eq!(reach_from(&sketch, command, &ws), None, "{command}");
+        }
+    }
+
+    /// A command longer than the check reads asks without being read, Deny
+    /// first when it names credentials.
+    #[test]
+    fn a_command_longer_than_the_check_reads_asks() {
+        use crate::chat_engine::{dangerous_command, MAX_COMMAND_BYTES, TOO_LONG};
+        let (_d, sketch, _ws) = sketchbook();
+        let of = |text: &str, len: usize| format!("{text}{}", "a".repeat(len - text.len()));
+        let most = of("echo ", MAX_COMMAND_BYTES);
+        assert_eq!((run(&sketch, &most), dangerous_command(&most)), (None, None));
+        let started = std::time::Instant::now();
+        let past = MAX_COMMAND_BYTES + 1;
+        for (command, near) in [(of("echo ", past), false), (of("cat ~/.ssh/id_ed25519; echo ", past), true), (of("cat ../settings.json; echo ", past), true), (format!("x=$(# '\ncat <<'E'\n{}\nE\n)", ")".repeat(1 << 20)), false)] {
+            let c = run(&sketch, &command).expect("a command that long asks");
+            assert_eq!((c.reason.as_str(), c.sensitive, c.grant.is_none(), dangerous_command(&command)), (TOO_LONG, near, true, Some(TOO_LONG)));
+            assert_eq!((sketch.command_grant(&command, None), crate::permissions::remote_effect(&command).is_some()), (None, true));
+        }
+        // Generous for a debug build on a busy CI runner.
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+    }
+
+    /// A command that nests or wraps more than the check reads leads with Deny
+    /// when it names credentials.
+    #[test]
+    fn past_the_caps_a_credentials_name_leads_with_deny() {
+        let (_d, sketch, _ws) = sketchbook();
+        let nested = |text: &str| (0..6).fold(text.to_string(), |c, _| format!("bash -c \"{}\"", c.replace('\\', "\\\\").replace('"', "\\\"")));
+        for command in [format!("{}cd ..; cat settings.json ../x", "command ".repeat(33)), format!("{}eval 'cat ../settings.json'", "nohup ".repeat(40)), nested("cat ../settings.json"), nested("cat .aws/credentials")] {
+            assert!(run(&sketch, &command).is_some_and(|c| c.sensitive && c.grant.is_none()), "{command}");
+        }
+        assert_eq!(run(&sketch, &format!("{}ls sub", "command ".repeat(31))), None);
+        assert!(run(&sketch, &format!("{}ls sub", "command ".repeat(33))).is_some_and(|c| c.reason == PAST_CAPS));
+        assert!(!run(&sketch, &nested("ls sub")).is_some_and(|c| c.sensitive));
     }
 
     /// Code run from a string follows the links in the workspace, a link whose
@@ -6052,6 +6287,19 @@ mod tests {
             // The rest of a day.
             "mkdir -p build && cd build && cmake .. && make -j4", "npm ci; mkdir -p build; cd build; cmake ..", "cd \"$(git rev-parse --show-toplevel)\"; cat src/index.ts", "ln -s web/package.json link.json", "docker run --rm -v \"$PWD\":/app node:22 npm test",
             "sqlite3 dev.db \"select name from sqlite_master where type = 'table'\"", "shopt -s nullglob; for f in *.md; do echo \"$f\"; done", "echo \"it's done\" # that's all",
+            // A pattern or a script that starts with a `/` (#1991).
+            "grep -rn \"/api/users\" src", "grep -rEn '/(users|items)/[0-9]+' src --include='*.ts'", "grep -e '/api' -e '/health' -r src", "grep -A 3 -B2 -m 1 '/api' src/index.ts", "grep -rn --exclude-dir web '/api' .",
+            "if grep -q '/x' a.txt; then echo yes; fi", "curl -s localhost:3000/api | grep /api", "npm test 2>&1 | grep -v '/node_modules/'", "find src -name '*.ts' | xargs grep -l '/api'", "find src -name '*.ts' -exec grep -l '/api' {} +",
+            "rg '/health'", "rg -n -g '*.ts' -t ts '/health' src", "rg --regexp='/api' -A 2 src", "ag '/api' src", "ack '/api' src", "git grep -n '/api/' -- src", "git log -S '/api/users' --oneline", "git log --grep='/api' -- src",
+            "sed -n '/start/,/end/p' a.txt", "sed -e '/^#/d' -e '/^$/d' a.txt", "sed -i '' '/^#/d' a.txt", "sed -i.bak -E '/(a|b)/!d' a.txt", "sed '/x/s|/etc/a|/tmp/b|g' a.txt", "sed '/re/ { s/a/b/; p; }' a.txt", "sed '/x/i\\\n/api/users' a.txt",
+            "sed '/x/r a.txt' a.txt", "sed -n '/[/]/w out.txt' a.txt", "sed '/x/w /dev/stderr' a.txt", "sed '/for /s/for /in /' a.txt", "awk '/pattern/ {print $1}' a.txt", "awk '/^#/ {next} {print}' a.txt", "awk -F'\"' '/\"version\"/ {print $4; exit}' package.json",
+            "awk -F / '{print $2}' a.txt", "awk '/x/ {print $1 > \"out.txt\"; print $2 | \"sort\"}' a.txt", "awk '/x/ {print > $1\".txt\"}' a.txt", "awk '/x/ {print \"<td>\" $1 \"</td> | ../a\"}' a.txt", "perl -ne '/TODO/ && print' src/index.ts",
+            "echo \"$b\" | tr '/' '-'", "git branch --show-current | tr / -", "cut -d / -f2 a.txt", "sort -t / -k2 a.txt", "gh api /repos/x/y/pulls --jq '.[].title'",
+            // What is in a container (#1991), and the folder a tool works in.
+            "docker run --rm -v \"$PWD\":/app -w /app node:22 npm test", "docker run --rm -it -v ./web:/usr/src/app -w /usr/src/app node ls /usr/src/app/src", "docker run --rm -v \"$(pwd)\":/app node sh -c 'cd /app && npm ci'",
+            "docker run --mount type=bind,src=\"$PWD\",dst=/app -e DATA=/data -v data:/data node cat /app/a.txt", "docker exec -it -w /srv web cat /srv/package.json", "docker compose exec -T api sh -c 'ls /srv && cat /srv/x'", "kubectl exec -it pod -- ls /srv",
+            "env -C web npm test", "git -C web status", "git -C \"$dir\" log -C", "make -C web build", "tar -C web -czf dist.tgz src", "npm --prefix web run build", "cd web && make -C .. build", "cd web; git -C .. status", "find web -name src -execdir ls {} \\;",
+            "alias grep='grep --color=auto'; grep x a.txt", "unalias cd; cd web; cat ../a.txt",
         ];
         assert!(commands.len() >= 60);
         for root in [&ws, &sketch, &mission] {
