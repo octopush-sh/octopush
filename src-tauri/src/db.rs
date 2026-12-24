@@ -10536,11 +10536,12 @@ impl Db {
             .flatten()
     }
 
-    /// How a stage's latest archived attempt ended, if any was archived.
-    pub(crate) fn last_attempt_status(&self, stage_id: &str) -> Option<String> {
+    /// When a stage's last attempt that ended well was archived, if any was.
+    pub(crate) fn last_done_archived_at(&self, stage_id: &str) -> Option<String> {
         self.conn
-            .query_row("SELECT status FROM stage_iterations WHERE stage_id = ?1 ORDER BY iteration DESC LIMIT 1", params![stage_id], |r| r.get(0))
+            .query_row("SELECT MAX(created_at) FROM stage_iterations WHERE stage_id = ?1 AND status = 'done'", params![stage_id], |r| r.get(0))
             .ok()
+            .flatten()
     }
 
     /// All archived attempts for a stage, oldest first.

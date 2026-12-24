@@ -313,18 +313,21 @@ pub(crate) fn check_same_files(db: &Db, run_id: &str, batch: &[String]) -> AppRe
     // Each file by its name in lower case (two names that differ only in it
     // are one file on a Mac), as first written, with who changed it.
     let mut changed: BTreeMap<String, (String, Vec<usize>)> = BTreeMap::new();
-    let (mut resumed, mut cut) = (Vec::new(), Vec::new());
+    let (mut resumed, mut cut, mut idle) = (Vec::new(), Vec::new(), Vec::new());
+    // A review's loop-back can go on with the session of an attempt that was
+    // done: what a stage changed up to its last one was compared then.
+    let since: Vec<Option<String>> = group.iter().map(|s| db.last_done_archived_at(&s.id)).collect();
     for (i, s) in group.iter().enumerate() {
         let mut entries = evidence::current_attempt(&db.list_stage_log(&s.id)?);
-        // A review's loop-back can go on with the session of an attempt that
-        // was done: what that one changed was compared when it ended.
-        let looped = db.last_attempt_status(&s.id).as_deref() == Some("done");
-        if let Some(start) = entries.iter().rposition(|e| e["kind"] == "reset").filter(|_| looped) {
-            entries.drain(..=start);
+        let done = since[i].as_deref().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
+        let done = done.map_or(i64::MIN, |at| at.timestamp_millis());
+        if let Some(last) = entries.iter().rposition(|e| e["at"].as_i64().is_some_and(|at| at <= done)) {
+            entries.drain(..=last);
         }
         resumed.push(entries.iter().any(|e| e["kind"] == "reset" && e["resumed"] == true));
         let files = evidence::files_changed(&entries);
         cut.push(files.as_ref().is_some_and(|(_, cut)| *cut));
+        idle.push(files.as_ref().is_some_and(|(files, cut)| files.is_empty() && !cut));
         if files.is_none() || cut[i] {
             out.reported = None;
         }
@@ -337,9 +340,11 @@ pub(crate) fn check_same_files(db: &Db, run_id: &str, batch: &[String]) -> AppRe
         }
     }
     // Both list each other, or the one that doesn't went on with the session
-    // that ran beside the other.
+    // that ran beside the other. One that ended before the other was sent back
+    // ran beside an earlier attempt of it.
+    let beside = |i: usize, j: usize| lists(group[i], group[j]) && (group[i].finished_at.is_none() || group[i].finished_at >= since[j]);
     let together = |i: usize, j: usize| {
-        let (ij, ji) = (lists(group[i], group[j]), lists(group[j], group[i]));
+        let (ij, ji) = (beside(i, j), beside(j, i));
         i != j && (ij || ji) && (ij || resumed[i]) && (ji || resumed[j])
     };
     let mut clashes: BTreeMap<Vec<usize>, Vec<String>> = BTreeMap::new();
@@ -349,9 +354,10 @@ pub(crate) fn check_same_files(db: &Db, run_id: &str, batch: &[String]) -> AppRe
             clashes.entry(who).or_default().push(file);
         }
     }
-    // One whose list was cut can't be called clean.
+    // One whose list was cut can't be called clean, beside one that changed
+    // something.
     for i in (0..group.len()).filter(|i| cut[*i]) {
-        let who: Vec<usize> = (0..group.len()).filter(|j| *j == i || (together(i, *j) && !read_only(db, group[*j]))).collect();
+        let who: Vec<usize> = (0..group.len()).filter(|j| *j == i || (together(i, *j) && !idle[*j])).collect();
         if who.len() > 1 && !clashes.keys().any(|k| who.iter().all(|w| k.contains(w))) {
             clashes.insert(who, Vec::new());
         }

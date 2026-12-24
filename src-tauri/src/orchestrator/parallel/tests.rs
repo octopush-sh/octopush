@@ -805,6 +805,10 @@ fn a_list_that_was_cut_is_never_called_clean() {
                    whether two changed the same one. Check their changes before they ship.";
     assert_eq!(run("wait_for 'start b'; rewrites x.rs; ok"), [(unknown.to_string(), false)]);
     assert!(run("wait_for 'start b'; rewrites src.rs; ok")[0].0.starts_with("src.rs, and maybe more, were changed by both A (stage 2) and B (stage 3)"));
+    // Beside one that changed nothing there is nothing to compare.
+    let a = marked(on_codex(stage("a", "implement", &[0])));
+    let c = crew(vec![a, marked(stage("b", "implement", &[0]))], &[("a", "wait_for 'start b'; rewrites x.rs; ok"), ("b", "wait_for 'start a'; ok")]);
+    assert_eq!((c.drive(), c.same()), (RunStatus::Completed, vec![]), "{}", c.journal(1));
 }
 
 /// The line for what a command changed is on the stages that could write,
@@ -822,36 +826,62 @@ fn what_nobody_reports_is_said_on_the_writers_and_only_when_it_is_known() {
 }
 
 /// A review sends a Codex stage back to its session (`codex exec resume`,
-/// which the stand-in can't be probed for: the rows as that leaves them). Its
-/// sibling ended long ago, and what both changed then was said then.
-#[test]
-fn a_loop_target_is_never_compared_with_a_sibling_that_ended() {
-    let pass = |first: &str, second: Option<&str>| {
-        let c = crew(vec![marked(on_codex(stage("a", "implement", &[0]))), marked(stage("b", "implement", &[0]))], &[("a", first), ("b", EDIT_B)]);
-        assert_eq!(c.drive(), RunStatus::Completed);
-        let before = c.same();
-        let a = c.stages()[1].clone();
-        let db = c.db.lock();
-        let approve = crate::db::DirectorDecision { decision: "approve".into(), stage: None, waiting_on: None };
-        db.record_director_decision(&c.run, &approve).unwrap();
-        db.archive_stage_attempt(&a, None).unwrap();
+/// which the stand-in can't be probed for: the rows as that leaves them).
+/// `starts` are those that go on with the session: how the last attempt ended,
+/// or that it asked something, which archives none; and the file it edits.
+/// `beside`: its sibling was sent back too, and wrote beside the second pass.
+/// How many clashes were said before, and what the run says after.
+fn sent_back(first: &str, starts: &[(&str, &str)], beside: bool) -> (usize, Vec<(String, bool)>) {
+    let c = crew(vec![marked(on_codex(stage("a", "implement", &[0]))), marked(stage("b", "implement", &[0]))], &[("a", first), ("b", EDIT_B)]);
+    assert_eq!(c.drive(), RunStatus::Completed);
+    let before = c.same();
+    let a = c.stages()[1].clone();
+    let db = c.db.lock();
+    let approve = crate::db::DirectorDecision { decision: "approve".into(), stage: None, waiting_on: None };
+    db.record_director_decision(&c.run, &approve).unwrap();
+    for (ended, file) in starts {
+        if *ended != "asked" {
+            db.archive_stage_attempt(&RunStageRow { status: ended.to_string(), ..a.clone() }, None).unwrap();
+        }
         db.reset_run_stage(&a.id, None, Some("fix it")).unwrap();
         db.set_stage_co_writers(&a.id, &[]).unwrap();
         db.set_run_stage_status(&a.id, "running").unwrap();
         db.append_stage_log_resumed(&c.run, &a.id).unwrap();
-        for file in second {
-            let edit = serde_json::json!({ "kind": "tool", "tool": "edit_file", "hint": file, "files": [file] });
+        if !file.is_empty() {
+            let at = chrono::Utc::now().timestamp_millis() + 1;
+            let edit = serde_json::json!({ "kind": "tool", "tool": "edit_file", "hint": file, "files": [file], "at": at });
             db.append_stage_log(&c.run, &a.id, &edit.to_string()).unwrap();
         }
-        db.set_run_stage_status(&a.id, "done").unwrap();
-        assert!(check_same_files(&db, &c.run, &[a.id]).unwrap().notices.is_empty());
-        drop(db);
-        (before.len(), c.same())
-    };
+    }
+    if beside {
+        db.conn_ref().execute("UPDATE run_stages SET finished_at = ?1 WHERE position = 2", [chrono::Utc::now().to_rfc3339()]).unwrap();
+    }
+    db.set_run_stage_status(&a.id, "done").unwrap();
+    check_same_files(&db, &c.run, &[a.id]).unwrap();
+    drop(db);
+    (before.len(), c.same())
+}
+
+/// What both changed the first time was said then.
+#[test]
+fn a_loop_target_is_never_compared_with_a_sibling_that_ended() {
     // The second time it changes what its sibling left.
-    assert_eq!(pass("edits a.rs; ok", Some("src.rs")), (0, vec![]));
-    // They clashed the first time, and someone let it go on: once is enough.
-    assert_eq!(pass(EDIT_A, None), (1, vec![(BOTH.to_string(), true)]));
+    assert_eq!(sent_back("edits a.rs; ok", &[("done", "src.rs")], false), (0, vec![]));
+    // They clashed the first time, and someone let it go on: once is enough,
+    // a second pass that halted and went on included.
+    let once = (1, vec![(BOTH.to_string(), true)]);
+    assert_eq!(sent_back(EDIT_A, &[("done", "")], false), once);
+    assert_eq!(sent_back(EDIT_A, &[("done", "src.rs"), ("failed", "")], false), once);
+    assert_eq!(sent_back(EDIT_A, &[("done", "a.rs"), ("failed", "")], true), once);
+}
+
+/// Before it asked something, or halted, and went on.
+#[test]
+fn what_a_second_pass_changed_beside_one_at_work_is_compared() {
+    for ended in ["asked", "failed"] {
+        let said = sent_back("edits a.rs; ok", &[("done", "src.rs"), (ended, "")], true);
+        assert_eq!(said, (0, vec![(BOTH.to_string(), false)]), "{ended}");
+    }
 }
 
 /// Stopped mid-pair, or the app quit: what they wrote is in the worktree.
