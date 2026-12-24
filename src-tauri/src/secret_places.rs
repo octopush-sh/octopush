@@ -47,7 +47,9 @@ pub struct OpenPlace {
     pub rel: &'static str,
     /// It is one project itself (the Sketchbook), so the folder is work too.
     /// Otherwise it holds many, and only what sits inside it is: a boundary
-    /// that opens one project never opens the folder around them all.
+    /// that opens one project never opens the folder around them all. The
+    /// sandbox's rule: for Talk, a folder of projects is an ordinary place
+    /// outside the workspace, so it asks first.
     pub whole: bool,
 }
 

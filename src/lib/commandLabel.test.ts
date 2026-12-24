@@ -12,7 +12,6 @@ describe("withoutWorkspaceCd (#1948)", () => {
     [`  cd ${WS}/ &&\n  npm test && ls`, "npm test && ls"],
     [`cd "${WS}" && npm test`, "npm test"],
     [`cd '${WS}' && npm test`, "npm test"],
-    ["cd ~/.octopush/sketchbook && npm test", "npm test"],
     // Only the first one goes: the rest is what the command does.
     [`cd ${WS} && cd src && ls`, "cd src && ls"],
   ])("drops a cd to the workspace: %j", (command, shown) => {
@@ -20,7 +19,7 @@ describe("withoutWorkspaceCd (#1948)", () => {
   });
 
   it("reads a workspace with a space, quoted or escaped", () => {
-    for (const cd of [`cd "${SPACED}"`, `cd '${SPACED}'`, "cd /Users/sample-person/My\\ Projects/app", "cd ~/My\\ Projects/app"]) {
+    for (const cd of [`cd "${SPACED}"`, `cd '${SPACED}'`, "cd /Users/sample-person/My\\ Projects/app"]) {
       expect(withoutWorkspaceCd(`${cd} && ls`, SPACED)).toBe("ls");
     }
   });
@@ -46,11 +45,19 @@ describe("withoutWorkspaceCd (#1948)", () => {
     "cd $PWD && ls",
     `cd "$HOME/.octopush/sketchbook" && ls`,
     `cd ${WS} src && ls`,
-    // The shell doesn't expand a quoted `~`.
+    "cd ~/.octopush/sketchbook && ls",
     "cd '~/.octopush/sketchbook' && ls",
-    'cd "~/.octopush/sketchbook" && ls',
   ])("keeps %j whole", (command) => {
     expect(withoutWorkspaceCd(command, WS)).toBe(command);
+  });
+
+  // `~` is this account's home. A workspace outside it can end the same way,
+  // and dropping that `cd` would hide that the command ran somewhere else.
+  it.each([
+    ["cd ~/proj && rm -rf data", "/Users/Shared/proj"],
+    ["cd ~/.octopush/sketchbook && ls", "/Users/another-sample/.octopush/sketchbook"],
+  ])("keeps %j whole in %s", (command, workspace) => {
+    expect(withoutWorkspaceCd(command, workspace)).toBe(command);
   });
 
   it("keeps every command whole when the workspace isn't known", () => {

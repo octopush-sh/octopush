@@ -72,6 +72,16 @@ describe("a command that starts with a cd to its own workspace (#1948)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send to terminal" }));
     expect(onRunInTerminal).toHaveBeenCalledWith(command);
   });
+
+  it("leaves it out of a folded round's summary too", () => {
+    const commands = Array.from({ length: 6 }, (_, i) => t("run_command", { command: `cd ${WS} && npm run step-${i}` }));
+    const { container } = render(<WorkBlock calls={6} workspacePath={WS} entries={[round(1, commands)]} />);
+    const summary = container.querySelector("button[aria-expanded]");
+    expect(summary?.textContent).toContain("npm run step-0");
+    expect(summary?.textContent).not.toContain(WS);
+    expect(summary?.getAttribute("title")).toContain("npm run step-0");
+    expect(summary?.getAttribute("title")).not.toContain(WS);
+  });
 });
 
 describe("WorkBlock", () => {
