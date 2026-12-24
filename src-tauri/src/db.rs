@@ -2146,7 +2146,9 @@ impl Db {
     /// to date (tokens, cost, model). Returns whether the row was new. Used
     /// by transcript ingestion, where one API message is written as several
     /// lines that may straddle two polls — the later line carries the final
-    /// usage and must win.
+    /// usage and must win. A row Run cost from telemetry marked `'estimated'`
+    /// (a reply that ended early, #1735) stays so when it is priced: the
+    /// transcript's counts for that reply are no more exact.
     pub fn upsert_spend_event_by_key(&self, ev: &SpendEvent) -> AppResult<bool> {
         let Some(key) = ev.idempotency_key.as_deref() else {
             return self.insert_spend_event_if_new(ev);
@@ -2166,8 +2168,9 @@ impl Db {
                     "UPDATE spend_events
                      SET model_raw = ?2, model = ?3, input_tokens = ?4, output_tokens = ?5,
                          cache_read_tokens = ?6, cache_creation_tokens = ?7,
-                         computed_cost_usd = ?8, cost_usd = ?9, cost_basis = ?10, speed = ?11,
-                         inference_geo = ?12
+                         computed_cost_usd = ?8, cost_usd = ?9,
+                         cost_basis = CASE WHEN cost_basis = 'estimated' AND ?10 = 'computed' THEN 'estimated' ELSE ?10 END,
+                         speed = ?11, inference_geo = ?12
                      WHERE id = ?1",
                     params![
                         id,
@@ -2187,6 +2190,17 @@ impl Db {
                 Ok(false)
             }
         }
+    }
+
+    /// Mark the priced row keyed `key` as `'estimated'`: its output count
+    /// may be Claude Code's estimate (a reply that ended early, #1735). An
+    /// unpriced row stays unpriced. Whether a row changed.
+    pub fn mark_spend_estimated(&self, key: &str) -> AppResult<bool> {
+        let n = self.conn.execute(
+            "UPDATE spend_events SET cost_basis = 'estimated' WHERE idempotency_key = ?1 AND cost_basis = 'computed'",
+            params![key],
+        )?;
+        Ok(n > 0)
     }
 
     /// Drop the screen-scraped RUN rows (`surface = 'run'`, no idempotency
@@ -2648,7 +2662,8 @@ impl Db {
                              ELSE 'other' END AS kind,
                         p.name,
                         MAX(e.ts_utc),
-                        {slice_cols}
+                        {slice_cols},
+                        COALESCE(SUM(e.cost_basis = 'estimated'), 0)
                  FROM (SELECT COALESCE(workspace_id,
                                        (SELECT t.workspace_id FROM terminals t WHERE t.id = source_id),
                                        source_id, 'unattributed') AS k, *
@@ -2667,6 +2682,7 @@ impl Db {
                     project: r.get(3)?,
                     last_ts: r.get(4)?,
                     usage: slice_of(r, 5)?,
+                    estimated_calls: r.get(11)?,
                     surfaces: Vec::new(),
                 })
             };
@@ -6494,13 +6510,14 @@ impl Db {
     /// ledger's own key for a transcript-metered session (`cc:<session id>`).
     /// `None` when the ledger holds no such row.
     pub fn run_session_ledger(&self, source_id: &str) -> AppResult<Option<RunSessionLedger>> {
-        let (calls, unpriced_calls, spent_usd, input, read, create) = self.conn.query_row(
+        let (calls, unpriced_calls, spent_usd, input, read, create, estimated_calls) = self.conn.query_row(
             "SELECT COUNT(*),
                     COALESCE(SUM(cost_basis = 'unpriced'), 0),
                     COALESCE(SUM(CASE WHEN cost_basis = 'unpriced' THEN 0.0 ELSE cost_usd END), 0.0),
                     COALESCE(SUM(input_tokens), 0),
                     COALESCE(SUM(cache_read_tokens), 0),
-                    COALESCE(SUM(cache_creation_tokens), 0)
+                    COALESCE(SUM(cache_creation_tokens), 0),
+                    COALESCE(SUM(cost_basis = 'estimated'), 0)
              FROM spend_events WHERE surface = 'run' AND source_id = ?1",
             params![source_id],
             |r| {
@@ -6511,6 +6528,7 @@ impl Db {
                     r.get::<_, i64>(3)?,
                     r.get::<_, i64>(4)?,
                     r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
                 ))
             },
         )?;
@@ -6525,7 +6543,7 @@ impl Db {
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )?;
         let (cache_hit_pct, _) = cache_hit_pct(input, read, create);
-        Ok(Some(RunSessionLedger { calls, unpriced_calls, spent_usd, cache_hit_pct, last_model, last_ts }))
+        Ok(Some(RunSessionLedger { calls, unpriced_calls, estimated_calls, spent_usd, cache_hit_pct, last_model, last_ts }))
     }
 
     /// Rows the re-pricer looks at: `'unpriced'` rows with tokens, plus —
@@ -6549,8 +6567,8 @@ impl Db {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    /// `'computed'` rows (not provider-reported) whose model id may be one
-    /// an earlier release priced wrong (see
+    /// `'computed'` and `'estimated'` rows (not provider-reported) whose model
+    /// id may be one an earlier release priced wrong (see
     /// `provider_router::STALE_BUILTIN_PRICES`). A LIKE pre-filter; the
     /// caller matches the normalized id exactly.
     pub fn stale_price_candidates(&self, like_patterns: &[&str]) -> AppResult<Vec<RepriceCandidate>> {
@@ -6559,7 +6577,7 @@ impl Db {
             let mut stmt = self.conn.prepare(
                 "SELECT id, model, surface, origin, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, speed, inference_geo
                  FROM spend_events
-                 WHERE cost_basis = 'computed' AND provider_cost_usd IS NULL AND cost_usd > 0
+                 WHERE cost_basis IN ('computed', 'estimated') AND provider_cost_usd IS NULL AND cost_usd > 0
                    AND model LIKE ?1",
             )?;
             let rows = stmt.query_map(params![pat], RepriceCandidate::from_row)?;
@@ -6592,8 +6610,11 @@ impl Db {
     fn apply_reprice_inner(&self, plan: &RepricePlan) -> AppResult<usize> {
         let mut n = 0usize;
         {
+            // A new price doesn't make an estimated count exact.
             let mut stmt = self.conn.prepare(
-                "UPDATE spend_events SET cost_usd = ?2, computed_cost_usd = ?2, cost_basis = 'computed' WHERE id = ?1",
+                "UPDATE spend_events SET cost_usd = ?2, computed_cost_usd = ?2,
+                        cost_basis = CASE WHEN cost_basis = 'estimated' THEN 'estimated' ELSE 'computed' END
+                 WHERE id = ?1",
             )?;
             for (id, cost) in &plan.priced {
                 n += stmt.execute(params![id, cost])?;
@@ -10945,6 +10966,9 @@ pub struct RunSessionLedger {
     pub calls: i64,
     /// Rows whose model had no price — left out of `spent_usd`.
     pub unpriced_calls: i64,
+    /// Priced rows of replies that ended early (`cost_basis = 'estimated'`):
+    /// in `spent_usd`, on output counts that may be estimates.
+    pub estimated_calls: i64,
     pub spent_usd: f64,
     /// See [`cache_hit_pct`].
     pub cache_hit_pct: Option<f64>,
@@ -11051,6 +11075,9 @@ pub struct SourceUsage {
     pub last_ts: String,
     #[serde(flatten)]
     pub usage: UsageSlice,
+    /// Rows of replies that ended early (`cost_basis = 'estimated'`, #1735):
+    /// their output counts may be estimates, so the cost is approximate.
+    pub estimated_calls: i64,
     /// Cost split by surface, largest first — the stacked bar.
     pub surfaces: Vec<SurfaceCost>,
 }

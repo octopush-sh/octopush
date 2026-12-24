@@ -24,7 +24,7 @@ import { ModalShell } from "../ModalShell";
 import { Listbox } from "../controls/Listbox";
 import { Button, FOCUS_RING, IconAction, buttonClass } from "../controls/Button";
 import { pushToast } from "../Toasts";
-import { formatUsd, modelCostCell } from "../../lib/cost";
+import { estimatedCostNote, formatUsd, modelCostCell } from "../../lib/cost";
 import { prefersReducedMotion } from "../../lib/motion";
 import {
   DIALOG_FIELD, DIALOG_FRAME, DIALOG_LABEL, PaneHeader, ROW_INPUT, ROW_PAD, ROW_TITLE, SectionTitle, Segments, SettingRow,
@@ -807,6 +807,9 @@ function SourceRow({ source, max, chart }: { source: SourceUsage; max: number; c
         ? "run session"
         : "unattributed";
   const lastMs = Date.parse(source.lastTs);
+  // Replies that ended early were priced on output Claude Code may have
+  // estimated (#1735): the figure is approximate, and says so.
+  const estimated = estimatedCostNote(source.estimatedCalls ?? 0);
   return (
     <li className={`octo-rise-in ${ROW_SHELL}`} data-testid="usage-source" data-shape="usage-source">
       <div className={ROW_LINE}>
@@ -816,7 +819,18 @@ function SourceRow({ source, max, chart }: { source: SourceUsage; max: number; c
         <span className={ROW_META}>
           {source.calls.toLocaleString()} calls · {formatTokens(source.inputTokens + source.outputTokens)} · <span title={HIT_TITLE}>hit {hitPct(source)}</span>
         </span>
-        <span className={`${ROW_COST} text-octo-ivory`}>{usd(source.costUsd)}</span>
+        {estimated ? (
+          <span
+            className={`${ROW_COST} whitespace-nowrap text-octo-ivory`}
+            title={estimated}
+            data-testid="usage-source-estimated"
+            data-tour="usage-source-estimated"
+          >
+            ≈ {usd(source.costUsd)}
+          </span>
+        ) : (
+          <span className={`${ROW_COST} text-octo-ivory`}>{usd(source.costUsd)}</span>
+        )}
       </div>
       <div className={SOURCE_KIND}>
         <span>{kind}</span>
