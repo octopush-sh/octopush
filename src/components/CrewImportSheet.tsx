@@ -214,6 +214,15 @@ export function CrewImportSheet({ text, origin }: { text: string; origin: string
                         >
                           {s.readOnly ? "read-only" : "writer"}
                         </span>
+                        {s.parallelSafe && (
+                          <span
+                            className="shrink-0 text-[12px] text-octo-warning"
+                            title="Its author says that what it writes doesn't clash with the stages beside it, so it may run while another one writes"
+                            data-testid="crew-stage-side-by-side"
+                          >
+                            side by side
+                          </span>
+                        )}
                       </div>
                       {/* One fact per row, each wrapping: nothing that grants power can be cut off. */}
                       <dl className="m-0 mt-1.5 grid grid-cols-[auto_1fr] items-baseline gap-x-3 gap-y-0.5 font-mono text-[11px] [&_dt]:font-sans [&_dt]:text-[12px]">

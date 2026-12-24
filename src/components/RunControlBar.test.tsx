@@ -46,6 +46,21 @@ describe("RunControlBar", () => {
     expect(h.onAbort).toHaveBeenCalled();
   });
 
+  it("a halt offers Discard only while no other stage wrote since it started, and says who did (#1944)", () => {
+    const halted = (over: Partial<RunStage>) => stage({ status: "failed", error: "it broke", baselineCommit: "abc", ...over });
+    const bar = (s: RunStage) => <RunControlBar run={run("paused")} blockedStage={s} loopTargetRole={null} loopState={null} {...handlers()} />;
+    const { rerender } = render(bar(halted({})));
+    fireEvent.click(screen.getByRole("button", { name: /why this halted/i }));
+    expect(screen.getByRole("button", { name: "Discard changes" })).toBeInTheDocument();
+    const coWriters = [{ stageId: "b", position: 2, name: "Build the API", beside: true }, { stageId: "c", position: 3, name: "docs", beside: false }];
+    rerender(bar(halted({ coWriters })));
+    expect(screen.queryByRole("button", { name: "Discard changes" })).not.toBeInTheDocument();
+    expect(screen.getByText(/Discard isn't offered: Build the API \(stage 3\) and docs \(stage 4\) worked in the same worktree/)).toBeInTheDocument();
+    // One that stopped before it started has only an older attempt's baseline.
+    rerender(bar(halted({ startedAt: null })));
+    expect(screen.queryByText(/Discard/)).not.toBeInTheDocument();
+  });
+
   it("running: renders nothing — pause / stop / abort live in the run header", () => {
     // While the run simply runs, the bar yields: the controls moved to the
     // DirectCanvas run header and the beacon sits on the running stage card.

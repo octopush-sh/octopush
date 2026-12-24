@@ -107,6 +107,8 @@ pub struct CrewStagePreview {
     pub read_only: bool,
     /// The role may commit, push and run release commands.
     pub action_role: bool,
+    /// The author marked it to run beside other writers (#1944).
+    pub parallel_safe: bool,
     /// The tools an API stage gets: its allowlist, else the role's defaults.
     /// Empty for a CLI stage (the allowlist only applies on the API path).
     pub tools: Vec<String>,
@@ -853,10 +855,8 @@ pub fn preview(db: &Db, crew: &CrewFile, model_swaps: &[(String, String)]) -> Ap
             cli_dialect,
             checkpoint: s.checkpoint,
             read_only: crate::orchestrator::stage_read_only(&s.substrate, &s.agent_model, s.tools.as_deref(), role.as_ref()),
-            action_role: role
-                .as_ref()
-                .map(|r| matches!(r.environment, crate::orchestrator::types::RoleEnvironment::Action))
-                .unwrap_or(false),
+            action_role: role.as_ref().is_some_and(RoleDef::ships),
+            parallel_safe: s.parallel_safe,
             tools,
             instructions: s.instructions.as_deref().filter(|t| !t.trim().is_empty()).map(escape_hidden),
             effort: s.effort,

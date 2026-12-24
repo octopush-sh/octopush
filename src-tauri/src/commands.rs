@@ -4371,6 +4371,7 @@ fn dispatch_checkpoint(
     // is refused the same way, before anything changes.
     orch.check_run_open(&run_id, &action)?;
     orch.check_named_stage(&run_id, stage_id.as_deref(), &action)?;
+    orch.check_stages_at_work(&run_id, stage_id.as_deref(), &action)?;
     // The director acted: a fresh allowance of automatic plan resumes.
     orch.db().lock().reset_plan_resume_count(&run_id)?;
     // Pro (`runs.detached`): apply the decision's mutations here — they're

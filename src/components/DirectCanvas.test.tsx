@@ -104,6 +104,19 @@ describe("DirectCanvas viewed-run routing", () => {
     expect(container.querySelector(".border-b.bg-octo-panel")).toBeNull();
   });
 
+  it("keeps Stop within reach while a sibling of a halted stage is still at work (#1944)", () => {
+    const show = (second: string) => {
+      useRunsStore.setState({ detailByRun: { r1: { run, stages: [mkStage("s1", 0, "failed"), mkStage("s2", 1, second)] } } });
+      useRunsStore.getState().selectRun("w1", "r1");
+      return render(<DirectCanvas active workspaceId="w1" defaultTask="" linkedIssueKey={null} workspacePath="/tmp" />);
+    };
+    const { unmount } = show("running");
+    expect(screen.getByRole("button", { name: "Stop the current stage" })).toBeInTheDocument();
+    unmount();
+    show("done");
+    expect(screen.queryByRole("button", { name: "Stop the current stage" })).not.toBeInTheDocument();
+  });
+
   it("opens the builder from the launcher and closes back", () => {
     vi.useFakeTimers(); // the canvas FadeSwap holds the old view for the 120ms exit
     useRunsStore.getState().selectRun("w1", null);

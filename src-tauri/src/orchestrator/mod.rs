@@ -14,6 +14,7 @@ pub mod launch;
 pub mod git_baseline;
 pub mod live;
 pub mod notify;
+pub mod parallel;
 pub mod persist;
 pub mod plan_wait;
 pub mod read_only;
@@ -857,8 +858,10 @@ impl Orchestrator {
         // full-contiguous reset — every stage in the window is on the path.
         let authored = stages.iter().any(|s| !s.parents.is_empty());
         let on_path = if authored { Some(ancestors_of(&stages, review.position)) } else { None };
+        // A marked sibling of the target keeps its finished work (#1944).
+        let spared = if authored { parallel::spared_by_loop(&stages, target_pos, review.position) } else { Default::default() };
         for s in &stages {
-            let in_window = s.position >= target_pos && s.position <= review.position;
+            let in_window = s.position >= target_pos && s.position <= review.position && !spared.contains(&s.position);
             let feeds_review = match &on_path {
                 Some(anc) => s.id == review.id || anc.contains(&s.position),
                 None => true,
@@ -1481,6 +1484,16 @@ impl Orchestrator {
         {
             input.concurrent_work = self.concurrent_work_note(run);
         }
+        // Other stages writing beside this one, when it can write too
+        // (#1944): only a marked stage's batch has them.
+        let sharing = match self.stage_is_read_only(stage) {
+            true => Vec::new(),
+            false => parallel::beside(&stage.co_writers),
+        };
+        if !sharing.is_empty() {
+            let notes = [input.concurrent_work.take(), Some(parallel::prompt_note(&sharing))];
+            input.concurrent_work = Some(notes.into_iter().flatten().collect::<Vec<_>>().join("\n"));
+        }
         // A review stage follows the repo's REVIEW.md from the default branch
         // (#1361), never the worktree's copy the crew may have edited.
         let rubric = self.review_rubric_for(run, &stage.role);
@@ -1553,16 +1566,17 @@ impl Orchestrator {
         self.emit_run_update(&run.id);
 
         // Snapshot the worktree NOW so a later Discard reverts only this stage's
-        // edits. Best-effort & forensic: a capture failure never blocks the run.
+        // edits. Best-effort & forensic: a capture failure never blocks the run,
+        // and leaves no baseline: an earlier attempt's predates work done since.
         // `head_before` feeds the mid-pipeline commit detector below.
         let mut head_before: Option<String> = None;
         if let Ok(ws) = self.workspace_path(run) {
             head_before = crate::git_ops::head_sha(&ws);
-            match crate::orchestrator::git_baseline::capture_baseline(&ws) {
-                Ok(Some(sha)) => { let _ = self.db.lock().set_stage_baseline(&stage.id, Some(&sha)); }
-                Ok(None) => {}
-                Err(e) => tracing::warn!(stage_id = %stage.id, "baseline capture failed: {e}"),
-            }
+            let baseline = crate::orchestrator::git_baseline::capture_baseline(&ws).unwrap_or_else(|e| {
+                tracing::warn!(stage_id = %stage.id, "baseline capture failed: {e}");
+                None
+            });
+            let _ = self.db.lock().set_stage_baseline(&stage.id, baseline.as_deref());
         }
 
         // A custom read-only role whose saved allowlist grants write tools:
@@ -1572,6 +1586,9 @@ impl Orchestrator {
         let stage_read_only = crate::orchestrator::read_only::role_is_read_only(&spec.artifact_kind, spec.role_environment);
         if let Some(note) = crate::orchestrator::read_only::stripped_write_tools_notice(stage_read_only, spec.tools.as_deref()) {
             self.journal_notice(&run.id, &stage.id, &note);
+        }
+        if !sharing.is_empty() {
+            self.journal_notice(&run.id, &stage.id, &parallel::start_notice(&sharing));
         }
         // The rules' ref and commit go on the stage's record with its verdict.
         if let Some(r) = &rubric {
@@ -1671,7 +1688,11 @@ impl Orchestrator {
                 }
             };
             let skill_shell_off = self.db.lock().workspace_skill_shell_off(&run.workspace_id).unwrap_or(false);
-            let ports = crate::workspace_ports::ensure(&self.db.lock(), &run.workspace_id);
+            // Stages that run commands side by side each get their own part
+            // of the workspace's ports, or both would serve on its first one.
+            let ahead = sharing.iter().filter(|c| c.position < stage.position).count();
+            let ports = crate::workspace_ports::ensure(&self.db.lock(), &run.workspace_id)
+                .map(|block| block.share(ahead, sharing.len() + 1));
             let ctx = StageContext {
                 workspace_path,
                 task: run.task.clone(),
@@ -1713,11 +1734,8 @@ impl Orchestrator {
         if let (true, Some(before), Ok(ws)) = (worktree_env, &head_before, self.workspace_path(run)) {
             if let Some(after) = crate::git_ops::head_sha(&ws) {
                 if *before != after {
-                    let b = &before[..before.len().min(8)];
-                    let a = &after[..after.len().min(8)];
-                    self.journal_notice(&run.id, &stage.id, &format!(
-                        "⚠ this stage created git commit(s) ({b}…{a}) — pipeline stages should leave work uncommitted; the committed changes remain part of the run's diff"
-                    ));
+                    let co = parallel::beside(&stage.co_writers);
+                    self.journal_notice(&run.id, &stage.id, &parallel::commit_notice(before, &after, &co));
                 }
             }
         }
@@ -2603,20 +2621,15 @@ impl Orchestrator {
 
             // ── Write-set gating ────────────────────────────────────────
             // The worktree is the run's shared blackboard: two concurrent
-            // WRITER stages on one checkout is silent corruption. Every ready
-            // read-only stage runs concurrently, plus at most ONE writer
-            // (position order keeps it deterministic). The rest of the ready
-            // set simply lands in the next batch.
-            let mut batch: Vec<crate::db::RunStageRow> = Vec::new();
-            let mut writer_taken = false;
-            for s in ready {
-                if self.stage_is_read_only(&s) {
-                    batch.push(s);
-                } else if !writer_taken {
-                    writer_taken = true;
-                    batch.push(s);
-                }
-            }
+            // WRITER stages on one checkout is silent corruption, unless
+            // their author said they don't clash. Every ready read-only stage
+            // runs concurrently, with every ready marked one and at most ONE
+            // other writer (`parallel::batch`; position order keeps it
+            // deterministic). The rest of the ready set simply lands in the
+            // next batch.
+            let lanes: Vec<(parallel::Lane, bool)> = ready.iter().map(|s| self.lane(s)).collect();
+            let mut batch: Vec<crate::db::RunStageRow> =
+                parallel::batch(&lanes).into_iter().map(|i| ready[i].clone()).collect();
             // A conscious override of ANY boundary park (run budget, scope
             // budget, director pause — all resolve through the same approve
             // path) releases exactly ONE stage past the gates — never a whole
@@ -2653,6 +2666,10 @@ impl Orchestrator {
                     first_build::Gate::Aborted => return Ok(RunStatus::Aborted),
                 }
             }
+
+            // Before any of them starts: from here on, what each writes sits
+            // among the others' work (#1944).
+            self.record_co_writers(&stages, &mut batch)?;
 
             // Intra-stage budget headroom, SHARED across the batch: the
             // remaining run budget divided by the batch size, so N concurrent
@@ -2797,6 +2814,43 @@ impl Orchestrator {
             && matches!(dialect_for_model(model), CliDialect::Codex);
         let role = if needs_role { self.db.lock().get_role(&s.role).ok().flatten() } else { None };
         stage_read_only(&s.substrate, model, s.tools.as_deref(), role.as_ref())
+    }
+
+    /// How `s` may share the worktree with other stages, and whether it is a
+    /// Codex writer. An Action role ignores its mark, whenever it became one.
+    fn lane(&self, s: &crate::db::RunStageRow) -> (parallel::Lane, bool) {
+        if self.stage_is_read_only(s) {
+            return (parallel::Lane::ReadOnly, false);
+        }
+        let lane = match self.db.lock().get_role(&s.role).ok().flatten() {
+            Some(role) if !role.ships() && s.parallel_safe => parallel::Lane::Marked,
+            Some(role) if !role.ships() => parallel::Lane::Writer,
+            _ => parallel::Lane::Ships,
+        };
+        (lane, Self::is_codex_cli(s))
+    }
+
+    /// Record, as `batch` starts, which other stages can write in the
+    /// worktree beside each of its stages, and that its writers follow every
+    /// stage still waiting for a decision: a Discard of either would take
+    /// their work too ([`parallel::discard_refusal`]).
+    fn record_co_writers(&self, stages: &[RunStageRow], batch: &mut [RunStageRow]) -> AppResult<()> {
+        let writers: Vec<parallel::CoWriter> =
+            batch.iter().filter(|s| !self.stage_is_read_only(s)).map(|s| parallel::CoWriter::new(s, true)).collect();
+        for s in batch.iter_mut() {
+            s.co_writers = writers.iter().filter(|w| w.stage_id != s.id).cloned().collect();
+            self.db.lock().set_stage_co_writers(&s.id, &s.co_writers)?;
+        }
+        for s in stages.iter().filter(|s| matches!(s.status.as_str(), "failed" | "awaiting_checkpoint")) {
+            let mut co = s.co_writers.clone();
+            for w in writers.iter().filter(|w| !s.co_writers.iter().any(|c| c.stage_id == w.stage_id)) {
+                co.push(parallel::CoWriter { beside: false, ..w.clone() });
+            }
+            if co.len() > s.co_writers.len() {
+                self.db.lock().set_stage_co_writers(&s.id, &co)?;
+            }
+        }
+        Ok(())
     }
 
     /// The freshly-persisted artifact text of `stage` (its review findings).
@@ -3097,6 +3151,30 @@ impl Orchestrator {
         }
     }
 
+    /// Refuse, before anything changes, a decision that would undo or race
+    /// other stages' work (#1944): any but Abort while a stage of the run is
+    /// still at work (its drive handles the batch's outcomes together, and a
+    /// detached one isn't in this process to be excluded), and a Discard that
+    /// would take another stage's files with it. `dispatch_checkpoint` calls
+    /// it so the caller hears the reason on both paths.
+    pub fn check_stages_at_work(&self, run_id: &str, stage_id: Option<&str>, action: &CheckpointAction) -> AppResult<()> {
+        if matches!(action, CheckpointAction::Abort) {
+            return Ok(());
+        }
+        let stages = self.db.lock().list_run_stages(run_id)?;
+        let driven = self.active.lock().contains(run_id) || self.db.lock().worker_lease_fresh(run_id)?;
+        if driven && stages.iter().any(|s| s.status == "running") {
+            return Err(AppError::Other(
+                "Another stage of this run is still at work. Decide once it ends, or stop it first.".into(),
+            ));
+        }
+        let waiting = |s: &&RunStageRow| matches!(s.status.as_str(), "awaiting_checkpoint" | "failed") && stage_id.is_none_or(|id| s.id == id);
+        match (action, stages.iter().find(waiting).and_then(parallel::discard_refusal)) {
+            (CheckpointAction::Discard, Some(why)) => Err(AppError::Other(why)),
+            _ => Ok(()),
+        }
+    }
+
     /// Whether the run is still open (running or paused): a decision on it
     /// changes something. `false` for a draft, for an ended run, and when
     /// the run can't be read: this only decides whether a decision is
@@ -3204,6 +3282,10 @@ impl Orchestrator {
                     return Err(AppError::Other(first_build::FINAL_GATE_ONLY.into()));
                 }
             }
+        }
+
+        if let (CheckpointAction::Discard, Some(why)) = (&action, blocked.as_ref().and_then(parallel::discard_refusal)) {
+            return Err(AppError::Other(why));
         }
 
         // Dropping a deferred call only makes sense on a stage whose resumed

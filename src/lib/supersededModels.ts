@@ -83,6 +83,7 @@ export function toDraft(s: PipelineStage, fromIds: readonly string[], toId: stri
     tools: s.tools,
     customName: s.customName,
     instructions: s.instructions,
+    ...(s.parallelSafe ? { parallelSafe: true } : {}),
   };
 }
 

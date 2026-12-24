@@ -129,6 +129,9 @@ A pipeline is a DAG of role-specialized agent stages. Only `role` and
   different/stronger model than `agentModel` (and/or `escalateEffort` higher than
   the base effort); if the escalated tier would equal the base, no retry happens
   and the stage halts on failure. `escalateModel` applies to `api` and `cli`.
+- `parallelSafe: true` states that the files the stage writes don't clash with the
+  stages beside it, so it may run at the same time as another writer. Refused on
+  an action role. Default false.
 
 Two **runtime** behaviors need no authoring. **Escape valve (API stages only):**
 an API-substrate stage may pause to **ask the director** (`ask_director`) when

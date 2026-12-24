@@ -449,6 +449,7 @@ fn STAGE_ARRAY_SCHEMA() -> Value {
                 "tools": { "type": "array", "items": { "type": "string", "enum": ["read_file", "list_files", "write_file", "run_command"] }, "description": "Tool allowlist; omit to use the role's default set." },
                 "customName": { "type": ["string", "null"], "description": "Optional display label override." },
                 "instructions": { "type": ["string", "null"], "description": "Optional free-form additions to the role's prompt (max 8000 chars)." },
+                "parallelSafe": { "type": "boolean", "description": "You state that the files this stage writes don't clash with the stages beside it, so it may run at the same time as another writer. Refused on an action role. Default false." },
                 "loopTargetPosition": { "type": ["integer", "null"], "description": "Review roles only: earlier stage to loop back to on rejection. Null = no loop." },
                 "loopMaxIterations": { "type": "integer", "description": "Max loop-backs (1-9 when looping, else 0). Default 0." },
                 "loopMode": { "type": ["string", "null"], "enum": ["gated", "auto", null], "description": "'gated' (human-approved) or 'auto'. Required when looping." },
@@ -1371,6 +1372,7 @@ fn describe_pipeline_schema() -> Value {
             "tools": "optional allowlist subset of the available tools.",
             "customName": "optional display label.",
             "instructions": "optional free-form prompt additions (<= 8000 chars).",
+            "parallelSafe": "true when the files this stage writes don't clash with the stages beside it: it may then run at the same time as another writer. Not on an action role. Default false.",
             "loopTargetPosition": "review roles only — an EARLIER stage to loop back to on rejection; null = no loop.",
             "loopMaxIterations": "1 to 9 when looping, otherwise 0.",
             "loopMode": "'gated' (human approves each loop) or 'auto'; required when looping.",
@@ -1492,6 +1494,25 @@ mod tests {
             assert!(!text.contains(stale), "describe_pipeline_schema still says '{stale}'");
         }
         assert!(fields["effort"].as_str().unwrap().contains("--effort"));
+    }
+
+    /// `parallelSafe` is advertised, documented and saved, and refused on a
+    /// role that ships, as in the app (#1944).
+    #[test]
+    fn a_stage_can_be_marked_parallel_safe_but_not_one_that_ships() {
+        assert_eq!(STAGE_ARRAY_SCHEMA()["items"]["properties"]["parallelSafe"]["type"], "boolean");
+        assert!(describe_pipeline_schema()["stageFields"]["parallelSafe"].is_string());
+        let db = test_db();
+        let crew = |role: &str| {
+            json!({ "name": "Side by side", "description": "d", "stages": [
+                { "role": "plan", "agentModel": "claude-sonnet-5-5" },
+                { "role": role, "agentModel": "claude-sonnet-5-5", "substrate": "cli", "parents": [0], "parallelSafe": true }
+            ] })
+        };
+        let saved = save_pipeline(&db, &crew("implement"), None).unwrap();
+        assert_eq!((&saved["stages"][0]["parallelSafe"], &saved["stages"][1]["parallelSafe"]), (&json!(false), &json!(true)));
+        let why = save_pipeline(&db, &crew("merge"), None).unwrap_err();
+        assert!(why.contains("its role commits or ships"), "{why}");
     }
 
     /// A stage carrying effort + escalateModel + escalateEffort is accepted by

@@ -215,7 +215,8 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
       selectRun(workspaceId, null);
     };
 
-    const showRunControls = run.status === "running" && !blockedStage;
+    // A stage that halted beside one still at work leaves Stop within reach.
+    const showRunControls = run.status === "running" && (!blockedStage || !!runningStage);
     body = (
       // Atelier, refined (#1352 PR 8, spec §4.4): the run view sits on the
       // canvas's ground. The run header and the stage track are chrome; the
