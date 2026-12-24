@@ -16,6 +16,8 @@ use std::sync::OnceLock;
 pub(super) struct Taken {
     /// The words that are text to their command.
     pub text: HashSet<usize>,
+    /// The words that are a message, which it only stores or sends.
+    pub messages: HashSet<usize>,
     /// The files a script opens itself.
     pub files: HashMap<usize, Vec<CommandWord>>,
     /// This Mac's side of a folder a container mounts.
@@ -65,10 +67,12 @@ struct Program {
     word: Flags,
     number: Flags,
     onto: &'static str,
+    /// The flags whose value is a message.
+    says: Flags,
     uses: fn(&str) -> Uses,
 }
 
-const PLAIN: Program = Program { names: &[], operands: 1, gives: NONE, from: NONE, bare: NONE, text: NONE, word: NONE, number: NONE, onto: "", uses: |_| (Vec::new(), true) };
+const PLAIN: Program = Program { names: &[], operands: 1, gives: NONE, from: NONE, bare: NONE, text: NONE, word: NONE, number: NONE, onto: "", says: NONE, uses: |_| (Vec::new(), true) };
 const CONTEXT: &[&str] = &["--after-context", "--before-context", "--context", "--max-count", "--max-columns", "--max-depth", "--threads"];
 
 const PROGRAMS: &[Program] = &[
@@ -78,6 +82,8 @@ const PROGRAMS: &[Program] = &[
         from: ("f", &["--file"]),
         word: ("dD", &["--include", "--exclude", "--include-dir", "--exclude-dir", "--exclude-from", "--label", "--binary-files", "--devices", "--directories"]),
         number: ("ABCm", CONTEXT),
+        // `rg`'s, when it stands in for `grep`: no operand is a pattern.
+        bare: ("gtjM", &["--files", "--type-list", "--type", "--type-not", "--glob", "--iglob", "--pre", "--ignore-file", "--replace", "--engine", "--sort"]),
         ..PLAIN
     },
     Program {
@@ -107,8 +113,35 @@ const PROGRAMS: &[Program] = &[
     Program { names: &["tr"], operands: 2, ..PLAIN },
     Program { names: &["cut"], operands: 0, text: ("d", &["--delimiter", "--output-delimiter"]), ..PLAIN },
     Program { names: &["sort"], operands: 0, text: ("t", &["--field-separator"]), ..PLAIN },
-    Program { names: &["gh api"], word: ("fFHXqtp", &["--field", "--raw-field", "--header", "--method", "--jq", "--template", "--input", "--preview", "--hostname", "--cache"]), ..PLAIN },
+    Program {
+        names: &[API],
+        word: ("HXqtp", &["--header", "--method", "--jq", "--template", "--input", "--preview", "--hostname", "--cache"]),
+        says: ("fF", &["--raw-field", "--field"]),
+        ..PLAIN
+    },
+    // The other words of these name no file, but for a release's (#1994).
+    Program {
+        names: &["git commit", "git tag", "git merge", "git notes", "git stash"],
+        operands: 0,
+        from: ("Ft", &["--file", "--template"]),
+        word: ("Cc", &[]),
+        onto: "Su",
+        says: ("m", &["--message"]),
+        ..PLAIN
+    },
+    Program { names: &["gh pr", "gh issue"], operands: 0, from: ("F", &["--body-file"]), word: ("R", &["--repo"]), says: ("tb", &["--title", "--body", "--subject"]), ..PLAIN },
+    Program {
+        names: &["gh release"],
+        operands: 0,
+        from: ("F", &["--notes-file"]),
+        word: ("R", &["--repo", "--target", "--discussion-category", "--notes-start-tag", "--tag"]),
+        says: ("tn", &["--title", "--notes"]),
+        ..PLAIN
+    },
 ];
+/// `gh api`'s fields are `name=value`, and a value that starts with `@` is a
+/// file it reads.
+const API: &str = "gh api";
 
 /// The flags that tell a program which folder to work in.
 const FOLDERS: &[(&[&str], Flags)] = &[
@@ -143,6 +176,13 @@ const CONTAINERS: &[&str] = &["docker", "podman", "nerdctl", "docker-compose", "
 /// Whether how the program `name` takes its words is known here.
 pub(super) fn reads(name: &str) -> bool {
     CONTAINERS.contains(&name) || matches!(name, "kubectl" | "oc" | "find") || PROGRAMS.iter().any(|p| p.names.iter().any(|n| n.split(' ').next() == Some(name)))
+}
+
+/// Whether the program `to`, run in place of `name`, has its words judged at
+/// least as strictly as its own would be.
+pub(super) fn stands_in(name: &str, to: &str) -> bool {
+    let both = |names: &[&str]| names.contains(&name) && names.contains(&to);
+    matches!((name, to), ("grep", "rg") | ("find", "fd" | "fdfind") | ("cat", "bat" | "batcat")) || both(CONTAINERS) || PROGRAMS.iter().any(|p| both(p.names))
 }
 
 /// What each command of the line `words` takes its words for.
@@ -206,10 +246,13 @@ fn scripts(name: &str, args: &[Word], out: &mut Taken) {
     let full = sub.and_then(|k| Some(format!("{name} {}", args.get(k)?.1.word)));
     let Some(program) = PROGRAMS.iter().find(|p| p.names.contains(&full.as_deref().unwrap_or(name))) else { return };
     let args = &args[sub.map_or(0, |k| k + 1)..];
-    let (texts, held) = texts(program, args);
+    let (texts, held, said) = texts(program, args);
     for (k, n) in held {
         out.files.entry(args[k].0).or_default().push(after(args[k].1, n));
     }
+    // A field of `gh api` may turn out to be a file's name.
+    let one = |a: &&Word| a.1.text.is_some_and(|runs| !runs || program.names[0] != API);
+    out.messages.extend(said.into_iter().filter_map(|k| args.get(k)).filter(one).map(|a| a.0));
     // What the shell expands may be another word, or several.
     for (k, script) in texts.into_iter().filter(|(k, _)| args.get(*k).is_some_and(|a| !unknown_word(a.1))) {
         let (i, w) = args[k];
@@ -226,14 +269,20 @@ fn scripts(name: &str, args: &[Word], out: &mut Taken) {
 }
 
 /// Words that are text, by their place, with that text for a pattern or a
-/// script; and those with a file written onto a flag (`-f../x`), with where it
-/// starts.
-type Texts = (Vec<(usize, Option<String>)>, Vec<(usize, usize)>);
+/// script; those with a file written onto a flag (`-f../x`), with where it
+/// starts; and messages.
+type Texts = (Vec<(usize, Option<String>)>, Vec<(usize, usize)>, Vec<usize>);
 
-/// The words of `args` that are text to `p`, or hold a file.
+/// The words of `args` that are text or a message to `p`, or hold a file.
 fn texts(p: &Program, args: &[Word]) -> Texts {
     let word = |k: usize| args.get(k).map(|a| a.1.word.as_str());
-    let (mut out, mut files, mut operands, mut given, mut k) = (Vec::new(), Vec::new(), Vec::new(), false, 0);
+    let (mut out, mut files, mut said, mut operands, mut given, mut k) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), false, 0);
+    // A field that is a file to `gh api`: a here-document's text may start
+    // with the `@` too.
+    let file = |v: &str| {
+        let value = v.split_once('=').map_or(v, |(_, value)| value);
+        p.names[0] == API && (value.starts_with('@') || (value.starts_with("$(") && value.split_once('\n').is_some_and(|(_, text)| text.trim_start().starts_with('@'))))
+    };
     while let Some(t) = word(k) {
         k += 1;
         if t == "--" {
@@ -248,7 +297,7 @@ fn texts(p: &Program, args: &[Word]) -> Texts {
         let (flag, held) = if t.starts_with("--") {
             t.split_once('=').map_or((t, None), |(f, v)| (f, Some(v)))
         } else {
-            let known = |c: char| p.onto.contains(c) || [p.gives, p.from, p.bare, p.text, p.word, p.number].iter().any(|f| f.0.contains(c));
+            let known = |c: char| p.onto.contains(c) || [p.gives, p.from, p.bare, p.text, p.word, p.number, p.says].iter().any(|f| f.0.contains(c));
             let Some((n, c)) = t.char_indices().skip(1).find(|(_, c)| known(*c)) else { continue };
             let end = n + c.len_utf8();
             (&t[n..end], Some(&t[end..]).filter(|v| !v.is_empty()))
@@ -262,18 +311,28 @@ fn texts(p: &Program, args: &[Word]) -> Texts {
             let at = if held.is_some() { k - 1 } else { k };
             out.extend(held.or(word(k)).map(|v| (at, is(p.gives).then(|| v.to_string()))));
         }
+        if is(p.says) {
+            // One that looks like a flag may be one, after another's value.
+            let flags = |v: &str| v.len() > 1 && v.starts_with('-') && !v[1..].starts_with(char::is_whitespace);
+            let at = if held.is_some() { k - 1 } else { k };
+            match held.or(word(k).filter(|v| !flags(v))) {
+                // `body=@FILE`, whatever the name is.
+                Some(v) if file(v) => files.extend(v.split_once("=@").map(|(_, path)| (at, word(at).map_or(0, |w| w.len() - path.len())))),
+                v => said.extend(v.map(|_| at)),
+            }
+        }
         let takes = |next: &str| match () {
             _ if is(p.number) => next.bytes().all(|b| b.is_ascii_digit()),
             // `sed -i ''` and `sed -i .bak`, as macOS has it.
             _ if p.onto.contains(flag) => p.names[0] == "sed" && (next.is_empty() || (next.starts_with('.') && !next.contains('/'))),
-            _ => is(p.gives) || is(p.from) || is(p.text) || is(p.word),
+            _ => is(p.gives) || is(p.from) || is(p.text) || is(p.word) || is(p.says),
         };
         k += usize::from(held.is_none() && word(k).is_some_and(takes));
     }
     if !given {
         out.extend(operands.into_iter().take(p.operands).map(|k| (k, word(k).map(str::to_string))));
     }
-    (out, files)
+    (out, files, said)
 }
 
 /// The files a `sed` script opens and the commands it runs. In a regex, BSD's
