@@ -3,6 +3,7 @@ import {
   haltCause,
   isAccountSwitchRefused,
   isCompactionThrash,
+  isCodexSignedOut,
   isDeferredToolUnavailable,
   isSignInExpired,
   isSkillPromptFailed,
@@ -71,6 +72,29 @@ describe("expired Claude sign-in (#1501)", () => {
     expect(isTransientHalt(signIn)).toBe(false);
     expect(isSignInExpired("OAuth token has expired · Please run /login")).toBe(false);
     expect(isSignInExpired(null)).toBe(false);
+  });
+});
+
+describe("Codex not signed in (#1529)", () => {
+  // `cli_runner::build_codex_outcome` on Codex's "Not logged in" stderr.
+  const signedOut =
+    "Codex isn't signed in: run `codex login` or set CODEX_API_KEY, then re-run the stage.\n(halt: codex_signed_out)\n— stderr —\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.";
+
+  it("reads as a sign-in problem with its command, and prefers Re-run", () => {
+    expect(isCodexSignedOut(signedOut)).toBe(true);
+    const c = haltCause(signedOut, 25);
+    expect(c.title).toBe("Codex isn't signed in");
+    expect(c.remedy).toContain("Run codex login in a terminal, or set CODEX_API_KEY, then re-run the stage.");
+    expect(c.command).toBe("codex login");
+    expect(c.preferRerun).toBe(true);
+    // Not Claude's sign-in halt.
+    expect(isSignInExpired(signedOut)).toBe(false);
+  });
+
+  it("is never a transient wait, and the words alone are not the halt", () => {
+    expect(isTransientHalt(signedOut)).toBe(false);
+    expect(isCodexSignedOut("codex exited with an error\n— stderr —\nError: Not logged in.")).toBe(false);
+    expect(isCodexSignedOut(null)).toBe(false);
   });
 });
 

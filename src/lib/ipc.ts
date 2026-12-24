@@ -164,6 +164,10 @@ export interface PipelineStage {
   instructions: string | null;
   /** The MCP servers (by name) an API stage may use; empty/absent = none. */
   mcpServers?: string[];
+  /** The author says that what this stage writes doesn't clash with its
+   *  siblings, so it may run beside another writer (#1944); absent = no.
+   *  Refused on an Action role. */
+  parallelSafe?: boolean;
 }
 export interface Pipeline {
   id: string;
@@ -298,6 +302,10 @@ export interface StageDraft {
   /** The MCP servers (by name) an API stage may use; empty/absent = none,
    *  the default. Never carried in a crew file. */
   mcpServers?: string[];
+  /** The author says that what this stage writes doesn't clash with its
+   *  siblings, so it may run beside another writer (#1944); absent = no.
+   *  Refused on an Action role. */
+  parallelSafe?: boolean;
 }
 /** One stage of a crew import's review sheet (mirrors Rust `crew::CrewStagePreview`). */
 export interface CrewStagePreview {
@@ -316,6 +324,8 @@ export interface CrewStagePreview {
   readOnly: boolean;
   /** The role may commit, push and run release commands. */
   actionRole: boolean;
+  /** Its author marked it to run beside other writers (#1944). */
+  parallelSafe?: boolean;
   /** The tools an API stage gets; empty for a CLI stage. */
   tools: string[];
   instructions: string | null;
@@ -455,6 +465,17 @@ export interface StageEvidence {
   unbacked: { class: CheckClass; state: ClaimState }[];
 }
 
+/** Another stage that could write in the worktree since a stage's attempt
+ *  began (Rust `parallel::CoWriter`, #1944). */
+export interface CoWriter {
+  stageId: string;
+  position: number;
+  /** Its custom name, else its role. */
+  name: string;
+  /** It ran at the same time; false = after the attempt had ended. */
+  beside: boolean;
+}
+
 export interface RunStage {
   id: string;
   runId: string;
@@ -551,6 +572,9 @@ export interface RunStage {
    *  `acknowledged` once the director approved proceeding past exactly these
    *  findings. Findings carry file, line and kind only — never the value. */
   secretHold?: SecretHold | null;
+  /** The other stages that could write in the worktree while this attempt
+   *  ran, or since (#1944): what a Discard would take with it. */
+  coWriters?: CoWriter[];
 }
 export interface RunDetail {
   run: Run | null;
@@ -659,6 +683,8 @@ export interface StageIteration {
   createdAt: string;
   /** The worktree diff as THIS attempt saw it; null for pre-snapshot archives. */
   diffSnapshot: string | null;
+  /** [`RunStage.coWriters`] of the attempt. */
+  coWriters?: CoWriter[];
 }
 
 /** Hierarchy tags a Claude Code (CLI-substrate) journal carries: an entry
@@ -3101,11 +3127,18 @@ export interface ModelRetirement {
   model: string;
   /** Display name, e.g. "Sonnet 4.5". */
   label: string;
+  /** Where the id is served, read from its shape: the date is that platform's. */
+  platform: ModelPlatform;
   /** `YYYY-MM-DD`; requests fail after this day. */
   retires: string;
-  replacement: string;
-  replacementLabel: string;
+  /** Null on a partner platform: Octopush never offers a first-party model
+   *  there, so the user picks one on the same platform. */
+  replacement: string | null;
+  replacementLabel: string | null;
 }
+
+/** `token_engine::ModelPlatform`. */
+export type ModelPlatform = "firstParty" | "bedrock" | "vertex";
 
 /** Result of a one-click "Connect to Claude Code". */
 export interface McpConnectResult {

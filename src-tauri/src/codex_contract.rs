@@ -8,7 +8,9 @@
 //!
 //! | Surface | Production code |
 //! |---|---|
-//! | `codex exec --help`, `codex exec resume --help` (the flags the argv uses) | `CliDialect::argv` / `resume_argv` / `push_flags` |
+//! | `codex exec --help`, `codex exec resume --help` (the flags the argv uses) | `CliDialect::argv` / `resume_argv` / `push_flags` / `push_effort_args` |
+//! | `codex exec -c <key>=<value>` per key (stderr; `codex/0.180.0/config/`) | the `-c` keys of every argv above, `sandbox::codex_home_overrides` |
+//! | ``Error: Not logged in.`` (stderr, exit 1, no JSONL) | `build_codex_outcome`, `codex_resume_failure` |
 //! | `codex --version` | `agent_adapter::parse_codex_version` |
 //! | `codex exec resume --help` (the probe) | `agent_adapter::codex_help_lists_exec_resume` |
 //! | `codex exec resume` with an unknown session (stderr, exit 1) | `cli_runner::codex_resume_failure` |
@@ -22,9 +24,10 @@ use std::path::{Path, PathBuf};
 use crate::agent_adapter::{codex_help_lists_exec_resume, parse_codex_version};
 use crate::orchestrator::cli_runner::{
     build_codex_outcome, codex_fold_event, codex_resume_failure, codex_resume_skip_reason, codex_session_usage,
-    codex_spend_limit, codex_usage_from_event, codex_resume_failure_notice, codex_writable_root_args, is_resume_problem,
-    is_spend_limit, is_usage_unreported, merge_resume_fallback, spend_limit_message, sum_usage, usage_drift_notice,
-    usage_since, CliDialect, CliUsage, CodexAccum, CodexWriteScope, SpendLimit,
+    codex_spend_limit, codex_takes_effort_flag, codex_usage_from_event, codex_resume_failure_notice,
+    codex_writable_root_args, is_codex_signed_out, is_resume_problem, is_spend_limit, is_usage_unreported,
+    merge_resume_fallback, spend_limit_message, sum_usage, usage_drift_notice, usage_since, CliDialect, CliUsage,
+    CodexAccum, CodexWriteScope, SpendLimit, CODEX_SIGNED_OUT_LINE,
 };
 use crate::orchestrator::types::{ArtifactKind, SessionUsage, StageStatus};
 
@@ -36,6 +39,9 @@ struct Rec {
 impl Rec {
     fn label(&self, rel: &str) -> String {
         format!("codex/{}/{rel}", self.version)
+    }
+    fn has(&self, rel: &str) -> bool {
+        self.dir.join(rel).exists()
     }
     fn text(&self, rel: &str) -> String {
         std::fs::read_to_string(self.dir.join(rel))
@@ -72,6 +78,14 @@ fn recordings() -> Vec<Rec> {
     out
 }
 
+/// The recordings that have `rel` (not every version records every
+/// surface); at least one does.
+fn recordings_with(rel: &str) -> Vec<Rec> {
+    let out: Vec<Rec> = recordings().into_iter().filter(|r| r.has(rel)).collect();
+    assert!(!out.is_empty(), "no Codex recording has {rel}");
+    out
+}
+
 /// The flags (not values) in `args`: `-m`, `--json`, …; never the `-` stdin marker.
 fn flags(args: &[String]) -> Vec<&str> {
     args.iter().map(String::as_str).filter(|a| a.starts_with('-') && *a != "-").collect()
@@ -105,7 +119,9 @@ fn exec_resume_probe_accepts_the_recorded_help_and_nothing_else() {
         // `codex exec --help` (no resume usage line) and the top-level help
         // are not the subcommand's help.
         assert!(!codex_help_lists_exec_resume(&r.text("exec-help.txt")));
-        assert!(!codex_help_lists_exec_resume(&r.text("cli-help.txt")));
+        if r.has("cli-help.txt") {
+            assert!(!codex_help_lists_exec_resume(&r.text("cli-help.txt")));
+        }
         // `codex exec` lists the subcommand.
         assert!(r.text("exec-help.txt").lines().any(|l| l.trim_start().starts_with("resume ")));
     }
@@ -118,7 +134,16 @@ fn resume_argv_flags_sit_where_the_recorded_help_accepts_them() {
         let resume = r.text("exec-resume-help.txt");
         // The constraint the argv is built around: `resume` takes no sandbox flag.
         assert!(!help_lists(&resume, "-s") && !help_lists(&resume, "--sandbox"), "[{}]", r.label("exec-resume-help.txt"));
-        assert!(r.text("resume/sandbox-after-subcommand.stderr").contains("unexpected argument '-s' found"));
+        if r.has("resume/sandbox-after-subcommand.stderr") {
+            assert!(r.text("resume/sandbox-after-subcommand.stderr").contains("unexpected argument '-s' found"));
+        }
+        // `--effort` is passed exactly on the versions whose help lists it.
+        let takes_flag = codex_takes_effort_flag(Some(r.version.as_str()));
+        assert_eq!(help_lists(&exec, "--effort"), takes_flag, "[{}]", r.label("exec-help.txt"));
+        assert_eq!(help_lists(&resume, "--effort"), takes_flag, "[{}]", r.label("exec-resume-help.txt"));
+        let effort = CliDialect::Codex.effort_args_for("gpt-5.5", Some(crate::providers::Effort::High), Some(r.version.as_str()));
+        let want: [&str; 2] = if takes_flag { ["--effort", "high"] } else { ["-c", "model_reasoning_effort=\"high\""] };
+        assert_eq!(effort, want, "[codex {}]", r.version);
 
         for (read_only, scope) in [
             (true, CodexWriteScope::Workspace),
@@ -129,7 +154,7 @@ fn resume_argv_flags_sit_where_the_recorded_help_accepts_them() {
             let fresh = d.argv("gpt-5.5", "", 25, read_only, scope, WORKTREE);
             let mut a = d.resume_argv("gpt-5.5", SESSION, 25, read_only, scope, WORKTREE).unwrap();
             // What the runner adds: the effort and the writable root.
-            d.push_effort_args(&mut a, "gpt-5.5", Some(crate::providers::Effort::High));
+            d.push_effort_args(&mut a, "gpt-5.5", Some(crate::providers::Effort::High), Some(r.version.as_str()));
             if !read_only && scope == CodexWriteScope::Workspace {
                 d.push_flags(&mut a, codex_writable_root_args("/tmp/cache-root"));
             }
@@ -145,7 +170,7 @@ fn resume_argv_flags_sit_where_the_recorded_help_accepts_them() {
             for f in flags(&a[at + 1..]) {
                 assert!(help_lists(&resume, f), "[{}] `codex exec resume` doesn't list {f}", r.label("exec-resume-help.txt"));
             }
-            assert!(a.windows(2).any(|w| w[0] == "-c" && w[1] == "model_reasoning_effort=\"high\""), "{a:?}");
+            assert!(a.windows(2).any(|w| w == effort.as_slice()), "{a:?}");
             // Since 0.172.0 a resume restores the thread's saved directory,
             // permissions and roots unless overridden (#1110): the worktree
             // and the sandbox are named before `resume`, where `codex exec`
@@ -183,9 +208,93 @@ fn resume_argv_flags_sit_where_the_recorded_help_accepts_them() {
     }
 }
 
+/// Every argv a Codex stage can launch on `version`, fresh and resumed, with
+/// what the runner adds: the effort, the writable root (a writer in Codex's
+/// sandbox) and the home overrides (a writer in a sandboxed mission).
+fn every_codex_argv(version: &str) -> Vec<Vec<String>> {
+    let d = CliDialect::Codex;
+    let mut out = Vec::new();
+    for (read_only, scope) in [
+        (true, CodexWriteScope::Workspace),
+        (false, CodexWriteScope::Workspace),
+        (false, CodexWriteScope::MissionSandbox),
+    ] {
+        for mut a in [
+            d.argv("gpt-5.5", "", 25, read_only, scope, WORKTREE),
+            d.resume_argv("gpt-5.5", SESSION, 25, read_only, scope, WORKTREE).unwrap(),
+        ] {
+            d.push_effort_args(&mut a, "gpt-5.5", Some(crate::providers::Effort::High), Some(version));
+            match (read_only, scope) {
+                (false, CodexWriteScope::Workspace) => d.push_flags(&mut a, codex_writable_root_args("/tmp/cache-root")),
+                (false, CodexWriteScope::MissionSandbox) => {
+                    d.push_flags(&mut a, crate::orchestrator::sandbox::codex_home_overrides("/tmp/codex-home"))
+                }
+                _ => {}
+            }
+            out.push(a);
+        }
+    }
+    out
+}
+
+/// Since 0.175.0 `-c` refuses a key Codex doesn't know (#1529). On each
+/// recording with a capture per key (`config/<key>.stderr`), every `-c` key
+/// a stage passes has one, Codex knows it, and none is a key Codex says to
+/// pass as a dedicated flag instead; every flag is one the help lists.
+#[test]
+fn every_config_key_a_stage_passes_is_one_codex_knows() {
+    for r in recordings_with("config/made_up_key.stderr") {
+        let exec = r.text("exec-help.txt");
+        let resume = r.text("exec-resume-help.txt");
+        // What an unknown key gets, so the check below can see one.
+        let unknown = r.text("config/made_up_key.stderr");
+        assert!(unknown.contains("unknown configuration field `made_up_key`"), "[{}]", r.label("config/made_up_key.stderr"));
+        for a in every_codex_argv(&r.version) {
+            let at = a.iter().position(|x| x == "resume").unwrap_or(a.len());
+            for f in flags(&a[1..at]) {
+                assert!(help_lists(&exec, f), "[{}] `codex exec` doesn't list {f}: {a:?}", r.label("exec-help.txt"));
+            }
+            for f in flags(&a[at..]) {
+                assert!(help_lists(&resume, f), "[{}] `codex exec resume` doesn't list {f}: {a:?}", r.label("exec-resume-help.txt"));
+            }
+            for w in a.windows(2).filter(|w| w[0] == "-c") {
+                let key = w[1].split_once('=').map(|(k, _)| k).unwrap_or_else(|| panic!("`-c {}` has no `=`", w[1]));
+                let rel = format!("config/{key}.stderr");
+                assert!(r.has(&rel), "[{}] `-c {key}` was never recorded on this version", r.label(&rel));
+                let said = r.text(&rel);
+                assert!(!said.contains("unknown configuration field"), "[{}] Codex refuses `{key}`", r.label(&rel));
+                assert!(!said.contains("deprecated. Use --"), "[{}] Codex wants `{key}` as a flag: {a:?}", r.label(&rel));
+            }
+        }
+    }
+}
+
+/// From 0.176.0 Codex without a sign-in or an API key stops before any JSON
+/// event. The stage reads that as a sign-in stop, keeps Codex's own words,
+/// and a resume doesn't fall back to a fresh run that meets the same wall.
+#[test]
+fn not_logged_in_reads_as_a_sign_in_stop() {
+    for r in recordings_with("config/approval_policy.stderr") {
+        let stderr = r.text("config/approval_policy.stderr");
+        let accum = CodexAccum::default();
+        let out = build_codex_outcome(&accum, CliUsage::default(), false, ArtifactKind::Diff, "gpt-5.5", &stderr);
+        assert!(matches!(out.status, StageStatus::Failed));
+        let err = out.error.as_deref().unwrap();
+        assert_eq!(err.lines().next(), Some(CODEX_SIGNED_OUT_LINE), "{err}");
+        assert!(is_codex_signed_out(err), "{err}");
+        assert!(err.contains("Error: Not logged in."), "Codex's own words are kept: {err}");
+        assert!(!is_usage_unreported(err), "nothing ran, nothing spent: {err}");
+        assert!(!crate::fleet_status::is_transient_halt(Some(err)), "{err}");
+        assert_eq!(codex_resume_failure(SESSION, &accum, true, &stderr), None);
+        // An unknown key is not a sign-in stop.
+        let other = build_codex_outcome(&accum, CliUsage::default(), false, ArtifactKind::Diff, "gpt-5.5", &r.text("config/made_up_key.stderr"));
+        assert!(!is_codex_signed_out(other.error.as_deref().unwrap()));
+    }
+}
+
 #[test]
 fn unknown_session_falls_back_to_a_fresh_run() {
-    for r in recordings() {
+    for r in recordings_with("resume/unknown-session.stdout") {
         let stdout = r.text("resume/unknown-session.stdout");
         let stderr = r.text("resume/unknown-session.stderr");
         let mut accum = CodexAccum::default();
@@ -203,7 +312,7 @@ fn unknown_session_falls_back_to_a_fresh_run() {
 
 #[test]
 fn a_resumed_stream_keeps_its_session_id() {
-    for r in recordings() {
+    for r in recordings_with("stream-json/fresh-offline.jsonl") {
         let mut fresh = CodexAccum::default();
         for v in r.jsonl("stream-json/fresh-offline.jsonl") {
             codex_fold_event(&mut fresh, &v);
@@ -237,7 +346,7 @@ fn fold(events: &[Value]) -> (CodexAccum, HashMap<String, CliUsage>) {
 
 #[test]
 fn a_resumed_turn_counts_only_its_own_tokens() {
-    for r in recordings() {
+    for r in recordings_with("stream-json/resume.jsonl") {
         let (accum, map) = fold(&r.jsonl("stream-json/resume.jsonl"));
         assert_eq!(accum.session_id.as_deref(), Some(SESSION));
         assert!(!accum.turn_open);
@@ -269,7 +378,7 @@ fn a_resumed_turn_counts_only_its_own_tokens() {
 
 #[test]
 fn a_resume_that_fails_before_any_message_falls_back_and_keeps_usage_unknown() {
-    for r in recordings() {
+    for r in recordings_with("stream-json/resume-turn-failed.jsonl") {
         let (accum, map) = fold(&r.jsonl("stream-json/resume-turn-failed.jsonl"));
         let baseline = SessionUsage { input_tokens: 1, ..Default::default() };
         let own = sum_usage(&usage_since(&map, Some(baseline), Some(SESSION), accum.session_id.as_deref()).0);
@@ -315,7 +424,7 @@ fn resume_is_skipped_without_the_subcommand_or_a_baseline() {
 /// reason says why — never a ~0 count.
 #[test]
 fn a_resumed_total_below_its_baseline_counts_the_raw_usage_and_says_why() {
-    for r in recordings() {
+    for r in recordings_with("stream-json/resume.jsonl") {
         let (accum, map) = fold(&r.jsonl("stream-json/resume.jsonl"));
         let total = sum_usage(&map);
         // Output is above what the session now reports; the rest is below.
@@ -334,7 +443,7 @@ fn a_resumed_total_below_its_baseline_counts_the_raw_usage_and_says_why() {
 /// a continuation of the stored baseline, so nothing is subtracted.
 #[test]
 fn a_resumed_stream_for_another_session_counts_the_raw_usage_and_says_why() {
-    for r in recordings() {
+    for r in recordings_with("stream-json/resume.jsonl") {
         let (accum, map) = fold(&r.jsonl("stream-json/resume.jsonl"));
         let total = sum_usage(&map);
         let baseline = SessionUsage { input_tokens: 20_000, output_tokens: 4_000, cache_read_tokens: 100_000, cache_creation_tokens: 0 };
@@ -447,7 +556,7 @@ fn only_codexs_exact_spend_limit_messages_classify() {
 
 #[test]
 fn a_generic_codex_error_keeps_todays_handling() {
-    for r in recordings() {
+    for r in recordings_with("stream-json/resume-turn-failed.jsonl") {
         let mut accum = CodexAccum::default();
         let mut entries = Vec::new();
         for v in r.jsonl("stream-json/resume-turn-failed.jsonl") {

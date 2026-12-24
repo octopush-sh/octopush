@@ -230,9 +230,11 @@ pub struct PtyManager {
 
 /// What a reader scans its terminal's output for (#1787): the report of
 /// the shell `pid` (the terminal's shell, never a process started inside
-/// it) with `nonce`, whose proof it settles in `proofs`.
+/// it) with `nonce`, whose proof it settles in `proofs`. `None`: the nonce
+/// wasn't known at the reattach, so the ledger says whether a report counts
+/// (`ship_barrier::reported_unread`, #1913).
 struct Watch {
-    nonce: String,
+    nonce: Option<String>,
     pid: u32,
     proofs: crate::ship_barrier::Proofs,
 }
@@ -369,20 +371,22 @@ impl PtyManager {
     /// What the reader of the shell just spawned as `pid` with `nonce`
     /// ([`Self::arm`]) scans for: that shell's own report.
     fn watch(&self, nonce: Option<String>, pid: u32) -> Option<Watch> {
-        nonce.map(|nonce| Watch { nonce, pid, proofs: self.ledger.proofs() })
+        nonce.map(|nonce| Watch { nonce: Some(nonce), pid, proofs: self.ledger.proofs() })
     }
 
     /// What a reader reattached to terminal `id` scans for, when `env` names
     /// a barrier and the daemon names its process `pid` (#1787): the nonce
     /// in its shell's first environment (the leader of `pid`'s session), so
     /// a report the daemon replays proves it again after the app restarted
-    /// (`Ledger::rewatch`). A shell already watched keeps its proof, and a
-    /// verdict it has is told to the new pane on the sweep's next pass.
+    /// (`Ledger::rewatch`). Read once, never waited for: when the OS doesn't
+    /// show that environment yet, the sweep reads it again (#1913). A shell
+    /// already watched keeps its proof, and a verdict it has is told to the
+    /// new pane on the sweep's next pass.
     fn rewatch(&self, id: &str, env: &HashMap<String, String>, pid: Option<u32>) -> Option<Watch> {
         crate::ship_barrier::terminal_bin(env)?;
         let pid = pid?;
         let shell = crate::ship_barrier::session_of(pid).unwrap_or(pid);
-        let nonce = self.ledger.rewatch(id, shell, (self.seen)(shell).env)?;
+        let nonce = self.ledger.rewatch(id, shell, (self.seen)(shell).env);
         Some(Watch { nonce, pid: shell, proofs: self.ledger.proofs() })
     }
 
@@ -390,7 +394,8 @@ impl PtyManager {
     /// the daemon still runs whose mission still ships nothing) and tell
     /// the panes what changed (`pty://barrier`, #1787): a shell
     /// that hasn't reported within `ship_barrier::PROOF_WAIT`, or that an
-    /// exec replaced, and a verdict once more to a pane opened again on its
+    /// exec replaced, what a reattached shell reported before its nonce could
+    /// be read (#1913), and a verdict once more to a pane opened again on its
     /// shell. Asked by the barrier sweep; never restarts anything.
     pub fn judge_proofs(&self, app: impl EventSink, running: &std::collections::HashSet<String>) {
         let notes = self.ledger.judge_proofs(std::time::Instant::now(), |id| running.contains(id), self.seen);
@@ -697,7 +702,7 @@ fn start_reader_thread(
             // the safe failure: OSC 52 is ignored there until the daemon is
             // replaced, never a stale clipboard.
             let mut replaying = is_reattach;
-            let mut scanner = watch.map(|w| (crate::ship_barrier::ReportScanner::new(&w.nonce, w.pid), w));
+            let mut scanner = watch.map(|w| (crate::ship_barrier::ReportScanner::new(w.nonce.as_deref().unwrap_or_default(), w.pid), w));
             // A reattach's first chunk says whether the replay reaches back
             // to the shell's start: the ring's chunk 0 does; the disk log
             // (its seqs are numbered from the top) or a ring that dropped
@@ -730,9 +735,12 @@ fn start_reader_thread(
                         );
                         if let Some((scan, w)) = scanner.as_mut() {
                             if std::mem::take(&mut first) && seq == 0 {
-                                crate::ship_barrier::replayed_whole(&w.proofs, &id, &w.nonce);
+                                crate::ship_barrier::replayed_whole(&w.proofs, &id, w.nonce.as_deref(), w.pid);
                             }
-                            let note = scan.feed(&bytes).and_then(|report| crate::ship_barrier::reported(&w.proofs, &id, &w.nonce, &report));
+                            let note = match &w.nonce {
+                                Some(nonce) => scan.feed(&bytes).and_then(|report| crate::ship_barrier::reported(&w.proofs, &id, nonce, &report)),
+                                None => crate::ship_barrier::reported_unread(&w.proofs, &id, w.pid, &scan.bodies(&bytes)),
+                            };
                             if let Some(note) = note {
                                 app.send("pty://barrier", note);
                             }
@@ -1209,7 +1217,7 @@ mod tests {
         let env: HashMap<String, String> =
             [(BIN_ENV.to_string(), "/data/ship-nothing/ws-1".to_string()), (NONCE_ENV.to_string(), "n1".to_string())].into();
         ledger.spawned("proof", &env, 42, None);
-        let watch = Watch { nonce: "n1".to_string(), pid: 42, proofs: ledger.proofs() };
+        let watch = Watch { nonce: Some("n1".to_string()), pid: 42, proofs: ledger.proofs() };
         let (tx, rx) = std::sync::mpsc::channel::<TermEvent>();
         let sink = Events::default();
         let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("proof".to_string(), 1)])));
@@ -1239,15 +1247,17 @@ mod tests {
     /// output. A replay of the disk log, or of a ring that dropped its
     /// first chunks (the report scrolled out of it), leaves the shell
     /// `Waiting` with no verdict, so the pane is never told it is unproven
-    /// when its report merely can't be read again.
+    /// when its report merely can't be read again. The same when the shell's
+    /// nonce can't be read until after the replay (#1913).
     #[test]
     fn a_reattached_reader_starts_the_wait_only_from_the_shells_first_output() {
         use crate::ship_barrier::{Ledger, Proof, Seen, NONCE_ENV, PROOF_WAIT};
         let seen = |_: u32| Seen { env: Some(vec![format!("{NONCE_ENV}=n1")]), runner: Some(false) };
-        let verdicts = |first: Vec<u64>| {
+        let verdicts = |first: Vec<u64>, read: Option<&str>| {
             let ledger = Ledger::default();
-            assert_eq!(ledger.rewatch("proof", 1, Some(vec![format!("{NONCE_ENV}=n1")])), Some("n1".to_string()));
-            let watch = Watch { nonce: "n1".to_string(), pid: 1, proofs: ledger.proofs() };
+            let nonce = ledger.rewatch("proof", 1, read.map(|n| vec![format!("{NONCE_ENV}={n}")]));
+            assert_eq!(nonce.as_deref(), read);
+            let watch = Watch { nonce, pid: 1, proofs: ledger.proofs() };
             let (tx, rx) = std::sync::mpsc::channel::<TermEvent>();
             let sink = Events::default();
             let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("proof".to_string(), 1)])));
@@ -1265,15 +1275,51 @@ mod tests {
             let notes = ledger.judge_proofs(at + PROOF_WAIT, |_| true, seen);
             (notes.iter().map(|n| n.state).collect::<Vec<_>>(), ledger.proof("proof"))
         };
-        assert_eq!(verdicts(vec![0, 1, 2]), (vec!["unproven"], Some(Proof::Unproven)), "the whole ring: a missing report was never printed");
-        assert_eq!(verdicts(vec![u64::MAX - 2, u64::MAX - 1, 7]), (vec![], Some(Proof::Waiting)), "the disk log: no verdict");
-        assert_eq!(verdicts(vec![40, 41]), (vec![], Some(Proof::Waiting)), "a ring past its first chunks: no verdict");
+        for read in [Some("n1"), None] {
+            assert_eq!(verdicts(vec![0, 1, 2], read), (vec!["unproven"], Some(Proof::Unproven)), "the whole ring: a missing report was never printed");
+            assert_eq!(verdicts(vec![u64::MAX - 2, u64::MAX - 1, 7], read), (vec![], Some(Proof::Waiting)), "the disk log: no verdict");
+            assert_eq!(verdicts(vec![40, 41], read), (vec![], Some(Proof::Waiting)), "a ring past its first chunks: no verdict");
+        }
+    }
+
+    /// #1913: a reattach that can't read its shell's environment doesn't
+    /// wait for it. The report in the replay, split across chunks, is held
+    /// and said nothing of; once a sweep reads the nonce, the pane is told
+    /// what that report says.
+    #[test]
+    fn a_report_replayed_before_its_nonce_is_read_counts_once_it_is() {
+        use crate::ship_barrier::{Proof, Seen, BIN_ENV, NONCE_ENV};
+        let pid = 2_000_000_000;
+        let running: std::collections::HashSet<String> = ["early".to_string()].into();
+        let mut pty = PtyManager::new(DaemonClient::stub());
+        pty.seen = |_| Seen::default();
+        let env: HashMap<String, String> = [(BIN_ENV.to_string(), "/data/ship-nothing/ws-1".to_string())].into();
+        let watch = pty.rewatch("early", &env, Some(pid)).expect("watched before its nonce is read");
+        let (tx, rx) = std::sync::mpsc::channel::<TermEvent>();
+        let sink = Events::default();
+        let generations: Generations = Arc::new(parking_lot::Mutex::new(HashMap::from([("early".to_string(), 1)])));
+        start_reader_thread(sink.clone(), "early".to_string(), rx, None, Some(watch), Begins::Reattach { marked: true }, test_life("early"), generations, 1);
+        let report = format!("\x1b]6973;barrier=n1:{pid}:0:1:1:1:1\x07");
+        // A chunk reaches the pane before it is scanned: the last one says
+        // the report was.
+        for (seq, bytes) in [&report[..20], &report[20..], "$ "].iter().enumerate() {
+            tx.send(TermEvent::Data { seq: seq as u64, bytes: bytes.as_bytes().to_vec() }).unwrap();
+        }
+        let sent = |event: &str| sink.0.lock().iter().filter(|(e, _)| e == event).map(|(_, v)| v.clone()).collect::<Vec<_>>();
+        assert!(eventually(5, || sent("pty://data").len() == 3), "every chunk reaches the pane");
+        pty.judge_proofs(sink.clone(), &running);
+        assert_eq!((sent("pty://barrier"), pty.ledger.proof("early")), (vec![], Some(Proof::Waiting)));
+        pty.seen = |_| Seen { env: Some(vec![format!("{NONCE_ENV}=n1")]), runner: Some(false) };
+        pty.judge_proofs(sink.clone(), &running);
+        assert_eq!(sent("pty://barrier").iter().map(|v| v["state"].as_str().unwrap()).collect::<Vec<_>>(), ["fell"]);
+        drop(tx);
     }
 
     /// #1787: every spawn behind a barrier carries a fresh nonce in its
     /// shell's first environment, a restart's included, and is watched for
     /// its report; after the app restarts, a reattach reads that nonce back
-    /// from the shell; a spawn outside a barrier carries none.
+    /// from the shell, on the sweep when the OS doesn't show it at once
+    /// (#1913); a spawn outside a barrier carries none.
     #[test]
     #[serial_test::serial]
     fn each_spawn_behind_a_barrier_gets_its_own_nonce() {
@@ -1318,11 +1364,23 @@ mod tests {
         assert_ne!(first, second, "a fresh nonce per spawn");
         assert_eq!(pty.ledger.proof("proof-a"), Some(Proof::Waiting), "the last shell's proof forgotten");
 
-        // After the app restarts: a reattach reads the shell's own nonce.
-        let mut fresh = PtyManager::new(Arc::clone(&client));
-        assert_eq!(fresh.spawn_or_attach(Quiet, opts("proof-a", &cwd, &env)).unwrap(), SpawnMode::Reattached);
-        assert_eq!(fresh.ledger.proof("proof-a"), Some(Proof::Waiting));
-        assert_eq!(fresh.ledger.rewatch("proof-a", b, None), Some(second), "watched for the shell's own nonce");
+        // After the app restarts: a reattach reads the shell's own nonce,
+        // or the sweep does when that read finds nothing.
+        for reads in [true, false] {
+            let mut fresh = PtyManager::new(Arc::clone(&client));
+            if !reads {
+                fresh.seen = |_| crate::ship_barrier::Seen::default();
+            }
+            assert_eq!(fresh.spawn_or_attach(Quiet, opts("proof-a", &cwd, &env)).unwrap(), SpawnMode::Reattached);
+            assert_eq!(fresh.ledger.proof("proof-a"), Some(Proof::Waiting));
+            fresh.seen = crate::ship_barrier::seen;
+            let watched = || {
+                fresh.judge_proofs(Quiet, &["proof-a".to_string()].into());
+                fresh.ledger.rewatch("proof-a", b, None)
+            };
+            assert!(eventually(30, || watched().is_some()), "its nonce reads");
+            assert_eq!(watched().as_ref(), Some(&second), "watched for the shell's own nonce");
+        }
 
         // No barrier, only an entry that tells its own environment apart.
         let mark = "OCTOPUSH_TEST_SPAWN=proof-c";

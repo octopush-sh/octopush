@@ -31,6 +31,10 @@ const FIELD_LABEL = "octo-label";
 /** A quiet hint under a field: sans, mute. */
 const HINT = "text-[12px] leading-snug text-octo-mute";
 
+const SIDE_BY_SIDE_TITLE =
+  "You say that the files this stage writes don't clash with the stages beside it, so it may run while another one writes. They share one worktree: neither can be discarded on its own afterwards.";
+const SHIPS_ALONE_TITLE = "This role commits or ships, so it never runs while another stage is writing.";
+
 const SUBSTRATE_OPTIONS = [
   { value: "api" as const, label: "API", activeClass: "bg-[var(--state-blue-ghost)] text-octo-state-blue" },
   { value: "cli" as const, label: "CLI", activeClass: "bg-[var(--state-purple-ghost)] text-octo-state-purple" },
@@ -439,6 +443,22 @@ export function StageInspector({ node, ancestors, loop, issue, record, onPatch, 
             chosen={data.mcpServers}
             onChange={(next) => onPatch({ mcpServers: next })}
           />
+
+          {/* Side by side (#1944) — the author's word on what it writes. */}
+          <div className="flex items-center justify-between gap-2">
+            <span className={FIELD_LABEL}>Side by side</span>
+            {/* A disabled button may fire no mouse events in WebKit, so the
+                wrapper carries the reason too. */}
+            <span title={a.ships ? SHIPS_ALONE_TITLE : undefined} className={`flex ${a.ships ? "cursor-not-allowed *:pointer-events-none" : ""}`}>
+              <Switch
+                checked={!!data.parallelSafe && !a.ships}
+                disabled={a.ships}
+                onChange={(v) => onPatch({ parallelSafe: v })}
+                ariaLabel="Run side by side with other writers"
+                title={a.ships ? SHIPS_ALONE_TITLE : SIDE_BY_SIDE_TITLE}
+              />
+            </span>
+          </div>
 
           {/* Max turns */}
           <label className="flex items-center justify-between gap-2">

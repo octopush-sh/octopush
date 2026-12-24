@@ -1,0 +1,125 @@
+Resume a previous session by id or pick the most recent with --last
+
+Usage: codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]
+
+Arguments:
+  [SESSION_ID]
+          Conversation/session id (UUID) or thread name. UUIDs take precedence if it parses. If
+          omitted, use --last to pick the most recent recorded session
+
+  [PROMPT]
+          Prompt to send after resuming. If omitted or `-`, read the prompt from stdin. With an
+          explicit prompt, piped stdin is appended as a `<stdin>` block. If you open a pipe, close
+          it before waiting for output
+
+Options:
+  -c, --config <key=value>
+          Deprecated. Override a legacy configuration key.
+
+          Prefer a dedicated flag or set the key in `config.toml`. Use dotted paths for nested keys.
+          Values are parsed as TOML or, if parsing fails, as literal strings.
+
+      --web-search <MODE>
+          Select the built-in web search mode for local exec. Full access can promote cached to live
+
+          [possible values: disabled, cached, indexed, live]
+
+      --approvals-reviewer <APPROVALS_REVIEWER>
+          Choose the reviewer for on-request or granular approvals in local exec. Resume saves it
+
+          [possible values: user, auto-review, auto_review]
+
+      --enable <FEATURE>
+          Enable a feature (repeatable)
+
+      --disable <FEATURE>
+          Disable a feature (repeatable)
+
+      --last
+          Resume the most recent recorded session (newest) without specifying an id
+
+      --all
+          Show all sessions (disables cwd filtering)
+
+  -i, --image <FILE>
+          Optional image(s) to attach to the prompt sent after resuming
+
+      --cloud
+          Open the session on Codex Cloud
+
+      --env <ENV_ID>
+          Use this saved Cloud environment when starting a thread with --cloud
+
+      --reasoning-summary <REASONING_SUMMARY>
+          Set the reasoning summary in local exec and review. On resume, replaces the saved summary
+
+          [possible values: auto, concise, detailed, none]
+
+      --verbosity <VERBOSITY>
+          Set response detail for supported models in local exec and review
+
+          [possible values: low, medium, high]
+
+      --effort <LEVEL>
+          Reasoning effort for the conversation (for example, high). Cloud saves it on the thread
+
+      --remote <ADDR>
+          Connect to an existing app server. New turns inherit the thread's model and effort. Use
+          --model and --effort to update those defaults. A prompt joining an active goal turn uses
+          that turn's settings
+
+      --remote-auth-token-env <ENV_VAR>
+          Environment variable containing the remote WebSocket bearer token
+
+      --strict-config
+          Error out when config.toml contains fields that are not recognized by this version of
+          Codex
+
+  -m, --model <MODEL>
+          Model the agent should use
+
+      --dangerously-bypass-approvals-and-sandbox
+          Skip all confirmation prompts and execute commands without sandboxing. EXTREMELY
+          DANGEROUS. Intended solely for running in environments that are externally sandboxed
+
+      --dangerously-bypass-hook-trust
+          Run enabled hooks without requiring persisted hook trust for this invocation. DANGEROUS.
+          Intended only for automation that already vets hook sources
+
+      --thread-source <SOURCE>
+          Source classification for newly created or forked threads
+
+      --cyber-access-program <PROGRAM>
+          Request an experimental Cyber access program for this turn (OpenAI provider only). Omit to
+          use server defaults. Not supported with review; fork requires a prompt
+
+          [possible values: standard, daybreak_blue, daybreak_red]
+
+      --skip-git-repo-check
+          Allow running Codex outside a Git repository
+
+      --trust
+          Save trust for this project and future chats, including MCP commands outside the sandbox.
+          Persists even with --ephemeral. Does not override an explicitly untrusted project
+
+      --ephemeral
+          Run without persisting session files to disk
+
+      --ignore-user-config
+          Do not load `$CODEX_HOME/config.toml`; auth still uses `CODEX_HOME`
+
+      --ignore-rules
+          Do not load user or project execpolicy `.rules` files
+
+      --output-schema <FILE>
+          Path to a JSON Schema file describing the model's final response shape. Not supported with
+          review
+
+      --json
+          Print events to stdout as JSONL
+
+  -o, --output-last-message <FILE>
+          Specifies file where the last message from the agent should be written
+
+  -h, --help
+          Print help (see a summary with '-h')

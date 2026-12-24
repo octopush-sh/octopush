@@ -349,6 +349,11 @@ pub fn user_input_for(
         s.push_str(note);
         s.push_str("\n\n");
     }
+    // The stages of this run writing in the same worktree now (#1944).
+    if let Some(note) = &input.side_by_side {
+        s.push_str(note);
+        s.push_str("\n\n");
+    }
     // The repository's review rules (#1361), fenced as data.
     if let Some(rubric) = input.review_rubric.as_deref().filter(|r| !r.trim().is_empty()) {
         s.push_str(rubric);
@@ -401,6 +406,27 @@ pub fn parse_verdict(text: &str) -> Option<crate::orchestrator::types::ReviewVer
         }
     }
     found
+}
+
+/// The messages of an API stage that continues its saved conversation `t`,
+/// with the `feedback` it got since and who writes beside it now.
+pub(crate) fn continued_messages(
+    t: &crate::orchestrator::agentic::BlockedTranscript,
+    feedback: Option<&str>,
+    input: &StageInput,
+) -> Vec<crate::providers::LlmMessage> {
+    let feedback = feedback.filter(|f| !f.trim().is_empty());
+    // Empty ask id = a CONTINUATION transcript (iteration-cap failure or
+    // director stop, now Resumed): pick up exactly where the conversation
+    // left off with a fresh turn budget.
+    if t.ask_tool_use_id.is_empty() {
+        let go_on = "The director granted a fresh turn budget. Continue EXACTLY from where you left off — do not start \
+                     over or redo completed work; finish the remaining work, then give your final answer.";
+        let note = feedback.map_or_else(|| go_on.to_string(), |fb| format!("{fb}\n\n{go_on}"));
+        return crate::orchestrator::agentic::resume_messages_for_continuation(t, &input.continued(&note));
+    }
+    let answer = feedback.unwrap_or("The director approved proceeding with your recommended defaults.");
+    crate::orchestrator::agentic::resume_messages_for_answered_block(t, &input.continued(answer))
 }
 
 /// An API stage's ports (#1303): the line its system prompt gets and the
@@ -461,31 +487,7 @@ impl AgentRunner for ApiRunner {
             serde_json::from_str::<crate::orchestrator::agentic::BlockedTranscript>(json).ok()
         });
         let initial_messages = match &resumed_block {
-            // Empty ask id = a CONTINUATION transcript (iteration-cap failure
-            // or director stop, now Resumed): pick up exactly where the
-            // conversation left off with a fresh turn budget.
-            Some(t) if t.ask_tool_use_id.is_empty() => {
-                let note = match stage.feedback.as_deref().filter(|f| !f.trim().is_empty()) {
-                    Some(fb) => format!(
-                        "{fb}\n\nThe director granted a fresh turn budget. Continue EXACTLY from \
-                         where you left off — do not start over or redo completed work; finish the \
-                         remaining work, then give your final answer."
-                    ),
-                    None => "The director granted a fresh turn budget. Continue EXACTLY from where \
-                             you left off — do not start over or redo completed work; finish the \
-                             remaining work, then give your final answer."
-                        .to_string(),
-                };
-                crate::orchestrator::agentic::resume_messages_for_continuation(t, &note)
-            }
-            Some(t) => {
-                let answer = stage
-                    .feedback
-                    .as_deref()
-                    .filter(|f| !f.trim().is_empty())
-                    .unwrap_or("The director approved proceeding with your recommended defaults.");
-                crate::orchestrator::agentic::resume_messages_for_answered_block(t, answer)
-            }
+            Some(t) => continued_messages(t, stage.feedback.as_deref(), input),
             None => crate::orchestrator::agentic::user_messages(&user_input_for(
                 &stage.role,
                 &ctx.task,
@@ -511,8 +513,10 @@ impl AgentRunner for ApiRunner {
         // run_command, and runs them inside its proven boundary.
         let first_build_tools = ctx.first_build.as_ref().map(|_| crate::orchestrator::first_build::offered_tools(read_only, stage.tools.as_deref()));
         // The stage's chosen MCP servers (#1134), on top of the workspace set.
+        // Their processes don't start for a stage already stopped (#1955).
+        let stopped = ctx.cancel.load(std::sync::atomic::Ordering::Relaxed);
         let mcp_tools = match &ctx.mcp {
-            Some(mcp) if ctx.first_build.is_none() => stage_mcp_tools(mcp, &emitter).await,
+            Some(mcp) if ctx.first_build.is_none() && !stopped => stage_mcp_tools(mcp, &emitter).await,
             _ => None,
         };
         // A mission that ships nothing (#1275): every call meets Talk's

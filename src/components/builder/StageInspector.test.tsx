@@ -19,7 +19,7 @@ vi.mock("../../lib/ipc", async () => {
 });
 
 const { StageInspector } = await import("./StageInspector");
-const { newStageData } = await import("./graph");
+const { newStageData, setArchetypes } = await import("./graph");
 const { resetClaudeCliVersionCache } = await import("../../lib/claudeCli");
 const { loadManagedClaudeEffort, resetManagedClaudeEffortCache } = await import("../../lib/managedEffort");
 
@@ -32,6 +32,7 @@ beforeEach(() => {
   managedEffortMock.mockResolvedValue({ locked: null, max: null });
 });
 import type { StageNode, StageNodeData } from "./graph";
+import type { Role } from "../../lib/ipc";
 
 function mkNode(over: Partial<StageNodeData>): StageNode {
   return { id: "n1", type: "stage", position: { x: 0, y: 0 }, data: { ...newStageData("implement"), ...over } };
@@ -318,5 +319,28 @@ describe("StageInspector — effort set by an organization (#1502)", () => {
       expect(within(group).getByText("High").getAttribute("aria-checked")).toBe("true");
       cleanup();
     }
+  });
+});
+
+describe("StageInspector: side by side (#1944)", () => {
+  const role = (key: string, environment: "worktree" | "action"): Role =>
+    ({ key, label: key, description: "", promptBody: "x", artifactKind: "diff", environment, canLoop: false, defaultTools: [], defaultSubstrate: "cli", defaultCheckpoint: false, tokenEstIn: 1, tokenEstOut: 1, isBuiltin: true });
+  const theSwitch = () => screen.getByRole("switch", { name: "Run side by side with other writers" });
+
+  it("is the author's word: off until switched on", () => {
+    setArchetypes([role("implement", "worktree")]);
+    const onPatch = renderInspector({});
+    expect(theSwitch()).toHaveAttribute("aria-checked", "false");
+    expect(theSwitch().title).toMatch(/You say that the files this stage writes don't clash/);
+    fireEvent.click(theSwitch());
+    expect(onPatch).toHaveBeenCalledWith({ parallelSafe: true });
+  });
+
+  it("isn't for a role that ships, and says why", () => {
+    setArchetypes([role("pull_request", "action")]);
+    renderInspector({ role: "pull_request", parallelSafe: true });
+    expect(theSwitch()).toBeDisabled();
+    expect(theSwitch()).toHaveAttribute("aria-checked", "false");
+    expect(theSwitch().title).toMatch(/commits or ships/);
   });
 });
