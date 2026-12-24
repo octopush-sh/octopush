@@ -56,17 +56,21 @@ pub struct ReadinessCheck {
     /// Code row's missing [`crate::agent_adapter::CLAUDE_RECOMMENDED_FIXES`]
     /// rows, oldest first. The card decides, by audience, which show.
     pub recommended: Vec<RecommendedFix>,
+    /// A fact that is no verdict, whatever the status: the Claude Code row's
+    /// "Claude Code 2.1.347+ skips ~/.claude/CLAUDE.md because
+    /// CLAUDE_CONFIG_DIR points at …" (#1693).
+    pub notice: Option<String>,
 }
 
 impl ReadinessCheck {
     fn ok(id: &str, label: &str, value: impl Into<String>) -> Self {
         let (id, label, value) = (id.into(), label.into(), value.into());
-        Self { id, label, status: CheckStatus::Ok, value, fix: None, command: None, timed_out: false, recommended: vec![] }
+        Self { id, label, status: CheckStatus::Ok, value, fix: None, command: None, timed_out: false, recommended: vec![], notice: None }
     }
 
     fn not_ok(id: &str, label: &str, status: CheckStatus, value: &str, fix: &str, command: Option<&str>) -> Self {
         let (id, label, value, fix) = (id.into(), label.into(), value.into(), Some(fix.into()));
-        Self { id, label, status, value, fix, command: command.map(Into::into), timed_out: false, recommended: vec![] }
+        Self { id, label, status, value, fix, command: command.map(Into::into), timed_out: false, recommended: vec![], notice: None }
     }
 
     fn timed_out(id: &str, label: &str, command: &str) -> Self {
@@ -924,7 +928,9 @@ pub fn run_all(stored_login: Option<i64>, ask_claude: bool, want_codex: bool) ->
             Probe::Exited { success: true, output } => parse_claude_version(output),
             _ => None,
         };
-        (claude_check(probe, TESTED_CLAUDE_FLOOR), version)
+        let row = claude_check(probe, TESTED_CLAUDE_FLOOR);
+        let notice = crate::agent_adapter::home_instructions_note(version.as_deref());
+        (ReadinessCheck { notice, ..row }, version)
     });
     let git = std::thread::spawn(|| git_check(run_probe(local_command("git", &["--version"]), CHECK_TIMEOUT)));
     let gh = std::thread::spawn(|| {

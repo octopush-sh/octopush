@@ -110,6 +110,7 @@ Current anchors:
 | `direct-launcher-cli-version` | Direct launcher: the amber "Update Claude Code" note (only on an old CLI) | `PipelineSetup.tsx` |
 | `direct-launcher-model-floor` | Direct launcher: the amber "Fable 5.2 needs Claude Code 2.1.321 or newer" line (only when a Claude Code CLI stage's model or escalation model needs a newer CLI) | `PipelineSetup.tsx` |
 | `direct-launcher-known-bad` | Direct launcher: the amber "Claude Code 2.1.329 drops the retry gateway models need … update Claude Code." line (only on that exact release, when a Claude Code CLI stage or its escalation runs a gateway model) | `PipelineSetup.tsx` |
+| `direct-launcher-home-instructions` | Direct launcher: the quiet "Claude Code 2.1.347+ skips ~/.claude/CLAUDE.md because CLAUDE_CONFIG_DIR points at …" line (only when the crew has a Claude Code CLI stage, Claude Code is 2.1.347 or newer and the user's `CLAUDE_CONFIG_DIR` lacks the instructions `~/.claude` has) | `PipelineSetup.tsx` |
 | `direct-launcher-codex-read-only` | Direct launcher: the amber "A read-only Codex stage can't run in a sandboxed mission yet." line (only when a read-only CLI stage runs on Codex in a sandboxed or readonly mission; when one only escalates onto Codex it reads "A read-only stage escalates onto Codex, … Pick a Claude escalation model.") | `PipelineSetup.tsx` |
 | `direct-launcher-codex-commit` | Direct launcher: the amber "Ship runs on Codex, whose sandbox keeps .git read-only, so it can't commit or push." line (only when an Action-role CLI stage runs on Codex outside a sandboxed mission) | `PipelineSetup.tsx` |
 | `direct-launcher-codex-trust` | Direct launcher: the amber "Codex will ignore this repo's .codex/ settings and MCP servers" line and how to trust the project (only when a Codex CLI stage would skip a `.codex/` dir in an untrusted project) | `PipelineSetup.tsx` |
@@ -275,7 +276,14 @@ Current anchors:
 | `settings-readiness-card` · `settings-readiness-again` · `settings-readiness-checked` | Settings › General: the Readiness card · its "Check again" ("Run the check" before the first run) · the "Checked 2m ago" meta (once a check answered) | `settings/ReadinessCard.tsx` |
 | `settings-readiness-disk` | Settings › General, Readiness card: the Disk space row | `settings/ReadinessCard.tsx` |
 | `settings-readiness-codex` | Settings › General, Readiness card: the Codex CLI row (only when a saved crew or Routine has a Codex CLI stage) | `settings/ReadinessCard.tsx` |
+<<<<<<< HEAD
 | `settings-readiness-claude-note` | Settings › General, Readiness card: the Claude Code row's sage "Recommended: Claude Code 2.1.352…" note listing each missing fix (only below 2.1.352, to anyone on an older Claude Code; the ExitWorktree fix only while a Run-mode session runs Claude Code) | `settings/ReadinessCard.tsx` |
+||||||| 67c73f2e
+| `settings-readiness-claude-note` | Settings › General, Readiness card: the Claude Code row's sage "Recommended: Claude Code 2.1.340…" note listing each missing fix (only below 2.1.340, to anyone on an older Claude Code; the ExitWorktree fix only while a Run-mode session runs Claude Code) | `settings/ReadinessCard.tsx` |
+=======
+| `settings-readiness-claude-note` | Settings › General, Readiness card: the Claude Code row's sage "Recommended: Claude Code 2.1.340…" note listing each missing fix (only below 2.1.340, to anyone on an older Claude Code; the ExitWorktree fix only while a Run-mode session runs Claude Code) | `settings/ReadinessCard.tsx` |
+| `settings-readiness-home-instructions` | Settings › General, Readiness card: the Claude Code row's sage "Claude Code 2.1.347+ skips ~/.claude/CLAUDE.md because CLAUDE_CONFIG_DIR points at …" notice (only under the same condition as the launcher's line, whatever the crews) | `settings/ReadinessCard.tsx` |
+>>>>>>> origin/main
 | `settings-readiness-models` | Settings › General, Readiness card: the Crew models row (only while a saved crew or Routine uses a model within 30 days of its retirement, or past it) | `settings/ReadinessCard.tsx` |
 | `settings-readiness-repo-hooks` | Settings › General, Readiness card: the first Repo hooks row (one per open project, or project of a Routine, whose hooks aren't approved; only while one is) | `settings/ReadinessCard.tsx` |
 | `settings-account-sync-history-status` · `settings-account-sync-library-status` | Settings › Account › Sync: the last-attempt line under the run-history · library toggle (only while that toggle is on and an attempt was recorded) | `settings/AccountPane.tsx` |
