@@ -209,7 +209,7 @@ describe("RoutinesPane retiring models", () => {
     vi.setSystemTime(new Date("2026-11-14T12:00:00Z"));
     setPlan(["routines.scheduled"]);
     retirementsMock.value = [
-      { model: "claude-sonnet-4-5", label: "Sonnet 4.5", retires: "2026-11-30", replacement: "claude-sonnet-5-5", replacementLabel: "Sonnet 5.5" },
+      { model: "claude-sonnet-4-5", label: "Sonnet 4.5", platform: "firstParty", retires: "2026-11-30", replacement: "claude-sonnet-5-5", replacementLabel: "Sonnet 5.5" },
     ];
     usePipelineStore.setState({ pipelines: [crew("old", "claude-sonnet-4-5"), crew("new", "claude-sonnet-5-5")] });
   });
@@ -257,6 +257,24 @@ describe("RoutinesPane retiring models", () => {
     const line = screen.getByTestId("routine-model-retirement");
     expect(line).toHaveTextContent("Sonnet 4.5 retired Nov 30, so this routine will fail.");
     expect(line).toHaveClass("text-octo-rouge");
+  });
+
+  it("names the partner platform, past its date, and asks for a model there", () => {
+    vi.setSystemTime(new Date("2026-12-24T06:00:00Z"));
+    const vertex = "claude-opus-4-1@20250805";
+    retirementsMock.value = [
+      { model: vertex, label: "Opus 4.1", platform: "vertex", retires: "2026-09-14", replacement: null, replacementLabel: null },
+    ];
+    usePipelineStore.setState({ pipelines: [crew("gcp", vertex)] });
+    useRoutinesStore.setState({ routines: [routine("Nightly", "gcp")] });
+    render(<RoutinesPane />);
+    const line = screen.getByTestId("routine-model-retirement");
+    expect(line).toHaveTextContent("Opus 4.1 retired on Vertex on Sep 14, so this routine will fail.");
+    expect(line).toHaveClass("text-octo-rouge");
+    expect(line).toHaveAttribute(
+      "title",
+      "Pick another model on Vertex for this routine's crew, gcp, in the crew builder; Octopush won't move it to another provider.",
+    );
   });
 });
 

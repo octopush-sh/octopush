@@ -276,21 +276,68 @@ pub fn builtin_prices(model: &str) -> Option<ModelPrices> {
     })
 }
 
-/// Models with a published retirement date: (normalized id prefix, display
-/// name, retirement date `YYYY-MM-DD`, replacement id, replacement name).
+/// Where a Claude model id is served, read from its shape.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ModelPlatform {
+    /// The Claude API's own ids: `claude-sonnet-4-5`, `claude-sonnet-4-5-20250929`.
+    FirstParty,
+    /// `anthropic.claude-opus-4-1-20250805-v1:0`, or with a cross-region
+    /// prefix (`us.anthropic.…`, `global.anthropic.…`).
+    Bedrock,
+    /// `claude-opus-4-1@20250805`.
+    Vertex,
+}
+
+/// One model with a published retirement date on one platform.
+pub struct RetirementRow {
+    /// The normalized first-party id the platform's ids are built on.
+    pub prefix: &'static str,
+    pub platform: ModelPlatform,
+    /// Display name, e.g. "Opus 4.1".
+    pub label: &'static str,
+    /// `YYYY-MM-DD`; requests fail after this day.
+    pub retires: &'static str,
+    /// (id, display name) of the model to switch to. First-party rows only:
+    /// a partner id is never offered a first-party one, which would silently
+    /// change the provider; the user picks a model on the same platform.
+    pub replacement: Option<(&'static str, &'static str)>,
+}
+
+/// Models with a published retirement date, per platform.
 ///
-/// Source: Anthropic's model deprecations page
+/// First-party rows: Anthropic's model deprecations page
 /// (<https://platform.claude.com/docs/en/about-claude/model-deprecations>,
 /// fetched 2026-11-12): requests to a model past its retirement date fail.
-/// A prefix matches first-party Claude API ids only: the id itself, or the
-/// id followed by `-` and a `YYYYMMDD` snapshot date (the dated
-/// `claude-sonnet-4-5-20250929`). Bedrock and Vertex ids
-/// (`us.anthropic.claude-sonnet-4-5-20250929-v1:0`,
-/// `claude-sonnet-4-5@20250929`) never match: the page says partner
-/// platforms set their own schedules, and switching such an id to a bare
-/// first-party one would silently change the provider.
-pub const MODEL_RETIREMENTS: &[(&str, &str, &str, &str, &str)] = &[
-    ("claude-sonnet-4-5", "Sonnet 4.5", "2026-11-30", "claude-sonnet-5-5", "Sonnet 5.5"),
+/// That page says partner platforms set their own schedules, so a
+/// first-party row never matches a Bedrock or Vertex id.
+///
+/// Partner rows: Claude Code 2.1.353's changelog
+/// (<https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md>),
+/// "Claude Opus 4.1, which retires on Bedrock on January 8, 2027 and was
+/// retired on Vertex on September 14, 2026".
+pub const MODEL_RETIREMENTS: &[RetirementRow] = &[
+    RetirementRow {
+        prefix: "claude-sonnet-4-5",
+        platform: ModelPlatform::FirstParty,
+        label: "Sonnet 4.5",
+        retires: "2026-11-30",
+        replacement: Some(("claude-sonnet-5-5", "Sonnet 5.5")),
+    },
+    RetirementRow {
+        prefix: "claude-opus-4-1",
+        platform: ModelPlatform::Bedrock,
+        label: "Opus 4.1",
+        retires: "2027-01-08",
+        replacement: None,
+    },
+    RetirementRow {
+        prefix: "claude-opus-4-1",
+        platform: ModelPlatform::Vertex,
+        label: "Opus 4.1",
+        retires: "2026-09-14",
+        replacement: None,
+    },
 ];
 
 /// A crew model that retires — the launcher, Readiness and Routines line.
@@ -301,27 +348,70 @@ pub struct ModelRetirement {
     pub model: String,
     /// Display name, e.g. "Sonnet 4.5".
     pub label: String,
+    /// Where the id is served: the date is that platform's.
+    pub platform: ModelPlatform,
     /// `YYYY-MM-DD`; requests fail after this day.
     pub retires: String,
-    pub replacement: String,
-    pub replacement_label: String,
+    /// None on a partner platform: the user picks a model there.
+    pub replacement: Option<String>,
+    pub replacement_label: Option<String>,
 }
 
-/// The [`MODEL_RETIREMENTS`] row for `model`, if any.
+/// The platform `id` is served on and the first-party id it is built on
+/// (`us.anthropic.claude-opus-4-1-20250805-v1:0` → Bedrock,
+/// `claude-opus-4-1-20250805`; `claude-opus-4-1@20250805` → Vertex,
+/// `claude-opus-4-1`). Anything else is first-party, as is.
+pub fn model_platform(id: &str) -> (ModelPlatform, &str) {
+    if let Some((base, date)) = id.split_once('@') {
+        if is_snapshot_date(date) {
+            return (ModelPlatform::Vertex, base);
+        }
+    }
+    // `anthropic.` alone, or after one region label (`us`, `eu`, `apac`,
+    // `global`, `us-gov`).
+    let bedrock = id.strip_prefix("anthropic.").or_else(|| {
+        let (region, rest) = id.split_once('.')?;
+        let region_ok = !region.is_empty() && region.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
+        rest.strip_prefix("anthropic.").filter(|_| region_ok)
+    });
+    if let Some(rest) = bedrock {
+        // The `-v1:0` model version, when there is one.
+        let base = match rest.rsplit_once("-v") {
+            Some((base, version))
+                if !version.is_empty() && version.split(':').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) =>
+            {
+                base
+            }
+            _ => rest,
+        };
+        return (ModelPlatform::Bedrock, base);
+    }
+    (ModelPlatform::FirstParty, id)
+}
+
+fn is_snapshot_date(d: &str) -> bool {
+    d.len() == 8 && d.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The [`MODEL_RETIREMENTS`] row for `model`, if any: a row of the id's own
+/// platform whose prefix is the id's base itself, or the base followed by
+/// `-` and a `YYYYMMDD` snapshot date.
 pub fn model_retirement(model: &str) -> Option<ModelRetirement> {
-    let id = model.trim();
-    let is_date = |d: &str| d.len() == 8 && d.bytes().all(|b| b.is_ascii_digit());
+    let (platform, base) = model_platform(model.trim());
     MODEL_RETIREMENTS
         .iter()
-        .find(|(prefix, ..)| {
-            id == *prefix || id.strip_prefix(*prefix).and_then(|rest| rest.strip_prefix('-')).is_some_and(is_date)
+        .find(|row| {
+            row.platform == platform
+                && (base == row.prefix
+                    || base.strip_prefix(row.prefix).and_then(|rest| rest.strip_prefix('-')).is_some_and(is_snapshot_date))
         })
-        .map(|(_, label, retires, replacement, replacement_label)| ModelRetirement {
+        .map(|row| ModelRetirement {
             model: model.to_string(),
-            label: label.to_string(),
-            retires: retires.to_string(),
-            replacement: replacement.to_string(),
-            replacement_label: replacement_label.to_string(),
+            label: row.label.to_string(),
+            platform: row.platform,
+            retires: row.retires.to_string(),
+            replacement: row.replacement.map(|(id, _)| id.to_string()),
+            replacement_label: row.replacement.map(|(_, label)| label.to_string()),
         })
 }
 
@@ -2637,13 +2727,66 @@ mod retirement_tests {
 
     #[test]
     fn every_retirement_is_a_normalized_id_a_date_and_a_priced_replacement() {
-        for (prefix, label, retires, replacement, replacement_label) in MODEL_RETIREMENTS {
-            assert_eq!(normalize_model_id(prefix), *prefix, "{prefix} is normalized");
-            assert!(chrono::NaiveDate::parse_from_str(retires, "%Y-%m-%d").is_ok(), "{retires} is a date");
-            assert!(builtin_prices(replacement).is_some(), "{replacement} is priced");
-            assert!(model_retirement(replacement).is_none(), "{replacement} doesn't retire itself");
-            assert!(!label.is_empty() && !replacement_label.is_empty());
+        for row in MODEL_RETIREMENTS {
+            let prefix = row.prefix;
+            assert_eq!(normalize_model_id(prefix), prefix, "{prefix} is normalized");
+            assert!(chrono::NaiveDate::parse_from_str(row.retires, "%Y-%m-%d").is_ok(), "{} is a date", row.retires);
+            assert!(!row.label.is_empty());
+            match (row.platform, row.replacement) {
+                (ModelPlatform::FirstParty, Some((replacement, replacement_label))) => {
+                    assert!(builtin_prices(replacement).is_some(), "{replacement} is priced");
+                    assert!(model_retirement(replacement).is_none(), "{replacement} doesn't retire itself");
+                    assert!(!replacement_label.is_empty());
+                }
+                (ModelPlatform::FirstParty, None) => panic!("{prefix}: a first-party row names its replacement"),
+                (_, Some(_)) => panic!("{prefix}: a partner row is never offered a first-party replacement"),
+                (_, None) => {}
+            }
         }
+    }
+
+    #[test]
+    fn model_platform_reads_each_id_shape() {
+        use ModelPlatform::*;
+        for (id, platform, base) in [
+            ("claude-opus-4-1", FirstParty, "claude-opus-4-1"),
+            ("claude-opus-4-1-20250805", FirstParty, "claude-opus-4-1-20250805"),
+            ("gpt-6.1-terra", FirstParty, "gpt-6.1-terra"),
+            ("anthropic.claude-opus-4-1-20250805-v1:0", Bedrock, "claude-opus-4-1-20250805"),
+            ("us.anthropic.claude-opus-4-1-20250805-v1:0", Bedrock, "claude-opus-4-1-20250805"),
+            ("global.anthropic.claude-opus-4-1-20250805-v1:0", Bedrock, "claude-opus-4-1-20250805"),
+            ("us-gov.anthropic.claude-opus-4-1-20250805-v1:0", Bedrock, "claude-opus-4-1-20250805"),
+            ("anthropic.claude-opus-4-1-20250805-v1", Bedrock, "claude-opus-4-1-20250805"),
+            ("anthropic.claude-opus-4-1-20250805", Bedrock, "claude-opus-4-1-20250805"),
+            ("claude-opus-4-1@20250805", Vertex, "claude-opus-4-1"),
+            ("claude-opus-4-1@latest", FirstParty, "claude-opus-4-1@latest"),
+        ] {
+            assert_eq!(model_platform(id), (platform, base), "{id}");
+        }
+    }
+
+    #[test]
+    fn opus_4_1_retires_on_bedrock_and_vertex_on_their_own_dates() {
+        for id in [
+            "anthropic.claude-opus-4-1-20250805-v1:0",
+            "us.anthropic.claude-opus-4-1-20250805-v1:0",
+            "eu.anthropic.claude-opus-4-1-20250805-v1:0",
+        ] {
+            let r = model_retirement(id).unwrap_or_else(|| panic!("{id} retires on Bedrock"));
+            assert_eq!(r.model, id);
+            assert_eq!((r.label.as_str(), r.platform, r.retires.as_str()), ("Opus 4.1", ModelPlatform::Bedrock, "2027-01-08"));
+            assert_eq!((r.replacement, r.replacement_label), (None, None), "no first-party swap");
+        }
+        let v = model_retirement("claude-opus-4-1@20250805").expect("the Vertex id retires");
+        assert_eq!((v.platform, v.retires.as_str()), (ModelPlatform::Vertex, "2026-09-14"));
+        assert_eq!(v.replacement, None, "no first-party swap");
+        // First-party Opus 4.1 has no published date, nor do Opus 4 or 4.5
+        // on a partner platform.
+        assert!(model_retirement("claude-opus-4-1").is_none());
+        assert!(model_retirement("claude-opus-4-1-20250805").is_none());
+        assert!(model_retirement("anthropic.claude-opus-4-20250514-v1:0").is_none());
+        assert!(model_retirement("claude-opus-4-5@20251101").is_none());
+        assert!(model_retirement("anthropic.claude-opus-4-10-20260101-v1:0").is_none(), "a prefix only ends at a dash");
     }
 
     #[test]
@@ -2651,9 +2794,10 @@ mod retirement_tests {
         let r = model_retirement("claude-sonnet-4-5-20250929").expect("the dated id matches the prefix");
         assert_eq!(r.model, "claude-sonnet-4-5-20250929");
         assert_eq!(r.label, "Sonnet 4.5");
+        assert_eq!(r.platform, ModelPlatform::FirstParty);
         assert_eq!(r.retires, "2026-11-30");
-        assert_eq!(r.replacement, "claude-sonnet-5-5");
-        assert_eq!(r.replacement_label, "Sonnet 5.5");
+        assert_eq!(r.replacement.as_deref(), Some("claude-sonnet-5-5"));
+        assert_eq!(r.replacement_label.as_deref(), Some("Sonnet 5.5"));
         assert!(model_retirement("claude-sonnet-4-5").is_some());
         assert!(model_retirement(" claude-sonnet-4-5 ").is_some(), "the raw id is trimmed");
         assert!(model_retirement("claude-sonnet-4-6").is_none());
@@ -2664,8 +2808,9 @@ mod retirement_tests {
 
     #[test]
     fn partner_platform_ids_never_retire_on_the_first_party_date() {
-        // Bedrock and Vertex set their own schedules, and Switch would rewrite
-        // these to a bare first-party id, changing the provider.
+        // Bedrock and Vertex set their own schedules (Sonnet 4.5 has no
+        // published one there), and Switch would rewrite these to a bare
+        // first-party id, changing the provider.
         for id in [
             "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
             "anthropic.claude-sonnet-4-5-20250929-v1:0",
