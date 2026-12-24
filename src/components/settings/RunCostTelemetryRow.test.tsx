@@ -63,7 +63,7 @@ describe("RunCostTelemetryRow", () => {
       // Claude Code sends every event it has, not only usage.
       expect(copy).toContain("sends its telemetry events to Octopush on this Mac over 127.0.0.1");
       expect(copy).toContain(
-        "the model, the model's provider-neutral name, token counts, request id, session id, time and speed",
+        "the model, the model's provider-neutral name, token counts, request id, Claude Code's own request id when there is no other, session id, time, speed and whether the reply ended early",
       );
       expect(copy).toContain("Account and identity attributes, and every other event, are discarded.");
       expect(copy).toContain("Nothing leaves your Mac.");

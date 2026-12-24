@@ -24,7 +24,7 @@ import { ModalShell } from "../ModalShell";
 import { Listbox } from "../controls/Listbox";
 import { Button, FOCUS_RING, IconAction, buttonClass } from "../controls/Button";
 import { pushToast } from "../Toasts";
-import { formatUsd, modelCostCell } from "../../lib/cost";
+import { estimatedCostNote, formatUsd, modelCostCell } from "../../lib/cost";
 import { prefersReducedMotion } from "../../lib/motion";
 import {
   DIALOG_FIELD, DIALOG_FRAME, DIALOG_LABEL, PaneHeader, ROW_INPUT, ROW_PAD, ROW_TITLE, SectionTitle, Segments, SettingRow,
@@ -294,7 +294,7 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
       pushToast({
         level: "success",
         title: "Pricing refreshed",
-        body: `${r.modelsUpdated} of ${r.modelsTotal} models updated${repriced > 0 ? ` · ${repriced} unpriced ${repriced === 1 ? "call" : "calls"} now priced` : ""}`,
+        body: `${r.modelsUpdated} of ${r.modelsTotal} models updated${repriced > 0 ? ` · ${repriced} ${repriced === 1 ? "call" : "calls"} re-priced` : ""}`,
       });
       await load();
     } catch (e) {
@@ -304,7 +304,7 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
     }
   }
 
-  // ── Re-price the ledger's $0 rows (a model priced after it was used) ──
+  // ── Re-price the ledger's rows whose model was priced after it was used ──
   const [repricing, setRepricing] = useState(false);
   async function handleReprice() {
     setRepricing(true);
@@ -313,7 +313,7 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
       pushToast({
         level: n > 0 ? "success" : "info",
         title: n > 0 ? "Ledger re-priced" : "Nothing to re-price",
-        body: n > 0 ? `${n} ${n === 1 ? "call" : "calls"} now carry a price` : "The unpriced calls use models the catalog still has no price for.",
+        body: n > 0 ? `${n} ${n === 1 ? "call" : "calls"} updated to the catalog's current prices` : "The unpriced calls use models the catalog still has no price for.",
       });
       await load();
     } catch (e) {
@@ -807,6 +807,9 @@ function SourceRow({ source, max, chart }: { source: SourceUsage; max: number; c
         ? "run session"
         : "unattributed";
   const lastMs = Date.parse(source.lastTs);
+  // Replies that ended early were priced on output Claude Code may have
+  // estimated (#1735): the figure is approximate, and says so.
+  const estimated = estimatedCostNote(source.estimatedCalls ?? 0);
   return (
     <li className={`octo-rise-in ${ROW_SHELL}`} data-testid="usage-source" data-shape="usage-source">
       <div className={ROW_LINE}>
@@ -816,7 +819,18 @@ function SourceRow({ source, max, chart }: { source: SourceUsage; max: number; c
         <span className={ROW_META}>
           {source.calls.toLocaleString()} calls · {formatTokens(source.inputTokens + source.outputTokens)} · <span title={HIT_TITLE}>hit {hitPct(source)}</span>
         </span>
-        <span className={`${ROW_COST} text-octo-ivory`}>{usd(source.costUsd)}</span>
+        {estimated ? (
+          <span
+            className={`${ROW_COST} whitespace-nowrap text-octo-ivory`}
+            title={estimated}
+            data-testid="usage-source-estimated"
+            data-tour="usage-source-estimated"
+          >
+            ≈ {usd(source.costUsd)}
+          </span>
+        ) : (
+          <span className={`${ROW_COST} text-octo-ivory`}>{usd(source.costUsd)}</span>
+        )}
       </div>
       <div className={SOURCE_KIND}>
         <span>{kind}</span>

@@ -326,6 +326,7 @@ Current anchors:
 | `companion-export-provenance` | Direct Companion, current run: "Export provenance" (only on a settled run whose stages made a commit) | `CompanionCurrentRun.tsx` |
 | `usage-headline` | Settings › Usage: the headline stats row (Cost · Per active day · Last 24 hours · Cache hit), also while the ledger is read | `settings/UsagePane.tsx` |
 | `usage-claude-plan` | Settings › Usage: the Claude plan card (only once a Claude-plan stage reported) | `settings/ClaudePlanCard.tsx` |
+| `usage-source-estimated` | Settings › Usage, Where it went: the `≈ $2.50` cost of a source whose spend includes replies that ended early (stopped, or broke off), its tooltip saying how many (only on such a source; a tour finds the first) | `settings/UsagePane.tsx` |
 | `usage-managed-pricing` | Settings › Usage, under the headline: "Your organization set Claude Code's rates on this Mac (…)" (only while managed Claude Code settings carry a `modelPricing` table) | `settings/ManagedPricingNote.tsx` via `settings/UsagePane.tsx` |
 | `fleet-chip` | Window bar, right track: the fleet chip (`2 needs you` · `1 in flight` · `✓ 3 done`; only while the board has something) | `RunsTray.tsx` |
 | `mission-control-away` | Mission Control header: "While you were away" line | `MissionControl.tsx` |
