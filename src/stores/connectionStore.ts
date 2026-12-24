@@ -15,6 +15,7 @@ import { resetClaudeCliVersionCache } from "../lib/claudeCli";
 import { lineupPrefill } from "../lib/connections";
 import { pushToast } from "../components/Toasts";
 import { useProvidersStore } from "./providersStore";
+import { errorText } from "../lib/statusReport";
 
 /** The key connection that stores each builtin provider's key. */
 export const KEY_CONNECTION: Record<KeyProvider, ConnectionId> = {
@@ -244,7 +245,7 @@ export async function connectionPrefill(
     pushToast({
       level: "info",
       title: "The crew keeps its own models",
-      body: String(e).split("\n")[0].replace(/^other: /, ""),
+      body: errorText(e),
     });
     return authored;
   }

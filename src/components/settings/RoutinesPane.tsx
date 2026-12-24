@@ -16,11 +16,12 @@ import { useProjectStore } from "../../stores/projectStore";
 import { usePipelineStore } from "../../stores/pipelineStore";
 import { useEntitlementStore } from "../../stores/entitlementStore";
 import { ipc, type Routine } from "../../lib/ipc";
+import { isRoutineError, lastCheckLabel, routineFacts } from "../../lib/routineOutcome";
+import { statusReport } from "../../lib/statusReport";
 import type { Workspace } from "../../lib/types";
 import { pushToast } from "../Toasts";
 import { ClaudeLoginNote } from "../ClaudeLoginNote";
 import { tourId } from "../../lib/tour/ids";
-import { formatRelTime } from "../../lib/relTime";
 import {
   libraryModels,
   retirementLine,
@@ -31,6 +32,7 @@ import {
 import { useModelRetirements } from "../../hooks/useModelRetirements";
 import { useUnapprovedRepoHooks } from "../../hooks/useUnapprovedRepoHooks";
 import { RepoHooksNote } from "../RepoHooksNote";
+import { StatusLine } from "../StatusLine";
 import {
   REPO_HOOKS_UNREADABLE_LINE, REPO_HOOKS_UNREADABLE_TITLE, repoHooksUnreadableLine, repoHooksUnreadableReason, skippedOnRepoHooks,
 } from "../../lib/repoHooks";
@@ -53,15 +55,6 @@ const ROUTINES_FEATURE = "routines.scheduled";
 // (same border/bg/focus tokens) so the pickers read as siblings, in both themes.
 const FIELD_SURFACE =
   "border border-octo-border-strong bg-octo-bg text-octo-ivory hover:border-[var(--brass-dim)] focus:border-octo-brass";
-
-/** The last evaluation, legible in the list row ("dispatched · 5m ago" /
- *  "condition not met · 2m ago") so a routine that keeps skipping doesn't look
- *  dead. Null when the routine has never been evaluated. */
-function lastCheckLabel(r: Routine): string | null {
-  if (!r.lastCheckedAt || !r.lastOutcome) return null;
-  const rel = formatRelTime(new Date(r.lastCheckedAt).getTime());
-  return `${r.lastOutcome} · ${rel}`;
-}
 
 export function RoutinesPane() {
   const hasFeature = useEntitlementStore((s) => s.hasFeature);
@@ -118,10 +111,11 @@ export function RoutinesPane() {
   // Hooks that can't be read in full before the fire: the fire checks its checkout.
   const unreadableHooks = new Set(unapprovedHooks.unreadable);
 
-  const projectName = useMemo(() => {
-    const m = new Map(recent.map((p) => [p.id, p.name]));
-    return (id: string) => m.get(id) ?? "unknown project";
-  }, [recent]);
+  const projectById = useMemo(() => new Map(recent.map((p) => [p.id, p])), [recent]);
+  /** What **Copy** takes beside a routine's error: the whole message, then
+   *  the routine, its repo and when (#1898). */
+  const report = (r: Routine, message: string, at: string | number | null | undefined) =>
+    statusReport(message, routineFacts(r, projectById.get(r.projectId), at));
 
   const openUpgrade = async () => {
     try {
@@ -187,16 +181,16 @@ export function RoutinesPane() {
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex items-baseline gap-2">
-                        <span className={`truncate ${ROW_TITLE}`}>{r.name}</span>
+                        <span className={`truncate ${ROW_TITLE}`} title={r.name}>{r.name}</span>
                         {!r.enabled && (
                           <span className="shrink-0 text-[12px] text-octo-mute">
                             Paused
                           </span>
                         )}
                       </div>
-                      <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11px] text-octo-sage">
+                      <div className="octo-selectable mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11px] text-octo-sage">
                         <span className="text-octo-ivory">{scheduleSummary(r.scheduleKind, r.scheduleSpec)}</span>
-                        <span>· {projectName(r.projectId)}</span>
+                        <span>· {projectById.get(r.projectId)?.name ?? "unknown project"}</span>
                         <span>· {r.workspaceMode === "fresh" ? "fresh workspace" : "fixed workspace"}</span>
                         {r.fireCondition && <span title="This routine fires only when its condition command exits 0.">· conditional</span>}
                         {r.enabled && entitled && <span>· next {untilLabel(r.nextDueAt)}</span>}
@@ -207,44 +201,76 @@ export function RoutinesPane() {
                         <div
                           key={phaseById[r.id]}
                           data-tour="routines-run-now-phase"
-                          className="octo-fade-in mt-0.5 font-mono text-[11px] text-octo-sage"
+                          className="octo-fade-in octo-selectable mt-0.5 font-mono text-[11px] text-octo-sage"
                         >
                           {describeRoutinePhase(phaseById[r.id], r.conditionTimeoutSecs)}
                         </div>
                       ) : (
                         lastCheckLabel(r) && (
-                          <div className="mt-0.5 font-mono text-[11px] text-octo-mute">{lastCheckLabel(r)}</div>
+                          <StatusLine
+                            // A new outcome is a new line: it starts folded.
+                            key={r.lastOutcome}
+                            text={lastCheckLabel(r)!}
+                            lines={3}
+                            summary
+                            testId="routine-last-check"
+                            // One Copy per error: a hooks skip has its own line below.
+                            copy={
+                              isRoutineError(r.lastOutcome!) &&
+                              !hooksUnreadableOn.has(r.id) &&
+                              !(hooksByRoutine.has(r.id) && skippedOnRepoHooks(r.lastOutcome))
+                                ? () => report(r, r.lastOutcome!, r.lastCheckedAt)
+                                : undefined
+                            }
+                            box="mt-0.5"
+                            className="font-mono text-[11px] leading-[1.5] text-octo-mute"
+                          />
                         )
                       )}
                       {retiringById.has(r.id) && (
-                        <RetirementLine notice={retiringById.get(r.id)!} now={now} tour={r.id === firstRetiring} />
+                        <RetirementLine
+                          notice={retiringById.get(r.id)!}
+                          now={now}
+                          tour={r.id === firstRetiring}
+                          report={(message) => report(r, message, Date.now())}
+                        />
                       )}
                       {hooksUnreadableOn.has(r.id) && (
-                        <p
-                          data-testid="repo-hooks-unreadable-skip"
-                          className="octo-fade-in mt-0.5 truncate text-[12px] leading-[1.5] text-octo-warning"
-                          title={repoHooksUnreadableLine(hooksUnreadableOn.get(r.id)!)}
-                        >
-                          {repoHooksUnreadableLine(hooksUnreadableOn.get(r.id)!)}
-                        </p>
+                        <StatusLine
+                          text={repoHooksUnreadableLine(hooksUnreadableOn.get(r.id)!)}
+                          lines={2}
+                          testId="repo-hooks-unreadable-skip"
+                          copy={() => report(r, repoHooksUnreadableLine(hooksUnreadableOn.get(r.id)!), r.lastCheckedAt)}
+                          box="octo-fade-in mt-0.5"
+                          className="text-[12px] leading-[1.5] text-octo-warning"
+                        />
                       )}
                       {hooksByRoutine.has(r.id) && (
                         <RepoHooksNote
                           notice={hooksByRoutine.get(r.id)!}
                           onApprove={() => unapprovedHooks.approve(hooksByRoutine.get(r.id)!)}
+                          facts={() =>
+                            routineFacts(
+                              r,
+                              projectById.get(r.projectId),
+                              skippedOnRepoHooks(r.lastOutcome) ? r.lastCheckedAt : Date.now(),
+                            )
+                          }
                           tour={r.id === firstUnapproved ? tourId("routines-repo-hooks") : undefined}
                           skipped={skippedOnRepoHooks(r.lastOutcome)}
                           skipTour={r.id === firstSkipped ? tourId("routines-skip-hooks-changed") : undefined}
                         />
                       )}
                       {!hooksUnreadableOn.has(r.id) && !hooksByRoutine.has(r.id) && unreadableHooks.has(r.id) && (
-                        <p
-                          data-testid="repo-hooks-unreadable"
+                        <StatusLine
+                          text={`${REPO_HOOKS_UNREADABLE_LINE}\n${REPO_HOOKS_UNREADABLE_TITLE}`}
                           title={REPO_HOOKS_UNREADABLE_TITLE}
-                          className="octo-fade-in mt-0.5 truncate text-[12px] leading-[1.5] text-octo-sage"
-                        >
-                          {REPO_HOOKS_UNREADABLE_LINE}
-                        </p>
+                          lines={2}
+                          summary
+                          testId="repo-hooks-unreadable"
+                          box="octo-fade-in mt-0.5"
+                          className="text-[12px] leading-[1.5] text-octo-sage"
+                        />
                       )}
                     </div>
                     <div className="flex shrink-0 items-center gap-1">
@@ -319,19 +345,32 @@ export function RoutinesPane() {
 }
 
 /** "Sonnet 4.5 retires Nov 30, so this routine will fail from then on." — amber
- *  in the last 30 days, rouge after; the tooltip names what fixes it. */
-function RetirementLine({ notice, now, tour }: { notice: RoutineRetirementNotice; now: Date; tour: boolean }) {
+ *  in the last 30 days, rouge after; the tooltip names what fixes it, and so
+ *  does the line once it is opened. */
+function RetirementLine({
+  notice, now, tour, report,
+}: {
+  notice: RoutineRetirementNotice;
+  now: Date;
+  tour: boolean;
+  report: (message: string) => string;
+}) {
   const { retirement, phase } = notice;
+  const fix = routineRetirementFix(notice);
+  const whole = [retirementLine(retirement, phase, now, "this routine"), fix].filter(Boolean).join("\n");
   return (
-    <div
-      data-tour={tour ? tourId("routines-model-retirement") : undefined}
-      data-testid="routine-model-retirement"
-      data-phase={phase.kind}
-      title={routineRetirementFix(notice)}
-      className={`octo-fade-in octo-tabular mt-0.5 font-mono text-[11px] ${phase.kind === "retired" ? "text-octo-rouge" : "text-octo-warning"}`}
-    >
-      {retirementLine(retirement, phase, now, "this routine")}
-    </div>
+    <StatusLine
+      text={whole}
+      title={fix}
+      lines={2}
+      summary
+      tour={tour ? tourId("routines-model-retirement") : undefined}
+      testId="routine-model-retirement"
+      copy={() => report(whole)}
+      copyLabel="Copy this note"
+      box="octo-fade-in mt-0.5"
+      className={`octo-tabular font-mono text-[11px] leading-[1.5] ${phase.kind === "retired" ? "text-octo-rouge" : "text-octo-warning"}`}
+    />
   );
 }
 

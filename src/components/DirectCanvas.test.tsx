@@ -159,6 +159,8 @@ describe("DirectCanvas viewed-run routing", () => {
     };
     const { unmount } = show(false, "s3");
     expect(screen.getByRole("status")).toHaveTextContent("src.rs was changed by both A and B.");
+    // It can name many files: read whole and selected like any status line.
+    expect(screen.getByRole("status")).toHaveClass("octo-selectable", "line-clamp-(--lines)");
     expect(screen.queryByText(/^pane:/)).not.toBeInTheDocument();
     expect(screen.getByText("check:file")).toBeInTheDocument();
     unmount();
@@ -190,7 +192,7 @@ describe("DirectCanvas viewed-run routing", () => {
     await act(async () => fireEvent.click(screen.getByText("answer")));
     expect(answerBlocker).toHaveBeenCalledWith("r1", "s1", ["yes"]);
     expect(screen.getByText("Nothing changed")).toBeInTheDocument();
-    expect(screen.getByText("other: Another stage of this run is still at work.")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Another stage of this run is still at work. more");
     expect(refreshDetail).toHaveBeenCalledWith("r1");
     act(() => resetToastsForTest());
   });

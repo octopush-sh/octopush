@@ -87,7 +87,7 @@ const HOOKS_SKIP_OUTCOMES = ["repo hooks changed since approved", "repo hooks no
 
 /** What a skip adds when its fresh workspace was kept
  *  (`routines::WORKSPACE_KEPT_NOTE` in Rust): not part of the reason. */
-const WORKSPACE_KEPT_NOTE = " · workspace kept: it has a run";
+export const WORKSPACE_KEPT_NOTE = " · workspace kept: it has a run";
 
 export function skippedOnRepoHooks(lastOutcome: string | null | undefined): boolean {
   return !!lastOutcome && HOOKS_SKIP_OUTCOMES.includes(lastOutcome.replace(WORKSPACE_KEPT_NOTE, ""));

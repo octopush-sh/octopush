@@ -425,6 +425,14 @@ describe("stages drawn side by side (#1944)", () => {
     expect(screen.getByRole("button", { name: /Save pipeline/ })).not.toHaveAttribute("aria-disabled", "true");
   });
 
+  it("opens the line to every branch that waits (#1898)", async () => {
+    answers([{ waits: [1], text: "API will wait for the pull request.", mark: false }]);
+    render(<PipelineBuilder pipeline={branches()} onClose={vi.fn()} />);
+    const line = await screen.findByText(`${wait} (+1 more)`);
+    fireEvent.click(screen.getByRole("button", { name: "Whole message" }));
+    expect(line).toHaveTextContent(`${wait} (+1 more) API will wait for the pull request.`);
+  });
+
   it("shows both in the inspector", () => {
     const node = { id: "n", type: "stage" as const, position: { x: 0, y: 0 }, data: { ...newStageData("implement") } };
     render(<StageInspector node={node} ancestors={[]} loop={{ target: null, max: 2, mode: "gated" }} issue={{ warning: "Its own.", turn: wait }} onPatch={vi.fn()} onSetLoop={vi.fn()} onClose={vi.fn()} />);

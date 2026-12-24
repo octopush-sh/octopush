@@ -8,7 +8,7 @@
 //! The one place we touch git is `create_workspace`, which materialises a
 //! worktree on disk (the same thing the app's workspace creator does).
 
-use octopush_lib::db::{Db, StageDraft};
+use octopush_lib::db::{Db, RoutineRow, StageDraft};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 
@@ -1160,8 +1160,21 @@ fn get_run(db: &Db, args: &Value) -> Result<Value, String> {
 // ── routine handlers ──────────────────────────────────────────────────────
 
 fn list_routines(db: &Db) -> Result<Value, String> {
-    let routines = db.list_routines().map_err(|e| e.to_string())?;
+    let routines: Vec<RoutineRow> = db.list_routines().map_err(|e| e.to_string())?.into_iter().map(routine_for_agent).collect();
     Ok(json!({ "routines": routines }))
+}
+
+/// A routine as an outside agent may read it, in every answer that carries
+/// one: its last outcome's first line only. What a failed command printed
+/// under it (#1898) is for the Routines pane on this Mac.
+fn routine_for_agent(mut routine: RoutineRow) -> RoutineRow {
+    routine.last_outcome = routine.last_outcome.map(|o| o.lines().next().unwrap_or_default().to_string());
+    routine
+}
+
+/// The stored routine `id`, [`routine_for_agent`].
+fn stored_routine(db: &Db, id: &str) -> Result<Option<RoutineRow>, String> {
+    Ok(db.get_routine(id).map_err(|e| e.to_string())?.map(routine_for_agent))
 }
 
 /// Parse + fully validate a routine payload into a typed `RoutineInput` and its
@@ -1266,10 +1279,7 @@ fn create_routine(db: &Db, args: &Value) -> Result<Value, String> {
     let id = uuid::Uuid::new_v4().to_string();
     db.insert_routine(&id, &input, next_due.as_deref(), enabled)
         .map_err(|e| e.to_string())?;
-    let routine = db
-        .get_routine(&id)
-        .map_err(|e| e.to_string())?
-        .ok_or("routine created but could not be reloaded")?;
+    let routine = stored_routine(db, &id)?.ok_or("routine created but could not be reloaded")?;
     let note = if enabled {
         "Routine created ENABLED — the scheduler fires it on schedule while the Octopush app runs and your plan includes routines (re-checked at fire time)."
     } else {
@@ -1288,10 +1298,7 @@ fn update_routine(db: &Db, args: &Value) -> Result<Value, String> {
     let (input, next_due) = build_routine_input(db, args)?;
     db.update_routine(&id, &input, next_due.as_deref())
         .map_err(|e| e.to_string())?;
-    let routine = db
-        .get_routine(&id)
-        .map_err(|e| e.to_string())?
-        .ok_or("routine updated but could not be reloaded")?;
+    let routine = stored_routine(db, &id)?.ok_or("routine updated but could not be reloaded")?;
     Ok(json!({
         "routineId": id,
         "routine": routine,
@@ -2183,6 +2190,39 @@ mod tests {
         assert_eq!(r["workspaceMode"], "fixed");
         assert!(r["nextDueAt"].is_string());
         assert_eq!(r["enabled"], false);
+    }
+
+    /// What a routine's failed command printed stays on the Mac (#1898): an
+    /// agent reads the outcome's first line, as it did before the rest was
+    /// kept, whichever tool hands it the routine.
+    #[test]
+    fn no_routine_tool_hands_over_what_a_failed_command_printed() {
+        let (db, proj, pipe, ws) = seeded_routine_db();
+        let args = fixed_routine_args(&proj, &pipe, &ws);
+        let id = create_routine(&db, &args).unwrap()["routineId"].as_str().unwrap().to_string();
+        let outcome = "condition error: exit 2 · b · c\na sample secret\nb\nc";
+        db.set_routine_fire_result(&id, "2026-12-22T13:00:00Z", outcome).unwrap();
+        assert_eq!(db.get_routine(&id).unwrap().unwrap().last_outcome.as_deref(), Some(outcome));
+        let mut moved = args.clone();
+        moved["routineId"] = json!(id);
+        moved["scheduleKind"] = json!("daily");
+        moved["scheduleSpec"] = json!("07:30");
+        let listed = list_routines(&db).unwrap();
+        let updated = update_routine(&db, &moved).unwrap();
+        assert_eq!(updated["routine"]["scheduleSpec"], "07:30");
+        let enabled = set_routine_enabled(&db, &json!({ "routineId": id, "enabled": true })).unwrap();
+        for (tool, payload, row) in [
+            ("list_routines", &listed, Some(&listed["routines"][0])),
+            ("update_routine", &updated, Some(&updated["routine"])),
+            ("set_routine_enabled", &enabled, None),
+        ] {
+            assert!(!payload.to_string().contains("a sample secret"), "{tool}");
+            if let Some(row) = row {
+                assert_eq!(row["lastOutcome"], "condition error: exit 2 · b · c", "{tool}");
+            }
+        }
+        // The app itself still has all of it.
+        assert_eq!(db.get_routine(&id).unwrap().unwrap().last_outcome.as_deref(), Some(outcome));
     }
 
     /// update_routine changes fields, recomputes next_due, and leaves enabled alone.

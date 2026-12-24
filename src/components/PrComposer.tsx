@@ -42,6 +42,8 @@ import { SecretGuardDialog } from "./SecretGuardDialog";
 import { secretRefusal, type SecretRefusal } from "../lib/secretGuard";
 import { resolveHelperModel } from "../lib/helperModels";
 import { stackedPrBase } from "../lib/stack";
+import { StatusLine } from "./StatusLine";
+import { errorText, reportTime, statusReport } from "../lib/statusReport";
 
 type Phase =
   | { kind: "checking" }
@@ -146,7 +148,7 @@ export function PrComposer({ workspace, workspacePath, onClose }: Props) {
         });
       } catch (e) {
         if (gen !== draftGen.current) return;
-        setDraftNote({ tone: "rouge", text: `Couldn't draft: ${String(e).split("\n")[0]}` });
+        setDraftNote({ tone: "rouge", text: `Couldn't draft: ${errorText(e)}` });
       } finally {
         if (gen === draftGen.current) setDrafting(false);
       }
@@ -197,7 +199,7 @@ export function PrComposer({ workspace, workspacePath, onClose }: Props) {
         setPhase({ kind: "ready" });
         void runDraft(onto);
       } catch (e) {
-        if (!cancelled) setPhase({ kind: "error", message: String(e).split("\n")[0] });
+        if (!cancelled) setPhase({ kind: "error", message: errorText(e) });
       }
     })();
     return () => {
@@ -241,11 +243,20 @@ export function PrComposer({ workspace, workspacePath, onClose }: Props) {
     } catch (e) {
       const refusal = secretRefusal(e);
       if (refusal) setSecretHold({ action: step, refusal, allow });
-      else setCreateError(String(e));
+      else setCreateError(errorText(e));
     } finally {
       setCreating(false);
     }
   }
+
+  /** What **Copy** takes beside what went wrong here (#1898). */
+  const report = (message: string) =>
+    statusReport(message, [
+      ["Pull request", title],
+      ["Branch", branch && base ? `${branch} into ${base}` : branch],
+      ["Workspace", workspace.name],
+      ["Time", reportTime(Date.now())],
+    ]);
 
   // A mission that ships nothing (#1592): the push and the PR this button
   // starts are refused, so it is off here.
@@ -321,7 +332,13 @@ export function PrComposer({ workspace, workspacePath, onClose }: Props) {
               </div>
             )}
             {phase.kind === "error" && (
-              <p className="py-6 text-center font-mono text-[11.5px] text-octo-mute">{phase.message}</p>
+              <StatusLine
+                text={phase.message}
+                lines={6}
+                copy={() => report(phase.message)}
+                box="justify-center py-6"
+                className="font-mono text-[11.5px] leading-[1.5] text-octo-mute"
+              />
             )}
             {phase.kind === "ready" && (
               <div className="space-y-3">
@@ -365,17 +382,26 @@ export function PrComposer({ workspace, workspacePath, onClose }: Props) {
                   {unpushed && <span className="text-[12px] text-octo-mute">Unpublished commits are pushed first.</span>}
                 </div>
                 {draftNote && (
-                  <p
-                    data-tour="pr-composer-draft-note"
-                    className={`octo-rise-in text-[12px] ${draftNote.tone === "rouge" ? "text-octo-rouge" : "text-octo-mute"}`}
-                  >
-                    {draftNote.text}
-                  </p>
+                  <StatusLine
+                    key={draftNote.text}
+                    text={draftNote.text}
+                    lines={3}
+                    tour={tourId("pr-composer-draft-note")}
+                    copy={draftNote.tone === "rouge" ? () => report(draftNote.text) : undefined}
+                    box="octo-rise-in"
+                    className={`text-[12px] leading-[1.5] ${draftNote.tone === "rouge" ? "text-octo-rouge" : "text-octo-mute"}`}
+                  />
                 )}
                 {createError && (
-                  <p role="alert" className="octo-rise-in text-[12.5px] leading-[1.5] text-octo-rouge">
-                    {createError}
-                  </p>
+                  <StatusLine
+                    role="alert"
+                    key={createError}
+                    text={createError}
+                    lines={3}
+                    copy={() => report(createError)}
+                    box="octo-rise-in"
+                    className="text-[12.5px] leading-[1.5] text-octo-rouge"
+                  />
                 )}
               </div>
             )}

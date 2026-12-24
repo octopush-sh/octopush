@@ -56,13 +56,13 @@ describe("exportRunProvenance", () => {
     expect(h.save).toHaveBeenCalledTimes(2);
   });
 
-  it("shows the refusal's first line, without the error kind", async () => {
+  it("shows the refusal whole, without the error kind (#1898)", async () => {
     h.save.mockRejectedValue("other: This run's stages made no commits, so a provenance statement has nothing to name.\nmore");
     await exportRunProvenance("r1");
     expect(h.toast).toHaveBeenCalledWith({
       level: "error",
       title: "Couldn't export the provenance",
-      body: "This run's stages made no commits, so a provenance statement has nothing to name.",
+      body: "This run's stages made no commits, so a provenance statement has nothing to name.\nmore",
     });
   });
 });

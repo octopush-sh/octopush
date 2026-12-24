@@ -273,8 +273,36 @@ impl Serialize for AppError {
 
 pub type AppResult<T> = Result<T, AppError>;
 
+/// The most a failed command's output keeps inside an error.
+pub const KEPT_OUTPUT_MAX_CHARS: usize = 4_000;
+
+/// What a failed command printed, for an error the person reads whole
+/// (#1898): trimmed, its line breaks kept. Past [`KEPT_OUTPUT_MAX_CHARS`] it
+/// keeps the end, where the cause usually is, and says so.
+pub fn kept_output(text: &str) -> String {
+    let text = text.trim();
+    let len = text.chars().count();
+    if len <= KEPT_OUTPUT_MAX_CHARS {
+        return text.to_string();
+    }
+    let end: String = text.chars().skip(len - KEPT_OUTPUT_MAX_CHARS).collect();
+    format!("(its earlier output is left out)\n…{end}")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn kept_output_is_whole_and_says_what_it_leaves_out() {
+        use super::{kept_output, KEPT_OUTPUT_MAX_CHARS};
+        // Longer than the 300 characters `gh` errors were cut to.
+        let whole = format!("first line\n{}\nlast line", "é".repeat(1_000));
+        assert_eq!(kept_output(&format!("\n{whole}  \n")), whole);
+        assert_eq!(kept_output("  \n"), "");
+        let kept = kept_output(&format!("{}the cause", "é".repeat(KEPT_OUTPUT_MAX_CHARS)));
+        assert!(kept.starts_with("(its earlier output is left out)\n…é"), "{}", &kept[..60]);
+        assert!(kept.ends_with("the cause"));
+    }
+
     use super::*;
 
     #[test]

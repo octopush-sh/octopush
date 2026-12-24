@@ -657,6 +657,34 @@ describe("MissionControl", () => {
     expect(container.textContent).not.toContain("stalled");
   });
 
+  it("a halted crew's error opens whole on the card, and neither that nor a selection jumps (#1898)", () => {
+    const run = mkRun("a", "paused");
+    const error = "claude produced no result: npm error code ERESOLVE\n— stderr —\nnpm error peer sample-widget";
+    const halted = { ...mkStage("s1", "a", 0, "failed"), error };
+    useRunsStore.setState({ runsByWs: { "ws-a": [run] }, detailByRun: { a: { run, stages: [halted] } } });
+    useWorkspaceStore.setState({ workspacesByProjectId: { p1: [{ id: "ws-a", name: "Alpha" }] } } as any);
+    const onJumpToRun = vi.fn();
+    renderRoom({ onJumpToRun });
+    const line = screen.getByText("claude produced no result: npm error code ERESOLVE");
+    expect(line).toHaveClass("octo-selectable", "text-octo-rouge");
+    fireEvent.click(screen.getByRole("button", { name: "Whole message" }));
+    expect(line.textContent).toBe(error);
+    expect(screen.getByRole("button", { name: "Copy this error" })).toBeTruthy();
+    expect(onJumpToRun).not.toHaveBeenCalled();
+
+    const card = line.closest("[role='button']")!;
+    fireEvent.mouseDown(line, { clientX: 5, clientY: 5 });
+    const range = document.createRange();
+    range.selectNodeContents(line);
+    window.getSelection()!.addRange(range);
+    fireEvent.click(line, { clientX: 80, clientY: 5 });
+    expect(onJumpToRun).not.toHaveBeenCalled();
+    window.getSelection()!.removeAllRanges();
+    fireEvent.mouseDown(card);
+    fireEvent.click(card);
+    expect(onJumpToRun).toHaveBeenCalledWith("ws-a");
+  });
+
   it("a run whose resume was refused for another account's session needs you and says so (#1530)", () => {
     const run = mkRun("a", "paused");
     const refused = {
@@ -1024,6 +1052,27 @@ describe("MissionControl", () => {
     const card = screen.getByRole("button", { name: /approval in Talk/ });
     expect(card.className).toContain("octo-stage-pulse");
     fireEvent.click(card);
+    expect(onJumpToAttention).toHaveBeenCalledWith("ws-x", "chat");
+  });
+
+  it("selecting the command an attention card names doesn't open it; a plain click still does (#1898)", () => {
+    useAttentionStore.setState({
+      flagsByWs: { "ws-x": { kind: "chat", at: 1_000, since: 1_000, reason: "approval", detail: "git push --force" } },
+    });
+    useWorkspaceStore.setState({ workspacesByProjectId: { p1: [{ id: "ws-x", name: "Alpha" }] } } as any);
+    const onJumpToAttention = vi.fn();
+    renderRoom({ onJumpToAttention });
+    const line = screen.getByText("Approve or deny: git push --force");
+    expect(line).toHaveClass("octo-selectable");
+    fireEvent.mouseDown(line, { clientX: 5, clientY: 5 });
+    const range = document.createRange();
+    range.selectNodeContents(line);
+    window.getSelection()!.addRange(range);
+    fireEvent.click(line, { clientX: 120, clientY: 5 });
+    expect(onJumpToAttention).not.toHaveBeenCalled();
+    window.getSelection()!.removeAllRanges();
+    fireEvent.mouseDown(line, { clientX: 5, clientY: 5 });
+    fireEvent.click(line, { clientX: 5, clientY: 5 });
     expect(onJumpToAttention).toHaveBeenCalledWith("ws-x", "chat");
   });
 

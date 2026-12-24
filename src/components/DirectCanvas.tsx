@@ -12,6 +12,7 @@ import { RunControlBar } from "./RunControlBar";
 import { isPlanWaiting, pickBlockedStage } from "../lib/planWait";
 import { sendBackGate } from "../lib/reviewComments";
 import { RunLedger } from "./RunLedger";
+import { StatusLine } from "./StatusLine";
 import { BriefModal } from "./BriefModal";
 import { FadeSwap } from "./primitives/FadeSwap";
 import { nextStages } from "../lib/gateComments";
@@ -332,10 +333,10 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
         {/* Two stages changed one file side by side (#1944): said beside
             every decision until one lets the run go on. */}
         {unseen.map((l) => (
-          <p key={l.text} role="status" data-tour="direct-same-files" className="octo-fade-in m-0 mt-2 flex items-start gap-1.5 px-1 text-[12.5px] leading-snug text-octo-warning">
+          <div key={l.text} data-tour="direct-same-files" className="octo-fade-in mt-2 flex items-start gap-1.5 px-1 text-octo-warning">
             <AlertTriangle size={13} strokeWidth={1.75} aria-hidden className="mt-[2px] shrink-0" />
-            {l.text}
-          </p>
+            <StatusLine role="status" text={l.text} lines={4} box="flex-1" className="text-[12.5px] leading-snug text-octo-warning" />
+          </div>
         ))}
         <RunControlBar
           run={run}

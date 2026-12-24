@@ -1,8 +1,10 @@
-import { useEffect, useSyncExternalStore } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { AlertTriangle, CheckCircle, XCircle, Info, X } from "lucide-react";
 import { Button, IconAction } from "./controls/Button";
 import { CommandText } from "./CommandText";
+import { useStatusLine } from "./StatusLine";
+import { reportTime, statusReport } from "../lib/statusReport";
 
 export type ToastLevel = "info" | "success" | "warning" | "error";
 
@@ -10,7 +12,12 @@ export interface Toast {
   id: string;
   level: ToastLevel;
   title: string;
+  /** What it says. A long one is folded to its first lines and opens in
+   *  place; give an error whole. */
   body?: string;
+  /** The whole error, when `body` can only hold a part of it in a sentence:
+   *  under `body` once the toast is opened, and what Copy takes. */
+  detail?: string;
   /** A command `body` names, set in mono and selectable so it can be copied. */
   command?: string;
   timeout?: number;
@@ -64,15 +71,28 @@ function removeToast(id: string) {
   if (liveToasts.some((x) => x.id === id)) setLiveToasts(liveToasts.filter((x) => x.id !== id));
 }
 
-/** Show a toast in whichever `ToastContainer` is mounted, now or next. It
- *  leaves after `timeout` ms (default 5000), counted from this call. */
-export function pushToast(t: Omit<Toast, "id">) {
-  const id = String(++toastId);
-  setLiveToasts([...liveToasts, { ...t, id }]);
+/** Its time starts, or starts again. */
+function startTimer({ id, timeout }: Toast) {
+  clearTimeout(timers.get(id));
   timers.set(
     id,
-    setTimeout(() => removeToast(id), t.timeout ?? 5000),
+    setTimeout(() => removeToast(id), timeout ?? 5000),
   );
+}
+
+/** Keep a toast on the screen until `startTimer` or its dismissal. */
+function holdToast(id: string) {
+  clearTimeout(timers.get(id));
+  timers.delete(id);
+}
+
+/** Show a toast in whichever `ToastContainer` is mounted, now or next. It
+ *  leaves after `timeout` ms (default 5000), counted from this call, and from
+ *  the last time the pointer or the focus left it. */
+export function pushToast(t: Omit<Toast, "id">) {
+  const toast = { ...t, id: String(++toastId) };
+  setLiveToasts([...liveToasts, toast]);
+  startTimer(toast);
 }
 
 /** Test-only: drop every toast and its timer. */
@@ -123,42 +143,98 @@ export function ToastContainer() {
   return (
     <div className="pointer-events-none fixed right-4 bottom-[calc(var(--status-h)+12px)] z-50 flex flex-col gap-2">
       {toasts.map((t) => (
-        <div
-          key={t.id}
-          role={t.level === "error" ? "alert" : "status"}
-          data-level={t.level}
-          className={`${TOAST_CARD} ${
-            t.level === "error"
-              ? "border-octo-rouge/40"
-              : t.level === "warning"
-                ? "border-octo-warning/40"
-                : "border-octo-hairline-soft"
-          }`}
-        >
-          <span className="mt-[2px] shrink-0">{ICONS[t.level]}</span>
-          <div className="min-w-0 flex-1 py-px">
-            <div className="text-[12.5px] font-medium leading-[1.4] text-octo-ivory">{t.title}</div>
-            {t.body && (
-              <div className="mt-0.5 break-words text-[12px] leading-[1.45] text-octo-sage">
-                <CommandText text={t.body} command={t.command} />
-              </div>
-            )}
-            {t.action && (
-              <Button
-                variant="ghost"
-                className="mt-2"
-                onClick={() => {
-                  t.action?.onClick();
-                  dismiss(t.id);
-                }}
-              >
-                {t.action.label}
-              </Button>
-            )}
-          </div>
-          <IconAction icon={X} label="Dismiss notification" onClick={() => dismiss(t.id)} className="-my-0.5" />
-        </div>
+        <ToastCard key={t.id} toast={t} onDismiss={() => dismiss(t.id)} />
       ))}
+    </div>
+  );
+}
+
+/** One toast. Its message can be read whole, selected and copied (#1898), so
+ *  it doesn't leave while it is being read: not under the pointer, not with
+ *  the focus in it, and not once it was opened, until it is folded again. */
+function ToastCard({ toast: t, onDismiss }: { toast: Toast; onDismiss: () => void }) {
+  const held = useRef({ pointer: false, focus: false, open: false });
+  const hold = (by: Partial<(typeof held)["current"]>) => {
+    Object.assign(held.current, by);
+    const { pointer, focus, open } = held.current;
+    if (pointer || focus || open) holdToast(t.id);
+    else startTimer(t);
+  };
+  // Its container swapped with the view while it was held: the next one
+  // shows it afresh, so its time starts again (never for one that has left).
+  useEffect(
+    () => () => {
+      if (liveToasts.includes(t) && !timers.has(t.id)) startTimer(t);
+    },
+    [t],
+  );
+  // The detail only when the body doesn't already say all of it.
+  const more = t.detail && !t.body?.includes(t.detail) ? t.detail : "";
+  const message = [t.body, more].filter(Boolean).join("\n");
+  const copies = t.level === "error" || t.level === "warning" || more !== "";
+  return (
+    <div
+      data-level={t.level}
+      onMouseEnter={() => hold({ pointer: true })}
+      onMouseLeave={() => hold({ pointer: false })}
+      onFocus={() => hold({ focus: true })}
+      onBlur={(e) => hold({ focus: e.currentTarget.contains(e.relatedTarget) })}
+      className={`${TOAST_CARD} ${
+        t.level === "error"
+          ? "border-octo-rouge/40"
+          : t.level === "warning"
+            ? "border-octo-warning/40"
+            : "border-octo-hairline-soft"
+      }`}
+    >
+      <span className="mt-[2px] shrink-0">{ICONS[t.level]}</span>
+      <div className="min-w-0 flex-1 py-px">
+        <ToastMessage toast={t} message={message} copies={copies} onOpenChange={(open) => hold({ open })} />
+        {t.action && (
+          <Button
+            variant="ghost"
+            className="mt-2"
+            onClick={() => {
+              t.action?.onClick();
+              onDismiss();
+            }}
+          >
+            {t.action.label}
+          </Button>
+        )}
+      </div>
+      <IconAction icon={X} label="Dismiss notification" onClick={onDismiss} className="-my-0.5" />
+    </div>
+  );
+}
+
+/** The toast's words, announced as they arrive, and beside them the buttons
+ *  that open and copy them, which are not. */
+function ToastMessage({
+  toast: t, message, copies, onOpenChange,
+}: {
+  toast: Toast;
+  message: string;
+  copies: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const arrived = useRef(Date.now());
+  const { line, actions } = useStatusLine({
+    text: message,
+    render: (shown) => <CommandText text={shown} command={t.command} />,
+    lines: 6,
+    copy: copies ? () => statusReport([t.title, message].filter(Boolean).join("\n"), [["Time", reportTime(arrived.current)]]) : undefined,
+    onOpenChange,
+    className: "text-[12px] leading-[1.45] text-octo-sage",
+    openClassName: "max-h-[40vh] overflow-y-auto",
+  });
+  return (
+    <div className="flex min-w-0 items-end">
+      <div role={t.level === "error" ? "alert" : "status"} className="min-w-0 flex-1">
+        <div className="octo-selectable cursor-text text-[12.5px] font-medium leading-[1.4] text-octo-ivory">{t.title}</div>
+        {message && <div className="mt-0.5 flex min-w-0">{line}</div>}
+      </div>
+      {actions}
     </div>
   );
 }

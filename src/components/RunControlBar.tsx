@@ -28,6 +28,9 @@ import { EvidenceLine } from "./direct/EvidenceLine";
 import { unbackedPrefill } from "../lib/evidence";
 import { besideNames, discardOffer, nameList } from "../lib/coWriters";
 import { CommandText } from "./CommandText";
+import { StatusLine, useStatusLine } from "./StatusLine";
+import { stageFacts } from "../lib/stageReport";
+import { statusReport } from "../lib/statusReport";
 import { formatUsd } from "../lib/cost";
 import { isPlanLimitHalt, planWaitSentence, planWaitWhy } from "../lib/planWait";
 import { useRunsStore } from "../stores/runsStore";
@@ -139,10 +142,12 @@ interface Props {
 }
 
 
-function firstLine(error: string | null): string {
-  const line = (error ?? "").split("\n")[0].trim();
-  return line || "stage halted";
-}
+/** A halted stage's whole error, as its line says it and its Copy takes it. */
+const haltText = (stage: RunStage) => stage.error?.trim() || "stage halted";
+
+/** What **Copy** takes beside a halt: the whole error, then the run, the
+ *  stage, where and when (#1898). */
+const haltReport = (run: Run, stage: RunStage) => () => statusReport(haltText(stage), stageFacts(run, stage));
 
 /** The decision card (Atelier, refined, #1352 PR 8, spec §4.4): a `panel`
  *  card under the ledger line, shown only while the run waits on you or has
@@ -157,10 +162,13 @@ const DECISION_CARD = `${DIRECT_CARD} octo-fade-in mt-2 px-3 py-2.5`;
 const DECISION_ROW = "flex flex-wrap items-center gap-x-3 gap-y-2";
 const DECISION_ACTIONS = "ml-auto flex shrink-0 flex-wrap items-center justify-end gap-1.5";
 
-/** What holds the run, in a sentence: sans, sage, the stage's name in ivory. */
-const DECISION_TEXT = "min-w-0 flex-1 truncate text-[13px] text-octo-sage";
-/** The same, for a sentence that says what to do: it wraps, never cut. */
-const DECISION_WRAPS = "min-w-0 flex-1 text-[13px] leading-snug text-octo-sage";
+/** What holds the run, in a sentence: sans, sage, the stage's name in ivory.
+ *  Its box asks for a readable width, so on a narrow canvas the actions wrap
+ *  under it before it is cut, and it can always be opened whole (#1898). */
+const DECISION_TEXT = "text-[13px] leading-[1.45] text-octo-sage";
+const DECISION_BOX = "min-w-[min(100%,16rem)] flex-1";
+/** The halt's box also holds its label, so it asks for more. */
+const HALT_BOX = "min-w-[min(100%,28rem)] flex-1";
 
 /** A state label in the label voice, in its status ink. */
 function StateLabel({ tone, icon: Icon, children }: { tone: "brass" | "rouge" | "warning" | "mute" | "verdigris"; icon?: typeof AlertTriangle; children: React.ReactNode }) {
@@ -219,7 +227,7 @@ export function RunControlBar(props: Props) {
     return <DraftBar onStart={props.onStart} onDiscard={props.onAbort} beacon={props.beacon ?? false} />;
   }
   if (blockedStage && props.waitsFor?.length) {
-    return <WaitingBar blockedStage={blockedStage} waitsFor={props.waitsFor} onAbort={props.onAbort} />;
+    return <WaitingBar run={run} blockedStage={blockedStage} waitsFor={props.waitsFor} onAbort={props.onAbort} />;
   }
   if (blockedStage) {
     // The escape valve: a stage that parked itself asking the director gets the
@@ -294,7 +302,7 @@ export function RunControlBar(props: Props) {
   if (props.firstBuild && run.status === "running") {
     return (
       <div data-tour="first-build-idle" className="octo-fade-in flex min-h-8 items-center px-1 pt-1">
-        <span className="min-w-0 truncate text-[12.5px] text-octo-sage">{FIRST_BUILD_IDLE_LINE}</span>
+        <StatusLine text={FIRST_BUILD_IDLE_LINE} className="text-[12.5px] text-octo-sage" />
       </div>
     );
   }
@@ -305,17 +313,18 @@ export function RunControlBar(props: Props) {
 
 /** A stage that needs you beside one still at work (#1944): it says when you
  *  can decide. Stop and Pause stay in the run header. */
-function WaitingBar({ blockedStage, waitsFor, onAbort }: { blockedStage: RunStage; waitsFor: string[]; onAbort: () => void }) {
+function WaitingBar({ run, blockedStage, waitsFor, onAbort }: { run: Run; blockedStage: RunStage; waitsFor: string[]; onAbort: () => void }) {
   const [requestAbort, abortDialog] = useAbortConfirm(onAbort);
   const planLimit = isPlanLimitHalt(blockedStage.error);
   const halted = blockedStage.status === "failed" && !planLimit;
+  const said = blockedStage.error ?? blockedStage.blockedQuestions?.summary;
   return (
     <div className={DECISION_CARD} data-tour="direct-waits-for-sibling">
       <div className={DECISION_ROW}>
         <StateLabel tone={halted ? "rouge" : "mute"} icon={halted ? AlertTriangle : undefined}>
           {halted ? "stage halted" : planLimit ? "plan limit" : "needs you"}
         </StateLabel>
-        <span className={DECISION_WRAPS} title={blockedStage.error ?? blockedStage.blockedQuestions?.summary}>
+        <span className={`${DECISION_BOX} ${DECISION_TEXT}`}>
           You can decide on <b className="font-semibold text-octo-ivory">{stageTitle(blockedStage)}</b> once {nameList(waitsFor)}{" "}
           {waitsFor.length === 1 ? "ends, or stop it now." : "end, or stop them now."}
         </span>
@@ -325,6 +334,17 @@ function WaitingBar({ blockedStage, waitsFor, onAbort }: { blockedStage: RunStag
           </Button>
         </span>
       </div>
+      {said && (
+        <StatusLine
+          key={blockedStage.id}
+          text={said}
+          lines={2}
+          summary={!!blockedStage.error}
+          copy={halted ? haltReport(run, blockedStage) : undefined}
+          box="mt-1.5"
+          className={DECISION_TEXT}
+        />
+      )}
       {abortDialog}
     </div>
   );
@@ -381,9 +401,11 @@ function FirstBuildFinalBar({ run, stages, end, beacon }: { run: Run; stages: Ru
   return (
     <div data-tour="first-build-decision" className={DECISION_CARD}>
       <div className={DECISION_ROW}>
-        <span className="octo-tabular min-w-0 flex-1 truncate font-mono text-[11px] text-octo-sage">
-          {finalLine(run, stages, end.onItsOwn, end.autoDecisions, end.earlierLoops)}
-        </span>
+        <StatusLine
+          text={finalLine(run, stages, end.onItsOwn, end.autoDecisions, end.earlierLoops)}
+          box="min-w-0 flex-1"
+          className="octo-tabular font-mono text-[11px] text-octo-sage"
+        />
         <span className={DECISION_ACTIONS}>
           <Button
             variant="ghost"
@@ -555,9 +577,14 @@ function FirstBuildOfflineBar({ provider, beacon, onResume, onAbort }: { provide
     <div data-tour="first-build-offline" className={DECISION_CARD}>
       <div className={DECISION_ROW}>
         <StateLabel tone="warning">⟳ awaiting retry</StateLabel>
-        <span className={DECISION_TEXT}>
-          <span className="text-octo-ivory">Can&apos;t reach {provider}.</span> The crew is paused and nothing is lost.
-        </span>
+        <StatusLine
+          lead={<><span className="text-octo-ivory">Can&apos;t reach {provider}.</span> </>}
+          text="The crew is paused and nothing is lost."
+          title={`Can't reach ${provider}. The crew is paused and nothing is lost.`}
+          lines={2}
+          box={DECISION_BOX}
+          className={DECISION_TEXT}
+        />
         <span className={DECISION_ACTIONS}>
           <Button variant="quiet" onClick={requestAbort}>
             Abort
@@ -582,9 +609,12 @@ function FirstBuildUnprovenBar({ beacon, onBegin, onAbort }: { beacon: boolean; 
     <div data-tour="first-build-unproven" className={DECISION_CARD}>
       <div className={DECISION_ROW}>
         <StateLabel tone="rouge" icon={AlertTriangle}>boundary</StateLabel>
-        <span className={DECISION_TEXT}>
-          The sandbox couldn&apos;t be proven, so this build won&apos;t run on its own.
-        </span>
+        <StatusLine
+          text="The sandbox couldn't be proven, so this build won't run on its own."
+          lines={2}
+          box={DECISION_BOX}
+          className={DECISION_TEXT}
+        />
         <span className={DECISION_ACTIONS}>
           <Button variant="quiet" onClick={requestAbort}>
             Abort
@@ -625,6 +655,13 @@ function FirstBuildHaltBar({
   onAbort: () => void;
 }) {
   const [requestAbort, abortDialog] = useAbortConfirm(onAbort);
+  const error = useStatusLine({
+    text: haltText(blockedStage),
+    lines: 2,
+    summary: true,
+    copy: haltReport(run, blockedStage),
+    className: "font-mono text-[11px] leading-[1.5] text-octo-sage",
+  });
   const files = filesExist(firstBuild.projectFiles);
   const spent = run.budgetUsd != null && run.budgetUsd > 0
     ? `${formatUsd(run.costUsd)} of ${formatUsd(run.budgetUsd)} spent`
@@ -633,12 +670,13 @@ function FirstBuildHaltBar({
     <div data-tour="first-build-halt" className={DECISION_CARD}>
       {/* The live region is what happened, never the controls under it: an
           alert is assertive and atomic, so it re-reads whole on any change. */}
-      <div role="alert">
-        <StateLabel tone="rouge" icon={AlertTriangle}>stage halted</StateLabel>
-        <p className="m-0 mt-1.5 text-[13px] text-octo-ivory">The build stopped at {stageTitle(blockedStage)}.</p>
-        <p className="m-0 mt-1 truncate font-mono text-[11px] text-octo-sage" title={blockedStage.error ?? undefined}>
-          {firstLine(blockedStage.error)}
-        </p>
+      <div className="flex min-w-0 items-start">
+        <div role="alert" className="flex min-w-0 flex-1 flex-col items-stretch">
+          <StateLabel tone="rouge" icon={AlertTriangle}>stage halted</StateLabel>
+          <p className="m-0 mt-1.5 text-[13px] text-octo-ivory">The build stopped at {stageTitle(blockedStage)}.</p>
+          <span className="mt-1 flex min-w-0">{error.line}</span>
+        </div>
+        {error.actions}
       </div>
       <p className="m-0 mt-0.5 font-mono text-[11px] text-octo-mute">
         <span className="octo-tabular">{spent}</span>
@@ -676,7 +714,7 @@ function DraftBar({ onStart, onDiscard, beacon }: { onStart: () => void; onDisca
     <div className={DECISION_CARD}>
       <div className={DECISION_ROW}>
         <StateLabel tone="mute">draft</StateLabel>
-        <span className={DECISION_TEXT}>Staged and ready — nothing has run yet.</span>
+        <StatusLine text="Staged and ready — nothing has run yet." lines={2} box={DECISION_BOX} className={DECISION_TEXT} />
         <span className={DECISION_ACTIONS}>
           <button type="button" aria-label="Discard this draft" title="Discard this draft" onClick={onDiscard} className={iconButtonClass(false, true)}>
             <Ban size={15} strokeWidth={1.75} aria-hidden />
@@ -748,9 +786,7 @@ function BlockedAskBar({
     <div className={DECISION_CARD}>
       <div className="mb-2.5 flex items-center gap-2.5">
         <StateLabel tone="brass">⟜ the crew asked you</StateLabel>
-        <span className={DECISION_TEXT} title={ask.summary}>
-          {ask.summary}
-        </span>
+        <StatusLine text={ask.summary} lines={2} box="flex-1" className={DECISION_TEXT} />
       </div>
 
       <div className="flex flex-col gap-3">
@@ -816,9 +852,14 @@ function PlanWaitBar({
     <div className={DECISION_CARD} data-tour="direct-plan-wait">
       <div className={DECISION_ROW}>
         <StateLabel tone="warning" icon={Hourglass}>plan limit</StateLabel>
-        <span className={DECISION_TEXT} title={why}>
-          <b className="font-semibold text-octo-ivory">{stageTitle(blockedStage)}</b> {planWaitSentence(run, Date.now())}
-        </span>
+        <StatusLine
+          lead={<><b className="font-semibold text-octo-ivory">{stageTitle(blockedStage)}</b> </>}
+          text={planWaitSentence(run, Date.now())}
+          title={why}
+          lines={2}
+          box={DECISION_BOX}
+          className={DECISION_TEXT}
+        />
         <span className={DECISION_ACTIONS}>
           <Button variant="quiet" onClick={requestAbort}>
             Abort
@@ -912,6 +953,18 @@ function DecisionBar({
   // plain Resume would only be refused again, so it isn't offered.
   const accountSwitch = failed && isAccountSwitchRefused(blockedStage.error);
   const startFresh = (t: number) => (onStartFresh ? onStartFresh(t) : onReject("", t));
+  // The stage's own title (its custom name, else its role): two stages of
+  // one role must read apart ("Implement holds the gate" twice says nothing).
+  const name = <b className="font-semibold text-octo-ivory">{stageTitle(blockedStage)}</b>;
+  const halt = useStatusLine({
+    lead: <>{name} </>,
+    text: cause.title,
+    title: blockedStage.error ?? undefined,
+    lines: 2,
+    copy: haltReport(run, blockedStage),
+    tour: tourId("direct-halt-cause"),
+    className: DECISION_TEXT,
+  });
 
   // Reset the editor whenever a new checkpoint arrives (the bar stays mounted).
   useEffect(() => {
@@ -955,9 +1008,6 @@ function DecisionBar({
   const approving = useRunsStore((s) => !!s.approvingGates?.[`${blockedStage.runId}:${blockedStage.id}`]);
   const them = comments.length === 1 ? "it" : "them";
   const pulse = beacon ? "octo-stage-pulse" : "";
-  // The stage's own title (its custom name, else its role): two stages of
-  // one role must read apart ("Implement holds the gate" twice says nothing).
-  const name = <b className="font-semibold text-octo-ivory">{stageTitle(blockedStage)}</b>;
 
   return (
     <div className={DECISION_CARD}>
@@ -984,11 +1034,12 @@ function DecisionBar({
                 {/* The live region is the label and the sentence only: the
                     turn stepper relabels Re-run · N turns on every step, and
                     an alert would re-read the whole card each time. */}
-                <span role="alert" className="flex min-w-0 flex-1 items-center gap-3">
-                  <StateLabel tone="rouge" icon={AlertTriangle}>stage halted</StateLabel>
-                  <span className={DECISION_TEXT} title={blockedStage.error ?? undefined} data-tour="direct-halt-cause">
-                    {name} {cause.title}
+                <span className={`flex items-start ${HALT_BOX}`}>
+                  <span role="alert" className="flex min-w-0 flex-1 items-baseline gap-3">
+                    <StateLabel tone="rouge" icon={AlertTriangle}>stage halted</StateLabel>
+                    {halt.line}
                   </span>
+                  {halt.actions}
                 </span>
                 <span className={DECISION_ACTIONS}>
                   <Button variant="quiet" onClick={requestAbort}>
@@ -1075,7 +1126,7 @@ function DecisionBar({
                     <span className="octo-tabular">{(blockedStage.inputTokens + blockedStage.outputTokens).toLocaleString()} tokens</span>
                     <span className="octo-tabular">{formatUsd(blockedStage.costUsd)}</span>
                   </div>
-                  <pre className="mb-3 max-h-32 overflow-auto whitespace-pre-wrap rounded-control border border-octo-hairline-soft bg-octo-bg px-2.5 py-2 font-mono text-[11px] text-octo-sage">{blockedStage.error ?? "no detail"}</pre>
+                  <pre className="octo-selectable mb-3 max-h-32 overflow-auto whitespace-pre-wrap rounded-control border border-octo-hairline-soft bg-octo-bg px-2.5 py-2 font-mono text-[11px] text-octo-sage">{blockedStage.error ?? "no detail"}</pre>
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="mr-1 flex items-center gap-2 text-[12.5px] text-octo-sage">
                       Turn budget
@@ -1125,28 +1176,38 @@ function DecisionBar({
               ) : (
                 <StateLabel tone="brass">⟜ checkpoint</StateLabel>
               )}
-              <span className={toCheck ? DECISION_WRAPS : DECISION_TEXT} title={failed ? blockedStage.error ?? undefined : undefined}>
-                {transient ? (
-                  <>{name} paused on a transient fault: {firstLine(blockedStage.error)}</>
-                ) : failed ? (
-                  <>{name} halted: {firstLine(blockedStage.error)}</>
-                ) : secret ? (
-                  <span data-tour="direct-secret-hold" title={secret.findings.map((f) => `${f.kind} · ${findingLocation(f)}`).join("\n") || undefined}>
-                    Held before {name}: {holdSummary(secret)}
-                  </span>
-                ) : hasComments ? (
-                  <span data-tour="direct-gate-comment-count">
-                    {name}: {nextStageLabel
-                      ? `${commentCount(comments.length)} ${comments.length === 1 ? "goes" : "go"} with your decision.`
-                      // Said here, before the click: no stage is left to take them.
-                      : `${commentCount(comments.length)}. No stage follows to take ${them}: Approve leaves ${them} out, Reject${canSendBack ? " or Send back" : ""} carries ${them}.`}
-                  </span>
-                ) : toCheck ? (
-                  <>Held before {name}: check the {toCheck} above, then approve to start it.</>
-                ) : (
-                  <>{name} holds the gate.</>
-                )}
-              </span>
+              <StatusLine
+                key={blockedStage.id}
+                {...(failed
+                  ? {
+                      lead: <>{name} {transient ? "paused on a transient fault" : "halted"}: </>,
+                      text: haltText(blockedStage),
+                      copy: haltReport(run, blockedStage),
+                    }
+                  : secret
+                    ? {
+                        lead: <>Held before {name}: </>,
+                        text: [holdSummary(secret), ...secret.findings.map((f) => `${f.kind} · ${findingLocation(f)}`)].join("\n"),
+                        tour: tourId("direct-secret-hold"),
+                      }
+                    : hasComments
+                      ? {
+                          lead: <>{name}: </>,
+                          text: nextStageLabel
+                            ? `${commentCount(comments.length)} ${comments.length === 1 ? "goes" : "go"} with your decision.`
+                            // Said here, before the click: no stage is left to take them.
+                            : `${commentCount(comments.length)}. No stage follows to take ${them}: Approve leaves ${them} out, Reject${canSendBack ? " or Send back" : ""} carries ${them}.`,
+                          tour: tourId("direct-gate-comment-count"),
+                        }
+                      : toCheck
+                        ? { lead: <>Held before {name}: </>, text: `check the ${toCheck} above, then approve to start it.` }
+                        : { lead: <>{name} </>, text: "holds the gate." })}
+                lines={2}
+                // A stage error's first line is its cause, a hold's its count.
+                summary
+                box={DECISION_BOX}
+                className={DECISION_TEXT}
+              />
               <span className={DECISION_ACTIONS}>
                 <Button variant="quiet" onClick={requestAbort}>
                   Abort

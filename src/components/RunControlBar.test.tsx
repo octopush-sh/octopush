@@ -73,16 +73,16 @@ describe("RunControlBar", () => {
     const ask = { questions: [{ question: "Which?", whyBlocked: "", recommendedDefault: "a" }], summary: "s" } as RunStage["blockedQuestions"];
     const { container, rerender } = render(bar({ status: "failed", error: "it broke" }, ["Build the API", "Tests"]));
     expect(container).toHaveTextContent("You can decide on Docs once Build the API and Tests end, or stop them now.");
-    const waiting: [string, Partial<RunStage>][] = [
-      ["stage halted", { status: "failed", error: "it broke" }],
-      ["needs you", { blockedQuestions: ask }],
-      ["plan limit", { status: "failed", error: "(plan_limit)" }],
+    const waiting: [string, Partial<RunStage>, string[]][] = [
+      ["stage halted", { status: "failed", error: "it broke" }, ["Abort", "Copy this error"]],
+      ["needs you", { blockedQuestions: ask }, ["Abort"]],
+      ["plan limit", { status: "failed", error: "(plan_limit)" }, ["Abort"]],
     ];
-    for (const [label, over] of waiting) {
+    for (const [label, over, buttons] of waiting) {
       rerender(bar(over, ["Build the API"]));
       expect(screen.getByText(label)).toBeInTheDocument();
       expect(container).toHaveTextContent("You can decide on Docs once Build the API ends, or stop it now.");
-      expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual(["Abort"]);
+      expect(screen.getAllByRole("button").map((b) => b.getAttribute("aria-label") ?? b.textContent)).toEqual(buttons);
       expect(container.querySelector(".octo-stage-pulse")).toBeNull();
     }
     fireEvent.click(screen.getByRole("button", { name: "Abort" }));
@@ -90,6 +90,26 @@ describe("RunControlBar", () => {
     expect(h.onAbort).toHaveBeenCalled();
     rerender(bar({ status: "failed", error: "it broke" }, []));
     expect(screen.getByRole("button", { name: /^Re-run ·/ })).toBeInTheDocument();
+  });
+
+  it("beside a sibling still at work, what stopped the stage can be opened whole, selected and copied (#1898, #1944)", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    const bar = (over: Partial<RunStage>) => (
+      <RunControlBar run={run("running")} blockedStage={stage({ customName: "Docs", ...over })} waitsFor={["API"]} loopTargetRole={null} loopState={null} {...handlers()} />
+    );
+    const { container, rerender } = render(bar({ status: "failed", error: "npm error code ERESOLVE\nnpm error peer sample-widget" }));
+    expect(screen.getByText("npm error code ERESOLVE")).toHaveClass("octo-selectable");
+    expect(container).not.toHaveTextContent("sample-widget");
+    fireEvent.click(screen.getByRole("button", { name: "Whole message" }));
+    expect(container).toHaveTextContent("npm error peer sample-widget");
+    fireEvent.click(screen.getByRole("button", { name: "Copy this error" }));
+    expect(writeText.mock.calls[0][0]).toMatch(/^npm error code ERESOLVE\nnpm error peer sample-widget\n\nRun: t\nStage: Docs\nModel: m/);
+    await screen.findByText("Copied");
+    // A question it asked is read here too, and is no error to copy.
+    rerender(bar({ id: "s2", blockedQuestions: { questions: [], summary: "Which port?" } }));
+    expect(screen.getByText("Which port?")).toHaveClass("octo-selectable");
+    expect(screen.queryByRole("button", { name: "Copy this error" })).toBeNull();
   });
 
   it("a stage held for files two stages changed says what to do, and only that one (#1944)", () => {
@@ -740,6 +760,37 @@ describe("RunControlBar — the decision card (Atelier, refined, #1352 PR 8)", (
     fireEvent.click(within(stepper).getByLabelText("Increase"));
     expect(screen.getByRole("button", { name: /^Re-run · 55 turns$/ })).toBeInTheDocument();
     expect(alert.contains(screen.getByRole("button", { name: /^Re-run · 55 turns$/ }))).toBe(false);
+  });
+
+  it("a halt's sentence can be opened whole and copied, and its buttons are not announced (#1898)", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    const error = "npm error code ERESOLVE\n— stderr —\nnpm error peer sample-widget";
+    render(
+      <RunControlBar run={run("paused")} blockedStage={stage({ status: "failed", error, finishedAt: "2026-12-22T13:00:00Z" })} loopTargetRole={null} loopState={null} {...handlers()} />,
+    );
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("Code review npm error code ERESOLVE");
+    expect(within(alert).queryByRole("button")).toBeNull();
+    expect(within(alert).getByText(/ERESOLVE/)).toHaveClass("octo-selectable");
+    // The whole error, for "why this halted", can be selected too.
+    expect(screen.getByText((_, el) => el?.tagName === "PRE" && el.textContent === error)).toHaveClass("octo-selectable");
+    fireEvent.click(screen.getByRole("button", { name: "Copy this error" }));
+    expect(writeText.mock.calls[0][0]).toMatch(
+      /^npm error code ERESOLVE\n— stderr —\nnpm error peer sample-widget\n\nRun: t\nStage: Code review\nModel: m\nTime: 2026-12-2\d /,
+    );
+  });
+
+  it("a First build's halt shows its error the same way, outside the alert's buttons (#1898)", () => {
+    const firstBuild = { projectFiles: 3, onStepByStep: vi.fn(), onOpenFolder: vi.fn() };
+    render(
+      <RunControlBar run={run("paused")} firstBuild={firstBuild} blockedStage={stage({ status: "failed", error: "boom\nsecond line" })} loopTargetRole={null} loopState={null} {...handlers()} />,
+    );
+    const alert = screen.getByRole("alert");
+    expect(alert).not.toHaveTextContent("second line");
+    expect(within(alert).queryByRole("button")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Whole message" }));
+    expect(alert).toHaveTextContent("second line");
   });
 
   it("a gate is no alert at all", () => {

@@ -121,7 +121,7 @@ describe("backgroundProcessStore", () => {
 
     vi.mocked(ipc.stopBackgroundProcess).mockRejectedValueOnce(new Error("No background process `proc-1`"));
     await state().stop("t-1", "proc-1");
-    expect(state().errorByProc["t-1/proc-1"]).toBe("Couldn't stop it: Error: No background process `proc-1`");
+    expect(state().errorByProc["t-1/proc-1"]).toBe("Couldn't stop it: No background process `proc-1`");
     vi.mocked(ipc.stopBackgroundProcess).mockResolvedValueOnce(proc());
     await state().stop("t-1", "proc-1");
     expect(state().errorByProc["t-1/proc-1"]).toBe("It is still running: it didn't end when told to stop.");

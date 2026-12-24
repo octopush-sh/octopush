@@ -99,6 +99,7 @@ import { ConnectRows } from "./connect/ConnectRows";
 import { Fact } from "./genesis/Fact";
 import { ModeChoice, type ModeOption } from "./genesis/ModeChoice";
 import { GENESIS_ACTION_CLASS } from "./genesisStyles";
+import { errorText } from "../lib/statusReport";
 
 /** The icon of each way to begin. */
 const MODE_ICON: Record<GenesisMode, LucideIcon> = { own: Users, gates: Footprints, talk: MessageCircle };
@@ -313,7 +314,7 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, actions = n
       setChanging(false);
       return true;
     } catch (e) {
-      pushToast({ level: "error", title: "Couldn't save the key", body: String(e).split("\n")[0].replace(/^other: /, "") });
+      pushToast({ level: "error", title: "Couldn't save the key", body: errorText(e) });
       return false;
     } finally {
       setSavingKey(false);
@@ -333,7 +334,7 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, actions = n
         if (result.verdict === "unchecked") setNotice(SAVED_UNCHECKED);
       }
     } catch (e) {
-      pushToast({ level: "error", title: "Couldn't save the key", body: String(e).split("\n")[0].replace(/^other: /, "") });
+      pushToast({ level: "error", title: "Couldn't save the key", body: errorText(e) });
     } finally {
       setSavingKey(false);
     }

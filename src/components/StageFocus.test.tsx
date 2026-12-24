@@ -960,7 +960,7 @@ describe("StageFocus: a stage that ran beside another (#1944)", () => {
 
   it("names the files it and one beside it both changed", () => {
     render(<StageFocus stage={{ ...baseStage, status: "done", startedAt: "t", coWriters }} sameFiles={["src.rs was changed by both A and B."]} workspacePath="/tmp" />);
-    expect(screen.getByText("src.rs was changed by both A and B.")).toHaveClass("text-octo-warning");
+    expect(screen.getByText("src.rs was changed by both A and B.")).toHaveClass("text-octo-warning", "octo-selectable", "line-clamp-(--lines)");
   });
 
   it("says it of the attempt on screen: an archived one has its own record", async () => {
