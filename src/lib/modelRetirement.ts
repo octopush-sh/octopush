@@ -3,7 +3,7 @@
 // built on a retiring model keeps it until the provider starts refusing it;
 // the Direct launcher, Readiness and Routines say so within the last
 // RETIREMENT_NOTICE_DAYS and after. Nothing is ever switched for the user.
-import { ipc, type ModelRetirement, type PipelineStage, type PipelineWithStages, type ReadinessCheck, type Routine } from "./ipc";
+import { ipc, type ModelPlatform, type ModelRetirement, type PipelineStage, type PipelineWithStages, type ReadinessCheck, type Routine } from "./ipc";
 
 export const RETIREMENT_NOTICE_DAYS = 30;
 
@@ -44,13 +44,71 @@ export function retirementDay(retires: string, now: Date): string {
   return day.y === now.getUTCFullYear() ? short : `${short}, ${day.y}`;
 }
 
+const PLATFORM_NAMES: Record<ModelPlatform, string | null> = { firstParty: null, bedrock: "Bedrock", vertex: "Vertex" };
+
+/** "Bedrock" or "Vertex" for a partner platform's id; null for the Claude API. */
+export function platformName(r: Pick<ModelRetirement, "platform">): string | null {
+  return PLATFORM_NAMES[r.platform] ?? null;
+}
+
+/** One model on one platform: Opus 4.1 retires on Bedrock and on Vertex on
+ *  different days, so the two never fold into one notice. */
+export function retirementKey(r: Pick<ModelRetirement, "platform" | "label">): string {
+  return `${r.platform}:${r.label}`;
+}
+
 /** "Sonnet 4.5 retires Nov 30, so a stage on it will fail from then on." /
- *  "Sonnet 4.5 retired Nov 30, so a stage on it will fail." */
+ *  "Sonnet 4.5 retired Nov 30, so a stage on it will fail." On a partner
+ *  platform the line names it: "Opus 4.1 retired on Vertex on Sep 14, …". */
 export function retirementLine(r: ModelRetirement, phase: RetirementPhase, now: Date, subject: string): string {
   const day = retirementDay(r.retires, now);
+  const platform = platformName(r);
+  const when = platform ? `on ${platform} on ${day}` : day;
   return phase.kind === "retired"
-    ? `${r.label} retired ${day}, so ${subject} will fail.`
-    : `${r.label} retires ${day}, so ${subject} will fail from then on.`;
+    ? `${r.label} retired ${when}, so ${subject} will fail.`
+    : `${r.label} retires ${when}, so ${subject} will fail from then on.`;
+}
+
+/** What a partner-platform notice asks instead of a switch: a model on the
+ *  same platform, picked by the user. Octopush never changes the provider. */
+export function samePlatformAsk(r: ModelRetirement, subject: string): string {
+  const platform = platformName(r) ?? "the same provider";
+  return `Pick another model on ${platform} for ${subject} in the crew builder; Octopush won't move it to another provider.`;
+}
+
+/** A notice that holds the launcher's Begin back: a partner-platform model
+ *  past its date. Its id can only be served by that platform, which refuses
+ *  it, so the run would fail. A first-party id may also name a gateway's
+ *  model, which keeps its own schedule, so its notice only warns. */
+export function blockingRetirement(notices: RetirementNotice[]): RetirementNotice | null {
+  return notices.find((n) => n.phase.kind === "retired" && n.retirement.platform !== "firstParty") ?? null;
+}
+
+/** The halts a retired model can't explain: Octopush or Claude Code named
+ *  their cause, and the retirement line would hide it. */
+const NAMED_HALT = /\(halt: |\(terminal_reason: |\(plan_limit\)|error_max_turns|error_max_budget_usd/;
+
+/** The cause of a failed stage whose attempt ran on a model past its date:
+ *  "Opus 4.1 retired on Vertex on Sep 14", with what to do. Null when the
+ *  model hasn't retired, or the error names another cause. */
+export function retiredStageCause(
+  stage: { agentModel: string; escalateModel?: string | null; escalated?: boolean; error?: string | null },
+  table: ModelRetirement[],
+  now: Date,
+): { title: string; remedy: string } | null {
+  if (stage.error && NAMED_HALT.test(stage.error)) return null;
+  const model = stage.escalated && stage.escalateModel ? stage.escalateModel : stage.agentModel;
+  const r = table.find((t) => t.model === model);
+  if (!r || retirementPhase(r.retires, now)?.kind !== "retired") return null;
+  const platform = platformName(r);
+  const day = retirementDay(r.retires, now);
+  const again = `${platform ?? "The provider"} refuses requests to it, so a retry fails the same way.`;
+  return {
+    title: `ran on ${r.label}, which retired ${platform ? `on ${platform} on ${day}` : day}`,
+    remedy: r.replacementLabel
+      ? `${again} Abort this run, switch the crew to ${r.replacementLabel} from the Direct launcher, and begin it again.`
+      : `${again} Abort this run, pick another model on ${platform} for this stage in the crew builder, and begin it again. Octopush won't move it to another provider.`,
+  };
 }
 
 /** A retiring model a crew uses, folded over its dated and undated ids. */
@@ -82,17 +140,18 @@ export function crewRetirements(
   now: Date,
   overrides: Record<number, string> = {},
 ): RetirementNotice[] {
-  const byLabel = new Map<string, RetirementNotice>();
+  const byKey = new Map<string, RetirementNotice>();
   for (const r of table) {
     const phase = retirementPhase(r.retires, now);
     if (!phase) continue;
-    const ids = new Set([...(byLabel.get(r.label)?.ids ?? []), r.model]);
+    const key = retirementKey(r);
+    const ids = new Set([...(byKey.get(key)?.ids ?? []), r.model]);
     const stagesOn = stages.filter((s) => stageModels(s, overrides).some((m) => ids.has(m))).length;
     if (stagesOn === 0) continue;
-    byLabel.set(r.label, { retirement: r, phase, ids: [...ids], stages: stagesOn });
+    byKey.set(key, { retirement: r, phase, ids: [...ids], stages: stagesOn });
   }
   const order = (n: RetirementNotice) => (n.phase.kind === "retired" ? -1 : n.phase.daysLeft);
-  return [...byLabel.values()].sort((a, b) => order(a) - order(b));
+  return [...byKey.values()].sort((a, b) => order(a) - order(b));
 }
 
 /** A Routine's saved per-position model overrides (`[[position, model], …]`
@@ -166,8 +225,11 @@ const capitalize = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 function routineOnlyFixes(n: RoutineRetirementNotice, who: string): string[] {
   const out: string[] = [];
   if (n.viaCrew && n.builtinCrew) {
+    const replacement = n.retirement.replacementLabel;
     out.push(
-      `${n.crewName} is a built-in crew: switching it to ${n.retirement.replacementLabel} from the Direct launcher saves a copy, ${n.crewName} (custom), and ${who} keeps the built-in one until you edit it to use the copy.`,
+      replacement
+        ? `${n.crewName} is a built-in crew: switching it to ${replacement} from the Direct launcher saves a copy, ${n.crewName} (custom), and ${who} keeps the built-in one until you edit it to use the copy.`
+        : `${n.crewName} is a built-in crew: save a copy on another model on ${platformName(n.retirement) ?? "the same provider"}, and edit ${who} to use the copy.`,
     );
   }
   if (n.viaOverride) {
@@ -180,8 +242,13 @@ function routineOnlyFixes(n: RoutineRetirementNotice, who: string): string[] {
 
 /** The Routines row tooltip: each action the app offers that fixes it. */
 export function routineRetirementFix(n: RoutineRetirementNotice, who = "this routine"): string {
+  const replacement = n.retirement.replacementLabel;
   const crewSwitch = n.viaCrew && !n.builtinCrew
-    ? [`Switch ${who}'s crew, ${n.crewName}, to ${n.retirement.replacementLabel} from the Direct launcher.`]
+    ? [
+        replacement
+          ? `Switch ${who}'s crew, ${n.crewName}, to ${replacement} from the Direct launcher.`
+          : samePlatformAsk(n.retirement, `${who}'s crew, ${n.crewName},`),
+      ]
     : [];
   return capitalize([...crewSwitch, ...routineOnlyFixes(n, who)].join(" "));
 }
@@ -211,8 +278,9 @@ export function readinessRetirementCheck(
   type Hit = { notice: RetirementNotice; crews: string[]; routines: OnRoutine[] };
   const hits = new Map<string, Hit>();
   const hit = (n: RetirementNotice) => {
-    const h = hits.get(n.retirement.label) ?? { notice: n, crews: [], routines: [] };
-    hits.set(n.retirement.label, h);
+    const key = retirementKey(n.retirement);
+    const h = hits.get(key) ?? { notice: n, crews: [], routines: [] };
+    hits.set(key, h);
     return h;
   };
   for (const p of pipelines) {
@@ -232,16 +300,23 @@ export function readinessRetirementCheck(
   // The launcher switch fixes the crews, and the Routines that only inherit
   // a custom crew's model; builtin-crew and override Routines need more.
   const fixes: string[] = [];
-  if (crews.length) fixes.push(`Switch each crew to ${notice.retirement.replacementLabel} from the Direct launcher.`);
+  if (crews.length) {
+    const replacement = notice.retirement.replacementLabel;
+    fixes.push(
+      replacement
+        ? `Switch each crew to ${replacement} from the Direct launcher.`
+        : samePlatformAsk(notice.retirement, crews.length === 1 ? "its stages" : "each crew's stages"),
+    );
+  }
   const following = onRoutines.filter((r) => !r.notice.viaOverride && !r.notice.builtinCrew).map((r) => `Routine ${r.name}`);
   if (following.length) fixes.push(`${following.join(", ")} ${following.length === 1 ? "follows its crew" : "follow their crews"}.`);
   for (const r of onRoutines) fixes.push(...routineOnlyFixes(r.notice, `Routine ${r.name}`));
-  const more = hits.size > 1 ? ` ${plural(hits.size - 1, "more model")} also retire.` : "";
+  const more = hits.size > 1 ? ` ${plural(hits.size - 1, "more model")} also ${hits.size === 2 ? "retires" : "retire"}.` : "";
   return {
     id: "models",
     label: "Crew models",
     status: notice.phase.kind === "retired" ? "fail" : "warn",
-    value: `${notice.retirement.label} · ${notice.phase.kind === "retired" ? "retired" : "retires"} ${retirementDay(notice.retirement.retires, now)}`,
+    value: `${notice.retirement.label}${platformName(notice.retirement) ? ` on ${platformName(notice.retirement)}` : ""} · ${notice.phase.kind === "retired" ? "retired" : "retires"} ${retirementDay(notice.retirement.retires, now)}`,
     fix: `${retirementLine(notice.retirement, notice.phase, now, `${subjects} on it`)} ${names}. ${fixes.join(" ")}${more}`,
     command: null,
     timedOut: false,
