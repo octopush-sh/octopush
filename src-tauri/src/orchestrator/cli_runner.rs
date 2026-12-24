@@ -2842,6 +2842,119 @@ pub fn turn_off_inner_sandbox(dialect: CliDialect, exec_isolation: &str, args: &
     true
 }
 
+/// The first Claude Code release with `sandbox.network.allowLocalPorts`
+/// (#1768): the localhost ports its own Bash sandbox lets a command connect
+/// to on macOS. The settings reference doesn't list the key yet; its value
+/// shape was recorded on 2.1.358 (`tests/fixtures/claude-code/2.1.358/`).
+/// Before this release the key isn't one Claude Code knows.
+pub const ALLOW_LOCAL_PORTS_FLOOR: &str = "2.1.352";
+
+/// What [`open_workspace_ports`] did to a stage's `--settings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalPorts {
+    /// Nothing to do: a Codex stage, a stage the Seatbelt profile wraps
+    /// (Claude Code's sandbox is off there), Claude Code's sandbox not on in
+    /// the user's settings, or a workspace with no port block.
+    NotNeeded,
+    /// `sandbox.network.allowLocalPorts` now lists the block's ports.
+    Opened(crate::workspace_ports::PortBlock),
+    /// Claude Code is older than [`ALLOW_LOCAL_PORTS_FLOOR`], or its version
+    /// is unknown: nothing changed, and the journal says so once.
+    TooOld(crate::workspace_ports::PortBlock),
+}
+
+/// Whether Claude Code's own Bash sandbox is on for a stage, from the
+/// settings documents that set it, highest precedence first: the first one
+/// whose `sandbox.enabled` is a boolean decides; off when none is. Pure.
+pub(crate) fn inner_sandbox_on(settings: &[Value]) -> bool {
+    settings
+        .iter()
+        .find_map(|doc| doc.pointer("/sandbox/enabled").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+/// The ports a workspace's block holds, as the whole numbers
+/// `sandbox.network.allowLocalPorts` takes (an array of integers from 1 to
+/// 65535; a range string or a single number makes Claude Code refuse the
+/// whole settings value). Ports outside that range are left out. Pure.
+pub fn allow_local_ports_value(block: crate::workspace_ports::PortBlock) -> Value {
+    Value::Array(
+        (0..block.count)
+            .filter_map(|i| block.base.checked_add(i))
+            .filter(|p| *p >= 1)
+            .map(|p| Value::from(p as u64))
+            .collect(),
+    )
+}
+
+/// For a Claude stage outside Octopush's sandbox (effective `exec_isolation`
+/// not `sandbox`) whose user turned Claude Code's own Bash sandbox on
+/// (`sandbox_on`, [`inner_sandbox_on`]), merge
+/// `"sandbox":{"network":{"allowLocalPorts":[…]}}` with the workspace's port
+/// block into the `--settings` value (fresh or resumed argv), keeping any
+/// `sandbox` keys already there. The stage's tests can then reach the dev
+/// server its own workspace serves, and no other workspace's. Never sets
+/// `allowLocalBinding`, which would open every port. Only from Claude Code
+/// [`ALLOW_LOCAL_PORTS_FLOOR`] on (`cli_version`; an unknown version is not
+/// trusted): older ones get nothing. Pure.
+pub fn open_workspace_ports(
+    dialect: CliDialect,
+    exec_isolation: &str,
+    sandbox_on: bool,
+    cli_version: Option<&str>,
+    ports: Option<crate::workspace_ports::PortBlock>,
+    args: &mut [String],
+) -> LocalPorts {
+    let Some(block) = ports else { return LocalPorts::NotNeeded };
+    if dialect != CliDialect::Claude || exec_isolation == "sandbox" || !sandbox_on {
+        return LocalPorts::NotNeeded;
+    }
+    if !cli_version.is_some_and(|v| crate::agent_adapter::version_at_least(v, ALLOW_LOCAL_PORTS_FLOOR)) {
+        return LocalPorts::TooOld(block);
+    }
+    let Some(i) = args.iter().position(|a| a == "--settings").filter(|i| i + 1 < args.len()) else {
+        return LocalPorts::NotNeeded;
+    };
+    let Ok(mut v) = serde_json::from_str::<Value>(&args[i + 1]) else {
+        return LocalPorts::NotNeeded;
+    };
+    let Some(map) = v.as_object_mut() else {
+        return LocalPorts::NotNeeded;
+    };
+    let sandbox = map.entry("sandbox").or_insert_with(|| serde_json::json!({}));
+    let Some(sandbox) = sandbox.as_object_mut() else {
+        return LocalPorts::NotNeeded;
+    };
+    let network = sandbox.entry("network").or_insert_with(|| serde_json::json!({}));
+    let Some(network) = network.as_object_mut() else {
+        return LocalPorts::NotNeeded;
+    };
+    network.insert("allowLocalPorts".to_string(), allow_local_ports_value(block));
+    args[i + 1] = v.to_string();
+    LocalPorts::Opened(block)
+}
+
+/// The launch line's note on a stage whose Claude Code sandbox may reach its
+/// workspace's ports ([`LocalPorts::Opened`]).
+pub fn local_ports_label(block: crate::workspace_ports::PortBlock) -> String {
+    format!(
+        "Claude Code's own Bash sandbox may reach this workspace's ports {}–{}, and no other workspace's",
+        block.base,
+        block.base + block.count - 1
+    )
+}
+
+/// The journal notice, once per stage, on a stage whose Claude Code is too
+/// old to open its workspace's ports ([`LocalPorts::TooOld`]).
+pub fn local_ports_too_old_notice(block: crate::workspace_ports::PortBlock) -> String {
+    format!(
+        "Claude Code's own Bash sandbox is on, and before Claude Code {ALLOW_LOCAL_PORTS_FLOOR} it can't let this \
+         stage's commands reach this workspace's ports ({}–{}): its tests can't reach a server there. Update Claude Code.",
+        block.base,
+        block.base + block.count - 1
+    )
+}
+
 /// The launch line's note on a Claude stage of a mission that ships nothing,
 /// which runs behind the ship-nothing guard (`ship_guard`, #1275).
 pub const SHIP_GUARD_LABEL: &str =
@@ -3235,6 +3348,19 @@ pub fn effort_applies(substrate: &str, model: &str) -> bool {
     }
 }
 
+/// The first Codex whose `codex exec` and `codex exec resume` list
+/// `--effort <LEVEL>` (`tests/fixtures/codex/0.180.0/`). It warns that
+/// `-c model_reasoning_effort` is deprecated in favour of the flag, and
+/// 0.175.0–0.179.0 refuse the flag (`unexpected argument '--effort' found`).
+pub const CODEX_EFFORT_FLAG_SINCE: &str = "0.180.0";
+
+/// Whether a Codex stage passes its effort as `--effort`: only on a known
+/// version from [`CODEX_EFFORT_FLAG_SINCE`]. An unknown version keeps the
+/// `-c` override, which every recorded version accepts. Pure.
+pub fn codex_takes_effort_flag(codex_version: Option<&str>) -> bool {
+    codex_version.is_some_and(|v| crate::agent_adapter::version_at_least(v, CODEX_EFFORT_FLAG_SINCE))
+}
+
 /// The reasoning levels Codex advertises per model, from its bundled catalog
 /// (`supported_reasoning_levels` in openai/codex
 /// `codex-rs/models-manager/models.json`; the commit is in the file's
@@ -3560,8 +3686,9 @@ impl CliDialect {
 
     /// True when the stage's reasoning effort reaches this CLI. Claude Code
     /// takes `--effort <level>` (low/medium/high/xhigh/max, the same tokens as
-    /// [`crate::providers::Effort`]); Codex takes the one-off config override
-    /// `-c model_reasoning_effort="<level>"`, which beats its config file.
+    /// [`crate::providers::Effort`]); Codex takes `--effort <level>` from
+    /// 0.180.0, and the one-off config override
+    /// `-c model_reasoning_effort="<level>"` before it; both beat its config file.
     pub fn takes_effort(&self) -> bool {
         matches!(self, CliDialect::Claude | CliDialect::Codex)
     }
@@ -3597,23 +3724,45 @@ impl CliDialect {
         })
     }
 
-    /// The effort flags for a stage with an effort — Claude Code's
-    /// `--effort <level>`, Codex's `-c model_reasoning_effort="<level>"` —
-    /// empty otherwise (the CLI keeps its per-model default). See
-    /// [`CliDialect::push_effort_args`] for where they go.
+    /// [`CliDialect::effort_args_for`] when the Codex version isn't known.
     pub fn effort_args(&self, model: &str, effort: Option<crate::providers::Effort>) -> Vec<String> {
+        self.effort_args_for(model, effort, None)
+    }
+
+    /// The effort flags for a stage with an effort — Claude Code's
+    /// `--effort <level>`; Codex's `--effort <level>` from
+    /// [`CODEX_EFFORT_FLAG_SINCE`], `-c model_reasoning_effort="<level>"` on
+    /// an older or unknown `codex_version` (every version takes it) — empty
+    /// otherwise (the CLI keeps its per-model default). See
+    /// [`CliDialect::push_effort_args`] for where they go.
+    pub fn effort_args_for(
+        &self,
+        model: &str,
+        effort: Option<crate::providers::Effort>,
+        codex_version: Option<&str>,
+    ) -> Vec<String> {
         match (self, self.effort_level(model, effort)) {
             (CliDialect::Claude, Some(l)) => vec!["--effort".to_string(), l.to_string()],
+            (CliDialect::Codex, Some(l)) if codex_takes_effort_flag(codex_version) => {
+                vec!["--effort".to_string(), l.to_string()]
+            }
             (CliDialect::Codex, Some(l)) => vec!["-c".to_string(), format!("model_reasoning_effort=\"{l}\"")],
             (_, None) => Vec::new(),
         }
     }
 
-    /// Adds [`CliDialect::effort_args`] to a built argv: appended on Claude
-    /// Code (fresh and resumed runs alike), and on Codex placed before the
-    /// trailing `-` so the stdin-prompt marker stays the last argument.
-    pub fn push_effort_args(&self, args: &mut Vec<String>, model: &str, effort: Option<crate::providers::Effort>) {
-        self.push_flags(args, self.effort_args(model, effort));
+    /// Adds [`CliDialect::effort_args_for`] to a built argv: appended on
+    /// Claude Code (fresh and resumed runs alike), and on Codex placed before
+    /// the trailing `-` so the stdin-prompt marker stays the last argument
+    /// (`codex exec resume` lists `--effort` and `-c` alike).
+    pub fn push_effort_args(
+        &self,
+        args: &mut Vec<String>,
+        model: &str,
+        effort: Option<crate::providers::Effort>,
+        codex_version: Option<&str>,
+    ) {
+        self.push_flags(args, self.effort_args_for(model, effort, codex_version));
     }
 
     /// Append `flags` to the argv, before Codex's trailing `-` (the prompt on
@@ -3996,10 +4145,33 @@ pub(crate) fn codex_usage_from_event(v: &Value) -> Option<(Option<String>, CliUs
     ))
 }
 
+/// How Codex (0.176.0+) starts its stderr, exit 1 and before any JSON event,
+/// when it has neither a sign-in nor an API key: ``Error: Not logged in. Run
+/// `codex login` or set CODEX_API_KEY.`` (`tests/fixtures/codex/0.180.0/`).
+const CODEX_NOT_LOGGED_IN: &str = "Error: Not logged in.";
+
+/// The marker line in the error of a Codex stage that stopped because Codex
+/// isn't signed in ([`is_codex_signed_out`]).
+pub const CODEX_SIGNED_OUT: &str = "(halt: codex_signed_out)";
+
+/// The first line of such a stop: what the journal and the run bar show.
+pub const CODEX_SIGNED_OUT_LINE: &str = "Codex isn't signed in: run `codex login` or set CODEX_API_KEY, then re-run the stage.";
+
+/// True when a stage error is a Codex stage stopped by a missing sign-in.
+pub fn is_codex_signed_out(error: &str) -> bool {
+    error.lines().any(|l| l == CODEX_SIGNED_OUT)
+}
+
+/// Whether Codex's stderr says it isn't signed in ([`CODEX_NOT_LOGGED_IN`]). Pure.
+pub(crate) fn codex_not_logged_in(stderr: &str) -> bool {
+    stderr.lines().any(|l| l.trim_start().starts_with(CODEX_NOT_LOGGED_IN))
+}
+
 /// Assemble a Codex stage outcome from the accumulated stream: the last
 /// assistant message is the artifact; `turn.failed`/`error` (or a bad exit
-/// with no message) is a failure. Usage is the deduped stream sum, priced
-/// through the catalog (codex reports no USD).
+/// with no message) is a failure, read as a missing sign-in when Codex's
+/// stderr says so ([`CODEX_SIGNED_OUT_LINE`]). Usage is the deduped stream
+/// sum, priced through the catalog (codex reports no USD).
 pub(crate) fn build_codex_outcome(
     accum: &CodexAccum,
     usage: CliUsage,
@@ -4023,6 +4195,8 @@ pub(crate) fn build_codex_outcome(
             (Some(limit), Some(said)) => {
                 format!("{}\n{SPEND_LIMIT_MARKER}\ncodex error — {said}", spend_limit_message(limit))
             }
+            // Codex's own words follow in the stderr tail.
+            (None, None) if codex_not_logged_in(stderr_text) => format!("{CODEX_SIGNED_OUT_LINE}\n{CODEX_SIGNED_OUT}"),
             _ => accum.error.clone().unwrap_or_else(|| "codex exited with an error".to_string()),
         };
         if let Some(m) = accum.final_message.as_deref().filter(|m| !m.trim().is_empty()) {
@@ -4664,10 +4838,22 @@ pub(crate) fn retry_watchdog_on(process: Option<&str>, settings: &[Value]) -> bo
 }
 
 /// [`retry_watchdog_on`] for a stage in `workspace`: the login-shell or app
-/// env ([`stage_env_value`]), then the managed settings files, the
+/// env ([`stage_env_value`]), then its settings ([`stage_settings_docs`]).
+pub(crate) fn stage_retry_watchdog(workspace: &std::path::Path) -> bool {
+    retry_watchdog_on(stage_env_value(RETRY_WATCHDOG_ENV).as_deref(), &stage_settings_docs(workspace))
+}
+
+/// [`inner_sandbox_on`] for a stage in `workspace`, from the same settings
+/// documents as [`stage_retry_watchdog`] (#1768).
+pub(crate) fn stage_inner_sandbox_on(workspace: &std::path::Path) -> bool {
+    inner_sandbox_on(&stage_settings_docs(workspace))
+}
+
+/// The Claude Code settings documents a stage in `workspace` runs under,
+/// highest precedence first: the managed settings files merged, the
 /// worktree's `.claude/settings.local.json` and `.claude/settings.json`, and
 /// the user's settings. A file that is missing or doesn't read is skipped.
-pub(crate) fn stage_retry_watchdog(workspace: &std::path::Path) -> bool {
+fn stage_settings_docs(workspace: &std::path::Path) -> Vec<Value> {
     use crate::otel_run_cost::{read_settings_file, user_settings_path, SettingsFile};
     let mut docs: Vec<Value> = crate::agent_adapter::merge_managed_files(&crate::agent_adapter::read_managed_settings_files(
         std::path::Path::new(crate::agent_adapter::MANAGED_SETTINGS_DIR),
@@ -4684,7 +4870,7 @@ pub(crate) fn stage_retry_watchdog(workspace: &std::path::Path) -> bool {
             docs.push(doc);
         }
     }
-    retry_watchdog_on(stage_env_value(RETRY_WATCHDOG_ENV).as_deref(), &docs)
+    docs
 }
 
 /// The stage error for an idle stall, after the CLI's name: "timed out — no
@@ -5113,8 +5299,9 @@ impl CliRunner {
             None
         };
         let old_cli = cli_version.as_ref().is_some_and(|v| v.below_floor);
-        // Codex: only named on the launch line (`codex --version`, cached the
-        // same way); the Readiness card says when it lacks a sandbox fix.
+        // Codex: named on the launch line (`codex --version`, cached the same
+        // way) and picks how the effort is passed (`codex_takes_effort_flag`);
+        // the Readiness card says when it lacks a sandbox fix.
         let codex_version = if dialect == CliDialect::Codex {
             tokio::task::spawn_blocking(crate::agent_adapter::codex_cli_version).await.ok().flatten()
         } else {
@@ -5167,6 +5354,22 @@ impl CliRunner {
         // readonly mission's forced sandbox too) turns Claude Code's own Bash
         // sandbox off: it can't nest in the profile.
         let inner_sandbox_off = turn_off_inner_sandbox(dialect, &ctx.exec_isolation, &mut args);
+        // Every other Claude stage under the user's own Claude Code sandbox
+        // may reach its workspace's ports, and only those (#1768).
+        let sandbox_on = if dialect == CliDialect::Claude && ctx.exec_isolation != "sandbox" && ctx.ports.is_some() {
+            let ws = ctx.workspace_path.clone();
+            tokio::task::spawn_blocking(move || stage_inner_sandbox_on(&ws)).await.unwrap_or(false)
+        } else {
+            false
+        };
+        let local_ports = open_workspace_ports(
+            dialect,
+            &ctx.exec_isolation,
+            sandbox_on,
+            cli_version.as_ref().and_then(|v| v.version.as_deref()),
+            ctx.ports,
+            &mut args,
+        );
         // The project's "Don't run skill shell commands in crews"; the launch
         // line records it in the run journal.
         let skill_shell_off = disable_skill_shell(dialect, ctx.skill_shell_off, &mut args);
@@ -5212,7 +5415,7 @@ impl CliRunner {
             CliDialect::Codex => None,
         };
         args.extend(max_budget_args(budget_cap));
-        dialect.push_effort_args(&mut args, &stage.agent_model, effort);
+        dialect.push_effort_args(&mut args, &stage.agent_model, effort, codex_version.as_deref());
         // A Codex writer in Codex's own sandbox can't write `~/.npm` or
         // `~/.cargo`: its build caches go to its own root, made writable.
         let mut cache_env: Vec<(String, String)> = Vec::new();
@@ -5396,6 +5599,9 @@ impl CliRunner {
                 emitter.notice(&note);
             }
         }
+        if let (LocalPorts::TooOld(block), false) = (local_ports, resuming) {
+            emitter.notice(&local_ports_too_old_notice(block));
+        }
         if let (Some(e), true) = (stage.effort, old_cli) {
             emitter.notice(&format!(
                 "This stage's {} effort is not passed to the older Claude Code; it runs at the CLI's default effort.",
@@ -5429,7 +5635,7 @@ impl CliRunner {
         // Counted as the workspace's while it runs, so its listeners are found (#1594).
         let _stage_pid = crate::workspace_ports::track_stage(child.id(), &ctx.workspace_path);
         emitter.notice(&format!(
-            "launching {} · {}{}{}{}{}{}{}{}{}{}{}{}",
+            "launching {} · {}{}{}{}{}{}{}{}{}{}{}{}{}",
             dialect.binary(),
             stage.agent_model,
             dialect.effort_level(&stage.agent_model, effort).map(|e| format!(" · {e} effort")).unwrap_or_default(),
@@ -5442,6 +5648,10 @@ impl CliRunner {
                 .map(|s| format!(" · {s}"))
                 .unwrap_or_default(),
             if inner_sandbox_off { format!(" · {INNER_SANDBOX_OFF_LABEL}") } else { String::new() },
+            match local_ports {
+                LocalPorts::Opened(block) => format!(" · {}", local_ports_label(block)),
+                _ => String::new(),
+            },
             if skill_shell_off { format!(" · {SKILL_SHELL_OFF_LABEL}") } else { String::new() },
             if guarded { format!(" · {SHIP_GUARD_LABEL}") } else { String::new() },
             if resuming { " · resuming session" } else { "" },
@@ -5956,10 +6166,10 @@ pub fn codex_resume_skip_reason(exec_resume_supported: bool, baseline_known: boo
 ///   stderr), an argument error, or a `turn.failed` on the first request
 ///   (e.g. the resumed history no longer fits the context window).
 /// A failure after an assistant message is the stage's own outcome, and so
-/// is an OpenAI spend limit: it belongs to the account, not the session, so a
-/// fresh run would meet it too. Pure.
+/// is an OpenAI spend limit or Codex's "Not logged in": they belong to the
+/// account, not the session, so a fresh run would meet them too. Pure.
 pub(crate) fn codex_resume_failure(requested: &str, accum: &CodexAccum, failed: bool, stderr: &str) -> Option<String> {
-    if accum.spend_limit.is_some() {
+    if accum.spend_limit.is_some() || (failed && accum.error.is_none() && codex_not_logged_in(stderr)) {
         return None;
     }
     if let Some(got) = accum.session_id.as_deref().filter(|got| *got != requested) {

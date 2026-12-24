@@ -41,6 +41,7 @@ const acknowledgeHooksMock = vi.hoisted(() => vi.fn());
 const repoCrewsMock = vi.hoisted(() => vi.fn());
 const readRepoCrewMock = vi.hoisted(() => vi.fn());
 const planResumeDefaultMock = vi.hoisted(() => vi.fn());
+const retirementsMock = vi.hoisted(() => vi.fn());
 vi.mock("../lib/ipc", async (importOriginal) => {
   const actual = await importOriginal<any>();
   return {
@@ -49,7 +50,7 @@ vi.mock("../lib/ipc", async (importOriginal) => {
       ...actual.ipc, estimateRunCost: estimateMock, claudeCliVersion: cliVersionMock, claudeModelFloorNote: floorNoteMock, claudeKnownBadNote: knownBadMock, claudeHomeInstructionsNote: homeInstructionsMock, codexTrustNote: codexTrustMock, repoHooksNotice: repoHooksMock,
       skillShellOff: skillShellOffMock, setSkillShellOff: setSkillShellOffMock, acknowledgeRepoHooks: acknowledgeHooksMock,
       listRepoCrews: repoCrewsMock, readRepoCrew: readRepoCrewMock,
-      planAutoResumeDefault: planResumeDefaultMock,
+      planAutoResumeDefault: planResumeDefaultMock, modelRetirements: retirementsMock,
     },
   };
 });
@@ -100,6 +101,8 @@ beforeEach(() => {
   acknowledgeHooksMock.mockResolvedValue(undefined);
   planResumeDefaultMock.mockReset();
   planResumeDefaultMock.mockResolvedValue(true);
+  retirementsMock.mockReset();
+  retirementsMock.mockResolvedValue([]);
   storeState.setPlanAutoResume.mockReset();
   storeState.setPlanAutoResume.mockResolvedValue(undefined);
 });
@@ -1198,6 +1201,28 @@ describe("PipelineSetup, Atelier refined (#1352 PR 7)", () => {
   it("says every reason Begin can't be used in the line under the card", () => {
     render0("");
     expect(screen.getByText("Write the brief first")).toBeInTheDocument();
+  });
+
+  it("holds Begin back while a stage runs on a Vertex model past its retirement date", async () => {
+    // A fixed past date on Vertex (Claude Code 2.1.353's changelog): retired
+    // whenever this test runs.
+    const vertex = "claude-opus-4-1@20250805";
+    retirementsMock.mockImplementation(async (models: string[]) =>
+      models.filter((m) => m === vertex).map((model) => ({
+        model, label: "Opus 4.1", platform: "vertex", retires: "2026-09-14", replacement: null, replacementLabel: null,
+      })),
+    );
+    storeState.pipelines = [{ ...PIPE, stages: PIPE.stages.map((s, i) => (i === 1 ? { ...s, agentModel: vertex } : s)) }];
+    const onBegin = vi.fn();
+    render0("build it", onBegin);
+    const reason = "Opus 4.1 retired on Vertex: pick another model there for its stages";
+    const begin = screen.getByRole("button", { name: "Begin the run" });
+    await waitFor(() => expect(begin).toHaveAttribute("title", reason));
+    expect(begin).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByText(reason)).toBeInTheDocument();
+    expect(await screen.findByTestId("launcher-model-retirement")).toHaveAttribute("data-phase", "retired");
+    fireEvent.keyDown(screen.getByLabelText("The brief"), { key: "Enter", metaKey: true });
+    expect(onBegin).not.toHaveBeenCalled();
   });
 
   it("keeps the arrow keys to the tickets: the pencil and a ticket's menu keep theirs", async () => {

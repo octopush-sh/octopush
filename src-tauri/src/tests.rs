@@ -6862,6 +6862,48 @@ mod orchestrator_tests {
         assert!(orch_for(&db).try_escalate(&run, &stage).unwrap());
     }
 
+    /// A Codex stage stopped because Codex isn't signed in: the recorded
+    /// `codex/0.180.0` stderr through the real outcome, with no stream.
+    struct CodexSignedOutRunner {
+        calls: Arc<Mutex<usize>>,
+    }
+    #[async_trait::async_trait]
+    impl AgentRunner for CodexSignedOutRunner {
+        async fn run(
+            &self,
+            stage: &StageSpec,
+            _input: &StageInput,
+            _ctx: &StageContext,
+        ) -> crate::error::AppResult<StageOutcome> {
+            use crate::orchestrator::cli_runner::{build_codex_outcome, CliUsage, CodexAccum};
+            *self.calls.lock() += 1;
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/codex/0.180.0/config/approval_policy.stderr");
+            let stderr = std::fs::read_to_string(path).unwrap();
+            Ok(build_codex_outcome(&CodexAccum::default(), CliUsage::default(), false, ArtifactKind::Diff, &stage.agent_model, &stderr))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_signed_out_codex_stage_halts_once_and_never_escalates() {
+        // A Codex stage with a model escalation: a stronger model meets the
+        // same missing sign-in, so the run stops after one attempt.
+        let (db, run) = esc_run_on("cli", "gpt-5.5", None, Some("gpt-5.5-pro"), None);
+        let calls = Arc::new(Mutex::new(0));
+        let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let orch = Orchestrator::new_with_runner(
+            Arc::clone(&db), sink, Box::new(CodexSignedOutRunner { calls: Arc::clone(&calls) }));
+        let status = orch.run_to_pause(&run).await.unwrap();
+        assert_eq!(status, RunStatus::Paused);
+        assert_eq!(*calls.lock(), 1, "no escalation, no retry");
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert_eq!(stage.status, "failed");
+        assert!(!stage.escalated);
+        let err = stage.error.as_deref().unwrap();
+        assert!(crate::orchestrator::cli_runner::is_codex_signed_out(err), "{err}");
+        assert!(!orch.try_escalate(&run, &stage).unwrap(), "asked again, it still refuses");
+    }
+
     /// A Codex stage that stalled before any `turn.completed`, through the
     /// real stopped-stage path: `map` is the usage it streamed (none).
     struct CodexStalledRunner;
@@ -15937,6 +15979,121 @@ mod cli_args_tests {
         let mut same = codex.clone();
         assert!(!disable_skill_shell(CliDialect::Codex, true, &mut same));
         assert_eq!(same, codex);
+    }
+
+    #[test]
+    fn a_claude_stage_under_its_own_sandbox_may_reach_only_its_workspaces_ports() {
+        use crate::orchestrator::cli_runner::{
+            disable_skill_shell, local_ports_label, local_ports_too_old_notice, open_workspace_ports,
+            turn_off_inner_sandbox, CliDialect, CodexWriteScope, LocalPorts, ALLOW_LOCAL_PORTS_FLOOR,
+        };
+        use crate::orchestrator::sandbox::stage_isolation;
+        use crate::workspace_ports::PortBlock;
+        // #1768: outside Octopush's sandbox, with Claude Code's own sandbox on,
+        // a stage's settings list its workspace's ten ports, fresh and resumed.
+        let settings = |args: &[String]| -> serde_json::Value {
+            let at: Vec<usize> = args.iter().enumerate().filter(|(_, a)| *a == "--settings").map(|(i, _)| i).collect();
+            assert_eq!(at.len(), 1, "exactly one --settings: {args:?}");
+            serde_json::from_str(&args[at[0] + 1]).expect("--settings value is valid JSON")
+        };
+        let block = PortBlock::new(40020);
+        let ports: Vec<u64> = (40020..=40029).collect();
+        assert_eq!(ALLOW_LOCAL_PORTS_FLOOR, "2.1.352");
+        for mut args in [build_cli_args("m", "sys", 10, false), build_cli_args_resume("m", "sess", 10, true)] {
+            assert!(!turn_off_inner_sandbox(CliDialect::Claude, "none", &mut args));
+            let got = open_workspace_ports(CliDialect::Claude, "none", true, Some("2.1.352"), Some(block), &mut args);
+            assert_eq!(got, LocalPorts::Opened(block));
+            // Other keys merged after it keep it.
+            assert!(disable_skill_shell(CliDialect::Claude, true, &mut args));
+            let v = settings(&args);
+            assert_eq!(v["permissions"]["blockWritesOutsideWorkingDirectories"], serde_json::json!(true), "guards kept");
+            assert_eq!(v["sandbox"]["network"]["allowLocalPorts"], serde_json::json!(ports), "{args:?}");
+            assert!(v["sandbox"].get("enabled").is_none(), "the user's own choice stays theirs: {args:?}");
+            assert!(!args.iter().any(|a| a.contains("allowLocalBinding")), "never every port: {args:?}");
+        }
+        // A newer release and a pre-release of a newer one open them too.
+        for version in ["2.1.358", "2.2.0", "2.1.353-beta.1"] {
+            let mut args = build_cli_args("m", "sys", 10, false);
+            assert_eq!(open_workspace_ports(CliDialect::Claude, "none", true, Some(version), Some(block), &mut args), LocalPorts::Opened(block), "{version}");
+        }
+        // Keys already under `sandbox` are kept.
+        let mut args = build_cli_args("m", "sys", 10, false);
+        let at = args.iter().position(|a| a == "--settings").unwrap() + 1;
+        args[at] = r#"{"permissions":{},"sandbox":{"excludedCommands":["docker"],"network":{"allowUnixSockets":["/tmp/s"]}}}"#.into();
+        assert_eq!(open_workspace_ports(CliDialect::Claude, "none", true, Some("2.1.352"), Some(block), &mut args), LocalPorts::Opened(block));
+        let v = settings(&args);
+        assert_eq!(v["sandbox"]["excludedCommands"], serde_json::json!(["docker"]));
+        assert_eq!(v["sandbox"]["network"]["allowUnixSockets"], serde_json::json!(["/tmp/s"]));
+        assert_eq!(v["sandbox"]["network"]["allowLocalPorts"], serde_json::json!(ports));
+
+        // Older or unknown Claude Code: nothing changes, and the journal says so.
+        for version in [Some("2.1.351"), Some("2.1.340"), None] {
+            let mut args = build_cli_args("m", "sys", 10, false);
+            let before = args.clone();
+            assert_eq!(open_workspace_ports(CliDialect::Claude, "none", true, version, Some(block), &mut args), LocalPorts::TooOld(block), "{version:?}");
+            assert_eq!(args, before, "{version:?}");
+        }
+        assert_eq!(
+            local_ports_too_old_notice(block),
+            "Claude Code's own Bash sandbox is on, and before Claude Code 2.1.352 it can't let this stage's commands \
+             reach this workspace's ports (40020–40029): its tests can't reach a server there. Update Claude Code."
+        );
+        assert_eq!(
+            local_ports_label(block),
+            "Claude Code's own Bash sandbox may reach this workspace's ports 40020–40029, and no other workspace's"
+        );
+
+        // Nothing to do: Claude Code's sandbox off, no port block, Octopush's
+        // sandbox (which turns Claude Code's off), or a Codex stage.
+        let untouched = |dialect: CliDialect, exec: &str, on: bool, ports: Option<PortBlock>, mut args: Vec<String>| {
+            let before = args.clone();
+            assert_eq!(open_workspace_ports(dialect, exec, on, Some("2.1.358"), ports, &mut args), LocalPorts::NotNeeded, "{exec}/{on}");
+            assert_eq!(args, before);
+        };
+        untouched(CliDialect::Claude, "none", false, Some(block), build_cli_args("m", "sys", 10, false));
+        untouched(CliDialect::Claude, "none", true, None, build_cli_args("m", "sys", 10, false));
+        for (git, exec) in [("worktree", "sandbox"), ("readonly", "sandbox"), ("readonly", "none")] {
+            let iso = stage_isolation(git, exec, "/ws");
+            let mut args = build_cli_args("m", "sys", 10, false);
+            assert!(turn_off_inner_sandbox(CliDialect::Claude, &iso.exec_isolation, &mut args));
+            untouched(CliDialect::Claude, iso.exec_isolation.as_str(), true, Some(block), args);
+        }
+        let codex = CliDialect::Codex.argv("gpt-5", "sys", 10, false, CodexWriteScope::Workspace, "/ws");
+        untouched(CliDialect::Codex, "none", true, Some(block), codex);
+    }
+
+    #[test]
+    fn claude_codes_own_sandbox_is_on_where_the_highest_settings_say_so() {
+        use crate::orchestrator::cli_runner::{inner_sandbox_on, stage_inner_sandbox_on};
+        use serde_json::json;
+        assert!(!inner_sandbox_on(&[]), "off by default");
+        assert!(inner_sandbox_on(&[json!({ "sandbox": { "enabled": true } })]));
+        assert!(!inner_sandbox_on(&[json!({ "sandbox": { "enabled": false } }), json!({ "sandbox": { "enabled": true } })]));
+        assert!(inner_sandbox_on(&[json!({ "sandbox": {} }), json!({ "env": {} }), json!({ "sandbox": { "enabled": true } })]));
+        assert!(!inner_sandbox_on(&[json!({ "sandbox": { "enabled": "true" } })]), "not a boolean: not on");
+        // The worktree's local file ranks above its shared one.
+        let ws = tempfile::tempdir().unwrap();
+        let claude = ws.path().join(".claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::write(claude.join("settings.json"), r#"{"sandbox": {"enabled": true}}"#).unwrap();
+        assert!(stage_inner_sandbox_on(ws.path()));
+        std::fs::write(claude.join("settings.local.json"), r#"{"sandbox": {"enabled": false}}"#).unwrap();
+        assert!(!stage_inner_sandbox_on(ws.path()));
+    }
+
+    #[test]
+    fn a_refused_allow_local_ports_setting_is_recorded_like_any_refused_setting() {
+        use crate::orchestrator::cli_runner::{is_settings_refused, parse_cli_result, SETTINGS_REFUSED};
+        use crate::orchestrator::types::ArtifactKind;
+        // #721: when Claude Code (or a managed policy) refuses the stage's
+        // settings, the stage halts naming the setting, not escalated.
+        let line = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,
+            "session_id":"s","total_cost_usd":0,"errors":["Sandbox required but unavailable: settings failed validation (sandbox.network.allowLocalPorts: Expected array)."]}"#;
+        let outcome = parse_cli_result(line, false, ArtifactKind::Diff, "").unwrap();
+        let err = outcome.error.as_deref().unwrap();
+        assert!(is_settings_refused(err) && err.starts_with(SETTINGS_REFUSED), "{err}");
+        assert!(err.contains("sandbox.network.allowLocalPorts"), "{err}");
+        assert_eq!(outcome.session_id, None);
     }
 
     #[test]

@@ -1182,8 +1182,11 @@ pub struct CodexHome {
 
 /// The `-c` overrides for a stage's Codex home `dir`: `sqlite_home` and
 /// `log_dir`, which a user's `config.toml` would otherwise point at a dir
-/// shared by every workspace (a `-c` override wins over `config.toml`; Codex
-/// ignores keys it doesn't know, so an older Codex starts all the same). The
+/// shared by every workspace (a `-c` override wins over `config.toml`). Since
+/// 0.175.0 `-c` refuses a key Codex doesn't know (exit 1); both keys are
+/// accepted through 0.180.0 (`tests/fixtures/codex/0.180.0/`). From 0.179.0
+/// `log_dir` warns "deprecated. Set log_dir in config.toml.": it stays on `-c`
+/// until the stage's own Codex home gets a `config.toml` to carry it. The
 /// values are TOML strings; a JSON string is one. Pure.
 pub fn codex_home_overrides(dir: &str) -> Vec<String> {
     let toml = |p: &str| serde_json::to_string(p).unwrap_or_else(|_| "\"\"".to_string());
