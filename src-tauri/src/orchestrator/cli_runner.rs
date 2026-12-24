@@ -2842,6 +2842,119 @@ pub fn turn_off_inner_sandbox(dialect: CliDialect, exec_isolation: &str, args: &
     true
 }
 
+/// The first Claude Code release with `sandbox.network.allowLocalPorts`
+/// (#1768): the localhost ports its own Bash sandbox lets a command connect
+/// to on macOS. The settings reference doesn't list the key yet; its value
+/// shape was recorded on 2.1.358 (`tests/fixtures/claude-code/2.1.358/`).
+/// Before this release the key isn't one Claude Code knows.
+pub const ALLOW_LOCAL_PORTS_FLOOR: &str = "2.1.352";
+
+/// What [`open_workspace_ports`] did to a stage's `--settings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalPorts {
+    /// Nothing to do: a Codex stage, a stage the Seatbelt profile wraps
+    /// (Claude Code's sandbox is off there), Claude Code's sandbox not on in
+    /// the user's settings, or a workspace with no port block.
+    NotNeeded,
+    /// `sandbox.network.allowLocalPorts` now lists the block's ports.
+    Opened(crate::workspace_ports::PortBlock),
+    /// Claude Code is older than [`ALLOW_LOCAL_PORTS_FLOOR`], or its version
+    /// is unknown: nothing changed, and the journal says so once.
+    TooOld(crate::workspace_ports::PortBlock),
+}
+
+/// Whether Claude Code's own Bash sandbox is on for a stage, from the
+/// settings documents that set it, highest precedence first: the first one
+/// whose `sandbox.enabled` is a boolean decides; off when none is. Pure.
+pub(crate) fn inner_sandbox_on(settings: &[Value]) -> bool {
+    settings
+        .iter()
+        .find_map(|doc| doc.pointer("/sandbox/enabled").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+/// The ports a workspace's block holds, as the whole numbers
+/// `sandbox.network.allowLocalPorts` takes (an array of integers from 1 to
+/// 65535; a range string or a single number makes Claude Code refuse the
+/// whole settings value). Ports outside that range are left out. Pure.
+pub fn allow_local_ports_value(block: crate::workspace_ports::PortBlock) -> Value {
+    Value::Array(
+        (0..block.count)
+            .filter_map(|i| block.base.checked_add(i))
+            .filter(|p| *p >= 1)
+            .map(|p| Value::from(p as u64))
+            .collect(),
+    )
+}
+
+/// For a Claude stage outside Octopush's sandbox (effective `exec_isolation`
+/// not `sandbox`) whose user turned Claude Code's own Bash sandbox on
+/// (`sandbox_on`, [`inner_sandbox_on`]), merge
+/// `"sandbox":{"network":{"allowLocalPorts":[…]}}` with the workspace's port
+/// block into the `--settings` value (fresh or resumed argv), keeping any
+/// `sandbox` keys already there. The stage's tests can then reach the dev
+/// server its own workspace serves, and no other workspace's. Never sets
+/// `allowLocalBinding`, which would open every port. Only from Claude Code
+/// [`ALLOW_LOCAL_PORTS_FLOOR`] on (`cli_version`; an unknown version is not
+/// trusted): older ones get nothing. Pure.
+pub fn open_workspace_ports(
+    dialect: CliDialect,
+    exec_isolation: &str,
+    sandbox_on: bool,
+    cli_version: Option<&str>,
+    ports: Option<crate::workspace_ports::PortBlock>,
+    args: &mut [String],
+) -> LocalPorts {
+    let Some(block) = ports else { return LocalPorts::NotNeeded };
+    if dialect != CliDialect::Claude || exec_isolation == "sandbox" || !sandbox_on {
+        return LocalPorts::NotNeeded;
+    }
+    if !cli_version.is_some_and(|v| crate::agent_adapter::version_at_least(v, ALLOW_LOCAL_PORTS_FLOOR)) {
+        return LocalPorts::TooOld(block);
+    }
+    let Some(i) = args.iter().position(|a| a == "--settings").filter(|i| i + 1 < args.len()) else {
+        return LocalPorts::NotNeeded;
+    };
+    let Ok(mut v) = serde_json::from_str::<Value>(&args[i + 1]) else {
+        return LocalPorts::NotNeeded;
+    };
+    let Some(map) = v.as_object_mut() else {
+        return LocalPorts::NotNeeded;
+    };
+    let sandbox = map.entry("sandbox").or_insert_with(|| serde_json::json!({}));
+    let Some(sandbox) = sandbox.as_object_mut() else {
+        return LocalPorts::NotNeeded;
+    };
+    let network = sandbox.entry("network").or_insert_with(|| serde_json::json!({}));
+    let Some(network) = network.as_object_mut() else {
+        return LocalPorts::NotNeeded;
+    };
+    network.insert("allowLocalPorts".to_string(), allow_local_ports_value(block));
+    args[i + 1] = v.to_string();
+    LocalPorts::Opened(block)
+}
+
+/// The launch line's note on a stage whose Claude Code sandbox may reach its
+/// workspace's ports ([`LocalPorts::Opened`]).
+pub fn local_ports_label(block: crate::workspace_ports::PortBlock) -> String {
+    format!(
+        "Claude Code's own Bash sandbox may reach this workspace's ports {}–{}, and no other workspace's",
+        block.base,
+        block.base + block.count - 1
+    )
+}
+
+/// The journal notice, once per stage, on a stage whose Claude Code is too
+/// old to open its workspace's ports ([`LocalPorts::TooOld`]).
+pub fn local_ports_too_old_notice(block: crate::workspace_ports::PortBlock) -> String {
+    format!(
+        "Claude Code's own Bash sandbox is on, and before Claude Code {ALLOW_LOCAL_PORTS_FLOOR} it can't let this \
+         stage's commands reach this workspace's ports ({}–{}): its tests can't reach a server there. Update Claude Code.",
+        block.base,
+        block.base + block.count - 1
+    )
+}
+
 /// The launch line's note on a Claude stage of a mission that ships nothing,
 /// which runs behind the ship-nothing guard (`ship_guard`, #1275).
 pub const SHIP_GUARD_LABEL: &str =
@@ -4725,10 +4838,22 @@ pub(crate) fn retry_watchdog_on(process: Option<&str>, settings: &[Value]) -> bo
 }
 
 /// [`retry_watchdog_on`] for a stage in `workspace`: the login-shell or app
-/// env ([`stage_env_value`]), then the managed settings files, the
+/// env ([`stage_env_value`]), then its settings ([`stage_settings_docs`]).
+pub(crate) fn stage_retry_watchdog(workspace: &std::path::Path) -> bool {
+    retry_watchdog_on(stage_env_value(RETRY_WATCHDOG_ENV).as_deref(), &stage_settings_docs(workspace))
+}
+
+/// [`inner_sandbox_on`] for a stage in `workspace`, from the same settings
+/// documents as [`stage_retry_watchdog`] (#1768).
+pub(crate) fn stage_inner_sandbox_on(workspace: &std::path::Path) -> bool {
+    inner_sandbox_on(&stage_settings_docs(workspace))
+}
+
+/// The Claude Code settings documents a stage in `workspace` runs under,
+/// highest precedence first: the managed settings files merged, the
 /// worktree's `.claude/settings.local.json` and `.claude/settings.json`, and
 /// the user's settings. A file that is missing or doesn't read is skipped.
-pub(crate) fn stage_retry_watchdog(workspace: &std::path::Path) -> bool {
+fn stage_settings_docs(workspace: &std::path::Path) -> Vec<Value> {
     use crate::otel_run_cost::{read_settings_file, user_settings_path, SettingsFile};
     let mut docs: Vec<Value> = crate::agent_adapter::merge_managed_files(&crate::agent_adapter::read_managed_settings_files(
         std::path::Path::new(crate::agent_adapter::MANAGED_SETTINGS_DIR),
@@ -4745,7 +4870,7 @@ pub(crate) fn stage_retry_watchdog(workspace: &std::path::Path) -> bool {
             docs.push(doc);
         }
     }
-    retry_watchdog_on(stage_env_value(RETRY_WATCHDOG_ENV).as_deref(), &docs)
+    docs
 }
 
 /// The stage error for an idle stall, after the CLI's name: "timed out — no
@@ -5206,7 +5331,7 @@ impl CliRunner {
                 // the reviewer's findings. A plain halt-recovery resume has no
                 // feedback and keeps the generic nudge. A dropped deferred
                 // call gets its own prompt.
-                dialect.resume_stdin(stage.feedback.as_deref(), stage.drop_deferred_call),
+                input.continued(&dialect.resume_stdin(stage.feedback.as_deref(), stage.drop_deferred_call)),
             ),
             None => (
                 dialect.argv(&stage.agent_model, &system, stage.max_iterations, read_only, write_scope, &workspace),
@@ -5229,6 +5354,22 @@ impl CliRunner {
         // readonly mission's forced sandbox too) turns Claude Code's own Bash
         // sandbox off: it can't nest in the profile.
         let inner_sandbox_off = turn_off_inner_sandbox(dialect, &ctx.exec_isolation, &mut args);
+        // Every other Claude stage under the user's own Claude Code sandbox
+        // may reach its workspace's ports, and only those (#1768).
+        let sandbox_on = if dialect == CliDialect::Claude && ctx.exec_isolation != "sandbox" && ctx.ports.is_some() {
+            let ws = ctx.workspace_path.clone();
+            tokio::task::spawn_blocking(move || stage_inner_sandbox_on(&ws)).await.unwrap_or(false)
+        } else {
+            false
+        };
+        let local_ports = open_workspace_ports(
+            dialect,
+            &ctx.exec_isolation,
+            sandbox_on,
+            cli_version.as_ref().and_then(|v| v.version.as_deref()),
+            ctx.ports,
+            &mut args,
+        );
         // The project's "Don't run skill shell commands in crews"; the launch
         // line records it in the run journal.
         let skill_shell_off = disable_skill_shell(dialect, ctx.skill_shell_off, &mut args);
@@ -5458,6 +5599,9 @@ impl CliRunner {
                 emitter.notice(&note);
             }
         }
+        if let (LocalPorts::TooOld(block), false) = (local_ports, resuming) {
+            emitter.notice(&local_ports_too_old_notice(block));
+        }
         if let (Some(e), true) = (stage.effort, old_cli) {
             emitter.notice(&format!(
                 "This stage's {} effort is not passed to the older Claude Code; it runs at the CLI's default effort.",
@@ -5481,6 +5625,11 @@ impl CliRunner {
                 emitter.notice(&format!("{} {}", note.line, note.how));
             }
         }
+        // Stopped before this process, or between a resume that failed and
+        // its fresh run: nothing starts (#1955).
+        if ctx.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(failed_stage(&crate::orchestrator::runner::unfinished_stage_error(true, 0)));
+        }
         let mut child = match command.spawn() {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -5491,7 +5640,7 @@ impl CliRunner {
         // Counted as the workspace's while it runs, so its listeners are found (#1594).
         let _stage_pid = crate::workspace_ports::track_stage(child.id(), &ctx.workspace_path);
         emitter.notice(&format!(
-            "launching {} · {}{}{}{}{}{}{}{}{}{}{}{}",
+            "launching {} · {}{}{}{}{}{}{}{}{}{}{}{}{}",
             dialect.binary(),
             stage.agent_model,
             dialect.effort_level(&stage.agent_model, effort).map(|e| format!(" · {e} effort")).unwrap_or_default(),
@@ -5504,6 +5653,10 @@ impl CliRunner {
                 .map(|s| format!(" · {s}"))
                 .unwrap_or_default(),
             if inner_sandbox_off { format!(" · {INNER_SANDBOX_OFF_LABEL}") } else { String::new() },
+            match local_ports {
+                LocalPorts::Opened(block) => format!(" · {}", local_ports_label(block)),
+                _ => String::new(),
+            },
             if skill_shell_off { format!(" · {SKILL_SHELL_OFF_LABEL}") } else { String::new() },
             if guarded { format!(" · {SHIP_GUARD_LABEL}") } else { String::new() },
             if resuming { " · resuming session" } else { "" },

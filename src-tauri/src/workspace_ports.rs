@@ -62,6 +62,15 @@ impl PortBlock {
         Self { base, count: BLOCK_SIZE }
     }
 
+    /// The part of the block that is the `at`th of `of` stages at work side by
+    /// side (#1944); the whole block when it is the only one. With more stages
+    /// than ports, a port is shared.
+    pub fn share(self, at: usize, of: usize) -> Self {
+        let total = usize::from(self.count).max(1);
+        let each = (total / of.max(1)).max(1);
+        Self { base: self.base + ((at * each) % total) as u16, count: each as u16 }
+    }
+
     /// The variables a process started in the workspace gets.
     pub fn env(&self) -> Vec<(String, String)> {
         vec![

@@ -14,6 +14,7 @@ import { Reveal } from "./primitives/Reveal";
 import { StageOctoStatus } from "./direct/StageOctoStatus";
 import { buildJournalItems } from "./direct/JournalItems";
 import { EvidenceLine } from "./direct/EvidenceLine";
+import { sideBySideNote } from "../lib/coWriters";
 import { Button, IconAction } from "./controls/Button";
 import { Switch } from "./settings/shared";
 import { Stepper } from "./controls/Stepper";
@@ -335,6 +336,9 @@ export function StageFocus({ stage, workspacePath, run = null, runBlocked = fals
     );
   }
 
+  // What the attempt on screen shows may be a sibling's work too (#1944).
+  const sideNote = viewedRow ? sideBySideNote(viewedRow) : stage.status === "running" ? null : sideBySideNote(stage);
+
   const mode =
     stage.status === "failed" && stage.error ? "failed"
     : artifact ? "artifact"
@@ -533,6 +537,7 @@ export function StageFocus({ stage, workspacePath, run = null, runBlocked = fals
         ref={scrollRef}
         className="octo-selectable flex min-h-0 flex-1 flex-col gap-2 overflow-auto px-3.5 py-3 text-[13px] leading-relaxed text-octo-sage"
       >
+        {sideNote && <p className="octo-fade-in m-0 text-[12.5px] leading-snug text-octo-mute">{sideNote}</p>}
         <FadeSwap swapKey={swapKey} className="flex flex-col gap-2">
           {viewedRow ? (
             <>

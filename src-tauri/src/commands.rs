@@ -4359,6 +4359,7 @@ fn dispatch_checkpoint(
     // is refused the same way, before anything changes.
     orch.check_run_open(&run_id, &action)?;
     orch.check_named_stage(&run_id, stage_id.as_deref(), &action)?;
+    orch.check_stages_at_work(&run_id, stage_id.as_deref(), &action)?;
     // The director acted: a fresh allowance of automatic plan resumes.
     orch.db().lock().reset_plan_resume_count(&run_id)?;
     // Pro (`runs.detached`): apply the decision's mutations here — they're
@@ -4454,21 +4455,11 @@ pub async fn abort_run(
 }
 
 /// Stop the run's in-flight stage without aborting the run: the stage halts
-/// and lands in the normal failed/decision-strip recovery flow.
+/// and lands in the normal failed/decision-strip recovery flow, and the run
+/// starts nothing more until the person decides (`Orchestrator::stop_run`).
 #[tauri::command]
-pub async fn stop_stage(
-    state: State<'_, AppState>,
-    orch: State<'_, Arc<Orchestrator>>,
-    run_id: String,
-) -> AppResult<()> {
-    // In-process flag first (harmless no-op for a detached run), then the
-    // cross-process request — the worker's control poll picks it up within
-    // ~1s and flips its own cancel flag.
-    orch.stop_current_stage(&run_id)?;
-    if state.db.lock().worker_lease_fresh(&run_id)? {
-        state.db.lock().set_stop_requested(&run_id, true)?;
-    }
-    Ok(())
+pub async fn stop_stage(orch: State<'_, Arc<Orchestrator>>, run_id: String) -> AppResult<()> {
+    orch.stop_run(&run_id).await
 }
 
 /// Ask a running run to pause at its next stage boundary. The next pending stage

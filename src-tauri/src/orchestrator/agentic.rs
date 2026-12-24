@@ -1213,6 +1213,17 @@ pub async fn run_agentic_loop_billed(
         // Execute each tool, collect results + log.
         let mut results: Vec<LlmToolResult> = Vec::new();
         for u in &resp.tool_uses {
+            // Stopped since the model asked: no further call of this turn
+            // starts. The next round's check ends the loop, and a Resume
+            // reads what didn't run.
+            if cancel.load(Ordering::Relaxed) {
+                results.push(LlmToolResult {
+                    tool_use_id: u.id.clone(),
+                    content: "not executed — stopped by the director".into(),
+                    is_error: true,
+                });
+                continue;
+            }
             // Arguments that weren't valid JSON never run (they would run on
             // `{}`): the model reads the parse error and calls again.
             if let Some(error) = &u.input_error {

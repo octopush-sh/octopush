@@ -34,6 +34,12 @@ describe("EvidenceLine", () => {
     expect(container.querySelector(".text-octo-rouge")).toBeNull();
   });
 
+  it("ends by naming the stages that were writing meanwhile (#1944)", () => {
+    const { container } = render(<EvidenceLine evidence={{ checks: [EVIDENCE.checks[0]], unbacked: [] }} beside="Build the API (stage 3)" />);
+    expect(container).toHaveTextContent(/tests ✓ 41s before the last edit · side by side with Build the API \(stage 3\)$/);
+    expect(screen.getByTitle(/so they may have checked that work half-done/)).toBeInTheDocument();
+  });
+
   it("draws nothing without evidence", () => {
     const { container } = render(<EvidenceLine evidence={null} />);
     expect(container).toBeEmptyDOMElement();
