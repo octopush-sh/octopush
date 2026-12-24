@@ -17,6 +17,7 @@
 //! | `Total cost:` PTY tail | `token_engine::scan_pty_output` (via `agent_adapter`) |
 //! | `SKILL.md` / `.claude/agents/*.md` frontmatter (incl. `effort:`, and the 64 KB a project's may be) | `skills`, `skills::agents`, `repo_hooks::read` |
 //! | skill shell commands (`` !`…` ``, ```` ```! ````) and `disableSkillShellExecution` | `repo_hooks::parse_skill_shell`, `cli_runner::disable_skill_shell` |
+//! | `worktree.baseRef` in a stage's `--settings` (subagent worktrees) | `cli_runner::CLAUDE_STAGE_SETTINGS`, `cli_runner::CLAUDE_SANDBOXED_STAGE_SETTINGS` |
 //! | `claude mcp add octopush …` argv | `mcp_setup` |
 //! | `Notification` / `Stop` / `StopFailure` / `Interrupt` hook stdin payloads | `agent_adapter::parse_hook_event`, `claude_hooks::record_hook` |
 //! | `claude auth status --json` (`loggedIn`, `loginExpiresAt`) | `agent_adapter::parse_claude_auth_status`, `agent_adapter::parse_claude_logged_in` |
@@ -4845,6 +4846,51 @@ fn pre_tool_use_guard_matches_its_fixtures() {
     let settings: Value = serde_json::from_str(&args[at + 1]).expect("--settings is JSON");
     assert_eq!(settings, rec.json("hooks/stage-settings.json"), "[{}]", rec.label("hooks/stage-settings.json"));
     assert_eq!(settings["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"], "block");
+}
+
+// ─── Subagent worktrees: `worktree.baseRef` (#1668) ──────────────────────
+//
+// Claude Code's worktree docs (code.claude.com/docs/en/worktrees): subagent
+// worktrees branch from the repository's default branch unless
+// `worktree.baseRef` is `"head"` (the other value, the default, is
+// `"fresh"`). A crew stage works on the crew's branch, so its subagents must
+// start from there.
+
+#[test]
+fn every_claude_stage_starts_subagent_worktrees_from_head() {
+    use crate::orchestrator::cli_runner::{
+        confine_reads_in_sandbox, disable_skill_shell, turn_off_inner_sandbox, CLAUDE_WORKTREE_BASE_REF_FLOOR,
+    };
+    use crate::orchestrator::sandbox::stage_isolation;
+    for (git, exec) in [("worktree", "sandbox"), ("readonly", "sandbox"), ("readonly", "none"), ("worktree", "none")] {
+        let iso = stage_isolation(git, exec, "/ws");
+        for skill_shell_off in [false, true] {
+            for mut args in [
+                build_cli_args("claude-sonnet-5-5", "sys", 10, false),
+                build_cli_args("claude-sonnet-5-5", "sys", 10, true),
+                build_cli_args_resume("claude-sonnet-5-5", "sess", 10, false),
+                build_cli_args_resume("claude-sonnet-5-5", "sess", 10, true),
+            ] {
+                // In the order the stage applies them; the read guard
+                // replaces the whole value, so it must carry the key too.
+                confine_reads_in_sandbox(CliDialect::Claude, &iso.exec_choice, &mut args);
+                turn_off_inner_sandbox(CliDialect::Claude, &iso.exec_isolation, &mut args);
+                disable_skill_shell(CliDialect::Claude, skill_shell_off, &mut args);
+                let at = args.iter().position(|a| a == "--settings").expect("--settings");
+                let settings: Value = serde_json::from_str(&args[at + 1]).expect("--settings is JSON");
+                assert_eq!(settings["worktree"], serde_json::json!({ "baseRef": "head" }), "{git}/{exec}: {args:?}");
+                assert_eq!(settings["permissions"]["blockWritesOutsideWorkingDirectories"], Value::Bool(true));
+            }
+        }
+    }
+    // A guarded stage keeps it beside the hook (the fixture is our own output).
+    let rec = synthesized(SHIP_GUARD_VERSION);
+    assert_eq!(rec.json("hooks/stage-settings.json")["worktree"]["baseRef"], "head", "[{}]", rec.label("hooks/stage-settings.json"));
+    // Every CLI a stage runs on reads the key, so no launch-line note is needed.
+    assert!(crate::agent_adapter::version_at_least(crate::agent_adapter::TESTED_CLAUDE_FLOOR, CLAUDE_WORKTREE_BASE_REF_FLOOR));
+    // Codex has no `--settings`.
+    let codex = CliDialect::Codex.argv("gpt-5", "sys", 10, false, CodexWriteScope::MissionSandbox, "/ws");
+    assert!(!codex.iter().any(|a| a.contains("baseRef")), "{codex:?}");
 }
 
 // ─── Begin on arrival: the begin line (#1831, slice 1) ────────────────────
