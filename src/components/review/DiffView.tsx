@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { FileDiffSection, UnshownFileCard } from "./FileDiffSection";
 import { DiffErrorState, DiffLoadingState, EmptyDiffState, type EmptyDiffContext } from "./EmptyDiffState";
 import { useDiffKeyboard, type FlatHunk } from "./useDiffKeyboard";
-import { hunkFingerprint, type DiffFile } from "../../lib/diffParser";
+import type { DiffFile } from "../../lib/diffParser";
+import { fileFingerprints } from "../../lib/binaryChange";
 import { commentAnchor, liveHunkKeys, reanchorDraft, stepPick, type CommentDraft } from "../../lib/reviewComments";
 import { pushToast } from "../Toasts";
 import { LIFTED_GROUND } from "../../lib/menuStyles";
@@ -67,8 +68,9 @@ export function DiffView(props: Props) {
   const { files, stagedCount = 0, active = true, readOnly = false, revertOnly = false, diskContext = true } = props;
   const containerRef = useRef<HTMLDivElement>(null);
   const [focused, setFocused] = useState(0);
-  // A viewed file maps to the fingerprints of the hunks it had when marked, so
-  // a later agent edit (a hunk we haven't seen) can drop the mark.
+  // A viewed file maps to the fingerprints of the hunks it had when marked (a
+  // binary, to its two versions), so a later agent edit (a hunk or a version
+  // we haven't seen) can drop the mark.
   const [viewed, setViewed] = useState<Record<string, string[]>>({});
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [changed, setChanged] = useState<Record<string, boolean>>({});
@@ -172,7 +174,7 @@ export function DiffView(props: Props) {
   const onViewedChange = props.onViewedChange;
   useEffect(() => {
     const stale = files
-      .filter((f) => viewed[f.filePath] && f.hunks.some((h) => !viewed[f.filePath].includes(hunkFingerprint(h))))
+      .filter((f) => viewed[f.filePath] && fileFingerprints(f).some((p) => !viewed[f.filePath].includes(p)))
       .map((f) => f.filePath);
     if (stale.length === 0) return;
     const drop = (m: Record<string, string[]>) => {
@@ -191,7 +193,7 @@ export function DiffView(props: Props) {
     const v = !viewed[path];
     setViewed((m) => {
       const next = { ...m };
-      if (v) next[path] = file.hunks.map(hunkFingerprint);
+      if (v) next[path] = fileFingerprints(file);
       else delete next[path];
       return next;
     });
@@ -240,6 +242,7 @@ export function DiffView(props: Props) {
   return (
     <div
       ref={containerRef}
+      data-diff-scroll
       tabIndex={0}
       className="octo-fade-in absolute inset-0 overflow-y-auto outline-none"
       role="region"
@@ -253,6 +256,7 @@ export function DiffView(props: Props) {
             key={file.filePath}
             file={file}
             workspacePath={diskContext ? props.workspacePath : undefined}
+            root={props.workspacePath}
             readOnly={readOnly}
             revertOnly={revertOnly}
             focusedHunk={cur?.fileIdx === fi ? cur.hunkIdx : -1}
@@ -266,6 +270,7 @@ export function DiffView(props: Props) {
             onWhy={(hi) => props.onWhy(file.filePath, hi)}
             onToggleViewed={() => toggleViewed(file)}
             onToggleCollapsed={() => setCollapsed((m) => ({ ...m, [file.filePath]: !m[file.filePath] }))}
+            onOpen={() => props.onOpen(file.filePath, 1)}
             whyHunk={props.why?.filePath === file.filePath ? props.why.hunkIdx : -1}
             whyDrawer={props.why?.filePath === file.filePath ? props.why.drawer : null}
             {...(commentWs && {

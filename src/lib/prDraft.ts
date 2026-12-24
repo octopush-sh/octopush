@@ -1,5 +1,6 @@
 import type { BranchList, FileEdit } from "./types";
 import { isIssueKey } from "./detectIssueKey";
+import { diffHeaderPath } from "./gitPath";
 
 export const PR_SYSTEM = `You write GitHub pull request descriptions from a branch's diff. Output ONLY: the PR title on the first line (<=72 characters, imperative, no trailing period), a blank line, then the Markdown body. If a pull request template is given, fill in that template — keep its headings and checklists, answer each section, leave a checklist item unchecked when the input doesn't show it was done. Otherwise use the sections "## Summary", "## Changes", "## How it was built" and "## Testing". Report provenance and test results only from the input; never invent them. No backticks around the whole output, no "Here is", no closing notes.`;
 
@@ -41,9 +42,7 @@ export function provenanceTurns(edits: FileEdit[], changedPaths: string[]): Omit
 
 /** Paths a unified diff touches (`diff --git a/x b/x` → `x`). */
 export function diffPaths(diff: string): string[] {
-  const out: string[] = [];
-  for (const m of diff.matchAll(/^diff --git a\/.+? b\/(.+)$/gm)) out.push(m[1]);
-  return out;
+  return diff.split("\n").map(diffHeaderPath).filter((p) => p !== null);
 }
 
 export function provenanceSummary(turns: ProvenanceTurn[]): string {

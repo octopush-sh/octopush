@@ -804,14 +804,78 @@ pub fn delete_branch(path: &Path, branch_name: &str) -> AppResult<()> {
     Ok(())
 }
 
+/// Past this a file isn't hashed for its id: libgit2 reads none that large
+/// for a diff either.
+const MAX_HASHED_BYTES: u64 = 512 * 1024 * 1024;
+
+/// The git id of a file on disk, hashed again only once its size or its time
+/// moved: Review reads the working diff every 3 s, and a folder of images is
+/// a lot to hash each time.
+fn disk_id(file: &Path) -> Option<git2::Oid> {
+    type Seen = std::collections::HashMap<PathBuf, (u64, std::time::SystemTime, git2::Oid)>;
+    static SEEN: std::sync::LazyLock<std::sync::Mutex<Seen>> = std::sync::LazyLock::new(Default::default);
+    let meta = std::fs::symlink_metadata(file).ok()?;
+    let (len, time) = (meta.len(), meta.modified().ok()?);
+    if len > MAX_HASHED_BYTES {
+        return None;
+    }
+    if let Some((l, t, id)) = SEEN.lock().ok()?.get(file) {
+        if (*l, *t) == (len, time) {
+            return Some(*id);
+        }
+    }
+    let id = if meta.is_symlink() {
+        // git keeps a link as its target's name.
+        let target = std::fs::read_link(file).ok()?.into_os_string().into_encoded_bytes();
+        git2::Oid::hash_object(git2::ObjectType::Blob, &target)
+    } else if meta.is_file() {
+        git2::Oid::hash_file(git2::ObjectType::Blob, file)
+    } else {
+        return None;
+    }
+    .ok()?;
+    let mut seen = SEEN.lock().ok()?;
+    if seen.len() >= 4096 {
+        seen.clear();
+    }
+    seen.insert(file.to_path_buf(), (len, time, id));
+    Some(id)
+}
+
+/// The header of a working-tree file that git's attributes call binary
+/// (`*.png binary`, `*.lock -diff`), with the id of its new side. libgit2
+/// doesn't read such a file, so it prints no id for it, and a new one's
+/// header says a mode change instead. git itself names both, and Review tells
+/// a binary's versions apart by those ids (#1890). `None` for any other
+/// header, which stands as it is.
+fn name_unread_binary(workdir: &Path, delta: &git2::DiffDelta, header: &[u8]) -> Option<Vec<u8>> {
+    let new = delta.new_file();
+    let changed = matches!(delta.status(), git2::Delta::Modified | git2::Delta::Untracked);
+    if !changed || !delta.flags().is_binary() || !new.id().is_zero() {
+        return None;
+    }
+    let id = disk_id(&workdir.join(new.path()?)).map(|id| id.to_string());
+    let header = std::str::from_utf8(header).ok()?;
+    if delta.status() == git2::Delta::Untracked {
+        let names = header.lines().next()?;
+        let index = id.map(|id| format!("index 0000000..{}\n", &id[..7])).unwrap_or_default();
+        return Some(format!("{names}\nnew file mode {:o}\n{index}", u32::from(new.mode())).into());
+    }
+    let id = id?;
+    let at = header.find("\nindex ")?;
+    let zeros = at + header[at..].find("..0")? + 2;
+    let end = zeros + header[zeros..].bytes().take_while(|b| *b == b'0').count();
+    Some(format!("{}{}{}", &header[..zeros], id.get(..end - zeros)?, &header[end..]).into())
+}
+
 /// Shared diff-to-text printer. Converts any `git2::Diff` into a unified-
 /// patch string, capped at 1 MiB to guard against enormous diffs stalling
-/// the UI.
-fn diff_to_text(diff: &git2::Diff) -> AppResult<String> {
+/// the UI. `workdir` when the diff's new side is the files on disk.
+fn diff_to_text(diff: &git2::Diff, workdir: Option<&Path>) -> AppResult<String> {
     const MAX_DIFF_BYTES: usize = 1_048_576;
     let mut buf = Vec::new();
     let mut truncated = false;
-    let print_result = diff.print(git2::DiffFormat::Patch, |_delta, _hunk, line| {
+    let print_result = diff.print(git2::DiffFormat::Patch, |delta, _hunk, line| {
         if buf.len() >= MAX_DIFF_BYTES {
             truncated = true;
             return false; // abort generation — stops reading remaining file content
@@ -827,7 +891,10 @@ fn diff_to_text(diff: &git2::Diff) -> AppResult<String> {
         // Bound the per-line append: a single newline-less line (minified
         // bundle, one-line JSON) would otherwise blow past the cap in one call.
         let remaining = MAX_DIFF_BYTES.saturating_sub(buf.len());
-        let content = line.content();
+        let named = workdir
+            .filter(|_| line.origin_value() == git2::DiffLineType::FileHeader)
+            .and_then(|dir| name_unread_binary(dir, &delta, line.content()));
+        let content = named.as_deref().unwrap_or(line.content());
         let take = remaining.min(content.len());
         buf.extend_from_slice(&content[..take]);
         if take < content.len() {
@@ -866,7 +933,7 @@ pub fn get_diff_text(path: &Path, ignore_whitespace: bool) -> AppResult<String> 
     let diff = repo
         .diff_index_to_workdir(None, Some(&mut opts))
         .map_err(|e| AppError::Other(format!("diff: {e}")))?;
-    diff_to_text(&diff)
+    diff_to_text(&diff, repo.workdir())
 }
 
 /// Staged diff: HEAD tree → index (what `git diff --cached` shows). "" when nothing
@@ -878,7 +945,7 @@ pub fn get_staged_diff_text(path: &Path) -> AppResult<String> {
     let diff = repo
         .diff_tree_to_index(head_tree.as_ref(), None, Some(&mut opts))
         .map_err(|e| AppError::Other(format!("staged diff: {e}")))?;
-    diff_to_text(&diff)
+    diff_to_text(&diff, None)
 }
 
 /// Current HEAD commit sha, or `None` when the repo has no commits / isn't a
@@ -975,7 +1042,7 @@ pub fn range_diff_text(path: &Path, from: &str, to: &str) -> AppResult<String> {
     let diff = repo
         .diff_tree_to_tree(Some(&from_tree), Some(&to_tree), None)
         .map_err(|e| AppError::Other(format!("range diff: {e}")))?;
-    diff_to_text(&diff)
+    diff_to_text(&diff, None)
 }
 
 /// Where a pull request from `head` onto a picked `base` goes, read from the
@@ -1063,7 +1130,7 @@ pub fn branch_pr_context(path: &Path, base: &str) -> AppResult<(String, Vec<Stri
     let diff = repo
         .diff_tree_to_tree(Some(&from_tree), Some(&to_tree), None)
         .map_err(|e| AppError::Other(format!("branch diff: {e}")))?;
-    let text = diff_to_text(&diff)?;
+    let text = diff_to_text(&diff, None)?;
 
     let mut walk = repo.revwalk().map_err(|e| AppError::Other(format!("revwalk: {e}")))?;
     walk.push(head.id()).map_err(|e| AppError::Other(format!("revwalk: {e}")))?;
@@ -1300,7 +1367,7 @@ pub fn committed_diff(path: &Path, base: Option<&str>, ignore_whitespace: bool) 
         merge_base: Some(short(mb)),
         head: Some(short(head.id())),
         commits,
-        diff: diff_to_text(&diff)?,
+        diff: diff_to_text(&diff, None)?,
     };
     if let Ok(mut cache) = committed_cache().lock() {
         // One entry per worktree; a stale worktree's entry is bounded by the
@@ -1330,7 +1397,7 @@ pub fn commits_diff(path: &Path, from: &str, to: &str, ignore_whitespace: bool) 
     let diff = repo
         .diff_tree_to_tree(Some(&old_tree), Some(&new_tree), Some(&mut opts))
         .map_err(|e| AppError::Other(format!("turn diff: {e}")))?;
-    diff_to_text(&diff)
+    diff_to_text(&diff, None)
 }
 
 /// (short_sha, subject, body) of HEAD, or None if the repo has no commits yet.
@@ -1421,7 +1488,7 @@ pub fn commit_diff_text(path: &Path, sha: &str) -> AppResult<String> {
     let diff = repo
         .diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)
         .map_err(|e| AppError::Other(format!("commit diff: {e}")))?;
-    diff_to_text(&diff)
+    diff_to_text(&diff, None)
 }
 
 #[derive(Serialize, Clone, Debug)]

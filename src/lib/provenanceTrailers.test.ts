@@ -140,6 +140,10 @@ describe("diffSections", () => {
     expect([...s.keys()]).toEqual(["a.ts", "dir/b.ts"]);
     expect(s.get("dir/b.ts")).toContain("+2");
   });
+  it("names a file git quoted in the header as it is on disk", () => {
+    const shot = 'diff --git "a/10.11\\342\\200\\257AM.png" "b/10.11\\342\\200\\257AM.png"\nnew file mode 100644\nindex 0000000..1111111\n';
+    expect([...diffSections(shot).keys()]).toEqual(["10.11\u202fAM.png"]);
+  });
 });
 
 describe("talkWriters", () => {

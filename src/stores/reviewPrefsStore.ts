@@ -3,6 +3,10 @@ import { persist } from "zustand/middleware";
 
 export type ReadingMode = "inline" | "sbs";
 
+/** How a changed image's two versions are shown (#1890): beside each other,
+ *  or the new one over the old, uncovered by a divider. */
+export type ImageView = "sbs" | "swipe";
+
 /** How a Markdown tab is laid out in REVIEW's editor view:
  *  `source` = editor only · `split` = editor ‖ rendered · `reading` = rendered only. */
 export type MdView = "source" | "split" | "reading";
@@ -33,6 +37,7 @@ export function clampSplit(pct: number): number {
 interface ReviewPrefsState {
   readingMode: ReadingMode;
   ignoreWhitespace: boolean;
+  imageView: ImageView;
   /** Per-workspace "show gitignored files in the tree" pref, keyed by rootPath. */
   showIgnoredFiles: Record<string, boolean>;
   /** Markdown layout for .md tabs in the editor view. */
@@ -41,6 +46,7 @@ interface ReviewPrefsState {
   mdPreviewSplit: number;
   setReadingMode: (m: ReadingMode) => void;
   setIgnoreWhitespace: (v: boolean) => void;
+  setImageView: (v: ImageView) => void;
   toggleShowIgnored: (rootPath: string) => void;
   setMdView: (v: MdView) => void;
   cycleMdView: () => void;
@@ -52,11 +58,13 @@ export const useReviewPrefs = create<ReviewPrefsState>()(
     (set) => ({
       readingMode: "inline",
       ignoreWhitespace: false,
+      imageView: "sbs",
       showIgnoredFiles: {},
       mdView: DEFAULT_MD_VIEW,
       mdPreviewSplit: 50,
       setReadingMode: (readingMode) => set({ readingMode }),
       setIgnoreWhitespace: (ignoreWhitespace) => set({ ignoreWhitespace }),
+      setImageView: (imageView) => set({ imageView }),
       toggleShowIgnored: (rootPath) =>
         set((s) => {
           const next = { ...s.showIgnoredFiles };

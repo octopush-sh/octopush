@@ -66,6 +66,9 @@ export function ModalShell({
   const yieldRef = useRef(yieldEscape);
   yieldRef.current = yieldEscape;
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  // A drag that began on the panel (an image moved, text selected) and let go
+  // over the backdrop ends in a click there: it isn't one on the backdrop.
+  const pressedInside = useRef(false);
   // The element to hand focus back to on close. Captured at first render —
   // before React applies any child's `autoFocus` — so it records the real
   // opener (the trigger), not the dialog's own input.
@@ -167,7 +170,8 @@ export function ModalShell({
       tabIndex={-1}
       onKeyDown={trapTab}
       className={`fixed inset-0 z-50 flex justify-center ${justify} octo-scrim p-6 outline-none octo-overlay-enter`}
-      onClick={closeOnBackdrop ? () => onClose() : undefined}
+      onPointerDownCapture={(e) => { pressedInside.current = e.target !== e.currentTarget; }}
+      onClick={closeOnBackdrop ? () => { if (!pressedInside.current) onClose(); } : undefined}
     >
       <div
         className={`octo-modal-enter ${panelClassName}`}
