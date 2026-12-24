@@ -3,16 +3,26 @@
 // (`parallel::CoWriter`); these are the words the app says it in. What each
 // of them changed is never told apart.
 import type { CoWriter, RunStage } from "./ipc";
+import { stageTitle } from "./stageMeta";
 
 /** `Build the API (stage 2) and implement (stage 3)`; "" for nobody. */
 export function coWriterNames(list: readonly CoWriter[]): string {
-  const each = list.map((c) => `${c.name} (stage ${c.position + 1})`);
+  return nameList(list.map((c) => `${c.name} (stage ${c.position + 1})`));
+}
+
+/** `a`, `a and b`, `a, b and c`. */
+export function nameList(each: readonly string[]): string {
   return each.length < 2 ? (each[0] ?? "") : `${each.slice(0, -1).join(", ")} and ${each[each.length - 1]}`;
 }
 
 /** The names of the stages that wrote while this one ran; null when none did. */
 export function besideNames(s: { coWriters?: CoWriter[] }): string | null {
   return coWriterNames((s.coWriters ?? []).filter((c) => c.beside)) || null;
+}
+
+/** The stages of a run still at work, by name. */
+export function siblingsAtWork(stages: readonly RunStage[]): string[] {
+  return stages.filter((s) => s.status === "running").map(stageTitle);
 }
 
 /** What a finished attempt's pane says of its diff, commits and checks. */

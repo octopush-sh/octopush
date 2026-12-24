@@ -58,6 +58,20 @@ pub fn capture_baseline(ws: &Path) -> AppResult<Option<String>> {
     Ok(Some(String::from_utf8_lossy(&commit_out.stdout).trim().to_string()))
 }
 
+/// When a baseline was taken (epoch seconds), `None` when it can't be read.
+pub fn taken_at(ws: &Path, baseline: &str) -> Option<i64> {
+    let out = git(ws, None, &["show", "-s", "--format=%ct", baseline]).ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// The files whose content differs from `baseline` now.
+pub fn changed_since(ws: &Path, baseline: &str) -> AppResult<Vec<String>> {
+    let Some(now) = capture_baseline(ws)? else { return Ok(Vec::new()) };
+    let out = git(ws, None, &["diff-tree", "-r", "-z", "--no-renames", "--name-only", baseline, &now])?;
+    ok(&out, "diff-tree")?;
+    Ok(out.stdout.split(|&b| b == 0).filter(|f| !f.is_empty()).map(|f| String::from_utf8_lossy(f).into_owned()).collect())
+}
+
 /// Make the worktree byte-identical to `baseline`'s tree: restore every file the
 /// baseline contains, remove every file it does not (i.e. created during the
 /// stage). Never touches the user's real index.

@@ -10,6 +10,7 @@
 import { ipc, type Role, type RunStage } from "./ipc";
 import type { FileEdit } from "./types";
 import { runsOnClaudeCode } from "./claudeCli";
+import { diffHeaderPath } from "./gitPath";
 import { diffPaths } from "./prDraft";
 
 export const DEFAULT_TRAILER_FORMAT = "Assisted-by: {model} ({tool})";
@@ -39,8 +40,8 @@ export function stageModel(stage: Pick<RunStage, "agentModel" | "ranModel" | "es
 export function diffSections(diff: string): Map<string, string> {
   const out = new Map<string, string>();
   for (const chunk of diff.split(/^(?=diff --git )/m)) {
-    const m = /^diff --git a\/.+? b\/(.+)$/m.exec(chunk);
-    if (m) out.set(m[1], (out.get(m[1]) ?? "") + chunk.trimEnd());
+    const path = diffHeaderPath(chunk.split("\n", 1)[0]);
+    if (path) out.set(path, (out.get(path) ?? "") + chunk.trimEnd());
   }
   return out;
 }

@@ -4174,18 +4174,23 @@ pub(crate) fn codex_fold_event(accum: &mut CodexAccum, v: &Value) -> Vec<Value> 
                         }
                         "file_change" => {
                             if completed {
-                                let paths = item
+                                let paths: Vec<&str> = item
                                     .get("changes")
                                     .and_then(Value::as_array)
-                                    .map(|a| {
-                                        a.iter()
-                                            .filter_map(|c| c.get("path").and_then(Value::as_str))
-                                            .collect::<Vec<_>>()
-                                            .join(", ")
-                                    })
+                                    .map(|a| a.iter().filter_map(|c| c.get("path").and_then(Value::as_str)).collect())
                                     .unwrap_or_default();
-                                entries.push(json!({ "kind": "tool", "tool": "edit_file",
-                                    "hint": crate::orchestrator::live::summarize(&paths) }));
+                                let mut entry = json!({ "kind": "tool", "tool": "edit_file",
+                                    "hint": crate::orchestrator::live::summarize(&paths.join(", ")) });
+                                crate::orchestrator::evidence::note_files(&mut entry, &paths, &accum.scope);
+                                // A patch that failed changed nothing, which its result says.
+                                if matches!(item.get("status").and_then(Value::as_str), Some("failed" | "declined")) {
+                                    let id = item.get("id").and_then(Value::as_str).unwrap_or("patch");
+                                    entry["callId"] = json!(id);
+                                    entries.push(entry);
+                                    entries.push(json!({ "kind": "tool_result", "callId": id, "ok": false, "detail": "the patch failed" }));
+                                } else {
+                                    entries.push(entry);
+                                }
                             }
                         }
                         "mcp_tool_call" | "web_search" => {

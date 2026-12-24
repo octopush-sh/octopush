@@ -150,7 +150,9 @@ describe("the window's URL", () => {
 describe("a Direct run's end", () => {
   const done = (position: number) => stage({ id: `s${position}`, position, status: "done" });
   it("is the last stage at its gate with every other done, or the run completed", () => {
-    expect(runAtEnd(run(), [done(0), done(1), stage({ id: "s2", position: 2, status: "awaiting_checkpoint" })])).toBe(true);
+    expect(runAtEnd(run(), [done(0), done(1), stage({ id: "s2", position: 2, status: "awaiting_checkpoint", startedAt: "t" })])).toBe(true);
+    // Held before it started: its own pane says why.
+    expect(runAtEnd(run(), [done(0), done(1), stage({ id: "s2", position: 2, status: "awaiting_checkpoint" })])).toBe(false);
     expect(runAtEnd(run({ status: "completed" }), [done(0), done(1), done(2)])).toBe(true);
     // An earlier gate, a running stage, a halt or an aborted run is not the end.
     expect(runAtEnd(run(), [done(0), stage({ id: "s1", position: 1, status: "awaiting_checkpoint" }), stage({ id: "s2", position: 2 })])).toBe(false);
@@ -160,7 +162,7 @@ describe("a Direct run's end", () => {
     expect(runAtEnd(run(), [])).toBe(false);
     expect(runAtEnd(null, [done(0)])).toBe(false);
     // Order is by position, not by the list's order.
-    expect(runAtEnd(run(), [stage({ id: "s1", position: 1, status: "awaiting_checkpoint" }), done(0)])).toBe(true);
+    expect(runAtEnd(run(), [stage({ id: "s1", position: 1, status: "awaiting_checkpoint", startedAt: "t" }), done(0)])).toBe(true);
   });
 
   it("counts the files of the latest stage's worktree diff", () => {

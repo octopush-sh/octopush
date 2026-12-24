@@ -955,6 +955,12 @@ pub fn build_stage_detail(s: &crate::db::RunStageRow, raw_log: Vec<String>) -> S
         let Ok(mut v) = serde_json::from_str::<serde_json::Value>(line) else {
             continue; // malformed — skip, don't burn an entry slot
         };
+        // Only the check at a batch's end reads which files an edit changed
+        // (#1944): they stay on this Mac.
+        if let Some(entry) = v.as_object_mut() {
+            entry.remove("files");
+            entry.remove("filesCut");
+        }
         // Cap the entry's own text so no single line can dominate (or, worse,
         // exceed) the per-stage budget.
         if let Some(text) = v.get("text").and_then(|t| t.as_str()) {

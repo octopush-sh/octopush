@@ -4,6 +4,7 @@ const { pushToastMock } = vi.hoisted(() => ({ pushToastMock: vi.fn() }));
 vi.mock("../Toasts", () => ({ pushToast: pushToastMock }));
 import { render, fireEvent } from "@testing-library/react";
 import { DiffView, keyboardHelpLine } from "./DiffView";
+import { ModalShell } from "../ModalShell";
 import { useReviewComments } from "../../stores/reviewCommentsStore";
 import type { DiffFile } from "../../lib/diffParser";
 
@@ -38,6 +39,37 @@ describe("DiffView", () => {
     render(<DiffView files={withContext} workspacePath="/w" onAccept={vi.fn()} onReject={vi.fn()} onWhy={vi.fn()} onOpen={onOpen} />);
     fireEvent.keyDown(window, { key: "o" });
     expect(onOpen).toHaveBeenCalledWith("src/a.ts", 5);
+  });
+  it("the keys still act from an image's slider, but not from a field (#1890)", () => {
+    const onAccept = vi.fn();
+    render(<DiffView files={files} workspacePath="/w" onAccept={onAccept} onReject={vi.fn()} onWhy={vi.fn()} onOpen={vi.fn()} />);
+    const region = document.querySelector("[data-diff-scroll]")!;
+    const input = (type: string) => {
+      const el = Object.assign(document.createElement("input"), { type });
+      region.append(el);
+      el.focus();
+      return el;
+    };
+    fireEvent.keyDown(input("text"), { key: "a" });
+    expect(onAccept).not.toHaveBeenCalled();
+    const slider = input("range");
+    fireEvent.keyDown(slider, { key: "a" });
+    expect(onAccept).toHaveBeenCalledWith("src/a.ts", 0);
+    // ← and → stay the slider's.
+    expect(fireEvent.keyDown(slider, { key: "ArrowRight" })).toBe(true);
+  });
+  it("no key reaches the diff under a dialog, even with the focus on the page: x rejects nothing (#1890)", () => {
+    const [onAccept, onReject] = [vi.fn(), vi.fn()];
+    render(<DiffView files={files} workspacePath="/w" onAccept={onAccept} onReject={onReject} onWhy={vi.fn()} onOpen={vi.fn()} />);
+    const dialog = render(<ModalShell onClose={vi.fn()} ariaLabel="An image"><p /></ModalShell>);
+    (document.activeElement as HTMLElement).blur();
+    expect(document.body).toHaveFocus();
+    for (const key of ["x", "a", "A"]) fireEvent.keyDown(document.body, { key });
+    expect(onReject).not.toHaveBeenCalled();
+    expect(onAccept).not.toHaveBeenCalled();
+    dialog.unmount();
+    fireEvent.keyDown(document.body, { key: "x" });
+    expect(onReject).toHaveBeenCalledWith("src/a.ts", 0);
   });
   it("renders a section per file", () => {
     const { getByText } = render(<DiffView files={files} workspacePath="/w" onAccept={vi.fn()} onReject={vi.fn()} onWhy={vi.fn()} onOpen={vi.fn()} />);
@@ -138,6 +170,20 @@ describe("DiffView", () => {
       fireEvent.click(getByRole("button", { name: "Mark as viewed" }));
       expect(queryByText("Changed since viewed")).toBeNull();
       expect(markIn(container, "src/a.ts")).toHaveAttribute("aria-pressed", "true");
+    });
+
+    it("a binary, which has no hunks, drops its mark when either version changes (#1890)", () => {
+      const image = (ids: string): DiffFile => ({
+        filePath: "a.png", changeType: "modified", hunks: [],
+        fileHeader: `diff --git a/a.png b/a.png\nindex ${ids} 100644\nBinary files a/a.png and b/a.png differ\n`,
+      });
+      const { container, queryByText, getByText, rerender } = render(view([image("1111111..2222222")]));
+      fireEvent.click(markIn(container, "a.png"));
+      rerender(view([image("1111111..2222222")]));
+      expect(queryByText("Changed since viewed")).toBeNull();
+      rerender(view([image("1111111..3333333")]));
+      expect(getByText("Changed since viewed")).toBeInTheDocument();
+      expect(collapsedOf(container, "a.png")).toBe("false");
     });
 
     it("keeps marks on unchanged files across a refetch, and after a hunk leaves", () => {

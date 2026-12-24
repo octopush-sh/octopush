@@ -3135,6 +3135,16 @@ pub async fn get_pipeline(
     Ok(serde_json::json!({ "stages": stages }))
 }
 
+/// The stages of a crew being drawn that won't run at the same time though
+/// nothing orders them, and why (#1944): the builder's line. Saves nothing.
+#[tauri::command]
+pub async fn crew_turns(
+    state: State<'_, AppState>,
+    stages: Vec<crate::db::StageDraft>,
+) -> AppResult<Vec<crate::orchestrator::parallel::Turns>> {
+    Ok(crate::orchestrator::parallel::turns(&state.db.lock(), &stages))
+}
+
 #[tauri::command]
 pub async fn save_pipeline(
     state: State<'_, AppState>,
@@ -3532,6 +3542,7 @@ pub(crate) async fn run_detail(store: &parking_lot::Mutex<crate::db::Db>, run_id
     Ok(serde_json::json!({
         "run": run,
         "stages": stages_json,
+        "sameFiles": crate::orchestrator::parallel::same_files(&store.lock(), run_id)?,
         "provenanceSubjects": provenance_subjects,
         "firstBuild": first_build,
         "posture": posture,
@@ -7691,6 +7702,35 @@ pub async fn read_file_lines(path: String, start: u32, end: u32, max_bytes: usiz
     tokio::task::spawn_blocking(move || read_file_lines_inner(&path, start, end, max_bytes))
         .await
         .map_err(|e| AppError::Other(format!("read_file_lines: {e}")))?
+}
+
+/// What one version of a binary file is (#1890): its kind and size, and an
+/// image's width and height, for Review's file card and the Editor
+/// ([`crate::file_version`]). `None` when the file is no longer the one the
+/// diff read.
+#[tauri::command]
+pub async fn describe_file_version(
+    workspace_path: String,
+    version: crate::file_version::VersionRef,
+) -> AppResult<Option<crate::file_version::FileVersion>> {
+    let workspace = std::path::PathBuf::from(expand_tilde(&workspace_path));
+    tokio::task::spawn_blocking(move || crate::file_version::describe(&workspace, &version))
+        .await
+        .map_err(|e| AppError::Other(format!("describe_file_version: {e}")))?
+}
+
+/// The bytes of an image `describe_file_version` said can be shown. Raw, not
+/// JSON: the webview gets an `ArrayBuffer`, and makes a `blob:` URL of it.
+#[tauri::command]
+pub async fn file_version_image(
+    workspace_path: String,
+    version: crate::file_version::VersionRef,
+) -> AppResult<tauri::ipc::Response> {
+    let workspace = std::path::PathBuf::from(expand_tilde(&workspace_path));
+    tokio::task::spawn_blocking(move || crate::file_version::image_bytes(&workspace, &version))
+        .await
+        .map_err(|e| AppError::Other(format!("file_version_image: {e}")))?
+        .map(tauri::ipc::Response::new)
 }
 
 /// Kept for any non-editor callers that want a plain string read. Capped

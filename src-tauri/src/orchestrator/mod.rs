@@ -205,9 +205,10 @@ pub(crate) fn finished_run_error(status: &str) -> AppError {
 /// What a stage waiting for the director is waiting on, as the decision log
 /// records it (#1425): `halt` (it failed), `question` (it asked through
 /// `ask_director`), `secret_hold` (the secret guard held it before it
-/// started), `boundary` (parked before it started: a budget or a director
-/// pause) or `gate` (a checkpoint after it ran, or a gated review loop).
-/// Pure.
+/// started), `same_files` (held before it started, for files that two stages
+/// changed side by side), `boundary` (parked before it started: a budget or a
+/// director pause) or `gate` (a checkpoint after it ran, or a gated review
+/// loop). Pure.
 pub(crate) fn waiting_on(stage: &crate::db::RunStageRow) -> &'static str {
     let never_ran = stage.started_at.is_none() && stage.artifact.is_none();
     if stage.status == "failed" {
@@ -216,6 +217,8 @@ pub(crate) fn waiting_on(stage: &crate::db::RunStageRow) -> &'static str {
         "question"
     } else if never_ran && stage.secret_hold.as_ref().is_some_and(|h| !h.acknowledged) {
         "secret_hold"
+    } else if never_ran && stage.held_same_files {
+        "same_files"
     } else if never_ran {
         "boundary"
     } else {
@@ -864,9 +867,11 @@ impl Orchestrator {
         let authored = stages.iter().any(|s| !s.parents.is_empty());
         let on_path = if authored { Some(ancestors_of(&stages, review.position)) } else { None };
         // Siblings said not to clash with the target keep their finished
-        // work (#1944).
-        let marked = stages.iter().filter(|s| self.lane(s).0 == parallel::Lane::Marked).map(|s| s.position).collect();
-        let spared = if authored { parallel::spared_by_loop(&stages, target_pos, review.position, &marked) } else { Default::default() };
+        // work (#1944), but for one that ships.
+        let lanes: Vec<(i64, parallel::Lane)> = stages.iter().map(|s| (s.position, self.lane(s).0)).collect();
+        let on = |lane| lanes.iter().filter(|(_, l)| *l == lane).map(|(p, _)| *p).collect();
+        let (marked, ships) = (on(parallel::Lane::Marked), on(parallel::Lane::Ships));
+        let spared = if authored { parallel::spared_by_loop(&stages, target_pos, review.position, &marked, &ships) } else { Default::default() };
         for s in &stages {
             let in_window = s.position >= target_pos && s.position <= review.position && !spared.contains(&s.position);
             let feeds_review = match &on_path {
@@ -1077,13 +1082,14 @@ impl Orchestrator {
     /// Append a notice entry to a stage's work journal, persisted AND emitted
     /// live — the shared shape for orchestration decisions that must explain
     /// themselves in the journal (gate fallbacks, escalations, loop events).
+    /// Live on the unwrapped sink: the persisting one would write it again.
     /// Best-effort: a journal write failure never masks the decision itself.
     fn journal_notice(&self, run_id: &str, stage_id: &str, text: &str) {
         let entry = serde_json::json!({ "kind": "notice", "text": text });
         if let Err(e) = self.db.lock().append_stage_log(run_id, stage_id, &entry.to_string()) {
             tracing::warn!(stage_id = %stage_id, "journal notice write failed: {e}");
         }
-        self.events.emit(
+        self.raw_events.emit(
             crate::orchestrator::live::RUN_LOG_EVENT,
             serde_json::json!({ "runId": run_id, "stageId": stage_id, "entry": entry }),
         );
@@ -1108,7 +1114,7 @@ impl Orchestrator {
         if let Err(e) = self.db.lock().append_stage_log(run_id, stage_id, &json) {
             tracing::warn!(stage_id = %stage_id, "halt journal write failed: {e}");
         }
-        self.events.emit(
+        self.raw_events.emit(
             crate::orchestrator::live::RUN_LOG_EVENT,
             serde_json::json!({ "runId": run_id, "stageId": stage_id, "entry": entry }),
         );
@@ -2478,6 +2484,55 @@ impl Orchestrator {
         Ok(true)
     }
 
+    /// Parks an about-to-start Action stage, like a budget stop, while it
+    /// would ship files that two stages changed side by side and nobody has
+    /// seen (#1944). Approving it, or any gate since, lets it go. Returns
+    /// `true` when it parked.
+    fn same_files_gate(&self, run_id: &str, stage: &RunStageRow) -> AppResult<bool> {
+        if self.lane(stage).0 != parallel::Lane::Ships {
+            return Ok(false);
+        }
+        let lines = parallel::same_files(&self.db.lock(), run_id)?;
+        let unseen: Vec<&str> = lines.iter().filter(|l| !l.seen).map(|l| l.text.as_str()).collect();
+        if unseen.is_empty() {
+            return Ok(false);
+        }
+        self.db.lock().set_run_stage_status(&stage.id, "awaiting_checkpoint")?;
+        self.db.lock().set_stage_held_same_files(&stage.id, true)?;
+        self.journal_notice(run_id, &stage.id, &format!("held before it started. {}", unseen.join(" ")));
+        self.emit_run_update(run_id);
+        self.emit_checkpoint(run_id, &stage.id, "decision");
+        Ok(true)
+    }
+
+    /// Say on the stages of a batch that wrote side by side which files two
+    /// of them changed, recorded on the run ([`parallel::check_same_files`]),
+    /// and which changed that none of them reports. Best-effort: a failure is
+    /// logged and never stops the run.
+    fn check_side_by_side(&self, run: &crate::db::RunRow, batch: &[RunStageRow]) {
+        let ids: Vec<String> = batch.iter().map(|s| s.id.clone()).collect();
+        let checked = parallel::check_same_files(&self.db.lock(), &run.id, &ids);
+        let checked = checked.unwrap_or_else(|e| {
+            tracing::warn!(run_id = %run.id, "couldn't compare the files stages changed side by side: {e}");
+            Default::default()
+        });
+        for (stage_id, text) in &checked.notices {
+            self.journal_notice(&run.id, stage_id, text);
+        }
+        let writers: Vec<&RunStageRow> =
+            batch.iter().filter(|s| !s.co_writers.is_empty() && !self.stage_is_read_only(s)).collect();
+        let (Some(first), Some(reported), Ok(ws)) = (writers.first(), checked.reported, self.workspace_path(run)) else { return };
+        let rows = self.db.lock().list_run_stages(&run.id).unwrap_or_default();
+        let Some(baseline) = rows.into_iter().find(|s| s.id == first.id).and_then(|s| s.baseline_commit) else { return };
+        let mut others = git_baseline::changed_since(&ws, &baseline).unwrap_or_default();
+        others.retain(|f| !reported.contains(&f.to_lowercase()));
+        if !others.is_empty() {
+            for s in writers {
+                self.journal_notice(&run.id, &s.id, &parallel::unreported_line(&others));
+            }
+        }
+    }
+
     /// Ask a running run to pause at its next stage boundary. Consumed once, in
     /// `drive_inner`. A no-op if the run isn't driving (the flag is harmless).
     pub fn request_pause(&self, run_id: &str) {
@@ -2676,7 +2731,7 @@ impl Orchestrator {
             // approves a secret. Detached runs and Routines park the same way.
             let mut held = false;
             for s in &batch {
-                held |= self.secret_gate(&run, s).await?;
+                held |= self.secret_gate(&run, s).await? || self.same_files_gate(run_id, s)?;
             }
             if held {
                 self.db.lock().set_run_status(run_id, "paused", false)?;
@@ -2750,6 +2805,9 @@ impl Orchestrator {
                     self.journal_notice(run_id, &s.id, POSTURE_TIGHTENED);
                 }
             }
+            // Before any outcome resets a row, and on an abort too: what they
+            // wrote stays in the worktree.
+            self.check_side_by_side(&run, &batch);
             self.emit_run_update(run_id);
 
             // An abort issued WHILE the batch was in flight wins over whatever
@@ -2853,17 +2911,10 @@ impl Orchestrator {
     }
 
     /// How `s` may share the worktree with other stages, and whether it is a
-    /// Codex writer. An Action role ignores its mark, whenever it became one.
+    /// Codex writer ([`parallel::lane`]).
     fn lane(&self, s: &crate::db::RunStageRow) -> (parallel::Lane, bool) {
-        if self.stage_is_read_only(s) {
-            return (parallel::Lane::ReadOnly, false);
-        }
-        let lane = match self.db.lock().get_role(&s.role).ok().flatten() {
-            Some(role) if !role.ships() && s.parallel_safe => parallel::Lane::Marked,
-            Some(role) if !role.ships() => parallel::Lane::Writer,
-            _ => parallel::Lane::Ships,
-        };
-        (lane, Self::is_codex_cli(s))
+        let reads = self.stage_is_read_only(s);
+        parallel::lane(&self.db.lock(), reads, &s.role, s.parallel_safe, Self::is_codex_cli(s))
     }
 
     /// Record, as `batch` starts, which other stages can write in the
@@ -3204,11 +3255,31 @@ impl Orchestrator {
                 "Another stage of this run is still at work. Decide once it ends, or stop it first.".into(),
             ));
         }
-        let waiting = |s: &&RunStageRow| matches!(s.status.as_str(), "awaiting_checkpoint" | "failed") && stage_id.is_none_or(|id| s.id == id);
-        match (action, stages.iter().find(waiting).and_then(parallel::discard_refusal)) {
-            (CheckpointAction::Discard, Some(why)) => Err(AppError::Other(why)),
-            _ => Ok(()),
+        if !matches!(action, CheckpointAction::Discard) {
+            return Ok(());
         }
+        let waiting = |s: &&RunStageRow| matches!(s.status.as_str(), "awaiting_checkpoint" | "failed") && stage_id.is_none_or(|id| s.id == id);
+        match stages.iter().find(waiting).and_then(|s| self.discard_refusal(s)) {
+            Some(why) => Err(AppError::Other(why)),
+            None => Ok(()),
+        }
+    }
+
+    /// [`parallel::discard_refusal`], and one more: a baseline from before the
+    /// attempt began is an earlier attempt's, left by a version that didn't
+    /// clear it when the app quit before the new one was taken.
+    fn discard_refusal(&self, s: &RunStageRow) -> Option<String> {
+        if let Some(why) = parallel::discard_refusal(s) {
+            return Some(why);
+        }
+        let began = chrono::DateTime::parse_from_rfc3339(s.started_at.as_deref()?).ok()?.timestamp();
+        let run = self.db.lock().get_run(&s.run_id).ok()??;
+        let taken = git_baseline::taken_at(&self.workspace_path(&run).ok()?, s.baseline_commit.as_deref()?)?;
+        (taken < began).then(|| {
+            "Nothing was discarded: the only snapshot of the worktree for this stage is from before it started, so going back \
+             to it could take other stages' work too. Undo what you don't want in Review."
+                .into()
+        })
     }
 
     /// Whether the run is still open (running or paused): a decision on it
@@ -3320,8 +3391,10 @@ impl Orchestrator {
             }
         }
 
-        if let (CheckpointAction::Discard, Some(why)) = (&action, blocked.as_ref().and_then(parallel::discard_refusal)) {
-            return Err(AppError::Other(why));
+        if matches!(action, CheckpointAction::Discard) {
+            if let Some(why) = blocked.as_ref().and_then(|s| self.discard_refusal(s)) {
+                return Err(AppError::Other(why));
+            }
         }
 
         // Dropping a deferred call only makes sense on a stage whose resumed
@@ -3461,8 +3534,11 @@ impl Orchestrator {
                         } else if s.started_at.is_none() && s.artifact.is_none() {
                             // Budget-parked: the stage never ran. Release it to
                             // pending so it actually executes (past the gate).
+                            // Held for files two stages changed (#1944), it
+                            // skips no budget gate, like a secret hold.
                             self.db.lock().set_run_stage_status(&s.id, "pending")?;
-                            budget_override = true;
+                            self.db.lock().set_stage_held_same_files(&s.id, false)?;
+                            budget_override = !s.held_same_files;
                         } else {
                             self.db.lock().set_run_stage_status(&s.id, "done")?;
                         }

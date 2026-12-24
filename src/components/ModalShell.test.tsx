@@ -190,6 +190,19 @@ describe("ModalShell focus management", () => {
     expect(innerClose).toHaveBeenCalledTimes(1);
   });
 
+  it("a drag that began inside and was let go over the backdrop doesn't close it (#1890)", () => {
+    const onClose = vi.fn();
+    render(<ModalShell onClose={onClose} ariaLabel="Drag test"><p>an image</p></ModalShell>);
+    const backdrop = screen.getByRole("dialog");
+    // The browser sends the click to what both ends share: the backdrop.
+    fireEvent.pointerDown(screen.getByText("an image"));
+    fireEvent.click(backdrop);
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.pointerDown(backdrop);
+    fireEvent.click(backdrop);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it("does not break backdrop click-to-close", () => {
     const onClose = vi.fn();
     render(

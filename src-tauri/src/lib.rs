@@ -28,10 +28,12 @@ pub mod epiku_handoffs;
 pub mod error;
 mod file_open;
 mod file_seen;
+mod file_version;
 pub mod findings;
 mod fleet_status;
 pub mod fs_safe;
 pub mod handoff;
+mod image_header;
 mod menu_bar;
 pub mod gateway;
 pub mod git_ops;
@@ -366,6 +368,7 @@ pub fn run() {
             // Direct mode (orchestration)
             commands::list_pipelines,
             commands::get_pipeline,
+            commands::crew_turns,
             commands::save_pipeline,
             commands::delete_pipeline,
             commands::export_crew,
@@ -466,6 +469,8 @@ pub fn run() {
             commands::read_file,
             commands::read_file_checked,
             commands::read_file_lines,
+            commands::describe_file_version,
+            commands::file_version_image,
             commands::write_file,
             commands::file_meta,
             // File edits (Review canvas)

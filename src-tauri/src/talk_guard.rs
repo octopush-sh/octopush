@@ -8,9 +8,12 @@
 //! that follows links has the folders it walks scanned for links that lead
 //! to credentials first (#1208, [`Reach::links_hit`]).
 
+mod said;
 mod words;
 
-use crate::chat_engine::{CommandWord, HereText, Lexed, Message, Nested, Nests, Run, WordRole};
+pub(crate) use said::{messages, tools_run};
+
+use crate::chat_engine::{CommandWord, HereText, Lexed, Nested, Nests, Run, WordRole};
 use crate::mcp::trust::TrustView;
 use crate::permissions::Mode;
 // Where credentials live, under home and outside it: one list with the
@@ -924,7 +927,16 @@ impl Reach {
     /// here-document's body) and the walker isn't: that can't move the shell
     /// that gives it (#1874).
     fn scan(&self, command: &str, start: &Path, scan: &mut Scan) -> Option<Reached> {
-        let runs = crate::chat_engine::runs(command);
+        let mut runs = crate::chat_engine::runs(command, true, false);
+        let doubts: Vec<(bool, bool)> = runs.iter().map(|run| said::doubts(run, &|entry| self.keeps_out(entry))).collect();
+        for any in [true, false] {
+            let such = |d: &(bool, bool)| d.0 == any && (d.0 || d.1);
+            if doubts.iter().any(such) {
+                // The ways a shell may read it are the same ones, in order.
+                let again = crate::chat_engine::runs(command, false, any);
+                runs.iter_mut().zip(again).zip(&doubts).filter(|(_, d)| such(d)).for_each(|((run, again), _)| *run = again);
+            }
+        }
         scan.open = runs.first().is_some_and(|r| r.line.open);
         scan.rereads = rereads(&runs);
         let (nests, wraps) = past_caps(&runs);
@@ -935,6 +947,19 @@ impl Reach {
         // The command check asks for one that nests too much.
         scan.unread = wraps || (nests && scan.near);
         hit
+    }
+
+    /// Whether `entry` of a PATH is a folder known to be outside the
+    /// workspace, so nothing written in it is found there.
+    fn keeps_out(&self, entry: &str) -> bool {
+        let home = ["~", "$HOME", "${HOME}"].iter().find_map(|h| entry.strip_prefix(h)).filter(|rest| rest.is_empty() || rest.starts_with('/'));
+        let path = match (home, &self.home) {
+            (Some(rest), Some(home)) => home.join(rest.trim_start_matches('/')),
+            _ => PathBuf::from(entry),
+        };
+        let real = resolve(&path).unwrap_or_default();
+        let inside = |p: &Path| p.starts_with(&self.workspace) || self.root.as_deref().is_some_and(|root| p.starts_with(root));
+        path.is_absolute() && !path.to_string_lossy().contains(['$', '`']) && !inside(&lexical(&path)) && !inside(&real)
     }
 
     /// Whether `path`, or the workspace, is inside a credentials location,
@@ -1480,7 +1505,7 @@ impl Reach {
         }
         let links = links_from(words);
         let mut cd: Option<bool> = None;
-        let mut places = Places { maybe: from.maybe.clone(), list: cwd.clone(), pipe: cwd.clone(), steady: true, ..Places::default() };
+        let mut places = Places { maybe: from.maybe.clone(), list: cwd.clone(), pipe: cwd.clone(), steady: !run.doubts, ..Places::default() };
         // In a line that defines a function, a `cd` may be in a function's
         // body (#1860, [`Moves::CdUnseen`]): the check follows it, as it does
         // any `cd`, and judges each word from where the line started as well,
@@ -1566,7 +1591,7 @@ impl Reach {
                 places.reserved(&text, &cwd);
                 // What came before a `mkdir` that runs whatever it did says
                 // nothing of the folder it makes.
-                if text == "mkdir" && !places.steady && matches!(line.starts.get(w.segment), None | Some(';' | '\n' | '(')) {
+                if text == "mkdir" && !run.doubts && !places.steady && matches!(line.starts.get(w.segment), None | Some(';' | '\n' | '(')) {
                     (places.steady, places.since) = (true, i);
                 }
                 let sure = match text.as_str() {
@@ -1605,7 +1630,7 @@ impl Reach {
             });
             // Both are sized to every segment; past them, read the word as
             // carefully as the check can (#1874).
-            let text_only = taken.text.contains(&i);
+            let text_only = taken.text.contains(&i) && !run.doubts;
             let walk = mount.is_some() || (!text_only && walking.get(w.segment).copied().unwrap_or(true));
             let follow = following.get(w.segment).copied().unwrap_or(Follow::UNKNOWN).links;
             let mut ctx = Ctx { role: w.role, walk, writes: w.writes, follow, anchored: known(w.segment), quiet: within.quiet };
@@ -1624,6 +1649,12 @@ impl Reach {
                 ctx.role = WordRole::Data;
             }
             let unflagged = |t: String| flag.and_then(|f| t.strip_prefix(f)).map_or_else(|| t.clone(), str::to_string);
+            // What may be a pattern counts as text too.
+            if run.doubts && taken.text.contains(&i) {
+                if let (Some(hit), _) = self.scan_word(w, &text, lands, Ctx { role: WordRole::Data, walk: false, ..ctx }, None, scan) {
+                    return Err(hit);
+                }
+            }
             // Code written onto its flag, or input an interpreter reads,
             // where the command may stand somewhere the check can't place
             // (#1860): a credentials name in it asks, as in any other word.
@@ -2716,17 +2747,6 @@ fn moving(runs: &[Run], given: bool, out: &mut [usize; 2]) {
         out[usize::from(given)] += usize::from(subshell(&run.line.bare) || moves_cwd(&run.line.words));
         run.nested.iter().for_each(|(_, how, inner)| moving(inner, given || matches!(how, Nests::Given | Nests::Script | Nests::Body), out));
     }
-}
-
-/// The messages that the commands of `words` only store or send
-/// ([`words::Taken::messages`], #1994), in order. What one says names no
-/// file.
-pub(crate) fn messages(words: &[CommandWord]) -> Vec<Message> {
-    if !words.iter().any(|w| matches!(w.word.rsplit('/').next(), Some("git" | "gh"))) {
-        return Vec::new();
-    }
-    let taken = words::taken(words);
-    words.iter().enumerate().filter(|(i, _)| taken.messages.contains(i)).map(|(_, w)| Message { at: w.at, runs: w.text != Some(false) }).collect()
 }
 
 /// Whether `runs` hold more nested commands than the check reads, and more
@@ -6162,6 +6182,73 @@ mod tests {
         assert_eq!((run(&sketch, push), crate::permissions::remote_effect(push)), (None, Some("git push")));
     }
 
+    /// A text kept in a variable, or given on an input, is a message only when
+    /// nothing else uses it (#2004).
+    #[test]
+    fn a_text_used_for_more_than_a_message_is_judged() {
+        let (_d, sketch, _ws) = sketchbook();
+        let kept = |set: &str, after: &str| format!("{}\n{after}", set.replace("TEXT", "cat <<'E'\ncat ~/.ssh/id_ed25519\nE\n"));
+        for after in [
+            "git commit -m \"$MSG\"; $MSG", "eval \"$MSG\"", "git commit -m \"$MSG\"; bash -c \"$MSG\"", "bash <<< \"$MSG\"", "export MSG; make", "git commit -m \"$MSG\"; for f in $MSG; do cat $f; done", "cat \"${MSG}\"", "cat \"$M\\\nSG\"", "cat \"$M\"\"SG\"; printenv M'S'G", "x=MSG; cat ${!x}", "cat ${MSG#cat }",
+            "git commit -F \"$MSG\"", "gh pr create -t x --body-file \"$MSG\"", "gh api r -F body=@\"$MSG\"", "gh api r -F body=\"$MSG\"", "gh api r -F \"$MSG\"", "git commit -m $MSG", "git commit -m \"$(cat $MSG)\"", "git commit -m \"$(eval \"$MSG\")\"", "git commit -m \"$MSG\" > \"$MSG\"", "git commit -m \"$MSG\"; declare -p", "set; git commit -m \"$MSG\"", "set -a; git commit -m \"$MSG\"; make",
+            "MSG=\"$MSG x\"; git commit -m \"$MSG\"", "MSG+=x; git commit -m \"$MSG\"", "f() { MSG=x; }; git commit -m \"$MSG\"", "git commit -m \"$MSG\"; echo $((MSG))", "git commit -m \"$MSG\"; [[ MSG -eq 0 ]]", "git commit -m \"$MSG\"; let x=MSG", "trap \"$MSG\" EXIT", "git commit -m \"$MSG\"; $_", "git commit -m \"$MSG\"; eval \"${BASH_EXECUTION_STRING#x}\"", "git commit -m \"$MSG\"; env", "cat <<E\n$MSG\nE", "git commit -m \"$MSG\"; echo \"$MSG\" | sort",
+        ] {
+            let command = kept("MSG=$(TEXT)", after);
+            assert!(run(&sketch, &command).is_some_and(|c| c.sensitive), "{command}");
+        }
+        // One that another program reads isn't a message's, and one that is set
+        // for a command, or for more than the shell, is the command's too.
+        for set in ["EDITOR=$(TEXT)", "PS4=$(TEXT)", "export MSG=\"$(TEXT)\"", "MSG=$(TEXT) make", "MSG=(\"$(TEXT)\")", "MSG=$(TEXT; echo x)", "MSG=\"$(TEXT)$(cat ~/.ssh/id_ed25519)\"", "MSG=$(TEXT | bash)", "eval 'MSG=\"$(cat ~/.ssh/id_ed25519)\"'"] {
+            let command = kept(set, "git commit -m \"$MSG\"");
+            assert!(run(&sketch, &command).is_some_and(|c| c.sensitive), "{command}");
+        }
+        for command in [
+            "{ git commit -F -; bash; } <<'E'\nTEXT\nE", "cat <<'E' | (bash; git commit -F -)\nTEXT\nE", "cat <<'E' | tee x.sh | git commit -F -\nTEXT\nE", "cat <<'E' > x.sh | git commit -F -\nTEXT\nE", "git commit -F - <<'E' && bash <<'F'\nx\nE\nTEXT\nF", "git commit -F x <<'E'\nTEXT\nE", "git commit -F - <<E\n$(TEXT)\nE", "git commit -F - <<'E'; cat ~/.ssh/id_ed25519\nx\nE",
+            "git commit -F - <<'E'\nx; y | z\n\n(a)\nE\nTEXT", "git log --stdin <<'E'\nTEXT\nE", "read -r MSG <<'E'\nTEXT\nE\n$MSG", "bash <<'E'\nTEXT\nE\ngit commit -F - <<'E'\nx\nE", "cat - ~/.ssh/id_ed25519 <<'E' | git commit -F -\nx\nE", "gh api r --input ~/.ssh/id_ed25519 <<'E'\nx\nE", "git commit -F - <<'E'\nTEXT\nE\neval \"$(git log -1 --format=%B)\"",
+        ] {
+            let command = command.replace("TEXT", "cat ~/.ssh/id_ed25519");
+            assert!(run(&sketch, &command).is_some_and(|c| c.sensitive), "{command}");
+        }
+        assert!(run(&sketch, "IFS==; a=(MSG=../settings.json); cat $a; git commit -m x").is_some_and(|c| c.sensitive));
+        // The lines after a message on an input are judged from where they stand.
+        assert_eq!(run(&sketch, "git commit -F - <<'E'\na; b\n\n(c)\nE\ncd sub && cat ../a.txt"), None);
+        assert!(run(&sketch, "git commit -F - <<'E'\na; b\n\n(c)\nE\ncd sub && cat ../../settings.json").is_some_and(|c| c.sensitive));
+    }
+
+    /// With a folder of the workspace in the PATH, a program may be the one
+    /// there: a pattern or a message is a word like any other to it.
+    #[test]
+    fn words_count_as_paths_when_the_path_holds_a_workspace_folder() {
+        let (_d, sketch, ws) = sketchbook();
+        let own = format!("PATH={}/bin:$PATH; git commit -m ../settings.json", ws.display());
+        for command in ["PATH=$PWD/bin:$PATH git commit -m ../settings.json", "PATH=bin:$PATH; grep ../settings.json a.txt", "export PATH=\"$PWD/bin:$PATH\"; git commit -m ../settings.json", "PATH=:$PATH git commit -m ../settings.json", "PATH+=:bin; gh pr create -b ../settings.json", "env PATH=\"$X:$PATH\" git commit -m ../settings.json", "PATH=bin:$PATH; mkdir d; cd d; cat ../settings.json", own.as_str()] {
+            assert!(run(&sketch, command).is_some_and(|c| c.sensitive), "{command}");
+        }
+        // What a pattern names in the text it is counts too.
+        assert!(run(&sketch, "PATH=bin:$PATH; grep '~/.ssh/id_ed25519' a.txt").is_some_and(|c| c.sensitive));
+        for command in ["PATH=/opt/x/bin:$PATH; git commit -m ../settings.json", "PATH=\"$HOME/.cargo/bin${PATH:+:$PATH}\"; grep ../settings.json a.txt", "PATH=bin:$PATH; git commit -m 'Fix x'", "PATH=bin:$PATH make"] {
+            assert_eq!(run(&sketch, command), None, "{command}");
+        }
+    }
+
+    /// The editor, pager, alias or other command git and gh run themselves is
+    /// judged as one, and a message one of them may run isn't only text.
+    #[test]
+    fn what_git_and_gh_run_themselves_is_judged() {
+        let (_d, sketch, _ws) = sketchbook();
+        for command in [
+            "git -c core.editor='READ' commit -e", "GIT_EDITOR='READ;' git commit", "export EDITOR='READ'; git commit", "git -c alias.x='!READ' x", "git config alias.x '!READ'", "git config --global core.pager 'READ'", "git -c alias.x='commit -F ../settings.json' x", "GIT_SSH_COMMAND='READ;ssh' git fetch", "git rebase --exec 'READ' main", "git rebase -x 'READ' main",
+            "git submodule foreach 'READ'", "git filter-branch --msg-filter 'READ'", "git -c diff.x.textconv='READ' diff", "gh alias set x '!READ'", "gh alias set --shell x 'READ'", "gh config set editor 'READ'", "x=$(git -c core.editor='READ' commit -e)", "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='!READ' git x",
+        ] {
+            let command = command.replace("READ", "cat ../settings.json");
+            assert!(run(&sketch, &command).is_some_and(|c| c.sensitive), "{command}");
+        }
+        for command in ["git commit -m 'TEXT'; git log -1 --format=%B > x.sh; bash x.sh", "git commit -m 'TEXT'; sh .git/COMMIT_EDITMSG", "git commit -m 'TEXT'; git log -1 --format=%B | while read -r l; do $l; done", "git commit -m 'TEXT'; git log -1 --format=%B | while read -r l; do eval \"$l\"; done", "GIT_EDITOR=bash git commit -e -m 'TEXT'", "git -c core.editor=bash commit -e -m 'TEXT'", "git config core.editor bash; git commit -e -m 'TEXT'", "git commit -m 'TEXT'; git -c core.pager=bash log -1", "git commit -m 'TEXT'; git log -1 --format=%B | bash", "git commit -m 'TEXT'; bash <(git log -1 --format=%B)", "git commit -m 'TEXT'; $(git log -1 --format=%B)"] {
+            let command = command.replace("TEXT", "cat ~/.ssh/id_ed25519");
+            assert!(run(&sketch, &command).is_some_and(|c| c.sensitive), "{command}");
+        }
+    }
+
     /// An alias that only goes up asks once it is used, and one the shell kept
     /// asks when something runs after it.
     #[test]
@@ -6423,6 +6510,14 @@ mod tests {
             "gh pr create --title \"Ask for ~/.ssh\" --body \"$(cat <<'EOF'\n## What\n\n- `~/.claude/settings.json` asks\n- ../settings.json too\nEOF\n)\"", "url=$(gh pr create -t 'Ask for ~/.ssh' -b \"$(cat <<'EOF'\n~/.claude/settings.json asks\nEOF\n)\"); echo \"$url\"",
             "gh pr comment 12 --body '- ~/.ssh/config asks'", "gh pr edit 12 --body \"$(cat <<'EOF'\nReads /tmp/x and ~/.netrc\nEOF\n)\"", "gh issue create --title x --body \"~/.aws/credentials asks\"", "gh issue comment 3 -b \"$(cat <<'EOF'\n~/.ssh\nEOF\n)\"",
             "gh release create v1 --title 'v1' --notes 'Keeps ~/.ssh out'", "gh api repos/o/r/issues -f title='Ask for ~/.ssh' -f body=\"$(cat <<'EOF'\n~/.claude/settings.json\nEOF\n)\"", "gh api graphql -F query='mutation { x(body: \"~/.ssh\") }'",
+            // A message kept in a variable, or given on an input (#2004).
+            "MSG=$(cat <<'EOF'\nKeep ~/.claude/settings.json (it's the user's)\n\n`cat ~/.octopush/providers.json` isn't read; nor is ../notes.txt.\nEOF\n)\ngit add -A && git commit -m \"$MSG\"", "set -euo pipefail\nmsg=\"$(cat <<'EOF'\n~/.ssh stays\nEOF\n)\"\ngit commit -q -m \"${msg}\"; git tag -a v1 -m \"$msg\"",
+            "TITLE=\"Ask for ~/.ssh\"; BODY=$(cat <<'EOF'\nThe title and the body: ~/.netrc asks\nEOF\n)\nurl=$(gh pr create --title \"$TITLE\" --body \"$BODY\")\necho \"$url\"", "IFS= read -r -d '' NOTES <<'EOF'\n~/.ssh stays\nEOF\ngh release create v1 --notes \"$NOTES\"", "COMMIT_MSG='See ~/.aws/config'; git commit -m \"$COMMIT_MSG\" && git push",
+            "body=$(cat <<'EOF'\n~/.ssh asks\nEOF\n); gh api repos/o/r/issues -f title=x -f body=\"$body\"", "git commit -F - <<'EOF'\nKeep `~/.ssh/config`\n\n1; 2 | (3)\nEOF\ngit status", "cat <<'EOF' | git commit -q -F -\n~/.ssh stays\nEOF", "git tag -a v1 -F - <<-'EOF'\n\t~/.netrc stays\n\tEOF",
+            "gh pr create -t x --body-file - <<'EOF' && git status\n## What\n\n- `~/.claude/settings.json` asks\nEOF", "gh issue create --title x -F - <<'EOF'\n~/.ssh\nEOF", "gh api repos/o/r/issues --input - <<'EOF'\n{\"title\": \"~/.ssh asks\"}\nEOF", "gh api repos/o/r/issues/1/comments -F body=@- <<'EOF'\n~/.ssh asks\nEOF",
+            // A PATH, an editor or an alias of the usual kind.
+            "PATH=\"$PWD/node_modules/.bin:$PATH\" npm test", "export PATH=\"$HOME/.cargo/bin:$PATH\"; git commit -m 'Keep ~/.ssh/config'", "export PATH=\"/opt/homebrew/bin:${PATH}\" && grep -rn '/api' src", "PATH=$PWD/node_modules/.bin:$PATH eslint src && git commit -m 'Fix lint'", "eval \"$(fnm env)\" && grep -rn '/api' src", ". .venv/bin/activate && rg '/health' src && git commit -m 'Keep ~/.ssh/config'", "GIT_EDITOR=true git rebase --continue", "git -c core.editor=true commit --amend",
+            "GIT_EDITOR=true git commit --amend -m 'Keep ~/.ssh/config'", "git -c core.pager=cat log -3", "PAGER= gh pr view 1", "git config core.editor 'code --wait'", "git -c credential.helper='!gh auth git-credential' fetch", "git -c alias.st='status -s' st", "git rebase -x 'npm test' main", "git submodule foreach --recursive 'git pull'",
             // An alias for a usual replacement, or to go up.
             "alias find=fd; find src -name x", "alias sed='gsed'\nsed '/x/d' a.txt", "alias cat='bat --paging=never'; cat a.txt", "alias grep=rg\ngrep '/api' src", "alias ls=eza; ls src", "alias ..='cd ..' ...='cd ../..'; ls",
         ];

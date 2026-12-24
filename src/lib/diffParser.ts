@@ -4,6 +4,7 @@
  * for the Review canvas Accept/Reject UI.
  */
 
+import { diffHeaderPath } from "./gitPath";
 import { wordDiff, type WordSegment } from "./wordDiff";
 
 // ─── Full diff parse (for Review canvas) ──────────────────────────
@@ -60,8 +61,7 @@ export function parseFullDiff(diff: string): DiffFile[] {
 
     // Extract file path from the first line: "diff --git a/path b/path"
     const firstLine = sectionLines[0] ?? "";
-    const pathMatch = firstLine.match(/^diff --git a\/(.+) b\/(.+)$/);
-    const filePath = pathMatch ? pathMatch[2] : firstLine;
+    const filePath = diffHeaderPath(firstLine) ?? firstLine;
 
     // Detect change type from headers.
     const isNew = sectionLines.some(
