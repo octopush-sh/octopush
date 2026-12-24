@@ -4691,7 +4691,17 @@ mod tests {
         }
         let ledger = Ledger::default();
         ledger.rewatch("t", NO_PID, None);
-        assert!(ledger.judge_proofs(at, all, shows("n1")).is_empty(), "read, and no report yet");
+        // A shell started inside it reports with its nonce and another pid:
+        // that proves nothing, before the nonce reads or after.
+        let nested = || {
+            let bodies = ReportScanner::new("", NO_PID).bodies(report_seq("n1", &format!("{}:1:0:1:1:1", NO_PID + 7)).as_bytes());
+            assert_eq!(bodies.len(), 1);
+            reported_unread(&ledger.proofs(), "t", NO_PID, &bodies)
+        };
+        assert_eq!(nested(), None);
+        assert!(ledger.judge_proofs(at, all, shows("n1")).is_empty(), "read, and no report of its own yet");
+        assert_eq!(nested(), None);
+        assert_eq!(ledger.proof("t"), Some(Proof::Waiting));
         assert_eq!(early(&ledger, "n9", "1:0:1:1:1"), None);
         assert_eq!(early(&ledger, "n1", "1:0:1:1:1"), Some("proven"));
         // Past what is held (the first with each nonce), one counts for nothing.
