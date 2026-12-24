@@ -435,7 +435,7 @@ function StageSection({
       </div>
 
       {stage.error && (
-        <p className="mt-2 whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-octo-rouge">
+        <p className="octo-selectable mt-2 whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-octo-rouge">
           {stage.error}
         </p>
       )}
@@ -515,7 +515,13 @@ function Journal({ entries }: { entries: unknown[] }) {
         }
         if (l.kind === "tool_result" && (l.detail || l.ok !== undefined)) {
           return (
-            <div key={i} className={`octo-rise-in truncate py-0.5 pl-4 font-mono text-[11px] ${l.ok === false ? "text-octo-rouge" : "text-octo-mute"}`}>
+            // A failed call's words are whole; the view stays inert text.
+            <div
+              key={i}
+              className={`octo-rise-in py-0.5 pl-4 font-mono text-[11px] ${
+                l.ok === false ? "octo-selectable whitespace-pre-wrap break-words text-octo-rouge" : "truncate text-octo-mute"
+              }`}
+            >
               {l.detail ?? (l.ok === false ? "failed" : "ok")}
             </div>
           );

@@ -222,7 +222,8 @@ describe("toasts are lifted cards", () => {
       pushToast({ level: "success", title: "Pushed", action: { label: "View on GitHub", onClick: () => {} } });
       pushToast({ level: "error", title: "Push failed", body: "rejected" });
     });
-    const status = screen.getByRole("status");
+    // The words are announced; the card around them holds the buttons too.
+    const status = screen.getByRole("status").closest("[data-level='success']")!;
     for (const cls of ["bg-octo-panel", "rounded-card", "shadow-[var(--lift-float)]", "octo-rise-in", "border-octo-hairline-soft"]) {
       expect(status.className.split(" ")).toContain(cls);
     }
@@ -230,7 +231,7 @@ describe("toasts are lifted cards", () => {
     expect(screen.getByRole("button", { name: "View on GitHub" })).toHaveAttribute("data-variant", "ghost");
     const alert = screen.getByRole("alert");
     expect(alert).toHaveTextContent("Push failed");
-    expect(alert.className).toContain("border-octo-rouge/40");
+    expect(alert.closest("[data-level='error']")!.className).toContain("border-octo-rouge/40");
     // Every icon in a toast is named by its card, and Dismiss is an icon button.
     expect(screen.getAllByRole("button", { name: "Dismiss notification" })).toHaveLength(2);
   });

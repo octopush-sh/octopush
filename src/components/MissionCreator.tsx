@@ -44,6 +44,7 @@ import { testBrief } from "../lib/testBrief";
 import { useChatStore } from "../stores/chatStore";
 import { useProjectStore } from "../stores/projectStore";
 import { tourId } from "../lib/tour/ids";
+import { errorText } from "../lib/statusReport";
 
 interface Props {
   projectId: string;
@@ -430,7 +431,7 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
         pushToast({
           level: "error",
           title: "Couldn't save the project's setup script",
-          body: `The mission was created, but a Routine's fresh workspace keeps the previous script: ${String(e).split("\n")[0]}`,
+          body: `The mission was created, but a Routine's fresh workspace keeps the previous script: ${errorText(e)}`,
         }),
       );
     if (linkIssueKeyOnCreate) {

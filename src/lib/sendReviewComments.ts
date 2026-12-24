@@ -18,6 +18,7 @@ import { useRunsStore } from "../stores/runsStore";
 import { useChatStore } from "../stores/chatStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
 import { pushToast } from "../components/Toasts";
+import { firstLineOf } from "./statusReport";
 
 export type CommentTarget =
   | {
@@ -164,7 +165,8 @@ function confirmGateSend(
     pushToast({
       level: "info",
       title: "Comments not sent",
-      body: `${err.error.split("\n")[0].replace(/[.\s]+$/, "")}. They are back in Review's tray.`,
+      body: `${firstLineOf(err.error).replace(/[.\s]+$/, "")}. They are back in Review's tray.`,
+      detail: err.error,
     });
     return true;
   };

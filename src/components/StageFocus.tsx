@@ -8,7 +8,10 @@ import { iconForRole } from "../lib/roleIcons";
 import { stageTitle, labelForRole, fmtTokens, stageContextReading, contextToneClass, currentContext } from "../lib/stageMeta";
 import { formatUsd } from "../lib/cost";
 import { refusedCallsNote, REFUSED_CALLS_TITLE } from "../lib/refusedCalls";
+import { stageFacts } from "../lib/stageReport";
+import { statusReport } from "../lib/statusReport";
 import { DiffViewer } from "./DiffViewer";
+import { CopyAction } from "./StatusLine";
 import { FadeSwap } from "./primitives/FadeSwap";
 import { Reveal } from "./primitives/Reveal";
 import { StageOctoStatus } from "./direct/StageOctoStatus";
@@ -174,6 +177,10 @@ export function StageFocus({ stage, workspacePath, run = null, runBlocked = fals
    *  never overlap for one stage.) */
   const editRerunsStage = rerunnable;
   const showsLoopMode = !!stage && stage.loopTargetPosition !== null && stage.loopMaxIterations > 0;
+
+  /** What **Copy** takes beside a halt (#1898). */
+  const haltReport = (halted: RunStage) =>
+    statusReport(halted.error ?? "", run ? stageFacts(run, halted) : [["Stage", stageTitle(halted)]]);
 
   function reportDirectorError(e: unknown) {
     setDirectorError(e instanceof Error ? e.message : String(e));
@@ -512,7 +519,7 @@ export function StageFocus({ stage, workspacePath, run = null, runBlocked = fals
         </Reveal>
       )}
       {directorError && (
-        <div className="octo-rise-in border-b border-octo-hairline-soft bg-[var(--rouge-ghost)] px-3.5 py-2 text-[12px] text-octo-rouge">
+        <div className="octo-rise-in octo-selectable border-b border-octo-hairline-soft bg-[var(--rouge-ghost)] px-3.5 py-2 text-[12px] text-octo-rouge">
           {directorError}
         </div>
       )}
@@ -578,19 +585,23 @@ export function StageFocus({ stage, workspacePath, run = null, runBlocked = fals
               <div className="sticky top-0 z-10 rounded-control bg-octo-panel">
                 {isTransientHalt(stage.error) ? (
                   <div className={`octo-rise-in ${HALT_CARD} border-l-octo-warning bg-[var(--warning-ghost)]`}>
-                    <div className="octo-label mb-1 text-octo-warning">⟳ awaiting retry</div>
+                    <div className="mb-1 flex items-center text-octo-warning">
+                      <span className="octo-label text-octo-warning">⟳ awaiting retry</span>
+                      {stage.error && <CopyAction text={() => haltReport(stage)} className="ml-auto" />}
+                    </div>
                     <div className="mb-2 text-[12.5px] leading-snug text-octo-sage">
                       The model substrate was briefly unavailable and automatic retries were exhausted. Your changes are preserved — resume the stage to pick up where it stalled.
                     </div>
-                    <div className="whitespace-pre-wrap font-mono text-[11.5px] text-octo-ivory">{stage.error}</div>
+                    <div className="whitespace-pre-wrap break-words font-mono text-[11.5px] text-octo-ivory">{stage.error}</div>
                   </div>
                 ) : (
                   <div className={`octo-rise-in ${HALT_CARD} border-l-octo-rouge bg-[var(--rouge-ghost)]`}>
                     <div className="mb-1 flex items-center gap-1.5 text-octo-rouge">
-                    <AlertTriangle size={13} strokeWidth={1.75} aria-hidden />
-                    <span className="octo-label text-octo-rouge">stage halted</span>
-                  </div>
-                    <div className="whitespace-pre-wrap font-mono text-[11.5px] text-octo-ivory">{stage.error}</div>
+                      <AlertTriangle size={13} strokeWidth={1.75} aria-hidden />
+                      <span className="octo-label text-octo-rouge">stage halted</span>
+                      {stage.error && <CopyAction text={() => haltReport(stage)} className="ml-auto" />}
+                    </div>
+                    <div className="whitespace-pre-wrap break-words font-mono text-[11.5px] text-octo-ivory">{stage.error}</div>
                   </div>
                 )}
               </div>
