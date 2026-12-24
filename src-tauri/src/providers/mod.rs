@@ -233,23 +233,35 @@ pub fn rejects_forced_tool(model: &str) -> bool {
 
 /// Whether a model has preserved thinking: each signed thinking block belongs
 /// to the system prompt, tools and earlier messages it was written after, and
-/// sending it back once any of them changed is a 400 by default ("bound to a
-/// different conversation"). Opus 5.6 and Sonnet 5.6 (each one's migration
-/// guide, checked 2026-12-23), as on Fable 5.1 and later. A request that
-/// changes what came before drops the blocks instead ([`forget_thinking`]).
-/// Matched on the normalized id, as [`rejects_forced_tool`].
+/// the API checks that when the block comes back. Anthropic's "Prefix checks
+/// on thinking blocks" page (checked 2026-12-23) lists nine models: Fable and
+/// Mythos 5.1 and 5.2, Opus and Sonnet 5.5 and 5.6, and Haiku 5.5. A block
+/// whose earlier context changed is always a 400 on Fable 5.2, Mythos 5.1 and
+/// 5.2, Opus 5.6 and Sonnet 5.6. On Fable 5.1, Opus 5.5, Sonnet 5.5 and Haiku
+/// 5.5 it can be one, and otherwise the model reasons from content that is no
+/// longer there. A request that changes what came before drops the blocks
+/// instead ([`forget_thinking`]). Matched on the normalized id, as
+/// [`rejects_forced_tool`].
 pub fn preserves_thinking(model: &str) -> bool {
     let id = crate::token_engine::normalize_model_id(&model.to_ascii_lowercase());
-    ["opus-5-6", "sonnet-5-6", "fable-5-1", "fable-5-2"].iter().any(|m| id.contains(m))
+    [
+        "opus-5-6", "sonnet-5-6", "opus-5-5", "sonnet-5-5", "haiku-5-5",
+        "fable-5-1", "fable-5-2", "mythos-5-1", "mythos-5-2",
+    ]
+    .iter()
+    .any(|m| id.contains(m))
 }
 
 /// Take the `thinking` and `redacted_thinking` blocks out of every assistant
 /// turn in `messages`; the text and tool calls stay, in order. For a
-/// [`preserves_thinking`] model whose earlier context changed: these models
-/// only think adaptively, which doesn't need an assistant turn to start with
-/// its thinking (a budget-thinking model does, so never call it for one). An
-/// OpenAI Responses turn holds no such blocks and is left as it is. Returns
-/// how many blocks went.
+/// [`preserves_thinking`] model whose earlier context changed. Always every
+/// block: the page above allows a request to leave out the oldest, the newest
+/// or all of its thinking blocks, never one from the middle. The rounds after
+/// it think on what is left, so from then on only the oldest are missing.
+/// These models only think adaptively, which doesn't need an assistant turn
+/// to start with its thinking (a budget-thinking model does, so never call it
+/// for one). An OpenAI Responses turn holds no such blocks and is left as it
+/// is. Returns how many blocks went.
 pub fn forget_thinking(messages: &mut [LlmMessage]) -> usize {
     let mut dropped = 0;
     for m in messages.iter_mut() {
@@ -402,7 +414,8 @@ fn leading_signed_thinking(raw: &[serde_json::Value]) -> Vec<serde_json::Value> 
 /// It is rebuilt from its text and tool calls, since a cut-off turn can end in
 /// a partial block, but its leading signed thinking blocks are kept in front:
 /// with a thinking budget on, the API rejects a final assistant turn that
-/// doesn't start with one.
+/// doesn't start with one. A thinking block after those is left out while it
+/// is still the conversation's newest, which [`preserves_thinking`] allows.
 pub fn truncated_round_turn(response: &LlmResponse) -> LlmMessage {
     let mut raw = leading_signed_thinking(&response.raw_content);
     if !raw.is_empty() {

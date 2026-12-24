@@ -904,7 +904,7 @@ fn openai_responses_keeps_forcing_the_function_where_the_model_accepts_it() {
 }
 
 #[test]
-fn preserved_thinking_covers_5_6_and_fable_5_1_on_and_forgetting_keeps_the_calls() {
+fn preserved_thinking_covers_the_nine_models_and_forgetting_keeps_the_calls() {
     use super::{forget_thinking, preserves_thinking, LlmContent, LlmMessage, LlmRole};
     for m in [
         "claude-opus-5-6",
@@ -912,13 +912,33 @@ fn preserved_thinking_covers_5_6_and_fable_5_1_on_and_forgetting_keeps_the_calls
         "anthropic/claude-opus-5.6",
         "global.anthropic.claude-opus-5-6",
         "us.anthropic.claude-sonnet-5-6-20261221-v1:0",
+        "claude-opus-5-5",
+        "Claude-Opus-5-5",
+        "openrouter/anthropic/claude-opus-5.5",
+        "claude-sonnet-5-5",
+        "bedrock/us.anthropic.claude-sonnet-5-5-v1:0",
+        "claude-haiku-5-5",
+        "anthropic/claude-haiku-5.5",
+        "claude-haiku-5-5@20261001",
         "claude-fable-5-1",
         "claude-fable-5-2",
+        "openrouter/anthropic/claude-fable-5.2",
+        "claude-mythos-5-1",
+        "claude-mythos-5-2",
+        "us.anthropic.claude-mythos-5-2-20261109-v1:0",
     ] {
         assert!(preserves_thinking(m), "{m}");
     }
-    // A budget-thinking model must never lose the thinking a turn starts with.
-    for m in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-haiku-4-5", "claude-fable-5-20260301", "gpt-6-sol"] {
+    // Every model that refuses a forced tool is one of them.
+    for m in GATEWAY_REJECTING {
+        assert!(preserves_thinking(m), "{m}");
+    }
+    // Not the generation before (a dated 5 is not a 5.2), nor a
+    // budget-thinking model, which must keep the thinking a turn starts with.
+    for m in [
+        "claude-opus-5", "claude-opus-5-20260301", "claude-opus-4-8", "claude-sonnet-5", "claude-haiku-4-5",
+        "claude-fable-5", "claude-fable-5-20260301", "claude-mythos-5", "gpt-6-sol",
+    ] {
         assert!(!preserves_thinking(m), "{m}");
     }
     let turn = |raw| LlmMessage {
@@ -990,6 +1010,15 @@ mod effort {
             assert_eq!(thinking.unwrap(), json!({ "type": "adaptive" }), "{m} = effort model");
             assert!(oc.is_some(), "{m} must carry output_config");
             assert_eq!(effective_effort_level(m, Effort::Xhigh), "xhigh", "{m}");
+        }
+        // Opus 5.6 and Sonnet 5.6 take every level the effort page lists.
+        for m in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+            for (effort, level) in [
+                (Effort::Low, "low"), (Effort::Medium, "medium"), (Effort::High, "high"),
+                (Effort::Xhigh, "xhigh"), (Effort::Max, "max"),
+            ] {
+                assert_eq!(effective_effort_level(m, effort), level, "{m}");
+            }
         }
     }
 

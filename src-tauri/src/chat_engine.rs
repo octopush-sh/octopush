@@ -9239,10 +9239,15 @@ mod tests {
                 }
                 assert_eq!(body["messages"].as_array().unwrap().last().unwrap()["role"], "user", "{model}");
             }
-            // The guard knows a stub voids their thinking.
-            assert!(turn_budget(&chat_request_on(model, DEEP), Some(1_000_000)).preserves_thinking, "{model}");
         }
-        assert!(!turn_budget(&chat_request_on("claude-opus-5-5", DEEP), Some(1_000_000)).preserves_thinking);
+        // The guard knows a stub voids their thinking, and the thinking of
+        // every other model that preserves it.
+        for (model, preserved) in [
+            ("claude-opus-5-6", true), ("claude-sonnet-5-6[1m]", true), ("claude-opus-5-5", true),
+            ("anthropic/claude-haiku-5.5", true), ("claude-fable-5-1", true), ("claude-opus-5", false),
+        ] {
+            assert_eq!(turn_budget(&chat_request_on(model, DEEP), Some(1_000_000)).preserves_thinking, preserved, "{model}");
+        }
     }
 
     /// A response that thought, said something, then called a tool.

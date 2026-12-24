@@ -16973,9 +16973,12 @@ mod live_tests {
         assert_eq!(results[0]["is_error"], true);
     }
 
-    /// Models with preserved thinking 400 a thinking block whose system
-    /// prompt, tools or earlier messages changed since it was written.
-    const PRESERVED: [&str; 4] = ["claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-1", "anthropic/claude-fable-5.2"];
+    /// Models with preserved thinking can refuse a thinking block whose
+    /// system prompt, tools or earlier messages changed since it was written.
+    const PRESERVED: [&str; 9] = [
+        "claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5", "anthropic/claude-sonnet-5.5", "claude-haiku-5-5",
+        "claude-fable-5-1", "anthropic/claude-fable-5.2", "claude-mythos-5-1", "claude-mythos-5-2",
+    ];
 
     /// The thinking signatures a recorded request sends back.
     fn sent_signatures(body: &Value) -> Vec<String> {
@@ -17005,10 +17008,26 @@ mod live_tests {
         let rec = Recorder { events: Mutex::new(vec![]) };
         let em = LiveEmitter::new(&rec, "r", "s");
         let client = reqwest::Client::new();
-        run_agentic_loop(&provider, "http://x", None, &client, model, "sys", seed, dir, 10,
+        run_agentic_loop(&provider, "http://x", None, &client, model, "sys", seed, dir, 20,
                          &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), &em, None, None, None, false, None, &[], None,
                          None,).await.unwrap();
         provider.bodies.into_inner()
+    }
+
+    /// An isolated catalog whose Anthropic models have a 10K-token window
+    /// (40K characters), those Octopush prices but doesn't list among them.
+    fn ten_k_window_catalog() -> crate::provider_router::TestConfigDir {
+        let cfg = crate::provider_router::TestConfigDir::new();
+        let mut list = crate::provider_router::default_providers_list();
+        let models = &mut list.iter_mut().find(|p| p.name == "anthropic").unwrap().models;
+        for id in ["claude-opus-5", "claude-mythos-5-1", "claude-mythos-5-2"] {
+            let mut m = models[0].clone();
+            m.id = id.into();
+            models.push(m);
+        }
+        models.iter_mut().for_each(|m| m.max_context = 10_000);
+        crate::provider_router::write_providers(&list).unwrap();
+        cfg
     }
 
     #[tokio::test]
@@ -17039,21 +17058,15 @@ mod live_tests {
             assert_eq!(sent_signatures(&bodies[1]), ["sig-new"], "{model}");
         }
         // A model without preserved thinking keeps the saved thinking.
-        let bodies = recorded_loop("claude-opus-5-5", dir.path(), seed(), turns()).await;
+        let bodies = recorded_loop("claude-opus-5", dir.path(), seed(), turns()).await;
         assert_eq!(sent_signatures(&bodies[1]), ["sig-old", "sig-new"]);
     }
 
     #[tokio::test]
     #[serial_test::serial(pricing_catalog)]
     async fn compacting_an_older_result_drops_the_thinking_after_it_where_the_model_would_refuse_it() {
-        // A catalog whose Anthropic models have a 10K window, so three 20K
-        // character reads cross the compaction threshold.
-        let _cfg = crate::provider_router::TestConfigDir::new();
-        let mut list = crate::provider_router::default_providers_list();
-        for m in &mut list.iter_mut().find(|p| p.name == "anthropic").unwrap().models {
-            m.max_context = 10_000;
-        }
-        crate::provider_router::write_providers(&list).unwrap();
+        // Three 20K character reads cross the compaction threshold.
+        let _cfg = ten_k_window_catalog();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("big.txt"), "line of text\n".repeat(1_500)).unwrap();
         let turns = || vec![
@@ -17069,9 +17082,39 @@ mod live_tests {
             let first = bodies.iter().position(compacted).unwrap_or_else(|| panic!("{model}: nothing was compacted"));
             assert!(sent_signatures(&bodies[first]).is_empty(), "{model}: {}", bodies[first]);
         }
-        let bodies = recorded_loop("claude-opus-5-5", dir.path(), seed(), turns()).await;
+        let bodies = recorded_loop("claude-opus-5", dir.path(), seed(), turns()).await;
         let first = bodies.iter().position(compacted).expect("compacted");
         assert_eq!(sent_signatures(&bodies[first]).len(), first, "every round's thinking stays");
+    }
+
+    /// Compaction starts at 70% of the window and stops at 50%, so it leaves
+    /// room for the next rounds: it doesn't come back on the very next one,
+    /// and what those rounds think goes back to the model. Only the oldest
+    /// thinking is ever missing from a request, never a block in the middle.
+    #[tokio::test]
+    #[serial_test::serial(pricing_catalog)]
+    async fn compaction_leaves_room_for_the_rounds_after_it() {
+        let _cfg = ten_k_window_catalog();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mid.txt"), "line of text\n".repeat(300)).unwrap();
+        for (model, preserved) in [("claude-opus-5-6", true), ("claude-opus-5", false)] {
+            let ids: Vec<String> = (1..=14).map(|i| format!("t{i:02}")).collect();
+            let mut turns: Vec<LlmResponse> = ids.iter().map(|id| thinking_round(id, "mid.txt")).collect();
+            turns.push(resp("done", vec![], LlmStopReason::EndTurn));
+            let bodies = recorded_loop(model, dir.path(), crate::orchestrator::agentic::user_messages("do it"), turns).await;
+            let shortened: Vec<usize> = bodies.iter().map(|b| b.to_string().matches("older tool output compacted").count()).collect();
+            let rounds: Vec<usize> = (1..shortened.len()).filter(|&i| shortened[i] > shortened[i - 1]).collect();
+            assert!(rounds.len() >= 2, "{model}: {shortened:?}");
+            assert!(rounds.windows(2).all(|w| w[1] > w[0] + 1), "{model}: compacted in a row, {shortened:?}");
+            let mut from = 0;
+            for (i, body) in bodies.iter().enumerate() {
+                if preserved && rounds.contains(&i) {
+                    from = i;
+                }
+                let want: Vec<String> = ids[from..i].iter().map(|id| format!("sig-{id}")).collect();
+                assert_eq!(sent_signatures(body), want, "{model}, request {i}");
+            }
+        }
     }
 
     #[tokio::test]

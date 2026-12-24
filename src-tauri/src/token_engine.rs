@@ -672,8 +672,9 @@ pub fn request_cost_for_split(model: &str, input: u64, output: u64, cache_read: 
 // runs in fast mode at $8/$40 (the pricing page's fast-mode table, checked
 // 2026-12-04, https://platform.claude.com/docs/en/about-claude/pricing):
 // 2× its $4/$20, cache multipliers on top (#473). Opus 5.6 is listed there at
-// the same $8/$40 (checked 2026-12-23), for now only on Claude Models on
-// Google Cloud; Sonnet 5.6 has no fast price, so its fast turns stay
+// the same $8/$40. As of 2026-12-23 its fast mode runs on Claude Models on
+// Google Cloud: at that price when Anthropic managed, at Google's own when
+// Google managed. Sonnet 5.6 has no fast price, so its fast turns stay
 // unpriced (#1854). Opus 4.8 keeps its rate so
 // fast turns recorded on it stay priced. On a Claude plan fast mode is
 // billed to usage credits, not the plan.

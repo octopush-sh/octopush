@@ -13,7 +13,7 @@
 //!
 //! Sub-agents and Direct stages keep `orchestrator::agentic::compact_history`
 //! until B8. The guard shares its size measure (`message_chars`), its soft
-//! threshold and its assumed window.
+//! threshold, its target and its assumed window.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
-use crate::orchestrator::agentic::{message_chars, CONTEXT_FILL_RATIO_PCT, DEFAULT_CONTEXT_TOKENS};
+use crate::orchestrator::agentic::{message_chars, CONTEXT_FILL_RATIO_PCT, CONTEXT_TARGET_PCT, DEFAULT_CONTEXT_TOKENS};
 use crate::providers::{forget_thinking, Effort, LlmBlock, LlmContent, LlmMessage, LlmResponse, LlmTool};
 
 /// The window (tokens) assumed for a model the catalog doesn't list: low,
@@ -35,7 +35,7 @@ pub const SOFT_PCT: u64 = CONTEXT_FILL_RATIO_PCT as u64;
 pub const HARD_PCT: u64 = 90;
 /// Stubbing stops at this share (%), well under the soft threshold, so the
 /// prompt-cache rewrite a stub costs happens now and then, not every round.
-pub const TARGET_PCT: u64 = 50;
+pub const TARGET_PCT: u64 = CONTEXT_TARGET_PCT as u64;
 /// Characters per token in the estimate, before calibration.
 pub const CHARS_PER_TOKEN: f64 = 3.5;
 /// What one image counts (tokens). Its cost follows the picture's size, not
@@ -271,7 +271,7 @@ impl ContextGuard {
     /// A round is an assistant turn with tool calls and the results up to the
     /// next one. Assistant turns are never edited, so signed thinking goes
     /// out as it came, and every tool_use keeps its result; except on a model
-    /// with preserved thinking, which answers a 400 to a thinking block whose
+    /// with preserved thinking, which can refuse a thinking block whose
     /// earlier messages changed: there the first stub takes the thinking out
     /// of every turn ([`forget_thinking`]).
     /// Returns the stubbed results' tool_use ids. A stub is under
