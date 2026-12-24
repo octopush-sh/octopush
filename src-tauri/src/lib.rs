@@ -271,6 +271,9 @@ pub fn run() {
             commands::list_workspace_prerequisites,
             commands::start_from_prerequisite_branch,
             commands::get_started_from,
+            commands::get_stack,
+            commands::mark_stack_landed,
+            commands::retarget_pull_request,
             // Workspaces
             commands::create_workspace,
             commands::set_project_setup_script,

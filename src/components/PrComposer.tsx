@@ -41,6 +41,7 @@ import { pushToast } from "./Toasts";
 import { SecretGuardDialog } from "./SecretGuardDialog";
 import { secretRefusal, type SecretRefusal } from "../lib/secretGuard";
 import { resolveHelperModel } from "../lib/helperModels";
+import { stackedPrBase } from "../lib/stack";
 
 type Phase =
   | { kind: "checking" }
@@ -74,6 +75,9 @@ export function PrComposer({ workspace, workspacePath, onClose }: Props) {
     allow: { push?: string; pr?: string };
   } | null>(null);
   const [draftNote, setDraftNote] = useState<{ tone: "mute" | "rouge"; text: string } | null>(null);
+  // Stacked on another mission's unmerged branch (#1767): the proposed base,
+  // why, and the base it would have had otherwise.
+  const [stacked, setStacked] = useState<{ base: string; why: string; own: string | null } | null>(null);
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [unpushed, setUnpushed] = useState(false);
@@ -158,13 +162,18 @@ export function PrComposer({ workspace, workspacePath, onClose }: Props) {
         if (cancelled) return;
         if (!readiness.githubRemote) return setPhase({ kind: "no-remote" });
         if (!readiness.ghAuthenticated) return setPhase({ kind: "no-auth" });
-        const [list, status] = await Promise.all([
+        const [list, status, stack] = await Promise.all([
           ipc.listBranches(workspacePath).catch((): BranchList => ({ local: [], remote: [], repoDefault: null })),
           ipc.getGitStatus(workspacePath).catch(() => null),
+          Promise.resolve().then(() => ipc.getStack(workspace.id)).catch(() => null),
         ]);
         if (cancelled) return;
         const head = status?.branch ?? null;
-        const onto = prBaseFor(head, workspace.fromBranch, list);
+        const own = prBaseFor(head, workspace.fromBranch, list);
+        // A stacked mission (#1767) proposes the lower layer's branch.
+        const stackedOn = stackedPrBase(stack);
+        const onto = stackedOn && stackedOn.base !== head ? stackedOn.base : own;
+        if (stackedOn && onto === stackedOn.base) setStacked({ ...stackedOn, own });
         if (!canOpenPrFrom(head, list)) {
           return setPhase({
             kind: "error",
@@ -274,6 +283,16 @@ export function PrComposer({ workspace, workspacePath, onClose }: Props) {
                 value={base}
                 onSelect={changeBase}
               />
+            </div>
+          )}
+          {phase.kind === "ready" && stacked && base === stacked.base && (
+            <div data-tour="pr-composer-stacked" className="octo-rise-in mt-2 flex flex-wrap items-center gap-x-2 gap-y-1">
+              <span className="text-[12px] text-octo-mute">{stacked.why}</span>
+              {stacked.own && (
+                <Button size="sm" variant="quiet" onClick={() => stacked.own && changeBase(stacked.own)}>
+                  Open it against <span className="font-mono">{stacked.own}</span> instead
+                </Button>
+              )}
             </div>
           )}
         </header>

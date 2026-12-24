@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { CircleCheck, CircleDashed, CircleX, Copy, EthernetPort, GitBranch, GitPullRequest, Hammer, PackageX, Ticket, Wrench } from "lucide-react";
+import { CircleCheck, CircleDashed, CircleX, Copy, EthernetPort, GitBranch, GitPullRequest, GitPullRequestArrow, Hammer, PackageX, Ticket, Wrench } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { INTENT_ICON, intentLabel, shipsNothing } from "../lib/missionIntent";
 import { checksTitle } from "../lib/prChecks";
@@ -19,6 +19,10 @@ import { selectListeners, useWorkspaceListenersStore } from "../stores/workspace
 import { tourId } from "../lib/tour/ids";
 import { FOCUS_RING } from "./controls/Button";
 import { useStartedFromStore } from "../stores/startedFromStore";
+import { useStackStore } from "../stores/stackStore";
+import { usePrStore } from "../stores/prStore";
+import { retargetTo } from "../lib/stack";
+import { pushToast } from "./Toasts";
 
 const STATUS_TOKEN: Record<StatusCategory, string> = {
   inProgress: "text-state-blue",
@@ -321,6 +325,26 @@ export function ContextHeader({
     }
   };
 
+  // A stacked PR (#1767) whose lower layer merged: offer to move its base to
+  // the mission's own. Only the PR's base moves; the app never rebases.
+  const stack = useStackStore((s) => (workspaceId ? s.byWs[workspaceId] : null));
+  const retarget = retargetTo(stack, pr);
+  const [retargeting, setRetargeting] = useState(false);
+  const retargetPr = async (target: Pr, onto: string) => {
+    const path = workspace?.worktreePath;
+    if (!workspace || !path || retargeting) return;
+    setRetargeting(true);
+    try {
+      await ipc.retargetPullRequest(path, target.number, onto);
+      usePrStore.getState().setPr(workspace.id, { ...target, base: onto });
+      pushToast({ level: "success", title: `#${target.number} now targets ${onto}`, body: "Only its base moved. Nothing was rebased or pushed." });
+    } catch (e) {
+      pushToast({ level: "error", title: "Couldn't retarget the pull request", body: String(e).replace(/^other: /, "") });
+    } finally {
+      setRetargeting(false);
+    }
+  };
+
   return (
     <div className="octo-header flex h-full min-w-0 flex-1 items-center gap-1">
       {IntentIcon && (
@@ -587,6 +611,27 @@ export function ContextHeader({
                 className={`octo-pop-in flex shrink-0 items-center justify-center rounded p-0.5 text-octo-mute transition-colors hover:text-octo-ivory disabled:cursor-default disabled:opacity-50 disabled:hover:text-octo-mute ${FOCUS_RING}`}
               >
                 <Wrench size={12} aria-hidden />
+              </button>
+            )}
+            {retarget && workspace?.worktreePath && (
+              <button
+                type="button"
+                data-tour="pr-chip-retarget"
+                aria-label={`Retarget to ${retarget}`}
+                title={
+                  retargeting
+                    ? `Moving #${pr.number} onto ${retarget}…`
+                    : `Retarget to ${retarget}: ${stack?.startedFrom ?? "the branch below"} merged, so this PR can merge into ${retarget}. Nothing is rebased.`
+                }
+                aria-busy={retargeting}
+                disabled={retargeting}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void retargetPr(pr, retarget);
+                }}
+                className={`octo-pop-in flex shrink-0 items-center justify-center rounded p-0.5 text-octo-mute transition-colors hover:text-octo-ivory disabled:cursor-default disabled:opacity-50 disabled:hover:text-octo-mute ${FOCUS_RING}`}
+              >
+                <GitPullRequestArrow size={12} aria-hidden />
               </button>
             )}
             <button

@@ -213,19 +213,33 @@ pub(crate) fn resolve_merge_base(repo: &Repository, head: Oid, base: &str) -> Op
     .or_else(|| bases.first().copied())
 }
 
-/// The base a workspace diffs against: the branch it was created from, else
-/// the project's default branch (`default_base`, from
-/// `git_ops::repo_default_branch` on the project's repo). Shared by the
-/// collision scan and Mission Control's diff size.
-pub(crate) fn workspace_base(from_branch: Option<String>, default_base: Option<&str>) -> Option<String> {
-    from_branch.filter(|b| !b.trim().is_empty()).or_else(|| default_base.map(str::to_string))
+/// The base a workspace diffs against: the branch of the mission it is
+/// stacked on (`stacked`, from `start_from::stack_base`, #1767), else the
+/// branch it was created from, else the project's default branch
+/// (`default_base`, from `git_ops::repo_default_branch` on the project's
+/// repo). Shared by the collision scan, Review's Since base and Mission
+/// Control's diff size.
+pub(crate) fn workspace_base(
+    stacked: Option<String>,
+    from_branch: Option<String>,
+    default_base: Option<&str>,
+) -> Option<String> {
+    stacked
+        .filter(|b| !b.trim().is_empty())
+        .or_else(|| from_branch.filter(|b| !b.trim().is_empty()))
+        .or_else(|| default_base.map(str::to_string))
 }
 
 /// The scan inputs for a project's live workspace rows (`Db::list_workspaces`,
 /// which leaves archived ones out): each row whose worktree still exists, on
-/// its own base. `project_path` resolves the default base. Shared by
+/// its own base. `project_path` resolves the default base; `stacks` holds the
+/// stacked rows' bases (`start_from::stack_branches`). Shared by
 /// `project_collisions` and the dossier's concurrent-work line.
-pub(crate) fn scan_inputs(rows: Vec<crate::db::WorkspaceRow>, project_path: Option<&str>) -> Vec<ScanInput> {
+pub(crate) fn scan_inputs(
+    rows: Vec<crate::db::WorkspaceRow>,
+    project_path: Option<&str>,
+    stacks: &std::collections::HashMap<String, String>,
+) -> Vec<ScanInput> {
     use crate::commands::expand_tilde;
     let default_base = project_path
         .and_then(|p| crate::git_ops::repo_default_branch(Path::new(&expand_tilde(p))));
@@ -233,10 +247,10 @@ pub(crate) fn scan_inputs(rows: Vec<crate::db::WorkspaceRow>, project_path: Opti
         .filter_map(|row| {
             let path = PathBuf::from(expand_tilde(row.worktree_path.as_deref()?));
             path.is_dir().then(|| ScanInput {
+                base: workspace_base(stacks.get(&row.id).cloned(), row.from_branch, default_base.as_deref()),
                 id: row.id,
                 name: row.name,
                 path,
-                base: workspace_base(row.from_branch, default_base.as_deref()),
             })
         })
         .collect()

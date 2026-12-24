@@ -44,6 +44,7 @@ import { CanvasSplit } from "./components/CanvasSplit";
 import { useEditorStore } from "./stores/editorStore";
 import { useAttentionStore } from "./stores/attentionStore";
 import { usePrStore } from "./stores/prStore";
+import { useStackStore } from "./stores/stackStore";
 import { PrComposer } from "./components/PrComposer";
 import { focus as focusGlobal } from "./lib/focus";
 import { TerminalPane } from "./components/TerminalPane";
@@ -1142,6 +1143,9 @@ function App() {
       // "Starts after" (#960) rides the same cadence: a prerequisite's
       // merged PR or finished run starts the mission waiting on it.
       void usePrerequisitesStore.getState().check();
+      // A stacked mission (#1767) goes back to its own base once the PR of
+      // the mission it is stacked on merged.
+      void useStackStore.getState().check(ws.id, (id) => workspaces.find((w) => w.id === id)?.worktreePath);
     };
     fetchPr();
     const id = setInterval(fetchPr, 60_000);

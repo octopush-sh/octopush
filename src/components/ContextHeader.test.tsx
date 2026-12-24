@@ -7,6 +7,8 @@ import { MidTruncate } from "./primitives/MidTruncate";
 import { useIssuesStore } from "../stores/issuesStore";
 import { useParentIssuesStore } from "../stores/parentIssuesStore";
 import { useStartedFromStore } from "../stores/startedFromStore";
+import { useStackStore } from "../stores/stackStore";
+import { usePrStore } from "../stores/prStore";
 import { ipc } from "../lib/ipc";
 import type { Pr, Workspace } from "../lib/types";
 
@@ -26,6 +28,7 @@ vi.mock("../lib/ipc", () => ({
     openFileInSystem: vi.fn().mockResolvedValue(undefined),
     workspacePorts: vi.fn().mockResolvedValue(null),
     getStartedFrom: vi.fn().mockResolvedValue(null),
+    retargetPullRequest: vi.fn().mockResolvedValue(undefined),
   },
 }));
 
@@ -1185,6 +1188,37 @@ describe("ContextHeader — PR chip checks", () => {
     fireEvent.click(button);
     await waitFor(() => expect(button).not.toBeDisabled());
     expect(button).toHaveAttribute("title", "Fix failing checks…");
+  });
+});
+
+describe("ContextHeader — a stacked PR whose lower layer merged (#1767)", () => {
+  const stacked: Pr = { number: 9, title: "Billing", url: "https://x/9", isDraft: false, state: "open", base: "auth-flow" };
+  const ws = makeWorkspace({ id: "w-stack", worktreePath: "/wt/billing" });
+  const renderChip = (pr: Pr) =>
+    render(<ContextHeader workspaceName="billing" branch="billing" gitStatus={null} pr={pr} workspace={ws} />);
+
+  beforeEach(() => {
+    usePrStore.setState({ byWorkspace: {} });
+    vi.mocked(ipc.retargetPullRequest).mockClear();
+  });
+
+  it("offers Retarget to main once the stack ended, and moves only the PR's base", async () => {
+    useStackStore.setState({ byWs: { "w-stack": { on: null, startedFrom: "auth-flow", ownBase: "main" } } });
+    renderChip(stacked);
+    const button = screen.getByRole("button", { name: "Retarget to main" });
+    expect(button).toHaveAttribute("data-tour", "pr-chip-retarget");
+    await userEvent.click(button);
+    expect(ipc.retargetPullRequest).toHaveBeenCalledWith("/wt/billing", 9, "main");
+    await waitFor(() => expect(usePrStore.getState().byWorkspace["w-stack"]?.base).toBe("main"));
+    expect(ipc.openFileInSystem).not.toHaveBeenCalledWith("https://x/9");
+  });
+
+  it("offers nothing while the mission is still stacked", () => {
+    useStackStore.setState({
+      byWs: { "w-stack": { on: { workspace: "auth", workspaceId: "w-auth", branch: "auth-flow" }, startedFrom: "auth-flow", ownBase: "main" } },
+    });
+    renderChip(stacked);
+    expect(screen.queryByRole("button", { name: /Retarget/ })).not.toBeInTheDocument();
   });
 });
 
