@@ -6361,8 +6361,9 @@ static REPRICE_LEDGER_LOCK: parking_lot::Mutex<()> = parking_lot::const_mutex(()
 
 /// Price every unpriced ledger row with the catalog as it stands now (rows
 /// whose model is still unpriced stay at $0, marked `'unpriced'`; an
-/// explicit $0 marks them `'computed'`). Runs once at startup, after a
-/// pricing refresh, and on demand — one call at a time
+/// explicit $0 marks them `'computed'`), and every row priced on Claude
+/// Code's canonical name whose own model has a price by now. Runs once at
+/// startup, after a pricing refresh, and on demand — one call at a time
 /// ([`REPRICE_LEDGER_LOCK`]). Prices are resolved WITHOUT the DB lock
 /// (one cached catalog load), each write batch is one transaction, and the
 /// two one-time passes — classifying legacy $0 rows and correcting spend
@@ -6372,7 +6373,7 @@ pub(crate) fn reprice_ledger(db: &Arc<parking_lot::Mutex<crate::db::Db>>) -> App
     // Taken before any DB lock, never while holding one.
     let _pass = REPRICE_LEDGER_LOCK.lock();
     let router = crate::token_engine::catalog();
-    let price = |m: &str| crate::token_engine::prices_in(router.as_deref(), m);
+    let price = |m: &str| crate::token_engine::lookup_in(router.as_deref(), m);
 
     if db.lock().meta_get(LEDGER_STALE_PRICES_FIXED)?.is_none() {
         // Fresh pass over every stale id: covers the GPT-4o fix too.
@@ -6414,7 +6415,7 @@ pub(crate) fn reprice_ledger(db: &Arc<parking_lot::Mutex<crate::db::Db>>) -> App
 /// `ledger_stale_price_fix_2026_11_gpt4o_v1`, with no stage scaling.
 fn fix_stale_prices(
     db: &Arc<parking_lot::Mutex<crate::db::Db>>,
-    price: &dyn Fn(&str) -> Option<crate::token_engine::ModelPrices>,
+    price: &dyn Fn(&str) -> crate::token_engine::PriceLookup,
     ids: &[&str],
     scale_direct: bool,
 ) -> AppResult<()> {
@@ -6422,7 +6423,7 @@ fn fix_stale_prices(
     for id in ids.iter().filter(|_| scale_direct) {
         // The first listed tuple is the full stale default.
         let Some((_, stale)) = crate::provider_router::STALE_BUILTIN_PRICES.iter().find(|(i, _)| i == id) else { continue };
-        let Some(now) = price(id) else { continue };
+        let Some(now) = price(id).prices() else { continue };
         let cols = [now.input_per_m, now.output_per_m, now.cache_read_per_m, now.cache_creation_per_m];
         let r = cols[0] / stale[0];
         if cols.iter().zip(stale.iter()).all(|(n, s)| (n / s - r).abs() < 1e-9) && r < 1.0 {

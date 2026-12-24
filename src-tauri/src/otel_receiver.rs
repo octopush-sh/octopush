@@ -32,7 +32,8 @@
 //!   read whole within [`REQUEST_DEADLINE`].
 //!
 //! What is read: `api_request` records only, and from each only the model,
-//! the token counts, `speed` (fast mode is priced apart), `request_id` (the
+//! its provider-neutral name (`canonical_model`, Claude Code 2.1.345 and
+//! later; optional), the token counts, `speed` (fast mode is priced apart), `request_id` (the
 //! key the transcript ingester books the same request under, so the two
 //! can never count it twice), `session.id` and the record's time. The
 //! terminal is the one the request's headers authenticated, never one the
@@ -95,7 +96,13 @@ pub struct UsageEvent {
     /// When the request was made (RFC3339 UTC), from `event.timestamp` or
     /// the record's `timeUnixNano`; `None` when neither reads.
     pub ts_utc: Option<String>,
+    /// The model as Claude Code was given it (a gateway alias, a Bedrock id).
     pub model: String,
+    /// `canonical_model`: the same model named the same way on every
+    /// provider (`claude-sonnet-5-5` for `gateway/claude-sonnet-5-5`). Any id
+    /// that holds a Claude name gets that name; one Claude Code can't place
+    /// comes back unchanged. `None` before 2.1.345.
+    pub canonical_model: Option<String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
@@ -427,6 +434,12 @@ fn usage_of(record: &Value, resource: &[Value]) -> Option<UsageEvent> {
         return None;
     }
     let model = attr(attrs, "model").and_then(text).map(str::trim).filter(|m| valid_model(m))?.to_string();
+    // Optional: one that doesn't read is left out, never a reason to drop.
+    let canonical_model = attr(attrs, "canonical_model")
+        .and_then(text)
+        .map(str::trim)
+        .filter(|m| valid_model(m))
+        .map(str::to_string);
     let request_id = attr(attrs, "request_id").and_then(text).map(str::trim).filter(|r| valid_id(r))?.to_string();
     // Absent counts are zero; a count that is present but doesn't read
     // drops the event rather than booking a guess.
@@ -467,6 +480,7 @@ fn usage_of(record: &Value, resource: &[Value]) -> Option<UsageEvent> {
         request_id,
         ts_utc: record_time(record, attrs),
         model,
+        canonical_model,
         input_tokens,
         output_tokens,
         cache_read_tokens,
@@ -928,6 +942,7 @@ mod tests {
             request_id: request_id.into(),
             ts_utc: Some("2026-12-09T10:00:00+00:00".into()),
             model: "claude-sonnet-5".into(),
+            canonical_model: None,
             input_tokens: 1200,
             output_tokens: 340,
             cache_read_tokens: 18000,
@@ -964,6 +979,40 @@ mod tests {
         let shown = format!("{events:?}");
         for secret in ["sample-user@example.com", "org-sample", "0.0421", "prompt", "Bash", "git status"] {
             assert!(!shown.contains(secret), "{secret} leaked into {shown}");
+        }
+    }
+
+    /// A real 2.1.358 export of a request on a gateway alias (see the
+    /// fixture's README).
+    const FIXTURE_358: &str = include_str!("../tests/fixtures/claude-code/2.1.358/otel/logs-api-request.json");
+
+    #[test]
+    fn a_2_1_358_request_carries_the_provider_neutral_name_beside_the_reported_one() {
+        let events = parse_logs(FIXTURE_358.as_bytes()).expect("the recording parses");
+        assert_eq!(events.len(), 1, "{events:#?}");
+        let e = &events[0];
+        assert_eq!(e.model, "gateway/claude-sonnet-5-5", "the model stays as reported");
+        assert_eq!(e.canonical_model.as_deref(), Some("claude-sonnet-5-5"));
+        assert_eq!((e.request_id.as_str(), e.session_id.as_deref()), ("req_sample", Some("sample-session-id")));
+        assert_eq!((e.input_tokens, e.output_tokens, e.cache_read_tokens, e.cache_creation_tokens), (12, 3, 0, 0));
+        assert_eq!(e.speed.as_deref(), Some("normal"));
+        assert_eq!(e.ts_utc.as_deref(), Some("2026-12-24T04:18:50.840+00:00"));
+        // Its cost estimate, user, prompt and provider stay out.
+        let shown = format!("{events:?}");
+        for dropped in ["sample-user-id", "sample-prompt-id", "5.4e-05", "firstParty", "medium", "cold", "sdk"] {
+            assert!(!shown.contains(dropped), "{dropped} leaked into {shown}");
+        }
+    }
+
+    #[test]
+    fn a_canonical_model_is_optional_and_never_drops_the_event() {
+        assert_eq!(parse_one(&[])[0].canonical_model, None, "before 2.1.345");
+        assert_eq!(parse_one(&[("canonical_model", s(" claude-opus-5-5 "))])[0].canonical_model.as_deref(), Some("claude-opus-5-5"));
+        let long = "m".repeat(MAX_MODEL_LEN + 1);
+        for odd in [s(""), s("<synthetic>"), s("bad\u{7}model"), s(&long), serde_json::json!({"intValue": 5})] {
+            let got = parse_one(&[("canonical_model", odd.clone())]);
+            assert_eq!(got.len(), 1, "{odd}");
+            assert_eq!(got[0].canonical_model, None, "{odd}");
         }
     }
 
