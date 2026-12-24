@@ -142,12 +142,20 @@ pub fn note_call(entry: &mut Value, input: Option<&Value>, scope: &Scope) {
     }
 }
 
+/// The most files an edit's entry keeps: one patch can change thousands.
+pub const FILES_KEPT: usize = 200;
+
 /// Adds to a file edit's entry the `files` of the worktree it changes, by
-/// their paths from its root (the hint is cut), or that it is `outside` it.
+/// their paths from its root (the hint is cut), and `filesCut` when there
+/// are more than [`FILES_KEPT`]; or that it is `outside` it.
 pub fn note_files(entry: &mut Value, paths: &[&str], scope: &Scope) {
     if !paths.is_empty() && paths.iter().all(|p| scope.outside(p)) {
         entry["outside"] = json!(true);
-    } else if let Some(files) = scope.files(paths).filter(|_| !paths.is_empty()) {
+    } else if let Some(mut files) = scope.files(paths).filter(|_| !paths.is_empty()) {
+        if files.len() > FILES_KEPT {
+            files.truncate(FILES_KEPT);
+            entry["filesCut"] = json!(true);
+        }
         entry["files"] = json!(files);
     }
 }
@@ -288,8 +296,9 @@ struct Call {
     facts: Facts,
     /// A file edit, which a failed result undoes.
     edit: bool,
-    /// The files it changes, when the entry says ([`note_files`]).
-    files: Option<Vec<String>>,
+    /// The files it changes, when the entry says ([`note_files`]), and
+    /// whether that list was cut.
+    files: Option<(Vec<String>, bool)>,
     /// Its output counts no test that ran.
     no_tests: bool,
 }
@@ -385,7 +394,7 @@ fn calls(entries: &[Value]) -> (Vec<Call>, Vec<(usize, Edits)>) {
                     ms: None,
                     facts,
                     edit: is_edit(tool),
-                    files: e.get("files").and_then(|f| serde_json::from_value(f.clone()).ok()),
+                    files: e.get("files").and_then(|f| serde_json::from_value(f.clone()).ok()).map(|f| (f, e["filesCut"] == true)),
                     no_tests: false,
                 });
             }
@@ -405,13 +414,14 @@ fn calls(entries: &[Value]) -> (Vec<Call>, Vec<(usize, Edits)>) {
 }
 
 /// The files of the worktree that a conversation's edit tools report having
-/// changed, since its changes were last discarded. `None` when one doesn't
-/// say which (a journal from before that was kept). What a command or an MCP
-/// tool changed is in nobody's report.
-pub fn files_changed(entries: &[Value]) -> Option<Vec<String>> {
+/// changed, since its changes were last discarded, and whether a list was
+/// cut. `None` when one doesn't say which (a journal from before that was
+/// kept). What a command or an MCP tool changed is in nobody's report.
+pub fn files_changed(entries: &[Value]) -> Option<(Vec<String>, bool)> {
     let since = entries.iter().rposition(|e| e["reverted"] == true).map_or(0, |at| at + 1);
     let edits = calls(&entries[since..]).0.into_iter().filter(|c| c.edit && c.ended != Ended::Refused && c.facts.edits == Edits::Yes);
-    Some(edits.map(|c| c.files).collect::<Option<Vec<_>>>()?.concat())
+    let (files, cut): (Vec<Vec<String>>, Vec<bool>) = edits.map(|c| c.files).collect::<Option<Vec<_>>>()?.into_iter().unzip();
+    Some((files.concat(), cut.contains(&true)))
 }
 
 /// Read one conversation's journal and its artifact. Only an artifact that

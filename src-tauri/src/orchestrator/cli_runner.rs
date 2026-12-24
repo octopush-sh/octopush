@@ -4182,7 +4182,15 @@ pub(crate) fn codex_fold_event(accum: &mut CodexAccum, v: &Value) -> Vec<Value> 
                                 let mut entry = json!({ "kind": "tool", "tool": "edit_file",
                                     "hint": crate::orchestrator::live::summarize(&paths.join(", ")) });
                                 crate::orchestrator::evidence::note_files(&mut entry, &paths, &accum.scope);
-                                entries.push(entry);
+                                // A patch that failed changed nothing, which its result says.
+                                if matches!(item.get("status").and_then(Value::as_str), Some("failed" | "declined")) {
+                                    let id = item.get("id").and_then(Value::as_str).unwrap_or("patch");
+                                    entry["callId"] = json!(id);
+                                    entries.push(entry);
+                                    entries.push(json!({ "kind": "tool_result", "callId": id, "ok": false, "detail": "the patch failed" }));
+                                } else {
+                                    entries.push(entry);
+                                }
                             }
                         }
                         "mcp_tool_call" | "web_search" => {

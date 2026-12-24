@@ -18,13 +18,14 @@ function StageNodeImpl({ id, data, selected }: NodeProps<StageNodeT>) {
   const Icon = iconForRole(data.role);
   const { validation, onRemove, canRemove } = useBuilder();
   const issue = validation[id];
+  const caution = [issue?.warning, issue?.turn].filter(Boolean).join("\n");
 
   // Ring priority: error > selected > warning > resting.
   const ring = issue?.error
     ? "border-octo-rouge shadow-[var(--lift-soft)]"
     : selected
       ? "border-[var(--brass-dim)] shadow-[0_0_0_3px_var(--brass-ghost)]"
-      : issue?.warning
+      : caution
         ? "border-octo-warning shadow-[var(--lift-soft)]"
         : "border-octo-hairline-soft shadow-[var(--lift-soft)]";
 
@@ -130,8 +131,8 @@ function StageNodeImpl({ id, data, selected }: NodeProps<StageNodeT>) {
             <span className="text-octo-rouge" title={issue.error} aria-label={issue.error}>
               <AlertTriangle size={11} strokeWidth={1.75} />
             </span>
-          ) : issue?.warning ? (
-            <span className="text-octo-warning" title={issue.warning} aria-label={issue.warning}>
+          ) : caution ? (
+            <span className="text-octo-warning" title={caution} aria-label={caution}>
               <AlertTriangle size={11} strokeWidth={1.75} />
             </span>
           ) : null}

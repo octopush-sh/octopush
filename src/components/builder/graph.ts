@@ -478,8 +478,9 @@ export interface GraphValidation {
   blocking: GraphIssue[];
   /** Non-blocking hints surfaced as amber badges + tooltips. */
   warnings: GraphIssue[];
-  /** Per-node first error / first warning, for the node ring + tooltip. */
-  byNode: Record<string, { error?: string; warning?: string }>;
+  /** Per-node first error / first warning, for the node ring + tooltip, and
+   *  the turn it will wait for (`useCrewTurns`). */
+  byNode: Record<string, { error?: string; warning?: string; turn?: string }>;
   ok: boolean;
 }
 

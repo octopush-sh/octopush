@@ -860,7 +860,7 @@ mod workspace_tests {
             loop_target_position: None, loop_max_iterations: 0, loop_mode: None,
             loop_iterations: 0, diff_snapshot: None, max_iterations: 25, parents: vec![],
             tools: None, custom_name: None, instructions: None, session_id: None,
-            resume_pending: false, baseline_commit: None, blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![],
+            resume_pending: false, baseline_commit: None, blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![], held_same_files: false,
             escalate_model: None, escalate_effort: None, escalated: false,
         };
         let huge = format!(
@@ -877,7 +877,7 @@ mod workspace_tests {
         assert!(newest.len() < 10_000, "entry text capped");
         assert_eq!(detail.journal[0]["text"], "older line");
         // Which files an edit changed stay on this Mac (#1944).
-        let edit = r#"{"kind":"tool","tool":"Edit","hint":"a.ts","files":["src/a.ts"]}"#;
+        let edit = r#"{"kind":"tool","tool":"Edit","hint":"a.ts","files":["src/a.ts"],"filesCut":true}"#;
         let synced = crate::sync::build_stage_detail(&stage, vec![edit.into()]).journal;
         assert_eq!(synced, [serde_json::json!({ "kind": "tool", "tool": "Edit", "hint": "a.ts" })]);
     }
@@ -895,7 +895,7 @@ mod workspace_tests {
             loop_target_position: None, loop_max_iterations: 0, loop_mode: None,
             loop_iterations: 0, diff_snapshot: Some("+line\n".repeat(15_000)), max_iterations: 25,
             parents: vec![], tools: None, custom_name: None, instructions: None,
-            session_id: None, resume_pending: false, baseline_commit: None, blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![],
+            session_id: None, resume_pending: false, baseline_commit: None, blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![], held_same_files: false,
             escalate_model: None, escalate_effort: None, escalated: false,
         };
         // 16 stages ≈ 16 × ~96KB capped diffs ≈ >1.5MB serialized before the budget.
@@ -20122,7 +20122,7 @@ mod ancestry_tests {
             session_id: None,
             resume_pending: false,
             baseline_commit: None,
-            blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![],
+            blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![], held_same_files: false,
         }
     }
 
@@ -35435,7 +35435,7 @@ mod sync_contract_tests {
             loop_target_position: None, loop_max_iterations: 0, loop_mode: None,
             loop_iterations: 0, diff_snapshot: None, max_iterations: 25, parents: vec![],
             tools: None, custom_name: None, instructions: None, session_id: None,
-            resume_pending: false, baseline_commit: None, blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![],
+            resume_pending: false, baseline_commit: None, blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![], held_same_files: false,
             escalate_model: None, escalate_effort: None, escalated: false,
         }
     }

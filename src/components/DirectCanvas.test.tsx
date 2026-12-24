@@ -35,14 +35,15 @@ vi.mock("./direct/DirectResult", () => ({ DirectResult: () => <div>RESULTCARD</d
 vi.mock("./RunLedger", () => ({ RunLedger: () => <div /> }));
 const TERMINAL = new Set(["completed", "aborted", "failed"]);
 vi.mock("./RunControlBar", () => ({
-  RunControlBar: ({ run, blockedStage, waitsFor, beacon, onRunAgain, onApprove, onAnswerBlocker, firstBuildUnproven, firstBuildEnd }: any) => (
+  RunControlBar: ({ run, blockedStage, waitsFor, check, beacon, onRunAgain, onApprove, onAnswerBlocker, firstBuildUnproven, firstBuildEnd }: any) => (
     <div>
       {firstBuildUnproven && <div>UNPROVEN</div>}
       {firstBuildEnd && <button onClick={firstBuildEnd.onKeep}>keep</button>}
       {firstBuildEnd && <button onClick={firstBuildEnd.onStopAndLook}>look</button>}
       {firstBuildEnd && <button onClick={() => firstBuildEnd.onRaiseAndContinue(3)}>raise</button>}
       {blockedStage && <div>CHECKPOINT</div>}
-      {waitsFor && <div>waits for:{waitsFor}</div>}
+      {waitsFor.length > 0 && <div>waits for:{waitsFor.join("+")}</div>}
+      {check && <div>check:{check}</div>}
       {blockedStage && <div>decides:{blockedStage.id}</div>}
       <div>decision-beacon:{String(!!beacon)}</div>
       {blockedStage && <button onClick={onApprove}>approve</button>}
@@ -146,8 +147,8 @@ describe("DirectCanvas viewed-run routing", () => {
   });
 
   it("says which file two stages changed side by side until a decision let it go on, and on both stages (#1944)", () => {
-    const show = (seen: boolean, shown: string) => {
-      const sameFiles = [{ stageIds: ["s1", "s2"], text: "src.rs was changed by both A and B.", seen }];
+    const show = (seen: boolean, shown: string, one = true) => {
+      const sameFiles = [{ stageIds: ["s1", "s2"], text: "src.rs was changed by both A and B.", one, seen }];
       useRunsStore.setState({
         detailByRun: { r1: { run, stages: [mkStage("s1", 0, "done"), mkStage("s2", 1, "done"), mkStage("s3", 2, "awaiting_checkpoint")], sameFiles } },
         selectedStageByRun: { r1: shown },
@@ -159,8 +160,13 @@ describe("DirectCanvas viewed-run routing", () => {
     const { unmount } = show(false, "s3");
     expect(screen.getByRole("status")).toHaveTextContent("src.rs was changed by both A and B.");
     expect(screen.queryByText(/^pane:/)).not.toBeInTheDocument();
+    expect(screen.getByText("check:file")).toBeInTheDocument();
     unmount();
+    const many = show(false, "s3", false);
+    expect(screen.getByText("check:files")).toBeInTheDocument();
+    many.unmount();
     show(true, "s2");
+    expect(screen.queryByText(/^check:/)).not.toBeInTheDocument();
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
     expect(screen.getByText("pane:src.rs was changed by both A and B.")).toBeInTheDocument();
   });
@@ -334,7 +340,7 @@ describe("DirectCanvas result card (#1321)", () => {
     mount();
     expect(screen.getByText("STAGEFOCUS")).toBeInTheDocument();
     act(() => {
-      useRunsStore.setState({ detailByRun: { r1: { run, stages: [s1, mkStage("s2", 1, "awaiting_checkpoint")] } } });
+      useRunsStore.setState({ detailByRun: { r1: { run, stages: [s1, { ...mkStage("s2", 1, "awaiting_checkpoint"), startedAt: "t" }] } } });
     });
     act(() => { vi.advanceTimersByTime(130); });
     expect(screen.getByText("RESULTCARD")).toBeInTheDocument();

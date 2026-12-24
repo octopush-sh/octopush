@@ -205,10 +205,10 @@ pub(crate) fn finished_run_error(status: &str) -> AppError {
 /// What a stage waiting for the director is waiting on, as the decision log
 /// records it (#1425): `halt` (it failed), `question` (it asked through
 /// `ask_director`), `secret_hold` (the secret guard held it before it
-/// started), `boundary` (parked before it started: a budget, a director
-/// pause, or an Action stage held for the files two stages changed) or `gate`
-/// (a checkpoint after it ran, or a gated review loop).
-/// Pure.
+/// started), `same_files` (held before it started, for files that two stages
+/// changed side by side), `boundary` (parked before it started: a budget or a
+/// director pause) or `gate` (a checkpoint after it ran, or a gated review
+/// loop). Pure.
 pub(crate) fn waiting_on(stage: &crate::db::RunStageRow) -> &'static str {
     let never_ran = stage.started_at.is_none() && stage.artifact.is_none();
     if stage.status == "failed" {
@@ -217,6 +217,8 @@ pub(crate) fn waiting_on(stage: &crate::db::RunStageRow) -> &'static str {
         "question"
     } else if never_ran && stage.secret_hold.as_ref().is_some_and(|h| !h.acknowledged) {
         "secret_hold"
+    } else if never_ran && stage.held_same_files {
+        "same_files"
     } else if never_ran {
         "boundary"
     } else {
@@ -2482,25 +2484,21 @@ impl Orchestrator {
         Ok(true)
     }
 
-    /// What an Action stage would ship that nobody has seen yet (#1944): the
-    /// files two stages changed side by side, in words. Empty for any other.
-    fn unseen_same_files(&self, run_id: &str, stage: &RunStageRow) -> AppResult<Vec<String>> {
+    /// Parks an about-to-start Action stage, like a budget stop, while it
+    /// would ship files that two stages changed side by side and nobody has
+    /// seen (#1944). Approving it, or any gate since, lets it go. Returns
+    /// `true` when it parked.
+    fn same_files_gate(&self, run_id: &str, stage: &RunStageRow) -> AppResult<bool> {
         if self.lane(stage).0 != parallel::Lane::Ships {
-            return Ok(Vec::new());
+            return Ok(false);
         }
         let lines = parallel::same_files(&self.db.lock(), run_id)?;
-        Ok(lines.into_iter().filter(|l| !l.seen).map(|l| l.text).collect())
-    }
-
-    /// Parks an about-to-start Action stage, like a budget stop, while it
-    /// would ship what [`Self::unseen_same_files`] says. Approving it, or any
-    /// gate since, lets it go. Returns `true` when it parked.
-    fn same_files_gate(&self, run_id: &str, stage: &RunStageRow) -> AppResult<bool> {
-        let unseen = self.unseen_same_files(run_id, stage)?;
+        let unseen: Vec<&str> = lines.iter().filter(|l| !l.seen).map(|l| l.text.as_str()).collect();
         if unseen.is_empty() {
             return Ok(false);
         }
         self.db.lock().set_run_stage_status(&stage.id, "awaiting_checkpoint")?;
+        self.db.lock().set_stage_held_same_files(&stage.id, true)?;
         self.journal_notice(run_id, &stage.id, &format!("held before it started. {}", unseen.join(" ")));
         self.emit_run_update(run_id);
         self.emit_checkpoint(run_id, &stage.id, "decision");
@@ -3536,10 +3534,11 @@ impl Orchestrator {
                         } else if s.started_at.is_none() && s.artifact.is_none() {
                             // Budget-parked: the stage never ran. Release it to
                             // pending so it actually executes (past the gate).
-                            // Held for the files two stages changed (#1944),
-                            // it doesn't skip a budget gate, like a secret hold.
-                            budget_override = self.unseen_same_files(run_id, s)?.is_empty();
+                            // Held for files two stages changed (#1944), it
+                            // skips no budget gate, like a secret hold.
                             self.db.lock().set_run_stage_status(&s.id, "pending")?;
+                            self.db.lock().set_stage_held_same_files(&s.id, false)?;
+                            budget_override = !s.held_same_files;
                         } else {
                             self.db.lock().set_run_stage_status(&s.id, "done")?;
                         }

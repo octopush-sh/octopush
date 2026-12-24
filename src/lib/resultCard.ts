@@ -165,8 +165,9 @@ export function windowCaption(port: number): string {
 
 /**
  * Whether a Direct run is at its end: every stage done (the run completed),
- * or every stage done but the last, which waits at its gate. Only then does
- * the card replace the focus pane.
+ * or every stage done but the last, which ran and waits at its gate. One held
+ * before it started (a budget, a possible secret, files two stages changed)
+ * has its own pane. Only at the end does the card replace the focus pane.
  */
 export function runAtEnd(run: Run | null | undefined, stages: RunStage[]): boolean {
   if (!run || stages.length === 0) return false;
@@ -176,7 +177,7 @@ export function runAtEnd(run: Run | null | undefined, stages: RunStage[]): boole
   const rest = ordered.slice(0, -1);
   if (!rest.every((s) => s.status === "done")) return false;
   if (run.status === "completed") return last.status === "done";
-  return last.status === "awaiting_checkpoint";
+  return last.status === "awaiting_checkpoint" && last.startedAt != null;
 }
 
 /** How many files the build changed, from the latest stage's worktree diff

@@ -145,8 +145,11 @@ pub fn batch(ready: &[(Lane, bool)]) -> Vec<usize> {
 pub struct Turns {
     /// The positions of those that wait for another.
     pub waits: Vec<i64>,
-    /// Who takes turns, why, and what to turn on, when that would change it.
+    /// Who waits for whom, why, and what to turn on, when that changes it.
     pub text: String,
+    /// The mark ([`Lane::Marked`]) on those that wait changes it. Never on
+    /// one that ships.
+    pub mark: bool,
 }
 
 /// The turns the stages of a crew will take, by the rule the drive follows
@@ -158,18 +161,24 @@ pub fn turns(db: &Db, crew: &[StageDraft]) -> Vec<Turns> {
     if crew.iter().all(|s| s.parents.is_empty()) {
         return Vec::new();
     }
+    let roles: Vec<_> = crew.iter().map(|s| db.get_role(&s.role).ok().flatten()).collect();
     let lanes: Vec<(Lane, bool)> = crew
         .iter()
-        .map(|s| {
-            let role = db.get_role(&s.role).ok().flatten();
+        .zip(&roles)
+        .map(|(s, role)| {
             let reads = super::stage_read_only(&s.substrate, &s.agent_model, s.tools.as_deref(), role.as_ref());
             lane(db, reads, &s.role, s.parallel_safe, s.substrate == "cli" && dialect_for_model(&s.agent_model) == CliDialect::Codex)
         })
         .collect();
+    let labels: Vec<String> =
+        crew.iter().zip(&roles).map(|(s, role)| name(s.custom_name.as_deref(), role.as_ref().map_or(&s.role, |r| &r.label))).collect();
+    // By name; with its number only when another stage has the same one.
     let named = |of: &[usize]| {
-        let label = |role: &str| db.get_role(role).ok().flatten().map_or_else(|| role.to_string(), |r| r.label);
-        list(of.iter().map(|i| format!("{} (stage {})", name(crew[*i].custom_name.as_deref(), &label(&crew[*i].role)), i + 1)).collect())
+        let twice = |i: usize| labels.iter().filter(|l| **l == labels[i]).count() > 1;
+        list(of.iter().map(|i| if twice(*i) { format!("{} (stage {})", labels[*i], i + 1) } else { labels[*i].clone() }).collect())
     };
+    let claude_review =
+        |i: &usize| crew[*i].substrate == "cli" && roles[*i].as_ref().is_some_and(|r| r.artifact_kind == super::types::ArtifactKind::Review);
     let (mut done, mut told, mut out) = (HashSet::new(), HashSet::new(), Vec::new());
     loop {
         let fed = |i: &usize| crew[*i].parents.iter().all(|p| done.contains(&(*p as usize)));
@@ -180,24 +189,30 @@ pub fn turns(db: &Db, crew: &[StageDraft]) -> Vec<Turns> {
         }
         let writers: Vec<usize> = starts.iter().copied().filter(|i| lanes[*i].0 != Lane::ReadOnly).collect();
         let ships = |i: &usize| lanes[*i].0 == Lane::Ships;
-        let new: Vec<usize> = ready.into_iter().filter(|i| !starts.contains(i) && told.insert(*i)).collect();
-        // By what keeps them out of this batch, first what no mark lifts.
-        let (shipping, rest): (Vec<usize>, Vec<usize>) = new.into_iter().partition(|i| ships(i) || writers.iter().any(ships));
+        // Those left out, by what keeps them out, first what no mark lifts.
+        let left: Vec<usize> = ready.into_iter().filter(|i| !starts.contains(i)).collect();
+        let (shipping, rest): (Vec<usize>, Vec<usize>) = left.into_iter().partition(|i| ships(i) || writers.iter().any(ships));
         let (codex, unmarked): (Vec<usize>, Vec<usize>) = rest.into_iter().partition(|i| lanes[*i].1 && writers.iter().any(|w| lanes[*w].1));
-        let mut say = |waits: Vec<usize>, with: Vec<usize>, why: &str| {
-            if !waits.is_empty() {
-                let take = if waits.len() == 1 { "takes" } else { "take" };
-                let text = format!("{} {take} turns with {}{why}", named(&waits), named(&with));
-                out.push(Turns { waits: waits.iter().map(|i| *i as i64).collect(), text });
+        for (why, mut waits) in [shipping, codex, unmarked].into_iter().enumerate() {
+            // Each is told once for each reason.
+            waits.retain(|i| told.insert((*i, why)));
+            if waits.is_empty() {
+                continue;
             }
-        };
-        let mark = match unmarked[..] {
-            [_] => ", as both count as writers. Turn on its Side by side if their files don't clash.",
-            _ => ", as each counts as a writer. Turn on their Side by side if the files don't clash.",
-        };
-        say(shipping, writers.clone(), ": a stage that commits or ships never runs beside another that can write.");
-        say(codex, writers.iter().copied().filter(|i| lanes[*i].1).collect(), ": two that write on Codex never run at once.");
-        say(unmarked, writers.into_iter().filter(|i| lanes[*i].0 == Lane::Writer).collect(), mark);
+            let with: Vec<usize> = writers.iter().copied().filter(|i| [true, lanes[*i].1, lanes[*i].0 == Lane::Writer][why]).collect();
+            let (who, others) = (named(&waits), if waits.len() > 1 && why > 0 { " and for each other" } else { "" });
+            let because = match why {
+                0 => "a stage that commits or ships never runs while another can change files.".to_string(),
+                1 => "two stages that write on Codex never run at the same time.".to_string(),
+                _ => format!(
+                    "{} can change files{}. If they won't touch the same ones, turn on Side by side for {who}.",
+                    if waits.len() == 1 { "both" } else { "each" },
+                    if waits.iter().chain(&with).any(claude_review) { " (a review on Claude Code can too)" } else { "" },
+                ),
+            };
+            let text = format!("{who} will wait for {}{others}: {because}", named(&with));
+            out.push(Turns { waits: waits.iter().map(|i| *i as i64).collect(), text, mark: why == 2 });
+        }
         done.extend(starts);
     }
 }
@@ -209,8 +224,13 @@ pub fn turns(db: &Db, crew: &[StageDraft]) -> Vec<Turns> {
 pub struct SameFiles {
     /// In position order.
     pub stages: Vec<CoWriter>,
-    /// By their paths from the worktree's root.
+    /// By their paths from the worktree's root, at most
+    /// [`evidence::FILES_KEPT`]. None: a list was cut, so whether they
+    /// changed the same ones can't be told.
     pub files: Vec<String>,
+    /// There may be more.
+    #[serde(default)]
+    pub cut: bool,
 }
 
 /// What the app, `octopush-mcp` and the journal say of one [`SameFiles`].
@@ -219,6 +239,8 @@ pub struct SameFiles {
 pub struct SameFilesLine {
     pub stage_ids: Vec<String>,
     pub text: String,
+    /// It is about one file, and no more.
+    pub one: bool,
     /// The director let the run go on since: the app shows the line beside
     /// every decision, so they knew.
     pub seen: bool,
@@ -232,14 +254,24 @@ fn some_files(files: &[String]) -> String {
     }
 }
 
-fn same_files_line(r: &SameFiles) -> String {
+fn same_files_line(r: &SameFiles) -> SameFilesLine {
     let who = names(&r.stages.iter().collect::<Vec<_>>());
-    let all = if r.stages.len() == 2 { "both " } else { "" };
-    let (was, it, ships) = if r.files.len() == 1 { ("was", "it", "it ships") } else { ("were", "them", "they ship") };
-    format!(
-        "{} {was} changed by {all}{who}, which ran side by side. One may have written over the other: check {it} before {ships}.",
-        some_files(&r.files)
-    )
+    let one = r.files.len() == 1 && !r.cut;
+    let text = if r.files.is_empty() {
+        format!(
+            "{who} ran side by side and changed too many files to compare them all, so it can't be told whether two changed the \
+             same one. Check their changes before they ship."
+        )
+    } else {
+        let all = if r.stages.len() == 2 { "both " } else { "" };
+        let (was, it, ships) = if one { ("was", "it", "it ships") } else { ("were", "them", "they ship") };
+        let more = if r.cut { ", and maybe more," } else { "" };
+        format!(
+            "{}{more} {was} changed by {all}{who}, which ran side by side. One may have written over the other: check {it} before {ships}.",
+            some_files(&r.files)
+        )
+    };
+    SameFilesLine { stage_ids: r.stages.iter().map(|s| s.stage_id.clone()).collect(), text, one, seen: false }
 }
 
 fn records(db: &Db, run_id: &str) -> AppResult<Vec<(SameFiles, bool)>> {
@@ -254,12 +286,7 @@ fn records(db: &Db, run_id: &str) -> AppResult<Vec<(SameFiles, bool)>> {
 
 /// The files that stages of the run changed side by side, in words.
 pub fn same_files(db: &Db, run_id: &str) -> AppResult<Vec<SameFilesLine>> {
-    let line = |(r, seen): (SameFiles, bool)| SameFilesLine {
-        text: same_files_line(&r),
-        stage_ids: r.stages.into_iter().map(|s| s.stage_id).collect(),
-        seen,
-    };
-    Ok(records(db, run_id)?.into_iter().map(line).collect())
+    Ok(records(db, run_id)?.iter().map(|(r, seen)| SameFilesLine { seen: *seen, ..same_files_line(r) }).collect())
 }
 
 /// What [`check_same_files`] found, for the journal.
@@ -268,15 +295,15 @@ pub(crate) struct Checked {
     /// A stage's id and what to say on it.
     pub notices: Vec<(String, String)>,
     /// The files the stages report having changed, in lower case, when each
-    /// of them does say.
+    /// of them says them all.
     pub reported: Option<HashSet<String>>,
 }
 
 /// Compare the files that the stages of `batch`, just ended, report having
 /// changed with those of every stage that ran beside them, and record each
-/// set of stages that changed the same ones. A stage that resumed its session
-/// alone is compared with the one that ran beside it before it stopped. What
-/// is already recorded and nobody has seen yet isn't recorded again.
+/// set of stages that changed the same ones, or may have. A stage that
+/// resumed after a halt is compared with the one that ran beside it before.
+/// What is already recorded and nobody has seen yet isn't recorded again.
 pub(crate) fn check_same_files(db: &Db, run_id: &str, batch: &[String]) -> AppResult<Checked> {
     let stages = db.list_run_stages(run_id)?;
     let lists = |a: &RunStageRow, b: &RunStageRow| a.co_writers.iter().any(|c| c.beside && c.stage_id == b.id);
@@ -286,15 +313,22 @@ pub(crate) fn check_same_files(db: &Db, run_id: &str, batch: &[String]) -> AppRe
     // Each file by its name in lower case (two names that differ only in it
     // are one file on a Mac), as first written, with who changed it.
     let mut changed: BTreeMap<String, (String, Vec<usize>)> = BTreeMap::new();
-    let mut resumed = Vec::new();
+    let (mut resumed, mut cut) = (Vec::new(), Vec::new());
     for (i, s) in group.iter().enumerate() {
-        let entries = evidence::current_attempt(&db.list_stage_log(&s.id)?);
+        let mut entries = evidence::current_attempt(&db.list_stage_log(&s.id)?);
+        // A review's loop-back can go on with the session of an attempt that
+        // was done: what that one changed was compared when it ended.
+        let looped = db.last_attempt_status(&s.id).as_deref() == Some("done");
+        if let Some(start) = entries.iter().rposition(|e| e["kind"] == "reset").filter(|_| looped) {
+            entries.drain(..=start);
+        }
         resumed.push(entries.iter().any(|e| e["kind"] == "reset" && e["resumed"] == true));
-        let Some(files) = evidence::files_changed(&entries) else {
+        let files = evidence::files_changed(&entries);
+        cut.push(files.as_ref().is_some_and(|(_, cut)| *cut));
+        if files.is_none() || cut[i] {
             out.reported = None;
-            continue;
-        };
-        for file in files.into_iter().collect::<BTreeSet<_>>() {
+        }
+        for file in files.unwrap_or_default().0.into_iter().collect::<BTreeSet<_>>() {
             let key = file.to_lowercase();
             if let Some(reported) = &mut out.reported {
                 reported.insert(key.clone());
@@ -315,16 +349,27 @@ pub(crate) fn check_same_files(db: &Db, run_id: &str, batch: &[String]) -> AppRe
             clashes.entry(who).or_default().push(file);
         }
     }
+    // One whose list was cut can't be called clean.
+    for i in (0..group.len()).filter(|i| cut[*i]) {
+        let who: Vec<usize> = (0..group.len()).filter(|j| *j == i || (together(i, *j) && !read_only(db, group[*j]))).collect();
+        if who.len() > 1 && !clashes.keys().any(|k| who.iter().all(|w| k.contains(w))) {
+            clashes.insert(who, Vec::new());
+        }
+    }
     let unseen: Vec<SameFiles> = records(db, run_id)?.into_iter().filter(|(_, seen)| !seen).map(|(r, _)| r).collect();
     for (who, mut files) in clashes {
         let stages: Vec<CoWriter> = who.iter().map(|i| CoWriter::new(group[*i], true)).collect();
-        files.retain(|f| !unseen.iter().any(|r| r.files.contains(f) && r.stages.iter().map(|s| &s.stage_id).eq(stages.iter().map(|s| &s.stage_id))));
-        if files.is_empty() {
+        let ids = |of: &[CoWriter]| of.iter().map(|s| s.stage_id.clone()).collect::<Vec<_>>();
+        let said: Vec<&SameFiles> = unseen.iter().filter(|r| ids(&r.stages) == ids(&stages)).collect();
+        let cut = files.len() > evidence::FILES_KEPT || who.iter().any(|i| cut[*i]);
+        files.retain(|f| !said.iter().any(|r| r.files.contains(f)));
+        if said.iter().any(|r| r.cut) || (files.is_empty() && !cut) {
             continue;
         }
-        let record = SameFiles { stages, files };
+        files.truncate(evidence::FILES_KEPT);
+        let record = SameFiles { stages, files, cut };
         db.record_same_files(run_id, &record)?;
-        let text = format!("⚠ {}", same_files_line(&record));
+        let text = format!("⚠ {}", same_files_line(&record).text);
         out.notices.extend(record.stages.into_iter().map(|s| (s.stage_id, text.clone())));
     }
     Ok(out)
@@ -333,10 +378,9 @@ pub(crate) fn check_same_files(db: &Db, run_id: &str, batch: &[String]) -> AppRe
 /// The journal line for `files` that changed while stages ran side by side
 /// and that none of them reports.
 pub(crate) fn unreported_line(files: &[String]) -> String {
-    let (it, whose) = if files.len() == 1 { ("it", "it is") } else { ("them", "they are") };
+    let it = if files.len() == 1 { "it" } else { "them" };
     format!(
-        "{} also changed while stages ran side by side, and none of their edit tools reports {it}: a command did, or someone \
-         outside the run, so whose {whose} can't be told",
+        "{} also changed while stages ran side by side, and none of them says so: a command changed {it}, or someone outside the run",
         some_files(files)
     )
 }

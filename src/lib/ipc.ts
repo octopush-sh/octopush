@@ -575,6 +575,9 @@ export interface RunStage {
   /** The other stages that could write in the worktree while this attempt
    *  ran, or since (#1944): what a Discard would take with it. */
   coWriters?: CoWriter[];
+  /** An Action stage held before it started, for files that two stages
+   *  changed side by side (#1944). */
+  heldSameFiles?: boolean;
 }
 export interface RunDetail {
   run: Run | null;
@@ -612,6 +615,8 @@ export interface RunDetail {
 export interface SameFilesLine {
   stageIds: string[];
   text: string;
+  /** It is about one file, and no more. */
+  one: boolean;
   /** The director let the run go on since, with the line on screen. */
   seen: boolean;
 }
@@ -622,6 +627,8 @@ export interface CrewTurns {
   /** The positions of those that wait for another. */
   waits: number[];
   text: string;
+  /** Side by side on those stages settles it. */
+  mark: boolean;
 }
 
 /** One check of a boundary proof (#1318): what it tried, and how it came out. */

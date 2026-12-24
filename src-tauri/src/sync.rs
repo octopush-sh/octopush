@@ -959,6 +959,7 @@ pub fn build_stage_detail(s: &crate::db::RunStageRow, raw_log: Vec<String>) -> S
         // (#1944): they stay on this Mac.
         if let Some(entry) = v.as_object_mut() {
             entry.remove("files");
+            entry.remove("filesCut");
         }
         // Cap the entry's own text so no single line can dominate (or, worse,
         // exceed) the per-stage budget.

@@ -83,8 +83,9 @@ vi.mock("../stores/pipelineStore", () => ({
 }));
 
 // Seed minimal roles so the palette renders in tests (no Tauri IPC available).
-import { setArchetypes } from "./builder/graph";
-import { ipc, type Role } from "../lib/ipc";
+import { newStageData, setArchetypes } from "./builder/graph";
+import { StageInspector } from "./builder/StageInspector";
+import { ipc, type CrewTurns, type Role } from "../lib/ipc";
 const SEED_ROLES_FOR_TEST: Role[] = [
   { key: "plan", label: "Plan", description: "", promptBody: "", artifactKind: "plan", environment: "worktree", canLoop: false, defaultTools: ["read_file", "list_files"], defaultSubstrate: "api", defaultCheckpoint: false, tokenEstIn: 4000, tokenEstOut: 1000, isBuiltin: true },
   { key: "implement", label: "Implement", description: "", promptBody: "", artifactKind: "diff", environment: "worktree", canLoop: false, defaultTools: ["read_file", "list_files", "write_file", "run_command"], defaultSubstrate: "api", defaultCheckpoint: false, tokenEstIn: 12000, tokenEstOut: 6000, isBuiltin: true },
@@ -406,29 +407,55 @@ describe("stages drawn side by side (#1944)", () => {
       ],
     }) as any;
 
-  it("says first which stage takes turns and what to turn on, on the bar and on that stage, and asks again when the crew changes", async () => {
-    const said = "Docs (stage 3) takes turns with API (stage 2), as both count as writers.";
-    const crewTurns = vi.spyOn(ipc, "crewTurns").mockImplementation(async (stages) => (stages[2].parallelSafe ? [] : [{ waits: [2], text: said }]));
-    render(<PipelineBuilder pipeline={branches({ checkpoint: true, tools: ["read_file"] })} onClose={vi.fn()} />);
-    const line = await screen.findByText(new RegExp(`^${said.replace(/[()]/g, "\\$&")}`));
+  const wait = "Docs will wait for API: both can change files. If they won't touch the same ones, turn on Side by side for Docs.";
+  const answers = (more: CrewTurns[] = []) =>
+    vi.spyOn(ipc, "crewTurns").mockImplementation(async (stages) => [...more, ...(stages[2].parallelSafe ? [] : [{ waits: [2], text: wait, mark: true }])]);
+  const card = (name: string) => within(screen.getByText(name, { selector: "p" }).closest(".group")!);
+  const theButton = () => screen.queryByRole("button", { name: "Their files don't clash: run them side by side" });
+
+  it("says which stage waits on its own line and on that stage, beside what else is wrong with it, and Save stays", async () => {
+    answers();
+    const cant = "Docs can't write files — it can describe changes but not make them.";
+    render(<PipelineBuilder pipeline={branches({ tools: ["read_file"] })} onClose={vi.fn()} />);
+    const line = await screen.findByText(wait);
     expect(line).toHaveClass("text-octo-warning");
-    // Before the crew's other caution (Docs can't write), and calm: Save stays.
-    expect(line).toHaveTextContent("(+1 more)");
-    expect(screen.getByLabelText(said)).toBeInTheDocument();
+    expect(screen.getByText(cant)).toHaveClass("text-octo-warning");
+    expect(card("Docs").getByLabelText(/^Docs can't write/).getAttribute("aria-label")).toBe(`${cant}\n${wait}`);
+    expect(card("API").queryByLabelText(/will wait/)).toBeNull();
     expect(screen.getByRole("button", { name: /Save pipeline/ })).not.toHaveAttribute("aria-disabled", "true");
-    expect(crewTurns.mock.lastCall![0].map((s) => s.parents)).toEqual([[], [0], [0]]);
-    // Renaming the crew isn't a change of the crew's stages.
-    const asked = crewTurns.mock.calls.length;
-    fireEvent.change(screen.getByLabelText("Pipeline name"), { target: { value: "Mine" } });
-    expect(crewTurns.mock.calls.length).toBe(asked);
   });
 
-  it("without an answer it says nothing, and a marked stage shows its mark", async () => {
+  it("shows both in the inspector", () => {
+    const node = { id: "n", type: "stage" as const, position: { x: 0, y: 0 }, data: { ...newStageData("implement") } };
+    render(<StageInspector node={node} ancestors={[]} loop={{ target: null, max: 2, mode: "gated" }} issue={{ warning: "Its own.", turn: wait }} onPatch={vi.fn()} onSetLoop={vi.fn()} onClose={vi.fn()} />);
+    expect(screen.getByText("Its own.")).toBeInTheDocument();
+    expect(screen.getByText(wait)).toBeInTheDocument();
+  });
+
+  it("the author's word is one click, on the stages the line names, and one undo", async () => {
+    // What no switch settles comes after, and offers nothing.
+    const crewTurns = answers([{ waits: [1], text: "API will wait for the pull request.", mark: false }]);
+    render(<PipelineBuilder pipeline={branches()} onClose={vi.fn()} />);
+    expect(await screen.findByText(`${wait} (+1 more)`)).toBeInTheDocument();
+    expect(crewTurns.mock.lastCall![0].map((s) => !!s.parallelSafe)).toEqual([false, false, false]);
+    fireEvent.click(theButton()!);
+    expect(await screen.findByText("API will wait for the pull request.")).toBeInTheDocument();
+    expect(theButton()).toBeNull();
+    expect(crewTurns.mock.lastCall![0].map((s) => !!s.parallelSafe)).toEqual([false, false, true]);
+    expect(card("Docs").getByRole("img", { name: /^Side by side:/ })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Undo (⌘Z)" }));
+    expect(await screen.findByText(`${wait} (+1 more)`)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Undo (⌘Z)" })).toBeDisabled();
+  });
+
+  it("without an answer it says nothing, and a role that ships shows no mark", async () => {
+    setArchetypes([...SEED_ROLES_FOR_TEST, { ...SEED_ROLES_FOR_TEST[1], key: "ship", label: "Ship", environment: "action" }]);
     const crewTurns = vi.spyOn(ipc, "crewTurns").mockRejectedValue(new Error("no backend"));
-    render(<PipelineBuilder pipeline={branches({ parallelSafe: true })} onClose={vi.fn()} />);
+    render(<PipelineBuilder pipeline={branches({ role: "ship", parallelSafe: true })} onClose={vi.fn()} />);
     await waitFor(() => expect(crewTurns).toHaveBeenCalled());
     expect(screen.getByText(/3 stages · ready/)).toBeInTheDocument();
-    expect(screen.getAllByRole("img", { name: /^Side by side: may run while another stage writes/ })).toHaveLength(1);
+    expect(screen.queryByRole("img", { name: /^Side by side/ })).toBeNull();
+    expect(theButton()).toBeNull();
   });
 });
 

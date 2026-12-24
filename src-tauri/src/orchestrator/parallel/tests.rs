@@ -17,7 +17,7 @@ use std::sync::Arc;
 const CLI: &str = r#"#!/bin/sh
 here=$(dirname "$0")
 cat > "$here/in.$$"
-name=$({ printf '%s\n' "$*"; cat "$here/in.$$"; } | sed -n 's/.*\[as \([a-z]*\)\].*/\1/p;s/.*--resume sess-\([a-z]*\).*/\1/p' | head -n 1)
+name=$({ printf '%s\n' "$*"; cat "$here/in.$$"; } | sed -n 's/.*\[as \([a-z]*\)\].*/\1/p;s/.*resume sess-\([a-z]*\).*/\1/p' | head -n 1)
 mv "$here/in.$$" "$here/$name.in"
 printf '%s\n' "$*" > "$here/$name.args"
 printf '%s %s\n' "$OCTOPUSH_PORT" "$OCTOPUSH_PORT_COUNT" > "$here/$name.ports"
@@ -42,13 +42,17 @@ wall() {
   printf '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":4102444800,"rateLimitType":"five_hour","overageStatus":"rejected","isUsingOverage":false}}\n'
   result success true "You have hit your 5-hour limit"
 }
-# Changes a file of the worktree with the CLI's own edit tool, which reports it.
+# Changes a file of the worktree with the CLI's own edit tool, which reports
+# it; `edits FILE true` fails.
 edits() {
   echo "$name" >> "$1"; n=$((n+1))
-  [ "${0##*/}" = codex ] && { printf '{"type":"item.completed","item":{"id":"e%s","type":"file_change","changes":[{"path":"%s","kind":"update"}],"status":"completed"}}\n' "$n" "$1"; return; }
+  [ "${0##*/}" = codex ] && { patch "{\"path\":\"$1\",\"kind\":\"update\"}" "${2:-false}"; return; }
   printf '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"e%s","name":"Edit","input":{"file_path":"%s/%s","old_string":"a","new_string":"b"}}]}}\n' "$n" "$PWD" "$1"
   printf '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"e%s","is_error":%s,"content":"done"}]}}\n' "$n" "${2:-false}"
 }
+patch() { [ "$2" = true ] && s=failed || s=completed; printf '{"type":"item.completed","item":{"id":"e%s","type":"file_change","changes":[%s],"status":"%s"}}\n' "$n" "$1" "$s"; }
+# One patch of `$1` and 250 files more.
+rewrites() { patch "{\"path\":\"$1\"}$(i=0; while [ $i -lt 250 ]; do printf ',{"path":"gen/%s.rs"}' $i; i=$((i+1)); done)"; }
 log start
 . "$here/$name.sh"
 "#;
@@ -663,7 +667,7 @@ fn an_older_database_reads_the_mark_as_off() {
     let file = dir.path().join("o.db");
     let old = open(&file);
     let id = old.save_pipeline(None, "Old", "d", &[stage("a", "implement", &[])]).unwrap();
-    for (table, column) in [("pipeline_stages", "parallel_safe"), ("run_stages", "parallel_safe"), ("run_stages", "co_writers"), ("stage_iterations", "co_writers")] {
+    for (table, column) in [("pipeline_stages", "parallel_safe"), ("run_stages", "parallel_safe"), ("run_stages", "co_writers"), ("run_stages", "held_same_files"), ("stage_iterations", "co_writers")] {
         old.conn_ref().execute(&format!("ALTER TABLE {table} DROP COLUMN {column}"), []).unwrap();
     }
     drop(old);
@@ -692,6 +696,7 @@ impl Crew {
 }
 
 const BOTH: &str = "src.rs was changed by both A (stage 2) and B (stage 3), which ran side by side. One may have written over the other: check it before it ships.";
+const NOBODYS: &str = "\"gen.lock also changed while stages ran side by side, and none of them says so: a command changed it, or someone outside the run\"";
 /// Each edits the file after the other started.
 const EDIT_A: &str = "wait_for 'start b'; edits src.rs; edits a.rs; ok";
 const EDIT_B: &str = "wait_for 'start a'; edits src.rs; edits b.rs; echo x > gen.lock; ok";
@@ -706,7 +711,7 @@ fn two_stages_that_changed_one_file_are_named_and_nothing_ships_until_someone_lo
         let j = c.journal(i);
         assert_eq!(j.lines().filter(|l| l.contains(BOTH)).count(), 1, "{j}");
         // What a command wrote is said to be nobody's, and nothing else is.
-        assert!(j.contains("\"gen.lock also changed while stages ran side by side, and none of their edit tools reports it"), "{j}");
+        assert!(j.contains(NOBODYS), "{j}");
     }
     assert!(!c.journal(0).contains("side by side") && c.journal(3).contains(&format!("held before it started. {BOTH}")));
     let shown = c.on(crate::commands::run_detail(&c.db, &c.run)).unwrap();
@@ -720,6 +725,19 @@ fn two_stages_that_changed_one_file_are_named_and_nothing_ships_until_someone_lo
     assert_eq!((c.decide(3, CheckpointAction::Approve).unwrap(), c.times("start ship")), (RunStatus::Paused, 0));
     assert_eq!(c.same(), [(BOTH.to_string(), true)]);
     assert_eq!((c.decide(3, CheckpointAction::Approve).unwrap(), c.times("start ship")), (RunStatus::Completed, 1));
+    let on: Vec<_> = c.db.lock().list_director_decisions(&c.run).unwrap().into_iter().map(|d| d.payload.waiting_on.unwrap()).collect();
+    assert_eq!(on, ["same_files", "same_files", "boundary"]);
+}
+
+/// The budget's own stop is asked about once, the line on screen or not.
+#[test]
+fn a_budget_stop_is_asked_once() {
+    let c = shipping(EDIT_A, EDIT_B, vec![]);
+    c.db.lock().set_run_budget(&c.run, Some(0.025)).unwrap();
+    assert_eq!((c.drive(), c.same()), (RunStatus::Paused, vec![(BOTH.to_string(), false)]));
+    let ship = c.stages()[3].clone();
+    assert!(ship.status == "awaiting_checkpoint" && !ship.held_same_files, "{}", c.journal(3));
+    assert_eq!((c.decide(3, CheckpointAction::Approve).unwrap(), c.times("start ship")), (RunStatus::Completed, 1));
 }
 
 #[test]
@@ -730,6 +748,13 @@ fn a_gate_that_shows_the_line_is_enough() {
     assert_eq!((c.statuses()[3].as_str(), c.same()[0].1), ("awaiting_checkpoint", false));
     assert_eq!(c.decide(3, CheckpointAction::Approve).unwrap(), RunStatus::Completed, "{}", c.journal(4));
     assert_eq!((c.times("start ship"), c.same()[0].1), (1, true));
+    // Every way to let it go on counts: a review accepted, a stage edited.
+    let gate = StageDraft { checkpoint: true, ..stage("test", "test", &[1, 2]) };
+    for action in [CheckpointAction::SendBack { feedback: None }, CheckpointAction::Edit] {
+        let c = shipping(EDIT_A, EDIT_B, vec![gate.clone()]);
+        assert_eq!(c.drive(), RunStatus::Paused);
+        assert_eq!((c.decide(3, action).unwrap(), c.same()[0].1), (RunStatus::Completed, true), "{}", c.journal(4));
+    }
 }
 
 /// A detached crew: a worker drives each segment, the app decides.
@@ -756,30 +781,107 @@ fn only_a_file_both_changed_side_by_side_counts() {
     std::fs::remove_file(c.ws.path().parent().unwrap().join("away.rs")).unwrap();
     // In series, the second one saw what the first did.
     quiet(&crew(vec![stage("a", "implement", &[0]), stage("b", "implement", &[0]), stage("ship", "pull_request", &[1, 2])], &[("a", "edits src.rs; ok"), ("b", "edits src.rs; ok")]));
-    // A Codex stage says it in its own words.
-    let c = crew(vec![marked(on_codex(stage("a", "implement", &[0]))), marked(stage("b", "implement", &[0]))], &[("a", EDIT_A), ("b", EDIT_B)]);
+    // A Codex stage says it in its own words, that a patch failed too.
+    let codex = |a: &str| crew(vec![marked(on_codex(stage("a", "implement", &[0]))), marked(stage("b", "implement", &[0]))], &[("a", a), ("b", EDIT_B)]);
+    let c = codex(EDIT_A);
     assert_eq!((c.drive(), c.same()), (RunStatus::Completed, vec![(BOTH.to_string(), false)]), "{}", c.journal(1));
+    quiet(&codex("wait_for 'start b'; edits src.rs true; ok"));
+    // One name in another case is the same file on a Mac.
+    let c = shipping(EDIT_A, "wait_for 'start a'; edits SRC.rs; ok", vec![]);
+    assert_eq!((c.drive(), c.same()), (RunStatus::Paused, vec![(BOTH.to_string(), false)]));
+}
+
+/// A patch can change more files than its journal entry keeps.
+#[test]
+fn a_list_that_was_cut_is_never_called_clean() {
+    let run = |a: &str| {
+        let ship = stage("ship", "pull_request", &[1, 2]);
+        let c = crew(vec![marked(on_codex(stage("a", "implement", &[0]))), marked(stage("b", "implement", &[0])), ship], &[("a", a), ("b", EDIT_B)]);
+        assert_eq!((c.drive(), c.times("start ship")), (RunStatus::Paused, 0), "{}", c.journal(1));
+        assert!(!c.journal(2).contains("also changed"), "whose gen.lock is can't be told");
+        c.same()
+    };
+    let unknown = "A (stage 2) and B (stage 3) ran side by side and changed too many files to compare them all, so it can't be told \
+                   whether two changed the same one. Check their changes before they ship.";
+    assert_eq!(run("wait_for 'start b'; rewrites x.rs; ok"), [(unknown.to_string(), false)]);
+    assert!(run("wait_for 'start b'; rewrites src.rs; ok")[0].0.starts_with("src.rs, and maybe more, were changed by both A (stage 2) and B (stage 3)"));
+}
+
+/// The line for what a command changed is on the stages that could write,
+/// and only when each of those says what it changed.
+#[test]
+fn what_nobody_reports_is_said_on_the_writers_and_only_when_it_is_known() {
+    let review = on_codex(stage("review", "code_review", &[0]));
+    let c = crew(vec![review, marked(stage("a", "implement", &[0])), marked(stage("b", "implement", &[0]))], &[("a", EDIT_A), ("b", EDIT_B)]);
+    assert_eq!(c.drive(), RunStatus::Completed);
+    assert_eq!([1, 2, 3].map(|i| c.journal(i).contains(NOBODYS)), [false, true, true]);
+    let unnamed = r#"printf '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"u","name":"Edit","input":{}}]}}\n'; ok"#;
+    let c = crew(vec![marked(stage("a", "implement", &[0])), marked(stage("b", "implement", &[0]))], &[("a", unnamed), ("b", EDIT_B)]);
+    assert_eq!((c.drive(), c.same()), (RunStatus::Completed, vec![]));
+    assert!(!c.journal(1).contains("also changed") && !c.journal(2).contains("also changed"));
+}
+
+/// A review sends a Codex stage back to its session (`codex exec resume`,
+/// which the stand-in can't be probed for: the rows as that leaves them). Its
+/// sibling ended long ago, and what both changed then was said then.
+#[test]
+fn a_loop_target_is_never_compared_with_a_sibling_that_ended() {
+    let pass = |first: &str, second: Option<&str>| {
+        let c = crew(vec![marked(on_codex(stage("a", "implement", &[0]))), marked(stage("b", "implement", &[0]))], &[("a", first), ("b", EDIT_B)]);
+        assert_eq!(c.drive(), RunStatus::Completed);
+        let before = c.same();
+        let a = c.stages()[1].clone();
+        let db = c.db.lock();
+        let approve = crate::db::DirectorDecision { decision: "approve".into(), stage: None, waiting_on: None };
+        db.record_director_decision(&c.run, &approve).unwrap();
+        db.archive_stage_attempt(&a, None).unwrap();
+        db.reset_run_stage(&a.id, None, Some("fix it")).unwrap();
+        db.set_stage_co_writers(&a.id, &[]).unwrap();
+        db.set_run_stage_status(&a.id, "running").unwrap();
+        db.append_stage_log_resumed(&c.run, &a.id).unwrap();
+        for file in second {
+            let edit = serde_json::json!({ "kind": "tool", "tool": "edit_file", "hint": file, "files": [file] });
+            db.append_stage_log(&c.run, &a.id, &edit.to_string()).unwrap();
+        }
+        db.set_run_stage_status(&a.id, "done").unwrap();
+        assert!(check_same_files(&db, &c.run, &[a.id]).unwrap().notices.is_empty());
+        drop(db);
+        (before.len(), c.same())
+    };
+    // The second time it changes what its sibling left.
+    assert_eq!(pass("edits a.rs; ok", Some("src.rs")), (0, vec![]));
+    // They clashed the first time, and someone let it go on: once is enough.
+    assert_eq!(pass(EDIT_A, None), (1, vec![(BOTH.to_string(), true)]));
 }
 
 /// Stopped mid-pair, or the app quit: what they wrote is in the worktree.
 #[test]
 fn a_pair_cut_off_is_checked_too() {
     let hang = |other: &str| format!("wait_for 'start {other}'; edits src.rs; log wrote; exec sleep 60");
-    let c = shipping(&hang("b"), &hang("a"), vec![]);
-    let status = c.on(async {
-        let stop = async {
-            for _ in 0..400 {
-                if c.times("wrote a") + c.times("wrote b") == 2 {
-                    break;
+    let cut = |abort: bool| {
+        let c = shipping(&hang("b"), &hang("a"), vec![]);
+        let status = c.on(async {
+            let stop = async {
+                for _ in 0..400 {
+                    if c.times("wrote a") + c.times("wrote b") == 2 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            c.orch.stop_current_stage(&c.run).unwrap();
-        };
-        tokio::join!(c.orch.run_to_pause(&c.run), stop).0.unwrap()
-    });
-    assert_eq!((status, c.statuses()[1..3].to_vec(), c.same()), (RunStatus::Paused, vec!["failed".to_string(); 2], vec![(BOTH.to_string(), false)]));
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                if abort {
+                    c.db.lock().set_run_status(&c.run, "aborted", true).unwrap();
+                }
+                c.orch.stop_current_stage(&c.run).unwrap();
+            };
+            tokio::join!(c.orch.run_to_pause(&c.run), stop).0.unwrap()
+        });
+        assert_eq!((c.statuses()[1..3].to_vec(), c.same()), (vec!["failed".to_string(); 2], vec![(BOTH.to_string(), false)]));
+        (status, c)
+    };
+    assert_eq!(cut(true).0, RunStatus::Aborted);
+    let (status, c) = cut(false);
+    assert_eq!(status, RunStatus::Paused);
 
     // As the quit left the rows: at work, and nothing said yet.
     c.sql("DELETE FROM run_events");
@@ -821,6 +923,7 @@ fn a_session_resumed_alone_is_still_compared() {
 fn a_discard_never_goes_back_to_before_the_attempt() {
     let c = crew(vec![stage("a", "implement", &[0])], &[("a", "echo a > a.txt; broke")]);
     assert_eq!(c.drive(), RunStatus::Paused);
+    assert_eq!(c.journal(1).matches("Stage halted").count(), 1, "the halt is stored once");
     let row = c.stages()[1].clone();
     let git = |args: &[&str], date: &str| {
         let out = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(args)
@@ -843,13 +946,13 @@ fn a_crew_says_which_branches_take_turns_and_what_to_turn_on() {
     let c = crew(vec![], &[]);
     let db = c.db.lock();
     let root = || stage("root", "implement", &[]);
-    let said = |stages: &[StageDraft]| turns(&db, stages).into_iter().map(|t| (t.waits, t.text)).collect::<Vec<_>>();
+    let said = |stages: &[StageDraft]| turns(&db, stages).into_iter().map(|t| (t.waits, t.mark, t.text)).collect::<Vec<_>>();
     let on = |name: &str, role: &str| stage(name, role, &[0]);
     let (a, b, d) = (on("a", "implement"), on("b", "implement"), on("d", "test"));
-    let two = "B (stage 3) takes turns with A (stage 2), as both count as writers. Turn on its Side by side if their files don't clash.";
-    assert_eq!(said(&[root(), a.clone(), b.clone()]), [(vec![2], two.to_string())]);
-    let three = "B (stage 3) and D (stage 4) take turns with A (stage 2), as each counts as a writer. Turn on their Side by side if the files don't clash.";
-    assert_eq!(said(&[root(), a.clone(), b.clone(), d.clone()]), [(vec![2, 3], three.to_string())]);
+    let two = "B will wait for A: both can change files. If they won't touch the same ones, turn on Side by side for B.";
+    assert_eq!(said(&[root(), a.clone(), b.clone()]), [(vec![2], true, two.to_string())]);
+    let three = "B and D will wait for A and for each other: each can change files. If they won't touch the same ones, turn on Side by side for B and D.";
+    assert_eq!(said(&[root(), a.clone(), b.clone(), d.clone()]), [(vec![2, 3], true, three.to_string())]);
     // One of two marked is enough, and what it says to do settles it.
     assert_eq!(said(&[root(), marked(a.clone()), b.clone()]), []);
     assert_eq!(said(&[root(), a.clone(), marked(b.clone()), marked(d)]), []);
@@ -860,13 +963,23 @@ fn a_crew_says_which_branches_take_turns_and_what_to_turn_on() {
     // What no mark lifts says so. The name is the author's, else the role's.
     let ship = StageDraft { custom_name: None, ..on("x", "pull_request") };
     let label = db.get_role("pull_request").unwrap().unwrap().label;
-    let ships = format!("{label} (stage 3) takes turns with A (stage 2): a stage that commits or ships never runs beside another that can write.");
-    assert_eq!(said(&[root(), marked(a.clone()), ship.clone()]), [(vec![2], ships)]);
-    assert!(said(&[root(), ship, marked(a.clone())])[0].1.starts_with("A (stage 3) takes turns with"));
-    let codex = "B (stage 3) takes turns with A (stage 2): two that write on Codex never run at once.";
-    assert_eq!(said(&[root(), marked(on_codex(a.clone())), marked(on_codex(b.clone()))]), [(vec![2], codex.to_string())]);
-    // A review on Claude Code can write, loop or not. Later branches count.
-    let review = |name: &str, of: i64| StageDraft { loop_target_position: Some(of), loop_max_iterations: 2, loop_mode: Some("auto".into()), ..stage(name, "code_review", &[of]) };
-    let crew = [root(), marked(a), marked(b), review("ra", 1), review("rb", 2)];
-    assert_eq!(said(&crew).iter().map(|t| t.0.clone()).collect::<Vec<_>>(), [[4]]);
+    let ships = format!("{label} will wait for A: a stage that commits or ships never runs while another can change files.");
+    assert_eq!(said(&[root(), marked(a.clone()), ship.clone()]), [(vec![2], false, ships)]);
+    let codex = "B will wait for A: two stages that write on Codex never run at the same time.";
+    assert_eq!(said(&[root(), marked(on_codex(a.clone())), marked(on_codex(b.clone()))]), [(vec![2], false, codex.to_string())]);
+    // Those that wait for one that ships also wait for each other.
+    let after = said(&[root(), ship, a.clone(), b.clone()]);
+    assert_eq!(after.iter().map(|t| (t.0.clone(), t.1)).collect::<Vec<_>>(), [(vec![2, 3], false), (vec![3], true)]);
+    assert_eq!(after[1].2, two);
+    // A review on Claude Code can write, loop or not, which is said. Later
+    // branches count. Two of one name go by their numbers.
+    let review = |of: i64| StageDraft {
+        loop_target_position: Some(of), loop_max_iterations: 2, loop_mode: Some("auto".into()), custom_name: None, ..stage("r", "code_review", &[of])
+    };
+    let label = db.get_role("code_review").unwrap().unwrap().label;
+    let reviews = format!(
+        "{label} (stage 5) will wait for {label} (stage 4): both can change files (a review on Claude Code can too). \
+         If they won't touch the same ones, turn on Side by side for {label} (stage 5)."
+    );
+    assert_eq!(said(&[root(), marked(a), marked(b), review(1), review(2)]), [(vec![4], true, reviews)]);
 }

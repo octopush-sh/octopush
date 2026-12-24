@@ -110,7 +110,8 @@ A pipeline is a DAG of role-specialized agent stages. Only `role` and
   a loop (`loopTargetPosition` → an earlier stage, `loopMode` `gated`/`auto`).
 - `parents` are upstream stage positions (earlier, distinct, acyclic). Empty on
   every stage = a linear chain. Once any stage has parents, a stage without them
-  depends on nothing and starts first.
+  depends on nothing: it can start at once, gets no other stage's output, and as a
+  writer still waits its turn.
 - `substrate` is `api` (in-process LLM) or `cli` (external agent CLI).
 - `tools`, when set, is a non-empty subset of `read_file, list_files,
   write_file, run_command`.
@@ -147,7 +148,7 @@ A pipeline is a DAG of role-specialized agent stages. Only `role` and
   - Marked or not, an action stage never runs beside a writer, and two stages
     never write on Codex models at once.
   - `create_pipeline` and `update_pipeline` answer with a `notice` that names the
-    stages that will take turns, and why.
+    stages that will take turns, why, and the positions to mark.
   - When two stages changed the same file side by side, `get_run` says so in
     `sameFiles`, and an action stage waits for a person to look. What a shell
     command wrote can't be told apart.

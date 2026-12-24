@@ -941,6 +941,9 @@ impl Db {
         // one then goes by the stages' times (`parallel::by_time`).
         add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN co_writers TEXT")?;
         add_column_if_missing(&self.conn, "ALTER TABLE stage_iterations ADD COLUMN co_writers TEXT")?;
+        // #1944: 1 while an Action stage waits, not started, for the director
+        // to see files that two stages changed side by side.
+        add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN held_same_files INTEGER NOT NULL DEFAULT 0")?;
         // The Routine that dispatched the run, stamped once at dispatch and
         // kept after the Routine fires again or is deleted. NULL ⇒ not a
         // Routine's run.
@@ -8262,7 +8265,7 @@ impl Db {
                     max_iterations, parents, tools, custom_name, instructions,
                     session_id, resume_pending, baseline_commit, effort, blocked_questions,
                     escalate_model, escalate_effort, escalated, blocked_transcript, secret_hold,
-                    parallel_safe, co_writers
+                    parallel_safe, co_writers, held_same_files
              FROM run_stages WHERE run_id = ?1 ORDER BY position",
         )?;
         let rows = stmt.query_map(params![run_id], |r| {
@@ -8308,6 +8311,7 @@ impl Db {
                     .and_then(|j| serde_json::from_str(&j).ok()),
                 parallel_safe: r.get(36)?,
                 co_writers: parse_co_writers(co_writers),
+                held_same_files: r.get(38)?,
             }))
         })?;
         let (recorded, mut stages): (Vec<bool>, Vec<RunStageRow>) = rows.collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
@@ -9793,7 +9797,7 @@ impl Db {
              SET status = 'pending', artifact = NULL, error = NULL,
                  started_at = NULL, finished_at = NULL, diff_snapshot = NULL,
                  blocked_questions = NULL, secret_hold = NULL, ran_model = NULL, inference_geo = NULL, refused_calls = 0, evidence = NULL,
-                 baseline_commit = NULL, co_writers = NULL,
+                 baseline_commit = NULL, co_writers = NULL, held_same_files = 0,
                  context_tokens = NULL, context_window = NULL, context_compact_at = NULL,
                  input_tokens = 0, output_tokens = 0, cost_usd = 0, feedback = ?2, resume_feedback = NULL
              WHERE id = ?1",
@@ -10375,6 +10379,13 @@ impl Db {
         Ok(())
     }
 
+    /// Record whether the stage waits for files that two stages changed
+    /// side by side to be seen (#1944).
+    pub fn set_stage_held_same_files(&self, stage_id: &str, held: bool) -> AppResult<()> {
+        self.conn.execute("UPDATE run_stages SET held_same_files = ?2 WHERE id = ?1", params![stage_id, held])?;
+        Ok(())
+    }
+
     /// Append one `run://log` entry (JSON) to a stage's persisted journal.
     pub fn append_stage_log(&self, run_id: &str, stage_id: &str, entry_json: &str) -> AppResult<()> {
         self.conn.execute(
@@ -10525,6 +10536,13 @@ impl Db {
             .flatten()
     }
 
+    /// How a stage's latest archived attempt ended, if any was archived.
+    pub(crate) fn last_attempt_status(&self, stage_id: &str) -> Option<String> {
+        self.conn
+            .query_row("SELECT status FROM stage_iterations WHERE stage_id = ?1 ORDER BY iteration DESC LIMIT 1", params![stage_id], |r| r.get(0))
+            .ok()
+    }
+
     /// All archived attempts for a stage, oldest first.
     pub fn list_stage_iterations(&self, stage_id: &str) -> AppResult<Vec<StageIterationRow>> {
         let mut stmt = self.conn.prepare(
@@ -10665,8 +10683,9 @@ pub struct DirectorDecision {
     /// The stage decided on; `None` for an abort of a run with no stage waiting.
     pub stage: Option<StageRef>,
     /// What the stage was waiting on: `gate` (a checkpoint after it ran, or a
-    /// gated review loop), `boundary` (parked before it started: a budget, a
-    /// director pause, or files two stages changed side by side), `secret_hold` (the secret guard), `question` (it asked
+    /// gated review loop), `boundary` (parked before it started: a budget or a
+    /// director pause), `same_files` (held before it started, for files two
+    /// stages changed side by side), `secret_hold` (the secret guard), `question` (it asked
     /// the director) or `halt` (it failed). `None` with no stage.
     pub waiting_on: Option<String>,
 }
@@ -12025,6 +12044,9 @@ pub struct RunStageRow {
     /// The other stages that could write in the worktree while this attempt
     /// ran, or since (#1944): what a Discard would take with it.
     pub co_writers: Vec<crate::orchestrator::parallel::CoWriter>,
+    /// An Action stage that waits, not started, for the director to see files
+    /// that two stages changed side by side (#1944).
+    pub held_same_files: bool,
 }
 
 /// Serialize a stored JSON string as its parsed value (or `null`) so a

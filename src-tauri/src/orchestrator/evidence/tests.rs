@@ -57,12 +57,20 @@ fn an_edit_says_which_files_it_changed() {
 
     let result = |id: &str, ok: bool| json!({ "kind": "tool_result", "callId": id, "ok": ok, "detail": "" });
     let edits = [entry("1", "Edit", "a.ts"), result("1", true), entry("2", "Write", "b.ts"), result("2", false), entry("3", "Edit", "c.ts"), both];
-    assert_eq!(files_changed(&edits).unwrap(), ["a.ts", "c.ts", "src/a.ts", "b.ts"], "one that failed changed nothing");
+    let changed = |entries: &[Value]| files_changed(entries).unwrap();
+    let list = |files: &[&str]| files.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+    assert_eq!(changed(&edits), (list(&["a.ts", "c.ts", "src/a.ts", "b.ts"]), false), "one that failed changed nothing");
     let undone = json!({ "kind": "notice", "text": "discarded", "reverted": true });
-    assert_eq!(files_changed(&[&edits[..2], &[undone, entry("4", "Edit", "d.ts")]].concat()).unwrap(), ["d.ts"]);
+    assert_eq!(changed(&[&edits[..2], &[undone, entry("4", "Edit", "d.ts")]].concat()).0, ["d.ts"]);
     let old = json!({ "kind": "tool", "tool": "Edit", "callId": "5", "hint": "/work/app/a.ts" });
     assert_eq!(files_changed(&[&edits[..2], &[old]].concat()), None);
-    assert!(files_changed(&[bash("6", json!({ "command": "touch e.ts" }))]).unwrap().is_empty());
+    assert!(changed(&[bash("6", json!({ "command": "touch e.ts" }))]).0.is_empty());
+    // One patch can change thousands: the entry keeps some, and says so.
+    let many: Vec<String> = (0..5000).map(|i| format!("gen/{i}.ts")).collect();
+    let mut patch = json!({ "kind": "tool", "tool": "edit_file" });
+    note_files(&mut patch, &many.iter().map(String::as_str).collect::<Vec<_>>(), &scope);
+    assert_eq!((patch["files"].as_array().unwrap().len(), &patch["filesCut"]), (FILES_KEPT, &json!(true)));
+    assert_eq!(changed(&[patch]), (many[..FILES_KEPT].to_vec(), true));
 }
 
 /// A tool call as a Claude Code stage journals it.

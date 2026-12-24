@@ -450,7 +450,7 @@ fn STAGE_ARRAY_SCHEMA() -> Value {
                 "substrate": { "type": "string", "enum": ["api", "cli"], "description": "api = in-process LLM; cli = external agent CLI. Default api." },
                 "checkpoint": { "type": "boolean", "description": "Pause for human review before this stage. Default false." },
                 "maxIterations": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Per-stage tool-turn budget. Default 25." },
-                "parents": { "type": "array", "items": { "type": "integer" }, "description": "Upstream stage positions (must be earlier). Empty on every stage = a linear chain. Once any stage has parents, one without them starts first, with nothing before it. Stages with the same parents run at the same time only as `parallelSafe` says." },
+                "parents": { "type": "array", "items": { "type": "integer" }, "description": "Upstream stage positions (must be earlier). Empty on every stage = a linear chain. Once any stage has parents, one without them depends on nothing: it can start at once, gets no other stage's output, and as a writer still waits its turn. Stages with the same parents run at the same time only as `parallelSafe` says." },
                 "tools": { "type": "array", "items": { "type": "string", "enum": ["read_file", "list_files", "write_file", "run_command"] }, "description": "Tool allowlist; omit to use the role's default set." },
                 "customName": { "type": ["string", "null"], "description": "Optional display label override." },
                 "instructions": { "type": ["string", "null"], "description": "Optional free-form additions to the role's prompt (max 8000 chars)." },
@@ -623,7 +623,9 @@ fn save_pipeline(db: &Db, args: &Value, edit: Option<()>) -> Result<Value, Strin
 /// as the builder does. `None` when they all will.
 fn turns_note(turns: &[octopush_lib::orchestrator::parallel::Turns]) -> Option<String> {
     let said: Vec<&str> = turns.iter().map(|t| t.text.as_str()).collect();
-    (!said.is_empty()).then(|| format!("{} (Side by side is `parallelSafe: true` on the stage; stage 1 is position 0.)", said.join(" ")))
+    let mark: Vec<i64> = turns.iter().filter(|t| t.mark).flat_map(|t| t.waits.clone()).collect();
+    let how = if mark.is_empty() { String::new() } else { format!(" Side by side is `parallelSafe: true`, here on the stages at positions {mark:?}.") };
+    (!said.is_empty()).then(|| format!("{}{how}", said.join(" ")))
 }
 
 /// What an edit's reply says when it cleared the stages' MCP servers, which
@@ -1376,7 +1378,7 @@ fn describe_pipeline_schema() -> Value {
             "substrate": "'api' (default) or 'cli'.",
             "checkpoint": "true to pause for human approval before this stage. Default false.",
             "maxIterations": "per-stage tool-turn budget, 1..100. Default 25.",
-            "parents": "array of earlier stage positions this stage depends on. Empty on every stage = a linear chain. Once any stage has parents, a stage without them depends on nothing and starts first, so give each one its parents. For branches that run at the same time, see runtimeBehaviors.sideBySide.",
+            "parents": "array of earlier stage positions this stage depends on. Empty on every stage = a linear chain. Once any stage has parents, a stage without them depends on nothing: it can start at once, gets no other stage's output, and as a writer still waits its turn. So give each one its parents. For branches that run at the same time, see runtimeBehaviors.sideBySide.",
             "tools": "optional allowlist subset of the available tools.",
             "customName": "optional display label.",
             "instructions": "optional free-form prompt additions (<= 8000 chars).",
@@ -1533,7 +1535,7 @@ mod tests {
         for part in ["`parallelSafe: true`", "take turns", "same `parents`", "action role"] {
             assert!(how.contains(part), "{part}");
         }
-        assert!(said["stageFields"]["parents"].as_str().unwrap().contains("Once any stage has parents"));
+        assert!(said["stageFields"]["parents"].as_str().unwrap().contains("as a writer still waits its turn"));
         let db = test_db();
         let crew = |mark: bool| {
             let branch = |name: &str| json!({ "role": "implement", "agentModel": "claude-sonnet-5-5", "substrate": "cli", "customName": name, "parents": [0], "parallelSafe": mark });
@@ -1541,7 +1543,7 @@ mod tests {
         };
         let answer = save_pipeline(&db, &crew(false), None).unwrap();
         let notice = answer["notice"].as_str().unwrap();
-        assert!(notice.starts_with("docs (stage 3) takes turns with api (stage 2)") && notice.contains("parallelSafe: true"), "{notice}");
+        assert!(notice.starts_with("docs will wait for api: both can change files.") && notice.ends_with("`parallelSafe: true`, here on the stages at positions [2]."), "{notice}");
         assert!(save_pipeline(&db, &crew(true), None).unwrap().get("notice").is_none());
     }
 

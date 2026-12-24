@@ -177,9 +177,11 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
     const runningStage = stages.find((s) => s.status === "running") ?? null;
     // Beside a sibling still at work a decision would be refused (#1944), so
     // none is offered yet, and the running card keeps the beacon.
-    const waitsFor = run.status === "running" && blockedStage ? siblingsAtWork(stages) : null;
+    const waitsFor = run.status === "running" && blockedStage ? siblingsAtWork(stages) : [];
+    const sameFiles = detail?.sameFiles ?? [];
+    const unseen = sameFiles.filter((l) => !l.seen);
     // Law 2 — one beacon per canvas: decision CTA → running card → calm.
-    const anchor = beaconAnchor({ run, blockedStage: waitsFor ? null : blockedStage, runningStage, launcherReady: false, planWaiting: !!run && isPlanWaiting(run) });
+    const anchor = beaconAnchor({ run, blockedStage: waitsFor.length > 0 ? null : blockedStage, runningStage, launcherReady: false, planWaiting: !!run && isPlanWaiting(run) });
 
     // Loop props (unchanged logic, but computed off blockedStage)
     // A budget-parked stage (never started) offers no send-back — it has produced
@@ -317,8 +319,8 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
                 stage={shownStage}
                 workspacePath={workspacePath}
                 run={run}
-                runBlocked={blockedStage !== null && !waitsFor}
-                sameFiles={[...new Set((detail?.sameFiles ?? []).filter((l) => shownStage && l.stageIds.includes(shownStage.id)).map((l) => l.text))]}
+                runBlocked={blockedStage !== null && waitsFor.length === 0}
+                sameFiles={[...new Set(sameFiles.filter((l) => shownStage && l.stageIds.includes(shownStage.id)).map((l) => l.text))]}
                 boundaryPending={firstBuildProving}
                 onUpdateStage={(patch) => (shownStage ? updateStage(run.id, shownStage.id, patch) : Promise.resolve())}
                 onRerunFromStage={(patch) => (shownStage ? rerunFromStage(run.id, shownStage.id, patch) : Promise.resolve())}
@@ -329,7 +331,7 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
         <RunLedger run={run} stages={stages} kept={firstBuildRun} />
         {/* Two stages changed one file side by side (#1944): said beside
             every decision until one lets the run go on. */}
-        {(detail?.sameFiles ?? []).filter((l) => !l.seen).map((l) => (
+        {unseen.map((l) => (
           <p key={l.text} role="status" data-tour="direct-same-files" className="octo-fade-in m-0 mt-2 flex items-start gap-1.5 px-1 text-[12.5px] leading-snug text-octo-warning">
             <AlertTriangle size={13} strokeWidth={1.75} aria-hidden className="mt-[2px] shrink-0" />
             {l.text}
@@ -339,6 +341,7 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
           run={run}
           blockedStage={blockedStage}
           waitsFor={waitsFor}
+          check={unseen.length === 0 ? null : unseen.length === 1 && unseen[0].one ? "file" : "files"}
           loopTargetRole={loopTargetRole}
           loopState={loopState}
           beacon={anchor?.kind === "decision"}

@@ -19,7 +19,7 @@ import "@xyflow/react/dist/style.css";
 import { Undo2, Redo2, Network, X, Download, Copy } from "lucide-react";
 import { copyCrewJson, exportCrewFile, openDroppedCrew } from "../lib/crew";
 import { ipc, type CrewReport, type PipelineWithStages, type Role } from "../lib/ipc";
-import { useCrewTurns } from "../hooks/useCrewTurns";
+import { useCrewTurns, withTurns } from "../hooks/useCrewTurns";
 import { usePipelineStore } from "../stores/pipelineStore";
 import { useRolesStore } from "../stores/rolesStore";
 import { RoleEditor } from "./RoleEditor";
@@ -32,6 +32,7 @@ import { NodePalette, ARCHETYPE_DND_MIME } from "./builder/NodePalette";
 import { StageInspector, type LoopState } from "./builder/StageInspector";
 import type { StageRecord } from "./builder/TrackRecord";
 import { BuilderProvider } from "./builder/BuilderContext";
+import { CrewTurnsLine } from "./builder/CrewTurnsLine";
 import { FIT_PADDING, flowColorMode, NODE_DRAG_THRESHOLD } from "./builder/flowTheme";
 import { useThemeStore } from "../stores/themeStore";
 import {
@@ -42,6 +43,7 @@ import {
   newId,
   loopEdge,
   flowAncestors,
+  archetypeFor,
   isReviewArchetype,
   stageLabel,
   tidyLayout,
@@ -140,7 +142,9 @@ function BuilderInner({ pipeline, onClose }: Props) {
   // Role Editor state: null = closed; { initial?: Role } = open (new or fork).
   const [editorState, setEditorState] = useState<{ initial?: Role } | null>(null);
 
-  const validation = useCrewTurns(nodes, edges, useMemo(() => validateGraph(nodes, edges), [nodes, edges]));
+  const validation = useMemo(() => validateGraph(nodes, edges), [nodes, edges]);
+  const turns = useCrewTurns(nodes, edges, validation.ok);
+  const issues = useMemo(() => withTurns(validation.byNode, turns), [validation.byNode, turns]);
 
   // Latest graph refs so history callbacks never capture stale state.
   const nodesRef = useRef(nodes);
@@ -213,6 +217,17 @@ function BuilderInner({ pipeline, onClose }: Props) {
       }
     },
     [setNodes, setEdges, pushHistory],
+  );
+
+  // The author's word on the stages a line names (#1944), as one change.
+  const runSideBySide = useCallback(
+    (ids: string[]) => {
+      const off = (n: StageNodeT) => ids.includes(n.id) && !n.data.parallelSafe && !archetypeFor(n.data.role).ships;
+      if (!nodesRef.current.some(off)) return;
+      pushHistory();
+      setNodes((ns) => ns.map((n) => (off(n) ? { ...n, data: { ...n.data, parallelSafe: true } } : n)));
+    },
+    [setNodes, pushHistory],
   );
 
   const addNode = useCallback(
@@ -534,7 +549,7 @@ function BuilderInner({ pipeline, onClose }: Props) {
               renders can read validation / selection / the remove handler. */}
           <BuilderProvider
             value={{
-              validation: validation.byNode,
+              validation: issues,
               selectedId,
               onRemove: removeNode,
               canRemove: nodes.length > 1,
@@ -705,7 +720,7 @@ function BuilderInner({ pipeline, onClose }: Props) {
                 node={dockNode}
                 ancestors={loopTargets}
                 loop={loopState}
-                issue={validation.byNode[dockNode.id]}
+                issue={issues[dockNode.id]}
                 record={recordFor(dockNode)}
                 onPatch={(p) => patchData(dockNode.id, p)}
                 onSetLoop={setLoop}
@@ -715,6 +730,8 @@ function BuilderInner({ pipeline, onClose }: Props) {
           )}
         </div>
       </div>
+
+      <CrewTurnsLine turns={turns} onSideBySide={runSideBySide} />
 
       {/* The builder's action bar: the validation read-out at the left,
           then Delete, Cancel and the one primary at the right edge. */}
