@@ -1,11 +1,13 @@
 import { memo } from "react";
 import { Handle, Position, type NodeProps } from "@xyflow/react";
-import { X, AlertTriangle, ArrowUp } from "lucide-react";
+import { X, AlertTriangle, ArrowUp, Columns2 } from "lucide-react";
 import { archetypeFor, stageLabel, TOOLS, type StageNode as StageNodeT } from "./graph";
 import { iconForRole } from "../../lib/roleIcons";
 import { shortModel } from "../../lib/modelLabel";
 import { effortApplies } from "../../lib/claudeCli";
 import { useBuilder } from "./BuilderContext";
+
+const BESIDE_TITLE = "Side by side: may run while another stage writes";
 
 /** A stage on the builder's canvas (Atelier, refined, #1352 PR 8): a small
  *  `panel` card (10px) with the soft lift, its name in sans, its meta in
@@ -114,6 +116,12 @@ function StageNodeImpl({ id, data, selected }: NodeProps<StageNodeT>) {
             />
           ))}
         </span>
+        {/* The author's word that it may run beside another writer (#1944). */}
+        {data.parallelSafe && !a.ships && (
+          <span className="text-octo-mute" role="img" title={BESIDE_TITLE} aria-label={BESIDE_TITLE}>
+            <Columns2 size={11} strokeWidth={1.75} aria-hidden />
+          </span>
+        )}
         {/* Right cluster — the validation marker; the gate mark lives in the
             header now. The icon's tooltip names the cause; selecting the node
             shows it in full in the inspector. */}

@@ -876,6 +876,10 @@ mod workspace_tests {
         assert!(newest.contains("HEAD") && newest.contains("TAIL"));
         assert!(newest.len() < 10_000, "entry text capped");
         assert_eq!(detail.journal[0]["text"], "older line");
+        // Which files an edit changed stay on this Mac (#1944).
+        let edit = r#"{"kind":"tool","tool":"Edit","hint":"a.ts","files":["src/a.ts"]}"#;
+        let synced = crate::sync::build_stage_detail(&stage, vec![edit.into()]).journal;
+        assert_eq!(synced, [serde_json::json!({ "kind": "tool", "tool": "Edit", "hint": "a.ts" })]);
     }
 
     #[test]

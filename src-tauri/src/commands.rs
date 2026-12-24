@@ -3073,6 +3073,16 @@ pub async fn get_pipeline(
     Ok(serde_json::json!({ "stages": stages }))
 }
 
+/// The stages of a crew being drawn that won't run at the same time though
+/// nothing orders them, and why (#1944): the builder's line. Saves nothing.
+#[tauri::command]
+pub async fn crew_turns(
+    state: State<'_, AppState>,
+    stages: Vec<crate::db::StageDraft>,
+) -> AppResult<Vec<crate::orchestrator::parallel::Turns>> {
+    Ok(crate::orchestrator::parallel::turns(&state.db.lock(), &stages))
+}
+
 #[tauri::command]
 pub async fn save_pipeline(
     state: State<'_, AppState>,
@@ -3470,6 +3480,7 @@ pub(crate) async fn run_detail(store: &parking_lot::Mutex<crate::db::Db>, run_id
     Ok(serde_json::json!({
         "run": run,
         "stages": stages_json,
+        "sameFiles": crate::orchestrator::parallel::same_files(&store.lock(), run_id)?,
         "provenanceSubjects": provenance_subjects,
         "firstBuild": first_build,
         "posture": posture,

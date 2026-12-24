@@ -958,6 +958,11 @@ describe("StageFocus: a stage that ran beside another (#1944)", () => {
     expect(screen.queryByText(/side by side/)).not.toBeInTheDocument();
   });
 
+  it("names the files it and one beside it both changed", () => {
+    render(<StageFocus stage={{ ...baseStage, status: "done", startedAt: "t", coWriters }} sameFiles={["src.rs was changed by both A and B."]} workspacePath="/tmp" />);
+    expect(screen.getByText("src.rs was changed by both A and B.")).toHaveClass("text-octo-warning");
+  });
+
   it("says it of the attempt on screen: an archived one has its own record", async () => {
     vi.mocked(ipc.listStageIterations).mockResolvedValueOnce([
       { id: "i1", runId: "r1", stageId: "st1", iteration: 1, role: "implement", agentModel: "m", status: "done", artifact: null, error: null,

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 
 // @xyflow/react can't lay out / measure in jsdom, so stub it to a thin shell.
@@ -84,7 +84,7 @@ vi.mock("../stores/pipelineStore", () => ({
 
 // Seed minimal roles so the palette renders in tests (no Tauri IPC available).
 import { setArchetypes } from "./builder/graph";
-import type { Role } from "../lib/ipc";
+import { ipc, type Role } from "../lib/ipc";
 const SEED_ROLES_FOR_TEST: Role[] = [
   { key: "plan", label: "Plan", description: "", promptBody: "", artifactKind: "plan", environment: "worktree", canLoop: false, defaultTools: ["read_file", "list_files"], defaultSubstrate: "api", defaultCheckpoint: false, tokenEstIn: 4000, tokenEstOut: 1000, isBuiltin: true },
   { key: "implement", label: "Implement", description: "", promptBody: "", artifactKind: "diff", environment: "worktree", canLoop: false, defaultTools: ["read_file", "list_files", "write_file", "run_command"], defaultSubstrate: "api", defaultCheckpoint: false, tokenEstIn: 12000, tokenEstOut: 6000, isBuiltin: true },
@@ -390,6 +390,45 @@ describe("edge disconnect wiring", () => {
     expect(await screen.findByText(/isn't connected/)).toBeTruthy(); // now orphaned
     fireEvent.click(screen.getByLabelText(/Undo/));
     expect(await screen.findByText(/2 stages · ready/)).toBeTruthy();
+  });
+});
+
+describe("stages drawn side by side (#1944)", () => {
+  beforeEach(() => setArchetypes(SEED_ROLES_FOR_TEST));
+  afterEach(() => vi.restoreAllMocks());
+  const branches = (over: Record<string, unknown> = {}) =>
+    ({
+      pipeline: { id: "p4", name: "Branches", description: "d", isBuiltin: false, createdAt: "t" },
+      stages: [
+        stage({ id: "s0", position: 0, role: "plan" }),
+        stage({ id: "s1", position: 1, role: "implement", customName: "API", parents: [0], posX: 0, posY: 150 }),
+        stage({ id: "s2", position: 2, role: "implement", customName: "Docs", parents: [0], posX: 260, posY: 150, ...over }),
+      ],
+    }) as any;
+
+  it("says first which stage takes turns and what to turn on, on the bar and on that stage, and asks again when the crew changes", async () => {
+    const said = "Docs (stage 3) takes turns with API (stage 2), as both count as writers.";
+    const crewTurns = vi.spyOn(ipc, "crewTurns").mockImplementation(async (stages) => (stages[2].parallelSafe ? [] : [{ waits: [2], text: said }]));
+    render(<PipelineBuilder pipeline={branches({ checkpoint: true, tools: ["read_file"] })} onClose={vi.fn()} />);
+    const line = await screen.findByText(new RegExp(`^${said.replace(/[()]/g, "\\$&")}`));
+    expect(line).toHaveClass("text-octo-warning");
+    // Before the crew's other caution (Docs can't write), and calm: Save stays.
+    expect(line).toHaveTextContent("(+1 more)");
+    expect(screen.getByLabelText(said)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Save pipeline/ })).not.toHaveAttribute("aria-disabled", "true");
+    expect(crewTurns.mock.lastCall![0].map((s) => s.parents)).toEqual([[], [0], [0]]);
+    // Renaming the crew isn't a change of the crew's stages.
+    const asked = crewTurns.mock.calls.length;
+    fireEvent.change(screen.getByLabelText("Pipeline name"), { target: { value: "Mine" } });
+    expect(crewTurns.mock.calls.length).toBe(asked);
+  });
+
+  it("without an answer it says nothing, and a marked stage shows its mark", async () => {
+    const crewTurns = vi.spyOn(ipc, "crewTurns").mockRejectedValue(new Error("no backend"));
+    render(<PipelineBuilder pipeline={branches({ parallelSafe: true })} onClose={vi.fn()} />);
+    await waitFor(() => expect(crewTurns).toHaveBeenCalled());
+    expect(screen.getByText(/3 stages · ready/)).toBeInTheDocument();
+    expect(screen.getAllByRole("img", { name: /^Side by side: may run while another stage writes/ })).toHaveLength(1);
   });
 });
 

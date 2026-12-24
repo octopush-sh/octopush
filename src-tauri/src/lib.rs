@@ -363,6 +363,7 @@ pub fn run() {
             // Direct mode (orchestration)
             commands::list_pipelines,
             commands::get_pipeline,
+            commands::crew_turns,
             commands::save_pipeline,
             commands::delete_pipeline,
             commands::export_crew,

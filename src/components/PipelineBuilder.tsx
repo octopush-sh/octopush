@@ -19,6 +19,7 @@ import "@xyflow/react/dist/style.css";
 import { Undo2, Redo2, Network, X, Download, Copy } from "lucide-react";
 import { copyCrewJson, exportCrewFile, openDroppedCrew } from "../lib/crew";
 import { ipc, type CrewReport, type PipelineWithStages, type Role } from "../lib/ipc";
+import { useCrewTurns } from "../hooks/useCrewTurns";
 import { usePipelineStore } from "../stores/pipelineStore";
 import { useRolesStore } from "../stores/rolesStore";
 import { RoleEditor } from "./RoleEditor";
@@ -139,7 +140,7 @@ function BuilderInner({ pipeline, onClose }: Props) {
   // Role Editor state: null = closed; { initial?: Role } = open (new or fork).
   const [editorState, setEditorState] = useState<{ initial?: Role } | null>(null);
 
-  const validation = useMemo(() => validateGraph(nodes, edges), [nodes, edges]);
+  const validation = useCrewTurns(nodes, edges, useMemo(() => validateGraph(nodes, edges), [nodes, edges]));
 
   // Latest graph refs so history callbacks never capture stale state.
   const nodesRef = useRef(nodes);

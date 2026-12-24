@@ -32,7 +32,7 @@ const FIELD_LABEL = "octo-label";
 const HINT = "text-[12px] leading-snug text-octo-mute";
 
 const SIDE_BY_SIDE_TITLE =
-  "You say that the files this stage writes don't clash with the stages beside it, so it may run while another one writes. They share one worktree: neither can be discarded on its own afterwards.";
+  "You say that the files this stage writes don't clash with the stages beside it, so it may run while another one writes. The run says when their edit tools changed the same file; it can't tell what a command wrote. They share one worktree, so neither can be discarded on its own afterwards. A review's loop-back then runs only its target again, not the stages beside it.";
 const SHIPS_ALONE_TITLE = "This role commits or ships, so it never runs while another stage is writing.";
 
 const SUBSTRATE_OPTIONS = [

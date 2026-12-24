@@ -65,6 +65,32 @@ describe("RunControlBar", () => {
     }
   });
 
+  it("beside a sibling still at work it says when you can decide, and offers only Abort (#1944)", () => {
+    const h = handlers();
+    const bar = (over: Partial<RunStage>, waitsFor: string | null) => (
+      <RunControlBar run={run("running")} blockedStage={stage({ customName: "Docs", ...over })} waitsFor={waitsFor} beacon loopTargetRole={null} loopState={null} {...h} />
+    );
+    const ask = { questions: [{ question: "Which?", whyBlocked: "", recommendedDefault: "a" }], summary: "s" } as RunStage["blockedQuestions"];
+    const { container, rerender } = render(bar({ status: "failed", error: "it broke" }, "Build the API"));
+    const waiting: [string, Partial<RunStage>][] = [
+      ["stage halted", { status: "failed", error: "it broke" }],
+      ["needs you", { blockedQuestions: ask }],
+      ["plan limit", { status: "failed", error: "(plan_limit)" }],
+    ];
+    for (const [label, over] of waiting) {
+      rerender(bar(over, "Build the API"));
+      expect(screen.getByText(label)).toBeInTheDocument();
+      expect(container).toHaveTextContent("You can decide on Docs when what runs beside it ends: Build the API.");
+      expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual(["Abort"]);
+      expect(container.querySelector(".octo-stage-pulse")).toBeNull();
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Abort" }));
+    fireEvent.click(screen.getByRole("button", { name: "Abort the run" }));
+    expect(h.onAbort).toHaveBeenCalled();
+    rerender(bar({ status: "failed", error: "it broke" }, null));
+    expect(screen.getByRole("button", { name: /^Re-run ·/ })).toBeInTheDocument();
+  });
+
   it("a gate's evidence says which stages were writing meanwhile, not those that came after (#1944)", () => {
     const evidence = { checks: [{ class: "test" as const, command: "npm test", result: "passed" as const, ms: 41_000, beforeEdit: false }], unbacked: [] };
     const coWriters = [{ stageId: "b", position: 2, name: "Build the API", beside: true }, { stageId: "c", position: 3, name: "docs", beside: false }];

@@ -332,6 +332,7 @@ describe("StageInspector: side by side (#1944)", () => {
     const onPatch = renderInspector({});
     expect(theSwitch()).toHaveAttribute("aria-checked", "false");
     expect(theSwitch().title).toMatch(/You say that the files this stage writes don't clash/);
+    expect(theSwitch().title).toMatch(/A review's loop-back then runs only its target again/);
     fireEvent.click(theSwitch());
     expect(onPatch).toHaveBeenCalledWith({ parallelSafe: true });
   });

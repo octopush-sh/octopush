@@ -8644,11 +8644,22 @@ impl Db {
     /// cleared. Returns the number of stages stamped.
     pub fn repair_interrupted_run(&self, run_id: &str) -> AppResult<usize> {
         let now = Utc::now().to_rfc3339();
+        let at_work: Vec<String> = self.list_run_stages(run_id)?.into_iter().filter(|s| s.status == "running").map(|s| s.id).collect();
         let mut n = self.conn.execute(
             "UPDATE run_stages SET status = 'failed', error = ?1, finished_at = ?2
              WHERE run_id = ?3 AND status = 'running'",
             params![Self::INTERRUPTED_STAGE_ERROR, now, run_id],
         )?;
+        // The batch's end never came, so what it says of files that two of its
+        // stages changed is said here (#1944). It never stops the repair.
+        match crate::orchestrator::parallel::check_same_files(self, run_id, &at_work) {
+            Ok(checked) => {
+                for (stage_id, text) in checked.notices {
+                    self.append_stage_log(run_id, &stage_id, &serde_json::json!({ "kind": "notice", "text": text }).to_string())?;
+                }
+            }
+            Err(e) => tracing::warn!(run_id = %run_id, "couldn't compare the files stages changed side by side: {e}"),
+        }
         // A stale lease and its request flags are meaningless once repaired.
         self.conn.execute(
             "UPDATE runs SET worker_pid = NULL, worker_nonce = NULL, heartbeat_at = NULL,
@@ -10506,7 +10517,6 @@ impl Db {
         Ok(())
     }
 
-    /// All archived attempts for a stage, oldest first.
     /// When a stage's latest attempt was archived, if any was.
     pub(crate) fn last_attempt_archived_at(&self, stage_id: &str) -> Option<String> {
         self.conn
@@ -10515,6 +10525,7 @@ impl Db {
             .flatten()
     }
 
+    /// All archived attempts for a stage, oldest first.
     pub fn list_stage_iterations(&self, stage_id: &str) -> AppResult<Vec<StageIterationRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, run_id, stage_id, iteration, role, agent_model, status, artifact, error,
@@ -10606,12 +10617,25 @@ impl Db {
         self.list_run_events(run_id, RUN_EVENT_COMMITS)
     }
 
+    /// Record that stages which ran side by side changed the same files (#1944).
+    pub fn record_same_files(&self, run_id: &str, same: &crate::orchestrator::parallel::SameFiles) -> AppResult<()> {
+        self.insert_run_event(run_id, RUN_EVENT_SAME_FILES, &serde_json::to_string(same)?)
+    }
+
+    /// Every such record of a run, in order.
+    pub fn list_same_files(&self, run_id: &str) -> AppResult<Vec<RunEventRow<crate::orchestrator::parallel::SameFiles>>> {
+        self.list_run_events(run_id, RUN_EVENT_SAME_FILES)
+    }
+
 }
 
 /// `run_events.kind` of a decision the director made on a run (#1425).
 pub const RUN_EVENT_DECISION: &str = "director_decision";
 /// `run_events.kind` of HEAD moving while a batch of a run's stages ran (#1425).
 pub const RUN_EVENT_COMMITS: &str = "stage_commits";
+/// `run_events.kind` of stages that ran side by side and changed the same
+/// files (#1944).
+pub const RUN_EVENT_SAME_FILES: &str = "same_files";
 
 /// One typed `run_events` row: its id, when it was written (RFC 3339, UTC)
 /// and what it records.
@@ -10641,8 +10665,8 @@ pub struct DirectorDecision {
     /// The stage decided on; `None` for an abort of a run with no stage waiting.
     pub stage: Option<StageRef>,
     /// What the stage was waiting on: `gate` (a checkpoint after it ran, or a
-    /// gated review loop), `boundary` (parked before it started: a budget or a
-    /// director pause), `secret_hold` (the secret guard), `question` (it asked
+    /// gated review loop), `boundary` (parked before it started: a budget, a
+    /// director pause, or files two stages changed side by side), `secret_hold` (the secret guard), `question` (it asked
     /// the director) or `halt` (it failed). `None` with no stage.
     pub waiting_on: Option<String>,
 }

@@ -59,7 +59,7 @@ SQLite store the desktop app uses.
 | `link_workspace_issue` | author | Link/unlink a workspace to an issue key (metadata only). |
 | `create_run` | author | Stage a run in `draft` from a pipeline + task (does **not** start it). The app lists it as waiting to begin and notifies the user. |
 | `list_runs` | read | Runs of a workspace, newest first. |
-| `get_run` | read | One run + per-stage detail (status, tokens, cost, artifacts). |
+| `get_run` | read | One run + per-stage detail (status, tokens, cost, artifacts), and the files two stages changed side by side. |
 | `list_routines` | read | Every routine (scheduled crew): schedule, workspace mode, enabled, next due, last outcome. |
 | `create_routine` | author | Create a routine (a pipeline that fires on a schedule). Created **disabled** unless `enabled:true`. Validates project/pipeline/workspace exist. |
 | `update_routine` | author | Update a routine's fields by id + recompute next due (leaves `enabled` untouched). |
@@ -108,8 +108,9 @@ A pipeline is a DAG of role-specialized agent stages. Only `role` and
   critique, refine`.
 - Only **review roles** (`plan_review, code_review, critique, verify`) may carry
   a loop (`loopTargetPosition` → an earlier stage, `loopMode` `gated`/`auto`).
-- `parents` are upstream stage positions (earlier, distinct, acyclic). Empty =
-  linear chain.
+- `parents` are upstream stage positions (earlier, distinct, acyclic). Empty on
+  every stage = a linear chain. Once any stage has parents, a stage without them
+  depends on nothing and starts first.
 - `substrate` is `api` (in-process LLM) or `cli` (external agent CLI).
 - `tools`, when set, is a non-empty subset of `read_file, list_files,
   write_file, run_command`.
@@ -132,6 +133,24 @@ A pipeline is a DAG of role-specialized agent stages. Only `role` and
 - `parallelSafe: true` states that the files the stage writes don't clash with the
   stages beside it, so it may run at the same time as another writer. Refused on
   an action role. Default false.
+- **When siblings run at the same time.** The stages of a run share one worktree
+  and run in batches; the next batch waits for the whole one before it. A batch
+  takes, of the stages whose `parents` are all done: every one that can't write
+  (an `api` stage whose `tools` has no `write_file`, `edit_file` or
+  `run_command`; a review on a Codex model with `substrate: cli`), every one with
+  `parallelSafe: true`, and **one** other. The rest take turns, in position
+  order. Any Claude Code stage counts as a writer, a review too, and so does an
+  `api` stage with no `tools`.
+  - To run branches together, give them the same `parents` and set
+    `parallelSafe: true` on all of them, or all but one. Do it only when they
+    write different files, and say which in each one's `instructions`.
+  - Marked or not, an action stage never runs beside a writer, and two stages
+    never write on Codex models at once.
+  - `create_pipeline` and `update_pipeline` answer with a `notice` that names the
+    stages that will take turns, and why.
+  - When two stages changed the same file side by side, `get_run` says so in
+    `sameFiles`, and an action stage waits for a person to look. What a shell
+    command wrote can't be told apart.
 
 Two **runtime** behaviors need no authoring. **Escape valve (API stages only):**
 an API-substrate stage may pause to **ask the director** (`ask_director`) when

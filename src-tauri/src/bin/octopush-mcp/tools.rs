@@ -450,11 +450,11 @@ fn STAGE_ARRAY_SCHEMA() -> Value {
                 "substrate": { "type": "string", "enum": ["api", "cli"], "description": "api = in-process LLM; cli = external agent CLI. Default api." },
                 "checkpoint": { "type": "boolean", "description": "Pause for human review before this stage. Default false." },
                 "maxIterations": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Per-stage tool-turn budget. Default 25." },
-                "parents": { "type": "array", "items": { "type": "integer" }, "description": "Upstream stage positions (must be earlier). Empty = linear chain." },
+                "parents": { "type": "array", "items": { "type": "integer" }, "description": "Upstream stage positions (must be earlier). Empty on every stage = a linear chain. Once any stage has parents, one without them starts first, with nothing before it. Stages with the same parents run at the same time only as `parallelSafe` says." },
                 "tools": { "type": "array", "items": { "type": "string", "enum": ["read_file", "list_files", "write_file", "run_command"] }, "description": "Tool allowlist; omit to use the role's default set." },
                 "customName": { "type": ["string", "null"], "description": "Optional display label override." },
                 "instructions": { "type": ["string", "null"], "description": "Optional free-form additions to the role's prompt (max 8000 chars)." },
-                "parallelSafe": { "type": "boolean", "description": "You state that the files this stage writes don't clash with the stages beside it, so it may run at the same time as another writer. Refused on an action role. Default false." },
+                "parallelSafe": { "type": "boolean", "description": "You state that the files this stage writes don't clash with the stages beside it, so it may run at the same time as another writer. Without it, siblings that can write take turns. Refused on an action role. Default false." },
                 "loopTargetPosition": { "type": ["integer", "null"], "description": "Review roles only: earlier stage to loop back to on rejection. Null = no loop." },
                 "loopMaxIterations": { "type": "integer", "description": "Max loop-backs (1-9 when looping, else 0). Default 0." },
                 "loopMode": { "type": ["string", "null"], "enum": ["gated", "auto", null], "description": "'gated' (human-approved) or 'auto'. Required when looping." },
@@ -611,10 +611,19 @@ fn save_pipeline(db: &Db, args: &Value, edit: Option<()>) -> Result<Value, Strin
         .ok_or("pipeline saved but could not be reloaded")?;
     let mut payload = pipeline_with_stages(db, &p)?;
     payload["pipelineId"] = json!(id);
-    if let Some(note) = mcp_cleared_note(&cleared_mcp) {
-        payload["notice"] = json!(note);
+    let turns = octopush_lib::orchestrator::parallel::turns(db, &stages);
+    let notices: Vec<String> = turns_note(&turns).into_iter().chain(mcp_cleared_note(&cleared_mcp)).collect();
+    if !notices.is_empty() {
+        payload["notice"] = json!(notices.join("\n"));
     }
     Ok(payload)
+}
+
+/// What the reply says of branches that won't run at the same time (#1944),
+/// as the builder does. `None` when they all will.
+fn turns_note(turns: &[octopush_lib::orchestrator::parallel::Turns]) -> Option<String> {
+    let said: Vec<&str> = turns.iter().map(|t| t.text.as_str()).collect();
+    (!said.is_empty()).then(|| format!("{} (Side by side is `parallelSafe: true` on the stage; stage 1 is position 0.)", said.join(" ")))
 }
 
 /// What an edit's reply says when it cleared the stages' MCP servers, which
@@ -1142,7 +1151,8 @@ fn get_run(db: &Db, args: &Value) -> Result<Value, String> {
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("no run with id '{id}'"))?;
     let stages = db.list_run_stages(&id).map_err(|e| e.to_string())?;
-    Ok(json!({ "run": run, "stages": stages }))
+    let same_files = octopush_lib::orchestrator::parallel::same_files(db, &id).map_err(|e| e.to_string())?;
+    Ok(json!({ "run": run, "stages": stages, "sameFiles": same_files }))
 }
 
 // ── routine handlers ──────────────────────────────────────────────────────
@@ -1366,11 +1376,11 @@ fn describe_pipeline_schema() -> Value {
             "substrate": "'api' (default) or 'cli'.",
             "checkpoint": "true to pause for human approval before this stage. Default false.",
             "maxIterations": "per-stage tool-turn budget, 1..100. Default 25.",
-            "parents": "array of earlier stage positions this stage depends on. Empty = linear chain to the previous stage.",
+            "parents": "array of earlier stage positions this stage depends on. Empty on every stage = a linear chain. Once any stage has parents, a stage without them depends on nothing and starts first, so give each one its parents. For branches that run at the same time, see runtimeBehaviors.sideBySide.",
             "tools": "optional allowlist subset of the available tools.",
             "customName": "optional display label.",
             "instructions": "optional free-form prompt additions (<= 8000 chars).",
-            "parallelSafe": "true when the files this stage writes don't clash with the stages beside it: it may then run at the same time as another writer. Not on an action role. Default false.",
+            "parallelSafe": "true when the files this stage writes don't clash with the stages beside it: it may then run at the same time as another writer. Not on an action role. Default false: siblings that can write take turns. See runtimeBehaviors.sideBySide.",
             "loopTargetPosition": "review roles only — an EARLIER stage to loop back to on rejection; null = no loop.",
             "loopMaxIterations": "1 to 9 when looping, otherwise 0.",
             "loopMode": "'gated' (human approves each loop) or 'auto'; required when looping.",
@@ -1418,7 +1428,8 @@ fn describe_pipeline_schema() -> Value {
             ]
         },
         "runtimeBehaviors": {
-            "__note__": "Two mechanics run at execution time (in the app), not things you enumerate in the stage list — design your pipeline around them.",
+            "__note__": "What happens at execution time (in the app) — design your pipeline around it.",
+            "sideBySide": "All stages of a run share one worktree. They run in batches: a batch starts together, and the next one waits for all of it to end. Of the stages whose `parents` are all done, a batch takes every one that can't write, every one with `parallelSafe: true`, and ONE other that can write; the other writers take turns, in position order. A stage that can't write is an `api` stage whose `tools` has none of write_file, edit_file and run_command, or a review on a Codex model with `substrate: cli`. Every other stage counts as a writer: any Claude Code stage, a review too (it keeps its shell), and an `api` stage with no `tools`. TO RUN BRANCHES AT THE SAME TIME: give them the same `parents`, and `parallelSafe: true` on all of them, or on all but one. Mark them only when they write different files, and say in each one's `instructions` which files are its own. Marked or not, two never run at once: a stage of an action role (it commits or ships) with any writer, and two that write on Codex models. A review's loop back to one marked branch runs that branch again and leaves its finished siblings done, but for an action one. After a batch the run compares the files that the stages' edit tools report: when two changed the same one, it says which on both, and an action stage waits for a person to look. What a shell command wrote can't be told apart. create_pipeline and update_pipeline answer with a `notice` naming the stages that will take turns, and why.",
             "escapeValve": "An API-substrate stage may PAUSE and ask the director a question (with a recommended default) when it is genuinely blocked — the run parks like a checkpoint until you answer, then resumes. Nothing to author or configure. IMPORTANT: this is API-only — a `cli` stage keeps a strict never-ask contract and has NO ask-director tool, so it never self-blocks. For a cli stage that might need a human, use a `checkpoint` (pause before it) or an `escalateModel` (retry stronger on failure) instead.",
             "autoEscalation": "Set `escalateModel` (optionally `escalateEffort`) on your expensive or critical stages so that a FAILURE retries ONCE at a stronger tier instead of halting the whole run. It fires ONLY when it actually raises the tier — set escalateModel to a genuinely stronger model than the stage's agentModel (and/or escalateEffort higher than the base effort); if the escalated tier equals the base, no retry happens and the stage halts. Reach for it on the stages you most want to finish unattended."
         },
@@ -1511,6 +1522,27 @@ mod tests {
         assert_eq!((&saved["stages"][0]["parallelSafe"], &saved["stages"][1]["parallelSafe"]), (&json!(false), &json!(true)));
         let why = save_pipeline(&db, &crew("merge"), None).unwrap_err();
         assert!(why.contains("its role commits or ships"), "{why}");
+    }
+
+    /// An agent learns before and after it draws a crew which branches run
+    /// at the same time (#1944).
+    #[test]
+    fn a_crew_whose_branches_take_turns_is_told_so() {
+        let said = describe_pipeline_schema();
+        let how = said["runtimeBehaviors"]["sideBySide"].as_str().unwrap();
+        for part in ["`parallelSafe: true`", "take turns", "same `parents`", "action role"] {
+            assert!(how.contains(part), "{part}");
+        }
+        assert!(said["stageFields"]["parents"].as_str().unwrap().contains("Once any stage has parents"));
+        let db = test_db();
+        let crew = |mark: bool| {
+            let branch = |name: &str| json!({ "role": "implement", "agentModel": "claude-sonnet-5-5", "substrate": "cli", "customName": name, "parents": [0], "parallelSafe": mark });
+            json!({ "name": "Branches", "description": "d", "stages": [{ "role": "plan", "agentModel": "claude-sonnet-5-5" }, branch("api"), branch("docs")] })
+        };
+        let answer = save_pipeline(&db, &crew(false), None).unwrap();
+        let notice = answer["notice"].as_str().unwrap();
+        assert!(notice.starts_with("docs (stage 3) takes turns with api (stage 2)") && notice.contains("parallelSafe: true"), "{notice}");
+        assert!(save_pipeline(&db, &crew(true), None).unwrap().get("notice").is_none());
     }
 
     /// A stage carrying effort + escalateModel + escalateEffort is accepted by

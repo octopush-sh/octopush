@@ -89,6 +89,9 @@ interface Props {
   run: Run;
   /** The stage awaiting a decision (awaiting_checkpoint or failed), or null. */
   blockedStage: RunStage | null;
+  /** The siblings still at work beside it (#1944): a decision would be
+   *  refused until they end, so the bar offers none. */
+  waitsFor?: string | null;
   /** Human label for a loop target when a gated send-back applies, else null. */
   loopTargetRole: string | null;
   loopState: LoopState | null;
@@ -210,6 +213,9 @@ export function RunControlBar(props: Props) {
   if (run.status === "draft") {
     return <DraftBar onStart={props.onStart} onDiscard={props.onAbort} beacon={props.beacon ?? false} />;
   }
+  if (blockedStage && props.waitsFor) {
+    return <WaitingBar blockedStage={blockedStage} waitsFor={props.waitsFor} onAbort={props.onAbort} />;
+  }
   if (blockedStage) {
     // The escape valve: a stage that parked itself asking the director gets the
     // answer form, not the Approve/Reject decision. Both are awaiting_checkpoint;
@@ -290,6 +296,32 @@ export function RunControlBar(props: Props) {
   // While the run simply runs, the bar yields: pause / stop / abort live in
   // the run header (DirectCanvas) and the beacon is on the running card.
   return null;
+}
+
+/** A stage that needs you beside one still at work (#1944): it says when you
+ *  can decide. Stop and Pause stay in the run header. */
+function WaitingBar({ blockedStage, waitsFor, onAbort }: { blockedStage: RunStage; waitsFor: string; onAbort: () => void }) {
+  const [requestAbort, abortDialog] = useAbortConfirm(onAbort);
+  const planLimit = isPlanLimitHalt(blockedStage.error);
+  const halted = blockedStage.status === "failed" && !planLimit;
+  return (
+    <div className={DECISION_CARD} data-tour="direct-waits-for-sibling">
+      <div className={DECISION_ROW}>
+        <StateLabel tone={halted ? "rouge" : "mute"} icon={halted ? AlertTriangle : undefined}>
+          {halted ? "stage halted" : planLimit ? "plan limit" : "needs you"}
+        </StateLabel>
+        <span className="min-w-0 flex-1 text-[13px] leading-snug text-octo-sage" title={blockedStage.error ?? blockedStage.blockedQuestions?.summary}>
+          You can decide on <b className="font-semibold text-octo-ivory">{stageTitle(blockedStage)}</b> when what runs beside it ends: {waitsFor}.
+        </span>
+        <span className={DECISION_ACTIONS}>
+          <Button variant="quiet" onClick={requestAbort}>
+            Abort
+          </Button>
+        </span>
+      </div>
+      {abortDialog}
+    </div>
+  );
 }
 
 /** A dollar amount the user types, beside the action that spends it. */
