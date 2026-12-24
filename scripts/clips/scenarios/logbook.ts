@@ -109,7 +109,7 @@ export function logbookSummary(ledgers: MissionLedger[]) {
 }
 
 const PERIOD: ProductionFigures = {
-  missions: 16, opened: 12, shipped: 11, unmerged: 2, withoutMerge: 5, unchecked: 0, outOfReach: 0,
+  missions: 16, opened: 12, shipped: 11, unmerged: 2, withoutMerge: 5, unchecked: 0, olderUnchecked: 0, outOfReach: 0, unread: 0,
   leadMedianSecs: 28 * 3600, leadP90Secs: 74 * 3600,
   shippedPriced: 10, shippedUsd: 14.3, shippedEstimatedCalls: 0,
   unmergedPriced: 2, unmergedUsd: 1.87, unmergedEstimatedCalls: 0,
@@ -127,9 +127,12 @@ const THIN: ProductionFigures = {
 
 /** The `production_metrics` handler: archived missions count there, so it
  *  holds more than the rows `logbook_summary` lists. */
-export const productionMetrics = (a: CommandArgs): ProductionMetrics => ({
-  crews: [{ id: "bug-fix", name: "Bug Fix" }, { id: "feature-factory", name: "Feature Factory" }],
-  toRead: [],
-  current: a.crewId === "bug-fix" ? THIN : PERIOD,
-  previous: a.previousFrom ? (a.crewId === "bug-fix" ? THIN : PERIOD_BEFORE) : null,
-});
+export const productionMetrics = (a: CommandArgs): ProductionMetrics => {
+  const [now, before] = a.crewId === "bug-fix" ? [THIN, THIN] : [PERIOD, PERIOD_BEFORE];
+  return {
+    crews: [{ id: "bug-fix", name: "Bug Fix" }, { id: "feature-factory", name: "Feature Factory" }],
+    toRead: [],
+    current: now,
+    compared: a.previousFrom ? { now, before } : null,
+  };
+};

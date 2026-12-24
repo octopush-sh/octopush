@@ -1536,7 +1536,8 @@ pub async fn logbook_summary(
 
 /// The production metrics (#1869) at the top of the Logbook Room, for a
 /// project or (`project_id` null) all of them: `[from, to]` and the period
-/// before it. Pro, like the Room's other cross-mission reads.
+/// before it. `unread` are the projects whose read of GitHub just failed. Pro,
+/// like the Room's other cross-mission reads.
 #[tauri::command]
 pub async fn production_metrics(
     state: State<'_, AppState>,
@@ -1545,10 +1546,21 @@ pub async fn production_metrics(
     from: String,
     to: String,
     previous_from: Option<String>,
+    unread: Vec<String>,
 ) -> AppResult<crate::production::ProductionMetrics> {
     let entitlement = crate::entitlement::Entitlement::current();
-    let (project, crew) = (project_id.as_deref(), crew_id.as_deref());
-    production_metrics_in(&entitlement, &state.db, project, crew, &from, &to, previous_from.as_deref())
+    let question = crate::production::Question {
+        from: period_instant(&from)?,
+        to: period_instant(&to)?,
+        previous_from: previous_from.as_deref().map(period_instant).transpose()?,
+        crew: crew_id.as_deref(),
+        unread: &unread,
+    };
+    production_metrics_in(&entitlement, &state.db, project_id.as_deref(), question)
+}
+
+fn period_instant(s: &str) -> AppResult<i64> {
+    crate::production::epoch_ms(s).ok_or_else(|| AppError::Other(format!("The period's date '{s}' can't be read.")))
 }
 
 /// [`production_metrics`] against `db`, for `entitlement`. The repositories'
@@ -1557,43 +1569,50 @@ pub(crate) fn production_metrics_in(
     entitlement: &crate::entitlement::Entitlement,
     db: &parking_lot::Mutex<crate::db::Db>,
     project_id: Option<&str>,
-    crew: Option<&str>,
-    from: &str,
-    to: &str,
-    previous_from: Option<&str>,
+    question: crate::production::Question,
 ) -> AppResult<crate::production::ProductionMetrics> {
     feature_gate(entitlement, crate::entitlement::feature::LOGBOOK_REPORTS)?;
-    let instant = |s: &str| {
-        crate::production::epoch_ms(s).ok_or_else(|| AppError::Other(format!("The period's date '{s}' can't be read.")))
-    };
-    let (from, to) = (instant(from)?, instant(to)?);
-    let previous = previous_from.map(instant).transpose()?;
-    let rows = db.lock().production_rows(project_id, crew, previous.unwrap_or(from))?;
-    Ok(rows.metrics(crew, (from, to), previous, &|path| has_github_remote(Path::new(path))))
+    let since = question.previous_from.unwrap_or(question.from);
+    let rows = db.lock().production_rows(project_id, question.crew, since)?;
+    Ok(rows.metrics(question, &|path| has_github_remote(Path::new(path))))
 }
 
-/// Read a project's merged pull requests for the Logbook (#1869): the recent
-/// ones, then by branch some of the missions they don't reach. False when
-/// GitHub couldn't be read. Pro, like what it feeds.
+/// Read a project's merged pull requests for the Logbook (#1869), for the
+/// periods from `since` on (`production::merges::read_for_logbook`). False
+/// when GitHub couldn't be read. Pro, like what it feeds.
 #[tauri::command]
-pub async fn read_merges(state: State<'_, AppState>, project_id: String) -> AppResult<bool> {
+pub async fn read_merges(state: State<'_, AppState>, project_id: String, since: String) -> AppResult<bool> {
     require_logbook_reports()?;
+    let since = period_instant(&since)?;
     let Some((_, _, path)) = state.db.lock().get_project_by_id(&project_id)? else { return Ok(false) };
     let repo = Path::new(&path);
-    Ok(crate::production::merges::read_for_logbook(&state.db, &project_id, repo, &|c| ask_gh(repo, c)).await)
+    Ok(crate::production::merges::read_for_logbook(&state.db, &project_id, repo, since, &|c| ask_gh(repo, c)).await)
 }
 
+/// How long one `gh` read may take: ten pages of a full search and to spare.
+const ASK_GH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// The output of `command`, run in the login shell in `repo`, or `None` when
-/// it can't start or fails.
+/// it can't start, fails or takes longer than `ASK_GH_TIMEOUT`.
 fn ask_gh<'a>(
     repo: &'a Path,
     command: String,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<u8>>> + Send + 'a>> {
-    Box::pin(async move {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-        let output = tokio::process::Command::new(&shell).arg("-l").arg("-c").arg(command).current_dir(repo).output().await;
-        output.ok().filter(|o| o.status.success()).map(|o| o.stdout)
-    })
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
+    Box::pin(shell_output_within(ASK_GH_TIMEOUT, shell, repo, command))
+}
+
+pub(crate) async fn shell_output_within(
+    limit: std::time::Duration,
+    shell: String,
+    dir: &Path,
+    command: String,
+) -> Option<Vec<u8>> {
+    let run = tokio::process::Command::new(shell).arg("-l").arg("-c").arg(command).current_dir(dir).kill_on_drop(true).output();
+    match tokio::time::timeout(limit, run).await {
+        Ok(Ok(out)) if out.status.success() => Some(out.stdout),
+        _ => None,
+    }
 }
 
 /// A ship-nothing mission's findings (#1238): its newest report and how many
@@ -8447,13 +8466,7 @@ fn is_github_host(host: &str) -> bool {
 
 /// Whether any remote of the repo at `path` points at GitHub.
 fn has_github_remote(path: &Path) -> bool {
-    let Ok(repo) = git2::Repository::discover(path) else { return false };
-    let Ok(names) = repo.remotes() else { return false };
-    names.iter().filter_map(|n| n.ok().flatten()).any(|name| {
-        let remote = repo.find_remote(name).ok();
-        let parsed = remote.and_then(|r| r.url().ok().and_then(crate::git_url::parse_git_url));
-        parsed.is_some_and(|p| is_github_host(&p.host))
-    })
+    crate::git_ops::remotes(path).iter().any(|r| is_github_host(&r.host))
 }
 
 /// Open GitHub issues for the project — the "Ship it" picker's source. Any
@@ -9058,7 +9071,7 @@ async fn merged_heads_in(
     project_path: &str,
 ) -> Option<MergedHeads> {
     let repo = Path::new(project_path);
-    let (values, _) = crate::production::merges::read_recent(db, project_id, repo, &|c| ask_gh(repo, c)).await?;
+    let values = crate::production::merges::read_recent(db, project_id, repo, &|c| ask_gh(repo, c)).await?;
     Some(parse_merged_heads(&values))
 }
 

@@ -116,8 +116,8 @@ export function LogbookRoom({ open, onClose, project }: Props) {
 
   const hasRows = !!rows && rows.length > 0;
   const figures = production?.metrics;
-  const counted = figures ? [figures.current, figures.previous].map((f) => (f ? f.missions + f.outOfReach : 0)) : [];
-  const hasProduction = !!production?.error || !!crew || (!!figures && (hasRows || counted.some((n) => n > 0)));
+  const counted = [figures?.current, figures?.compared?.before].some((f) => !!f && f.missions + f.outOfReach + f.unread > 0);
+  const hasProduction = !!production?.error || !!crew || (!!figures && (hasRows || counted));
 
   return (
     <OverlayRoom onClose={onClose} ariaLabel="Logbook">

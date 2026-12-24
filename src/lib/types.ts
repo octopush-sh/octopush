@@ -295,11 +295,15 @@ export interface ProductionFigures {
   /** Of `missions`, those with no recorded merge: any may have merged since
    *  GitHub was last read. */
   withoutMerge: number;
-  /** Of those, the ones nothing stored says shipped or not. */
+  /** Of those, the ones whose merges were never read whole. */
   unchecked: number;
-  /** Left out of all the above: unchecked, in a project that is closed or
-   *  isn't on GitHub. */
+  /** Older missions still open that may have merged in the period: it wasn't
+   *  read whole. */
+  olderUnchecked: number;
+  /** Left out of all the above: no recorded merge, in a project that is closed
+   *  or isn't on GitHub, or in one whose read just failed (`unread`). */
   outOfReach: number;
+  unread: number;
   leadMedianSecs: number | null;
   leadP90Secs: number | null;
   /** Shipped missions whose whole cost is known, their spend, and how many of
@@ -323,8 +327,9 @@ export interface ProductionMetrics {
   /** The projects a read of GitHub could still change the figures of. */
   toRead: Named[];
   current: ProductionFigures;
-  /** The period just before, as long; null for all time. */
-  previous: ProductionFigures | null;
+  /** What the change is told from: the period and the one just before it,
+   *  without the projects whose read just failed. Null for all time. */
+  compared: { now: ProductionFigures; before: ProductionFigures } | null;
 }
 
 // ─── Ship-nothing findings (#1238) ────────────────────────────────

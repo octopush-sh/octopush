@@ -1,68 +1,52 @@
-//! What GitHub says of merges, kept on the missions (#1869): when each one's
-//! pull request first merged, and when it was last asked about. Everything is
-//! asked through `gh`, one command at a time (`Ask`).
+//! What GitHub says of merges, kept for the production metrics (#1869): when
+//! each mission's pull request first merged, and the stretch of time whose
+//! merges were read whole. Everything is asked through `gh`, one command at a
+//! time (`Ask`).
 
-use super::epoch_ms;
+use super::{epoch_ms, rfc3339, Span};
 use crate::db::Db;
+use chrono::{DateTime, Datelike, Months, NaiveTime, Utc};
 use parking_lot::Mutex;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 
-/// How many merged pull requests one read of a repository asks for.
+/// How many merged pull requests the read of the recent ones asks for.
 pub const RECENT_LIMIT: usize = 300;
-/// How many missions that read doesn't reach are asked about by branch, each
-/// time the Logbook reads.
-pub const BRANCHES_PER_READ: usize = 20;
-/// How many merged pull requests of one branch are asked for.
-const BRANCH_LIMIT: usize = 30;
+/// The most one search answers with (GitHub's limit).
+pub const SEARCH_LIMIT: usize = 1000;
+/// How many searches one read makes at most: a year, month by month. The next
+/// read goes on from there.
+pub const SEARCHES_PER_READ: usize = 12;
+/// The search index lags a little: the last days are always asked again.
+const LAG_MS: i64 = 3 * 86_400_000;
+/// A read this recent is not made again.
+const FRESH_MS: i64 = 60_000;
+/// A search this short is not split again.
+const SHORTEST_MS: i64 = 3_600_000;
 
-/// A merged pull request, as far as dating a mission's merge needs.
+/// A merged pull request of one of the project's own remotes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MergedPr {
     pub branch: String,
-    pub head: String,
     pub merged_at: i64,
-    pub from_fork: bool,
 }
 
-/// One answer of `gh pr list --state merged`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct MergedRead {
-    pub prs: Vec<MergedPr>,
-    pub read_at: i64,
-    /// The answer holds every pull request opened from here on. `gh` lists by
-    /// creation, newest first, so a full answer says nothing of one opened
-    /// before its oldest.
-    pub covers_from: i64,
-}
-
-impl MergedRead {
-    /// The answer to a read asked at `read_at` for at most `limit` pull
-    /// requests. An entry with no branch or no merge time is skipped.
-    pub fn parse(values: &[Value], read_at: i64, limit: usize) -> Self {
-        let text = |v: &Value, key: &str| v[key].as_str().unwrap_or_default().to_string();
-        let time = |v: &Value, key: &str| v[key].as_str().and_then(epoch_ms);
-        let prs = values
-            .iter()
-            .filter_map(|v| {
-                Some(MergedPr {
-                    branch: Some(text(v, "headRefName")).filter(|b| !b.is_empty())?,
-                    head: text(v, "headRefOid"),
-                    merged_at: time(v, "mergedAt")?,
-                    from_fork: v["isCrossRepository"].as_bool().unwrap_or(false),
-                })
-            })
-            .collect();
-        let covers_from = if values.len() < limit {
-            i64::MIN
-        } else {
-            values.iter().filter_map(|v| time(v, "createdAt")).min().unwrap_or(i64::MAX)
-        };
-        MergedRead { prs, read_at, covers_from }
-    }
+/// The merged pull requests in an answer of `gh pr list` that may be a
+/// mission's: from the repository itself, or from a fork whose owner is one of
+/// `owners` (the repo's remotes). Anybody's fork can use any branch name.
+pub fn parse(values: &[Value], owners: &[String]) -> Vec<MergedPr> {
+    let ours = |v: &Value| {
+        let owner = v["headRepositoryOwner"]["login"].as_str().unwrap_or_default();
+        v["isCrossRepository"] != true || owners.iter().any(|o| o.eq_ignore_ascii_case(owner))
+    };
+    let one = |v: &Value| {
+        let branch = v["headRefName"].as_str().filter(|b| !b.is_empty())?.to_string();
+        Some(MergedPr { branch, merged_at: epoch_ms(v["mergedAt"].as_str()?)? })
+    };
+    values.iter().filter(|v| ours(v)).filter_map(one).collect()
 }
 
 /// A mission as a read meets it.
@@ -72,113 +56,141 @@ pub struct BranchMission {
     pub workspace_id: String,
     pub branch: String,
     pub created_at: i64,
-    pub merged: bool,
-    /// Octopush made the branch for this mission, so its pull request can't be
-    /// older than the mission.
-    pub new_branch: bool,
 }
 
-/// What a read says of one mission.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Verdict {
-    /// Its first merge.
-    Merged(i64),
-    NotMerged,
-    /// The answer doesn't reach it, or only a fork's pull request of the same
-    /// branch name merged, from a commit this repository doesn't hold.
-    CantTell,
-}
-
-/// What `read` says of each mission with no merge recorded: the first pull
-/// request of its branch merged after it started and before the workspace's
-/// next mission did. A fork can use any branch name, so its pull request
-/// counts only when its head commit is in this repository (`is_local`).
-/// `missions` come by workspace, oldest first.
-pub fn verdicts(missions: &[BranchMission], read: &MergedRead, is_local: &dyn Fn(&str) -> bool) -> Vec<(String, Verdict)> {
-    let mut by_branch: HashMap<&str, Vec<&MergedPr>> = HashMap::new();
-    for pr in &read.prs {
-        by_branch.entry(&pr.branch).or_default().push(pr);
+/// The first merge in `prs` of each mission that has one: of its branch, after
+/// it started and before the workspace's next mission did. `missions` come by
+/// workspace, oldest first.
+pub fn first_merges(missions: &[BranchMission], prs: &[MergedPr]) -> Vec<(String, i64)> {
+    let mut by_branch: HashMap<&str, Vec<i64>> = HashMap::new();
+    for pr in prs {
+        by_branch.entry(&pr.branch).or_default().push(pr.merged_at);
     }
-    let same_workspace = |i: usize, j: Option<usize>| {
-        j.and_then(|j| missions.get(j)).filter(|n| n.workspace_id == missions[i].workspace_id)
+    let first = |(i, m): (usize, &BranchMission)| {
+        let next = missions.get(i + 1).filter(|n| n.workspace_id == m.workspace_id);
+        let life = m.created_at..next.map_or(i64::MAX, |n| n.created_at);
+        let at = by_branch.get(m.branch.as_str())?.iter().copied().filter(|at| life.contains(at)).min()?;
+        Some((m.id.clone(), at))
     };
-    let mut out = Vec::new();
-    for (i, m) in missions.iter().enumerate().filter(|(_, m)| !m.merged) {
-        let until = same_workspace(i, Some(i + 1)).map_or(i64::MAX, |n| n.created_at);
-        let of_branch: Vec<&MergedPr> = by_branch
-            .get(m.branch.as_str())
-            .into_iter()
-            .flatten()
-            .filter(|pr| pr.merged_at >= m.created_at && pr.merged_at < until)
-            .copied()
-            .collect();
-        let ours = of_branch.iter().filter(|pr| !pr.from_fork || is_local(&pr.head)).map(|pr| pr.merged_at).min();
-        let opened_here = m.new_branch && same_workspace(i, i.checked_sub(1)).is_none();
-        let covered = read.covers_from == i64::MIN || (opened_here && m.created_at >= read.covers_from);
-        let verdict = match ours {
-            Some(at) => Verdict::Merged(at),
-            None if of_branch.is_empty() && covered => Verdict::NotMerged,
-            None => Verdict::CantTell,
-        };
-        out.push((m.id.clone(), verdict));
+    missions.iter().enumerate().filter_map(first).collect()
+}
+
+/// `[from, to]` cut at the first instant of each UTC month, oldest first.
+fn months(from: i64, to: i64) -> VecDeque<Span> {
+    let next_month = |ms: i64| -> Option<i64> {
+        let first = DateTime::<Utc>::from_timestamp_millis(ms)?.date_naive().with_day(1)?;
+        Some((first + Months::new(1)).and_time(NaiveTime::MIN).and_utc().timestamp_millis())
+    };
+    let mut out = VecDeque::new();
+    let mut at = from;
+    while at < to {
+        let end = next_month(at).unwrap_or(to).min(to);
+        out.push_back(Span { from: at, to: end });
+        at = end;
     }
     out
+}
+
+/// The searches that make `read` hold every merge from `start` to `now`: first
+/// on from where it ends, less the lag, upward; then what is missing before
+/// it, downward. Each touches what is already read, so stopping anywhere
+/// leaves one unbroken stretch. True for upward.
+pub fn missing(read: Option<Span>, start: i64, now: i64) -> VecDeque<(Span, bool)> {
+    let read = read.filter(|r| r.to >= start);
+    let newer = read.filter(|r| now - r.to >= FRESH_MS).map_or_else(VecDeque::new, |r| months(r.to - LAG_MS, now));
+    let older = months(start, read.map_or(now, |r| r.from));
+    newer.into_iter().map(|s| (s, true)).chain(older.into_iter().rev().map(|s| (s, false))).collect()
 }
 
 /// Runs a shell command in the project's folder and gives its output, or
 /// `None` when it failed. Tests answer in its place.
 pub type Ask<'a> = &'a (dyn Fn(String) -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send + 'a>> + Send + Sync);
 
-const FIELDS: &str = "number,title,url,state,isDraft,headRefName,headRefOid,createdAt,mergedAt,isCrossRepository";
+const LIST: &str = "gh pr list --state merged --json \
+    number,title,url,state,isDraft,headRefName,headRefOid,mergedAt,isCrossRepository,headRepositoryOwner";
 
 pub fn recent_command() -> String {
-    format!("gh pr list --state merged --json {FIELDS} --limit {RECENT_LIMIT}")
+    format!("{LIST} --limit {RECENT_LIMIT}")
 }
 
-/// One line that asks for each branch in turn, printing one JSON value for
-/// each: its merged pull requests, or `null` when that one failed. No loop, so
-/// it reads the same in every login shell. The names passed `is_git_ref_arg`.
-pub fn branches_command(branches: &[String]) -> String {
-    let one = |b: &String| {
-        let branch = crate::git_ops::quote_git_ref(b);
-        format!("gh pr list --state merged --head {branch} --json {FIELDS} --limit {BRANCH_LIMIT} || echo null")
-    };
-    branches.iter().map(one).collect::<Vec<_>>().join("; ")
+pub fn search_command(span: Span) -> String {
+    let day = |ms: i64| DateTime::<Utc>::from_timestamp_millis(ms).unwrap_or_default().format("%Y-%m-%dT%H:%M:%SZ");
+    format!("{LIST} --search 'merged:{}..{}' --limit {SEARCH_LIMIT}", day(span.from), day(span.to))
 }
 
-fn keep(db: &Mutex<Db>, project_id: &str, repo: &Path, read: &MergedRead, branch: Option<&str>) {
-    let is_local = |head: &str| crate::git_ops::has_commit(repo, head);
-    if let Err(e) = db.lock().record_merges(project_id, read, branch, &is_local) {
+async fn list(ask: Ask<'_>, command: String) -> Option<Vec<Value>> {
+    serde_json::from_slice(&ask(command).await?).ok()
+}
+
+fn keep(db: &Mutex<Db>, project_id: &str, repo: &Path, values: &[Value], whole: Option<Span>) {
+    let owners: Vec<String> = crate::git_ops::remotes(repo).into_iter().map(|r| r.owner).collect();
+    if let Err(e) = db.lock().record_merges(project_id, &parse(values, &owners), whole) {
         tracing::warn!(project_id, error = %e, "could not keep when the missions' pull requests merged");
     }
 }
 
-/// The repo's most recent merged pull requests as `gh` lists them, kept on the
-/// project's missions, and when they were asked for: before `gh` ran, since a
-/// merge while it does may not be in its answer. `None` when it failed.
-pub async fn read_recent(db: &Mutex<Db>, project_id: &str, repo: &Path, ask: Ask<'_>) -> Option<(Vec<Value>, i64)> {
-    let read_at = chrono::Utc::now().timestamp_millis();
-    let values: Vec<Value> = serde_json::from_slice(&ask(recent_command()).await?).ok()?;
-    keep(db, project_id, repo, &MergedRead::parse(&values, read_at, RECENT_LIMIT), None);
-    Some((values, read_at))
+/// The repo's most recent merged pull requests as `gh` lists them, kept for
+/// the project's missions. Fewer than it asks for are all there are, up to the
+/// moment before `gh` ran (a merge while it does may not be in its answer);
+/// `RECENT_LIMIT` of them say nothing of what is missing. `None` when it
+/// failed.
+pub async fn read_recent(db: &Mutex<Db>, project_id: &str, repo: &Path, ask: Ask<'_>) -> Option<Vec<Value>> {
+    let asked_at = Utc::now().timestamp_millis();
+    let values = list(ask, recent_command()).await?;
+    let whole = (values.len() < RECENT_LIMIT).then_some(Span { from: 0, to: asked_at });
+    keep(db, project_id, repo, &values, whole);
+    Some(values)
 }
 
-/// The Logbook's read: the recent ones, then by branch the missions they don't
-/// reach, at most `BRANCHES_PER_READ`, the longest unchecked first. False when
-/// GitHub couldn't be read.
-pub async fn read_for_logbook(db: &Mutex<Db>, project_id: &str, repo: &Path, ask: Ask<'_>) -> bool {
-    let Some((_, read_at)) = read_recent(db, project_id, repo, ask).await else { return false };
-    let branches = db.lock().unread_branches(project_id, read_at, BRANCHES_PER_READ).unwrap_or_default();
-    if branches.is_empty() {
-        return true;
+/// The Logbook's read, for the periods from `since` to now: the recent ones,
+/// then by merge date whatever was never read whole. One at a time per
+/// project, and none when one landed under a minute ago. False when GitHub
+/// couldn't be read up to now.
+pub async fn read_for_logbook(db: &Mutex<Db>, project_id: &str, repo: &Path, since: i64, ask: Ask<'_>) -> bool {
+    let lock = crate::git_lock::lock_for(&format!("merges:{project_id}"));
+    let _one_at_a_time = lock.lock().await;
+    let now = Utc::now().timestamp_millis();
+    let read = || db.lock().merges_read(project_id).ok().flatten();
+    let Ok(Some(start)) = db.lock().merges_needed_from(project_id, since) else { return true };
+    if read().is_none_or(|r| now - r.to >= FRESH_MS) && read_recent(db, project_id, repo, ask).await.is_none() {
+        return false;
     }
-    let Some(out) = ask(branches_command(&branches)).await else { return true };
-    let answers = serde_json::Deserializer::from_slice(&out).into_iter::<Value>();
-    for (branch, answer) in branches.iter().zip(answers) {
-        let Ok(answer) = answer else { break };
-        if let Some(values) = answer.as_array() {
-            keep(db, project_id, repo, &MergedRead::parse(values, read_at, BRANCH_LIMIT), Some(branch));
+    let mut searches = missing(read(), start, now);
+    for _ in 0..SEARCHES_PER_READ {
+        let Some((span, upward)) = searches.pop_front() else { break };
+        let Some(values) = list(ask, search_command(span)).await else { return false };
+        if values.len() < SEARCH_LIMIT {
+            keep(db, project_id, repo, &values, Some(span));
+            continue;
+        }
+        // More merged than one search shows: by halves, or not at all.
+        if span.to - span.from < SHORTEST_MS {
+            break;
+        }
+        let half = (span.from + (span.to - span.from) / 2) / 1000 * 1000;
+        let (low, high) = (Span { from: span.from, to: half }, Span { from: half, to: span.to });
+        let (first, second) = if upward { (low, high) } else { (high, low) };
+        searches.push_front((second, upward));
+        searches.push_front((first, upward));
+    }
+    // What was read before but not on to now misses the newest merges.
+    read().is_none_or(|r| now - r.to < FRESH_MS)
+}
+
+impl Span {
+    /// Both together when they touch, else the later one: what was read whole
+    /// stays one unbroken stretch.
+    pub fn joined(self, other: Span) -> Span {
+        if self.from <= other.to && other.from <= self.to {
+            Span { from: self.from.min(other.from), to: self.to.max(other.to) }
+        } else if self.to > other.to {
+            self
+        } else {
+            other
         }
     }
-    true
+
+    pub(crate) fn stored(self) -> (Option<String>, Option<String>) {
+        (rfc3339(self.from), rfc3339(self.to))
+    }
 }

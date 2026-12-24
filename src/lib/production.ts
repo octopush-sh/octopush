@@ -11,11 +11,15 @@ export const MIN_P90 = 10;
 /** Closer than this to the period before, the two are about the same. */
 const ABOUT_THE_SAME = 0.1;
 
+/** What isn't in any cost, on screen and in its definition. */
+export const UNMETERED = "Other agents than Claude Code in a terminal aren't metered.";
+
 /** Where this visit's read of GitHub stands. Until it lands, a mission with
  *  no recorded merge may have one. */
 export interface MergeRead {
   reading: boolean;
-  /** The projects that couldn't be read. */
+  /** The projects that couldn't be read: their missions with no recorded
+   *  merge are left out of the figures. */
   failed: string[];
 }
 
@@ -37,9 +41,10 @@ export interface ProductionCard {
 }
 
 const missions = (n: number) => `${n} ${n === 1 ? "mission" : "missions"}`;
-const settled = (read: MergeRead) => !read.reading && read.failed.length === 0;
 /** Missions that may have shipped for all this visit knows. */
-const unsure = (f: ProductionFigures, read: MergeRead) => (settled(read) ? f.unchecked : f.withoutMerge);
+const unsure = (f: ProductionFigures, read: MergeRead) => (read.reading ? f.withoutMerge : f.unchecked);
+/** All those nothing says shipped or not, once the read is over. */
+const notKnown = (f: ProductionFigures) => f.unchecked + f.olderUnchecked + f.unread;
 
 /** A lead time: `45m` · `20h` · `1d 4h` · `12d`. */
 export function fmtLead(secs: number): string {
@@ -64,26 +69,32 @@ const costOf = (f: ProductionFigures) =>
 
 /** Why a figure of `n` missions is "—". */
 function why(n: number, what: string, f: ProductionFigures, read: MergeRead): string {
+  if (!read.reading && f.unread > 0) return "GitHub couldn't be read";
   if (n > 0) return `${n} of the ${MIN_MISSIONS} ${what} it needs`;
   if (f.missions === 0 && f.outOfReach > 0) return "merges out of reach";
-  if (unsure(f, read) > 0) return read.reading ? "reading merges" : "merges not read";
+  if (unsure(f, read) > 0) return read.reading ? "reading merges" : "merges not known yet";
   return `no ${what} yet`;
 }
 
 /** What the missions archived with no merge cost, on a line of its own: once
  *  this visit's read says they didn't merge. */
 function unmergedSpend(f: ProductionFigures, read: MergeRead): string[] {
-  if (!settled(read) || f.unmerged === 0 || f.missions < MIN_MISSIONS) return [];
+  if (read.reading || f.unmerged === 0 || f.missions < MIN_MISSIONS) return [];
   if (f.unmergedPriced === 0) return [`${f.unmerged} unmerged · cost unknown`];
   const part = f.unmergedPriced < f.unmerged ? ` from ${f.unmergedPriced}` : "";
   return [`${f.unmerged} unmerged · ${usd(f.unmergedUsd, f.unmergedEstimatedCalls)}${part}`];
 }
 
 function shippedNotes(f: ProductionFigures, read: MergeRead, shown: boolean): string[] {
-  const unmerged = settled(read) ? ` · ${f.unmerged} unmerged` : "";
-  if (shown) return [`of ${missions(f.missions)}`, `${f.opened} opened${unmerged}`];
-  if (f.missions < MIN_MISSIONS) return [why(f.missions, "missions", f, read)];
-  return [read.reading ? "reading merges" : "merges not read", `${f.opened} opened`];
+  const parts = [`${f.opened} opened`];
+  if (!read.reading) {
+    if (f.unmerged > 0 || notKnown(f) === 0) parts.push(`${f.unmerged} unmerged`);
+    if (notKnown(f) > 0) parts.push(`${notKnown(f)} not known`);
+  }
+  const rest = parts.join(" · ");
+  if (shown) return [`of ${missions(f.missions)}`, rest];
+  if (f.missions < MIN_MISSIONS) return [why(f.missions, "missions", f, read), ...(notKnown(f) > 0 ? [rest] : [])];
+  return [why(0, "missions", f, read), rest];
 }
 
 function costNotes(f: ProductionFigures, read: MergeRead, shown: boolean): string[] {
@@ -126,7 +137,7 @@ export function productionCards(f: ProductionFigures, read: MergeRead, scope: Pr
       title: [
         scope.crew
           ? "What this crew's own runs spent on the shipped missions it ran in, divided by their number: Talk, terminals and other crews are left out."
-          : "Everything recorded on the shipped missions, divided by their number.",
+          : `Everything recorded on the shipped missions, divided by their number. ${UNMETERED}`,
         "Work your Claude plan covers counts at API rates, as in Usage. A mission with any spend that is unpriced or was never reported is left out. What the unmerged ones cost stands apart.",
         estimated,
       ]
@@ -145,26 +156,28 @@ export function productionNotes(
   read: MergeRead,
   scope: ProductionScope & { before: string },
 ): string[] {
-  const { current: f, previous } = m;
+  const { current: f, compared } = m;
   const out: string[] = [];
+  const onward = "Octopush reads a year of merges at a time: open the Logbook again to go on";
   const mayHave = (n: number) => `${missions(n)} may have shipped or not`;
-  const older = "older than one read of GitHub reaches. Octopush asks about 20 such missions each time you open the Logbook";
-  if (read.failed.length > 0) {
-    const where = scope.oneProject ? "" : ` in ${list(read.failed)}`;
-    out.push(
-      `Octopush couldn't read which pull requests merged${where}, so newer merges are missing. It asks GitHub through the gh command line tool.`,
-    );
-    if (f.withoutMerge > 0) out.push(`${mayHave(f.withoutMerge)}.`);
-  } else if (!read.reading && f.unchecked > 0) {
-    out.push(`${mayHave(f.unchecked)}: ${older}.`);
-  } else if (!read.reading && previous && previous.unchecked > 0) {
-    out.push(`No comparison yet. In the ${scope.before} before, ${mayHave(previous.unchecked)}: ${older}.`);
+  const waiting = (g: ProductionFigures) => g.unchecked + g.olderUnchecked;
+  if (!read.reading) {
+    if (read.failed.length > 0) {
+      const left = f.unread > 0 ? `, so ${missions(f.unread)} with no known merge ${f.unread === 1 ? "is" : "are"} left out` : "";
+      out.push(
+        `Octopush couldn't read GitHub for ${list(read.failed)}${left}. It asks through the gh command line tool.`,
+      );
+    }
+    if (waiting(f) > 0) out.push(`${mayHave(waiting(f))}. ${onward}.`);
+    else if (compared && waiting(compared.before) > 0) {
+      out.push(`No comparison yet. In the ${scope.before} before, ${mayHave(waiting(compared.before))}. ${onward}.`);
+    }
   }
   if (f.outOfReach > 0) {
     out.push(
       scope.oneProject
         ? "This project isn't on GitHub, so nothing says which of its missions shipped."
-        : `${missions(f.outOfReach)} left out: in a project that is closed or isn't on GitHub, where nothing says what shipped.`,
+        : `${missions(f.outOfReach)} with no known merge left out: in a project that is closed or isn't on GitHub.`,
     );
   }
   const unknown = f.shipped - f.shippedPriced;
@@ -173,15 +186,17 @@ export function productionNotes(
       `${unknown} shipped ${unknown === 1 ? "mission is" : "missions are"} left out of the cost: part of the spend has no price or was never reported, or none was recorded.`,
     );
   }
+  if (!scope.crew) out.push(UNMETERED);
   return out;
 }
 
 /** The change against the period before, in words. Only figures that rest on
  *  enough missions in both periods, and none until every mission of both can
- *  be told shipped from not. */
+ *  be told shipped from not. A project that couldn't be read is in neither. */
 export function productionComparison(m: ProductionMetrics, read: MergeRead, before: string): string | null {
-  const { current: now, previous: then } = m;
-  if (!then || !settled(read) || now.unchecked > 0 || then.unchecked > 0) return null;
+  if (!m.compared || read.reading) return null;
+  const { now, before: then } = m.compared;
+  if ([now, then].some((f) => f.unchecked + f.olderUnchecked > 0)) return null;
   const clauses: string[] = [];
   const compare = (shown: (f: ProductionFigures) => string, raw: (f: ProductionFigures) => number, [up, down, same]: string[]) => {
     const [a, b] = [shown(now), shown(then)];
@@ -193,5 +208,6 @@ export function productionComparison(m: ProductionMetrics, read: MergeRead, befo
   compare(leadOf, (f) => f.leadMedianSecs ?? 0, ["slower", "faster", "about as fast"]);
   compare(costOf, (f) => f.shippedUsd / f.shippedPriced, ["costlier", "cheaper", "about the same cost"]);
   compare((f) => shippedOf(f, read), (f) => f.shipped, ["more shipped", "fewer shipped", "about as many shipped"]);
-  return clauses.length > 0 ? `Against the ${before} before: ${clauses.join(", ")}.` : null;
+  const without = read.failed.length > 0 ? `, without ${list(read.failed)}` : "";
+  return clauses.length > 0 ? `Against the ${before} before${without}: ${clauses.join(", ")}.` : null;
 }

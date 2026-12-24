@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ipc } from "../lib/ipc";
-import { periodRange, previousFrom, type PeriodKey } from "../lib/logbook";
+import { PERIODS, periodRange, previousFrom, type PeriodKey } from "../lib/logbook";
 import type { MergeRead } from "../lib/production";
 import { errorText } from "../lib/statusReport";
 import type { Named, ProductionMetrics } from "../lib/types";
@@ -21,8 +21,9 @@ interface Answer {
  * The production metrics (#1869) of a scope, a period and a crew, and this
  * visit's read of GitHub behind them. What is stored shows at once. Any
  * project with a mission that has no recorded merge is then read, one after
- * another and once a visit (the hook lives as long as the open room), and the
- * figures are read again as each one lands.
+ * another and once a visit (the hook lives as long as the open room; a longer
+ * period asks once more, for the months it adds), and the figures are read
+ * again as each one lands.
  */
 export function useProductionMetrics(
   enabled: boolean,
@@ -35,6 +36,9 @@ export function useProductionMetrics(
   const [landed, setLanded] = useState(0);
   const [visit, setVisit] = useState<Record<string, "queued" | "read" | "failed">>({});
   const key = `${projectId}|${period}`;
+  const days = PERIODS.find((p) => p.key === period)?.days ?? Infinity;
+  const unread = Object.keys(visit).filter((id) => visit[id] === "failed");
+  const failing = unread.join("|");
 
   useEffect(() => {
     if (!enabled) return;
@@ -49,7 +53,8 @@ export function useProductionMetrics(
         crews: metrics?.crews ?? (last?.key.startsWith(`${projectId}|`) ? last.crews : []),
         landed,
       }));
-    ipc.productionMetrics(projectId, crew || null, from, to, previousFrom(period, now)).then(
+    const ask = { projectId, crewId: crew || null, from, to, previousFrom: previousFrom(period, now) };
+    ipc.productionMetrics({ ...ask, unread: failing ? failing.split("|") : [] }).then(
       (metrics) => !cancelled && put(metrics, null),
       (e) => {
         if (cancelled) return;
@@ -62,15 +67,15 @@ export function useProductionMetrics(
     return () => {
       cancelled = true;
     };
-  }, [enabled, projectId, period, crew, key, landed, onUpgrade]);
+  }, [enabled, projectId, period, crew, key, landed, failing, onUpgrade]);
 
   // An answer counts only for the scope and period it was asked for; a change
   // of crew keeps the last one until the next lands.
   const shown = answer?.key === key ? answer : null;
   const toRead = shown?.metrics?.toRead;
 
-  const started = useRef(new Set<string>());
-  const queue = useRef<string[]>([]);
+  const started = useRef(new Map<string, number>());
+  const queue = useRef<{ id: string; since: string }[]>([]);
   const busy = useRef(false);
   const alive = useRef(true);
   useEffect(() => {
@@ -82,23 +87,27 @@ export function useProductionMetrics(
   const drain = useCallback(async () => {
     if (busy.current) return;
     busy.current = true;
-    for (let id = queue.current.shift(); id && alive.current; id = queue.current.shift()) {
-      const read = await ipc.readMerges(id).catch(() => false);
-      setVisit((v) => ({ ...v, [id as string]: read ? "read" : "failed" }));
+    for (let next = queue.current.shift(); next && alive.current; next = queue.current.shift()) {
+      const { id, since } = next;
+      const read = await ipc.readMerges(id, since).catch(() => false);
+      setVisit((v) => ({ ...v, [id]: read ? "read" : "failed" }));
       setLanded((n) => n + 1);
     }
     busy.current = false;
   }, []);
   useEffect(() => {
-    const fresh = (toRead ?? []).map((p) => p.id).filter((id) => !started.current.has(id));
+    const fresh = (toRead ?? []).map((p) => p.id).filter((id) => (started.current.get(id) ?? 0) < days);
     if (fresh.length === 0) return;
-    fresh.forEach((id) => started.current.add(id));
-    queue.current.push(...fresh);
+    const now = new Date();
+    const since = previousFrom(period, now) ?? periodRange(period, now).from;
+    fresh.forEach((id) => started.current.set(id, days));
+    queue.current.push(...fresh.map((id) => ({ id, since })));
     setVisit((v) => ({ ...v, ...Object.fromEntries(fresh.map((id) => [id, "queued"])) }));
     void drain();
-  }, [toRead, drain]);
+  }, [toRead, drain, period, days]);
 
-  const waiting = (toRead ?? []).filter((p) => !visit[p.id] || visit[p.id] === "queued");
+  // Due a read in this visit, or for a longer period than it was read for.
+  const waiting = (toRead ?? []).filter((p) => visit[p.id] === "queued" || (started.current.get(p.id) ?? 0) < days);
   const read: MergeRead & { total: number; done: number } = {
     reading: waiting.length > 0 || (!!shown && shown.landed !== landed),
     failed: (toRead ?? []).filter((p) => visit[p.id] === "failed").map((p) => p.name),

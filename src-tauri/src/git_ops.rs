@@ -957,10 +957,12 @@ pub fn head_sha(path: &Path) -> Option<String> {
     Some(id.to_string())
 }
 
-/// Whether the repo holds commit `sha`.
-pub fn has_commit(path: &Path, sha: &str) -> bool {
-    let Ok(oid) = git2::Oid::from_str(sha) else { return false };
-    open_repo(path).is_ok_and(|repo| repo.find_commit(oid).is_ok())
+/// The repo's remotes, those whose URL names a host and an owner.
+pub fn remotes(path: &Path) -> Vec<crate::git_url::ParsedGitUrl> {
+    let Ok(repo) = git2::Repository::discover(path) else { return Vec::new() };
+    let Ok(names) = repo.remotes() else { return Vec::new() };
+    let parsed = |name: &str| crate::git_url::parse_git_url(repo.find_remote(name).ok()?.url().ok()?);
+    names.iter().filter_map(|n| n.ok().flatten()).filter_map(parsed).collect()
 }
 
 /// The branch HEAD is on (`feat/x`), or `None` when HEAD is detached or
