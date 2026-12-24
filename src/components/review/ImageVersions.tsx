@@ -117,7 +117,9 @@ interface VersionsProps {
 export function ImageVersions({ change, old, now, view, told, actual = false, autoFocus }: VersionsProps) {
   const pair = change.old !== null && change.new !== null;
   const frame = frameOf([old, now]);
-  if (isDrawn(old) && isDrawn(now) && view === "swipe") return <Swipe {...{ old, now, frame, told, actual, autoFocus }} />;
+  // Here, not in the swipe, which goes while a changed file is read again.
+  const [at, setAt] = useState(50);
+  if (isDrawn(old) && isDrawn(now) && view === "swipe") return <Swipe {...{ old, now, frame, told, actual, autoFocus, at, setAt }} />;
   return (
     <div className="octo-fade-in flex h-full gap-3">
       {([["Before", change.old, old], ["After", change.new, now]] as const).map(
@@ -148,11 +150,14 @@ function Room({ actual, children }: { actual: boolean; children: ReactNode }) {
   // Where the press began, and the scroll then: the image stays under the hand.
   const held = useRef({ x: 0, y: 0 });
   const press = (e: PointerEvent<HTMLDivElement>) => {
+    // On the swipe, a drag is the divider's.
+    if (e.button !== 0 || e.target instanceof HTMLInputElement) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
     held.current = { x: e.clientX + e.currentTarget.scrollLeft, y: e.clientY + e.currentTarget.scrollTop };
   };
   const drag = (e: PointerEvent<HTMLDivElement>) => {
-    // On the swipe, a drag is the divider's.
-    if (e.buttons === 1 && !(e.target instanceof HTMLInputElement)) e.currentTarget.scrollTo(held.current.x - e.clientX, held.current.y - e.clientY);
+    // Only a press that began here: not one from the head that slid over.
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.scrollTo(held.current.x - e.clientX, held.current.y - e.clientY);
   };
   const together = (e: UIEvent<HTMLDivElement>) => {
     const { scrollLeft, scrollTop } = e.currentTarget;
@@ -171,8 +176,9 @@ function Room({ actual, children }: { actual: boolean; children: ReactNode }) {
 
 /** The two versions in one frame: the old one left of the divider, the new one
  *  right of it. The whole frame is the slider. */
-function Swipe({ old, now, frame, told, actual, autoFocus }: { old: Drawn; now: Drawn; frame: Frame; told: Told; actual: boolean; autoFocus?: boolean }) {
-  const [at, setAt] = useState(50);
+function Swipe({ old, now, frame, told, actual, autoFocus, at, setAt }: {
+  old: Drawn; now: Drawn; frame: Frame; told: Told; actual: boolean; autoFocus?: boolean; at: number; setAt: (at: number) => void;
+}) {
   const box = size(frame, actual);
   return (
     <div className="octo-fade-in flex h-full flex-col items-center gap-2">

@@ -37,10 +37,13 @@ interface Props {
  */
 export function BinaryBody({ change, workspacePath, collapsed, onOpen }: Props) {
   const body = useRef<HTMLDivElement>(null);
-  const on = useNearScreen(body) && !collapsed;
+  const near = useNearScreen(body);
+  const [large, setLarge] = useState(false);
+  // The sheet draws the card's images: they stay while it is open, wherever a
+  // file added above has pushed the card.
+  const on = large || (near && !collapsed);
   const view = useReviewPrefs((s) => s.imageView);
   const setView = useReviewPrefs((s) => s.setImageView);
-  const [large, setLarge] = useState(false);
   // Both by content id, so a version that changes starts clean.
   const [broken, setBroken] = useState<ReadonlySet<string>>(new Set());
   const [turned, setTurned] = useState<ReadonlySet<string>>(new Set());

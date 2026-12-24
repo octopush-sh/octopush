@@ -225,6 +225,39 @@ describe("BinaryBody: an image at the window's size", () => {
     expect(within(sheet).queryByRole("button", { name: "Open in the editor" })).toBeNull();
   });
 
+  it("keeps its images when a file added above pushes the card off screen, and gives them back once closed", async () => {
+    let tell = (_: boolean) => {};
+    vi.stubGlobal("IntersectionObserver", class {
+      constructor(cb: (e: { isIntersecting: boolean }[]) => void) { tell = (isIntersecting) => cb([{ isIntersecting }]); }
+      observe() { tell(true); }
+      disconnect() {}
+    });
+    known = { "111": big("111f"), "222": big("222f") };
+    const { sheet } = await enlarge(change("111", "222"));
+    act(() => tell(false));
+    expect(revoked).toHaveLength(0);
+    expect(within(sheet).getAllByRole("img").map((img) => img.getAttribute("src"))).toEqual(["blob:1", "blob:2"]);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(revoked).toEqual(["blob:1", "blob:2"]);
+  });
+
+  it("while a changed file is read again, the focus stays inside; then the divider is back, in its place", async () => {
+    known = { "111": big("111f"), "222": big("222f") };
+    useReviewPrefs.setState({ imageView: "swipe" });
+    const { card, sheet } = await enlarge(change("111", "222"));
+    fireEvent.change(within(sheet).getByRole("slider"), { target: { value: "30" } });
+    let answer = (_: FileVersion) => {};
+    describeFileVersion.mockImplementation(() => new Promise((r) => { answer = r; }));
+    card.rerender(<div data-diff-scroll>{body(change("111", "333"))}</div>);
+    expect(within(sheet).queryByRole("slider")).toBeNull();
+    expect(sheet).toHaveFocus();
+    await waitFor(() => expect(describeFileVersion).toHaveBeenCalledTimes(3));
+    await act(async () => answer(big("333f")));
+    const slider = await within(sheet).findByRole("slider");
+    expect(slider).toHaveValue("30");
+    expect(slider).toHaveFocus();
+  });
+
   it("opens the working copy in the editor, and leaves", async () => {
     known = { "222": big("222f") };
     const onOpen = vi.fn();
@@ -244,29 +277,35 @@ describe("BinaryBody: an image at the window's size", () => {
     expect(width()).toBe("1440px");
     const [one, other] = within(sheet).getAllByRole("group", { name: /actual size/ });
     // jsdom has no layout, so no scrollTo either.
-    const scrollable = (el: Element) => {
-      el.scrollTo = ((left: number, top: number) => { Object.assign(el, { scrollLeft: left, scrollTop: top }); fireEvent.scroll(el); }) as typeof el.scrollTo;
-    };
-    const pointer = (type: "pointerDown" | "pointerMove", el: Element, x: number, y: number, buttons: number) => {
+    let captured: Element | null = null;
+    const scrollable = (el: Element) => Object.assign(el, {
+      scrollTo: (left: number, top: number) => { Object.assign(el, { scrollLeft: left, scrollTop: top }); fireEvent.scroll(el); },
+      setPointerCapture: () => { captured = el; },
+      hasPointerCapture: () => captured === el,
+    });
+    const pointer = (type: "pointerDown" | "pointerMove", el: Element, x: number, y: number) => {
       const e = createEvent[type](el);
-      Object.defineProperties(e, { clientX: { value: x }, clientY: { value: y }, buttons: { value: buttons } });
+      Object.defineProperties(e, { clientX: { value: x }, clientY: { value: y }, button: { value: 0 }, buttons: { value: 1 } });
       fireEvent(el, e);
     };
     scrollable(one);
-    pointer("pointerDown", one, 600, 500, 1);
-    pointer("pointerMove", one, 450, 440, 1);
-    pointer("pointerMove", one, 300, 380, 1);
+    pointer("pointerDown", one, 600, 500);
+    pointer("pointerMove", one, 450, 440);
+    pointer("pointerMove", one, 300, 380);
     // As far as the hand went, and the other version with it.
     expect([one.scrollLeft, one.scrollTop, other.scrollLeft, other.scrollTop]).toEqual([300, 120, 300, 120]);
-    pointer("pointerMove", one, 100, 100, 0); // Nothing held.
+    // Let go, then pressed on the head and slid over the image: it stays.
+    captured = null;
+    pointer("pointerMove", one, 100, 100);
     expect(one.scrollLeft).toBe(300);
     // Over the swipe a drag is the divider's.
     fireEvent.click(within(sheet).getByRole("radio", { name: "Swipe" }));
     const room = within(sheet).getByRole("group", { name: /actual size/ });
     scrollable(room);
     const slider = within(sheet).getByRole("slider");
-    pointer("pointerDown", slider, 600, 500, 1);
-    pointer("pointerMove", slider, 300, 500, 1);
+    expect(within(sheet).getByRole("button", { name: "Actual size: scroll to move around" })).toBeInTheDocument();
+    pointer("pointerDown", slider, 600, 500);
+    pointer("pointerMove", slider, 300, 500);
     expect(room.scrollLeft).toBe(0);
   });
 });

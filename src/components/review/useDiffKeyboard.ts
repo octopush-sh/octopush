@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { isModalOpen } from "../ModalShell";
 
 export interface FlatHunk { fileIdx: number; hunkIdx: number; }
 export type NavKey = "j" | "k" | "]" | "[";
@@ -32,6 +33,8 @@ export function useDiffKeyboard(opts: {
   useEffect(() => {
     if (!enabled) return;
     const onKey = (e: KeyboardEvent) => {
+      // Under a dialog the focus can be on the page, and `x` rejects a hunk.
+      if (isModalOpen()) return;
       const el = containerRef.current;
       // Only act when focus is within the diff container (or on body, i.e. nothing else grabbed it).
       if (!el || (!el.contains(document.activeElement) && document.activeElement !== document.body)) return;

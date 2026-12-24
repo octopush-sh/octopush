@@ -1,4 +1,4 @@
-import { useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { X, ZoomIn } from "lucide-react";
 import { ModalShell } from "../ModalShell";
 import { Button, IconAction } from "../controls/Button";
@@ -33,9 +33,17 @@ interface Props {
  *  their actual size. */
 export function ImageSheet({ path, facts, change, old, now, view, told, onView, onClose, onOpen }: Props) {
   const [actual, setActual] = useState(false);
+  const sheet = useRef<HTMLDivElement>(null);
+  // The divider goes while a changed file is read again. If it had the focus,
+  // the dialog takes it, so Tab and the keys stay inside.
+  useEffect(() => {
+    if (document.activeElement === document.body) sheet.current?.closest<HTMLElement>("[role=dialog]")?.focus({ preventScroll: true });
+  });
+  // On the swipe a drag moves the divider.
+  const swipe = view === "swipe" && isDrawn(old) && isDrawn(now);
   return (
     <ModalShell onClose={onClose} ariaLabel={`${path}, ${facts}`}>
-      <div className={`${SHEET_FRAME} flex w-[calc(100vw-48px)] flex-col`} style={{ height: SHEET_HEIGHT }}>
+      <div ref={sheet} className={`${SHEET_FRAME} flex w-[calc(100vw-48px)] flex-col`} style={{ height: SHEET_HEIGHT }}>
         <div className={SHEET_HEAD}>
           <span title={path} className="flex min-w-0 flex-1 font-mono text-[12.5px] text-octo-ivory">
             <MidTruncate text={path} tail={path.length - path.lastIndexOf("/")} />
@@ -44,7 +52,7 @@ export function ImageSheet({ path, facts, change, old, now, view, told, onView, 
           {isDrawn(old) && isDrawn(now) && <ImageViewControl view={view} onChange={onView} />}
           <IconAction
             icon={ZoomIn}
-            label="Actual size: scroll or drag to move around"
+            label={`Actual size: scroll ${swipe ? "" : "or drag "}to move around`}
             pressed={actual}
             onClick={(e) => {
               setActual((a) => !a);
