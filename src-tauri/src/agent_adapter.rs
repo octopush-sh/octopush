@@ -861,12 +861,14 @@ pub fn codex_exec_resume_supported() -> bool {
 /// `codex exec resume --help` lists what the resumed argv relies on: the
 /// subcommand's usage line, the `SESSION_ID` and `PROMPT` positionals, `-`
 /// reading the prompt from stdin, and `--json`. Pinned by the recorded help
-/// in `tests/fixtures/codex/<version>/exec-resume-help.txt`. Pure.
+/// in `tests/fixtures/codex/<version>/exec-resume-help.txt`: 0.169.0 words
+/// stdin "If `-` is used, read from stdin", 0.180.0 "If omitted or `-`, read
+/// the prompt from stdin". Pure.
 pub fn codex_help_lists_exec_resume(help: &str) -> bool {
     help.contains("Usage: codex exec resume")
         && help.contains("[SESSION_ID]")
         && help.contains("[PROMPT]")
-        && help.contains("If `-` is used, read from stdin")
+        && (help.contains("If `-` is used, read from stdin") || help.contains("If omitted or `-`, read the prompt from stdin"))
         && help.contains("--json")
 }
 

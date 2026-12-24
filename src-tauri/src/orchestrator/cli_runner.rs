@@ -3235,6 +3235,19 @@ pub fn effort_applies(substrate: &str, model: &str) -> bool {
     }
 }
 
+/// The first Codex whose `codex exec` and `codex exec resume` list
+/// `--effort <LEVEL>` (`tests/fixtures/codex/0.180.0/`). It warns that
+/// `-c model_reasoning_effort` is deprecated in favour of the flag, and
+/// 0.175.0–0.179.0 refuse the flag (`unexpected argument '--effort' found`).
+pub const CODEX_EFFORT_FLAG_SINCE: &str = "0.180.0";
+
+/// Whether a Codex stage passes its effort as `--effort`: only on a known
+/// version from [`CODEX_EFFORT_FLAG_SINCE`]. An unknown version keeps the
+/// `-c` override, which every recorded version accepts. Pure.
+pub fn codex_takes_effort_flag(codex_version: Option<&str>) -> bool {
+    codex_version.is_some_and(|v| crate::agent_adapter::version_at_least(v, CODEX_EFFORT_FLAG_SINCE))
+}
+
 /// The reasoning levels Codex advertises per model, from its bundled catalog
 /// (`supported_reasoning_levels` in openai/codex
 /// `codex-rs/models-manager/models.json`; the commit is in the file's
@@ -3560,8 +3573,9 @@ impl CliDialect {
 
     /// True when the stage's reasoning effort reaches this CLI. Claude Code
     /// takes `--effort <level>` (low/medium/high/xhigh/max, the same tokens as
-    /// [`crate::providers::Effort`]); Codex takes the one-off config override
-    /// `-c model_reasoning_effort="<level>"`, which beats its config file.
+    /// [`crate::providers::Effort`]); Codex takes `--effort <level>` from
+    /// 0.180.0, and the one-off config override
+    /// `-c model_reasoning_effort="<level>"` before it; both beat its config file.
     pub fn takes_effort(&self) -> bool {
         matches!(self, CliDialect::Claude | CliDialect::Codex)
     }
@@ -3597,23 +3611,45 @@ impl CliDialect {
         })
     }
 
-    /// The effort flags for a stage with an effort — Claude Code's
-    /// `--effort <level>`, Codex's `-c model_reasoning_effort="<level>"` —
-    /// empty otherwise (the CLI keeps its per-model default). See
-    /// [`CliDialect::push_effort_args`] for where they go.
+    /// [`CliDialect::effort_args_for`] when the Codex version isn't known.
     pub fn effort_args(&self, model: &str, effort: Option<crate::providers::Effort>) -> Vec<String> {
+        self.effort_args_for(model, effort, None)
+    }
+
+    /// The effort flags for a stage with an effort — Claude Code's
+    /// `--effort <level>`; Codex's `--effort <level>` from
+    /// [`CODEX_EFFORT_FLAG_SINCE`], `-c model_reasoning_effort="<level>"` on
+    /// an older or unknown `codex_version` (every version takes it) — empty
+    /// otherwise (the CLI keeps its per-model default). See
+    /// [`CliDialect::push_effort_args`] for where they go.
+    pub fn effort_args_for(
+        &self,
+        model: &str,
+        effort: Option<crate::providers::Effort>,
+        codex_version: Option<&str>,
+    ) -> Vec<String> {
         match (self, self.effort_level(model, effort)) {
             (CliDialect::Claude, Some(l)) => vec!["--effort".to_string(), l.to_string()],
+            (CliDialect::Codex, Some(l)) if codex_takes_effort_flag(codex_version) => {
+                vec!["--effort".to_string(), l.to_string()]
+            }
             (CliDialect::Codex, Some(l)) => vec!["-c".to_string(), format!("model_reasoning_effort=\"{l}\"")],
             (_, None) => Vec::new(),
         }
     }
 
-    /// Adds [`CliDialect::effort_args`] to a built argv: appended on Claude
-    /// Code (fresh and resumed runs alike), and on Codex placed before the
-    /// trailing `-` so the stdin-prompt marker stays the last argument.
-    pub fn push_effort_args(&self, args: &mut Vec<String>, model: &str, effort: Option<crate::providers::Effort>) {
-        self.push_flags(args, self.effort_args(model, effort));
+    /// Adds [`CliDialect::effort_args_for`] to a built argv: appended on
+    /// Claude Code (fresh and resumed runs alike), and on Codex placed before
+    /// the trailing `-` so the stdin-prompt marker stays the last argument
+    /// (`codex exec resume` lists `--effort` and `-c` alike).
+    pub fn push_effort_args(
+        &self,
+        args: &mut Vec<String>,
+        model: &str,
+        effort: Option<crate::providers::Effort>,
+        codex_version: Option<&str>,
+    ) {
+        self.push_flags(args, self.effort_args_for(model, effort, codex_version));
     }
 
     /// Append `flags` to the argv, before Codex's trailing `-` (the prompt on
@@ -3996,10 +4032,33 @@ pub(crate) fn codex_usage_from_event(v: &Value) -> Option<(Option<String>, CliUs
     ))
 }
 
+/// How Codex (0.176.0+) starts its stderr, exit 1 and before any JSON event,
+/// when it has neither a sign-in nor an API key: ``Error: Not logged in. Run
+/// `codex login` or set CODEX_API_KEY.`` (`tests/fixtures/codex/0.180.0/`).
+const CODEX_NOT_LOGGED_IN: &str = "Error: Not logged in.";
+
+/// The marker line in the error of a Codex stage that stopped because Codex
+/// isn't signed in ([`is_codex_signed_out`]).
+pub const CODEX_SIGNED_OUT: &str = "(halt: codex_signed_out)";
+
+/// The first line of such a stop: what the journal and the run bar show.
+pub const CODEX_SIGNED_OUT_LINE: &str = "Codex isn't signed in: run `codex login` or set CODEX_API_KEY, then re-run the stage.";
+
+/// True when a stage error is a Codex stage stopped by a missing sign-in.
+pub fn is_codex_signed_out(error: &str) -> bool {
+    error.lines().any(|l| l == CODEX_SIGNED_OUT)
+}
+
+/// Whether Codex's stderr says it isn't signed in ([`CODEX_NOT_LOGGED_IN`]). Pure.
+pub(crate) fn codex_not_logged_in(stderr: &str) -> bool {
+    stderr.lines().any(|l| l.trim_start().starts_with(CODEX_NOT_LOGGED_IN))
+}
+
 /// Assemble a Codex stage outcome from the accumulated stream: the last
 /// assistant message is the artifact; `turn.failed`/`error` (or a bad exit
-/// with no message) is a failure. Usage is the deduped stream sum, priced
-/// through the catalog (codex reports no USD).
+/// with no message) is a failure, read as a missing sign-in when Codex's
+/// stderr says so ([`CODEX_SIGNED_OUT_LINE`]). Usage is the deduped stream
+/// sum, priced through the catalog (codex reports no USD).
 pub(crate) fn build_codex_outcome(
     accum: &CodexAccum,
     usage: CliUsage,
@@ -4023,6 +4082,8 @@ pub(crate) fn build_codex_outcome(
             (Some(limit), Some(said)) => {
                 format!("{}\n{SPEND_LIMIT_MARKER}\ncodex error — {said}", spend_limit_message(limit))
             }
+            // Codex's own words follow in the stderr tail.
+            (None, None) if codex_not_logged_in(stderr_text) => format!("{CODEX_SIGNED_OUT_LINE}\n{CODEX_SIGNED_OUT}"),
             _ => accum.error.clone().unwrap_or_else(|| "codex exited with an error".to_string()),
         };
         if let Some(m) = accum.final_message.as_deref().filter(|m| !m.trim().is_empty()) {
@@ -5113,8 +5174,9 @@ impl CliRunner {
             None
         };
         let old_cli = cli_version.as_ref().is_some_and(|v| v.below_floor);
-        // Codex: only named on the launch line (`codex --version`, cached the
-        // same way); the Readiness card says when it lacks a sandbox fix.
+        // Codex: named on the launch line (`codex --version`, cached the same
+        // way) and picks how the effort is passed (`codex_takes_effort_flag`);
+        // the Readiness card says when it lacks a sandbox fix.
         let codex_version = if dialect == CliDialect::Codex {
             tokio::task::spawn_blocking(crate::agent_adapter::codex_cli_version).await.ok().flatten()
         } else {
@@ -5212,7 +5274,7 @@ impl CliRunner {
             CliDialect::Codex => None,
         };
         args.extend(max_budget_args(budget_cap));
-        dialect.push_effort_args(&mut args, &stage.agent_model, effort);
+        dialect.push_effort_args(&mut args, &stage.agent_model, effort, codex_version.as_deref());
         // A Codex writer in Codex's own sandbox can't write `~/.npm` or
         // `~/.cargo`: its build caches go to its own root, made writable.
         let mut cache_env: Vec<(String, String)> = Vec::new();
@@ -5956,10 +6018,10 @@ pub fn codex_resume_skip_reason(exec_resume_supported: bool, baseline_known: boo
 ///   stderr), an argument error, or a `turn.failed` on the first request
 ///   (e.g. the resumed history no longer fits the context window).
 /// A failure after an assistant message is the stage's own outcome, and so
-/// is an OpenAI spend limit: it belongs to the account, not the session, so a
-/// fresh run would meet it too. Pure.
+/// is an OpenAI spend limit or Codex's "Not logged in": they belong to the
+/// account, not the session, so a fresh run would meet them too. Pure.
 pub(crate) fn codex_resume_failure(requested: &str, accum: &CodexAccum, failed: bool, stderr: &str) -> Option<String> {
-    if accum.spend_limit.is_some() {
+    if accum.spend_limit.is_some() || (failed && accum.error.is_none() && codex_not_logged_in(stderr)) {
         return None;
     }
     if let Some(got) = accum.session_id.as_deref().filter(|got| *got != requested) {
