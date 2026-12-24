@@ -245,6 +245,23 @@ describe("UsagePane", () => {
     expect(sources[0].textContent).toContain("workspace · Atlas");
     expect(sources[1].textContent).toContain("unattributed");
     expect(screen.queryByTestId("usage-pricing-stale")).toBeNull();
+    // No reply ended early: the costs are plain figures.
+    expect(screen.queryByTestId("usage-source-estimated")).toBeNull();
+  });
+
+  it("marks a source whose cost includes replies that ended early as approximate, and says why", async () => {
+    const run = { id: "sess-r", label: "Run 1", kind: "session" as const, project: null, lastTs: "2026-09-19T12:00:00Z", ...slice({ costUsd: 2.5 }), estimatedCalls: 2, surfaces: [{ surface: "run", costUsd: 2.5 }] };
+    getUsageReport.mockResolvedValue({ ...REPORT, bySource: [...REPORT.bySource, run] });
+    await act(async () => {
+      render(<UsagePane />);
+    });
+    const cost = await screen.findByTestId("usage-source-estimated");
+    expect(cost.textContent).toBe("≈ $2.50");
+    expect(cost.getAttribute("data-tour")).toBe("usage-source-estimated");
+    expect(cost.getAttribute("title")).toBe(
+      "Approximate: 2 model calls ended early (stopped, or the reply broke off), and Claude Code may have estimated their output tokens.",
+    );
+    expect(screen.getAllByTestId("usage-source-estimated")).toHaveLength(1);
   });
 
   it("refetches with the surface when a mode is chosen and clears it from the card", async () => {

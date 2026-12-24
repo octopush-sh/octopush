@@ -35,9 +35,12 @@
 //! its provider-neutral name (`canonical_model`, Claude Code 2.1.345 and
 //! later; optional), the token counts, `speed` (fast mode is priced apart), `request_id` (the
 //! key the transcript ingester books the same request under, so the two
-//! can never count it twice), `session.id` and the record's time. The
-//! terminal is the one the request's headers authenticated, never one the
-//! payload names. Every other record (prompt, tool and error events) and
+//! can never count it twice), `client_request_id` (Claude Code's own id for
+//! the try, there when a reply broke before its headers brought a
+//! `request_id`, #1735), `request_status` (whether the reply ended early, so
+//! its output count may be an estimate), `session.id` and the record's
+//! time. The terminal is the one the request's headers authenticated, never
+//! one the payload names. Every other record (prompt, tool and error events) and
 //! every other attribute (account, organisation, e-mail, Claude Code's own
 //! cost estimate) is dropped: never kept, never logged. Nothing about a
 //! request, its headers, its body, a token or the secret is written to the
@@ -91,8 +94,19 @@ pub struct UsageEvent {
     pub terminal_id: Option<String>,
     /// Claude Code's session id (`session.id`, the transcript file's stem).
     pub session_id: Option<String>,
-    /// The API request id (`request_id`, `req_…`).
-    pub request_id: String,
+    /// The API request id (`request_id`, `req_…`): there when the reply's
+    /// headers carried one. Each try of a retried request has its own.
+    pub request_id: Option<String>,
+    /// Claude Code's own id for the try (`client_request_id`, the UUID it
+    /// sends as `x-client-request-id`): there even when the reply broke
+    /// before its headers arrived. `None` beside a `request_id` in another
+    /// shape than ids have, so it can't stand in for the id the transcript
+    /// may know the request by.
+    pub client_request_id: Option<String>,
+    /// `request_status` says the reply ended early (`cancelled`: Claude Code
+    /// stopped reading it; `failed`: its stream broke), so `output_tokens`
+    /// may be Claude Code's estimate.
+    pub ended_early: bool,
     /// When the request was made (RFC3339 UTC), from `event.timestamp` or
     /// the record's `timeUnixNano`; `None` when neither reads.
     pub ts_utc: Option<String>,
@@ -362,6 +376,11 @@ fn text(v: &Value) -> Option<&str> {
     v.get("stringValue").and_then(Value::as_str)
 }
 
+/// The trimmed, non-empty string of attribute `key` in `attrs`.
+fn own_text<'a>(attrs: &'a [Value], key: &str) -> Option<&'a str> {
+    attr(attrs, key).and_then(text).map(str::trim).filter(|s| !s.is_empty())
+}
+
 /// An `AnyValue` as a token count: an `intValue` (a JSON number, or a
 /// decimal string as OTLP/JSON writes 64-bit integers), a decimal
 /// `stringValue`, or a whole `doubleValue`. `None` for anything else,
@@ -418,10 +437,10 @@ fn record_time(record: &Value, attrs: &[Value]) -> Option<String> {
     chrono::DateTime::from_timestamp(secs, sub).map(|d| d.to_rfc3339())
 }
 
-/// The usage one log record reports, if it is an `api_request` event that
-/// can be booked: a model, a request id and at least one token. `resource`
-/// is its resource's attributes, read for `session.id` when the record
-/// itself doesn't carry it.
+/// The usage one log record reports, if it is an `api_request` event with a
+/// model and at least one token. It may carry neither id: the caller decides
+/// what it can be booked under. `resource` is its resource's attributes,
+/// read for `session.id` when the record itself doesn't carry it.
 fn usage_of(record: &Value, resource: &[Value]) -> Option<UsageEvent> {
     let attrs = record.get("attributes").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
     let name = attr(attrs, "event.name").and_then(text);
@@ -440,7 +459,16 @@ fn usage_of(record: &Value, resource: &[Value]) -> Option<UsageEvent> {
         .map(str::trim)
         .filter(|m| valid_model(m))
         .map(str::to_string);
-    let request_id = attr(attrs, "request_id").and_then(text).map(str::trim).filter(|r| valid_id(r))?.to_string();
+    let raw_request_id = own_text(attrs, "request_id");
+    let request_id = raw_request_id.filter(|r| valid_id(r)).map(str::to_string);
+    // A request id in another shape: the transcript may book the request
+    // under it, so no other key may stand in for it.
+    let client_request_id = match raw_request_id {
+        Some(_) => None,
+        None => own_text(attrs, "client_request_id").filter(|c| valid_id(c)).map(str::to_string),
+    };
+    let ended_early =
+        own_text(attrs, "request_status").is_some_and(|s| s.eq_ignore_ascii_case("cancelled") || s.eq_ignore_ascii_case("failed"));
     // Absent counts are zero; a count that is present but doesn't read
     // drops the event rather than booking a guess.
     let tokens = |key: &str| -> Option<u64> {
@@ -478,6 +506,8 @@ fn usage_of(record: &Value, resource: &[Value]) -> Option<UsageEvent> {
         terminal_id: None,
         session_id: id_of("session.id"),
         request_id,
+        client_request_id,
+        ended_early,
         ts_utc: record_time(record, attrs),
         model,
         canonical_model,
@@ -491,7 +521,9 @@ fn usage_of(record: &Value, resource: &[Value]) -> Option<UsageEvent> {
 }
 
 /// The usage in an OTLP/JSON `ExportLogsServiceRequest`: one
-/// [`UsageEvent`] per `api_request` record that can be booked, in order.
+/// [`UsageEvent`] per `api_request` record with usage, in order, each try of
+/// a retried request its own (an event with neither id included: the
+/// caller tallies it rather than books it).
 /// Every other record is skipped. [`Malformed`] when the body isn't a JSON
 /// object or its `resourceLogs` isn't a list; a body with no `resourceLogs`
 /// holds nothing. Pure.
@@ -939,7 +971,9 @@ mod tests {
         UsageEvent {
             terminal_id: None,
             session_id: Some("5f0c2a8e-0000-4000-8000-000000000001".into()),
-            request_id: request_id.into(),
+            request_id: Some(request_id.into()),
+            client_request_id: None,
+            ended_early: false,
             ts_utc: Some("2026-12-09T10:00:00+00:00".into()),
             model: "claude-sonnet-5".into(),
             canonical_model: None,
@@ -960,7 +994,7 @@ mod tests {
         // OTLP/JSON's other integer spelling (a JSON number), a fast-mode
         // request and a time from `timeUnixNano`.
         let second = &events[1];
-        assert_eq!(second.request_id, "req_011SAMPLE0000000000000002");
+        assert_eq!(second.request_id.as_deref(), Some("req_011SAMPLE0000000000000002"));
         assert_eq!(second.model, "claude-opus-5");
         assert_eq!((second.input_tokens, second.output_tokens, second.cache_read_tokens), (40, 900, 30000));
         assert_eq!((second.cache_creation_tokens, second.cache_creation_1h_tokens), (0, 0));
@@ -993,7 +1027,7 @@ mod tests {
         let e = &events[0];
         assert_eq!(e.model, "gateway/claude-sonnet-5-5", "the model stays as reported");
         assert_eq!(e.canonical_model.as_deref(), Some("claude-sonnet-5-5"));
-        assert_eq!((e.request_id.as_str(), e.session_id.as_deref()), ("req_sample", Some("sample-session-id")));
+        assert_eq!((e.request_id.as_deref(), e.session_id.as_deref()), (Some("req_sample"), Some("sample-session-id")));
         assert_eq!((e.input_tokens, e.output_tokens, e.cache_read_tokens, e.cache_creation_tokens), (12, 3, 0, 0));
         assert_eq!(e.speed.as_deref(), Some("normal"));
         assert_eq!(e.ts_utc.as_deref(), Some("2026-12-24T04:18:50.840+00:00"));
@@ -1079,15 +1113,73 @@ mod tests {
         assert!(parse_one(&[("model", s("<synthetic>"))]).is_empty());
         assert!(parse_one(&[("model", s("bad\u{7}model"))]).is_empty());
         assert!(parse_one(&[("model", s(&"m".repeat(MAX_MODEL_LEN + 1)))]).is_empty());
-        // Without a request id the transcript's row for the same request
-        // can't be recognised, so booking it could count it twice.
-        assert!(parse_one(&[("request_id", s(""))]).is_empty());
-        assert!(parse_one(&[("request_id", s("req 1; DROP"))]).is_empty());
         assert!(parse_one(&[("input_tokens", s("0")), ("output_tokens", s("0"))]).is_empty(), "nothing billed");
-        let mut no_id = base(&[]);
+    }
+
+    #[test]
+    fn a_request_is_known_by_its_request_id_else_its_client_request_id_else_by_neither() {
+        let client = ("client_request_id", s("0b6e1c2a-0000-4000-8000-00000000c001"));
+        let both = parse_one(&[client.clone()]);
+        assert_eq!(both[0].request_id.as_deref(), Some("req_1"));
+        assert_eq!(both[0].client_request_id.as_deref(), Some("0b6e1c2a-0000-4000-8000-00000000c001"));
+        let mut no_id = base(&[client.clone()]);
         no_id.retain(|(k, _)| k.as_str() != "request_id");
         let body = one(kv(&no_id)).to_string();
-        assert!(parse_logs(body.as_bytes()).unwrap().is_empty());
+        let only_client = parse_logs(body.as_bytes()).unwrap();
+        assert_eq!((only_client[0].request_id.as_deref(), only_client[0].client_request_id.as_deref()), (None, Some("0b6e1c2a-0000-4000-8000-00000000c001")));
+        // An empty request id is no id; one in another shape keeps the client
+        // id from standing in for it, since the transcript may know the
+        // request by it.
+        let empty = parse_one(&[("request_id", s("")), client.clone()]);
+        assert_eq!(empty[0].client_request_id.as_deref(), Some("0b6e1c2a-0000-4000-8000-00000000c001"));
+        let odd = parse_one(&[("request_id", s("req 1; DROP")), client]);
+        assert_eq!((odd[0].request_id.as_deref(), odd[0].client_request_id.as_deref()), (None, None));
+        let odd_client = parse_one(&[("request_id", s("")), ("client_request_id", s("a b"))]);
+        assert_eq!((odd_client[0].request_id.as_deref(), odd_client[0].client_request_id.as_deref()), (None, None));
+        // With neither, the event still comes through, for the caller to tally.
+        let mut neither = base(&[]);
+        neither.retain(|(k, _)| k.as_str() != "request_id");
+        let body = one(kv(&neither)).to_string();
+        let unkeyed = parse_logs(body.as_bytes()).unwrap();
+        assert_eq!(unkeyed.len(), 1);
+        assert_eq!((unkeyed[0].request_id.as_deref(), unkeyed[0].client_request_id.as_deref()), (None, None));
+    }
+
+    #[test]
+    fn a_reply_that_ended_early_is_marked_so() {
+        assert!(!parse_one(&[])[0].ended_early, "no request_status: a whole reply");
+        for status in ["cancelled", "failed", " Failed "] {
+            assert!(parse_one(&[("request_status", s(status))])[0].ended_early, "{status}");
+        }
+        for status in ["success", "completed", ""] {
+            assert!(!parse_one(&[("request_status", s(status))])[0].ended_early, "{status}");
+        }
+    }
+
+    /// The 2.1.349 synthetic export (see that fixture's README).
+    const TRIES_FIXTURE: &str = include_str!("../tests/fixtures/claude-code/2.1.349/otel/logs-api-request-tries.json");
+
+    #[test]
+    fn the_2_1_349_export_yields_every_try_and_the_early_ended_and_unkeyed_replies() {
+        let events = parse_logs(TRIES_FIXTURE.as_bytes()).expect("the fixture parses");
+        assert_eq!(events.len(), 5, "{events:#?}");
+        let ids: Vec<Option<&str>> = events.iter().map(|e| e.request_id.as_deref()).collect();
+        assert_eq!(
+            ids,
+            [Some("req_011SAMPLE0000000000000011"), Some("req_011SAMPLE0000000000000012"), Some("req_011SAMPLE0000000000000013"), None, None],
+            "three tries of one request, each with its own request id"
+        );
+        assert!(events[..2].iter().all(|e| e.ended_early), "the two broken tries");
+        assert!(!events[2].ended_early, "the try that answered");
+        let cancelled = &events[3];
+        assert_eq!(cancelled.client_request_id.as_deref(), Some("7d1f4b9e-0000-4000-8000-00000000c004"));
+        assert!(cancelled.ended_early);
+        assert_eq!(cancelled.output_tokens, 12);
+        assert_eq!((events[4].request_id.as_deref(), events[4].client_request_id.as_deref()), (None, None), "neither id");
+        let shown = format!("{events:?}");
+        for secret in ["sample-user@example.com", "org-sample", "0.0187"] {
+            assert!(!shown.contains(secret), "{secret} leaked into {shown}");
+        }
     }
 
     #[test]

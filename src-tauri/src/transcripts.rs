@@ -453,6 +453,9 @@ pub struct SessionUsage {
     pub calls: i64,
     /// Those of `calls` on a model without a price, left out of `spent_usd`.
     pub unpriced_calls: i64,
+    /// Those of `calls` on replies that ended early (#1735): in `spent_usd`,
+    /// on output counts that may be Claude Code's estimates.
+    pub estimated_calls: i64,
     /// The share of the session's prompt tokens read from the cache, 0–100.
     pub cache_hit_pct: Option<f64>,
     /// The model of the last prompt, else of the newest ledger row.
@@ -538,6 +541,7 @@ pub fn session_usage(
         spent_usd: ledger.spent_usd,
         calls: ledger.calls,
         unpriced_calls: ledger.unpriced_calls,
+        estimated_calls: ledger.estimated_calls,
         cache_hit_pct: ledger.cache_hit_pct,
         model,
         as_of,

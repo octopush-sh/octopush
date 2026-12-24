@@ -747,6 +747,9 @@ export interface SessionUsage {
   calls: number;
   /** Those of `calls` on a model without a price, left out of `spentUsd`. */
   unpricedCalls: number;
+  /** Those of `calls` on replies that ended early (stopped or broken off,
+   *  #1735): in `spentUsd`, on output counts Claude Code may have estimated. */
+  estimatedCalls?: number;
   /** Share of the session's prompt tokens read from the cache, 0–100. */
   cacheHitPct: number | null;
   /** The model of the last prompt, else of the newest ledger row. */
@@ -1245,6 +1248,9 @@ export interface SourceUsage extends UsageSlice {
   kind: "workspace" | "session" | "other";
   project: string | null;
   lastTs: string;
+  /** Calls on replies that ended early (#1735): their output counts may be
+   *  Claude Code's estimates, so `costUsd` is approximate. */
+  estimatedCalls?: number;
   surfaces: Array<{ surface: string; costUsd: number }>;
 }
 

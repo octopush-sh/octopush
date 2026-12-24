@@ -41,6 +41,19 @@
 //!   writes its row and the other adds none. The transcript doesn't carry the
 //!   canonical name: this stream leaves it on a row the ingester wrote first,
 //!   and the ingester prices an unknown model on the one it finds there.
+//!   Each try of a retried request has its own request id, so each is its
+//!   own row (#1735). A reply that broke before its headers has no request
+//!   id ([`keying`]): it is keyed `cc:client:<client request id>`, which no
+//!   transcript row can have (the transcript holds nothing of such a reply),
+//!   but only in a Claude Code session whose other replies have carried a
+//!   request id under this receiver. In a session where none has (a gateway
+//!   that sends no request id header), the transcript may know the same
+//!   reply by its message id, so the event is left to the transcripts. An
+//!   event with neither id isn't booked: it adds one to its terminal's
+//!   `otel_unbooked:<terminal id>` tally ([`unbooked`]). A reply that ended
+//!   early (`request_status` `cancelled` or `failed`) is booked
+//!   `'estimated'` when it has a price, since its output count may be Claude
+//!   Code's estimate; one without a price stays unpriced.
 //!   Its source is the one a transcript row gets: the legacy RUN session
 //!   opened on the terminal's worktree when there is one (whose live token
 //!   counters it then moves), else `cc:<session id>`. It is attributed to
@@ -69,7 +82,7 @@ use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -78,6 +91,10 @@ use std::sync::Arc;
 pub const PORT_META: &str = "otel_receiver_port";
 /// `app_meta` prefix of the per-terminal "metered by telemetry" flags.
 const SEEN_PREFIX: &str = "otel_seen:";
+/// `app_meta` prefix of the per-terminal tally of events with neither id.
+const UNBOOKED_PREFIX: &str = "otel_unbooked:";
+/// The ledger key prefix of a request known only by its client request id.
+pub const CLIENT_KEY_PREFIX: &str = "cc:client:";
 
 /// Where the user's own telemetry preference was found.
 pub const SOURCE_ENV: &str = "Octopush's environment";
@@ -525,6 +542,76 @@ pub fn price_usage(e: &UsageEvent, lookup: &mut dyn FnMut(&str) -> PriceLookup) 
     }
 }
 
+/// The most (generation, session) pairs [`KEYED_SESSIONS`] holds; past it
+/// the set starts over, which only leaves a few early-ended replies to the
+/// transcripts.
+const MAX_KEYED_SESSIONS: usize = 4096;
+
+/// Claude Code sessions, by receiver generation, whose replies have carried
+/// a request id: their responses bring request id headers, so a reply of
+/// theirs without one broke before its headers and has no transcript row.
+static KEYED_SESSIONS: std::sync::Mutex<BTreeSet<(u64, String)>> = std::sync::Mutex::new(BTreeSet::new());
+
+/// Note the sessions of `events` whose replies carry a request id.
+fn note_keyed_sessions(generation: u64, events: &[UsageEvent]) {
+    let mut set = KEYED_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+    for session in events.iter().filter(|e| e.request_id.is_some()).filter_map(|e| e.session_id.as_ref()) {
+        if set.len() >= MAX_KEYED_SESSIONS {
+            set.clear();
+        }
+        set.insert((generation, session.clone()));
+    }
+}
+
+fn session_is_keyed(generation: u64, session: &str) -> bool {
+    KEYED_SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).contains(&(generation, session.to_string()))
+}
+
+/// What an event of the receiver of `generation` is booked under.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Keying {
+    /// This ledger key.
+    Book(String),
+    /// Nothing: the transcripts may hold the same reply under a key this
+    /// event can't name (a session whose replies carry no request id).
+    LeaveToTranscripts,
+    /// Nothing: neither id. Counted in the terminal's tally.
+    Tally,
+}
+
+/// The ledger key of `e` (see the module docs): `cc:<request id>`, else
+/// `cc:client:<client request id>` in a session whose replies carry request
+/// ids under this receiver.
+pub fn keying(e: &UsageEvent, generation: u64) -> Keying {
+    if let Some(id) = &e.request_id {
+        return Keying::Book(format!("cc:{id}"));
+    }
+    match (&e.client_request_id, &e.session_id) {
+        (None, _) => Keying::Tally,
+        (Some(client), Some(session)) if session_is_keyed(generation, session) => Keying::Book(format!("{CLIENT_KEY_PREFIX}{client}")),
+        (Some(_), _) => Keying::LeaveToTranscripts,
+    }
+}
+
+/// `app_meta` key of Run terminal `terminal_id`'s tally of unbooked events.
+pub fn unbooked_key(terminal_id: &str) -> String {
+    format!("{UNBOOKED_PREFIX}{terminal_id}")
+}
+
+/// How many `api_request` events of Run terminal `terminal_id` came with
+/// neither a request id nor a client request id, so weren't booked.
+pub fn unbooked(db: &Db, terminal_id: &str) -> u64 {
+    db.meta_get(&unbooked_key(terminal_id)).ok().flatten().and_then(|n| n.parse().ok()).unwrap_or(0)
+}
+
+/// Add one to Run terminal `terminal`'s tally, for a terminal this database has.
+fn tally_unbooked(db: &Db, terminal: &str) -> AppResult<()> {
+    if db.workspace_for_terminal(terminal)?.is_none() {
+        return Ok(());
+    }
+    db.meta_set(&unbooked_key(terminal), &(unbooked(db, terminal) + 1).to_string())
+}
+
 /// Book the usage the receiver of `generation` read: one RUN row per request
 /// not already in the ledger (see the module docs). A row the transcript
 /// pass wrote first gets the canonical name it lacks, and a price if it had
@@ -532,6 +619,7 @@ pub fn price_usage(e: &UsageEvent, lookup: &mut dyn FnMut(&str) -> PriceLookup) 
 /// A receiver stopped since, or another one, books nothing. A row that can't
 /// be written is skipped and logged without its content.
 pub fn record_usage(db: &Mutex<Db>, generation: u64, events: Vec<UsageEvent>) -> usize {
+    note_keyed_sessions(generation, &events);
     // Price before taking the DB lock: `lookup_for` reads the catalog (kept
     // in memory until the file changes).
     let mut prices: HashMap<String, PriceLookup> = HashMap::new();
@@ -540,6 +628,9 @@ pub fn record_usage(db: &Mutex<Db>, generation: u64, events: Vec<UsageEvent>) ->
         .into_iter()
         .map(|e| {
             let (cost, basis) = price_usage(&e, &mut lookup);
+            // A reply that ended early is priced on output Claude Code may
+            // have estimated.
+            let basis = if e.ended_early && basis == "computed" { "estimated" } else { basis };
             (e, cost, basis)
         })
         .collect();
@@ -553,7 +644,12 @@ pub fn record_usage(db: &Mutex<Db>, generation: u64, events: Vec<UsageEvent>) ->
     let mut booked = 0usize;
     for (e, cost, basis) in priced {
         let Some(terminal) = e.terminal_id.clone() else { continue };
-        match book_one(&db, &e, &terminal, (cost, basis), now, generation, &mut lookup) {
+        let written = match keying(&e, generation) {
+            Keying::Book(key) => book_one(&db, &e, &key, &terminal, (cost, basis), now, generation, &mut lookup),
+            Keying::LeaveToTranscripts => Ok(false),
+            Keying::Tally => tally_unbooked(&db, &terminal).map(|()| false),
+        };
+        match written {
             Ok(true) => booked += 1,
             Ok(false) => {}
             Err(err) => tracing::warn!(error = %err, "a Run-cost telemetry row wasn't written"),
@@ -562,17 +658,12 @@ pub fn record_usage(db: &Mutex<Db>, generation: u64, events: Vec<UsageEvent>) ->
     booked
 }
 
-/// The ledger key of a request, the one the transcript pass gives it too.
-fn row_key(e: &UsageEvent) -> String {
-    format!("cc:{}", e.request_id)
-}
-
 /// Price the row the transcript pass wrote for this request, now that it has
 /// its canonical name, if it is unpriced: on the row's own model and counts,
 /// with this event's share of 1-hour cache writes (the ledger doesn't keep
 /// that).
-fn price_named_row(db: &Db, e: &UsageEvent, lookup: &mut dyn FnMut(&str) -> PriceLookup) -> AppResult<()> {
-    let Some(row) = db.unpriced_spend(&row_key(e))? else { return Ok(()) };
+fn price_named_row(db: &Db, key: &str, e: &UsageEvent, lookup: &mut dyn FnMut(&str) -> PriceLookup) -> AppResult<()> {
+    let Some(row) = db.unpriced_spend(key)? else { return Ok(()) };
     let count = |n: i64| n.max(0) as u64;
     let request = UsageEvent {
         model: row.model,
@@ -592,11 +683,13 @@ fn price_named_row(db: &Db, e: &UsageEvent, lookup: &mut dyn FnMut(&str) -> Pric
     db.apply_reprice(&plan).map(|_| ())
 }
 
-/// Write one event of Run terminal `terminal`, with its cost and basis;
-/// whether a row was added.
+/// Write one event of Run terminal `terminal` under ledger key `key`, with
+/// its cost and basis; whether a row was added.
+#[allow(clippy::too_many_arguments)]
 fn book_one(
     db: &Db,
     e: &UsageEvent,
+    key: &str,
     terminal: &str,
     (cost, basis): (f64, &str),
     now: DateTime<Utc>,
@@ -642,7 +735,7 @@ fn book_one(
         computed_cost_usd: Some(cost),
         cost_usd: cost,
         cost_basis: basis.to_string(),
-        idempotency_key: Some(row_key(e)),
+        idempotency_key: Some(key.to_string()),
         thread_id: None,
         origin: None,
         speed: e.speed.clone(),
@@ -652,7 +745,7 @@ fn book_one(
     // Kept beside the reported model, for the transcript pass and the
     // re-pricer to price the row on.
     let named = match &e.canonical_model {
-        Some(name) => db.fill_spend_canonical_model(&row_key(e), name)?,
+        Some(name) => db.fill_spend_canonical_model(key, name)?,
         None => false,
     };
     if added {
@@ -662,8 +755,14 @@ fn book_one(
             db.increment_session_tokens(session, e.input_tokens, e.output_tokens)?;
         }
         let _ = db.record_activity(&workspace, "run", "telemetry");
-    } else if named {
-        price_named_row(db, e, lookup)?;
+    } else {
+        if named {
+            price_named_row(db, key, e, lookup)?;
+        }
+        if e.ended_early {
+            // The transcript booked the reply first, as if its counts were exact.
+            db.mark_spend_estimated(key)?;
+        }
     }
     Ok(added)
 }
@@ -847,7 +946,9 @@ mod tests {
         UsageEvent {
             terminal_id: Some("term-1".into()),
             session_id: Some("sess-1".into()),
-            request_id: request_id.into(),
+            request_id: Some(request_id.into()),
+            client_request_id: None,
+            ended_early: false,
             ts_utc: Some(Utc::now().to_rfc3339()),
             model: model.into(),
             canonical_model: None,
@@ -989,6 +1090,139 @@ mod tests {
         assert_eq!(db.lock().meta_get(&seen_key("term-1")).unwrap(), Some(GEN.to_string()));
         assert!(with_live_generation(GEN, || metering(&db.lock(), "term-1")));
         assert!(!with_live_generation(GEN + 2, || metering(&db.lock(), "term-1")), "another receiver's flag counts for nothing");
+    }
+
+    /// The 2.1.349 export (see that fixture's README), as the receiver hands
+    /// it over for `terminal`, every time moved to now.
+    fn tries_export(terminal: &str) -> Vec<UsageEvent> {
+        let body = include_str!("../tests/fixtures/claude-code/2.1.349/otel/logs-api-request-tries.json");
+        let mut events = crate::otel_receiver::parse_logs(body.as_bytes()).unwrap();
+        for e in &mut events {
+            e.terminal_id = Some(terminal.into());
+            e.ts_utc = Some(Utc::now().to_rfc3339());
+        }
+        events
+    }
+
+    fn basis_of(db: &Mutex<Db>, key: &str) -> Option<String> {
+        rows(db).into_iter().find(|r| r.0 == key).map(|r| r.5)
+    }
+
+    #[test]
+    fn every_try_and_a_reply_stopped_before_its_headers_are_booked_and_one_with_neither_id_is_tallied() {
+        let (_file, db) = seeded();
+        assert_eq!(unbooked(&db.lock(), "term-1"), 0);
+        assert_eq!(book(&db, tries_export("term-1")), 4);
+        let keys: Vec<String> = rows(&db).into_iter().map(|r| r.0).collect();
+        assert_eq!(
+            keys,
+            [
+                "cc:req_011SAMPLE0000000000000011",
+                "cc:req_011SAMPLE0000000000000012",
+                "cc:req_011SAMPLE0000000000000013",
+                "cc:client:7d1f4b9e-0000-4000-8000-00000000c004",
+            ],
+            "each try is its own row; the stopped reply is keyed by its client request id"
+        );
+        // The two broken tries and the stopped reply are priced on output
+        // Claude Code may have estimated; the try that answered is exact.
+        let bases: Vec<String> = rows(&db).into_iter().map(|r| r.5).collect();
+        assert_eq!(bases, ["estimated", "estimated", "computed", "estimated"]);
+        assert!(rows(&db).iter().all(|r| r.4 > 0.0), "estimated rows are still priced");
+        assert_eq!(unbooked(&db.lock(), "term-1"), 1, "the reply with neither id is tallied, not booked");
+        // The exporter sending the batch again adds nothing but the tally.
+        assert_eq!(book(&db, tries_export("term-1")), 0);
+        assert_eq!(rows(&db).len(), 4);
+        assert_eq!(unbooked(&db.lock(), "term-1"), 2);
+        // A terminal this database doesn't have keeps no tally.
+        book(&db, tries_export("term-elsewhere"));
+        assert_eq!(unbooked(&db.lock(), "term-elsewhere"), 0);
+    }
+
+    #[test]
+    fn a_client_keyed_reply_is_left_to_the_transcripts_in_a_session_whose_replies_carry_no_request_id() {
+        let (_file, db) = seeded();
+        let stopped = |session: &str, client: &str| {
+            let mut e = event("unused", "claude-sonnet-5");
+            e.request_id = None;
+            e.client_request_id = Some(client.into());
+            e.session_id = Some(session.into());
+            e.ended_early = true;
+            e
+        };
+        // A gateway that sends no request id header: the transcript keys the
+        // same reply by its message id, so telemetry books none of them.
+        assert_eq!(book(&db, vec![stopped("sess-gateway", "c-1"), stopped("sess-gateway", "c-2")]), 0);
+        assert!(rows(&db).is_empty());
+        assert_eq!(unbooked(&db.lock(), "term-1"), 0, "left to the transcripts, not tallied");
+        // Without a session, it can't be told either.
+        let mut sessionless = stopped("x", "c-3");
+        sessionless.session_id = None;
+        assert_eq!(keying(&sessionless, GEN), Keying::LeaveToTranscripts);
+        // Once a reply of the session carried a request id, a reply without
+        // one broke before its headers: booked, under its own key.
+        let mut answered = event("req_g1", "claude-sonnet-5");
+        answered.session_id = Some("sess-gateway".into());
+        assert_eq!(book(&db, vec![answered, stopped("sess-gateway", "c-4")]), 2);
+        assert_eq!(keying(&stopped("sess-gateway", "c-4"), GEN), Keying::Book("cc:client:c-4".into()));
+        assert_eq!(keying(&stopped("sess-gateway", "c-4"), GEN + 2), Keying::LeaveToTranscripts, "another receiver's sessions count for nothing");
+        // A request id always wins over the client's.
+        let mut both = event("req_b", "claude-sonnet-5");
+        both.client_request_id = Some("c-5".into());
+        assert_eq!(keying(&both, GEN), Keying::Book("cc:req_b".into()));
+    }
+
+    #[test]
+    fn an_early_ended_reply_stays_estimated_whichever_source_books_it_first_and_unpriced_wins() {
+        let (_file, db) = seeded();
+        let transcript_row = |key: &str| SpendEvent {
+            ts_utc: Utc::now().to_rfc3339(),
+            surface: "run".into(),
+            project_id: Some("proj-1".into()),
+            workspace_id: Some("ws-1".into()),
+            mission_id: None,
+            source_id: Some("cc:sess-1".into()),
+            attempt: 1,
+            model_raw: "claude-sonnet-5".into(),
+            model: "claude-sonnet-5".into(),
+            input_tokens: 1000,
+            output_tokens: 200,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            provider_cost_usd: None,
+            computed_cost_usd: Some(0.01),
+            cost_usd: 0.01,
+            cost_basis: "computed".into(),
+            idempotency_key: Some(key.into()),
+            thread_id: None,
+            origin: None,
+            speed: None,
+            inference_geo: None,
+        };
+        let mut stopped = event("req_t1", "claude-sonnet-5");
+        stopped.ended_early = true;
+        // Telemetry first: the transcript's pass brings the counts up to date
+        // and keeps the mark.
+        book(&db, vec![stopped.clone()]);
+        assert!(db.lock().upsert_spend_event_by_key(&transcript_row("cc:req_t1")).is_ok());
+        assert_eq!(basis_of(&db, "cc:req_t1").as_deref(), Some("estimated"));
+        // The transcript first: telemetry adds no row but marks it.
+        assert!(db.lock().upsert_spend_event_by_key(&transcript_row("cc:req_t2")).unwrap());
+        stopped.request_id = Some("req_t2".into());
+        assert_eq!(book(&db, vec![stopped.clone()]), 0);
+        assert_eq!(basis_of(&db, "cc:req_t2").as_deref(), Some("estimated"));
+        // A whole reply stays computed.
+        assert_eq!(book(&db, vec![event("req_t3", "claude-sonnet-5")]), 1);
+        assert_eq!(basis_of(&db, "cc:req_t3").as_deref(), Some("computed"));
+        // A model without a price is unpriced, never an estimate of $0.
+        let mut unknown = event("req_t4", "sample-local-model");
+        unknown.ended_early = true;
+        book(&db, vec![unknown]);
+        assert_eq!(basis_of(&db, "cc:req_t4").as_deref(), Some("unpriced"));
+        assert!(!db.lock().mark_spend_estimated("cc:req_t4").unwrap(), "an unpriced row stays unpriced");
+        // The Companion's figures count the estimated rows.
+        let ledger = db.lock().run_session_ledger("cc:sess-1").unwrap().unwrap();
+        assert_eq!((ledger.calls, ledger.estimated_calls, ledger.unpriced_calls), (4, 2, 1));
     }
 
     #[test]
