@@ -1741,6 +1741,91 @@ pub(crate) fn drop_unsaved_transcript(mut outcome: StageOutcome, warned: bool) -
     outcome
 }
 
+// ─── A `result` holding only the end of the answer (#1766) ────────────────
+//
+// Before 2.1.352 `claude -p` could put only the last part of Claude's answer
+// in the `result` event, or nothing when the reply ended in thinking. That
+// field is the stage's artifact, so the next stage would read a fragment, or
+// the stage would read as one that lost its output (#1360). The stream still
+// carries every text block: when `result` is empty or a strict suffix of the
+// answer streamed after the stage's last tool call, the streamed answer wins.
+
+/// The Claude Code release that keeps the whole answer in `result`.
+pub const CLAUDE_FULL_RESULT_FIX: &str = "2.1.352";
+
+/// The journal line of a stage whose artifact was rebuilt from the stream.
+pub const FULL_ANSWER_KEPT: &str = "Claude Code returned only the end of this stage's answer; Octopush kept the full answer from the stream (fixed in Claude Code 2.1.352).";
+
+/// The text a Claude stage streamed after its last tool call or tool result:
+/// its final answer. Only the stage's own top-level messages count (a
+/// sub-agent's carry `parent_tool_use_id`), and never Claude Code's own
+/// `<synthetic>` error messages.
+#[derive(Debug, Default)]
+pub(crate) struct FinalAnswerWatch {
+    /// (message id, text) per text block, in stream order.
+    blocks: Vec<(Option<String>, String)>,
+}
+
+impl FinalAnswerWatch {
+    pub(crate) fn observe(&mut self, v: &Value) {
+        if v.get("parent_tool_use_id").is_some_and(|p| !p.is_null()) {
+            return;
+        }
+        let Some(message) = v.get("message") else { return };
+        let Some(content) = message.get("content").and_then(Value::as_array) else { return };
+        let is_tool = |b: &Value, suffix: &str| b.get("type").and_then(Value::as_str).is_some_and(|t| t.ends_with(suffix));
+        match v.get("type").and_then(Value::as_str) {
+            Some("user") => {
+                if content.iter().any(|b| is_tool(b, "tool_result")) {
+                    self.blocks.clear();
+                }
+            }
+            Some("assistant") => {
+                if v.get("error").is_some_and(|e| !e.is_null()) || message.get("model").and_then(Value::as_str) == Some("<synthetic>") {
+                    return;
+                }
+                let id = message.get("id").and_then(Value::as_str).map(str::to_string);
+                for b in content {
+                    if is_tool(b, "tool_use") || is_tool(b, "tool_result") {
+                        self.blocks.clear();
+                    } else if b.get("type").and_then(Value::as_str) == Some("text") {
+                        let text = b.get("text").and_then(Value::as_str).unwrap_or_default().trim();
+                        // The CLI may send a message's blocks again with it.
+                        if !text.is_empty() && !self.blocks.iter().any(|(i, t)| *i == id && t == text) {
+                            self.blocks.push((id.clone(), text.to_string()));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The final answer, its blocks a blank line apart; empty when none.
+    pub(crate) fn answer(&self) -> String {
+        self.blocks.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n\n")
+    }
+}
+
+/// The `result` line with its `result` replaced by `answer` (the streamed
+/// final answer, [`FinalAnswerWatch::answer`]), when the line is a success
+/// whose `result` is empty or a strict suffix of it; `None` otherwise — a
+/// longer `result`, or one that differs in any other way, is kept. Pure.
+pub(crate) fn full_answer_result(line: &str, answer: &str) -> Option<String> {
+    let mut v: Value = serde_json::from_str(line.trim()).ok()?;
+    if v.get("subtype").and_then(Value::as_str) != Some("success") || v.get("is_error").and_then(Value::as_bool) == Some(true)
+    {
+        return None;
+    }
+    let full = answer.trim();
+    let result = v.get("result").and_then(Value::as_str).unwrap_or_default().trim();
+    if full.len() <= result.len() || !full.ends_with(result) {
+        return None;
+    }
+    v["result"] = Value::String(full.to_string());
+    serde_json::to_string(&v).ok()
+}
+
 /// The start of the error of a Claude stage that Claude Code refused to start
 /// because the stage's settings failed validation. Since 2.1.323 `claude -p`
 /// "stops at start-up and names the invalid setting" when `--settings` that
@@ -5373,6 +5458,9 @@ impl CliRunner {
         // transcript (2.1.340+): a done stage drops its session, below.
         let transcript_warned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let transcript_warned_in_loop = std::sync::Arc::clone(&transcript_warned);
+        // The answer streamed after the stage's last tool call: the artifact
+        // when `result` holds only its end (#1766, below).
+        let final_answer = parking_lot::Mutex::new(FinalAnswerWatch::default());
         // Claude Code's own unattended retry mode, when the user turned it on
         // (#1478): a reported retry delay is waited out up to the hard cap.
         let retry_watchdog = dialect == CliDialect::Claude && stage_retry_watchdog(&ctx.workspace_path);
@@ -5380,6 +5468,7 @@ impl CliRunner {
         let on_event = |value: &Value| match dialect {
             CliDialect::Claude => {
                 sandbox_watch_in_loop.lock().observe(value);
+                final_answer.lock().observe(value);
                 if transcript_not_saved_event(value) {
                     transcript_warned_in_loop.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -5611,6 +5700,17 @@ impl CliRunner {
             }
             outcome
         };
+
+        // A Claude `result` that held only the end of the answer: the
+        // stream's whole answer is the artifact, and the journal says so.
+        let answer = final_answer.lock().answer();
+        let result_line = result_line.map(|line| match full_answer_result(&line, &answer) {
+            Some(full) => {
+                emitter.notice(FULL_ANSWER_KEPT);
+                full
+            }
+            None => line,
+        });
 
         match dialect {
             CliDialect::Codex => {

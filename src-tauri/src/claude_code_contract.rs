@@ -969,6 +969,118 @@ fn stream_json_worktree_path_refusals_name_the_fix_on_an_older_cli() {
         .any(|(v, why, _)| *v == CLAUDE_WORKTREE_PATH_REFUSAL_FIX && why.contains("tests/eval")));
 }
 
+/// Synthetic fixtures (see the 2.1.351 README) of the release before Claude
+/// Code 2.1.352, whose `result` could hold only the end of the answer (#1766).
+const FULL_RESULT_VERSION: &str = "2.1.351";
+
+const FIXTURE_PLAN: &str =
+    "## Plan\n\n1. Give the cache a size limit in `src/cache.ts`.\n2. Evict the oldest entry when it is full.";
+
+/// A fixture's result line, and the final answer its stream carried, as the
+/// live run reads them (`FinalAnswerWatch` on every event).
+fn result_and_answer(fixture: &str, events: &[Value]) -> (String, String) {
+    let mut watch = crate::orchestrator::cli_runner::FinalAnswerWatch::default();
+    for e in events {
+        watch.observe(e);
+    }
+    (serde_json::to_string(result_event(fixture, events)).unwrap(), watch.answer())
+}
+
+#[test]
+fn stream_json_result_holding_only_the_end_of_the_answer_is_rebuilt_from_the_stream() {
+    use crate::orchestrator::cli_runner::{full_answer_result, CLAUDE_FULL_RESULT_FIX, FULL_ANSWER_KEPT};
+    let rec = synthesized(FULL_RESULT_VERSION);
+    let last = "3. Add a test that fills the cache past its limit.";
+    for (rel, broken, full) in [
+        // Two text blocks around a thinking block: `result` kept the second.
+        ("stream-json/result-suffix.jsonl", last, format!("{FIXTURE_PLAN}\n\n{last}")),
+        // The reply ends in thinking: `result` is empty.
+        ("stream-json/result-empty-after-thinking.jsonl", "", FIXTURE_PLAN.to_string()),
+    ] {
+        let fx = rec.label(rel);
+        let events = rec.jsonl(rel);
+        check_stream_shape(&fx, &events);
+        let (line, answer) = result_and_answer(&fx, &events);
+        let raw = parse_cli_result(&line, true, ArtifactKind::Plan, "").unwrap();
+        assert_eq!(raw.artifact.text, broken, "[{fx}] the result the next stage would read");
+        // The text before the stage's tool call is not part of the answer.
+        assert_eq!(answer, full, "[{fx}]");
+        let rebuilt = full_answer_result(&line, &answer).unwrap_or_else(|| panic!("[{fx}] the answer wasn't rebuilt"));
+        let out = parse_cli_result(&rebuilt, true, ArtifactKind::Plan, "").unwrap();
+        assert_eq!(out.status, StageStatus::Done, "[{fx}] {:?}", out.error);
+        assert_eq!(out.artifact.text, full, "[{fx}]");
+        // Only the text changes: the session, spend and usage are the result's.
+        assert_eq!((out.session_id, out.cost_usd, out.output_tokens), (raw.session_id, raw.cost_usd, raw.output_tokens), "[{fx}]");
+    }
+    assert!(FULL_ANSWER_KEPT.contains(CLAUDE_FULL_RESULT_FIX));
+    // The fix is also the one Readiness recommends, with both of its reasons.
+    let rows: Vec<&str> = crate::agent_adapter::CLAUDE_RECOMMENDED_FIXES
+        .iter()
+        .filter(|(v, _, _)| *v == CLAUDE_FULL_RESULT_FIX)
+        .map(|(_, why, _)| *why)
+        .collect();
+    assert!(rows.iter().any(|w| w.contains("only the end of Claude's answer")), "{rows:?}");
+    assert!(rows.iter().any(|w| w.contains("resumed") && w.contains("earlier conversation")), "{rows:?}");
+}
+
+#[test]
+fn stream_json_whole_result_is_kept_as_it_is() {
+    use crate::orchestrator::cli_runner::full_answer_result;
+    let rec = synthesized(FULL_RESULT_VERSION);
+    let rel = "stream-json/result-whole.jsonl";
+    let fx = rec.label(rel);
+    let events = rec.jsonl(rel);
+    check_stream_shape(&fx, &events);
+    let (line, answer) = result_and_answer(&fx, &events);
+    assert_eq!(answer, FIXTURE_PLAN, "[{fx}]");
+    assert_eq!(full_answer_result(&line, &answer), None, "[{fx}] an equal result is kept");
+    assert_eq!(parse_cli_result(&line, true, ArtifactKind::Plan, "").unwrap().artifact.text, FIXTURE_PLAN, "[{fx}]");
+
+    // Never the streamed text when `result` is longer or differs otherwise.
+    let with = |result: &str| {
+        let mut r: Value = serde_json::from_str(&line).unwrap();
+        r["result"] = Value::String(result.into());
+        r.to_string()
+    };
+    let longer = format!("{FIXTURE_PLAN}\n\n3. One more step.");
+    assert_eq!(full_answer_result(&with(&longer), &answer), None, "[{fx}] longer");
+    assert_eq!(full_answer_result(&with("Something else entirely."), &answer), None, "[{fx}] differs");
+    assert_eq!(full_answer_result(&with("1. Give the cache"), &answer), None, "[{fx}] a prefix, not a suffix");
+    // A suffix is rebuilt; an error result never is, nor one with no answer streamed.
+    assert!(full_answer_result(&with("2. Evict the oldest entry when it is full."), &answer).is_some(), "[{fx}]");
+    let mut failed: Value = serde_json::from_str(&with("")).unwrap();
+    failed["is_error"] = Value::Bool(true);
+    failed["subtype"] = Value::String("error_during_execution".into());
+    assert_eq!(full_answer_result(&failed.to_string(), &answer), None, "[{fx}] an error");
+    assert_eq!(full_answer_result(&with(""), ""), None, "[{fx}] nothing streamed");
+}
+
+#[test]
+fn final_answer_is_the_stage_s_own_text_after_its_last_tool_call() {
+    use crate::orchestrator::cli_runner::FinalAnswerWatch;
+    let assistant = |id: &str, content: Value| {
+        serde_json::json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": id, "model": "claude-sonnet-5-5", "content": content}})
+    };
+    let mut w = FinalAnswerWatch::default();
+    w.observe(&assistant("m1", serde_json::json!([{"type": "text", "text": "Before the call."}])));
+    w.observe(&assistant("m1", serde_json::json!([{"type": "tool_use", "id": "t1", "name": "Task", "input": {}}])));
+    assert_eq!(w.answer(), "", "a tool call ends what came before");
+    // A sub-agent's words, and Claude Code's own error message, are not the stage's answer.
+    let mut sub = assistant("s1", serde_json::json!([{"type": "text", "text": "Sub-agent words."}]));
+    sub["parent_tool_use_id"] = Value::String("t1".into());
+    w.observe(&sub);
+    w.observe(&serde_json::json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": "e1", "model": "<synthetic>", "content": [{"type": "text", "text": "API Error"}]}}));
+    assert_eq!(w.answer(), "");
+    w.observe(&assistant("m2", serde_json::json!([{"type": "text", "text": "Half an answer."}])));
+    w.observe(&serde_json::json!({"type": "user", "parent_tool_use_id": null, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "done"}]}}));
+    assert_eq!(w.answer(), "", "a tool result ends what came before");
+    w.observe(&assistant("m3", serde_json::json!([{"type": "text", "text": "First part."}])));
+    // The same block sent again with its message counts once.
+    w.observe(&assistant("m3", serde_json::json!([{"type": "text", "text": "First part."}, {"type": "thinking", "thinking": ""}])));
+    w.observe(&assistant("m3", serde_json::json!([{"type": "text", "text": "Second part."}])));
+    assert_eq!(w.answer(), "First part.\n\nSecond part.");
+}
+
 #[test]
 fn recorded_failures_are_never_read_as_refused_settings() {
     use crate::orchestrator::cli_runner::is_settings_refused;
@@ -1007,7 +1119,7 @@ fn recorded_results_without_a_terminal_reason_are_never_read_as_deferred() {
 #[test]
 fn synthetic_fixture_directories_are_not_recordings() {
     let names: Vec<String> = recordings().into_iter().map(|r| r.version).collect();
-    for v in [DEFERRED_VERSION, SUBAGENT_MODEL_VERSION, MODEL_PRICING_VERSION, MANAGED_EFFORT_VERSION] {
+    for v in [DEFERRED_VERSION, SUBAGENT_MODEL_VERSION, MODEL_PRICING_VERSION, MANAGED_EFFORT_VERSION, FULL_RESULT_VERSION] {
         assert!(!names.iter().any(|n| n == v), "{names:?}");
         assert_eq!(synthesized(v).version, v);
     }
