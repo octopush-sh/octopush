@@ -7,6 +7,7 @@ import { useFirstBuildOnItsOwn } from "../stores/firstBuildStore";
 import { sandboxOnBody } from "../lib/shareWithMissions";
 import { Button, FOCUS_RING, ICON_BUTTON_CLASS } from "./controls/Button";
 import { DIALOG_ACTIONS, DIALOG_SHEET, DIALOG_TEXT, DIALOG_TITLE } from "../lib/sheetStyles";
+import { errorText } from "../lib/statusReport";
 
 /** The Shield's titles, one per state. Pure copy, so it is tested. */
 export const SANDBOX_TITLES = {
@@ -111,7 +112,7 @@ export function HeaderSandbox({ missionId, execIsolation, gitIsolation }: Props)
           : { level: "info", title: "Sandbox off", body: "From the next Talk turn or stage, this mission's agents can write outside the workspace." },
       );
     } catch (e) {
-      pushToast({ level: "error", title: "Couldn't change the sandbox", body: String(e).split("\n")[0] });
+      pushToast({ level: "error", title: "Couldn't change the sandbox", body: errorText(e) });
     } finally {
       setBusy(false);
     }

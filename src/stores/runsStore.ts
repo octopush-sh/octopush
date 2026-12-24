@@ -21,6 +21,7 @@ import { gateKey, nextStages, withGuidance, withoutGuidance, type GateComment } 
 import { useGateCommentsStore } from "./gateCommentsStore";
 import { useFirstBuildStore } from "./firstBuildStore";
 import { firstBuildOnItsOwn } from "../lib/firstBuild";
+import { errorText, firstLineOf } from "../lib/statusReport";
 
 /** One `run://context` reading as the store keeps it (#895): the tokens
  *  and window, with where Claude Code will compact the stage when that is
@@ -259,7 +260,7 @@ interface RunsState {
 /** A decision the backend refused (the stage was decided elsewhere, or a
  *  sibling is still at work), said calmly. */
 export function toastRefusal(e: unknown): void {
-  pushToast({ level: "info", title: "Nothing changed", body: String(e).split("\n")[0] });
+  pushToast({ level: "info", title: "Nothing changed", body: errorText(e) });
 }
 
 function replaceRunInList(list: Run[], run: Run): Run[] {
@@ -378,7 +379,7 @@ async function approveGate(get: () => RunsState, runId: string, stageId: string,
         pushToast({
           level: "info",
           title: `Your comments are still on ${labelForRole(stage.role)}`,
-          body: `They couldn't be taken out of its instructions: ${String(e).split("\n")[0]}`,
+          body: `They couldn't be taken out of its instructions: ${errorText(e)}`,
         });
       }
     }
@@ -403,7 +404,7 @@ async function approveGate(get: () => RunsState, runId: string, stageId: string,
       pushToast({
         level: "info",
         title: "Not approved yet",
-        body: `Your comments couldn't reach ${labelForRole(next.role)}: ${String(e).split("\n")[0]}`,
+        body: `Your comments couldn't reach ${labelForRole(next.role)}: ${errorText(e)}`,
       });
       await takeBack();
       await get().refreshDetail(runId);
@@ -647,7 +648,6 @@ export const useRunsStore = create<RunsState>((set, get) => ({
   },
 
   beginFirstBuild: async (workspaceId, pipelineId, task, stageOverrides, stageSubstrates, budgetUsd) => {
-    const reason = (e: unknown) => (e instanceof Error ? e.message : String(e)).split("\n")[0].replace(/^other: /, "");
     if (beginningWs.has(workspaceId)) return { started: false, reason: "A run is already being started here." };
     beginningWs.add(workspaceId);
     try {
@@ -655,7 +655,7 @@ export const useRunsStore = create<RunsState>((set, get) => ({
       try {
         runId = await ipc.createRun(workspaceId, pipelineId, task, undefined, undefined, stageOverrides, stageSubstrates, "first_build");
       } catch (e) {
-        return { started: false, reason: reason(e) };
+        return { started: false, reason: errorText(e) };
       }
       try {
         await ipc.startRun(runId, budgetUsd);
@@ -666,7 +666,7 @@ export const useRunsStore = create<RunsState>((set, get) => ({
           useUpgradeStore.getState().show(upgrade);
           return { started: false, reason: null };
         }
-        return { started: false, reason: reason(e) };
+        return { started: false, reason: errorText(e) };
       }
       set((s) => ({ activeRunIdByWs: { ...s.activeRunIdByWs, [workspaceId]: runId } }));
       const { useFirstRunStore } = await import("./firstRunStore");
@@ -698,7 +698,7 @@ export const useRunsStore = create<RunsState>((set, get) => ({
         pushToast({
           level: "error",
           title: "Couldn't start the run",
-          body: String(e).split("\n")[0],
+          body: errorText(e),
         });
         return;
       }
@@ -761,7 +761,8 @@ export const useRunsStore = create<RunsState>((set, get) => ({
         pushToast({
           level: "info",
           title: "Nothing changed",
-          body: `${error.split("\n")[0].replace(/[.\s]+$/, "")}. Your comments are still on the gate.`,
+          body: `${firstLineOf(error).replace(/[.\s]+$/, "")}. Your comments are still on the gate.`,
+          detail: error,
         }),
     );
   },
@@ -785,7 +786,7 @@ export const useRunsStore = create<RunsState>((set, get) => ({
     try {
       await ipc.raiseRunBudget(runId, budgetUsd);
     } catch (e) {
-      pushToast({ level: "info", title: "The budget stays as it was", body: (e instanceof Error ? e.message : String(e)).split("\n")[0].replace(/^other: /, "") });
+      pushToast({ level: "info", title: "The budget stays as it was", body: errorText(e) });
       return false;
     } finally {
       await get().refreshDetail(runId).catch(() => {});
@@ -797,7 +798,7 @@ export const useRunsStore = create<RunsState>((set, get) => ({
     try {
       await ipc.endFirstBuild(runId);
     } catch (e) {
-      pushToast({ level: "error", title: "Couldn't take it step by step", body: String(e).split("\n")[0] });
+      pushToast({ level: "error", title: "Couldn't take it step by step", body: errorText(e) });
     }
     await get().refreshDetail(runId);
   },

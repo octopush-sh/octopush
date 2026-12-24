@@ -177,14 +177,16 @@ function StageCard({
   // waiting state lives (the focus pane keeps only its Player).
   const verdict = s.status === "done" ? lastNotice(entries) : "";
   const activity = running ? lastActivity(entries) : "";
-  const live: { node: React.ReactNode; cls: string; tour?: string } = cut
+  // The card is a button, whose text can't be selected: a verdict it cuts is
+  // whole in the tooltip, and in the journal the card opens (#1898).
+  const live: { node: React.ReactNode; cls: string; tour?: string; title?: string } = cut
     ? { node: "the run ended at this stage", cls: "text-octo-mute" }
     : running
     ? activity
       ? { node: activity, cls: "text-octo-sage" }
       : { node: "waiting for first tool call", cls: "text-octo-mute", tour: tourId("direct-stage-waiting") }
     : verdict
-      ? { node: verdict, cls: "text-octo-verdigris" }
+      ? { node: verdict, cls: "text-octo-verdigris", title: verdict }
       : { node: <MetaTokens stage={s} />, cls: "text-octo-mute" };
   // Calls Claude Code refused ride the at-rest line in amber, after the
   // verdict or tokens — a fact to check, not a gate (no brass).
@@ -294,6 +296,7 @@ function StageCard({
           <span
             key={`${s.status}-${cut}-live`}
             data-tour={live.tour}
+            title={live.title}
             className={`octo-fade-in block h-4 truncate font-mono text-[10.5px] leading-4 ${live.cls}`}
           >
             {refused > 0 ? (

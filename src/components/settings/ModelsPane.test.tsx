@@ -1,6 +1,6 @@
 /** Settings › Models — brass marks the selection only; the add actions are ghost buttons. */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 // `stored`, when set, replaces the catalog listProviders returns.
 const { detect, stored, gpt4o, saveProviders, cliVersion } = vi.hoisted(() => ({
@@ -39,6 +39,30 @@ const { ModelsPane, providerKeyState, PROVIDER_KEY_DOT, clearRefusedOnNewKey } =
 type ProviderConfig = import("../../lib/types").ProviderConfig;
 const { useConnectionStore } = await import("../../stores/connectionStore");
 const { ipc } = await import("../../lib/ipc");
+
+describe("ModelsPane — a pricing refresh that failed (#1898)", () => {
+  it("stays to be read and copied, until the next refresh; a success still leaves", async () => {
+    const refresh = vi.fn().mockRejectedValueOnce("other: no answer from the price list\nconnection reset").mockResolvedValue({ modelsUpdated: 3, modelsTotal: 5, fetchedAt: "2026-12-22T13:00:00Z" });
+    Object.assign(ipc, { refreshPricing: refresh });
+    render(<ModelsPane />);
+    const button = await screen.findByRole("button", { name: "Refresh pricing" });
+    vi.useFakeTimers();
+    try {
+      await act(async () => fireEvent.click(button));
+      expect(screen.getByText(/^Refresh failed: no answer from the price list\s+connection reset$/)).toHaveClass("octo-selectable");
+      expect(screen.getByRole("button", { name: "Copy this error" })).toBeInTheDocument();
+      act(() => vi.advanceTimersByTime(60_000));
+      expect(screen.getByText(/^Refresh failed: no answer from the price list\s+connection reset$/)).toBeInTheDocument();
+      await act(async () => fireEvent.click(button));
+      expect(screen.getByText("Updated 3 of 5")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Copy this error" })).toBeNull();
+      act(() => vi.advanceTimersByTime(5000));
+      expect(screen.queryByText("Updated 3 of 5")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe("ModelsPane — brass budget", () => {
   it("renders the add actions as sans ghost buttons, and the selected provider as the raised line with no brass", async () => {

@@ -5,6 +5,8 @@ import type { GhIssue } from "../lib/types";
 import { ModalShell } from "./ModalShell";
 import { SheetHead, SheetTitle } from "./controls/Sheet";
 import { SHEET_FRAME } from "../lib/sheetStyles";
+import { StatusLine } from "./StatusLine";
+import { errorText, reportTime, statusReport } from "../lib/statusReport";
 
 /** Pick an open GitHub issue for the "Ship it" flow. Preflights readiness
  *  FIRST — the crew's `pull_request` stage needs a github.com origin and an
@@ -46,7 +48,7 @@ export function GithubIssuePicker({
         const issues = await ipc.listGithubIssues(workspacePath);
         if (!cancelled) setState({ kind: "ready", issues });
       } catch (e) {
-        if (!cancelled) setState({ kind: "error", message: String(e).split("\n")[0] });
+        if (!cancelled) setState({ kind: "error", message: errorText(e) });
       }
     })();
     return () => {
@@ -96,7 +98,13 @@ export function GithubIssuePicker({
         )}
 
         {state.kind === "error" && (
-          <p className="px-5 py-10 text-center font-mono text-[11.5px] text-octo-mute">{state.message}</p>
+          <StatusLine
+            text={state.message}
+            lines={6}
+            copy={() => statusReport(state.message, [["Where", "GitHub issues"], ["Time", reportTime(Date.now())]])}
+            box="justify-center px-5 py-10"
+            className="font-mono text-[11.5px] leading-[1.5] text-octo-mute"
+          />
         )}
 
         {state.kind === "ready" && (

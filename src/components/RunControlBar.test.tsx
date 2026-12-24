@@ -700,6 +700,37 @@ describe("RunControlBar — the decision card (Atelier, refined, #1352 PR 8)", (
     expect(alert.contains(screen.getByRole("button", { name: /^Re-run · 55 turns$/ }))).toBe(false);
   });
 
+  it("a halt's sentence can be opened whole and copied, and its buttons are not announced (#1898)", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    const error = "npm error code ERESOLVE\n— stderr —\nnpm error peer sample-widget";
+    render(
+      <RunControlBar run={run("paused")} blockedStage={stage({ status: "failed", error, finishedAt: "2026-12-22T13:00:00Z" })} loopTargetRole={null} loopState={null} {...handlers()} />,
+    );
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("Code review npm error code ERESOLVE");
+    expect(within(alert).queryByRole("button")).toBeNull();
+    expect(within(alert).getByText(/ERESOLVE/)).toHaveClass("octo-selectable");
+    // The whole error, for "why this halted", can be selected too.
+    expect(screen.getByText((_, el) => el?.tagName === "PRE" && el.textContent === error)).toHaveClass("octo-selectable");
+    fireEvent.click(screen.getByRole("button", { name: "Copy this error" }));
+    expect(writeText.mock.calls[0][0]).toMatch(
+      /^npm error code ERESOLVE\n— stderr —\nnpm error peer sample-widget\n\nRun: t\nStage: Code review\nModel: m\nTime: 2026-12-2\d /,
+    );
+  });
+
+  it("a First build's halt shows its error the same way, outside the alert's buttons (#1898)", () => {
+    const firstBuild = { projectFiles: 3, onStepByStep: vi.fn(), onOpenFolder: vi.fn() };
+    render(
+      <RunControlBar run={run("paused")} firstBuild={firstBuild} blockedStage={stage({ status: "failed", error: "boom\nsecond line" })} loopTargetRole={null} loopState={null} {...handlers()} />,
+    );
+    const alert = screen.getByRole("alert");
+    expect(alert).not.toHaveTextContent("second line");
+    expect(within(alert).queryByRole("button")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Whole message" }));
+    expect(alert).toHaveTextContent("second line");
+  });
+
   it("a gate is no alert at all", () => {
     const h = handlers();
     render(<RunControlBar run={run("paused")} blockedStage={stage({})} loopTargetRole={null} loopState={null} {...h} />);

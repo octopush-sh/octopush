@@ -5,12 +5,16 @@ import { useShallow } from "zustand/react/shallow";
 import { useChatStore } from "../../stores/chatStore";
 import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { listedProcesses, useBackgroundProcessStore, workspaceProcesses } from "../../stores/backgroundProcessStore";
+import { StatusLine } from "../StatusLine";
+import { reportTime, statusReport } from "../../lib/statusReport";
 import { AgentMark, BackgroundProcessRow, STOP_BUTTON } from "./BackgroundProcessRow";
 import { TerminalView } from "./TerminalView";
 
 interface Props {
   workspaceId: string;
 }
+
+const LIST_FAILED = "The agent's background processes couldn't be listed.";
 
 /** Seconds since the epoch, ticking every `everyMs` while `active`. */
 function useNowSecs(active: boolean, everyMs = 30_000): number {
@@ -67,11 +71,9 @@ export function LiveProcessPanel({ workspaceId }: Props) {
     <div className="mx-auto w-full max-w-[752px] shrink-0 px-4 pt-2">
     <div data-tour="talk-process-panel" className="octo-rise-in overflow-hidden rounded-card border border-octo-hairline-soft bg-octo-panel shadow-[var(--lift-soft)]">
       {notice && (
-        <div key={notice.n} role="status" data-tour="talk-process-notice" className="octo-fade-in flex items-center gap-2 px-3 py-1">
-          <Info size={12} className="shrink-0 text-octo-sage" aria-hidden />
-          <span className="min-w-0 flex-1 truncate text-[12px] text-octo-sage" title={notice.text}>
-            {notice.text}
-          </span>
+        <div key={notice.n} data-tour="talk-process-notice" className="octo-fade-in flex items-start gap-2 px-3 py-1">
+          <Info size={12} className="mt-[3px] shrink-0 text-octo-sage" aria-hidden />
+          <StatusLine role="status" text={notice.text} box="flex-1" className="text-[12px] leading-[1.5] text-octo-sage" />
           <button
             type="button"
             onClick={() => dismissNotice(workspaceId)}
@@ -84,10 +86,20 @@ export function LiveProcessPanel({ workspaceId }: Props) {
         </div>
       )}
       {loadError && (
-        <div role="alert" className="octo-fade-in flex items-center gap-2 px-3 py-1">
-          <span className="min-w-0 flex-1 truncate text-[12px] text-octo-rouge" title={loadError}>
-            The agent's background processes couldn't be listed.
-          </span>
+        <div className="octo-fade-in flex items-start gap-2 px-3 py-1">
+          {/* What went wrong is under the sentence, once it is opened. */}
+          <StatusLine
+            role="alert"
+            text={`${LIST_FAILED}\n${loadError}`}
+            copy={() =>
+              statusReport(`${LIST_FAILED}\n${loadError}`, [
+                ["Workspace", workspaceName],
+                ["Time", reportTime(Date.now())],
+              ])
+            }
+            box="flex-1 pt-[5px]"
+            className="text-[12px] leading-[1.5] text-octo-rouge"
+          />
           <button
             type="button"
             onClick={() => void loadWorkspace(workspaceId)}

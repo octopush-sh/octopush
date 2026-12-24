@@ -6054,8 +6054,7 @@ pub async fn retarget_pull_request(workspace_path: String, number: u64, base: St
         .map_err(|e| AppError::Other(format!("GitHub CLI not available: {e}")))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let snippet: String = stderr.trim().chars().take(300).collect();
-        return Err(AppError::Other(format!("gh pr edit failed: {snippet}")));
+        return Err(AppError::Other(format!("gh pr edit failed: {}", crate::error::kept_output(&stderr))));
     }
     Ok(())
 }
@@ -8315,7 +8314,7 @@ pub async fn list_prs(path: String) -> AppResult<Vec<crate::github::PrInfo>> {
 
 /// Run a `gh …` invocation in the user's login shell (PATH + keychain behave
 /// like a terminal) and return stdout, mapping any failure to a friendly
-/// "GitHub CLI not available" error with a short stderr snippet. Shared by
+/// "GitHub CLI not available" error with what `gh` printed. Shared by
 /// `list_prs`-style callers so the spawn/status/snippet block lives once.
 async fn run_gh_in(path: &str, gh_cmd: &str) -> AppResult<String> {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
@@ -8328,8 +8327,7 @@ async fn run_gh_in(path: &str, gh_cmd: &str) -> AppResult<String> {
         .map_err(|e| AppError::Other(format!("GitHub CLI not available: {e}")))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let snippet: String = stderr.trim().chars().take(200).collect();
-        return Err(AppError::Other(format!("GitHub CLI not available: {snippet}")));
+        return Err(AppError::Other(format!("GitHub CLI not available: {}", crate::error::kept_output(&stderr))));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
@@ -8506,8 +8504,7 @@ pub async fn create_pull_request_in(
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let snippet: String = stderr.trim().chars().take(300).collect();
-        return Err(AppError::Other(format!("gh pr create failed: {snippet}")));
+        return Err(AppError::Other(format!("gh pr create failed: {}", crate::error::kept_output(&stderr))));
     }
     let mut pr = crate::github::pr_from_create_output(&stdout, &title, draft).ok_or_else(|| {
         AppError::Other("gh pr create finished but printed no pull request URL".into())

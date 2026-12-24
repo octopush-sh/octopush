@@ -6,6 +6,7 @@ import { useWorkspaceStore } from "./workspaceStore";
 import { useRailGroupUi } from "./railGroupUiStore";
 import { beginMembershipChange } from "../lib/membershipGuard";
 import type { Group, GroupScope, ProjectInfo, TintName, Workspace } from "../lib/types";
+import { errorText } from "../lib/statusReport";
 
 /** Rail groups: named, optionally tinted, one-level containers for projects
  *  (`project` scope) or for one project's workspaces (`workspace` scope).
@@ -76,7 +77,7 @@ export function sortGroups(groups: Group[]): Group[] {
 const isSibling = (a: Group, b: Group) => a.scope === b.scope && a.projectId === b.projectId;
 
 function refused(title: string, e: unknown) {
-  const body = (e instanceof Error ? e.message : String(e)).replace(/^other: /, "").split("\n")[0];
+  const body = errorText(e);
   pushToast({ level: "error", title, body });
 }
 

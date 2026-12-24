@@ -9690,11 +9690,11 @@ mod orchestrator_tests {
         let cmd = "echo 'checking…' >&2; echo 'deploy-if-ready: step one' >&2; echo 'gh: command not found' >&2; exit 2";
         match evaluate_condition(cmd, &dir, Duration::from_secs(5)).await {
             ConditionEval::Error(msg) => {
-                assert_eq!(msg, "exit 2 · deploy-if-ready: step one · gh: command not found");
-                assert_eq!(
-                    SkipReason::ConditionError(msg).label(),
-                    "condition error: exit 2 · deploy-if-ready: step one · gh: command not found",
-                );
+                // The first line, then all it printed (#1898): the line leaves
+                // "checking…" out.
+                let whole = "exit 2 · deploy-if-ready: step one · gh: command not found\nchecking…\ndeploy-if-ready: step one\ngh: command not found";
+                assert_eq!(msg, whole);
+                assert_eq!(SkipReason::ConditionError(msg).label(), format!("condition error: {whole}"));
             }
             other => panic!("exit 2 must be an error, got {other:?}"),
         }
@@ -9718,13 +9718,60 @@ mod orchestrator_tests {
         assert_eq!(classify_condition_exit(Some(0), "noise"), ConditionEval::Met);
         assert_eq!(classify_condition_exit(Some(1), "noise"), ConditionEval::NotMet);
         assert_eq!(classify_condition_exit(Some(2), ""), ConditionEval::Error("exit 2".into()));
-        assert_eq!(classify_condition_exit(Some(2), "a\n\nb\nc\n"), ConditionEval::Error("exit 2 · b · c".into()));
+        assert_eq!(classify_condition_exit(Some(2), "b\nc\n"), ConditionEval::Error("exit 2 · b · c".into()));
         assert_eq!(classify_condition_exit(None, "x"), ConditionEval::Error("killed by a signal · x".into()));
+        // What the first line leaves out follows it, whole (#1898): earlier
+        // lines, and the end of a line it cut.
+        assert_eq!(classify_condition_exit(Some(2), "a\n\nb\nc\n"), ConditionEval::Error("exit 2 · b · c\na\n\nb\nc".into()));
         let long = "e".repeat(500);
+        match classify_condition_exit(Some(2), &long) {
+            ConditionEval::Error(msg) => assert_eq!(msg.split_once('\n').map(|(_, rest)| rest), Some(long.as_str())),
+            other => panic!("expected an error, got {other:?}"),
+        }
         let tail = stderr_tail(&long);
         assert_eq!(tail.chars().count(), 160);
         assert!(tail.ends_with('…'));
         assert_eq!(stderr_tail("  \n"), "");
+    }
+
+    /// What a routine's failed command printed is kept without its secrets
+    /// (#1898): a setup script under `set -x` prints what it exports, on the
+    /// first line too, and a colour code or a cut must not hide a token's shape.
+    #[test]
+    fn routine_failure_report_redacts_what_the_command_printed() {
+        use crate::routines::classify_setup_exit;
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        let (head, rest) = token.split_at(8);
+        let shown = |stderr: &str| classify_setup_exit(Some(1), stderr).unwrap_err();
+        for stderr in [
+            format!("+ export SAMPLE_TOKEN={token}\n+ npm ci\nnpm error 403"),
+            format!("npm error 403 for {token}"),
+            format!("\u{1b}[31m{head}\u{1b}[1m{rest}\u{1b}[0m\nstep\nnpm error 403"),
+            // On the cut of the first line, and on the cut of what is kept.
+            format!("{}{token}{}", "e ".repeat(65), " e".repeat(40)),
+            format!("{token}{}", " e".repeat(1_990)),
+            // On the cut of what is read, with a progress bar after it.
+            format!("{token}{}\nnpm error 403", "\r 10% ".repeat(64 * 1024 / 6 - 4)),
+        ] {
+            let report = shown(&stderr);
+            let part = (0..=token.len() - 12).find(|i| report.contains(&token[*i..*i + 12]));
+            assert_eq!(part, None, "{report}");
+            assert!(report.contains("npm error 403") || report.contains(" e e e"), "{report}");
+        }
+        // Ordinary output is left as it is.
+        assert_eq!(shown("a\n  b\n\tc"), "exit 1 · b · c\na\n  b\n\tc");
+    }
+
+    /// It is kept as a terminal would leave it (#1898): the last draw of a
+    /// progress bar, and no colour code or control character.
+    #[test]
+    fn routine_failure_report_drops_colours_and_redraws() {
+        use crate::routines::classify_setup_exit;
+        let stderr = "\u{1b}[2K\r 10%\r 60%\rdone 100%\r\u{1b}[K\r\n\u{1b}[31merror\u{1b}[39m: no lockfile\u{8}\u{7}\r\nsecond\nthird";
+        let report = classify_setup_exit(Some(1), stderr).unwrap_err();
+        assert_eq!(report, "exit 1 · second · third\ndone 100%\nerror: no lockfile\nsecond\nthird");
+        // Only a redraw: nothing to say but the exit.
+        assert_eq!(classify_setup_exit(Some(1), "\u{1b}[?25l\r\u{1b}[K"), Err("exit 1".to_string()));
     }
 
     /// A fresh routine worktree's setup script: exit 0 passes, anything else is
@@ -11360,6 +11407,11 @@ mod orchestrator_tests {
     #[test]
     fn skip_reason_launch_refused_carries_the_real_reason() {
         use crate::routines::{FireOutcome, SkipReason};
+        // A workspace that was kept is said on the first line, the one the
+        // row shows, never after what the command printed (#1898).
+        let kept = SkipReason::WorkspaceKept(Box::new(SkipReason::SetupFailed("exit 1 · c\nb\nc".into())));
+        assert_eq!(kept.label(), "setup failed: exit 1 · c · workspace kept: it has a run\nb\nc");
+
         let reason = SkipReason::LaunchRefused("monthly quota reached".into());
         assert_eq!(reason.label(), "monthly quota reached");
         assert_ne!(reason.label(), SkipReason::Busy.label(), "not mislabelled busy");
