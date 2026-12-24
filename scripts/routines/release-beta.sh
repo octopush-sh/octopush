@@ -50,7 +50,9 @@ REPO="${OCTOPUSH_ROUTINE_REPO:-$(cd "$ROOT" && this_repo)}"
 OWNER="${REPO%%/*}"
 CI_TIMEOUT="${OCTOPUSH_RELEASE_CI_TIMEOUT:-2700}"   # seconds (45 min)
 CI_POLL="${OCTOPUSH_RELEASE_CI_POLL:-30}"           # seconds
-CI_STARVED_RETRIES="${OCTOPUSH_RELEASE_CI_STARVED_RETRIES:-3}"   # re-runs of a CI that only lost its runner
+# Re-runs a wait asks for itself when a CI only lost its runner. rerun-starved.yml
+# asks too: whichever is first, the run stops at STARVED_MAX_ATTEMPTS in all (lib.sh).
+CI_STARVED_RETRIES="${OCTOPUSH_RELEASE_CI_STARVED_RETRIES:-$((STARVED_MAX_ATTEMPTS - 1))}"
 # Times the release is cut again because main moved while CI ran on it (then it stops).
 # Direct merges only: through a merge queue nothing is cut again.
 RECUTS="${OCTOPUSH_RELEASE_RECUTS:-1}"
@@ -127,26 +129,30 @@ release_in_progress() {
     --jq '[.workflow_runs[] | select(.status != "completed")] | length'
 }
 
-# Main's CI for `sha` once it settles: waits while it runs (up to
-# MAIN_CI_WAIT) and re-runs a run that only lost its macOS runner. Prints
-# success | failure | pending | none; returns non-zero only on a gh error.
+# Main's CI for `sha` once it settles: waits while it runs, or can't be read
+# (up to MAIN_CI_WAIT in all, re-runs included), and re-runs a run that only
+# lost its macOS runner. Prints success | failure | pending | none | starved (no
+# more re-runs); returns non-zero only when GitHub still can't be read at the end.
 main_ci_settled() {
-  local sha="$1" ci starved retries=0 start=$SECONDS
+  local sha="$1" verdict ci id attempt rc retries=0 start=$SECONDS
   while :; do
-    ci="$(ci_status_for "$REPO" "$sha")" || return 1
+    verdict="$(ci_verdict_for "$REPO" "$sha")" || verdict=unreadable
+    read -r ci id attempt <<< "$verdict"
     case "$ci" in
-      success) echo success; return 0 ;;
-      failure)
-        starved="$(ci_starved_run_for "$REPO" "$sha" || true)"
-        if [[ -n "$starved" && "$retries" -lt "$CI_STARVED_RETRIES" ]]; then
-          retries=$((retries + 1))
-          echo "main's CI run $starved only lost its runner — re-running it ($retries)" >&2
-          gh api -X POST "repos/$REPO/actions/runs/$starved/rerun-failed-jobs" >/dev/null || { echo failure; return 0; }
-        else
-          echo failure; return 0
-        fi ;;
+      success|failure) echo "$ci"; return 0 ;;
+      starved)
+        if [[ "$retries" -ge "$CI_STARVED_RETRIES" ]]; then echo starved; return 0; fi
+        echo "main's CI run $id only lost its runner — re-running it ($((retries + 1)))" >&2
+        rerun_starved_run "$REPO" "$id" "$attempt" && rc=0 || rc=$?
+        case "$rc" in
+          0) retries=$((retries + 1)); ci=pending ;;
+          1) echo starved; return 0 ;;
+        esac ;;
     esac
-    if (( SECONDS - start >= MAIN_CI_WAIT )); then echo "$ci"; return 0; fi
+    if (( SECONDS - start >= MAIN_CI_WAIT )); then
+      [[ "$ci" != unreadable ]] || return 1
+      echo "$ci"; return 0
+    fi
     sleep "$CI_POLL"
   done
 }
@@ -216,31 +222,54 @@ No tag was pushed. Closing this PR; the next run starts over (\`bash scripts/rou
   exit 2
 }
 
-wait_for_ci() {
-  local sha="$1" waited=0 ci starved retries=0
+# Wait for CI on a commit; with a branch, only its runs there count. Returns 0
+# green, 1 red, 2 no verdict: time ran out, or GitHub had no runner for it
+# (CI_WHY says which). Every look is at one attempt of one run (lib.sh
+# ci_verdict_for), so a re-run landing meanwhile is never read as a failure, and
+# what can't be read is looked at again, until time runs out. Each attempt gets
+# the full CI_TIMEOUT, whoever asked for it: this wait, or somebody else between
+# two looks (rerun-starved.yml), which shows as the run's attempt going up.
+CI_WHY=""
+await_ci() { # <sha> [branch]
+  local sha="$1" branch="${2:-}" verdict ci id attempt rc seen="" last=0 waited=0 retries=0
   while :; do
-    ci="$(ci_status_for "$REPO" "$sha" || echo error)"
+    verdict="$(ci_verdict_for "$REPO" "$sha" "$branch")" || verdict=unreadable
+    read -r ci id attempt <<< "$verdict"
+    if [[ -n "$id" ]]; then
+      if [[ "$id" == "$seen" && "$attempt" -gt "$last" ]]; then waited=0; fi
+      seen="$id"; last="$attempt"
+    fi
     case "$ci" in
-      success) echo "CI green on $sha"; return 0 ;;
-      failure)
+      success) return 0 ;;
+      failure) return 1 ;;
+      starved)
         # A job GitHub never gave a runner (macOS capacity) is not a test
-        # failure: re-run it, a few times, instead of abandoning the release.
-        starved="$(ci_starved_run_for "$REPO" "$sha" || true)"
-        if [[ -n "$starved" && "$retries" -lt "$CI_STARVED_RETRIES" ]]; then
-          retries=$((retries + 1))
-          echo "CI run $starved only had cancelled jobs (no runner) — re-running them ($retries)"
-          gh api -X POST "repos/$REPO/actions/runs/$starved/rerun-failed-jobs" >/dev/null || fail "could not re-run CI run $starved"
-          waited=0   # each re-run gets the full CI timeout
-          sleep "$CI_POLL"; continue
-        else
-          fail "CI failed on the release PR (head $sha)"
-        fi ;;
-      pending|none|error) ;;
-      *) fail "unexpected CI status '$ci'" ;;
+        # failure: re-run it instead of giving up the release.
+        if [[ "$retries" -ge "$CI_STARVED_RETRIES" ]]; then
+          CI_WHY="CI run $id only lost its runner, and $retries re-run(s) didn't find one"; return 2
+        fi
+        echo "CI run $id only lost its runner — re-running it ($((retries + 1)))"
+        rerun_starved_run "$REPO" "$id" "$attempt" && rc=0 || rc=$?
+        case "$rc" in
+          0) retries=$((retries + 1)); waited=0; sleep "$CI_POLL"; continue ;;
+          1) CI_WHY="CI run $id never got a runner in $attempt attempts"; return 2 ;;
+        esac ;;
     esac
-    if [[ "$waited" -ge "$CI_TIMEOUT" ]]; then fail "CI did not finish within $((CI_TIMEOUT / 60)) min (last: $ci)"; fi
+    if [[ "$waited" -ge "$CI_TIMEOUT" ]]; then CI_WHY="CI did not finish within $((CI_TIMEOUT / 60)) min (last: $ci)"; return 2; fi
+    # `land`'s budget: no verdict rather than a step killed mid-way (the next run verifies it).
+    if (( VERIFY_DEADLINE > 0 && SECONDS >= VERIFY_DEADLINE )); then CI_WHY="out of time waiting for CI on ${branch:-$sha}"; return 2; fi
     sleep "$CI_POLL"; waited=$((waited + CI_POLL))
   done
+}
+
+wait_for_ci() { # <release PR's head>
+  local rc
+  await_ci "$1" && rc=0 || rc=$?
+  case "$rc" in
+    0) echo "CI green on $1" ;;
+    1) fail "CI failed on the release PR (head $1)" ;;
+    *) fail "$CI_WHY" ;;
+  esac
 }
 
 tag_and_push() {
@@ -442,45 +471,14 @@ release_merge() { # <next> <since>
 # waited for. Only runs on that branch count. Returns 0 green, 1 red, 2 no
 # verdict (timeout, or only lost runners after the re-runs: "retry", not red).
 verify_merge() {
-  local version="$1" merge="$2" ref="release-check/v$1" ci starved retries=0 waited=0 rc
+  local version="$1" merge="$2" ref="release-check/v$1" rc
   g "${PUSH_AUTH[@]}" push --quiet --force origin "$merge:refs/heads/$ref" || { echo "could not push $ref" >&2; return 2; }
   gh api -X POST "repos/$REPO/actions/workflows/ci.yml/dispatches" -f ref="$ref" >/dev/null || { echo "could not start CI on $ref" >&2; return 2; }
   echo "CI started on $ref ($merge)"
-  while :; do
-    ci="$(ci_status_on_ref "$REPO" "$merge" "$ref" || echo error)"
-    case "$ci" in
-      success) rc=0; break ;;
-      failure)
-        starved="$(ci_starved_run_for "$REPO" "$merge" || true)"
-        if [[ -n "$starved" && "$retries" -lt "$CI_STARVED_RETRIES" ]]; then
-          retries=$((retries + 1))
-          echo "CI run $starved on $ref only lost its runner — re-running it ($retries)"
-          gh api -X POST "repos/$REPO/actions/runs/$starved/rerun-failed-jobs" >/dev/null || { rc=2; break; }
-          waited=0; sleep "$CI_POLL"; continue
-        fi
-        if [[ -n "$starved" ]]; then rc=2; else rc=1; fi
-        break ;;
-    esac
-    if [[ "$waited" -ge "$CI_TIMEOUT" ]]; then rc=2; break; fi
-    # `land`'s budget: no verdict rather than a step killed mid-way (the next run verifies it).
-    if (( VERIFY_DEADLINE > 0 && SECONDS >= VERIFY_DEADLINE )); then echo "out of time waiting for CI on $ref" >&2; rc=2; break; fi
-    sleep "$CI_POLL"; waited=$((waited + CI_POLL))
-  done
+  await_ci "$merge" "$ref" && rc=0 || rc=$?
+  [[ "$rc" != 2 ]] || echo "$CI_WHY" >&2
   g "${PUSH_AUTH[@]}" push --quiet origin ":refs/heads/$ref" >/dev/null 2>&1 || true
   return "$rc"
-}
-
-# success | pending | failure | none — like lib.sh ci_status_for, counting only runs on `ref`.
-ci_status_on_ref() {
-  gh api "repos/$1/actions/runs?head_sha=$2&per_page=50" --jq '
-    [.workflow_runs[] | select(.name == "CI" and .head_branch == "'"$3"'")
-      | select(.status != "waiting")
-      | select((.status == "completed" and ((.conclusion // "") | IN("action_required", "cancelled", "skipped", "stale", "neutral"))) | not)]
-    | sort_by(.created_at) | last |
-    if . == null then "none"
-    elif .status != "completed" then "pending"
-    elif .conclusion == "success" then "success"
-    else "failure" end'
 }
 
 # Give up a version whose merge failed CI: tag abandoned/v<version> on it (no

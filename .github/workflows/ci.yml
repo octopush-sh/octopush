@@ -275,3 +275,28 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/nightly-review.yml/dispatches" -f ref=main >/dev/null && echo "reviewer started" || echo "::warning::reviewer dispatch failed"
+
+  rerun-starved:
+    # GitHub had no runner for a job (macOS capacity): it ends "cancelled" with
+    # no step run, and reads here as "abandoned", a result GitHub doesn't
+    # document (seen on run 51353423176). A job cancelled by hand, by a newer
+    # run or by its timeout reads "cancelled". Ask rerun-starved.yml to re-run
+    # it once this run ends; it checks everything again and decides. Asked from
+    # here because GitHub emits no workflow_run for a run GITHUB_TOKEN started
+    # (an agent PR's, the release PR's). A refused request is only a warning: a
+    # failure here would make the run look like it really failed.
+    needs: [frontend, changes, backend, repo-rules, sandbox-end]
+    if: always() && contains(needs.*.result, 'abandoned')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Ask for the re-run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/rerun-starved.yml/dispatches"
+          -f ref=main -f "inputs[run_id]=$GITHUB_RUN_ID" -f "inputs[attempt]=$GITHUB_RUN_ATTEMPT" >/dev/null
+          && echo "asked rerun-starved.yml to look at this run"
+          || echo "::warning::could not ask for a re-run (a fork's token can't): rerun-starved.yml hears of the run by itself"

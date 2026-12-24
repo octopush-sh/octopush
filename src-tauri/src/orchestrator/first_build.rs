@@ -104,6 +104,12 @@ const SANDBOX_NOTE: &str = "(This command ran inside the first build's sandbox: 
      its own cache and temp folders, it can't read keys, tokens or keychains outside the project folder or any app's \
      settings, and its only network is this Mac's localhost.)";
 
+/// Whether a refused command's text is of one that ran and met the sandbox's
+/// boundary on the way, not of one that never started.
+pub fn ran_in_sandbox(text: &str) -> bool {
+    text.contains(SANDBOX_NOTE)
+}
+
 /// The message of `e`, without the `other: ` its display adds.
 fn message(e: &AppError) -> String {
     match e {

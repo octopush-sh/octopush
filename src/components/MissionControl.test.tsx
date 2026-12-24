@@ -164,6 +164,29 @@ describe("MissionControl", () => {
     }
   });
 
+  it("says a settled crew's contradicted claim first, so a narrow card never cuts it off (#1483)", () => {
+    const settle = (evidence: RunStage["evidence"]) =>
+      useRunsStore.setState({
+        runsByWs: { "ws-c": [mkRun("c", "completed")] },
+        settledAt: { c: Date.now() - 60_000 },
+        detailByRun: { c: { run: mkRun("c", "completed"), stages: [{ ...mkStage("s1", "c", 0, "done"), evidence }] } },
+      });
+    settle({ checks: [], unbacked: [{ class: "test", state: "not_run" }] });
+    const { container } = renderRoom();
+    const claim = container.querySelector('[data-tour="mission-control-card-evidence"]')!;
+    expect(claim).toHaveTextContent("Implement: tests claimed, not run");
+    expect(claim).toHaveClass("text-octo-rouge");
+    // The slot is one line, cut at its end: the claim comes before the epitaph.
+    const slot = claim.parentElement!;
+    expect(slot).toHaveClass("truncate");
+    expect(slot).toHaveTextContent(/^Implement: tests claimed, not run · shipped/);
+    expect(slot.title).toMatch(/^Implement: tests claimed, not run · shipped/);
+    // A result that is only unknown is no accusation.
+    act(() => settle({ checks: [], unbacked: [{ class: "test", state: "unknown" }] }));
+    expect(container.querySelector('[data-tour="mission-control-card-evidence"]')).toBeNull();
+    expect(screen.getByText(/shipped/)).toHaveTextContent(/^shipped/);
+  });
+
   it("draws an in-flight card's running dot in verdigris, not brass", () => {
     useRunsStore.setState({ runsByWs: { "ws-b": [mkRun("b", "running")] } });
     renderRoom();

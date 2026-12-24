@@ -3599,6 +3599,8 @@ pub(crate) struct CodexAccum {
     /// failed (a 401 or an unknown model) is flagged: the stream can't show
     /// whether it spent anything.
     pub activity: bool,
+    /// What the stage's commands are read against for its evidence (#1483).
+    pub scope: crate::orchestrator::evidence::Scope,
 }
 
 impl CodexAccum {
@@ -3610,19 +3612,39 @@ impl CodexAccum {
     }
 }
 
-/// A string field that may be a plain string or an array of strings (codex
-/// renders commands both ways across versions).
-fn string_or_join(v: Option<&Value>) -> Option<String> {
-    match v? {
-        Value::String(s) => Some(s.clone()),
-        Value::Array(a) => Some(
-            a.iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(" "),
-        ),
-        _ => None,
+/// The journal's `tool` entry of a Codex command: a redacted hint, the
+/// command's id (its `id` field: `item.id`, or `call_id` in the legacy
+/// schema) and what its exit status can prove (#1483).
+fn codex_command_entry(command: &Value, id: &str, scope: &crate::orchestrator::evidence::Scope) -> Value {
+    use crate::orchestrator::evidence;
+    let mut entry = serde_json::json!({ "kind": "tool", "tool": "run_command" });
+    evidence::note_command(&mut entry, &evidence::command_text(command.get("command")), scope);
+    if let Some(id) = command.get(id).and_then(Value::as_str) {
+        entry["callId"] = serde_json::json!(id);
     }
+    entry
+}
+
+/// Its `tool_result` entry. `exitOk` only when Codex gave the exit code: a
+/// command with none, or one it declined, has no result to read.
+fn codex_result_entry(command: &Value, id: &str, output: &str) -> Value {
+    let status = command.get("status").and_then(Value::as_str).unwrap_or("");
+    let stopped = matches!(status, "failed" | "declined");
+    let exit = command.get("exit_code").and_then(Value::as_i64).map(|c| c == 0);
+    let ok = exit.unwrap_or(true) && !stopped;
+    let mut entry = serde_json::json!({ "kind": "tool_result", "ok": ok, "detail": crate::orchestrator::live::summarize(output) });
+    match exit {
+        _ if status == "declined" => entry["refused"] = serde_json::json!(true),
+        // Exit 0 and a failed status say two things.
+        Some(true) if stopped => {}
+        Some(exit) => entry["exitOk"] = serde_json::json!(exit),
+        None => {}
+    }
+    if let Some(id) = command.get(id).and_then(Value::as_str) {
+        entry["callId"] = serde_json::json!(id);
+    }
+    crate::orchestrator::evidence::note_output(&mut entry, ok, output);
+    entry
 }
 
 /// Fold one Codex NDJSON event into the accumulator and return any journal
@@ -3695,22 +3717,14 @@ pub(crate) fn codex_fold_event(accum: &mut CodexAccum, v: &Value) -> Vec<Value> 
                             }
                         }
                         "command_execution" => {
-                            let cmd = string_or_join(item.get("command")).unwrap_or_default();
                             if t == "item.started" {
-                                entries.push(json!({ "kind": "tool", "tool": "run_command",
-                                    "hint": crate::orchestrator::live::summarize(&cmd) }));
+                                entries.push(codex_command_entry(item, "id", &accum.scope));
                             } else if completed {
-                                let ok = item
-                                    .get("exit_code")
-                                    .and_then(Value::as_i64)
-                                    .map(|c| c == 0)
-                                    .unwrap_or(true);
                                 let out = item
                                     .get("aggregated_output")
                                     .and_then(Value::as_str)
                                     .unwrap_or("");
-                                entries.push(json!({ "kind": "tool_result", "ok": ok,
-                                    "detail": crate::orchestrator::live::summarize(out) }));
+                                entries.push(codex_result_entry(item, "id", out));
                             }
                         }
                         "file_change" => {
@@ -3766,15 +3780,8 @@ pub(crate) fn codex_fold_event(accum: &mut CodexAccum, v: &Value) -> Vec<Value> 
                     }
                 }
             }
-            "exec_command_begin" => {
-                let cmd = string_or_join(msg.get("command")).unwrap_or_default();
-                entries.push(json!({ "kind": "tool", "tool": "run_command",
-                    "hint": crate::orchestrator::live::summarize(&cmd) }));
-            }
-            "exec_command_end" => {
-                let ok = msg.get("exit_code").and_then(Value::as_i64).map(|c| c == 0).unwrap_or(true);
-                entries.push(json!({ "kind": "tool_result", "ok": ok, "detail": "" }));
-            }
+            "exec_command_begin" => entries.push(codex_command_entry(msg, "call_id", &accum.scope)),
+            "exec_command_end" => entries.push(codex_result_entry(msg, "call_id", "")),
             "session_configured" => {
                 if let Some(id) = msg.get("session_id").and_then(Value::as_str) {
                     accum.session_id = Some(id.to_string());
@@ -4901,7 +4908,7 @@ impl CliRunner {
             .await
             .unwrap_or(false);
         if let Some(why) = codex_resume_skip_reason(supported, stage.resume_baseline.is_some()) {
-            emitter.notice(&format!("Not resuming this stage's Codex session: {why}. It runs fresh, with the feedback in the prompt."));
+            emitter.starts_fresh(&format!("Not resuming this stage's Codex session: {why}. It runs fresh, with the feedback in the prompt."));
             return self.run_attempt(stage, input, ctx, false, &mut AttemptReport::default()).await;
         }
         let mut report = AttemptReport::default();
@@ -4909,7 +4916,7 @@ impl CliRunner {
         let Some(why) = report.resume_failure else {
             return Ok(resumed);
         };
-        emitter.notice(&codex_resume_failure_notice(&why));
+        emitter.starts_fresh(&codex_resume_failure_notice(&why));
         let fresh = self.run_attempt(stage, input, ctx, false, &mut AttemptReport::default()).await?;
         Ok(merge_resume_fallback(resumed, fresh))
     }
@@ -5305,11 +5312,14 @@ impl CliRunner {
         let streamed_usage: std::sync::Arc<parking_lot::Mutex<std::collections::HashMap<String, CliUsage>>> =
             std::sync::Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new()));
         let usage_in_loop = std::sync::Arc::clone(&streamed_usage);
+        // What the stage's commands are read against as they're journaled
+        // (#1483): the worktree, and the credentials a label must not show.
+        let evidence_scope = crate::orchestrator::evidence::stage_scope(&ctx.workspace_path);
         // Codex terminal state accumulates across the stream (there is no
         // single `result` event); shared so the timeout/salvage paths below
         // can read it too.
         let codex_accum: std::sync::Arc<parking_lot::Mutex<CodexAccum>> =
-            std::sync::Arc::new(parking_lot::Mutex::new(CodexAccum::default()));
+            std::sync::Arc::new(parking_lot::Mutex::new(CodexAccum { scope: evidence_scope.clone(), ..CodexAccum::default() }));
         let codex_in_loop = std::sync::Arc::clone(&codex_accum);
         // Codex stream-schema tripwire: the codex CLI's JSON contract has
         // drifted across versions and `codex_fold_event` skips unknown
@@ -5402,7 +5412,7 @@ impl CliRunner {
                     emitter.context_at(tokens, window, point);
                 }
                 if retry_throttle.allow(value, std::time::Instant::now()) {
-                    for entry in crate::orchestrator::live::entries_from_stream_event(value) {
+                    for entry in crate::orchestrator::live::entries_in(value, &evidence_scope) {
                         emitter.emit_raw_entry(entry);
                     }
                 }
@@ -5507,7 +5517,7 @@ impl CliRunner {
                 out.cli.ran_model = ran;
                 if let Some(why) = why {
                     let has_feedback = stage.feedback.as_deref().is_some_and(|f| !f.trim().is_empty());
-                    emitter.notice(&empty_resume_notice(
+                    emitter.starts_fresh(&empty_resume_notice(
                         &why,
                         cli_version.as_ref().and_then(|v| v.version.as_deref()),
                         has_feedback,

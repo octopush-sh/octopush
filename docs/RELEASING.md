@@ -137,7 +137,9 @@ twice a day ([`ROUTINES.md`](ROUTINES.md)):
   that aren't just a release bump, CI is green on main's head, and no `release`
   workflow run is in progress. In Actions it waits up to 30 min for main's CI
   to finish, and it re-runs a CI run whose only problem was a job GitHub never
-  gave a runner (macOS capacity), up to 3 times. Off Actions it doesn't wait.
+  gave a runner (macOS capacity). Such a run gets 8 attempts in all, shared by
+  everything that re-runs it ([`ROUTINES.md`](ROUTINES.md#runs-that-never-got-a-runner)).
+  Off Actions it doesn't wait.
 - **`run`** computes the next patch version, and in a temporary worktree of
   `origin/main`: creates `release/v<next>`, runs `npm ci`, `node
   scripts/whats-new.mjs collect <next> --since v<prev>`, `npm run clips:record --
@@ -145,7 +147,8 @@ twice a day ([`ROUTINES.md`](ROUTINES.md)):
   bumps `package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json` and the
   `octopush` entry of `src-tauri/Cargo.lock` (`node scripts/release-lib.mjs bump`),
   commits `chore: release v<next>`, pushes, opens a PR labelled `release`, waits
-  for CI (≤ 45 min; a run that only lost its runner is re-run), merges it (merge commit, pinned to the head sha), and pushes
+  for CI (≤ 45 min per attempt; a run that only lost its runner is re-run, up to the
+  same 8 attempts), merges it (merge commit, pinned to the head sha), and pushes
   the annotated tag `v<next>` on the merge commit. `release.yml` then publishes the beta.
 - **The tag lands only on a tree CI tested** (#1063: v0.4.142 tagged a merge
   that had never been built). A merge commit has the PR head's exact tree only
@@ -158,7 +161,7 @@ twice a day ([`ROUTINES.md`](ROUTINES.md)):
   - after the merge it checks that the merge commit's tree is the tested
     head's. If `main` slipped in between, CI runs on the merge commit itself,
     pushed as its own branch `release-check/v<next>` (so no dispatch on `main`
-    can cancel it) and waited for; a run that only lost its runner is re-run.
+    can cancel it) and waited for in the same way.
     Green: tagged. Red: the version is **abandoned** — tag `abandoned/v<next>`
     on the merge (never a `v*` tag, so no build) — and the next run, once
     `main` is green, releases the number after it and carries its notes. No

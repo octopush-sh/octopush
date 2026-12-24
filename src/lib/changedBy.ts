@@ -6,7 +6,7 @@
 // snapshot for a committed file (a run synced from another Mac, an old run),
 // the provenance trailers of the newest commit that touched it name the
 // model instead. Read-only: nothing leaves the Mac.
-import { ipc, type Role, type RunDetail, type StageIteration } from "./ipc";
+import { ipc, type Role, type RunDetail, type StageEvidence, type StageIteration } from "./ipc";
 import { DEFAULT_TRAILER_FORMAT, RUNS_READ, diffSections, stageModel } from "./provenanceTrailers";
 import { diffPaths } from "./prDraft";
 import { providerOf } from "./firstBuild";
@@ -43,6 +43,8 @@ export interface Snapshot {
   diff: string;
   /** An Action stage commits; it doesn't write, so it names nobody. */
   action: boolean;
+  /** The checks the attempt ran (#1483): a stage's latest attempt only. */
+  evidence?: StageEvidence | null;
 }
 
 /** The snapshots of one run: each archived attempt's, then the live row's
@@ -66,9 +68,22 @@ export function runSnapshots(
     }
     const at = Date.parse(stage.finishedAt ?? stage.startedAt ?? "");
     if (stage.diffSnapshot == null || stage.status === "pending" || !Number.isFinite(at)) continue;
-    out.push({ stage: name, model: stageModel(stage), loop: past.length + 1, task, position: stage.position, at, diff: stage.diffSnapshot, action });
+    out.push({ stage: name, model: stageModel(stage), loop: past.length + 1, task, position: stage.position, at, diff: stage.diffSnapshot, action, evidence: stage.evidence });
   }
   return out;
+}
+
+/** The stage attempt that last changed the diff, with what it ran (#1483):
+ *  the newest snapshot that differs from the one before. null when that
+ *  attempt has no evidence (an archived attempt, or it ran and claimed none). */
+export function lastTouchEvidence(snapshots: Snapshot[]): { stage: string; evidence: StageEvidence } | null {
+  let prev = "";
+  let last: Snapshot | null = null;
+  for (const s of [...snapshots].sort((a, b) => a.at - b.at || a.position - b.position)) {
+    if (!s.action && s.diff.trim() !== "" && s.diff !== prev) last = s;
+    prev = s.diff;
+  }
+  return last?.evidence ? { stage: last.stage, evidence: last.evidence } : null;
 }
 
 /** Each file's stages, from snapshots of any number of runs: in the order
@@ -156,6 +171,8 @@ export interface CrewAttribution {
   snapshots: Record<string, FileAttribution>;
   trailers: Record<string, FileAttribution>;
   crew: boolean;
+  /** What the stage that last changed the diff ran ([`lastTouchEvidence`]). */
+  lastTouch?: { stage: string; evidence: StageEvidence } | null;
 }
 
 /** How many commits since the base are read for their trailers. */
@@ -194,6 +211,7 @@ export async function loadCrewAttribution(workspaceId: string, workspacePath: st
     snapshots: Object.fromEntries(fromSnapshots),
     trailers: Object.fromEntries(fromTrailers),
     crew: fromSnapshots.size > 0 || fromTrailers.size > 0,
+    lastTouch: lastTouchEvidence(snapshots),
   };
 }
 
