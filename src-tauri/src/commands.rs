@@ -10737,6 +10737,19 @@ pub fn claude_known_bad_note(models: Vec<String>) -> AppResult<Option<String>> {
     }))
 }
 
+/// Direct launcher, on a crew with a Claude Code CLI stage: "Claude Code
+/// 2.1.347+ skips ~/.claude/CLAUDE.md because CLAUDE_CONFIG_DIR points at …"
+/// (#1693). Reads the cached version without probing; `None` when nothing is
+/// skipped or the version is unknown.
+#[tauri::command]
+pub async fn claude_home_instructions_note() -> AppResult<Option<String>> {
+    let version = crate::agent_adapter::claude_cli_version_cached().and_then(|cli| cli.version);
+    // The stage env may need the login shell resolved; keep it off the async runtime.
+    tokio::task::spawn_blocking(move || crate::agent_adapter::home_instructions_note(version.as_deref()))
+        .await
+        .map_err(|e| AppError::Other(format!("instructions task failed: {e}")))
+}
+
 /// Direct launcher: the line saying Codex will skip this repo's `.codex/`
 /// settings and MCP servers because the project isn't trusted in Codex, and
 /// how to trust it. Reads Codex's config only; `None` when the repo has no
