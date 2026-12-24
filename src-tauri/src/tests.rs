@@ -24385,6 +24385,7 @@ mod unpriced_ledger_tests {
             cache_creation_tokens: 0,
             speed: None,
             inference_geo: None,
+            canonical_model: None,
         };
         let rows = vec![row(1, "run", None), row(2, "talk", Some("director")), row(3, "talk", Some("subagent:x")), row(4, "direct", None)];
         let plan = plan_reprice(&rows, &crate::token_engine::builtin_prices);
@@ -24410,6 +24411,7 @@ mod unpriced_ledger_tests {
             cache_creation_tokens: 0,
             speed: speed.map(str::to_string),
             inference_geo: None,
+            canonical_model: None,
         };
         let rows = vec![
             row(1, "claude-opus-5", Some("fast")),
@@ -40341,6 +40343,7 @@ mod inference_geo_tests {
             cache_creation_tokens: 0,
             speed: None,
             inference_geo: geo.map(str::to_string),
+            canonical_model: None,
         };
         let plan = plan_reprice(&[row(1, Some("us")), row(2, Some("global")), row(3, None), row(4, Some("eu"))], &builtin_prices);
         let cost = |id: i64| plan.priced.iter().find(|(i, _)| *i == id).map(|(_, c)| *c).unwrap();
@@ -41070,6 +41073,69 @@ mod inference_geo_tests {
         drop(db);
         let db = Db::open(tmp.path()).unwrap();
         assert_eq!(db.reprice_candidates(false).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn migrate_adds_the_canonical_model_column_and_the_re_pricer_falls_back_to_it() {
+        // A ledger from before #1567 has no `canonical_model`. Opening it adds
+        // the column, nullable; older rows read as none.
+        let tmp = NamedTempFile::new().unwrap();
+        let insert = |db: &Db, key: &str, model: &str| {
+            db.conn_ref()
+                .execute(
+                    "INSERT INTO spend_events (ts_utc, surface, source_id, attempt, model_raw, model, input_tokens, output_tokens,
+                         cache_read_tokens, cache_creation_tokens, computed_cost_usd, cost_usd, cost_basis, idempotency_key)
+                     VALUES ('2026-12-20T00:00:00Z', 'run', 'cc:s', 1, ?2, ?2, 1000, 100, 0, 0, 0, 0, 'unpriced', ?1)",
+                    rusqlite::params![key, model],
+                )
+                .unwrap();
+        };
+        {
+            let db = Db::open(tmp.path()).unwrap();
+            db.conn_ref().execute_batch("ALTER TABLE spend_events DROP COLUMN canonical_model;").unwrap();
+            insert(&db, "cc:req_old", "my-team-alias");
+        }
+        let db = Db::open(tmp.path()).unwrap();
+        let notnull: i64 = db
+            .conn_ref()
+            .query_row("SELECT \"notnull\" FROM pragma_table_info('spend_events') WHERE name = 'canonical_model'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(notnull, 0, "the column is nullable");
+        // An alias Claude Code placed; one it couldn't (its name comes back
+        // unchanged); one whose own model is priced, whatever its name says.
+        insert(&db, "cc:req_alias", "my-team-sonnet");
+        db.set_spend_canonical_model("cc:req_alias", "claude-sonnet-5-5").unwrap();
+        insert(&db, "cc:req_unknown", "my-team-alias");
+        db.set_spend_canonical_model("cc:req_unknown", "my-team-alias").unwrap();
+        insert(&db, "cc:req_own", "claude-opus-5-5");
+        db.set_spend_canonical_model("cc:req_own", "claude-sonnet-5-5").unwrap();
+        let rows = db.reprice_candidates(false).unwrap();
+        let by_key = |model: &str, canon: Option<&str>| {
+            rows.iter().find(|r| r.model == model && r.canonical_model.as_deref() == canon).map(|r| r.id).unwrap()
+        };
+        let (old, alias, unknown, own) = (
+            by_key("my-team-alias", None),
+            by_key("my-team-sonnet", Some("claude-sonnet-5-5")),
+            by_key("my-team-alias", Some("my-team-alias")),
+            by_key("claude-opus-5-5", Some("claude-sonnet-5-5")),
+        );
+        let plan = plan_reprice(&rows, &builtin_prices);
+        let cost = |id: i64| plan.priced.iter().find(|(i, _)| *i == id).map(|(_, c)| *c);
+        assert!(near(cost(alias).unwrap(), (1_000.0 * 2.0 + 100.0 * 10.0) / 1e6), "at the canonical model's rates: {plan:?}");
+        assert!(near(cost(own).unwrap(), (1_000.0 * 4.0 + 100.0 * 20.0) / 1e6), "the reported model's price comes first: {plan:?}");
+        assert_eq!((cost(old), cost(unknown)), (None, None));
+        assert!(plan.unpriced.contains(&old) && plan.unpriced.contains(&unknown), "{plan:?}");
+        assert_eq!(db.apply_reprice(&plan).unwrap(), 2);
+        let row = |key: &str| -> (String, String, f64) {
+            db.conn_ref()
+                .query_row("SELECT model, cost_basis, cost_usd FROM spend_events WHERE idempotency_key = ?1", [key], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .unwrap()
+        };
+        let (model, basis, _) = row("cc:req_alias");
+        assert_eq!((model.as_str(), basis.as_str()), ("my-team-sonnet", "computed"), "the model stays as reported");
+        assert_eq!(row("cc:req_unknown").1, "unpriced");
     }
 }
 

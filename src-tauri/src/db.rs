@@ -1237,6 +1237,11 @@ impl Db {
         // row unpriced). NULL on older rows and rows without a reported geo,
         // which price at the standard rate as before.
         add_column_if_missing(&self.conn, "ALTER TABLE spend_events ADD COLUMN inference_geo TEXT")?;
+        // Claude Code's `canonical_model` of a RUN row booked from its
+        // telemetry (#1567): the provider-neutral name beside the reported
+        // `model`, which prices the row when `model` has no price. NULL on
+        // older rows and every other source.
+        add_column_if_missing(&self.conn, "ALTER TABLE spend_events ADD COLUMN canonical_model TEXT")?;
         self.conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_spend_thread ON spend_events(thread_id, ts_utc);",
         )?;
@@ -2032,6 +2037,16 @@ impl Db {
             ],
         )?;
         Ok(n > 0)
+    }
+
+    /// Keep `canonical_model` (Claude Code's provider-neutral name) on the
+    /// row booked under `idempotency_key`.
+    pub fn set_spend_canonical_model(&self, idempotency_key: &str, canonical_model: &str) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE spend_events SET canonical_model = ?2 WHERE idempotency_key = ?1",
+            params![idempotency_key, canonical_model],
+        )?;
+        Ok(())
     }
 
     /// Every workspace that has a worktree on disk: `(id, project_id, path)`.
@@ -6540,10 +6555,12 @@ impl Db {
     ///
     /// Each row's `inference_geo` decides its multiplier in `plan_reprice`:
     /// a geo it can't price (an unknown value, or a DIRECT row's
-    /// `token_engine::GEO_MIXED`) keeps the row unpriced.
+    /// `token_engine::GEO_MIXED`) keeps the row unpriced. A row whose
+    /// `model` has no price is tried on its `canonical_model`.
     pub fn reprice_candidates(&self, include_legacy: bool) -> AppResult<Vec<RepriceCandidate>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, model, surface, origin, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, speed, inference_geo
+            "SELECT id, model, surface, origin, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, speed, inference_geo,
+                    canonical_model
              FROM spend_events
              WHERE cost_usd = 0
                AND (cost_basis = 'unpriced' OR (?1 AND cost_basis = 'computed'))
@@ -6561,7 +6578,8 @@ impl Db {
         let mut out = Vec::new();
         for pat in like_patterns {
             let mut stmt = self.conn.prepare(
-                "SELECT id, model, surface, origin, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, speed, inference_geo
+                "SELECT id, model, surface, origin, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, speed, inference_geo,
+                        canonical_model
                  FROM spend_events
                  WHERE cost_basis = 'computed' AND provider_cost_usd IS NULL AND cost_usd > 0
                    AND model LIKE ?1",
@@ -10852,6 +10870,10 @@ pub struct RepriceCandidate {
     /// `usage.inference_geo` (`"us"` re-prices at 1.1×; a geo Octopush
     /// doesn't know stays unpriced).
     pub inference_geo: Option<String>,
+    /// Claude Code's provider-neutral name for `model` (a telemetry RUN
+    /// row's `canonical_model`): what the row is priced on when `model`
+    /// itself has no price.
+    pub canonical_model: Option<String>,
 }
 
 impl RepriceCandidate {
@@ -10867,6 +10889,7 @@ impl RepriceCandidate {
             cache_creation_tokens: r.get(7)?,
             speed: r.get(8)?,
             inference_geo: r.get(9)?,
+            canonical_model: r.get(10)?,
         })
     }
 
@@ -10902,7 +10925,8 @@ impl RepricePlan {
 /// per-request tiers to single-request rows, the fast-mode rate to fast
 /// rows (a fast row on a model without one stays unpriced) and the
 /// inference-geo multiplier to rows that carry a geo (US-only at 1.1×; a geo
-/// Octopush doesn't know stays unpriced).
+/// Octopush doesn't know stays unpriced). A row is priced on its `model`
+/// first; only when that has no price, on its `canonical_model`.
 pub fn plan_reprice(
     rows: &[RepriceCandidate],
     price: &dyn Fn(&str) -> Option<crate::token_engine::ModelPrices>,
@@ -10911,10 +10935,14 @@ pub fn plan_reprice(
         std::collections::HashMap::new();
     let mut plan = RepricePlan::default();
     for r in rows {
-        let base = *book.entry(r.model.as_str()).or_insert_with(|| price(&r.model));
+        let reported = *book.entry(r.model.as_str()).or_insert_with(|| price(&r.model));
+        let (model, base) = match (reported, r.canonical_model.as_deref()) {
+            (None, Some(c)) => (c, *book.entry(c).or_insert_with(|| price(c))),
+            _ => (r.model.as_str(), reported),
+        };
         let prices = crate::token_engine::prices_at_geo(
-            &r.model,
-            crate::token_engine::prices_at_speed(&r.model, base, r.speed.as_deref()),
+            model,
+            crate::token_engine::prices_at_speed(model, base, r.speed.as_deref()),
             r.inference_geo.as_deref(),
         );
         let Some(p) = prices else {
@@ -10928,7 +10956,7 @@ pub fn plan_reprice(
             r.cache_creation_tokens.max(0) as u64,
         );
         let cost = if r.single_request() {
-            crate::token_engine::request_cost(&r.model, p, i, o, cr, cc)
+            crate::token_engine::request_cost(model, p, i, o, cr, cc)
         } else {
             p.cost(i, o, cr, cc)
         };

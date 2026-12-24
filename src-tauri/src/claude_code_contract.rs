@@ -728,6 +728,23 @@ fn otel_api_request_events_yield_the_usage_of_each_request() {
     assert_eq!(events[1].speed.as_deref(), Some("fast"), "[{fx}] speed");
 }
 
+/// The first release whose `api_request` carries `canonical_model` that we
+/// have a recording of (the changelog adds it in 2.1.345).
+const CANONICAL_MODEL_VERSION: &str = "2.1.358";
+
+#[test]
+fn otel_api_request_names_the_model_as_given_and_its_provider_neutral_name() {
+    // Recorded (see the 2.1.358 README): `--model gateway/claude-sonnet-5-5`.
+    let rec = synthesized(CANONICAL_MODEL_VERSION);
+    let fx = rec.label(OTEL_LOGS_REL);
+    let body = rec.text(OTEL_LOGS_REL);
+    let events = crate::otel_receiver::parse_logs(body.as_bytes()).unwrap_or_else(|e| panic!("[{fx}] {e:?}"));
+    assert_eq!(events.len(), 1, "[{fx}]");
+    assert_eq!(events[0].model, "gateway/claude-sonnet-5-5", "[{fx}] model, as given");
+    assert_eq!(events[0].canonical_model.as_deref(), Some("claude-sonnet-5-5"), "[{fx}] canonical_model");
+    assert_eq!((events[0].input_tokens, events[0].output_tokens), (12, 3), "[{fx}] token counts as intValue numbers");
+}
+
 const SKILL_SHELL_OFF_SKILL_REL: &str = "skills/deploy-check/SKILL.md";
 /// What Claude Code puts where a skill's shell command would have run.
 const SKILL_SHELL_PLACEHOLDER: &str = "[shell command execution disabled by policy]";

@@ -30,9 +30,11 @@
 //!   per folder. A repository's `.claude/settings.json` isn't read: Claude
 //!   Code ignores exporter variables there.
 //! - Each `api_request` event the receiver reads is booked ([`record_usage`])
-//!   as one RUN ledger row, priced with Octopush's own table: a model without
-//!   a price is booked unpriced, a fast-mode request at the fast rate or
-//!   unpriced. The row is keyed `cc:<request id>`, the key the transcript
+//!   as one RUN ledger row, priced with Octopush's own table ([`price_usage`]):
+//!   on the reported model, or, only when that has no price, on Claude Code's
+//!   provider-neutral `canonical_model` (kept on the row beside the reported
+//!   model, which stays as it was). A request neither prices is booked
+//!   unpriced, a fast-mode request at the fast rate or unpriced. The row is keyed `cc:<request id>`, the key the transcript
 //!   ingester (`transcripts.rs`) books the same request under, so whichever
 //!   source sees a request first writes its row and the other adds nothing.
 //!   Its source is the one a transcript row gets: the legacy RUN session
@@ -495,6 +497,34 @@ fn legacy_run_session(db: &Db, root: &str) -> AppResult<Option<String>> {
     Ok(db.list_sessions()?.into_iter().find(|s| same(&s.project_root)).map(|s| s.id))
 }
 
+/// One request's cost and basis, with `price` resolving a model to its
+/// prices: on its reported `model` first, and only when that has no price,
+/// on its `canonical_model`. Neither priced: `"unpriced"` at $0, never a
+/// guess. A fast-mode request costs the fast rate, or is unpriced on a model
+/// fast mode doesn't support; never the standard rate.
+pub fn price_usage(e: &UsageEvent, price: &mut impl FnMut(&str) -> Option<ModelPrices>) -> (f64, &'static str) {
+    let reported = price(e.model.as_str());
+    let (model, base) = match (reported, e.canonical_model.as_deref()) {
+        (None, Some(canonical)) => (canonical, price(canonical)),
+        _ => (e.model.as_str(), reported),
+    };
+    match prices_at_speed(model, base, e.speed.as_deref()) {
+        Some(p) => {
+            let cost = request_cost_split(
+                model,
+                p,
+                e.input_tokens,
+                e.output_tokens,
+                e.cache_read_tokens,
+                e.cache_creation_tokens,
+                e.cache_creation_1h_tokens,
+            );
+            (cost, "computed")
+        }
+        None => (0.0, "unpriced"),
+    }
+}
+
 /// Book the usage the receiver of `generation` read: one RUN row per request
 /// not already in the ledger (see the module docs). Returns the rows added.
 /// A receiver stopped since, or another one, books nothing. A row that can't
@@ -502,27 +532,12 @@ fn legacy_run_session(db: &Db, root: &str) -> AppResult<Option<String>> {
 pub fn record_usage(db: &Mutex<Db>, generation: u64, events: Vec<UsageEvent>) -> usize {
     // Price before taking the DB lock: `prices_for` reads the catalog.
     let mut prices: HashMap<String, Option<ModelPrices>> = HashMap::new();
+    let mut price = |m: &str| *prices.entry(m.to_string()).or_insert_with(|| prices_for(m));
     let priced: Vec<(UsageEvent, f64, &'static str)> = events
         .into_iter()
         .map(|e| {
-            let base = *prices.entry(e.model.clone()).or_insert_with(|| prices_for(&e.model));
-            // A fast-mode request costs the fast rate, or is unpriced on a
-            // model fast mode doesn't support; never the standard rate.
-            match prices_at_speed(&e.model, base, e.speed.as_deref()) {
-                Some(p) => {
-                    let cost = request_cost_split(
-                        &e.model,
-                        p,
-                        e.input_tokens,
-                        e.output_tokens,
-                        e.cache_read_tokens,
-                        e.cache_creation_tokens,
-                        e.cache_creation_1h_tokens,
-                    );
-                    (e, cost, "computed")
-                }
-                None => (e, 0.0, "unpriced"),
-            }
+            let (cost, basis) = price_usage(&e, &mut price);
+            (e, cost, basis)
         })
         .collect();
     let db = db.lock();
@@ -593,6 +608,11 @@ fn book_one(db: &Db, e: &UsageEvent, terminal: &str, cost: f64, basis: &str, now
     };
     let added = db.insert_spend_event_if_new(&spend)?;
     if added {
+        // Kept beside the reported model, so the re-pricer can price an
+        // unpriced row on it once Octopush knows its rates.
+        if let (Some(canonical), Some(key)) = (&e.canonical_model, &spend.idempotency_key) {
+            db.set_spend_canonical_model(key, canonical)?;
+        }
         // The transcript pass moves these only for a row it adds itself, and
         // this one is already in.
         if let Some(session) = &legacy {
@@ -782,6 +802,7 @@ mod tests {
             request_id: request_id.into(),
             ts_utc: Some(Utc::now().to_rfc3339()),
             model: model.into(),
+            canonical_model: None,
             input_tokens: 1000,
             output_tokens: 200,
             cache_read_tokens: 5000,
@@ -941,6 +962,77 @@ mod tests {
         for (_, _, _, _, cost, basis, _) in &got {
             assert_eq!((*cost, basis.as_str()), (0.0, "unpriced"));
         }
+    }
+
+    fn canonical_of(db: &Mutex<Db>, key: &str) -> Option<String> {
+        let db = db.lock();
+        let canonical = db
+            .conn_ref()
+            .query_row("SELECT canonical_model FROM spend_events WHERE idempotency_key = ?1", [key], |r| r.get(0))
+            .unwrap();
+        canonical
+    }
+
+    fn with_canonical(request_id: &str, model: &str, canonical: &str) -> UsageEvent {
+        let mut e = event(request_id, model);
+        e.canonical_model = Some(canonical.into());
+        e
+    }
+
+    #[test]
+    fn an_alias_is_priced_at_its_canonical_models_rates_and_kept_as_reported() {
+        let (_file, db) = seeded();
+        assert_eq!(prices_for("my-team-sonnet"), None, "an alias the table can't place");
+        book(&db, vec![with_canonical("req_alias", "my-team-sonnet", "claude-sonnet-5")]);
+        let got = rows(&db);
+        let (_, _, _, model, cost, basis, _) = &got[0];
+        assert_eq!(model, "my-team-sonnet", "the model stays as reported");
+        let want = request_cost_split("claude-sonnet-5", prices_for("claude-sonnet-5").unwrap(), 1000, 200, 5000, 300, 100);
+        assert!((cost - want).abs() < 1e-12 && *cost > 0.0, "{cost} vs {want}");
+        assert_eq!(basis, "computed");
+        assert_eq!(canonical_of(&db, "cc:req_alias").as_deref(), Some("claude-sonnet-5"));
+    }
+
+    #[test]
+    fn the_reported_models_price_comes_first() {
+        let (_file, db) = seeded();
+        book(&db, vec![with_canonical("req_own", "claude-opus-5-5", "claude-sonnet-5")]);
+        let want = request_cost_split("claude-opus-5-5", prices_for("claude-opus-5-5").unwrap(), 1000, 200, 5000, 300, 100);
+        assert!((rows(&db)[0].4 - want).abs() < 1e-12);
+        assert_eq!(canonical_of(&db, "cc:req_own").as_deref(), Some("claude-sonnet-5"));
+    }
+
+    #[test]
+    fn when_neither_name_has_a_price_the_request_stays_unpriced() {
+        let (_file, db) = seeded();
+        // Claude Code hands back a name it can't place unchanged.
+        let mut fast = with_canonical("req_fast", "my-team-sonnet", "claude-sonnet-5");
+        fast.speed = Some("fast".into());
+        book(&db, vec![with_canonical("req_both", "my-team-alias", "my-team-alias"), fast]);
+        for (_, _, _, _, cost, basis, _) in rows(&db) {
+            assert_eq!((cost, basis.as_str()), (0.0, "unpriced"));
+        }
+        assert_eq!(canonical_of(&db, "cc:req_both").as_deref(), Some("my-team-alias"), "kept for the re-pricer");
+    }
+
+    #[test]
+    fn without_a_canonical_model_a_request_is_booked_as_before() {
+        let (_file, db) = seeded();
+        book(&db, vec![event("req_plain", "claude-sonnet-5"), event("req_odd", "my-team-sonnet")]);
+        let got = rows(&db);
+        let want = request_cost_split("claude-sonnet-5", prices_for("claude-sonnet-5").unwrap(), 1000, 200, 5000, 300, 100);
+        assert!((got[0].4 - want).abs() < 1e-12 && got[0].5 == "computed");
+        assert_eq!((got[1].4, got[1].5.as_str()), (0.0, "unpriced"));
+        assert_eq!((canonical_of(&db, "cc:req_plain"), canonical_of(&db, "cc:req_odd")), (None, None));
+    }
+
+    #[test]
+    fn a_rows_canonical_model_is_only_written_by_the_row_this_stream_added() {
+        let (_file, db) = seeded();
+        book(&db, vec![event("req_dup", "my-team-sonnet")]);
+        // The same request again, now with its canonical name: already in.
+        assert_eq!(book(&db, vec![with_canonical("req_dup", "my-team-sonnet", "claude-sonnet-5")]), 0);
+        assert_eq!(canonical_of(&db, "cc:req_dup"), None);
     }
 
     #[test]
