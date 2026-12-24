@@ -983,8 +983,11 @@ impl CommandDir {
 ///
 /// A text that doesn't reach that last line was cut: by a `break` or
 /// `continue` outside any loop of its own, which leaves the loop of
-/// [`run_line`], or by a line bash couldn't parse after all. `__octo_end` says
-/// so and the command fails: a command is never cut in silence.
+/// [`run_line`], or by a line that stopped parsing half way, because of an
+/// alias or of `extglob` switched by the command itself. `__octo_end` says so
+/// and the command fails. bash 3.2 (macOS's) doesn't stop at such a line: it
+/// prints the error and goes on with the next, as it did when commands were
+/// typed.
 ///
 /// `set -e` and `exit` end the shell, as they do when typed; the result says
 /// that too ([`SHELL_ENDED`]).
@@ -2746,10 +2749,15 @@ mod e2e {
             let r = done(shell.run("p", &cwd, command, quick, false).unwrap());
             assert_eq!((r.output.as_str(), r.exit_code), ("b.txt\nb.txt", 0), "{command:?} runs as it was read");
         }
-        // One that turns it off again before the line that needs it is cut
-        // there, and says so.
-        let r = done(shell.run("p", &cwd, "shopt -u extglob; echo a\necho !(b*)\necho no", quick, false).unwrap());
-        assert!(r.exit_code != 0 && r.output.starts_with("a\n") && r.output.contains("Cut short:") && !r.output.ends_with("no"), "{:?}", r.output);
+        // One that turns it off again before the line that needs it stops
+        // parsing there, and bash says so. bash 3.2 goes on with the next line;
+        // a later one stops, and the result says that the rest didn't run.
+        let r = done(shell.run("p", &cwd, "shopt -u extglob; echo a\necho !(b*)\necho rest", quick, false).unwrap());
+        let expected = match bash_3() {
+            true => r.output.ends_with("\nrest") && r.exit_code == 0,
+            false => r.output.ends_with(CUT_BY_PARSE) && r.exit_code != 0 && !r.output.lines().any(|l| l == "rest"),
+        };
+        assert!(expected && r.output.starts_with("a\n") && r.output.contains("syntax error"), "{:?}, exit {}", r.output, r.exit_code);
         // A startup file of the person's that doesn't parse isn't the command.
         done(shell.run("p", &cwd, "echo 'if true; then' > env.sh; export BASH_ENV=$PWD/env.sh", quick, false).unwrap());
         let r = done(shell.run("p", &cwd, "echo mine; unset BASH_ENV", quick, false).unwrap());
@@ -2838,6 +2846,15 @@ mod e2e {
         }
     }
 
+    /// Whether Talk's bash is 3.x, macOS's. It goes on with the next line
+    /// after one that stops parsing half way through a command; later ones
+    /// give the command up there.
+    fn bash_3() -> bool {
+        let out = Command::new(TALK_BASH).args(["-c", "echo ${BASH_VERSINFO[0]}"]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim() == "3"
+    }
+
+    const CUT_BY_PARSE: &str = "Cut short: a line of this command didn't parse, so the rest of it didn't run.";
     const CUT_BY_BREAK: &str = "Cut short: a break or continue outside a loop ended this command, so the rest of it didn't run.";
 
     /// What a command leaves in the shell, and what the next one finds, is
@@ -2923,12 +2940,16 @@ mod e2e {
         wrong.unless(r.output.contains("+ echo quiet") && !["__octo_take", "__octo_r=", "__octo_end"].iter().any(|step| r.output.contains(step)), &shell, "k", format!("the shell's own steps in a trace: {:?}", r.output));
         let r = run("return 3; echo \"0 is $0\"");
         wrong.unless(r.output.contains("return") && r.output.contains("0 is") && r.output.ends_with("bash") && r.exit_code == 0, &shell, "k", format!("return: {:?}, exit {}", r.output, r.exit_code));
-        // An alias that breaks a line's syntax is seen only at that line: what
-        // is left isn't run, and that is said.
+        // An alias that breaks a line's syntax is seen only at that line, and
+        // bash says so. bash 3.2 goes on with the next line; a later one stops
+        // there, and the result says that the rest didn't run.
         run("alias bad='echo ('");
-        let r = run("echo one\nbad\necho no");
-        let cut = r.output.starts_with("one\n") && r.output.ends_with("Cut short: a line of this command didn't parse, so the rest of it didn't run.");
-        wrong.unless(cut && r.exit_code != 0 && !r.output.lines().any(|l| l == "no"), &shell, "k", format!("an alias that breaks a line: {:?}, exit {}", r.output, r.exit_code));
+        let r = run("echo one\nbad\necho rest");
+        let expected = match bash_3() {
+            true => r.output.ends_with("\nrest") && r.exit_code == 0,
+            false => r.output.ends_with(CUT_BY_PARSE) && r.exit_code != 0 && !r.output.lines().any(|l| l == "rest"),
+        };
+        wrong.unless(expected && r.output.starts_with("one\n") && r.output.contains("syntax error"), &shell, "k", format!("an alias that breaks a line: {:?}, exit {}", r.output, r.exit_code));
 
         // `exit`, and a failure under `set -e`, end the shell as they do when
         // typed: the result has the exit code and says so, and the next
