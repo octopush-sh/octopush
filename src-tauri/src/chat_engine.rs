@@ -822,18 +822,51 @@ pub(crate) fn runs(command: &str) -> Vec<Run> {
         let others: Vec<Lexer> = other_readings(command, &read).iter().map(|line| Lexer::read(line, Reading::Plain)).collect();
         let one = |read: Lexer| {
             let (mut nested, mut cut) = (Vec::new(), false);
-            for n in nested_commands(&read) {
+            for n in nested_but(&read, &crate::talk_guard::messages(&read.out)) {
                 if depth < MAX_COMMAND_NESTING && budget.takes(std::slice::from_ref(&n.text)) {
                     nested.push((n.segment, n.how, at(&n.text, depth + 1, budget)));
                 } else {
                     cut = true;
                 }
             }
-            Run { line: read.lexed(), nested, cut }
+            let line = unsaid(&read, depth).map_or(read, |line| Lexer::read(&line, Reading::Plain)).lexed();
+            Run { line, nested, cut }
         };
         std::iter::once(read).chain(others).map(one).collect()
     }
     at(command, 0, &mut Budget::whole())
+}
+
+/// A message a command only stores or sends (#1994): where it is in the line,
+/// and whether the shell runs anything to write it.
+pub(crate) struct Message {
+    pub at: (usize, usize),
+    pub runs: bool,
+}
+
+/// The line `read` read, with a plain word in place of each [`Message`] of
+/// its commands, and of those in its `$(…)`; `None` when there is none.
+fn unsaid(read: &Lexer, depth: usize) -> Option<String> {
+    let says = |w: &[char]| matches!(w, ['g', 'i' | 'h']);
+    if !read.s.windows(2).any(says) {
+        return None;
+    }
+    let mut cuts: Vec<(usize, usize, String)> = crate::talk_guard::messages(&read.out).into_iter().map(|m| (m.at.0, m.at.1, "message".to_string())).collect();
+    let messages = cuts.len();
+    for &(from, to, _) in read.spans.iter().filter(|span| span.2 == '(' && depth < MAX_COMMAND_NESTING) {
+        let within = cuts[..messages].partition_point(|cut| cut.0 <= from).checked_sub(1).is_some_and(|k| from < cuts[k].1);
+        let inner = (!within).then(|| Lexer::read(&read.s[from..to].iter().collect::<String>(), Reading::Plain));
+        cuts.extend(inner.and_then(|inner| unsaid(&inner, depth + 1)).map(|text| (from, to, text)));
+    }
+    cuts.sort_unstable_by_key(|cut| cut.0);
+    let (mut out, mut at) = (String::new(), 0);
+    for (from, to, text) in &cuts {
+        out.extend(&read.s[at..*from]);
+        out.push_str(text);
+        at = *to;
+    }
+    out.extend(&read.s[at..]);
+    (!cuts.is_empty()).then_some(out)
 }
 
 /// `scripts`: the scripts it writes and runs count.
@@ -1066,11 +1099,20 @@ pub(crate) struct Nested {
 /// from the line and from the other bodies, so what it leaves open (a
 /// backtick, a `$(`) ends with it. Pure.
 fn nested_commands(lexer: &Lexer) -> Vec<Nested> {
-    let mut cuts = lexer.spans.clone();
+    nested_but(lexer, &[])
+}
+
+/// [`nested_commands`], but for what the text of `said` holds.
+fn nested_but(lexer: &Lexer, said: &[Message]) -> Vec<Nested> {
+    let said: Vec<(usize, usize)> = said.iter().filter(|m| !m.runs).map(|m| m.at).collect();
+    let mut s = lexer.s.clone();
+    said.iter().for_each(|&(from, to)| s[from..to].fill(' '));
+    let within = |at: usize| said.partition_point(|text| text.0 <= at).checked_sub(1).is_some_and(|k| at < said[k].1);
+    let mut cuts: Vec<_> = lexer.spans.iter().copied().filter(|span| !within(span.0)).collect();
     cuts.extend(lexer.docs.iter().map(|&((start, next), _)| (start, next, '\n')));
     cuts.sort_unstable();
     let mut cuts = cuts.into_iter().peekable();
-    let (mut out, mut inner, mut read) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut out, mut inner, mut read, mut gets) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for segment in 0..=lexer.segment {
         let to = lexer.at.get(segment + 1).copied().unwrap_or(lexer.s.len());
         let mut at = lexer.at.get(segment).copied().unwrap_or(0);
@@ -1082,14 +1124,16 @@ fn nested_commands(lexer: &Lexer) -> Vec<Nested> {
             let text = &lexer.s[from..end];
             // A span goes with the character that opens it and the one that closes it.
             let around = usize::from(kind != '\n');
-            left.extend(&lexer.s[at.min(from - around)..from - around]);
+            left.extend(&s[at.min(from - around)..from - around]);
             left.extend((around == 1).then_some(' '));
             at = (end + around).min(lexer.s.len());
             match kind {
                 '(' => {
                     add(&mut out, text.iter().collect());
-                    if from > 1 && lexer.s[from - 2] == '<' {
-                        read.push((segment, text.iter().collect::<String>()));
+                    match from.checked_sub(2).map(|before| lexer.s[before]) {
+                        Some('<') => read.push((segment, text.iter().collect::<String>())),
+                        Some('>') => gets.push((segment, text.iter().collect::<String>())),
+                        _ => {}
                     }
                 }
                 '`' => add(&mut out, unticked(text)),
@@ -1097,11 +1141,11 @@ fn nested_commands(lexer: &Lexer) -> Vec<Nested> {
                 _ => {}
             }
         }
-        left.extend(&lexer.s[at.min(to)..to]);
+        left.extend(&s[at.min(to)..to]);
         spans(&left).into_iter().for_each(|text| add(&mut inner, text));
     }
     let bodies: Vec<&HereText> = lexer.docs.iter().map(|(_, body)| body).collect();
-    let strings = crate::talk_guard::strings_run(&lexer.out, &lexer.starts, &bodies, &read);
+    let strings = crate::talk_guard::strings_run(&lexer.out, &lexer.starts, &bodies, &read, &gets);
     // One in a text that is read as commands itself is read there, as it says.
     inner.retain(|n| !strings.iter().any(|s| s.segment == n.segment && s.text.contains(&n.text)));
     out.append(&mut inner);
@@ -1224,6 +1268,13 @@ pub(crate) struct CommandWord {
     pub stdin: bool,
     /// Its command reads its input from a here-document or a here-string.
     pub inline: bool,
+    /// Where it is in the line.
+    pub at: (usize, usize),
+    /// It is one text to its command, whatever the shell expands in it, and
+    /// whether that is more than a quoted `"$(cat <<'E' … E)"`
+    /// ([`only_text`]). `None` when it may be several: an expansion, a glob or
+    /// braces out of quotes.
+    pub text: Option<bool>,
 }
 
 /// The words of one command line as the path check reads them (#1201): a
@@ -1342,6 +1393,12 @@ struct WordBuf {
     pwd: bool,
     /// It holds any other expansion the check doesn't model.
     foreign: bool,
+    /// Where it starts in the line.
+    at: Option<usize>,
+    /// It holds anything the shell expands, out of double quotes and in them
+    /// ([`CommandWord::text`]).
+    expands: bool,
+    runs: bool,
 }
 
 impl WordBuf {
@@ -1351,6 +1408,7 @@ impl WordBuf {
             self.spliced.push('\\');
             self.here.push('\\');
         }
+        self.expands |= !quoted && matches!(c, '*' | '?' | '[' | '{');
         self.pattern.push(c);
         self.spliced.push(c);
         self.here.push(c);
@@ -1400,6 +1458,26 @@ fn body_end(s: &[char], from: usize, doc: &HereDoc, within: bool) -> Option<(usi
         at = next;
     }
     None
+}
+
+/// Whether `s`, what a `$(…)` runs, only writes a text out: a `cat` with a
+/// here-document whose delimiter is quoted, and nothing else; or `:`, what
+/// [`other_readings`] leaves of one.
+fn only_text(s: &[char]) -> bool {
+    let blank = |c: &char| matches!(c, ' ' | '\t');
+    let from = s.iter().take_while(|c| c.is_whitespace()).count();
+    if !s[from..].starts_with(&['c', 'a', 't']) {
+        return s == [':'];
+    }
+    let at = from + 3 + s[from + 3..].iter().take_while(|c| blank(c)).count();
+    if !s[at..].starts_with(&['<', '<']) || s.get(at + 2) == Some(&'<') {
+        return false;
+    }
+    let dash = s.get(at + 2) == Some(&'-');
+    let (doc, end) = delimiter_at(s, at + 2 + usize::from(dash), dash);
+    let line = end + s[end..].iter().take_while(|c| blank(c)).count();
+    let next = (doc.quoted && !doc.delimiter.is_empty() && s.get(line) == Some(&'\n')).then(|| body_end(s, line + 1, &doc, false)).flatten();
+    next.is_some_and(|(_, next)| s[next..].iter().all(|c| c.is_whitespace()))
 }
 
 /// The line of a here-document's body at `at`, without its newline, and where
@@ -1815,6 +1893,7 @@ impl Lexer {
                     w.spliced.push_str(&inner);
                     w.unmodeled = true;
                     w.foreign = true;
+                    w.expands = true;
                     self.i = end + 1;
                 }
                 '\'' => {
@@ -1846,6 +1925,9 @@ impl Lexer {
                     }
                     self.i += 1;
                 }
+            }
+            if let Some(w) = &mut self.word {
+                w.at.get_or_insert(from);
             }
             let read = &self.s[from.min(self.s.len())..self.i.min(self.s.len())];
             match c {
@@ -1979,6 +2061,8 @@ impl Lexer {
             let p = Some(p).filter(|p| p.contains('=')).and_then(|p| prefix.find(p)).map_or(p, |m| &p[m.end()..]);
             p.strip_prefix('@').unwrap_or(p).to_string()
         };
+        // `"$@"` is a word for each argument.
+        let several = w.expands || (w.runs && ["$@", "${@", "[@]"].iter().any(|all| w.pattern.contains(all)));
         self.out.push(CommandWord {
             role,
             segment: self.segment,
@@ -1991,6 +2075,8 @@ impl Lexer {
             word: crate::talk_guard::unescape(&w.pattern),
             stdin: self.stdin,
             inline: self.inline,
+            at: (w.at.unwrap_or(self.i), self.i.min(self.s.len())),
+            text: (!several).then_some(w.runs),
         });
     }
 
@@ -2055,6 +2141,7 @@ impl Lexer {
     fn double_quoted(&mut self) {
         self.i += 1;
         self.buf().quoted = true;
+        let expands = std::mem::take(&mut self.buf().expands);
         while let Some(c) = self.peek().filter(|&c| c != '"') {
             match c {
                 '\\' if matches!(self.s.get(self.i + 1), Some('$' | '`' | '"' | '\\' | '\n')) => {
@@ -2074,6 +2161,8 @@ impl Lexer {
         }
         self.open |= self.i >= self.s.len();
         self.i += 1;
+        let w = self.buf();
+        w.runs |= std::mem::replace(&mut w.expands, expands);
     }
 
     /// A `$` at `self.i`: `$'…'` decoded, `$"…"` as `"…"`, `$HOME` (or
@@ -2096,7 +2185,9 @@ impl Lexer {
             }
             Some('(') => {
                 let end = self.closes(i + 1, quoted);
+                let expands = self.buf().expands;
                 self.raw(i, end + 1);
+                self.buf().expands = expands || !(quoted && only_text(&self.s[i + 2..end]));
             }
             Some('{') => {
                 let end = self.closes(i + 1, quoted);
@@ -2140,6 +2231,7 @@ impl Lexer {
         }
         w.pattern.push_str(&text);
         w.unmodeled = true;
+        w.expands = true;
         self.i = to;
     }
 
