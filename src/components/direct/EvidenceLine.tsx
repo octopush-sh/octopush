@@ -9,12 +9,15 @@ import type { StageEvidence } from "../../lib/ipc";
 export function EvidenceLine({
   evidence,
   stage,
+  beside,
   tour,
   className = "",
 }: {
   evidence: StageEvidence | null | undefined;
   /** Names the stage before "ran" where the surface doesn't. */
   stage?: string;
+  /** The stages that were writing in the same worktree meanwhile (#1944). */
+  beside?: string | null;
   tour?: string;
   className?: string;
 }) {
@@ -46,6 +49,15 @@ export function EvidenceLine({
           </span>
         </Fragment>
       ))}
+      {beside && (
+        <span
+          className="text-[12px] text-octo-mute"
+          title={`${beside} worked in the same worktree while these ran, so they may have checked that work half-done.`}
+        >
+          {" "}
+          · side by side with {beside}
+        </span>
+      )}
     </div>
   );
 }

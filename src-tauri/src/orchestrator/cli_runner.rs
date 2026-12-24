@@ -5331,7 +5331,7 @@ impl CliRunner {
                 // the reviewer's findings. A plain halt-recovery resume has no
                 // feedback and keeps the generic nudge. A dropped deferred
                 // call gets its own prompt.
-                dialect.resume_stdin(stage.feedback.as_deref(), stage.drop_deferred_call),
+                input.continued(&dialect.resume_stdin(stage.feedback.as_deref(), stage.drop_deferred_call)),
             ),
             None => (
                 dialect.argv(&stage.agent_model, &system, stage.max_iterations, read_only, write_scope, &workspace),
@@ -5624,6 +5624,11 @@ impl CliRunner {
             if let Some(note) = crate::codex_trust::untrusted_note(&ctx.workspace_path) {
                 emitter.notice(&format!("{} {}", note.line, note.how));
             }
+        }
+        // Stopped before this process, or between a resume that failed and
+        // its fresh run: nothing starts (#1955).
+        if ctx.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(failed_stage(&crate::orchestrator::runner::unfinished_stage_error(true, 0)));
         }
         let mut child = match command.spawn() {
             Ok(c) => c,
