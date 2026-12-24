@@ -810,31 +810,42 @@ pub(crate) struct Run {
     pub nested: Vec<(usize, Nests, Vec<Run>)>,
     /// It nests more, past the caps.
     pub cut: bool,
+    /// Its programs may not be the ones their names say
+    /// ([`crate::talk_guard`]): a pattern or a script counts as a path too.
+    pub doubts: bool,
 }
 
 /// `command` as the path check reads it (#1201): it and the commands nested
 /// in it, those [`each_command`] reads, in the ways a shell may read each. Past
 /// the caps the rest stays unread: a word that holds one still counts by name.
-/// Pure.
-pub(crate) fn runs(command: &str) -> Vec<Run> {
-    fn at(command: &str, depth: usize, budget: &mut Budget) -> Vec<Run> {
+/// `says`: a message is text ([`crate::talk_guard::messages`]); `doubts`:
+/// [`Run::doubts`]. Pure.
+pub(crate) fn runs(command: &str, says: bool, doubts: bool) -> Vec<Run> {
+    fn at(command: &str, depth: usize, (says, own, doubts): (bool, bool, bool), budget: &mut Budget) -> Vec<Run> {
         let read = Lexer::read(command, Reading::Plain);
         let others: Vec<Lexer> = other_readings(command, &read).iter().map(|line| Lexer::read(line, Reading::Plain)).collect();
         let one = |read: Lexer| {
             let (mut nested, mut cut) = (Vec::new(), false);
-            for n in nested_but(&read, &crate::talk_guard::messages(&read.out)) {
+            let said = if says { crate::talk_guard::messages(&read, own) } else { Messages::default() };
+            let mut inside = nested_but(&read, &said);
+            let line = if says { unsaid(&read, &said, depth) } else { None };
+            let line = line.map_or(read, |line| Lexer::read(&line, Reading::Plain)).lexed();
+            let tools = crate::talk_guard::tools_run(&line.words);
+            inside.extend(tools.into_iter().map(|(segment, text, _)| Nested { text, segment, how: Nests::Apart }));
+            for n in inside {
                 if depth < MAX_COMMAND_NESTING && budget.takes(std::slice::from_ref(&n.text)) {
-                    nested.push((n.segment, n.how, at(&n.text, depth + 1, budget)));
+                    // A variable that `eval`, a `trap` or an alias sets is the line's too.
+                    let own = !matches!(n.how, Nests::Here | Nests::Later);
+                    nested.push((n.segment, n.how, at(&n.text, depth + 1, (says, own, doubts), budget)));
                 } else {
                     cut = true;
                 }
             }
-            let line = unsaid(&read, depth).map_or(read, |line| Lexer::read(&line, Reading::Plain)).lexed();
-            Run { line, nested, cut }
+            Run { line, nested, cut, doubts }
         };
         std::iter::once(read).chain(others).map(one).collect()
     }
-    at(command, 0, &mut Budget::whole())
+    at(command, 0, (says, true, doubts), &mut Budget::whole())
 }
 
 /// A message a command only stores or sends (#1994): where it is in the line,
@@ -844,20 +855,31 @@ pub(crate) struct Message {
     pub runs: bool,
 }
 
-/// The line `read` read, with a plain word in place of each [`Message`] of
-/// its commands, and of those in its `$(…)`; `None` when there is none.
-fn unsaid(read: &Lexer, depth: usize) -> Option<String> {
+/// The messages of a line, in order, and which of its here-documents are one
+/// (#2004).
+#[derive(Default)]
+pub(crate) struct Messages {
+    pub words: Vec<Message>,
+    pub docs: Vec<usize>,
+}
+
+/// The line `read` read, with a plain word in place of each message of its
+/// commands (`said`), blank lines in place of each here-document that is one,
+/// and the same in its `$(…)`; `None` when there is none.
+fn unsaid(read: &Lexer, said: &Messages, depth: usize) -> Option<String> {
     let says = |w: &[char]| matches!(w, ['g', 'i' | 'h']);
     if !read.s.windows(2).any(says) {
         return None;
     }
-    let mut cuts: Vec<(usize, usize, String)> = crate::talk_guard::messages(&read.out).into_iter().map(|m| (m.at.0, m.at.1, "message".to_string())).collect();
+    let mut cuts: Vec<(usize, usize, String)> = said.words.iter().map(|m| (m.at.0, m.at.1, "message".to_string())).collect();
     let messages = cuts.len();
     for &(from, to, _) in read.spans.iter().filter(|span| span.2 == '(' && depth < MAX_COMMAND_NESTING) {
         let within = cuts[..messages].partition_point(|cut| cut.0 <= from).checked_sub(1).is_some_and(|k| from < cuts[k].1);
         let inner = (!within).then(|| Lexer::read(&read.s[from..to].iter().collect::<String>(), Reading::Plain));
-        cuts.extend(inner.and_then(|inner| unsaid(&inner, depth + 1)).map(|text| (from, to, text)));
+        cuts.extend(inner.and_then(|inner| unsaid(&inner, &crate::talk_guard::messages(&inner, true), depth + 1)).map(|text| (from, to, text)));
     }
+    // As many lines as the segments it takes: those after it keep their number.
+    cuts.extend(said.docs.iter().map(|&k| (read.docs[k].0 .0, read.texts[k].0, "\n".repeat(read.texts[k].1))));
     cuts.sort_unstable_by_key(|cut| cut.0);
     let (mut out, mut at) = (String::new(), 0);
     for (from, to, text) in &cuts {
@@ -1099,12 +1121,12 @@ pub(crate) struct Nested {
 /// from the line and from the other bodies, so what it leaves open (a
 /// backtick, a `$(`) ends with it. Pure.
 fn nested_commands(lexer: &Lexer) -> Vec<Nested> {
-    nested_but(lexer, &[])
+    nested_but(lexer, &Messages::default())
 }
 
-/// [`nested_commands`], but for what the text of `said` holds.
-fn nested_but(lexer: &Lexer, said: &[Message]) -> Vec<Nested> {
-    let said: Vec<(usize, usize)> = said.iter().filter(|m| !m.runs).map(|m| m.at).collect();
+/// [`nested_commands`], but for what the text of `messages` holds.
+fn nested_but(lexer: &Lexer, messages: &Messages) -> Vec<Nested> {
+    let said: Vec<(usize, usize)> = messages.words.iter().filter(|m| !m.runs).map(|m| m.at).collect();
     let mut s = lexer.s.clone();
     said.iter().for_each(|&(from, to)| s[from..to].fill(' '));
     let within = |at: usize| said.partition_point(|text| text.0 <= at).checked_sub(1).is_some_and(|k| at < said[k].1);
@@ -1144,7 +1166,7 @@ fn nested_but(lexer: &Lexer, said: &[Message]) -> Vec<Nested> {
         left.extend(&s[at.min(to)..to]);
         spans(&left).into_iter().for_each(|text| add(&mut inner, text));
     }
-    let bodies: Vec<&HereText> = lexer.docs.iter().map(|(_, body)| body).collect();
+    let bodies: Vec<&HereText> = lexer.docs.iter().enumerate().filter(|(k, _)| messages.docs.binary_search(k).is_err()).map(|(_, (_, body))| body).collect();
     let strings = crate::talk_guard::strings_run(&lexer.out, &lexer.starts, &bodies, &read, &gets);
     // One in a text that is read as commands itself is read there, as it says.
     inner.retain(|n| !strings.iter().any(|s| s.segment == n.segment && s.text.contains(&n.text)));
@@ -1273,7 +1295,7 @@ pub(crate) struct CommandWord {
     /// It is one text to its command, whatever the shell expands in it, and
     /// whether that is more than a quoted `"$(cat <<'E' … E)"`
     /// ([`only_text`]). `None` when it may be several: an expansion, a glob or
-    /// braces out of quotes.
+    /// braces out of quotes. A variable's value is always one.
     pub text: Option<bool>,
 }
 
@@ -1399,6 +1421,8 @@ struct WordBuf {
     /// ([`CommandWord::text`]).
     expands: bool,
     runs: bool,
+    /// It holds an expansion, in quotes or not, that isn't [`only_text`].
+    varies: bool,
 }
 
 impl WordBuf {
@@ -1734,10 +1758,10 @@ const UNEVEN: [Reading; 10] = [
 ];
 
 #[derive(Default)]
-struct Lexer {
-    s: Vec<char>,
+pub(crate) struct Lexer {
+    pub s: Vec<char>,
     i: usize,
-    out: Vec<CommandWord>,
+    pub out: Vec<CommandWord>,
     word: Option<WordBuf>,
     segment: usize,
     /// The command's program was seen.
@@ -1764,7 +1788,7 @@ struct Lexer {
     cuts: Vec<(usize, usize)>,
     /// [`Lexed::open`] and [`Lexed::bare`].
     open: bool,
-    bare: String,
+    pub bare: String,
     /// Lexing a here-document's body: every word is `Data`.
     data: bool,
     /// How many here-documents' bodies it is inside (0: the line itself).
@@ -1777,13 +1801,16 @@ struct Lexer {
     lines: Option<std::collections::HashMap<(bool, bool, String), usize>>,
     /// What each `$(…)`, `<(…)`, backtick span and `${…}` outside them holds:
     /// where it starts and ends in `s`, and what opens it.
-    spans: Vec<(usize, usize, char)>,
+    pub spans: Vec<(usize, usize, char)>,
     /// Where the body of each here-document the line opened starts in `s`,
     /// where the line goes on after its end line, and what [`Lexed::bodies`]
     /// has of it.
-    docs: Vec<((usize, usize), HereText)>,
+    pub docs: Vec<((usize, usize), HereText)>,
+    /// Where the text of each of `docs` ends in `s`, and how many segments it
+    /// takes.
+    texts: Vec<(usize, usize)>,
     /// [`Lexed::starts`], and where in `s` each segment starts.
-    starts: Vec<char>,
+    pub starts: Vec<char>,
     at: Vec<usize>,
     /// [`Lexed::comment`] and [`Lexed::unnamed`].
     comment: bool,
@@ -1806,6 +1833,12 @@ impl Lexer {
         let mut lexer = Lexer { s: line.chars().collect(), reading, at: vec![0], ..Lexer::default() };
         lexer.run();
         lexer
+    }
+
+    /// What the span `from..to` runs, read as a line.
+    pub(crate) fn inner(&self, (from, to, kind): (usize, usize, char)) -> Self {
+        let text = &self.s[from..to];
+        Lexer::read(&if kind == '`' { unticked(text) } else { text.iter().collect() }, Reading::Plain)
     }
 
     fn lexed(self) -> Lexed {
@@ -1894,6 +1927,7 @@ impl Lexer {
                     w.unmodeled = true;
                     w.foreign = true;
                     w.expands = true;
+                    w.varies = true;
                     self.i = end + 1;
                 }
                 '\'' => {
@@ -2048,6 +2082,7 @@ impl Lexer {
         let assigns = w.pattern.split_once('=').is_some_and(|(n, _)| {
             n.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic()) && n.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric())
         });
+        let sets = assigns && target.is_none() && !self.started && !self.data && !self.here_string;
         let role = if self.data || std::mem::take(&mut self.here_string) {
             WordRole::Data
         } else if target.is_some() || self.started || assigns {
@@ -2076,7 +2111,7 @@ impl Lexer {
             stdin: self.stdin,
             inline: self.inline,
             at: (w.at.unwrap_or(self.i), self.i.min(self.s.len())),
-            text: (!several).then_some(w.runs),
+            text: if sets { Some(w.varies) } else { (!several).then_some(w.runs) },
         });
     }
 
@@ -2185,9 +2220,11 @@ impl Lexer {
             }
             Some('(') => {
                 let end = self.closes(i + 1, quoted);
-                let expands = self.buf().expands;
+                let (expands, varies) = (self.buf().expands, self.buf().varies);
                 self.raw(i, end + 1);
-                self.buf().expands = expands || !(quoted && only_text(&self.s[i + 2..end]));
+                let text = only_text(&self.s[i + 2..end]);
+                self.buf().expands = expands || !(quoted && text);
+                self.buf().varies = varies || !text;
             }
             Some('{') => {
                 let end = self.closes(i + 1, quoted);
@@ -2232,6 +2269,7 @@ impl Lexer {
         w.pattern.push_str(&text);
         w.unmodeled = true;
         w.expands = true;
+        w.varies = true;
         self.i = to;
     }
 
@@ -2285,7 +2323,9 @@ impl Lexer {
             self.shape.push(format!("h{body}"));
             // Past the body's last word (an open quote takes the newline
             // that would end its line); the next command's number is this.
+            let before = segment;
             segment = sub.out.last().map_or(sub.segment, |w| sub.segment.max(w.segment + 1));
+            self.texts.push((end, segment - before));
             self.segment = self.segment.max(segment.saturating_sub(1));
             self.out.extend(sub.out);
         }
@@ -11749,7 +11789,7 @@ mod tests {
         assert_eq!(nested_commands("cat <<E\n$(a)\nE\necho $(b)"), ["b", "a"]);
         let many = format!("cat <<E\n{}\nE\necho $(b)", "`a` ".repeat(MAX_NESTED_COMMANDS + 1));
         assert!(each_command(&many, |_| None::<()>).is_err());
-        let read = &runs(&many)[0];
+        let read = &runs(&many, true, false)[0];
         assert!(read.nested.len() == MAX_NESTED_COMMANDS && read.nested[0].1 == Nests::Apart && read.nested[1].1 == Nests::Body);
     }
 
