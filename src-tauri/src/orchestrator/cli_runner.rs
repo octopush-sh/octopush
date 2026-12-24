@@ -5206,7 +5206,7 @@ impl CliRunner {
                 // the reviewer's findings. A plain halt-recovery resume has no
                 // feedback and keeps the generic nudge. A dropped deferred
                 // call gets its own prompt.
-                dialect.resume_stdin(stage.feedback.as_deref(), stage.drop_deferred_call),
+                input.continued(&dialect.resume_stdin(stage.feedback.as_deref(), stage.drop_deferred_call)),
             ),
             None => (
                 dialect.argv(&stage.agent_model, &system, stage.max_iterations, read_only, write_scope, &workspace),

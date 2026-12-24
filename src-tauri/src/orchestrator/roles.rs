@@ -24,6 +24,13 @@ pub struct RoleDef {
     pub is_builtin: bool,
 }
 
+impl RoleDef {
+    /// An Action role: it may commit, push, merge and release.
+    pub fn ships(&self) -> bool {
+        self.environment == RoleEnvironment::Action
+    }
+}
+
 /// Worktree preamble — the historical default: a non-interactive pipeline worker
 /// that leaves changes uncommitted for the next stage and never touches git.
 pub const PREAMBLE_WORKTREE: &str = "You are one stage in an automated, headless build pipeline. \

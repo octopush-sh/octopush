@@ -255,11 +255,27 @@ pub struct StageInput {
     /// project, one line per peer naming it and the shared files
     /// (`collisions::concurrent_work_note`). `None` when nothing overlaps.
     pub concurrent_work: Option<String>,
+    /// The stages of this run writing in the same worktree while this one
+    /// works, and what to keep off for them (#1944, `parallel::prompt_note`).
+    /// `None` when it writes alone. The one part of the input that a
+    /// continued conversation is given too ([`Self::continued`]).
+    pub side_by_side: Option<String>,
     /// A `code_review` / `security_review` stage's repository review rules
     /// (#1361): REVIEW.md from the default branch, rendered as a fenced data
     /// section (`review_rubric::ReviewRubric::prompt_section`). `None` for
     /// other roles, without the file, or when the project turned it off.
     pub review_rubric: Option<String>,
+}
+
+impl StageInput {
+    /// What a stage that continues its own conversation is told: `prompt`,
+    /// and who writes beside it now.
+    pub fn continued(&self, prompt: &str) -> String {
+        match &self.side_by_side {
+            Some(note) => format!("{prompt}\n\n{note}"),
+            None => prompt.to_string(),
+        }
+    }
 }
 
 /// A director's hot-edit riding along with a re-run: validated BEFORE any

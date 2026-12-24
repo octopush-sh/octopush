@@ -256,6 +256,12 @@ interface RunsState {
   ) => void;
 }
 
+/** A decision the backend refused (the stage was decided elsewhere, or a
+ *  sibling is still at work), said calmly. */
+export function toastRefusal(e: unknown): void {
+  pushToast({ level: "info", title: "Nothing changed", body: String(e).split("\n")[0] });
+}
+
 function replaceRunInList(list: Run[], run: Run): Run[] {
   const idx = list.findIndex((r) => r.id === run.id);
   if (idx === -1) return [run, ...list];
@@ -714,14 +720,9 @@ export const useRunsStore = create<RunsState>((set, get) => ({
       await ipc.resolveCheckpoint(runId, stageId, action, opts);
     } catch (e) {
       ok = false;
-      // A refusal (e.g. the stage was already decided elsewhere) is shown
-      // calmly — the callers fire-and-forget — and the refresh below brings
-      // the canvas up to what is actually waiting.
-      pushToast({
-        level: "info",
-        title: "Nothing changed",
-        body: String(e).split("\n")[0],
-      });
+      // The callers fire-and-forget: the refresh below brings the canvas up
+      // to what is actually waiting.
+      toastRefusal(e);
     }
     await get().refreshDetail(runId);
     return ok;

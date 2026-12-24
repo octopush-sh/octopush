@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactElement } from "react";
 import { Ban, CircleStop, Maximize2, Pause } from "lucide-react";
-import { useRunsStore } from "../stores/runsStore";
+import { toastRefusal, useRunsStore } from "../stores/runsStore";
 import { usePipelineStore } from "../stores/pipelineStore";
 import { beaconAnchor } from "../lib/beacon";
 import { DIRECT_CARD, iconButtonClass } from "../lib/directStyles";
@@ -215,7 +215,8 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
       selectRun(workspaceId, null);
     };
 
-    const showRunControls = run.status === "running" && !blockedStage;
+    // A stage that halted beside one still at work leaves Stop within reach.
+    const showRunControls = run.status === "running" && (!blockedStage || !!runningStage);
     body = (
       // Atelier, refined (#1352 PR 8, spec §4.4): the run view sits on the
       // canvas's ground. The run header and the stage track are chrome; the
@@ -414,7 +415,13 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
             if (blockedStage) void resolveGate(run.id, blockedStage.id, "send_back", { feedback: fb || undefined });
           }}
           onAnswerBlocker={(answers) => {
-            if (blockedStage) void answerBlocker(run.id, blockedStage.id, answers);
+            // Refused while a sibling is still at work (#1944), say: the
+            // answers stay in the form.
+            if (blockedStage)
+              void answerBlocker(run.id, blockedStage.id, answers).catch((e) => {
+                toastRefusal(e);
+                return refreshDetail(run.id).catch(() => {});
+              });
           }}
           onRunAgain={onRunAgain}
         />
