@@ -12,7 +12,7 @@ interface RoutinesState {
   loaded: boolean;
   loading: boolean;
   /** Routine ids with an in-flight `runNow` — the button disables + spins while
-   *  a fire is running (its condition eval can take up to 30s). */
+   *  a fire is running (its condition can take up to 10 minutes). */
   runningNow: string[];
   /** The phase each in-flight `runNow` reported last (a fresh routine's setup
    *  script can take up to 10 minutes). */
@@ -37,11 +37,14 @@ function handleError(e: unknown, fallbackTitle: string): boolean {
   return false;
 }
 
-/** What an in-flight "Run now" is waiting on, as one mono line. */
-export function describeRoutinePhase(phase: RoutinePhase): string {
+/** What an in-flight "Run now" is waiting on, as one mono line. A condition
+ *  with a time limit of its own (`limitSecs`) says how long it may take, so a
+ *  ten-minute one doesn't read as stuck. */
+export function describeRoutinePhase(phase: RoutinePhase, limitSecs?: number | null): string {
   switch (phase) {
     case "condition":
-      return "checking its condition…";
+      if (limitSecs == null) return "checking its condition…";
+      return `checking its condition, up to ${limitSecs % 60 === 0 ? `${limitSecs / 60} min` : `${limitSecs}s`}…`;
     case "workspace":
       return "making a fresh workspace…";
     case "setup":
@@ -115,7 +118,8 @@ export const useRoutinesStore = create<RoutinesState>((set, get) => ({
 
   runNow: async (id) => {
     // Ignore a re-click while this routine's fire is already in flight (its
-    // condition eval can take up to 30s) — no duplicate concurrent fires.
+    // condition can take up to 10 minutes). The backend skips a second fire
+    // too, whoever started the first (`still_firing` below).
     if (get().runningNow.includes(id)) return;
     set({ runningNow: [...get().runningNow, id] });
     // Follow the fire's phases so the row can say what it is waiting on
@@ -149,6 +153,13 @@ export const useRoutinesStore = create<RoutinesState>((set, get) => ({
           body: `Run ${CLAUDE_LOGIN_COMMAND} in a terminal, then run it again. Routines on Claude Code skip their fires until the sign-in check passes.`,
           command: CLAUDE_LOGIN_COMMAND,
           timeout: 10000,
+        });
+      } else if (outcome.skip === "still_firing") {
+        // The schedule (or another window) started it first.
+        pushToast({
+          level: "info",
+          title: "Already firing",
+          body: `Nothing new was started${outcome.reason ? `: ${outcome.reason}` : ""}.`,
         });
       } else {
         // Honest skip: show exactly why (condition not met/error, workspace
