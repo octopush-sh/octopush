@@ -23,6 +23,7 @@
 //! | `claude auth status --json` (`loggedIn`, `loginExpiresAt`) | `agent_adapter::parse_claude_auth_status`, `agent_adapter::parse_claude_logged_in` |
 //! | managed settings `modelPricing` (profile, `managed-settings.json`, `managed-settings.d/`) | `agent_adapter::managed_model_pricing`, `agent_adapter::read_managed_settings_files` |
 //! | managed settings `lockedEffortLevel`, `maxEffortLevel` (same sources) | `agent_adapter::managed_effort`, `orchestrator::managed_stage_effort` |
+//! | `--settings` `sandbox.network.allowLocalPorts` (the value shape 2.1.358 loads) | `orchestrator::cli_runner::open_workspace_ports`, `cli_runner::allow_local_ports_value` |
 //! | OpenTelemetry logs export, OTLP/HTTP JSON (`claude_code.api_request`) | `otel_receiver::parse_logs` |
 //! | the begin line of a handed-off story, and what `verify.sh` records under `<version>/begin-on-arrival/` | `tests/begin-on-arrival/begin-lines.tsv` (its code arrives with slice 2 of #1831), `ship_guard::reply_for` |
 
@@ -4354,6 +4355,57 @@ fn home_instructions_fixture_names_what_the_check_reads() {
         );
         assert_eq!(skipped.map(|s| s.files), Some(found), "[{fx}] `{name}` alone is skipped");
     }
+}
+
+/// The shape Claude Code 2.1.358 loads for `sandbox.network.allowLocalPorts`
+/// (see the 2.1.358 README): an array of whole numbers from 1 to 65535.
+fn allow_local_ports_loads(value: &Value) -> bool {
+    value.as_array().is_some_and(|ports| {
+        ports.iter().all(|p| p.as_u64().is_some_and(|n| (1..=65535).contains(&n)))
+    })
+}
+
+#[test]
+fn allow_local_ports_fixture_pins_the_shape_we_write() {
+    use crate::orchestrator::cli_runner::{allow_local_ports_value, open_workspace_ports, LocalPorts, ALLOW_LOCAL_PORTS_FLOOR};
+    use crate::workspace_ports::{PortBlock, BLOCK_SIZE, RANGE_END, RANGE_START};
+    // Observed by hand (see the 2.1.358 README): which values Claude Code
+    // loads, and which make it refuse the whole settings value.
+    const REL: &str = "settings/allow-local-ports.txt";
+    let rec = synthesized("2.1.358");
+    let fx = rec.label(REL);
+    let rows: Vec<(bool, Value)> = rec
+        .text(REL)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let (outcome, json) = l.split_once(' ').unwrap_or_else(|| panic!("[{fx}] `{l}` has no value"));
+            let loads = match outcome {
+                "loads" => true,
+                "refused" => false,
+                other => panic!("[{fx}] `{other}` is neither loads nor refused"),
+            };
+            (loads, serde_json::from_str(json).unwrap_or_else(|e| panic!("[{fx}] `{json}` is not JSON: {e}")))
+        })
+        .collect();
+    assert!(rows.iter().any(|(l, _)| *l) && rows.iter().any(|(l, _)| !*l), "[{fx}] needs both outcomes");
+    for (loads, value) in &rows {
+        assert_eq!(allow_local_ports_loads(value), *loads, "[{fx}] {value} reads otherwise than Claude Code did");
+    }
+    // What we write, for the first and the last block of the range, loads.
+    for base in [RANGE_START, RANGE_END - BLOCK_SIZE] {
+        let block = PortBlock::new(base);
+        let value = allow_local_ports_value(block);
+        assert!(allow_local_ports_loads(&value), "[{fx}] we write {value}");
+        assert_eq!(value.as_array().map(Vec::len), Some(BLOCK_SIZE as usize));
+        let mut args = build_cli_args("m", "sys", 10, false);
+        let got = open_workspace_ports(CliDialect::Claude, "none", true, Some(rec.version.as_str()), Some(block), &mut args);
+        assert_eq!(got, LocalPorts::Opened(block));
+        let at = args.iter().position(|a| a == "--settings").unwrap() + 1;
+        let settings: Value = serde_json::from_str(&args[at]).unwrap();
+        assert!(allow_local_ports_loads(&settings["sandbox"]["network"]["allowLocalPorts"]), "[{fx}] {settings}");
+    }
+    assert!(crate::agent_adapter::version_at_least(&rec.version, ALLOW_LOCAL_PORTS_FLOOR));
 }
 
 const FRONTMATTER_LIMIT_VERSION: &str = "2.1.340";

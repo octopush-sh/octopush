@@ -86,6 +86,16 @@ describe("CrewImportSheet", () => {
     expect(importMock).not.toHaveBeenCalled();
   });
 
+  it("shows beside the verdict which stages their author lets run side by side (#1944)", async () => {
+    // Plan can't write, so its mark changes nothing and isn't shown.
+    previewMock.mockResolvedValue({ ...GOOD, stages: GOOD.stages.map((s) => ({ ...s, parallelSafe: s.position < 2 })) });
+    useCrewImportStore.getState().show("{crew}", null);
+    render(<CrewImportHost />);
+    const said = await screen.findAllByTestId("crew-stage-side-by-side");
+    expect(said).toHaveLength(1);
+    expect(said[0].closest("li")).toHaveTextContent(/Implement\s*writer\s*side by side/);
+  });
+
   it("a CLI stage shows its full shell and dialect instead of a tool list, and the header counts it", async () => {
     previewMock.mockResolvedValue({
       ...GOOD,

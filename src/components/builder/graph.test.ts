@@ -67,6 +67,27 @@ function tedge(source: string, target: string): StageEdge {
   return { id: `f-${source}-${target}`, source, target, type: "flow", data: { kind: "flow" } };
 }
 
+describe("a stage's side-by-side mark (#1944)", () => {
+  const saved = (stages: ReturnType<typeof graphToStageDrafts>) =>
+    ({ pipeline: { id: "p" }, stages: stages.map((s, position) => ({ ...s, id: `s${position}`, pipelineId: "p", position })) }) as never;
+
+  it("survives a save and a reopen, and is left out when off", () => {
+    const a = node("a", "implement");
+    a.data.parallelSafe = true;
+    const drafts = graphToStageDrafts([a, node("b", "implement", 0, 1)], [flow("a", "b")]);
+    expect(drafts.map((d) => d.parallelSafe)).toEqual([true, undefined]);
+    const again = draftToGraph(saved(drafts));
+    expect(graphToStageDrafts(again.nodes, again.edges)).toEqual(drafts);
+  });
+
+  it("is dropped when the stage's role ships", () => {
+    setArchetypes([...SEED_ROLES, makeRole({ key: "merge", label: "Merge", artifactKind: "note", canLoop: false, environment: "action" })]);
+    const m = node("m", "merge");
+    m.data.parallelSafe = true;
+    expect(graphToStageDrafts([m], [])[0]).not.toHaveProperty("parallelSafe");
+  });
+});
+
 describe("newStageData", () => {
   it("defaults a new stage to the current review tier, never Sonnet 4.6", () => {
     expect(newStageData("implement").agentModel).toBe("claude-sonnet-5-5");
