@@ -1,5 +1,5 @@
 {
-  "$comment": "Pins TS `isTransientHalt` (runStatus.ts) to Rust `fleet_status::is_transient_halt` (the menu bar Octo's `stalled`). Both test suites read this file. Transient: a fault Resume answers (rate limit, overload, 5xx inside an `API error` framing, a dropped connection, a time-out, the relaunch's `interrupted` stamp, a Claude plan limit). Never a hook-deferred tool halt, a compaction thrash, an expired sign-in or a resume refused for another account's session, whatever its tail says; network words only on word boundaries; numbers only inside the `API error <code>` framing.",
+  "$comment": "Pins TS `isTransientHalt` (runStatus.ts) to Rust `fleet_status::is_transient_halt` (the menu bar Octo's `stalled`). Both test suites read this file. Transient: a fault Resume answers (rate limit, overload, 5xx inside an `API error` framing, a dropped connection, a time-out, the relaunch's `interrupted` stamp, a Claude plan limit). Never a hook-deferred tool halt, a compaction thrash, an expired sign-in, a resume refused for another account's session or a skill that can't build its prompt, whatever its tail says; network words only on word boundaries; numbers only inside the `API error <code>` framing.",
   "transient": [
     "Anthropic API error 429 Too Many Requests: rate_limit_error",
     "Anthropic API error 529: overloaded_error",
@@ -31,6 +31,7 @@
     "Claude Code kept compacting: its fixed context (CLAUDE.md) leaves too little room.\n(halt: compaction_thrash)\nfile: CLAUDE.md\n— stderr —\nAPI request timed out; rate_limit retried",
     "Claude sign-in expired: run `claude auth login`, then resume.\n(halt: sign_in_expired)\nOAuth token has expired · Please run /login\n— stderr —\nrequest timed out; rate_limit retried",
     "This session began on another Claude account or API key, so Claude Code didn't continue it on this one.\n(halt: account_switch_refused)\nclaude exited with an error\n— stderr —\nconnection reset; rate_limit retried",
+    "The skill /deploy-check couldn't build its prompt: its shell command failed. Fix the skill in .claude/skills (or ask the repo's owner), then re-run.\n(halt: skill_prompt_failed)\n— stderr —\nError: /deploy-check: shell command timed out; rate_limit retried",
     "tool mcp__cloudflare-dns__create_record crashed",
     "wrote dnsmasq.conf",
     "subrequest failedover",

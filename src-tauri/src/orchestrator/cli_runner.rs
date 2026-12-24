@@ -1083,6 +1083,7 @@ pub(crate) fn apply_plan_limit(mut outcome: StageOutcome, watch: &PlanLimitWatch
             || is_session_not_saved(e)
             || is_compaction_thrash(e)
             || is_account_switch_refused(e)
+            || is_skill_prompt_failed(e)
     });
     if own_cause {
         return outcome;
@@ -1187,6 +1188,7 @@ pub(crate) fn apply_sign_in_expired(mut outcome: StageOutcome, watch: &PlanLimit
             || is_settings_refused(e)
             || is_sign_in_expired(e)
             || is_account_switch_refused(e)
+            || is_skill_prompt_failed(e)
     });
     if own_cause {
         return outcome;
@@ -1313,7 +1315,8 @@ pub(crate) fn apply_account_switch_refused(
         || is_session_not_saved(error)
         || is_compaction_thrash(error)
         || is_settings_refused(error)
-        || is_account_switch_refused(error);
+        || is_account_switch_refused(error)
+        || is_skill_prompt_failed(error);
     if own_cause || !(account_switch_refused_text(error) || account_switch_refused_text(evidence)) {
         return outcome;
     }
@@ -1808,6 +1811,135 @@ pub(crate) fn refused_setting(
 fn settings_refused_error(line: &str, stderr: &str) -> String {
     let error = format!("{SETTINGS_REFUSED}: {line}");
     let tail = stderr_tail(stderr, 10);
+    if tail.is_empty() { error } else { format!("{error}\n— stderr —\n{tail}") }
+}
+
+// ─── A skill or custom command that can't build its prompt (#1669) ────────
+//
+// Since 2.1.346 `claude -p` exits 1, not 0, when a skill or custom command
+// named in the prompt can't build its prompt, such as when its `!` shell
+// command fails. No turn runs: the repo's skill is broken, not the model or
+// the crew, so a retry or a stronger model spends money on a prompt that can
+// never build. The stage halts naming the skill, with nothing to resume.
+
+/// The marker line in the error of such a stage ([`is_skill_prompt_failed`]).
+pub const SKILL_PROMPT_FAILED: &str = "(halt: skill_prompt_failed)";
+
+/// True when a stage error is a skill or command that couldn't build its
+/// prompt: never escalated, never transient. The director fixes the skill,
+/// then re-runs.
+pub fn is_skill_prompt_failed(error: &str) -> bool {
+    error.lines().any(|l| l == SKILL_PROMPT_FAILED)
+}
+
+/// What Claude Code said about a skill or custom command whose prompt failed
+/// to build ([`skill_prompt_failure`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SkillPromptFailure {
+    /// `"skill"` or `"command"` when the line says which; `None` when it
+    /// only names `/name`.
+    pub kind: Option<&'static str>,
+    /// The name without its leading `/`, when the line gives one.
+    pub name: Option<String>,
+    /// The line says a shell command failed.
+    pub shell: bool,
+    /// Claude Code's own line, without a leading `Error: `, at most 400 chars.
+    pub line: String,
+}
+
+/// Claude Code's line for a skill or command whose prompt couldn't be
+/// built, from the result's `errors` (first), its `result` text, then
+/// stderr. The exact 2.1.346 wording isn't recorded yet, so a line counts
+/// when it says a prompt couldn't be built (or a shell command failed) and
+/// names a skill or command: `skill /name`, `command "name"`, a line that
+/// starts with `/name`, or the words "skill", "custom command" or "slash
+/// command". A lone "shell command failed" names neither. Pure.
+pub(crate) fn skill_prompt_failure(
+    errors: Option<&serde_json::Value>,
+    result: &str,
+    stderr: &str,
+) -> Option<SkillPromptFailure> {
+    static FAILED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)\b(?:couldn't|could not|can't|cannot|unable to|failed to)\s+(?:build|expand|render|prepare|load)\b[^\n]{0,40}?\bprompt\b",
+            r"|\bprompt\b[^\n]{0,40}?\bfailed\b",
+            r"|\bshell command\b[^\n]{0,60}?\b(?:failed|exited|non-?zero)\b",
+        ))
+        .expect("skill prompt pattern")
+    });
+    static NAMED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)\b(shell\s+)?(skill|command)\b[\s:]+(?:/([\w][\w:.-]*)|[`'"]/?([\w][\w:.-]*)[`'"])"#)
+            .expect("skill name pattern")
+    });
+    static LEADING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^/([A-Za-z0-9][\w:.-]*)").expect("slash name pattern")
+    });
+    static WORD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(skill)\b|\b(?:custom|slash)\s+(command)\b").expect("skill word pattern")
+    });
+    static SHELL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\bshell\b|\bexit(?:ed)?\s+(?:code|status|with)\b|\bnon-?zero\b").expect("shell pattern")
+    });
+    let kind_of = |w: &str| if w.eq_ignore_ascii_case("skill") { "skill" } else { "command" };
+    let read = |raw: &str| -> Option<SkillPromptFailure> {
+        let l = raw.trim();
+        let l = l.strip_prefix("Error:").map(str::trim_start).unwrap_or(l);
+        if !FAILED.is_match(l) {
+            return None;
+        }
+        let named = NAMED.captures_iter(l).find(|c| c.get(1).is_none()).map(|c| {
+            let name = c.get(3).or_else(|| c.get(4)).map(|m| m.as_str());
+            (Some(kind_of(&c[2])), name)
+        });
+        let (kind, name) = named
+            .or_else(|| LEADING.captures(l).map(|c| (None, c.get(1).map(|m| m.as_str()))))
+            .or_else(|| {
+                WORD.captures(l).map(|c| (Some(if c.get(1).is_some() { "skill" } else { "command" }), None))
+            })?;
+        let name = name.map(|n| n.trim_end_matches(['.', ':']).to_string()).filter(|n| !n.is_empty());
+        // A `/name` alone says skill or command; the words say which.
+        let kind = kind.or_else(|| WORD.captures(l).map(|c| if c.get(1).is_some() { "skill" } else { "command" }));
+        Some(SkillPromptFailure { kind, name, shell: SHELL.is_match(l), line: l.chars().take(400).collect() })
+    };
+    let error_lines = errors
+        .and_then(|e| e.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.as_str())
+        .flat_map(str::lines);
+    let found: Vec<SkillPromptFailure> =
+        error_lines.chain(result.lines()).chain(stderr.lines()).filter_map(read).collect();
+    // A line that names the skill beats one that only says a skill failed.
+    found.iter().find(|f| f.name.is_some()).or_else(|| found.first()).cloned()
+}
+
+/// The first line of such a halt: what the journal, the run bar, Mission
+/// Control and a Routine's run show. Its cause ends at the first ". ", which
+/// `haltCause` (stageHalt.ts) splits on; a name holds no space.
+pub(crate) fn skill_prompt_failed_line(f: &SkillPromptFailure) -> String {
+    let named = |what: &str| match &f.name {
+        Some(n) => format!("The {what} /{n}"),
+        None => format!("A {what}"),
+    };
+    let (subject, fix) = match f.kind {
+        Some("skill") => (named("skill"), "Fix the skill in .claude/skills"),
+        Some(_) => (named("command"), "Fix the command in .claude/commands"),
+        None => (named("skill or command"), "Fix it in .claude/skills or .claude/commands"),
+    };
+    let shell = if f.shell { ": its shell command failed" } else { "" };
+    format!("{subject} couldn't build its prompt{shell}. {fix} (or ask the repo's owner), then re-run.")
+}
+
+/// The error of such a stage: [`skill_prompt_failed_line`],
+/// [`SKILL_PROMPT_FAILED`], Claude Code's own line when the stderr tail
+/// doesn't already carry it, then that tail.
+pub(crate) fn skill_prompt_failed_error(f: &SkillPromptFailure, stderr: &str) -> String {
+    let mut error = format!("{}\n{SKILL_PROMPT_FAILED}", skill_prompt_failed_line(f));
+    let tail = stderr_tail(stderr, 10);
+    if !tail.contains(&f.line) {
+        error.push('\n');
+        error.push_str(&f.line);
+    }
     if tail.is_empty() { error } else { format!("{error}\n— stderr —\n{tail}") }
 }
 
@@ -2457,6 +2589,33 @@ fn outcome_of_result(
                 status: StageStatus::Failed,
                 tool_calls: vec![],
                 error: Some(settings_refused_error(&line, stderr_text)),
+                verdict: None,
+                session_id: None,
+                blocked: None,
+                blocked_transcript: None,
+            };
+        }
+        // A skill or custom command in the prompt couldn't build its prompt
+        // (exit 1 since 2.1.346, #1669): name it. No turn ran, so there is
+        // no session to resume, and a stronger model meets the same skill.
+        if let Some(f) = skill_prompt_failure(parsed.errors.as_ref(), &parsed.result, stderr_text) {
+            return StageOutcome {
+                cli: Default::default(),
+                peer_spend: Vec::new(),
+                artifact: StageArtifact {
+                    kind: ArtifactKind::Note,
+                    text: String::new(),
+                    payload: None,
+                    refs_worktree: false,
+                },
+                input_tokens: parsed.usage.input_tokens,
+                output_tokens: parsed.usage.output_tokens,
+                cache_read_tokens: parsed.usage.cache_read_input_tokens,
+                cache_creation_tokens: parsed.usage.cache_creation_input_tokens,
+                cost_usd: parsed.total_cost_usd,
+                status: StageStatus::Failed,
+                tool_calls: vec![],
+                error: Some(skill_prompt_failed_error(&f, stderr_text)),
                 verdict: None,
                 session_id: None,
                 blocked: None,
@@ -5699,6 +5858,12 @@ impl CliRunner {
                 None if !exit_success && refused_setting(None, &stderr_out, None).is_some() => {
                     let line = refused_setting(None, &stderr_out, None).unwrap_or_default();
                     Ok(failed_stage(&settings_refused_error(&line, &stderr_out)))
+                }
+                // No result event, but stderr names a skill or command that
+                // couldn't build its prompt (#1669).
+                None if !exit_success && skill_prompt_failure(None, "", &stderr_out).is_some() => {
+                    let f = skill_prompt_failure(None, "", &stderr_out).expect("checked above");
+                    Ok(failed_stage(&skill_prompt_failed_error(&f, &stderr_out)))
                 }
                 None => {
                     let recent = tail.into_iter().collect::<Vec<_>>().join("\n");

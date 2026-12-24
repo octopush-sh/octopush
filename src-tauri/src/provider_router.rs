@@ -282,10 +282,17 @@ impl ProviderRouter {
                 let Some(def) = defaults.get(&p.name) else { continue };
                 for (idx, def_model) in def.models.iter().enumerate() {
                     if !p.models.iter().any(|m| m.id == def_model.id) {
-                        // Keep the builtin order (current models first) so a
-                        // newly shipped model leads its provider's list and
-                        // the picker's tag-based Recommended rows.
-                        let at = idx.min(p.models.len());
+                        // Right after the builtin before it (already in the
+                        // list: this loop adds them in order), wherever the
+                        // user's list has that one; the first builtin leads.
+                        // Ties between models (`opus`, `sonnet`, the lighter
+                        // tier) go by the saved order, so a position counted
+                        // from the top would move those defaults in a list
+                        // that starts with anything else: Fable 5.1, which
+                        // v0.4.89 to v0.4.118 saved first, or a model of the
+                        // user's (#1854).
+                        let before = idx.checked_sub(1).map(|i| &def.models[i].id);
+                        let at = p.models.iter().position(|m| Some(&m.id) == before).map_or(0, |i| i + 1);
                         p.models.insert(at, def_model.clone());
                     }
                 }
@@ -828,12 +835,52 @@ pub(crate) fn builtin_providers() -> HashMap<String, ProviderConfig> {
                     supports_tools: true,
                     tags: vec!["best reasoning".into(), "largest ctx".into()],
                 },
+                // Opus 5.6 and Sonnet 5.6 (models overview and pricing page,
+                // checked 2026-12-23): 1M context, 128K max output. Each sits
+                // right after its 5.5, here and in a saved catalog that gains
+                // it (`load`), with the same tags and price. Task types,
+                // helpers and seeded crews take the first builtin with a tag;
+                // an `opus` / `sonnet` sub-agent and the crew report's lighter
+                // tier compare prices in the saved catalog and take the first
+                // on a tie. So all of them stay on 5.5 until the owner moves
+                // them (#1854), except the last two where the user's own
+                // price edit breaks the tie.
+                ModelInfo {
+                    id: "claude-opus-5-6".into(),
+                    max_output: Some(128_000),
+                    unpriced: false,
+                    superseded_by: None,
+                    display_name: "Claude Opus 5.6".into(),
+                    input_cost_per_m: 4.0,
+                    output_cost_per_m: 20.0,
+                    cache_read_cost_per_m: 0.20,
+                    cache_creation_cost_per_m: 5.0,
+                    max_context: 1_000_000,
+                    supports_vision: true,
+                    supports_tools: true,
+                    tags: vec!["best reasoning".into(), "largest ctx".into()],
+                },
                 ModelInfo {
                     id: "claude-sonnet-5-5".into(),
                     max_output: Some(128_000),
                     unpriced: false,
                     superseded_by: None,
                     display_name: "Claude Sonnet 5.5".into(),
+                    input_cost_per_m: 2.0,
+                    output_cost_per_m: 10.0,
+                    cache_read_cost_per_m: 0.10,
+                    cache_creation_cost_per_m: 2.50,
+                    max_context: 1_000_000,
+                    supports_vision: true,
+                    supports_tools: true,
+                    tags: vec!["balanced".into(), "coding".into()],
+                },
+                ModelInfo {
+                    id: "claude-sonnet-5-6".into(),
+                    max_output: Some(128_000),
+                    unpriced: false,
+                    superseded_by: None,
+                    display_name: "Claude Sonnet 5.6".into(),
                     input_cost_per_m: 2.0,
                     output_cost_per_m: 10.0,
                     cache_read_cost_per_m: 0.10,
@@ -1227,14 +1274,15 @@ mod tests {
         assert!(providers.contains_key("anthropic"));
         assert!(providers.contains_key("openai"));
         let anthropic = &providers["anthropic"];
-        // 4 current (fable-5-2, opus-5-5, sonnet-5-5, haiku-5-5) + 5 previous
-        // (fable-5-1, fable-5, opus-4-8, sonnet-5, haiku-4-5) + 2 legacy
-        // (opus-4-6, sonnet-4-6).
-        assert_eq!(anthropic.models.len(), 11);
+        // 6 current (fable-5-2, opus-5-5, opus-5-6, sonnet-5-5, sonnet-5-6,
+        // haiku-5-5) + 5 previous (fable-5-1, fable-5, opus-4-8, sonnet-5,
+        // haiku-4-5) + 2 legacy (opus-4-6, sonnet-4-6).
+        assert_eq!(anthropic.models.len(), 13);
         assert!(anthropic.enabled);
         // Current-generation ids must be present and priced (regression F2).
         for id in [
             "claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
+            "claude-opus-5-6", "claude-sonnet-5-6",
             "claude-fable-5-1", "claude-opus-4-8", "claude-sonnet-5", "claude-fable-5",
             "claude-haiku-4-5",
         ] {
@@ -1360,6 +1408,159 @@ mod tests {
             (TaskType::Testing, "claude-haiku-5-5"),
         ] {
             assert_eq!(router.suggest_model(&task).model_id, expected, "{task:?}");
+        }
+    }
+
+    /// Opus 5.6 and Sonnet 5.6 are offered (1M context, 128K output) without
+    /// moving what anything uses by default (#1854): the tag lookups (task
+    /// types, helpers, seeded crews), an `opus` / `sonnet` sub-agent with no
+    /// tier mapped, and the crew report's lighter tier all stay on 5.5. A
+    /// catalog saved before them gets each right after its 5.5, with the
+    /// user's own edits kept.
+    #[test]
+    #[serial_test::serial(pricing_catalog)]
+    fn an_existing_catalog_gains_5_6_and_keeps_every_default() {
+        let new = ["claude-opus-5-6", "claude-sonnet-5-6"];
+        let _cfg = TestConfigDir::new();
+        let mut saved = default_providers_list();
+        let anthropic = saved.iter_mut().find(|p| p.name == "anthropic").unwrap();
+        anthropic.models.retain(|m| !new.contains(&m.id.as_str()));
+        let edited = |models: &[ModelInfo]| models.iter().find(|m| m.id == "claude-sonnet-4-6").unwrap().input_cost_per_m;
+        anthropic.models.iter_mut().find(|m| m.id == "claude-sonnet-4-6").unwrap().input_cost_per_m = 3.5;
+        let before: Vec<String> = anthropic.models.iter().map(|m| m.id.clone()).collect();
+        write_providers(&saved).unwrap();
+        let old = ProviderRouter::from_map(saved.into_iter().map(|p| (p.name.clone(), p)).collect());
+
+        for load in 1..=2 {
+            let router = ProviderRouter::load().unwrap();
+            let models = &router.provider("anthropic").unwrap().models;
+            let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+            assert_eq!(
+                ids[..6],
+                ["claude-fable-5-2", "claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-5", "claude-sonnet-5-6", "claude-haiku-5-5"],
+                "load {load}"
+            );
+            let kept: Vec<&str> = ids.iter().copied().filter(|id| !new.contains(id)).collect();
+            assert_eq!(kept, before, "load {load}");
+            assert_eq!(edited(models), 3.5, "the user's price stays");
+            for id in new {
+                let m = models.iter().find(|m| m.id == id).unwrap();
+                assert_eq!((m.max_context, m.max_output), (1_000_000, Some(128_000)), "{id}");
+                assert_eq!(m.superseded_by, None);
+            }
+            assert!(models.iter().all(|m| !m.superseded_by.as_deref().is_some_and(|to| new.contains(&to))), "5.5 isn't marked replaced");
+
+            // The defaults that read the saved catalog, in its order.
+            let known: Vec<String> = router.list_models().into_iter().map(|m| m.model.id).collect();
+            use crate::skills::agents::resolve_model;
+            use crate::orchestrator::crew_report::next_lighter_tier;
+            assert_eq!(resolve_model("opus", &known), Some("claude-opus-5-5"));
+            assert_eq!(resolve_model("sonnet", &known), Some("claude-sonnet-5-5"));
+            for id in &before {
+                assert_eq!(next_lighter_tier(&router, id), next_lighter_tier(&old, id), "{id}");
+            }
+            assert_eq!(next_lighter_tier(&router, "claude-opus-5-6").as_deref(), Some("claude-sonnet-5-5"));
+        }
+        // The builtin tag lookups, on every tag a default is picked by.
+        for (tag, id) in [
+            ("best reasoning", "claude-opus-5-5"), ("balanced", "claude-sonnet-5-5"), ("coding", "claude-sonnet-5-5"),
+            ("fast", "claude-haiku-5-5"), ("most capable", "claude-fable-5-2"), ("largest ctx", "claude-fable-5-2"),
+        ] {
+            assert_eq!(builtin_model_tagged("anthropic", tag).as_deref(), Some(id), "{tag}");
+        }
+    }
+
+    /// The saved order is the user's, so 5.6 is placed by its 5.5 and not by
+    /// its position in the builtin list: every default that reads a saved
+    /// catalog is the one it would be without 5.6 (#1854).
+    #[test]
+    #[serial_test::serial(pricing_catalog)]
+    fn an_existing_catalog_keeps_its_defaults_whatever_order_it_was_saved_in() {
+        use crate::orchestrator::crew_report::next_lighter_tier;
+        use crate::skills::agents::resolve_model;
+        let new = ["claude-opus-5-6", "claude-sonnet-5-6"];
+        // The builtin order at v0.4.118 (first shipped in v0.4.89).
+        let v0_4_118 = [
+            "claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5",
+            "claude-opus-4-8", "claude-sonnet-5", "claude-haiku-4-5", "claude-opus-4-6", "claude-sonnet-4-6",
+        ];
+        // The same list once v0.4.119 to v0.4.232 put Fable 5.2 on top.
+        let shifted = [&["claude-fable-5-2"][..], &v0_4_118].concat();
+        let shifted_and_5_6 = vec![
+            "claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-5",
+            "claude-sonnet-5-6", "claude-haiku-5-5", "claude-fable-5", "claude-opus-4-8", "claude-sonnet-5",
+            "claude-haiku-4-5", "claude-opus-4-6", "claude-sonnet-4-6",
+        ];
+        let builtins = builtin_providers()["anthropic"].models.clone();
+        let current: Vec<&str> = builtins.iter().map(|m| m.id.as_str()).collect();
+        let without: Vec<&str> = current.iter().copied().filter(|id| !new.contains(id)).collect();
+        let cases = [
+            ("saved by v0.4.118", v0_4_118.to_vec(), Some(shifted_and_5_6.clone())),
+            ("v0.4.118, then v0.4.119 and later", shifted, Some(shifted_and_5_6)),
+            // Seven new builtins in a row.
+            ("saved by v0.4.88", v0_4_118[4..].to_vec(), Some(current.clone())),
+            ("a model of the user's first", [&["house-model"], &without[..]].concat(), Some([&["house-model"], &current[..]].concat())),
+            ("reordered by hand", without.iter().rev().copied().collect(), None),
+            ("some deleted by hand", vec!["claude-haiku-5-5", "claude-fable-5-2", "claude-sonnet-4-6"], None),
+            ("no builtin left", vec!["house-model"], Some([&current[..], &["house-model"]].concat())),
+            ("5.6 already added in Settings", [&without[..], &new[..]].concat(), Some([&without[..], &new[..]].concat())),
+        ];
+        for (case, saved, want) in cases {
+            let _cfg = TestConfigDir::new();
+            let mut list = default_providers_list();
+            list.iter_mut().find(|p| p.name == "anthropic").unwrap().models = saved
+                .iter()
+                .map(|id| match builtins.iter().find(|m| m.id == *id) {
+                    Some(m) if !new.contains(id) => m.clone(),
+                    // As the Settings dialog saves one: no tags.
+                    Some(m) => ModelInfo { tags: vec![], ..m.clone() },
+                    None => ModelInfo { id: (*id).into(), tags: vec![], ..builtins[0].clone() },
+                })
+                .collect();
+            write_providers(&list).unwrap();
+            for load in 1..=2 {
+                let router = ProviderRouter::load().unwrap();
+                let models = &router.provider("anthropic").unwrap().models;
+                let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+                if let Some(want) = &want {
+                    assert_eq!(&ids, want, "{case}, load {load}");
+                }
+                assert_eq!(ids.iter().copied().filter(|id| saved.contains(id)).collect::<Vec<_>>(), saved, "{case}: the user's order stays");
+                for id in &current {
+                    assert_eq!(ids.iter().filter(|x| *x == id).count(), 1, "{case}: {id}");
+                }
+
+                // The same catalog without 5.6 picks the same models.
+                let mut bare = router.providers.clone();
+                bare.get_mut("anthropic").unwrap().models.retain(|m| !new.contains(&m.id.as_str()));
+                let bare = ProviderRouter::from_map(bare);
+                let picks = |r: &ProviderRouter, spec: &str| {
+                    let known: Vec<String> = r.list_models().into_iter().map(|m| m.model.id).collect();
+                    resolve_model(spec, &known).map(str::to_string)
+                };
+                assert_eq!(picks(&router, "opus").as_deref(), Some("claude-opus-5-5"), "{case}");
+                for spec in ["opus", "sonnet", "haiku", "fable"] {
+                    assert_eq!(picks(&router, spec), picks(&bare, spec), "{case}: {spec}");
+                }
+                for id in ids.iter().filter(|id| !new.contains(id)) {
+                    assert_eq!(next_lighter_tier(&router, id), next_lighter_tier(&bare, id), "{case}: {id}");
+                }
+                for task in [
+                    TaskType::Architecture, TaskType::Debugging, TaskType::CodeReview, TaskType::Refactoring,
+                    TaskType::General, TaskType::QuickFix, TaskType::Documentation, TaskType::Testing,
+                ] {
+                    assert_eq!(router.suggest_model(&task).model_id, bare.suggest_model(&task).model_id, "{case}: {task:?}");
+                }
+            }
+        }
+        // A crew seeded today still names no 5.6.
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&dir.path().join("octopush.db")).unwrap();
+        db.seed_builtin_pipelines().unwrap();
+        let crews = db.list_pipelines().unwrap();
+        assert!(!crews.is_empty());
+        for stage in crews.iter().flat_map(|c| db.get_pipeline_stages(&c.id).unwrap()) {
+            assert!(!new.contains(&stage.agent_model.as_str()), "{}: {}", stage.role, stage.agent_model);
         }
     }
 

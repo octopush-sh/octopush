@@ -54,6 +54,16 @@ export function isAccountSwitchRefused(error: string | null): boolean {
   return !!error && error.split("\n").includes(ACCOUNT_SWITCH_MARKER);
 }
 
+/** The marker `parse_cli_result` (cli_runner.rs `SKILL_PROMPT_FAILED`) puts on
+ *  a stage whose skill or custom command couldn't build its prompt (#1669). */
+const SKILL_PROMPT_MARKER = "(halt: skill_prompt_failed)";
+
+/** Whether a stage error is a skill or command that couldn't build its
+ *  prompt: no retry or model fixes it; the skill does. */
+export function isSkillPromptFailed(error: string | null): boolean {
+  return !!error && error.split("\n").includes(SKILL_PROMPT_MARKER);
+}
+
 /** The instruction files a thrash halt names (its `file: ` lines, in order;
  *  `cli_runner::compaction_thrash_files`). Paths only. */
 export function thrashFiles(error: string | null): string[] {
@@ -99,6 +109,19 @@ export function haltCause(error: string | null, maxIterations: number): HaltCaus
       title: "This session began on another Claude account or API key",
       remedy:
         "Claude Code is signed in to a different one now, so it stopped before going on, and nothing ran. Continue on this account bills the session's remaining turns to the account signed in now, and the journal records the change. Start this stage fresh runs it without the session, on the work in the workspace, with any feedback it was given.",
+      preferRerun: true,
+    };
+  }
+  if (isSkillPromptFailed(raw)) {
+    // "The skill /deploy-check couldn't build its prompt: its shell command
+    // failed. Fix the skill in .claude/skills (or ask the repo's owner), then
+    // re-run." — the cause ends at the first ". " (a name holds no space).
+    const line = raw.split("\n")[0];
+    const cut = line.indexOf(". ");
+    const fix = cut < 0 ? "Fix the skill, then re-run." : line.slice(cut + 2);
+    return {
+      title: cut < 0 ? line : line.slice(0, cut),
+      remedy: `Claude Code stopped before the first turn, so nothing ran. A retry or a stronger model gets the same prompt, so the run waits for you. ${fix}`,
       preferRerun: true,
     };
   }

@@ -205,14 +205,20 @@ pub fn builtin_prices(model: &str) -> Option<ModelPrices> {
         "claude-fable-5-2" | "claude-mythos-5-2" => (8.0, 10.0, 0.20, 40.0),
         "claude-fable-5-1" => (10.0, 12.50, 0.25, 50.0),
         "claude-fable-5" => (10.0, 12.50, 1.0, 50.0),
-        // Claude Opus
+        // Claude Opus. Opus 5.6 (released 2026-12-21): pricing page, checked
+        // 2026-12-23. $4 / $5 / $0.20 / $20, 1-hour writes $8, no long-context
+        // surcharge.
+        "claude-opus-5-6" => (4.0, 5.0, 0.20, 20.0),
         "claude-opus-5-5" => (4.0, 5.0, 0.20, 20.0),
         "claude-opus-5" => (5.0, 6.25, 0.50, 25.0),
         "claude-opus-4-8" | "claude-opus-4-7" | "claude-opus-4-6" | "claude-opus-4-5" => {
             (5.0, 6.25, 0.50, 25.0)
         }
         "claude-opus-4-1" | "claude-opus-4" => (15.0, 18.75, 1.50, 75.0),
-        // Claude Sonnet
+        // Claude Sonnet. Sonnet 5.6 (released 2026-12-21): pricing page,
+        // checked 2026-12-23. $2 / $2.50 / $0.10 / $10, 1-hour writes $4, no
+        // long-context surcharge.
+        "claude-sonnet-5-6" => (2.0, 2.50, 0.10, 10.0),
         "claude-sonnet-5-5" => (2.0, 2.50, 0.10, 10.0),
         "claude-sonnet-5" => (2.0, 2.50, 0.20, 10.0),
         "claude-sonnet-4-6" | "claude-sonnet-4-5" | "claude-sonnet-4" => (3.0, 3.75, 0.30, 15.0),
@@ -665,7 +671,11 @@ pub fn request_cost_for_split(model: &str, input: u64, output: u64, cache_read: 
 // page's fast-mode table, checked 2026-11-26): 2× their $8/$40. Opus 5.5
 // runs in fast mode at $8/$40 (the pricing page's fast-mode table, checked
 // 2026-12-04, https://platform.claude.com/docs/en/about-claude/pricing):
-// 2× its $4/$20, cache multipliers on top (#473). Opus 4.8 keeps its rate so
+// 2× its $4/$20, cache multipliers on top (#473). Opus 5.6 is listed there at
+// the same $8/$40. As of 2026-12-23 its fast mode runs on Claude Models on
+// Google Cloud: at that price when Anthropic managed, at Google's own when
+// Google managed. Sonnet 5.6 has no fast price, so its fast turns stay
+// unpriced (#1854). Opus 4.8 keeps its rate so
 // fast turns recorded on it stay priced. On a Claude plan fast mode is
 // billed to usage credits, not the plan.
 
@@ -693,7 +703,7 @@ pub fn is_fast(speed: Option<&str>) -> bool {
 fn fast_mode_multiplier(model: &str) -> Option<f64> {
     match normalize_model_id(model).as_str() {
         "claude-fable-5-2" | "claude-mythos-5-2" => Some(2.0),
-        "claude-opus-5-5" | "claude-opus-5" | "claude-opus-4-8" => Some(2.0),
+        "claude-opus-5-6" | "claude-opus-5-5" | "claude-opus-5" | "claude-opus-4-8" => Some(2.0),
         _ => None,
     }
 }
