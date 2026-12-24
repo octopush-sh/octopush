@@ -1427,6 +1427,60 @@ pub fn hooks_restricted(mdm: Option<&serde_json::Value>, files: Option<&serde_js
     })
 }
 
+// ─── The user's own hooks switch (#1778) ──────────────────────────────
+//
+// `disableAllHooks: true` in the user's own Claude Code settings turns off
+// the Run-mode attention hooks Octopush writes into a worktree's
+// `.claude/settings.local.json`, so a Run pane falls back to the terminal
+// bell. Octopush only says so: it never rewrites the user's setting, nor
+// overrules it with `disableAllHooks: false` in the local file.
+
+/// Whether the user's Claude Code settings document (`settings`, the parsed
+/// `settings.json`) turns every hook off. Missing or unreadable: no. Pure.
+pub fn user_hooks_disabled(settings: Option<&serde_json::Value>) -> bool {
+    settings.and_then(|s| s.get("disableAllHooks")) == Some(&serde_json::Value::Bool(true))
+}
+
+/// Claude Code's user settings file: `settings.json` in `config_dir` (the
+/// raw `CLAUDE_CONFIG_DIR`) when that is an absolute path, else in `home`'s
+/// `.claude`. Pure.
+pub fn claude_user_settings_path(config_dir: Option<&str>, home: Option<&Path>) -> Option<std::path::PathBuf> {
+    match config_dir.filter(|d| d.starts_with('/')) {
+        Some(dir) => Some(Path::new(dir).join("settings.json")),
+        None => home.map(|h| h.join(".claude").join("settings.json")),
+    }
+}
+
+/// The line Readiness and a Run pane show when the user's settings file at
+/// `path` turns hooks off. `home` shortens the path to `~`.
+pub fn user_hooks_off_line(path: &Path, home: Option<&Path>) -> String {
+    let shown = match home.and_then(|h| path.strip_prefix(h).ok()) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    };
+    format!(
+        "Your Claude Code settings turn hooks off (disableAllHooks in {shown}), \
+         so Run panes fall back to the terminal bell to notice when Claude waits on you."
+    )
+}
+
+/// [`user_hooks_off_line`] for this Mac, when the user's own settings file
+/// turns hooks off; read-only. Blocking (the path may need the login shell's
+/// `CLAUDE_CONFIG_DIR`).
+pub fn user_hooks_off_note() -> Option<String> {
+    let home = dirs::home_dir();
+    let raw = crate::orchestrator::cli_runner::stage_env_value("CLAUDE_CONFIG_DIR");
+    let path = claude_user_settings_path(raw.as_deref(), home.as_deref())?;
+    user_hooks_off_at(&path, home.as_deref())
+}
+
+/// [`user_hooks_off_line`] when the settings file at `path` turns hooks off;
+/// `None` when it doesn't, or is missing or doesn't parse. Read-only.
+pub(crate) fn user_hooks_off_at(path: &Path, home: Option<&Path>) -> Option<String> {
+    let doc = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    user_hooks_disabled(doc.as_ref()).then(|| user_hooks_off_line(path, home))
+}
+
 // ─── Claude Code hooks (Run-mode attention, #287) ─────────────────
 //
 // In a worktree Octopush created, `Notification` (`permission_prompt`,
@@ -2413,6 +2467,64 @@ mod tests {
         assert_eq!(known_bad_launch_note(&models(&["gw/kimi"]), Some("1.2.4"), &table, gateway), None, "another release");
         assert_eq!(known_bad_launch_note(&models(&["gw/kimi"]), None, &table, gateway), None, "version unknown");
         assert_eq!(known_bad_launch_note(&[], Some("1.2.3"), &table, gateway), None);
+    }
+
+    #[test]
+    fn user_hooks_disabled_reads_only_an_explicit_true() {
+        use serde_json::json;
+        assert!(user_hooks_disabled(Some(&json!({ "disableAllHooks": true, "model": "x" }))));
+        assert!(!user_hooks_disabled(Some(&json!({ "disableAllHooks": false }))));
+        assert!(!user_hooks_disabled(Some(&json!({ "model": "x" }))), "key missing");
+        assert!(!user_hooks_disabled(Some(&json!({ "disableAllHooks": "true" }))), "not a boolean");
+        assert!(!user_hooks_disabled(Some(&json!([true]))), "not an object");
+        assert!(!user_hooks_disabled(None), "file missing or unreadable");
+        // Managed-only keys in the user's file aren't the user's switch.
+        assert!(!user_hooks_disabled(Some(&json!({ "allowManagedHooksOnly": true }))));
+    }
+
+    #[test]
+    fn user_settings_path_follows_an_absolute_claude_config_dir() {
+        let home = Path::new("/Users/dev");
+        let path = |dir: Option<&str>| claude_user_settings_path(dir, Some(home)).map(|p| p.display().to_string());
+        assert_eq!(path(None).as_deref(), Some("/Users/dev/.claude/settings.json"));
+        assert_eq!(path(Some("/Users/dev/.claude-work")).as_deref(), Some("/Users/dev/.claude-work/settings.json"));
+        // Empty or relative is ignored, as everywhere else Octopush reads it.
+        for dir in ["", "rel/claude", "~/.claude-work"] {
+            assert_eq!(path(Some(dir)).as_deref(), Some("/Users/dev/.claude/settings.json"), "{dir}");
+        }
+        assert_eq!(claude_user_settings_path(Some("/opt/claude"), None), Some(std::path::PathBuf::from("/opt/claude/settings.json")));
+        assert_eq!(claude_user_settings_path(None, None), None);
+    }
+
+    #[test]
+    fn user_hooks_off_line_names_the_file_and_key() {
+        let home = Path::new("/Users/dev");
+        assert_eq!(
+            user_hooks_off_line(Path::new("/Users/dev/.claude/settings.json"), Some(home)),
+            "Your Claude Code settings turn hooks off (disableAllHooks in ~/.claude/settings.json), \
+             so Run panes fall back to the terminal bell to notice when Claude waits on you."
+        );
+        assert!(user_hooks_off_line(Path::new("/opt/claude/settings.json"), Some(home)).contains("disableAllHooks in /opt/claude/settings.json"));
+    }
+
+    #[test]
+    fn user_hooks_off_is_read_from_disk_and_quiet_when_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let at = |text: Option<&str>| {
+            if let Some(t) = text {
+                std::fs::write(&file, t).unwrap();
+            }
+            user_hooks_off_at(&file, Some(dir.path()))
+        };
+        assert_eq!(at(None), None, "missing");
+        assert_eq!(at(Some("{ not json")), None, "unreadable");
+        assert_eq!(at(Some(r#"{"disableAllHooks": false}"#)), None);
+        assert_eq!(at(Some("{}")), None);
+        let note = at(Some(r#"{"disableAllHooks": true}"#)).unwrap();
+        assert!(note.contains("disableAllHooks in ~/settings.json"), "{note}");
+        // The file is only read.
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"{"disableAllHooks": true}"#);
     }
 
     #[test]

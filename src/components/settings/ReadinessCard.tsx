@@ -287,6 +287,15 @@ function ReadinessRow({
           {check.notice}
         </p>
       )}
+      {check.hooksNotice && (
+        <p
+          data-tour={check.id === "claude" ? tourId("settings-readiness-hooks-off") : undefined}
+          data-testid="readiness-hooks-notice"
+          className="octo-fade-in mt-1.5 pl-[26px] text-[12px] leading-[1.5] text-octo-sage"
+        >
+          {check.hooksNotice}
+        </p>
+      )}
     </li>
   );
 }

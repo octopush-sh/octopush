@@ -153,6 +153,7 @@ Current anchors:
 | `builder-stage-track-record` | Pipeline builder, Stage inspector of a saved stage: the Track record section (its toggle, the record, the micro-history and suggestions) | `builder/TrackRecord.tsx` via `StageInspector.tsx` |
 | `run-starting` | Run canvas, until the shell draws its prompt: the "Starting shell in …" line | `TerminalPane.tsx` |
 | `run-session-header` | Run canvas, a pane running an agent CLI with room for it: the session header (the agent, its version and model where known, the worktree) | `run/SessionHeader.tsx` via `TerminalPane.tsx` |
+| `run-session-hooks-off` | Run canvas, in a Claude Code session's header: the mute "hooks off" fact, its tooltip the full line (only when the session started while the user's own Claude Code settings set `disableAllHooks: true`) | `run/SessionHeader.tsx` |
 | `run-card` | Run, with a session: the terminal card (the session tabs in its head, the panes in its body) | `run/RunCard.tsx` |
 | `run-empty-open` | Run, with no session: the empty state's ink **Open terminal** | `run/RunEmptyState.tsx` |
 | `run-offline` | Run, only while offline: the line above the card, "You're offline. Sessions on this Mac keep working; …" | `run/RunCard.tsx` |
@@ -280,6 +281,7 @@ Current anchors:
 | `settings-readiness-codex` | Settings › General, Readiness card: the Codex CLI row (only when a saved crew or Routine has a Codex CLI stage) | `settings/ReadinessCard.tsx` |
 | `settings-readiness-claude-note` | Settings › General, Readiness card: the Claude Code row's sage "Recommended: Claude Code 2.1.352…" note listing each missing fix (only below 2.1.352, to anyone on an older Claude Code; the ExitWorktree fix only while a Run-mode session runs Claude Code) | `settings/ReadinessCard.tsx` |
 | `settings-readiness-home-instructions` | Settings › General, Readiness card: the Claude Code row's sage "Claude Code 2.1.347+ skips ~/.claude/CLAUDE.md because CLAUDE_CONFIG_DIR points at …" notice (only under the same condition as the launcher's line, whatever the crews) | `settings/ReadinessCard.tsx` |
+| `settings-readiness-hooks-off` | Settings › General, Readiness card: the Claude Code row's sage "Your Claude Code settings turn hooks off (disableAllHooks in ~/.claude/settings.json), …" notice (only while the user's own Claude Code settings set `disableAllHooks: true` and "Let Claude Code say what it's waiting on" is on) | `settings/ReadinessCard.tsx` |
 | `settings-readiness-models` | Settings › General, Readiness card: the Crew models row (only while a saved crew or Routine uses a model within 30 days of its retirement, or past it) | `settings/ReadinessCard.tsx` |
 | `settings-readiness-repo-hooks` | Settings › General, Readiness card: the first Repo hooks row (one per open project, or project of a Routine, whose hooks aren't approved; only while one is) | `settings/ReadinessCard.tsx` |
 | `settings-account-sync-history-status` · `settings-account-sync-library-status` | Settings › Account › Sync: the last-attempt line under the run-history · library toggle (only while that toggle is on and an attempt was recorded) | `settings/AccountPane.tsx` |
