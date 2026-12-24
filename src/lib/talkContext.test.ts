@@ -12,7 +12,6 @@ import {
   capText,
   fenced,
   quoteToken,
-  unquoteGitPath,
   chipLabel,
   contextMentionItems,
   diffForFile,
@@ -31,6 +30,7 @@ import {
   tailLines,
   type ContextCatalog,
 } from "./talkContext";
+import { unquoteGitPath } from "./gitPath";
 
 const files = ["src/a.ts", "src/lib/b.ts", "README.md"];
 const sessions = sessionRefs([

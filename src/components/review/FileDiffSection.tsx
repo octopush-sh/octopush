@@ -148,8 +148,8 @@ export function FileDiffSection({
   const workingTree = !readOnly && !revertOnly;
   const binary = useMemo(() => binaryChange(file, workingTree), [file, workingTree]);
   const n = file.hunks.length;
-  const count: { label: string; title?: string } =
-    binary ? { label: "Binary" } : n === 0 ? noHunksLabel(file) : { label: `${n} hunk${n === 1 ? "" : "s"}` };
+  const none = !binary && n === 0 ? noHunksLabel(file) : null;
+  const hunkLabel = binary ? "Binary" : none?.label ?? `${n} hunk${n === 1 ? "" : "s"}`;
 
   return (
     // A file is one card (spec §4.5). `overflow-clip`, not `hidden`: it rounds
@@ -182,7 +182,7 @@ export function FileDiffSection({
         >
           <MidTruncate text={file.filePath} tail={pathTail(file.filePath)} />
         </span>
-        <span className="octo-demote octo-demote-hunks font-mono text-[11px] text-octo-mute" title={count.title}>{count.label}</span>
+        <span className="octo-demote octo-demote-hunks font-mono text-[11px] text-octo-mute">{hunkLabel}</span>
         {changedSinceViewed && (
           <span
             data-tour="review-file-changed"
@@ -247,6 +247,7 @@ export function FileDiffSection({
             container, so `min-w-0` keeps a long code line from widening the
             column (the rows scroll sideways inside their own `pre`). */}
         <div className="min-h-0 min-w-0 overflow-clip">
+          {none && <p className="octo-selectable m-0 break-words px-3 py-2 text-[12px] leading-[1.5] text-octo-mute">{none.line}</p>}
           {binary && root && (
             <BinaryBody
               change={binary}

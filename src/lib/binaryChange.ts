@@ -2,7 +2,8 @@
 // its header names them, and why any other file has no lines. Pure, so the
 // matching and the copy are unit-tested.
 
-import { unquotePath, hunkFingerprint, type DiffFile } from "./diffParser";
+import { hunkFingerprint, type DiffFile } from "./diffParser";
+import { unquoteGitPath } from "./gitPath";
 import type { FileVersion, FileVersionRef } from "./ipc";
 import { formatBytes } from "./formatBytes";
 
@@ -27,7 +28,8 @@ const CONFLICT = /^old mode 0$/m;
 export function binaryChange(file: DiffFile, workingTree: boolean): BinaryChange | null {
   if (file.hunks.length > 0 || !BINARY.test(file.fileHeader) || CONFLICT.test(file.fileHeader)) return null;
   const [, oldId, newId] = file.fileHeader.match(/^index ([0-9a-f]+)\.\.([0-9a-f]+)/m) ?? [];
-  if (oldId && oldId === newId) return null; // Only its mode changed.
+  // The same content, moved or with another mode: libgit2 leaves the ids out.
+  if (oldId === newId && file.changeType === "modified") return null;
   const id = (hex: string | undefined) => (hex && /[^0]/.test(hex) ? hex : null);
   const from = oldPath(file) ?? file.filePath;
   return {
@@ -40,20 +42,23 @@ export function binaryChange(file: DiffFile, workingTree: boolean): BinaryChange
 }
 
 function oldPath(file: DiffFile): string | null {
-  const [, plain, quoted] = file.fileHeader.match(/^rename from (?:([^"].*)|"(.*)")$/m) ?? [];
-  return plain ?? (quoted ? unquotePath(quoted) : null);
+  const [, from] = file.fileHeader.match(/^rename from (.+)$/m) ?? [];
+  return from ? unquoteGitPath(from) : null;
 }
 
-/** What the header says of a file that isn't binary and has no hunks, in place
- *  of "0 hunks": the word, and the whole of it for its tooltip. */
-export function noHunksLabel(file: DiffFile): { label: string; title?: string } {
-  if (CONFLICT.test(file.fileHeader)) return { label: "In conflict", title: "Resolve its conflict to see what changed" };
-  const from = oldPath(file);
-  if (from) return { label: "Renamed", title: `Renamed from ${from}, with the same content` };
+/** What the card says of a file with no hunks and no two versions to compare,
+ *  in place of "0 hunks": a word for its header, and a line for its body. */
+export function noHunksLabel(file: DiffFile): { label: string; line: string } {
+  if (CONFLICT.test(file.fileHeader)) return { label: "In conflict", line: "In conflict. Resolve it to see what changed." };
   const [, before] = file.fileHeader.match(/^old mode (\d+)$/m) ?? [];
   const [, after] = file.fileHeader.match(/^new mode (\d+)$/m) ?? [];
-  if (before && after) return { label: "Mode changed", title: `Its mode went from ${before} to ${after}, its content stayed` };
-  return { label: file.changeType === "modified" ? "No lines" : "Empty file" };
+  const mode = before && after ? `its mode went from ${before} to ${after}` : null;
+  const from = oldPath(file);
+  if (from) return { label: "Renamed", line: `Renamed from ${from}. Its content is the same${mode ? `, and ${mode}` : ""}.` };
+  if (mode) return { label: "Mode changed", line: `Its content is the same: ${mode}.` };
+  return file.changeType === "modified"
+    ? { label: "No lines", line: "Git lists this file as changed, with no lines to show." }
+    : { label: "Empty file", line: file.changeType === "new" ? "A new file with nothing in it." : "It had nothing in it." };
 }
 
 /** What a viewed mark remembers of a file: its hunks, or a binary's header,

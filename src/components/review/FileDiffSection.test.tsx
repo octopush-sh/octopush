@@ -59,6 +59,13 @@ describe("FileDiffSection", () => {
       unmount();
     }
   });
+  it("a moved image's card says where from, never an empty body (#1890)", () => {
+    const [moved] = parseFullDiff("diff --git a/old.png b/new.png\nsimilarity index 100%\nrename from old.png\nrename to new.png\nBinary files a/old.png and b/new.png differ\n");
+    const { container, getByText } = render(<FileDiffSection file={moved} root="/ws" readOnly focusedHunk={-1} viewed={false} collapsed={false}
+      onAccept={()=>{}} onReject={()=>{}} onWhy={()=>{}} onToggleViewed={()=>{}} onToggleCollapsed={()=>{}} />);
+    expect(container.querySelector(".octo-demote-hunks")).toHaveTextContent("Renamed");
+    expect(getByText("Renamed from old.png. Its content is the same.")).toBeInTheDocument();
+  });
   it("Mark as viewed is an icon with a name and a title; once viewed it is pressed, in verdigris", () => {
     const onToggleViewed = vi.fn();
     const { getByRole, rerender } = render(<FileDiffSection file={file} focusedHunk={-1} viewed={false} collapsed={false}

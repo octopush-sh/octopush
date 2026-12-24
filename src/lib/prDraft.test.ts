@@ -58,6 +58,7 @@ describe("prDraft", () => {
     ];
     const paths = diffPaths("diff --git a/src/a.ts b/src/a.ts\n+x\ndiff --git a/src/b.ts b/src/b.ts\n");
     expect(paths).toEqual(["src/a.ts", "src/b.ts"]);
+    expect(diffPaths('diff --git "a/dise\\303\\261o.ts" "b/dise\\303\\261o.ts"\n+x\n')).toEqual(["diseño.ts"]);
     const turns = provenanceTurns(edits, paths);
     expect(turns).toEqual([
       { messageId: 11, files: ["/abs/src/b.ts", "src/a.ts"] },

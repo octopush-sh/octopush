@@ -99,7 +99,7 @@ pub fn format(b: &[u8]) -> Option<Format> {
 }
 
 /// Every width and height the header declares, the picture's own first: a
-/// GIF's screen and each frame, an icon's pictures (largest first), a TIFF's
+/// GIF's screen and largest frame, an icon's pictures (largest first), a TIFF's
 /// pages, a HEIC's or AVIF's item sizes (largest first: the others are its
 /// tiles and thumbnail). Empty when none could be read: then nothing says how
 /// much memory decoding takes.
@@ -189,7 +189,8 @@ fn gif(b: &[u8]) -> Vec<(u32, u32)> {
         at
     }
     let (Some(w), Some(h), Some(&flags)) = (le16(b, 6), le16(b, 8), b.get(10)) else { return Vec::new() };
-    let mut out = vec![(w, h)];
+    // The frames' sizes come down to the largest: a file can hold millions.
+    let mut far = (0, 0);
     let mut at = 13 + table(flags);
     loop {
         match b.get(at) {
@@ -202,15 +203,16 @@ fn gif(b: &[u8]) -> Vec<(u32, u32)> {
                 else {
                     break;
                 };
-                if out.iter().all(|(ow, oh)| x + w > *ow || y + h > *oh) {
-                    out.push((x + w, y + h));
+                let area = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
+                if area((x + w, y + h)) > area(far) {
+                    far = (x + w, y + h);
                 }
                 at = past_blocks(b, at + 10 + table(flags) + 1);
             }
             _ => break,
         }
     }
-    out
+    vec![(w, h), far]
 }
 
 fn webp(b: &[u8]) -> Vec<(u32, u32)> {
@@ -373,7 +375,7 @@ pub(crate) mod tests {
         assert_eq!(read(jpeg), (Format::Jpeg, vec![(1200, 800)]));
 
         let gif = b"GIF89a\x40\0\x20\0\x80\0\0rgbrgb\x21\xf9\x04\0\0\0\0\0\x2c\0\0\0\0\x40\0\x20\0\0\x02\x01\0\0\x3b";
-        assert_eq!(read(gif), (Format::Gif, vec![(64, 32)]));
+        assert_eq!(read(gif), (Format::Gif, vec![(64, 32), (64, 32)]));
 
         let lossy = webp(&[(b"VP8 ", [&[0, 0, 0, 0x9d, 1, 0x2a][..], &[0x40, 1, 0xf0, 0]].concat())]);
         assert_eq!(read(&lossy), (Format::Webp, vec![(320, 240)]));
@@ -411,6 +413,45 @@ pub(crate) mod tests {
         ]);
         assert_eq!(read(&canvas).1, [huge, (1, 1)]);
         assert_eq!(read(&tiff(&[(1, 1), huge], true)).1, [(1, 1), huge]);
+    }
+
+    /// Files made to be slow to read, as large as the cap lets through: the time
+    /// a reader takes follows the file's size, never its square.
+    #[test]
+    fn the_largest_file_made_to_be_slow_is_read_at_once() {
+        const LEN: usize = 25 * 1024 * 1024;
+        let filled = |head: &[u8], part: &dyn Fn(u32) -> Vec<u8>| {
+            let mut b = head.to_vec();
+            for n in 0.. {
+                let part = part(n);
+                if b.len() + part.len() > LEN {
+                    return b;
+                }
+                b.extend(part);
+            }
+            b
+        };
+        let two = |n: u32| (n as u16).to_le_bytes();
+        // Frames none of which holds another: wider each time, and less tall.
+        let gif = filled(b"GIF89a\x01\0\x01\0\0\0\0", &|n| {
+            [&[0x2c, 0, 0, 0, 0][..], &two(n % 65_536), &two(65_535 - n % 65_536), &[0, 2, 0]].concat()
+        });
+        let animated = filled(b"RIFF\0\0\0\0WEBP", &|n| [&b"ANMF"[..], &le(16), &[0; 6], &le(n)[..3], &[1, 0, 0], &[0; 4]].concat());
+        let frames = filled(b"\xff\xd8\xff\xe0\0\x02", &|n| [&[0xff, 0xc0, 0, 9, 8][..], &two(n), &two(n), &[1, 0]].concat());
+        let icons = [&b"\0\0\x01\0\xff\xff"[..], &[&[0; 8][..], &le(33), &le(1_048_566)].concat().repeat(65_535), &png(8, 8)].concat();
+        let sizes_of = |all: usize| heif(b"heic", &vec![(8, 8); all]);
+        for (b, f) in [
+            (gif, Format::Gif),
+            (animated, Format::Webp),
+            (frames, Format::Jpeg),
+            (icons, Format::Ico),
+            (sizes_of(LEN / 20), Format::Heic),
+        ] {
+            assert_eq!(format(&b), Some(f));
+            let started = std::time::Instant::now();
+            assert!(sizes(&b, f).len() > 1, "{f:?}");
+            assert!(started.elapsed().as_secs() < 5, "{f:?} took {:?}", started.elapsed());
+        }
     }
 
     #[test]

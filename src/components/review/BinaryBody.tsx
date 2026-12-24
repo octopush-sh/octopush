@@ -1,18 +1,28 @@
-import { useRef, useState } from "react";
+import { useRef, useState, type CSSProperties } from "react";
+import { flushSync } from "react-dom";
 import { Columns2, Maximize2, SquareSplitHorizontal } from "lucide-react";
 import { IconAction } from "../controls/Button";
 import { SegmentedControl, type SegmentedOption } from "../controls/SegmentedControl";
+import { StatusLine } from "../StatusLine";
 import { useFileVersion, useNearScreen, useVersionImage, type VersionRead } from "../../hooks/useFileVersion";
 import { binarySummary, noPreviewWhy, type BinaryChange } from "../../lib/binaryChange";
-import type { FileVersion } from "../../lib/ipc";
+import type { FileVersion, FileVersionRef } from "../../lib/ipc";
 import { tourId } from "../../lib/tour/ids";
 import { useReviewPrefs, type ImageView } from "../../stores/reviewPrefsStore";
 
-/** The tallest an image is drawn. The stage has one height whatever it holds,
- *  so no card changes size, and nothing under the pointer moves, as images
- *  come and go off screen. */
-const IMAGE_HEIGHT = 320;
-const STAGE = "h-[368px]";
+/** The stage's height follows the card's width (`cqw`, of the body) and the
+ *  window, never the image in it: so it has room for a full window's
+ *  screenshot, and no card changes size as images come and go. Two halves side
+ *  by side are each half as wide, so they need about half the height. */
+const stage = (halves: boolean) =>
+  ({ "--stage": `clamp(368px, ${halves ? 36 : 68}cqw, min(62vh, 760px))`, height: "var(--stage)" }) as CSSProperties;
+/** What of it isn't the image's: its padding, and the "Before" line. */
+const STAGE_CHROME = 48;
+
+/** An image this small is a dot on the stage, so it is drawn as many whole
+ *  times larger as make it about this wide, its pixels sharp. */
+const SMALL = 72;
+const SMALL_SHOWN = 144;
 
 const VIEWS: SegmentedOption<ImageView>[] = [
   { value: "sbs", label: "", icon: Columns2, ariaLabel: "Side by side", title: "Before and after, side by side" },
@@ -75,34 +85,52 @@ export function BinaryBody({ change, workspacePath, collapsed, onOpen }: Props) 
   const beforeUrl = useVersionImage(workspacePath, change.old, before, on);
   const afterUrl = useVersionImage(workspacePath, change.new, after, on);
   const [was, is] = [upright(before, turned), upright(after, turned)];
-  const old = side(was, beforeUrl, broken, `Before: ${path}`);
-  const now = side(is, afterUrl, broken, `After: ${path}`);
+  const old = side(was, beforeUrl, broken, `Before: ${path}`, change.old);
+  const now = side(is, afterUrl, broken, `After: ${path}`, change.new);
 
   const reading = was === "reading" || is === "reading";
   const drawn = isDrawn(old) || isDrawn(now);
+  const pair = change.old !== null && change.new !== null;
   const said = binarySummary(typeof was === "object" ? was : null, typeof is === "object" ? is : null);
   const facts = [said.dimensions, said.size].filter(Boolean).join(" · ");
   const reason = drawn ? "" : whyNot(old, now);
   const frame = frameOf([old, now].filter(isDrawn));
 
+  // The choice is every card's, and the two views differ in height: what is
+  // under the pointer stays there while the cards above grow or shrink.
+  const choose = (next: ImageView) => {
+    const top = () => body.current?.getBoundingClientRect().top ?? 0;
+    const was = top();
+    flushSync(() => setView(next));
+    const scroller = body.current?.closest("[data-diff-scroll]");
+    if (scroller) scroller.scrollTop += top() - was;
+  };
+
   return (
-    <div ref={body} data-testid="review-binary">
-      <div className="flex h-9 items-center gap-3 pl-3 pr-1.5" data-tour={tourId("review-binary-summary")}>
-        {reading ? (
-          // Faded in after a beat, so a read that lands at once never flashes it.
-          <span role="status" className="octo-fade-in text-[12px] text-octo-mute" style={{ animationDelay: "120ms" }}>
-            Reading this file…
-          </span>
+    <div ref={body} data-testid="review-binary" style={{ containerType: "inline-size" }}>
+      <div className="flex min-h-9 items-center gap-3 py-1 pl-3 pr-1.5">
+        {!reading ? (
+          <StatusLine
+            text={[said.kind, facts, reason].filter(Boolean).join(" · ")}
+            render={() => (
+              <>
+                {said.kind && <span className="mr-3 text-octo-ivory">{said.kind}</span>}
+                {facts && <span className="octo-tabular mr-3 font-mono text-[11.5px] text-octo-sage">{facts}</span>}
+                {reason}
+              </>
+            )}
+            className="text-[12px] text-octo-mute"
+            box="octo-fade-in flex-1"
+            tour={tourId("review-binary-summary")}
+          />
         ) : (
-          // One line that ellipsizes as a whole; its title holds all of it.
-          <span
-            title={[said.kind, facts, reason].filter(Boolean).join(" · ")}
-            className="octo-fade-in min-w-0 truncate text-[12px] text-octo-mute"
-          >
-            {said.kind && <span className="mr-3 text-octo-ivory">{said.kind}</span>}
-            {facts && <span className="octo-tabular mr-3 font-mono text-[11.5px] text-octo-sage">{facts}</span>}
-            {reason}
-          </span>
+          // Only a card being read says so, not the ones waiting off screen.
+          // Faded in after a beat, so a read that lands at once never flashes it.
+          on && (
+            <span role="status" className="octo-fade-in text-[12px] text-octo-mute" style={{ animationDelay: "120ms" }}>
+              Reading this file…
+            </span>
+          )
         )}
         <span className="ml-auto flex flex-none items-center gap-1">
           {isDrawn(old) && isDrawn(now) && (
@@ -111,7 +139,7 @@ export function BinaryBody({ change, workspacePath, collapsed, onOpen }: Props) 
               ariaLabel="How the two versions are shown"
               tour={tourId("review-image-view")}
               value={view}
-              onChange={setView}
+              onChange={choose}
               options={VIEWS}
             />
           )}
@@ -119,7 +147,7 @@ export function BinaryBody({ change, workspacePath, collapsed, onOpen }: Props) 
         </span>
       </div>
       {(drawn || (reading && IMAGE_NAME.test(path))) && (
-        <div className={`${STAGE} bg-octo-well p-3`} data-testid="review-image-stage">
+        <div className="bg-octo-well p-3" style={stage(pair && view !== "swipe")} data-testid="review-image-stage">
           {isDrawn(old) && isDrawn(now) && view === "swipe" ? (
             <Swipe old={old} now={now} frame={frame} told={told} />
           ) : (
@@ -129,7 +157,7 @@ export function BinaryBody({ change, workspacePath, collapsed, onOpen }: Props) 
                   has && (
                     // A side still being read keeps its half.
                     <figure key={name} className="m-0 flex min-w-0 flex-1 flex-col items-center gap-2">
-                      {change.old && change.new && <figcaption className="octo-label leading-none">{name}</figcaption>}
+                      {pair && <figcaption className="octo-label leading-none">{name}</figcaption>}
                       <div className="flex min-h-0 w-full flex-1 items-center justify-center">
                         {s === null ? null : isDrawn(s) ? (
                           <div className="relative" style={fit(frame)}>
@@ -160,9 +188,9 @@ function whyNot(old: Side | null, now: Side | null): string {
 
 /** A side from what was read of it; null when the change has no such side, or
  *  while it is being read. */
-function side(read: VersionRead | null, url: string | null, broken: ReadonlySet<string>, alt: string): Side | null {
+function side(read: VersionRead | null, url: string | null, broken: ReadonlySet<string>, alt: string, ref: FileVersionRef | null): Side | null {
   if (read === null || read === "reading") return null;
-  if (read === "gone") return { why: "The file changed after this diff was read." };
+  if (read === "gone") return { why: ref?.onDisk ? "The file on disk isn't the version in this diff." : "Git doesn't have this version any more." };
   if (read === "failed" || url === "failed") return { why: "This version couldn't be read." };
   if (broken.has(read.id)) return { why: `This Mac can't show this ${read.kind}.` };
   if (read.preview === "image") return { version: read, url, alt };
@@ -188,10 +216,14 @@ function frameOf(all: Drawn[]): Frame {
   };
 }
 
-/** The frame on screen: as large as the room allows, never past its own size. */
-const fit = ({ width, height }: Frame) => ({
-  aspectRatio: `${width} / ${height}`,
-  width: `min(100%, ${width}px, ${(IMAGE_HEIGHT * width) / height}px)`,
+/** How many whole times larger a frame is drawn. */
+const step = ({ width, height }: Frame) => (Math.max(width, height) <= SMALL ? Math.floor(SMALL_SHOWN / Math.max(width, height)) : 1);
+
+/** The frame on screen: as large as the room allows, never past its own size
+ *  (or, for a small one, its step). */
+const fit = (frame: Frame) => ({
+  aspectRatio: `${frame.width} / ${frame.height}`,
+  width: `min(100%, ${frame.width * step(frame)}px, calc((var(--stage) - ${STAGE_CHROME}px) * ${frame.width / frame.height}))`,
 });
 
 /** An image taking its share of the frame: from the top left when it lies over
@@ -206,7 +238,11 @@ function Picture({ of: { version: v, url, alt }, frame, told, place = "left-0 to
       decoding="async"
       draggable={false}
       className={`octo-checker octo-fade-in absolute ${place} block max-w-none outline outline-1 outline-octo-hairline`}
-      style={{ width: `${((v.width ?? 0) / frame.width) * 100}%`, height: `${((v.height ?? 0) / frame.height) * 100}%` }}
+      style={{
+        width: `${((v.width ?? 0) / frame.width) * 100}%`,
+        height: `${((v.height ?? 0) / frame.height) * 100}%`,
+        imageRendering: step(frame) > 1 ? "pixelated" : undefined,
+      }}
       onLoad={(e) => {
         const { naturalWidth: w, naturalHeight: h } = e.currentTarget;
         if (w !== h && w === v.height && h === v.width) told.onTurned(v.id);

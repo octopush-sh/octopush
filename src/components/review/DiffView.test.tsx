@@ -39,6 +39,24 @@ describe("DiffView", () => {
     fireEvent.keyDown(window, { key: "o" });
     expect(onOpen).toHaveBeenCalledWith("src/a.ts", 5);
   });
+  it("the keys still act from an image's slider, but not from a field (#1890)", () => {
+    const onAccept = vi.fn();
+    render(<DiffView files={files} workspacePath="/w" onAccept={onAccept} onReject={vi.fn()} onWhy={vi.fn()} onOpen={vi.fn()} />);
+    const region = document.querySelector("[data-diff-scroll]")!;
+    const input = (type: string) => {
+      const el = Object.assign(document.createElement("input"), { type });
+      region.append(el);
+      el.focus();
+      return el;
+    };
+    fireEvent.keyDown(input("text"), { key: "a" });
+    expect(onAccept).not.toHaveBeenCalled();
+    const slider = input("range");
+    fireEvent.keyDown(slider, { key: "a" });
+    expect(onAccept).toHaveBeenCalledWith("src/a.ts", 0);
+    // ← and → stay the slider's.
+    expect(fireEvent.keyDown(slider, { key: "ArrowRight" })).toBe(true);
+  });
   it("renders a section per file", () => {
     const { getByText } = render(<DiffView files={files} workspacePath="/w" onAccept={vi.fn()} onReject={vi.fn()} onWhy={vi.fn()} onOpen={vi.fn()} />);
     expect(getByText("src/a.ts")).toBeTruthy();

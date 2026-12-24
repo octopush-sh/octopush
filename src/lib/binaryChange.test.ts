@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { parseFullDiff, unquotePath } from "./diffParser";
+import { parseFullDiff } from "./diffParser";
 import { binaryChange, binarySummary, fileFingerprints, noHunksLabel, noPreviewWhy } from "./binaryChange";
 import type { FileVersion } from "./ipc";
 
@@ -50,7 +50,20 @@ describe("a binary with nothing to compare", () => {
       expect(noHunksLabel(file).label).toBe("In conflict");
     }
   });
-  it("only its mode changed: that, and not the same image twice", () => {
+  // The headers libgit2 writes, held to it by `file_version.rs`'s
+  // `a_binary_with_the_same_content_has_no_index_line`.
+  it("moved, or made executable, with the same content: said, with no pair of the same image", () => {
+    const moved = one(
+      "diff --git a/old.png b/new.png", "similarity index 100%", "rename from old.png", "rename to new.png",
+      "Binary files a/old.png and b/new.png differ",
+    );
+    expect(binaryChange(moved, false)).toBeNull();
+    expect(noHunksLabel(moved)).toEqual({ label: "Renamed", line: "Renamed from old.png. Its content is the same." });
+    const mode = one("diff --git a/run.bin b/run.bin", "old mode 100644", "new mode 100755", "Binary files a/run.bin and b/run.bin differ");
+    expect(binaryChange(mode, true)).toBeNull();
+    expect(noHunksLabel(mode)).toEqual({ label: "Mode changed", line: "Its content is the same: its mode went from 100644 to 100755." });
+  });
+  it("the same, for one the attributes call binary, whose ids are there", () => {
     const file = one("diff --git a/a.png b/a.png", "old mode 100644", "new mode 100755", "index 1111111..1111111", "Binary files a/a.png and /dev/null differ");
     expect(binaryChange(file, true)).toBeNull();
     expect(noHunksLabel(file).label).toBe("Mode changed");
@@ -58,9 +71,7 @@ describe("a binary with nothing to compare", () => {
 });
 
 describe("a path git quoted", () => {
-  it("is read back: accents, a macOS screenshot's narrow space, quotes and backslashes", () => {
-    expect(unquotePath("dise\\303\\261o.png")).toBe("diseño.png");
-    expect(unquotePath('a \\"b\\" \\\\ \\t.png')).toBe('a "b" \\ \t.png');
+  it("is read back: an accent, a macOS screenshot's narrow space", () => {
     const shot = one(
       'diff --git "a/shots/10.11\\342\\200\\257AM.png" "b/shots/10.11\\342\\200\\257AM.png"',
       "index 1111111..2222222 100644",
@@ -79,13 +90,12 @@ describe("a path git quoted", () => {
 
 describe("a file with no hunks that isn't binary", () => {
   it("says why instead of 0 hunks", () => {
-    expect(noHunksLabel(one("diff --git a/x.sh b/x.sh", "old mode 100644", "new mode 100755"))).toEqual({
-      label: "Mode changed", title: "Its mode went from 100644 to 100755, its content stayed",
-    });
-    expect(noHunksLabel(one("diff --git a/a.ts b/b.ts", "similarity index 100%", "rename from a.ts", "rename to b.ts"))).toEqual({
-      label: "Renamed", title: "Renamed from a.ts, with the same content",
-    });
-    expect(noHunksLabel(one("diff --git a/e b/e", "new file mode 100644", "index 0000000..e69de29"))).toEqual({ label: "Empty file" });
+    expect(noHunksLabel(one("diff --git a/x.sh b/x.sh", "old mode 100644", "new mode 100755")).label).toBe("Mode changed");
+    expect(noHunksLabel(one(
+      "diff --git a/a.ts b/b.ts", "old mode 100644", "new mode 100755", "similarity index 100%", "rename from a.ts", "rename to b.ts",
+    ))).toEqual({ label: "Renamed", line: "Renamed from a.ts. Its content is the same, and its mode went from 100644 to 100755." });
+    expect(noHunksLabel(one("diff --git a/e b/e", "new file mode 100644", "index 0000000..e69de29")).label).toBe("Empty file");
+    expect(noHunksLabel({ filePath: "a", changeType: "modified", hunks: [], fileHeader: "" }).label).toBe("No lines");
   });
 });
 

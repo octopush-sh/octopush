@@ -10,13 +10,14 @@
 //!
 //! Reads only: no object is written, no index refreshed, nothing fetched.
 
+use std::fs::File;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use git2::{ObjectType, Oid, Repository};
 use serde::Serialize;
 
 use crate::error::{AppError, AppResult};
-use crate::fs_safe::{read_regular, Capped};
 use crate::image_header::{self, Format};
 
 /// Past this a file is measured, not read.
@@ -79,6 +80,29 @@ struct Content {
     whole: bool,
 }
 
+impl Content {
+    /// Whether it is the content git names `id`: as it is, or with the line
+    /// endings `* text` or `* eol=lf` has git store, which it does to an
+    /// image too (`\r\n` is in every PNG's signature).
+    fn is(&self, id: &str) -> AppResult<bool> {
+        let id = id.to_ascii_lowercase();
+        if self.id.starts_with(&id) {
+            return Ok(true);
+        }
+        let mut stored = Vec::with_capacity(self.bytes.len());
+        for (i, b) in self.bytes.iter().enumerate() {
+            if *b != b'\r' || self.bytes.get(i + 1) != Some(&b'\n') {
+                stored.push(*b);
+            }
+        }
+        Ok(stored.len() < self.bytes.len() && blob_id(&stored)?.starts_with(&id))
+    }
+}
+
+fn blob_id(bytes: &[u8]) -> AppResult<String> {
+    Ok(Oid::hash_object(ObjectType::Blob, bytes).map_err(git("hash"))?.to_string())
+}
+
 /// What the version is, or `None` when it is gone: the file changed (or left)
 /// after the diff was read, so the next read of the diff names another.
 pub fn describe(workspace: &Path, version: &VersionRef) -> AppResult<Option<FileVersion>> {
@@ -104,7 +128,7 @@ fn read(workspace: &Path, version: &VersionRef) -> AppResult<Option<Content>> {
     let disk = if version.on_disk { from_disk(workspace, &version.path)? } else { None };
     match (disk, want) {
         (Some(d), None) => Ok(Some(d)),
-        (Some(d), Some(id)) if d.whole && d.id.starts_with(&id.to_ascii_lowercase()) => Ok(Some(d)),
+        (Some(d), Some(id)) if d.whole && d.is(id)? => Ok(Some(d)),
         // Too large to hash: git's own copy of that id, if it has one, is
         // surely the version asked for; the file on disk is the next best.
         (Some(d), Some(id)) if !d.whole => Ok(from_git(workspace, &version.path, id)?.or(Some(d))),
@@ -122,21 +146,43 @@ fn from_disk(workspace: &Path, path: &str) -> AppResult<Option<Content>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         meta => meta.map_err(io)?,
     };
-    let bytes = if meta.is_symlink() {
-        std::fs::read_link(&file).map_err(io)?.into_os_string().into_encoded_bytes()
-    } else {
-        match read_regular(&file, MAX_BYTES)? {
-            Capped::Read { bytes, .. } => bytes,
-            Capped::TooLarge { size } => {
-                use std::io::Read as _;
-                let mut head = Vec::new();
-                crate::fs_safe::open_regular(&file)?.0.take(HEAD_BYTES).read_to_end(&mut head).map_err(io)?;
-                return Ok(Some(Content { id: String::new(), size, bytes: head, whole: false }));
-            }
-        }
-    };
-    let id = Oid::hash_object(ObjectType::Blob, &bytes).map_err(git("hash"))?.to_string();
-    Ok(Some(Content { id, size: bytes.len() as u64, bytes, whole: true }))
+    if meta.is_symlink() {
+        let bytes = std::fs::read_link(&file).map_err(io)?.into_os_string().into_encoded_bytes();
+        return Ok(Some(Content { id: blob_id(&bytes)?, size: bytes.len() as u64, bytes, whole: true }));
+    }
+    let (open, size) = open_inside(workspace, &file)?;
+    let whole = size <= MAX_BYTES;
+    let mut bytes = Vec::new();
+    open.take(if whole { MAX_BYTES + 1 } else { HEAD_BYTES }).read_to_end(&mut bytes).map_err(io)?;
+    // It can have grown since it was opened.
+    if !whole || bytes.len() as u64 > MAX_BYTES {
+        bytes.truncate(HEAD_BYTES as usize);
+        return Ok(Some(Content { id: String::new(), size: size.max(MAX_BYTES + 1), bytes, whole: false }));
+    }
+    Ok(Some(Content { id: blob_id(&bytes)?, size: bytes.len() as u64, bytes, whole: true }))
+}
+
+/// `file`, which [`locate`] resolved, opened to read, with its size. Its name
+/// isn't followed if it is a link by now, and what was opened must still be in
+/// the workspace, so a link or a folder swapped in since gives nothing. A
+/// pipe or a device is refused, never waited on.
+fn open_inside(workspace: &Path, file: &Path) -> AppResult<(File, u64)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let io = |e: std::io::Error| AppError::Other(format!("{}: {e}", file.display()));
+    let open = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(file)
+        .map_err(io)?;
+    let real = crate::chat_engine::opened_path(&open).map_err(io)?;
+    if !real.starts_with(workspace.canonicalize().map_err(io)?) {
+        return Err(AppError::Other("refusing to read a file outside the workspace".into()));
+    }
+    let meta = open.metadata().map_err(io)?;
+    match crate::fs_safe::refusal(file, &meta.file_type()) {
+        Some(why) => Err(AppError::Other(why)),
+        None => Ok((open, meta.len())),
+    }
 }
 
 /// `path` with the links on its way resolved, refused when that is outside
@@ -425,10 +471,33 @@ mod tests {
         assert_eq!(card(&dir, "x.lock").1.unwrap().kind, "Text that git treats as binary");
         let lines = crate::git_ops::get_diff_text(&dir, false).unwrap();
         assert!(lines.contains("diff --git a/a.png b/a.png\nindex "), "{lines}");
-        // Changed again while its card is open: the diff names another version.
-        let first = ids(&crate::git_ops::get_diff_text(&dir, false).unwrap(), "a.png");
-        write(&dir, "a.png", &png(9, 9));
-        assert_ne!(ids(&crate::git_ops::get_diff_text(&dir, false).unwrap(), "a.png"), first);
+    }
+
+    /// The same, for a file whose size moved, which libgit2 knows is changed
+    /// without reading it, so it says nothing of its new side.
+    #[test]
+    fn a_file_the_attributes_call_binary_is_named_again_each_time_it_changes() {
+        let (_tmp, dir) = repo(&[(".gitattributes", b"*.png binary\n"), ("a.png", &png(1, 2))]);
+        let named = || {
+            let diff = crate::git_ops::get_diff_text(&dir, false).unwrap();
+            let (old, new) = ids(&diff, "a.png");
+            (old.expect("the old side"), new.expect("the new side"))
+        };
+        let was = sh(&dir, &["rev-parse", ":a.png"]);
+        let mut seen = Vec::new();
+        for (n, tail) in [(3, 10), (4, 20), (5, 20)] {
+            write(&dir, "a.png", &[png(n, n), vec![0; tail]].concat());
+            // The last one has the size of the one before: only its time tells.
+            let file = std::fs::File::options().write(true).open(dir.join("a.png")).unwrap();
+            file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(u64::from(n))).unwrap();
+            let (old, new) = named();
+            assert!(was.starts_with(&old) && sh(&dir, &["hash-object", "a.png"]).starts_with(&new), "{old} {new}");
+            assert_eq!(size(&card(&dir, "a.png").1).0, Some(n));
+            seen.push(new);
+        }
+        seen.dedup();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(named().1, seen[2], "unchanged, it keeps its name");
     }
 
     #[test]
@@ -469,6 +538,46 @@ mod tests {
         let (old, new) = ids(&diff, "new.png");
         let height = |path: &str, id| describe(&dir, &at(path, id, false)).unwrap().unwrap().height;
         assert_eq!((height("old.png", old), height("new.png", new)), (Some(1), Some(2)));
+    }
+
+    /// Moved or made executable, a binary keeps its content, and the diff names
+    /// neither side. These are the headers `binaryChange.test.ts` reads.
+    #[test]
+    fn a_binary_with_the_same_content_has_no_index_line() {
+        let (_tmp, dir) = repo(&[("old.png", &png(1, 1)), ("run.bin", &[0; 40])]);
+        sh(&dir, &["checkout", "-qb", "work"]);
+        sh(&dir, &["mv", "old.png", "new.png"]);
+        sh(&dir, &["commit", "-qm", "moved"]);
+        assert_eq!(
+            crate::git_ops::committed_diff(&dir, Some("main"), false).unwrap().diff,
+            "diff --git a/old.png b/new.png\nsimilarity index 100%\nrename from old.png\nrename to new.png\n\
+             Binary files a/old.png and b/new.png differ\n"
+        );
+        let run = dir.join("run.bin");
+        std::fs::set_permissions(&run, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        assert_eq!(
+            crate::git_ops::get_diff_text(&dir, false).unwrap(),
+            "diff --git a/run.bin b/run.bin\nold mode 100644\nnew mode 100755\nBinary files a/run.bin and b/run.bin differ\n"
+        );
+    }
+
+    /// `* text` has git store an image with its line endings changed. The file
+    /// on disk is still the one the diff read.
+    #[test]
+    fn an_image_git_stores_with_other_line_endings_is_the_one_on_disk() {
+        for attributes in [&b"* text\n"[..], b"* eol=lf\n"] {
+            let (_tmp, dir) = repo(&[(".gitattributes", attributes)]);
+            write(&dir, "a.png", &png(3, 4));
+            let (_, new) = card(&dir, "a.png");
+            let new = new.expect("the file on disk");
+            assert_eq!((new.width, new.preview), (Some(3), Preview::Image));
+            assert_eq!(image_bytes(&dir, &at("a.png", Some(new.id), true)).unwrap(), png(3, 4));
+            // Once staged, git's copy is not a PNG any more: that is said too.
+            sh(&dir, &["add", "a.png"]);
+            write(&dir, "a.png", &png(5, 6));
+            let (old, new) = card(&dir, "a.png");
+            assert_eq!((old.unwrap().kind.as_str(), new.unwrap().width), ("Binary file, not a PNG image", Some(5)));
+        }
     }
 
     #[test]
@@ -523,6 +632,24 @@ mod tests {
         for id in ["HEAD", "abc", "--all", "main:a.png"] {
             assert!(describe(&dir, &at("a.png", Some(id.into()), false)).is_err(), "{id}");
         }
+    }
+
+    /// What a swap between the check and the open would leave to open.
+    #[test]
+    fn a_link_swapped_in_after_the_check_opens_nothing() {
+        let (tmp, dir) = repo(&[("a.png", &png(1, 1))]);
+        write(tmp.path(), "outside/a.png", &png(6, 6));
+        assert_eq!(open_inside(&dir, &dir.join("a.png")).unwrap().1, png(1, 1).len() as u64);
+        let link = |from: &str, to: &str| std::os::unix::fs::symlink(tmp.path().join(to), dir.join(from)).unwrap();
+        link("leaf.png", "outside/a.png");
+        link("folder", "outside");
+        assert!(open_inside(&dir, &dir.join("leaf.png")).is_err());
+        let e = open_inside(&dir, &dir.join("folder/a.png")).unwrap_err().to_string();
+        assert!(e.contains("outside the workspace"), "{e}");
+        crate::fs_safe::tests::mkfifo(&dir.join("pipe.png"));
+        let pipe = dir.join("pipe.png");
+        let e = crate::fs_safe::tests::within_a_second(move || open_inside(&dir, &pipe)).unwrap_err().to_string();
+        assert!(e.contains("named pipe"), "{e}");
     }
 
     #[test]

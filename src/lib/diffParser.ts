@@ -4,6 +4,7 @@
  * for the Review canvas Accept/Reject UI.
  */
 
+import { diffHeaderPath } from "./gitPath";
 import { wordDiff, type WordSegment } from "./wordDiff";
 
 // ─── Full diff parse (for Review canvas) ──────────────────────────
@@ -60,8 +61,7 @@ export function parseFullDiff(diff: string): DiffFile[] {
 
     // Extract file path from the first line: "diff --git a/path b/path"
     const firstLine = sectionLines[0] ?? "";
-    const pathMatch = firstLine.match(/^diff --git (?:a\/.+|"a\/.+") (?:b\/(.+)|"b\/(.+)")$/);
-    const filePath = pathMatch ? pathMatch[1] ?? unquotePath(pathMatch[2]) : firstLine;
+    const filePath = diffHeaderPath(firstLine) ?? firstLine;
 
     // Detect change type from headers.
     const isNew = sectionLines.some(
@@ -100,21 +100,6 @@ export function parseFullDiff(diff: string): DiffFile[] {
 
     return { filePath, changeType, hunks, fileHeader };
   });
-}
-
-const C_ESCAPES: Record<string, number> = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13 };
-
-/** A path as git quotes it in a diff's headers (without the quotes) back to
- *  what it is: git writes any byte outside printable ASCII as `\303`, so an
- *  accent, or the narrow space in a macOS screenshot's name, comes quoted. */
-export function unquotePath(quoted: string): string {
-  const bytes: number[] = [];
-  for (const [part, octal, letter] of quoted.matchAll(/\\([0-7]{3})|\\(.)|[^\\]+/gs)) {
-    if (octal) bytes.push(parseInt(octal, 8));
-    else if (letter) bytes.push(C_ESCAPES[letter] ?? letter.charCodeAt(0));
-    else bytes.push(...new TextEncoder().encode(part));
-  }
-  return new TextDecoder().decode(new Uint8Array(bytes));
 }
 
 /**

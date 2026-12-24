@@ -36,7 +36,8 @@ afterEach(() => vi.unstubAllGlobals());
 const body = (c: BinaryChange, props: Partial<Parameters<typeof BinaryBody>[0]> = {}) => (
   <BinaryBody change={c} workspacePath="/ws" collapsed={false} {...props} />
 );
-const summary = () => document.querySelector('[data-tour="review-binary-summary"]')!;
+const summary = () => document.querySelector('[data-tour="review-binary-summary"]');
+const stage = () => screen.getByTestId("review-image-stage").style.getPropertyValue("--stage");
 
 describe("BinaryBody: an image", () => {
   it("changed: both versions side by side, with their dimensions and size old → new", async () => {
@@ -66,6 +67,48 @@ describe("BinaryBody: an image", () => {
     expect(slider).toHaveAttribute("aria-valuetext", "30% old, 70% new");
     // The choice is the person's, not the card's.
     expect(useReviewPrefs.getState().imageView).toBe("swipe");
+  });
+
+  it("has room for a full window's screenshot: the stage follows the card and the window, not the image", async () => {
+    known = { "111": png("111f"), "222": png("222f", { width: 3000, height: 2000 }) };
+    const { container, rerender } = render(body(change("111", "222")));
+    const half = "clamp(368px, 36cqw, min(62vh, 760px))";
+    const whole = "clamp(368px, 68cqw, min(62vh, 760px))";
+    expect(container.firstElementChild).toHaveStyle({ containerType: "inline-size" });
+    // The same before the images are known, and after.
+    expect(stage()).toBe(half);
+    await screen.findByRole("img", { name: "After: a.png" });
+    expect(stage()).toBe(half);
+    fireEvent.click(screen.getByRole("radio", { name: "Swipe" }));
+    expect(stage()).toBe(whole);
+    fireEvent.click(screen.getByRole("radio", { name: "Side by side" }));
+    rerender(body(change(null, "222")));
+    expect(stage()).toBe(whole);
+  });
+
+  it("what is under the pointer stays there when the other view makes the cards above taller", async () => {
+    known = { "111": png("111f"), "222": png("222f") };
+    render(<div data-diff-scroll>{body(change("111", "222"))}</div>);
+    const scroller = document.querySelector("[data-diff-scroll]")!;
+    scroller.scrollTop = 500;
+    const swipe = await screen.findByRole("radio", { name: "Swipe" });
+    // The cards above are 40px taller in the other view.
+    screen.getByTestId("review-binary").getBoundingClientRect = () =>
+      ({ top: useReviewPrefs.getState().imageView === "swipe" ? 140 : 100 }) as DOMRect;
+    fireEvent.click(swipe);
+    expect(scroller.scrollTop).toBe(540);
+  });
+
+  it("an icon is drawn whole times larger, with sharp pixels; beside a large version, at its scale", async () => {
+    known = { "111": png("111f", { width: 16, height: 16 }), "222": png("222f", { width: 32, height: 32 }), "333": png("333f", { width: 400, height: 400 }) };
+    const { rerender } = render(body(change("111", "222")));
+    const after = await screen.findByRole("img", { name: "After: a.png" });
+    // 4 × 32: the larger side of the pair sets the step.
+    expect(after.parentElement!.style.width).toContain("128px");
+    expect(after.style.imageRendering).toBe("pixelated");
+    rerender(body(change("111", "333")));
+    await waitFor(() => expect(screen.getByRole("img", { name: "After: a.png" }).parentElement!.style.width).toContain("400px"));
+    expect(screen.getByRole("img", { name: "Before: a.png" }).style.imageRendering).toBe("");
   });
 
   it("new, and deleted: the one version there is, with nothing to compare", async () => {
@@ -141,7 +184,7 @@ describe("BinaryBody: any other binary", () => {
   it("says so when the file moved on, or couldn't be read", async () => {
     known = {};
     const { rerender } = render(body(change(null, "222", "a.zip")));
-    await waitFor(() => expect(summary()).toHaveTextContent("The file changed after this diff was read."));
+    await waitFor(() => expect(summary()).toHaveTextContent("The file on disk isn't the version in this diff."));
     describeFileVersion.mockRejectedValue(new Error("refused"));
     rerender(body(change(null, "333", "a.zip")));
     await waitFor(() => expect(summary()).toHaveTextContent("This version couldn't be read."));
@@ -154,7 +197,7 @@ describe("BinaryBody: what is read, and what is let go", () => {
     try {
       render(body(change(null, "222")));
       await act(() => vi.advanceTimersByTimeAsync(0));
-      expect(summary()).toHaveTextContent("The file changed after this diff was read.");
+      expect(summary()).toHaveTextContent("The file on disk isn't the version in this diff.");
       expect(describeFileVersion).toHaveBeenCalledTimes(1);
       known = { "222": png("222f") };
       await act(() => vi.advanceTimersByTimeAsync(4000));
@@ -176,7 +219,7 @@ describe("BinaryBody: what is read, and what is let go", () => {
     describeFileVersion.mockImplementation(() => new Promise((r) => { answer = r; }));
     rerender(body(change("111", "333")));
     expect(screen.queryByRole("img", { name: "After: a.png" })).toBeNull();
-    expect(summary()).toHaveTextContent("Reading this file…");
+    expect(screen.getByRole("status")).toHaveTextContent("Reading this file…");
     // The old side didn't change: it isn't read again. The new one's URL is gone.
     expect(screen.getByRole("img", { name: "Before: a.png" })).toBeInTheDocument();
     expect(revoked).toHaveLength(1);
@@ -210,8 +253,11 @@ describe("BinaryBody: what is read, and what is let go", () => {
     render(<div data-diff-scroll>{Array.from({ length: 200 }, (_, i) => <div key={i}>{body(change(null, `${i}`))}</div>)}</div>);
     await act(async () => {});
     expect(describeFileVersion).not.toHaveBeenCalled();
+    // None of them speaks while it waits off screen.
+    expect(screen.queryAllByRole("status")).toHaveLength(0);
     expect(seen[0].root).toBe(document.querySelector("[data-diff-scroll]"));
     act(() => seen.slice(0, 3).forEach((s) => s.tell(true)));
+    expect(screen.getAllByRole("status")).toHaveLength(3);
     await waitFor(() => expect(screen.getAllByRole("img")).toHaveLength(3));
     expect(created).toHaveLength(3);
     // Scrolled past: their bytes go, what was learned of them stays, and so

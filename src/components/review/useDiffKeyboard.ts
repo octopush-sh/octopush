@@ -36,7 +36,9 @@ export function useDiffKeyboard(opts: {
       // Only act when focus is within the diff container (or on body, i.e. nothing else grabbed it).
       if (!el || (!el.contains(document.activeElement) && document.activeElement !== document.body)) return;
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
+      // A field takes its keys; a slider (an image's swipe) only needs ← and →.
+      const typing = target?.tagName === "TEXTAREA" || (target?.tagName === "INPUT" && (target as HTMLInputElement).type !== "range");
+      if (typing) return;
       const k = e.key;
       const navMap: Record<string, NavKey> = { j: "j", ArrowDown: "j", k: "k", ArrowUp: "k", "]": "]", "[": "[" };
       if (k in navMap) { e.preventDefault(); setFocused(nextFocus(flat, focused, navMap[k])); return; }
