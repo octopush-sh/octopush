@@ -294,7 +294,7 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
       pushToast({
         level: "success",
         title: "Pricing refreshed",
-        body: `${r.modelsUpdated} of ${r.modelsTotal} models updated${repriced > 0 ? ` · ${repriced} unpriced ${repriced === 1 ? "call" : "calls"} now priced` : ""}`,
+        body: `${r.modelsUpdated} of ${r.modelsTotal} models updated${repriced > 0 ? ` · ${repriced} ${repriced === 1 ? "call" : "calls"} re-priced` : ""}`,
       });
       await load();
     } catch (e) {
@@ -304,7 +304,7 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
     }
   }
 
-  // ── Re-price the ledger's $0 rows (a model priced after it was used) ──
+  // ── Re-price the ledger's rows whose model was priced after it was used ──
   const [repricing, setRepricing] = useState(false);
   async function handleReprice() {
     setRepricing(true);
@@ -313,7 +313,7 @@ export function UsagePane({ focus = null }: { focus?: "budgets" | null } = {}) {
       pushToast({
         level: n > 0 ? "success" : "info",
         title: n > 0 ? "Ledger re-priced" : "Nothing to re-price",
-        body: n > 0 ? `${n} ${n === 1 ? "call" : "calls"} now carry a price` : "The unpriced calls use models the catalog still has no price for.",
+        body: n > 0 ? `${n} ${n === 1 ? "call" : "calls"} updated to the catalog's current prices` : "The unpriced calls use models the catalog still has no price for.",
       });
       await load();
     } catch (e) {

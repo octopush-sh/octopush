@@ -24409,7 +24409,7 @@ mod unpriced_ledger_tests {
             d.insert_spend_event(&spend("qwen2.5-coder:7b", "e", "talk", Some("director"), 0.0, "unpriced", 1_000, 0)).unwrap();
         }
         let n = crate::commands::reprice_ledger(&db).unwrap();
-        assert_eq!(n, 1, "only the Opus 5.5 row got a new price from $0");
+        assert_eq!(n, 3, "Opus 5.5 got a price, the stale Opus 4.6 row a new one, the local model its $0");
         let d = db.lock();
         assert_eq!(cost_of(&d, "a"), (0.0, "unpriced".into()));
         assert_eq!(cost_of(&d, "b"), (0.0, "computed".into()));
@@ -41301,6 +41301,48 @@ mod inference_geo_tests {
         let (model, basis, _) = row("cc:req_alias");
         assert_eq!((model.as_str(), basis.as_str()), ("my-team-sonnet", BASIS_CANONICAL), "the model stays as reported");
         assert_eq!((row("cc:req_own").1.as_str(), row("cc:req_unknown").1.as_str()), ("computed", "unpriced"));
+    }
+
+    #[test]
+    fn migrate_adds_the_ended_early_column_to_an_old_ledger_and_to_one_from_the_release_before() {
+        // From before #1567 (neither column), and from after it but before
+        // #1735: there a row priced on its canonical name has the basis
+        // 'estimated', which says nothing of its counts.
+        for (gone, basis) in [("canonical_model ended_early", "computed"), ("ended_early", BASIS_CANONICAL)] {
+            let tmp = NamedTempFile::new().unwrap();
+            {
+                let db = Db::open(tmp.path()).unwrap();
+                for column in gone.split(' ') {
+                    db.conn_ref().execute_batch(&format!("ALTER TABLE spend_events DROP COLUMN {column};")).unwrap();
+                }
+                db.conn_ref()
+                    .execute(
+                        "INSERT INTO spend_events (ts_utc, surface, source_id, attempt, model_raw, model, output_tokens, cost_usd, cost_basis, idempotency_key)
+                         VALUES ('2026-12-20T00:00:00Z', 'run', 'cc:s', 1, 'my-team-sonnet', 'my-team-sonnet', 100, 0.5, ?1, 'cc:req_old')",
+                        [basis],
+                    )
+                    .unwrap();
+                if basis == BASIS_CANONICAL {
+                    db.conn_ref().execute("UPDATE spend_events SET canonical_model = 'claude-sonnet-5-5'", []).unwrap();
+                }
+            }
+            let db = Db::open(tmp.path()).unwrap();
+            let (notnull, value): (i64, Option<i64>) = db
+                .conn_ref()
+                .query_row(
+                    "SELECT (SELECT \"notnull\" FROM pragma_table_info('spend_events') WHERE name = 'ended_early'), ended_early FROM spend_events",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!((notnull, value), (0, None), "{gone}: nullable, and unknown on an older row");
+            assert_eq!(db.telemetry_notes("cc:req_old").unwrap().estimated_output, None, "{gone}");
+            let ledger = db.run_session_ledger("cc:s").unwrap().unwrap();
+            assert_eq!((ledger.calls, ledger.estimated_calls, ledger.spent_usd), (1, 0, 0.5), "{gone}: the cost isn't approximate");
+            assert!(db.mark_ended_early("cc:req_old").unwrap() && !db.mark_ended_early("cc:req_old").unwrap());
+            assert_eq!(db.telemetry_notes("cc:req_old").unwrap().estimated_output, Some(100), "{gone}");
+            assert_eq!(db.run_session_ledger("cc:s").unwrap().unwrap().estimated_calls, 1, "{gone}");
+        }
     }
 
     #[test]

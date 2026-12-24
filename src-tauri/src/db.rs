@@ -1264,6 +1264,12 @@ impl Db {
         // `model`, which prices the row when nobody knows `model`. NULL on
         // older rows and every other source.
         add_column_if_missing(&self.conn, "ALTER TABLE spend_events ADD COLUMN canonical_model TEXT")?;
+        // 1 on a RUN row whose telemetry says the reply ended early (#1735),
+        // so its output count may be Claude Code's estimate. It is about the
+        // count, so it stays apart from `cost_basis`, which says how the row
+        // was priced, and no re-price clears it. NULL on older rows and every
+        // other.
+        add_column_if_missing(&self.conn, "ALTER TABLE spend_events ADD COLUMN ended_early INTEGER")?;
         self.conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_spend_thread ON spend_events(thread_id, ts_utc);",
         )?;
@@ -2072,17 +2078,19 @@ impl Db {
         Ok(n > 0)
     }
 
-    /// The `canonical_model` of the row booked under `idempotency_key`.
-    pub fn spend_canonical_model(&self, idempotency_key: &str) -> AppResult<Option<String>> {
-        let name: Option<Option<String>> = self
+    /// What Run cost's telemetry left on the row booked under
+    /// `idempotency_key`; nothing when there is no such row.
+    pub fn telemetry_notes(&self, idempotency_key: &str) -> AppResult<TelemetryNotes> {
+        let notes = self
             .conn
             .query_row(
-                "SELECT canonical_model FROM spend_events WHERE idempotency_key = ?1",
+                "SELECT canonical_model, CASE WHEN ended_early = 1 THEN output_tokens END
+                 FROM spend_events WHERE idempotency_key = ?1",
                 params![idempotency_key],
-                |r| r.get(0),
+                |r| Ok(TelemetryNotes { canonical_model: r.get(0)?, estimated_output: r.get(1)? }),
             )
             .optional()?;
-        Ok(name.flatten())
+        Ok(notes.unwrap_or_default())
     }
 
     /// Every workspace that has a worktree on disk: `(id, project_id, path)`.
@@ -2201,9 +2209,8 @@ impl Db {
     /// to date (tokens, cost, model). Returns whether the row was new. Used
     /// by transcript ingestion, where one API message is written as several
     /// lines that may straddle two polls — the later line carries the final
-    /// usage and must win. A row Run cost from telemetry marked `'estimated'`
-    /// (a reply that ended early, #1735) stays so when it is priced: the
-    /// transcript's counts for that reply are no more exact.
+    /// usage and must win. What telemetry left on the row
+    /// ([`Self::telemetry_notes`]) stays.
     pub fn upsert_spend_event_by_key(&self, ev: &SpendEvent) -> AppResult<bool> {
         let Some(key) = ev.idempotency_key.as_deref() else {
             return self.insert_spend_event_if_new(ev);
@@ -2223,9 +2230,8 @@ impl Db {
                     "UPDATE spend_events
                      SET model_raw = ?2, model = ?3, input_tokens = ?4, output_tokens = ?5,
                          cache_read_tokens = ?6, cache_creation_tokens = ?7,
-                         computed_cost_usd = ?8, cost_usd = ?9,
-                         cost_basis = CASE WHEN cost_basis = 'estimated' AND ?10 = 'computed' THEN 'estimated' ELSE ?10 END,
-                         speed = ?11, inference_geo = ?12
+                         computed_cost_usd = ?8, cost_usd = ?9, cost_basis = ?10, speed = ?11,
+                         inference_geo = ?12
                      WHERE id = ?1",
                     params![
                         id,
@@ -2247,15 +2253,24 @@ impl Db {
         }
     }
 
-    /// Mark the priced row keyed `key` as `'estimated'`: its output count
-    /// may be Claude Code's estimate (a reply that ended early, #1735). An
-    /// unpriced row stays unpriced. Whether a row changed.
-    pub fn mark_spend_estimated(&self, key: &str) -> AppResult<bool> {
+    /// Mark the row keyed `key`, priced or not, as a reply that ended early
+    /// (#1735): its output count may be Claude Code's estimate. Whether the
+    /// row wasn't marked yet.
+    pub fn mark_ended_early(&self, key: &str) -> AppResult<bool> {
         let n = self.conn.execute(
-            "UPDATE spend_events SET cost_basis = 'estimated' WHERE idempotency_key = ?1 AND cost_basis = 'computed'",
+            "UPDATE spend_events SET ended_early = 1 WHERE idempotency_key = ?1 AND ended_early IS NULL",
             params![key],
         )?;
         Ok(n > 0)
+    }
+
+    /// Bring row `id` to `output_tokens` and the cost and basis they have.
+    pub fn set_spend_usage(&self, id: i64, output_tokens: i64, cost_usd: f64, cost_basis: &str) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE spend_events SET output_tokens = ?2, computed_cost_usd = ?3, cost_usd = ?3, cost_basis = ?4 WHERE id = ?1",
+            params![id, output_tokens, cost_usd, cost_basis],
+        )?;
+        Ok(())
     }
 
     /// Drop the screen-scraped RUN rows (`surface = 'run'`, no idempotency
@@ -2718,7 +2733,7 @@ impl Db {
                         p.name,
                         MAX(e.ts_utc),
                         {slice_cols},
-                        COALESCE(SUM(e.cost_basis = 'estimated'), 0)
+                        COALESCE(SUM(e.ended_early = 1 AND e.cost_basis <> 'unpriced'), 0)
                  FROM (SELECT COALESCE(workspace_id,
                                        (SELECT t.workspace_id FROM terminals t WHERE t.id = source_id),
                                        source_id, 'unattributed') AS k, *
@@ -6572,7 +6587,7 @@ impl Db {
                     COALESCE(SUM(input_tokens), 0),
                     COALESCE(SUM(cache_read_tokens), 0),
                     COALESCE(SUM(cache_creation_tokens), 0),
-                    COALESCE(SUM(cost_basis = 'estimated'), 0)
+                    COALESCE(SUM(ended_early = 1 AND cost_basis <> 'unpriced'), 0)
              FROM spend_events WHERE surface = 'run' AND source_id = ?1",
             params![source_id],
             |r| {
@@ -6625,25 +6640,23 @@ impl Db {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    /// The row booked under `idempotency_key`, when it has tokens and no price.
-    pub fn unpriced_spend(&self, idempotency_key: &str) -> AppResult<Option<RepriceCandidate>> {
+    /// The row booked under `idempotency_key`, and whether it has a price.
+    pub fn spend_by_key(&self, idempotency_key: &str) -> AppResult<Option<(RepriceCandidate, bool)>> {
         self.conn
             .query_row(
                 &format!(
-                    "SELECT {REPRICE_COLUMNS}
-                     FROM spend_events
-                     WHERE idempotency_key = ?1 AND cost_basis = 'unpriced' AND cost_usd = 0
-                       AND (input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens) > 0"
+                    "SELECT {REPRICE_COLUMNS}, cost_basis <> 'unpriced'
+                     FROM spend_events WHERE idempotency_key = ?1"
                 ),
                 params![idempotency_key],
-                RepriceCandidate::from_row,
+                |r| Ok((RepriceCandidate::from_row(r)?, r.get(12)?)),
             )
             .optional()
             .map_err(Into::into)
     }
 
-    /// `'computed'` and `'estimated'` rows (not provider-reported) whose model
-    /// id may be one an earlier release priced wrong (see
+    /// `'computed'` rows (not provider-reported) whose model id may be one
+    /// an earlier release priced wrong (see
     /// `provider_router::STALE_BUILTIN_PRICES`). A LIKE pre-filter; the
     /// caller matches the normalized id exactly.
     pub fn stale_price_candidates(&self, like_patterns: &[&str]) -> AppResult<Vec<RepriceCandidate>> {
@@ -6652,7 +6665,7 @@ impl Db {
             let mut stmt = self.conn.prepare(&format!(
                 "SELECT {REPRICE_COLUMNS}
                  FROM spend_events
-                 WHERE cost_basis IN ('computed', 'estimated') AND provider_cost_usd IS NULL AND cost_usd > 0
+                 WHERE cost_basis = 'computed' AND provider_cost_usd IS NULL AND cost_usd > 0
                    AND model LIKE ?1",
             ))?;
             let rows = stmt.query_map(params![pat], RepriceCandidate::from_row)?;
@@ -6668,7 +6681,9 @@ impl Db {
 
     /// Apply a [`RepricePlan`] in one savepoint: per-row new costs, then the
     /// `'unpriced'` / back-to-`'computed'` classifications in bulk
-    /// (`WHERE id IN (…)`). Returns how many rows got a (new) price.
+    /// (`WHERE id IN (…)`). Returns how many rows changed price: got one or a
+    /// new one, an explicit $0 included, or gave one back
+    /// ([`RepricePlan::withdrawn`]).
     pub fn apply_reprice(&self, plan: &RepricePlan) -> AppResult<usize> {
         if plan.is_empty() {
             return Ok(0);
@@ -6685,9 +6700,9 @@ impl Db {
     fn apply_reprice_inner(&self, plan: &RepricePlan) -> AppResult<usize> {
         let mut n = 0usize;
         {
-            // A new price doesn't make an estimated count exact.
             let mut stmt = self.conn.prepare(
-                "UPDATE spend_events SET cost_usd = ?2, computed_cost_usd = ?2, cost_basis = ?3 WHERE id = ?1",
+                "UPDATE spend_events SET cost_usd = ?2, computed_cost_usd = ?2, cost_basis = ?3
+                 WHERE id = ?1 AND (cost_usd <> ?2 OR cost_basis <> ?3)",
             )?;
             for (rows, basis) in [(&plan.priced, "computed"), (&plan.by_canonical, crate::token_engine::BASIS_CANONICAL)] {
                 for (id, cost) in rows {
@@ -6698,20 +6713,22 @@ impl Db {
         // A row priced on its canonical name after the plan was made (the DB
         // lock is free in between) keeps that price.
         self.update_rows_in("cost_basis = 'unpriced'", "cost_basis NOT IN ('unpriced', 'estimated')", &plan.unpriced)?;
-        self.update_rows_in("cost_basis = 'computed'", "cost_basis = 'unpriced'", &plan.free)?;
-        self.update_rows_in("cost_basis = 'unpriced', cost_usd = 0, computed_cost_usd = 0", "cost_basis = 'estimated'", &plan.withdrawn)?;
+        n += self.update_rows_in("cost_basis = 'computed'", "cost_basis = 'unpriced'", &plan.free)?;
+        n += self.update_rows_in("cost_basis = 'unpriced', cost_usd = 0, computed_cost_usd = 0", "cost_basis = 'estimated'", &plan.withdrawn)?;
         Ok(n)
     }
 
     /// `UPDATE spend_events SET {set} WHERE {guard} AND id IN (…)`,
-    /// chunked to stay under SQLite's bound-parameter limit.
-    fn update_rows_in(&self, set: &str, guard: &str, ids: &[i64]) -> AppResult<()> {
+    /// chunked to stay under SQLite's bound-parameter limit. Returns the rows
+    /// changed.
+    fn update_rows_in(&self, set: &str, guard: &str, ids: &[i64]) -> AppResult<usize> {
+        let mut n = 0usize;
         for chunk in ids.chunks(500) {
             let marks = vec!["?"; chunk.len()].join(",");
             let sql = format!("UPDATE spend_events SET {set} WHERE {guard} AND id IN ({marks})");
-            self.conn.execute(&sql, rusqlite::params_from_iter(chunk.iter()))?;
+            n += self.conn.execute(&sql, rusqlite::params_from_iter(chunk.iter()))?;
         }
-        Ok(())
+        Ok(n)
     }
 
     /// Give a price to rows that were billed at $0 because their model was
@@ -6719,8 +6736,8 @@ impl Db {
     /// `'computed'` row with tokens but no cost). `price` resolves a model to
     /// its current prices; rows whose model is still unpriced are marked
     /// `'unpriced'` and keep $0; an explicit $0 price (a local or
-    /// deliberately-free model) marks the row `'computed'`. Returns rows that
-    /// got a price. (The app's own path splits this around the DB lock —
+    /// deliberately-free model) marks the row `'computed'`. Returns rows whose
+    /// price changed. (The app's own path splits this around the DB lock —
     /// `commands::reprice_ledger`; this one-call form is for tests.)
     pub fn reprice_unpriced(
         &self,
@@ -10963,6 +10980,17 @@ pub struct ChatAgentRun {
     pub model: String,
 }
 
+/// What only Claude Code's telemetry says of a RUN request, kept on its row
+/// for the transcript pass, which brings everything else up to date.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TelemetryNotes {
+    /// The provider-neutral name a model nobody knows is priced on (#1567).
+    pub canonical_model: Option<String>,
+    /// The row's output count, when the reply ended early (#1735): the
+    /// transcript may hold only what the stream had counted by then.
+    pub estimated_output: Option<i64>,
+}
+
 /// A ledger row the re-pricer may change (see `Db::reprice_candidates`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct RepriceCandidate {
@@ -11136,7 +11164,7 @@ pub struct RunSessionLedger {
     pub calls: i64,
     /// Rows whose model had no price — left out of `spent_usd`.
     pub unpriced_calls: i64,
-    /// Priced rows of replies that ended early (`cost_basis = 'estimated'`):
+    /// Priced rows of replies that ended early (`ended_early`, #1735):
     /// in `spent_usd`, on output counts that may be estimates.
     pub estimated_calls: i64,
     pub spent_usd: f64,
@@ -11245,7 +11273,7 @@ pub struct SourceUsage {
     pub last_ts: String,
     #[serde(flatten)]
     pub usage: UsageSlice,
-    /// Rows of replies that ended early (`cost_basis = 'estimated'`, #1735):
+    /// Priced rows of replies that ended early (`ended_early`, #1735):
     /// their output counts may be estimates, so the cost is approximate.
     pub estimated_calls: i64,
     /// Cost split by surface, largest first — the stacked bar.

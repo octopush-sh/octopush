@@ -118,7 +118,8 @@ const APPROVED_INVENTORY = [
   "Agent CLIs Octopush launches for you (Claude Code, Codex) talk to their own services and follow their own telemetry policies.",
   // #1304 (the PM's honest-copy decision, for the owner to approve at merge).
   // #1567 (agent-ok for this line): the model's provider-neutral name is kept too.
-  "Run cost from Claude Code's telemetry: Off by default. When on, Claude Code in Run terminals sends its telemetry events to Octopush on this Mac over 127.0.0.1. For each request, Octopush keeps the model, the model's provider-neutral name, token counts, request id, session id, time and speed. Account and identity attributes, and every other event, are discarded. Nothing leaves your Mac. The switch is in Usage.",
+  // #1735: so are stopped and retried replies, and Claude Code's own request id.
+  "Run cost from Claude Code's telemetry: Off by default. When on, Claude Code in Run terminals sends its telemetry events to Octopush on this Mac over 127.0.0.1. For each request, including stopped or retried ones that Claude Code's transcripts leave out, Octopush keeps the model, the model's provider-neutral name, token counts, request id, Claude Code's own request id when there is no other, session id, time, speed and whether the reply ended early. Account and identity attributes, and every other event, are discarded. Nothing leaves your Mac. The switch is in Usage.",
 ];
 
 describe("PrivacyPane — the data inventory is a real list (#875)", () => {

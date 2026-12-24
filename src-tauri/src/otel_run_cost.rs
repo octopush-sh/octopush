@@ -45,15 +45,18 @@
 //!   own row (#1735). A reply that broke before its headers has no request
 //!   id ([`keying`]): it is keyed `cc:client:<client request id>`, which no
 //!   transcript row can have (the transcript holds nothing of such a reply),
-//!   but only in a Claude Code session whose other replies have carried a
-//!   request id under this receiver. In a session where none has (a gateway
-//!   that sends no request id header), the transcript may know the same
-//!   reply by its message id, so the event is left to the transcripts. An
-//!   event with neither id isn't booked: it adds one to its terminal's
-//!   `otel_unbooked:<terminal id>` tally ([`unbooked`]). A reply that ended
-//!   early (`request_status` `cancelled` or `failed`) is booked
-//!   `'estimated'` when it has a price, since its output count may be Claude
-//!   Code's estimate; one without a price stays unpriced.
+//!   but only when it ended early, in a Claude Code session whose other
+//!   replies have carried a request id under this receiver. A whole reply
+//!   without one came through a gateway that doesn't always send the header,
+//!   and in a session where none has carried one no reply brings it: the
+//!   transcript may know the same reply by its message id, so those events
+//!   are left to the transcripts. An event with neither id isn't booked: it
+//!   adds one to its terminal's `otel_unbooked:<terminal id>` tally
+//!   ([`unbooked`]). The output count of a reply that ended early
+//!   (`request_status` `cancelled` or `failed`) may be Claude Code's
+//!   estimate: its row is marked so (`ended_early`) and keeps the larger
+//!   of this count and the transcript's, which may have stopped at the
+//!   stream's first one.
 //!   Its source is the one a transcript row gets: the legacy RUN session
 //!   opened on the terminal's worktree when there is one (whose live token
 //!   counters it then moves), else `cc:<session id>`. It is attributed to
@@ -74,10 +77,10 @@
 //! cost comes from the transcripts, as before. The receiver prefers the port
 //! it used last (`app_meta` [`PORT_META`]) for that reason.
 
-use crate::db::{Db, RepricePlan, SpendEvent};
+use crate::db::{Db, SpendEvent};
 use crate::error::AppResult;
 use crate::otel_receiver::{Receiver, Sink, UsageEvent, TERMINAL_HEADER, TOKEN_HEADER};
-use crate::token_engine::{lookup_for, priced_name, prices_at_speed, request_cost_split, PriceLookup, BASIS_CANONICAL};
+use crate::token_engine::{lookup_for, priced_name, prices_at_speed, request_cost_split, PriceLookup};
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -573,22 +576,25 @@ pub enum Keying {
     /// This ledger key.
     Book(String),
     /// Nothing: the transcripts may hold the same reply under a key this
-    /// event can't name (a session whose replies carry no request id).
+    /// event can't name (a whole reply without a request id, or a session
+    /// whose replies carry none).
     LeaveToTranscripts,
     /// Nothing: neither id. Counted in the terminal's tally.
     Tally,
 }
 
 /// The ledger key of `e` (see the module docs): `cc:<request id>`, else
-/// `cc:client:<client request id>` in a session whose replies carry request
-/// ids under this receiver.
+/// `cc:client:<client request id>` for a reply that ended early in a session
+/// whose replies carry request ids under this receiver.
 pub fn keying(e: &UsageEvent, generation: u64) -> Keying {
     if let Some(id) = &e.request_id {
         return Keying::Book(format!("cc:{id}"));
     }
     match (&e.client_request_id, &e.session_id) {
         (None, _) => Keying::Tally,
-        (Some(client), Some(session)) if session_is_keyed(generation, session) => Keying::Book(format!("{CLIENT_KEY_PREFIX}{client}")),
+        (Some(client), Some(session)) if e.ended_early && session_is_keyed(generation, session) => {
+            Keying::Book(format!("{CLIENT_KEY_PREFIX}{client}"))
+        }
         (Some(_), _) => Keying::LeaveToTranscripts,
     }
 }
@@ -614,8 +620,7 @@ fn tally_unbooked(db: &Db, terminal: &str) -> AppResult<()> {
 
 /// Book the usage the receiver of `generation` read: one RUN row per request
 /// not already in the ledger (see the module docs). A row the transcript
-/// pass wrote first gets the canonical name it lacks, and a price if it had
-/// none. Returns the rows added.
+/// pass wrote first is completed ([`complete_row`]). Returns the rows added.
 /// A receiver stopped since, or another one, books nothing. A row that can't
 /// be written is skipped and logged without its content.
 pub fn record_usage(db: &Mutex<Db>, generation: u64, events: Vec<UsageEvent>) -> usize {
@@ -628,9 +633,6 @@ pub fn record_usage(db: &Mutex<Db>, generation: u64, events: Vec<UsageEvent>) ->
         .into_iter()
         .map(|e| {
             let (cost, basis) = price_usage(&e, &mut lookup);
-            // A reply that ended early is priced on output Claude Code may
-            // have estimated.
-            let basis = if e.ended_early && basis == "computed" { "estimated" } else { basis };
             (e, cost, basis)
         })
         .collect();
@@ -658,29 +660,32 @@ pub fn record_usage(db: &Mutex<Db>, generation: u64, events: Vec<UsageEvent>) ->
     booked
 }
 
-/// Price the row the transcript pass wrote for this request, now that it has
-/// its canonical name, if it is unpriced: on the row's own model and counts,
-/// with this event's share of 1-hour cache writes (the ledger doesn't keep
-/// that).
-fn price_named_row(db: &Db, key: &str, e: &UsageEvent, lookup: &mut dyn FnMut(&str) -> PriceLookup) -> AppResult<()> {
-    let Some(row) = db.unpriced_spend(key)? else { return Ok(()) };
+/// Bring the row the transcript pass wrote for this request up to date with
+/// what only `e` said and the row now carries: its canonical name, which may
+/// price it if it is unpriced, and, when `cut_off` (the reply ended early),
+/// this event's output count if it is the larger. The row keeps its own model
+/// and other counts, and is priced with this event's share of 1-hour cache
+/// writes (the ledger doesn't keep that).
+fn complete_row(db: &Db, key: &str, e: &UsageEvent, cut_off: bool, lookup: &mut dyn FnMut(&str) -> PriceLookup) -> AppResult<()> {
+    let Some((row, priced)) = db.spend_by_key(key)? else { return Ok(()) };
     let count = |n: i64| n.max(0) as u64;
+    let had = count(row.output_tokens);
+    let output_tokens = if cut_off { had.max(e.output_tokens) } else { had };
+    if priced && output_tokens == had {
+        return Ok(());
+    }
     let request = UsageEvent {
         model: row.model,
+        canonical_model: row.canonical_model,
         speed: row.speed,
         input_tokens: count(row.input_tokens),
-        output_tokens: count(row.output_tokens),
+        output_tokens,
         cache_read_tokens: count(row.cache_read_tokens),
         cache_creation_tokens: count(row.cache_creation_tokens),
         ..e.clone()
     };
-    let mut plan = RepricePlan::default();
-    match price_usage(&request, lookup) {
-        (_, "unpriced") => return Ok(()),
-        (cost, BASIS_CANONICAL) => plan.by_canonical.push((row.id, cost)),
-        (cost, _) => plan.priced.push((row.id, cost)),
-    }
-    db.apply_reprice(&plan).map(|_| ())
+    let (cost, basis) = price_usage(&request, lookup);
+    db.set_spend_usage(row.id, output_tokens as i64, cost, basis)
 }
 
 /// Write one event of Run terminal `terminal` under ledger key `key`, with
@@ -748,6 +753,7 @@ fn book_one(
         Some(name) => db.fill_spend_canonical_model(key, name)?,
         None => false,
     };
+    let cut_off = e.ended_early && db.mark_ended_early(key)?;
     if added {
         // The transcript pass moves these only for a row it adds itself, and
         // this one is already in.
@@ -755,14 +761,8 @@ fn book_one(
             db.increment_session_tokens(session, e.input_tokens, e.output_tokens)?;
         }
         let _ = db.record_activity(&workspace, "run", "telemetry");
-    } else {
-        if named {
-            price_named_row(db, key, e, lookup)?;
-        }
-        if e.ended_early {
-            // The transcript booked the reply first, as if its counts were exact.
-            db.mark_spend_estimated(key)?;
-        }
+    } else if named || cut_off {
+        complete_row(db, key, e, cut_off, lookup)?;
     }
     Ok(added)
 }
@@ -771,7 +771,7 @@ fn book_one(
 mod tests {
     use super::*;
     use crate::provider_router::TestConfigDir;
-    use crate::token_engine::{builtin_prices, prices_for};
+    use crate::token_engine::{builtin_prices, prices_for, BASIS_CANONICAL};
     use crate::transcripts::{project_dir_name, TranscriptIngestor};
     use serde_json::json;
     use std::io::{Read, Write};
@@ -1108,6 +1108,23 @@ mod tests {
         rows(db).into_iter().find(|r| r.0 == key).map(|r| r.5)
     }
 
+    /// A row's output count, and whether it may be Claude Code's estimate.
+    fn output_of(db: &Mutex<Db>, key: &str) -> (i64, bool) {
+        let db = db.lock();
+        let row = db
+            .conn_ref()
+            .query_row("SELECT output_tokens, ended_early IS 1 FROM spend_events WHERE idempotency_key = ?1", [key], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        row
+    }
+
+    /// [`event`], stopped by the user after `output` tokens.
+    fn stopped(request_id: &str, model: &str, output: u64) -> UsageEvent {
+        let mut e = event(request_id, model);
+        (e.ended_early, e.output_tokens) = (true, output);
+        e
+    }
+
     #[test]
     fn every_try_and_a_reply_stopped_before_its_headers_are_booked_and_one_with_neither_id_is_tallied() {
         let (_file, db) = seeded();
@@ -1126,9 +1143,9 @@ mod tests {
         );
         // The two broken tries and the stopped reply are priced on output
         // Claude Code may have estimated; the try that answered is exact.
-        let bases: Vec<String> = rows(&db).into_iter().map(|r| r.5).collect();
-        assert_eq!(bases, ["estimated", "estimated", "computed", "estimated"]);
-        assert!(rows(&db).iter().all(|r| r.4 > 0.0), "estimated rows are still priced");
+        let estimated: Vec<bool> = keys.iter().map(|k| output_of(&db, k).1).collect();
+        assert_eq!(estimated, [true, true, false, true]);
+        assert!(rows(&db).iter().all(|r| r.4 > 0.0 && r.5 == "computed"), "priced like any other row");
         assert_eq!(unbooked(&db.lock(), "term-1"), 1, "the reply with neither id is tallied, not booked");
         // The exporter sending the batch again adds nothing but the tally.
         assert_eq!(book(&db, tries_export("term-1")), 0);
@@ -1159,8 +1176,8 @@ mod tests {
         let mut sessionless = stopped("x", "c-3");
         sessionless.session_id = None;
         assert_eq!(keying(&sessionless, GEN), Keying::LeaveToTranscripts);
-        // Once a reply of the session carried a request id, a reply without
-        // one broke before its headers: booked, under its own key.
+        // Once a reply of the session carried a request id, a cut-off reply
+        // without one broke before its headers: booked, under its own key.
         let mut answered = event("req_g1", "claude-sonnet-5");
         answered.session_id = Some("sess-gateway".into());
         assert_eq!(book(&db, vec![answered, stopped("sess-gateway", "c-4")]), 2);
@@ -1173,7 +1190,122 @@ mod tests {
     }
 
     #[test]
-    fn an_early_ended_reply_stays_estimated_whichever_source_books_it_first_and_unpriced_wins() {
+    #[serial_test::serial(pricing_catalog)]
+    fn a_whole_reply_without_a_request_id_is_left_to_the_transcripts_even_beside_ones_that_have_it() {
+        let _cfg = TestConfigDir::new();
+        let root = tempfile::tempdir().unwrap();
+        let (_file, db) = seeded_at(Some(WORKTREE));
+        let db = Arc::new(db);
+        // A gateway only some of whose backends send the header: the second
+        // reply is whole, and the transcript knows it by its message id.
+        let mut headerless = event("unused", "claude-sonnet-5");
+        (headerless.request_id, headerless.client_request_id) = (None, Some("c-9".into()));
+        assert_eq!(book(&db, vec![event("req_8", "claude-sonnet-5"), headerless.clone()]), 1);
+        let mut line: Value = serde_json::from_str(&transcript_line("9", "claude-sonnet-5", 200)).unwrap();
+        line.as_object_mut().unwrap().remove("requestId");
+        assert_eq!(transcript_pass(&db, root.path(), &[transcript_line("req_8", "claude-sonnet-5", 200), line.to_string()]), 1);
+        let keys: Vec<String> = rows(&db).into_iter().map(|r| r.0).collect();
+        assert_eq!(keys, ["cc:req_8", "cc:msg:msg_9"], "two replies, two rows");
+        assert_eq!(unbooked(&db.lock(), "term-1"), 0, "left to the transcripts, not tallied");
+        // Cut off, it is booked: the transcript may hold nothing of it.
+        headerless.ended_early = true;
+        assert_eq!(keying(&headerless, GEN), Keying::Book("cc:client:c-9".into()));
+    }
+
+    #[test]
+    #[serial_test::serial(pricing_catalog)]
+    fn a_cut_off_reply_keeps_the_larger_output_count_whichever_source_books_it_first() {
+        let _cfg = TestConfigDir::new();
+        let root = tempfile::tempdir().unwrap();
+        let (_file, db) = seeded_at(Some(WORKTREE));
+        let db = Arc::new(db);
+        let is_on = |key: &str, model: &str, output: u64, basis: &str| {
+            let (cost, b) = cost_and_basis(&db, key);
+            assert_eq!(output_of(&db, key), (output as i64, true), "{key}");
+            assert!((cost - on(model, output)).abs() < 1e-12 && b == basis, "{key}: {cost} {b}");
+        };
+        // Telemetry first. The transcript stopped at the stream's first count.
+        book(&db, vec![stopped("req_t", "claude-sonnet-5", 4_000)]);
+        transcript_pass(&db, root.path(), &[transcript_line("req_t", "claude-sonnet-5", 1)]);
+        is_on("cc:req_t", "claude-sonnet-5", 4_000, "computed");
+        // The transcript first: the row is brought up to the estimate, on the
+        // canonical name when its model has no price.
+        transcript_pass(&db, root.path(), &[transcript_line("req_u", "claude-sonnet-5", 1), transcript_line("req_a", ALIAS, 1)]);
+        let mut alias = stopped("req_a", ALIAS, 4_000);
+        alias.canonical_model = Some("claude-sonnet-5-5".into());
+        assert_eq!(book(&db, vec![stopped("req_u", "claude-sonnet-5", 4_000), alias.clone()]), 0, "no row added");
+        is_on("cc:req_u", "claude-sonnet-5", 4_000, "computed");
+        is_on("cc:req_a", "claude-sonnet-5-5", 4_000, BASIS_CANONICAL);
+        // Neither the export sent again nor a later pass takes it down.
+        assert_eq!(book(&db, vec![alias]), 0);
+        transcript_pass(&db, root.path(), &[transcript_line("req_u", "claude-sonnet-5", 1), transcript_line("req_a", ALIAS, 1)]);
+        is_on("cc:req_u", "claude-sonnet-5", 4_000, "computed");
+        is_on("cc:req_a", "claude-sonnet-5-5", 4_000, BASIS_CANONICAL);
+        // A larger count of the transcript's own wins over the estimate.
+        transcript_pass(&db, root.path(), &[transcript_line("req_t", "claude-sonnet-5", 5_000)]);
+        is_on("cc:req_t", "claude-sonnet-5", 5_000, "computed");
+        // A whole reply takes the transcript's count, smaller or not.
+        book(&db, vec![event("req_w", "claude-sonnet-5")]);
+        transcript_pass(&db, root.path(), &[transcript_line("req_w", "claude-sonnet-5", 150)]);
+        assert_eq!(output_of(&db, "cc:req_w"), (150, false));
+        assert!((cost_and_basis(&db, "cc:req_w").0 - on("claude-sonnet-5", 150)).abs() < 1e-12);
+    }
+
+    #[test]
+    #[serial_test::serial(pricing_catalog)]
+    fn an_estimated_count_and_a_canonical_price_are_two_marks_and_a_re_price_keeps_the_first() {
+        let _cfg = TestConfigDir::new();
+        let (_file, db) = seeded();
+        let db = Arc::new(db);
+        let named = |mut e: UsageEvent, canonical: &str| {
+            e.canonical_model = Some(canonical.into());
+            e
+        };
+        let approximate = || {
+            let db = db.lock();
+            let by_source = db.usage_report("2000-01-01T00:00:00Z", "2100-01-01T00:00:00Z", Some("run"), 0).unwrap().by_source;
+            let companion = db.run_session_ledger("cc:sess-1").unwrap().unwrap().estimated_calls;
+            assert_eq!(by_source.iter().map(|s| s.estimated_calls).sum::<i64>(), companion, "Usage and the Companion agree");
+            companion
+        };
+        // Priced on the canonical name with exact counts: no estimate.
+        book(&db, vec![with_canonical("req_whole", "my-team-haiku", "claude-haiku-5-5")]);
+        assert_eq!((basis_of(&db, "cc:req_whole").as_deref(), output_of(&db, "cc:req_whole").1), (Some(BASIS_CANONICAL), false));
+        assert_eq!(approximate(), 0);
+        // Cut off: on its own price, on the canonical name, on a model nobody
+        // prices, and on one an earlier release priced wrong.
+        book(
+            &db,
+            vec![
+                named(stopped("req_own", "claude-sonnet-5-5", 300), "claude-sonnet-5-5"),
+                named(stopped("req_alias", ALIAS, 300), "claude-sonnet-5-5"),
+                stopped("req_house", "house-model", 300),
+                stopped("req_stale", "claude-sonnet-5", 300),
+            ],
+        );
+        db.lock().conn_ref().execute("UPDATE spend_events SET cost_usd = 9, computed_cost_usd = 9 WHERE idempotency_key = 'cc:req_stale'", []).unwrap();
+        let cut_off = ["cc:req_alias", "cc:req_house", "cc:req_stale"];
+        let bases = || cut_off.map(|k| basis_of(&db, k).unwrap());
+        assert_eq!(bases(), [BASIS_CANONICAL, "unpriced", "computed"]);
+        let own = cost_and_basis(&db, "cc:req_own");
+        assert_eq!(own, (on("claude-sonnet-5-5", 300), "computed".to_string()));
+        assert_eq!(approximate(), 3, "an unpriced call is in no cost, so it makes none approximate");
+        // The one-time pass corrects the stale price; the alias and the house
+        // model get prices of their own.
+        catalog_lists(ALIAS, Some(1.0));
+        crate::commands::reprice_ledger(&db).unwrap();
+        catalog_lists("house-model", Some(1.0));
+        crate::commands::reprice_ledger(&db).unwrap();
+        assert!((cost_and_basis(&db, "cc:req_stale").0 - (1_000.0 * 2.0 + 300.0 * 10.0 + 5_000.0 * 0.20 + 300.0 * 2.50) / 1e6).abs() < 1e-12);
+        assert_eq!(bases(), ["computed", "computed", "computed"]);
+        assert!(cut_off.iter().all(|k| output_of(&db, k) == (300, true)), "a new price doesn't make the count exact");
+        assert_eq!(cost_and_basis(&db, "cc:req_own"), own, "a row on its own price isn't priced again, its 1-hour writes included");
+        assert_eq!(approximate(), 4);
+        assert_eq!((basis_of(&db, "cc:req_whole").as_deref(), output_of(&db, "cc:req_whole").1), (Some(BASIS_CANONICAL), false));
+    }
+
+    #[test]
+    fn an_early_ended_reply_stays_marked_whichever_source_books_it_first() {
         let (_file, db) = seeded();
         let transcript_row = |key: &str| SpendEvent {
             ts_utc: Utc::now().to_rfc3339(),
@@ -1205,21 +1337,20 @@ mod tests {
         // and keeps the mark.
         book(&db, vec![stopped.clone()]);
         assert!(db.lock().upsert_spend_event_by_key(&transcript_row("cc:req_t1")).is_ok());
-        assert_eq!(basis_of(&db, "cc:req_t1").as_deref(), Some("estimated"));
+        assert!(output_of(&db, "cc:req_t1").1);
         // The transcript first: telemetry adds no row but marks it.
         assert!(db.lock().upsert_spend_event_by_key(&transcript_row("cc:req_t2")).unwrap());
         stopped.request_id = Some("req_t2".into());
         assert_eq!(book(&db, vec![stopped.clone()]), 0);
-        assert_eq!(basis_of(&db, "cc:req_t2").as_deref(), Some("estimated"));
-        // A whole reply stays computed.
+        assert!(output_of(&db, "cc:req_t2").1);
+        // A whole reply isn't marked.
         assert_eq!(book(&db, vec![event("req_t3", "claude-sonnet-5")]), 1);
-        assert_eq!(basis_of(&db, "cc:req_t3").as_deref(), Some("computed"));
+        assert!(!output_of(&db, "cc:req_t3").1);
         // A model without a price is unpriced, never an estimate of $0.
         let mut unknown = event("req_t4", "sample-local-model");
         unknown.ended_early = true;
         book(&db, vec![unknown]);
         assert_eq!(basis_of(&db, "cc:req_t4").as_deref(), Some("unpriced"));
-        assert!(!db.lock().mark_spend_estimated("cc:req_t4").unwrap(), "an unpriced row stays unpriced");
         // The Companion's figures count the estimated rows.
         let ledger = db.lock().run_session_ledger("cc:sess-1").unwrap().unwrap();
         assert_eq!((ledger.calls, ledger.estimated_calls, ledger.unpriced_calls), (4, 2, 1));
@@ -1437,6 +1568,13 @@ mod tests {
         line["message"]["usage"]["speed"] = json!("fast");
         assert_eq!(transcript_pass(&db, root.path(), &[line.to_string()]), 0);
         assert_eq!(cost_and_basis(&db, "cc:req_fast"), booked);
+        // Listed without a price later on, the alias keeps what is booked
+        // until a pass updates the row.
+        catalog_lists(ALIAS, None);
+        crate::commands::reprice_ledger(&db).unwrap();
+        assert_eq!(cost_and_basis(&db, "cc:req_t"), (on("claude-sonnet-5-5", 900), BASIS_CANONICAL.to_string()));
+        transcript_pass(&db, root.path(), &[transcript_line("req_t", ALIAS, 950)]);
+        assert_eq!(cost_and_basis(&db, "cc:req_t"), (0.0, "unpriced".to_string()));
     }
 
     #[test]
@@ -1526,11 +1664,11 @@ mod tests {
         assert_eq!(cost_and_basis(&db, "cc:req_a"), own);
         // An explicit $0 is a price.
         catalog_lists("my-team-haiku", Some(0.0));
-        crate::commands::reprice_ledger(&db).unwrap();
+        assert_eq!(crate::commands::reprice_ledger(&db).unwrap(), 1, "its cost changed, so it counts");
         assert_eq!(cost_and_basis(&db, "cc:req_free"), (0.0, "computed".to_string()));
         // Its own price has no fast rate: unpriced, as a new request on it is.
         catalog_lists("my-team-opus", Some(1.0));
-        crate::commands::reprice_ledger(&db).unwrap();
+        assert_eq!(crate::commands::reprice_ledger(&db).unwrap(), 1, "a price given back counts too");
         assert_eq!(cost_and_basis(&db, "cc:req_fast"), (0.0, "unpriced".to_string()));
         let mut later = with_canonical("req_later", "my-team-opus", "claude-opus-5-5");
         later.speed = Some("fast".into());

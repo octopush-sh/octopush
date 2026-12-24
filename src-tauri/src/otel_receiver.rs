@@ -464,8 +464,8 @@ fn usage_of(record: &Value, resource: &[Value]) -> Option<UsageEvent> {
     // A request id in another shape: the transcript may book the request
     // under it, so no other key may stand in for it.
     let client_request_id = match raw_request_id {
-        Some(_) => None,
-        None => own_text(attrs, "client_request_id").filter(|c| valid_id(c)).map(str::to_string),
+        Some(r) if !valid_id(r) => None,
+        _ => own_text(attrs, "client_request_id").filter(|c| valid_id(c)).map(str::to_string),
     };
     let ended_early =
         own_text(attrs, "request_status").is_some_and(|s| s.eq_ignore_ascii_case("cancelled") || s.eq_ignore_ascii_case("failed"));

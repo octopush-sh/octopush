@@ -1355,7 +1355,8 @@ export interface UsageBreakdown {
 // ─── Pricing refresh ───────────────────────────────────────────────
 
 export interface RefreshPricingResult {
-  /** Ledger rows recorded at $0 (unpriced model) that got a price now. */
+  /** Ledger rows whose price changed now: unpriced ones that got one, and
+   *  ones that gave way to their own model's price. */
   eventsRepriced?: number;
   modelsUpdated: number;
   modelsTotal: number;
