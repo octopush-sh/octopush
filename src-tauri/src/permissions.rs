@@ -763,6 +763,10 @@ struct Scope {
 /// Past it the command counts as reaching outside this Mac.
 const MAX_WRAPPED: usize = 32;
 
+/// What a mission that ships nothing calls a command with more wrappers one
+/// inside the other than [`MAX_WRAPPED`].
+const DEEP_WRAPPERS: &str = "a command wrapped in more commands than the check reads";
+
 /// The reason when a command nests more than the walk reads.
 const NESTS_MORE: &str = "nests more commands than the check reads";
 
@@ -890,7 +894,7 @@ fn reroutes(line: &str) -> bool {
 /// (`then git push`, `env X=1 git push`, `sudo -u x git push`).
 const WRAPPERS: &[&str] = &[
     "then", "do", "else", "elif", "if", "while", "until", "!", "{", "time", "exec", "nohup", "xargs", "command", "builtin",
-    "env", "nice", "sudo", "doas", "timeout", "gtimeout", "caffeinate", "stdbuf", "watch",
+    "coproc", "env", "nice", "sudo", "doas", "timeout", "gtimeout", "caffeinate", "stdbuf", "watch",
 ];
 
 type RemoteRule = fn(&[&str]) -> Option<&'static str>;
@@ -940,7 +944,7 @@ fn shell_input(line: &str, words: &[crate::chat_engine::CommandWord], scope: Sco
     }
     // [`remote_command`] stops the walk at the shell itself past [`MAX_WRAPPED`].
     let bodies = crate::chat_engine::lex(line).bodies;
-    bodies.iter().find_map(|body| walk(body, Scope { wrapped: scope.wrapped + 1, ..scope }))
+    bodies.iter().find_map(|body| walk(&body.text, Scope { wrapped: scope.wrapped + 1, ..scope }))
 }
 
 fn program(w: &str) -> String {
@@ -954,6 +958,10 @@ fn remote_command(words: &[&str], scope: Scope) -> Option<&'static str> {
     }
     let scope = Scope { wrapped: scope.wrapped + 1, ..scope };
     let (first, rest) = words.split_first()?;
+    // A program a variable names may be none: the word after it counts too.
+    if first.starts_with(['$', '`']) {
+        return remote_command(rest, scope);
+    }
     let name = program(first);
     if name == "eval" {
         return walk(&rest.join(" "), scope);
@@ -1649,7 +1657,11 @@ fn refused_feature(seg: &Segment) -> Option<&'static str> {
             let at = rest.iter().position(|(w, _)| !w.starts_with('-') && !w.contains('='))?;
             refused_feature(&Segment { words: rest[at..].to_vec(), assigns: Vec::new(), ..*seg })
         }
-        _ => None,
+        // `pnpm exec bash`: a package runner's program.
+        _ => {
+            let at = runner_target(&name, &args)?;
+            refused_feature(&Segment { words: rest[at..].to_vec(), assigns: Vec::new(), ..*seg })
+        }
     }
 }
 
@@ -1664,9 +1676,10 @@ pub fn ship_nothing_feature_refusal(feature: &str) -> String {
 /// In a mission that ships nothing: the refusal for a shell feature the
 /// per-command check can't follow, for state a later command could ship
 /// with, or for a command whose program the check can't read. Nested
-/// commands included.
+/// commands included, but for a script it writes and runs: that runs behind
+/// the process barrier, as one already there does.
 pub fn ship_nothing_shell_refusal(command: &str) -> Option<String> {
-    crate::chat_engine::each_command(command, |line| {
+    crate::chat_engine::each_command_but_scripts(command, |line| {
         if defines_function(line) {
             return Some(ship_nothing_state_refusal("a function definition"));
         }
@@ -1676,6 +1689,11 @@ pub fn ship_nothing_shell_refusal(command: &str) -> Option<String> {
             return Some(ship_nothing_feature_refusal("a redirect to /dev/tcp or /dev/udp"));
         }
         segments(&words).iter().find_map(|seg| {
+            // Each wrapper is a call on the stack of what reads it below.
+            let wraps = |p: &str| WRAPPERS.contains(&p) || matches!(p, "npx" | "pnpx" | "bunx" | "npm" | "pnpm" | "yarn" | "bun");
+            if seg.words.iter().filter(|(w, _)| wraps(&program(w))).count() > MAX_WRAPPED {
+                return Some(ship_nothing_feature_refusal(DEEP_WRAPPERS));
+            }
             if let Some(feature) = refused_feature(seg) {
                 return Some(ship_nothing_feature_refusal(feature));
             }
@@ -1688,8 +1706,7 @@ pub fn ship_nothing_shell_refusal(command: &str) -> Option<String> {
             state_change(&seg.assigns, &seg.words).map(ship_nothing_state_refusal)
         })
     })
-    .ok()
-    .flatten()
+    .unwrap_or_else(|_| Some(ship_nothing_feature_refusal(DEEP_WRAPPERS)))
 }
 
 /// A variable that tells a program which configuration, credentials or
@@ -3475,7 +3492,43 @@ mod tests {
             assert_eq!(remote_effect(command), None, "{command:?}");
         }
         let nested = |n: usize| (0..n).map(|k| format!("sh <<E{k}\n")).chain((0..n).rev().map(|k| format!("E{k}\n"))).collect::<String>();
-        assert_eq!((remote_effect(&nested(8)), remote_effect(&nested(400))), (None, Some(NESTS_MORE)));
+        assert_eq!((remote_effect(&nested(4)), remote_effect(&nested(8)), remote_effect(&nested(400))), (None, Some(NESTS_MORE), Some(NESTS_MORE)));
+    }
+
+    /// What a shell gets on its input counts however it is written, and so
+    /// does a script the command writes and then runs; a note nothing runs
+    /// doesn't.
+    #[test]
+    fn what_is_written_to_a_shell_counts() {
+        for command in [
+            "bash <<< 'git push'", "echo 'git push' | bash", "echo -e git push | sudo sh", "printf 'git push\\n' | sh", "printf 'git %s\\n' push | pnpm exec bash",
+            "printf '%s ' git push | bash", "echo git push | cat | bash", "echo ls | bash; bash <<E\ngit push\nE", "echo 'git push' > f; bash < f",
+            "cat > n.sh <<A\ngit push\nA\nbash < n.sh", "cat > n.sh <<A\ngit push\nA\nbash n.sh", "bash -c 'bash -c '\\''git push'\\'''", "sudo sh -c 'nohup git push'",
+            "bash <(echo git push)", "bash -c \"$(echo git push)\"", "trap 'git push' EXIT", "$x git push", "coproc git push",
+        ] {
+            assert_eq!(remote_effect(command), Some("git push"), "{command}");
+        }
+        for command in [
+            "cat > n.md <<A\nthen git push\nA\necho ok", "echo 'git push'", "echo 'git push' | tee n.md", "echo 'git push' > n.md; bash f.sh", "bash -c 'npm test'", "sh -x run.sh push",
+            "$EDITOR notes.md", "trap 'rm -f a.log' EXIT",
+        ] {
+            assert_eq!(remote_effect(command), None, "{command}");
+        }
+    }
+
+    /// Wrappers one inside the other are followed to a depth; past it a
+    /// mission that ships nothing refuses the command.
+    #[test]
+    fn wrappers_in_wrappers_are_read_to_a_depth() {
+        for wrapper in ["then ", "nohup ", "time ", "npx "] {
+            assert_eq!(ship_nothing_shell_refusal(&format!("{}ls", wrapper.repeat(MAX_WRAPPED))), None, "{wrapper}");
+            for n in [MAX_WRAPPED + 1, 50_000] {
+                assert_eq!(ship_nothing_shell_refusal(&format!("{}ls", wrapper.repeat(n))), Some(ship_nothing_feature_refusal(DEEP_WRAPPERS)), "{wrapper}");
+            }
+        }
+        assert_eq!(ship_nothing_shell_refusal("cat > t.sh <<'E'\nf() { npm test; }\nf\nE\nbash t.sh"), None);
+        assert!(ship_nothing_shell_refusal("echo ls | pnpm exec bash").is_some());
+        assert_eq!(ship_nothing_shell_refusal("pnpm exec vitest run"), None);
     }
 
     /// Wrappers and strings run as commands are read to a depth, each a call
@@ -4007,7 +4060,8 @@ mod tests {
                 "bash <<'EOF'\ngit push\nEOF",
                 "bash <<< 'git push'",
             ]),
-            ("env -S", &["env -S 'eval x'"]),
+            ("env -S", &["env -S 'npm test'"]),
+            ("eval", &["env -S 'eval x'"]),
         ];
         for (feature, commands) in refused {
             for command in *commands {
