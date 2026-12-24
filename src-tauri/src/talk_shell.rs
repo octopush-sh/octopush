@@ -2211,6 +2211,160 @@ mod e2e {
         child.kill().ok();
     }
 
+    /// `lines` numbered lines of plain words, about `width` characters each,
+    /// up to `size` bytes. Only words, so text that arrives damaged and runs
+    /// as commands does nothing.
+    fn numbered_text(size: usize, width: usize, accents: bool) -> String {
+        const PLAIN: &[&str] = &["alpha", "bravo", "charlie", "delta", "echoes", "foxtrot", "golfing"];
+        const MARKED: &[&str] = &["cami\u{f3}n", "ni\u{f1}o", "\u{1f600}smile", "\u{6f22}\u{5b57}", "acci\u{f3}n", "\u{1f468}\u{200d}\u{1f4bb}dev", "\u{fc}ber"];
+        let words = if accents { MARKED } else { PLAIN };
+        let (mut text, mut line, mut n) = (String::new(), 0, 0usize);
+        while text.len() < size {
+            line += 1;
+            let mut row = format!("line{line:05}");
+            while row.chars().count() < width && text.len() + row.len() < size {
+                n += 1;
+                row.push_str(&format!(" {}{n:06}", words[n % words.len()]));
+            }
+            text.push_str(&row);
+            text.push('\n');
+        }
+        text
+    }
+
+    /// Where `got` stops being `sent`, both cut around it.
+    fn first_difference(sent: &[u8], got: &[u8]) -> String {
+        let at = sent.iter().zip(got).position(|(a, b)| a != b).unwrap_or_else(|| sent.len().min(got.len()));
+        let around = |t: &[u8]| String::from_utf8_lossy(&t[at.saturating_sub(24).min(t.len())..(at + 48).min(t.len())]).into_owned();
+        let line = sent[..at].iter().filter(|b| **b == b'\n').count() + 1;
+        format!("{} bytes sent, {} arrived; first difference at byte {at} (line {line}): sent {:?}, got {:?}", sent.len(), got.len(), around(sent), around(got))
+    }
+
+    /// #1949: a file the agent writes with a here-document holds exactly the
+    /// text that was sent, whatever its size, its lines' length and its
+    /// characters, and whatever runs before it in the same command. Through
+    /// Talk's real shell: the daemon, its pseudo-terminal and `/bin/bash`,
+    /// started as an app opened from the Dock starts them, with no locale.
+    #[test]
+    #[serial]
+    fn a_long_command_reaches_the_shell_byte_for_byte() {
+        use std::io::Write as _;
+        // Straight to stderr, which the test harness doesn't capture, so the
+        // table is in CI's log also when nothing is damaged.
+        let say = |line: &str| {
+            let _ = writeln!(std::io::stderr().lock(), "#1949 {line}");
+        };
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().join(".octopush");
+        fs::create_dir_all(&base).unwrap();
+        let sock = base.join("pty-server.sock");
+        let mut child = Command::new(find_daemon_bin())
+            .env("HOME", tmp.path())
+            .env("OCTOPUSH_PTY_AUTO_EXIT_SECS", "20")
+            .env_remove("LANG")
+            .env_remove("LC_ALL")
+            .env_remove("LC_CTYPE")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn daemon");
+        assert!(wait_for_socket(&sock), "daemon socket did not appear");
+        let out = TempDir::new().unwrap();
+        let wsp = out.path().to_str().unwrap().to_string();
+        let shell = shell_on(&sock);
+        let r = done(
+            shell
+                .run("env", &wsp, "echo \"$BASH_VERSION LANG=$LANG LC_ALL=$LC_ALL LC_CTYPE=$LC_CTYPE\"; bind -v | grep meta; stty -a", Duration::from_secs(10), false)
+                .unwrap(),
+        );
+        for line in r.output.lines() {
+            say(line);
+        }
+        shell.close("env");
+
+        const KB: usize = 1024;
+        // What comes before the here-document in the same command.
+        let nothing = "";
+        let slow = "sleep 0.3\n";
+        let mut cases = Vec::new();
+        for (what, width) in [("short lines", 72), ("long lines", 3000)] {
+            for (chars, accents) in [("ascii", false), ("accents", true)] {
+                for (when, before) in [("at once", nothing), ("after a slow command", slow)] {
+                    for size in [2 * KB, 8 * KB, 64 * KB] {
+                        cases.push((format!("{} KB, {what}, {chars}, {when}", size / KB), before, 1, numbered_text(size, width, accents)));
+                    }
+                }
+            }
+        }
+        // What an agent writes: several source files in one command.
+        cases.push(("6 files of 8 KB, short lines, ascii".into(), nothing, 6, numbered_text(8 * KB, 72, false)));
+        cases.push(("6 files of 8 KB, short lines, accents".into(), nothing, 6, numbered_text(8 * KB, 72, true)));
+        cases.push(("256 KB, short lines, accents, at once".into(), nothing, 1, numbered_text(256 * KB, 72, true)));
+        cases.push(("256 KB, long lines, accents, after a slow command".into(), slow, 1, numbered_text(256 * KB, 3000, true)));
+
+        let started = std::time::Instant::now();
+        let mut damaged = Vec::new();
+        for (i, (name, before, files, text)) in cases.iter().enumerate() {
+            if started.elapsed() > Duration::from_secs(45) {
+                say(&format!("not run, out of time: {name}"));
+                continue;
+            }
+            let mut command = before.to_string();
+            for f in 0..*files {
+                command.push_str(&format!("cat > case{i}-{f}.txt <<'END_OF_TEXT'\n{text}END_OF_TEXT\n"));
+            }
+            let end = out.path().join(format!("case{i}.end"));
+            command.push_str(&format!("echo > '{}'; echo written", end.display()));
+            let (thread, at) = (format!("case{i}"), std::time::Instant::now());
+            let ran = shell.run(&thread, &wsp, &command, Duration::from_secs(8), false);
+            let early = !end.exists();
+            while !end.exists() && at.elapsed() < Duration::from_secs(8) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let ended = end.exists();
+            let wrong = (0..*files).find_map(|f| match fs::read(out.path().join(format!("case{i}-{f}.txt"))) {
+                Ok(got) if got == text.as_bytes() => None,
+                Ok(got) => Some(format!("file {f}: {}", first_difference(text.as_bytes(), &got))),
+                Err(e) => Some(format!("file {f}: {e}")),
+            });
+            let result = match &ran {
+                Ok(RunOutcome::Done(r)) if r.ok && r.output == "written" && !early => "",
+                Ok(RunOutcome::Done(r)) if early => &format!("; its result came before its end: exit {}, {:?}", r.exit_code, r.output.chars().take(80).collect::<String>()),
+                Ok(RunOutcome::Done(r)) => &format!("; exit {}, {:?}", r.exit_code, r.output.chars().take(80).collect::<String>()),
+                _ => "; no result",
+            };
+            let state = match &wrong {
+                Some(wrong) => format!("DAMAGED, {wrong}"),
+                None if ended => "whole".to_string(),
+                None => "whole, but the command never ended".to_string(),
+            };
+            say(&format!("{} ms, {name}: {state}{result}", at.elapsed().as_millis()));
+            if wrong.is_some() || !ended {
+                damaged.push(format!("{name}: {state}"));
+            }
+            shell.close(&thread);
+        }
+        child.kill().ok();
+        assert!(damaged.is_empty(), "{} of {} here-documents arrived damaged:\n{}", damaged.len(), cases.len(), damaged.join("\n"));
+    }
+
+    /// A command of several lines ends when its last line does: its result
+    /// has every line's output and the last one's exit code, and the next
+    /// command's result is its own.
+    #[test]
+    #[serial]
+    fn a_command_of_several_lines_ends_with_its_last_line() {
+        let d = boot();
+        let shell = shell_on(&d.sock);
+        let quick = Duration::from_secs(10);
+        let r = done(shell.run("lines", "/tmp", "echo one\nsleep 0.3\necho two\n(exit 3)", quick, false).unwrap());
+        assert_eq!((r.output.as_str(), r.exit_code), ("one\ntwo", 3));
+        let r = done(shell.run("lines", "/tmp", "echo three", quick, false).unwrap());
+        assert_eq!((r.output.as_str(), r.exit_code), ("three", 0));
+        shell.close("lines");
+    }
+
     #[test]
     #[serial]
     fn live_process_accepts_interactive_stdin() {
