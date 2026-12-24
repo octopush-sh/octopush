@@ -696,6 +696,17 @@ describe("ChatView — turns read apart in a long thread", () => {
     expect(dot.style.background).toBe("var(--color-octo-verdigris)");
   });
 
+  it("a running call's row leaves out a cd to its own workspace (#1948)", () => {
+    useChatStore.setState({
+      messagesByWs: { "ws-1": [row(1, "user", "Run the tests")] as never },
+      streamingByWs: { "ws-1": true },
+      streamSinceByWs: { "ws-1": 0 },
+      liveToolsByWs: { "ws-1": [liveCall("c1", "cd /tmp/sample-app && npm test")] },
+    });
+    render(<ChatView workspaceId="ws-1" workspacePath="/tmp/sample-app" />);
+    expect(within(document.querySelector('[data-role="live-work"]') as HTMLElement).getByText("npm test")).toBeInTheDocument();
+  });
+
   it("sits a running call flush under the round it will join", () => {
     useChatStore.setState({
       messagesByWs: {

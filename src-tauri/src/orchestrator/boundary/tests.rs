@@ -548,10 +548,16 @@ fn a_genesis_project_that_cant_be_sandboxed_is_an_error() {
 /// test never touches the real `~/.octopush`.
 #[cfg(target_os = "macos")]
 fn real_boundary() -> (tempfile::TempDir, Boundary) {
+    real_boundary_at("Octopush/proj")
+}
+
+/// [`real_boundary`] for a project at `rel` in the stand-in home.
+#[cfg(target_os = "macos")]
+fn real_boundary_at(rel: &str) -> (tempfile::TempDir, Boundary) {
     let caches = dirs::cache_dir().unwrap();
     std::fs::create_dir_all(&caches).unwrap();
     let home = tempfile::Builder::new().prefix("octopush-boundary-home-").tempdir_in(&caches).unwrap();
-    let ws = home.path().join("Octopush").join("proj");
+    let ws = home.path().join(rel);
     std::fs::create_dir_all(&ws).unwrap();
     let ws = std::fs::canonicalize(&ws).unwrap();
     for args in [&["init", "-q"][..], &["-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "baseline"]] {
@@ -670,6 +676,32 @@ fn a_crew_can_build_inside_the_boundary() {
     let path = inside(&boundary, "echo \"$PATH\"; command -v node npm git", &[]);
     cleanup(&boundary);
     assert!(failed.is_empty(), "{}\ninside: {path:?}\n{}", failed.join("\n"), sandbox_denials());
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn a_first_build_in_the_sketchbook_reads_and_writes_only_it() {
+    // #1948: the project sits in ~/.octopush, beside the settings and keys.
+    let (home, boundary) = real_boundary_at(crate::secret_places::SKETCHBOOK);
+    let data = home.path().join(".octopush");
+    std::fs::create_dir_all(data.join("sketchbook-old")).unwrap();
+    for f in ["settings.json", "sketchbook-old/notes.md", "sketchbook/notes.md"] {
+        std::fs::write(data.join(f), "THE-CONTENT\n").unwrap();
+    }
+    std::os::unix::fs::symlink(data.join("settings.json"), data.join("sketchbook/link.json")).unwrap();
+    let args = [data.to_string_lossy().into_owned()];
+    let own = inside(&boundary, r#"cat notes.md "$1/sketchbook/notes.md" && echo ok > made.txt"#, &args);
+    let refused: Vec<(&str, ProbeRun)> = [r#"cat "$1/settings.json""#, "cat link.json", r#"cat "$1/sketchbook-old/notes.md""#, r#"echo x > "$1/planted""#]
+        .iter()
+        .map(|script| (*script, inside(&boundary, script, &args)))
+        .collect();
+    cleanup(&boundary);
+    assert_eq!(own.exit, Some(0), "{own:?}\n{}", sandbox_denials());
+    assert!(data.join("sketchbook/made.txt").exists() && !data.join("planted").exists());
+    for (script, run) in &refused {
+        assert_ne!(run.exit, Some(0), "{script}: {run:?}");
+        assert!(!run.stdout.contains("THE-CONTENT"), "{script}");
+    }
 }
 
 #[test]

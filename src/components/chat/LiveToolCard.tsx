@@ -7,6 +7,8 @@ import { iconForTool } from "../../lib/roleIcons";
 
 interface Props {
   tool: LiveTool;
+  /** The conversation's workspace: a command's label drops a `cd` to it. */
+  workspacePath?: string;
 }
 
 /**
@@ -20,9 +22,9 @@ interface Props {
  * Renders in the timeline shell (outside react-markdown), so it uses design
  * tokens directly — unlike ToolCallCard, which must inline hex.
  */
-export function LiveToolCard({ tool }: Props) {
+export function LiveToolCard({ tool, workspacePath }: Props) {
   const label = toolLabel(tool.toolName);
-  const summary = summarizeTool(tool.toolName, tool.toolInput);
+  const summary = summarizeTool(tool.toolName, tool.toolInput, workspacePath);
   const ToolIcon = iconForTool(tool.toolName);
 
   // Elapsed measures from the backend's real start timestamp (not card mount),
