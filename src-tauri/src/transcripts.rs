@@ -453,6 +453,9 @@ pub struct SessionUsage {
     pub calls: i64,
     /// Those of `calls` on a model without a price, left out of `spent_usd`.
     pub unpriced_calls: i64,
+    /// Those of `calls` on replies that ended early (#1735): in `spent_usd`,
+    /// on output counts that may be Claude Code's estimates.
+    pub estimated_calls: i64,
     /// The share of the session's prompt tokens read from the cache, 0–100.
     pub cache_hit_pct: Option<f64>,
     /// The model of the last prompt, else of the newest ledger row.
@@ -538,6 +541,7 @@ pub fn session_usage(
         spent_usd: ledger.spent_usd,
         calls: ledger.calls,
         unpriced_calls: ledger.unpriced_calls,
+        estimated_calls: ledger.estimated_calls,
         cache_hit_pct: ledger.cache_hit_pct,
         model,
         as_of,
@@ -916,15 +920,16 @@ impl TranscriptIngestor {
             }
             for u in entries {
                 let mut lookup = |m: &str| *prices.entry(m.to_string()).or_insert_with(|| lookup_for(m));
-                // A transcript doesn't carry Claude Code's provider-neutral
-                // name, but Run cost's telemetry may have left it on this
-                // request's row: a model nobody knows is priced on it here
-                // too, or this pass would take the row's price away (#1567).
-                let canonical = match lookup(&u.model) {
-                    PriceLookup::Unknown => db.spend_canonical_model(&u.key)?,
-                    _ => None,
-                };
-                let name = priced_name(&u.model, canonical.as_deref(), &mut lookup);
+                // What a transcript doesn't carry, but Run cost's telemetry
+                // may have left on this request's row. Claude Code's
+                // provider-neutral name: a model nobody knows is priced on it
+                // here too, or this pass would take the row's price away
+                // (#1567). And the output count of a reply that ended early:
+                // the transcript may have stopped at the stream's first count,
+                // so the larger one stands (#1735).
+                let notes = db.telemetry_notes(&u.key)?;
+                let name = priced_name(&u.model, notes.canonical_model.as_deref(), &mut lookup);
+                let output_tokens = u.output_tokens.max(notes.estimated_output.map_or(0, |n| n.max(0) as u64));
                 // A fast-mode turn costs the fast rate, or is unpriced on a
                 // model fast mode doesn't support — never the standard rate.
                 let priced = prices_at_speed(name.model, name.base, u.speed.as_deref())
@@ -934,7 +939,7 @@ impl TranscriptIngestor {
                             name.model,
                             p,
                             u.input_tokens,
-                            u.output_tokens,
+                            output_tokens,
                             u.cache_read_tokens,
                             u.cache_creation_tokens,
                             u.cache_creation_1h_tokens,
@@ -942,7 +947,7 @@ impl TranscriptIngestor {
                     });
                 let cost = priced.unwrap_or(0.0);
                 // An unknown model is unpriced, not free.
-                let tokens = u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_creation_tokens;
+                let tokens = u.input_tokens + output_tokens + u.cache_read_tokens + u.cache_creation_tokens;
                 let cost_basis = match priced {
                     Some(_) => name.basis,
                     None if tokens > 0 => "unpriced",
@@ -968,7 +973,7 @@ impl TranscriptIngestor {
                     model_raw: u.model.clone(),
                     model: u.model.clone(),
                     input_tokens: u.input_tokens as i64,
-                    output_tokens: u.output_tokens as i64,
+                    output_tokens: output_tokens as i64,
                     cache_read_tokens: u.cache_read_tokens as i64,
                     cache_creation_tokens: u.cache_creation_tokens as i64,
                     provider_cost_usd: None,

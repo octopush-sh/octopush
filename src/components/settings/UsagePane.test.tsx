@@ -13,6 +13,7 @@ const getUsageBreakdown = vi.fn();
 const refreshPricing = vi.fn();
 const getGatewayReconciliation = vi.fn();
 const managedModelPricing = vi.fn();
+const repriceSpend = vi.fn();
 vi.mock("../../lib/ipc", () => ({
   ipc: {
     managedModelPricing: (...a: unknown[]) => managedModelPricing(...a),
@@ -20,6 +21,7 @@ vi.mock("../../lib/ipc", () => ({
     getUsageBreakdown: (...a: unknown[]) => getUsageBreakdown(...a),
     getGatewayReconciliation: (...a: unknown[]) => getGatewayReconciliation(...a),
     refreshPricing: (...a: unknown[]) => refreshPricing(...a),
+    repriceSpend: (...a: unknown[]) => repriceSpend(...a),
     exportTokenEventsCsv: vi.fn().mockResolvedValue(""),
     writeFile: vi.fn().mockResolvedValue(undefined),
     listBudgets: vi.fn().mockResolvedValue([]),
@@ -32,6 +34,7 @@ vi.mock("../../lib/ipc", () => ({
 }));
 vi.mock("../Toasts", () => ({ pushToast: vi.fn() }));
 
+import { pushToast } from "../Toasts";
 import { UsagePane, periodRange, pricingAgeDays } from "./UsagePane";
 import { managedPricingRows, managedPricingSummary } from "./ManagedPricingNote";
 
@@ -245,6 +248,23 @@ describe("UsagePane", () => {
     expect(sources[0].textContent).toContain("workspace · Atlas");
     expect(sources[1].textContent).toContain("unattributed");
     expect(screen.queryByTestId("usage-pricing-stale")).toBeNull();
+    // No reply ended early: the costs are plain figures.
+    expect(screen.queryByTestId("usage-source-estimated")).toBeNull();
+  });
+
+  it("marks a source whose cost includes replies that ended early as approximate, and says why", async () => {
+    const run = { id: "sess-r", label: "Run 1", kind: "session" as const, project: null, lastTs: "2026-09-19T12:00:00Z", ...slice({ costUsd: 2.5 }), estimatedCalls: 2, surfaces: [{ surface: "run", costUsd: 2.5 }] };
+    getUsageReport.mockResolvedValue({ ...REPORT, bySource: [...REPORT.bySource, run] });
+    await act(async () => {
+      render(<UsagePane />);
+    });
+    const cost = await screen.findByTestId("usage-source-estimated");
+    expect(cost.textContent).toBe("≈ $2.50");
+    expect(cost.getAttribute("data-tour")).toBe("usage-source-estimated");
+    expect(cost.getAttribute("title")).toBe(
+      "Approximate: 2 model calls ended early (stopped, or the reply broke off), and Claude Code may have estimated their output tokens.",
+    );
+    expect(screen.getAllByTestId("usage-source-estimated")).toHaveLength(1);
   });
 
   it("refetches with the surface when a mode is chosen and clears it from the card", async () => {
@@ -326,6 +346,31 @@ describe("UsagePane", () => {
     expect(screen.getByText(/3 calls carried tokens but no price/)).toBeInTheDocument();
     expect(within(screen.getByTestId("usage-stat-cache")).getByText("—")).toBeInTheDocument();
     expect(screen.getByTestId("usage-pricing-stale").textContent).toMatch(/never been refreshed/);
+  });
+
+  it("counts every call a re-price changed, without saying each one had no price", async () => {
+    // A call priced on Claude Code's canonical name can change price too, or
+    // go back to unpriced (#1567): the count covers those.
+    getUsageReport.mockResolvedValue({ ...REPORT, unpricedCalls: 3, pricingRefreshedAt: null });
+    const toast = vi.mocked(pushToast);
+    toast.mockClear();
+    await act(async () => {
+      render(<UsagePane />);
+    });
+    const press = async (name: RegExp) => {
+      await act(async () => {
+        fireEvent.click(await screen.findByRole("button", { name }));
+      });
+      return toast.mock.lastCall?.[0];
+    };
+    repriceSpend.mockResolvedValueOnce(4);
+    expect(await press(/Price them now/)).toMatchObject({ title: "Ledger re-priced", body: "4 calls updated to the catalog's current prices" });
+    repriceSpend.mockResolvedValueOnce(1);
+    expect(await press(/Price them now/)).toMatchObject({ title: "Ledger re-priced", body: "1 call updated to the catalog's current prices" });
+    repriceSpend.mockResolvedValueOnce(0);
+    expect(await press(/Price them now/)).toMatchObject({ title: "Nothing to re-price" });
+    refreshPricing.mockResolvedValueOnce({ modelsUpdated: 2, modelsTotal: 30, fetchedAt: "2026-12-24T00:00:00Z", eventsRepriced: 2 });
+    expect(await press(/Refresh pricing/)).toMatchObject({ title: "Pricing refreshed", body: "2 of 30 models updated · 2 calls re-priced" });
   });
 
   it("shows an unpriced model as unpriced, never $0.00", async () => {

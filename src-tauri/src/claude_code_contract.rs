@@ -719,12 +719,17 @@ fn otel_api_request_events_yield_the_usage_of_each_request() {
     let fx = rec.label(OTEL_LOGS_REL);
     let body = rec.text(OTEL_LOGS_REL);
     let events = crate::otel_receiver::parse_logs(body.as_bytes()).unwrap_or_else(|e| panic!("[{fx}] {e:?}"));
-    let ids: Vec<&str> = events.iter().map(|e| e.request_id.as_str()).collect();
-    assert_eq!(ids, ["req_011SAMPLE0000000000000001", "req_011SAMPLE0000000000000002", "req_011SAMPLE0000000000000003"], "[{fx}]");
+    let ids: Vec<Option<&str>> = events.iter().map(|e| e.request_id.as_deref()).collect();
+    assert_eq!(
+        ids,
+        [Some("req_011SAMPLE0000000000000001"), Some("req_011SAMPLE0000000000000002"), Some("req_011SAMPLE0000000000000003")],
+        "[{fx}]"
+    );
     for e in &events {
         assert_eq!(e.session_id.as_deref(), Some("5f0c2a8e-0000-4000-8000-000000000001"), "[{fx}] session.id");
         assert_eq!(e.terminal_id, None, "[{fx}] the terminal comes from the request's headers, never the payload");
-        assert!(e.ts_utc.is_some(), "[{fx}] {} has a time", e.request_id);
+        assert!(e.ts_utc.is_some(), "[{fx}] {:?} has a time", e.request_id);
+        assert!(!e.ended_early, "[{fx}] before 2.1.349 no event says it ended early");
     }
     assert_eq!((events[0].cache_creation_tokens, events[0].cache_creation_1h_tokens), (2500, 2000), "[{fx}] cache writes");
     assert_eq!(events[1].speed.as_deref(), Some("fast"), "[{fx}] speed");
@@ -745,6 +750,32 @@ fn otel_api_request_names_the_model_as_given_and_its_provider_neutral_name() {
     assert_eq!(events[0].model, "gateway/claude-sonnet-5-5", "[{fx}] model, as given");
     assert_eq!(events[0].canonical_model.as_deref(), Some("claude-sonnet-5-5"), "[{fx}] canonical_model");
     assert_eq!((events[0].input_tokens, events[0].output_tokens), (12, 3), "[{fx}] token counts as intValue numbers");
+}
+
+const OTEL_TRIES_REL: &str = "otel/logs-api-request-tries.json";
+
+#[test]
+fn otel_api_request_events_of_2_1_349_carry_every_try_and_replies_that_ended_early() {
+    // Synthetic (see the 2.1.349 README): three tries of one request, a reply
+    // stopped before its headers (a client request id, no request id) and one
+    // with neither id.
+    let rec = synthesized("2.1.349");
+    let fx = rec.label(OTEL_TRIES_REL);
+    let body = rec.text(OTEL_TRIES_REL);
+    let events = crate::otel_receiver::parse_logs(body.as_bytes()).unwrap_or_else(|e| panic!("[{fx}] {e:?}"));
+    let keys: Vec<(Option<&str>, Option<&str>, bool)> =
+        events.iter().map(|e| (e.request_id.as_deref(), e.client_request_id.as_deref(), e.ended_early)).collect();
+    assert_eq!(
+        keys,
+        [
+            (Some("req_011SAMPLE0000000000000011"), Some("7d1f4b9e-0000-4000-8000-00000000c001"), true),
+            (Some("req_011SAMPLE0000000000000012"), Some("7d1f4b9e-0000-4000-8000-00000000c002"), true),
+            (Some("req_011SAMPLE0000000000000013"), Some("7d1f4b9e-0000-4000-8000-00000000c003"), false),
+            (None, Some("7d1f4b9e-0000-4000-8000-00000000c004"), true),
+            (None, None, true),
+        ],
+        "[{fx}] each try its own event; request_status cancelled or failed marks an early end"
+    );
 }
 
 const SKILL_SHELL_OFF_SKILL_REL: &str = "skills/deploy-check/SKILL.md";

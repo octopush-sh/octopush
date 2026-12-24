@@ -48,7 +48,7 @@ import { useMissionsStore } from "../stores/missionsStore";
 import type { FileChange, GitStatus, LogbookMissionRow, Mission, SessionUsage } from "../lib/types";
 import type { SessionRole } from "../lib/sessionRole";
 import { changeStats } from "../lib/runChanges";
-import { CompanionRun, spentLabel } from "./CompanionRun";
+import { CompanionRun, spentLabel, spentTitle } from "./CompanionRun";
 import { CompanionFoot } from "./CompanionFoot";
 import { useRunRecipeStore } from "../stores/runRecipeStore";
 
@@ -410,6 +410,27 @@ describe("CompanionRun · Context", () => {
     expect(spentLabel({ spentUsd: 1.5, calls: 3, unpricedCalls: 1 })).toBe("$1.50 · partly unpriced");
     expect(spentLabel({ spentUsd: 1.5, calls: 3, unpricedCalls: 0 })).toBe("$1.50");
     expect(spentLabel({ spentUsd: 0.004, calls: 1, unpricedCalls: 0 })).toBe("$0.004");
+  });
+
+  it("marks a cost that includes replies that ended early as approximate, and says why", () => {
+    expect(spentLabel({ spentUsd: 1.5, calls: 3, unpricedCalls: 0, estimatedCalls: 1 })).toBe("≈ $1.50");
+    expect(spentLabel({ spentUsd: 1.5, calls: 3, unpricedCalls: 1, estimatedCalls: 1 })).toBe("≈ $1.50 · partly unpriced");
+    expect(spentLabel({ spentUsd: 0, calls: 2, unpricedCalls: 2, estimatedCalls: 0 })).toBe("unpriced");
+    expect(spentTitle({ calls: 3, unpricedCalls: 0, estimatedCalls: 0 })).toBe("This session's cost in the ledger · 3 model calls");
+    expect(spentTitle({ calls: 3, unpricedCalls: 0, estimatedCalls: 1 })).toBe(
+      "This session's cost in the ledger · 3 model calls. Approximate: 1 model call ended early (stopped, or the reply broke off), and Claude Code may have estimated their output tokens.",
+    );
+    expect(spentTitle({ calls: 3, unpricedCalls: 1 })).toContain("1 of 3 model calls ran on a model with no price");
+  });
+
+  it("shows the Spent row's ≈ and its reason in the Context section", async () => {
+    sessions([term("t-a", "claude", "agent")], "t-a");
+    getSessionUsage.mockResolvedValue(usage({ estimatedCalls: 2 }));
+    render(<CompanionRun workspaceId={WS} gitStatus={status([])} />);
+    await flush();
+    const spent = within(contextSection()!).getByTestId("run-context-spent");
+    expect(spent).toHaveTextContent("≈ $2.61");
+    expect(spent.getAttribute("title")).toContain("Approximate: 2 model calls ended early");
   });
 
   it("remembers its fold like Talk's sections", async () => {

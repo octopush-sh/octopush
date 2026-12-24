@@ -1,0 +1,107 @@
+{
+  "resourceLogs": [
+    {
+      "resource": {
+        "attributes": [
+          { "key": "service.name", "value": { "stringValue": "claude-code" } },
+          { "key": "service.version", "value": { "stringValue": "2.1.349" } }
+        ]
+      },
+      "scopeLogs": [
+        {
+          "scope": { "name": "com.anthropic.claude_code.events", "version": "2.1.349" },
+          "logRecords": [
+            {
+              "timeUnixNano": "1797588000000000000",
+              "body": { "stringValue": "claude_code.api_request" },
+              "attributes": [
+                { "key": "event.name", "value": { "stringValue": "api_request" } },
+                { "key": "event.timestamp", "value": { "stringValue": "2026-12-18T10:00:00.000Z" } },
+                { "key": "session.id", "value": { "stringValue": "5f0c2a8e-0000-4000-8000-000000000002" } },
+                { "key": "organization.id", "value": { "stringValue": "org-sample" } },
+                { "key": "user.email", "value": { "stringValue": "sample-user@example.com" } },
+                { "key": "model", "value": { "stringValue": "claude-sonnet-5" } },
+                { "key": "cost_usd", "value": { "stringValue": "0.0187" } },
+                { "key": "input_tokens", "value": { "stringValue": "800" } },
+                { "key": "output_tokens", "value": { "stringValue": "60" } },
+                { "key": "cache_read_tokens", "value": { "stringValue": "4000" } },
+                { "key": "request_id", "value": { "stringValue": "req_011SAMPLE0000000000000011" } },
+                { "key": "client_request_id", "value": { "stringValue": "7d1f4b9e-0000-4000-8000-00000000c001" } },
+                { "key": "request_status", "value": { "stringValue": "failed" } },
+                { "key": "speed", "value": { "stringValue": "normal" } }
+              ]
+            },
+            {
+              "timeUnixNano": "1797588003000000000",
+              "body": { "stringValue": "claude_code.api_request" },
+              "attributes": [
+                { "key": "event.name", "value": { "stringValue": "api_request" } },
+                { "key": "event.timestamp", "value": { "stringValue": "2026-12-18T10:00:03.000Z" } },
+                { "key": "session.id", "value": { "stringValue": "5f0c2a8e-0000-4000-8000-000000000002" } },
+                { "key": "model", "value": { "stringValue": "claude-sonnet-5" } },
+                { "key": "input_tokens", "value": { "stringValue": "800" } },
+                { "key": "output_tokens", "value": { "stringValue": "25" } },
+                { "key": "cache_read_tokens", "value": { "stringValue": "4000" } },
+                { "key": "request_id", "value": { "stringValue": "req_011SAMPLE0000000000000012" } },
+                { "key": "client_request_id", "value": { "stringValue": "7d1f4b9e-0000-4000-8000-00000000c002" } },
+                { "key": "request_status", "value": { "stringValue": "failed" } }
+              ]
+            },
+            {
+              "timeUnixNano": "1797588007000000000",
+              "body": { "stringValue": "claude_code.api_request" },
+              "attributes": [
+                { "key": "event.name", "value": { "stringValue": "api_request" } },
+                { "key": "event.timestamp", "value": { "stringValue": "2026-12-18T10:00:07.000Z" } },
+                { "key": "session.id", "value": { "stringValue": "5f0c2a8e-0000-4000-8000-000000000002" } },
+                { "key": "model", "value": { "stringValue": "claude-sonnet-5" } },
+                { "key": "input_tokens", "value": { "stringValue": "800" } },
+                { "key": "output_tokens", "value": { "stringValue": "410" } },
+                { "key": "cache_read_tokens", "value": { "stringValue": "4000" } },
+                { "key": "request_id", "value": { "stringValue": "req_011SAMPLE0000000000000013" } },
+                { "key": "client_request_id", "value": { "stringValue": "7d1f4b9e-0000-4000-8000-00000000c003" } }
+              ]
+            },
+            {
+              "timeUnixNano": "1797588010000000000",
+              "body": { "stringValue": "claude_code.user_prompt" },
+              "attributes": [
+                { "key": "event.name", "value": { "stringValue": "user_prompt" } },
+                { "key": "session.id", "value": { "stringValue": "5f0c2a8e-0000-4000-8000-000000000002" } },
+                { "key": "prompt_length", "value": { "stringValue": "18" } }
+              ]
+            },
+            {
+              "timeUnixNano": "1797588012000000000",
+              "body": { "stringValue": "claude_code.api_request" },
+              "attributes": [
+                { "key": "event.name", "value": { "stringValue": "api_request" } },
+                { "key": "event.timestamp", "value": { "stringValue": "2026-12-18T10:00:12.000Z" } },
+                { "key": "session.id", "value": { "stringValue": "5f0c2a8e-0000-4000-8000-000000000002" } },
+                { "key": "model", "value": { "stringValue": "claude-sonnet-5" } },
+                { "key": "input_tokens", "value": { "stringValue": "900" } },
+                { "key": "output_tokens", "value": { "stringValue": "12" } },
+                { "key": "cache_read_tokens", "value": { "stringValue": "5000" } },
+                { "key": "client_request_id", "value": { "stringValue": "7d1f4b9e-0000-4000-8000-00000000c004" } },
+                { "key": "request_status", "value": { "stringValue": "cancelled" } }
+              ]
+            },
+            {
+              "timeUnixNano": "1797588015000000000",
+              "body": { "stringValue": "claude_code.api_request" },
+              "attributes": [
+                { "key": "event.name", "value": { "stringValue": "api_request" } },
+                { "key": "event.timestamp", "value": { "stringValue": "2026-12-18T10:00:15.000Z" } },
+                { "key": "session.id", "value": { "stringValue": "5f0c2a8e-0000-4000-8000-000000000002" } },
+                { "key": "model", "value": { "stringValue": "claude-haiku-5" } },
+                { "key": "input_tokens", "value": { "stringValue": "300" } },
+                { "key": "output_tokens", "value": { "stringValue": "8" } },
+                { "key": "request_status", "value": { "stringValue": "failed" } }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
