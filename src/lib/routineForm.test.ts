@@ -33,6 +33,7 @@ const baseDraft: RoutineDraft = {
   baseBranch: "",
   branchPrefix: "routine",
   fireCondition: "",
+  conditionTimeoutSecs: "",
 };
 
 describe("scheduleSummary", () => {
@@ -121,6 +122,24 @@ describe("draftToInput validation", () => {
     expect(typeof blank === "object" && blank.fireCondition).toBeUndefined();
     const none = draftToInput({ ...baseDraft, fireCondition: "" });
     expect(typeof none === "object" && none.fireCondition).toBeUndefined();
+  });
+});
+
+describe("the condition's time limit (#1943)", () => {
+  const withLimit = (conditionTimeoutSecs: string, fireCondition = "./ready.sh") =>
+    draftToInput({ ...baseDraft, fireCondition, conditionTimeoutSecs });
+
+  it("sends whole seconds from 1 to 600, and omits an empty one (the default)", () => {
+    for (const [typed, conditionTimeoutSecs] of [["1", 1], [" 90 ", 90], ["600", 600], ["  ", undefined]] as const) {
+      expect(withLimit(typed), typed).toMatchObject({ conditionTimeoutSecs });
+    }
+  });
+
+  it("refuses anything else, naming the range, but only while there is a condition", () => {
+    for (const typed of ["0", "601", "-5", "1.5", "1e2", "soon"]) {
+      expect(withLimit(typed), typed).toMatch(/whole number of seconds, from 1 to 600/);
+      expect(withLimit(typed, "  "), typed).toMatchObject({ conditionTimeoutSecs: undefined });
+    }
   });
 });
 
@@ -255,5 +274,9 @@ describe("draftFromRoutine round-trip", () => {
     expect(d.scheduleKind).toBe("daily");
     expect(d.workspaceMode).toBe("fixed");
     expect(d.fireCondition).toBe("");
+  });
+  it("reads the condition's time limit into the draft, empty when it has none (#1943)", () => {
+    expect(draftFromRoutine({ ...routine, conditionTimeoutSecs: 90 }, "p0").conditionTimeoutSecs).toBe("90");
+    expect(draftFromRoutine({ ...routine, conditionTimeoutSecs: null }, "p0").conditionTimeoutSecs).toBe("");
   });
 });

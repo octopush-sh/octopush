@@ -9,6 +9,7 @@ import {
 import { Button, FOCUS_RING, buttonClass } from "../controls/Button";
 import { SegmentedControl } from "../controls/SegmentedControl";
 import { ModalShell } from "../ModalShell";
+import { Reveal } from "../primitives/Reveal";
 import { Listbox } from "../controls/Listbox";
 import { describeRoutinePhase, useRoutinesStore } from "../../stores/routinesStore";
 import { useProjectStore } from "../../stores/projectStore";
@@ -35,6 +36,8 @@ import {
 } from "../../lib/repoHooks";
 import { launchablePipelines } from "../../lib/firstBuild";
 import {
+  CONDITION_TIMEOUT_DEFAULT_SECS,
+  CONDITION_TIMEOUT_MAX_SECS,
   draftFromRoutine,
   draftToInput,
   recurringSpecOf,
@@ -206,7 +209,7 @@ export function RoutinesPane() {
                           data-tour="routines-run-now-phase"
                           className="octo-fade-in mt-0.5 font-mono text-[11px] text-octo-sage"
                         >
-                          {describeRoutinePhase(phaseById[r.id])}
+                          {describeRoutinePhase(phaseById[r.id], r.conditionTimeoutSecs)}
                         </div>
                       ) : (
                         lastCheckLabel(r) && (
@@ -253,7 +256,7 @@ export function RoutinesPane() {
                             title={
                               runningNow.includes(r.id)
                                 ? phaseById[r.id]
-                                  ? `Running — ${describeRoutinePhase(phaseById[r.id])}`
+                                  ? `Running — ${describeRoutinePhase(phaseById[r.id], r.conditionTimeoutSecs)}`
                                   : "Running…"
                                 : "Run now"
                             }
@@ -600,6 +603,30 @@ function RoutineEditor({
               Runs before each fire in the routine&rsquo;s workspace; the routine fires only if this command exits 0. Exit 1 skips the window; any other exit shows as a condition error with its last stderr lines. Leave empty to always fire.
             </p>
           </Field>
+
+          {/* Unfolds with a condition. The field's bottom space is inside it, so folded it leaves none. */}
+          <Reveal open={draft.fireCondition.trim() !== ""} className="mb-0">
+            <div className="pb-5">
+              <Field label="Time limit for the condition (optional)">
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={draft.conditionTimeoutSecs}
+                    onChange={(e) => set("conditionTimeoutSecs", e.target.value)}
+                    placeholder={String(CONDITION_TIMEOUT_DEFAULT_SECS)}
+                    aria-label="Time limit for the condition, in seconds"
+                    title="How long the condition may run before the window is skipped"
+                    className={`h-8 w-16 ${ROW_INPUT} font-mono text-[12px]`}
+                  />
+                  <span className="text-[12px] text-octo-sage">seconds</span>
+                </div>
+                <p className="mt-1 text-[11px] leading-snug text-octo-mute">
+                  A condition still running after this is stopped, and the window is skipped. From 1 to {CONDITION_TIMEOUT_MAX_SECS} seconds ({CONDITION_TIMEOUT_MAX_SECS / 60} minutes); {CONDITION_TIMEOUT_DEFAULT_SECS} if you leave it empty. The routine doesn&rsquo;t fire again while it runs.
+                </p>
+              </Field>
+            </div>
+          </Reveal>
 
           <Field label="Budget per run (optional)">
             <div className="flex items-center gap-2">

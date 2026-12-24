@@ -28,11 +28,11 @@ interface Props {
 /** A folded round's one-line summary: calls of the same kind in a row are
  *  joined, file paths shortened to their names. `grep RateLimiter · read
  *  rateLimit.ts, redis.ts · run npm test`. */
-export function roundSummary(tools: ToolExecution[]): Array<{ verb: string; objects: string[] }> {
+export function roundSummary(tools: ToolExecution[], workspacePath?: string): Array<{ verb: string; objects: string[] }> {
   const parts: Array<{ verb: string; objects: string[] }> = [];
   for (const t of tools) {
     const verb = toolLabel(t.toolName).toLowerCase();
-    const summary = summarizeTool(t.toolName, t.toolInput ?? {});
+    const summary = summarizeTool(t.toolName, t.toolInput ?? {}, workspacePath);
     const isPath = t.toolName === "read_file" || t.toolName === "write_file" || t.toolName === "edit_file";
     // A loaded skill folds to `skill <name>`, not `skill used skill <name>`.
     const object =
@@ -129,7 +129,7 @@ function ToolRound({
       setOpen(true);
     }
   }
-  const summary = foldable ? roundSummary(tools.map((t) => t.tool)) : [];
+  const summary = foldable ? roundSummary(tools.map((t) => t.tool), workspacePath) : [];
   const plain = summary.map((p) => `${p.verb} ${p.objects.join(", ")}`).join(" · ");
   // A folded round hides its rows' verdicts, so its summary says them: a
   // failure in rouge, a denial in mute, a round of passes nothing extra.

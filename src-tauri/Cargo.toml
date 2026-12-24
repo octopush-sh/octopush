@@ -129,6 +129,8 @@ block2 = { version = "0.6.2", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 serial_test = "4"
+# `test-util`: a paused clock, so a test can pass a 30 s limit without waiting it.
+tokio = { version = "1", features = ["test-util"] }
 
 [features]
 # This feature is used for production builds or when a dev server is not specified, DO NOT REMOVE!!
