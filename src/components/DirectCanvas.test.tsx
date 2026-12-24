@@ -29,7 +29,7 @@ vi.mock("./direct/DirectResult", () => ({ DirectResult: () => <div>RESULTCARD</d
 vi.mock("./RunLedger", () => ({ RunLedger: () => <div /> }));
 const TERMINAL = new Set(["completed", "aborted", "failed"]);
 vi.mock("./RunControlBar", () => ({
-  RunControlBar: ({ run, blockedStage, beacon, onRunAgain, onApprove, firstBuildUnproven, firstBuildEnd }: any) => (
+  RunControlBar: ({ run, blockedStage, beacon, onRunAgain, onApprove, onAnswerBlocker, firstBuildUnproven, firstBuildEnd }: any) => (
     <div>
       {firstBuildUnproven && <div>UNPROVEN</div>}
       {firstBuildEnd && <button onClick={firstBuildEnd.onKeep}>keep</button>}
@@ -39,6 +39,7 @@ vi.mock("./RunControlBar", () => ({
       {blockedStage && <div>decides:{blockedStage.id}</div>}
       <div>decision-beacon:{String(!!beacon)}</div>
       {blockedStage && <button onClick={onApprove}>approve</button>}
+      {blockedStage && <button onClick={() => onAnswerBlocker(["yes"])}>answer</button>}
       {TERMINAL.has(run.status) && <button onClick={onRunAgain}>again</button>}
     </div>
   ),
@@ -46,6 +47,7 @@ vi.mock("./RunControlBar", () => ({
 
 const { DirectCanvas } = await import("./DirectCanvas");
 const { useRunsStore } = await import("../stores/runsStore");
+const { ToastContainer, resetToastsForTest } = await import("./Toasts");
 
 const run: Run = { id: "r1", workspaceId: "w1", pipelineId: "p", task: "t", status: "running",
   costUsd: 0, baselineUsd: 0, referenceModel: null, linkedIssueKey: null, createdAt: "t", finishedAt: null, budgetUsd: null, detached: false };
@@ -102,6 +104,43 @@ describe("DirectCanvas viewed-run routing", () => {
     }
     // No band of chrome under the header any more.
     expect(container.querySelector(".border-b.bg-octo-panel")).toBeNull();
+  });
+
+  it("keeps Stop within reach while a sibling of a halted stage is still at work (#1944)", () => {
+    const show = (second: string) => {
+      useRunsStore.setState({ detailByRun: { r1: { run, stages: [mkStage("s1", 0, "failed"), mkStage("s2", 1, second)] } } });
+      useRunsStore.getState().selectRun("w1", "r1");
+      return render(<DirectCanvas active workspaceId="w1" defaultTask="" linkedIssueKey={null} workspacePath="/tmp" />);
+    };
+    const { unmount } = show("running");
+    expect(screen.getByRole("button", { name: "Stop the current stage" })).toBeInTheDocument();
+    unmount();
+    show("done");
+    expect(screen.queryByRole("button", { name: "Stop the current stage" })).not.toBeInTheDocument();
+  });
+
+  it("says why an answer was refused, and reads the run again (#1944)", async () => {
+    const answerBlocker = vi.fn().mockRejectedValue("other: Another stage of this run is still at work.\nmore");
+    const refreshDetail = vi.fn().mockRejectedValue(new Error("offline"));
+    resetToastsForTest();
+    useRunsStore.setState({
+      answerBlocker, refreshDetail,
+      detailByRun: { r1: { run, stages: [mkStage("s1", 0, "awaiting_checkpoint"), mkStage("s2", 1, "running")] } },
+    });
+    useRunsStore.getState().selectRun("w1", "r1");
+    render(
+      <>
+        <ToastContainer />
+        <DirectCanvas active workspaceId="w1" defaultTask="" linkedIssueKey={null} workspacePath="/tmp" />
+      </>,
+    );
+    refreshDetail.mockClear();
+    await act(async () => fireEvent.click(screen.getByText("answer")));
+    expect(answerBlocker).toHaveBeenCalledWith("r1", "s1", ["yes"]);
+    expect(screen.getByText("Nothing changed")).toBeInTheDocument();
+    expect(screen.getByText("other: Another stage of this run is still at work.")).toBeInTheDocument();
+    expect(refreshDetail).toHaveBeenCalledWith("r1");
+    act(() => resetToastsForTest());
   });
 
   it("opens the builder from the launcher and closes back", () => {

@@ -93,6 +93,11 @@ describe("supersededModels", () => {
     });
   });
 
+  it("keeps a stage's side-by-side mark, and adds none (#1944)", () => {
+    const p = crew([stage(0, "claude-fable-5-1", { parallelSafe: true }), stage(1, "claude-fable-5-1")]);
+    expect(switchedDraft(p, "claude-fable-5-1", "claude-fable-5-2").stages.map((s) => s.parallelSafe)).toEqual([true, undefined]);
+  });
+
   it("forks a builtin under the builder's copy name", () => {
     const draft = switchedDraft(crew([stage(0, "claude-fable-5-1")], true), "claude-fable-5-1", "claude-fable-5-2");
     expect(draft).toMatchObject({ pipelineId: "p", name: "Relay (custom)" });

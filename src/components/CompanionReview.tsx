@@ -169,7 +169,7 @@ export function ChangedBy({ workspaceId }: { workspaceId: string }) {
             </p>
           )}
           {touch && (
-            <EvidenceLine evidence={touch.evidence} stage={touch.stage} tour={tourId("review-companion-evidence")} className="mt-1.5" />
+            <EvidenceLine evidence={touch.evidence} stage={touch.stage} beside={touch.beside} tour={tourId("review-companion-evidence")} className="mt-1.5" />
           )}
         </Section>
       )}

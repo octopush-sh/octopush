@@ -56,6 +56,25 @@ describe("stageWriters", () => {
     expect(stageWriters(MIXED_CREW, ROLES)).toEqual([{ model: "gpt-5.5-codex", tool: "Codex", files: ["src/a.ts"] }]);
   });
 
+  it("names every stage that was writing at the same time, but never one that ships (#1944)", () => {
+    const diffSnapshot = fileDiff("src/a.ts", "a1") + fileDiff("src/b.ts", "b1");
+    const co = (id: string, position: number) => ({ stageId: id, position, name: id, beside: true });
+    // The first to finish has both files in its snapshot; the other adds none.
+    const writers = stageWriters(
+      [
+        stage({ id: "a", position: 1, role: "implement", agentModel: "claude-sonnet-5-5", substrate: "cli", diffSnapshot, coWriters: [co("b", 2), co("ship", 3)] }),
+        stage({ id: "b", position: 2, role: "implement", agentModel: "claude-opus-5-5", substrate: "cli", diffSnapshot, coWriters: [co("a", 1)] }),
+        stage({ id: "ship", position: 3, role: "pull_request", agentModel: "claude-haiku-5-5" }),
+      ],
+      ROLES,
+    );
+    const files = ["src/a.ts", "src/b.ts"];
+    expect(writers).toEqual([
+      { model: "claude-sonnet-5-5", tool: "Claude Code", files },
+      { model: "claude-opus-5-5", tool: "Claude Code", files },
+    ]);
+  });
+
   it("gives each stage only the files it changed after the stage before it", () => {
     const one = fileDiff("src/a.ts", "a1");
     const two = one + fileDiff("src/b.ts", "b1");
