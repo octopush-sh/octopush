@@ -1,0 +1,238 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import type { FileVersion, FileVersionRef } from "../../lib/ipc";
+import type { BinaryChange } from "../../lib/binaryChange";
+
+const { describeFileVersion, fileVersionImage } = vi.hoisted(() => ({ describeFileVersion: vi.fn(), fileVersionImage: vi.fn() }));
+vi.mock("../../lib/ipc", () => ({ ipc: { describeFileVersion, fileVersionImage } }));
+
+import { BinaryBody } from "./BinaryBody";
+import { useReviewPrefs } from "../../stores/reviewPrefsStore";
+
+const png = (id: string, v: Partial<FileVersion> = {}): FileVersion => ({
+  id, size: 1024, kind: "PNG image", lfs: false, preview: "image", mime: "image/png", width: 100, height: 50, ...v,
+});
+const change = (old: string | null, now: string | null, path = "a.png"): BinaryChange => ({
+  old: old ? { path, id: old, onDisk: false } : null,
+  new: now ? { path, id: now, onDisk: true } : null,
+});
+/** What the backend knows, by the id asked for. */
+let known: Record<string, FileVersion | null>;
+
+const created: Blob[] = [];
+const revoked: string[] = [];
+beforeEach(() => {
+  known = {};
+  created.length = 0;
+  revoked.length = 0;
+  describeFileVersion.mockReset().mockImplementation(async (_ws: string, v: FileVersionRef) => known[v.id!] ?? null);
+  fileVersionImage.mockReset().mockImplementation(async () => new ArrayBuffer(4));
+  URL.createObjectURL = vi.fn((b: Blob) => `blob:${created.push(b)}`) as typeof URL.createObjectURL;
+  URL.revokeObjectURL = vi.fn((u: string) => void revoked.push(u));
+  useReviewPrefs.setState({ imageView: "sbs" });
+});
+afterEach(() => vi.unstubAllGlobals());
+
+const body = (c: BinaryChange, props: Partial<Parameters<typeof BinaryBody>[0]> = {}) => (
+  <BinaryBody change={c} workspacePath="/ws" collapsed={false} {...props} />
+);
+const summary = () => document.querySelector('[data-tour="review-binary-summary"]')!;
+
+describe("BinaryBody: an image", () => {
+  it("changed: both versions side by side, with their dimensions and size old → new", async () => {
+    known = { "111": png("111f"), "222": png("222f", { width: 200, height: 100, size: 3072 }) };
+    render(body(change("111", "222")));
+    const before = await screen.findByRole("img", { name: "Before: a.png" });
+    const after = await screen.findByRole("img", { name: "After: a.png" });
+    expect(summary()).toHaveTextContent("PNG image100 × 50 → 200 × 100 · 1.0 KB → 3.0 KB");
+    // One scale for both: half the size is half as large on screen.
+    expect(before).toHaveStyle({ width: "50%", height: "50%" });
+    expect(after).toHaveStyle({ width: "100%", height: "100%" });
+    // The bytes are asked for by the content described, on the same side.
+    expect(fileVersionImage).toHaveBeenCalledWith("/ws", { path: "a.png", id: "111f", onDisk: false });
+    expect(fileVersionImage).toHaveBeenCalledWith("/ws", { path: "a.png", id: "222f", onDisk: true });
+    expect(created.map((b) => b.type)).toEqual(["image/png", "image/png"]);
+  });
+
+  it("swipes: one over the other, each on its side of the divider", async () => {
+    known = { "111": png("111f"), "222": png("222f") };
+    render(body(change("111", "222")));
+    fireEvent.click(await screen.findByRole("radio", { name: "Swipe" }));
+    const slider = screen.getByRole("slider", { name: "Divider between the old and the new version" });
+    const clip = (name: string) => (screen.getByRole("img", { name }).parentElement as HTMLElement).style.clipPath;
+    fireEvent.change(slider, { target: { value: "30" } });
+    expect(clip("Before: a.png")).toBe("inset(0px 70% 0px 0px)");
+    expect(clip("After: a.png")).toBe("inset(0px 0px 0px 30%)");
+    expect(slider).toHaveAttribute("aria-valuetext", "30% old, 70% new");
+    // The choice is the person's, not the card's.
+    expect(useReviewPrefs.getState().imageView).toBe("swipe");
+  });
+
+  it("new, and deleted: the one version there is, with nothing to compare", async () => {
+    known = { "222": png("222f") };
+    const { unmount } = render(body(change(null, "222")));
+    await screen.findByRole("img", { name: "After: a.png" });
+    expect(screen.queryByRole("radiogroup")).toBeNull();
+    expect(screen.queryByText("Before")).toBeNull();
+    expect(describeFileVersion).toHaveBeenCalledTimes(1);
+    unmount();
+    known = { "111": png("111f") };
+    render(body(change("111", null)));
+    await screen.findByRole("img", { name: "Before: a.png" });
+    expect(screen.queryByRole("radiogroup")).toBeNull();
+  });
+
+  it("opens the working copy in the editor", async () => {
+    known = { "222": png("222f") };
+    const onOpen = vi.fn();
+    render(body(change(null, "222"), { onOpen }));
+    fireEvent.click(await screen.findByRole("button", { name: "Open in the editor" }));
+    expect(onOpen).toHaveBeenCalled();
+  });
+
+  it("one the webview can't decode leaves the summary line standing in for it", async () => {
+    known = { "222": png("222f", { kind: "HEIC image", mime: "image/heic" }) };
+    render(body(change(null, "222", "a.heic")));
+    fireEvent.error(await screen.findByRole("img"));
+    expect(screen.queryByTestId("review-image-stage")).toBeNull();
+    expect(summary()).toHaveTextContent("HEIC image100 × 50 · 1.0 KBThis Mac can't show this HEIC image.");
+  });
+
+  it("a photo its EXIF turns is measured upright", async () => {
+    known = { "222": png("222f", { width: 400, height: 300 }) };
+    render(body(change(null, "222")));
+    const img = await screen.findByRole("img");
+    Object.defineProperties(img, { naturalWidth: { value: 300 }, naturalHeight: { value: 400 } });
+    fireEvent.load(img);
+    expect(summary()).toHaveTextContent("300 × 400");
+  });
+
+  it("too large or too many pixels: said, and its bytes never asked for", async () => {
+    known = {
+      "111": png("", { preview: "tooLarge", size: 31 * 1024 * 1024, width: null, height: null }),
+      "222": png("222f", { preview: "tooManyPixels", width: 60000, height: 60000 }),
+    };
+    render(body(change("111", "222")));
+    await waitFor(() => expect(summary()).toHaveTextContent("Before: Too large to preview (31 MB). After: Too large to preview (60000 × 60000)."));
+    expect(screen.queryByTestId("review-image-stage")).toBeNull();
+    expect(fileVersionImage).not.toHaveBeenCalled();
+  });
+
+  it("with only one side to show, the other says why", async () => {
+    known = { "111": png("111f", { lfs: true, preview: "none", width: null, height: null, size: 2048 }), "222": png("222f") };
+    render(body(change("111", "222")));
+    await screen.findByRole("img", { name: "After: a.png" });
+    expect(screen.getByText("Only its LFS pointer is here, not the file.")).toBeInTheDocument();
+    expect(summary()).toHaveTextContent("PNG image (LFS pointer) → PNG image");
+    expect(screen.queryByRole("radiogroup")).toBeNull();
+  });
+});
+
+describe("BinaryBody: any other binary", () => {
+  it("is one line: its kind and its size, old → new", async () => {
+    const zip = (size: number) => png("z", { kind: "ZIP archive", preview: "none", mime: null, width: null, height: null, size });
+    known = { "111": zip(1024), "222": zip(5120) };
+    render(body(change("111", "222", "a.zip")));
+    await waitFor(() => expect(summary()).toHaveTextContent("ZIP archive1.0 KB → 5.0 KB"));
+    expect(screen.queryByTestId("review-image-stage")).toBeNull();
+    expect(fileVersionImage).not.toHaveBeenCalled();
+  });
+
+  it("says so when the file moved on, or couldn't be read", async () => {
+    known = {};
+    const { rerender } = render(body(change(null, "222", "a.zip")));
+    await waitFor(() => expect(summary()).toHaveTextContent("The file changed after this diff was read."));
+    describeFileVersion.mockRejectedValue(new Error("refused"));
+    rerender(body(change(null, "333", "a.zip")));
+    await waitFor(() => expect(summary()).toHaveTextContent("This version couldn't be read."));
+  });
+});
+
+describe("BinaryBody: what is read, and what is let go", () => {
+  it("a file put back as the diff read it is shown again", async () => {
+    vi.useFakeTimers();
+    try {
+      render(body(change(null, "222")));
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(summary()).toHaveTextContent("The file changed after this diff was read.");
+      expect(describeFileVersion).toHaveBeenCalledTimes(1);
+      known = { "222": png("222f") };
+      await act(() => vi.advanceTimersByTimeAsync(4000));
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(screen.getByRole("img", { name: "After: a.png" })).toBeInTheDocument();
+      // Found: it is not asked again.
+      await act(() => vi.advanceTimersByTimeAsync(20000));
+      expect(describeFileVersion).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a version that changes while the card is open is never shown as the one before", async () => {
+    known = { "111": png("111f"), "222": png("222f"), "333": png("333f", { width: 7, height: 7 }) };
+    const { rerender } = render(body(change("111", "222")));
+    await screen.findByRole("img", { name: "After: a.png" });
+    let answer = (_: FileVersion) => {};
+    describeFileVersion.mockImplementation(() => new Promise((r) => { answer = r; }));
+    rerender(body(change("111", "333")));
+    expect(screen.queryByRole("img", { name: "After: a.png" })).toBeNull();
+    expect(summary()).toHaveTextContent("Reading this file…");
+    // The old side didn't change: it isn't read again. The new one's URL is gone.
+    expect(screen.getByRole("img", { name: "Before: a.png" })).toBeInTheDocument();
+    expect(revoked).toHaveLength(1);
+    await waitFor(() => expect(describeFileVersion).toHaveBeenLastCalledWith("/ws", { path: "a.png", id: "333", onDisk: true }));
+    await act(async () => answer(known["333"]!));
+    await screen.findByRole("img", { name: "After: a.png" });
+    expect(summary()).toHaveTextContent("100 × 50 → 7 × 7");
+  });
+
+  it("reads nothing while folded, and lets go of the images when it folds", async () => {
+    known = { "111": png("111f"), "222": png("222f") };
+    const c = change("111", "222");
+    const { rerender } = render(body(c, { collapsed: true }));
+    await act(async () => {});
+    expect(describeFileVersion).not.toHaveBeenCalled();
+    rerender(body(c));
+    await screen.findByRole("img", { name: "After: a.png" });
+    expect(created).toHaveLength(2);
+    rerender(body(c, { collapsed: true }));
+    expect(revoked).toHaveLength(2);
+  });
+
+  it("two hundred cards read only the ones near the screen, and hold only those", async () => {
+    const seen: { el: Element; tell: (near: boolean) => void; root: unknown }[] = [];
+    vi.stubGlobal("IntersectionObserver", class {
+      constructor(private cb: (e: { isIntersecting: boolean }[]) => void, private opts: { root: unknown }) {}
+      observe(el: Element) { seen.push({ el, root: this.opts.root, tell: (isIntersecting) => this.cb([{ isIntersecting }]) }); }
+      disconnect() {}
+    });
+    known = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`${i}`, png(`f${i}`)]));
+    render(<div data-diff-scroll>{Array.from({ length: 200 }, (_, i) => <div key={i}>{body(change(null, `${i}`))}</div>)}</div>);
+    await act(async () => {});
+    expect(describeFileVersion).not.toHaveBeenCalled();
+    expect(seen[0].root).toBe(document.querySelector("[data-diff-scroll]"));
+    act(() => seen.slice(0, 3).forEach((s) => s.tell(true)));
+    await waitFor(() => expect(screen.getAllByRole("img")).toHaveLength(3));
+    expect(created).toHaveLength(3);
+    // Scrolled past: their bytes go, what was learned of them stays, and so
+    // does the room they take.
+    act(() => seen.slice(0, 3).forEach((s) => s.tell(false)));
+    expect(revoked).toHaveLength(3);
+    expect(screen.queryAllByRole("img")).toHaveLength(0);
+    expect(seen[0].el.querySelector('[data-testid="review-image-stage"]')).not.toBeNull();
+    act(() => seen[0].tell(true));
+    await screen.findByRole("img");
+    expect(describeFileVersion).toHaveBeenCalledTimes(3);
+  });
+
+  it("an image that arrives after its card is gone makes no URL", async () => {
+    known = { "222": png("222f") };
+    let arrive = (_: ArrayBuffer) => {};
+    fileVersionImage.mockImplementation(() => new Promise((r) => { arrive = r; }));
+    const { unmount } = render(body(change(null, "222")));
+    await waitFor(() => expect(fileVersionImage).toHaveBeenCalled());
+    unmount();
+    await act(async () => arrive(new ArrayBuffer(4)));
+    expect(created).toHaveLength(0);
+  });
+});

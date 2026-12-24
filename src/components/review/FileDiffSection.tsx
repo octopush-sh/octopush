@@ -3,6 +3,7 @@ import { Check, ChevronRight } from "lucide-react";
 import { HunkRail } from "./HunkRail";
 import { Button, FOCUS_RING } from "../controls/Button";
 import { STATUS_LETTER, STATUS_WORD } from "../../lib/runChanges";
+import { BinaryBody } from "./BinaryBody";
 import { DiffLines } from "./DiffLines";
 import { HunkCommentComposer, HunkCommentList } from "./HunkComments";
 import { MidTruncate } from "../primitives/MidTruncate";
@@ -10,6 +11,7 @@ import { useReviewPrefs } from "../../stores/reviewPrefsStore";
 import { ipc } from "../../lib/ipc";
 import { diffGrammarReady, highlightFile, loadDiffGrammar } from "../../lib/diffSyntax";
 import { hunkFingerprint, type DiffFile } from "../../lib/diffParser";
+import { binaryChange, noHunksLabel } from "../../lib/binaryChange";
 import { commentLocation, type CommentDraft, type ReviewComment } from "../../lib/reviewComments";
 import type { UnshownChange } from "../../lib/unshownChanges";
 import { tourId } from "../../lib/tour/ids";
@@ -28,6 +30,9 @@ interface Props {
   /** Lets the section read the file on disk, so hunks are highlighted in the
    *  context of the whole file. Without it each hunk is its own context. */
   workspacePath?: string;
+  /** The workspace's folder, whatever the diff compares: a binary's versions
+   *  are read from it, on disk or from git. */
+  root?: string;
   focusedHunk: number;
   viewed: boolean;
   collapsed: boolean;
@@ -47,6 +52,8 @@ interface Props {
   onWhy: (hunkIdx: number) => void;
   onToggleViewed: () => void;
   onToggleCollapsed: () => void;
+  /** Opens the file as it is on disk (a changed image's way to the editor). */
+  onOpen?: () => void;
   /** The hunk whose Why? drawer is open, and the drawer (spec §3.10: it
    *  opens under that hunk's header). */
   whyHunk?: number;
@@ -69,6 +76,7 @@ interface Props {
 export function FileDiffSection({
   file,
   workspacePath,
+  root,
   focusedHunk,
   viewed,
   collapsed,
@@ -82,6 +90,7 @@ export function FileDiffSection({
   onWhy,
   onToggleViewed,
   onToggleCollapsed,
+  onOpen,
   whyHunk = -1,
   whyDrawer = null,
   draft = null,
@@ -133,7 +142,14 @@ export function FileDiffSection({
     status === "new" ? "text-octo-verdigris" : status === "deleted" ? "text-octo-rouge" : "text-octo-mute";
 
   const id = `review-file-${encodeURIComponent(file.filePath)}`;
-  const hunkLabel = `${file.hunks.length} hunk${file.hunks.length !== 1 ? "s" : ""}`;
+  // A binary has no hunks: its card says what it is and, for an image, shows
+  // both versions (#1890). Committed and turn views compare two git trees;
+  // only the working tree's new side is the file on disk.
+  const workingTree = !readOnly && !revertOnly;
+  const binary = useMemo(() => binaryChange(file, workingTree), [file, workingTree]);
+  const n = file.hunks.length;
+  const count: { label: string; title?: string } =
+    binary ? { label: "Binary" } : n === 0 ? noHunksLabel(file) : { label: `${n} hunk${n === 1 ? "" : "s"}` };
 
   return (
     // A file is one card (spec §4.5). `overflow-clip`, not `hidden`: it rounds
@@ -166,7 +182,7 @@ export function FileDiffSection({
         >
           <MidTruncate text={file.filePath} tail={pathTail(file.filePath)} />
         </span>
-        <span className="octo-demote octo-demote-hunks font-mono text-[11px] text-octo-mute">{hunkLabel}</span>
+        <span className="octo-demote octo-demote-hunks font-mono text-[11px] text-octo-mute" title={count.title}>{count.label}</span>
         {changedSinceViewed && (
           <span
             data-tour="review-file-changed"
@@ -231,6 +247,14 @@ export function FileDiffSection({
             container, so `min-w-0` keeps a long code line from widening the
             column (the rows scroll sideways inside their own `pre`). */}
         <div className="min-h-0 min-w-0 overflow-clip">
+          {binary && root && (
+            <BinaryBody
+              change={binary}
+              workspacePath={root}
+              collapsed={collapsed}
+              onOpen={workingTree && binary.new ? onOpen : undefined}
+            />
+          )}
           {file.hunks.map((hunk, i) => {
             const range = fmtRange(hunk.header);
             return (

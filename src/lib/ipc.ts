@@ -712,6 +712,32 @@ export type FileReadResult =
   | { kind: "unsupportedEncoding"; size: number; mtime: number }
   | { kind: "tooLarge"; size: number };
 
+/** One version of a file (#1890): `path` (in the workspace, or absolute), on
+ *  disk or as git holds it, with the content id the diff names. Without an
+ *  id, whatever is on disk now. */
+export interface FileVersionRef {
+  path: string;
+  id: string | null;
+  onDisk: boolean;
+}
+
+/** What a version is, by its bytes (`describe_file_version`). */
+export interface FileVersion {
+  /** Its content's git id, which its bytes are asked for by; "" when the
+   *  file is too large to hash. */
+  id: string;
+  /** In bytes; an LFS pointer's is the size of the file it stands for. */
+  size: number;
+  /** "PNG image", "ZIP archive", "PYC file"… */
+  kind: string;
+  lfs: boolean;
+  /** Whether it is an image to show, or why an image isn't shown. */
+  preview: "image" | "tooLarge" | "tooManyPixels" | "unreadable" | "none";
+  mime: string | null;
+  width: number | null;
+  height: number | null;
+}
+
 /** `read_file_lines` (#1046): the lines kept (`start > end` when the file
  *  ends before `start`), the file's line count once the read reached its end. */
 export type LineRangeResult =
@@ -1784,6 +1810,13 @@ export const ipc = {
    *  the file's end; `cut` when the range ran past `maxBytes`. */
   readFileLines: (path: string, start: number, end: number, maxBytes: number) =>
     invoke<LineRangeResult>("read_file_lines", { path, start, end, maxBytes }),
+  /** What a version of a file is; null when the file is no longer the one
+   *  the diff read. */
+  describeFileVersion: (workspacePath: string, version: FileVersionRef) =>
+    invoke<FileVersion | null>("describe_file_version", { workspacePath, version }),
+  /** The bytes of a version whose `preview` is "image". */
+  fileVersionImage: (workspacePath: string, version: FileVersionRef) =>
+    invoke<ArrayBuffer>("file_version_image", { workspacePath, version }),
   writeFile: (path: string, content: string) =>
     invoke<{ mtime: number }>("write_file", { path, content }),
   fileMeta: (path: string) => invoke<FileMeta | null>("file_meta", { path }),

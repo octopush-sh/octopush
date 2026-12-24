@@ -140,6 +140,20 @@ describe("DiffView", () => {
       expect(markIn(container, "src/a.ts")).toHaveAttribute("aria-pressed", "true");
     });
 
+    it("a binary, which has no hunks, drops its mark when either version changes (#1890)", () => {
+      const image = (ids: string): DiffFile => ({
+        filePath: "a.png", changeType: "modified", hunks: [],
+        fileHeader: `diff --git a/a.png b/a.png\nindex ${ids} 100644\nBinary files a/a.png and b/a.png differ\n`,
+      });
+      const { container, queryByText, getByText, rerender } = render(view([image("1111111..2222222")]));
+      fireEvent.click(markIn(container, "a.png"));
+      rerender(view([image("1111111..2222222")]));
+      expect(queryByText("Changed since viewed")).toBeNull();
+      rerender(view([image("1111111..3333333")]));
+      expect(getByText("Changed since viewed")).toBeInTheDocument();
+      expect(collapsedOf(container, "a.png")).toBe("false");
+    });
+
     it("keeps marks on unchanged files across a refetch, and after a hunk leaves", () => {
       const { container, queryByText, rerender } = render(
         view([file("src/a.ts", "one", "two"), file("src/b.ts", "b")]),

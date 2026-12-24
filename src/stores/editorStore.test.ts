@@ -431,6 +431,19 @@ describe("editorStore.checkActiveAgainstDisk", () => {
     expect(useEditorStore.getState().saveConflict).toBeNull();
   });
 
+  it("notes a binary's new time and size, so an image on screen is read again (#1890)", async () => {
+    readFileChecked.mockResolvedValue({ kind: "binary", size: 10, mtime: 100 });
+    await useEditorStore.getState().openFile("ws", "/a.png");
+    fileMeta.mockResolvedValue({ mtimeMs: 500, size: 20 });
+    await useEditorStore.getState().checkActiveAgainstDisk("ws");
+    expect(useEditorStore.getState().getFiles("ws")[0]).toMatchObject({ kind: "binary", mtime: 500, size: 20 });
+    fileMeta.mockResolvedValue(null); // Gone: what was read stays.
+    await useEditorStore.getState().checkActiveAgainstDisk("ws");
+    expect(useEditorStore.getState().getFiles("ws")[0]).toMatchObject({ mtime: 500, size: 20, diskStale: false });
+    expect(readFileChecked).toHaveBeenCalledTimes(1);
+    expect(pushToast).not.toHaveBeenCalled();
+  });
+
   it("does nothing when the disk mtime matches", async () => {
     await openText();
     fileMeta.mockResolvedValue({ mtimeMs: 100, size: 2 });

@@ -4,8 +4,8 @@ import { FileDiffSection, fmtRange, pathTail } from "./FileDiffSection";
 import { parseFullDiff, type DiffFile } from "../../lib/diffParser";
 import { readable } from "../../test-utils/readable";
 
-const { readFileChecked } = vi.hoisted(() => ({ readFileChecked: vi.fn() }));
-vi.mock("../../lib/ipc", () => ({ ipc: { readFileChecked } }));
+const { readFileChecked, describeFileVersion } = vi.hoisted(() => ({ readFileChecked: vi.fn(), describeFileVersion: vi.fn() }));
+vi.mock("../../lib/ipc", () => ({ ipc: { readFileChecked, describeFileVersion } }));
 
 const file: DiffFile = {
   filePath: "src/a.ts", changeType: "modified", fileHeader: "",
@@ -40,6 +40,23 @@ describe("FileDiffSection", () => {
         onAccept={()=>{}} onReject={()=>{}} onWhy={()=>{}} onToggleViewed={()=>{}} onToggleCollapsed={()=>{}} />);
       expect(getByRole("img", { name })).toHaveTextContent(letter);
       expect(getByRole("img", { name })).toHaveClass(ink);
+    }
+  });
+  it("a binary's card says what the file is, in place of 0 hunks, for each source the diff can have (#1890)", async () => {
+    const zip = { id: "9", size: 2048, kind: "ZIP archive", lfs: false, preview: "none", mime: null, width: null, height: null };
+    const [bin] = parseFullDiff("diff --git a/a.zip b/a.zip\nindex 1111111..2222222 100644\nBinary files a/a.zip and b/a.zip differ\n");
+    const props = { file: bin, root: "/ws", focusedHunk: -1, viewed: false, collapsed: false,
+      onAccept: () => {}, onReject: () => {}, onWhy: () => {}, onToggleViewed: () => {}, onToggleCollapsed: () => {} };
+    const asked = () => describeFileVersion.mock.calls.map(([ws, v]) => [ws, v.id, v.onDisk]);
+    for (const [source, onDisk] of [[{}, true], [{ readOnly: true }, false], [{ revertOnly: true }, false]] as const) {
+      describeFileVersion.mockReset().mockResolvedValue(zip);
+      const { container, findByText, unmount } = render(<FileDiffSection {...props} {...source} />);
+      expect(await findByText("ZIP archive")).toBeInTheDocument();
+      expect(container.querySelector(".octo-demote-hunks")).toHaveTextContent("Binary");
+      expect(container).not.toHaveTextContent("0 hunks");
+      // Only the working tree's new side is the file on disk.
+      expect(asked()).toEqual([["/ws", "1111111", false], ["/ws", "2222222", onDisk]]);
+      unmount();
     }
   });
   it("Mark as viewed is an icon with a name and a title; once viewed it is pressed, in verdigris", () => {
