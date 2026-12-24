@@ -786,9 +786,11 @@ fn only_a_file_both_changed_side_by_side_counts() {
     let c = codex(EDIT_A);
     assert_eq!((c.drive(), c.same()), (RunStatus::Completed, vec![(BOTH.to_string(), false)]), "{}", c.journal(1));
     quiet(&codex("wait_for 'start b'; edits src.rs true; ok"));
-    // One name in another case is the same file on a Mac.
+    // One name in another case is the same file on a Mac, where the line names
+    // it as it is on disk: in the case of whichever stage wrote it first.
     let c = shipping(EDIT_A, "wait_for 'start a'; edits SRC.rs; ok", vec![]);
-    assert_eq!((c.drive(), c.same()), (RunStatus::Paused, vec![(BOTH.to_string(), false)]));
+    let (status, said) = (c.drive(), c.same().into_iter().map(|(text, seen)| (text.to_lowercase(), seen)).collect::<Vec<_>>());
+    assert_eq!((status, said), (RunStatus::Paused, vec![(BOTH.to_lowercase(), false)]));
 }
 
 /// A patch can change more files than its journal entry keeps.
