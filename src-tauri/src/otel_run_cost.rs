@@ -228,11 +228,8 @@ pub fn detect(
 /// Claude Code's user settings file: `$CLAUDE_CONFIG_DIR/settings.json`
 /// when that is an absolute path, else `~/.claude/settings.json`.
 pub(crate) fn user_settings_path() -> Option<std::path::PathBuf> {
-    let config = crate::orchestrator::cli_runner::stage_env_value("CLAUDE_CONFIG_DIR").filter(|d| d.starts_with('/'));
-    match config {
-        Some(dir) => Some(std::path::PathBuf::from(dir).join("settings.json")),
-        None => dirs::home_dir().map(|h| h.join(".claude").join("settings.json")),
-    }
+    let config = crate::orchestrator::cli_runner::stage_env_value("CLAUDE_CONFIG_DIR");
+    crate::agent_adapter::claude_user_settings_path(config.as_deref(), dirs::home_dir().as_deref())
 }
 
 /// The login shell's variable names this module goes by: the launch probe's

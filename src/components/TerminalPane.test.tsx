@@ -214,8 +214,10 @@ const mockIpc = {
   killSession: vi.fn(() => Promise.resolve()),
   resizeSession: vi.fn(() => Promise.resolve()),
   writeTextToSession: vi.fn(() => Promise.resolve()),
-  // What a Claude Code session header reads: its version and its usage.
+  // What a Claude Code session header reads: its version, its usage and
+  // whether the user's settings turn hooks off.
   claudeCliVersion: vi.fn(() => Promise.resolve(null)),
+  claudeUserHooksOffNote: vi.fn((): Promise<string | null> => Promise.resolve(null)),
   getSessionUsage: vi.fn((_id: string): Promise<unknown> => Promise.resolve(null)),
   onClaudeSessionChanged: vi.fn((_cb: () => void) => Promise.resolve(() => {})),
   onPtySettled: vi.fn(() => Promise.resolve(() => {})),
@@ -1870,6 +1872,30 @@ describe("TerminalPane — the session header (terminal polish)", () => {
     // after a fold leaves the box as it was.
     expect(slot.className).toContain("h-[var(--session-header-h)]");
     mockIpc.getSessionUsage.mockResolvedValue(null);
+  });
+
+  it("says a Claude Code session started while the user's settings turn hooks off", async () => {
+    const line =
+      "Your Claude Code settings turn hooks off (disableAllHooks in ~/.claude/settings.json), so Run panes fall back to the terminal bell to notice when Claude waits on you.";
+    mockIpc.claudeUserHooksOffNote.mockResolvedValueOnce(line);
+    seed("th-hooks-off", "claude");
+    const { container } = await mount("th-hooks-off");
+    paneIs(container, 900);
+    await act(async () => { await new Promise((r) => setTimeout(r, HEADER_GLIDE_MS + 50)); });
+    const fact = container.querySelector('[data-testid="session-header-hooks-off"]');
+    expect(fact?.textContent).toBe("hooks off");
+    expect(fact).toHaveAttribute("title", line);
+    expect(fact).toHaveAttribute("data-tour", "run-session-hooks-off");
+  });
+
+  it("asks only for a Claude Code session, and says nothing when hooks are on", async () => {
+    mockIpc.claudeUserHooksOffNote.mockClear();
+    seed("th-hooks-codex", "codex");
+    const codex = await mount("th-hooks-codex");
+    paneIs(codex.container, 900);
+    await act(async () => { await new Promise((r) => setTimeout(r, HEADER_GLIDE_MS + 50)); });
+    expect(mockIpc.claudeUserHooksOffNote).not.toHaveBeenCalled();
+    expect(codex.container.querySelector('[data-testid="session-header-hooks-off"]')).toBeNull();
   });
 });
 

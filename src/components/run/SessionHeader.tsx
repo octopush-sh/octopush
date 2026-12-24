@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Bot } from "lucide-react";
 import { loadClaudeCliVersion } from "../../lib/claudeCli";
+import { ipc } from "../../lib/ipc";
 import { candidate } from "../../lib/connections";
 import { agentCliForCommand } from "../../lib/sessionRole";
 import { sessionHeaderFacts, type SessionHeaderFacts } from "../../lib/sessionHeader";
@@ -36,6 +37,7 @@ export function SessionHeader(props: Props) {
 
 function ClaudeHeader({ command, terminalId, workspacePath, ground }: Props) {
   const version = useClaudeVersion();
+  const hooksOff = useUserHooksOff();
   const usage = useSessionUsage(terminalId);
   const facts = sessionHeaderFacts({
     busy: true,
@@ -44,7 +46,28 @@ function ClaudeHeader({ command, terminalId, workspacePath, ground }: Props) {
     installedVersions: { claude: version },
     model: usage?.model ?? null,
   });
-  return facts ? <SessionHeaderLine facts={facts} ground={ground} /> : null;
+  return facts ? <SessionHeaderLine facts={facts} ground={ground} hooksOff={hooksOff} /> : null;
+}
+
+/** The line saying the user's own Claude Code settings turn hooks off
+ *  (#1778), read once as the session's header mounts, which is when Claude
+ *  Code started in the pane: it is the setting that session started under.
+ *  Null when they don't, or it can't be read. */
+function useUserHooksOff(): string | null {
+  const [line, setLine] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    ipc
+      .claudeUserHooksOffNote()
+      .then((n) => {
+        if (live) setLine(n);
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, []);
+  return line;
 }
 
 function AgentHeader({ command, workspacePath, ground }: Props) {
@@ -97,7 +120,17 @@ function useModelLabel(model: string | null): string | null {
 
 const SEP = <span aria-hidden className="opacity-60">·</span>;
 
-export function SessionHeaderLine({ facts, ground }: { facts: SessionHeaderFacts; ground: TerminalGround }) {
+export function SessionHeaderLine({
+  facts,
+  ground,
+  hooksOff = null,
+}: {
+  facts: SessionHeaderFacts;
+  ground: TerminalGround;
+  /** A Claude Code session started while the user's settings turn hooks
+   *  off: the full line, the tooltip of the "hooks off" fact (#1778). */
+  hooksOff?: string | null;
+}) {
   const model = useModelLabel(facts.model);
   const other = ground === "other";
   // On the other ground the theme's sage and mute fail; the line takes that
@@ -133,6 +166,19 @@ export function SessionHeaderLine({ facts, ground }: { facts: SessionHeaderFacts
           >
             {facts.version}
           </span>
+        )}
+        {hooksOff && (
+          <>
+            {SEP}
+            <span
+              data-testid="session-header-hooks-off"
+              data-tour="run-session-hooks-off"
+              title={hooksOff}
+              className="octo-fade-in shrink-0"
+            >
+              hooks off
+            </span>
+          </>
         )}
         {model && (
           <>

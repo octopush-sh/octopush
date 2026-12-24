@@ -60,17 +60,42 @@ pub struct ReadinessCheck {
     /// "Claude Code 2.1.347+ skips ~/.claude/CLAUDE.md because
     /// CLAUDE_CONFIG_DIR points at …" (#1693).
     pub notice: Option<String>,
+    /// A fact that is no verdict: the Claude Code row's "Your Claude Code
+    /// settings turn hooks off …", while Run-mode attention is on (#1778).
+    pub hooks_notice: Option<String>,
 }
 
 impl ReadinessCheck {
     fn ok(id: &str, label: &str, value: impl Into<String>) -> Self {
         let (id, label, value) = (id.into(), label.into(), value.into());
-        Self { id, label, status: CheckStatus::Ok, value, fix: None, command: None, timed_out: false, recommended: vec![], notice: None }
+        Self {
+            id,
+            label,
+            status: CheckStatus::Ok,
+            value,
+            fix: None,
+            command: None,
+            timed_out: false,
+            recommended: vec![],
+            notice: None,
+            hooks_notice: None,
+        }
     }
 
     fn not_ok(id: &str, label: &str, status: CheckStatus, value: &str, fix: &str, command: Option<&str>) -> Self {
         let (id, label, value, fix) = (id.into(), label.into(), value.into(), Some(fix.into()));
-        Self { id, label, status, value, fix, command: command.map(Into::into), timed_out: false, recommended: vec![], notice: None }
+        Self {
+            id,
+            label,
+            status,
+            value,
+            fix,
+            command: command.map(Into::into),
+            timed_out: false,
+            recommended: vec![],
+            notice: None,
+            hooks_notice: None,
+        }
     }
 
     fn timed_out(id: &str, label: &str, command: &str) -> Self {
@@ -930,7 +955,11 @@ pub fn run_all(stored_login: Option<i64>, ask_claude: bool, want_codex: bool) ->
         };
         let row = claude_check(probe, TESTED_CLAUDE_FLOOR);
         let notice = crate::agent_adapter::home_instructions_note(version.as_deref());
-        (ReadinessCheck { notice, ..row }, version)
+        // Only worth saying while Octopush would install its attention hooks.
+        let hooks_notice = crate::claude_hooks::attention_hooks_enabled()
+            .then(crate::agent_adapter::user_hooks_off_note)
+            .flatten();
+        (ReadinessCheck { notice, hooks_notice, ..row }, version)
     });
     let git = std::thread::spawn(|| git_check(run_probe(local_command("git", &["--version"]), CHECK_TIMEOUT)));
     let gh = std::thread::spawn(|| {

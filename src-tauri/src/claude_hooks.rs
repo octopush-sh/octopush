@@ -62,6 +62,12 @@ fn enabled_from(setting: Option<bool>) -> bool {
     setting.unwrap_or(true)
 }
 
+/// Settings › General's "Let Claude Code say what it's waiting on", for the
+/// notes that only matter while it is on (#1778).
+pub fn attention_hooks_enabled() -> bool {
+    hooks_enabled()
+}
+
 /// The worktree to install into, only when Octopush made it: a managed
 /// workspace directly under `.octopus-worktrees/`. Never the main checkout or
 /// an adopted one.

@@ -37,6 +37,17 @@ describe("SessionHeaderLine", () => {
     expect(container.textContent?.match(/·/g)).toHaveLength(1);
   });
 
+  it("says hooks are off, with the full line as its tooltip, only when told", () => {
+    const line =
+      "Your Claude Code settings turn hooks off (disableAllHooks in ~/.claude/settings.json), so Run panes fall back to the terminal bell to notice when Claude waits on you.";
+    const { rerender } = render(<SessionHeaderLine facts={FACTS} ground="theme" />);
+    expect(screen.queryByTestId("session-header-hooks-off")).toBeNull();
+    rerender(<SessionHeaderLine facts={FACTS} ground="theme" hooksOff={line} />);
+    const fact = screen.getByTestId("session-header-hooks-off");
+    expect(fact).toHaveTextContent("hooks off");
+    expect(fact).toHaveAttribute("title", line);
+  });
+
   it("shows the catalog's name for the model when it has one", () => {
     useProvidersStore.setState({
       loaded: true,
