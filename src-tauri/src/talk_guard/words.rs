@@ -16,8 +16,10 @@ use std::sync::OnceLock;
 pub(super) struct Taken {
     /// The words that are text to their command.
     pub text: HashSet<usize>,
-    /// The words that are a message, which it only stores or sends.
+    /// The words that are a message, which it only stores or sends, and the
+    /// segments whose command reads one from its input (`git commit -F -`).
     pub messages: HashSet<usize>,
+    pub given: HashSet<usize>,
     /// The files a script opens itself.
     pub files: HashMap<usize, Vec<CommandWord>>,
     /// This Mac's side of a folder a container mounts.
@@ -246,13 +248,12 @@ fn scripts(name: &str, args: &[Word], out: &mut Taken) {
     let full = sub.and_then(|k| Some(format!("{name} {}", args.get(k)?.1.word)));
     let Some(program) = PROGRAMS.iter().find(|p| p.names.contains(&full.as_deref().unwrap_or(name))) else { return };
     let args = &args[sub.map_or(0, |k| k + 1)..];
-    let (texts, held, said) = texts(program, args);
+    let Texts { texts, held, said, given } = texts(program, args);
     for (k, n) in held {
         out.files.entry(args[k].0).or_default().push(after(args[k].1, n));
     }
-    // A field of `gh api` may turn out to be a file's name.
-    let one = |a: &&Word| a.1.text.is_some_and(|runs| !runs || program.names[0] != API);
-    out.messages.extend(said.into_iter().filter_map(|k| args.get(k)).filter(one).map(|a| a.0));
+    out.messages.extend(said.into_iter().filter_map(|k| args.get(k)).filter(|a| a.1.text.is_some()).map(|a| a.0));
+    out.given.extend(args.first().filter(|_| given).map(|a| a.1.segment));
     // What the shell expands may be another word, or several.
     for (k, script) in texts.into_iter().filter(|(k, _)| args.get(*k).is_some_and(|a| !unknown_word(a.1))) {
         let (i, w) = args[k];
@@ -268,20 +269,33 @@ fn scripts(name: &str, args: &[Word], out: &mut Taken) {
     }
 }
 
-/// Words that are text, by their place, with that text for a pattern or a
-/// script; those with a file written onto a flag (`-f../x`), with where it
-/// starts; and messages.
-type Texts = (Vec<(usize, Option<String>)>, Vec<(usize, usize)>, Vec<usize>);
+/// What the words of a command are, each by its place.
+struct Texts {
+    /// Text, a pattern or a script with it.
+    texts: Vec<(usize, Option<String>)>,
+    /// Those with a file written onto a flag (`-f../x`), and where it starts.
+    held: Vec<(usize, usize)>,
+    /// Messages, and whether it reads one from its input.
+    said: Vec<usize>,
+    given: bool,
+}
 
 /// The words of `args` that are text or a message to `p`, or hold a file.
 fn texts(p: &Program, args: &[Word]) -> Texts {
     let word = |k: usize| args.get(k).map(|a| a.1.word.as_str());
     let (mut out, mut files, mut said, mut operands, mut given, mut k) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), false, 0);
+    let mut input = false;
     // A field that is a file to `gh api`: a here-document's text may start
     // with the `@` too.
     let file = |v: &str| {
         let value = v.split_once('=').map_or(v, |(_, value)| value);
         p.names[0] == API && (value.starts_with('@') || (value.starts_with("$(") && value.split_once('\n').is_some_and(|(_, text)| text.trim_start().starts_with('@'))))
+    };
+    // A typed field of it that the shell writes may turn out to be one.
+    let may_be = |flag: &str, v: &str, at: usize| {
+        let typed = p.names[0] == API && matches!(flag, "F" | "--field");
+        let known = v.split_once('=').is_some_and(|(name, value)| !name.contains(['$', '`']) && !value.starts_with(['$', '`']));
+        typed && !known && args.get(at).is_some_and(|a| a.1.text != Some(false))
     };
     while let Some(t) = word(k) {
         k += 1;
@@ -306,6 +320,8 @@ fn texts(p: &Program, args: &[Word]) -> Texts {
         // Abbreviated, a flag may still say that no operand is the pattern.
         let may = |f: Flags| is(f) || f.1.iter().any(|l| long_option(flag, l, &[]).is_some());
         given |= may(p.gives) || may(p.from) || is(p.bare);
+        let reads = !p.says.1.is_empty() && (is(p.from) || flag == "--input");
+        input |= reads && held.or(word(k)) == Some("-");
         files.extend(held.filter(|_| is(p.from) && flag.len() == 1).map(|v| (k - 1, t.len() - v.len())));
         if is(p.gives) || is(p.text) {
             let at = if held.is_some() { k - 1 } else { k };
@@ -316,6 +332,8 @@ fn texts(p: &Program, args: &[Word]) -> Texts {
             let flags = |v: &str| v.len() > 1 && v.starts_with('-') && !v[1..].starts_with(char::is_whitespace);
             let at = if held.is_some() { k - 1 } else { k };
             match held.or(word(k).filter(|v| !flags(v))) {
+                Some(v) if may_be(flag, v, at) => {}
+                Some(v) if file(v) && v.ends_with("=@-") => input = true,
                 // `body=@FILE`, whatever the name is.
                 Some(v) if file(v) => files.extend(v.split_once("=@").map(|(_, path)| (at, word(at).map_or(0, |w| w.len() - path.len())))),
                 v => said.extend(v.map(|_| at)),
@@ -332,7 +350,7 @@ fn texts(p: &Program, args: &[Word]) -> Texts {
     if !given {
         out.extend(operands.into_iter().take(p.operands).map(|k| (k, word(k).map(str::to_string))));
     }
-    (out, files, said)
+    Texts { texts: out, held: files, said, given: input }
 }
 
 /// The files a `sed` script opens and the commands it runs. In a regex, BSD's
