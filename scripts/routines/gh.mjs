@@ -145,17 +145,25 @@ export function graphqlRefusal(e) {
 export const NON_VERDICT = ["action_required", "cancelled", "skipped", "stale", "neutral"];
 
 /**
+ * ci.yml's job that waits for a macOS runner to be free (scripts/macos-turn.mjs).
+ * It tests nothing, so however it ends it is never why a run failed (lib.sh
+ * failed_attempt has the same rule).
+ */
+export const TURN_JOB = "macos-turn";
+
+/**
  * A failed run that only lost its runners (lib.sh ci_starved_run_for): every
  * job that didn't succeed or skip was cancelled before any step ran — GitHub's
  * "job was not acquired by Runner" when macOS capacity runs out. It says
  * nothing about the code (rerun-starved.sh re-runs it). A job that hit its
- * timeout is also "cancelled", but it ran steps: that is a real result.
+ * timeout is also "cancelled", but it ran steps: that is a real result. A run
+ * that lost nothing but its TURN_JOB counts as starved too: not green, not red.
  */
 export function starvedRun(gh, repo, run) {
   if (run?.status !== "completed" || run.conclusion !== "failure") return false;
   const bad = (gh.get(`repos/${repo}/actions/runs/${run.id}/jobs?filter=latest&per_page=100`)?.jobs ?? [])
     .filter((j) => !["success", "skipped"].includes(j.conclusion ?? ""));
-  return bad.length > 0 && bad.every((j) => j.conclusion === "cancelled" && !(j.steps ?? []).length);
+  return bad.length > 0 && bad.every((j) => j.name === TURN_JOB || (j.conclusion === "cancelled" && !(j.steps ?? []).length));
 }
 
 /** At most this many starved runs are looked through for a commit's verdict. */
@@ -191,7 +199,7 @@ const FAILED_JOB = ["failure", "timed_out", "startup_failure"];
 function failingWhileRunning(gh, repo, sha) {
   const run = latestCiRun(gh, repo, sha);
   if (!run || run.status === "completed") return false;
-  return (gh.get(`repos/${repo}/actions/runs/${run.id}/jobs?filter=latest&per_page=100`)?.jobs ?? []).some((j) => FAILED_JOB.includes(j.conclusion));
+  return (gh.get(`repos/${repo}/actions/runs/${run.id}/jobs?filter=latest&per_page=100`)?.jobs ?? []).some((j) => j.name !== TURN_JOB && FAILED_JOB.includes(j.conclusion));
 }
 
 /**

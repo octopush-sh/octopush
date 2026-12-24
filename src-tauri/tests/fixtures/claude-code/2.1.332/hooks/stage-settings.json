@@ -2,6 +2,9 @@
   "permissions": {
     "blockWritesOutsideWorkingDirectories": true
   },
+  "worktree": {
+    "baseRef": "head"
+  },
   "hooks": {
     "PreToolUse": [
       {

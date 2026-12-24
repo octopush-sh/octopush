@@ -53,7 +53,7 @@
 
 use crate::db::{Db, SpendEvent};
 use crate::error::AppResult;
-use crate::token_engine::{prices_at_speed, prices_for, ModelPrices};
+use crate::token_engine::{lookup_for, priced_name, prices_at_speed, PriceLookup};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
@@ -884,15 +884,15 @@ impl TranscriptIngestor {
             return Ok((0, None));
         }
         // Parse without the DB lock (a first pass over a long transcript is
-        // the slow part); price each distinct model once (`prices_for`
+        // the slow part); price each distinct model once (`lookup_for`
         // reloads the catalog from disk).
         let (entries, consumed) = read_new_entries(path, offset)?;
         let earliest = entries.iter().map(|u| u.ts_utc.clone()).min();
         // Resolve each distinct model's price before taking the DB lock.
-        let mut prices: HashMap<String, Option<ModelPrices>> = HashMap::new();
+        let mut prices: HashMap<String, PriceLookup> = HashMap::new();
         for u in &entries {
             if !prices.contains_key(&u.model) {
-                prices.insert(u.model.clone(), prices_for(&u.model));
+                prices.insert(u.model.clone(), lookup_for(&u.model));
             }
         }
         let mut inserted = 0usize;
@@ -915,14 +915,23 @@ impl TranscriptIngestor {
                 return Ok(());
             }
             for u in entries {
-                let base = *prices.entry(u.model.clone()).or_insert_with(|| prices_for(&u.model));
+                let mut lookup = |m: &str| *prices.entry(m.to_string()).or_insert_with(|| lookup_for(m));
+                // A transcript doesn't carry Claude Code's provider-neutral
+                // name, but Run cost's telemetry may have left it on this
+                // request's row: a model nobody knows is priced on it here
+                // too, or this pass would take the row's price away (#1567).
+                let canonical = match lookup(&u.model) {
+                    PriceLookup::Unknown => db.spend_canonical_model(&u.key)?,
+                    _ => None,
+                };
+                let name = priced_name(&u.model, canonical.as_deref(), &mut lookup);
                 // A fast-mode turn costs the fast rate, or is unpriced on a
                 // model fast mode doesn't support — never the standard rate.
-                let priced = prices_at_speed(&u.model, base, u.speed.as_deref())
+                let priced = prices_at_speed(name.model, name.base, u.speed.as_deref())
                     // One transcript line = one API request: per-request tiers.
                     .map(|p| {
                         crate::token_engine::request_cost_split(
-                            &u.model,
+                            name.model,
                             p,
                             u.input_tokens,
                             u.output_tokens,
@@ -934,7 +943,11 @@ impl TranscriptIngestor {
                 let cost = priced.unwrap_or(0.0);
                 // An unknown model is unpriced, not free.
                 let tokens = u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_creation_tokens;
-                let cost_basis = if priced.is_none() && tokens > 0 { "unpriced" } else { "computed" };
+                let cost_basis = match priced {
+                    Some(_) => name.basis,
+                    None if tokens > 0 => "unpriced",
+                    None => "computed",
+                };
                 let live = chrono::DateTime::parse_from_rfc3339(&u.ts_utc)
                     .map(|t| (now - t.with_timezone(&chrono::Utc)).num_seconds().abs() <= LIVE_WINDOW_SECS)
                     .unwrap_or(false);

@@ -62,6 +62,9 @@ ci_status_for() { # <repo> <sha>
 # or skip was cancelled before any step ran (GitHub's "job was not acquired by
 # Runner" when macOS capacity runs out). Else "failure": a job that hit its
 # timeout is also "cancelled", but it ran steps, so that is a real result.
+# ci.yml's macos-turn only waits for a macOS runner to be free and tests nothing:
+# however it ended it is never the failure, and a run that lost nothing else is
+# "starved" too, so not green either (gh.mjs starvedRun has the same rule).
 # It reads that attempt's own jobs, which a re-run landing meanwhile doesn't
 # change (the run's latest jobs would then be the new attempt's, still queued).
 # Non-zero, with nothing printed, when that can't be read or a job hasn't
@@ -70,7 +73,7 @@ failed_attempt() { # <repo> <run id> <attempt>
   local was
   was="$(gh api "repos/$1/actions/runs/$2/attempts/$3/jobs?per_page=100" --jq '
     [.jobs[] | select((.conclusion // "") | IN("success", "skipped") | not)] as $bad
-    | if any($bad[]; .conclusion != null and (.conclusion != "cancelled" or ((.steps // []) | length) > 0)) then "failure"
+    | if any($bad[]; .name != "macos-turn" and .conclusion != null and (.conclusion != "cancelled" or ((.steps // []) | length) > 0)) then "failure"
       elif any($bad[]; .conclusion == null) then "unsettled"
       elif ($bad | length) > 0 then "starved"
       else "failure" end' </dev/null)" || return 1
@@ -133,10 +136,12 @@ STARVED_MAX_ATTEMPTS="${OCTOPUSH_STARVED_MAX_ATTEMPTS:-8}"
 #   a newer run        Canceling since a higher priority waiting request for ci-refs/… exists
 #   cancelled by hand  The run was canceled by @…
 #   its timeout        The job has exceeded the maximum execution time of …
+# What macos-turn says counts only when the run lost nothing else.
 run_lost_its_runners() { # <repo> <run id> <attempt>
   local jobs job waited said other=0 alike=1
   jobs="$(gh api "repos/$1/actions/runs/$2/attempts/$3/jobs?per_page=100" --jq '
-    .jobs[] | select((.conclusion // "") | IN("success", "skipped") | not)
+    [.jobs[] | select((.conclusion // "") | IN("success", "skipped") | not)]
+    | ([.[] | select(.name != "macos-turn")] | select(length > 0)) // . | .[]
     | (try ((.completed_at | fromdateiso8601) - (.created_at | fromdateiso8601)) catch 0) as $s
     | "\(.id) \(((.steps // []) | length) == 0 and $s >= 600 and $s <= 1200)"' </dev/null)" || return 2
   [[ -n "$jobs" ]] || return 1

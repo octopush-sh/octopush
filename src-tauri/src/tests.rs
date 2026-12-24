@@ -15848,6 +15848,8 @@ mod cli_args_tests {
             assert_eq!(at.len(), 1, "exactly one --settings: {args:?}");
             let v: serde_json::Value = serde_json::from_str(&args[at[0] + 1]).expect("--settings value is valid JSON");
             assert_eq!(v["permissions"]["blockWritesOutsideWorkingDirectories"], serde_json::json!(true), "{args:?}");
+            // #1668: a subagent's worktree starts from the crew's last commit.
+            assert_eq!(v["worktree"]["baseRef"], serde_json::json!("head"), "{args:?}");
         }
     }
 
@@ -24546,9 +24548,11 @@ mod unpriced_ledger_tests {
             cache_creation_tokens: 0,
             speed: None,
             inference_geo: None,
+            canonical_model: None,
+            by_canonical: false,
         };
         let rows = vec![row(1, "run", None), row(2, "talk", Some("director")), row(3, "talk", Some("subagent:x")), row(4, "direct", None)];
-        let plan = plan_reprice(&rows, &crate::token_engine::builtin_prices);
+        let plan = plan_reprice(&rows, &|m| crate::token_engine::builtin_prices(m).into());
         let long = (150_000.0 * 0.50 + 1_000.0 * 2.50) / 1e6;
         let base = (150_000.0 * 0.10 + 1_000.0 * 0.50) / 1e6;
         let got: Vec<f64> = plan.priced.iter().map(|(_, c)| *c).collect();
@@ -24571,6 +24575,8 @@ mod unpriced_ledger_tests {
             cache_creation_tokens: 0,
             speed: speed.map(str::to_string),
             inference_geo: None,
+            canonical_model: None,
+            by_canonical: false,
         };
         let rows = vec![
             row(1, "claude-opus-5", Some("fast")),
@@ -24579,7 +24585,7 @@ mod unpriced_ledger_tests {
             row(4, "claude-sonnet-5-5", Some("standard")),
             row(5, "claude-opus-5-5", Some("fast")),
         ];
-        let plan = plan_reprice(&rows, &crate::token_engine::builtin_prices);
+        let plan = plan_reprice(&rows, &|m| crate::token_engine::builtin_prices(m).into());
         let cost = |id: i64| plan.priced.iter().find(|(i, _)| *i == id).map(|(_, c)| *c);
         let near = |a: Option<f64>, b: f64| a.is_some_and(|a| (a - b).abs() < 1e-12);
         assert!(near(cost(1), (1_000.0 * 10.0 + 100.0 * 50.0) / 1e6), "{plan:?}");
@@ -40345,7 +40351,7 @@ mod inference_geo_tests {
     use crate::db::{plan_reprice, Db, RepriceCandidate};
     use crate::token_engine::{
         builtin_prices, geo_multiplier, prices_at_geo, prices_at_speed, request_cost_at_geo, request_prices,
-        usage_inference_geo, TokenEngine, TokenEvent, UnpricedRequests,
+        usage_inference_geo, TokenEngine, TokenEvent, UnpricedRequests, BASIS_CANONICAL,
     };
     use parking_lot::Mutex;
     use std::sync::Arc;
@@ -40502,8 +40508,10 @@ mod inference_geo_tests {
             cache_creation_tokens: 0,
             speed: None,
             inference_geo: geo.map(str::to_string),
+            canonical_model: None,
+            by_canonical: false,
         };
-        let plan = plan_reprice(&[row(1, Some("us")), row(2, Some("global")), row(3, None), row(4, Some("eu"))], &builtin_prices);
+        let plan = plan_reprice(&[row(1, Some("us")), row(2, Some("global")), row(3, None), row(4, Some("eu"))], &|m| builtin_prices(m).into());
         let cost = |id: i64| plan.priced.iter().find(|(i, _)| *i == id).map(|(_, c)| *c).unwrap();
         let standard = (1_000.0 * 4.0 + 100.0 * 20.0) / 1e6;
         assert!(near(cost(1), standard * 1.1), "{plan:?}");
@@ -41224,13 +41232,107 @@ mod inference_geo_tests {
         let rows = db.reprice_candidates(false).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].inference_geo, None, "an older row has no geo");
-        let plan = plan_reprice(&rows, &builtin_prices);
+        let plan = plan_reprice(&rows, &|m| builtin_prices(m).into());
         assert_eq!(plan.priced.len(), 1);
         assert!(near(plan.priced[0].1, (1_000.0 * 4.0 + 100.0 * 20.0) / 1e6), "{plan:?}");
         // Opening it again changes nothing.
         drop(db);
         let db = Db::open(tmp.path()).unwrap();
         assert_eq!(db.reprice_candidates(false).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn migrate_adds_the_canonical_model_column_and_the_re_pricer_falls_back_to_it() {
+        // A ledger from before #1567 has no `canonical_model`. Opening it adds
+        // the column, nullable; older rows read as none.
+        let tmp = NamedTempFile::new().unwrap();
+        let insert = |db: &Db, key: &str, model: &str| {
+            db.conn_ref()
+                .execute(
+                    "INSERT INTO spend_events (ts_utc, surface, source_id, attempt, model_raw, model, input_tokens, output_tokens,
+                         cache_read_tokens, cache_creation_tokens, computed_cost_usd, cost_usd, cost_basis, idempotency_key)
+                     VALUES ('2026-12-20T00:00:00Z', 'run', 'cc:s', 1, ?2, ?2, 1000, 100, 0, 0, 0, 0, 'unpriced', ?1)",
+                    rusqlite::params![key, model],
+                )
+                .unwrap();
+        };
+        {
+            let db = Db::open(tmp.path()).unwrap();
+            db.conn_ref().execute_batch("ALTER TABLE spend_events DROP COLUMN canonical_model;").unwrap();
+            insert(&db, "cc:req_old", "my-team-alias");
+        }
+        let db = Db::open(tmp.path()).unwrap();
+        let notnull: i64 = db
+            .conn_ref()
+            .query_row("SELECT \"notnull\" FROM pragma_table_info('spend_events') WHERE name = 'canonical_model'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(notnull, 0, "the column is nullable");
+        // An alias Claude Code placed; one it couldn't (its name comes back
+        // unchanged); one whose own model is priced, whatever its name says.
+        insert(&db, "cc:req_alias", "my-team-sonnet");
+        db.fill_spend_canonical_model("cc:req_alias", "claude-sonnet-5-5").unwrap();
+        insert(&db, "cc:req_unknown", "my-team-alias");
+        db.fill_spend_canonical_model("cc:req_unknown", "my-team-alias").unwrap();
+        insert(&db, "cc:req_own", "claude-opus-5-5");
+        db.fill_spend_canonical_model("cc:req_own", "claude-sonnet-5-5").unwrap();
+        let rows = db.reprice_candidates(false).unwrap();
+        let by_key = |model: &str, canon: Option<&str>| {
+            rows.iter().find(|r| r.model == model && r.canonical_model.as_deref() == canon).map(|r| r.id).unwrap()
+        };
+        let (old, alias, unknown, own) = (
+            by_key("my-team-alias", None),
+            by_key("my-team-sonnet", Some("claude-sonnet-5-5")),
+            by_key("my-team-alias", Some("my-team-alias")),
+            by_key("claude-opus-5-5", Some("claude-sonnet-5-5")),
+        );
+        let plan = plan_reprice(&rows, &|m| builtin_prices(m).into());
+        let cost = |id: i64| plan.priced.iter().find(|(i, _)| *i == id).map(|(_, c)| *c);
+        assert!(plan.by_canonical.len() == 1 && plan.by_canonical[0].0 == alias, "{plan:?}");
+        assert!(near(plan.by_canonical[0].1, (1_000.0 * 2.0 + 100.0 * 10.0) / 1e6), "at the canonical model's rates: {plan:?}");
+        assert!(near(cost(own).unwrap(), (1_000.0 * 4.0 + 100.0 * 20.0) / 1e6), "the reported model's price comes first: {plan:?}");
+        assert_eq!((cost(old), cost(unknown)), (None, None));
+        assert!(plan.unpriced.contains(&old) && plan.unpriced.contains(&unknown), "{plan:?}");
+        assert_eq!(db.apply_reprice(&plan).unwrap(), 2);
+        let row = |key: &str| -> (String, String, f64) {
+            db.conn_ref()
+                .query_row("SELECT model, cost_basis, cost_usd FROM spend_events WHERE idempotency_key = ?1", [key], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .unwrap()
+        };
+        let (model, basis, _) = row("cc:req_alias");
+        assert_eq!((model.as_str(), basis.as_str()), ("my-team-sonnet", BASIS_CANONICAL), "the model stays as reported");
+        assert_eq!((row("cc:req_own").1.as_str(), row("cc:req_unknown").1.as_str()), ("computed", "unpriced"));
+    }
+
+    #[test]
+    fn the_re_pricer_looks_up_fast_mode_and_long_prompts_by_the_canonical_name() {
+        let row = |id: i64, model: &str, canonical: &str, input_tokens: i64, speed: Option<&str>| RepriceCandidate {
+            id,
+            model: model.into(),
+            surface: "run".into(),
+            origin: None,
+            input_tokens,
+            output_tokens: 1_000,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            speed: speed.map(str::to_string),
+            inference_geo: None,
+            canonical_model: Some(canonical.into()),
+            by_canonical: false,
+        };
+        let rows = [
+            row(1, "my-team-opus", "claude-opus-5-5", 1_000, Some("fast")),
+            row(2, "my-team-haiku", "claude-haiku-5-5", 150_000, None),
+            row(3, "my-team-haiku", "claude-haiku-5-5", 100_000, None),
+        ];
+        let plan = plan_reprice(&rows, &|m| builtin_prices(m).into());
+        let ids: Vec<i64> = plan.by_canonical.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec![1, 2, 3], "{plan:?}");
+        let cost = |i: usize| plan.by_canonical[i].1;
+        assert!(near(cost(0), (1_000.0 * 8.0 + 1_000.0 * 40.0) / 1e6), "Opus 5.5's fast rate: {plan:?}");
+        assert!(near(cost(1), (150_000.0 * 0.50 + 1_000.0 * 2.50) / 1e6), "over 100K tokens: {plan:?}");
+        assert!(near(cost(2), (100_000.0 * 0.10 + 1_000.0 * 0.50) / 1e6), "at 100K tokens: {plan:?}");
     }
 }
 
