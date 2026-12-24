@@ -5248,6 +5248,10 @@ impl ChatEngine {
         if daemon.is_some() {
             let dir = crate::pty_daemon::socket_path().ok().and_then(|p| p.parent().map(Path::to_path_buf));
             talk_shell.set_cwd_store(dir.as_ref().map(|d| d.join("talk-cwd")));
+            // Where its commands wait for the shell to read them (#1949).
+            if let Some(dir) = &dir {
+                talk_shell.set_command_dir(dir.join("talk-run"));
+            }
             procs.set_store(dir.map(|d| d.join("talk-procs")));
         }
         procs.set_client(daemon.clone());
