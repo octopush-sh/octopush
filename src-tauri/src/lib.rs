@@ -574,6 +574,7 @@ pub fn run() {
             commands::managed_claude_effort,
             commands::claude_model_floor_note,
             commands::claude_known_bad_note,
+            commands::claude_home_instructions_note,
             commands::codex_trust_note,
             commands::repo_hooks_notice,
             commands::acknowledge_repo_hooks,

@@ -278,6 +278,15 @@ function ReadinessRow({
           {note}
         </p>
       )}
+      {check.notice && (
+        <p
+          data-tour={check.id === "claude" ? tourId("settings-readiness-home-instructions") : undefined}
+          data-testid="readiness-notice"
+          className="octo-fade-in mt-1.5 pl-[26px] text-[12px] leading-[1.5] text-octo-sage"
+        >
+          {check.notice}
+        </p>
+      )}
     </li>
   );
 }
