@@ -6,7 +6,7 @@ use crate::chat_engine::{build_llm_tools, execute_tool_with_env};
 use crate::error::{AppResult, ProviderErrorKind};
 use crate::orchestrator::types::{BlockedAsk, BlockedQuestion, ToolCallLog};
 use crate::providers::{
-    complete_with_retry, interruptible_sleep, retry_notice, Effort, LlmContent, LlmMessage,
+    complete_with_retry, forget_thinking, interruptible_sleep, preserves_thinking, retry_notice, Effort, LlmContent, LlmMessage,
     LlmProvider, LlmRequest, LlmResponse, LlmRole, LlmStopReason, LlmTool, LlmToolResult,
     LlmToolUse, truncated_round_turn, DEFAULT_MAX_RETRIES,
 };
@@ -555,6 +555,10 @@ async fn answer_ask_stage(
 /// Fraction of the model's context window the request may fill before old
 /// tool results start being compacted.
 pub(crate) const CONTEXT_FILL_RATIO_PCT: usize = 70;
+/// Where compaction stops, well under the trigger: each one rewrites the
+/// cached prompt prefix, and on a model with preserved thinking drops the
+/// loop's thinking, so it should buy several rounds, not one.
+pub(crate) const CONTEXT_TARGET_PCT: usize = 50;
 /// Context-window guess (tokens) for models the catalog doesn't know. Small
 /// local models are exactly the ones that die on an overgrown history, so the
 /// guess is deliberately conservative.
@@ -594,13 +598,14 @@ pub(crate) fn message_chars(m: &LlmMessage) -> usize {
     }
 }
 
-/// Compact the OLDEST tool results (never the last [`COMPACTION_KEEP_TAIL`]
-/// messages) until the history estimate fits `target_chars`. Returns how many
-/// results were compacted. Old tool output is the safest thing to shrink: the
-/// model has already acted on it, and the marker says how to get it back.
-fn compact_history(messages: &mut [LlmMessage], system_chars: usize, target_chars: usize) -> usize {
+/// Once the history estimate passes `trigger_chars`, compact the OLDEST tool
+/// results (never the last [`COMPACTION_KEEP_TAIL`] messages) until it fits
+/// `target_chars`. Returns how many results were compacted. Old tool output is
+/// the safest thing to shrink: the model has already acted on it, and the
+/// marker says how to get it back.
+fn compact_history(messages: &mut [LlmMessage], system_chars: usize, trigger_chars: usize, target_chars: usize) -> usize {
     let mut total: usize = system_chars + messages.iter().map(message_chars).sum::<usize>();
-    if total <= target_chars {
+    if total <= trigger_chars {
         return 0;
     }
     let mut compacted = 0usize;
@@ -641,14 +646,15 @@ mod untrusted_tests {
     }
 }
 
-/// Test-only re-export of [`compact_history`] (the fn itself stays private).
+/// Test-only re-export of [`compact_history`] (the fn itself stays private),
+/// with one size as both its trigger and its target.
 #[cfg(test)]
 pub fn compact_history_for_tests(
     messages: &mut [LlmMessage],
     system_chars: usize,
     target_chars: usize,
 ) -> usize {
-    compact_history(messages, system_chars, target_chars)
+    compact_history(messages, system_chars, target_chars, target_chars)
 }
 
 /// The model's context window (tokens) from the provider catalog, or the
@@ -944,6 +950,15 @@ pub async fn run_agentic_loop_billed(
         tools.extend(ext.definitions());
     }
     let mut messages: Vec<LlmMessage> = initial_messages;
+    // A model with preserved thinking can refuse a thinking block whose
+    // system prompt, tools or earlier messages changed since. A saved
+    // conversation (an answered question, a Resume, a continued sub-agent) may
+    // meet another prompt or tool list now, so it goes on without its
+    // thinking; its text, tool calls and results stay.
+    let preserved = preserves_thinking(model);
+    if preserved {
+        forget_thinking(&mut messages);
+    }
     let mut out = AgenticResult::default();
     // What its commands are read against for the stage's evidence (#1483).
     let evidence_scope = crate::orchestrator::evidence::stage_scope(workspace_path);
@@ -962,11 +977,12 @@ pub async fn run_agentic_loop_billed(
     // Why the loop left its turn budget: the iteration cap (default) or a
     // mid-stage budget stop. Drives the forced-close notice below.
     let mut budget_stopped = false;
-    // Context-window guard: chars ≈ 4×tokens; compaction starts at 70% fill.
-    // Small-window models (locals, some OpenAI-compat) used to die mid-stage
-    // with a context 400 the retry could never fix.
-    let context_char_budget =
-        model_context_tokens(model) * 4 * CONTEXT_FILL_RATIO_PCT / 100;
+    // Context-window guard: chars ≈ 4×tokens; compaction starts at 70% fill
+    // and stops at 50%. Small-window models (locals, some OpenAI-compat) used
+    // to die mid-stage with a context 400 the retry could never fix.
+    let window_chars = model_context_tokens(model) * 4;
+    let compact_past = window_chars * CONTEXT_FILL_RATIO_PCT / 100;
+    let compact_to = window_chars * CONTEXT_TARGET_PCT / 100;
     // How long to pace before the next call, set from the previous response's
     // reported rate-limit headroom (see `compute_throttle`). Applied at the top
     // of the loop so it covers every path that issues another call.
@@ -1002,8 +1018,12 @@ pub async fn run_agentic_loop_billed(
         // results once the estimate crosses the fill threshold. (This breaks
         // the prompt-cache prefix for the turn it fires on — acceptable, it
         // only happens when the alternative is a hard context 400.)
-        let n = compact_history(&mut messages, system.len(), context_char_budget);
+        let n = compact_history(&mut messages, system.len(), compact_past, compact_to);
         if n > 0 {
+            if preserved {
+                // The thinking after a shortened result no longer matches it.
+                forget_thinking(&mut messages);
+            }
             emitter.notice(&format!(
                 "context window filling — compacted {n} older tool result(s) to stay under the model's limit"
             ));

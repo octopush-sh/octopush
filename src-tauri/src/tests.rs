@@ -5835,6 +5835,58 @@ mod orchestrator_tests {
         }
     }
 
+    /// A Claude CLI stage that stopped mid-run: its cost is the estimate of
+    /// the two messages it streamed, each naming the model that answered.
+    struct StreamedRunner {
+        ran: &'static str,
+    }
+    #[async_trait::async_trait]
+    impl AgentRunner for StreamedRunner {
+        async fn run(&self, stage: &StageSpec, _input: &StageInput, _ctx: &StageContext) -> crate::error::AppResult<StageOutcome> {
+            use crate::orchestrator::cli_runner::{stopped_stage, usage_from_stream_event, CliDialect};
+            let map = ["msg_1", "msg_2"]
+                .iter()
+                .map(|id| {
+                    let (id, u) = usage_from_stream_event(&serde_json::json!({ "type": "assistant", "message": {
+                        "id": id, "model": self.ran, "usage": { "input_tokens": 1_000, "output_tokens": 100 },
+                    } }))
+                    .unwrap();
+                    (id.unwrap(), u)
+                })
+                .collect();
+            Ok(stopped_stage(CliDialect::Claude, "claude timed out — no output for 5 minutes", &stage.agent_model, &map, false))
+        }
+    }
+
+    /// Claude Code 2.1.354 runs its `opus` and `sonnet` aliases on 5.6: a
+    /// stage on an alias is priced at the model that answered and counts in
+    /// the run's savings, instead of $0 with its usage unreported (#1854).
+    #[tokio::test]
+    #[serial_test::serial(pricing_catalog)]
+    async fn a_stage_on_an_alias_that_ran_on_5_6_is_priced_and_counts_in_savings() {
+        // Isolated catalog: never the owner's ~/.octopush/providers.json.
+        let _cfg = crate::provider_router::TestConfigDir::new();
+        for (alias, ran, (input, output)) in
+            [("opus", "claude-opus-5-6", (4.0, 20.0)), ("sonnet", "claude-sonnet-5-6", (2.0, 10.0))]
+        {
+            let (db, ws) = db_with_workspace();
+            let pid = db.lock().insert_pipeline("Crew", "d", false).unwrap();
+            db.lock().insert_pipeline_stage(&pid, 0, "implement", alias, "cli", false, None, 0, None, 25).unwrap();
+            let run_id = db.lock().create_run(&ws, &pid, "t", Some("claude-fable-5-2"), None, &[]).unwrap();
+            let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+            let orch = Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(StreamedRunner { ran }));
+            orch.run_to_pause(&run_id).await.unwrap();
+            let run = db.lock().get_run(&run_id).unwrap().unwrap();
+            let want = (2_000.0 * input + 200.0 * output) / 1e6;
+            assert!((run.cost_usd - want).abs() < 1e-12, "{alias}: {} vs {want}", run.cost_usd);
+            // The baseline: the same tokens on Fable 5.2, $8 / $40.
+            let baseline = (2_000.0 * 8.0 + 200.0 * 40.0) / 1e6;
+            assert!((run.baseline_usd - baseline).abs() < 1e-12, "{alias}: {} vs {baseline}", run.baseline_usd);
+            let stage = db.lock().list_run_stages(&run_id).unwrap().remove(0);
+            assert!(!crate::orchestrator::cli_runner::is_usage_unreported(stage.error.as_deref().unwrap()), "{alias}: {:?}", stage.error);
+        }
+    }
+
     /// A runner whose artifact refs the worktree (an implement-style stage).
     /// `fail` flips the outcome to Failed with usage burned, mirroring an
     /// iteration-capped agentic loop.
@@ -16921,6 +16973,150 @@ mod live_tests {
         assert_eq!(results[0]["is_error"], true);
     }
 
+    /// Models with preserved thinking can refuse a thinking block whose
+    /// system prompt, tools or earlier messages changed since it was written.
+    const PRESERVED: [&str; 9] = [
+        "claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5", "anthropic/claude-sonnet-5.5", "claude-haiku-5-5",
+        "claude-fable-5-1", "anthropic/claude-fable-5.2", "claude-mythos-5-1", "claude-mythos-5-2",
+    ];
+
+    /// The thinking signatures a recorded request sends back.
+    fn sent_signatures(body: &Value) -> Vec<String> {
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["content"].as_array())
+            .flatten()
+            .filter_map(|b| b["signature"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// A round that thought, then read `path`, as the API returned it.
+    fn thinking_round(id: &str, path: &str) -> LlmResponse {
+        let call = LlmToolUse { id: id.into(), name: "read_file".into(), input: json!({ "path": path }), input_error: None };
+        let mut r = resp("", vec![call.clone()], LlmStopReason::ToolUse);
+        r.raw_content = vec![
+            json!({ "type": "thinking", "thinking": "look", "signature": format!("sig-{id}") }),
+            json!({ "type": "tool_use", "id": id, "name": "read_file", "input": call.input }),
+        ];
+        r
+    }
+
+    async fn recorded_loop(model: &str, dir: &std::path::Path, seed: Vec<crate::providers::LlmMessage>, turns: Vec<LlmResponse>) -> Vec<Value> {
+        let provider = AnthropicRecorder { turns: Mutex::new(VecDeque::from(turns)), bodies: Mutex::new(vec![]) };
+        let rec = Recorder { events: Mutex::new(vec![]) };
+        let em = LiveEmitter::new(&rec, "r", "s");
+        let client = reqwest::Client::new();
+        run_agentic_loop(&provider, "http://x", None, &client, model, "sys", seed, dir, 20,
+                         &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), &em, None, None, None, false, None, &[], None,
+                         None,).await.unwrap();
+        provider.bodies.into_inner()
+    }
+
+    /// An isolated catalog whose Anthropic models have a 10K-token window
+    /// (40K characters), those Octopush prices but doesn't list among them.
+    fn ten_k_window_catalog() -> crate::provider_router::TestConfigDir {
+        let cfg = crate::provider_router::TestConfigDir::new();
+        let mut list = crate::provider_router::default_providers_list();
+        let models = &mut list.iter_mut().find(|p| p.name == "anthropic").unwrap().models;
+        for id in ["claude-opus-5", "claude-mythos-5-1", "claude-mythos-5-2"] {
+            let mut m = models[0].clone();
+            m.id = id.into();
+            models.push(m);
+        }
+        models.iter_mut().for_each(|m| m.max_context = 10_000);
+        crate::provider_router::write_providers(&list).unwrap();
+        cfg
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(pricing_catalog)]
+    async fn a_resumed_conversation_goes_on_without_thinking_where_the_model_would_refuse_it() {
+        // Isolated catalog: never the owner's ~/.octopush/providers.json.
+        let _cfg = crate::provider_router::TestConfigDir::new();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "fn main() {}\n").unwrap();
+        let seed = || {
+            let mut m = crate::orchestrator::agentic::user_messages("do it");
+            let r = thinking_round("old", "a.rs");
+            m.push(crate::providers::LlmMessage { role: LlmRole::Assistant, content: LlmContent::AssistantWithTools {
+                raw: r.raw_content, text: r.text, tool_uses: r.tool_uses,
+            } });
+            m.push(crate::providers::LlmMessage { role: LlmRole::User, content: LlmContent::ToolResults(vec![
+                crate::providers::LlmToolResult { tool_use_id: "old".into(), content: "fn main() {}".into(), is_error: false },
+            ]) });
+            m
+        };
+        let turns = || vec![thinking_round("new", "a.rs"), resp("done", vec![], LlmStopReason::EndTurn)];
+        for model in PRESERVED {
+            let bodies = recorded_loop(model, dir.path(), seed(), turns()).await;
+            assert!(sent_signatures(&bodies[0]).is_empty(), "{model}: {}", bodies[0]);
+            // Its tool call and result stay, and this loop's own thinking,
+            // whose context didn't change, still goes back.
+            assert_eq!(bodies[0]["messages"][1]["content"][0]["id"], "old", "{model}");
+            assert_eq!(sent_signatures(&bodies[1]), ["sig-new"], "{model}");
+        }
+        // A model without preserved thinking keeps the saved thinking.
+        let bodies = recorded_loop("claude-opus-5", dir.path(), seed(), turns()).await;
+        assert_eq!(sent_signatures(&bodies[1]), ["sig-old", "sig-new"]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(pricing_catalog)]
+    async fn compacting_an_older_result_drops_the_thinking_after_it_where_the_model_would_refuse_it() {
+        // Three 20K character reads cross the compaction threshold.
+        let _cfg = ten_k_window_catalog();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("big.txt"), "line of text\n".repeat(1_500)).unwrap();
+        let turns = || vec![
+            thinking_round("t1", "big.txt"), thinking_round("t2", "big.txt"), thinking_round("t3", "big.txt"),
+            resp("done", vec![], LlmStopReason::EndTurn),
+        ];
+        let seed = || crate::orchestrator::agentic::user_messages("do it");
+        let compacted = |b: &Value| b.to_string().contains("older tool output compacted");
+        for model in PRESERVED {
+            let bodies = recorded_loop(model, dir.path(), seed(), turns()).await;
+            // Until something changes, the thinking goes back as it came.
+            assert_eq!(sent_signatures(&bodies[1]), ["sig-t1"], "{model}");
+            let first = bodies.iter().position(compacted).unwrap_or_else(|| panic!("{model}: nothing was compacted"));
+            assert!(sent_signatures(&bodies[first]).is_empty(), "{model}: {}", bodies[first]);
+        }
+        let bodies = recorded_loop("claude-opus-5", dir.path(), seed(), turns()).await;
+        let first = bodies.iter().position(compacted).expect("compacted");
+        assert_eq!(sent_signatures(&bodies[first]).len(), first, "every round's thinking stays");
+    }
+
+    /// Compaction starts at 70% of the window and stops at 50%, so it leaves
+    /// room for the next rounds: it doesn't come back on the very next one,
+    /// and what those rounds think goes back to the model. Only the oldest
+    /// thinking is ever missing from a request, never a block in the middle.
+    #[tokio::test]
+    #[serial_test::serial(pricing_catalog)]
+    async fn compaction_leaves_room_for_the_rounds_after_it() {
+        let _cfg = ten_k_window_catalog();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mid.txt"), "line of text\n".repeat(300)).unwrap();
+        for (model, preserved) in [("claude-opus-5-6", true), ("claude-opus-5", false)] {
+            let ids: Vec<String> = (1..=14).map(|i| format!("t{i:02}")).collect();
+            let mut turns: Vec<LlmResponse> = ids.iter().map(|id| thinking_round(id, "mid.txt")).collect();
+            turns.push(resp("done", vec![], LlmStopReason::EndTurn));
+            let bodies = recorded_loop(model, dir.path(), crate::orchestrator::agentic::user_messages("do it"), turns).await;
+            let shortened: Vec<usize> = bodies.iter().map(|b| b.to_string().matches("older tool output compacted").count()).collect();
+            let rounds: Vec<usize> = (1..shortened.len()).filter(|&i| shortened[i] > shortened[i - 1]).collect();
+            assert!(rounds.len() >= 2, "{model}: {shortened:?}");
+            assert!(rounds.windows(2).all(|w| w[1] > w[0] + 1), "{model}: compacted in a row, {shortened:?}");
+            let mut from = 0;
+            for (i, body) in bodies.iter().enumerate() {
+                if preserved && rounds.contains(&i) {
+                    from = i;
+                }
+                let want: Vec<String> = ids[from..i].iter().map(|id| format!("sig-{id}")).collect();
+                assert_eq!(sent_signatures(body), want, "{model}, request {i}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn agentic_loop_exhaustion_forces_a_toolless_close() {
         let dir = tempfile::tempdir().unwrap();
@@ -22645,7 +22841,7 @@ mod pricing_table_tests {
     }
 
     #[test]
-    fn fast_mode_prices_opus_5_5_5_4_8_and_fable_mythos_5_2_at_twice_standard_and_nothing_else() {
+    fn fast_mode_prices_opus_5_6_5_5_5_4_8_and_fable_mythos_5_2_at_twice_standard_and_nothing_else() {
         use crate::token_engine::{fast_prices, is_fast, prices_at_speed, usage_speed};
         let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
         // Fast-mode docs (2026-11-03): $10/$50 per MTok, cache multipliers on top.
@@ -22669,9 +22865,13 @@ mod pricing_table_tests {
             assert!(near(fast.cache_creation_per_m, 20.0) && near(fast.cache_read_per_m, 0.40), "{model}: {fast:?}");
             assert!(near(fast.cache_creation_1h_per_m, 32.0), "{model}: {fast:?}");
         }
-        // Opus 5.5 (pricing page's fast-mode table, 2026-12-04): $8/$40, 2× its
-        // $4/$20, cache multipliers on top — whatever the id's spelling.
+        // Opus 5.5 (pricing page's fast-mode table, 2026-12-04) and Opus 5.6
+        // (the same table, 2026-12-23): $8/$40, 2× their $4/$20, cache
+        // multipliers on top — whatever the id's spelling.
         for model in [
+            "claude-opus-5-6",
+            "anthropic/claude-opus-5.6",
+            "global.anthropic.claude-opus-5-6",
             "claude-opus-5-5",
             "claude-opus-5.5",
             "anthropic/claude-opus-5.5",
@@ -22689,7 +22889,7 @@ mod pricing_table_tests {
         edited.input_per_m = 3.0;
         assert!(near(fast_prices("claude-opus-5", edited).unwrap().input_per_m, 6.0));
         // Any other model in fast mode is unpriced — never the standard rate.
-        for model in ["claude-opus-4-7", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1", "gpt-4o"] {
+        for model in ["claude-opus-4-7", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1", "gpt-4o"] {
             let base = builtin_prices(model);
             assert!(base.is_some(), "{model}");
             assert_eq!(fast_prices(model, base.unwrap()), None, "{model}");
@@ -22909,6 +23109,38 @@ mod pricing_table_tests {
         let catalog = crate::provider_router::builtin_providers();
         assert!(catalog["anthropic"].models.iter().any(|m| m.id == "claude-fable-5-2"));
         assert!(!catalog.values().flat_map(|p| &p.models).any(|m| m.id.contains("mythos")));
+    }
+
+    #[test]
+    fn opus_5_6_and_sonnet_5_6_are_priced_in_every_spelling() {
+        // Pricing page, checked 2026-12-23: Opus 5.6 $4 in / $5 5m write / $8 1h
+        // write / $0.20 hit / $20 out; Sonnet 5.6 $2 / $2.50 / $4 / $0.10 / $10.
+        for (m, (input, write, write_1h, hit, output)) in [
+            ("claude-opus-5-6", (4.0, 5.0, 8.0, 0.20, 20.0)),
+            ("anthropic/claude-opus-5.6", (4.0, 5.0, 8.0, 0.20, 20.0)),
+            ("global.anthropic.claude-opus-5-6", (4.0, 5.0, 8.0, 0.20, 20.0)),
+            ("claude-opus-5-6-20261221", (4.0, 5.0, 8.0, 0.20, 20.0)),
+            ("claude-opus-5-6[1m]", (4.0, 5.0, 8.0, 0.20, 20.0)),
+            ("claude-sonnet-5-6", (2.0, 2.50, 4.0, 0.10, 10.0)),
+            ("anthropic/claude-sonnet-5.6", (2.0, 2.50, 4.0, 0.10, 10.0)),
+            ("us.anthropic.claude-sonnet-5-6-20261221-v1:0", (2.0, 2.50, 4.0, 0.10, 10.0)),
+            ("claude-sonnet-5-6-20261221", (2.0, 2.50, 4.0, 0.10, 10.0)),
+            ("claude-sonnet-5-6[1m]", (2.0, 2.50, 4.0, 0.10, 10.0)),
+        ] {
+            assert_prices(m, input, write, hit, output);
+            let p = builtin_prices(m).unwrap();
+            assert!((p.cache_creation_1h_per_m - write_1h).abs() < 1e-9, "{m}");
+            // No long-context surcharge.
+            assert_eq!(crate::token_engine::request_prices(m, p, 900_000), p, "{m}");
+            // US-only inference: 1.1× on every column.
+            let us = crate::token_engine::prices_at_geo(m, Some(p), Some("us")).unwrap();
+            for (a, b) in [
+                (us.input_per_m, input), (us.cache_creation_per_m, write), (us.cache_creation_1h_per_m, write_1h),
+                (us.cache_read_per_m, hit), (us.output_per_m, output),
+            ] {
+                assert!((a - b * 1.1).abs() < 1e-9, "{m}: {us:?}");
+            }
+        }
     }
 
     #[test]
@@ -31603,6 +31835,8 @@ mod ran_model_tests {
             ("sonnet", "claude-sonnet-5-5"),
             ("sonnet[1m]", "claude-sonnet-5-5"),
             ("opus", "claude-opus-5-5-20261001"),
+            ("opus", "claude-opus-5-6"),
+            ("sonnet", "claude-sonnet-5-6"),
             ("haiku", "claude-haiku-5-5"),
             ("fable", "claude-fable-5-2"),
             ("opusplan", "claude-sonnet-5-5"),
@@ -31627,6 +31861,7 @@ mod ran_model_tests {
             ("opus", "claude-sonnet-5-5"),
             ("sonnet", "claude-haiku-5-5"),
             ("claude-sonnet-5-5", "claude-sonnet-5"),
+            ("claude-opus-5-5", "claude-opus-5-6"),
             ("claude-fable-5-2", "claude-fable-5-1"),
             ("opusplan", "claude-haiku-5-5"),
         ] {
@@ -39335,9 +39570,9 @@ mod inference_geo_tests {
     #[test]
     fn the_multiplier_covers_claude_4_6_and_later_only() {
         for id in [
-            "claude-fable-5-2", "claude-fable-5-1", "claude-fable-5", "claude-mythos-5-2", "claude-opus-5-5",
-            "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-sonnet-5-5",
-            "claude-sonnet-5", "claude-sonnet-4-6", "claude-haiku-5-5",
+            "claude-fable-5-2", "claude-fable-5-1", "claude-fable-5", "claude-mythos-5-2", "claude-opus-5-6",
+            "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6",
+            "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-sonnet-5", "claude-sonnet-4-6", "claude-haiku-5-5",
         ] {
             assert_eq!(geo_multiplier(id, Some("us")), Some(1.1), "{id}");
             assert_eq!(geo_multiplier(id, Some("global")), Some(1.0), "{id}");

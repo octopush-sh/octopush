@@ -368,8 +368,12 @@ pub const CODEX_RECOMMENDED_FIXES: &[(&str, &str)] = &[
 
 /// Models a Claude Code CLI stage can only launch on a new enough CLI:
 /// (normalized model id, display name, oldest Claude Code that runs it). From
-/// the upstream model docs; matched on [`crate::token_engine::normalize_model_id`].
+/// the upstream model docs, and the Claude Code changelog for Opus 5.6 and
+/// Sonnet 5.6 (2.1.354 added both; checked 2026-12-23); matched on
+/// [`crate::token_engine::normalize_model_id`].
 pub const CLAUDE_MODEL_FLOORS: &[(&str, &str, &str)] = &[
+    ("claude-opus-5-6", "Opus 5.6", "2.1.354"),
+    ("claude-sonnet-5-6", "Sonnet 5.6", "2.1.354"),
     ("claude-fable-5-2", "Fable 5.2", "2.1.321"),
     ("claude-fable-5-1", "Fable 5.1", "2.1.257"),
 ];
@@ -2487,6 +2491,10 @@ mod tests {
 
     #[test]
     fn version_below_each_model_floor() {
+        for id in ["claude-opus-5-6", "anthropic/claude-opus-5.6", "claude-opus-5-6[1m]"] {
+            assert_eq!(claude_model_floor(id), Some(("Opus 5.6", "2.1.354")), "{id}");
+        }
+        assert_eq!(claude_model_floor("claude-sonnet-5-6"), Some(("Sonnet 5.6", "2.1.354")));
         assert_eq!(claude_model_floor("claude-fable-5-2"), Some(("Fable 5.2", "2.1.321")));
         assert_eq!(claude_model_floor("claude-fable-5-1"), Some(("Fable 5.1", "2.1.257")));
         assert!(version_below("2.1.320", "2.1.321") && !version_below("2.1.321", "2.1.321"));
@@ -2510,6 +2518,11 @@ mod tests {
         assert_eq!((older.label.as_str(), older.needs.as_str()), ("Fable 5.1", "2.1.257"));
         assert_eq!(model_floor_note(&models(&["claude-fable-5-1"]), Some("2.1.316")), None);
         assert_eq!(model_floor_note(&models(&["claude-fable-5-2"]), Some("2.1.321")), None);
+        let newest = model_floor_note(&models(&["claude-opus-5-6", "claude-fable-5-2"]), Some("2.1.316")).expect("5.6 too");
+        assert_eq!((newest.label.as_str(), newest.needs.as_str()), ("Opus 5.6", "2.1.354"));
+        assert_eq!(model_floor_note(&models(&["claude-opus-5-6", "claude-sonnet-5-6"]), Some("2.1.354")), None);
+        // An alias runs on whatever the installed CLI knows: no floor.
+        assert_eq!(model_floor_note(&models(&["opus", "sonnet"]), Some("2.1.316")), None);
         assert_eq!(model_floor_note(&models(&["claude-opus-5-5"]), Some("2.1.100")), None);
         assert_eq!(model_floor_note(&models(&["claude-fable-5-2"]), None), None, "the CLI isn't found: no line");
         assert_eq!(model_floor_note(&[], Some("2.1.100")), None);

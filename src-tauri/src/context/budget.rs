@@ -13,7 +13,7 @@
 //!
 //! Sub-agents and Direct stages keep `orchestrator::agentic::compact_history`
 //! until B8. The guard shares its size measure (`message_chars`), its soft
-//! threshold and its assumed window.
+//! threshold, its target and its assumed window.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -23,8 +23,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
-use crate::orchestrator::agentic::{message_chars, CONTEXT_FILL_RATIO_PCT, DEFAULT_CONTEXT_TOKENS};
-use crate::providers::{Effort, LlmBlock, LlmContent, LlmMessage, LlmResponse, LlmTool};
+use crate::orchestrator::agentic::{message_chars, CONTEXT_FILL_RATIO_PCT, CONTEXT_TARGET_PCT, DEFAULT_CONTEXT_TOKENS};
+use crate::providers::{forget_thinking, Effort, LlmBlock, LlmContent, LlmMessage, LlmResponse, LlmTool};
 
 /// The window (tokens) assumed for a model the catalog doesn't list: low,
 /// since small local models are the ones an overgrown history stops.
@@ -35,7 +35,7 @@ pub const SOFT_PCT: u64 = CONTEXT_FILL_RATIO_PCT as u64;
 pub const HARD_PCT: u64 = 90;
 /// Stubbing stops at this share (%), well under the soft threshold, so the
 /// prompt-cache rewrite a stub costs happens now and then, not every round.
-pub const TARGET_PCT: u64 = 50;
+pub const TARGET_PCT: u64 = CONTEXT_TARGET_PCT as u64;
 /// Characters per token in the estimate, before calibration.
 pub const CHARS_PER_TOKEN: f64 = 3.5;
 /// What one image counts (tokens). Its cost follows the picture's size, not
@@ -99,6 +99,10 @@ pub struct ContextBudget {
     pub assumed: bool,
     /// The model id names its window (`[1m]`): it is never lowered.
     pub fixed_window: bool,
+    /// The model takes a thinking block back only after the context it was
+    /// written in ([`crate::providers::preserves_thinking`]): the first stub
+    /// takes every thinking block out of the request with it.
+    pub preserves_thinking: bool,
     /// The output the request asks for, kept free of the prompt.
     pub reserve: u64,
     /// The output cap asked for, before the clamp to half the window.
@@ -112,12 +116,15 @@ impl ContextBudget {
     pub fn for_model(window: Option<u64>, max_tokens: u32, effort: Option<Effort>) -> Self {
         let known = window.filter(|w| *w > 0);
         let asked = if max_tokens > 0 { max_tokens } else { crate::orchestrator::agentic::max_tokens_for(effort) };
-        Self { window: 0, assumed: known.is_none(), fixed_window: false, reserve: 0, asked: u64::from(asked) }
+        Self { window: 0, assumed: known.is_none(), fixed_window: false, preserves_thinking: false, reserve: 0, asked: u64::from(asked) }
             .with_window(known.unwrap_or(DEFAULT_WINDOW_TOKENS))
     }
 
     /// The same budget on a window the model id names, never lowered.
     pub fn with_fixed_window(self) -> Self { Self { fixed_window: true, ..self } }
+
+    /// The same budget on a model with preserved thinking.
+    pub fn with_preserved_thinking(self) -> Self { Self { preserves_thinking: true, ..self } }
 
     /// The same request on another window. The reserve never takes more
     /// than half of it, so a small local window still leaves room to talk.
@@ -263,7 +270,10 @@ impl ContextGuard {
     /// and a whole round at a time, until the estimate is at most `target`.
     /// A round is an assistant turn with tool calls and the results up to the
     /// next one. Assistant turns are never edited, so signed thinking goes
-    /// out as it came, and every tool_use keeps its result.
+    /// out as it came, and every tool_use keeps its result; except on a model
+    /// with preserved thinking, which can refuse a thinking block whose
+    /// earlier messages changed: there the first stub takes the thinking out
+    /// of every turn ([`forget_thinking`]).
     /// Returns the stubbed results' tool_use ids. A stub is under
     /// `STUB_MIN_CHARS`, so a result is stubbed at most once.
     fn stub_to(&self, messages: &mut [LlmMessage], fixed_chars: usize, rows: &HashMap<String, i64>, target: u64, keep: usize) -> Vec<String> {
@@ -283,6 +293,9 @@ impl ContextGuard {
                         stubbed.push(r.tool_use_id.clone());
                     }
                 }
+            }
+            if self.budget.preserves_thinking && !stubbed.is_empty() {
+                forget_thinking(messages);
             }
         }
         stubbed
@@ -531,6 +544,53 @@ mod tests {
     fn rows(n: i64) -> HashMap<String, i64> { (1..=n).map(|i| (format!("t{i}"), 100 + i)).collect() }
     fn provider_error(kind: ProviderErrorKind, message: &str) -> AppError {
         AppError::Provider { kind, retry_after: None, message: message.into() }
+    }
+
+    /// Which assistant turns still carry their signed thinking.
+    fn thinks(messages: &[LlmMessage]) -> Vec<bool> {
+        messages
+            .iter()
+            .filter_map(|m| match &m.content {
+                LlmContent::AssistantWithTools { raw, .. } => Some(raw.iter().any(|b| b["type"] == "thinking")),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// On a model with preserved thinking a stub takes every thinking block
+    /// out with it, at the boundary and on the overflow retry; the tool calls
+    /// stay. Nothing stubbed, or any other model: the thinking stays.
+    #[test]
+    fn a_stub_drops_the_thinking_only_where_the_model_binds_it() {
+        let conversation = |n: usize| {
+            let mut m = vec![user("fix the build")];
+            for i in 1..=n {
+                m.extend(round(&[format!("t{i}").as_str()], &[9_000], true));
+            }
+            m
+        };
+        let plain = ContextBudget::for_model(Some(20_000), 2_000, None);
+        for (budget, kept) in [(plain, true), (plain.with_preserved_thinking(), false)] {
+            let guard = ContextGuard::new(budget, Learned::default());
+            let mut small = conversation(3);
+            assert_eq!(guard.before_round(&mut small, 0, &rows(5)), None);
+            assert_eq!(thinks(&small), [true; 3], "nothing changed");
+            let mut messages = conversation(5);
+            let s = guard.before_round(&mut messages, 0, &rows(5)).expect("past the soft threshold");
+            assert!(s.results > 0);
+            assert_eq!(thinks(&messages), [kept; 5]);
+            for m in &messages {
+                if let LlmContent::AssistantWithTools { raw, tool_uses, .. } = &m.content {
+                    assert_eq!(raw.last().unwrap()["id"], tool_uses[0].id.as_str(), "the call stays");
+                }
+            }
+            let mut guard = ContextGuard::new(budget, Learned::default());
+            let mut refused = conversation(3);
+            guard.sent(0, &refused);
+            let e = provider_error(ProviderErrorKind::BadRequest, "prompt is too long: 210000 tokens > 200000 maximum");
+            assert!(guard.after_failure(&e, &mut refused, 0, &rows(3)).retry.is_some());
+            assert_eq!(thinks(&refused), [kept; 3]);
+        }
     }
 
     #[test]

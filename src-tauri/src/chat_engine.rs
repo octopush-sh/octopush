@@ -179,6 +179,21 @@ fn director_request(request: &ChatRequest, system: &str, messages: &[LlmMessage]
     }
 }
 
+/// The context budget of a turn's requests, on the catalog's `window` for the
+/// model.
+fn turn_budget(request: &ChatRequest, window: Option<u64>) -> budget::ContextBudget {
+    let mut b = budget::ContextBudget::for_model(window, turn_max_tokens(request), request.effort);
+    // An id that names its window (`[1m]`) is never lowered.
+    if crate::orchestrator::cli_runner::has_1m_suffix(&request.model) {
+        b = b.with_fixed_window();
+    }
+    // Stubbing an earlier result voids the thinking after it on these models.
+    if crate::providers::preserves_thinking(&request.model) {
+        b = b.with_preserved_thinking();
+    }
+    b
+}
+
 /// v2: keep each result the context guard just stubbed on its row
 /// (`set_chat_tool_stub`), so later turns replay the stubbed request byte
 /// for byte instead of re-sending the whole result.
@@ -6747,15 +6762,7 @@ impl ChatEngine {
         // Every request of the turn stays inside the model's window
         // (`context::budget`); system prompt and tools are fixed for the turn.
         let fixed_chars = budget::fixed_chars(&system_prompt, &tools);
-        let mut model_budget = budget::ContextBudget::for_model(
-            crate::orchestrator::cli_runner::api_context_window(&request.model),
-            turn_max_tokens(&request),
-            request.effort,
-        );
-        // An id that names its window (`[1m]`) is never lowered.
-        if crate::orchestrator::cli_runner::has_1m_suffix(&request.model) {
-            model_budget = model_budget.with_fixed_window();
-        }
+        let model_budget = turn_budget(&request, crate::orchestrator::cli_runner::api_context_window(&request.model));
         let mut context_guard = budget::ContextGuard::new(model_budget, budget::load_learned(&self.db.lock(), &request.model));
         // Each ask's images back on its turn (#1159), byte-stable inside the
         // cached prefix. The ask being answered always carries its own; the
@@ -9162,8 +9169,8 @@ mod tests {
         use crate::providers::{anthropic, openai_compat};
         let req = |model: &str, preset: Option<&str>| director_request(&chat_request_on(model, preset), "sys", &[], &[]);
         for m in [
-            "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-opus-4-5",
-            "claude-sonnet-5-5", "claude-sonnet-5", "claude-sonnet-4-6", "claude-sonnet-4-5", "claude-sonnet-4-0",
+            "claude-opus-5-6", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-opus-4-5",
+            "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-sonnet-5", "claude-sonnet-4-6", "claude-sonnet-4-5", "claude-sonnet-4-0",
             "claude-haiku-5-5", "claude-haiku-4-5", "claude-fable-5-2", "claude-fable-5", "claude-mythos-5-2",
             "claude-mythos-5", "claude-mythos-preview", "claude-3-5-sonnet-20241022", "some-unknown-model",
         ] {
@@ -9205,6 +9212,41 @@ mod tests {
             assert_eq!(openai_compat::build_request(&req(m, SWIFT))["reasoning_effort"], "none", "{m}");
             let b = openai_compat::build_responses_request(&req(m, SWIFT), "openai", base);
             assert_eq!(b["reasoning"]["effort"], "none", "{m}: {b}");
+        }
+    }
+
+    /// A Talk turn on Opus 5.6 or Sonnet 5.6: `thinking` is adaptive or left
+    /// out (`enabled`, `disabled` and `between_tools` are a 400), no sampling
+    /// field and no forced tool goes out, and the turn doesn't end on an
+    /// assistant prefill. Every level reaches the model as asked.
+    #[test]
+    fn talk_on_opus_5_6_and_sonnet_5_6_sends_nothing_they_refuse() {
+        use crate::providers::anthropic;
+        for model in ["claude-opus-5-6", "claude-sonnet-5-6", "anthropic/claude-opus-5.6", "claude-sonnet-5-6[1m]"] {
+            for (preset, thinking, effort) in
+                [(STANDARD, None, None), (SWIFT, None, Some("low")), (DEEP, Some("adaptive"), Some("max"))]
+            {
+                let body = anthropic::build_request(&director_request(
+                    &chat_request_on(model, preset),
+                    "sys",
+                    &[LlmMessage { role: LlmRole::User, content: LlmContent::Text("hi".into()) }],
+                    &build_llm_tools(),
+                ));
+                assert_eq!(body["thinking"]["type"].as_str(), thinking, "{model}: {body}");
+                assert_eq!(body["output_config"]["effort"].as_str(), effort, "{model}: {body}");
+                for field in ["temperature", "top_p", "top_k", "tool_choice"] {
+                    assert!(body.get(field).is_none(), "{model}: {field}");
+                }
+                assert_eq!(body["messages"].as_array().unwrap().last().unwrap()["role"], "user", "{model}");
+            }
+        }
+        // The guard knows a stub voids their thinking, and the thinking of
+        // every other model that preserves it.
+        for (model, preserved) in [
+            ("claude-opus-5-6", true), ("claude-sonnet-5-6[1m]", true), ("claude-opus-5-5", true),
+            ("anthropic/claude-haiku-5.5", true), ("claude-fable-5-1", true), ("claude-opus-5", false),
+        ] {
+            assert_eq!(turn_budget(&chat_request_on(model, DEEP), Some(1_000_000)).preserves_thinking, preserved, "{model}");
         }
     }
 
