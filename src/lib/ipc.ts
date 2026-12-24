@@ -3101,11 +3101,18 @@ export interface ModelRetirement {
   model: string;
   /** Display name, e.g. "Sonnet 4.5". */
   label: string;
+  /** Where the id is served, read from its shape: the date is that platform's. */
+  platform: ModelPlatform;
   /** `YYYY-MM-DD`; requests fail after this day. */
   retires: string;
-  replacement: string;
-  replacementLabel: string;
+  /** Null on a partner platform: Octopush never offers a first-party model
+   *  there, so the user picks one on the same platform. */
+  replacement: string | null;
+  replacementLabel: string | null;
 }
+
+/** `token_engine::ModelPlatform`. */
+export type ModelPlatform = "firstParty" | "bedrock" | "vertex";
 
 /** Result of a one-click "Connect to Claude Code". */
 export interface McpConnectResult {

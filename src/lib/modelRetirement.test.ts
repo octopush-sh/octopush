@@ -7,11 +7,22 @@ vi.mock("./ipc", () => ({ ipc: ipcMock }));
 const {
   crewModels, crewRetirements, daysUntilRetirement, libraryModels, loadModelRetirements, readinessRetirementCheck,
   resetModelRetirementCache, retirementDay, retirementLine, retirementPhase, routineOverrides, routineRetirement,
-  routineRetirementFix,
+  routineRetirementFix, blockingRetirement, retiredStageCause, samePlatformAsk,
 } = await import("./modelRetirement");
 
 const sonnet45 = (model = "claude-sonnet-4-5"): ModelRetirement => ({
-  model, label: "Sonnet 4.5", retires: "2026-11-30", replacement: "claude-sonnet-5-5", replacementLabel: "Sonnet 5.5",
+  model, label: "Sonnet 4.5", platform: "firstParty", retires: "2026-11-30", replacement: "claude-sonnet-5-5", replacementLabel: "Sonnet 5.5",
+});
+
+// Opus 4.1 on the partner platforms (Claude Code 2.1.353's changelog): no
+// first-party replacement is ever offered.
+const BEDROCK_OPUS_41 = "us.anthropic.claude-opus-4-1-20250805-v1:0";
+const VERTEX_OPUS_41 = "claude-opus-4-1@20250805";
+const opus41Bedrock = (model = BEDROCK_OPUS_41): ModelRetirement => ({
+  model, label: "Opus 4.1", platform: "bedrock", retires: "2027-01-08", replacement: null, replacementLabel: null,
+});
+const opus41Vertex = (model = VERTEX_OPUS_41): ModelRetirement => ({
+  model, label: "Opus 4.1", platform: "vertex", retires: "2026-09-14", replacement: null, replacementLabel: null,
 });
 
 const at = (iso: string) => new Date(iso);
@@ -189,6 +200,71 @@ describe("the Readiness row", () => {
     expect(readinessRetirementCheck(pipelines, [], [sonnet45()], at("2026-12-02T00:00:00Z"))?.status).toBe("fail");
     expect(readinessRetirementCheck([pipelines[1]], [], [sonnet45()], at("2026-11-14T00:00:00Z"))).toBeNull();
     expect(readinessRetirementCheck(pipelines, [], [], at("2026-11-14T00:00:00Z"))).toBeNull();
+  });
+});
+
+describe("Opus 4.1 on Bedrock and Vertex", () => {
+  const now = at("2026-12-24T00:00:00Z");
+  const table = [opus41Bedrock(), opus41Vertex()];
+
+  it("names the platform: Bedrock ahead of its day, Vertex already past it", () => {
+    expect(retirementLine(opus41Bedrock(), { kind: "soon", daysLeft: 15 }, now, "a stage on it"))
+      .toBe("Opus 4.1 retires on Bedrock on Jan 8, 2027, so a stage on it will fail from then on.");
+    expect(retirementLine(opus41Vertex(), { kind: "retired" }, now, "this routine"))
+      .toBe("Opus 4.1 retired on Vertex on Sep 14, so this routine will fail.");
+  });
+
+  it("keeps the two platforms apart in a crew that mixes them, retired first", () => {
+    const notices = crewRetirements([stage(0, BEDROCK_OPUS_41), stage(1, VERTEX_OPUS_41), stage(2, "claude-sonnet-5-5")], table, now);
+    expect(notices.map((n) => [n.retirement.platform, n.phase.kind, n.ids])).toEqual([
+      ["vertex", "retired", [VERTEX_OPUS_41]],
+      ["bedrock", "soon", [BEDROCK_OPUS_41]],
+    ]);
+  });
+
+  it("only a partner model past its date holds Begin back", () => {
+    expect(blockingRetirement(crewRetirements([stage(0, VERTEX_OPUS_41)], table, now))?.retirement.platform).toBe("vertex");
+    expect(blockingRetirement(crewRetirements([stage(0, BEDROCK_OPUS_41)], table, now))).toBeNull();
+    expect(blockingRetirement(crewRetirements([stage(0, BEDROCK_OPUS_41)], table, at("2027-01-09T00:00:00Z")))).not.toBeNull();
+    // A first-party id may name a gateway's model, which keeps its own schedule.
+    expect(blockingRetirement(crewRetirements([stage(0, "claude-sonnet-4-5")], [sonnet45()], at("2026-12-02T00:00:00Z")))).toBeNull();
+  });
+
+  it("asks for a model on the same platform, never a first-party swap", () => {
+    expect(samePlatformAsk(opus41Vertex(), "that stage")).toBe(
+      "Pick another model on Vertex for that stage in the crew builder; Octopush won't move it to another provider.",
+    );
+    const n = routineRetirement(routine("Nightly", "a"), [crew("a", "Relay", [stage(0, BEDROCK_OPUS_41)])], table, now)!;
+    expect(routineRetirementFix(n)).toBe(
+      "Pick another model on Bedrock for this routine's crew, Relay, in the crew builder; Octopush won't move it to another provider.",
+    );
+    const builtin = routineRetirement(routine("Nightly", "f"), [crew("f", "Feature Factory", [stage(0, VERTEX_OPUS_41)], true)], table, now)!;
+    expect(routineRetirementFix(builtin)).toBe(
+      "Feature Factory is a built-in crew: save a copy on another model on Vertex, and edit this routine to use the copy.",
+    );
+    for (const fix of [routineRetirementFix(n), routineRetirementFix(builtin)]) expect(fix).not.toMatch(/Switch|Sonnet|Opus 5/);
+  });
+
+  it("the Readiness row names the platform and fails for Vertex", () => {
+    const row = readinessRetirementCheck([crew("a", "Relay", [stage(0, VERTEX_OPUS_41)]), crew("b", "Scout", [stage(0, BEDROCK_OPUS_41)])], [], table, now);
+    expect(row).toMatchObject({ status: "fail", value: "Opus 4.1 on Vertex · retired Sep 14" });
+    expect(row?.fix).toBe(
+      "Opus 4.1 retired on Vertex on Sep 14, so 1 crew on it will fail. Relay. Pick another model on Vertex for its stages in the crew builder; Octopush won't move it to another provider. 1 more model also retires.",
+    );
+  });
+
+  it("a failed stage on a retired model says why", () => {
+    const failed = { agentModel: VERTEX_OPUS_41, escalateModel: null, escalated: false, error: "API Error: 404 model not found" };
+    expect(retiredStageCause(failed, table, now)).toEqual({
+      title: "ran on Opus 4.1, which retired on Vertex on Sep 14",
+      remedy:
+        "Vertex refuses requests to it, so a retry fails the same way. Abort this run, pick another model on Vertex for this stage in the crew builder, and begin it again. Octopush won't move it to another provider.",
+    });
+    // Not yet retired, a named halt, or an attempt on another model: not the cause.
+    expect(retiredStageCause({ ...failed, agentModel: BEDROCK_OPUS_41 }, table, now)).toBeNull();
+    expect(retiredStageCause({ ...failed, error: "x\n(halt: sign_in_expired)" }, table, now)).toBeNull();
+    expect(retiredStageCause({ ...failed, agentModel: "claude-opus-5-5", escalateModel: VERTEX_OPUS_41 }, table, now)).toBeNull();
+    expect(retiredStageCause({ ...failed, agentModel: "claude-opus-5-5", escalateModel: VERTEX_OPUS_41, escalated: true }, table, now)).not.toBeNull();
   });
 });
 

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { PipelineWithStages } from "../../lib/ipc";
-import { crewModels, crewRetirements, retirementLine } from "../../lib/modelRetirement";
+import { blockingRetirement, crewModels, crewRetirements, retirementLine, samePlatformAsk } from "../../lib/modelRetirement";
 import { switchedDraft } from "../../lib/supersededModels";
 import { useModelRetirements } from "../../hooks/useModelRetirements";
 import { usePipelineStore } from "../../stores/pipelineStore";
@@ -16,7 +16,9 @@ interface Props {
 
 /** The launcher foot's line for a crew on a model with a published retirement
  *  date: amber in its last 30 days, rouge after. "Switch to Sonnet 5.5" asks
- *  first, then edits only this crew; it never runs on its own. */
+ *  first, then edits only this crew; it never runs on its own. A model on
+ *  Bedrock or Vertex gets no switch: the line asks for a model on the same
+ *  platform, and past its date the launcher holds Begin back. */
 export function RetiringModelLine({ pipeline, overrides, onSwitched }: Props) {
   const table = useModelRetirements(crewModels(pipeline.stages, overrides));
   const save = usePipelineStore((s) => s.save);
@@ -31,12 +33,16 @@ export function RetiringModelLine({ pipeline, overrides, onSwitched }: Props) {
   const savedIds = ids.filter((id) => crewModels(pipeline.stages).includes(id));
   const subject = stages === 1 ? "a stage on it" : `${stages} stages on it`;
   const retired = phase.kind === "retired";
+  // A partner-platform model has no switch: the user picks one there.
+  const replacement = retirement.replacement;
+  const blocks = blockingRetirement([notice]) !== null;
 
   const switchCrew = async () => {
+    if (!replacement) return;
     setSaving(true);
     try {
-      const id = await save(switchedDraft(pipeline, savedIds, retirement.replacement));
-      onSwitched(id, ids, retirement.replacement);
+      const id = await save(switchedDraft(pipeline, savedIds, replacement));
+      onSwitched(id, ids, replacement);
       setConfirming(false);
     } catch (e) {
       pushToast({
@@ -57,14 +63,19 @@ export function RetiringModelLine({ pipeline, overrides, onSwitched }: Props) {
       className="octo-rise-in mt-3 flex flex-wrap items-baseline gap-x-3 gap-y-1"
     >
       <span
-        title="The provider refuses requests to a model after its retirement date. The run can still begin."
+        title={`The provider refuses requests to a model after its retirement date. ${blocks ? "The run can't begin until no stage uses it." : "The run can still begin."}`}
         className={`octo-tabular font-mono text-[11px] ${retired ? "text-octo-rouge" : "text-octo-warning"}`}
       >
         {confirming
           ? `Every stage of this crew on ${retirement.label}, escalations included, moves to ${retirement.replacementLabel}.`
           : retirementLine(retirement, phase, now, subject)}
       </span>
-      {savedIds.length > 0 && (
+      {!replacement && (
+        <span data-testid="launcher-model-retirement-ask" className="w-full text-[12px] leading-[1.5] text-octo-sage">
+          {samePlatformAsk(retirement, stages === 1 ? "that stage" : "those stages")}
+        </span>
+      )}
+      {replacement && savedIds.length > 0 && (
         <span key={confirming ? "confirm" : "offer"} className="octo-fade-in ml-auto flex shrink-0 items-baseline gap-3">
           {confirming ? (
             <>

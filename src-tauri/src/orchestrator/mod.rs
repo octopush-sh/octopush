@@ -1240,6 +1240,15 @@ impl Orchestrator {
         {
             return Ok(false);
         }
+        // Codex isn't signed in: a stronger model (or another CLI) is not what
+        // the halt promises. The director runs `codex login`, then re-runs.
+        if fresh
+            .error
+            .as_deref()
+            .is_some_and(crate::orchestrator::cli_runner::is_codex_signed_out)
+        {
+            return Ok(false);
+        }
         // Already used its one escalation ⇒ halt (a second failure at the
         // strong tier is a real halt, not another escalation).
         if fresh.escalated {
