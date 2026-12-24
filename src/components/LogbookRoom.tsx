@@ -6,6 +6,8 @@ import { Button } from "./controls/Button";
 import { SEGMENT_TRAY, segmentClass } from "./controls/SegmentedControl";
 import { OctoMark } from "./icons/OctoMark";
 import { MidTruncate } from "./primitives/MidTruncate";
+import { StatusLine } from "./StatusLine";
+import { errorText, reportTime, statusReport } from "../lib/statusReport";
 import { ipc } from "../lib/ipc";
 import { isUpgradeRequired } from "../lib/upgradeError";
 import { useUpgradeStore } from "../stores/upgradeStore";
@@ -80,7 +82,7 @@ export function LogbookRoom({ open, onClose, project }: Props) {
         if (cancelled) return;
         const up = isUpgradeRequired(e);
         if (up) showUpgrade(up);
-        else setError(String(e).split("\n")[0]);
+        else setError(errorText(e));
         setRows(null);
         setLoading(false);
       });
@@ -192,7 +194,13 @@ export function LogbookRoom({ open, onClose, project }: Props) {
             <div aria-hidden className="h-2.5 w-[72%] rounded-[5px] bg-octo-panel-2" />
           </div>
         ) : error ? (
-          <p className="mt-10 text-center text-[13px] text-octo-sage octo-fade-in">{error}</p>
+          <StatusLine
+            text={error}
+            lines={4}
+            copy={() => statusReport(error, [["Where", "Logbook"], ["Time", reportTime(Date.now())]])}
+            box="octo-fade-in mt-10 justify-center"
+            className="text-[13px] leading-[1.5] text-octo-sage"
+          />
         ) : !hasRows ? (
           <div className="mt-16 flex flex-col items-center gap-2 octo-fade-in">
             <OctoMark size={40} />

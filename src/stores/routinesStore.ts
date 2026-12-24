@@ -4,6 +4,7 @@ import { pushToast } from "../components/Toasts";
 import { CLAUDE_LOGIN_COMMAND } from "../lib/claudeLogin";
 import { isUpgradeRequired } from "../lib/upgradeError";
 import { useUpgradeStore } from "./upgradeStore";
+import { errorText, firstLineOf } from "../lib/statusReport";
 
 /** Routines (scheduled crews). CRUD over the backend; a refusal that carries an
  *  entitlement error surfaces the upgrade sheet rather than a raw toast. */
@@ -33,7 +34,7 @@ function handleError(e: unknown, fallbackTitle: string): boolean {
     useUpgradeStore.getState().show(upgrade);
     return true;
   }
-  pushToast({ level: "error", title: fallbackTitle, body: String(e).split("\n")[0] });
+  pushToast({ level: "error", title: fallbackTitle, body: errorText(e) });
   return false;
 }
 
@@ -67,7 +68,7 @@ export const useRoutinesStore = create<RoutinesState>((set, get) => ({
       const routines = await ipc.listRoutines();
       set({ routines, loaded: true });
     } catch (e) {
-      pushToast({ level: "error", title: "Couldn't load routines", body: String(e).split("\n")[0] });
+      pushToast({ level: "error", title: "Couldn't load routines", body: errorText(e) });
     } finally {
       set({ loading: false });
     }
@@ -103,7 +104,7 @@ export const useRoutinesStore = create<RoutinesState>((set, get) => ({
       await ipc.deleteRoutine(id);
     } catch (e) {
       set({ routines: prev });
-      pushToast({ level: "error", title: "Couldn't delete the routine", body: String(e).split("\n")[0] });
+      pushToast({ level: "error", title: "Couldn't delete the routine", body: errorText(e) });
     }
   },
 
@@ -132,17 +133,22 @@ export const useRoutinesStore = create<RoutinesState>((set, get) => ({
       .catch(() => null);
     try {
       const outcome = await ipc.runRoutineNow(id);
+      // Its first line goes in the toast's sentence; what a failed command
+      // printed follows it, for the toast to open and copy (#1898).
+      const reason = firstLineOf(outcome.reason ?? "");
+      const more = outcome.reason?.trim() !== reason ? outcome.reason : undefined;
       if (outcome.outcome === "dispatched") {
         pushToast({ level: "success", title: "Routine dispatched", body: "The crew is on it — follow along in Mission Control." });
       } else if (outcome.skip === "setup_failed") {
         // A real failure, not an empty window: its own toast.
-        const detail = outcome.reason?.replace(/^setup failed:\s*/, "");
+        const why = reason.replace(/^setup failed:\s*/, "");
         pushToast({
           level: "error",
           title: "Setup failed",
-          body: detail
-            ? `The project's setup script failed in the fresh workspace, so no crew ran (${detail}).`
+          body: why
+            ? `The project's setup script failed in the fresh workspace, so no crew ran (${why}).`
             : "The project's setup script failed in the fresh workspace, so no crew ran.",
+          detail: more,
           timeout: 10000,
         });
       } else if (outcome.skip === "sign_in_expired") {
@@ -159,7 +165,7 @@ export const useRoutinesStore = create<RoutinesState>((set, get) => ({
         pushToast({
           level: "info",
           title: "Already firing",
-          body: `Nothing new was started${outcome.reason ? `: ${outcome.reason}` : ""}.`,
+          body: `Nothing new was started${reason ? `: ${reason}` : ""}.`,
         });
       } else {
         // Honest skip: show exactly why (condition not met/error, workspace
@@ -167,9 +173,10 @@ export const useRoutinesStore = create<RoutinesState>((set, get) => ({
         pushToast({
           level: "info",
           title: "Nothing to run",
-          body: outcome.reason
-            ? `The window was skipped — ${outcome.reason}.`
+          body: reason
+            ? `The window was skipped — ${reason}.`
             : "The window was skipped — its workspace is busy, or a previous run is still going.",
+          detail: more,
         });
       }
       await get().load();

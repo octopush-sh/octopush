@@ -39,6 +39,8 @@ import { useProvidersStore } from "../stores/providersStore";
 import { tourId } from "../lib/tour/ids";
 import { UnattendedReadiness, type LaunchFact } from "./UnattendedReadiness";
 import { RichPromptTextarea } from "./direct/RichPromptTextarea";
+import { StatusLine } from "./StatusLine";
+import { statusReport } from "../lib/statusReport";
 import { useMissionsStore } from "../stores/missionsStore";
 import {
   budgetUnenforceableNote,
@@ -1103,7 +1105,12 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                     {c.problem ? c.file : `${c.stageCount} ${c.stageCount === 1 ? "stage" : "stages"}`}
                   </span>
                   {c.problem ? (
-                    <span className="min-w-0 truncate font-mono text-[11px] text-octo-rouge" title={c.problem}>{c.problem}</span>
+                    <StatusLine
+                      text={c.problem}
+                      copy={() => statusReport(c.problem!, [["Crew", c.name], ["File", `.octopush/crews/${c.file}`]])}
+                      box="flex-1"
+                      className="font-mono text-[11px] text-octo-rouge"
+                    />
                   ) : (
                     <Button variant="quiet" onClick={() => void forkRepoCrew(c.file)} className="ml-auto">
                       Fork into my library

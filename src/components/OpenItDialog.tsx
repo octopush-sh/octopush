@@ -1,6 +1,9 @@
 import { tourId } from "../lib/tour/ids";
 import { useEffect, useRef, useState } from "react";
 import { ModalShell } from "./ModalShell";
+import { StatusLine } from "./StatusLine";
+import { workspaceReport } from "../lib/stageReport";
+import { errorText } from "../lib/statusReport";
 import { Button, FOCUS_RING, buttonClass } from "./controls/Button";
 import { DIALOG_ACTIONS, DIALOG_SHEET, DIALOG_TITLE } from "../lib/sheetStyles";
 import { ipc } from "../lib/ipc";
@@ -40,8 +43,8 @@ export const ANSWER_WAIT_MS = 90_000;
 /** How often the dialog looks for it. */
 export const POLL_MS = 1000;
 
-function firstLine(e: unknown): string {
-  return String(e).split("\n")[0] || "unknown error";
+function whatWentWrong(e: unknown): string {
+  return errorText(e) || "unknown error";
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -110,7 +113,7 @@ export function OpenItDialog({
     return ipc
       .runRecipes(workspaceId, threadId)
       .then((r) => alive.current && setReport(r))
-      .catch((e) => alive.current && setLoadError(firstLine(e)));
+      .catch((e) => alive.current && setLoadError(whatWentWrong(e)));
   };
 
   useEffect(() => {
@@ -170,7 +173,7 @@ export function OpenItDialog({
       try {
         await ipc.saveRunRecipe(workspaceId, recipe);
       } catch (e) {
-        setNote(`Couldn't save ${RUN_FILE}: ${firstLine(e)}`);
+        setNote(`Couldn't save ${RUN_FILE}: ${whatWentWrong(e)}`);
       }
     }
     let threadId: string | null = null;
@@ -189,7 +192,7 @@ export function OpenItDialog({
     try {
       outcome = await ipc.startRunRecipe(workspaceId, threadId, recipe);
     } catch (e) {
-      outcome = { outcome: "refused", message: firstLine(e) };
+      outcome = { outcome: "refused", message: whatWentWrong(e) };
     } finally {
       foreground.current = false;
     }
@@ -221,7 +224,7 @@ export function OpenItDialog({
       await ipc.stopBackgroundProcess(threadId, procId);
       if (alive.current) setLive({ state: "ended", why: "It was stopped." });
     } catch (e) {
-      if (alive.current) setNote(`Couldn't stop it: ${firstLine(e)}`);
+      if (alive.current) setNote(`Couldn't stop it: ${whatWentWrong(e)}`);
     }
   };
 
@@ -256,9 +259,14 @@ export function OpenItDialog({
           {title}
         </h2>
         {loadError && (
-          <p role="alert" className="octo-fade-in mt-3 text-[12.5px] text-octo-rouge">
-            {loadError}
-          </p>
+          <StatusLine
+            role="alert"
+            text={loadError}
+            lines={4}
+            copy={() => workspaceReport(loadError, workspaceId)}
+            box="octo-fade-in mt-3"
+            className="text-[12.5px] leading-[1.5] text-octo-rouge"
+          />
         )}
 
         {report?.expectedMismatch && (
@@ -441,6 +449,7 @@ export function OpenItDialog({
         )}
 
         <Result
+          workspaceId={workspaceId}
           outcome={outcome}
           live={live}
           onOpen={open}
@@ -456,9 +465,7 @@ export function OpenItDialog({
           </div>
         )}
         {note && (
-          <p role="status" className="octo-fade-in m-0 mt-3 text-[12px] text-octo-mute">
-            {note}
-          </p>
+          <StatusLine role="status" text={note} lines={4} box="octo-fade-in mt-3" className="text-[12px] leading-[1.5] text-octo-mute" />
         )}
 
         <div className={DIALOG_ACTIONS}>
@@ -477,12 +484,14 @@ export function OpenItDialog({
 }
 
 function Result({
+  workspaceId,
   outcome,
   live,
   onOpen,
   onStopServing,
   onStopStarted,
 }: {
+  workspaceId: string;
   outcome: RecipeOutcome | null;
   live: Live | null;
   onOpen: (url: string) => void;
@@ -492,9 +501,15 @@ function Result({
   if (!outcome) return null;
   if (outcome.outcome === "refused") {
     return (
-      <p role="alert" data-tour="open-it-result" className="octo-fade-in m-0 mt-4 text-[12.5px] leading-[1.5] text-octo-rouge">
-        {outcome.message}
-      </p>
+      <StatusLine
+        role="alert"
+        tour={tourId("open-it-result")}
+        text={outcome.message}
+        lines={4}
+        copy={() => workspaceReport(outcome.message, workspaceId)}
+        box="octo-fade-in mt-4"
+        className="text-[12.5px] leading-[1.5] text-octo-rouge"
+      />
     );
   }
   if (outcome.outcome === "serving") {

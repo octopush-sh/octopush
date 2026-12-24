@@ -78,6 +78,26 @@ beforeEach(() => {
   unpricedModelsMock.mockImplementation(async (models) => models.filter((m) => m.startsWith("gw/")));
 });
 
+describe("HistorySheet: what went wrong (#1898)", () => {
+  it("shows a stage's error and a failed call whole, and both can be selected", async () => {
+    const error = "npm error code ERESOLVE\nnpm error peer sample-widget";
+    const detail = "exit 1: a line longer than the sheet is wide";
+    const journal = [{ kind: "tool", tool: "Bash" }, { kind: "tool_result", ok: false, detail }, { kind: "tool_result", ok: true, detail: "ok, 3 files" }];
+    const run = mkRun("r9", "Halted run", [{ role: "implement", model: "claude-opus-5-5", status: "failed", cost_usd: 0.1 }], 0.1);
+    useHistoryStore.setState({
+      runs: [run],
+      viewedRunId: "r9",
+      detailByRun: { r9: { run_id: "r9", stages: [{ ...run.stages[0], position: 0, error, artifact: null, journal, diff: null }] } },
+    });
+    render(<HistorySheet />);
+    const shown = await screen.findByText((_, el) => el?.tagName === "P" && el.textContent === error);
+    expect(shown).toHaveClass("octo-selectable", "whitespace-pre-wrap", "break-words");
+    expect(screen.getByText(detail)).toHaveClass("octo-selectable", "break-words");
+    expect(screen.getByText(detail)).not.toHaveClass("truncate");
+    expect(screen.getByText("ok, 3 files")).toHaveClass("truncate");
+  });
+});
+
 describe("HistorySheet unpriced stages", () => {
   it("adds ' + unpriced' only to a run total with an unpriced stage", async () => {
     render(<HistorySheet />);

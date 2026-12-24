@@ -33,6 +33,8 @@ import { useProvidersStore } from "../../stores/providersStore";
 import { Listbox } from "../controls/Listbox";
 import { FadeSwap } from "../primitives/FadeSwap";
 import { Reveal } from "../primitives/Reveal";
+import { StatusLine } from "../StatusLine";
+import { errorText, reportTime, statusReport } from "../../lib/statusReport";
 import { GENESIS_ACTION_CLASS } from "../genesisStyles";
 
 export interface ConnectRowsProps {
@@ -81,10 +83,6 @@ function useNow(on: boolean): number {
   return now;
 }
 
-function errorText(e: unknown): string {
-  return (e instanceof Error ? e.message : String(e)).split("\n")[0].replace(/^other: /, "");
-}
-
 function CopyCommand({ command }: { command: string }) {
   return (
     <button
@@ -124,12 +122,16 @@ function Sentence({ text }: { text: string }) {
 function RowNote({ note }: { note: Note | null }) {
   return (
     <Reveal open={!!note}>
-      <p
+      <StatusLine
+        // Another note starts folded.
+        key={note?.text}
         role={note?.tone === "rouge" ? "alert" : undefined}
-        className={`pb-1.5 pl-[76px] pt-1 text-[11px] leading-[1.45] ${note?.tone === "rouge" ? "text-octo-rouge" : "text-octo-sage"}`}
-      >
-        {note?.text ?? ""}
-      </p>
+        text={note?.text ?? ""}
+        lines={4}
+        copy={note?.tone === "rouge" ? () => statusReport(note.text, [["Where", "Connect a model"], ["Time", reportTime(Date.now())]]) : undefined}
+        box="pb-1.5 pl-[76px] pt-1"
+        className={`text-[11px] leading-[1.45] ${note?.tone === "rouge" ? "text-octo-rouge" : "text-octo-sage"}`}
+      />
     </Reveal>
   );
 }

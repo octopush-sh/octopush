@@ -42,6 +42,10 @@ import { Button, FOCUS_RING, IconAction } from "./controls/Button";
 import { OctoMark } from "./icons/OctoMark";
 import { StageDots } from "./direct/StageDots";
 import { Reveal } from "./primitives/Reveal";
+import { StatusLine } from "./StatusLine";
+import { useSelectionGuard } from "../hooks/useSelectionGuard";
+import { stageFacts } from "../lib/stageReport";
+import { errorText, reportTime, statusReport } from "../lib/statusReport";
 import { ClaudeLoginNote } from "./ClaudeLoginNote";
 import { tourId } from "../lib/tour/ids";
 import { useCollisionStore } from "../stores/collisionStore";
@@ -461,11 +465,16 @@ function AttentionCard({
   const canJump = wsName !== null;
 
   const jump = () => onJump(item.workspaceId, item.flag);
+  const guard = useSelectionGuard();
   const jumpProps = canJump
     ? {
         role: "button" as const,
         tabIndex: 0,
-        onClick: jump,
+        onMouseDown: guard.onMouseDown,
+        // Letting go of a text selection is no press of the card (#1898).
+        onClick: (e: React.MouseEvent) => {
+          if (!guard.selected(e)) jump();
+        },
         onKeyDown: (e: React.KeyboardEvent) => {
           if (e.target !== e.currentTarget) return;
           if (e.key === "Enter" || e.key === " ") {
@@ -502,8 +511,8 @@ function AttentionCard({
         </span>
       </span>
 
-      {/* Row 3 — the brief. */}
-      <span className="block h-4 truncate text-[12px] leading-4 text-octo-sage">{brief}</span>
+      {/* Row 3 — the brief: a command to approve can be longer than a card. */}
+      <StatusLine text={brief} className="text-[12px] leading-4 text-octo-sage" />
     </div>
   );
 }
@@ -768,17 +777,23 @@ function EpikuHandoffCard({
         </Button>
       </span>
       {failure && (
-        <span role="status" className="octo-fade-in block text-[12px] leading-4 text-octo-rouge">
-          {failure}
-        </span>
+        <StatusLine
+          role="status"
+          text={failure}
+          lines={3}
+          copy={() =>
+            statusReport(failure, [
+              ["Hand-off", handoff.title],
+              ["Repo", handoff.projects.find((p) => p.projectId === projectId)?.projectName],
+              ["Time", reportTime(Date.now())],
+            ])
+          }
+          box="octo-fade-in"
+          className="text-[12px] leading-4 text-octo-rouge"
+        />
       )}
     </div>
   );
-}
-
-/** An IPC error in the words the user reads. */
-function errorText(e: unknown): string {
-  return (e instanceof Error ? e.message : String(e)).replace(/^other: /, "");
 }
 
 /** An attention card's status word and brief. A terminal whose Claude Code
@@ -928,11 +943,16 @@ function CrewCard({
   // tooltips (truncated task, per-stage track) keep working. Cards for
   // unloaded workspaces render inert (no role/click) with an explaining title.
   const jump = () => onJumpToRun(run.workspaceId);
+  const guard = useSelectionGuard();
   const jumpProps = canJump
     ? {
         role: "button" as const,
         tabIndex: 0,
-        onClick: jump,
+        onMouseDown: guard.onMouseDown,
+        // Letting go of a text selection is no press of the card (#1898).
+        onClick: (e: React.MouseEvent) => {
+          if (!guard.selected(e)) jump();
+        },
         onKeyDown: (e: React.KeyboardEvent) => {
           if (e.target !== e.currentTarget) return; // inner buttons keep their keys
           if (e.key === "Enter" || e.key === " ") {
@@ -1063,7 +1083,9 @@ function MicroTrack({ stages }: { stages: RunStage[] }) {
 }
 
 /** ONE fixed-height live line; content picked by state, geometry constant (S1).
- *  Running → the crew's live activity ticker, updating in place (S5). */
+ *  Running → the crew's live activity ticker, updating in place (S5). Any
+ *  other state is a `StatusLine` (#1898): it can be selected, opened whole
+ *  where it is cut, and, on a halt, copied. */
 function LiveSlot({
   run,
   band,
@@ -1085,6 +1107,7 @@ function LiveSlot({
 
   let text = "";
   let cls = "text-octo-mute";
+  let ticker = false;
   const planLine = planWaitLine(run, Date.now());
   if (band === "in-flight" && planLine && isPlanWaiting(run)) {
     // Waiting for the plan's window, not for you: a calm sage line.
@@ -1093,14 +1116,16 @@ function LiveSlot({
   } else if (band === "in-flight") {
     text = (entries && lastActivity(entries)) || (running ? `${stageTitle(running)} at work` : "");
     cls = "text-octo-sage";
+    ticker = true;
   } else if (band === "needs-you") {
     // The live line is state text: sage like the in-flight ticker. The card's
     // border and glyph already carry the brass, so the beacon card stands out.
     if (stalled && failed) {
-      text = "stalled — resume when ready";
+      // What stalled it follows, under the line once it is opened.
+      text = ["stalled — resume when ready", failed.error?.trim()].filter(Boolean).join("\n");
       cls = "text-octo-warning";
     } else if (failed) {
-      text = failed.error?.split("\n")[0] ?? "stage halted";
+      text = failed.error?.trim() || "stage halted";
       cls = "text-octo-rouge";
     } else if (gate && gate.blockedQuestions) {
       // The escape valve: an answer form is waiting, not an approval.
@@ -1132,22 +1157,36 @@ function LiveSlot({
   // A settled crew whose hand-off claims a check its journal contradicts
   // (#1483): in rouge, and first, so a narrow card never cuts it off.
   const claim = band === "settled" ? runContradiction(stages) : null;
+  const className = `text-[12px] leading-4 ${cls}`;
+  const tour = planTitle ? tourId("mission-control-plan-wait") : signIn ? tourId("mission-control-sign-in") : undefined;
+  if (!text && !claim) return <span className="block h-4" />;
+  if (ticker) {
+    return (
+      <span className={`block h-4 truncate ${className}`} title={text}>
+        {text}
+      </span>
+    );
+  }
   return (
-    <span
-      className={`block h-4 truncate text-[12px] leading-4 ${cls}`}
-      title={planTitle ?? ([claim, text].filter(Boolean).join(" · ") || undefined)}
-      data-tour={planTitle ? "mission-control-plan-wait" : signIn ? tourId("mission-control-sign-in") : undefined}
-    >
-      {claim && (
-        <>
-          <span data-tour="mission-control-card-evidence" className="octo-fade-in text-octo-rouge">
-            {claim}
-          </span>
-          {text && " · "}
-        </>
-      )}
-      {text}
-    </span>
+    <StatusLine
+      // Another stage's halt is another line: it starts folded.
+      key={failed?.id ?? run.status}
+      lead={
+        claim && (
+          <>
+            <span data-tour="mission-control-card-evidence" className="octo-fade-in text-octo-rouge">
+              {claim}
+            </span>
+            {text && " · "}
+          </>
+        )
+      }
+      text={text}
+      title={planTitle ?? [claim, text].filter(Boolean).join(" · ")}
+      copy={band === "needs-you" && failed ? () => statusReport(failed.error || text, stageFacts(run, failed)) : undefined}
+      tour={tour}
+      className={className}
+    />
   );
 }
 
