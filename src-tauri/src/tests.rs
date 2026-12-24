@@ -6862,6 +6862,48 @@ mod orchestrator_tests {
         assert!(orch_for(&db).try_escalate(&run, &stage).unwrap());
     }
 
+    /// A Codex stage stopped because Codex isn't signed in: the recorded
+    /// `codex/0.180.0` stderr through the real outcome, with no stream.
+    struct CodexSignedOutRunner {
+        calls: Arc<Mutex<usize>>,
+    }
+    #[async_trait::async_trait]
+    impl AgentRunner for CodexSignedOutRunner {
+        async fn run(
+            &self,
+            stage: &StageSpec,
+            _input: &StageInput,
+            _ctx: &StageContext,
+        ) -> crate::error::AppResult<StageOutcome> {
+            use crate::orchestrator::cli_runner::{build_codex_outcome, CliUsage, CodexAccum};
+            *self.calls.lock() += 1;
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/codex/0.180.0/config/approval_policy.stderr");
+            let stderr = std::fs::read_to_string(path).unwrap();
+            Ok(build_codex_outcome(&CodexAccum::default(), CliUsage::default(), false, ArtifactKind::Diff, &stage.agent_model, &stderr))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_signed_out_codex_stage_halts_once_and_never_escalates() {
+        // A Codex stage with a model escalation: a stronger model meets the
+        // same missing sign-in, so the run stops after one attempt.
+        let (db, run) = esc_run_on("cli", "gpt-5.5", None, Some("gpt-5.5-pro"), None);
+        let calls = Arc::new(Mutex::new(0));
+        let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let orch = Orchestrator::new_with_runner(
+            Arc::clone(&db), sink, Box::new(CodexSignedOutRunner { calls: Arc::clone(&calls) }));
+        let status = orch.run_to_pause(&run).await.unwrap();
+        assert_eq!(status, RunStatus::Paused);
+        assert_eq!(*calls.lock(), 1, "no escalation, no retry");
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert_eq!(stage.status, "failed");
+        assert!(!stage.escalated);
+        let err = stage.error.as_deref().unwrap();
+        assert!(crate::orchestrator::cli_runner::is_codex_signed_out(err), "{err}");
+        assert!(!orch.try_escalate(&run, &stage).unwrap(), "asked again, it still refuses");
+    }
+
     /// A Codex stage that stalled before any `turn.completed`, through the
     /// real stopped-stage path: `map` is the usage it streamed (none).
     struct CodexStalledRunner;

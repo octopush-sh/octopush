@@ -9,4 +9,5 @@ steps:
 ---
 On Codex 0.180.0 or newer, a Codex stage now passes its reasoning effort with `--effort`,
 the way Codex asks, instead of a setting Codex warns is deprecated. When Codex isn't signed in,
-the stage says so and names `codex login`, instead of a bare "codex exited with an error".
+the stage says so and names `codex login`, instead of a bare "codex exited with an error",
+and it no longer retries on a stronger model that would hit the same sign-in wall.
