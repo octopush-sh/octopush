@@ -2763,9 +2763,18 @@ pub fn cli_disallowed_tools(read_only: bool) -> String {
 /// a sibling workspace or `~/`. Needs Claude Code >= 2.1.314: older CLIs
 /// ignore the unknown key, so the guard is off there. `Bash` is not covered
 /// and stays unconfined unless the mission's `exec_isolation` is `sandbox`
-/// (Seatbelt, see `sandbox.rs`). The argv goes
+/// (Seatbelt, see `sandbox.rs`). `worktree.baseRef: "head"` (#1668) makes a
+/// subagent's worktree (`isolation: worktree`, or a brief that asks for
+/// worktrees) branch from the stage's current HEAD, the crew's work, instead
+/// of the repository's default branch; Claude Code reads it since
+/// [`CLAUDE_WORKTREE_BASE_REF_FLOOR`]. The argv goes
 /// straight to `Command::args` with no shell, so the JSON needs no quoting.
-pub const CLAUDE_STAGE_SETTINGS: &str = r#"{"permissions":{"blockWritesOutsideWorkingDirectories":true}}"#;
+pub const CLAUDE_STAGE_SETTINGS: &str =
+    r#"{"permissions":{"blockWritesOutsideWorkingDirectories":true},"worktree":{"baseRef":"head"}}"#;
+
+/// The oldest Claude Code that reads `worktree.baseRef`; below the tested
+/// floor, so every CLI a stage runs on honours it.
+pub const CLAUDE_WORKTREE_BASE_REF_FLOOR: &str = "2.1.133";
 
 /// [`CLAUDE_STAGE_SETTINGS`] plus the read guard, for a Claude stage in a
 /// mission whose own `exec_isolation` is `sandbox`: Read/Grep/Glob refuse
@@ -2784,7 +2793,7 @@ pub const CLAUDE_STAGE_SETTINGS: &str = r#"{"permissions":{"blockWritesOutsideWo
 /// sandbox is forced on: its agents read dependency sources outside the
 /// worktree.
 pub const CLAUDE_SANDBOXED_STAGE_SETTINGS: &str =
-    r#"{"permissions":{"blockWritesOutsideWorkingDirectories":true,"blockReadsOutsideWorkingDirectories":true}}"#;
+    r#"{"permissions":{"blockWritesOutsideWorkingDirectories":true,"blockReadsOutsideWorkingDirectories":true},"worktree":{"baseRef":"head"}}"#;
 
 /// The oldest Claude Code that honours `blockReadsOutsideWorkingDirectories`;
 /// older CLIs ignore the key.
@@ -5232,6 +5241,15 @@ impl CliRunner {
         // The project's "Don't run skill shell commands in crews"; the launch
         // line records it in the run journal.
         let skill_shell_off = disable_skill_shell(dialect, ctx.skill_shell_off, &mut args);
+        // A subagent worktree Claude Code checks out under `.claude/worktrees/`
+        // stays out of Review and the collision radar (#1668).
+        if dialect == CliDialect::Claude {
+            let ws = ctx.workspace_path.to_path_buf();
+            let excluded = tokio::task::spawn_blocking(move || crate::claude_hooks::ensure_subagent_worktrees_excluded(&ws)).await;
+            if let Ok(Err(e)) = excluded {
+                tracing::warn!(error = %e, "info/exclude not updated for subagent worktrees");
+            }
+        }
         // A mission that ships nothing (#1275): a Claude Code stage starts
         // with the ship-nothing guard (its PreToolUse hook and deny rules),
         // or not at all. Codex stages are refused before the drive.

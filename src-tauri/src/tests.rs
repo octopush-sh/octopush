@@ -15844,6 +15844,8 @@ mod cli_args_tests {
             assert_eq!(at.len(), 1, "exactly one --settings: {args:?}");
             let v: serde_json::Value = serde_json::from_str(&args[at[0] + 1]).expect("--settings value is valid JSON");
             assert_eq!(v["permissions"]["blockWritesOutsideWorkingDirectories"], serde_json::json!(true), "{args:?}");
+            // #1668: a subagent's worktree starts from the crew's work.
+            assert_eq!(v["worktree"]["baseRef"], serde_json::json!("head"), "{args:?}");
         }
     }
 
