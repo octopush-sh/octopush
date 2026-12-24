@@ -1,0 +1,1 @@
+Error: /release-notes: shell command failed (exit code 128): fatal: No names found, cannot describe anything.

@@ -5,9 +5,33 @@ import {
   isCompactionThrash,
   isDeferredToolUnavailable,
   isSignInExpired,
+  isSkillPromptFailed,
   thrashFiles,
 } from "./stageHalt";
 import { isTransientHalt } from "./runStatus";
+
+describe("a skill or command that can't build its prompt (#1669)", () => {
+  const failed =
+    "The skill /deploy-check couldn't build its prompt: its shell command failed. Fix the skill in .claude/skills (or ask the repo's owner), then re-run.\n(halt: skill_prompt_failed)\nSkill /deploy-check could not build its prompt\n— stderr —\nError: /deploy-check: shell command timed out";
+
+  it("names the skill and its fix, and prefers Re-run", () => {
+    expect(isSkillPromptFailed(failed)).toBe(true);
+    const c = haltCause(failed, 25);
+    expect(c.title).toBe("The skill /deploy-check couldn't build its prompt: its shell command failed");
+    expect(c.remedy).toContain("nothing ran");
+    expect(c.remedy).toContain("A retry or a stronger model gets the same prompt");
+    expect(c.remedy).toContain("Fix the skill in .claude/skills (or ask the repo's owner), then re-run.");
+    expect(c.preferRerun).toBe(true);
+  });
+
+  it("is never a transient wait, and the words alone are not the halt", () => {
+    expect(isTransientHalt(failed)).toBe(false);
+    expect(isSkillPromptFailed("Skill /deploy-check could not build its prompt")).toBe(false);
+    expect(isSkillPromptFailed(null)).toBe(false);
+    // A plain failure still reads as itself.
+    expect(haltCause("claude exited with an error\n— stderr —\nboom", 25).title).toBe("claude exited with an error");
+  });
+});
 
 describe("a resume refused for another account's session (#1530)", () => {
   const refused =
