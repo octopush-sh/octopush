@@ -1174,6 +1174,10 @@ fn build_routine_input(
             obj.insert("stageOverrides".to_string(), json!(encoded));
         }
     }
+    // Said here, naming the field and its range: serde's message has neither.
+    if let Some(limit) = obj.get("conditionTimeoutSecs").filter(|v| !v.is_null() && v.as_i64().is_none()) {
+        return Err(octopush_lib::routines::condition_limit_error(limit));
+    }
     let mut input: octopush_lib::db::RoutineInput = serde_json::from_value(Value::Object(obj))
         .map_err(|e| format!("routine is malformed: {e}"))?;
 
@@ -2040,10 +2044,10 @@ mod tests {
         assert_eq!(stored(), Some(90));
 
         a["routineId"] = json!(id);
-        for bad in [0, -1, 601] {
-            a["conditionTimeoutSecs"] = json!(bad);
+        for bad in [json!(0), json!(-1), json!(601), json!(1.5), json!("90")] {
+            a["conditionTimeoutSecs"] = bad.clone();
             for err in [create_routine(&db, &a).unwrap_err(), update_routine(&db, &a).unwrap_err()] {
-                assert!(err.contains("from 1 to 600 seconds"), "{bad}: {err}");
+                assert!(err.contains("conditionTimeoutSecs) must be a whole number from 1 to 600 seconds"), "{bad}: {err}");
             }
         }
         assert_eq!(stored(), Some(90), "a refused update changes nothing");

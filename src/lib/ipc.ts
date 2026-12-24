@@ -234,7 +234,8 @@ export interface FireOutcomeView {
     | "hooks_unreadable"
     | "still_firing"
     | "turned_off"
-    | "deleted";
+    | "deleted"
+    | "interrupted";
 }
 
 /** The phase a routine fire is in (`routine://phase`, `routines::PHASE_*`). */

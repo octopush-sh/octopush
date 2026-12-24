@@ -8963,6 +8963,13 @@ impl Db {
         Ok(())
     }
 
+    /// Replace `last_outcome` `from` with `to` (`None` clears it) on every
+    /// Routine that has it.
+    pub fn replace_routine_outcome(&self, from: &str, to: Option<&str>) -> AppResult<()> {
+        self.conn.execute("UPDATE routines SET last_outcome = ?2 WHERE last_outcome = ?1", params![from, to])?;
+        Ok(())
+    }
+
     /// Delete a run and its stages (FK cascade). Used to clean up a routine's
     /// draft run that was refused at launch and never started — leaving it
     /// `aborted` would wrongly count it in the monthly meter (`status !=

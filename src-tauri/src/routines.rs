@@ -33,7 +33,8 @@ const TICK_SECS: u64 = 30;
 pub const CONDITION_TIMEOUT_DEFAULT_SECS: i64 = 30;
 
 /// The longest limit a routine may set: as long as a setup script gets, and
-/// under the 15-minute minimum window.
+/// under a recurring window's 15-minute minimum. An `interval` may be due every
+/// 60 s: its windows meanwhile are skipped (`FireGuard`).
 pub const CONDITION_TIMEOUT_MAX_SECS: i64 = 10 * 60;
 
 /// How long a fresh worktree's setup script (`npm install`, …) may run before
@@ -97,6 +98,12 @@ pub enum SkipReason {
     TurnedOff,
     /// Deleted between a fire's start and its launch.
     Deleted,
+    /// Octopush's quit ended the fire before its launch
+    /// (`Orchestrator::interrupt_routine_fires`).
+    Interrupted,
+    /// Skipped for the reason inside after its fresh workspace was made, which
+    /// was kept: somebody began a run in it.
+    WorkspaceKept(Box<SkipReason>),
 }
 
 /// `last_outcome` of a fire skipped on repo hooks (`SkipReason::HooksChanged`);
@@ -109,6 +116,9 @@ pub const HOOKS_UNREADABLE_PREFIX: &str = "repo hooks unreadable: ";
 /// `last_outcome` of a fire Octopush's quit cut short
 /// (`Orchestrator::interrupt_routine_fires`).
 pub const INTERRUPTED_LABEL: &str = "interrupted: Octopush quit";
+/// What `SkipReason::WorkspaceKept` adds to its reason's label; the Routines
+/// row takes it off to match the reason (`src/lib/repoHooks.ts`).
+pub const WORKSPACE_KEPT_NOTE: &str = " · workspace kept: it has a run";
 
 impl SkipReason {
     /// A short human string for `last_outcome` and the run-now toast.
@@ -138,6 +148,8 @@ impl SkipReason {
             .to_string(),
             SkipReason::TurnedOff => "turned off before it launched".to_string(),
             SkipReason::Deleted => "deleted before it launched".to_string(),
+            SkipReason::Interrupted => INTERRUPTED_LABEL.to_string(),
+            SkipReason::WorkspaceKept(reason) => format!("{}{WORKSPACE_KEPT_NOTE}", reason.label()),
         }
     }
 
@@ -158,6 +170,8 @@ impl SkipReason {
             SkipReason::StillFiring(_) => "still_firing",
             SkipReason::TurnedOff => "turned_off",
             SkipReason::Deleted => "deleted",
+            SkipReason::Interrupted => "interrupted",
+            SkipReason::WorkspaceKept(reason) => reason.token(),
         }
     }
 }
@@ -327,8 +341,7 @@ pub async fn login_shell_path(shell: &str, timeout: Duration) -> Option<String> 
     match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(_)) => {}
         _ => {
-            kill_process_group(&mut child);
-            let _ = child.wait().await;
+            kill_and_reap("login shell", &mut child).await;
             return None;
         }
     }
@@ -582,11 +595,14 @@ async fn run_bounded(
         Ok(Err(e)) => Err(format!("{what} wait failed: {e}")),
         Err(_) => {
             // Timed out — kill the whole process group (not just `bash`), then
-            // reap so no zombie lingers.
-            kill_process_group(&mut child);
-            let _ = child.wait().await;
-            group.disarm();
-            Err(format!("{what} timed out after {}s", timeout.as_secs()))
+            // reap so no zombie lingers. Not reaped: the guard stays armed, and
+            // signals the group once more as it drops.
+            let stopped = kill_and_reap(what, &mut child).await;
+            if stopped {
+                group.disarm();
+            }
+            let secs = timeout.as_secs();
+            Err(format!("{what} timed out after {secs}s{}", if stopped { "" } else { " and couldn't be stopped" }))
         }
     }
 }
@@ -655,11 +671,38 @@ impl Drop for GroupGuard {
     }
 }
 
+/// How long a killed child may take to end before its fire goes on without it.
+const REAP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Kill the child's process group and reap it; whether it ended in time. A
+/// kill can't always reach it (a root-owned `sudo` child) or take effect (a
+/// read stuck on a dead network mount), and waiting on would hold its routine
+/// until the app quits (`FireGuard`).
+async fn kill_and_reap(what: &str, child: &mut tokio::process::Child) -> bool {
+    kill_process_group(child);
+    let ended = tokio::time::timeout(REAP_TIMEOUT, child.wait()).await.is_ok();
+    if !ended {
+        tracing::warn!(what, pid = ?child.id(), "a timed-out routine command didn't end when killed — leaving it behind");
+    }
+    ended
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: `kill_process_group` reaches nothing on this thread, as when
+    /// the child belongs to root.
+    pub(crate) static TEST_UNKILLABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// SIGKILL the child's entire process group. The child is a session leader
 /// (`setsid` in `evaluate_condition`), so `-pid` addresses its group and reaps
 /// any pipeline members with it. Falls back to killing just the child when the
 /// group can't be addressed (no pid / non-Unix).
 fn kill_process_group(child: &mut tokio::process::Child) {
+    #[cfg(test)]
+    if TEST_UNKILLABLE.get() {
+        return;
+    }
     #[cfg(unix)]
     if let Some(pid) = child.id() {
         // SAFETY: kill(-pid, SIGKILL) signals the group `setsid` created for this
@@ -946,6 +989,14 @@ pub fn condition_timeout(secs: Option<i64>) -> Duration {
     Duration::from_secs(secs.unsigned_abs())
 }
 
+/// Why `got` isn't a condition's time limit (the MCP server says it too, for a
+/// value that isn't a whole number).
+pub fn condition_limit_error(got: impl std::fmt::Display) -> String {
+    format!(
+        "the condition's time limit (conditionTimeoutSecs) must be a whole number from 1 to {CONDITION_TIMEOUT_MAX_SECS} seconds, not {got}"
+    )
+}
+
 /// Validate a routine before it's stored, and compute its next due time: the
 /// one path the app's create/update commands and the MCP server's share. The
 /// schedule's shape first (a clear "invalid recurring schedule: …" beats the
@@ -954,9 +1005,7 @@ pub fn validate_input(input: &crate::db::RoutineInput) -> Result<Option<String>,
     validate_schedule(&input.schedule_kind, &input.schedule_spec)?;
     validate_routine(&input.workspace_mode, &input.schedule_kind, &input.schedule_spec)?;
     if let Some(secs) = input.condition_timeout_secs.filter(|s| !(1..=CONDITION_TIMEOUT_MAX_SECS).contains(s)) {
-        return Err(format!(
-            "the condition's time limit (conditionTimeoutSecs) must be from 1 to {CONDITION_TIMEOUT_MAX_SECS} seconds, not {secs}"
-        ));
+        return Err(condition_limit_error(secs));
     }
     Ok(next_due(&input.schedule_kind, &input.schedule_spec, Local::now()))
 }
@@ -1004,6 +1053,7 @@ impl Orchestrator {
     /// in `lib.rs`). Idles cheaply — one indexed SELECT per tick — until a
     /// routine comes due.
     pub fn spawn_routine_scheduler(self: Arc<Self>) {
+        self.settle_cut_short_fires();
         tauri::async_runtime::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(TICK_SECS)).await;
@@ -1146,6 +1196,19 @@ impl Orchestrator {
             }
             launching
         });
+    }
+
+    /// At startup, before any fire: a row that says one is still going was left
+    /// by a crash or a force quit (a normal quit says so itself), because no
+    /// fire outlives its process. One that was launching may have launched, so
+    /// its row says nothing.
+    pub(crate) fn settle_cut_short_fires(&self) {
+        for phase in [PHASE_CHECKS, PHASE_CONDITION, PHASE_WORKSPACE, PHASE_SETUP, PHASE_LAUNCHING] {
+            let now = (phase != PHASE_LAUNCHING).then_some(INTERRUPTED_LABEL);
+            if let Err(e) = self.db().lock().replace_routine_outcome(&SkipReason::StillFiring(phase).label(), now) {
+                tracing::warn!(error = %e, "routine scheduler: could not settle a fire the last session left");
+            }
+        }
     }
 
     /// The routine as it is now, or why this fire goes no further: deleted, or
@@ -1401,18 +1464,13 @@ impl Orchestrator {
             if let Err(msg) = result {
                 tracing::warn!(routine = %r.id, error = %msg, "routine setup script failed — skipping");
                 // A failed setup leaves no run behind — nor a worktree per window.
-                // Only a worktree this fire created is removed: an adopted or
-                // reused checkout is somebody's, never wiped.
-                if discards_on_setup_failure(outcome) {
-                    self.discard_fresh_workspace(&project_path, &ws);
-                }
-                return Ok(FireOutcome::Skipped(SkipReason::SetupFailed(msg)));
+                return Ok(self.skip_fresh(&project_path, &ws, outcome, SkipReason::SetupFailed(msg)));
             }
         }
         // Repo hooks nobody approved (#1620), last: in the new worktree itself,
         // as Claude Code will load them, after the condition and the setup
         // script. A skip (or a failed read) discards the worktree, as a failed
-        // setup does: only when this fire made it.
+        // setup does.
         let checkout = ws.worktree_path.clone().unwrap_or_else(|| project_path.clone());
         // The setup script may have taken minutes too: first, that the routine
         // wasn't turned off or deleted meanwhile.
@@ -1422,36 +1480,75 @@ impl Orchestrator {
             Ok(Err(skip)) => Ok(Some(skip)),
             Err(e) => Err(e),
         };
-        if !matches!(skip, Ok(None)) && discards_on_setup_failure(outcome) {
-            self.discard_fresh_workspace(&project_path, &ws);
+        match skip {
+            Ok(None) => self.dispatch_run(r, &ws.id).await,
+            Ok(Some(skip)) => Ok(self.skip_fresh(&project_path, &ws, outcome, skip)),
+            Err(e) => {
+                self.discard_fresh_workspace(&project_path, &ws, outcome);
+                Err(e)
+            }
         }
-        if let Some(skip) = skip? {
-            return Ok(FireOutcome::Skipped(skip));
-        }
-        self.dispatch_run(r, &ws.id).await
     }
 
     /// Note which phase the routine's fire is in, for a fire it makes skip.
-    fn enter_phase(&self, id: &str, phase: &'static str) {
-        if let Some(current) = self.routine_fires.lock().get_mut(id) {
-            *current = phase;
+    /// `false`: the app's quit already ended this fire
+    /// (`interrupt_routine_fires`).
+    fn enter_phase(&self, id: &str, phase: &'static str) -> bool {
+        match self.routine_fires.lock().get_mut(id) {
+            Some(current) => {
+                *current = phase;
+                true
+            }
+            None => false,
         }
     }
 
-    /// Enter `phase` and tell the frontend (`ROUTINE_PHASE_EVENT`).
-    fn emit_phase(&self, r: &RoutineRow, phase: &'static str) {
-        self.enter_phase(&r.id, phase);
+    /// Enter `phase` and tell the frontend (`ROUTINE_PHASE_EVENT`); `false` as
+    /// `enter_phase`.
+    fn emit_phase(&self, r: &RoutineRow, phase: &'static str) -> bool {
+        if !self.enter_phase(&r.id, phase) {
+            return false;
+        }
         crate::orchestrator::events::EventSink::emit(
             &**self.events(),
             ROUTINE_PHASE_EVENT,
             serde_json::json!({ "routineId": r.id, "phase": phase }),
         );
+        true
     }
 
-    /// Remove a fresh routine workspace that will never run: its worktree, its
-    /// branch (only when Octopush created it) and its row. Callers check
-    /// `discards_on_setup_failure` first.
-    fn discard_fresh_workspace(&self, project_path: &str, ws: &crate::db::WorkspaceRow) {
+    /// End a fire after its fresh workspace was made: discard it, and say so
+    /// when it was kept.
+    fn skip_fresh(
+        &self,
+        project_path: &str,
+        ws: &crate::db::WorkspaceRow,
+        outcome: crate::workspace::CreateOutcome,
+        reason: SkipReason,
+    ) -> FireOutcome {
+        let kept = self.discard_fresh_workspace(project_path, ws, outcome);
+        FireOutcome::Skipped(if kept { SkipReason::WorkspaceKept(Box::new(reason)) } else { reason })
+    }
+
+    /// Remove a fresh routine workspace this fire won't run in: its worktree,
+    /// its branch (only when Octopush created it) and its row. Only one this
+    /// fire created: an adopted or reused checkout is somebody's, never wiped.
+    /// Nor is one with a run in it, which anybody can begin while the setup
+    /// goes on; that is the `true` it returns. (Files alone don't keep it: they
+    /// can't be told from what the setup script left.)
+    pub(crate) fn discard_fresh_workspace(
+        &self,
+        project_path: &str,
+        ws: &crate::db::WorkspaceRow,
+        outcome: crate::workspace::CreateOutcome,
+    ) -> bool {
+        if !discards_on_setup_failure(outcome) {
+            return false;
+        }
+        if !self.db().lock().list_runs(&ws.id).is_ok_and(|runs| runs.is_empty()) {
+            tracing::info!(workspace = %ws.id, "a skipped routine fire kept its fresh workspace: it has a run");
+            return true;
+        }
         let repo = Path::new(project_path);
         if let Some(wt) = ws.worktree_path.as_deref() {
             let _ = crate::git_ops::delete_worktree(repo, Path::new(wt));
@@ -1465,6 +1562,7 @@ impl Orchestrator {
         }
         let freed = self.db().lock().delete_workspace(&ws.id).unwrap_or_default();
         crate::chat_attachments::remove(&freed);
+        false
     }
 
     /// Map a condition evaluation to an optional skip reason (`None` ⇒ Met, fire
@@ -1486,7 +1584,12 @@ impl Orchestrator {
     /// shared guarded path (quota / parallel / lease / detached). A launch
     /// refusal deletes the never-started draft and skips.
     async fn dispatch_run(self: &Arc<Self>, r: &RoutineRow, workspace_id: &str) -> crate::error::AppResult<FireOutcome> {
-        self.emit_phase(r, PHASE_LAUNCHING);
+        // Decided under the lock the app's quit takes: from here on it leaves
+        // this fire alone, or it already ended it and nothing is launched (a
+        // detached crew would outlive the app).
+        if !self.emit_phase(r, PHASE_LAUNCHING) {
+            return Ok(FireOutcome::Skipped(SkipReason::Interrupted));
+        }
         let overrides = parse_stage_overrides(r.stage_overrides.as_deref());
         let run_id = {
             let db = self.db().lock();
