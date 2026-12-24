@@ -511,8 +511,10 @@ impl AgentRunner for ApiRunner {
         // run_command, and runs them inside its proven boundary.
         let first_build_tools = ctx.first_build.as_ref().map(|_| crate::orchestrator::first_build::offered_tools(read_only, stage.tools.as_deref()));
         // The stage's chosen MCP servers (#1134), on top of the workspace set.
+        // Their processes don't start for a stage already stopped (#1955).
+        let stopped = ctx.cancel.load(std::sync::atomic::Ordering::Relaxed);
         let mcp_tools = match &ctx.mcp {
-            Some(mcp) if ctx.first_build.is_none() => stage_mcp_tools(mcp, &emitter).await,
+            Some(mcp) if ctx.first_build.is_none() && !stopped => stage_mcp_tools(mcp, &emitter).await,
             _ => None,
         };
         // A mission that ships nothing (#1275): every call meets Talk's

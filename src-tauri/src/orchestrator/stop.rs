@@ -48,12 +48,22 @@ impl Orchestrator {
 
     /// The Stop button, wherever the run is driven. A detached run's worker
     /// is asked through its row, and this returns once the worker took the
-    /// request, so that nothing starts after a Stop that answered.
+    /// request, so that nothing starts after a Stop that answered. That
+    /// includes a run its Claude plan parked just before: its scheduled resume
+    /// is turned off, by the drive if there still is one, else here.
     pub async fn stop_run(&self, run_id: &str) -> AppResult<()> {
         self.stop_current_stage(run_id)?;
-        if !self.db.lock().worker_lease_fresh(run_id)? {
-            return Ok(());
+        let detached = self.db.lock().worker_lease_fresh(run_id)?;
+        if detached {
+            self.ask_worker_to_stop(run_id).await?;
         }
+        self.cancel_plan_resume(run_id)
+    }
+
+    async fn ask_worker_to_stop(&self, run_id: &str) -> AppResult<()> {
+        // Should the run now park at a stage not started, that is the
+        // person's own hand: the bridge relays it silently, as after a Pause.
+        self.note_director_pause(run_id);
         self.db.lock().set_stop_requested(run_id, true)?;
         let asked = std::time::Instant::now();
         while asked.elapsed() < WORKER_TAKES_STOP {

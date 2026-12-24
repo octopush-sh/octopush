@@ -1709,7 +1709,8 @@ impl Orchestrator {
                 ports,
             };
             // A detached run's Stop, ahead of the worker's next poll: the
-            // runner checks the flag before it starts anything.
+            // runner checks the flag before it starts the stage's CLI, its MCP
+            // servers or its first request.
             self.stop_raised(&run.id, &ctx.cancel);
             match &self.test_runner {
                 Some(r) => r.run(&spec, &input, &ctx).await,
@@ -2753,6 +2754,10 @@ impl Orchestrator {
             // handled: a sibling's gate or halt decides whether the park is
             // calm (`park_reason`), and it may only be marked below.
             let mut plan_parked: Vec<&crate::db::RunStageRow> = Vec::new();
+            // A stopped drive restarts nothing by itself (#1955). Read once:
+            // two reviews that loop back to one target are both sent back, or
+            // both wait. A Stop from here on parks the next batch.
+            let stopped = self.stop_raised(run_id, &stop.flag);
             for (stage, result) in batch.iter().zip(results) {
                 match result {
                     // A plan limit never escalates (`try_escalate`): it parks.
@@ -2761,8 +2766,7 @@ impl Orchestrator {
                         must_pause = true;
                     }
                     Ok((status, verdict)) => {
-                        // A stopped drive restarts nothing by itself (#1955).
-                        let handled = if self.stop_raised(run_id, &stop.flag) {
+                        let handled = if stopped {
                             self.handle_stopped_outcome(run_id, stage, status, verdict)
                         } else {
                             self.handle_stage_outcome(run_id, stage, status, verdict, &mut looped_targets, first_build_now)

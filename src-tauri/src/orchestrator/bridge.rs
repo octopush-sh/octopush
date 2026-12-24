@@ -130,6 +130,7 @@ impl Orchestrator {
         for run_id in &repaired {
             let _ = self.flush_log_tail(run_id);
             self.bridge_watch.lock().remove(run_id);
+            self.director_pauses.lock().remove(run_id);
             self.emit_run_update(run_id);
             let stages = self.db.lock().list_run_stages(run_id)?;
             if let Some(s) = stages
@@ -239,6 +240,8 @@ impl Orchestrator {
     fn finish_watch(&self, run_id: &str) -> AppResult<()> {
         self.flush_log_tail(run_id)?;
         self.bridge_watch.lock().remove(run_id);
+        // The director's own Pause or Stop of this segment, however it ended.
+        let by_hand = self.director_pauses.lock().remove(run_id);
         let Some(run) = self.db.lock().get_run(run_id)? else { return Ok(()) };
         // A worker that cleared its lease while the run was still `running`
         // did NOT settle it — its `drive_segment` returned a hard infra error
@@ -250,11 +253,6 @@ impl Orchestrator {
         let run = if repaired_error {
             self.db.lock().repair_interrupted_run(run_id)?;
             tracing::warn!(run_id = %run_id, "detached worker exited without settling — run repaired");
-            // A pending director-pause is meaningless now — the worker ERRORED,
-            // it did not honor a pause. Drop the stale flag so this park (and
-            // no future segment's) is wrongly silenced: an infra failure must
-            // always ping ("decision"), never inherit "director".
-            self.director_pauses.lock().remove(run_id);
             match self.db.lock().get_run(run_id)? {
                 Some(r) => r,
                 None => return Ok(()),
@@ -274,9 +272,12 @@ impl Orchestrator {
                     .iter()
                     .find(|s| s.status == "awaiting_checkpoint" || s.status == "failed")
                 {
-                    // A repaired error is always news; only a clean pause can
-                    // be the director's own (silent) hand.
-                    let reason = if !repaired_error && self.director_pauses.lock().remove(run_id) {
+                    // A repaired error is always news; only a stage left
+                    // unstarted can be the director's own (silent) hand. One
+                    // that halted or reached its gate is a decision, as in an
+                    // in-process drive.
+                    let unstarted = s.status == "awaiting_checkpoint" && s.started_at.is_none();
+                    let reason = if !repaired_error && by_hand && unstarted {
                         "director"
                     } else if !repaired_error {
                         // A Claude plan park with a scheduled resume needs nobody.

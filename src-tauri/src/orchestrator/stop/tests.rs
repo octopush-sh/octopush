@@ -40,10 +40,18 @@ work() {
 . "$here/$n.sh"
 "#;
 
-/// Presses Stop on the first event whose name and payload hold `on`.
+/// Whether an event, its name and payload in one line, is the moment.
+type Moment = Box<dyn Fn(&str) -> bool + Send>;
+
+fn holds(text: &str) -> Moment {
+    let text = text.to_string();
+    Box::new(move |event| event.contains(&text))
+}
+
+/// Presses Stop on the first event that is the moment to.
 #[derive(Default)]
 struct Finger {
-    on: Mutex<Option<String>>,
+    on: Mutex<Option<Moment>>,
     press: OnceLock<Box<dyn Fn() + Send + Sync>>,
     checkpoints: Mutex<Vec<String>>,
 }
@@ -53,7 +61,7 @@ impl EventSink for Finger {
         if event == "run://checkpoint" {
             self.checkpoints.lock().push(payload["reason"].as_str().unwrap().to_string());
         }
-        let hit = self.on.lock().as_ref().is_some_and(|on| format!("{event} {payload}").contains(on.as_str()));
+        let hit = self.on.lock().as_ref().is_some_and(|on| on(&format!("{event} {payload}")));
         if hit {
             self.on.lock().take();
             self.press.get().unwrap()();
@@ -112,7 +120,9 @@ fn crew(stages: &[StageDraft], scripts: &[&str], detached: bool) -> Crew {
     let run = db.create_run("w1", &pipeline, "t", None, None, &[]).unwrap();
     let db = Arc::new(Mutex::new(db));
     let finger = Arc::new(Finger::default());
-    let orch = Orchestrator::new(Arc::clone(&db), Arc::clone(&finger) as Arc<dyn EventSink>).with_transcripts_root(data.path().join("projects"));
+    let orch = Orchestrator::new(Arc::clone(&db), Arc::clone(&finger) as Arc<dyn EventSink>)
+        .with_transcripts_root(data.path().join("projects"))
+        .with_mcp(Arc::new(crate::mcp::McpRegistry::new()));
     let orch = Arc::new(if detached { orch.into_headless() } else { orch });
     let (weak, rows, id) = (Arc::downgrade(&orch), Arc::clone(&db), run.clone());
     let press: Box<dyn Fn() + Send + Sync> = Box::new(move || match detached {
@@ -133,7 +143,10 @@ impl Crew {
     }
     /// Drives the run, pressing Stop at the first event that holds `event`.
     fn drive_stopped_on(&self, event: &str) -> RunStatus {
-        *self.finger.on.lock() = Some(event.into());
+        self.drive_stopped_when(holds(event), event)
+    }
+    fn drive_stopped_when(&self, moment: Moment, event: &str) -> RunStatus {
+        *self.finger.on.lock() = Some(moment);
         let status = self.on(self.orch.run_to_pause(&self.run)).unwrap();
         assert!(self.finger.on.lock().is_none(), "the run never came to {event}: {:?}", self.left(0));
         assert_eq!(self.db.lock().get_run(&self.run).unwrap().unwrap().status, if status == RunStatus::Paused { "paused" } else { "completed" });
@@ -316,12 +329,23 @@ fn stop_turns_off_the_wait_for_the_claude_plan() {
     assert_eq!((c.resume(0), c.starts().len()), (RunStatus::Completed, 2));
 }
 
+/// Parked already, nothing drives it: Stop is for what it would do next.
+#[test]
+fn stop_right_after_a_plan_park_turns_off_its_resume_too() {
+    let c = crew(&[escalating()], &["wall"], false);
+    c.on(c.orch.run_to_pause(&c.run)).unwrap();
+    assert_eq!(c.db.lock().list_due_plan_resumes(i64::MAX).unwrap(), [c.run.clone()], "it would resume by itself");
+    c.on(c.orch.stop_run(&c.run)).unwrap();
+    assert!(c.db.lock().list_due_plan_resumes(i64::MAX).unwrap().is_empty());
+    assert!(c.journal(0).contains("Automatic resume turned off"), "{}", c.journal(0));
+}
+
 #[test]
 fn stop_after_a_resume_came_back_empty_starts_no_fresh_run() {
     let elsewhere = r#"printf '{"type":"system","subtype":"init","session_id":"another","model":"%s"}\n' "$model"; exec sleep 60"#;
     let c = crew(&[stage("implement", BASE, "cli", &[])], &["broke", elsewhere, "ok"], false);
     c.on(c.orch.run_to_pause(&c.run)).unwrap();
-    *c.finger.on.lock() = Some("The stage runs fresh".into());
+    *c.finger.on.lock() = Some(holds("The stage runs fresh"));
     assert_eq!((c.resume(0), c.left(0)), (RunStatus::Paused, failed(STOPPED)));
     assert!(c.finger.on.lock().is_none() && c.starts().len() == 2, "{:?}", c.starts());
     assert_eq!(c.journal(0).matches("launching claude").count(), 2);
@@ -357,9 +381,14 @@ fn model_server(answers: Vec<(u16, serde_json::Value)>) -> (String, Arc<Mutex<Ve
     (base, asked)
 }
 
-/// A crew of one API stage on the server at `base`, and the test's own
+/// An API stage on the small model.
+fn api_stage(role: &str, parents: &[i64]) -> StageDraft {
+    stage(role, "small", "api", parents)
+}
+
+/// A crew of API `stages` on the server at `base`, and the test's own
 /// provider list, which lasts as long as the guard.
-fn api_crew(base: &str) -> (Crew, crate::provider_router::TestConfigDir) {
+fn api_crew(base: &str, stages: &[StageDraft]) -> (Crew, crate::provider_router::TestConfigDir) {
     let config = crate::provider_router::TestConfigDir::new();
     crate::settings::test_settings_path::set(Some(config.path().join("settings.json")));
     let model = |id: &str| json!({ "id": id, "displayName": id, "inputCostPerM": 1.0, "outputCostPerM": 1.0, "maxContext": 100_000, "supportsTools": true });
@@ -368,8 +397,11 @@ fn api_crew(base: &str) -> (Crew, crate::provider_router::TestConfigDir) {
         "protocol": "openai-compatible", "models": [model("small"), model("large")]
     }]);
     std::fs::write(config.path().join("providers.json"), providers.to_string()).unwrap();
-    let stage = StageDraft { escalate_model: Some("large".into()), ..stage("implement", "small", "api", &[]) };
-    (crew(&[stage], &[], false), config)
+    (crew(stages, &[], false), config)
+}
+
+fn answers(text: &str) -> (u16, serde_json::Value) {
+    says(json!({ "role": "assistant", "content": text }), "stop")
 }
 
 fn says(message: serde_json::Value, finish: &str) -> (u16, serde_json::Value) {
@@ -378,9 +410,9 @@ fn says(message: serde_json::Value, finish: &str) -> (u16, serde_json::Value) {
 
 #[test]
 fn stop_while_an_api_stage_waits_to_retry_ends_it_there() {
-    let done = says(json!({ "role": "assistant", "content": "did it" }), "stop");
-    let (base, asked) = model_server(vec![(529, json!({ "error": { "message": "overloaded" } })), done.clone(), done]);
-    let (c, _config) = api_crew(&base);
+    let overloaded = (529, json!({ "error": { "message": "overloaded" } }));
+    let (base, asked) = model_server(vec![overloaded, answers("did it"), answers("did it")]);
+    let (c, _config) = api_crew(&base, &[StageDraft { escalate_model: Some("large".into()), ..api_stage("implement", &[]) }]);
     assert_eq!(c.drive_stopped_on("retrying in"), RunStatus::Paused);
     // It keeps the provider's words, and still isn't read as a failure.
     let (status, error) = c.left(0);
@@ -393,8 +425,8 @@ fn stop_while_an_api_stage_waits_to_retry_ends_it_there() {
 fn stop_between_an_api_stages_commands_starts_no_other() {
     let run = |id: &str, command: &str| json!({ "id": id, "type": "function", "function": { "name": "run_command", "arguments": json!({ "command": command }).to_string() } });
     let turn = json!({ "role": "assistant", "content": null, "tool_calls": [run("a", "touch first"), run("b", "touch second")] });
-    let (base, asked) = model_server(vec![says(turn, "tool_calls"), says(json!({ "role": "assistant", "content": "did it" }), "stop")]);
-    let (c, _config) = api_crew(&base);
+    let (base, asked) = model_server(vec![says(turn, "tool_calls"), answers("did it")]);
+    let (c, _config) = api_crew(&base, &[StageDraft { escalate_model: Some("large".into()), ..api_stage("implement", &[]) }]);
     assert_eq!(c.drive_stopped_on("\"kind\":\"tool_result\""), RunStatus::Paused);
     assert!(c.ws.path().join("first").exists() && !c.ws.path().join("second").exists());
     assert_eq!((asked.lock().len(), c.left(0), c.stage(0).escalated), (1, failed(STOPPED), false));
@@ -402,6 +434,79 @@ fn stop_between_an_api_stages_commands_starts_no_other() {
     // A Resume continues the conversation, and the model hears what didn't run.
     assert_eq!(c.resume(0), RunStatus::Completed);
     assert!(asked.lock()[1].contains("not executed — stopped by the director"), "{}", asked.lock()[1]);
+}
+
+/// Two reviews of one batch ask for changes, and Stop lands once the first
+/// sent the work back: the second's findings join it, neither is lost, and
+/// the work starts again only when the person says so.
+#[test]
+fn stop_between_two_reviews_keeps_the_findings_of_both() {
+    let review = || StageDraft {
+        tools: Some(vec!["read_file".into()]),
+        loop_target_position: Some(0),
+        loop_max_iterations: 2,
+        loop_mode: Some("auto".into()),
+        ..api_stage("code_review", &[0])
+    };
+    let changes = |what: &str| answers(&format!("{what}\nVERDICT: CHANGES_REQUESTED"));
+    let good = || answers("Good.\nVERDICT: PASS");
+    let (base, asked) = model_server(vec![answers("did it"), changes("Rename it."), changes("Split it."), answers("did it"), good(), good()]);
+    let (c, _config) = api_crew(&base, &[api_stage("implement", &[]), review(), review()]);
+    let (rows, run) = (Arc::clone(&c.db), c.run.clone());
+    let sent_back = move |event: &str| event.starts_with("run://cost") && rows.lock().list_run_stages(&run).unwrap()[0].status == "pending";
+    assert_eq!(c.drive_stopped_when(Box::new(sent_back), "a review sent back"), RunStatus::Paused);
+    let left: Vec<_> = (0..3).map(|i| c.left(i).0).collect();
+    assert_eq!((asked.lock().len(), left), (3, vec!["awaiting_checkpoint".into(), "pending".into(), "pending".into()]));
+    assert_eq!(c.decide(0, CheckpointAction::Approve), RunStatus::Completed);
+    let again = asked.lock()[3].clone();
+    assert!(again.contains("Rename it.") && again.contains("Split it."), "{again}");
+}
+
+#[test]
+fn stop_before_an_api_stage_starts_no_mcp_server() {
+    use std::os::unix::fs::PermissionsExt;
+    let (base, asked) = model_server(vec![]);
+    let (c, _config) = api_crew(&base, &[StageDraft { mcp_servers: vec!["tracker".into()], ..api_stage("implement", &[]) }]);
+    let (server, log) = (c.bin.path().join("tracker"), c.bin.path().join("tracker.log"));
+    std::fs::write(&server, format!("#!/bin/sh\necho up >> '{}'\nexit 1\n", log.display())).unwrap();
+    std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let config = crate::mcp::McpServerConfig { command: server.display().to_string(), ..Default::default() };
+    c.db.lock().pin_run_mcp_servers(&c.run, &std::collections::HashMap::from([("tracker".to_string(), config)])).unwrap();
+    assert_eq!(c.drive_stopped_on("\"reset\":true"), RunStatus::Paused);
+    assert_eq!((c.left(0), log.exists(), asked.lock().len()), (failed(STOPPED), false, 0));
+}
+
+/// A detached run's park as its app relays it: silent when the person's own
+/// Stop left a stage unstarted, a decision when a stage halted.
+#[test]
+fn a_detached_stop_pings_only_as_it_does_in_the_app() {
+    for (before_start, relayed) in [(true, "director"), (false, "decision")] {
+        // The crew's orchestrator is the worker's; `app` is the app's.
+        let c = crew(&[escalating()], &["broke"], true);
+        let heard = Arc::new(Finger::default());
+        let app = Orchestrator::new(Arc::clone(&c.db), Arc::clone(&heard) as Arc<dyn EventSink>);
+        assert!(c.db.lock().reserve_worker_lease(&c.run, "nonce").unwrap());
+        app.prime_detached_watch(&c.run);
+        let asked = || c.db.lock().read_worker_controls(&c.run).unwrap().unwrap().1;
+        c.on(async {
+            let button = async {
+                while !before_start && c.stage(0).status != "running" {
+                    tokio::task::yield_now().await;
+                }
+                app.stop_run(&c.run).await.unwrap();
+            };
+            let worker = async {
+                while before_start && !asked() {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(c.orch.drive_segment(&c.run, false).await.unwrap(), RunStatus::Paused);
+                c.db.lock().clear_worker_lease(&c.run, "nonce").unwrap();
+            };
+            tokio::join!(worker, button)
+        });
+        app.bridge_tick().unwrap();
+        assert_eq!((c.starts().len(), heard.checkpoints.lock().clone()), (usize::from(!before_start), vec![relayed.to_string()]));
+    }
 }
 
 #[tokio::test]
