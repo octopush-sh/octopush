@@ -574,6 +574,7 @@ pub fn run() {
             commands::managed_claude_effort,
             commands::claude_model_floor_note,
             commands::claude_known_bad_note,
+            commands::claude_home_instructions_note,
             commands::codex_trust_note,
             commands::repo_hooks_notice,
             commands::acknowledge_repo_hooks,
@@ -888,7 +889,11 @@ pub fn run() {
         // can show the runs that settled while it was closed.
         tauri::RunEvent::Exit => {
             // A Routine's setup script or condition still running would
-            // otherwise outlive the app (with its whole process group).
+            // otherwise outlive the app (with its whole process group). Its
+            // fire is ended first, so the row says the quit cut it short.
+            if let Some(orch) = app.try_state::<std::sync::Arc<orchestrator::Orchestrator>>() {
+                orch.interrupt_routine_fires();
+            }
             routines::kill_live_groups();
             // Same for a Readiness or Connect probe (each in its own group).
             readiness::kill_in_flight();

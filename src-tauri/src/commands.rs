@@ -646,13 +646,13 @@ pub async fn open_project(state: State<'_, AppState>, path: String) -> AppResult
 }
 
 /// Find-or-create the canonical **Sketchbook** — a real git project at
-/// `~/.octopush/sketchbook` where "think it through first" missions live as TALK
+/// `~/.octopush/sketchbook` ([`sketchbook_path`]) where "think it through first" missions live as TALK
 /// threads (genesis G5). A normal project in every respect (so sketches are
 /// versioned for free and there is NO special "design mission" surface) — it's
 /// just singleton + named, unlike `create_project` which suffixes collisions.
 #[tauri::command]
 pub async fn ensure_sketchbook(state: State<'_, AppState>) -> AppResult<ProjectInfo> {
-    let path = expand_tilde("~/.octopush/sketchbook");
+    let path = sketchbook_path();
     let path_buf = std::path::PathBuf::from(&path);
     if !path_buf.exists() || !crate::git_ops::is_git_repo(&path_buf) {
         std::fs::create_dir_all(&path_buf)?;
@@ -964,7 +964,7 @@ pub async fn list_project_templates() -> AppResult<Vec<crate::project_template::
 /// from a subfolder inside it) and OS-correctly (the backend owns the separator).
 #[tauri::command]
 pub fn sketchbook_path() -> String {
-    expand_tilde("~/.octopush/sketchbook")
+    expand_tilde(&format!("~/{}", crate::secret_places::SKETCHBOOK))
 }
 
 /// Atomically CLAIM a genesis project's one-shot post-build rename (G6),
@@ -3623,25 +3623,10 @@ fn routine_next_due(kind: &str, spec: &str) -> AppResult<Option<String>> {
     Ok(crate::routines::next_due(kind, spec, chrono::Local::now()))
 }
 
-/// Full input validation (schedule spec + cross-field rules like fresh⇒daily),
-/// shared by create and update.
-fn validate_routine_input(input: &crate::db::RoutineInput) -> AppResult<Option<String>> {
-    // Schedule SHAPE first (a clear "invalid recurring schedule: …" beats the
-    // cross-field message when the spec is malformed), then the fresh-cadence
-    // cross-field rule, then compute next_due.
-    crate::routines::validate_schedule(&input.schedule_kind, &input.schedule_spec)
-        .map_err(AppError::Other)?;
-    crate::routines::validate_routine(
-        &input.workspace_mode,
-        &input.schedule_kind,
-        &input.schedule_spec,
-    )
-    .map_err(AppError::Other)?;
-    Ok(crate::routines::next_due(
-        &input.schedule_kind,
-        &input.schedule_spec,
-        chrono::Local::now(),
-    ))
+/// Full input validation, shared by create and update, and with the MCP server
+/// (`routines::validate_input`). Its next due time.
+pub(crate) fn validate_routine_input(input: &crate::db::RoutineInput) -> AppResult<Option<String>> {
+    crate::routines::validate_input(input).map_err(AppError::Other)
 }
 
 /// Preview the next `count` fire times (UTC RFC3339) for a schedule, for the
@@ -10673,6 +10658,19 @@ pub fn claude_known_bad_note(models: Vec<String>) -> AppResult<Option<String>> {
             crate::orchestrator::cli_runner::is_gateway_model,
         )
     }))
+}
+
+/// Direct launcher, on a crew with a Claude Code CLI stage: "Claude Code
+/// 2.1.347+ skips ~/.claude/CLAUDE.md because CLAUDE_CONFIG_DIR points at …"
+/// (#1693). Reads the cached version without probing; `None` when nothing is
+/// skipped or the version is unknown.
+#[tauri::command]
+pub async fn claude_home_instructions_note() -> AppResult<Option<String>> {
+    let version = crate::agent_adapter::claude_cli_version_cached().and_then(|cli| cli.version);
+    // The stage env may need the login shell resolved; keep it off the async runtime.
+    tokio::task::spawn_blocking(move || crate::agent_adapter::home_instructions_note(version.as_deref()))
+        .await
+        .map_err(|e| AppError::Other(format!("instructions task failed: {e}")))
 }
 
 /// Direct launcher: the line saying Codex will skip this repo's `.codex/`

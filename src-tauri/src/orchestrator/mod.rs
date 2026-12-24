@@ -392,6 +392,9 @@ pub struct Orchestrator {
     client: reqwest::Client,
     /// Set of run_ids with an in-flight drive (enforces one active drive per run).
     active: Mutex<std::collections::HashSet<String>>,
+    /// The Routines firing right now, by id, each with its fire's phase
+    /// (`routines::FireGuard`): one fire at a time per Routine.
+    pub(crate) routine_fires: Mutex<std::collections::HashMap<String, &'static str>>,
     /// Per-run cancel flags for the batch currently in flight. A FRESH flag
     /// is installed by the drive loop before each BATCH of concurrent stages
     /// and removed after it, so a stop lands on everything the run currently
@@ -457,6 +460,7 @@ impl Orchestrator {
             test_runner: None,
             client: crate::chat_engine::shared_http_client().clone(),
             active: Mutex::new(std::collections::HashSet::new()),
+            routine_fires: Default::default(),
             cancels: Mutex::new(std::collections::HashMap::new()),
             pause_requests: Mutex::new(std::collections::HashSet::new()),
             raw_events,
@@ -508,6 +512,7 @@ impl Orchestrator {
             test_runner: Some(runner),
             client: crate::chat_engine::shared_http_client().clone(),
             active: Mutex::new(std::collections::HashSet::new()),
+            routine_fires: Default::default(),
             cancels: Mutex::new(std::collections::HashMap::new()),
             pause_requests: Mutex::new(std::collections::HashSet::new()),
             raw_events: events,
@@ -1160,6 +1165,15 @@ impl Orchestrator {
             .error
             .as_deref()
             .is_some_and(crate::orchestrator::cli_runner::is_settings_refused)
+        {
+            return Ok(false);
+        }
+        // A skill or command in the prompt couldn't build its prompt (#1669):
+        // a stronger model gets the same prompt, which can never build.
+        if fresh
+            .error
+            .as_deref()
+            .is_some_and(crate::orchestrator::cli_runner::is_skill_prompt_failed)
         {
             return Ok(false);
         }
