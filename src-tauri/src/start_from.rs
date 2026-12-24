@@ -152,7 +152,9 @@ pub fn run(db: &Mutex<Db>, workspace_id: &str) -> AppResult<StartOutcome> {
         Ok(sha) => {
             let record = StartedFrom { workspace: target.after_name, branch: target.after_branch, sha };
             let json = serde_json::to_string(&record).map_err(|e| refuse(e.to_string()))?;
-            db.lock().meta_set(&format!("{META_PREFIX}{workspace_id}"), &json)?;
+            let db = db.lock();
+            db.meta_set(&format!("{META_PREFIX}{workspace_id}"), &json)?;
+            db.meta_delete(&format!("{LANDED_PREFIX}{workspace_id}"))?;
             Ok(StartOutcome { started_from: Some(record), reason: None })
         }
         Err(reason) => Ok(StartOutcome { started_from: None, reason: Some(reason) }),
@@ -165,4 +167,76 @@ pub fn read(db: &Db, workspace_id: &str) -> AppResult<Option<StartedFrom>> {
     Ok(db
         .meta_get(&format!("{META_PREFIX}{workspace_id}"))?
         .and_then(|v| serde_json::from_str(&v).ok()))
+}
+
+/// `app_meta` key prefix of a stack whose lower layer's PR merged (#1767):
+/// `stack_landed:<workspace id>`. A new start clears it.
+pub const LANDED_PREFIX: &str = "stack_landed:";
+
+/// The branch a stacked mission diffs and opens its PR against (#1767): the
+/// prerequisite it started from, while that one is live and unmerged.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StackBase {
+    pub workspace: String,
+    pub workspace_id: String,
+    pub branch: String,
+}
+
+/// A mission that started from another's branch, for the frontend: the
+/// mission it is stacked on now (`None` once that PR merged or the mission is
+/// gone), whether it ended because that PR merged (`landed`; false when the
+/// mission was only archived or deleted), the branch it started from, and the
+/// base it falls back to.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Stack {
+    pub on: Option<StackBase>,
+    pub landed: bool,
+    pub started_from: String,
+    pub own_base: Option<String>,
+}
+
+/// `workspace_id`'s stack base among `rows` (its project's live missions, as
+/// `Db::list_workspaces` gives them: archived ones left out). `None` with no
+/// start record, once the lower layer's PR merged, or when no other live
+/// mission is on the recorded branch (archived, deleted or renamed).
+fn stack_among(db: &Db, workspace_id: &str, rows: &[crate::db::WorkspaceRow]) -> AppResult<Option<StackBase>> {
+    let Some(record) = read(db, workspace_id)? else { return Ok(None) };
+    if landed(db, workspace_id)? {
+        return Ok(None);
+    }
+    Ok(rows
+        .iter()
+        .find(|r| r.id != workspace_id && r.branch == record.branch)
+        .map(|r| StackBase { workspace: r.name.clone(), workspace_id: r.id.clone(), branch: r.branch.clone() }))
+}
+
+/// `workspace_id`'s stack base, if it has one (see [`stack_among`]).
+pub fn stack_base(db: &Db, workspace_id: &str) -> AppResult<Option<StackBase>> {
+    let Some(ws) = db.get_workspace(workspace_id)? else { return Ok(None) };
+    stack_among(db, workspace_id, &db.list_workspaces(&ws.project_id)?)
+}
+
+/// The stacked branch of each of `rows` that has one, by workspace id; the
+/// collision radar's per-row base.
+pub fn stack_branches(db: &Db, rows: &[crate::db::WorkspaceRow]) -> std::collections::HashMap<String, String> {
+    rows.iter()
+        .filter_map(|r| Some((r.id.clone(), stack_among(db, &r.id, rows).ok()??.branch)))
+        .collect()
+}
+
+/// Whether the PR of the mission `workspace_id` was stacked on merged
+/// ([`mark_landed`] since its last start).
+pub fn landed(db: &Db, workspace_id: &str) -> AppResult<bool> {
+    Ok(db.meta_get(&format!("{LANDED_PREFIX}{workspace_id}"))?.is_some())
+}
+
+/// The lower layer's PR merged: `workspace_id` goes back to its own base.
+/// A no-op for a mission that didn't start from another's branch.
+pub fn mark_landed(db: &Db, workspace_id: &str) -> AppResult<()> {
+    if read(db, workspace_id)?.is_some() {
+        db.meta_set(&format!("{LANDED_PREFIX}{workspace_id}"), "1")?;
+    }
+    Ok(())
 }

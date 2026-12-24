@@ -83,6 +83,7 @@ Current anchors:
 | `header-sandbox` · `header-sandbox-confirm` | Window bar, identity cluster, with a mission: the sandbox toggle (`Shield` while the sandbox is in effect, `ShieldOff` otherwise; disabled for a read-only mission) · the dialog that confirms turning it off | `HeaderSandbox.tsx` via `ContextHeader.tsx` |
 | `context-ships-nothing` | Window bar, identity cluster: the mute `PackageX` glyph beside the Shield (only while the active mission ships nothing, such as Test a ticket) | `ContextHeader.tsx` |
 | `pr-chip-checks` | Window bar, identity cluster, PR chip: the CI checks glyph (only on an open/draft PR whose checks could be read; failing adds "Fix failing checks…" beside it) | `ContextHeader.tsx` |
+| `pr-chip-retarget` | Window bar, identity cluster, PR chip: "Retarget to main" (only on a stacked mission's open/draft PR still based on the branch it started from, once that layer's PR merged) | `ContextHeader.tsx` |
 | `genesis-key-save` · `genesis-begin` · `genesis-sketch` | Genesis block (Welcome / New-project "From a prompt"): the Anthropic key field in the connect panel (only while it shows a field) · the one primary CTA ("Set a crew on it", "Begin step by step" or "Think it through" by the way to begin; "Wake the crew" with a key and no brief) · the "Think it through" way to begin (only when the host has a Sketchbook) | `connect/ConnectRows.tsx` · `GenesisPrompt.tsx` |
 | `welcome-new-study` · `welcome-open-folder` | Welcome, on the prompt card's bar: the "Begin a new study" icon · the "Open a folder from disk" icon (⌘O) | `WelcomeScreen.tsx` |
 | `genesis-modes` · `genesis-mode-own` · `genesis-desk` · `genesis-prompt` | Genesis block (Welcome / New-project "From a prompt"): the ways to begin (the radiogroup) · "A crew, on its own" · the prompt card · the prompt itself | `genesis/ModeChoice.tsx` · `GenesisPrompt.tsx` |
@@ -253,6 +254,7 @@ Current anchors:
 | `review-commit` | Review navigator, under the commit card: the split Commit button (Commit · the chevron for Commit and push) | `ChangesPanel.tsx` |
 | `review-push-ships-nothing` | Review navigator, under Commit: the **Push** / **Publish branch** button while it is off because the mission ships nothing (only then) | `ChangesPanel.tsx` |
 | `pr-composer-create` | PR composer: "Open the pull request" | `PrComposer.tsx` |
+| `pr-composer-stacked` | PR composer, under the branch line: "auth isn't merged yet, so this PR stacks on its branch." and "Open it against main instead" (only for a stacked mission, while the base is the lower layer's branch) | `PrComposer.tsx` |
 | `pr-composer-draft-note` | PR composer, once a draft answered: the note under the form ("Drafted by claude-sonnet-5-5 · $0.02") | `PrComposer.tsx` |
 | `settings-nav-<tab>` | Settings nav item, for `general` `projects` `editor` `models` `routines` `appearance` `usage` `shortcuts` `privacy` `integrations` `account` `about` | `Settings.tsx` |
 | `settings-shortcuts-modes` | Settings › Shortcuts, Navigation: the first mode row ("Run mode" `⌘⇧1`) | `settings/ShortcutsPane.tsx` |

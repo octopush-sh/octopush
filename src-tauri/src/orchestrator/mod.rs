@@ -2175,17 +2175,18 @@ impl Orchestrator {
     /// inputs as `project_collisions`). Best-effort: `None` on any lookup
     /// failure, a single live workspace, or no overlap.
     fn concurrent_work_note(&self, run: &crate::db::RunRow) -> Option<String> {
-        let (rows, project_path) = {
+        let (rows, project_path, stacks) = {
             let db = self.db.lock();
             let ws = db.get_workspace(&run.workspace_id).ok()??;
             let rows = db.list_workspaces(&ws.project_id).ok()?;
             let path = db.get_project(&ws.project_id).ok()?.map(|p| p.path);
-            (rows, path)
+            let stacks = crate::start_from::stack_branches(&db, &rows);
+            (rows, path, stacks)
         };
         if rows.len() < 2 {
             return None;
         }
-        let inputs = crate::collisions::scan_inputs(rows, project_path.as_deref());
+        let inputs = crate::collisions::scan_inputs(rows, project_path.as_deref(), &stacks);
         let report = crate::collisions::CollisionCache::default().scan(&inputs);
         crate::collisions::concurrent_work_note(&report, &run.workspace_id)
     }
