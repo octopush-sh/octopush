@@ -12,6 +12,8 @@ import { IconButton } from "../components/controls/IconButton";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { QuickViewEditor, docText, replaceDoc } from "./QuickViewEditor";
 import { QuickViewPreview } from "./QuickViewPreviews";
+import { StatusLine } from "../components/StatusLine";
+import { reportTime, statusReport } from "../lib/statusReport";
 import {
   defaultLayout,
   detectEol,
@@ -533,21 +535,28 @@ export function QuickViewApp() {
 
       {/* Status line */}
       {loaded.status === "ready" && (
-        <footer className="flex h-6 shrink-0 items-center gap-3 border-t border-octo-hairline bg-octo-panel px-3 font-mono text-[10px] text-octo-mute">
+        <footer className="flex min-h-6 shrink-0 items-start gap-3 border-t border-octo-hairline bg-octo-panel px-3 py-1 font-mono text-[10px] leading-[15px] text-octo-mute">
           <span>{LANG_LABEL[lang] ?? lang}</span>
           <span>{lines.toLocaleString()} lines</span>
           <span className={dirty ? "text-octo-brass" : undefined}>
             {saving ? "saving" : dirty ? "unsaved" : "saved"}
           </span>
           {notice && (
-            <span className="octo-fade-in min-w-0 truncate text-octo-danger" title={notice}>
-              {notice}
-            </span>
+            <StatusLine
+              key={notice}
+              text={notice}
+              copy={() => statusReport(notice, [["File", path], ["Time", reportTime(Date.now())]])}
+              box="octo-fade-in"
+              className="text-octo-danger"
+            />
           )}
           {jsonError && (
-            <span className="octo-fade-in min-w-0 truncate text-octo-danger" title={jsonError}>
-              {jsonError}
-            </span>
+            <StatusLine
+              text={jsonError}
+              copy={() => statusReport(jsonError, [["File", path]])}
+              box="octo-fade-in"
+              className="text-octo-danger"
+            />
           )}
         </footer>
       )}

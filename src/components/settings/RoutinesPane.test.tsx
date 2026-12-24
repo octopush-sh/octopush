@@ -14,6 +14,9 @@ vi.mock("../../hooks/useUnapprovedRepoHooks", () => ({
   },
 }));
 
+const copyToClipboard = vi.hoisted(() => vi.fn(async (_text: string) => true));
+vi.mock("../../lib/clipboard", () => ({ copyToClipboard }));
+
 import { RoutinesPane } from "./RoutinesPane";
 import { useEntitlementStore } from "../../stores/entitlementStore";
 import { useRoutinesStore } from "../../stores/routinesStore";
@@ -186,6 +189,57 @@ describe("RoutinesPane repo hooks (#1596)", () => {
     // The version a fire skipped on wins: the row approves exactly that.
     expect(screen.getByText("Skipped: this repo's hooks aren't approved yet.")).toBeInTheDocument();
     expect(screen.getAllByRole("button", { name: "Run with these" })).toHaveLength(1);
+  });
+});
+
+describe("RoutinesPane: an error that can be read, selected and copied (#1898)", () => {
+  const at = "2026-12-22T13:00:00Z";
+  const routine = (over: Partial<Routine>): Routine => ({
+    id: "r1", name: "Nightly sweep", projectId: "pa", pipelineId: "p", task: "t", referenceModel: null, stageOverrides: null,
+    budgetUsd: null, scheduleKind: "daily", scheduleSpec: "06:00", workspaceMode: "fresh", fixedWorkspaceId: null, baseBranch: null,
+    branchPrefix: null, enabled: true, lastFiredAt: null, nextDueAt: null, lastRunId: null, createdAt: "t", lastCheckedAt: at, ...over,
+  });
+  const show = (over: Partial<Routine>) => {
+    setPlan(["routines.scheduled"]);
+    useProjectStore.setState({ recent: [{ id: "pa", name: "sample", path: "/code/sample" }] as never });
+    useRoutinesStore.setState({ routines: [routine(over)] });
+    render(<RoutinesPane />);
+  };
+  const copied = async () => {
+    copyToClipboard.mockClear();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Copy this error" })));
+    return copyToClipboard.mock.calls[0][0];
+  };
+
+  it("copies the whole unreadable-hooks line with the routine, its repo and when", async () => {
+    show({ lastOutcome: "repo hooks unreadable: .claude/skills/sample-ratelimit-js is a linked folder" });
+    const line = screen.getByTestId("repo-hooks-unreadable-skip");
+    const text = "Can't read this repo's hooks: .claude/skills/sample-ratelimit-js is a linked folder. Fix the file to run this Routine.";
+    expect(line).toHaveClass("octo-selectable");
+    expect(line).toHaveAttribute("title", text);
+    // One Copy, though the outcome above says the same thing.
+    expect(await copied()).toMatch(
+      /^Can't read this repo's hooks: .+ to run this Routine\.\n\nRoutine: Nightly sweep\nRepo: sample \(\/code\/sample\)\nTime: 2026-12-2\d \d\d:\d\d \(UTC[+-]\d\d:\d\d\)$/,
+    );
+    expect(copyToClipboard.mock.calls[0][0].startsWith(text)).toBe(true);
+  });
+
+  it("opens everything a failed condition printed, and copies it without the relative time", async () => {
+    const outcome = "condition error: exit 2 · step one · gh: command not found\nchecking…\nstep one\ngh: command not found";
+    show({ lastOutcome: outcome });
+    const line = screen.getByTestId("routine-last-check");
+    expect(line).toHaveClass("octo-selectable");
+    expect(line.textContent).toMatch(/^condition error: exit 2 · step one · gh: command not found · /);
+    expect(line.textContent).not.toContain("checking…");
+    fireEvent.click(screen.getByRole("button", { name: "Whole message" }));
+    expect(line.textContent).toMatch(/\nchecking…\nstep one\ngh: command not found$/);
+    expect(await copied()).toMatch(new RegExp(`^${outcome.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\n\nRoutine: Nightly sweep\n`));
+  });
+
+  it("offers no Copy beside a fire that went well or had nothing to do", () => {
+    show({ lastOutcome: "condition not met" });
+    expect(screen.getByTestId("routine-last-check")).toHaveClass("octo-selectable");
+    expect(screen.queryByRole("button", { name: "Copy this error" })).toBeNull();
   });
 });
 

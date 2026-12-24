@@ -11,6 +11,7 @@ import { pushToast } from "./Toasts";
 import { sandboxOnBody } from "../lib/shareWithMissions";
 import { SandboxOffDialog } from "./HeaderSandbox";
 import { useFirstBuildOnItsOwn } from "../stores/firstBuildStore";
+import { errorText } from "../lib/statusReport";
 
 /**
  * Where the crew runs and whether it runs while you're away: two facts in the
@@ -93,7 +94,7 @@ export function RunsInFact({ workspaceId, openFact, onOpenFact }: { workspaceId:
           : { level: "info", title: "Sandbox off", body: "This mission's agents run with your normal permissions." },
       );
     } catch (e) {
-      pushToast({ level: "error", title: "Couldn't change the sandbox", body: String(e).split("\n")[0] });
+      pushToast({ level: "error", title: "Couldn't change the sandbox", body: errorText(e) });
     } finally {
       setEnabling(false);
     }

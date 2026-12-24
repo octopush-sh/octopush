@@ -138,7 +138,7 @@ describe("DirectCanvas viewed-run routing", () => {
     await act(async () => fireEvent.click(screen.getByText("answer")));
     expect(answerBlocker).toHaveBeenCalledWith("r1", "s1", ["yes"]);
     expect(screen.getByText("Nothing changed")).toBeInTheDocument();
-    expect(screen.getByText("other: Another stage of this run is still at work.")).toBeInTheDocument();
+    expect(screen.getByText("Another stage of this run is still at work.")).toBeInTheDocument();
     expect(refreshDetail).toHaveBeenCalledWith("r1");
     act(() => resetToastsForTest());
   });

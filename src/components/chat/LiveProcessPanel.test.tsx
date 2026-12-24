@@ -145,7 +145,7 @@ describe("LiveProcessPanel", () => {
       fireEvent.click(screen.getByRole("button", { name: "Stop proc-1" }));
     });
     expect(ipc.stopBackgroundProcess).toHaveBeenCalledWith("t-1", "proc-1");
-    expect(screen.getByRole("alert")).toHaveTextContent("Couldn't stop it: Error: busy");
+    expect(screen.getByRole("alert")).toHaveTextContent("Couldn't stop it: busy");
     vi.mocked(ipc.openFileInSystem).mockResolvedValueOnce(undefined);
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Open http://localhost:5173" }));
@@ -223,6 +223,11 @@ describe("LiveProcessPanel", () => {
     vi.mocked(ipc.listWorkspaceBackgroundProcesses).mockRejectedValueOnce(new Error("daemon gone"));
     await mount();
     expect(screen.getByRole("alert")).toHaveTextContent("The agent's background processes couldn't be listed.");
+    // What went wrong was only in the tooltip (#1898).
+    expect(screen.getByRole("alert")).not.toHaveTextContent("daemon gone");
+    fireEvent.click(screen.getByRole("button", { name: "Whole message" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("daemon gone");
+    expect(screen.getByRole("button", { name: "Copy this error" })).toBeInTheDocument();
     seed([proc()]);
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Look again" }));

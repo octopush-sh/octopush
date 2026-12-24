@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { ipc, type BackgroundProcess } from "../lib/ipc";
 import type { BufferedOutput } from "../components/chat/XtermSurface";
 import { portUrl } from "../lib/served";
+import { errorText } from "../lib/statusReport";
 
 /** The event that carries a conversation's background processes, whole, on
  *  every change (`chat_engine::BACKGROUND_PROCESSES_EVENT`). */
@@ -136,7 +137,7 @@ export const useBackgroundProcessStore = create<BackgroundProcessState>((set, ge
         return { byThread, loadErrorByWs: without(s.loadErrorByWs, workspaceId) };
       });
     } catch (e) {
-      const why = String(e).split("\n")[0] || "unknown error";
+      const why = errorText(e) || "unknown error";
       set((s) => ({ loadErrorByWs: { ...s.loadErrorByWs, [workspaceId]: why } }));
     }
   },
@@ -156,7 +157,7 @@ export const useBackgroundProcessStore = create<BackgroundProcessState>((set, ge
         set((s) => ({ errorByProc: { ...s.errorByProc, [key]: "It is still running: it didn't end when told to stop." } }));
       }
     } catch (e) {
-      const why = String(e).split("\n")[0];
+      const why = errorText(e);
       set((s) => ({ errorByProc: { ...s.errorByProc, [key]: `Couldn't stop it: ${why}` } }));
     } finally {
       set((s) => ({ stopping: without(s.stopping, key) }));

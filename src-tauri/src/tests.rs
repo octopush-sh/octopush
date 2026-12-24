@@ -9690,11 +9690,11 @@ mod orchestrator_tests {
         let cmd = "echo 'checking…' >&2; echo 'deploy-if-ready: step one' >&2; echo 'gh: command not found' >&2; exit 2";
         match evaluate_condition(cmd, &dir, Duration::from_secs(5)).await {
             ConditionEval::Error(msg) => {
-                assert_eq!(msg, "exit 2 · deploy-if-ready: step one · gh: command not found");
-                assert_eq!(
-                    SkipReason::ConditionError(msg).label(),
-                    "condition error: exit 2 · deploy-if-ready: step one · gh: command not found",
-                );
+                // The first line, then all it printed (#1898): the line leaves
+                // "checking…" out.
+                let whole = "exit 2 · deploy-if-ready: step one · gh: command not found\nchecking…\ndeploy-if-ready: step one\ngh: command not found";
+                assert_eq!(msg, whole);
+                assert_eq!(SkipReason::ConditionError(msg).label(), format!("condition error: {whole}"));
             }
             other => panic!("exit 2 must be an error, got {other:?}"),
         }
@@ -9718,9 +9718,16 @@ mod orchestrator_tests {
         assert_eq!(classify_condition_exit(Some(0), "noise"), ConditionEval::Met);
         assert_eq!(classify_condition_exit(Some(1), "noise"), ConditionEval::NotMet);
         assert_eq!(classify_condition_exit(Some(2), ""), ConditionEval::Error("exit 2".into()));
-        assert_eq!(classify_condition_exit(Some(2), "a\n\nb\nc\n"), ConditionEval::Error("exit 2 · b · c".into()));
+        assert_eq!(classify_condition_exit(Some(2), "b\nc\n"), ConditionEval::Error("exit 2 · b · c".into()));
         assert_eq!(classify_condition_exit(None, "x"), ConditionEval::Error("killed by a signal · x".into()));
+        // What the first line leaves out follows it, whole (#1898): earlier
+        // lines, and the end of a line it cut.
+        assert_eq!(classify_condition_exit(Some(2), "a\n\nb\nc\n"), ConditionEval::Error("exit 2 · b · c\na\n\nb\nc".into()));
         let long = "e".repeat(500);
+        match classify_condition_exit(Some(2), &long) {
+            ConditionEval::Error(msg) => assert_eq!(msg.split_once('\n').map(|(_, rest)| rest), Some(long.as_str())),
+            other => panic!("expected an error, got {other:?}"),
+        }
         let tail = stderr_tail(&long);
         assert_eq!(tail.chars().count(), 160);
         assert!(tail.ends_with('…'));
@@ -11360,6 +11367,11 @@ mod orchestrator_tests {
     #[test]
     fn skip_reason_launch_refused_carries_the_real_reason() {
         use crate::routines::{FireOutcome, SkipReason};
+        // A workspace that was kept is said on the first line, the one the
+        // row shows, never after what the command printed (#1898).
+        let kept = SkipReason::WorkspaceKept(Box::new(SkipReason::SetupFailed("exit 1 · c\nb\nc".into())));
+        assert_eq!(kept.label(), "setup failed: exit 1 · c · workspace kept: it has a run\nb\nc");
+
         let reason = SkipReason::LaunchRefused("monthly quota reached".into());
         assert_eq!(reason.label(), "monthly quota reached");
         assert_ne!(reason.label(), SkipReason::Busy.label(), "not mislabelled busy");

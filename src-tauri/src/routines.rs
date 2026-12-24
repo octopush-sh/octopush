@@ -67,7 +67,7 @@ pub enum SkipReason {
     /// The workspace couldn't be resolved (deleted / off-disk / unconfigured).
     WorkspaceUnavailable,
     /// The guarded launch refused the run (monthly quota, budget, parallel-runs
-    /// gate, lease) — carries the refusal's first line so the toast/`last_outcome`
+    /// gate, lease) — carries the whole refusal so the toast/`last_outcome`
     /// name the real reason instead of a misleading "workspace busy".
     LaunchRefused(String),
     /// A fresh worktree's setup script failed — the worktree is discarded and
@@ -149,7 +149,14 @@ impl SkipReason {
             SkipReason::TurnedOff => "turned off before it launched".to_string(),
             SkipReason::Deleted => "deleted before it launched".to_string(),
             SkipReason::Interrupted => INTERRUPTED_LABEL.to_string(),
-            SkipReason::WorkspaceKept(reason) => format!("{}{WORKSPACE_KEPT_NOTE}", reason.label()),
+            // On the first line, which is what the row shows until it is opened.
+            SkipReason::WorkspaceKept(reason) => {
+                let label = reason.label();
+                match label.split_once('\n') {
+                    Some((first, rest)) => format!("{first}{WORKSPACE_KEPT_NOTE}\n{rest}"),
+                    None => format!("{label}{WORKSPACE_KEPT_NOTE}"),
+                }
+            }
         }
     }
 
@@ -298,11 +305,12 @@ const LOGIN_PATH_TIMEOUT: Duration = Duration::from_secs(5);
 /// (banners, `nvm` notices) can't be mistaken for it.
 const PATH_MARKER: &str = "__OCTOPUSH_PATH__";
 
-/// How many trailing stderr lines a condition error keeps for `last_outcome`.
+/// How many trailing stderr lines the first line of a failure's
+/// `last_outcome` holds.
 const STDERR_TAIL_LINES: usize = 2;
 
-/// Cap on the stderr part of a condition error, so one noisy line can't flood
-/// the Routines list.
+/// Cap on the stderr part of that first line, which is what the Routines list
+/// shows until the row is opened; the rest is under it (`failure_report`).
 const STDERR_TAIL_MAX_CHARS: usize = 160;
 
 /// Pull the PATH printed between two `PATH_MARKER`s out of a login shell's
@@ -384,6 +392,22 @@ pub fn stderr_tail(stderr: &str) -> String {
     format!("{cut}…")
 }
 
+/// Why a routine's command failed, for `last_outcome` (#1898): `what` and the
+/// stderr tail on the first line, then, when that line left some of it out,
+/// what the command printed, whole up to `error::KEPT_OUTPUT_MAX_CHARS`.
+fn failure_report(what: &str, stderr: &str) -> String {
+    let tail = stderr_tail(stderr);
+    if tail.is_empty() {
+        return what.to_string();
+    }
+    let line = format!("{what} · {tail}");
+    let printed = stderr.lines().filter(|l| !l.trim().is_empty()).count();
+    if printed <= STDERR_TAIL_LINES && !tail.ends_with('…') {
+        return line;
+    }
+    format!("{line}\n{}", crate::error::kept_output(stderr))
+}
+
 /// Classify a finished condition: exit 0 ⇒ `Met`, exit 1 ⇒ `NotMet`, anything
 /// else (exit 2, 127, killed by a signal) ⇒ `Error` carrying the stderr tail,
 /// so a broken check never reads as a legitimate "nothing to do".
@@ -394,12 +418,7 @@ pub fn classify_condition_exit(code: Option<i32>, stderr: &str) -> ConditionEval
         Some(n) => format!("exit {n}"),
         None => "killed by a signal".to_string(),
     };
-    let tail = stderr_tail(stderr);
-    if tail.is_empty() {
-        ConditionEval::Error(what)
-    } else {
-        ConditionEval::Error(format!("{what} · {tail}"))
-    }
+    ConditionEval::Error(failure_report(&what, stderr))
 }
 
 /// Read a child pipe to the end, lossily (a condition's stderr is shown, never
@@ -520,15 +539,15 @@ pub fn discards_on_setup_failure(outcome: crate::workspace::CreateOutcome) -> bo
     outcome == crate::workspace::CreateOutcome::Created
 }
 
-/// exit 0 ⇒ `Ok`; anything else ⇒ `Err("exit N · <stderr tail>")`.
+/// exit 0 ⇒ `Ok`; anything else ⇒ `Err("exit N · <stderr tail>")`, with the
+/// whole stderr under it when the tail left some out (`failure_report`).
 pub fn classify_setup_exit(code: Option<i32>, stderr: &str) -> Result<(), String> {
     let what = match code {
         Some(0) => return Ok(()),
         Some(n) => format!("exit {n}"),
         None => "killed by a signal".to_string(),
     };
-    let tail = stderr_tail(stderr);
-    Err(if tail.is_empty() { what } else { format!("{what} · {tail}") })
+    Err(failure_report(&what, stderr))
 }
 
 /// Run `command` under `bash -c` in `cwd` with `PATH = path`, bounded by
@@ -1613,9 +1632,9 @@ impl Orchestrator {
             let _ = self.db().lock().delete_run(&run_id);
             // Carry the refusal's real reason (quota / budget / parallel-runs /
             // lease) — NOT a misleading "workspace busy" on an idle workspace.
-            let reason = e.to_string();
-            let first_line = reason.lines().next().unwrap_or("launch refused").trim().to_string();
-            return Ok(FireOutcome::Skipped(SkipReason::LaunchRefused(first_line)));
+            let reason = e.to_string().trim().to_string();
+            let reason = if reason.is_empty() { "launch refused".to_string() } else { reason };
+            return Ok(FireOutcome::Skipped(SkipReason::LaunchRefused(reason)));
         }
         Ok(FireOutcome::Dispatched)
     }

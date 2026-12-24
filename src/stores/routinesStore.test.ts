@@ -45,6 +45,19 @@ describe("routinesStore — run-now pending state", () => {
     expect(useRoutinesStore.getState().runningNow).not.toContain("r1");
   });
 
+  it("says a skip's first line in the sentence, and hands the toast all of it (#1898)", async () => {
+    const reason = "condition error: exit 2 · gh: command not found\nchecking…\ngh: command not found";
+    runRoutineNow.mockResolvedValue({ outcome: "skipped", skip: "condition_error", reason });
+    await useRoutinesStore.getState().runNow("r1");
+    expect(pushToast).toHaveBeenCalledWith(expect.objectContaining({
+      body: "The window was skipped — condition error: exit 2 · gh: command not found.", detail: reason,
+    }));
+    pushToast.mockReset();
+    runRoutineNow.mockResolvedValue({ outcome: "skipped", skip: "condition_not_met", reason: "condition not met" });
+    await useRoutinesStore.getState().runNow("r1");
+    expect(pushToast.mock.calls[0][0].detail).toBeUndefined();
+  });
+
   it("ignores a re-click for the same routine while it is still running", async () => {
     let resolve!: (v: { outcome: string }) => void;
     runRoutineNow.mockReturnValue(new Promise((r) => { resolve = r; }));

@@ -377,7 +377,8 @@ describe("RunFlow — tool calls Claude Code refused (#893)", () => {
     };
     const done = [mk({ id: "a", status: "done", substrate: "cli", refusedCalls: 2 })];
     render(<RunFlow stages={done} selectedStageId="a" beaconStageId={null} onSelectStage={() => {}} />);
-    expect(screen.getByText("VERDICT: PASS")).toBeInTheDocument();
+    // The card is a button, so a verdict it cuts is whole in its tooltip (#1898).
+    expect(screen.getByText("VERDICT: PASS").closest("[title='VERDICT: PASS']")).not.toBeNull();
     const note = screen.getByText("2 tool calls refused");
     expect(note).toHaveClass("text-octo-warning");
     expect(note.className).not.toMatch(/brass/);

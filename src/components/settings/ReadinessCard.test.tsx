@@ -3,7 +3,7 @@
  * shows its status, and a failing row its fix and a copyable command.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import type { ReadinessCheck } from "../../lib/ipc";
 
 const readinessCheck = vi.fn();
@@ -349,7 +349,23 @@ describe("ReadinessCard", () => {
     fireEvent.click(within(r).getByRole("button", { name: "See what this workspace caches" }));
     expect(onShowCaches).toHaveBeenCalledTimes(1);
     // Only the disk row carries the link.
-    expect(within(screen.getByTestId("readiness-row-gh")).queryByRole("button")).toBeNull();
+    expect(within(screen.getByTestId("readiness-row-gh")).queryByRole("button", { name: /caches/ })).toBeNull();
+  });
+
+  it("a failed row's result can be selected and copied with its check, status and fix (#1898)", async () => {
+    copyToClipboard.mockReset().mockResolvedValue(true);
+    const value = "The sign-in check exited 1: getaddrinfo ENOTFOUND gateway.example.test";
+    readinessCheck.mockResolvedValue([
+      row({ id: "auth", label: "Claude sign-in", status: "fail", value, fix: "Sign in again.", command: "claude auth login" }),
+      row({ id: "git", label: "git", value: "2.39.3" }),
+    ]);
+    render(<ReadinessCard />);
+    const failed = within(await screen.findByTestId("readiness-row-auth"));
+    expect(failed.getByTestId("readiness-value")).toHaveClass("octo-selectable");
+    expect(failed.getByTestId("readiness-value")).toHaveAttribute("title", value);
+    await act(async () => fireEvent.click(failed.getByRole("button", { name: "Copy this result" })));
+    expect(copyToClipboard.mock.calls[0][0]).toContain(`${value}\n\nCheck: Claude sign-in\nStatus: Failed\nFix: Sign in again.\nCommand: claude auth login\nTime: `);
+    expect(within(screen.getByTestId("readiness-row-git")).queryByRole("button")).toBeNull();
   });
 
   it("anchors the Codex CLI row for the tour and offers its sign-in command", async () => {

@@ -9,6 +9,8 @@ import {
   useBackgroundProcessStore,
 } from "../../stores/backgroundProcessStore";
 import { Reveal } from "../primitives/Reveal";
+import { StatusLine } from "../StatusLine";
+import { reportTime, statusReport } from "../../lib/statusReport";
 import { XtermSurface } from "./XtermSurface";
 
 /** The panel's Stop, for a `$` process and an agent's alike. */
@@ -118,9 +120,20 @@ export function BackgroundProcessRow({ process: p, workspaceName, threadTitle, n
         </span>
       </div>
       {error && (
-        <p role="alert" className="octo-fade-in pb-1 pl-[30px] pr-3 font-mono text-[10px] text-octo-rouge">
-          {error}
-        </p>
+        <StatusLine
+          role="alert"
+          text={error}
+          lines={3}
+          copy={() =>
+            statusReport(error, [
+              ["Process", `${p.id} · ${p.command}`],
+              ["Workspace", workspaceName],
+              ["Time", reportTime(Date.now())],
+            ])
+          }
+          box="octo-fade-in pb-1 pl-[30px] pr-3"
+          className="font-mono text-[10px] leading-[1.5] text-octo-rouge"
+        />
       )}
       <Reveal open={open}>{seen && <ProcessOutputView threadId={p.threadId} id={p.id} />}</Reveal>
     </li>

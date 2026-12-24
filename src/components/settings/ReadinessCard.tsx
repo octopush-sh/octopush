@@ -15,6 +15,8 @@ import { RepoHooksNote } from "../RepoHooksNote";
 import { libraryModels, readinessRetirementCheck } from "../../lib/modelRetirement";
 import { claudeRecommendedNote } from "../../lib/claudeCli";
 import { tourId } from "../../lib/tour/ids";
+import { StatusLine } from "../StatusLine";
+import { reportTime, statusReport } from "../../lib/statusReport";
 import { FOCUS_RING, ICON_BUTTON_CLASS, buttonClass } from "../controls/Button";
 import { ROW_PAD, ROW_TITLE, SectionTitle, SettingsCard, formatRelative } from "./shared";
 
@@ -95,7 +97,14 @@ export function ReadinessCard({ onShowCaches }: { onShowCaches?: () => void } = 
       </SectionTitle>
       <SettingsCard tour={tourId("settings-readiness-card")} testId="readiness-card">
         {error && (
-          <p className={`octo-pop-in ${ROW_PAD} text-[12px] text-octo-rouge`}>Couldn't run the checks: {error}</p>
+          <div className={`octo-pop-in ${ROW_PAD}`}>
+            <StatusLine
+              text={`Couldn't run the checks: ${error}`}
+              lines={3}
+              copy={() => statusReport(`Couldn't run the checks: ${error}`, [["Where", "Readiness"], ["Time", reportTime(Date.now())]])}
+              className="text-[12px] leading-[1.5] text-octo-rouge"
+            />
+          </div>
         )}
 
         {neverChecked && (
@@ -126,6 +135,7 @@ export function ReadinessCard({ onShowCaches }: { onShowCaches?: () => void } = 
               <ReadinessRow
                 key={c.id ?? i}
                 check={c}
+                checkedAt={checkedAt}
                 index={i}
                 note={
                   c.id === "claude" ? claudeRecommendedNote(c.recommended, { inRun: claudeInRun }) : null
@@ -155,7 +165,11 @@ export function ReadinessCard({ onShowCaches }: { onShowCaches?: () => void } = 
                   </span>
                 </div>
                 <div className="pl-[26px]">
-                  <RepoHooksNote notice={u} onApprove={() => unapprovedHooks.approve(u)} />
+                  <RepoHooksNote
+                    notice={u}
+                    onApprove={() => unapprovedHooks.approve(u)}
+                    facts={() => [["Check", "Repo hooks"], ["Repo", u.projectName], ["Time", reportTime(checkedAt)]]}
+                  />
                 </div>
               </li>
             ))}
@@ -194,11 +208,13 @@ export function ReadinessCard({ onShowCaches }: { onShowCaches?: () => void } = 
 
 function ReadinessRow({
   check,
+  checkedAt,
   index,
   note,
   onShowCaches,
 }: {
   check: ReadinessCheck;
+  checkedAt: number | null;
   index: number;
   /** Shown under the row whatever its status; never a verdict. */
   note?: string | null;
@@ -230,16 +246,34 @@ function ReadinessRow({
         </span>
         <div className="min-w-0 flex-1">
           <div className={`truncate ${ROW_TITLE}`}>{check.label}</div>
-          <div className="octo-tabular mt-0.5 truncate font-mono text-[11px] text-octo-sage">{check.value}</div>
+          <StatusLine
+            text={check.value}
+            testId="readiness-value"
+            copy={
+              check.status === "ok"
+                ? undefined
+                : () =>
+                    statusReport(check.value, [
+                      ["Check", check.label],
+                      ["Status", statusWord],
+                      ["Fix", check.fix],
+                      ["Command", check.command],
+                      ["Time", reportTime(checkedAt)],
+                    ])
+            }
+            copyLabel="Copy this result"
+            box="mt-0.5"
+            className="octo-tabular font-mono text-[11px] leading-[1.5] text-octo-sage"
+          />
         </div>
         <span className={`shrink-0 text-right text-[12px] font-medium ${tone}`}>{statusWord}</span>
       </div>
       {check.status !== "ok" && check.fix && (
         <div className="mt-2 pl-[26px]">
-          <p className="text-[12px] leading-[1.5] text-octo-sage">{check.fix}</p>
+          <p className="octo-selectable text-[12px] leading-[1.5] text-octo-sage">{check.fix}</p>
           {check.command && (
             <div className="mt-1.5 flex items-center gap-1.5">
-              <code className="min-w-0 truncate rounded-control bg-octo-panel-2 px-[7px] py-[3px] font-mono text-[11px] text-octo-ivory">
+              <code className="octo-selectable min-w-0 break-words rounded-control bg-octo-panel-2 px-[7px] py-[3px] font-mono text-[11px] text-octo-ivory">
                 {check.command}
               </code>
               <button
@@ -273,7 +307,7 @@ function ReadinessRow({
         <p
           data-tour="settings-readiness-claude-note"
           data-testid="readiness-note"
-          className="octo-fade-in mt-1.5 pl-[26px] text-[12px] leading-[1.5] text-octo-sage"
+          className="octo-fade-in octo-selectable mt-1.5 pl-[26px] text-[12px] leading-[1.5] text-octo-sage"
         >
           {note}
         </p>
@@ -282,7 +316,7 @@ function ReadinessRow({
         <p
           data-tour={check.id === "claude" ? tourId("settings-readiness-home-instructions") : undefined}
           data-testid="readiness-notice"
-          className="octo-fade-in mt-1.5 pl-[26px] text-[12px] leading-[1.5] text-octo-sage"
+          className="octo-fade-in octo-selectable mt-1.5 pl-[26px] text-[12px] leading-[1.5] text-octo-sage"
         >
           {check.notice}
         </p>

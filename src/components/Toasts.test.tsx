@@ -106,4 +106,55 @@ describe("ToastContainer", () => {
     expect(command).toHaveClass("octo-selectable", "font-mono");
     expect(command.parentElement).toHaveTextContent("Run claude auth login in a terminal.");
   });
+
+  describe("one that can be read, selected and copied (#1898)", () => {
+    const card = (title: string) => screen.getByText(title).closest("[data-level]")!;
+
+    it("stays while the pointer or the focus is on it, and its time starts again after", () => {
+      render(<ToastContainer />);
+      act(() => pushToast({ level: "error", title: "Held", body: "boom" }));
+      act(() => vi.advanceTimersByTime(4000));
+      fireEvent.mouseEnter(card("Held"));
+      act(() => vi.advanceTimersByTime(60_000));
+      expect(screen.getByText("Held")).toBeInTheDocument();
+      fireEvent.mouseLeave(card("Held"));
+      act(() => vi.advanceTimersByTime(4999));
+      expect(screen.getByText("Held")).toBeInTheDocument();
+      act(() => vi.advanceTimersByTime(1));
+      expect(screen.queryByText("Held")).toBeNull();
+    });
+
+    it("stays once opened, until it is folded", () => {
+      render(<ToastContainer />);
+      act(() => pushToast({ level: "error", title: "Opened", body: "fatal: no remote\nhint: add one" }));
+      expect(screen.getByRole("alert")).not.toHaveTextContent("hint: add one");
+      fireEvent.click(screen.getByRole("button", { name: "Whole message" }));
+      expect(screen.getByRole("alert")).toHaveTextContent("hint: add one");
+      act(() => vi.advanceTimersByTime(60_000));
+      expect(screen.getByText("Opened")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Whole message" }));
+      act(() => vi.advanceTimersByTime(5000));
+      expect(screen.queryByText("Opened")).toBeNull();
+    });
+
+    it("leaves on its own when the view changes while the pointer is on it", () => {
+      const { rerender } = render(<Shell view="welcome" />);
+      act(() => pushToast({ level: "error", title: "Swapped", body: "boom" }));
+      fireEvent.mouseEnter(card("Swapped"));
+      rerender(<Shell view="project" />);
+      expect(screen.getByText("Swapped")).toBeInTheDocument();
+      act(() => vi.advanceTimersByTime(5000));
+      expect(screen.queryByText("Swapped")).toBeNull();
+    });
+
+    it("announces the words and not the buttons, and offers Copy on an error or a detail", () => {
+      render(<ToastContainer />);
+      act(() => pushToast({ level: "error", title: "Failed", body: "boom" }));
+      expect(screen.getByRole("alert").textContent).toBe("Failedboom");
+      expect(screen.getAllByRole("button", { name: "Copy this error" })).toHaveLength(1);
+      act(() => pushToast({ level: "info", title: "Nothing to run", body: "The window was skipped — exit 2.", detail: "exit 2\ngh: command not found" }));
+      act(() => pushToast({ level: "success", title: "Pushed", body: "done" }));
+      expect(screen.getAllByRole("button", { name: "Copy this error" })).toHaveLength(2);
+    });
+  });
 });

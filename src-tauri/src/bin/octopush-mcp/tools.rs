@@ -1148,7 +1148,12 @@ fn get_run(db: &Db, args: &Value) -> Result<Value, String> {
 // ── routine handlers ──────────────────────────────────────────────────────
 
 fn list_routines(db: &Db) -> Result<Value, String> {
-    let routines = db.list_routines().map_err(|e| e.to_string())?;
+    let mut routines = db.list_routines().map_err(|e| e.to_string())?;
+    // The outcome's first line only: what a failed command printed under it
+    // (#1898) is for the Routines pane on this Mac, not for an outside agent.
+    for r in &mut routines {
+        r.last_outcome = r.last_outcome.take().map(|o| o.lines().next().unwrap_or_default().to_string());
+    }
     Ok(json!({ "routines": routines }))
 }
 
@@ -2149,6 +2154,20 @@ mod tests {
         assert_eq!(r["workspaceMode"], "fixed");
         assert!(r["nextDueAt"].is_string());
         assert_eq!(r["enabled"], false);
+    }
+
+    /// What a routine's failed command printed stays on the Mac (#1898): an
+    /// agent reads the outcome's first line, as it did before the rest was kept.
+    #[test]
+    fn list_routines_leaves_out_what_a_failed_command_printed() {
+        let (db, proj, pipe, ws) = seeded_routine_db();
+        let id = create_routine(&db, &fixed_routine_args(&proj, &pipe, &ws)).unwrap()["routineId"].as_str().unwrap().to_string();
+        let outcome = "condition error: exit 2 · b · c\na sample secret\nb\nc";
+        db.set_routine_fire_result(&id, "2026-12-22T13:00:00Z", outcome).unwrap();
+        assert_eq!(db.get_routine(&id).unwrap().unwrap().last_outcome.as_deref(), Some(outcome));
+        let payload = list_routines(&db).unwrap();
+        assert_eq!(payload["routines"][0]["lastOutcome"], "condition error: exit 2 · b · c");
+        assert!(!payload.to_string().contains("a sample secret"));
     }
 
     /// update_routine changes fields, recomputes next_due, and leaves enabled alone.

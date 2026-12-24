@@ -14,6 +14,8 @@ import { ConfirmDialog } from "../ConfirmDialog";
 import { Button, FOCUS_RING, IconAction } from "../controls/Button";
 import { Chip } from "../controls/Chip";
 import { Reveal } from "../primitives/Reveal";
+import { StatusLine } from "../StatusLine";
+import { errorText, reportTime, statusReport } from "../../lib/statusReport";
 import { pushToast } from "../Toasts";
 import {
   PANE_SECTIONS, PaneHeader, ROW_HELP, ROW_INPUT, ROW_PAD, ROW_TITLE, SectionTitle, SettingRow, SettingsCard, ToggleRow,
@@ -62,7 +64,7 @@ export function ModelsPane() {
 
   const [refreshingPricing, setRefreshingPricing] = useState(false);
   const [lastPricingRefresh, setLastPricingRefresh] = useState<string | null>(null);
-  const [pricingMessage, setPricingMessage] = useState<string | null>(null);
+  const [pricingMessage, setPricingMessage] = useState<{ text: string; failed: boolean } | null>(null);
 
   const [showAddProvider, setShowAddProvider] = useState(false);
   const [modelDialog, setModelDialog] = useState<ModelDialogState | null>(null);
@@ -218,7 +220,7 @@ export function ModelsPane() {
     try {
       const result = await ipc.refreshPricing();
       setLastPricingRefresh(result.fetchedAt);
-      setPricingMessage(`Updated ${result.modelsUpdated} of ${result.modelsTotal}`);
+      setPricingMessage({ text: `Updated ${result.modelsUpdated} of ${result.modelsTotal}`, failed: false });
       const provs = await ipc.listProviders();
       setProviders(provs);
       void useProvidersStore.getState().refresh();
@@ -233,10 +235,11 @@ export function ModelsPane() {
         }
       });
     } catch (e) {
-      setPricingMessage(`Refresh failed: ${String(e)}`);
+      setPricingMessage({ text: `Refresh failed: ${errorText(e)}`, failed: true });
     } finally {
       setRefreshingPricing(false);
-      setTimeout(() => setPricingMessage(null), 5000);
+      // A failure stays to be read and copied, until the next refresh.
+      setTimeout(() => setPricingMessage((m) => (m?.failed ? m : null)), 5000);
     }
   }
 
@@ -324,9 +327,18 @@ export function ModelsPane() {
               <div className="mt-3 flex items-center gap-2 border-t border-octo-hairline-soft pt-2.5">
                 <div className="min-w-0 flex-1">
                   <div className="octo-label">Pricing</div>
-                  <div className="octo-tabular mt-0.5 truncate font-mono text-[11px] text-octo-sage" title={pricingMessage ?? undefined}>
-                    {pricingMessage ?? formatLastRefresh(lastPricingRefresh)}
-                  </div>
+                  <StatusLine
+                    key={pricingMessage?.text}
+                    text={pricingMessage?.text ?? formatLastRefresh(lastPricingRefresh)}
+                    lines={2}
+                    copy={
+                      pricingMessage?.failed
+                        ? () => statusReport(pricingMessage.text, [["Where", "Settings › Models › Pricing"], ["Time", reportTime(Date.now())]])
+                        : undefined
+                    }
+                    box="mt-0.5"
+                    className="octo-tabular font-mono text-[11px] leading-[1.5] text-octo-sage"
+                  />
                 </div>
                 <IconAction
                   icon={RefreshCw}
@@ -794,7 +806,7 @@ function ConnectSection({ onChecked }: { onChecked: (provider: KeyProvider, chec
       onChecked(provider, result);
       if (result.verdict !== "refused") setKeys((k) => ({ ...k, [provider]: "" }));
     } catch (e) {
-      pushToast({ level: "error", title: "Couldn't save the key", body: String(e).split("\n")[0].replace(/^other: /, "") });
+      pushToast({ level: "error", title: "Couldn't save the key", body: errorText(e) });
     } finally {
       setBusy(false);
     }

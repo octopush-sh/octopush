@@ -1,5 +1,6 @@
 import { ipc, type RunDetail } from "./ipc";
 import { pushToast } from "../components/Toasts";
+import { errorText } from "./statusReport";
 
 /** Run statuses that have settled: nothing more will happen to the run. */
 const SETTLED = new Set(["completed", "aborted", "failed"]);
@@ -9,8 +10,6 @@ const SETTLED = new Set(["completed", "aborted", "failed"]);
 export function canExportProvenance(detail: RunDetail | undefined): boolean {
   return !!detail?.run && SETTLED.has(detail.run.status) && (detail.provenanceSubjects ?? 0) > 0;
 }
-
-const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e)).split("\n")[0].replace(/^other: /, "");
 
 /** Runs whose save dialog is open: a second click while it is waits for nothing. */
 const exporting = new Set<string>();
