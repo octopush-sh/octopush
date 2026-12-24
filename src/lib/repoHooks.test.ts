@@ -9,6 +9,7 @@ describe("a Routine skipped on repo hooks (#1620)", () => {
   it("matches only the two skip outcomes the scheduler records", () => {
     expect(skippedOnRepoHooks("repo hooks changed since approved")).toBe(true);
     expect(skippedOnRepoHooks("repo hooks not approved")).toBe(true);
+    expect(skippedOnRepoHooks("repo hooks not approved · workspace kept: it has a run")).toBe(true);
     expect(skippedOnRepoHooks("dispatched")).toBe(false);
     expect(skippedOnRepoHooks(null)).toBe(false);
   });
@@ -29,6 +30,7 @@ describe("a Routine whose fire couldn't read its repo hooks (#1620)", () => {
     expect(repoHooksUnreadableLine(reason!)).toBe(
       "Can't read this repo's hooks: .claude/settings.json is over 1 MB. Fix the file to run this Routine.",
     );
+    expect(repoHooksUnreadableReason("repo hooks unreadable: why · workspace kept: it has a run")).toBe("why");
     expect(repoHooksUnreadableReason("repo hooks not approved")).toBeNull();
     expect(repoHooksUnreadableReason(undefined)).toBeNull();
   });

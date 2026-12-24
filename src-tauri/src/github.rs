@@ -39,6 +39,10 @@ pub struct Pr {
     /// when the PR has no checks or they couldn't be read (no `gh`, no token).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checks: Option<PrChecks>,
+    /// The branch the PR merges into (`baseRefName`, REST `base.ref`), when
+    /// the answer carried it (#1767).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
 }
 
 /// The rolled-up state of a PR's CI checks: any failing check makes the PR
@@ -379,6 +383,13 @@ pub fn pr_from_json(v: &serde_json::Value) -> Pr {
         _ => PrState::Open,
     };
 
+    // gh CLI field is "baseRefName"; REST nests it as "base.ref".
+    let base = v["baseRefName"]
+        .as_str()
+        .or_else(|| v["base"]["ref"].as_str())
+        .filter(|b| !b.is_empty())
+        .map(str::to_string);
+
     Pr {
         number,
         url,
@@ -386,6 +397,7 @@ pub fn pr_from_json(v: &serde_json::Value) -> Pr {
         is_draft,
         state,
         checks: None,
+        base,
     }
 }
 
@@ -493,6 +505,17 @@ pub fn pr_create_command(
     (cmd, env)
 }
 
+/// The login-shell command that moves PR `number` onto `base` (#1767: a
+/// stacked PR once the layer below it merged), with the environment it reads
+/// the base from, as [`pr_create_command`] does. Only the PR's base changes:
+/// nothing is pushed and no branch is rebased.
+pub fn pr_retarget_command(number: u64, base: &str) -> (String, Vec<(&'static str, String)>) {
+    (
+        format!("gh pr edit {number} --base \"$OCTOPUSH_PR_BASE\""),
+        vec![("OCTOPUSH_PR_BASE", base.to_string())],
+    )
+}
+
 /// `gh --repo` for a remote: `owner/repo` on github.com (its URL may say
 /// `ssh.github.com:443`, which gh doesn't know as a host), else
 /// `host/owner/repo` for GitHub Enterprise.
@@ -541,6 +564,7 @@ pub fn pr_from_create_output(stdout: &str, title: &str, draft: bool) -> Option<P
         is_draft: draft,
         state: if draft { PrState::Draft } else { PrState::Open },
         checks: None,
+        base: None,
     })
 }
 

@@ -392,6 +392,9 @@ pub struct Orchestrator {
     client: reqwest::Client,
     /// Set of run_ids with an in-flight drive (enforces one active drive per run).
     active: Mutex<std::collections::HashSet<String>>,
+    /// The Routines firing right now, by id, each with its fire's phase
+    /// (`routines::FireGuard`): one fire at a time per Routine.
+    pub(crate) routine_fires: Mutex<std::collections::HashMap<String, &'static str>>,
     /// Per-run cancel flags for the batch currently in flight. A FRESH flag
     /// is installed by the drive loop before each BATCH of concurrent stages
     /// and removed after it, so a stop lands on everything the run currently
@@ -457,6 +460,7 @@ impl Orchestrator {
             test_runner: None,
             client: crate::chat_engine::shared_http_client().clone(),
             active: Mutex::new(std::collections::HashSet::new()),
+            routine_fires: Default::default(),
             cancels: Mutex::new(std::collections::HashMap::new()),
             pause_requests: Mutex::new(std::collections::HashSet::new()),
             raw_events,
@@ -508,6 +512,7 @@ impl Orchestrator {
             test_runner: Some(runner),
             client: crate::chat_engine::shared_http_client().clone(),
             active: Mutex::new(std::collections::HashSet::new()),
+            routine_fires: Default::default(),
             cancels: Mutex::new(std::collections::HashMap::new()),
             pause_requests: Mutex::new(std::collections::HashSet::new()),
             raw_events: events,
@@ -2170,17 +2175,18 @@ impl Orchestrator {
     /// inputs as `project_collisions`). Best-effort: `None` on any lookup
     /// failure, a single live workspace, or no overlap.
     fn concurrent_work_note(&self, run: &crate::db::RunRow) -> Option<String> {
-        let (rows, project_path) = {
+        let (rows, project_path, stacks) = {
             let db = self.db.lock();
             let ws = db.get_workspace(&run.workspace_id).ok()??;
             let rows = db.list_workspaces(&ws.project_id).ok()?;
             let path = db.get_project(&ws.project_id).ok()?.map(|p| p.path);
-            (rows, path)
+            let stacks = crate::start_from::stack_branches(&db, &rows);
+            (rows, path, stacks)
         };
         if rows.len() < 2 {
             return None;
         }
-        let inputs = crate::collisions::scan_inputs(rows, project_path.as_deref());
+        let inputs = crate::collisions::scan_inputs(rows, project_path.as_deref(), &stacks);
         let report = crate::collisions::CollisionCache::default().scan(&inputs);
         crate::collisions::concurrent_work_note(&report, &run.workspace_id)
     }

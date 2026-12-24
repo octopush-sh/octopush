@@ -471,13 +471,18 @@ pub fn home_instructions_note(cli_version: Option<&str>) -> Option<String> {
 /// reads to stop the stage once; 0.174.0 keeps a read-only thread read-only
 /// across repeated resumes, which a review loop does to a Codex reviewer
 /// (`cli_runner::resume_argv` still passes `--sandbox read-only` on every
-/// resume; this is defence in depth). The Readiness card's Codex row warns
+/// resume; this is defence in depth); 0.179.0 ("Preserve read-only sandbox
+/// restrictions when accessing directories through symlinks", Codex
+/// changelog) keeps a review stage's `--sandbox read-only` from writing
+/// through a symlinked folder in its worktree, such as a linked dependency
+/// folder (#961). The Readiness card's Codex row warns
 /// below the newest and names every row missing. Codex has no tested floor;
 /// this list is all it gets.
 pub const CODEX_RECOMMENDED_FIXES: &[(&str, &str)] = &[
     ("0.170.0", "fixes permission updates and child threads losing sandbox restrictions"),
     ("0.172.0", "names which OpenAI spend limit stopped a stage"),
     ("0.174.0", "keeps a read-only review stage read-only when a review loop resumes it again"),
+    ("0.179.0", "keeps a read-only Codex stage from writing through a symlinked folder"),
 ];
 
 /// Models a Claude Code CLI stage can only launch on a new enough CLI:
@@ -2507,14 +2512,15 @@ mod tests {
         for (v, reason) in CODEX_RECOMMENDED_FIXES {
             assert!(!reason.trim().is_empty() && !reason.ends_with('.') && !reason.contains(';'), "{v}: one line, no full stop");
         }
-        // Below all three: the sandbox fix is still named, then the spend
-        // limit, then the read-only resume.
+        // Below all four: the sandbox fix is still named, then the spend
+        // limit, the read-only resume and the read-only symlink fix.
         assert_eq!(
             codex_update_notice("0.169.0").as_deref(),
             Some(
                 "Update Codex: 0.170.0 fixes permission updates and child threads losing sandbox restrictions; \
                  0.172.0 names which OpenAI spend limit stopped a stage; \
-                 0.174.0 keeps a read-only review stage read-only when a review loop resumes it again"
+                 0.174.0 keeps a read-only review stage read-only when a review loop resumes it again; \
+                 0.179.0 keeps a read-only Codex stage from writing through a symlinked folder"
             )
         );
         for v in ["0.170.0", "0.171.3"] {
@@ -2522,7 +2528,8 @@ mod tests {
                 codex_update_notice(v).as_deref(),
                 Some(
                     "Update Codex: 0.172.0 names which OpenAI spend limit stopped a stage; \
-                     0.174.0 keeps a read-only review stage read-only when a review loop resumes it again"
+                     0.174.0 keeps a read-only review stage read-only when a review loop resumes it again; \
+                     0.179.0 keeps a read-only Codex stage from writing through a symlinked folder"
                 ),
                 "{v}"
             );
@@ -2530,13 +2537,23 @@ mod tests {
         for v in ["0.172.0", "0.173.1"] {
             assert_eq!(
                 codex_update_notice(v).as_deref(),
-                Some("Update Codex: 0.174.0 keeps a read-only review stage read-only when a review loop resumes it again"),
+                Some(
+                    "Update Codex: 0.174.0 keeps a read-only review stage read-only when a review loop resumes it again; \
+                     0.179.0 keeps a read-only Codex stage from writing through a symlinked folder"
+                ),
+                "{v}"
+            );
+        }
+        for v in ["0.174.0", "0.178.4"] {
+            assert_eq!(
+                codex_update_notice(v).as_deref(),
+                Some("Update Codex: 0.179.0 keeps a read-only Codex stage from writing through a symlinked folder"),
                 "{v}"
             );
         }
         assert!(codex_update_notice("0.9.99").is_some());
-        assert_eq!(codex_update_notice("0.174.0"), None);
-        assert_eq!(codex_update_notice("0.175.2"), None);
+        assert_eq!(codex_update_notice("0.179.0"), None);
+        assert_eq!(codex_update_notice("0.180.2"), None);
         assert_eq!(codex_update_notice("1.0.0"), None);
         assert_eq!(codex_update_notice("version unknown"), None, "an unparseable version never warns");
         // Every missing fix, oldest first.

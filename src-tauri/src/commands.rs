@@ -646,13 +646,13 @@ pub async fn open_project(state: State<'_, AppState>, path: String) -> AppResult
 }
 
 /// Find-or-create the canonical **Sketchbook** — a real git project at
-/// `~/.octopush/sketchbook` where "think it through first" missions live as TALK
+/// `~/.octopush/sketchbook` ([`sketchbook_path`]) where "think it through first" missions live as TALK
 /// threads (genesis G5). A normal project in every respect (so sketches are
 /// versioned for free and there is NO special "design mission" surface) — it's
 /// just singleton + named, unlike `create_project` which suffixes collisions.
 #[tauri::command]
 pub async fn ensure_sketchbook(state: State<'_, AppState>) -> AppResult<ProjectInfo> {
-    let path = expand_tilde("~/.octopush/sketchbook");
+    let path = sketchbook_path();
     let path_buf = std::path::PathBuf::from(&path);
     if !path_buf.exists() || !crate::git_ops::is_git_repo(&path_buf) {
         std::fs::create_dir_all(&path_buf)?;
@@ -964,7 +964,7 @@ pub async fn list_project_templates() -> AppResult<Vec<crate::project_template::
 /// from a subfolder inside it) and OS-correctly (the backend owns the separator).
 #[tauri::command]
 pub fn sketchbook_path() -> String {
-    expand_tilde("~/.octopush/sketchbook")
+    expand_tilde(&format!("~/{}", crate::secret_places::SKETCHBOOK))
 }
 
 /// Atomically CLAIM a genesis project's one-shot post-build rename (G6),
@@ -1661,13 +1661,14 @@ pub async fn project_collisions(
     project_id: String,
     force: Option<bool>,
 ) -> AppResult<crate::collisions::ProjectCollisions> {
-    let (rows, project_path) = {
+    let (rows, project_path, stacks) = {
         let db = state.db.lock();
         let rows = db.list_workspaces(&project_id)?;
         let path = db.get_project(&project_id)?.map(|p| p.path);
-        (rows, path)
+        let stacks = crate::start_from::stack_branches(&db, &rows);
+        (rows, path, stacks)
     };
-    let inputs = crate::collisions::scan_inputs(rows, project_path.as_deref());
+    let inputs = crate::collisions::scan_inputs(rows, project_path.as_deref(), &stacks);
     let cache = std::sync::Arc::clone(&state.collisions);
     tauri::async_runtime::spawn_blocking(move || {
         cache.lock().scan_throttled(
@@ -1719,11 +1720,12 @@ pub async fn workspace_diff_size(
     state: State<'_, AppState>,
     workspace_id: String,
 ) -> AppResult<Option<crate::git_ops::DiffSize>> {
-    let (row, project_path) = {
+    let (row, project_path, stacked) = {
         let db = state.db.lock();
         let Some(row) = db.get_workspace(&workspace_id)? else { return Ok(None) };
         let project_path = db.get_project(&row.project_id)?.map(|p| p.path);
-        (row, project_path)
+        let stacked = crate::start_from::stack_base(&db, &workspace_id)?.map(|s| s.branch);
+        (row, project_path, stacked)
     };
     let Some(wt) = row.worktree_path else { return Ok(None) };
     let path = expand_tilde(&wt);
@@ -1732,12 +1734,12 @@ pub async fn workspace_diff_size(
     }
     let from_branch = row.from_branch;
     Ok(run_with_timeout(std::time::Duration::from_secs(5), move || {
-        // The same base the collision radar uses: the workspace's own base
-        // branch, else the project's default branch.
+        // The same base the collision radar uses: the mission it is stacked
+        // on, else the workspace's own base branch, else the default branch.
         let default_base = project_path
             .as_deref()
             .and_then(|p| crate::git_ops::repo_default_branch(std::path::Path::new(&expand_tilde(p))));
-        let base = crate::collisions::workspace_base(from_branch, default_base.as_deref());
+        let base = crate::collisions::workspace_base(stacked, from_branch, default_base.as_deref());
         crate::git_ops::diff_size(std::path::Path::new(&path), base.as_deref()).ok()
     })
     .await
@@ -1756,11 +1758,12 @@ pub async fn get_committed_diff(
     workspace_id: String,
     ignore_whitespace: Option<bool>,
 ) -> AppResult<Option<crate::git_ops::CommittedDiff>> {
-    let (row, project_path) = {
+    let (row, project_path, stacked) = {
         let db = state.db.lock();
         let Some(row) = db.get_workspace(&workspace_id)? else { return Ok(None) };
         let project_path = db.get_project(&row.project_id)?.map(|p| p.path);
-        (row, project_path)
+        let stacked = crate::start_from::stack_base(&db, &workspace_id)?.map(|s| s.branch);
+        (row, project_path, stacked)
     };
     let path = expand_tilde(row.worktree_path.as_deref().or(project_path.as_deref()).unwrap_or(""));
     if path.is_empty() || !crate::git_ops::is_git_repo(std::path::Path::new(&path)) {
@@ -1772,7 +1775,7 @@ pub async fn get_committed_diff(
         let default_base = project_path
             .as_deref()
             .and_then(|p| crate::git_ops::repo_default_branch(std::path::Path::new(&expand_tilde(p))));
-        let base = crate::collisions::workspace_base(from_branch, default_base.as_deref());
+        let base = crate::collisions::workspace_base(stacked, from_branch, default_base.as_deref());
         crate::git_ops::committed_diff(std::path::Path::new(&path), base.as_deref(), ignore_ws).ok()
     })
     .await
@@ -3623,25 +3626,10 @@ fn routine_next_due(kind: &str, spec: &str) -> AppResult<Option<String>> {
     Ok(crate::routines::next_due(kind, spec, chrono::Local::now()))
 }
 
-/// Full input validation (schedule spec + cross-field rules like fresh⇒daily),
-/// shared by create and update.
-fn validate_routine_input(input: &crate::db::RoutineInput) -> AppResult<Option<String>> {
-    // Schedule SHAPE first (a clear "invalid recurring schedule: …" beats the
-    // cross-field message when the spec is malformed), then the fresh-cadence
-    // cross-field rule, then compute next_due.
-    crate::routines::validate_schedule(&input.schedule_kind, &input.schedule_spec)
-        .map_err(AppError::Other)?;
-    crate::routines::validate_routine(
-        &input.workspace_mode,
-        &input.schedule_kind,
-        &input.schedule_spec,
-    )
-    .map_err(AppError::Other)?;
-    Ok(crate::routines::next_due(
-        &input.schedule_kind,
-        &input.schedule_spec,
-        chrono::Local::now(),
-    ))
+/// Full input validation, shared by create and update, and with the MCP server
+/// (`routines::validate_input`). Its next due time.
+pub(crate) fn validate_routine_input(input: &crate::db::RoutineInput) -> AppResult<Option<String>> {
+    crate::routines::validate_input(input).map_err(AppError::Other)
 }
 
 /// Preview the next `count` fire times (UTC RFC3339) for a schedule, for the
@@ -6020,6 +6008,65 @@ pub async fn get_started_from(
     workspace_id: String,
 ) -> AppResult<Option<crate::start_from::StartedFrom>> {
     crate::start_from::read(&state.db.lock(), &workspace_id)
+}
+
+/// The stack of a mission that started from another's branch (#1767): the
+/// mission it is stacked on while that one is live and its PR hasn't merged,
+/// the branch it started from and its own base. `None` for any other mission.
+#[tauri::command]
+pub async fn get_stack(
+    state: State<'_, AppState>,
+    workspace_id: String,
+) -> AppResult<Option<crate::start_from::Stack>> {
+    let (row, project_path, record, on, landed) = {
+        let db = state.db.lock();
+        let Some(record) = crate::start_from::read(&db, &workspace_id)? else { return Ok(None) };
+        let Some(row) = db.get_workspace(&workspace_id)? else { return Ok(None) };
+        let project_path = db.get_project(&row.project_id)?.map(|p| p.path);
+        let on = crate::start_from::stack_base(&db, &workspace_id)?;
+        let landed = crate::start_from::landed(&db, &workspace_id)?;
+        (row, project_path, record, on, landed)
+    };
+    let default_base = project_path
+        .as_deref()
+        .and_then(|p| crate::git_ops::repo_default_branch(std::path::Path::new(&expand_tilde(p))));
+    Ok(Some(crate::start_from::Stack {
+        on,
+        landed,
+        started_from: record.branch,
+        own_base: crate::collisions::workspace_base(None, row.from_branch, default_base.as_deref()),
+    }))
+}
+
+/// The PR of the mission `workspace_id` is stacked on merged: it goes back
+/// to its own base everywhere that reads `collisions::workspace_base`.
+#[tauri::command]
+pub async fn mark_stack_landed(state: State<'_, AppState>, workspace_id: String) -> AppResult<()> {
+    crate::start_from::mark_landed(&state.db.lock(), &workspace_id)
+}
+
+/// Move PR `number` of the branch at `workspace_path` onto `base` with
+/// `gh pr edit --base` (#1767). Never pushes, rebases or touches the branch.
+#[tauri::command]
+pub async fn retarget_pull_request(workspace_path: String, number: u64, base: String) -> AppResult<()> {
+    if !crate::git_ops::is_git_ref_arg(&base) {
+        return Err(AppError::Other(format!("{base} isn't a branch name.")));
+    }
+    let (cmd, env) = crate::github::pr_retarget_command(number, &base);
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
+    let output = tokio::process::Command::new(&shell)
+        .arg("-l").arg("-c").arg(&cmd)
+        .envs(env)
+        .current_dir(expand_tilde(&workspace_path))
+        .output()
+        .await
+        .map_err(|e| AppError::Other(format!("GitHub CLI not available: {e}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let snippet: String = stderr.trim().chars().take(300).collect();
+        return Err(AppError::Other(format!("gh pr edit failed: {snippet}")));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -8466,9 +8513,11 @@ pub async fn create_pull_request_in(
         let snippet: String = stderr.trim().chars().take(300).collect();
         return Err(AppError::Other(format!("gh pr create failed: {snippet}")));
     }
-    crate::github::pr_from_create_output(&stdout, &title, draft).ok_or_else(|| {
+    let mut pr = crate::github::pr_from_create_output(&stdout, &title, draft).ok_or_else(|| {
         AppError::Other("gh pr create finished but printed no pull request URL".into())
-    })
+    })?;
+    pr.base = Some(base_branch);
+    Ok(pr)
 }
 
 /// Make a PR's head ref available as a local branch so it can serve as a
@@ -8527,7 +8576,7 @@ async fn try_gh_cli(workspace_path: &str, branch: &str, owner: &str, repo: &str)
     // `gh pr list --json …` returns a JSON array. `--state all` covers
     // open, draft, merged, and closed PRs. `--limit 1` gives the most recent.
     let cmd = format!(
-        "gh pr list --state all --head {} --json number,title,url,state,isDraft,mergedAt,headRefOid,statusCheckRollup --limit 1",
+        "gh pr list --state all --head {} --json number,title,url,state,isDraft,mergedAt,headRefOid,baseRefName,statusCheckRollup --limit 1",
         crate::git_ops::quote_git_ref(branch),
     );
 
