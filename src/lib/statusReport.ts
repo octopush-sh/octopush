@@ -20,6 +20,12 @@ export function firstLineOf(text: string): string {
   return text.trim().split("\n")[0].trim();
 }
 
+/** The first `n` lines of `text`, as they are, without the blank ones at
+ *  either end. */
+export function firstLinesOf(text: string, n: number): string {
+  return text.trim().split("\n").slice(0, n).join("\n").trimEnd();
+}
+
 const two = (n: number) => String(n).padStart(2, "0");
 
 /** When it happened, in this Mac's time with its offset ("2026-12-22 08:00

@@ -49,10 +49,10 @@ describe("ModelsPane — a pricing refresh that failed (#1898)", () => {
     vi.useFakeTimers();
     try {
       await act(async () => fireEvent.click(button));
-      expect(screen.getByText("Refresh failed: no answer from the price list")).toHaveClass("octo-selectable");
+      expect(screen.getByText(/^Refresh failed: no answer from the price list\s+connection reset$/)).toHaveClass("octo-selectable");
       expect(screen.getByRole("button", { name: "Copy this error" })).toBeInTheDocument();
       act(() => vi.advanceTimersByTime(60_000));
-      expect(screen.getByText("Refresh failed: no answer from the price list")).toBeInTheDocument();
+      expect(screen.getByText(/^Refresh failed: no answer from the price list\s+connection reset$/)).toBeInTheDocument();
       await act(async () => fireEvent.click(button));
       expect(screen.getByText("Updated 3 of 5")).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "Copy this error" })).toBeNull();

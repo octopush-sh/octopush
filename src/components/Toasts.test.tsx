@@ -126,7 +126,8 @@ describe("ToastContainer", () => {
 
     it("stays once opened, until it is folded", () => {
       render(<ToastContainer />);
-      act(() => pushToast({ level: "error", title: "Opened", body: "fatal: no remote\nhint: add one" }));
+      const body = ["fatal: no remote", "a", "b", "c", "d", "e", "hint: add one"].join("\n");
+      act(() => pushToast({ level: "error", title: "Opened", body }));
       expect(screen.getByRole("alert")).not.toHaveTextContent("hint: add one");
       fireEvent.click(screen.getByRole("button", { name: "Whole message" }));
       expect(screen.getByRole("alert")).toHaveTextContent("hint: add one");
@@ -135,6 +136,30 @@ describe("ToastContainer", () => {
       fireEvent.click(screen.getByRole("button", { name: "Whole message" }));
       act(() => vi.advanceTimersByTime(5000));
       expect(screen.queryByText("Opened")).toBeNull();
+    });
+
+    it("shows and announces a rejected push's rejection, not only its first line", () => {
+      render(<ToastContainer />);
+      const body = "git push failed: To https://git.example.test/sample.git\n ! [rejected]        topic -> topic (fetch first)\nerror: failed to push some refs";
+      act(() => pushToast({ level: "error", title: "Couldn't push", body }));
+      expect(screen.getByRole("alert")).toHaveTextContent("! [rejected] topic -> topic (fetch first)");
+    });
+
+    it("stays while the keyboard's focus is in it, also from one of its buttons to the next", () => {
+      render(<ToastContainer />);
+      act(() => pushToast({ level: "error", title: "Focused", body: "boom" }));
+      const copy = screen.getByRole("button", { name: "Copy this error" });
+      const dismiss = screen.getByRole("button", { name: "Dismiss notification" });
+      act(() => copy.focus());
+      act(() => vi.advanceTimersByTime(60_000));
+      act(() => dismiss.focus());
+      act(() => vi.advanceTimersByTime(60_000));
+      expect(screen.getByText("Focused")).toBeInTheDocument();
+      act(() => dismiss.blur());
+      act(() => vi.advanceTimersByTime(4999));
+      expect(screen.getByText("Focused")).toBeInTheDocument();
+      act(() => vi.advanceTimersByTime(1));
+      expect(screen.queryByText("Focused")).toBeNull();
     });
 
     it("leaves on its own when the view changes while the pointer is on it", () => {

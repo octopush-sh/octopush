@@ -62,7 +62,7 @@ SQLite store the desktop app uses.
 | `get_run` | read | One run + per-stage detail (status, tokens, cost, artifacts). |
 | `list_routines` | read | Every routine (scheduled crew): schedule, workspace mode, enabled, next due, last outcome (its first line: what a failed command printed stays in the app). |
 | `create_routine` | author | Create a routine (a pipeline that fires on a schedule). Created **disabled** unless `enabled:true`. Validates project/pipeline/workspace exist. |
-| `update_routine` | author | Update a routine's fields by id + recompute next due (leaves `enabled` untouched). |
+| `update_routine` | author | Update a routine's fields by id + recompute next due (leaves `enabled` untouched). Answers with the routine, its last outcome as `list_routines` gives it. |
 | `delete_routine` | author | Delete a routine by id (ungated). |
 | `set_routine_enabled` | author | Enable (starts firing on schedule) or disable a routine. |
 

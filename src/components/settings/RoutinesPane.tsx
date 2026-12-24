@@ -212,6 +212,7 @@ export function RoutinesPane() {
                             key={r.lastOutcome}
                             text={lastCheckLabel(r)!}
                             lines={3}
+                            summary
                             testId="routine-last-check"
                             // One Copy per error: a hooks skip has its own line below.
                             copy={
@@ -265,6 +266,7 @@ export function RoutinesPane() {
                           text={`${REPO_HOOKS_UNREADABLE_LINE}\n${REPO_HOOKS_UNREADABLE_TITLE}`}
                           title={REPO_HOOKS_UNREADABLE_TITLE}
                           lines={2}
+                          summary
                           testId="repo-hooks-unreadable"
                           box="octo-fade-in mt-0.5"
                           className="text-[12px] leading-[1.5] text-octo-sage"
@@ -361,6 +363,7 @@ function RetirementLine({
       text={whole}
       title={fix}
       lines={2}
+      summary
       tour={tour ? tourId("routines-model-retirement") : undefined}
       testId="routine-model-retirement"
       copy={() => report(whole)}

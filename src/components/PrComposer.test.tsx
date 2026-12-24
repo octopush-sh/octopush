@@ -249,12 +249,12 @@ describe("PrComposer", () => {
 
   it("shows a create failure inline and stays open", async () => {
     ready();
-    ipcMock.createPullRequest.mockRejectedValue("other: gh pr create failed: a pull request already exists\nhint: see the open one");
+    ipcMock.createPullRequest.mockRejectedValue("other: gh pr create failed: a pull request already exists\nhttps://git.example.test/pull/7\nhint: one\nhint: see the open one");
     const onClose = vi.fn();
     renderComposer(onClose);
     await screen.findByDisplayValue("Add CSV export");
     fireEvent.click(screen.getByRole("button", { name: "Open the pull request" }));
-    expect((await screen.findByRole("alert")).textContent).toBe("gh pr create failed: a pull request already exists");
+    expect((await screen.findByRole("alert")).textContent).toBe("gh pr create failed: a pull request already exists\nhttps://git.example.test/pull/7\nhint: one");
     fireEvent.click(screen.getByRole("button", { name: "Whole message" }));
     expect(screen.getByRole("alert")).toHaveTextContent("hint: see the open one");
     expect(onClose).not.toHaveBeenCalled();

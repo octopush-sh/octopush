@@ -392,20 +392,60 @@ pub fn stderr_tail(stderr: &str) -> String {
     format!("{cut}…")
 }
 
+/// How much of a failed command's stderr is read for its report, from the
+/// end: far more than is kept, so a cut here is never in what is shown.
+const REPORT_READ_BYTES: usize = 64 * 1024;
+
+/// A failed command's stderr as it may be kept and shown (#1898): as a
+/// terminal would leave it (a progress bar's redraws gone but the last, no
+/// colour codes, no other control character), then token-like values redacted
+/// (`mcp::redact_text`, a best effort: a setup script under `set -x` prints
+/// what it exports). In that order, since a colour code can split a token,
+/// and before anything is cut, since half a token no longer reads as one.
+fn printed(stderr: &str) -> String {
+    let mut from = stderr.len().saturating_sub(REPORT_READ_BYTES);
+    while !stderr.is_char_boundary(from) {
+        from += 1;
+    }
+    let mut read = &stderr[from..];
+    if from > 0 {
+        // Not from the middle of a line, which may hold the end of a token.
+        read = read.split_once(['\n', '\r']).map_or(read, |(_, rest)| rest);
+    }
+    let settled = read.replace("\r\n", "\n");
+    let settled: Vec<&str> = settled
+        .split('\n')
+        .map(|line| {
+            let mut redraws = line.split('\r');
+            redraws.rfind(|r| !crate::talk_shell::clean_output(r).is_empty()).unwrap_or("")
+        })
+        .collect();
+    let clean = crate::talk_shell::clean_output(&settled.join("\n"));
+    let clean: String = clean.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
+    crate::mcp::redact_text(&clean, &[])
+}
+
 /// Why a routine's command failed, for `last_outcome` (#1898): `what` and the
 /// stderr tail on the first line, then, when that line left some of it out,
-/// what the command printed, whole up to `error::KEPT_OUTPUT_MAX_CHARS`.
+/// what the command [`printed`], whole up to `error::KEPT_OUTPUT_MAX_CHARS`.
 fn failure_report(what: &str, stderr: &str) -> String {
-    let tail = stderr_tail(stderr);
+    let stderr = printed(stderr);
+    let tail = stderr_tail(&stderr);
     if tail.is_empty() {
         return what.to_string();
     }
     let line = format!("{what} · {tail}");
-    let printed = stderr.lines().filter(|l| !l.trim().is_empty()).count();
-    if printed <= STDERR_TAIL_LINES && !tail.ends_with('…') {
+    let lines = stderr.lines().filter(|l| !l.trim().is_empty()).count();
+    if lines <= STDERR_TAIL_LINES && !tail.ends_with('…') {
         return line;
     }
-    format!("{line}\n{}", crate::error::kept_output(stderr))
+    format!("{line}\n{}", crate::error::kept_output(&stderr))
+}
+
+/// A failure's first line, for the log: what the command printed under it
+/// stays in the Routines pane.
+fn summary_line(report: &str) -> &str {
+    report.lines().next().unwrap_or_default()
 }
 
 /// Classify a finished condition: exit 0 ⇒ `Met`, exit 1 ⇒ `NotMet`, anything
@@ -1481,7 +1521,7 @@ impl Orchestrator {
                 None => Err("the fresh workspace has no worktree".into()),
             };
             if let Err(msg) = result {
-                tracing::warn!(routine = %r.id, error = %msg, "routine setup script failed — skipping");
+                tracing::warn!(routine = %r.id, error = %summary_line(&msg), "routine setup script failed — skipping");
                 // A failed setup leaves no run behind — nor a worktree per window.
                 return Ok(self.skip_fresh(&project_path, &ws, outcome, SkipReason::SetupFailed(msg)));
             }
@@ -1593,7 +1633,7 @@ impl Orchestrator {
             ConditionEval::Met => None,
             ConditionEval::NotMet => Some(SkipReason::ConditionNotMet),
             ConditionEval::Error(msg) => {
-                tracing::warn!(routine = %r.id, error = %msg, "routine fire condition could not be evaluated — skipping");
+                tracing::warn!(routine = %r.id, error = %summary_line(&msg), "routine fire condition could not be evaluated — skipping");
                 Some(SkipReason::ConditionError(msg))
             }
         }

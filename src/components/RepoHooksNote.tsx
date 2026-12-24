@@ -48,6 +48,7 @@ export function RepoHooksNote({
       <StatusLine
         text={whole}
         lines={2}
+        summary
         tour={skipped ? skipTour : undefined}
         copy={warns ? () => statusReport(whole, facts()) : undefined}
         copyLabel="Copy this note"

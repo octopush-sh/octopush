@@ -9734,6 +9734,46 @@ mod orchestrator_tests {
         assert_eq!(stderr_tail("  \n"), "");
     }
 
+    /// What a routine's failed command printed is kept without its secrets
+    /// (#1898): a setup script under `set -x` prints what it exports, on the
+    /// first line too, and a colour code or a cut must not hide a token's shape.
+    #[test]
+    fn routine_failure_report_redacts_what_the_command_printed() {
+        use crate::routines::classify_setup_exit;
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        let (head, rest) = token.split_at(8);
+        let shown = |stderr: &str| classify_setup_exit(Some(1), stderr).unwrap_err();
+        for stderr in [
+            format!("+ export SAMPLE_TOKEN={token}\n+ npm ci\nnpm error 403"),
+            format!("npm error 403 for {token}"),
+            format!("\u{1b}[31m{head}\u{1b}[1m{rest}\u{1b}[0m\nstep\nnpm error 403"),
+            // On the cut of the first line, and on the cut of what is kept.
+            format!("{}{token}{}", "e ".repeat(65), " e".repeat(40)),
+            format!("{token}{}", " e".repeat(1_990)),
+            // On the cut of what is read, with a progress bar after it.
+            format!("{token}{}\nnpm error 403", "\r 10% ".repeat(64 * 1024 / 6 - 4)),
+        ] {
+            let report = shown(&stderr);
+            let part = (0..=token.len() - 12).find(|i| report.contains(&token[*i..*i + 12]));
+            assert_eq!(part, None, "{report}");
+            assert!(report.contains("npm error 403") || report.contains(" e e e"), "{report}");
+        }
+        // Ordinary output is left as it is.
+        assert_eq!(shown("a\n  b\n\tc"), "exit 1 · b · c\na\n  b\n\tc");
+    }
+
+    /// It is kept as a terminal would leave it (#1898): the last draw of a
+    /// progress bar, and no colour code or control character.
+    #[test]
+    fn routine_failure_report_drops_colours_and_redraws() {
+        use crate::routines::classify_setup_exit;
+        let stderr = "\u{1b}[2K\r 10%\r 60%\rdone 100%\r\u{1b}[K\r\n\u{1b}[31merror\u{1b}[39m: no lockfile\u{8}\u{7}\r\nsecond\nthird";
+        let report = classify_setup_exit(Some(1), stderr).unwrap_err();
+        assert_eq!(report, "exit 1 · second · third\ndone 100%\nerror: no lockfile\nsecond\nthird");
+        // Only a redraw: nothing to say but the exit.
+        assert_eq!(classify_setup_exit(Some(1), "\u{1b}[?25l\r\u{1b}[K"), Err("exit 1".to_string()));
+    }
+
     /// A fresh routine worktree's setup script: exit 0 passes, anything else is
     /// a legible `setup failed: …` skip, and a hung script is bounded.
     #[tokio::test]

@@ -5,6 +5,9 @@ import { useChatStore } from "../stores/chatStore";
 import { useRunRecipeStore } from "../stores/runRecipeStore";
 import { useBackgroundProcessStore } from "../stores/backgroundProcessStore";
 import { ANSWER_WAIT_MS, POLL_MS } from "./OpenItDialog";
+import { StatusLine } from "./StatusLine";
+import { workspaceReport } from "../lib/stageReport";
+import { errorText } from "../lib/statusReport";
 import {
   CHANGED_SINCE,
   localUrl,
@@ -48,7 +51,7 @@ const PAGE_H = 800;
 const ANSWER_CHECK_MS = 5000;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const firstLine = (e: unknown) => String(e).split("\n")[0] || "unknown error";
+const whatWentWrong = (e: unknown) => errorText(e) || "unknown error";
 
 /** What the card's window shows. */
 export type WindowState =
@@ -91,7 +94,7 @@ export function useResultWindow(workspaceId: string) {
       if (alive.current) setReport(r);
       return r;
     } catch (e) {
-      if (alive.current) setState({ at: "unreadable", why: firstLine(e) });
+      if (alive.current) setState({ at: "unreadable", why: whatWentWrong(e) });
       return null;
     }
   }, [workspaceId]);
@@ -173,7 +176,7 @@ export function useResultWindow(workspaceId: string) {
       try {
         outcome = await ipc.startRunRecipe(workspaceId, threadId, r);
       } catch (e) {
-        outcome = { outcome: "refused", message: firstLine(e) };
+        outcome = { outcome: "refused", message: whatWentWrong(e) };
       } finally {
         foreground.current = false;
       }
@@ -533,9 +536,14 @@ function ResultWindow({
     inner = <div className="m-auto">{mono("reading the workspace…")}</div>;
   } else if (state.at === "unreadable") {
     inner = (
-      <p role="alert" className="m-auto px-4 text-center text-[12px] text-octo-rouge">
-        {state.why}
-      </p>
+      <StatusLine
+        role="alert"
+        text={state.why}
+        lines={4}
+        copy={() => workspaceReport(state.why, workspaceId)}
+        box="m-auto px-4"
+        className="text-[12px] leading-[1.5] text-octo-rouge"
+      />
     );
   } else if (kind === "unknown") {
     inner = (
@@ -619,9 +627,13 @@ function ResultWindow({
   } else if (state.at === "refused") {
     inner = (
       <div className="m-auto flex flex-col items-center gap-2 px-4 text-center">
-        <p role="alert" className="m-0 text-[12px] leading-relaxed text-octo-rouge">
-          {state.message}
-        </p>
+        <StatusLine
+          role="alert"
+          text={state.message}
+          lines={4}
+          copy={() => workspaceReport(state.message, workspaceId)}
+          className="text-left text-[12px] leading-relaxed text-octo-rouge"
+        />
         <button type="button" onClick={() => useRunRecipeStore.getState().open(workspaceId)} className={LINK}>
           Read it in Open it
         </button>

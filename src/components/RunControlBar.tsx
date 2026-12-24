@@ -610,6 +610,7 @@ function FirstBuildHaltBar({
   const error = useStatusLine({
     text: haltText(blockedStage),
     lines: 2,
+    summary: true,
     copy: haltReport(run, blockedStage),
     className: "font-mono text-[11px] leading-[1.5] text-octo-sage",
   });
@@ -1148,6 +1149,8 @@ function DecisionBar({
                         }
                       : { lead: <>{name} </>, text: "holds the gate." })}
                 lines={2}
+                // A stage error's first line is its cause, a hold's its count.
+                summary
                 box={DECISION_BOX}
                 className={DECISION_TEXT}
               />

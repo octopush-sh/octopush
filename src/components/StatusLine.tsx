@@ -1,20 +1,20 @@
 // A status or error line the person can read whole, select and copy (#1898).
 // The one piece for it: a message is never cut off for good. Folded, it is one
-// line (or a few); a disclosure beside it opens the whole message in place,
+// line, or its first few; a disclosure beside it opens the whole message in place,
 // and Copy lifts it with what it is about.
 import {
   useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode, type TransitionEvent,
 } from "react";
 import { Check, ChevronDown, Copy, type LucideIcon } from "lucide-react";
 import { useCopyFeedback } from "../hooks/useCopyFeedback";
-import { firstLineOf } from "../lib/statusReport";
+import { firstLineOf, firstLinesOf } from "../lib/statusReport";
 import { FOCUS_RING } from "./controls/Button";
 
 /** Longest a fold waits for its glide to report its end. */
 const FOLD_FALLBACK_MS = 400;
 
 export interface StatusLineOptions {
-  /** The whole message. Folded, its first line shows. */
+  /** The whole message. Folded, its first `lines` lines show. */
   text: string;
   /** What comes before it in the same sentence (a stage's name, in ivory).
    *  Always shown, and never what Copy takes. */
@@ -23,8 +23,13 @@ export interface StatusLineOptions {
   render?: (shown: string) => ReactNode;
   /** The line's voice and ink. */
   className?: string;
-  /** How many lines it takes, at most, while folded. */
+  /** How many lines it takes, at most, while folded (1 by default). */
   lines?: number;
+  /** Its first line was written to stand alone (a routine's outcome, a halt's
+   *  cause), with the detail under it: folded, only that line shows, on up to
+   *  `lines` lines. Leave it out for what a tool printed: `git push`'s first
+   *  line is the remote, and the rejection is the second. */
+  summary?: boolean;
   /** Its tooltip, when that isn't the whole message. */
   title?: string;
   /** What **Copy** puts on the clipboard, read when it is pressed. Absent:
@@ -50,7 +55,7 @@ type Phase = "folded" | "open" | "folding";
  * read. Any other caller renders `<StatusLine>`.
  */
 export function useStatusLine({
-  text, lead, render, className = "", lines = 1, title, copy, copyLabel, role, tour, testId, openClassName = "", onOpenChange,
+  text, lead, render, className = "", lines = 1, summary = false, title, copy, copyLabel, role, tour, testId, openClassName = "", onOpenChange,
 }: StatusLineOptions): { line: ReactNode; actions: ReactNode } {
   const id = useId();
   const ref = useRef<HTMLSpanElement>(null);
@@ -59,11 +64,14 @@ export function useStatusLine({
   // The folded height, which the glide starts from and comes back to.
   const [base, setBase] = useState(0);
 
-  const first = firstLineOf(text);
-  const more = first !== text.trim();
+  const whole = text.trim();
+  // What the fold leaves in the page: every line it can show, so a screen
+  // reader hears what is on the screen, and no more than a line or so past it.
+  const head = summary ? firstLineOf(whole) : firstLinesOf(whole, lines);
+  const more = head !== whole;
   const folded = phase === "folded";
   const open = phase === "open";
-  const shown = folded ? first : text.trim();
+  const shown = folded ? head : whole;
 
   // Whether the folded line is cut: only then is there more to open. Measured
   // while folded; an open line keeps its disclosure, to fold it again.
@@ -129,14 +137,14 @@ export function useStatusLine({
           data-tour={tour}
           data-testid={testId}
           data-open={open || undefined}
-          title={title ?? text.trim()}
+          title={title ?? whole}
           onScroll={folded ? stay : undefined}
           className={`octo-selectable min-w-0 cursor-text ${
             !folded
               ? `block whitespace-pre-wrap break-words ${openClassName}`
               : lines === 1
                 ? "block truncate"
-                : "line-clamp-(--lines) break-words"
+                : "line-clamp-(--lines) whitespace-pre-wrap break-words"
           } ${className}`}
           style={folded && lines > 1 ? ({ "--lines": lines } as React.CSSProperties) : undefined}
         >

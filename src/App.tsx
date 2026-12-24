@@ -164,7 +164,7 @@ import { isKnownStory, useIssuesStore } from "./stores/issuesStore";
 import { epikuTicketTarget, pickerCandidates, ticketCreateRoute, ticketNoun, type TicketWizardTarget } from "./lib/issueTrackerSelectors";
 import { detectIssueKey, detectTrackerKey } from "./lib/detectIssueKey";
 import { DIFF_ARRIVAL_WAIT_MS, revealDiffTargetWhenReady, stripDiffPrefix } from "./lib/diffJump";
-import { errorText } from "./lib/statusReport";
+import { errorText, firstLineOf } from "./lib/statusReport";
 
 
 type AppView = "project" | "new-project";
@@ -2310,7 +2310,7 @@ function App() {
           return;
         }
         if (began.reason) {
-          pushToast({ level: "info", title: "This build goes step by step", body: `${began.reason} The crew waits at each gate instead.` });
+          pushToast({ level: "info", title: "This build goes step by step", body: `${firstLineOf(began.reason)} The crew waits at each gate instead.`, detail: began.reason });
         }
       }
     }

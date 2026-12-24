@@ -77,11 +77,35 @@ describe("StatusLine: a message that can be read whole (#1898)", () => {
     expect(screen.queryByRole("button")).toBeNull();
   });
 
-  it("shows a long report's first line, and the rest once opened", () => {
-    render(<StatusLine text={"exit 2 · gh: command not found\nchecking…\ngh: command not found"} />);
+  it("shows a summary's first line however many lines it may take, and the rest once opened", () => {
+    render(<StatusLine lines={3} summary text={"exit 2 · gh: command not found\nchecking…\ngh: command not found"} />);
     expect(whole("exit 2 · gh: command not found")).toBeInTheDocument();
     fireEvent.click(disclosure()!);
     expect(whole("exit 2 · gh: command not found\nchecking…\ngh: command not found")).toBeInTheDocument();
+  });
+
+  it("folds what a tool printed by height, not at its first line break", () => {
+    const push = [
+      "git push failed: To https://git.example.test/sample.git",
+      " ! [rejected]        topic -> topic (fetch first)",
+      "error: failed to push some refs to 'https://git.example.test/sample.git'",
+      "hint: Updates were rejected because the remote contains work that you do not",
+      "hint: have locally.",
+    ].join("\n");
+    render(<StatusLine role="alert" lines={3} text={push} />);
+    const line = screen.getByRole("alert");
+    // What is on the screen is what is announced: the rejection too.
+    expect(line.textContent).toBe(push.split("\n").slice(0, 3).join("\n"));
+    expect(line).toHaveClass("line-clamp-(--lines)", "whitespace-pre-wrap");
+    expect(line.style.getPropertyValue("--lines")).toBe("3");
+    fireEvent.click(disclosure()!);
+    expect(line.textContent).toBe(push);
+  });
+
+  it("offers nothing to open when a few lines all show", () => {
+    render(<StatusLine lines={3} text={"\nfatal: no remote\nhint: add one\n"} />);
+    expect(whole("fatal: no remote\nhint: add one")).toBeInTheDocument();
+    expect(screen.queryByRole("button")).toBeNull();
   });
 
   it("is selectable, and its cut end can't be scrolled into view by a drag", () => {

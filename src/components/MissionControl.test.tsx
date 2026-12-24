@@ -1055,6 +1055,27 @@ describe("MissionControl", () => {
     expect(onJumpToAttention).toHaveBeenCalledWith("ws-x", "chat");
   });
 
+  it("selecting the command an attention card names doesn't open it; a plain click still does (#1898)", () => {
+    useAttentionStore.setState({
+      flagsByWs: { "ws-x": { kind: "chat", at: 1_000, since: 1_000, reason: "approval", detail: "git push --force" } },
+    });
+    useWorkspaceStore.setState({ workspacesByProjectId: { p1: [{ id: "ws-x", name: "Alpha" }] } } as any);
+    const onJumpToAttention = vi.fn();
+    renderRoom({ onJumpToAttention });
+    const line = screen.getByText("Approve or deny: git push --force");
+    expect(line).toHaveClass("octo-selectable");
+    fireEvent.mouseDown(line, { clientX: 5, clientY: 5 });
+    const range = document.createRange();
+    range.selectNodeContents(line);
+    window.getSelection()!.addRange(range);
+    fireEvent.click(line, { clientX: 120, clientY: 5 });
+    expect(onJumpToAttention).not.toHaveBeenCalled();
+    window.getSelection()!.removeAllRanges();
+    fireEvent.mouseDown(line, { clientX: 5, clientY: 5 });
+    fireEvent.click(line, { clientX: 5, clientY: 5 });
+    expect(onJumpToAttention).toHaveBeenCalledWith("ws-x", "chat");
+  });
+
   it("a terminal bell surfaces as a terminal attention card", () => {
     useAttentionStore.setState({ flagsByWs: { "ws-y": { kind: "terminal", at: 1_000 } } });
     renderRoom();

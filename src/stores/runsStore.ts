@@ -655,7 +655,7 @@ export const useRunsStore = create<RunsState>((set, get) => ({
       try {
         runId = await ipc.createRun(workspaceId, pipelineId, task, undefined, undefined, stageOverrides, stageSubstrates, "first_build");
       } catch (e) {
-        return { started: false, reason: firstLineOf(errorText(e)) };
+        return { started: false, reason: errorText(e) };
       }
       try {
         await ipc.startRun(runId, budgetUsd);
@@ -666,7 +666,7 @@ export const useRunsStore = create<RunsState>((set, get) => ({
           useUpgradeStore.getState().show(upgrade);
           return { started: false, reason: null };
         }
-        return { started: false, reason: firstLineOf(errorText(e)) };
+        return { started: false, reason: errorText(e) };
       }
       set((s) => ({ activeRunIdByWs: { ...s.activeRunIdByWs, [workspaceId]: runId } }));
       const { useFirstRunStore } = await import("./firstRunStore");

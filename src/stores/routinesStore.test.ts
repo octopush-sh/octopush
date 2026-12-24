@@ -58,6 +58,16 @@ describe("routinesStore — run-now pending state", () => {
     expect(pushToast.mock.calls[0][0].detail).toBeUndefined();
   });
 
+  it("a setup that failed gets its own toast: the summary in the sentence, all it printed in its detail (#1898)", async () => {
+    const reason = "setup failed: exit 1 · npm error 403\n+ npm ci\nnpm error 403";
+    runRoutineNow.mockResolvedValue({ outcome: "skipped", skip: "setup_failed", reason });
+    await useRoutinesStore.getState().runNow("r1");
+    expect(pushToast).toHaveBeenCalledWith(expect.objectContaining({
+      level: "error", title: "Setup failed", detail: reason,
+      body: "The project's setup script failed in the fresh workspace, so no crew ran (exit 1 · npm error 403).",
+    }));
+  });
+
   it("ignores a re-click for the same routine while it is still running", async () => {
     let resolve!: (v: { outcome: string }) => void;
     runRoutineNow.mockReturnValue(new Promise((r) => { resolve = r; }));

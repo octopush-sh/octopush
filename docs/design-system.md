@@ -487,8 +487,9 @@ Four rules:
 
 ### Status and error lines (`StatusLine`, #1898)
 
-A status or error line is never cut off for good. Draw it with **`<StatusLine text=… className=… />`** (`src/components/StatusLine.tsx`), never with a bare `truncate`: folded it shows the first line, cut to `lines` (1 by default); when there is more, a 24px chevron opens the whole message in place (grid-rows glide, one text element throughout); the text is selectable. Pass `copy={() => statusReport(message, facts)}` **beside an error only**, with what an agent would need to act on it. `className` holds the line's voice and ink, `box` its place in the row; the buttons take one line of height, so the row never grows.
+A status or error line is never cut off for good. Draw it with **`<StatusLine text=… className=… />`** (`src/components/StatusLine.tsx`), never with a bare `truncate`: folded it shows the first `lines` lines of the text (1 by default), and a screen reader hears those; when there is more, a 24px chevron opens the whole message in place (grid-rows glide, one text element throughout); the text is selectable. Pass `copy={() => statusReport(message, facts)}` **beside an error only**, with what an agent would need to act on it. `className` holds the line's voice and ink, `box` its place in the row; the buttons take one line of height, so the row never grows.
 
+- Pass `summary` when the first line was written to stand alone, with the detail under it (a routine's outcome, a halt's cause): then only that line shows. Never for what a tool printed: `git push` names the remote first and the rejection second.
 - Inside a region that is announced, take `line` and `actions` apart with `useStatusLine`, and keep `actions` outside it.
 - In a clickable row, use `useSelectionGuard()`: `onMouseDown` on the row, and return early from its `onClick` when `selected(e)`. Text inside a `<button>` can't be selected in WebKit: use a `div` with `role="button"`, as Mission Control's cards do.
 - Give it the error whole (`errorText(e)`), not its first line: folding is the line's job.

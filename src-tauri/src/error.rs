@@ -278,16 +278,15 @@ pub const KEPT_OUTPUT_MAX_CHARS: usize = 4_000;
 
 /// What a failed command printed, for an error the person reads whole
 /// (#1898): trimmed, its line breaks kept. Past [`KEPT_OUTPUT_MAX_CHARS`] it
-/// keeps the end, where the cause usually is, and says how much it left out.
+/// keeps the end, where the cause usually is, and says so.
 pub fn kept_output(text: &str) -> String {
     let text = text.trim();
     let len = text.chars().count();
     if len <= KEPT_OUTPUT_MAX_CHARS {
         return text.to_string();
     }
-    let left_out = len - KEPT_OUTPUT_MAX_CHARS;
-    let end: String = text.chars().skip(left_out).collect();
-    format!("(the first {left_out} characters are left out)\n…{end}")
+    let end: String = text.chars().skip(len - KEPT_OUTPUT_MAX_CHARS).collect();
+    format!("(its earlier output is left out)\n…{end}")
 }
 
 #[cfg(test)]
@@ -300,7 +299,7 @@ mod tests {
         assert_eq!(kept_output(&format!("\n{whole}  \n")), whole);
         assert_eq!(kept_output("  \n"), "");
         let kept = kept_output(&format!("{}the cause", "é".repeat(KEPT_OUTPUT_MAX_CHARS)));
-        assert!(kept.starts_with("(the first 9 characters are left out)\n…é"), "{}", &kept[..60]);
+        assert!(kept.starts_with("(its earlier output is left out)\n…é"), "{}", &kept[..60]);
         assert!(kept.ends_with("the cause"));
     }
 
