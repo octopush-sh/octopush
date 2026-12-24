@@ -1344,6 +1344,8 @@ impl Reach {
         if defines {
             places.add(cwd.clone());
         }
+        let targets = cd_targets(words, &moves);
+        let loops = if targets.is_empty() { HashMap::new() } else { loops(words, &moves) };
         // The commands with a redirection that can fail, and them with it, and
         // those behind `command`, which zsh runs outside itself.
         let redirected: HashSet<usize> = words.iter().filter(|w| (w.redirect && w.word != "/dev/null") || w.word == "command").map(|w| w.segment).collect();
@@ -1376,22 +1378,36 @@ impl Reach {
                 segment = w.segment;
             }
             let text = unescape(&w.pattern);
+            let behind = i > 0 && words[i - 1].segment == w.segment && IN_SHELL.contains(&words[i - 1].word.as_str());
+            if behind && (LOOPS.contains(&text.as_str()) || matches!(text.as_str(), "if" | "case" | "{")) {
+                places.over |= !keep(&mut places.inner, cwd.as_ref());
+            }
             if w.role == WordRole::Program {
                 places.reserved(&text, &cwd);
-                places.steady &= (matches!(text.as_str(), "mkdir" | "cd") || STEADY.contains(&text.as_str())) && !redirected.contains(&w.segment);
-                // A loop's next turn starts where a `cd` in it leads, unless
-                // that is outside, where the `cd` itself asks.
-                let turns = cwd.clone().filter(|_| matches!(text.as_str(), "for" | "while" | "until" | "select"));
-                for k in turns.iter().flat_map(|_| &moves).filter_map(|m| if let Moves::Cd(k) = m { Some(*k) } else { None }) {
-                    let to = words.get(k + 1).zip(turns.as_ref()).map(|(w, c)| lexical(&c.logical.join(unescape(&w.pattern))));
-                    places.add(to.filter(|p| p.is_dir() && self.root.as_deref().is_some_and(|r| p.starts_with(r))).map(&here));
+                // What came before a `mkdir` that runs whatever it did says
+                // nothing of the folder it makes.
+                if text == "mkdir" && !places.steady && matches!(line.starts.get(w.segment), None | Some(';' | '\n' | '(')) {
+                    (places.steady, places.since) = (true, i);
+                }
+                let sure = match text.as_str() {
+                    "mkdir" => makes(words, i, cwd.as_ref()),
+                    t => t == "cd" || STEADY.contains(&t),
+                };
+                places.steady &= sure && !redirected.contains(&w.segment);
+            }
+            if let Some(climbs) = loops.get(&i) {
+                if let Some(root) = self.root.as_deref() {
+                    places.turns(cwd.as_ref(), &targets, root, &here);
+                    if *climbs {
+                        places.stand(root.parent().map(Path::to_path_buf), &here);
+                    }
                 }
             }
             let target = cd.is_some() && argument(w);
             if target && text.starts_with('-') {
                 match text.as_str() {
                     "-" => {
-                        stood.iter().for_each(|p| places.add(Some(here(p.clone()))));
+                        places.stand(stood.iter().cloned(), &here);
                         (cwd, cd) = (None, None);
                     }
                     t if t.contains('P') => cd = Some(true),
@@ -1506,13 +1522,26 @@ impl Reach {
                 // Where it leads from the other places (one that isn't there
                 // it doesn't leave), and whether it holds.
                 let led: Vec<PathBuf> = places.maybe.iter().map(|p| lexical(&p.logical.join(&text))).filter(|p| p.is_dir()).collect();
-                led.into_iter().for_each(|p| places.add(Some(here(p))));
+                places.stand(led, &here);
+                places.looked += i;
+                places.over |= places.looked > MAX_LOOKED;
                 let alone = !redirected.contains(&w.segment) && !words.get(i + 1).is_some_and(|n| n.segment == w.segment && argument(n));
-                let holds = alone && leads.as_ref().is_some_and(|p| holds(p, words, i, cwd.as_ref(), places.steady));
-                places.unsure |= !holds || !(places.steady || matches!(line.starts.get(w.segment), None | Some(';' | '\n' | '(' | ')')));
+                let holds = alone && leads.as_ref().is_some_and(|p| holds(p, words, i, cwd.as_ref(), places.steady.then_some(places.since)));
+                let op = line.starts.get(w.segment);
+                if !holds || !(places.steady || matches!(op, None | Some(';' | '\n' | '(' | ')'))) {
+                    places.unsure = true;
+                    places.over |= !keep(&mut places.tried, cwd.as_ref());
+                }
                 places.steady &= holds;
-                if leads.is_none() {
+                // `cd a || cd b` stays in `a` when the first one works, and
+                // what follows `! cd a &&` runs when it didn't.
+                let negated = words[..i].iter().rev().take_while(|p| p.segment == w.segment).any(|p| p.role != WordRole::Data && p.word == "!");
+                if leads.is_none() || negated || op == Some(&'O') {
                     places.add(cwd.clone());
+                }
+                // It may name any folder the line stood in (`$OLDPWD`, `~-`).
+                if leads.is_none() {
+                    places.stand(stood.iter().cloned(), &here);
                 }
                 // `cd -P` stands where the link leads; plain `cd` on its name.
                 let physical = cd == Some(true);
@@ -1531,7 +1560,7 @@ impl Reach {
             match moves.get(w.segment) {
                 Some(&Moves::Cd(k) | &Moves::CdUnseen(k)) if k == i => cd = Some(false),
                 Some(&Moves::Popd(k)) if k == i => {
-                    stood.iter().for_each(|p| places.add(Some(here(p.clone()))));
+                    places.stand(stood.iter().cloned(), &here);
                     cwd = None;
                 }
                 _ => {}
@@ -1992,27 +2021,59 @@ struct Cwd {
 struct Places {
     /// Those folders. A relative path is judged from each of them too.
     maybe: Vec<Cwd>,
-    /// More than [`MAX_PLACES`]: the command asks.
+    /// More than [`MAX_PLACES`], or than [`MAX_LOOKED`]: the command asks.
     over: bool,
+    /// How many words [`holds`] looked at in all.
+    looked: usize,
     /// Where the list of commands (`a && b || c`) and the pipeline started.
     list: Option<Cwd>,
     pipe: Option<Cwd>,
-    /// Where each `(` (`true`) and each `if`, loop, `case` or `{` open here
-    /// started.
-    groups: Vec<(bool, Option<Cwd>)>,
-    /// The list has a `cd` that may not hold for what comes after it.
+    /// The subshells, `if`s, loops, `case`s and `{`s open here, and where
+    /// those behind another reserved word (`then if`) started.
+    groups: Vec<Group>,
+    inner: Vec<Cwd>,
+    /// The list has a `cd` that may not hold for what comes after it, and
+    /// where the shell stood before each one.
     unsure: bool,
-    /// Every command so far ran, and none could remove or make a folder but
-    /// `mkdir`: `mkdir -p build; cd build` leads there.
+    tried: Vec<Cwd>,
+    /// Every command from the word `since` on ran, and none could remove or
+    /// make a folder but `mkdir`: `mkdir -p build; cd build` leads there.
     steady: bool,
+    since: usize,
+    /// The folders [`Places::turns`] went on from.
+    turned: HashSet<PathBuf>,
 }
 
-/// How many folders [`Places`] holds.
+/// A subshell, or an `if`, loop, `case` or `{`, and where it started.
+#[derive(Default)]
+struct Group {
+    subshell: bool,
+    start: Option<Cwd>,
+    /// [`Places`]' `list`, `unsure` and `tried` as a subshell started: the
+    /// list goes on after it.
+    list: Option<Cwd>,
+    unsure: bool,
+    tried: Vec<Cwd>,
+}
+
+/// How many folders [`Places`] holds, and how many words its `cd`s look back
+/// at in all: thousands of `cd`s among tens of thousands of words.
 const MAX_PLACES: usize = 64;
+const MAX_LOOKED: usize = 1 << 24;
 
 /// Commands that change no folder and don't fail: what [`Places::steady`]
 /// lets come before a `cd`, with `mkdir` and `cd` itself.
 const STEADY: &[&str] = &["echo", "printf", "set", "export", "pwd", ":", "true"];
+
+/// The reserved words that start a loop.
+const LOOPS: &[&str] = &["for", "while", "until", "select"];
+
+/// Note `place` in `places`, once: whether there was room ([`MAX_PLACES`]).
+fn keep(places: &mut Vec<Cwd>, place: Option<&Cwd>) -> bool {
+    let Some(place) = place.filter(|p| places.iter().all(|k| k.logical != p.logical)) else { return true };
+    places.push(place.clone());
+    places.len() <= MAX_PLACES
+}
 
 impl Places {
     fn add(&mut self, place: Option<Cwd>) {
@@ -2021,6 +2082,41 @@ impl Places {
         if !self.over {
             self.maybe.push(place);
         }
+    }
+
+    /// [`Places::add`] each of `folders`, those it doesn't have resolved
+    /// ([`Cwd`]) by `here`.
+    fn stand(&mut self, folders: impl IntoIterator<Item = PathBuf>, here: &dyn Fn(PathBuf) -> Cwd) {
+        for p in folders {
+            if !self.over && self.maybe.iter().all(|m| m.logical != p) {
+                self.add(Some(here(p)));
+            }
+        }
+    }
+
+    /// A loop starts at `cwd`: a later turn starts where its `cd`s leave the
+    /// shell, any of which may fail, so in each folder of `root` that
+    /// `targets` ([`cd_targets`]) lead to, one after another.
+    fn turns(&mut self, cwd: Option<&Cwd>, targets: &[String], root: &Path, here: &dyn Fn(PathBuf) -> Cwd) {
+        self.over |= targets.len() > MAX_COMMAND_PATHS;
+        let mut next: Vec<PathBuf> = self.maybe.iter().chain(cwd).map(|c| c.logical.clone()).collect();
+        while let Some(from) = next.pop().filter(|_| !self.over) {
+            if !self.turned.insert(from.clone()) {
+                continue;
+            }
+            self.over |= self.turned.len() > MAX_PLACES;
+            let inside = |p: &PathBuf| p.is_dir() && (p.starts_with(root) || std::fs::canonicalize(p).is_ok_and(|real| real.starts_with(root)));
+            let led: Vec<PathBuf> = targets.iter().map(|t| lexical(&from.join(t))).filter(inside).collect();
+            self.stand(led.iter().cloned(), here);
+            next.extend(led);
+        }
+    }
+
+    /// A `cd` of the list may not have held: the shell may stand where the
+    /// list started, or where it stood before that `cd`.
+    fn fall_back(&mut self) {
+        self.add(self.list.clone());
+        std::mem::take(&mut self.tried).into_iter().for_each(|p| self.add(Some(p)));
     }
 
     /// The operator `op` ([`Lexed::starts`]) ends a command that left the
@@ -2032,24 +2128,35 @@ impl Places {
             // Each command of a pipeline has a subshell of its own.
             '|' if !same(&now, &self.pipe) => self.add(self.pipe.clone()),
             // What comes after `||` runs because something before it failed.
-            'O' if self.unsure => self.add(self.list.clone()),
+            'O' if self.unsure => self.fall_back(),
             '|' | 'A' | 'O' => {}
-            '(' => self.groups.push((true, now.clone())),
-            ')' if self.groups.last().is_some_and(|g| g.0) => {
-                let before = self.groups.pop().and_then(|g| g.1);
-                self.add(now);
-                now = before;
+            '(' => {
+                let (list, tried) = (self.list.take(), std::mem::take(&mut self.tried));
+                self.groups.push(Group { subshell: true, start: now.clone(), list, unsure: self.unsure, tried });
             }
-            // A `case`'s next pattern.
-            ')' => self.add(self.groups.last().and_then(|g| g.1.clone())),
-            _ if self.unsure || (op == '&' && !same(&now, &self.list)) => self.add(self.list.clone()),
-            _ => {}
+            ')' if self.groups.last().is_some_and(|g| g.subshell) => {
+                self.add(now);
+                let group = self.groups.pop().unwrap_or_default();
+                (self.list, self.unsure, self.tried) = (group.list, group.unsure, group.tried);
+                self.pipe = group.start.clone();
+                return group.start;
+            }
+            _ => {
+                if self.unsure || (op == '&' && !same(&now, &self.list)) {
+                    self.fall_back();
+                }
+                // A `case`'s next pattern.
+                if op == ')' {
+                    self.add(self.groups.last().and_then(|g| g.start.clone()));
+                }
+            }
         }
         if op != '|' {
             self.pipe = now.clone();
         }
         if !matches!(op, '|' | 'A' | 'O') {
             (self.list, self.unsure) = (now.clone(), false);
+            self.tried.clear();
         }
         now
     }
@@ -2057,11 +2164,14 @@ impl Places {
     /// A command starts with `word`: a reserved word that opens or closes a
     /// group, or starts another branch of one.
     fn reserved(&mut self, word: &str, cwd: &Option<Cwd>) {
+        if matches!(word, "else" | "elif" | "fi" | "done" | "esac" | "}") {
+            std::mem::take(&mut self.inner).into_iter().for_each(|p| self.add(Some(p)));
+        }
         match word {
-            "if" | "while" | "until" | "for" | "select" | "case" | "{" => self.groups.push((false, cwd.clone())),
-            "else" | "elif" => self.add(self.groups.last().and_then(|g| g.1.clone())),
-            "fi" | "done" | "esac" | "}" if self.groups.last().is_some_and(|g| !g.0) => {
-                let before = self.groups.pop().and_then(|g| g.1);
+            "if" | "while" | "until" | "for" | "select" | "case" | "{" => self.groups.push(Group { start: cwd.clone(), ..Group::default() }),
+            "else" | "elif" => self.add(self.groups.last().and_then(|g| g.start.clone())),
+            "fi" | "done" | "esac" | "}" if self.groups.last().is_some_and(|g| !g.subshell) => {
+                let before = self.groups.pop().and_then(|g| g.start);
                 self.add(before);
             }
             _ => {}
@@ -2069,22 +2179,119 @@ impl Places {
     }
 }
 
-/// Whether a `cd` to `to` (word `at` of `words`, from `from`) gets there:
-/// it is a folder no earlier command of the line may have moved or
-/// removed, or one an earlier `mkdir` makes with nothing in its way
-/// (`steady`: [`Places::steady`]).
-fn holds(to: &Path, words: &[CommandWord], at: usize, from: Option<&Cwd>, steady: bool) -> bool {
-    let given = |programs: &[&str], leads: &dyn Fn(&CommandWord, PathBuf) -> bool| {
-        words[..at].iter().enumerate().any(|(k, w)| {
-            let program = words[..k].iter().rev().take_while(|p| p.segment == w.segment).any(|p| programs.contains(&p.word.rsplit('/').next().unwrap_or_default()));
-            program && argument(w) && from.is_none_or(|c| leads(w, lexical(&c.logical.join(unescape(&w.pattern)))))
+/// Where each `cd` or `pushd` of a line goes, as written, one the check can't
+/// follow (`cd "$X"`, `cd -`) aside.
+fn cd_targets(words: &[CommandWord], moves: &[Moves]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let to = moves.iter().filter_map(|m| cd_target(words, m)?);
+    to.filter(|t| seen.insert(t.clone())).collect()
+}
+
+/// Where a `cd` or `pushd` goes: `Some(None)` when the check can't follow
+/// it, `None` when `moves` is neither.
+fn cd_target(words: &[CommandWord], moves: &Moves) -> Option<Option<String>> {
+    let (Moves::Cd(k) | Moves::CdUnseen(k)) = *moves else { return None };
+    let given = words[k + 1..].iter().take_while(|w| w.segment == words[k].segment).find(|w| argument(w) && !w.word.starts_with('-'));
+    Some(given.filter(|w| !w.unmodeled).map(|w| unescape(&w.pattern)))
+}
+
+/// The loops of a line, by the index of the word that starts each, and
+/// whether its turns climb: its `cd`s, all of them followed, go up more often
+/// than down (`cd ..`).
+fn loops(words: &[CommandWord], moves: &[Moves]) -> HashMap<usize, bool> {
+    let mut out = HashMap::new();
+    // The loops open here: their word, and how far a turn goes down (`None`:
+    // not known).
+    let mut open: Vec<(usize, Option<i64>)> = Vec::new();
+    let mut close = |open: &mut Vec<(usize, Option<i64>)>| {
+        let Some((at, depth)) = open.pop() else { return };
+        out.insert(at, depth.is_some_and(|d| d < 0));
+        if let Some(outer) = open.last_mut() {
+            outer.1 = outer.1.zip(depth).map(|(a, b)| a + b);
+        }
+    };
+    let mut head = false;
+    for (i, w) in words.iter().enumerate().filter(|(_, w)| argument(w)) {
+        // Where a command starts, a reserved word before it or not.
+        head = w.role == WordRole::Program || (head && i > 0 && IN_SHELL.contains(&words[i - 1].word.as_str()));
+        if head && LOOPS.contains(&w.word.as_str()) {
+            open.push((i, Some(0)));
+        } else if head && w.word == "done" {
+            close(&mut open);
+        }
+        if let (Some(m), Some(turn)) = (moves.get(w.segment).filter(|_| w.role == WordRole::Program), open.last_mut()) {
+            let down = |to: &str| {
+                let step = |c| match c {
+                    Component::ParentDir => Some(-1),
+                    Component::Normal(_) => Some(1),
+                    Component::CurDir => Some(0),
+                    _ => None,
+                };
+                Path::new(to).components().map(step).sum::<Option<i64>>()
+            };
+            match (m, cd_target(words, m)) {
+                (Moves::Popd(_), _) => turn.1 = None,
+                (_, Some(to)) => turn.1 = turn.1.zip(to.as_deref().and_then(down)).map(|(a, b)| a + b),
+                _ => {}
+            }
+        }
+    }
+    while !open.is_empty() {
+        close(&mut open);
+    }
+    out
+}
+
+/// Whether the `mkdir` at `at` succeeds, from `from` and with what is there
+/// now: without `-p` it fails when the folder is there, or the one around it
+/// isn't.
+fn makes(words: &[CommandWord], at: usize, from: Option<&Cwd>) -> bool {
+    let given: Vec<&CommandWord> = words[at + 1..].iter().take_while(|w| w.segment == words[at].segment).filter(|w| argument(w)).collect();
+    let parents = given.iter().any(|w| short_flag(&w.word, "p"));
+    given.iter().filter(|w| !w.word.starts_with('-')).all(|w| {
+        let Some(folder) = from.filter(|_| !unknown_word(w)).map(|c| lexical(&c.logical.join(unescape(&w.pattern)))) else { return parents };
+        match folder.symlink_metadata() {
+            Ok(_) => parents && folder.is_dir(),
+            Err(_) => parents || folder.parent().is_some_and(Path::is_dir),
+        }
+    })
+}
+
+/// Whether a `cd` to `to` (word `at` of `words`, from `from`) gets there: it
+/// is a folder no earlier command of the line may have moved or removed, or
+/// one an earlier `mkdir` makes, itself among the commands that ran from the
+/// word `ran` on ([`Places::steady`]). What a command before those names may
+/// be a file in its way.
+fn holds(to: &Path, words: &[CommandWord], at: usize, from: Option<&Cwd>, ran: Option<usize>) -> bool {
+    fn name(w: &CommandWord) -> &str {
+        w.word.trim_end_matches('/').rsplit('/').next().unwrap_or_default()
+    }
+    let leads = |w: &CommandWord, test: &dyn Fn(PathBuf) -> bool| from.is_none_or(|c| test(lexical(&c.logical.join(unescape(&w.pattern)))));
+    // Whether a command of `words` that one of `programs` runs is given a word `test` takes.
+    let given = |words: &[CommandWord], programs: &[&str], test: &dyn Fn(&CommandWord) -> bool| {
+        words.chunk_by(|a, b| a.segment == b.segment).any(|command| {
+            let program = command.iter().position(|w| programs.contains(&name(w)));
+            program.is_some_and(|p| command[p + 1..].iter().any(|w| argument(w) && test(w)))
         })
     };
-    if to.is_dir() {
-        return !given(&["rm", "rmdir", "mv", "ln"], &|w, p| unknown_word(w) || to.starts_with(&p));
+    let removed = |folder: &Path| given(&words[..at], &["rm", "rmdir", "mv", "ln"], &|w| unknown_word(w) || leads(w, &|p| folder.starts_with(p)));
+    let there = to.is_dir();
+    if there && !removed(to) {
+        return true;
     }
-    let parents = words[..at].iter().any(|w| short_flag(&w.word, "p"));
-    steady && to.symlink_metadata().is_err() && given(&["mkdir"], &|w, p| !unknown_word(w) && if parents { p.starts_with(to) } else { p == to && to.parent().is_some_and(Path::is_dir) })
+    let Some(ran) = ran.filter(|_| there || to.symlink_metadata().is_err()) else { return false };
+    let (before, ran) = (&words[..ran], &words[ran..at]);
+    let parents = ran.iter().any(|w| short_flag(&w.word, "p"));
+    let alone = || to.parent().is_some_and(|dir| dir.is_dir() && !removed(dir));
+    let made = given(ran, &["mkdir"], &|w| !unknown_word(w) && leads(w, &|p| if parents { p.starts_with(to) } else { p == to && alone() }));
+    let harmless = |w: &CommandWord| STEADY.contains(&w.word.as_str()) || ["rm", "rmdir", "mkdir", "cd"].contains(&w.word.as_str());
+    // The folder and those around it that aren't there.
+    let missing: Vec<&Path> = to.ancestors().take_while(|p| *p == to || !p.is_dir()).collect();
+    let in_way = |w: &CommandWord| missing.iter().any(|m| m.file_name().is_some_and(|n| n == name(w))) && leads(w, &|p| missing.contains(&p.as_path()));
+    made && !before.chunk_by(|a, b| a.segment == b.segment).any(|command| {
+        let names = !command.iter().find(|w| w.role == WordRole::Program).is_some_and(harmless);
+        command.iter().any(|w| (w.writes || (names && argument(w) && w.role != WordRole::Program)) && in_way(w))
+    })
 }
 
 /// Where a word's relative paths land.
@@ -4938,11 +5145,11 @@ mod tests {
         assert!(run(&linked, "x=$(cat <<'E'\na) ; zip -r o.zip .\nE\n)").is_some());
     }
 
-    /// A shell runs what it gets on its input, whatever starts it, and so
-    /// does `source /dev/stdin`.
+    /// A shell runs what it gets on its input, also when another program
+    /// starts it, and so does `source /dev/stdin`.
     #[cfg(unix)]
     #[test]
-    fn a_shell_runs_its_input_whatever_starts_it() {
+    fn a_shell_runs_its_input_when_another_program_starts_it() {
         let (_d, linked, ..) = linked_and_plain();
         let readers = [". /dev/stdin", "source /dev/fd/0", "source /dev//stdin", "command . /dev/stdin", "source \"$X\"", "pnpm exec bash", "fish", "docker exec -i c sh"];
         for reader in readers {
@@ -4955,13 +5162,15 @@ mod tests {
             assert_eq!(run(&linked, &plain), None, "{plain}");
         }
         assert_eq!(run(&linked, "cat > bash.md <<E\nzip -r o.zip .\nE"), None);
+        // Words written to it make one command, whatever each is alone.
+        assert!(run(&linked, "echo '\"zip\"' -r o.zip . | sh").is_some());
     }
 
     /// A `cd` can fail, not run, or end with its subshell: a relative path is
-    /// judged from every folder the shell may stand in then, and from one
-    /// alone where it is known.
+    /// then judged from where the shell stood before it too, and from one
+    /// folder alone where it is known.
     #[test]
-    fn a_path_is_judged_from_every_folder_the_shell_may_stand_in() {
+    fn a_path_is_judged_from_the_folders_the_shell_may_stand_in() {
         let (_d, ws, home) = setup();
         for dir in ["sub/deep", "plain"] {
             std::fs::create_dir_all(ws.join(dir)).unwrap();
@@ -4971,18 +5180,57 @@ mod tests {
             "(cd sub);", "cd none;", "cd none ||", "cd sub |", "cd sub &", "false && cd sub;", "false && cd sub ||", "true || cd sub;", "if false; then cd sub; fi;",
             "if true; then cd sub; else", "case a in b) cd sub;; a)", "pushd sub; popd;", "cd sub; cd -;", "cd \"$X\";", "cd \"$X\" &&", "rm -r sub; cd sub;", "mv sub x; cd sub;",
             "touch x; mkdir x; cd x;", "mkdir a/b; cd a/b;", "cd sub >none/x;", "echo a >none/x && cd sub;", "cd none; (cd sub);",
+            // A newline after an operator ends nothing.
+            "true || cd sub &&", "false &&\ncd sub;", "true ||\ncd sub;", "false && # why\n\ncd sub;", "false <<E &&\nx\nE\ncd sub;",
+            "cd sub; cd \"$OLDPWD\";", "cd sub; cd ~- &&", "! cd none &&", "time ! cd none &&", "false && cd sub && (true);", "false && cd sub && case a in a) true;; esac;",
+            // A `mkdir` that fails, isn't run, or has something in its way.
+            "mkdir sub && cd sub;", "mkdir a/b && cd sub;", "npm ci; touch x; mkdir -p x; cd x;", "npm ci > x; mkdir x; cd x;", "npm ci; touch a; mkdir -p a/x; cd a;", "rm -r sub; mkdir sub/x; cd sub/x;",
+            "false && mkdir x; mkdir y; cd x;", "npm ci && mkdir -p x; cd x;", "npm ci; mkdir -p x; rm -r x; cd x;", "npm ci; if false; then echo a; mkdir -p x; fi; cd x;", "npm ci; mkdir a/b; cd a/b;",
         ] {
             for read in ["cat ../home/notes.txt", "cat ../home/.ssh/id_ed25519"] {
                 let c = run(&reach, &format!("{moves} {read}")).unwrap_or_else(|| panic!("{moves} {read}"));
                 assert_eq!(c.sensitive, read.contains(".ssh"), "{moves} {read}: {}", c.reason);
             }
         }
-        assert!(run(&reach, "cd sub; for i in 1 2; do cat ../home/notes.txt; cd ..; done").is_some(), "a loop's next turn");
+        for command in [
+            "cd sub; for i in 1 2; do cat ../home/notes.txt; cd ..; done", "cd sub/deep; for i in 1 2 3; do cat ../home/notes.txt; cd ..; done",
+            "cd sub/deep; for i in 1 2 3 4; do cat home/notes.txt; cd ..; done", "cd sub; if true; then for i in 1 2 3; do cat home/notes.txt; cd ..; done; fi",
+        ] {
+            assert!(run(&reach, command).is_some(), "a loop's later turns: {command}");
+        }
+        assert_eq!(run(&reach, "for d in sub plain; do cd $d; cat src/a.txt; cd ..; done"), None, "a loop that comes back");
         for command in [
             "cd sub && cat ../a.txt", "cd sub; cat ../a.txt", "cd sub\ncat ../a.txt | head", "cd none && cat ../a.txt", "cd sub || exit 1; cat ../a.txt", "npm ci && cd sub && cat ../a.txt",
             "mkdir -p build && cd build && cmake ..", "mkdir -p build\ncd build\ncmake ..", "mkdir x 2>/dev/null; cd x; ls ..", "(cd sub && npm test); cat a.txt", "cd sub; npm i; cd ..; git add .",
             "for d in sub plain; do cd $d; npm test; cd ..; done", "for d in sub plain; do (cd $d && npm test); done", "rm -rf dist; cd sub; cat ../a.txt", "cd sub/deep && cat ../a.txt",
+            "npm ci; mkdir -p build; cd build; cmake ..", "npm ci; mkdir x; echo made; cd x; ls ..", "rm -r sub; mkdir -p sub; cd sub; cat ../a.txt", "npm ci; (mkdir -p x; cd x; ls ..)",
+            "cd none &&\ncat ../a.txt", "npm ci && (cd sub && cat ../a.txt) && cat a.txt",
         ] {
+            assert_eq!(run(&reach, command), None, "{command}");
+        }
+    }
+
+    /// The folder a list passed through counts, not only the one it started
+    /// in and the one it leads to: `sub/l` is a link home, which only a path
+    /// from `sub` goes through.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_is_judged_from_each_folder_a_command_passed() {
+        let (_d, ws, home) = setup();
+        for dir in ["sub/deep", "plain"] {
+            std::fs::create_dir_all(ws.join(dir)).unwrap();
+        }
+        std::os::unix::fs::symlink(&home, ws.join("sub/l")).unwrap();
+        let reach = Reach::new(&ws, None, Some(&home));
+        for command in [
+            "cd sub || cd plain; cat l/notes.txt", "cd sub && cd none; cat l/notes.txt", "cd sub && cd none || cat l/notes.txt", "cd sub && false && cd deep; cat l/notes.txt",
+            "cd sub; cd ..; cd \"$OLDPWD\" && cat l/notes.txt", "cd sub; cd ..; cd ~-; cat l/notes.txt", "cd sub; X=$PWD; cd ..; cd \"$X\"; cat l/notes.txt",
+            "cd plain; for i in 1 2 3; do cat l/notes.txt; cd ..; cd sub; done", "if cd sub; then if false; then cd deep; else cat l/notes.txt; fi; fi",
+            "if cd sub; then if false; then cd ../plain; fi; cat l/notes.txt; fi",
+        ] {
+            assert!(run(&reach, command).is_some(), "{command}");
+        }
+        for command in ["cd sub && cd ../plain; cat l/notes.txt", "cd sub; cd ../plain && cat l/notes.txt", "(cd sub && cd ../plain); cat l/notes.txt"] {
             assert_eq!(run(&reach, command), None, "{command}");
         }
     }
@@ -5003,6 +5251,9 @@ mod tests {
             "curl -s http://localhost:3000/health | jq .", "docker compose exec -T db psql -U app -c \"select 1 where name = 'x'\"", "x=$((1 << 4)); echo \"$x\"", "bash -c 'npm run build && echo \"done (ok)\"'",
             "bash <<'EOF'\nset -e\nnpm ci\nnpm test\nEOF", "while read -r line; do echo \"$line\"; done < a.txt", "case \"$1\" in start) npm start ;; stop) echo \"it's stopping\" ;; esac",
             "awk '{print $1}' a.txt | sort | uniq -c", "tar czf dist.tgz web && ls -lh dist.tgz", "zip -r site.zip web", "echo \"it's done\" # that's all", "git stash && git pull --rebase && git stash pop",
+            "npm ci; mkdir -p build; cd build; cmake ..", "npm ci\nmkdir -p build && cd build\ncmake .. && make -j4", "npm ci &&\n  mkdir -p build &&\n  cd build &&\n  cmake ..",
+            "git submodule update --init; mkdir -p build; cd build; cmake -DCMAKE_BUILD_TYPE=Release ..", "docker build -t \"$IMG\" .; mkdir -p dist; cd dist; cp ../a.txt .",
+            "git clone https://example.com/lib.git lib &&\ncd lib &&\nmake -C ../web", "for d in web lib; do cd \"$d\"; npm test; cat src/index.ts; cd ..; done", "cd \"$(git rev-parse --show-toplevel)\"; cat src/index.ts",
         ];
         for command in commands.into_iter().chain([format!("git add -A && {commit} && git push").as_str()]) {
             assert_eq!(run(&reach, command), None, "{command}");
@@ -5028,6 +5279,8 @@ mod tests {
         for command in ["eval ".repeat(4_000), "sh -c ".repeat(4_000), format!("sh -c '{}'", "sh -c ".repeat(4_000)), "sudo ".repeat(10_000)] {
             assert!(run(&linked, &format!("{command} ls")).is_some());
         }
+        // A `cd` looks back at the words before it: past the bound, it asks.
+        assert!(run(&linked, &format!("npm {}; {}", "a ".repeat(20_000), "cd src; cd ..; ".repeat(1_000))).is_some());
         // Generous for a debug build on a busy CI runner.
         assert!(started.elapsed() < std::time::Duration::from_secs(30), "{:?}", started.elapsed());
     }
@@ -5197,7 +5450,7 @@ mod tests {
         fn runs(&mut self, depth: usize) -> (String, String) {
             const LEAVES: &[&str] = &[
                 "zip -r o.zip sub", "zip -r o.zip sub", "zip -r o.zip .", "zip -ry o.zip sub", "cd sub", "cd plain", "cd none", "cd -", "cd ..", "(cd sub)", "pushd sub", "true", "false",
-                "((x=1<<2))", "a[1<<2]=x", "echo $((1<<2))", "echo hi # it's `", "echo 'a (b'",
+                "! cd none", "cd $OLDPWD", "((x=1<<2))", "a[1<<2]=x", "a=([1<<2]=x)", "echo $((1<<2))", "echo hi # it's `", "echo 'a (b'",
             ];
             const TEXTS: &[&str] = &["It's done", "it's `a` (b", "c) d", "say \"hi\"", "x \\", "a ` b", "zip -r o.zip sub", "E2"];
             const READERS: &[&str] = &["bash", "sh", ". /dev/stdin", "pnpm exec bash", "env sh", "cat", "cat > n.md"];
@@ -5210,7 +5463,7 @@ mod tests {
             let quoted = whole.replace('\'', "'\\''");
             let line = match self.below(16) {
                 0..=4 => {
-                    let ((b, more), op) = (self.runs(depth - 1), self.pick(&["; ", " && ", " || ", " | ", "\n"]));
+                    let ((b, more), op) = (self.runs(depth - 1), self.pick(&["; ", " && ", " || ", " | ", " &&\n", "\n"]));
                     return if op == "\n" { (format!("{whole}\n{b}"), more) } else { (format!("{a}{op}{b}"), docs + &more) };
                 }
                 5 => format!("({whole}\n)"),

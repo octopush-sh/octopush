@@ -745,8 +745,9 @@ pub(crate) struct TooNested;
 /// Run `check` on each command `command` runs, nested ones first
 /// ([`nested_commands`]) and then the line itself, until one returns `Some`.
 /// Past [`MAX_COMMAND_NESTING`] levels or [`MAX_NESTED_COMMANDS`] in all it
-/// stops with `TooNested`, so the work stays linear in the command's length
-/// per level. Shared by the command check and the path check (#1201).
+/// stops with `TooNested`: it reads the line and that many commands at most,
+/// each in up to three ways ([`other_readings`]). Shared by the command check
+/// and the path check (#1201).
 pub(crate) fn each_command<T>(command: &str, mut check: impl FnMut(&str) -> Option<T>) -> Result<Option<T>, TooNested> {
     let mut budget = MAX_NESTED_COMMANDS;
     each_command_at(command, 0, &mut budget, nested_commands, &mut check)
@@ -798,10 +799,10 @@ fn each_command_at<T, F: FnMut(&str) -> Option<T>>(
 /// `line` written out the other ways a shell may read it, when it may. Each
 /// `<<` that may open no here-document is blanked out: one in arithmetic
 /// (`((x=1<<2))`, `a[1<<2]=x`), or one no end line follows; the lines after
-/// it are then commands. And each `$(…)` is cut to `$(:)` where the bash 3.2
-/// macOS ships ([`flat_end`]) closes it elsewhere than newer shells
-/// ([`span_end`]); what follows is then the line's. `read`: the line lexed.
-/// Pure.
+/// it are then commands. And each `$(…)` is cut to `$(:)` where counting its
+/// parens, as an older bash may ([`flat_end`]), closes it elsewhere than
+/// reading it does ([`span_end`]); what follows is then the line's. `read`:
+/// the line lexed. Pure.
 fn other_readings(line: &str, read: &Lexer) -> Vec<String> {
     let mut out = Vec::new();
     if read.shift {
@@ -1152,7 +1153,8 @@ pub(crate) struct Lexed {
     /// the tabs that start a line).
     pub bodies: Vec<String>,
     /// What each segment comes after: the operator before it, with `A` for
-    /// `&&` and `O` for `||`.
+    /// `&&` and `O` for `||`. A newline right after one of those, or a `|`,
+    /// ends nothing: it counts as the operator.
     pub starts: Vec<char>,
 }
 
@@ -1415,9 +1417,10 @@ fn span_end(s: &[char], at: usize, quoted: bool) -> Option<usize> {
     None
 }
 
-/// Where bash 3.2 closes the `(` at `at` in `s`: at the paren that balances
-/// it, quoted text aside, whatever a comment, a `case` or a here-document
-/// holds. `None` when none does: that bash then runs nothing from there on.
+/// Where a shell that counts parens, as an older bash may, closes the `(` at
+/// `at` in `s`: at the paren that balances it, quoted text aside, whatever a
+/// comment, a `case` or a here-document holds. `None` when none does: that
+/// shell then runs nothing from there on.
 fn flat_end(s: &[char], at: usize) -> Option<usize> {
     let (mut depth, mut j) = (0usize, at);
     while let Some(&c) = s.get(j) {
@@ -1468,9 +1471,12 @@ struct Lexer {
     delimiter: Option<(HereDoc, (usize, usize))>,
     here_string: bool,
     heredocs: Vec<HereDoc>,
-    /// The parens open here, and whether each touches the one before it, as
-    /// arithmetic's do (`((x=1<<2))`).
-    parens: Vec<bool>,
+    /// What stands right before each paren open here: another one in
+    /// arithmetic (`((x=1<<2))`), a `=` in an array (`a=([1<<2]=x)`).
+    parens: Vec<char>,
+    /// A word of the current command opens an index and doesn't close it
+    /// (`a[1<<2]=x`, `a[b[0]+1<<2]=x`).
+    indexed: bool,
     /// A `<<` may open no here-document, and a `$(…)` may close elsewhere
     /// ([`other_readings`]).
     shift: bool,
@@ -1547,8 +1553,11 @@ impl Lexer {
                     self.finish();
                     self.i += 1;
                     self.shape.push("o\n".to_string());
+                    // Right after `&&`, `||` or `|`, it ends nothing.
+                    let joins = |op: &char| self.from == self.out.len() && matches!(op, 'A' | 'O' | '|');
+                    let after = self.starts.last().copied().filter(joins).unwrap_or(c);
                     self.bodies();
-                    self.next_segment(c);
+                    self.next_segment(after);
                 }
                 '#' if self.word.is_none() && !self.data => {
                     while self.peek().is_some_and(|c| c != '\n') {
@@ -1561,7 +1570,7 @@ impl Lexer {
                     self.i += if c == '|' && matches!(next, Some('|' | '&')) { 2 } else { 1 };
                     self.op("", from);
                     match c {
-                        '(' => self.parens.push(from > 0 && self.s[from - 1] == '('),
+                        '(' => self.parens.push(from.checked_sub(1).map_or(' ', |b| self.s[b])),
                         ')' => drop(self.parens.pop()),
                         _ => {}
                     }
@@ -1649,18 +1658,26 @@ impl Lexer {
     }
 
     /// [`Lexer::closes`], not noted: an extglob's `(` runs nothing.
+    ///
+    /// Each reading looks no further than where it goes on from, so a line of
+    /// many costs no more than its length: the flat one asks [`span_end`] only
+    /// about the text [`flat_end`] ends, and the plain one stops comparing at
+    /// the first two that differ.
     fn closed(&mut self, at: usize, quoted: bool) -> usize {
+        let len = self.s.len();
+        let paren = self.s[at] == '(' && !self.data;
+        if paren && self.reading == Reading::Flat {
+            let flat = flat_end(&self.s, at);
+            let to = flat.unwrap_or(len);
+            if span_end(&self.s[..len.min(to + 1)], at, quoted) != flat {
+                self.cuts.push((at + 1, to));
+            }
+            return to;
+        }
         let end = span_end(&self.s, at, quoted);
         self.open |= end.is_none();
-        if self.s[at] == '(' && !self.data {
-            let flat = flat_end(&self.s, at);
-            self.uneven |= flat != end;
-            if self.reading == Reading::Flat && flat != end {
-                self.cuts.push((at + 1, flat.unwrap_or(self.s.len())));
-                return flat.unwrap_or(self.s.len());
-            }
-        }
-        end.unwrap_or(self.s.len())
+        self.uneven = self.uneven || (paren && flat_end(&self.s, at) != end);
+        end.unwrap_or(len)
     }
 
     fn next_segment(&mut self, after: char) {
@@ -1669,6 +1686,7 @@ impl Lexer {
         self.starts.resize(self.segment, '\n');
         self.starts.push(after);
         self.from = self.out.len();
+        self.indexed = false;
         self.started = false;
         self.target = None;
         self.delimiter = None;
@@ -1699,9 +1717,8 @@ impl Lexer {
         self.opaque |= w.unmodeled;
         if let Some((mut doc, at)) = self.delimiter.take() {
             (doc.delimiter, doc.quoted) = (crate::talk_guard::unescape(&w.pattern), w.quoted);
-            // In arithmetic, or an index (`a[1<<2]=x`), it is a shift.
-            let indexes = |w: &CommandWord| w.word.find('[').is_some_and(|n| n > 0) && !w.word.contains(']');
-            let shift = self.parens.contains(&true) || self.out[self.from..].iter().any(indexes);
+            // In arithmetic, or an index, it is a shift.
+            let shift = self.indexed || self.parens.contains(&'(');
             self.shift |= shift;
             if self.reading == Reading::Shifts && (shift || !self.ends(&doc)) {
                 self.cuts.push(at);
@@ -1718,6 +1735,10 @@ impl Lexer {
             }
         }
         self.shape.push(format!("w{}", w.pattern));
+        // A `[` a word starts with opens an index in an array only: elsewhere
+        // it is a test or a glob.
+        let opens = w.pattern.matches('[').count() > w.pattern.matches(']').count();
+        self.indexed |= opens && (!w.pattern.starts_with('[') || self.parens.last() == Some(&'='));
         let target = self.target.take();
         let assigns = w.pattern.split_once('=').is_some_and(|(n, _)| {
             n.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic()) && n.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric())
@@ -11418,9 +11439,11 @@ mod tests {
         for open in ["echo \"${a:-it's}\" b \"${c:-it's}\"", "echo 'a", "echo \"$(a\"", "echo `a", "echo ${a", "echo $'a"] {
             assert!(lex(open).open, "{open}");
         }
-        // The bash 3.2 macOS ships ends one at the paren that balances it.
+        // An older bash may end one at the paren that balances it.
         assert_eq!(other_readings("x=$(cat <<'E'\na) ; ls\nE\n)"), ["x=$(:) ; ls\nE\n)"]);
         assert_eq!(other_readings("x=$(cat <<'E'\n(a)\nE\n); ls"), Vec::<String>::new());
+        // One both end in the same place stays, for what it runs to be read.
+        assert_eq!(other_readings("x=$(cat <<'E'\na) ; echo $(ls)\nE\n)"), ["x=$(:) ; echo $(ls)\nE\n)"]);
     }
 
     /// A `<<` in arithmetic or an index is a shift, and one no end line
@@ -11432,6 +11455,9 @@ mod tests {
             ("((x=1<<2))\nls\n2", "((x=1  2))\nls\n2"),
             ("a[1<<2]=x\nls\n2]=x", "a[1  2]=x\nls\n2]=x"),
             ("for ((i=1<<2; i<9; i++)); do a; done\nls", "for ((i=1  2; i<9; i++)); do a; done\nls"),
+            ("a[b[0]+1<<2]=x\nls\n2]=x", "a[b[0]+1  2]=x\nls\n2]=x"),
+            ("a=([1<<2]=x)\nls\n2]=x)", "a=([1  2]=x)\nls\n2]=x)"),
+            ("a=([0]=x\n[1<<2]=y\n)\nls\n2]=y", "a=([0]=x\n[1  2]=y\n)\nls\n2]=y"),
             ("cat <<-E\nls", "cat    E\nls"),
         ] {
             assert_eq!(other_readings(line), [read], "{line}");
@@ -11442,7 +11468,7 @@ mod tests {
             });
             assert_eq!(seen, [line, read]);
         }
-        for line in ["cat <<E\nls\nE", "echo $((1<<2))\nls", "cat <<< x\nls", "[ -f a ] && cat <<E\nls\nE"] {
+        for line in ["cat <<E\nls\nE", "echo $((1<<2))\nls", "cat <<< x\nls", "[ -f a ] && cat <<E\nls\nE", "([ <<E ]\nls\nE\n)"] {
             assert_eq!(other_readings(line), Vec::<String>::new(), "{line}");
         }
         let after = |line: &str| command_words(line).into_iter().filter(|w| w.role != WordRole::Data).map(|w| w.word).collect::<Vec<_>>();
@@ -11450,6 +11476,70 @@ mod tests {
         for line in ["cat <<'E'\na\\\nE\nls", "cat <<\\E\na\\\nE\nls", "cat <<E\na\\\\\nE\nls", "cat <<E\n\\\nE\nls"] {
             assert_eq!(after(line), ["cat", "ls"], "{line:?}");
         }
+    }
+
+    /// Many `<<`, or many `$(…)` that shells end in two places, cost no more
+    /// than the text they are in.
+    #[test]
+    fn a_command_of_many_texts_is_read_in_the_time_its_length_takes() {
+        let started = std::time::Instant::now();
+        for line in ["a <<E ".repeat(17_000), "echo $(case a in a) ls) ".repeat(4_200), "echo $(# )\n".repeat(9_000), "$(#(\n)".repeat(30_000)] {
+            let _ = each_command(&line, |l| {
+                command_words(l);
+                None::<()>
+            });
+        }
+        // Generous for a debug build on a busy CI runner.
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+    }
+
+    /// This machine's `/bin/bash` (3.2 on a Mac) ends each `$(…)` where one
+    /// of the reader's readings does, whatever quotes and comments nest in
+    /// it. Each command calls `m N` in it and after it; bash notes which ran
+    /// and whether they write into a `$(…)`, a pipe, so where it ends shows.
+    #[cfg(unix)]
+    #[test]
+    fn bash_ends_a_substitution_where_a_reading_does() {
+        const TEXTS: &[&str] = &[
+            "echo \"a \\\" b\"", "echo \"$(m 3; echo \")\")\"", "echo \"$(echo \"a b\"; m 3)\"", "echo \"$(echo \"(\")\"", "echo \"x $(echo 'it\"s'; m 3) y\"", "echo '\"'", "echo \"it's\"",
+            "echo \"$(echo \"'\")\"", "echo \"$(echo \"$(echo \")\"; m 3)\")\"", "echo \"${x:-\"a)\"}\"", "echo \"`echo \")\"`\"", "echo $'it\\'s )'", "echo \\) \\\" \\'", "echo a#b\\)", "case a in (a) m 3;; esac",
+            "case a in a) m 3;; esac", "(m 3)", ": # it's", ": # )", ": # (", ": # \"", ": # `", ": # $(", "cat <<'E'\nit's )\nE", "cat <<E\n\"$(echo \")\")\nE",
+        ];
+        const AFTER: &[&str] = &["; m 9", "\nm 9", " # )\nm 9", "; echo ')'; m 9", "; echo \"a)\"; m 9", "; echo \"$(echo \"b)\")\"; m 9"];
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        // The marks a reading takes for the line's own.
+        let own = |line: &str| -> Vec<String> {
+            let words = lex(line).words;
+            words.windows(2).filter(|w| w[0].role == WordRole::Program && w[0].word == "m" && w[0].segment == w[1].segment).map(|w| w[1].word.clone()).collect()
+        };
+        let (mut odd, mut both) = (Vec::new(), 0);
+        for (i, a) in TEXTS.iter().enumerate() {
+            for (j, b) in TEXTS.iter().enumerate().chain([(TEXTS.len(), &"m 2")]) {
+                let after = AFTER[(i + j) % AFTER.len()];
+                for (k, (open, close)) in [("x=$(", ")"), ("echo \"$(", ")\"")].into_iter().enumerate() {
+                    let line = format!("{open}{a}\n{b}\nm 1{close}{after}");
+                    std::fs::write(&log, "").unwrap();
+                    let mut bash = std::process::Command::new("/bin/bash");
+                    bash.arg("-c").arg(format!("m() {{ [ -p /dev/fd/1 ]; echo \"$1 $?\" >> \"$LOG\"; }}\n{line}")).env("LOG", &log).current_dir(dir.path());
+                    let null = std::process::Stdio::null;
+                    bash.stdin(null()).stdout(null()).stderr(null()).status().unwrap();
+                    let ran = std::fs::read_to_string(&log).unwrap();
+                    let (outside, inside): (Vec<&str>, Vec<&str>) = ran.lines().partition(|l| l.ends_with(" 1"));
+                    both += usize::from(!outside.is_empty() && !inside.is_empty());
+                    let same = |line: &String| {
+                        let own = own(line);
+                        let is_own = |mark: &&str| own.iter().any(|o| mark.split(' ').next() == Some(o));
+                        outside.iter().all(is_own) && !inside.iter().any(is_own)
+                    };
+                    if !std::iter::once(line.clone()).chain(other_readings(&line)).any(|l| same(&l)) {
+                        odd.push((i, j, k, ran.replace('\n', ", ")));
+                    }
+                }
+            }
+        }
+        assert!(odd.is_empty(), "{} commands end elsewhere (text, text, quoted, what ran): {:?}", odd.len(), &odd[..odd.len().min(80)]);
+        assert!(both > 100, "only {both} commands ran a mark on each side");
     }
 
     #[test]

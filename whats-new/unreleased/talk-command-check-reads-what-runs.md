@@ -4,6 +4,6 @@ kind: fix
 area: app
 ---
 In Talk, the check that asks before a command leaves the workspace now reads a long commit
-message as one text and everything after it. It judges a path from every folder a `cd` may have
-left the shell in, and reads what a shell gets on its input whatever starts it. Where it can't
-tell what a command runs, it asks.
+message as one text and everything after it. When a `cd` may have failed or not run, it judges a
+path from where the shell stood before it too. It also reads what a shell gets on its input when
+another program starts that shell, and asks about a command that leaves a quote open.
