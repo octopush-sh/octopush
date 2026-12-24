@@ -260,6 +260,63 @@ describe("RoutinesPane retiring models", () => {
   });
 });
 
+describe("RoutinesPane: the condition's time limit (#1943)", () => {
+  const LIMIT = "Time limit for the condition, in seconds";
+  const routine: Routine = {
+    id: "r1", name: "Sweep", projectId: "p1", pipelineId: "pl1", task: "t", referenceModel: null, stageOverrides: null,
+    budgetUsd: null, scheduleKind: "daily", scheduleSpec: "06:00", workspaceMode: "fresh", fixedWorkspaceId: null,
+    baseBranch: null, branchPrefix: null, enabled: true, lastFiredAt: null, nextDueAt: null, lastRunId: null,
+    createdAt: "t", fireCondition: "./ready.sh", conditionTimeoutSecs: 90,
+  };
+  const update = vi.fn(async () => true);
+
+  function openEditor(r: Routine) {
+    setPlan(["routines.scheduled"]);
+    update.mockClear();
+    useRoutinesStore.setState({ routines: [r], update });
+    render(<RoutinesPane />);
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+  }
+  const limit = () => screen.getByLabelText(LIMIT);
+  const save = () => act(async () => { fireEvent.click(screen.getByRole("button", { name: "Save the routine" })); });
+
+  it("shows the field only while there is a condition", () => {
+    openEditor({ ...routine, fireCondition: null, conditionTimeoutSecs: null });
+    expect(limit().closest("[inert]")).not.toBeNull();
+    const command = screen.getByPlaceholderText(/^gh pr view/);
+    fireEvent.change(command, { target: { value: "./ready.sh" } });
+    expect(limit().closest("[inert]")).toBeNull();
+    expect(limit()).toHaveAttribute("placeholder", "30");
+    fireEvent.change(command, { target: { value: "  " } });
+    expect(limit().closest("[inert]")).not.toBeNull();
+  });
+
+  it.each([["300", 300], ["", undefined]])("saves %j as %j", async (typed, conditionTimeoutSecs) => {
+    openEditor(routine);
+    expect(limit()).toHaveValue("90");
+    fireEvent.change(limit(), { target: { value: typed } });
+    await save();
+    expect(update).toHaveBeenLastCalledWith("r1", expect.objectContaining({ fireCondition: "./ready.sh", conditionTimeoutSecs }));
+  });
+
+  it("says the range instead of saving a value out of it", async () => {
+    openEditor(routine);
+    fireEvent.change(limit(), { target: { value: "601" } });
+    await save();
+    expect(screen.getByText(/from 1 to 600\.$/)).toBeInTheDocument();
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it("says how long the condition may take while Run now waits on it", () => {
+    setPlan(["routines.scheduled"]);
+    useRoutinesStore.setState({ routines: [{ ...routine, conditionTimeoutSecs: 600 }], runningNow: ["r1"], phaseById: { r1: "condition" } });
+    render(<RoutinesPane />);
+    expect(screen.getByText("checking its condition, up to 10 min…")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Running — checking its condition, up to 10 min/ })).toBeDisabled();
+    useRoutinesStore.setState({ runningNow: [], phaseById: {} });
+  });
+});
+
 describe("RoutinesPane upgrade banner", () => {
   it("offers Pro as the banner's one ink action for a free user", () => {
     setPlan([]);

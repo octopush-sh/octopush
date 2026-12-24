@@ -9251,6 +9251,7 @@ mod orchestrator_tests {
             base_branch: None,
             branch_prefix: None,
             fire_condition: None,
+            condition_timeout_secs: None,
         }
     }
 
@@ -11250,6 +11251,337 @@ mod orchestrator_tests {
         let outcome = Arc::clone(&orch).run_routine_now("r-plain").await.unwrap();
         assert_eq!(outcome, FireOutcome::Dispatched, "no condition ⇒ backward-compat fire");
         assert_eq!(db.lock().list_runs("w2").unwrap().len(), 1);
+    }
+
+    // ── A condition's time limit, and one fire at a time (#1943) ────────────
+
+    fn firing_orch(db: &Arc<Mutex<Db>>) -> Arc<Orchestrator> {
+        firing_orch_with(db, Arc::new(CollectingSink { events: Mutex::new(vec![]) }))
+    }
+
+    fn firing_orch_with(db: &Arc<Mutex<Db>>, sink: Arc<dyn EventSink>) -> Arc<Orchestrator> {
+        let runner = RecordingRunner { seen: Arc::new(Mutex::new(vec![])) };
+        Arc::new(Orchestrator::new_with_runner(Arc::clone(db), sink, Box::new(runner)))
+    }
+
+    fn count(db: &Arc<Mutex<Db>>, table: &str) -> i64 {
+        db.lock().conn_ref().query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap()
+    }
+
+    /// A due hourly Routine `id` in workspace `ws` with `condition`.
+    fn due_routine(db: &Arc<Mutex<Db>>, id: &str, ws: &str, condition: &str, limit: Option<i64>) {
+        let db = db.lock();
+        let pid = db.insert_pipeline(id, "d", false).unwrap();
+        db.insert_pipeline_stage(&pid, 0, "plan", "m", "api", false, None, 0, None, 25).unwrap();
+        let mut input = routine_input(&pid, "interval", "3600");
+        input.fixed_workspace_id = Some(ws.into());
+        input.fire_condition = Some(condition.into());
+        input.condition_timeout_secs = limit;
+        db.insert_routine(id, &input, Some(LONG_PAST), true).unwrap();
+    }
+
+    const LONG_PAST: &str = "2000-01-01T00:00:00+00:00";
+
+    /// A command held open by the test: it notes its start in `dir/started`
+    /// and ends, with `exit`, once `dir/go` exists.
+    fn held(dir: &std::path::Path, exit: i32) -> String {
+        format!("echo x >> '{0}/started'; until [ -e '{0}/go' ]; do sleep 0.02; done; exit {exit}", dir.display())
+    }
+
+    /// Wait (in real time, up to 10 s) for `check`.
+    async fn wait_until(what: &str, check: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if check() {
+                return;
+            }
+            tokio::task::spawn_blocking(|| std::thread::sleep(std::time::Duration::from_millis(20))).await.unwrap();
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    fn last_outcome(db: &Arc<Mutex<Db>>, id: &str) -> String {
+        db.lock().get_routine(id).unwrap().and_then(|r| r.last_outcome).unwrap_or_default()
+    }
+
+    fn second_workspace(db: &Arc<Mutex<Db>>) {
+        db.lock().insert_workspace("w2", "p1", "W2", "t", "b2", Some("/tmp"), "", None).unwrap();
+    }
+
+    /// The limit is the Routine's own: a condition past the default 30 s and
+    /// inside its limit fires, and past its limit it is skipped with that
+    /// number. On a paused clock, so nothing waits: the blocking task keeps
+    /// tokio from advancing it by itself.
+    #[tokio::test(start_paused = true)]
+    async fn a_condition_runs_up_to_its_own_limit() {
+        use crate::routines::{FireOutcome, SkipReason};
+        use std::time::Duration;
+        let (_hold, held_open) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || held_open.recv());
+        let timed_out = |secs| FireOutcome::Skipped(SkipReason::ConditionError(format!("condition timed out after {secs}s")));
+        for (limit, elapsed, expected) in [
+            (None, 31, timed_out(30)),
+            (Some(60), 45, FireOutcome::Dispatched),
+            (Some(60), 61, timed_out(60)),
+            (Some(600), 599, FireOutcome::Dispatched),
+        ] {
+            let (db, _ws) = db_with_workspace();
+            let dir = tempfile::tempdir().unwrap();
+            due_routine(&db, "r", "w1", &held(dir.path(), 0), limit);
+            let orch = firing_orch(&db);
+            let fire = tokio::spawn(orch.run_routine_now("r"));
+            wait_until("the condition to start", || dir.path().join("started").exists()).await;
+            tokio::time::advance(Duration::from_secs(elapsed)).await;
+            tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(50))).await.unwrap();
+            assert_eq!(fire.is_finished(), expected != FireOutcome::Dispatched, "limit {limit:?} after {elapsed}s");
+            std::fs::write(dir.path().join("go"), "").unwrap();
+            assert_eq!(fire.await.unwrap().unwrap(), expected, "limit {limit:?} after {elapsed}s");
+        }
+    }
+
+    /// The stored limit: unset reads as 30 s, and a value nothing validated
+    /// is clamped. The app's commands refuse one out of range by naming it
+    /// (the MCP server's test is beside its tools).
+    #[test]
+    fn a_condition_limit_is_1_to_600_seconds_and_defaults_to_30() {
+        use crate::routines::condition_timeout;
+        let secs = [None, Some(1), Some(600), Some(9_000), Some(-3)].map(|s| condition_timeout(s).as_secs());
+        assert_eq!(secs, [30, 1, 600, 600, 1]);
+        let check = |limit| {
+            let mut input = routine_input("pl", "interval", "3600");
+            input.condition_timeout_secs = limit;
+            crate::commands::validate_routine_input(&input).map_err(|e| e.to_string())
+        };
+        for ok in [None, Some(1), Some(600)] {
+            assert!(check(ok).unwrap().is_some(), "{ok:?} is accepted, with its next due time");
+        }
+        for bad in [0, -1, 601] {
+            let err = check(Some(bad)).unwrap_err();
+            assert!(err.contains("from 1 to 600 seconds"), "{bad}: {err}");
+        }
+    }
+
+    /// A database from before the column: its Routine reads as the default,
+    /// then keeps the limit it's given, only while it has a condition.
+    #[test]
+    fn a_routine_saved_before_the_limit_reads_as_the_default() {
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        db.insert_project("p1", "P", "/tmp/p").unwrap();
+        let pid = db.insert_pipeline("RP", "d", false).unwrap();
+        let mut input = routine_input(&pid, "daily", "09:00");
+        input.fire_condition = Some("./ready.sh".into());
+        db.insert_routine("r", &input, None, true).unwrap();
+        db.conn_ref().execute("ALTER TABLE routines DROP COLUMN condition_timeout_secs", []).unwrap();
+        drop(db);
+
+        let db = Db::open(tmp.path()).unwrap();
+        let stored = || db.get_routine("r").unwrap().unwrap();
+        assert_eq!(stored().fire_condition.as_deref(), Some("./ready.sh"));
+        assert_eq!(crate::routines::condition_timeout(stored().condition_timeout_secs).as_secs(), 30);
+        input.condition_timeout_secs = Some(90);
+        db.update_routine("r", &input, None).unwrap();
+        assert_eq!(stored().condition_timeout_secs, Some(90));
+        input.fire_condition = Some("  ".into());
+        db.update_routine("r", &input, None).unwrap();
+        assert_eq!(stored().condition_timeout_secs, None, "no condition, no limit");
+    }
+
+    /// While a Routine fires, its next window and a "Run now" are skipped,
+    /// saying what the fire is on; the window is consumed, and the first
+    /// fire's outcome is the one that stays. Another Routine isn't held up.
+    #[tokio::test]
+    async fn a_routine_fires_one_at_a_time() {
+        use crate::routines::{FireOutcome, SkipReason, PHASE_CONDITION};
+        let (db, w1) = db_with_workspace();
+        second_workspace(&db);
+        let dir = tempfile::tempdir().unwrap();
+        due_routine(&db, "r", "w1", &held(dir.path(), 0), None);
+        let orch = firing_orch(&db);
+        orch.fire_due_routines();
+        wait_until("the condition to start", || dir.path().join("started").exists()).await;
+
+        // Scheduled over scheduled.
+        db.lock().set_routine_next_due("r", Some(LONG_PAST)).unwrap();
+        orch.fire_due_routines();
+        wait_until("the second window's skip", || last_outcome(&db, "r") == "condition still running").await;
+        assert_ne!(db.lock().get_routine("r").unwrap().unwrap().next_due_at.as_deref(), Some(LONG_PAST), "window consumed");
+
+        // By hand over scheduled.
+        let by_hand = Arc::clone(&orch).run_routine_now("r").await.unwrap();
+        assert_eq!(by_hand, FireOutcome::Skipped(SkipReason::StillFiring(PHASE_CONDITION)));
+        assert_eq!(by_hand.view().skip, Some("still_firing"));
+        assert_eq!(by_hand.view().reason.as_deref(), Some("condition still running"));
+
+        due_routine(&db, "other", "w2", "true", None);
+        assert_eq!(Arc::clone(&orch).run_routine_now("other").await.unwrap(), FireOutcome::Dispatched);
+
+        assert_eq!(last_outcome(&db, "r"), "condition still running");
+        std::fs::write(dir.path().join("go"), "").unwrap();
+        wait_until("the first fire's outcome", || last_outcome(&db, "r") == "dispatched").await;
+        assert_eq!(db.lock().list_runs(&w1).unwrap().len(), 1, "one run");
+        assert_eq!(std::fs::read_to_string(dir.path().join("started")).unwrap(), "x\n", "the condition ran once");
+    }
+
+    /// Panics on the first event it gets.
+    struct PanicOnceSink(std::sync::atomic::AtomicBool);
+    impl EventSink for PanicOnceSink {
+        fn emit(&self, _event: &str, _payload: Value) {
+            if !self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                panic!("the first event");
+            }
+        }
+    }
+
+    /// However a fire ends (done, skipped, failed, dropped or panicked), its
+    /// Routine can fire again.
+    #[tokio::test]
+    async fn a_routine_can_fire_again_however_its_fire_ended() {
+        use crate::routines::{FireOutcome, SkipReason};
+        use std::time::Duration;
+        let not_met = FireOutcome::Skipped(SkipReason::ConditionNotMet);
+        let (db, _ws) = db_with_workspace();
+        let set = |column: &str, value: Option<&str>| {
+            db.lock().conn_ref().execute(&format!("UPDATE routines SET {column} = ?1"), [value]).unwrap();
+        };
+        due_routine(&db, "r", "w1", "exit 1", None);
+        let orch = firing_orch_with(&db, Arc::new(PanicOnceSink(false.into())));
+
+        let panicked = tokio::spawn(Arc::clone(&orch).run_routine_now("r")).await;
+        assert!(panicked.unwrap_err().is_panic());
+        assert_eq!(last_outcome(&db, "r"), "error: the fire stopped before it ended");
+        assert_eq!(Arc::clone(&orch).run_routine_now("r").await.unwrap(), not_met, "after a panic");
+        assert_eq!(Arc::clone(&orch).run_routine_now("r").await.unwrap(), not_met, "after a skip");
+
+        set("fixed_workspace_id", None);
+        assert!(Arc::clone(&orch).run_routine_now("r").await.is_err(), "no workspace is a hard error");
+        set("fixed_workspace_id", Some("w1"));
+        assert_eq!(Arc::clone(&orch).run_routine_now("r").await.unwrap(), not_met, "after an error");
+
+        let dir = tempfile::tempdir().unwrap();
+        set("fire_condition", Some(&held(dir.path(), 0)));
+        let dropped = tokio::time::timeout(Duration::from_millis(200), Arc::clone(&orch).run_routine_now("r")).await;
+        assert!(dropped.is_err(), "still in its condition, and dropped");
+        set("fire_condition", Some("true"));
+        assert_eq!(Arc::clone(&orch).run_routine_now("r").await.unwrap(), FireOutcome::Dispatched, "after a drop");
+    }
+
+    /// What was checked before the condition is checked again after it: the
+    /// Routine and its workspace may have changed in those minutes.
+    #[tokio::test]
+    async fn a_fire_looks_again_after_its_condition() {
+        use crate::routines::{FireOutcome, FireTrigger::*, SkipReason};
+        let turn_off: fn(&Db) = |db| db.set_routine_enabled("r", false, None).unwrap();
+        let delete: fn(&Db) = |db| db.delete_routine("r").unwrap();
+        let busy: fn(&Db) = |db| {
+            let run = db.create_run("w1", &db.get_routine("r").unwrap().unwrap().pipeline_id, "t", None, None, &[]).unwrap();
+            db.set_run_status(&run, "running", false).unwrap();
+        };
+        let drop_workspace: fn(&Db) = |db| drop(db.delete_workspace("w1").unwrap());
+        // An edit is the next fire's: this one ends on the workspace it
+        // started in, and doesn't turn off a Routine that moved to another.
+        let move_then_drop: fn(&Db) = |db| {
+            db.conn_ref().execute("UPDATE routines SET fixed_workspace_id = 'w2'", []).unwrap();
+            db.delete_workspace("w1").unwrap();
+        };
+        let skipped = FireOutcome::Skipped;
+        // (what happens meanwhile, the fire, its outcome, on afterwards)
+        for (n, (change, trigger, outcome, on)) in [
+            (turn_off, Scheduled, skipped(SkipReason::TurnedOff), Some(false)),
+            (turn_off, ByHand, FireOutcome::Dispatched, Some(false)),
+            (delete, Scheduled, skipped(SkipReason::Deleted), None),
+            (delete, ByHand, skipped(SkipReason::Deleted), None),
+            (busy, Scheduled, skipped(SkipReason::Busy), Some(true)),
+            (drop_workspace, Scheduled, skipped(SkipReason::WorkspaceUnavailable), Some(false)),
+            (move_then_drop, Scheduled, skipped(SkipReason::WorkspaceUnavailable), Some(true)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (db, _ws) = db_with_workspace();
+            second_workspace(&db);
+            let dir = tempfile::tempdir().unwrap();
+            due_routine(&db, "r", "w1", &held(dir.path(), 0), None);
+            let orch = firing_orch(&db);
+            let fire = tokio::spawn(async move { orch.fire_routine("r", trigger).await });
+            wait_until("the condition to start", || dir.path().join("started").exists()).await;
+            change(&db.lock());
+            let before = count(&db, "runs");
+            std::fs::write(dir.path().join("go"), "").unwrap();
+            assert_eq!(fire.await.unwrap().unwrap(), outcome, "case {n}");
+            assert_eq!(count(&db, "runs") - before, i64::from(outcome == FireOutcome::Dispatched), "case {n}");
+            let after = db.lock().get_routine("r").unwrap();
+            assert_eq!(after.as_ref().map(|r| r.enabled), on, "case {n}");
+            assert!(after.is_none_or(|r| r.last_outcome == Some(outcome.last_outcome_label())), "case {n}");
+        }
+    }
+
+    /// A fresh Routine: its previous crew resumed during the condition holds
+    /// it, before any worktree; and turned off while its setup script runs, it
+    /// launches nothing and leaves no worktree. A fire meanwhile says it is on
+    /// the setup.
+    #[tokio::test]
+    async fn a_fresh_routine_looks_again_after_its_condition_and_its_setup() {
+        use crate::routines::{FireOutcome, SkipReason, PHASE_SETUP};
+        let (db, ws) = db_with_workspace();
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = sample_project(tmp.path());
+        let dir = tempfile::tempdir().unwrap();
+        let orch = fresh_hooks_routine(&db, &repo, None, Some(&held(dir.path(), 0)));
+        let previous = {
+            let db = db.lock();
+            let pid = db.get_routine("r-fresh").unwrap().unwrap().pipeline_id;
+            let run = db.create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+            db.set_run_status(&run, "completed", true).unwrap();
+            db.stamp_routine_run("r-fresh", &run, LONG_PAST).unwrap();
+            run
+        };
+        let workspaces = || count(&db, "workspaces");
+
+        let fire = tokio::spawn(Arc::clone(&orch).run_routine_now("r-fresh"));
+        wait_until("the condition to start", || dir.path().join("started").exists()).await;
+        db.lock().set_run_status(&previous, "running", false).unwrap();
+        std::fs::write(dir.path().join("go"), "").unwrap();
+        assert_eq!(fire.await.unwrap().unwrap(), FireOutcome::Skipped(SkipReason::Busy));
+        assert_eq!(workspaces(), 1, "no worktree was made");
+
+        // The condition now passes at once; the setup script is held.
+        db.lock().set_run_status(&previous, "completed", true).unwrap();
+        let setup = tempfile::tempdir().unwrap();
+        db.lock().set_project_setup_script("p1", &held(setup.path(), 0)).unwrap();
+        db.lock().set_routine_next_due("r-fresh", Some(LONG_PAST)).unwrap();
+        orch.fire_due_routines();
+        wait_until("the setup to start", || setup.path().join("started").exists()).await;
+        assert_eq!(workspaces(), 2);
+        let second = Arc::clone(&orch).run_routine_now("r-fresh").await.unwrap();
+        assert_eq!(second, FireOutcome::Skipped(SkipReason::StillFiring(PHASE_SETUP)));
+        assert_eq!(second.view().reason.as_deref(), Some("setup still running"));
+        db.lock().set_routine_enabled("r-fresh", false, None).unwrap();
+        std::fs::write(setup.path().join("go"), "").unwrap();
+        wait_until("the fire to end", || last_outcome(&db, "r-fresh") != "setup still running").await;
+        assert_eq!(last_outcome(&db, "r-fresh"), "turned off before it launched");
+        assert_eq!(workspaces(), 1, "its worktree is discarded");
+    }
+
+    /// Quitting during a condition: the row says the quit cut the fire short,
+    /// whatever the killed condition then reads as and whatever it made skip;
+    /// nothing says it ran, and its window isn't due again.
+    #[tokio::test]
+    async fn quitting_during_a_condition_is_said_on_the_row() {
+        let (db, ws) = db_with_workspace();
+        let dir = tempfile::tempdir().unwrap();
+        due_routine(&db, "r", "w1", &held(dir.path(), 1), None);
+        let orch = firing_orch(&db);
+        let fire = tokio::spawn(Arc::clone(&orch).run_routine_now("r"));
+        wait_until("the condition to start", || dir.path().join("started").exists()).await;
+        Arc::clone(&orch).run_routine_now("r").await.unwrap();
+        orch.interrupt_routine_fires();
+        std::fs::write(dir.path().join("go"), "").unwrap();
+        fire.await.unwrap().unwrap();
+        assert_eq!(last_outcome(&db, "r"), crate::routines::INTERRUPTED_LABEL);
+        let r = db.lock().get_routine("r").unwrap().unwrap();
+        assert!(r.last_run_id.is_none() && r.last_fired_at.is_none(), "{r:?}");
+        assert!(db.lock().list_runs(&ws).unwrap().is_empty());
+        assert!(db.lock().list_due_routines(&chrono::Utc::now().to_rfc3339()).unwrap().is_empty());
     }
 
     /// The fixed-mode overlap guard reads active runs in the target workspace.
