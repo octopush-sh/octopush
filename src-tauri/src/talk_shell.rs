@@ -966,14 +966,14 @@ impl CommandDir {
 /// what [`run_line`] then runs. Before that it asks `/bin/bash -n`, the shell's
 /// own bash, whether the whole text parses, and a command that doesn't isn't
 /// run. It reads it with `extglob` as the shell has it; a command that names
-/// `extglob` and parses only with it on is run with it on, as it was read. It
-/// doesn't know the shell's aliases: one that breaks a line's syntax shows
-/// only when that line's turn comes (`__octo_end`). A command with a
-/// here-document that never ends isn't run either, since bash would take
-/// whatever is left as its text; a line that can't parse, added after it,
-/// tells, because only an open here-document swallows it. Whatever keeps a
-/// command from running prints a line that starts with "Not run:", and the
-/// command fails.
+/// `extglob` and parses only with it on is run with it on, as it was read, and
+/// the shell keeps it on afterwards. It doesn't know the shell's aliases: one
+/// that breaks a line's syntax shows only when that line's turn comes. A
+/// command with a here-document that never ends isn't run either, since bash
+/// would take whatever is left as its text; a line that can't parse, added
+/// after it, tells, because only an open here-document swallows it. Whatever
+/// keeps a command from running prints a line that starts with "Not run:", and
+/// the command fails.
 ///
 /// It leaves in `$__octo_c` what to evaluate (`__octo_go`): the shell options
 /// the line paused, the exit code of the command before, the text, and a last
