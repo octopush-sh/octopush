@@ -598,7 +598,7 @@ mod tests {
             .statuses(Some(&mut opts))
             .unwrap()
             .iter()
-            .filter_map(|s| s.path().map(str::to_string))
+            .filter_map(|s| s.path().ok().map(str::to_string))
             .collect();
         assert_eq!(paths, [".claude/notes.md"], "only the file outside the subagent worktree shows");
 
