@@ -43,6 +43,19 @@ export function isSignInExpired(error: string | null): boolean {
   return !!error && error.split("\n").includes(SIGN_IN_MARKER);
 }
 
+/** The marker `cli_runner::build_codex_outcome` (`CODEX_SIGNED_OUT`) puts on a
+ *  Codex stage that stopped because Codex isn't signed in (#1529). */
+const CODEX_SIGNED_OUT_MARKER = "(halt: codex_signed_out)";
+
+/** What to run in a terminal to sign Codex in. */
+const CODEX_LOGIN_COMMAND = "codex login";
+
+/** Whether a stage error is Codex's "Not logged in": nothing ran, and no
+ *  retry fixes it until Codex is signed in. */
+export function isCodexSignedOut(error: string | null): boolean {
+  return !!error && error.split("\n").includes(CODEX_SIGNED_OUT_MARKER);
+}
+
 /** The marker `cli_runner::apply_account_switch_refused` (`ACCOUNT_SWITCH_REFUSED`)
  *  puts on a stage whose resume Claude Code refused because the session
  *  began on another Claude account or API key (#1530). */
@@ -102,6 +115,14 @@ export function haltCause(error: string | null, maxIterations: number): HaltCaus
       remedy:
         `Claude Code stopped instead of going on with another sign-in. Run ${CLAUDE_LOGIN_COMMAND} in a terminal, then resume: Resume checks the sign-in first and continues the same session, with its spend and checkpoints kept.`,
       command: CLAUDE_LOGIN_COMMAND,
+    };
+  }
+  if (isCodexSignedOut(raw)) {
+    return {
+      title: "Codex isn't signed in",
+      remedy: `Codex stopped before the first turn, so nothing ran. Run ${CODEX_LOGIN_COMMAND} in a terminal, or set CODEX_API_KEY, then re-run the stage.`,
+      command: CODEX_LOGIN_COMMAND,
+      preferRerun: true,
     };
   }
   if (isAccountSwitchRefused(raw)) {

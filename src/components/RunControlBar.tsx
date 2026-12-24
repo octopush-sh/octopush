@@ -20,7 +20,9 @@ import { FadeSwap } from "./primitives/FadeSwap";
 import { Reveal } from "./primitives/Reveal";
 import { Stepper } from "./controls/Stepper";
 import { ModalShell } from "./ModalShell";
-import { haltCause, isAccountSwitchRefused, isCompactionThrash, isDeferredToolUnavailable, thrashFiles } from "../lib/stageHalt";
+import { haltCause, type HaltCause, isAccountSwitchRefused, isCompactionThrash, isDeferredToolUnavailable, thrashFiles } from "../lib/stageHalt";
+import { retiredStageCause } from "../lib/modelRetirement";
+import { useModelRetirements } from "../hooks/useModelRetirements";
 import { ThrashCarry } from "./direct/ThrashCarry";
 import { EvidenceLine } from "./direct/EvidenceLine";
 import { unbackedPrefill } from "../lib/evidence";
@@ -843,7 +845,12 @@ function DecisionBar({
     ? blockedStage.secretHold
     : null;
   const secretCount = secret ? Math.max(secret.total ?? 0, secret.findings.length) : 0;
-  const cause = haltCause(blockedStage.error, blockedStage.maxIterations);
+  // A stage that failed on a model past its retirement date (on its own
+  // platform, for a Bedrock or Vertex id) says so, rather than the raw error.
+  const ranOn = blockedStage.escalated && blockedStage.escalateModel ? blockedStage.escalateModel : blockedStage.agentModel;
+  const retirements = useModelRetirements(failed ? [ranOn] : []);
+  const cause: HaltCause = (failed ? retiredStageCause(blockedStage, retirements, new Date()) : null)
+    ?? haltCause(blockedStage.error, blockedStage.maxIterations);
   // A cause that prefers a re-run (a deferred tool) is never a transient wait.
   const transient = failed && !cause.preferRerun && isTransientHalt(blockedStage.error);
   const canResume = blockedStage.substrate === "cli" && !!blockedStage.sessionId;

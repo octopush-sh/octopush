@@ -3443,6 +3443,16 @@ mod pr_state_tests {
     }
 
     #[test]
+    fn pr_base_is_read_from_gh_and_rest_answers() {
+        let gh = serde_json::json!({ "number": 7, "url": "u", "title": "t", "state": "open", "baseRefName": "auth-flow" });
+        assert_eq!(crate::github::pr_from_json(&gh).base.as_deref(), Some("auth-flow"));
+        let rest = serde_json::json!({ "number": 7, "html_url": "u", "title": "t", "state": "open", "base": { "ref": "main" } });
+        assert_eq!(crate::github::pr_from_json(&rest).base.as_deref(), Some("main"));
+        let none = serde_json::json!({ "number": 7, "html_url": "u", "title": "t", "state": "open" });
+        assert_eq!(crate::github::pr_from_json(&none).base, None);
+    }
+
+    #[test]
     fn pr_state_merged_when_closed_and_merged_at_set() {
         let raw = serde_json::json!({
             "number": 41, "html_url": "https://x/pr/41", "title": "Ship",
@@ -6850,6 +6860,48 @@ mod orchestrator_tests {
         let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
         db.lock().fail_run_stage(&stage.id, "Quota exceeded. Check your plan and billing details.").unwrap();
         assert!(orch_for(&db).try_escalate(&run, &stage).unwrap());
+    }
+
+    /// A Codex stage stopped because Codex isn't signed in: the recorded
+    /// `codex/0.180.0` stderr through the real outcome, with no stream.
+    struct CodexSignedOutRunner {
+        calls: Arc<Mutex<usize>>,
+    }
+    #[async_trait::async_trait]
+    impl AgentRunner for CodexSignedOutRunner {
+        async fn run(
+            &self,
+            stage: &StageSpec,
+            _input: &StageInput,
+            _ctx: &StageContext,
+        ) -> crate::error::AppResult<StageOutcome> {
+            use crate::orchestrator::cli_runner::{build_codex_outcome, CliUsage, CodexAccum};
+            *self.calls.lock() += 1;
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/codex/0.180.0/config/approval_policy.stderr");
+            let stderr = std::fs::read_to_string(path).unwrap();
+            Ok(build_codex_outcome(&CodexAccum::default(), CliUsage::default(), false, ArtifactKind::Diff, &stage.agent_model, &stderr))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_signed_out_codex_stage_halts_once_and_never_escalates() {
+        // A Codex stage with a model escalation: a stronger model meets the
+        // same missing sign-in, so the run stops after one attempt.
+        let (db, run) = esc_run_on("cli", "gpt-5.5", None, Some("gpt-5.5-pro"), None);
+        let calls = Arc::new(Mutex::new(0));
+        let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let orch = Orchestrator::new_with_runner(
+            Arc::clone(&db), sink, Box::new(CodexSignedOutRunner { calls: Arc::clone(&calls) }));
+        let status = orch.run_to_pause(&run).await.unwrap();
+        assert_eq!(status, RunStatus::Paused);
+        assert_eq!(*calls.lock(), 1, "no escalation, no retry");
+        let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert_eq!(stage.status, "failed");
+        assert!(!stage.escalated);
+        let err = stage.error.as_deref().unwrap();
+        assert!(crate::orchestrator::cli_runner::is_codex_signed_out(err), "{err}");
+        assert!(!orch.try_escalate(&run, &stage).unwrap(), "asked again, it still refuses");
     }
 
     /// A Codex stage that stalled before any `turn.completed`, through the
@@ -25533,6 +25585,13 @@ mod open_pull_request_tests {
     }
 
     #[test]
+    fn pr_retarget_command_only_changes_the_base_through_the_environment() {
+        let (cmd, env) = crate::github::pr_retarget_command(42, "main");
+        assert_eq!(cmd, "gh pr edit 42 --base \"$OCTOPUSH_PR_BASE\"");
+        assert_eq!(env, vec![("OCTOPUSH_PR_BASE", "main".to_string())]);
+    }
+
+    #[test]
     fn a_pr_never_goes_from_a_branch_onto_itself() {
         use crate::github::pr_head_is_valid;
         assert!(pr_head_is_valid("main", "feat/x"));
@@ -25752,10 +25811,19 @@ mod open_pull_request_tests {
     #[test]
     fn workspace_base_falls_back_to_the_projects_default_branch() {
         use crate::collisions::workspace_base;
-        assert_eq!(workspace_base(Some("dev".into()), Some("main")).as_deref(), Some("dev"));
-        assert_eq!(workspace_base(None, Some("main")).as_deref(), Some("main"));
-        assert_eq!(workspace_base(Some("  ".into()), Some("main")).as_deref(), Some("main"));
-        assert_eq!(workspace_base(None, None), None);
+        assert_eq!(workspace_base(None, Some("dev".into()), Some("main")).as_deref(), Some("dev"));
+        assert_eq!(workspace_base(None, None, Some("main")).as_deref(), Some("main"));
+        assert_eq!(workspace_base(None, Some("  ".into()), Some("main")).as_deref(), Some("main"));
+        assert_eq!(workspace_base(None, None, None), None);
+    }
+
+    #[test]
+    fn workspace_base_prefers_the_mission_it_is_stacked_on() {
+        use crate::collisions::workspace_base;
+        let stacked = || Some("auth-flow".to_string());
+        assert_eq!(workspace_base(stacked(), Some("dev".into()), Some("main")).as_deref(), Some("auth-flow"));
+        assert_eq!(workspace_base(stacked(), None, Some("main")).as_deref(), Some("auth-flow"));
+        assert_eq!(workspace_base(Some(" ".into()), None, Some("main")).as_deref(), Some("main"));
     }
 
     #[test]
@@ -33588,7 +33656,7 @@ mod prerequisite_tests {
 #[cfg(test)]
 mod start_from_tests {
     use crate::db::Db;
-    use crate::start_from::{read, run, StartedFrom};
+    use crate::start_from::{landed, mark_landed, read, run, stack_base, stack_branches, StackBase, StartedFrom};
     use parking_lot::Mutex;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -33725,6 +33793,61 @@ mod start_from_tests {
         // Nothing moved and nothing was recorded.
         assert_eq!(head(&f.billing), f.main_tip);
         assert_eq!(f.db.lock().meta_get("started_from:billing").unwrap(), None);
+    }
+
+    fn auth_base() -> StackBase {
+        StackBase { workspace: "auth-flow".into(), workspace_id: "auth".into(), branch: "auth-flow".into() }
+    }
+
+    #[test]
+    fn a_started_mission_is_stacked_on_its_prerequisites_branch() {
+        let f = fixture();
+        run(&f.db, "billing").unwrap();
+        let db = f.db.lock();
+        assert_eq!(stack_base(&db, "billing").unwrap(), Some(auth_base()));
+        assert_eq!(stack_base(&db, "auth").unwrap(), None);
+        let rows = db.list_workspaces("p1").unwrap();
+        let stacks = stack_branches(&db, &rows);
+        assert_eq!(stacks.get("billing").map(String::as_str), Some("auth-flow"));
+        assert_eq!(stacks.len(), 1);
+    }
+
+    #[test]
+    fn a_missing_record_leaves_the_mission_on_its_own_base() {
+        let f = fixture();
+        let db = f.db.lock();
+        assert_eq!(stack_base(&db, "billing").unwrap(), None);
+        assert_eq!(stack_base(&db, "nope").unwrap(), None);
+        // Marking a mission with no record writes nothing.
+        mark_landed(&db, "billing").unwrap();
+        assert_eq!(db.meta_get("stack_landed:billing").unwrap(), None);
+    }
+
+    #[test]
+    fn a_merged_prerequisite_falls_back_until_the_next_start() {
+        let f = fixture();
+        run(&f.db, "billing").unwrap();
+        assert!(!landed(&f.db.lock(), "billing").unwrap());
+        mark_landed(&f.db.lock(), "billing").unwrap();
+        assert!(landed(&f.db.lock(), "billing").unwrap());
+        assert_eq!(stack_base(&f.db.lock(), "billing").unwrap(), None);
+        let rows = f.db.lock().list_workspaces("p1").unwrap();
+        assert!(stack_branches(&f.db.lock(), &rows).is_empty());
+        // A new start from the branch stacks it again.
+        f.db.lock().set_workspace_prerequisite("billing", "auth", "run_finished", true, false).unwrap();
+        run(&f.db, "billing").unwrap();
+        assert!(!landed(&f.db.lock(), "billing").unwrap());
+        assert_eq!(stack_base(&f.db.lock(), "billing").unwrap(), Some(auth_base()));
+    }
+
+    #[test]
+    fn an_archived_prerequisite_falls_back() {
+        let f = fixture();
+        run(&f.db, "billing").unwrap();
+        f.db.lock().archive_workspace("auth").unwrap();
+        assert_eq!(stack_base(&f.db.lock(), "billing").unwrap(), None);
+        // Archived, not merged: the stack ended without landing.
+        assert!(!landed(&f.db.lock(), "billing").unwrap());
     }
 }
 
