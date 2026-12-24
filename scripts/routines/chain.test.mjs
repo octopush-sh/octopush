@@ -609,7 +609,7 @@ test("workflows (app): the review no longer starts the builder unguarded; agent 
   // They dispatch directly, outside chain.mjs: GitHub's concurrency group keeps them from running two reviews at once.
   const ci = code(wf("ci.yml"));
   const next = job(ci, "review-next"), red = job(ci, "main-red");
-  assert.match(next, /\n    if: github\.event_name == 'workflow_dispatch' && startsWith\(github\.ref_name, 'agent\/'\) && success\(\)\n/);
+  assert.match(next, /\n    if: \$\{\{ !cancelled\(\) && github\.event_name == 'workflow_dispatch' && startsWith\(github\.ref_name, 'agent\/'\) && needs\.frontend\.result == 'success' && /);
   assert.match(next, /nightly-review\.yml\/dispatches" -f ref=main/);
   assert.match(red, /nightly-build\.yml\/dispatches" -f ref=main/);
   for (const j of [next, red]) assert.deepEqual(permsOf(j), { actions: "write" });

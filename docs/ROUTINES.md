@@ -151,9 +151,9 @@ the lane's code is fetched. It runs `main`'s scripts and prints numbers only.
 [`ci.yml`](../.github/workflows/ci.yml) runs on pull requests, on merge groups (`merge_group`, for a
 merge queue on `main`), on every push to `main` and on **Run workflow**. Its jobs: `frontend`
 (typecheck and Vitest, Linux), `backend` (`cargo build --bins`, `cargo test`, `cargo clippy` on a
-macOS runner: 7–14 minutes, plus the wait for one), `repo-rules` (the `AGENTS.md` mirror,
-changesets and the scripts' `node --test` suites) and `sandbox-end`; on a pull request or an agent
-branch `macos-turn` before `backend` ([Whose turn it is on macOS](#whose-turn-it-is-on-macos)); on
+macOS runner: about 15 minutes, plus the wait for one), `repo-rules` (the `AGENTS.md` mirror,
+changesets and the scripts' `node --test` suites) and `sandbox-end`; on a pull request or the
+builder's branch `macos-turn` before `backend` ([Whose turn it is on macOS](#whose-turn-it-is-on-macos)); on
 `main` also `main-red`, on an agent branch `review-next`, and when a job found no runner
 `rerun-starved` ([Runs that never got a runner](#runs-that-never-got-a-runner)).
 
@@ -216,23 +216,36 @@ holds it for about 15 minutes. So that `main` and the releases get it first, a p
 `backend` doesn't join that line at once. The job before it, `macos-turn`, waits for its turn on
 Linux, where runners are plentiful ([`scripts/macos-turn.mjs`](../scripts/macos-turn.mjs)).
 
-**Who waits.** Pull requests, a fork's too, and CI started on an `agent/…` branch, and only when the
-backend is going to run. Nothing else does: on `main`, `release/v…`, `release-check/v…`, a tag, a
-merge group, and any other branch where you press **Run workflow**, `macos-turn` is skipped and
-`backend` starts at once. A `pull_request` run of this repo's release branch passes straight through.
+**Who waits.** Pull requests, a fork's too, and the CI the nightly builder starts on its `agent/…`
+branches (as `github-actions[bot]`), and only when the backend is going to run. Nothing else does: on
+`main`, `release/v…`, `release-check/v…`, a tag, a merge group, and any branch where a person presses
+**Run workflow**, `macos-turn` is skipped and `backend` starts at once. A `pull_request` run of this
+repo's release branch passes straight through.
 
-**What it waits for.** It looks once a minute and goes on when neither is true:
+**To put a pull request first** (the fix for a red `main`, say): press **Run workflow** on CI for its
+branch. That run doesn't wait. On an `agent/…` branch it also replaces the builder's run that does.
+
+**What it waits for.** It looks every other minute and waits while either is true:
 
 - The macOS job of `main`'s CI, a release branch's, a merge group's or `release.yml`'s is queued,
-  running or still to come.
-- Two older pull requests have a macOS job queued or still to come (they wait in their own
-  `macos-turn`). One may be ahead. "Older" is by when the run was created, so the oldest never waits
-  for another one, no two wait for each other, and when `main`'s build ends two go on, not all.
+  running or still to come. One that GitHub cancelled for want of a runner keeps its place for two
+  more minutes: its re-run starts within them.
+- An older pull request has a macOS job queued or still to come (it waits in its own `macos-turn`).
+  "Older" is by when the run was created, so the oldest never waits for another one, no two wait for
+  each other, and when `main`'s build ends one goes on, not all.
 
-**It always ends.** After 45 minutes it lets the job through, and at once when GitHub doesn't answer.
+It goes on once two looks in a row find neither. So a pull request's `backend` starts two minutes
+later even when nothing is ahead.
+
+**It always ends.** It lets the job through within 45 minutes, and at once when GitHub doesn't answer.
 Each look prints one line that says which run it waits for. When the head is behind `main` it says so
 and goes on as usual: such a pull request can still merge, so its CI is of use. A new push or a cancel
 ends the wait with its run.
+
+**Read the run's conclusion, never the list of checks: during the wait `backend` isn't there yet.**
+GitHub lists a job only once those before it have ended, so while a run waits its other checks can
+all be green, and nothing there says that `backend` is still to come. The run itself is in progress,
+and that is what the merge scripts read.
 
 **It says when the backend runs, never whether.** `backend`'s condition doesn't read `macos-turn`'s
 result:
@@ -242,19 +255,22 @@ result:
 - GitHub lost the job itself (no Linux runner for it, say): the run can't end green, whatever
   `backend` did, because the job, unlike its steps, has no `continue-on-error`. The scripts take
   such a run for a starved one: nothing merges on it, it starts no fix round, and it is re-run.
+  A re-run repeats the jobs that depend on the lost one too, so `backend` runs again, passed or not.
 
-**What it doesn't do.** When a `backend` starves and is re-run, it doesn't wait again: GitHub re-runs
-only the jobs that didn't pass. The macOS jobs of `visual-audit.yml`, `homebrew-cask.yml` and
-`promote.yml` neither wait nor count. A look costs one API call while the same run is in the way (all
-the workflows of the repo share 1,000 an hour).
+**What it doesn't do.** Once a job is in GitHub's line, nothing here orders it, and that line isn't
+first come, first served. A `backend` that starves and is re-run joins it without waiting again:
+GitHub re-runs the jobs that didn't pass and those that depend on them, and `macos-turn` had passed.
+The macOS jobs of `visual-audit.yml`, `homebrew-cask.yml` and `promote.yml` neither wait nor count.
+A look costs one API call while the same run is in the way: all the workflows of the repo share 1,000
+an hour.
 
 ### Runs that never got a runner
 
 When GitHub is short of macOS runners, a job waits about 15 minutes and is cancelled without
 running a step. The run then reads as red, though nothing failed.
-[`rerun-starved.yml`](../.github/workflows/rerun-starved.yml) re-runs its failed jobs as soon as it
-ends (`rerun-starved.sh run <run-id> <attempt>`, a Linux job of a few seconds), for `ci.yml` and
-`release.yml`.
+[`rerun-starved.yml`](../.github/workflows/rerun-starved.yml) re-runs its failed jobs, and the ones
+that depend on them, as soon as it ends (`rerun-starved.sh run <run-id> <attempt>`, a Linux job of a
+few seconds), for `ci.yml` and `release.yml`.
 
 **What counts.** GitHub leaves the same job behind in three cases (cancelled, no step, no runner),
 so the job alone doesn't tell them apart. The run's conclusion and the job's annotation do:

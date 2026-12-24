@@ -7,32 +7,45 @@
 //   node scripts/macos-turn.mjs     (reads GITHUB_REPOSITORY and GITHUB_RUN_ID)
 //
 // It decides nothing but when `backend` starts. It always exits 0: at its turn,
-// after MAX_WAIT_MS, or as soon as GitHub doesn't answer. It only reads.
+// within MAX_WAIT_MS, or as soon as GitHub doesn't answer. It only reads.
 //
-// The workflow's token has 1,000 requests an hour for the whole repo, so a look
-// costs one while the run it waits for is still in the way; only when that one
-// has moved does it list the runs again.
+// All of the repo's workflows share 1,000 requests an hour, so it looks every
+// other minute, and a look costs one while the run it waits for is still in the
+// way; only when that one has moved does it list the runs again.
 import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { makeGh, ghReason } from "./routines/gh.mjs";
 
-export const LOOK_MS = 60e3;
+export const LOOK_MS = 2 * 60e3;
 export const MAX_WAIT_MS = 45 * 60e3;
-/** Other pull requests' macOS jobs that may stand in GitHub's line when this one joins it. */
-export const MAX_AHEAD = 1;
+/**
+ * Older pull requests that may be ahead when this one goes on. None: GitHub's
+ * line isn't first come, first served, and with one runner the second in it
+ * finds none in time.
+ */
+export const MAX_AHEAD = 0;
+/**
+ * How long a job of main's or a release's that found no runner still counts as
+ * to come. rerun-starved.yml asks for its next attempt in a minute or two, and
+ * until then nothing else says that main still needs the runner.
+ */
+export const GRACE_MS = 2 * 60e3;
 
 const CI = ".github/workflows/ci.yml";
 const RELEASE = ".github/workflows/release.yml";
 // release/vX.Y.Z is the release PR's; release-check/vX.Y.Z, CI on a release's merge (release-beta.sh).
 const RELEASE_BRANCH = /^release(-check)?\/v/;
+// Who starts CI on an agent/… branch with a workflow's own token (publish-build.mjs).
+const BUILDER = "github-actions[bot]";
 const FIRST = ["main", "a release branch", "the release build", "the merge queue"];
 
 /**
- * Whose run this is: one of FIRST, "pr" (a pull request's or an agent branch's:
- * the only ones that wait), "asked" (started by hand on another branch or a
- * tag), or null (a workflow whose macOS jobs don't count here).
+ * Whose run this is: one of FIRST, "pr" (a pull request's, or the nightly
+ * builder's on its branch: the only ones that wait), "asked" (started by hand on
+ * any other ref, or on an agent branch by a person: that is how a fix for a red
+ * main skips the line), or null (a workflow whose macOS jobs don't count here).
  *
- * By ref, not by event alone: the nightly builder starts CI on its PRs'
+ * By ref and actor, not by event alone: the builder starts CI on its PRs'
  * branches with the same event as a person or release-beta.sh. And a branch name
  * counts only in this repo: a fork's pull request can come from its own `main`.
  */
@@ -45,42 +58,43 @@ export function place(run, repo) {
   if (run.event === "merge_group") return "the merge queue";
   if (branch === "main") return "main";
   if (RELEASE_BRANCH.test(branch)) return "a release branch";
-  return branch.startsWith("agent/") ? "pr" : "asked";
+  return branch.startsWith("agent/") && run.actor?.login === BUILDER ? "pr" : "asked";
 }
 const goesFirst = (where) => FIRST.includes(where);
 
 /**
- * Where an unfinished run's macOS job is: "queued", "running", "over" (skipped
- * too), or "coming": GitHub lists a job only once those it needs have ended, so
- * the run is still in `changes`, or waits in its own `macos-turn`.
+ * Where a run's macOS job is: "queued", "running", "over" (skipped too),
+ * "coming": GitHub lists a job only once those it needs have ended, so the run
+ * is still in `changes`, or waits in its own `macos-turn`; or "starved", only
+ * for one that goes first: cancelled with no step run, less than GRACE_MS ago.
  */
-export function macosJob(jobs) {
+export function macosJob(jobs, where, now) {
   const mac = jobs.filter((j) => (j.labels ?? []).some((l) => /^macos/i.test(l)));
   if (!mac.length) return "coming";
   const live = mac.filter((j) => j.status !== "completed");
-  if (!live.length) return "over";
-  return live.some((j) => j.status !== "in_progress") ? "queued" : "running";
+  if (live.length) return live.some((j) => j.status !== "in_progress") ? "queued" : "running";
+  const starved = mac.some((j) => j.conclusion === "cancelled" && !(j.steps ?? []).length && now - Date.parse(j.completed_at) < GRACE_MS);
+  return starved && goesFirst(where) ? "starved" : "over";
 }
 
 /** Is a run in the way? One that goes first until its macOS job ends, another only until it has its runner. */
-const inTheWay = (where, job) => job === "queued" || job === "coming" || (job === "running" && goesFirst(where));
+const inTheWay = (where, job) => job !== "over" && (job !== "running" || goesFirst(where));
 const older = (a, b) => a.created_at < b.created_at || (a.created_at === b.created_at && a.id < b.id);
 // Only our own words and the run's number: a branch name can be a stranger's.
 const waitsFor = (where, id, job) => `${goesFirst(where) ? `${where} goes first` : "older pull requests go first"}: the macOS job of run ${id} is ${job}`;
 
 /**
- * May `own` go to macOS now? A pure function of GitHub's answers: `runs` are the
- * unfinished runs, `jobsOf(id)` a run's jobs, asked for only while they can
- * still change the answer. `{ go, why }`, plus `on` (the run waited for) when not.
+ * May `own`, a "pr", go to macOS now? A pure function of GitHub's answers and
+ * the time: `runs` are the unfinished runs, `jobsOf(id)` a run's jobs, asked for
+ * only while they can still change the answer. `{ go, why }`, plus `on` (the run
+ * waited for) when not.
  *
  * Pull requests keep the order their runs were created in, and only older ones
  * count. So the oldest never waits for another one, no two wait for each other,
- * and of several that wait for the same main build only MAX_AHEAD + 1 go at once.
- * That is why an older one that is "coming" counts too.
+ * and of several that wait for the same main build one goes at a time. That is
+ * why an older one that is "coming" counts too.
  */
-export function decide({ own, repo, runs, jobsOf }) {
-  const mine = place(own, repo);
-  if (mine !== "pr") return { go: true, why: `${mine ?? "this run"} never waits` };
+export function decide({ own, repo, runs, jobsOf, now }) {
   // One that changed status between two answers can be in both. (This run is there too, and is not older than itself.)
   const all = [...new Map(runs.map((r) => [r.id, r])).values()]
     .map((r) => ({ id: r.id, created_at: r.created_at, where: place(r, repo) }))
@@ -88,12 +102,12 @@ export function decide({ own, repo, runs, jobsOf }) {
     .sort((a, b) => (older(a, b) ? -1 : 1));
   const wait = (r, job) => ({ go: false, why: waitsFor(r.where, r.id, job), on: { id: r.id, where: r.where } });
   for (const r of all.filter((o) => goesFirst(o.where))) {
-    const job = macosJob(jobsOf(r.id));
+    const job = macosJob(jobsOf(r.id), r.where, now);
     if (inTheWay(r.where, job)) return wait(r, job);
   }
   let first = null, ahead = 0;
   for (const r of all.filter((o) => !goesFirst(o.where) && older(o, own))) {
-    const job = macosJob(jobsOf(r.id));
+    const job = macosJob(jobsOf(r.id), r.where, now);
     if (!inTheWay(r.where, job)) continue;
     first ??= wait(r, job);
     if (++ahead > MAX_AHEAD) return first;
@@ -102,10 +116,10 @@ export function decide({ own, repo, runs, jobsOf }) {
 }
 
 /** The run waited for at the last look: still in the way? The new decision, or null: look at everything again. */
-export function stillWaits(on, jobs) {
+export function stillWaits(on, jobs, now) {
+  const job = macosJob(jobs, on.where, now);
   // Without an unfinished job the run may be over, and then its macOS job isn't coming.
-  if (!jobs.some((j) => j.status !== "completed")) return null;
-  const job = macosJob(jobs);
+  if (job === "coming" && jobs.every((j) => j.status === "completed")) return null;
   return inTheWay(on.where, job) ? { go: false, why: waitsFor(on.where, on.id, job), on } : null;
 }
 
@@ -115,7 +129,11 @@ const listOf = (answer, key) => {
 };
 const sleepMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
-/** Wait for this run's turn; one line a look, and why it goes on in the last. Never throws. */
+/**
+ * Wait for this run's turn; one line a look, and why it goes on in the last.
+ * Two looks in a row must find the way clear: between a starved attempt of
+ * main's and its re-run the whole run is over, and no list shows it. Never throws.
+ */
 export function takeTurn(gh, { repo, runId, now = Date.now, sleep = sleepMs, log = console.log }) {
   const start = now();
   const minutes = () => `${Math.floor((now() - start) / 60e3)} min`;
@@ -125,14 +143,17 @@ export function takeTurn(gh, { repo, runId, now = Date.now, sleep = sleepMs, log
   try {
     const own = gh.get(`repos/${repo}/actions/runs/${runId}`);
     if (!Number.isInteger(own?.id) || !own.created_at) throw new Error("an answer without this run");
-    if (place(own, repo) === "pr") sayIfBehind(gh, repo, own.head_sha, log);
-    for (let on = null; ;) {
-      const d = (on && stillWaits(on, jobsOf(on.id)))
-        ?? decide({ own, repo, jobsOf, runs: place(own, repo) === "pr" ? [...active("in_progress"), ...active("queued")] : [] });
-      if (d.go) return goOn(d.why);
-      log(`${minutes()}: waits: ${d.why}`);
+    const mine = place(own, repo);
+    if (mine !== "pr") return goOn(`${mine ?? "this run"} never waits`);
+    sayIfBehind(gh, repo, own.head_sha, log);
+    for (let on = null, clear = false; ;) {
+      const d = (on && stillWaits(on, jobsOf(on.id), now()))
+        ?? decide({ own, repo, jobsOf, runs: [...active("in_progress"), ...active("queued")], now: now() });
+      if (d.go && clear) return goOn(d.why);
+      log(`${minutes()}: ${d.go ? `${d.why}; it looks once more to be sure` : `waits: ${d.why}`}`);
       if (now() - start + LOOK_MS > MAX_WAIT_MS) return goOn(`${MAX_WAIT_MS / 60e3} minutes is the most it waits`);
-      on = d.on;
+      on = d.go ? null : d.on;
+      clear = d.go;
       sleep(LOOK_MS);
     }
   } catch (e) {

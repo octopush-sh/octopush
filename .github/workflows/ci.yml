@@ -116,10 +116,12 @@ jobs:
   macos-turn:
     # GitHub mostly gives this repo one macOS runner, and cancels a job that
     # finds none in about 15 minutes. So the backend of a pull request (the
-    # builder's are dispatched on agent/…) waits here, on Linux, while main, a
-    # release or the merge queue needs that runner, or two older pull requests
-    # do (scripts/macos-turn.mjs; docs/ROUTINES.md "Whose turn it is on macOS").
-    # Nothing else ever waits: this is skipped, and backend starts at once.
+    # builder's are dispatched on agent/… by github-actions[bot]) waits here, on
+    # Linux, while main, a release, the merge queue or an older pull request
+    # needs that runner (scripts/macos-turn.mjs, whose place() has the same rule;
+    # docs/ROUTINES.md "Whose turn it is on macOS"). Nothing else ever waits,
+    # Run workflow by a person on an agent/… branch included: this is skipped,
+    # and backend starts at once.
     #
     # It must end by itself and pass: the script lets the job through after 45
     # minutes, before its step's limit, and the steps' limits come before the
@@ -128,7 +130,7 @@ jobs:
     # GitHub lost this job must not read green. No always() either: a cancelled
     # run stops the wait.
     needs: changes
-    if: ${{ !cancelled() && !(needs.changes.result == 'success' && needs.changes.outputs.rust == 'false') && (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/agent/'))) }}
+    if: ${{ !cancelled() && !(needs.changes.result == 'success' && needs.changes.outputs.rust == 'false') && (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/agent/') && github.actor == 'github-actions[bot]')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     permissions:
@@ -305,9 +307,10 @@ jobs:
     # and GitHub emits no workflow_run for such runs, so the reviewer never
     # heard about a green agent PR until its cron. Start it from here once every
     # check passed. Agents can't change .github/ (publish-build refuses it), so
-    # this is main's job definition.
-    needs: [frontend, backend, repo-rules]
-    if: github.event_name == 'workflow_dispatch' && startsWith(github.ref_name, 'agent/') && success()
+    # this is main's job definition. Not success(): it also asks about the jobs
+    # before these, and macos-turn is skipped when a person started the run.
+    needs: [frontend, changes, backend, repo-rules]
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && startsWith(github.ref_name, 'agent/') && needs.frontend.result == 'success' && needs.changes.result == 'success' && needs.backend.result == 'success' && needs.repo-rules.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
