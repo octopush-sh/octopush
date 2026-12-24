@@ -2697,6 +2697,11 @@ export const ipc = {
    *  without probing; null otherwise. */
   claudeHomeInstructionsNote: () =>
     invoke<string | null>("claude_home_instructions_note"),
+  /** Run pane, on a Claude Code session: the line saying the user's own
+   *  Claude Code settings turn hooks off (`disableAllHooks`), so the pane
+   *  falls back to the terminal bell (#1778); null otherwise. Read-only. */
+  claudeUserHooksOffNote: () =>
+    invoke<string | null>("claude_user_hooks_off_note"),
   /** The launcher's untrusted-Codex-project line for `workspacePath`, or null. Reads Codex's config only. */
   codexTrustNote: (workspacePath: string) =>
     invoke<CodexTrustNote | null>("codex_trust_note", { workspacePath }),
@@ -2904,6 +2909,9 @@ export interface ReadinessCheck {
   /** A fact that is no verdict: the Claude Code row's "Claude Code 2.1.347+
    *  skips ~/.claude/CLAUDE.md because CLAUDE_CONFIG_DIR points at …" (#1693). */
   notice?: string | null;
+  /** A fact that is no verdict: the Claude Code row's "Your Claude Code
+   *  settings turn hooks off …", while Run-mode attention is on (#1778). */
+  hooksNotice?: string | null;
 }
 
 /** A Claude Code fix worth updating for (mirrors Rust `agent_adapter::RecommendedFix`).

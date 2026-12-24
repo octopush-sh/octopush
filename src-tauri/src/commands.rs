@@ -10744,6 +10744,21 @@ pub async fn claude_home_instructions_note() -> AppResult<Option<String>> {
         .map_err(|e| AppError::Other(format!("instructions task failed: {e}")))
 }
 
+/// A Run pane's Claude Code session: "Your Claude Code settings turn hooks
+/// off (disableAllHooks in ~/.claude/settings.json), so Run panes fall back
+/// to the terminal bell …" (#1778). Reads the user's settings file only;
+/// `None` when it doesn't turn hooks off, or Run-mode attention is off.
+#[tauri::command]
+pub async fn claude_user_hooks_off_note() -> AppResult<Option<String>> {
+    tokio::task::spawn_blocking(|| {
+        crate::claude_hooks::attention_hooks_enabled()
+            .then(crate::agent_adapter::user_hooks_off_note)
+            .flatten()
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("hooks note task failed: {e}")))
+}
+
 /// Direct launcher: the line saying Codex will skip this repo's `.codex/`
 /// settings and MCP servers because the project isn't trusted in Codex, and
 /// how to trust it. Reads Codex's config only; `None` when the repo has no

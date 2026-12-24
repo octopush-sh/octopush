@@ -186,6 +186,20 @@ describe("ReadinessCard · recommended Claude Code note", () => {
     render(<ReadinessCard />);
     const r = await screen.findByTestId("readiness-row-claude");
     expect(within(r).queryByTestId("readiness-notice")).not.toBeInTheDocument();
+    expect(within(r).queryByTestId("readiness-hooks-notice")).not.toBeInTheDocument();
+  });
+
+  it("says under the Claude Code row that the user's settings turn hooks off", async () => {
+    const hooksNotice =
+      "Your Claude Code settings turn hooks off (disableAllHooks in ~/.claude/settings.json), so Run panes fall back to the terminal bell to notice when Claude waits on you.";
+    readinessCheck.mockResolvedValue([row({ id: "claude", label: "Claude Code", value: "2.1.353", hooksNotice })]);
+    render(<ReadinessCard />);
+    const r = await screen.findByTestId("readiness-row-claude");
+    expect(r).toHaveAttribute("data-status", "ok");
+    const line = within(r).getByTestId("readiness-hooks-notice");
+    expect(line).toHaveTextContent(hooksNotice);
+    expect(line).toHaveAttribute("data-tour", "settings-readiness-hooks-off");
+    expect(within(r).queryByTestId("readiness-notice")).not.toBeInTheDocument();
   });
 
   it("shows the fixes for everyone on Claude Code with no Run session, whatever the crews", async () => {
