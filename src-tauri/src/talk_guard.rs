@@ -8,7 +8,7 @@
 //! that follows links has the folders it walks scanned for links that lead
 //! to credentials first (#1208, [`Reach::links_hit`]).
 
-use crate::chat_engine::{CommandWord, Lexed, WordRole};
+use crate::chat_engine::{CommandWord, HereText, Lexed, Nested, Nests, Run, WordRole};
 use crate::mcp::trust::TrustView;
 use crate::permissions::Mode;
 // Where credentials live, under home and outside it: one list with the
@@ -479,9 +479,11 @@ fn git_dir_runs(rest: &[String]) -> Option<&'static str> {
 }
 
 /// The folder of the repository `path` is in: the nearest folder above it
-/// that holds a `.git`, file or folder. `None` outside a repository.
+/// that holds a `.git`, file or folder. `None` outside a repository. A path
+/// longer than any system takes names no folder.
 fn repo_dir(path: &Path) -> Option<PathBuf> {
-    path.ancestors().skip(1).find(|a| a.join(".git").symlink_metadata().is_ok()).map(Path::to_path_buf)
+    let mut named = path.ancestors().skip(1).skip_while(|a| a.as_os_str().len() > 4096);
+    named.find(|a| a.join(".git").symlink_metadata().is_ok()).map(Path::to_path_buf)
 }
 
 /// Where Git runs hooks from for the repository at `repo`, asked now
@@ -881,7 +883,7 @@ impl Reach {
         let exact = self.exact(command, start)?;
         let mut scan = Scan { glob_names: MAX_GLOB_NAMES, ..Scan::default() };
         let first = self.scan(command, start, &mut scan);
-        (first.is_none() && !scan.over && !scan.deep && !scan.open && !scan.ungrantable && scan.cut.is_none()).then_some(exact)
+        (first.is_none() && !scan.over && !scan.deep && !scan.open && !scan.rereads && !scan.ungrantable && scan.cut.is_none()).then_some(exact)
     }
 
     /// Whether one of the conversation's `grants` is the user's yes for this
@@ -911,39 +913,104 @@ impl Reach {
         }
     }
 
-    /// Scan every line `command` runs ([`Reach::command_card`]). A walker
-    /// that follows links knows where it stands only when no `cd`, `pushd`,
-    /// `popd` or subshell comes before it (#1208, [`moves_cwd`]); one in
-    /// another line of the command (a `$(…)`, a `bash -c` string) counts
-    /// wherever it is, unless it is in a here-document's body and the walker
-    /// isn't: a body can't move the shell that opens it (#1874).
+    /// Scan every line `command` runs ([`Reach::command_card`]), each from
+    /// where the line that runs it may stand there. A walker that follows
+    /// links knows where it stands only when no `cd`, `pushd`, `popd` or
+    /// subshell comes before it (#1208, [`moves_cwd`]); one in another line of
+    /// the command (a `$(…)`, a `bash -c` string) counts wherever it is,
+    /// unless it is in a text the line only gives another shell (a
+    /// here-document's body) and the walker isn't: that can't move the shell
+    /// that gives it (#1874).
     fn scan(&self, command: &str, start: &Path, scan: &mut Scan) -> Option<Reached> {
-        use crate::chat_engine::{each_command, lex, own_commands, Lexed};
-        // The lines outside every here-document's body, then those in one.
-        let own = own_commands(command).unwrap_or_else(|_| vec![command.to_string()]);
-        let mut lines = own.clone();
-        // Past the caps, what the bodies nest is read flat, in the line that
-        // holds them.
-        let mut nested = Vec::new();
-        let read = each_command(command, |line| {
-            nested.push(line.to_string());
-            None::<()>
-        });
-        if read.is_ok() {
-            let known: HashSet<&String> = own.iter().collect();
-            lines.extend(nested.into_iter().filter(|l| !known.contains(l)));
-        }
-        let whole = lines.iter().position(|l| l == command);
-        let lines: Vec<Lexed> = lines.iter().map(|l| lex(l)).collect();
-        scan.open = whole.is_some_and(|k| lines[k].open);
-        let moves: Vec<bool> = lines.iter().map(|l| subshell(&l.bare) || moves_cwd(&l.words)).collect();
-        for (k, line) in lines.iter().enumerate() {
-            let elsewhere = moves.iter().enumerate().any(|(j, &m)| m && j != k && (j < own.len() || k >= own.len()));
-            if let Some(hit) = self.scan_line(line, start, elsewhere, scan) {
-                return Some(hit);
+        let runs = crate::chat_engine::runs(command);
+        scan.open = runs.first().is_some_and(|r| r.line.open);
+        scan.rereads = rereads(&runs);
+        moving(&runs, false, &mut scan.moves);
+        let from = Stand { cwd: Some(self.here(start.to_path_buf())), stood: vec![start.to_path_buf()], known: true, ..Stand::default() };
+        let hit = self.scan_runs(&runs, &from, Within::default(), scan).err();
+        scan.near = hit.is_none() && (scan.over || scan.deep || scan.open || scan.rereads) && (self.names_near(command, start) || self.near(&runs, start, &mut HashSet::new()));
+        hit
+    }
+
+    /// Whether `path`, or the workspace, is inside a credentials location,
+    /// where a project of Octopush's sits ([`HOME_OPEN`]): a few `..` up are
+    /// credentials.
+    fn beside_secrets(&self, path: &Path) -> bool {
+        let spots = || self.secrets.iter().flat_map(|(place, resolved, _)| std::iter::once(place).chain(resolved));
+        [path, &self.workspace].iter().any(|p| spots().any(|s| under(p, s)))
+    }
+
+    /// Whether `text` names a credentials location or file, or goes up a `..`
+    /// from `start` to or around one, or from beside one.
+    fn names_near(&self, text: &str, start: &Path) -> bool {
+        let up = |p: &Path| p.components().any(|c| c == Component::ParentDir) && (self.beside_secrets(start) || self.secret_location(&lexical(&start.join(p)), true).is_some());
+        let mut seen = HashSet::new();
+        let mut parts = text.split(|c: char| c.is_whitespace() || WORD_BREAKS.contains(c)).filter(|p| p.contains("..") && seen.insert(*p)).take(MAX_COMMAND_WORDS);
+        credential_part(&[text.to_string()]).is_some() || parts.any(|p| up(Path::new(p)))
+    }
+
+    /// Whether credentials are in reach of a command the check stopped short
+    /// of reading, so its card leads with Deny: one of its words names them
+    /// ([`Reach::names_near`]). `seen`: the words already looked at.
+    fn near(&self, runs: &[Run], start: &Path, seen: &mut HashSet<String>) -> bool {
+        runs.iter().any(|run| {
+            let mut words = run.line.words.iter().map(|w| unescape(&w.pattern));
+            words.any(|text| seen.len() < MAX_COMMAND_WORDS && seen.insert(text.clone()) && self.names_near(&text, start))
+                || run.nested.iter().any(|(.., inner)| self.near(inner, start, seen))
+        })
+    }
+
+    /// The commands of a line that decide where later paths lead, or from
+    /// which folder Git runs code: a link whose target is only named while the
+    /// command runs (`ln -s "$X" l`, or made by code in `code`,
+    /// [`code_strings`]), and a `core.hooksPath`. The hit when the workspace
+    /// is beside credentials; noted in `scan` otherwise.
+    fn leads_away(&self, line: &Lexed, code: &[Option<usize>], scan: &mut Scan) -> Option<Reached> {
+        let mut found: Vec<(String, &'static str, &'static str, bool)> = Vec::new();
+        let mut link = |shown: String| found.push((shown, "by a link it makes", "where the link leads is only known while the command runs", self.beside_secrets(&self.workspace)));
+        let mut hooks = None;
+        for command in line.words.chunk_by(|a, b| a.segment == b.segment) {
+            let argv: Vec<&CommandWord> = command.iter().filter(|w| argument(w)).collect();
+            let Some(p) = argv.iter().position(|w| w.role == WordRole::Program).and_then(|p| unwrapped(&argv, p)) else { continue };
+            let rest = &argv[p + 1..];
+            match argv[p].word.rsplit('/').next() {
+                Some("ln") => {
+                    let named: Vec<&&CommandWord> = rest.iter().filter(|w| !w.word.starts_with('-')).collect();
+                    let unknown = |w: &CommandWord| pwd_form(w).is_none() && (w.unmodeled || (w.pattern.starts_with('~') && !matches!(w.pattern.as_bytes().get(1), None | Some(b'/'))));
+                    named[..named.len().saturating_sub(1).max(1).min(named.len())].iter().filter(|w| unknown(w)).for_each(|w| link(unescape(&w.pattern)));
+                }
+                Some("git") => hooks = hooks.or_else(|| hooks_path(rest)),
+                _ => {}
             }
         }
+        let bodies = line.words.iter().zip(code).any(|(w, c)| c.is_some() && w.role == WordRole::Data && !w.inline);
+        let texts = line.words.iter().zip(code).filter(|(w, c)| c.is_some() && (w.role != WordRole::Data || w.inline)).map(|(w, _)| w.word.as_str());
+        if texts.chain(line.bodies.iter().filter(|_| bodies).map(|b| b.text.as_str())).any(links_built) {
+            link("a path its code builds".to_string());
+        }
+        found.extend(hooks.map(|path| (path, "as Git's hooks folder", "it runs code: Git runs its hooks from it (core.hooksPath)", false)));
+        for (shown, place, why, sensitive) in found {
+            let hit = Reached { real: PathBuf::from(&shown), shown, place, why: Some(why.to_string()), sensitive, deep: false, folder: None, read: false, exec: !sensitive, config: false };
+            if sensitive {
+                return Some(hit);
+            }
+            scan.ungrantable = true;
+            scan.outside = Some(hit);
+        }
         None
+    }
+
+    /// Scan each way a shell may read a line ([`Run`]) from `from`: the first
+    /// credentials location one reaches, or where they leave the shell.
+    fn scan_runs(&self, runs: &[Run], from: &Stand, within: Within, scan: &mut Scan) -> Result<Stand, Reached> {
+        let mut end = Stand { unseen: from.unseen, ..Stand::default() };
+        for run in runs {
+            let left = self.scan_line(run, from, within, scan)?;
+            end.unseen |= left.unseen;
+            end.maybe.extend(left.cwd.into_iter().chain(left.maybe));
+            end.stood.extend(left.stood);
+        }
+        Ok(end)
     }
 
     /// The card a file tool's call must pass, or `None` when its target,
@@ -1219,13 +1286,13 @@ impl Reach {
         let ungrantable = scan.ungrantable;
         let kind = if first.as_ref().is_some_and(|r| r.config) { CardKind::Config } else { CardKind::Run };
         // What the check stopped short of reading: the card's words for it.
-        let unread = match (scan.over, scan.deep, scan.open) {
+        let unread = match (scan.over, scan.deep, scan.open || scan.rereads) {
             (true, ..) => Some((
                 format!("names more paths than the check reads (over {MAX_COMMAND_PATHS}, or {MAX_COMMAND_WORDS} words)"),
                 "names more paths than the check reads",
             )),
             (_, true, _) => Some((HERE_DOCS_DEEP.to_string(), HERE_DOCS_DEEP)),
-            (.., true) => Some((LEFT_OPEN.to_string(), LEFT_OPEN)),
+            (.., true) => Some(if scan.open { LEFT_OPEN } else { REREADS }).map(|why| (why.to_string(), why)),
             _ => None,
         };
         let (reason, denial, sensitive, grant) = match (first, unread, scan.cut, scan.outside) {
@@ -1249,7 +1316,7 @@ impl Reach {
                     "Command not run \u{2014} it {what}, and the user declined it. \
                      Split it into smaller commands, or ask the user how to proceed; do not retry it."
                 ),
-                false,
+                scan.near,
                 None,
             ),
             // Where its links lead is unknown: it asks, and is never granted.
@@ -1269,14 +1336,51 @@ impl Reach {
         Some(ToolCard { kind, shown: command.to_string(), reason: sub_agent(label, reason), denial, sensitive, grant, trust: None, diff: None, bound: None })
     }
 
-    /// [`Reach::command_card`] for one line: the first credentials location it
-    /// reaches, after noting in `scan` the first other path that asks.
-    fn scan_line(&self, line: &Lexed, start: &Path, elsewhere: bool, scan: &mut Scan) -> Option<Reached> {
+    /// The commands `run` nests in its segment `at`, scanned from where the
+    /// line stands there: where the ones its own shell runs may leave it.
+    fn scan_nested(&self, run: &Run, at: impl Fn(usize, Nests) -> bool, from: &Stand, within: Within, scan: &mut Scan) -> Result<Stand, Reached> {
+        let mut left = Stand::default();
+        for (_, how, inner) in run.nested.iter().filter(|(segment, how, _)| at(*segment, *how)) {
+            let end = self.scan_runs(inner, from, within.nesting(*how), scan)?;
+            if *how == Nests::Here {
+                // Only where it moved to: it leaves the shell where it was too.
+                left.maybe.extend(end.maybe.into_iter().filter(|p| from.maybe.iter().chain(&from.cwd).all(|k| k.logical != p.logical)));
+                left.stood.extend(end.stood.into_iter().filter(|p| !from.stood.contains(p)));
+            }
+        }
+        Ok(left)
+    }
+
+    /// `logical` as a folder a command stands in. A plain name there costs one
+    /// lookup, not a full resolve: missing, it is no path the command reads;
+    /// and it stays where the command stands unless it is a link when that is
+    /// in the workspace, the workspace doesn't hold home, and no credentials
+    /// location is in or around it.
+    fn here(&self, logical: PathBuf) -> Cwd {
+        let holds_home = self.home.as_deref().zip(self.root.as_deref()).is_some_and(|(h, r)| h.starts_with(r));
+        let real = resolve(&logical).unwrap_or_else(|| logical.clone());
+        let fast = !holds_home
+            && self.root.as_deref().is_some_and(|r| real.starts_with(r))
+            && self.secrets.iter().all(|(place, resolved, _)| {
+                !self.in_secret(&real, place, resolved.as_deref()) && std::iter::once(place).chain(resolved).all(|p| !under(p, &real))
+            });
+        // In a `.git` folder, or where code runs from, a name is never plain.
+        let careful = real.components().any(|c| folded(c.as_os_str()).ends_with(".git")) || self.runs_code(&real).is_some();
+        Cwd { logical, real, fast: fast && !careful, careful }
+    }
+
+    /// [`Reach::command_card`] for one line, from `from`: the first
+    /// credentials location it reaches, after noting in `scan` the first other
+    /// path that asks, or where it leaves the shell.
+    fn scan_line(&self, run: &Run, from: &Stand, within: Within, scan: &mut Scan) -> Result<Stand, Reached> {
+        let line = &run.line;
         let (words, bare) = (&line.words, line.bare.as_str());
         scan.deep |= line.deep;
-        // Nothing runs on a line with no words (a comment, a blank one).
+        // Nothing runs on a line with no words (a comment, a blank one) but
+        // what it nests.
         if words.is_empty() {
-            return None;
+            self.scan_nested(run, |_, _| true, from, within, scan)?;
+            return Ok(from.clone());
         }
         let walking = walking_segments(words);
         let following = following_segments(words, &walking);
@@ -1293,7 +1397,13 @@ impl Reach {
         // `cd`, `pushd`, `popd`, subshell or command that may move the shell
         // unseen before it (#1208, #1860): `cd` isn't followed for it, since
         // one can fail or end with its subshell.
-        let moved = elsewhere || subshell(bare);
+        let own = usize::from(subshell(bare) || moves_cwd(words));
+        // A text a shell gets starts where the command's own lines may stand.
+        let others = match (within.quiet, within.given) {
+            (true, _) => scan.moves[0],
+            (_, given) => scan.moves[0] + usize::from(given) * scan.moves[1] - own,
+        };
+        let moved = subshell(bare) || !from.known || others > 0;
         let moves = shell_moves(bare, words);
         let unseen = moves.iter().position(Moves::unseen);
         let first_cd = words.iter().filter(|w| moves_cwd(std::slice::from_ref(w))).map(|w| w.segment).min();
@@ -1302,40 +1412,29 @@ impl Reach {
         // Known but for a command that may move the shell unseen (#1860):
         // where the command stands is still the last known folder.
         let followed = |segment: usize| !moved && first_cd.is_none_or(|m| m >= segment);
-        // A plain name costs one lookup, not a full resolve: missing, it is
-        // no path the command reads; and it stays where the command stands
-        // unless it is a link when that is in the workspace, the workspace
-        // doesn't hold home, and no credentials location is in or around it.
-        let holds_home = self.home.as_deref().zip(self.root.as_deref()).is_some_and(|(h, r)| h.starts_with(r));
-        let here = |logical: PathBuf| {
-            let real = resolve(&logical).unwrap_or_else(|| logical.clone());
-            let fast = !holds_home
-                && self.root.as_deref().is_some_and(|r| real.starts_with(r))
-                && self.secrets.iter().all(|(place, resolved, _)| {
-                    !self.in_secret(&real, place, resolved.as_deref()) && std::iter::once(place).chain(resolved).all(|p| !under(p, &real))
-                });
-            // In a `.git` folder, or where code runs from, a name is never plain.
-            let careful = real.components().any(|c| folded(c.as_os_str()).ends_with(".git")) || self.runs_code(&real).is_some();
-            Cwd { logical, real, fast: fast && !careful, careful }
-        };
+        let here = |logical: PathBuf| self.here(logical);
         // Where the command stands (`None`: after a `cd` the check can't
         // follow), and `Some(-P)` while a `cd` waits for its target.
-        let mut cwd = Some(here(start.to_path_buf()));
+        let mut cwd = from.cwd.clone();
         // Every place the command stood, where `$PWD` may be once a `cd`,
         // `pushd`, `popd`, subshell or command that may move the shell
         // unseen came before it (#1843, #1860): a `cd` may fail, or end with
         // its subshell. Each place once, so a line that goes back to a
         // folder doesn't reach [`MAX_PWD_EXPANSIONS`].
-        let mut stood = vec![start.to_path_buf()];
-        let mut held: HashSet<PathBuf> = HashSet::from([start.to_path_buf()]);
+        let mut stood = from.stood.clone();
+        let mut held: HashSet<PathBuf> = stood.iter().cloned().collect();
         let mut stand = |stood: &mut Vec<PathBuf>, place: Option<PathBuf>| {
             if let Some(p) = place.filter(|p| held.insert(p.clone())) {
                 stood.push(p);
             }
         };
         let code = code_strings(words);
+        if let Some(hit) = self.leads_away(line, &code, scan) {
+            return Err(hit);
+        }
+        let links = links_from(words);
         let mut cd: Option<bool> = None;
-        let mut places = Places { list: cwd.clone(), pipe: cwd.clone(), steady: true, ..Places::default() };
+        let mut places = Places { maybe: from.maybe.clone(), list: cwd.clone(), pipe: cwd.clone(), steady: true, ..Places::default() };
         // In a line that defines a function, a `cd` may be in a function's
         // body (#1860, [`Moves::CdUnseen`]): the check follows it, as it does
         // any `cd`, and judges each word from where the line started as well,
@@ -1346,6 +1445,8 @@ impl Reach {
         }
         let targets = cd_targets(words, &moves);
         let loops = if targets.is_empty() { HashMap::new() } else { loops(words, &moves) };
+        // Where each `cd` the check can follow goes, by its word.
+        let turns: Vec<(usize, String)> = moves.iter().filter_map(|m| Some((m.at()?, cd_target(words, m)??))).collect();
         // The commands with a redirection that can fail, and them with it, and
         // those behind `command`, which zsh runs outside itself.
         let redirected: HashSet<usize> = words.iter().filter(|w| (w.redirect && w.word != "/dev/null") || w.word == "command").map(|w| w.segment).collect();
@@ -1353,17 +1454,31 @@ impl Reach {
         // follow (#1860): relative words still land from the last known
         // folder, and count by name as well, for the rest of the line: a
         // later `cd` can fail and leave the shell where that command put it.
-        let mut unseen = false;
+        let mut unseen = from.unseen;
         let mut segment = 0;
+        // What it nests runs from where the shell stands as its segment
+        // starts; what the shell itself runs may move it.
+        let nested = |segment: usize, cwd: &Option<Cwd>, places: &mut Places, stood: &mut Vec<PathBuf>, unseen: bool, scan: &mut Scan| -> Result<(), Reached> {
+            let at = |s: usize, how: Nests| s == segment && how != Nests::Later;
+            if !run.nested.iter().any(|(s, how, _)| at(*s, *how)) {
+                return Ok(());
+            }
+            let now = Stand { cwd: cwd.clone(), maybe: places.maybe.clone(), stood: stood.clone(), unseen, known: known(segment) };
+            let left = self.scan_nested(run, at, &now, within, scan)?;
+            left.maybe.into_iter().for_each(|p| places.add(Some(p)));
+            stood.extend(left.stood);
+            Ok(())
+        };
+        nested(0, &cwd, &mut places, &mut stood, unseen, scan)?;
         for (i, w) in words.iter().enumerate() {
             scan.over |= places.over;
             if scan.over {
-                return None;
+                return Ok(Stand::default());
             }
             if w.segment != segment {
                 // A walker that follows links may walk where it stands (#1208).
                 if let Some(hit) = self.here_hit(&following, &walking, segment, known(segment), cwd.as_ref(), scan) {
-                    return Some(hit);
+                    return Err(hit);
                 }
                 if cd.take().is_some() {
                     cwd = self.home.clone().map(&here);
@@ -1374,6 +1489,7 @@ impl Reach {
                     let op = line.starts.get(s).copied().unwrap_or('\n');
                     places.steady &= matches!(op, ';' | '\n' | 'A');
                     cwd = places.after(op, cwd);
+                    nested(s, &cwd, &mut places, &mut stood, unseen, scan)?;
                 }
                 segment = w.segment;
             }
@@ -1395,10 +1511,11 @@ impl Reach {
                 };
                 places.steady &= sure && !redirected.contains(&w.segment);
             }
-            if let Some(climbs) = loops.get(&i) {
+            if let Some(&(end, down)) = loops.get(&i) {
                 if let Some(root) = self.root.as_deref() {
                     places.turns(cwd.as_ref(), &targets, root, &here);
-                    if *climbs {
+                    let own = turns.partition_point(|t| t.0 < i)..turns.partition_point(|t| t.0 < end);
+                    if down.is_some_and(|d| d < 0 || places.leaves(cwd.as_ref(), root, &turns[own])) {
                         places.stand(root.parent().map(Path::to_path_buf), &here);
                     }
                 }
@@ -1425,7 +1542,7 @@ impl Reach {
             // carefully as the check can (#1874).
             let walk = walking.get(w.segment).copied().unwrap_or(true);
             let follow = following.get(w.segment).copied().unwrap_or(Follow::UNKNOWN).links;
-            let mut ctx = Ctx { role: w.role, walk, writes: w.writes, follow, anchored: known(w.segment) };
+            let mut ctx = Ctx { role: w.role, walk, writes: w.writes, follow, anchored: known(w.segment), quiet: within.quiet };
             // Code an interpreter runs from a string, and what an interpreter
             // gets on its input, have their `..` paths judged from where it
             // stands (#1843).
@@ -1445,7 +1562,7 @@ impl Reach {
             // (#1860): a credentials name in it asks, as in any other word.
             if code[i].is_some() && ctx.role == WordRole::Data && lands.as_ref().is_none_or(|l| l.unseen) {
                 if let Some(hit) = unplaced_credential(&unflagged(text.clone())) {
-                    return Some(hit);
+                    return Err(hit);
                 }
             }
             // The other folders the shell may stand in ([`Places`]): a word is
@@ -1457,7 +1574,15 @@ impl Reach {
                 let before = Some(Lands { base: &f.real, lexical: false, fast: f.fast, careful: f.careful, unseen });
                 let strings = code[i].map(|_| f.real.as_path());
                 if let (Some(hit), _) = self.scan_word(w, &unflagged(text.clone()), before, ctx, strings, scan) {
-                    return Some(hit);
+                    return Err(hit);
+                }
+            }
+            // A link leads on from the folder it is in, not from where `ln` runs.
+            if let (Some(link), Some(c)) = (links.get(&i), &cwd) {
+                let at = lexical(&c.real.join(link));
+                let base = if at.is_dir() { at.as_path() } else { at.parent().unwrap_or(&c.real) };
+                if let (Some(hit), _) = self.scan_word(w, &text, Some(Lands { base, lexical: false, fast: false, careful: true, unseen }), ctx, None, scan) {
+                    return Err(hit);
                 }
             }
             let (hit, leads) = match pwd_form(w) {
@@ -1515,28 +1640,43 @@ impl Reach {
                 }
                 None => self.scan_word(w, &unflagged(text.clone()), lands, ctx, strings, scan),
             };
-            if hit.is_some() {
-                return hit;
+            if let Some(hit) = hit {
+                return Err(hit);
             }
             if target {
                 // Where it leads from the other places (one that isn't there
                 // it doesn't leave), and whether it holds.
-                let led: Vec<PathBuf> = places.maybe.iter().map(|p| lexical(&p.logical.join(&text))).filter(|p| p.is_dir()).collect();
-                places.stand(led, &here);
+                let form = pwd_form(w).filter(|_| leads.is_none());
+                let goes = |p: &Path| match &form {
+                    Some(form) => lexical(Path::new(&unescape(&form.replace(crate::chat_engine::PWD_MARK, &escaped(p))))),
+                    None => lexical(&p.join(&text)),
+                };
+                let from = places.maybe.iter().map(|p| &p.logical).chain(form.iter().flat_map(|_| &stood));
+                let led: Vec<PathBuf> = from.map(|p| goes(p)).filter(|p| p.is_dir()).collect();
                 places.looked += i;
                 places.over |= places.looked > MAX_LOOKED;
                 let alone = !redirected.contains(&w.segment) && !words.get(i + 1).is_some_and(|n| n.segment == w.segment && argument(n));
                 let holds = alone && leads.as_ref().is_some_and(|p| holds(p, words, i, cwd.as_ref(), places.steady.then_some(places.since)));
                 let op = line.starts.get(w.segment);
+                // One that runs whatever came before it, outside every group,
+                // leaves each of them that it holds from too.
+                if holds && !defines && !unseen && places.groups.is_empty() && matches!(op, None | Some(';' | '\n')) {
+                    places.looked = places.looked.saturating_add(i.saturating_mul(places.maybe.len()));
+                    if places.looked <= MAX_LOOKED {
+                        places.maybe.retain(|p| !self::holds(&goes(&p.logical), words, i, Some(p), None));
+                    }
+                }
+                places.stand(led, &here);
                 if !holds || !(places.steady || matches!(op, None | Some(';' | '\n' | '(' | ')'))) {
                     places.unsure = true;
                     places.over |= !keep(&mut places.tried, cwd.as_ref());
                 }
                 places.steady &= holds;
-                // `cd a || cd b` stays in `a` when the first one works, and
-                // what follows `! cd a &&` runs when it didn't.
+                // `cd a || cd b` stays in `a` when the first one works, what
+                // follows `! cd a &&` runs when it didn't, and one in a
+                // pipeline moves only its own subshell.
                 let negated = words[..i].iter().rev().take_while(|p| p.segment == w.segment).any(|p| p.role != WordRole::Data && p.word == "!");
-                if leads.is_none() || negated || op == Some(&'O') {
+                if leads.is_none() || negated || matches!(op, Some('O' | '|')) {
                     places.add(cwd.clone());
                 }
                 // It may name any folder the line stood in (`$OLDPWD`, `~-`).
@@ -1566,11 +1706,22 @@ impl Reach {
                 _ => {}
             }
         }
-        scan.over |= places.over;
-        if scan.over {
-            return None;
+        if let Some(hit) = self.here_hit(&following, &walking, segment, known(segment), cwd.as_ref(), scan) {
+            return Err(hit);
         }
-        self.here_hit(&following, &walking, segment, known(segment), cwd.as_ref(), scan)
+        for s in segment + 1..line.starts.len() {
+            nested(s, &cwd, &mut places, &mut stood, unseen, scan)?;
+        }
+        scan.over |= places.over;
+        // What the shell may run later, it may run from any folder it stood
+        // in: an alias, a `trap`, and the body of a function.
+        places.stand(stood.iter().cloned(), &here);
+        let end = Stand { cwd, maybe: places.maybe, stood, unseen: unseen || moves.iter().any(Moves::unseen), known: known(usize::MAX) };
+        self.scan_nested(run, |_, how| how == Nests::Later, &end, within, scan)?;
+        if defines && end.stood.len() > from.stood.len() && !within.again {
+            self.scan_line(run, &end, Within { again: true, ..within }, scan)?;
+        }
+        Ok(end)
     }
 
     /// The end of segment `segment` (#1208): a walker that follows links
@@ -1603,7 +1754,7 @@ impl Reach {
             return None;
         };
         let walk = walking.get(segment).copied().unwrap_or(true);
-        self.path_hit(&c.real, Ctx { role: WordRole::Argument, walk, writes: false, follow: true, anchored: true }, None, scan)
+        self.path_hit(&c.real, Ctx { role: WordRole::Argument, walk, writes: false, follow: true, anchored: true, quiet: false }, None, scan)
     }
 
     /// One word of a command: the sensitive hit if it has one, and where it
@@ -1625,8 +1776,17 @@ impl Reach {
         }
         // Code or prose in one word (`python3 -c "…"`, `eval "…"`, a commit
         // message): a credentials path in it still asks.
-        let parts: Vec<&str> = text.split(|c: char| c.is_whitespace() || WORD_BREAKS.contains(c)).filter(|p| !p.is_empty()).collect();
-        let data = Ctx { role: WordRole::Data, walk: false, writes: false, follow: false, anchored: true };
+        // Python's name for `..`, in its code.
+        let spelled = text.replace("os.path.pardir", "'..'").replace("os.pardir", "'..'");
+        let code_text = if strings.is_some() { spelled.as_str() } else { text };
+        let parts: Vec<&str> = code_text.split(|c: char| c.is_whitespace() || WORD_BREAKS.contains(c)).filter(|p| !p.is_empty()).collect();
+        // Code read from each of many folders costs a lookup a word in each.
+        scan.looked += if strings.is_some() { parts.len() } else { 0 };
+        if scan.looked > MAX_CODE_LOOKS {
+            scan.over = true;
+            return (None, None);
+        }
+        let data = Ctx { role: WordRole::Data, walk: false, writes: false, follow: false, anchored: true, quiet: ctx.quiet };
         let whole = matches!(parts[..], [part] if part == text);
         let code = strings.is_some() || ctx.role == WordRole::Data;
         for path in parts.iter().filter(|_| !whole).filter_map(|p| self.data_path(p, strings)) {
@@ -1646,6 +1806,10 @@ impl Reach {
             }
         }
         if ctx.role == WordRole::Data {
+            // `$PWD:/app` is its parts, not one path.
+            if text.split_once(':').and_then(|(path, _)| self.data_path(path, strings)).is_some_and(|p| p.symlink_metadata().is_ok()) {
+                return (None, None);
+            }
             return (self.data_path(text, strings).and_then(|p| self.path_hit(&p, ctx, None, scan)), None);
         }
         let Some(alternatives) = brace_expand(&w.pattern, MAX_BRACE_WORDS) else {
@@ -1732,16 +1896,23 @@ impl Reach {
     /// A path in code, prose or a here-document: from `/` or `~`, and, with
     /// `strings` (where the command stands, #1843), one that goes up a `..`
     /// to something that exists (`require('../../../lib/x')` names a module
-    /// the code may never find, not a file it reads).
+    /// the code may never find, not a file it reads), or that a link there
+    /// leads out of that folder.
     fn data_path(&self, text: &str, strings: Option<&Path>) -> Option<PathBuf> {
         match text.strip_prefix('~') {
             Some(rest) if rest.is_empty() || rest.starts_with('/') => self.home.as_deref().map(|h| h.join(rest.trim_start_matches('/'))),
             Some(_) => None,
             None if text.starts_with('/') => Some(PathBuf::from(text)),
-            None => strings
-                .filter(|_| Path::new(text).components().any(|c| c == Component::ParentDir))
-                .map(|base| base.join(text))
-                .filter(|p| p.symlink_metadata().is_ok()),
+            None => {
+                let base = strings?;
+                let path = base.join(text);
+                let there = path.symlink_metadata().is_ok();
+                let counts = match Path::new(text).components().any(|c| c == Component::ParentDir) {
+                    true => there,
+                    false => (there || text.contains('/')) && resolve(&path).is_none_or(|real| !real.starts_with(base)),
+                };
+                counts.then_some(path)
+            }
         }
     }
 
@@ -1783,9 +1954,9 @@ impl Reach {
         // A place that runs code always asks, whatever is granted.
         let quiet = !hit.exec
             && (match ctx.role {
-                WordRole::Program => runs(&hit.real),
+                WordRole::Program => ctx.quiet || runs(&hit.real),
                 WordRole::Data => true,
-                WordRole::Argument => false,
+                WordRole::Argument => ctx.quiet,
             } || (read && (SYSTEM_READS.iter().any(|d| hit.real.starts_with(d)) || covered(self, scan.grants, GrantKind::Read, &hit.real)))
                 || (scan.granted && folder.is_some()));
         if !quiet {
@@ -1935,6 +2106,9 @@ const MAX_COMMAND_PATHS: usize = 256;
 const MAX_COMMAND_WORDS: usize = 4096;
 const MAX_GLOB_NAMES: usize = 4096;
 const MAX_BRACE_WORDS: usize = 64;
+/// How many words of code a check looks for, one in each folder the command
+/// may stand in: 100 KB of it from half a dozen folders.
+const MAX_CODE_LOOKS: usize = 100_000;
 
 /// A `$PWD` word is expanded (#1843) at most this many times in all (its
 /// spellings by the places it may stand), and only while it stays this
@@ -2012,6 +2186,39 @@ struct Cwd {
     fast: bool,
     /// In a `.git` folder, or where code runs from: every name is resolved.
     careful: bool,
+}
+
+/// Where a line's shell stands: the folder the check follows it to (`None`:
+/// it can't), the others it may be in ([`Places::maybe`]), each it stood in,
+/// whether it may have moved unseen (#1860), and whether nothing may have
+/// moved it.
+#[derive(Clone, Default)]
+struct Stand {
+    cwd: Option<Cwd>,
+    maybe: Vec<Cwd>,
+    stood: Vec<PathBuf>,
+    unseen: bool,
+    known: bool,
+}
+
+/// What a line is in: a text another shell gets, whose `cd`s move no shell of
+/// the command's own (`given`), or is, itself, such a text (`quiet`): a path
+/// outside that only it names is quiet there, as in any other text, unless it
+/// is a credentials location or runs code. `again`: it was read once, for
+/// where it leaves the shell.
+#[derive(Clone, Copy, Default)]
+struct Within {
+    given: bool,
+    quiet: bool,
+    again: bool,
+}
+
+impl Within {
+    /// What a command nested in such a line, run as `how`, is in.
+    fn nesting(self, how: Nests) -> Self {
+        let text = matches!(how, Nests::Given | Nests::Script);
+        Within { given: self.given || text || how == Nests::Body, quiet: text, again: false }
+    }
 }
 
 /// The folders a line's shell may stand in besides the one the check follows
@@ -2112,6 +2319,24 @@ impl Places {
         }
     }
 
+    /// Whether a turn of a loop whose `cd`s are `turns` leaves `root` from one
+    /// of the folders it may start in: one that goes nowhere from there fails,
+    /// so a `cd ..` after it isn't made up for.
+    fn leaves(&mut self, cwd: Option<&Cwd>, root: &Path, turns: &[(usize, String)]) -> bool {
+        self.over |= turns.len() > MAX_COMMAND_PATHS;
+        let inside = |p: &Path| p.starts_with(root) || std::fs::canonicalize(p).is_ok_and(|real| real.starts_with(root));
+        !self.over && self.maybe.iter().chain(cwd).filter(|f| inside(&f.logical)).any(|f| {
+            let mut at = f.logical.clone();
+            turns.iter().any(|(_, to)| {
+                let to = lexical(&at.join(to));
+                if to.is_dir() {
+                    at = to;
+                }
+                !inside(&at)
+            })
+        })
+    }
+
     /// A `cd` of the list may not have held: the shell may stand where the
     /// list started, or where it stood before that `cd`.
     fn fall_back(&mut self) {
@@ -2192,20 +2417,25 @@ fn cd_targets(words: &[CommandWord], moves: &[Moves]) -> Vec<String> {
 fn cd_target(words: &[CommandWord], moves: &Moves) -> Option<Option<String>> {
     let (Moves::Cd(k) | Moves::CdUnseen(k)) = *moves else { return None };
     let given = words[k + 1..].iter().take_while(|w| w.segment == words[k].segment).find(|w| argument(w) && !w.word.starts_with('-'));
-    Some(given.filter(|w| !w.unmodeled).map(|w| unescape(&w.pattern)))
+    // `$PWD/x` goes where `./x` does.
+    let to = |w: &CommandWord| match pwd_form(w) {
+        Some(form) => form.strip_prefix(crate::chat_engine::PWD_MARK).filter(|rest| !rest.contains(crate::chat_engine::PWD_MARK)).map(|rest| format!(".{}", unescape(rest))),
+        None => (!w.unmodeled).then(|| unescape(&w.pattern)),
+    };
+    Some(given.and_then(to))
 }
 
-/// The loops of a line, by the index of the word that starts each, and
-/// whether its turns climb: its `cd`s, all of them followed, go up more often
-/// than down (`cd ..`).
-fn loops(words: &[CommandWord], moves: &[Moves]) -> HashMap<usize, bool> {
+/// The loops of a line, by the index of the word that starts each: the index
+/// of the word that ends it, and how far down its `cd`s lead in a turn, when
+/// all of them are followed: a loop climbs when they go up more (`cd ..`).
+fn loops(words: &[CommandWord], moves: &[Moves]) -> HashMap<usize, (usize, Option<i64>)> {
     let mut out = HashMap::new();
     // The loops open here: their word, and how far a turn goes down (`None`:
     // not known).
     let mut open: Vec<(usize, Option<i64>)> = Vec::new();
-    let mut close = |open: &mut Vec<(usize, Option<i64>)>| {
+    let mut close = |open: &mut Vec<(usize, Option<i64>)>, end: usize| {
         let Some((at, depth)) = open.pop() else { return };
-        out.insert(at, depth.is_some_and(|d| d < 0));
+        out.insert(at, (end, depth));
         if let Some(outer) = open.last_mut() {
             outer.1 = outer.1.zip(depth).map(|(a, b)| a + b);
         }
@@ -2217,7 +2447,7 @@ fn loops(words: &[CommandWord], moves: &[Moves]) -> HashMap<usize, bool> {
         if head && LOOPS.contains(&w.word.as_str()) {
             open.push((i, Some(0)));
         } else if head && w.word == "done" {
-            close(&mut open);
+            close(&mut open, i);
         }
         if let (Some(m), Some(turn)) = (moves.get(w.segment).filter(|_| w.role == WordRole::Program), open.last_mut()) {
             let down = |to: &str| {
@@ -2237,7 +2467,7 @@ fn loops(words: &[CommandWord], moves: &[Moves]) -> HashMap<usize, bool> {
         }
     }
     while !open.is_empty() {
-        close(&mut open);
+        close(&mut open, words.len());
     }
     out
 }
@@ -2319,6 +2549,9 @@ struct Ctx {
     writes: bool,
     follow: bool,
     anchored: bool,
+    /// Only a credentials location or a place that runs code asks
+    /// ([`Within::quiet`]).
+    quiet: bool,
 }
 
 /// What [`Reach::command_card`] has found so far across a command's lines.
@@ -2332,6 +2565,8 @@ struct Scan<'a> {
     resolved: usize,
     /// How many paths [`inner_parts`] gave it, at most [`MAX_COMMAND_WORDS`].
     inner: usize,
+    /// How many words of code it looked for, at most [`MAX_CODE_LOOKS`].
+    looked: usize,
     /// How much code run from strings it read, at most [`MAX_CODE_READ`].
     code_read: Cell<usize>,
     glob_names: usize,
@@ -2343,6 +2578,13 @@ struct Scan<'a> {
     open: bool,
     /// A path that asks may not be granted: no grant for the command.
     ungrantable: bool,
+    /// It changes how the shell reads what comes after ([`rereads`]).
+    rereads: bool,
+    /// It stopped short, with credentials in reach ([`Reach::near`]).
+    near: bool,
+    /// How many of its lines may move the shell that runs them
+    /// ([`moving`]): its own, and those in a text another shell gets.
+    moves: [usize; 2],
     /// The first link scan cut short (#1208): the command asks.
     cut: Option<LinkCut>,
     /// The folders the command's link scans read, and what is left of
@@ -2374,6 +2616,61 @@ fn unplaced_cwd() -> LinkCut {
         shown: "a folder the check can't place".to_string(),
         why: "a cd, pushd, popd, subshell or a command the check can't follow before it may have moved it".to_string(),
     }
+}
+
+/// Count in `out` the lines of `runs` that hold a `cd`, `pushd`, `popd` or
+/// subshell ([`Scan::moves`]): `given`, they are in a text another shell gets.
+fn moving(runs: &[Run], given: bool, out: &mut [usize; 2]) {
+    for run in runs {
+        out[usize::from(given)] += usize::from(subshell(&run.line.bare) || moves_cwd(&run.line.words));
+        run.nested.iter().for_each(|(_, how, inner)| moving(inner, given || matches!(how, Nests::Given | Nests::Script | Nests::Body), out));
+    }
+}
+
+/// Whether a command changes how its shell reads the lines after it, so the
+/// check can't tell what they run: an alias that isn't whole commands (a
+/// comment, a quote or a paren it leaves open, a `<<`, a reserved word), a
+/// change to what a comment is, or, beside a here-document, any alias or
+/// `shopt`.
+fn rereads(runs: &[Run]) -> bool {
+    /// In `runs`, whether one does; and, of the lines Talk's own shell runs
+    /// (`own`), whether one holds a here-document, and an alias or `shopt`.
+    fn walk(runs: &[Run], own: bool, docs: &mut bool, changes: &mut bool) -> bool {
+        runs.iter().any(|run| {
+            *docs |= own && !run.line.bodies.is_empty();
+            let odd = run.line.words.chunk_by(|a, b| a.segment == b.segment).any(|command| {
+                let argv: Vec<&CommandWord> = command.iter().filter(|w| argument(w)).collect();
+                let Some(p) = argv.iter().position(|w| w.role == WordRole::Program).and_then(|p| unwrapped(&argv, p)) else { return false };
+                let rest = &argv[p + 1..];
+                let flag = |chars: &str| rest.iter().any(|w| short_flag(&w.word, chars));
+                let comments = || rest.iter().any(|w| w.unmodeled || w.word.to_lowercase().replace(['_', '-'], "") == "interactivecomments");
+                match argv[p].word.as_str() {
+                    "alias" => {
+                        let values: Vec<&str> = rest.iter().filter_map(|w| Some(w.word.split_once('=')?.1)).collect();
+                        *changes |= own && !values.is_empty();
+                        values.into_iter().any(half_alias)
+                    }
+                    "shopt" => {
+                        *changes |= own && flag("su");
+                        flag("u") && comments()
+                    }
+                    "set" => rest.iter().any(|w| w.word.starts_with('+') && w.word.contains('o')) && comments(),
+                    _ => false,
+                }
+            });
+            odd || run.nested.iter().any(|(_, how, inner)| walk(inner, own && *how == Nests::Here, docs, changes))
+        })
+    }
+    let (mut docs, mut changes) = (false, false);
+    walk(runs, true, &mut docs, &mut changes) || (docs && changes)
+}
+
+/// Whether an alias's value isn't whole commands ([`rereads`]).
+fn half_alias(value: &str) -> bool {
+    let line = crate::chat_engine::lex(value);
+    let count = |c: char| line.bare.matches(c).count();
+    let opens = |w: &CommandWord| w.role == WordRole::Program && (LOOPS.contains(&w.word.as_str()) || matches!(w.word.as_str(), "if" | "case" | "{" | "function"));
+    line.comment || line.open || value.ends_with('\\') || line.bare.contains("<<") || count('(') != count(')') || line.words.iter().any(opens)
 }
 
 /// Whether `words` hold a `cd`, `pushd` or `popd` (#1208), wherever: run
@@ -2416,6 +2713,14 @@ impl Moves {
     /// It may move the shell where the check can't follow (#1860).
     fn unseen(&self) -> bool {
         matches!(self, Moves::Unseen | Moves::CdUnseen(_))
+    }
+
+    /// The index of the word that moves it.
+    fn at(&self) -> Option<usize> {
+        match *self {
+            Moves::Cd(k) | Moves::Popd(k) | Moves::CdUnseen(k) => Some(k),
+            Moves::Stays | Moves::Unseen => None,
+        }
     }
 }
 
@@ -2543,6 +2848,233 @@ const RUNS_STRINGS: &[(&str, Takes)] = &[
 /// Why code run from a string asks (#1208, [`code_names_walker`]).
 const CODE_STRING_WHY: &str = "a program that runs a string as commands (eval, sh -c, env -S, an alias or function…) gets one that follows links, or names a word the check can't know beside a recursion or link-following flag";
 
+/// Programs whose words, and input, are text to them: a shell's name among
+/// those runs nothing (`echo … | grep sh`).
+const TEXT_TOOLS: &[&str] = &[
+    "cat", "echo", "printf", "grep", "egrep", "fgrep", "rg", "ag", "git", "ls", "sed", "awk", "head", "tail", "sort", "uniq", "wc", "tee", "tr", "cut",
+    "jq", "which", "type", "man", "touch", "rm", "mkdir", "cp", "mv", "ln", "chmod", "diff", "test", "[", "[[", "cd",
+];
+
+/// How many texts [`strings_run`] keeps of a line: past what one check reads
+/// (`chat_engine::MAX_NESTED_COMMANDS`).
+const MAX_STRINGS: usize = 256;
+
+/// The texts the commands of a line run as commands, and how: a shell's `-c`
+/// string and its input (a here-document, a here-string, what is piped into
+/// it, `<(…)`), the strings of the programs in [`RUNS_STRINGS`], a `trap`. The
+/// input of a group, or of the shell itself (`exec <<E`), goes to each shell
+/// in the line that has none of its own. What a command writes is known for
+/// `echo` and `printf`; any other is taken to pass on what it gets. `read`:
+/// what each `<(…)` runs, by segment.
+pub(crate) fn strings_run(words: &[CommandWord], starts: &[char], bodies: &[&HereText], read: &[(usize, String)]) -> Vec<Nested> {
+    let mut out = Vec::new();
+    written(words, starts, bodies, read, 0, &mut out);
+    out
+}
+
+/// [`strings_run`], into `out`: what the line writes. `depth`: how many
+/// strings and `$(…)` it is in.
+fn written(words: &[CommandWord], starts: &[char], bodies: &[&HereText], read: &[(usize, String)], depth: usize, out: &mut Vec<Nested>) -> Vec<String> {
+    let name = |w: &CommandWord| unescape(&w.pattern).rsplit('/').next().unwrap_or_default().to_string();
+    let shell = |w: &CommandWord| SHELLS.contains(&name(w).as_str()) || matches!(w.word.as_str(), "$BASH" | "${BASH}" | "$SHELL" | "${SHELL}" | "$0");
+    let closes = |argv: &[&CommandWord]| argv.first().is_some_and(|w| matches!(w.word.as_str(), "}" | "fi" | "done" | "esac"));
+    // What a command that writes `text` gives when its output is code.
+    let gives = |text: &str| -> Vec<String> {
+        let line = (depth < 4).then(|| crate::chat_engine::lex(text));
+        line.map(|l| written(&l.words, &l.starts, &l.bodies.iter().collect::<Vec<_>>(), &[], depth + 1, &mut Vec::new())).unwrap_or_default()
+    };
+    // Each command: its segment, its words, and its here-strings.
+    let mut commands: Vec<(usize, Vec<&CommandWord>, Vec<String>)> = Vec::new();
+    // What the commands wrote to a file, by the file's name.
+    let mut files: HashMap<String, Vec<String>> = HashMap::new();
+    for c in words.chunk_by(|a, b| a.segment == b.segment) {
+        let argv: Vec<&CommandWord> = c.iter().filter(|w| argument(w)).collect();
+        let strings: Vec<String> = c.iter().filter(|w| w.role == WordRole::Data && w.inline).map(|w| w.word.clone()).collect();
+        if !(argv.is_empty() && strings.is_empty()) {
+            commands.push((c[0].segment, argv, strings));
+        }
+    }
+    let mut texts: HashMap<usize, Vec<String>> = HashMap::new();
+    for b in bodies {
+        let text = if b.quoted { b.text.clone() } else { crate::chat_engine::unticked(&b.text.chars().collect::<Vec<_>>()) };
+        texts.entry(b.segment).or_default().push(text);
+    }
+    for (segment, _, strings) in &mut commands {
+        texts.entry(*segment).or_default().append(strings);
+    }
+    let own = |argv: &[&CommandWord]| !(argv.is_empty() || closes(argv) || (argv.len() == 1 && argv[0].word == "exec"));
+    let owners: HashSet<usize> = commands.iter().filter(|(_, argv, _)| own(argv)).map(|c| c.0).collect();
+    let mut loose: Vec<String> = Vec::new();
+    for segment in bodies.iter().map(|b| b.segment).chain(commands.iter().map(|c| c.0)).filter(|s| !owners.contains(s)) {
+        loose.extend(texts.remove(&segment).unwrap_or_default());
+    }
+    let mut targets: HashMap<usize, Vec<&CommandWord>> = HashMap::new();
+    words.iter().filter(|w| w.writes && w.role != WordRole::Data).for_each(|w| targets.entry(w.segment).or_default().push(w));
+    let (mut all, mut piped, mut before): (Vec<String>, Vec<String>, Option<(usize, bool)>) = Default::default();
+    for (segment, argv, _) in &commands {
+        // Past the bound the command nests more than any check reads.
+        if out.len() >= MAX_STRINGS {
+            break;
+        }
+        let segment = *segment;
+        let fed = starts.get(segment) == Some(&'|');
+        // After a group (`(…) | sh`), it gets what any command before it wrote.
+        if fed && before != Some((segment.wrapping_sub(1), false)) {
+            piped = all.clone();
+        } else if !fed {
+            piped.clear();
+        }
+        before = Some((segment, closes(argv)));
+        let mut code = |text: &str, how: Nests| {
+            if text.trim().is_empty() || out.len() >= MAX_STRINGS {
+                return;
+            }
+            // `eval "$(echo …)"` runs what the `echo` writes.
+            let t = text.trim();
+            let span = t.strip_prefix("$(").and_then(|t| t.strip_suffix(')')).or_else(|| t.strip_prefix('`').and_then(|t| t.strip_suffix('`')));
+            out.push(Nested { text: text.to_string(), segment, how });
+            out.extend(span.map(gives).unwrap_or_default().into_iter().map(|text| Nested { text, segment, how }));
+        };
+        let wrote = |file: &CommandWord| files.get(&name(file)).cloned().unwrap_or_default();
+        let joined = |ws: &[&CommandWord]| ws.iter().map(|w| w.word.as_str()).collect::<Vec<_>>().join(" ");
+        let start = argv.iter().position(|w| w.role == WordRole::Program);
+        let mut run = start.and_then(|p| unwrapped(argv, p));
+        // A program a variable names may be none: the word after it counts too.
+        while let Some(next) = run.filter(|&k| argv[k].unmodeled && !shell(argv[k])).and_then(|k| unwrapped(argv, k + 1)) {
+            run = Some(next);
+        }
+        let program = run.map(|k| name(argv[k])).unwrap_or_default();
+        let rest = run.map_or(&[][..], |k| &argv[k + 1..]);
+        let mut given = texts.get(&segment).cloned().unwrap_or_default();
+        given.extend(piped.iter().cloned());
+        if let Some(k) = argv.iter().position(|w| shell(w)) {
+            let own = &argv[k + 1..];
+            if let Some(f) = own.iter().position(|w| short_flag(&w.word, "c")) {
+                own.get(f + 1).into_iter().for_each(|w| code(&w.word, Nests::Apart));
+            } else if run == Some(k) || !TEXT_TOOLS.contains(&program.as_str()) {
+                if let Some(file) = script(own) {
+                    wrote(file).iter().for_each(|text| code(text, Nests::Script));
+                } else {
+                    let mut input: Vec<String> = read.iter().filter(|(s, _)| *s == segment).flat_map(|(_, text)| gives(text)).collect();
+                    input.extend(given.iter().cloned());
+                    if argv[k].stdin && !fed {
+                        // `bash < f`: a file the line may have written.
+                        input.extend(all.iter().cloned());
+                    }
+                    // It may be in a group that gets one (`… | (bash)`).
+                    if texts.get(&segment).is_none_or(Vec::is_empty) {
+                        input.extend(loose.iter().cloned());
+                    }
+                    if input.is_empty() {
+                        input = all.clone();
+                    }
+                    input.iter().for_each(|text| code(text, Nests::Given));
+                }
+            }
+        }
+        if let Some(k) = run.filter(|&k| argv[k].word.contains('/')) {
+            wrote(argv[k]).iter().for_each(|text| code(text, Nests::Script));
+        }
+        match program.as_str() {
+            "eval" => {
+                // `eval eval x` runs `x`.
+                let mut at = argv.len() - rest.len();
+                while let Some(next) = unwrapped(argv, at).filter(|&k| name(argv[k]) == "eval") {
+                    at = next + 1;
+                }
+                code(&joined(&argv[at..]), Nests::Here);
+            }
+            "trap" => rest.iter().find(|w| !w.word.starts_with('-')).into_iter().for_each(|w| code(&w.word, Nests::Later)),
+            "alias" => rest.iter().filter_map(|w| w.word.split_once('=')).for_each(|(_, value)| code(value, Nests::Later)),
+            "parallel" => code(&joined(rest), Nests::Apart),
+            "." | "source" => {
+                let input = read.iter().filter(|(s, _)| *s == segment).flat_map(|(_, text)| gives(text)).collect::<Vec<_>>();
+                let named = rest.iter().any(|w| w.unmodeled || crate::chat_engine::names_input(&w.word));
+                let file = rest.first().map(|w| wrote(w)).unwrap_or_default();
+                input.iter().chain(&file).chain(given.iter().filter(|_| named)).for_each(|text| code(text, Nests::Here));
+            }
+            _ => {}
+        }
+        // A flag's string (`env -S '…'`, `npm exec -c '…'`, `su -c '…'`).
+        for k in start.unwrap_or(argv.len())..run.map_or(argv.len(), |k| k + 1) {
+            let n = name(argv[k]);
+            let Some((_, Takes::With(short, long))) = RUNS_STRINGS.iter().find(|(p, _)| *p == n && !SHELLS.contains(p)) else { continue };
+            let after = &argv[k + 1..];
+            if let Some(f) = after.iter().position(|w| short_flag(&w.word, short) || long.iter().any(|l| long_option(&w.word, l, &[]).is_some())) {
+                let held = after[f].word.split_once('=').filter(|_| after[f].word.starts_with("--")).map_or("", |(_, v)| v);
+                code(&format!("{held} {}", joined(&after[f + 1..])), Nests::Apart);
+                // What follows it is in its string.
+                break;
+            }
+        }
+        match program.as_str() {
+            "echo" | "printf" => given = vec![said(&program, rest)],
+            _ => {}
+        }
+        if !given.is_empty() {
+            let tee = rest.iter().filter(|w| program == "tee" && !w.word.starts_with('-')).copied();
+            for w in targets.get(&segment).into_iter().flatten().copied().chain(tee) {
+                files.entry(name(w)).or_default().extend(given.iter().cloned());
+            }
+        }
+        all.extend(given.iter().cloned());
+        all.drain(..all.len().saturating_sub(MAX_STRINGS));
+        piped = given;
+    }
+    all
+}
+
+/// The script a shell given `args`, none of them `-c`, runs; `None` when it
+/// runs what it gets on its input, or may.
+fn script<'a>(args: &[&'a CommandWord]) -> Option<&'a CommandWord> {
+    let mut args = args.iter();
+    while let Some(w) = args.next() {
+        let t = w.word.as_str();
+        if short_flag(t, "s") {
+            return None;
+        } else if short_flag(&t.replace('+', "-"), "oO") || matches!(t, "--rcfile" | "--init-file") {
+            args.next();
+        } else if !t.starts_with(['-', '+']) {
+            return Some(*w).filter(|w| !w.unmodeled && !crate::chat_engine::names_input(t));
+        }
+    }
+    None
+}
+
+/// What `echo` or `printf` writes, given `args`.
+fn said(program: &str, args: &[&CommandWord]) -> String {
+    // Its escapes decoded (`\n`, `\x2e`), quotes aside.
+    let decoded = |t: &str| t.split('\'').map(|t| crate::chat_engine::ansi_c(&t.chars().collect::<Vec<_>>(), 0).0).collect::<Vec<_>>().join("'");
+    let mut args = args.iter().map(|w| w.word.as_str()).peekable();
+    let mut escapes = false;
+    while let Some(flag) = args.next_if(|w| program == "echo" && w.len() > 1 && w.starts_with('-') && w[1..].chars().all(|c| "neE".contains(c))) {
+        escapes |= flag.contains('e');
+    }
+    let mut text = String::new();
+    if program == "echo" {
+        text = args.collect::<Vec<_>>().join(" ");
+    } else if let Some(format) = args.next_if(|w| !w.starts_with("-v")).map(decoded) {
+        // The format goes over its words as long as there are any.
+        loop {
+            let (mut left, mut took) = (format.chars(), false);
+            while let Some(c) = left.next() {
+                if c != '%' {
+                    text.push(c);
+                } else if left.find(|c| c.is_ascii_alphabetic() || *c == '%') == Some('%') {
+                    text.push('%');
+                } else {
+                    text.push_str(args.next().unwrap_or_default());
+                    took = true;
+                }
+            }
+            if !took || args.peek().is_none() || text.len() > MAX_CODE_READ {
+                break;
+            }
+        }
+    }
+    if escapes { decoded(&text) } else { text }
+}
+
 /// Whether a line runs code from a string (#1208, [`RUNS_STRINGS`]) that
 /// asks ([`code_asks`]): the words after a program that takes one
 /// (`eval 'zip -r o.zip .'`, after `-c` in `sh -c '…'`, after `-S` in
@@ -2577,7 +3109,7 @@ fn code_in(line: &Lexed, depth: usize, read: &Cell<usize>) -> bool {
     // written there.
     let bodies = &line.bodies;
     let function = defines.is_match(&line.bare)
-        || bodies.iter().any(|b| defines.is_match(&crate::chat_engine::lex(b).bare))
+        || bodies.iter().any(|b| defines.is_match(&crate::chat_engine::lex(&b.text).bare))
         || words.iter().any(|w| w.role == WordRole::Program && name(w) == "function");
     if function && words_ask(words) {
         return true;
@@ -2622,14 +3154,16 @@ fn code_in(line: &Lexed, depth: usize, read: &Cell<usize>) -> bool {
             // shares their segment (a here-string, a here-document's first
             // line): that is no argument, so it can't take one back (#1874).
             let all: Vec<&CommandWord> = seg[k + 1..].iter().collect();
-            let args: Vec<&CommandWord> = all.iter().copied().filter(|w| w.role != WordRole::Data).collect();
+            let args: Vec<&CommandWord> = all.iter().copied().filter(|w| argument(w)).collect();
             if code(&args).is_some_and(&asks) || (args.len() < all.len() && code(&all).is_some_and(&asks)) {
                 return true;
             }
             // A shell reads its input, whatever runs it (`sudo bash`, `pnpm
             // exec bash`), and so does `source /dev/stdin`.
             let input = |a: &&CommandWord| unknown_word(a) || crate::chat_engine::names_input(&a.word);
-            fed |= (w.stdin || w.inline) && (SHELLS.contains(&n) || (matches!(n, "." | "source") && args.iter().any(input)));
+            // `xargs` keeps the input for itself (`… | xargs -I{} sh -c '…'`).
+            let kept = names[..k].iter().any(|n| n == "xargs") && args.iter().any(|w| short_flag(&w.word, "c"));
+            fed |= (w.stdin || w.inline) && !kept && (SHELLS.contains(&n) || (matches!(n, "." | "source") && args.iter().any(input)));
         }
         from = to;
     }
@@ -2640,7 +3174,7 @@ fn code_in(line: &Lexed, depth: usize, read: &Cell<usize>) -> bool {
     // it: a quote or a span one leaves open takes in nothing after it (#1874).
     let written = || words.chunk_by(|a, b| a.segment == b.segment).map(|c| joined(&c.iter().filter(|w| argument(w)).skip(1).collect::<Vec<_>>()));
     let given = || words.iter().filter(|w| if w.role == WordRole::Data { w.inline } else { w.word.contains(char::is_whitespace) }).map(|w| w.word.clone());
-    fed && (asks(input_lines(words, false)) || asks(input_lines(words, true)) || written().chain(given()).chain(bodies.iter().cloned()).any(asks))
+    fed && (asks(input_lines(words, false)) || asks(input_lines(words, true)) || written().chain(given()).chain(bodies.iter().map(|b| b.text.clone())).any(asks))
 }
 
 /// Whether code a program runs from a string asks (#1208): read as
@@ -2698,11 +3232,11 @@ fn input_lines(words: &[CommandWord], data: bool) -> String {
 }
 
 /// A word the check can't know (#1208): an expansion it doesn't model, a
-/// glob (but the test builtins `[` and `[[` as a program), or braces that
+/// glob (but the test builtins `[` and `[[`, also behind `if`), or braces that
 /// expand (`{zip,}`, `{a..b}`; a lone `{` or `}`, or `{}`, stays as written).
 fn unknown_word(w: &CommandWord) -> bool {
     let braces = || brace_expand(&w.pattern, MAX_BRACE_WORDS).is_none_or(|alts| alts.len() != 1 || alts[0] != w.pattern);
-    w.unmodeled || (has_glob(&w.pattern) && !(w.role == WordRole::Program && matches!(w.pattern.as_str(), "[" | "[["))) || braces()
+    w.unmodeled || (has_glob(&w.pattern) && !matches!(w.pattern.as_str(), "[" | "[[")) || braces()
 }
 
 /// Whether `w` is a recursion or link-following flag ([`WALK_FLAGS`]).
@@ -2727,6 +3261,7 @@ const WRAPPERS: &[(&str, &str, usize)] = &[
     ("command", "", 0),
     ("exec", "a", 0),
     ("builtin", "", 0),
+    ("coproc", "", 0),
     ("caffeinate", "wt", 0),
     ("stdbuf", "ioe", 0),
     ("watch", "n", 0),
@@ -2816,7 +3351,7 @@ fn blind_program(words: &[CommandWord]) -> bool {
     let mut from = 0;
     while from < words.len() {
         let to = (from..words.len()).find(|&k| words[k].segment != words[from].segment).unwrap_or(words.len());
-        let seg: Vec<&CommandWord> = words[from..to].iter().filter(|w| w.role != WordRole::Data).collect();
+        let seg: Vec<&CommandWord> = words[from..to].iter().filter(|w| argument(w)).collect();
         // The command it runs, wrappers unwrapped: its flags decide.
         let run = seg.iter().position(|w| w.role == WordRole::Program).and_then(|p| unwrapped(&seg, p));
         if run.is_some_and(|k| unknown_word(seg[k]) && seg[k + 1..].iter().any(|w| walk_flag(w))) {
@@ -2915,6 +3450,10 @@ const HERE_DOCS_DEEP: &str = "nests here-documents deeper than the check reads";
 /// ([`Lexed::open`]).
 const LEFT_OPEN: &str = "leaves a quote or an expansion open, so the check can't tell where its words end";
 
+/// Why a command that changes how its shell reads the next lines asks
+/// ([`rereads`]).
+const REREADS: &str = "changes how the shell reads what comes after it, so the check can't tell what runs";
+
 #[cfg(test)]
 thread_local! {
     /// Makes the command check panic on this thread (tests).
@@ -2930,7 +3469,7 @@ pub(crate) fn sub_agent(label: Option<&str>, reason: String) -> String {
 }
 
 /// Whether `w` is a word its command gets: neither its input nor where a
-/// redirection leads.
+/// redirection leads (a `>log` gives it no word, flag or not).
 fn argument(w: &CommandWord) -> bool {
     w.role != WordRole::Data && !w.redirect
 }
@@ -2965,7 +3504,7 @@ fn walking_segments(words: &[CommandWord]) -> Vec<bool> {
     // Each word unescaped, and as written (`--name=value` whole).
     let mut segment: Vec<(String, &str)> = Vec::new();
     for (i, w) in words.iter().enumerate() {
-        if w.role != WordRole::Data {
+        if argument(w) {
             segment.push((unescape(&w.pattern), w.word.as_str()));
         }
         if words.get(i + 1).is_some_and(|next| next.segment == w.segment) {
@@ -3121,7 +3660,7 @@ fn following_segments(words: &[CommandWord], walking: &[bool]) -> Vec<Follow> {
     let mut out = vec![Follow::default(); walking.len()];
     let mut seg: Vec<usize> = Vec::new();
     for (i, w) in words.iter().enumerate() {
-        if w.role != WordRole::Data {
+        if argument(w) {
             seg.push(i);
         }
         if words.get(i + 1).is_some_and(|next| next.segment == w.segment) {
@@ -3311,12 +3850,22 @@ fn escaped(path: &Path) -> String {
 /// Interpreters that run code given as a string after a flag (#1843): the
 /// name (a version after it counts: `python3.12`), its short flags and its
 /// long ones.
-const CODE_FLAGS: &[(&str, &str, &[&str])] = &[("python", "c", &[]), ("node", "ep", &["--eval", "--print"]), ("ruby", "e", &[]), ("perl", "eE", &[])];
+const CODE_FLAGS: &[(&str, &str, &[&str])] = &[
+    ("python", "c", &[]), ("node", "ep", &["--eval", "--print"]), ("ruby", "e", &[]), ("perl", "eE", &[]), ("php", "r", &[]),
+    ("bun", "ep", &["--eval", "--print"]), ("lua", "e", &[]), ("osascript", "e", &[]),
+];
+
+/// Programs that take code as a plain word (`sqlite3 a.db "attach '…'"`,
+/// `awk '…'`): any word of theirs with a space, a quote or a bracket is read
+/// as code. As [`code_strings`] names them, without a version.
+const CODE_WORDS: &[&str] = &["sqlite", "duckdb", "psql", "awk", "gawk", "sed"];
 
 /// Programs that run or open what they get on their input (#1843): its `..`
 /// paths are judged ([`code_strings`]). `cat > f <<EOF` and `tee` only
 /// write it down.
-const INPUT_READERS: &[&str] = &["python", "node", "ruby", "perl", "sh", "bash", "zsh", "dash", "ksh", "fish", "xargs"];
+const INPUT_READERS: &[&str] = &[
+    "python", "node", "ruby", "perl", "php", "bun", "lua", "osascript", "sqlite", "duckdb", "psql", "sh", "bash", "zsh", "dash", "ksh", "fish", "xargs",
+];
 
 /// Which of `words` is code an interpreter runs from a string, and where in
 /// the word ([`CommandWord::word`]) the code starts (#1843, [`CODE_FLAGS`]):
@@ -3341,11 +3890,15 @@ fn code_strings(words: &[CommandWord]) -> Vec<Option<usize>> {
     let mut from = 0;
     while from < words.len() {
         let to = (from..words.len()).find(|&k| words[k].segment != words[from].segment).unwrap_or(words.len());
-        let at: Vec<usize> = (from..to).filter(|&k| words[k].role != WordRole::Data).collect();
+        let at: Vec<usize> = (from..to).filter(|&k| argument(&words[k])).collect();
         let seg: Vec<&CommandWord> = at.iter().map(|&k| &words[k]).collect();
         let first = seg.iter().position(|w| w.role == WordRole::Program);
         let run = first.and_then(|p| unwrapped(&seg, p));
-        let reads = first.into_iter().chain(run).any(|p| INPUT_READERS.contains(&bare(seg[p]).as_str()));
+        // What a shell runs from its input is read as commands ([`strings_run`]).
+        let reads = first.into_iter().chain(run).any(|p| {
+            let name = bare(seg[p]);
+            INPUT_READERS.contains(&name.as_str()) && !(SHELLS.contains(&name.as_str()) && script(&seg[p + 1..]).is_none())
+        });
         let strings = (from..to).filter(|&k| words[k].role == WordRole::Data && words[k].inline);
         let here_string = strings.clone().next().is_some();
         if reads {
@@ -3355,6 +3908,10 @@ fn code_strings(words: &[CommandWord]) -> Vec<Option<usize>> {
             cmds.push((k, seg[0].inline && !here_string, reads, seg[0].stdin));
         }
         if let Some(p) = run {
+            if CODE_WORDS.contains(&bare(seg[p]).as_str()) {
+                let coded = |w: &CommandWord| w.word.contains(|c: char| c.is_whitespace() || "'\"({[".contains(c));
+                (p + 1..seg.len()).filter(|&j| coded(seg[j])).for_each(|j| out[at[j]] = Some(0));
+            }
             if let Some((_, short, long)) = CODE_FLAGS.iter().find(|(n, ..)| *n == bare(seg[p])) {
                 for (j, w) in seg.iter().enumerate().skip(p + 1) {
                     let typed = w.word.as_str();
@@ -3410,6 +3967,48 @@ fn attached_code(typed: &str, chars: &str) -> Option<usize> {
     let at = flags.find(|c: char| chars.contains(c))?;
     let n = 1 + at + 1;
     (flags[..at].chars().all(|c| c.is_ascii_alphabetic()) && n < typed.len()).then_some(n)
+}
+
+/// The literal relative targets of a line's `ln -s`, by word, each with where
+/// its link goes.
+fn links_from(words: &[CommandWord]) -> HashMap<usize, String> {
+    let mut out = HashMap::new();
+    let ln = |w: &CommandWord| w.word == "ln" || w.word.ends_with("/ln");
+    for p in (0..words.len()).filter(|&p| ln(&words[p]) && argument(&words[p])) {
+        let args: Vec<usize> = (p + 1..words.len()).take_while(|&k| words[k].segment == words[p].segment).filter(|&k| argument(&words[k])).collect();
+        let soft = args.iter().any(|&k| short_flag(&words[k].word, "s") || words[k].word == "--symbolic");
+        let named: Vec<usize> = args.into_iter().filter(|&k| !words[k].word.starts_with('-') && !words[k].unmodeled).collect();
+        if let (true, Some((&to, targets))) = (soft, named.split_last()) {
+            out.extend(targets.iter().filter(|&&k| !words[k].pattern.starts_with(['/', '~'])).map(|&k| (k, unescape(&words[to].pattern))));
+        }
+    }
+    out
+}
+
+/// Whether `code`, in any language, makes a link to a path it builds: only a
+/// quoted target can be read as one written there. Prose that says "symlink"
+/// calls nothing.
+fn links_built(code: &str) -> bool {
+    static MAKES: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let makes = MAKES.get_or_init(|| {
+        const CALLS: &str = r"\b(?:symlink(?:Sync|_to)?|linkSync|hardlink_to|link_to|ln_sf?|os\.link)(\s*\(\s*|\s+)";
+        regex::Regex::new(&format!(r#"{CALLS}(r?'[^'$#]*'\s*[,)]|r?"[^"$#]*"\s*[,)]|[$'"])?"#)).unwrap()
+    });
+    makes.captures_iter(code).any(|c| c.get(2).map_or(c[1].contains('('), |target| target.len() == 1))
+}
+
+/// The folder a `git` given `args` is told to run hooks from
+/// (`core.hooksPath`), none when it is only asked for, unset or turned off.
+fn hooks_path(args: &[&CommandWord]) -> Option<String> {
+    let is = |w: &str, key: &str| w.get(..key.len()).is_some_and(|k| k.eq_ignore_ascii_case(key));
+    let config = args.iter().any(|w| w.word == "config");
+    let value = args.windows(2).find_map(|p| match p {
+        [flag, set] if matches!(flag.word.as_str(), "-c" | "--config") && is(&set.word, "core.hooksPath=") => set.word.split_once('=').map(|(_, v)| v.to_string()),
+        [key, value] if config && key.word.eq_ignore_ascii_case("core.hooksPath") => Some(value.word.clone()),
+        _ => None,
+    });
+    let asks = |w: &&CommandWord| ["get", "unset", "--get", "--unset", "--list"].iter().any(|f| w.word == *f || (f.starts_with('-') && w.word.starts_with(f)));
+    value.filter(|v| !matches!(v.as_str(), "" | "/dev/null") && !v.starts_with("--") && !args.iter().any(asks))
 }
 
 /// The sensitive hit for a relative word that names a credentials location
@@ -3638,16 +4237,22 @@ pub fn resolve(path: &Path) -> Option<PathBuf> {
 
 fn resolve_at(path: &Path, depth: usize) -> Option<PathBuf> {
     let mut out = PathBuf::new();
+    // How many components of `out` follow one that isn't there, itself too:
+    // nothing under it is there either.
+    let mut missing = 0usize;
     for c in path.components() {
         match c {
             Component::Prefix(_) | Component::RootDir => out.push(c.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
                 out.pop();
+                missing = missing.saturating_sub(1);
             }
             Component::Normal(name) => {
                 out.push(name);
-                if let Ok(real) = std::fs::canonicalize(&out) {
+                if missing > 0 {
+                    missing += 1;
+                } else if let Ok(real) = std::fs::canonicalize(&out) {
                     out = real;
                 } else if let Ok(target) = std::fs::read_link(&out) {
                     if depth >= MAX_LINK_DEPTH {
@@ -3655,6 +4260,8 @@ fn resolve_at(path: &Path, depth: usize) -> Option<PathBuf> {
                     }
                     let base = out.parent().map(Path::to_path_buf).unwrap_or_default();
                     out = resolve_at(&base.join(target), depth + 1)?;
+                } else {
+                    missing = 1;
                 }
             }
         }
@@ -5183,6 +5790,9 @@ mod tests {
             // A newline after an operator ends nothing.
             "true || cd sub &&", "false &&\ncd sub;", "true ||\ncd sub;", "false && # why\n\ncd sub;", "false <<E &&\nx\nE\ncd sub;",
             "cd sub; cd \"$OLDPWD\";", "cd sub; cd ~- &&", "! cd none &&", "time ! cd none &&", "false && cd sub && (true);", "false && cd sub && case a in a) true;; esac;",
+            // One in a pipeline moves its own subshell, and one to `$PWD/x`
+            // leads there from each folder it may stand in.
+            "true | cd sub &&", "echo a | cd sub;", "true |\ncd sub;",
             // A `mkdir` that fails, isn't run, or has something in its way.
             "mkdir sub && cd sub;", "mkdir a/b && cd sub;", "npm ci; touch x; mkdir -p x; cd x;", "npm ci > x; mkdir x; cd x;", "npm ci; touch a; mkdir -p a/x; cd a;", "rm -r sub; mkdir sub/x; cd sub/x;",
             "false && mkdir x; mkdir y; cd x;", "npm ci && mkdir -p x; cd x;", "npm ci; mkdir -p x; rm -r x; cd x;", "npm ci; if false; then echo a; mkdir -p x; fi; cd x;", "npm ci; mkdir a/b; cd a/b;",
@@ -5195,6 +5805,7 @@ mod tests {
         for command in [
             "cd sub; for i in 1 2; do cat ../home/notes.txt; cd ..; done", "cd sub/deep; for i in 1 2 3; do cat ../home/notes.txt; cd ..; done",
             "cd sub/deep; for i in 1 2 3 4; do cat home/notes.txt; cd ..; done", "cd sub; if true; then for i in 1 2 3; do cat home/notes.txt; cd ..; done; fi",
+            "cd sub/deep; for i in 1 2 3 4; do cat home/notes.txt; cd none; cd ..; done", "for i in 1 2; do cat ../../home/notes.txt; cd \"$PWD/sub\"; done",
         ] {
             assert!(run(&reach, command).is_some(), "a loop's later turns: {command}");
         }
@@ -5205,6 +5816,8 @@ mod tests {
             "for d in sub plain; do cd $d; npm test; cd ..; done", "for d in sub plain; do (cd $d && npm test); done", "rm -rf dist; cd sub; cat ../a.txt", "cd sub/deep && cat ../a.txt",
             "npm ci; mkdir -p build; cd build; cmake ..", "npm ci; mkdir x; echo made; cd x; ls ..", "rm -r sub; mkdir -p sub; cd sub; cat ../a.txt", "npm ci; (mkdir -p x; cd x; ls ..)",
             "cd none &&\ncat ../a.txt", "npm ci && (cd sub && cat ../a.txt) && cat a.txt",
+            // What is over before a `cd` leaves the shell nowhere else.
+            "if [ -d sub ]; then echo a; fi; cd sub; cat ../a.txt", "for i in 1 2; do echo $i; done\ncd sub\ncat ../a.txt", "(cd plain; ls); cd sub; cat ../a.txt",
         ] {
             assert_eq!(run(&reach, command), None, "{command}");
         }
@@ -5226,12 +5839,242 @@ mod tests {
             "cd sub || cd plain; cat l/notes.txt", "cd sub && cd none; cat l/notes.txt", "cd sub && cd none || cat l/notes.txt", "cd sub && false && cd deep; cat l/notes.txt",
             "cd sub; cd ..; cd \"$OLDPWD\" && cat l/notes.txt", "cd sub; cd ..; cd ~-; cat l/notes.txt", "cd sub; X=$PWD; cd ..; cd \"$X\"; cat l/notes.txt",
             "cd plain; for i in 1 2 3; do cat l/notes.txt; cd ..; cd sub; done", "if cd sub; then if false; then cd deep; else cat l/notes.txt; fi; fi",
+            "cd none; cd \"$PWD/sub\"; cat l/notes.txt",
             "if cd sub; then if false; then cd ../plain; fi; cat l/notes.txt; fi",
         ] {
             assert!(run(&reach, command).is_some(), "{command}");
         }
         for command in ["cd sub && cd ../plain; cat l/notes.txt", "cd sub; cd ../plain && cat l/notes.txt", "(cd sub && cd ../plain); cat l/notes.txt"] {
             assert_eq!(run(&reach, command), None, "{command}");
+        }
+    }
+
+    /// A home with the Sketchbook in it, a folder in that, and its reach.
+    fn sketchbook() -> (tempfile::TempDir, Reach, PathBuf) {
+        let (d, _ws, home) = octopush_home();
+        let ws = home.join(crate::secret_places::SKETCHBOOK);
+        for dir in ["sub/deep", "web/src"] {
+            std::fs::create_dir_all(ws.join(dir)).unwrap();
+        }
+        std::fs::write(ws.join("a.txt"), "a").unwrap();
+        let reach = Reach::new(&ws, None, Some(&home));
+        (d, reach, ws)
+    }
+
+    /// What a command runs inside it (`$(…)`, a string, a text a shell gets, a
+    /// function's body) is judged from each folder the line that runs it may
+    /// stand in there, and no other.
+    #[test]
+    fn a_nested_command_is_judged_from_where_its_line_stands() {
+        let (_d, reach, ws) = sketchbook();
+        let deny = |command: &str, cwd: &Path| reach.command_card(None, command, Some(cwd), &[]).is_some_and(|c| c.sensitive && c.grant.is_none() && c.reason.contains(".octopush"));
+        let read = "cat ../settings.json";
+        for command in [
+            "cd none; READ", "cd sub; cd -; READ", "echo hi | cd sub && READ", "for i in 1 2; do cat settings.json; cd ..; done", "eval 'READ'", "command eval 'READ'", "eval eval 'READ'",
+            "eval 'cd ..'; cat settings.json", "eval 'cd ..; cat settings.json'", "bash <<'E'\nREAD\nE", "bash <<E\ncd sub\ncd ..\nREAD\nE", "cat <<'E' | bash\nREAD\nE", "{ bash; } <<E\nREAD\nE",
+            "echo 'READ' | sh", "echo 'READ' | sudo sh", "printf '%s\\n' 'READ' | pnpm exec bash", "bash <(echo 'READ')", ". <(echo 'READ')", "bash -c \"$(echo 'READ')\"", "$x eval 'READ'",
+            "cat <<'E' | (true; bash)\nREAD\nE", "bash +O extglob <<'E'\nREAD\nE", "trap 'READ' EXIT", "alias q='READ'; q", "env -S 'READ'", "cat > r.sh <<'E'; bash r.sh\nREAD\nE", "echo 'READ' > r.sh; sh ./r.sh", "bash -c 'eval \"READ\"'", "coproc bash <<< 'READ'",
+        ] {
+            let command = command.replace("READ", read);
+            assert!(deny(&command, &ws), "{command}");
+        }
+        for command in [
+            "cd ..; x=$(READ)", "cd .. && bash -c 'READ'", "cd ..; echo `READ`", "cd ..; bash <<'E'\nREAD\nE", "cd ..; diff <(READ) a.txt", "x=$(cd ..; READ)", "bash <<E\ncd ..\nREAD\nE",
+            "f() { READ; }; cd ..; f", "f() { bash -c 'READ'; }; cd ..; f", "trap 'READ' EXIT; cd ..", "alias q='READ'; cd ..; q", "cd ..; cat <<E\n$(READ)\nE",
+        ] {
+            let command = command.replace("READ", read);
+            assert!(deny(&command, &ws.join("sub")), "{command}");
+        }
+        for command in [
+            "cd sub && x=$(cat ../a.txt)", "cd sub; bash -c 'cat ../a.txt'", "cd sub; diff <(cat ../a.txt) ../a.txt", "bash <<'E'\ncd sub\ncat ../a.txt\ncd ..\nls\nE", "eval \"$(ssh-agent -s)\"; cd sub; cat ../a.txt",
+            "cd none && x=$(READ)", "echo 'READ'", "cat > n.md <<'E'\nREAD\nE", "echo 'READ' | grep sh", "bash r.sh <<< 'a'", "eval 'echo hi'; cd sub && cat ../a.txt",
+        ] {
+            let command = command.replace("READ", read);
+            assert_eq!(run(&reach, &command), None, "{command}");
+        }
+        // A path outside that isn't credentials: a string asks as the command
+        // in it does, and what a shell gets on its input as any text does.
+        let (_d, ws, home) = setup();
+        let reach = Reach::new(&ws, None, Some(&home));
+        for command in ["eval 'cat ../home/notes.txt'", "bash -c 'cat ../home/notes.txt'", "trap 'cat ../home/notes.txt' EXIT"] {
+            assert!(run(&reach, command).is_some_and(|c| !c.sensitive && c.reason.contains("~/notes.txt")), "{command}");
+        }
+        assert_eq!(run(&reach, "bash <<'E'\ncat ../home/notes.txt\nE"), None);
+    }
+
+    /// Past a cap, the card leads with Deny when the command names credentials
+    /// or may stand a few folders from them.
+    #[test]
+    fn a_command_past_a_cap_leads_with_deny_near_credentials() {
+        let cds: String = (0..MAX_PLACES + 6).map(|k| format!("cd d{k}; ")).collect();
+        let (_d, reach, _ws) = sketchbook();
+        let (_d2, ws, home) = setup();
+        let plain = Reach::new(&ws, None, Some(&home));
+        let capped = |reach: &Reach, command: &str| {
+            let c = run(reach, &format!("{cds}{command}")).unwrap_or_else(|| panic!("{command} asks"));
+            assert!(c.grant.is_none() && c.reason.starts_with("names more paths"), "{command}: {}", c.reason);
+            c.sensitive
+        };
+        for command in ["cat ~/.ssh/id_ed25519", "cat \"$X/.aws/credentials\"", "cat ../settings.json", "eval 'cat ../settings.json'"] {
+            assert!(capped(&reach, command), "{command}");
+        }
+        assert!(capped(&plain, "cat ../home/.ssh/id_ed25519") && capped(&plain, "tar czf o.tgz ../home"));
+        assert!(!capped(&plain, "cat a.txt") && !capped(&plain, "cat ../notes.txt") && !capped(&reach, "cat a.txt"));
+        // The same when it leaves a quote open.
+        assert!(run(&reach, "echo 'cat ../settings.json").is_some_and(|c| c.sensitive && c.reason == LEFT_OPEN));
+    }
+
+    /// A command that changes how its shell reads the lines after it asks,
+    /// with no grant.
+    #[test]
+    fn a_command_that_changes_how_the_shell_reads_asks() {
+        let (_d, ws, home) = setup();
+        let reach = Reach::new(&ws, None, Some(&home));
+        for command in [
+            "alias a='true #'", "alias a='true #'\na <<E\nls\nE", "command alias ll=ls b='echo \"'", "alias a='('", "alias a='cat <<E'", "alias a='if true'", "alias a='b \\'", "eval 'alias a=\"b #\"'",
+            "shopt -u interactive_comments", "shopt -qu interactive_comments; echo a # b", "set +o interactive-comments", "shopt -u \"$X\"",
+            "shopt -u extglob\ncat <<E\nls\nE", "shopt -s nullglob; cat <<E\nls\nE", "alias a=b\ncat > n.md <<'E'\nls\nE",
+        ] {
+            let c = run(&reach, command).unwrap_or_else(|| panic!("{command} asks"));
+            assert!(c.reason == REREADS && !c.sensitive && c.grant.is_none(), "{command}: {}", c.reason);
+            assert_eq!(reach.command_grant(command, None), None, "{command}");
+        }
+        assert!(run(&reach, "alias a='('\ncat <<E\ncat \"$X/.aws/credentials\"\nE").is_some_and(|c| c.sensitive));
+        for command in [
+            "alias ll='ls -la' gs='git status'; ll", "alias a='(cd web && ls)'", "alias c='curl http://localhost/#a'", "shopt -s globstar; ls src", "shopt -s interactive_comments", "shopt", "alias",
+            "set +o history; ls", "set -o pipefail; npm test", "cat <<E\nalias a='#'\nshopt -u extglob\nE",
+        ] {
+            assert_eq!(run(&reach, command), None, "{command}");
+        }
+    }
+
+    /// Code run from a string follows the links in the workspace, a link whose
+    /// target is only known at run time asks, and so does a folder Git is told
+    /// to run hooks from.
+    #[cfg(unix)]
+    #[test]
+    fn links_and_hooks_folders_are_followed_where_they_lead() {
+        use std::os::unix::fs::symlink;
+        let (_d, sketch, ws) = sketchbook();
+        let data = ws.parent().unwrap();
+        symlink(data, ws.join("up")).unwrap();
+        symlink(data.join("settings.json"), ws.join("sub/one")).unwrap();
+        let sensitive = |command: &str| run(&sketch, command).is_some_and(|c| c.sensitive);
+        for code in [
+            "python3 -c \"print(open('up/settings.json').read())\"", "python3 -c \"open('sub/one')\"", "python3 -c \"open('up/new.json', 'w')\"", "node -e \"require('fs').readFileSync('up/providers.json')\"",
+            "python3 - <<'E'\nopen('up/settings.json')\nE", "python3 -c \"import os; open(os.path.join(os.pardir, 'settings.json'))\"", "sqlite3 :memory: \"attach 'up/octopush.db' as o\"",
+            "sqlite3 :memory: \"attach '../octopush.db' as o\"", "sqlite3 a.db <<< '.read ../settings.json'", "awk 'BEGIN { while ((getline l < \"../settings.json\") > 0) print l }'", "php -r 'readfile(\"../settings.json\");'",
+            // Where a link it makes leads, it can't tell; and from the link's
+            // own folder when it is written out.
+            "ln -s \"$(dirname \"$PWD\")\" l", "ln -s \"${PWD%/*}\" l", "ln \"$X\" l", "ln -s ~- l", "python3 -c \"import os; os.symlink(os.pardir, 'l')\"", "node -e 'fs.symlinkSync(d, \"l\")'",
+            "cd sub/deep && ln -s .. ../../l",
+        ] {
+            assert!(sensitive(code), "{code}");
+        }
+        for command in ["python3 -c \"open('a.txt'); open('sub/a.txt')\"", "sqlite3 a.db 'select 1'", "docker run -v \"$PWD\":/app img", "ln -s a.txt b.txt", "ln -s \"$PWD/a.txt\" b.txt", "node -e 'fs.symlinkSync(\"a.txt\", \"l\")'"] {
+            assert_eq!(run(&sketch, command), None, "{command}");
+        }
+        let (_d, ws, home) = setup();
+        let reach = Reach::new(&ws, None, Some(&home));
+        for (command, why) in [
+            ("ln -s \"$X\" l", "only known while the command runs"), ("python3 - <<'E'\nPath('l').symlink_to(target)\nE", "only known while the command runs"),
+            ("git config core.hooksPath tools", "Git runs its hooks from it"), ("git config --global core.hookspath ./tools", "Git runs its hooks from it"), ("git -c core.hooksPath=tools commit", "Git runs its hooks from it"),
+        ] {
+            let c = run(&reach, command).unwrap_or_else(|| panic!("{command} asks"));
+            assert!(!c.sensitive && c.grant.is_none() && c.reason.contains(why), "{command}: {}", c.reason);
+        }
+        for command in [
+            "git config --get core.hooksPath", "git config --unset core.hooksPath", "git config core.hooksPath", "git -c core.hooksPath=/dev/null commit -m a", "git log -S core.hooksPath src", "git config user.name a",
+            "python3 - <<'E'\n# symlink the folder first\nos.stat(p, follow_symlinks=False)\nos.path.islink(p)\nE",
+        ] {
+            assert_eq!(run(&reach, command), None, "{command}");
+        }
+    }
+
+    /// Where a redirection leads is no word of its command: no flag of it,
+    /// nor its first word. What a pipe feeds may be on the next line.
+    #[cfg(unix)]
+    #[test]
+    fn a_redirections_target_is_no_word_of_its_command() {
+        let (_d, linked, clean, ..) = linked_and_plain();
+        for command in ["zip -r o.zip . >-y", "zip -r o.zip . 2>--symlinks", "tar >log czhf o.tgz .", "timeout >log 5 zip -r o.zip .", "diff -r . x >--no-dereference"] {
+            assert!(run(&linked, command).is_some_and(|c| c.sensitive), "{command}");
+            assert_eq!(run(&clean, command), None, "{command}");
+        }
+        assert_eq!(run(&linked, "zip -ry o.zip . >log"), None);
+        assert!(run(&linked, "cat <<'E' |\nzip -r o.zip .\nE\nbash").is_some());
+        assert_eq!(run(&linked, "ls | xargs -I{} sh -c 'echo {}; head -1 {}'"), None);
+    }
+
+    /// Ordinary commands of a coding agent run without a card, whichever kind
+    /// of workspace they run in: a project, the Sketchbook, a mission's
+    /// worktree.
+    #[test]
+    fn ordinary_commands_run_without_a_card_in_every_workspace() {
+        let (_d, ws, home) = setup();
+        let mission = home.join(".octopush/.octopus-worktrees/m1");
+        let sketch = home.join(crate::secret_places::SKETCHBOOK);
+        let commit = "git add -A && git commit -m \"$(cat <<'EOF'\nDon't drop the last token (it's a bug)\n\n- \"quoted\" names and `code` stay :)\nEOF\n)\"";
+        let commands = [
+            // Messages, with parens in their prose.
+            "git commit -m \"$(cat <<'EOF'\nGuard: read what follows a link (see git push)\n\nThe old check (it's gone) stopped at the first word, so /tmp/notes.txt (a file)\nwas read twice.\nEOF\n)\"",
+            "git commit -m \"$(cat <<'EOF'\nSteps to release:\n\n1) Run the tests\n2) Tag it, in /tmp/build\n3) Then git push origin main\nEOF\n)\" -m \"Co-Authored-By: X <x@example.com>\"",
+            "git commit -m \"$(cat <<'EOF'\n## What's new (0.4)\n\n- It's faster (see #12), and doesn't leak (see #13)\n- \"Allow once\" (the button) stays :)\n\n## Test plan\n\n- [ ] `npm test` (it's quick), then git push\nEOF\n)\" && git status",
+            "MSG=$(cat <<'EOF'\nFix the build (see git push)\n\nIt doesn't write /tmp/cache any more (it's gone), nor \"~/notes\" (a folder).\nEOF\n)\ngit commit -m \"$MSG\"",
+            "MSG=$(cat <<EOF\nBump to $(node -p \"require('./package.json').version\") (see CHANGELOG)\n\nDon't tag by hand (git push does it).\nEOF\n)\ngit commit -m \"$MSG\"",
+            "git tag -a v1 -m \"$(printf 'Notes (%s)\\n' \"it's done\"; cat <<'EOF'\nDon't miss it (see README). It's all there (and more), in /tmp/docs.\nEOF\n)\"",
+            "url=$(printf '%s' \"$(git remote get-url origin)\" 'a (b)'; cat <<'EOF'\nDon't miss it (see git push). It's all there (and more), in /tmp/docs.\nEOF\n)", "out=$(python3 - \"$f\" <<'EOF'\nimport json, sys\nd = json.load(open(sys.argv[1]))\nprint(d[\"name\"], f\"({d['version']})\", ':)')\nEOF\n)",
+            // Git.
+            "git status && git diff --stat", "git log --oneline -20 | cat", commit, "branch=$(git rev-parse --abbrev-ref HEAD); echo \"$branch\"", "git checkout -b \"feature/$(date +%Y%m%d)\"",
+            "git diff --name-only origin/main...HEAD | xargs grep -ln \"TODO\"", "git ls-files | grep -E '\\.(ts|tsx)$' | wc -l", "git config user.name \"Sample Person\"", "git -c core.editor=true rebase --continue",
+            "if ! git diff --quiet; then git add -A; git commit -m \"wip\"; fi", "for f in $(git diff --name-only); do npx prettier --write \"$f\"; done", "git log --format='%h %s' -10 | while read -r h s; do echo \"$h: $s\"; done",
+            "git show HEAD:src/index.ts | sed -n '1,40p'", "comm -23 <(git branch | sort) <(git branch --merged | sort)", "cd web && git diff -- ../src | head",
+            // npm, cargo, python, node.
+            "cd web && npm install && npm test", "(cd web && npm run lint) && npm test", "npm ci && npm run typecheck 2>&1 | tail -20", "npm test 2>&1 | grep -E \"(FAIL|PASS)\" | head -40", "npm run dev > dev.log 2>&1 &",
+            "cargo test --manifest-path Cargo.toml -- --nocapture 2>&1 | tail -50", "RUST_BACKTRACE=1 cargo test my_test -- --exact", "python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt",
+            "python3 -c \"import json; print(json.load(open('package.json'))['version'])\"", "cd web && python3 -c \"print(open('../a.txt').read())\"", "VERSION=$(node -p \"require('./package.json').version\") && echo \"v$VERSION\"",
+            "python3 - <<'EOF'\nimport os\nfor root, dirs, files in os.walk('.', followlinks=False):\n    print(root, {\"it's\": [1 << 2]})\nEOF", "node -e 'const fs = require(\"fs\"); fs.writeFileSync(\"out.json\", JSON.stringify({a: 1}, null, 2))'",
+            // find, grep, sed, awk, pipes.
+            "find . -name \"*.test.ts\" -not -path \"./node_modules/*\" | xargs grep -l \"describe\"", "find src -type f -name '*.ts' -exec wc -l {} + | sort -n | tail", "find src -name '*.ts' | xargs -I{} sh -c 'echo {}; head -1 {}'",
+            "grep -rEn \"fn (main|run)\\(\" src --include='*.rs' | cut -d: -f1 | sort -u", "rg -n \"useEffect\" src web/src", "sed -n '1,80p' src/index.ts", "sed -i '' -e 's/foo/bar/g' src/index.ts", "sed -E 's/([a-z]+)-([a-z]+)/\\2-\\1/' a.txt",
+            "awk -F, '{print $1,$2}' data.csv | sort | uniq -c", "awk 'NR>1 { sum += $2 } END { print sum / NR }' data.csv", "diff <(sort a.txt) <(sort src/a.txt)", "cat a.txt |\n  sort |\n  uniq -c", "echo \"run ../x\" | grep sh",
+            // Tests and loops (#1960).
+            "if [ ! -f .env ]; then cp .env.example .env; fi", "if [ -r a.txt ]; then cat a.txt; fi", "if [ -L a.txt ] || [ -h a.txt ]; then echo link; fi", "if [ -f a.txt -a -r a.txt ]; then echo both; fi",
+            "if [[ \"$1\" == \"-a\" ]]; then echo all; fi", "while [ ! -r a.txt ]; do sleep 1; done", "until [ -r a.txt ]; do sleep 1; done; cat a.txt", "! [ -r a.txt ] && echo no", "[[ -r README.md && $(wc -l < README.md) -gt 1 ]] && head -5 README.md",
+            "if [ -d web ]; then echo web; fi; cd web; cat ../a.txt", "if [ -d web ]; then (cd web && npm ci); fi\ncd web && cat ../a.txt", "for f in src/*.ts; do echo \"$f\"; done\ncd web\ncat ../a.txt", "cd web; if [ -f ../a.txt ]; then cat ../a.txt; fi",
+            "for d in web lib; do (cd \"$d\" && npm test); done", "for i in $(seq 1 5); do curl -s localhost:3000/health && break; sleep 1; done", "ls src | while read -r f; do echo \"src/$f\"; done", "cd web && while read -r l; do echo \"$l\"; done < ../a.txt",
+            "case \"$1\" in start) npm start ;; stop) echo \"it's stopping\" ;; esac",
+            // Here-documents, and what a shell reads.
+            "cat > notes.md <<'EOF'\n# Notes\nIt's here (and \"there\"), `code` too. See ../docs and $(pwd).\nEOF", "cat <<EOF > config.json\n{\"path\": \"$PWD/dist\", \"date\": \"$(date)\"}\nEOF",
+            "cat > run.sh <<'EOF'\n#!/usr/bin/env bash\nset -euo pipefail\nnpm test\nEOF\nchmod +x run.sh && ./run.sh", "cat <<'EOF' | grep -v '^#' > list.txt\n# one\ntwo\nEOF",
+            "bash <<'EOF'\nset -e\nif [ -d web ]; then\n  cd web\n  npm ci\n  cat ../a.txt\n  cd ..\nfi\ngit status\nEOF", "bash -c 'cd web && npm test && cat ../a.txt'", "cd web && x=$(cat ../a.txt) && echo \"$x\"", "cd web && bash -c 'cat ../package.json'",
+            "eval \"$(ssh-agent -s)\"; cd web; cat ../a.txt", "eval 'echo hi && ls src'", "alias ll='ls -la'; ll src", "trap 'rm -f out.log' EXIT; npm test > out.log", "log() { echo \"[$(date +%T)] $*\"; }; log start; cd web; npm test; log done",
+            // The rest of a day.
+            "mkdir -p build && cd build && cmake .. && make -j4", "npm ci; mkdir -p build; cd build; cmake ..", "cd \"$(git rev-parse --show-toplevel)\"; cat src/index.ts", "ln -s web/package.json link.json", "docker run --rm -v \"$PWD\":/app node:22 npm test",
+            "sqlite3 dev.db \"select name from sqlite_master where type = 'table'\"", "shopt -s nullglob; for f in *.md; do echo \"$f\"; done", "echo \"it's done\" # that's all",
+        ];
+        assert!(commands.len() >= 60);
+        for root in [&ws, &sketch, &mission] {
+            for dir in ["web/src", "src", "lib"] {
+                std::fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            for f in ["a.txt", "package.json", "src/index.ts", ".env.example"] {
+                std::fs::write(root.join(f), "a").unwrap();
+            }
+            let reach = Reach::new(root, Some(&ws), Some(&home));
+            for command in commands {
+                assert_eq!(run(&reach, command), None, "{}: {command}", root.display());
+                assert_eq!(crate::chat_engine::dangerous_command(command), None, "{command}");
+            }
+            // The command check matches its words in prose too, whatever is
+            // around them; the path check has nothing to add.
+            for message in ["Clean up (never rm -rf dist)\n\nIt's safer (see git push).", "1) Don't rm -rf dist\n2) Then git push (it's done)", "# It's the cache (rm -rf it)\n\na) keep it b) don't"] {
+                for command in [format!("git commit -m \"$(cat <<'EOF'\n{message}\nEOF\n)\""), format!("MSG=$(cat <<'EOF'\n{message}\nEOF\n)\ngit commit -m \"$MSG\"")] {
+                    assert_eq!(run(&reach, &command), None, "{}: {command}", root.display());
+                    assert_eq!(crate::chat_engine::dangerous_command(&command), Some("recursive force delete (rm)"), "{command}");
+                    assert_eq!(crate::permissions::remote_effect(&command), None, "{command}");
+                }
+            }
         }
     }
 
@@ -5449,7 +6292,7 @@ mod tests {
         /// here-documents that follow it.
         fn runs(&mut self, depth: usize) -> (String, String) {
             const LEAVES: &[&str] = &[
-                "zip -r o.zip sub", "zip -r o.zip sub", "zip -r o.zip .", "zip -ry o.zip sub", "cd sub", "cd plain", "cd none", "cd -", "cd ..", "(cd sub)", "pushd sub", "true", "false",
+                "zip -r o.zip sub", "zip -r o.zip sub", "zip -r o.zip .", "zip -ry o.zip sub", "cd sub", "cd plain", "cd none", "cd -", "cd ..", "(cd sub)", "pushd sub", "true", "false", "zip -r o.zip sub >-y", "true | cd sub",
                 "! cd none", "cd $OLDPWD", "((x=1<<2))", "a[1<<2]=x", "a=([1<<2]=x)", "echo $((1<<2))", "echo hi # it's `", "echo 'a (b'",
             ];
             const TEXTS: &[&str] = &["It's done", "it's `a` (b", "c) d", "say \"hi\"", "x \\", "a ` b", "zip -r o.zip sub", "E2"];
