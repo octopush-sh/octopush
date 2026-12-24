@@ -278,7 +278,7 @@ Current anchors:
 | `settings-readiness-card` · `settings-readiness-again` · `settings-readiness-checked` | Settings › General: the Readiness card · its "Check again" ("Run the check" before the first run) · the "Checked 2m ago" meta (once a check answered) | `settings/ReadinessCard.tsx` |
 | `settings-readiness-disk` | Settings › General, Readiness card: the Disk space row | `settings/ReadinessCard.tsx` |
 | `settings-readiness-codex` | Settings › General, Readiness card: the Codex CLI row (only when a saved crew or Routine has a Codex CLI stage) | `settings/ReadinessCard.tsx` |
-| `settings-readiness-claude-note` | Settings › General, Readiness card: the Claude Code row's sage "Recommended: Claude Code 2.1.340…" note listing each missing fix (only below 2.1.340, to anyone on an older Claude Code; the ExitWorktree fix only while a Run-mode session runs Claude Code) | `settings/ReadinessCard.tsx` |
+| `settings-readiness-claude-note` | Settings › General, Readiness card: the Claude Code row's sage "Recommended: Claude Code 2.1.352…" note listing each missing fix (only below 2.1.352, to anyone on an older Claude Code; the ExitWorktree fix only while a Run-mode session runs Claude Code) | `settings/ReadinessCard.tsx` |
 | `settings-readiness-home-instructions` | Settings › General, Readiness card: the Claude Code row's sage "Claude Code 2.1.347+ skips ~/.claude/CLAUDE.md because CLAUDE_CONFIG_DIR points at …" notice (only under the same condition as the launcher's line, whatever the crews) | `settings/ReadinessCard.tsx` |
 | `settings-readiness-models` | Settings › General, Readiness card: the Crew models row (only while a saved crew or Routine uses a model within 30 days of its retirement, or past it) | `settings/ReadinessCard.tsx` |
 | `settings-readiness-repo-hooks` | Settings › General, Readiness card: the first Repo hooks row (one per open project, or project of a Routine, whose hooks aren't approved; only while one is) | `settings/ReadinessCard.tsx` |
@@ -326,6 +326,7 @@ Current anchors:
 | `companion-export-provenance` | Direct Companion, current run: "Export provenance" (only on a settled run whose stages made a commit) | `CompanionCurrentRun.tsx` |
 | `usage-headline` | Settings › Usage: the headline stats row (Cost · Per active day · Last 24 hours · Cache hit), also while the ledger is read | `settings/UsagePane.tsx` |
 | `usage-claude-plan` | Settings › Usage: the Claude plan card (only once a Claude-plan stage reported) | `settings/ClaudePlanCard.tsx` |
+| `usage-source-estimated` | Settings › Usage, Where it went: the `≈ $2.50` cost of a source whose spend includes replies that ended early (stopped, or broke off), its tooltip saying how many (only on such a source; a tour finds the first) | `settings/UsagePane.tsx` |
 | `usage-managed-pricing` | Settings › Usage, under the headline: "Your organization set Claude Code's rates on this Mac (…)" (only while managed Claude Code settings carry a `modelPricing` table) | `settings/ManagedPricingNote.tsx` via `settings/UsagePane.tsx` |
 | `fleet-chip` | Window bar, right track: the fleet chip (`2 needs you` · `1 in flight` · `✓ 3 done`; only while the board has something) | `RunsTray.tsx` |
 | `mission-control-away` | Mission Control header: "While you were away" line | `MissionControl.tsx` |

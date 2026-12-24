@@ -17,6 +17,7 @@
 //! | `Total cost:` PTY tail | `token_engine::scan_pty_output` (via `agent_adapter`) |
 //! | `SKILL.md` / `.claude/agents/*.md` frontmatter (incl. `effort:`, and the 64 KB a project's may be) | `skills`, `skills::agents`, `repo_hooks::read` |
 //! | skill shell commands (`` !`…` ``, ```` ```! ````) and `disableSkillShellExecution` | `repo_hooks::parse_skill_shell`, `cli_runner::disable_skill_shell` |
+//! | `worktree.baseRef` in a stage's `--settings` (subagent worktrees) | `cli_runner::CLAUDE_STAGE_SETTINGS`, `cli_runner::CLAUDE_SANDBOXED_STAGE_SETTINGS` |
 //! | `claude mcp add octopush …` argv | `mcp_setup` |
 //! | `Notification` / `Stop` / `StopFailure` / `Interrupt` hook stdin payloads | `agent_adapter::parse_hook_event`, `claude_hooks::record_hook` |
 //! | `claude auth status --json` (`loggedIn`, `loginExpiresAt`) | `agent_adapter::parse_claude_auth_status`, `agent_adapter::parse_claude_logged_in` |
@@ -718,15 +719,63 @@ fn otel_api_request_events_yield_the_usage_of_each_request() {
     let fx = rec.label(OTEL_LOGS_REL);
     let body = rec.text(OTEL_LOGS_REL);
     let events = crate::otel_receiver::parse_logs(body.as_bytes()).unwrap_or_else(|e| panic!("[{fx}] {e:?}"));
-    let ids: Vec<&str> = events.iter().map(|e| e.request_id.as_str()).collect();
-    assert_eq!(ids, ["req_011SAMPLE0000000000000001", "req_011SAMPLE0000000000000002", "req_011SAMPLE0000000000000003"], "[{fx}]");
+    let ids: Vec<Option<&str>> = events.iter().map(|e| e.request_id.as_deref()).collect();
+    assert_eq!(
+        ids,
+        [Some("req_011SAMPLE0000000000000001"), Some("req_011SAMPLE0000000000000002"), Some("req_011SAMPLE0000000000000003")],
+        "[{fx}]"
+    );
     for e in &events {
         assert_eq!(e.session_id.as_deref(), Some("5f0c2a8e-0000-4000-8000-000000000001"), "[{fx}] session.id");
         assert_eq!(e.terminal_id, None, "[{fx}] the terminal comes from the request's headers, never the payload");
-        assert!(e.ts_utc.is_some(), "[{fx}] {} has a time", e.request_id);
+        assert!(e.ts_utc.is_some(), "[{fx}] {:?} has a time", e.request_id);
+        assert!(!e.ended_early, "[{fx}] before 2.1.349 no event says it ended early");
     }
     assert_eq!((events[0].cache_creation_tokens, events[0].cache_creation_1h_tokens), (2500, 2000), "[{fx}] cache writes");
     assert_eq!(events[1].speed.as_deref(), Some("fast"), "[{fx}] speed");
+}
+
+/// The first release whose `api_request` carries `canonical_model` that we
+/// have a recording of (the changelog adds it in 2.1.345).
+const CANONICAL_MODEL_VERSION: &str = "2.1.358";
+
+#[test]
+fn otel_api_request_names_the_model_as_given_and_its_provider_neutral_name() {
+    // Recorded (see the 2.1.358 README): `--model gateway/claude-sonnet-5-5`.
+    let rec = synthesized(CANONICAL_MODEL_VERSION);
+    let fx = rec.label(OTEL_LOGS_REL);
+    let body = rec.text(OTEL_LOGS_REL);
+    let events = crate::otel_receiver::parse_logs(body.as_bytes()).unwrap_or_else(|e| panic!("[{fx}] {e:?}"));
+    assert_eq!(events.len(), 1, "[{fx}]");
+    assert_eq!(events[0].model, "gateway/claude-sonnet-5-5", "[{fx}] model, as given");
+    assert_eq!(events[0].canonical_model.as_deref(), Some("claude-sonnet-5-5"), "[{fx}] canonical_model");
+    assert_eq!((events[0].input_tokens, events[0].output_tokens), (12, 3), "[{fx}] token counts as intValue numbers");
+}
+
+const OTEL_TRIES_REL: &str = "otel/logs-api-request-tries.json";
+
+#[test]
+fn otel_api_request_events_of_2_1_349_carry_every_try_and_replies_that_ended_early() {
+    // Synthetic (see the 2.1.349 README): three tries of one request, a reply
+    // stopped before its headers (a client request id, no request id) and one
+    // with neither id.
+    let rec = synthesized("2.1.349");
+    let fx = rec.label(OTEL_TRIES_REL);
+    let body = rec.text(OTEL_TRIES_REL);
+    let events = crate::otel_receiver::parse_logs(body.as_bytes()).unwrap_or_else(|e| panic!("[{fx}] {e:?}"));
+    let keys: Vec<(Option<&str>, Option<&str>, bool)> =
+        events.iter().map(|e| (e.request_id.as_deref(), e.client_request_id.as_deref(), e.ended_early)).collect();
+    assert_eq!(
+        keys,
+        [
+            (Some("req_011SAMPLE0000000000000011"), Some("7d1f4b9e-0000-4000-8000-00000000c001"), true),
+            (Some("req_011SAMPLE0000000000000012"), Some("7d1f4b9e-0000-4000-8000-00000000c002"), true),
+            (Some("req_011SAMPLE0000000000000013"), Some("7d1f4b9e-0000-4000-8000-00000000c003"), false),
+            (None, Some("7d1f4b9e-0000-4000-8000-00000000c004"), true),
+            (None, None, true),
+        ],
+        "[{fx}] each try its own event; request_status cancelled or failed marks an early end"
+    );
 }
 
 const SKILL_SHELL_OFF_SKILL_REL: &str = "skills/deploy-check/SKILL.md";
@@ -1035,6 +1084,229 @@ fn stream_json_worktree_path_refusals_name_the_fix_on_an_older_cli() {
         .any(|(v, why, _)| *v == CLAUDE_WORKTREE_PATH_REFUSAL_FIX && why.contains("tests/eval")));
 }
 
+/// Synthetic fixtures (see the 2.1.351 README) of the release before Claude
+/// Code 2.1.352, whose `result` could hold only the end of the answer (#1766).
+const FULL_RESULT_VERSION: &str = "2.1.351";
+
+const FIXTURE_PLAN: &str =
+    "## Plan\n\n1. Give the cache a size limit in `src/cache.ts`.\n2. Evict the oldest entry when it is full.";
+
+/// A fixture's result line, and the final answer its stream carried, as the
+/// live run reads them (`FinalAnswerWatch` on every event).
+fn result_and_answer(fixture: &str, events: &[Value]) -> (String, String) {
+    let mut watch = crate::orchestrator::cli_runner::FinalAnswerWatch::default();
+    for e in events {
+        watch.observe(e);
+    }
+    (serde_json::to_string(result_event(fixture, events)).unwrap(), watch.answer())
+}
+
+#[test]
+fn stream_json_result_holding_only_the_end_of_the_answer_is_rebuilt_from_the_stream() {
+    use crate::orchestrator::cli_runner::{full_answer_result, CLAUDE_FULL_RESULT_FIX, FULL_ANSWER_KEPT};
+    let rec = synthesized(FULL_RESULT_VERSION);
+    let last = "3. Add a test that fills the cache past its limit.";
+    for (rel, broken, full) in [
+        // Two text blocks around a thinking block: `result` kept the second.
+        ("stream-json/result-suffix.jsonl", last, format!("{FIXTURE_PLAN}\n\n{last}")),
+        // The reply ends in thinking: `result` is empty.
+        ("stream-json/result-empty-after-thinking.jsonl", "", FIXTURE_PLAN.to_string()),
+    ] {
+        let fx = rec.label(rel);
+        let events = rec.jsonl(rel);
+        check_stream_shape(&fx, &events);
+        let (line, answer) = result_and_answer(&fx, &events);
+        let raw = parse_cli_result(&line, true, ArtifactKind::Plan, "").unwrap();
+        assert_eq!(raw.artifact.text, broken, "[{fx}] the result the next stage would read");
+        // The text before the stage's tool call is not part of the answer.
+        assert_eq!(answer, full, "[{fx}]");
+        let rebuilt = full_answer_result(&line, &answer).unwrap_or_else(|| panic!("[{fx}] the answer wasn't rebuilt"));
+        let out = parse_cli_result(&rebuilt, true, ArtifactKind::Plan, "").unwrap();
+        assert_eq!(out.status, StageStatus::Done, "[{fx}] {:?}", out.error);
+        assert_eq!(out.artifact.text, full, "[{fx}]");
+        // Only the text changes: the session, spend and usage are the result's.
+        assert_eq!((out.session_id, out.cost_usd, out.output_tokens), (raw.session_id, raw.cost_usd, raw.output_tokens), "[{fx}]");
+    }
+    assert!(FULL_ANSWER_KEPT.contains(CLAUDE_FULL_RESULT_FIX));
+    // The fix is also the one Readiness recommends, with both of its reasons.
+    let rows: Vec<&str> = crate::agent_adapter::CLAUDE_RECOMMENDED_FIXES
+        .iter()
+        .filter(|(v, _, _)| *v == CLAUDE_FULL_RESULT_FIX)
+        .map(|(_, why, _)| *why)
+        .collect();
+    assert!(rows.iter().any(|w| w.contains("only the end of Claude's answer")), "{rows:?}");
+    assert!(rows.iter().any(|w| w.contains("resumed") && w.contains("earlier conversation")), "{rows:?}");
+}
+
+#[test]
+fn stream_json_whole_result_is_kept_as_it_is() {
+    use crate::orchestrator::cli_runner::full_answer_result;
+    let rec = synthesized(FULL_RESULT_VERSION);
+    let rel = "stream-json/result-whole.jsonl";
+    let fx = rec.label(rel);
+    let events = rec.jsonl(rel);
+    check_stream_shape(&fx, &events);
+    let (line, answer) = result_and_answer(&fx, &events);
+    assert_eq!(answer, FIXTURE_PLAN, "[{fx}]");
+    assert_eq!(full_answer_result(&line, &answer), None, "[{fx}] an equal result is kept");
+    assert_eq!(parse_cli_result(&line, true, ArtifactKind::Plan, "").unwrap().artifact.text, FIXTURE_PLAN, "[{fx}]");
+
+    // Never the streamed text when `result` is longer or differs otherwise.
+    let with = |result: &str| {
+        let mut r: Value = serde_json::from_str(&line).unwrap();
+        r["result"] = Value::String(result.into());
+        r.to_string()
+    };
+    let longer = format!("{FIXTURE_PLAN}\n\n3. One more step.");
+    assert_eq!(full_answer_result(&with(&longer), &answer), None, "[{fx}] longer");
+    assert_eq!(full_answer_result(&with("Something else entirely."), &answer), None, "[{fx}] differs");
+    assert_eq!(full_answer_result(&with("1. Give the cache"), &answer), None, "[{fx}] a prefix, not a suffix");
+    // A suffix is rebuilt; an error result never is, nor one with no answer streamed.
+    assert!(full_answer_result(&with("2. Evict the oldest entry when it is full."), &answer).is_some(), "[{fx}]");
+    let mut failed: Value = serde_json::from_str(&with("")).unwrap();
+    failed["is_error"] = Value::Bool(true);
+    failed["subtype"] = Value::String("error_during_execution".into());
+    assert_eq!(full_answer_result(&failed.to_string(), &answer), None, "[{fx}] an error");
+    assert_eq!(full_answer_result(&with(""), ""), None, "[{fx}] nothing streamed");
+}
+
+#[test]
+fn final_answer_is_the_stage_s_own_text_after_its_last_tool_call() {
+    use crate::orchestrator::cli_runner::{full_answer_result, FinalAnswerWatch};
+    let assistant = |id: &str, content: Value| {
+        serde_json::json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": id, "model": "claude-sonnet-5-5", "content": content}})
+    };
+    let mut w = FinalAnswerWatch::default();
+    w.observe(&assistant("m1", serde_json::json!([{"type": "text", "text": "Before the call."}])));
+    w.observe(&assistant("m1", serde_json::json!([{"type": "tool_use", "id": "t1", "name": "Task", "input": {}}])));
+    assert_eq!(w.answer(), "", "a tool call ends what came before");
+    // A sub-agent's words, and Claude Code's own error message, are not the stage's answer.
+    let mut sub = assistant("s1", serde_json::json!([{"type": "text", "text": "Sub-agent words."}]));
+    sub["parent_tool_use_id"] = Value::String("t1".into());
+    w.observe(&sub);
+    w.observe(&serde_json::json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": "e1", "model": "<synthetic>", "content": [{"type": "text", "text": "API Error"}]}}));
+    assert_eq!(w.answer(), "");
+    w.observe(&assistant("m2", serde_json::json!([{"type": "text", "text": "Half an answer."}])));
+    w.observe(&serde_json::json!({"type": "user", "parent_tool_use_id": null, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "done"}]}}));
+    assert_eq!(w.answer(), "", "a tool result ends what came before");
+    w.observe(&assistant("m3", serde_json::json!([{"type": "text", "text": "First part."}])));
+    // The same block sent again with its message counts once.
+    w.observe(&assistant("m3", serde_json::json!([{"type": "text", "text": "First part."}, {"type": "thinking", "thinking": ""}])));
+    w.observe(&assistant("m3", serde_json::json!([{"type": "text", "text": "Second part."}])));
+    assert_eq!(w.answer(), "First part.\n\nSecond part.");
+
+    // A user turn with no tool result (a blocking Stop hook, a background
+    // task's notice) gets a reply of its own: `result` is that reply alone.
+    let mut w = FinalAnswerWatch::default();
+    w.observe(&assistant("m1", serde_json::json!([{"type": "text", "text": "Reply A."}])));
+    w.observe(&serde_json::json!({"type": "user", "parent_tool_use_id": null, "message": {"role": "user", "content": "Keep going."}}));
+    assert_eq!(w.answer(), "", "a new user turn ends what came before");
+    w.observe(&assistant("m2", serde_json::json!([{"type": "text", "text": "Reply A."}])));
+    w.observe(&serde_json::json!({"type": "user", "parent_tool_use_id": null, "message": {"role": "user", "content": [{"type": "text", "text": "A background task finished."}]}}));
+    w.observe(&assistant("m3", serde_json::json!([{"type": "text", "text": "Reply B."}])));
+    // A sub-agent's user turn is not the stage's.
+    w.observe(&serde_json::json!({"type": "user", "parent_tool_use_id": "t1", "message": {"role": "user", "content": "Sub-agent prompt."}}));
+    assert_eq!(w.answer(), "Reply B.");
+    let result = serde_json::json!({"type": "result", "subtype": "success", "is_error": false, "result": "Reply B."}).to_string();
+    assert_eq!(full_answer_result(&result, &w.answer()), None, "a correct result is kept");
+}
+
+/// #1766: a correct `result` can be the end of what was streamed too. It is
+/// left alone when what came before isn't part of the reply it closes.
+#[test]
+fn final_answer_forgets_a_broken_reply_and_an_earlier_turn() {
+    use crate::orchestrator::cli_runner::FinalAnswerWatch;
+    let text = |id: &str, t: &str| serde_json::json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": id, "content": [{"type": "text", "text": t}]}});
+    let result = |t: &str| serde_json::json!({"type": "result", "subtype": "success", "is_error": false, "result": t});
+    let retry = |parent: Value| serde_json::json!({"type": "system", "subtype": "api_retry", "attempt": 1, "error": "overloaded", "parent_tool_use_id": parent});
+    let watched = |events: &[Value]| {
+        let mut w = FinalAnswerWatch::default();
+        events.iter().for_each(|e| w.observe(e));
+        w
+    };
+    // The reply broke after its first block and was asked for again.
+    let w = watched(&[text("m1", "Half a plan."), retry(Value::Null), text("m2", "The plan."), result("The plan.")]);
+    assert_eq!((w.answer().as_str(), w.rebuilt(&result("The plan.").to_string(), None)), ("The plan.", None));
+    // A sub-agent's retry says nothing of the stage's own reply.
+    let w = watched(&[text("m1", "First part."), retry("t1".into()), text("m1", "Second part."), result("Second part.")]);
+    assert_eq!(w.answer(), "First part.\n\nSecond part.");
+    // Two turns, each closed by its own `result`, with no `user` event between.
+    let w = watched(&[text("m1", "Reply A."), result("Reply A."), text("m2", "Reply B."), result("Reply B.")]);
+    assert_eq!((w.answer().as_str(), w.rebuilt(&result("Reply B.").to_string(), None)), ("Reply B.", None));
+    // The last `result` is the stage's: words after it aren't its answer.
+    let w = watched(&[text("m1", "First part."), text("m1", "Second part."), result("Second part."), text("m2", "Afterwards.")]);
+    assert_eq!(w.answer(), "First part.\n\nSecond part.");
+}
+
+#[test]
+fn a_result_is_rebuilt_only_without_the_fix() {
+    use crate::orchestrator::cli_runner::FinalAnswerWatch;
+    let rec = synthesized(FULL_RESULT_VERSION);
+    let rel = "stream-json/result-suffix.jsonl";
+    let rebuilt = |running: Option<&str>, probed: Option<&str>| {
+        let mut events = rec.jsonl(rel);
+        events[0]["claude_code_version"] = running.into();
+        let mut w = FinalAnswerWatch::default();
+        events.iter().for_each(|e| w.observe(e));
+        w.rebuilt(&serde_json::to_string(events.last().unwrap()).unwrap(), probed).is_some()
+    };
+    for (running, probed, expected) in [
+        (Some("2.1.351"), None, true),
+        (Some("2.1.352"), None, false),
+        (Some("2.2.0"), None, false),
+        // The CLI that ran, over the one probed when the app started.
+        (Some("2.1.352"), Some("2.1.351"), false),
+        (Some("2.1.351"), Some("2.1.352"), true),
+        (None, Some("2.1.351"), true),
+        (None, Some("2.1.352"), false),
+        (None, None, true),
+        (Some("unknown"), None, true),
+    ] {
+        assert_eq!(rebuilt(running, probed), expected, "running {running:?}, probed {probed:?}");
+    }
+}
+
+/// The same through the real runner, on a stand-in `claude` that prints the
+/// stream: the artifact the next stage reads, and whether the journal says it
+/// was rebuilt.
+#[cfg(unix)]
+#[test]
+fn a_stage_hands_on_the_whole_answer_and_never_rewrites_a_correct_one() {
+    use crate::orchestrator::stop::tests::{crew, stage};
+    let handed_on = |events: &[Value]| {
+        let lines: Vec<String> = events.iter().map(Value::to_string).collect();
+        let c = crew(&[stage("plan", "claude-haiku-4-5", "cli", &[])], &[&format!("cat <<'STREAM'\n{}\nSTREAM", lines.join("\n"))], false);
+        c.on(c.orch.run_to_pause(&c.run)).unwrap();
+        let artifact: Value = serde_json::from_str(&c.stage(0).artifact.expect("the stage is done")).unwrap();
+        (artifact["text"].as_str().unwrap().to_string(), c.journal(0).contains("returned only the end"))
+    };
+    let rec = synthesized(FULL_RESULT_VERSION);
+    let suffix = rec.jsonl("stream-json/result-suffix.jsonl");
+    let last = "3. Add a test that fills the cache past its limit.";
+    assert_eq!(handed_on(&suffix), (format!("{FIXTURE_PLAN}\n\n{last}"), true));
+
+    // The same stream from a release with the fix is left as it came.
+    let mut fixed = suffix.clone();
+    fixed[0]["claude_code_version"] = "2.1.352".into();
+    assert_eq!(handed_on(&fixed), (last.into(), false));
+
+    // A correct answer after a reply that broke, and after another turn.
+    let whole = rec.jsonl("stream-json/result-whole.jsonl");
+    let (answer, result) = (whole.len() - 2, whole.len() - 1);
+    let mut earlier = whole[answer].clone();
+    earlier["message"]["id"] = "msg_fixture_earlier".into();
+    earlier["message"]["content"][0]["text"] = "Words before it.".into();
+    let mut retried = whole.clone();
+    let retry = serde_json::json!({"type": "system", "subtype": "api_retry", "attempt": 1, "max_retries": 10, "retry_delay_ms": 1, "error": "overloaded"});
+    retried.splice(answer..answer, [earlier.clone(), retry]);
+    assert_eq!(handed_on(&retried), (FIXTURE_PLAN.into(), false));
+    let mut two_turns = whole.clone();
+    let mut first_result = whole[result].clone();
+    first_result["result"] = "Words before it.".into();
+    two_turns.splice(answer..answer, [earlier, first_result]);
+    assert_eq!(handed_on(&two_turns), (FIXTURE_PLAN.into(), false));
+}
+
 #[test]
 fn recorded_failures_are_never_read_as_refused_settings() {
     use crate::orchestrator::cli_runner::is_settings_refused;
@@ -1073,7 +1345,7 @@ fn recorded_results_without_a_terminal_reason_are_never_read_as_deferred() {
 #[test]
 fn synthetic_fixture_directories_are_not_recordings() {
     let names: Vec<String> = recordings().into_iter().map(|r| r.version).collect();
-    for v in [DEFERRED_VERSION, SUBAGENT_MODEL_VERSION, MODEL_PRICING_VERSION, MANAGED_EFFORT_VERSION] {
+    for v in [DEFERRED_VERSION, SUBAGENT_MODEL_VERSION, MODEL_PRICING_VERSION, MANAGED_EFFORT_VERSION, FULL_RESULT_VERSION] {
         assert!(!names.iter().any(|n| n == v), "{names:?}");
         assert_eq!(synthesized(v).version, v);
     }
@@ -4605,6 +4877,51 @@ fn pre_tool_use_guard_matches_its_fixtures() {
     let settings: Value = serde_json::from_str(&args[at + 1]).expect("--settings is JSON");
     assert_eq!(settings, rec.json("hooks/stage-settings.json"), "[{}]", rec.label("hooks/stage-settings.json"));
     assert_eq!(settings["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"], "block");
+}
+
+// ─── Subagent worktrees: `worktree.baseRef` (#1668) ──────────────────────
+//
+// Claude Code's worktree docs (code.claude.com/docs/en/worktrees): subagent
+// worktrees branch from the repository's default branch unless
+// `worktree.baseRef` is `"head"` (the other value, the default, is
+// `"fresh"`). A crew stage works on the crew's branch, so its subagents must
+// start from there.
+
+#[test]
+fn every_claude_stage_starts_subagent_worktrees_from_head() {
+    use crate::orchestrator::cli_runner::{
+        confine_reads_in_sandbox, disable_skill_shell, turn_off_inner_sandbox, CLAUDE_WORKTREE_BASE_REF_FLOOR,
+    };
+    use crate::orchestrator::sandbox::stage_isolation;
+    for (git, exec) in [("worktree", "sandbox"), ("readonly", "sandbox"), ("readonly", "none"), ("worktree", "none")] {
+        let iso = stage_isolation(git, exec, "/ws");
+        for skill_shell_off in [false, true] {
+            for mut args in [
+                build_cli_args("claude-sonnet-5-5", "sys", 10, false),
+                build_cli_args("claude-sonnet-5-5", "sys", 10, true),
+                build_cli_args_resume("claude-sonnet-5-5", "sess", 10, false),
+                build_cli_args_resume("claude-sonnet-5-5", "sess", 10, true),
+            ] {
+                // In the order the stage applies them; the read guard
+                // replaces the whole value, so it must carry the key too.
+                confine_reads_in_sandbox(CliDialect::Claude, &iso.exec_choice, &mut args);
+                turn_off_inner_sandbox(CliDialect::Claude, &iso.exec_isolation, &mut args);
+                disable_skill_shell(CliDialect::Claude, skill_shell_off, &mut args);
+                let at = args.iter().position(|a| a == "--settings").expect("--settings");
+                let settings: Value = serde_json::from_str(&args[at + 1]).expect("--settings is JSON");
+                assert_eq!(settings["worktree"], serde_json::json!({ "baseRef": "head" }), "{git}/{exec}: {args:?}");
+                assert_eq!(settings["permissions"]["blockWritesOutsideWorkingDirectories"], Value::Bool(true));
+            }
+        }
+    }
+    // A guarded stage keeps it beside the hook (the fixture is our own output).
+    let rec = synthesized(SHIP_GUARD_VERSION);
+    assert_eq!(rec.json("hooks/stage-settings.json")["worktree"]["baseRef"], "head", "[{}]", rec.label("hooks/stage-settings.json"));
+    // Every CLI a stage runs on reads the key, so no launch-line note is needed.
+    assert!(crate::agent_adapter::version_at_least(crate::agent_adapter::TESTED_CLAUDE_FLOOR, CLAUDE_WORKTREE_BASE_REF_FLOOR));
+    // Codex has no `--settings`.
+    let codex = CliDialect::Codex.argv("gpt-5", "sys", 10, false, CodexWriteScope::MissionSandbox, "/ws");
+    assert!(!codex.iter().any(|a| a.contains("baseRef")), "{codex:?}");
 }
 
 // ─── Begin on arrival: the begin line (#1831, slice 1) ────────────────────

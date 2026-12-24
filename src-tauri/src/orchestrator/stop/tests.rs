@@ -69,17 +69,17 @@ impl EventSink for Finger {
     }
 }
 
-struct Crew {
+pub(crate) struct Crew {
     bin: tempfile::TempDir,
-    ws: tempfile::TempDir,
+    pub(crate) ws: tempfile::TempDir,
     _data: tempfile::TempDir,
     db: Arc<Mutex<Db>>,
-    run: String,
-    orch: Arc<Orchestrator>,
+    pub(crate) run: String,
+    pub(crate) orch: Arc<Orchestrator>,
     finger: Arc<Finger>,
 }
 
-fn stage(role: &str, model: &str, substrate: &str, parents: &[i64]) -> StageDraft {
+pub(crate) fn stage(role: &str, model: &str, substrate: &str, parents: &[i64]) -> StageDraft {
     serde_json::from_value(json!({
         "role": role, "agentModel": model, "substrate": substrate, "checkpoint": false,
         "loopTargetPosition": null, "loopMaxIterations": 0, "loopMode": null, "parents": parents,
@@ -95,7 +95,7 @@ fn escalating() -> StageDraft {
 /// A crew of `stages`; the nth start of `claude` does `scripts[n - 1]`. In a
 /// `detached` one Stop reaches the drive only through the run's row, as the
 /// app writes it, with no worker to poll it: the drive has to read it.
-fn crew(stages: &[StageDraft], scripts: &[&str], detached: bool) -> Crew {
+pub(crate) fn crew(stages: &[StageDraft], scripts: &[&str], detached: bool) -> Crew {
     use std::os::unix::fs::PermissionsExt;
     let (bin, ws, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     crate::git_ops::init_repo(ws.path()).unwrap();
@@ -135,7 +135,7 @@ fn crew(stages: &[StageDraft], scripts: &[&str], detached: bool) -> Crew {
 
 impl Crew {
     /// Runs `f` with the stand-ins first on the stages' PATH.
-    fn on<R>(&self, f: impl std::future::Future<Output = R>) -> R {
+    pub(crate) fn on<R>(&self, f: impl std::future::Future<Output = R>) -> R {
         let path = format!("{}:/usr/bin:/bin", self.bin.path().display());
         with_login_shell_env(&[("PATH", &path)], || {
             tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(f)
@@ -161,7 +161,7 @@ impl Crew {
     fn resume(&self, position: usize) -> RunStatus {
         self.decide(position, CheckpointAction::Resume { max_turns_override: None })
     }
-    fn stage(&self, position: usize) -> RunStageRow {
+    pub(crate) fn stage(&self, position: usize) -> RunStageRow {
         self.db.lock().list_run_stages(&self.run).unwrap().remove(position)
     }
     /// The state and the error a stage was left in.
@@ -174,7 +174,7 @@ impl Crew {
         let log = std::fs::read_to_string(self.bin.path().join("starts")).unwrap_or_default();
         log.lines().map(str::to_string).collect()
     }
-    fn journal(&self, position: usize) -> String {
+    pub(crate) fn journal(&self, position: usize) -> String {
         let id = self.stage(position).id;
         self.db.lock().list_stage_log(&id).unwrap().join("\n")
     }

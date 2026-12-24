@@ -326,6 +326,19 @@ pub const CLAUDE_RECOMMENDED_FIXES: &[(&str, &str, RecommendedAudience)] = &[
         "fixes a crew stage that was stopped and resumed missing messages from its conversation",
         RecommendedAudience::Any,
     ),
+    // #1766: before it, a stage's `result` (its artifact) can hold only the
+    // end of the answer, or nothing (`cli_runner::CLAUDE_FULL_RESULT_FIX`);
+    // the live run rebuilds it from the stream when it can.
+    (
+        "2.1.352",
+        "fixes a crew stage's result holding only the end of Claude's answer, or nothing when it ends in thinking",
+        RecommendedAudience::Any,
+    ),
+    (
+        "2.1.352",
+        "fixes a resumed crew stage losing its earlier conversation, for example after an empty message",
+        RecommendedAudience::Any,
+    ),
 ];
 
 /// A [`CLAUDE_RECOMMENDED_FIXES`] row the installed Claude Code lacks.
@@ -2589,6 +2602,8 @@ mod tests {
             ("2.1.335".to_string(), Any),
             ("2.1.337".to_string(), Any),
             ("2.1.340".to_string(), Any),
+            ("2.1.352".to_string(), Any),
+            ("2.1.352".to_string(), Any),
         ];
         // Ascending: the table itself is kept oldest first.
         let keys: Vec<_> = CLAUDE_RECOMMENDED_FIXES.iter().map(|(v, _, _)| version_key(v)).collect();
@@ -2618,7 +2633,14 @@ mod tests {
         assert_eq!(missing("2.1.339"), all[8..].to_vec());
         let reasons = claude_recommended_fixes("2.1.339", CLAUDE_RECOMMENDED_FIXES);
         assert!(reasons[0].reason.contains("stopped and resumed"), "{reasons:?}");
-        assert_eq!(missing("2.1.340"), vec![]);
+        // #1766: a stage's result holding only the end of its answer; a
+        // resumed stage losing its earlier conversation.
+        assert_eq!(missing("2.1.340"), all[9..].to_vec());
+        assert_eq!(missing("2.1.351"), all[9..].to_vec());
+        let reasons = claude_recommended_fixes("2.1.351", CLAUDE_RECOMMENDED_FIXES);
+        assert!(reasons[0].reason.contains("only the end of Claude's answer"), "{reasons:?}");
+        assert!(reasons[1].reason.contains("losing its earlier conversation"), "{reasons:?}");
+        assert_eq!(missing("2.1.352"), vec![]);
         assert_eq!(missing("2.2.0"), vec![]);
         assert_eq!(missing("unknown"), vec![], "an unknown version never recommends");
 
@@ -2633,6 +2655,8 @@ mod tests {
         assert!(fixes[6].reason.contains("running command's result"));
         assert!(fixes[7].reason.contains("worktree refusing commands"));
         assert!(fixes[8].reason.contains("missing messages"));
+        assert!(fixes[9].reason.contains("only the end of Claude's answer"));
+        assert!(fixes[10].reason.contains("earlier conversation"));
         assert!(fixes.iter().all(|f| !f.reason.ends_with('.')), "{fixes:?}");
 
         // Oldest first whatever the table order; a row keeps its audience.

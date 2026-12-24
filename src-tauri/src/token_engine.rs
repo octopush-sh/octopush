@@ -622,13 +622,48 @@ pub fn catalog() -> Option<Arc<crate::provider_router::ProviderRouter>> {
 /// model has a `$0` input price too and stays free. Every builtin catalog
 /// entry carries an explicit write price, so builtins are unaffected.
 pub fn prices_in(router: Option<&crate::provider_router::ProviderRouter>, model: &str) -> Option<ModelPrices> {
+    lookup_in(router, model).prices()
+}
+
+/// What looking up a model's price finds ([`lookup_in`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PriceLookup {
+    /// A price, an explicit `$0` included.
+    Priced(ModelPrices),
+    /// The catalog lists the model marked `unpriced`: its price is the
+    /// user's to set, so no other name's price stands in for it.
+    MarkedUnpriced,
+    /// Neither the catalog nor the builtin table knows the id.
+    Unknown,
+}
+
+impl PriceLookup {
+    pub fn prices(self) -> Option<ModelPrices> {
+        match self {
+            Self::Priced(p) => Some(p),
+            Self::MarkedUnpriced | Self::Unknown => None,
+        }
+    }
+}
+
+/// A lookup with no catalog behind it (the builtin table), where no price
+/// always means an id it doesn't know.
+impl From<Option<ModelPrices>> for PriceLookup {
+    fn from(prices: Option<ModelPrices>) -> Self {
+        prices.map_or(Self::Unknown, Self::Priced)
+    }
+}
+
+/// [`prices_in`], telling a model the catalog marks `unpriced` from one
+/// nobody knows.
+pub fn lookup_in(router: Option<&crate::provider_router::ProviderRouter>, model: &str) -> PriceLookup {
     if let Some(router) = router {
         if let Some((_, mi)) = router.find_model(model) {
             if mi.unpriced {
-                return None;
+                return PriceLookup::MarkedUnpriced;
             }
             let write_per_m = effective_write_per_m(mi.input_cost_per_m, mi.cache_creation_cost_per_m);
-            return Some(ModelPrices {
+            return PriceLookup::Priced(ModelPrices {
                 input_per_m: mi.input_cost_per_m,
                 output_per_m: mi.output_cost_per_m,
                 cache_read_per_m: mi.cache_read_cost_per_m,
@@ -637,10 +672,40 @@ pub fn prices_in(router: Option<&crate::provider_router::ProviderRouter>, model:
             });
         }
         if router.provider_for_prefix(model).is_some_and(|p| p.local) {
-            return Some(ModelPrices::FREE);
+            return PriceLookup::Priced(ModelPrices::FREE);
         }
     }
-    builtin_prices(model)
+    builtin_prices(model).into()
+}
+
+/// The ledger `cost_basis` of a row priced on its `canonical_model` because
+/// its `model` has no price (#1567). Apart from `'computed'`, so the
+/// re-pricer can price the row on `model` once that has a price of its own.
+pub const BASIS_CANONICAL: &str = "estimated";
+
+/// The name a Claude Code request is priced on ([`priced_name`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PricedName<'a> {
+    /// The name every per-model rule (fast mode, long prompts) looks up too.
+    pub model: &'a str,
+    pub base: Option<ModelPrices>,
+    /// The `cost_basis` of a row priced on it.
+    pub basis: &'static str,
+}
+
+/// A Claude Code request is priced on its reported `model`. Only when nobody
+/// knows that name is it priced on `canonical`, Claude Code's
+/// provider-neutral name for it; a model the user's catalog marks `unpriced`
+/// stays unpriced.
+pub fn priced_name<'a>(
+    model: &'a str,
+    canonical: Option<&'a str>,
+    lookup: &mut dyn FnMut(&'a str) -> PriceLookup,
+) -> PricedName<'a> {
+    match (lookup(model), canonical) {
+        (PriceLookup::Unknown, Some(name)) => PricedName { model: name, base: lookup(name).prices(), basis: BASIS_CANONICAL },
+        (own, _) => PricedName { model, base: own.prices(), basis: "computed" },
+    }
 }
 
 /// A catalog cache-write price, with an unset (`$0`) column on a paid model
@@ -658,6 +723,11 @@ pub fn effective_write_per_m(input_per_m: f64, cache_creation_per_m: f64) -> f64
 /// spend is unpriced, distinct from an explicit `$0`.
 pub fn prices_for(model: &str) -> Option<ModelPrices> {
     prices_in(catalog().as_deref(), model)
+}
+
+/// [`lookup_in`] against the catalog as it stands.
+pub fn lookup_for(model: &str) -> PriceLookup {
+    lookup_in(catalog().as_deref(), model)
 }
 
 /// Whether a model resolves to a price (catalog or builtin table). A local

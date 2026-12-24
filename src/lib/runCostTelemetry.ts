@@ -11,7 +11,7 @@ export const RUN_COST_TELEMETRY_LABEL = "Read Run cost from Claude Code's teleme
 /** What turning it on sends where, and what is kept: the privacy statement,
  *  shared by the switch and the Privacy pane. */
 export const RUN_COST_TELEMETRY_PRIVACY =
-  "Off by default. When on, Claude Code in Run terminals sends its telemetry events to Octopush on this Mac over 127.0.0.1. Octopush keeps what a transcript row already holds for each request: the model, token counts, request id, session id, time and speed. Account and identity attributes, and every other event, are discarded. Nothing leaves your Mac.";
+  "Off by default. When on, Claude Code in Run terminals sends its telemetry events to Octopush on this Mac over 127.0.0.1. For each request, including stopped or retried ones that Claude Code's transcripts leave out, Octopush keeps the model, the model's provider-neutral name, token counts, request id, Claude Code's own request id when there is no other, session id, time, speed and whether the reply ended early. Account and identity attributes, and every other event, are discarded. Nothing leaves your Mac.";
 
 /** What the switch changes, under the privacy statement. */
 export const RUN_COST_TELEMETRY_SCOPE =

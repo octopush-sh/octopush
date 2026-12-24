@@ -132,6 +132,17 @@ export function usageUnreportedNote(n: number): string {
 }
 
 /**
+ * Why a cost carries "≈": some of its calls were replies that ended early
+ * (stopped, or their stream broke), whose output tokens Claude Code may
+ * have estimated (#1735). "" when none did.
+ */
+export function estimatedCostNote(calls: number): string {
+  if (calls <= 0) return "";
+  const n = calls === 1 ? "1 model call" : `${calls} model calls`;
+  return `Approximate: ${n} ended early (stopped, or the reply broke off), and Claude Code may have estimated their output tokens.`;
+}
+
+/**
  * The cost cell of one model in a usage table. A model whose calls are all
  * unpriced reads "unpriced", never "$0.00"; a model with some unpriced
  * calls keeps its priced figure and says so in the tooltip.

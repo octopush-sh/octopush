@@ -1259,6 +1259,17 @@ impl Db {
         // row unpriced). NULL on older rows and rows without a reported geo,
         // which price at the standard rate as before.
         add_column_if_missing(&self.conn, "ALTER TABLE spend_events ADD COLUMN inference_geo TEXT")?;
+        // Claude Code's `canonical_model` of a RUN request its telemetry
+        // reported (#1567): the provider-neutral name beside the reported
+        // `model`, which prices the row when nobody knows `model`. NULL on
+        // older rows and every other source.
+        add_column_if_missing(&self.conn, "ALTER TABLE spend_events ADD COLUMN canonical_model TEXT")?;
+        // 1 on a RUN row whose telemetry says the reply ended early (#1735),
+        // so its output count may be Claude Code's estimate. It is about the
+        // count, so it stays apart from `cost_basis`, which says how the row
+        // was priced, and no re-price clears it. NULL on older rows and every
+        // other.
+        add_column_if_missing(&self.conn, "ALTER TABLE spend_events ADD COLUMN ended_early INTEGER")?;
         self.conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_spend_thread ON spend_events(thread_id, ts_utc);",
         )?;
@@ -2056,6 +2067,32 @@ impl Db {
         Ok(n > 0)
     }
 
+    /// Keep `canonical_model` (Claude Code's provider-neutral name) on the
+    /// row booked under `idempotency_key`, unless it already has one.
+    /// Returns whether it was written.
+    pub fn fill_spend_canonical_model(&self, idempotency_key: &str, canonical_model: &str) -> AppResult<bool> {
+        let n = self.conn.execute(
+            "UPDATE spend_events SET canonical_model = ?2 WHERE idempotency_key = ?1 AND canonical_model IS NULL",
+            params![idempotency_key, canonical_model],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// What Run cost's telemetry left on the row booked under
+    /// `idempotency_key`; nothing when there is no such row.
+    pub fn telemetry_notes(&self, idempotency_key: &str) -> AppResult<TelemetryNotes> {
+        let notes = self
+            .conn
+            .query_row(
+                "SELECT canonical_model, CASE WHEN ended_early = 1 THEN output_tokens END
+                 FROM spend_events WHERE idempotency_key = ?1",
+                params![idempotency_key],
+                |r| Ok(TelemetryNotes { canonical_model: r.get(0)?, estimated_output: r.get(1)? }),
+            )
+            .optional()?;
+        Ok(notes.unwrap_or_default())
+    }
+
     /// Every workspace that has a worktree on disk: `(id, project_id, path)`.
     /// Archived ones included — spend recorded against them still belongs
     /// to them.
@@ -2172,7 +2209,8 @@ impl Db {
     /// to date (tokens, cost, model). Returns whether the row was new. Used
     /// by transcript ingestion, where one API message is written as several
     /// lines that may straddle two polls — the later line carries the final
-    /// usage and must win.
+    /// usage and must win. What telemetry left on the row
+    /// ([`Self::telemetry_notes`]) stays.
     pub fn upsert_spend_event_by_key(&self, ev: &SpendEvent) -> AppResult<bool> {
         let Some(key) = ev.idempotency_key.as_deref() else {
             return self.insert_spend_event_if_new(ev);
@@ -2213,6 +2251,26 @@ impl Db {
                 Ok(false)
             }
         }
+    }
+
+    /// Mark the row keyed `key`, priced or not, as a reply that ended early
+    /// (#1735): its output count may be Claude Code's estimate. Whether the
+    /// row wasn't marked yet.
+    pub fn mark_ended_early(&self, key: &str) -> AppResult<bool> {
+        let n = self.conn.execute(
+            "UPDATE spend_events SET ended_early = 1 WHERE idempotency_key = ?1 AND ended_early IS NULL",
+            params![key],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Bring row `id` to `output_tokens` and the cost and basis they have.
+    pub fn set_spend_usage(&self, id: i64, output_tokens: i64, cost_usd: f64, cost_basis: &str) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE spend_events SET output_tokens = ?2, computed_cost_usd = ?3, cost_usd = ?3, cost_basis = ?4 WHERE id = ?1",
+            params![id, output_tokens, cost_usd, cost_basis],
+        )?;
+        Ok(())
     }
 
     /// Drop the screen-scraped RUN rows (`surface = 'run'`, no idempotency
@@ -2674,7 +2732,8 @@ impl Db {
                              ELSE 'other' END AS kind,
                         p.name,
                         MAX(e.ts_utc),
-                        {slice_cols}
+                        {slice_cols},
+                        COALESCE(SUM(e.ended_early = 1 AND e.cost_basis <> 'unpriced'), 0)
                  FROM (SELECT COALESCE(workspace_id,
                                        (SELECT t.workspace_id FROM terminals t WHERE t.id = source_id),
                                        source_id, 'unattributed') AS k, *
@@ -2693,6 +2752,7 @@ impl Db {
                     project: r.get(3)?,
                     last_ts: r.get(4)?,
                     usage: slice_of(r, 5)?,
+                    estimated_calls: r.get(11)?,
                     surfaces: Vec::new(),
                 })
             };
@@ -6520,13 +6580,14 @@ impl Db {
     /// ledger's own key for a transcript-metered session (`cc:<session id>`).
     /// `None` when the ledger holds no such row.
     pub fn run_session_ledger(&self, source_id: &str) -> AppResult<Option<RunSessionLedger>> {
-        let (calls, unpriced_calls, spent_usd, input, read, create) = self.conn.query_row(
+        let (calls, unpriced_calls, spent_usd, input, read, create, estimated_calls) = self.conn.query_row(
             "SELECT COUNT(*),
                     COALESCE(SUM(cost_basis = 'unpriced'), 0),
                     COALESCE(SUM(CASE WHEN cost_basis = 'unpriced' THEN 0.0 ELSE cost_usd END), 0.0),
                     COALESCE(SUM(input_tokens), 0),
                     COALESCE(SUM(cache_read_tokens), 0),
-                    COALESCE(SUM(cache_creation_tokens), 0)
+                    COALESCE(SUM(cache_creation_tokens), 0),
+                    COALESCE(SUM(ended_early = 1 AND cost_basis <> 'unpriced'), 0)
              FROM spend_events WHERE surface = 'run' AND source_id = ?1",
             params![source_id],
             |r| {
@@ -6537,6 +6598,7 @@ impl Db {
                     r.get::<_, i64>(3)?,
                     r.get::<_, i64>(4)?,
                     r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
                 ))
             },
         )?;
@@ -6551,7 +6613,7 @@ impl Db {
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )?;
         let (cache_hit_pct, _) = cache_hit_pct(input, read, create);
-        Ok(Some(RunSessionLedger { calls, unpriced_calls, spent_usd, cache_hit_pct, last_model, last_ts }))
+        Ok(Some(RunSessionLedger { calls, unpriced_calls, estimated_calls, spent_usd, cache_hit_pct, last_model, last_ts }))
     }
 
     /// Rows the re-pricer looks at: `'unpriced'` rows with tokens, plus —
@@ -6562,17 +6624,35 @@ impl Db {
     ///
     /// Each row's `inference_geo` decides its multiplier in `plan_reprice`:
     /// a geo it can't price (an unknown value, or a DIRECT row's
-    /// `token_engine::GEO_MIXED`) keeps the row unpriced.
+    /// `token_engine::GEO_MIXED`) keeps the row unpriced. A row whose
+    /// `model` nobody knows is tried on its `canonical_model`, and the rows
+    /// already priced that way ([`RepriceCandidate::by_canonical`]) are
+    /// looked at too: they are priced again once `model` has its own price.
     pub fn reprice_candidates(&self, include_legacy: bool) -> AppResult<Vec<RepriceCandidate>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, model, surface, origin, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, speed, inference_geo
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {REPRICE_COLUMNS}
              FROM spend_events
-             WHERE cost_usd = 0
-               AND (cost_basis = 'unpriced' OR (?1 AND cost_basis = 'computed'))
+             WHERE ((cost_usd = 0 AND (cost_basis = 'unpriced' OR (?1 AND cost_basis = 'computed')))
+                    OR (cost_basis = 'estimated' AND canonical_model IS NOT NULL))
                AND (input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens) > 0",
-        )?;
+        ))?;
         let rows = stmt.query_map(params![include_legacy], RepriceCandidate::from_row)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// The row booked under `idempotency_key`, and whether it has a price.
+    pub fn spend_by_key(&self, idempotency_key: &str) -> AppResult<Option<(RepriceCandidate, bool)>> {
+        self.conn
+            .query_row(
+                &format!(
+                    "SELECT {REPRICE_COLUMNS}, cost_basis <> 'unpriced'
+                     FROM spend_events WHERE idempotency_key = ?1"
+                ),
+                params![idempotency_key],
+                |r| Ok((RepriceCandidate::from_row(r)?, r.get(12)?)),
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     /// `'computed'` rows (not provider-reported) whose model id may be one
@@ -6582,12 +6662,12 @@ impl Db {
     pub fn stale_price_candidates(&self, like_patterns: &[&str]) -> AppResult<Vec<RepriceCandidate>> {
         let mut out = Vec::new();
         for pat in like_patterns {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, model, surface, origin, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, speed, inference_geo
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT {REPRICE_COLUMNS}
                  FROM spend_events
                  WHERE cost_basis = 'computed' AND provider_cost_usd IS NULL AND cost_usd > 0
                    AND model LIKE ?1",
-            )?;
+            ))?;
             let rows = stmt.query_map(params![pat], RepriceCandidate::from_row)?;
             for r in rows {
                 let r = r?;
@@ -6601,7 +6681,9 @@ impl Db {
 
     /// Apply a [`RepricePlan`] in one savepoint: per-row new costs, then the
     /// `'unpriced'` / back-to-`'computed'` classifications in bulk
-    /// (`WHERE id IN (…)`). Returns how many rows got a (new) price.
+    /// (`WHERE id IN (…)`). Returns how many rows changed price: got one or a
+    /// new one, an explicit $0 included, or gave one back
+    /// ([`RepricePlan::withdrawn`]).
     pub fn apply_reprice(&self, plan: &RepricePlan) -> AppResult<usize> {
         if plan.is_empty() {
             return Ok(0);
@@ -6619,26 +6701,34 @@ impl Db {
         let mut n = 0usize;
         {
             let mut stmt = self.conn.prepare(
-                "UPDATE spend_events SET cost_usd = ?2, computed_cost_usd = ?2, cost_basis = 'computed' WHERE id = ?1",
+                "UPDATE spend_events SET cost_usd = ?2, computed_cost_usd = ?2, cost_basis = ?3
+                 WHERE id = ?1 AND (cost_usd <> ?2 OR cost_basis <> ?3)",
             )?;
-            for (id, cost) in &plan.priced {
-                n += stmt.execute(params![id, cost])?;
+            for (rows, basis) in [(&plan.priced, "computed"), (&plan.by_canonical, crate::token_engine::BASIS_CANONICAL)] {
+                for (id, cost) in rows {
+                    n += stmt.execute(params![id, cost, basis])?;
+                }
             }
         }
-        self.update_basis_in("unpriced", "cost_basis <> 'unpriced'", &plan.unpriced)?;
-        self.update_basis_in("computed", "cost_basis = 'unpriced'", &plan.free)?;
+        // A row priced on its canonical name after the plan was made (the DB
+        // lock is free in between) keeps that price.
+        self.update_rows_in("cost_basis = 'unpriced'", "cost_basis NOT IN ('unpriced', 'estimated')", &plan.unpriced)?;
+        n += self.update_rows_in("cost_basis = 'computed'", "cost_basis = 'unpriced'", &plan.free)?;
+        n += self.update_rows_in("cost_basis = 'unpriced', cost_usd = 0, computed_cost_usd = 0", "cost_basis = 'estimated'", &plan.withdrawn)?;
         Ok(n)
     }
 
-    /// `UPDATE spend_events SET cost_basis = ?basis WHERE {guard} AND id IN (…)`,
-    /// chunked to stay under SQLite's bound-parameter limit.
-    fn update_basis_in(&self, basis: &str, guard: &str, ids: &[i64]) -> AppResult<()> {
+    /// `UPDATE spend_events SET {set} WHERE {guard} AND id IN (…)`,
+    /// chunked to stay under SQLite's bound-parameter limit. Returns the rows
+    /// changed.
+    fn update_rows_in(&self, set: &str, guard: &str, ids: &[i64]) -> AppResult<usize> {
+        let mut n = 0usize;
         for chunk in ids.chunks(500) {
             let marks = vec!["?"; chunk.len()].join(",");
-            let sql = format!("UPDATE spend_events SET cost_basis = '{basis}' WHERE {guard} AND id IN ({marks})");
-            self.conn.execute(&sql, rusqlite::params_from_iter(chunk.iter()))?;
+            let sql = format!("UPDATE spend_events SET {set} WHERE {guard} AND id IN ({marks})");
+            n += self.conn.execute(&sql, rusqlite::params_from_iter(chunk.iter()))?;
         }
-        Ok(())
+        Ok(n)
     }
 
     /// Give a price to rows that were billed at $0 because their model was
@@ -6646,15 +6736,15 @@ impl Db {
     /// `'computed'` row with tokens but no cost). `price` resolves a model to
     /// its current prices; rows whose model is still unpriced are marked
     /// `'unpriced'` and keep $0; an explicit $0 price (a local or
-    /// deliberately-free model) marks the row `'computed'`. Returns rows that
-    /// got a price. (The app's own path splits this around the DB lock —
+    /// deliberately-free model) marks the row `'computed'`. Returns rows whose
+    /// price changed. (The app's own path splits this around the DB lock —
     /// `commands::reprice_ledger`; this one-call form is for tests.)
     pub fn reprice_unpriced(
         &self,
         price: &dyn Fn(&str) -> Option<crate::token_engine::ModelPrices>,
     ) -> AppResult<usize> {
         let candidates = self.reprice_candidates(true)?;
-        self.apply_reprice(&plan_reprice(&candidates, price))
+        self.apply_reprice(&plan_reprice(&candidates, &|m| price(m).into()))
     }
 
     /// One-time correction of DIRECT run figures billed at a known-wrong
@@ -10890,6 +10980,17 @@ pub struct ChatAgentRun {
     pub model: String,
 }
 
+/// What only Claude Code's telemetry says of a RUN request, kept on its row
+/// for the transcript pass, which brings everything else up to date.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TelemetryNotes {
+    /// The provider-neutral name a model nobody knows is priced on (#1567).
+    pub canonical_model: Option<String>,
+    /// The row's output count, when the reply ended early (#1735): the
+    /// transcript may hold only what the stream had counted by then.
+    pub estimated_output: Option<i64>,
+}
+
 /// A ledger row the re-pricer may change (see `Db::reprice_candidates`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct RepriceCandidate {
@@ -10906,7 +11007,19 @@ pub struct RepriceCandidate {
     /// `usage.inference_geo` (`"us"` re-prices at 1.1×; a geo Octopush
     /// doesn't know stays unpriced).
     pub inference_geo: Option<String>,
+    /// Claude Code's provider-neutral name for `model` (a telemetry RUN
+    /// row's `canonical_model`): what the row is priced on when nobody knows
+    /// `model` itself.
+    pub canonical_model: Option<String>,
+    /// The row is already priced, on `canonical_model`
+    /// (`token_engine::BASIS_CANONICAL`): it is priced again only on `model`,
+    /// once that has a price of its own.
+    pub by_canonical: bool,
 }
+
+/// What [`RepriceCandidate::from_row`] reads, in its order.
+const REPRICE_COLUMNS: &str = "id, model, surface, origin, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, \
+     speed, inference_geo, canonical_model, (cost_basis = 'estimated' AND canonical_model IS NOT NULL)";
 
 impl RepriceCandidate {
     fn from_row(r: &rusqlite::Row) -> rusqlite::Result<Self> {
@@ -10921,6 +11034,8 @@ impl RepriceCandidate {
             cache_creation_tokens: r.get(7)?,
             speed: r.get(8)?,
             inference_geo: r.get(9)?,
+            canonical_model: r.get(10)?,
+            by_canonical: r.get(11)?,
         })
     }
 
@@ -10941,13 +11056,23 @@ impl RepriceCandidate {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RepricePlan {
     pub priced: Vec<(i64, f64)>,
+    /// Priced on `canonical_model` (`token_engine::BASIS_CANONICAL`).
+    pub by_canonical: Vec<(i64, f64)>,
     pub unpriced: Vec<i64>,
     pub free: Vec<i64>,
+    /// Rows priced on `canonical_model` whose `model` now has its own price,
+    /// one that can't price this request (fast mode on a model without a fast
+    /// rate): back to unpriced at $0, as a new request on it is booked.
+    pub withdrawn: Vec<i64>,
 }
 
 impl RepricePlan {
     pub fn is_empty(&self) -> bool {
-        self.priced.is_empty() && self.unpriced.is_empty() && self.free.is_empty()
+        self.priced.is_empty()
+            && self.by_canonical.is_empty()
+            && self.unpriced.is_empty()
+            && self.free.is_empty()
+            && self.withdrawn.is_empty()
     }
 }
 
@@ -10956,23 +11081,36 @@ impl RepricePlan {
 /// per-request tiers to single-request rows, the fast-mode rate to fast
 /// rows (a fast row on a model without one stays unpriced) and the
 /// inference-geo multiplier to rows that carry a geo (US-only at 1.1×; a geo
-/// Octopush doesn't know stays unpriced).
+/// Octopush doesn't know stays unpriced). A row is priced on the name
+/// `token_engine::priced_name` picks: its `model`, or `canonical_model` when
+/// nobody knows that. One already priced on `canonical_model` is left alone
+/// until `model` has a price of its own, which then prices it for good.
 pub fn plan_reprice(
     rows: &[RepriceCandidate],
-    price: &dyn Fn(&str) -> Option<crate::token_engine::ModelPrices>,
+    price: &dyn Fn(&str) -> crate::token_engine::PriceLookup,
 ) -> RepricePlan {
-    let mut book: std::collections::HashMap<&str, Option<crate::token_engine::ModelPrices>> =
-        std::collections::HashMap::new();
+    use crate::token_engine::BASIS_CANONICAL;
+    let mut book: std::collections::HashMap<&str, crate::token_engine::PriceLookup> = std::collections::HashMap::new();
     let mut plan = RepricePlan::default();
     for r in rows {
-        let base = *book.entry(r.model.as_str()).or_insert_with(|| price(&r.model));
+        let name = crate::token_engine::priced_name(&r.model, r.canonical_model.as_deref(), &mut |m| {
+            *book.entry(m).or_insert_with(|| price(m))
+        });
+        if r.by_canonical && (name.basis == BASIS_CANONICAL || name.base.is_none()) {
+            continue;
+        }
+        let model = name.model;
         let prices = crate::token_engine::prices_at_geo(
-            &r.model,
-            crate::token_engine::prices_at_speed(&r.model, base, r.speed.as_deref()),
+            model,
+            crate::token_engine::prices_at_speed(model, name.base, r.speed.as_deref()),
             r.inference_geo.as_deref(),
         );
         let Some(p) = prices else {
-            plan.unpriced.push(r.id);
+            if r.by_canonical {
+                plan.withdrawn.push(r.id);
+            } else {
+                plan.unpriced.push(r.id);
+            }
             continue;
         };
         let (i, o, cr, cc) = (
@@ -10982,11 +11120,13 @@ pub fn plan_reprice(
             r.cache_creation_tokens.max(0) as u64,
         );
         let cost = if r.single_request() {
-            crate::token_engine::request_cost(&r.model, p, i, o, cr, cc)
+            crate::token_engine::request_cost(model, p, i, o, cr, cc)
         } else {
             p.cost(i, o, cr, cc)
         };
-        if cost > 0.0 {
+        if name.basis == BASIS_CANONICAL {
+            plan.by_canonical.push((r.id, cost));
+        } else if cost > 0.0 || r.by_canonical {
             plan.priced.push((r.id, cost));
         } else {
             plan.free.push(r.id);
@@ -11024,6 +11164,9 @@ pub struct RunSessionLedger {
     pub calls: i64,
     /// Rows whose model had no price — left out of `spent_usd`.
     pub unpriced_calls: i64,
+    /// Priced rows of replies that ended early (`ended_early`, #1735):
+    /// in `spent_usd`, on output counts that may be estimates.
+    pub estimated_calls: i64,
     pub spent_usd: f64,
     /// See [`cache_hit_pct`].
     pub cache_hit_pct: Option<f64>,
@@ -11130,6 +11273,9 @@ pub struct SourceUsage {
     pub last_ts: String,
     #[serde(flatten)]
     pub usage: UsageSlice,
+    /// Priced rows of replies that ended early (`ended_early`, #1735):
+    /// their output counts may be estimates, so the cost is approximate.
+    pub estimated_calls: i64,
     /// Cost split by surface, largest first — the stacked bar.
     pub surfaces: Vec<SurfaceCost>,
 }
@@ -11549,6 +11695,7 @@ pub struct SpendEvent {
     pub computed_cost_usd: Option<f64>,
     pub cost_usd: f64,
     /// 'provider' | 'computed' | 'subscription' | 'unpriced' | 'estimated'
+    /// (priced on `canonical_model`, `token_engine::BASIS_CANONICAL`)
     pub cost_basis: String,
     pub idempotency_key: Option<String>,
     /// The Talk thread the row was billed in (talk rows only).

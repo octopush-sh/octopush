@@ -19,6 +19,8 @@ import { fileURLToPath } from "node:url";
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const RECORDED = JSON.parse(readFileSync(join(REPO_ROOT, "scripts/rerun-starved.fixtures.json"), "utf8"));
+// On main and the release branches ci.yml's macos-turn never runs (scripts/macos-turn.test.mjs).
+const TURN_SKIPPED = { id: 78, name: "macos-turn", status: "completed", conclusion: "skipped", steps: [] };
 const SLUG = "octo/app";
 const GIT_ENV = {
   GIT_AUTHOR_NAME: "Test", GIT_AUTHOR_EMAIL: "t@example.com",
@@ -284,7 +286,7 @@ function withActions(fx, { main = [], ...scenario }) {
   copyFileSync(join(fx.bin, "gh"), join(fx.bin, "gh-rest"));
   writeFileSync(join(fx.bin, "gh"), ACTIONS_STUB);
   writeFileSync(join(fx.bin, "sleep"), SLEEP_STUB); chmodSync(join(fx.bin, "sleep"), 0o755);
-  writeFileSync(join(fx.bin, "actions.json"), JSON.stringify({ runs, jobs: RECORDED.starved.jobs, ...scenario }));
+  writeFileSync(join(fx.bin, "actions.json"), JSON.stringify({ runs, jobs: [...RECORDED.starved.jobs, TURN_SKIPPED], ...scenario }));
   return (cmd, env = {}) => {
     const r = routine(fx, cmd, { OCTOPUSH_DISPATCH: "1", GH_TOKEN: "", OCTOPUSH_RELEASE_CI_POLL: "900", OCTOPUSH_RELEASE_CI_TIMEOUT: "2700", ...env });
     return {

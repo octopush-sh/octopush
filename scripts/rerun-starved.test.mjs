@@ -215,6 +215,45 @@ test("run: a job that failed, or ran a step, is a result: nothing is re-run", ()
   }
 });
 
+/** The recorded starved run with ci.yml's macos-turn in it, ended `conclusion`; `alone`: its backend passed. */
+const withTurn = (conclusion, { steps = [], alone = false, says = [] } = {}) => {
+  const rec = recorded("starved");
+  rec.jobs.push({ id: 77, name: "macos-turn", status: "completed", conclusion, created_at: "2026-12-23T12:32:05Z", completed_at: "2026-12-23T12:47:06Z", steps });
+  if (alone) Object.assign(rec.jobs.find((j) => j.name === "backend"), { conclusion: "success", steps: [{ name: "cargo test", conclusion: "success" }] });
+  rec.annotations["77"] = says;
+  return rec;
+};
+const RAN = [{ name: "Set up job", conclusion: "failure" }];
+
+test("macos-turn is never the run's failure: beside a starved backend, however it ended, the run is re-run", () => {
+  for (const [conclusion, steps] of [["success", RAN], ["skipped", []], ["cancelled", []], ["cancelled", RAN], ["failure", RAN]]) {
+    const rec = withTurn(conclusion, { steps, says: [{ annotation_level: "failure", message: "The runner has received a shutdown signal." }] });
+    const state = { main: rec.run.head_sha, runs: [rec] };
+    for (const [how, r] of [["run", one(rec, state)], ["sweep", run(state)]]) {
+      assert.equal(r.code, 0, r.out);
+      assert.equal(r.reruns.length, 1, `${how}, ${conclusion}: ${r.out}`);
+    }
+  }
+  // And it hides nothing: a backend that failed is a result, whatever macos-turn was.
+  for (const conclusion of ["success", "skipped", "cancelled", "failure"]) {
+    const rec = withTurn(conclusion);
+    Object.assign(rec.jobs.find((j) => j.name === "backend"), { conclusion: "failure", steps: RAN });
+    const state = { main: rec.run.head_sha, runs: [rec] };
+    for (const r of [one(rec, state), run(state)]) assert.deepEqual([r.code, r.reruns], [0, []], `${conclusion}: ${r.out}`);
+  }
+});
+
+test("a run that lost only its macos-turn is no failure and not green either: re-run, at once when GitHub says it had no runner", () => {
+  const lost = withTurn("cancelled", { alone: true, says: NO_RUNNER });
+  assert.equal(one(lost).reruns.length, 1);
+  assert.equal(run({ main: lost.run.head_sha, runs: [lost] }).reruns.length, 1);
+  const broke = withTurn("failure", { alone: true, steps: RAN, says: [{ annotation_level: "failure", message: "The runner has received a shutdown signal." }] });
+  const r = one(broke);
+  assert.deepEqual([r.code, r.reruns], [0, []], r.out);
+  assert.match(r.out, /GitHub doesn't say/);
+  assert.equal(run({ main: broke.run.head_sha, runs: [broke] }).reruns.length, 1, "the step before each build and review picks it up");
+});
+
 test("run: a green run, another workflow's, and one that something newer replaced are left alone", () => {
   const newer = (over) => ({ runs: [recorded("starved"), recorded("starved", { id: 9, created_at: "2026-12-23T12:50:00Z", ...over })] });
   for (const [r, why] of [
@@ -326,7 +365,7 @@ test("rerun-starved.yml runs main's script on two numbers, with no more rights t
 });
 
 test("ci.yml and release.yml ask for their own run, in a job that holds only actions: write and can't fail the run", () => {
-  for (const [file, needs, when] of [["ci.yml", "[frontend, changes, backend, repo-rules, sandbox-end]", "contains(needs.*.result, 'abandoned')"], ["release.yml", "release", "needs.release.result == 'abandoned'"]]) {
+  for (const [file, needs, when] of [["ci.yml", "[frontend, changes, macos-turn, backend, repo-rules, sandbox-end]", "contains(needs.*.result, 'abandoned')"], ["release.yml", "release", "needs.release.result == 'abandoned'"]]) {
     const live = workflow(file), at = live.indexOf("\n  rerun-starved:\n");
     assert.ok(at > 0, file);
     const job = live.slice(at);

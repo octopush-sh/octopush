@@ -6223,8 +6223,9 @@ pub struct RefreshPricingResult {
     pub models_updated: u32,
     pub models_total: u32,
     pub fetched_at: String,
-    /// Ledger rows that were recorded at $0 because their model had no
-    /// price yet and got a price on this refresh.
+    /// Ledger rows whose price this refresh changed: ones recorded at $0
+    /// because their model had no price yet, and ones priced on Claude Code's
+    /// canonical name whose own model has a price now.
     #[serde(default)]
     pub events_repriced: u32,
 }
@@ -6361,31 +6362,34 @@ static REPRICE_LEDGER_LOCK: parking_lot::Mutex<()> = parking_lot::const_mutex(()
 
 /// Price every unpriced ledger row with the catalog as it stands now (rows
 /// whose model is still unpriced stay at $0, marked `'unpriced'`; an
-/// explicit $0 marks them `'computed'`). Runs once at startup, after a
-/// pricing refresh, and on demand — one call at a time
+/// explicit $0 marks them `'computed'`), and every row priced on Claude
+/// Code's canonical name whose own model has a price by now. Runs once at
+/// startup, after a pricing refresh, and on demand — one call at a time
 /// ([`REPRICE_LEDGER_LOCK`]). Prices are resolved WITHOUT the DB lock
 /// (one cached catalog load), each write batch is one transaction, and the
 /// two one-time passes — classifying legacy $0 rows and correcting spend
 /// billed at a known-wrong builtin price — are gated by `app_meta` flags so
-/// a launch does not rescan the whole ledger. Returns rows that got a price.
+/// a launch does not rescan the whole ledger. Returns the rows whose price
+/// changed, whichever pass changed it.
 pub(crate) fn reprice_ledger(db: &Arc<parking_lot::Mutex<crate::db::Db>>) -> AppResult<usize> {
     // Taken before any DB lock, never while holding one.
     let _pass = REPRICE_LEDGER_LOCK.lock();
     let router = crate::token_engine::catalog();
-    let price = |m: &str| crate::token_engine::prices_in(router.as_deref(), m);
+    let price = |m: &str| crate::token_engine::lookup_in(router.as_deref(), m);
 
+    let mut n = 0usize;
     if db.lock().meta_get(LEDGER_STALE_PRICES_FIXED)?.is_none() {
         // Fresh pass over every stale id: covers the GPT-4o fix too.
         let mut ids: Vec<&str> = crate::provider_router::STALE_BUILTIN_PRICES.iter().map(|(id, _)| *id).collect();
         ids.dedup();
-        fix_stale_prices(db, &price, &ids, true)?;
+        n += fix_stale_prices(db, &price, &ids, true)?;
         let d = db.lock();
         d.meta_set(LEDGER_STALE_PRICES_FIXED, "done")?;
         d.meta_set(LEDGER_STALE_PRICES_FIXED_GPT4O, "done")?;
     } else if db.lock().meta_get(LEDGER_STALE_PRICES_FIXED_GPT4O)?.is_none() {
         // Upgraded past the October pass: correct the GPT-4o rows only. Its
         // change is not a uniform rescale, so DIRECT stages are never scaled.
-        fix_stale_prices(db, &price, GPT4O_STALE_IDS, false)?;
+        n += fix_stale_prices(db, &price, GPT4O_STALE_IDS, false)?;
         db.lock().meta_set(LEDGER_STALE_PRICES_FIXED_GPT4O, "done")?;
     }
 
@@ -6393,7 +6397,7 @@ pub(crate) fn reprice_ledger(db: &Arc<parking_lot::Mutex<crate::db::Db>>) -> App
     let candidates = db.lock().reprice_candidates(classify_legacy)?;
     let plan = crate::db::plan_reprice(&candidates, &price);
     let d = db.lock();
-    let n = d.apply_reprice(&plan)?;
+    n += d.apply_reprice(&plan)?;
     if classify_legacy {
         d.meta_set(LEDGER_UNPRICED_CLASSIFIED, "done")?;
     }
@@ -6411,18 +6415,19 @@ pub(crate) fn reprice_ledger(db: &Arc<parking_lot::Mutex<crate::db::Db>>) -> App
 /// output prices didn't change, correct ledger rows only). The caller gates
 /// each pass with its `app_meta` flag: `ledger_stale_price_fix_2026_10_v1`
 /// runs every id; installs that already had it get a GPT-4o-only pass under
-/// `ledger_stale_price_fix_2026_11_gpt4o_v1`, with no stage scaling.
+/// `ledger_stale_price_fix_2026_11_gpt4o_v1`, with no stage scaling. Returns
+/// the ledger rows whose cost changed.
 fn fix_stale_prices(
     db: &Arc<parking_lot::Mutex<crate::db::Db>>,
-    price: &dyn Fn(&str) -> Option<crate::token_engine::ModelPrices>,
+    price: &dyn Fn(&str) -> crate::token_engine::PriceLookup,
     ids: &[&str],
     scale_direct: bool,
-) -> AppResult<()> {
+) -> AppResult<usize> {
     let mut ratios: Vec<(String, f64)> = Vec::new();
     for id in ids.iter().filter(|_| scale_direct) {
         // The first listed tuple is the full stale default.
         let Some((_, stale)) = crate::provider_router::STALE_BUILTIN_PRICES.iter().find(|(i, _)| i == id) else { continue };
-        let Some(now) = price(id) else { continue };
+        let Some(now) = price(id).prices() else { continue };
         let cols = [now.input_per_m, now.output_per_m, now.cache_read_per_m, now.cache_creation_per_m];
         let r = cols[0] / stale[0];
         if cols.iter().zip(stale.iter()).all(|(n, s)| (n / s - r).abs() < 1e-9) && r < 1.0 {
@@ -6444,11 +6449,11 @@ fn fix_stale_prices(
     if repriced + stages > 0 {
         tracing::info!(rows = repriced, stages, "corrected spend billed at a stale builtin price");
     }
-    Ok(())
+    Ok(repriced)
 }
 
 /// Re-price the ledger's unpriced rows on demand (Settings › Usage, next to
-/// the "unpriced" notice). Returns how many rows got a price.
+/// the "unpriced" notice). Returns how many rows changed price.
 #[tauri::command]
 pub async fn reprice_spend(state: State<'_, AppState>) -> AppResult<u32> {
     Ok(reprice_ledger(&state.db)? as u32)

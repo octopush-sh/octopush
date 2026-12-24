@@ -385,7 +385,7 @@ test("ci.yml: backend is skipped only on an explicit false from the base's class
   assert.match(live(ci), /\non:\n  pull_request:\n  merge_group:\n    types: \[checks_requested\]\n  push:\n    branches: \[main\]\n/);
   assert.match(live(ci), /\n  workflow_dispatch:\n/);
   const backend = live(job("backend"));
-  assert.match(backend, /\n    needs: changes\n/);
+  assert.match(backend, /\n    needs: \[changes, macos-turn\]\n/);
   assert.match(backend, /\n    if: \$\{\{ !cancelled\(\) && !\(needs\.changes\.result == 'success' && needs\.changes\.outputs\.rust == 'false'\) \}\}\n/,
     "a failed or odd classifier runs the backend");
   const changes = live(job("changes"));

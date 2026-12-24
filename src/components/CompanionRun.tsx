@@ -5,6 +5,7 @@ import { runBuildEndedAt, useTerminalsStore } from "../stores/terminalsStore";
 import { useRunRecipeStore } from "../stores/runRecipeStore";
 import { useSessionUsage } from "../hooks/useSessionUsage";
 import { baseName, commitCount } from "../lib/reviewSource";
+import { estimatedCostNote } from "../lib/cost";
 import {
   changesMeta,
   MAX_CHANGE_ROWS,
@@ -93,10 +94,22 @@ const VALUE = "octo-tabular m-0 truncate text-right font-mono text-[11.5px] text
 
 /** The session's spend as the Spent row prints it. Every call unpriced: the
  *  cost is unknown, never `$0.00` (the rule Talk's cost line follows). Some
- *  unpriced: the figure is a floor, and the row says so itself. */
-export function spentLabel(usage: Pick<SessionUsage, "spentUsd" | "calls" | "unpricedCalls">): string {
-  if (usage.unpricedCalls <= 0) return usd(usage.spentUsd);
-  return usage.unpricedCalls >= usage.calls ? "unpriced" : `${usd(usage.spentUsd)} · partly unpriced`;
+ *  unpriced: the figure is a floor, and the row says so itself. Some on
+ *  replies that ended early: the figure is approximate, `≈ $1.50` (#1735). */
+export function spentLabel(usage: Pick<SessionUsage, "spentUsd" | "calls" | "unpricedCalls" | "estimatedCalls">): string {
+  if (usage.unpricedCalls > 0 && usage.unpricedCalls >= usage.calls) return "unpriced";
+  const figure = (usage.estimatedCalls ?? 0) > 0 ? `≈ ${usd(usage.spentUsd)}` : usd(usage.spentUsd);
+  return usage.unpricedCalls > 0 ? `${figure} · partly unpriced` : figure;
+}
+
+/** The Spent row's tooltip. */
+export function spentTitle(usage: Pick<SessionUsage, "calls" | "unpricedCalls" | "estimatedCalls">): string {
+  const base =
+    usage.unpricedCalls > 0
+      ? `This session's cost in the ledger · ${usage.unpricedCalls} of ${usage.calls} model calls ran on a model with no price and are not in it`
+      : `This session's cost in the ledger · ${usage.calls} model calls`;
+  const estimated = estimatedCostNote(usage.estimatedCalls ?? 0);
+  return estimated ? `${base}. ${estimated}` : base;
 }
 
 function ContextSection({ workspaceId }: { workspaceId: string }) {
@@ -146,7 +159,6 @@ function ContextBody({ usage }: { usage: SessionUsage }) {
   const { pct, tone } = contextTone(contextTokens ?? 0, maxContext ?? 0, compactAt, true);
   const warn = contextTokens != null && maxContext != null && tone !== "ok";
   const compactNote = compactAt != null ? `; Claude Code ${compactCaption(compactAt, !!usage.compactCertain)}` : "";
-  const unpriced = usage.unpricedCalls > 0;
   return (
     <div className="px-3.5 pt-1">
       {contextTokens != null && (
@@ -171,11 +183,7 @@ function ContextBody({ usage }: { usage: SessionUsage }) {
         <dd
           data-testid="run-context-spent"
           className={VALUE}
-          title={
-            unpriced
-              ? `This session's cost in the ledger · ${usage.unpricedCalls} of ${usage.calls} model calls ran on a model with no price and are not in it`
-              : `This session's cost in the ledger · ${usage.calls} model calls`
-          }
+          title={spentTitle(usage)}
         >
           {spentLabel(usage)}
         </dd>
