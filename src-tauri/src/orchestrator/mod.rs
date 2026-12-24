@@ -21,6 +21,7 @@ pub mod roles;
 pub mod runner;
 pub mod sandbox;
 pub mod sign_in;
+pub mod stop;
 pub mod types;
 pub mod worker;
 
@@ -395,10 +396,9 @@ pub struct Orchestrator {
     /// The Routines firing right now, by id, each with its fire's phase
     /// (`routines::FireGuard`): one fire at a time per Routine.
     pub(crate) routine_fires: Mutex<std::collections::HashMap<String, &'static str>>,
-    /// Per-run cancel flags for the batch currently in flight. A FRESH flag
-    /// is installed by the drive loop before each BATCH of concurrent stages
-    /// and removed after it, so a stop lands on everything the run currently
-    /// has in flight — and never on a later batch.
+    /// The stop flag of each run being driven (`stop.rs`): a FRESH one per
+    /// drive, so a stop lands on everything the run has in flight and on what
+    /// the drive would start next — and never on a later drive.
     cancels: Mutex<std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
     /// Run ids the director asked to pause. Consumed at the next stage boundary:
     /// the next pending stage is parked (awaiting_checkpoint) exactly like the
@@ -1115,7 +1115,8 @@ impl Orchestrator {
     /// now-pending stage, which resolves to the escalate model/effort); `false`
     /// to halt as usual. Bounded to exactly one escalation by the sticky
     /// `escalated` flag. Only ever called from the `Failed` arm — a blocked
-    /// stage (`AwaitingCheckpoint`) and an aborted run never reach here.
+    /// stage (`AwaitingCheckpoint`), a stopped drive (`handle_stopped_outcome`)
+    /// and an aborted run never reach here.
     pub(crate) fn try_escalate(&self, run_id: &str, stage: &RunStageRow) -> AppResult<bool> {
         // The drive loop's Failed arm hands us a clone captured BEFORE the stage
         // ran (pre-run state: cost 0, tokens 0, no artifact/error). Re-read the
@@ -1329,7 +1330,7 @@ impl Orchestrator {
         &self,
         run: &crate::db::RunRow,
         stage: &RunStageRow,
-        // The BATCH's shared cancel flag, installed by the drive loop —
+        // The drive's stop flag, shared by its stages (`stop.rs`):
         // `stop_current_stage`/`abort_run` raise it to interrupt everything
         // the run currently has in flight.
         cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -1707,6 +1708,9 @@ impl Orchestrator {
                 first_build: first_build_tools,
                 ports,
             };
+            // A detached run's Stop, ahead of the worker's next poll: the
+            // runner checks the flag before it starts anything.
+            self.stop_raised(&run.id, &ctx.cancel);
             match &self.test_runner {
                 Some(r) => r.run(&spec, &input, &ctx).await,
                 None => self.runner_for(&spec.substrate).run(&spec, &input, &ctx).await,
@@ -2470,7 +2474,8 @@ impl Orchestrator {
         Ok(())
     }
 
-    async fn drive_inner(&self, run_id: &str, mut skip_budget_once: bool) -> AppResult<RunStatus> {
+    /// The batches of one drive ([`Self::drive_inner`]), until `stop` or a park.
+    async fn drive_batches(&self, run_id: &str, mut skip_budget_once: bool, stop: &stop::DriveStop) -> AppResult<RunStatus> {
         // In a mission that ships nothing a crew drives only when every
         // stage can (#1275: no Codex stage, no action role), whatever started
         // the drive.
@@ -2655,6 +2660,12 @@ impl Orchestrator {
                 return Ok(RunStatus::Paused);
             }
 
+            // Stopped since the last batch, or during the checks above: the
+            // next stage doesn't start (#1955).
+            if let Some(status) = self.park_if_stopped(run_id, &carrier_id, stop)? {
+                return Ok(status);
+            }
+
             // A First build's posture and boundary (#1318): parked when the
             // posture ended, a fact no longer holds, or the boundary isn't
             // proven for this segment.
@@ -2681,15 +2692,14 @@ impl Orchestrator {
                 .filter(|r| *r > 0.0)
                 .map(|r| r / batch.len() as f64);
 
-            // ONE cancel flag for the whole batch: "Stop" stops everything the
-            // run currently has in flight.
-            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            self.cancels.lock().insert(run_id.to_string(), Arc::clone(&cancel));
+            // ONE stop flag for the whole drive: "Stop" stops everything the
+            // run currently has in flight, and what would follow it.
+            let cancel = Arc::clone(&stop.flag);
             // A batch launched outside the ship-nothing posture is stopped if
             // the workspace's mission comes to ship nothing while it runs
             // (#1275): its stages carry none of the posture's gates, so the
             // run pauses for recovery and its next drive meets them.
-            let tightened = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let tightened = Arc::clone(&stop.tightened);
             // A First build's stages already ship nothing (#1318).
             let watch = if first_build.is_some() { None } else { self.watch_posture(&run.workspace_id, &cancel, &tightened) };
             // HEAD as the batch starts, to record the commits its stages
@@ -2712,7 +2722,6 @@ impl Orchestrator {
                     self.journal_notice(run_id, &s.id, POSTURE_TIGHTENED);
                 }
             }
-            self.cancels.lock().remove(run_id);
             self.emit_run_update(run_id);
 
             // An abort issued WHILE the batch was in flight wins over whatever
@@ -2752,7 +2761,13 @@ impl Orchestrator {
                         must_pause = true;
                     }
                     Ok((status, verdict)) => {
-                        match self.handle_stage_outcome(run_id, stage, status, verdict, &mut looped_targets, first_build_now) {
+                        // A stopped drive restarts nothing by itself (#1955).
+                        let handled = if self.stop_raised(run_id, &stop.flag) {
+                            self.handle_stopped_outcome(run_id, stage, status, verdict)
+                        } else {
+                            self.handle_stage_outcome(run_id, stage, status, verdict, &mut looped_targets, first_build_now)
+                        };
+                        match handled {
                             Ok(pause) => must_pause |= pause,
                             Err(e) => {
                                 if first_err.is_none() {
@@ -2770,6 +2785,7 @@ impl Orchestrator {
                     }
                 }
             }
+            self.drop_plan_resume_if_stopped(run_id, stop);
             for stage in plan_parked {
                 let reason = self.park_reason(run_id, stage);
                 self.emit_checkpoint(run_id, &stage.id, reason);
@@ -3801,9 +3817,6 @@ impl Orchestrator {
         self.director_pauses.lock().insert(run_id.to_string());
     }
 
-    /// Signal the run's in-flight stages (if any) to stop. Each substrate
-    /// halts at its next cancel check; the stages land as failed in the
-    /// existing halt-recovery flow. No-op when nothing is in flight.
     /// While a batch launched outside the ship-nothing posture runs, check
     /// every [`POSTURE_WATCH_SECS`] whether workspace `workspace_id`'s
     /// mission has come to ship nothing (#1275); if it has, raise the batch's
@@ -3834,13 +3847,6 @@ impl Orchestrator {
                 }
             }
         }))
-    }
-
-    pub fn stop_current_stage(&self, run_id: &str) -> AppResult<()> {
-        if let Some(flag) = self.cancels.lock().get(run_id) {
-            flag.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        Ok(())
     }
 
     pub async fn abort_run(&self, run_id: &str) -> AppResult<()> {

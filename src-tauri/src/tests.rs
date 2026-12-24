@@ -6213,7 +6213,7 @@ mod orchestrator_tests {
 
     /// A stage launched before its workspace's mission came to ship nothing
     /// is stopped once it does (#1275): the run pauses for recovery and the
-    /// journal says why.
+    /// journal says why. A stage with an escalation policy too (#1955).
     #[tokio::test]
     async fn a_stage_running_when_the_posture_tightens_is_stopped() {
         /// Runs until its cancel flag is raised (up to 30 s).
@@ -6240,6 +6240,7 @@ mod orchestrator_tests {
         let pid = db.lock().insert_pipeline("Stoppable", "d", false).unwrap();
         db.lock().insert_pipeline_stage(&pid, 0, "plan", "m", "api", false, None, 0, None, 25).unwrap();
         let run_id = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        db.lock().conn_ref().execute("UPDATE run_stages SET escalate_model = 'strong-m' WHERE run_id = ?1", [&run_id]).unwrap();
         let captured = Arc::new(Mutex::new(None));
         let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
         let orch = Arc::new(Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(PatientRunner { captured: Arc::clone(&captured) })));

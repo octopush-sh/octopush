@@ -5419,6 +5419,11 @@ impl CliRunner {
                 emitter.notice(&format!("{} {}", note.line, note.how));
             }
         }
+        // Stopped before this process, or between a resume that failed and
+        // its fresh run: nothing starts (#1955).
+        if ctx.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(failed_stage(&crate::orchestrator::runner::unfinished_stage_error(true, 0)));
+        }
         let mut child = match command.spawn() {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
