@@ -1166,6 +1166,15 @@ impl Orchestrator {
         {
             return Ok(false);
         }
+        // A skill or command in the prompt couldn't build its prompt (#1669):
+        // a stronger model gets the same prompt, which can never build.
+        if fresh
+            .error
+            .as_deref()
+            .is_some_and(crate::orchestrator::cli_runner::is_skill_prompt_failed)
+        {
+            return Ok(false);
+        }
         // Claude Code's own Bash sandbox couldn't start, and its refusal was
         // the stage's last Bash result: a stronger model meets the same refusal.
         if fresh
