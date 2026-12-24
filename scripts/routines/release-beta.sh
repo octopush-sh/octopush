@@ -222,18 +222,19 @@ No tag was pushed. Closing this PR; the next run starts over (\`bash scripts/rou
   exit 2
 }
 
-# Wait for CI on a commit; with a branch, only its runs there count. Returns 0
-# green, 1 red, 2 no verdict: time ran out, or GitHub had no runner for it
-# (CI_WHY says which). Every look is at one attempt of one run (lib.sh
-# ci_verdict_for), so a re-run landing meanwhile is never read as a failure, and
-# what can't be read is looked at again, until time runs out. Each attempt gets
-# the full CI_TIMEOUT, whoever asked for it: this wait, or somebody else between
-# two looks (rerun-starved.yml), which shows as the run's attempt going up.
+# Wait for CI on a commit; with a branch, only its runs there count, and with a
+# run id, only the runs after it. Returns 0 green, 1 red, 2 no verdict: time ran
+# out, or GitHub had no runner for it (CI_WHY says which). Every look is at one
+# attempt of one run (lib.sh ci_verdict_for), so a re-run landing meanwhile is
+# never read as a failure, and what can't be read is looked at again, until time
+# runs out. Each attempt gets the full CI_TIMEOUT, whoever asked for it: this
+# wait, or somebody else between two looks (rerun-starved.yml), which shows as
+# the run's attempt going up.
 CI_WHY=""
-await_ci() { # <sha> [branch]
-  local sha="$1" branch="${2:-}" verdict ci id attempt rc seen="" last=0 waited=0 retries=0
+await_ci() { # <sha> [branch] [after run id]
+  local sha="$1" branch="${2:-}" after="${3:-}" verdict ci id attempt rc seen="" last=0 waited=0 retries=0
   while :; do
-    verdict="$(ci_verdict_for "$REPO" "$sha" "$branch")" || verdict=unreadable
+    verdict="$(ci_verdict_for "$REPO" "$sha" "$branch" "$after")" || verdict=unreadable
     read -r ci id attempt <<< "$verdict"
     if [[ -n "$id" ]]; then
       if [[ "$id" == "$seen" && "$attempt" -gt "$last" ]]; then waited=0; fi
@@ -468,14 +469,18 @@ release_merge() { # <next> <since>
 
 # CI on one exact commit, the release PR's merge: pushed as its own branch
 # (release-check/v<version>, so no other dispatch on main can cancel it) and
-# waited for. Only runs on that branch count. Returns 0 green, 1 red, 2 no
-# verdict (timeout, or only lost runners after the re-runs: "retry", not red).
+# waited for. Only the run started here counts, not an earlier night's on that
+# branch, which GitHub still lists first for a few seconds. Returns 0 green,
+# 1 red, 2 no verdict (timeout, or only lost runners after the re-runs: "retry",
+# not red).
 verify_merge() {
-  local version="$1" merge="$2" ref="release-check/v$1" rc
+  local version="$1" merge="$2" ref="release-check/v$1" earlier rc
+  earlier="$(ci_run_for "$REPO" "$merge" "$ref")" || { echo "could not read the runs on $ref" >&2; return 2; }
+  read -r _ earlier _ <<< "$earlier"
   g "${PUSH_AUTH[@]}" push --quiet --force origin "$merge:refs/heads/$ref" || { echo "could not push $ref" >&2; return 2; }
   gh api -X POST "repos/$REPO/actions/workflows/ci.yml/dispatches" -f ref="$ref" >/dev/null || { echo "could not start CI on $ref" >&2; return 2; }
   echo "CI started on $ref ($merge)"
-  await_ci "$merge" "$ref" && rc=0 || rc=$?
+  await_ci "$merge" "$ref" "$earlier" && rc=0 || rc=$?
   [[ "$rc" != 2 ]] || echo "$CI_WHY" >&2
   g "${PUSH_AUTH[@]}" push --quiet origin ":refs/heads/$ref" >/dev/null 2>&1 || true
   return "$rc"

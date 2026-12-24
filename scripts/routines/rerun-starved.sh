@@ -10,13 +10,13 @@
 #                               The nightly builder and review run this.
 #   rerun-starved.sh run <run-id> <attempt>
 #                               that attempt of one ci.yml or release.yml run,
-#                               as soon as it ends (rerun-starved.yml). Only
-#                               when GitHub's own annotation says no runner
-#                               took its jobs, and nothing has replaced it: its
-#                               commit is still main's head or an open PR's,
-#                               and it is that commit's newest CI run (for
-#                               release.yml, the newest release run).
+#                               as soon as it ends (rerun-starved.yml), when
+#                               nothing has replaced it: its commit is still
+#                               main's head or an open PR's, and it is that
+#                               commit's newest CI run (for release.yml, the
+#                               newest release run).
 #
+# Both only when GitHub's own annotation says no runner took its jobs.
 # At most STARVED_MAX_ATTEMPTS attempts per run in all (lib.sh); after that it
 # is left for a person. Exit 0 always unless gh itself fails (2).
 set -euo pipefail
@@ -29,25 +29,35 @@ live_shas() {
   gh api "repos/$REPO/commits/main" --jq .sha </dev/null || { echo "could not read main" >&2; return 1; }
 }
 
+# Re-run one starved run the sweep found, and say what came of it. 0: re-ran it.
+sweep_one() { # <what to call it> <run id> <attempt>
+  local rc said
+  run_lost_its_runners "$REPO" "$2" "$3" && rc=0 || rc=$?
+  case "$rc" in
+    0) said="$(rerun_starved_run "$REPO" "$2" "$3" 2>&1)" || true ;;
+    2) said="could not read why its jobs were cancelled, the next sweep looks again" ;;
+    # Neither red nor green to the other scripts, so nobody else would say so.
+    *) echo "::warning::$1: its jobs ran no step, but GitHub doesn't say it found no runner for them. Left for a person: https://github.com/$REPO/actions/runs/$2/attempts/$3"; return 1 ;;
+  esac
+  echo "$1: ${said:-re-ran it, its jobs never got a runner}"
+  [[ -z "$said" ]]
+}
+
 sweep() {
-  local shas sha starved id attempt said n=0
+  local shas sha starved id attempt n=0
   shas="$(live_shas)" || die "could not list the commits to look at"
   while read -r sha; do
     [[ -n "$sha" ]] || continue
     starved="$(ci_starved_run_for "$REPO" "$sha")" || continue
     [[ -n "$starved" ]] || continue
     read -r id attempt <<< "$starved"
-    said="$(rerun_starved_run "$REPO" "$id" "$attempt" 2>&1)" || true
-    if [[ -z "$said" ]]; then said="re-ran it, its jobs never got a runner"; n=$((n + 1)); fi
-    echo "CI run $id (${sha:0:7}): $said"
+    if sweep_one "CI run $id (${sha:0:7})" "$id" "$attempt"; then n=$((n + 1)); fi
   done <<< "$shas"
   # The newest release build: release-beta.sh dispatches it and exits, so
   # nothing else notices when it starves.
   if starved="$(release_starved_run "$REPO")" && [[ -n "$starved" ]]; then
     read -r id attempt <<< "$starved"
-    said="$(rerun_starved_run "$REPO" "$id" "$attempt" 2>&1)" || true
-    if [[ -z "$said" ]]; then said="re-ran it, its jobs never got a runner"; n=$((n + 1)); fi
-    echo "release run $id: $said"
+    if sweep_one "release run $id" "$id" "$attempt"; then n=$((n + 1)); fi
   fi
   echo "$n starved run(s) re-run"
 }
@@ -87,8 +97,9 @@ run_one() {
     3) echo "::warning::GitHub doesn't say run $id's jobs found no runner, but they look it: cancelled after about 15 minutes, with no step run. Nothing was re-run. Read why on https://github.com/$REPO/actions/runs/$id/attempts/$attempt: if GitHub words it differently now, update run_lost_its_runners (scripts/routines/lib.sh)"; return 0 ;;
     *) die "could not read why run $id's jobs were cancelled" ;;
   esac
-  # Last, right before the re-run: re-running an older commit's CI would cancel
-  # the newer one's (ci.yml's concurrency group).
+  # Last, right before the re-run: an older commit's CI is of no use, and would
+  # take the runner. A push that lands after this look keeps its CI: the re-run
+  # waits for it (ci.yml's concurrency).
   if [[ "$kind" == ci ]]; then
     shas="$(live_shas)" || die "could not list the commits whose CI matters"
     grep -qxF -- "$sha" <<< "$shas" || { echo "run $id's commit ${sha:0:7} is no longer main's head or an open PR's: left alone"; return 0; }

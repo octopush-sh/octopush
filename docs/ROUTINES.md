@@ -129,7 +129,8 @@ the lane's code is fetched. It runs `main`'s scripts and prints numbers only.
   - *The app*: the chain job holds this repo's `GITHUB_TOKEN` and nothing else (no App token, no
     secret). Its permissions are set on the job: `contents`, `issues` and `pull-requests` read,
     and `actions: write` to start the workflow. The workflow-wide permissions of the jobs that run
-    the agents, publish and merge are unchanged.
+    the agents, publish and merge are unchanged, but for `checks: read` on the two that run the
+    agents ([Runs that never got a runner](#runs-that-never-got-a-runner)).
   - *The website and Epiku*: the step that reads the lane's repo holds that lane's read-only token
     (`OCTOPUSH_WEB_TOKEN` or `OCTOPUSH_EPIKU_TOKEN`: issues, pull requests and actions, read,
     nothing else), which is revoked before the last step. The website's step also holds this
@@ -284,11 +285,20 @@ so the job alone doesn't tell them apart. The run's conclusion and the job's ann
 
 It re-runs only when the run ended `failure`, every job that didn't pass or skip was cancelled with
 no step run, and the first message is the only reason given for each. One job that really failed, or
-ran a step, and the run is left alone (`macos-turn` aside: it tests nothing, so it never counts as
-the failure). So is one that something replaced: the commit must still be
-`main`'s head or an open PR's, and the run that commit's newest CI (for `release.yml`, the newest
-release run). A merge group's commit is neither, so the queue's own second try covers it
-([The merge queue](#the-merge-queue)).
+ran a step, and the run is left alone. `macos-turn` and `rerun-starved` don't count: they test
+nothing, so neither is ever the failure, and a run that lost nothing else is re-run whatever ended
+them. A job list that is empty, or has a job without a conclusion yet, says nothing: look again.
+
+A run that something replaced is left alone too: the commit must still be `main`'s head or an open
+PR's, and the run that commit's newest CI (for `release.yml`, the newest release run). A push that
+lands just as the re-run is asked for keeps its CI: in `ci.yml` only a run's first attempt cancels
+the one in progress on its ref, a re-run waits for it. A merge group's commit is neither, so the
+queue's own second try covers it ([The merge queue](#the-merge-queue)).
+
+The step before each build and review (`rerun-starved.sh`, on `main`'s head, the open PRs' and the
+newest release run) judges the same way; `checks: read` on its job is for that message. When GitHub
+gives another reason it leaves the run for a person, with a warning on its own run at each look: the
+other scripts take such a run for neither red nor green, so nothing else would say so.
 
 GitHub may change those words one day. When the jobs look starved in every other way (cancelled after
 about 15 minutes with no step run) but the message is another, the run is left alone too, and a
@@ -307,7 +317,10 @@ whoever asked for it: the count starts again when the run's attempt goes up. Wha
 is their step's own limit (`nightly-release.yml`; `land` stops itself within its budget). The wait for
 `main`'s CI before a release is one limit of 30 min for everything, re-runs included. All three judge
 one attempt of one run at a time, so a re-run that lands while they look is never read as a failure.
-When GitHub can't be read they look again, and stop without a release if it still can't at the end.
+CI on a merge is only the run started for it: an earlier night's on the same `release-check/…`
+branch, which GitHub still lists first for a few seconds, is ignored.
+When GitHub can't be read, or its list of jobs doesn't say yet why the run failed, they look again,
+and stop without a release if that is still so at the end.
 
 **How it hears of a run.** GitHub emits no `workflow_run` for the runs `GITHUB_TOKEN` starts (the
 builder's PRs, the release PR, the release build), and nothing here counts on one for the runs it

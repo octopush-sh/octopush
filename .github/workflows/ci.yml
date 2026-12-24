@@ -18,12 +18,15 @@ permissions:
 
 # One run per ref: a new push to a branch cancels its older run. Each merge
 # group has a ref of its own (gh-readonly-queue/main/pr-<n>-<base sha>), so
-# groups never cancel each other; only a re-run of the same group would. When
-# the queue rebuilds a group (one ahead of it failed), the new group gets a new
-# ref and the old one's run just finishes unused.
+# groups never cancel each other. When the queue rebuilds a group (one ahead of
+# it failed), the new group gets a new ref and the old one's run just finishes
+# unused.
+# A re-run (attempt 2 and up) never cancels the run in progress, but waits for it
+# to end: it can be an older commit's, asked for in the very second a push
+# started the newer one's CI (rerun-starved.yml).
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.run_attempt == 1 }}
 
 jobs:
   frontend:
@@ -328,8 +331,8 @@ jobs:
     # run or by its timeout reads "cancelled". Ask rerun-starved.yml to re-run
     # it once this run ends; it checks everything again and decides. Asked from
     # here because GitHub emits no workflow_run for a run GITHUB_TOKEN started
-    # (an agent PR's, the release PR's). A refused request is only a warning: a
-    # failure here would make the run look like it really failed.
+    # (an agent PR's, the release PR's). A refused request is only a warning, and
+    # however this job ends it is never why the run failed (lib.sh HELPER_JOB).
     needs: [frontend, changes, macos-turn, backend, repo-rules, sandbox-end]
     if: always() && contains(needs.*.result, 'abandoned')
     runs-on: ubuntu-24.04

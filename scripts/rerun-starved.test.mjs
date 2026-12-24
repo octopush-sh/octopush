@@ -27,6 +27,8 @@ const sha = (c) => c.repeat(40);
 //   raceAfter    somebody else's re-run of the first run lands right after that many answers about runs
 //   refuse       GitHub refuses the re-run and the run stays as it is
 //   unreadable   GETs whose path contains this fail
+//   late         what GitHub's answers about jobs lack, one after another: "empty" (no job
+//                listed yet), "unsettled" (the backend has no conclusion yet), "" (nothing)
 const STUB = `#!/usr/bin/env node
 const { readFileSync, writeFileSync, appendFileSync } = require("node:fs");
 const { spawnSync } = require("node:child_process");
@@ -58,6 +60,9 @@ else if ((m = /actions\\/runs\\/(\\d+)(?:\\/attempts\\/(\\d+))?\\/jobs/.exec(pat
   // Once a run is re-run its latest jobs are the new attempt's, still queued; an attempt that ended keeps its own.
   const { run, jobs } = byId(m[1]), going = run.status !== "completed" && Number(m[2] ?? run.run_attempt) === run.run_attempt;
   out = { jobs: going ? jobs.map((j) => (j.conclusion === "cancelled" ? { ...j, status: "queued", conclusion: null } : j)) : jobs };
+  const late = (state.late ?? []).shift();
+  if (late) out.jobs = late === "empty" ? [] : jobs.map((j) => (j.name === "backend" ? { ...j, conclusion: null } : j));
+  save();
 }
 else if ((m = /actions\\/runs\\/(\\d+)$/.exec(path))) {
   out = byId(m[1]).run;
@@ -138,6 +143,20 @@ test("sweep: a run rerun-starved.yml got to first fails nothing and gets one new
   assert.equal(r.runs[0].run_attempt, 2);
 });
 
+test("sweep: GitHub's annotation decides too: another reason is left for a person, one it can't read for the next sweep", () => {
+  for (const name of ["starved", "releaseStarved"]) {
+    const rec = recorded(name), state = { main: rec.run.head_sha, runs: [rec] };
+    const unread = run({ ...state, unreadable: "/annotations" });
+    assert.deepEqual([unread.code, unread.reruns], [0, []], unread.out);
+    assert.match(unread.out, /run 51\d+.*: could not read why its jobs were cancelled, the next sweep looks again/);
+    rec.annotations = { [rec.jobs.find((j) => j.conclusion === "cancelled").id]: [{ annotation_level: "failure", message: "Something else ::error::x" }] };
+    const other = run(state);
+    assert.deepEqual([other.code, other.reruns], [0, []], other.out);
+    assert.match(other.out, /^::warning::.*Left for a person: https:\/\/github\.com\/o\/r\/actions\/runs\/51\d+\/attempts\/1$/m);
+    assert.doesNotMatch(other.out, /::error::/, "what the annotation says is not printed into the log");
+  }
+});
+
 // ── One run: rerun-starved.yml ──────────────────────────────────────
 
 /** `rerun-starved.sh run` on a recorded run whose commit is still main's head. */
@@ -215,43 +234,48 @@ test("run: a job that failed, or ran a step, is a result: nothing is re-run", ()
   }
 });
 
-/** The recorded starved run with ci.yml's macos-turn in it, ended `conclusion`; `alone`: its backend passed. */
-const withTurn = (conclusion, { steps = [], alone = false, says = [] } = {}) => {
+/** The recorded starved run with a job of ci.yml's that tests nothing in it, ended `conclusion`; `alone`: its backend passed. */
+const withHelper = (conclusion, { name = "macos-turn", steps = [], alone = false, says = [] } = {}) => {
   const rec = recorded("starved");
-  rec.jobs.push({ id: 77, name: "macos-turn", status: "completed", conclusion, created_at: "2026-12-23T12:32:05Z", completed_at: "2026-12-23T12:47:06Z", steps });
+  rec.jobs.push({ id: 77, name, status: "completed", conclusion, created_at: "2026-12-23T12:32:05Z", completed_at: "2026-12-23T12:47:06Z", steps });
   if (alone) Object.assign(rec.jobs.find((j) => j.name === "backend"), { conclusion: "success", steps: [{ name: "cargo test", conclusion: "success" }] });
   rec.annotations["77"] = says;
   return rec;
 };
 const RAN = [{ name: "Set up job", conclusion: "failure" }];
 
-test("macos-turn is never the run's failure: beside a starved backend, however it ended, the run is re-run", () => {
-  for (const [conclusion, steps] of [["success", RAN], ["skipped", []], ["cancelled", []], ["cancelled", RAN], ["failure", RAN]]) {
-    const rec = withTurn(conclusion, { steps, says: [{ annotation_level: "failure", message: "The runner has received a shutdown signal." }] });
+const HELPERS = ["macos-turn", "rerun-starved"];
+
+test("macos-turn and rerun-starved are never the run's failure: beside a starved backend, however one ended, the run is re-run", () => {
+  for (const name of HELPERS) for (const [conclusion, steps] of [["success", RAN], ["skipped", []], ["cancelled", []], ["cancelled", RAN], ["failure", RAN]]) {
+    const rec = withHelper(conclusion, { name, steps, says: [{ annotation_level: "failure", message: "The runner has received a shutdown signal." }] });
     const state = { main: rec.run.head_sha, runs: [rec] };
     for (const [how, r] of [["run", one(rec, state)], ["sweep", run(state)]]) {
       assert.equal(r.code, 0, r.out);
-      assert.equal(r.reruns.length, 1, `${how}, ${conclusion}: ${r.out}`);
+      assert.equal(r.reruns.length, 1, `${how}, ${name}, ${conclusion}: ${r.out}`);
     }
   }
-  // And it hides nothing: a backend that failed is a result, whatever macos-turn was.
-  for (const conclusion of ["success", "skipped", "cancelled", "failure"]) {
-    const rec = withTurn(conclusion);
+  // And it hides nothing: a backend that failed is a result, whatever the other was.
+  for (const name of HELPERS) for (const conclusion of ["success", "skipped", "cancelled", "failure"]) {
+    const rec = withHelper(conclusion, { name });
     Object.assign(rec.jobs.find((j) => j.name === "backend"), { conclusion: "failure", steps: RAN });
     const state = { main: rec.run.head_sha, runs: [rec] };
-    for (const r of [one(rec, state), run(state)]) assert.deepEqual([r.code, r.reruns], [0, []], `${conclusion}: ${r.out}`);
+    for (const r of [one(rec, state), run(state)]) assert.deepEqual([r.code, r.reruns], [0, []], `${name}, ${conclusion}: ${r.out}`);
+  }
+  // Nor that GitHub cancelled the backend for another reason.
+  for (const name of HELPERS) {
+    const rec = withHelper("failure", { name, steps: RAN });
+    rec.annotations["158584628850"] = RECORDED.superseded.annotations["158578946208"];
+    for (const r of [one(rec), run({ main: rec.run.head_sha, runs: [rec] })]) assert.deepEqual([r.code, r.reruns], [0, []], `${name}: ${r.out}`);
   }
 });
 
-test("a run that lost only its macos-turn is no failure and not green either: re-run, at once when GitHub says it had no runner", () => {
-  const lost = withTurn("cancelled", { alone: true, says: NO_RUNNER });
-  assert.equal(one(lost).reruns.length, 1);
-  assert.equal(run({ main: lost.run.head_sha, runs: [lost] }).reruns.length, 1);
-  const broke = withTurn("failure", { alone: true, steps: RAN, says: [{ annotation_level: "failure", message: "The runner has received a shutdown signal." }] });
-  const r = one(broke);
-  assert.deepEqual([r.code, r.reruns], [0, []], r.out);
-  assert.match(r.out, /GitHub doesn't say/);
-  assert.equal(run({ main: broke.run.head_sha, runs: [broke] }).reruns.length, 1, "the step before each build and review picks it up");
+test("a run that lost only its macos-turn is no failure and not green either: re-run, whatever GitHub says ended the job", () => {
+  const lost = withHelper("cancelled", { alone: true, says: NO_RUNNER });
+  const broke = withHelper("failure", { alone: true, steps: RAN, says: [{ annotation_level: "failure", message: "The runner has received a shutdown signal." }] });
+  for (const rec of [lost, broke]) for (const r of [one(rec), run({ main: rec.run.head_sha, runs: [rec] })]) {
+    assert.deepEqual([r.code, r.reruns.length], [0, 1], r.out);
+  }
 });
 
 test("run: a green run, another workflow's, and one that something newer replaced are left alone", () => {
@@ -346,6 +370,18 @@ test("run: what can't be read, or a refusal that isn't somebody else's re-run, f
   assert.equal(r.runs[0].run_attempt, 1);
 });
 
+test("a job list that is empty, or has a job that hasn't settled, says nothing yet: no re-run, and never \"really failed\"", () => {
+  const rec = recorded("starved"), state = { main: rec.run.head_sha, runs: [rec] };
+  // The second: only the look at why GitHub cancelled the jobs gets the empty list.
+  for (const late of [["empty"], ["", "empty"], ["unsettled"]]) {
+    const r = one(rec, { late });
+    assert.deepEqual([r.code, r.reruns], [2, []], `${late}: ${r.out}`);
+    assert.doesNotMatch(r.out, /really failed/, `${late}`);
+    const swept = run({ ...state, late });
+    assert.deepEqual([swept.code, swept.reruns], [0, []], `${late}: ${swept.out}`);
+  }
+});
+
 // ── The workflows ───────────────────────────────────────────────────
 
 const workflow = (f) => readFileSync(join(ROOT, ".github/workflows", f), "utf8").split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
@@ -362,6 +398,10 @@ test("rerun-starved.yml runs main's script on two numbers, with no more rights t
   const event = [...live.matchAll(/github\.event\.workflow_run\.(\w+)/g)].map((m) => m[1]);
   assert.deepEqual([...new Set(event)].sort(), ["conclusion", "id", "run_attempt"], "no branch, title or commit of the run");
   assert.doesNotMatch(live, /secrets\./);
+});
+
+test("ci.yml: a push cancels the run before it on its ref; a re-run, which can be an older commit's, waits for the one going", () => {
+  assert.match(workflow("ci.yml"), /\nconcurrency:\n  group: ci-\$\{\{ github\.ref \}\}\n  cancel-in-progress: \$\{\{ github\.run_attempt == 1 \}\}\n/);
 });
 
 test("ci.yml and release.yml ask for their own run, in a job that holds only actions: write and can't fail the run", () => {

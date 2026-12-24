@@ -1512,6 +1512,7 @@ test("ci-failures: latest failed run per workflow, failed jobs and steps, cleane
       { id: 22, name: "consistency", conclusion: "failure", steps: [] },
       { id: 23, name: "ok", conclusion: "success", steps: [] },
       { id: 24, name: "macos-turn", conclusion: "failure", steps: [] },
+      { id: 25, name: "rerun-starved", conclusion: "failure", steps: [] },
     ] });
     if (p === `repos/${WEB_REPO}/actions/jobs/21/logs`) return log;
     if (p === `repos/${WEB_REPO}/actions/jobs/22/logs`) throw new Error("HTTP 410: log expired");
@@ -1521,7 +1522,7 @@ test("ci-failures: latest failed run per workflow, failed jobs and steps, cleane
   assert.match(out, /^- CI \/ build: failure\n  - step failed: npm run build\n  - src\/pages\/index\.astro:12 Unexpected token\n/);
   assert.match(out, /- CI \/ consistency: failure\n  - \(log unavailable\)$/, "one unreadable log is not fatal");
   assert.doesNotMatch(out, /\bok\b/);
-  assert.doesNotMatch(out, /macos-turn/, "a wait that broke is nothing for the builder to fix");
+  assert.doesNotMatch(out, /macos-turn|rerun-starved/, "a wait or a request that broke is nothing for the builder to fix");
   assert.ok(!seen.some((p) => p.includes("check-runs")), "never the checks API (the App has no Checks permission)");
   assert.equal(ciFailures(makeGh((a) => (a[0].includes("head_sha") ? JSON.stringify({ workflow_runs: [runs[0]] }) : "{}")), WEB_REPO, sha), NONE);
 });
@@ -2869,8 +2870,10 @@ test("conflict markers: every kind of marker line counts, CRLF too; text that on
 
 test("ciStatus: a run that only lost its runners says nothing; a cancelled job that ran steps is a real failure", async () => {
   const { ciStatus } = await import("./gh.mjs");
-  const run = (id, created_at, conclusion) => ({ id, name: "CI", created_at, status: "completed", conclusion });
-  const gh = (runs, jobs) => fakeGh([[/actions\/runs\?head_sha=x/, { workflow_runs: runs }], ...Object.entries(jobs).map(([id, j]) => [new RegExp(`actions/runs/${id}/jobs`), { jobs: j }])]).gh;
+  const run = (id, created_at, conclusion) => ({ id, name: "CI", created_at, status: "completed", conclusion, run_attempt: 1 });
+  // Somebody's re-run landed right after the list of runs: only attempt 1 still has the jobs that ended.
+  const requeued = [/actions\/runs\/\d+\/jobs/, { jobs: [{ conclusion: "success", steps: [{}] }, { conclusion: null, steps: [] }] }];
+  const gh = (runs, jobs) => fakeGh([[/actions\/runs\?head_sha=x/, { workflow_runs: runs }], ...Object.entries(jobs).map(([id, j]) => [new RegExp(`actions/runs/${id}/attempts/1/jobs`), { jobs: j }]), requeued]).gh;
   const starved = [{ conclusion: "success", steps: [{}] }, { conclusion: "cancelled", steps: [] }];
   assert.equal(ciStatus(gh([run(1, "1", "failure")], { 1: starved }), "o/r", "x"), "none", "starved, nothing before it");
   assert.equal(ciStatus(gh([run(1, "1", "success"), run(2, "2", "failure")], { 2: starved }), "o/r", "x"), "success", "the verdict before it holds");
@@ -2881,23 +2884,24 @@ test("ciStatus: a run that only lost its runners says nothing; a cancelled job t
   // main's CI: a starved head inherits its parent's verdict instead of reading red.
   const m = fakeGh([
     [/commits\/main$/, { sha: "h", parents: [{ sha: "p" }] }], [/commits\/p$/, { sha: "p", parents: [] }],
-    [/actions\/runs\?head_sha=h/, { workflow_runs: [run(9, "2", "failure")] }], [/actions\/runs\/9\/jobs/, { jobs: starved }],
+    [/actions\/runs\?head_sha=h/, { workflow_runs: [run(9, "2", "failure")] }], [/actions\/runs\/9\/attempts\/1\/jobs/, { jobs: starved }], requeued,
     [/actions\/runs\?head_sha=p/, { workflow_runs: [run(8, "1", "success")] }],
   ]).gh;
   assert.equal(mainCi(m).state, "green");
 });
 
-test("ciStatus: ci.yml's macos-turn is never a verdict: not while it waits, nor when it is lost or fails, and never a pass", async () => {
+test("ciStatus: ci.yml's macos-turn and rerun-starved are never a verdict: not while one runs, nor when it is lost or fails, and never a pass", async () => {
   const { ciStatus } = await import("./gh.mjs");
   const status = (over, jobs) => ciStatus(fakeGh([
-    [/actions\/runs\?head_sha=x/, { workflow_runs: [{ id: 1, name: "CI", created_at: "1", status: "completed", conclusion: "failure", ...over }] }],
-    [/actions\/runs\/1\/jobs/, { jobs }],
+    [/actions\/runs\?head_sha=x/, { workflow_runs: [{ id: 1, name: "CI", created_at: "1", status: "completed", conclusion: "failure", run_attempt: 1, ...over }] }],
+    [/actions\/runs\/1\/attempts\/1\/jobs/, { jobs }],
   ]).gh, "o/r", "x");
   const turn = (conclusion, steps = [{ name: "Set up job" }]) => ({ name: "macos-turn", conclusion, steps });
   const backend = (conclusion, steps = [{ name: "cargo test" }]) => ({ name: "backend", conclusion, steps });
   assert.equal(status({ status: "in_progress", conclusion: null }, [turn(null)]), "pending", "it waits: nothing merges, nothing is red");
   assert.equal(status({ conclusion: "cancelled" }, [turn("cancelled"), backend("cancelled", [])]), "none", "a newer push cancelled the run while it waited");
-  for (const how of [turn("cancelled", []), turn("cancelled"), turn("failure"), turn("skipped", [])]) {
+  const asks = { ...turn("failure"), name: "rerun-starved" };
+  for (const how of [turn("cancelled", []), turn("cancelled"), turn("failure"), turn("skipped", []), asks]) {
     assert.equal(status({}, [how, backend("cancelled", [])]), "none", `${how.conclusion}, beside a starved backend`);
     assert.equal(status({}, [how, backend("failure")]), "failure", `${how.conclusion}: it hides no failure`);
     assert.equal(status({}, [how, backend("cancelled")]), "failure", `${how.conclusion}: nor a backend that hit its timeout`);
@@ -2906,7 +2910,7 @@ test("ciStatus: ci.yml's macos-turn is never a verdict: not while it waits, nor 
     assert.equal(status({}, [how, backend("success")]), "none", `only ${how.conclusion}: re-run, no fix round`);
     assert.equal(status({}, [how, backend("skipped", [])]), "none", "even if GitHub skipped the backend with it: not green, so nothing merges");
   }
-  const m = fakeGh([[/commits\/main$/, { sha: "h", parents: [] }], [/actions\/runs\?head_sha=h/, { workflow_runs: [{ id: 1, name: "CI", created_at: "1", status: "in_progress", conclusion: null }] }], [/actions\/runs\/1\/jobs/, { jobs: [turn("failure")] }]]).gh;
+  const m = fakeGh([[/commits\/main$/, { sha: "h", parents: [] }], [/actions\/runs\?head_sha=h/, { workflow_runs: [{ id: 1, name: "CI", created_at: "1", status: "in_progress", conclusion: null }] }], [/actions\/runs\/1\/jobs/, { jobs: [turn("failure"), asks] }]]).gh;
   assert.equal(mainCi(m).state, "unknown", "and it doesn't turn a running CI red");
 });
 

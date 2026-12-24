@@ -139,13 +139,18 @@ const asJobs = (r, n) => {
   if (what(r, n) === "starved") return s.jobs;
   return s.jobs.map((j) => (j.name === "backend" ? { ...j, conclusion: what(r, n) === "failure" ? "failure" : "success", steps: [{ name: "cargo test" }] } : j));
 };
+// What an answer about an attempt that ended can lack for a while: every job ("empty"), or the backend's conclusion ("unsettled").
+const lacking = (r, jobs) => {
+  const how = ended(r) ? s.late?.shift() : "";
+  return how === "empty" ? [] : how === "unsettled" ? jobs.map((j) => (j.name === "backend" ? { ...j, conclusion: null } : j)) : jobs;
+};
 const byId = (id) => s.runs.find((r) => String(r.id) === id) ?? fail("Not Found (HTTP 404)");
 
 let m, out, about;
 if (args.includes("-X") && path.endsWith("/actions/workflows/ci.yml/dispatches")) {
   log();
   const branch = args.find((a) => a.startsWith("ref=")).slice("ref=".length), check = branch.startsWith("release-check/");
-  add({ branch, sha: headOf(branch), attempts: check ? s.check : s.pr, attempt: s.attempt ?? 1 });
+  add({ branch, sha: headOf(branch), attempts: check ? s.check : s.pr, attempt: s.attempt ?? 1, listed: clock + (s.lag ?? 0) });
   if (check && s.mainToo) add({ branch: "main", sha: headOf(branch), event: "push", created: clock + 5, attempts: ["never"] });
   save();
   process.exit(0);
@@ -158,11 +163,11 @@ if (args.includes("-X") && path.endsWith("/actions/workflows/ci.yml/dispatches")
   save();
   process.exit(0);
 } else if ((m = /\/actions\/runs\?head_sha=([0-9a-f]{40})/.exec(path))) {
-  about = s.runs.filter((r) => r.sha === m[1]);
+  about = s.runs.filter((r) => r.sha === m[1] && clock >= (r.listed ?? 0));
   out = { workflow_runs: about.map(asRun) };
 } else if ((m = /\/actions\/runs\/(\d+)(?:\/attempts\/(\d+))?(\/jobs)?(?:\?|$)/.exec(path))) {
   about = [byId(m[1])];
-  out = m[3] ? { jobs: asJobs(about[0], Number(m[2] ?? about[0].attempt)) } : asRun(about[0]);
+  out = m[3] ? { jobs: lacking(about[0], asJobs(about[0], Number(m[2] ?? about[0].attempt))) } : asRun(about[0]);
 } else {
   const { status } = spawnSync("bash", [__dirname + "/gh-rest", ...args], { stdio: "inherit" });
   // A PR opened with GITHUB_TOKEN: its head gets a second CI run, 5 s newer, parked until somebody approves it.
@@ -277,12 +282,16 @@ const originTags = (fx) => git(fx.origin, "tag", "--list");
  *   mainToo         a CI run of main's on the merge starts just after the one on release-check/…
  *   broken          [{ path, times }]: GETs that fail; refused: re-run requests that fail
  *   attempt         the attempt those runs are on already
+ *   lag             seconds until a run the script dispatches is in GitHub's lists
+ *   nights          so many earlier nights' runs on release-check/…, each starved 8 times
+ *   late            what GitHub's answers about the jobs of an ended run lack, one after another: "empty", "unsettled"
  * `go` runs the script on the simulated clock; the result also has the runs, the
  * re-runs the script asked for, and how long it took on that clock.
  */
 function withActions(fx, { main = [], ...scenario }) {
   const sha = git(fx.origin, "rev-parse", "main");
   const runs = main.length ? [{ id: 100, branch: "main", sha, event: "push", created: -3600, started: -3600, attempt: scenario.attempt ?? 1, attempts: main }] : [];
+  for (let n = scenario.nights ?? 0; n > 0; n--) runs.push({ id: 100 + runs.length, branch: "release-check/v0.4.90", sha, event: "workflow_dispatch", created: -86400 * n, started: -86400 * n, attempt: 8, attempts: ["starved"] });
   copyFileSync(join(fx.bin, "gh"), join(fx.bin, "gh-rest"));
   writeFileSync(join(fx.bin, "gh"), ACTIONS_STUB);
   writeFileSync(join(fx.bin, "sleep"), SLEEP_STUB); chmodSync(join(fx.bin, "sleep"), 0o755);
@@ -997,6 +1006,56 @@ test("starved: 8 attempts in all, then no verdict: nothing is tagged and the ver
     untouched(spent.fx, spent.r, name);
     gone(spent.fx);
   }
+});
+
+test("starved: an earlier night's spent run on the merge is never read as tonight's, however late GitHub lists that one", () => {
+  const wait = (attempts, scenario = {}) => WAITS["CI on the release's merge"](attempts, { nights: 2, lag: 40, ...scenario }, { OCTOPUSH_RELEASE_CI_POLL: "30" });
+  const ok = wait(["starved", "success"]);
+  assert.ok(ok.green, ok.r.out);
+  assert.deepEqual(ok.r.runs.map((x) => x.attempt), [8, 8, 2], "only tonight's run is re-run");
+  gone(ok.fx);
+  const red = wait(["failure"]);
+  assert.match(red.r.out, /abandoned: CI failed on its merge/, "tonight's result is a result");
+  gone(red.fx);
+  const never = wait(["success"], { lag: 1e9 });
+  assert.equal(never.r.code, 2, never.r.out);
+  assert.match(never.r.out, /CI did not finish within 45 min \(last: none\)/);
+  untouched(never.fx, never.r, "a run GitHub never lists");
+  gone(never.fx);
+  const unread = wait(["success"], { broken: [{ path: "head_sha=", times: 1e9 }] });
+  assert.equal(unread.r.code, 2, unread.r.out);
+  assert.match(unread.r.out, /could not read the runs on release-check\/v0\.4\.90/);
+  assert.equal(unread.r.runs.length, 2, "nothing was dispatched");
+  untouched(unread.fx, unread.r, "the runs can't be read");
+  gone(unread.fx);
+});
+
+test("starved: a job list that is empty, or has a job that hasn't settled, means \"look again\" before a version is given up", () => {
+  const wait = WAITS["CI on the release's merge"];
+  for (const how of ["empty", "unsettled"]) {
+    const once = wait(["starved", "success"], { late: [how] });
+    assert.ok(once.green, `${how}: ${once.r.out}`);
+    gone(once.fx);
+    const red = wait(["failure", "success"], { late: [how] });
+    assert.match(red.r.out, /abandoned: CI failed on its merge/, `${how}: the second look says what it was`);
+    assert.equal(red.r.asked.length, 0, `${how}: a failure isn't re-run`);
+    gone(red.fx);
+    const ever = wait(["failure"], { late: Array(99).fill(how) });
+    assert.equal(ever.r.code, 2, ever.r.out);
+    assert.match(ever.r.out, /CI did not finish within 45 min \(last: unreadable\)/, how);
+    untouched(ever.fx, ever.r, how);
+    gone(ever.fx);
+  }
+});
+
+test("starved: the job that asks for the re-run is never why a version is given up, nor hides a failure", () => {
+  const jobs = [...RECORDED.starved.jobs, { id: 79, name: "rerun-starved", status: "completed", conclusion: "failure", steps: [{ name: "Ask for the re-run" }] }];
+  const lost = WAITS["CI on the release's merge"](["starved", "success"], { jobs });
+  assert.ok(lost.green, lost.r.out);
+  gone(lost.fx);
+  const red = WAITS["CI on the release's merge"](["failure"], { jobs });
+  assert.match(red.r.out, /abandoned: CI failed on its merge/);
+  gone(red.fx);
 });
 
 test("starved: CI on the release's merge is judged by its own run, not by a newer one of main's on the same commit", () => {
