@@ -15,6 +15,7 @@ const ipcMock = {
   createPullRequest: vi.fn(),
   openFileInSystem: vi.fn(),
   suggestModel: vi.fn(),
+  getStack: vi.fn(),
 };
 vi.mock("../lib/ipc", () => ({ ipc: ipcMock }));
 const pushToast = vi.fn();
@@ -271,6 +272,39 @@ describe("PrComposer", () => {
     fireEvent.click(await screen.findByRole("menuitem", { name: "upstream/main" }));
     await waitFor(() => expect(ipcMock.aiComplete).toHaveBeenCalledTimes(2));
     expect(ipcMock.prDraftContext).toHaveBeenLastCalledWith("/w", "upstream/main");
+  });
+
+  it("a stacked mission proposes its prerequisite's branch, says why, and can go back (#1767)", async () => {
+    ready();
+    ipcMock.listBranches.mockResolvedValue({ local: ["main", "auth-flow", "feat/csv"], remote: ["origin/main"], repoDefault: "main" });
+    ipcMock.getStack.mockResolvedValue({
+      on: { workspace: "auth", workspaceId: "ws-0", branch: "auth-flow" },
+      landed: false,
+      startedFrom: "auth-flow",
+      ownBase: "main",
+    });
+    ipcMock.createPullRequest.mockResolvedValue({ number: 9, title: "t", url: "u", isDraft: false, state: "open" });
+    renderComposer();
+    await screen.findByText(/Drafted by/);
+    expect(ipcMock.getStack).toHaveBeenCalledWith("ws-1");
+    expect(ipcMock.prDraftContext).toHaveBeenCalledWith("/w", "auth-flow");
+    expect(screen.getByText("auth isn't merged yet, so this PR stacks on its branch.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Open it against main instead" }));
+    await waitFor(() => expect(ipcMock.prDraftContext).toHaveBeenLastCalledWith("/w", "main"));
+    expect(screen.queryByText(/stacks on its branch/)).toBeNull();
+    await screen.findByText(/Drafted by/);
+    fireEvent.click(screen.getByRole("button", { name: "Open the pull request" }));
+    await waitFor(() => expect(ipcMock.createPullRequest).toHaveBeenCalled());
+    expect(ipcMock.createPullRequest.mock.calls[0][1]).toBe("main");
+  });
+
+  it("a mission that isn't stacked keeps its own base and says nothing", async () => {
+    ready();
+    ipcMock.getStack.mockResolvedValue({ on: null, landed: true, startedFrom: "auth-flow", ownBase: "main" });
+    renderComposer();
+    await screen.findByText(/Drafted by/);
+    expect(ipcMock.prDraftContext).toHaveBeenCalledWith("/w", "main");
+    expect(document.querySelector('[data-tour="pr-composer-stacked"]')).toBeNull();
   });
 
   it("a new base keeps the human's edits and only re-checks the diff", async () => {

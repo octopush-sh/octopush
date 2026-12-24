@@ -8,6 +8,7 @@ import { pushToast } from "../components/Toasts";
 import { useWorkspaceStore } from "./workspaceStore";
 import { useRunsStore } from "./runsStore";
 import { useStartedFromStore } from "./startedFromStore";
+import { useStackStore } from "./stackStore";
 
 // "Starts after" (#960, slice 2). The links live in the backend
 // (`workspaces.after_*`); this store mirrors them, checks them on the app's
@@ -110,6 +111,7 @@ export const usePrerequisitesStore = create<PrerequisitesState>((set, get) => {
       const { startedFrom, reason } = await ipc.startFromPrerequisiteBranch(workspaceId);
       if (startedFrom) {
         useStartedFromStore.getState().record(workspaceId, startedFrom);
+        void useStackStore.getState().refresh(workspaceId);
         return ` It starts from ${afterName}'s branch.`;
       }
       return reason ? ` ${reason}` : "";

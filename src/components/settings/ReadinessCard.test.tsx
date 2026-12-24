@@ -62,7 +62,7 @@ beforeEach(() => {
   acknowledgeRepoHooks.mockReset().mockResolvedValue(undefined);
   modelRetirements.mockReset().mockImplementation(async (models: string[]) =>
     models.filter((m) => m.startsWith("claude-sonnet-4-5")).map((model) => ({
-      model, label: "Sonnet 4.5", retires: "2026-11-30", replacement: "claude-sonnet-5-5", replacementLabel: "Sonnet 5.5",
+      model, label: "Sonnet 4.5", platform: "firstParty", retires: "2026-11-30", replacement: "claude-sonnet-5-5", replacementLabel: "Sonnet 5.5",
     })),
   );
 });
