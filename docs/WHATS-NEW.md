@@ -276,14 +276,8 @@ Current anchors:
 | `settings-readiness-card` · `settings-readiness-again` · `settings-readiness-checked` | Settings › General: the Readiness card · its "Check again" ("Run the check" before the first run) · the "Checked 2m ago" meta (once a check answered) | `settings/ReadinessCard.tsx` |
 | `settings-readiness-disk` | Settings › General, Readiness card: the Disk space row | `settings/ReadinessCard.tsx` |
 | `settings-readiness-codex` | Settings › General, Readiness card: the Codex CLI row (only when a saved crew or Routine has a Codex CLI stage) | `settings/ReadinessCard.tsx` |
-<<<<<<< HEAD
 | `settings-readiness-claude-note` | Settings › General, Readiness card: the Claude Code row's sage "Recommended: Claude Code 2.1.352…" note listing each missing fix (only below 2.1.352, to anyone on an older Claude Code; the ExitWorktree fix only while a Run-mode session runs Claude Code) | `settings/ReadinessCard.tsx` |
-||||||| 67c73f2e
-| `settings-readiness-claude-note` | Settings › General, Readiness card: the Claude Code row's sage "Recommended: Claude Code 2.1.340…" note listing each missing fix (only below 2.1.340, to anyone on an older Claude Code; the ExitWorktree fix only while a Run-mode session runs Claude Code) | `settings/ReadinessCard.tsx` |
-=======
-| `settings-readiness-claude-note` | Settings › General, Readiness card: the Claude Code row's sage "Recommended: Claude Code 2.1.340…" note listing each missing fix (only below 2.1.340, to anyone on an older Claude Code; the ExitWorktree fix only while a Run-mode session runs Claude Code) | `settings/ReadinessCard.tsx` |
 | `settings-readiness-home-instructions` | Settings › General, Readiness card: the Claude Code row's sage "Claude Code 2.1.347+ skips ~/.claude/CLAUDE.md because CLAUDE_CONFIG_DIR points at …" notice (only under the same condition as the launcher's line, whatever the crews) | `settings/ReadinessCard.tsx` |
->>>>>>> origin/main
 | `settings-readiness-models` | Settings › General, Readiness card: the Crew models row (only while a saved crew or Routine uses a model within 30 days of its retirement, or past it) | `settings/ReadinessCard.tsx` |
 | `settings-readiness-repo-hooks` | Settings › General, Readiness card: the first Repo hooks row (one per open project, or project of a Routine, whose hooks aren't approved; only while one is) | `settings/ReadinessCard.tsx` |
 | `settings-account-sync-history-status` · `settings-account-sync-library-status` | Settings › Account › Sync: the last-attempt line under the run-history · library toggle (only while that toggle is on and an attempt was recorded) | `settings/AccountPane.tsx` |

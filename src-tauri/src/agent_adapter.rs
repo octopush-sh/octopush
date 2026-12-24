@@ -334,7 +334,11 @@ pub const CLAUDE_RECOMMENDED_FIXES: &[(&str, &str, RecommendedAudience)] = &[
         "fixes a crew stage's result holding only the end of Claude's answer, or nothing when it ends in thinking",
         RecommendedAudience::Any,
     ),
-    ("2.1.352", "fixes a resumed crew stage losing its earlier conversation, for example after an empty message", RecommendedAudience::Any),
+    (
+        "2.1.352",
+        "fixes a resumed crew stage losing its earlier conversation, for example after an empty message",
+        RecommendedAudience::Any,
+    ),
 ];
 
 /// A [`CLAUDE_RECOMMENDED_FIXES`] row the installed Claude Code lacks.
