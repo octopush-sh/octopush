@@ -65,6 +65,68 @@ describe("RunControlBar", () => {
     }
   });
 
+  it("beside a sibling still at work it says when you can decide, and offers only Abort (#1944)", () => {
+    const h = handlers();
+    const bar = (over: Partial<RunStage>, waitsFor: string[]) => (
+      <RunControlBar run={run("running")} blockedStage={stage({ customName: "Docs", ...over })} waitsFor={waitsFor} beacon loopTargetRole={null} loopState={null} {...h} />
+    );
+    const ask = { questions: [{ question: "Which?", whyBlocked: "", recommendedDefault: "a" }], summary: "s" } as RunStage["blockedQuestions"];
+    const { container, rerender } = render(bar({ status: "failed", error: "it broke" }, ["Build the API", "Tests"]));
+    expect(container).toHaveTextContent("You can decide on Docs once Build the API and Tests end, or stop them now.");
+    const waiting: [string, Partial<RunStage>, string[]][] = [
+      ["stage halted", { status: "failed", error: "it broke" }, ["Abort", "Copy this error"]],
+      ["needs you", { blockedQuestions: ask }, ["Abort"]],
+      ["plan limit", { status: "failed", error: "(plan_limit)" }, ["Abort"]],
+    ];
+    for (const [label, over, buttons] of waiting) {
+      rerender(bar(over, ["Build the API"]));
+      expect(screen.getByText(label)).toBeInTheDocument();
+      expect(container).toHaveTextContent("You can decide on Docs once Build the API ends, or stop it now.");
+      expect(screen.getAllByRole("button").map((b) => b.getAttribute("aria-label") ?? b.textContent)).toEqual(buttons);
+      expect(container.querySelector(".octo-stage-pulse")).toBeNull();
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Abort" }));
+    fireEvent.click(screen.getByRole("button", { name: "Abort the run" }));
+    expect(h.onAbort).toHaveBeenCalled();
+    rerender(bar({ status: "failed", error: "it broke" }, []));
+    expect(screen.getByRole("button", { name: /^Re-run ·/ })).toBeInTheDocument();
+  });
+
+  it("beside a sibling still at work, what stopped the stage can be opened whole, selected and copied (#1898, #1944)", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    const bar = (over: Partial<RunStage>) => (
+      <RunControlBar run={run("running")} blockedStage={stage({ customName: "Docs", ...over })} waitsFor={["API"]} loopTargetRole={null} loopState={null} {...handlers()} />
+    );
+    const { container, rerender } = render(bar({ status: "failed", error: "npm error code ERESOLVE\nnpm error peer sample-widget" }));
+    expect(screen.getByText("npm error code ERESOLVE")).toHaveClass("octo-selectable");
+    expect(container).not.toHaveTextContent("sample-widget");
+    fireEvent.click(screen.getByRole("button", { name: "Whole message" }));
+    expect(container).toHaveTextContent("npm error peer sample-widget");
+    fireEvent.click(screen.getByRole("button", { name: "Copy this error" }));
+    expect(writeText.mock.calls[0][0]).toMatch(/^npm error code ERESOLVE\nnpm error peer sample-widget\n\nRun: t\nStage: Docs\nModel: m/);
+    await screen.findByText("Copied");
+    // A question it asked is read here too, and is no error to copy.
+    rerender(bar({ id: "s2", blockedQuestions: { questions: [], summary: "Which port?" } }));
+    expect(screen.getByText("Which port?")).toHaveClass("octo-selectable");
+    expect(screen.queryByRole("button", { name: "Copy this error" })).toBeNull();
+  });
+
+  it("a stage held for files two stages changed says what to do, and only that one (#1944)", () => {
+    const bar = (over: Partial<RunStage>, check: "file" | "files" | null) => (
+      <RunControlBar run={run("paused")} blockedStage={stage({ customName: "Pull request", startedAt: null, ...over })} check={check} loopTargetRole={null} loopState={null} {...handlers()} />
+    );
+    const { container, rerender } = render(bar({ heldSameFiles: true }, "file"));
+    expect(container).toHaveTextContent("Held before Pull request: check the file above, then approve to start it.");
+    rerender(bar({ heldSameFiles: true }, "files"));
+    expect(container).toHaveTextContent("check the files above, then approve to start it.");
+    // A budget stop, or one held whose line someone has seen since.
+    for (const el of [bar({}, "file"), bar({ heldSameFiles: true }, null)]) {
+      rerender(el);
+      expect(container).toHaveTextContent("Pull request holds the gate.");
+    }
+  });
+
   it("a gate's evidence says which stages were writing meanwhile, not those that came after (#1944)", () => {
     const evidence = { checks: [{ class: "test" as const, command: "npm test", result: "passed" as const, ms: 41_000, beforeEdit: false }], unbacked: [] };
     const coWriters = [{ stageId: "b", position: 2, name: "Build the API", beside: true }, { stageId: "c", position: 3, name: "docs", beside: false }];

@@ -132,6 +132,23 @@ impl Scope {
         }
     }
 
+    /// Those of `paths` in the worktree, by their paths from its root, with
+    /// links followed, so one file has one name. `None` with no worktree.
+    pub fn files(&self, paths: &[&str]) -> Option<Vec<String>> {
+        let root = real(self.worktree.as_deref()?);
+        let above = Path::new(&root).components().count();
+        let file = |path: &&str| {
+            let whole = real(&Path::new(&root).join(path).to_string_lossy());
+            let mut below = std::path::PathBuf::new();
+            for c in Path::new(&whole).components().skip(above) {
+                // Left only where the folder before it doesn't exist yet.
+                if c == Component::ParentDir { below.pop(); } else { below.push(c); }
+            }
+            (parts(&whole).starts_with(&parts(&root)) && below.file_name().is_some()).then(|| below.to_string_lossy().into_owned())
+        };
+        Some(paths.iter().filter_map(file).collect())
+    }
+
     /// Where an absolute path is. The case, macOS's `/private` and a link on
     /// the way don't make another place of it.
     fn holds(&self, path: &str) -> Place {

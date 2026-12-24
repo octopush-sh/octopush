@@ -32,7 +32,7 @@ const FIELD_LABEL = "octo-label";
 const HINT = "text-[12px] leading-snug text-octo-mute";
 
 const SIDE_BY_SIDE_TITLE =
-  "You say that the files this stage writes don't clash with the stages beside it, so it may run while another one writes. They share one worktree: neither can be discarded on its own afterwards.";
+  "You say that this stage and the ones beside it won't touch the same files, so they can work at the same time. If two do change the same file, the run says so and nothing ships until you look (it can't tell what a command changed). None of them can be discarded on its own afterwards. When a review sends work back, the stages beside the one it goes to keep what they did.";
 const SHIPS_ALONE_TITLE = "This role commits or ships, so it never runs while another stage is writing.";
 
 const SUBSTRATE_OPTIONS = [
@@ -177,7 +177,7 @@ interface Props {
   loop: LoopState;
   /** This stage's first validation error / caution, surfaced inline so the
    *  amber/rouge ring on the node always has a stated reason. */
-  issue?: { error?: string; warning?: string };
+  issue?: { error?: string; warning?: string; turn?: string };
   /** This stage's track record on a saved pipeline; absent on a new stage. */
   record?: StageRecord | null;
   onPatch: (partial: Partial<StageNodeData>) => void;
@@ -267,9 +267,13 @@ export function StageInspector({ node, ancestors, loop, issue, record, onPatch, 
           <div className="rounded-control border-l-2 border-l-octo-rouge bg-[var(--rouge-ghost)] px-3 py-2 text-[12.5px] leading-relaxed text-octo-rouge">
             {issue.error}
           </div>
-        ) : issue?.warning ? (
-          <div className="rounded-control border-l-2 border-l-octo-warning bg-[var(--warning-ghost)] px-3 py-2 text-[12.5px] leading-relaxed text-octo-warning">
-            {issue.warning}
+        ) : issue?.warning || issue?.turn ? (
+          <div className="flex flex-col gap-2">
+            {[issue.warning, issue.turn].map((text) => text && (
+              <div key={text} className="whitespace-pre-line rounded-control border-l-2 border-l-octo-warning bg-[var(--warning-ghost)] px-3 py-2 text-[12.5px] leading-relaxed text-octo-warning">
+                {text}
+              </div>
+            ))}
           </div>
         ) : null}
 

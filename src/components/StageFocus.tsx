@@ -11,7 +11,7 @@ import { refusedCallsNote, REFUSED_CALLS_TITLE } from "../lib/refusedCalls";
 import { stageFacts } from "../lib/stageReport";
 import { statusReport } from "../lib/statusReport";
 import { DiffViewer } from "./DiffViewer";
-import { CopyAction } from "./StatusLine";
+import { CopyAction, StatusLine } from "./StatusLine";
 import { FadeSwap } from "./primitives/FadeSwap";
 import { Reveal } from "./primitives/Reveal";
 import { StageOctoStatus } from "./direct/StageOctoStatus";
@@ -107,9 +107,12 @@ interface Props {
   /** A First build's boundary is being proven before this, its first stage,
    *  starts (#1318): the pane says so until the proof lands in its journal. */
   boundaryPending?: boolean;
+  /** What the run says of files this stage and one beside it both changed
+   *  (#1944). */
+  sameFiles?: string[];
 }
 
-export function StageFocus({ stage, workspacePath, run = null, runBlocked = false, onUpdateStage, onRerunFromStage, boundaryPending = false }: Props) {
+export function StageFocus({ stage, workspacePath, run = null, runBlocked = false, onUpdateStage, onRerunFromStage, boundaryPending = false, sameFiles = [] }: Props) {
   const [diff, setDiff] = useState<string>("");
   const [diffLoading, setDiffLoading] = useState(false);
   // D5 — archived attempts + the persisted log split into per-attempt segments.
@@ -545,6 +548,9 @@ export function StageFocus({ stage, workspacePath, run = null, runBlocked = fals
         className="octo-selectable flex min-h-0 flex-1 flex-col gap-2 overflow-auto px-3.5 py-3 text-[13px] leading-relaxed text-octo-sage"
       >
         {sideNote && <p className="octo-fade-in m-0 text-[12.5px] leading-snug text-octo-mute">{sideNote}</p>}
+        {sameFiles.map((line) => (
+          <StatusLine key={line} text={line} lines={4} box="octo-fade-in" className="text-[12.5px] leading-snug text-octo-warning" />
+        ))}
         <FadeSwap swapKey={swapKey} className="flex flex-col gap-2">
           {viewedRow ? (
             <>

@@ -331,7 +331,8 @@ describe("StageInspector: side by side (#1944)", () => {
     setArchetypes([role("implement", "worktree")]);
     const onPatch = renderInspector({});
     expect(theSwitch()).toHaveAttribute("aria-checked", "false");
-    expect(theSwitch().title).toMatch(/You say that the files this stage writes don't clash/);
+    expect(theSwitch().title).toMatch(/You say that this stage and the ones beside it won't touch the same files/);
+    expect(theSwitch().title).toMatch(/When a review sends work back, the stages beside the one it goes to keep what they did/);
     fireEvent.click(theSwitch());
     expect(onPatch).toHaveBeenCalledWith({ parallelSafe: true });
   });

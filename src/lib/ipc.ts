@@ -575,6 +575,9 @@ export interface RunStage {
   /** The other stages that could write in the worktree while this attempt
    *  ran, or since (#1944): what a Discard would take with it. */
   coWriters?: CoWriter[];
+  /** An Action stage held before it started, for files that two stages
+   *  changed side by side (#1944). */
+  heldSameFiles?: boolean;
 }
 export interface RunDetail {
   run: Run | null;
@@ -602,6 +605,30 @@ export interface RunDetail {
   /** Review loops a First build took in rounds since sent back (a round
    *  of changes resets the review's own count). */
   earlierLoops?: number;
+  /** The files that stages which ran side by side both changed (#1944).
+   *  Absent from older builds. */
+  sameFiles?: SameFilesLine[];
+}
+
+/** Stages that ran side by side and changed the same files (matches Rust
+ *  `parallel::SameFilesLine`). */
+export interface SameFilesLine {
+  stageIds: string[];
+  text: string;
+  /** It is about one file, and no more. */
+  one: boolean;
+  /** The director let the run go on since, with the line on screen. */
+  seen: boolean;
+}
+
+/** Stages drawn side by side that won't run at the same time (matches Rust
+ *  `parallel::Turns`). */
+export interface CrewTurns {
+  /** The positions of those that wait for another. */
+  waits: number[];
+  text: string;
+  /** Side by side on those stages settles it. */
+  mark: boolean;
 }
 
 /** One check of a boundary proof (#1318): what it tried, and how it came out. */
@@ -2286,6 +2313,10 @@ export const ipc = {
   // ─── Direct mode (orchestration) ──────────────────────────────────
   listPipelines: () =>
     invoke<PipelineWithStages[]>("list_pipelines"),
+
+  /** Which stages of a crew being drawn will take turns though nothing
+   *  orders them, by the scheduler's own rule (#1944). Saves nothing. */
+  crewTurns: (stages: StageDraft[]) => invoke<CrewTurns[]>("crew_turns", { stages }),
 
   savePipeline: (draft: PipelineDraft) =>
     invoke<string>("save_pipeline", {
