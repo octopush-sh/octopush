@@ -1752,7 +1752,10 @@ pub(crate) fn drop_unsaved_transcript(mut outcome: StageOutcome, warned: bool) -
 // the stage would read as one that lost its output (#1360). The stream still
 // carries every text block: when `result` is empty or a strict suffix of the
 // answer streamed after the stage's last tool call or user turn, the
-// streamed answer wins.
+// streamed answer wins. A correct `result` can also be a suffix of what was
+// streamed (a reply that broke and was retried, a turn before it), so the
+// watch forgets text that isn't part of the reply the `result` closes, and
+// nothing is rebuilt on a CLI known to have the fix.
 
 /// The Claude Code release that keeps the whole answer in `result`.
 pub const CLAUDE_FULL_RESULT_FIX: &str = "2.1.352";
@@ -1761,13 +1764,17 @@ pub const CLAUDE_FULL_RESULT_FIX: &str = "2.1.352";
 pub const FULL_ANSWER_KEPT: &str = "Claude Code returned only the end of this stage's answer; Octopush kept the full answer from the stream (fixed in Claude Code 2.1.352).";
 
 /// The text a Claude stage streamed after its last tool call or user turn
-/// (a tool result or an injected prompt): its final answer. Only the stage's own top-level messages count (a
-/// sub-agent's carry `parent_tool_use_id`), and never Claude Code's own
-/// `<synthetic>` error messages.
+/// (a tool result or an injected prompt): its final answer. Only the stage's
+/// own top-level messages count (a sub-agent's carry `parent_tool_use_id`),
+/// and never Claude Code's own `<synthetic>` error messages.
 #[derive(Debug, Default)]
 pub(crate) struct FinalAnswerWatch {
     /// (message id, text) per text block, in stream order.
     blocks: Vec<(Option<String>, String)>,
+    /// The answer the last `result` event closed.
+    closed: Option<String>,
+    /// The version that runs the stage, from its `system/init`.
+    version: Option<String>,
 }
 
 impl FinalAnswerWatch {
@@ -1780,6 +1787,23 @@ impl FinalAnswerWatch {
         match v.get("type").and_then(Value::as_str) {
             Some("user") => {
                 self.blocks.clear();
+                return;
+            }
+            // A turn may follow with no `user` event between: its `result`
+            // answers that turn alone.
+            Some("result") => {
+                self.closed = Some(self.streamed());
+                self.blocks.clear();
+                return;
+            }
+            // The reply broke and is asked for again, whole: the blocks it had
+            // already sent aren't in the answer.
+            Some("system") if crate::orchestrator::live::api_retry_cause(v).is_some() => {
+                self.blocks.clear();
+                return;
+            }
+            Some("system") if is_init_event(v) => {
+                self.version = v.get("claude_code_version").and_then(Value::as_str).map(str::to_string);
                 return;
             }
             Some("assistant") => {}
@@ -1805,9 +1829,26 @@ impl FinalAnswerWatch {
         }
     }
 
-    /// The final answer, its blocks a blank line apart; empty when none.
-    pub(crate) fn answer(&self) -> String {
+    fn streamed(&self) -> String {
         self.blocks.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n\n")
+    }
+
+    /// The final answer, its blocks a blank line apart: the one the last
+    /// `result` closed, or what was streamed so far before any. Empty when none.
+    pub(crate) fn answer(&self) -> String {
+        self.closed.clone().unwrap_or_else(|| self.streamed())
+    }
+
+    /// The last `result` `line` with the whole answer in it, when it held only
+    /// the end of it ([`full_answer_result`]). `None` on a Claude Code known to
+    /// have [`CLAUDE_FULL_RESULT_FIX`]: the version the stream names, else the
+    /// `probed` one; an unknown version may still need it.
+    pub(crate) fn rebuilt(&self, line: &str, probed: Option<&str>) -> Option<String> {
+        let version = self.version.as_deref().or(probed);
+        if version.is_some_and(|v| crate::agent_adapter::version_at_least(v, CLAUDE_FULL_RESULT_FIX)) {
+            return None;
+        }
+        full_answer_result(line, &self.answer())
     }
 }
 
@@ -6089,8 +6130,9 @@ impl CliRunner {
 
         // A Claude `result` that held only the end of the answer: the
         // stream's whole answer is the artifact, and the journal says so.
-        let answer = final_answer.lock().answer();
-        let result_line = result_line.map(|line| match full_answer_result(&line, &answer) {
+        let probed = cli_version.as_ref().and_then(|v| v.version.as_deref());
+        let final_answer = final_answer.into_inner();
+        let result_line = result_line.map(|line| match final_answer.rebuilt(&line, probed) {
             Some(full) => {
                 emitter.notice(FULL_ANSWER_KEPT);
                 full

@@ -1162,6 +1162,102 @@ fn final_answer_is_the_stage_s_own_text_after_its_last_tool_call() {
     assert_eq!(full_answer_result(&result, &w.answer()), None, "a correct result is kept");
 }
 
+/// #1766: a correct `result` can be the end of what was streamed too. It is
+/// left alone when what came before isn't part of the reply it closes.
+#[test]
+fn final_answer_forgets_a_broken_reply_and_an_earlier_turn() {
+    use crate::orchestrator::cli_runner::FinalAnswerWatch;
+    let text = |id: &str, t: &str| serde_json::json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": id, "content": [{"type": "text", "text": t}]}});
+    let result = |t: &str| serde_json::json!({"type": "result", "subtype": "success", "is_error": false, "result": t});
+    let retry = |parent: Value| serde_json::json!({"type": "system", "subtype": "api_retry", "attempt": 1, "error": "overloaded", "parent_tool_use_id": parent});
+    let watched = |events: &[Value]| {
+        let mut w = FinalAnswerWatch::default();
+        events.iter().for_each(|e| w.observe(e));
+        w
+    };
+    // The reply broke after its first block and was asked for again.
+    let w = watched(&[text("m1", "Half a plan."), retry(Value::Null), text("m2", "The plan."), result("The plan.")]);
+    assert_eq!((w.answer().as_str(), w.rebuilt(&result("The plan.").to_string(), None)), ("The plan.", None));
+    // A sub-agent's retry says nothing of the stage's own reply.
+    let w = watched(&[text("m1", "First part."), retry("t1".into()), text("m1", "Second part."), result("Second part.")]);
+    assert_eq!(w.answer(), "First part.\n\nSecond part.");
+    // Two turns, each closed by its own `result`, with no `user` event between.
+    let w = watched(&[text("m1", "Reply A."), result("Reply A."), text("m2", "Reply B."), result("Reply B.")]);
+    assert_eq!((w.answer().as_str(), w.rebuilt(&result("Reply B.").to_string(), None)), ("Reply B.", None));
+    // The last `result` is the stage's: words after it aren't its answer.
+    let w = watched(&[text("m1", "First part."), text("m1", "Second part."), result("Second part."), text("m2", "Afterwards.")]);
+    assert_eq!(w.answer(), "First part.\n\nSecond part.");
+}
+
+#[test]
+fn a_result_is_rebuilt_only_without_the_fix() {
+    use crate::orchestrator::cli_runner::FinalAnswerWatch;
+    let rec = synthesized(FULL_RESULT_VERSION);
+    let rel = "stream-json/result-suffix.jsonl";
+    let rebuilt = |running: Option<&str>, probed: Option<&str>| {
+        let mut events = rec.jsonl(rel);
+        events[0]["claude_code_version"] = running.into();
+        let mut w = FinalAnswerWatch::default();
+        events.iter().for_each(|e| w.observe(e));
+        w.rebuilt(&serde_json::to_string(events.last().unwrap()).unwrap(), probed).is_some()
+    };
+    for (running, probed, expected) in [
+        (Some("2.1.351"), None, true),
+        (Some("2.1.352"), None, false),
+        (Some("2.2.0"), None, false),
+        // The CLI that ran, over the one probed when the app started.
+        (Some("2.1.352"), Some("2.1.351"), false),
+        (Some("2.1.351"), Some("2.1.352"), true),
+        (None, Some("2.1.351"), true),
+        (None, Some("2.1.352"), false),
+        (None, None, true),
+        (Some("unknown"), None, true),
+    ] {
+        assert_eq!(rebuilt(running, probed), expected, "running {running:?}, probed {probed:?}");
+    }
+}
+
+/// The same through the real runner, on a stand-in `claude` that prints the
+/// stream: the artifact the next stage reads, and whether the journal says it
+/// was rebuilt.
+#[cfg(unix)]
+#[test]
+fn a_stage_hands_on_the_whole_answer_and_never_rewrites_a_correct_one() {
+    use crate::orchestrator::stop::tests::{crew, stage};
+    let handed_on = |events: &[Value]| {
+        let lines: Vec<String> = events.iter().map(Value::to_string).collect();
+        let c = crew(&[stage("plan", "claude-haiku-4-5", "cli", &[])], &[&format!("cat <<'STREAM'\n{}\nSTREAM", lines.join("\n"))], false);
+        c.on(c.orch.run_to_pause(&c.run)).unwrap();
+        let artifact: Value = serde_json::from_str(&c.stage(0).artifact.expect("the stage is done")).unwrap();
+        (artifact["text"].as_str().unwrap().to_string(), c.journal(0).contains("returned only the end"))
+    };
+    let rec = synthesized(FULL_RESULT_VERSION);
+    let suffix = rec.jsonl("stream-json/result-suffix.jsonl");
+    let last = "3. Add a test that fills the cache past its limit.";
+    assert_eq!(handed_on(&suffix), (format!("{FIXTURE_PLAN}\n\n{last}"), true));
+
+    // The same stream from a release with the fix is left as it came.
+    let mut fixed = suffix.clone();
+    fixed[0]["claude_code_version"] = "2.1.352".into();
+    assert_eq!(handed_on(&fixed), (last.into(), false));
+
+    // A correct answer after a reply that broke, and after another turn.
+    let whole = rec.jsonl("stream-json/result-whole.jsonl");
+    let (answer, result) = (whole.len() - 2, whole.len() - 1);
+    let mut earlier = whole[answer].clone();
+    earlier["message"]["id"] = "msg_fixture_earlier".into();
+    earlier["message"]["content"][0]["text"] = "Words before it.".into();
+    let mut retried = whole.clone();
+    let retry = serde_json::json!({"type": "system", "subtype": "api_retry", "attempt": 1, "max_retries": 10, "retry_delay_ms": 1, "error": "overloaded"});
+    retried.splice(answer..answer, [earlier.clone(), retry]);
+    assert_eq!(handed_on(&retried), (FIXTURE_PLAN.into(), false));
+    let mut two_turns = whole.clone();
+    let mut first_result = whole[result].clone();
+    first_result["result"] = "Words before it.".into();
+    two_turns.splice(answer..answer, [earlier, first_result]);
+    assert_eq!(handed_on(&two_turns), (FIXTURE_PLAN.into(), false));
+}
+
 #[test]
 fn recorded_failures_are_never_read_as_refused_settings() {
     use crate::orchestrator::cli_runner::is_settings_refused;
