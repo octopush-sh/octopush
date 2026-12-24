@@ -248,9 +248,17 @@ fn append_exclude(file: &Path, comment: &str, line: &str) -> std::io::Result<()>
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let sep = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
     let mut out = std::fs::OpenOptions::new().create(true).append(true).open(file)?;
-    writeln!(out, "{sep}{comment}\n{line}")
+    write_entry(&mut out, &text, comment, line)
+}
+
+/// `line` under its `comment`, after the file's `text`, in ONE write: two
+/// stages of the same repo can start together, and an append in pieces lets
+/// the other's land inside the line. Both adding it leaves it twice, which git
+/// reads as once.
+fn write_entry(out: &mut impl Write, text: &str, comment: &str, line: &str) -> std::io::Result<()> {
+    let sep = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
+    out.write_all(format!("{sep}{comment}\n{line}\n").as_bytes())
 }
 
 /// The value after `--kind` in `octopush-mcp hook`'s arguments, if any.
@@ -562,6 +570,40 @@ mod tests {
         std::fs::write(&file, "*.log").unwrap();
         append_exclude(&file, EXCLUDE_COMMENT, EXCLUDE_LINE).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("*.log\n{EXCLUDE_COMMENT}\n{EXCLUDE_LINE}\n"));
+    }
+
+    #[test]
+    fn an_exclude_entry_is_one_write() {
+        /// Keeps each write it is asked for.
+        #[derive(Default)]
+        struct Writes(Vec<String>);
+        impl std::io::Write for Writes {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.push(String::from_utf8(bytes.to_vec()).unwrap());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut out = Writes::default();
+        write_entry(&mut out, "*.log", "# why", "/kept/out/").unwrap();
+        assert_eq!(out.0, ["\n# why\n/kept/out/\n"]);
+    }
+
+    /// Before its process starts, and through the real runner: a Claude stage
+    /// finds the line in the repository it works in.
+    #[cfg(unix)]
+    #[test]
+    fn a_claude_stage_starts_with_subagent_worktrees_excluded() {
+        use crate::orchestrator::stop::tests::{crew, stage};
+        let look = format!("grep -qxF '{SUBAGENT_WORKTREES_EXCLUDE_LINE}' .git/info/exclude && ok 'kept out' || ok 'not kept out'");
+        let c = crew(&[stage("implement", "claude-haiku-4-5", "cli", &[])], &[&look], false);
+        let file = c.ws.path().join(".git/info/exclude");
+        assert!(!std::fs::read_to_string(&file).unwrap_or_default().contains(SUBAGENT_WORKTREES_EXCLUDE_LINE));
+        c.on(c.orch.run_to_pause(&c.run)).unwrap();
+        let artifact = c.stage(0).artifact.expect("the stage is done");
+        assert!(artifact.contains("\"kept out\""), "{artifact}");
     }
 
     #[test]

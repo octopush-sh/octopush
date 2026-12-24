@@ -1,9 +1,7 @@
 ---
-title: Subagent worktrees start from the crew's work
+title: Subagent worktrees start from the crew's last commit
 kind: improvement
 area: app
 highlight: false
 ---
-When a Claude Code stage hands work to a subagent in its own worktree, that worktree now starts
-from the crew's current branch instead of your default branch. Those checkouts under
-`.claude/worktrees/` stay out of Review's untracked files and the collision radar.
+A subagent that a Claude Code stage puts in its own worktree now starts from the last commit on the crew's branch, not from your default branch. Changes the crew hasn't committed aren't in that checkout. Those under `.claude/worktrees/` stay out of Review's untracked files and the collision radar.

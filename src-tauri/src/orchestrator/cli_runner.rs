@@ -2765,8 +2765,9 @@ pub fn cli_disallowed_tools(read_only: bool) -> String {
 /// and stays unconfined unless the mission's `exec_isolation` is `sandbox`
 /// (Seatbelt, see `sandbox.rs`). `worktree.baseRef: "head"` (#1668) makes a
 /// subagent's worktree (`isolation: worktree`, or a brief that asks for
-/// worktrees) branch from the stage's current HEAD, the crew's work, instead
-/// of the repository's default branch; Claude Code reads it since
+/// worktrees) branch from the stage's current HEAD, the crew's last commit,
+/// instead of the repository's default branch; what the crew hasn't committed
+/// isn't in it. Claude Code reads it since
 /// [`CLAUDE_WORKTREE_BASE_REF_FLOOR`]. The argv goes
 /// straight to `Command::args` with no shell, so the JSON needs no quoting.
 pub const CLAUDE_STAGE_SETTINGS: &str =
