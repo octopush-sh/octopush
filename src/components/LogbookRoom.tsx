@@ -1,5 +1,5 @@
 import { tourId } from "../lib/tour/ids";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Copy, Lock } from "lucide-react";
 import { OverlayRoom, RoomClose, RoomHeader } from "./primitives/OverlayRoom";
 import { Button } from "./controls/Button";
@@ -13,7 +13,7 @@ import { ipc } from "../lib/ipc";
 import { isUpgradeRequired } from "../lib/upgradeError";
 import { useUpgradeStore } from "../stores/upgradeStore";
 import { useEntitlementStore } from "../stores/entitlementStore";
-import { useWorkspaceStore } from "../stores/workspaceStore";
+import { useProductionMetrics } from "../hooks/useProductionMetrics";
 import { copyToClipboard } from "../lib/clipboard";
 import { INTENT_ICON } from "../lib/missionIntent";
 import { formatUsd } from "../lib/cost";
@@ -22,12 +22,11 @@ import {
   type PeriodKey,
   periodRange,
   periodPhrase,
-  previousFrom,
   fmtHours,
   logbookTotals,
   logbookToMarkdown,
 } from "../lib/logbook";
-import type { LogbookMissionRow, ProductionMetrics, ProjectInfo } from "../lib/types";
+import type { LogbookMissionRow, ProjectInfo } from "../lib/types";
 
 const LOGBOOK_FEATURE = "logbook.reports";
 
@@ -95,41 +94,9 @@ export function LogbookRoom({ open, onClose, project }: Props) {
   }, [open, entitled, effScope, period, project?.id, showUpgrade]);
 
   // The production metrics (#1869), read beside the rows: when theirs fails,
-  // the list still shows. An answer counts only for the scope and period it
-  // was asked for; a change of crew keeps the last one until the next lands.
+  // the list still shows.
   const projectId = effScope === "project" ? (project?.id ?? null) : null;
-  const productionKey = `${projectId}|${period}`;
-  const [crew, setCrew] = useState("");
-  const [reads, setReads] = useState(0);
-  const [answer, setAnswer] = useState<{ key: string; metrics: ProductionMetrics | null; error: string | null } | null>(null);
-  const production = answer?.key === productionKey ? answer : null;
-  useEffect(() => {
-    if (!open || !entitled) return;
-    let cancelled = false;
-    const now = new Date();
-    const { from, to } = periodRange(period, now);
-    void ipc.productionMetrics(projectId, crew || null, from, to, previousFrom(period, now)).then(
-      (metrics) => !cancelled && setAnswer({ key: productionKey, metrics, error: null }),
-      (e) => !cancelled && setAnswer({ key: productionKey, metrics: null, error: errorText(e) }),
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [open, entitled, projectId, period, crew, productionKey, reads]);
-
-  // A mission archived since the merged pull requests were last read can't be
-  // told shipped from not. The rail's own read settles it: once a visit.
-  const reread = useRef<string | null>(null);
-  const figures = production?.metrics;
-  const unchecked = !!figures && figures.current.unchecked + (figures.previous?.unchecked ?? 0) > 0;
-  useEffect(() => {
-    if (!unchecked || !project || !projectId || reread.current === projectId) return;
-    reread.current = projectId;
-    void useWorkspaceStore
-      .getState()
-      .loadMergedPrs(projectId, project.path)
-      .then((ok) => ok && setReads((n) => n + 1));
-  }, [unchecked, project, projectId]);
+  const { shown: production, crew, setCrew, read } = useProductionMetrics(open && entitled, projectId, period, showUpgrade);
 
   const totals = useMemo(() => logbookTotals(rows ?? []), [rows]);
   const sorted = useMemo(
@@ -148,8 +115,9 @@ export function LogbookRoom({ open, onClose, project }: Props) {
   if (!open) return null;
 
   const hasRows = !!rows && rows.length > 0;
-  const hasProduction =
-    !!production?.error || !!crew || (!!figures && (hasRows || figures.current.missions > 0 || !!figures.previous?.missions));
+  const figures = production?.metrics;
+  const counted = figures ? [figures.current, figures.previous].map((f) => (f ? f.missions + f.outOfReach : 0)) : [];
+  const hasProduction = !!production?.error || !!crew || (!!figures && (hasRows || counted.some((n) => n > 0)));
 
   return (
     <OverlayRoom onClose={onClose} ariaLabel="Logbook">
@@ -262,8 +230,11 @@ export function LogbookRoom({ open, onClose, project }: Props) {
               <ProductionSummary
                 metrics={production.metrics}
                 error={production.error}
+                crews={production.crews}
                 crew={crew}
                 onCrew={setCrew}
+                read={read}
+                scope={{ oneProject: projectId !== null, crew: crew !== "" }}
                 period={PERIODS.find((p) => p.key === period)?.label ?? ""}
               />
             )}

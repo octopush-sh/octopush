@@ -109,22 +109,19 @@ export function logbookSummary(ledgers: MissionLedger[]) {
 }
 
 const PERIOD: ProductionFigures = {
-  missions: 14, opened: 11, shipped: 9, unmerged: 2, unchecked: 0,
+  missions: 16, opened: 12, shipped: 11, unmerged: 2, withoutMerge: 5, unchecked: 0, outOfReach: 0,
   leadMedianSecs: 28 * 3600, leadP90Secs: 74 * 3600,
-  crewed: 8, firstPass: 5, sendBacks: 4,
-  shippedPriced: 8, shippedUsd: 11.44, unmergedPriced: 2, unmergedUsd: 1.87,
+  shippedPriced: 10, shippedUsd: 14.3, shippedEstimatedCalls: 0,
+  unmergedPriced: 2, unmergedUsd: 1.87, unmergedEstimatedCalls: 0,
 };
 const PERIOD_BEFORE: ProductionFigures = {
-  missions: 10, opened: 9, shipped: 6, unmerged: 1, unchecked: 0,
+  ...PERIOD, missions: 10, opened: 9, shipped: 7, unmerged: 1, withoutMerge: 3,
   leadMedianSecs: 41 * 3600, leadP90Secs: 98 * 3600,
-  crewed: 6, firstPass: 3, sendBacks: 5,
-  shippedPriced: 6, shippedUsd: 11.16, unmergedPriced: 1, unmergedUsd: 0.92,
+  shippedPriced: 7, shippedUsd: 13.02, unmergedPriced: 1, unmergedUsd: 0.92,
 };
 /** Too few missions for any figure: what one crew of the two shows. */
 const THIN: ProductionFigures = {
-  missions: 3, opened: 3, shipped: 2, unmerged: 0, unchecked: 0,
-  leadMedianSecs: 20 * 3600, leadP90Secs: 30 * 3600,
-  crewed: 2, firstPass: 1, sendBacks: 1,
+  ...PERIOD, missions: 3, opened: 3, shipped: 2, unmerged: 0, withoutMerge: 1,
   shippedPriced: 2, shippedUsd: 1.2, unmergedPriced: 0, unmergedUsd: 0,
 };
 
@@ -132,6 +129,7 @@ const THIN: ProductionFigures = {
  *  holds more than the rows `logbook_summary` lists. */
 export const productionMetrics = (a: CommandArgs): ProductionMetrics => ({
   crews: [{ id: "bug-fix", name: "Bug Fix" }, { id: "feature-factory", name: "Feature Factory" }],
+  toRead: [],
   current: a.crewId === "bug-fix" ? THIN : PERIOD,
   previous: a.previousFrom ? (a.crewId === "bug-fix" ? THIN : PERIOD_BEFORE) : null,
 });

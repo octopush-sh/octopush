@@ -1,15 +1,15 @@
 //! Production metrics (#1869): is the line getting faster, cheaper and better?
-//! Throughput, lead time, first pass, rework and cost per shipped change, over
-//! the missions that deliver, from rows this Mac stores. The one query is
-//! `Db::production_metrics`; everything here is pure. What each figure means,
-//! in plain words: docs/FEATURES.md, "Production metrics".
+//! Throughput, lead time and cost per shipped change, over the missions that
+//! deliver, from rows this Mac stores. The one query is `Db::production_rows`,
+//! what GitHub says of merges is kept by [`merges`], and everything here is
+//! pure. What each figure means, in plain words: docs/FEATURES.md, "Production
+//! metrics".
+
+pub mod merges;
 
 use crate::orchestrator::cost::percentile;
 use chrono::{DateTime, Utc};
-use std::collections::{BTreeSet, HashMap};
-
-/// How many merged pull requests one read of a repository asks `gh` for.
-pub const MERGED_READ_LIMIT: usize = 300;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// An RFC 3339 instant as epoch milliseconds, whatever its offset: GitHub
 /// writes `Z`, the app `+00:00`, and as text they don't compare.
@@ -22,122 +22,62 @@ pub fn rfc3339(ms: i64) -> Option<String> {
     DateTime::<Utc>::from_timestamp_millis(ms).map(|d| d.to_rfc3339())
 }
 
-/// A merged pull request, as far as dating a mission's merge needs.
-#[derive(Clone, Debug, PartialEq)]
-pub struct MergedPr {
-    pub branch: String,
-    pub head: String,
-    pub merged_at: i64,
-    pub from_fork: bool,
-}
-
-/// One read of a repository's merged pull requests.
-#[derive(Clone, Debug, PartialEq)]
-pub struct MergedRead {
-    pub prs: Vec<MergedPr>,
-    pub read_at: i64,
-    /// Missions started from here on have every merge of theirs in `prs`. `gh`
-    /// lists by creation, newest first, so a full answer says nothing of a
-    /// pull request opened before its oldest.
-    pub covers_from: i64,
-}
-
-impl MergedRead {
-    /// `gh pr list --state merged --json …` as read at `read_at`. An entry
-    /// with no branch or no merge time is skipped.
-    pub fn parse(values: &[serde_json::Value], read_at: i64) -> Self {
-        let text = |v: &serde_json::Value, key: &str| v[key].as_str().unwrap_or_default().to_string();
-        let time = |v: &serde_json::Value, key: &str| v[key].as_str().and_then(epoch_ms);
-        let prs = values
-            .iter()
-            .filter_map(|v| {
-                Some(MergedPr {
-                    branch: Some(text(v, "headRefName")).filter(|b| !b.is_empty())?,
-                    head: text(v, "headRefOid"),
-                    merged_at: time(v, "mergedAt")?,
-                    from_fork: v["isCrossRepository"].as_bool().unwrap_or(false),
-                })
-            })
-            .collect();
-        let covers_from = if values.len() < MERGED_READ_LIMIT {
-            i64::MIN
-        } else {
-            values.iter().filter_map(|v| time(v, "createdAt")).min().unwrap_or(i64::MAX)
-        };
-        MergedRead { prs, read_at, covers_from }
-    }
-}
-
-/// A mission whose merge may be recorded.
-#[derive(Clone, Debug)]
-pub struct BranchMission {
-    pub id: String,
-    pub workspace_id: String,
-    pub branch: String,
-    pub created_at: i64,
-    pub merged: bool,
-}
-
-/// The merge that shipped each mission with none recorded: the first pull
-/// request of its branch merged after it started and before the workspace's
-/// next mission did. A fork's pull request can carry any branch name, so it
-/// counts only when its head commit is in this repository (`is_local`).
-/// `missions` come by workspace, oldest first.
-pub fn first_merges(missions: &[BranchMission], read: &MergedRead, is_local: &dyn Fn(&str) -> bool) -> Vec<(String, i64)> {
-    let mut by_branch: HashMap<&str, Vec<&MergedPr>> = HashMap::new();
-    for pr in &read.prs {
-        by_branch.entry(&pr.branch).or_default().push(pr);
-    }
-    let mut out = Vec::new();
-    for (i, m) in missions.iter().enumerate().filter(|(_, m)| !m.merged) {
-        let next = missions.get(i + 1).filter(|n| n.workspace_id == m.workspace_id).map_or(i64::MAX, |n| n.created_at);
-        let first = by_branch
-            .get(m.branch.as_str())
-            .into_iter()
-            .flatten()
-            .filter(|pr| pr.merged_at >= m.created_at && pr.merged_at < next)
-            .filter(|pr| !pr.from_fork || is_local(&pr.head))
-            .map(|pr| pr.merged_at)
-            .min();
-        if let Some(at) = first {
-            out.push((m.id.clone(), at));
-        }
-    }
-    out
+/// What the ledger holds of a mission, or of the chosen crew's part of it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Spend {
+    /// `None` when nothing was recorded, or when part of it is unknown (no
+    /// price, or a stage that stopped before reporting its usage): an unknown
+    /// cost is never $0.
+    pub usd: Option<f64>,
+    /// Priced calls that ended early, whose output count may be an estimate.
+    pub estimated_calls: i64,
 }
 
 /// What the database holds of one delivering mission.
 #[derive(Clone, Debug, Default)]
 pub struct MissionOutcome {
+    pub project: String,
     pub created_at: i64,
     pub archived_at: Option<i64>,
     /// Its first merge, by GitHub's clock.
     pub merged_at: Option<i64>,
     /// The last read that would have shown its merge.
     pub checked_at: Option<i64>,
-    /// The project's last read of merged pull requests.
-    pub read_at: Option<i64>,
-    /// Everything the ledger booked to it. `None` when nothing was, or when
-    /// part of it has no price: an unknown cost is never $0.
-    pub spend_usd: Option<f64>,
+    pub spend: Spend,
     /// The crews that ran in it (`runs.pipeline_id`, drafts left out).
     pub crews: Vec<String>,
-    /// Times a review, or the director, sent finished work back with notes.
-    pub send_backs: i64,
 }
 
 impl MissionOutcome {
-    /// Whether nothing stored says if its pull request merged: no read since
-    /// it was archived, or none at all since it started.
-    fn unchecked(&self) -> bool {
-        if self.merged_at.is_some() {
-            return false;
-        }
-        match self.archived_at {
-            Some(at) => self.checked_at.is_none_or(|checked| checked < at),
-            None => self.checked_at.is_none() && self.read_at.is_none_or(|read| self.created_at < read),
-        }
+    /// Whether nothing stored says if its pull request merged. Archived: no
+    /// read since. Still open: the project's latest read (`read_at`) didn't
+    /// cover it, so a merge since the one before would show as none.
+    fn unchecked(&self, read_at: Option<i64>) -> bool {
+        self.merged_at.is_none()
+            && match self.checked_at {
+                None => true,
+                Some(checked) => checked < self.archived_at.or(read_at).unwrap_or(i64::MIN),
+            }
     }
+}
+
+/// A project the missions belong to.
+#[derive(Clone, Debug, Default)]
+pub struct MissionProject {
+    pub name: String,
+    pub path: String,
+    pub closed: bool,
+    /// Its latest read of merged pull requests.
+    pub read_at: Option<i64>,
+}
+
+/// What `Db::production_rows` reads: the missions that touch either period,
+/// and the names and projects they refer to, by id.
+#[derive(Clone, Debug, Default)]
+pub struct ProductionRows {
+    pub missions: Vec<MissionOutcome>,
+    pub projects: HashMap<String, MissionProject>,
+    pub crew_names: HashMap<String, String>,
 }
 
 /// What a period's missions came to. Counts and sums only: the surface
@@ -151,65 +91,95 @@ pub struct ProductionFigures {
     pub shipped: usize,
     /// Archived with no merged pull request.
     pub unmerged: usize,
-    /// Of `missions`, those nothing stored says shipped or not.
+    /// Of `missions`, those with no recorded merge: any may have merged since
+    /// GitHub was last read.
+    pub without_merge: usize,
+    /// Of those, the ones nothing stored says shipped or not.
     pub unchecked: usize,
+    /// Left out of all the above: unchecked, in a project that is closed or
+    /// isn't on GitHub, where no read will tell.
+    pub out_of_reach: usize,
     pub lead_median_secs: Option<i64>,
+    /// The shortest lead time that nine in ten of them took at most.
     pub lead_p90_secs: Option<i64>,
-    /// Shipped missions a crew worked on, and of those the ones nothing was
-    /// sent back in.
-    pub crewed: usize,
-    pub first_pass: usize,
-    pub send_backs: i64,
     /// Shipped missions whose whole cost is known, and their spend.
     pub shipped_priced: usize,
     pub shipped_usd: f64,
+    pub shipped_estimated_calls: i64,
     pub unmerged_priced: usize,
     pub unmerged_usd: f64,
+    pub unmerged_estimated_calls: i64,
+}
+
+/// A mission beside what its project says of it.
+struct Judged<'a> {
+    mission: &'a MissionOutcome,
+    unchecked: bool,
+    out_of_reach: bool,
+}
+
+/// What of the mission falls in `[from, to)`: opened, shipped, archived with
+/// no merge known.
+fn events(m: &MissionOutcome, from: i64, to: i64) -> (bool, bool, bool) {
+    let within = |t: Option<i64>| t.is_some_and(|t| (from..to).contains(&t));
+    (within(Some(m.created_at)), within(m.merged_at), m.merged_at.is_none() && within(m.archived_at))
 }
 
 /// The figures of `[from, to)`, epoch milliseconds.
-pub fn figures<'a>(missions: impl IntoIterator<Item = &'a MissionOutcome>, from: i64, to: i64) -> ProductionFigures {
-    let within = |t: Option<i64>| t.is_some_and(|t| (from..to).contains(&t));
+fn figures<'a>(missions: impl Iterator<Item = &'a Judged<'a>>, from: i64, to: i64) -> ProductionFigures {
     let mut f = ProductionFigures::default();
     let mut leads = Vec::new();
-    for m in missions {
-        let (opened, shipped) = (within(Some(m.created_at)), within(m.merged_at));
-        let archived = m.merged_at.is_none() && within(m.archived_at);
+    for Judged { mission: m, unchecked, out_of_reach } in missions {
+        let (opened, shipped, archived) = events(m, from, to);
         if !(opened || shipped || archived) {
+            continue;
+        }
+        if *out_of_reach {
+            f.out_of_reach += 1;
             continue;
         }
         f.missions += 1;
         f.opened += opened as usize;
-        if m.unchecked() {
+        f.without_merge += m.merged_at.is_none() as usize;
+        let (usd, calls) = (m.spend.usd, m.spend.estimated_calls);
+        if *unchecked {
             f.unchecked += 1;
         } else if archived {
             f.unmerged += 1;
-            f.unmerged_priced += m.spend_usd.is_some() as usize;
-            f.unmerged_usd += m.spend_usd.unwrap_or(0.0);
+            if let Some(usd) = usd {
+                f.unmerged_priced += 1;
+                f.unmerged_usd += usd;
+                f.unmerged_estimated_calls += calls;
+            }
         } else if let Some(merged_at) = m.merged_at.filter(|_| shipped) {
             f.shipped += 1;
             leads.push((merged_at - m.created_at) as f64 / 1000.0);
-            f.shipped_priced += m.spend_usd.is_some() as usize;
-            f.shipped_usd += m.spend_usd.unwrap_or(0.0);
-            if !m.crews.is_empty() {
-                f.crewed += 1;
-                f.first_pass += (m.send_backs == 0) as usize;
-                f.send_backs += m.send_backs;
+            if let Some(usd) = usd {
+                f.shipped_priced += 1;
+                f.shipped_usd += usd;
+                f.shipped_estimated_calls += calls;
             }
         }
     }
     if !leads.is_empty() {
         leads.sort_by(f64::total_cmp);
         f.lead_median_secs = Some(percentile(&leads, 0.5).round() as i64);
-        f.lead_p90_secs = Some(percentile(&leads, 0.9).round() as i64);
+        f.lead_p90_secs = Some(leads[(leads.len() * 9).div_ceil(10) - 1].round() as i64);
     }
     f
 }
 
+/// A crew or a project, by name.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
-pub struct ProductionCrew {
+pub struct Named {
     pub id: String,
     pub name: String,
+}
+
+fn by_name(ids: impl Iterator<Item = (String, String)>) -> Vec<Named> {
+    let mut out: Vec<Named> = ids.map(|(id, name)| Named { id, name }).collect();
+    out.sort_by_key(|n| n.name.to_lowercase());
+    out
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
@@ -217,32 +187,60 @@ pub struct ProductionCrew {
 pub struct ProductionMetrics {
     /// The crews that ran in these missions, by name: what the crew filter
     /// offers, whichever is chosen.
-    pub crews: Vec<ProductionCrew>,
+    pub crews: Vec<Named>,
+    /// The projects a read of GitHub could still change: open, on GitHub, and
+    /// with a mission in either period that has no recorded merge.
+    pub to_read: Vec<Named>,
     pub current: ProductionFigures,
     /// The period just before, as long; `None` for all time.
     pub previous: Option<ProductionFigures>,
 }
 
-/// The period `[from, to]`, the one before it from `previous_from`, and the
-/// crews. With `crew`, only the missions that crew ran in.
-pub fn metrics(
-    missions: &[MissionOutcome],
-    crew_names: &HashMap<String, String>,
-    crew: Option<&str>,
-    (from, to): (i64, i64),
-    previous_from: Option<i64>,
-) -> ProductionMetrics {
-    let ids: BTreeSet<&str> = missions.iter().flat_map(|m| m.crews.iter().map(String::as_str)).chain(crew).collect();
-    let mut crews: Vec<ProductionCrew> = ids
-        .into_iter()
-        .map(|id| ProductionCrew { id: id.into(), name: crew_names.get(id).cloned().unwrap_or_else(|| "Deleted crew".into()) })
-        .collect();
-    crews.sort_by_key(|c| c.name.to_lowercase());
-    let counted = || missions.iter().filter(|m| crew.is_none_or(|c| m.crews.iter().any(|id| id == c)));
-    ProductionMetrics {
-        crews,
-        current: figures(counted(), from, to.saturating_add(1)),
-        previous: previous_from.map(|start| figures(counted(), start, from)),
+impl ProductionRows {
+    /// The period `[from, to]`, the one before it from `previous_from`, and
+    /// the crews. With `crew`, only the missions that crew ran in. A project
+    /// is out of reach when it is closed, or `on_github` says no of its folder
+    /// and nothing was ever read of it.
+    pub fn metrics(
+        &self,
+        crew: Option<&str>,
+        (from, to): (i64, i64),
+        previous_from: Option<i64>,
+        on_github: &dyn Fn(&str) -> bool,
+    ) -> ProductionMetrics {
+        let to = to.saturating_add(1);
+        let reach: BTreeMap<&str, bool> = self
+            .projects
+            .iter()
+            .map(|(id, p)| (id.as_str(), !p.closed && (p.read_at.is_some() || on_github(&p.path))))
+            .collect();
+        let judged: Vec<Judged> = self
+            .missions
+            .iter()
+            .map(|m| {
+                let unchecked = m.unchecked(self.projects.get(&m.project).and_then(|p| p.read_at));
+                let reached = reach.get(m.project.as_str()).copied().unwrap_or(false);
+                Judged { mission: m, unchecked, out_of_reach: unchecked && !reached }
+            })
+            .collect();
+        let start = previous_from.unwrap_or(from);
+        let to_read: BTreeSet<&str> = self
+            .missions
+            .iter()
+            .filter(|m| m.merged_at.is_none() && events(m, start, to) != (false, false, false))
+            .map(|m| m.project.as_str())
+            .filter(|p| reach.get(p).copied().unwrap_or(false))
+            .collect();
+        let crews: BTreeSet<&str> = self.missions.iter().flat_map(|m| m.crews.iter().map(String::as_str)).chain(crew).collect();
+        let counted = || judged.iter().filter(|j| crew.is_none_or(|c| j.mission.crews.iter().any(|id| id == c)));
+        ProductionMetrics {
+            crews: by_name(crews.into_iter().map(|id| {
+                (id.to_string(), self.crew_names.get(id).cloned().unwrap_or_else(|| "Deleted crew".into()))
+            })),
+            to_read: by_name(to_read.into_iter().map(|id| (id.to_string(), self.projects[id].name.clone()))),
+            current: figures(counted(), from, to),
+            previous: previous_from.map(|start| figures(counted(), start, from)),
+        }
     }
 }
 

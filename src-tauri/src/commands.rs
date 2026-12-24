@@ -1546,9 +1546,54 @@ pub async fn production_metrics(
     to: String,
     previous_from: Option<String>,
 ) -> AppResult<crate::production::ProductionMetrics> {
+    let entitlement = crate::entitlement::Entitlement::current();
+    let (project, crew) = (project_id.as_deref(), crew_id.as_deref());
+    production_metrics_in(&entitlement, &state.db, project, crew, &from, &to, previous_from.as_deref())
+}
+
+/// [`production_metrics`] against `db`, for `entitlement`. The repositories'
+/// remotes are read after the lock is let go.
+pub(crate) fn production_metrics_in(
+    entitlement: &crate::entitlement::Entitlement,
+    db: &parking_lot::Mutex<crate::db::Db>,
+    project_id: Option<&str>,
+    crew: Option<&str>,
+    from: &str,
+    to: &str,
+    previous_from: Option<&str>,
+) -> AppResult<crate::production::ProductionMetrics> {
+    feature_gate(entitlement, crate::entitlement::feature::LOGBOOK_REPORTS)?;
+    let instant = |s: &str| {
+        crate::production::epoch_ms(s).ok_or_else(|| AppError::Other(format!("The period's date '{s}' can't be read.")))
+    };
+    let (from, to) = (instant(from)?, instant(to)?);
+    let previous = previous_from.map(instant).transpose()?;
+    let rows = db.lock().production_rows(project_id, crew, previous.unwrap_or(from))?;
+    Ok(rows.metrics(crew, (from, to), previous, &|path| has_github_remote(Path::new(path))))
+}
+
+/// Read a project's merged pull requests for the Logbook (#1869): the recent
+/// ones, then by branch some of the missions they don't reach. False when
+/// GitHub couldn't be read. Pro, like what it feeds.
+#[tauri::command]
+pub async fn read_merges(state: State<'_, AppState>, project_id: String) -> AppResult<bool> {
     require_logbook_reports()?;
-    let db = state.db.lock();
-    db.production_metrics(project_id.as_deref(), crew_id.as_deref(), &from, &to, previous_from.as_deref())
+    let Some((_, _, path)) = state.db.lock().get_project_by_id(&project_id)? else { return Ok(false) };
+    let repo = Path::new(&path);
+    Ok(crate::production::merges::read_for_logbook(&state.db, &project_id, repo, &|c| ask_gh(repo, c)).await)
+}
+
+/// The output of `command`, run in the login shell in `repo`, or `None` when
+/// it can't start or fails.
+fn ask_gh<'a>(
+    repo: &'a Path,
+    command: String,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<u8>>> + Send + 'a>> {
+    Box::pin(async move {
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
+        let output = tokio::process::Command::new(&shell).arg("-l").arg("-c").arg(command).current_dir(repo).output().await;
+        output.ok().filter(|o| o.status.success()).map(|o| o.stdout)
+    })
 }
 
 /// A ship-nothing mission's findings (#1238): its newest report and how many
@@ -3754,7 +3799,11 @@ pub async fn run_routine_now(
 /// Pro-gate for the sync commands — mirrors the `start_run` concurrency gate so a
 /// non-entitled call surfaces the upgrade sheet.
 fn require_feature_gate(feature: &str) -> AppResult<()> {
-    if crate::entitlement::Entitlement::current().has_feature(feature) {
+    feature_gate(&crate::entitlement::Entitlement::current(), feature)
+}
+
+fn feature_gate(entitlement: &crate::entitlement::Entitlement, feature: &str) -> AppResult<()> {
+    if entitlement.has_feature(feature) {
         Ok(())
     } else {
         Err(AppError::UpgradeRequired { feature: feature.into(), used: 0, limit: 0 })
@@ -8356,6 +8405,17 @@ fn is_github_host(host: &str) -> bool {
     host == "github.com" || host == "ssh.github.com"
 }
 
+/// Whether any remote of the repo at `path` points at GitHub.
+fn has_github_remote(path: &Path) -> bool {
+    let Ok(repo) = git2::Repository::discover(path) else { return false };
+    let Ok(names) = repo.remotes() else { return false };
+    names.iter().filter_map(|n| n.ok().flatten()).any(|name| {
+        let remote = repo.find_remote(name).ok();
+        let parsed = remote.and_then(|r| r.url().ok().and_then(crate::git_url::parse_git_url));
+        parsed.is_some_and(|p| is_github_host(&p.host))
+    })
+}
+
 /// Open GitHub issues for the project — the "Ship it" picker's source. Any
 /// failure maps to a friendly error the picker renders as an honest state.
 #[tauri::command]
@@ -8377,23 +8437,7 @@ pub async fn list_github_issues(path: String) -> AppResult<Vec<crate::github::Gh
 #[tauri::command]
 pub async fn github_ship_readiness(path: String) -> AppResult<crate::github::ShipReadiness> {
     let path = expand_tilde(&path);
-    let github_remote = (|| -> Option<bool> {
-        let repo = git2::Repository::discover(&path).ok()?;
-        let names = repo.remotes().ok()?;
-        for name in names.iter().filter_map(|n| n.ok().flatten()) {
-            if let Ok(remote) = repo.find_remote(name) {
-                if let Ok(url) = remote.url() {
-                    if let Some(parsed) = crate::git_url::parse_git_url(url) {
-                        if is_github_host(&parsed.host) {
-                            return Some(true);
-                        }
-                    }
-                }
-            }
-        }
-        Some(false)
-    })()
-    .unwrap_or(false);
+    let github_remote = has_github_remote(Path::new(&path));
 
     let gh_authenticated = if github_remote {
         run_gh_in(&path, "gh auth status --hostname github.com").await.is_ok()
@@ -8962,45 +9006,19 @@ pub(crate) fn parse_merged_heads(values: &[serde_json::Value]) -> MergedHeads {
     out
 }
 
-/// The login-shell command that lists the repo's most recent merged PRs.
-pub(crate) fn merged_prs_command() -> String {
-    format!(
-        "gh pr list --state merged --json \
-         number,title,url,state,isDraft,headRefName,headRefOid,createdAt,mergedAt,isCrossRepository --limit {}",
-        crate::production::MERGED_READ_LIMIT
-    )
-}
-
 /// The repo's most recent merged PRs (`parse_merged_heads`), read with `gh`
 /// in the login shell: 300 of them (three API pages), so a busy repo keeps
 /// its offers for a while; an older merge is just not offered. None when gh
 /// is missing, unauthed or fails, or the repo isn't on GitHub. Every read
-/// also dates the project's missions' merges (#1869, `Db::record_merges`).
+/// also dates the merges of the project's missions
+/// (`production::merges::read_recent`, #1869).
 async fn merged_heads_in(
     db: &parking_lot::Mutex<crate::db::Db>,
     project_id: &str,
     project_path: &str,
 ) -> Option<MergedHeads> {
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-    // Before `gh` runs: a merge while it does may not be in its answer.
-    let read_at = chrono::Utc::now().timestamp_millis();
-    let output = tokio::process::Command::new(&shell)
-        .arg("-l")
-        .arg("-c")
-        .arg(merged_prs_command())
-        .current_dir(project_path)
-        .output()
-        .await
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let values: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).ok()?;
-    let read = crate::production::MergedRead::parse(&values, read_at);
-    let is_local = |head: &str| crate::git_ops::has_commit(Path::new(project_path), head);
-    if let Err(e) = db.lock().record_merges(project_id, &read, &is_local) {
-        tracing::warn!(project_id, error = %e, "could not keep when the missions' pull requests merged");
-    }
+    let repo = Path::new(project_path);
+    let (values, _) = crate::production::merges::read_recent(db, project_id, repo, &|c| ask_gh(repo, c)).await?;
     Some(parse_merged_heads(&values))
 }
 

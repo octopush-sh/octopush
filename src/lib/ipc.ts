@@ -1406,6 +1406,9 @@ export const ipc = {
    *  null reads every project; `previousFrom` null compares with nothing. */
   productionMetrics: (projectId: string | null, crewId: string | null, from: string, to: string, previousFrom: string | null) =>
     invoke<ProductionMetrics>("production_metrics", { projectId, crewId, from, to, previousFrom }),
+  /** Read a project's merged pull requests from GitHub for them; false when it
+   *  couldn't be read. */
+  readMerges: (projectId: string) => invoke<boolean>("read_merges", { projectId }),
 
   // ─── Ship-nothing findings (#1238) ──────────────────────────────
   /** A mission's newest findings report and how many came before it; `null`

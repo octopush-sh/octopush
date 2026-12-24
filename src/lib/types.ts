@@ -292,25 +292,36 @@ export interface ProductionFigures {
   shipped: number;
   /** Archived with no merged pull request. */
   unmerged: number;
-  /** Of `missions`, those nothing stored says shipped or not. */
+  /** Of `missions`, those with no recorded merge: any may have merged since
+   *  GitHub was last read. */
+  withoutMerge: number;
+  /** Of those, the ones nothing stored says shipped or not. */
   unchecked: number;
+  /** Left out of all the above: unchecked, in a project that is closed or
+   *  isn't on GitHub. */
+  outOfReach: number;
   leadMedianSecs: number | null;
   leadP90Secs: number | null;
-  /** Shipped missions a crew worked on; of those, the ones nothing was sent
-   *  back in; and how often work was sent back in all of them. */
-  crewed: number;
-  firstPass: number;
-  sendBacks: number;
-  /** Shipped missions whose whole cost is known, and their spend. */
+  /** Shipped missions whose whole cost is known, their spend, and how many of
+   *  its calls ended early (their output may be an estimate). */
   shippedPriced: number;
   shippedUsd: number;
+  shippedEstimatedCalls: number;
   unmergedPriced: number;
   unmergedUsd: number;
+  unmergedEstimatedCalls: number;
+}
+
+export interface Named {
+  id: string;
+  name: string;
 }
 
 export interface ProductionMetrics {
   /** The crews that ran in these missions: what the crew filter offers. */
-  crews: { id: string; name: string }[];
+  crews: Named[];
+  /** The projects a read of GitHub could still change the figures of. */
+  toRead: Named[];
   current: ProductionFigures;
   /** The period just before, as long; null for all time. */
   previous: ProductionFigures | null;

@@ -1121,6 +1121,9 @@ impl Db {
         // what GitHub still lists.
         add_column_if_missing(&self.conn, "ALTER TABLE missions ADD COLUMN pr_merged_at TEXT")?;
         add_column_if_missing(&self.conn, "ALTER TABLE missions ADD COLUMN pr_checked_at TEXT")?;
+        // When the project's merged pull requests were last read. NULL on every
+        // older row: never.
+        add_column_if_missing(&self.conn, "ALTER TABLE projects ADD COLUMN merges_read_at TEXT")?;
         // Nullable back-references: which mission a run / conversation / terminal
         // belongs to. Adding a column at the END is safe — no read SELECTs *, all
         // list their columns explicitly, so existing positional maps are unmoved.
@@ -4798,110 +4801,166 @@ impl Db {
         Ok(out)
     }
 
-    /// Keep what a read of the project's merged pull requests says of its
-    /// missions (#1869, [`crate::production`]): the first merge of each that has
-    /// none, archived ones included, and that every mission the read covers was
-    /// checked. A recorded merge is never moved or cleared.
+    /// Keep what a read of merged pull requests says of the project's missions
+    /// (#1869, [`crate::production::merges`]), archived ones included: the
+    /// first merge of each that has none, and which it checked. With `branch`,
+    /// the read is about the missions on that branch alone. A recorded merge is
+    /// never moved or cleared.
     pub fn record_merges(
         &self,
         project_id: &str,
-        read: &crate::production::MergedRead,
+        read: &crate::production::merges::MergedRead,
+        branch: Option<&str>,
         is_local: &dyn Fn(&str) -> bool,
     ) -> AppResult<()> {
-        use crate::production::{epoch_ms, first_merges, rfc3339, BranchMission};
+        use crate::production::{epoch_ms, merges, rfc3339};
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT m.id, m.workspace_id, w.branch, m.created_at, m.pr_merged_at IS NOT NULL
-             {DELIVERING_MISSIONS} AND m.project_id = ?1 ORDER BY m.workspace_id, m.created_at",
+            "SELECT m.id, m.workspace_id, w.branch, m.created_at, m.pr_merged_at IS NOT NULL,
+                    w.created_branch <> 0 AND m.git_isolation <> 'pr'
+             {DELIVERING_MISSIONS} AND m.project_id = ?1 AND (?2 IS NULL OR w.branch = ?2)
+             ORDER BY m.workspace_id, m.created_at",
         ))?;
         let missions = stmt
-            .query_map(params![project_id], |r| {
-                Ok(BranchMission {
+            .query_map(params![project_id, branch], |r| {
+                Ok(merges::BranchMission {
                     id: r.get(0)?,
                     workspace_id: r.get(1)?,
                     branch: r.get(2)?,
                     created_at: epoch_ms(&r.get::<_, String>(3)?).unwrap_or(i64::MAX),
                     merged: r.get(4)?,
+                    new_branch: r.get(5)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        let merges = first_merges(&missions, read, is_local);
+        let verdicts = merges::verdicts(&missions, read, is_local);
         let read_at = rfc3339(read.read_at);
         self.in_savepoint(|db| {
-            for (id, at) in &merges {
-                db.conn.execute("UPDATE missions SET pr_merged_at = ?2 WHERE id = ?1", params![id, rfc3339(*at)])?;
+            for (id, verdict) in &verdicts {
+                let merged_at = match verdict {
+                    merges::Verdict::Merged(at) => rfc3339(*at),
+                    merges::Verdict::NotMerged => None,
+                    merges::Verdict::CantTell => continue,
+                };
+                db.conn.execute(
+                    "UPDATE missions SET pr_merged_at = ?2, pr_checked_at = ?3 WHERE id = ?1",
+                    params![id, merged_at, read_at],
+                )?;
             }
-            for m in missions.iter().filter(|m| m.created_at >= read.covers_from) {
-                db.conn.execute("UPDATE missions SET pr_checked_at = ?2 WHERE id = ?1", params![m.id, read_at])?;
-            }
+            db.conn.execute(
+                "UPDATE projects SET merges_read_at = ?2 WHERE id = ?1 AND ?3",
+                params![project_id, read_at, branch.is_none()],
+            )?;
             Ok(())
         })
     }
 
-    /// The production metrics (#1869) of a project, or of all of them, over
-    /// `[from, to]` and the period before it from `previous_from`; with `crew`,
-    /// of the missions that crew ran in. One query, over only the missions
-    /// that touch either period; [`crate::production`] does the arithmetic.
-    pub fn production_metrics(
+    /// The branches to ask about one by one after a read at `read_at` (#1869):
+    /// those of the missions with no recorded merge that it didn't reach. The
+    /// last 180 days (two periods of 90) come first, and in each the ones
+    /// nothing settles, the longest unchecked first; then, of those days only,
+    /// archived ones already checked, whose pull request may have merged since.
+    pub fn unread_branches(&self, project_id: &str, read_at: i64, limit: usize) -> AppResult<Vec<String>> {
+        use crate::production::rfc3339;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT branch FROM (
+                 SELECT w.branch, m.pr_checked_at, m.created_at,
+                        m.created_at >= ?3 OR COALESCE(m.archived_at >= ?3, 0) AS recent,
+                        COALESCE(m.pr_checked_at >= m.archived_at, 0) AS settled
+                 {DELIVERING_MISSIONS} AND m.project_id = ?1 AND m.pr_merged_at IS NULL
+                   AND (m.pr_checked_at IS NULL OR m.pr_checked_at < ?2))
+             WHERE recent OR NOT settled
+             ORDER BY recent DESC, settled, pr_checked_at, created_at",
+        ))?;
+        let since = rfc3339(read_at - 180 * 86_400_000);
+        let mut out: Vec<String> = Vec::new();
+        for branch in stmt.query_map(params![project_id, rfc3339(read_at), since], |r| r.get::<_, String>(0))? {
+            let branch = branch?;
+            if out.len() < limit && !out.contains(&branch) && crate::git_ops::is_git_ref_arg(&branch) {
+                out.push(branch);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The missions the production metrics (#1869) count since `since`, of a
+    /// project or of all of them, and the projects and crews they refer to.
+    /// One query over only the missions that touch the periods. Each one's
+    /// spend is everything the ledger booked to it, or with `crew` what that
+    /// crew's own runs spent; [`crate::production`] does the arithmetic.
+    pub fn production_rows(
         &self,
         project_id: Option<&str>,
         crew: Option<&str>,
-        from: &str,
-        to: &str,
-        previous_from: Option<&str>,
-    ) -> AppResult<crate::production::ProductionMetrics> {
-        use crate::production::{epoch_ms, metrics, rfc3339, MissionOutcome};
-        let instant = |s: &str| epoch_ms(s).ok_or_else(|| crate::error::AppError::Other(format!("unreadable time '{s}'")));
-        let (from, to) = (instant(from)?, instant(to)?);
-        let previous = previous_from.map(instant).transpose()?;
+        since: i64,
+    ) -> AppResult<crate::production::ProductionRows> {
+        use crate::production::{epoch_ms, rfc3339, MissionOutcome, MissionProject, ProductionRows, Spend};
         // A coarse text cut (a second early); the exact one is by instant.
-        let since = rfc3339(previous.unwrap_or(from).saturating_sub(1000)).unwrap_or_default();
+        let since = rfc3339(since.saturating_sub(1000)).unwrap_or_default();
         // CROSS JOIN: start from the chosen missions, never from the ledger.
+        // A crew's rows name its stage, or its run for the history reconciled
+        // before stages were booked (`reconcile_retired_direct_spend`).
         let mut stmt = self.conn.prepare(&format!(
             "WITH m AS MATERIALIZED (
                  SELECT m.id, m.project_id, m.workspace_id, m.created_at, m.archived_at, m.pr_merged_at, m.pr_checked_at
                  {DELIVERING_MISSIONS} AND (?1 IS NULL OR m.project_id = ?1)
                    AND (m.created_at >= ?2 OR m.archived_at >= ?2 OR m.pr_merged_at >= ?2)),
-             reads AS (SELECT project_id, MAX(pr_checked_at) AS at FROM missions GROUP BY project_id),
-             spend AS (
-                 SELECT m.id, SUM(s.cost_usd) AS usd,
-                        SUM(s.cost_basis = 'unpriced' OR (s.cost_basis = 'subscription' AND s.cost_usd = 0)) AS unknown
-                 FROM m CROSS JOIN spend_events s ON s.mission_id = m.id GROUP BY m.id),
-             ran AS (
+             ran AS MATERIALIZED (
                  SELECT m.id AS mission, r.id AS run, r.pipeline_id AS crew
                  FROM m CROSS JOIN runs r ON r.workspace_id = m.workspace_id AND r.mission_id = m.id
                  WHERE r.status <> 'draft'),
-             crews AS (SELECT mission, GROUP_CONCAT(DISTINCT crew) AS ids FROM ran GROUP BY mission),
-             rework AS (
-                 SELECT ran.mission, COUNT(*) AS n
-                 FROM ran CROSS JOIN run_stages s ON s.run_id = ran.run
-                          CROSS JOIN stage_iterations i ON i.stage_id = s.id
-                 WHERE i.closing_feedback IS NOT NULL GROUP BY ran.mission)
-             SELECT m.created_at, m.archived_at, m.pr_merged_at, m.pr_checked_at, reads.at,
-                    CASE WHEN spend.unknown = 0 THEN spend.usd END, crews.ids, COALESCE(rework.n, 0)
+             stages AS MATERIALIZED (
+                 SELECT ran.mission, s.id, s.usage_unreported <> 0 AS silent
+                 FROM ran CROSS JOIN run_stages s ON s.run_id = ran.run WHERE ?3 IS NULL OR ran.crew = ?3),
+             ledger AS (
+                 SELECT m.id AS mission, s.cost_usd, s.cost_basis, s.ended_early
+                 FROM m CROSS JOIN spend_events s ON s.mission_id = m.id WHERE ?3 IS NULL
+                 UNION ALL
+                 SELECT stages.mission, s.cost_usd, s.cost_basis, s.ended_early
+                 FROM stages CROSS JOIN spend_events s ON s.source_id = stages.id
+                 WHERE ?3 IS NOT NULL AND s.surface = 'direct'
+                 UNION ALL
+                 SELECT ran.mission, s.cost_usd, s.cost_basis, s.ended_early
+                 FROM ran CROSS JOIN spend_events s ON s.source_id = ran.run
+                 WHERE ran.crew = ?3 AND s.surface = 'direct'),
+             spend AS (
+                 SELECT mission, SUM(cost_usd) AS usd,
+                        SUM(cost_basis = 'unpriced' OR (cost_basis = 'subscription' AND cost_usd = 0)) AS unknown,
+                        SUM(ended_early = 1 AND cost_basis <> 'unpriced') AS estimated
+                 FROM ledger GROUP BY mission),
+             silent AS (SELECT DISTINCT mission FROM stages WHERE silent),
+             crews AS (SELECT mission, GROUP_CONCAT(DISTINCT crew) AS ids FROM ran GROUP BY mission)
+             SELECT m.project_id, m.created_at, m.archived_at, m.pr_merged_at, m.pr_checked_at,
+                    CASE WHEN spend.unknown = 0 AND silent.mission IS NULL THEN spend.usd END,
+                    COALESCE(spend.estimated, 0), crews.ids
              FROM m
-             LEFT JOIN reads ON reads.project_id = m.project_id
-             LEFT JOIN spend ON spend.id = m.id
-             LEFT JOIN crews ON crews.mission = m.id
-             LEFT JOIN rework ON rework.mission = m.id",
+             LEFT JOIN spend ON spend.mission = m.id
+             LEFT JOIN silent ON silent.mission = m.id
+             LEFT JOIN crews ON crews.mission = m.id",
         ))?;
         let time = |r: &rusqlite::Row, i: usize| Ok::<_, rusqlite::Error>(r.get::<_, Option<String>>(i)?.as_deref().and_then(epoch_ms));
         let missions = stmt
-            .query_map(params![project_id, since], |r| {
+            .query_map(params![project_id, since, crew], |r| {
                 Ok(MissionOutcome {
-                    created_at: time(r, 0)?.unwrap_or(i64::MIN),
-                    archived_at: time(r, 1)?,
-                    merged_at: time(r, 2)?,
-                    checked_at: time(r, 3)?,
-                    read_at: time(r, 4)?,
-                    spend_usd: r.get(5)?,
-                    crews: r.get::<_, Option<String>>(6)?.map(|ids| ids.split(',').map(str::to_string).collect()).unwrap_or_default(),
-                    send_backs: r.get(7)?,
+                    project: r.get(0)?,
+                    created_at: time(r, 1)?.unwrap_or(i64::MIN),
+                    archived_at: time(r, 2)?,
+                    merged_at: time(r, 3)?,
+                    checked_at: time(r, 4)?,
+                    spend: Spend { usd: r.get(5)?, estimated_calls: r.get(6)? },
+                    crews: r.get::<_, Option<String>>(7)?.map(|ids| ids.split(',').map(str::to_string).collect()).unwrap_or_default(),
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        let mut stmt = self.conn.prepare("SELECT id, name, path, closed_at IS NOT NULL, merges_read_at FROM projects")?;
+        let projects = stmt
+            .query_map([], |r| {
+                let project = MissionProject { name: r.get(1)?, path: r.get(2)?, closed: r.get(3)?, read_at: time(r, 4)? };
+                Ok((r.get(0)?, project))
+            })?
+            .collect::<Result<_, _>>()?;
         let mut stmt = self.conn.prepare("SELECT id, name FROM pipelines")?;
-        let names = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
-        Ok(metrics(&missions, &names, crew, (from, to), previous))
+        let crew_names = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        Ok(ProductionRows { missions, projects, crew_names })
     }
 
     /// Find a workspace by `(project_id, branch)` regardless of status. There

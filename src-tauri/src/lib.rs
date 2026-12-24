@@ -298,6 +298,7 @@ pub fn run() {
             commands::archive_mission,
             commands::logbook_summary,
             commands::production_metrics,
+            commands::read_merges,
             commands::get_mission_findings,
             commands::get_git_status,
             commands::list_branches,
