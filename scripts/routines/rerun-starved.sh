@@ -6,39 +6,104 @@
 #
 #   rerun-starved.sh            open PRs' heads and main's head, this repo,
 #                               and the newest release.yml run (a beta whose
-#                               build never got a runner is otherwise lost)
+#                               build never got a runner is otherwise lost).
+#                               The nightly builder and review run this.
+#   rerun-starved.sh run <run-id> <attempt>
+#                               that attempt of one ci.yml or release.yml run,
+#                               as soon as it ends (rerun-starved.yml). Only
+#                               when GitHub's own annotation says no runner
+#                               took its jobs, and nothing has replaced it: its
+#                               commit is still main's head or an open PR's,
+#                               and it is that commit's newest CI run (for
+#                               release.yml, the newest release run).
 #
-# At most two re-runs per run (it stops at attempt 3); after that it is left
-# for a person. Exit 0 always unless gh itself fails (2).
+# At most STARVED_MAX_ATTEMPTS attempts per run in all (lib.sh); after that it
+# is left for a person. Exit 0 always unless gh itself fails (2).
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 REPO="${OCTOPUSH_ROUTINE_REPO:-$(this_repo)}"
-MAX_ATTEMPTS="${OCTOPUSH_STARVED_MAX_ATTEMPTS:-3}"
 
-shas="$(gh api "repos/$REPO/pulls?state=open&per_page=100" --jq '.[].head.sha')" || die "could not list PRs"
-shas="$shas"$'\n'"$(gh api "repos/$REPO/commits/main" --jq .sha)" || die "could not read main"
-n=0
-while read -r sha; do
-  [[ -n "$sha" ]] || continue
-  id="$(ci_starved_run_for "$REPO" "$sha")" || continue
-  [[ -n "$id" ]] || continue
-  attempt="$(gh api "repos/$REPO/actions/runs/$id" --jq .run_attempt)" || continue
-  if [[ "$attempt" -ge "$MAX_ATTEMPTS" ]]; then echo "CI run $id (${sha:0:7}) starved $attempt times — leaving it"; continue; fi
-  if err="$(gh api -X POST "repos/$REPO/actions/runs/$id/rerun-failed-jobs" 2>&1 >/dev/null </dev/null)"; then
-    echo "re-ran CI run $id (${sha:0:7}, attempt $attempt): its jobs never got a runner"; n=$((n + 1))
-  else
-    echo "could not re-run CI run $id: $err"
+# The commits whose CI still matters: open PRs' heads and main's head.
+live_shas() {
+  gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" --jq '.[].head.sha' </dev/null || { echo "could not list PRs" >&2; return 1; }
+  gh api "repos/$REPO/commits/main" --jq .sha </dev/null || { echo "could not read main" >&2; return 1; }
+}
+
+sweep() {
+  local shas sha starved id attempt said n=0
+  shas="$(live_shas)" || die "could not list the commits to look at"
+  while read -r sha; do
+    [[ -n "$sha" ]] || continue
+    starved="$(ci_starved_run_for "$REPO" "$sha")" || continue
+    [[ -n "$starved" ]] || continue
+    read -r id attempt <<< "$starved"
+    said="$(rerun_starved_run "$REPO" "$id" "$attempt" 2>&1)" || true
+    if [[ -z "$said" ]]; then said="re-ran it, its jobs never got a runner"; n=$((n + 1)); fi
+    echo "CI run $id (${sha:0:7}): $said"
+  done <<< "$shas"
+  # The newest release build: release-beta.sh dispatches it and exits, so
+  # nothing else notices when it starves.
+  if starved="$(release_starved_run "$REPO")" && [[ -n "$starved" ]]; then
+    read -r id attempt <<< "$starved"
+    said="$(rerun_starved_run "$REPO" "$id" "$attempt" 2>&1)" || true
+    if [[ -z "$said" ]]; then said="re-ran it, its jobs never got a runner"; n=$((n + 1)); fi
+    echo "release run $id: $said"
   fi
-done <<< "$shas"
-# The newest release build: release-beta.sh dispatches it and exits, so
-# nothing else notices when it starves.
-if id="$(release_starved_run "$REPO")" && [[ -n "$id" ]]; then
-  attempt="$(gh api "repos/$REPO/actions/runs/$id" --jq .run_attempt)" || attempt="$MAX_ATTEMPTS"
-  if [[ "$attempt" -ge "$MAX_ATTEMPTS" ]]; then echo "release run $id starved $attempt times — leaving it"
-  elif err="$(gh api -X POST "repos/$REPO/actions/runs/$id/rerun-failed-jobs" 2>&1 >/dev/null </dev/null)"; then
-    echo "re-ran release run $id (attempt $attempt): its jobs never got a runner"; n=$((n + 1))
-  else
-    echo "could not re-run release run $id: $err"
+  echo "$n starved run(s) re-run"
+}
+
+run_one() {
+  local id="$1" attempt="$2" status now conclusion kind sha verdict was newest rc shas waited=0
+  local settle="${OCTOPUSH_STARVED_SETTLE:-180}" poll="${OCTOPUSH_STARVED_POLL:-5}"
+  # Both come from an event: numbers, or nothing happens.
+  [[ "$id" =~ ^[1-9][0-9]{0,18}$ && "$attempt" =~ ^[1-9][0-9]{0,3}$ ]] || die "usage: rerun-starved.sh run <run-id> <attempt>"
+  while :; do
+    # Only words and numbers of ours leave jq, never a branch name or a title.
+    read -r status now conclusion kind sha <<< "$(gh api "repos/$REPO/actions/runs/$id" --jq '
+      [ .status, .run_attempt, (.conclusion // "none"),
+        (if .path == ".github/workflows/ci.yml" then "ci" elif .path == ".github/workflows/release.yml" then "release" else "other" end),
+        .head_sha ] | map(tostring) | join(" ")' </dev/null)"
+    [[ "$now" =~ ^[0-9]+$ && "$sha" =~ ^[0-9a-f]{40}$ ]] || die "could not read run $id"
+    [[ "$kind" != other ]] || { echo "run $id is neither ci.yml's nor release.yml's: left alone"; return 0; }
+    [[ "$now" == "$attempt" ]] || { echo "run $id is on attempt $now, not $attempt: already re-run"; return 0; }
+    [[ "$status" != completed ]] || break
+    # The job that asked is the run's own last one: the run ends seconds after it.
+    if [[ "$waited" -ge "$settle" ]]; then echo "run $id is still $status after ${waited}s: left alone"; return 0; fi
+    sleep "$poll"; waited=$((waited + poll))
+  done
+  # A run cancelled by hand, or by the concurrency group for a newer one, ends
+  # "cancelled"; a starved one ends "failure".
+  [[ "$conclusion" == failure ]] || { echo "run $id ended \"$conclusion\": not starved"; return 0; }
+  if [[ "$kind" == ci ]]; then verdict="$(ci_verdict_for "$REPO" "$sha")"; else verdict="$(release_verdict "$REPO")"; fi \
+    || die "could not read run $id's jobs"
+  read -r was newest now <<< "$verdict"
+  if [[ "$newest" == "$id" && "$now" != "$attempt" ]]; then echo "run $id is on attempt $now, not $attempt: already re-run"; return 0; fi
+  [[ "$was $newest" == "starved $id" ]] || { echo "run $id really failed, or a newer run replaced it: left alone"; return 0; }
+  run_lost_its_runners "$REPO" "$id" "$attempt" && rc=0 || rc=$?
+  case "$rc" in
+    0) ;;
+    1) echo "GitHub doesn't say run $id's jobs found no runner: left alone"; return 0 ;;
+    # Everything but the words: were they to change, no run would be re-run again, and nobody would hear of it.
+    3) echo "::warning::GitHub doesn't say run $id's jobs found no runner, but they look it: cancelled after about 15 minutes, with no step run. Nothing was re-run. Read why on https://github.com/$REPO/actions/runs/$id/attempts/$attempt: if GitHub words it differently now, update run_lost_its_runners (scripts/routines/lib.sh)"; return 0 ;;
+    *) die "could not read why run $id's jobs were cancelled" ;;
+  esac
+  # Last, right before the re-run: re-running an older commit's CI would cancel
+  # the newer one's (ci.yml's concurrency group).
+  if [[ "$kind" == ci ]]; then
+    shas="$(live_shas)" || die "could not list the commits whose CI matters"
+    grep -qxF -- "$sha" <<< "$shas" || { echo "run $id's commit ${sha:0:7} is no longer main's head or an open PR's: left alone"; return 0; }
   fi
-fi
-echo "$n starved run(s) re-run"
+  if rerun_starved_run "$REPO" "$id" "$attempt"; then
+    echo "run $id (${sha:0:7}, attempt $attempt): its jobs never got a runner, a new attempt is under way"
+  elif [[ "$attempt" -ge "$STARVED_MAX_ATTEMPTS" ]]; then
+    echo "::warning::run $id never got a runner in $attempt attempts. It is left as it is: re-run its failed jobs by hand when GitHub has runners again"
+  else
+    exit 2
+  fi
+}
+
+case "${1:-}" in
+  "") sweep ;;
+  run) run_one "${2:-}" "${3:-}" ;;
+  *) die "usage: rerun-starved.sh [run <run-id> <attempt>]" ;;
+esac
