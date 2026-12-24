@@ -1122,7 +1122,7 @@ fn stream_json_whole_result_is_kept_as_it_is() {
 
 #[test]
 fn final_answer_is_the_stage_s_own_text_after_its_last_tool_call() {
-    use crate::orchestrator::cli_runner::FinalAnswerWatch;
+    use crate::orchestrator::cli_runner::{full_answer_result, FinalAnswerWatch};
     let assistant = |id: &str, content: Value| {
         serde_json::json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": id, "model": "claude-sonnet-5-5", "content": content}})
     };
@@ -1144,6 +1144,21 @@ fn final_answer_is_the_stage_s_own_text_after_its_last_tool_call() {
     w.observe(&assistant("m3", serde_json::json!([{"type": "text", "text": "First part."}, {"type": "thinking", "thinking": ""}])));
     w.observe(&assistant("m3", serde_json::json!([{"type": "text", "text": "Second part."}])));
     assert_eq!(w.answer(), "First part.\n\nSecond part.");
+
+    // A user turn with no tool result (a blocking Stop hook, a background
+    // task's notice) gets a reply of its own: `result` is that reply alone.
+    let mut w = FinalAnswerWatch::default();
+    w.observe(&assistant("m1", serde_json::json!([{"type": "text", "text": "Reply A."}])));
+    w.observe(&serde_json::json!({"type": "user", "parent_tool_use_id": null, "message": {"role": "user", "content": "Keep going."}}));
+    assert_eq!(w.answer(), "", "a new user turn ends what came before");
+    w.observe(&assistant("m2", serde_json::json!([{"type": "text", "text": "Reply A."}])));
+    w.observe(&serde_json::json!({"type": "user", "parent_tool_use_id": null, "message": {"role": "user", "content": [{"type": "text", "text": "A background task finished."}]}}));
+    w.observe(&assistant("m3", serde_json::json!([{"type": "text", "text": "Reply B."}])));
+    // A sub-agent's user turn is not the stage's.
+    w.observe(&serde_json::json!({"type": "user", "parent_tool_use_id": "t1", "message": {"role": "user", "content": "Sub-agent prompt."}}));
+    assert_eq!(w.answer(), "Reply B.");
+    let result = serde_json::json!({"type": "result", "subtype": "success", "is_error": false, "result": "Reply B."}).to_string();
+    assert_eq!(full_answer_result(&result, &w.answer()), None, "a correct result is kept");
 }
 
 #[test]

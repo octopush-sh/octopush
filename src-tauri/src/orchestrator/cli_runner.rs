@@ -1751,7 +1751,8 @@ pub(crate) fn drop_unsaved_transcript(mut outcome: StageOutcome, warned: bool) -
 // field is the stage's artifact, so the next stage would read a fragment, or
 // the stage would read as one that lost its output (#1360). The stream still
 // carries every text block: when `result` is empty or a strict suffix of the
-// answer streamed after the stage's last tool call, the streamed answer wins.
+// answer streamed after the stage's last tool call or user turn, the
+// streamed answer wins.
 
 /// The Claude Code release that keeps the whole answer in `result`.
 pub const CLAUDE_FULL_RESULT_FIX: &str = "2.1.352";
@@ -1759,8 +1760,8 @@ pub const CLAUDE_FULL_RESULT_FIX: &str = "2.1.352";
 /// The journal line of a stage whose artifact was rebuilt from the stream.
 pub const FULL_ANSWER_KEPT: &str = "Claude Code returned only the end of this stage's answer; Octopush kept the full answer from the stream (fixed in Claude Code 2.1.352).";
 
-/// The text a Claude stage streamed after its last tool call or tool result:
-/// its final answer. Only the stage's own top-level messages count (a
+/// The text a Claude stage streamed after its last tool call or user turn
+/// (a tool result or an injected prompt): its final answer. Only the stage's own top-level messages count (a
 /// sub-agent's carry `parent_tool_use_id`), and never Claude Code's own
 /// `<synthetic>` error messages.
 #[derive(Debug, Default)]
@@ -1774,33 +1775,33 @@ impl FinalAnswerWatch {
         if v.get("parent_tool_use_id").is_some_and(|p| !p.is_null()) {
             return;
         }
-        let Some(message) = v.get("message") else { return };
-        let Some(content) = message.get("content").and_then(Value::as_array) else { return };
-        let is_tool = |b: &Value, suffix: &str| b.get("type").and_then(Value::as_str).is_some_and(|t| t.ends_with(suffix));
+        // `result` answers the last user turn: a tool result, or a prompt the
+        // CLI injects (a blocking Stop hook, a background task's notice).
         match v.get("type").and_then(Value::as_str) {
             Some("user") => {
-                if content.iter().any(|b| is_tool(b, "tool_result")) {
-                    self.blocks.clear();
+                self.blocks.clear();
+                return;
+            }
+            Some("assistant") => {}
+            _ => return,
+        }
+        let Some(message) = v.get("message") else { return };
+        let Some(content) = message.get("content").and_then(Value::as_array) else { return };
+        if v.get("error").is_some_and(|e| !e.is_null()) || message.get("model").and_then(Value::as_str) == Some("<synthetic>") {
+            return;
+        }
+        let is_tool = |b: &Value, suffix: &str| b.get("type").and_then(Value::as_str).is_some_and(|t| t.ends_with(suffix));
+        let id = message.get("id").and_then(Value::as_str).map(str::to_string);
+        for b in content {
+            if is_tool(b, "tool_use") || is_tool(b, "tool_result") {
+                self.blocks.clear();
+            } else if b.get("type").and_then(Value::as_str) == Some("text") {
+                let text = b.get("text").and_then(Value::as_str).unwrap_or_default().trim();
+                // The CLI may send a message's blocks again with it.
+                if !text.is_empty() && !self.blocks.iter().any(|(i, t)| *i == id && t == text) {
+                    self.blocks.push((id.clone(), text.to_string()));
                 }
             }
-            Some("assistant") => {
-                if v.get("error").is_some_and(|e| !e.is_null()) || message.get("model").and_then(Value::as_str) == Some("<synthetic>") {
-                    return;
-                }
-                let id = message.get("id").and_then(Value::as_str).map(str::to_string);
-                for b in content {
-                    if is_tool(b, "tool_use") || is_tool(b, "tool_result") {
-                        self.blocks.clear();
-                    } else if b.get("type").and_then(Value::as_str) == Some("text") {
-                        let text = b.get("text").and_then(Value::as_str).unwrap_or_default().trim();
-                        // The CLI may send a message's blocks again with it.
-                        if !text.is_empty() && !self.blocks.iter().any(|(i, t)| *i == id && t == text) {
-                            self.blocks.push((id.clone(), text.to_string()));
-                        }
-                    }
-                }
-            }
-            _ => {}
         }
     }
 
