@@ -85,8 +85,12 @@ export const REPO_HOOKS_CHANGED_LINE = "This repo's hooks changed since you appr
  *  `HOOKS_NOT_APPROVED_LABEL` in Rust). */
 const HOOKS_SKIP_OUTCOMES = ["repo hooks changed since approved", "repo hooks not approved"];
 
+/** What a skip adds when its fresh workspace was kept
+ *  (`routines::WORKSPACE_KEPT_NOTE` in Rust): not part of the reason. */
+const WORKSPACE_KEPT_NOTE = " · workspace kept: it has a run";
+
 export function skippedOnRepoHooks(lastOutcome: string | null | undefined): boolean {
-  return !!lastOutcome && HOOKS_SKIP_OUTCOMES.includes(lastOutcome);
+  return !!lastOutcome && HOOKS_SKIP_OUTCOMES.includes(lastOutcome.replace(WORKSPACE_KEPT_NOTE, ""));
 }
 
 /** The line of a Routine whose last fire skipped on them: why, by approval. */
@@ -107,7 +111,8 @@ const HOOKS_UNREADABLE_PREFIX = "repo hooks unreadable: ";
 
 /** Why the Routine's last fire couldn't read its repo hooks, or null. */
 export function repoHooksUnreadableReason(lastOutcome: string | null | undefined): string | null {
-  return lastOutcome?.startsWith(HOOKS_UNREADABLE_PREFIX) ? lastOutcome.slice(HOOKS_UNREADABLE_PREFIX.length) : null;
+  if (!lastOutcome?.startsWith(HOOKS_UNREADABLE_PREFIX)) return null;
+  return lastOutcome.slice(HOOKS_UNREADABLE_PREFIX.length).replace(WORKSPACE_KEPT_NOTE, "");
 }
 
 /** The row line of such a Routine: nothing to approve until the file is fixed. */

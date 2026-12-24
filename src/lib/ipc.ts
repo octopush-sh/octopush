@@ -194,6 +194,8 @@ export interface Routine {
   lastCheckedAt?: string | null;
   /** The last evaluation's outcome ("dispatched" / "condition not met" / …). */
   lastOutcome?: string | null;
+  /** How long the condition may run, in seconds. Null = the default, 30. */
+  conditionTimeoutSecs?: number | null;
 }
 
 /** The mutable fields sent on create/update (camelCase → serde). */
@@ -213,6 +215,8 @@ export interface RoutineInput {
   branchPrefix?: string | null;
   /** Optional pre-fire shell command; trimmed, empty → omitted (always fire). */
   fireCondition?: string | null;
+  /** The condition's time limit in seconds, 1 to 600; omitted ⇒ 30. */
+  conditionTimeoutSecs?: number | null;
 }
 
 /** The outcome of a routine fire (from `runRoutineNow`): dispatched, or a skip
@@ -231,7 +235,11 @@ export interface FireOutcomeView {
     | "plan_limit"
     | "sign_in_expired"
     | "hooks_changed"
-    | "hooks_unreadable";
+    | "hooks_unreadable"
+    | "still_firing"
+    | "turned_off"
+    | "deleted"
+    | "interrupted";
 }
 
 /** The phase a routine fire is in (`routine://phase`, `routines::PHASE_*`). */

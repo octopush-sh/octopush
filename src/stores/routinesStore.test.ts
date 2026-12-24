@@ -109,6 +109,24 @@ describe("routinesStore — run-now pending state", () => {
     expect(toast.body).not.toContain("window was skipped");
   });
 
+  it("says a fire is already in progress when the schedule started one first (#1943)", async () => {
+    runRoutineNow.mockResolvedValue({ outcome: "skipped", skip: "still_firing", reason: "condition still running" });
+    await useRoutinesStore.getState().runNow("r1");
+    expect(pushToast).toHaveBeenCalledTimes(1);
+    expect(pushToast).toHaveBeenCalledWith(expect.objectContaining({
+      title: "Already firing",
+      body: "Nothing new was started: condition still running.",
+    }));
+  });
+
+  it("says how long a condition with its own limit may take (#1943)", () => {
+    expect(describeRoutinePhase("condition")).toBe("checking its condition…");
+    expect(describeRoutinePhase("condition", null)).toBe("checking its condition…");
+    expect(describeRoutinePhase("condition", 90)).toBe("checking its condition, up to 90s…");
+    expect(describeRoutinePhase("condition", 600)).toBe("checking its condition, up to 10 min…");
+    expect(describeRoutinePhase("setup", 600)).toBe("running the setup script…");
+  });
+
   it("keeps the skip toast for an empty window", async () => {
     runRoutineNow.mockResolvedValue({ outcome: "skipped", skip: "condition_not_met", reason: "condition not met" });
     await useRoutinesStore.getState().runNow("r1");

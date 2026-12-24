@@ -854,6 +854,7 @@ impl Db {
                 fire_condition     TEXT,
                 last_checked_at    TEXT,
                 last_outcome       TEXT,
+                condition_timeout_secs INTEGER,
                 created_at         TEXT NOT NULL,
                 FOREIGN KEY(project_id)  REFERENCES projects(id)  ON DELETE CASCADE,
                 FOREIGN KEY(pipeline_id) REFERENCES pipelines(id) ON DELETE CASCADE
@@ -1064,6 +1065,9 @@ impl Db {
         add_column_if_missing(&self.conn, "ALTER TABLE routines ADD COLUMN fire_condition TEXT")?;
         add_column_if_missing(&self.conn, "ALTER TABLE routines ADD COLUMN last_checked_at TEXT")?;
         add_column_if_missing(&self.conn, "ALTER TABLE routines ADD COLUMN last_outcome TEXT")?;
+        // How long the condition may run, in seconds (#1943). NULL reads as
+        // the default (`routines::condition_timeout`), as in every older row.
+        add_column_if_missing(&self.conn, "ALTER TABLE routines ADD COLUMN condition_timeout_secs INTEGER")?;
 
         // ── Missions (the first-level unit of intent) ──────────────────────
         // A mission is a thread of intent (build/fix/review/probe/design/perf/
@@ -8819,6 +8823,8 @@ impl Db {
     ) -> AppResult<()> {
         // Trim the optional fire condition, empty → NULL (always fire).
         let fire_condition = normalize_optional(input.fire_condition.as_deref());
+        // A time limit without a condition limits nothing: not kept.
+        let condition_timeout_secs = fire_condition.as_ref().and(input.condition_timeout_secs);
         // `enabled` is written in the SAME insert (not a create-then-toggle) so a
         // caller wanting a DISABLED routine can never be left with an enabled one
         // by a failed second statement (e.g. SQLITE_BUSY on the shared WAL).
@@ -8826,14 +8832,16 @@ impl Db {
             "INSERT INTO routines
                 (id, name, project_id, pipeline_id, task, reference_model, stage_overrides,
                  budget_usd, schedule_kind, schedule_spec, workspace_mode, fixed_workspace_id,
-                 base_branch, branch_prefix, fire_condition, enabled, next_due_at, created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+                 base_branch, branch_prefix, fire_condition, enabled, next_due_at, created_at,
+                 condition_timeout_secs)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
             params![
                 id, input.name, input.project_id, input.pipeline_id, input.task,
                 input.reference_model, input.stage_overrides, input.budget_usd,
                 input.schedule_kind, input.schedule_spec, input.workspace_mode,
                 input.fixed_workspace_id, input.base_branch, input.branch_prefix,
                 fire_condition, enabled as i64, next_due_at, Utc::now().to_rfc3339(),
+                condition_timeout_secs,
             ],
         )?;
         Ok(())
@@ -8848,19 +8856,21 @@ impl Db {
         next_due_at: Option<&str>,
     ) -> AppResult<()> {
         let fire_condition = normalize_optional(input.fire_condition.as_deref());
+        let condition_timeout_secs = fire_condition.as_ref().and(input.condition_timeout_secs);
         self.conn.execute(
             "UPDATE routines SET
                 name = ?2, project_id = ?3, pipeline_id = ?4, task = ?5, reference_model = ?6,
                 stage_overrides = ?7, budget_usd = ?8, schedule_kind = ?9, schedule_spec = ?10,
                 workspace_mode = ?11, fixed_workspace_id = ?12, base_branch = ?13,
-                branch_prefix = ?14, fire_condition = ?15, next_due_at = ?16
+                branch_prefix = ?14, fire_condition = ?15, next_due_at = ?16,
+                condition_timeout_secs = ?17
              WHERE id = ?1",
             params![
                 id, input.name, input.project_id, input.pipeline_id, input.task,
                 input.reference_model, input.stage_overrides, input.budget_usd,
                 input.schedule_kind, input.schedule_spec, input.workspace_mode,
                 input.fixed_workspace_id, input.base_branch, input.branch_prefix,
-                fire_condition, next_due_at,
+                fire_condition, next_due_at, condition_timeout_secs,
             ],
         )?;
         Ok(())
@@ -8982,6 +8992,13 @@ impl Db {
             "UPDATE routines SET last_checked_at = ?2, last_outcome = ?3 WHERE id = ?1",
             params![id, checked_at, outcome],
         )?;
+        Ok(())
+    }
+
+    /// Replace `last_outcome` `from` with `to` (`None` clears it) on every
+    /// Routine that has it.
+    pub fn replace_routine_outcome(&self, from: &str, to: Option<&str>) -> AppResult<()> {
+        self.conn.execute("UPDATE routines SET last_outcome = ?2 WHERE last_outcome = ?1", params![from, to])?;
         Ok(())
     }
 
@@ -10706,6 +10723,9 @@ pub struct RoutineRow {
     pub last_checked_at: Option<String>,
     /// The last evaluation's outcome ("dispatched" / "condition not met" / …).
     pub last_outcome: Option<String>,
+    /// How long `fire_condition` may run, in seconds. NULL = the default
+    /// (`routines::condition_timeout`).
+    pub condition_timeout_secs: Option<i64>,
 }
 
 /// The mutable fields of a routine (create + update share this shape). The
@@ -10732,6 +10752,11 @@ pub struct RoutineInput {
     /// Optional pre-fire shell command; trimmed, empty → NULL on write.
     #[serde(default)]
     pub fire_condition: Option<String>,
+    /// How long `fire_condition` may run, in seconds
+    /// (`routines::validate_input` checks the range); None = the default. Not
+    /// kept without a condition.
+    #[serde(default)]
+    pub condition_timeout_secs: Option<i64>,
 }
 
 fn default_workspace_mode() -> String {
@@ -11621,7 +11646,7 @@ pub struct PlanWait {
 const ROUTINE_COLS: &str = "id, name, project_id, pipeline_id, task, reference_model, \
     stage_overrides, budget_usd, schedule_kind, schedule_spec, workspace_mode, \
     fixed_workspace_id, base_branch, branch_prefix, enabled, last_fired_at, next_due_at, \
-    last_run_id, created_at, fire_condition, last_checked_at, last_outcome";
+    last_run_id, created_at, fire_condition, last_checked_at, last_outcome, condition_timeout_secs";
 
 fn row_to_routine(r: &rusqlite::Row) -> rusqlite::Result<RoutineRow> {
     Ok(RoutineRow {
@@ -11647,6 +11672,7 @@ fn row_to_routine(r: &rusqlite::Row) -> rusqlite::Result<RoutineRow> {
         fire_condition: r.get(19)?,
         last_checked_at: r.get(20)?,
         last_outcome: r.get(21)?,
+        condition_timeout_secs: r.get(22)?,
     })
 }
 
