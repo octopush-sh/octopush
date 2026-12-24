@@ -23,19 +23,27 @@ vi.mock("./RunFlow", () => ({
   ),
 }));
 vi.mock("./StageFocus", () => ({
-  StageFocus: ({ boundaryPending }: any) => <div>{boundaryPending ? "STAGEFOCUS proving" : "STAGEFOCUS"}</div>,
+  StageFocus: ({ boundaryPending, runBlocked, sameFiles }: any) => (
+    <div>
+      {boundaryPending ? "STAGEFOCUS proving" : "STAGEFOCUS"}
+      {runBlocked && <div>RERUNNABLE</div>}
+      {sameFiles.map((l: string) => <div key={l}>pane:{l}</div>)}
+    </div>
+  ),
 }));
 vi.mock("./direct/DirectResult", () => ({ DirectResult: () => <div>RESULTCARD</div> }));
 vi.mock("./RunLedger", () => ({ RunLedger: () => <div /> }));
 const TERMINAL = new Set(["completed", "aborted", "failed"]);
 vi.mock("./RunControlBar", () => ({
-  RunControlBar: ({ run, blockedStage, beacon, onRunAgain, onApprove, onAnswerBlocker, firstBuildUnproven, firstBuildEnd }: any) => (
+  RunControlBar: ({ run, blockedStage, waitsFor, check, beacon, onRunAgain, onApprove, onAnswerBlocker, firstBuildUnproven, firstBuildEnd }: any) => (
     <div>
       {firstBuildUnproven && <div>UNPROVEN</div>}
       {firstBuildEnd && <button onClick={firstBuildEnd.onKeep}>keep</button>}
       {firstBuildEnd && <button onClick={firstBuildEnd.onStopAndLook}>look</button>}
       {firstBuildEnd && <button onClick={() => firstBuildEnd.onRaiseAndContinue(3)}>raise</button>}
       {blockedStage && <div>CHECKPOINT</div>}
+      {waitsFor.length > 0 && <div>waits for:{waitsFor.join("+")}</div>}
+      {check && <div>check:{check}</div>}
       {blockedStage && <div>decides:{blockedStage.id}</div>}
       <div>decision-beacon:{String(!!beacon)}</div>
       {blockedStage && <button onClick={onApprove}>approve</button>}
@@ -117,6 +125,52 @@ describe("DirectCanvas viewed-run routing", () => {
     unmount();
     show("done");
     expect(screen.queryByRole("button", { name: "Stop the current stage" })).not.toBeInTheDocument();
+  });
+
+  it("asks for no decision while a sibling is still at work, and the running card keeps the beacon (#1944)", () => {
+    const show = (status: Run["status"], second: string) => {
+      useRunsStore.setState({ detailByRun: { r1: { run: { ...run, status }, stages: [mkStage("s1", 0, "failed"), { ...mkStage("s2", 1, second), customName: "Docs" }] } } });
+      useRunsStore.getState().selectRun("w1", "r1");
+      return render(<DirectCanvas active workspaceId="w1" defaultTask="" linkedIssueKey={null} workspacePath="/tmp" />);
+    };
+    const { unmount } = show("running", "running");
+    expect(screen.getByText("waits for:Docs")).toBeInTheDocument();
+    expect(screen.getByText("beacon:s2")).toBeInTheDocument();
+    expect(screen.getByText("decision-beacon:false")).toBeInTheDocument();
+    expect(screen.queryByText("RERUNNABLE")).not.toBeInTheDocument();
+    unmount();
+    show("paused", "done");
+    expect(screen.queryByText(/^waits for/)).not.toBeInTheDocument();
+    expect(screen.getByText("beacon:null")).toBeInTheDocument();
+    expect(screen.getByText("decision-beacon:true")).toBeInTheDocument();
+    expect(screen.getByText("RERUNNABLE")).toBeInTheDocument();
+  });
+
+  it("says which file two stages changed side by side until a decision let it go on, and on both stages (#1944)", () => {
+    const show = (seen: boolean, shown: string, one = true) => {
+      const sameFiles = [{ stageIds: ["s1", "s2"], text: "src.rs was changed by both A and B.", one, seen }];
+      useRunsStore.setState({
+        detailByRun: { r1: { run, stages: [mkStage("s1", 0, "done"), mkStage("s2", 1, "done"), mkStage("s3", 2, "awaiting_checkpoint")], sameFiles } },
+        selectedStageByRun: { r1: shown },
+      });
+      useRunsStore.getState().selectRun("w1", "r1");
+      useRunsStore.getState().selectStage("r1", shown);
+      return render(<DirectCanvas active workspaceId="w1" defaultTask="" linkedIssueKey={null} workspacePath="/tmp" />);
+    };
+    const { unmount } = show(false, "s3");
+    expect(screen.getByRole("status")).toHaveTextContent("src.rs was changed by both A and B.");
+    // It can name many files: read whole and selected like any status line.
+    expect(screen.getByRole("status")).toHaveClass("octo-selectable", "line-clamp-(--lines)");
+    expect(screen.queryByText(/^pane:/)).not.toBeInTheDocument();
+    expect(screen.getByText("check:file")).toBeInTheDocument();
+    unmount();
+    const many = show(false, "s3", false);
+    expect(screen.getByText("check:files")).toBeInTheDocument();
+    many.unmount();
+    show(true, "s2");
+    expect(screen.queryByText(/^check:/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(screen.getByText("pane:src.rs was changed by both A and B.")).toBeInTheDocument();
   });
 
   it("says why an answer was refused, and reads the run again (#1944)", async () => {
@@ -288,7 +342,7 @@ describe("DirectCanvas result card (#1321)", () => {
     mount();
     expect(screen.getByText("STAGEFOCUS")).toBeInTheDocument();
     act(() => {
-      useRunsStore.setState({ detailByRun: { r1: { run, stages: [s1, mkStage("s2", 1, "awaiting_checkpoint")] } } });
+      useRunsStore.setState({ detailByRun: { r1: { run, stages: [s1, { ...mkStage("s2", 1, "awaiting_checkpoint"), startedAt: "t" }] } } });
     });
     act(() => { vi.advanceTimersByTime(130); });
     expect(screen.getByText("RESULTCARD")).toBeInTheDocument();

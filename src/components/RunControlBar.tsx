@@ -26,7 +26,7 @@ import { useModelRetirements } from "../hooks/useModelRetirements";
 import { ThrashCarry } from "./direct/ThrashCarry";
 import { EvidenceLine } from "./direct/EvidenceLine";
 import { unbackedPrefill } from "../lib/evidence";
-import { besideNames, discardOffer } from "../lib/coWriters";
+import { besideNames, discardOffer, nameList } from "../lib/coWriters";
 import { CommandText } from "./CommandText";
 import { StatusLine, useStatusLine } from "./StatusLine";
 import { stageFacts } from "../lib/stageReport";
@@ -92,6 +92,12 @@ interface Props {
   run: Run;
   /** The stage awaiting a decision (awaiting_checkpoint or failed), or null. */
   blockedStage: RunStage | null;
+  /** The siblings still at work beside it (#1944): a decision would be
+   *  refused until they end, so the bar offers none. */
+  waitsFor?: string[];
+  /** What the lines above the bar ask to look at before a held stage starts
+   *  (#1944), or null when nothing does. */
+  check?: "file" | "files" | null;
   /** Human label for a loop target when a gated send-back applies, else null. */
   loopTargetRole: string | null;
   loopState: LoopState | null;
@@ -220,6 +226,9 @@ export function RunControlBar(props: Props) {
   if (run.status === "draft") {
     return <DraftBar onStart={props.onStart} onDiscard={props.onAbort} beacon={props.beacon ?? false} />;
   }
+  if (blockedStage && props.waitsFor?.length) {
+    return <WaitingBar run={run} blockedStage={blockedStage} waitsFor={props.waitsFor} onAbort={props.onAbort} />;
+  }
   if (blockedStage) {
     // The escape valve: a stage that parked itself asking the director gets the
     // answer form, not the Approve/Reject decision. Both are awaiting_checkpoint;
@@ -300,6 +309,45 @@ export function RunControlBar(props: Props) {
   // While the run simply runs, the bar yields: pause / stop / abort live in
   // the run header (DirectCanvas) and the beacon is on the running card.
   return null;
+}
+
+/** A stage that needs you beside one still at work (#1944): it says when you
+ *  can decide. Stop and Pause stay in the run header. */
+function WaitingBar({ run, blockedStage, waitsFor, onAbort }: { run: Run; blockedStage: RunStage; waitsFor: string[]; onAbort: () => void }) {
+  const [requestAbort, abortDialog] = useAbortConfirm(onAbort);
+  const planLimit = isPlanLimitHalt(blockedStage.error);
+  const halted = blockedStage.status === "failed" && !planLimit;
+  const said = blockedStage.error ?? blockedStage.blockedQuestions?.summary;
+  return (
+    <div className={DECISION_CARD} data-tour="direct-waits-for-sibling">
+      <div className={DECISION_ROW}>
+        <StateLabel tone={halted ? "rouge" : "mute"} icon={halted ? AlertTriangle : undefined}>
+          {halted ? "stage halted" : planLimit ? "plan limit" : "needs you"}
+        </StateLabel>
+        <span className={`${DECISION_BOX} ${DECISION_TEXT}`}>
+          You can decide on <b className="font-semibold text-octo-ivory">{stageTitle(blockedStage)}</b> once {nameList(waitsFor)}{" "}
+          {waitsFor.length === 1 ? "ends, or stop it now." : "end, or stop them now."}
+        </span>
+        <span className={DECISION_ACTIONS}>
+          <Button variant="quiet" onClick={requestAbort}>
+            Abort
+          </Button>
+        </span>
+      </div>
+      {said && (
+        <StatusLine
+          key={blockedStage.id}
+          text={said}
+          lines={2}
+          summary={!!blockedStage.error}
+          copy={halted ? haltReport(run, blockedStage) : undefined}
+          box="mt-1.5"
+          className={DECISION_TEXT}
+        />
+      )}
+      {abortDialog}
+    </div>
+  );
 }
 
 /** A dollar amount the user types, beside the action that spends it. */
@@ -857,6 +905,7 @@ function DecisionBar({
   onSendBack,
   onAbort,
   nextStageLabel = null,
+  check = null,
 }: Props & { blockedStage: RunStage }) {
   const [mode, setMode] = useState<"decide" | "reject" | "sendback">("decide");
   // The director's inline comments on the gate's artifact (#957).
@@ -876,6 +925,9 @@ function DecisionBar({
   const secret = !failed && blockedStage.secretHold && !blockedStage.secretHold.acknowledged
     ? blockedStage.secretHold
     : null;
+  // An Action stage held before it started because two stages changed the
+  // same file (#1944): what the lines above the bar say to look at.
+  const toCheck = !failed && !secret && blockedStage.heldSameFiles ? check : null;
   const secretCount = secret ? Math.max(secret.total ?? 0, secret.findings.length) : 0;
   // A stage that failed on a model past its retirement date (on its own
   // platform, for a Bedrock or Vertex id) says so, rather than the raw error.
@@ -1147,7 +1199,9 @@ function DecisionBar({
                             : `${commentCount(comments.length)}. No stage follows to take ${them}: Approve leaves ${them} out, Reject${canSendBack ? " or Send back" : ""} carries ${them}.`,
                           tour: tourId("direct-gate-comment-count"),
                         }
-                      : { lead: <>{name} </>, text: "holds the gate." })}
+                      : toCheck
+                        ? { lead: <>Held before {name}: </>, text: `check the ${toCheck} above, then approve to start it.` }
+                        : { lead: <>{name} </>, text: "holds the gate." })}
                 lines={2}
                 // A stage error's first line is its cause, a hold's its count.
                 summary

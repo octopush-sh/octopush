@@ -271,6 +271,11 @@ function topoOrder(nodes: StageNode[], flow: StageEdge[]): StageNode[] {
   return order.map((id) => byId.get(id)!);
 }
 
+/** The node ids in the order `graphToStageDrafts` numbers them. */
+export function stageOrder(nodes: StageNode[], edges: StageEdge[]): string[] {
+  return topoOrder(nodes, edges.filter((e) => (e.data?.kind ?? "flow") === "flow")).map((n) => n.id);
+}
+
 /** Transitive flow-ancestors of `nodeId` (excludes itself). Exported so the
  *  builder can list valid loop targets and reject cycle-forming connections. */
 export function flowAncestors(nodeId: string, flow: StageEdge[]): Set<string> {
@@ -473,8 +478,9 @@ export interface GraphValidation {
   blocking: GraphIssue[];
   /** Non-blocking hints surfaced as amber badges + tooltips. */
   warnings: GraphIssue[];
-  /** Per-node first error / first warning, for the node ring + tooltip. */
-  byNode: Record<string, { error?: string; warning?: string }>;
+  /** Per-node first error / first warning, for the node ring + tooltip, and
+   *  the turn it will wait for (`useCrewTurns`). */
+  byNode: Record<string, { error?: string; warning?: string; turn?: string }>;
   ok: boolean;
 }
 
