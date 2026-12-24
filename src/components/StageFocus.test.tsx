@@ -943,3 +943,30 @@ describe("StageFocus — Atelier, refined (#1352 PR 8)", () => {
     expect(screen.getByText("src/cart/total.ts")).toHaveClass("text-octo-sage");
   });
 });
+
+describe("StageFocus: a stage that ran beside another (#1944)", () => {
+  const coWriters = [{ stageId: "b", position: 2, name: "Build the API", beside: true }];
+  const note = /Ran side by side with Build the API \(stage 3\) in one worktree: its diff, commits and checks may include that work\./;
+
+  it("says so once it ended, not while it runs, nor of a stage that only ran after", () => {
+    const at = (over: object) => <StageFocus stage={{ ...baseStage, startedAt: "t", coWriters, ...over }} workspacePath="/tmp" />;
+    const { rerender } = render(at({ status: "failed", error: "it broke" }));
+    expect(screen.getByText(note)).toBeInTheDocument();
+    rerender(at({ status: "running" }));
+    expect(screen.queryByText(note)).not.toBeInTheDocument();
+    rerender(at({ status: "done", coWriters: [{ ...coWriters[0], beside: false }] }));
+    expect(screen.queryByText(/side by side/)).not.toBeInTheDocument();
+  });
+
+  it("says it of the attempt on screen: an archived one has its own record", async () => {
+    vi.mocked(ipc.listStageIterations).mockResolvedValueOnce([
+      { id: "i1", runId: "r1", stageId: "st1", iteration: 1, role: "implement", agentModel: "m", status: "done", artifact: null, error: null,
+        costUsd: 0, inputTokens: 0, outputTokens: 0, closingFeedback: null, createdAt: "t", diffSnapshot: null, coWriters },
+    ]);
+    render(<StageFocus stage={{ ...baseStage, status: "done", startedAt: "t", coWriters: [] }} workspacePath="/tmp" />);
+    const previous = await screen.findByRole("button", { name: "Previous attempt" });
+    expect(screen.queryByText(note)).not.toBeInTheDocument();
+    fireEvent.click(previous);
+    expect(screen.getByText(note)).toBeInTheDocument();
+  });
+});

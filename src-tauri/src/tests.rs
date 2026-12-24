@@ -860,7 +860,7 @@ mod workspace_tests {
             loop_target_position: None, loop_max_iterations: 0, loop_mode: None,
             loop_iterations: 0, diff_snapshot: None, max_iterations: 25, parents: vec![],
             tools: None, custom_name: None, instructions: None, session_id: None,
-            resume_pending: false, baseline_commit: None, blocked_questions: None, blocked_transcript: None, secret_hold: None,
+            resume_pending: false, baseline_commit: None, blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![],
             escalate_model: None, escalate_effort: None, escalated: false,
         };
         let huge = format!(
@@ -891,7 +891,7 @@ mod workspace_tests {
             loop_target_position: None, loop_max_iterations: 0, loop_mode: None,
             loop_iterations: 0, diff_snapshot: Some("+line\n".repeat(15_000)), max_iterations: 25,
             parents: vec![], tools: None, custom_name: None, instructions: None,
-            session_id: None, resume_pending: false, baseline_commit: None, blocked_questions: None, blocked_transcript: None, secret_hold: None,
+            session_id: None, resume_pending: false, baseline_commit: None, blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![],
             escalate_model: None, escalate_effort: None, escalated: false,
         };
         // 16 stages ≈ 16 × ~96KB capped diffs ≈ >1.5MB serialized before the budget.
@@ -983,7 +983,7 @@ mod workspace_tests {
             loop_mode: None, max_iterations: 30, pos_x: Some(10.0), pos_y: Some(20.0),
             parents: vec![], tools: Some(vec!["read_file".into(), "list_files".into()]),
             custom_name: Some("The Plan".into()), instructions: Some("be terse".into()),
-            effort: None, escalate_model: None, escalate_effort: None, mcp_servers: vec![],
+            effort: None, escalate_model: None, escalate_effort: None, mcp_servers: vec![], parallel_safe: false,
         };
         let pid = a.save_pipeline(None, "My Pipe", "d", &[draft.clone()]).unwrap();
         let synced = a.list_custom_pipelines_for_sync().unwrap();
@@ -1013,7 +1013,7 @@ mod workspace_tests {
             checkpoint: false, loop_target_position: None, loop_max_iterations: 0,
             loop_mode: None, max_iterations: 25, pos_x: None, pos_y: None,
             parents: vec![], tools: None, custom_name: None, instructions: None,
-            effort: None, escalate_model: None, escalate_effort: None, mcp_servers: vec![],
+            effort: None, escalate_model: None, escalate_effort: None, mcp_servers: vec![], parallel_safe: false,
         };
         let pid = db.save_pipeline(None, "Local Newer", "d", &[draft.clone()]).unwrap();
         // A pulled copy stamped in the past must be skipped…
@@ -1076,7 +1076,7 @@ mod workspace_tests {
             checkpoint: false, loop_target_position: None, loop_max_iterations: 0,
             loop_mode: None, max_iterations: 25, pos_x: None, pos_y: None,
             parents: vec![], tools: None, custom_name: None, instructions: None,
-            effort: None, escalate_model: None, escalate_effort: None, mcp_servers: vec![],
+            effort: None, escalate_model: None, escalate_effort: None, mcp_servers: vec![], parallel_safe: false,
         };
         let pid = db.save_pipeline(None, "P", "d", &[draft.clone()]).unwrap();
         let (t1, _) = db.pipeline_sync_state(&pid).unwrap().unwrap();
@@ -1099,7 +1099,7 @@ mod workspace_tests {
             loop_mode: None, max_iterations: 25, pos_x: None, pos_y: None,
             parents: vec![], tools: None, custom_name: None, instructions: None,
             effort: None, escalate_model: None, escalate_effort: None,
-            mcp_servers: vec![" tracker ".into(), "docs".into(), "tracker".into(), "".into()],
+            mcp_servers: vec![" tracker ".into(), "docs".into(), "tracker".into(), "".into()], parallel_safe: false,
         };
         let pid = a.save_pipeline(None, "With MCP", "d", &[draft.clone()]).unwrap();
         let both = vec!["docs".to_string(), "tracker".to_string()];
@@ -3885,6 +3885,7 @@ mod runner_helpers_tests {
             worktree_diff: None,
             history: None,
             concurrent_work: None,
+            side_by_side: None,
             review_rubric: None,
         }
     }
@@ -4027,6 +4028,7 @@ mod runner_helpers_tests {
             worktree_diff: None,
             history: None,
             concurrent_work: None,
+            side_by_side: None,
             review_rubric: None,
         };
         let s = user_input_for("implement", "Add a dark-mode toggle", &input, None);
@@ -4198,6 +4200,7 @@ mod runner_helpers_tests {
             worktree_diff: None,
             history: None,
             concurrent_work: None,
+            side_by_side: None,
             review_rubric: None,
         };
         let s = user_input_for("code_review", "T", &input, None);
@@ -4260,7 +4263,7 @@ mod pipeline_crud_tests {
             max_iterations: 25,
             pos_x: None, pos_y: None, parents: Vec::new(), tools: None,
             custom_name: None, instructions: None, effort: None,
-            escalate_model: None, escalate_effort: None, mcp_servers: vec![],
+            escalate_model: None, escalate_effort: None, mcp_servers: vec![], parallel_safe: false,
         }
     }
 
@@ -4497,7 +4500,7 @@ mod pipeline_crud_tests {
             checkpoint: false, loop_target_position: None, loop_max_iterations: 0, loop_mode: None,
             max_iterations: 25, pos_x: None, pos_y: None, parents: vec![], tools: None,
             custom_name: None, instructions: None, effort: None,
-            escalate_model: None, escalate_effort: None, mcp_servers: vec![],
+            escalate_model: None, escalate_effort: None, mcp_servers: vec![], parallel_safe: false,
         };
         assert!(db.validate_pipeline_stages(&[mk("code_review")]).is_ok());
         assert!(db.validate_pipeline_stages(&[mk("bogus_role")]).is_err());
@@ -5287,7 +5290,7 @@ mod run_crud_tests {
             max_iterations: 25, pos_x: None, pos_y: None, parents: vec![], tools: None,
             custom_name: None, instructions: None, effort: None,
             escalate_model: None, escalate_effort: None,
-            mcp_servers: servers.iter().map(|s| s.to_string()).collect(),
+            mcp_servers: servers.iter().map(|s| s.to_string()).collect(), parallel_safe: false,
         };
         let cfg = |command: &str| McpServerConfig {
             command: command.into(),
@@ -12087,7 +12090,7 @@ mod orchestrator_tests {
             checkpoint, loop_target_position: None, loop_max_iterations: 0, loop_mode: None,
             max_iterations: 25, pos_x: None, pos_y: None, parents, tools,
             custom_name: None, instructions: None, effort: None,
-            escalate_model: None, escalate_effort: None, mcp_servers: vec![],
+            escalate_model: None, escalate_effort: None, mcp_servers: vec![], parallel_safe: false,
         }
     }
     fn ro_tools() -> Option<Vec<String>> {
@@ -12677,7 +12680,7 @@ mod orchestrator_tests {
             checkpoint: false, loop_target_position: None, loop_max_iterations: 0, loop_mode: None,
             max_iterations: 25, pos_x: None, pos_y: None, parents: Vec::new(), tools: None,
             custom_name: None, instructions: None, effort: None,
-            escalate_model: None, escalate_effort: None, mcp_servers: vec![],
+            escalate_model: None, escalate_effort: None, mcp_servers: vec![], parallel_safe: false,
         };
         let mut impl_d = mk("implement");
         impl_d.escalate_model = Some("strong-model".into());
@@ -14992,7 +14995,7 @@ mod orchestrator_tests {
     fn mcp_crew(db: &Arc<Mutex<Db>>, stages: usize) -> String {
         let drafts: Vec<crate::db::StageDraft> = (0..stages)
             .map(|i| crate::db::StageDraft {
-                mcp_servers: vec!["tracker".into(), "project-only".into()],
+                mcp_servers: vec!["tracker".into(), "project-only".into()], parallel_safe: false,
                 ..draft_with(if i == 0 { "plan" } else { "implement" }, if i == 0 { vec![] } else { vec![i as i64 - 1] }, None, false)
             })
             .collect();
@@ -19945,7 +19948,7 @@ mod ancestry_tests {
             session_id: None,
             resume_pending: false,
             baseline_commit: None,
-            blocked_questions: None, blocked_transcript: None, secret_hold: None,
+            blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![],
         }
     }
 
@@ -25916,7 +25919,7 @@ mod crew_tests {
             checkpoint: false, loop_target_position: None, loop_max_iterations: 0, loop_mode: None,
             max_iterations: 25, pos_x: None, pos_y: None, parents: Vec::new(), tools: None,
             custom_name: None, instructions: None, effort: None,
-            escalate_model: None, escalate_effort: None, mcp_servers: vec![],
+            escalate_model: None, escalate_effort: None, mcp_servers: vec![], parallel_safe: false,
         }
     }
 
@@ -31776,7 +31779,7 @@ mod plan_wait_tests {
             max_iterations: 25, pos_x: None, pos_y: None, parents,
             tools: (!parents_is_root(role)).then(|| vec!["read_file".into(), "list_files".into()]),
             custom_name: None, instructions: None, effort: None,
-            escalate_model: None, escalate_effort: None, mcp_servers: vec![],
+            escalate_model: None, escalate_effort: None, mcp_servers: vec![], parallel_safe: false,
         }
     }
     fn parents_is_root(role: &str) -> bool {
@@ -34467,7 +34470,7 @@ mod sync_contract_tests {
             checkpoint: false, loop_target_position: None, loop_max_iterations: 0,
             loop_mode: None, max_iterations: 30, pos_x: None, pos_y: None,
             parents: vec![], tools: None, custom_name: None, instructions: None,
-            effort: None, escalate_model: None, escalate_effort: None, mcp_servers: vec![],
+            effort: None, escalate_model: None, escalate_effort: None, mcp_servers: vec![], parallel_safe: false,
         }
     }
 
@@ -35183,7 +35186,7 @@ mod sync_contract_tests {
             loop_target_position: None, loop_max_iterations: 0, loop_mode: None,
             loop_iterations: 0, diff_snapshot: None, max_iterations: 25, parents: vec![],
             tools: None, custom_name: None, instructions: None, session_id: None,
-            resume_pending: false, baseline_commit: None, blocked_questions: None, blocked_transcript: None, secret_hold: None,
+            resume_pending: false, baseline_commit: None, blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![],
             escalate_model: None, escalate_effort: None, escalated: false,
         }
     }

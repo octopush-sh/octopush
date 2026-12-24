@@ -62,6 +62,8 @@ export interface Archetype {
   defaultTools: string[];
   /** One-line description for the palette + inspector tooltip. */
   description: string;
+  /** An Action role: it commits or ships the whole worktree. */
+  ships?: boolean;
 }
 
 /** Convert a Role (from the DB / IPC) into an Archetype for builder use. */
@@ -73,6 +75,7 @@ export function archetypeFromRole(r: Role): Archetype {
     canLoop: r.canLoop,
     defaultTools: r.defaultTools,
     description: r.description,
+    ships: r.environment === "action",
   };
 }
 
@@ -140,6 +143,8 @@ export interface StageNodeData {
   /** The MCP servers an API stage may use; absent/empty = none (the default:
    *  crews run unattended, so access is opt-in per stage). */
   mcpServers?: string[];
+  /** The author says it may run beside another writer (#1944). */
+  parallelSafe?: boolean;
   // @xyflow requires node data to be an index signature record.
   [key: string]: unknown;
 }
@@ -224,6 +229,7 @@ function dataFromStage(s: PipelineStage): StageNodeData {
     tools: s.tools ?? null,
     instructions: s.instructions ?? null,
     mcpServers: s.mcpServers ?? [],
+    parallelSafe: s.parallelSafe ?? false,
   };
 }
 
@@ -400,6 +406,9 @@ export function graphToStageDrafts(nodes: StageNode[], edges: StageEdge[]): Stag
       instructions: instr && instr.length > 0 ? instr : null,
       // Only the API substrate is given the stage's MCP servers for now.
       mcpServers: d.substrate === "cli" ? [] : [...(d.mcpServers ?? [])].sort(),
+      // A role that ships never shares the worktree: a mark left from the
+      // role before it would only be refused.
+      ...(d.parallelSafe && !archetypeFor(d.role).ships ? { parallelSafe: true } : {}),
     };
   });
 }

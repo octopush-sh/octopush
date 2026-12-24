@@ -46,6 +46,34 @@ describe("RunControlBar", () => {
     expect(h.onAbort).toHaveBeenCalled();
   });
 
+  it("a halt offers Discard only while no other stage wrote since it started, and says who did (#1944)", () => {
+    const halted = (over: Partial<RunStage>) => stage({ status: "failed", error: "it broke", baselineCommit: "abc", ...over });
+    const bar = (s: RunStage) => <RunControlBar run={run("paused")} blockedStage={s} loopTargetRole={null} loopState={null} {...handlers()} />;
+    const { rerender } = render(bar(halted({})));
+    fireEvent.click(screen.getByRole("button", { name: /why this halted/i }));
+    expect(screen.getByRole("button", { name: "Discard changes" })).toBeInTheDocument();
+    const coWriters = [{ stageId: "b", position: 2, name: "Build the API", beside: true }, { stageId: "c", position: 3, name: "docs", beside: false }];
+    rerender(bar(halted({ coWriters })));
+    expect(screen.queryByRole("button", { name: "Discard changes" })).not.toBeInTheDocument();
+    expect(screen.getByText(/Discard isn't offered: Build the API \(stage 3\) and docs \(stage 4\) worked in the same worktree/)).toBeInTheDocument();
+    // The reason is there without a baseline too, and nothing to say without either.
+    rerender(bar(halted({ coWriters, baselineCommit: null })));
+    expect(screen.getByText(/Discard isn't offered: Build the API/)).toBeInTheDocument();
+    for (const over of [{ baselineCommit: null }, { startedAt: null, coWriters }]) {
+      rerender(bar(halted(over)));
+      expect(screen.queryByText(/Discard/)).not.toBeInTheDocument();
+    }
+  });
+
+  it("a gate's evidence says which stages were writing meanwhile, not those that came after (#1944)", () => {
+    const evidence = { checks: [{ class: "test" as const, command: "npm test", result: "passed" as const, ms: 41_000, beforeEdit: false }], unbacked: [] };
+    const coWriters = [{ stageId: "b", position: 2, name: "Build the API", beside: true }, { stageId: "c", position: 3, name: "docs", beside: false }];
+    const { container } = render(
+      <RunControlBar run={run("paused")} blockedStage={stage({ evidence, coWriters })} loopTargetRole={null} loopState={null} {...handlers()} />,
+    );
+    expect(container.querySelector('[data-tour="direct-gate-evidence"]')).toHaveTextContent(/tests ✓ 41s · side by side with Build the API \(stage 3\)$/);
+  });
+
   it("running: renders nothing — pause / stop / abort live in the run header", () => {
     // While the run simply runs, the bar yields: the controls moved to the
     // DirectCanvas run header and the beacon sits on the running stage card.
