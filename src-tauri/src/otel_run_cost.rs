@@ -31,12 +31,16 @@
 //!   Code ignores exporter variables there.
 //! - Each `api_request` event the receiver reads is booked ([`record_usage`])
 //!   as one RUN ledger row, priced with Octopush's own table ([`price_usage`]):
-//!   on the reported model, or, only when that has no price, on Claude Code's
-//!   provider-neutral `canonical_model` (kept on the row beside the reported
-//!   model, which stays as it was). A request neither prices is booked
-//!   unpriced, a fast-mode request at the fast rate or unpriced. The row is keyed `cc:<request id>`, the key the transcript
-//!   ingester (`transcripts.rs`) books the same request under, so whichever
-//!   source sees a request first writes its row and the other adds nothing.
+//!   on the reported model, or, only when nobody knows that name, on Claude
+//!   Code's provider-neutral `canonical_model` (kept on the row beside the
+//!   reported model, which stays as it was). A model the user's catalog lists
+//!   without a price, or a request neither name prices, is booked unpriced, a
+//!   fast-mode request at the fast rate or unpriced. The row is keyed
+//!   `cc:<request id>`, the key the transcript ingester (`transcripts.rs`)
+//!   books the same request under, so whichever source sees a request first
+//!   writes its row and the other adds none. The transcript doesn't carry the
+//!   canonical name: this stream leaves it on a row the ingester wrote first,
+//!   and the ingester prices an unknown model on the one it finds there.
 //!   Its source is the one a transcript row gets: the legacy RUN session
 //!   opened on the terminal's worktree when there is one (whose live token
 //!   counters it then moves), else `cc:<session id>`. It is attributed to
@@ -57,10 +61,10 @@
 //! cost comes from the transcripts, as before. The receiver prefers the port
 //! it used last (`app_meta` [`PORT_META`]) for that reason.
 
-use crate::db::{Db, SpendEvent};
+use crate::db::{Db, RepricePlan, SpendEvent};
 use crate::error::AppResult;
 use crate::otel_receiver::{Receiver, Sink, UsageEvent, TERMINAL_HEADER, TOKEN_HEADER};
-use crate::token_engine::{prices_at_speed, prices_for, request_cost_split, ModelPrices};
+use crate::token_engine::{lookup_for, priced_name, prices_at_speed, request_cost_split, PriceLookup, BASIS_CANONICAL};
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -497,21 +501,17 @@ fn legacy_run_session(db: &Db, root: &str) -> AppResult<Option<String>> {
     Ok(db.list_sessions()?.into_iter().find(|s| same(&s.project_root)).map(|s| s.id))
 }
 
-/// One request's cost and basis, with `price` resolving a model to its
-/// prices: on its reported `model` first, and only when that has no price,
-/// on its `canonical_model`. Neither priced: `"unpriced"` at $0, never a
-/// guess. A fast-mode request costs the fast rate, or is unpriced on a model
-/// fast mode doesn't support; never the standard rate.
-pub fn price_usage(e: &UsageEvent, price: &mut impl FnMut(&str) -> Option<ModelPrices>) -> (f64, &'static str) {
-    let reported = price(e.model.as_str());
-    let (model, base) = match (reported, e.canonical_model.as_deref()) {
-        (None, Some(canonical)) => (canonical, price(canonical)),
-        _ => (e.model.as_str(), reported),
-    };
-    match prices_at_speed(model, base, e.speed.as_deref()) {
+/// One request's cost and basis, on the name [`priced_name`] picks: its
+/// reported `model`, or, only when nobody knows that name, its
+/// `canonical_model`. No price: `"unpriced"` at $0. A fast-mode request costs
+/// the fast rate, or is unpriced on a model fast mode doesn't support; never
+/// the standard rate.
+pub fn price_usage(e: &UsageEvent, lookup: &mut dyn FnMut(&str) -> PriceLookup) -> (f64, &'static str) {
+    let name = priced_name(&e.model, e.canonical_model.as_deref(), &mut |m| lookup(m));
+    match prices_at_speed(name.model, name.base, e.speed.as_deref()) {
         Some(p) => {
             let cost = request_cost_split(
-                model,
+                name.model,
                 p,
                 e.input_tokens,
                 e.output_tokens,
@@ -519,24 +519,27 @@ pub fn price_usage(e: &UsageEvent, price: &mut impl FnMut(&str) -> Option<ModelP
                 e.cache_creation_tokens,
                 e.cache_creation_1h_tokens,
             );
-            (cost, "computed")
+            (cost, name.basis)
         }
         None => (0.0, "unpriced"),
     }
 }
 
 /// Book the usage the receiver of `generation` read: one RUN row per request
-/// not already in the ledger (see the module docs). Returns the rows added.
+/// not already in the ledger (see the module docs). A row the transcript
+/// pass wrote first gets the canonical name it lacks, and a price if it had
+/// none. Returns the rows added.
 /// A receiver stopped since, or another one, books nothing. A row that can't
 /// be written is skipped and logged without its content.
 pub fn record_usage(db: &Mutex<Db>, generation: u64, events: Vec<UsageEvent>) -> usize {
-    // Price before taking the DB lock: `prices_for` reads the catalog.
-    let mut prices: HashMap<String, Option<ModelPrices>> = HashMap::new();
-    let mut price = |m: &str| *prices.entry(m.to_string()).or_insert_with(|| prices_for(m));
+    // Price before taking the DB lock: `lookup_for` reads the catalog (kept
+    // in memory until the file changes).
+    let mut prices: HashMap<String, PriceLookup> = HashMap::new();
+    let mut lookup = |m: &str| *prices.entry(m.to_string()).or_insert_with(|| lookup_for(m));
     let priced: Vec<(UsageEvent, f64, &'static str)> = events
         .into_iter()
         .map(|e| {
-            let (cost, basis) = price_usage(&e, &mut price);
+            let (cost, basis) = price_usage(&e, &mut lookup);
             (e, cost, basis)
         })
         .collect();
@@ -550,7 +553,7 @@ pub fn record_usage(db: &Mutex<Db>, generation: u64, events: Vec<UsageEvent>) ->
     let mut booked = 0usize;
     for (e, cost, basis) in priced {
         let Some(terminal) = e.terminal_id.clone() else { continue };
-        match book_one(&db, &e, &terminal, cost, basis, now, generation) {
+        match book_one(&db, &e, &terminal, (cost, basis), now, generation, &mut lookup) {
             Ok(true) => booked += 1,
             Ok(false) => {}
             Err(err) => tracing::warn!(error = %err, "a Run-cost telemetry row wasn't written"),
@@ -559,8 +562,47 @@ pub fn record_usage(db: &Mutex<Db>, generation: u64, events: Vec<UsageEvent>) ->
     booked
 }
 
-/// Write one priced event of Run terminal `terminal`; whether a row was added.
-fn book_one(db: &Db, e: &UsageEvent, terminal: &str, cost: f64, basis: &str, now: DateTime<Utc>, generation: u64) -> AppResult<bool> {
+/// The ledger key of a request, the one the transcript pass gives it too.
+fn row_key(e: &UsageEvent) -> String {
+    format!("cc:{}", e.request_id)
+}
+
+/// Price the row the transcript pass wrote for this request, now that it has
+/// its canonical name, if it is unpriced: on the row's own model and counts,
+/// with this event's share of 1-hour cache writes (the ledger doesn't keep
+/// that).
+fn price_named_row(db: &Db, e: &UsageEvent, lookup: &mut dyn FnMut(&str) -> PriceLookup) -> AppResult<()> {
+    let Some(row) = db.unpriced_spend(&row_key(e))? else { return Ok(()) };
+    let count = |n: i64| n.max(0) as u64;
+    let request = UsageEvent {
+        model: row.model,
+        speed: row.speed,
+        input_tokens: count(row.input_tokens),
+        output_tokens: count(row.output_tokens),
+        cache_read_tokens: count(row.cache_read_tokens),
+        cache_creation_tokens: count(row.cache_creation_tokens),
+        ..e.clone()
+    };
+    let mut plan = RepricePlan::default();
+    match price_usage(&request, lookup) {
+        (_, "unpriced") => return Ok(()),
+        (cost, BASIS_CANONICAL) => plan.by_canonical.push((row.id, cost)),
+        (cost, _) => plan.priced.push((row.id, cost)),
+    }
+    db.apply_reprice(&plan).map(|_| ())
+}
+
+/// Write one event of Run terminal `terminal`, with its cost and basis;
+/// whether a row was added.
+fn book_one(
+    db: &Db,
+    e: &UsageEvent,
+    terminal: &str,
+    (cost, basis): (f64, &str),
+    now: DateTime<Utc>,
+    generation: u64,
+    lookup: &mut dyn FnMut(&str) -> PriceLookup,
+) -> AppResult<bool> {
     let Some(workspace) = db.workspace_for_terminal(terminal)? else { return Ok(false) };
     let ws_row = db.get_workspace(&workspace)?;
     let project = ws_row.as_ref().map(|w| w.project_id.clone());
@@ -600,25 +642,28 @@ fn book_one(db: &Db, e: &UsageEvent, terminal: &str, cost: f64, basis: &str, now
         computed_cost_usd: Some(cost),
         cost_usd: cost,
         cost_basis: basis.to_string(),
-        idempotency_key: Some(format!("cc:{}", e.request_id)),
+        idempotency_key: Some(row_key(e)),
         thread_id: None,
         origin: None,
         speed: e.speed.clone(),
         inference_geo: None,
     };
     let added = db.insert_spend_event_if_new(&spend)?;
+    // Kept beside the reported model, for the transcript pass and the
+    // re-pricer to price the row on.
+    let named = match &e.canonical_model {
+        Some(name) => db.fill_spend_canonical_model(&row_key(e), name)?,
+        None => false,
+    };
     if added {
-        // Kept beside the reported model, so the re-pricer can price an
-        // unpriced row on it once Octopush knows its rates.
-        if let (Some(canonical), Some(key)) = (&e.canonical_model, &spend.idempotency_key) {
-            db.set_spend_canonical_model(key, canonical)?;
-        }
         // The transcript pass moves these only for a row it adds itself, and
         // this one is already in.
         if let Some(session) = &legacy {
             db.increment_session_tokens(session, e.input_tokens, e.output_tokens)?;
         }
         let _ = db.record_activity(&workspace, "run", "telemetry");
+    } else if named {
+        price_named_row(db, e, lookup)?;
     }
     Ok(added)
 }
@@ -626,6 +671,9 @@ fn book_one(db: &Db, e: &UsageEvent, terminal: &str, cost: f64, basis: &str, now
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider_router::TestConfigDir;
+    use crate::token_engine::{builtin_prices, prices_for};
+    use crate::transcripts::{project_dir_name, TranscriptIngestor};
     use serde_json::json;
     use std::io::{Read, Write};
 
@@ -989,7 +1037,7 @@ mod tests {
         assert_eq!(model, "my-team-sonnet", "the model stays as reported");
         let want = request_cost_split("claude-sonnet-5", prices_for("claude-sonnet-5").unwrap(), 1000, 200, 5000, 300, 100);
         assert!((cost - want).abs() < 1e-12 && *cost > 0.0, "{cost} vs {want}");
-        assert_eq!(basis, "computed");
+        assert_eq!(basis, BASIS_CANONICAL, "told apart from a row priced on its own model");
         assert_eq!(canonical_of(&db, "cc:req_alias").as_deref(), Some("claude-sonnet-5"));
     }
 
@@ -998,7 +1046,7 @@ mod tests {
         let (_file, db) = seeded();
         book(&db, vec![with_canonical("req_own", "claude-opus-5-5", "claude-sonnet-5")]);
         let want = request_cost_split("claude-opus-5-5", prices_for("claude-opus-5-5").unwrap(), 1000, 200, 5000, 300, 100);
-        assert!((rows(&db)[0].4 - want).abs() < 1e-12);
+        assert!((rows(&db)[0].4 - want).abs() < 1e-12 && rows(&db)[0].5 == "computed");
         assert_eq!(canonical_of(&db, "cc:req_own").as_deref(), Some("claude-sonnet-5"));
     }
 
@@ -1027,12 +1075,233 @@ mod tests {
     }
 
     #[test]
-    fn a_rows_canonical_model_is_only_written_by_the_row_this_stream_added() {
+    fn a_row_without_a_canonical_model_gets_it_from_a_later_event_and_a_price_if_it_had_none() {
         let (_file, db) = seeded();
-        book(&db, vec![event("req_dup", "my-team-sonnet")]);
-        // The same request again, now with its canonical name: already in.
-        assert_eq!(book(&db, vec![with_canonical("req_dup", "my-team-sonnet", "claude-sonnet-5")]), 0);
-        assert_eq!(canonical_of(&db, "cc:req_dup"), None);
+        book(&db, vec![event("req_dup", "my-team-sonnet"), event("req_own", "claude-opus-5-5")]);
+        let own = rows(&db)[1].4;
+        // The same requests again, now with a canonical name: no row is
+        // added, and only the unpriced one is priced.
+        let named = || vec![with_canonical("req_dup", "my-team-sonnet", "claude-sonnet-5"), with_canonical("req_own", "claude-opus-5-5", "claude-sonnet-5")];
+        assert_eq!(book(&db, named()), 0);
+        let got = rows(&db);
+        assert_eq!(got.len(), 2);
+        let want = request_cost_split("claude-sonnet-5", prices_for("claude-sonnet-5").unwrap(), 1000, 200, 5000, 300, 100);
+        assert!((got[0].4 - want).abs() < 1e-12, "1-hour writes at their own rate: {} vs {want}", got[0].4);
+        assert_eq!((got[0].3.as_str(), got[0].5.as_str()), ("my-team-sonnet", BASIS_CANONICAL));
+        assert_eq!((got[1].4, got[1].5.as_str()), (own, "computed"));
+        for key in ["cc:req_dup", "cc:req_own"] {
+            assert_eq!(canonical_of(&db, key).as_deref(), Some("claude-sonnet-5"), "{key}");
+        }
+        // The first name stays, and so does its price.
+        assert_eq!(book(&db, vec![with_canonical("req_dup", "my-team-sonnet", "claude-opus-5-5")]), 0);
+        assert_eq!(canonical_of(&db, "cc:req_dup").as_deref(), Some("claude-sonnet-5"));
+        assert_eq!(rows(&db)[0].4, got[0].4);
+    }
+
+    #[test]
+    fn fast_mode_and_long_prompts_are_looked_up_by_the_canonical_name() {
+        let price = |e: &UsageEvent| price_usage(e, &mut |m| builtin_prices(m).into());
+        let near = |(cost, basis): (f64, &str), want: f64| (cost - want / 1e6).abs() < 1e-12 && basis == BASIS_CANONICAL;
+        // Opus 5.5 in fast mode: twice $4 / $20, a hit $0.40, writes $10 and $16.
+        let mut fast = with_canonical("req_fast", "my-team-opus", "claude-opus-5-5");
+        fast.speed = Some("fast".into());
+        let got = price(&fast);
+        assert!(near(got, 1_000.0 * 8.0 + 200.0 * 40.0 + 5_000.0 * 0.40 + 200.0 * 10.0 + 100.0 * 16.0), "{got:?}");
+        // Haiku 5.5: 5x on every column once the prompt is over 100K tokens.
+        let mut long = with_canonical("req_long", "my-team-haiku", "claude-haiku-5-5");
+        long.input_tokens = 94_700;
+        let at_the_threshold = 94_700.0 * 0.10 + 200.0 * 0.50 + 5_000.0 * 0.01 + 200.0 * 0.125 + 100.0 * 0.20;
+        let got = price(&long);
+        assert!(near(got, at_the_threshold), "{got:?}");
+        long.input_tokens = 94_701;
+        let got = price(&long);
+        assert!(near(got, 5.0 * (at_the_threshold + 0.10)), "{got:?}");
+    }
+
+    /// The worktree the transcript tests' terminal runs in.
+    const WORKTREE: &str = "/tmp/sample-project/alias-worktree";
+    const ALIAS: &str = "team-claude-sonnet-5-5";
+
+    /// Claude Code's transcript of [`event`]'s request, with `output` tokens so far.
+    fn transcript_line(request_id: &str, model: &str, output: u64) -> String {
+        json!({
+            "type": "assistant", "requestId": request_id, "sessionId": "sess-1", "cwd": WORKTREE,
+            "timestamp": Utc::now().to_rfc3339(),
+            "message": {"id": format!("msg_{request_id}"), "role": "assistant", "model": model, "usage": {
+                "input_tokens": 1000, "output_tokens": output, "cache_read_input_tokens": 5000, "cache_creation_input_tokens": 300,
+                "cache_creation": {"ephemeral_5m_input_tokens": 200, "ephemeral_1h_input_tokens": 100}
+            }}
+        })
+        .to_string()
+    }
+
+    /// One transcript pass after `lines` land in the session's file; the rows it added.
+    fn transcript_pass(db: &Arc<Mutex<Db>>, root: &Path, lines: &[String]) -> usize {
+        let dir = root.join(project_dir_name(WORKTREE));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("sess-1.jsonl")).unwrap();
+        for line in lines {
+            writeln!(file, "{line}").unwrap();
+        }
+        TranscriptIngestor::with_root(Arc::clone(db), root.to_path_buf()).ingest().unwrap().rows_inserted
+    }
+
+    /// What [`event`]'s request costs on `model` with `output` tokens.
+    fn on(model: &str, output: u64) -> f64 {
+        request_cost_split(model, prices_for(model).unwrap(), 1000, output, 5000, 300, 100)
+    }
+
+    /// The person's own catalog lists `model` at `input` $/MTok (output 5x,
+    /// cache hits 0.1x), or without a price.
+    fn catalog_lists(model: &str, input: Option<f64>) {
+        let mut list = crate::provider_router::default_providers_list();
+        let mut gateway = list.iter().find(|p| p.name == "openai").unwrap().clone();
+        gateway.name = "sample-gateway".into();
+        gateway.models.truncate(1);
+        let m = &mut gateway.models[0];
+        let per_m = input.unwrap_or(0.0);
+        m.id = model.into();
+        m.unpriced = input.is_none();
+        (m.input_cost_per_m, m.output_cost_per_m) = (per_m, 5.0 * per_m);
+        (m.cache_read_cost_per_m, m.cache_creation_cost_per_m) = (0.1 * per_m, per_m);
+        list.push(gateway);
+        crate::provider_router::write_providers(&list).unwrap();
+        assert_eq!(prices_for(model).map(|p| p.input_per_m), input);
+    }
+
+    fn cost_and_basis(db: &Mutex<Db>, key: &str) -> (f64, String) {
+        let row = rows(db).into_iter().find(|r| r.0 == key).unwrap();
+        (row.4, row.5)
+    }
+
+    #[test]
+    #[serial_test::serial(pricing_catalog)]
+    fn the_transcript_pass_keeps_the_price_telemetry_booked_on_the_canonical_name() {
+        let _cfg = TestConfigDir::new();
+        let root = tempfile::tempdir().unwrap();
+        let (_file, db) = seeded_at(Some(WORKTREE));
+        let db = Arc::new(db);
+        book(&db, vec![with_canonical("req_t", ALIAS, "claude-sonnet-5-5")]);
+        let booked = cost_and_basis(&db, "cc:req_t");
+        assert!((booked.0 - on("claude-sonnet-5-5", 200)).abs() < 1e-12 && booked.1 == BASIS_CANONICAL, "{booked:?}");
+        // The next pass brings the same request's row up to date.
+        assert_eq!(transcript_pass(&db, root.path(), &[transcript_line("req_t", ALIAS, 200)]), 0);
+        assert_eq!(cost_and_basis(&db, "cc:req_t"), booked);
+        // So does one that reads a later block of the message, at the same rates.
+        assert_eq!(transcript_pass(&db, root.path(), &[transcript_line("req_t", ALIAS, 900)]), 0);
+        let (cost, basis) = cost_and_basis(&db, "cc:req_t");
+        assert!((cost - on("claude-sonnet-5-5", 900)).abs() < 1e-12 && basis == BASIS_CANONICAL, "{cost} {basis}");
+        assert_eq!(rows(&db).len(), 1);
+        assert_eq!(rows(&db)[0].3, ALIAS);
+        // A fast request keeps the canonical model's fast rate.
+        let mut fast = with_canonical("req_fast", "my-team-opus", "claude-opus-5-5");
+        fast.speed = Some("fast".into());
+        book(&db, vec![fast]);
+        let booked = cost_and_basis(&db, "cc:req_fast");
+        assert!((booked.0 - 2.0 * on("claude-opus-5-5", 200)).abs() < 1e-12, "{booked:?}");
+        let mut line: Value = serde_json::from_str(&transcript_line("req_fast", "my-team-opus", 200)).unwrap();
+        line["message"]["usage"]["speed"] = json!("fast");
+        assert_eq!(transcript_pass(&db, root.path(), &[line.to_string()]), 0);
+        assert_eq!(cost_and_basis(&db, "cc:req_fast"), booked);
+    }
+
+    #[test]
+    #[serial_test::serial(pricing_catalog)]
+    fn a_transcript_row_booked_first_is_named_and_priced_when_its_telemetry_lands() {
+        let _cfg = TestConfigDir::new();
+        let root = tempfile::tempdir().unwrap();
+        let (_file, db) = seeded_at(Some(WORKTREE));
+        let db = Arc::new(db);
+        // Read while the message was still being written.
+        assert_eq!(transcript_pass(&db, root.path(), &[transcript_line("req_t", ALIAS, 20)]), 1);
+        assert_eq!(cost_and_basis(&db, "cc:req_t"), (0.0, "unpriced".to_string()));
+        assert_eq!(canonical_of(&db, "cc:req_t"), None);
+        let earlier_plan = {
+            let candidates = db.lock().reprice_candidates(false).unwrap();
+            crate::db::plan_reprice(&candidates, &|m| builtin_prices(m).into())
+        };
+        assert_eq!(book(&db, vec![with_canonical("req_t", ALIAS, "claude-sonnet-5-5")]), 0, "one row per request");
+        assert_eq!(canonical_of(&db, "cc:req_t").as_deref(), Some("claude-sonnet-5-5"));
+        let priced = cost_and_basis(&db, "cc:req_t");
+        assert!((priced.0 - on("claude-sonnet-5-5", 20)).abs() < 1e-12 && priced.1 == BASIS_CANONICAL, "on the row's own counts: {priced:?}");
+        // A re-price that read the row before that doesn't take it away.
+        assert_eq!(earlier_plan.unpriced.len(), 1);
+        db.lock().apply_reprice(&earlier_plan).unwrap();
+        assert_eq!(cost_and_basis(&db, "cc:req_t"), priced);
+        // The message's last block completes the row.
+        assert_eq!(transcript_pass(&db, root.path(), &[transcript_line("req_t", ALIAS, 200)]), 0);
+        let (cost, basis) = cost_and_basis(&db, "cc:req_t");
+        assert!((cost - on("claude-sonnet-5-5", 200)).abs() < 1e-12 && basis == BASIS_CANONICAL, "{cost} {basis}");
+    }
+
+    #[test]
+    #[serial_test::serial(pricing_catalog)]
+    fn a_model_the_catalog_lists_without_a_price_stays_unpriced_until_it_has_its_own() {
+        let _cfg = TestConfigDir::new();
+        let root = tempfile::tempdir().unwrap();
+        let (_file, db) = seeded_at(Some(WORKTREE));
+        let db = Arc::new(db);
+        let unpriced = (0.0, "unpriced".to_string());
+        catalog_lists(ALIAS, None);
+        // Telemetry first, then the transcript; and the transcript first.
+        book(&db, vec![with_canonical("req_t", ALIAS, "claude-sonnet-5-5")]);
+        assert_eq!(cost_and_basis(&db, "cc:req_t"), unpriced);
+        transcript_pass(&db, root.path(), &[transcript_line("req_t", ALIAS, 200), transcript_line("req_u", ALIAS, 200)]);
+        book(&db, vec![with_canonical("req_u", ALIAS, "claude-sonnet-5-5")]);
+        assert_eq!(crate::commands::reprice_ledger(&db).unwrap(), 0);
+        for key in ["cc:req_t", "cc:req_u"] {
+            assert_eq!(cost_and_basis(&db, key), unpriced, "{key}");
+            assert_eq!(canonical_of(&db, key).as_deref(), Some("claude-sonnet-5-5"), "{key}");
+        }
+        // Its own price, once set, prices both, once.
+        catalog_lists(ALIAS, Some(1.0));
+        assert_eq!(crate::commands::reprice_ledger(&db).unwrap(), 2);
+        catalog_lists(ALIAS, Some(3.25));
+        assert_eq!(crate::commands::reprice_ledger(&db).unwrap(), 0);
+        for key in ["cc:req_t", "cc:req_u"] {
+            let (cost, basis) = cost_and_basis(&db, key);
+            assert!((cost - (1_000.0 + 200.0 * 5.0 + 5_000.0 * 0.1 + 300.0) / 1e6).abs() < 1e-12 && basis == "computed", "{key}: {cost} {basis}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(pricing_catalog)]
+    fn a_row_priced_on_its_canonical_name_is_priced_again_once_when_its_model_has_a_price() {
+        let _cfg = TestConfigDir::new();
+        let (_file, db) = seeded();
+        let db = Arc::new(db);
+        let mut fast = with_canonical("req_fast", "my-team-opus", "claude-opus-5-5");
+        fast.speed = Some("fast".into());
+        book(&db, vec![with_canonical("req_a", ALIAS, "claude-sonnet-5-5"), with_canonical("req_free", "my-team-haiku", "claude-haiku-5-5"), fast]);
+        let at_first = |key: &str| cost_and_basis(&db, key);
+        let booked = ["cc:req_a", "cc:req_free", "cc:req_fast"].map(at_first);
+        assert!(booked.iter().all(|(cost, basis)| *cost > 0.0 && basis == BASIS_CANONICAL), "{booked:?}");
+        // Still no price of their own: left as they are, listed or not.
+        assert_eq!(crate::commands::reprice_ledger(&db).unwrap(), 0);
+        catalog_lists(ALIAS, None);
+        assert_eq!(crate::commands::reprice_ledger(&db).unwrap(), 0);
+        assert_eq!(["cc:req_a", "cc:req_free", "cc:req_fast"].map(at_first), booked);
+        // The person's own price replaces it, once: a later change of price
+        // is for later requests.
+        catalog_lists(ALIAS, Some(1.0));
+        assert_eq!(crate::commands::reprice_ledger(&db).unwrap(), 1);
+        let own = cost_and_basis(&db, "cc:req_a");
+        assert!((own.0 - (1_000.0 + 200.0 * 5.0 + 5_000.0 * 0.1 + 300.0) / 1e6).abs() < 1e-12 && own.1 == "computed", "{own:?}");
+        catalog_lists(ALIAS, Some(3.25));
+        assert_eq!(crate::commands::reprice_ledger(&db).unwrap(), 0);
+        assert_eq!(cost_and_basis(&db, "cc:req_a"), own);
+        // An explicit $0 is a price.
+        catalog_lists("my-team-haiku", Some(0.0));
+        crate::commands::reprice_ledger(&db).unwrap();
+        assert_eq!(cost_and_basis(&db, "cc:req_free"), (0.0, "computed".to_string()));
+        // Its own price has no fast rate: unpriced, as a new request on it is.
+        catalog_lists("my-team-opus", Some(1.0));
+        crate::commands::reprice_ledger(&db).unwrap();
+        assert_eq!(cost_and_basis(&db, "cc:req_fast"), (0.0, "unpriced".to_string()));
+        let mut later = with_canonical("req_later", "my-team-opus", "claude-opus-5-5");
+        later.speed = Some("fast".into());
+        book(&db, vec![later]);
+        assert_eq!(cost_and_basis(&db, "cc:req_later"), (0.0, "unpriced".to_string()));
     }
 
     #[test]

@@ -99,8 +99,9 @@ pub struct UsageEvent {
     /// The model as Claude Code was given it (a gateway alias, a Bedrock id).
     pub model: String,
     /// `canonical_model`: the same model named the same way on every
-    /// provider (`claude-sonnet-5-5` for `gateway/claude-sonnet-5-5`). A name
-    /// Claude Code can't place comes back unchanged. `None` before 2.1.345.
+    /// provider (`claude-sonnet-5-5` for `gateway/claude-sonnet-5-5`). Any id
+    /// that holds a Claude name gets that name; one Claude Code can't place
+    /// comes back unchanged. `None` before 2.1.345.
     pub canonical_model: Option<String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
