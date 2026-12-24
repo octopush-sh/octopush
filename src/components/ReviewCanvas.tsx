@@ -45,6 +45,8 @@ import { Button, IconAction, ICON_BUTTON_CLASS } from "./controls/Button";
 import { SegmentedControl, type SegmentedOption } from "./controls/SegmentedControl";
 import { LIFTED_GROUND } from "../lib/menuStyles";
 import { baseName, commitCount, isDiffTruncated, sinceBaseLabel, type ReviewSource } from "../lib/reviewSource";
+import { baseLabel } from "../lib/stack";
+import { useStackStore } from "../stores/stackStore";
 import { unshownChanges } from "../lib/unshownChanges";
 import { useSettledUnshown } from "../hooks/useSettledUnshown";
 import { useChangedByView } from "../hooks/useChangedByView";
@@ -172,6 +174,7 @@ export function ReviewCanvas({
   const cycleMdView = useReviewPrefs((s) => s.cycleMdView);
   const activePath = useEditorStore((s) => s.getActivePath(workspaceId));
   const editorFiles = useEditorStore((s) => s.getFiles(workspaceId));
+  const stack = useStackStore((s) => s.byWs[workspaceId]);
   const activeEditorFile = activePath
     ? editorFiles.find((f) => f.path === activePath) ?? null
     : null;
@@ -457,7 +460,9 @@ export function ReviewCanvas({
   };
 
   const workingCount = gitStatus?.changedFiles.length ?? 0;
-  const sinceTitle = `Commits since ${baseName(base)}${mergeBase ? ` (merge base ${mergeBase})` : ""} · read-only`;
+  // A stacked mission (#1767) names its base as the mission it is stacked on.
+  const sinceName = base ? baseLabel(stack, base) : baseName(base);
+  const sinceTitle = `Commits since ${sinceName}${mergeBase ? ` (merge base ${mergeBase})` : ""} · read-only`;
   const turnTitle = turn
     ? `What the turn “${turn.label}” changed · x reverts a hunk in the working tree`
     : "";
@@ -582,7 +587,7 @@ export function ReviewCanvas({
                 role="img"
                 aria-label="Read-only"
                 data-tour="review-diff-readonly"
-                title={`Read-only: ${commitCount(commitsAhead)} since ${baseName(base)}, already committed. Accept and Reject act on the working tree.`}
+                title={`Read-only: ${commitCount(commitsAhead)} since ${sinceName}, already committed. Accept and Reject act on the working tree.`}
                 className="octo-pop-in flex shrink-0 items-center text-octo-mute"
               >
                 <Lock size={13} aria-hidden />

@@ -90,6 +90,25 @@ export interface StartedFrom {
   sha: string;
 }
 
+/** The mission a stacked mission diffs and opens its PR against (#1767):
+ *  the prerequisite it started from, while live and unmerged. */
+export interface StackBase {
+  workspace: string;
+  workspaceId: string;
+  branch: string;
+}
+
+/** `get_stack`: a mission that started from another's branch. `on` is the
+ *  mission it is stacked on now (`null` once that PR merged or the mission is
+ *  gone); `landed` whether it ended because that PR merged (not when the
+ *  mission was only archived or deleted); `ownBase` the base it falls back to. */
+export interface Stack {
+  on: StackBase | null;
+  landed: boolean;
+  startedFrom: string;
+  ownBase: string | null;
+}
+
 /** `start_from_prerequisite_branch`: the record, or why it didn't move. */
 export interface StartFromOutcome {
   startedFrom: StartedFrom | null;
@@ -1334,6 +1353,8 @@ export const ipc = {
     invoke<StartFromOutcome>("start_from_prerequisite_branch", { workspaceId }),
   /** What a mission started from, when it started from another's branch. */
   getStartedFrom: (workspaceId: string) => invoke<StartedFrom | null>("get_started_from", { workspaceId }),
+  getStack: (workspaceId: string) => invoke<Stack | null>("get_stack", { workspaceId }),
+  markStackLanded: (workspaceId: string) => invoke<void>("mark_stack_landed", { workspaceId }),
 
   // ─── Workspaces ─────────────────────────────────────────────────
   createWorkspace: (projectId: string, projectPath: string, name: string, task: string,
@@ -2183,6 +2204,9 @@ export const ipc = {
    *  confirms only the fingerprint the PR dialog showed. */
   createPullRequest: (workspacePath: string, base: string, title: string, body: string, draft: boolean, allowFindings?: string) =>
     invoke<Pr>("create_pull_request", { workspacePath, base, title, body, draft, allowFindings: allowFindings ?? null }),
+  /** `gh pr edit <number> --base <base>`: only the PR's base moves (#1767). */
+  retargetPullRequest: (workspacePath: string, number: number, base: string) =>
+    invoke<void>("retarget_pull_request", { workspacePath, number, base }),
 
   /** Fetch a PR's head ref as a local branch (no-op if it already exists),
    *  so it can serve as the base of a new workspace. */
@@ -3103,11 +3127,18 @@ export interface ModelRetirement {
   model: string;
   /** Display name, e.g. "Sonnet 4.5". */
   label: string;
+  /** Where the id is served, read from its shape: the date is that platform's. */
+  platform: ModelPlatform;
   /** `YYYY-MM-DD`; requests fail after this day. */
   retires: string;
-  replacement: string;
-  replacementLabel: string;
+  /** Null on a partner platform: Octopush never offers a first-party model
+   *  there, so the user picks one on the same platform. */
+  replacement: string | null;
+  replacementLabel: string | null;
 }
+
+/** `token_engine::ModelPlatform`. */
+export type ModelPlatform = "firstParty" | "bedrock" | "vertex";
 
 /** Result of a one-click "Connect to Claude Code". */
 export interface McpConnectResult {
