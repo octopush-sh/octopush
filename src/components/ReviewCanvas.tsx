@@ -28,6 +28,7 @@ import {
 import type { LucideIcon } from "lucide-react";
 import { ipc } from "../lib/ipc";
 import { tourId } from "../lib/tour/ids";
+import { isModalOpen } from "./ModalShell";
 import { pushToast } from "./Toasts";
 import { parseFullDiff, hunkFingerprint, type DiffFile } from "../lib/diffParser";
 import { revealDiffTarget } from "../lib/diffJump";
@@ -291,7 +292,8 @@ export function ReviewCanvas({
       // ModeOverlay, and Escape from TALK must not reach invisible drawers.
       // A surface over the canvas that took the key first (the narrow
       // navigator's drawer, a dialog) has had it: one Escape, one surface.
-      if (!active || e.key !== "Escape" || e.defaultPrevented || liveWhy) return;
+      // So has a dialog over the canvas, whose own listener comes after this.
+      if (!active || e.key !== "Escape" || e.defaultPrevented || liveWhy || isModalOpen()) return;
       if (moreOpen) { closeMore(); return; }
       if (testsOpen) { setTestsOpen(false); return; }
       if (aiOpen) { setAiOpen(false); return; }
@@ -989,7 +991,7 @@ function WhyDrawer({ filePath, fileEdits, onClose }: WhyDrawerProps) {
   // Esc to close
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
-      if (e.key === "Escape" && !e.defaultPrevented) onClose();
+      if (e.key === "Escape" && !e.defaultPrevented && !isModalOpen()) onClose();
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);

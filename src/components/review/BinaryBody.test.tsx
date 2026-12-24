@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, createEvent, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { FileVersion, FileVersionRef } from "../../lib/ipc";
 import type { BinaryChange } from "../../lib/binaryChange";
 
@@ -125,14 +125,6 @@ describe("BinaryBody: an image", () => {
     expect(screen.queryByRole("radiogroup")).toBeNull();
   });
 
-  it("opens the working copy in the editor", async () => {
-    known = { "222": png("222f") };
-    const onOpen = vi.fn();
-    render(body(change(null, "222"), { onOpen }));
-    fireEvent.click(await screen.findByRole("button", { name: "Open in the editor" }));
-    expect(onOpen).toHaveBeenCalled();
-  });
-
   it("one the webview can't decode leaves the summary line standing in for it", async () => {
     known = { "222": png("222f", { kind: "HEIC image", mime: "image/heic" }) };
     render(body(change(null, "222", "a.heic")));
@@ -168,6 +160,114 @@ describe("BinaryBody: an image", () => {
     expect(screen.getByText("Only its LFS pointer is here, not the file.")).toBeInTheDocument();
     expect(summary()).toHaveTextContent("PNG image (LFS pointer) → PNG image");
     expect(screen.queryByRole("radiogroup")).toBeNull();
+  });
+});
+
+describe("BinaryBody: an image at the window's size", () => {
+  const big = (id: string) => png(id, { width: 2880, height: 1800 });
+  /** The card, then its sheet, opened as a click does in WebKit: with no focus. */
+  const enlarge = async (c: BinaryChange, props = {}) => {
+    const card = render(<div data-diff-scroll>{body(c, props)}</div>);
+    const icon = await screen.findByRole("button", { name: "See it at the window's size" });
+    await waitFor(() => expect(screen.getAllByRole("img")).toHaveLength([c.old, c.new].filter(Boolean).length));
+    fireEvent.click(icon);
+    return { card, icon, sheet: screen.getByRole("dialog") };
+  };
+
+  it("names the file and its sizes, and shows the images already loaded: nothing is read again", async () => {
+    known = { "111": big("111f"), "222": png("222f", { width: 1400, height: 900, size: 3072 }) };
+    const { sheet } = await enlarge(change("111", "222", "shots/a.png"));
+    expect(sheet).toHaveAccessibleName("shots/a.png, 2880 × 1800 → 1400 × 900 · 1.0 KB → 3.0 KB");
+    const [before, after] = ["Before", "After"].map((n) => within(sheet).getByRole("img", { name: `${n}: shots/a.png` }));
+    expect([before, after].map((img) => img.getAttribute("src"))).toEqual(["blob:1", "blob:2"]);
+    expect([describeFileVersion, fileVersionImage].map((f) => f.mock.calls.length)).toEqual([2, 2]);
+    expect(created).toHaveLength(2);
+  });
+
+  it("has the same two views, and the swipe takes ← → as it appears", async () => {
+    known = { "111": big("111f"), "222": big("222f") };
+    const { sheet } = await enlarge(change("111", "222"));
+    fireEvent.click(within(sheet).getByRole("radio", { name: "Swipe" }));
+    expect(within(sheet).getByRole("slider")).toHaveFocus();
+    expect(useReviewPrefs.getState().imageView).toBe("swipe");
+    // A click elsewhere in the head leaves them there; the keyboard stays where it is.
+    const actual = within(sheet).getByRole("button", { name: /^Actual size/ });
+    actual.focus();
+    fireEvent.click(actual, { detail: 1 });
+    expect(within(sheet).getByRole("slider")).toHaveFocus();
+    actual.focus();
+    fireEvent.click(actual, { detail: 0 });
+    expect(actual).toHaveFocus();
+  });
+
+  it("closes on Escape and on a click outside, not inside, and gives the focus back to the icon", async () => {
+    known = { "111": big("111f"), "222": big("222f") };
+    useReviewPrefs.setState({ imageView: "swipe" });
+    const { sheet, icon } = await enlarge(change("111", "222"));
+    expect(within(sheet).getByRole("slider")).toHaveFocus();
+    fireEvent.click(within(sheet).getByRole("img", { name: "After: a.png" }));
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(icon).toHaveFocus();
+    fireEvent.click(icon);
+    fireEvent.click(screen.getByRole("dialog"));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    // The card's images are still its own.
+    expect(revoked).toHaveLength(0);
+  });
+
+  it("enlarges what the editor can't open: a deleted image, a version only git has", async () => {
+    known = { "111": big("111f") };
+    const { sheet } = await enlarge(change("111", null));
+    expect(within(sheet).getByRole("img", { name: "Before: a.png" })).toBeInTheDocument();
+    expect(within(sheet).queryByRole("radiogroup")).toBeNull();
+    expect(within(sheet).queryByRole("button", { name: "Open in the editor" })).toBeNull();
+  });
+
+  it("opens the working copy in the editor, and leaves", async () => {
+    known = { "222": big("222f") };
+    const onOpen = vi.fn();
+    const { sheet } = await enlarge(change(null, "222"), { onOpen });
+    fireEvent.click(within(sheet).getByRole("button", { name: "Open in the editor" }));
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("at its actual size, one image pixel is one of the screen's; it is dragged, and both versions go together", async () => {
+    vi.stubGlobal("devicePixelRatio", 2);
+    known = { "111": big("111f"), "222": big("222f") };
+    const { sheet } = await enlarge(change("111", "222"));
+    const width = () => within(sheet).getByRole("img", { name: "After: a.png" }).parentElement!.style.width;
+    expect(width()).toContain("--stage");
+    fireEvent.click(within(sheet).getByRole("button", { name: /^Actual size/ }));
+    expect(width()).toBe("1440px");
+    const [one, other] = within(sheet).getAllByRole("group", { name: /actual size/ });
+    // jsdom has no layout, so no scrollTo either.
+    const scrollable = (el: Element) => {
+      el.scrollTo = ((left: number, top: number) => { Object.assign(el, { scrollLeft: left, scrollTop: top }); fireEvent.scroll(el); }) as typeof el.scrollTo;
+    };
+    const pointer = (type: "pointerDown" | "pointerMove", el: Element, x: number, y: number, buttons: number) => {
+      const e = createEvent[type](el);
+      Object.defineProperties(e, { clientX: { value: x }, clientY: { value: y }, buttons: { value: buttons } });
+      fireEvent(el, e);
+    };
+    scrollable(one);
+    pointer("pointerDown", one, 600, 500, 1);
+    pointer("pointerMove", one, 450, 440, 1);
+    pointer("pointerMove", one, 300, 380, 1);
+    // As far as the hand went, and the other version with it.
+    expect([one.scrollLeft, one.scrollTop, other.scrollLeft, other.scrollTop]).toEqual([300, 120, 300, 120]);
+    pointer("pointerMove", one, 100, 100, 0); // Nothing held.
+    expect(one.scrollLeft).toBe(300);
+    // Over the swipe a drag is the divider's.
+    fireEvent.click(within(sheet).getByRole("radio", { name: "Swipe" }));
+    const room = within(sheet).getByRole("group", { name: /actual size/ });
+    scrollable(room);
+    const slider = within(sheet).getByRole("slider");
+    pointer("pointerDown", slider, 600, 500, 1);
+    pointer("pointerMove", slider, 300, 500, 1);
+    expect(room.scrollLeft).toBe(0);
   });
 });
 
