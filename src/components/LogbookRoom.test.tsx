@@ -1,17 +1,29 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { LogbookRoom, optionLabelFits } from "./LogbookRoom";
 import { MidTruncate } from "./primitives/MidTruncate";
 import { expectRoomHeader } from "./primitives/roomHeaderExpect";
-import type { ProjectInfo } from "../lib/types";
+import type { ProductionFigures, ProductionMetrics, ProjectInfo } from "../lib/types";
 import { useEntitlementStore } from "../stores/entitlementStore";
+import { useWorkspaceStore } from "../stores/workspaceStore";
 
 vi.mock("../lib/ipc", () => ({
-  ipc: { logbookSummary: vi.fn() },
+  ipc: { logbookSummary: vi.fn(), productionMetrics: vi.fn() },
 }));
 
 import { ipc } from "../lib/ipc";
 const logbookSummaryMock = vi.mocked(ipc.logbookSummary);
+const productionMock = vi.mocked(ipc.productionMetrics);
+
+const FIGURES: ProductionFigures = {
+  missions: 0, opened: 0, shipped: 0, unmerged: 0, unchecked: 0, leadMedianSecs: null, leadP90Secs: null,
+  crewed: 0, firstPass: 0, sendBacks: 0, shippedPriced: 0, shippedUsd: 0, unmergedPriced: 0, unmergedUsd: 0,
+};
+const production = (over: Partial<ProductionFigures> = {}): ProductionMetrics => ({
+  crews: [{ id: "bug-fix", name: "Bug Fix" }],
+  current: { ...FIGURES, ...over },
+  previous: FIGURES,
+});
 
 function setPlan(features: string[]) {
   useEntitlementStore.setState({
@@ -27,6 +39,7 @@ function setPlan(features: string[]) {
 beforeEach(() => {
   vi.clearAllMocks();
   logbookSummaryMock.mockResolvedValue([]);
+  productionMock.mockResolvedValue({ crews: [], current: FIGURES, previous: null });
 });
 
 describe("LogbookRoom", () => {
@@ -231,5 +244,88 @@ describe("LogbookRoom", () => {
   it("fits an option label by its mono character count", () => {
     expect(optionLabelFits("x".repeat(19))).toBe(true);
     expect(optionLabelFits("x".repeat(20))).toBe(false);
+  });
+
+  describe("production metrics (#1869)", () => {
+    const project = { id: "p1", name: "atlas", path: "/tmp/atlas" } as ProjectInfo;
+    const shipped = { missions: 9, opened: 8, shipped: 6, unmerged: 1, leadMedianSecs: 3600, leadP90Secs: 7200, shippedPriced: 6, shippedUsd: 6 };
+
+    it("asks for the period and the one before it, for the scope chosen", async () => {
+      setPlan(["logbook.reports"]);
+      productionMock.mockResolvedValue(production(shipped));
+      render(<LogbookRoom open onClose={vi.fn()} project={project} />);
+      await screen.findByTestId("production-shipped");
+      const [projectId, crew, from, to, before] = productionMock.mock.calls[0];
+      const day = 86_400_000;
+      expect([projectId, crew]).toEqual(["p1", null]);
+      expect([Date.parse(to) - Date.parse(from), Date.parse(from) - Date.parse(before!)]).toEqual([30 * day, 30 * day]);
+      fireEvent.click(screen.getByRole("button", { name: "All missions" }));
+      fireEvent.click(screen.getByRole("button", { name: "All time" }));
+      await waitFor(() => expect(productionMock.mock.lastCall?.[0]).toBeNull());
+      expect(productionMock.mock.lastCall?.[4]).toBeNull();
+    });
+
+    it("stands over the list with no headline of its own, and keeps to one crew when asked", async () => {
+      setPlan(["logbook.reports"]);
+      productionMock.mockResolvedValue(production(shipped));
+      render(<LogbookRoom open onClose={vi.fn()} project={project} />);
+      const section = await screen.findByRole("region", { name: "Production" });
+      expect(within(section).getByTestId("production-shipped")).toHaveTextContent("Shipped6of 9 missions8 opened · 1 unmerged");
+      expect(within(section).getByTestId("production-cost")).toHaveTextContent("$1.006 of 6 missions");
+      // Only archived missions: the metrics, never "Nothing logged yet." under them.
+      expect(screen.queryByText("Nothing logged yet.")).not.toBeInTheDocument();
+      expect(screen.getByText("No open missions to list.")).toBeInTheDocument();
+      expect(section.querySelector(".font-serif")).toBeNull();
+      expect(section.innerHTML).not.toMatch(/(text|bg)-octo-(brass|rouge|verdigris)/);
+
+      productionMock.mockResolvedValue(production({ ...shipped, missions: 0 }));
+      fireEvent.click(within(section).getByRole("combobox", { name: "Crew" }));
+      fireEvent.click(screen.getByRole("option", { name: "Bug Fix" }));
+      await waitFor(() => expect(productionMock.mock.lastCall?.[1]).toBe("bug-fix"));
+      await waitFor(() => expect(screen.getByTestId("production-shipped")).toHaveTextContent("no missions yet"));
+      expect(screen.getByRole("combobox", { name: "Crew" })).toHaveTextContent("Bug Fix");
+    });
+
+    it("leaves an empty Logbook as it was", async () => {
+      setPlan(["logbook.reports"]);
+      render(<LogbookRoom open onClose={vi.fn()} project={project} />);
+      expect(await screen.findByText("Nothing logged yet.")).toBeInTheDocument();
+      expect(screen.queryByRole("region", { name: "Production" })).not.toBeInTheDocument();
+    });
+
+    it("reads the merged pull requests again, once, while missions are unchecked", async () => {
+      setPlan(["logbook.reports"]);
+      const loadMergedPrs = vi.fn().mockResolvedValue(true);
+      const original = useWorkspaceStore.getState().loadMergedPrs;
+      useWorkspaceStore.setState({ loadMergedPrs });
+      productionMock.mockResolvedValue(production({ ...shipped, unchecked: 2 }));
+      try {
+        render(<LogbookRoom open onClose={vi.fn()} project={project} />);
+        expect(await screen.findByText(/^2 missions may have shipped or not/)).toBeInTheDocument();
+        await waitFor(() => expect(productionMock).toHaveBeenCalledTimes(2));
+        await act(async () => {});
+        expect(loadMergedPrs.mock.calls).toEqual([["p1", "/tmp/atlas"]]);
+        expect(productionMock).toHaveBeenCalledTimes(2);
+      } finally {
+        useWorkspaceStore.setState({ loadMergedPrs: original });
+      }
+    });
+
+    it("shows why when the metrics can't be read, and the list all the same", async () => {
+      setPlan(["logbook.reports"]);
+      logbookSummaryMock.mockResolvedValue([
+        { missionId: "m1", title: "Refund webhooks", intent: "build", hoursSecs: 0, costUsd: 0, savingsUsd: 0, runsCount: 0, messagesCount: 0 } as never,
+      ]);
+      productionMock.mockRejectedValue("unreadable time 'x'");
+      render(<LogbookRoom open onClose={vi.fn()} project={project} />);
+      expect(await screen.findByText("unreadable time 'x'")).toBeInTheDocument();
+      expect(screen.getByText("Refund webhooks")).toBeInTheDocument();
+    });
+
+    it("never asks for a free user", () => {
+      setPlan([]);
+      render(<LogbookRoom open onClose={vi.fn()} project={project} />);
+      expect(productionMock).not.toHaveBeenCalled();
+    });
   });
 });

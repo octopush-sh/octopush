@@ -1,0 +1,79 @@
+import { tourId } from "../lib/tour/ids";
+import { Listbox } from "./controls/Listbox";
+import { Stat } from "./settings/shared";
+import { StatusLine } from "./StatusLine";
+import { reportTime, statusReport } from "../lib/statusReport";
+import { productionCards, productionComparison, productionNotes } from "../lib/production";
+import type { ProductionMetrics } from "../lib/types";
+
+interface Props {
+  metrics: ProductionMetrics | null;
+  /** Why they couldn't be read; the Logbook under them stands on its own. */
+  error: string | null;
+  /** The crew they are of, "" for every crew. */
+  crew: string;
+  onCrew: (id: string) => void;
+  /** The period's length in words ("30 days"), for the change against it. */
+  period: string;
+}
+
+/**
+ * The production metrics (#1869) at the top of the Logbook: throughput, lead
+ * time, first pass and cost per shipped change, as Usage draws its headline
+ * figures. No headline of its own, and no figure from fewer than five
+ * missions.
+ */
+export function ProductionSummary({ metrics, error, crew, onCrew, period }: Props) {
+  const comparison = metrics && productionComparison(metrics, period);
+  return (
+    <section aria-label="Production" data-tour={tourId("logbook-production")} className="octo-fade-in mt-5">
+      <div className="flex min-h-[30px] flex-wrap items-center gap-x-3 gap-y-1">
+        <h2 className="octo-label">Production</h2>
+        <span className="text-[12px] text-octo-mute">Archived missions count here; the list below leaves them out.</span>
+        {metrics && metrics.crews.length > 0 && (
+          <Listbox
+            ariaLabel="Crew"
+            className="ml-auto w-[220px]"
+            value={crew}
+            onChange={onCrew}
+            options={[{ value: "", label: "Every crew" }, ...metrics.crews.map((c) => ({ value: c.id, label: c.name }))]}
+          />
+        )}
+      </div>
+      {error && (
+        <StatusLine
+          text={error}
+          copy={() => statusReport(error, [["Where", "Logbook · production"], ["Time", reportTime(Date.now())]])}
+          box="mt-2"
+          className="text-[12.5px] leading-[1.5] text-octo-sage"
+        />
+      )}
+      {metrics && (
+        <>
+          <div className="mt-2 grid grid-cols-2 gap-2.5 md:grid-cols-4">
+            {productionCards(metrics.current).map((c) => (
+              <Stat
+                key={c.key}
+                label={c.label}
+                value={c.value}
+                title={c.title}
+                testId={`production-${c.key}`}
+                note={c.notes.map((n) => (
+                  <span key={n} className="block">
+                    {n}
+                  </span>
+                ))}
+              />
+            ))}
+          </div>
+          {comparison && <p className="mt-2.5 text-[12.5px] leading-[1.5] text-octo-sage">{comparison}</p>}
+          {productionNotes(metrics.current).map((n) => (
+            <p key={n} className="mt-1.5 text-[12px] leading-[1.5] text-octo-mute">
+              {n}
+            </p>
+          ))}
+        </>
+      )}
+    </section>
+  );
+}

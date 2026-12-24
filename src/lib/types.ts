@@ -283,6 +283,39 @@ export interface LogbookMissionRow {
   perSurface: LogbookSurfaceSecs[];
 }
 
+/** What a period's missions came to (`production.rs`, #1869): counts and
+ *  sums. `lib/production.ts` divides them and withholds the thin ones. */
+export interface ProductionFigures {
+  /** Missions opened, shipped or archived in the period, each once. */
+  missions: number;
+  opened: number;
+  shipped: number;
+  /** Archived with no merged pull request. */
+  unmerged: number;
+  /** Of `missions`, those nothing stored says shipped or not. */
+  unchecked: number;
+  leadMedianSecs: number | null;
+  leadP90Secs: number | null;
+  /** Shipped missions a crew worked on; of those, the ones nothing was sent
+   *  back in; and how often work was sent back in all of them. */
+  crewed: number;
+  firstPass: number;
+  sendBacks: number;
+  /** Shipped missions whose whole cost is known, and their spend. */
+  shippedPriced: number;
+  shippedUsd: number;
+  unmergedPriced: number;
+  unmergedUsd: number;
+}
+
+export interface ProductionMetrics {
+  /** The crews that ran in these missions: what the crew filter offers. */
+  crews: { id: string; name: string }[];
+  current: ProductionFigures;
+  /** The period just before, as long; null for all time. */
+  previous: ProductionFigures | null;
+}
+
 // ─── Ship-nothing findings (#1238) ────────────────────────────────
 
 export type FindingsVerdict = "works" | "broken" | "partly" | "couldnt_test";

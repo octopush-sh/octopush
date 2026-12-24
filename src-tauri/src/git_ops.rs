@@ -890,6 +890,12 @@ pub fn head_sha(path: &Path) -> Option<String> {
     Some(id.to_string())
 }
 
+/// Whether the repo holds commit `sha`.
+pub fn has_commit(path: &Path, sha: &str) -> bool {
+    let Ok(oid) = git2::Oid::from_str(sha) else { return false };
+    open_repo(path).is_ok_and(|repo| repo.find_commit(oid).is_ok())
+}
+
 /// The branch HEAD is on (`feat/x`), or `None` when HEAD is detached or
 /// unborn, or the path isn't a repo. Recorded with the commits a crew's
 /// stages make (#1425).

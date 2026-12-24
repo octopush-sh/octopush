@@ -1534,6 +1534,23 @@ pub async fn logbook_summary(
         .logbook_summary(&scope_type, scope_id.as_deref(), &from, &to)
 }
 
+/// The production metrics (#1869) at the top of the Logbook Room, for a
+/// project or (`project_id` null) all of them: `[from, to]` and the period
+/// before it. Pro, like the Room's other cross-mission reads.
+#[tauri::command]
+pub async fn production_metrics(
+    state: State<'_, AppState>,
+    project_id: Option<String>,
+    crew_id: Option<String>,
+    from: String,
+    to: String,
+    previous_from: Option<String>,
+) -> AppResult<crate::production::ProductionMetrics> {
+    require_logbook_reports()?;
+    let db = state.db.lock();
+    db.production_metrics(project_id.as_deref(), crew_id.as_deref(), &from, &to, previous_from.as_deref())
+}
+
 /// A ship-nothing mission's findings (#1238): its newest report and how many
 /// came before it; `None` until its director files one. Free, like the
 /// mission itself (owner, 2026-12-19). Reports outlive the workspace.
@@ -8945,17 +8962,32 @@ pub(crate) fn parse_merged_heads(values: &[serde_json::Value]) -> MergedHeads {
     out
 }
 
+/// The login-shell command that lists the repo's most recent merged PRs.
+pub(crate) fn merged_prs_command() -> String {
+    format!(
+        "gh pr list --state merged --json \
+         number,title,url,state,isDraft,headRefName,headRefOid,createdAt,mergedAt,isCrossRepository --limit {}",
+        crate::production::MERGED_READ_LIMIT
+    )
+}
+
 /// The repo's most recent merged PRs (`parse_merged_heads`), read with `gh`
 /// in the login shell: 300 of them (three API pages), so a busy repo keeps
 /// its offers for a while; an older merge is just not offered. None when gh
-/// is missing, unauthed or fails, or the repo isn't on GitHub.
-async fn merged_heads_in(project_path: &str) -> Option<MergedHeads> {
+/// is missing, unauthed or fails, or the repo isn't on GitHub. Every read
+/// also dates the project's missions' merges (#1869, `Db::record_merges`).
+async fn merged_heads_in(
+    db: &parking_lot::Mutex<crate::db::Db>,
+    project_id: &str,
+    project_path: &str,
+) -> Option<MergedHeads> {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-    let cmd = "gh pr list --state merged --json number,title,url,state,isDraft,headRefName,headRefOid --limit 300";
+    // Before `gh` runs: a merge while it does may not be in its answer.
+    let read_at = chrono::Utc::now().timestamp_millis();
     let output = tokio::process::Command::new(&shell)
         .arg("-l")
         .arg("-c")
-        .arg(cmd)
+        .arg(merged_prs_command())
         .current_dir(project_path)
         .output()
         .await
@@ -8964,6 +8996,11 @@ async fn merged_heads_in(project_path: &str) -> Option<MergedHeads> {
         return None;
     }
     let values: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).ok()?;
+    let read = crate::production::MergedRead::parse(&values, read_at);
+    let is_local = |head: &str| crate::git_ops::has_commit(Path::new(project_path), head);
+    if let Err(e) = db.lock().record_merges(project_id, &read, &is_local) {
+        tracing::warn!(project_id, error = %e, "could not keep when the missions' pull requests merged");
+    }
     Some(parse_merged_heads(&values))
 }
 
@@ -9032,7 +9069,7 @@ pub async fn merged_workspaces(
     project_path: String,
 ) -> AppResult<Vec<MergedWorkspace>> {
     let project_path = expand_tilde(&project_path);
-    let Some(mut merged) = merged_heads_in(&project_path).await else {
+    let Some(mut merged) = merged_heads_in(&state.db, &project_id, &project_path).await else {
         return Err(AppError::Other("merged pull requests unreadable".into()));
     };
     if merged.is_empty() {
@@ -9120,7 +9157,7 @@ pub async fn archive_merged_workspaces(
     local_files_ok: HashMap<String, Vec<String>>,
 ) -> AppResult<MergedArchive> {
     let project_path = expand_tilde(&project_path);
-    let merged = merged_heads_in(&project_path).await;
+    let merged = merged_heads_in(&state.db, &project_id, &project_path).await;
     let mut out = MergedArchive::default();
     for id in workspace_ids {
         let named = local_files_ok.get(&id).map(Vec::as_slice).unwrap_or_default();
