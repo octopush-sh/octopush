@@ -418,8 +418,9 @@ impl TalkShell {
                         return Err(e);
                     }
                 }
-                // A command that ran `exit` ended the shell, as it does when
-                // typed: its result has that exit code and says so (#1949).
+                // A command that ran `exit`, or failed under `set -e`, ended
+                // the shell, as it does when typed: its result has that exit
+                // code and says so (#1949).
                 let exit_code = code.unwrap_or(-1);
                 let ended = if code.is_some() { SHELL_ENDED } else { "" };
                 Ok(RunOutcome::Done(ShellResult {
@@ -606,7 +607,7 @@ impl TalkShell {
         match init_and_wait_ready(client, &id, &rx, &nonce) {
             Ok(ready_cwd) => {
                 if has_login_path {
-                    apply_login_path(client, &id, &rx, &nonce, &path);
+                    apply_login_path(client, &id, &rx, &nonce, &path, commands);
                 }
                 if let Some(reason) = strict {
                     if let Err(why) = apply_strict_shell(client, &id, &rx, &nonce, barrier) {
@@ -957,20 +958,22 @@ impl CommandDir {
 }
 
 /// The functions that run a command handed to a Talk shell in a file (#1949),
-/// a line each, typed at a ready prompt on every attach ([`install_runner`]).
-/// `$__octo_d` is the folder. Each line fits the terminal's line buffer
-/// (1024 bytes on macOS), so none can arrive changed.
+/// typed a line at a time at a ready prompt on every attach
+/// ([`install_runner`]). `$__octo_d` is the folder.
 ///
 /// `__octo_take <name> <digest>` reads the file once, removes it, and checks
 /// the text it read against the digest: that text, never the file again, is
 /// what [`run_line`] then runs. Before that it asks `/bin/bash -n`, the shell's
-/// own bash, whether the text parses, with `extglob` as the shell has it (or
-/// on, for a command that names it): a command that doesn't parse doesn't
-/// run. Neither does one with a here-document that never ends, which bash
-/// would run with whatever is left as its text; a line that can't parse,
-/// added after it, tells, since only an open here-document swallows it.
-/// Whatever keeps a command from running prints a line that starts with
-/// "Not run:", and the command fails.
+/// own bash, whether the whole text parses, and a command that doesn't isn't
+/// run. It reads it with `extglob` as the shell has it; a command that names
+/// `extglob` and parses only with it on is run with it on, as it was read. It
+/// doesn't know the shell's aliases: one that breaks a line's syntax shows
+/// only when that line's turn comes (`__octo_end`). A command with a
+/// here-document that never ends isn't run either, since bash would take
+/// whatever is left as its text; a line that can't parse, added after it,
+/// tells, because only an open here-document swallows it. Whatever keeps a
+/// command from running prints a line that starts with "Not run:", and the
+/// command fails.
 ///
 /// It leaves in `$__octo_c` what to evaluate (`__octo_go`): the shell options
 /// the line paused, the exit code of the command before, the text, and a last
@@ -978,31 +981,34 @@ impl CommandDir {
 /// in a function, so `cd`, `export`, `declare`, functions and traps do what
 /// they do when typed, and it goes in the shell's history as if it had been.
 ///
-/// Under `set -e` a failure would end the whole shell, with everything it
-/// holds. So where `-e` is on, or the command names it, an `ERR` trap (which
-/// bash runs exactly where `-e` would exit) ends the command instead, as
-/// Ctrl-C does, and `__octo_ps` reports the failure's own exit code
-/// (`$__octo_x`). `-e` stays as the command left it. Not in a subshell or a
-/// part of a pipeline, which `-e` ends as ever (told by its process id, since
-/// bash 3.2 has no `$BASHPID`), nor over an `ERR` trap of the person's or the
-/// command's own: there the shell ends, as it did.
+/// A text that doesn't reach that last line was cut: by a `break` or
+/// `continue` outside any loop of its own, which leaves the loop of
+/// [`run_line`], or by a line bash couldn't parse after all. `__octo_end` says
+/// so and the command fails: a command is never cut in silence.
 ///
-/// A function named `builtin` would stand in for `\builtin`: it is dropped
-/// first, in POSIX mode, where `unset` is found before a function (as
-/// [`STRICT_SHELL_LINES`] does it).
-const RUNNER_LINES: [&str; 6] = [
-    r#"__octo_st() { return "$__octo_s"; }; __octo_no() { /bin/echo "Not run: $1, so none of it ran."; }; __octo_ok() { __octo_e=$(\builtin printf '%s\n' "$2" | BASH_ENV= /bin/bash "$1" extglob -n 2>&1) || return 1; case $__octo_e in *'syntax error'*|*'unexpected EOF'*) return 1;; esac; }; __octo_same() { case $(\builtin printf %s "$__octo_t" | "${@:2}" 2>/dev/null) in *"$1"*) ;; *) return 1;; esac; }"#,
-    r#"__octo_err() { case $- in *e*) case $(\builtin exec /bin/sh -c 'echo $PPID') in $$) __octo_x=$1; \builtin kill -INT $$; \builtin :; \builtin :;; esac;; esac; }; __octo_off() { case ${__octo_g-} in '') return;; esac; case $(\builtin trap -p ERR) in *__octo_err*) \builtin trap - ERR;; esac; case $__octo_g in E) \builtin set +E;; esac; __octo_g=; }; __octo_end() { __octo_s=${__octo_r:-$?}; __octo_c=; __octo_off; return "$__octo_s"; }"#,
-    r#"__octo_check() { __octo_w="bash can't parse this command"; __octo_p=+O; \builtin shopt -q extglob && __octo_p=-O; __octo_ok $__octo_p "$__octo_t" || case $__octo_t in *extglob*) __octo_p=-O; __octo_ok -O "$__octo_t";; *) return 1;; esac || return 1; case $__octo_t in *'<<'*) __octo_ok $__octo_p "$__octo_t"$'\n\n)' && { __octo_e=; __octo_w='a here-document in this command never ends'; return 1; };; esac; :; }"#,
-    r#"__octo_real() { __octo_p=; \builtin eval __octo_p=1; case $__octo_p in 1) return;; esac; __octo_px=${POSIXLY_CORRECT+y}; POSIXLY_CORRECT=y; \unset -f builtin; \builtin test -n "$__octo_px" || \builtin unset POSIXLY_CORRECT; __octo_p=; \builtin eval __octo_p=1; case $__octo_p in 1) ;; *) return 1;; esac; }"#,
-    r#"__octo_go() { \builtin history -s -- "$__octo_t"; __octo_r=; __octo_p=; case $__octo_o:$__octo_t in e*|*'set -'*|*errexit*) __octo_p='case $(\builtin trap -p ERR) in "") \builtin trap "__octo_err \$?" ERR; case $- in *E*) __octo_g=1;; *) __octo_g=E; \builtin set -E;; esac;; esac; ';; esac; __octo_c="{ $__octo_p${__octo_c:-\\builtin :}; __octo_c=; __octo_st && \\builtin :; } 2>/dev/null; $__octo_t"$'\n\n{ __octo_r=$?; } 2>/dev/null'; }"#,
-    r#"__octo_take() { __octo_off; __octo_o=; for __octo_p in e a x; do case $__octo_f in *$__octo_p*) __octo_o=$__octo_o$__octo_p;; esac; done; __octo_c=${__octo_o:+\\builtin set -$__octo_o}; __octo_t=; __octo_real || { __octo_no "this shell has a function named builtin that can't be removed"; return; }; IFS= \builtin read -r -d '' __octo_t 2>/dev/null < "$__octo_d$1"; /bin/rm -f "$__octo_d$1"; if ! __octo_same "$2" /usr/bin/openssl dgst -sha256 && ! __octo_same "$2" /usr/bin/shasum -a 256; then __octo_no "the command didn't reach the shell as it was sent"; elif ! __octo_check; then case $__octo_e in '') ;; *) \builtin printf '%s\n' "$__octo_e";; esac; __octo_no "$__octo_w"; else __octo_go; fi; \builtin unset __octo_t __octo_e __octo_o __octo_p __octo_px __octo_w; }"#,
+/// `set -e` and `exit` end the shell, as they do when typed; the result says
+/// that too ([`SHELL_ENDED`]).
+///
+/// A function named `builtin` that keeps `\builtin eval` from working is
+/// dropped, in POSIX mode, where `unset` is found before a function (as
+/// [`STRICT_SHELL_LINES`] does it). Every expansion that makes a word is
+/// quoted: the person's `IFS` may hold any character.
+const RUNNER_LINES: [&str; 5] = [
+    r#"__octo_st() { return "$__octo_s"; }; __octo_no() { /bin/echo "Not run: $1, so none of it ran."; }; __octo_ok() { __octo_e=$(\builtin printf '%s\n' "$2" | BASH_ENV= /bin/bash "$1" extglob -n 2>&1) || return 1; case $__octo_e in *'syntax error'*|*'unexpected EOF'*) return 1;; esac; }; __octo_same() { case $(\builtin printf %s "$__octo_t" | "$2" "$3" "$4" 2>/dev/null) in *"$1"*) ;; *) return 1;; esac; }"#,
+    r#"__octo_end() { __octo_s=$?; __octo_c=; __octo_x=; case $__octo_r in '') case $__octo_s in 0) __octo_s=1; /bin/echo "Cut short: a break or continue outside a loop ended this command, so the rest of it didn't run.";; *) /bin/echo "Cut short: a line of this command didn't parse, so the rest of it didn't run.";; esac;; *) __octo_s=$__octo_r;; esac; return "$__octo_s"; }"#,
+    r#"__octo_check() { __octo_w="bash can't parse this command"; __octo_p=+O; __octo_g=; \builtin shopt -q extglob && __octo_p=-O; __octo_ok "$__octo_p" "$__octo_t" || { case $__octo_p$__octo_t in +O*extglob*) __octo_p=-O; __octo_g=$'\\builtin shopt -s extglob\n';; *) return 1;; esac; __octo_ok "$__octo_p" "$__octo_t" || return 1; }; case $__octo_t in *'<<'*) __octo_ok "$__octo_p" "$__octo_t"$'\n\n)' && { __octo_e=; __octo_w='a here-document in this command never ends'; return 1; };; esac; :; }"#,
+    r#"__octo_real() { __octo_p=; \builtin eval __octo_p=1; case $__octo_p in 1) return;; esac; __octo_px=${POSIXLY_CORRECT+y}; POSIXLY_CORRECT=y; \unset -f builtin; \builtin test -n "$__octo_px" || \builtin unset POSIXLY_CORRECT; __octo_p=; \builtin eval __octo_p=1; case $__octo_p in 1) ;; *) return 1;; esac; }; __octo_go() { \builtin history -s -- "$__octo_t"; __octo_r=; __octo_c="$__octo_g{ ${__octo_c:-\\builtin :}; __octo_c=; __octo_st && \\builtin :; } 2>/dev/null; $__octo_t"$'\n\n{ __octo_r=$?; } 2>/dev/null'; }"#,
+    r#"__octo_take() { __octo_o=; for __octo_p in e a x; do case $__octo_f in *$__octo_p*) __octo_o=$__octo_o$__octo_p;; esac; done; __octo_c=${__octo_o:+\\builtin set -$__octo_o}; __octo_t=; __octo_real || { __octo_no "this shell has a function named builtin that can't be removed"; return; }; IFS= \builtin read -r -d '' __octo_t 2>/dev/null < "$__octo_d$1"; /bin/rm -f "$__octo_d$1"; if ! __octo_same "$2" /usr/bin/openssl dgst -sha256 && ! __octo_same "$2" /usr/bin/shasum -a 256; then __octo_no "the command didn't reach the shell as it was sent"; elif ! __octo_check; then case $__octo_e in '') ;; *) \builtin printf '%s\n' "$__octo_e";; esac; __octo_no "$__octo_w"; else __octo_go; fi; \builtin unset __octo_t __octo_e __octo_o __octo_p __octo_px __octo_w __octo_g; }"#,
 ];
 
 /// The functions [`RUNNER_LINES`] defines, that [`run_line`] can't do without.
-const RUNNER_FUNCTIONS: [&str; 11] = [
-    "__octo_st", "__octo_no", "__octo_ok", "__octo_same", "__octo_err", "__octo_off", "__octo_end", "__octo_check", "__octo_real", "__octo_go", "__octo_take",
+const RUNNER_FUNCTIONS: [&str; 9] = [
+    "__octo_st", "__octo_no", "__octo_ok", "__octo_same", "__octo_end", "__octo_check", "__octo_real", "__octo_go", "__octo_take",
 ];
+
+/// The longest line [`install_runner`] types: under the 1024 bytes a macOS
+/// terminal holds for one.
+const TYPED_LINE_MAX: usize = 1000;
 
 /// The line that has a shell run the command in the file `name` whose text has
 /// `digest` ([`RUNNER_LINES`]). It is all that is typed: short, always the
@@ -1015,10 +1021,12 @@ const RUNNER_FUNCTIONS: [&str; 11] = [
 ///
 /// The command is evaluated inside a loop of one turn for Stop: macOS's bash
 /// 3.2 goes on with the next command of a list when Ctrl-C ends one, unless it
-/// is in a loop, and Stop must end all of it. Pure.
+/// is in a loop, and Stop must end all of it. Only Ctrl-C leaves the line
+/// before `__octo_end`, so until then `$__octo_x`, the exit code the prompt
+/// marker reports, is Ctrl-C's, 130 (after a loop, 3.2 says 1). Pure.
 fn run_line(name: &str, digest: &str) -> String {
     format!(
-        "{{ __octo_s=${{__octo_x:-$?}} __octo_x= __octo_f=$- __octo_c=: __octo_r=1; \\builtin set +aex; }} 2>/dev/null; __octo_take {name} {digest}; for __octo_l in 1; do \\builtin eval \"$__octo_c\"; done; {{ __octo_end && \\builtin :; }} 2>/dev/null\n"
+        "{{ __octo_s=${{__octo_x:-$?}} __octo_x=130 __octo_f=$- __octo_c=: __octo_r=1; \\builtin set +aex; }} 2>/dev/null; __octo_take {name} {digest}; for __octo_l in 1; do \\builtin eval \"$__octo_c\"; done; {{ __octo_end && \\builtin :; }} 2>/dev/null\n"
     )
 }
 
@@ -1037,7 +1045,11 @@ fn install_runner(client: &Arc<DaemonClient>, id: &str, rx: &CaptureRx, nonce: &
             _ => Err(refused()),
         }
     };
-    type_line(&format!("__octo_d='{}/'", commands.0.display().to_string().replace('\'', "'\\''")))?;
+    let folder = format!("__octo_d='{}/'", commands.0.display().to_string().replace('\'', "'\\''"));
+    if folder.len() > TYPED_LINE_MAX {
+        return Err(refused());
+    }
+    type_line(&folder)?;
     for line in RUNNER_LINES {
         type_line(line)?;
     }
@@ -1057,27 +1069,32 @@ fn spawn_env(path: &str, extra: &[(String, String)]) -> HashMap<String, String> 
     env
 }
 
-/// The line that gives a Talk shell `path` once (see [`apply_login_path`]):
-/// skipped when `__octo_lp` is already set, `path` single-quoted. Pure.
-fn login_path_line(path: &str) -> String {
+/// The line that gives a Talk shell the PATH in the file at `path`, once (see
+/// [`apply_login_path`]): skipped when `__octo_lp` is already set, and a file
+/// that can't be read changes nothing. Pure.
+fn login_path_line(path: &std::path::Path) -> String {
     format!(
-        "[ -n \"${{__octo_lp-}}\" ] || {{ export PATH='{}'; __octo_lp=1; }}\n",
-        path.replace('\'', "'\\''")
+        "[ -n \"${{__octo_lp-}}\" ] || {{ IFS= \\builtin read -r __octo_lp < '{}'; case $__octo_lp in '') ;; *) export PATH=\"$__octo_lp\"; __octo_lp=1;; esac; }}\n",
+        path.display().to_string().replace('\'', "'\\''")
     )
 }
 
 /// Set the shell's PATH to `path` after its profile ran. The spawn env alone
 /// can't: `bash -l` sources `/etc/profile`, whose `path_helper` moves the
 /// system dirs ahead of the PATH the shell was spawned with, so `/usr/bin`
-/// would shadow Homebrew, nvm or pyenv. Written once the prompt is up, as
-/// the commands are (a long line queued while the profile still runs may not
-/// fit the terminal's line buffer), and guarded by a shell variable: a shell
-/// that already ran it keeps any PATH change made in it across a restart,
-/// and one spawned by an older build gets it on its first reattach. Best
-/// effort: a shell that doesn't answer keeps the spawn PATH.
-fn apply_login_path(client: &Arc<DaemonClient>, id: &str, rx: &CaptureRx, nonce: &str, path: &str) {
+/// would shadow Homebrew, nvm or pyenv. Done once the prompt is up, and
+/// through a file, as the commands are (#1949): a PATH has no limit, and the
+/// terminal's line has. Guarded by a shell variable: a shell that already ran
+/// it keeps any PATH change made in it across a restart, and one spawned by
+/// an older build gets it on its first reattach. Best effort: a shell that
+/// doesn't answer keeps the spawn PATH.
+fn apply_login_path(client: &Arc<DaemonClient>, id: &str, rx: &CaptureRx, nonce: &str, path: &str, commands: &CommandDir) {
+    let file = match commands.write(&format!("{path}\n")) {
+        Ok(file) => file,
+        Err(e) => return tracing::warn!(id, error = %e, "talk shell keeps its spawn PATH"),
+    };
     drain_pending(rx);
-    if client.write(id, login_path_line(path).as_bytes()).is_err() {
+    if client.write(id, login_path_line(&file.path).as_bytes()).is_err() {
         return;
     }
     if !matches!(probe(rx, Duration::from_secs(5), nonce), Probe::Done { .. }) {
@@ -1434,7 +1451,8 @@ enum Probe {
     Done { output: String, exit_code: i32, cwd: String },
     /// Promotion window elapsed; `raw` is the output seen so far.
     NotYet { raw: String },
-    /// The shell ended: the command's `exit`, or the daemon lost it.
+    /// The shell ended (the command's `exit`, a failure under `set -e`), or
+    /// the daemon lost it (no `code`).
     Dead { output: String, code: Option<i32> },
 }
 
@@ -1610,6 +1628,24 @@ fn done_re(nonce: &str) -> regex::Regex {
     .expect("valid prompt-marker regex")
 }
 
+/// What [`init_and_wait_ready`] types, all at once: the only lines that wait
+/// in the terminal while the profile runs, so together they must fit its
+/// buffer. Pure.
+fn init_lines(nonce: &str) -> String {
+    let mut init = String::new();
+    init.push('\n');
+    init.push_str("stty -echo 2>/dev/null; PS2=''\n");
+    init.push_str(SHELL_INPUT_AS_WRITTEN);
+    init.push_str("__OCTORS=$(printf '\\036')\n");
+    init.push_str(&format!(
+        "__octo_ps() {{ printf '%s%sOCTO_DONE_{nonce}:%d:%s%s%s' \"$__OCTORS\" \"$__OCTORS\" \"${{__octo_x:-$?}}\" \"$PWD\" \"$__OCTORS\" \"$__OCTORS\"; }}\n"
+    ));
+    init.push_str("__octo_setps() { PS1='$(__octo_ps)'; }\n");
+    init.push_str("PROMPT_COMMAND='set +H; unset CDPATH; __octo_setps'\n");
+    init.push_str("__octo_setps\n");
+    init
+}
+
 /// Install the prompt marker with `nonce` and wait until the shell prints it
 /// (ready). On reattach this drains replayed scrollback past it. Returns cwd.
 fn init_and_wait_ready(
@@ -1628,8 +1664,8 @@ fn init_and_wait_ready(
     //   `$(__octo_ps)`, NOT the marker (a command printing the env can't forge a
     //   false completion).
     // - The exit code is `$?` as the marker is drawn (bash keeps it across
-    //   PROMPT_COMMAND; `$__octo_x` when `set -e` ended the command, see
-    //   `RUNNER_LINES`), so the marker itself needs no PROMPT_COMMAND: a
+    //   PROMPT_COMMAND; `$__octo_x` when Ctrl-C ended the command,
+    //   see `run_line`), so the marker itself needs no PROMPT_COMMAND: a
     //   strict shell has none (`apply_strict_shell`), and PS1 is readonly
     //   there instead.
     // - The prompt comes once per command, when all of it has run: the shell
@@ -1645,17 +1681,7 @@ fn init_and_wait_ready(
     // since nobody types at this prompt. A command never passes through
     // readline: the shell reads it from a file (`RUNNER_LINES`, #1949). On
     // every attach, so a shell from an older build gets them too.
-    let mut init = String::new();
-    init.push('\n');
-    init.push_str("stty -echo 2>/dev/null; PS2=''\n");
-    init.push_str(SHELL_INPUT_AS_WRITTEN);
-    init.push_str("__OCTORS=$(printf '\\036')\n");
-    init.push_str(&format!(
-        "__octo_ps() {{ printf '%s%sOCTO_DONE_{nonce}:%d:%s%s%s' \"$__OCTORS\" \"$__OCTORS\" \"${{__octo_x:-$?}}\" \"$PWD\" \"$__OCTORS\" \"$__OCTORS\"; }}\n"
-    ));
-    init.push_str("__octo_setps() { PS1='$(__octo_ps)'; }\n");
-    init.push_str("PROMPT_COMMAND='set +H; unset CDPATH; __octo_setps'\n");
-    init.push_str("__octo_setps\n");
+    let init = init_lines(nonce);
     client.write(id, init.as_bytes())?;
 
     let re = done_re(nonce);
@@ -1752,12 +1778,10 @@ mod tests {
     }
 
     #[test]
-    fn the_login_path_line_runs_once_and_quotes_the_path() {
-        assert_eq!(
-            login_path_line("/opt/homebrew/bin:/usr/bin"),
-            "[ -n \"${__octo_lp-}\" ] || { export PATH='/opt/homebrew/bin:/usr/bin'; __octo_lp=1; }\n"
-        );
-        assert!(login_path_line("/a b/it's:/bin").contains("export PATH='/a b/it'\\''s:/bin';"));
+    fn the_login_path_line_runs_once_and_quotes_the_file() {
+        let line = login_path_line(std::path::Path::new("/a b/it's/f"));
+        assert!(line.starts_with("[ -n \"${__octo_lp-}\" ] || {") && line.ends_with("__octo_lp=1;; esac; }\n"), "{line}");
+        assert!(line.contains("< '/a b/it'\\''s/f';"), "{line}");
     }
 
     #[test]
@@ -2035,19 +2059,33 @@ mod tests {
         assert!(strict_report_line(N).contains(&format!("OCTO_STRICT_{N}:%s:%s:%s:%s")));
     }
 
-    /// What is typed into the terminal is short and holds nothing of the
-    /// command (#1949): every line fits the smallest line buffer (macOS's
-    /// `MAX_CANON`, 1024 bytes).
+    /// Nothing of a command, nor a PATH, is typed into the terminal (#1949),
+    /// and every line that is fits what a macOS terminal holds for one (1024
+    /// bytes): the runner's, the ones it is called with, and Talk's others.
+    /// The barrier's hold folders and may be longer; like every line they are
+    /// typed alone, at a ready prompt, where CI's macOS takes lines of 3,000
+    /// characters whole.
     #[test]
     fn every_line_typed_into_the_shell_is_short() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = CommandDir(dir.path().join("run")).write(&"echo a-long-command; ".repeat(10_000)).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = CommandDir(tmp.path().join("run"));
+        let file = dir.write(&"echo a-long-command; ".repeat(10_000)).unwrap();
         let line = run_line(&file.name, &file.digest);
         assert!(line.len() < 400 && line.ends_with('\n') && line.matches('\n').count() == 1, "{line}");
         assert!(!line.contains("a-long-command"));
-        for line in RUNNER_LINES {
-            assert!(line.len() < 1000 && !line.contains('\n'), "{} bytes: {line}", line.len());
+        let barrier = crate::ship_barrier::Barrier::for_workspace(tmp.path()).unwrap();
+        let nonce = "0123456789abcdef";
+        let mut lines = vec![line, login_path_line(&file.path), GIT_HARDENING_LINE.to_string(), strict_report_line(nonce), restart_note_line(StrictFor::ShipsNothing)];
+        lines.extend(RUNNER_LINES.iter().chain(&STRICT_SHELL_LINES).map(|l| l.to_string()));
+        for line in &lines {
+            assert!(line.len() <= TYPED_LINE_MAX, "{} bytes: {line}", line.len());
+            assert!(!line.trim_end_matches('\n').contains('\n'), "{line}");
         }
+        for line in barrier.shell_lines().into_iter().chain([barrier.report_line(nonce)]) {
+            assert!(line.len() < 3000 && !line.contains('\n'), "{} bytes: {line}", line.len());
+        }
+        // These wait in the terminal together, while the profile runs.
+        assert!(init_lines(nonce).len() <= TYPED_LINE_MAX, "{} bytes", init_lines(nonce).len());
         let defined: String = RUNNER_LINES.join("; ");
         for f in RUNNER_FUNCTIONS {
             assert!(defined.contains(&format!("{f}() {{")), "{f}");
@@ -2589,26 +2627,22 @@ mod e2e {
         let nothing = "";
         let slow = "sleep 0.3\n";
         let mut cases = Vec::new();
-        for (what, width) in [("short lines", 72), ("long lines", 3000)] {
-            for (chars, accents) in [("ascii", false), ("accents", true)] {
-                for (when, before) in [("at once", nothing), ("after a slow command", slow)] {
-                    for size in [2 * KB, 64 * KB] {
-                        cases.push((format!("{} KB, {what}, {chars}, {when}", size / KB), before, 1, numbered_text(size, width, accents)));
-                    }
-                }
-            }
+        for (chars, accents) in [("ascii", false), ("accents", true)] {
+            cases.push((format!("2 KB, short lines, {chars}, at once"), nothing, 1, numbered_text(2 * KB, 72, accents)));
+            cases.push((format!("8 KB, short lines, {chars}, after a slow command"), slow, 1, numbered_text(8 * KB, 72, accents)));
+            cases.push((format!("64 KB, short lines, {chars}, at once"), nothing, 1, numbered_text(64 * KB, 72, accents)));
+            cases.push((format!("64 KB, long lines, {chars}, after a slow command"), slow, 1, numbered_text(64 * KB, 3000, accents)));
+            // What an agent writes: several source files in one command.
+            cases.push((format!("6 files of 8 KB, short lines, {chars}"), nothing, 6, numbered_text(8 * KB, 72, accents)));
         }
-        // What an agent writes: several source files in one command.
-        cases.push(("6 files of 8 KB, short lines, ascii".into(), nothing, 6, numbered_text(8 * KB, 72, false)));
-        cases.push(("6 files of 8 KB, short lines, accents".into(), nothing, 6, numbered_text(8 * KB, 72, true)));
         cases.push(("256 KB, short lines, accents, at once".into(), nothing, 1, numbered_text(256 * KB, 72, true)));
-        cases.push(("256 KB, long lines, accents, after a slow command".into(), slow, 1, numbered_text(256 * KB, 3000, true)));
 
         let started = std::time::Instant::now();
         let mut damaged = Vec::new();
         for (i, (name, before, files, text)) in cases.iter().enumerate() {
-            if started.elapsed() > Duration::from_secs(45) {
-                say(&format!("not run, out of time: {name}"));
+            // Every case must run: about a second each on CI's macOS.
+            if started.elapsed() > Duration::from_secs(60) {
+                damaged.push(format!("{name}: not run, out of time"));
                 continue;
             }
             let mut command = before.to_string();
@@ -2647,7 +2681,7 @@ mod e2e {
             shell.close(&thread);
         }
         child.kill().ok();
-        assert!(damaged.is_empty(), "{} of {} here-documents arrived damaged:\n{}", damaged.len(), cases.len(), damaged.join("\n"));
+        assert!(damaged.is_empty(), "{} of {} cases went wrong:\n{}", damaged.len(), cases.len(), damaged.join("\n"));
     }
 
     /// A command of several lines ends when its last line does: its result
@@ -2708,10 +2742,14 @@ mod e2e {
         let r = done(shell.run("p", &cwd, "echo $((1 << 2)); cat <<< fine; cat <<E\nand this\nE", quick, false).unwrap());
         assert_eq!((r.output.as_str(), r.exit_code), ("4\nfine\nand this", 0));
         fs::write(ws.path().join("b.txt"), "").unwrap();
-        for command in ["shopt -s extglob\necho !(a*)", "echo !(a*)"] {
+        for command in ["echo b.txt # extglob\necho !(a*)", "shopt -u extglob; shopt -s extglob; echo !(a*); echo b.txt", "shopt -s extglob\necho !(a*); echo b.txt", "echo !(a*); echo b.txt"] {
             let r = done(shell.run("p", &cwd, command, quick, false).unwrap());
-            assert_eq!(r.output, "b.txt", "{command:?}");
+            assert_eq!((r.output.as_str(), r.exit_code), ("b.txt\nb.txt", 0), "{command:?} runs as it was read");
         }
+        // One that turns it off again before the line that needs it is cut
+        // there, and says so.
+        let r = done(shell.run("p", &cwd, "shopt -u extglob; echo a\necho !(b*)\necho no", quick, false).unwrap());
+        assert!(r.exit_code != 0 && r.output.starts_with("a\n") && r.output.contains("Cut short:") && !r.output.ends_with("no"), "{:?}", r.output);
         // A startup file of the person's that doesn't parse isn't the command.
         done(shell.run("p", &cwd, "echo 'if true; then' > env.sh; export BASH_ENV=$PWD/env.sh", quick, false).unwrap());
         let r = done(shell.run("p", &cwd, "echo mine; unset BASH_ENV", quick, false).unwrap());
@@ -2770,6 +2808,38 @@ mod e2e {
         shell.close("c");
     }
 
+    /// Collects what went wrong instead of stopping at the first, with the
+    /// state of the shell it went wrong in: bash 3.2 is only on CI's macOS.
+    struct Wrong(Vec<String>);
+
+    impl Wrong {
+        fn unless(&mut self, ok: bool, shell: &TalkShell, thread: &str, what: String) {
+            if ok {
+                return;
+            }
+            let state = shell.run(thread, "/tmp", "echo \"options $-, folder $PWD, ${BASH_VERSION}\"; trap -p", Duration::from_secs(10), false);
+            let state = match state {
+                Ok(RunOutcome::Done(r)) => r.output,
+                Ok(_) => "busy".into(),
+                Err(e) => e.to_string(),
+            };
+            self.0.push(format!("{what}\n    then: {}", state.replace('\n', " | ")));
+        }
+
+        /// Run `command` and expect `output` and `code`.
+        fn check(&mut self, shell: &TalkShell, thread: &str, command: &str, output: &str, code: i32) {
+            let r = done(shell.run(thread, "/tmp", command, Duration::from_secs(10), false).unwrap());
+            let ok = r.output == output && r.exit_code == code && r.ok == (code == 0);
+            self.unless(ok, shell, thread, format!("[{thread}] {command:?}: expected {output:?}, exit {code}; got {:?}, exit {}", r.output, r.exit_code));
+        }
+
+        fn none(self) {
+            assert!(self.0.is_empty(), "{} went wrong:\n{}", self.0.len(), self.0.join("\n"));
+        }
+    }
+
+    const CUT_BY_BREAK: &str = "Cut short: a break or continue outside a loop ended this command, so the rest of it didn't run.";
+
     /// What a command leaves in the shell, and what the next one finds, is
     /// what it was when commands were typed: the folder, variables,
     /// functions, options, the exit code of the command before, history.
@@ -2779,67 +2849,105 @@ mod e2e {
     fn a_command_leaves_in_the_shell_what_it_did_when_typed() {
         let d = boot();
         let (shell, dir) = shell_with_dir(&d);
+        let mut wrong = Wrong(Vec::new());
+        // Each group in a shell of its own, so one that goes wrong doesn't
+        // take the next with it.
+        let groups: &[(&str, &[(&str, &str, i32)])] = &[
+            ("state", &[
+                ("cd /usr; export OCTO_T7=kept; declare plain=1; f() { echo \"f $1\"; }", "", 0),
+                ("pwd; echo \"$OCTO_T7 $plain\"; f x; sh -c 'echo $OCTO_T7'", "/usr\nkept 1\nf x\nkept", 0),
+                ("(exit 7)", "", 7),
+                ("echo $?", "7", 0),
+                ("# only a comment", "", 0),
+                ("alias say=echo", "", 0),
+                ("say aliased", "aliased", 0),
+                ("history | tail -n 2 | sed 's/^ *[0-9]* *//'", "say aliased\nhistory | tail -n 2 | sed 's/^ *[0-9]* *//'", 0),
+                ("x='a  b'; printf '%s|' \"$x\" '*' \"\u{f1}\t!\"", "a  b|*|\u{f1}\t!|", 0),
+                ("trap 'echo mine' ERR; false; echo on", "mine\non", 0),
+                ("false; trap - ERR; false; echo off", "mine\noff", 0),
+                ("trap 'echo bye' TERM; kill -TERM $$; trap - TERM", "bye", 0),
+            ]),
+            // What the shell's own steps must neither trip over nor change.
+            ("options", &[
+                ("set -e\ncd /usr/bin; [ a = b ] && echo no", "", 1),
+                ("[ a = b ] && echo no", "", 1),
+                ("echo $?; pwd", "1\n/usr/bin", 0),
+                ("if false; then echo no; fi; false || echo or; ! true; echo $(exit 3; echo no)end", "or\nend", 0),
+                ("set +e; false; echo on", "on", 0),
+                ("set -u; echo \"${nothing-unset}\"", "unset", 0),
+                ("set +u; set -a; big=1; env | grep -c -e '^big=' -e '^__octo_t='", "1", 0),
+                ("set +a; set -f; echo *; set +f", "*", 0),
+                ("set -C; echo a", "a", 0),
+                ("set +C; case $- in *[aefuxCE]*) echo \"left $-\";; esac; trap -p ERR", "", 0),
+            ]),
+            // The person's IFS may hold any character the steps use.
+            ("ifs", &[
+                ("IFS=,", "", 0),
+                ("echo a,b", "a,b", 0),
+                ("IFS=+", "", 0),
+                ("echo plus", "plus", 0),
+                ("IFS=O", "", 0),
+                ("echo oh", "oh", 0),
+                ("IFS='-$ /:e2'", "", 0),
+                ("cat <<< these; (exit 5)", "these", 5),
+                ("echo $?; unset IFS", "5", 0),
+                ("echo unset", "unset", 0),
+            ]),
+            // A `break` outside a loop of the command's own is never silent.
+            ("break", &[
+                ("echo a; break; echo no", &["a\n", CUT_BY_BREAK].concat(), 1),
+                ("continue\necho no", CUT_BY_BREAK, 1),
+                ("echo $?", "1", 0),
+                ("for i in 1 2; do echo $i; break; done; while true; do break; done; echo out", "1\nout", 0),
+            ]),
+            // Functions that stand for words the shell's own steps use.
+            ("functions", &[
+                ("eval() { :; }; read() { :; }; history() { :; }; builtin() { :; }", "", 0),
+                ("echo still; unset -f eval read history", "still", 0),
+                ("builtin() { command builtin \"$@\"; }", "", 0),
+                ("echo through; type -t builtin", "through\nfunction", 0),
+            ]),
+        ];
+        for (thread, rows) in groups {
+            for (command, output, code) in rows.iter() {
+                wrong.check(&shell, thread, command, output, *code);
+            }
+            shell.close(thread);
+        }
+
         let quick = Duration::from_secs(10);
-        for (command, output, code) in [
-            ("cd /usr; export OCTO_T7=kept; declare plain=1; f() { echo \"f $1\"; }", "", 0),
-            ("pwd; echo \"$OCTO_T7 $plain\"; f x; sh -c 'echo $OCTO_T7'", "/usr\nkept 1\nf x\nkept", 0),
-            ("(exit 7)", "", 7),
-            ("echo $?", "7", 0),
-            ("# only a comment", "", 0),
-            ("alias say=echo", "", 0),
-            ("say aliased", "aliased", 0),
-            ("history | tail -n 2 | sed 's/^ *[0-9]* *//'", "say aliased\nhistory | tail -n 2 | sed 's/^ *[0-9]* *//'", 0),
-            ("x='a  b'; printf '%s|' \"$x\" '*' \"\u{f1}\t!\"", "a  b|*|\u{f1}\t!|", 0),
-            // `set -e` ends the command at its first failure, with that exit
-            // code, and never the shell; what doesn't count as one for bash
-            // doesn't here. It stays on until a command turns it off.
-            ("set -e\ncd /usr/bin; [ a = b ] && echo no", "", 1),
-            ("[ a = b ] && echo no", "", 1),
-            ("echo $?", "1", 0),
-            ("echo a\nf2() { echo in; sh -c 'exit 5'; echo no; }\nf2\necho no", "a\nin", 5),
-            ("echo $?; pwd; f x", "5\n/usr/bin\nf x", 0),
-            ("if false; then echo no; fi; false || echo or; ! true; echo $(exit 3; echo no)end", "or\nend", 0),
-            ("(echo sub; false; echo no)", "sub", 1),
-            ("{ echo part; false; echo no; } | cat; echo after", "part\nafter", 0),
-            ("for i in 1 2; do echo $i; [ $i = 1 ]; done; echo no", "1\n2", 1),
-            ("set +e; false; echo on", "on", 0),
-            // Without it, nothing of this is left in the shell; an `ERR` trap
-            // of the person's own works, and stays.
-            ("echo; trap -p ERR; case $- in *[eE]*) echo left;; esac; cd /usr", "", 0),
-            ("trap 'echo mine' ERR; false; echo on", "mine\non", 0),
-            ("trap -p ERR | grep -c mine; trap - ERR", "1", 0),
-            ("set -o errexit; sh -c 'exit 9'; echo no", "", 9),
-            ("set +e", "", 0),
-            ("set -u; echo \"${nothing-unset}\"", "unset", 0),
-            ("set +u; set -a; big=1; env | grep -c -e '^big=' -e '^__octo_t='", "1", 0),
-            ("set +a; IFS=,", "", 0),
-            ("echo a,b; unset IFS", "a,b", 0),
-            ("set -f; echo *; set +f", "*", 0),
-            // A function that stands for a word the shell's own steps use.
-            ("eval() { :; }; read() { :; }; history() { :; }; builtin() { :; }", "", 0),
-            ("echo still; unset -f eval read history", "still", 0),
-            ("trap 'echo bye' TERM; kill -TERM $$; trap - TERM", "bye", 0),
+        let run = |command: &str| done(shell.run("k", "/tmp", command, quick, false).unwrap());
+        let r = run("set -x; echo traced");
+        wrong.unless(r.output.contains("traced"), &shell, "k", format!("set -x: {:?}", r.output));
+        let r = run("echo quiet; set +x");
+        wrong.unless(r.output.contains("+ echo quiet") && !["__octo_take", "__octo_r=", "__octo_end"].iter().any(|step| r.output.contains(step)), &shell, "k", format!("the shell's own steps in a trace: {:?}", r.output));
+        let r = run("return 3; echo \"0 is $0\"");
+        wrong.unless(r.output.contains("return") && r.output.contains("0 is") && r.output.ends_with("bash") && r.exit_code == 0, &shell, "k", format!("return: {:?}, exit {}", r.output, r.exit_code));
+        // An alias that breaks a line's syntax is seen only at that line: what
+        // is left isn't run, and that is said.
+        run("alias bad='echo ('");
+        let r = run("echo one\nbad\necho no");
+        let cut = r.output.starts_with("one\n") && r.output.ends_with("Cut short: a line of this command didn't parse, so the rest of it didn't run.");
+        wrong.unless(cut && r.exit_code != 0 && !r.output.lines().any(|l| l == "no"), &shell, "k", format!("an alias that breaks a line: {:?}, exit {}", r.output, r.exit_code));
+
+        // `exit`, and a failure under `set -e`, end the shell as they do when
+        // typed: the result has the exit code and says so, and the next
+        // command gets a new shell.
+        for (command, code) in [
+            ("echo bye; exit 4", 4),
+            ("echo bye; exit", 0),
+            ("set -e\necho bye; sh -c 'exit 5'; echo no", 5),
+            ("set -e; (echo bye; false; echo no); echo no", 1),
         ] {
-            let r = done(shell.run("k", "/tmp", command, quick, false).unwrap());
-            assert_eq!((r.output.as_str(), r.exit_code), (output, code), "{command:?}");
+            let r = run(command);
+            let ended = r.output.starts_with("bye") && r.output.ends_with(SHELL_ENDED) && !r.output.lines().any(|l| l == "no");
+            wrong.unless(ended && r.exit_code == code && r.ok == (code == 0), &shell, "k", format!("{command:?}: expected bye, the note and exit {code}; got {:?}, exit {}", r.output, r.exit_code));
+            let r = run("echo new; case $- in *e*) echo left;; esac");
+            wrong.unless(r.output == "new", &shell, "k", format!("after {command:?}: {:?}", r.output));
         }
-        let r = done(shell.run("k", "/tmp", "set -x; echo traced", quick, false).unwrap());
-        assert!(r.output.contains("traced"), "{:?}", r.output);
-        let r = done(shell.run("k", "/tmp", "echo quiet; set +x", quick, false).unwrap());
-        assert!(r.output.contains("+ echo quiet") && !r.output.contains("__octo_take"), "the shell's own steps show in a trace: {:?}", r.output);
-        let r = done(shell.run("k", "/tmp", "return 3; echo \"$0 ${BASH_SOURCE-none}\"", quick, false).unwrap());
-        assert!(r.output.contains("return") && r.output.contains("bash none") && r.exit_code == 0, "{:?}", r.output);
-        // `exit` ends the shell, as it does when typed: the result has its
-        // exit code and says so, and the next command gets a new shell.
-        for (command, code) in [("echo bye; exit 4", 4), ("echo bye; exit", 0)] {
-            let r = done(shell.run("k", "/tmp", command, quick, false).unwrap());
-            assert!(r.output.starts_with("bye") && r.output.ends_with(SHELL_ENDED), "{:?}", r.output);
-            assert_eq!((r.exit_code, r.ok), (code, code == 0), "{command:?}");
-        }
-        let r = done(shell.run("k", "/tmp", "echo new", quick, false).unwrap());
-        assert_eq!(r.output, "new");
-        assert_eq!(waiting(&dir), 0);
+        wrong.unless(waiting(&dir) == 0, &shell, "k", format!("{} commands left on disk", waiting(&dir)));
         shell.close("k");
+        wrong.none();
     }
 
     /// A command that reads the terminal gets what the person types, a job it
@@ -2877,10 +2985,11 @@ mod e2e {
 
         // A bash after 3.2 (macOS's) that stops a list the way 3.2 does.
         done(shell.run("j", "/tmp", "shopt -s compat32 2>/dev/null; true", quick, false).unwrap());
+        let mut wrong = Wrong(Vec::new());
         let stop = |command: &str| {
             let live = match shell.run("j", "/tmp", command, Duration::from_millis(400), true).unwrap() {
                 RunOutcome::Live(l) => l,
-                _ => panic!("expected sleep to promote"),
+                _ => panic!("expected {command:?} to promote"),
             };
             let said = Arc::new(StdMutex::new(String::new()));
             let exit = std::thread::scope(|s| {
@@ -2892,31 +3001,35 @@ mod e2e {
                 live.stream(move |x| to.lock().unwrap().push_str(x))
             });
             let said = said.lock().unwrap().clone();
-            assert_eq!(exit.exit_code, 130, "{command:?}: {said:?}");
-            assert!(!said.contains("after"), "Stop ends the whole command: {command:?}: {said:?}");
+            (exit.exit_code == 130 && !said.contains("after"), format!("Stop on {command:?}: exit {}, {said:?}", exit.exit_code))
         };
-        stop("sleep 60\necho after");
-        stop("sleep 60; echo after");
+        for command in ["sleep 60", "sleep 60\necho after", "sleep 60; echo after", "for i in 1 2; do sleep 60; done; echo after"] {
+            let (ok, what) = stop(command);
+            wrong.unless(ok, &shell, "j", what);
+            wrong.check(&shell, "j", "echo \"$? $OCTO_T8\"", "130 kept", 0);
+        }
         // The agent's own timeout ends it the same way.
         let r = cap(shell.run_capture("j", "/tmp", "echo before\nsleep 60\necho after", Duration::from_secs(1)).unwrap());
-        assert!(r.output.contains("before") && !r.output.contains("after\n") && r.output.contains("was interrupted"), "{:?}", r.output);
-        let r = done(shell.run("j", "/tmp", "echo \"next $OCTO_T8\"", quick, false).unwrap());
-        assert_eq!(r.output, "next kept", "the shell outlives a stop");
-        stop("set -e\nsleep 60\necho after");
+        let ok = r.output.contains("before") && !r.output.lines().any(|l| l == "after") && r.output.contains("was interrupted");
+        wrong.unless(ok, &shell, "j", format!("the timeout: {:?}", r.output));
+        wrong.check(&shell, "j", "echo \"next $OCTO_T8\"", "next kept", 0);
+        // Under `set -e` the shell may end with it: the next command runs.
+        let (ok, what) = stop("set -e\nsleep 60\necho after");
+        wrong.unless(ok, &shell, "j", what);
+        wrong.check(&shell, "j", "set +e; cd /usr", "", 0);
         // A promoted command that ends the shell: the next one gets a new
         // shell, where that one was.
-        done(shell.run("j", "/tmp", "set +e; cd /usr", quick, false).unwrap());
-        let live = match shell.run("j", "/tmp", "sleep 1; exit 3", Duration::from_millis(300), true).unwrap() {
-            RunOutcome::Live(l) => l,
+        match shell.run("j", "/tmp", "sleep 1; exit 3", Duration::from_millis(300), true).unwrap() {
+            RunOutcome::Live(live) => {
+                let exit = live.stream(|_| {});
+                wrong.unless(exit.exit_code == 3 && exit.full_output.ends_with(SHELL_ENDED), &shell, "j", format!("a promoted exit: {exit:?}"));
+            }
             _ => panic!("expected sleep to promote"),
-        };
-        let exit = live.stream(|_| {});
-        assert!(exit.exit_code == 3 && exit.full_output.ends_with(SHELL_ENDED), "{exit:?}");
-        let r = done(shell.run("j", "/tmp", "echo \"${OCTO_T8-new}\"; pwd", quick, false).unwrap());
-        assert_eq!(r.output, "new\n/usr");
-        let r = done(shell.run("j", "/tmp", "echo next", quick, false).unwrap());
-        assert_eq!((r.output.as_str(), waiting(&dir)), ("next", 0));
+        }
+        wrong.check(&shell, "j", "echo \"${OCTO_T8-new}\"; pwd", "new\n/usr", 0);
+        wrong.unless(waiting(&dir) == 0, &shell, "j", format!("{} commands left on disk", waiting(&dir)));
         shell.close("j");
+        wrong.none();
     }
 
     /// The strict shells and the process barrier (#1231, #1275) run a command
@@ -3298,10 +3411,13 @@ mod e2e {
         let bin = login_bin();
         let bin_path = bin.path().to_string_lossy().into_owned();
         let quick = Duration::from_secs(5);
-        let login = [("PATH", bin_path.as_str()), ("OCTO_1087_LOGIN_ONLY", "leaked")];
+        // Longer than a terminal's line (#1949), with characters bash reads.
+        let more: String = (0..60).map(|i| format!(":/opt/it's a tool/$HOME/version-{i:03}/libexec/with/a/long/path/bin")).collect();
+        let login_path = format!("{bin_path}{more}");
+        let login = [("PATH", login_path.as_str()), ("OCTO_1087_LOGIN_ONLY", "leaked")];
         with_login_shell_env(&login, || {
             let path = resolved_cli_path();
-            assert!(path.starts_with(&bin_path), "{path}");
+            assert!(path.starts_with(&login_path) && path.len() > 3 * 1024, "{path}");
             {
                 let shell = shell_on(&d.sock);
                 let r = done(shell.run("lp", "/tmp", "printf '%s' \"$PATH\"", quick, true).unwrap());
