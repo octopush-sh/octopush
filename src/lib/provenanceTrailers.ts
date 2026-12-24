@@ -60,19 +60,23 @@ export function isAfter(at: string | null | undefined, since: number | null): bo
  *  review stage has none and names nobody. With `since`, a stage that
  *  finished before it (its work is in that commit) names nobody either, but
  *  its snapshot is still the one the next stage is compared with. A file that
- *  left the diff (committed, or put back) isn't counted. */
+ *  left the diff (committed, or put back) isn't counted. What changed while
+ *  stages worked side by side (#1944) can't be told apart, so it names each. */
 export function stageWriters(stages: RunStage[], roles: Pick<Role, "key" | "environment">[], since: number | null = null): Writer[] {
   const out: Writer[] = [];
+  const ships = (s: RunStage) => roles.find((r) => r.key === s.role)?.environment === "action";
   let prev = new Map<string, string>();
   for (const stage of [...stages].sort((a, b) => a.position - b.position)) {
     if (stage.diffSnapshot == null) continue;
     const cur = diffSections(stage.diffSnapshot);
-    const action = roles.find((r) => r.key === stage.role)?.environment === "action";
     const before = prev;
     const files = [...cur.keys()].filter((p) => before.get(p) !== cur.get(p));
-    if (!action && files.length > 0 && isAfter(stage.finishedAt ?? stage.startedAt, since)) {
-      const model = stageModel(stage);
-      out.push({ model, tool: stageTool(stage, model), files });
+    if (!ships(stage) && files.length > 0 && isAfter(stage.finishedAt ?? stage.startedAt, since)) {
+      const beside = (stage.coWriters ?? []).filter((c) => c.beside).map((c) => c.stageId);
+      for (const s of [stage, ...stages.filter((o) => beside.includes(o.id) && !ships(o))]) {
+        const model = stageModel(s);
+        out.push({ model, tool: stageTool(s, model), files });
+      }
     }
     prev = cur;
   }

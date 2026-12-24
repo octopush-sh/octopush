@@ -10,6 +10,7 @@ import { ipc, type Role, type RunDetail, type StageEvidence, type StageIteration
 import { DEFAULT_TRAILER_FORMAT, RUNS_READ, diffSections, stageModel } from "./provenanceTrailers";
 import { diffPaths } from "./prDraft";
 import { providerOf } from "./firstBuild";
+import { besideNames } from "./coWriters";
 
 /** One stage attempt that changed a file. `stage` is null when only a
  *  commit's trailer named the model. */
@@ -22,6 +23,9 @@ export interface StageTouch {
   task: string | null;
   /** The commit the trailer came from (short sha); null from a snapshot. */
   commit: string | null;
+  /** The stages writing in the same worktree meanwhile (#1944): the change
+   *  may be theirs. */
+  beside?: string | null;
 }
 
 /** Who changed a file: the last stage, and every distinct stage before it. */
@@ -45,6 +49,7 @@ export interface Snapshot {
   action: boolean;
   /** The checks the attempt ran (#1483): a stage's latest attempt only. */
   evidence?: StageEvidence | null;
+  beside?: string | null;
 }
 
 /** The snapshots of one run: each archived attempt's, then the live row's
@@ -64,11 +69,11 @@ export function runSnapshots(
     for (const it of past) {
       const at = Date.parse(it.createdAt);
       if (it.diffSnapshot == null || !Number.isFinite(at)) continue;
-      out.push({ stage: name, model: it.agentModel, loop: it.iteration, task, position: stage.position, at, diff: it.diffSnapshot, action });
+      out.push({ stage: name, model: it.agentModel, loop: it.iteration, task, position: stage.position, at, diff: it.diffSnapshot, action, beside: besideNames(it) });
     }
     const at = Date.parse(stage.finishedAt ?? stage.startedAt ?? "");
     if (stage.diffSnapshot == null || stage.status === "pending" || !Number.isFinite(at)) continue;
-    out.push({ stage: name, model: stageModel(stage), loop: past.length + 1, task, position: stage.position, at, diff: stage.diffSnapshot, action, evidence: stage.evidence });
+    out.push({ stage: name, model: stageModel(stage), loop: past.length + 1, task, position: stage.position, at, diff: stage.diffSnapshot, action, evidence: stage.evidence, beside: besideNames(stage) });
   }
   return out;
 }
@@ -76,14 +81,14 @@ export function runSnapshots(
 /** The stage attempt that last changed the diff, with what it ran (#1483):
  *  the newest snapshot that differs from the one before. null when that
  *  attempt has no evidence (an archived attempt, or it ran and claimed none). */
-export function lastTouchEvidence(snapshots: Snapshot[]): { stage: string; evidence: StageEvidence } | null {
+export function lastTouchEvidence(snapshots: Snapshot[]): { stage: string; evidence: StageEvidence; beside?: string | null } | null {
   let prev = "";
   let last: Snapshot | null = null;
   for (const s of [...snapshots].sort((a, b) => a.at - b.at || a.position - b.position)) {
     if (!s.action && s.diff.trim() !== "" && s.diff !== prev) last = s;
     prev = s.diff;
   }
-  return last?.evidence ? { stage: last.stage, evidence: last.evidence } : null;
+  return last?.evidence ? { stage: last.stage, evidence: last.evidence, ...(last.beside ? { beside: last.beside } : {}) } : null;
 }
 
 /** Each file's stages, from snapshots of any number of runs: in the order
@@ -100,7 +105,7 @@ export function attributeSnapshots(snapshots: Snapshot[]): Map<string, FileAttri
         const had = out.get(path);
         const earlier = had ? [...had.earlier, had.last.stage ?? had.last.model].filter((n) => n !== s.stage) : [];
         out.set(path, {
-          last: { stage: s.stage, model: s.model, loop: s.loop, task: s.task, commit: null },
+          last: { stage: s.stage, model: s.model, loop: s.loop, task: s.task, commit: null, ...(s.beside ? { beside: s.beside } : {}) },
           earlier: [...new Set(earlier)],
         });
       }
@@ -172,7 +177,7 @@ export interface CrewAttribution {
   trailers: Record<string, FileAttribution>;
   crew: boolean;
   /** What the stage that last changed the diff ran ([`lastTouchEvidence`]). */
-  lastTouch?: { stage: string; evidence: StageEvidence } | null;
+  lastTouch?: { stage: string; evidence: StageEvidence; beside?: string | null } | null;
 }
 
 /** How many commits since the base are read for their trailers. */
@@ -232,9 +237,10 @@ export function changedByKey(a: FileAttribution | null): string {
  *  `· also plan` for the stages before it. */
 export function changedByLine(a: FileAttribution | null): string {
   if (!a) return "changed outside the crew";
-  const { stage, model, loop } = a.last;
+  const { stage, model, loop, beside } = a.last;
   const parts = stage ? [stage, model] : [model, "from its commit's trailer"];
   if (loop > 1) parts.push(`loop ${loop}`);
+  if (beside) parts.push(`side by side with ${beside}`);
   if (a.earlier.length > 0) parts.push(`also ${a.earlier.join(", ")}`);
   return parts.join(" · ");
 }
@@ -242,11 +248,12 @@ export function changedByLine(a: FileAttribution | null): string {
 /** The meta line's tooltip: the same in sentences, with the vendor. */
 export function changedByTitle(a: FileAttribution | null): string {
   if (!a) return "No crew stage changed this file since its run: a person, or something outside the crew, did.";
-  const { stage, model, loop, task, commit } = a.last;
+  const { stage, model, loop, task, commit, beside } = a.last;
   const vendor = providerOf(model);
   const on = vendor === "the model's provider" ? model : `${model} (${vendor})`;
-  const head = stage
+  const said = stage
     ? `Last changed by the ${stage} stage on ${on}${loop > 1 ? `, loop ${loop}` : ""}${task ? `, in the run “${task}”` : ""}.`
     : `Last changed on ${on}, as the provenance trailer of commit ${commit} says. This Mac has no stage record of it.`;
+  const head = beside ? `${said} ${beside} worked in the same worktree at the same time, so the change may come from there.` : said;
   return a.earlier.length > 0 ? `${head} Before it: ${a.earlier.join(", ")}.` : head;
 }

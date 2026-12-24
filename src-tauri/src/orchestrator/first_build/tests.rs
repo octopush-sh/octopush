@@ -680,6 +680,8 @@ impl AgentRunner for Scripted {
         if !ctx.ships_nothing || ctx.mcp.is_some() || !ctx.peers.is_empty() {
             self.unconfined.store(true, Ordering::Relaxed);
         }
+        // As a real runner does: what the test does meanwhile gets its turn.
+        tokio::task::yield_now().await;
         Ok((self.behaviour)(stage, n))
     }
 }
@@ -997,6 +999,23 @@ async fn stop_while_the_boundary_is_proven_starts_no_stage() {
     d.orch.stop_while_proving_for_test(false);
     assert_eq!(d.orch.resolve_checkpoint(&d.run, CheckpointAction::Approve).await.unwrap(), RunStatus::Paused);
     assert_eq!(d.statuses(), ["done", "done", "done", "done", "awaiting_checkpoint"]);
+}
+
+/// Stop after the boundary was proven, as a stage uses up its turns (#1955):
+/// it reaches the drive, and the posture doesn't resume the stage by itself.
+#[tokio::test]
+async fn stop_as_a_stage_uses_up_its_turns_leaves_it_to_the_director() {
+    let out_of_turns = || outcome(StageStatus::Failed, "", None, Some(crate::orchestrator::runner::unfinished_stage_error(false, 25)));
+    let d = first_build(2.0, proof(true), Box::new(move |_, _| out_of_turns()));
+    let stop = async {
+        while d.runner_runs.runs.lock().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        d.orch.stop_current_stage(&d.run).unwrap();
+    };
+    let (status, ()) = tokio::join!(d.orch.run_to_pause(&d.run), stop);
+    assert_eq!((status.unwrap(), d.runner_runs.runs.lock().len()), (RunStatus::Paused, 1));
+    assert_eq!((d.stage(0).status.as_str(), d.tally().auto_decisions), ("failed", 0));
 }
 
 #[cfg(unix)]

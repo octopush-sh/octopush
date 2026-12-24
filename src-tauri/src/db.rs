@@ -134,6 +134,16 @@ fn parse_mcp_servers(raw: Option<String>) -> Vec<String> {
     raw.and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok()).unwrap_or_default()
 }
 
+/// A pipeline stage's `parallel_safe` as read back (#1944): off once its role
+/// became an Action one, which never shares the worktree, so a crew saved
+/// before the role changed still loads, saves, exports and syncs.
+const PARALLEL_SAFE_SQL: &str = "(parallel_safe != 0 AND NOT EXISTS (SELECT 1 FROM roles r WHERE r.key = pipeline_stages.role AND r.environment = 'action'))";
+
+fn parse_co_writers(raw: Option<String>) -> Vec<crate::orchestrator::parallel::CoWriter> {
+    raw.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()
+}
+
+
 /// A stage's MCP server names as stored: trimmed, sorted, each once; NULL
 /// when there are none.
 fn mcp_servers_to_json(servers: &[String]) -> Option<String> {
@@ -919,6 +929,18 @@ impl Db {
         // created (JSON object name → config; `pin_run_mcp_servers`). NULL ⇒
         // nothing pinned, so the stage starts no server.
         add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN mcp_pinned TEXT")?;
+        // #1944: the crew's author says that what the stage writes doesn't
+        // clash with its siblings, so it may run beside another writer. 0 for
+        // every stage saved before it: they run as they did.
+        add_column_if_missing(&self.conn, "ALTER TABLE pipeline_stages ADD COLUMN parallel_safe INTEGER NOT NULL DEFAULT 0")?;
+        add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN parallel_safe INTEGER NOT NULL DEFAULT 0")?;
+        // #1944: the other stages that could write in the worktree since this
+        // stage's attempt began (JSON `parallel::CoWriter[]`, `[]` for none),
+        // and the same for an archived attempt. NULL ⇒ a stage that hasn't
+        // started since its last reset, or a row from before this: a halted
+        // one then goes by the stages' times (`parallel::by_time`).
+        add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN co_writers TEXT")?;
+        add_column_if_missing(&self.conn, "ALTER TABLE stage_iterations ADD COLUMN co_writers TEXT")?;
         // The Routine that dispatched the run, stamped once at dispatch and
         // kept after the Routine fires again or is deleted. NULL ⇒ not a
         // Routine's run.
@@ -6800,16 +6822,17 @@ impl Db {
     }
 
     pub fn get_pipeline_stages(&self, pipeline_id: &str) -> AppResult<Vec<PipelineStageRow>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT id, pipeline_id, position, role, agent_model, substrate, checkpoint,
                     loop_target_position, loop_max_iterations, loop_mode, max_iterations,
                     pos_x, pos_y, parents, tools, custom_name, instructions, effort,
-                    escalate_model, escalate_effort, mcp_servers
+                    escalate_model, escalate_effort, mcp_servers, {PARALLEL_SAFE_SQL}
              FROM pipeline_stages WHERE pipeline_id = ?1 ORDER BY position",
-        )?;
+        ))?;
         let rows = stmt.query_map(params![pipeline_id], |r| {
             Ok(PipelineStageRow {
                 mcp_servers: parse_mcp_servers(r.get(20)?),
+                parallel_safe: r.get(21)?,
                 id: r.get(0)?,
                 pipeline_id: r.get(1)?,
                 position: r.get(2)?,
@@ -7298,8 +7321,8 @@ impl Db {
                     (id, pipeline_id, position, role, agent_model, substrate, checkpoint,
                      loop_target_position, loop_max_iterations, loop_mode, max_iterations,
                      pos_x, pos_y, parents, tools, custom_name, instructions, effort,
-                     escalate_model, escalate_effort, mcp_servers)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
+                     escalate_model, escalate_effort, mcp_servers, parallel_safe)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
                 params![Uuid::new_v4().to_string(), saved_id, i as i64, s.role, s.agent_model,
                         s.substrate, s.checkpoint as i64,
                         s.loop_target_position, s.loop_max_iterations, s.loop_mode,
@@ -7308,7 +7331,7 @@ impl Db {
                         s.effort.as_ref().map(|e| e.as_str()),
                         s.escalate_model.as_deref().map(str::trim).filter(|t| !t.is_empty()),
                         s.escalate_effort.as_ref().map(|e| e.as_str()),
-                        mcp_servers_to_json(&s.mcp_servers)],
+                        mcp_servers_to_json(&s.mcp_servers), s.parallel_safe],
             )?;
         }
         tx.commit()?;
@@ -7526,8 +7549,8 @@ impl Db {
                     (id, run_id, position, role, agent_model, substrate, checkpoint, status,
                      loop_target_position, loop_max_iterations, loop_mode, max_iterations,
                      parents, tools, custom_name, instructions, effort,
-                     escalate_model, escalate_effort, mcp_servers)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,'pending',?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+                     escalate_model, escalate_effort, mcp_servers, parallel_safe)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,'pending',?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
                 params![sid, id, s.position, s.role, model, substrate, s.checkpoint as i64,
                         s.loop_target_position, s.loop_max_iterations, s.loop_mode,
                         s.max_iterations,
@@ -7535,7 +7558,7 @@ impl Db {
                         s.effort.as_ref().map(|e| e.as_str()),
                         s.escalate_model.as_deref(),
                         s.escalate_effort.as_ref().map(|e| e.as_str()),
-                        mcp_servers_to_json(&s.mcp_servers)],
+                        mcp_servers_to_json(&s.mcp_servers), s.parallel_safe],
             )?;
         }
         Ok(id)
@@ -7973,18 +7996,19 @@ impl Db {
     /// A pipeline's stages re-expressed as the builder's [`StageDraft`] shape —
     /// the exact input `save_pipeline` consumes, so sync round-trips losslessly.
     pub fn pipeline_stage_drafts(&self, pipeline_id: &str) -> AppResult<Vec<StageDraft>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT role, agent_model, substrate, checkpoint, loop_target_position,
                     loop_max_iterations, loop_mode, max_iterations, pos_x, pos_y,
                     parents, tools, custom_name, instructions, effort,
-                    escalate_model, escalate_effort, mcp_servers
+                    escalate_model, escalate_effort, mcp_servers, {PARALLEL_SAFE_SQL}
              FROM pipeline_stages WHERE pipeline_id = ?1 ORDER BY position",
-        )?;
+        ))?;
         let rows = stmt.query_map(params![pipeline_id], |r| {
             let parents_json: Option<String> = r.get(10)?;
             let tools_json: Option<String> = r.get(11)?;
             Ok(StageDraft {
                 mcp_servers: parse_mcp_servers(r.get(17)?),
+                parallel_safe: r.get(18)?,
                 role: r.get(0)?,
                 agent_model: r.get(1)?,
                 substrate: r.get(2)?,
@@ -8044,16 +8068,13 @@ impl Db {
             _ => {}
         }
         // A pipeline saved before the loop cap may arrive with a larger count:
-        // clamp it rather than skip the item forever.
-        let stages: Vec<StageDraft> = sp
-            .stages
-            .iter()
-            .cloned()
-            .map(|mut st| {
-                st.loop_max_iterations = clamp_loop_iterations(st.loop_max_iterations);
-                st
-            })
-            .collect();
+        // clamp it rather than skip the item forever. The same for a stage
+        // marked parallel-safe whose role is an Action one on this Mac.
+        let mut stages: Vec<StageDraft> = sp.stages.to_vec();
+        for st in &mut stages {
+            st.loop_max_iterations = clamp_loop_iterations(st.loop_max_iterations);
+            st.parallel_safe &= !self.get_role(&st.role)?.is_some_and(|r| r.ships());
+        }
         self.validate_pipeline_stages(&stages)?;
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
@@ -8072,8 +8093,8 @@ impl Db {
                     (id, pipeline_id, position, role, agent_model, substrate, checkpoint,
                      loop_target_position, loop_max_iterations, loop_mode, max_iterations,
                      pos_x, pos_y, parents, tools, custom_name, instructions, effort,
-                     escalate_model, escalate_effort, mcp_servers)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
+                     escalate_model, escalate_effort, mcp_servers, parallel_safe)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
                 params![Uuid::new_v4().to_string(), sp.id, i as i64, st.role, st.agent_model,
                         st.substrate, st.checkpoint as i64,
                         st.loop_target_position, st.loop_max_iterations, st.loop_mode,
@@ -8085,7 +8106,7 @@ impl Db {
                         // policy that escalates to an empty model id.
                         st.escalate_model.as_deref().map(str::trim).filter(|t| !t.is_empty()),
                         st.escalate_effort.as_ref().map(|e| e.as_str()),
-                        mcp_servers_to_json(&st.mcp_servers)],
+                        mcp_servers_to_json(&st.mcp_servers), st.parallel_safe],
             )?;
         }
         tx.commit()?;
@@ -8168,11 +8189,13 @@ impl Db {
                     loop_target_position, loop_max_iterations, loop_mode, loop_iterations, diff_snapshot,
                     max_iterations, parents, tools, custom_name, instructions,
                     session_id, resume_pending, baseline_commit, effort, blocked_questions,
-                    escalate_model, escalate_effort, escalated, blocked_transcript, secret_hold
+                    escalate_model, escalate_effort, escalated, blocked_transcript, secret_hold,
+                    parallel_safe, co_writers
              FROM run_stages WHERE run_id = ?1 ORDER BY position",
         )?;
         let rows = stmt.query_map(params![run_id], |r| {
-            Ok(RunStageRow {
+            let co_writers: Option<String> = r.get(37)?;
+            Ok((co_writers.is_some(), RunStageRow {
                 id: r.get(0)?,
                 run_id: r.get(1)?,
                 position: r.get(2)?,
@@ -8211,9 +8234,18 @@ impl Db {
                 secret_hold: r
                     .get::<_, Option<String>>(35)?
                     .and_then(|j| serde_json::from_str(&j).ok()),
-            })
+                parallel_safe: r.get(36)?,
+                co_writers: parse_co_writers(co_writers),
+            }))
         })?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        let (recorded, mut stages): (Vec<bool>, Vec<RunStageRow>) = rows.collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
+        // Only a stage waiting for a decision can be discarded.
+        for i in 0..stages.len() {
+            if !recorded[i] && matches!(stages[i].status.as_str(), "failed" | "awaiting_checkpoint") {
+                stages[i].co_writers = crate::orchestrator::parallel::by_time(self, &stages, &stages[i]);
+            }
+        }
+        Ok(stages)
     }
 
     pub fn set_run_status(&self, run_id: &str, status: &str, finished: bool) -> AppResult<()> {
@@ -9634,14 +9666,6 @@ impl Db {
         Ok(())
     }
 
-    /// Reset a stage to pending (for re-run), optionally overriding its model and
-    /// recording reviewer feedback. Clears the prior artifact/error/finish time,
-    /// and any `blocked_questions` — a re-run never carries a stale escape-valve
-    /// block, whatever path (reject / answer / loop-back / re-run) triggered it.
-    /// NOTE: `session_id`, `resume_pending`, and `baseline_commit` are intentionally
-    /// preserved — the UPDATE below does not list them. `resume_pending` is cleared
-    /// separately by the Resume action handler after it sets it, and `session_id` /
-    /// `baseline_commit` carry forward for the next run's `--resume` / Discard path.
     /// Replace a stage's pending re-run feedback in place (no reset). Used by
     /// the same-batch loop-back merge: a sibling review appends its findings
     /// to a target another review already reset.
@@ -9653,6 +9677,17 @@ impl Db {
         Ok(())
     }
 
+    /// Reset a stage to pending (for re-run), optionally overriding its model and
+    /// recording reviewer feedback. Clears the prior artifact/error/finish time,
+    /// and any `blocked_questions` — a re-run never carries a stale escape-valve
+    /// block, whatever path (reject / answer / loop-back / re-run) triggered it.
+    /// `baseline_commit` and `co_writers` go together (#1944): if the next
+    /// attempt is cut off before it takes its own baseline, there is none to
+    /// go back to, rather than one from before a sibling's work.
+    /// NOTE: `session_id` and `resume_pending` are intentionally preserved — the
+    /// UPDATE below does not list them. `resume_pending` is cleared separately by
+    /// the Resume action handler after it sets it, and `session_id` carries
+    /// forward for the next run's `--resume`.
     pub fn reset_run_stage(
         &self,
         stage_id: &str,
@@ -9675,6 +9710,7 @@ impl Db {
              SET status = 'pending', artifact = NULL, error = NULL,
                  started_at = NULL, finished_at = NULL, diff_snapshot = NULL,
                  blocked_questions = NULL, secret_hold = NULL, ran_model = NULL, inference_geo = NULL, refused_calls = 0, evidence = NULL,
+                 baseline_commit = NULL, co_writers = NULL,
                  context_tokens = NULL, context_window = NULL, context_compact_at = NULL,
                  input_tokens = 0, output_tokens = 0, cost_usd = 0, feedback = ?2, resume_feedback = NULL
              WHERE id = ?1",
@@ -10248,6 +10284,14 @@ impl Db {
         Ok(())
     }
 
+    /// Record which other stages could write in the worktree since this
+    /// stage's attempt began (#1944); none is recorded too.
+    pub fn set_stage_co_writers(&self, stage_id: &str, co: &[crate::orchestrator::parallel::CoWriter]) -> AppResult<()> {
+        self.conn
+            .execute("UPDATE run_stages SET co_writers = ?2 WHERE id = ?1", params![stage_id, serde_json::to_string(co)?])?;
+        Ok(())
+    }
+
     /// Append one `run://log` entry (JSON) to a stage's persisted journal.
     pub fn append_stage_log(&self, run_id: &str, stage_id: &str, entry_json: &str) -> AppResult<()> {
         self.conn.execute(
@@ -10366,8 +10410,8 @@ impl Db {
         self.conn.execute(
             "INSERT INTO stage_iterations
                 (id, run_id, stage_id, iteration, role, agent_model, status, artifact, error,
-                 cost_usd, input_tokens, output_tokens, closing_feedback, created_at, diff_snapshot)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                 cost_usd, input_tokens, output_tokens, closing_feedback, created_at, diff_snapshot, co_writers)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
             params![
                 id,
                 stage.run_id,
@@ -10383,17 +10427,26 @@ impl Db {
                 stage.output_tokens,
                 closing_feedback,
                 now,
-                stage.diff_snapshot
+                stage.diff_snapshot,
+                serde_json::to_string(&stage.co_writers)?
             ],
         )?;
         Ok(())
     }
 
     /// All archived attempts for a stage, oldest first.
+    /// When a stage's latest attempt was archived, if any was.
+    pub(crate) fn last_attempt_archived_at(&self, stage_id: &str) -> Option<String> {
+        self.conn
+            .query_row("SELECT MAX(created_at) FROM stage_iterations WHERE stage_id = ?1", params![stage_id], |r| r.get(0))
+            .ok()
+            .flatten()
+    }
+
     pub fn list_stage_iterations(&self, stage_id: &str) -> AppResult<Vec<StageIterationRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, run_id, stage_id, iteration, role, agent_model, status, artifact, error,
-                    cost_usd, input_tokens, output_tokens, closing_feedback, created_at, diff_snapshot
+                    cost_usd, input_tokens, output_tokens, closing_feedback, created_at, diff_snapshot, co_writers
              FROM stage_iterations WHERE stage_id = ?1 ORDER BY iteration",
         )?;
         let rows = stmt.query_map(params![stage_id], |r| {
@@ -10413,6 +10466,7 @@ impl Db {
                 closing_feedback: r.get(12)?,
                 created_at: r.get(13)?,
                 diff_snapshot: r.get(14)?,
+                co_writers: parse_co_writers(r.get(15)?),
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -11203,6 +11257,12 @@ pub struct StageDraft {
     /// before it read and write as they did.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_servers: Vec<String>,
+    /// The author says that what this stage writes doesn't clash with its
+    /// siblings, so it may run at the same time as another writer (#1944).
+    /// Refused on an Action role. Omitted from the JSON when off, so payloads
+    /// from before it read and write as they did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub parallel_safe: bool,
 }
 
 fn default_max_iterations() -> i64 {
@@ -11339,6 +11399,12 @@ fn stage_issue(
             }
         }
     }
+    if s.parallel_safe && role.ships() {
+        return Ok(Some(format!(
+            "stage {} can't run side by side with other writers: its role commits or ships, so it would sweep up their half-done work",
+            i + 1
+        )));
+    }
     // Tool allowlist, when set, must be a non-empty subset of the known
     // workspace tools — an empty list would leave the agent unable to act.
     if let Some(tools) = &s.tools {
@@ -11464,6 +11530,8 @@ pub struct PipelineStageRow {
     pub escalate_effort: Option<crate::providers::Effort>,
     /// The MCP servers an API stage may use; empty ⇒ none (#1134).
     pub mcp_servers: Vec<String>,
+    /// See [`StageDraft::parallel_safe`].
+    pub parallel_safe: bool,
 }
 
 /// One approved project MCP server (#1245), as Settings lists it.
@@ -11809,6 +11877,11 @@ pub struct RunStageRow {
     /// found (file, line, kind — never a value) and whether the director
     /// approved proceeding. Unparseable ⇒ `None`.
     pub secret_hold: Option<crate::secret_scan::SecretHold>,
+    /// [`StageDraft::parallel_safe`], copied from the template.
+    pub parallel_safe: bool,
+    /// The other stages that could write in the worktree while this attempt
+    /// ran, or since (#1944): what a Discard would take with it.
+    pub co_writers: Vec<crate::orchestrator::parallel::CoWriter>,
 }
 
 /// Serialize a stored JSON string as its parsed value (or `null`) so a
@@ -11849,6 +11922,8 @@ pub struct StageIterationRow {
     /// The worktree diff as THIS attempt saw it (copied from the stage row at
     /// archive time); None for attempts archived before snapshots existed.
     pub diff_snapshot: Option<String>,
+    /// [`RunStageRow::co_writers`] of the attempt.
+    pub co_writers: Vec<crate::orchestrator::parallel::CoWriter>,
 }
 
 fn row_to_session(row: &rusqlite::Row) -> AppResult<Session> {

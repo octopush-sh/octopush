@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use octopush_lib::db::Db;
+use octopush_lib::error::AppResult;
 use octopush_lib::notify_elsewhere;
 use octopush_lib::orchestrator::events::EventSink;
 use octopush_lib::orchestrator::types::RunStatus;
@@ -78,34 +79,13 @@ async fn main() {
         }
     };
 
-    // Prove the claim. `Ok(false)` = a newer reserve superseded this nonce →
-    // yield silently, the successor owns the run. `Err` = a transient DB
-    // error (e.g. SQLITE_BUSY racing the app's reserve write): retry a few
-    // times before giving up, because a silent yield here would strand the
-    // lease `reserve` just wrote for the full freshness window (~45s) with no
-    // in-process fallback (the spawning command already returned Ok). If the
-    // DB stays unreachable, best-effort clear the lease so recovery doesn't
-    // wait out that window, then exit non-zero.
-    let pid = std::process::id() as i64;
-    let mut confirmed = false;
-    for attempt in 0..5 {
-        match db.lock().confirm_worker_lease(&args.run_id, &args.nonce, pid) {
-            Ok(true) => {
-                confirmed = true;
-                break;
-            }
-            Ok(false) => std::process::exit(0), // superseded — not our run
-            Err(_) if attempt < 4 => {}          // transient — retry
-            Err(e) => {
-                eprintln!("octopush-run-worker: could not confirm lease: {e}");
-                let _ = db.lock().clear_worker_lease(&args.run_id, &args.nonce);
-                std::process::exit(1);
-            }
+    match confirm_lease(&db, &args.run_id, &args.nonce) {
+        Ok(true) => {}
+        Ok(false) => std::process::exit(0), // superseded — not our run
+        Err(e) => {
+            eprintln!("octopush-run-worker: could not confirm lease: {e}");
+            std::process::exit(1);
         }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    if !confirmed {
-        std::process::exit(1);
     }
 
     let orch = Arc::new(Orchestrator::new_headless(
@@ -194,6 +174,35 @@ async fn main() {
     }
 }
 
+// In this file, never read the database in the head of a `match`, an `if let`
+// or a chain of closures that locks it again: the guard lives until the end of
+// that statement and the lock isn't reentrant, so the worker would hang with
+// its CLI still running. Bind the result first.
+
+/// Prove the claim. `Ok(false)` = a newer reserve superseded this nonce →
+/// yield silently, the successor owns the run. `Err` = a transient DB error
+/// (e.g. SQLITE_BUSY racing the app's reserve write), after a few retries: a
+/// silent yield here would strand the lease `reserve` just wrote for the full
+/// freshness window (~45s) with no in-process fallback (the spawning command
+/// already returned Ok), so the lease is cleared, best-effort, and the caller
+/// exits non-zero.
+fn confirm_lease(db: &Arc<Mutex<Db>>, run_id: &str, nonce: &str) -> AppResult<bool> {
+    let pid = std::process::id() as i64;
+    let mut attempt = 1;
+    loop {
+        let confirmed = db.lock().confirm_worker_lease(run_id, nonce, pid);
+        match confirmed {
+            Err(_) if attempt < 5 => attempt += 1,
+            Err(e) => {
+                let _ = db.lock().clear_worker_lease(run_id, nonce);
+                return Err(e);
+            }
+            ours => return ours,
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 /// Taking the worker lease back after a plan wait.
 #[derive(Debug, PartialEq, Eq)]
 enum Lease {
@@ -209,11 +218,12 @@ enum Lease {
 async fn retake_lease(db: &Arc<Mutex<Db>>, run_id: &str, nonce: &str) -> Lease {
     let pid = std::process::id() as i64;
     for attempt in 1..=LEASE_RETRIES {
-        let step = db
-            .lock()
-            .reserve_worker_lease(run_id, nonce)
-            .and_then(|ok| if ok { db.lock().confirm_worker_lease(run_id, nonce, pid) } else { Ok(false) });
-        match step {
+        let reserved = db.lock().reserve_worker_lease(run_id, nonce);
+        let taken = match reserved {
+            Ok(true) => db.lock().confirm_worker_lease(run_id, nonce, pid),
+            refused => refused,
+        };
+        match taken {
             Ok(true) => return Lease::Ours,
             Ok(false) => return Lease::Theirs,
             Err(e) => {
@@ -280,7 +290,8 @@ async fn wait_for_plan_reset(db: &Arc<Mutex<Db>>, orch: &Arc<Orchestrator>, run_
         (*errors <= MAX_DB_RETRIES).then(|| db_backoff(*errors))
     }
     loop {
-        let run = match db.lock().get_run(run_id) {
+        let read = db.lock().get_run(run_id);
+        let run = match read {
             Ok(Some(r)) => r,
             Ok(None) => return WaitEnd::Gone,
             Err(e) => match on_error(&mut errors, &e) {
@@ -342,7 +353,8 @@ fn spawn_heartbeat(
                 let _ = orch.stop_current_stage(&run_id);
                 return;
             }
-            match db.lock().read_worker_controls(&run_id) {
+            let controls = db.lock().read_worker_controls(&run_id);
+            match controls {
                 Ok(Some((status, stop, pause))) => {
                     if status == "aborted" || stop {
                         let _ = orch.stop_current_stage(&run_id);
@@ -434,6 +446,192 @@ fn notify_native(_title: &str, _body: &str) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use octopush_lib::orchestrator::runner::{AgentRunner, StageContext};
+    use octopush_lib::orchestrator::types::{ArtifactKind, StageArtifact, StageInput, StageOutcome, StageSpec, StageStatus};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::OnceLock;
+
+    /// Runs `f` on a thread of its own for at most `secs`: a lock taken twice
+    /// never comes back, and that has to fail the test, not hang it.
+    fn within<R: Send + 'static>(secs: u64, f: impl FnOnce() -> R + Send + 'static) -> R {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(f()));
+        rx.recv_timeout(Duration::from_secs(secs)).expect("the worker hung (or the check above failed)")
+    }
+
+    fn block_on<R>(f: impl std::future::Future<Output = R>) -> R {
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(f)
+    }
+
+    /// A run of two stages leased to the worker `nonce`, in a store of its
+    /// own. The library this links is the real one: a home of the tests' own
+    /// keeps it off the settings, and so off the webhook, of whoever runs them.
+    fn leased_run() -> (tempfile::TempDir, Arc<Mutex<Db>>, String) {
+        static HOME: OnceLock<tempfile::TempDir> = OnceLock::new();
+        HOME.get_or_init(|| {
+            let home = tempfile::tempdir().unwrap();
+            std::env::set_var("HOME", home.path());
+            home
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("o.db")).unwrap();
+        db.insert_project("p1", "P", "/tmp/p").unwrap();
+        db.insert_workspace("w1", "p1", "W", "", "main", Some(&dir.path().to_string_lossy()), "", None).unwrap();
+        let stage = |parents: &[i64]| {
+            serde_json::from_value(serde_json::json!({
+                "role": "implement", "agentModel": "m", "substrate": "api", "checkpoint": false,
+                "loopTargetPosition": null, "loopMaxIterations": 0, "loopMode": null, "parents": parents,
+            }))
+            .unwrap()
+        };
+        let pipeline = db.save_pipeline(None, "P", "d", &[stage(&[]), stage(&[0])]).unwrap();
+        let run = db.create_run("w1", &pipeline, "t", None, None, &[]).unwrap();
+        assert!(db.reserve_worker_lease(&run, "nonce").unwrap());
+        (dir, Arc::new(Mutex::new(db)), run)
+    }
+
+    /// Works until it is stopped or told to finish.
+    struct Patient {
+        started: Arc<AtomicUsize>,
+        finish: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentRunner for Patient {
+        async fn run(&self, _: &StageSpec, _: &StageInput, ctx: &StageContext) -> AppResult<StageOutcome> {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            while !ctx.cancel.load(Ordering::SeqCst) && !self.finish.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let stopped = ctx.cancel.load(Ordering::SeqCst);
+            Ok(StageOutcome {
+                artifact: StageArtifact { kind: ArtifactKind::Note, text: "work".into(), payload: None, refs_worktree: false },
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                cost_usd: 0.0,
+                status: if stopped { StageStatus::Failed } else { StageStatus::Done },
+                tool_calls: vec![],
+                error: stopped.then(|| "stopped".into()),
+                verdict: None,
+                session_id: None,
+                blocked: None,
+                blocked_transcript: None,
+                cli: Default::default(),
+                peer_spend: vec![],
+            })
+        }
+    }
+
+    /// Drives a leased run under the real heartbeat, writing each of `asks`
+    /// on its row, as the app does, while the first stage works. Returns how
+    /// the drive ended, the stages' states and how many of them started.
+    fn driven(asks: &'static [fn(&Db, &str)]) -> (RunStatus, Vec<String>, usize) {
+        within(20, move || {
+            let (_dir, db, run) = leased_run();
+            let (started, finish) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+            let runner = Patient { started: Arc::clone(&started), finish: Arc::clone(&finish) };
+            let orch = Arc::new(Orchestrator::new_with_runner(Arc::clone(&db), Arc::new(NullSink), Box::new(runner)));
+            block_on(async {
+                let drive = tokio::spawn({
+                    let (orch, run) = (Arc::clone(&orch), run.clone());
+                    async move { orch.drive_segment(&run, false).await.unwrap() }
+                });
+                let beat = spawn_heartbeat(Arc::clone(&db), orch, run.clone(), "nonce".into());
+                while started.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                for ask in asks {
+                    ask(&db.lock(), &run);
+                    // Taken: a request leaves the row.
+                    loop {
+                        let left = db.lock().read_worker_controls(&run).unwrap();
+                        if matches!(left, Some((_, false, false))) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+                // What a Pause waits for; a Stop or an Abort ends the stage first.
+                if !matches!(db.lock().read_worker_controls(&run).unwrap(), Some((s, ..)) if s == "aborted") {
+                    finish.store(true, Ordering::SeqCst);
+                }
+                let status = drive.await.unwrap();
+                beat.abort();
+                let stages = db.lock().list_run_stages(&run).unwrap();
+                (status, stages.into_iter().map(|s| s.status).collect(), started.load(Ordering::SeqCst))
+            })
+        })
+    }
+
+    const STOP: fn(&Db, &str) = |db, run| db.set_stop_requested(run, true).unwrap();
+    const PAUSE: fn(&Db, &str) = |db, run| db.set_pause_requested(run, true).unwrap();
+    const ABORT: fn(&Db, &str) = |db, run| db.set_run_status(run, "aborted", true).unwrap();
+
+    #[test]
+    fn a_stop_asked_on_the_row_ends_the_stage() {
+        assert_eq!(driven(&[STOP]), (RunStatus::Paused, vec!["failed".into(), "pending".into()], 1));
+    }
+
+    #[test]
+    fn a_pause_asked_on_the_row_holds_the_next_stage() {
+        assert_eq!(driven(&[PAUSE]), (RunStatus::Paused, vec!["done".into(), "awaiting_checkpoint".into()], 1));
+    }
+
+    #[test]
+    fn an_abort_is_read_after_a_pause_was_taken() {
+        let (status, stages, started) = driven(&[PAUSE, ABORT]);
+        assert_eq!((status, stages[1].as_str(), started), (RunStatus::Aborted, "pending", 1));
+    }
+
+    #[test]
+    fn the_lease_is_taken_back_after_a_plan_wait() {
+        let retake = |nonce: &'static str| {
+            within(20, move || {
+                let (_dir, db, run) = leased_run();
+                if nonce == "nonce" {
+                    // As the drive's end leaves it.
+                    db.lock().clear_worker_lease(&run, "nonce").unwrap();
+                }
+                block_on(retake_lease(&db, &run, nonce))
+            })
+        };
+        assert_eq!((retake("nonce"), retake("another")), (Lease::Ours, Lease::Theirs));
+    }
+
+    /// A store with no tables: every read and write of it fails.
+    fn broken_store() -> (tempfile::TempDir, Arc<Mutex<Db>>) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_without_migrations(&dir.path().join("empty.db")).unwrap();
+        (dir, Arc::new(Mutex::new(db)))
+    }
+
+    #[test]
+    fn a_lease_that_cant_be_confirmed_is_given_up() {
+        assert!(within(20, || confirm_lease(&broken_store().1, "run", "nonce").is_err()));
+    }
+
+    #[test]
+    fn a_plan_wait_doesnt_hold_the_store_while_it_backs_off() {
+        let free = within(20, || {
+            let (_dir, db) = broken_store();
+            let orch = Arc::new(Orchestrator::new_headless(Arc::clone(&db), Arc::new(NullSink)));
+            block_on(async {
+                // Its first read fails, then it waits two seconds. Looked at
+                // while it still waits, not once `select!` dropped it.
+                let look = async {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    db.try_lock().is_some()
+                };
+                tokio::select! {
+                    end = wait_for_plan_reset(&db, &orch, "run") => panic!("{end:?}"),
+                    free = look => free,
+                }
+            })
+        });
+        assert!(free);
+    }
 
     #[test]
     fn db_errors_back_off_up_to_the_poll() {
