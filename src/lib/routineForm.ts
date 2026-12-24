@@ -31,7 +31,14 @@ export interface RoutineDraft {
   baseBranch: string;
   branchPrefix: string;
   fireCondition: string;
+  /** Seconds, as typed; empty = the default (30). */
+  conditionTimeoutSecs: string;
 }
+
+/** The longest a condition may run (mirrors `routines::CONDITION_TIMEOUT_MAX_SECS`). */
+export const CONDITION_TIMEOUT_MAX_SECS = 600;
+/** Its limit when the routine sets none (mirrors `CONDITION_TIMEOUT_DEFAULT_SECS`). */
+export const CONDITION_TIMEOUT_DEFAULT_SECS = 30;
 
 // ── recurring spec (the JSON stored in schedule_spec) ───────────────────────
 
@@ -155,6 +162,7 @@ export function draftFromRoutine(r: Routine | null, defaultProject: string): Rou
     baseBranch: "",
     branchPrefix: "routine",
     fireCondition: "",
+    conditionTimeoutSecs: "",
   };
   if (!r) return base;
 
@@ -176,6 +184,7 @@ export function draftFromRoutine(r: Routine | null, defaultProject: string): Rou
     baseBranch: r.baseBranch ?? "",
     branchPrefix: r.branchPrefix ?? "routine",
     fireCondition: r.fireCondition ?? "",
+    conditionTimeoutSecs: r.conditionTimeoutSecs == null ? "" : String(r.conditionTimeoutSecs),
   };
   // Unpack a stored recurring spec into the editable fields.
   if (r.scheduleKind === "recurring") {
@@ -281,6 +290,12 @@ export function draftToInput(d: RoutineDraft): RoutineInput | string {
   const budget = d.budgetUsd.trim() === "" ? null : Number(d.budgetUsd);
   if (budget != null && (!Number.isFinite(budget) || budget < 0)) return "Budget must be zero or a positive number.";
 
+  // The limit counts only with a condition: its field is hidden without one.
+  const fireCondition = d.fireCondition.trim() || undefined;
+  const limit = fireCondition ? d.conditionTimeoutSecs.trim() : "";
+  if (limit && (!/^\d+$/.test(limit) || Number(limit) < 1 || Number(limit) > CONDITION_TIMEOUT_MAX_SECS))
+    return `The condition's time limit must be a whole number of seconds, from 1 to ${CONDITION_TIMEOUT_MAX_SECS}.`;
+
   return {
     name: d.name.trim(),
     projectId: d.projectId,
@@ -294,6 +309,8 @@ export function draftToInput(d: RoutineDraft): RoutineInput | string {
     baseBranch: d.workspaceMode === "fresh" ? d.baseBranch.trim() || null : null,
     branchPrefix: d.workspaceMode === "fresh" ? d.branchPrefix.trim() || null : null,
     // Optional pre-fire gate — trim, empty → undefined (omitted ⇒ always fire).
-    fireCondition: d.fireCondition.trim() || undefined,
+    fireCondition,
+    // Empty → undefined (omitted ⇒ the default, 30 s).
+    conditionTimeoutSecs: limit ? Number(limit) : undefined,
   };
 }
