@@ -37,7 +37,7 @@ import type {
   WorkspaceGitSummary,
 } from "../../../src/lib/types";
 import { ATELIER, BUILTIN_THEMES, NOW } from "./shared";
-import { logbookSummary, missionFor } from "./logbook";
+import { logbookSummary, missionFor, productionMetrics } from "./logbook";
 
 const EARLIER = "2026-10-28T14:12:00Z";
 
@@ -330,6 +330,7 @@ export const defaultScenario: Scenario = {
     estimate_run_cost: { estimateUsd: 0.43, baselineUsd: 1.95 },
     // logbook
     logbook_summary: logbookSummary([{ mission: MISSION, runs: [RUN], threads: [THREAD], messages: MESSAGES }]),
+    production_metrics: productionMetrics,
     // account & usage
     auth_status: AUTH,
     auth_refresh: AUTH,

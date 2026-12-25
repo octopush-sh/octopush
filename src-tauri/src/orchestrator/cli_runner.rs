@@ -2505,6 +2505,8 @@ pub fn max_budget_args(cap: Option<f64>) -> Vec<String> {
 /// A [`TOOL_DEFERRED`] or [`DEFERRED_TOOL_UNAVAILABLE`] `terminal_reason` is
 /// read first, whatever the exit code and `is_error` say: Failed, the session
 /// kept for Resume ([`is_tool_deferred`], [`is_deferred_tool_unavailable`]).
+/// The turns the session ran (`num_turns`) go on `outcome.cli.turns`
+/// whatever the outcome; a line without them leaves it `None`.
 /// The calls Claude Code refused (`permission_denials`) go on
 /// `outcome.cli.refused_calls` whatever the outcome; a `Done` writer stage
 /// (diff or tests) also names them at the end of its artifact
@@ -2539,6 +2541,7 @@ pub fn parse_cli_result_redacting(
         outcome.artifact.text.push_str(&refused_handoff(&refused));
     }
     outcome.cli.refused_calls = refused;
+    outcome.cli.turns = parsed.num_turns.map(|n| u32::try_from(n).unwrap_or(u32::MAX));
     Ok(outcome)
 }
 
@@ -4969,14 +4972,7 @@ pub(crate) fn retry_watchdog_notice(value: &Value, limits: &ReadLimits) -> Optio
 /// decides; otherwise the process env does. On/off as [`env_switch_on`]
 /// reads it. Pure.
 pub(crate) fn retry_watchdog_on(process: Option<&str>, settings: &[Value]) -> bool {
-    let in_settings = settings.iter().find_map(|doc| {
-        match doc.get("env").and_then(Value::as_object)?.get(RETRY_WATCHDOG_ENV)? {
-            Value::String(s) => Some(s.clone()),
-            Value::Null => None,
-            other => Some(other.to_string()),
-        }
-    });
-    env_switch_on(in_settings.as_deref().or(process))
+    env_switch_on(settings_env_value(RETRY_WATCHDOG_ENV, process, settings).as_deref())
 }
 
 /// [`retry_watchdog_on`] for a stage in `workspace`: the login-shell or app
@@ -5013,6 +5009,118 @@ fn stage_settings_docs(workspace: &std::path::Path) -> Vec<Value> {
         }
     }
     docs
+}
+
+/// Claude Code's switch that sends its requests to Amazon Bedrock.
+pub const USE_BEDROCK_ENV: &str = "CLAUDE_CODE_USE_BEDROCK";
+/// Claude Code's own wait on a silent model stream. 2.1.354: "Changed Bedrock
+/// requests with betas off or after a failed stream to wait up to 15 minutes
+/// and retry less, unless `CLAUDE_CODE_RETRY_WATCHDOG` is set;
+/// `CLAUDE_STREAM_IDLE_TIMEOUT_MS=300000` undoes it" (#1893).
+pub const STREAM_IDLE_TIMEOUT_ENV: &str = "CLAUDE_STREAM_IDLE_TIMEOUT_MS";
+/// The first Claude Code that waits up to [`BEDROCK_STREAM_WAIT_SECS`] on a
+/// Bedrock stream.
+pub const CLAUDE_BEDROCK_STREAM_WAIT: &str = "2.1.354";
+/// How long that Claude Code waits on a silent Bedrock stream by default.
+const BEDROCK_STREAM_WAIT_SECS: u64 = 900;
+
+/// A variable as a Claude stage's CLI sees it, from `process` (its value in
+/// the env the CLI process gets) and `settings`, the Claude Code settings
+/// documents whose `env` block it reads, highest precedence first: the first
+/// document that names it decides, otherwise the process env does. Pure.
+pub(crate) fn settings_env_value(key: &str, process: Option<&str>, settings: &[Value]) -> Option<String> {
+    settings
+        .iter()
+        .find_map(|doc| match doc.get("env").and_then(Value::as_object)?.get(key)? {
+            Value::String(s) => Some(s.clone()),
+            Value::Null => None,
+            other => Some(other.to_string()),
+        })
+        .or_else(|| process.map(str::to_string))
+}
+
+/// How long a Claude stage may stay silent while a model request is open
+/// (#1893), or `None` for today's plain window. Only a stage routed to
+/// Bedrock (`bedrock`) on a Claude Code known to be
+/// [`CLAUDE_BEDROCK_STREAM_WAIT`] or newer: [`STREAM_IDLE_TIMEOUT_ENV`]'s
+/// value when set (a positive number of ms), else 15 minutes, never below
+/// the plain window, plus [`COMMAND_RESULT_SLACK_SECS`]. Under
+/// [`RETRY_WATCHDOG_ENV`] Claude Code keeps its old wait, so without the
+/// variable the window stays as it was. Pure.
+pub(crate) fn stream_idle_window(
+    bedrock: bool,
+    stream_idle_timeout_ms: Option<&str>,
+    retry_watchdog: bool,
+    cli_version: Option<&str>,
+) -> Option<std::time::Duration> {
+    let new_cli = cli_version.is_some_and(|v| crate::agent_adapter::version_at_least(v, CLAUDE_BEDROCK_STREAM_WAIT));
+    if !bedrock || !new_cli {
+        return None;
+    }
+    let set = stream_idle_timeout_ms.and_then(|v| v.trim().parse::<u64>().ok()).filter(|ms| *ms > 0);
+    let wait = match set {
+        Some(ms) => std::time::Duration::from_millis(ms),
+        None if retry_watchdog => return None,
+        None => std::time::Duration::from_secs(BEDROCK_STREAM_WAIT_SECS),
+    };
+    Some(
+        wait.max(std::time::Duration::from_secs(IDLE_TIMEOUT_SECS))
+            .saturating_add(std::time::Duration::from_secs(COMMAND_RESULT_SLACK_SECS)),
+    )
+}
+
+/// [`stream_idle_window`] with [`USE_BEDROCK_ENV`] and
+/// [`STREAM_IDLE_TIMEOUT_ENV`] read through [`settings_env_value`]: `process`
+/// gives a variable's value in the CLI process's env. Pure.
+pub(crate) fn bedrock_stream_idle_window(
+    process: impl Fn(&str) -> Option<String>,
+    settings: &[Value],
+    retry_watchdog: bool,
+    cli_version: Option<&str>,
+) -> Option<std::time::Duration> {
+    let var = |key: &str| settings_env_value(key, process(key).as_deref(), settings);
+    stream_idle_window(
+        env_switch_on(var(USE_BEDROCK_ENV).as_deref()),
+        var(STREAM_IDLE_TIMEOUT_ENV).as_deref(),
+        retry_watchdog,
+        cli_version,
+    )
+}
+
+/// [`bedrock_stream_idle_window`] for a stage in `workspace`: the login-shell
+/// or app env ([`stage_env_value`]), then its settings
+/// ([`stage_settings_docs`]), as [`stage_retry_watchdog`] reads them.
+pub(crate) fn stage_stream_idle_window(
+    workspace: &std::path::Path,
+    cli_version: Option<&str>,
+    retry_watchdog: bool,
+) -> Option<std::time::Duration> {
+    bedrock_stream_idle_window(stage_env_value, &stage_settings_docs(workspace), retry_watchdog, cli_version)
+}
+
+/// The journal line when a Bedrock stage stays silent past the plain window
+/// while a model request is open: "waiting on a slow Bedrock stream (up to
+/// 15 min, as Claude Code does)". `window` is the stage's
+/// ([`stream_idle_window`]); the line names Claude Code's own wait.
+pub(crate) fn slow_stream_notice(window: std::time::Duration) -> String {
+    let wait = window.saturating_sub(std::time::Duration::from_secs(COMMAND_RESULT_SLACK_SECS));
+    format!("waiting on a slow Bedrock stream (up to {} min, as Claude Code does)", minutes(wait))
+}
+
+/// The stage error for an idle stall in the Bedrock stream window
+/// ([`ReadLimits::stream_idle`]): "timed out — no output for 16 minutes while
+/// waiting on a Bedrock stream (CLAUDE_STREAM_IDLE_TIMEOUT_MS shortens the
+/// wait)". `None` with a tool call open, after an API retry, or for a stall
+/// in any other window ([`idle_timeout_message`] then).
+pub(crate) fn slow_stream_timeout_message(stall: &IdleStall, limits: &ReadLimits) -> Option<String> {
+    if stall.tool.is_some() || stall.after_retry.is_some() || limits.stream_idle != Some(stall.window) {
+        return None;
+    }
+    let m = minutes(stall.window);
+    let unit = if m == 1 { "minute" } else { "minutes" };
+    Some(format!(
+        "timed out — no output for {m} {unit} while waiting on a Bedrock stream ({STREAM_IDLE_TIMEOUT_ENV} shortens the wait)"
+    ))
 }
 
 /// The stage error for an idle stall, after the CLI's name: "timed out — no
@@ -5060,11 +5168,13 @@ pub(crate) fn idle_timeout_message(stall: &IdleStall, cli_version: Option<&str>)
 /// still waiting out an API outage (CLAUDE_CODE_RETRY_WATCHDOG) after 65
 /// minutes". Only when the variable lengthened the wait: the window is past
 /// the longest one a retry gets without it ([`MAX_RETRY_DELAY`] plus
-/// `limits.idle`). `None` without the variable, after a shorter retry, with
-/// a tool call open, or when the last line was no retry
-/// ([`idle_timeout_message`] then).
+/// `limits.idle`) and isn't the Bedrock stream window
+/// ([`ReadLimits::stream_idle`]), which a short retry can sit inside. `None`
+/// without the variable, after a shorter retry, with a tool call open, or
+/// when the last line was no retry ([`idle_timeout_message`] then).
 pub(crate) fn retry_watchdog_timeout_message(stall: &IdleStall, limits: &ReadLimits) -> Option<String> {
-    let lengthened = stall.window > MAX_RETRY_DELAY.saturating_add(limits.idle);
+    let lengthened =
+        stall.window > MAX_RETRY_DELAY.saturating_add(limits.idle) && limits.stream_idle != Some(stall.window);
     if !limits.retry_watchdog || !lengthened || stall.tool.is_some() || stall.after_retry.is_none() {
         return None;
     }
@@ -5079,6 +5189,33 @@ pub(crate) fn retry_watchdog_timeout_message(stall: &IdleStall, limits: &ReadLim
 /// because a command is still running.
 pub(crate) fn long_command_notice(window: std::time::Duration) -> String {
     format!("waiting on a long command (up to {} min)", minutes(window))
+}
+
+/// Why a Claude stage stayed silent past the plain idle window, with the
+/// window it waits instead ([`read_stream`]'s `on_long_wait`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum LongWait {
+    /// A Bash/PowerShell call is open ([`ReadLimits::command_idle`]).
+    Command(std::time::Duration),
+    /// A model request is open on a Bedrock stage ([`ReadLimits::stream_idle`]).
+    Stream(std::time::Duration),
+}
+
+impl LongWait {
+    /// The journal line: [`long_command_notice`] or [`slow_stream_notice`].
+    pub(crate) fn notice(self) -> String {
+        match self {
+            LongWait::Command(w) => long_command_notice(w),
+            LongWait::Stream(w) => slow_stream_notice(w),
+        }
+    }
+
+    fn slot(self) -> usize {
+        match self {
+            LongWait::Command(_) => 0,
+            LongWait::Stream(_) => 1,
+        }
+    }
 }
 
 /// How the stdout read loop ended — drives the post-loop handling.
@@ -5105,6 +5242,9 @@ pub(crate) struct ReadLimits {
     /// The user turned on [`RETRY_WATCHDOG_ENV`]: a retry's delay is waited
     /// out up to `cap` ([`retry_idle_window`]).
     pub retry_watchdog: bool,
+    /// The idle window while a model request is open on a stage Claude Code
+    /// routes to Bedrock ([`stream_idle_window`]); `None` keeps `idle`.
+    pub stream_idle: Option<std::time::Duration>,
 }
 
 impl ReadLimits {
@@ -5114,6 +5254,7 @@ impl ReadLimits {
         cap: std::time::Duration::from_secs(ABS_CAP_SECS),
         settle: std::time::Duration::from_secs(SETTLE_AFTER_RESULT_SECS),
         retry_watchdog: false,
+        stream_idle: None,
     };
 
     /// [`ReadLimits::STAGE`] with the command window from the stage env's
@@ -5135,9 +5276,13 @@ impl ReadLimits {
 ///
 /// Claude: while a Bash/PowerShell call is open ([`OpenTools`]) the idle
 /// window is [`ReadLimits::command_idle`] — Claude Code itself waits that
-/// long on a foreground command that prints nothing to the stream. The first
-/// time a stage stays silent past `idle` on that account, `on_long_wait` gets
-/// the window (the journal line). After a `system/api_retry` with a numeric
+/// long on a foreground command that prints nothing to the stream. On a
+/// Bedrock stage ([`ReadLimits::stream_idle`]), once `system/init` came and
+/// while no tool call is open and no `result` arrived, a model request is out
+/// and the window is that one: Claude Code waits up to 15 minutes on a slow
+/// Bedrock stream (#1893). The first time a stage stays silent past `idle` on
+/// either account, `on_long_wait` gets which and the window (the journal
+/// line). After a `system/api_retry` with a numeric
 /// `retry_delay_ms` the next silence may last that delay plus `idle`
 /// ([`retry_idle_window`]) — the CLI is waiting out its own backoff; the
 /// next line of any other kind goes back to the plain window. Codex keeps
@@ -5147,7 +5292,7 @@ pub(crate) async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
     dialect: CliDialect,
     limits: ReadLimits,
     mut on_event: impl FnMut(&Value),
-    mut on_long_wait: impl FnMut(std::time::Duration),
+    mut on_long_wait: impl FnMut(LongWait),
 ) -> ReadEnd {
     let mut reader = tokio::io::BufReader::new(stdout);
     let mut result_line: Option<String> = None;
@@ -5160,7 +5305,8 @@ pub(crate) async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
     let started = std::time::Instant::now();
     let settled = |at: Option<std::time::Instant>| at.is_some_and(|t| t.elapsed() >= limits.settle);
     let mut open = OpenTools::default();
-    let mut long_wait_noted = false;
+    // Which long waits were journaled already, by [`LongWait::slot`].
+    let mut long_wait_noted = [false; 2];
     // The last line was a Claude `system/api_retry`: its cause and the
     // silence it allows ([`retry_idle_window`]).
     let mut retry_wait: Option<(String, std::time::Duration)> = None;
@@ -5180,30 +5326,50 @@ pub(crate) async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
         }
         raw.clear();
         let command = open.command_open();
-        let mut window = if command { limits.command_idle.max(limits.idle) } else { limits.idle };
+        // A model request is out on a Bedrock stage: start-up is over, no
+        // tool call is open and the turn hasn't ended.
+        let stream = limits.stream_idle.filter(|_| {
+            dialect == CliDialect::Claude
+                && open.latest().is_none()
+                && result_at.is_none()
+                && (awaiting_request || past_start_up)
+        });
+        let mut window = match (command, stream) {
+            (true, _) => limits.command_idle.max(limits.idle),
+            (false, Some(s)) => s.max(limits.idle),
+            (false, None) => limits.idle,
+        };
         if let Some((_, w)) = &retry_wait {
             window = window.max(*w);
         }
+        // A retry's wait is its own; only these are journaled.
+        let long = match (command, stream) {
+            (true, _) => Some(LongWait::Command(window)),
+            (false, Some(_)) if retry_wait.is_none() => Some(LongWait::Stream(window)),
+            _ => None,
+        };
         let mut wait = window.min(limits.cap - elapsed);
         if let Some(at) = result_at {
             wait = wait.min(limits.settle.saturating_sub(at.elapsed()));
         }
-        let read = if command && wait > limits.idle {
-            // Only an open command waits past `idle`: say so once when it
-            // does, then wait out the rest. `raw` keeps a partial line.
-            let first = tokio::time::timeout(limits.idle, reader.read_until(b'\n', &mut raw)).await;
-            match first {
-                Err(_) => {
-                    if !long_wait_noted {
-                        long_wait_noted = true;
-                        on_long_wait(window);
+        let read = match long.filter(|_| wait > limits.idle) {
+            Some(kind) => {
+                // Only an open command or a Bedrock request waits past `idle`:
+                // say so once when it does, then wait out the rest. `raw`
+                // keeps a partial line.
+                let first = tokio::time::timeout(limits.idle, reader.read_until(b'\n', &mut raw)).await;
+                match first {
+                    Err(_) => {
+                        if !long_wait_noted[kind.slot()] {
+                            long_wait_noted[kind.slot()] = true;
+                            on_long_wait(kind);
+                        }
+                        tokio::time::timeout(wait - limits.idle, reader.read_until(b'\n', &mut raw)).await
                     }
-                    tokio::time::timeout(wait - limits.idle, reader.read_until(b'\n', &mut raw)).await
+                    done => done,
                 }
-                done => done,
             }
-        } else {
-            tokio::time::timeout(wait, reader.read_until(b'\n', &mut raw)).await
+            None => tokio::time::timeout(wait, reader.read_until(b'\n', &mut raw)).await,
         };
         match read {
             Err(_) => {
@@ -5915,7 +6081,21 @@ impl CliRunner {
         // Claude Code's own unattended retry mode, when the user turned it on
         // (#1478): a reported retry delay is waited out up to the hard cap.
         let retry_watchdog = dialect == CliDialect::Claude && stage_retry_watchdog(&ctx.workspace_path);
-        let limits = ReadLimits::for_stage(stage_env_value("BASH_MAX_TIMEOUT_MS").as_deref(), retry_watchdog);
+        // A stage Claude Code routes to Bedrock waits on a slow stream as long
+        // as Claude Code 2.1.354+ does (#1893); unknown version: today's window.
+        let stream_idle = if dialect == CliDialect::Claude {
+            stage_stream_idle_window(
+                &ctx.workspace_path,
+                cli_version.as_ref().and_then(|v| v.version.as_deref()),
+                retry_watchdog,
+            )
+        } else {
+            None
+        };
+        let limits = ReadLimits {
+            stream_idle,
+            ..ReadLimits::for_stage(stage_env_value("BASH_MAX_TIMEOUT_MS").as_deref(), retry_watchdog)
+        };
         let on_event = |value: &Value| match dialect {
             CliDialect::Claude => {
                 sandbox_watch_in_loop.lock().observe(value);
@@ -5997,7 +6177,7 @@ impl CliRunner {
                 codex_accum.lock().session_id.as_deref(),
             )
         };
-        let on_long_wait = |window: std::time::Duration| emitter.notice(&long_command_notice(window));
+        let on_long_wait = |wait: LongWait| emitter.notice(&wait.notice());
         let read_loop = read_stream(stdout, dialect, limits, on_event, on_long_wait);
 
         // Race the child's output against the director's stop signal: poll the
@@ -6073,6 +6253,7 @@ impl CliRunner {
             ReadEnd::Idle(r, t, stall) => {
                 let known = cli_version.as_ref().and_then(|v| v.version.as_deref());
                 let msg = retry_watchdog_timeout_message(&stall, &limits)
+                    .or_else(|| slow_stream_timeout_message(&stall, &limits))
                     .unwrap_or_else(|| idle_timeout_message(&stall, known));
                 (r, t, Some(msg), false)
             }

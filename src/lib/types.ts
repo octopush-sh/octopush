@@ -286,6 +286,52 @@ export interface LogbookMissionRow {
   perSurface: LogbookSurfaceSecs[];
 }
 
+/** What a period's missions came to (`production.rs`, #1869): counts and
+ *  sums. `lib/production.ts` divides them and withholds the thin ones. */
+export interface ProductionFigures {
+  /** Missions opened, shipped or archived in the period, each once. */
+  missions: number;
+  opened: number;
+  shipped: number;
+  /** Archived with no merged pull request. */
+  unmerged: number;
+  /** Of `missions`, those with no recorded merge: any may have merged since
+   *  GitHub was last read. */
+  withoutMerge: number;
+  /** Of those, the ones that may have shipped or not for all the last read
+   *  says. */
+  notKnown: number;
+  leadMedianSecs: number | null;
+  leadP90Secs: number | null;
+  /** Shipped missions whose whole cost is known, their spend, and how many of
+   *  its calls ended early (their output may be an estimate). */
+  shippedPriced: number;
+  shippedUsd: number;
+  shippedEstimatedCalls: number;
+  unmergedPriced: number;
+  unmergedUsd: number;
+  unmergedEstimatedCalls: number;
+}
+
+export interface Named {
+  id: string;
+  name: string;
+}
+
+export interface ProductionMetrics {
+  /** The crews that ran in these missions: what the crew filter offers. */
+  crews: Named[];
+  /** The projects to read GitHub for. */
+  toRead: Named[];
+  /** The projects some of whose missions may have shipped or not, in either
+   *  period or still open since before. */
+  leftOut: { name: string; why: "closed" | "notOnGithub" | "failed" | "unfinished" }[];
+  current: ProductionFigures;
+  /** What the change is told from: the period and the one just before it,
+   *  without the projects left out. Null for all time. */
+  compared: { now: ProductionFigures; before: ProductionFigures } | null;
+}
+
 // ─── Ship-nothing findings (#1238) ────────────────────────────────
 
 export type FindingsVerdict = "works" | "broken" | "partly" | "couldnt_test";

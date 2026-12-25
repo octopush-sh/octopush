@@ -1074,6 +1074,7 @@ import type {
   Mission,
   UpdatedMission,
   LogbookMissionRow,
+  ProductionMetrics,
   MissionFindings,
   FindingsEvent,
   ModelSuggestion,
@@ -1451,6 +1452,18 @@ export const ipc = {
   /** Per-mission scope is free; project/global (the Logbook Room) is Pro. */
   logbookSummary: (scopeType: string, scopeId: string | null, from: string, to: string) =>
     invoke<LogbookMissionRow[]>("logbook_summary", { scopeType, scopeId, from, to }),
+  /** The production metrics at the Logbook's top (#1869), Pro. `projectId`
+   *  null reads every project; `previousFrom` null compares with nothing. */
+  productionMetrics: (ask: {
+    projectId: string | null;
+    crewId: string | null;
+    from: string;
+    to: string;
+    previousFrom: string | null;
+  }) => invoke<ProductionMetrics>("production_metrics", ask),
+  /** Read a project's merged pull requests from GitHub for the periods from
+   *  `since` on. The next `productionMetrics` says what came of it. */
+  readMerges: (projectId: string, since: string) => invoke<void>("read_merges", { projectId, since }),
 
   // ─── Ship-nothing findings (#1238) ──────────────────────────────
   /** A mission's newest findings report and how many came before it; `null`

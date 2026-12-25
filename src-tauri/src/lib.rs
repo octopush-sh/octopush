@@ -45,6 +45,7 @@ pub mod otel_receiver;
 pub mod otel_run_cost;
 pub mod provider_router;
 pub mod providers;
+pub mod production;
 pub mod project_instructions;
 pub mod instruction_memory;
 pub mod pty_client;
@@ -296,6 +297,8 @@ pub fn run() {
             commands::update_mission,
             commands::archive_mission,
             commands::logbook_summary,
+            commands::production_metrics,
+            commands::read_merges,
             commands::get_mission_findings,
             commands::get_git_status,
             commands::list_branches,

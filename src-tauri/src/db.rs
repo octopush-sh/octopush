@@ -5,6 +5,8 @@ use crate::session::{Session, SessionStatus};
 use crate::token_engine::{CostEntry, TokenEvent, TokenReport, TrendPoint};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -80,6 +82,15 @@ fn group_error(message: impl Into<String>) -> crate::error::AppError {
 fn unknown_group_item_kind(kind: &str) -> crate::error::AppError {
     group_error(format!("Unknown item kind '{kind}'. Use 'project' or 'workspace'."))
 }
+
+/// The missions the production metrics count (#1869), as the tail of a
+/// SELECT: those that deliver (`mission::delivers`, not read-only) in a
+/// workspace of their own. The main workspace, whose worktree is the project's
+/// folder, opens no pull request, as in the rail's "merged · archive?".
+pub(crate) const DELIVERING_MISSIONS: &str = "FROM missions m
+     JOIN projects p ON p.id = m.project_id JOIN workspaces w ON w.id = m.workspace_id
+     WHERE m.intent IN ('build', 'fix', 'design', 'ops') AND m.git_isolation <> 'readonly'
+       AND w.worktree_path IS NOT p.path";
 
 /// What a mission can wait for on its prerequisite (`workspaces.after_condition`).
 pub const PREREQUISITE_CONDITIONS: [&str; 2] = ["run_finished", "pr_merged"];
@@ -159,6 +170,9 @@ fn mcp_servers_to_json(servers: &[String]) -> Option<String> {
 
 pub struct Db {
     conn: Connection,
+    /// By project, the time whose merges its last read held whole, `None` when
+    /// it failed (#1869). Never stored: each session asks GitHub again.
+    merges_read: RefCell<HashMap<String, Option<crate::production::Span>>>,
 }
 
 impl Db {
@@ -190,7 +204,7 @@ impl Db {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        Ok(Db { conn })
+        Ok(Db { conn, merges_read: RefCell::default() })
     }
 
     /// Run `f` in one savepoint (#1318): what it writes is kept only when it
@@ -1028,6 +1042,10 @@ impl Db {
         // already has them. NULL ⇒ none. Start this stage fresh puts them
         // back in the prompt; every other reset clears them.
         add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN resume_feedback TEXT")?;
+        // #1876: the turns the stage's last attempt used (an API stage's
+        // rounds, a Claude stage's `num_turns`), for every run; evals read
+        // it. NULL ⇒ not reported (Codex, older rows), never read as 0.
+        add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN turns INTEGER")?;
         self.conn.execute_batch(
             "UPDATE pipelines SET updated_at = created_at WHERE updated_at IS NULL;
              UPDATE roles SET updated_at = created_at WHERE updated_at IS NULL;",
@@ -1111,6 +1129,10 @@ impl Db {
                   AND git_isolation IN ('worktree','pr','ephemeral');
             "#,
         )?;
+        // Production metrics (#1869): when the mission's pull request first
+        // merged, by GitHub's clock. NULL, as on every older row, is "none
+        // recorded", never "not merged"; the next read fills it in.
+        add_column_if_missing(&self.conn, "ALTER TABLE missions ADD COLUMN pr_merged_at TEXT")?;
         // Nullable back-references: which mission a run / conversation / terminal
         // belongs to. Adding a column at the END is safe — no read SELECTs *, all
         // list their columns explicitly, so existing positional maps are unmoved.
@@ -4793,6 +4815,124 @@ impl Db {
             });
         }
         Ok(out)
+    }
+
+    /// Keep the first merge of each of the project's missions (#1869,
+    /// [`crate::production::merges`]), archived ones included. A recorded one
+    /// only ever gives way to an earlier one.
+    pub fn record_merges(&self, project_id: &str, prs: &[crate::production::merges::MergedPr]) -> AppResult<()> {
+        use crate::production::{epoch_ms, merges, rfc3339};
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT m.id, m.workspace_id, w.branch, m.created_at
+             {DELIVERING_MISSIONS} AND m.project_id = ?1 ORDER BY m.workspace_id, m.created_at",
+        ))?;
+        let missions = stmt
+            .query_map(params![project_id], |r| {
+                Ok(merges::BranchMission {
+                    id: r.get(0)?,
+                    workspace_id: r.get(1)?,
+                    branch: r.get(2)?,
+                    created_at: epoch_ms(&r.get::<_, String>(3)?).unwrap_or(i64::MAX),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        self.in_savepoint(|db| {
+            for (id, at) in merges::first_merges(&missions, prs) {
+                db.conn.execute(
+                    "UPDATE missions SET pr_merged_at = ?2 WHERE id = ?1 AND (pr_merged_at IS NULL OR pr_merged_at > ?2)",
+                    params![id, rfc3339(at)],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// What the project's last read of merges came to (`merges_read`).
+    pub fn set_merges_read(&self, project_id: &str, read: Option<crate::production::Span>) {
+        self.merges_read.borrow_mut().insert(project_id.to_string(), read);
+    }
+
+    /// The missions the production metrics (#1869) count since `since`, of a
+    /// project or of all of them, and the projects and crews they refer to.
+    /// One query over only the missions that touch the periods, and older ones
+    /// still open with no recorded merge. Each one's spend is everything the
+    /// ledger booked to it, or with `crew` what that crew's own runs spent;
+    /// [`crate::production`] does the arithmetic.
+    pub fn production_rows(
+        &self,
+        project_id: Option<&str>,
+        crew: Option<&str>,
+        since: i64,
+    ) -> AppResult<crate::production::ProductionRows> {
+        use crate::production::{epoch_ms, rfc3339, MissionOutcome, MissionProject, ProductionRows, Spend};
+        // A coarse text cut (a second early); the exact one is by instant.
+        let since = rfc3339(since.saturating_sub(1000)).unwrap_or_default();
+        // CROSS JOIN: start from the chosen missions, never from the ledger.
+        // A crew's rows name its stage, or its run for the history reconciled
+        // before stages were booked (`reconcile_retired_direct_spend`).
+        let mut stmt = self.conn.prepare(&format!(
+            "WITH m AS MATERIALIZED (
+                 SELECT m.id, m.project_id, m.workspace_id, m.created_at, m.archived_at, m.pr_merged_at
+                 {DELIVERING_MISSIONS} AND (?1 IS NULL OR m.project_id = ?1)
+                   AND (m.created_at >= ?2 OR m.archived_at >= ?2 OR m.pr_merged_at >= ?2
+                        OR COALESCE(m.archived_at, m.pr_merged_at) IS NULL)),
+             ran AS MATERIALIZED (
+                 SELECT m.id AS mission, r.id AS run, r.pipeline_id AS crew
+                 FROM m CROSS JOIN runs r ON r.workspace_id = m.workspace_id AND r.mission_id = m.id
+                 WHERE r.status <> 'draft'),
+             stages AS MATERIALIZED (
+                 SELECT ran.mission, s.id, s.usage_unreported <> 0 AS silent
+                 FROM ran CROSS JOIN run_stages s ON s.run_id = ran.run WHERE ?3 IS NULL OR ran.crew = ?3),
+             ledger AS (
+                 SELECT m.id AS mission, s.cost_usd, s.cost_basis, s.ended_early
+                 FROM m CROSS JOIN spend_events s ON s.mission_id = m.id WHERE ?3 IS NULL
+                 UNION ALL
+                 SELECT stages.mission, s.cost_usd, s.cost_basis, s.ended_early
+                 FROM stages CROSS JOIN spend_events s ON s.source_id = stages.id
+                 WHERE ?3 IS NOT NULL AND s.surface = 'direct'
+                 UNION ALL
+                 SELECT ran.mission, s.cost_usd, s.cost_basis, s.ended_early
+                 FROM ran CROSS JOIN spend_events s ON s.source_id = ran.run
+                 WHERE ran.crew = ?3 AND s.surface = 'direct'),
+             spend AS (
+                 SELECT mission, SUM(cost_usd) AS usd,
+                        SUM(cost_basis = 'unpriced' OR (cost_basis = 'subscription' AND cost_usd = 0)) AS unknown,
+                        SUM(ended_early = 1 AND cost_basis <> 'unpriced') AS estimated
+                 FROM ledger GROUP BY mission),
+             silent AS (SELECT DISTINCT mission FROM stages WHERE silent),
+             crews AS (SELECT mission, GROUP_CONCAT(DISTINCT crew) AS ids FROM ran GROUP BY mission)
+             SELECT m.project_id, m.created_at, m.archived_at, m.pr_merged_at,
+                    CASE WHEN spend.unknown = 0 AND silent.mission IS NULL THEN spend.usd END,
+                    COALESCE(spend.estimated, 0), crews.ids
+             FROM m
+             LEFT JOIN spend ON spend.mission = m.id
+             LEFT JOIN silent ON silent.mission = m.id
+             LEFT JOIN crews ON crews.mission = m.id",
+        ))?;
+        let time = |r: &rusqlite::Row, i: usize| Ok::<_, rusqlite::Error>(r.get::<_, Option<String>>(i)?.as_deref().and_then(epoch_ms));
+        let missions = stmt
+            .query_map(params![project_id, since, crew], |r| {
+                Ok(MissionOutcome {
+                    project: r.get(0)?,
+                    created_at: time(r, 1)?.unwrap_or(i64::MIN),
+                    archived_at: time(r, 2)?,
+                    merged_at: time(r, 3)?,
+                    spend: Spend { usd: r.get(4)?, estimated_calls: r.get(5)? },
+                    crews: r.get::<_, Option<String>>(6)?.map(|ids| ids.split(',').map(str::to_string).collect()).unwrap_or_default(),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut stmt = self.conn.prepare("SELECT id, name, path, closed_at IS NOT NULL FROM projects")?;
+        let projects = stmt
+            .query_map([], |r| {
+                let id: String = r.get(0)?;
+                let read = self.merges_read.borrow().get(&id).copied().flatten();
+                Ok((id, MissionProject { name: r.get(1)?, path: r.get(2)?, closed: r.get(3)?, read }))
+            })?
+            .collect::<Result<_, _>>()?;
+        let mut stmt = self.conn.prepare("SELECT id, name FROM pipelines")?;
+        let crew_names = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        Ok(ProductionRows { missions, projects, crew_names })
     }
 
     /// Find a workspace by `(project_id, branch)` regardless of status. There
@@ -9290,6 +9430,21 @@ impl Db {
         Ok(())
     }
 
+    /// Record the turns a stage's attempt used (#1876); `None` (nothing
+    /// reported) stores NULL, never 0, and clears an earlier attempt's.
+    pub fn set_run_stage_turns(&self, stage_id: &str, turns: Option<u32>) -> AppResult<()> {
+        self.conn.execute("UPDATE run_stages SET turns = ?2 WHERE id = ?1", params![stage_id, turns])?;
+        Ok(())
+    }
+
+    /// The turns a stage's last attempt used; `None` when it reported none.
+    pub fn run_stage_turns(&self, stage_id: &str) -> AppResult<Option<u32>> {
+        let turns = self
+            .conn
+            .query_row("SELECT turns FROM run_stages WHERE id = ?1", params![stage_id], |r| r.get::<_, Option<u32>>(0))?;
+        Ok(turns)
+    }
+
     /// Record the evidence of a stage's attempt (#1483); `None` clears an
     /// earlier attempt's.
     pub fn set_run_stage_evidence(&self, stage_id: &str, evidence: Option<&str>) -> AppResult<()> {
@@ -9806,7 +9961,7 @@ impl Db {
             "UPDATE run_stages
              SET status = 'pending', artifact = NULL, error = NULL,
                  started_at = NULL, finished_at = NULL, diff_snapshot = NULL,
-                 blocked_questions = NULL, secret_hold = NULL, ran_model = NULL, inference_geo = NULL, refused_calls = 0, evidence = NULL,
+                 blocked_questions = NULL, secret_hold = NULL, ran_model = NULL, inference_geo = NULL, refused_calls = 0, evidence = NULL, turns = NULL,
                  baseline_commit = NULL, co_writers = NULL, held_same_files = 0,
                  context_tokens = NULL, context_window = NULL, context_compact_at = NULL,
                  input_tokens = 0, output_tokens = 0, cost_usd = 0, feedback = ?2, resume_feedback = NULL
