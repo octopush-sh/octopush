@@ -1052,18 +1052,14 @@ impl Db {
         // already has them. NULL ⇒ none. Start this stage fresh puts them
         // back in the prompt; every other reset clears them.
         add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN resume_feedback TEXT")?;
-<<<<<<< HEAD
         // #1895: 1 ⇒ a Claude Code CLI stage that set no effort of its own, so
         // it ran at Claude Code's per-model default (beside `effort`, the
         // level it ran at when known). 0 ⇒ its own level, or not such a stage.
         add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN effort_default INTEGER NOT NULL DEFAULT 0")?;
-||||||| 41a3deb9
-=======
         // #1876: the turns the stage's last attempt used (an API stage's
         // rounds, a Claude stage's `num_turns`), for every run; evals read
         // it. NULL ⇒ not reported (Codex, older rows), never read as 0.
         add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN turns INTEGER")?;
->>>>>>> origin/main
         self.conn.execute_batch(
             "UPDATE pipelines SET updated_at = created_at WHERE updated_at IS NULL;
              UPDATE roles SET updated_at = created_at WHERE updated_at IS NULL;",
