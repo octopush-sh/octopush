@@ -242,7 +242,7 @@ vi.mock("../lib/claudeWaiting", async (importOriginal) => ({
 
 // ─── Import component after mocks ─────────────────────────────────
 
-const { TerminalPane, RESTARTED_NOTE, HEADER_GLIDE_MS, barrierLine, barrierNote } = await import("./TerminalPane");
+const { TerminalPane, RESTARTED_NOTE, HEADER_GLIDE_MS, barrierLine, barrierNote, blindedNote } = await import("./TerminalPane");
 const { useTerminalPrefs, TERMINAL_DEFAULTS } = await import("../stores/terminalPrefsStore");
 const { useTerminalsStore } = await import("../stores/terminalsStore");
 
@@ -1166,6 +1166,43 @@ describe("TerminalPane — the barrier's proof (#1787)", () => {
     expect(lines).toHaveLength(2);
     expect(lines[0]).toContain(barrierNote("bash"));
     expect(lines[1]).toContain("[process barrier not proven: this shell hasn't reported after its startup files.");
+  });
+});
+
+describe("TerminalPane — the credential blinds (#1790)", () => {
+  it("names the tools with no sign-in here and what to do, as the shell starts", async () => {
+    expect(blindedNote(["cargo"])).toBe(
+      "[cargo finds no sign-in here outside Octopush's check, such as by full path: this mission ships nothing. Run it by name, and a call the check allows uses your own.]",
+    );
+    expect(blindedNote(["glab", "podman", "cargo"])).toContain("[glab, podman and cargo find no sign-in here");
+    render(<TerminalPane terminalId="t-blind" workspaceId="ws-test" workspacePath="/ws" label="Main" shown focused />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const term = xtermHoisted.last!;
+    const blinded = (sessionId: string, tools: string[]) => act(() => emitEvent("pty://barrier", { sessionId, state: "blinded", tools }));
+    blinded("another-terminal", ["cargo"]);
+    blinded("t-blind", ["not a tool\x1b[2J"]);
+    expect(term.writeln).not.toHaveBeenCalled();
+    blinded("t-blind", ["podman", "cargo"]);
+    // It takes nothing from the proof's own line.
+    act(() => emitEvent("pty://barrier", { sessionId: "t-blind", state: "unproven", pushHeld: true, late: false }));
+    const lines = term.writeln.mock.calls.map((c: unknown[]) => String(c[0]));
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toContain(blindedNote(["podman", "cargo"]));
+  });
+
+  it("says a sign-in setting the startup files kept, and what to do, beside any verdict", () => {
+    const proof = { sessionId: "t", state: "proven", pushHeld: true, late: false } as const;
+    const one =
+      "[1 sign-in setting isn't held: this shell's startup files mark it readonly, so cargo, glab or podman may use your sign-in when they run outside Octopush's check. Take the readonly off it there.]";
+    expect(barrierLine({ ...proof, blinds: 0 })).toBeNull();
+    expect(barrierLine({ ...proof, blinds: 1 })).toBe(one);
+    expect(barrierLine({ ...proof, blinds: 2 })).toContain("[2 sign-in settings aren't held: this shell's startup files mark them readonly,");
+    const fell = barrierLine({ ...proof, state: "fell", missing: "1 token is still set", blinds: 1 });
+    expect(fell).toContain("1 token is still set.");
+    expect(fell).toMatch(/run unchecked here\.\] \[1 sign-in setting isn't held/);
   });
 });
 

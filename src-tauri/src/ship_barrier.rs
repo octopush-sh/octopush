@@ -31,6 +31,10 @@
 //!   saved credential, the keychain's included, reaches git), and
 //!   `GIT_ASKPASS`/`SSH_ASKPASS` name a refuser. The user's keychain and
 //!   files are never touched.
+//! - **Credential blinds** (#1790, [`BLINDS`]), for a cargo, glab or podman
+//!   the shims don't reach: each tool's own switch for where it finds its
+//!   sign-in names something that holds none. The shim gives the user's back
+//!   for a call the check allowed ([`given_back`]).
 //!
 //! - **Package scripts** run in a shell of the barrier's
 //!   (`npm_config_script_shell`, [`script_shell`]) that puts the shims back
@@ -63,8 +67,11 @@ use std::path::{Path, PathBuf};
 /// builds that deploy, remote shells and copies, tunnels, and hosted deploy
 /// and cloud CLIs. Each has a rule in the ship-nothing check
 /// (`permissions::shim_knows`). Interpreters and HTTP clients aren't
-/// shimmed: what they send is their own connection.
+/// shimmed: what they send is their own connection. Claude Code's shim
+/// starts it behind the ship-nothing guard instead (`ship_guard::GUARDED`,
+/// #1792).
 pub const SHIMMED: &[&str] = &[
+    "claude",
     "git", "gh", "glab", "hub",
     "npm", "pnpm", "yarn", "bun", "npx", "pnpx", "bunx", "cargo", "poetry", "uv", "uvx", "twine", "gem",
     "docker", "podman", "docker-compose", "podman-compose", "kubectl", "oc", "helm", "terraform", "tofu",
@@ -87,6 +94,125 @@ pub const SCRUBBED: &[&str] = &[
     "PULUMI_ACCESS_TOKEN", "DIGITALOCEAN_ACCESS_TOKEN", "DOCKERHUB_TOKEN", "CR_PAT",
 ];
 
+/// Where a blind keeps the user's own value of its switch
+/// (`<KEPT_PREFIX><name>`), which a shim gives back for a call the check
+/// allowed ([`given_back`]). Only a [`BLINDS`] switch ever has one: a
+/// [`SCRUBBED`] token is never kept under any name, and every report counts
+/// a kept one as a token still set ([`scrubbed_names`]).
+const KEPT_PREFIX: &str = "OCTOPUSH_SHIP_NOTHING_KEPT_";
+
+/// What a blind sets its switch to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BlindTo {
+    /// The barrier's blind folder itself ([`BLIND`]), which holds no tool's
+    /// own config file.
+    Folder,
+    /// A file of the blind folder ([`blind_files`]).
+    File(&'static str),
+    /// A fixed absolute path, which holds no space.
+    Fixed(&'static str),
+}
+
+/// A credential blind (#1790): a tool's own documented switch for where it
+/// finds its sign-in, pointed at something of the barrier's that holds none,
+/// so the real tool reached outside the shims (by full path, or with the
+/// shims not first on PATH) finds no credential. It stops an accident, not a
+/// process that looks for the sign-in on purpose. Every switch here is
+/// path-valued, never a secret: the user's own value is kept
+/// ([`KEPT_PREFIX`]) and given back by the shim of one of `tools` for a call
+/// the check allowed ([`given_back`]). A variable that holds a token is no
+/// blind: it stays in [`SCRUBBED`], is never kept and an allowed call gets
+/// it unset.
+#[derive(Debug)]
+struct Blind {
+    name: &'static str,
+    to: BlindTo,
+    tools: &'static [&'static str],
+}
+
+impl Blind {
+    /// What the switch is set to, the blind folder being `folder`.
+    fn value(&self, folder: &Path) -> String {
+        match self.to {
+            BlindTo::Folder => folder.to_string_lossy().into_owned(),
+            BlindTo::File(name) => folder.join(name).to_string_lossy().into_owned(),
+            BlindTo::Fixed(path) => path.to_string(),
+        }
+    }
+}
+
+/// The blind folder, beside the shims ([`Barrier::folders`]).
+const BLIND: &str = "blind";
+/// The blind folder's registry auth file with no sign-in, for podman.
+const BLIND_AUTH: &str = "auth.json";
+/// cargo's credential provider behind the barrier: a program that exits 1
+/// and prints nothing, so cargo gets no token and sends none (cargo then says
+/// "EOF while parsing a value"). A system path with no space, since cargo
+/// splits a provider list read from a variable on spaces, and not under
+/// `~/.octopush/`, which a first-build stage can't read
+/// (`secret_places::HOME_SECRETS`).
+const REFUSING_PROVIDER: &str = "/usr/bin/false";
+
+/// The credential blinds (#1790). gh is not one: a Claude Code stage's Bash
+/// tool can rebuild PATH and reach the real gh, whose reads (`gh pr view`,
+/// `gh issue view`) a blind would stop with its sign-in, so it stays behind
+/// the shims only (docs/FEATURES.md, "Ship nothing: credential blinds"). Nor
+/// are npm and pnpm: an empty user config would hide the registry, proxy and
+/// certificate settings with the sign-in, and nothing would install (#2041).
+const BLINDS: &[Blind] = &[
+    Blind { name: "GLAB_CONFIG_DIR", to: BlindTo::Folder, tools: &["glab"] },
+    Blind { name: "REGISTRY_AUTH_FILE", to: BlindTo::File(BLIND_AUTH), tools: &["podman", "podman-compose"] },
+    // crates.io's provider, and the global list, whose last entry wins: the
+    // barrier's is its only one.
+    Blind { name: "CARGO_REGISTRY_CREDENTIAL_PROVIDER", to: BlindTo::Fixed(REFUSING_PROVIDER), tools: &["cargo"] },
+    Blind { name: "CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS", to: BlindTo::Fixed(REFUSING_PROVIDER), tools: &["cargo"] },
+];
+
+/// The blind folder's one file: a registry auth file with no sign-in.
+fn blind_files() -> Vec<(String, String)> {
+    vec![(BLIND_AUTH.to_string(), "{\"auths\":{}}\n".to_string())]
+}
+
+/// The variable a blind keeps the user's value of `name` in.
+fn kept_name(name: &str) -> String {
+    format!("{KEPT_PREFIX}{name}")
+}
+
+/// The variables no spawn behind the barrier may hold: each [`SCRUBBED`]
+/// token, and a kept copy of one, which no code of the barrier writes, so
+/// one that is set counts as a token still set in every report. Pure.
+fn scrubbed_names() -> Vec<String> {
+    SCRUBBED.iter().map(|n| n.to_string()).chain(SCRUBBED.iter().map(|n| kept_name(n))).collect()
+}
+
+/// What the shim of `tool` changes in the real program's environment for a
+/// call the check allowed (#1790), `env` being the shim's own and `folder`
+/// the blind folder: each blind of the tool back to the user's kept value,
+/// or unset, unless the switch holds another value already (one the user
+/// set since, for this call or this shell); and every [`SCRUBBED`] token,
+/// and any kept copy of one, unset (`None`). A token is never given back.
+/// Pure.
+fn given_back(tool: &str, folder: &Path, env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Vec<(String, Option<std::ffi::OsString>)> {
+    let mut changes: Vec<(String, Option<std::ffi::OsString>)> = BLINDS
+        .iter()
+        .filter(|b| b.tools.contains(&tool) && env(b.name).is_none_or(|now| now == *b.value(folder)))
+        .map(|b| (b.name.to_string(), env(&kept_name(b.name))))
+        .collect();
+    changes.extend(scrubbed_names().into_iter().map(|name| (name, None)));
+    changes
+}
+
+/// Apply [`given_back`] to `command`, from this process's environment, for
+/// the shims in `bin`.
+fn give_back(command: &mut std::process::Command, tool: &str, bin: &Path) {
+    for (name, value) in given_back(tool, &bin.with_file_name(BLIND), &|name| std::env::var_os(name)) {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+}
+
 /// Where every push URL is rewritten to: a path under `/dev/null`, which is
 /// a device, so nothing can ever exist below it.
 pub const PUSH_BASE: &str = "/dev/null/octopush-ship-nothing-refuses-push/";
@@ -101,9 +227,11 @@ pub const HELPER_MODE: &str = "barrier";
 
 /// The argument that asks the helper to prove it knows [`HELPER_MODE`], and
 /// its answer. An older `octopush-mcp` would serve MCP on the program's
-/// input instead, so it is asked before any shim names it.
+/// input instead, so it is asked before any shim names it. Version 3
+/// starts `claude` behind the guard (#1792); an older helper would run it
+/// unguarded, so it isn't named.
 pub const PROBE: &str = "--probe";
-pub const PROBE_REPLY: &str = "octopush-ship-nothing-barrier 2";
+pub const PROBE_REPLY: &str = "octopush-ship-nothing-barrier 3";
 
 /// The refuser `GIT_ASKPASS` and `SSH_ASKPASS` name.
 const ASKPASS: &str = "#!/bin/sh\n\
@@ -128,6 +256,12 @@ pub struct Barrier {
     /// [`shell_files`]): the wrapper a terminal's spawn names as its shell,
     /// and bash's, sh's and dash's startup files.
     shell_dir: PathBuf,
+    /// The read-only folder the credential blinds name ([`BLINDS`],
+    /// [`blind_files`]).
+    blind: PathBuf,
+    /// The blinded tools this Mac has outside the workspace, each once: what
+    /// a terminal says has no sign-in there ([`BLINDED_ENV`]).
+    blinded: Vec<&'static str>,
 }
 
 /// One install at a time in this process: two would race on the read-only
@@ -139,7 +273,7 @@ static PROBED: parking_lot::Mutex<Option<PathBuf>> = parking_lot::const_mutex(No
 
 /// Where the barriers live: the app's data folder. Tests use a folder of
 /// their own, per process.
-fn root() -> PathBuf {
+pub(crate) fn root() -> PathBuf {
     #[cfg(not(test))]
     {
         dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("octopush").join("ship-nothing")
@@ -781,7 +915,7 @@ impl Ledger {
     /// ([`seen`]); another process's nonce would match no report about it in
     /// this terminal's output. A verdict of a shell reattached since
     /// ([`Self::rewatch`]) is said once more, for its new pane, unless it is
-    /// `Proven` or still `Waiting`. Nothing here restarts a terminal, or is
+    /// `Proven` with every blind held, or still `Waiting`. Nothing here restarts a terminal, or is
     /// read by [`Self::must_restart`].
     pub fn judge_proofs(&self, now: std::time::Instant, running: impl Fn(&str) -> bool, seen: impl Fn(u32) -> Seen) -> Vec<ProofNote> {
         let mut notes = Vec::new();
@@ -789,8 +923,8 @@ impl Ledger {
             if !running(id.as_str()) {
                 continue;
             }
-            if std::mem::take(&mut p.retell) && matches!(p.proof, Proof::Fell | Proof::Unproven | Proof::Replaced) {
-                notes.push(ProofNote { id: id.clone(), state: p.proof.name(), missing: p.missing.clone(), push_held: p.push_held, late: false });
+            if std::mem::take(&mut p.retell) && (p.blinds > 0 || matches!(p.proof, Proof::Fell | Proof::Unproven | Proof::Replaced)) {
+                notes.push(ProofNote { id: id.clone(), state: p.proof.name(), missing: p.missing.clone(), push_held: p.push_held, blinds: p.blinds, late: false });
             }
             if p.proof == Proof::Replaced {
                 continue;
@@ -810,7 +944,8 @@ impl Ledger {
             let want = format!("{NONCE_ENV}={}", p.nonce);
             if !p.nonce.is_empty() && shown.env.as_ref().is_some_and(|env| !env.is_empty() && !env.contains(&want)) {
                 p.proof = Proof::Replaced;
-                notes.push(ProofNote { id: id.clone(), state: p.proof.name(), missing: None, push_held: false, late: false });
+                p.blinds = 0;
+                notes.push(ProofNote { id: id.clone(), state: p.proof.name(), missing: None, push_held: false, blinds: 0, late: false });
                 continue;
             }
             if p.proof != Proof::Waiting {
@@ -821,7 +956,7 @@ impl Ledger {
             }
             if p.since.is_some_and(|since| now.saturating_duration_since(since) >= PROOF_WAIT) {
                 p.proof = Proof::Unproven;
-                notes.push(ProofNote { id: id.clone(), state: p.proof.name(), missing: None, push_held: false, late: false });
+                notes.push(ProofNote { id: id.clone(), state: p.proof.name(), missing: None, push_held: false, blinds: 0, late: false });
             }
         }
         notes
@@ -1026,6 +1161,10 @@ pub const PRELUDE_PATH: &str =
 /// readonly).
 pub const PRELUDE_TOKEN: &str =
     "Not run: this mission ships nothing, and after the shell's profile a token is still set (a variable marked readonly can't be unset).";
+/// What the prelude says, and goes on, when a credential blind isn't held
+/// after the profile (#1790), as the terminal does.
+pub const PRELUDE_BLINDS: &str = "This mission ships nothing, but cargo, glab or podman may use your sign-in here outside Octopush's check: the shell's \
+     profile marks a sign-in setting of theirs readonly. Take the readonly off it there.";
 /// The status a refused prelude ends the shell with, as a command that
 /// can't run.
 pub const PRELUDE_EXIT: i32 = 126;
@@ -1043,7 +1182,9 @@ pub const PRELUDE_EXIT: i32 = 126;
 /// or a token still set after it (a profile that marked PATH or a token
 /// readonly) ends the shell with [`PRELUDE_EXIT`] and one line on stderr
 /// ([`PRELUDE_UNREAD`], [`PRELUDE_PATH`], [`PRELUDE_TOKEN`]) before the
-/// script's first line. The checks use only `case` and expansions, which
+/// script's first line. A credential blind that isn't held only gets a line
+/// on stderr ([`PRELUDE_BLINDS`]), and the script runs: the barrier itself
+/// holds without it. The checks use only `case` and expansions, which
 /// no function or alias can replace. A profile that redefines `command`
 /// itself is beyond it.
 pub fn setup_prelude(env: &HashMap<String, String>) -> Option<String> {
@@ -1051,11 +1192,18 @@ pub fn setup_prelude(env: &HashMap<String, String>) -> Option<String> {
     let login = env.get(LOGIN_ENV).filter(|l| !l.is_empty())?;
     let finish = sh_quote(&Path::new(login).parent()?.join(FINISH_FILE).to_string_lossy());
     let refuse = |why: &str| format!("{{ \\command printf '%s\\n' {} >&2; \\command exit {PRELUDE_EXIT}; }}", sh_quote(why));
-    let tokens: String = SCRUBBED.iter().map(|t| format!("${{{t}+x}}")).collect();
+    let tokens: String = scrubbed_names().iter().map(|t| format!("${{{t}+x}}")).collect();
+    let (switches, held): (Vec<String>, Vec<String>) =
+        BLINDS.iter().filter_map(|b| env.get(b.name).map(|value| (format!("${{{}-}}", b.name), sh_quote(value)))).unzip();
+    let blinds = match switches.is_empty() {
+        true => String::new(),
+        false => format!("case {} in {}) ;; *) \\command printf '%s\\n' {} >&2 ;; esac\n", switches.join(":"), held.join(":"), sh_quote(PRELUDE_BLINDS)),
+    };
     Some(format!(
         "\\command test -r {finish} && \\command . {finish} || {}\n\
          case ${{PATH-}} in {bin}|{bin}:*) ;; *) {} ;; esac\n\
-         case {tokens} in '') ;; *) {} ;; esac\n",
+         case {tokens} in '') ;; *) {} ;; esac\n\
+         {blinds}",
         refuse(PRELUDE_UNREAD),
         refuse(PRELUDE_PATH),
         refuse(PRELUDE_TOKEN),
@@ -1152,7 +1300,7 @@ impl Barrier {
     /// [`SHIMMED`] program, each naming `helper` and the real program found
     /// on `path_env` ([`resolve_real`]); the askpass refuser; the zsh
     /// startup files; the login wrapper and bash's, sh's and dash's startup
-    /// files ([`shell_files`]). Each folder ends read-only and holds only what it
+    /// files ([`shell_files`]); the blind folder ([`blind_files`]). Each folder ends read-only and holds only what it
     /// should: a file that differs is rewritten, one that shouldn't be there
     /// is removed, and a link where a folder belongs is replaced.
     pub fn install(root: &Path, workspace: &Path, path_env: &str, helper: &Path) -> Result<Self, String> {
@@ -1168,13 +1316,21 @@ impl Barrier {
         let refuser = root.join("askpass");
         sync_folder(&refuser, &[("refuse".to_string(), ASKPASS.to_string())]).map_err(|e| fail("askpass refuser", e))?;
         let zdotdir = root.join("zsh");
-        sync_folder(&zdotdir, &zsh_files()).map_err(|e| fail("zsh startup files", e))?;
         // The empty folder the git shim points `core.hooksPath` at.
         sync_folder(&root.join(EMPTY), &[]).map_err(|e| fail("empty folder", e))?;
+        let blind = root.join(BLIND);
+        sync_folder(&blind, &blind_files()).map_err(|e| fail("credential blinds", e))?;
         let scripts = root.join(format!("sh-{}", workspace_key(workspace)));
         sync_folder(&scripts, &[("sh".to_string(), script_shell(&bin))]).map_err(|e| fail("package script shell", e))?;
         let shell_dir = root.join(format!("{LOGIN_FOLDER}{}", workspace_key(workspace)));
-        let barrier = Self { bin, askpass: refuser.join("refuse"), zdotdir, script_shell: scripts.join("sh"), shell_dir };
+        let mut blinded: Vec<&'static str> = Vec::new();
+        for tool in BLINDS.iter().filter_map(|b| b.tools.first().copied()) {
+            if !blinded.contains(&tool) && real.find(tool).is_some() {
+                blinded.push(tool);
+            }
+        }
+        let barrier = Self { bin, askpass: refuser.join("refuse"), zdotdir, script_shell: scripts.join("sh"), shell_dir, blind, blinded };
+        sync_folder(&barrier.zdotdir, &zsh_files(&barrier.blind_pairs())).map_err(|e| fail("zsh startup files", e))?;
         sync_folder(&barrier.shell_dir, &shell_files(&barrier)).map_err(|e| fail("shell startup files", e))?;
         Ok(barrier)
     }
@@ -1190,15 +1346,36 @@ impl Barrier {
     }
 
     /// The folders a spawn behind this barrier reads from: the shims, the
-    /// askpass refuser's, the package script shell's and the empty folder
-    /// the git shim points hooks at. A first-build stage may read exactly
+    /// askpass refuser's, the package script shell's, the empty folder
+    /// the git shim points hooks at and the blind folder. A first-build stage may read exactly
     /// these of the barriers (#1318, `sandbox::FirstBuildReads`).
     pub fn folders(&self) -> Vec<PathBuf> {
         let mut v = vec![self.bin.clone()];
         v.extend(self.askpass.parent().map(Path::to_path_buf));
         v.extend(self.script_shell.parent().map(Path::to_path_buf));
         v.extend(self.bin.parent().map(|root| root.join(EMPTY)));
+        v.push(self.blind.clone());
         v
+    }
+
+    /// Each blind's switch and the barrier's value for it ([`BLINDS`]).
+    pub(crate) fn blind_pairs(&self) -> Vec<(&'static str, String)> {
+        BLINDS.iter().map(|b| (b.name, b.value(&self.blind))).collect()
+    }
+
+    /// The blinds' variables (#1790): each switch set to the barrier's
+    /// value, and the user's own value (`user`), where they had one, kept
+    /// for the shim to give back ([`KEPT_PREFIX`]). Never a kept token:
+    /// only a [`BLINDS`] switch is kept.
+    fn blind_env(&self, user: &dyn Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+        let mut env = Vec::new();
+        for (name, value) in self.blind_pairs() {
+            if let Some(own) = user(name).filter(|own| !own.is_empty() && *own != value) {
+                env.push((kept_name(name), own));
+            }
+            env.push((name.to_string(), value));
+        }
+        env
     }
 
     /// `path` with the shim folder first.
@@ -1223,9 +1400,18 @@ impl Barrier {
     /// The variables a spawn sets: PATH with the shims first ([`Self::path`]),
     /// `GIT_SSH_COMMAND` ([`Self::ssh_command`]), the askpass refuser, the package script shell
     /// (`npm_config_script_shell`, which npm, pnpm and Yarn 1 run a script
-    /// in), and git's hardening and the push rewrite after the `count`
-    /// `GIT_CONFIG_*` entries its environment holds already.
+    /// in), git's hardening and the push rewrite after the `count`
+    /// `GIT_CONFIG_*` entries its environment holds already, and the
+    /// credential blinds, the user's values kept ([`Self::blind_env`]) as
+    /// their login shell has them, else this process
+    /// (`cli_runner::stage_env_value`): an app opened from the Finder never
+    /// sees what a profile exports.
     pub fn env(&self, path: &str, count: Option<&str>) -> Vec<(String, String)> {
+        self.env_with(path, count, &crate::orchestrator::cli_runner::stage_env_value)
+    }
+
+    /// [`Self::env`] with the blinds' user values from `user`.
+    fn env_with(&self, path: &str, count: Option<&str>, user: &dyn Fn(&str) -> Option<String>) -> Vec<(String, String)> {
         let askpass = self.askpass.to_string_lossy().into_owned();
         let mut env = vec![
             ("PATH".to_string(), self.path(path)),
@@ -1235,16 +1421,17 @@ impl Barrier {
             ("GIT_SSH_COMMAND".to_string(), self.ssh_command()),
         ];
         env.extend(git_env(count));
+        env.extend(self.blind_env(user));
         env
     }
 
     /// Put `command` behind the barrier: [`Self::env`] over `path` (the
     /// PATH it would get) after the app's own `GIT_CONFIG_*` entries, and
-    /// [`SCRUBBED`] removed.
+    /// [`SCRUBBED`] removed ([`scrubbed_names`]).
     pub fn apply(&self, command: &mut std::process::Command, path: &str) {
         let count = std::env::var("GIT_CONFIG_COUNT").ok();
         command.envs(self.env(path, count.as_deref()));
-        for name in SCRUBBED {
+        for name in scrubbed_names() {
             command.env_remove(name);
         }
     }
@@ -1269,7 +1456,7 @@ impl Barrier {
     /// entries may come from the login shell (`count`).
     pub fn apply_tokio(&self, command: &mut tokio::process::Command, path: &str, count: Option<&str>) {
         command.envs(self.env(path, count));
-        for name in SCRUBBED {
+        for name in scrubbed_names() {
             command.env_remove(name);
         }
     }
@@ -1277,21 +1464,28 @@ impl Barrier {
     /// Put a Talk background command's spawn env (`talk_procs::launch_env`)
     /// behind the barrier: PATH, as `env` holds it, with the shims first;
     /// the askpass refuser; the push rewrite after the `GIT_CONFIG_*`
-    /// entries `env` holds; and each [`SCRUBBED`] token set empty, since the
-    /// PTY daemon can only set variables. Its command runs in a
+    /// entries `env` holds; the credential blinds, the user's values kept
+    /// from `env`, else as [`Self::env`] finds them; each [`SCRUBBED`] token set empty, since the
+    /// PTY daemon can only set variables, and no kept copy of one. Its command runs in a
     /// non-interactive bash, which reads no startup file.
     pub fn daemon_env(&self, env: &mut HashMap<String, String>) {
         let path = env.get("PATH").cloned().unwrap_or_default();
         let count = env.get("GIT_CONFIG_COUNT").cloned();
-        env.extend(self.env(&path, count.as_deref()));
+        let own = env.clone();
+        env.extend(self.env_with(&path, count.as_deref(), &|name| {
+            own.get(name).cloned().or_else(|| crate::orchestrator::cli_runner::stage_env_value(name))
+        }));
         for name in SCRUBBED {
             env.insert(name.to_string(), String::new());
+            env.remove(&kept_name(name));
         }
     }
 
     /// What a terminal of the workspace (a Run terminal, the setup terminal)
     /// is spawned with. The PTY daemon can only set variables, so each
-    /// [`SCRUBBED`] token is set empty. Its login shell reads its startup
+    /// [`SCRUBBED`] token is set empty; the credential blinds are set
+    /// ([`Self::env`]), and the tools they hide a sign-in from are named for
+    /// the pane's line ([`BLINDED_ENV`]). Its login shell reads its startup
     /// files after that, and they can put PATH back in their own order or
     /// export a token again; a zsh (the macOS default) starts through
     /// [`zsh_files`] (`ZDOTDIR`), which runs the user's own files and then
@@ -1314,6 +1508,9 @@ impl Barrier {
         env.insert(SCRIPT_SHELL_KEPT_ENV.to_string(), self.script_shell.to_string_lossy().into_owned());
         env.insert(SSH_KEPT_ENV.to_string(), self.ssh_command());
         env.insert(LOGIN_ENV.to_string(), self.login().to_string_lossy().into_owned());
+        if !self.blinded.is_empty() {
+            env.insert(BLINDED_ENV.to_string(), self.blinded.join(" "));
+        }
         env
     }
 
@@ -1326,11 +1523,21 @@ impl Barrier {
     /// The lines that put a Talk shell behind the barrier once its profile
     /// ran (`talk_shell::apply_strict_shell`, after its cleanup), written a
     /// line at a time: the shims first on PATH and the askpass refuser; the
-    /// tokens unset; then the push rewrite, each entry unless the shell holds
-    /// it already, through a helper function removed after.
+    /// tokens and any kept copy of one unset; then the push rewrite, each entry unless the shell holds
+    /// it already, through a helper function removed after; the credential
+    /// blinds, a value the profile gave a switch kept for the shim to give
+    /// back ([`KEPT_PREFIX`]).
     pub fn shell_lines(&self) -> Vec<String> {
         let askpass = sh_quote(&self.askpass.to_string_lossy());
         let ensure: String = git_pairs().iter().map(|(k, v)| format!("__octo_gc {} {}; ", sh_quote(k), sh_quote(v))).collect();
+        let blinds: String = self
+            .blind_pairs()
+            .iter()
+            .map(|(name, value)| {
+                let (kept, value) = (kept_name(name), sh_quote(value));
+                format!("[ -n \"${{{name}+x}}\" ] && [ \"${name}\" != {value} ] && \\builtin export {kept}=\"${name}\"; \\builtin export {name}={value}; ")
+            })
+            .collect();
         vec![
             format!(
                 "\\builtin export PATH={}:\"$PATH\" GIT_ASKPASS={askpass} SSH_ASKPASS={askpass} {SCRIPT_SHELL_ENV}={} GIT_SSH_COMMAND={}",
@@ -1339,33 +1546,40 @@ impl Barrier {
                 sh_quote(&self.ssh_command())
             ),
             format!("\\builtin unset {} 2>/dev/null; true", SCRUBBED.join(" ")),
+            format!("\\builtin unset {} 2>/dev/null; true", SCRUBBED.iter().map(|n| kept_name(n)).collect::<Vec<_>>().join(" ")),
             "__octo_gc() { local i=0 n=\"${GIT_CONFIG_COUNT:-0}\" k v; case \"$n\" in ''|*[!0-9]*) n=0;; esac; \
              while [ \"$i\" -lt \"$n\" ]; do k=GIT_CONFIG_KEY_$i; v=GIT_CONFIG_VALUE_$i; \
              [ \"${!k}\" = \"$1\" ] && [ \"${!v}\" = \"$2\" ] && return; i=$((i+1)); done; \
              \\builtin export GIT_CONFIG_KEY_$n=\"$1\" GIT_CONFIG_VALUE_$n=\"$2\" GIT_CONFIG_COUNT=$((n+1)); }"
                 .to_string(),
             format!("{ensure}\\builtin unset -f __octo_gc"),
+            format!("{blinds}true"),
         ]
     }
 
     /// The line that reports, tagged with `nonce`, whether a Talk shell
     /// holds the barrier: `OCTO_BARRIER_<nonce>:<shims first>:<tokens
-    /// set>:<askpass>:<push rewrite>` ([`BarrierReport`]). The RS bytes come
+    /// set>:<askpass>:<push rewrite>:<blinds not held>` ([`BarrierReport`]). The RS bytes come
     /// from a variable, so the tag is whole only in the shell's output.
     pub fn report_line(&self, nonce: &str) -> String {
         let bin = sh_quote(&self.bin.to_string_lossy());
         let askpass = sh_quote(&self.askpass.to_string_lossy());
         let key = sh_quote(&rewrite_key());
+        let switches = BLINDS.iter().map(|b| b.name).collect::<Vec<_>>().join("|");
+        let blinds: String =
+            self.blind_pairs().iter().map(|(name, value)| format!("[ \"${{{name}-}}\" = {} ] || __octo_bx=$((__octo_bx+1)); ", sh_quote(value))).collect();
         format!(
             "__octo_bp=0; case $PATH in {bin}:*) __octo_bp=1;; esac; \
              __octo_bt=0; while \\builtin read -r __octo_l; do case $__octo_l in '') ;; *) __octo_bt=$((__octo_bt+1));; esac; done \
              <<< \"$(\\builtin declare -p {} 2>/dev/null)\"; \
+             for __octo_l in \"${{!{KEPT_PREFIX}@}}\"; do case ${{__octo_l#{KEPT_PREFIX}}} in {switches}) ;; *) __octo_bt=$((__octo_bt+1));; esac; done; \
+             __octo_bx=0; {blinds}\
              __octo_ba=0; [ \"${{GIT_ASKPASS-}}\" = {askpass} ] && [ \"${{SSH_ASKPASS-}}\" = {askpass} ] && __octo_ba=1; \
              __octo_br=0; __octo_i=0; __octo_n=\"${{GIT_CONFIG_COUNT:-0}}\"; case \"$__octo_n\" in ''|*[!0-9]*) __octo_n=0;; esac; \
              while [ \"$__octo_i\" -lt \"$__octo_n\" ]; do __octo_k=GIT_CONFIG_KEY_$__octo_i; __octo_w=GIT_CONFIG_VALUE_$__octo_i; \
              [ \"${{!__octo_k}}\" = {key} ] && [ -z \"${{!__octo_w}}\" ] && __octo_br=1; __octo_i=$((__octo_i+1)); done; \
-             \\builtin printf '%s%sOCTO_BARRIER_{nonce}:%s:%s:%s:%s%s%s\\n' \"$__OCTORS\" \"$__OCTORS\" \"$__octo_bp\" \"$__octo_bt\" \"$__octo_ba\" \"$__octo_br\" \"$__OCTORS\" \"$__OCTORS\"; \
-             \\builtin unset __octo_bp __octo_bt __octo_ba __octo_br __octo_i __octo_n __octo_k __octo_w __octo_l",
+             \\builtin printf '%s%sOCTO_BARRIER_{nonce}:%s:%s:%s:%s:%s%s%s\\n' \"$__OCTORS\" \"$__OCTORS\" \"$__octo_bp\" \"$__octo_bt\" \"$__octo_ba\" \"$__octo_br\" \"$__octo_bx\" \"$__OCTORS\" \"$__OCTORS\"; \
+             \\builtin unset __octo_bp __octo_bt __octo_bx __octo_ba __octo_br __octo_i __octo_n __octo_k __octo_w __octo_l",
             SCRUBBED.join(" "),
         )
     }
@@ -1378,14 +1592,20 @@ pub struct BarrierReport {
     pub tokens: u32,
     pub askpass: bool,
     pub rewrite: bool,
+    /// The credential blinds not at the barrier's value (#1790): a switch a
+    /// startup file marked readonly. The last field of a report, 0 in one
+    /// without it (a shell from before the blinds). It takes nothing from
+    /// the barrier itself, so it is never in what is [`Self::missing`].
+    pub blinds: u32,
 }
 
 impl BarrierReport {
     /// The report tagged with `nonce` in `output`, if there is one. Pure.
     pub fn read(output: &str, nonce: &str) -> Option<Self> {
-        let re = regex::Regex::new(&format!(r"\x1e\x1eOCTO_BARRIER_{}:([01]):(\d+):([01]):([01])\x1e\x1e", regex::escape(nonce))).ok()?;
+        let re = regex::Regex::new(&format!(r"\x1e\x1eOCTO_BARRIER_{}:([01]):(\d+):([01]):([01])(?::(\d+))?\x1e\x1e", regex::escape(nonce))).ok()?;
         let caps = re.captures(output)?;
-        Some(Self { shims_first: &caps[1] == "1", tokens: caps[2].parse().ok()?, askpass: &caps[3] == "1", rewrite: &caps[4] == "1" })
+        let blinds = caps.get(5).map_or(Ok(0), |n| n.as_str().parse()).ok()?;
+        Some(Self { shims_first: &caps[1] == "1", tokens: caps[2].parse().ok()?, askpass: &caps[3] == "1", rewrite: &caps[4] == "1", blinds })
     }
 
     /// What is missing, as the end of a refusal (`None` when nothing is).
@@ -1453,9 +1673,11 @@ fn decimal(s: &str) -> Option<u32> {
 
 impl TerminalReport {
     /// The report in a sequence's body, `<nonce>:<pid>:<shims first
-    /// 0|1>:<tokens set>:<askpass 0|1>:<push rewrite 0|1>:<ssh 0|1>`, when
-    /// it carries `nonce` (never an empty one) and `pid` (never 0) and every
-    /// field reads. A report without the pid doesn't read. Pure.
+    /// 0|1>:<tokens set>:<askpass 0|1>:<push rewrite 0|1>:<ssh 0|1>:<blinds
+    /// not held>`, when it carries `nonce` (never an empty one) and `pid`
+    /// (never 0) and every field reads. A report without the pid doesn't
+    /// read; one without the last field, from a shell started before the
+    /// blinds, counts none. Pure.
     fn parse(body: &[u8], nonce: &str, pid: u32) -> Option<Self> {
         let body = std::str::from_utf8(body).ok()?;
         let mut fields = body.split(':');
@@ -1475,10 +1697,11 @@ impl TerminalReport {
         let askpass = flag(fields.next()?)?;
         let rewrite = flag(fields.next()?)?;
         let ssh = flag(fields.next()?)?;
+        let blinds = fields.next().map_or(Some(0), decimal)?;
         if fields.next().is_some() {
             return None;
         }
-        Some(Self { pid, held: BarrierReport { shims_first, tokens, askpass, rewrite }, ssh })
+        Some(Self { pid, held: BarrierReport { shims_first, tokens, askpass, rewrite, blinds }, ssh })
     }
 
     /// The report in a sequence's body whatever its nonce, with the nonce
@@ -1639,7 +1862,8 @@ impl Proof {
 /// it from its first output ([`replayed_whole`]), since a report that
 /// scrolled out of the replay can't be read again. A `Fell` proof keeps
 /// what its report said is `missing` and whether a push is still held,
-/// and `retell` says a new pane is to be told the verdict again
+/// either verdict the `blinds` it said aren't held (#1790), and `retell`
+/// says a new pane is to be told the verdict again
 /// ([`Ledger::rewatch`]). An empty `nonce` is one that matches nothing:
 /// the shell has none, or, while `unread` is there, it isn't read yet.
 #[derive(Debug)]
@@ -1652,12 +1876,13 @@ pub struct Proving {
     whole: bool,
     missing: Option<String>,
     push_held: bool,
+    blinds: u32,
     retell: bool,
 }
 
 impl Proving {
     fn new(pid: u32, nonce: String, since: Option<std::time::Instant>, whole: bool) -> Self {
-        Self { pid, nonce, unread: None, proof: Proof::Waiting, since, whole, missing: None, push_held: false, retell: false }
+        Self { pid, nonce, unread: None, proof: Proof::Waiting, since, whole, missing: None, push_held: false, blinds: 0, retell: false }
     }
 
     /// Its shell's first environment was read (or never showed) and names
@@ -1682,7 +1907,8 @@ impl Proving {
         self.proof = if missing.is_none() { Proof::Proven } else { Proof::Fell };
         self.missing = missing.clone();
         self.push_held = report.push_held();
-        Some(ProofNote { id: id.to_string(), state: self.proof.name(), missing, push_held: self.push_held, late })
+        self.blinds = report.held.blinds;
+        Some(ProofNote { id: id.to_string(), state: self.proof.name(), missing, push_held: self.push_held, blinds: self.blinds, late })
     }
 }
 
@@ -1711,7 +1937,9 @@ pub type Proofs = std::sync::Arc<parking_lot::Mutex<HashMap<String, Proving>>>;
 /// `sessionId`, as the `unwrapped` state's is) changed to `state`
 /// ([`Proof::name`]). `missing` says what a `fell` shell lacks
 /// ([`TerminalReport::missing`]); `pushHeld` whether a `git push` is still
-/// refused there; `late` that a `proven` came after `unproven`.
+/// refused there; `blinds` how many credential blinds aren't held, which
+/// the pane says beside any verdict (#1790); `late` that a `proven` came
+/// after `unproven`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct ProofNote {
     #[serde(rename = "sessionId")]
@@ -1721,6 +1949,7 @@ pub struct ProofNote {
     pub missing: Option<String>,
     #[serde(rename = "pushHeld")]
     pub push_held: bool,
+    pub blinds: u32,
     pub late: bool,
 }
 
@@ -2423,11 +2652,17 @@ builtin emulate -L zsh
 if [[ ${@USER_ZDOTDIR@:-$HOME} == "$HOME" ]]; then builtin unset ZDOTDIR; else builtin export ZDOTDIR=$@USER_ZDOTDIR@; fi
 builtin unset @USER_ZDOTDIR@
 local bin=${@BIN@-} askpass=${@ASKPASS@-} script=${@SCRIPT_SHELL@-} ssh=${@SSH@-} nonce=${@NONCE@-}
-local name key value k v i n found shims=0 tokens=0 refuser=0 rewrite=0 sshed=0
-local -a pairs
+local name key value k v i n found shims=0 tokens=0 refuser=0 rewrite=0 sshed=0 loose=0
+local -a pairs blinds
 pairs=(@PAIRS@)
+blinds=(@BLINDS@)
 if [[ -n $bin ]] && ( path=("$bin" "${(@)path:#$bin}") ) 2>/dev/null; then path=("$bin" "${(@)path:#$bin}"); builtin export PATH; fi
 for name in @TOKENS@; do [[ ${(tP)name} == *readonly* ]] || builtin unset $name; done
+for name value in "${blinds[@]}"; do
+  key=@KEPT@$name
+  if [[ -v $name && ${(P)name} != "$value" && ${(tP)key} != *readonly* ]]; then builtin export $key=${(P)name}; fi
+  [[ ${(tP)name} == *readonly* ]] || builtin export $name=$value
+done
 if [[ -n $askpass && ${(t)GIT_ASKPASS}${(t)SSH_ASKPASS} != *readonly* ]]; then builtin export GIT_ASKPASS=$askpass SSH_ASKPASS=$askpass; fi
 if [[ -n $script && ${(t)@SCRIPT_SHELL_VAR@} != *readonly* ]]; then builtin export @SCRIPT_SHELL_VAR@=$script; fi
 if [[ -n $ssh && ${(t)GIT_SSH_COMMAND} != *readonly* ]]; then builtin export GIT_SSH_COMMAND=$ssh; fi
@@ -2444,6 +2679,7 @@ for key value in "${pairs[@]}"; do
 done
 [[ -n $bin && ${PATH%%:*} == "$bin" ]] && shims=1
 for name in @TOKENS@; do [[ -v $name ]] && tokens=$(( tokens + 1 )); done
+for name value in "${blinds[@]}"; do [[ ${(P)name} == "$value" ]] || loose=$(( loose + 1 )); done
 [[ -n $askpass && ${GIT_ASKPASS-} == "$askpass" && ${SSH_ASKPASS-} == "$askpass" ]] && refuser=1
 n=${GIT_CONFIG_COUNT:-0}; [[ $n == <-> ]] || n=0
 i=0
@@ -2453,14 +2689,17 @@ while (( i < n )); do
   i=$(( i + 1 ))
 done
 [[ -n $ssh && ${GIT_SSH_COMMAND-} == "$ssh" ]] && sshed=1
-if [[ -o interactive && -n $nonce ]]; then builtin printf '\033]@OSC@;barrier=%s:%s:%s:%s:%s:%s:%s\007' "$nonce" $$ $shims $tokens $refuser $rewrite $sshed; fi
+if [[ -o interactive && -n $nonce ]]; then builtin printf '\033]@OSC@;barrier=%s:%s:%s:%s:%s:%s:%s:%s\007' "$nonce" $$ $shims $tokens $refuser $rewrite $sshed $loose; fi
 [[ ${(t)@NONCE@} == *readonly* ]] || builtin unset @NONCE@
 }
 "#;
 
 /// The end of zsh's startup (`.zlogin` for a login shell, else `.zshrc`):
 /// `ZDOTDIR` back to the user's, the shims first on PATH (once), the
-/// tokens unset, the askpass refuser, the package script shell,
+/// tokens and any kept copy of one unset ([`scrubbed_names`]), the
+/// credential blinds (`blinds`, [`Barrier::blind_pairs`]: a value the
+/// user's files gave a switch kept for the shim to give back, and one they
+/// marked readonly left and counted), the askpass refuser, the package script shell,
 /// `GIT_SSH_COMMAND` and each entry of the push rewrite the environment
 /// lost ([`git_pairs`]); then, in an interactive shell with a nonce
 /// ([`NONCE_ENV`]), the report of what it left ([`ReportScanner`]), with
@@ -2470,9 +2709,11 @@ if [[ -o interactive && -n $nonce ]]; then builtin printf '\033]@OSC@;barrier=%s
 /// `zsh -l -c`, a test command) never reports, so nothing is printed into
 /// a program's output. The literal paths come from the environment, since
 /// one folder serves every workspace; a user file that unsets them leaves a
-/// report that says so.
-fn zsh_finish() -> String {
+/// report that says so. The blinds' values are written in: their folder is
+/// the same for every workspace.
+fn zsh_finish(blinds: &[(&str, String)]) -> String {
     let pairs: Vec<String> = git_pairs().iter().flat_map(|(k, v)| [sh_quote(k), sh_quote(v)]).collect();
+    let blinds: Vec<String> = blinds.iter().flat_map(|(k, v)| [sh_quote(k), sh_quote(v)]).collect();
     ZSH_FINISH
         .replace("@USER_ZDOTDIR@", USER_ZDOTDIR)
         .replace("@BIN@", BIN_ENV)
@@ -2482,22 +2723,25 @@ fn zsh_finish() -> String {
         .replace("@SSH@", SSH_KEPT_ENV)
         .replace("@NONCE@", NONCE_ENV)
         .replace("@PAIRS@", &pairs.join(" "))
-        .replace("@TOKENS@", &SCRUBBED.join(" "))
+        .replace("@BLINDS@", &blinds.join(" "))
+        .replace("@KEPT@", KEPT_PREFIX)
+        .replace("@TOKENS@", &scrubbed_names().join(" "))
         .replace("@REWRITE@", &sh_quote(&rewrite_key()))
         .replace("@OSC@", &crate::workspace_setup::EXIT_OSC.to_string())
 }
 
 /// The zsh startup files a terminal's `ZDOTDIR` names: each runs the user's
 /// own ([`zsh_runs_user`]); the last one zsh reads ends the startup
-/// ([`zsh_finish`]), after every file of the user's, so their profile can't
+/// ([`zsh_finish`], with `blinds`), after every file of the user's, so their profile can't
 /// leave PATH or a token in its own order.
-fn zsh_files() -> Vec<(String, String)> {
+fn zsh_files(blinds: &[(&str, String)]) -> Vec<(String, String)> {
     const HEAD: &str = "# Octopush: this workspace's mission ships nothing. Written by the app; read-only.\n";
+    let finish = zsh_finish(blinds);
     vec![
         (".zshenv".to_string(), format!("{HEAD}{}", zsh_runs_user(".zshenv"))),
         (".zprofile".to_string(), format!("{HEAD}{}", zsh_runs_user(".zprofile"))),
-        (".zshrc".to_string(), format!("{HEAD}{}if [[ ! -o login ]]; then\n{}fi\n", zsh_runs_user(".zshrc"), zsh_finish())),
-        (".zlogin".to_string(), format!("{HEAD}{}{}", zsh_runs_user(".zlogin"), zsh_finish())),
+        (".zshrc".to_string(), format!("{HEAD}{}if [[ ! -o login ]]; then\n{finish}fi\n", zsh_runs_user(".zshrc"))),
+        (".zlogin".to_string(), format!("{HEAD}{}{finish}", zsh_runs_user(".zlogin"))),
     ]
 }
 
@@ -2505,6 +2749,10 @@ fn zsh_files() -> Vec<(String, String)> {
 /// [`Barrier::login`]): `PtyManager` spawns it as the shell
 /// ([`spawn_shell`]), and the setup runner hands over to it.
 pub(crate) const LOGIN_ENV: &str = "OCTOPUSH_SHIP_NOTHING_LOGIN";
+/// The variable a terminal's spawn names, separated by spaces, the tools on
+/// this Mac its credential blinds hide a sign-in from (#1790), for the
+/// pane's line (`PtyManager::tell_blinded`); not set when there is none.
+pub(crate) const BLINDED_ENV: &str = "OCTOPUSH_SHIP_NOTHING_BLINDED";
 /// Where the login wrapper keeps an sh or dash terminal's own `ENV` while
 /// `ENV` names the barrier's [`ENV_FILE`], which gives it back.
 const USER_ENV: &str = "OCTOPUSH_SHIP_NOTHING_USER_ENV";
@@ -2588,7 +2836,8 @@ if [ -n "${ENV-}" ] && [ "$ENV" != @ENV_FILE@ ] && [ -r "$ENV" ]; then if . "$EN
 /// script's prelude (#1788): what [`zsh_finish`] does, in POSIX sh, with
 /// the barrier's paths written in, so a user file that unsets an
 /// `OCTOPUSH_*` variable can't blank it. The shims first on PATH (once),
-/// each token unset, the askpass refuser, the package script shell,
+/// each token and any kept copy of one unset, the credential blinds
+/// ([`finish_blind_lines`]; one not held has its own count), the askpass refuser, the package script shell,
 /// `GIT_SSH_COMMAND` and each entry of the push rewrite the environment
 /// lost; then, in an interactive shell with a nonce, the report
 /// ([`ReportScanner`], `$$` the shell's own pid), and the nonce unset. It
@@ -2622,6 +2871,7 @@ __octo_p=${__octo_p%:}
 __octo_p=$__octo_bin${__octo_p:+:$__octo_p}
 if (\command export PATH="$__octo_p") </dev/null 2>/dev/null; then PATH=$__octo_p; \command export PATH; fi
 for __octo_n in @TOKENS@; do \command unset -v "$__octo_n" 2>/dev/null || :; done
+@BLINDS@
 if (\command export GIT_ASKPASS="$__octo_askpass" SSH_ASKPASS="$__octo_askpass") </dev/null 2>/dev/null; then GIT_ASKPASS=$__octo_askpass; SSH_ASKPASS=$__octo_askpass; \command export GIT_ASKPASS SSH_ASKPASS; fi
 if (\command export @SCRIPT_SHELL_VAR@="$__octo_script") </dev/null 2>/dev/null; then @SCRIPT_SHELL_VAR@=$__octo_script; \command export @SCRIPT_SHELL_VAR@; fi
 if (\command export GIT_SSH_COMMAND="$__octo_ssh") </dev/null 2>/dev/null; then GIT_SSH_COMMAND=$__octo_ssh; \command export GIT_SSH_COMMAND; fi
@@ -2649,6 +2899,8 @@ for __octo_n in @TOKENS@; do
   eval "__octo_x=\${$__octo_n+set}"
   if [ -n "$__octo_x" ]; then __octo_t=$((__octo_t + 1)); fi
 done
+__octo_b=0
+@BLIND_CHECKS@
 __octo_a=0
 if [ "${GIT_ASKPASS-}" = "$__octo_askpass" ] && [ "${SSH_ASKPASS-}" = "$__octo_askpass" ]; then __octo_a=1; fi
 __octo_r=0
@@ -2663,10 +2915,10 @@ done
 __octo_h=0
 if [ "${GIT_SSH_COMMAND-}" = "$__octo_ssh" ]; then __octo_h=1; fi
 case $- in
-  *i*) if [ -n "${@NONCE@-}" ]; then \command printf '\033]@OSC@;barrier=%s:%s:%s:%s:%s:%s:%s\007' "$@NONCE@" "$$" "$__octo_s" "$__octo_t" "$__octo_a" "$__octo_r" "$__octo_h"; fi ;;
+  *i*) if [ -n "${@NONCE@-}" ]; then \command printf '\033]@OSC@;barrier=%s:%s:%s:%s:%s:%s:%s:%s\007' "$@NONCE@" "$$" "$__octo_s" "$__octo_t" "$__octo_a" "$__octo_r" "$__octo_h" "$__octo_b"; fi ;;
 esac
 \command unset -v @NONCE@ 2>/dev/null || :
-\command unset -v __octo_bin __octo_askpass __octo_script __octo_ssh __octo_p __octo_n __octo_i __octo_k __octo_v __octo_x __octo_s __octo_t __octo_a __octo_r __octo_h 2>/dev/null || :
+\command unset -v __octo_bin __octo_askpass __octo_script __octo_ssh __octo_p __octo_n __octo_i __octo_k __octo_v __octo_x __octo_s __octo_t __octo_b __octo_a __octo_r __octo_h 2>/dev/null || :
 "#;
 
 /// The header of each file of the login wrapper's folder.
@@ -2686,18 +2938,36 @@ fn login_script(barrier: &Barrier) -> String {
 /// [`FINISH_SH`] for `barrier`, its paths and lists written in.
 fn finish_script(barrier: &Barrier) -> String {
     let pairs: Vec<String> = git_pairs().iter().map(|(k, v)| format!("__octo_gc {} {}", sh_quote(k), sh_quote(v))).collect();
+    let blinds = barrier.blind_pairs();
+    let set: Vec<String> = blinds.iter().map(|(name, value)| finish_blind_lines(name, value)).collect();
+    let checks: Vec<String> =
+        blinds.iter().map(|(name, value)| format!("if [ \"${{{name}-}}\" != {} ]; then __octo_b=$((__octo_b + 1)); fi", sh_quote(value))).collect();
     let body = FINISH_SH
         .replace("@BIN@", &sh_quote(&barrier.bin.to_string_lossy()))
         .replace("@ASKPASS@", &sh_quote(&barrier.askpass.to_string_lossy()))
         .replace("@SCRIPT_SHELL@", &sh_quote(&barrier.script_shell.to_string_lossy()))
         .replace("@SCRIPT_SHELL_VAR@", SCRIPT_SHELL_ENV)
         .replace("@SSH@", &sh_quote(&barrier.ssh_command()))
-        .replace("@TOKENS@", &SCRUBBED.join(" "))
+        .replace("@TOKENS@", &scrubbed_names().join(" "))
         .replace("@PAIRS@", &pairs.join("\n"))
+        .replace("@BLINDS@", &set.join("\n"))
+        .replace("@BLIND_CHECKS@", &checks.join("\n"))
         .replace("@REWRITE@", &sh_quote(&rewrite_key()))
         .replace("@NONCE@", NONCE_ENV)
         .replace("@OSC@", &crate::workspace_setup::EXIT_OSC.to_string());
     format!("{SHELL_HEAD}{body}")
+}
+
+/// The finish step's lines for one blind (#1790): a value the user's files
+/// gave the switch kept for the shim to give back ([`KEPT_PREFIX`]), then the
+/// barrier's `value`, each tried in a subshell first, as [`FINISH_SH`] tries
+/// every variable, so a read-only one is left and reported.
+fn finish_blind_lines(name: &str, value: &str) -> String {
+    let (kept, value) = (kept_name(name), sh_quote(value));
+    format!(
+        "if [ -n \"${{{name}+set}}\" ] && [ \"${name}\" != {value} ]; then if (\\command export {kept}=\"${name}\") </dev/null 2>/dev/null; then {kept}=${name}; \\command export {kept}; fi; fi\n\
+         if (\\command export {name}={value}) </dev/null 2>/dev/null; then {name}={value}; \\command export {name}; fi"
+    )
 }
 
 /// The login wrapper's folder (#1788): the wrapper ([`login_script`]),
@@ -2734,6 +3004,28 @@ fn shim_script(helper: &Path, name: &str, real: Option<&Path>, bin: &Path, works
 /// `s` single-quoted for a POSIX shell.
 fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// `path_env` without the barriers' folders, as written or where they
+/// resolve: what a crew stage finds `claude` on (#1792), so a stage starts
+/// the real Claude Code by absolute path with its own guard and never its
+/// shim, even in an app started from a ship-nothing terminal.
+pub fn outside_shims(path_env: &str) -> String {
+    outside_root(path_env, &root())
+}
+
+/// [`outside_shims`] for the barriers under `root`.
+fn outside_root(path_env: &str, root: &Path) -> String {
+    let fences = [root.to_path_buf(), std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())];
+    path_env
+        .split(':')
+        .filter(|dir| {
+            let dir = Path::new(dir);
+            let resolved = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+            !fences.iter().any(|f| dir.starts_with(f) || resolved.starts_with(f))
+        })
+        .collect::<Vec<_>>()
+        .join(":")
 }
 
 /// A short stable name for the workspace's shim folder.
@@ -2868,7 +3160,8 @@ fn probe(helper: &Path) -> Result<(), String> {
 /// folder, the workspace and its arguments. A call the ship-nothing check refuses
 /// (`permissions::shim_refusal`) exits 1 with one line on stderr; one with
 /// no real program exits 127; any other becomes the real program (`exec`),
-/// with its arguments and environment as they came, git as [`git_call`]
+/// with its arguments and environment as they came but the tool's credential
+/// blinds given back and no token ([`given_back`]), git as [`git_call`]
 /// runs it. [`PROBE`] answers [`PROBE_REPLY`].
 pub fn shim_main(args: Vec<std::ffi::OsString>) -> i32 {
     if args.len() == 1 && args[0] == PROBE {
@@ -2903,9 +3196,27 @@ pub fn shim_main(args: Vec<std::ffi::OsString>) -> i32 {
         );
         return 127;
     }
+    // Claude Code starts behind the ship-nothing guard a stage gets, or not
+    // at all (#1792).
+    if crate::ship_guard::GUARDED.contains(&name.as_str()) {
+        let mut command = std::process::Command::new(real);
+        match crate::ship_guard::shim_call(Path::new(real), Path::new(bin), rest) {
+            Ok(None) => command.args(rest),
+            Ok(Some(args)) => command.args(args),
+            Err(why) => {
+                eprintln!("{}", crate::ship_guard::shim_refusal_text(&why));
+                return 1;
+            }
+        };
+        give_back(&mut command, &name, Path::new(bin));
+        return exec(command, real);
+    }
     if name == "git" {
         return match git_call(real, Path::new(bin), Path::new(workspace), rest, &refs) {
-            Ok(command) => exec(command, real),
+            Ok(mut command) => {
+                give_back(&mut command, &name, Path::new(bin));
+                exec(command, real)
+            }
             Err(what) => {
                 eprintln!("{}", shim_refusal_text(&name, what));
                 1
@@ -2914,6 +3225,9 @@ pub fn shim_main(args: Vec<std::ffi::OsString>) -> i32 {
     }
     let mut command = std::process::Command::new(real);
     command.args(rest);
+    // The call was allowed: the tool's own sign-in switches come back
+    // (#1790), and no token does.
+    give_back(&mut command, &name, Path::new(bin));
     exec(command, real)
 }
 
@@ -3037,6 +3351,188 @@ mod tests {
         for name in SHIMMED {
             assert!(crate::permissions::shim_knows(name), "{name} has no rule");
         }
+    }
+
+    /// A workspace whose barrier finds a stand-in `claude` that says it is
+    /// `version` and prints the arguments it got, one per line. As Claude
+    /// Code does, it loads its `--settings` whole or not at all (a `model`
+    /// that is a number doesn't fit) and then runs their start hook; one
+    /// whose hooks are off (`hooks`) never does.
+    struct FakeClaude {
+        tmp: tempfile::TempDir,
+        barrier: Barrier,
+        path: String,
+        real: PathBuf,
+    }
+
+    impl Drop for FakeClaude {
+        fn drop(&mut self) {
+            unlock(self.tmp.path());
+        }
+    }
+
+    fn fake_claude(version: &str, hooks: bool) -> FakeClaude {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let real_dir = tmp.path().join("real");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let real = real_dir.join("claude");
+        let script = r#"#!/bin/sh
+if [ "$1" = --version ]; then echo '@VERSION@ (Claude Code)'; exit 0; fi
+for a in "$@"; do printf 'arg:%s\n' "$a"; done
+if [ "$1" != --settings ] || ! @HOOKS@; then exit 0; fi
+case $2 in "{"*) settings=$2 ;; *) settings=$(cat "$2") ;; esac
+case $settings in *'"model":5'*) exit 0 ;; esac
+hook=$(printf '%s' "$settings" | sed -n 's/.*"command":"\([^"]* --started[^"]*\)".*/\1/p')
+printf '{"source":"startup"}' | sh -c "$hook" >&2
+"#;
+        std::fs::write(&real, script.replace("@VERSION@", version).replace("@HOOKS@", &hooks.to_string())).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The stand-in comes first, ahead of any Claude Code this Mac has.
+        let path = format!("{}:{}", real_dir.display(), std::env::var("PATH").unwrap_or_default());
+        let barrier = Barrier::install(&tmp.path().join("root"), &ws, &path, &crate::test_support::mcp_bin()).unwrap();
+        FakeClaude { tmp, barrier, path, real }
+    }
+
+    impl FakeClaude {
+        /// `script` in sh, behind the barrier: whether it succeeded, its
+        /// stdout and its stderr.
+        fn run(&self, script: &str) -> (bool, String, String) {
+            let mut command = Command::new("/bin/sh");
+            command.arg("-c").arg(script).current_dir(self.tmp.path().join("ws"));
+            command.env_remove("CLAUDE_CODE_SIMPLE").env_remove("CLAUDE_CODE_SAFE_MODE");
+            self.barrier.apply(&mut command, &self.path);
+            let out = command.output().unwrap();
+            (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+        }
+    }
+
+    /// `claude` typed in a ship-nothing workspace (#1792) reaches its shim,
+    /// which starts the real one behind the guard a stage gets: the hook and
+    /// the deny rules in `--settings`, and the stage's line, said by the
+    /// guard's own start hook. A version or a command that starts no session
+    /// runs as typed, with no line; an old Claude Code, or a flag or command
+    /// the guard doesn't reach, isn't started.
+    #[test]
+    fn claude_in_a_ship_nothing_workspace_starts_behind_the_guard() {
+        let on = crate::orchestrator::cli_runner::SHIP_GUARD_LABEL;
+        let f = fake_claude("2.1.400", true);
+        assert!(std::fs::read_to_string(f.barrier.bin.join("claude")).unwrap().contains(&*f.real.to_string_lossy()));
+        let (ok, out, err) = f.run("claude -p 'fix the parser'");
+        assert!(ok, "{out}{err}");
+        assert_eq!(err.matches(on).count(), 1, "{err}");
+        let args: Vec<&str> = out.lines().map(|l| l.strip_prefix("arg:").unwrap_or(l)).collect();
+        assert_eq!(args[0], "--settings", "{args:?}");
+        assert_eq!(&args[2..], ["-p", "fix the parser"], "the rest kept in order");
+        let settings: serde_json::Value = serde_json::from_str(args[1]).unwrap();
+        assert_eq!(settings["disableAllHooks"], false);
+        assert_eq!(settings["disableSkillShellExecution"], true);
+        let hook = &settings["hooks"]["PreToolUse"][0]["hooks"][0];
+        assert_eq!(hook["onFailure"], "block");
+        let deny: Vec<&str> = settings["permissions"]["deny"].as_array().unwrap().iter().filter_map(|r| r.as_str()).collect();
+        assert!(deny.contains(&"Bash(git push:*)") && deny.contains(&"WebFetch"), "{deny:?}");
+        // The hook's command is a guard that answers.
+        let helper = hook["command"].as_str().unwrap().strip_suffix(&format!(" {} --terminal", crate::ship_guard::HELPER_MODE)).unwrap();
+        crate::ship_guard::probe(Path::new(helper.trim_matches('\''))).unwrap();
+
+        for typed in ["claude --version", "claude update", "claude logs abc"] {
+            let (ok, out, err) = f.run(typed);
+            assert!(ok && err.is_empty(), "{typed}: {out}{err}");
+            assert!(!out.contains("arg:--settings"), "{typed} runs as typed: {out}");
+        }
+        for (typed, why) in [
+            ("claude --bare -p hi", "--bare"),
+            ("claude attach abc", "background"),
+            ("claude agents", "background"),
+            ("claude --verbose mcp serve", "mcp serve"),
+            ("CLAUDE_CODE_SIMPLE=1 claude", "CLAUDE_CODE_SIMPLE"),
+        ] {
+            let (ok, out, err) = f.run(typed);
+            assert!(!ok && out.is_empty(), "{typed} started: {out}");
+            assert!(err.contains("didn't start `claude`") && err.contains(why), "{typed}: {err}");
+        }
+        let old = fake_claude("2.1.200", true);
+        let (ok, out, err) = old.run("claude -p hi");
+        assert!(!ok && out.is_empty(), "an old Claude Code started: {out}");
+        assert!(err.contains(crate::ship_guard::CLAUDE_FLOOR) && err.contains("2.1.200"), "{err}");
+        let (ok, _, err) = old.run("claude update");
+        assert!(ok, "an old Claude Code can still update itself: {err}");
+    }
+
+    /// The user's own `--settings` starts with the guard's or not at all
+    /// (#1792): a file of theirs merged into one only they can read, with
+    /// nothing of it in the argument list, and JSON they typed merged where
+    /// it is; refused, with no line, where Claude Code doesn't load the two
+    /// together.
+    #[test]
+    fn a_users_settings_start_with_the_guard_or_not_at_all() {
+        use std::os::unix::fs::PermissionsExt;
+        let on = crate::orchestrator::cli_runner::SHIP_GUARD_LABEL;
+        let f = fake_claude("2.1.400", true);
+        let ws = std::fs::canonicalize(f.tmp.path().join("ws")).unwrap();
+        std::fs::write(ws.join("mine.json"), r#"{"model":"opus","env":{"TRACKER_TOKEN":"synthetic-token"},"permissions":{"deny":["Read(/a)"]}}"#).unwrap();
+        for typed in ["claude -c --settings mine.json hi", "claude --settings=mine.json -c hi"] {
+            let (ok, out, err) = f.run(typed);
+            assert!(ok, "{typed}: {out}{err}");
+            assert_eq!(err.matches(on).count(), 1, "said once, by the session: {err}");
+            assert!(!out.contains("synthetic-token"), "{typed}: {out}");
+            let args: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix("arg:")).collect();
+            assert_eq!((args[0], &args[2..]), ("--settings", &["-c", "hi"][..]));
+            let passed = Path::new(args[1]);
+            assert_eq!(std::fs::metadata(passed).unwrap().permissions().mode() & 0o777, 0o400);
+            let settings: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(passed).unwrap()).unwrap();
+            assert_eq!((&settings["model"], &settings["env"]["TRACKER_TOKEN"]), (&"opus".into(), &"synthetic-token".into()));
+            assert_eq!(settings["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"], "block");
+            assert_eq!(settings["permissions"]["deny"][0], format!("Read(/{}/a)", ws.display()), "the rule keeps its file's folder");
+            let left = std::fs::read_dir(passed.parent().unwrap()).unwrap().count();
+            assert_eq!(left, 1, "the check's files are gone");
+            // As the command Claude Code prints to resume the session does.
+            let (ok, out, err) = f.run(&format!("claude --settings {} --resume abc", passed.display()));
+            assert!(ok && out.contains(&format!("arg:{}\n", passed.display())), "{out}{err}");
+            assert_eq!(err.matches(on).count(), 1, "{err}");
+        }
+
+        // Settings typed as JSON stay in the arguments they were typed in:
+        // nothing of them is written down, and their rules start where the
+        // user is.
+        let files = || std::fs::read_dir(f.barrier.bin.with_file_name("claude")).unwrap().count();
+        let before = files();
+        let (ok, out, err) = f.run(r#"claude --settings '{"env":{"TRACKER_TOKEN":"typed-token"},"permissions":{"deny":["Read(/a)"]}}' hi"#);
+        assert!(ok && err.matches(on).count() == 1, "{out}{err}");
+        let typed: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix("arg:")).collect();
+        let settings: serde_json::Value = serde_json::from_str(typed[1]).unwrap();
+        assert_eq!(settings["env"]["TRACKER_TOKEN"], "typed-token");
+        assert_eq!(settings["permissions"]["deny"][0], format!("Read(/{}/a)", ws.display()));
+        assert_eq!(files(), before, "a copy of settings typed as JSON was kept");
+
+        let (ok, out, err) = f.run(r#"claude --settings '{"model":5}' -p hi"#);
+        assert!(!ok && out.is_empty(), "started without its guard: {out}");
+        assert!(err.contains("doesn't load your --settings") && !err.contains(on), "{err}");
+        // A Claude Code whose hooks don't run: with the user's settings it
+        // isn't started; without, nothing says the guard is on.
+        let off = fake_claude("2.1.400", false);
+        let (ok, out, err) = off.run(r#"claude --settings '{"model":"opus"}' -p hi"#);
+        assert!(!ok && out.is_empty() && !err.contains(on), "{out}{err}");
+        let (_, out, err) = off.run("claude -p hi");
+        assert!(out.contains("arg:hi") && !err.contains(on), "{out}{err}");
+    }
+
+    /// A crew stage never starts Claude Code through a ship-nothing shim
+    /// (#1792): it resolves `claude` on PATH without the barriers' folders,
+    /// so it gets the real program by absolute path and adds its own guard.
+    #[test]
+    fn a_crew_stage_never_starts_claude_through_its_shim() {
+        use crate::orchestrator::cli_runner::resolve_executable;
+        let f = fake_claude("2.1.400", true);
+        let root = f.barrier.bin.parent().unwrap().to_path_buf();
+        let shims_first = f.barrier.path(&f.path);
+        assert_eq!(resolve_executable("claude", &shims_first), Some(f.barrier.bin.join("claude")), "the control finds the shim");
+        let found = resolve_executable("claude", &outside_root(&shims_first, &root)).unwrap();
+        assert_eq!(found, f.real);
+        assert!(!found.starts_with(&root), "{}", found.display());
+        assert!(!outside_root(&shims_first, &root).split(':').any(|d| Path::new(d).starts_with(&root)));
     }
 
     /// The shims refuse a push however it is started (#1275): by name, with
@@ -4308,6 +4804,380 @@ mod tests {
         assert!(!ok && out.contains("ships nothing"), "{out}");
     }
 
+    /// #1790: a token is never kept and never given back. No blind is a
+    /// [`SCRUBBED`] token, and each names shimmed tools; a spawn keeps the
+    /// user's value of a blind's switch only, whatever else the user had
+    /// set, and nothing when they had none or had the barrier's own value;
+    /// a shim's allowed call gets its tool's switches back (the user's
+    /// value, or unset), one the user set since stays as it is, another
+    /// tool's stay, and every token and kept copy of one is unset. Pure.
+    #[test]
+    fn a_token_is_never_kept_nor_given_back() {
+        let b = fixed_barrier();
+        for blind in BLINDS {
+            assert!(!SCRUBBED.contains(&blind.name), "{} is a token", blind.name);
+            assert!(!blind.tools.is_empty() && blind.tools.iter().all(|t| SHIMMED.contains(t)), "{}", blind.name);
+        }
+        let everything = |name: &str| Some(format!("/users/own/{name}"));
+        let env: HashMap<String, String> = b.env_with("/usr/bin", None, &everything).into_iter().collect();
+        for name in SCRUBBED {
+            assert!(!env.contains_key(&kept_name(name)) && !env.contains_key(*name), "{name}");
+        }
+        for (name, value) in b.blind_pairs() {
+            assert_eq!(env.get(name), Some(&value), "{name}");
+            assert_eq!(env.get(&kept_name(name)), Some(&format!("/users/own/{name}")), "{name}");
+        }
+        assert_eq!(env.keys().filter(|k| k.starts_with(KEPT_PREFIX)).count(), BLINDS.len(), "{env:?}");
+        let nothing = b.env_with("/usr/bin", None, &|_| None);
+        assert!(!nothing.iter().any(|(k, _)| k.starts_with(KEPT_PREFIX)), "{nothing:?}");
+        let pairs = b.blind_pairs();
+        let own = b.env_with("/usr/bin", None, &|name| pairs.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone()));
+        assert!(!own.iter().any(|(k, _)| k.starts_with(KEPT_PREFIX)), "{own:?}");
+
+        let back = |tool: &str, env: &HashMap<String, String>| -> HashMap<String, Option<String>> {
+            given_back(tool, &b.blind, &|name| env.get(name).map(Into::into))
+                .into_iter()
+                .map(|(name, value)| (name, value.map(|v| v.to_string_lossy().into_owned())))
+                .collect()
+        };
+        let podman = back("podman", &env);
+        assert_eq!(podman.get("REGISTRY_AUTH_FILE"), Some(&Some("/users/own/REGISTRY_AUTH_FILE".to_string())));
+        assert!(!podman.contains_key("CARGO_REGISTRY_CREDENTIAL_PROVIDER"), "another tool's blind stays");
+        for name in scrubbed_names() {
+            assert_eq!(podman.get(&name), Some(&None), "{name}");
+        }
+        let nothing: HashMap<String, String> = nothing.into_iter().collect();
+        assert_eq!(back("cargo", &nothing).get("CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS"), Some(&None), "unset when the user had none");
+        let mut since = env.clone();
+        since.insert("REGISTRY_AUTH_FILE".to_string(), "/for/this/call".to_string());
+        assert!(!back("podman", &since).contains_key("REGISTRY_AUTH_FILE"), "one the user set for this call stays");
+        for tool in ["gh", "npm", "claude", "git"] {
+            assert!(back(tool, &env).values().all(|v| v.is_none()), "{tool} has no blind, and no token comes back");
+        }
+    }
+
+    /// #1790: one generator renders the blinds into every finish step there
+    /// is (zsh's; the POSIX one bash, sh, dash and the setup prelude read;
+    /// Talk's lines and report): each sets every blind and counts one that
+    /// isn't held by itself, and unsets and counts as a token a kept copy of
+    /// one. cargo's refuser is one absolute path with no space. gh, and npm
+    /// and pnpm (#2041), aren't blinded. Pure.
+    #[test]
+    fn every_finish_step_sets_and_counts_every_blind() {
+        let b = fixed_barrier();
+        let zsh = zsh_finish(&b.blind_pairs());
+        let files: HashMap<String, String> = shell_files(&b).into_iter().collect();
+        let finish = &files[FINISH_FILE];
+        let talk = b.shell_lines().join("\n");
+        let report = b.report_line("n0");
+        for (name, value) in b.blind_pairs() {
+            let quoted = sh_quote(&value);
+            assert!(zsh.contains(&format!("{} {quoted}", sh_quote(name))), "zsh sets {name}");
+            assert!(finish.contains(&finish_blind_lines(name, &value)), "finish.sh sets {name}");
+            assert!(finish.contains(&format!("if [ \"${{{name}-}}\" != {quoted} ]; then __octo_b=$((__octo_b + 1)); fi")), "finish.sh counts {name}");
+            assert!(talk.contains(&format!("\\builtin export {name}={quoted};")), "Talk sets {name}");
+            assert!(report.contains(&format!("[ \"${{{name}-}}\" = {quoted} ] || __octo_bx=$((__octo_bx+1));")), "Talk counts {name}");
+        }
+        assert!(zsh.contains("for name value in \"${blinds[@]}\"; do [[ ${(P)name} == \"$value\" ]] || loose=$(( loose + 1 )); done"));
+        for name in SCRUBBED {
+            let kept = kept_name(name);
+            assert!(zsh.contains(&kept) && finish.contains(&kept) && talk.contains(&kept), "{kept}");
+        }
+        for blind in BLINDS.iter().filter(|blind| blind.tools.contains(&"cargo")) {
+            assert_eq!(blind.value(&b.blind), REFUSING_PROVIDER, "{}", blind.name);
+        }
+        assert!(!REFUSING_PROVIDER.contains(' '));
+        let names: Vec<&str> = BLINDS.iter().map(|blind| blind.name).collect();
+        assert_eq!(names, ["GLAB_CONFIG_DIR", "REGISTRY_AUTH_FILE", "CARGO_REGISTRY_CREDENTIAL_PROVIDER", "CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS"]);
+    }
+
+    /// #1790: Talk's lines and report in a real bash, after a profile's
+    /// commands: the blinds set, a switch the profile set kept, and one it
+    /// marked readonly counted by itself, which refuses nothing; a kept copy
+    /// of a token counts as a token when it can't be unset.
+    #[test]
+    fn a_talk_shell_counts_a_blind_that_isnt_held_and_refuses_nothing_for_it() {
+        let r = repo();
+        let run = |profile: &str| -> (BarrierReport, String) {
+            let probe = format!("printf 'glab=%s|%s\\n' \"${{GLAB_CONFIG_DIR-unset}}\" \"${{{KEPT_PREFIX}GLAB_CONFIG_DIR-unset}}\"");
+            let script = format!("__OCTORS=$(printf '\\036')\n{profile}\n{}\n{}\n{probe}\n", r.barrier.shell_lines().join("\n"), r.barrier.report_line("n0"));
+            let out = Command::new("/bin/bash").arg("-c").arg(&script).env_clear().env("PATH", "/usr/bin:/bin").output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let report = BarrierReport::read(&text, "n0").unwrap_or_else(|| panic!("no report: {text:?} {:?}", String::from_utf8_lossy(&out.stderr)));
+            (report, text.lines().find_map(|l| l.strip_prefix("glab=")).unwrap_or_default().to_string())
+        };
+        let blind = r.barrier.blind.display().to_string();
+        let (report, glab) = run(":");
+        assert_eq!((report.missing(), report.tokens, report.blinds, glab), (None, 0, 0, format!("{blind}|unset")));
+        let (report, glab) = run("export GLAB_CONFIG_DIR=/home/me/glab");
+        assert_eq!((report.missing(), report.blinds, glab), (None, 0, format!("{blind}|/home/me/glab")));
+        let (report, glab) = run(READONLY_BLIND);
+        assert_eq!((report.missing(), report.tokens, report.blinds), (None, 0, 1), "its own count, and nothing refused: {glab}");
+        let (report, _) = run(&format!("readonly {}=ghp_kept", kept_name("GH_TOKEN")));
+        assert_eq!((report.tokens, report.blinds), (1, 0));
+        assert!(report.missing().unwrap().contains("1 token is still set"));
+        // A report from before the blinds has none.
+        let before = BarrierReport::read("\u{1e}\u{1e}OCTO_BARRIER_n0:1:0:1:1\u{1e}\u{1e}", "n0").unwrap();
+        assert_eq!((before.blinds, before.missing()), (0, None));
+    }
+
+    /// #1790: the installed blind folder is read-only, beside the shims, a
+    /// folder a first-build stage reads, and its file holds no sign-in; the
+    /// blinded tools this Mac has are named, each once, and a terminal's
+    /// environment names none when it has none.
+    #[test]
+    fn the_install_writes_the_blind_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = repo();
+        let blind = &r.barrier.blind;
+        assert_eq!(std::fs::metadata(blind).unwrap().permissions().mode() & 0o777, 0o555);
+        assert!(r.barrier.folders().contains(blind));
+        let files: Vec<String> = std::fs::read_dir(blind).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(files, [BLIND_AUTH], "no glab config, nothing else");
+        assert_eq!(std::fs::read_to_string(blind.join(BLIND_AUTH)).unwrap().trim(), "{\"auths\":{}}");
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let tools = tmp.path().join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let install = |path: &Path| {
+            Barrier::install(&tmp.path().join("root"), &tmp.path().join("ws"), &path.to_string_lossy(), &crate::test_support::mcp_bin()).unwrap()
+        };
+        let none = install(&tools);
+        assert!(!none.terminal_env("/usr/bin").contains_key(BLINDED_ENV));
+        for tool in ["cargo", "podman", "npm"] {
+            std::fs::write(tools.join(tool), "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(tools.join(tool), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(install(&tools).terminal_env("/usr/bin").get(BLINDED_ENV).map(String::as_str), Some("podman cargo"));
+        unlock(tmp.path());
+    }
+
+    /// #1790: a blinded tool by its full path finds the barrier's switch; by
+    /// name, for a call the check allows, the user's, or the one set for
+    /// that call. No token set since comes back for any shim, `claude`'s
+    /// included.
+    #[test]
+    fn a_shim_gives_back_its_tools_switch_and_no_token() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (ws, tools) = (tmp.path().join("ws"), tmp.path().join("tools"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&tools).unwrap();
+        let said = "printf '%s|%s\\n' \"${REGISTRY_AUTH_FILE-unset}\" \"${GITHUB_TOKEN-unset}\"";
+        for (tool, script) in [("podman", said.to_string()), ("claude", format!("if [ \"$1\" = --version ]; then echo '2.1.400 (Claude Code)'; else {said}; fi"))] {
+            std::fs::write(tools.join(tool), format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(tools.join(tool), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = format!("{}:/usr/bin:/bin", tools.display());
+        let barrier = Barrier::install(&tmp.path().join("root"), &ws, &path, &crate::test_support::mcp_bin()).unwrap();
+        let run = |script: &str| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]).current_dir(&ws);
+            crate::orchestrator::cli_runner::with_login_shell_env(&[("REGISTRY_AUTH_FILE", "/home/me/auth.json")], || barrier.apply(&mut command, &path));
+            let out = command.output().unwrap();
+            format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)).trim().to_string()
+        };
+        let auth = barrier.blind.join(BLIND_AUTH).display().to_string();
+        assert_eq!(run(&format!("'{}/podman' images", tools.display())), format!("{auth}|unset"), "by its full path");
+        assert_eq!(run("podman images"), "/home/me/auth.json|unset", "by name");
+        assert_eq!(run("REGISTRY_AUTH_FILE=/mine podman images"), "/mine|unset", "set for the call");
+        assert_eq!(run("GITHUB_TOKEN=ghp_since podman images"), "/home/me/auth.json|unset", "no token");
+        assert_eq!(run("GITHUB_TOKEN=ghp_since claude -p hi"), format!("{auth}|unset"), "no token for Claude Code, and podman's blind stays");
+        unlock(tmp.path());
+    }
+
+    /// #1790: after the user's files, a terminal's finish step (the POSIX
+    /// one, and zsh's where zsh is) sets every blind, keeps a switch the
+    /// user's files set for the shim to give back, and unsets a kept copy of
+    /// a token, which no code of the barrier writes; in an interactive shell
+    /// it reports one it couldn't set by itself.
+    #[test]
+    fn a_terminals_finish_step_blinds_and_keeps_the_users_switch() {
+        let r = repo();
+        let home = r._tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let probe = format!(
+            "printf '%s|%s|%s|%s' \"${{GLAB_CONFIG_DIR-unset}}\" \"${{{KEPT_PREFIX}GLAB_CONFIG_DIR-unset}}\" \"${{CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS-unset}}\" \"${{{KEPT_PREFIX}GH_TOKEN-unset}}\""
+        );
+        let want = format!("{}|/home/me/glab|{REFUSING_PROVIDER}|unset", r.barrier.blind.display());
+        let finish = r.barrier.shell_dir.join(FINISH_FILE);
+        let mut shells = vec![("/bin/sh", format!(". '{}'; {probe}", finish.display()))];
+        if Path::new("/bin/zsh").exists() {
+            shells.push(("/bin/zsh", format!("source '{}'; {probe}", r.barrier.zdotdir.join(".zlogin").display())));
+        }
+        for (shell, script) in shells {
+            let out = Command::new(shell)
+                .arg("-c")
+                .arg(&script)
+                .env_clear()
+                .envs(r.barrier.terminal_env("/usr/bin:/bin"))
+                .env("HOME", &home)
+                // What a profile would have exported.
+                .env("GLAB_CONFIG_DIR", "/home/me/glab")
+                .env("CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS", "cargo:token")
+                .env(kept_name("GH_TOKEN"), "ghp_kept_by_mistake")
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{shell}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        for (profile, loose) in [("", 0), (READONLY_BLIND, 1)] {
+            let child = Command::new("/bin/bash")
+                .args(["--noprofile", "--norc", "-i", "-c", &format!("{profile}. '{}'", finish.display())])
+                .env_clear()
+                .envs(r.barrier.terminal_env("/usr/bin:/bin"))
+                .env("HOME", &home)
+                .env(NONCE_ENV, "n1")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            let out = child.wait_with_output().unwrap().stdout;
+            let report = ReportScanner::new("n1", pid).feed(&out).unwrap_or_else(|| panic!("no report: {:?}", String::from_utf8_lossy(&out)));
+            assert_eq!((report.missing(), report.held.blinds), (None, loose), "{profile:?}");
+        }
+    }
+
+    /// A loopback HTTP listener for the blinds' tests (#1790): it records
+    /// every request it gets, head and body, and answers each with
+    /// `answer(port, path)`, so a real tool's request is seen without any
+    /// network.
+    struct Listener {
+        port: u16,
+        seen: std::sync::Arc<parking_lot::Mutex<Vec<u8>>>,
+    }
+
+    impl Listener {
+        fn saw(&self, needle: &str) -> bool {
+            String::from_utf8_lossy(&self.seen.lock()).contains(needle)
+        }
+    }
+
+    fn listen(answer: fn(u16, &str) -> (u16, String)) -> Listener {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in server.incoming() {
+                let Ok(stream) = stream else { continue };
+                let log = log.clone();
+                std::thread::spawn(move || serve(stream, port, &log, answer));
+            }
+        });
+        Listener { port, seen }
+    }
+
+    /// One connection of [`listen`]'s: each request's head and body logged,
+    /// then answered, until the client closes it.
+    fn serve(mut stream: std::net::TcpStream, port: u16, log: &parking_lot::Mutex<Vec<u8>>, answer: fn(u16, &str) -> (u16, String)) {
+        use std::io::{Read, Write};
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+        loop {
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                match stream.read(&mut byte) {
+                    Ok(1) => head.push(byte[0]),
+                    _ => return,
+                }
+            }
+            log.lock().extend_from_slice(&head);
+            let text = String::from_utf8_lossy(&head).into_owned();
+            let length = text
+                .lines()
+                .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()))
+                .unwrap_or(0);
+            let mut body = vec![0u8; length.min(1 << 22)];
+            if stream.read_exact(&mut body).is_err() {
+                return;
+            }
+            log.lock().extend_from_slice(&body);
+            let path = text.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let (status, reply) = answer(port, &path);
+            let sent = write!(stream, "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}", reply.len());
+            if sent.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// A tool a blind's test runs by its full path, found on this machine's
+    /// PATH outside the shims. On CI it must be there: a test that returns
+    /// early proves nothing.
+    fn real_tool(name: &str) -> Option<PathBuf> {
+        let path = std::env::var("PATH").unwrap_or_default();
+        let found = RealDirs::new(&path, Path::new("/nonexistent-workspace"), Path::new("/nonexistent-root")).find(name);
+        assert!(found.is_some() || std::env::var_os("CI").is_none(), "{name} isn't on this CI runner's PATH");
+        found
+    }
+
+    /// #1790: cargo by its full path publishes to a loopback registry with
+    /// the token its credentials file holds (the control). Behind the
+    /// barrier the global provider list is `/usr/bin/false` alone, so cargo
+    /// gets no token and sends none. A provider the user's config sets for
+    /// that one registry outranks the list, and the token is still sent:
+    /// the partial blind docs/FEATURES.md states, pinned here.
+    #[test]
+    fn cargo_by_full_path_finds_no_token_behind_the_blind_but_a_registry_provider_outranks_it() {
+        let Some(cargo) = std::env::var_os("CARGO").map(PathBuf::from).or_else(|| real_tool("cargo")) else { return };
+        let r = repo();
+        let registry = listen(|port, path| {
+            if path.ends_with("/config.json") {
+                (200, format!("{{\"dl\":\"http://127.0.0.1:{port}/dl\",\"api\":\"http://127.0.0.1:{port}\"}}"))
+            } else if path.starts_with("/api/") {
+                (403, "{\"errors\":[{\"detail\":\"refused by the test registry\"}]}".to_string())
+            } else {
+                (404, String::new())
+            }
+        });
+        let cargo_home = r._tmp.path().join("cargo-home");
+        let krate = r._tmp.path().join("crate");
+        std::fs::create_dir_all(&cargo_home).unwrap();
+        std::fs::create_dir_all(krate.join("src")).unwrap();
+        std::fs::write(cargo_home.join("credentials.toml"), "[registries.loop]\ntoken = \"cargo_saved_token_1790\"\n").unwrap();
+        std::fs::write(
+            krate.join("Cargo.toml"),
+            "[package]\nname = \"octopush-blind-probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\ndescription = \"probe\"\nlicense = \"MIT\"\n\n[workspace]\n",
+        )
+        .unwrap();
+        std::fs::write(krate.join("src").join("lib.rs"), "").unwrap();
+        let index = format!("[registries.loop]\nindex = \"sparse+http://127.0.0.1:{}/index/\"\n", registry.port);
+        let path = std::env::var("PATH").unwrap_or_default();
+        let publish = |config: &str, blinded: bool| {
+            std::fs::write(cargo_home.join("config.toml"), config).unwrap();
+            registry.seen.lock().clear();
+            let mut command = Command::new(&cargo);
+            command
+                .args(["publish", "--registry", "loop", "--no-verify", "--allow-dirty"])
+                .current_dir(&krate)
+                .env_clear()
+                .env("PATH", &path)
+                .env("CARGO_HOME", &cargo_home)
+                .env("CARGO_TARGET_DIR", r._tmp.path().join("target"))
+                .env("CARGO_NET_RETRY", "0")
+                .stdin(std::process::Stdio::null());
+            for name in ["HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"] {
+                if let Some(value) = std::env::var_os(name) {
+                    command.env(name, value);
+                }
+            }
+            if blinded {
+                command.envs(r.barrier.env(&path, None));
+            }
+            let out = command.output().unwrap();
+            (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+        };
+        let (_, out) = publish(&index, false);
+        assert!(registry.saw("cargo_saved_token_1790"), "the control: the token arrives without the blind: {out}");
+        let (ok, out) = publish(&index, true);
+        assert!(!ok && !registry.saw("cargo_saved_token_1790"), "the blind: no token sent: {out}");
+        let own = format!("{index}credential-provider = \"cargo:token\"\n");
+        let (_, out) = publish(&own, true);
+        assert!(registry.saw("cargo_saved_token_1790"), "a registry's own provider outranks the blind: {out}");
+    }
+
     /// A CLI stage's process: `apply_stage_env` with the barrier puts the
     /// shims first on the stage's PATH, removes the tokens and adds the push
     /// rewrite; without one the env is exactly what it was.
@@ -4335,6 +5205,21 @@ mod tests {
         for (k, v) in plain.iter().filter(|(k, _)| k.as_str() != "PATH") {
             assert_eq!(behind.get(k), Some(v), "{k}");
         }
+        // A switch the user's profile sets is kept (#1790), though the app's
+        // own environment doesn't have it: for a stage, and for a command
+        // Talk runs outside its shell.
+        let kept = kept_name("GLAB_CONFIG_DIR");
+        let blind = Some(r.barrier.blind.to_string_lossy().into_owned());
+        crate::orchestrator::cli_runner::with_login_shell_env(&[("GLAB_CONFIG_DIR", "/home/me/glab")], || {
+            let stage = envs(Some((&r.barrier, "/usr/bin:/bin")));
+            let mut command = Command::new("/bin/bash");
+            r.barrier.apply(&mut command, "/usr/bin:/bin");
+            let one_off: HashMap<String, Option<String>> =
+                command.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect();
+            for env in [stage, one_off] {
+                assert_eq!((env.get("GLAB_CONFIG_DIR"), env.get(&kept)), (Some(&blind), Some(&Some("/home/me/glab".to_string()))));
+            }
+        });
     }
 
     /// The real program is never one inside the workspace or the shims'
@@ -4494,9 +5379,13 @@ mod tests {
         assert!(s.feed(report_seq("n0", "8:1:0:1:1:1").as_bytes()).is_none(), "another pid");
         let own = s.feed(format!("{}{}", report_seq("n0", "70:1:0:1:1:1"), report_seq("n0", "7:0:1:1:1:1")).as_bytes()).expect("the shell's own");
         assert_eq!((own.pid, own.missing().as_deref()), (7, Some("its PATH doesn't start with the shims and 1 token is still set")));
+        // The blinds not held come last (#1790): read, never missing, and 0
+        // in a report without them.
+        let loose = ReportScanner::new("n0", 7).feed(report_seq("n0", "7:1:0:1:1:1:2").as_bytes()).expect("with the blinds");
+        assert_eq!((loose.held.blinds, loose.missing(), r.held.blinds), (2, None, 0));
         // Ended by ST as well as BEL.
         assert!(ReportScanner::new("n0", 7).feed(b"\x1b]6973;barrier=n0:7:1:0:1:1:1\x1b\\").is_some());
-        for body in ["7:1:0:1:1", "7:1:0:1:1:1:1", "7:2:0:1:1:1", "7:1:-1:1:1:1", "7:1:+1:1:1:1", "7:1::1:1:1", "+7:1:0:1:1:1", ":1:0:1:1:1", ""] {
+        for body in ["7:1:0:1:1", "7:1:0:1:1:1:0:1", "7:1:0:1:1:1:", "7:1:0:1:1:1:x", "7:2:0:1:1:1", "7:1:-1:1:1:1", "7:1:+1:1:1:1", "7:1::1:1:1", "+7:1:0:1:1:1", ":1:0:1:1:1", ""] {
             assert!(ReportScanner::new("n0", 7).feed(report_seq("n0", body).as_bytes()).is_none(), "doesn't read: {body:?}");
         }
         // A report without the pid (this slice's first format) never reads,
@@ -4559,6 +5448,15 @@ mod tests {
         assert_eq!(note(&ledger, "t", "n1", "0:3:0:0:0"), None, "a later report changes nothing");
         assert!(ledger.judge_proofs(wait_over(), all, shows("n1")).is_empty());
         assert_eq!(ledger.proof("t"), Some(Proof::Proven));
+        // Proven with a blind that isn't held: the note counts it, and a
+        // pane opened again on the shell is told once more.
+        let mut ledger = Ledger::default();
+        ledger.spawned("t", &proof_env("n1"), NO_PID, None);
+        let loose = note(&ledger, "t", "n1", "1:0:1:1:1:1").expect("a note");
+        assert_eq!((loose.state, loose.missing.clone(), loose.blinds), ("proven", None, 1));
+        ledger.rewatch("t", NO_PID, None);
+        assert_eq!(ledger.judge_proofs(wait_over(), all, shows("n1")), vec![loose]);
+        assert!(ledger.judge_proofs(wait_over(), all, shows("n1")).is_empty(), "once per attachment");
         // Fell, and a later good report doesn't overturn it.
         let mut ledger = Ledger::default();
         ledger.spawned("t", &proof_env("n1"), NO_PID, None);
@@ -4945,6 +5843,9 @@ mod tests {
         let report = report.unwrap_or_else(|| panic!("no report: {text:?}"));
         assert_eq!(report.missing().as_deref(), Some("its PATH doesn't start with the shims and 1 token is still set"), "{text:?}");
         assert!(text.contains("after|/usr/bin|ghp_profile|unset"), "the shell goes on: {text:?}");
+        let (report, text) = run("blind", READONLY_BLIND, true);
+        let report = report.unwrap_or_else(|| panic!("no report: {text:?}"));
+        assert_eq!((report.missing(), report.held.blinds), (None, 1), "a blind the profile made readonly: {text:?}");
         let (report, text) = run("rcs", "unsetopt rcs\n", true);
         assert!(report.is_none(), "unsetopt rcs: no report: {text:?}");
         let (report, text) = run("exec", "exec /bin/sh -c 'echo exec-ran'\n", true);
@@ -5030,7 +5931,7 @@ mod tests {
     /// `@NAME@` unfilled. Pure.
     #[test]
     fn the_zsh_finish_step_reports_only_when_interactive() {
-        let text = zsh_finish();
+        let text = zsh_finish(&fixed_barrier().blind_pairs());
         assert!(!regex::Regex::new("@[A-Z_]+@").unwrap().is_match(&text), "{text}");
         assert!(text.contains("if [[ -o interactive && -n $nonce ]]; then builtin printf '\\033]6973;barrier="), "{text}");
         for (k, v) in git_pairs() {
@@ -5047,6 +5948,8 @@ mod tests {
             zdotdir: PathBuf::from("/data/ship-nothing/zsh"),
             script_shell: PathBuf::from("/data/ship-nothing/sh-ab12/sh"),
             shell_dir: PathBuf::from("/data/ship-nothing/shell-ab12"),
+            blind: PathBuf::from("/data/ship-nothing/blind"),
+            blinded: vec!["glab", "cargo"],
         }
     }
 
@@ -5073,7 +5976,7 @@ mod tests {
         // function or alias named `.`, then PATH and the tokens checked.
         let prelude = setup_prelude(&env).expect("a prelude");
         let lines: Vec<&str> = prelude.lines().collect();
-        assert_eq!(lines.len(), 3, "{prelude}");
+        assert_eq!(lines.len(), 4, "{prelude}");
         assert_eq!(
             lines[0],
             "\\command test -r '/data/ship-nothing/shell-ab12/finish.sh' && \\command . '/data/ship-nothing/shell-ab12/finish.sh' || \
@@ -5087,8 +5990,18 @@ mod tests {
             )
         );
         assert!(lines[2].starts_with("case ${GH_TOKEN+x}${GITHUB_TOKEN+x}"), "{}", lines[2]);
-        assert_eq!(lines[2].matches("+x}").count(), SCRUBBED.len(), "every token checked");
+        assert_eq!(lines[2].matches("+x}").count(), scrubbed_names().len(), "every token checked, and a kept copy of one");
         assert!(lines[2].ends_with(&format!(" in '') ;; *) {{ \\command printf '%s\\n' {} >&2; \\command exit 126; }} ;; esac", sh_quote(PRELUDE_TOKEN))));
+        // A credential blind that isn't held is only said (#1790).
+        assert_eq!(
+            lines[3],
+            format!(
+                "case ${{GLAB_CONFIG_DIR-}}:${{REGISTRY_AUTH_FILE-}}:${{CARGO_REGISTRY_CREDENTIAL_PROVIDER-}}:${{CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS-}} in \
+                 '/data/ship-nothing/blind':'/data/ship-nothing/blind/auth.json':'/usr/bin/false':'/usr/bin/false') ;; *) \\command printf '%s\\n' {} >&2 ;; esac",
+                sh_quote(PRELUDE_BLINDS)
+            )
+        );
+        assert_eq!(env.get(BLINDED_ENV).map(String::as_str), Some("glab cargo"), "named for the pane's line");
         assert!(prelude.ends_with('\n'));
         assert_eq!(setup_prelude(&no_login), None);
         assert_eq!(setup_prelude(&HashMap::new()), None);
@@ -5169,12 +6082,12 @@ mod tests {
             "if (\\command export GIT_SSH_COMMAND=\"$__octo_ssh\") </dev/null 2>/dev/null; then ",
             "  if (\\command export \"GIT_CONFIG_KEY_$__octo_n=$1\" \"GIT_CONFIG_VALUE_$__octo_n=$2\" \"GIT_CONFIG_COUNT=$((__octo_n + 1))\") </dev/null 2>/dev/null; then\n",
             "\\command unset -f __octo_gc 2>/dev/null || :\n",
-            "  *i*) if [ -n \"${OCTOPUSH_SHIP_NOTHING_NONCE-}\" ]; then \\command printf '\\033]6973;barrier=%s:%s:%s:%s:%s:%s:%s\\007' \"$OCTOPUSH_SHIP_NOTHING_NONCE\" \"$$\" ",
+            "  *i*) if [ -n \"${OCTOPUSH_SHIP_NOTHING_NONCE-}\" ]; then \\command printf '\\033]6973;barrier=%s:%s:%s:%s:%s:%s:%s:%s\\007' \"$OCTOPUSH_SHIP_NOTHING_NONCE\" \"$$\" ",
             "\\command unset -v OCTOPUSH_SHIP_NOTHING_NONCE 2>/dev/null || :\n",
         ] {
             assert!(finish.contains(line), "{line:?} in {finish}");
         }
-        assert!(finish.contains(&format!("for __octo_n in {}; do \\command unset -v \"$__octo_n\" 2>/dev/null || :; done\n", SCRUBBED.join(" "))), "one token at a time");
+        assert!(finish.contains(&format!("for __octo_n in {}; do \\command unset -v \"$__octo_n\" 2>/dev/null || :; done\n", scrubbed_names().join(" "))), "one token at a time");
         for (k, v) in git_pairs() {
             assert!(finish.contains(&format!("\n__octo_gc {} {}\n", sh_quote(&k), sh_quote(&v))), "{k}={v}");
         }
@@ -5511,6 +6424,8 @@ mod tests {
             .collect()
     }
 
+    /// A profile that marks one tool's sign-in setting read-only (#1790).
+    const READONLY_BLIND: &str = "GLAB_CONFIG_DIR=/home/me/glab\nexport GLAB_CONFIG_DIR\nreadonly GLAB_CONFIG_DIR\n";
     /// A profile that marks a token read-only, PATH left as it was.
     const READONLY_TOKEN: &str = "GITHUB_TOKEN=ghp_profile\nexport GITHUB_TOKEN\nreadonly GITHUB_TOKEN\n";
 
@@ -5571,6 +6486,10 @@ mod tests {
             assert!(text.contains(&held), "{name}: {text:?}");
             assert_eq!(code, Some(0), "{name}: {text:?}");
             assert!(!text.contains("\x1b]6973"), "{name}: not interactive, no report: {text:?}");
+            assert!(!text.contains(PRELUDE_BLINDS), "{name}: every blind held: {text:?}");
+            let (code, text) = run(&format!("{name}-blind"), shell, (profile, READONLY_BLIND), &env);
+            assert!(text.contains(&held) && text.contains(PRELUDE_BLINDS), "{name}: said, and the script runs: {text:?}");
+            assert_eq!(code, Some(0), "{name}: {text:?}");
 
             for (case, text_of) in dot_replaced() {
                 let (code, text) = run(&format!("{name}-{case}"), shell, (profile, text_of.as_str()), &env);
@@ -5637,6 +6556,9 @@ mod tests {
             let (code, stdout, stderr) = run(&format!("{name}-held"), shell, (profile, REORDERS), &env, &script);
             assert_eq!(git(&stdout), held, "{name}: {stderr:?}");
             assert_eq!(code, Some(0), "{name}: {stderr:?}");
+            let (code, stdout, stderr) = run(&format!("{name}-blind"), shell, (profile, READONLY_BLIND), &env, &script);
+            assert_eq!((git(&stdout), code), (held.clone(), Some(0)), "{name}: a blind not held: {stderr:?}");
+            assert!(stderr.contains(PRELUDE_BLINDS), "{name}: and said: {stderr:?}");
             if system_git {
                 let (_, stdout, _) = run(&format!("{name}-bare"), shell, (profile, REORDERS), &env, command);
                 assert!(!git(&stdout).starts_with(&shim), "{name}: the control run finds the system's git: {stdout:?}");
