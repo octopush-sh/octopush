@@ -116,7 +116,7 @@ export function LogbookRoom({ open, onClose, project }: Props) {
 
   const hasRows = !!rows && rows.length > 0;
   const figures = production?.metrics;
-  const counted = [figures?.current, figures?.compared?.before].some((f) => !!f && f.missions + f.outOfReach + f.unread > 0);
+  const counted = [figures?.current, figures?.compared?.before].some((f) => !!f && f.missions > 0);
   const hasProduction = !!production?.error || !!crew || (!!figures && (hasRows || counted));
 
   return (
@@ -234,7 +234,6 @@ export function LogbookRoom({ open, onClose, project }: Props) {
                 crew={crew}
                 onCrew={setCrew}
                 read={read}
-                scope={{ oneProject: projectId !== null, crew: crew !== "" }}
                 period={PERIODS.find((p) => p.key === period)?.label ?? ""}
               />
             )}

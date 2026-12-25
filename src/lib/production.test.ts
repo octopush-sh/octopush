@@ -5,13 +5,11 @@ import {
   productionComparison,
   productionNotes,
   UNMETERED,
-  type MergeRead,
-  type ProductionScope,
 } from "./production";
 import type { ProductionFigures, ProductionMetrics } from "./types";
 
 const f = (over: Partial<ProductionFigures> = {}): ProductionFigures => ({
-  missions: 12, opened: 11, shipped: 10, unmerged: 1, withoutMerge: 2, unchecked: 0, olderUnchecked: 0, outOfReach: 0, unread: 0,
+  missions: 12, opened: 11, shipped: 10, unmerged: 1, withoutMerge: 2, notKnown: 0,
   leadMedianSecs: 28 * 3600, leadP90Secs: 74 * 3600,
   shippedPriced: 10, shippedUsd: 12.1, shippedEstimatedCalls: 0,
   unmergedPriced: 1, unmergedUsd: 3.1, unmergedEstimatedCalls: 0,
@@ -21,21 +19,20 @@ const none = f({
   missions: 0, opened: 0, shipped: 0, unmerged: 0, withoutMerge: 0, leadMedianSecs: null, leadP90Secs: null,
   shippedPriced: 0, shippedUsd: 0, unmergedPriced: 0, unmergedUsd: 0,
 });
-const LANDED: MergeRead = { reading: false, failed: [] };
-const READING: MergeRead = { reading: true, failed: [] };
-const FAILED: MergeRead = { reading: false, failed: ["atlas"] };
-const ONE: ProductionScope = { oneProject: true, crew: false };
+type LeftOut = ProductionMetrics["leftOut"];
 
-const cards = (x: ProductionFigures, read = LANDED, scope = ONE) =>
-  Object.fromEntries(productionCards(x, read, scope).map((c) => [c.key, [c.value, ...c.notes]]));
-const metrics = (current: ProductionFigures, before: ProductionFigures | null = null): ProductionMetrics => ({
-  crews: [], toRead: [], current, compared: before && { now: current, before },
+const cards = (x: ProductionFigures, reading = false, crew = false) =>
+  Object.fromEntries(productionCards(x, reading, crew).map((c) => [c.key, [c.value, ...c.notes]]));
+const metrics = (
+  current: ProductionFigures, before: ProductionFigures | null = null, leftOut: LeftOut = [],
+): ProductionMetrics => ({
+  crews: [], toRead: [], leftOut, current, compared: before && { now: current, before },
 });
 /** The lines under the cards, but for the one that is always there. */
-const notes = (x: ProductionFigures, read = LANDED, scope = ONE, before: ProductionFigures | null = null) =>
-  productionNotes(metrics(x, before), read, { ...scope, before: "30 days" }).filter((n) => n !== UNMETERED);
-const against = (current: ProductionFigures, previous: ProductionFigures | null, read = LANDED) =>
-  productionComparison(metrics(current, previous), read, "30 days");
+const notes = (x: ProductionFigures, leftOut: LeftOut = [], reading = false) =>
+  productionNotes(metrics(x, null, leftOut), reading, false).filter((n) => n !== UNMETERED);
+const against = (current: ProductionFigures, previous: ProductionFigures | null, reading = false) =>
+  productionComparison(metrics(current, previous), reading, "30 days");
 
 describe("productionCards", () => {
   it("gives every figure its count", () => {
@@ -52,15 +49,15 @@ describe("productionCards", () => {
 
   it("shows — under five missions, and says why for each", () => {
     expect(cards(f({ missions: 4, opened: 4, shipped: 3, unmerged: 0, shippedPriced: 3 }))).toEqual({
-      shipped: ["—", "4 of the 5 missions it needs"],
+      shipped: ["—", "4 of the 5 missions it needs", "4 opened · 0 unmerged"],
       lead: ["—", "3 of the 5 shipped missions it needs"],
       cost: ["—", "3 of the 5 shipped missions it needs"],
     });
     expect(Object.values(cards(none)).map((c) => c[1])).toEqual([
       "no missions yet", "no shipped missions yet", "no shipped missions yet",
     ]);
-    // Six shipped and two unchecked: what the cost lacks is a price.
-    const unpriced = cards(f({ missions: 9, shipped: 6, unchecked: 2, shippedPriced: 0, unmerged: 0 }));
+    // Six shipped and two not known: what the cost lacks is a price.
+    const unpriced = cards(f({ missions: 9, shipped: 6, notKnown: 2, shippedPriced: 0, unmerged: 0 }));
     expect(unpriced.cost).toEqual(["—", "cost known for 0 of 6"]);
     expect(unpriced.shipped[0]).toBe("6");
   });
@@ -70,7 +67,7 @@ describe("productionCards", () => {
     const six = f({
       missions: 6, opened: 6, shipped: 0, unmerged: 0, withoutMerge: 6, leadMedianSecs: null, shippedPriced: 0,
     });
-    expect(cards(six, READING)).toEqual({
+    expect(cards(six, true)).toEqual({
       shipped: ["—", "reading merges", "6 opened"],
       lead: ["—", "reading merges"],
       cost: ["—", "reading merges"],
@@ -79,36 +76,29 @@ describe("productionCards", () => {
   });
 
   it("calls nothing unmerged before this visit's read says so (case B)", () => {
-    expect(cards(f(), READING).shipped).toEqual(["10", "of 12 missions", "11 opened"]);
-    expect(cards(f(), READING).cost).toEqual(["$1.21", "10 of 10 missions"]);
+    expect(cards(f(), true).shipped).toEqual(["10", "of 12 missions", "11 opened"]);
+    expect(cards(f(), true).cost).toEqual(["$1.21", "10 of 10 missions"]);
   });
 
   it("puts what isn't known on the card, never as 0 unmerged", () => {
-    const vast = f({ missions: 200, opened: 190, shipped: 20, unmerged: 0, unchecked: 150, olderUnchecked: 20 });
+    const vast = f({ missions: 200, opened: 190, shipped: 20, unmerged: 0, withoutMerge: 180, notKnown: 170 });
     expect(cards(vast).shipped).toEqual(["20", "of 200 missions", "190 opened · 170 not known"]);
     expect(cards({ ...vast, unmerged: 3 }).shipped[2]).toBe("190 opened · 3 unmerged · 170 not known");
-    expect(cards({ ...vast, shipped: 2, missions: 152 }).shipped).toEqual([
-      "—", "merges not known yet", "190 opened · 170 not known",
-    ]);
-  });
-
-  it("gives a failed read as its own reason", () => {
-    const failed = f({ missions: 4, opened: 3, shipped: 4, unmerged: 0, withoutMerge: 0, unread: 6, shippedPriced: 4 });
-    expect(cards(failed, FAILED)).toEqual({
-      shipped: ["—", "GitHub couldn't be read", "3 opened · 6 not known"],
-      lead: ["—", "GitHub couldn't be read"],
-      cost: ["—", "GitHub couldn't be read"],
+    // None of the twelve can be placed: no figure rests on them.
+    const lost = f({ missions: 12, shipped: 0, unmerged: 0, withoutMerge: 12, notKnown: 12, shippedPriced: 0 });
+    expect(cards(lost)).toEqual({
+      shipped: ["—", "merges not known", "11 opened · 12 not known"],
+      lead: ["—", "merges not known"],
+      cost: ["—", "merges not known"],
     });
-    // One project of several: what was read still stands.
-    expect(cards(f({ unread: 6 }), FAILED).shipped).toEqual(["10", "of 12 missions", "11 opened · 1 unmerged · 6 not known"]);
+    expect(cards({ ...lost, shipped: 2, notKnown: 10 }).shipped[1]).toBe("2 of the 5 missions it needs");
   });
 
   it("says on screen and in the definition what no cost holds, but for a crew's own", () => {
-    const said = (crew: boolean) => {
-      const scope = { oneProject: true, crew };
-      const lines = productionNotes(metrics(f()), LANDED, { ...scope, before: "30 days" });
-      return [lines.includes(UNMETERED), productionCards(f(), LANDED, scope)[2].title.includes(UNMETERED)];
-    };
+    const said = (crew: boolean) => [
+      productionNotes(metrics(f()), false, crew).includes(UNMETERED),
+      productionCards(f(), false, crew)[2].title.includes(UNMETERED),
+    ];
     expect([said(false), said(true)]).toEqual([[true, true], [false, false]]);
   });
 
@@ -125,50 +115,39 @@ describe("productionCards", () => {
   it("marks a cost with early-ended replies in it with ≈, as Usage does", () => {
     const early = f({ shippedEstimatedCalls: 2, unmergedEstimatedCalls: 1 });
     expect(cards(early).cost).toEqual(["≈ $1.21", "10 of 10 missions", "1 unmerged · ≈ $3.10"]);
-    expect(productionCards(early, LANDED, ONE)[2].title).toContain("Approximate: 3 model calls ended early");
+    expect(productionCards(early, false, false)[2].title).toContain("Approximate: 3 model calls ended early");
   });
 
   it("says a crew's cost is its own part", () => {
-    const [, , cost] = productionCards(f(), LANDED, { oneProject: true, crew: true });
+    const [, , cost] = productionCards(f(), false, true);
     expect(cost.notes).toContain("this crew's part");
     expect(cost.title).toContain("What this crew's own runs spent");
     expect(cards(f()).cost).not.toContain("this crew's part");
   });
 
   it("ends the first definition on what unmerged means", () => {
-    expect(productionCards(f(), LANDED, ONE)[0].title).toMatch(/no merged pull request from its own branch\.$/);
+    expect(productionCards(f(), false, false)[0].title).toMatch(/no merged pull request from its own branch\.$/);
   });
 });
 
 describe("productionNotes", () => {
-  it("names the project that couldn't be read and what that leaves out", () => {
-    expect(notes(f({ unread: 2 }), FAILED)).toEqual([
-      "Octopush couldn't read GitHub for atlas, so 2 missions with no known merge are left out. It asks through the gh command line tool.",
+  it("names each project left out, and why", () => {
+    const every: LeftOut = [
+      { name: "atlas", why: "closed" }, { name: "beacon", why: "notOnGithub" },
+      { name: "cobalt", why: "failed" }, { name: "delta", why: "unfinished" },
+    ];
+    expect(notes(f({ notKnown: 6 }), every)).toEqual([
+      "6 missions may have shipped or not, in atlas (closed), beacon (not on GitHub), cobalt (gh couldn't read it) and delta (not every merge was read).",
     ]);
-    const several = { reading: false, failed: ["atlas", "beacon", "cobalt"] };
-    expect(notes(f(), several)).toEqual([
-      "Octopush couldn't read GitHub for atlas, beacon and cobalt. It asks through the gh command line tool.",
-    ]);
+    expect(notes(f({ notKnown: 1 }), every.slice(0, 1))).toEqual(["1 mission may have shipped or not, in atlas (closed)."]);
+    // Only of the period before, or opened before both.
+    expect(notes(f(), every.slice(0, 1))).toEqual(["Earlier missions may have shipped or not, in atlas (closed)."]);
+    const many = Array.from({ length: 9 }, (_, i) => ({ name: `p${i}`, why: "closed" as const }));
+    expect(notes(f({ notKnown: 9 }), many)[0]).toMatch(/, in p0 \(closed\), p1 \(closed\), p2 \(closed\) and 6 more\.$/);
   });
 
-  it("says when there is more to read, for either period", () => {
-    const [now] = notes(f({ unchecked: 1, olderUnchecked: 1 }));
-    expect(now).toMatch(/^2 missions may have shipped or not\. Octopush reads a year of merges at a time/);
-    expect(now).not.toMatch(/couldn't|gh command/);
-    expect(notes(f(), LANDED, ONE, f({ olderUnchecked: 1 }))[0]).toMatch(
-      /^No comparison yet\. In the 30 days before, 1 mission may have shipped or not/,
-    );
-  });
-
-  it("claims neither while the read runs", () => {
-    expect(notes(f({ unchecked: 2 }), READING)).toEqual([]);
-  });
-
-  it("sets apart what no read can settle", () => {
-    const outside = f({ outOfReach: 3 });
-    expect(notes(outside)).toEqual(["This project isn't on GitHub, so nothing says which of its missions shipped."]);
-    expect(notes(outside, LANDED, { ...ONE, oneProject: false })[0]).toMatch(/^3 missions with no known merge left out: in a project that is closed/);
-    expect(cards({ ...none, outOfReach: 3 }).shipped).toEqual(["—", "merges out of reach"]);
+  it("claims nothing while the read runs", () => {
+    expect(notes(f({ notKnown: 2 }), [{ name: "atlas", why: "failed" }], true)).toEqual([]);
   });
 });
 
@@ -200,22 +179,20 @@ describe("productionComparison", () => {
     expect(against(f(), null)).toBeNull();
   });
 
-  it("waits for the read, and for every mission of both periods", () => {
-    expect(against(f(), before, READING)).toBeNull();
-    for (const waiting of [{ unchecked: 1 }, { olderUnchecked: 1 }]) {
-      expect(against(f(waiting), before)).toBeNull();
-      expect(against(f(), { ...before, ...waiting })).toBeNull();
-    }
-    // Missions no read can settle don't hold it back.
-    expect(against(f({ outOfReach: 1 }), { ...before, outOfReach: 2 })).not.toBeNull();
+  it("waits for the read", () => {
+    expect(against(f(), before, true)).toBeNull();
   });
 
-  it("compares the rest when a project couldn't be read, and names it", () => {
+  it("compares the rest without the projects left out, and names them", () => {
     // The card holds atlas's known merges; the comparison doesn't.
-    const m: ProductionMetrics = { ...metrics(f({ shipped: 14, unread: 3 })), compared: { now: f(), before } };
-    expect(productionComparison(m, FAILED, "30 days")).toMatch(
-      /^Against the 30 days before, without atlas: faster .* more shipped \(10, was 7\)\.$/,
+    const m: ProductionMetrics = {
+      ...metrics(f({ shipped: 14, notKnown: 3 }), null, [{ name: "atlas", why: "closed" }, { name: "beacon", why: "failed" }]),
+      compared: { now: f(), before },
+    };
+    expect(productionComparison(m, false, "30 days")).toMatch(
+      /^Against the 30 days before, without atlas and beacon: faster .* more shipped \(10, was 7\)\.$/,
     );
+    expect(productionComparison({ ...m, compared: { now: none, before: none } }, false, "30 days")).toBeNull();
   });
 });
 

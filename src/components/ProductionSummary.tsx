@@ -11,8 +11,6 @@ import {
   productionCards,
   productionComparison,
   productionNotes,
-  type MergeRead,
-  type ProductionScope,
 } from "../lib/production";
 import type { Named, ProductionMetrics } from "../lib/types";
 
@@ -25,8 +23,7 @@ interface Props {
   crew: string;
   onCrew: (id: string) => void;
   /** This visit's read of GitHub, project by project. */
-  read: MergeRead & { total: number; done: number };
-  scope: ProductionScope;
+  read: { reading: boolean; total: number; done: number };
   /** The period's length in words ("30 days"), for the change against it. */
   period: string;
 }
@@ -36,11 +33,11 @@ interface Props {
  * time and cost per shipped change, as Usage draws its headline figures. No
  * headline of its own, and no figure from fewer than five missions.
  */
-export function ProductionSummary({ metrics, error, crews, crew, onCrew, read, scope, period }: Props) {
+export function ProductionSummary({ metrics, error, crews, crew, onCrew, read, period }: Props) {
   const [explained, setExplained] = useState(false);
   const definitions = useId();
-  const cards = metrics ? productionCards(metrics.current, read, scope) : [];
-  const comparison = metrics && productionComparison(metrics, read, period);
+  const cards = metrics ? productionCards(metrics.current, read.reading, crew !== "") : [];
+  const comparison = metrics && productionComparison(metrics, read.reading, period);
   const options = crew && !crews.some((c) => c.id === crew) ? [...crews, { id: crew, name: "The chosen crew" }] : crews;
   return (
     <section aria-label="Production" data-tour={tourId("logbook-production")} className="octo-fade-in mt-5">
@@ -109,7 +106,7 @@ export function ProductionSummary({ metrics, error, crews, crew, onCrew, read, s
               ? `Reading merges…${read.total > 1 ? ` ${read.done} of ${read.total} projects` : ""}`
               : comparison}
           </p>
-          {productionNotes(metrics, read, { ...scope, before: period }).map((n) => (
+          {productionNotes(metrics, read.reading, crew !== "").map((n) => (
             <p key={n} className="mt-1.5 text-[12px] leading-[1.5] text-octo-mute">
               {n}
             </p>

@@ -54,16 +54,12 @@ pub struct MissionOutcome {
 }
 
 impl MissionOutcome {
-    /// Open, with no recorded merge.
-    fn still_unmerged(&self) -> bool {
-        self.merged_at.is_none() && self.archived_at.is_none()
-    }
-
-    /// Whether `read` holds every merge the mission can have had: from its
-    /// start to when it was archived, or to that read while it is open. One
-    /// that is archived and merges later still is found by the next read.
-    fn covered(&self, read: Option<Span>) -> bool {
-        read.is_some_and(|r| r.from <= self.created_at && r.to >= self.archived_at.unwrap_or(self.created_at))
+    /// From when merges must be known to place it in the periods since
+    /// `since`: its start, or `since` for one that was open by then and has no
+    /// recorded end.
+    fn read_from(&self, since: i64) -> i64 {
+        let open = self.merged_at.is_none() && self.archived_at.is_none();
+        self.created_at.max(if open { since } else { i64::MIN })
     }
 }
 
@@ -73,8 +69,40 @@ pub struct MissionProject {
     pub name: String,
     pub path: String,
     pub closed: bool,
-    /// The time whose merges were read whole.
+    /// The time whose merges this session's last read held whole; `None` when
+    /// there was none, or it failed.
     pub read: Option<Span>,
+}
+
+/// Why a project is left out: some of its missions may have shipped or not.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Why {
+    Closed,
+    NotOnGithub,
+    Failed,
+    /// The read doesn't hold every merge the figures need.
+    Unfinished,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct LeftOut {
+    pub name: String,
+    pub why: Why,
+}
+
+impl MissionProject {
+    /// Why it can't be told whether `m` shipped; `None` when it can. One with a
+    /// recorded merge did.
+    fn unsettled(&self, m: &MissionOutcome, since: i64, on_github: bool) -> Option<Why> {
+        match self.read {
+            _ if m.merged_at.is_some() => None,
+            _ if self.closed => Some(Why::Closed),
+            None if on_github => Some(Why::Failed),
+            None => Some(Why::NotOnGithub),
+            Some(r) => (r.from > m.read_from(since) || m.archived_at > Some(r.to)).then_some(Why::Unfinished),
+        }
+    }
 }
 
 /// What `Db::production_rows` reads: the missions that touch either period or
@@ -101,16 +129,9 @@ pub struct ProductionFigures {
     /// Of `missions`, those with no recorded merge: any may have merged since
     /// GitHub was last read.
     pub without_merge: usize,
-    /// Of those, the ones whose merges were never read whole.
-    pub unchecked: usize,
-    /// Older missions still open with no recorded merge, which may have merged
-    /// in the period: it wasn't read whole.
-    pub older_unchecked: usize,
-    /// Left out of all the above: no recorded merge, in a project that is
-    /// closed or isn't on GitHub.
-    pub out_of_reach: usize,
-    /// Left out the same way, in a project whose read just failed.
-    pub unread: usize,
+    /// Of those, the ones that may have shipped or not for all the last read
+    /// says: never counted as unmerged.
+    pub not_known: usize,
     pub lead_median_secs: Option<i64>,
     /// The shortest lead time that nine in ten of them took at most.
     pub lead_p90_secs: Option<i64>,
@@ -123,16 +144,6 @@ pub struct ProductionFigures {
     pub unmerged_estimated_calls: i64,
 }
 
-/// What a mission's project says of it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Standing {
-    /// It merged, or a read says it didn't.
-    Known,
-    Unchecked,
-    OutOfReach,
-    Unread,
-}
-
 /// What of the mission falls in `[from, to)`: opened, shipped, archived with
 /// no merge known.
 fn events(m: &MissionOutcome, from: i64, to: i64) -> (bool, bool, bool) {
@@ -140,35 +151,24 @@ fn events(m: &MissionOutcome, from: i64, to: i64) -> (bool, bool, bool) {
     (within(Some(m.created_at)), within(m.merged_at), m.merged_at.is_none() && within(m.archived_at))
 }
 
-/// A mission, its standing and the time whose merges were read whole.
-type Judged<'a> = (&'a MissionOutcome, Standing, Option<Span>);
+/// A mission, and why it can't be told whether it shipped.
+type Judged<'a> = (&'a MissionOutcome, Option<Why>);
 
 /// The figures of `[from, to)`, epoch milliseconds.
 fn figures<'a>(missions: impl Iterator<Item = &'a Judged<'a>>, from: i64, to: i64) -> ProductionFigures {
     let mut f = ProductionFigures::default();
     let mut leads = Vec::new();
-    for (m, standing, read) in missions {
+    for (m, why) in missions {
         let (opened, shipped, archived) = events(m, from, to);
         if !(opened || shipped || archived) {
-            let read_whole = read.is_some_and(|r| r.from <= from && r.to >= from);
-            let may_have = m.still_unmerged() && m.created_at < from && !read_whole;
-            let settled = matches!(standing, Standing::OutOfReach | Standing::Unread);
-            f.older_unchecked += (may_have && !settled) as usize;
             continue;
         }
-        match standing {
-            Standing::OutOfReach => f.out_of_reach += 1,
-            Standing::Unread => f.unread += 1,
-            Standing::Known | Standing::Unchecked => f.missions += 1,
-        }
-        if matches!(standing, Standing::OutOfReach | Standing::Unread) {
-            continue;
-        }
+        f.missions += 1;
         f.opened += opened as usize;
         f.without_merge += m.merged_at.is_none() as usize;
         let (usd, calls) = (m.spend.usd, m.spend.estimated_calls);
-        if *standing == Standing::Unchecked {
-            f.unchecked += 1;
+        if why.is_some() {
+            f.not_known += 1;
         } else if archived {
             f.unmerged += 1;
             if let Some(usd) = usd {
@@ -220,14 +220,14 @@ pub struct ProductionMetrics {
     /// The crews that ran in these missions, by name: what the crew filter
     /// offers, whichever is chosen.
     pub crews: Vec<Named>,
-    /// The projects a read of GitHub could still change: open, on GitHub, and
-    /// with a mission that has no recorded merge, in either period or still
-    /// open since before, or whose first one may be earlier than what was read.
+    /// The projects to read GitHub for: open, on GitHub, with a mission here.
     pub to_read: Vec<Named>,
+    /// The projects some of whose missions, in either period or still open
+    /// since before, may have shipped or not.
+    pub left_out: Vec<LeftOut>,
     pub current: ProductionFigures,
-    /// What the change is told from: both periods, without the projects whose
-    /// read just failed, whose newest merges are the ones missing. `None` for
-    /// all time.
+    /// What the change is told from: both periods, without the projects left
+    /// out, whose missing merges would read as a change. `None` for all time.
     pub compared: Option<Compared>,
 }
 
@@ -240,55 +240,41 @@ pub struct Question<'a> {
     pub previous_from: Option<i64>,
     /// Only the missions this crew ran in.
     pub crew: Option<&'a str>,
-    /// The projects whose read just failed.
-    pub unread: &'a [String],
 }
 
 impl ProductionRows {
-    /// The answer to `q`. A project is out of reach when it is closed, or
-    /// `on_github` says no of its folder and nothing was ever read of it.
+    /// From when merges must be read for the figures since `since`.
+    pub fn read_from(&self, since: i64) -> Option<i64> {
+        self.missions.iter().map(|m| m.read_from(since)).min()
+    }
+
+    /// The answer to `q`. `on_github` says whether a project's folder has a
+    /// remote there, for one that was never read.
     pub fn metrics(&self, q: Question, on_github: &dyn Fn(&str) -> bool) -> ProductionMetrics {
         let to = q.to.saturating_add(1);
-        let reach: BTreeMap<&str, bool> = self
-            .projects
-            .iter()
-            .map(|(id, p)| (id.as_str(), !p.closed && (p.read.is_some() || on_github(&p.path))))
-            .collect();
-        let reached = |m: &MissionOutcome| reach.get(m.project.as_str()).copied().unwrap_or(false);
-        let read = |m: &MissionOutcome| self.projects.get(&m.project).and_then(|p| p.read);
-        let standing = |m: &MissionOutcome| {
-            if m.merged_at.is_some() {
-                Standing::Known
-            } else if !reached(m) {
-                Standing::OutOfReach
-            } else if q.unread.contains(&m.project) {
-                Standing::Unread
-            } else if m.covered(read(m)) {
-                Standing::Known
-            } else {
-                Standing::Unchecked
-            }
-        };
+        let since = q.previous_from.unwrap_or(q.from);
+        let ids: BTreeSet<&str> = self.missions.iter().map(|m| m.project.as_str()).collect();
+        let hosted: HashMap<&str, bool> =
+            ids.into_iter().map(|id| (id, self.projects[id].read.is_some() || on_github(&self.projects[id].path))).collect();
         let ran = |m: &&MissionOutcome| q.crew.is_none_or(|c| m.crews.iter().any(|id| id == c));
-        let judged: Vec<Judged> = self.missions.iter().filter(ran).map(|m| (m, standing(m), read(m))).collect();
-        let start = q.previous_from.unwrap_or(q.from);
-        let to_read: BTreeSet<&str> = self
-            .missions
-            .iter()
-            .filter(|m| reached(m) && (m.still_unmerged() || events(m, start, to) != (false, false, false)))
-            .filter(|m| m.merged_at.is_none() || read(m).is_none_or(|r| r.from > m.created_at))
-            .map(|m| m.project.as_str())
-            .collect();
+        let judge = |m| -> Judged { (m, self.projects[&m.project].unsettled(m, since, hosted[m.project.as_str()])) };
+        let judged: Vec<Judged> = self.missions.iter().filter(ran).map(judge).collect();
+        let left_out: BTreeMap<&str, Why> = judged.iter().filter_map(|(m, why)| Some((m.project.as_str(), (*why)?))).collect();
+        let mut named: Vec<LeftOut> =
+            left_out.iter().map(|(id, why)| LeftOut { name: self.projects[*id].name.clone(), why: *why }).collect();
+        named.sort_by_key(|p| p.name.to_lowercase());
         let crews: BTreeSet<&str> = self.missions.iter().flat_map(|m| m.crews.iter().map(String::as_str)).chain(q.crew).collect();
         let compared = |before: i64| {
-            let of = |from, to| figures(judged.iter().filter(|(m, ..)| !q.unread.contains(&m.project)), from, to);
+            let of = |from, to| figures(judged.iter().filter(|(m, _)| !left_out.contains_key(m.project.as_str())), from, to);
             Compared { now: of(q.from, to), before: of(before, q.from) }
         };
+        let to_read = hosted.iter().filter(|(id, on)| **on && !self.projects[**id].closed);
         ProductionMetrics {
             crews: by_name(crews.into_iter().map(|id| {
                 (id.to_string(), self.crew_names.get(id).cloned().unwrap_or_else(|| "Deleted crew".into()))
             })),
-            to_read: by_name(to_read.into_iter().map(|id| (id.to_string(), self.projects[id].name.clone()))),
+            to_read: by_name(to_read.map(|(id, _)| (id.to_string(), self.projects[*id].name.clone()))),
+            left_out: named,
             current: figures(judged.iter(), q.from, to),
             compared: q.previous_from.map(compared),
         }

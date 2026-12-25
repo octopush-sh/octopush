@@ -5,6 +5,8 @@ use crate::session::{Session, SessionStatus};
 use crate::token_engine::{CostEntry, TokenEvent, TokenReport, TrendPoint};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -168,6 +170,9 @@ fn mcp_servers_to_json(servers: &[String]) -> Option<String> {
 
 pub struct Db {
     conn: Connection,
+    /// By project, the time whose merges its last read held whole, `None` when
+    /// it failed (#1869). Never stored: each session asks GitHub again.
+    merges_read: RefCell<HashMap<String, Option<crate::production::Span>>>,
 }
 
 impl Db {
@@ -199,7 +204,7 @@ impl Db {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        Ok(Db { conn })
+        Ok(Db { conn, merges_read: RefCell::default() })
     }
 
     /// Run `f` in one savepoint (#1318): what it writes is kept only when it
@@ -1118,12 +1123,9 @@ impl Db {
             "#,
         )?;
         // Production metrics (#1869): when the mission's pull request first
-        // merged, by GitHub's clock, and per project the time whose merges
-        // were read whole. NULL on every older row, which reads as "not
-        // known", never as "not merged"; the next read fills them in.
+        // merged, by GitHub's clock. NULL, as on every older row, is "none
+        // recorded", never "not merged"; the next read fills it in.
         add_column_if_missing(&self.conn, "ALTER TABLE missions ADD COLUMN pr_merged_at TEXT")?;
-        add_column_if_missing(&self.conn, "ALTER TABLE projects ADD COLUMN merges_from TEXT")?;
-        add_column_if_missing(&self.conn, "ALTER TABLE projects ADD COLUMN merges_to TEXT")?;
         // Nullable back-references: which mission a run / conversation / terminal
         // belongs to. Adding a column at the END is safe — no read SELECTs *, all
         // list their columns explicitly, so existing positional maps are unmoved.
@@ -4801,16 +4803,10 @@ impl Db {
         Ok(out)
     }
 
-    /// Keep what a read of merged pull requests says of the project's missions
-    /// (#1869, [`crate::production::merges`]), archived ones included: the
-    /// first merge of each, and with `whole` that it held every merge of that
-    /// time. A recorded merge only ever gives way to an earlier one.
-    pub fn record_merges(
-        &self,
-        project_id: &str,
-        prs: &[crate::production::merges::MergedPr],
-        whole: Option<crate::production::Span>,
-    ) -> AppResult<()> {
+    /// Keep the first merge of each of the project's missions (#1869,
+    /// [`crate::production::merges`]), archived ones included. A recorded one
+    /// only ever gives way to an earlier one.
+    pub fn record_merges(&self, project_id: &str, prs: &[crate::production::merges::MergedPr]) -> AppResult<()> {
         use crate::production::{epoch_ms, merges, rfc3339};
         let mut stmt = self.conn.prepare(&format!(
             "SELECT m.id, m.workspace_id, w.branch, m.created_at
@@ -4833,44 +4829,13 @@ impl Db {
                     params![id, rfc3339(at)],
                 )?;
             }
-            if let Some(whole) = whole {
-                let read = db.merges_read(project_id)?.map_or(whole, |read| read.joined(whole)).stored();
-                db.conn.execute(
-                    "UPDATE projects SET merges_from = ?2, merges_to = ?3 WHERE id = ?1",
-                    params![project_id, read.0, read.1],
-                )?;
-            }
             Ok(())
         })
     }
 
-    /// The time whose merges were read whole for a project (#1869).
-    pub fn merges_read(&self, project_id: &str) -> AppResult<Option<crate::production::Span>> {
-        let row = self.conn.query_row("SELECT merges_from, merges_to FROM projects WHERE id = ?1", params![project_id], |r| {
-            merges_span(r, 0)
-        });
-        Ok(row.optional()?.flatten())
-    }
-
-    /// From when a project's merges must be known for the figures since `since`
-    /// (#1869): the start of the oldest mission that touches that time and has
-    /// no recorded merge, or started before what was read; `since` for an older
-    /// one still open. `None` when there is none. A mission can't merge before
-    /// it starts.
-    pub fn merges_needed_from(&self, project_id: &str, since: i64) -> AppResult<Option<i64>> {
-        use crate::production::{epoch_ms, rfc3339};
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT m.created_at,
-                    m.created_at >= ?2 OR COALESCE(m.archived_at >= ?2, 0) OR COALESCE(m.pr_merged_at >= ?2, 0) AS touches
-             {DELIVERING_MISSIONS} AND m.project_id = ?1
-               AND (touches OR COALESCE(m.archived_at, m.pr_merged_at) IS NULL)
-               AND (m.pr_merged_at IS NULL OR p.merges_from IS NULL OR m.created_at < p.merges_from)",
-        ))?;
-        let starts = stmt
-            .query_map(params![project_id, rfc3339(since)], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        let from = |(start, touches): &(String, bool)| if *touches { epoch_ms(start) } else { Some(since) };
-        Ok(starts.iter().filter_map(from).min())
+    /// What the project's last read of merges came to (`merges_read`).
+    pub fn set_merges_read(&self, project_id: &str, read: Option<crate::production::Span>) {
+        self.merges_read.borrow_mut().insert(project_id.to_string(), read);
     }
 
     /// The missions the production metrics (#1869) count since `since`, of a
@@ -4943,11 +4908,12 @@ impl Db {
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        let mut stmt = self.conn.prepare("SELECT id, name, path, closed_at IS NOT NULL, merges_from, merges_to FROM projects")?;
+        let mut stmt = self.conn.prepare("SELECT id, name, path, closed_at IS NOT NULL FROM projects")?;
         let projects = stmt
             .query_map([], |r| {
-                let project = MissionProject { name: r.get(1)?, path: r.get(2)?, closed: r.get(3)?, read: merges_span(r, 4)? };
-                Ok((r.get(0)?, project))
+                let id: String = r.get(0)?;
+                let read = self.merges_read.borrow().get(&id).copied().flatten();
+                Ok((id, MissionProject { name: r.get(1)?, path: r.get(2)?, closed: r.get(3)?, read }))
             })?
             .collect::<Result<_, _>>()?;
         let mut stmt = self.conn.prepare("SELECT id, name FROM pipelines")?;
@@ -12080,12 +12046,6 @@ pub struct LogbookMissionRow {
     pub runs_count: i64,
     pub messages_count: i64,
     pub per_surface: Vec<LogbookSurfaceSecs>,
-}
-
-/// `projects.merges_from` and `merges_to` at columns `i` and `i + 1`.
-fn merges_span(r: &rusqlite::Row, i: usize) -> rusqlite::Result<Option<crate::production::Span>> {
-    let time = |i: usize| Ok::<_, rusqlite::Error>(r.get::<_, Option<String>>(i)?.as_deref().and_then(crate::production::epoch_ms));
-    Ok(time(i)?.zip(time(i + 1)?).map(|(from, to)| crate::production::Span { from, to }))
 }
 
 /// RFC3339 → epoch seconds (0 on parse failure — callers pass Utc timestamps).

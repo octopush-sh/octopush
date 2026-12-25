@@ -1536,8 +1536,7 @@ pub async fn logbook_summary(
 
 /// The production metrics (#1869) at the top of the Logbook Room, for a
 /// project or (`project_id` null) all of them: `[from, to]` and the period
-/// before it. `unread` are the projects whose read of GitHub just failed. Pro,
-/// like the Room's other cross-mission reads.
+/// before it. Pro, like the Room's other cross-mission reads.
 #[tauri::command]
 pub async fn production_metrics(
     state: State<'_, AppState>,
@@ -1546,7 +1545,6 @@ pub async fn production_metrics(
     from: String,
     to: String,
     previous_from: Option<String>,
-    unread: Vec<String>,
 ) -> AppResult<crate::production::ProductionMetrics> {
     let entitlement = crate::entitlement::Entitlement::current();
     let question = crate::production::Question {
@@ -1554,7 +1552,6 @@ pub async fn production_metrics(
         to: period_instant(&to)?,
         previous_from: previous_from.as_deref().map(period_instant).transpose()?,
         crew: crew_id.as_deref(),
-        unread: &unread,
     };
     production_metrics_in(&entitlement, &state.db, project_id.as_deref(), question)
 }
@@ -1578,15 +1575,15 @@ pub(crate) fn production_metrics_in(
 }
 
 /// Read a project's merged pull requests for the Logbook (#1869), for the
-/// periods from `since` on (`production::merges::read_for_logbook`). False
-/// when GitHub couldn't be read. Pro, like what it feeds.
+/// periods from `since` on (`production::merges::read_for_logbook`). The next
+/// `production_metrics` says what came of it. Pro, like what it feeds.
 #[tauri::command]
-pub async fn read_merges(state: State<'_, AppState>, project_id: String, since: String) -> AppResult<bool> {
+pub async fn read_merges(state: State<'_, AppState>, project_id: String, since: String) -> AppResult<()> {
     require_logbook_reports()?;
     let since = period_instant(&since)?;
-    let Some((_, _, path)) = state.db.lock().get_project_by_id(&project_id)? else { return Ok(false) };
+    let Some((_, _, path)) = state.db.lock().get_project_by_id(&project_id)? else { return Ok(()) };
     let repo = Path::new(&path);
-    Ok(crate::production::merges::read_for_logbook(&state.db, &project_id, repo, since, &|c| ask_gh(repo, c)).await)
+    crate::production::merges::read_for_logbook(&state.db, &project_id, repo, since, &|c| ask_gh(repo, c)).await
 }
 
 /// How long one `gh` read may take: ten pages of a full search and to spare.

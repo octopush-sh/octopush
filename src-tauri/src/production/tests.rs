@@ -37,7 +37,8 @@ fn pr(branch: &str, merged_at: &str) -> Value {
 
 /// A read at `read_at` that held every merge there was.
 fn read(db: &Db, project: &str, prs: &[Value], read_at: &str) {
-    db.record_merges(project, &parse(prs, &[]), Some(Span { from: 0, to: at(read_at) })).unwrap();
+    db.record_merges(project, &parse(prs, &[])).unwrap();
+    db.set_merges_read(project, Some(Span { from: 0, to: at(read_at) }));
 }
 
 /// A settled run of `crew` in mission `id`: its id and its one stage's.
@@ -69,12 +70,12 @@ const FROM: &str = "2026-06-01T00:00:00.000Z";
 const TO: &str = "2026-07-01T00:00:00.000Z";
 const BEFORE: &str = "2026-05-02T00:00:00.000Z";
 
-fn question<'a>(crew: Option<&'a str>, unread: &'a [String]) -> Question<'a> {
-    Question { from: at(FROM), to: at(TO), previous_from: Some(at(BEFORE)), crew, unread }
+fn question(crew: Option<&str>) -> Question<'_> {
+    Question { from: at(FROM), to: at(TO), previous_from: Some(at(BEFORE)), crew }
 }
 
 fn june(db: &Db, crew: Option<&str>) -> ProductionMetrics {
-    db.production_rows(Some("p1"), crew, at(BEFORE)).unwrap().metrics(question(crew, &[]), &|_| true)
+    db.production_rows(Some("p1"), crew, at(BEFORE)).unwrap().metrics(question(crew), &|_| true)
 }
 
 /// The period before, of `june`.
@@ -83,13 +84,18 @@ fn may(db: &Db) -> ProductionFigures {
 }
 
 /// The time from `from` up to now.
-fn onward(db: &Mutex<Db>, from: i64) -> ProductionFigures {
-    let q = Question { from, to: chrono::Utc::now().timestamp_millis(), previous_from: None, crew: None, unread: &[] };
-    db.lock().production_rows(None, None, from).unwrap().metrics(q, &|_| true).current
+fn onward(db: &Mutex<Db>, from: i64) -> ProductionMetrics {
+    let q = Question { from, to: chrono::Utc::now().timestamp_millis(), previous_from: None, crew: None };
+    db.lock().production_rows(None, None, from).unwrap().metrics(q, &|_| true)
 }
 
 fn ever(db: &Mutex<Db>) -> ProductionFigures {
-    onward(db, 0)
+    onward(db, 0).current
+}
+
+/// Why each project left out is.
+fn whys(m: &ProductionMetrics) -> Vec<Why> {
+    m.left_out.iter().map(|p| p.why).collect()
 }
 
 fn ids(named: &[Named]) -> Vec<&str> {
@@ -102,7 +108,7 @@ fn an_empty_logbook_has_no_figures() {
     let nothing = ProductionFigures::default();
     assert_eq!(m.compared, Some(Compared { now: nothing.clone(), before: nothing.clone() }));
     assert_eq!((m.crews.len(), m.to_read.len(), m.current), (0, 0, nothing));
-    let all_time = Question { previous_from: None, ..question(None, &[]) };
+    let all_time = Question { previous_from: None, ..question(None) };
     assert_eq!(test_db().production_rows(None, None, 0).unwrap().metrics(all_time, &|_| true).compared, None);
 }
 
@@ -110,7 +116,7 @@ fn an_empty_logbook_has_no_figures() {
 fn the_backend_refuses_the_metrics_without_pro() {
     use crate::entitlement::Entitlement;
     let db = Mutex::new(test_db());
-    let ask = |plan| crate::commands::production_metrics_in(&Entitlement::for_plan(plan), &db, None, question(None, &[]));
+    let ask = |plan| crate::commands::production_metrics_in(&Entitlement::for_plan(plan), &db, None, question(None));
     match ask(None) {
         Err(crate::error::AppError::UpgradeRequired { feature, .. }) => assert_eq!(feature, "logbook.reports"),
         other => panic!("not refused: {other:?}"),
@@ -124,28 +130,29 @@ fn the_backend_refuses_the_metrics_without_pro() {
 }
 
 #[test]
-fn a_database_from_before_the_columns_loads_and_its_missions_read_as_unchecked() {
+fn a_database_from_before_the_column_loads_and_what_was_read_is_never_stored() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     {
         let db = Db::open(tmp.path()).unwrap();
         db.insert_project("p1", "sample-project", P).unwrap();
         mission(&db, "p1", "old", "2026-06-02T00:00:00+00:00");
         archive(&db, "old", "2026-06-03T00:00:00+00:00");
-        db.conn_ref()
-            .execute_batch(
-                "ALTER TABLE missions DROP COLUMN pr_merged_at;
-                 ALTER TABLE projects DROP COLUMN merges_from; ALTER TABLE projects DROP COLUMN merges_to;",
-            )
-            .unwrap();
+        db.conn_ref().execute_batch("ALTER TABLE missions DROP COLUMN pr_merged_at;").unwrap();
     }
     let db = Db::open(tmp.path()).unwrap();
     assert_eq!(db.get_mission("old").unwrap().unwrap().title, "old", "the old row loads");
     let f = june(&db, None).current;
-    assert_eq!((f.missions, f.opened, f.shipped, f.unmerged, f.unchecked), (1, 1, 0, 0, 1), "not known, never unmerged");
-    // The first read dates it: the app was closed when it merged.
+    assert_eq!((f.missions, f.opened, f.shipped, f.unmerged, f.not_known), (1, 1, 0, 0, 1), "not known, never unmerged");
+    read(&db, "p1", &[], "2026-06-20T00:00:00Z");
+    assert_eq!((june(&db, None).current.unmerged, whys(&june(&db, None))), (1, vec![]));
+    drop(db);
+    // Another session trusts no read it didn't make.
+    let db = Db::open(tmp.path()).unwrap();
+    assert_eq!((june(&db, None).current.not_known, whys(&june(&db, None))), (1, vec![Why::Failed]));
+    // Its read dates it: the app was closed when it merged.
     read(&db, "p1", &[pr("old", "2026-06-02T12:00:00Z")], "2026-06-20T00:00:00Z");
     let f = june(&db, None).current;
-    assert_eq!((f.shipped, f.unchecked, f.lead_median_secs), (1, 0, Some(12 * 3600)));
+    assert_eq!((f.shipped, f.not_known, f.lead_median_secs), (1, 0, Some(12 * 3600)));
 }
 
 #[test]
@@ -158,7 +165,7 @@ fn throughput_counts_opened_shipped_and_archived_unmerged() {
     read(&db, "p1", &[pr("shipped", "2026-06-03T00:00:00Z")], "2026-06-09T00:00:00Z");
     let m = june(&db, None);
     let f = &m.current;
-    assert_eq!((f.missions, f.opened, f.shipped, f.unmerged, f.unchecked, f.without_merge), (3, 2, 1, 1, 0, 2));
+    assert_eq!((f.missions, f.opened, f.shipped, f.unmerged, f.not_known, f.without_merge), (3, 2, 1, 1, 0, 2));
     assert_eq!(may(&db).opened, 1, "the shipped one was opened the period before");
 }
 
@@ -177,7 +184,6 @@ fn case_a_merges_since_the_last_read_make_the_project_due_a_read() {
     read(&db, "p1", &six.map(|b| pr(b, "2026-06-10T00:00:00Z")), "2026-06-11T00:00:00Z");
     let m = june(&db, None);
     assert_eq!((m.current.shipped, m.current.without_merge), (6, 0));
-    assert_eq!(ids(&m.to_read), [] as [&str; 0], "every one has its merge: nothing left to ask");
 }
 
 /// Case B: archived while its pull request is in review, merged the next day.
@@ -188,8 +194,9 @@ fn case_b_an_archived_mission_that_merges_later_leaves_the_unmerged_spend() {
     spend(&db, "b", "talk", "b", 9.0, "computed");
     read(&db, "p1", &[], "2026-06-03T00:00:00Z");
     archive(&db, "b", "2026-06-04T00:00:00+00:00");
-    let f = june(&db, None).current;
-    assert_eq!((f.unmerged, f.unchecked), (0, 1), "no read since it was archived");
+    let m = june(&db, None);
+    assert_eq!((m.current.unmerged, m.current.not_known), (0, 1), "no read since it was archived");
+    assert_eq!(whys(&m), [Why::Unfinished]);
     read(&db, "p1", &[], "2026-06-04T12:00:00Z");
     let m = june(&db, None);
     assert_eq!((m.current.unmerged, m.current.unmerged_usd), (1, 9.0));
@@ -205,8 +212,9 @@ fn a_mission_of_the_period_before_alone_makes_the_project_due_a_read() {
     mission(&db, "p1", "may", "2026-05-10T00:00:00+00:00");
     archive(&db, "may", "2026-05-12T00:00:00+00:00");
     let m = june(&db, None);
-    assert_eq!((m.current.missions, may(&db).unchecked), (0, 1));
-    assert_eq!(ids(&m.to_read), ["p1"]);
+    assert_eq!((m.current.missions, ids(&m.to_read), whys(&m)), (0, vec!["p1"], vec![Why::Failed]));
+    read(&db, "p1", &[], "2026-05-13T00:00:00Z");
+    assert_eq!((may(&db).unmerged, whys(&june(&db, None))), (1, vec![]));
 }
 
 /// Opened before both periods and still open, it may have merged in either.
@@ -216,16 +224,17 @@ fn an_older_mission_still_open_is_read_for_and_counted_once_it_merges() {
     mission(&db, "p1", "april", "2026-04-10T00:00:00+00:00");
     mission(&db, "p1", "april-archived", "2026-04-10T00:00:00+00:00");
     archive(&db, "april-archived", "2026-04-12T00:00:00+00:00");
-    assert_eq!(db.merges_needed_from("p1", at(BEFORE)).unwrap(), Some(at(BEFORE)), "no earlier than the periods");
-    let older = |db: &Db| (june(db, None).current.older_unchecked, may(db).older_unchecked);
-    assert_eq!((ids(&june(&db, None).to_read), older(&db)), (vec!["p1"], (1, 1)));
-    assert_eq!(june(&db, None).current.missions, 0, "it isn't one of the period's");
-    // Read since June: May is still unknown.
-    let june_only = Span { from: at(FROM), to: at("2026-06-20T00:00:00Z") };
-    db.record_merges("p1", &[], Some(june_only)).unwrap();
-    assert_eq!(older(&db), (0, 1));
+    let rows = db.production_rows(Some("p1"), None, at(BEFORE)).unwrap();
+    assert_eq!(rows.read_from(at(BEFORE)), Some(at(BEFORE)), "no earlier than the periods");
+    let m = june(&db, None);
+    assert_eq!((ids(&m.to_read), whys(&m), m.current.missions), (vec!["p1"], vec![Why::Failed], 0), "it isn't one of the period's");
+    // Read since June: May is still missing. Since the periods began: none is.
+    for (from, left_out) in [(FROM, vec![Why::Unfinished]), (BEFORE, vec![])] {
+        db.set_merges_read("p1", Some(Span { from: at(from), to: at("2026-06-20T00:00:00Z") }));
+        assert_eq!(whys(&june(&db, None)), left_out, "{from}");
+    }
     read(&db, "p1", &[pr("april", "2026-06-10T00:00:00Z")], "2026-06-21T00:00:00Z");
-    assert_eq!((june(&db, None).current.shipped, older(&db), june(&db, None).to_read), (1, (0, 0), vec![]));
+    assert_eq!((june(&db, None).current.shipped, whys(&june(&db, None))), (1, vec![]));
 }
 
 #[test]
@@ -233,9 +242,6 @@ fn a_mission_ships_once_at_its_first_merge_and_stays_shipped_when_reopened() {
     let db = test_db();
     mission(&db, "p1", "a", "2026-06-02T00:00:00+00:00");
     // Two pull requests from its branch, the latest first, as `gh` lists them.
-    // Seen by a read that wasn't whole, it may have merged before that one.
-    db.record_merges("p1", &parse(&[pr("a", "2026-06-20T00:00:00Z")], &[]), None).unwrap();
-    assert_eq!((june(&db, None).current.shipped, ids(&june(&db, None).to_read)), (1, vec!["p1"]));
     read(&db, "p1", &[pr("a", "2026-06-20T00:00:00Z"), pr("a", "2026-06-04T00:00:00Z")], "2026-06-21T00:00:00Z");
     archive(&db, "a", "2026-06-21T00:00:00+00:00");
     db.restore_workspace("a").unwrap();
@@ -244,8 +250,9 @@ fn a_mission_ships_once_at_its_first_merge_and_stays_shipped_when_reopened() {
     let f = june(&db, None).current;
     assert_eq!((f.missions, f.shipped, f.unmerged), (1, 1, 0));
     assert_eq!(f.lead_median_secs, Some(2 * 86_400), "the first merge, not the last");
-    assert_eq!(ids(&june(&db, None).to_read), [""; 0], "nothing left to read");
-    // An earlier one, from a month read later, takes its place.
+    // Each visit reads from its start again: an earlier one takes its place.
+    let rows = db.production_rows(Some("p1"), None, at(BEFORE)).unwrap();
+    assert_eq!((ids(&june(&db, None).to_read), rows.read_from(at(TO))), (vec!["p1"], Some(at("2026-06-02T00:00:00Z"))));
     read(&db, "p1", &[pr("a", "2026-06-03T00:00:00Z")], "2026-06-26T00:00:00Z");
     assert_eq!(june(&db, None).current.lead_median_secs, Some(86_400));
 }
@@ -258,7 +265,7 @@ fn nine_in_ten_lead_times_are_at_most_the_p90() {
             (1..=n).map(|h| MissionOutcome { project: "p".into(), merged_at: Some(h * hour), ..Default::default() }).collect();
         let projects = HashMap::from([("p".to_string(), MissionProject::default())]);
         let rows = ProductionRows { missions, projects, ..Default::default() };
-        let q = Question { from: 0, to: 100 * hour, previous_from: None, crew: None, unread: &[] };
+        let q = Question { from: 0, to: 100 * hour, previous_from: None, crew: None };
         let p90 = rows.metrics(q, &|_| true).current.lead_p90_secs.unwrap() / 3600;
         assert!(p90 * 10 >= n * 9 && (p90 - 1) * 10 < n * 9, "{p90} h of {n} missions of 1 to {n} hours");
     }
@@ -382,6 +389,7 @@ fn a_period_cuts_by_instant_whatever_the_offset() {
     mission(&db, "p1", "first-instant", "2026-06-01T00:00:00+00:00");
     mission(&db, "p1", "last-instant", "2026-07-01T00:00:00+00:00");
     mission(&db, "p1", "past-it", "2026-07-01T00:00:00.500+00:00");
+    read(&db, "p1", &[], "2026-07-02T00:00:00Z");
     assert_eq!((june(&db, None).current.opened, may(&db).opened), (3, 1), "each instant is in exactly one period");
 }
 
@@ -407,49 +415,65 @@ fn only_missions_that_can_ship_are_counted() {
     assert_eq!(june(&db, None).current.missions, 0);
 }
 
+/// Two projects ship six missions in May and six in June. The second one's
+/// June merges are the ones nobody read: counted, it would say "fewer
+/// shipped", 6 against 12, where the truth is 12 and 12.
 #[test]
-fn a_project_no_read_can_settle_stands_apart() {
-    let db = test_db();
-    db.insert_project("p2", "elsewhere", "/tmp/octo-elsewhere").unwrap();
-    db.insert_project("p3", "closed", "/tmp/octo-closed").unwrap();
-    for (project, id) in [("p1", "here"), ("p2", "there"), ("p3", "was-shipped"), ("p3", "was-open"), ("p3", "was-archived")] {
-        mission(&db, project, id, "2026-06-02T00:00:00+00:00");
+fn a_project_whose_newest_merges_are_missing_is_left_out_of_the_comparison() {
+    const Q: &str = "/tmp/octo-second";
+    let set_up = || {
+        let db = test_db();
+        db.insert_project("p2", "second", Q).unwrap();
+        for project in ["p1", "p2"] {
+            for i in 0..6 {
+                mission(&db, project, &format!("{project}-may-{i}"), "2026-05-10T00:00:00+00:00");
+                mission(&db, project, &format!("{project}-june-{i}"), "2026-06-10T00:00:00+00:00");
+            }
+        }
+        let merged = |project: &str, month: &str| -> Vec<Value> {
+            (0..6).map(|i| pr(&format!("{project}-{month}-{i}"), if month == "may" { "2026-05-11T00:00:00Z" } else { "2026-06-11T00:00:00Z" })).collect()
+        };
+        read(&db, "p1", &[merged("p1", "may"), merged("p1", "june")].concat(), "2026-06-20T00:00:00Z");
+        read(&db, "p2", &merged("p2", "may"), "2026-05-20T00:00:00Z");
+        (db, merged("p2", "june"))
+    };
+    let all = |db: &Db, hosted: bool| {
+        db.production_rows(None, None, at(BEFORE)).unwrap().metrics(question(None), &|path| hosted || path == P)
+    };
+    for (why, due) in [(Why::Closed, false), (Why::NotOnGithub, false), (Why::Failed, true), (Why::Unfinished, true)] {
+        let (db, june) = set_up();
+        match why {
+            Why::Closed => db.close_project("p2").unwrap(),
+            Why::Unfinished => db.set_merges_read("p2", Some(Span { from: at("2026-06-15T00:00:00Z"), to: at("2026-06-20T00:00:00Z") })),
+            _ => db.set_merges_read("p2", None),
+        }
+        let m = all(&db, why != Why::NotOnGithub);
+        assert_eq!(m.left_out, [LeftOut { name: "second".into(), why }]);
+        let c = m.compared.unwrap();
+        assert_eq!((c.now.shipped, c.before.shipped), (6, 6), "{why:?}: as many, not fewer");
+        assert_eq!((m.current.missions, m.current.opened, m.current.shipped, m.current.unmerged, m.current.not_known), (12, 12, 6, 0, 6));
+        assert_eq!(ids(&m.to_read), if due { vec!["p1", "p2"] } else { vec!["p1"] }, "{why:?}");
+        // With every merge recorded nothing is missing, read or not.
+        db.record_merges("p2", &parse(&june, &[])).unwrap();
+        let m = all(&db, why != Why::NotOnGithub);
+        let c = m.compared.unwrap();
+        assert_eq!((m.left_out, c.now.shipped, c.before.shipped), (vec![], 12, 12), "{why:?}");
     }
-    archive(&db, "was-archived", "2026-06-03T00:00:00+00:00");
-    // Read after all of it, then closed: its pull requests may merge since.
-    read(&db, "p3", &[pr("was-shipped", "2026-06-03T00:00:00Z")], "2026-06-04T00:00:00Z");
-    db.close_project("p3").unwrap();
-    let all = || db.production_rows(None, None, at(BEFORE)).unwrap().metrics(question(None, &[]), &|path| path == P);
-    let f = all().current;
-    assert_eq!((f.missions, f.opened, f.shipped, f.unmerged, f.unchecked, f.out_of_reach), (2, 2, 1, 0, 1, 3));
-    assert_eq!(ids(&all().to_read), ["p1"], "only an open project on GitHub is read");
     // Read once, a host this can't name (an enterprise GitHub) is in reach.
-    read(&db, "p2", &[], "2026-06-04T00:00:00Z");
-    assert_eq!(ids(&all().to_read), ["p2", "p1"], "by name");
+    let (db, _) = set_up();
+    assert_eq!(ids(&all(&db, false).to_read), ["p1", "p2"]);
 }
 
 #[test]
-fn a_project_that_could_not_be_read_leaves_the_rest_to_compare() {
+fn the_projects_left_out_come_by_name() {
     let db = test_db();
-    db.insert_project("p2", "unread", "/tmp/octo-unread").unwrap();
-    for (project, id, created) in [
-        ("p1", "june", "2026-06-02T00:00:00+00:00"),
-        ("p1", "may", "2026-05-10T00:00:00+00:00"),
-        ("p2", "june-too", "2026-06-02T00:00:00+00:00"),
-        ("p2", "may-too", "2026-05-10T00:00:00+00:00"),
-    ] {
-        mission(&db, project, id, created);
+    for (id, name) in [("p2", "zeta"), ("p3", "Alpha")] {
+        db.insert_project(id, name, &format!("/tmp/octo-{id}")).unwrap();
+        mission(&db, id, name, "2026-06-02T00:00:00+00:00");
+        db.close_project(id).unwrap();
     }
-    read(&db, "p1", &[pr("june", "2026-06-03T00:00:00Z"), pr("may", "2026-05-11T00:00:00Z")], "2026-06-20T00:00:00Z");
-    read(&db, "p2", &[pr("may-too", "2026-05-11T00:00:00Z")], "2026-05-20T00:00:00Z");
-    let failed = ["p2".to_string()];
-    let m = db.production_rows(None, None, at(BEFORE)).unwrap().metrics(question(None, &failed), &|_| true);
-    assert_eq!((m.current.shipped, m.current.missions, m.current.unread, m.current.unchecked), (1, 1, 1, 0));
-    // Its May merge is known and its June ones aren't: counting it would say
-    // "fewer shipped".
-    let c = m.compared.unwrap();
-    assert_eq!((c.now.shipped, c.before.shipped), (1, 1));
-    assert_eq!(ids(&m.to_read), ["p2"], "still due");
+    let m = db.production_rows(None, None, at(BEFORE)).unwrap().metrics(question(None), &|_| true);
+    assert_eq!(m.left_out.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Alpha", "zeta"]);
 }
 
 /// Answers `Ask` from `$answer`, one command at a time.
@@ -486,7 +510,21 @@ async fn a_read_is_dated_before_gh_answers() {
     });
     assert!(read_recent(&db, "p1", Path::new(P), ask).await.is_some());
     let f = ever(&db);
-    assert_eq!((f.unmerged, f.unchecked), (0, 1));
+    assert_eq!((f.unmerged, f.not_known), (0, 1));
+}
+
+/// The searches `read_for_logbook` makes since `since` in a repo whose recent
+/// read is full, as `(from, to)`; `answer` gives each search its answer.
+async fn searches(db: &Mutex<Db>, since: &str, answer: impl Fn(usize) -> Option<Vec<Value>> + Send + Sync) -> Vec<(i64, i64)> {
+    let made = Mutex::new(Vec::new());
+    let ask: Ask = ask!(|command: String| {
+        let Some(span) = command.split("merged:").nth(1) else { return Some(json!(others(RECENT_LIMIT)).to_string()) };
+        made.lock().push((at(&span[..20]), at(&span[22..42])));
+        let n = made.lock().len();
+        answer(n).map(|prs| json!(prs).to_string())
+    });
+    read_for_logbook(db, "p1", Path::new(P), at(since), ask).await.unwrap();
+    made.into_inner()
 }
 
 /// Case C: its pull request is older than the oldest of the 300, so the recent
@@ -498,142 +536,90 @@ async fn case_c_a_merge_the_recent_read_misses_is_found_by_its_date() {
     for id in ["slow", "never-merged"] {
         mission(&db.lock(), "p1", id, &ago(40));
     }
-    let (recent, slow) = (json!(others(RECENT_LIMIT)).to_string(), json!([pr("slow", &ago(1))]).to_string());
-    assert!(read_recent(&db, "p1", Path::new(P), ask!(|_| Some(recent.clone()))).await.is_some());
-    let since = at(&ago(30));
-    let month = || onward(&db, since);
-    assert_eq!((month().shipped, month().older_unchecked), (0, 2), "never quietly unshipped");
-    let ask: Ask = ask!(|c: String| Some(if c.contains("--search") { slow.clone() } else { recent.clone() }));
-    assert!(read_for_logbook(&db, "p1", Path::new(P), since, ask).await);
-    let settled = |f: ProductionFigures| (f.shipped, f.older_unchecked, f.lead_median_secs);
-    assert_eq!(settled(month()), (1, 0, Some(39 * 86_400)));
-    assert!(read_recent(&db, "p1", Path::new(P), ask!(|_| Some(recent.clone()))).await.is_some());
-    assert_eq!(settled(month()), (1, 0, Some(39 * 86_400)), "the rail reads in the middle of a visit");
-    // Of all time the ones opened before that are still unknown.
-    assert_eq!((ever(&db).shipped, ever(&db).unchecked), (1, 1));
+    let recent = json!(others(RECENT_LIMIT)).to_string();
+    let rail: Ask = ask!(|_| Some(recent.clone()));
+    let month = || {
+        let m = onward(&db, at(&ago(30)));
+        (m.current.shipped, m.current.lead_median_secs, whys(&m))
+    };
+    assert!(read_recent(&db, "p1", Path::new(P), rail).await.is_some());
+    assert_eq!(month(), (0, None, vec![Why::Failed]), "never quietly unshipped");
+    searches(&db, &ago(30), |_| Some(vec![pr("slow", &ago(1))])).await;
+    assert_eq!(month(), (1, Some(39 * 86_400), vec![]));
+    assert!(read_recent(&db, "p1", Path::new(P), rail).await.is_some());
+    assert_eq!(month(), (1, Some(39 * 86_400), vec![]), "the rail reads in the middle of a visit");
+    // Of all time, what was open before that is still not known.
+    assert_eq!((ever(&db).shipped, ever(&db).not_known), (1, 1));
 }
 
 #[test]
-fn a_read_asks_only_for_what_was_never_read_whole() {
+fn a_search_is_a_calendar_month() {
     let span = |from: &str, to: &str| Span { from: at(from), to: at(to) };
-    let (start, now) = (at("2026-04-20T00:00:00Z"), at("2026-06-10T12:00:00Z"));
-    let asks = |read| missing(read, start, now).into_iter().collect::<Vec<_>>();
-    let [april, may, june] = [
-        span("2026-04-20T00:00:00Z", "2026-05-01T00:00:00Z"),
-        span("2026-05-01T00:00:00Z", "2026-06-01T00:00:00Z"),
-        span("2026-06-01T00:00:00Z", "2026-06-10T12:00:00Z"),
-    ];
-    assert_eq!(asks(None), [(june, false), (may, false), (april, false)], "by calendar month, the newest first");
-    let since_may = span("2026-05-01T00:00:00Z", "2026-06-09T00:00:00Z");
-    let last_days = span("2026-06-06T00:00:00Z", "2026-06-10T12:00:00Z");
-    assert_eq!(asks(Some(since_may)), [(last_days, true), (april, false)], "the last days again, and what is missing");
-    assert_eq!(asks(Some(Span { to: now - 1000, ..since_may })), [(april, false)], "nothing again within the minute");
-    assert_eq!(asks(Some(Span { from: 0, to: now })), []);
-    assert_eq!(asks(Some(span("2026-01-01T00:00:00Z", "2026-02-01T00:00:00Z"))).len(), 3, "a read that ended before is no use");
-    assert_eq!(missing(None, at("2025-12-15T00:00:00Z"), at("2026-01-15T00:00:00Z")).len(), 2, "across a year");
-
-    // What is read whole stays one stretch.
-    assert_eq!(may.joined(june), span("2026-05-01T00:00:00Z", "2026-06-10T12:00:00Z"));
-    assert_eq!((april.joined(june), june.joined(april)), (june, june), "with a hole, the later one");
+    assert_eq!(
+        months(at("2025-11-20T00:00:00Z"), at("2026-01-10T12:00:00Z")),
+        [
+            span("2025-11-20T00:00:00Z", "2025-12-01T00:00:00Z"),
+            span("2025-12-01T00:00:00Z", "2026-01-01T00:00:00Z"),
+            span("2026-01-01T00:00:00Z", "2026-01-10T12:00:00Z"),
+        ]
+    );
 }
 
-/// Runs the Logbook's read of a mission started `days` ago, with a repo that
-/// merges `per_day` pull requests every day, and gives the searches it made.
-async fn searches(db: &Mutex<Db>, days: i64, per_day: f64) -> Vec<(i64, i64, usize)> {
-    let made = Mutex::new(Vec::new());
-    let ask: Ask = ask!(|command: String| {
-        // The recent read, which is full.
-        let Some(span) = command.split("merged:").nth(1).and_then(|s| s.split('\'').next()) else {
-            return Some(json!(others(RECENT_LIMIT)).to_string());
-        };
-        let (from, to) = (&span[..20], &span[22..]);
-        let count = ((at(to) - at(from)) as f64 / 86_400_000.0 * per_day) as usize;
-        made.lock().push((at(from), at(to), count));
-        Some(json!(others(count.min(SEARCH_LIMIT))).to_string())
-    });
-    assert!(read_for_logbook(db, "p1", Path::new(P), at(&ago(days)), ask).await);
-    let made = made.lock().clone();
-    made
+/// A month with more merges than one search shows ends the read: it says
+/// nothing of that month, nor of the ones before it.
+#[tokio::test]
+async fn a_month_too_full_for_one_search_ends_the_read() {
+    let db = Mutex::new(test_db());
+    mission(&db.lock(), "p1", "old", &ago(70));
+    mission(&db.lock(), "p1", "old-merged", &ago(70));
+    mission(&db.lock(), "p1", "new", &ago(0));
+    for id in ["old", "new"] {
+        archive(&db.lock(), id, &ago(0));
+    }
+    let made = searches(&db, &ago(70), |n| {
+        // What the full one does show is kept.
+        Some(if n == 2 { [vec![pr("old-merged", &ago(69))], others(SEARCH_LIMIT - 1)].concat() } else { vec![] })
+    })
+    .await;
+    assert_eq!(made.len(), 2, "the newest month, then the full one");
+    let m = onward(&db, 0);
+    assert_eq!((m.current.shipped, m.current.unmerged, m.current.not_known, whys(&m)), (1, 1, 1, vec![Why::Unfinished]));
+}
+
+/// Nothing reaches past a year: older missions stay not known, visit after
+/// visit, and the newer ones are told.
+#[tokio::test]
+async fn a_visit_reads_a_year_at_most() {
+    let db = Mutex::new(test_db());
+    for (id, days) in [("old", 500), ("new", 5)] {
+        mission(&db.lock(), "p1", id, &ago(days));
+        archive(&db.lock(), id, &ago(0));
+    }
+    for _ in 0..2 {
+        let made = searches(&db, &ago(600), |_| Some(vec![])).await;
+        assert_eq!(made.len(), SEARCHES_PER_READ);
+        assert!(made.windows(2).all(|w| w[0].0 == w[1].1), "one after another, the newest first: {made:?}");
+        assert_eq!((ever(&db).unmerged, ever(&db).not_known), (1, 1));
+    }
 }
 
 #[tokio::test]
-async fn a_month_too_full_for_one_search_is_read_by_halves() {
-    let db = Mutex::new(test_db());
-    mission(&db.lock(), "p1", "a", &ago(20));
-    let made = searches(&db, 20, 150.0).await;
-    let whole: Vec<_> = made.iter().filter(|(_, _, n)| *n < SEARCH_LIMIT).collect();
-    assert!(whole.len() < made.len(), "one was too full: {made:?}");
-    let mut spans: Vec<(i64, i64)> = whole.iter().map(|(from, to, _)| (*from, *to)).collect();
-    spans.sort();
-    assert!(spans.windows(2).all(|w| w[0].1 == w[1].0), "no hole between them: {spans:?}");
-    assert_eq!(ever(&db).unchecked, 0);
-
-    // Around a stretch read before, on from it and back before it: each half
-    // touches what is read, so none of it is lost.
-    let db = Mutex::new(test_db());
-    mission(&db.lock(), "p1", "a", &ago(20));
-    db.lock().record_merges("p1", &[], Some(Span { from: at(&ago(12)), to: at(&ago(8)) })).unwrap();
-    searches(&db, 20, 200.0).await;
-    assert_eq!(ever(&db).unchecked, 0);
-
-    // Too full however short: it gives up, and the mission stays unknown.
-    let db = Mutex::new(test_db());
-    mission(&db.lock(), "p1", "a", &ago(20));
-    let made = searches(&db, 20, 1e9).await;
-    assert!(made.len() <= SEARCHES_PER_READ && made.iter().all(|(_, _, n)| *n >= SEARCH_LIMIT), "{made:?}");
-    assert_eq!((ever(&db).unmerged, ever(&db).unchecked), (0, 1));
-}
-
-#[tokio::test]
-async fn a_long_past_is_read_a_year_at_a_time_and_goes_on_where_it_stopped() {
-    let db = Mutex::new(test_db());
-    mission(&db.lock(), "p1", "a", &ago(500));
-    assert_eq!(searches(&db, 600, 1.0).await.len(), SEARCHES_PER_READ);
-    assert_eq!(ever(&db).unchecked, 1);
-    // Within the minute it asks for the months still missing, and no others.
-    let rest = searches(&db, 600, 1.0).await;
-    assert!((5..=6).contains(&rest.len()), "{}", rest.len());
-    assert_eq!(ever(&db).unchecked, 0);
-    assert_eq!(searches(&db, 600, 1.0).await.len(), 0, "all read, under a minute ago");
-}
-
-/// The last read ended long ago, and one visit doesn't reach today: the newest
-/// merges are the ones missing, so it counts as not read.
-#[tokio::test]
-async fn a_read_that_stops_short_of_today_is_not_a_read() {
-    let db = Mutex::new(test_db());
-    mission(&db.lock(), "p1", "a", &ago(600));
-    db.lock().record_merges("p1", &[], Some(Span { from: at(&ago(600)), to: at(&ago(500)) })).unwrap();
-    let (full, few) = (json!(others(RECENT_LIMIT)).to_string(), json!(others(1)).to_string());
-    let ask: Ask = ask!(|c: String| Some(if c.contains("--search") { few.clone() } else { full.clone() }));
-    let read = || read_for_logbook(&db, "p1", Path::new(P), at(&ago(600)), ask);
-    assert!(!read().await);
-    assert!(read().await, "the next one gets there");
-    assert_eq!(ever(&db).unchecked, 0);
-}
-
-#[tokio::test]
-async fn a_failed_read_says_so_and_keeps_what_it_had() {
+async fn a_failed_read_leaves_the_project_out_whatever_was_read_before() {
     let db = Mutex::new(test_db());
     mission(&db.lock(), "p1", "a", &ago(70));
-    let since = at(&ago(70));
-    assert!(!read_for_logbook(&db, "p1", Path::new(P), since, ask!(|_| None)).await);
-    assert_eq!(db.lock().merges_read("p1").unwrap(), None);
-    // The first month is read, the second fails.
-    let (recent, asked) = (json!(others(RECENT_LIMIT)).to_string(), Mutex::new(0));
-    let ask: Ask = ask!(|_| {
-        *asked.lock() += 1;
-        match *asked.lock() {
-            1 => Some(recent.clone()),
-            2 => Some("[]".into()),
-            _ => None,
-        }
-    });
-    assert!(!read_for_logbook(&db, "p1", Path::new(P), since, ask).await);
-    assert!(db.lock().merges_read("p1").unwrap().is_some());
-    assert_eq!(ever(&db).unchecked, 1);
-    // Nothing is due: nothing is asked.
-    assert!(read_for_logbook(&Mutex::new(test_db()), "p1", Path::new(P), since, ask!(|_| panic!("asked"))).await);
+    let whole = || {
+        let long_ago = chrono::Utc::now().timestamp_millis() - 61_000;
+        db.lock().set_merges_read("p1", Some(Span { from: 0, to: long_ago }));
+        assert_eq!(whys(&onward(&db, 0)), []);
+    };
+    whole();
+    read_for_logbook(&db, "p1", Path::new(P), at(&ago(70)), ask!(|_| None)).await.unwrap();
+    assert_eq!(whys(&onward(&db, 0)), [Why::Failed], "the recent read");
+    whole();
+    let made = searches(&db, &ago(70), |n| (n == 1).then(Vec::new)).await;
+    assert_eq!((made.len(), whys(&onward(&db, 0))), (2, vec![Why::Failed]), "the second month");
+    // Nothing to read for: nothing is asked.
+    read_for_logbook(&Mutex::new(test_db()), "p1", Path::new(P), 0, ask!(|_| panic!("asked"))).await.unwrap();
 }
 
 #[tokio::test]
@@ -649,8 +635,16 @@ async fn two_reads_of_a_project_never_run_at_once_and_the_second_finds_it_done()
         })
     };
     let read = || read_for_logbook(&db, "p1", Path::new(P), at(&ago(5)), ask);
-    assert_eq!(tokio::join!(read(), read()), (true, true));
+    let (one, two) = tokio::join!(read(), read());
+    assert!(one.is_ok() && two.is_ok());
     assert_eq!(*asked.lock(), 1);
+    // A minute later there may be more, and a read of less isn't enough.
+    let now = chrono::Utc::now().timestamp_millis();
+    for (n, span) in [(2, Span { from: 0, to: now - 61_000 }), (3, Span { from: now - 1000, to: now })] {
+        db.lock().set_merges_read("p1", Some(span));
+        read().await.unwrap();
+        assert_eq!(*asked.lock(), n);
+    }
 }
 
 #[tokio::test]
@@ -718,7 +712,7 @@ fn five_thousand_missions_are_read_in_one_query() {
     ] {
         let started = std::time::Instant::now();
         let rows = db.production_rows(None, crew, at(before.unwrap_or(from))).unwrap();
-        let q = Question { from: at(from), to: at(TO), previous_from: before.map(at), crew, unread: &[] };
+        let q = Question { from: at(from), to: at(TO), previous_from: before.map(at), crew };
         let f = rows.metrics(q, &|_| true).current;
         println!("{label}: {:?}, {} missions, {} shipped, ${:.2}", started.elapsed(), f.missions, f.shipped, f.shipped_usd);
         assert!(f.shipped > 0 && f.shipped_priced == f.shipped);

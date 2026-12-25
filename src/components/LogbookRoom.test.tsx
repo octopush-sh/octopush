@@ -18,7 +18,7 @@ const productionMock = vi.mocked(ipc.productionMetrics);
 const readMergesMock = vi.mocked(ipc.readMerges);
 
 const FIGURES: ProductionFigures = {
-  missions: 0, opened: 0, shipped: 0, unmerged: 0, withoutMerge: 0, unchecked: 0, olderUnchecked: 0, outOfReach: 0, unread: 0,
+  missions: 0, opened: 0, shipped: 0, unmerged: 0, withoutMerge: 0, notKnown: 0,
   leadMedianSecs: null, leadP90Secs: null, shippedPriced: 0, shippedUsd: 0, shippedEstimatedCalls: 0,
   unmergedPriced: 0, unmergedUsd: 0, unmergedEstimatedCalls: 0,
 };
@@ -35,6 +35,7 @@ const production = (
   return {
     crews: [{ id: "bug-fix", name: "Bug Fix" }],
     toRead: [],
+    leftOut: [],
     current: now,
     compared: before && { now, before },
     ...rest,
@@ -64,7 +65,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   logbookSummaryMock.mockResolvedValue([]);
   productionMock.mockResolvedValue(production({}, { crews: [], before: null }));
-  readMergesMock.mockResolvedValue(true);
+  readMergesMock.mockResolvedValue(undefined);
 });
 
 describe("LogbookRoom", () => {
@@ -281,9 +282,9 @@ describe("LogbookRoom", () => {
       productionMock.mockResolvedValue(production(SHIPPED));
       open();
       await screen.findByTestId("production-shipped");
-      const { projectId, crewId, from, to, previousFrom, unread } = productionMock.mock.calls[0][0];
+      const { projectId, crewId, from, to, previousFrom } = productionMock.mock.calls[0][0];
       const day = 86_400_000;
-      expect([projectId, crewId, unread]).toEqual(["p1", null, []]);
+      expect([projectId, crewId]).toEqual(["p1", null]);
       expect([Date.parse(to) - Date.parse(from), Date.parse(from) - Date.parse(previousFrom!)]).toEqual([30 * day, 30 * day]);
       fireEvent.click(screen.getByRole("button", { name: "All missions" }));
       fireEvent.click(screen.getByRole("button", { name: "All time" }));
@@ -405,7 +406,7 @@ describe("LogbookRoom", () => {
       const then = { ...FIGURES, ...SHIPPED, shipped: 9, missions: 12, leadMedianSecs: 7200 };
 
       it("reads before it says 0 shipped or compares (case A)", async () => {
-        const read = deferred<boolean>();
+        const read = deferred<void>();
         readMergesMock.mockReturnValue(read.promise);
         const open6 = { missions: 6, opened: 6, withoutMerge: 6 };
         productionMock.mockResolvedValue(due(open6, { before: then }));
@@ -415,7 +416,7 @@ describe("LogbookRoom", () => {
         expect(shippedCard()).toHaveTextContent("—reading merges");
         expect(screen.queryByText(/^Against the/)).not.toBeInTheDocument();
         productionMock.mockResolvedValue(production({ ...SHIPPED, missions: 6, opened: 6, unmerged: 0, withoutMerge: 0 }, { before: then }));
-        await act(async () => read.resolve(true));
+        await act(async () => read.resolve());
         expect(shippedCard()).toHaveTextContent("Shipped6of 6 missions");
         expect(screen.getByText(/^Against the 30 days before: faster .* fewer shipped \(6, was 9\)/)).toBeInTheDocument();
         expect(screen.queryByText("Reading merges…")).not.toBeInTheDocument();
@@ -431,14 +432,6 @@ describe("LogbookRoom", () => {
         expect(screen.getByText("Reading merges…")).toBeInTheDocument();
         await act(async () => after.resolve(due(SHIPPED, { before: then })));
         expect(screen.getByText(/^Against the 30 days before/)).toBeInTheDocument();
-      });
-
-      it("reads when only the period before is waiting", async () => {
-        const waiting = { ...then, unchecked: 1 };
-        productionMock.mockResolvedValue(due({ ...SHIPPED, withoutMerge: 0, unmerged: 0 }, { before: waiting }));
-        open();
-        await waitFor(() => expect(readMergesMock).toHaveBeenCalledTimes(1));
-        expect(await screen.findByText(/^No comparison yet\. In the 30 days before/)).toBeInTheDocument();
       });
 
       it("reads a project once a visit, once more for a longer period, and again on the next", async () => {
@@ -462,32 +455,35 @@ describe("LogbookRoom", () => {
       const asked = () => readMergesMock.mock.calls.map(([id]) => id);
 
       it("reads every project of All missions, one after another, and says how far it is", async () => {
-        const reads = { p1: deferred<boolean>(), p2: deferred<boolean>() };
+        const reads = { p1: deferred<void>(), p2: deferred<void>() };
         readMergesMock.mockImplementation((id) => reads[id as "p1" | "p2"].promise);
         productionMock.mockResolvedValue(production(SHIPPED, { toRead: [PROJECTS.p1, PROJECTS.p2], before: then }));
         open(null);
         expect(await screen.findByText("Reading merges… 0 of 2 projects")).toBeInTheDocument();
         expect(asked()).toEqual(["p1"]);
-        await act(async () => reads.p1.resolve(true));
+        await act(async () => reads.p1.resolve());
         expect(screen.getByText("Reading merges… 1 of 2 projects")).toBeInTheDocument();
         expect(asked()).toEqual(["p1", "p2"]);
       });
 
-      it("leaves a project gh can't read out of the comparison, names it, and reads on", async () => {
-        readMergesMock.mockImplementation(async (id) => id !== "p1");
-        productionMock.mockImplementation(async ({ unread }) =>
-          production({ ...SHIPPED, unread: unread.length }, { toRead: [PROJECTS.p1, PROJECTS.p2], before: then }),
+      it("reads on after a read that fails, and names what is left out", async () => {
+        readMergesMock.mockImplementation(async (id) => {
+          if (id === "p1") throw new Error("no");
+        });
+        productionMock.mockResolvedValue(
+          production({ ...SHIPPED, notKnown: 1 }, {
+            toRead: [PROJECTS.p1, PROJECTS.p2], leftOut: [{ name: "atlas", why: "failed" }], before: then,
+          }),
         );
         open(null);
         expect(await screen.findByText(/^Against the 30 days before, without atlas:/)).toBeInTheDocument();
         expect(asked()).toEqual(["p1", "p2"]);
-        expect(productionMock.mock.lastCall?.[0].unread).toEqual(["p1"]);
-        expect(screen.getByText(/^Octopush couldn't read GitHub for atlas, so 1 mission with no known merge is left out/)).toBeInTheDocument();
+        expect(screen.getByText("1 mission may have shipped or not, in atlas (gh couldn't read it).")).toBeInTheDocument();
         expect(shippedCard()).toHaveTextContent("7 opened · 1 unmerged · 1 not known");
       });
 
       it("reads one project at a time, even when the scope widens meanwhile", async () => {
-        const read = deferred<boolean>();
+        const read = deferred<void>();
         readMergesMock.mockReturnValueOnce(read.promise);
         productionMock.mockImplementation(async ({ projectId }) =>
           production(SHIPPED, { toRead: projectId ? [PROJECTS.p1] : [PROJECTS.p1, PROJECTS.p2] }),
@@ -497,18 +493,18 @@ describe("LogbookRoom", () => {
         fireEvent.click(screen.getByRole("button", { name: "All missions" }));
         expect(await screen.findByText("Reading merges… 0 of 2 projects")).toBeInTheDocument();
         expect(readMergesMock).toHaveBeenCalledTimes(1);
-        await act(async () => read.resolve(true));
+        await act(async () => read.resolve());
         await waitFor(() => expect(asked()).toEqual(["p1", "p2"]));
       });
 
       it("starts no further read once the room is closed", async () => {
-        const read = deferred<boolean>();
+        const read = deferred<void>();
         readMergesMock.mockReturnValue(read.promise);
         productionMock.mockResolvedValue(production(SHIPPED, { toRead: [PROJECTS.p1, PROJECTS.p2] }));
         const room = open(null);
         await waitFor(() => expect(readMergesMock).toHaveBeenCalledTimes(1));
         room.unmount();
-        await act(async () => read.resolve(true));
+        await act(async () => read.resolve());
         expect(readMergesMock).toHaveBeenCalledTimes(1);
       });
     });
