@@ -18677,7 +18677,7 @@ mod live_tests {
                 },
                 |_| {},
             ));
-            assert!(matches!(end, ReadEnd::Eof(None, _)), "expected EOF with no result, got {end:?}");
+            assert!(matches!(end, ReadEnd::Eof(None, _, None)), "expected EOF with no result, got {end:?}");
             map
         };
         // An Opus 5 stage and its Haiku subagent each streamed a message, then the CLI died.
@@ -26940,7 +26940,7 @@ mod cli_command_idle_tests {
             CliDialect::Claude,
         )
         .await;
-        assert!(matches!(end, ReadEnd::Eof(Some(_), _)), "got {end:?}");
+        assert!(matches!(end, ReadEnd::Eof(Some(_), _, None)), "got {end:?}");
         assert!(took >= Duration::from_millis(700), "{took:?}");
         assert_eq!(notes, vec![LIMITS.command_idle], "one journal line, naming the window");
     }
@@ -26949,7 +26949,7 @@ mod cli_command_idle_tests {
     async fn an_open_bash_call_still_times_out_after_the_command_window() {
         let (end, notes, took) =
             read(vec![Some(tool_use("toolu_1", "Bash", "npm test"))], Duration::ZERO, false, CliDialect::Claude).await;
-        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
+        let ReadEnd::Idle(_, _, stall, _) = end else { panic!("got {end:?}") };
         assert!(took >= LIMITS.command_idle, "{took:?}");
         assert_eq!(stall.window, LIMITS.command_idle);
         assert_eq!(stall.tool.as_ref().map(OpenTool::label).as_deref(), Some("Bash `npm test`"));
@@ -26965,7 +26965,7 @@ mod cli_command_idle_tests {
             CliDialect::Claude,
         )
         .await;
-        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
+        let ReadEnd::Idle(_, _, stall, _) = end else { panic!("got {end:?}") };
         assert!(took < LIMITS.command_idle, "{took:?}");
         assert_eq!(stall, IdleStall { tool: None, window: LIMITS.idle, after_retry: None, before_first_request: false });
         assert!(notes.is_empty());
@@ -26974,7 +26974,7 @@ mod cli_command_idle_tests {
     #[tokio::test]
     async fn an_unmatched_tool_result_does_not_extend_the_window() {
         let (end, notes, took) = read(vec![Some(tool_result("toolu_ghost"))], Duration::ZERO, false, CliDialect::Claude).await;
-        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
+        let ReadEnd::Idle(_, _, stall, _) = end else { panic!("got {end:?}") };
         assert!(took < LIMITS.command_idle, "{took:?}");
         assert_eq!(stall.tool, None);
         assert!(notes.is_empty());
@@ -26983,7 +26983,7 @@ mod cli_command_idle_tests {
     #[tokio::test]
     async fn an_open_non_command_tool_keeps_the_plain_window_but_is_named() {
         let (end, _, took) = read(vec![Some(tool_use("toolu_1", "Read", ""))], Duration::ZERO, false, CliDialect::Claude).await;
-        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
+        let ReadEnd::Idle(_, _, stall, _) = end else { panic!("got {end:?}") };
         assert!(took < LIMITS.command_idle, "{took:?}");
         assert_eq!(idle_timeout_message(&stall, None), "timed out — Read gave no result for 1 minute");
     }
@@ -26992,7 +26992,7 @@ mod cli_command_idle_tests {
     async fn codex_keeps_the_plain_idle_window() {
         let (end, notes, took) =
             read(vec![Some(tool_use("toolu_1", "Bash", "npm test"))], Duration::ZERO, false, CliDialect::Codex).await;
-        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
+        let ReadEnd::Idle(_, _, stall, _) = end else { panic!("got {end:?}") };
         assert!(took < LIMITS.command_idle, "{took:?}");
         assert_eq!(stall, IdleStall { tool: None, window: LIMITS.idle, after_retry: None, before_first_request: false });
         assert!(notes.is_empty());
@@ -27014,7 +27014,7 @@ mod cli_command_idle_tests {
             CliDialect::Claude,
         )
         .await;
-        assert!(matches!(end, ReadEnd::Eof(Some(_), _)), "got {end:?}");
+        assert!(matches!(end, ReadEnd::Eof(Some(_), _, None)), "got {end:?}");
         assert!(took >= Duration::from_millis(700), "{took:?}");
         assert!(notes.is_empty(), "a retry wait is not a long command: {notes:?}");
     }
@@ -27022,7 +27022,7 @@ mod cli_command_idle_tests {
     #[tokio::test]
     async fn silence_past_the_retry_delay_plus_idle_still_stalls_and_names_the_retry() {
         let (end, notes, took) = read(vec![Some(api_retry(600, "overloaded"))], Duration::ZERO, false, CliDialect::Claude).await;
-        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
+        let ReadEnd::Idle(_, _, stall, _) = end else { panic!("got {end:?}") };
         assert!(took >= Duration::from_millis(800), "{took:?}");
         assert_eq!(stall.window, Duration::from_millis(800));
         assert_eq!(stall.after_retry.as_deref(), Some("overloaded"));
@@ -27038,7 +27038,7 @@ mod cli_command_idle_tests {
             CliDialect::Claude,
         )
         .await;
-        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
+        let ReadEnd::Idle(_, _, stall, _) = end else { panic!("got {end:?}") };
         assert!(took < Duration::from_millis(1500), "{took:?}");
         assert_eq!(stall, IdleStall { tool: None, window: LIMITS.idle, after_retry: None, before_first_request: false });
     }
@@ -27047,7 +27047,7 @@ mod cli_command_idle_tests {
     async fn a_retry_without_a_numeric_delay_keeps_the_plain_window() {
         let bare = json!({"type": "system", "subtype": "api_retry", "error": "overloaded", "retry_delay_ms": "soon"});
         let (end, _, took) = read(vec![Some(bare)], Duration::ZERO, false, CliDialect::Claude).await;
-        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
+        let ReadEnd::Idle(_, _, stall, _) = end else { panic!("got {end:?}") };
         assert!(took < Duration::from_millis(1500), "{took:?}");
         assert_eq!(stall, IdleStall { tool: None, window: LIMITS.idle, after_retry: None, before_first_request: false });
     }
@@ -27055,7 +27055,7 @@ mod cli_command_idle_tests {
     #[tokio::test]
     async fn codex_ignores_a_retry_delay() {
         let (end, _, took) = read(vec![Some(api_retry(5000, "overloaded"))], Duration::ZERO, false, CliDialect::Codex).await;
-        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
+        let ReadEnd::Idle(_, _, stall, _) = end else { panic!("got {end:?}") };
         assert!(took < Duration::from_millis(1500), "{took:?}");
         assert_eq!(stall, IdleStall { tool: None, window: LIMITS.idle, after_retry: None, before_first_request: false });
     }
@@ -27283,7 +27283,7 @@ mod cli_command_idle_tests {
     async fn an_init_only_stream_stalls_before_the_first_request() {
         let status = json!({"type": "system", "subtype": "status"});
         let (end, _, _) = read(vec![Some(init()), Some(status)], Duration::ZERO, false, CliDialect::Claude).await;
-        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
+        let ReadEnd::Idle(_, _, stall, _) = end else { panic!("got {end:?}") };
         assert_eq!(stall, IdleStall { tool: None, window: LIMITS.idle, after_retry: None, before_first_request: true });
     }
 
@@ -27295,7 +27295,7 @@ mod cli_command_idle_tests {
         for line in [text, delta, limits, api_retry(0, "overloaded")] {
             let (end, _, _) =
                 read(vec![Some(init()), Some(line.clone()), Some(init())], Duration::ZERO, false, CliDialect::Claude).await;
-            let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
+            let ReadEnd::Idle(_, _, stall, _) = end else { panic!("got {end:?}") };
             assert!(!stall.before_first_request, "{line}");
         }
     }
@@ -27304,10 +27304,10 @@ mod cli_command_idle_tests {
     async fn without_an_init_or_on_codex_a_stall_is_not_named_pre_request() {
         let status = json!({"type": "system", "subtype": "status"});
         let (end, _, _) = read(vec![Some(status)], Duration::ZERO, false, CliDialect::Claude).await;
-        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
+        let ReadEnd::Idle(_, _, stall, _) = end else { panic!("got {end:?}") };
         assert!(!stall.before_first_request);
         let (end, _, _) = read(vec![Some(init())], Duration::ZERO, false, CliDialect::Codex).await;
-        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
+        let ReadEnd::Idle(_, _, stall, _) = end else { panic!("got {end:?}") };
         assert!(!stall.before_first_request);
     }
 

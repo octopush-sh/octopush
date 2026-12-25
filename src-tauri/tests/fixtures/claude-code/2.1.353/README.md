@@ -26,6 +26,24 @@ added `earlier_results` to the JSON output for that case.
 | `stream-json/background-command-ends.jsonl` | a stage starts a build with `Bash` `run_in_background`, answers, and the build's end brings a second turn | **synthetic**, as above. Whether a background command's end starts another turn is **assumed**; Octopush gives such a command only the 30s settle either way |
 | `stream-json/background-dev-server.jsonl` | a stage starts a dev server with `Bash` `run_in_background` and answers; the server never ends | **synthetic**, as above |
 
+Also **assumed**, and to check against a recording:
+
+- **Each `result`'s `usage` is that turn's own tokens**, while `total_cost_usd`
+  is the session's running total (in these files the second result's usage,
+  260/9, is the second turn's message alone). `cli_runner::later_result_line`
+  therefore adds each later result's usage to the earlier ones' and keeps the
+  larger cost. If a recording shows usage as a running total too, take the
+  last result's usage instead, or the stage double-counts its tokens.
+- **A `task_notification` whose `status` isn't `completed`** (these files only
+  have `completed`; `stopped` in the tests is a guess) means the work ended
+  without its results, as when Claude Code's own wait ceiling stops it.
+  `BackgroundWatch` reads any other status that way, and no status as
+  completed.
+
+The runner doesn't depend on the `task_*` shapes alone: any top-level
+`assistant` or `user` message after a `result` starts a later turn, which
+the stage reads to its own `result`.
+
 The exit code isn't in the files; the tests pass it (0), and stand the
 open pipe of a CLI still running behind each.
 

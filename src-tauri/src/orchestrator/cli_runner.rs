@@ -5099,6 +5099,10 @@ pub(crate) enum BackgroundWork {
     Subagent,
     Workflow,
     Monitor,
+    /// Not work Claude started but a turn: one that began after a `result`
+    /// (a top-level message, or the notification of watched work) and hasn't
+    /// reached its own `result` yet.
+    LaterTurn,
 }
 
 impl BackgroundWork {
@@ -5108,6 +5112,7 @@ impl BackgroundWork {
             BackgroundWork::Subagent => "a background subagent",
             BackgroundWork::Workflow => "a background workflow",
             BackgroundWork::Monitor => "a Monitor watch",
+            BackgroundWork::LaterTurn => "a later turn",
         }
     }
 
@@ -5142,9 +5147,23 @@ struct PendingWork {
 /// `task_type` names an agent, workflow or monitor; finished by the
 /// `system/task_notification` that names its call or task. A subagent's own
 /// calls (`parent_tool_use_id`) are its business.
+///
+/// It also follows the turns after the first `result`: a top-level
+/// `assistant` or `user` message, or the notification of watched work, starts
+/// a later turn that stays open until its own `result`. And a notification
+/// whose `status` isn't `completed` (Claude Code stopped the work, at its own
+/// ceiling for one) leaves that work's results missing until a later
+/// `result` answers it.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BackgroundWatch {
     pending: Vec<PendingWork>,
+    /// Work Claude Code reported stopped, not completed, since the last
+    /// `result`.
+    stopped: Option<BackgroundWork>,
+    /// A `result` arrived.
+    answered: bool,
+    /// A turn started after the latest `result` and hasn't ended.
+    turn_open: bool,
 }
 
 impl BackgroundWatch {
@@ -5152,8 +5171,18 @@ impl BackgroundWatch {
         if v.get("parent_tool_use_id").is_some_and(|p| !p.is_null()) {
             return;
         }
+        if is_result_event(v) {
+            self.answered = true;
+            self.turn_open = false;
+            self.stopped = None;
+            return;
+        }
         let text = |key: &str| v.get(key).and_then(Value::as_str).map(str::to_string);
-        match v.get("type").and_then(Value::as_str) {
+        let kind = v.get("type").and_then(Value::as_str);
+        if matches!(kind, Some("assistant" | "user")) && self.answered {
+            self.turn_open = true;
+        }
+        match kind {
             Some("assistant") => {
                 let content = v.get("message").and_then(|m| m.get("content")).and_then(Value::as_array);
                 for block in content.into_iter().flatten() {
@@ -5186,9 +5215,17 @@ impl BackgroundWatch {
                 }
                 Some("task_notification") => {
                     let (call, task) = (text("tool_use_id"), text("task_id"));
-                    self.pending.retain(|p| {
-                        !((call.is_some() && p.call == call) || (task.is_some() && p.task == task))
-                    });
+                    let names = |p: &PendingWork| (call.is_some() && p.call == call) || (task.is_some() && p.task == task);
+                    let Some(done) = self.pending.iter().position(names) else { return };
+                    let work = self.pending.remove(done);
+                    // No status reads as completed; any other one (failed,
+                    // stopped, killed) means its results never came.
+                    if text("status").is_some_and(|s| s != "completed") {
+                        self.stopped = self.stopped.or(Some(work.kind));
+                    }
+                    if self.answered {
+                        self.turn_open = true;
+                    }
                 }
                 _ => {}
             },
@@ -5199,6 +5236,23 @@ impl BackgroundWatch {
     /// The oldest work still pending, if any.
     pub(crate) fn pending(&self) -> Option<BackgroundWork> {
         self.pending.first().map(|p| p.kind)
+    }
+
+    /// A turn started after the latest `result` and hasn't reached its own.
+    pub(crate) fn turn_open(&self) -> bool {
+        self.turn_open
+    }
+
+    /// What the latest `result` hasn't answered if the run ends now: work
+    /// still pending, then work Claude Code stopped, then a later turn still
+    /// running. `None` before any `result`.
+    pub(crate) fn cut(&self) -> Option<BackgroundWork> {
+        if !self.answered {
+            return None;
+        }
+        self.pending()
+            .or(self.stopped)
+            .or(self.turn_open.then_some(BackgroundWork::LaterTurn))
     }
 }
 
@@ -5226,23 +5280,32 @@ pub(crate) fn with_background_cut(mut outcome: StageOutcome, pending: Option<Bac
     outcome
 }
 
-/// The results of a Claude stage that ran more than one turn (#1820): each
-/// `result` after the first hands back the one before it, numbered from 1,
-/// for the journal's "Earlier answer (turn n)".
+/// The results of a Claude stage that ran more than one turn (#1820): when a
+/// later turn starts (a top-level `assistant` or `user` message after a
+/// `result`, or failing that the next `result`), the answer before it comes
+/// back, numbered from 1, for the journal's "Earlier answer (turn n)" — so
+/// it reads above that turn, not below the final answer.
 #[derive(Debug, Default)]
 pub(crate) struct EarlierAnswers {
     turns: u32,
-    last: Option<String>,
+    unread: Option<String>,
 }
 
 impl EarlierAnswers {
     pub(crate) fn observe(&mut self, v: &Value) -> Option<(u32, String)> {
-        if !is_result_event(v) {
+        if v.get("parent_tool_use_id").is_some_and(|p| !p.is_null()) {
             return None;
         }
-        let text = v.get("result").and_then(Value::as_str).unwrap_or_default().trim().to_string();
-        let earlier = self.last.replace(text).map(|t| (self.turns, t));
-        self.turns += 1;
+        let earlier = if is_result_event(v) {
+            let text = v.get("result").and_then(Value::as_str).unwrap_or_default().trim().to_string();
+            let earlier = self.unread.replace(text).map(|t| (self.turns, t));
+            self.turns += 1;
+            earlier
+        } else if matches!(v.get("type").and_then(Value::as_str), Some("assistant" | "user")) {
+            self.unread.take().map(|t| (self.turns, t))
+        } else {
+            None
+        };
         earlier.filter(|(_, t)| !t.is_empty())
     }
 }
@@ -5253,30 +5316,61 @@ pub(crate) fn earlier_answer_heading(turn: u32) -> String {
 }
 
 /// A later `result` line as the hand-off: `next`, with its `total_cost_usd`
-/// never below `prev`'s. Claude Code reports the session's running total on
-/// each result, so the stage's cost never goes back when a later turn
-/// reports. A line that doesn't parse is kept as it is. Pure.
+/// never below `prev`'s and its `usage` added to `prev`'s. Claude Code
+/// reports the session's running cost on each result but each turn's own
+/// tokens (assumed from the 2.1.353 fixtures, see their README), so the
+/// stage's cost never goes back and its tokens count every turn. `prev` is
+/// itself the line this built for the turns before, so the sum covers them
+/// all. A line that doesn't parse is kept as it is. Pure.
 pub(crate) fn later_result_line(prev: &str, next: &str) -> String {
-    let cost = |line: &str| -> Option<f64> {
-        serde_json::from_str::<Value>(line).ok()?.get("total_cost_usd")?.as_f64()
-    };
-    let (Some(before), Ok(mut v)) = (cost(prev), serde_json::from_str::<Value>(next)) else {
+    let (Ok(before), Ok(mut v)) = (serde_json::from_str::<Value>(prev), serde_json::from_str::<Value>(next)) else {
         return next.to_string();
     };
-    if v.get("total_cost_usd").and_then(Value::as_f64).is_some_and(|now| now >= before) {
-        return next.to_string();
-    }
     let Some(obj) = v.as_object_mut() else { return next.to_string() };
-    obj.insert("total_cost_usd".to_string(), serde_json::json!(before));
+    if let Some(cost) = before.get("total_cost_usd").and_then(Value::as_f64) {
+        if obj.get("total_cost_usd").and_then(Value::as_f64).is_none_or(|now| now < cost) {
+            obj.insert("total_cost_usd".to_string(), serde_json::json!(cost));
+        }
+    }
+    if let Some(earlier) = before.get("usage").filter(|u| u.is_object()) {
+        let mut usage = obj.get("usage").filter(|u| u.is_object()).cloned().unwrap_or_else(|| serde_json::json!({}));
+        add_token_counts(&mut usage, earlier);
+        obj.insert("usage".to_string(), usage);
+    }
     v.to_string()
 }
 
+/// Add every numeric count of `earlier` into `usage`, one level of nesting
+/// deep (`cache_creation.ephemeral_1h_input_tokens`). Other fields stay
+/// `usage`'s own.
+fn add_token_counts(usage: &mut Value, earlier: &Value) {
+    let (Some(into), Some(from)) = (usage.as_object_mut(), earlier.as_object()) else { return };
+    for (key, count) in from {
+        match into.get_mut(key) {
+            Some(now) if now.is_object() => add_token_counts(now, count),
+            Some(now) => {
+                if let (Some(a), Some(b)) = (now.as_u64(), count.as_u64()) {
+                    *now = serde_json::json!(a + b);
+                }
+            }
+            None if count.is_u64() || count.is_object() => {
+                into.insert(key.clone(), count.clone());
+            }
+            None => {}
+        }
+    }
+}
+
 /// How the stdout read loop ended — drives the post-loop handling.
+/// Each end that can carry a Claude `result` also carries what that result
+/// hadn't answered when the stream ended ([`BackgroundWatch::cut`]).
 #[derive(Debug)]
 pub(crate) enum ReadEnd {
-    Eof(Option<String>, std::collections::VecDeque<String>),
-    Idle(Option<String>, std::collections::VecDeque<String>, IdleStall),
-    /// The stage cap, with any background work still pending.
+    /// The CLI closed its output: on its own after its last turn, or (the
+    /// cut set) when its own background-wait ceiling ran out first.
+    Eof(Option<String>, std::collections::VecDeque<String>, Option<BackgroundWork>),
+    Idle(Option<String>, std::collections::VecDeque<String>, IdleStall, Option<BackgroundWork>),
+    /// The stage cap.
     AbsCap(Option<String>, std::collections::VecDeque<String>, Option<BackgroundWork>),
     /// Claude emitted its `result` line and the process was still open
     /// [`ReadLimits::settle`] later (waiting on a background command), or
@@ -5343,9 +5437,12 @@ impl ReadLimits {
 /// pending, that work brings another turn, so the loop keeps reading, silence
 /// included, until the next `result`, EOF, [`ReadLimits::background`] or the
 /// cap; otherwise the plain [`ReadLimits::settle`] grace applies (a dev
-/// server may hold the CLI open forever). Each later `result` restarts the
-/// wait and becomes the hand-off ([`later_result_line`]). A settle or cap
-/// with work still pending names it.
+/// server may hold the CLI open forever). Once a later turn has started
+/// ([`BackgroundWatch::turn_open`]) no settle applies: the loop reads until
+/// that turn's `result`, bounded by the idle window and the cap. Each later
+/// `result` restarts the wait and becomes the hand-off
+/// ([`later_result_line`]). Every end after a `result` names what it hadn't
+/// answered ([`BackgroundWatch::cut`]).
 pub(crate) async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
     stdout: R,
     dialect: CliDialect,
@@ -5377,14 +5474,18 @@ pub(crate) async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
     let mut awaiting_request = false;
     let mut past_start_up = false;
     loop {
-        if settled(result_at, result_wait) {
+        // The settle or background wait counts from the latest `result`
+        // only while no later turn runs: a turn that started is read to its
+        // own `result`, bounded by the idle window and the cap.
+        let waiting_since = if background.turn_open() { None } else { result_at };
+        if settled(waiting_since, result_wait) {
             if let Some(line) = result_line.take() {
-                return ReadEnd::Settled(line, tail, background.pending());
+                return ReadEnd::Settled(line, tail, background.cut());
             }
         }
         let elapsed = started.elapsed();
         if elapsed >= limits.cap {
-            return ReadEnd::AbsCap(result_line, tail, background.pending());
+            return ReadEnd::AbsCap(result_line, tail, background.cut());
         }
         raw.clear();
         let command = open.command_open();
@@ -5392,13 +5493,13 @@ pub(crate) async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
         if let Some((_, w)) = &retry_wait {
             window = window.max(*w);
         }
-        if result_at.is_some() && result_wait > limits.settle {
+        if waiting_since.is_some() && result_wait > limits.settle {
             // Background work after a `result`: the CLI is silent until it
             // ends, so the wait for the next turn is the window.
             window = window.max(result_wait);
         }
         let mut wait = window.min(limits.cap - elapsed);
-        if let Some(at) = result_at {
+        if let Some(at) = waiting_since {
             wait = wait.min(result_wait.saturating_sub(at.elapsed()));
         }
         let read = if command && wait > limits.idle {
@@ -5422,17 +5523,18 @@ pub(crate) async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
             Err(_) => {
                 // Timed out after `wait`: the settle grace ran out, the
                 // absolute cap was reached, or it's a genuine idle stall.
-                if settled(result_at, result_wait) {
+                if settled(waiting_since, result_wait) {
                     continue;
                 }
                 if started.elapsed() >= limits.cap {
-                    return ReadEnd::AbsCap(result_line, tail, background.pending());
+                    return ReadEnd::AbsCap(result_line, tail, background.cut());
                 }
                 let after_retry = retry_wait.map(|(cause, _)| cause);
                 return ReadEnd::Idle(
                     result_line,
                     tail,
                     IdleStall { tool: open.latest().cloned(), window, after_retry, before_first_request: awaiting_request },
+                    background.cut(),
                 );
             }
             Ok(Ok(0)) => break,  // EOF
@@ -5475,7 +5577,7 @@ pub(crate) async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
         }
         on_event(&value);
     }
-    ReadEnd::Eof(result_line, tail)
+    ReadEnd::Eof(result_line, tail, background.cut())
 }
 
 /// How long each polite signal in `stop_cli_child` gets before it escalates.
@@ -6296,15 +6398,16 @@ impl CliRunner {
             }
         };
         let bin = dialect.binary();
-        // `cut`: the runner stopped the CLI with background work pending that
-        // would have brought another turn (#1820).
+        // `cut`: the run ended (the runner stopped it, or Claude Code's own
+        // background-wait ceiling did) with background work or a later turn
+        // its last `result` hadn't answered (#1820).
         let (result_line, tail, timeout_kind, settled, cut) = match read_end {
-            ReadEnd::Eof(r, t) => (r, t, None, false, None),
-            ReadEnd::Idle(r, t, stall) => {
+            ReadEnd::Eof(r, t, pending) => (r, t, None, false, pending),
+            ReadEnd::Idle(r, t, stall, pending) => {
                 let known = cli_version.as_ref().and_then(|v| v.version.as_deref());
                 let msg = retry_watchdog_timeout_message(&stall, &limits)
                     .unwrap_or_else(|| idle_timeout_message(&stall, known));
-                (r, t, Some(msg), false, None)
+                (r, t, Some(msg), false, pending)
             }
             ReadEnd::AbsCap(r, t, pending) => (r, t, Some("exceeded the 60-minute cap".to_string()), false, pending),
             ReadEnd::Settled(r, t, pending) => (Some(r), t, None, true, pending),
@@ -6347,15 +6450,16 @@ impl CliRunner {
         // existing wait-hiccup comment). Otherwise (clean EOF) wait normally.
         let exit_success = if salvaged {
             stop_cli_child(&mut child, STOP_GRACE).await;
-            match cut {
-                Some(work) => emitter.notice(&background_cut_line(work)),
-                None if settled => emitter.notice("stage finished · stopped background work it left running"),
-                None => {}
+            if cut.is_none() && settled {
+                emitter.notice("stage finished · stopped background work it left running");
             }
             true
         } else {
             child.wait().await.map(|s| s.success()).unwrap_or(true)
         };
+        if let (Some(work), true) = (cut, has_terminal) {
+            emitter.notice(&background_cut_line(work));
+        }
         let stderr_out = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             stderr_task,
