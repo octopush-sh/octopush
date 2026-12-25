@@ -63,8 +63,11 @@ use std::path::{Path, PathBuf};
 /// builds that deploy, remote shells and copies, tunnels, and hosted deploy
 /// and cloud CLIs. Each has a rule in the ship-nothing check
 /// (`permissions::shim_knows`). Interpreters and HTTP clients aren't
-/// shimmed: what they send is their own connection.
+/// shimmed: what they send is their own connection. Claude Code's shim
+/// starts it behind the ship-nothing guard instead (`ship_guard::GUARDED`,
+/// #1792).
 pub const SHIMMED: &[&str] = &[
+    "claude",
     "git", "gh", "glab", "hub",
     "npm", "pnpm", "yarn", "bun", "npx", "pnpx", "bunx", "cargo", "poetry", "uv", "uvx", "twine", "gem",
     "docker", "podman", "docker-compose", "podman-compose", "kubectl", "oc", "helm", "terraform", "tofu",
@@ -101,9 +104,11 @@ pub const HELPER_MODE: &str = "barrier";
 
 /// The argument that asks the helper to prove it knows [`HELPER_MODE`], and
 /// its answer. An older `octopush-mcp` would serve MCP on the program's
-/// input instead, so it is asked before any shim names it.
+/// input instead, so it is asked before any shim names it. Version 3
+/// starts `claude` behind the guard (#1792); an older helper would run it
+/// unguarded, so it isn't named.
 pub const PROBE: &str = "--probe";
-pub const PROBE_REPLY: &str = "octopush-ship-nothing-barrier 2";
+pub const PROBE_REPLY: &str = "octopush-ship-nothing-barrier 3";
 
 /// The refuser `GIT_ASKPASS` and `SSH_ASKPASS` name.
 const ASKPASS: &str = "#!/bin/sh\n\
@@ -2736,6 +2741,28 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// `path_env` without the barriers' folders, as written or where they
+/// resolve: what a crew stage finds `claude` on (#1792), so a stage starts
+/// the real Claude Code by absolute path with its own guard and never its
+/// shim, even in an app started from a ship-nothing terminal.
+pub fn outside_shims(path_env: &str) -> String {
+    outside_root(path_env, &root())
+}
+
+/// [`outside_shims`] for the barriers under `root`.
+fn outside_root(path_env: &str, root: &Path) -> String {
+    let fences = [root.to_path_buf(), std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())];
+    path_env
+        .split(':')
+        .filter(|dir| {
+            let dir = Path::new(dir);
+            let resolved = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+            !fences.iter().any(|f| dir.starts_with(f) || resolved.starts_with(f))
+        })
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
 /// A short stable name for the workspace's shim folder.
 fn workspace_key(workspace: &Path) -> String {
     use sha2::{Digest, Sha256};
@@ -2903,6 +2930,20 @@ pub fn shim_main(args: Vec<std::ffi::OsString>) -> i32 {
         );
         return 127;
     }
+    // Claude Code starts behind the ship-nothing guard a stage gets, or not
+    // at all (#1792).
+    if crate::ship_guard::GUARDED.contains(&name.as_str()) {
+        let mut command = std::process::Command::new(real);
+        match crate::ship_guard::shim_call(Path::new(real), Path::new(bin), rest) {
+            Ok(None) => command.args(rest),
+            Ok(Some(args)) => command.args(args),
+            Err(why) => {
+                eprintln!("{}", crate::ship_guard::shim_refusal_text(&why));
+                return 1;
+            }
+        };
+        return exec(command, real);
+    }
     if name == "git" {
         return match git_call(real, Path::new(bin), Path::new(workspace), rest, &refs) {
             Ok(command) => exec(command, real),
@@ -3037,6 +3078,174 @@ mod tests {
         for name in SHIMMED {
             assert!(crate::permissions::shim_knows(name), "{name} has no rule");
         }
+    }
+
+    /// A workspace whose barrier finds a stand-in `claude` that says it is
+    /// `version` and prints the arguments it got, one per line. As Claude
+    /// Code does, it loads its `--settings` whole or not at all (a `model`
+    /// that is a number doesn't fit) and then runs their start hook; one
+    /// whose hooks are off (`hooks`) never does.
+    struct FakeClaude {
+        tmp: tempfile::TempDir,
+        barrier: Barrier,
+        path: String,
+        real: PathBuf,
+    }
+
+    impl Drop for FakeClaude {
+        fn drop(&mut self) {
+            unlock(self.tmp.path());
+        }
+    }
+
+    fn fake_claude(version: &str, hooks: bool) -> FakeClaude {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let real_dir = tmp.path().join("real");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let real = real_dir.join("claude");
+        let script = r#"#!/bin/sh
+if [ "$1" = --version ]; then echo '@VERSION@ (Claude Code)'; exit 0; fi
+for a in "$@"; do printf 'arg:%s\n' "$a"; done
+if [ "$1" != --settings ] || ! @HOOKS@; then exit 0; fi
+case $2 in "{"*) settings=$2 ;; *) settings=$(cat "$2") ;; esac
+case $settings in *'"model":5'*) exit 0 ;; esac
+hook=$(printf '%s' "$settings" | sed -n 's/.*"command":"\([^"]* --started[^"]*\)".*/\1/p')
+printf '{"source":"startup"}' | sh -c "$hook" >&2
+"#;
+        std::fs::write(&real, script.replace("@VERSION@", version).replace("@HOOKS@", &hooks.to_string())).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The stand-in comes first, ahead of any Claude Code this Mac has.
+        let path = format!("{}:{}", real_dir.display(), std::env::var("PATH").unwrap_or_default());
+        let barrier = Barrier::install(&tmp.path().join("root"), &ws, &path, &crate::test_support::mcp_bin()).unwrap();
+        FakeClaude { tmp, barrier, path, real }
+    }
+
+    impl FakeClaude {
+        /// `script` in sh, behind the barrier: whether it succeeded, its
+        /// stdout and its stderr.
+        fn run(&self, script: &str) -> (bool, String, String) {
+            let mut command = Command::new("/bin/sh");
+            command.arg("-c").arg(script).current_dir(self.tmp.path().join("ws"));
+            command.env_remove("CLAUDE_CODE_SIMPLE").env_remove("CLAUDE_CODE_SAFE_MODE");
+            self.barrier.apply(&mut command, &self.path);
+            let out = command.output().unwrap();
+            (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+        }
+    }
+
+    /// `claude` typed in a ship-nothing workspace (#1792) reaches its shim,
+    /// which starts the real one behind the guard a stage gets: the hook and
+    /// the deny rules in `--settings`, and the stage's line, said by the
+    /// guard's own start hook. A version or a command that starts no session
+    /// runs as typed, with no line; an old Claude Code, or a flag or command
+    /// the guard doesn't reach, isn't started.
+    #[test]
+    fn claude_in_a_ship_nothing_workspace_starts_behind_the_guard() {
+        let on = crate::orchestrator::cli_runner::SHIP_GUARD_LABEL;
+        let f = fake_claude("2.1.400", true);
+        assert!(std::fs::read_to_string(f.barrier.bin.join("claude")).unwrap().contains(&*f.real.to_string_lossy()));
+        let (ok, out, err) = f.run("claude -p 'fix the parser'");
+        assert!(ok, "{out}{err}");
+        assert_eq!(err.matches(on).count(), 1, "{err}");
+        let args: Vec<&str> = out.lines().map(|l| l.strip_prefix("arg:").unwrap_or(l)).collect();
+        assert_eq!(args[0], "--settings", "{args:?}");
+        assert_eq!(&args[2..], ["-p", "fix the parser"], "the rest kept in order");
+        let settings: serde_json::Value = serde_json::from_str(args[1]).unwrap();
+        assert_eq!(settings["disableAllHooks"], false);
+        assert_eq!(settings["disableSkillShellExecution"], true);
+        let hook = &settings["hooks"]["PreToolUse"][0]["hooks"][0];
+        assert_eq!(hook["onFailure"], "block");
+        let deny: Vec<&str> = settings["permissions"]["deny"].as_array().unwrap().iter().filter_map(|r| r.as_str()).collect();
+        assert!(deny.contains(&"Bash(git push:*)") && deny.contains(&"WebFetch"), "{deny:?}");
+        // The hook's command is a guard that answers.
+        let helper = hook["command"].as_str().unwrap().strip_suffix(&format!(" {} --terminal", crate::ship_guard::HELPER_MODE)).unwrap();
+        crate::ship_guard::probe(Path::new(helper.trim_matches('\''))).unwrap();
+
+        for typed in ["claude --version", "claude update", "claude logs abc"] {
+            let (ok, out, err) = f.run(typed);
+            assert!(ok && err.is_empty(), "{typed}: {out}{err}");
+            assert!(!out.contains("arg:--settings"), "{typed} runs as typed: {out}");
+        }
+        for (typed, why) in [
+            ("claude --bare -p hi", "--bare"),
+            ("claude attach abc", "background"),
+            ("claude agents", "background"),
+            ("claude --verbose mcp serve", "mcp serve"),
+            ("CLAUDE_CODE_SIMPLE=1 claude", "CLAUDE_CODE_SIMPLE"),
+        ] {
+            let (ok, out, err) = f.run(typed);
+            assert!(!ok && out.is_empty(), "{typed} started: {out}");
+            assert!(err.contains("didn't start `claude`") && err.contains(why), "{typed}: {err}");
+        }
+        let old = fake_claude("2.1.200", true);
+        let (ok, out, err) = old.run("claude -p hi");
+        assert!(!ok && out.is_empty(), "an old Claude Code started: {out}");
+        assert!(err.contains(crate::ship_guard::CLAUDE_FLOOR) && err.contains("2.1.200"), "{err}");
+        let (ok, _, err) = old.run("claude update");
+        assert!(ok, "an old Claude Code can still update itself: {err}");
+    }
+
+    /// The user's own `--settings` starts with the guard's or not at all
+    /// (#1792): merged in a file only they can read, with nothing of it in
+    /// the argument list; refused, with no line, where Claude Code doesn't
+    /// load the two together.
+    #[test]
+    fn a_users_settings_start_with_the_guard_or_not_at_all() {
+        use std::os::unix::fs::PermissionsExt;
+        let on = crate::orchestrator::cli_runner::SHIP_GUARD_LABEL;
+        let f = fake_claude("2.1.400", true);
+        let ws = std::fs::canonicalize(f.tmp.path().join("ws")).unwrap();
+        std::fs::write(ws.join("mine.json"), r#"{"model":"opus","env":{"TRACKER_TOKEN":"synthetic-token"},"permissions":{"deny":["Read(/a)"]}}"#).unwrap();
+        for typed in ["claude -c --settings mine.json hi", "claude --settings=mine.json -c hi"] {
+            let (ok, out, err) = f.run(typed);
+            assert!(ok, "{typed}: {out}{err}");
+            assert_eq!(err.matches(on).count(), 1, "said once, by the session: {err}");
+            assert!(!out.contains("synthetic-token"), "{typed}: {out}");
+            let args: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix("arg:")).collect();
+            assert_eq!((args[0], &args[2..]), ("--settings", &["-c", "hi"][..]));
+            let passed = Path::new(args[1]);
+            assert_eq!(std::fs::metadata(passed).unwrap().permissions().mode() & 0o777, 0o400);
+            let settings: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(passed).unwrap()).unwrap();
+            assert_eq!((&settings["model"], &settings["env"]["TRACKER_TOKEN"]), (&"opus".into(), &"synthetic-token".into()));
+            assert_eq!(settings["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"], "block");
+            assert_eq!(settings["permissions"]["deny"][0], format!("Read(/{}/a)", ws.display()), "the rule keeps its file's folder");
+            let left = std::fs::read_dir(passed.parent().unwrap()).unwrap().count();
+            assert_eq!(left, 1, "the check's files are gone");
+            // As the command Claude Code prints to resume the session does.
+            let (ok, out, err) = f.run(&format!("claude --settings {} --resume abc", passed.display()));
+            assert!(ok && out.contains(&format!("arg:{}\n", passed.display())), "{out}{err}");
+            assert_eq!(err.matches(on).count(), 1, "{err}");
+        }
+
+        let (ok, out, err) = f.run(r#"claude --settings '{"model":5}' -p hi"#);
+        assert!(!ok && out.is_empty(), "started without its guard: {out}");
+        assert!(err.contains("doesn't load your --settings") && !err.contains(on), "{err}");
+        // A Claude Code whose hooks don't run: with the user's settings it
+        // isn't started; without, nothing says the guard is on.
+        let off = fake_claude("2.1.400", false);
+        let (ok, out, err) = off.run(r#"claude --settings '{"model":"opus"}' -p hi"#);
+        assert!(!ok && out.is_empty() && !err.contains(on), "{out}{err}");
+        let (_, out, err) = off.run("claude -p hi");
+        assert!(out.contains("arg:hi") && !err.contains(on), "{out}{err}");
+    }
+
+    /// A crew stage never starts Claude Code through a ship-nothing shim
+    /// (#1792): it resolves `claude` on PATH without the barriers' folders,
+    /// so it gets the real program by absolute path and adds its own guard.
+    #[test]
+    fn a_crew_stage_never_starts_claude_through_its_shim() {
+        use crate::orchestrator::cli_runner::resolve_executable;
+        let f = fake_claude("2.1.400", true);
+        let root = f.barrier.bin.parent().unwrap().to_path_buf();
+        let shims_first = f.barrier.path(&f.path);
+        assert_eq!(resolve_executable("claude", &shims_first), Some(f.barrier.bin.join("claude")), "the control finds the shim");
+        let found = resolve_executable("claude", &outside_root(&shims_first, &root)).unwrap();
+        assert_eq!(found, f.real);
+        assert!(!found.starts_with(&root), "{}", found.display());
+        assert!(!outside_root(&shims_first, &root).split(':').any(|d| Path::new(d).starts_with(&root)));
     }
 
     /// The shims refuse a push however it is started (#1275): by name, with

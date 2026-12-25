@@ -2156,6 +2156,23 @@ fn stream_json_argv_flags_are_all_known_to_the_cli() {
 /// accepts — the recordings themselves were made with them (see the README).
 const CLI_HIDDEN_FLAGS: &[&str] = &["--max-turns"];
 
+/// The flags the ship-nothing `claude` shim takes for ones with no value
+/// (#1792), so that the word after one is the command or the prompt: the
+/// help shows none for them.
+#[test]
+fn the_shims_plain_flags_take_no_value() {
+    let rec = recordings().pop().expect("a recording");
+    let fx = rec.label("cli-help.txt");
+    let help = rec.text("cli-help.txt");
+    for flag in crate::ship_guard::PLAIN_FLAGS {
+        let named = |l: &&str| l.split([' ', ',']).any(|w| w == *flag);
+        let line = help.lines().map(str::trim_start).filter(|l| l.starts_with('-')).find(named);
+        let line = line.unwrap_or_else(|| panic!("[{fx}] no `{flag}`"));
+        let names = line.split("  ").next().unwrap_or(line);
+        assert!(!names.contains(['<', '[']), "[{fx}] `{flag}` takes a value: {names}");
+    }
+}
+
 /// Every `-x` / `--xyz` in `argv` (up to a bare `--`) appears in the help
 /// text as a flag token, or is a known hidden flag.
 fn flags_documented(fixture: &str, help: &str, argv: &[String], hidden: &[&str]) -> Result<(), String> {
