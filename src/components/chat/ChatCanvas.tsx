@@ -148,8 +148,8 @@ export function ChatCanvas({
 
   // Loading (spec §4.3): until this workspace's conversation has been read
   // once, the canvas shows a label and skeleton lines, never the empty
-  // state's invitation. A load that fails or is skipped (one already in
-  // flight) settles it, so the canvas never waits forever.
+  // state's invitation. A load that fails settles it too, so the canvas
+  // never waits forever.
   const loaded = useChatStore((s) => s.messagesByWs[workspaceId] !== undefined);
   const [settled, setSettled] = useState(false);
   useEffect(() => {

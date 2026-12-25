@@ -20718,6 +20718,8 @@ mod roles_tests {
 #[cfg(test)]
 mod mission_tests {
     use crate::db::Db;
+    use crate::error::AppResult;
+    use parking_lot::Mutex;
     use tempfile::NamedTempFile;
 
     fn test_db() -> Db {
@@ -21232,6 +21234,13 @@ mod mission_tests {
         // It nests.
         db.in_savepoint(|db| db.in_savepoint(|db| db.insert_project("p3", "R", "/tmp/octo-sp-3"))).unwrap();
         assert!(db.get_project("p3").unwrap().is_some());
+        // On a full disk SQLite rolls back by itself: the disk is what it says.
+        let pages: i64 = db.conn_ref().query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+        db.conn_ref().query_row(&format!("PRAGMA max_page_count = {pages}"), [], |_| Ok(())).unwrap();
+        let full = db.in_savepoint(|db| db.insert_project("p4", &"x".repeat(1 << 20), "/tmp/octo-sp-4")).unwrap_err().to_string();
+        assert!(full.contains("full"), "{full}");
+        db.conn_ref().query_row("PRAGMA max_page_count = 100000", [], |_| Ok(())).unwrap();
+        db.in_savepoint(|db| db.insert_project("p4", "S", "/tmp/octo-sp-4")).unwrap();
     }
 
     #[test]
@@ -21242,33 +21251,27 @@ mod mission_tests {
     }
 
     #[test]
-    fn resolve_free_project_dir_suffixes_only_on_nonempty_collision() {
+    fn claim_project_dir_suffixes_only_on_nonempty_collision() {
         // Prompt genesis derives names from prompts, so collisions are real; we
         // must never `git init` over someone's non-empty dir.
         let tmp = tempfile::tempdir().unwrap();
-        let base = tmp.path();
-        // Fresh name → used as-is.
-        let (p, n) = crate::commands::resolve_free_project_dir(base, "app").unwrap();
-        assert_eq!(n, "app");
-        assert_eq!(p, base.join("app"));
-        // A NON-empty dir at base/app → next call suffixes -2.
-        std::fs::create_dir_all(base.join("app")).unwrap();
-        std::fs::write(base.join("app").join("f"), "x").unwrap();
-        let (p2, n2) = crate::commands::resolve_free_project_dir(base, "app").unwrap();
-        assert_eq!(n2, "app-2");
-        assert_eq!(p2, base.join("app-2"));
+        let base = tmp.path().join("Octopush");
+        let claim = |name: &str| crate::commands::claim_project_dir(&base, name, |_| false);
+        // Fresh name → made as-is, its container too.
+        assert_eq!(claim("app").unwrap(), (base.join("app"), "app".to_string(), true));
+        // A NON-empty dir (a claimed one is, by its `.git`) → next call suffixes.
+        std::fs::create_dir_all(base.join("app-2")).unwrap();
+        std::fs::write(base.join("app-2").join("f"), "x").unwrap();
+        std::fs::write(base.join("app-3"), "a file").unwrap();
+        assert_eq!(claim("app").unwrap(), (base.join("app-4"), "app-4".to_string(), true));
         // An EMPTY existing dir is adopted, not suffixed.
         std::fs::create_dir_all(base.join("empty")).unwrap();
-        let (_, n3) = crate::commands::resolve_free_project_dir(base, "empty").unwrap();
-        assert_eq!(n3, "empty");
+        assert_eq!(claim("empty").unwrap(), (base.join("empty"), "empty".to_string(), false));
         // Names that aren't a single safe component are REJECTED (an editable
         // field feeds this — empty/`..`/separator/absolute would escape the box
         // or git-init the container itself).
         for bad in ["", "   ", ".", "..", "a/b", "/etc/evil", "..\\x"] {
-            assert!(
-                crate::commands::resolve_free_project_dir(base, bad).is_err(),
-                "expected '{bad}' to be rejected"
-            );
+            assert!(claim(bad).is_err(), "expected '{bad}' to be rejected");
         }
     }
 
@@ -21295,19 +21298,345 @@ mod mission_tests {
         assert!(db.claim_genesis_rename("ghost").unwrap().is_none());
     }
 
+    fn sketch_at(db: &Mutex<Db>, base: &std::path::Path, name: &str, words: &str) -> AppResult<crate::commands::ProjectInfo> {
+        crate::commands::create_project_at(db, &base.to_string_lossy(), name, Some(words.to_string()), None, true)
+    }
+
+    fn names_in(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
     #[test]
-    fn sketchbook_project_is_find_or_create_idempotent() {
-        // The Sketchbook (genesis G5) is a canonical singleton project — inserting
-        // it twice reuses the same row (find-or-create by path), never duplicates.
-        let db = test_db();
-        let path = "/tmp/octopush-test-sketchbook";
-        assert!(db.get_project_by_path(path).unwrap().is_none());
-        let id = uuid::Uuid::new_v4().to_string();
-        db.insert_project(&id, "Sketchbook", path).unwrap();
-        // A second "ensure" resolves the existing row rather than making a new one.
-        let found = db.get_project_by_path(path).unwrap();
-        assert_eq!(found.map(|(i, _, _)| i).as_deref(), Some(id.as_str()));
-        assert_eq!(db.list_projects().unwrap().len(), 1);
+    fn each_sketch_gets_its_own_folder() {
+        // #1950: every sketch is a git project of its own, so the next idea
+        // never starts on the last one's files.
+        let (file, tmp) = (NamedTempFile::new().unwrap(), tempfile::tempdir().unwrap());
+        let db = Mutex::new(Db::open(file.path()).unwrap());
+        let base = tmp.path().join("Octopush");
+        let first = sketch_at(&db, &base, "habit-tracker", "Track my daily habits").unwrap();
+        assert_eq!((first.name.as_str(), std::path::Path::new(&first.path), first.sketch), ("habit-tracker", base.join("habit-tracker").as_path(), true));
+        assert!(git2::Repository::open(&first.path).unwrap().head().unwrap().peel_to_commit().is_ok(), "a repository with its first commit");
+        std::fs::write(base.join("habit-tracker/index.html"), "one").unwrap();
+
+        // The same idea again, then names no slug comes from.
+        let second = sketch_at(&db, &base, "habit-tracker", "Track my daily habits").unwrap();
+        assert_eq!(second.name, "habit-tracker-2");
+        assert_eq!(names_in(std::path::Path::new(&second.path)), [".git"], "none of the first one's files");
+        for name in ["\u{a1}!\u{2026}", "dise\u{f1}o de p\u{e1}gina"] {
+            let named = sketch_at(&db, &base, name, "x").unwrap();
+            assert_eq!((named.name.as_str(), std::path::Path::new(&named.path)), (name, base.join(name).as_path()));
+        }
+
+        // As strict as a project born from a prompt, with its words kept.
+        let db = db.lock();
+        let main = db.list_workspaces(&first.id).unwrap().remove(0);
+        assert_eq!(main.task, "Track my daily habits");
+        assert_eq!(db.active_mission_for_workspace(&main.id).unwrap().unwrap().exec_isolation, "sandbox");
+        assert!(db.get_project(&first.id).unwrap().unwrap().sketch);
+        assert!(db.list_projects().unwrap().iter().all(|p| p.8));
+        db.close_project(&first.id).unwrap();
+        assert!(db.list_closed_projects().unwrap()[0].8, "a closed one comes back as a sketch");
+    }
+
+    /// Creations that reach one name at once get a folder each, whether it is
+    /// new or there already, empty.
+    #[test]
+    fn two_creations_at_once_never_share_a_folder() {
+        let (file, tmp) = (NamedTempFile::new().unwrap(), tempfile::tempdir().unwrap());
+        for round in 0..300 {
+            let base = tmp.path().join(round.to_string());
+            std::fs::create_dir_all(if round % 2 == 0 { base.join("idea") } else { base.clone() }).unwrap();
+            let start = std::sync::Barrier::new(8);
+            let claimed: std::collections::HashSet<_> = std::thread::scope(|s| {
+                let claim = || {
+                    start.wait();
+                    crate::commands::claim_project_dir(&base, "idea", |_| false).unwrap().0
+                };
+                let all: Vec<_> = (0..8).map(|_| s.spawn(claim)).collect();
+                all.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            assert_eq!(claimed.len(), 8, "round {round}");
+        }
+        // Whole projects too: neither fails, and both are repositories.
+        let db = Mutex::new(Db::open(file.path()).unwrap());
+        let start = std::sync::Barrier::new(2);
+        let base = tmp.path().join("Octopush");
+        let make = || {
+            start.wait();
+            sketch_at(&db, &base, "idea", "x").map(|p| p.path).map_err(|e| e.to_string())
+        };
+        let mut paths = std::thread::scope(|s| [s.spawn(make), s.spawn(make)].map(|t| t.join().unwrap().unwrap()));
+        paths.sort();
+        assert_eq!(paths, ["idea", "idea-2"].map(|n| base.join(n).to_string_lossy().into_owned()));
+        assert!(paths.iter().all(|p| git2::Repository::open(p).unwrap().head().is_ok()));
+    }
+
+    #[test]
+    fn a_folder_a_project_still_names_is_taken_though_it_is_gone() {
+        // The person deleted a sketch's folder by hand: its row would refuse a
+        // second one at the same path.
+        let (file, tmp) = (NamedTempFile::new().unwrap(), tempfile::tempdir().unwrap());
+        let db = Mutex::new(Db::open(file.path()).unwrap());
+        let first = sketch_at(&db, tmp.path(), "idea", "x").unwrap();
+        std::fs::remove_dir_all(&first.path).unwrap();
+        assert_eq!(sketch_at(&db, tmp.path(), "idea", "x").unwrap().name, "idea-2");
+        assert!(!std::path::Path::new(&first.path).exists());
+        // Nor under another spelling a Mac reads as the same folder, closed or not.
+        db.lock().close_project(&first.id).unwrap();
+        assert_eq!(sketch_at(&db, tmp.path(), "Idea", "x").unwrap().name, "Idea-3");
+        sketch_at(&db, tmp.path(), "caf\u{e9}", "x").map(|p| std::fs::remove_dir_all(p.path)).unwrap().unwrap();
+        assert_eq!(sketch_at(&db, tmp.path(), "Cafe\u{301}", "x").unwrap().name, "Cafe\u{301}-2");
+    }
+
+    #[test]
+    fn a_sketch_that_cant_be_stored_leaves_no_row_and_no_folder() {
+        let (file, tmp) = (NamedTempFile::new().unwrap(), tempfile::tempdir().unwrap());
+        let db = Mutex::new(Db::open(file.path()).unwrap());
+        assert!(sketch_at(&db, tmp.path(), "idea", "  ").is_err(), "a sketch without words would not be sandboxed");
+        // The mark is refused, then the sandbox: nothing is stored either way.
+        for refuse in ["UPDATE OF sketch ON projects", "UPDATE OF exec_isolation ON missions"] {
+            db.lock().conn_ref().execute_batch(&format!("CREATE TRIGGER refuse BEFORE {refuse} BEGIN SELECT RAISE(ABORT, 'refused'); END;")).unwrap();
+            let err = sketch_at(&db, tmp.path(), "idea", "x").err().unwrap().to_string();
+            assert!(err.contains("refused"), "{err}");
+            let db = db.lock();
+            let rows: i64 = db.conn_ref().query_row("SELECT (SELECT COUNT(*) FROM projects) + (SELECT COUNT(*) FROM workspaces) + (SELECT COUNT(*) FROM missions)", [], |r| r.get(0)).unwrap();
+            assert_eq!((rows, names_in(tmp.path())), (0, vec![]), "{refuse}");
+            db.conn_ref().execute_batch("DROP TRIGGER refuse").unwrap();
+        }
+        // An empty folder that was already there stays, empty, and is used next time.
+        std::fs::create_dir(tmp.path().join("idea")).unwrap();
+        db.lock().conn_ref().execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON projects BEGIN SELECT RAISE(ABORT, 'refused'); END;").unwrap();
+        assert!(sketch_at(&db, tmp.path(), "idea", "x").is_err());
+        assert_eq!((names_in(tmp.path()), names_in(&tmp.path().join("idea"))), (vec!["idea".to_string()], vec![]));
+        db.lock().conn_ref().execute_batch("DROP TRIGGER refuse").unwrap();
+        assert_eq!(sketch_at(&db, tmp.path(), "idea", "x").unwrap().name, "idea");
+    }
+
+    #[test]
+    fn a_failed_project_takes_back_only_what_it_made() {
+        let seeds = [crate::project_template::SeedFile { path: "data/a.csv".into(), content: "1,2".into() }];
+        let folder = |name: &str| {
+            let tmp = tempfile::tempdir().unwrap();
+            let at = tmp.path().join(name);
+            std::fs::create_dir(&at).unwrap();
+            crate::git_ops::init_repo(&at).unwrap();
+            crate::project_template::write_seeds(&at, &seeds).unwrap();
+            (tmp, at)
+        };
+        // Whole, and with a seed a full disk cut short.
+        for seed in ["1,2", "1,"] {
+            let (_tmp, at) = folder("ours");
+            std::fs::write(at.join("data/a.csv"), seed).unwrap();
+            crate::commands::take_back_project_dir(&at, &seeds, true);
+            assert!(!at.exists(), "{seed}");
+        }
+        // A file of the person's, or a seed they changed, stays, alone.
+        for (file, content) in [("notes.md", "mine"), ("data/mine.csv", "mine"), ("data/a.csv", "2")] {
+            let (_tmp, at) = folder("shared");
+            std::fs::write(at.join(file), content).unwrap();
+            crate::commands::take_back_project_dir(&at, &seeds, true);
+            assert_eq!(std::fs::read_to_string(at.join(file)).unwrap(), content);
+            assert_eq!(names_in(&at), [file.split('/').next().unwrap()], "{file}");
+        }
+        // An empty folder that was there before stays, empty.
+        let (_tmp, at) = folder("adopted");
+        crate::commands::take_back_project_dir(&at, &seeds, false);
+        assert_eq!(names_in(&at), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_folder_that_cant_be_made_says_so() {
+        let (file, tmp) = (NamedTempFile::new().unwrap(), tempfile::tempdir().unwrap());
+        let db = Mutex::new(Db::open(file.path()).unwrap());
+        // `~/Octopush` leads to a disk that isn't there, and one nobody may write in.
+        let (gone, closed) = (tmp.path().join("gone"), tmp.path().join("closed"));
+        std::os::unix::fs::symlink(tmp.path().join("no-disk"), &gone).unwrap();
+        std::fs::create_dir(&closed).unwrap();
+        std::fs::set_permissions(&closed, std::os::unix::fs::PermissionsExt::from_mode(0o555)).unwrap();
+        // Root writes anywhere, so there is nothing to refuse it.
+        let as_root = std::fs::write(closed.join("probe"), "").is_ok();
+        for base in [Some(&gone), (!as_root).then_some(&closed)].into_iter().flatten() {
+            let err = sketch_at(&db, base, "idea", "x").err().unwrap().to_string();
+            assert!(err.contains(&format!("Couldn't make the folder {}", base.display())), "{err}");
+        }
+        assert!(db.lock().list_projects().unwrap().is_empty());
+        std::fs::set_permissions(&closed, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+
+    /// Every row of a table, as text: what "nothing else changed" is checked on.
+    fn rows_of(db: &Db, table: &str) -> Vec<String> {
+        let mut stmt = db.conn_ref().prepare(&format!("SELECT * FROM {table} ORDER BY 1")).unwrap();
+        let n = stmt.column_count();
+        let rows = stmt.query_map([], |r| (0..n).map(|i| r.get::<_, rusqlite::types::Value>(i).map(|v| format!("{v:?}"))).collect::<Result<Vec<_>, _>>());
+        rows.unwrap().map(|r| r.unwrap().join("|")).collect()
+    }
+
+    const KEPT_TABLES: [&str; 6] = ["workspaces", "missions", "chat_threads", "chat_messages", "chat_attachments", "spend_events"];
+
+    /// "Make it a project" (#1950) names the sketch and unmarks it. Its folder,
+    /// history, checkpoints, conversations, costs and sandbox are the ones it had.
+    #[test]
+    fn a_sketch_becomes_a_project_where_it_is() {
+        let (file, tmp) = (NamedTempFile::new().unwrap(), tempfile::tempdir().unwrap());
+        let db = Mutex::new(Db::open(file.path()).unwrap());
+        let sketch = sketch_at(&db, tmp.path(), "habit-tracker", "Track my daily habits").unwrap();
+        let folder = std::path::Path::new(&sketch.path);
+        let words = crate::project_contents::read(&db, &sketch.id).unwrap();
+        assert_eq!((words.only_words, words.files, words.conversations, words.sandboxed, words.sketchbook), (true, Some(0), 0, true, false));
+
+        let main = db.lock().list_workspaces(&sketch.id).unwrap().remove(0);
+        {
+            let db = db.lock();
+            let thread = db.create_chat_thread(&main.id, "A habit tracker").unwrap();
+            db.create_chat_thread(&main.id, "New conversation").unwrap();
+            let id = db.insert_chat_message(&main.id, &thread.id, "user", "Track my daily habits", None, None, None, None).unwrap();
+            db.add_chat_attachment(id, "mock.png", "image/png").unwrap();
+            db.add_chat_attachment(id, "week.png", "image/png").unwrap();
+        }
+        for (name, content) in [("index.html", "one"), (".gitignore", "dist\n"), ("dist", "built")] {
+            std::fs::write(folder.join(name), content).unwrap();
+        }
+        let repo = git2::Repository::open(folder).unwrap();
+        let head = repo.head().unwrap().target().unwrap();
+        repo.reference("refs/octopush/talk/t/1", head, false, "a checkpoint").unwrap();
+        let on_disk = || {
+            let refs: Vec<String> = repo.references().unwrap().map(|r| r.unwrap()).map(|r| format!("{:?} {:?}", r.name().ok(), r.target())).collect();
+            (names_in(folder), std::fs::read_to_string(folder.join("index.html")).unwrap(), refs)
+        };
+        let contents = crate::project_contents::read(&db, &sketch.id).unwrap();
+        assert_eq!((contents.only_words, contents.files, contents.conversations, contents.images, contents.missions), (false, Some(2), 1, 2, 0), "an ignored file isn't counted, but it is something made there");
+        assert_eq!((contents.ignored, contents.history, contents.unread), (vec!["dist".to_string()], true, false));
+
+        let (before, disk) = (KEPT_TABLES.map(|t| rows_of(&db.lock(), t)), on_disk());
+        let kept = db.lock().keep_sketch(&sketch.id, " Habits ").unwrap();
+        assert_eq!((kept.id.as_str(), kept.name.as_str(), kept.path.as_str(), kept.sketch), (sketch.id.as_str(), "Habits", sketch.path.as_str(), false));
+        assert_eq!(KEPT_TABLES.map(|t| rows_of(&db.lock(), t)), before);
+        assert_eq!(on_disk(), disk);
+        let row = db.lock().get_project(&sketch.id).unwrap().unwrap();
+        assert_eq!((row.name.as_str(), row.path.as_str(), row.sketch), ("Habits", sketch.path.as_str(), false));
+        assert_eq!(names_in(tmp.path()), ["habit-tracker"], "no second folder");
+        assert!(db.lock().claim_genesis_rename(&main.id).unwrap().is_none(), "the person named it: no other name is offered");
+        // Pressed again, from anywhere: it says so, and the name stays.
+        let again = db.lock().keep_sketch(&sketch.id, "Other").err().unwrap().to_string();
+        assert!(again.contains("\u{201c}Habits\u{201d} is a project already."), "{again}");
+        assert_eq!(db.lock().get_project(&sketch.id).unwrap().unwrap().name, "Habits");
+    }
+
+    /// What a delete takes is said before it is asked for (#1950): the
+    /// missions' folders by where they are and who made them, and every other
+    /// project with files in the way.
+    #[test]
+    fn a_projects_contents_say_what_a_delete_takes() {
+        let (file, tmp) = (NamedTempFile::new().unwrap(), tempfile::tempdir().unwrap());
+        let db = Mutex::new(Db::open(file.path()).unwrap());
+        let sketch = sketch_at(&db, tmp.path(), "habit-tracker", "x").unwrap();
+        let folder = std::path::Path::new(&sketch.path);
+        let at = |path: &str| {
+            let path = tmp.path().join(path);
+            std::fs::create_dir_all(&path).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let link = |to: &std::path::Path, name: &str| {
+            std::os::unix::fs::symlink(to, tmp.path().join(name)).unwrap();
+            tmp.path().join(name).to_string_lossy().into_owned()
+        };
+        let (made, opened, inner) = (at(".octopus-worktrees/week"), at("opened"), at("habit-tracker/inner"));
+        {
+            let db = db.lock();
+            for (id, path, managed) in [("made", &made, true), ("opened", &opened, false), ("inner", &inner, true), ("moved", &format!("{made}-moved"), true)] {
+                db.insert_workspace_managed(id, &sketch.id, id, "", id, Some(path), "", None, managed, managed).unwrap();
+            }
+            db.insert_project("shop", "Shop", &at("habit-tracker/shop")).unwrap();
+            db.insert_project("again", "Again", &link(folder, "again")).unwrap();
+            db.insert_project("beside", "Beside", &at("habit-tracker-2")).unwrap();
+            db.insert_workspace_managed("theirs", "beside", "theirs", "", "x", Some(&at("habit-tracker/theirs")), "", None, false, false).unwrap();
+            db.insert_project("apart", "Apart", &at("apart")).unwrap();
+            db.insert_project("all", "All", &tmp.path().to_string_lossy()).unwrap();
+            db.close_project("shop").unwrap();
+        }
+        let read = |id: &str| crate::project_contents::read(&db, id).unwrap();
+        let here = read(&sketch.id);
+        assert_eq!((here.place, here.missions), (crate::project_contents::Place::Here, 4));
+        assert_eq!((here.mission_folders, here.kept_folders), (vec![made.clone()], vec![opened]), "one inside goes with the folder; one that is gone isn't said");
+        assert_eq!(here.others, ["Again", "All", "Beside", "Shop"], "inside it, at it through a link, around it, and a mission's of one apart");
+
+        // Through a link, only the link goes, and nothing behind it.
+        let linked = read("again");
+        assert_eq!((linked.place, linked.others.len(), linked.unread), (crate::project_contents::Place::Link, 0, false));
+        assert_eq!(linked.leads_to.map(std::path::PathBuf::from), std::fs::canonicalize(folder).ok());
+
+        crate::project_contents::remove_folder(&sketch.path).unwrap();
+        let gone = read(&sketch.id);
+        assert_eq!((gone.place, gone.files, gone.history, gone.only_words, gone.others.len()), (crate::project_contents::Place::Gone, None, false, false, 0));
+        assert_eq!(gone.mission_folders, [made], "it still goes");
+    }
+
+    #[test]
+    fn a_sketch_that_cant_be_kept_stays_a_sketch() {
+        let (file, tmp) = (NamedTempFile::new().unwrap(), tempfile::tempdir().unwrap());
+        let db = Mutex::new(Db::open(file.path()).unwrap());
+        let sketch = sketch_at(&db, tmp.path(), "idea", "x").unwrap();
+        let db = db.lock();
+        assert!(db.keep_sketch(&sketch.id, "  ").is_err() && db.keep_sketch("ghost", "x").is_err());
+        // It fails after the project's row was written.
+        db.conn_ref().execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON app_meta BEGIN SELECT RAISE(ABORT, 'refused'); END;").unwrap();
+        assert!(db.keep_sketch(&sketch.id, "Other").is_err());
+        let row = db.get_project(&sketch.id).unwrap().unwrap();
+        assert_eq!((row.name.as_str(), row.sketch), ("idea", true));
+    }
+
+    /// The old Sketchbook is adopted where it is, unsandboxed as it was: only
+    /// the person changes that.
+    #[test]
+    fn the_sketchbook_becomes_a_project_as_it_is() {
+        let file = NamedTempFile::new().unwrap();
+        let db = Mutex::new(Db::open(file.path()).unwrap());
+        let book = crate::commands::sketchbook_path();
+        crate::commands::insert_new_project(&db.lock(), "book", "Sketchbook", &book, None).unwrap();
+        let main = db.lock().list_workspaces("book").unwrap().remove(0);
+        assert_eq!(db.lock().active_mission_for_workspace(&main.id).unwrap().unwrap().exec_isolation, "none");
+        // The dialog is told so. Its folder isn't read here: it is the user's.
+        assert!(!crate::project_contents::kept_by_octopush(&db.lock(), "book").unwrap().sandboxed);
+        let before = KEPT_TABLES.map(|t| rows_of(&db.lock(), t));
+        let kept = db.lock().keep_sketch("book", "Ideas").unwrap();
+        assert_eq!((kept.path.as_str(), kept.sketch), (book.as_str(), false));
+        assert_eq!(KEPT_TABLES.map(|t| rows_of(&db.lock(), t)), before);
+        // Still known by its folder, for the delete dialog; one inside it isn't.
+        assert_eq!(crate::project_contents::shown_folder(&book), ("~/.octopush/sketchbook".to_string(), true));
+        assert_eq!(crate::project_contents::shown_folder(&format!("{book}/app")), ("~/.octopush/sketchbook/app".to_string(), false));
+        assert_eq!(crate::project_contents::shown_folder("/Volumes/disk/app"), ("/Volumes/disk/app".to_string(), false));
+        drop(db);
+        assert!(!Db::open(file.path()).unwrap().get_project("book").unwrap().unwrap().sketch, "it stays a project");
+    }
+
+    /// A database from before `projects.sketch`: every project reads as it did,
+    /// and only the Sketchbook, at its exact path, reads as a sketch.
+    #[test]
+    fn a_database_from_before_sketches_reads_as_before() {
+        let tmp = NamedTempFile::new().unwrap();
+        let book = crate::commands::sketchbook_path();
+        let db = Db::open(tmp.path()).unwrap();
+        for (id, path) in [("book", book.clone()), ("inside", format!("{book}/app")), ("beside", format!("{book}-old")), ("plain", "/tmp/octo-plain".into())] {
+            crate::commands::insert_new_project(&db, id, id, &path, None).unwrap();
+        }
+        db.conn_ref().execute("ALTER TABLE projects DROP COLUMN sketch", []).unwrap();
+        drop(db);
+
+        let db = Db::open(tmp.path()).unwrap();
+        let sketches = || db.list_projects().unwrap().into_iter().filter(|p| p.8).map(|p| p.0).collect::<Vec<_>>();
+        assert_eq!(db.list_projects().unwrap().len(), 4);
+        assert_eq!(sketches(), ["book"]);
+        assert!(db.get_project("book").unwrap().unwrap().sketch && !db.get_project("inside").unwrap().unwrap().sketch);
+        let marks: i64 = db.conn_ref().query_row("SELECT COUNT(sketch) FROM projects", [], |r| r.get(0)).unwrap();
+        assert_eq!(marks, 0, "no old row is rewritten");
+        // Made a project (slice 2 stores 0), it isn't a sketch any more.
+        db.conn_ref().execute("UPDATE projects SET sketch = 0 WHERE id = 'book'", []).unwrap();
+        assert!(sketches().is_empty());
+        db.mark_project_sketch("plain").unwrap();
+        assert_eq!(sketches(), ["plain"]);
+        assert!(db.mark_project_sketch("ghost").is_err());
     }
 
     #[test]
@@ -28357,6 +28686,42 @@ mod secret_guard_tests {
         assert!(scan_one(".env", &[&url]).len() == 1 || !url.starts_with("http"));
         let http = format!("AUTH_URL=https://user:{pw}@host/x");
         assert_eq!(scan_one(".env", &[&http]).len(), 1);
+    }
+
+    /// A brief is offered to a crew without what the scan finds in it (#1950):
+    /// the value wherever it is written, a private key whole, and nothing else.
+    #[test]
+    fn a_redacted_text_has_nothing_left_to_find() {
+        let (gh, pw, aws) = (format!("ghp_{}", rnd(3, 36, B62)), rnd(50, 32, B62), rnd(7, 40, B62));
+        let (mine, body) = (format!("team-gateway-{}", "Zq81".repeat(5)), rnd(9, 64, B62));
+        let known = [KnownSecret::new("your gateway key", mine.clone())];
+        let id = format!("AKIA{}", rnd(41, 16, UPPER));
+        let text = [
+            "A page that lists my repos".to_string(),
+            format!("  Use {gh} for it."),
+            format!("  password = \"{pw}\""),
+            format!("  Then log in with {pw} and tell me."),
+            format!("  the gateway takes {mine}"),
+            format!("  {id}"),
+            format!("  aws_secret_access_key = {aws}"),
+            "  key: -----BEGIN RSA PRIVATE KEY-----".into(),
+            format!("  {body}"),
+            "  q83vEjRW==".into(),
+            "  -----END RSA PRIVATE KEY----- and that is all".into(),
+            "  TOKEN counts are in tokens.ts".into(),
+        ]
+        .join("\n");
+        let clean = redact_text(&text, &known);
+        assert_eq!(clean.split('\n').collect::<Vec<_>>(), [
+            "A page that lists my repos", "  Use [redacted] for it.", "  password = \"[redacted]\"", "  Then log in with [redacted] and tell me.",
+            "  the gateway takes [redacted]", "  [redacted]", "  aws_secret_access_key = [redacted]", "  key: [redacted] and that is all",
+            "  TOKEN counts are in tokens.ts",
+        ]);
+        assert_eq!(redact_text(&clean, &known), clean);
+        // A key cut short goes as far as it reads as one.
+        let cut = format!("see\n-----BEGIN PRIVATE KEY-----\n{body}\nabc\n\n(The rest is in Talk.)");
+        assert_eq!(redact_text(&cut, &[]), "see\n[redacted]\n\n(The rest is in Talk.)");
+        assert_eq!(redact_text("nothing here\n\n", &known), "nothing here\n\n");
     }
 
     #[test]
@@ -39689,7 +40054,7 @@ mod project_instructions_tests {
         // The director's prompt is then exactly its base and the
         // untrusted-output note (#1147).
         assert_eq!(
-            director_system_prompt(Some("Base.".into()), "/repo", &got.section, None),
+            director_system_prompt(Some("Base.".into()), "/repo", false, &got.section, None),
             format!("Base.{}", crate::chat_history::UNTRUSTED_OUTPUT_NOTE)
         );
     }
@@ -39758,11 +40123,11 @@ mod project_instructions_tests {
         let ws = TempDir::new().unwrap();
         write(&ws.path().join("CLAUDE.md"), "Never write italics.");
         let got = load(ws.path(), None);
-        let p = director_system_prompt(None, "/repo", &got.section, Some("\n\nAUTO DOCTRINE"));
+        let p = director_system_prompt(None, "/repo", false, &got.section, Some("\n\nAUTO DOCTRINE"));
         let at = positions(&p, &["helpful coding assistant", "# Project instructions", "Never write italics.", "AUTO DOCTRINE", "[untrusted output from"]);
         assert!(at.windows(2).all(|w| w[0] < w[1]), "{p}");
         // A request's own prompt is followed by them too.
-        let own = director_system_prompt(Some("Custom.".into()), "/repo", &got.section, None);
+        let own = director_system_prompt(Some("Custom.".into()), "/repo", false, &got.section, None);
         assert!(own.starts_with("Custom.") && own.contains("Never write italics."), "{own}");
     }
 }

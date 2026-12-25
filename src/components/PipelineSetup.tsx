@@ -158,6 +158,7 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
   // "Run it again" (R3): consume the one-shot launcher prefill once the pipeline
   // list is in, so the existence check is meaningful. The task always applies;
   // pipeline + crew only when that pipeline still exists.
+  const briefRef = useRef<HTMLDivElement | null>(null);
   const consumeLauncherPrefill = useRunsStore((s) => s.consumeLauncherPrefill);
   const pendingPrefill = useRunsStore((s) => s.launcherPrefill);
   useEffect(() => {
@@ -177,6 +178,14 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
       setSelectedId(prefill.pipelineId);
       setOverrides(Object.fromEntries(prefill.overrides));
       setSubstrates(Object.fromEntries(prefill.substrates ?? []));
+    }
+    if (prefill.focus) {
+      // A frame later: the launcher may still be under the mode it came from.
+      requestAnimationFrame(() => {
+        const brief = briefRef.current?.querySelector("textarea");
+        brief?.focus({ preventScroll: true });
+        brief?.setSelectionRange(0, 0);
+      });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- consume exactly once per prefill
   }, [loaded, pendingPrefill]);
@@ -550,6 +559,7 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
             Ship an issue, At most, Runs in, unattended, and the ceremonial
             CTA at the right edge. ⌘⏎ begins. */}
         <div
+          ref={briefRef}
           data-tour="direct-launcher-brief"
           className="rounded-card border border-octo-card-edge bg-octo-card shadow-[var(--lift-card)] transition-colors duration-[var(--dur-quick)] focus-within:border-octo-border-strong"
         >
