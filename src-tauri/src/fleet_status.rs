@@ -92,8 +92,8 @@ pub fn calm_plan_wait(resume_at: Option<i64>, other_hold: bool) -> bool {
 /// ASCII, as in JavaScript.
 pub fn is_transient_halt(error: Option<&str>) -> bool {
     use crate::orchestrator::cli_runner::{
-        is_account_switch_refused, is_compaction_thrash, is_deferred_tool_unavailable, is_plan_limit,
-        is_sign_in_expired, is_skill_prompt_failed, is_tool_deferred,
+        is_account_switch_refused, is_compaction_thrash, is_deferred_tool_unavailable, is_gateway_key_refused,
+        is_plan_limit, is_sign_in_expired, is_skill_prompt_failed, is_tool_deferred,
     };
     static TRANSIENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(concat!(
@@ -115,6 +115,7 @@ pub fn is_transient_halt(error: Option<&str>) -> bool {
         || is_sign_in_expired(error)
         || is_account_switch_refused(error)
         || is_skill_prompt_failed(error)
+        || is_gateway_key_refused(error)
     {
         return false;
     }

@@ -3132,6 +3132,108 @@ fn an_expired_sign_in_halts_the_stage_for_the_director_and_keeps_its_session() {
     assert!(is_sign_in_expired(apply_sign_in_expired(parsed, &watch).error.as_deref().unwrap()), "[{fx}]");
 }
 
+const GATEWAY_401_REL: &str = "stream-json/api-retry-401.jsonl";
+
+fn gateway_watch(events: &[Value]) -> crate::orchestrator::cli_runner::GatewayAuthWatch {
+    let mut watch = crate::orchestrator::cli_runner::GatewayAuthWatch::default();
+    for e in events {
+        watch.observe(e);
+    }
+    watch
+}
+
+#[test]
+fn a_gateway_answering_401_on_2_1_353_halts_the_stage_on_the_missing_key() {
+    use crate::agent_adapter::{GATEWAY_KEY_LINE, GATEWAY_X_API_KEY_CHANGE};
+    use crate::orchestrator::cli_runner::{
+        apply_gateway_key_refused, apply_plan_limit, apply_sign_in_expired, is_gateway_key_refused, is_sign_in_expired,
+        GATEWAY_KEY_REFUSED_LINE,
+    };
+    // Synthetic (see the 2.1.353 README): the gateway reads x-api-key, which
+    // Claude Code 2.1.353 no longer fills from ANTHROPIC_AUTH_TOKEN.
+    let rec = synthesized(GATEWAY_X_API_KEY_CHANGE);
+    let fx = rec.label(GATEWAY_401_REL);
+    let events = rec.jsonl(GATEWAY_401_REL);
+    let retries: Vec<&Value> = events.iter().filter(|e| e["subtype"] == "api_retry").collect();
+    assert_eq!(retries.len(), 3, "[{fx}]");
+    assert!(retries.iter().all(|r| r["error_status"] == 401), "[{fx}]");
+    assert!(retries.iter().all(|r| api_retry_delay(r).is_some()), "[{fx}] read as retries");
+    let init = events.iter().find(|e| e["subtype"] == "init").unwrap();
+    // A gateway token is no claude.ai sign-in: the plan and sign-in watch isn't fed.
+    assert_eq!(cli_auth_from_init(init), Some(CliAuth::ApiKey), "[{fx}]");
+    let plan = crate::orchestrator::cli_runner::PlanLimitWatch::default();
+
+    let watch = gateway_watch(&events);
+    assert!(watch.unauthorized(), "[{fx}]");
+    let r = result_event(&fx, &events).to_string();
+    let parsed = || apply_sign_in_expired(apply_plan_limit(parse_cli_result(&r, false, ArtifactKind::Diff, "").unwrap(), &plan), &plan);
+    let raw = parsed();
+    assert_eq!(raw.status, StageStatus::Failed, "[{fx}]");
+    assert!(!is_sign_in_expired(raw.error.as_deref().unwrap()), "[{fx}] not a sign-in");
+
+    let out = apply_gateway_key_refused(parsed(), &watch, None, true);
+    assert_eq!(out.status, StageStatus::Failed, "[{fx}]");
+    let err = out.error.as_deref().unwrap();
+    assert!(is_gateway_key_refused(err), "[{fx}] {err}");
+    assert_eq!(err.lines().next(), Some(GATEWAY_KEY_REFUSED_LINE), "[{fx}] {err}");
+    assert!(err.contains("missing x-api-key header"), "[{fx}] the gateway's own words follow: {err}");
+    assert_eq!(out.session_id.as_deref(), Some("aaaaaaaa-0000-4000-8000-000000001819"), "[{fx}] session kept");
+    assert!(!crate::fleet_status::is_transient_halt(Some(err)), "[{fx}] a retry alone doesn't fix it");
+    // The halt and the Readiness warning name the same fix.
+    for fix in ["ANTHROPIC_API_KEY", "apiKeyHelper", "x-api-key", "401"] {
+        assert!(GATEWAY_KEY_REFUSED_LINE.contains(fix) && GATEWAY_KEY_LINE.contains(fix), "{fix}");
+    }
+    // Applied twice, it stays one halt.
+    assert_eq!(apply_gateway_key_refused(out.clone(), &watch, None, true).error, out.error);
+
+    // Not on Anthropic's own endpoint.
+    assert_eq!(apply_gateway_key_refused(parsed(), &watch, None, false).error, raw.error, "[{fx}]");
+    // Not before 2.1.353, by the stream's version or the probed one.
+    let older: Vec<Value> = events
+        .iter()
+        .map(|e| {
+            let mut e = e.clone();
+            if e["subtype"] == "init" {
+                e["claude_code_version"] = Value::from("2.1.352");
+            }
+            e
+        })
+        .collect();
+    assert_eq!(apply_gateway_key_refused(parsed(), &gateway_watch(&older), None, true).error, raw.error, "[{fx}]");
+    let unversioned: Vec<Value> = events.iter().filter(|e| e["subtype"] != "init").cloned().collect();
+    let w = gateway_watch(&unversioned);
+    assert_eq!(apply_gateway_key_refused(parsed(), &w, Some("2.1.352"), true).error, raw.error, "[{fx}]");
+    assert_eq!(apply_gateway_key_refused(parsed(), &w, None, true).error, raw.error, "[{fx}] unknown version");
+    assert!(is_gateway_key_refused(apply_gateway_key_refused(parsed(), &w, Some("2.1.353"), true).error.as_deref().unwrap()));
+
+    // A reply after the 401s means a request got through: another cause.
+    let mut replied = events.clone();
+    let reply = serde_json::json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": "msg_fixture_181902", "model": "claude-sonnet-5-5", "content": [{"type": "text", "text": "ok"}]}});
+    replied.insert(4, reply);
+    assert!(!gateway_watch(&replied).unauthorized(), "[{fx}]");
+    // A later retry for another cause, or a sub-agent's 401, isn't it either.
+    let mut overloaded = events.clone();
+    overloaded.insert(4, serde_json::json!({"type": "system", "subtype": "api_retry", "attempt": 4, "error_status": 529, "error": "overloaded"}));
+    assert!(!gateway_watch(&overloaded).unauthorized(), "[{fx}]");
+    let sub: Vec<Value> = events
+        .iter()
+        .map(|e| {
+            let mut e = e.clone();
+            if e["subtype"] == "api_retry" {
+                e["parent_tool_use_id"] = Value::from("toolu_fixture_181901");
+            }
+            e
+        })
+        .collect();
+    assert!(!gateway_watch(&sub).unauthorized(), "[{fx}]");
+    // A stage that finished is never renamed.
+    let mut ok = result_event(&fx, &events).clone();
+    ok["is_error"] = Value::Bool(false);
+    let done = parse_cli_result(&ok.to_string(), true, ArtifactKind::Diff, "").unwrap();
+    assert_eq!(done.status, StageStatus::Done);
+    assert_eq!(apply_gateway_key_refused(done, &watch, None, true).status, StageStatus::Done);
+}
+
 #[test]
 fn an_expired_sign_in_is_never_read_into_an_api_key_session_or_finished_work() {
     use crate::orchestrator::cli_runner::{apply_sign_in_expired, is_budget_stop, is_sign_in_expired, BUDGET_STOP_SUBTYPE};

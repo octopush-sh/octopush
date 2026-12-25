@@ -1481,6 +1481,65 @@ pub(crate) fn user_hooks_off_at(path: &Path, home: Option<&Path>) -> Option<Stri
     user_hooks_disabled(doc.as_ref()).then(|| user_hooks_off_line(path, home))
 }
 
+// ─── A gateway token no longer sent as `x-api-key` (#1819) ────────────
+//
+// Claude Code 2.1.353: with `ANTHROPIC_AUTH_TOKEN` and a custom
+// `ANTHROPIC_BASE_URL`, only `ANTHROPIC_API_KEY`, `apiKeyHelper` or a custom
+// header sets `x-api-key` any more. A gateway that reads that header answers
+// 401 to every request of a crew stage, which inherits the login shell's env.
+// Octopush only says so; it never reads or shows the token's value.
+
+/// The first Claude Code that stops sending the gateway token as `x-api-key`.
+pub const GATEWAY_X_API_KEY_CHANGE: &str = "2.1.353";
+
+/// The line Readiness shows, and the fix a gateway 401 halt names.
+pub const GATEWAY_KEY_LINE: &str = "Claude Code 2.1.353 no longer sends your gateway token as x-api-key. \
+     If your gateway answers 401, set ANTHROPIC_API_KEY to the same token, or add an apiKeyHelper.";
+
+/// Whether the env a stage runs with (`env`, by name) points Claude Code at a
+/// gateway with a token: both `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN`
+/// set and not blank. Only whether each is set is read. Pure.
+pub fn gateway_token_env(env: impl Fn(&str) -> Option<String>) -> bool {
+    let set = |k: &str| env(k).is_some_and(|v| !v.trim().is_empty());
+    set("ANTHROPIC_BASE_URL") && set("ANTHROPIC_AUTH_TOKEN")
+}
+
+/// [`GATEWAY_KEY_LINE`] when nothing would set `x-api-key` for a gateway
+/// token on this `cli_version` ([`GATEWAY_X_API_KEY_CHANGE`] or later): the
+/// env (`env`) has `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` but neither
+/// `ANTHROPIC_API_KEY` nor `ANTHROPIC_CUSTOM_HEADERS`, and the user's Claude
+/// Code settings (`settings`, the parsed `settings.json`) have no
+/// `apiKeyHelper`. An unknown version says nothing. Pure.
+pub fn gateway_key_note_for(
+    cli_version: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+    settings: Option<&serde_json::Value>,
+) -> Option<&'static str> {
+    if !version_at_least(cli_version?, GATEWAY_X_API_KEY_CHANGE) {
+        return None;
+    }
+    let set = |k: &str| env(k).is_some_and(|v| !v.trim().is_empty());
+    let helper = settings
+        .and_then(|s| s.get("apiKeyHelper"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|h| !h.trim().is_empty());
+    let keyed = set("ANTHROPIC_API_KEY") || set("ANTHROPIC_CUSTOM_HEADERS") || helper;
+    (gateway_token_env(&env) && !keyed).then_some(GATEWAY_KEY_LINE)
+}
+
+/// [`gateway_key_note_for`] for this Mac: the env a stage runs with
+/// (`cli_runner::stage_env_value`) and the user's settings file. Read-only.
+/// Blocking (it may resolve the login shell's env).
+pub fn gateway_key_note(cli_version: Option<&str>) -> Option<String> {
+    let env = crate::orchestrator::cli_runner::stage_env_value;
+    let home = dirs::home_dir();
+    let path = claude_user_settings_path(env("CLAUDE_CONFIG_DIR").as_deref(), home.as_deref());
+    let doc = path
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    gateway_key_note_for(cli_version, env, doc.as_ref()).map(str::to_string)
+}
+
 // ─── Claude Code hooks (Run-mode attention, #287) ─────────────────
 //
 // In a worktree Octopush created, `Notification` (`permission_prompt`,
@@ -2525,6 +2584,71 @@ mod tests {
         assert!(note.contains("disableAllHooks in ~/settings.json"), "{note}");
         // The file is only read.
         assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"{"disableAllHooks": true}"#);
+    }
+
+    #[test]
+    fn gateway_key_note_shows_only_for_a_gateway_token_with_nothing_setting_x_api_key() {
+        use serde_json::json;
+        const TOKEN: &str = "sk-fixture-gateway-token";
+        let gateway = [("ANTHROPIC_BASE_URL", "https://gateway.example.test"), ("ANTHROPIC_AUTH_TOKEN", TOKEN)];
+        let note = |version: Option<&str>, extra: &[(&str, &str)], settings: Option<serde_json::Value>| {
+            let env: Vec<(&str, &str)> = gateway.iter().chain(extra).copied().collect();
+            gateway_key_note_for(
+                version,
+                |k: &str| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string()),
+                settings.as_ref(),
+            )
+        };
+        // Base URL and token, nothing that sets x-api-key: the warning, never the token.
+        let line = note(Some("2.1.353"), &[], None).expect("warned");
+        assert_eq!(line, GATEWAY_KEY_LINE);
+        assert!(!line.contains(TOKEN));
+        assert!(line.contains("ANTHROPIC_API_KEY") && line.contains("apiKeyHelper") && line.contains("401"));
+        assert_eq!(note(Some("2.1.360"), &[], Some(json!({"model": "x"}))), Some(GATEWAY_KEY_LINE));
+        // Each of the three ways to set it silences it.
+        assert_eq!(note(Some("2.1.353"), &[("ANTHROPIC_API_KEY", "k")], None), None);
+        assert_eq!(note(Some("2.1.353"), &[("ANTHROPIC_CUSTOM_HEADERS", "x-api-key: k")], None), None);
+        assert_eq!(note(Some("2.1.353"), &[], Some(json!({"apiKeyHelper": "~/bin/key.sh"}))), None);
+        // A blank value, or a helper that isn't a command, sets nothing.
+        assert_eq!(note(Some("2.1.353"), &[("ANTHROPIC_API_KEY", " ")], None), Some(GATEWAY_KEY_LINE));
+        assert_eq!(note(Some("2.1.353"), &[], Some(json!({"apiKeyHelper": ""}))), Some(GATEWAY_KEY_LINE));
+        assert_eq!(note(Some("2.1.353"), &[], Some(json!({"apiKeyHelper": true}))), Some(GATEWAY_KEY_LINE));
+        // Before 2.1.353, or an unknown version: the token still went as x-api-key.
+        assert_eq!(note(Some("2.1.352"), &[], None), None);
+        assert_eq!(note(None, &[], None), None);
+        // Not a gateway with a token: no base URL, or no token.
+        let only = |pair: (&str, &str)| {
+            gateway_key_note_for(Some("2.1.353"), |k: &str| (k == pair.0).then(|| pair.1.to_string()), None)
+        };
+        assert_eq!(only(gateway[0]), None, "base URL alone");
+        assert_eq!(only(gateway[1]), None, "token alone");
+        assert_eq!(note(Some("2.1.353"), &[("ANTHROPIC_BASE_URL", "")], None), None, "blank base URL");
+    }
+
+    #[test]
+    fn gateway_key_note_reads_the_stage_login_env() {
+        // The stage's env is the login shell's over the app's: a key in the
+        // app's own env would reach the stage too, so this test says nothing then.
+        if ["ANTHROPIC_API_KEY", "ANTHROPIC_CUSTOM_HEADERS"].iter().any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty())) {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().to_string_lossy().to_string();
+        let gateway = [
+            ("ANTHROPIC_BASE_URL", "https://gateway.example.test"),
+            ("ANTHROPIC_AUTH_TOKEN", "sk-fixture-gateway-token"),
+            ("CLAUDE_CONFIG_DIR", dir.as_str()),
+        ];
+        let read = |extra: &[(&str, &str)]| {
+            let env: Vec<(&str, &str)> = gateway.iter().chain(extra).copied().collect();
+            crate::orchestrator::cli_runner::with_login_shell_env(&env, || gateway_key_note(Some("2.1.353")))
+        };
+        assert_eq!(read(&[]).as_deref(), Some(GATEWAY_KEY_LINE));
+        assert_eq!(read(&[("ANTHROPIC_API_KEY", "k")]), None);
+        assert_eq!(read(&[("ANTHROPIC_CUSTOM_HEADERS", "x-api-key: k")]), None);
+        // The helper is read from the user's settings file (here CLAUDE_CONFIG_DIR's).
+        std::fs::write(home.path().join("settings.json"), r#"{"apiKeyHelper": "~/bin/key.sh"}"#).unwrap();
+        assert_eq!(read(&[]), None);
     }
 
     #[test]
