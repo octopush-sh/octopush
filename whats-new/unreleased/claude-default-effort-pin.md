@@ -15,5 +15,5 @@ steps:
 ---
 Claude Code 2.1.354 starts Opus 5.6 and Sonnet 5.6 at medium effort. A crew stage that sets no
 effort now says it runs at **Claude Code's default (medium)**, on the launcher and in the builder,
-and **Pin medium** saves that level on the stage. Built-in crews now state every Claude Code
-stage's effort.
+and **Pin medium** saves that level on the stage. Built-in crews on a new install state every
+Claude Code stage's effort.

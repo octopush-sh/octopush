@@ -383,6 +383,35 @@ mod builtin_crew_effort_tests {
         assert!(!by_default("api", "claude-sonnet-5-6", None), "no effort on the API is no thinking");
     }
 
+    /// An escalated attempt runs on the escalate model at the escalate effort,
+    /// so that, not the base fields, decides whether it ran at the default.
+    #[test]
+    fn an_escalated_attempt_is_judged_on_what_it_runs_with() {
+        use crate::orchestrator::attempt_runs_at_claude_default_effort as by_default;
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        db.insert_project("p", "P", "/tmp/p").unwrap();
+        db.insert_workspace("ws", "p", "ws", "", "main", None, "", None).unwrap();
+        let pid = db.insert_pipeline("P", "d", false).unwrap();
+        db.insert_pipeline_stage(&pid, 0, "implement", "claude-sonnet-5-6", "cli", false, None, 0, None, 25).unwrap();
+        let run = db.create_run("ws", &pid, "t", None, None, &[]).unwrap();
+        let stage = || db.list_run_stages(&run).unwrap().remove(0);
+        let set = |sql: &str| {
+            db.conn_ref().execute(sql, []).unwrap();
+        };
+        assert!(by_default(&stage()), "no level of its own, not escalated");
+        set("UPDATE run_stages SET escalate_effort = 'high'");
+        assert!(by_default(&stage()), "an escalation policy alone changes nothing until it fires");
+        set("UPDATE run_stages SET escalated = 1");
+        assert!(!by_default(&stage()), "escalated to high: its own level");
+        set("UPDATE run_stages SET escalate_effort = NULL, escalate_model = 'gpt-5.5'");
+        assert!(!by_default(&stage()), "escalated to Codex: not Claude Code's default");
+        set("UPDATE run_stages SET escalate_model = 'opus'");
+        assert!(by_default(&stage()), "escalated to another Claude model with no level");
+        set("UPDATE run_stages SET escalate_model = NULL, effort = 'medium', escalated = 0");
+        assert!(!by_default(&stage()));
+    }
+
     #[test]
     fn a_run_stage_records_whether_it_ran_at_the_default() {
         let tmp = NamedTempFile::new().unwrap();
