@@ -1039,6 +1039,10 @@ impl Db {
         // already has them. NULL ⇒ none. Start this stage fresh puts them
         // back in the prompt; every other reset clears them.
         add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN resume_feedback TEXT")?;
+        // #1876: the turns the stage's last attempt used (an API stage's
+        // rounds, a Claude stage's `num_turns`), for every run; evals read
+        // it. NULL ⇒ not reported (Codex, older rows), never read as 0.
+        add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN turns INTEGER")?;
         self.conn.execute_batch(
             "UPDATE pipelines SET updated_at = created_at WHERE updated_at IS NULL;
              UPDATE roles SET updated_at = created_at WHERE updated_at IS NULL;",
@@ -9416,6 +9420,21 @@ impl Db {
         Ok(())
     }
 
+    /// Record the turns a stage's attempt used (#1876); `None` (nothing
+    /// reported) stores NULL, never 0, and clears an earlier attempt's.
+    pub fn set_run_stage_turns(&self, stage_id: &str, turns: Option<u32>) -> AppResult<()> {
+        self.conn.execute("UPDATE run_stages SET turns = ?2 WHERE id = ?1", params![stage_id, turns])?;
+        Ok(())
+    }
+
+    /// The turns a stage's last attempt used; `None` when it reported none.
+    pub fn run_stage_turns(&self, stage_id: &str) -> AppResult<Option<u32>> {
+        let turns = self
+            .conn
+            .query_row("SELECT turns FROM run_stages WHERE id = ?1", params![stage_id], |r| r.get::<_, Option<u32>>(0))?;
+        Ok(turns)
+    }
+
     /// Record the evidence of a stage's attempt (#1483); `None` clears an
     /// earlier attempt's.
     pub fn set_run_stage_evidence(&self, stage_id: &str, evidence: Option<&str>) -> AppResult<()> {
@@ -9932,7 +9951,7 @@ impl Db {
             "UPDATE run_stages
              SET status = 'pending', artifact = NULL, error = NULL,
                  started_at = NULL, finished_at = NULL, diff_snapshot = NULL,
-                 blocked_questions = NULL, secret_hold = NULL, ran_model = NULL, inference_geo = NULL, refused_calls = 0, evidence = NULL,
+                 blocked_questions = NULL, secret_hold = NULL, ran_model = NULL, inference_geo = NULL, refused_calls = 0, evidence = NULL, turns = NULL,
                  baseline_commit = NULL, co_writers = NULL, held_same_files = 0,
                  context_tokens = NULL, context_window = NULL, context_compact_at = NULL,
                  input_tokens = 0, output_tokens = 0, cost_usd = 0, feedback = ?2, resume_feedback = NULL
