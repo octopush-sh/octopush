@@ -1,5 +1,5 @@
 import { beforeEach, describe, it, expect, vi } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { act, render, screen, fireEvent } from "@testing-library/react";
 
 vi.mock("../ModelPicker", () => ({
   ModelPicker: ({ activeModel, onSelectModel }: { activeModel: string; onSelectModel: (m: string) => void }) => (
@@ -128,15 +128,63 @@ describe("StageFlow — Claude Code's default effort on 5.6 (#1895)", () => {
   ];
 
   it("says a stage with no effort on Sonnet 5.6 runs at Claude Code's default, and pins it", async () => {
-    const onPin = vi.fn().mockResolvedValue(undefined);
-    render(<StageFlow stages={cli("claude-sonnet-5-6", null)} overrides={{}} onOverride={vi.fn()} onPinEffort={onPin} />);
+    const save = vi.fn().mockResolvedValue(undefined);
+    const saved = cli("claude-sonnet-5-6", null);
+    render(<StageFlow stages={saved} overrides={{}} onOverride={vi.fn()} pin={{ savedStages: saved, save }} />);
     const mark = await screen.findByText("· default");
     expect(mark.getAttribute("title")).toBe("Effort: Claude Code's default (medium)");
     fireEvent.click(screen.getByRole("button", { name: "Edit the crew" }));
     const line = document.querySelector('[data-tour="direct-launcher-default-effort"]');
     expect(line?.textContent).toContain("Effort: Claude Code's default (medium)");
     fireEvent.click(screen.getByRole("button", { name: "Pin medium" }));
-    expect(onPin).toHaveBeenCalledWith(1, "medium");
+    expect(save).toHaveBeenCalledWith(saved[0], "medium");
+  });
+
+  it("offers no pin for a choice made only for this run", async () => {
+    const pin = (savedStages: any[]) => ({ savedStages, save: vi.fn() });
+    const note = () => document.querySelector('[data-tour="direct-launcher-default-effort"]');
+    // Sonnet picked in the launcher: the saved crew runs Sonnet 5.5.
+    const on55 = cli("claude-sonnet-5-5", null);
+    const picked = render(<StageFlow stages={on55} overrides={{ 1: "sonnet" }} onOverride={vi.fn()} pin={pin(on55)} />);
+    await screen.findByText("· default");
+    fireEvent.click(screen.getByRole("button", { name: "Edit the crew" }));
+    expect(note()).not.toBeNull();
+    expect(screen.queryByRole("button", { name: "Pin medium" })).toBeNull();
+    picked.unmount();
+    // A connection runs a saved API stage on Claude Code: pinning would switch thinking on in the crew.
+    const asRun = cli("claude-sonnet-5-6", null);
+    render(<StageFlow stages={asRun} overrides={{}} onOverride={vi.fn()} pin={pin([{ ...asRun[0], substrate: "api" }])} />);
+    await screen.findByText("· default");
+    fireEvent.click(screen.getByRole("button", { name: "Edit the crew" }));
+    expect(note()).not.toBeNull();
+    expect(screen.queryByRole("button", { name: "Pin medium" })).toBeNull();
+  });
+
+  it("says nothing when the person sets CLAUDE_CODE_EFFORT_LEVEL", async () => {
+    managedEffortMock.mockResolvedValue({ locked: null, max: null, exported: true });
+    render(<StageFlow stages={cli("claude-sonnet-5-6", null)} overrides={{}} onOverride={vi.fn()} />);
+    await act(() => new Promise((r) => setTimeout(r, 0)));
+    expect(cliVersionMock).toHaveBeenCalled();
+    expect(screen.queryByText("· default")).toBeNull();
+  });
+
+  it("says when only the retry, onto Opus 5.6 with no level, runs at the default", async () => {
+    const escalating = (over: object) => [{ ...cli("claude-haiku-5-5", null)[0], escalateModel: "claude-opus-5-6", escalateEffort: null, ...over }];
+    const saved = escalating({});
+    const shown = render(<StageFlow stages={saved} overrides={{}} onOverride={vi.fn()} pin={{ savedStages: saved, save: vi.fn() }} />);
+    const mark = await screen.findByTitle(/^Escalates to claude-opus-5-6 if this stage fails\. Effort if it escalates: Claude Code's default \(medium\)$/);
+    expect(mark.textContent).toContain("· default");
+    fireEvent.click(screen.getByRole("button", { name: "Edit the crew" }));
+    expect(screen.getByText("Effort if it escalates: Claude Code's default (medium)")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Pin medium" })).toBeNull();
+    shown.unmount();
+    // Either level reaches the retry.
+    for (const over of [{ escalateEffort: "high" }, { effort: "low" }]) {
+      const quiet = render(<StageFlow stages={escalating(over)} overrides={{}} onOverride={vi.fn()} />);
+      await act(() => new Promise((r) => setTimeout(r, 0)));
+      expect(screen.queryByText(/default/)).toBeNull();
+      quiet.unmount();
+    }
   });
 
   it("follows a launcher pick onto the sonnet alias", async () => {

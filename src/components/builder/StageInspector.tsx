@@ -23,7 +23,7 @@ import {
 } from "../../lib/claudeCli";
 import { apiEffortOffTitle, EFFORT_OFF_TITLE } from "../../lib/apiEffort";
 import { managedEffortNote, useManagedClaudeEffort } from "../../lib/managedEffort";
-import { claudeDefaultEffort, claudeDefaultEffortNote, pinEffortTitle } from "../../lib/claudeDefaultEffort";
+import { claudeDefaultEffort, claudeDefaultEffortNote, pinEffortTitle, useClaudeVersionForDefaults } from "../../lib/claudeDefaultEffort";
 import type { ClaudeCliVersion, Effort, ManagedClaudeEffort } from "../../lib/ipc";
 import { CHOICE_CHIP, CHOICE_CHIP_OFF, CHOICE_CHIP_ON, DIRECT_FIELD, DISCLOSURE_CLASS, gateMarkClass } from "../../lib/directStyles";
 
@@ -105,6 +105,7 @@ function EffortControl({
   onChange,
   ariaLabel,
   noteTourId,
+  byDefault = null,
 }: {
   substrate: "api" | "cli";
   model: string;
@@ -116,6 +117,9 @@ function EffortControl({
   ariaLabel: string;
   /** The managed-effort note's tour id; only the control that shows the note has one. */
   noteTourId?: string;
+  /** The level Claude Code's default runs this stage at, when worth saying
+   *  (#1895); only the stage's own control has one. */
+  byDefault?: Effort | null;
 }) {
   const isCli = substrate === "cli";
   // Auto on the CLI, where the null state is the CLI's own default.
@@ -125,8 +129,6 @@ function EffortControl({
   const binding = claudeCli ? managed : null;
   const locked = binding?.locked ?? null;
   const note = managedEffortNote(binding, value);
-  // No level of its own on Opus/Sonnet 5.6: Claude Code's default (#1895).
-  const byDefault = claudeDefaultEffort(substrate, model, value, managed, cli?.version);
   const applies = effortApplies(substrate, model) && !locked;
   const options = !isCli ? apiEffortOptions(model) : claudeCli ? CLI_EFFORT_OPTIONS : codexEffortOptions(model);
   return (
@@ -235,6 +237,7 @@ export function StageInspector({ node, ancestors, loop, issue, record, onPatch, 
   }, [isCli]);
   // An organization's lock or cap on Claude Code's effort, once a CLI stage is open.
   const managed = useManagedClaudeEffort(isCli);
+  const defaultsVersion = useClaudeVersionForDefaults(isCli);
 
   // Escalate on failure — collapsed until configured; ~180px of controls that
   // most stages never touch stay out of the scroll path.
@@ -348,6 +351,7 @@ export function StageInspector({ node, ancestors, loop, issue, record, onPatch, 
               onChange={(v) => onPatch({ effort: v })}
               ariaLabel="Reasoning effort"
               noteTourId="builder-stage-managed-effort"
+              byDefault={claudeDefaultEffort(data.substrate, data.agentModel, data.effort, managed, defaultsVersion)}
             />
           </div>
 

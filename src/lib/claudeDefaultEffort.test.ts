@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { claudeDefaultEffort, claudeDefaultEffortNote, pinEffortDraft, runsOnClaude56 } from "./claudeDefaultEffort";
+import type { PipelineStage, PipelineWithStages } from "./ipc";
 
 describe("runsOnClaude56", () => {
   it("knows Opus 5.6 and Sonnet 5.6 by id, suffix, snapshot, prefix or alias", () => {
@@ -27,6 +28,8 @@ describe("claudeDefaultEffort", () => {
     expect(claudeDefaultEffort("cli", "claude-sonnet-5-6", null, null, null)).toBeNull();
     expect(claudeDefaultEffort("cli", "claude-sonnet-5-5", null, null, v)).toBeNull();
     expect(claudeDefaultEffort("api", "claude-sonnet-5-6", null, null, v)).toBeNull();
+    // CLAUDE_CODE_EFFORT_LEVEL is set: the stage runs at that, not at the default.
+    expect(claudeDefaultEffort("cli", "claude-sonnet-5-6", null, { locked: null, max: null, exported: true }, v)).toBeNull();
     // An organization's lock has its own note; a cap below medium moves it.
     expect(claudeDefaultEffort("cli", "claude-sonnet-5-6", null, { locked: "high", max: null }, v)).toBeNull();
     expect(claudeDefaultEffort("cli", "claude-sonnet-5-6", null, { locked: null, max: "low" }, v)).toBeNull();
@@ -54,6 +57,25 @@ describe("pinEffortDraft", () => {
     expect(d.pipelineId).toBe("p");
     expect(d.name).toBe("Crew");
     expect(d.stages.map((s) => s.effort)).toEqual(["high", "medium"]);
+  });
+
+  it("changes one level and nothing else a stage holds", () => {
+    // `Required`: a field added to a stage has to be listed here, so a pin that
+    // drops it fails this test instead of a crew.
+    const full = (position: number, over: Partial<PipelineStage>): Required<PipelineStage> => ({
+      id: `s${position}`, pipelineId: "p", position, role: "plan", agentModel: "claude-opus-5-5", effort: "high",
+      escalateModel: "claude-opus-5-6", escalateEffort: "xhigh", substrate: "api", checkpoint: true,
+      loopTargetPosition: 0, loopMaxIterations: 2, loopMode: "gated", maxIterations: 40, posX: 12, posY: 34, parents: [0],
+      tools: ["read_file"], customName: "Second look", instructions: "Read the tests first.", mcpServers: ["tracker", "wiki"],
+      parallelSafe: true, ...over,
+    });
+    const stages = [full(0, { loopTargetPosition: null, parents: [] }), full(1, { substrate: "cli", agentModel: "sonnet", effort: null }), full(2, {})];
+    const crew: PipelineWithStages = { pipeline: { id: "p", name: "Crew", description: "d", isBuiltin: false, createdAt: "" }, stages };
+    const asDraft = ({ id: _id, pipelineId: _crew, position: _position, ...draft }: PipelineStage) => draft;
+    expect(pinEffortDraft(crew, 1, "medium")).toEqual({
+      pipelineId: "p", name: "Crew", description: "d",
+      stages: [asDraft(stages[0]), { ...asDraft(stages[1]), effort: "medium" }, asDraft(stages[2])],
+    });
   });
 
   it("forks a builtin under the builder's copy name", () => {

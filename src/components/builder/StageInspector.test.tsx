@@ -336,6 +336,14 @@ describe("StageInspector — Claude Code's default effort on 5.6 (#1895)", () =>
     expect(onPatch).toHaveBeenCalledWith({ effort: "medium" });
   });
 
+  it("stays out of the way when the person sets CLAUDE_CODE_EFFORT_LEVEL", async () => {
+    managedEffortMock.mockResolvedValue({ locked: null, max: null, exported: true });
+    renderInspector({ substrate: "cli", agentModel: "claude-sonnet-5-6", effort: null });
+    await act(() => new Promise((r) => setTimeout(r, 0)));
+    expect(cliVersionMock).toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Pin medium" })).toBeNull();
+  });
+
   it("stays out of the way for a stage with its own level, a 5.5 model or an API stage", async () => {
     for (const over of [
       { substrate: "cli" as const, agentModel: "claude-opus-5-6", effort: "high" as const },

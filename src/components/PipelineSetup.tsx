@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ipc, type ClaudeCliVersion, type ClaudeModelFloorNote, type CodexTrustNote, type Effort, type PipelineWithStages, type RepoCrew, type RepoHooksNotice, type RunEstimate, type StageSubstrate } from "../lib/ipc";
+import { ipc, type ClaudeCliVersion, type ClaudeModelFloorNote, type CodexTrustNote, type Effort, type PipelineStage, type PipelineWithStages, type RepoCrew, type RepoHooksNotice, type RunEstimate, type StageSubstrate } from "../lib/ipc";
 import {
   REPO_HOOKS_CHANGED_LINE, RUN_WITH_THESE, repoHooksApproval, repoHooksApprovedLine, repoHooksIncompleteLine, repoHooksItems, repoHooksLine,
   runWithTheseTitle, SKILL_SHELL_OFF_LABEL, SKILL_SHELL_OFF_NOTE, WONT_LOAD_LINE,
@@ -215,12 +215,20 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
   );
 
   // Pin the level Claude Code's default runs a stage at (#1895): saved like a
-  // builder edit; a builtin is forked and the launcher follows the fork.
-  const pinStageEffort = async (position: number, level: Effort) => {
-    if (!selected) return;
+  // builder edit; a builtin is forked and the launcher follows the fork. A
+  // save writes every stage, so the crew is read again first: if it was saved
+  // elsewhere meanwhile (octopush-mcp), the stage the person saw is gone (a
+  // save gives every stage a new id) and nothing is written over it.
+  const pinStageEffort = async (stage: PipelineStage, level: Effort) => {
+    const crewId = stage.pipelineId;
     try {
-      const saved = await usePipelineStore.getState().save(pinEffortDraft(selected, position, level));
-      setSelectedId(saved);
+      await usePipelineStore.getState().load();
+      const { pipelines: now, error: unread, save } = usePipelineStore.getState();
+      if (unread) throw new Error(unread);
+      const crew = now.find((p) => p.pipeline.id === crewId);
+      if (!crew?.stages.some((s) => s.id === stage.id)) throw new Error("This crew changed since the launcher read it. Check it and pin again.");
+      const saved = await save(pinEffortDraft(crew, stage.position, level));
+      setSelectedId((current) => (current === crewId ? saved : current));
     } catch (e) {
       pushToast({
         level: "error",
@@ -1061,7 +1069,7 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                   stages={effectiveStages}
                   overrides={overrides}
                   onOverride={(position, model) => setOverrides((prev) => ({ ...prev, [position]: model }))}
-                  onPinEffort={pinStageEffort}
+                  pin={{ savedStages: selected.stages, save: pinStageEffort }}
                 />
                 {connectionLine && (
                   <p className="octo-fade-in m-0 mt-2 px-0.5 font-mono text-[11px] text-octo-mute" data-tour="direct-launcher-connection">

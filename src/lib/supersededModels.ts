@@ -62,7 +62,9 @@ export function keepLabel(s: Supersession): string {
   return `Keep ${shortModelName(s.from).split(/\s+/).pop()}`;
 }
 
-/** A saved stage as a draft, with every use of `fromIds` moved to `toId`. */
+/** A saved stage as a draft, with every use of `fromIds` moved to `toId` and
+ *  every other field as saved: a save writes all of them, so one left out here
+ *  is deleted from the crew. */
 export function toDraft(s: PipelineStage, fromIds: readonly string[], toId: string): StageDraft {
   const swap = (id: string) => (fromIds.includes(id) ? toId : id);
   return {
@@ -83,6 +85,7 @@ export function toDraft(s: PipelineStage, fromIds: readonly string[], toId: stri
     tools: s.tools,
     customName: s.customName,
     instructions: s.instructions,
+    ...(s.mcpServers?.length ? { mcpServers: s.mcpServers } : {}),
     ...(s.parallelSafe ? { parallelSafe: true } : {}),
   };
 }

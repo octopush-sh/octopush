@@ -41,7 +41,7 @@ export function loadManagedClaudeEffort(): Promise<ManagedClaudeEffort | null> {
   if (!cached) {
     cached = Promise.resolve()
       .then(() => ipc.managedClaudeEffort())
-      .then((m) => (m && (m.locked || m.max) ? m : null))
+      .then((m) => (m && (m.locked || m.max || m.exported) ? m : null))
       .catch(() => {
         cached = null;
         return null;
@@ -55,7 +55,8 @@ export function resetManagedClaudeEffortCache(): void {
   cached = null;
 }
 
-/** The managed effort, once read; null while it loads or when none is set. */
+/** What sets a Claude Code stage's effort from outside its crew, once read;
+ *  null while it loads or when nothing does. */
 export function useManagedClaudeEffort(enabled = true): ManagedClaudeEffort | null {
   const [managed, setManaged] = useState<ManagedClaudeEffort | null>(null);
   useEffect(() => {

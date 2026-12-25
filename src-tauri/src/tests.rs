@@ -387,7 +387,8 @@ mod builtin_crew_effort_tests {
     /// so that, not the base fields, decides whether it ran at the default.
     #[test]
     fn an_escalated_attempt_is_judged_on_what_it_runs_with() {
-        use crate::orchestrator::attempt_runs_at_claude_default_effort as by_default;
+        use crate::orchestrator::attempt_runs_at_claude_default_effort;
+        let by_default = |stage: &crate::db::RunStageRow| attempt_runs_at_claude_default_effort(stage, None);
         let tmp = NamedTempFile::new().unwrap();
         let db = Db::open(tmp.path()).unwrap();
         db.insert_project("p", "P", "/tmp/p").unwrap();
@@ -410,8 +411,17 @@ mod builtin_crew_effort_tests {
         assert!(by_default(&stage()), "escalated to another Claude model with no level");
         set("UPDATE run_stages SET escalate_model = NULL, effort = 'medium', escalated = 0");
         assert!(!by_default(&stage()));
+        // After an attempt that left its effort to Claude Code, the level in
+        // `effort` is the organization's (#1502), not the stage's own.
+        let after = |recorded| attempt_runs_at_claude_default_effort(&stage(), recorded);
+        assert!(after(Some(true)), "a re-run under an organization's level");
+        assert!(!after(Some(false)), "its own level");
+        set("UPDATE run_stages SET escalate_model = 'opus', escalated = 1");
+        assert!(after(Some(true)), "and its escalation, with no level of its own either");
     }
 
+    /// A stage that ran before this was recorded is unknown: reading it as "its
+    /// own level" would put it on the wrong side of the comparison.
     #[test]
     fn a_run_stage_records_whether_it_ran_at_the_default() {
         let tmp = NamedTempFile::new().unwrap();
@@ -422,10 +432,69 @@ mod builtin_crew_effort_tests {
         db.insert_pipeline_stage(&pid, 0, "code_review", "claude-sonnet-5-6", "cli", false, None, 0, None, 25).unwrap();
         let run = db.create_run("ws", &pid, "t", None, None, &[]).unwrap();
         let stage = db.list_run_stages(&run).unwrap().remove(0).id;
-        assert!(!db.run_stage_effort_default(&stage).unwrap(), "not recorded until it runs");
+        assert_eq!(db.run_stage_effort_default(&stage).unwrap(), None, "not recorded until it runs");
         db.set_run_stage_effort_default(&stage, true).unwrap();
-        assert!(db.run_stage_effort_default(&stage).unwrap());
-        assert!(!db.run_stage_effort_default("no-such-stage").unwrap());
+        assert_eq!(db.run_stage_effort_default(&stage).unwrap(), Some(true));
+        db.set_run_stage_effort_default(&stage, false).unwrap();
+        assert_eq!(db.run_stage_effort_default(&stage).unwrap(), Some(false));
+        assert_eq!(db.run_stage_effort_default("no-such-stage").unwrap(), None);
+        // The update that adds the column: a stage that ran before it.
+        db.complete_run_stage(&stage, "done", 10, 5, 0, 0, 0.1, None).unwrap();
+        db.conn_ref().execute("ALTER TABLE run_stages DROP COLUMN effort_default", []).unwrap();
+        drop(db);
+        let db = Db::open(tmp.path()).unwrap();
+        assert_eq!(db.list_run_stages(&run).unwrap()[0].status, "done");
+        assert_eq!(db.run_stage_effort_default(&stage).unwrap(), None, "an older run is unknown, not its own level");
+    }
+
+    /// The launcher follows a fork (Pin medium on a built-in crew), so the copy
+    /// keeps what the crew chose beside its stages.
+    #[test]
+    fn a_fork_keeps_the_crews_resume_after_a_plan_limit() {
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        db.seed_builtin_pipelines().unwrap();
+        let find = |id: &str| db.list_pipelines().unwrap().into_iter().find(|p| p.id == id).unwrap();
+        let builtin = db.list_pipelines().unwrap().into_iter().find(|p| p.is_builtin && p.name == "Claude Code build").unwrap();
+        let draft = crate::db::StageDraft {
+            role: "plan".into(), agent_model: "claude-haiku-4-5".into(), substrate: "api".into(),
+            checkpoint: false, loop_target_position: None, loop_max_iterations: 0, loop_mode: None,
+            max_iterations: 25, pos_x: None, pos_y: None, parents: Vec::new(), tools: None,
+            custom_name: None, instructions: None, effort: None,
+            escalate_model: None, escalate_effort: None, mcp_servers: vec![], parallel_safe: false,
+        };
+        for chosen in [Some(false), Some(true), None] {
+            db.set_pipeline_plan_auto_resume(&builtin.id, chosen).unwrap();
+            let fork = db.save_pipeline(Some(builtin.id.clone()), "Copy", "d", std::slice::from_ref(&draft)).unwrap();
+            assert_ne!(fork, builtin.id);
+            assert_eq!(find(&fork).plan_auto_resume, chosen);
+            assert_eq!(find(&builtin.id).plan_auto_resume, chosen, "the built-in keeps its own");
+        }
+        let new = db.save_pipeline(None, "New", "d", &[draft]).unwrap();
+        assert_eq!(find(&new).plan_auto_resume, None, "a new crew follows the default");
+    }
+
+    /// A person who sets `CLAUDE_CODE_EFFORT_LEVEL` runs such a stage at that,
+    /// so the launcher and the builder say nothing of a default.
+    #[test]
+    fn an_exported_effort_level_is_known_to_the_launcher() {
+        use crate::orchestrator::cli_runner::{effort_level_set, stage_env_value, with_login_shell_env, EFFORT_LEVEL_ENV};
+        use serde_json::json;
+        let shell = |env: &[(&str, &str)]| {
+            with_login_shell_env(env, || effort_level_set(stage_env_value(EFFORT_LEVEL_ENV).as_deref(), &[]))
+        };
+        assert!(shell(&[("CLAUDE_CODE_EFFORT_LEVEL", "high")]));
+        assert!(!shell(&[("CLAUDE_CODE_EFFORT_LEVEL", " ")]), "blank is unset");
+        assert!(!effort_level_set(None, &[]));
+        // Or in the `env` block of Claude Code's settings.
+        assert!(effort_level_set(None, &[json!({}), json!({"env": {"CLAUDE_CODE_EFFORT_LEVEL": "xhigh"}})]));
+        assert!(!effort_level_set(None, &[json!({"env": {"OTHER": "1"}})]));
+        // The shape the frontend reads (`ManagedClaudeEffort`).
+        let outside = crate::commands::OutsideClaudeEffort {
+            managed: crate::agent_adapter::ManagedEffort { locked: None, max: Some(Effort::High) },
+            exported: true,
+        };
+        assert_eq!(serde_json::to_value(outside).unwrap(), json!({"locked": null, "max": "high", "exported": true}));
     }
 }
 
@@ -6583,6 +6652,34 @@ mod orchestrator_tests {
         assert!(reloaded.escalated, "the sticky flag is set");
         assert_eq!(reloaded.status, "pending", "the stage is reset to pending for the retry");
         assert!(reloaded.error.is_none(), "the prior failure is cleared");
+    }
+
+    /// #1895: every attempt records whether it left its effort to Claude Code,
+    /// before it runs: the first one does, the retry escalates to high.
+    #[tokio::test]
+    async fn each_attempt_records_whether_it_ran_at_claude_codes_default() {
+        struct FailsOnce {
+            db: Arc<Mutex<Db>>,
+            seen: Arc<Mutex<Vec<Option<bool>>>>,
+        }
+        #[async_trait::async_trait]
+        impl AgentRunner for FailsOnce {
+            async fn run(&self, stage: &StageSpec, input: &StageInput, ctx: &StageContext) -> crate::error::AppResult<StageOutcome> {
+                self.seen.lock().push(self.db.lock().run_stage_effort_default(&stage.stage_id)?);
+                let mut out = MockRunner.run(stage, input, ctx).await?;
+                if self.seen.lock().len() == 1 {
+                    out.status = StageStatus::Failed;
+                    out.error = Some("boom".into());
+                }
+                Ok(out)
+            }
+        }
+        let (db, run) = esc_run_on("cli", "claude-sonnet-5-6", None, None, Some("high"));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let runner = FailsOnce { db: Arc::clone(&db), seen: Arc::clone(&seen) };
+        let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(runner)).run_to_pause(&run).await.unwrap();
+        assert_eq!(*seen.lock(), vec![Some(true), Some(false)]);
     }
 
     #[test]

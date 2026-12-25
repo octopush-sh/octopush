@@ -1052,11 +1052,14 @@ impl Db {
         // already has them. NULL ⇒ none. Start this stage fresh puts them
         // back in the prompt; every other reset clears them.
         add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN resume_feedback TEXT")?;
-        // #1895: 1 ⇒ a Claude Code CLI stage whose attempt set no level of its
-        // own (escalation applied), so Claude Code picked it: the per-model
-        // default, or an organization's managed level. `effort` beside it is
-        // the level it ran at when known. 0 ⇒ its own level, or not such a stage.
-        add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN effort_default INTEGER NOT NULL DEFAULT 0")?;
+        // #1895, written when an attempt starts, about that attempt: 1 ⇒ a
+        // Claude Code CLI stage that set no level of its own (escalation
+        // applied), so the level came from outside the crew: Claude Code's
+        // per-model default, the person's CLAUDE_CODE_EFFORT_LEVEL or an
+        // organization. `effort` beside it is the level when Octopush knows
+        // it. 0 ⇒ its own level, or not such a stage. NULL ⇒ not recorded: it
+        // never started, or it ran before this column; never read as 0.
+        add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN effort_default INTEGER")?;
         // #1876: the turns the stage's last attempt used (an API stage's
         // rounds, a Claude stage's `num_turns`), for every run; evals read
         // it. NULL ⇒ not reported (Codex, older rows), never read as 0.
@@ -7539,7 +7542,7 @@ impl Db {
                 id
             }
             // Create (no target) or fork (builtin target): a fresh custom pipeline.
-            _ => {
+            source => {
                 let id = Uuid::new_v4().to_string();
                 let now = Utc::now().to_rfc3339();
                 tx.execute(
@@ -7547,6 +7550,14 @@ impl Db {
                      VALUES (?1,?2,?3,0,?4,?4)",
                     params![id, name, description, now],
                 )?;
+                // The launcher follows a fork, so it keeps the crew's own
+                // "Resume after a plan limit" (#831).
+                if let Some((source, _)) = source {
+                    tx.execute(
+                        "UPDATE pipelines SET plan_auto_resume = (SELECT plan_auto_resume FROM pipelines WHERE id = ?2) WHERE id = ?1",
+                        params![id, source],
+                    )?;
+                }
                 id
             }
         };
@@ -9618,8 +9629,8 @@ impl Db {
         Ok(())
     }
 
-    /// Record whether a run stage ran at Claude Code's default effort (#1895):
-    /// a Claude Code CLI stage that set no level of its own.
+    /// Record, when an attempt starts, whether it left its effort to Claude
+    /// Code (#1895): a Claude Code CLI stage that set no level of its own.
     pub fn set_run_stage_effort_default(&self, stage_id: &str, by_default: bool) -> AppResult<()> {
         self.conn.execute(
             "UPDATE run_stages SET effort_default = ?2 WHERE id = ?1",
@@ -9628,14 +9639,16 @@ impl Db {
         Ok(())
     }
 
-    /// Whether a run stage ran at Claude Code's default effort (#1895); false
-    /// for a stage that isn't recorded so.
-    pub fn run_stage_effort_default(&self, stage_id: &str) -> AppResult<bool> {
+    /// Whether a run stage's latest attempt left its effort to Claude Code
+    /// (#1895). `None`: not recorded (it never started, it ran before this was
+    /// recorded, or there is no such stage), which isn't "its own level".
+    pub fn run_stage_effort_default(&self, stage_id: &str) -> AppResult<Option<bool>> {
         Ok(self
             .conn
-            .query_row("SELECT effort_default FROM run_stages WHERE id = ?1", params![stage_id], |r| r.get::<_, i64>(0))
+            .query_row("SELECT effort_default FROM run_stages WHERE id = ?1", params![stage_id], |r| r.get::<_, Option<i64>>(0))
             .optional()?
-            .is_some_and(|v| v != 0))
+            .flatten()
+            .map(|v| v != 0))
     }
 
     /// Tokens of the `limit` most recent stages of `role` at `effort` in

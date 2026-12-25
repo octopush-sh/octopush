@@ -135,21 +135,26 @@ pub(crate) fn managed_stage_effort(
     }
 }
 
-/// Whether a stage runs at Claude Code's default effort (#1895): a Claude
-/// Code CLI stage that set no level of its own, so the CLI's per-model default
-/// applies (or an organization's managed level, which `effort` records). Pure.
+/// Whether a stage leaves its effort to Claude Code (#1895): a Claude Code CLI
+/// stage that set no level of its own, so the CLI's per-model default applies
+/// (or the person's `CLAUDE_CODE_EFFORT_LEVEL`, or an organization's managed
+/// level, which `effort` records). Pure.
 pub(crate) fn runs_at_claude_default_effort(substrate: &str, model: &str, effort: Option<crate::providers::Effort>) -> bool {
     substrate == "cli" && effort.is_none() && cli_runner::dialect_for_model(model) == cli_runner::CliDialect::Claude
 }
 
-/// `runs_at_claude_default_effort` for the attempt a run-stage is about to
+/// [`runs_at_claude_default_effort`] for the attempt a run stage is about to
 /// make: once escalated, it runs on the escalate model (or the base) at the
-/// escalate effort (or the base effort), so that is what is judged. Pure.
-pub(crate) fn attempt_runs_at_claude_default_effort(stage: &crate::db::RunStageRow) -> bool {
+/// escalate effort (or the base effort), so that is what is judged. `recorded`
+/// is what the row says of its last attempt: after one that left its effort to
+/// Claude Code, a level in `effort` is the organization's, written there when
+/// it ran, not the stage's own. Pure.
+pub(crate) fn attempt_runs_at_claude_default_effort(stage: &crate::db::RunStageRow, recorded: Option<bool>) -> bool {
+    let own = stage.effort.filter(|_| recorded != Some(true));
     let (model, effort) = if stage.escalated {
-        (stage.escalate_model.as_deref().unwrap_or(&stage.agent_model), stage.escalate_effort.or(stage.effort))
+        (stage.escalate_model.as_deref().unwrap_or(&stage.agent_model), stage.escalate_effort.or(own))
     } else {
-        (stage.agent_model.as_str(), stage.effort)
+        (stage.agent_model.as_str(), own)
     };
     runs_at_claude_default_effort(&stage.substrate, model, effort)
 }
@@ -1424,13 +1429,12 @@ impl Orchestrator {
         };
         let cli_version = crate::agent_adapter::claude_cli_version_cached().and_then(|v| v.version);
         let base_effort = managed_stage_effort(&stage.substrate, &stage.agent_model, stage.effort, &managed_effort, cli_version.as_deref());
-        // A stage that set no level of its own (#1895) is recorded so beside
-        // that effort, so like is compared with like. Only ever set: a managed
-        // level written into `effort` below must not make a re-run read as
-        // the stage's own choice. Judged on the model and effort this attempt
-        // really runs with, escalation applied.
-        if attempt_runs_at_claude_default_effort(stage) {
-            self.db.lock().set_run_stage_effort_default(&stage.id, true)?;
+        // Whether this attempt left its effort to Claude Code (#1895), beside
+        // that effort, so like is compared with like.
+        {
+            let db = self.db.lock();
+            let recorded = db.run_stage_effort_default(&stage.id)?;
+            db.set_run_stage_effort_default(&stage.id, attempt_runs_at_claude_default_effort(stage, recorded))?;
         }
         if base_effort != stage.effort {
             self.db.lock().set_run_stage_effort(&stage.id, base_effort)?;

@@ -1,13 +1,16 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { ArrowUp, Pencil } from "lucide-react";
 import type { PipelineStage } from "../../lib/ipc";
 import { TOOLS } from "../builder/graph";
 import { iconForRole } from "../../lib/roleIcons";
 import { shortModel } from "../../lib/modelLabel";
 import { stageTitle } from "../../lib/stageMeta";
-import { crewUsesClaudeCode, effortApplies, loadClaudeCliVersion } from "../../lib/claudeCli";
+import { crewClaudeModels, effortApplies } from "../../lib/claudeCli";
 import { effectiveClaudeEffort, managedEffortBinds, managedEffortNote, useManagedClaudeEffort } from "../../lib/managedEffort";
-import { claudeDefaultEffort, claudeDefaultEffortNote, pinEffortTitle } from "../../lib/claudeDefaultEffort";
+import {
+  claudeDefaultEffort, claudeDefaultEffortNote, escalatedClaudeDefaultEffort, escalatedDefaultEffortNote, pinEffortTitle,
+  useClaudeVersionForDefaults,
+} from "../../lib/claudeDefaultEffort";
 import type { Effort, ManagedClaudeEffort } from "../../lib/ipc";
 import { ModelPicker } from "../ModelPicker";
 import { Reveal } from "../primitives/Reveal";
@@ -15,12 +18,16 @@ import { Button, IconAction } from "../controls/Button";
 import { tourId } from "../../lib/tour/ids";
 
 interface Props {
+  /** The stages as they will run (a connection's substrates applied, #1319). */
   stages: PipelineStage[];
   /** position → overridden model id (the crew override map). */
   overrides: Record<number, string>;
   onOverride: (position: number, model: string) => void;
-  /** Save `level` as the stage's own effort (#1895); absent = no pin offered. */
-  onPinEffort?: (position: number, level: Effort) => Promise<void>;
+  /** How the crew is saved, and the save of `level` as one stage's own effort
+   *  (#1895). Offered only where the saved stage itself runs at Claude Code's
+   *  default: a model picked for this run says nothing about the crew. Absent
+   *  = no pin offered. */
+  pin?: { savedStages: PipelineStage[]; save: (stage: PipelineStage, level: Effort) => Promise<void> };
 }
 
 /** The escalation-policy label for a stage running `model`: the escalate model
@@ -49,7 +56,7 @@ function stageEffort(s: PipelineStage, model: string, managed: ManagedClaudeEffo
  *  review. The pencil unfolds the crew editor (Reveal): wrapping stage cards
  *  whose ModelPicker overrides that stage in place. Progressive disclosure
  *  over a standing table (§9); nothing lost, one click away. */
-export function StageFlow({ stages, overrides, onOverride, onPinEffort }: Props) {
+export function StageFlow({ stages, overrides, onOverride, pin }: Props) {
   const sorted = [...stages].sort((a, b) => a.position - b.position);
   const [editing, setEditing] = useState(false);
   // The crew editor mounts lazily on first open, then stays mounted so later
@@ -62,15 +69,12 @@ export function StageFlow({ stages, overrides, onOverride, onPinEffort }: Props)
   const managed = useManagedClaudeEffort(hasCli);
   // The installed Claude Code, only for a crew with a Claude Code stage: its
   // default effort on 5.6 models moved (#1895).
-  const usesClaude = crewUsesClaudeCode(stages, overrides);
-  const [cliVersion, setCliVersion] = useState<string | null>(null);
-  useEffect(() => {
-    if (!usesClaude) return;
-    let alive = true;
-    void loadClaudeCliVersion().then((v) => { if (alive) setCliVersion(v?.version ?? null); });
-    return () => { alive = false; };
-  }, [usesClaude]);
+  const cliVersion = useClaudeVersionForDefaults(crewClaudeModels(stages, overrides).length > 0);
   const defaultEffort = (s: PipelineStage, model: string) => claudeDefaultEffort(s.substrate, model, s.effort, managed, cliVersion);
+  const pinFor = (position: number) => {
+    const saved = pin?.savedStages.find((s) => s.position === position);
+    return pin && saved && defaultEffort(saved, saved.agentModel) ? (level: Effort) => pin.save(saved, level) : undefined;
+  };
 
   return (
     <div>
@@ -87,6 +91,7 @@ export function StageFlow({ stages, overrides, onOverride, onPinEffort }: Props)
             const looping = s.loopTargetPosition !== null;
             const { effort, note } = stageEffort(s, model, managed);
             const byDefault = defaultEffort(s, model);
+            const escDefault = escalatedClaudeDefaultEffort(s, model, managed, cliVersion);
             return (
               <span key={s.id} className="flex items-center">
                 {i > 0 && <span className="mx-2.5 h-px w-[22px] shrink-0 bg-octo-hairline" aria-hidden="true" />}
@@ -119,9 +124,9 @@ export function StageFlow({ stages, overrides, onOverride, onPinEffort }: Props)
                 {escLabel && (
                   <span
                     className="ml-1.5 font-mono text-[10px] text-octo-mute"
-                    title={`Escalates to ${s.escalateModel ?? "higher effort"} if this stage fails`}
+                    title={`Escalates to ${s.escalateModel ?? "higher effort"} if this stage fails${escDefault ? `. ${escalatedDefaultEffortNote(escDefault)}` : ""}`}
                   >
-                    · <ArrowUp size={10} aria-hidden className="inline align-[-1px]" /> {escLabel}
+                    · <ArrowUp size={10} aria-hidden className="inline align-[-1px]" /> {escLabel}{escDefault && " · default"}
                   </span>
                 )}
                 {looping && (
@@ -159,8 +164,9 @@ export function StageFlow({ stages, overrides, onOverride, onPinEffort }: Props)
                 model={overrides[s.position] ?? s.agentModel}
                 managed={managed}
                 byDefault={defaultEffort(s, overrides[s.position] ?? s.agentModel)}
+                escalatedByDefault={escalatedClaudeDefaultEffort(s, overrides[s.position] ?? s.agentModel, managed, cliVersion)}
                 onModel={(m) => onOverride(s.position, m)}
-                onPin={onPinEffort && ((level) => onPinEffort(s.position, level))}
+                onPin={pinFor(s.position)}
               />
             ))}
           </div>
@@ -176,6 +182,7 @@ function CrewCard({
   model,
   managed,
   byDefault,
+  escalatedByDefault,
   onModel,
   onPin,
 }: {
@@ -185,6 +192,8 @@ function CrewCard({
   managed: ManagedClaudeEffort | null;
   /** The level Claude Code's default runs this stage at, when worth saying (#1895). */
   byDefault: Effort | null;
+  /** The same for its retry, when only that runs at the default. */
+  escalatedByDefault: Effort | null;
   onModel: (m: string) => void;
   onPin?: (level: Effort) => Promise<void>;
 }) {
@@ -296,6 +305,14 @@ function CrewCard({
             </Button>
           )}
         </div>
+      )}
+      {escalatedByDefault && (
+        <span
+          className="octo-fade-in text-[12px] leading-snug text-octo-mute"
+          title="Set it in the builder, under Escalate on failure"
+        >
+          {escalatedDefaultEffortNote(escalatedByDefault)}
+        </span>
       )}
     </div>
   );
