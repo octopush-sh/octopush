@@ -114,6 +114,18 @@ struct PtyBarrierEvent {
     shell: &'static str,
 }
 
+/// Event payload for `pty://barrier` — the credential blinds of a terminal
+/// of a workspace whose mission ships nothing (#1790). `state` is `blinded`:
+/// `tools`, on this Mac, find no sign-in there when they run outside the
+/// check. Sent once as its shell starts ([`PtyManager::tell_blinded`]).
+#[derive(Serialize, Clone)]
+struct PtyBlindedEvent {
+    #[serde(rename = "sessionId")]
+    session_id: String,
+    state: &'static str,
+    tools: Vec<String>,
+}
+
 /// Event payload for `pty://reattached` — emitted once when a PTY is
 /// reattached to a surviving daemon session (i.e., after an Octopush restart).
 #[derive(Serialize, Clone)]
@@ -436,6 +448,17 @@ impl PtyManager {
         }
     }
 
+    /// Tell terminal `id`'s pane (`pty://barrier`, `blinded`) which tools
+    /// find no sign-in in the shell just started with `env`, when it names
+    /// any (`ship_barrier::BLINDED_ENV`, #1790). Once per start: a pane
+    /// attached to a shell that ran on isn't told.
+    fn tell_blinded(&self, app: &impl EventSink, id: &str, env: &HashMap<String, String>) {
+        let tools: Vec<String> = env.get(crate::ship_barrier::BLINDED_ENV).into_iter().flat_map(|t| t.split_whitespace()).map(str::to_string).collect();
+        if !tools.is_empty() {
+            app.send("pty://barrier", PtyBlindedEvent { session_id: id.to_string(), state: "blinded", tools });
+        }
+    }
+
     /// A new reader generation for `id`: every reader started before it is
     /// stale from now on.
     fn next_generation(&self, id: &str) -> u64 {
@@ -496,7 +519,8 @@ impl PtyManager {
         let rx = self.client.attach(&id, 0)?;
         start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, watch, Begins::Fresh, life, Arc::clone(&self.generations), generation);
         self.active.insert(id.clone(), ());
-        app.send("pty://restarted", PtyRestartedEvent { session_id: id, cwd: here });
+        app.send("pty://restarted", PtyRestartedEvent { session_id: id.clone(), cwd: here });
+        self.tell_blinded(&app, &id, &opts.env);
         Ok(SpawnMode::Spawned { pid })
     }
 
@@ -520,7 +544,8 @@ impl PtyManager {
         let rx = client.attach(&id, 0)?;
 
         let generation = self.next_generation(&id);
-        start_reader_thread(app, id.clone(), rx, opts.on_output, watch, Begins::Fresh, life, Arc::clone(&self.generations), generation);
+        start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, watch, Begins::Fresh, life, Arc::clone(&self.generations), generation);
+        self.tell_blinded(&app, &id, &opts.env);
 
         self.active.insert(id, ());
         Ok(())
@@ -572,6 +597,7 @@ impl PtyManager {
             let rx = client.attach(&id, 0)?;
             let generation = self.next_generation(&id);
             start_reader_thread(app.clone(), id.clone(), rx, opts.on_output, watch, Begins::Fresh, life, Arc::clone(&self.generations), generation);
+            self.tell_blinded(&app, &id, &opts.env);
             SpawnMode::Spawned { pid }
         };
 
@@ -1282,6 +1308,22 @@ mod tests {
         }
     }
 
+    /// #1790: as its shell starts, a terminal's pane is told which tools on
+    /// this Mac find no sign-in there, and nothing when there is none.
+    #[test]
+    fn a_pane_is_told_which_tools_have_no_sign_in_there() {
+        let pty = PtyManager::new(DaemonClient::stub());
+        let told = |env: &[(&str, &str)]| {
+            let sink = Events::default();
+            pty.tell_blinded(&sink, "t", &env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
+            let sent = sink.0.lock().clone();
+            sent
+        };
+        let tools = serde_json::json!({ "sessionId": "t", "state": "blinded", "tools": ["podman", "cargo"] });
+        assert_eq!(told(&[(crate::ship_barrier::BLINDED_ENV, "podman cargo")]), [("pty://barrier".to_string(), tools)]);
+        assert!(told(&[("PATH", "/usr/bin")]).is_empty());
+    }
+
     /// #1913: a reattach that can't read its shell's environment doesn't
     /// wait for it. The report in the replay, split across chunks, is held
     /// and said nothing of; once a sweep reads the nonce, the pane is told
@@ -1483,7 +1525,7 @@ mod tests {
         pty.judge_proofs(sink.clone(), &running);
         let mut told = sink.0.lock().clone();
         told.sort_by_key(|v| v["sessionId"].as_str().unwrap_or_default().to_string());
-        assert_eq!(told, vec![serde_json::to_value(&fell).unwrap(), serde_json::json!({ "sessionId": "silent", "state": "unproven", "pushHeld": false, "late": false })]);
+        assert_eq!(told, vec![serde_json::to_value(&fell).unwrap(), serde_json::json!({ "sessionId": "silent", "state": "unproven", "pushHeld": false, "blinds": 0, "late": false })]);
         assert_eq!(told[0]["state"], "fell");
         assert_eq!(told[0]["missing"].as_str(), fell.missing.as_deref());
         pty.judge_proofs(sink.clone(), &running);

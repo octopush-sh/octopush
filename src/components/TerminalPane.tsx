@@ -105,8 +105,23 @@ const STILL_REFUSED = "git push is still refused; gh and the publish and deploy 
 
 /** The line a pane shows for its shell's barrier proof (`pty://barrier`,
  *  #1787), or null for none: a proven shell is quiet, unless it proves itself
- *  after the pane said it wasn't. */
+ *  after the pane said it wasn't. A sign-in setting its startup files kept
+ *  (#1790) is said beside any verdict: the barrier holds without it. */
 export function barrierLine(ev: PtyBarrierProofEvent): string | null {
+  const lines = [proofLine(ev), blindsLine(ev.blinds ?? 0)].filter((line) => line !== null);
+  return lines.length > 0 ? lines.join(" ") : null;
+}
+
+function blindsLine(blinds: number): string | null {
+  if (blinds < 1) return null;
+  const [settings, them] = blinds === 1 ? ["1 sign-in setting isn't", "it"] : [`${blinds} sign-in settings aren't`, "them"];
+  return (
+    `[${settings} held: this shell's startup files mark ${them} readonly, so cargo, glab or podman may use your sign-in ` +
+    `when they run outside Octopush's check. Take the readonly off ${them} there.]`
+  );
+}
+
+function proofLine(ev: PtyBarrierProofEvent): string | null {
   switch (ev.state) {
     case "proven":
       return ev.late ? "[process barrier proven.]" : null;
@@ -121,6 +136,18 @@ export function barrierLine(ev: PtyBarrierProofEvent): string | null {
     default:
       return null;
   }
+}
+
+/** The line a pane shows as a ship-nothing terminal's shell starts, when this
+ *  Mac has a tool that finds no sign-in there (`pty://barrier`, `blinded`,
+ *  #1790): which, and what to do. */
+export function blindedNote(tools: string[]): string {
+  const one = tools.length === 1;
+  const names = one ? tools[0] : `${tools.slice(0, -1).join(", ")} and ${tools[tools.length - 1]}`;
+  return (
+    `[${names} ${one ? "finds" : "find"} no sign-in here outside Octopush's check, such as by full path: this mission ships nothing. ` +
+    `Run ${one ? "it" : "them"} by name, and a call the check allows uses your own.]`
+  );
 }
 
 /** The line a pane shows when its terminal's shell is one the process
@@ -803,6 +830,8 @@ export function TerminalPane({
     // barrier has no wrapper for; say what still holds there, once per shell.
     // The backend reads it on the sweep's pass and sends it once per shell
     // and attachment; its name is one of the shells it knows.
+    // `blinded` (#1790): the tools on this Mac that find no sign-in in the
+    // shell that just started; sent once per start.
     // A proof (#1787): what the shell proved once its startup files ran; one
     // line when it isn't held, isn't proven, or was replaced, and when it
     // proves itself late. The line is all it does: a proof never restarts a
@@ -815,6 +844,13 @@ export function TerminalPane({
         barrierTold = true;
         markOutput();
         term.writeln(`\r\n\x1b[2;37m${barrierNote(p.shell)}\x1b[0m`);
+        return;
+      }
+      if (p.state === "blinded") {
+        const tools = p.tools.filter((tool) => /^[a-z-]+$/.test(tool));
+        if (tools.length === 0) return;
+        markOutput();
+        term.writeln(`\r\n\x1b[2;37m${blindedNote(tools)}\x1b[0m`);
         return;
       }
       if (p.state === barrierShown) return;

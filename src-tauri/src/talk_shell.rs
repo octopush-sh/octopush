@@ -1333,6 +1333,9 @@ fn apply_strict_shell(
     let output = run_line(&barrier.report_line(nonce))?;
     let held = crate::ship_barrier::BarrierReport::read(&output, nonce)
         .ok_or_else(|| "didn't report whether it holds the process barrier".to_string())?;
+    if held.blinds > 0 {
+        tracing::warn!(id, blinds = held.blinds, "a credential blind isn't held in a talk shell: its profile marks the switch readonly");
+    }
     match held.missing() {
         None => Ok(()),
         Some(why) => {
@@ -2521,7 +2524,7 @@ mod e2e {
         assert!(wait_for_socket(&sock), "daemon socket did not appear");
         fs::write(
             tmp.path().join(".bash_profile"),
-            "export NPM_TOKEN=npm_from_the_profile\nexport PATH=/usr/bin:/bin:$PATH\nexport NPM_CONFIG_USERCONFIG=\"$HOME/.npmrc-mine\"\n",
+            "export NPM_TOKEN=npm_from_the_profile\nexport PATH=/usr/bin:/bin:$PATH\nexport GLAB_CONFIG_DIR=\"$HOME/glab-mine\"\n",
         )
         .unwrap();
         let ws = TempDir::new().unwrap();
@@ -2538,13 +2541,12 @@ mod e2e {
             assert!(r.exit_code != 0 && r.output.contains("Octopush refused `git`"), "{:?}", r.output);
             let r = done(shell.run("ship", &wsp, "git --version", quick, true).unwrap());
             assert!(r.exit_code == 0 && r.output.starts_with("git version"), "{:?}", r.output);
-            // The credential blinds (#1790): npm's user config is the
-            // barrier's, and the one the profile set is kept for the shim
-            // to give back.
-            let (_, blind) = barrier.blind_pairs().into_iter().find(|(name, _)| *name == "NPM_CONFIG_USERCONFIG").unwrap();
-            let kept = "printf '%s|%s' \"${NPM_CONFIG_USERCONFIG-unset}\" \"${OCTOPUSH_SHIP_NOTHING_KEPT_NPM_CONFIG_USERCONFIG-unset}\"";
+            // The credential blinds (#1790): glab's config is the barrier's,
+            // and the one the profile set is kept for the shim to give back.
+            let (_, blind) = barrier.blind_pairs().into_iter().find(|(name, _)| *name == "GLAB_CONFIG_DIR").unwrap();
+            let kept = "printf '%s|%s' \"${GLAB_CONFIG_DIR-unset}\" \"${OCTOPUSH_SHIP_NOTHING_KEPT_GLAB_CONFIG_DIR-unset}\"";
             let r = done(shell.run("ship", &wsp, kept, quick, true).unwrap());
-            assert_eq!(r.output, format!("{blind}|{}/.npmrc-mine", tmp.path().display()));
+            assert_eq!(r.output, format!("{blind}|{}/glab-mine", tmp.path().display()));
 
             for (thread, why) in [("ask", StrictFor::of(false, crate::permissions::Mode::Ask)), ("edit", None)] {
                 shell.set_strict_for(thread, why);
