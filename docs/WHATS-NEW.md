@@ -225,6 +225,7 @@ Current anchors:
 | `routines-repo-hooks` | Settings › Routines: the first row's repo hooks line and its **Run with these** (only while a Routine's project has hooks that aren't approved) | `RepoHooksNote.tsx` via `settings/RoutinesPane.tsx` |
 | `routines-skip-hooks-changed` | Settings › Routines: the first row's "Skipped: this repo's hooks changed since you approved them." (or "…aren't approved yet."), beside its **Run with these** for the version that fire read (only while a Routine's last fire skipped on its project's unapproved hooks and they still aren't approved) | `RepoHooksNote.tsx` via `settings/RoutinesPane.tsx` |
 | `routines-upsell-cta` | Settings › Routines, Free only: the upgrade banner's "Put your crews on a schedule with Pro" | `settings/RoutinesPane.tsx` |
+| `logbook-production` | Logbook room, Pro only: the production metrics over the list (once a mission counts) | `ProductionSummary.tsx` via `LogbookRoom.tsx` |
 | `logbook-upsell-cta` | Logbook room, Free only: "Open the full logbook with Pro" | `LogbookRoom.tsx` |
 | `review-mode-tail` | Review: the window bar's status tail ("2 files changed · +2 −1"; only with changes) | `ReviewTail.tsx` |
 | `review-companion-verdict` | Review Companion: the readiness verdict ("2 files to review."), under a title naming the same state (To review · Ready to commit? · Conflicts · Working tree) | `CompanionReview.tsx` |

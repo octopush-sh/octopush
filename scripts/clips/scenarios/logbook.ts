@@ -6,7 +6,7 @@
 // and worked time as the union of activity spans.
 import type { CommandArgs } from "./types";
 import type { Run } from "../../../src/lib/ipc";
-import type { ChatMessage, ChatThread, LogbookMissionRow, LogbookSurfaceSecs, Mission, Workspace } from "../../../src/lib/types";
+import type { ChatMessage, ChatThread, LogbookMissionRow, LogbookSurfaceSecs, Mission, ProductionFigures, ProductionMetrics, Workspace } from "../../../src/lib/types";
 import { NOW } from "./shared";
 
 /** One mission and the work stamped with its id. */
@@ -107,3 +107,33 @@ export function logbookSummary(ledgers: MissionLedger[]) {
     });
   };
 }
+
+const PERIOD: ProductionFigures = {
+  missions: 16, opened: 12, shipped: 11, unmerged: 2, withoutMerge: 5, notKnown: 0,
+  leadMedianSecs: 28 * 3600, leadP90Secs: 74 * 3600,
+  shippedPriced: 10, shippedUsd: 14.3, shippedEstimatedCalls: 0,
+  unmergedPriced: 2, unmergedUsd: 1.87, unmergedEstimatedCalls: 0,
+};
+const PERIOD_BEFORE: ProductionFigures = {
+  ...PERIOD, missions: 10, opened: 9, shipped: 7, unmerged: 1, withoutMerge: 3,
+  leadMedianSecs: 41 * 3600, leadP90Secs: 98 * 3600,
+  shippedPriced: 7, shippedUsd: 13.02, unmergedPriced: 1, unmergedUsd: 0.92,
+};
+/** Too few missions for any figure: what one crew of the two shows. */
+const THIN: ProductionFigures = {
+  ...PERIOD, missions: 3, opened: 3, shipped: 2, unmerged: 0, withoutMerge: 1,
+  shippedPriced: 2, shippedUsd: 1.2, unmergedPriced: 0, unmergedUsd: 0,
+};
+
+/** The `production_metrics` handler: archived missions count there, so it
+ *  holds more than the rows `logbook_summary` lists. */
+export const productionMetrics = (a: CommandArgs): ProductionMetrics => {
+  const [now, before] = a.crewId === "bug-fix" ? [THIN, THIN] : [PERIOD, PERIOD_BEFORE];
+  return {
+    crews: [{ id: "bug-fix", name: "Bug Fix" }, { id: "feature-factory", name: "Feature Factory" }],
+    toRead: [],
+    leftOut: [],
+    current: now,
+    compared: a.previousFrom ? { now, before } : null,
+  };
+};

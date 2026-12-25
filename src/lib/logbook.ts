@@ -12,7 +12,7 @@ export function fmtHours(secs: number): string {
   return m === 0 ? `${h}h` : `${h}h ${m}m`;
 }
 
-export type PeriodKey = "7d" | "30d" | "all";
+export type PeriodKey = "7d" | "30d" | "90d" | "all";
 
 export interface Period {
   key: PeriodKey;
@@ -24,6 +24,7 @@ export interface Period {
 export const PERIODS: Period[] = [
   { key: "7d", label: "7 days", days: 7 },
   { key: "30d", label: "30 days", days: 30 },
+  { key: "90d", label: "90 days", days: 90 },
   { key: "all", label: "All time", days: null },
 ];
 
@@ -47,6 +48,13 @@ export function periodRange(key: PeriodKey, now: Date): { from: string; to: stri
   if (!period || period.days === null) return { from: EPOCH_START, to };
   const from = new Date(now.getTime() - period.days * 24 * 60 * 60 * 1000).toISOString();
   return { from, to };
+}
+
+/** Where the period before a `periodRange` starts: as long, ending where that
+ *  one begins. Null for all time, which has none before it. */
+export function previousFrom(key: PeriodKey, now: Date): string | null {
+  const days = PERIODS.find((p) => p.key === key)?.days;
+  return days ? new Date(now.getTime() - 2 * days * 24 * 60 * 60 * 1000).toISOString() : null;
 }
 
 /** Aggregate totals across a scope's mission rows. Worked seconds sum cleanly —
