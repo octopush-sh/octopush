@@ -2290,8 +2290,9 @@ function App() {
     if (sketch) {
       selectWorkspace(main.id);
       setModePerWorkspace((p) => ({ ...p, [main.id]: "talk" }));
+      if (model) useChatStore.getState().setModel(model);
       // Not awaited: the turn may run for long, and the next idea needn't wait.
-      beginSketchTalk(main.id, main.worktreePath || proj.path, promptText);
+      void beginSketchTalk(main.id, main.worktreePath || proj.path, promptText);
       return;
     }
     // Builtins exist regardless of any provider key, so resolve the flagship
@@ -2356,8 +2357,8 @@ function App() {
   // "Think it through" (#1950): the idea gets its own project, a sketch made
   // the way genesis makes one, and its Talk opens with the prompt.
   const handleSketch = useCallback(
-    (promptText: string, name: string, location = "~/Octopush") => {
-      handleGenesis(promptText, name, location, null, null, { kind: "talk" }).catch((e) =>
+    (promptText: string, name: string, model: string | null, location = "~/Octopush") => {
+      handleGenesis(promptText, name, location, model, null, { kind: "talk" }).catch((e) =>
         pushToast({ level: "error", title: "Couldn't open the sketch", body: errorText(e) }),
       );
     },

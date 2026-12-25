@@ -888,6 +888,18 @@ interface ChatState {
   seedComposer: (workspaceId: string, draft: string, opts?: { brief?: boolean }) => void;
 }
 
+const talkDeletedKey = (workspaceId: string) => `talkDeleted:${workspaceId}`;
+
+/** Whether the person ever deleted a conversation of this workspace, so an
+ *  empty Talk there is one they emptied (`lib/sketch.ts`, #1950). */
+export function talkDeletedIn(workspaceId: string): boolean {
+  try {
+    return localStorage.getItem(talkDeletedKey(workspaceId)) !== null;
+  } catch {
+    return false;
+  }
+}
+
 /** A turn parked on a turn-limit card outlives a webview reload; when a
  *  thread opens, ask the backend what still waits and show it again. */
 async function rehydrateCaps(workspaceId: string, threadId: string): Promise<void> {
@@ -1708,7 +1720,9 @@ export const useChatStore = create<ChatState>((set, get) => {
 
       // Guarantee a real thread BEFORE persisting, so a fast first-send during
       // the loadHistory race can never orphan the turn under thread_id="".
-      const threadId = await get().ensureThread(workspaceId);
+      // A load that fails, this one's or the canvas's it waited for, leaves
+      // none: the caller gets its draft back rather than an error.
+      const threadId = await get().ensureThread(workspaceId).catch(() => "");
       if (!threadId) {
         set((s) => ({
           errorByWs: { ...s.errorByWs, [workspaceId]: "Could not start a conversation." },
@@ -2409,6 +2423,11 @@ export const useChatStore = create<ChatState>((set, get) => {
     deleteThread: async (workspaceId, threadId) => {
       const wasActive = get().activeThreadByWs[workspaceId] === threadId;
       await ipc.deleteChatThread(threadId);
+      try {
+        localStorage.setItem(talkDeletedKey(workspaceId), "1");
+      } catch {
+        /* storage blocked: a sketch may offer its first words again */
+      }
       // Remove inside a functional update so interleaved deletes don't resurrect
       // a row from a stale snapshot. Also drop any pending approval card for the
       // deleted thread (the backend cancels its parked turn).

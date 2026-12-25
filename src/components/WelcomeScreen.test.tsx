@@ -163,7 +163,7 @@ describe("WelcomeScreen — prompt genesis", () => {
     fireEvent.click(screen.getByRole("radio", { name: "Think it through" }));
     fireEvent.change(screen.getByLabelText("What do you want to think through"), { target: { value: "a habit tracker idea" } });
     fireEvent.click(screen.getByRole("button", { name: "Think it through" }));
-    await waitFor(() => expect(onSketch).toHaveBeenCalledWith("a habit tracker idea", "habit-tracker-idea"));
+    await waitFor(() => expect(onSketch).toHaveBeenCalledWith("a habit tracker idea", "habit-tracker-idea", null));
   });
 });
 

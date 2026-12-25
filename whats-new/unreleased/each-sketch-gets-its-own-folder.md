@@ -16,4 +16,4 @@ steps:
     caption: The idea's own folder in ~/Octopush. Change the name if you like.
     action: none
 ---
-**Think it through** now makes a git project in `~/Octopush` for each idea, so the next one never starts on top of the last one's files. The rail labels it **Sketch**. Commands Talk runs there can write only inside that folder. Your Sketchbook stays where it is, with everything in it.
+**Think it through** now makes a git project in `~/Octopush` for each idea, so the next one never starts on top of the last one's files. The rail labels it **Sketch**, and what Talk runs there can write only inside that folder. Your Sketchbook stays where it is, with everything in it.

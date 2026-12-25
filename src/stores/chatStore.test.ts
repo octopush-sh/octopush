@@ -744,6 +744,19 @@ describe("chatStore — conversation threads (P5)", () => {
     expect(onRefused).not.toHaveBeenCalled();
   });
 
+  it("a send whose conversation can't be loaded gives its draft back, whichever load failed", async () => {
+    for (const canvasFirst of [true, false]) {
+      (ipc.listChatThreads as ReturnType<typeof vi.fn>).mockRejectedValueOnce("other: database is locked");
+      const canvas = canvasFirst ? useChatStore.getState().loadHistory("ws-1").catch(() => {}) : null;
+      const onRefused = vi.fn();
+      expect(await useChatStore.getState().send("ws-1", "/tmp", "a draft", undefined, { onRefused })).toBe(false);
+      await canvas;
+      expect(onRefused).toHaveBeenCalledTimes(1);
+      expect(useChatStore.getState().errorByWs["ws-1"]).toBe("Could not start a conversation.");
+    }
+    expect(ipc.sendChatMessage).not.toHaveBeenCalled();
+  });
+
   it("newThread prepends, activates, and clears the view", async () => {
     useChatStore.setState({
       messagesByWs: { "ws-1": [{ id: 9 } as never] },

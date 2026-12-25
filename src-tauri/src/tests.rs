@@ -21244,33 +21244,27 @@ mod mission_tests {
     }
 
     #[test]
-    fn resolve_free_project_dir_suffixes_only_on_nonempty_collision() {
+    fn claim_project_dir_suffixes_only_on_nonempty_collision() {
         // Prompt genesis derives names from prompts, so collisions are real; we
         // must never `git init` over someone's non-empty dir.
         let tmp = tempfile::tempdir().unwrap();
-        let base = tmp.path();
-        // Fresh name → used as-is.
-        let (p, n) = crate::commands::resolve_free_project_dir(base, "app", |_| false).unwrap();
-        assert_eq!(n, "app");
-        assert_eq!(p, base.join("app"));
-        // A NON-empty dir at base/app → next call suffixes -2.
-        std::fs::create_dir_all(base.join("app")).unwrap();
-        std::fs::write(base.join("app").join("f"), "x").unwrap();
-        let (p2, n2) = crate::commands::resolve_free_project_dir(base, "app", |_| false).unwrap();
-        assert_eq!(n2, "app-2");
-        assert_eq!(p2, base.join("app-2"));
+        let base = tmp.path().join("Octopush");
+        let claim = |name: &str| crate::commands::claim_project_dir(&base, name, |_| false);
+        // Fresh name → made as-is, its container too.
+        assert_eq!(claim("app").unwrap(), (base.join("app"), "app".to_string(), true));
+        // A NON-empty dir (a claimed one is, by its `.git`) → next call suffixes.
+        std::fs::create_dir_all(base.join("app-2")).unwrap();
+        std::fs::write(base.join("app-2").join("f"), "x").unwrap();
+        std::fs::write(base.join("app-3"), "a file").unwrap();
+        assert_eq!(claim("app").unwrap(), (base.join("app-4"), "app-4".to_string(), true));
         // An EMPTY existing dir is adopted, not suffixed.
         std::fs::create_dir_all(base.join("empty")).unwrap();
-        let (_, n3) = crate::commands::resolve_free_project_dir(base, "empty", |_| false).unwrap();
-        assert_eq!(n3, "empty");
+        assert_eq!(claim("empty").unwrap(), (base.join("empty"), "empty".to_string(), false));
         // Names that aren't a single safe component are REJECTED (an editable
         // field feeds this — empty/`..`/separator/absolute would escape the box
         // or git-init the container itself).
         for bad in ["", "   ", ".", "..", "a/b", "/etc/evil", "..\\x"] {
-            assert!(
-                crate::commands::resolve_free_project_dir(base, bad, |_| false).is_err(),
-                "expected '{bad}' to be rejected"
-            );
+            assert!(claim(bad).is_err(), "expected '{bad}' to be rejected");
         }
     }
 
@@ -21339,6 +21333,39 @@ mod mission_tests {
         assert!(db.list_closed_projects().unwrap()[0].8, "a closed one comes back as a sketch");
     }
 
+    /// Creations that reach one name at once get a folder each, whether it is
+    /// new or there already, empty.
+    #[test]
+    fn two_creations_at_once_never_share_a_folder() {
+        let (file, tmp) = (NamedTempFile::new().unwrap(), tempfile::tempdir().unwrap());
+        for round in 0..300 {
+            let base = tmp.path().join(round.to_string());
+            std::fs::create_dir_all(if round % 2 == 0 { base.join("idea") } else { base.clone() }).unwrap();
+            let start = std::sync::Barrier::new(8);
+            let claimed: std::collections::HashSet<_> = std::thread::scope(|s| {
+                let claim = || {
+                    start.wait();
+                    crate::commands::claim_project_dir(&base, "idea", |_| false).unwrap().0
+                };
+                let all: Vec<_> = (0..8).map(|_| s.spawn(claim)).collect();
+                all.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            assert_eq!(claimed.len(), 8, "round {round}");
+        }
+        // Whole projects too: neither fails, and both are repositories.
+        let db = Mutex::new(Db::open(file.path()).unwrap());
+        let start = std::sync::Barrier::new(2);
+        let base = tmp.path().join("Octopush");
+        let make = || {
+            start.wait();
+            sketch_at(&db, &base, "idea", "x").map(|p| p.path).map_err(|e| e.to_string())
+        };
+        let mut paths = std::thread::scope(|s| [s.spawn(make), s.spawn(make)].map(|t| t.join().unwrap().unwrap()));
+        paths.sort();
+        assert_eq!(paths, ["idea", "idea-2"].map(|n| base.join(n).to_string_lossy().into_owned()));
+        assert!(paths.iter().all(|p| git2::Repository::open(p).unwrap().head().is_ok()));
+    }
+
     #[test]
     fn a_folder_a_project_still_names_is_taken_though_it_is_gone() {
         // The person deleted a sketch's folder by hand: its row would refuse a
@@ -21349,6 +21376,11 @@ mod mission_tests {
         std::fs::remove_dir_all(&first.path).unwrap();
         assert_eq!(sketch_at(&db, tmp.path(), "idea", "x").unwrap().name, "idea-2");
         assert!(!std::path::Path::new(&first.path).exists());
+        // Nor under another spelling a Mac reads as the same folder, closed or not.
+        db.lock().close_project(&first.id).unwrap();
+        assert_eq!(sketch_at(&db, tmp.path(), "Idea", "x").unwrap().name, "Idea-3");
+        sketch_at(&db, tmp.path(), "caf\u{e9}", "x").map(|p| std::fs::remove_dir_all(p.path)).unwrap().unwrap();
+        assert_eq!(sketch_at(&db, tmp.path(), "Cafe\u{301}", "x").unwrap().name, "Cafe\u{301}-2");
     }
 
     #[test]
@@ -21393,14 +21425,18 @@ mod mission_tests {
             crate::commands::take_back_project_dir(&at, &seeds, true);
             assert!(!at.exists(), "{seed}");
         }
-        // A file of the person's, or a seed they changed, keeps all of it.
+        // A file of the person's, or a seed they changed, stays, alone.
         for (file, content) in [("notes.md", "mine"), ("data/mine.csv", "mine"), ("data/a.csv", "2")] {
             let (_tmp, at) = folder("shared");
             std::fs::write(at.join(file), content).unwrap();
             crate::commands::take_back_project_dir(&at, &seeds, true);
             assert_eq!(std::fs::read_to_string(at.join(file)).unwrap(), content);
-            assert!(crate::git_ops::is_git_repo(&at), "{file}");
+            assert_eq!(names_in(&at), [file.split('/').next().unwrap()], "{file}");
         }
+        // An empty folder that was there before stays, empty.
+        let (_tmp, at) = folder("adopted");
+        crate::commands::take_back_project_dir(&at, &seeds, false);
+        assert_eq!(names_in(&at), Vec::<String>::new());
     }
 
     #[test]
@@ -21416,7 +21452,7 @@ mod mission_tests {
         let as_root = std::fs::write(closed.join("probe"), "").is_ok();
         for base in [Some(&gone), (!as_root).then_some(&closed)].into_iter().flatten() {
             let err = sketch_at(&db, base, "idea", "x").err().unwrap().to_string();
-            assert!(err.contains("Couldn't make the folder") && err.contains("idea"), "{err}");
+            assert!(err.contains(&format!("Couldn't make the folder {}", base.display())), "{err}");
         }
         assert!(db.lock().list_projects().unwrap().is_empty());
         std::fs::set_permissions(&closed, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();

@@ -61,7 +61,11 @@ fn default_talk_system_prompt(workspace_path: &str, sandboxed: bool) -> String {
         "run_command runs each command in its own sandboxed shell, which starts at \
          the project root: a `cd` or env export does NOT carry over to the next \
          command, so write `cd sub && \u{2026}` in the command that needs it. A write \
-         outside the project is refused. The shell"
+         outside the project is refused. The project is already a git repository: \
+         its git config, remotes and hooks can't be changed from here, and no other \
+         repository can be made inside it, so don't run `git init`, `git remote add` \
+         or `git config`, nor clone a starter into it: say what the user should run \
+         instead. The shell"
     } else {
         "run_command executes in a persistent shell SHARED with the user \u{2014} a \
          `cd` or env export (yours or theirs) carries over to later commands. It"
@@ -7311,7 +7315,7 @@ impl ChatEngine {
         let mut tools = build_llm_tools();
         // Talk's director may keep a command running (#1160); sub-agents and
         // Direct stages keep the shared `run_command`, which waits.
-        crate::talk_procs::director_command_tool(&mut tools);
+        crate::talk_procs::director_command_tool(&mut tools, sandbox_roots.is_some());
 
         // ── Skills invoked by this message ───────────────────────
         // A message names the skills it wants as `/name` tokens (several,
@@ -10287,8 +10291,14 @@ mod tests {
         let (shared, own) = (default_talk_system_prompt("/w", false), default_talk_system_prompt("/w", true));
         assert!(shared.contains("a persistent shell SHARED with the user") && shared.contains("carries over to later commands. It is NON-interactive"), "{shared}");
         assert!(!own.contains("persistent") && own.contains("does NOT carry over") && own.contains("The shell is NON-interactive"), "{own}");
-        // The turn passes its mission's own sandbox, the one that decides the shell.
-        assert!(include_str!("chat_engine.rs").contains("&request.workspace_path,\n            sandbox_roots.is_some(),\n"));
+        for claim in ["already a git repository", "remotes and hooks can't be changed", "`git init`, `git remote add` or `git config`, nor clone a starter into it"] {
+            assert!(own.contains(claim) && !shared.contains(claim), "{claim}: {own}");
+        }
+        // The turn passes its mission's own sandbox, the one that decides the
+        // shell, to both texts it sends.
+        let engine = include_str!("chat_engine.rs");
+        assert!(engine.contains("&request.workspace_path,\n            sandbox_roots.is_some(),\n"));
+        assert!(engine.contains("director_command_tool(&mut tools, sandbox_roots.is_some());\n"));
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("sub")).unwrap();
         for (command, at_root) in [("cd sub && pwd", false), ("pwd", true)] {

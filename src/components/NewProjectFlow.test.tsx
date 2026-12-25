@@ -162,10 +162,10 @@ describe("NewProjectFlow — Step I (type selection)", () => {
     fireEvent.change(screen.getByLabelText("What do you want to think through"), { target: { value: "a habit tracker" } });
     const start = () => fireEvent.click(screen.getByRole("button", { name: "Think it through" }));
     start();
-    await waitFor(() => expect(onSketch).toHaveBeenLastCalledWith("a habit tracker", "habit-tracker", "~/Octopush"));
+    await waitFor(() => expect(onSketch).toHaveBeenLastCalledWith("a habit tracker", "habit-tracker", null, "~/Octopush"));
     fireEvent.change(screen.getByPlaceholderText("~/Octopush"), { target: { value: " ~/Ideas " } });
     start();
-    await waitFor(() => expect(onSketch).toHaveBeenLastCalledWith("a habit tracker", "habit-tracker", "~/Ideas"));
+    await waitFor(() => expect(onSketch).toHaveBeenLastCalledWith("a habit tracker", "habit-tracker", null, "~/Ideas"));
   });
 
   it("the 'From a prompt' card is selectable and opens the genesis step", async () => {

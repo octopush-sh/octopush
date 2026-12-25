@@ -19,7 +19,7 @@ interface Props {
   onGenesis: (prompt: string, name: string, model: string | null, template: TemplateChoice | null, start: GenesisStart) => void;
   /** "Think it through": a sketch, a project of its own by this name whose
    *  Talk opens with the prompt (#1950). No build yet. */
-  onSketch: (prompt: string, name: string) => void;
+  onSketch: (prompt: string, name: string, model: string | null) => void;
 }
 
 export function WelcomeScreen({ onNewProject, onGenesis, onSketch }: Props) {

@@ -67,7 +67,13 @@ describe("a sketch's line (#1950)", () => {
     expect(labels).toHaveLength(1);
     expect(labels[0]).toHaveClass("octo-label");
     expect(labels[0].className).not.toMatch(/brass/);
-    expect(labels[0].closest("button")).toBe(screen.getByRole("button", { name: /habit-tracker/, expanded: true }));
+    const line = screen.getByRole("button", { name: /habit-tracker.*Sketch/, expanded: true });
+    expect(labels[0].closest("button")).toBe(line);
+    // Folded, it leaves its place to the counts.
+    expect(labels[0]).toHaveClass("opacity-100");
+    fireEvent.click(line);
+    expect(labels[0]).toHaveClass("max-w-0", "opacity-0");
+    expect(labels[0]).toHaveAttribute("aria-hidden", "true");
   });
 });
 

@@ -29,7 +29,7 @@ interface Props {
     start: GenesisStart,
   ) => void;
   /** "Think it through" from the wizard: a sketch at this location (#1950). */
-  onSketch: (prompt: string, name: string, location: string) => void;
+  onSketch: (prompt: string, name: string, model: string | null, location: string) => void;
 }
 
 type ProjectType = "empty" | "clone" | "genesis" | "open";
@@ -674,7 +674,7 @@ export function NewProjectFlow({ onBack, onGenesis, onSketch }: Props) {
                     onSubmit={(prompt, name, model, template, start) =>
                       onGenesis(prompt, name, genesisLocation.trim() || "~/Octopush", model, template, start)
                     }
-                    onSketch={(prompt, name) => onSketch(prompt, name, genesisLocation.trim() || "~/Octopush")}
+                    onSketch={(prompt, name, model) => onSketch(prompt, name, model, genesisLocation.trim() || "~/Octopush")}
                   />
                   <Field label="Location">
                     <input

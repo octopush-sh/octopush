@@ -146,9 +146,10 @@ interface Props {
     start: GenesisStart,
   ) => void;
   /** "Think it through": talk this prompt over in a project of its own, a
-   *  sketch by this name (#1950), instead of building. Omit to leave that
-   *  mode out. */
-  onSketch?: (prompt: string, name: string) => void;
+   *  sketch by this name (#1950), instead of building, on the model picked in
+   *  **Runs on** or the connection's one model (null: Talk's own). Omit to
+   *  leave that mode out. */
+  onSketch?: (prompt: string, name: string, model: string | null) => void;
   /** Icon actions on the desk's bar, before the CTA (`GENESIS_ICON_BUTTON_CLASS`):
    *  the host's own routes, such as opening a folder. */
   actions?: ReactNode;
@@ -452,7 +453,7 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, actions = n
       setSketchNote(true);
       return;
     }
-    onSketch(prompt.trim(), effectiveName);
+    onSketch(prompt.trim(), effectiveName, model ?? current.model);
   }
 
   /** The facts for the promise `k` (#1318, spec moment 4). The six-line

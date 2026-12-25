@@ -2947,6 +2947,13 @@ impl Db {
         Ok(())
     }
 
+    /// Every project's folder, closed ones too.
+    pub fn project_paths(&self) -> AppResult<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT path FROM projects")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     pub fn list_projects(
         &self,
     ) -> AppResult<Vec<ProjectListRow>> {

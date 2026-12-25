@@ -219,7 +219,7 @@ describe("GenesisPrompt connect panel (#1319)", () => {
     fireEvent.change(brief(), { target: { value: "a habit tracker" } });
     fireEvent.click(screen.getByRole("button", { name: "Think it through" }));
     await act(async () => answer(keyActive()));
-    await waitFor(() => expect(onSketch).toHaveBeenCalledWith("a habit tracker", "habit-tracker"));
+    await waitFor(() => expect(onSketch).toHaveBeenCalledWith("a habit tracker", "habit-tracker", null));
   });
 
   it("a key Octopush already holds: no panel, the Runs on fact with the connection and the model picker", async () => {
@@ -711,17 +711,17 @@ describe("GenesisPrompt desk (#1341)", () => {
     expect(screen.getByLabelText("Project name")).toHaveValue("habit-tracker");
     expect(onSketch).not.toHaveBeenCalled();
     fireEvent.click(cta);
-    await waitFor(() => expect(onSketch).toHaveBeenLastCalledWith("a habit tracker", "habit-tracker"));
+    await waitFor(() => expect(onSketch).toHaveBeenLastCalledWith("a habit tracker", "habit-tracker", null));
     // A name of the user's wins; cleared, the derived one is back; words no
     // slug comes from still get a folder name.
     fireEvent.change(screen.getByLabelText("Project name"), { target: { value: "h\u00e1bitos" } });
     fireEvent.click(cta);
-    await waitFor(() => expect(onSketch).toHaveBeenLastCalledWith("a habit tracker", "h\u00e1bitos"));
+    await waitFor(() => expect(onSketch).toHaveBeenLastCalledWith("a habit tracker", "h\u00e1bitos", null));
     fireEvent.change(screen.getByLabelText("Project name"), { target: { value: "" } });
     for (const words of ["\u00bf\u00a1\u2026!?", "\u00e1\u00e9 \u00f1"]) {
       fireEvent.change(brief(), { target: { value: words } });
       fireEvent.click(cta);
-      await waitFor(() => expect(onSketch).toHaveBeenLastCalledWith(words, "new-project"));
+      await waitFor(() => expect(onSketch).toHaveBeenLastCalledWith(words, "new-project", null));
     }
     expect(onSubmit).not.toHaveBeenCalled();
     unmount();

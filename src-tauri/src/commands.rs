@@ -864,7 +864,7 @@ pub(crate) fn create_project_at(
     // empty/relative base would make `Path::join` yield a RELATIVE project path —
     // scaffolded against the process cwd and persisted as a relative string that
     // resolves differently next launch. Reject it at the source (mirrors the
-    // name guard in resolve_free_project_dir).
+    // name guard in claim_project_dir).
     if path.trim().is_empty() || base.is_relative() {
         return Err(crate::error::AppError::Other(format!(
             "'{path}' is not a valid project location — an absolute path is required"
@@ -875,17 +875,15 @@ pub(crate) fn create_project_at(
     // adopted). Prompt genesis derives the name from a prompt, so collisions are
     // real (two "task tracker" ideas → two projects, not one clobbered). A
     // folder a project of Octopush's still names counts as taken though it is
-    // gone from the disk: its row would refuse this one.
-    let known = |p: &std::path::Path| db.lock().get_project_by_path(&p.to_string_lossy()).is_ok_and(|row| row.is_some());
-    let (full_path, name) = resolve_free_project_dir(base, name, known)?;
-    // Whether this call makes the folder, so one that fails takes back only
-    // what it made.
-    let made_folder = std::fs::symlink_metadata(&full_path).is_err();
+    // gone from the disk, however its case is written: on a Mac `idea` would be
+    // that project's `Idea`, and deleting one would take the other's files.
+    let known: std::collections::HashSet<String> = db.lock().project_paths()?.iter().map(|p| crate::name_fold::fold(p)).collect();
+    let (full_path, name, made_folder) =
+        claim_project_dir(base, name, |p| known.contains(&crate::name_fold::fold(&p.to_string_lossy())))?;
     let id = uuid::Uuid::new_v4().to_string();
     let full_path_str = full_path.to_string_lossy().to_string();
     let seeds = plan.map_or(&[][..], |p| p.files.as_slice());
     let make = || -> AppResult<()> {
-        std::fs::create_dir_all(&full_path).map_err(|e| AppError::Other(format!("Couldn't make the folder {full_path_str}: {e}")))?;
         crate::git_ops::init_repo(&full_path)?;
         // A template's seed files (the data script's sample data) are part of
         // the baseline.
@@ -899,8 +897,7 @@ pub(crate) fn create_project_at(
         // prompt-born project that can't be sandboxed is never stored.
         insert_new_project_from(&db.lock(), &id, &name, &full_path_str, task.as_deref(), plan, sketch)
     };
-    // When any of it fails (a full disk, a folder that can't be written, a
-    // row refused), nothing is kept.
+    // When any of it fails (a full disk, a row refused), nothing is kept.
     if let Err(e) = make() {
         take_back_project_dir(&full_path, seeds, made_folder);
         return Err(e);
@@ -908,39 +905,23 @@ pub(crate) fn create_project_at(
     Ok(ProjectInfo { id, name, path: full_path_str, jira_project_key: None, pinned: false, tint: None, group_id: None, sketch })
 }
 
-/// Undo what a creation that failed left in the folder at `path`: its `.git`
-/// and `seeds`, then the folder itself when the creation made it
-/// (`made_folder`; otherwise it was empty). With anything else in it, or a
-/// seed changed since (one a full disk cut short isn't), someone is using the
-/// folder and nothing is touched. No recursive delete reaches past `.git`, so
-/// a file saved there meanwhile stays.
+/// Undo what a creation that failed wrote in the folder it claimed: `seeds`
+/// as it wrote them (whole, or cut short by a full disk), `.git`, and the
+/// folder when the creation made it. Each folder goes only once empty, so a
+/// file anyone else saved there stays, and so does a seed changed since.
 pub(crate) fn take_back_project_dir(path: &std::path::Path, seeds: &[crate::project_template::SeedFile], made_folder: bool) {
-    let mut files = Vec::new();
-    let mut dirs = Vec::new();
-    let mut open = vec![path.to_path_buf()];
-    while let Some(dir) = open.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { return };
-        for entry in entries {
-            let Ok(entry) = entry else { return };
-            let at = entry.path();
-            match entry.file_type() {
-                Ok(_) if at == path.join(".git") => {}
-                Ok(t) if t.is_dir() => open.push(at),
-                Ok(t) if t.is_file() && seeds.iter().any(|s| at == path.join(&s.path) && std::fs::read(&at).is_ok_and(|b| s.content.as_bytes().starts_with(&b))) => {
-                    files.push(at);
-                }
-                _ => return,
-            }
+    for seed in seeds {
+        let at = path.join(&seed.path);
+        if std::fs::read(&at).is_ok_and(|b| seed.content.as_bytes().starts_with(&b)) {
+            let _ = std::fs::remove_file(&at);
         }
-        dirs.push(dir);
+        for dir in std::path::Path::new(&seed.path).ancestors().skip(1).filter(|d| !d.as_os_str().is_empty()) {
+            let _ = std::fs::remove_dir(path.join(dir));
+        }
     }
     let _ = std::fs::remove_dir_all(path.join(".git"));
-    for file in files {
-        let _ = std::fs::remove_file(file);
-    }
-    // Deepest first: a folder is listed before what is in it.
-    for dir in dirs.iter().rev().filter(|d| made_folder || d.as_path() != path) {
-        let _ = std::fs::remove_dir(dir);
+    if made_folder {
+        let _ = std::fs::remove_dir(path);
     }
 }
 
@@ -987,15 +968,17 @@ pub async fn claim_genesis_rename(
         .map(|(project_id, prompt)| GenesisRenameCandidate { project_id, prompt }))
 }
 
-/// Resolve a free project directory under `base` for `name`, suffixing `-2`,
-/// `-3`, … only when the target exists AND is non-empty. Returns the chosen path
-/// and the (possibly suffixed) name. An empty existing dir is reused as-is.
-/// A path `known` names is never free.
-pub(crate) fn resolve_free_project_dir(
+/// Claim a free project folder under `base` for `name`, suffixing `-2`, `-3`,
+/// … past one with anything in it and past a path `known` names. Returns the
+/// folder, its (possibly suffixed) name and whether this call made it: an
+/// empty one is adopted. The claim is making its `.git`, which only one of two
+/// creations that reach the same folder at once can do; the other goes on.
+pub(crate) fn claim_project_dir(
     base: &std::path::Path,
     name: &str,
     known: impl Fn(&std::path::Path) -> bool,
-) -> AppResult<(std::path::PathBuf, String)> {
+) -> AppResult<(std::path::PathBuf, String, bool)> {
+    use std::io::ErrorKind::AlreadyExists;
     // The name must be ONE safe path component. An editable field feeds this, so
     // an absolute path, a `..`, a separator, or an empty string would escape the
     // `~/Octopush` sandbox (`Path::join` replaces the base on an absolute arg and
@@ -1011,25 +994,34 @@ pub(crate) fn resolve_free_project_dir(
             "'{name}' is not a valid project name"
         )));
     }
-    let is_free = |p: &std::path::Path| -> bool {
-        if known(p) {
-            return false;
+    let failed = |dir: &std::path::Path, e: std::io::Error| AppError::Other(format!("Couldn't make the folder {}: {e}", dir.display()));
+    std::fs::create_dir_all(base).map_err(|e| failed(base, e))?;
+    for n in 1..1000 {
+        let candidate = if n == 1 { name.to_string() } else { format!("{name}-{n}") };
+        let dir = base.join(&candidate);
+        if known(&dir) {
+            continue;
         }
-        match std::fs::read_dir(p) {
-            Ok(mut entries) => entries.next().is_none(), // exists + empty → adopt
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true, // doesn't exist → create
-            Err(_) => false, // exists as a file / unreadable → not usable, suffix past it
-        }
-    };
-    let first = base.join(name);
-    if is_free(&first) {
-        return Ok((first, name.to_string()));
-    }
-    for n in 2..1000 {
-        let candidate_name = format!("{name}-{n}");
-        let candidate = base.join(&candidate_name);
-        if is_free(&candidate) {
-            return Ok((candidate, candidate_name));
+        let made = match std::fs::create_dir(&dir) {
+            Ok(()) => true,
+            Err(e) if e.kind() == AlreadyExists => {
+                // A file, a folder in use, or one that can't be read: suffix past it.
+                if !std::fs::read_dir(&dir).is_ok_and(|mut entries| entries.next().is_none()) {
+                    continue;
+                }
+                false
+            }
+            Err(e) => return Err(failed(&dir, e)),
+        };
+        match std::fs::create_dir(dir.join(".git")) {
+            Ok(()) => return Ok((dir, candidate, made)),
+            Err(e) if e.kind() == AlreadyExists => {}
+            Err(e) => {
+                if made {
+                    let _ = std::fs::remove_dir(&dir);
+                }
+                return Err(failed(&dir, e));
+            }
         }
     }
     Err(crate::error::AppError::Other(format!(
