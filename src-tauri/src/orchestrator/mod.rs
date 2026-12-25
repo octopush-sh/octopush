@@ -1202,6 +1202,16 @@ impl Orchestrator {
         {
             return Ok(false);
         }
+        // The gateway answered 401 because Claude Code 2.1.353+ no longer
+        // sends the token as x-api-key (#1819): a stronger model sends the
+        // same headers.
+        if fresh
+            .error
+            .as_deref()
+            .is_some_and(crate::orchestrator::cli_runner::is_gateway_key_refused)
+        {
+            return Ok(false);
+        }
         // A skill or command in the prompt couldn't build its prompt (#1669):
         // a stronger model gets the same prompt, which can never build.
         if fresh
