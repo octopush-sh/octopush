@@ -6,12 +6,14 @@ import { Button } from "./controls/Button";
 import { SEGMENT_TRAY, segmentClass } from "./controls/SegmentedControl";
 import { OctoMark } from "./icons/OctoMark";
 import { MidTruncate } from "./primitives/MidTruncate";
+import { ProductionSummary } from "./ProductionSummary";
 import { StatusLine } from "./StatusLine";
 import { errorText, reportTime, statusReport } from "../lib/statusReport";
 import { ipc } from "../lib/ipc";
 import { isUpgradeRequired } from "../lib/upgradeError";
 import { useUpgradeStore } from "../stores/upgradeStore";
 import { useEntitlementStore } from "../stores/entitlementStore";
+import { useProductionMetrics } from "../hooks/useProductionMetrics";
 import { copyToClipboard } from "../lib/clipboard";
 import { INTENT_ICON } from "../lib/missionIntent";
 import { formatUsd } from "../lib/cost";
@@ -91,6 +93,11 @@ export function LogbookRoom({ open, onClose, project }: Props) {
     };
   }, [open, entitled, effScope, period, project?.id, showUpgrade]);
 
+  // The production metrics (#1869), read beside the rows: when theirs fails,
+  // the list still shows.
+  const projectId = effScope === "project" ? (project?.id ?? null) : null;
+  const { shown: production, crew, setCrew, read } = useProductionMetrics(open && entitled, projectId, period, showUpgrade);
+
   const totals = useMemo(() => logbookTotals(rows ?? []), [rows]);
   const sorted = useMemo(
     () => [...(rows ?? [])].sort((a, b) => b.costUsd - a.costUsd),
@@ -108,6 +115,9 @@ export function LogbookRoom({ open, onClose, project }: Props) {
   if (!open) return null;
 
   const hasRows = !!rows && rows.length > 0;
+  const figures = production?.metrics;
+  const counted = [figures?.current, figures?.compared?.before].some((f) => !!f && f.missions > 0);
+  const hasProduction = !!production?.error || !!crew || (!!figures && (hasRows || counted));
 
   return (
     <OverlayRoom onClose={onClose} ariaLabel="Logbook">
@@ -132,7 +142,10 @@ export function LogbookRoom({ open, onClose, project }: Props) {
                 { key: "global", label: "All missions" },
               ]}
               value={scope}
-              onChange={(k) => setScope(k as Scope)}
+              onChange={(k) => {
+                setScope(k as Scope);
+                setCrew("");
+              }}
             />
           </span>
         )}
@@ -182,7 +195,7 @@ export function LogbookRoom({ open, onClose, project }: Props) {
       <div className="flex-1 overflow-y-auto px-6 pb-8">
         {!entitled ? (
           <Upsell onUpgrade={() => showUpgrade({ feature: LOGBOOK_FEATURE, used: 0, limit: 0 })} />
-        ) : loading && !hasRows ? (
+        ) : (loading && !hasRows) || !production ? (
           <div
             role="status"
             aria-busy="true"
@@ -201,7 +214,7 @@ export function LogbookRoom({ open, onClose, project }: Props) {
             box="octo-fade-in mt-10 justify-center"
             className="text-[13px] leading-[1.5] text-octo-sage"
           />
-        ) : !hasRows ? (
+        ) : !hasRows && !hasProduction ? (
           <div className="mt-16 flex flex-col items-center gap-2 octo-fade-in">
             <OctoMark size={40} />
             <p className="mt-2 font-serif text-[24px] text-octo-ivory">Nothing logged yet.</p>
@@ -212,7 +225,24 @@ export function LogbookRoom({ open, onClose, project }: Props) {
             </p>
           </div>
         ) : (
-          <LogbookTable rows={sorted} />
+          <>
+            {hasProduction && (
+              <ProductionSummary
+                metrics={production.metrics}
+                error={production.error}
+                crews={production.crews}
+                crew={crew}
+                onCrew={setCrew}
+                read={read}
+                period={PERIODS.find((p) => p.key === period)?.label ?? ""}
+              />
+            )}
+            {hasRows ? (
+              <LogbookTable rows={sorted} />
+            ) : (
+              <p className="mt-6 text-[13px] text-octo-sage">No open missions to list.</p>
+            )}
+          </>
         )}
       </div>
     </OverlayRoom>

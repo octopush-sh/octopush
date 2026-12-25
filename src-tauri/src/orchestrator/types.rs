@@ -426,6 +426,12 @@ pub struct CliOutcomeMeta {
     /// collapsed. The runner journals each; the drive records the total so
     /// the stage reads "N tool calls refused".
     pub refused_calls: Vec<crate::orchestrator::cli_runner::RefusedCall>,
+    /// The turns this attempt used, as its substrate reports them: an API
+    /// stage's rounds (its own provider responses), a Claude stage's
+    /// `num_turns`. `None` when nothing reported a count (Codex, a Claude run
+    /// with no `result` event), never `Some(0)` in its place. The drive
+    /// records it on the stage (`run_stages.turns`); evals read it later.
+    pub turns: Option<u32>,
     /// An API stage's inference geography, for its ledger row
     /// (`runner::api_stage_booking`): the geo every request reported, so the
     /// re-pricer applies its multiplier once a model with no price gets one,

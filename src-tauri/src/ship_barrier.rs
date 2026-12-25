@@ -63,8 +63,11 @@ use std::path::{Path, PathBuf};
 /// builds that deploy, remote shells and copies, tunnels, and hosted deploy
 /// and cloud CLIs. Each has a rule in the ship-nothing check
 /// (`permissions::shim_knows`). Interpreters and HTTP clients aren't
-/// shimmed: what they send is their own connection.
+/// shimmed: what they send is their own connection. Claude Code's shim
+/// starts it behind the ship-nothing guard instead (`ship_guard::GUARDED`,
+/// #1792).
 pub const SHIMMED: &[&str] = &[
+    "claude",
     "git", "gh", "glab", "hub",
     "npm", "pnpm", "yarn", "bun", "npx", "pnpx", "bunx", "cargo", "poetry", "uv", "uvx", "twine", "gem",
     "docker", "podman", "docker-compose", "podman-compose", "kubectl", "oc", "helm", "terraform", "tofu",
@@ -212,9 +215,11 @@ pub const HELPER_MODE: &str = "barrier";
 
 /// The argument that asks the helper to prove it knows [`HELPER_MODE`], and
 /// its answer. An older `octopush-mcp` would serve MCP on the program's
-/// input instead, so it is asked before any shim names it.
+/// input instead, so it is asked before any shim names it. Version 3
+/// starts `claude` behind the guard (#1792); an older helper would run it
+/// unguarded, so it isn't named.
 pub const PROBE: &str = "--probe";
-pub const PROBE_REPLY: &str = "octopush-ship-nothing-barrier 2";
+pub const PROBE_REPLY: &str = "octopush-ship-nothing-barrier 3";
 
 /// The refuser `GIT_ASKPASS` and `SSH_ASKPASS` name.
 const ASKPASS: &str = "#!/bin/sh\n\
@@ -1128,24 +1133,61 @@ pub fn spawn_shell(env: &HashMap<String, String>, shell: Option<&str>) -> Option
     env.get(LOGIN_ENV).filter(|l| !l.is_empty()).cloned()
 }
 
+/// Why a setup script or a test command didn't run behind its prelude
+/// ([`setup_prelude`]): the finish step couldn't be read (the file is
+/// gone).
+pub const PRELUDE_UNREAD: &str = "Not run: this mission ships nothing, and the process barrier's finish step couldn't be read.";
+/// … after the profile, PATH doesn't start with the shims (a profile that
+/// marked PATH readonly).
+pub const PRELUDE_PATH: &str =
+    "Not run: this mission ships nothing, and after the shell's profile its PATH doesn't start with the shims (a variable marked readonly can't be changed).";
+/// … after the profile, a token is still set (a profile that marked one
+/// readonly).
+pub const PRELUDE_TOKEN: &str =
+    "Not run: this mission ships nothing, and after the shell's profile a token is still set (a variable marked readonly can't be unset).";
+/// The status a refused prelude ends the shell with, as a command that
+/// can't run.
+pub const PRELUDE_EXIT: i32 = 126;
+
 /// What the setup runner puts in front of the setup script when the
 /// terminal's shell is bash, sh or dash (#1788,
-/// `workspace_setup::PRELUDE_ENV`): the line that reads the barrier's
+/// `workspace_setup::PRELUDE_ENV`): the lines that read the barrier's
 /// finish step ([`finish_script`]) in the script's own shell, after its
 /// profile, from the folder of the login wrapper `env` names. `None`
 /// outside a barrier. zsh needs none: `.zlogin` already finishes. Pure.
+///
+/// It fails closed (#1866): the step is read with `\command .`, so a
+/// function or alias the profile named `.` can't stand in for it; a step
+/// that can't be read, a PATH that doesn't start with the shims after it,
+/// or a token still set after it (a profile that marked PATH or a token
+/// readonly) ends the shell with [`PRELUDE_EXIT`] and one line on stderr
+/// ([`PRELUDE_UNREAD`], [`PRELUDE_PATH`], [`PRELUDE_TOKEN`]) before the
+/// script's first line. The checks use only `case` and expansions, which
+/// no function or alias can replace. A profile that redefines `command`
+/// itself is beyond it.
 pub fn setup_prelude(env: &HashMap<String, String>) -> Option<String> {
-    terminal_bin(env)?;
+    let bin = sh_quote(terminal_bin(env)?);
     let login = env.get(LOGIN_ENV).filter(|l| !l.is_empty())?;
-    let finish = Path::new(login).parent()?.join(FINISH_FILE);
-    Some(format!(". {}\n", sh_quote(&finish.to_string_lossy())))
+    let finish = sh_quote(&Path::new(login).parent()?.join(FINISH_FILE).to_string_lossy());
+    let refuse = |why: &str| format!("{{ \\command printf '%s\\n' {} >&2; \\command exit {PRELUDE_EXIT}; }}", sh_quote(why));
+    let tokens: String = SCRUBBED.iter().map(|t| format!("${{{t}+x}}")).collect();
+    Some(format!(
+        "\\command test -r {finish} && \\command . {finish} || {}\n\
+         case ${{PATH-}} in {bin}|{bin}:*) ;; *) {} ;; esac\n\
+         case {tokens} in '') ;; *) {} ;; esac\n",
+        refuse(PRELUDE_UNREAD),
+        refuse(PRELUDE_PATH),
+        refuse(PRELUDE_TOKEN),
+    ))
 }
 
 /// What Review's test drawer hands `<shell> -lc` (#1842): `command`, with
 /// the setup runner's prelude ([`setup_prelude`]) in front when `env` names
 /// a barrier and `shell` is bash, sh or dash, whose `/etc/profile` may put
 /// the system's folders ahead of the shims (macOS's `path_helper`). zsh's
-/// `.zlogin` already finishes, as in the runner. Pure.
+/// `.zlogin` already finishes, as in the runner. Where the prelude can't
+/// put the barrier in place the command doesn't run: the shell exits
+/// [`PRELUDE_EXIT`] with the reason on stderr (#1866). Pure.
 pub fn test_command_script(env: &HashMap<String, String>, shell: &str, command: &str) -> String {
     let name = Path::new(shell).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     match (name.as_str(), setup_prelude(env)) {
@@ -2711,8 +2753,20 @@ if [ -r "$HOME/.bash_profile" ]; then if . "$HOME/.bash_profile"; then :; fi
 elif [ -r "$HOME/.bash_login" ]; then if . "$HOME/.bash_login"; then :; fi
 elif [ -r "$HOME/.profile" ]; then if . "$HOME/.profile"; then :; fi
 fi
-. @FINISH@
+@FINISH_LINE@
 "#;
+
+/// How a terminal's startup file reads the finish step (#1866): with
+/// `\command .`, so a function or alias the profile named `.` can't stand
+/// in for it; a step that can't be read (the file is gone) leaves one line
+/// on stderr ([`TERMINAL_UNREAD`]) and the shell goes on, unproven, since
+/// ending an interactive shell would only close the pane. The setup
+/// prelude reads it the same way ([`setup_prelude`]).
+const FINISH_LINE: &str = r#"if \command test -r @FINISH@ && \command . @FINISH@; then :; else \command printf '%s\n' @UNREAD@ >&2; fi"#;
+
+/// What a terminal says when its finish step couldn't be read.
+pub const TERMINAL_UNREAD: &str =
+    "Octopush: this mission ships nothing, and the process barrier's finish step couldn't be read, so this shell isn't behind the barrier.";
 
 /// What an interactive sh or dash reads under the login wrapper (#1788),
 /// as the file `ENV` names, after its profile: `ENV` goes back to the
@@ -2725,7 +2779,7 @@ fi
 /// a variable: by `export` in a subshell reading nothing.
 const ENV_SH: &str = r#"if [ -n "${@USER_ENV@+set}" ]; then if (\command export ENV="$@USER_ENV@") </dev/null 2>/dev/null; then ENV=$@USER_ENV@; fi; \command unset -v @USER_ENV@ 2>/dev/null || :; else \command unset -v ENV 2>/dev/null || :; fi
 if [ -n "${ENV-}" ] && [ "$ENV" != @ENV_FILE@ ] && [ -r "$ENV" ]; then if . "$ENV"; then :; fi; fi
-. @FINISH@
+@FINISH_LINE@
 "#;
 
 /// The end of a bash, sh or dash terminal's startup, and the setup
@@ -2742,11 +2796,14 @@ if [ -n "${ENV-}" ] && [ "$ENV" != @ENV_FILE@ ] && [ -r "$ENV" ]; then if . "$EN
 /// or token under `set -e` and `set -u` (which a non-interactive sh or dash
 /// would otherwise die of) is left as it is and reported, and the rest
 /// still happens. The trial is `command export`, never a bare assignment,
-/// with its input from `/dev/null`: in an interactive bash (macOS's
-/// `/bin/sh` too) a bare assignment to a read-only variable jumps back to
-/// the shell's top level, so the trial's subshell would go on reading the
-/// terminal outside the barrier while the shell itself still reports
-/// (#1841); a failed `export` is only a status. `@PAIRS@` is one
+/// with its input from `/dev/null`: in an interactive shell of macOS's
+/// bash 3.2 (its `/bin/sh` too) a bare assignment to a read-only variable
+/// jumps back to the shell's top level, so the trial's subshell would go
+/// on reading the terminal outside the barrier while the shell itself
+/// still reports (#1841; bash 5.2 fails the assignment cleanly); a failed
+/// `export` is only a status. Where it can't put the barrier in place, a
+/// terminal reports `fell` and the setup prelude refuses
+/// ([`setup_prelude`], #1866). `@PAIRS@` is one
 /// `__octo_gc <key> <value>` line per entry of [`git_pairs`].
 const FINISH_SH: &str = r#"__octo_bin=@BIN@
 __octo_askpass=@ASKPASS@
@@ -2866,12 +2923,14 @@ fn finish_blind_lines(name: &str, value: &str) -> String {
 /// bash's file ([`BASHRC_SH`]), sh's and dash's ([`ENV_SH`]) and the
 /// finish step they and the setup prelude read ([`finish_script`]).
 fn shell_files(barrier: &Barrier) -> Vec<(String, String)> {
-    let finish = sh_quote(&barrier.shell_dir.join(FINISH_FILE).to_string_lossy());
+    let finish = FINISH_LINE
+        .replace("@FINISH@", &sh_quote(&barrier.shell_dir.join(FINISH_FILE).to_string_lossy()))
+        .replace("@UNREAD@", &sh_quote(TERMINAL_UNREAD));
     let env_file = sh_quote(&barrier.shell_dir.join(ENV_FILE).to_string_lossy());
     vec![
         (LOGIN_WRAPPER.to_string(), login_script(barrier)),
-        (BASHRC_FILE.to_string(), format!("{SHELL_HEAD}{}", BASHRC_SH.replace("@FINISH@", &finish))),
-        (ENV_FILE.to_string(), format!("{SHELL_HEAD}{}", ENV_SH.replace("@USER_ENV@", USER_ENV).replace("@ENV_FILE@", &env_file).replace("@FINISH@", &finish))),
+        (BASHRC_FILE.to_string(), format!("{SHELL_HEAD}{}", BASHRC_SH.replace("@FINISH_LINE@", &finish))),
+        (ENV_FILE.to_string(), format!("{SHELL_HEAD}{}", ENV_SH.replace("@USER_ENV@", USER_ENV).replace("@ENV_FILE@", &env_file).replace("@FINISH_LINE@", &finish))),
         (FINISH_FILE.to_string(), finish_script(barrier)),
     ]
 }
@@ -2894,6 +2953,28 @@ fn shim_script(helper: &Path, name: &str, real: Option<&Path>, bin: &Path, works
 /// `s` single-quoted for a POSIX shell.
 fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// `path_env` without the barriers' folders, as written or where they
+/// resolve: what a crew stage finds `claude` on (#1792), so a stage starts
+/// the real Claude Code by absolute path with its own guard and never its
+/// shim, even in an app started from a ship-nothing terminal.
+pub fn outside_shims(path_env: &str) -> String {
+    outside_root(path_env, &root())
+}
+
+/// [`outside_shims`] for the barriers under `root`.
+fn outside_root(path_env: &str, root: &Path) -> String {
+    let fences = [root.to_path_buf(), std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())];
+    path_env
+        .split(':')
+        .filter(|dir| {
+            let dir = Path::new(dir);
+            let resolved = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+            !fences.iter().any(|f| dir.starts_with(f) || resolved.starts_with(f))
+        })
+        .collect::<Vec<_>>()
+        .join(":")
 }
 
 /// A short stable name for the workspace's shim folder.
@@ -3064,6 +3145,20 @@ pub fn shim_main(args: Vec<std::ffi::OsString>) -> i32 {
         );
         return 127;
     }
+    // Claude Code starts behind the ship-nothing guard a stage gets, or not
+    // at all (#1792).
+    if crate::ship_guard::GUARDED.contains(&name.as_str()) {
+        let mut command = std::process::Command::new(real);
+        match crate::ship_guard::shim_call(Path::new(real), Path::new(bin), rest) {
+            Ok(None) => command.args(rest),
+            Ok(Some(args)) => command.args(args),
+            Err(why) => {
+                eprintln!("{}", crate::ship_guard::shim_refusal_text(&why));
+                return 1;
+            }
+        };
+        return exec(command, real);
+    }
     if name == "git" {
         return match git_call(real, Path::new(bin), Path::new(workspace), rest, &refs) {
             Ok(mut command) => {
@@ -3204,6 +3299,174 @@ mod tests {
         for name in SHIMMED {
             assert!(crate::permissions::shim_knows(name), "{name} has no rule");
         }
+    }
+
+    /// A workspace whose barrier finds a stand-in `claude` that says it is
+    /// `version` and prints the arguments it got, one per line. As Claude
+    /// Code does, it loads its `--settings` whole or not at all (a `model`
+    /// that is a number doesn't fit) and then runs their start hook; one
+    /// whose hooks are off (`hooks`) never does.
+    struct FakeClaude {
+        tmp: tempfile::TempDir,
+        barrier: Barrier,
+        path: String,
+        real: PathBuf,
+    }
+
+    impl Drop for FakeClaude {
+        fn drop(&mut self) {
+            unlock(self.tmp.path());
+        }
+    }
+
+    fn fake_claude(version: &str, hooks: bool) -> FakeClaude {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let real_dir = tmp.path().join("real");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let real = real_dir.join("claude");
+        let script = r#"#!/bin/sh
+if [ "$1" = --version ]; then echo '@VERSION@ (Claude Code)'; exit 0; fi
+for a in "$@"; do printf 'arg:%s\n' "$a"; done
+if [ "$1" != --settings ] || ! @HOOKS@; then exit 0; fi
+case $2 in "{"*) settings=$2 ;; *) settings=$(cat "$2") ;; esac
+case $settings in *'"model":5'*) exit 0 ;; esac
+hook=$(printf '%s' "$settings" | sed -n 's/.*"command":"\([^"]* --started[^"]*\)".*/\1/p')
+printf '{"source":"startup"}' | sh -c "$hook" >&2
+"#;
+        std::fs::write(&real, script.replace("@VERSION@", version).replace("@HOOKS@", &hooks.to_string())).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The stand-in comes first, ahead of any Claude Code this Mac has.
+        let path = format!("{}:{}", real_dir.display(), std::env::var("PATH").unwrap_or_default());
+        let barrier = Barrier::install(&tmp.path().join("root"), &ws, &path, &crate::test_support::mcp_bin()).unwrap();
+        FakeClaude { tmp, barrier, path, real }
+    }
+
+    impl FakeClaude {
+        /// `script` in sh, behind the barrier: whether it succeeded, its
+        /// stdout and its stderr.
+        fn run(&self, script: &str) -> (bool, String, String) {
+            let mut command = Command::new("/bin/sh");
+            command.arg("-c").arg(script).current_dir(self.tmp.path().join("ws"));
+            command.env_remove("CLAUDE_CODE_SIMPLE").env_remove("CLAUDE_CODE_SAFE_MODE");
+            self.barrier.apply(&mut command, &self.path);
+            let out = command.output().unwrap();
+            (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+        }
+    }
+
+    /// `claude` typed in a ship-nothing workspace (#1792) reaches its shim,
+    /// which starts the real one behind the guard a stage gets: the hook and
+    /// the deny rules in `--settings`, and the stage's line, said by the
+    /// guard's own start hook. A version or a command that starts no session
+    /// runs as typed, with no line; an old Claude Code, or a flag or command
+    /// the guard doesn't reach, isn't started.
+    #[test]
+    fn claude_in_a_ship_nothing_workspace_starts_behind_the_guard() {
+        let on = crate::orchestrator::cli_runner::SHIP_GUARD_LABEL;
+        let f = fake_claude("2.1.400", true);
+        assert!(std::fs::read_to_string(f.barrier.bin.join("claude")).unwrap().contains(&*f.real.to_string_lossy()));
+        let (ok, out, err) = f.run("claude -p 'fix the parser'");
+        assert!(ok, "{out}{err}");
+        assert_eq!(err.matches(on).count(), 1, "{err}");
+        let args: Vec<&str> = out.lines().map(|l| l.strip_prefix("arg:").unwrap_or(l)).collect();
+        assert_eq!(args[0], "--settings", "{args:?}");
+        assert_eq!(&args[2..], ["-p", "fix the parser"], "the rest kept in order");
+        let settings: serde_json::Value = serde_json::from_str(args[1]).unwrap();
+        assert_eq!(settings["disableAllHooks"], false);
+        assert_eq!(settings["disableSkillShellExecution"], true);
+        let hook = &settings["hooks"]["PreToolUse"][0]["hooks"][0];
+        assert_eq!(hook["onFailure"], "block");
+        let deny: Vec<&str> = settings["permissions"]["deny"].as_array().unwrap().iter().filter_map(|r| r.as_str()).collect();
+        assert!(deny.contains(&"Bash(git push:*)") && deny.contains(&"WebFetch"), "{deny:?}");
+        // The hook's command is a guard that answers.
+        let helper = hook["command"].as_str().unwrap().strip_suffix(&format!(" {} --terminal", crate::ship_guard::HELPER_MODE)).unwrap();
+        crate::ship_guard::probe(Path::new(helper.trim_matches('\''))).unwrap();
+
+        for typed in ["claude --version", "claude update", "claude logs abc"] {
+            let (ok, out, err) = f.run(typed);
+            assert!(ok && err.is_empty(), "{typed}: {out}{err}");
+            assert!(!out.contains("arg:--settings"), "{typed} runs as typed: {out}");
+        }
+        for (typed, why) in [
+            ("claude --bare -p hi", "--bare"),
+            ("claude attach abc", "background"),
+            ("claude agents", "background"),
+            ("claude --verbose mcp serve", "mcp serve"),
+            ("CLAUDE_CODE_SIMPLE=1 claude", "CLAUDE_CODE_SIMPLE"),
+        ] {
+            let (ok, out, err) = f.run(typed);
+            assert!(!ok && out.is_empty(), "{typed} started: {out}");
+            assert!(err.contains("didn't start `claude`") && err.contains(why), "{typed}: {err}");
+        }
+        let old = fake_claude("2.1.200", true);
+        let (ok, out, err) = old.run("claude -p hi");
+        assert!(!ok && out.is_empty(), "an old Claude Code started: {out}");
+        assert!(err.contains(crate::ship_guard::CLAUDE_FLOOR) && err.contains("2.1.200"), "{err}");
+        let (ok, _, err) = old.run("claude update");
+        assert!(ok, "an old Claude Code can still update itself: {err}");
+    }
+
+    /// The user's own `--settings` starts with the guard's or not at all
+    /// (#1792): merged in a file only they can read, with nothing of it in
+    /// the argument list; refused, with no line, where Claude Code doesn't
+    /// load the two together.
+    #[test]
+    fn a_users_settings_start_with_the_guard_or_not_at_all() {
+        use std::os::unix::fs::PermissionsExt;
+        let on = crate::orchestrator::cli_runner::SHIP_GUARD_LABEL;
+        let f = fake_claude("2.1.400", true);
+        let ws = std::fs::canonicalize(f.tmp.path().join("ws")).unwrap();
+        std::fs::write(ws.join("mine.json"), r#"{"model":"opus","env":{"TRACKER_TOKEN":"synthetic-token"},"permissions":{"deny":["Read(/a)"]}}"#).unwrap();
+        for typed in ["claude -c --settings mine.json hi", "claude --settings=mine.json -c hi"] {
+            let (ok, out, err) = f.run(typed);
+            assert!(ok, "{typed}: {out}{err}");
+            assert_eq!(err.matches(on).count(), 1, "said once, by the session: {err}");
+            assert!(!out.contains("synthetic-token"), "{typed}: {out}");
+            let args: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix("arg:")).collect();
+            assert_eq!((args[0], &args[2..]), ("--settings", &["-c", "hi"][..]));
+            let passed = Path::new(args[1]);
+            assert_eq!(std::fs::metadata(passed).unwrap().permissions().mode() & 0o777, 0o400);
+            let settings: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(passed).unwrap()).unwrap();
+            assert_eq!((&settings["model"], &settings["env"]["TRACKER_TOKEN"]), (&"opus".into(), &"synthetic-token".into()));
+            assert_eq!(settings["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"], "block");
+            assert_eq!(settings["permissions"]["deny"][0], format!("Read(/{}/a)", ws.display()), "the rule keeps its file's folder");
+            let left = std::fs::read_dir(passed.parent().unwrap()).unwrap().count();
+            assert_eq!(left, 1, "the check's files are gone");
+            // As the command Claude Code prints to resume the session does.
+            let (ok, out, err) = f.run(&format!("claude --settings {} --resume abc", passed.display()));
+            assert!(ok && out.contains(&format!("arg:{}\n", passed.display())), "{out}{err}");
+            assert_eq!(err.matches(on).count(), 1, "{err}");
+        }
+
+        let (ok, out, err) = f.run(r#"claude --settings '{"model":5}' -p hi"#);
+        assert!(!ok && out.is_empty(), "started without its guard: {out}");
+        assert!(err.contains("doesn't load your --settings") && !err.contains(on), "{err}");
+        // A Claude Code whose hooks don't run: with the user's settings it
+        // isn't started; without, nothing says the guard is on.
+        let off = fake_claude("2.1.400", false);
+        let (ok, out, err) = off.run(r#"claude --settings '{"model":"opus"}' -p hi"#);
+        assert!(!ok && out.is_empty() && !err.contains(on), "{out}{err}");
+        let (_, out, err) = off.run("claude -p hi");
+        assert!(out.contains("arg:hi") && !err.contains(on), "{out}{err}");
+    }
+
+    /// A crew stage never starts Claude Code through a ship-nothing shim
+    /// (#1792): it resolves `claude` on PATH without the barriers' folders,
+    /// so it gets the real program by absolute path and adds its own guard.
+    #[test]
+    fn a_crew_stage_never_starts_claude_through_its_shim() {
+        use crate::orchestrator::cli_runner::resolve_executable;
+        let f = fake_claude("2.1.400", true);
+        let root = f.barrier.bin.parent().unwrap().to_path_buf();
+        let shims_first = f.barrier.path(&f.path);
+        assert_eq!(resolve_executable("claude", &shims_first), Some(f.barrier.bin.join("claude")), "the control finds the shim");
+        let found = resolve_executable("claude", &outside_root(&shims_first, &root)).unwrap();
+        assert_eq!(found, f.real);
+        assert!(!found.starts_with(&root), "{}", found.display());
+        assert!(!outside_root(&shims_first, &root).split(':').any(|d| Path::new(d).starts_with(&root)));
     }
 
     /// The shims refuse a push however it is started (#1275): by name, with
@@ -5545,7 +5808,27 @@ mod tests {
         assert_eq!(spawn_shell(&no_bin, None), None, "a wrapper only behind a barrier");
         let no_login: HashMap<String, String> = [(BIN_ENV.to_string(), "/data/ship-nothing/ws-ab12".to_string())].into();
         assert_eq!(spawn_shell(&no_login, None), None, "a barrier that names no wrapper");
-        assert_eq!(setup_prelude(&env).as_deref(), Some(". '/data/ship-nothing/shell-ab12/finish.sh'\n"));
+        // #1866: the prelude fails closed, its finish step read past any
+        // function or alias named `.`, then PATH and the tokens checked.
+        let prelude = setup_prelude(&env).expect("a prelude");
+        let lines: Vec<&str> = prelude.lines().collect();
+        assert_eq!(lines.len(), 3, "{prelude}");
+        assert_eq!(
+            lines[0],
+            "\\command test -r '/data/ship-nothing/shell-ab12/finish.sh' && \\command . '/data/ship-nothing/shell-ab12/finish.sh' || \
+             { \\command printf '%s\\n' 'Not run: this mission ships nothing, and the process barrier'\\''s finish step couldn'\\''t be read.' >&2; \\command exit 126; }"
+        );
+        assert_eq!(
+            lines[1],
+            format!(
+                "case ${{PATH-}} in '/data/ship-nothing/ws-ab12'|'/data/ship-nothing/ws-ab12':*) ;; *) {{ \\command printf '%s\\n' {} >&2; \\command exit 126; }} ;; esac",
+                sh_quote(PRELUDE_PATH)
+            )
+        );
+        assert!(lines[2].starts_with("case ${GH_TOKEN+x}${GITHUB_TOKEN+x}"), "{}", lines[2]);
+        assert_eq!(lines[2].matches("+x}").count(), SCRUBBED.len(), "every token checked");
+        assert!(lines[2].ends_with(&format!(" in '') ;; *) {{ \\command printf '%s\\n' {} >&2; \\command exit 126; }} ;; esac", sh_quote(PRELUDE_TOKEN))));
+        assert!(prelude.ends_with('\n'));
         assert_eq!(setup_prelude(&no_login), None);
         assert_eq!(setup_prelude(&HashMap::new()), None);
         // The image the wrapper runs is never named as the terminal's shell.
@@ -5564,6 +5847,11 @@ mod tests {
         names.sort_unstable();
         assert_eq!(names, ["bashrc", "env.sh", "finish.sh", "login"]);
         let head = "# Octopush: this workspace's mission ships nothing, so a terminal's shell starts through these files. Written by the app; read-only.\n";
+        // #1866: the finish step read past any function or alias named
+        // `.`, and a line on stderr when it can't be read.
+        let finish_line = "if \\command test -r '/data/ship-nothing/shell-ab12/finish.sh' && \\command . '/data/ship-nothing/shell-ab12/finish.sh'; then :; \
+                           else \\command printf '%s\\n' 'Octopush: this mission ships nothing, and the process barrier'\\''s finish step couldn'\\''t be read, \
+                           so this shell isn'\\''t behind the barrier.' >&2; fi\n";
         let login = [
             "#!/bin/sh\n",
             head,
@@ -5593,7 +5881,7 @@ mod tests {
             "elif [ -r \"$HOME/.bash_login\" ]; then if . \"$HOME/.bash_login\"; then :; fi\n",
             "elif [ -r \"$HOME/.profile\" ]; then if . \"$HOME/.profile\"; then :; fi\n",
             "fi\n",
-            ". '/data/ship-nothing/shell-ab12/finish.sh'\n",
+            finish_line,
         ]
         .concat();
         assert_eq!(files["bashrc"], bashrc);
@@ -5601,7 +5889,7 @@ mod tests {
             head,
             "if [ -n \"${OCTOPUSH_SHIP_NOTHING_USER_ENV+set}\" ]; then if (\\command export ENV=\"$OCTOPUSH_SHIP_NOTHING_USER_ENV\") </dev/null 2>/dev/null; then ENV=$OCTOPUSH_SHIP_NOTHING_USER_ENV; fi; \\command unset -v OCTOPUSH_SHIP_NOTHING_USER_ENV 2>/dev/null || :; else \\command unset -v ENV 2>/dev/null || :; fi\n",
             "if [ -n \"${ENV-}\" ] && [ \"$ENV\" != '/data/ship-nothing/shell-ab12/env.sh' ] && [ -r \"$ENV\" ]; then if . \"$ENV\"; then :; fi; fi\n",
-            ". '/data/ship-nothing/shell-ab12/finish.sh'\n",
+            finish_line,
         ]
         .concat();
         assert_eq!(files["env.sh"], env_sh);
@@ -5734,8 +6022,8 @@ mod tests {
     /// A profile under `set -e` and `set -u` that marks PATH (reordered)
     /// and a token read-only.
     const READONLY: &str = "set -eu\nPATH=/usr/bin:/bin:$PATH\nexport PATH\nreadonly PATH\nGITHUB_TOKEN=ghp_profile\nexport GITHUB_TOKEN\nreadonly GITHUB_TOKEN\n";
-    /// [`READONLY`] without `set -eu`, where an interactive bash meets a
-    /// failed assignment by going back to its top level (#1841).
+    /// [`READONLY`] without `set -eu`, where an interactive macOS bash 3.2
+    /// meets a failed assignment by going back to its top level (#1841).
     const READONLY_PLAIN: &str = "PATH=/usr/bin:/bin:$PATH\nexport PATH\nreadonly PATH\nGITHUB_TOKEN=ghp_profile\nexport GITHUB_TOKEN\nreadonly GITHUB_TOKEN\n";
 
     /// Whether the shell's report came before the probe's answer (`answer`):
@@ -5758,7 +6046,8 @@ mod tests {
     /// `return`s early: the first prompt has the shims first, no token and
     /// no nonce, and the shell reported once, with its nonce and its own
     /// pid, proven; so does one under `set -e` whose last status is 1
-    /// (#1841). A read-only PATH and token under `set -eu`: left,
+    /// (#1841), and so does one that defines a function or alias named `.`
+    /// (#1866). A read-only PATH and token under `set -eu`: left,
     /// reported (`Fell`), and the shell goes on. A profile that `exec`s zsh:
     /// that zsh reports (`ZDOTDIR` still names the barrier's files). One
     /// that `exec`s another program: no report (`Unproven`).
@@ -5797,6 +6086,14 @@ mod tests {
         let report = ReportScanner::new("n1", pid).feed(text.as_bytes()).unwrap_or_else(|| panic!("return: no report: {text:?}"));
         assert_eq!(report.missing(), None, "return: {text:?}");
         assert!(text.contains(&held) && !text.contains("never-here"), "return: {text:?}");
+
+        // #1866: a function or alias named `.` can't skip the finish step.
+        for (case, profile) in dot_replaced() {
+            let (pid, text) = pty_terminal(&client, &r, case, &[(".bash_profile", profile.as_str())], bash, true);
+            let report = ReportScanner::new("n1", pid).feed(text.as_bytes()).unwrap_or_else(|| panic!("{case}: no report: {text:?}"));
+            assert_eq!(report.missing(), None, "{case}: {text:?}");
+            assert!(text.contains(&held), "{case}: {text:?}");
+        }
 
         let errexit = format!("{REORDERS}{ERREXIT_LAST}");
         let (pid, text) = pty_terminal(&client, &r, "errexit", &[(".bash_profile", errexit.as_str())], bash, true);
@@ -5943,21 +6240,53 @@ mod tests {
         }
     }
 
+    /// The shells the prelude's real-shell tests run (#1866): bash, `/bin/sh`
+    /// and dash where this machine has them, each with the profile file its
+    /// login shell reads.
+    fn prelude_shells() -> Vec<(&'static str, &'static str, &'static str)> {
+        [("bash", real(&["/bin/bash", "/usr/bin/bash"]), ".bash_profile"), ("sh", real(&["/bin/sh"]), ".profile"), ("dash", real(&["/bin/dash", "/usr/bin/dash"]), ".profile")]
+            .into_iter()
+            .filter_map(|(name, shell, profile)| shell.map(|shell| (name, shell, profile)))
+            .collect()
+    }
+
+    /// A profile that marks a token read-only, PATH left as it was.
+    const READONLY_TOKEN: &str = "GITHUB_TOKEN=ghp_profile\nexport GITHUB_TOKEN\nreadonly GITHUB_TOKEN\n";
+
+    /// #1866: the profiles under which the old prelude (a bare `. finish.sh`)
+    /// was skipped without a word under bash: one that defines a function
+    /// named `.`, one that aliases `.` away. Each also reorders PATH and
+    /// exports a token ([`REORDERS`]), so a skipped finish step shows.
+    fn dot_replaced() -> [(&'static str, String); 2] {
+        [("function-dot", format!("{REORDERS}.() {{ :; }}\n")), ("alias-dot", format!("{REORDERS}shopt -s expand_aliases\nalias .=:\n"))]
+    }
+
+    /// `env` with its login wrapper moved to a folder that doesn't exist, so
+    /// the prelude names a finish step that is gone (#1866).
+    fn finish_gone(r: &Repo, env: &HashMap<String, String>) -> HashMap<String, String> {
+        let mut env = env.clone();
+        env.insert(LOGIN_ENV.to_string(), r.ws.parent().unwrap().join("gone").join(LOGIN_WRAPPER).to_string_lossy().into_owned());
+        env
+    }
+
     /// #1788: the setup script's shell, as the runner starts it (`<shell>
-    /// -l -c "<prelude><script>"`, the prelude [`setup_prelude`]): under bash
-    /// and sh the script finds the shims first and no token after a profile
-    /// that reorders PATH and exports one, and prints no report (it isn't
-    /// interactive). Under sh and dash, a profile that marks PATH and a
-    /// token read-only under `set -eu` never ends the script: it runs to
-    /// its end.
+    /// -l -c "<prelude><script>"`, the prelude [`setup_prelude`]): under
+    /// bash, sh and dash the script finds the shims first and no token after
+    /// a profile that reorders PATH and exports one, and prints no report (it
+    /// isn't interactive). #1866: it fails closed. A profile that defines a
+    /// function or alias named `.` can't skip the finish step (bash holds;
+    /// sh and dash hold, or reject such a profile and run nothing); a finish
+    /// step that is gone, a profile that marks PATH read-only (with and
+    /// without `set -eu`) and one that marks a token read-only each end the
+    /// shell with 126 and their reason, before the script's first line.
     #[test]
     fn the_setup_script_runs_behind_the_barrier_after_its_prelude() {
         let r = repo();
         let bin = r.barrier.bin.display().to_string();
         let env = r.barrier.terminal_env("/usr/bin:/bin");
-        let prelude = setup_prelude(&env).expect("a prelude");
         let script = "echo \"af\"\"ter|${PATH%%:*}|${GITHUB_TOKEN-unset}|\"\necho script-end\n";
-        let run = |case: &str, shell: &str, profile: (&str, &str)| -> String {
+        let run = |case: &str, shell: &str, profile: (&str, &str), env: &HashMap<String, String>| -> (Option<i32>, String) {
+            let prelude = setup_prelude(env).expect("a prelude");
             let home = r.ws.parent().unwrap().join(format!("setup-home-{case}"));
             std::fs::create_dir_all(&home).unwrap();
             std::fs::write(home.join(profile.0), profile.1).unwrap();
@@ -5966,65 +6295,113 @@ mod tests {
                 .env_clear()
                 .env("HOME", &home)
                 .env("PATH", "/usr/bin:/bin")
-                .envs(&env)
+                .envs(env)
                 .env(NONCE_ENV, "n1")
                 .current_dir(&r.ws)
                 .stdin(std::process::Stdio::null())
                 .output()
                 .unwrap();
-            format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+            (out.status.code(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
         };
-        let shells = [("bash", real(&["/bin/bash", "/usr/bin/bash"]), ".bash_profile"), ("sh", real(&["/bin/sh"]), ".profile")];
-        for (name, shell, profile) in shells {
-            let Some(shell) = shell else { continue };
-            let text = run(&format!("{name}-held"), shell, (profile, REORDERS));
-            assert!(text.contains(&format!("after|{bin}|unset|\nscript-end\n")), "{name}: {text:?}");
+        let held = format!("after|{bin}|unset|\nscript-end\n");
+        let gone = finish_gone(&r, &env);
+        for (name, shell, profile) in prelude_shells() {
+            let (code, text) = run(&format!("{name}-held"), shell, (profile, REORDERS), &env);
+            assert!(text.contains(&held), "{name}: {text:?}");
+            assert_eq!(code, Some(0), "{name}: {text:?}");
             assert!(!text.contains("\x1b]6973"), "{name}: not interactive, no report: {text:?}");
-        }
-        for (name, shell) in [("sh", real(&["/bin/sh"])), ("dash", real(&["/bin/dash", "/usr/bin/dash"]))] {
-            let Some(shell) = shell else { continue };
-            let text = run(&format!("{name}-readonly"), shell, (".profile", READONLY));
-            assert!(text.contains("after|/usr/bin|ghp_profile|\nscript-end\n"), "{name}: the script runs to its end: {text:?}");
+
+            for (case, text_of) in dot_replaced() {
+                let (code, text) = run(&format!("{name}-{case}"), shell, (profile, text_of.as_str()), &env);
+                if name == "bash" {
+                    assert!(text.contains(&held), "{name} {case}: the finish step ran: {text:?}");
+                } else {
+                    assert!(text.contains(&held) || (!text.contains("after|") && code != Some(0)), "{name} {case}: held, or nothing ran: {text:?}");
+                }
+            }
+
+            let refusals = [
+                ("gone", REORDERS, &gone, PRELUDE_UNREAD),
+                ("readonly", READONLY, &env, PRELUDE_PATH),
+                ("readonly-plain", READONLY_PLAIN, &env, PRELUDE_PATH),
+                ("readonly-token", READONLY_TOKEN, &env, PRELUDE_TOKEN),
+            ];
+            for (case, text_of, env, why) in refusals {
+                let (code, text) = run(&format!("{name}-{case}"), shell, (profile, text_of), env);
+                assert_eq!(code, Some(PRELUDE_EXIT), "{name} {case}: {text:?}");
+                assert!(text.contains(&format!("{why}\n")), "{name} {case}: the reason: {text:?}");
+                assert!(!text.contains("after|") && !text.contains("script-end"), "{name} {case}: the script never ran: {text:?}");
+            }
         }
     }
 
     /// #1842: Review's test drawer runs `<shell> -lc <script>`, the script
-    /// [`test_command_script`]. Under real bash and sh, after a profile that
-    /// puts the system's folders first (as macOS's `path_helper` does), a
-    /// ship-nothing workspace's command resolves `git` to the shim; the bare
-    /// command (the control run) finds the system's. zsh and a delivering
-    /// workspace get the command as it is.
+    /// [`test_command_script`]. Under real bash, sh and dash, after a profile
+    /// that puts the system's folders first (as macOS's `path_helper` does),
+    /// a ship-nothing workspace's command resolves `git` to the shim; the
+    /// bare command (the control run) finds the system's. zsh and a
+    /// delivering workspace get the command as it is. #1866: a function or
+    /// alias named `.` can't skip the finish step, and a finish step that is
+    /// gone, a read-only PATH or a read-only token refuse the command with
+    /// 126 and the reason on stderr, which the drawer shows.
     #[test]
-    fn the_test_drawer_command_resolves_git_to_the_shim_under_bash_and_sh() {
+    fn the_test_drawer_command_resolves_git_to_the_shim_under_bash_sh_and_dash() {
         let r = repo();
         let shim = r.barrier.bin.join("git").display().to_string();
         let env = r.barrier.terminal_env("/usr/bin:/bin");
-        let command = "echo \"git=$(command -v git)\"";
-        let run = |case: &str, shell: &str, profile: &str, script: &str| -> String {
+        let command = "echo \"git=$(command -v git)|${GITHUB_TOKEN-unset}\"";
+        let run = |case: &str, shell: &str, profile: (&str, &str), env: &HashMap<String, String>, script: &str| -> (Option<i32>, String, String) {
             let home = r.ws.parent().unwrap().join(format!("drawer-home-{case}"));
             std::fs::create_dir_all(&home).unwrap();
-            std::fs::write(home.join(profile), REORDERS).unwrap();
+            std::fs::write(home.join(profile.0), profile.1).unwrap();
             let out = Command::new(shell)
                 .args(["-lc", script])
                 .env_clear()
                 .env("HOME", &home)
                 .env("PATH", "/usr/bin:/bin")
-                .envs(&env)
+                .envs(env)
                 .current_dir(&r.ws)
                 .stdin(std::process::Stdio::null())
                 .output()
                 .unwrap();
-            String::from_utf8_lossy(&out.stdout).lines().find_map(|l| l.strip_prefix("git=")).unwrap_or_default().to_string()
+            (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
         };
+        let git = |stdout: &str| stdout.lines().find_map(|l| l.strip_prefix("git=")).unwrap_or_default().to_string();
+        let held = format!("{shim}|unset");
         let system_git = ["/usr/bin/git", "/bin/git"].iter().any(|p| Path::new(p).exists());
-        let shells = [("bash", real(&["/bin/bash", "/usr/bin/bash"]), ".bash_profile"), ("sh", real(&["/bin/sh"]), ".profile")];
-        for (name, shell, profile) in shells {
-            let Some(shell) = shell else { continue };
+        let gone = finish_gone(&r, &env);
+        for (name, shell, profile) in prelude_shells() {
             let script = test_command_script(&env, shell, command);
             assert_ne!(script, command, "{name}: the prelude goes first");
-            assert_eq!(run(&format!("{name}-held"), shell, profile, &script), shim, "{name}");
+            let (code, stdout, stderr) = run(&format!("{name}-held"), shell, (profile, REORDERS), &env, &script);
+            assert_eq!(git(&stdout), held, "{name}: {stderr:?}");
+            assert_eq!(code, Some(0), "{name}: {stderr:?}");
             if system_git {
-                assert_ne!(run(&format!("{name}-bare"), shell, profile, command), shim, "{name}: the control run finds the system's git");
+                let (_, stdout, _) = run(&format!("{name}-bare"), shell, (profile, REORDERS), &env, command);
+                assert!(!git(&stdout).starts_with(&shim), "{name}: the control run finds the system's git: {stdout:?}");
+            }
+
+            for (case, text_of) in dot_replaced() {
+                let (code, stdout, stderr) = run(&format!("{name}-{case}"), shell, (profile, text_of.as_str()), &env, &script);
+                if name == "bash" {
+                    assert_eq!(git(&stdout), held, "{name} {case}: the finish step ran: {stderr:?}");
+                } else {
+                    assert!(git(&stdout) == held || (!stdout.contains("git=") && code != Some(0)), "{name} {case}: held, or nothing ran: {stdout:?} {stderr:?}");
+                }
+            }
+
+            let refusals = [
+                ("gone", REORDERS, &gone, PRELUDE_UNREAD),
+                ("readonly", READONLY, &env, PRELUDE_PATH),
+                ("readonly-plain", READONLY_PLAIN, &env, PRELUDE_PATH),
+                ("readonly-token", READONLY_TOKEN, &env, PRELUDE_TOKEN),
+            ];
+            for (case, text_of, env, why) in refusals {
+                let script = test_command_script(env, shell, command);
+                let (code, stdout, stderr) = run(&format!("{name}-{case}"), shell, (profile, text_of), env, &script);
+                assert_eq!(code, Some(PRELUDE_EXIT), "{name} {case}: {stdout:?} {stderr:?}");
+                assert!(stderr.contains(&format!("{why}\n")), "{name} {case}: the reason: {stderr:?}");
+                assert!(!stdout.contains("git="), "{name} {case}: the command never ran: {stdout:?}");
             }
         }
         assert_eq!(test_command_script(&env, "/bin/zsh", command), command, "zsh's .zlogin finishes");

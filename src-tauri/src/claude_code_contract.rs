@@ -439,6 +439,44 @@ fn stream_json_api_error_with_exit_1_still_carries_the_cli_message() {
     }
 }
 
+#[test]
+fn stream_json_result_carries_the_sessions_turns() {
+    // #1876: a Claude stage stores its `num_turns` (`run_stages.turns`),
+    // whatever the outcome; a line without it reports none, never 0.
+    for rec in recordings() {
+        for rel in ["stream-json/simple.jsonl", "stream-json/tool-use.jsonl", "stream-json/resume.jsonl", "stream-json/error-unknown-model.jsonl"] {
+            let fx = rec.label(rel);
+            let events = rec.jsonl(rel);
+            let r = result_event(&fx, &events);
+            let turns = require_u64(&fx, r, "num_turns");
+            assert!(turns > 0, "[{fx}] a session that ran reports its turns");
+            let line = serde_json::to_string(r).unwrap();
+            for exit_success in [true, false] {
+                let outcome = parse_cli_result(&line, exit_success, ArtifactKind::Diff, "").unwrap();
+                assert_eq!(outcome.cli.turns, Some(turns as u32), "[{fx}] exit_success={exit_success}");
+            }
+            let mut bare = r.clone();
+            bare.as_object_mut().unwrap().remove("num_turns");
+            let outcome = parse_cli_result(&bare.to_string(), true, ArtifactKind::Diff, "").unwrap();
+            assert_eq!(outcome.cli.turns, None, "[{fx}] no count is none, not 0");
+        }
+    }
+    // A start-up stop reports 0 turns: that is a count, kept as 0.
+    let rec = synthesized(SETTINGS_REFUSED_VERSION);
+    let fx = rec.label(SETTINGS_REFUSED_REL);
+    let r = result_event(&fx, &rec.jsonl(SETTINGS_REFUSED_REL)).clone();
+    assert_eq!(require_u64(&fx, &r, "num_turns"), 0, "[{fx}]");
+    let outcome = parse_cli_result(&r.to_string(), false, ArtifactKind::Diff, "").unwrap();
+    assert_eq!(outcome.status, StageStatus::Failed, "[{fx}]");
+    assert_eq!(outcome.cli.turns, Some(0), "[{fx}]");
+    // A longer session, through the refused-calls path.
+    let rec = synthesized(DENIALS_VERSION);
+    let fx = rec.label(DENIALS_REL);
+    let r = result_event(&fx, &rec.jsonl(DENIALS_REL)).clone();
+    let outcome = parse_cli_result(&r.to_string(), true, ArtifactKind::Diff, "").unwrap();
+    assert_eq!(outcome.cli.turns, Some(4), "[{fx}]");
+}
+
 const DEFERRED_VERSION: &str = "2.1.319";
 const TOOL_DEFERRED_REL: &str = "stream-json/tool-deferred.jsonl";
 const DEFERRED_UNAVAILABLE_REL: &str = "stream-json/resume-deferred-tool-unavailable.jsonl";
@@ -2118,6 +2156,23 @@ fn stream_json_argv_flags_are_all_known_to_the_cli() {
 /// accepts — the recordings themselves were made with them (see the README).
 const CLI_HIDDEN_FLAGS: &[&str] = &["--max-turns"];
 
+/// The flags the ship-nothing `claude` shim takes for ones with no value
+/// (#1792), so that the word after one is the command or the prompt: the
+/// help shows none for them.
+#[test]
+fn the_shims_plain_flags_take_no_value() {
+    let rec = recordings().pop().expect("a recording");
+    let fx = rec.label("cli-help.txt");
+    let help = rec.text("cli-help.txt");
+    for flag in crate::ship_guard::PLAIN_FLAGS {
+        let named = |l: &&str| l.split([' ', ',']).any(|w| w == *flag);
+        let line = help.lines().map(str::trim_start).filter(|l| l.starts_with('-')).find(named);
+        let line = line.unwrap_or_else(|| panic!("[{fx}] no `{flag}`"));
+        let names = line.split("  ").next().unwrap_or(line);
+        assert!(!names.contains(['<', '[']), "[{fx}] `{flag}` takes a value: {names}");
+    }
+}
+
 /// Every `-x` / `--xyz` in `argv` (up to a bare `--`) appears in the help
 /// text as a flag token, or is a known hidden flag.
 fn flags_documented(fixture: &str, help: &str, argv: &[String], hidden: &[&str]) -> Result<(), String> {
@@ -2177,6 +2232,7 @@ const TEST_LIMITS: ReadLimits = ReadLimits {
     cap: std::time::Duration::from_secs(60),
     settle: std::time::Duration::from_millis(150),
     retry_watchdog: false,
+    stream_idle: None,
 };
 
 /// Feed `stream` to the production read loop, bounded so a regression that
