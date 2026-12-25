@@ -258,7 +258,7 @@ static PROBED: parking_lot::Mutex<Option<PathBuf>> = parking_lot::const_mutex(No
 
 /// Where the barriers live: the app's data folder. Tests use a folder of
 /// their own, per process.
-fn root() -> PathBuf {
+pub(crate) fn root() -> PathBuf {
     #[cfg(not(test))]
     {
         dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("octopush").join("ship-nothing")
@@ -3410,9 +3410,10 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
     }
 
     /// The user's own `--settings` starts with the guard's or not at all
-    /// (#1792): merged in a file only they can read, with nothing of it in
-    /// the argument list; refused, with no line, where Claude Code doesn't
-    /// load the two together.
+    /// (#1792): a file of theirs merged into one only they can read, with
+    /// nothing of it in the argument list, and JSON they typed merged where
+    /// it is; refused, with no line, where Claude Code doesn't load the two
+    /// together.
     #[test]
     fn a_users_settings_start_with_the_guard_or_not_at_all() {
         use std::os::unix::fs::PermissionsExt;
@@ -3440,6 +3441,19 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
             assert!(ok && out.contains(&format!("arg:{}\n", passed.display())), "{out}{err}");
             assert_eq!(err.matches(on).count(), 1, "{err}");
         }
+
+        // Settings typed as JSON stay in the arguments they were typed in:
+        // nothing of them is written down, and their rules start where the
+        // user is.
+        let files = || std::fs::read_dir(f.barrier.bin.with_file_name("claude")).unwrap().count();
+        let before = files();
+        let (ok, out, err) = f.run(r#"claude --settings '{"env":{"TRACKER_TOKEN":"typed-token"},"permissions":{"deny":["Read(/a)"]}}' hi"#);
+        assert!(ok && err.matches(on).count() == 1, "{out}{err}");
+        let typed: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix("arg:")).collect();
+        let settings: serde_json::Value = serde_json::from_str(typed[1]).unwrap();
+        assert_eq!(settings["env"]["TRACKER_TOKEN"], "typed-token");
+        assert_eq!(settings["permissions"]["deny"][0], format!("Read(/{}/a)", ws.display()));
+        assert_eq!(files(), before, "a copy of settings typed as JSON was kept");
 
         let (ok, out, err) = f.run(r#"claude --settings '{"model":5}' -p hi"#);
         assert!(!ok && out.is_empty(), "started without its guard: {out}");

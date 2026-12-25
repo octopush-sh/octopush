@@ -20,6 +20,10 @@
       }
     ]
   },
+  "env": {
+    "CLAUDE_CODE_SIMPLE": "0",
+    "CLAUDE_CODE_SAFE_MODE": "0"
+  },
   "disableAllHooks": false,
   "disableSkillShellExecution": true
 }
