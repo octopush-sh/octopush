@@ -144,12 +144,14 @@ export function graphqlRefusal(e) {
  */
 export const NON_VERDICT = ["action_required", "cancelled", "skipped", "stale", "neutral"];
 
-/**
- * ci.yml's job that waits for a macOS runner to be free (scripts/macos-turn.mjs).
- * It tests nothing, so however it ends it is never why a run failed (lib.sh
- * failed_attempt has the same rule).
- */
+/** ci.yml's job that waits for a macOS runner to be free (scripts/macos-turn.mjs). */
 export const TURN_JOB = "macos-turn";
+/**
+ * The jobs that test nothing: that one, and the one that asks for a re-run.
+ * However they end, they are never why a run failed (lib.sh HELPER_JOB is the
+ * same list).
+ */
+export const HELPER_JOBS = [TURN_JOB, "rerun-starved"];
 
 /**
  * A failed run that only lost its runners (lib.sh ci_starved_run_for): every
@@ -157,13 +159,16 @@ export const TURN_JOB = "macos-turn";
  * "job was not acquired by Runner" when macOS capacity runs out. It says
  * nothing about the code (rerun-starved.sh re-runs it). A job that hit its
  * timeout is also "cancelled", but it ran steps: that is a real result. A run
- * that lost nothing but its TURN_JOB counts as starved too: not green, not red.
+ * that lost only HELPER_JOBS counts as starved too: not green, not red.
+ * It reads the jobs of the attempt `run` tells of: once a re-run has landed, the
+ * run's latest jobs are the new attempt's, still queued. An empty list, or a job
+ * that hasn't settled, is no starvation: the run reads as red, and nothing merges.
  */
 export function starvedRun(gh, repo, run) {
   if (run?.status !== "completed" || run.conclusion !== "failure") return false;
-  const bad = (gh.get(`repos/${repo}/actions/runs/${run.id}/jobs?filter=latest&per_page=100`)?.jobs ?? [])
+  const bad = (gh.get(`repos/${repo}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`)?.jobs ?? [])
     .filter((j) => !["success", "skipped"].includes(j.conclusion ?? ""));
-  return bad.length > 0 && bad.every((j) => j.name === TURN_JOB || (j.conclusion === "cancelled" && !(j.steps ?? []).length));
+  return bad.length > 0 && bad.every((j) => HELPER_JOBS.includes(j.name) || (j.conclusion === "cancelled" && !(j.steps ?? []).length));
 }
 
 /** At most this many starved runs are looked through for a commit's verdict. */
@@ -199,7 +204,7 @@ const FAILED_JOB = ["failure", "timed_out", "startup_failure"];
 function failingWhileRunning(gh, repo, sha) {
   const run = latestCiRun(gh, repo, sha);
   if (!run || run.status === "completed") return false;
-  return (gh.get(`repos/${repo}/actions/runs/${run.id}/jobs?filter=latest&per_page=100`)?.jobs ?? []).some((j) => j.name !== TURN_JOB && FAILED_JOB.includes(j.conclusion));
+  return (gh.get(`repos/${repo}/actions/runs/${run.id}/jobs?filter=latest&per_page=100`)?.jobs ?? []).some((j) => !HELPER_JOBS.includes(j.name) && FAILED_JOB.includes(j.conclusion));
 }
 
 /**

@@ -957,6 +957,14 @@ pub fn head_sha(path: &Path) -> Option<String> {
     Some(id.to_string())
 }
 
+/// The repo's remotes, those whose URL names a host and an owner.
+pub fn remotes(path: &Path) -> Vec<crate::git_url::ParsedGitUrl> {
+    let Ok(repo) = git2::Repository::discover(path) else { return Vec::new() };
+    let Ok(names) = repo.remotes() else { return Vec::new() };
+    let parsed = |name: &str| crate::git_url::parse_git_url(repo.find_remote(name).ok()?.url().ok()?);
+    names.iter().filter_map(|n| n.ok().flatten()).filter_map(parsed).collect()
+}
+
 /// The branch HEAD is on (`feat/x`), or `None` when HEAD is detached or
 /// unborn, or the path isn't a repo. Recorded with the commits a crew's
 /// stages make (#1425).
