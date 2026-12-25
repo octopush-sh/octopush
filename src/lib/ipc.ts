@@ -3103,9 +3103,6 @@ export interface ManagedLongPromptRates {
 export interface ManagedClaudeEffort {
   locked: Effort | null;
   max: Effort | null;
-  /** The person sets `CLAUDE_CODE_EFFORT_LEVEL`, so a stage with no effort of
-   *  its own doesn't run at Claude Code's default (#1895). */
-  exported?: boolean;
 }
 
 /** Claude Code's managed `modelPricing` (`agent_adapter::ModelPricing`): a

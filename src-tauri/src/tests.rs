@@ -388,7 +388,7 @@ mod builtin_crew_effort_tests {
     #[test]
     fn an_escalated_attempt_is_judged_on_what_it_runs_with() {
         use crate::orchestrator::attempt_runs_at_claude_default_effort;
-        let by_default = |stage: &crate::db::RunStageRow| attempt_runs_at_claude_default_effort(stage, None);
+        let by_default = |stage: &crate::db::RunStageRow| attempt_runs_at_claude_default_effort(stage, stage.effort);
         let tmp = NamedTempFile::new().unwrap();
         let db = Db::open(tmp.path()).unwrap();
         db.insert_project("p", "P", "/tmp/p").unwrap();
@@ -411,13 +411,35 @@ mod builtin_crew_effort_tests {
         assert!(by_default(&stage()), "escalated to another Claude model with no level");
         set("UPDATE run_stages SET escalate_model = NULL, effort = 'medium', escalated = 0");
         assert!(!by_default(&stage()));
-        // After an attempt that left its effort to Claude Code, the level in
-        // `effort` is the organization's (#1502), not the stage's own.
-        let after = |recorded| attempt_runs_at_claude_default_effort(&stage(), recorded);
-        assert!(after(Some(true)), "a re-run under an organization's level");
-        assert!(!after(Some(false)), "its own level");
-        set("UPDATE run_stages SET escalate_model = 'opus', escalated = 1");
-        assert!(after(Some(true)), "and its escalation, with no level of its own either");
+    }
+
+    /// An organization's level (#1502) is written over `effort` when a stage
+    /// runs, so what the stage itself states is kept apart from it.
+    #[test]
+    fn a_stage_states_only_its_own_effort() {
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        db.insert_project("p", "P", "/tmp/p").unwrap();
+        db.insert_workspace("ws", "p", "ws", "", "main", None, "", None).unwrap();
+        let pid = db.insert_pipeline("P", "d", false).unwrap();
+        for role in ["implement", "code_review"] {
+            db.insert_pipeline_stage(&pid, (role == "code_review") as i64, role, "claude-sonnet-5-6", "cli", false, None, 0, None, 25).unwrap();
+        }
+        db.conn_ref().execute("UPDATE pipeline_stages SET effort = 'max' WHERE position = 1", []).unwrap();
+        let run = db.create_run("ws", &pid, "t", None, None, &[]).unwrap();
+        let stated = || -> Vec<_> { db.list_run_stages(&run).unwrap().iter().map(|s| db.stated_effort(s).unwrap()).collect() };
+        assert_eq!(stated(), vec![None, Some(Effort::Max)]);
+        for s in db.list_run_stages(&run).unwrap() {
+            db.set_run_stage_effort(&s.id, Some(Effort::High)).unwrap();
+        }
+        assert_eq!(stated(), vec![None, Some(Effort::High)], "the first states none; the second its own, capped");
+        // A run from before this was kept: `effort` is all there is.
+        db.conn_ref().execute("ALTER TABLE run_stages DROP COLUMN states_effort", []).unwrap();
+        drop(db);
+        let db = Db::open(tmp.path()).unwrap();
+        for s in db.list_run_stages(&run).unwrap() {
+            assert_eq!(db.stated_effort(&s).unwrap(), Some(Effort::High));
+        }
     }
 
     /// A stage that ran before this was recorded is unknown: reading it as "its
@@ -472,29 +494,6 @@ mod builtin_crew_effort_tests {
         }
         let new = db.save_pipeline(None, "New", "d", &[draft]).unwrap();
         assert_eq!(find(&new).plan_auto_resume, None, "a new crew follows the default");
-    }
-
-    /// A person who sets `CLAUDE_CODE_EFFORT_LEVEL` runs such a stage at that,
-    /// so the launcher and the builder say nothing of a default.
-    #[test]
-    fn an_exported_effort_level_is_known_to_the_launcher() {
-        use crate::orchestrator::cli_runner::{effort_level_set, stage_env_value, with_login_shell_env, EFFORT_LEVEL_ENV};
-        use serde_json::json;
-        let shell = |env: &[(&str, &str)]| {
-            with_login_shell_env(env, || effort_level_set(stage_env_value(EFFORT_LEVEL_ENV).as_deref(), &[]))
-        };
-        assert!(shell(&[("CLAUDE_CODE_EFFORT_LEVEL", "high")]));
-        assert!(!shell(&[("CLAUDE_CODE_EFFORT_LEVEL", " ")]), "blank is unset");
-        assert!(!effort_level_set(None, &[]));
-        // Or in the `env` block of Claude Code's settings.
-        assert!(effort_level_set(None, &[json!({}), json!({"env": {"CLAUDE_CODE_EFFORT_LEVEL": "xhigh"}})]));
-        assert!(!effort_level_set(None, &[json!({"env": {"OTHER": "1"}})]));
-        // The shape the frontend reads (`ManagedClaudeEffort`).
-        let outside = crate::commands::OutsideClaudeEffort {
-            managed: crate::agent_adapter::ManagedEffort { locked: None, max: Some(Effort::High) },
-            exported: true,
-        };
-        assert_eq!(serde_json::to_value(outside).unwrap(), json!({"locked": null, "max": "high", "exported": true}));
     }
 }
 
@@ -6655,17 +6654,21 @@ mod orchestrator_tests {
     }
 
     /// #1895: every attempt records whether it left its effort to Claude Code,
-    /// before it runs: the first one does, the retry escalates to high.
+    /// before it runs, judged on what the stage states: the first one does, the
+    /// retry escalates to high, and a later run on the base tier does again. An
+    /// organization's level that an earlier attempt ran at, left in `effort`,
+    /// is neither the stage's own nor passed as its own.
     #[tokio::test]
     async fn each_attempt_records_whether_it_ran_at_claude_codes_default() {
         struct FailsOnce {
             db: Arc<Mutex<Db>>,
-            seen: Arc<Mutex<Vec<Option<bool>>>>,
+            seen: Arc<Mutex<Vec<(Option<bool>, Option<crate::providers::Effort>)>>>,
         }
         #[async_trait::async_trait]
         impl AgentRunner for FailsOnce {
             async fn run(&self, stage: &StageSpec, input: &StageInput, ctx: &StageContext) -> crate::error::AppResult<StageOutcome> {
-                self.seen.lock().push(self.db.lock().run_stage_effort_default(&stage.stage_id)?);
+                let recorded = self.db.lock().run_stage_effort_default(&stage.stage_id)?;
+                self.seen.lock().push((recorded, stage.effort));
                 let mut out = MockRunner.run(stage, input, ctx).await?;
                 if self.seen.lock().len() == 1 {
                     out.status = StageStatus::Failed;
@@ -6674,12 +6677,27 @@ mod orchestrator_tests {
                 Ok(out)
             }
         }
+        use crate::providers::Effort;
         let (db, run) = esc_run_on("cli", "claude-sonnet-5-6", None, None, Some("high"));
+        let id = db.lock().list_run_stages(&run).unwrap()[0].id.clone();
+        let organization = |db: &Db| db.set_run_stage_effort(&id, Some(Effort::Medium)).unwrap();
+        organization(&db.lock());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let runner = FailsOnce { db: Arc::clone(&db), seen: Arc::clone(&seen) };
         let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
-        Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(runner)).run_to_pause(&run).await.unwrap();
-        assert_eq!(*seen.lock(), vec![Some(true), Some(false)]);
+        let orch = Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(runner));
+        orch.run_to_pause(&run).await.unwrap();
+        assert_eq!(*seen.lock(), vec![(Some(true), None), (Some(false), Some(Effort::High))]);
+        // Back to the base tier on a model of the director's choice.
+        {
+            let db = db.lock();
+            organization(&db);
+            db.reset_run_stage(&id, Some("claude-opus-5-6"), None).unwrap();
+            assert_eq!(db.run_stage_effort_default(&id).unwrap(), Some(false), "what the retry recorded");
+            db.set_run_status(&run, "running", false).unwrap();
+        }
+        orch.run_to_pause(&run).await.unwrap();
+        assert_eq!(seen.lock()[2..], [(Some(true), None)]);
     }
 
     #[test]

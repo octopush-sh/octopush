@@ -136,25 +136,23 @@ pub(crate) fn managed_stage_effort(
 }
 
 /// Whether a stage leaves its effort to Claude Code (#1895): a Claude Code CLI
-/// stage that set no level of its own, so the CLI's per-model default applies
-/// (or the person's `CLAUDE_CODE_EFFORT_LEVEL`, or an organization's managed
-/// level, which `effort` records). Pure.
+/// stage that set no level of its own, so the CLI's per-model default applies,
+/// or the level the person chose in Claude Code, or an organization's (which
+/// `effort` records). Pure.
 pub(crate) fn runs_at_claude_default_effort(substrate: &str, model: &str, effort: Option<crate::providers::Effort>) -> bool {
     substrate == "cli" && effort.is_none() && cli_runner::dialect_for_model(model) == cli_runner::CliDialect::Claude
 }
 
 /// [`runs_at_claude_default_effort`] for the attempt a run stage is about to
 /// make: once escalated, it runs on the escalate model (or the base) at the
-/// escalate effort (or the base effort), so that is what is judged. `recorded`
-/// is what the row says of its last attempt: after one that left its effort to
-/// Claude Code, a level in `effort` is the organization's, written there when
-/// it ran, not the stage's own. Pure.
-pub(crate) fn attempt_runs_at_claude_default_effort(stage: &crate::db::RunStageRow, recorded: Option<bool>) -> bool {
-    let own = stage.effort.filter(|_| recorded != Some(true));
+/// escalate effort (or the base effort), so that is what is judged. `stated`
+/// is the level the stage itself states ([`crate::db::Db::stated_effort`]),
+/// not the one its row says an attempt ran at. Pure.
+pub(crate) fn attempt_runs_at_claude_default_effort(stage: &crate::db::RunStageRow, stated: Option<crate::providers::Effort>) -> bool {
     let (model, effort) = if stage.escalated {
-        (stage.escalate_model.as_deref().unwrap_or(&stage.agent_model), stage.escalate_effort.or(own))
+        (stage.escalate_model.as_deref().unwrap_or(&stage.agent_model), stage.escalate_effort.or(stated))
     } else {
-        (stage.agent_model.as_str(), own)
+        (stage.agent_model.as_str(), stated)
     };
     runs_at_claude_default_effort(&stage.substrate, model, effort)
 }
@@ -1428,14 +1426,17 @@ impl Orchestrator {
             crate::agent_adapter::ManagedEffort::default()
         };
         let cli_version = crate::agent_adapter::claude_cli_version_cached().and_then(|v| v.version);
-        let base_effort = managed_stage_effort(&stage.substrate, &stage.agent_model, stage.effort, &managed_effort, cli_version.as_deref());
-        // Whether this attempt left its effort to Claude Code (#1895), beside
-        // that effort, so like is compared with like.
-        {
+        // The level the stage itself states: an organization's level that an
+        // earlier attempt ran at isn't one.
+        let stated_effort = {
             let db = self.db.lock();
-            let recorded = db.run_stage_effort_default(&stage.id)?;
-            db.set_run_stage_effort_default(&stage.id, attempt_runs_at_claude_default_effort(stage, recorded))?;
-        }
+            let stated = db.stated_effort(stage)?;
+            // Whether this attempt leaves its effort to Claude Code (#1895),
+            // beside that effort, so like is compared with like.
+            db.set_run_stage_effort_default(&stage.id, attempt_runs_at_claude_default_effort(stage, stated))?;
+            stated
+        };
+        let base_effort = managed_stage_effort(&stage.substrate, &stage.agent_model, stated_effort, &managed_effort, cli_version.as_deref());
         if base_effort != stage.effort {
             self.db.lock().set_run_stage_effort(&stage.id, base_effort)?;
         }
@@ -1456,7 +1457,7 @@ impl Orchestrator {
                 managed_stage_effort(
                     &stage.substrate,
                     Self::effective_model(stage),
-                    stage.escalate_effort.or(stage.effort),
+                    stage.escalate_effort.or(stated_effort),
                     &managed_effort,
                     cli_version.as_deref(),
                 )

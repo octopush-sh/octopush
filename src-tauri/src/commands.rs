@@ -10779,37 +10779,20 @@ pub async fn managed_model_pricing() -> AppResult<Option<crate::agent_adapter::M
         .map_err(|e| AppError::Other(format!("pricing task failed: {e}")))
 }
 
-/// What sets a Claude Code stage's effort from outside its crew.
-#[derive(Serialize, Clone, Copy, Debug, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct OutsideClaudeEffort {
-    #[serde(flatten)]
-    pub managed: crate::agent_adapter::ManagedEffort,
-    /// The person sets `CLAUDE_CODE_EFFORT_LEVEL`, so a stage with no effort
-    /// of its own doesn't run at Claude Code's default (#1895). Only whether
-    /// it is set leaves the backend.
-    pub exported: bool,
-}
-
 /// Pipeline builder and Direct launcher: the effort an organization locked or
 /// capped in Claude Code's managed settings on this Mac (read-only, #1502),
-/// for the note on a Claude Code stage's effort, and whether the person sets
-/// one for every session (#1895). The lock is left out on a known Claude Code
-/// older than the release that honours it.
+/// for the note on a Claude Code stage's effort. The lock is left out on a
+/// known Claude Code older than the release that honours it.
 #[tauri::command]
-pub async fn managed_claude_effort() -> AppResult<OutsideClaudeEffort> {
-    // The first read of the login shell's env may wait on its rc files; keep
-    // both off the async runtime.
-    let (mut managed, exported) = tokio::task::spawn_blocking(|| {
-        (crate::agent_adapter::read_managed_effort(), crate::orchestrator::cli_runner::person_sets_effort_level())
-    })
-    .await
-    .map_err(|e| AppError::Other(format!("effort task failed: {e}")))?;
+pub async fn managed_claude_effort() -> AppResult<crate::agent_adapter::ManagedEffort> {
+    let mut managed = tokio::task::spawn_blocking(crate::agent_adapter::read_managed_effort)
+        .await
+        .map_err(|e| AppError::Other(format!("effort task failed: {e}")))?;
     let version = crate::agent_adapter::claude_cli_version_cached().and_then(|v| v.version);
     if version.is_some_and(|v| !crate::agent_adapter::version_at_least(&v, crate::agent_adapter::LOCKED_EFFORT_FLOOR)) {
         managed.locked = None;
     }
-    Ok(OutsideClaudeEffort { managed, exported })
+    Ok(managed)
 }
 
 /// Direct launcher: the one crew model (Claude Code CLI stages and their

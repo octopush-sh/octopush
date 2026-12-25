@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 const PIPE = { pipeline: { id: "p1", name: "Feature Factory", description: "d", isBuiltin: true, createdAt: "t" },
   stages: [
@@ -113,7 +113,7 @@ beforeEach(() => {
   storeState.load.mockResolvedValue(undefined);
   storeState.save.mockReset();
   managedEffortMock.mockReset();
-  managedEffortMock.mockResolvedValue({ locked: null, max: null, exported: false });
+  managedEffortMock.mockResolvedValue({ locked: null, max: null });
   toastMock.mockReset();
 });
 
@@ -1263,7 +1263,7 @@ describe("PipelineSetup, Atelier refined (#1352 PR 7)", () => {
   });
 });
 
-describe("PipelineSetup — pinning Claude Code's default effort (#1895)", () => {
+describe("PipelineSetup — pinning an effort left to Claude Code (#1895)", () => {
   const stage = (id: string, crew: string, position: number, over: object = {}) => ({
     id, pipelineId: crew, position, role: position ? "implement" : "plan", agentModel: "claude-sonnet-5-5", effort: null, substrate: "cli",
     checkpoint: false, loopTargetPosition: null, loopMaxIterations: 0, loopMode: null, maxIterations: 25, posX: null, posY: null,
@@ -1283,7 +1283,7 @@ describe("PipelineSetup — pinning Claude Code's default effort (#1895)", () =>
     resetManagedClaudeEffortCache();
     cliVersionMock.mockResolvedValue({ version: "2.1.354", floor: "2.1.314", belowFloor: false });
     render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={onBegin} executingRun={false} onEditPipeline={vi.fn()} />);
-    await screen.findByText("· default");
+    await screen.findByText("· auto");
     fireEvent.click(screen.getByRole("button", { name: "Edit the crew" }));
     return onBegin;
   };
@@ -1306,10 +1306,31 @@ describe("PipelineSetup — pinning Claude Code's default effort (#1895)", () =>
       { agentModel: "claude-sonnet-5-6", effort: "medium" },
     ]);
     // The launcher is on the copy now, with the pick still in place.
-    expect(screen.queryByText("· default")).toBeNull();
+    expect(screen.queryByText("· auto")).toBeNull();
+    expect(screen.getByRole("button", { name: "Close the crew editor" })).toHaveAttribute("aria-expanded", "true");
     fireEvent.click(screen.getByRole("button", { name: "Begin the run" }));
     expect(onBegin.mock.calls[0].slice(0, 3)).toEqual(["copy", "build it", [[0, "m2"]]]);
     expect(toastMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps the focus on the pinned stage, on a built-in's copy and on a crew saved in place", async () => {
+    for (const builtin of [true, false]) {
+      const id = builtin ? "copy" : "c";
+      storeState.pipelines = [crew(builtin ? "b" : "c", builtin)];
+      storeState.save.mockImplementation(async () => {
+        storeState.pipelines = [...(builtin ? [crew("b", true)] : []), crew(id, false, "resaved", { effort: "medium" })];
+        return id;
+      });
+      await renderLauncher();
+      const pin = screen.getByRole("button", { name: "Pin medium" });
+      pin.focus();
+      await act(async () => { fireEvent.click(pin); });
+      // The store mock doesn't render on its own: a crew saved in place shows at the next one.
+      if (!builtin) fireEvent.change(screen.getByRole("textbox", { name: /brief|task/i }), { target: { value: "again" } });
+      expect(screen.queryByRole("button", { name: "Pin medium" })).toBeNull();
+      expect(document.activeElement).toBe(screen.getByRole("group", { name: /^implement$/i }));
+      cleanup();
+    }
   });
 
   it("says when the save fails, and stays on the crew", async () => {

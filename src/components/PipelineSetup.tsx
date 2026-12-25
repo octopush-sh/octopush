@@ -214,12 +214,14 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
     [selected, substrates],
   );
 
-  // Pin the level Claude Code's default runs a stage at (#1895): saved like a
+  // Pin the level Claude Code starts a stage at (#1895): saved like a
   // builder edit; a builtin is forked and the launcher follows the fork. A
   // save writes every stage, so the crew is read again first: if it was saved
   // elsewhere meanwhile (octopush-mcp), the stage the person saw is gone (a
   // save gives every stage a new id) and nothing is written over it.
-  const pinStageEffort = async (stage: PipelineStage, level: Effort) => {
+  // The crew editor stays open on the copy, on the stage that was pinned.
+  const [pinnedCopy, setPinnedCopy] = useState<{ id: string; of: string } | null>(null);
+  const pinStageEffort = async (stage: PipelineStage, level: Effort): Promise<boolean> => {
     const crewId = stage.pipelineId;
     try {
       await usePipelineStore.getState().load();
@@ -228,13 +230,16 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
       const crew = now.find((p) => p.pipeline.id === crewId);
       if (!crew?.stages.some((s) => s.id === stage.id)) throw new Error("This crew changed since the launcher read it. Check it and pin again.");
       const saved = await save(pinEffortDraft(crew, stage.position, level));
+      if (saved !== crewId) setPinnedCopy({ id: saved, of: crewId });
       setSelectedId((current) => (current === crewId ? saved : current));
+      return true;
     } catch (e) {
       pushToast({
         level: "error",
         title: "Couldn't pin this stage's effort",
         body: (e instanceof Error ? e.message : String(e)).replace(/^other: /, ""),
       });
+      return false;
     }
   };
 
@@ -1065,7 +1070,7 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                   <p className="mb-2.5 text-[12.5px] leading-[1.5] text-octo-sage">{selected.pipeline.description}</p>
                 )}
                 <StageFlow
-                  key={selected.pipeline.id}
+                  key={pinnedCopy?.id === selected.pipeline.id ? pinnedCopy.of : selected.pipeline.id}
                   stages={effectiveStages}
                   overrides={overrides}
                   onOverride={(position, model) => setOverrides((prev) => ({ ...prev, [position]: model }))}

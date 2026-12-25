@@ -28,8 +28,6 @@ describe("claudeDefaultEffort", () => {
     expect(claudeDefaultEffort("cli", "claude-sonnet-5-6", null, null, null)).toBeNull();
     expect(claudeDefaultEffort("cli", "claude-sonnet-5-5", null, null, v)).toBeNull();
     expect(claudeDefaultEffort("api", "claude-sonnet-5-6", null, null, v)).toBeNull();
-    // CLAUDE_CODE_EFFORT_LEVEL is set: the stage runs at that, not at the default.
-    expect(claudeDefaultEffort("cli", "claude-sonnet-5-6", null, { locked: null, max: null, exported: true }, v)).toBeNull();
     // An organization's lock has its own note; a cap below medium moves it.
     expect(claudeDefaultEffort("cli", "claude-sonnet-5-6", null, { locked: "high", max: null }, v)).toBeNull();
     expect(claudeDefaultEffort("cli", "claude-sonnet-5-6", null, { locked: null, max: "low" }, v)).toBeNull();
@@ -37,7 +35,8 @@ describe("claudeDefaultEffort", () => {
   });
 
   it("words the note", () => {
-    expect(claudeDefaultEffortNote("medium")).toBe("Effort: Claude Code's default (medium)");
+    // Never that it runs at medium: a person can choose a level in Claude Code.
+    expect(claudeDefaultEffortNote("medium")).toBe("Effort: left to Claude Code (medium unless set elsewhere)");
   });
 });
 

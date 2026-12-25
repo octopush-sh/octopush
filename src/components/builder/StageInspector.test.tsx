@@ -322,26 +322,31 @@ describe("StageInspector — effort set by an organization (#1502)", () => {
   });
 });
 
-describe("StageInspector — Claude Code's default effort on 5.6 (#1895)", () => {
+describe("StageInspector — an effort left to Claude Code on 5.6 (#1895)", () => {
   beforeEach(() => {
     cliVersionMock.mockResolvedValue({ version: "2.1.354", floor: "2.1.314", belowFloor: false });
   });
 
-  it("says a Claude Code stage on Auto runs at Claude Code's default, and pins it in one click", async () => {
+  it("says a Claude Code stage on Auto leaves its level to Claude Code, and pins it in one click", async () => {
     const onPatch = renderInspector({ substrate: "cli", agentModel: "claude-sonnet-5-6", effort: null });
     const pin = await screen.findByRole("button", { name: "Pin medium" });
     const line = document.querySelector('[data-tour="builder-stage-default-effort"]');
-    expect(line?.textContent).toContain("Effort: Claude Code's default (medium)");
+    expect(line?.textContent).toContain("Effort: left to Claude Code (medium unless set elsewhere)");
     fireEvent.click(pin);
     expect(onPatch).toHaveBeenCalledWith({ effort: "medium" });
   });
 
-  it("stays out of the way when the person sets CLAUDE_CODE_EFFORT_LEVEL", async () => {
-    managedEffortMock.mockResolvedValue({ locked: null, max: null, exported: true });
-    renderInspector({ substrate: "cli", agentModel: "claude-sonnet-5-6", effort: null });
-    await act(() => new Promise((r) => setTimeout(r, 0)));
-    expect(cliVersionMock).toHaveBeenCalled();
-    expect(screen.queryByRole("button", { name: "Pin medium" })).toBeNull();
+  it("moves the focus from the pin to the level it chose", async () => {
+    const props = { ancestors: [], loop: noopLoop, onSetLoop: vi.fn(), onClose: vi.fn() };
+    const stage = { substrate: "cli" as const, agentModel: "claude-sonnet-5-6", effort: null };
+    const onPatch = vi.fn((p: Partial<StageNodeData>) => view.rerender(<StageInspector node={mkNode({ ...stage, ...p })} onPatch={onPatch} {...props} />));
+    const view = render(<StageInspector node={mkNode(stage)} onPatch={onPatch} {...props} />);
+    const pin = await screen.findByRole("button", { name: "Pin medium" });
+    pin.focus();
+    fireEvent.click(pin);
+    const reasoning = screen.getByRole("radiogroup", { name: "Reasoning effort" });
+    expect(document.activeElement).toBe(within(reasoning).getByRole("radio", { checked: true }));
+    expect(document.activeElement?.textContent).toMatch(/^Med/);
   });
 
   it("stays out of the way for a stage with its own level, a 5.5 model or an API stage", async () => {

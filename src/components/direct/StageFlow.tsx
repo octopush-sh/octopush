@@ -1,20 +1,19 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ArrowUp, Pencil } from "lucide-react";
 import type { PipelineStage } from "../../lib/ipc";
 import { TOOLS } from "../builder/graph";
 import { iconForRole } from "../../lib/roleIcons";
 import { shortModel } from "../../lib/modelLabel";
 import { stageTitle } from "../../lib/stageMeta";
-import { crewClaudeModels, effortApplies } from "../../lib/claudeCli";
+import { crewClaudeModels, effortApplies, loadClaudeCliVersion } from "../../lib/claudeCli";
 import { effectiveClaudeEffort, managedEffortBinds, managedEffortNote, useManagedClaudeEffort } from "../../lib/managedEffort";
 import {
-  claudeDefaultEffort, claudeDefaultEffortNote, escalatedClaudeDefaultEffort, escalatedDefaultEffortNote, pinEffortTitle,
-  useClaudeVersionForDefaults,
+  claudeDefaultEffort, claudeDefaultEffortNote, escalatedClaudeDefaultEffort, escalatedDefaultEffortNote, pinEffortTitle, usePinFocus,
 } from "../../lib/claudeDefaultEffort";
 import type { Effort, ManagedClaudeEffort } from "../../lib/ipc";
 import { ModelPicker } from "../ModelPicker";
 import { Reveal } from "../primitives/Reveal";
-import { Button, IconAction } from "../controls/Button";
+import { Button, FOCUS_RING, IconAction } from "../controls/Button";
 import { tourId } from "../../lib/tour/ids";
 
 interface Props {
@@ -24,10 +23,10 @@ interface Props {
   overrides: Record<number, string>;
   onOverride: (position: number, model: string) => void;
   /** How the crew is saved, and the save of `level` as one stage's own effort
-   *  (#1895). Offered only where the saved stage itself runs at Claude Code's
-   *  default: a model picked for this run says nothing about the crew. Absent
-   *  = no pin offered. */
-  pin?: { savedStages: PipelineStage[]; save: (stage: PipelineStage, level: Effort) => Promise<void> };
+   *  (#1895), true once it is. Offered only where the saved stage itself
+   *  leaves its level to Claude Code: a model picked for this run says nothing
+   *  about the crew. Absent = no pin offered. */
+  pin?: { savedStages: PipelineStage[]; save: (stage: PipelineStage, level: Effort) => Promise<boolean> };
 }
 
 /** The escalation-policy label for a stage running `model`: the escalate model
@@ -69,7 +68,14 @@ export function StageFlow({ stages, overrides, onOverride, pin }: Props) {
   const managed = useManagedClaudeEffort(hasCli);
   // The installed Claude Code, only for a crew with a Claude Code stage: its
   // default effort on 5.6 models moved (#1895).
-  const cliVersion = useClaudeVersionForDefaults(crewClaudeModels(stages, overrides).length > 0);
+  const usesClaude = crewClaudeModels(stages, overrides).length > 0;
+  const [cliVersion, setCliVersion] = useState<string | null>(null);
+  useEffect(() => {
+    if (!usesClaude) return;
+    let alive = true;
+    void loadClaudeCliVersion().then((v) => { if (alive) setCliVersion(v?.version ?? null); });
+    return () => { alive = false; };
+  }, [usesClaude]);
   const defaultEffort = (s: PipelineStage, model: string) => claudeDefaultEffort(s.substrate, model, s.effort, managed, cliVersion);
   const pinFor = (position: number) => {
     const saved = pin?.savedStages.find((s) => s.position === position);
@@ -91,6 +97,8 @@ export function StageFlow({ stages, overrides, onOverride, pin }: Props) {
             const looping = s.loopTargetPosition !== null;
             const { effort, note } = stageEffort(s, model, managed);
             const byDefault = defaultEffort(s, model);
+            // Said in the tooltip and on the card: on the line a mark more cuts
+            // the stage's name in a 960px window.
             const escDefault = escalatedClaudeDefaultEffort(s, model, managed, cliVersion);
             return (
               <span key={s.id} className="flex items-center">
@@ -118,7 +126,7 @@ export function StageFlow({ stages, overrides, onOverride, pin }: Props) {
                 )}
                 {byDefault && (
                   <span className="ml-1.5 font-mono text-[10px] text-octo-mute" title={claudeDefaultEffortNote(byDefault)}>
-                    · default
+                    · auto
                   </span>
                 )}
                 {escLabel && (
@@ -126,7 +134,7 @@ export function StageFlow({ stages, overrides, onOverride, pin }: Props) {
                     className="ml-1.5 font-mono text-[10px] text-octo-mute"
                     title={`Escalates to ${s.escalateModel ?? "higher effort"} if this stage fails${escDefault ? `. ${escalatedDefaultEffortNote(escDefault)}` : ""}`}
                   >
-                    · <ArrowUp size={10} aria-hidden className="inline align-[-1px]" /> {escLabel}{escDefault && " · default"}
+                    · <ArrowUp size={10} aria-hidden className="inline align-[-1px]" /> {escLabel}
                   </span>
                 )}
                 {looping && (
@@ -154,11 +162,14 @@ export function StageFlow({ stages, overrides, onOverride, pin }: Props) {
       </div>
 
       {everOpened && (
-        <Reveal open={editing}>
-          <div className="flex flex-wrap gap-3 pt-3">
+        // 4px of room around the cards, for the ring of a focused one.
+        <Reveal open={editing} className="-mx-1">
+          <div className="flex flex-wrap gap-3 px-1 pb-1 pt-3">
             {sorted.map((s, i) => (
+              // By position: every save gives the stages new ids, and the card
+              // a pin was pressed on has to stay to keep the focus.
               <CrewCard
-                key={s.id}
+                key={s.position}
                 stage={s}
                 index={i}
                 model={overrides[s.position] ?? s.agentModel}
@@ -190,14 +201,18 @@ function CrewCard({
   index: number;
   model: string;
   managed: ManagedClaudeEffort | null;
-  /** The level Claude Code's default runs this stage at, when worth saying (#1895). */
+  /** The level Claude Code starts this stage at when it states none, when worth
+   *  saying (#1895). */
   byDefault: Effort | null;
-  /** The same for its retry, when only that runs at the default. */
+  /** The same for its retry, when only that is left to Claude Code. */
   escalatedByDefault: Effort | null;
   onModel: (m: string) => void;
-  onPin?: (level: Effort) => Promise<void>;
+  onPin?: (level: Effort) => Promise<boolean>;
 }) {
   const [pinning, setPinning] = useState(false);
+  // After a pin the focus goes to the card; its next control is the model.
+  const card = useRef<HTMLDivElement>(null);
+  const pinned = usePinFocus(byDefault, () => card.current);
   const Icon = iconForRole(stage.role);
   const cliManaged = stage.substrate === "cli";
   // `!stage.tools` covers both null (archetype default = all) and a legacy row
@@ -209,7 +224,11 @@ function CrewCard({
 
   return (
     <div
-      className="octo-rise-in flex w-[210px] shrink-0 flex-col gap-2.5 rounded-pop border border-octo-hairline-soft bg-octo-panel px-3.5 py-3 shadow-[var(--lift-soft)]"
+      ref={card}
+      role="group"
+      aria-label={stageTitle(stage)}
+      tabIndex={-1}
+      className={`octo-rise-in flex w-[210px] shrink-0 flex-col gap-2.5 rounded-pop border border-octo-hairline-soft bg-octo-panel px-3.5 py-3 shadow-[var(--lift-soft)] ${FOCUS_RING}`}
       style={{ animationDelay: `calc(${Math.min(index, 8)} * var(--stagger-step))` }}
     >
       <div className="flex items-center gap-2">
@@ -297,7 +316,11 @@ function CrewCard({
               disabledReason={pinning ? "Saving…" : null}
               onClick={() => {
                 setPinning(true);
-                void onPin(byDefault).finally(() => setPinning(false));
+                pinned.current = true;
+                void onPin(byDefault).then((saved) => {
+                  if (!saved) pinned.current = false;
+                  setPinning(false);
+                });
               }}
               className="-ml-2"
             >

@@ -3924,7 +3924,7 @@ impl CliDialect {
     /// Codex has no such variable (its `-c` override already wins).
     pub fn stage_env_remove(&self, effort: Option<crate::providers::Effort>) -> Vec<&'static str> {
         if effort.is_some() && *self == CliDialect::Claude {
-            vec![EFFORT_LEVEL_ENV]
+            vec!["CLAUDE_CODE_EFFORT_LEVEL"]
         } else {
             Vec::new()
         }
@@ -4987,34 +4987,11 @@ pub(crate) fn stage_inner_sandbox_on(workspace: &std::path::Path) -> bool {
     inner_sandbox_on(&stage_settings_docs(workspace))
 }
 
-/// The effort a person sets for every Claude Code session on this Mac. A stage
-/// with no effort of its own runs at it ([`CliDialect::stage_env_remove`]).
-pub const EFFORT_LEVEL_ENV: &str = "CLAUDE_CODE_EFFORT_LEVEL";
-
-/// Whether [`EFFORT_LEVEL_ENV`] is set, from `process` (its value in the env a
-/// stage's CLI process gets) and the `env` block of `settings`
-/// ([`settings_env_value`]). A blank value is unset. Pure.
-pub(crate) fn effort_level_set(process: Option<&str>, settings: &[Value]) -> bool {
-    settings_env_value(EFFORT_LEVEL_ENV, process, settings).is_some_and(|v| !v.trim().is_empty())
-}
-
-/// [`effort_level_set`] on this Mac: the login-shell or app env, then the
-/// managed and the user's Claude Code settings. A worktree's own settings
-/// aren't read: the builder has no worktree.
-pub(crate) fn person_sets_effort_level() -> bool {
-    effort_level_set(stage_env_value(EFFORT_LEVEL_ENV).as_deref(), &claude_settings_docs(None))
-}
-
-/// The Claude Code settings documents a stage in `workspace` runs under.
+/// The Claude Code settings documents a stage in `workspace` runs under,
+/// highest precedence first: the managed settings files merged, the
+/// worktree's `.claude/settings.local.json` and `.claude/settings.json`, and
+/// the user's settings. A file that is missing or doesn't read is skipped.
 fn stage_settings_docs(workspace: &std::path::Path) -> Vec<Value> {
-    claude_settings_docs(Some(workspace))
-}
-
-/// Claude Code's settings documents, highest precedence first: the managed
-/// settings files merged, `workspace`'s `.claude/settings.local.json` and
-/// `.claude/settings.json`, and the user's settings. A file that is missing or
-/// doesn't read is skipped.
-fn claude_settings_docs(workspace: Option<&std::path::Path>) -> Vec<Value> {
     use crate::otel_run_cost::{read_settings_file, user_settings_path, SettingsFile};
     let mut docs: Vec<Value> = crate::agent_adapter::merge_managed_files(&crate::agent_adapter::read_managed_settings_files(
         std::path::Path::new(crate::agent_adapter::MANAGED_SETTINGS_DIR),
@@ -5022,8 +4999,8 @@ fn claude_settings_docs(workspace: Option<&std::path::Path>) -> Vec<Value> {
     .into_iter()
     .collect();
     let files = [
-        workspace.map(|w| w.join(".claude").join("settings.local.json")),
-        workspace.map(|w| w.join(".claude").join("settings.json")),
+        Some(workspace.join(".claude").join("settings.local.json")),
+        Some(workspace.join(".claude").join("settings.json")),
         user_settings_path(),
     ];
     for path in files.into_iter().flatten() {
