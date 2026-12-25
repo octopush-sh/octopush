@@ -27244,6 +27244,34 @@ mod cli_command_idle_tests {
     }
 
     #[test]
+    fn a_short_retry_inside_the_bedrock_stream_window_does_not_blame_the_retry_watchdog() {
+        // Watchdog on, CLAUDE_STREAM_IDLE_TIMEOUT_MS=900000, Bedrock on 2.1.354:
+        // a 10s retry then silence stalls in the 16-minute stream window, which
+        // read_stream picks over the retry's ~5-minute one.
+        let stream = stream_idle_window(true, Some("900000"), true, Some("2.1.354"));
+        assert_eq!(stream, Some(Duration::from_secs(960)));
+        let limits = ReadLimits { stream_idle: stream, ..ReadLimits::for_stage(None, true) };
+        let retry = retry_idle_window(&limits, Duration::from_secs(10));
+        let stall = IdleStall {
+            tool: None,
+            window: retry.max(stream.unwrap()),
+            after_retry: Some("overloaded".into()),
+            before_first_request: false,
+        };
+        assert_eq!(retry_watchdog_timeout_message(&stall, &limits), None);
+        assert_eq!(
+            idle_timeout_message(&stall, Some("2.1.354")),
+            "timed out — no output for 16 minutes after an API retry (overloaded)"
+        );
+        // A retry the watchdog stretched past the stream window still names it.
+        let long_retry = IdleStall { window: retry_idle_window(&limits, Duration::from_secs(1_500)), ..stall };
+        assert_eq!(
+            retry_watchdog_timeout_message(&long_retry, &limits).as_deref(),
+            Some("timed out — Claude Code was still waiting out an API outage (CLAUDE_CODE_RETRY_WATCHDOG) after 30 minutes")
+        );
+    }
+
+    #[test]
     fn the_retry_watchdog_is_read_from_the_env_and_settings_env_blocks() {
         let env = |v: Value| json!({ "env": { "CLAUDE_CODE_RETRY_WATCHDOG": v } });
         assert!(!retry_watchdog_on(None, &[]));

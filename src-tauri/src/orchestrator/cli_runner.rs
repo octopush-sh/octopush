@@ -5168,11 +5168,13 @@ pub(crate) fn idle_timeout_message(stall: &IdleStall, cli_version: Option<&str>)
 /// still waiting out an API outage (CLAUDE_CODE_RETRY_WATCHDOG) after 65
 /// minutes". Only when the variable lengthened the wait: the window is past
 /// the longest one a retry gets without it ([`MAX_RETRY_DELAY`] plus
-/// `limits.idle`). `None` without the variable, after a shorter retry, with
-/// a tool call open, or when the last line was no retry
-/// ([`idle_timeout_message`] then).
+/// `limits.idle`) and isn't the Bedrock stream window
+/// ([`ReadLimits::stream_idle`]), which a short retry can sit inside. `None`
+/// without the variable, after a shorter retry, with a tool call open, or
+/// when the last line was no retry ([`idle_timeout_message`] then).
 pub(crate) fn retry_watchdog_timeout_message(stall: &IdleStall, limits: &ReadLimits) -> Option<String> {
-    let lengthened = stall.window > MAX_RETRY_DELAY.saturating_add(limits.idle);
+    let lengthened =
+        stall.window > MAX_RETRY_DELAY.saturating_add(limits.idle) && limits.stream_idle != Some(stall.window);
     if !limits.retry_watchdog || !lengthened || stall.tool.is_some() || stall.after_retry.is_none() {
         return None;
     }
