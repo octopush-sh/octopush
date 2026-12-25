@@ -77,6 +77,17 @@ export function isSkillPromptFailed(error: string | null): boolean {
   return !!error && error.split("\n").includes(SKILL_PROMPT_MARKER);
 }
 
+/** The marker `cli_runner::apply_gateway_key_refused` (`GATEWAY_KEY_REFUSED`)
+ *  puts on a stage whose gateway answered 401 on Claude Code 2.1.353+, which
+ *  no longer sends ANTHROPIC_AUTH_TOKEN as x-api-key (#1819). */
+const GATEWAY_KEY_MARKER = "(halt: gateway_key_refused)";
+
+/** Whether a stage error is such a refusal: no retry or model fixes it; the
+ *  director sets ANTHROPIC_API_KEY or an apiKeyHelper. */
+export function isGatewayKeyRefused(error: string | null): boolean {
+  return !!error && error.split("\n").includes(GATEWAY_KEY_MARKER);
+}
+
 /** The instruction files a thrash halt names (its `file: ` lines, in order;
  *  `cli_runner::compaction_thrash_files`). Paths only. */
 export function thrashFiles(error: string | null): string[] {
@@ -144,6 +155,18 @@ export function haltCause(error: string | null, maxIterations: number): HaltCaus
       title: cut < 0 ? line : line.slice(0, cut),
       remedy: `Claude Code stopped before the first turn, so nothing ran. A retry or a stronger model gets the same prompt, so the run waits for you. ${fix}`,
       preferRerun: true,
+    };
+  }
+  if (isGatewayKeyRefused(raw)) {
+    // "Your gateway answered 401: Claude Code 2.1.353+ no longer sends
+    // ANTHROPIC_AUTH_TOKEN as x-api-key. Set ANTHROPIC_API_KEY …, then run the
+    // stage again." — `GATEWAY_KEY_REFUSED_LINE`; the cause ends at the first ": ".
+    const line = raw.split("\n")[0];
+    const cut = line.indexOf(": ");
+    const fix = cut < 0 ? "Set ANTHROPIC_API_KEY to your gateway token, or add an apiKeyHelper." : line.slice(cut + 2);
+    return {
+      title: cut < 0 ? "Your gateway answered 401" : line.slice(0, cut),
+      remedy: `A retry or a stronger model sends the same headers, so the run waits for you. ${fix}`,
     };
   }
   if (isDeferredToolHalt(raw)) {
