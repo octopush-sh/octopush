@@ -63,6 +63,59 @@ export const HUMAN_ONLY = [
 ];
 
 /**
+ * Paths an agent PR may change but this script never merges (#2040): the PM
+ * reviews those itself. By area, which the reason names. `x.rs` stands for the
+ * folder `x/` too. The stored schema is one more area, by content (changesSchema);
+ * more credentials live in auth.rs, settings.rs and entitlement.rs (HUMAN_ONLY).
+ */
+export const PM_REVIEW = {
+  "the ship-nothing barrier": ["src-tauri/src/ship_barrier.rs", "src-tauri/src/ship_guard.rs", "src-tauri/src/orchestrator/read_only.rs", "src-tauri/src/mission.rs"],
+  "the sandbox": ["src-tauri/src/orchestrator/sandbox.rs", "src-tauri/src/orchestrator/boundary.rs"],
+  "the secret guard": ["src-tauri/src/secret_scan.rs", "src-tauri/src/secret_places.rs"],
+  "the Talk guard": ["src-tauri/src/talk_guard.rs", "src-tauri/src/permissions.rs", "src-tauri/src/mcp/trust.rs"],
+  "credentials": ["src-tauri/src/mcp/secrets.rs", "src-tauri/src/entitlement_token.rs", "src-tauri/src/connection.rs", "src-tauri/src/issue_tracker/epiku.rs"],
+  "repo hooks": ["src-tauri/src/repo_hooks.rs", "src-tauri/src/mcp/approval.rs", "src-tauri/src/codex_trust.rs"],
+};
+const pmAreas = (paths) => {
+  const touches = (file) => paths.map((p) => p.toLowerCase()).some((p) => p === file || p.startsWith(file.replace(/\.rs$/, "/")));
+  return Object.keys(PM_REVIEW).filter((area) => PM_REVIEW[area].some(touches));
+};
+
+/** Where the stored schema is: every table, column and migration (CLAUDE.md, "Backend"). */
+export const SCHEMA_FILE = "src-tauri/src/db.rs";
+const SCHEMA_SQL = /\b(CREATE|ALTER|DROP)\b.*\b(TABLE|INDEX|VIEW|TRIGGER|COLUMN)\b/i;
+/** The first and last line (from 0) of `migrate` and of each function it calls (the backfills); null without a `migrate`. */
+export function schemaSpans(source) {
+  const lines = source.split("\n");
+  const body = (name) => {
+    const fn = new RegExp(`^ *(pub\\S* )?fn ${name}\\b`);
+    const from = lines.findIndex((l) => fn.test(l));
+    const to = from < 0 ? -1 : lines.indexOf(`${/^ */.exec(lines[from])[0]}}`, from); // rustfmt closes it at its own indentation
+    return to < 0 ? null : [from, to];
+  };
+  const migrate = body("migrate");
+  if (!migrate) return null;
+  const called = [...lines.slice(...migrate).join("\n").matchAll(/\bself\.(\w+)\(|\b(add_column_if_missing)\(/g)].map((m) => m[1] ?? m[2]);
+  return [migrate, ...[...new Set(called)].map(body).filter(Boolean)];
+}
+/**
+ * Does this diff of SCHEMA_FILE change the stored schema: a line of schemaSpans,
+ * or SQL that makes, alters or drops something? `source` is the file at the PR's
+ * head. Without a diff, or without a `migrate`, it can't be ruled out: yes.
+ */
+export function changesSchema(patch, source) {
+  const spans = schemaSpans(source);
+  if (!patch || !spans) return true;
+  let at = 0; // the line of `source` the diff is at
+  return patch.split("\n").some((l) => {
+    const hunk = /^@@ -\S+ \+(\d+)/.exec(l);
+    if (hunk) { at = Number(hunk[1]) - 1; return false; }
+    const here = l.startsWith("-") ? at : at++;
+    return /^[-+]/.test(l) && (SCHEMA_SQL.test(l) || spans.some(([from, to]) => here >= from && here <= to));
+  });
+}
+
+/**
  * octopush-web's human-only paths (its CLAUDE.md "Human-only areas"), plus the
  * same agent-instruction, git-attribute and dependency guards as the app. An
  * agent's web PR may not touch them (publish-build.mjs), and `merge web#N`
@@ -391,10 +444,11 @@ export function reviewRounds(comments, reviewer) {
  *   - `queue`: main has a merge queue (true), none (false), "error" when its rules couldn't be read,
  *     or `{ mode: "incomplete", missing }` when it doesn't require CI's checks (merge-queue.mjs queueMode);
  *   - `canEnqueue`: this run holds the token to put a PR in that queue (OCTOPUSH_QUEUE_TOKEN);
- *   - `queueState`: "error" when the PR's place in that queue couldn't be read.
+ *   - `queueState`: "error" when the PR's place in that queue couldn't be read;
+ *   - `schema`: whether the PR changes the stored schema (changesSchema), "error" when that couldn't be read.
  * Paused, conflicted and not-yet reasons are transient: they never park the PR.
  */
-export function refusals({ pr, files, ci, verdict, ids, betaLive, userVisible = null, main = null, behind = null, release = null, queue = false, canEnqueue = false, queueState = null }) {
+export function refusals({ pr, files, ci, verdict, ids, betaLive, userVisible = null, main = null, behind = null, release = null, queue = false, canEnqueue = false, queueState = null, schema = false }) {
   const r = [];
   const labels = labelsOf(pr);
   if (!betaLive) r.push("the beta channel isn't live yet (no .github/workflows/promote.yml on main) — auto-merge would reach every user");
@@ -423,6 +477,9 @@ export function refusals({ pr, files, ci, verdict, ids, betaLive, userVisible = 
   const paths = files.flatMap((f) => [f.filename, f.previous_filename].filter(Boolean));
   const blocked = [...new Set(paths.filter((n) => HUMAN_ONLY.some((re) => re.test(n))))];
   if (blocked.length) r.push(`touches human-only paths: ${blocked.join(", ")}`);
+  const areas = [...pmAreas(paths), ...(schema === true ? ["the stored schema"] : [])];
+  if (areas.length) r.push(`the PM reviews this one: it changes ${areas.join(", ")}`);
+  if (schema === "error") r.push(`paused: can't read what changes in ${SCHEMA_FILE} — retried next run`);
   // The reviewer's answer wins either way; only without one does the path heuristic decide.
   const visible = typeof userVisible === "boolean" ? userVisible : files.some((f) => USER_VISIBLE(f.filename));
   const hasChangeset = files.some((f) => CHANGESET.test(f.filename) && f.status !== "removed");
@@ -686,8 +743,11 @@ export function tryMerge(gh, actGh, n, ids, { waitMs = 3000, tries = 6, queueGh 
     return { merged: false, leftAlone: true, why: ["in main's merge queue, put there by the PM or a person, not automerge: left alone"] };
   }
   if (main.state === "red") { try { behind = gh.get(`repos/${APP_REPO}/compare/${main.sha}...${sha}`)?.behind_by ?? null; } catch { behind = null; } }
+  let schema = false;
+  const db = files.find((f) => [f.filename, f.previous_filename].some((n) => n?.toLowerCase() === SCHEMA_FILE));
+  if (db) { try { schema = changesSchema(db.patch, Buffer.from(gh.get(`repos/${APP_REPO}/git/blobs/${db.sha}`).content, "base64").toString()); } catch { schema = "error"; } }
   // Already queued at this head: no token is needed for it.
-  const why = refusals({ pr, files, ci, verdict, ids, betaLive: betaChannelLive(gh), userVisible: userVisibleFor(comments, sha, ids.reviewer), main, behind, release, queue, canEnqueue: !!queueGh || inQueue, queueState });
+  const why = refusals({ pr, files, ci, verdict, ids, betaLive: betaChannelLive(gh), userVisible: userVisibleFor(comments, sha, ids.reviewer), main, behind, release, queue, canEnqueue: !!queueGh || inQueue, queueState, schema });
   if (why.length) {
     let dequeued = null;
     if (why.some((w) => !transient(w))) {

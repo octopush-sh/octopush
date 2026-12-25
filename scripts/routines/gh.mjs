@@ -174,11 +174,15 @@ export function starvedRun(gh, repo, run) {
 /** At most this many starved runs are looked through for a commit's verdict. */
 const STARVED_LOOKBACK = 3;
 
-/** The newest "CI" run for a commit that says something about the code (not superseded, not starved), or null. */
-export function latestCiRun(gh, repo, sha) {
-  const runs = (gh.get(`repos/${repo}/actions/runs?head_sha=${sha}&per_page=50`)?.workflow_runs ?? [])
+/** A commit's "CI" runs that are not superseded, parked or skipped, oldest first. */
+export const ciRuns = (gh, repo, sha) =>
+  (gh.get(`repos/${repo}/actions/runs?head_sha=${sha}&per_page=50`)?.workflow_runs ?? [])
     .filter((r) => r.name === "CI" && !(r.status === "completed" && NON_VERDICT.includes(r.conclusion)) && r.status !== "waiting")
     .sort((a, b) => (a.created_at < b.created_at ? -1 : 1));
+
+/** The newest "CI" run for a commit that says something about the code (not superseded, not starved), or null. */
+export function latestCiRun(gh, repo, sha) {
+  const runs = ciRuns(gh, repo, sha);
   for (let i = runs.length - 1, looked = 0; i >= 0; i--) {
     if (looked < STARVED_LOOKBACK && runs[i].conclusion === "failure") {
       looked++;
@@ -187,6 +191,20 @@ export function latestCiRun(gh, repo, sha) {
     return runs[i];
   }
   return null;
+}
+
+/** Attempts a starved run gets in all (lib.sh STARVED_MAX_ATTEMPTS is the same number). */
+export const STARVED_MAX_ATTEMPTS = 8;
+/** A starved run nobody has re-run by now, nobody will: each nightly build and review sweeps (rerun-starved.sh), every 2 h. */
+export const STARVED_LEFT_MS = 3 * 3600e3;
+/**
+ * Of a commit's runs (oldest first), the newest one, when it is starved, nothing
+ * will re-run it and no other run gave the commit a verdict or still may. Else null.
+ */
+export function stuckRun(gh, repo, runs, now = Date.now()) {
+  const last = runs.at(-1);
+  if (!last || !runs.every((r) => starvedRun(gh, repo, r))) return null;
+  return last.run_attempt >= STARVED_MAX_ATTEMPTS || !(now - Date.parse(last.updated_at) <= STARVED_LEFT_MS) ? last : null;
 }
 
 export function ciStatus(gh, repo, sha) {

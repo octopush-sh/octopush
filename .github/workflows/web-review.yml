@@ -48,6 +48,8 @@ jobs:
     outputs:
       # For the chain job: the PRs this run looked at, as number:head pairs.
       looked: ${{ steps.queue.outputs.looked }}
+      # "true" when Claude's usage limit is used up: the chain job starts nothing.
+      limit: ${{ steps.review.outputs.limit }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -160,6 +162,7 @@ jobs:
         run: gh api -X DELETE installation/token >/dev/null 2>&1 || echo "::warning title=token::could not revoke the installation token (it still expires within the hour)"
 
       - name: Review each PR (Claude agent, no GitHub access)
+        id: review
         if: steps.queue.outputs.count != '0'
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -169,9 +172,11 @@ jobs:
           R="$RUNNER_TEMP/routines"
           while IFS=$'\t' read -r num sha; do
             work="/tmp/web-review/pr-$num"
-            (cd "$work" && node "$R/agent.mjs" reviewer "$RUNNER_TEMP/prompt-$num.md") || echo "reviewer agent failed on web#$num"
+            (cd "$work" && node "$R/agent.mjs" reviewer "$RUNNER_TEMP/prompt-$num.md") || [ -f "$RUNNER_TEMP/usage-limit" ] || echo "reviewer agent failed on web#$num"
             if [ -f "$work/.agent-out/review.json" ]; then cp "$work/.agent-out/review.json" "$RUNNER_TEMP/review-$num.json"
             else echo "no verdict for web#$num — it stays in the queue"; fi
+            # The usage limit is used up (agent.mjs): the other PRs would only meet it too.
+            if [ -f "$RUNNER_TEMP/usage-limit" ]; then echo "limit=true" >> "$GITHUB_OUTPUT"; break; fi
           done < "$RUNNER_TEMP/ready.tsv"
 
       - name: Web token (post verdicts)
@@ -207,7 +212,7 @@ jobs:
     # agent ran here, and the scripts are main's. Its one write is starting
     # this repo's web-build and web-review (actions: write), guarded by chain.mjs.
     needs: review
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.review.outputs.limit != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:

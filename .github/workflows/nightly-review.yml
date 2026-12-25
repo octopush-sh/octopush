@@ -50,6 +50,8 @@ jobs:
     outputs:
       # For the chain job: the PRs this run looked at, as number:head pairs.
       looked: ${{ steps.queue.outputs.looked }}
+      # "true" when Claude's usage limit is used up: the chain job starts nothing.
+      limit: ${{ steps.review.outputs.limit }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -99,6 +101,7 @@ jobs:
           npm install --global --no-audit --no-fund "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION"
 
       - name: Review each PR
+        id: review
         if: steps.queue.outputs.count != '0'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -133,7 +136,7 @@ jobs:
             } > "$RUNNER_TEMP/prompt-$num.md"
             # The agent gets neither GH_TOKEN nor anything else (agent.mjs rebuilds its env).
             (cd "$work" && env -u GH_TOKEN -u OCTOPUSH_SECRETS node "$R/agent.mjs" reviewer "$RUNNER_TEMP/prompt-$num.md") \
-              || echo "reviewer agent failed on #$num"
+              || [ -f "$RUNNER_TEMP/usage-limit" ] || echo "reviewer agent failed on #$num"
             if [ -f "$work/.agent-out/review.json" ]; then
               cp "$work/.agent-out/review.json" "$RUNNER_TEMP/review-$num.json"
               out="$(OCTOPUSH_REVIEWER_TOKEN="$GH_TOKEN" node "$R/automerge.mjs" review-json "$num" "$sha" "$RUNNER_TEMP/review-$num.json")" || true
@@ -143,6 +146,8 @@ jobs:
               echo "no verdict for #$num — it stays in the queue for tomorrow"
             fi
             echo "::endgroup::"
+            # The usage limit is used up (agent.mjs): the other PRs would only meet it too.
+            if [ -f "$RUNNER_TEMP/usage-limit" ]; then echo "limit=true" >> "$GITHUB_OUTPUT"; break; fi
           done < "$RUNNER_TEMP/queue.tsv"
 
   merge:
@@ -253,7 +258,7 @@ jobs:
     # one write is starting nightly-build and nightly-review, guarded by chain.mjs;
     # main's fix past the daily cap, never past the busy check.
     needs: [review, merge]
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.review.outputs.limit != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
