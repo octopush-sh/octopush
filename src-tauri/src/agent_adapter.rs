@@ -2595,7 +2595,8 @@ mod tests {
             let env: Vec<(&str, &str)> = gateway.iter().chain(extra).copied().collect();
             gateway_key_note_for(
                 version,
-                |k: &str| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string()),
+                // An extra overrides the gateway's own value (the blank base URL below).
+                |k: &str| env.iter().rev().find(|(n, _)| *n == k).map(|(_, v)| v.to_string()),
                 settings.as_ref(),
             )
         };
