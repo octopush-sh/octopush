@@ -3,6 +3,7 @@ import {
   isAccountSwitchRefused,
   isCompactionThrash,
   isDeferredToolHalt,
+  isGatewayKeyRefused,
   isSignInExpired,
   isSkillPromptFailed,
 } from "./stageHalt";
@@ -131,6 +132,8 @@ export function isTransientHalt(error: string | null): boolean {
   if (isAccountSwitchRefused(error)) return false;
   // Nor is a skill that can't build its prompt: it fails again until fixed.
   if (isSkillPromptFailed(error)) return false;
+  // Nor is a gateway refusing the token on 2.1.353+: it answers 401 until a key is set.
+  if (isGatewayKeyRefused(error)) return false;
   // A Claude plan limit is the clearest wait-and-resume there is.
   if (isPlanLimitHalt(error)) return true;
   const e = error.toLowerCase();

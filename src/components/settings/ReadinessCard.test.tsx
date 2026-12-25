@@ -202,6 +202,27 @@ describe("ReadinessCard · recommended Claude Code note", () => {
     expect(within(r).queryByTestId("readiness-notice")).not.toBeInTheDocument();
   });
 
+  it("warns under the Claude Code row that a gateway token is no longer sent as x-api-key", async () => {
+    const gatewayNotice =
+      "Claude Code 2.1.353 no longer sends your gateway token as x-api-key. If your gateway answers 401, set ANTHROPIC_API_KEY to the same token, or add an apiKeyHelper.";
+    readinessCheck.mockResolvedValue([row({ id: "claude", label: "Claude Code", value: "2.1.353", gatewayNotice })]);
+    render(<ReadinessCard />);
+    const r = await screen.findByTestId("readiness-row-claude");
+    expect(r).toHaveAttribute("data-status", "ok");
+    const line = within(r).getByTestId("readiness-gateway-notice");
+    expect(line).toHaveTextContent(gatewayNotice);
+    expect(line).toHaveAttribute("data-tour", "settings-readiness-gateway-key");
+    expect(line).toHaveClass("text-octo-warning");
+    expect(within(r).queryByTestId("readiness-notice")).not.toBeInTheDocument();
+  });
+
+  it("shows no gateway warning when the row has none", async () => {
+    readinessCheck.mockResolvedValue([row({ id: "claude", label: "Claude Code", value: "2.1.353", gatewayNotice: null })]);
+    render(<ReadinessCard />);
+    const r = await screen.findByTestId("readiness-row-claude");
+    expect(within(r).queryByTestId("readiness-gateway-notice")).not.toBeInTheDocument();
+  });
+
   it("shows the fixes for everyone on Claude Code with no Run session, whatever the crews", async () => {
     // Every install has builtin crews with Claude Code CLI stages, so the
     // crews don't gate the note: a library with none on Claude Code still shows it.

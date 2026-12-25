@@ -2965,6 +2965,10 @@ export interface ReadinessCheck {
   /** A fact that is no verdict: the Claude Code row's "Your Claude Code
    *  settings turn hooks off …", while Run-mode attention is on (#1778). */
   hooksNotice?: string | null;
+  /** A warning that is no verdict: the Claude Code row's "Claude Code 2.1.353
+   *  no longer sends your gateway token as x-api-key …", when the stage env has
+   *  a gateway token and nothing that sets x-api-key (#1819). */
+  gatewayNotice?: string | null;
 }
 
 /** A Claude Code fix worth updating for (mirrors Rust `agent_adapter::RecommendedFix`).

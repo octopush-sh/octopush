@@ -5,6 +5,7 @@ import {
   isCompactionThrash,
   isCodexSignedOut,
   isDeferredToolUnavailable,
+  isGatewayKeyRefused,
   isSignInExpired,
   isSkillPromptFailed,
   thrashFiles,
@@ -31,6 +32,29 @@ describe("a skill or command that can't build its prompt (#1669)", () => {
     expect(isSkillPromptFailed(null)).toBe(false);
     // A plain failure still reads as itself.
     expect(haltCause("claude exited with an error\n— stderr —\nboom", 25).title).toBe("claude exited with an error");
+  });
+});
+
+describe("a gateway refusing the token on Claude Code 2.1.353+ (#1819)", () => {
+  // `cli_runner::apply_gateway_key_refused`: its line, the marker, the CLI's error.
+  const refused =
+    "Your gateway answered 401: Claude Code 2.1.353+ no longer sends ANTHROPIC_AUTH_TOKEN as x-api-key. Set ANTHROPIC_API_KEY to the same token, or add an apiKeyHelper, then run the stage again.\n(halt: gateway_key_refused)\nAPI Error: 401 Unauthorized\n— stderr —\nrequest timed out";
+
+  it("gives a short title and the fix from its first line", () => {
+    expect(isGatewayKeyRefused(refused)).toBe(true);
+    const c = haltCause(refused, 25);
+    expect(c.title).toBe("Your gateway answered 401");
+    expect(c.remedy).toContain("A retry or a stronger model sends the same headers");
+    expect(c.remedy).toContain(
+      "Claude Code 2.1.353+ no longer sends ANTHROPIC_AUTH_TOKEN as x-api-key. Set ANTHROPIC_API_KEY to the same token, or add an apiKeyHelper, then run the stage again.",
+    );
+  });
+
+  it("is never a transient wait, and the words alone are not the halt", () => {
+    expect(isTransientHalt(refused)).toBe(false);
+    expect(isGatewayKeyRefused("Your gateway answered 401: request timed out")).toBe(false);
+    expect(isGatewayKeyRefused(null)).toBe(false);
+    expect(haltCause("API Error: 401 Unauthorized", 25).title).toBe("API Error: 401 Unauthorized");
   });
 });
 

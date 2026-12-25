@@ -63,6 +63,10 @@ pub struct ReadinessCheck {
     /// A fact that is no verdict: the Claude Code row's "Your Claude Code
     /// settings turn hooks off …", while Run-mode attention is on (#1778).
     pub hooks_notice: Option<String>,
+    /// A warning that is no verdict: the Claude Code row's "Claude Code
+    /// 2.1.353 no longer sends your gateway token as x-api-key …", when the
+    /// stage env has a gateway token and nothing that sets x-api-key (#1819).
+    pub gateway_notice: Option<String>,
 }
 
 impl ReadinessCheck {
@@ -79,6 +83,7 @@ impl ReadinessCheck {
             recommended: vec![],
             notice: None,
             hooks_notice: None,
+            gateway_notice: None,
         }
     }
 
@@ -95,6 +100,7 @@ impl ReadinessCheck {
             recommended: vec![],
             notice: None,
             hooks_notice: None,
+            gateway_notice: None,
         }
     }
 
@@ -959,7 +965,8 @@ pub fn run_all(stored_login: Option<i64>, ask_claude: bool, want_codex: bool) ->
         let hooks_notice = crate::claude_hooks::attention_hooks_enabled()
             .then(crate::agent_adapter::user_hooks_off_note)
             .flatten();
-        (ReadinessCheck { notice, hooks_notice, ..row }, version)
+        let gateway_notice = crate::agent_adapter::gateway_key_note(version.as_deref());
+        (ReadinessCheck { notice, hooks_notice, gateway_notice, ..row }, version)
     });
     let git = std::thread::spawn(|| git_check(run_probe(local_command("git", &["--version"]), CHECK_TIMEOUT)));
     let gh = std::thread::spawn(|| {
