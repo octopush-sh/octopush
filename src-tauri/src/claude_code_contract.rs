@@ -1345,7 +1345,7 @@ fn recorded_results_without_a_terminal_reason_are_never_read_as_deferred() {
 #[test]
 fn synthetic_fixture_directories_are_not_recordings() {
     let names: Vec<String> = recordings().into_iter().map(|r| r.version).collect();
-    for v in [DEFERRED_VERSION, SUBAGENT_MODEL_VERSION, MODEL_PRICING_VERSION, MANAGED_EFFORT_VERSION, FULL_RESULT_VERSION] {
+    for v in [DEFERRED_VERSION, SUBAGENT_MODEL_VERSION, MODEL_PRICING_VERSION, MANAGED_EFFORT_VERSION, FULL_RESULT_VERSION, BACKGROUND_VERSION] {
         assert!(!names.iter().any(|n| n == v), "{names:?}");
         assert_eq!(synthesized(v).version, v);
     }
@@ -2176,6 +2176,7 @@ const TEST_LIMITS: ReadLimits = ReadLimits {
     command_idle: std::time::Duration::from_secs(20),
     cap: std::time::Duration::from_secs(60),
     settle: std::time::Duration::from_millis(150),
+    background: std::time::Duration::from_millis(1500),
     retry_watchdog: false,
 };
 
@@ -2215,7 +2216,7 @@ async fn stream_json_result_then_an_open_process_settles_with_the_result_usage()
         let (_still_open, rx) = tokio::io::duplex(64);
         let stream = stdout_bytes(&rec, "stream-json/simple.jsonl").chain(rx);
         let (end, seen, took) = read_bounded(stream, CliDialect::Claude).await;
-        let ReadEnd::Settled(line, _) = end else {
+        let ReadEnd::Settled(line, _, None) = end else {
             panic!("[{fx}] expected the stage to settle after its result, got {end:?}");
         };
         assert_eq!(seen, events.len(), "[{fx}] every event still reaches the journal/usage handler");
@@ -2260,19 +2261,199 @@ async fn stream_json_result_then_eof_is_a_clean_exit_not_a_settle() {
 }
 
 #[test]
-fn claude_stage_env_ceils_background_waits_below_the_settle_grace() {
+fn claude_stage_env_ceils_background_waits_below_the_runner_s_wait_and_cap() {
     let env = CliDialect::Claude.stage_env();
     let ceiling = env
         .iter()
         .find(|(k, _)| *k == "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS")
         .map(|(_, v)| v.clone())
         .unwrap_or_else(|| panic!("no background-wait ceiling in {env:?}"));
-    assert_eq!(ceiling, "25000");
+    assert_eq!(ceiling, "600000");
     assert_eq!(ReadLimits::STAGE.settle, std::time::Duration::from_secs(30));
-    // The CLI's own clean exit must come before the runner stops it.
+    // The CLI's next turn or its own clean exit must come before the runner
+    // stops it, and the whole wait fits in the stage cap (#1820).
     let ceiling = std::time::Duration::from_millis(ceiling.parse().unwrap());
-    assert!(ceiling < ReadLimits::STAGE.settle, "{ceiling:?} ≥ {:?}", ReadLimits::STAGE.settle);
+    let stage = ReadLimits::STAGE;
+    assert!(ceiling < stage.background, "{ceiling:?} ≥ {:?}", stage.background);
+    assert!(stage.background > stage.settle && stage.background < stage.cap, "{stage:?}");
     assert!(CliDialect::Codex.stage_env().is_empty());
+}
+
+// ─── Background work that brings another turn (#1820) ────────────────────
+
+/// Synthetic fixtures (see the 2.1.353 README): a background subagent, a
+/// background command that ends, and a dev server.
+const BACKGROUND_VERSION: &str = "2.1.353";
+
+/// A fixture's events split after its first `result`, as stdout lines.
+fn split_after_first_result(fx: &str, events: &[Value]) -> (String, String) {
+    let at = events.iter().position(is_result_event).unwrap_or_else(|| panic!("[{fx}] no result"));
+    let lines = |es: &[Value]| es.iter().map(|e| format!("{e}\n")).collect::<String>();
+    (lines(&events[..=at]), lines(&events[at + 1..]))
+}
+
+/// stdout of a CLI that writes `first`, pauses, writes `rest`, then stays
+/// open (still running background work). Returns the end, the events seen,
+/// and how long the read took.
+async fn read_paced(first: String, pause: std::time::Duration, rest: String) -> (ReadEnd, usize, std::time::Duration) {
+    use tokio::io::AsyncWriteExt;
+    let (mut cli, rx) = tokio::io::duplex(1 << 16);
+    let writer = tokio::spawn(async move {
+        let _ = cli.write_all(first.as_bytes()).await;
+        tokio::time::sleep(pause).await;
+        let _ = cli.write_all(rest.as_bytes()).await;
+        std::future::pending::<()>().await;
+    });
+    let out = read_bounded(rx, CliDialect::Claude).await;
+    writer.abort();
+    out
+}
+
+#[test]
+fn background_watch_waits_for_subagents_not_commands() {
+    use crate::orchestrator::cli_runner::{BackgroundWatch, BackgroundWork};
+    let rec = synthesized(BACKGROUND_VERSION);
+    for (rel, at_first_result) in [
+        ("stream-json/background-subagent.jsonl", Some(BackgroundWork::Subagent)),
+        ("stream-json/background-command-ends.jsonl", None),
+        ("stream-json/background-dev-server.jsonl", None),
+    ] {
+        let fx = rec.label(rel);
+        let events = rec.jsonl(rel);
+        let (first, _) = split_after_first_result(&fx, &events);
+        let head: Vec<Value> = first.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        check_stream_shape(&fx, &head);
+        let mut watch = BackgroundWatch::default();
+        for e in &head {
+            watch.observe(e);
+        }
+        assert_eq!(watch.pending(), at_first_result, "[{fx}] after the first result");
+        for e in &events[head.len()..] {
+            watch.observe(e);
+        }
+        assert_eq!(watch.pending(), None, "[{fx}] at the end");
+    }
+    // A subagent's own background calls are its business; a Monitor waits.
+    let mut watch = BackgroundWatch::default();
+    let call = |name: &str, parent: Value| {
+        serde_json::json!({"type": "assistant", "parent_tool_use_id": parent, "message": {"id": "m", "content": [
+            {"type": "tool_use", "id": format!("toolu_{name}"), "name": name, "input": {"run_in_background": true}}]}})
+    };
+    watch.observe(&call("Agent", Value::String("toolu_outer".into())));
+    assert_eq!(watch.pending(), None);
+    watch.observe(&call("Monitor", Value::Null));
+    assert_eq!(watch.pending(), Some(BackgroundWork::Monitor));
+    // A workflow known only from its task_started, finished by its task id.
+    let mut watch = BackgroundWatch::default();
+    watch.observe(&serde_json::json!({"type": "system", "subtype": "task_started", "task_id": "w1", "task_type": "local_workflow"}));
+    assert_eq!(watch.pending(), Some(BackgroundWork::Workflow));
+    watch.observe(&serde_json::json!({"type": "system", "subtype": "task_notification", "task_id": "w1", "status": "completed"}));
+    assert_eq!(watch.pending(), None);
+}
+
+#[tokio::test]
+async fn stream_json_background_subagent_keeps_the_stage_until_its_turn() {
+    let rec = synthesized(BACKGROUND_VERSION);
+    let rel = "stream-json/background-subagent.jsonl";
+    let fx = rec.label(rel);
+    let events = rec.jsonl(rel);
+    let (first, rest) = split_after_first_result(&fx, &events);
+    // The subagent works well past the settle grace, then its turn reports.
+    let pause = TEST_LIMITS.settle * 4;
+    let (end, seen, _) = read_paced(first, pause, rest).await;
+    let ReadEnd::Settled(line, _, None) = end else {
+        panic!("[{fx}] expected a settle after the second turn, got {end:?}");
+    };
+    assert_eq!(seen, events.len(), "[{fx}] every event reaches the journal");
+    let out = parse_cli_result(&line, true, ArtifactKind::Note, "").unwrap();
+    assert_eq!(out.status, StageStatus::Done, "[{fx}] {:?}", out.error);
+    assert_eq!(out.artifact.text, "All 128 tests pass.", "[{fx}] the last turn's answer is the hand-off");
+    let last = events.iter().rev().find(|e| is_result_event(e)).unwrap();
+    assert_eq!(out.cost_usd, last["total_cost_usd"].as_f64().unwrap(), "[{fx}] the running total");
+
+    // The earlier answer goes to the journal, numbered.
+    let mut earlier = crate::orchestrator::cli_runner::EarlierAnswers::default();
+    let journaled: Vec<(u32, String)> = events.iter().filter_map(|e| earlier.observe(e)).collect();
+    assert_eq!(
+        journaled,
+        [(1, "The test suite is running in a background subagent. I'll report once it finishes.".to_string())],
+        "[{fx}]"
+    );
+    assert_eq!(crate::orchestrator::cli_runner::earlier_answer_heading(1), "Earlier answer (turn 1)");
+}
+
+#[tokio::test]
+async fn stream_json_background_subagent_cut_by_the_wait_says_so() {
+    use crate::orchestrator::cli_runner::{with_background_cut, BackgroundWork};
+    let rec = synthesized(BACKGROUND_VERSION);
+    let rel = "stream-json/background-subagent.jsonl";
+    let fx = rec.label(rel);
+    let events = rec.jsonl(rel);
+    let (first, _) = split_after_first_result(&fx, &events);
+    // The subagent never reports: the stage waits `background`, not `settle`.
+    let (end, _, took) = read_paced(first, std::time::Duration::from_secs(60), String::new()).await;
+    let ReadEnd::Settled(line, _, Some(BackgroundWork::Subagent)) = end else {
+        panic!("[{fx}] expected a settle naming the subagent, got {end:?}");
+    };
+    assert!(took >= TEST_LIMITS.background, "[{fx}] settled after {took:?}, before the background wait");
+    let out = with_background_cut(parse_cli_result(&line, true, ArtifactKind::Note, "").unwrap(), Some(BackgroundWork::Subagent));
+    assert_eq!(out.status, StageStatus::Done, "[{fx}]");
+    assert!(
+        out.artifact.text.ends_with("Stopped while a background subagent was still working: this answer came before its results."),
+        "[{fx}] {}",
+        out.artifact.text
+    );
+    assert!(out.artifact.text.starts_with("The test suite is running"), "[{fx}]");
+}
+
+#[tokio::test]
+async fn stream_json_background_command_keeps_the_settle_grace() {
+    let rec = synthesized(BACKGROUND_VERSION);
+    for (rel, answer) in [
+        ("stream-json/background-command-ends.jsonl", "The build is running in the background."),
+        ("stream-json/background-dev-server.jsonl", "The dev server is up on port 5173."),
+    ] {
+        let fx = rec.label(rel);
+        let events = rec.jsonl(rel);
+        let (first, rest) = split_after_first_result(&fx, &events);
+        // The command outlives the grace (a dev server never ends).
+        let (end, _, took) = read_paced(first, std::time::Duration::from_secs(60), rest).await;
+        let ReadEnd::Settled(line, _, None) = end else {
+            panic!("[{fx}] expected a plain settle, got {end:?}");
+        };
+        assert!(took < TEST_LIMITS.background, "[{fx}] a command waited {took:?}");
+        let out = parse_cli_result(&line, true, ArtifactKind::Note, "").unwrap();
+        assert_eq!(out.artifact.text, answer, "[{fx}]");
+    }
+    // A command that ends within the grace brings its turn, and that turn's
+    // result is the hand-off.
+    let rel = "stream-json/background-command-ends.jsonl";
+    let fx = rec.label(rel);
+    let events = rec.jsonl(rel);
+    let (first, rest) = split_after_first_result(&fx, &events);
+    let (end, _, _) = read_paced(first, TEST_LIMITS.settle / 3, rest).await;
+    let ReadEnd::Settled(line, _, None) = end else { panic!("[{fx}] got {end:?}") };
+    assert_eq!(parse_cli_result(&line, true, ArtifactKind::Note, "").unwrap().artifact.text, "The build finished cleanly.", "[{fx}]");
+}
+
+#[test]
+fn a_later_result_replaces_the_hand_off_and_keeps_the_cost_monotonic() {
+    use crate::orchestrator::cli_runner::later_result_line;
+    let result = |text: &str, cost: f64| {
+        serde_json::json!({"type": "result", "subtype": "success", "is_error": false, "result": text, "total_cost_usd": cost,
+            "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}})
+        .to_string()
+    };
+    let first = result("Interim.", 0.004);
+    let line = later_result_line(&first, &result("Final.", 0.007));
+    let out = parse_cli_result(&line, true, ArtifactKind::Note, "").unwrap();
+    assert_eq!((out.artifact.text.as_str(), out.cost_usd), ("Final.", 0.007));
+    // A later total below the earlier one never lowers the stage's cost.
+    let line = later_result_line(&first, &result("Final.", 0.001));
+    let out = parse_cli_result(&line, true, ArtifactKind::Note, "").unwrap();
+    assert_eq!((out.artifact.text.as_str(), out.cost_usd), ("Final.", 0.004));
+    // A line that doesn't parse is kept as it is.
+    assert_eq!(later_result_line(&first, "not json"), "not json");
 }
 
 #[test]

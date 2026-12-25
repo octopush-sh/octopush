@@ -15780,6 +15780,7 @@ wait
             command_idle: Duration::from_secs(20),
             cap: Duration::from_secs(60),
             settle: Duration::from_millis(200),
+            background: Duration::from_millis(200),
             retry_watchdog: false,
         };
         let end = tokio::time::timeout(
@@ -18657,6 +18658,7 @@ mod live_tests {
             command_idle: Duration::from_secs(20),
             cap: Duration::from_secs(60),
             settle: Duration::from_millis(150),
+            background: Duration::from_millis(150),
             retry_watchdog: false,
         };
         // Read a stream to EOF the way the runner does, keyed by message id.
@@ -26877,6 +26879,7 @@ mod cli_command_idle_tests {
         command_idle: Duration::from_millis(1500),
         cap: Duration::from_secs(20),
         settle: Duration::from_secs(5),
+        background: Duration::from_secs(5),
         retry_watchdog: false,
     };
 
@@ -27098,7 +27101,7 @@ mod cli_command_idle_tests {
             .await
             .expect("read_stream never ended");
         task.abort();
-        assert!(matches!(end, ReadEnd::AbsCap(None, _)), "got {end:?}");
+        assert!(matches!(end, ReadEnd::AbsCap(None, _, None)), "got {end:?}");
     }
 
     #[test]
