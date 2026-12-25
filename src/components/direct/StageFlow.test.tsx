@@ -8,18 +8,23 @@ vi.mock("../ModelPicker", () => ({
 }));
 
 const managedEffortMock = vi.hoisted(() => vi.fn());
+const cliVersionMock = vi.hoisted(() => vi.fn());
 vi.mock("../../lib/ipc", async () => {
   const actual = await vi.importActual<any>("../../lib/ipc");
-  return { ...actual, ipc: { ...actual.ipc, managedClaudeEffort: managedEffortMock } };
+  return { ...actual, ipc: { ...actual.ipc, managedClaudeEffort: managedEffortMock, claudeCliVersion: cliVersionMock } };
 });
 
 const { StageFlow } = await import("./StageFlow");
 const { resetManagedClaudeEffortCache } = await import("../../lib/managedEffort");
+const { resetClaudeCliVersionCache } = await import("../../lib/claudeCli");
 
 beforeEach(() => {
   resetManagedClaudeEffortCache();
+  resetClaudeCliVersionCache();
   managedEffortMock.mockReset();
   managedEffortMock.mockResolvedValue({ locked: null, max: null });
+  cliVersionMock.mockReset();
+  cliVersionMock.mockResolvedValue({ version: "2.1.354", floor: "2.1.300", belowFloor: false });
 });
 
 const stages = [
@@ -114,5 +119,44 @@ describe("StageFlow — quiet crew line", () => {
     const pill = await screen.findByText("· high");
     expect(pill.getAttribute("title")).toBe("Effort capped by your organization: high");
     expect(screen.getAllByText(/^· /)).toHaveLength(1);
+  });
+});
+
+describe("StageFlow — Claude Code's default effort on 5.6 (#1895)", () => {
+  const cli = (agentModel: string, effort: string | null) => [
+    { ...stages[1], agentModel, effort, loopTargetPosition: null },
+  ];
+
+  it("says a stage with no effort on Sonnet 5.6 runs at Claude Code's default, and pins it", async () => {
+    const onPin = vi.fn().mockResolvedValue(undefined);
+    render(<StageFlow stages={cli("claude-sonnet-5-6", null)} overrides={{}} onOverride={vi.fn()} onPinEffort={onPin} />);
+    const mark = await screen.findByText("· default");
+    expect(mark.getAttribute("title")).toBe("Effort: Claude Code's default (medium)");
+    fireEvent.click(screen.getByRole("button", { name: "Edit the crew" }));
+    const line = document.querySelector('[data-tour="direct-launcher-default-effort"]');
+    expect(line?.textContent).toContain("Effort: Claude Code's default (medium)");
+    fireEvent.click(screen.getByRole("button", { name: "Pin medium" }));
+    expect(onPin).toHaveBeenCalledWith(1, "medium");
+  });
+
+  it("follows a launcher pick onto the sonnet alias", async () => {
+    render(<StageFlow stages={cli("claude-sonnet-5-5", null)} overrides={{ 1: "sonnet" }} onOverride={vi.fn()} />);
+    expect(await screen.findByText("· default")).toBeInTheDocument();
+  });
+
+  it("says nothing for a pinned stage, a 5.5 model or an older Claude Code", async () => {
+    const pinned = render(<StageFlow stages={cli("claude-opus-5-6", "high")} overrides={{}} onOverride={vi.fn()} />);
+    expect(await screen.findByText("· high")).toBeInTheDocument();
+    expect(screen.queryByText("· default")).toBeNull();
+    pinned.unmount();
+    const older = render(<StageFlow stages={cli("claude-sonnet-5-5", null)} overrides={{}} onOverride={vi.fn()} />);
+    await Promise.resolve();
+    expect(screen.queryByText("· default")).toBeNull();
+    older.unmount();
+    resetClaudeCliVersionCache();
+    cliVersionMock.mockResolvedValue({ version: "2.1.353", floor: "2.1.300", belowFloor: false });
+    render(<StageFlow stages={cli("claude-sonnet-5-6", null)} overrides={{}} onOverride={vi.fn()} />);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(screen.queryByText("· default")).toBeNull();
   });
 });

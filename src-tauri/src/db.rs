@@ -135,6 +135,19 @@ fn parse_tools(raw: Option<String>) -> Option<Vec<String>> {
     raw.and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok())
 }
 
+/// The effort a built-in crew's Claude Code CLI stage states (#1895). With no
+/// effort a stage runs at Claude Code's per-model default, which moves between
+/// releases (2.1.354 starts Opus 5.6 and Sonnet 5.6 at medium), so every one
+/// states its own: high where the crew's quality is decided (building and the
+/// review gate), medium for the mechanical stages.
+fn builtin_cli_stage_effort(role: &str) -> crate::providers::Effort {
+    use crate::providers::Effort;
+    match role {
+        "plan" | "plan_review" | "implement" | "fix" | "code_review" | "critique" | "refine" => Effort::High,
+        _ => Effort::Medium,
+    }
+}
+
 /// Serialize an optional tool allowlist back to JSON text for storage.
 fn tools_to_json(tools: &Option<Vec<String>>) -> Option<String> {
     tools.as_ref().and_then(|t| serde_json::to_string(t).ok())
@@ -1039,6 +1052,10 @@ impl Db {
         // already has them. NULL ⇒ none. Start this stage fresh puts them
         // back in the prompt; every other reset clears them.
         add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN resume_feedback TEXT")?;
+        // #1895: 1 ⇒ a Claude Code CLI stage that set no effort of its own, so
+        // it ran at Claude Code's per-model default (beside `effort`, the
+        // level it ran at when known). 0 ⇒ its own level, or not such a stage.
+        add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN effort_default INTEGER NOT NULL DEFAULT 0")?;
         self.conn.execute_batch(
             "UPDATE pipelines SET updated_at = created_at WHERE updated_at IS NULL;
              UPDATE roles SET updated_at = created_at WHERE updated_at IS NULL;",
@@ -7185,7 +7202,13 @@ impl Db {
             }
             let pid = self.insert_pipeline(name, desc, true)?;
             for (i, (role, model, substrate, checkpoint, lt, lm, lmode)) in stages.iter().enumerate() {
-                self.insert_pipeline_stage(&pid, i as i64, role, model, substrate, *checkpoint, *lt, *lm, *lmode, 25)?;
+                let sid = self.insert_pipeline_stage(&pid, i as i64, role, model, substrate, *checkpoint, *lt, *lm, *lmode, 25)?;
+                if *substrate == "cli" {
+                    self.conn.execute(
+                        "UPDATE pipeline_stages SET effort = ?2 WHERE id = ?1",
+                        params![sid, builtin_cli_stage_effort(role).as_str()],
+                    )?;
+                }
             }
         }
 
@@ -9573,6 +9596,26 @@ impl Db {
             params![stage_id, effort.as_ref().map(|e| e.as_str())],
         )?;
         Ok(())
+    }
+
+    /// Record whether a run stage ran at Claude Code's default effort (#1895):
+    /// a Claude Code CLI stage that set no level of its own.
+    pub fn set_run_stage_effort_default(&self, stage_id: &str, by_default: bool) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE run_stages SET effort_default = ?2 WHERE id = ?1",
+            params![stage_id, by_default as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Whether a run stage ran at Claude Code's default effort (#1895); false
+    /// for a stage that isn't recorded so.
+    pub fn run_stage_effort_default(&self, stage_id: &str) -> AppResult<bool> {
+        Ok(self
+            .conn
+            .query_row("SELECT effort_default FROM run_stages WHERE id = ?1", params![stage_id], |r| r.get::<_, i64>(0))
+            .optional()?
+            .is_some_and(|v| v != 0))
     }
 
     /// Tokens of the `limit` most recent stages of `role` at `effort` in

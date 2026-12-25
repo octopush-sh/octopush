@@ -135,6 +135,13 @@ pub(crate) fn managed_stage_effort(
     }
 }
 
+/// Whether a stage runs at Claude Code's default effort (#1895): a Claude
+/// Code CLI stage that set no level of its own, so the CLI's per-model default
+/// applies (or an organization's managed level, which `effort` records). Pure.
+pub(crate) fn runs_at_claude_default_effort(substrate: &str, model: &str, effort: Option<crate::providers::Effort>) -> bool {
+    substrate == "cli" && effort.is_none() && cli_runner::dialect_for_model(model) == cli_runner::CliDialect::Claude
+}
+
 /// The transitive ancestors of the stage at `position`, following the recorded
 /// `parents` (flow-edge) links. Excludes `position` itself. Cycle-safe (the
 /// `seen` set bounds the walk) even though saved graphs are acyclic.
@@ -1405,6 +1412,13 @@ impl Orchestrator {
         };
         let cli_version = crate::agent_adapter::claude_cli_version_cached().and_then(|v| v.version);
         let base_effort = managed_stage_effort(&stage.substrate, &stage.agent_model, stage.effort, &managed_effort, cli_version.as_deref());
+        // A stage that set no level of its own (#1895) is recorded so beside
+        // that effort, so like is compared with like. Only ever set: a managed
+        // level written into `effort` below must not make a re-run read as
+        // the stage's own choice.
+        if runs_at_claude_default_effort(&stage.substrate, &stage.agent_model, stage.effort) {
+            self.db.lock().set_run_stage_effort_default(&stage.id, true)?;
+        }
         if base_effort != stage.effort {
             self.db.lock().set_run_stage_effort(&stage.id, base_effort)?;
         }

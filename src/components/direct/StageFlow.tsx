@@ -1,22 +1,26 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ArrowUp, Pencil } from "lucide-react";
 import type { PipelineStage } from "../../lib/ipc";
 import { TOOLS } from "../builder/graph";
 import { iconForRole } from "../../lib/roleIcons";
 import { shortModel } from "../../lib/modelLabel";
 import { stageTitle } from "../../lib/stageMeta";
-import { effortApplies } from "../../lib/claudeCli";
+import { crewUsesClaudeCode, effortApplies, loadClaudeCliVersion } from "../../lib/claudeCli";
 import { effectiveClaudeEffort, managedEffortBinds, managedEffortNote, useManagedClaudeEffort } from "../../lib/managedEffort";
+import { claudeDefaultEffort, claudeDefaultEffortNote, pinEffortTitle } from "../../lib/claudeDefaultEffort";
 import type { Effort, ManagedClaudeEffort } from "../../lib/ipc";
 import { ModelPicker } from "../ModelPicker";
 import { Reveal } from "../primitives/Reveal";
-import { IconAction } from "../controls/Button";
+import { Button, IconAction } from "../controls/Button";
+import { tourId } from "../../lib/tour/ids";
 
 interface Props {
   stages: PipelineStage[];
   /** position → overridden model id (the crew override map). */
   overrides: Record<number, string>;
   onOverride: (position: number, model: string) => void;
+  /** Save `level` as the stage's own effort (#1895); absent = no pin offered. */
+  onPinEffort?: (position: number, level: Effort) => Promise<void>;
 }
 
 /** The escalation-policy label for a stage running `model`: the escalate model
@@ -45,7 +49,7 @@ function stageEffort(s: PipelineStage, model: string, managed: ManagedClaudeEffo
  *  review. The pencil unfolds the crew editor (Reveal): wrapping stage cards
  *  whose ModelPicker overrides that stage in place. Progressive disclosure
  *  over a standing table (§9); nothing lost, one click away. */
-export function StageFlow({ stages, overrides, onOverride }: Props) {
+export function StageFlow({ stages, overrides, onOverride, onPinEffort }: Props) {
   const sorted = [...stages].sort((a, b) => a.position - b.position);
   const [editing, setEditing] = useState(false);
   // The crew editor mounts lazily on first open, then stays mounted so later
@@ -53,8 +57,20 @@ export function StageFlow({ stages, overrides, onOverride }: Props) {
   // pencil is ever touched, no CrewCard/ModelPicker exists in the DOM at all
   // (the quiet line is the only crew content until the user asks for more).
   const [everOpened, setEverOpened] = useState(false);
+  const hasCli = stages.some((s) => s.substrate === "cli");
   // An organization's lock or cap on Claude Code's effort (#1502).
-  const managed = useManagedClaudeEffort(stages.some((s) => s.substrate === "cli"));
+  const managed = useManagedClaudeEffort(hasCli);
+  // The installed Claude Code, only for a crew with a Claude Code stage: its
+  // default effort on 5.6 models moved (#1895).
+  const usesClaude = crewUsesClaudeCode(stages, overrides);
+  const [cliVersion, setCliVersion] = useState<string | null>(null);
+  useEffect(() => {
+    if (!usesClaude) return;
+    let alive = true;
+    void loadClaudeCliVersion().then((v) => { if (alive) setCliVersion(v?.version ?? null); });
+    return () => { alive = false; };
+  }, [usesClaude]);
+  const defaultEffort = (s: PipelineStage, model: string) => claudeDefaultEffort(s.substrate, model, s.effort, managed, cliVersion);
 
   return (
     <div>
@@ -70,6 +86,7 @@ export function StageFlow({ stages, overrides, onOverride }: Props) {
             const escLabel = escalationLabel(s, model);
             const looping = s.loopTargetPosition !== null;
             const { effort, note } = stageEffort(s, model, managed);
+            const byDefault = defaultEffort(s, model);
             return (
               <span key={s.id} className="flex items-center">
                 {i > 0 && <span className="mx-2.5 h-px w-[22px] shrink-0 bg-octo-hairline" aria-hidden="true" />}
@@ -92,6 +109,11 @@ export function StageFlow({ stages, overrides, onOverride }: Props) {
                 {effort && (
                   <span className="ml-1.5 font-mono text-[10px] text-octo-mute" title={note ?? "Reasoning effort for this stage"}>
                     · {effort}
+                  </span>
+                )}
+                {byDefault && (
+                  <span className="ml-1.5 font-mono text-[10px] text-octo-mute" title={claudeDefaultEffortNote(byDefault)}>
+                    · default
                   </span>
                 )}
                 {escLabel && (
@@ -136,7 +158,9 @@ export function StageFlow({ stages, overrides, onOverride }: Props) {
                 index={i}
                 model={overrides[s.position] ?? s.agentModel}
                 managed={managed}
+                byDefault={defaultEffort(s, overrides[s.position] ?? s.agentModel)}
                 onModel={(m) => onOverride(s.position, m)}
+                onPin={onPinEffort && ((level) => onPinEffort(s.position, level))}
               />
             ))}
           </div>
@@ -151,14 +175,20 @@ function CrewCard({
   index,
   model,
   managed,
+  byDefault,
   onModel,
+  onPin,
 }: {
   stage: PipelineStage;
   index: number;
   model: string;
   managed: ManagedClaudeEffort | null;
+  /** The level Claude Code's default runs this stage at, when worth saying (#1895). */
+  byDefault: Effort | null;
   onModel: (m: string) => void;
+  onPin?: (level: Effort) => Promise<void>;
 }) {
+  const [pinning, setPinning] = useState(false);
   const Icon = iconForRole(stage.role);
   const cliManaged = stage.substrate === "cli";
   // `!stage.tools` covers both null (archetype default = all) and a legacy row
@@ -245,6 +275,27 @@ function CrewCard({
         <span className="octo-fade-in text-[12px] leading-snug text-octo-mute" data-tour="direct-launcher-managed-effort">
           {note}
         </span>
+      )}
+      {byDefault && (
+        <div className="octo-fade-in flex flex-col items-start gap-0.5" data-tour="direct-launcher-default-effort">
+          <span className="text-[12px] leading-snug text-octo-mute">{claudeDefaultEffortNote(byDefault)}</span>
+          {onPin && (
+            <Button
+              variant="quiet"
+              size="sm"
+              tour={tourId("direct-launcher-pin-effort")}
+              title={pinEffortTitle(byDefault)}
+              disabledReason={pinning ? "Saving…" : null}
+              onClick={() => {
+                setPinning(true);
+                void onPin(byDefault).finally(() => setPinning(false));
+              }}
+              className="-ml-2"
+            >
+              Pin {byDefault}
+            </Button>
+          )}
+        </div>
       )}
     </div>
   );

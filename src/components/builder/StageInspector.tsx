@@ -4,7 +4,7 @@ import { ModelPicker } from "../ModelPicker";
 import { Listbox } from "../controls/Listbox";
 import { SegmentedControl } from "../controls/SegmentedControl";
 import { Switch } from "../settings/shared";
-import { FOCUS_RING, IconAction } from "../controls/Button";
+import { Button, FOCUS_RING, IconAction } from "../controls/Button";
 import { Stepper } from "../controls/Stepper";
 import { Reveal } from "../primitives/Reveal";
 import { TrackRecord, type StageRecord } from "./TrackRecord";
@@ -23,6 +23,7 @@ import {
 } from "../../lib/claudeCli";
 import { apiEffortOffTitle, EFFORT_OFF_TITLE } from "../../lib/apiEffort";
 import { managedEffortNote, useManagedClaudeEffort } from "../../lib/managedEffort";
+import { claudeDefaultEffort, claudeDefaultEffortNote, pinEffortTitle } from "../../lib/claudeDefaultEffort";
 import type { ClaudeCliVersion, Effort, ManagedClaudeEffort } from "../../lib/ipc";
 import { CHOICE_CHIP, CHOICE_CHIP_OFF, CHOICE_CHIP_ON, DIRECT_FIELD, DISCLOSURE_CLASS, gateMarkClass } from "../../lib/directStyles";
 
@@ -124,6 +125,8 @@ function EffortControl({
   const binding = claudeCli ? managed : null;
   const locked = binding?.locked ?? null;
   const note = managedEffortNote(binding, value);
+  // No level of its own on Opus/Sonnet 5.6: Claude Code's default (#1895).
+  const byDefault = claudeDefaultEffort(substrate, model, value, managed, cli?.version);
   const applies = effortApplies(substrate, model) && !locked;
   const options = !isCli ? apiEffortOptions(model) : claudeCli ? CLI_EFFORT_OPTIONS : codexEffortOptions(model);
   return (
@@ -153,6 +156,22 @@ function EffortControl({
           <span className={HINT} data-tour={noteTourId}>
             {note}
           </span>
+        </Reveal>
+      )}
+      {noteTourId && (
+        <Reveal open={!tooOld && byDefault !== null}>
+          <div className="flex flex-col items-start gap-0.5" data-tour="builder-stage-default-effort">
+            <span className={HINT}>{claudeDefaultEffortNote(byDefault ?? "medium")}</span>
+            <Button
+              variant="quiet"
+              size="sm"
+              title={pinEffortTitle(byDefault ?? "medium")}
+              onClick={() => byDefault && onChange(byDefault)}
+              className="-ml-2"
+            >
+              Pin {byDefault ?? "medium"}
+            </Button>
+          </div>
         </Reveal>
       )}
       <Reveal open={tooOld}>

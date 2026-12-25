@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ipc, type ClaudeCliVersion, type ClaudeModelFloorNote, type CodexTrustNote, type PipelineWithStages, type RepoCrew, type RepoHooksNotice, type RunEstimate, type StageSubstrate } from "../lib/ipc";
+import { ipc, type ClaudeCliVersion, type ClaudeModelFloorNote, type CodexTrustNote, type Effort, type PipelineWithStages, type RepoCrew, type RepoHooksNotice, type RunEstimate, type StageSubstrate } from "../lib/ipc";
 import {
   REPO_HOOKS_CHANGED_LINE, RUN_WITH_THESE, repoHooksApproval, repoHooksApprovedLine, repoHooksIncompleteLine, repoHooksItems, repoHooksLine,
   runWithTheseTitle, SKILL_SHELL_OFF_LABEL, SKILL_SHELL_OFF_NOTE, WONT_LOAD_LINE,
@@ -26,6 +26,7 @@ import { RetiringModelLine } from "./direct/RetiringModelLine";
 import { blockingRetirement, crewModels, crewRetirements, platformName } from "../lib/modelRetirement";
 import { useModelRetirements } from "../hooks/useModelRetirements";
 import { CrewSuggestionLine } from "./direct/CrewSuggestionLine";
+import { pinEffortDraft } from "../lib/claudeDefaultEffort";
 import { GithubIssuePicker } from "./GithubIssuePicker";
 import { composeIssueTask } from "../lib/shipIssue";
 import { pushToast } from "./Toasts";
@@ -212,6 +213,22 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
     () => (selected?.stages ?? []).map((s) => (substrates[s.position] ? { ...s, substrate: substrates[s.position] } : s)),
     [selected, substrates],
   );
+
+  // Pin the level Claude Code's default runs a stage at (#1895): saved like a
+  // builder edit; a builtin is forked and the launcher follows the fork.
+  const pinStageEffort = async (position: number, level: Effort) => {
+    if (!selected) return;
+    try {
+      const saved = await usePipelineStore.getState().save(pinEffortDraft(selected, position, level));
+      setSelectedId(saved);
+    } catch (e) {
+      pushToast({
+        level: "error",
+        title: "Couldn't pin this stage's effort",
+        body: (e instanceof Error ? e.message : String(e)).replace(/^other: /, ""),
+      });
+    }
+  };
 
   // Crews committed under .octopush/crews/, re-read each time the launcher opens.
   const [repoCrews, setRepoCrews] = useState<RepoCrew[]>([]);
@@ -1044,6 +1061,7 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                   stages={effectiveStages}
                   overrides={overrides}
                   onOverride={(position, model) => setOverrides((prev) => ({ ...prev, [position]: model }))}
+                  onPinEffort={pinStageEffort}
                 />
                 {connectionLine && (
                   <p className="octo-fade-in m-0 mt-2 px-0.5 font-mono text-[11px] text-octo-mute" data-tour="direct-launcher-connection">

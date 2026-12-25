@@ -326,6 +326,81 @@ mod db_tests {
 }
 
 #[cfg(test)]
+mod builtin_crew_effort_tests {
+    use crate::db::Db;
+    use crate::orchestrator::cli_runner::{dialect_for_model, CliDialect};
+    use crate::providers::Effort;
+    use tempfile::NamedTempFile;
+
+    /// #1895: a Claude Code CLI stage with no effort runs at Claude Code's
+    /// per-model default, which 2.1.354 moved to medium on Opus 5.6 and
+    /// Sonnet 5.6. Every built-in crew's Claude Code stage states its own, so
+    /// an upstream default change never moves it.
+    #[test]
+    fn every_builtin_claude_code_stage_states_its_effort() {
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        db.seed_builtin_pipelines().unwrap();
+        let mut seen = 0;
+        for p in db.list_pipelines().unwrap().into_iter().filter(|p| p.is_builtin) {
+            for s in db.get_pipeline_stages(&p.id).unwrap() {
+                if s.substrate != "cli" || dialect_for_model(&s.agent_model) != CliDialect::Claude {
+                    continue;
+                }
+                seen += 1;
+                assert!(s.effort.is_some(), "{} · {} (position {}) has no effort", p.name, s.role, s.position);
+            }
+        }
+        assert!(seen >= 4, "the built-in crews have Claude Code stages to check ({seen})");
+    }
+
+    #[test]
+    fn the_claude_code_build_crew_reviews_at_high() {
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        db.seed_builtin_pipelines().unwrap();
+        let crew = db.list_pipelines().unwrap().into_iter().find(|p| p.is_builtin && p.name == "Claude Code build").unwrap();
+        let efforts: Vec<(String, Option<Effort>)> =
+            db.get_pipeline_stages(&crew.id).unwrap().into_iter().map(|s| (s.role, s.effort)).collect();
+        assert_eq!(
+            efforts,
+            vec![
+                ("plan".to_string(), None), // an API stage: no effort is no thinking, not a default
+                ("implement".to_string(), Some(Effort::High)),
+                ("code_review".to_string(), Some(Effort::High)),
+                ("test".to_string(), Some(Effort::Medium)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_claude_code_stage_with_no_effort_runs_at_the_default() {
+        use crate::orchestrator::runs_at_claude_default_effort as by_default;
+        assert!(by_default("cli", "claude-sonnet-5-6", None));
+        assert!(by_default("cli", "opus", None));
+        assert!(!by_default("cli", "claude-sonnet-5-6", Some(Effort::Medium)), "its own level");
+        assert!(!by_default("cli", "gpt-5.5", None), "Codex");
+        assert!(!by_default("api", "claude-sonnet-5-6", None), "no effort on the API is no thinking");
+    }
+
+    #[test]
+    fn a_run_stage_records_whether_it_ran_at_the_default() {
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        db.insert_project("p", "P", "/tmp/p").unwrap();
+        db.insert_workspace("ws", "p", "ws", "", "main", None, "", None).unwrap();
+        let pid = db.insert_pipeline("P", "d", false).unwrap();
+        db.insert_pipeline_stage(&pid, 0, "code_review", "claude-sonnet-5-6", "cli", false, None, 0, None, 25).unwrap();
+        let run = db.create_run("ws", &pid, "t", None, None, &[]).unwrap();
+        let stage = db.list_run_stages(&run).unwrap().remove(0).id;
+        assert!(!db.run_stage_effort_default(&stage).unwrap(), "not recorded until it runs");
+        db.set_run_stage_effort_default(&stage, true).unwrap();
+        assert!(db.run_stage_effort_default(&stage).unwrap());
+        assert!(!db.run_stage_effort_default("no-such-stage").unwrap());
+    }
+}
+
+#[cfg(test)]
 mod workspace_tests {
     use crate::db::Db;
     use tempfile::NamedTempFile;
