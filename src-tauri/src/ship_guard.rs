@@ -24,6 +24,9 @@
 //!   ship verbs refused in every case, and `WebFetch`, as a first layer that
 //!   holds even where a hook doesn't run.
 //!
+//! Claude Code started by name in a ship-nothing terminal gets the same
+//! guard through its PATH shim ([`shim_call`], #1792).
+//!
 //! The stage's processes start behind the process barrier as well
 //! (`ship_barrier`). A stage whose guard can't run is refused rather than
 //! started without it: the helper must answer [`PROBE`], and a managed
@@ -32,6 +35,7 @@
 
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::Path;
 
 /// `octopush-mcp guard`: the hook's mode.
@@ -112,11 +116,16 @@ pub const TEAMMATE_REFUSED: &str = "Not started: this mission ships nothing, and
 /// with the Claude Code `version` this Mac has (`None`: it couldn't be
 /// told), or `None` when it can. Pure.
 pub fn version_refusal(version: Option<&str>) -> Option<String> {
+    floor_refusal(version, "to run this stage")
+}
+
+/// [`version_refusal`], ending with what updating gets the user (`to`).
+fn floor_refusal(version: Option<&str>, to: &str) -> Option<String> {
     match version {
         Some(v) if !crate::agent_adapter::version_below(v, CLAUDE_FLOOR) => None,
         Some(v) => Some(format!(
             "the guard needs Claude Code {CLAUDE_FLOOR} or later, which blocks a call when its hook fails, and this \
-             Mac has {v}; update Claude Code (`claude update`) to run this stage"
+             Mac has {v}; update Claude Code (`claude update`) {to}"
         )),
         None => Some(format!(
             "the guard needs Claude Code {CLAUDE_FLOOR} or later, which blocks a call when its hook fails, and the \
@@ -295,6 +304,29 @@ pub fn guard_args(command: &str, args: &mut [String]) -> bool {
         return false;
     };
     let Ok(mut settings) = serde_json::from_str::<Value>(&args[settings_at]) else { return false };
+    if !guard_settings(command, &mut settings) {
+        return false;
+    }
+    args[settings_at] = settings.to_string();
+    let denied = &mut args[denied_at];
+    for rule in DENY_RULES {
+        if !denied.split(',').any(|r| r == *rule) {
+            if !denied.is_empty() {
+                denied.push(',');
+            }
+            denied.push_str(rule);
+        }
+    }
+    true
+}
+
+/// Put the guard into a Claude Code settings document: a `PreToolUse` hook
+/// that runs `command` for every tool (`matcher` `*`), failing closed
+/// (`onFailure: "block"`, a [`HOOK_TIMEOUT_SECS`] timeout), after any hook
+/// the document holds already; `disableAllHooks: false` and
+/// `disableSkillShellExecution: true`, whatever it said. `false` when
+/// `settings` isn't a JSON object or its `hooks` can't take the hook. Pure.
+pub fn guard_settings(command: &str, settings: &mut Value) -> bool {
     let Some(map) = settings.as_object_mut() else { return false };
     let hook = json!({
         "matcher": "*",
@@ -308,17 +340,210 @@ pub fn guard_args(command: &str, args: &mut [String]) -> bool {
     }
     map.insert("disableAllHooks".to_string(), Value::Bool(false));
     map.insert("disableSkillShellExecution".to_string(), Value::Bool(true));
-    args[settings_at] = settings.to_string();
-    let denied = &mut args[denied_at];
+    true
+}
+
+// ─── Claude Code started in a ship-nothing terminal (#1792) ───────────
+//
+// `claude` is one of the barrier's PATH shims (`ship_barrier::SHIMMED`).
+// Its shim doesn't read the call with the ship-nothing check: it starts the
+// real Claude Code with the guard a stage gets, through the documented
+// `--settings` (the hook, and [`DENY_RULES`] as `permissions.deny`, so no
+// variadic `--disallowedTools` can swallow the user's prompt), after the
+// same checks, or refuses to start it and says why. A crew stage never
+// reaches the shim: it starts the real `claude` by absolute path with its
+// own guard ([`guard_args`]).
+
+/// The programs a ship-nothing PATH shim starts behind this guard instead
+/// of reading their call with the ship-nothing check.
+pub const GUARDED: &[&str] = &["claude"];
+
+/// Claude Code flags that take the session where the guard's hook doesn't
+/// run: `--bare` and `--safe-mode` skip hooks; a cloud session, a
+/// teleported one, the desktop app and a background session run outside
+/// this terminal's process.
+const UNGUARDED_FLAGS: &[(&str, &str)] = &[
+    ("--bare", "--bare skips hooks"),
+    ("--safe-mode", "--safe-mode turns hooks off"),
+    ("--cloud", "a cloud session runs where the guard doesn't"),
+    ("--environment", "a cloud session runs where the guard doesn't"),
+    ("--teleport", "a teleported session ran where the guard doesn't"),
+    ("--desktop", "the desktop app runs the session, not this terminal"),
+    ("--bg", "a background session runs outside this terminal"),
+    ("--background", "a background session runs outside this terminal"),
+];
+
+/// Claude Code commands that reach a session the guard didn't start, run
+/// one elsewhere, or run its tools for another program.
+const UNGUARDED_COMMANDS: &[(&str, &str)] = &[
+    ("attach", "an attached background session was started outside this terminal"),
+    ("respawn", "a respawned background session runs outside this terminal"),
+    ("ultrareview", "a cloud review runs where the guard doesn't"),
+];
+
+/// The variables `--bare` and `--safe-mode` set, which turn hooks off.
+const UNGUARDED_ENV: &[&str] = &["CLAUDE_CODE_SIMPLE", "CLAUDE_CODE_SAFE_MODE"];
+
+/// Claude Code commands that start no session, so they run as typed, with
+/// no check: updating Claude Code (which an old one needs to get the guard
+/// at all), installing it, signing in, and its health check.
+const SESSIONLESS: &[&str] = &["update", "upgrade", "install", "auth", "setup-token", "doctor"];
+
+/// Flags that only print, which Claude Code takes alone.
+const INFO_FLAGS: &[&str] = &["-v", "--version", "-h", "--help"];
+
+/// Whether the shim runs `args` as typed: only a version or help, or a
+/// command that starts no session ([`SESSIONLESS`], as the first word).
+/// Pure.
+pub fn runs_as_typed(args: &[OsString]) -> bool {
+    let first = args.first().and_then(|a| a.to_str());
+    first.is_some_and(|a| SESSIONLESS.contains(&a))
+        || (!args.is_empty() && args.iter().all(|a| a.to_str().is_some_and(|a| INFO_FLAGS.contains(&a))))
+}
+
+/// Whether an environment value turns a Claude Code switch on: set, and
+/// not empty, `0` or `false`.
+fn switch_on(value: Option<OsString>) -> bool {
+    value.is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+}
+
+/// The arguments the shim starts Claude Code with for the `args` typed,
+/// behind the guard whose hook runs `command`: the user's `--settings`
+/// (`--settings x` or `--settings=x`; a JSON object, or the path of a file
+/// holding one, read with `read`) taken out and given back first, as
+/// `--settings <json>`, with [`guard_settings`] and [`DENY_RULES`] added to
+/// its `permissions.deny`; every other argument as typed, in order. `Err`
+/// says why it doesn't start: a flag or command the guard doesn't reach
+/// ([`UNGUARDED_FLAGS`], [`UNGUARDED_COMMANDS`], `mcp serve`), a variable
+/// that turns hooks off (`env`, [`UNGUARDED_ENV`]), or a `--settings` that
+/// can't be merged (missing, given twice, unreadable, not an object, or
+/// with `hooks` or `permissions` of another shape). Nothing after `--` is
+/// read: Claude Code takes it as the prompt. Pure.
+pub fn shim_args(
+    command: &str,
+    args: &[OsString],
+    read: &dyn Fn(&str) -> Option<String>,
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> Result<Vec<OsString>, String> {
+    if let Some(name) = UNGUARDED_ENV.iter().find(|&&name| switch_on(env(name))) {
+        return Err(format!("{name} is set, which turns hooks off"));
+    }
+    let words: Vec<Option<&str>> = args.iter().map(|a| a.to_str()).collect();
+    if words.first() == Some(&Some("mcp")) && words.get(1) == Some(&Some("serve")) {
+        return Err("`claude mcp serve` runs its tools for another program, where the guard doesn't".to_string());
+    }
+    let mut user: Option<String> = None;
+    let mut rest: Vec<OsString> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let Some(word) = words[i] else {
+            rest.push(args[i].clone());
+            i += 1;
+            continue;
+        };
+        if word == "--" {
+            rest.extend_from_slice(&args[i..]);
+            break;
+        }
+        let flag = |f: &str| word == f || word.strip_prefix(f).is_some_and(|r| r.starts_with('='));
+        if let Some((_, why)) = UNGUARDED_FLAGS.iter().find(|(f, _)| flag(*f)) {
+            return Err(why.to_string());
+        }
+        if let Some((_, why)) = UNGUARDED_COMMANDS.iter().find(|(c, _)| word == *c) {
+            return Err(why.to_string());
+        }
+        let value = if word == "--settings" {
+            i += 1;
+            let value = words.get(i).ok_or("--settings has no value")?;
+            Some((*value).ok_or("the --settings value isn't text")?.to_string())
+        } else {
+            word.strip_prefix("--settings=").map(str::to_string)
+        };
+        match value {
+            Some(value) if user.is_some() => return Err(format!("--settings is given more than once ({value})")),
+            Some(value) => user = Some(value),
+            None => rest.push(args[i].clone()),
+        }
+        i += 1;
+    }
+    let mut settings = match user {
+        None => json!({}),
+        Some(value) => {
+            let text = if value.trim_start().starts_with('{') {
+                value
+            } else {
+                read(value.as_str()).ok_or_else(|| format!("the --settings file {value} couldn't be read"))?
+            };
+            serde_json::from_str::<Value>(&text)
+                .ok()
+                .filter(Value::is_object)
+                .ok_or("your --settings isn't a JSON object, so the guard's settings can't join it")?
+        }
+    };
+    if !guard_settings(command, &mut settings) || !deny_into(&mut settings) {
+        return Err("your --settings has `hooks` or `permissions` the guard's settings can't join".to_string());
+    }
+    let mut out: Vec<OsString> = vec!["--settings".into(), settings.to_string().into()];
+    out.extend(rest);
+    Ok(out)
+}
+
+/// Add [`DENY_RULES`] to a settings document's `permissions.deny`, after
+/// the rules it holds and without repeating one. `false` when `permissions`
+/// isn't an object or `deny` isn't a list. Pure.
+fn deny_into(settings: &mut Value) -> bool {
+    let Some(map) = settings.as_object_mut() else { return false };
+    let Some(permissions) = map.entry("permissions").or_insert_with(|| json!({})).as_object_mut() else { return false };
+    let Some(deny) = permissions.entry("deny").or_insert_with(|| json!([])).as_array_mut() else { return false };
     for rule in DENY_RULES {
-        if !denied.split(',').any(|r| r == *rule) {
-            if !denied.is_empty() {
-                denied.push(',');
-            }
-            denied.push_str(rule);
+        if !deny.iter().any(|r| r == rule) {
+            deny.push(Value::from(*rule));
         }
     }
     true
+}
+
+/// The line a guarded `claude` prints on stderr as it starts: the stage's
+/// own launch note.
+pub fn started_line() -> String {
+    format!("Octopush: {}.", crate::orchestrator::cli_runner::SHIP_GUARD_LABEL)
+}
+
+/// The line the shim prints when it doesn't start Claude Code.
+pub fn shim_refusal_text(why: &str) -> String {
+    format!("Octopush didn't start `claude`: this workspace's mission ships nothing, and its ship-nothing guard can't run ({why}).")
+}
+
+/// What the `claude` shim does once the call reached it, the real program
+/// at `real`: `Ok(None)` runs `args` as typed ([`runs_as_typed`]);
+/// `Ok(Some(args))` runs these, behind the guard ([`shim_args`]), after the
+/// checks a stage passes first: Claude Code's version ([`CLAUDE_FLOOR`],
+/// read from `real --version`), no managed policy that keeps the hook from
+/// running, and a helper (this program) that answers [`PROBE`]. `Err` says
+/// why it doesn't start.
+pub fn shim_call(real: &Path, args: &[OsString]) -> Result<Option<Vec<OsString>>, String> {
+    if runs_as_typed(args) {
+        return Ok(None);
+    }
+    let mut version = std::process::Command::new(real);
+    version.arg("--version");
+    let version = crate::agent_adapter::run_bounded(version, crate::agent_adapter::VERSION_TIMEOUT)
+        .as_deref()
+        .and_then(crate::agent_adapter::parse_claude_version);
+    if let Some(why) = floor_refusal(version.as_deref(), "to start it here") {
+        return Err(why);
+    }
+    if crate::agent_adapter::managed_hooks_restricted() {
+        return Err("a managed Claude Code policy on this Mac allows only managed hooks, or turns hooks off".to_string());
+    }
+    let helper = std::env::current_exe().map_err(|e| format!("Octopush's helper couldn't be found: {e}"))?;
+    probe(&helper)?;
+    shim_args(&hook_command(&helper), args, &|path| std::fs::read_to_string(path).ok(), &env_value).map(Some)
+}
+
+/// This process's value of the variable `name`.
+fn env_value(name: &str) -> Option<OsString> {
+    std::env::var_os(name)
 }
 
 #[cfg(test)]
@@ -404,6 +629,141 @@ mod tests {
         }
         let mut bare = vec!["-p".to_string()];
         assert!(!guard_args(&command, &mut bare));
+    }
+
+    fn os(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    fn texts(args: &[OsString]) -> Vec<String> {
+        args.iter().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    /// `claude` typed in a ship-nothing terminal (#1792): the shim's
+    /// arguments are the guard's `--settings` first, merged with the one
+    /// the user gave (inline or as a file, in either spelling), and the
+    /// rest as typed, in order; a `--settings` after `--` is the prompt's.
+    #[test]
+    fn the_shim_merges_the_guard_with_a_users_settings() {
+        let command = hook_command(Path::new("/opt/octopush-mcp"));
+        let no_file = |_: &str| -> Option<String> { None };
+        let no_env = |_: &str| -> Option<OsString> { None };
+        let settings_of = |out: &[OsString]| -> Value {
+            assert_eq!(out[0], "--settings", "{out:?}");
+            serde_json::from_str(&out[1].to_string_lossy()).unwrap()
+        };
+        let guarded = |s: &Value| {
+            let hooks = s["hooks"]["PreToolUse"].as_array().unwrap();
+            let ours = &hooks.last().unwrap()["hooks"][0];
+            assert_eq!(ours["command"], command.as_str());
+            assert_eq!(ours["onFailure"], "block");
+            assert_eq!(s["disableAllHooks"], false);
+            assert_eq!(s["disableSkillShellExecution"], true);
+            let deny = s["permissions"]["deny"].as_array().unwrap();
+            for rule in DENY_RULES {
+                assert_eq!(deny.iter().filter(|r| *r == rule).count(), 1, "{rule}");
+            }
+        };
+
+        // No --settings: the guard's alone, before a prompt that comes first.
+        let out = shim_args(&command, &os(&["fix the parser", "--model", "opus"]), &no_file, &no_env).unwrap();
+        guarded(&settings_of(&out));
+        assert_eq!(texts(&out[2..]), ["fix the parser", "--model", "opus"]);
+
+        // Inline: the user's keys, hooks and deny rules stay; theirs that
+        // turn hooks or the guard off don't.
+        let user = json!({
+            "model": "opus",
+            "disableAllHooks": true,
+            "disableSkillShellExecution": false,
+            "hooks": { "PreToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "mine" }] }], "Stop": [] },
+            "permissions": { "deny": ["Read(./.env)", "WebFetch"], "allow": ["Bash(npm test:*)"] },
+        })
+        .to_string();
+        let out = shim_args(&command, &os(&["-p", "--settings", user.as_str(), "hi"]), &no_file, &no_env).unwrap();
+        let s = settings_of(&out);
+        guarded(&s);
+        assert_eq!(s["model"], "opus");
+        assert_eq!(s["hooks"]["PreToolUse"][0]["hooks"][0]["command"], "mine", "the user's hook runs too");
+        assert_eq!(s["hooks"]["Stop"], json!([]));
+        assert_eq!(s["permissions"]["deny"][0], "Read(./.env)");
+        assert_eq!(s["permissions"]["allow"], json!(["Bash(npm test:*)"]));
+        assert_eq!(texts(&out[2..]), ["-p", "hi"], "the user's --settings is taken out");
+
+        // A file, as `--settings=path`, read where the user is.
+        let file = |path: &str| (path == "conf/mine.json").then(|| r#"{"theme":"dark"}"#.to_string());
+        let out = shim_args(&command, &os(&["--settings=conf/mine.json", "-c"]), &file, &no_env).unwrap();
+        let s = settings_of(&out);
+        guarded(&s);
+        assert_eq!(s["theme"], "dark");
+        assert_eq!(texts(&out[2..]), ["-c"]);
+
+        // After `--` it is the prompt, not a flag.
+        let out = shim_args(&command, &os(&["--", "--settings", "--bare"]), &no_file, &no_env).unwrap();
+        guarded(&settings_of(&out));
+        assert_eq!(texts(&out[2..]), ["--", "--settings", "--bare"]);
+
+        // The stage's own merge is the same.
+        let mut stage = json!({ "permissions": { "blockWritesOutsideWorkingDirectories": true } });
+        assert!(guard_settings(&command, &mut stage));
+        assert_eq!(stage["hooks"]["PreToolUse"][0]["hooks"][0]["command"], command.as_str());
+    }
+
+    /// The shim doesn't start Claude Code where its guard can't run, and
+    /// says why: a `--settings` it can't merge, a flag, command or variable
+    /// that takes the session where the hook doesn't run.
+    #[test]
+    fn the_shim_refuses_what_the_guard_cant_reach() {
+        let command = hook_command(Path::new("/opt/octopush-mcp"));
+        let file = |path: &str| match path {
+            "list.json" => Some("[1, 2]".to_string()),
+            "broken.json" => Some("{ not json".to_string()),
+            _ => None,
+        };
+        let no_env = |_: &str| -> Option<OsString> { None };
+        let refused = |args: &[&str]| shim_args(&command, &os(args), &file, &no_env).unwrap_err();
+        assert!(refused(&["--settings", "missing.json"]).contains("couldn't be read"));
+        assert!(refused(&["--settings", "list.json"]).contains("isn't a JSON object"));
+        assert!(refused(&["--settings=broken.json"]).contains("isn't a JSON object"));
+        assert!(refused(&["--settings", r#"{"hooks": "none"}"#]).contains("can't join"));
+        assert!(refused(&["--settings", r#"{"hooks": {"PreToolUse": {}}}"#]).contains("can't join"));
+        assert!(refused(&["--settings", r#"{"permissions": {"deny": "WebFetch"}}"#]).contains("can't join"));
+        assert!(refused(&["--settings", "{}", "--settings", "{}"]).contains("more than once"));
+        assert!(refused(&["-p", "hi", "--settings"]).contains("no value"));
+        for (args, why) in [
+            (vec!["--bare", "-p", "hi"], "--bare"),
+            (vec!["--safe-mode"], "--safe-mode"),
+            (vec!["--cloud=fix the build"], "cloud"),
+            (vec!["--environment", "env_1"], "cloud"),
+            (vec!["--teleport"], "teleported"),
+            (vec!["--desktop", "-c"], "desktop"),
+            (vec!["--bg", "fix it"], "background"),
+            (vec!["--background"], "background"),
+            (vec!["attach", "abc"], "background"),
+            (vec!["respawn", "--all"], "background"),
+            (vec!["ultrareview"], "cloud"),
+            (vec!["mcp", "serve"], "mcp serve"),
+        ] {
+            assert!(refused(&args[..]).contains(why), "{args:?}: {}", refused(&args[..]));
+        }
+        let env = |name: &str| (name == "CLAUDE_CODE_SAFE_MODE").then(|| OsString::from("1"));
+        assert!(shim_args(&command, &os(&["-p", "hi"]), &file, &env).unwrap_err().contains("CLAUDE_CODE_SAFE_MODE"));
+        for off in ["", "0", "false"] {
+            let env = |name: &str| (name == "CLAUDE_CODE_SIMPLE").then(|| OsString::from(off));
+            assert!(shim_args(&command, &os(&["-p", "hi"]), &file, &env).is_ok(), "{off:?}");
+        }
+        // Commands that start no session, and version or help, run as typed.
+        for args in [vec!["--version"], vec!["-v"], vec!["-h"], vec!["update"], vec!["upgrade"], vec!["auth", "login"], vec!["doctor"], vec!["install", "stable"]] {
+            assert!(runs_as_typed(&os(&args)), "{args:?}");
+        }
+        for args in [vec![], vec!["-p", "--version"], vec!["mcp", "list"], vec!["fix", "update"], vec!["--model", "opus", "update"]] {
+            assert!(!runs_as_typed(&os(&args)), "{args:?}");
+        }
+        assert_eq!(
+            shim_refusal_text("--bare skips hooks"),
+            "Octopush didn't start `claude`: this workspace's mission ships nothing, and its ship-nothing guard can't run (--bare skips hooks)."
+        );
+        assert_eq!(GUARDED, ["claude"]);
     }
 
     /// The guard fails closed only on a Claude Code that honours

@@ -2437,9 +2437,11 @@ fn ship_known(program: &str) -> bool {
 }
 
 /// Whether the ship-nothing check has a rule for `program`, so a PATH shim
-/// for it refuses what it should (`ship_barrier::SHIMMED`).
+/// for it refuses what it should (`ship_barrier::SHIMMED`). Claude Code's
+/// rule is the ship-nothing guard its shim starts it behind
+/// (`ship_guard::GUARDED`, #1792).
 pub fn shim_knows(program: &str) -> bool {
-    remote_rule(program).is_some() || ship_known(program)
+    remote_rule(program).is_some() || ship_known(program) || crate::ship_guard::GUARDED.contains(&program)
 }
 
 /// Whether `args` only ask for a version or help.
