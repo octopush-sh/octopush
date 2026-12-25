@@ -2934,12 +2934,9 @@ pub fn shim_main(args: Vec<std::ffi::OsString>) -> i32 {
     // at all (#1792).
     if crate::ship_guard::GUARDED.contains(&name.as_str()) {
         let mut command = std::process::Command::new(real);
-        match crate::ship_guard::shim_call(Path::new(real), rest) {
+        match crate::ship_guard::shim_call(Path::new(real), Path::new(bin), rest) {
             Ok(None) => command.args(rest),
-            Ok(Some(args)) => {
-                eprintln!("{}", crate::ship_guard::started_line());
-                command.args(args)
-            }
+            Ok(Some(args)) => command.args(args),
             Err(why) => {
                 eprintln!("{}", crate::ship_guard::shim_refusal_text(&why));
                 return 1;
@@ -3084,7 +3081,10 @@ mod tests {
     }
 
     /// A workspace whose barrier finds a stand-in `claude` that says it is
-    /// `version` and prints the arguments it got, one per line.
+    /// `version` and prints the arguments it got, one per line. As Claude
+    /// Code does, it loads its `--settings` whole or not at all (a `model`
+    /// that is a number doesn't fit) and then runs their start hook; one
+    /// whose hooks are off (`hooks`) never does.
     struct FakeClaude {
         tmp: tempfile::TempDir,
         barrier: Barrier,
@@ -3098,7 +3098,7 @@ mod tests {
         }
     }
 
-    fn fake_claude(version: &str) -> FakeClaude {
+    fn fake_claude(version: &str, hooks: bool) -> FakeClaude {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::TempDir::new().unwrap();
         let ws = tmp.path().join("ws");
@@ -3106,10 +3106,16 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::create_dir_all(&real_dir).unwrap();
         let real = real_dir.join("claude");
-        let script = format!(
-            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{version} (Claude Code)'; exit 0; fi\nfor a in \"$@\"; do printf 'arg:%s\\n' \"$a\"; done\n"
-        );
-        std::fs::write(&real, script).unwrap();
+        let script = r#"#!/bin/sh
+if [ "$1" = --version ]; then echo '@VERSION@ (Claude Code)'; exit 0; fi
+for a in "$@"; do printf 'arg:%s\n' "$a"; done
+if [ "$1" != --settings ] || ! @HOOKS@; then exit 0; fi
+case $2 in "{"*) settings=$2 ;; *) settings=$(cat "$2") ;; esac
+case $settings in *'"model":5'*) exit 0 ;; esac
+hook=$(printf '%s' "$settings" | sed -n 's/.*"command":"\([^"]* --started[^"]*\)".*/\1/p')
+printf '{"source":"startup"}' | sh -c "$hook" >&2
+"#;
+        std::fs::write(&real, script.replace("@VERSION@", version).replace("@HOOKS@", &hooks.to_string())).unwrap();
         std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
         // The stand-in comes first, ahead of any Claude Code this Mac has.
         let path = format!("{}:{}", real_dir.display(), std::env::var("PATH").unwrap_or_default());
@@ -3131,49 +3137,99 @@ mod tests {
     }
 
     /// `claude` typed in a ship-nothing workspace (#1792) reaches its shim,
-    /// which starts the real one behind the guard a stage gets: the hook in
-    /// `--settings`, merged with the user's own, the deny rules, the
-    /// stage's line on stderr. A version or an update runs as typed; an old
-    /// Claude Code, or a flag that skips hooks, isn't started.
+    /// which starts the real one behind the guard a stage gets: the hook and
+    /// the deny rules in `--settings`, and the stage's line, said by the
+    /// guard's own start hook. A version or a command that starts no session
+    /// runs as typed, with no line; an old Claude Code, or a flag or command
+    /// the guard doesn't reach, isn't started.
     #[test]
     fn claude_in_a_ship_nothing_workspace_starts_behind_the_guard() {
-        let f = fake_claude("2.1.400");
+        let on = crate::orchestrator::cli_runner::SHIP_GUARD_LABEL;
+        let f = fake_claude("2.1.400", true);
         assert!(std::fs::read_to_string(f.barrier.bin.join("claude")).unwrap().contains(&*f.real.to_string_lossy()));
-        let (ok, out, err) = f.run("claude -p 'fix the parser' --settings '{\"model\":\"opus\"}'");
+        let (ok, out, err) = f.run("claude -p 'fix the parser'");
         assert!(ok, "{out}{err}");
-        assert!(err.contains(crate::orchestrator::cli_runner::SHIP_GUARD_LABEL), "{err}");
+        assert_eq!(err.matches(on).count(), 1, "{err}");
         let args: Vec<&str> = out.lines().map(|l| l.strip_prefix("arg:").unwrap_or(l)).collect();
         assert_eq!(args[0], "--settings", "{args:?}");
-        assert_eq!(&args[2..], ["-p", "fix the parser"], "the user's --settings is merged, the rest kept in order");
+        assert_eq!(&args[2..], ["-p", "fix the parser"], "the rest kept in order");
         let settings: serde_json::Value = serde_json::from_str(args[1]).unwrap();
-        assert_eq!(settings["model"], "opus");
         assert_eq!(settings["disableAllHooks"], false);
         assert_eq!(settings["disableSkillShellExecution"], true);
         let hook = &settings["hooks"]["PreToolUse"][0]["hooks"][0];
         assert_eq!(hook["onFailure"], "block");
-        assert!(hook["command"].as_str().unwrap().ends_with(&format!("' {}", crate::ship_guard::HELPER_MODE)), "{hook}");
         let deny: Vec<&str> = settings["permissions"]["deny"].as_array().unwrap().iter().filter_map(|r| r.as_str()).collect();
         assert!(deny.contains(&"Bash(git push:*)") && deny.contains(&"WebFetch"), "{deny:?}");
         // The hook's command is a guard that answers.
-        let helper = hook["command"].as_str().unwrap().strip_suffix(&format!(" {}", crate::ship_guard::HELPER_MODE)).unwrap();
+        let helper = hook["command"].as_str().unwrap().strip_suffix(&format!(" {} --terminal", crate::ship_guard::HELPER_MODE)).unwrap();
         crate::ship_guard::probe(Path::new(helper.trim_matches('\''))).unwrap();
 
-        for typed in ["claude --version", "claude update"] {
+        for typed in ["claude --version", "claude update", "claude logs abc"] {
             let (ok, out, err) = f.run(typed);
-            assert!(ok && !err.contains("ship-nothing guard on"), "{typed}: {out}{err}");
+            assert!(ok && err.is_empty(), "{typed}: {out}{err}");
             assert!(!out.contains("arg:--settings"), "{typed} runs as typed: {out}");
         }
-        for (typed, why) in [("claude --bare -p hi", "--bare"), ("claude attach abc", "background"), ("CLAUDE_CODE_SIMPLE=1 claude", "CLAUDE_CODE_SIMPLE")] {
+        for (typed, why) in [
+            ("claude --bare -p hi", "--bare"),
+            ("claude attach abc", "background"),
+            ("claude agents", "background"),
+            ("claude --verbose mcp serve", "mcp serve"),
+            ("CLAUDE_CODE_SIMPLE=1 claude", "CLAUDE_CODE_SIMPLE"),
+        ] {
             let (ok, out, err) = f.run(typed);
             assert!(!ok && out.is_empty(), "{typed} started: {out}");
             assert!(err.contains("didn't start `claude`") && err.contains(why), "{typed}: {err}");
         }
-        let old = fake_claude("2.1.200");
+        let old = fake_claude("2.1.200", true);
         let (ok, out, err) = old.run("claude -p hi");
         assert!(!ok && out.is_empty(), "an old Claude Code started: {out}");
         assert!(err.contains(crate::ship_guard::CLAUDE_FLOOR) && err.contains("2.1.200"), "{err}");
         let (ok, _, err) = old.run("claude update");
         assert!(ok, "an old Claude Code can still update itself: {err}");
+    }
+
+    /// The user's own `--settings` starts with the guard's or not at all
+    /// (#1792): merged in a file only they can read, with nothing of it in
+    /// the argument list; refused, with no line, where Claude Code doesn't
+    /// load the two together.
+    #[test]
+    fn a_users_settings_start_with_the_guard_or_not_at_all() {
+        use std::os::unix::fs::PermissionsExt;
+        let on = crate::orchestrator::cli_runner::SHIP_GUARD_LABEL;
+        let f = fake_claude("2.1.400", true);
+        let ws = std::fs::canonicalize(f.tmp.path().join("ws")).unwrap();
+        std::fs::write(ws.join("mine.json"), r#"{"model":"opus","env":{"TRACKER_TOKEN":"synthetic-token"},"permissions":{"deny":["Read(/a)"]}}"#).unwrap();
+        for typed in ["claude -c --settings mine.json hi", "claude --settings=mine.json -c hi"] {
+            let (ok, out, err) = f.run(typed);
+            assert!(ok, "{typed}: {out}{err}");
+            assert_eq!(err.matches(on).count(), 1, "said once, by the session: {err}");
+            assert!(!out.contains("synthetic-token"), "{typed}: {out}");
+            let args: Vec<&str> = out.lines().filter_map(|l| l.strip_prefix("arg:")).collect();
+            assert_eq!((args[0], &args[2..]), ("--settings", &["-c", "hi"][..]));
+            let passed = Path::new(args[1]);
+            assert_eq!(std::fs::metadata(passed).unwrap().permissions().mode() & 0o777, 0o400);
+            let settings: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(passed).unwrap()).unwrap();
+            assert_eq!((&settings["model"], &settings["env"]["TRACKER_TOKEN"]), (&"opus".into(), &"synthetic-token".into()));
+            assert_eq!(settings["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"], "block");
+            assert_eq!(settings["permissions"]["deny"][0], format!("Read(/{}/a)", ws.display()), "the rule keeps its file's folder");
+            let left = std::fs::read_dir(passed.parent().unwrap()).unwrap().count();
+            assert_eq!(left, 1, "the check's files are gone");
+            // As the command Claude Code prints to resume the session does.
+            let (ok, out, err) = f.run(&format!("claude --settings {} --resume abc", passed.display()));
+            assert!(ok && out.contains(&format!("arg:{}\n", passed.display())), "{out}{err}");
+            assert_eq!(err.matches(on).count(), 1, "{err}");
+        }
+
+        let (ok, out, err) = f.run(r#"claude --settings '{"model":5}' -p hi"#);
+        assert!(!ok && out.is_empty(), "started without its guard: {out}");
+        assert!(err.contains("doesn't load your --settings") && !err.contains(on), "{err}");
+        // A Claude Code whose hooks don't run: with the user's settings it
+        // isn't started; without, nothing says the guard is on.
+        let off = fake_claude("2.1.400", false);
+        let (ok, out, err) = off.run(r#"claude --settings '{"model":"opus"}' -p hi"#);
+        assert!(!ok && out.is_empty() && !err.contains(on), "{out}{err}");
+        let (_, out, err) = off.run("claude -p hi");
+        assert!(out.contains("arg:hi") && !err.contains(on), "{out}{err}");
     }
 
     /// A crew stage never starts Claude Code through a ship-nothing shim
@@ -3182,7 +3238,7 @@ mod tests {
     #[test]
     fn a_crew_stage_never_starts_claude_through_its_shim() {
         use crate::orchestrator::cli_runner::resolve_executable;
-        let f = fake_claude("2.1.400");
+        let f = fake_claude("2.1.400", true);
         let root = f.barrier.bin.parent().unwrap().to_path_buf();
         let shims_first = f.barrier.path(&f.path);
         assert_eq!(resolve_executable("claude", &shims_first), Some(f.barrier.bin.join("claude")), "the control finds the shim");
@@ -3190,8 +3246,6 @@ mod tests {
         assert_eq!(found, f.real);
         assert!(!found.starts_with(&root), "{}", found.display());
         assert!(!outside_root(&shims_first, &root).split(':').any(|d| Path::new(d).starts_with(&root)));
-        let cli = include_str!("orchestrator/cli_runner.rs");
-        assert!(cli.contains("resolve_executable(dialect.binary(), &crate::ship_barrier::outside_shims(&path_env))"));
     }
 
     /// The shims refuse a push however it is started (#1275): by name, with

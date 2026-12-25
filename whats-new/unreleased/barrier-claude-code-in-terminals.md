@@ -6,7 +6,4 @@ steps:
   - target: context-ships-nothing
     caption: In a mission that ships nothing, claude typed in a terminal starts behind the same guard a crew stage gets.
 ---
-In a mission that ships nothing, `claude` typed in a terminal now starts behind the ship-nothing
-guard a crew stage gets: Octopush's hook checks each tool call, and your own `--settings` is merged
-in. Where the guard can't run (an older Claude Code, `--bare`, a cloud or background session), it
-doesn't start and says why.
+In a mission that ships nothing, `claude` typed in a terminal starts behind the guard crew stages get, and says so, or doesn't start and says why. The guard is a hook, so there, and only there, it runs even if your settings turn hooks off (`disableAllHooks`). A full path, an alias or wrapper to one, `npx`, or a fish that puts the real folder first isn't covered.

@@ -36,7 +36,7 @@
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// `octopush-mcp guard`: the hook's mode.
 pub const HELPER_MODE: &str = "guard";
@@ -240,6 +240,11 @@ pub fn deny_reply(reason: &str) -> Value {
 /// as one line for a refused call (or one it can't read), nothing for one
 /// it lets through. Pure.
 pub fn reply_for(text: &str) -> Option<String> {
+    reply_with(text, refusal)
+}
+
+/// [`reply_for`] with the session's own `refusal`.
+fn reply_with(text: &str, refusal: fn(&Value) -> Option<String>) -> Option<String> {
     let reason = match serde_json::from_str::<Value>(text) {
         Ok(payload) => refusal(&payload),
         Err(_) => Some(UNREADABLE.to_string()),
@@ -250,18 +255,23 @@ pub fn reply_for(text: &str) -> Option<String> {
 /// What `octopush-mcp guard` does: reads one payload from stdin (at most
 /// [`MAX_PAYLOAD`] bytes; a longer one is refused) and prints
 /// [`reply_for`]'s answer. Always exits 0, so Claude Code reads the answer
-/// rather than treating the hook as broken. [`PROBE`] answers
-/// [`PROBE_REPLY`].
+/// rather than treating the hook as broken. With [`TERMINAL`] it answers as
+/// [`terminal_refusal`] does. [`PROBE`] answers [`PROBE_REPLY`], and
+/// [`STARTED`] is the `SessionStart` hook ([`started_main`]).
 pub fn guard_main(args: Vec<std::ffi::OsString>) -> i32 {
     use std::io::Read;
     if args.len() == 1 && args[0] == PROBE {
         println!("{PROBE_REPLY}");
         return 0;
     }
+    if args.first().is_some_and(|a| a == STARTED) {
+        return started_main(args.get(1));
+    }
+    let refusal = if args.first().is_some_and(|a| a == TERMINAL) { terminal_refusal } else { refusal };
     let mut bytes = Vec::new();
     let read = std::io::stdin().take(MAX_PAYLOAD + 1).read_to_end(&mut bytes);
     let reply = match read {
-        Ok(n) if (n as u64) <= MAX_PAYLOAD => reply_for(&String::from_utf8_lossy(&bytes)),
+        Ok(n) if (n as u64) <= MAX_PAYLOAD => reply_with(&String::from_utf8_lossy(&bytes), refusal),
         _ => Some(deny_reply(UNREADABLE).to_string()),
     };
     if let Some(line) = reply {
@@ -353,10 +363,24 @@ pub fn guard_settings(command: &str, settings: &mut Value) -> bool {
 // same checks, or refuses to start it and says why. A crew stage never
 // reaches the shim: it starts the real `claude` by absolute path with its
 // own guard ([`guard_args`]).
+//
+// The guard proves itself: a `SessionStart` hook in the same settings says
+// it is on ([`started_main`]), so nothing says so where Claude Code didn't
+// load them. Settings that hold the user's own are first given to a Claude
+// Code that starts no conversation, and the call is refused unless that
+// hook runs ([`loads`]). Claude Code is the judge both times: a list of the
+// values it takes, kept here, would go stale with each setting it adds.
 
 /// The programs a ship-nothing PATH shim starts behind this guard instead
 /// of reading their call with the ship-nothing check.
 pub const GUARDED: &[&str] = &["claude"];
+
+/// [`HELPER_MODE`]'s argument in a session a person started in a terminal
+/// ([`terminal_refusal`]).
+const TERMINAL: &str = "--terminal";
+
+/// [`HELPER_MODE`]'s argument for the `SessionStart` hook ([`started_main`]).
+const STARTED: &str = "--started";
 
 /// Claude Code flags that take the session where the guard's hook doesn't
 /// run: `--bare` and `--safe-mode` skip hooks; a cloud session, a
@@ -373,12 +397,19 @@ const UNGUARDED_FLAGS: &[(&str, &str)] = &[
     ("--background", "a background session runs outside this terminal"),
 ];
 
-/// Claude Code commands that reach a session the guard didn't start, run
-/// one elsewhere, or run its tools for another program.
-const UNGUARDED_COMMANDS: &[(&str, &str)] = &[
-    ("attach", "an attached background session was started outside this terminal"),
-    ("respawn", "a respawned background session runs outside this terminal"),
-    ("ultrareview", "a cloud review runs where the guard doesn't"),
+/// Claude Code commands (and a subcommand, when only that one) that reach a
+/// session the guard didn't start, run sessions it doesn't reach, or run
+/// its tools for another program.
+const UNGUARDED_COMMANDS: &[(&str, Option<&str>, &str)] = &[
+    ("agents", None, "`claude agents` starts background sessions, which run outside this terminal"),
+    ("attach", None, "an attached background session was started outside this terminal"),
+    ("respawn", None, "a respawned background session runs outside this terminal"),
+    ("remote-control", None, "Remote Control starts sessions the guard doesn't reach"),
+    ("rc", None, "Remote Control starts sessions the guard doesn't reach"),
+    ("ultrareview", None, "a cloud review runs where the guard doesn't"),
+    ("mcp", Some("serve"), "`claude mcp serve` runs its tools for another program, where the guard doesn't"),
+    ("plugin", Some("eval"), "a plugin eval runs sessions the guard doesn't reach"),
+    ("plugins", Some("eval"), "a plugin eval runs sessions the guard doesn't reach"),
 ];
 
 /// The variables `--bare` and `--safe-mode` set, which turn hooks off.
@@ -386,11 +417,112 @@ const UNGUARDED_ENV: &[&str] = &["CLAUDE_CODE_SIMPLE", "CLAUDE_CODE_SAFE_MODE"];
 
 /// Claude Code commands that start no session, so they run as typed, with
 /// no check: updating Claude Code (which an old one needs to get the guard
-/// at all), installing it, signing in, and its health check.
-const SESSIONLESS: &[&str] = &["update", "upgrade", "install", "auth", "setup-token", "doctor"];
+/// at all), installing it, signing in, its health check, and reading or
+/// ending a background session, which Claude Code takes for a prompt when a
+/// flag comes first.
+const SESSIONLESS: &[&str] =
+    &["update", "upgrade", "install", "auth", "setup-token", "doctor", "logs", "stop", "kill", "rm"];
 
 /// Flags that only print, which Claude Code takes alone.
 const INFO_FLAGS: &[&str] = &["-v", "--version", "-h", "--help"];
+
+/// The common Claude Code flags that take no value, so the word after one
+/// is the command or the prompt. Any other flag may take the words after it
+/// ([`command_words`]).
+pub(crate) const PLAIN_FLAGS: &[&str] = &[
+    "-p",
+    "--print",
+    "-c",
+    "--continue",
+    "--verbose",
+    "--dangerously-skip-permissions",
+    "--fork-session",
+    "--ide",
+    "--chrome",
+];
+
+/// A `matcher` no hook event ever has, so an entry with it never runs.
+const NEVER: &str = "octopush-never";
+
+/// How long [`loads`] gives Claude Code to start and exit.
+const LOADS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The folder beside a workspace's shims that holds the settings files of
+/// the sessions started with the user's own `--settings` ([`private_file`]).
+const SETTINGS_FOLDER: &str = "claude";
+
+/// How long such a file is kept after its last start: as long as Claude Code
+/// keeps a conversation by default, so one can be resumed with it.
+const SETTINGS_KEPT: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 60 * 60);
+
+/// The hook command of a session a person started in a terminal: the
+/// guard's, with [`terminal_refusal`]'s words.
+fn terminal_hook_command(helper: &Path) -> String {
+    format!("{} {TERMINAL}", hook_command(helper))
+}
+
+/// The `SessionStart` hook command: [`started_main`], which says the guard
+/// is on, or only leaves `proof` when [`loads`] asks.
+fn started_command(helper: &Path, proof: Option<&Path>) -> String {
+    let proof = proof.map(|p| format!(" '{}'", p.to_string_lossy().replace('\'', r"'\''"))).unwrap_or_default();
+    format!("{} {STARTED}{proof}", hook_command(helper))
+}
+
+/// [`refusal`]'s words for a crew stage, and what a session a person
+/// started says instead: it has an answer, not findings, and no stage.
+const TERMINAL_WORDS: &[(&str, &str)] = &[
+    ("in a Claude Code stage Octopush", "Octopush"),
+    ("Talk's shell", "the shell"),
+    ("ote it in your findings instead", "ote it in your answer instead"),
+    ("ote the step in your findings", "ote the step in your answer"),
+];
+
+/// [`refusal`] in a session a person started in a terminal: the same, but
+/// `AskUserQuestion` runs, since there is a person to answer, and a refusal
+/// speaks of no stage ([`TERMINAL_WORDS`]). Pure.
+pub fn terminal_refusal(payload: &Value) -> Option<String> {
+    if payload.get("tool_name").and_then(Value::as_str) == Some("AskUserQuestion") {
+        return None;
+    }
+    refusal(payload).map(|why| TERMINAL_WORDS.iter().fold(why, |text, (stage, here)| text.replace(stage, here)))
+}
+
+/// The words of `words` that Claude Code may take as its command: the first
+/// that is no flag, and every word before it that could be a flag's value
+/// instead (`--model opus mcp serve`: `opus` or `mcp`), since a flag not in
+/// [`PLAIN_FLAGS`] may take one, several or none. `--` ends the flags, and
+/// the word after it can still be the command. A prompt's later words
+/// aren't commands. Pure.
+fn command_words(words: &[Option<&str>]) -> Vec<usize> {
+    let mut found = Vec::new();
+    let mut open = false;
+    for (i, word) in words.iter().enumerate() {
+        match word {
+            Some("--") => {
+                found.extend((i + 1 < words.len()).then_some(i + 1));
+                break;
+            }
+            Some(w) if w.starts_with('-') => open = !w.contains('=') && !PLAIN_FLAGS.contains(w),
+            _ => {
+                found.push(i);
+                if !open {
+                    break;
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Why the command in `words`, wherever its flags leave it
+/// ([`command_words`]), doesn't start here ([`UNGUARDED_COMMANDS`]). Pure.
+fn command_reason(words: &[Option<&str>]) -> Option<&'static str> {
+    command_words(words).into_iter().find_map(|i| {
+        let after = &words[i + 1..];
+        let names = |sub: &str| command_words(after).into_iter().any(|j| after[j] == Some(sub));
+        UNGUARDED_COMMANDS.iter().find(|(command, sub, _)| words[i] == Some(*command) && sub.is_none_or(names)).map(|(_, _, why)| *why)
+    })
+}
 
 /// Whether the shim runs `args` as typed: only a version or help, or a
 /// command that starts no session ([`SESSIONLESS`], as the first word).
@@ -407,30 +539,34 @@ fn switch_on(value: Option<OsString>) -> bool {
     value.is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
 }
 
-/// The arguments the shim starts Claude Code with for the `args` typed,
-/// behind the guard whose hook runs `command`: the user's `--settings`
-/// (`--settings x` or `--settings=x`; a JSON object, or the path of a file
-/// holding one, read with `read`) taken out and given back first, as
-/// `--settings <json>`, with [`guard_settings`] and [`DENY_RULES`] added to
-/// its `permissions.deny`; every other argument as typed, in order. `Err`
-/// says why it doesn't start: a flag or command the guard doesn't reach
-/// ([`UNGUARDED_FLAGS`], [`UNGUARDED_COMMANDS`], `mcp serve`), a variable
-/// that turns hooks off (`env`, [`UNGUARDED_ENV`]), or a `--settings` that
-/// can't be merged (missing, given twice, unreadable, not an object, or
-/// with `hooks` or `permissions` of another shape). Nothing after `--` is
-/// read: Claude Code takes it as the prompt. Pure.
-pub fn shim_args(
-    command: &str,
+/// A `claude` call the guard can join: the user's own `--settings`, taken
+/// out, and every other argument as typed, in order.
+#[derive(Debug, PartialEq)]
+pub struct ShimCall {
+    theirs: Option<Value>,
+    rest: Vec<OsString>,
+}
+
+/// Read a `claude` call's `args`: its `--settings` (`--settings x` or
+/// `--settings=x`; a JSON object, or the path of a file holding one, which
+/// `read` answers with its text and folder) and the rest. `Err` says why it
+/// doesn't start: a flag or command the guard doesn't reach
+/// ([`UNGUARDED_FLAGS`], [`command_reason`]), a variable that turns hooks
+/// off (`env` or the settings' own `env`, [`UNGUARDED_ENV`]), or a
+/// `--settings` that can't be read (missing, given twice, unreadable, or
+/// not an object). No flag is read after `--`: Claude Code takes none
+/// there. Pure.
+pub fn read_call(
     args: &[OsString],
-    read: &dyn Fn(&str) -> Option<String>,
+    read: &dyn Fn(&str) -> Option<(String, PathBuf)>,
     env: &dyn Fn(&str) -> Option<OsString>,
-) -> Result<Vec<OsString>, String> {
+) -> Result<ShimCall, String> {
     if let Some(name) = UNGUARDED_ENV.iter().find(|&&name| switch_on(env(name))) {
         return Err(format!("{name} is set, which turns hooks off"));
     }
     let words: Vec<Option<&str>> = args.iter().map(|a| a.to_str()).collect();
-    if words.first() == Some(&Some("mcp")) && words.get(1) == Some(&Some("serve")) {
-        return Err("`claude mcp serve` runs its tools for another program, where the guard doesn't".to_string());
+    if let Some(why) = command_reason(&words) {
+        return Err(why.to_string());
     }
     let mut user: Option<String> = None;
     let mut rest: Vec<OsString> = Vec::new();
@@ -446,10 +582,7 @@ pub fn shim_args(
             break;
         }
         let flag = |f: &str| word == f || word.strip_prefix(f).is_some_and(|r| r.starts_with('='));
-        if let Some((_, why)) = UNGUARDED_FLAGS.iter().find(|(f, _)| flag(*f)) {
-            return Err(why.to_string());
-        }
-        if let Some((_, why)) = UNGUARDED_COMMANDS.iter().find(|(c, _)| word == *c) {
+        if let Some((_, why)) = UNGUARDED_FLAGS.iter().find(|(f, _)| flag(f)) {
             return Err(why.to_string());
         }
         let value = if word == "--settings" {
@@ -460,32 +593,99 @@ pub fn shim_args(
             word.strip_prefix("--settings=").map(str::to_string)
         };
         match value {
-            Some(value) if user.is_some() => return Err(format!("--settings is given more than once ({value})")),
+            Some(_) if user.is_some() => return Err("--settings is given more than once".to_string()),
             Some(value) => user = Some(value),
             None => rest.push(args[i].clone()),
         }
         i += 1;
     }
-    let mut settings = match user {
-        None => json!({}),
-        Some(value) => {
-            let text = if value.trim_start().starts_with('{') {
-                value
-            } else {
-                read(value.as_str()).ok_or_else(|| format!("the --settings file {value} couldn't be read"))?
-            };
-            serde_json::from_str::<Value>(&text)
-                .ok()
-                .filter(Value::is_object)
-                .ok_or("your --settings isn't a JSON object, so the guard's settings can't join it")?
-        }
+    let Some(value) = user else { return Ok(ShimCall { theirs: None, rest }) };
+    let (text, folder) = if value.trim_start().starts_with('{') {
+        (value, None)
+    } else {
+        let (text, folder) = read(value.as_str()).ok_or_else(|| format!("the --settings file {value} couldn't be read"))?;
+        (text, Some(folder))
     };
-    if !guard_settings(command, &mut settings) || !deny_into(&mut settings) {
-        return Err("your --settings has `hooks` or `permissions` the guard's settings can't join".to_string());
+    let mut theirs = serde_json::from_str::<Value>(&text)
+        .ok()
+        .filter(Value::is_object)
+        .ok_or("your --settings isn't a JSON object, so the guard's settings can't join it")?;
+    let set = |name: &str| theirs["env"].get(name).map(|v| OsString::from(v.as_str().map_or_else(|| v.to_string(), str::to_string)));
+    if let Some(name) = UNGUARDED_ENV.iter().find(|&&name| switch_on(set(name))) {
+        return Err(format!("your --settings sets {name}, which turns hooks off"));
     }
-    let mut out: Vec<OsString> = vec!["--settings".into(), settings.to_string().into()];
-    out.extend(rest);
-    Ok(out)
+    if let Some(folder) = folder {
+        anchor_rules(&mut theirs, &folder);
+    }
+    Ok(ShimCall { theirs: Some(theirs), rest })
+}
+
+/// Claude Code's file tools, whose permission rule names a path.
+const PATH_TOOLS: &[&str] = &["Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "Glob", "Grep"];
+
+/// Give each permission rule of the user's settings file the absolute path
+/// it means: a path that starts with one `/` (`Read(/drafts/**)`) starts at
+/// the file's own `folder`, and the settings the shim passes sit in another.
+/// Pure.
+fn anchor_rules(settings: &mut Value, folder: &Path) {
+    let mut root = String::new();
+    for c in folder.to_string_lossy().trim_end_matches('/').chars() {
+        if "\\*?[]".contains(c) {
+            root.push('\\');
+        }
+        root.push(c);
+    }
+    let Some(permissions) = settings.get_mut("permissions").and_then(Value::as_object_mut) else { return };
+    for key in ["allow", "ask", "deny"] {
+        for rule in permissions.get_mut(key).and_then(Value::as_array_mut).into_iter().flatten() {
+            let anchored = rule.as_str().and_then(|r| {
+                let (tool, path) = r.split_once("(/")?;
+                (PATH_TOOLS.contains(&tool) && !path.starts_with('/')).then(|| format!("{tool}(/{root}/{path}"))
+            });
+            if let Some(anchored) = anchored {
+                *rule = Value::from(anchored);
+            }
+        }
+    }
+}
+
+/// The settings a guarded `claude` starts with: `theirs`, the user's own,
+/// with [`guard_settings`] for the hook `command`, [`DENY_RULES`] in
+/// `permissions.deny`, the `SessionStart` hook `started`, [`UNGUARDED_ENV`]
+/// held off in `env`, and the agent view off, which starts background
+/// sessions from inside a session. Settings that hold the guard already (a
+/// session resumed with its own file) come out as they were. `None` when a
+/// part of `theirs` has another shape. Pure.
+fn guarded(mut theirs: Value, command: &str, started: &str) -> Option<Value> {
+    let hooks = theirs.get_mut("hooks").and_then(Value::as_object_mut);
+    for entries in hooks.into_iter().flat_map(|h| h.values_mut()).filter_map(Value::as_array_mut) {
+        entries.retain(|e| ![command, started].iter().any(|ours| e["hooks"][0]["command"] == **ours));
+    }
+    if !guard_settings(command, &mut theirs) || !deny_into(&mut theirs) {
+        return None;
+    }
+    let map = theirs.as_object_mut()?;
+    let entry = json!({ "hooks": [{ "type": "command", "command": started }] });
+    map["hooks"].as_object_mut()?.entry("SessionStart").or_insert_with(|| json!([])).as_array_mut()?.push(entry);
+    let env = map.entry("env").or_insert_with(|| json!({})).as_object_mut()?;
+    for name in UNGUARDED_ENV {
+        env.insert(name.to_string(), Value::from("0"));
+    }
+    map.insert("disableAgentView".to_string(), Value::Bool(true));
+    Some(theirs)
+}
+
+/// `settings` with every hook it holds kept from running ([`NEVER`]) and
+/// its shape as it was, a wrong one included. Pure.
+fn silenced(settings: &Value) -> Value {
+    let mut settings = settings.clone();
+    let events = settings.get_mut("hooks").and_then(Value::as_object_mut);
+    for entry in events.into_iter().flat_map(|e| e.values_mut()).filter_map(Value::as_array_mut).flatten() {
+        if let Some(entry) = entry.as_object_mut().filter(|e| e.get("matcher").is_none_or(Value::is_string)) {
+            entry.insert("matcher".to_string(), Value::from(NEVER));
+        }
+    }
+    settings
 }
 
 /// Add [`DENY_RULES`] to a settings document's `permissions.deny`, after
@@ -503,10 +703,35 @@ fn deny_into(settings: &mut Value) -> bool {
     true
 }
 
-/// The line a guarded `claude` prints on stderr as it starts: the stage's
-/// own launch note.
+/// The line a guarded session says as it starts: the stage's own launch
+/// note.
 pub fn started_line() -> String {
     format!("Octopush: {}.", crate::orchestrator::cli_runner::SHIP_GUARD_LABEL)
+}
+
+/// What the guard's `SessionStart` hook prints for its payload: the message
+/// Claude Code shows the person ([`started_line`]), once per start; nothing
+/// when a session already running clears or compacts its context. Pure.
+fn started_reply(payload: &str) -> Option<String> {
+    let source = serde_json::from_str::<Value>(payload).ok().and_then(|p| p["source"].as_str().map(str::to_string));
+    (!matches!(source.as_deref(), Some("clear" | "compact"))).then(|| json!({ "systemMessage": started_line() }).to_string())
+}
+
+/// What `octopush-mcp guard --started` does, the guard's `SessionStart`
+/// hook: that it runs is the proof that Claude Code loaded the guard's
+/// settings with its hooks on. It prints [`started_reply`], or, given a
+/// path ([`loads`]), only leaves an empty file there.
+fn started_main(proof: Option<&OsString>) -> i32 {
+    use std::io::Read;
+    if let Some(proof) = proof {
+        return i32::from(std::fs::File::create_new(proof).is_err());
+    }
+    let mut payload = String::new();
+    let _ = std::io::stdin().take(MAX_PAYLOAD).read_to_string(&mut payload);
+    if let Some(line) = started_reply(&payload) {
+        println!("{line}");
+    }
+    0
 }
 
 /// The line the shim prints when it doesn't start Claude Code.
@@ -514,17 +739,81 @@ pub fn shim_refusal_text(why: &str) -> String {
     format!("Octopush didn't start `claude`: this workspace's mission ships nothing, and its ship-nothing guard can't run ({why}).")
 }
 
+/// Write `settings` to `folder` as a file only this user can read, named
+/// for what it holds, and take away the files no start has written for
+/// [`SETTINGS_KEPT`]: the command Claude Code prints to resume a session can
+/// name its settings file, so one has to outlive its session.
+fn private_file(folder: &Path, settings: &Value) -> std::io::Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(folder)?;
+    if !std::fs::symlink_metadata(folder)?.is_dir() {
+        return Err(std::io::ErrorKind::NotADirectory.into());
+    }
+    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))?;
+    for file in std::fs::read_dir(folder)?.filter_map(Result::ok) {
+        let age = file.metadata().and_then(|m| m.modified()).ok().and_then(|at| at.elapsed().ok());
+        if age.is_some_and(|age| age > SETTINGS_KEPT) {
+            let _ = std::fs::remove_file(file.path());
+        }
+    }
+    let text = settings.to_string();
+    let name: String = Sha256::digest(text.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let path = folder.join(format!("{name}.json"));
+    // Written aside and renamed, so a session starting beside this one never
+    // reads half of it.
+    let aside = folder.join(format!("{name}.{}.new", std::process::id()));
+    let _ = std::fs::remove_file(&aside);
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o400).open(&aside)?.write_all(text.as_bytes())?;
+    std::fs::rename(&aside, &path)?;
+    Ok(path)
+}
+
+/// Whether the Claude Code at `real` loads the user's settings `theirs`
+/// with the guard's: it is started with both, `--init-only` (it runs its
+/// start hooks and exits, with no conversation and no sign-in), and the
+/// guard's own `SessionStart` hook must run. The user's hooks are kept from
+/// running ([`silenced`]), and no other settings file or MCP server is read.
+fn loads(real: &Path, theirs: &Value, helper: &Path, folder: &Path) -> Result<(), String> {
+    let written = |e: std::io::Error| format!("a private copy of your --settings couldn't be written: {e}");
+    let proof = folder.join(format!("{}.loaded", std::process::id()));
+    let settings = guarded(silenced(theirs), &terminal_hook_command(helper), &started_command(helper, Some(&proof))).ok_or(CANT_JOIN)?;
+    let path = private_file(folder, &settings).map_err(written)?;
+    let _ = std::fs::remove_file(&proof);
+    let mut check = std::process::Command::new(real);
+    check.arg("--settings").arg(&path).args(["--setting-sources", "", "--strict-mcp-config", "--init-only"]);
+    crate::agent_adapter::run_bounded(check, LOADS_TIMEOUT);
+    let _ = std::fs::remove_file(&path);
+    std::fs::remove_file(&proof).map_err(|_| {
+        "Claude Code doesn't load your --settings with the guard's, so neither would hold; check that each value in it is one \
+         Claude Code takes"
+            .to_string()
+    })
+}
+
+/// Why a `--settings` of another shape isn't used.
+const CANT_JOIN: &str = "your --settings has `hooks`, `permissions` or `env` the guard's settings can't join";
+
 /// What the `claude` shim does once the call reached it, the real program
-/// at `real`: `Ok(None)` runs `args` as typed ([`runs_as_typed`]);
-/// `Ok(Some(args))` runs these, behind the guard ([`shim_args`]), after the
-/// checks a stage passes first: Claude Code's version ([`CLAUDE_FLOOR`],
+/// at `real` and the shims in `bin`: `Ok(None)` runs `args` as typed
+/// ([`runs_as_typed`]); `Ok(Some(args))` runs these, behind the guard, after
+/// the checks a stage passes first: Claude Code's version ([`CLAUDE_FLOOR`],
 /// read from `real --version`), no managed policy that keeps the hook from
-/// running, and a helper (this program) that answers [`PROBE`]. `Err` says
-/// why it doesn't start.
-pub fn shim_call(real: &Path, args: &[OsString]) -> Result<Option<Vec<OsString>>, String> {
+/// running, and a helper (this program) that answers [`PROBE`]. The guard's
+/// settings come first, as text; with the user's own among them, as a file
+/// only they can read ([`private_file`]), so none of it shows in the
+/// process list, once Claude Code is seen to load them ([`loads`]). `Err`
+/// says why it doesn't start.
+pub fn shim_call(real: &Path, bin: &Path, args: &[OsString]) -> Result<Option<Vec<OsString>>, String> {
     if runs_as_typed(args) {
         return Ok(None);
     }
+    let read = |path: &str| {
+        let folder = std::fs::canonicalize(Path::new(".").join(path).parent()?).ok()?;
+        Some((std::fs::read_to_string(path).ok()?, folder))
+    };
+    let call = read_call(args, &read, &|name| std::env::var_os(name))?;
     let mut version = std::process::Command::new(real);
     version.arg("--version");
     let version = crate::agent_adapter::run_bounded(version, crate::agent_adapter::VERSION_TIMEOUT)
@@ -538,12 +827,18 @@ pub fn shim_call(real: &Path, args: &[OsString]) -> Result<Option<Vec<OsString>>
     }
     let helper = std::env::current_exe().map_err(|e| format!("Octopush's helper couldn't be found: {e}"))?;
     probe(&helper)?;
-    shim_args(&hook_command(&helper), args, &|path| std::fs::read_to_string(path).ok(), &env_value).map(Some)
-}
-
-/// This process's value of the variable `name`.
-fn env_value(name: &str) -> Option<OsString> {
-    std::env::var_os(name)
+    let settings = |theirs| guarded(theirs, &terminal_hook_command(&helper), &started_command(&helper, None)).ok_or(CANT_JOIN);
+    let settings: OsString = match call.theirs {
+        None => settings(json!({}))?.to_string().into(),
+        Some(theirs) => {
+            let folder = bin.with_file_name(SETTINGS_FOLDER);
+            loads(real, &theirs, &helper, &folder)?;
+            private_file(&folder, &settings(theirs)?)
+                .map_err(|e| format!("a private copy of your --settings couldn't be written: {e}"))?
+                .into()
+        }
+    };
+    Ok(Some([vec!["--settings".into(), settings], call.rest].concat()))
 }
 
 #[cfg(test)]
@@ -639,36 +934,57 @@ mod tests {
         args.iter().map(|a| a.to_string_lossy().into_owned()).collect()
     }
 
-    /// `claude` typed in a ship-nothing terminal (#1792): the shim's
-    /// arguments are the guard's `--settings` first, merged with the one
-    /// the user gave (inline or as a file, in either spelling), and the
-    /// rest as typed, in order; a `--settings` after `--` is the prompt's.
+    fn no_env(_: &str) -> Option<OsString> {
+        None
+    }
+
+    /// The files a call's `--settings` may name.
+    fn files(path: &str) -> Option<(String, PathBuf)> {
+        let text = match path {
+            "conf/mine.json" => r#"{"theme":"dark"}"#,
+            "list.json" => "[1, 2]",
+            "broken.json" => "{ not json",
+            _ => return None,
+        };
+        Some((text.to_string(), PathBuf::from("/home/me/conf")))
+    }
+
+    /// The settings and the other arguments Claude Code gets for `args`.
+    fn launch(args: &[&str]) -> (Value, Vec<String>) {
+        let helper = Path::new("/opt/octopush-mcp");
+        let call = read_call(&os(args), &files, &no_env).unwrap();
+        let theirs = call.theirs.unwrap_or_else(|| json!({}));
+        (guarded(theirs, &terminal_hook_command(helper), &started_command(helper, None)).unwrap(), texts(&call.rest))
+    }
+
+    /// `claude` typed in a ship-nothing terminal (#1792): the settings the
+    /// shim passes are the guard's, merged with the ones the user gave
+    /// (inline or as a file, in either spelling), and the rest is as typed,
+    /// in order; a `--settings` after `--` is the prompt's.
     #[test]
     fn the_shim_merges_the_guard_with_a_users_settings() {
-        let command = hook_command(Path::new("/opt/octopush-mcp"));
-        let no_file = |_: &str| -> Option<String> { None };
-        let no_env = |_: &str| -> Option<OsString> { None };
-        let settings_of = |out: &[OsString]| -> Value {
-            assert_eq!(out[0], "--settings", "{out:?}");
-            serde_json::from_str(&out[1].to_string_lossy()).unwrap()
-        };
-        let guarded = |s: &Value| {
+        let guards = |s: &Value| {
             let hooks = s["hooks"]["PreToolUse"].as_array().unwrap();
             let ours = &hooks.last().unwrap()["hooks"][0];
-            assert_eq!(ours["command"], command.as_str());
+            assert_eq!(ours["command"], "'/opt/octopush-mcp' guard --terminal");
             assert_eq!(ours["onFailure"], "block");
+            assert_eq!(s["hooks"]["SessionStart"].as_array().unwrap().last().unwrap()["hooks"][0]["command"], "'/opt/octopush-mcp' guard --started");
             assert_eq!(s["disableAllHooks"], false);
             assert_eq!(s["disableSkillShellExecution"], true);
+            assert_eq!(s["disableAgentView"], true, "the agent view starts background sessions");
+            for name in UNGUARDED_ENV {
+                assert_eq!(s["env"][name], "0", "{name}");
+            }
             let deny = s["permissions"]["deny"].as_array().unwrap();
             for rule in DENY_RULES {
                 assert_eq!(deny.iter().filter(|r| *r == rule).count(), 1, "{rule}");
             }
         };
 
-        // No --settings: the guard's alone, before a prompt that comes first.
-        let out = shim_args(&command, &os(&["fix the parser", "--model", "opus"]), &no_file, &no_env).unwrap();
-        guarded(&settings_of(&out));
-        assert_eq!(texts(&out[2..]), ["fix the parser", "--model", "opus"]);
+        // No --settings: the guard's alone, with a prompt that comes first.
+        let (s, rest) = launch(&["fix the parser", "--model", "opus"]);
+        guards(&s);
+        assert_eq!(rest, ["fix the parser", "--model", "opus"]);
 
         // Inline: the user's keys, hooks and deny rules stay; theirs that
         // turn hooks or the guard off don't.
@@ -676,37 +992,70 @@ mod tests {
             "model": "opus",
             "disableAllHooks": true,
             "disableSkillShellExecution": false,
-            "hooks": { "PreToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "mine" }] }], "Stop": [] },
+            "disableAgentView": false,
+            "env": { "PORT": "3000", "CLAUDE_CODE_SIMPLE": "0" },
+            "hooks": {
+                "PreToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "mine" }] }],
+                "SessionStart": [{ "hooks": [{ "type": "command", "command": "hello" }] }],
+                "Stop": [],
+            },
             "permissions": { "deny": ["Read(./.env)", "WebFetch"], "allow": ["Bash(npm test:*)"] },
         })
         .to_string();
-        let out = shim_args(&command, &os(&["-p", "--settings", user.as_str(), "hi"]), &no_file, &no_env).unwrap();
-        let s = settings_of(&out);
-        guarded(&s);
+        let (s, rest) = launch(&["-p", "--settings", user.as_str(), "hi"]);
+        guards(&s);
         assert_eq!(s["model"], "opus");
+        assert_eq!(s["env"]["PORT"], "3000");
         assert_eq!(s["hooks"]["PreToolUse"][0]["hooks"][0]["command"], "mine", "the user's hook runs too");
+        assert_eq!(s["hooks"]["SessionStart"][0]["hooks"][0]["command"], "hello");
         assert_eq!(s["hooks"]["Stop"], json!([]));
         assert_eq!(s["permissions"]["deny"][0], "Read(./.env)");
         assert_eq!(s["permissions"]["allow"], json!(["Bash(npm test:*)"]));
-        assert_eq!(texts(&out[2..]), ["-p", "hi"], "the user's --settings is taken out");
+        assert_eq!(rest, ["-p", "hi"], "the user's --settings is taken out");
 
         // A file, as `--settings=path`, read where the user is.
-        let file = |path: &str| (path == "conf/mine.json").then(|| r#"{"theme":"dark"}"#.to_string());
-        let out = shim_args(&command, &os(&["--settings=conf/mine.json", "-c"]), &file, &no_env).unwrap();
-        let s = settings_of(&out);
-        guarded(&s);
+        let (s, rest) = launch(&["--settings=conf/mine.json", "-c"]);
+        guards(&s);
         assert_eq!(s["theme"], "dark");
-        assert_eq!(texts(&out[2..]), ["-c"]);
+        assert_eq!(rest, ["-c"]);
+
+        // A session resumed with the settings it was started with.
+        let (first, _) = launch(&["--settings", user.as_str()]);
+        assert_eq!(launch(&["--settings", &first.to_string(), "-c"]).0, first);
 
         // After `--` it is the prompt, not a flag.
-        let out = shim_args(&command, &os(&["--", "--settings", "--bare"]), &no_file, &no_env).unwrap();
-        guarded(&settings_of(&out));
-        assert_eq!(texts(&out[2..]), ["--", "--settings", "--bare"]);
+        let (s, rest) = launch(&["--", "--settings", "--bare", "agents"]);
+        guards(&s);
+        assert_eq!(rest, ["--", "--settings", "--bare", "agents"]);
 
         // The stage's own merge is the same.
         let mut stage = json!({ "permissions": { "blockWritesOutsideWorkingDirectories": true } });
+        let command = hook_command(Path::new("/opt/octopush-mcp"));
         assert!(guard_settings(&command, &mut stage));
         assert_eq!(stage["hooks"]["PreToolUse"][0]["hooks"][0]["command"], command.as_str());
+    }
+
+    /// A rule of the user's settings file whose path starts with one `/`
+    /// starts at that file's folder, so it is written out before the
+    /// settings move to another; every other rule stays as it is.
+    #[test]
+    fn a_settings_files_path_rules_keep_their_folder() {
+        let mut settings = json!({ "permissions": {
+            "allow": ["Edit(/drafts/**)", "Bash(/usr/bin/make:*)", "Read"],
+            "ask": ["Read(~/notes/**)", "Read(//etc/hosts)", "Read(./a)", 5],
+            "deny": ["Read(/secret.txt)", "WebFetch"],
+        } });
+        anchor_rules(&mut settings, Path::new("/home/me/app/[id]"));
+        assert_eq!(settings["permissions"]["allow"], json!([r"Edit(//home/me/app/\[id\]/drafts/**)", "Bash(/usr/bin/make:*)", "Read"]));
+        assert_eq!(settings["permissions"]["ask"], json!(["Read(~/notes/**)", "Read(//etc/hosts)", "Read(./a)", 5]));
+        assert_eq!(settings["permissions"]["deny"], json!([r"Read(//home/me/app/\[id\]/secret.txt)", "WebFetch"]));
+        let mut root = json!({ "permissions": { "deny": ["Read(/a)"] } });
+        anchor_rules(&mut root, Path::new("/"));
+        assert_eq!(root["permissions"]["deny"], json!(["Read(//a)"]));
+
+        let read = |_: &str| Some((r#"{"permissions":{"deny":["Read(/a)"]}}"#.to_string(), PathBuf::from("/home/me")));
+        let call = read_call(&os(&["--settings", "mine.json"]), &read, &no_env).unwrap();
+        assert_eq!(call.theirs.unwrap()["permissions"]["deny"], json!(["Read(//home/me/a)"]));
     }
 
     /// The shim doesn't start Claude Code where its guard can't run, and
@@ -714,22 +1063,21 @@ mod tests {
     /// that takes the session where the hook doesn't run.
     #[test]
     fn the_shim_refuses_what_the_guard_cant_reach() {
-        let command = hook_command(Path::new("/opt/octopush-mcp"));
-        let file = |path: &str| match path {
-            "list.json" => Some("[1, 2]".to_string()),
-            "broken.json" => Some("{ not json".to_string()),
-            _ => None,
-        };
-        let no_env = |_: &str| -> Option<OsString> { None };
-        let refused = |args: &[&str]| shim_args(&command, &os(args), &file, &no_env).unwrap_err();
+        let refused = |args: &[&str]| read_call(&os(args), &files, &no_env).unwrap_err();
         assert!(refused(&["--settings", "missing.json"]).contains("couldn't be read"));
         assert!(refused(&["--settings", "list.json"]).contains("isn't a JSON object"));
         assert!(refused(&["--settings=broken.json"]).contains("isn't a JSON object"));
-        assert!(refused(&["--settings", r#"{"hooks": "none"}"#]).contains("can't join"));
-        assert!(refused(&["--settings", r#"{"hooks": {"PreToolUse": {}}}"#]).contains("can't join"));
-        assert!(refused(&["--settings", r#"{"permissions": {"deny": "WebFetch"}}"#]).contains("can't join"));
         assert!(refused(&["--settings", "{}", "--settings", "{}"]).contains("more than once"));
         assert!(refused(&["-p", "hi", "--settings"]).contains("no value"));
+        for theirs in [
+            json!({ "hooks": "none" }),
+            json!({ "hooks": { "PreToolUse": {} } }),
+            json!({ "hooks": { "SessionStart": "none" } }),
+            json!({ "permissions": { "deny": "WebFetch" } }),
+            json!({ "env": "none" }),
+        ] {
+            assert_eq!(guarded(theirs.clone(), "guard", "started"), None, "{theirs}");
+        }
         for (args, why) in [
             (vec!["--bare", "-p", "hi"], "--bare"),
             (vec!["--safe-mode"], "--safe-mode"),
@@ -739,21 +1087,22 @@ mod tests {
             (vec!["--desktop", "-c"], "desktop"),
             (vec!["--bg", "fix it"], "background"),
             (vec!["--background"], "background"),
-            (vec!["attach", "abc"], "background"),
-            (vec!["respawn", "--all"], "background"),
-            (vec!["ultrareview"], "cloud"),
-            (vec!["mcp", "serve"], "mcp serve"),
         ] {
-            assert!(refused(&args[..]).contains(why), "{args:?}: {}", refused(&args[..]));
+            assert!(refused(&args).contains(why), "{args:?}: {}", refused(&args));
         }
-        let env = |name: &str| (name == "CLAUDE_CODE_SAFE_MODE").then(|| OsString::from("1"));
-        assert!(shim_args(&command, &os(&["-p", "hi"]), &file, &env).unwrap_err().contains("CLAUDE_CODE_SAFE_MODE"));
+        let with = |name: &'static str, value: &'static str| move |n: &str| (n == name).then(|| OsString::from(value));
+        assert!(read_call(&os(&["-p", "hi"]), &files, &with("CLAUDE_CODE_SAFE_MODE", "1")).unwrap_err().contains("CLAUDE_CODE_SAFE_MODE"));
         for off in ["", "0", "false"] {
-            let env = |name: &str| (name == "CLAUDE_CODE_SIMPLE").then(|| OsString::from(off));
-            assert!(shim_args(&command, &os(&["-p", "hi"]), &file, &env).is_ok(), "{off:?}");
+            assert!(read_call(&os(&["-p", "hi"]), &files, &with("CLAUDE_CODE_SIMPLE", off)).is_ok(), "{off:?}");
+        }
+        // The same switch in the user's own settings.
+        for on in [json!("1"), json!("true"), json!(1), json!(true)] {
+            let settings = json!({ "env": { "CLAUDE_CODE_SIMPLE": on } }).to_string();
+            let why = refused(&["--settings", &settings]);
+            assert!(why.contains("your --settings sets CLAUDE_CODE_SIMPLE"), "{settings}: {why}");
         }
         // Commands that start no session, and version or help, run as typed.
-        for args in [vec!["--version"], vec!["-v"], vec!["-h"], vec!["update"], vec!["upgrade"], vec!["auth", "login"], vec!["doctor"], vec!["install", "stable"]] {
+        for args in [vec!["--version"], vec!["-v"], vec!["-h"], vec!["update"], vec!["upgrade"], vec!["auth", "login"], vec!["doctor"], vec!["install", "stable"], vec!["logs", "abc"], vec!["stop", "abc"], vec!["kill", "abc"], vec!["rm", "abc"]] {
             assert!(runs_as_typed(&os(&args)), "{args:?}");
         }
         for args in [vec![], vec!["-p", "--version"], vec!["mcp", "list"], vec!["fix", "update"], vec!["--model", "opus", "update"]] {
@@ -764,6 +1113,145 @@ mod tests {
             "Octopush didn't start `claude`: this workspace's mission ships nothing, and its ship-nothing guard can't run (--bare skips hooks)."
         );
         assert_eq!(GUARDED, ["claude"]);
+    }
+
+    /// A command that isn't started here is found wherever the flags before
+    /// it leave it, whether or not they take a value; a prompt that only
+    /// holds the word, or another command's own argument, isn't one.
+    #[test]
+    fn a_refused_command_is_found_past_leading_flags() {
+        for (command, why) in [
+            (&["agents"][..], "background sessions"),
+            (&["attach", "abc"], "background session"),
+            (&["respawn", "--all"], "background session"),
+            (&["remote-control"], "Remote Control"),
+            (&["rc"], "Remote Control"),
+            (&["ultrareview"], "cloud"),
+            (&["mcp", "serve"], "mcp serve"),
+            (&["plugin", "eval", "./p"], "plugin eval"),
+            (&["plugins", "eval"], "plugin eval"),
+        ] {
+            for flags in [&[][..], &["--verbose"], &["-p"], &["--model", "opus"], &["--model=opus"], &["--add-dir", "docs", "site", "--verbose"], &["--settings", "{}", "-c"], &["--some-new-flag"], &["-d", "hooks"], &["--"], &["--agents", "{}", "--"]] {
+                let args = [flags, command].concat();
+                let refusal = read_call(&os(&args), &files, &no_env);
+                assert!(refusal.as_ref().is_err_and(|e| e.contains(why)), "{args:?}: {refusal:?}");
+            }
+        }
+        for args in [["mcp", "--debug", "serve"], ["mcp", "--", "serve"]] {
+            assert!(read_call(&os(&args), &files, &no_env).is_err(), "{args:?}");
+        }
+        for args in [
+            &["fix", "agents"][..],
+            &["-p", "review the agents page"],
+            &["--verbose", "why", "attach"],
+            &["mcp", "list"],
+            &["mcp", "add", "serve", "--", "npx", "serve"],
+            &["mcp", "add", "agents"],
+            &["plugin", "list"],
+            &["--", "fix", "agents"],
+        ] {
+            assert!(read_call(&os(args), &files, &no_env).is_ok(), "{args:?}");
+        }
+    }
+
+    /// In a session a person started there is someone to answer a question,
+    /// and a refusal doesn't speak of a stage or its findings; a stage's
+    /// guard keeps both as they were.
+    #[test]
+    fn a_terminals_session_asks_its_person_and_hears_no_stage_words() {
+        let ask = json!({ "tool_name": "AskUserQuestion", "tool_input": { "questions": [] } });
+        assert_eq!(terminal_refusal(&ask), None);
+        assert_eq!(refusal(&ask).as_deref(), Some(TOOL_REFUSED));
+        let tool = |name: &str| json!({ "tool_name": name, "tool_input": {} });
+        for call in [
+            bash("git push origin main"),
+            bash("gh pr create --fill"),
+            bash("export PATH=./bin:$PATH"),
+            bash("export PATH=./bin"),
+            bash("alias a=b"),
+            bash("eval ls"),
+            bash("HOME=/tmp npm test"),
+            bash("$G push"),
+            tool("mcp__tracker__create_issue"),
+            tool("WebFetch"),
+            tool("RemoteTrigger"),
+            tool("Bash"),
+            json!({ "tool_name": "Monitor", "tool_input": { "ws": { "url": "wss://example.com/feed" } } }),
+            json!({ "tool_name": "Agent", "tool_input": { "prompt": "p", "name": "helper" } }),
+        ] {
+            assert!(refusal(&call).is_some(), "{call}");
+            let here = terminal_refusal(&call).unwrap_or_else(|| panic!("{call} isn't refused"));
+            for word in ["stage", "findings", "Talk"] {
+                assert!(!here.contains(word), "{call}: {here}");
+            }
+        }
+        assert!(terminal_refusal(&tool("mcp__tracker__create_issue")).unwrap().contains("Note the step in your answer."));
+        assert_eq!(terminal_refusal(&bash("npm test")), None);
+    }
+
+    /// The guard's own start hook says it is on as a session starts or
+    /// resumes, and not again when a running one clears or compacts.
+    #[test]
+    fn the_started_hook_says_the_guard_is_on_once_per_start() {
+        let source = |s: &str| json!({ "hook_event_name": "SessionStart", "source": s }).to_string();
+        for text in [source("startup"), source("resume"), source("fork"), String::new()] {
+            let reply: Value = serde_json::from_str(&started_reply(&text).unwrap()).unwrap();
+            assert_eq!(reply, json!({ "systemMessage": started_line() }), "{text}");
+        }
+        for text in [source("clear"), source("compact")] {
+            assert_eq!(started_reply(&text), None, "{text}");
+        }
+    }
+
+    /// The check of the user's settings runs none of their hooks and keeps
+    /// their shape, a wrong one included, so Claude Code reads it as it
+    /// would the real one.
+    #[test]
+    fn the_settings_check_keeps_the_users_hooks_from_running() {
+        let theirs = json!({ "model": 5, "hooks": {
+            "SessionStart": [{ "hooks": [{ "type": "command", "command": "a" }] }, { "matcher": "startup", "hooks": [] }],
+            "Setup": [{ "matcher": 7, "hooks": [] }, "wrong"],
+            "Stop": "wrong",
+        } });
+        let quiet = silenced(&theirs);
+        assert_eq!(quiet, json!({ "model": 5, "hooks": {
+            "SessionStart": [{ "matcher": NEVER, "hooks": [{ "type": "command", "command": "a" }] }, { "matcher": NEVER, "hooks": [] }],
+            "Setup": [{ "matcher": 7, "hooks": [] }, "wrong"],
+            "Stop": "wrong",
+        } }));
+        assert_eq!(silenced(&json!({ "hooks": [] })), json!({ "hooks": [] }));
+    }
+
+    /// The file that carries the user's settings: only they can read it,
+    /// the same settings use the same file, so a session can be resumed with
+    /// it, and one no start has used for a month goes.
+    #[test]
+    fn the_users_settings_go_in_a_file_only_they_can_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let folder = tmp.path().join("claude");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let settings = json!({ "env": { "TOKEN": "synthetic" } });
+        let path = private_file(&folder, &settings).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap(), settings);
+        assert_eq!((mode(&folder), mode(&path)), (0o700, 0o400));
+        assert_eq!(private_file(&folder, &settings).unwrap(), path);
+
+        let aged = |name: &str, age: std::time::Duration| {
+            let file = std::fs::File::create(folder.join(name)).unwrap();
+            file.set_modified(std::time::SystemTime::now() - age).unwrap();
+        };
+        let minute = std::time::Duration::from_secs(60);
+        aged("old.json", SETTINGS_KEPT + minute);
+        aged("recent.json", SETTINGS_KEPT - minute);
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let other = private_file(&folder, &json!({})).unwrap();
+        assert_eq!(mode(&folder), 0o700);
+        let mut left: Vec<PathBuf> = std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().path()).collect();
+        let mut kept = vec![folder.join("recent.json"), other, path];
+        left.sort();
+        kept.sort();
+        assert_eq!(left, kept);
     }
 
     /// The guard fails closed only on a Claude Code that honours
@@ -779,6 +1267,9 @@ mod tests {
         assert!(version_refusal(None).unwrap().contains("couldn't be told"));
         let cli = include_str!("orchestrator/cli_runner.rs");
         assert!(cli.contains("crate::ship_guard::version_refusal(cli_version.as_ref().and_then(|v| v.version.as_deref()))"));
+        // The stage finds it past the shims, which would start it as a
+        // terminal's session (`ship_barrier::outside_shims`, #1792).
+        assert!(cli.contains("resolve_executable(dialect.binary(), &crate::ship_barrier::outside_shims(&path_env))"));
     }
 
     /// A managed policy that allows only managed hooks, or turns hooks off,
@@ -799,9 +1290,10 @@ mod tests {
         use std::io::Write;
         let helper = crate::test_support::mcp_bin();
         probe(&helper).unwrap();
-        let ask = |payload: &str| {
+        let run = |args: &[&str], payload: &str| {
             let mut child = std::process::Command::new(&helper)
                 .arg(HELPER_MODE)
+                .args(args)
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .spawn()
@@ -811,8 +1303,20 @@ mod tests {
             assert!(out.status.success());
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
+        let ask = |payload: &str| run(&[], payload);
         let refused: Value = serde_json::from_str(ask(&bash("git push origin main").to_string()).trim()).unwrap();
         assert_eq!(refused["hookSpecificOutput"]["permissionDecision"], "deny");
         assert!(ask(&bash("npm test").to_string()).trim().is_empty());
+        // In a terminal's session: a push refused, a question let through,
+        // and the start hook's line.
+        assert!(run(&[TERMINAL], &bash("git push").to_string()).contains("\"deny\""));
+        let question = json!({ "tool_name": "AskUserQuestion", "tool_input": {} }).to_string();
+        assert!(run(&[TERMINAL], &question).trim().is_empty());
+        assert!(ask(&question).contains("\"deny\""));
+        assert!(run(&[STARTED], r#"{"source":"startup"}"#).contains(&started_line()));
+        let tmp = tempfile::TempDir::new().unwrap();
+        let proof = tmp.path().join("loaded");
+        assert!(run(&[STARTED, proof.to_str().unwrap()], "{}").is_empty());
+        assert!(proof.exists());
     }
 }
