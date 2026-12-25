@@ -1057,14 +1057,15 @@ impl Db {
         // applied), so the level came from outside the crew: Claude Code's
         // per-model default, the level the person chose in Claude Code, or an
         // organization. `effort` beside it is the level when Octopush knows
-        // it. 0 ⇒ its own level, or not such a stage. NULL ⇒ not recorded: it
-        // never started, or it ran before this column; never read as 0.
+        // it. 0 ⇒ its own level, or not such a stage. NULL ⇒ not known: it
+        // never started, it ran before this column, or its run began before
+        // `stated_effort` and `effort` may hold an organization's level.
         add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN effort_default INTEGER")?;
-        // Whether the stage itself states an effort, written once with the run
-        // and never after: `effort` can't say, since an organization's level
-        // is written over it when the stage runs (#1502). NULL ⇒ a run from
-        // before this column, where `effort` is all there is.
-        add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN states_effort INTEGER")?;
+        // The level the stage itself states ("none" when it states none),
+        // written once with the run and never after: `effort` can't say, since
+        // an organization's level is written over it when the stage runs
+        // (#1502). NULL ⇒ unknown: a run from before this column.
+        add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN stated_effort TEXT")?;
         // #1876: the turns the stage's last attempt used (an API stage's
         // rounds, a Claude stage's `num_turns`), for every run; evals read
         // it. NULL ⇒ not reported (Codex, older rows), never read as 0.
@@ -7804,7 +7805,7 @@ impl Db {
                     (id, run_id, position, role, agent_model, substrate, checkpoint, status,
                      loop_target_position, loop_max_iterations, loop_mode, max_iterations,
                      parents, tools, custom_name, instructions, effort,
-                     escalate_model, escalate_effort, mcp_servers, parallel_safe, states_effort)
+                     escalate_model, escalate_effort, mcp_servers, parallel_safe, stated_effort)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,'pending',?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
                 params![sid, id, s.position, s.role, model, substrate, s.checkpoint as i64,
                         s.loop_target_position, s.loop_max_iterations, s.loop_mode,
@@ -7813,7 +7814,8 @@ impl Db {
                         s.effort.as_ref().map(|e| e.as_str()),
                         s.escalate_model.as_deref(),
                         s.escalate_effort.as_ref().map(|e| e.as_str()),
-                        mcp_servers_to_json(&s.mcp_servers), s.parallel_safe, s.effort.is_some()],
+                        mcp_servers_to_json(&s.mcp_servers), s.parallel_safe,
+                        s.effort.as_ref().map_or("none", |e| e.as_str())],
             )?;
         }
         Ok(id)
@@ -9636,16 +9638,17 @@ impl Db {
 
     /// Record, when an attempt starts, whether it left its effort to Claude
     /// Code (#1895): a Claude Code CLI stage that set no level of its own.
-    pub fn set_run_stage_effort_default(&self, stage_id: &str, by_default: bool) -> AppResult<()> {
+    /// `None` when that isn't known.
+    pub fn set_run_stage_effort_default(&self, stage_id: &str, by_default: Option<bool>) -> AppResult<()> {
         self.conn.execute(
             "UPDATE run_stages SET effort_default = ?2 WHERE id = ?1",
-            params![stage_id, by_default as i64],
+            params![stage_id, by_default.map(i64::from)],
         )?;
         Ok(())
     }
 
     /// Whether a run stage's latest attempt left its effort to Claude Code
-    /// (#1895). `None`: not recorded (it never started, it ran before this was
+    /// (#1895). `None`: not known (it never started, it ran before this was
     /// recorded, or there is no such stage), which isn't "its own level".
     pub fn run_stage_effort_default(&self, stage_id: &str) -> AppResult<Option<bool>> {
         Ok(self
@@ -9656,16 +9659,17 @@ impl Db {
             .map(|v| v != 0))
     }
 
-    /// The effort a run stage itself states: its `effort`, unless the crew
-    /// gave it none, where a level there is the one an organization's setting
-    /// ran an attempt at ([`Db::set_run_stage_effort`]).
-    pub fn stated_effort(&self, stage: &RunStageRow) -> AppResult<Option<crate::providers::Effort>> {
-        let states: Option<bool> = self
+    /// The effort a run stage itself states (`Some(None)`: it states none),
+    /// whatever level an organization's setting ran it at since
+    /// ([`Db::set_run_stage_effort`]). `None`: unknown, a run from before this
+    /// was kept.
+    pub fn stated_effort(&self, stage_id: &str) -> AppResult<Option<Option<crate::providers::Effort>>> {
+        let stated: Option<String> = self
             .conn
-            .query_row("SELECT states_effort FROM run_stages WHERE id = ?1", params![stage.id], |r| r.get(0))
+            .query_row("SELECT stated_effort FROM run_stages WHERE id = ?1", params![stage_id], |r| r.get(0))
             .optional()?
             .flatten();
-        Ok(stage.effort.filter(|_| states != Some(false)))
+        Ok(stated.map(|level| crate::providers::Effort::from_str(&level)))
     }
 
     /// Tokens of the `limit` most recent stages of `role` at `effort` in

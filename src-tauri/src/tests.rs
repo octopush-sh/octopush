@@ -414,7 +414,7 @@ mod builtin_crew_effort_tests {
     }
 
     /// An organization's level (#1502) is written over `effort` when a stage
-    /// runs, so what the stage itself states is kept apart from it.
+    /// runs, so the level the stage itself states is kept apart from it.
     #[test]
     fn a_stage_states_only_its_own_effort() {
         let tmp = NamedTempFile::new().unwrap();
@@ -427,19 +427,16 @@ mod builtin_crew_effort_tests {
         }
         db.conn_ref().execute("UPDATE pipeline_stages SET effort = 'max' WHERE position = 1", []).unwrap();
         let run = db.create_run("ws", &pid, "t", None, None, &[]).unwrap();
-        let stated = || -> Vec<_> { db.list_run_stages(&run).unwrap().iter().map(|s| db.stated_effort(s).unwrap()).collect() };
-        assert_eq!(stated(), vec![None, Some(Effort::Max)]);
+        let stated = |db: &Db| -> Vec<_> { db.list_run_stages(&run).unwrap().iter().map(|s| db.stated_effort(&s.id).unwrap()).collect() };
+        assert_eq!(stated(&db), vec![Some(None), Some(Some(Effort::Max))]);
         for s in db.list_run_stages(&run).unwrap() {
             db.set_run_stage_effort(&s.id, Some(Effort::High)).unwrap();
         }
-        assert_eq!(stated(), vec![None, Some(Effort::High)], "the first states none; the second its own, capped");
-        // A run from before this was kept: `effort` is all there is.
-        db.conn_ref().execute("ALTER TABLE run_stages DROP COLUMN states_effort", []).unwrap();
+        assert_eq!(stated(&db), vec![Some(None), Some(Some(Effort::Max))], "no level it ran at replaces what it states");
+        // The update that adds the column: unknown, not "states none".
+        db.conn_ref().execute("ALTER TABLE run_stages DROP COLUMN stated_effort", []).unwrap();
         drop(db);
-        let db = Db::open(tmp.path()).unwrap();
-        for s in db.list_run_stages(&run).unwrap() {
-            assert_eq!(db.stated_effort(&s).unwrap(), Some(Effort::High));
-        }
+        assert_eq!(stated(&Db::open(tmp.path()).unwrap()), vec![None, None]);
     }
 
     /// A stage that ran before this was recorded is unknown: reading it as "its
@@ -455,9 +452,9 @@ mod builtin_crew_effort_tests {
         let run = db.create_run("ws", &pid, "t", None, None, &[]).unwrap();
         let stage = db.list_run_stages(&run).unwrap().remove(0).id;
         assert_eq!(db.run_stage_effort_default(&stage).unwrap(), None, "not recorded until it runs");
-        db.set_run_stage_effort_default(&stage, true).unwrap();
+        db.set_run_stage_effort_default(&stage, Some(true)).unwrap();
         assert_eq!(db.run_stage_effort_default(&stage).unwrap(), Some(true));
-        db.set_run_stage_effort_default(&stage, false).unwrap();
+        db.set_run_stage_effort_default(&stage, Some(false)).unwrap();
         assert_eq!(db.run_stage_effort_default(&stage).unwrap(), Some(false));
         assert_eq!(db.run_stage_effort_default("no-such-stage").unwrap(), None);
         // The update that adds the column: a stage that ran before it.
@@ -6653,41 +6650,83 @@ mod orchestrator_tests {
         assert!(reloaded.error.is_none(), "the prior failure is cleared");
     }
 
+    /// What `run_stage_effort_default` recorded before each attempt ran, and
+    /// the effort the attempt was given. The first `fails` attempts fail.
+    #[derive(Clone)]
+    struct Efforts {
+        db: Arc<Mutex<Db>>,
+        fails: usize,
+        seen: Arc<Mutex<Vec<(Option<bool>, Option<crate::providers::Effort>)>>>,
+    }
+
+    impl Efforts {
+        /// Drives `run` to where it stops.
+        async fn drive(&self, run: &str) {
+            let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+            let orch = Orchestrator::new_with_runner(Arc::clone(&self.db), sink, Box::new(self.clone()));
+            orch.run_to_pause(run).await.unwrap();
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AgentRunner for Efforts {
+        async fn run(&self, stage: &StageSpec, input: &StageInput, ctx: &StageContext) -> crate::error::AppResult<StageOutcome> {
+            let recorded = self.db.lock().run_stage_effort_default(&stage.stage_id)?;
+            self.seen.lock().push((recorded, stage.effort));
+            let mut out = MockRunner.run(stage, input, ctx).await?;
+            if self.seen.lock().len() <= self.fails {
+                out.status = StageStatus::Failed;
+                out.error = Some("boom".into());
+            }
+            Ok(out)
+        }
+    }
+
+    /// An organization's lock or cap, lifted in the middle of a run (#1502,
+    /// #1895): the next attempt runs at what the stage states, and is recorded
+    /// as that. This Mac has no managed settings, so writing the level an
+    /// earlier attempt ran at and driving again is the lift.
+    #[tokio::test]
+    async fn an_organizations_level_ends_with_its_lock_or_cap() {
+        use crate::providers::Effort::{High, Low, Max, Medium};
+        for (states, organization, effort, left_to_claude_code) in [
+            (None, High, None, true),
+            (Some("max"), Medium, Some(Max), false),
+            (Some("low"), High, Some(Low), false),
+        ] {
+            let (db, run) = esc_run_on("cli", "claude-sonnet-5-6", states, None, None);
+            let row = || db.lock().list_run_stages(&run).unwrap().remove(0);
+            let id = row().id;
+            db.lock().set_run_stage_effort(&id, Some(organization)).unwrap();
+            let efforts = Efforts { db: Arc::clone(&db), fails: 0, seen: Default::default() };
+            efforts.drive(&run).await;
+            assert_eq!(*efforts.seen.lock(), [(Some(left_to_claude_code), effort)], "states {states:?}");
+            assert_eq!(row().effort, effort, "and the row says the level it ran at");
+        }
+        // A run in progress when the update came: a level on the row may be
+        // the stage's or the organization's. It is kept, and nothing is claimed.
+        for (level, recorded) in [(None, Some(true)), (Some(Medium), None)] {
+            let (db, run) = esc_run_on("cli", "claude-sonnet-5-6", level.map(|_| "medium"), None, None);
+            db.lock().conn_ref().execute("UPDATE run_stages SET stated_effort = NULL", []).unwrap();
+            let efforts = Efforts { db: Arc::clone(&db), fails: 0, seen: Default::default() };
+            efforts.drive(&run).await;
+            assert_eq!(*efforts.seen.lock(), [(recorded, level)]);
+        }
+    }
+
     /// #1895: every attempt records whether it left its effort to Claude Code,
     /// before it runs, judged on what the stage states: the first one does, the
-    /// retry escalates to high, and a later run on the base tier does again. An
-    /// organization's level that an earlier attempt ran at, left in `effort`,
-    /// is neither the stage's own nor passed as its own.
+    /// retry escalates to high, and a later run on the base tier does again.
     #[tokio::test]
     async fn each_attempt_records_whether_it_ran_at_claude_codes_default() {
-        struct FailsOnce {
-            db: Arc<Mutex<Db>>,
-            seen: Arc<Mutex<Vec<(Option<bool>, Option<crate::providers::Effort>)>>>,
-        }
-        #[async_trait::async_trait]
-        impl AgentRunner for FailsOnce {
-            async fn run(&self, stage: &StageSpec, input: &StageInput, ctx: &StageContext) -> crate::error::AppResult<StageOutcome> {
-                let recorded = self.db.lock().run_stage_effort_default(&stage.stage_id)?;
-                self.seen.lock().push((recorded, stage.effort));
-                let mut out = MockRunner.run(stage, input, ctx).await?;
-                if self.seen.lock().len() == 1 {
-                    out.status = StageStatus::Failed;
-                    out.error = Some("boom".into());
-                }
-                Ok(out)
-            }
-        }
         use crate::providers::Effort;
         let (db, run) = esc_run_on("cli", "claude-sonnet-5-6", None, None, Some("high"));
         let id = db.lock().list_run_stages(&run).unwrap()[0].id.clone();
         let organization = |db: &Db| db.set_run_stage_effort(&id, Some(Effort::Medium)).unwrap();
         organization(&db.lock());
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let runner = FailsOnce { db: Arc::clone(&db), seen: Arc::clone(&seen) };
-        let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
-        let orch = Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(runner));
-        orch.run_to_pause(&run).await.unwrap();
-        assert_eq!(*seen.lock(), vec![(Some(true), None), (Some(false), Some(Effort::High))]);
+        let efforts = Efforts { db: Arc::clone(&db), fails: 1, seen: Default::default() };
+        efforts.drive(&run).await;
+        assert_eq!(*efforts.seen.lock(), [(Some(true), None), (Some(false), Some(Effort::High))]);
         // Back to the base tier on a model of the director's choice.
         {
             let db = db.lock();
@@ -6696,8 +6735,8 @@ mod orchestrator_tests {
             assert_eq!(db.run_stage_effort_default(&id).unwrap(), Some(false), "what the retry recorded");
             db.set_run_status(&run, "running", false).unwrap();
         }
-        orch.run_to_pause(&run).await.unwrap();
-        assert_eq!(seen.lock()[2..], [(Some(true), None)]);
+        efforts.drive(&run).await;
+        assert_eq!(efforts.seen.lock()[2..], [(Some(true), None)]);
     }
 
     #[test]
