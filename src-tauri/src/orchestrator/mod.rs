@@ -1789,6 +1789,8 @@ impl Orchestrator {
             Err(e) => {
                 let err_str = e.to_string();
                 self.db.lock().fail_run_stage(&stage.id, &err_str)?;
+                // The attempt reported no turns: not an earlier attempt's.
+                let _ = self.db.lock().set_run_stage_turns(&stage.id, None);
                 self.record_halt(&run.id, &stage.id, &err_str);
                 return Ok((StageStatus::Failed, None));
             }
@@ -1838,6 +1840,10 @@ impl Orchestrator {
             &stage.id,
             crate::orchestrator::cli_runner::refused_total(&outcome.cli.refused_calls),
         )?;
+        // The turns the attempt used (an API stage's rounds, Claude Code's
+        // `num_turns`), for every run; evals read them. `None` stores NULL
+        // and clears an earlier attempt's.
+        self.db.lock().set_run_stage_turns(&stage.id, outcome.cli.turns)?;
         // The checks the stage's session ran and the claims of its artifact
         // they don't back (#1483), from its own journal. `None` clears an
         // earlier attempt's. Never fails the stage.

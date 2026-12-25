@@ -1435,35 +1435,52 @@ mod tests {
         assert_eq!((ok.status, ok.fix.as_deref()), (CheckStatus::Ok, None));
         assert_eq!(
             versions(&ok),
-            ["2.1.330", "2.1.330", "2.1.331", "2.1.332", "2.1.333", "2.1.333", "2.1.335", "2.1.337", "2.1.340", "2.1.352", "2.1.352"]
+            [
+                "2.1.330", "2.1.330", "2.1.331", "2.1.332", "2.1.333", "2.1.333", "2.1.335", "2.1.337", "2.1.340", "2.1.352", "2.1.352",
+                "2.1.354", "2.1.354"
+            ]
         );
         assert!(ok.recommended[0].reason.contains("ExitWorktree"), "{:?}", ok.recommended);
         let old = claude_check(probe("echo '2.1.307 (Claude Code)'"), "2.1.314");
-        assert_eq!((old.status, versions(&old).len()), (CheckStatus::Warn, 11));
+        assert_eq!((old.status, versions(&old).len()), (CheckStatus::Warn, 13));
         let two_short = claude_check(probe("echo '2.1.332 (Claude Code)'"), "2.1.314");
         assert_eq!(
             (two_short.status, versions(&two_short)),
-            (CheckStatus::Ok, vec!["2.1.333", "2.1.333", "2.1.335", "2.1.337", "2.1.340", "2.1.352", "2.1.352"])
+            (CheckStatus::Ok, vec!["2.1.333", "2.1.333", "2.1.335", "2.1.337", "2.1.340", "2.1.352", "2.1.352", "2.1.354", "2.1.354"])
         );
         // #1424: a crew in a big repo learns 2.1.333 ends the slow git status wait.
         assert!(two_short.recommended[1].reason.contains("slow git status"), "{:?}", two_short.recommended);
         // #1457: a crew whose stages are stopped and resumed learns 2.1.335 keeps the command result.
         let one_short = claude_check(probe("echo '2.1.333 (Claude Code)'"), "2.1.314");
-        assert_eq!((one_short.status, versions(&one_short)), (CheckStatus::Ok, vec!["2.1.335", "2.1.337", "2.1.340", "2.1.352", "2.1.352"]));
+        assert_eq!(
+            (one_short.status, versions(&one_short)),
+            (CheckStatus::Ok, vec!["2.1.335", "2.1.337", "2.1.340", "2.1.352", "2.1.352", "2.1.354", "2.1.354"])
+        );
         assert!(one_short.recommended[0].reason.contains("running command's result"), "{:?}", one_short.recommended);
         // #1473: a crew in a worktree learns 2.1.337 stops refusing commands that name tests/eval.
         let worktree_short = claude_check(probe("echo '2.1.335 (Claude Code)'"), "2.1.314");
-        assert_eq!((worktree_short.status, versions(&worktree_short)), (CheckStatus::Ok, vec!["2.1.337", "2.1.340", "2.1.352", "2.1.352"]));
+        assert_eq!(
+            (worktree_short.status, versions(&worktree_short)),
+            (CheckStatus::Ok, vec!["2.1.337", "2.1.340", "2.1.352", "2.1.352", "2.1.354", "2.1.354"])
+        );
         assert!(worktree_short.recommended[0].reason.contains("tests/eval"), "{:?}", worktree_short.recommended);
         // #1504: a crew whose stages are stopped and resumed learns 2.1.340 keeps their messages.
         let last_short = claude_check(probe("echo '2.1.337 (Claude Code)'"), "2.1.314");
-        assert_eq!((last_short.status, versions(&last_short)), (CheckStatus::Ok, vec!["2.1.340", "2.1.352", "2.1.352"]));
+        assert_eq!((last_short.status, versions(&last_short)), (CheckStatus::Ok, vec!["2.1.340", "2.1.352", "2.1.352", "2.1.354", "2.1.354"]));
         assert!(last_short.recommended[0].reason.contains("stopped and resumed"), "{:?}", last_short.recommended);
         // #1766: a crew stage's result holding only the end of its answer.
         let result_short = claude_check(probe("echo '2.1.340 (Claude Code)'"), "2.1.314");
-        assert_eq!((result_short.status, versions(&result_short)), (CheckStatus::Ok, vec!["2.1.352", "2.1.352"]));
+        assert_eq!((result_short.status, versions(&result_short)), (CheckStatus::Ok, vec!["2.1.352", "2.1.352", "2.1.354", "2.1.354"]));
         assert!(result_short.recommended[0].reason.contains("only the end of Claude's answer"), "{:?}", result_short.recommended);
-        for current in ["2.1.352", "2.2.0"] {
+        // #1856: a crew with background subagents, or that parks at a plan limit
+        // and resumes, learns 2.1.354 lets them finish and keeps the resume cheap.
+        for short in ["2.1.352", "2.1.353"] {
+            let row = claude_check(probe(&format!("echo '{short} (Claude Code)'")), "2.1.314");
+            assert_eq!((row.status, versions(&row)), (CheckStatus::Ok, vec!["2.1.354", "2.1.354"]), "{short}");
+            assert!(row.recommended[0].reason.contains("background subagents"), "{:?}", row.recommended);
+            assert!(row.recommended[1].reason.contains("prompt cache"), "{:?}", row.recommended);
+        }
+        for current in ["2.1.354", "2.2.0"] {
             let row = claude_check(probe(&format!("echo '{current} (Claude Code)'")), "2.1.314");
             assert_eq!((row.status, row.recommended), (CheckStatus::Ok, vec![]), "{current}");
         }

@@ -339,6 +339,20 @@ pub const CLAUDE_RECOMMENDED_FIXES: &[(&str, &str, RecommendedAudience)] = &[
         "fixes a resumed crew stage losing its earlier conversation, for example after an empty message",
         RecommendedAudience::Any,
     ),
+    // #1856: a crew stage runs `claude -p`; before it, a background subagent
+    // is stopped at 10 minutes or the stage exits before it reports back.
+    (
+        "2.1.354",
+        "fixes background subagents in a crew stage being stopped after 10 minutes or left unreported",
+        RecommendedAudience::Any,
+    ),
+    // #1856: a stage is stopped with SIGINT then SIGTERM
+    // (`cli_runner::stop_cli_child`), and crews park at a plan limit and resume.
+    (
+        "2.1.354",
+        "fixes a stopped crew stage returning no reply, a resumed one missing its prompt cache, and a resumed subagent leaving its own worktree",
+        RecommendedAudience::Any,
+    ),
 ];
 
 /// A [`CLAUDE_RECOMMENDED_FIXES`] row the installed Claude Code lacks.
@@ -2841,6 +2855,8 @@ mod tests {
             ("2.1.340".to_string(), Any),
             ("2.1.352".to_string(), Any),
             ("2.1.352".to_string(), Any),
+            ("2.1.354".to_string(), Any),
+            ("2.1.354".to_string(), Any),
         ];
         // Ascending: the table itself is kept oldest first.
         let keys: Vec<_> = CLAUDE_RECOMMENDED_FIXES.iter().map(|(v, _, _)| version_key(v)).collect();
@@ -2877,7 +2893,15 @@ mod tests {
         let reasons = claude_recommended_fixes("2.1.351", CLAUDE_RECOMMENDED_FIXES);
         assert!(reasons[0].reason.contains("only the end of Claude's answer"), "{reasons:?}");
         assert!(reasons[1].reason.contains("losing its earlier conversation"), "{reasons:?}");
-        assert_eq!(missing("2.1.352"), vec![]);
+        // #1856: background subagents stopped or unreported; a stopped stage's
+        // reply, a resumed one's prompt cache and a resumed subagent's worktree.
+        assert_eq!(missing("2.1.352"), all[11..].to_vec());
+        assert_eq!(missing("2.1.353"), all[11..].to_vec());
+        let reasons = claude_recommended_fixes("2.1.353", CLAUDE_RECOMMENDED_FIXES);
+        assert!(reasons[0].reason.contains("background subagents") && reasons[0].reason.contains("10 minutes"), "{reasons:?}");
+        assert!(reasons[1].reason.contains("no reply") && reasons[1].reason.contains("prompt cache"), "{reasons:?}");
+        assert!(reasons[1].reason.contains("own worktree"), "{reasons:?}");
+        assert_eq!(missing("2.1.354"), vec![]);
         assert_eq!(missing("2.2.0"), vec![]);
         assert_eq!(missing("unknown"), vec![], "an unknown version never recommends");
 
@@ -2894,6 +2918,8 @@ mod tests {
         assert!(fixes[8].reason.contains("missing messages"));
         assert!(fixes[9].reason.contains("only the end of Claude's answer"));
         assert!(fixes[10].reason.contains("earlier conversation"));
+        assert!(fixes[11].reason.contains("background subagents"));
+        assert!(fixes[12].reason.contains("prompt cache"));
         assert!(fixes.iter().all(|f| !f.reason.ends_with('.')), "{fixes:?}");
 
         // Oldest first whatever the table order; a row keeps its audience.
