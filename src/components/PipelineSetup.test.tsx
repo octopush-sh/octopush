@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 const PIPE = { pipeline: { id: "p1", name: "Feature Factory", description: "d", isBuiltin: true, createdAt: "t" },
   stages: [
@@ -15,9 +15,10 @@ const storeState = vi.hoisted(() => ({
   load: vi.fn(),
   error: null as string | null,
   setPlanAutoResume: vi.fn(),
+  save: vi.fn(),
 }));
 vi.mock("../stores/pipelineStore", () => ({
-  usePipelineStore: (sel: any) => sel(storeState),
+  usePipelineStore: Object.assign((sel: any) => sel(storeState), { getState: () => storeState }),
 }));
 vi.mock("./ModelPicker", () => ({
   ModelPicker: ({ activeModel, onSelectModel }: { activeModel: string; onSelectModel: (m: string) => void }) => (
@@ -42,6 +43,9 @@ const repoCrewsMock = vi.hoisted(() => vi.fn());
 const readRepoCrewMock = vi.hoisted(() => vi.fn());
 const planResumeDefaultMock = vi.hoisted(() => vi.fn());
 const retirementsMock = vi.hoisted(() => vi.fn());
+const managedEffortMock = vi.hoisted(() => vi.fn());
+const toastMock = vi.hoisted(() => vi.fn());
+vi.mock("./Toasts", async (importOriginal) => ({ ...(await importOriginal<any>()), pushToast: toastMock }));
 vi.mock("../lib/ipc", async (importOriginal) => {
   const actual = await importOriginal<any>();
   return {
@@ -50,7 +54,7 @@ vi.mock("../lib/ipc", async (importOriginal) => {
       ...actual.ipc, estimateRunCost: estimateMock, claudeCliVersion: cliVersionMock, claudeModelFloorNote: floorNoteMock, claudeKnownBadNote: knownBadMock, claudeHomeInstructionsNote: homeInstructionsMock, codexTrustNote: codexTrustMock, repoHooksNotice: repoHooksMock,
       skillShellOff: skillShellOffMock, setSkillShellOff: setSkillShellOffMock, acknowledgeRepoHooks: acknowledgeHooksMock,
       listRepoCrews: repoCrewsMock, readRepoCrew: readRepoCrewMock,
-      planAutoResumeDefault: planResumeDefaultMock, modelRetirements: retirementsMock,
+      planAutoResumeDefault: planResumeDefaultMock, modelRetirements: retirementsMock, managedClaudeEffort: managedEffortMock,
     },
   };
 });
@@ -105,6 +109,12 @@ beforeEach(() => {
   retirementsMock.mockResolvedValue([]);
   storeState.setPlanAutoResume.mockReset();
   storeState.setPlanAutoResume.mockResolvedValue(undefined);
+  storeState.load.mockReset();
+  storeState.load.mockResolvedValue(undefined);
+  storeState.save.mockReset();
+  managedEffortMock.mockReset();
+  managedEffortMock.mockResolvedValue({ locked: null, max: null });
+  toastMock.mockReset();
 });
 
 describe("PipelineSetup — Resume after a plan limit (#831)", () => {
@@ -1250,5 +1260,96 @@ describe("PipelineSetup, Atelier refined (#1352 PR 7)", () => {
     expect(screen.queryByRole("dialog", { name: "At most" })).toBeNull();
     expect(screen.getAllByRole("dialog")).toHaveLength(1);
     expect(screen.getByRole("dialog", { name: "Runs while you're away" })).toBeInTheDocument();
+  });
+});
+
+describe("PipelineSetup — pinning an effort left to Claude Code (#1895)", () => {
+  const stage = (id: string, crew: string, position: number, over: object = {}) => ({
+    id, pipelineId: crew, position, role: position ? "implement" : "plan", agentModel: "claude-sonnet-5-5", effort: null, substrate: "cli",
+    checkpoint: false, loopTargetPosition: null, loopMaxIterations: 0, loopMode: null, maxIterations: 25, posX: null, posY: null,
+    parents: [], tools: null, customName: null, instructions: null, ...over,
+  });
+  const crew = (id: string, isBuiltin: boolean, prefix = id, pinned: object = {}) => ({
+    pipeline: { id, name: isBuiltin ? "Crew" : "Crew (custom)", description: "d", isBuiltin, createdAt: "t" },
+    stages: [
+      stage(`${prefix}0`, id, 0, { substrate: "api", agentModel: "claude-opus-5-5", mcpServers: ["tracker"] }),
+      stage(`${prefix}1`, id, 1, { agentModel: "claude-sonnet-5-6", ...pinned }),
+    ],
+  });
+  const renderLauncher = async (onBegin = vi.fn()) => {
+    const { resetClaudeCliVersionCache } = await import("../lib/claudeCli");
+    const { resetManagedClaudeEffortCache } = await import("../lib/managedEffort");
+    resetClaudeCliVersionCache();
+    resetManagedClaudeEffortCache();
+    cliVersionMock.mockResolvedValue({ version: "2.1.354", floor: "2.1.314", belowFloor: false });
+    render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={onBegin} executingRun={false} onEditPipeline={vi.fn()} />);
+    await screen.findByText("· auto");
+    fireEvent.click(screen.getByRole("button", { name: "Edit the crew" }));
+    return onBegin;
+  };
+
+  it("saves only that stage's level, follows a builtin's copy and keeps this run's picks out of it", async () => {
+    storeState.pipelines = [crew("b", true)];
+    storeState.save.mockImplementation(async () => {
+      storeState.pipelines = [crew("b", true), crew("copy", false, "copy", { effort: "medium" })];
+      return "copy";
+    });
+    const onBegin = await renderLauncher();
+    // A model picked for this run on the other stage.
+    fireEvent.click(screen.getByRole("button", { name: "model:claude-opus-5-5" }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Pin medium" })); });
+    expect(storeState.save).toHaveBeenCalledTimes(1);
+    const draft = storeState.save.mock.calls[0][0];
+    expect(draft).toMatchObject({ pipelineId: "b", name: "Crew (custom)" });
+    expect(draft.stages).toMatchObject([
+      { agentModel: "claude-opus-5-5", effort: null, mcpServers: ["tracker"] },
+      { agentModel: "claude-sonnet-5-6", effort: "medium" },
+    ]);
+    // The launcher is on the copy now, with the pick still in place.
+    expect(screen.queryByText("· auto")).toBeNull();
+    expect(screen.getByRole("button", { name: "Close the crew editor" })).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Begin the run" }));
+    expect(onBegin.mock.calls[0].slice(0, 3)).toEqual(["copy", "build it", [[0, "m2"]]]);
+    expect(toastMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps the focus on the pinned stage, on a built-in's copy and on a crew saved in place", async () => {
+    for (const builtin of [true, false]) {
+      const id = builtin ? "copy" : "c";
+      storeState.pipelines = [crew(builtin ? "b" : "c", builtin)];
+      storeState.save.mockImplementation(async () => {
+        storeState.pipelines = [...(builtin ? [crew("b", true)] : []), crew(id, false, "resaved", { effort: "medium" })];
+        return id;
+      });
+      await renderLauncher();
+      const pin = screen.getByRole("button", { name: "Pin medium" });
+      pin.focus();
+      await act(async () => { fireEvent.click(pin); });
+      // The store mock doesn't render on its own: a crew saved in place shows at the next one.
+      if (!builtin) fireEvent.change(screen.getByRole("textbox", { name: /brief|task/i }), { target: { value: "again" } });
+      expect(screen.queryByRole("button", { name: "Pin medium" })).toBeNull();
+      expect(document.activeElement).toBe(screen.getByRole("group", { name: /^implement$/i }));
+      cleanup();
+    }
+  });
+
+  it("says when the save fails, and stays on the crew", async () => {
+    storeState.pipelines = [crew("b", true)];
+    storeState.save.mockRejectedValue("other: the disk is full");
+    const onBegin = await renderLauncher();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Pin medium" })); });
+    expect(toastMock).toHaveBeenCalledWith({ level: "error", title: "Couldn't pin this stage's effort", body: "the disk is full" });
+    expect(screen.getByRole("button", { name: "Pin medium" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Begin the run" }));
+    expect(onBegin.mock.calls[0][0]).toBe("b");
+  });
+
+  it("writes nothing over a crew that was saved elsewhere meanwhile", async () => {
+    storeState.pipelines = [crew("c", false)];
+    storeState.load.mockImplementation(async () => { storeState.pipelines = [crew("c", false, "resaved")]; });
+    await renderLauncher();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Pin medium" })); });
+    expect(storeState.save).not.toHaveBeenCalled();
+    expect(toastMock).toHaveBeenCalledWith(expect.objectContaining({ body: "This crew changed since the launcher read it. Check it and pin again." }));
   });
 });

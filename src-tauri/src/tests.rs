@@ -326,6 +326,175 @@ mod db_tests {
 }
 
 #[cfg(test)]
+mod builtin_crew_effort_tests {
+    use crate::db::Db;
+    use crate::orchestrator::cli_runner::{dialect_for_model, CliDialect};
+    use crate::providers::Effort;
+    use tempfile::NamedTempFile;
+
+    /// #1895: a Claude Code CLI stage with no effort runs at Claude Code's
+    /// per-model default, which 2.1.354 moved to medium on Opus 5.6 and
+    /// Sonnet 5.6. Every built-in crew's Claude Code stage states its own, so
+    /// an upstream default change never moves it.
+    #[test]
+    fn every_builtin_claude_code_stage_states_its_effort() {
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        db.seed_builtin_pipelines().unwrap();
+        let mut seen = 0;
+        for p in db.list_pipelines().unwrap().into_iter().filter(|p| p.is_builtin) {
+            for s in db.get_pipeline_stages(&p.id).unwrap() {
+                if s.substrate != "cli" || dialect_for_model(&s.agent_model) != CliDialect::Claude {
+                    continue;
+                }
+                seen += 1;
+                assert!(s.effort.is_some(), "{} · {} (position {}) has no effort", p.name, s.role, s.position);
+            }
+        }
+        assert!(seen >= 4, "the built-in crews have Claude Code stages to check ({seen})");
+    }
+
+    #[test]
+    fn the_claude_code_build_crew_reviews_at_high() {
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        db.seed_builtin_pipelines().unwrap();
+        let crew = db.list_pipelines().unwrap().into_iter().find(|p| p.is_builtin && p.name == "Claude Code build").unwrap();
+        let efforts: Vec<(String, Option<Effort>)> =
+            db.get_pipeline_stages(&crew.id).unwrap().into_iter().map(|s| (s.role, s.effort)).collect();
+        assert_eq!(
+            efforts,
+            vec![
+                ("plan".to_string(), None), // an API stage: no effort is no thinking, not a default
+                ("implement".to_string(), Some(Effort::High)),
+                ("code_review".to_string(), Some(Effort::High)),
+                ("test".to_string(), Some(Effort::Medium)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_claude_code_stage_with_no_effort_runs_at_the_default() {
+        use crate::orchestrator::runs_at_claude_default_effort as by_default;
+        assert!(by_default("cli", "claude-sonnet-5-6", None));
+        assert!(by_default("cli", "opus", None));
+        assert!(!by_default("cli", "claude-sonnet-5-6", Some(Effort::Medium)), "its own level");
+        assert!(!by_default("cli", "gpt-5.5", None), "Codex");
+        assert!(!by_default("api", "claude-sonnet-5-6", None), "no effort on the API is no thinking");
+    }
+
+    /// An escalated attempt runs on the escalate model at the escalate effort,
+    /// so that, not the base fields, decides whether it ran at the default.
+    #[test]
+    fn an_escalated_attempt_is_judged_on_what_it_runs_with() {
+        use crate::orchestrator::attempt_runs_at_claude_default_effort;
+        let by_default = |stage: &crate::db::RunStageRow| attempt_runs_at_claude_default_effort(stage, stage.effort);
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        db.insert_project("p", "P", "/tmp/p").unwrap();
+        db.insert_workspace("ws", "p", "ws", "", "main", None, "", None).unwrap();
+        let pid = db.insert_pipeline("P", "d", false).unwrap();
+        db.insert_pipeline_stage(&pid, 0, "implement", "claude-sonnet-5-6", "cli", false, None, 0, None, 25).unwrap();
+        let run = db.create_run("ws", &pid, "t", None, None, &[]).unwrap();
+        let stage = || db.list_run_stages(&run).unwrap().remove(0);
+        let set = |sql: &str| {
+            db.conn_ref().execute(sql, []).unwrap();
+        };
+        assert!(by_default(&stage()), "no level of its own, not escalated");
+        set("UPDATE run_stages SET escalate_effort = 'high'");
+        assert!(by_default(&stage()), "an escalation policy alone changes nothing until it fires");
+        set("UPDATE run_stages SET escalated = 1");
+        assert!(!by_default(&stage()), "escalated to high: its own level");
+        set("UPDATE run_stages SET escalate_effort = NULL, escalate_model = 'gpt-5.5'");
+        assert!(!by_default(&stage()), "escalated to Codex: not Claude Code's default");
+        set("UPDATE run_stages SET escalate_model = 'opus'");
+        assert!(by_default(&stage()), "escalated to another Claude model with no level");
+        set("UPDATE run_stages SET escalate_model = NULL, effort = 'medium', escalated = 0");
+        assert!(!by_default(&stage()));
+    }
+
+    /// An organization's level (#1502) is written over `effort` when a stage
+    /// runs, so the level the stage itself states is kept apart from it.
+    #[test]
+    fn a_stage_states_only_its_own_effort() {
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        db.insert_project("p", "P", "/tmp/p").unwrap();
+        db.insert_workspace("ws", "p", "ws", "", "main", None, "", None).unwrap();
+        let pid = db.insert_pipeline("P", "d", false).unwrap();
+        for role in ["implement", "code_review"] {
+            db.insert_pipeline_stage(&pid, (role == "code_review") as i64, role, "claude-sonnet-5-6", "cli", false, None, 0, None, 25).unwrap();
+        }
+        db.conn_ref().execute("UPDATE pipeline_stages SET effort = 'max' WHERE position = 1", []).unwrap();
+        let run = db.create_run("ws", &pid, "t", None, None, &[]).unwrap();
+        let stated = |db: &Db| -> Vec<_> { db.list_run_stages(&run).unwrap().iter().map(|s| db.stated_effort(&s.id).unwrap()).collect() };
+        assert_eq!(stated(&db), vec![Some(None), Some(Some(Effort::Max))]);
+        for s in db.list_run_stages(&run).unwrap() {
+            db.set_run_stage_effort(&s.id, Some(Effort::High)).unwrap();
+        }
+        assert_eq!(stated(&db), vec![Some(None), Some(Some(Effort::Max))], "no level it ran at replaces what it states");
+        // The update that adds the column: unknown, not "states none".
+        db.conn_ref().execute("ALTER TABLE run_stages DROP COLUMN stated_effort", []).unwrap();
+        drop(db);
+        assert_eq!(stated(&Db::open(tmp.path()).unwrap()), vec![None, None]);
+    }
+
+    /// A stage that ran before this was recorded is unknown: reading it as "its
+    /// own level" would put it on the wrong side of the comparison.
+    #[test]
+    fn a_run_stage_records_whether_it_ran_at_the_default() {
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        db.insert_project("p", "P", "/tmp/p").unwrap();
+        db.insert_workspace("ws", "p", "ws", "", "main", None, "", None).unwrap();
+        let pid = db.insert_pipeline("P", "d", false).unwrap();
+        db.insert_pipeline_stage(&pid, 0, "code_review", "claude-sonnet-5-6", "cli", false, None, 0, None, 25).unwrap();
+        let run = db.create_run("ws", &pid, "t", None, None, &[]).unwrap();
+        let stage = db.list_run_stages(&run).unwrap().remove(0).id;
+        assert_eq!(db.run_stage_effort_default(&stage).unwrap(), None, "not recorded until it runs");
+        db.set_run_stage_effort_default(&stage, Some(true)).unwrap();
+        assert_eq!(db.run_stage_effort_default(&stage).unwrap(), Some(true));
+        db.set_run_stage_effort_default(&stage, Some(false)).unwrap();
+        assert_eq!(db.run_stage_effort_default(&stage).unwrap(), Some(false));
+        assert_eq!(db.run_stage_effort_default("no-such-stage").unwrap(), None);
+        // The update that adds the column: a stage that ran before it.
+        db.complete_run_stage(&stage, "done", 10, 5, 0, 0, 0.1, None).unwrap();
+        db.conn_ref().execute("ALTER TABLE run_stages DROP COLUMN effort_default", []).unwrap();
+        drop(db);
+        let db = Db::open(tmp.path()).unwrap();
+        assert_eq!(db.list_run_stages(&run).unwrap()[0].status, "done");
+        assert_eq!(db.run_stage_effort_default(&stage).unwrap(), None, "an older run is unknown, not its own level");
+    }
+
+    /// The launcher follows a fork (Pin medium on a built-in crew), so the copy
+    /// keeps what the crew chose beside its stages.
+    #[test]
+    fn a_fork_keeps_the_crews_resume_after_a_plan_limit() {
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        db.seed_builtin_pipelines().unwrap();
+        let find = |id: &str| db.list_pipelines().unwrap().into_iter().find(|p| p.id == id).unwrap();
+        let builtin = db.list_pipelines().unwrap().into_iter().find(|p| p.is_builtin && p.name == "Claude Code build").unwrap();
+        let draft = crate::db::StageDraft {
+            role: "plan".into(), agent_model: "claude-haiku-4-5".into(), substrate: "api".into(),
+            checkpoint: false, loop_target_position: None, loop_max_iterations: 0, loop_mode: None,
+            max_iterations: 25, pos_x: None, pos_y: None, parents: Vec::new(), tools: None,
+            custom_name: None, instructions: None, effort: None,
+            escalate_model: None, escalate_effort: None, mcp_servers: vec![], parallel_safe: false,
+        };
+        for chosen in [Some(false), Some(true), None] {
+            db.set_pipeline_plan_auto_resume(&builtin.id, chosen).unwrap();
+            let fork = db.save_pipeline(Some(builtin.id.clone()), "Copy", "d", std::slice::from_ref(&draft)).unwrap();
+            assert_ne!(fork, builtin.id);
+            assert_eq!(find(&fork).plan_auto_resume, chosen);
+            assert_eq!(find(&builtin.id).plan_auto_resume, chosen, "the built-in keeps its own");
+        }
+        let new = db.save_pipeline(None, "New", "d", &[draft]).unwrap();
+        assert_eq!(find(&new).plan_auto_resume, None, "a new crew follows the default");
+    }
+}
+
+#[cfg(test)]
 mod workspace_tests {
     use crate::db::Db;
     use tempfile::NamedTempFile;
@@ -6479,6 +6648,95 @@ mod orchestrator_tests {
         assert!(reloaded.escalated, "the sticky flag is set");
         assert_eq!(reloaded.status, "pending", "the stage is reset to pending for the retry");
         assert!(reloaded.error.is_none(), "the prior failure is cleared");
+    }
+
+    /// What `run_stage_effort_default` recorded before each attempt ran, and
+    /// the effort the attempt was given. The first `fails` attempts fail.
+    #[derive(Clone)]
+    struct Efforts {
+        db: Arc<Mutex<Db>>,
+        fails: usize,
+        seen: Arc<Mutex<Vec<(Option<bool>, Option<crate::providers::Effort>)>>>,
+    }
+
+    impl Efforts {
+        /// Drives `run` to where it stops.
+        async fn drive(&self, run: &str) {
+            let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+            let orch = Orchestrator::new_with_runner(Arc::clone(&self.db), sink, Box::new(self.clone()));
+            orch.run_to_pause(run).await.unwrap();
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AgentRunner for Efforts {
+        async fn run(&self, stage: &StageSpec, input: &StageInput, ctx: &StageContext) -> crate::error::AppResult<StageOutcome> {
+            let recorded = self.db.lock().run_stage_effort_default(&stage.stage_id)?;
+            self.seen.lock().push((recorded, stage.effort));
+            let mut out = MockRunner.run(stage, input, ctx).await?;
+            if self.seen.lock().len() <= self.fails {
+                out.status = StageStatus::Failed;
+                out.error = Some("boom".into());
+            }
+            Ok(out)
+        }
+    }
+
+    /// An organization's lock or cap, lifted in the middle of a run (#1502,
+    /// #1895): the next attempt runs at what the stage states, and is recorded
+    /// as that. This Mac has no managed settings, so writing the level an
+    /// earlier attempt ran at and driving again is the lift.
+    #[tokio::test]
+    async fn an_organizations_level_ends_with_its_lock_or_cap() {
+        use crate::providers::Effort::{High, Low, Max, Medium};
+        for (states, organization, effort, left_to_claude_code) in [
+            (None, High, None, true),
+            (Some("max"), Medium, Some(Max), false),
+            (Some("low"), High, Some(Low), false),
+        ] {
+            let (db, run) = esc_run_on("cli", "claude-sonnet-5-6", states, None, None);
+            let row = || db.lock().list_run_stages(&run).unwrap().remove(0);
+            let id = row().id;
+            db.lock().set_run_stage_effort(&id, Some(organization)).unwrap();
+            let efforts = Efforts { db: Arc::clone(&db), fails: 0, seen: Default::default() };
+            efforts.drive(&run).await;
+            assert_eq!(*efforts.seen.lock(), [(Some(left_to_claude_code), effort)], "states {states:?}");
+            assert_eq!(row().effort, effort, "and the row says the level it ran at");
+        }
+        // A run in progress when the update came: a level on the row may be
+        // the stage's or the organization's. It is kept, and nothing is claimed.
+        for (level, recorded) in [(None, Some(true)), (Some(Medium), None)] {
+            let (db, run) = esc_run_on("cli", "claude-sonnet-5-6", level.map(|_| "medium"), None, None);
+            db.lock().conn_ref().execute("UPDATE run_stages SET stated_effort = NULL", []).unwrap();
+            let efforts = Efforts { db: Arc::clone(&db), fails: 0, seen: Default::default() };
+            efforts.drive(&run).await;
+            assert_eq!(*efforts.seen.lock(), [(recorded, level)]);
+        }
+    }
+
+    /// #1895: every attempt records whether it left its effort to Claude Code,
+    /// before it runs, judged on what the stage states: the first one does, the
+    /// retry escalates to high, and a later run on the base tier does again.
+    #[tokio::test]
+    async fn each_attempt_records_whether_it_ran_at_claude_codes_default() {
+        use crate::providers::Effort;
+        let (db, run) = esc_run_on("cli", "claude-sonnet-5-6", None, None, Some("high"));
+        let id = db.lock().list_run_stages(&run).unwrap()[0].id.clone();
+        let organization = |db: &Db| db.set_run_stage_effort(&id, Some(Effort::Medium)).unwrap();
+        organization(&db.lock());
+        let efforts = Efforts { db: Arc::clone(&db), fails: 1, seen: Default::default() };
+        efforts.drive(&run).await;
+        assert_eq!(*efforts.seen.lock(), [(Some(true), None), (Some(false), Some(Effort::High))]);
+        // Back to the base tier on a model of the director's choice.
+        {
+            let db = db.lock();
+            organization(&db);
+            db.reset_run_stage(&id, Some("claude-opus-5-6"), None).unwrap();
+            assert_eq!(db.run_stage_effort_default(&id).unwrap(), Some(false), "what the retry recorded");
+            db.set_run_status(&run, "running", false).unwrap();
+        }
+        efforts.drive(&run).await;
+        assert_eq!(efforts.seen.lock()[2..], [(Some(true), None)]);
     }
 
     #[test]
