@@ -122,7 +122,7 @@ for (const b of BUILDERS) {
   test(`${b.file}: permissions and action pins are unchanged by the frozen Node`, () => {
     const text = live(wf(b.file));
     const perms = {
-      "nightly-build.yml": "\npermissions:\n  contents: write\n  pull-requests: write\n  issues: write\n  actions: write\n\n",
+      "nightly-build.yml": "\npermissions:\n  contents: write\n  pull-requests: write\n  issues: write\n  actions: write\n  checks: read\n\n",
       "web-build.yml": "\npermissions:\n  contents: read\n  issues: write\n\n",
       "epiku-build.yml": "\npermissions:\n  contents: read\n\n",
     }[b.file];

@@ -25,6 +25,7 @@ permissions:
   pull-requests: write  # open / update its PR
   issues: write         # claim, label, comment
   actions: write        # dispatch CI on the branch (GITHUB_TOKEN pushes don't trigger it)
+  checks: read          # why GitHub cancelled a CI job (rerun-starved.sh)
 
 concurrency:
   group: nightly-build
