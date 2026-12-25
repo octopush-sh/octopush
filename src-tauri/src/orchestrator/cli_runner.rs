@@ -1127,6 +1127,127 @@ pub(crate) fn apply_plan_limit(mut outcome: StageOutcome, watch: &PlanLimitWatch
     outcome
 }
 
+// ─── A gateway that refuses the token on 2.1.353+ (#1819) ─────────────────
+//
+// Since 2.1.353 Claude Code no longer sends `ANTHROPIC_AUTH_TOKEN` as
+// `x-api-key` to a custom `ANTHROPIC_BASE_URL`. A gateway that reads that
+// header answers 401; Claude Code retries (`system/api_retry` with
+// `error_status: 401`), then the stage fails. A stronger model sends the same
+// headers, so the stage halts on the cause instead of escalating
+// (`agent_adapter::GATEWAY_KEY_LINE`, also on the Readiness card).
+
+/// The marker line in the error of such a stage ([`is_gateway_key_refused`]).
+pub const GATEWAY_KEY_REFUSED: &str = "(halt: gateway_key_refused)";
+
+/// The first line of such a halt: what the journal, the run bar and Mission
+/// Control show. Never the token itself.
+pub const GATEWAY_KEY_REFUSED_LINE: &str = "Your gateway answered 401: Claude Code 2.1.353+ no longer sends \
+     ANTHROPIC_AUTH_TOKEN as x-api-key. Set ANTHROPIC_API_KEY to the same token, or add an apiKeyHelper, \
+     then run the stage again.";
+
+/// True when a stage error is a gateway refusing the token on 2.1.353+:
+/// never escalated (a stronger model sends the same headers), never
+/// transient.
+pub fn is_gateway_key_refused(error: &str) -> bool {
+    error.lines().any(|l| l == GATEWAY_KEY_REFUSED)
+}
+
+/// Watches one Claude stage's stream for retries the API refused with 401,
+/// and for the version that runs it.
+#[derive(Default, Debug)]
+pub(crate) struct GatewayAuthWatch {
+    /// The last retry was a 401 and no reply came through since.
+    unauthorized: bool,
+    /// From `system/init`.
+    version: Option<String>,
+}
+
+impl GatewayAuthWatch {
+    /// Feed one stream message. A sub-agent's (`parent_tool_use_id` set)
+    /// doesn't count.
+    pub(crate) fn observe(&mut self, v: &Value) {
+        if v.get("parent_tool_use_id").is_some_and(|p| !p.is_null()) {
+            return;
+        }
+        match v.get("type").and_then(Value::as_str) {
+            Some("system") if is_init_event(v) => {
+                self.version = v.get("claude_code_version").and_then(Value::as_str).map(str::to_string);
+            }
+            // The latest retry's status is the one that counts.
+            Some("system") if crate::orchestrator::live::api_retry_cause(v).is_some() => {
+                self.unauthorized = v.get("error_status").and_then(Value::as_u64) == Some(401);
+            }
+            // A reply from the model: a request got through.
+            Some("assistant") => {
+                let message = v.get("message");
+                let synthetic = message.and_then(|m| m.get("model")).and_then(Value::as_str) == Some("<synthetic>");
+                let errored = v.get("error").is_some_and(|e| !e.is_null());
+                if !synthetic && !errored {
+                    self.unauthorized = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn unauthorized(&self) -> bool {
+        self.unauthorized
+    }
+}
+
+/// Whether the env a stage runs with points Claude Code at a custom base URL
+/// (`ANTHROPIC_BASE_URL` set, not blank). Blocking (it may resolve the login
+/// shell's env).
+pub(crate) fn stage_has_custom_base_url() -> bool {
+    stage_env_value("ANTHROPIC_BASE_URL").is_some_and(|v| !v.trim().is_empty())
+}
+
+/// Mark `outcome` as refused by the gateway: a failed Claude stage on a
+/// custom base URL (`custom_base_url`) whose last retry was a 401 with no
+/// reply after it, on Claude Code [`crate::agent_adapter::GATEWAY_X_API_KEY_CHANGE`]
+/// or later (the stream's version, else `probed`; an unknown one isn't
+/// named). The session and spend are kept. A budget or turn stop and every
+/// other named halt keep their own cause. Pure.
+pub(crate) fn apply_gateway_key_refused(
+    mut outcome: StageOutcome,
+    watch: &GatewayAuthWatch,
+    probed: Option<&str>,
+    custom_base_url: bool,
+) -> StageOutcome {
+    if !custom_base_url || outcome.status != StageStatus::Failed || !watch.unauthorized() {
+        return outcome;
+    }
+    let version = watch.version.as_deref().or(probed);
+    if !version.is_some_and(|v| crate::agent_adapter::version_at_least(v, crate::agent_adapter::GATEWAY_X_API_KEY_CHANGE)) {
+        return outcome;
+    }
+    let error = outcome.error.as_deref().unwrap_or_default();
+    let own_cause = is_plan_limit(error)
+        || is_budget_stop(error)
+        || error.contains("error_max_turns")
+        || is_tool_deferred(error)
+        || is_deferred_tool_unavailable(error)
+        || is_session_not_saved(error)
+        || is_compaction_thrash(error)
+        || is_settings_refused(error)
+        || is_sign_in_expired(error)
+        || is_account_switch_refused(error)
+        || is_skill_prompt_failed(error)
+        || is_gateway_key_refused(error);
+    if own_cause {
+        return outcome;
+    }
+    let mut text = format!("{GATEWAY_KEY_REFUSED_LINE}\n{GATEWAY_KEY_REFUSED}");
+    if !error.trim().is_empty() {
+        text.push('\n');
+        text.push_str(error);
+    }
+    outcome.error = Some(text);
+    outcome.verdict = None;
+    outcome.blocked = None;
+    outcome
+}
+
 // ─── An expired Claude sign-in (a stage stopped mid-run, #1501) ───────────
 //
 // Since 2.1.340 Claude Code "usually" stops when a Team or Enterprise login
@@ -6038,6 +6159,8 @@ impl CliRunner {
         // A Claude plan wall in the stream (never for an API-key session).
         let plan_watch = std::sync::Arc::new(parking_lot::Mutex::new(PlanLimitWatch::default()));
         let plan_watch_in_loop = std::sync::Arc::clone(&plan_watch);
+        // A gateway answering 401 to every retry on Claude Code 2.1.353+ (#1819).
+        let gateway_watch = parking_lot::Mutex::new(GatewayAuthWatch::default());
         // A retry storm journals one line per cause per 10 s, not one per attempt.
         let mut retry_throttle = crate::orchestrator::live::RetryThrottle::default();
         // From `system/init`: the model the session runs on, when it isn't
@@ -6100,6 +6223,7 @@ impl CliRunner {
             CliDialect::Claude => {
                 sandbox_watch_in_loop.lock().observe(value);
                 final_answer.lock().observe(value);
+                gateway_watch.lock().observe(value);
                 if transcript_not_saved_event(value) {
                     transcript_warned_in_loop.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -6419,6 +6543,12 @@ impl CliRunner {
                             ),
                             decisive,
                         );
+                        let outcome = apply_gateway_key_refused(
+                            outcome,
+                            &gateway_watch.lock(),
+                            cli_version.as_ref().and_then(|v| v.version.as_deref()),
+                            stage_has_custom_base_url(),
+                        );
                         let warned = transcript_warned.load(std::sync::atomic::Ordering::Relaxed);
                         Ok(apply_question_guard(drop_unsaved_transcript(outcome, warned)))
                     }
@@ -6476,7 +6606,13 @@ impl CliRunner {
                     let ran_turns = out.output_tokens > 0;
                     let out = apply_account_switch_refused(out, resuming, switch_allowed, ran_turns, &stderr_out);
                     let watch = plan_watch.lock();
-                    Ok(name_inner_sandbox_off(apply_sign_in_expired(apply_plan_limit(out, &watch), &watch), decisive))
+                    let out = name_inner_sandbox_off(apply_sign_in_expired(apply_plan_limit(out, &watch), &watch), decisive);
+                    Ok(apply_gateway_key_refused(
+                        out,
+                        &gateway_watch.lock(),
+                        cli_version.as_ref().and_then(|v| v.version.as_deref()),
+                        stage_has_custom_base_url(),
+                    ))
                 }
             },
         }

@@ -330,6 +330,15 @@ function ReadinessRow({
           {check.hooksNotice}
         </p>
       )}
+      {check.gatewayNotice && (
+        <p
+          data-tour={check.id === "claude" ? tourId("settings-readiness-gateway-key") : undefined}
+          data-testid="readiness-gateway-notice"
+          className="octo-fade-in octo-selectable mt-1.5 pl-[26px] text-[12px] leading-[1.5] text-octo-warning"
+        >
+          {check.gatewayNotice}
+        </p>
+      )}
     </li>
   );
 }
