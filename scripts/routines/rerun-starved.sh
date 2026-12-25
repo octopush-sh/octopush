@@ -16,7 +16,8 @@
 #                               commit's newest CI run (for release.yml, the
 #                               newest release run).
 #
-# Both only when GitHub's own annotation says no runner took its jobs.
+# Both when GitHub's own annotation says no runner took its jobs. When they only
+# look it (no step, about 15 minutes), `run` warns and the sweep re-runs them.
 # At most STARVED_MAX_ATTEMPTS attempts per run in all (lib.sh); after that it
 # is left for a person. Exit 0 always unless gh itself fails (2).
 set -euo pipefail
@@ -34,10 +35,11 @@ sweep_one() { # <what to call it> <run id> <attempt>
   local rc said
   run_lost_its_runners "$REPO" "$2" "$3" && rc=0 || rc=$?
   case "$rc" in
-    0) said="$(rerun_starved_run "$REPO" "$2" "$3" 2>&1)" || true ;;
+    # 3 too: the sweep is the net for the day GitHub changes its words.
+    0|3) said="$(rerun_starved_run "$REPO" "$2" "$3" 2>&1)" || true ;;
     2) said="could not read why its jobs were cancelled, the next sweep looks again" ;;
     # Neither red nor green to the other scripts, so nobody else would say so.
-    *) echo "::warning::$1: its jobs ran no step, but GitHub doesn't say it found no runner for them. Left for a person: https://github.com/$REPO/actions/runs/$2/attempts/$3"; return 1 ;;
+    *) echo "::warning::$1: its jobs ran no step, but they don't look like GitHub found no runner for them. Left for a person: https://github.com/$REPO/actions/runs/$2/attempts/$3"; return 1 ;;
   esac
   echo "$1: ${said:-re-ran it, its jobs never got a runner}"
   [[ -z "$said" ]]
@@ -93,8 +95,8 @@ run_one() {
   case "$rc" in
     0) ;;
     1) echo "GitHub doesn't say run $id's jobs found no runner: left alone"; return 0 ;;
-    # Everything but the words: were they to change, no run would be re-run again, and nobody would hear of it.
-    3) echo "::warning::GitHub doesn't say run $id's jobs found no runner, but they look it: cancelled after about 15 minutes, with no step run. Nothing was re-run. Read why on https://github.com/$REPO/actions/runs/$id/attempts/$attempt: if GitHub words it differently now, update run_lost_its_runners (scripts/routines/lib.sh)"; return 0 ;;
+    # Everything but the words: were they to change, no run would be re-run at once any more, and nobody would hear of it.
+    3) echo "::warning::GitHub doesn't say run $id's jobs found no runner, but they look it: cancelled after about 15 minutes, with no step run. Left to the sweep before the next nightly build or review. Read why on https://github.com/$REPO/actions/runs/$id/attempts/$attempt: if GitHub words it differently now, update run_lost_its_runners (scripts/routines/lib.sh)"; return 0 ;;
     *) die "could not read why run $id's jobs were cancelled" ;;
   esac
   # Last, right before the re-run: an older commit's CI is of no use, and would

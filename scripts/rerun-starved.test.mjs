@@ -143,17 +143,35 @@ test("sweep: a run rerun-starved.yml got to first fails nothing and gets one new
   assert.equal(r.runs[0].run_attempt, 2);
 });
 
-test("sweep: GitHub's annotation decides too: another reason is left for a person, one it can't read for the next sweep", () => {
+test("sweep: starved in all but GitHub's words is re-run, up to the attempt limit; not even that is left for a person, and what it can't read for the next sweep", () => {
   for (const name of ["starved", "releaseStarved"]) {
-    const rec = recorded(name), state = { main: rec.run.head_sha, runs: [rec] };
+    const rec = recorded(name), state = { main: rec.run.head_sha, runs: [rec] }, job = rec.jobs.find((j) => j.conclusion === "cancelled");
     const unread = run({ ...state, unreadable: "/annotations" });
     assert.deepEqual([unread.code, unread.reruns], [0, []], unread.out);
     assert.match(unread.out, /run 51\d+.*: could not read why its jobs were cancelled, the next sweep looks again/);
-    rec.annotations = { [rec.jobs.find((j) => j.conclusion === "cancelled").id]: [{ annotation_level: "failure", message: "Something else ::error::x" }] };
+    const reworded = [{ annotation_level: "failure", message: "Something else ::error::x" }];
+    for (const says of [reworded, []]) {
+      rec.annotations = { [job.id]: says };
+      const r = run(state);
+      assert.deepEqual([r.code, r.reruns.length, r.runs[0].run_attempt], [0, 1, 2], r.out);
+      const spent = run({ ...state, runs: [{ ...rec, run: { ...rec.run, run_attempt: 8 } }] });
+      assert.deepEqual([spent.code, spent.reruns], [0, []], spent.out);
+      assert.match(spent.out, /starved 8 times/);
+    }
+    // Cancelled after two minutes: GitHub looks for a runner for about 15.
+    rec.annotations = { [job.id]: reworded };
+    job.completed_at = new Date(Date.parse(job.created_at) + 120e3).toISOString().replace(".000Z", "Z");
     const other = run(state);
     assert.deepEqual([other.code, other.reruns], [0, []], other.out);
     assert.match(other.out, /^::warning::.*Left for a person: https:\/\/github\.com\/o\/r\/actions\/runs\/51\d+\/attempts\/1$/m);
     assert.doesNotMatch(other.out, /::error::/, "what the annotation says is not printed into the log");
+  }
+});
+
+test("sweep: a superseded run, a hand cancel and a timeout, as recorded, are left alone", () => {
+  for (const name of ["superseded", "cancelledByHand", "timedOut"]) {
+    const rec = recorded(name), r = run({ main: rec.run.head_sha, runs: [rec] });
+    assert.deepEqual([r.code, r.reruns], [0, []], `${name}: ${r.out}`);
   }
 });
 
@@ -262,9 +280,10 @@ test("macos-turn and rerun-starved are never the run's failure: beside a starved
     const state = { main: rec.run.head_sha, runs: [rec] };
     for (const r of [one(rec, state), run(state)]) assert.deepEqual([r.code, r.reruns], [0, []], `${name}, ${conclusion}: ${r.out}`);
   }
-  // Nor that GitHub cancelled the backend for another reason.
+  // Nor that GitHub cancelled the backend for another reason, after two minutes.
   for (const name of HELPERS) {
     const rec = withHelper("failure", { name, steps: RAN });
+    rec.jobs.find((j) => j.name === "backend").completed_at = "2026-12-23T12:34:05Z";
     rec.annotations["158584628850"] = RECORDED.superseded.annotations["158578946208"];
     for (const r of [one(rec), run({ main: rec.run.head_sha, runs: [rec] })]) assert.deepEqual([r.code, r.reruns], [0, []], `${name}: ${r.out}`);
   }
@@ -401,7 +420,7 @@ test("rerun-starved.yml runs main's script on two numbers, with no more rights t
 });
 
 test("ci.yml: a push cancels the run before it on its ref; a re-run, which can be an older commit's, waits for the one going", () => {
-  assert.match(workflow("ci.yml"), /\nconcurrency:\n  group: ci-\$\{\{ github\.ref \}\}\n  cancel-in-progress: \$\{\{ github\.run_attempt == 1 \}\}\n/);
+  assert.match(workflow("ci.yml"), /\nconcurrency:\n  group: ci-\$\{\{ github\.ref \}\}\n  cancel-in-progress: \$\{\{ github\.run_attempt < 2 \}\}\n/);
 });
 
 test("ci.yml and release.yml ask for their own run, in a job that holds only actions: write and can't fail the run", () => {

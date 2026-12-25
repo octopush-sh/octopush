@@ -296,13 +296,16 @@ the one in progress on its ref, a re-run waits for it. A merge group's commit is
 queue's own second try covers it ([The merge queue](#the-merge-queue)).
 
 The step before each build and review (`rerun-starved.sh`, on `main`'s head, the open PRs' and the
-newest release run) judges the same way; `checks: read` on its job is for that message. When GitHub
-gives another reason it leaves the run for a person, with a warning on its own run at each look: the
-other scripts take such a run for neither red nor green, so nothing else would say so.
+newest release run) reads the same message, with `checks: read` on its job.
 
-GitHub may change those words one day. When the jobs look starved in every other way (cancelled after
-about 15 minutes with no step run) but the message is another, the run is left alone too, and a
-warning on the `rerun-starved` run names it.
+GitHub may change those words one day, or leave them out. When the jobs look starved in every other
+way (cancelled after about 15 minutes with no step run) but the message is another,
+`rerun-starved.yml` leaves the run alone, with a warning on its own run that names it, and the step
+before the next build or review re-runs it, within the same cap. So a pull request isn't left neither
+red nor green, nor a release build unbuilt, because of a message.
+
+When they don't look it either (cancelled much sooner or later than that), both leave the run for a
+person. The step says so with a warning on its own run at each look.
 
 **The cap is 8 attempts per run, in all** (`STARVED_MAX_ATTEMPTS` in `lib.sh`), about two hours.
 Past it the run stays as it is, with a warning on the `rerun-starved` run: re-run its failed jobs by
@@ -318,7 +321,9 @@ is their step's own limit (`nightly-release.yml`; `land` stops itself within its
 `main`'s CI before a release is one limit of 30 min for everything, re-runs included. All three judge
 one attempt of one run at a time, so a re-run that lands while they look is never read as a failure.
 CI on a merge is only the run started for it: an earlier night's on the same `release-check/…`
-branch, which GitHub still lists first for a few seconds, is ignored.
+branch, which GitHub still lists first for a few seconds, is ignored. When the earlier runs can't be
+read, after three tries, the release goes on without that: it is still tagged only on a green run of
+that exact commit, and an earlier run that spent its attempts only means no verdict that night.
 When GitHub can't be read, or its list of jobs doesn't say yet why the run failed, they look again,
 and stop without a release if that is still so at the end.
 

@@ -26,7 +26,7 @@ permissions:
 # started the newer one's CI (rerun-starved.yml).
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.run_attempt == 1 }}
+  cancel-in-progress: ${{ github.run_attempt < 2 }}
 
 jobs:
   frontend:

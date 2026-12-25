@@ -474,8 +474,15 @@ release_merge() { # <next> <since>
 # 1 red, 2 no verdict (timeout, or only lost runners after the re-runs: "retry",
 # not red).
 verify_merge() {
-  local version="$1" merge="$2" ref="release-check/v$1" earlier rc
-  earlier="$(ci_run_for "$REPO" "$merge" "$ref")" || { echo "could not read the runs on $ref" >&2; return 2; }
+  local version="$1" merge="$2" ref="release-check/v$1" earlier try rc
+  # If GitHub doesn't answer it goes on without the note: every run on this ref
+  # and commit tested what gets tagged, and a spent one still gives no verdict.
+  for try in 1 2 3; do
+    earlier="$(ci_run_for "$REPO" "$merge" "$ref")" && break
+    earlier=""   # gh prints an error's body
+    echo "could not read the runs on $ref (try $try of 3)" >&2
+    sleep "$CI_POLL"
+  done
   read -r _ earlier _ <<< "$earlier"
   g "${PUSH_AUTH[@]}" push --quiet --force origin "$merge:refs/heads/$ref" || { echo "could not push $ref" >&2; return 2; }
   gh api -X POST "repos/$REPO/actions/workflows/ci.yml/dispatches" -f ref="$ref" >/dev/null || { echo "could not start CI on $ref" >&2; return 2; }

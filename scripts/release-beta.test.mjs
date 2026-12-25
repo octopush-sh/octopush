@@ -178,7 +178,8 @@ if (args.includes("-X") && path.endsWith("/actions/workflows/ci.yml/dispatches")
 }
 log();
 const broken = (s.broken ?? []).find((b) => b.times > 0 && new RegExp(b.path).test(path));
-if (broken) { broken.times--; fail("Bad Gateway (HTTP 502)"); }
+// gh prints the body of an error too.
+if (broken) { broken.times--; process.stdout.write('{"message": "Server Error", "status": "502"}'); fail("Server Error (HTTP 502)"); }
 const jq = spawnSync("jq", ["-r", args[args.indexOf("--jq") + 1]], { input: JSON.stringify(out), encoding: "utf8" });
 if (jq.status !== 0) fail("jq: " + jq.stderr);
 process.stdout.write(jq.stdout);
@@ -1022,12 +1023,28 @@ test("starved: an earlier night's spent run on the merge is never read as tonigh
   assert.match(never.r.out, /CI did not finish within 45 min \(last: none\)/);
   untouched(never.fx, never.r, "a run GitHub never lists");
   gone(never.fx);
-  const unread = wait(["success"], { broken: [{ path: "head_sha=", times: 1e9 }] });
-  assert.equal(unread.r.code, 2, unread.r.out);
-  assert.match(unread.r.out, /could not read the runs on release-check\/v0\.4\.90/);
-  assert.equal(unread.r.runs.length, 2, "nothing was dispatched");
-  untouched(unread.fx, unread.r, "the runs can't be read");
-  gone(unread.fx);
+});
+
+test("starved: the earlier runs that can't be read cost three tries, not the night, and never a tag without a green run", () => {
+  // Two reads come before the note: is the merge, or the head it has the tree of, tested already?
+  const wait = (attempts, reads, lag) => WAITS["CI on the release's merge"](attempts, { nights: 2, lag, broken: [{ path: "head_sha=", times: 2 + reads }] }, { OCTOPUSH_RELEASE_CI_POLL: "30" });
+  const tries = (r) => (r.out.match(/could not read the runs on release-check\/v0\.4\.90 \(try \d of 3\)/g) ?? []).length;
+  // Read at the second or third try, or not at all but tonight's run is listed at once: a night like any other.
+  for (const [reads, lag] of [[1, 40], [2, 40], [3, 0]]) {
+    const { fx, r, green } = wait(["success"], reads, lag);
+    assert.ok(green, `${reads}: ${r.out}`);
+    assert.equal(tries(r), reads, r.out);
+    gone(fx);
+  }
+  // Not at all, and an earlier night's spent run is listed first: no verdict. Nor can what follows be read: the same.
+  for (const [reads, why] of [[3, /run 101 starved 8 times/], [1e9, /CI did not finish within 45 min \(last: unreadable\)/]]) {
+    const { fx, r } = wait(["success"], reads, 40);
+    assert.equal(r.code, 2, r.out);
+    assert.match(r.out, why);
+    assert.deepEqual([tries(r), r.runs.length, r.asked.length], [3, 3, 0], r.out);
+    untouched(fx, r, `${reads}`);
+    gone(fx);
+  }
 });
 
 test("starved: a job list that is empty, or has a job that hasn't settled, means \"look again\" before a version is given up", () => {
