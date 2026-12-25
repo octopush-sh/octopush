@@ -36863,7 +36863,7 @@ mod sync_contract_tests {
         assert_eq!(requests(&seen).len(), 3 + 10 + 1);
     }
 
-    // ── Credentials withheld from an uploaded detail (#1818) ──────────────
+    // ── Credentials withheld from an uploaded run (#1818) ─────────────────
 
     /// A made-up GitHub token, in pieces here so no scanner takes this file
     /// for a leak.
@@ -36876,6 +36876,155 @@ mod sync_contract_tests {
         let body = "MIIDKRYfmt07ELSZgnu18FMTahov29GNUbipw3AMIIDKRYfmt07ELSZgnu18FMTa";
         let (begin, end) = (["-----BEGIN PRIV", "ATE KEY-----"].concat(), ["-----END PRIV", "ATE KEY-----"].concat());
         format!("{begin}{brk}{}{end}", format!("{body}{brk}").repeat(lines))
+    }
+
+    /// What Settings › Account › Sync says was withheld: each run, how many.
+    fn withheld() -> Vec<(String, u32)> {
+        status::snapshot().history_withheld.into_iter().map(|w| (w.id, w.count)).collect()
+    }
+
+    /// A run on this Mac whose brief is `task`, as the runs list keeps it and
+    /// as it goes to the sync service.
+    fn run_with_task(task: &str) -> (crate::db::Db, crate::db::RunRow, SyncRun, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&dir.path().join("octopush.db")).unwrap();
+        db.insert_project("sample-project", "Sample project", "/tmp/sample-project").unwrap();
+        db.insert_workspace("sample-ws", "sample-project", "ws", "", "main", None, "", None).unwrap();
+        db.seed_builtin_pipelines().unwrap();
+        let pipeline = db.list_pipelines().unwrap()[0].id.clone();
+        let id = db.create_run("sample-ws", &pipeline, task, None, None, &[]).unwrap();
+        db.set_run_status(&id, "completed", true).unwrap();
+        let run = db.get_run(&id).unwrap().unwrap();
+        let payload = crate::sync::build_run_payload(&db, &run, THIS_MAC);
+        (db, run, payload, dir)
+    }
+
+    #[tokio::test]
+    async fn a_runs_brief_is_uploaded_without_its_credentials_and_the_run_here_keeps_them() {
+        reset(true, false);
+        let (token_in_brief, key) = (sample_token("bipw3A"), sample_key(20, "\n"));
+        // One saved in Octopush, which no rule would know.
+        let saved = "plain-words-only-key";
+        let brief = format!(
+            "Call the sample API.\nUse {token_in_brief} and {saved}.\nSAMPLE_PASSWORD=dk7Rf-mt07E\n{key}\nKeep `retry_token: String` as it is."
+        );
+        let (db, run, payload, dir) = run_with_task(&brief);
+        test_settings_path::set(Some(dir.path().join("settings.json")));
+        crate::settings::update_settings(|s| {
+            s.provider_keys.insert("sample".into(), saved.into());
+        })
+        .unwrap();
+        let (base, seen) = scripted(vec![(200, r#"{"ok":true,"count":1,"refused":[]}"#.into())]).await;
+        test_net::set(Some(base), token());
+
+        let figures = |run: &serde_json::Value| {
+            let mut run = run.clone();
+            run["task"] = serde_json::Value::Null;
+            run
+        };
+        let built = figures(&serde_json::to_value(&payload).unwrap());
+        let out = crate::sync::push_runs(&reqwest::Client::new(), vec![payload]).await;
+        assert_eq!(out, PushOutcome::Sent);
+        let body = &requests(&seen)[0].body;
+        for secret in [&token_in_brief[4..], saved, "dk7Rf-mt07E", "MIIDKRYfmt07"] {
+            assert!(!body.contains(secret), "{secret} left this Mac");
+        }
+        let sent = &serde_json::from_str::<serde_json::Value>(body).unwrap()["runs"][0];
+        assert_eq!(
+            sent["task"],
+            "Call the sample API.\nUse [redacted] and [redacted].\nSAMPLE_PASSWORD=[redacted]\n[redacted]\nKeep `retry_token: String` as it is."
+        );
+        assert_eq!(figures(sent), built, "the rest of the run is as it was");
+        assert_eq!(withheld(), [(run.id.clone(), 4)]);
+        // This Mac's own copy is as it was.
+        assert_eq!(db.get_run(&run.id).unwrap().unwrap().task, brief);
+        test_settings_path::set(None);
+    }
+
+    #[tokio::test]
+    async fn every_name_that_travels_with_a_run_is_read_too() {
+        // Its workspace, this Mac, each stage's role and model: with the
+        // figures, and the last two again in the detail.
+        reset(true, false);
+        let secret = sample_token("bipw3A");
+        let named = format!("sample {secret}");
+        let mut runs = Vec::new();
+        for n in 0..4 {
+            let mut run = run_of_size(&run_id(n), 2_000);
+            run.stages = vec![crate::sync::sync_stage_of(&stage_row(0.25)); 2];
+            match n {
+                0 => run.workspace_name = Some(named.clone()),
+                1 => run.machine_name = Some(named.clone()),
+                2 => run.stages[1].role = named.clone(),
+                _ => run.stages[1].model = Some(named.clone()),
+            }
+            runs.push(run);
+        }
+        let (base, seen) = scripted(vec![(200, r#"{"ok":true,"count":4,"refused":[]}"#.into())]).await;
+        test_net::set(Some(base), token());
+        assert_eq!(crate::sync::push_runs_report(&reqwest::Client::new(), runs).await.stored, 4);
+        let sent = &serde_json::from_str::<serde_json::Value>(&requests(&seen)[0].body).unwrap()["runs"];
+        assert_eq!(sent[0]["workspace_name"], "sample [redacted]");
+        assert_eq!(sent[1]["machine_name"], "sample [redacted]");
+        assert_eq!(sent[2]["stages"][1]["role"], "sample [redacted]");
+        assert_eq!(sent[3]["stages"][1]["model"], "sample [redacted]");
+        assert_eq!(sent[2]["stages"][0]["role"], "plan");
+        assert_eq!(sent[3]["stages"][0]["model"], "claude-sonnet-4-5");
+        assert_eq!(withheld(), (0..4).map(|n| (run_id(n), 1)).collect::<Vec<_>>());
+
+        let mut row = stage_row(0.25);
+        (row.role, row.agent_model) = (named.clone(), named);
+        let detail = crate::sync::build_run_detail(run_id(1), &[row], |_| Vec::new(), &[]);
+        assert_eq!(detail.stages[0].role, "sample [redacted]");
+        assert_eq!(detail.stages[0].model.as_deref(), Some("sample [redacted]"));
+        assert_eq!(detail.withheld, 1);
+    }
+
+    #[tokio::test]
+    async fn a_brief_is_withheld_before_it_is_cut() {
+        // 287 KB of tokens, then 300 KB of words: cut to the size of a run
+        // first, it would end inside a token, in a piece no rule knows.
+        reset(true, false);
+        let secret = sample_token("bipw3A");
+        let brief = format!("{secret}\n").repeat(7_000) + &"word\n".repeat(60_000);
+        let (_db, _run, payload, _dir) = run_with_task(&brief);
+        let (base, seen) = scripted(vec![(200, r#"{"ok":true,"count":1,"refused":[]}"#.into())]).await;
+        test_net::set(Some(base), token());
+        crate::sync::push_runs(&reqwest::Client::new(), vec![payload]).await;
+        let body = &requests(&seen)[0].body;
+        let task = serde_json::from_str::<serde_json::Value>(body).unwrap()["runs"][0]["task"].as_str().unwrap().to_string();
+        assert!(task.ends_with("… (truncated)") && task.contains("[redacted]\nword\n"), "{}", task.len());
+        assert!(!body.contains(&secret[..8]), "a piece of a token left this Mac");
+    }
+
+    #[tokio::test]
+    async fn a_credential_in_a_runs_brief_and_in_its_detail_counts_once() {
+        reset(true, false);
+        let (in_both, in_detail) = (sample_token("bipw3A"), sample_token("Zq81Lw"));
+        let (db, run, payload, _dir) = run_with_task(&format!("Use {in_both}."));
+        let stage = db.list_run_stages(&run.id).unwrap().remove(0);
+        let entry = serde_json::json!({ "kind": "text", "text": format!("Used {in_both}, then {in_detail}.") });
+        let detail = || crate::sync::build_run_detail(run.id.clone(), std::slice::from_ref(&stage), |_| vec![entry.to_string()], &[]);
+        let stored = || (200, r#"{"ok":true,"refused":[]}"#.to_string());
+        let refused = serde_json::json!({ "ok": true, "count": 0, "refused": [{ "id": run.id, "reason": "run_cap" }] });
+        let (base, _seen) = scripted(vec![(200, refused.to_string()), stored(), stored(), stored(), stored()]).await;
+        test_net::set(Some(base), token());
+        let client = reqwest::Client::new();
+
+        // A run the service refused wasn't uploaded without anything.
+        crate::sync::push_runs(&client, vec![payload.clone()]).await;
+        assert!(withheld().is_empty());
+        crate::sync::push_runs(&client, vec![payload.clone()]).await;
+        assert_eq!(withheld(), [(run.id.clone(), 1)]);
+        assert_eq!(crate::sync::push_run_detail(&client, detail()).await, PushOutcome::Sent);
+        assert_eq!(withheld(), [(run.id.clone(), 2)], "not 3");
+        // The launch backfill sends the run again: the same, counted once.
+        crate::sync::push_runs(&client, vec![payload.clone()]).await;
+        assert_eq!(withheld(), [(run.id.clone(), 2)]);
+        // Each upload replaces what it said itself, and only that.
+        let clean = SyncRun { task: "sample task".into(), ..payload };
+        crate::sync::push_runs(&client, vec![clean]).await;
+        assert_eq!(withheld(), [(run.id, 2)], "its detail still held both");
     }
 
     #[tokio::test]
@@ -36940,11 +37089,7 @@ mod sync_contract_tests {
         // The token (in the journal and the diff), the saved key, and the key
         // written two ways: as lines, and in a JSON string.
         assert_eq!(data["withheld"], 4);
-        assert_eq!(
-            status::snapshot().history_withheld,
-            [crate::sync::HistoryWithheld { id: id.clone(), count: 4 }],
-            "Settings › Account › Sync says so"
-        );
+        assert_eq!(withheld(), [(id.clone(), 4)], "Settings › Account › Sync says so");
 
         // This Mac's own copy is as it was.
         assert_eq!(db.lock().list_stage_log(&stage.id).unwrap(), journal);
@@ -37045,12 +37190,14 @@ mod sync_contract_tests {
     #[test]
     fn how_many_were_withheld_stays_in_memory_and_goes_with_the_toggle() {
         reset(true, false);
-        let withheld = |id: &str, count| crate::sync::HistoryWithheld { id: id.into(), count };
-        crate::sync::record_withheld("a", 2);
-        crate::sync::record_withheld("b", 1);
-        crate::sync::record_withheld("a", 3);
-        crate::sync::record_withheld("c", 0);
-        assert_eq!(status::snapshot().history_withheld, [withheld("b", 1), withheld("a", 3)]);
+        use crate::sync::Upload;
+        let record = |id: &str, upload, values: std::ops::Range<u64>| crate::sync::record_withheld(id, upload, values.collect());
+        record("a", Upload::Detail, 0..2);
+        record("b", Upload::Run, 0..1);
+        record("a", Upload::Detail, 0..3);
+        record("c", Upload::Run, 0..0);
+        assert_eq!(withheld(), [("b".to_string(), 1), ("a".to_string(), 3)]);
+        // The frontend gets the count, never which.
         let json = serde_json::to_value(status::snapshot()).unwrap();
         assert_eq!(json["historyWithheld"][1], serde_json::json!({ "id": "a", "count": 3 }));
         let mut s = AppSettings::default();
@@ -37058,16 +37205,16 @@ mod sync_contract_tests {
         crate::sync::merge_status_into(&mut s);
         assert!(!serde_json::to_string(&s).unwrap().contains("historyWithheld"));
         // Sent again with nothing to withhold: off the list.
-        crate::sync::record_withheld("a", 0);
-        assert_eq!(status::snapshot().history_withheld, [withheld("b", 1)]);
+        record("a", Upload::Detail, 0..0);
+        assert_eq!(withheld(), [("b".to_string(), 1)]);
         for i in 0..crate::sync::MAX_PUSH + 20 {
-            crate::sync::record_withheld(&format!("r{i}"), 1);
+            record(&format!("r{i}"), Upload::Run, 0..1);
         }
         assert_eq!(status::snapshot().history_withheld.len(), crate::sync::MAX_PUSH);
         status::forget(SyncKind::History);
         assert!(status::snapshot().is_empty());
         reset(false, false);
-        crate::sync::record_withheld("a", 2);
+        record("a", Upload::Run, 0..2);
         assert!(status::snapshot().is_empty(), "nothing is kept with sync off");
     }
 

@@ -234,8 +234,9 @@ export function syncRefusedTitle(refused: HistoryRefusal[]): string {
 
 /** The line under the run-history toggle saying how many credentials this
  *  Mac withheld from the runs it uploaded (#1818): "3 secrets withheld from
- *  2 runs' journals, artifacts and diffs". A sentence, so sans, with its
- *  numbers as data. `null` when the toggle is off or nothing was withheld. */
+ *  2 runs", whether they were in a brief, a journal or a diff. A sentence, so
+ *  sans, with its numbers as data. `null` when the toggle is off or nothing
+ *  was withheld. */
 export function syncWithheldLine(
   enabled: boolean,
   withheld: HistoryWithheld[] | null | undefined,
@@ -247,7 +248,7 @@ export function syncWithheldLine(
     { text: String(total), data: true },
     { text: ` secret${total === 1 ? "" : "s"} withheld from ` },
     { text: String(n), data: true },
-    { text: ` run${n === 1 ? "'s" : "s'"} journals, artifacts and diffs` },
+    { text: ` run${n === 1 ? "" : "s"}` },
   ];
   return { text: segments.map((s) => s.text).join(""), tone: "mute", segments };
 }

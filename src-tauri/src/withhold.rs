@@ -1,10 +1,11 @@
 //! The copy of a run's text that history sync uploads, with its credentials
 //! withheld (#1818).
 //!
-//! A crew's journals, artifacts and diffs can hold a key: a command printed
-//! one, a stage wrote one into a file. Before a run's detail leaves this Mac,
-//! every text of it goes through here, and what the Secret guard's rules
-//! recognise as a credential is replaced by [`REDACTED`]. The rules are the
+//! A run's task can hold a key someone pasted; a crew's journals, artifacts
+//! and diffs can too: a command printed one, a stage wrote one into a file.
+//! Before a run leaves this Mac, every text of it goes through here, what
+//! travels with its figures and its detail alike, and what the Secret guard's
+//! rules recognise as a credential is replaced by [`REDACTED`]. The rules are the
 //! guard's own ([`secret_scan::credential_spots`], the credentials you saved
 //! in Octopush included), whatever the guard's switch says, and private keys
 //! go whole, header to END, as in a findings report
@@ -24,6 +25,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::ops::Range;
+use std::sync::LazyLock;
 
 /// How many times a text is read, at most. The second read only checks the
 /// first one's work, and withholds whole any line the rules still flag; a
@@ -32,13 +34,19 @@ const MAX_READS: usize = 3;
 /// A string shorter than this holds no credential the rules know.
 const MIN_LEN: usize = 12;
 
+/// The credentials withheld from a run's texts, each as a hash: one that is in
+/// the task, the journal and every stage's diff counts once, though the run
+/// and its detail are uploaded apart.
+pub type Seen = HashSet<u64>;
+
+/// What [`Seen`] is hashed with: random at each launch, and in memory only,
+/// as the hashes are.
+static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+
 /// Withholds the credentials of one run's texts, and counts them.
 pub struct Withholder<'a> {
     known: &'a [KnownSecret],
-    /// A hash of each value withheld, so one that is in the journal and in
-    /// every stage's diff counts once. Random per run; never leaves here.
-    seen: HashSet<u64>,
-    hasher: RandomState,
+    seen: Seen,
 }
 
 /// What to do with one line: replace these ranges, or leave it out (the rest
@@ -56,7 +64,7 @@ impl Cut {
 
 impl<'a> Withholder<'a> {
     pub fn new(known: &'a [KnownSecret]) -> Self {
-        Withholder { known, seen: HashSet::new(), hasher: RandomState::new() }
+        Withholder { known, seen: Seen::new() }
     }
 
     /// How many different credentials were withheld so far.
@@ -64,12 +72,17 @@ impl<'a> Withholder<'a> {
         self.seen.len()
     }
 
-    fn saw(&mut self, value: &str) {
-        self.seen.insert(self.hasher.hash_one(value.trim_matches(['"', '\'', ' '])));
+    /// Which ones, to count with those of the run's other upload.
+    pub fn into_seen(self) -> Seen {
+        self.seen
     }
 
-    /// `text` (a journal entry, an artifact, an error) with its credentials
-    /// withheld.
+    fn saw(&mut self, value: &str) {
+        self.seen.insert(HASHER.hash_one(value.trim_matches(['"', '\'', ' '])));
+    }
+
+    /// `text` (a task, a name, a journal entry, an artifact, an error) with
+    /// its credentials withheld.
     pub fn text(&mut self, text: &str) -> String {
         self.withhold(text, false)
     }
@@ -92,6 +105,9 @@ impl<'a> Withholder<'a> {
     }
 
     fn withhold(&mut self, text: &str, is_diff: bool) -> String {
+        if text.len() < MIN_LEN {
+            return text.to_string();
+        }
         let mut text = self.without_keys(text, is_diff);
         for read in 0..MAX_READS {
             let mut cuts = self.cuts(&text, is_diff);

@@ -124,7 +124,7 @@ describe("AccountPane — Sync (opt-in)", () => {
     }
     // The privacy sentence about credentials (#1818), word for word.
     expect(SYNC_COPY.historyDescription).toMatch(
-      / Before a run's detail is uploaded, Octopush replaces anything its Secret guard recognises as a credential\.$/,
+      / Before a run is uploaded, Octopush replaces anything its Secret guard recognises as a credential\.$/,
     );
   });
 
@@ -387,7 +387,7 @@ describe("AccountPane — runs the sync service refused (#1603)", () => {
     });
     render(<AccountPane />);
     const line = await screen.findByTestId("sync-history-withheld");
-    expect(line).toHaveTextContent("2 secrets withheld from 1 run's journals, artifacts and diffs");
+    expect(line).toHaveTextContent("2 secrets withheld from 1 run");
     expect(line).toHaveClass("font-sans", "text-octo-mute", "octo-fade-in");
     expect(line).toHaveAttribute("data-tour", "settings-account-sync-history-withheld");
     expect(line.getAttribute("title")).toContain("Run run-1: 2 secrets");

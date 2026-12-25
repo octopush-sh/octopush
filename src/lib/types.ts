@@ -1075,8 +1075,9 @@ export interface HistoryRefusal {
   stage?: number | null;
 }
 
-/** A run whose detail was uploaded with credentials withheld (#1818): its id
- *  and how many different ones. The core keeps these in memory only. */
+/** A run uploaded with credentials withheld (#1818), from its brief and names
+ *  or from its detail: its id and how many different ones. The core keeps
+ *  these in memory only. */
 export interface HistoryWithheld {
   id: string;
   count: number;

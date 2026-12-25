@@ -248,17 +248,17 @@ describe("syncRefusedLine (#1603)", () => {
 describe("syncWithheldLine (#1818)", () => {
   it("says how many secrets were withheld, and from how many runs, with its numbers as data", () => {
     expect(syncWithheldLine(true, [{ id: "run-1", count: 1 }])).toEqual({
-      text: "1 secret withheld from 1 run's journals, artifacts and diffs",
+      text: "1 secret withheld from 1 run",
       tone: "mute",
       segments: [
         { text: "1", data: true },
         { text: " secret withheld from " },
         { text: "1", data: true },
-        { text: " run's journals, artifacts and diffs" },
+        { text: " run" },
       ],
     });
     const two = [{ id: "run-1", count: 2 }, { id: "run-2", count: 1 }];
-    expect(syncWithheldLine(true, two)?.text).toBe("3 secrets withheld from 2 runs' journals, artifacts and diffs");
+    expect(syncWithheldLine(true, two)?.text).toBe("3 secrets withheld from 2 runs");
     expect(syncWithheldTitle(two)).toBe(
       "Run run-1: 2 secrets\nRun run-2: 1 secret\nEach is written as [redacted] in what was uploaded. This Mac keeps the original.",
     );
