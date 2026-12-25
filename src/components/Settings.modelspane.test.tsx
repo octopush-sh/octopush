@@ -4,7 +4,7 @@
  * happen through dialogs. The backend contract is unchanged — saving still calls
  * ipc.saveProviders + ipc.saveSettings with the edited catalog.
  */
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor, act, within } from "@testing-library/react";
 import type { ProviderConfig, AppSettings } from "../lib/types";
 
@@ -60,8 +60,14 @@ vi.mock("../lib/ipc", () => ({
 
 // ─── Helpers ──────────────────────────────────────────────────────
 
+// Loading Settings' module graph takes seconds on a busy CI runner. Done once
+// here, under its own timeout, rather than inside the first test's 5 s.
+let Settings: typeof import("./Settings").Settings;
+beforeAll(async () => {
+  ({ Settings } = await import("./Settings"));
+}, 60_000);
+
 async function renderModelsPane() {
-  const { Settings } = await import("./Settings");
   let rendered: ReturnType<typeof render>;
   await act(async () => {
     rendered = render(<Settings open initialTab="models" onClose={vi.fn()} />);

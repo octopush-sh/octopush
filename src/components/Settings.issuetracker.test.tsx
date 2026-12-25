@@ -3,7 +3,7 @@
  * Asserts that the section renders, prefills from ipc.getIssueTrackerConfig,
  * and calls ipc.saveIssueTrackerConfig with user-entered values on save.
  */
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
 import { readable } from "../test-utils/readable";
 
@@ -50,8 +50,14 @@ vi.mock("../stores/issuesStore", () => ({
 
 // ─── Helpers ──────────────────────────────────────────────────────────
 
+// Loading Settings' module graph takes seconds on a busy CI runner. Done once
+// here, under its own timeout, rather than inside the first test's 5 s.
+let Settings: typeof import("./Settings").Settings;
+beforeAll(async () => {
+  ({ Settings } = await import("./Settings"));
+}, 60_000);
+
 async function renderIntegrationsPane(onSaved = vi.fn()) {
-  const { Settings } = await import("./Settings");
   let rendered: ReturnType<typeof render>;
   await act(async () => {
     rendered = render(
