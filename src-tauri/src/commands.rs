@@ -948,66 +948,12 @@ pub async fn list_project_templates() -> AppResult<Vec<crate::project_template::
 
 /// What a project holds, for the dialogs that name it: "Make it a project"
 /// and "Delete from disk…" (#1950).
-#[derive(serde::Serialize, Debug, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectContents {
-    /// Its folder, `~` for home.
-    pub folder: String,
-    /// Its files, ignored ones left out; `None` past [`CONTENTS_CAP`].
-    pub files: Option<usize>,
-    /// Its folder is as its first commit left it: only words so far.
-    pub only_words: bool,
-    /// Conversations with a message in them, and the images sent there.
-    pub conversations: i64,
-    pub images: i64,
-    /// Workspaces beside the main one.
-    pub missions: usize,
-    /// What Talk and crews run in its main workspace is sandboxed.
-    pub sandboxed: bool,
-    /// It is the Sketchbook's hidden folder, a sketch still or not.
-    pub sketchbook: bool,
-}
-
-/// Past this many files the dialogs say "more than".
-const CONTENTS_CAP: usize = 10_000;
-
 #[tauri::command]
-pub async fn project_contents(state: State<'_, AppState>, project_id: String) -> AppResult<ProjectContents> {
+pub async fn project_contents(state: State<'_, AppState>, project_id: String) -> AppResult<crate::project_contents::ProjectContents> {
     let db = std::sync::Arc::clone(&state.db);
-    tokio::task::spawn_blocking(move || project_contents_of(&db, &project_id))
+    tokio::task::spawn_blocking(move || crate::project_contents::read(&db, &project_id))
         .await
         .map_err(|e| AppError::Other(format!("reading the project failed: {e}")))?
-}
-
-pub(crate) fn project_contents_of(db: &parking_lot::Mutex<crate::db::Db>, project_id: &str) -> AppResult<ProjectContents> {
-    let (path, workspaces, sandboxed, (conversations, images)) = {
-        let db = db.lock();
-        let path = db.get_project(project_id)?.ok_or_else(|| AppError::Other(format!("project not found: {project_id}")))?.path;
-        let workspaces = db.list_workspaces(project_id)?;
-        let main = workspaces.iter().find(|w| w.worktree_path.as_deref() == Some(path.as_str()));
-        let mission = main.map(|w| db.active_mission_for_workspace(&w.id)).transpose()?.flatten();
-        let sandboxed = mission.is_some_and(|m| m.exec_isolation == "sandbox");
-        (path, workspaces.len(), sandboxed, db.project_talk_counts(project_id)?)
-    };
-    let (folder, sketchbook) = shown_folder(&path);
-    // The disk is read off the lock.
-    Ok(ProjectContents {
-        folder,
-        files: crate::orchestrator::first_build::project_files(Path::new(&path), CONTENTS_CAP),
-        only_words: crate::orchestrator::first_build::grown_since_genesis(Path::new(&path)).is_none(),
-        conversations,
-        images,
-        missions: workspaces.saturating_sub(1),
-        sandboxed,
-        sketchbook,
-    })
-}
-
-/// A project's folder as a dialog names it, `~` for home, and whether it is
-/// the Sketchbook's.
-pub(crate) fn shown_folder(path: &str) -> (String, bool) {
-    let shown = dirs::home_dir().and_then(|h| Some(format!("~/{}", Path::new(path).strip_prefix(h).ok()?.display())));
-    (shown.unwrap_or_else(|| path.to_string()), path == sketchbook_path())
 }
 
 /// "Make it a project" (#1950): the sketch becomes one where it is
@@ -1952,7 +1898,7 @@ pub async fn get_git_diff(path: String, ignore_whitespace: Option<bool>) -> AppR
 /// Does `worktree_path` resolve to the project root (i.e. the "main" workspace)?
 /// Uses a raw-string fallback when canonicalize fails so a missing/odd path is
 /// never mistaken for a non-root worktree and destructively removed.
-fn is_project_root(project_path: &str, worktree_path: &str) -> bool {
+pub(crate) fn is_project_root(project_path: &str, worktree_path: &str) -> bool {
     let canon = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| std::path::PathBuf::from(p));
     canon(project_path) == canon(worktree_path)
 }
@@ -6253,6 +6199,8 @@ pub async fn delete_project(
         let workspaces = db.list_workspaces(&project_id)?;
         (path, workspaces)
     }; // Lock is released here
+    // A path that can't be looked at stops it here, with nothing deleted yet.
+    std::path::Path::new(&path).try_exists().map_err(|e| AppError::Other(format!("couldn't look at '{path}': {e}")))?;
 
     // Delete all workspaces and their associated worktrees
     for workspace in workspaces {
@@ -6268,13 +6216,8 @@ pub async fn delete_project(
         .await;
     }
 
-    // Delete the project directory from disk
-    let project_path = std::path::Path::new(&path);
-    if project_path.exists() {
-        std::fs::remove_dir_all(project_path).map_err(|e| {
-            AppError::Other(format!("failed to delete project directory '{}': {}", path, e))
-        })?;
-    }
+    // Delete the project directory from disk: what the dialog said goes.
+    crate::project_contents::remove_folder(&path)?;
 
     // Remove from database. Workspaces not listed above (archived ones) and
     // their runs cascade with the project, so refresh the Dock badge too.
@@ -8208,6 +8151,16 @@ pub async fn secret_scan_staged(workspace_path: String) -> AppResult<Option<crat
 #[tauri::command]
 pub async fn secret_scan_text(blocks: Vec<crate::secret_scan::TextBlock>) -> AppResult<Option<crate::secret_scan::ScanPreview>> {
     crate::secret_scan::preview(move || Ok(crate::secret_scan::text_files(blocks))).await
+}
+
+/// Each text with what `secret_scan_text` finds in it replaced (#1950): a
+/// brief made from a conversation is offered to a crew without its secrets.
+#[tauri::command]
+pub async fn secret_redact_text(texts: Vec<String>) -> AppResult<Vec<String>> {
+    let known = crate::secret_scan::known_secrets_from(&crate::settings::load_settings().unwrap_or_default());
+    tokio::task::spawn_blocking(move || texts.iter().map(|t| crate::secret_scan::redact_text(t, &known)).collect())
+        .await
+        .map_err(|e| AppError::Other(format!("taking the secrets out failed: {e}")))
 }
 
 /// "Scan this branch's commits" in Review (#820): the secret guard's rules

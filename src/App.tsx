@@ -76,7 +76,7 @@ import { connectionPrefill } from "./stores/connectionStore";
 import { initCrewNotifications } from "./lib/crewNotifications";
 import { initGenesisRename } from "./lib/genesisRename";
 import { resolveHelperModel } from "./lib/helperModels";
-import { deriveProjectName, type GenesisStart } from "./lib/genesis";
+import type { GenesisStart } from "./lib/genesis";
 import { beginSketchTalk, offerUnsentWords } from "./lib/sketch";
 import { FIRST_BUILD_PIPELINE } from "./lib/firstBuild";
 import { useSyncPrefsStore } from "./stores/syncPrefsStore";
@@ -2280,7 +2280,7 @@ function App() {
       // signed-in CLI on the CLI; a model picked on the connection line
       // replaces every API stage's (the launcher keys both by position).
       const lineup = await connectionPrefill(flagship.pipeline.id, flagship.stages, model);
-      useRunsStore.getState().setLauncherPrefill({ task, pipelineId: flagship.pipeline.id, ...lineup, workspaceId, budgetUsd });
+      useRunsStore.getState().setLauncherPrefill({ task, pipelineId: flagship.pipeline.id, ...lineup, workspaceId, budgetUsd, focus: true });
     }
     setModePerWorkspace((p) => ({ ...p, [workspaceId]: "direct" }));
     // The genesis block only submits once something is connected, so there
@@ -3596,8 +3596,8 @@ function App() {
                 .catch(errorText);
               if (why) pushToast({ level: "error", title: "The crew isn't ready", body: `${name} is a project, and its conversation is in Talk. ${why}` });
             }}
-            onStartFresh={async (idea, brief) => {
-              await handleGenesis(idea, deriveProjectName(idea), "~/Octopush", null, null, { kind: "gated", budgetUsd: null, brief });
+            onStartFresh={async (name, idea, brief) => {
+              await handleGenesis(idea, name, "~/Octopush", null, null, { kind: "gated", budgetUsd: null, brief });
               const { error } = useProjectStore.getState();
               if (error) {
                 useProjectStore.setState({ error: null });

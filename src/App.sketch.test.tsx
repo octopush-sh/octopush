@@ -71,7 +71,7 @@ function backend() {
         made.push(a);
         return add(`p${++n}`, String(a.name), String(a.task ?? ""), !!a.sketch);
       },
-      project_contents: (a: Record<string, unknown>) => ({ folder: `~/Octopush/${projects.find((p) => p.id === a.projectId)?.name}`, files: 3, onlyWords: false, conversations: 1, images: 0, missions: 0, sandboxed: true, sketchbook: false, ...contents }),
+      project_contents: (a: Record<string, unknown>) => ({ folder: `~/Octopush/${projects.find((p) => p.id === a.projectId)?.name}`, place: "here", leadsTo: null, unread: false, files: 3, ignored: [], ignoredMore: 0, history: true, onlyWords: false, conversations: 1, images: 0, missions: 0, missionFolders: [], keptFolders: [], others: [], sandboxed: true, sketchbook: false, ...contents }),
       keep_sketch: (a: Record<string, unknown>) => {
         kept.push(a);
         const project = projects.find((p) => p.id === a.projectId)!;
@@ -250,6 +250,13 @@ describe("Think it through (#1950)", () => {
 describe("Make it a project (#1950)", () => {
   const onRail = (id: string) => within(document.querySelector<HTMLElement>(`[data-rail-project="${id}"]`)!);
 
+  /** Press what waits for the brief to be read for secrets. */
+  async function press(name: string) {
+    const button = await screen.findByRole("button", { name });
+    await waitFor(() => expect(button).not.toHaveAttribute("aria-disabled", "true"));
+    fireEvent.click(button);
+  }
+
   /** A sketch that has been talked in, on screen in Talk. */
   async function talked(id = "idea") {
     const sketch = add(id, "habit-tracker", PROMPT, true);
@@ -267,7 +274,7 @@ describe("Make it a project (#1950)", () => {
     act(() => useChatStore.setState({ streamingThreadsByWs: { "idea-main": ["t-idea"] }, streamingByWs: { "idea-main": true } }));
     expect(onRail("idea").getByText("Sketch")).toBeInTheDocument();
     fireEvent.change(name, { target: { value: "Habits" } });
-    await screen.findByText("Everything stays in this folder: 3 files, their git history and this conversation.");
+    await screen.findByText("Everything stays where it is: 3 files, their git history and this conversation.");
     fireEvent.click(screen.getByRole("button", { name: "Keep it as a project" }));
     await waitFor(() => expect(kept).toEqual([{ projectId: "idea", name: "Habits" }]));
     await settle();
@@ -288,11 +295,13 @@ describe("Make it a project (#1950)", () => {
   it("with only words, stages the crew right there, the conversation as its brief", async () => {
     contents = { files: 0, onlyWords: true };
     await talked();
-    fireEvent.click(await screen.findByRole("button", { name: "Begin step by step" }));
+    await press("Begin step by step");
     await waitFor(() => expect(document.querySelector('[data-tour="mode-direct"]')).toHaveAttribute("aria-selected", "true"));
     await settle();
-    const briefs = [...document.querySelectorAll("textarea")].map((t) => t.value);
-    expect(briefs).toContain(`${PROMPT}\n\nHow the conversation went on:\n\nOctopush: Phone or Mac?`);
+    // The brief takes the keyboard, from its top.
+    const brief = document.activeElement as HTMLTextAreaElement;
+    expect([brief.getAttribute("aria-label"), brief.selectionStart]).toEqual(["The brief", 0]);
+    expect(brief.value).toBe(`${PROMPT}\n\nHow the conversation went on:\n\nOctopush:\n  Phone or Mac?`);
     expect(kept).toHaveLength(1);
     expect(made).toEqual([]);
     expect(useWorkspaceStore.getState().activeId).toBe("idea-main");
@@ -314,9 +323,9 @@ describe("Make it a project (#1950)", () => {
   it("made a project from elsewhere meanwhile, it says so, names nothing and stages nothing", async () => {
     contents = { files: 0, onlyWords: true };
     await talked();
-    const begin = await screen.findByRole("button", { name: "Begin step by step" });
+    await screen.findByRole("button", { name: "Begin step by step" });
     Object.assign(projects[0], { name: "Named elsewhere", sketch: false });
-    fireEvent.click(begin);
+    await press("Begin step by step");
     expect(await screen.findByText("“Named elsewhere” is a project already.")).toBeInTheDocument();
     await waitFor(() => expect(screen.queryByLabelText("Name")).toBeNull());
     expect(onRail("idea").getByText("Named elsewhere")).toBeInTheDocument();
@@ -325,13 +334,13 @@ describe("Make it a project (#1950)", () => {
 
   it("the Sketchbook gives the idea on screen a project of its own, and stays as it is", async () => {
     contents = { folder: "~/.octopush/sketchbook", sandboxed: false, sketchbook: true, conversations: 4 };
-    await talked("book");
-    fireEvent.click(await screen.findByRole("button", { name: "Start fresh from this idea" }));
-    await waitFor(() => expect(made).toEqual([expect.objectContaining({ path: "~/Octopush", name: "habit-tracker-shows-week", task: PROMPT, sketch: false })]));
+    fireEvent.change(await talked("book"), { target: { value: "My week" } });
+    await press("Start fresh from this idea");
+    await waitFor(() => expect(made).toEqual([expect.objectContaining({ path: "~/Octopush", name: "My week", task: PROMPT, sketch: false })]));
     await settle();
     expect(kept).toEqual([]);
     expect(projects[0]).toMatchObject({ id: "book", sketch: true });
-    expect([...document.querySelectorAll("textarea")].map((t) => t.value)).toContain(`${PROMPT}\n\nHow the conversation went on:\n\nOctopush: Phone or Mac?`);
+    expect([...document.querySelectorAll("textarea")].map((t) => t.value)).toContain(`${PROMPT}\n\nHow the conversation went on:\n\nOctopush:\n  Phone or Mac?`);
   }, 30_000);
 
   it("a crew that can't be readied leaves the project kept, and says where its words are", async () => {
@@ -339,7 +348,7 @@ describe("Make it a project (#1950)", () => {
     await talked();
     const { load } = usePipelineStore.getState();
     usePipelineStore.setState({ pipelines: [], load: async () => {} });
-    fireEvent.click(await screen.findByRole("button", { name: "Begin step by step" }));
+    await press("Begin step by step");
     expect(await screen.findByText("The crew isn't ready")).toBeInTheDocument();
     expect(screen.getByText("habit-tracker is a project, and its conversation is in Talk. The crews couldn't be read.")).toBeInTheDocument();
     usePipelineStore.setState({ load });
@@ -351,7 +360,7 @@ describe("Make it a project (#1950)", () => {
     contents = { sandboxed: false, sketchbook: true };
     await talked("book");
     full = "other: No space left on device";
-    fireEvent.click(await screen.findByRole("button", { name: "Start fresh from this idea" }));
+    await press("Start fresh from this idea");
     expect(await within(screen.getByRole("dialog", { name: "Make it a project" })).findByRole("alert")).toHaveTextContent("No space left on device");
     expect(projects).toHaveLength(1);
     expect(screen.getByLabelText("Name")).toBeInTheDocument();

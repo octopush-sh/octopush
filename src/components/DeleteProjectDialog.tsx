@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { ConfirmDialog } from "./ConfirmDialog";
-import { deleteBody } from "../lib/makeProject";
-import { ipc, type ProjectContents } from "../lib/ipc";
+import { deleteLines } from "../lib/makeProject";
+import { errorText } from "../lib/statusReport";
+import { ipc } from "../lib/ipc";
 import type { ProjectInfo } from "../lib/types";
 
 interface Props {
@@ -10,25 +11,34 @@ interface Props {
   onCancel: () => void;
 }
 
-/** "Delete from disk…", asked with the folder it removes and what is in it
- *  (#1950): a project's name can differ from its folder's, and the Sketchbook's
- *  folder is hidden and holds every old idea. */
+/** "Delete from disk…", asked with everything it removes and what it leaves
+ *  (#1950): a project's name can differ from its folder's, its path can be a
+ *  link, its missions are in folders of their own, and another project's files
+ *  may be in the way. It can be confirmed once that is on screen, or once it
+ *  says it couldn't be read, and only with the name typed. */
 export function DeleteProjectDialog({ project, onConfirm, onCancel }: Props) {
-  const [contents, setContents] = useState<ProjectContents | null>(null);
+  const [read, setRead] = useState<{ id: string; lines: string[] } | null>(null);
+  const { id, name, path } = project;
   useEffect(() => {
     let live = true;
-    ipc.projectContents(project.id).then((c) => live && setContents(c)).catch(() => {});
+    const show = (lines: string[]) => live && setRead({ id, lines });
+    ipc.projectContents(id).then(
+      (c) => show(deleteLines(name, c)),
+      (e: unknown) => show([`“${name}” and its folder ${path} go for good, with everything in it.`, `Octopush couldn't read what that is: ${errorText(e)}`, "Nothing goes to the Trash."]),
+    );
     return () => {
       live = false;
     };
-  }, [project.id]);
+  }, [id, name, path]);
+  const lines = read?.id === id ? read.lines : null;
   return (
     <ConfirmDialog
       title={`Delete this ${project.sketch ? "sketch" : "project"} from disk?`}
-      // Until it is read, or when it can't be, the folder is named whole.
-      body={contents ? deleteBody(project.name, contents) : `“${project.name}” and its folder ${project.path} go for good, with everything in it. Nothing goes to the Trash.`}
+      body={lines?.[0] ?? `Reading what “${name}” holds…`}
+      details={lines?.slice(1)}
+      notYet={lines ? null : "Reading what goes with it…"}
       destructiveLabel="Delete it for good"
-      requireInput={project.name}
+      requireInput={name}
       onConfirm={onConfirm}
       onCancel={onCancel}
     />

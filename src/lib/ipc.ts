@@ -2095,6 +2095,9 @@ export const ipc = {
    *  `file` is the block's `label`; its line counts from `firstLine`. */
   secretScanText: (blocks: { label: string; text: string; firstLine?: number; wholeFile?: boolean }[]) =>
     invoke<SecretPreview | null>("secret_scan_text", { blocks }),
+  /** Each text with every secret `secretScanText` finds in it written
+   *  `[redacted]` (#1950). */
+  secretRedactText: (texts: string[]) => invoke<string[]>("secret_redact_text", { texts }),
 
   getStagedDiff: (path: string) => invoke<string>("get_staged_diff", { path }),
   amendCommit: (workspacePath: string, message: string, allowFindings?: string, trailers?: string[]) =>
@@ -2898,8 +2901,20 @@ export interface ActiveConnection {
 export interface ProjectContents {
   /** Its folder, `~` for home. */
   folder: string;
-  /** Its files, ignored ones left out; null past 10,000. */
+  /** At its path now: its folder, a link (a delete removes only the link), or
+   *  nothing. */
+  place: "here" | "link" | "gone";
+  /** Where a link leads. */
+  leadsTo: string | null;
+  /** Some of the folder can't be read, so nothing in it is counted. */
+  unread: boolean;
+  /** Its files, what git ignores left out; null past 10,000. */
   files: number | null;
+  /** The first things git ignores there (`.env`, `data/`), and how many more. */
+  ignored: string[];
+  ignoredMore: number;
+  /** Its git history is in the folder too. */
+  history: boolean;
   /** Nothing was made in it since its first commit. */
   onlyWords: boolean;
   /** Conversations with a message in them, and the images sent there. */
@@ -2907,6 +2922,12 @@ export interface ProjectContents {
   images: number;
   /** Workspaces beside the main one. */
   missions: number;
+  /** The missions' folders outside the project's: the ones Octopush made go
+   *  with it, the ones it only opened stay. */
+  missionFolders: string[];
+  keptFolders: string[];
+  /** Other projects in Octopush with files in the folder, by name. */
+  others: string[];
   /** What Talk and crews run in its main workspace is sandboxed. */
   sandboxed: boolean;
   /** It is the Sketchbook's hidden folder. */

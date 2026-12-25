@@ -210,13 +210,14 @@ impl Db {
     /// Run `f` in one savepoint (#1318): what it writes is kept only when it
     /// returns `Ok`, and on an error all of it is rolled back. Nests inside a
     /// transaction or another savepoint; `f` must not begin a transaction of
-    /// its own.
+    /// its own. The error is the first one: on a full disk SQLite may have
+    /// rolled everything back by itself, and the rollback here then fails
+    /// because there is nothing left to roll back.
     pub fn in_savepoint<T>(&self, f: impl FnOnce(&Db) -> AppResult<T>) -> AppResult<T> {
         self.conn.execute_batch("SAVEPOINT in_savepoint")?;
-        let result = f(self);
-        match &result {
-            Ok(_) => self.conn.execute_batch("RELEASE in_savepoint")?,
-            Err(_) => self.conn.execute_batch("ROLLBACK TO in_savepoint; RELEASE in_savepoint")?,
+        let result = f(self).and_then(|kept| Ok(self.conn.execute_batch("RELEASE in_savepoint").map(|()| kept)?));
+        if result.is_err() {
+            let _ = self.conn.execute_batch("ROLLBACK TO in_savepoint; RELEASE in_savepoint");
         }
         result
     }
@@ -2979,6 +2980,18 @@ impl Db {
             params![id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?)
+    }
+
+    /// Every folder of every other project, closed ones too: its own and its
+    /// missions', each with the project's name.
+    pub fn other_projects_folders(&self, id: &str) -> AppResult<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT name, path FROM projects WHERE id != ?1
+             UNION SELECT p.name, w.worktree_path FROM workspaces w JOIN projects p ON p.id = w.project_id
+             WHERE p.id != ?1 AND w.worktree_path IS NOT NULL ORDER BY 1",
+        )?;
+        let rows = stmt.query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     /// Every project's folder, closed ones too.

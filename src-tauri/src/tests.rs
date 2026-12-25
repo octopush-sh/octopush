@@ -21234,6 +21234,13 @@ mod mission_tests {
         // It nests.
         db.in_savepoint(|db| db.in_savepoint(|db| db.insert_project("p3", "R", "/tmp/octo-sp-3"))).unwrap();
         assert!(db.get_project("p3").unwrap().is_some());
+        // On a full disk SQLite rolls back by itself: the disk is what it says.
+        let pages: i64 = db.conn_ref().query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+        db.conn_ref().query_row(&format!("PRAGMA max_page_count = {pages}"), [], |_| Ok(())).unwrap();
+        let full = db.in_savepoint(|db| db.insert_project("p4", &"x".repeat(1 << 20), "/tmp/octo-sp-4")).unwrap_err().to_string();
+        assert!(full.contains("full"), "{full}");
+        db.conn_ref().query_row("PRAGMA max_page_count = 100000", [], |_| Ok(())).unwrap();
+        db.in_savepoint(|db| db.insert_project("p4", "S", "/tmp/octo-sp-4")).unwrap();
     }
 
     #[test]
@@ -21476,7 +21483,7 @@ mod mission_tests {
         let db = Mutex::new(Db::open(file.path()).unwrap());
         let sketch = sketch_at(&db, tmp.path(), "habit-tracker", "Track my daily habits").unwrap();
         let folder = std::path::Path::new(&sketch.path);
-        let words = crate::commands::project_contents_of(&db, &sketch.id).unwrap();
+        let words = crate::project_contents::read(&db, &sketch.id).unwrap();
         assert_eq!((words.only_words, words.files, words.conversations, words.sandboxed, words.sketchbook), (true, Some(0), 0, true, false));
 
         let main = db.lock().list_workspaces(&sketch.id).unwrap().remove(0);
@@ -21498,8 +21505,9 @@ mod mission_tests {
             let refs: Vec<String> = repo.references().unwrap().map(|r| r.unwrap()).map(|r| format!("{:?} {:?}", r.name().ok(), r.target())).collect();
             (names_in(folder), std::fs::read_to_string(folder.join("index.html")).unwrap(), refs)
         };
-        let contents = crate::commands::project_contents_of(&db, &sketch.id).unwrap();
+        let contents = crate::project_contents::read(&db, &sketch.id).unwrap();
         assert_eq!((contents.only_words, contents.files, contents.conversations, contents.images, contents.missions), (false, Some(2), 1, 2, 0), "an ignored file isn't counted, but it is something made there");
+        assert_eq!((contents.ignored, contents.history, contents.unread), (vec!["dist".to_string()], true, false));
 
         let (before, disk) = (KEPT_TABLES.map(|t| rows_of(&db.lock(), t)), on_disk());
         let kept = db.lock().keep_sketch(&sketch.id, " Habits ").unwrap();
@@ -21514,6 +21522,55 @@ mod mission_tests {
         let again = db.lock().keep_sketch(&sketch.id, "Other").err().unwrap().to_string();
         assert!(again.contains("\u{201c}Habits\u{201d} is a project already."), "{again}");
         assert_eq!(db.lock().get_project(&sketch.id).unwrap().unwrap().name, "Habits");
+    }
+
+    /// What a delete takes is said before it is asked for (#1950): the
+    /// missions' folders by where they are and who made them, and every other
+    /// project with files in the way.
+    #[test]
+    fn a_projects_contents_say_what_a_delete_takes() {
+        let (file, tmp) = (NamedTempFile::new().unwrap(), tempfile::tempdir().unwrap());
+        let db = Mutex::new(Db::open(file.path()).unwrap());
+        let sketch = sketch_at(&db, tmp.path(), "habit-tracker", "x").unwrap();
+        let folder = std::path::Path::new(&sketch.path);
+        let at = |path: &str| {
+            let path = tmp.path().join(path);
+            std::fs::create_dir_all(&path).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let link = |to: &std::path::Path, name: &str| {
+            std::os::unix::fs::symlink(to, tmp.path().join(name)).unwrap();
+            tmp.path().join(name).to_string_lossy().into_owned()
+        };
+        let (made, opened, inner) = (at(".octopus-worktrees/week"), at("opened"), at("habit-tracker/inner"));
+        {
+            let db = db.lock();
+            for (id, path, managed) in [("made", &made, true), ("opened", &opened, false), ("inner", &inner, true), ("moved", &format!("{made}-moved"), true)] {
+                db.insert_workspace_managed(id, &sketch.id, id, "", id, Some(path), "", None, managed, managed).unwrap();
+            }
+            db.insert_project("shop", "Shop", &at("habit-tracker/shop")).unwrap();
+            db.insert_project("again", "Again", &link(folder, "again")).unwrap();
+            db.insert_project("beside", "Beside", &at("habit-tracker-2")).unwrap();
+            db.insert_workspace_managed("theirs", "beside", "theirs", "", "x", Some(&at("habit-tracker/theirs")), "", None, false, false).unwrap();
+            db.insert_project("apart", "Apart", &at("apart")).unwrap();
+            db.insert_project("all", "All", &tmp.path().to_string_lossy()).unwrap();
+            db.close_project("shop").unwrap();
+        }
+        let read = |id: &str| crate::project_contents::read(&db, id).unwrap();
+        let here = read(&sketch.id);
+        assert_eq!((here.place, here.missions), (crate::project_contents::Place::Here, 4));
+        assert_eq!((here.mission_folders, here.kept_folders), (vec![made.clone()], vec![opened]), "one inside goes with the folder; one that is gone isn't said");
+        assert_eq!(here.others, ["Again", "All", "Beside", "Shop"], "inside it, at it through a link, around it, and a mission's of one apart");
+
+        // Through a link, only the link goes, and nothing behind it.
+        let linked = read("again");
+        assert_eq!((linked.place, linked.others.len(), linked.unread), (crate::project_contents::Place::Link, 0, false));
+        assert_eq!(linked.leads_to.map(std::path::PathBuf::from), std::fs::canonicalize(folder).ok());
+
+        crate::project_contents::remove_folder(&sketch.path).unwrap();
+        let gone = read(&sketch.id);
+        assert_eq!((gone.place, gone.files, gone.history, gone.only_words, gone.others.len()), (crate::project_contents::Place::Gone, None, false, false, 0));
+        assert_eq!(gone.mission_folders, [made], "it still goes");
     }
 
     #[test]
@@ -21540,14 +21597,16 @@ mod mission_tests {
         crate::commands::insert_new_project(&db.lock(), "book", "Sketchbook", &book, None).unwrap();
         let main = db.lock().list_workspaces("book").unwrap().remove(0);
         assert_eq!(db.lock().active_mission_for_workspace(&main.id).unwrap().unwrap().exec_isolation, "none");
+        // The dialog is told so. Its folder isn't read here: it is the user's.
+        assert!(!crate::project_contents::kept_by_octopush(&db.lock(), "book").unwrap().sandboxed);
         let before = KEPT_TABLES.map(|t| rows_of(&db.lock(), t));
         let kept = db.lock().keep_sketch("book", "Ideas").unwrap();
         assert_eq!((kept.path.as_str(), kept.sketch), (book.as_str(), false));
         assert_eq!(KEPT_TABLES.map(|t| rows_of(&db.lock(), t)), before);
         // Still known by its folder, for the delete dialog; one inside it isn't.
-        assert_eq!(crate::commands::shown_folder(&book), ("~/.octopush/sketchbook".to_string(), true));
-        assert_eq!(crate::commands::shown_folder(&format!("{book}/app")), ("~/.octopush/sketchbook/app".to_string(), false));
-        assert_eq!(crate::commands::shown_folder("/Volumes/disk/app"), ("/Volumes/disk/app".to_string(), false));
+        assert_eq!(crate::project_contents::shown_folder(&book), ("~/.octopush/sketchbook".to_string(), true));
+        assert_eq!(crate::project_contents::shown_folder(&format!("{book}/app")), ("~/.octopush/sketchbook/app".to_string(), false));
+        assert_eq!(crate::project_contents::shown_folder("/Volumes/disk/app"), ("/Volumes/disk/app".to_string(), false));
         drop(db);
         assert!(!Db::open(file.path()).unwrap().get_project("book").unwrap().unwrap().sketch, "it stays a project");
     }
@@ -28627,6 +28686,42 @@ mod secret_guard_tests {
         assert!(scan_one(".env", &[&url]).len() == 1 || !url.starts_with("http"));
         let http = format!("AUTH_URL=https://user:{pw}@host/x");
         assert_eq!(scan_one(".env", &[&http]).len(), 1);
+    }
+
+    /// A brief is offered to a crew without what the scan finds in it (#1950):
+    /// the value wherever it is written, a private key whole, and nothing else.
+    #[test]
+    fn a_redacted_text_has_nothing_left_to_find() {
+        let (gh, pw, aws) = (format!("ghp_{}", rnd(3, 36, B62)), rnd(50, 32, B62), rnd(7, 40, B62));
+        let (mine, body) = (format!("team-gateway-{}", "Zq81".repeat(5)), rnd(9, 64, B62));
+        let known = [KnownSecret::new("your gateway key", mine.clone())];
+        let id = format!("AKIA{}", rnd(41, 16, UPPER));
+        let text = [
+            "A page that lists my repos".to_string(),
+            format!("  Use {gh} for it."),
+            format!("  password = \"{pw}\""),
+            format!("  Then log in with {pw} and tell me."),
+            format!("  the gateway takes {mine}"),
+            format!("  {id}"),
+            format!("  aws_secret_access_key = {aws}"),
+            "  key: -----BEGIN RSA PRIVATE KEY-----".into(),
+            format!("  {body}"),
+            "  q83vEjRW==".into(),
+            "  -----END RSA PRIVATE KEY----- and that is all".into(),
+            "  TOKEN counts are in tokens.ts".into(),
+        ]
+        .join("\n");
+        let clean = redact_text(&text, &known);
+        assert_eq!(clean.split('\n').collect::<Vec<_>>(), [
+            "A page that lists my repos", "  Use [redacted] for it.", "  password = \"[redacted]\"", "  Then log in with [redacted] and tell me.",
+            "  the gateway takes [redacted]", "  [redacted]", "  aws_secret_access_key = [redacted]", "  key: [redacted] and that is all",
+            "  TOKEN counts are in tokens.ts",
+        ]);
+        assert_eq!(redact_text(&clean, &known), clean);
+        // A key cut short goes as far as it reads as one.
+        let cut = format!("see\n-----BEGIN PRIVATE KEY-----\n{body}\nabc\n\n(The rest is in Talk.)");
+        assert_eq!(redact_text(&cut, &[]), "see\n[redacted]\n\n(The rest is in Talk.)");
+        assert_eq!(redact_text("nothing here\n\n", &known), "nothing here\n\n");
     }
 
     #[test]
