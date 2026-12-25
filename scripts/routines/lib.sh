@@ -40,10 +40,12 @@ RUN_LINE_JQ='if . == null then "none" else
 # not parked for approval, superseded or skipped. The only place that picks it,
 # so a status, a wait and a re-run are never about two different runs: the
 # release PR's head, for one, has a newer run parked as "action_required".
-# With a branch, only the runs on it count.
-ci_run_for() { # <repo> <sha> [branch]
+# With a branch, only the runs on it count; with a run id, only the runs after
+# it (GitHub's ids only go up).
+ci_run_for() { # <repo> <sha> [branch] [after run id]
   local on=""
   [[ -z "${3:-}" ]] || on=' and .head_branch == "'"$3"'"'
+  [[ -z "${4:-}" ]] || on="$on and .id > $4"
   gh api "repos/$1/actions/runs?head_sha=$2&per_page=50" --jq '
     [.workflow_runs[] | select(.name == "CI"'"$on"')
       | select(.status != "waiting")
@@ -58,25 +60,29 @@ ci_status_for() { # <repo> <sha>
   echo "${run%% *}"
 }
 
+# Jobs that test nothing (a jq test on their name): macos-turn waits for a macOS
+# runner to be free, rerun-starved asks for a re-run. However one ended, it is
+# never why a run failed (gh.mjs HELPER_JOBS is the same list).
+HELPER_JOB='IN("macos-turn", "rerun-starved")'
+
 # What a failed attempt of a run was. "starved": every job that didn't succeed
 # or skip was cancelled before any step ran (GitHub's "job was not acquired by
-# Runner" when macOS capacity runs out). Else "failure": a job that hit its
-# timeout is also "cancelled", but it ran steps, so that is a real result.
-# ci.yml's macos-turn only waits for a macOS runner to be free and tests nothing:
-# however it ended it is never the failure, and a run that lost nothing else is
-# "starved" too, so not green either (gh.mjs starvedRun has the same rule).
+# Runner" when macOS capacity runs out). "failure": one of them has a result. A
+# job that hit its timeout is also "cancelled", but it ran steps, so it has one.
+# A run that lost only helper jobs is "starved" too: not red, and not green
+# either (gh.mjs starvedRun has the same rule).
 # It reads that attempt's own jobs, which a re-run landing meanwhile doesn't
 # change (the run's latest jobs would then be the new attempt's, still queued).
-# Non-zero, with nothing printed, when that can't be read or a job hasn't
-# settled yet: that means "look again", never "failure".
+# Non-zero, with nothing printed, when that can't be read or doesn't say yet why
+# the run failed (an empty list, a job that hasn't settled): that means "look
+# again", never "failure".
 failed_attempt() { # <repo> <run id> <attempt>
   local was
   was="$(gh api "repos/$1/actions/runs/$2/attempts/$3/jobs?per_page=100" --jq '
     [.jobs[] | select((.conclusion // "") | IN("success", "skipped") | not)] as $bad
-    | if any($bad[]; .name != "macos-turn" and .conclusion != null and (.conclusion != "cancelled" or ((.steps // []) | length) > 0)) then "failure"
-      elif any($bad[]; .conclusion == null) then "unsettled"
-      elif ($bad | length) > 0 then "starved"
-      else "failure" end' </dev/null)" || return 1
+    | if any($bad[]; (.name | '"$HELPER_JOB"' | not) and .conclusion != null and (.conclusion != "cancelled" or ((.steps // []) | length) > 0)) then "failure"
+      elif ($bad | length) > 0 and all($bad[]; .conclusion != null) then "starved"
+      else "look again" end' </dev/null)" || return 1
   [[ "$was" == starved || "$was" == failure ]] || return 1
   echo "$was"
 }
@@ -85,7 +91,7 @@ failed_attempt() { # <repo> <run id> <attempt>
 # line, with one more state, "starved", for a failure that is only lost runners.
 # Everything is about the one run and attempt it names, so act on those two.
 # Non-zero when GitHub can't be read: look again.
-ci_verdict_for() { # <repo> <sha> [branch]
+ci_verdict_for() { # <repo> <sha> [branch] [after run id]
   local run
   run="$(ci_run_for "$@")" || return 1
   run_verdict "$1" "$run"
@@ -126,27 +132,27 @@ release_starved_run() { # <repo>
 # their re-runs interleave.
 STARVED_MAX_ATTEMPTS="${OCTOPUSH_STARVED_MAX_ATTEMPTS:-8}"
 
-# Did GitHub itself say it found no runner for every job of an attempt that
-# didn't pass or skip? 0 yes, 1 no, 2 unreadable, 3 no, though each of those jobs
-# ran no step and was cancelled after about the 15 minutes GitHub looks for a
-# runner: its words may have changed. The job's check run says why it was
+# Did GitHub itself say it found no runner for every job a starved attempt lost?
+# 0 yes, 1 no, 2 unreadable, 3 no, though each of those jobs ran no step and was
+# cancelled after about the 15 minutes GitHub looks for a runner: its words may
+# have changed. Helper jobs don't count, and an attempt that lost nothing else is
+# a yes: nothing that tests anything failed. The job's check run says why it was
 # cancelled, as an annotation of level "failure" (recorded in
 # scripts/rerun-starved.fixtures.json):
 #   no runner          The job was not acquired by Runner of type hosted even after multiple attempts
 #   a newer run        Canceling since a higher priority waiting request for ci-refs/… exists
 #   cancelled by hand  The run was canceled by @…
 #   its timeout        The job has exceeded the maximum execution time of …
-# What macos-turn says counts only when the run lost nothing else.
 run_lost_its_runners() { # <repo> <run id> <attempt>
-  local jobs job waited said other=0 alike=1
+  local jobs job helper waited said other=0 alike=1
   jobs="$(gh api "repos/$1/actions/runs/$2/attempts/$3/jobs?per_page=100" --jq '
     [.jobs[] | select((.conclusion // "") | IN("success", "skipped") | not)]
-    | ([.[] | select(.name != "macos-turn")] | select(length > 0)) // . | .[]
+    | ([.[] | select(.name | '"$HELPER_JOB"' | not)] | select(length > 0)) // . | .[]
     | (try ((.completed_at | fromdateiso8601) - (.created_at | fromdateiso8601)) catch 0) as $s
-    | "\(.id) \(((.steps // []) | length) == 0 and $s >= 600 and $s <= 1200)"' </dev/null)" || return 2
-  [[ -n "$jobs" ]] || return 1
-  while read -r job waited; do
-    [[ "$job" =~ ^[0-9]+$ ]] || return 2
+    | "\(.id) \(.name | '"$HELPER_JOB"') \(((.steps // []) | length) == 0 and $s >= 600 and $s <= 1200)"' </dev/null)" || return 2
+  while read -r job helper waited; do
+    [[ "$job" =~ ^[0-9]+$ ]] || return 2   # an empty list too
+    [[ "$helper" != true ]] || return 0    # listed only when nothing else was lost
     said="$(gh api "repos/$1/check-runs/$job/annotations" --jq '
       [.[] | select(.annotation_level == "failure") | .message // ""]
       | length > 0 and all(.[]; startswith("The job was not acquired by Runner"))' </dev/null)" || return 2

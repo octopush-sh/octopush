@@ -41,6 +41,12 @@ jobs:
     # re-checks everything anyway; this just avoids empty runs).
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    permissions:             # the workflow's, and one more for this job alone
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write
+      checks: read           # why GitHub cancelled a CI job (rerun-starved.sh)
     outputs:
       # For the chain job: the PRs this run looked at, as number:head pairs.
       looked: ${{ steps.queue.outputs.looked }}

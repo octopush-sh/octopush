@@ -23,7 +23,7 @@
 // Never fatal: missing CI context must not stop a build. On any API error it
 // prints UNAVAILABLE and exits 0 (diagnostics go to stderr, never into the
 // prompt).
-import { ghForRepo, ALL_REPOS, EPIKU_REPO, NON_VERDICT, TURN_JOB, markPrivate, quietErrors, quietMessage } from "./gh.mjs";
+import { ghForRepo, ALL_REPOS, EPIKU_REPO, NON_VERDICT, HELPER_JOBS, markPrivate, quietErrors, quietMessage } from "./gh.mjs";
 import { fence, SECRET_PATTERNS, secretValues } from "./social.mjs";
 
 export const UNAVAILABLE = "(CI checks unavailable)";
@@ -236,7 +236,7 @@ export function ciFailureList(gh, repo, sha, { secrets = secretValues() } = {}) 
   let jobs = 0;
   for (const run of runs) {
     const failed = (gh.get(`repos/${repo}/actions/runs/${run.id}/jobs?filter=latest&per_page=100`)?.jobs ?? [])
-      .filter((j) => FAILED.includes(j.conclusion) && j.name !== TURN_JOB);
+      .filter((j) => FAILED.includes(j.conclusion) && !HELPER_JOBS.includes(j.name));
     if (!failed.length) { out.push({ workflow: clean(run.name), job: null, conclusion: run.conclusion }); continue; }
     for (const job of failed) {
       if (jobs++ >= MAX_JOBS) { out.push({ more: true }); return out; }

@@ -599,11 +599,15 @@ test("workflows (app): the review no longer starts the builder unguarded; agent 
   const review = code(wf("nightly-review.yml"));
   assert.doesNotMatch(review, /nightly-build\.yml\/dispatches|Keep the builder going/, "the builder is started only by the chain job, guarded");
   assert.equal((review.match(/jobs\.mjs" --repo "\$OCTOPUSH_ROUTINE_REPO" check|jobs\.mjs check/g) ?? []).length, 1, "one builder check, in the chain job");
-  // The app lane's jobs that run agents, publish and merge keep the workflow-wide permissions they had; only the chain job sets its own.
-  for (const f of LANE_WORKFLOWS[APP_REPO]) {
-    const t = code(wf(f));
-    assert.match(t, /\npermissions:\n  contents: write[^\n]*\n  pull-requests: write[^\n]*\n  issues: write[^\n]*\n  actions: write[^\n]*\n\n/, `${f}: the workflow's own permissions, unchanged`);
-    assert.equal((t.match(/\n    permissions:\n/g) ?? []).length, 1, `${f}: only the chain job narrows them`);
+  // The app lane's jobs that run agents, publish and merge keep the workflow-wide permissions they had. Only the two that
+  // re-run starved CI (rerun-starved.sh) also read checks; the builder's workflow has no other job but the chain, so it says it once.
+  const had = { contents: "write", "pull-requests": "write", issues: "write", actions: "write" };
+  const block = (perms) => `\npermissions:\n${Object.entries(perms).map(([k, v]) => `  ${k}: ${v}\n`).join("")}\n`;
+  for (const [f, all, own] of [["nightly-build.yml", { ...had, checks: "read" }, { build: null }], ["nightly-review.yml", had, { review: { ...had, checks: "read" }, merge: null }]]) {
+    const t = code(wf(f)).replace(/[ \t]+#[^\n]*$/gm, "");
+    assert.ok(t.includes(block(all)), `${f}: the workflow's own permissions`);
+    for (const [name, perms] of Object.entries(own)) assert.deepEqual(permsOf(job(t, name)), perms, `${f}: the ${name} job's`);
+    assert.equal((t.match(/\n    permissions:\n/g) ?? []).length, f === "nightly-build.yml" ? 1 : 2, `${f}: no other job but the chain sets its own`);
   }
   // ci.yml (kept): a green, dispatched CI on an agent branch starts the review; a red one on main starts the builder.
   // They dispatch directly, outside chain.mjs: GitHub's concurrency group keeps them from running two reviews at once.
