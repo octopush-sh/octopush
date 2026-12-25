@@ -17,9 +17,9 @@ interface Props {
   /** Prompt genesis: describe what to build → a project is born + a crew is
    *  staged. `name` is the (editable) derived slug. */
   onGenesis: (prompt: string, name: string, model: string | null, template: TemplateChoice | null, start: GenesisStart) => void;
-  /** "Think it through first": open the Sketchbook and start a Talk thread with
-   *  the prompt — no build yet. */
-  onSketch: (prompt: string) => void;
+  /** "Think it through": a sketch, a project of its own by this name whose
+   *  Talk opens with the prompt (#1950). No build yet. */
+  onSketch: (prompt: string, name: string) => void;
 }
 
 export function WelcomeScreen({ onNewProject, onGenesis, onSketch }: Props) {

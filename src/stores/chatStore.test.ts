@@ -731,6 +731,19 @@ describe("chatStore — conversation threads (P5)", () => {
     expect(useChatStore.getState().getThreads("ws-1")).toHaveLength(1);
   });
 
+  it("a send that lands while the canvas loads a new workspace uses the one conversation it makes (#1950)", async () => {
+    let list!: (threads: never[]) => void;
+    (ipc.listChatThreads as ReturnType<typeof vi.fn>).mockReturnValueOnce(new Promise((r) => (list = r)));
+    const onRefused = vi.fn();
+    const canvas = useChatStore.getState().loadHistory("ws-1");
+    const sent = useChatStore.getState().send("ws-1", "/tmp", "a habit tracker", undefined, { onRefused });
+    list([]);
+    await Promise.all([canvas, sent]);
+    expect(ipc.createChatThread).toHaveBeenCalledTimes(1);
+    expect(ipc.sendChatMessage).toHaveBeenCalledWith(expect.objectContaining({ threadId: "t1", userMessage: "a habit tracker" }));
+    expect(onRefused).not.toHaveBeenCalled();
+  });
+
   it("newThread prepends, activates, and clears the view", async () => {
     useChatStore.setState({
       messagesByWs: { "ws-1": [{ id: 9 } as never] },

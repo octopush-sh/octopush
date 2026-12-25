@@ -976,7 +976,7 @@ function syncApprovalAttention(workspaceId: string, cards: PendingApproval[]): v
 export const useChatStore = create<ChatState>((set, get) => {
   // Guards loadHistory against concurrent double-creation of a default thread
   // (rapid workspace switches / mount races). Mirrors the terminal-init guard.
-  const loadingHistory = new Set<string>();
+  const loadingHistory = new Map<string, Promise<void>>();
 
   // One load sequence per workspace, shared by loadHistory and selectThread:
   // only the newest load may fill the view, and only while its thread is
@@ -1663,12 +1663,13 @@ export const useChatStore = create<ChatState>((set, get) => {
       return buildTimeline(msgs);
     },
 
-    loadHistory: async (workspaceId) => {
+    loadHistory: (workspaceId) => {
       // In-flight guard: two concurrent calls would each see zero threads and
-      // both create a default. The loser simply skips (the winner populates).
-      if (loadingHistory.has(workspaceId)) return;
-      loadingHistory.add(workspaceId);
-      try {
+      // both create a default. The second waits for the first, so a send that
+      // lands while the canvas loads finds the thread it made (#1950).
+      const running = loadingHistory.get(workspaceId);
+      if (running) return running;
+      const load = (async () => {
         // Ensure the workspace has at least one thread, pick the active one
         // (keeping a valid prior selection), then load that thread's messages.
         let threads = await ipc.listChatThreads(workspaceId);
@@ -1690,9 +1691,9 @@ export const useChatStore = create<ChatState>((set, get) => {
         applyLoad(workspaceId, activeId, load, messages as ChatMessage[]);
         void rehydrateCaps(workspaceId, activeId);
         void rehydrateApprovals(workspaceId, activeId);
-      } finally {
-        loadingHistory.delete(workspaceId);
-      }
+      })().finally(() => loadingHistory.delete(workspaceId));
+      loadingHistory.set(workspaceId, load);
+      return load;
     },
 
     send: async (workspaceId, workspacePath, content, systemPrompt, sendOpts) => {

@@ -567,6 +567,9 @@ pub struct ProjectInfo {
     pub tint: Option<String>,
     /// The project-scope rail group this project sits in, if any.
     pub group_id: Option<String>,
+    /// "Think it through" made it, and it isn't a project yet
+    /// (`db::reads_as_sketch`, #1950).
+    pub sketch: bool,
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -617,7 +620,7 @@ pub async fn open_project(state: State<'_, AppState>, path: String) -> AppResult
     crate::git_ops::ensure_initial_commit(&path_buf)?;
 
     let db = state.db.lock();
-    if let Some((id, name, p)) = db.get_project_by_path(&path)? {
+    let id = if let Some((id, _, p)) = db.get_project_by_path(&path)? {
         // Opening a project always un-closes it (clears closed_at) and bumps
         // last_opened — this is the welcome-screen path back for a closed
         // sole project, when the rail's "Recently closed" drawer isn't visible.
@@ -625,15 +628,7 @@ pub async fn open_project(state: State<'_, AppState>, path: String) -> AppResult
         // Heal projects opened by older Octopush versions that didn't auto-
         // create a main workspace.
         ensure_main_workspace(&db, &id, &p, None)?;
-        // Carry the saved Jira project key (if any) so the frontend that
-        // builds its project map from this return value doesn't silently
-        // zero out a previously-configured mapping.
-        let existing = db.get_project(&id)?;
-        let jira_project_key = existing.as_ref().and_then(|p| p.jira_project_key.clone());
-        let pinned = existing.as_ref().map(|p| p.pinned).unwrap_or(false);
-        let tint = existing.as_ref().and_then(|p| p.tint.clone());
-        let group_id = existing.as_ref().and_then(|p| p.group_id.clone());
-        Ok(ProjectInfo { id, name, path: p, jira_project_key, pinned, tint, group_id })
+        id
     } else {
         let id = uuid::Uuid::new_v4().to_string();
         let name = std::path::Path::new(&path).file_name()
@@ -641,41 +636,11 @@ pub async fn open_project(state: State<'_, AppState>, path: String) -> AppResult
             .unwrap_or_else(|| path.clone());
         db.insert_project(&id, &name, &path)?;
         ensure_main_workspace(&db, &id, &path, None)?;
-        Ok(ProjectInfo { id, name, path, jira_project_key: None, pinned: false, tint: None, group_id: None })
-    }
-}
-
-/// Find-or-create the canonical **Sketchbook** — a real git project at
-/// `~/.octopush/sketchbook` ([`sketchbook_path`]) where "think it through first" missions live as TALK
-/// threads (genesis G5). A normal project in every respect (so sketches are
-/// versioned for free and there is NO special "design mission" surface) — it's
-/// just singleton + named, unlike `create_project` which suffixes collisions.
-#[tauri::command]
-pub async fn ensure_sketchbook(state: State<'_, AppState>) -> AppResult<ProjectInfo> {
-    let path = sketchbook_path();
-    let path_buf = std::path::PathBuf::from(&path);
-    if !path_buf.exists() || !crate::git_ops::is_git_repo(&path_buf) {
-        std::fs::create_dir_all(&path_buf)?;
-        crate::git_ops::init_repo(&path_buf)?;
-    }
-    crate::git_ops::ensure_initial_commit(&path_buf)?;
-
-    let db = state.db.lock();
-    if let Some((id, _name, p)) = db.get_project_by_path(&path)? {
-        db.reopen_project(&id)?;
-        ensure_main_workspace(&db, &id, &p, None)?;
-        let existing = db.get_project(&id)?;
-        let jira_project_key = existing.as_ref().and_then(|p| p.jira_project_key.clone());
-        let pinned = existing.as_ref().map(|p| p.pinned).unwrap_or(false);
-        let tint = existing.as_ref().and_then(|p| p.tint.clone());
-        let group_id = existing.as_ref().and_then(|p| p.group_id.clone());
-        Ok(ProjectInfo { id, name: "Sketchbook".into(), path: p, jira_project_key, pinned, tint, group_id })
-    } else {
-        let id = uuid::Uuid::new_v4().to_string();
-        db.insert_project(&id, "Sketchbook", &path)?;
-        ensure_main_workspace(&db, &id, &path, None)?;
-        Ok(ProjectInfo { id, name: "Sketchbook".into(), path, jira_project_key: None, pinned: false, tint: None, group_id: None })
-    }
+        id
+    };
+    // The row as stored: its Jira key, tint, group and sketch mark come back
+    // with it, so the frontend's project map never zeroes one out.
+    db.get_project(&id)?.ok_or_else(|| AppError::Other(format!("no project at '{path}'")))
 }
 
 /// What a recent project's kept recipe opens as (#1321): the workspace that
@@ -706,7 +671,7 @@ const RECENT_RECIPE_PROBES: usize = 5;
 #[tauri::command]
 pub async fn list_recent_projects(state: State<'_, AppState>) -> AppResult<Vec<RecentProject>> {
     let rows = state.db.lock().list_projects()?;
-    let infos: Vec<ProjectInfo> = rows.into_iter().map(|(id, name, path, _, jira_project_key, pinned, tint, group_id)| ProjectInfo { id, name, path, jira_project_key, pinned, tint, group_id }).collect();
+    let infos: Vec<ProjectInfo> = rows.into_iter().map(project_info).collect();
     // For the first few: the first workspace of each that keeps a recipe the
     // user chose here, with its confirmation and when it was chosen.
     let mut probes: Vec<Option<(String, std::path::PathBuf, String, Option<u64>)>> = Vec::new();
@@ -743,18 +708,11 @@ pub async fn list_recent_projects(state: State<'_, AppState>) -> AppResult<Vec<R
 #[tauri::command]
 pub async fn list_closed_projects(state: State<'_, AppState>) -> AppResult<Vec<ProjectInfo>> {
     let rows = state.db.lock().list_closed_projects()?;
-    Ok(rows
-        .into_iter()
-        .map(|(id, name, path, _, jira_project_key, pinned, tint, group_id)| ProjectInfo {
-            id,
-            name,
-            path,
-            jira_project_key,
-            pinned,
-            tint,
-            group_id,
-        })
-        .collect())
+    Ok(rows.into_iter().map(project_info).collect())
+}
+
+fn project_info((id, name, path, _, jira_project_key, pinned, tint, group_id, sketch): crate::db::ProjectListRow) -> ProjectInfo {
+    ProjectInfo { id, name, path, jira_project_key, pinned, tint, group_id, sketch }
 }
 
 #[tauri::command]
@@ -816,7 +774,7 @@ fn ensure_main_workspace(
 /// outside it the failure is legible and the sandbox is a one-click toggle
 /// in the launcher.
 pub(crate) fn insert_new_project(db: &crate::db::Db, id: &str, name: &str, path: &str, task: Option<&str>) -> AppResult<()> {
-    insert_new_project_from(db, id, name, path, task, None)
+    insert_new_project_from(db, id, name, path, task, None, false)
 }
 
 /// [`insert_new_project`], and for a project made from a template (#1320)
@@ -824,6 +782,9 @@ pub(crate) fn insert_new_project(db: &crate::db::Db, id: &str, name: &str, path:
 /// recipe and the mission's title), in the same savepoint: a template's
 /// project is a prompt-born one, so it is sandboxed or not stored at all.
 /// Its genesis marker is the template's name and the subject.
+///
+/// A `sketch` (#1950) is a prompt-born project too, sandboxed the same way:
+/// its first message is the task, and its mark is stored with the rest.
 pub(crate) fn insert_new_project_from(
     db: &crate::db::Db,
     id: &str,
@@ -831,9 +792,13 @@ pub(crate) fn insert_new_project_from(
     path: &str,
     task: Option<&str>,
     plan: Option<&crate::project_template::Plan>,
+    sketch: bool,
 ) -> AppResult<()> {
     db.in_savepoint(|db| {
         db.insert_project(id, name, path)?;
+        if sketch {
+            db.mark_project_sketch(id)?;
+        }
         ensure_main_workspace(db, id, path, task)?;
         if let Some(t) = task.map(str::trim).filter(|t| !t.is_empty()) {
             crate::orchestrator::boundary::sandbox_genesis_project(db, id)?;
@@ -853,6 +818,7 @@ pub(crate) fn insert_new_project_from(
 /// Mac, fails with nothing made: its brief becomes the task, its seed
 /// files go in before the baseline commit, and its recipe is kept outside
 /// the repo for the report (`project_template::record`), never as chosen.
+/// With `sketch` (#1950) it is the folder of one "Think it through".
 #[tauri::command]
 pub async fn create_project(
     state: State<'_, AppState>,
@@ -860,6 +826,7 @@ pub async fn create_project(
     name: String,
     task: Option<String>,
     template: Option<crate::project_template::TemplateChoice>,
+    sketch: Option<bool>,
 ) -> AppResult<ProjectInfo> {
     let plan = match template {
         Some(choice) => Some(
@@ -870,7 +837,7 @@ pub async fn create_project(
         ),
         None => None,
     };
-    create_project_at(&state.db, &path, &name, task, plan.as_ref())
+    create_project_at(&state.db, &path, &name, task, plan.as_ref(), sketch.unwrap_or(false))
 }
 
 /// [`create_project`]'s work, after its template is resolved.
@@ -880,12 +847,17 @@ pub(crate) fn create_project_at(
     name: &str,
     task: Option<String>,
     plan: Option<&crate::project_template::Plan>,
+    sketch: bool,
 ) -> AppResult<ProjectInfo> {
     // A template's brief is the task; the frontend never sends one.
     let task = match plan {
         Some(plan) => Some(plan.brief.clone()),
         None => task,
     };
+    // Only a project born from words is sandboxed, and a sketch always is.
+    if sketch && task.as_deref().is_none_or(|t| t.trim().is_empty()) {
+        return Err(AppError::Other("A sketch starts from what you want to think through.".into()));
+    }
     let path = expand_tilde(path);
     let base = std::path::Path::new(&path);
     // The location must be an absolute path. An editable field feeds this, and an
@@ -901,40 +873,75 @@ pub(crate) fn create_project_at(
     // Never `git init` over someone else's non-empty directory: if the target
     // exists with content, pick a free `<name>-2`, `-3`, … (an empty dir is
     // adopted). Prompt genesis derives the name from a prompt, so collisions are
-    // real (two "task tracker" ideas → two projects, not one clobbered).
-    let (full_path, name) = resolve_free_project_dir(base, name)?;
-    // Whether this call makes the folder, so a genesis that fails closed
-    // below removes only a folder it made.
+    // real (two "task tracker" ideas → two projects, not one clobbered). A
+    // folder a project of Octopush's still names counts as taken though it is
+    // gone from the disk: its row would refuse this one.
+    let known = |p: &std::path::Path| db.lock().get_project_by_path(&p.to_string_lossy()).is_ok_and(|row| row.is_some());
+    let (full_path, name) = resolve_free_project_dir(base, name, known)?;
+    // Whether this call makes the folder, so one that fails takes back only
+    // what it made.
     let made_folder = std::fs::symlink_metadata(&full_path).is_err();
-    std::fs::create_dir_all(&full_path)?;
-    crate::git_ops::init_repo(&full_path)?;
-    // A template's seed files (the data script's sample data) are part of
-    // the baseline. When one can't be written, nothing is kept.
-    if let Some(plan) = plan {
-        if let Err(e) = seed_baseline(&full_path, &plan.files) {
-            if made_folder {
-                let _ = std::fs::remove_dir_all(&full_path);
-            }
-            return Err(e);
-        }
-    }
-    // Commit a baseline so the default branch has a tree (otherwise the main
-    // workspace we create below would also be empty).
-    crate::git_ops::ensure_initial_commit(&full_path)?;
     let id = uuid::Uuid::new_v4().to_string();
     let full_path_str = full_path.to_string_lossy().to_string();
-    let db = db.lock();
-    // One savepoint for every row (#1318), a template's included: a
-    // prompt-born project that can't be sandboxed is never stored, and the
-    // folder this call made goes too.
-    if let Err(e) = insert_new_project_from(&db, &id, &name, &full_path_str, task.as_deref(), plan) {
-        drop(db);
-        if made_folder {
-            let _ = std::fs::remove_dir_all(&full_path);
+    let seeds = plan.map_or(&[][..], |p| p.files.as_slice());
+    let make = || -> AppResult<()> {
+        std::fs::create_dir_all(&full_path).map_err(|e| AppError::Other(format!("Couldn't make the folder {full_path_str}: {e}")))?;
+        crate::git_ops::init_repo(&full_path)?;
+        // A template's seed files (the data script's sample data) are part of
+        // the baseline.
+        if !seeds.is_empty() {
+            seed_baseline(&full_path, seeds)?;
         }
+        // Commit a baseline so the default branch has a tree (otherwise the
+        // main workspace we create below would also be empty).
+        crate::git_ops::ensure_initial_commit(&full_path)?;
+        // One savepoint for every row (#1318), a template's included: a
+        // prompt-born project that can't be sandboxed is never stored.
+        insert_new_project_from(&db.lock(), &id, &name, &full_path_str, task.as_deref(), plan, sketch)
+    };
+    // When any of it fails (a full disk, a folder that can't be written, a
+    // row refused), nothing is kept.
+    if let Err(e) = make() {
+        take_back_project_dir(&full_path, seeds, made_folder);
         return Err(e);
     }
-    Ok(ProjectInfo { id, name, path: full_path_str, jira_project_key: None, pinned: false, tint: None, group_id: None })
+    Ok(ProjectInfo { id, name, path: full_path_str, jira_project_key: None, pinned: false, tint: None, group_id: None, sketch })
+}
+
+/// Undo what a creation that failed left in the folder at `path`: its `.git`
+/// and `seeds`, then the folder itself when the creation made it
+/// (`made_folder`; otherwise it was empty). With anything else in it, or a
+/// seed changed since (one a full disk cut short isn't), someone is using the
+/// folder and nothing is touched. No recursive delete reaches past `.git`, so
+/// a file saved there meanwhile stays.
+pub(crate) fn take_back_project_dir(path: &std::path::Path, seeds: &[crate::project_template::SeedFile], made_folder: bool) {
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    let mut open = vec![path.to_path_buf()];
+    while let Some(dir) = open.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { return };
+        for entry in entries {
+            let Ok(entry) = entry else { return };
+            let at = entry.path();
+            match entry.file_type() {
+                Ok(_) if at == path.join(".git") => {}
+                Ok(t) if t.is_dir() => open.push(at),
+                Ok(t) if t.is_file() && seeds.iter().any(|s| at == path.join(&s.path) && std::fs::read(&at).is_ok_and(|b| s.content.as_bytes().starts_with(&b))) => {
+                    files.push(at);
+                }
+                _ => return,
+            }
+        }
+        dirs.push(dir);
+    }
+    let _ = std::fs::remove_dir_all(path.join(".git"));
+    for file in files {
+        let _ = std::fs::remove_file(file);
+    }
+    // Deepest first: a folder is listed before what is in it.
+    for dir in dirs.iter().rev().filter(|d| made_folder || d.as_path() != path) {
+        let _ = std::fs::remove_dir(dir);
+    }
 }
 
 /// Write a template's seed `files` into the new repository at `path` and
@@ -958,11 +965,9 @@ pub async fn list_project_templates() -> AppResult<Vec<crate::project_template::
         .map_err(|e| AppError::Other(format!("checking the templates failed: {e}")))
 }
 
-/// The canonical Sketchbook path (expanded, no side effect — does NOT provision
-/// it). The frontend compares a project's path against this to know whether it's
-/// the Sketchbook, exactly (a substring check would false-match a project opened
-/// from a subfolder inside it) and OS-correctly (the backend owns the separator).
-#[tauri::command]
+/// Where the Sketchbook is: the one project every sketch shared before each
+/// got its own (#1950). `db::reads_as_sketch` compares a project's path with
+/// it exactly (a project opened from a folder inside it is not the Sketchbook).
 pub fn sketchbook_path() -> String {
     expand_tilde(&format!("~/{}", crate::secret_places::SKETCHBOOK))
 }
@@ -985,9 +990,11 @@ pub async fn claim_genesis_rename(
 /// Resolve a free project directory under `base` for `name`, suffixing `-2`,
 /// `-3`, … only when the target exists AND is non-empty. Returns the chosen path
 /// and the (possibly suffixed) name. An empty existing dir is reused as-is.
+/// A path `known` names is never free.
 pub(crate) fn resolve_free_project_dir(
     base: &std::path::Path,
     name: &str,
+    known: impl Fn(&std::path::Path) -> bool,
 ) -> AppResult<(std::path::PathBuf, String)> {
     // The name must be ONE safe path component. An editable field feeds this, so
     // an absolute path, a `..`, a separator, or an empty string would escape the
@@ -1005,6 +1012,9 @@ pub(crate) fn resolve_free_project_dir(
         )));
     }
     let is_free = |p: &std::path::Path| -> bool {
+        if known(p) {
+            return false;
+        }
         match std::fs::read_dir(p) {
             Ok(mut entries) => entries.next().is_none(), // exists + empty → adopt
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => true, // doesn't exist → create
@@ -5812,6 +5822,7 @@ pub async fn clone_project(
         pinned: false,
         tint: None,
         group_id: None,
+        sketch: false,
     })
 }
 

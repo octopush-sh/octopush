@@ -156,14 +156,14 @@ describe("WelcomeScreen — prompt genesis", () => {
     expect(screen.getByPlaceholderText("/path/to/project")).toBeInTheDocument();
   });
 
-  it("'Think it through' opens the Sketchbook with the typed prompt", async () => {
+  it("'Think it through' starts a sketch from the typed prompt and its name", async () => {
     const onSketch = vi.fn();
     render(<WelcomeScreen onNewProject={vi.fn()} onGenesis={vi.fn()} onSketch={onSketch} />);
     await waitFor(() => expect(useConnectionStore.getState().ready).toBe(true));
     fireEvent.click(screen.getByRole("radio", { name: "Think it through" }));
     fireEvent.change(screen.getByLabelText("What do you want to think through"), { target: { value: "a habit tracker idea" } });
     fireEvent.click(screen.getByRole("button", { name: "Think it through" }));
-    await waitFor(() => expect(onSketch).toHaveBeenCalledWith("a habit tracker idea"));
+    await waitFor(() => expect(onSketch).toHaveBeenCalledWith("a habit tracker idea", "habit-tracker-idea"));
   });
 });
 

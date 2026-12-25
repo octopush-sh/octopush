@@ -73,8 +73,8 @@ interface Props {
   collapsed: boolean;
   /** Opens the Logbook Room (⌘⇧L) from the mission foot. */
   onOpenLogbook?: () => void;
-  /** Promote a Sketchbook thread to a real project — only wired when the active
-   *  project IS the Sketchbook, so the CTA is hidden everywhere else. */
+  /** Start a project from this sketch's first message. Only wired while the
+   *  active project is a sketch, so the CTA is hidden everywhere else. */
   onMakeProject?: () => void;
 }
 
@@ -198,15 +198,13 @@ export function Companion({
             />
             {/* It starts a project: the ceremonial casting, one per surface. */}
             {onMakeProject && (
-              <div className="px-3.5 pb-[22px]">
-                <Button
-                  variant="ceremonial"
-                  onClick={onMakeProject}
-                  title="Turn this sketch into a real project — a crew builds it from here"
-                  className="w-full"
-                >
+              <div data-tour="talk-make-project" className="px-3.5 pb-[22px]">
+                <Button variant="ceremonial" onClick={onMakeProject} className="w-full">
                   Make it a project
                 </Button>
+                <p className="m-0 mt-2 text-[11px] leading-[1.45] text-octo-mute">
+                  A new project starts from this conversation's first message. The sketch and its files stay here.
+                </p>
               </div>
             )}
           </div>

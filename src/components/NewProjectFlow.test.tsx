@@ -154,6 +154,20 @@ describe("NewProjectFlow — Step I (type selection)", () => {
     expect(cloneCard).not.toBeDisabled();
   });
 
+  it("a sketch from the wizard goes where its Location says (#1950)", async () => {
+    const onSketch = vi.fn();
+    render(<NewProjectFlow onBack={vi.fn()} onGenesis={vi.fn()} onSketch={onSketch} />);
+    fireEvent.click(screen.getByText("From a prompt"));
+    fireEvent.click(await screen.findByRole("radio", { name: "Think it through" }));
+    fireEvent.change(screen.getByLabelText("What do you want to think through"), { target: { value: "a habit tracker" } });
+    const start = () => fireEvent.click(screen.getByRole("button", { name: "Think it through" }));
+    start();
+    await waitFor(() => expect(onSketch).toHaveBeenLastCalledWith("a habit tracker", "habit-tracker", "~/Octopush"));
+    fireEvent.change(screen.getByPlaceholderText("~/Octopush"), { target: { value: " ~/Ideas " } });
+    start();
+    await waitFor(() => expect(onSketch).toHaveBeenLastCalledWith("a habit tracker", "habit-tracker", "~/Ideas"));
+  });
+
   it("the 'From a prompt' card is selectable and opens the genesis step", async () => {
     render_flow();
     const genesisCard = screen.getByRole("radio", { name: /from a prompt/i });

@@ -557,6 +557,9 @@ impl Db {
         // the Epiku project it reads, NULL = the one in Settings.
         add_column_if_missing(&self.conn, "ALTER TABLE projects ADD COLUMN issue_tracker TEXT")?;
         add_column_if_missing(&self.conn, "ALTER TABLE projects ADD COLUMN epiku_project TEXT")?;
+        // A sketch, "Think it through"'s project (#1950): 1 = a sketch, 0 = made
+        // a project, NULL = every row before this (`reads_as_sketch`).
+        add_column_if_missing(&self.conn, "ALTER TABLE projects ADD COLUMN sketch INTEGER")?;
         add_column_if_missing(
             &self.conn,
             "ALTER TABLE workspaces ADD COLUMN linked_issue_key TEXT",
@@ -2913,34 +2916,43 @@ impl Db {
         Ok(())
     }
 
+    /// Mark a project as a sketch (#1950).
+    pub fn mark_project_sketch(&self, id: &str) -> AppResult<()> {
+        let n = self.conn.execute("UPDATE projects SET sketch = 1 WHERE id = ?1", params![id])?;
+        if n == 0 {
+            return Err(crate::error::AppError::Other(format!("no project with id '{id}'")));
+        }
+        Ok(())
+    }
+
     pub fn list_projects(
         &self,
     ) -> AppResult<Vec<ProjectListRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, path, last_opened, jira_project_key, pinned, tint, group_id FROM projects \
+            "SELECT id, name, path, last_opened, jira_project_key, pinned, tint, group_id, sketch FROM projects \
              WHERE closed_at IS NULL \
              ORDER BY pinned DESC, sort_order IS NULL, sort_order ASC, created_at ASC",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get::<_, i64>(5)? != 0, r.get(6)?, r.get(7)?))
-        })?;
+        let rows = stmt.query_map([], row_to_project_list)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     pub fn get_project(&self, project_id: &str) -> AppResult<Option<crate::commands::ProjectInfo>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, path, jira_project_key, pinned, tint, group_id FROM projects WHERE id = ?1",
+            "SELECT id, name, path, jira_project_key, pinned, tint, group_id, sketch FROM projects WHERE id = ?1",
         )?;
         let row = stmt
             .query_row(params![project_id], |r| {
+                let path: String = r.get(2)?;
                 Ok(crate::commands::ProjectInfo {
                     id: r.get(0)?,
                     name: r.get(1)?,
-                    path: r.get(2)?,
                     jira_project_key: r.get(3)?,
                     pinned: r.get::<_, i64>(4)? != 0,
                     tint: r.get(5)?,
                     group_id: r.get(6)?,
+                    sketch: reads_as_sketch(r.get(7)?, &path),
+                    path,
                 })
             })
             .optional()?;
@@ -3233,12 +3245,10 @@ impl Db {
         &self,
     ) -> AppResult<Vec<ProjectListRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, path, last_opened, jira_project_key, pinned, tint, group_id FROM projects \
+            "SELECT id, name, path, last_opened, jira_project_key, pinned, tint, group_id, sketch FROM projects \
              WHERE closed_at IS NOT NULL ORDER BY closed_at DESC LIMIT 10",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get::<_, i64>(5)? != 0, r.get(6)?, r.get(7)?))
-        })?;
+        let rows = stmt.query_map([], row_to_project_list)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
@@ -10752,9 +10762,26 @@ pub struct WorkspaceRow {
 }
 
 /// One `list_projects` / `list_closed_projects` row: id, name, path,
-/// last_opened, jira_project_key, pinned, tint, group_id.
+/// last_opened, jira_project_key, pinned, tint, group_id, whether it is a
+/// sketch.
 pub type ProjectListRow =
-    (String, String, String, String, Option<String>, bool, Option<String>, Option<String>);
+    (String, String, String, String, Option<String>, bool, Option<String>, Option<String>, bool);
+
+fn row_to_project_list(r: &rusqlite::Row) -> rusqlite::Result<ProjectListRow> {
+    let path: String = r.get(2)?;
+    let sketch = reads_as_sketch(r.get(8)?, &path);
+    Ok((r.get(0)?, r.get(1)?, path, r.get(3)?, r.get(4)?, r.get::<_, i64>(5)? != 0, r.get(6)?, r.get(7)?, sketch))
+}
+
+/// Whether a project whose `projects.sketch` is `mark` is a sketch (#1950).
+/// Every row from before the mark is an ordinary project, except the
+/// Sketchbook that every sketch shared, known by its exact path.
+pub(crate) fn reads_as_sketch(mark: Option<i64>, path: &str) -> bool {
+    match mark {
+        Some(mark) => mark == 1,
+        None => path == crate::commands::sketchbook_path(),
+    }
+}
 
 /// The tints a rail group may carry: the monogram tints of
 /// `src/lib/monogram.ts` (`TINT_NAMES`), in the same order.

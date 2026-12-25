@@ -76,6 +76,7 @@ import { initCrewNotifications } from "./lib/crewNotifications";
 import { initGenesisRename } from "./lib/genesisRename";
 import { resolveHelperModel } from "./lib/helperModels";
 import { deriveProjectName, type GenesisStart } from "./lib/genesis";
+import { beginSketchTalk, offerUnsentWords } from "./lib/sketch";
 import { FIRST_BUILD_PIPELINE } from "./lib/firstBuild";
 import { useSyncPrefsStore } from "./stores/syncPrefsStore";
 import { runSyncBackfill } from "./lib/syncBackfill";
@@ -465,12 +466,6 @@ function App() {
   }, []);
   const [missionControlOpen, setMissionControlOpen] = useState(false);
   const [logbookOpen, setLogbookOpen] = useState(false);
-  // The canonical Sketchbook path (fetched once) — an EXACT project-path match
-  // detects the Sketchbook without false-positiving a project opened inside it.
-  const [sketchbookPath, setSketchbookPath] = useState<string | null>(null);
-  useEffect(() => {
-    void ipc.sketchbookPath().then(setSketchbookPath).catch(() => {});
-  }, []);
   const [showPalette, setShowPalette] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
   const [searchMode, setSearchMode] = useState<"files" | "text">("files");
@@ -2273,10 +2268,18 @@ function App() {
     // other's crew staging (they share projectStore.error).
     if (genesisInFlight.current) return;
     genesisInFlight.current = true;
+    const sketch = start.kind === "talk";
     try {
+    if (sketch) {
+      // A sketch is a real Talk turn: it needs an API key or a local model. The
+      // genesis block checks first and says so in place (the prompt stays in
+      // the textarea); this only keeps a stray call from making a folder.
+      await ensureDetected();
+      if (!apiCapable(useConnectionStore.getState().active)) return;
+    }
     // With a template (#1320) only its id and the user's words go: the
     // backend writes the brief, which becomes the main workspace's task.
-    await useProjectStore.getState().create(location, name, template ? null : promptText, template);
+    await useProjectStore.getState().create(location, name, template ? null : promptText, template, sketch);
     const proj = useProjectStore.getState().current;
     if (!proj || useProjectStore.getState().error) return; // Welcome shows the error; no navigation.
     // Read workspaces fresh — the project effect also loads them, but the direct
@@ -2284,6 +2287,13 @@ function App() {
     const wss = await ipc.listWorkspaces(proj.id);
     const main = wss[0];
     if (!main) return;
+    if (sketch) {
+      selectWorkspace(main.id);
+      setModePerWorkspace((p) => ({ ...p, [main.id]: "talk" }));
+      // Not awaited: the turn may run for long, and the next idea needn't wait.
+      beginSketchTalk(main.id, main.worktreePath || proj.path, promptText);
+      return;
+    }
     // Builtins exist regardless of any provider key, so resolve the flagship
     // either way and stage it — the prompt is the brief, and the workspace-scoped
     // prefill survives even the detour to Settings when no key is configured.
@@ -2341,60 +2351,41 @@ function App() {
     } finally {
       genesisInFlight.current = false;
     }
-  }, []);
-
-  // Genesis "think it through first": open the Sketchbook (a real scratch git
-  // project, auto-provisioned) and start a fresh Talk thread with the prompt as
-  // the first message — no build, no repo of your own yet. This is the path that
-  // subsumes "design missions": you think in a scratch project's Talk, and
-  // promote to a real project when ready (both genesis doors stay available).
-  const sketchInFlight = useRef(false);
-  const handleSketch = useCallback(async (promptText: string) => {
-    if (sketchInFlight.current) return;
-    // A sketch is a real Talk turn: it needs an API key or a local model. The
-    // genesis block checks first and says so in place (the prompt stays in the
-    // textarea); this guard only keeps a stray call from opening the Sketchbook.
-    await ensureDetected();
-    if (!apiCapable(useConnectionStore.getState().active)) return;
-    sketchInFlight.current = true;
-    useProjectStore.setState({ loading: true }); // disables the genesis block meanwhile
-    try {
-      const sketchbook = await ipc.ensureSketchbook();
-      useProjectStore.setState({ current: sketchbook, loading: false });
-      const wss = await ipc.listWorkspaces(sketchbook.id);
-      const main = wss[0];
-      if (!main) return;
-      const wsPath = main.worktreePath || sketchbook.path;
-      // Create the fresh thread BEFORE mounting the Talk canvas: ChatCanvas's
-      // mount-time loadHistory keeps a valid prior active thread, so it preserves
-      // this one instead of racing to pick threads[0] (which would strand it).
-      await useChatStore.getState().newThread(main.id);
-      selectWorkspace(main.id);
-      setModePerWorkspace((p) => ({ ...p, [main.id]: "talk" }));
-      // Refused before it ran (a budget cap that is really reached): the
-      // prompt waits in the Composer beside the line that names the cap.
-      await useChatStore.getState().send(main.id, wsPath, promptText, undefined, {
-        onRefused: () => useChatStore.getState().seedComposer(main.id, promptText),
-      });
-    } catch (e) {
-      pushToast({ level: "error", title: "Couldn't open the Sketchbook", body: errorText(e) });
-    } finally {
-      useProjectStore.setState({ loading: false });
-      sketchInFlight.current = false;
-    }
   }, [selectWorkspace]);
 
-  // "Make it a project" — promote a Sketchbook thread to a real genesis project,
-  // carrying the sketch's opening prompt (the first user message) as the brief.
-  // The anti-task-manager frontier: a sketch either becomes execution or stays a
-  // document. (What else to copy — the sketch's notes — is a deliberate later
-  // refinement; the seed prompt is enough to start.)
+  // "Think it through" (#1950): the idea gets its own project, a sketch made
+  // the way genesis makes one, and its Talk opens with the prompt.
+  const handleSketch = useCallback(
+    (promptText: string, name: string, location = "~/Octopush") => {
+      handleGenesis(promptText, name, location, null, null, { kind: "talk" }).catch((e) =>
+        pushToast({ level: "error", title: "Couldn't open the sketch", body: errorText(e) }),
+      );
+    },
+    [handleGenesis],
+  );
+
+  // A sketch whose words never became a message (the app closed right after
+  // the press) opens on Talk with them in the composer, unsent.
+  const sketchMain = activeProject?.sketch && activeWorkspace?.worktreePath === activeProject.path ? activeWorkspace : null;
+  useEffect(() => {
+    if (!sketchMain || genesisInFlight.current) return;
+    const { id } = sketchMain;
+    offerUnsentWords(sketchMain)
+      .then((waiting) => {
+        if (waiting) setModePerWorkspace((p) => ({ ...p, [id]: "talk" }));
+      })
+      .catch(() => {});
+  }, [sketchMain?.id]);
+
+  // "Make it a project": start a genesis project from the sketch's opening
+  // prompt (the first user message). The sketch, its files and its
+  // conversation stay where they are, and the button says so.
   const handleMakeProject = useCallback(async () => {
     if (!activeWorkspaceId) return;
     const firstUserSeed = () =>
       useChatStore.getState().getMessages(activeWorkspaceId).find((m) => m.role === "user")?.content.trim();
     let seed = firstUserSeed();
-    // Reached from the Rail (not handleSketch), history may not be loaded yet —
+    // Reached from the Rail, history may not be loaded yet —
     // load it before concluding there's nothing to build.
     if (!seed) {
       await useChatStore.getState().loadHistory(activeWorkspaceId);
@@ -2602,9 +2593,9 @@ function App() {
     // just created this session). We deliberately do NOT hoist the active
     // project to the top — selecting a workspace must never reorder the rail,
     // and newly added projects stay at the end.
-    const byId: Record<string, { name: string; tint: string | null; groupId: string | null; pinned: boolean }> = {};
+    const byId: Record<string, { name: string; tint: string | null; groupId: string | null; pinned: boolean; sketch: boolean }> = {};
     recentProjects.forEach((p) => {
-      byId[p.id] = { name: p.name, tint: p.tint, groupId: p.groupId ?? null, pinned: p.pinned };
+      byId[p.id] = { name: p.name, tint: p.tint, groupId: p.groupId ?? null, pinned: p.pinned, sketch: !!p.sketch };
     });
     if (project) {
       // Membership is read from the listed row when there is one: the list is
@@ -2615,10 +2606,11 @@ function App() {
         tint: project.tint,
         groupId: listed ? listed.groupId : (project.groupId ?? null),
         pinned: listed ? listed.pinned : project.pinned,
+        sketch: listed ? listed.sketch : !!project.sketch,
       };
     }
 
-    const ordered: { id: string; name: string; tint?: string; groupId: string | null; pinned: boolean }[] = [];
+    const ordered: { id: string; name: string; tint?: string; groupId: string | null; pinned: boolean; sketch: boolean }[] = [];
     const seen = new Set<string>();
     const pushProject = (id: string, fallbackName: string) => {
       if (seen.has(id)) return;
@@ -2631,6 +2623,7 @@ function App() {
         tint: backend?.tint ?? custom?.tint,
         groupId: backend?.groupId ?? null,
         pinned: backend?.pinned ?? false,
+        sketch: backend?.sketch ?? false,
       });
     };
     recentProjects.forEach((p) => pushProject(p.id, p.name));
@@ -2648,6 +2641,7 @@ function App() {
       tint: p.tint,
       groupId: p.groupId,
       pinned: p.pinned,
+      sketch: p.sketch,
       jiraProjectKey: jiraKeyById[p.id] ?? null,
       workspaces: workspacesByProjectId[p.id] || [],
     }));
@@ -3180,9 +3174,7 @@ function App() {
             onOpenReview={() => setMode("review")}
             collapsed={companionFold.collapsed}
             onOpenLogbook={() => setLogbookOpen(true)}
-            onMakeProject={
-              sketchbookPath && activeProject?.path === sketchbookPath ? handleMakeProject : undefined
-            }
+            onMakeProject={activeProject?.sketch ? handleMakeProject : undefined}
         />
           </ErrorBoundary>
       </CompanionDock>
