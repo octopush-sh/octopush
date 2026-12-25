@@ -208,6 +208,45 @@ fn stop_during_the_first_attempt_ends_a_stage_with_a_policy_as_one_without() {
     }
 }
 
+/// `claude` answers, for $2.10, with a subagent of its running in the background.
+const ANSWERS_AND_WAITS: &str = r#"
+event() { printf '%s\n' "$1"; }
+event '{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m1","role":"assistant","model":"claude-haiku-4-5","content":[{"type":"tool_use","id":"a","name":"Agent","input":{"run_in_background":true}}],"usage":{"input_tokens":1000,"output_tokens":100}}}'
+event '{"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","tool_use_id":"a","content":"Running."}]}}'
+event '{"type":"result","subtype":"success","is_error":false,"result":"Two bugs found.","session_id":"sess-1","total_cost_usd":2.1,"usage":{"input_tokens":1,"output_tokens":7}}'
+"#;
+
+#[test]
+fn stop_while_a_stage_waits_for_its_background_work_keeps_what_it_answered() {
+    let c = crew(&[stage("implement", BASE, "cli", &[])], &[&format!("{ANSWERS_AND_WAITS}\nexec sleep 60"), "ok"], false);
+    // The wait says so when it starts, which is when Stop is pressed.
+    assert_eq!(c.drive_stopped_on("waiting for the background work it left running"), RunStatus::Paused);
+    assert_eq!(c.left(0), failed(STOPPED));
+    let s = c.stage(0);
+    assert_eq!((s.cost_usd, s.output_tokens, s.session_id.as_deref()), (2.1, 7, Some("sess-1")));
+    assert!(s.artifact.as_deref().is_some_and(|a| a.contains("Two bugs found.")), "{:?}", s.artifact);
+    // Its answer can be accepted as it is.
+    assert_eq!(c.decide(0, CheckpointAction::Approve), RunStatus::Completed);
+    assert!(c.stage(0).artifact.is_some_and(|a| a.contains("Two bugs found.")));
+    assert_eq!((c.starts().len(), c.run_cost()), (1, 2.1));
+}
+
+#[test]
+fn a_stage_whose_background_work_claude_code_stopped_hands_on_every_answer_and_says_so() {
+    let ceiling = "echo 'Background tasks still running 10m after the last turn (subagent \"tests\"); stopping them.' >&2";
+    let cut = "Stopped while background work was still running: this answer came before its results.";
+    for (stderr, note) in [(ceiling, true), ("", false)] {
+        let script = format!("{ANSWERS_AND_WAITS}\nevent '{{\"type\":\"assistant\",\"message\":{{\"id\":\"m2\",\"content\":[]}}}}'\nok 'Still waiting.'\n{stderr}");
+        let c = crew(&[stage("implement", BASE, "cli", &[])], &[&script], false);
+        assert_eq!(c.on(c.orch.run_to_pause(&c.run)).unwrap(), RunStatus::Completed);
+        let artifact: serde_json::Value = serde_json::from_str(&c.stage(0).artifact.unwrap()).unwrap();
+        let answers = "Two bugs found.\n\nStill waiting.";
+        let whole = if note { format!("{answers}\n\n{cut}") } else { answers.to_string() };
+        assert_eq!(artifact["text"], whole);
+        assert_eq!((c.stage(0).cost_usd, c.journal(0).contains(cut)), (2.1, note));
+    }
+}
+
 #[test]
 fn stop_between_two_attempts_starts_no_second_one() {
     for detached in [false, true] {

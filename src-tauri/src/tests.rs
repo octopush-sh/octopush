@@ -16064,6 +16064,7 @@ wait
             command_idle: Duration::from_secs(20),
             cap: Duration::from_secs(60),
             settle: Duration::from_millis(200),
+            background: Duration::from_secs(5),
             retry_watchdog: false,
             stream_idle: None,
         };
@@ -18942,6 +18943,7 @@ mod live_tests {
             command_idle: Duration::from_secs(20),
             cap: Duration::from_secs(60),
             settle: Duration::from_millis(150),
+            background: Duration::from_secs(5),
             retry_watchdog: false,
             stream_idle: None,
         };
@@ -27147,6 +27149,270 @@ mod crew_tests {
     }
 }
 
+/// A Claude stage that answers while work it started runs in the background
+/// (#1820). The events are the 2.1.353 fixture's; see its README for what is
+/// assumed.
+#[cfg(test)]
+mod background_wait_tests {
+    use crate::orchestrator::cli_runner::{
+        background_cut_line, ceiling_stopped_work, joined_result_line, parse_cli_result, read_stream, with_background_cut,
+        BackgroundWatch, CliDialect, LongWait, ReadEnd, ReadLimits,
+    };
+    use crate::orchestrator::types::{ArtifactKind, ReviewVerdict, StageStatus};
+    use serde_json::{json, Value};
+    use std::time::{Duration, Instant};
+    use tokio::io::AsyncWriteExt;
+
+    /// A stage's limits in short, in their order: settle, idle, background.
+    const LIMITS: ReadLimits = ReadLimits {
+        settle: Duration::from_millis(150),
+        idle: Duration::from_millis(800),
+        command_idle: Duration::from_millis(800),
+        background: Duration::from_millis(3000),
+        cap: Duration::from_secs(20),
+        retry_watchdog: false,
+        stream_idle: None,
+    };
+
+    enum Step {
+        Line(Value),
+        Pause(u64),
+        Exit,
+    }
+    use Step::{Exit, Line, Pause};
+
+    fn launch(id: &str, input: Value) -> Step {
+        tool_use(id, "Agent", input)
+    }
+    fn tool_use(id: &str, name: &str, input: Value) -> Step {
+        Line(json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": format!("m_{id}"), "content": [
+            {"type": "tool_use", "id": id, "name": name, "input": input}]}}))
+    }
+    fn returned(id: &str, is_error: bool) -> Step {
+        Line(json!({"type": "user", "parent_tool_use_id": null, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": id, "is_error": is_error, "content": "…"}]}}))
+    }
+    fn started(id: &str, task_type: &str) -> Step {
+        Line(json!({"type": "system", "subtype": "task_started", "task_id": format!("t_{id}"), "tool_use_id": id, "task_type": task_type}))
+    }
+    fn reported(id: &str, status: &str) -> Step {
+        Line(json!({"type": "system", "subtype": "task_notification", "task_id": format!("t_{id}"), "status": status}))
+    }
+    fn says(text: &str) -> Step {
+        Line(json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": "m", "content": [{"type": "text", "text": text}]}}))
+    }
+    fn answers(text: &str) -> Step {
+        Line(json!({"type": "result", "subtype": "success", "is_error": false, "result": text, "total_cost_usd": 0.01}))
+    }
+    fn in_background(id: &str) -> Vec<Step> {
+        vec![launch(id, json!({"run_in_background": true})), started(id, "local_agent"), returned(id, false)]
+    }
+
+    /// Reads a CLI that does `steps`, then stays open unless it exits.
+    async fn read(limits: ReadLimits, steps: Vec<Step>) -> (ReadEnd, Vec<LongWait>, BackgroundWatch, Duration) {
+        let (mut cli, rx) = tokio::io::duplex(1 << 16);
+        let writer = tokio::spawn(async move {
+            for step in steps {
+                match step {
+                    Line(v) => drop(cli.write_all(format!("{v}\n").as_bytes()).await),
+                    Pause(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+                    Exit => return,
+                }
+            }
+            std::future::pending::<()>().await;
+        });
+        let (mut watch, mut waits, began) = (BackgroundWatch::default(), Vec::new(), Instant::now());
+        let read = read_stream(rx, CliDialect::Claude, limits, |v| watch.observe(v), |w| waits.push(w));
+        let end = tokio::time::timeout(Duration::from_secs(10), read).await.expect("read_stream never ended");
+        writer.abort();
+        (end, waits, watch, began.elapsed())
+    }
+    fn answer(end: &ReadEnd) -> String {
+        let (ReadEnd::Eof(Some(line), _) | ReadEnd::Settled(line, _) | ReadEnd::Idle(Some(line), ..)) = end else {
+            panic!("no answer: {end:?}")
+        };
+        serde_json::from_str::<Value>(line).unwrap()["result"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn the_wait_is_longer_than_the_idle_window_and_the_clis_own_ceiling() {
+        let stage = ReadLimits::STAGE;
+        assert!(stage.settle < stage.idle && stage.idle < stage.background && stage.background < stage.cap, "{stage:?}");
+        assert!(LIMITS.settle < LIMITS.idle && LIMITS.idle < LIMITS.background && LIMITS.background < LIMITS.cap);
+    }
+
+    #[tokio::test]
+    async fn a_stage_waits_in_silence_for_its_background_work_and_says_so_once() {
+        // Longer than the grace and than the idle window.
+        let subagent = in_background("a");
+        // The default is the background: the call comes back at once.
+        let by_default = vec![launch("a", json!({})), returned("a", false)];
+        let workflow = vec![tool_use("a", "Workflow", json!({})), started("a", "local_workflow"), returned("a", false)];
+        for work in [subagent, by_default, workflow] {
+            let mut steps = work;
+            steps.extend([answers("Interim."), Pause(1200), reported("a", "completed"), says("All pass."), answers("All pass."), Exit]);
+            let (end, waits, watch, _) = read(LIMITS, steps).await;
+            assert!(matches!(end, ReadEnd::Eof(..)), "{end:?}");
+            assert_eq!(answer(&end), "All pass.");
+            assert_eq!(waits, [LongWait::Background(LIMITS.background)]);
+            assert_eq!(watch.cut(false, false, ""), None);
+        }
+        assert_eq!(
+            LongWait::Background(ReadLimits::STAGE.background).notice(),
+            "answered · waiting for the background work it left running (up to 11 min)"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_wait_starts_over_at_each_answer_until_the_last_work_reports() {
+        let mut steps = in_background("a");
+        steps.extend(in_background("b"));
+        steps.push(answers("Interim."));
+        for id in ["a", "b"] {
+            // Two waits that only fit one after the other.
+            steps.extend([Pause(1700), reported(id, "completed"), says("Read it."), answers(id)]);
+        }
+        let (end, waits, watch, took) = read(LIMITS, steps).await;
+        assert!(matches!(end, ReadEnd::Settled(..)), "{end:?}");
+        assert_eq!((answer(&end).as_str(), waits.len(), watch.cut(true, false, "")), ("b", 1, None));
+        assert!(took < Duration::from_millis(3400) + LIMITS.background, "and then the plain grace: {took:?}");
+    }
+
+    #[tokio::test]
+    async fn work_that_never_reports_is_cut_and_named() {
+        let mut steps = in_background("a");
+        steps.push(answers("Interim."));
+        let (end, _, watch, took) = read(LIMITS, steps).await;
+        assert!(matches!(end, ReadEnd::Settled(..)) && took >= LIMITS.background, "{end:?} after {took:?}");
+        assert_eq!(watch.cut(true, false, ""), Some("background work"));
+    }
+
+    #[tokio::test]
+    async fn a_finished_stage_is_neither_held_nor_called_cut() {
+        let subagent_says = || Line(json!({"type": "assistant", "parent_tool_use_id": "a", "message": {"id": "s", "content": []}}));
+        let cases = [
+            ("a refused launch", vec![launch("a", json!({"run_in_background": true})), returned("a", true)]),
+            ("a foreground subagent", vec![launch("a", json!({})), started("a", "local_agent"), subagent_says(), returned("a", false)]),
+            ("asked for the foreground", vec![launch("a", json!({"run_in_background": false})), returned("a", false)]),
+            ("a dev server", vec![tool_use("a", "Bash", json!({"run_in_background": true})), started("a", "local_bash"), returned("a", false)]),
+            ("a Monitor", vec![tool_use("a", "Monitor", json!({})), started("a", "local_bash"), returned("a", false)]),
+        ];
+        for (case, mut steps) in cases {
+            steps.push(answers("Done."));
+            let (end, waits, watch, took) = read(LIMITS, steps).await;
+            assert!(matches!(end, ReadEnd::Settled(..)) && took < LIMITS.background, "{case}: {end:?} after {took:?}");
+            assert_eq!((waits.len(), watch.cut(true, false, "")), (0, None), "{case}");
+        }
+        // A CLI that names no task: the turn that follows is the report.
+        let steps = vec![launch("a", json!({"run_in_background": true})), returned("a", false), answers("Interim."), says("Done."), answers("Done.")];
+        let (end, _, watch, took) = read(LIMITS, steps).await;
+        assert!(matches!(end, ReadEnd::Settled(..)) && took < LIMITS.background, "{end:?} after {took:?}");
+        assert_eq!((answer(&end).as_str(), watch.cut(true, false, "")), ("Done.", None));
+    }
+
+    #[tokio::test]
+    async fn a_turn_begun_in_the_grace_is_read_to_its_answer_and_the_next_one_is_not() {
+        // A Monitor that reports for as long as it is let: its turns are paid.
+        let mut steps = vec![answers("0"), says("…"), Pause(300), answers("1")];
+        for n in 2..40 {
+            steps.extend([Pause(10), says("…"), Pause(10), answers(&n.to_string())]);
+        }
+        let (end, _, watch, _) = read(LIMITS, steps).await;
+        assert!(matches!(end, ReadEnd::Settled(..)), "{end:?}");
+        assert_eq!((answer(&end).as_str(), watch.cut(true, false, "")), ("1", None));
+    }
+
+    #[tokio::test]
+    async fn a_later_turn_gets_the_window_of_a_first_one() {
+        let steps = || vec![answers("Interim."), says("…"), Pause(1300), answers("Final."), Exit];
+        let (end, _, watch, _) = read(LIMITS, steps()).await;
+        assert!(matches!(end, ReadEnd::Idle(..)), "{end:?}");
+        assert_eq!((answer(&end).as_str(), watch.cut(true, true, "")), ("Interim.", Some("a later turn")));
+        // On Bedrock (#1893) a slow request has longer, in any turn.
+        let bedrock = ReadLimits { stream_idle: Some(Duration::from_millis(2500)), ..LIMITS };
+        let (end, ..) = read(bedrock, steps()).await;
+        assert!(matches!(end, ReadEnd::Eof(..)), "{end:?}");
+        assert_eq!(answer(&end), "Final.");
+    }
+
+    #[test]
+    fn an_exit_is_a_cut_only_when_claude_code_says_so() {
+        let watch = |tail: Vec<Step>| {
+            let mut watch = BackgroundWatch::default();
+            for step in in_background("a").into_iter().chain([answers("Interim.")]).chain(tail) {
+                if let Line(v) = step {
+                    watch.observe(&v);
+                }
+            }
+            watch
+        };
+        assert_eq!(watch(vec![]).cut(false, false, ""), None, "no report isn't a cut");
+        assert_eq!(watch(vec![reported("a", "stopped")]).cut(false, false, ""), Some("background work"));
+        let then_answered = |text| vec![reported("a", "stopped"), says(text), answers(text)];
+        assert_eq!(watch(then_answered("Without it.")).cut(false, false, ""), None, "Claude answered knowing it");
+        assert_eq!(watch(vec![reported("a", "stopped"), answers("Interim.")]).cut(false, false, ""), Some("background work"), "it said nothing");
+        // The one line it writes when its ceiling runs out.
+        for (line, cut) in [
+            ("Background tasks still running 10m after the last turn (subagent \"run the tests\", shell \"npm run dev\"); stopping them. Set CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 to wait indefinitely.", true),
+            ("Background tasks still running 10m after the last turn (shell \"npm run dev\"); stopping them.", false),
+            ("Background tasks still running after 600s; terminating.", true),
+            ("npm warn deprecated", false),
+        ] {
+            assert_eq!(ceiling_stopped_work(&format!("a warning\n{line}\n")), cut, "{line}");
+        }
+        assert_eq!(watch(vec![]).cut(false, false, "Background tasks still running after 600s; terminating."), Some("background work"));
+    }
+
+    #[test]
+    fn a_cut_review_says_so_and_cannot_pass() {
+        let review = |text: &str| {
+            let line = json!({"type": "result", "subtype": "success", "result": text}).to_string();
+            parse_cli_result(&line, true, ArtifactKind::Review, "").unwrap()
+        };
+        let note = "Stopped while background work was still running: this answer came before its results.";
+        assert_eq!(background_cut_line("background work"), note);
+        let cut = with_background_cut(review("Fine.\nVERDICT: PASS"), Some("background work"));
+        assert_eq!((cut.status, cut.verdict), (StageStatus::Done, None));
+        assert_eq!(cut.artifact.text, format!("Fine.\nVERDICT: PASS\n\n{note}"));
+        let cut = with_background_cut(review("No.\nVERDICT: CHANGES_REQUESTED"), Some("background work"));
+        assert_eq!(cut.verdict, Some(ReviewVerdict::ChangesRequested), "what it found stands");
+        assert_eq!(with_background_cut(review("Fine.\nVERDICT: PASS"), None).verdict, Some(ReviewVerdict::Pass));
+    }
+
+    #[test]
+    fn the_hand_off_joins_the_answers_and_counts_no_token_twice() {
+        let turn = |text: &str, cost: f64, turns: u64, (input, output): (u64, u64), refused: &[&str]| {
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": text, "total_cost_usd": cost, "num_turns": turns,
+                "session_id": "s", "usage": {"input_tokens": input, "output_tokens": output},
+                "permission_denials": refused.iter().map(|id| json!({"tool_name": "Bash", "tool_use_id": id})).collect::<Vec<_>>()})
+            .to_string()
+        };
+        let parse = |line: &str| parse_cli_result(line, true, ArtifactKind::Review, "").unwrap();
+        // A trivial last turn doesn't replace the review.
+        let review = turn("Two bugs.\nVERDICT: CHANGES_REQUESTED", 2.1, 9, (310, 62), &["a"]);
+        let out = parse(&joined_result_line(&review, &turn("Done.", 2.2, 3, (260, 9), &["b"])));
+        assert_eq!(out.artifact.text, "Two bugs.\nVERDICT: CHANGES_REQUESTED\n\nDone.");
+        assert_eq!((out.verdict.clone(), out.cost_usd, out.cli.turns), (Some(ReviewVerdict::ChangesRequested), 2.2, Some(9)));
+        assert_eq!((out.input_tokens, out.output_tokens), (570, 71), "each turn's own tokens add up");
+        assert_eq!(crate::orchestrator::cli_runner::refused_total(&out.cli.refused_calls), 2);
+        // The last verdict is the one that counts, and a third turn joins too.
+        let two = joined_result_line(&review, &turn("Fixed.\nVERDICT: PASS", 2.0, 12, (400, 80), &["a"]));
+        let out = parse(&joined_result_line(&two, &turn("Bye.", 2.3, 13, (410, 81), &[])));
+        assert_eq!(out.artifact.text, "Two bugs.\nVERDICT: CHANGES_REQUESTED\n\nFixed.\nVERDICT: PASS\n\nBye.");
+        assert_eq!((out.verdict.clone(), out.cost_usd), (Some(ReviewVerdict::Pass), 2.3));
+        assert_eq!((out.input_tokens, out.output_tokens), (410, 81), "a running total isn't added to itself");
+        assert_eq!(crate::orchestrator::cli_runner::refused_total(&out.cli.refused_calls), 1);
+        assert_eq!(parse(&two).cost_usd, 2.1, "the cost never goes back");
+        // An answer that repeats the earlier one, or is empty, adds nothing.
+        assert_eq!(parse(&joined_result_line(&two, &turn("", 2.3, 13, (500, 90), &[]))).artifact.text, parse(&two).artifact.text);
+        // A later turn that failed keeps its own reason.
+        let failed = json!({"type": "result", "subtype": "error_max_turns", "is_error": true, "result": "", "total_cost_usd": 0.1}).to_string();
+        let out = parse(&joined_result_line(&review, &failed));
+        assert_eq!((out.status, out.cost_usd), (StageStatus::Failed, 2.1));
+        assert_eq!(joined_result_line(&review, "not json"), "not json");
+    }
+}
+
 #[cfg(test)]
 mod cli_command_idle_tests {
     use crate::orchestrator::cli_runner::{
@@ -27165,6 +27431,7 @@ mod cli_command_idle_tests {
         command_idle: Duration::from_millis(1500),
         cap: Duration::from_secs(20),
         settle: Duration::from_secs(5),
+        background: Duration::from_secs(10),
         retry_watchdog: false,
         stream_idle: None,
     };

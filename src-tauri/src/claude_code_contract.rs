@@ -1328,7 +1328,8 @@ fn a_stage_hands_on_the_whole_answer_and_never_rewrites_a_correct_one() {
     fixed[0]["claude_code_version"] = "2.1.352".into();
     assert_eq!(handed_on(&fixed), (last.into(), false));
 
-    // A correct answer after a reply that broke, and after another turn.
+    // A correct answer after a reply that broke is left alone, and after
+    // another turn follows that turn's own (#1820).
     let whole = rec.jsonl("stream-json/result-whole.jsonl");
     let (answer, result) = (whole.len() - 2, whole.len() - 1);
     let mut earlier = whole[answer].clone();
@@ -1342,7 +1343,7 @@ fn a_stage_hands_on_the_whole_answer_and_never_rewrites_a_correct_one() {
     let mut first_result = whole[result].clone();
     first_result["result"] = "Words before it.".into();
     two_turns.splice(answer..answer, [earlier, first_result]);
-    assert_eq!(handed_on(&two_turns), (FIXTURE_PLAN.into(), false));
+    assert_eq!(handed_on(&two_turns), (format!("Words before it.\n\n{FIXTURE_PLAN}"), false));
 }
 
 #[test]
@@ -1383,7 +1384,7 @@ fn recorded_results_without_a_terminal_reason_are_never_read_as_deferred() {
 #[test]
 fn synthetic_fixture_directories_are_not_recordings() {
     let names: Vec<String> = recordings().into_iter().map(|r| r.version).collect();
-    for v in [DEFERRED_VERSION, SUBAGENT_MODEL_VERSION, MODEL_PRICING_VERSION, MANAGED_EFFORT_VERSION, FULL_RESULT_VERSION] {
+    for v in [DEFERRED_VERSION, SUBAGENT_MODEL_VERSION, MODEL_PRICING_VERSION, MANAGED_EFFORT_VERSION, FULL_RESULT_VERSION, BACKGROUND_VERSION] {
         assert!(!names.iter().any(|n| n == v), "{names:?}");
         assert_eq!(synthesized(v).version, v);
     }
@@ -2214,6 +2215,7 @@ const TEST_LIMITS: ReadLimits = ReadLimits {
     command_idle: std::time::Duration::from_secs(20),
     cap: std::time::Duration::from_secs(60),
     settle: std::time::Duration::from_millis(150),
+    background: std::time::Duration::from_secs(5),
     retry_watchdog: false,
     stream_idle: None,
 };
@@ -2298,19 +2300,52 @@ async fn stream_json_result_then_eof_is_a_clean_exit_not_a_settle() {
     assert!(matches!(end, ReadEnd::Eof(Some(_), _)), "[{fx}] got {end:?}");
 }
 
+/// A synthetic stream (see the 2.1.353 README).
+const BACKGROUND_VERSION: &str = "2.1.353";
+
+#[tokio::test]
+async fn stream_json_background_subagent_keeps_the_stage_until_its_turn() {
+    use crate::orchestrator::cli_runner::joined_result_line;
+    use tokio::io::AsyncReadExt;
+    let rec = synthesized(BACKGROUND_VERSION);
+    let rel = "stream-json/background-subagent.jsonl";
+    let fx = rec.label(rel);
+    let events = rec.jsonl(rel);
+    let results: Vec<&Value> = events.iter().filter(|e| is_result_event(e)).collect();
+    // Its first answer alone, then a CLI that waits: past the settle grace.
+    let first = events.iter().position(is_result_event).unwrap();
+    check_stream_shape(&fx, &events[..=first]);
+    let head: String = events[..=first].iter().map(|e| format!("{e}\n")).collect();
+    let (_still_open, rx) = tokio::io::duplex(64);
+    let read = read_stream(std::io::Cursor::new(head.into_bytes()).chain(rx), CliDialect::Claude, TEST_LIMITS, |_| {}, |_| {});
+    assert!(tokio::time::timeout(TEST_LIMITS.settle * 4, read).await.is_err(), "[{fx}] it settled with the subagent running");
+    // The whole run: the hand-off holds both answers, and both turns' tokens.
+    let (end, seen, _) = read_bounded(stdout_bytes(&rec, rel), CliDialect::Claude).await;
+    assert!(matches!(&end, ReadEnd::Eof(Some(_), _)), "[{fx}] got {end:?}");
+    assert_eq!(seen, events.len(), "[{fx}] every event reaches the journal");
+    let line = joined_result_line(&results[0].to_string(), &results[1].to_string());
+    let out = parse_cli_result(&line, true, ArtifactKind::Note, "").unwrap();
+    let text = |r: &Value| r["result"].as_str().unwrap().to_string();
+    assert_eq!(out.artifact.text, format!("{}\n\n{}", text(results[0]), text(results[1])), "[{fx}]");
+    assert_eq!(out.cost_usd, results[1]["total_cost_usd"].as_f64().unwrap(), "[{fx}] the running total");
+    let sum: u64 = results.iter().map(|r| require_u64(&fx, r, "usage.output_tokens")).sum();
+    assert_eq!(out.output_tokens, sum, "[{fx}]");
+}
+
 #[test]
-fn claude_stage_env_ceils_background_waits_below_the_settle_grace() {
+fn claude_stage_env_ceils_background_waits_below_the_runners() {
     let env = CliDialect::Claude.stage_env();
     let ceiling = env
         .iter()
         .find(|(k, _)| *k == "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS")
         .map(|(_, v)| v.clone())
         .unwrap_or_else(|| panic!("no background-wait ceiling in {env:?}"));
-    assert_eq!(ceiling, "25000");
+    assert_eq!(ceiling, "600000");
     assert_eq!(ReadLimits::STAGE.settle, std::time::Duration::from_secs(30));
-    // The CLI's own clean exit must come before the runner stops it.
+    // The CLI's next turn, or its own clean exit, must come before the runner
+    // stops it.
     let ceiling = std::time::Duration::from_millis(ceiling.parse().unwrap());
-    assert!(ceiling < ReadLimits::STAGE.settle, "{ceiling:?} ≥ {:?}", ReadLimits::STAGE.settle);
+    assert!(ceiling < ReadLimits::STAGE.background, "{ceiling:?} ≥ {:?}", ReadLimits::STAGE.background);
     assert!(CliDialect::Codex.stage_env().is_empty());
 }
 

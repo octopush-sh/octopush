@@ -3,4 +3,7 @@ title: Claude stages wait for their background subagents
 kind: fix
 area: app
 ---
-A Claude Code stage that hands work to a background subagent, workflow or Monitor now waits for the turn that reads its results, instead of stopping 30 seconds after its first answer. Earlier answers stay in the journal. If the stage ends before that turn finishes, even when Claude Code's own 10-minute wait runs out, the hand-off says so.
+A Claude Code stage that leaves a subagent or workflow running in the background now waits for its
+results, up to 10.5 minutes after each answer, instead of stopping after 30 seconds. The hand-off keeps
+every answer in order and says so when one came before the results. **Stop** during the wait keeps the
+cost and the answer already reported.
