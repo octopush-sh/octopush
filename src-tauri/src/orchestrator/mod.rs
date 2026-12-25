@@ -1436,14 +1436,19 @@ impl Orchestrator {
             crate::agent_adapter::ManagedEffort::default()
         };
         let cli_version = crate::agent_adapter::claude_cli_version_cached().and_then(|v| v.version);
-        // The level the stage itself states: an organization's level that an
-        // earlier attempt ran at isn't one.
+        // The level the stage itself states: one an organization's lock or cap
+        // wrote into `effort` on an earlier attempt isn't it. In a run from
+        // before it was kept, `effort` is all there is.
         let stated_effort = {
             let db = self.db.lock();
-            let stated = db.stated_effort(stage)?;
+            let known = db.stated_effort(&stage.id)?;
+            let stated = known.unwrap_or(stage.effort);
             // Whether this attempt leaves its effort to Claude Code (#1895),
-            // beside that effort, so like is compared with like.
-            db.set_run_stage_effort_default(&stage.id, attempt_runs_at_claude_default_effort(stage, stated))?;
+            // beside that effort, so like is compared with like. Not recorded
+            // when it hangs on a level that may be the organization's.
+            let left = |stated| attempt_runs_at_claude_default_effort(stage, stated);
+            let sure = known.is_some() || left(stated) == left(None);
+            db.set_run_stage_effort_default(&stage.id, sure.then(|| left(stated)))?;
             stated
         };
         let base_effort = managed_stage_effort(&stage.substrate, &stage.agent_model, stated_effort, &managed_effort, cli_version.as_deref());
