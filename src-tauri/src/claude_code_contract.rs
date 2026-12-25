@@ -439,6 +439,44 @@ fn stream_json_api_error_with_exit_1_still_carries_the_cli_message() {
     }
 }
 
+#[test]
+fn stream_json_result_carries_the_sessions_turns() {
+    // #1876: a Claude stage stores its `num_turns` (`run_stages.turns`),
+    // whatever the outcome; a line without it reports none, never 0.
+    for rec in recordings() {
+        for rel in ["stream-json/simple.jsonl", "stream-json/tool-use.jsonl", "stream-json/resume.jsonl", "stream-json/error-unknown-model.jsonl"] {
+            let fx = rec.label(rel);
+            let events = rec.jsonl(rel);
+            let r = result_event(&fx, &events);
+            let turns = require_u64(&fx, r, "num_turns");
+            assert!(turns > 0, "[{fx}] a session that ran reports its turns");
+            let line = serde_json::to_string(r).unwrap();
+            for exit_success in [true, false] {
+                let outcome = parse_cli_result(&line, exit_success, ArtifactKind::Diff, "").unwrap();
+                assert_eq!(outcome.cli.turns, Some(turns as u32), "[{fx}] exit_success={exit_success}");
+            }
+            let mut bare = r.clone();
+            bare.as_object_mut().unwrap().remove("num_turns");
+            let outcome = parse_cli_result(&bare.to_string(), true, ArtifactKind::Diff, "").unwrap();
+            assert_eq!(outcome.cli.turns, None, "[{fx}] no count is none, not 0");
+        }
+    }
+    // A start-up stop reports 0 turns: that is a count, kept as 0.
+    let rec = synthesized(SETTINGS_REFUSED_VERSION);
+    let fx = rec.label(SETTINGS_REFUSED_REL);
+    let r = result_event(&fx, &rec.jsonl(SETTINGS_REFUSED_REL)).clone();
+    assert_eq!(require_u64(&fx, &r, "num_turns"), 0, "[{fx}]");
+    let outcome = parse_cli_result(&r.to_string(), false, ArtifactKind::Diff, "").unwrap();
+    assert_eq!(outcome.status, StageStatus::Failed, "[{fx}]");
+    assert_eq!(outcome.cli.turns, Some(0), "[{fx}]");
+    // A longer session, through the refused-calls path.
+    let rec = synthesized(DENIALS_VERSION);
+    let fx = rec.label(DENIALS_REL);
+    let r = result_event(&fx, &rec.jsonl(DENIALS_REL)).clone();
+    let outcome = parse_cli_result(&r.to_string(), true, ArtifactKind::Diff, "").unwrap();
+    assert_eq!(outcome.cli.turns, Some(4), "[{fx}]");
+}
+
 const DEFERRED_VERSION: &str = "2.1.319";
 const TOOL_DEFERRED_REL: &str = "stream-json/tool-deferred.jsonl";
 const DEFERRED_UNAVAILABLE_REL: &str = "stream-json/resume-deferred-tool-unavailable.jsonl";
@@ -846,7 +884,7 @@ async fn stream_json_a_successful_run_that_lost_its_result_is_named() {
     assert!(!events.iter().any(is_result_event), "[{fx}] the result line was lost");
     assert!(!of_type(&events, "assistant").is_empty(), "[{fx}] the stage did work");
     let (end, seen, _) = read_bounded(stdout_bytes(&rec, LOST_TAIL_REL), CliDialect::Claude).await;
-    assert!(matches!(end, ReadEnd::Eof(None, _, None)), "[{fx}] expected EOF with no result, got {end:?}");
+    assert!(matches!(end, ReadEnd::Eof(None, _)), "[{fx}] expected EOF with no result, got {end:?}");
     assert_eq!(seen, events.len(), "[{fx}]");
     let mut map: HashMap<String, CliUsage> = HashMap::new();
     for e in &events {
@@ -904,7 +942,7 @@ async fn stream_json_a_hang_before_the_first_request_is_named() {
     let stream = stdout_bytes(&rec, INIT_ONLY_REL).chain(rx);
     let read = read_stream(stream, CliDialect::Claude, limits, |_| {}, |_| {});
     let end = tokio::time::timeout(std::time::Duration::from_secs(10), read).await.expect("read_stream never stalled");
-    let ReadEnd::Idle(None, _, stall, None) = end else { panic!("[{fx}] expected an idle stall, got {end:?}") };
+    let ReadEnd::Idle(None, _, stall) = end else { panic!("[{fx}] expected an idle stall, got {end:?}") };
     assert!(stall.before_first_request, "[{fx}] {stall:?}");
     let version = require_str(&fx, init, "claude_code_version");
     let msg = idle_timeout_message(&stall, Some(version));
@@ -1345,7 +1383,7 @@ fn recorded_results_without_a_terminal_reason_are_never_read_as_deferred() {
 #[test]
 fn synthetic_fixture_directories_are_not_recordings() {
     let names: Vec<String> = recordings().into_iter().map(|r| r.version).collect();
-    for v in [DEFERRED_VERSION, SUBAGENT_MODEL_VERSION, MODEL_PRICING_VERSION, MANAGED_EFFORT_VERSION, FULL_RESULT_VERSION, BACKGROUND_VERSION] {
+    for v in [DEFERRED_VERSION, SUBAGENT_MODEL_VERSION, MODEL_PRICING_VERSION, MANAGED_EFFORT_VERSION, FULL_RESULT_VERSION] {
         assert!(!names.iter().any(|n| n == v), "{names:?}");
         assert_eq!(synthesized(v).version, v);
     }
@@ -2176,8 +2214,8 @@ const TEST_LIMITS: ReadLimits = ReadLimits {
     command_idle: std::time::Duration::from_secs(20),
     cap: std::time::Duration::from_secs(60),
     settle: std::time::Duration::from_millis(150),
-    background: std::time::Duration::from_millis(1500),
     retry_watchdog: false,
+    stream_idle: None,
 };
 
 /// Feed `stream` to the production read loop, bounded so a regression that
@@ -2216,7 +2254,7 @@ async fn stream_json_result_then_an_open_process_settles_with_the_result_usage()
         let (_still_open, rx) = tokio::io::duplex(64);
         let stream = stdout_bytes(&rec, "stream-json/simple.jsonl").chain(rx);
         let (end, seen, took) = read_bounded(stream, CliDialect::Claude).await;
-        let ReadEnd::Settled(line, _, None) = end else {
+        let ReadEnd::Settled(line, _) = end else {
             panic!("[{fx}] expected the stage to settle after its result, got {end:?}");
         };
         assert_eq!(seen, events.len(), "[{fx}] every event still reaches the journal/usage handler");
@@ -2257,397 +2295,23 @@ async fn stream_json_result_then_eof_is_a_clean_exit_not_a_settle() {
     let fx = rec.label("stream-json/simple.jsonl");
     let stream = stdout_bytes(&rec, "stream-json/simple.jsonl");
     let (end, _, _) = read_bounded(stream, CliDialect::Claude).await;
-    assert!(matches!(end, ReadEnd::Eof(Some(_), _, None)), "[{fx}] got {end:?}");
+    assert!(matches!(end, ReadEnd::Eof(Some(_), _)), "[{fx}] got {end:?}");
 }
 
 #[test]
-fn claude_stage_env_ceils_background_waits_below_the_runner_s_wait_and_cap() {
+fn claude_stage_env_ceils_background_waits_below_the_settle_grace() {
     let env = CliDialect::Claude.stage_env();
     let ceiling = env
         .iter()
         .find(|(k, _)| *k == "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS")
         .map(|(_, v)| v.clone())
         .unwrap_or_else(|| panic!("no background-wait ceiling in {env:?}"));
-    assert_eq!(ceiling, "600000");
+    assert_eq!(ceiling, "25000");
     assert_eq!(ReadLimits::STAGE.settle, std::time::Duration::from_secs(30));
-    // The CLI's next turn or its own clean exit must come before the runner
-    // stops it, and the whole wait fits in the stage cap (#1820).
+    // The CLI's own clean exit must come before the runner stops it.
     let ceiling = std::time::Duration::from_millis(ceiling.parse().unwrap());
-    let stage = ReadLimits::STAGE;
-    assert!(ceiling < stage.background, "{ceiling:?} ≥ {:?}", stage.background);
-    assert!(stage.background > stage.settle && stage.background < stage.cap, "{stage:?}");
+    assert!(ceiling < ReadLimits::STAGE.settle, "{ceiling:?} ≥ {:?}", ReadLimits::STAGE.settle);
     assert!(CliDialect::Codex.stage_env().is_empty());
-}
-
-// ─── Background work that brings another turn (#1820) ────────────────────
-
-/// Synthetic fixtures (see the 2.1.353 README): a background subagent, a
-/// background command that ends, and a dev server.
-const BACKGROUND_VERSION: &str = "2.1.353";
-
-/// A fixture's events split after its first `result`, as stdout lines.
-fn split_after_first_result(fx: &str, events: &[Value]) -> (String, String) {
-    let at = events.iter().position(is_result_event).unwrap_or_else(|| panic!("[{fx}] no result"));
-    (as_lines(&events[..=at]), as_lines(&events[at + 1..]))
-}
-
-/// stdout of a CLI that writes `first`, pauses, writes `rest`, then stays
-/// open (still running background work). Returns the end, the events seen,
-/// and how long the read took.
-async fn read_paced(first: String, pause: std::time::Duration, rest: String) -> (ReadEnd, usize, std::time::Duration) {
-    use tokio::io::AsyncWriteExt;
-    let (mut cli, rx) = tokio::io::duplex(1 << 16);
-    let writer = tokio::spawn(async move {
-        let _ = cli.write_all(first.as_bytes()).await;
-        tokio::time::sleep(pause).await;
-        let _ = cli.write_all(rest.as_bytes()).await;
-        std::future::pending::<()>().await;
-    });
-    let out = read_bounded(rx, CliDialect::Claude).await;
-    writer.abort();
-    out
-}
-
-/// Events as stdout lines.
-fn as_lines(events: &[Value]) -> String {
-    events.iter().map(|e| format!("{e}\n")).collect()
-}
-
-/// Limits for a later turn: a short idle window, so a turn that never ends
-/// stalls inside the test, and a background wait between settle and idle.
-const TURN_LIMITS: ReadLimits = ReadLimits {
-    idle: std::time::Duration::from_millis(1000),
-    command_idle: std::time::Duration::from_millis(1000),
-    cap: std::time::Duration::from_secs(60),
-    settle: std::time::Duration::from_millis(150),
-    background: std::time::Duration::from_millis(600),
-    retry_watchdog: false,
-};
-
-/// stdout of a CLI that writes each step's text after its pause, then stays
-/// open. Returns the end and how long the read took.
-async fn read_scripted(limits: ReadLimits, steps: Vec<(std::time::Duration, String)>) -> (ReadEnd, std::time::Duration) {
-    use tokio::io::AsyncWriteExt;
-    let (mut cli, rx) = tokio::io::duplex(1 << 16);
-    let writer = tokio::spawn(async move {
-        for (pause, text) in steps {
-            tokio::time::sleep(pause).await;
-            let _ = cli.write_all(text.as_bytes()).await;
-        }
-        std::future::pending::<()>().await;
-    });
-    let started = std::time::Instant::now();
-    let end = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        read_stream(rx, CliDialect::Claude, limits, |_| {}, |_| {}),
-    )
-    .await
-    .expect("read_stream never ended");
-    writer.abort();
-    (end, started.elapsed())
-}
-
-#[test]
-fn background_watch_waits_for_subagents_not_commands() {
-    use crate::orchestrator::cli_runner::{BackgroundWatch, BackgroundWork};
-    let rec = synthesized(BACKGROUND_VERSION);
-    for (rel, at_first_result) in [
-        ("stream-json/background-subagent.jsonl", Some(BackgroundWork::Subagent)),
-        ("stream-json/background-command-ends.jsonl", None),
-        ("stream-json/background-dev-server.jsonl", None),
-    ] {
-        let fx = rec.label(rel);
-        let events = rec.jsonl(rel);
-        let (first, _) = split_after_first_result(&fx, &events);
-        let head: Vec<Value> = first.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-        check_stream_shape(&fx, &head);
-        let mut watch = BackgroundWatch::default();
-        for e in &head {
-            watch.observe(e);
-        }
-        assert_eq!(watch.pending(), at_first_result, "[{fx}] after the first result");
-        for e in &events[head.len()..] {
-            watch.observe(e);
-        }
-        assert_eq!(watch.pending(), None, "[{fx}] at the end");
-    }
-    // A subagent's own background calls are its business; a Monitor waits.
-    let mut watch = BackgroundWatch::default();
-    let call = |name: &str, parent: Value| {
-        serde_json::json!({"type": "assistant", "parent_tool_use_id": parent, "message": {"id": "m", "content": [
-            {"type": "tool_use", "id": format!("toolu_{name}"), "name": name, "input": {"run_in_background": true}}]}})
-    };
-    watch.observe(&call("Agent", Value::String("toolu_outer".into())));
-    assert_eq!(watch.pending(), None);
-    watch.observe(&call("Monitor", Value::Null));
-    assert_eq!(watch.pending(), Some(BackgroundWork::Monitor));
-    // A workflow known only from its task_started, finished by its task id.
-    let mut watch = BackgroundWatch::default();
-    watch.observe(&serde_json::json!({"type": "system", "subtype": "task_started", "task_id": "w1", "task_type": "local_workflow"}));
-    assert_eq!(watch.pending(), Some(BackgroundWork::Workflow));
-    watch.observe(&serde_json::json!({"type": "system", "subtype": "task_notification", "task_id": "w1", "status": "completed"}));
-    assert_eq!(watch.pending(), None);
-    assert_eq!(watch.cut(), None, "no result yet, nothing to cut");
-}
-
-#[test]
-fn background_watch_follows_later_turns_and_stopped_work() {
-    use crate::orchestrator::cli_runner::{BackgroundWatch, BackgroundWork};
-    let rec = synthesized(BACKGROUND_VERSION);
-    let rel = "stream-json/background-subagent.jsonl";
-    let fx = rec.label(rel);
-    let events = rec.jsonl(rel);
-    let at = events.iter().position(is_result_event).unwrap();
-    let mut watch = BackgroundWatch::default();
-    for e in &events[..=at] {
-        watch.observe(e);
-        assert!(!watch.turn_open(), "[{fx}] no later turn before the first result");
-    }
-    assert_eq!(watch.cut(), Some(BackgroundWork::Subagent), "[{fx}]");
-    // The notification of the watched subagent starts the later turn.
-    watch.observe(&events[at + 1]);
-    assert!(watch.turn_open(), "[{fx}] the notification starts a turn");
-    assert_eq!(watch.cut(), Some(BackgroundWork::LaterTurn), "[{fx}]");
-    for e in &events[at + 2..] {
-        watch.observe(e);
-    }
-    assert!(!watch.turn_open(), "[{fx}] its result ends it");
-    assert_eq!(watch.cut(), None, "[{fx}]");
-
-    // A top-level message after a result starts a turn too; a subagent's
-    // own messages don't.
-    let mut watch = BackgroundWatch::default();
-    watch.observe(&serde_json::json!({"type": "result", "subtype": "success", "result": "Interim."}));
-    watch.observe(&serde_json::json!({"type": "assistant", "parent_tool_use_id": "toolu_outer", "message": {"content": []}}));
-    assert!(!watch.turn_open());
-    watch.observe(&serde_json::json!({"type": "user", "parent_tool_use_id": null, "message": {"content": []}}));
-    assert_eq!(watch.cut(), Some(BackgroundWork::LaterTurn));
-
-    // Work Claude Code stopped, not completed, is a cut until a later result.
-    let mut stopped = events[at + 1].clone();
-    stopped["status"] = Value::String("stopped".into());
-    let mut watch = BackgroundWatch::default();
-    for e in events[..=at].iter().chain([&stopped]) {
-        watch.observe(e);
-    }
-    assert_eq!(watch.pending(), None, "[{fx}]");
-    assert_eq!(watch.cut(), Some(BackgroundWork::Subagent), "[{fx}] stopped is not done");
-    watch.observe(events.last().unwrap());
-    assert_eq!(watch.cut(), None, "[{fx}] a later result answered it");
-}
-
-#[tokio::test]
-async fn stream_json_background_subagent_cut_by_the_cli_s_own_ceiling_says_so() {
-    use crate::orchestrator::cli_runner::{with_background_cut, BackgroundWork};
-    let rec = synthesized(BACKGROUND_VERSION);
-    let rel = "stream-json/background-subagent.jsonl";
-    let fx = rec.label(rel);
-    let events = rec.jsonl(rel);
-    let at = events.iter().position(is_result_event).unwrap();
-    let mut stopped = events[at + 1].clone();
-    stopped["status"] = Value::String("stopped".into());
-    // Claude Code's ceiling ends its wait and the CLI exits: with the
-    // subagent still pending, or after reporting it stopped.
-    for (case, tail) in [("still pending", vec![]), ("reported stopped", vec![stopped])] {
-        let stream = std::io::Cursor::new(as_lines(&[&events[..=at], &tail[..]].concat()).into_bytes());
-        let (end, _, _) = read_bounded(stream, CliDialect::Claude).await;
-        let ReadEnd::Eof(Some(line), _, Some(BackgroundWork::Subagent)) = end else {
-            panic!("[{fx}] {case}: expected an EOF naming the subagent, got {end:?}");
-        };
-        let out = with_background_cut(parse_cli_result(&line, true, ArtifactKind::Note, "").unwrap(), Some(BackgroundWork::Subagent));
-        assert_eq!(out.status, StageStatus::Done, "[{fx}] {case}");
-        assert!(out.artifact.text.starts_with("The test suite is running"), "[{fx}] {case}");
-        assert!(
-            out.artifact.text.ends_with("Stopped while a background subagent was still working: this answer came before its results."),
-            "[{fx}] {case}: {}",
-            out.artifact.text
-        );
-    }
-    // The whole run, ending on its own: no cut.
-    let (end, _, _) = read_bounded(std::io::Cursor::new(as_lines(&events).into_bytes()), CliDialect::Claude).await;
-    assert!(matches!(end, ReadEnd::Eof(Some(_), _, None)), "[{fx}] got {end:?}");
-}
-
-#[tokio::test]
-async fn a_later_turn_that_starts_just_before_the_wait_ends_is_read_to_its_result() {
-    use crate::orchestrator::cli_runner::BackgroundWork;
-    let rec = synthesized(BACKGROUND_VERSION);
-    let ms = std::time::Duration::from_millis;
-    for (rel, first_pause, answer) in [
-        // The subagent reports just before the background wait ends.
-        ("stream-json/background-subagent.jsonl", TURN_LIMITS.background - ms(150), "All 128 tests pass."),
-        // The command ends inside the settle grace.
-        ("stream-json/background-command-ends.jsonl", TURN_LIMITS.settle / 3, "The build finished cleanly."),
-    ] {
-        let fx = rec.label(rel);
-        let events = rec.jsonl(rel);
-        let at = events.iter().position(is_result_event).unwrap();
-        // Notification and the turn's first message, then a slow turn: its
-        // answer comes after the wait that began at the first result ended.
-        let opening = as_lines(&events[at + 1..at + 3]);
-        let rest = as_lines(&events[at + 3..]);
-        let (end, took) = read_scripted(
-            TURN_LIMITS,
-            vec![(ms(0), as_lines(&events[..=at])), (first_pause, opening), (ms(400), rest)],
-        )
-        .await;
-        let ReadEnd::Settled(line, _, None) = end else {
-            panic!("[{fx}] expected a settle after the later turn, got {end:?}");
-        };
-        assert!(took > first_pause + ms(400), "[{fx}] settled after {took:?}");
-        let out = parse_cli_result(&line, true, ArtifactKind::Note, "").unwrap();
-        assert_eq!(out.artifact.text, answer, "[{fx}] the later turn's answer is the hand-off");
-
-        // The same turn never reaching its result: stopped at the idle
-        // window with the earlier answer, and said so.
-        let (end, _) = read_scripted(
-            TURN_LIMITS,
-            vec![(ms(0), as_lines(&events[..=at])), (first_pause, as_lines(&events[at + 1..at + 3]))],
-        )
-        .await;
-        let ReadEnd::Idle(Some(line), _, _, Some(BackgroundWork::LaterTurn)) = end else {
-            panic!("[{fx}] expected an idle stop naming the later turn, got {end:?}");
-        };
-        let out = parse_cli_result(&line, true, ArtifactKind::Note, "").unwrap();
-        assert_ne!(out.artifact.text, answer, "[{fx}]");
-    }
-    assert_eq!(
-        crate::orchestrator::cli_runner::background_cut_line(BackgroundWork::LaterTurn),
-        "Stopped while a later turn was still working: this answer came before its results."
-    );
-}
-
-#[tokio::test]
-async fn stream_json_background_subagent_keeps_the_stage_until_its_turn() {
-    let rec = synthesized(BACKGROUND_VERSION);
-    let rel = "stream-json/background-subagent.jsonl";
-    let fx = rec.label(rel);
-    let events = rec.jsonl(rel);
-    let (first, rest) = split_after_first_result(&fx, &events);
-    // The subagent works well past the settle grace, then its turn reports.
-    let pause = TEST_LIMITS.settle * 4;
-    let (end, seen, _) = read_paced(first, pause, rest).await;
-    let ReadEnd::Settled(line, _, None) = end else {
-        panic!("[{fx}] expected a settle after the second turn, got {end:?}");
-    };
-    assert_eq!(seen, events.len(), "[{fx}] every event reaches the journal");
-    let out = parse_cli_result(&line, true, ArtifactKind::Note, "").unwrap();
-    assert_eq!(out.status, StageStatus::Done, "[{fx}] {:?}", out.error);
-    assert_eq!(out.artifact.text, "All 128 tests pass.", "[{fx}] the last turn's answer is the hand-off");
-    let last = events.iter().rev().find(|e| is_result_event(e)).unwrap();
-    assert_eq!(out.cost_usd, last["total_cost_usd"].as_f64().unwrap(), "[{fx}] the running total");
-    // Each result's usage is its own turn's: the stage counts both turns.
-    let results: Vec<&Value> = events.iter().filter(|e| is_result_event(e)).collect();
-    let sum = |key: &str| results.iter().map(|r| require_u64(&fx, r, &format!("usage.{key}"))).sum::<u64>();
-    assert_eq!(out.input_tokens, sum("input_tokens"), "[{fx}]");
-    assert_eq!(out.output_tokens, sum("output_tokens"), "[{fx}]");
-
-    // The earlier answer goes to the journal, numbered, when the turn after
-    // it starts: above that turn's own messages.
-    let mut earlier = crate::orchestrator::cli_runner::EarlierAnswers::default();
-    let journaled: Vec<(usize, u32, String)> =
-        events.iter().enumerate().filter_map(|(i, e)| earlier.observe(e).map(|(n, t)| (i, n, t))).collect();
-    let next_turn = events.iter().position(is_result_event).unwrap()
-        + events.iter().skip_while(|e| !is_result_event(e)).position(|e| e["type"] == "user" || e["type"] == "assistant").unwrap();
-    assert_eq!(
-        journaled,
-        [(next_turn, 1, "The test suite is running in a background subagent. I'll report once it finishes.".to_string())],
-        "[{fx}]"
-    );
-    assert_eq!(crate::orchestrator::cli_runner::earlier_answer_heading(1), "Earlier answer (turn 1)");
-}
-
-#[tokio::test]
-async fn stream_json_background_subagent_cut_by_the_wait_says_so() {
-    use crate::orchestrator::cli_runner::{with_background_cut, BackgroundWork};
-    let rec = synthesized(BACKGROUND_VERSION);
-    let rel = "stream-json/background-subagent.jsonl";
-    let fx = rec.label(rel);
-    let events = rec.jsonl(rel);
-    let (first, _) = split_after_first_result(&fx, &events);
-    // The subagent never reports: the stage waits `background`, not `settle`.
-    let (end, _, took) = read_paced(first, std::time::Duration::from_secs(60), String::new()).await;
-    let ReadEnd::Settled(line, _, Some(BackgroundWork::Subagent)) = end else {
-        panic!("[{fx}] expected a settle naming the subagent, got {end:?}");
-    };
-    assert!(took >= TEST_LIMITS.background, "[{fx}] settled after {took:?}, before the background wait");
-    let out = with_background_cut(parse_cli_result(&line, true, ArtifactKind::Note, "").unwrap(), Some(BackgroundWork::Subagent));
-    assert_eq!(out.status, StageStatus::Done, "[{fx}]");
-    assert!(
-        out.artifact.text.ends_with("Stopped while a background subagent was still working: this answer came before its results."),
-        "[{fx}] {}",
-        out.artifact.text
-    );
-    assert!(out.artifact.text.starts_with("The test suite is running"), "[{fx}]");
-}
-
-#[tokio::test]
-async fn stream_json_background_command_keeps_the_settle_grace() {
-    let rec = synthesized(BACKGROUND_VERSION);
-    for (rel, answer) in [
-        ("stream-json/background-command-ends.jsonl", "The build is running in the background."),
-        ("stream-json/background-dev-server.jsonl", "The dev server is up on port 5173."),
-    ] {
-        let fx = rec.label(rel);
-        let events = rec.jsonl(rel);
-        let (first, rest) = split_after_first_result(&fx, &events);
-        // The command outlives the grace (a dev server never ends).
-        let (end, _, took) = read_paced(first, std::time::Duration::from_secs(60), rest).await;
-        let ReadEnd::Settled(line, _, None) = end else {
-            panic!("[{fx}] expected a plain settle, got {end:?}");
-        };
-        assert!(took < TEST_LIMITS.background, "[{fx}] a command waited {took:?}");
-        let out = parse_cli_result(&line, true, ArtifactKind::Note, "").unwrap();
-        assert_eq!(out.artifact.text, answer, "[{fx}]");
-    }
-    // A command that ends within the grace brings its turn, and that turn's
-    // result is the hand-off.
-    let rel = "stream-json/background-command-ends.jsonl";
-    let fx = rec.label(rel);
-    let events = rec.jsonl(rel);
-    let (first, rest) = split_after_first_result(&fx, &events);
-    let (end, _, _) = read_paced(first, TEST_LIMITS.settle / 3, rest).await;
-    let ReadEnd::Settled(line, _, None) = end else { panic!("[{fx}] got {end:?}") };
-    assert_eq!(parse_cli_result(&line, true, ArtifactKind::Note, "").unwrap().artifact.text, "The build finished cleanly.", "[{fx}]");
-}
-
-#[test]
-fn a_later_result_replaces_the_hand_off_and_keeps_the_cost_monotonic() {
-    use crate::orchestrator::cli_runner::later_result_line;
-    let result = |text: &str, cost: f64| {
-        serde_json::json!({"type": "result", "subtype": "success", "is_error": false, "result": text, "total_cost_usd": cost,
-            "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}})
-        .to_string()
-    };
-    let first = result("Interim.", 0.004);
-    let line = later_result_line(&first, &result("Final.", 0.007));
-    let out = parse_cli_result(&line, true, ArtifactKind::Note, "").unwrap();
-    assert_eq!((out.artifact.text.as_str(), out.cost_usd), ("Final.", 0.007));
-    // A later total below the earlier one never lowers the stage's cost.
-    let line = later_result_line(&first, &result("Final.", 0.001));
-    let out = parse_cli_result(&line, true, ArtifactKind::Note, "").unwrap();
-    assert_eq!((out.artifact.text.as_str(), out.cost_usd), ("Final.", 0.004));
-    // A line that doesn't parse is kept as it is.
-    assert_eq!(later_result_line(&first, "not json"), "not json");
-
-    // Each turn's tokens add up, nested counts and a third turn included.
-    let turn = |input: u64, output: u64, one_hour: u64| {
-        serde_json::json!({"type": "result", "subtype": "success", "is_error": false, "result": "Turn.", "total_cost_usd": 0.01,
-            "usage": {"input_tokens": input, "output_tokens": output, "cache_read_input_tokens": 100,
-                "cache_creation_input_tokens": one_hour, "cache_creation": {"ephemeral_1h_input_tokens": one_hour}, "service_tier": "standard"}})
-        .to_string()
-    };
-    let two = later_result_line(&turn(310, 62, 4), &turn(260, 9, 1));
-    let three = later_result_line(&two, &turn(30, 2, 0));
-    let out = parse_cli_result(&three, true, ArtifactKind::Note, "").unwrap();
-    assert_eq!((out.input_tokens, out.output_tokens, out.cache_read_tokens), (600, 73, 300));
-    let v: Value = serde_json::from_str(&three).unwrap();
-    assert_eq!(v["usage"]["cache_creation"]["ephemeral_1h_input_tokens"], 5);
-    assert_eq!(v["usage"]["service_tier"], "standard", "non-counts stay the last turn's");
-    // A later result without usage takes the earlier turns'.
-    let bare = serde_json::json!({"type": "result", "subtype": "success", "result": "Done.", "total_cost_usd": 0.02}).to_string();
-    let v: Value = serde_json::from_str(&later_result_line(&turn(10, 5, 0), &bare)).unwrap();
-    assert_eq!((v["usage"]["input_tokens"].as_u64(), v["total_cost_usd"].as_f64()), (Some(10), Some(0.02)));
 }
 
 #[test]

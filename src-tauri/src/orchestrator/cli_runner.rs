@@ -30,19 +30,12 @@ const ABS_CAP_SECS: u64 = 3600; // 60 minutes total
 /// Claude Code only: how long the process may stay open after its terminal
 /// `result` event. Recent CLIs keep `-p` alive to wait for background work
 /// the turn started (a dev server, a watch build); the stage's hand-off is the
-/// `result`, so the runner stops the CLI once this grace runs out. A result
-/// that leaves a background subagent, workflow or Monitor pending waits
-/// longer ([`BACKGROUND_TURN_WAIT_SECS`]): that work brings another turn.
+/// `result`, so the runner stops the CLI once this grace runs out.
 const SETTLE_AFTER_RESULT_SECS: u64 = 30;
-/// Claude Code only: the CLI's own ceiling on waiting for subagents,
-/// workflows and Monitor after its turn (`CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`;
-/// the docs' default cap is 10 minutes). Passed explicitly so it stays below
-/// the stage's [`ABS_CAP_SECS`] whatever the default becomes (#1820).
-pub(crate) const BG_WAIT_CEILING_MS: u64 = 600_000;
-/// How long a stage keeps reading after a `result` that left background
-/// work pending ([`BackgroundWatch`]): the CLI's own ceiling plus the settle
-/// grace, so its next turn's `result` or its own exit comes first.
-const BACKGROUND_TURN_WAIT_SECS: u64 = BG_WAIT_CEILING_MS / 1000 + SETTLE_AFTER_RESULT_SECS;
+/// Claude Code only: the CLI's own ceiling on waiting for subagents and
+/// Monitor after its turn (`CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`). Below
+/// [`SETTLE_AFTER_RESULT_SECS`], so the CLI's own clean exit comes first.
+pub(crate) const BG_WAIT_CEILING_MS: u64 = 25_000;
 
 #[derive(Deserialize, Debug, Default)]
 struct CliResult {
@@ -2512,6 +2505,8 @@ pub fn max_budget_args(cap: Option<f64>) -> Vec<String> {
 /// A [`TOOL_DEFERRED`] or [`DEFERRED_TOOL_UNAVAILABLE`] `terminal_reason` is
 /// read first, whatever the exit code and `is_error` say: Failed, the session
 /// kept for Resume ([`is_tool_deferred`], [`is_deferred_tool_unavailable`]).
+/// The turns the session ran (`num_turns`) go on `outcome.cli.turns`
+/// whatever the outcome; a line without them leaves it `None`.
 /// The calls Claude Code refused (`permission_denials`) go on
 /// `outcome.cli.refused_calls` whatever the outcome; a `Done` writer stage
 /// (diff or tests) also names them at the end of its artifact
@@ -2546,6 +2541,7 @@ pub fn parse_cli_result_redacting(
         outcome.artifact.text.push_str(&refused_handoff(&refused));
     }
     outcome.cli.refused_calls = refused;
+    outcome.cli.turns = parsed.num_turns.map(|n| u32::try_from(n).unwrap_or(u32::MAX));
     Ok(outcome)
 }
 
@@ -3767,10 +3763,9 @@ impl CliDialect {
     }
 
     /// Extra environment for the stage's CLI process. Claude: bound its own
-    /// waits on subagents, workflows and Monitor to [`BG_WAIT_CEILING_MS`],
-    /// below the wait the runner gives such work after a `result`
-    /// ([`BACKGROUND_TURN_WAIT_SECS`]) and the stage cap, so the CLI's next
-    /// turn or its own clean exit (EOF) comes before the runner stops it. Fast mode
+    /// waits on subagents and Monitor to [`BG_WAIT_CEILING_MS`], below the
+    /// settle grace after its `result` ([`SETTLE_AFTER_RESULT_SECS`]), so the
+    /// CLI's own clean exit (EOF) comes before the runner stops it. Fast mode
     /// is off for stages (`CLAUDE_CODE_DISABLE_FAST_MODE`): a stage runs at the
     /// rate its model was routed for, not the doubled fast-mode rate. MCP tasks
     /// run inside their tool call (`CLAUDE_CODE_DISABLE_MCP_TASK_BACKGROUND`):
@@ -4977,14 +4972,7 @@ pub(crate) fn retry_watchdog_notice(value: &Value, limits: &ReadLimits) -> Optio
 /// decides; otherwise the process env does. On/off as [`env_switch_on`]
 /// reads it. Pure.
 pub(crate) fn retry_watchdog_on(process: Option<&str>, settings: &[Value]) -> bool {
-    let in_settings = settings.iter().find_map(|doc| {
-        match doc.get("env").and_then(Value::as_object)?.get(RETRY_WATCHDOG_ENV)? {
-            Value::String(s) => Some(s.clone()),
-            Value::Null => None,
-            other => Some(other.to_string()),
-        }
-    });
-    env_switch_on(in_settings.as_deref().or(process))
+    env_switch_on(settings_env_value(RETRY_WATCHDOG_ENV, process, settings).as_deref())
 }
 
 /// [`retry_watchdog_on`] for a stage in `workspace`: the login-shell or app
@@ -5021,6 +5009,118 @@ fn stage_settings_docs(workspace: &std::path::Path) -> Vec<Value> {
         }
     }
     docs
+}
+
+/// Claude Code's switch that sends its requests to Amazon Bedrock.
+pub const USE_BEDROCK_ENV: &str = "CLAUDE_CODE_USE_BEDROCK";
+/// Claude Code's own wait on a silent model stream. 2.1.354: "Changed Bedrock
+/// requests with betas off or after a failed stream to wait up to 15 minutes
+/// and retry less, unless `CLAUDE_CODE_RETRY_WATCHDOG` is set;
+/// `CLAUDE_STREAM_IDLE_TIMEOUT_MS=300000` undoes it" (#1893).
+pub const STREAM_IDLE_TIMEOUT_ENV: &str = "CLAUDE_STREAM_IDLE_TIMEOUT_MS";
+/// The first Claude Code that waits up to [`BEDROCK_STREAM_WAIT_SECS`] on a
+/// Bedrock stream.
+pub const CLAUDE_BEDROCK_STREAM_WAIT: &str = "2.1.354";
+/// How long that Claude Code waits on a silent Bedrock stream by default.
+const BEDROCK_STREAM_WAIT_SECS: u64 = 900;
+
+/// A variable as a Claude stage's CLI sees it, from `process` (its value in
+/// the env the CLI process gets) and `settings`, the Claude Code settings
+/// documents whose `env` block it reads, highest precedence first: the first
+/// document that names it decides, otherwise the process env does. Pure.
+pub(crate) fn settings_env_value(key: &str, process: Option<&str>, settings: &[Value]) -> Option<String> {
+    settings
+        .iter()
+        .find_map(|doc| match doc.get("env").and_then(Value::as_object)?.get(key)? {
+            Value::String(s) => Some(s.clone()),
+            Value::Null => None,
+            other => Some(other.to_string()),
+        })
+        .or_else(|| process.map(str::to_string))
+}
+
+/// How long a Claude stage may stay silent while a model request is open
+/// (#1893), or `None` for today's plain window. Only a stage routed to
+/// Bedrock (`bedrock`) on a Claude Code known to be
+/// [`CLAUDE_BEDROCK_STREAM_WAIT`] or newer: [`STREAM_IDLE_TIMEOUT_ENV`]'s
+/// value when set (a positive number of ms), else 15 minutes, never below
+/// the plain window, plus [`COMMAND_RESULT_SLACK_SECS`]. Under
+/// [`RETRY_WATCHDOG_ENV`] Claude Code keeps its old wait, so without the
+/// variable the window stays as it was. Pure.
+pub(crate) fn stream_idle_window(
+    bedrock: bool,
+    stream_idle_timeout_ms: Option<&str>,
+    retry_watchdog: bool,
+    cli_version: Option<&str>,
+) -> Option<std::time::Duration> {
+    let new_cli = cli_version.is_some_and(|v| crate::agent_adapter::version_at_least(v, CLAUDE_BEDROCK_STREAM_WAIT));
+    if !bedrock || !new_cli {
+        return None;
+    }
+    let set = stream_idle_timeout_ms.and_then(|v| v.trim().parse::<u64>().ok()).filter(|ms| *ms > 0);
+    let wait = match set {
+        Some(ms) => std::time::Duration::from_millis(ms),
+        None if retry_watchdog => return None,
+        None => std::time::Duration::from_secs(BEDROCK_STREAM_WAIT_SECS),
+    };
+    Some(
+        wait.max(std::time::Duration::from_secs(IDLE_TIMEOUT_SECS))
+            .saturating_add(std::time::Duration::from_secs(COMMAND_RESULT_SLACK_SECS)),
+    )
+}
+
+/// [`stream_idle_window`] with [`USE_BEDROCK_ENV`] and
+/// [`STREAM_IDLE_TIMEOUT_ENV`] read through [`settings_env_value`]: `process`
+/// gives a variable's value in the CLI process's env. Pure.
+pub(crate) fn bedrock_stream_idle_window(
+    process: impl Fn(&str) -> Option<String>,
+    settings: &[Value],
+    retry_watchdog: bool,
+    cli_version: Option<&str>,
+) -> Option<std::time::Duration> {
+    let var = |key: &str| settings_env_value(key, process(key).as_deref(), settings);
+    stream_idle_window(
+        env_switch_on(var(USE_BEDROCK_ENV).as_deref()),
+        var(STREAM_IDLE_TIMEOUT_ENV).as_deref(),
+        retry_watchdog,
+        cli_version,
+    )
+}
+
+/// [`bedrock_stream_idle_window`] for a stage in `workspace`: the login-shell
+/// or app env ([`stage_env_value`]), then its settings
+/// ([`stage_settings_docs`]), as [`stage_retry_watchdog`] reads them.
+pub(crate) fn stage_stream_idle_window(
+    workspace: &std::path::Path,
+    cli_version: Option<&str>,
+    retry_watchdog: bool,
+) -> Option<std::time::Duration> {
+    bedrock_stream_idle_window(stage_env_value, &stage_settings_docs(workspace), retry_watchdog, cli_version)
+}
+
+/// The journal line when a Bedrock stage stays silent past the plain window
+/// while a model request is open: "waiting on a slow Bedrock stream (up to
+/// 15 min, as Claude Code does)". `window` is the stage's
+/// ([`stream_idle_window`]); the line names Claude Code's own wait.
+pub(crate) fn slow_stream_notice(window: std::time::Duration) -> String {
+    let wait = window.saturating_sub(std::time::Duration::from_secs(COMMAND_RESULT_SLACK_SECS));
+    format!("waiting on a slow Bedrock stream (up to {} min, as Claude Code does)", minutes(wait))
+}
+
+/// The stage error for an idle stall in the Bedrock stream window
+/// ([`ReadLimits::stream_idle`]): "timed out — no output for 16 minutes while
+/// waiting on a Bedrock stream (CLAUDE_STREAM_IDLE_TIMEOUT_MS shortens the
+/// wait)". `None` with a tool call open, after an API retry, or for a stall
+/// in any other window ([`idle_timeout_message`] then).
+pub(crate) fn slow_stream_timeout_message(stall: &IdleStall, limits: &ReadLimits) -> Option<String> {
+    if stall.tool.is_some() || stall.after_retry.is_some() || limits.stream_idle != Some(stall.window) {
+        return None;
+    }
+    let m = minutes(stall.window);
+    let unit = if m == 1 { "minute" } else { "minutes" };
+    Some(format!(
+        "timed out — no output for {m} {unit} while waiting on a Bedrock stream ({STREAM_IDLE_TIMEOUT_ENV} shortens the wait)"
+    ))
 }
 
 /// The stage error for an idle stall, after the CLI's name: "timed out — no
@@ -5068,11 +5168,13 @@ pub(crate) fn idle_timeout_message(stall: &IdleStall, cli_version: Option<&str>)
 /// still waiting out an API outage (CLAUDE_CODE_RETRY_WATCHDOG) after 65
 /// minutes". Only when the variable lengthened the wait: the window is past
 /// the longest one a retry gets without it ([`MAX_RETRY_DELAY`] plus
-/// `limits.idle`). `None` without the variable, after a shorter retry, with
-/// a tool call open, or when the last line was no retry
-/// ([`idle_timeout_message`] then).
+/// `limits.idle`) and isn't the Bedrock stream window
+/// ([`ReadLimits::stream_idle`]), which a short retry can sit inside. `None`
+/// without the variable, after a shorter retry, with a tool call open, or
+/// when the last line was no retry ([`idle_timeout_message`] then).
 pub(crate) fn retry_watchdog_timeout_message(stall: &IdleStall, limits: &ReadLimits) -> Option<String> {
-    let lengthened = stall.window > MAX_RETRY_DELAY.saturating_add(limits.idle);
+    let lengthened =
+        stall.window > MAX_RETRY_DELAY.saturating_add(limits.idle) && limits.stream_idle != Some(stall.window);
     if !limits.retry_watchdog || !lengthened || stall.tool.is_some() || stall.after_retry.is_none() {
         return None;
     }
@@ -5089,293 +5191,42 @@ pub(crate) fn long_command_notice(window: std::time::Duration) -> String {
     format!("waiting on a long command (up to {} min)", minutes(window))
 }
 
-/// Background work a Claude stage started that brings another turn when it
-/// ends (#1820): Claude Code waits for it after a `result`, then a task
-/// notification starts the turn that reads its results. A background
-/// command (`Bash` with `run_in_background`, a dev server) is not one: it may
-/// never end, so it keeps the plain settle grace.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BackgroundWork {
-    Subagent,
-    Workflow,
-    Monitor,
-    /// Not work Claude started but a turn: one that began after a `result`
-    /// (a top-level message, or the notification of watched work) and hasn't
-    /// reached its own `result` yet.
-    LaterTurn,
+/// Why a Claude stage stayed silent past the plain idle window, with the
+/// window it waits instead ([`read_stream`]'s `on_long_wait`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum LongWait {
+    /// A Bash/PowerShell call is open ([`ReadLimits::command_idle`]).
+    Command(std::time::Duration),
+    /// A model request is open on a Bedrock stage ([`ReadLimits::stream_idle`]).
+    Stream(std::time::Duration),
 }
 
-impl BackgroundWork {
-    /// "a background subagent", for the stop line ([`background_cut_line`]).
-    pub(crate) fn label(self) -> &'static str {
+impl LongWait {
+    /// The journal line: [`long_command_notice`] or [`slow_stream_notice`].
+    pub(crate) fn notice(self) -> String {
         match self {
-            BackgroundWork::Subagent => "a background subagent",
-            BackgroundWork::Workflow => "a background workflow",
-            BackgroundWork::Monitor => "a Monitor watch",
-            BackgroundWork::LaterTurn => "a later turn",
+            LongWait::Command(w) => long_command_notice(w),
+            LongWait::Stream(w) => slow_stream_notice(w),
         }
     }
 
-    /// The work a `system/task_started` `task_type` names; `None` for a
-    /// command or a type this doesn't know.
-    fn of_task_type(task_type: &str) -> Option<BackgroundWork> {
-        let t = task_type.to_ascii_lowercase();
-        if t.contains("bash") || t.contains("shell") {
-            None
-        } else if t.contains("workflow") {
-            Some(BackgroundWork::Workflow)
-        } else if t.contains("monitor") {
-            Some(BackgroundWork::Monitor)
-        } else if t.contains("agent") {
-            Some(BackgroundWork::Subagent)
-        } else {
-            None
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct PendingWork {
-    call: Option<String>,
-    task: Option<String>,
-    kind: BackgroundWork,
-}
-
-/// The [`BackgroundWork`] a Claude stage started and Claude Code hasn't yet
-/// reported finished. Started by a top-level `tool_use` (`Agent`/`Task` with
-/// `run_in_background`, `Monitor`) or a `system/task_started` whose
-/// `task_type` names an agent, workflow or monitor; finished by the
-/// `system/task_notification` that names its call or task. A subagent's own
-/// calls (`parent_tool_use_id`) are its business.
-///
-/// It also follows the turns after the first `result`: a top-level
-/// `assistant` or `user` message, or the notification of watched work, starts
-/// a later turn that stays open until its own `result`. And a notification
-/// whose `status` isn't `completed` (Claude Code stopped the work, at its own
-/// ceiling for one) leaves that work's results missing until a later
-/// `result` answers it.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct BackgroundWatch {
-    pending: Vec<PendingWork>,
-    /// Work Claude Code reported stopped, not completed, since the last
-    /// `result`.
-    stopped: Option<BackgroundWork>,
-    /// A `result` arrived.
-    answered: bool,
-    /// A turn started after the latest `result` and hasn't ended.
-    turn_open: bool,
-}
-
-impl BackgroundWatch {
-    pub(crate) fn observe(&mut self, v: &Value) {
-        if v.get("parent_tool_use_id").is_some_and(|p| !p.is_null()) {
-            return;
-        }
-        if is_result_event(v) {
-            self.answered = true;
-            self.turn_open = false;
-            self.stopped = None;
-            return;
-        }
-        let text = |key: &str| v.get(key).and_then(Value::as_str).map(str::to_string);
-        let kind = v.get("type").and_then(Value::as_str);
-        if matches!(kind, Some("assistant" | "user")) && self.answered {
-            self.turn_open = true;
-        }
-        match kind {
-            Some("assistant") => {
-                let content = v.get("message").and_then(|m| m.get("content")).and_then(Value::as_array);
-                for block in content.into_iter().flatten() {
-                    if block.get("type").and_then(Value::as_str) != Some("tool_use") {
-                        continue;
-                    }
-                    let name = block.get("name").and_then(Value::as_str).unwrap_or("");
-                    let background = block
-                        .get("input")
-                        .and_then(|i| i.get("run_in_background"))
-                        .and_then(Value::as_bool)
-                        == Some(true);
-                    let kind = match name {
-                        "Agent" | "Task" if background => BackgroundWork::Subagent,
-                        "Monitor" => BackgroundWork::Monitor,
-                        _ => continue,
-                    };
-                    let call = block.get("id").and_then(Value::as_str).map(str::to_string);
-                    self.pending.push(PendingWork { call, task: None, kind });
-                }
-            }
-            Some("system") => match v.get("subtype").and_then(Value::as_str) {
-                Some("task_started") => {
-                    let (call, task) = (text("tool_use_id"), text("task_id"));
-                    if let Some(i) = self.pending.iter().position(|p| call.is_some() && p.call == call) {
-                        self.pending[i].task = task;
-                    } else if let Some(kind) = text("task_type").as_deref().and_then(BackgroundWork::of_task_type) {
-                        self.pending.push(PendingWork { call, task, kind });
-                    }
-                }
-                Some("task_notification") => {
-                    let (call, task) = (text("tool_use_id"), text("task_id"));
-                    let names = |p: &PendingWork| (call.is_some() && p.call == call) || (task.is_some() && p.task == task);
-                    let Some(done) = self.pending.iter().position(names) else { return };
-                    let work = self.pending.remove(done);
-                    // No status reads as completed; any other one (failed,
-                    // stopped, killed) means its results never came.
-                    if text("status").is_some_and(|s| s != "completed") {
-                        self.stopped = self.stopped.or(Some(work.kind));
-                    }
-                    if self.answered {
-                        self.turn_open = true;
-                    }
-                }
-                _ => {}
-            },
-            _ => {}
-        }
-    }
-
-    /// The oldest work still pending, if any.
-    pub(crate) fn pending(&self) -> Option<BackgroundWork> {
-        self.pending.first().map(|p| p.kind)
-    }
-
-    /// A turn started after the latest `result` and hasn't reached its own.
-    pub(crate) fn turn_open(&self) -> bool {
-        self.turn_open
-    }
-
-    /// What the latest `result` hasn't answered if the run ends now: work
-    /// still pending, then work Claude Code stopped, then a later turn still
-    /// running. `None` before any `result`.
-    pub(crate) fn cut(&self) -> Option<BackgroundWork> {
-        if !self.answered {
-            return None;
-        }
-        self.pending()
-            .or(self.stopped)
-            .or(self.turn_open.then_some(BackgroundWork::LaterTurn))
-    }
-}
-
-/// The journal line, and the note on the hand-off, when the runner stopped
-/// a stage whose `work` was still running: its answer came before that
-/// work's results.
-pub(crate) fn background_cut_line(work: BackgroundWork) -> String {
-    format!(
-        "Stopped while {} was still working: this answer came before its results.",
-        work.label()
-    )
-}
-
-/// `outcome` with [`background_cut_line`] after its hand-off text, so the
-/// next stage and the reviewer don't read an interim answer as the final
-/// one. Unchanged without pending work or on a failed stage. Pure.
-pub(crate) fn with_background_cut(mut outcome: StageOutcome, pending: Option<BackgroundWork>) -> StageOutcome {
-    let Some(work) = pending else { return outcome };
-    if matches!(outcome.status, StageStatus::Failed) {
-        return outcome;
-    }
-    let note = background_cut_line(work);
-    let text = outcome.artifact.text.trim_end();
-    outcome.artifact.text = if text.is_empty() { note } else { format!("{text}\n\n{note}") };
-    outcome
-}
-
-/// The results of a Claude stage that ran more than one turn (#1820): when a
-/// later turn starts (a top-level `assistant` or `user` message after a
-/// `result`, or failing that the next `result`), the answer before it comes
-/// back, numbered from 1, for the journal's "Earlier answer (turn n)" — so
-/// it reads above that turn, not below the final answer.
-#[derive(Debug, Default)]
-pub(crate) struct EarlierAnswers {
-    turns: u32,
-    unread: Option<String>,
-}
-
-impl EarlierAnswers {
-    pub(crate) fn observe(&mut self, v: &Value) -> Option<(u32, String)> {
-        if v.get("parent_tool_use_id").is_some_and(|p| !p.is_null()) {
-            return None;
-        }
-        let earlier = if is_result_event(v) {
-            let text = v.get("result").and_then(Value::as_str).unwrap_or_default().trim().to_string();
-            let earlier = self.unread.replace(text).map(|t| (self.turns, t));
-            self.turns += 1;
-            earlier
-        } else if matches!(v.get("type").and_then(Value::as_str), Some("assistant" | "user")) {
-            self.unread.take().map(|t| (self.turns, t))
-        } else {
-            None
-        };
-        earlier.filter(|(_, t)| !t.is_empty())
-    }
-}
-
-/// The journal heading of an earlier turn's answer.
-pub(crate) fn earlier_answer_heading(turn: u32) -> String {
-    format!("Earlier answer (turn {turn})")
-}
-
-/// A later `result` line as the hand-off: `next`, with its `total_cost_usd`
-/// never below `prev`'s and its `usage` added to `prev`'s. Claude Code
-/// reports the session's running cost on each result but each turn's own
-/// tokens (assumed from the 2.1.353 fixtures, see their README), so the
-/// stage's cost never goes back and its tokens count every turn. `prev` is
-/// itself the line this built for the turns before, so the sum covers them
-/// all. A line that doesn't parse is kept as it is. Pure.
-pub(crate) fn later_result_line(prev: &str, next: &str) -> String {
-    let (Ok(before), Ok(mut v)) = (serde_json::from_str::<Value>(prev), serde_json::from_str::<Value>(next)) else {
-        return next.to_string();
-    };
-    let Some(obj) = v.as_object_mut() else { return next.to_string() };
-    if let Some(cost) = before.get("total_cost_usd").and_then(Value::as_f64) {
-        if obj.get("total_cost_usd").and_then(Value::as_f64).is_none_or(|now| now < cost) {
-            obj.insert("total_cost_usd".to_string(), serde_json::json!(cost));
-        }
-    }
-    if let Some(earlier) = before.get("usage").filter(|u| u.is_object()) {
-        let mut usage = obj.get("usage").filter(|u| u.is_object()).cloned().unwrap_or_else(|| serde_json::json!({}));
-        add_token_counts(&mut usage, earlier);
-        obj.insert("usage".to_string(), usage);
-    }
-    v.to_string()
-}
-
-/// Add every numeric count of `earlier` into `usage`, one level of nesting
-/// deep (`cache_creation.ephemeral_1h_input_tokens`). Other fields stay
-/// `usage`'s own.
-fn add_token_counts(usage: &mut Value, earlier: &Value) {
-    let (Some(into), Some(from)) = (usage.as_object_mut(), earlier.as_object()) else { return };
-    for (key, count) in from {
-        match into.get_mut(key) {
-            Some(now) if now.is_object() => add_token_counts(now, count),
-            Some(now) => {
-                if let (Some(a), Some(b)) = (now.as_u64(), count.as_u64()) {
-                    *now = serde_json::json!(a + b);
-                }
-            }
-            None if count.is_u64() || count.is_object() => {
-                into.insert(key.clone(), count.clone());
-            }
-            None => {}
+    fn slot(self) -> usize {
+        match self {
+            LongWait::Command(_) => 0,
+            LongWait::Stream(_) => 1,
         }
     }
 }
 
 /// How the stdout read loop ended — drives the post-loop handling.
-/// Each end that can carry a Claude `result` also carries what that result
-/// hadn't answered when the stream ended ([`BackgroundWatch::cut`]).
 #[derive(Debug)]
 pub(crate) enum ReadEnd {
-    /// The CLI closed its output: on its own after its last turn, or (the
-    /// cut set) when its own background-wait ceiling ran out first.
-    Eof(Option<String>, std::collections::VecDeque<String>, Option<BackgroundWork>),
-    Idle(Option<String>, std::collections::VecDeque<String>, IdleStall, Option<BackgroundWork>),
-    /// The stage cap.
-    AbsCap(Option<String>, std::collections::VecDeque<String>, Option<BackgroundWork>),
+    Eof(Option<String>, std::collections::VecDeque<String>),
+    Idle(Option<String>, std::collections::VecDeque<String>, IdleStall),
+    AbsCap(Option<String>, std::collections::VecDeque<String>),
     /// Claude emitted its `result` line and the process was still open
-    /// [`ReadLimits::settle`] later (waiting on a background command), or
-    /// [`ReadLimits::background`] later with background work still pending.
-    Settled(String, std::collections::VecDeque<String>, Option<BackgroundWork>),
+    /// [`ReadLimits::settle`] later (waiting on background work).
+    Settled(String, std::collections::VecDeque<String>),
 }
 
 /// Timing limits for [`read_stream`]: the consts above for a stage, short
@@ -5388,12 +5239,12 @@ pub(crate) struct ReadLimits {
     pub command_idle: std::time::Duration,
     pub cap: std::time::Duration,
     pub settle: std::time::Duration,
-    /// The wait after a `result` that left [`BackgroundWork`] pending (Claude
-    /// only; never shorter than `settle`): silence is expected meanwhile.
-    pub background: std::time::Duration,
     /// The user turned on [`RETRY_WATCHDOG_ENV`]: a retry's delay is waited
     /// out up to `cap` ([`retry_idle_window`]).
     pub retry_watchdog: bool,
+    /// The idle window while a model request is open on a stage Claude Code
+    /// routes to Bedrock ([`stream_idle_window`]); `None` keeps `idle`.
+    pub stream_idle: Option<std::time::Duration>,
 }
 
 impl ReadLimits {
@@ -5402,8 +5253,8 @@ impl ReadLimits {
         command_idle: std::time::Duration::from_secs(BASH_MAX_TIMEOUT_DEFAULT_MS / 1000 + COMMAND_RESULT_SLACK_SECS),
         cap: std::time::Duration::from_secs(ABS_CAP_SECS),
         settle: std::time::Duration::from_secs(SETTLE_AFTER_RESULT_SECS),
-        background: std::time::Duration::from_secs(BACKGROUND_TURN_WAIT_SECS),
         retry_watchdog: false,
+        stream_idle: None,
     };
 
     /// [`ReadLimits::STAGE`] with the command window from the stage env's
@@ -5425,47 +5276,37 @@ impl ReadLimits {
 ///
 /// Claude: while a Bash/PowerShell call is open ([`OpenTools`]) the idle
 /// window is [`ReadLimits::command_idle`] — Claude Code itself waits that
-/// long on a foreground command that prints nothing to the stream. The first
-/// time a stage stays silent past `idle` on that account, `on_long_wait` gets
-/// the window (the journal line). After a `system/api_retry` with a numeric
+/// long on a foreground command that prints nothing to the stream. On a
+/// Bedrock stage ([`ReadLimits::stream_idle`]), once `system/init` came and
+/// while no tool call is open and no `result` arrived, a model request is out
+/// and the window is that one: Claude Code waits up to 15 minutes on a slow
+/// Bedrock stream (#1893). The first time a stage stays silent past `idle` on
+/// either account, `on_long_wait` gets which and the window (the journal
+/// line). After a `system/api_retry` with a numeric
 /// `retry_delay_ms` the next silence may last that delay plus `idle`
 /// ([`retry_idle_window`]) — the CLI is waiting out its own backoff; the
 /// next line of any other kind goes back to the plain window. Codex keeps
 /// the plain idle window.
-///
-/// Claude, after a `result` (#1820): when [`BackgroundWatch`] still has work
-/// pending, that work brings another turn, so the loop keeps reading, silence
-/// included, until the next `result`, EOF, [`ReadLimits::background`] or the
-/// cap; otherwise the plain [`ReadLimits::settle`] grace applies (a dev
-/// server may hold the CLI open forever). Once a later turn has started
-/// ([`BackgroundWatch::turn_open`]) no settle applies: the loop reads until
-/// that turn's `result`, bounded by the idle window and the cap. Each later
-/// `result` restarts the wait and becomes the hand-off
-/// ([`later_result_line`]). Every end after a `result` names what it hadn't
-/// answered ([`BackgroundWatch::cut`]).
 pub(crate) async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
     stdout: R,
     dialect: CliDialect,
     limits: ReadLimits,
     mut on_event: impl FnMut(&Value),
-    mut on_long_wait: impl FnMut(std::time::Duration),
+    mut on_long_wait: impl FnMut(LongWait),
 ) -> ReadEnd {
     let mut reader = tokio::io::BufReader::new(stdout);
     let mut result_line: Option<String> = None;
-    // When the latest `result` line arrived — starts the settle grace. Reset
-    // only by a later `result`: a background server that keeps logging must
-    // not hold the stage open.
+    // When the `result` line arrived — starts the settle grace. Not reset by
+    // later lines: a background server that keeps logging must not hold the
+    // stage open.
     let mut result_at: Option<std::time::Instant> = None;
-    // How long after that `result` the stage may stay open: `settle`, or
-    // `background` when it left work pending that brings another turn.
-    let mut result_wait = limits.settle;
-    let mut background = BackgroundWatch::default();
     let mut tail: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     let mut raw: Vec<u8> = Vec::new();
     let started = std::time::Instant::now();
-    let settled = |at: Option<std::time::Instant>, wait: std::time::Duration| at.is_some_and(|t| t.elapsed() >= wait);
+    let settled = |at: Option<std::time::Instant>| at.is_some_and(|t| t.elapsed() >= limits.settle);
     let mut open = OpenTools::default();
-    let mut long_wait_noted = false;
+    // Which long waits were journaled already, by [`LongWait::slot`].
+    let mut long_wait_noted = [false; 2];
     // The last line was a Claude `system/api_retry`: its cause and the
     // silence it allows ([`retry_idle_window`]).
     let mut retry_wait: Option<(String, std::time::Duration)> = None;
@@ -5474,67 +5315,77 @@ pub(crate) async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
     let mut awaiting_request = false;
     let mut past_start_up = false;
     loop {
-        // The settle or background wait counts from the latest `result`
-        // only while no later turn runs: a turn that started is read to its
-        // own `result`, bounded by the idle window and the cap.
-        let waiting_since = if background.turn_open() { None } else { result_at };
-        if settled(waiting_since, result_wait) {
+        if settled(result_at) {
             if let Some(line) = result_line.take() {
-                return ReadEnd::Settled(line, tail, background.cut());
+                return ReadEnd::Settled(line, tail);
             }
         }
         let elapsed = started.elapsed();
         if elapsed >= limits.cap {
-            return ReadEnd::AbsCap(result_line, tail, background.cut());
+            return ReadEnd::AbsCap(result_line, tail);
         }
         raw.clear();
         let command = open.command_open();
-        let mut window = if command { limits.command_idle.max(limits.idle) } else { limits.idle };
+        // A model request is out on a Bedrock stage: start-up is over, no
+        // tool call is open and the turn hasn't ended.
+        let stream = limits.stream_idle.filter(|_| {
+            dialect == CliDialect::Claude
+                && open.latest().is_none()
+                && result_at.is_none()
+                && (awaiting_request || past_start_up)
+        });
+        let mut window = match (command, stream) {
+            (true, _) => limits.command_idle.max(limits.idle),
+            (false, Some(s)) => s.max(limits.idle),
+            (false, None) => limits.idle,
+        };
         if let Some((_, w)) = &retry_wait {
             window = window.max(*w);
         }
-        if waiting_since.is_some() && result_wait > limits.settle {
-            // Background work after a `result`: the CLI is silent until it
-            // ends, so the wait for the next turn is the window.
-            window = window.max(result_wait);
-        }
+        // A retry's wait is its own; only these are journaled.
+        let long = match (command, stream) {
+            (true, _) => Some(LongWait::Command(window)),
+            (false, Some(_)) if retry_wait.is_none() => Some(LongWait::Stream(window)),
+            _ => None,
+        };
         let mut wait = window.min(limits.cap - elapsed);
-        if let Some(at) = waiting_since {
-            wait = wait.min(result_wait.saturating_sub(at.elapsed()));
+        if let Some(at) = result_at {
+            wait = wait.min(limits.settle.saturating_sub(at.elapsed()));
         }
-        let read = if command && wait > limits.idle {
-            // Only an open command waits past `idle`: say so once when it
-            // does, then wait out the rest. `raw` keeps a partial line.
-            let first = tokio::time::timeout(limits.idle, reader.read_until(b'\n', &mut raw)).await;
-            match first {
-                Err(_) => {
-                    if !long_wait_noted {
-                        long_wait_noted = true;
-                        on_long_wait(window);
+        let read = match long.filter(|_| wait > limits.idle) {
+            Some(kind) => {
+                // Only an open command or a Bedrock request waits past `idle`:
+                // say so once when it does, then wait out the rest. `raw`
+                // keeps a partial line.
+                let first = tokio::time::timeout(limits.idle, reader.read_until(b'\n', &mut raw)).await;
+                match first {
+                    Err(_) => {
+                        if !long_wait_noted[kind.slot()] {
+                            long_wait_noted[kind.slot()] = true;
+                            on_long_wait(kind);
+                        }
+                        tokio::time::timeout(wait - limits.idle, reader.read_until(b'\n', &mut raw)).await
                     }
-                    tokio::time::timeout(wait - limits.idle, reader.read_until(b'\n', &mut raw)).await
+                    done => done,
                 }
-                done => done,
             }
-        } else {
-            tokio::time::timeout(wait, reader.read_until(b'\n', &mut raw)).await
+            None => tokio::time::timeout(wait, reader.read_until(b'\n', &mut raw)).await,
         };
         match read {
             Err(_) => {
                 // Timed out after `wait`: the settle grace ran out, the
                 // absolute cap was reached, or it's a genuine idle stall.
-                if settled(waiting_since, result_wait) {
+                if settled(result_at) {
                     continue;
                 }
                 if started.elapsed() >= limits.cap {
-                    return ReadEnd::AbsCap(result_line, tail, background.cut());
+                    return ReadEnd::AbsCap(result_line, tail);
                 }
                 let after_retry = retry_wait.map(|(cause, _)| cause);
                 return ReadEnd::Idle(
                     result_line,
                     tail,
                     IdleStall { tool: open.latest().cloned(), window, after_retry, before_first_request: awaiting_request },
-                    background.cut(),
                 );
             }
             Ok(Ok(0)) => break,  // EOF
@@ -5558,26 +5409,18 @@ pub(crate) async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
                 crate::orchestrator::live::api_retry_delay(&value).map(|d| retry_idle_window(&limits, d)),
             );
             open.observe(&value);
-            background.observe(&value);
             if shows_a_request(&value) || is_result_event(&value) {
                 past_start_up = true;
             }
             awaiting_request = !past_start_up && (awaiting_request || is_init_event(&value));
             if is_result_event(&value) {
-                result_line = Some(match result_line.as_deref() {
-                    Some(prev) => later_result_line(prev, trimmed),
-                    None => trimmed.to_string(),
-                });
-                result_at = Some(std::time::Instant::now());
-                result_wait = match background.pending() {
-                    Some(_) => limits.background.max(limits.settle),
-                    None => limits.settle,
-                };
+                result_line = Some(trimmed.to_string());
+                result_at.get_or_insert_with(std::time::Instant::now);
             }
         }
         on_event(&value);
     }
-    ReadEnd::Eof(result_line, tail, background.cut())
+    ReadEnd::Eof(result_line, tail)
 }
 
 /// How long each polite signal in `stop_cli_child` gets before it escalates.
@@ -6235,21 +6078,28 @@ impl CliRunner {
         // The answer streamed after the stage's last tool call: the artifact
         // when `result` holds only its end (#1766, below).
         let final_answer = parking_lot::Mutex::new(FinalAnswerWatch::default());
-        // A turn that background work started (#1820): the answer before it
-        // stays in the journal; the last one is the hand-off.
-        let earlier_answers = parking_lot::Mutex::new(EarlierAnswers::default());
         // Claude Code's own unattended retry mode, when the user turned it on
         // (#1478): a reported retry delay is waited out up to the hard cap.
         let retry_watchdog = dialect == CliDialect::Claude && stage_retry_watchdog(&ctx.workspace_path);
-        let limits = ReadLimits::for_stage(stage_env_value("BASH_MAX_TIMEOUT_MS").as_deref(), retry_watchdog);
+        // A stage Claude Code routes to Bedrock waits on a slow stream as long
+        // as Claude Code 2.1.354+ does (#1893); unknown version: today's window.
+        let stream_idle = if dialect == CliDialect::Claude {
+            stage_stream_idle_window(
+                &ctx.workspace_path,
+                cli_version.as_ref().and_then(|v| v.version.as_deref()),
+                retry_watchdog,
+            )
+        } else {
+            None
+        };
+        let limits = ReadLimits {
+            stream_idle,
+            ..ReadLimits::for_stage(stage_env_value("BASH_MAX_TIMEOUT_MS").as_deref(), retry_watchdog)
+        };
         let on_event = |value: &Value| match dialect {
             CliDialect::Claude => {
                 sandbox_watch_in_loop.lock().observe(value);
                 final_answer.lock().observe(value);
-                if let Some((turn, text)) = earlier_answers.lock().observe(value) {
-                    emitter.notice(&earlier_answer_heading(turn));
-                    emitter.text(&text);
-                }
                 if transcript_not_saved_event(value) {
                     transcript_warned_in_loop.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -6327,7 +6177,7 @@ impl CliRunner {
                 codex_accum.lock().session_id.as_deref(),
             )
         };
-        let on_long_wait = |window: std::time::Duration| emitter.notice(&long_command_notice(window));
+        let on_long_wait = |wait: LongWait| emitter.notice(&wait.notice());
         let read_loop = read_stream(stdout, dialect, limits, on_event, on_long_wait);
 
         // Race the child's output against the director's stop signal: poll the
@@ -6398,19 +6248,17 @@ impl CliRunner {
             }
         };
         let bin = dialect.binary();
-        // `cut`: the run ended (the runner stopped it, or Claude Code's own
-        // background-wait ceiling did) with background work or a later turn
-        // its last `result` hadn't answered (#1820).
-        let (result_line, tail, timeout_kind, settled, cut) = match read_end {
-            ReadEnd::Eof(r, t, pending) => (r, t, None, false, pending),
-            ReadEnd::Idle(r, t, stall, pending) => {
+        let (result_line, tail, timeout_kind, settled) = match read_end {
+            ReadEnd::Eof(r, t) => (r, t, None, false),
+            ReadEnd::Idle(r, t, stall) => {
                 let known = cli_version.as_ref().and_then(|v| v.version.as_deref());
                 let msg = retry_watchdog_timeout_message(&stall, &limits)
+                    .or_else(|| slow_stream_timeout_message(&stall, &limits))
                     .unwrap_or_else(|| idle_timeout_message(&stall, known));
-                (r, t, Some(msg), false, pending)
+                (r, t, Some(msg), false)
             }
-            ReadEnd::AbsCap(r, t, pending) => (r, t, Some("exceeded the 60-minute cap".to_string()), false, pending),
-            ReadEnd::Settled(r, t, pending) => (Some(r), t, None, true, pending),
+            ReadEnd::AbsCap(r, t) => (r, t, Some("exceeded the 60-minute cap".to_string()), false),
+            ReadEnd::Settled(r, t) => (Some(r), t, None, true),
         };
         // Is there a salvageable terminal state? Claude: a captured `result`
         // line (authoritative — the CLI declared itself finished). Codex has
@@ -6450,16 +6298,13 @@ impl CliRunner {
         // existing wait-hiccup comment). Otherwise (clean EOF) wait normally.
         let exit_success = if salvaged {
             stop_cli_child(&mut child, STOP_GRACE).await;
-            if cut.is_none() && settled {
+            if settled {
                 emitter.notice("stage finished · stopped background work it left running");
             }
             true
         } else {
             child.wait().await.map(|s| s.success()).unwrap_or(true)
         };
-        if let (Some(work), true) = (cut, has_terminal) {
-            emitter.notice(&background_cut_line(work));
-        }
         let stderr_out = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             stderr_task,
@@ -6575,7 +6420,7 @@ impl CliRunner {
                             decisive,
                         );
                         let warned = transcript_warned.load(std::sync::atomic::Ordering::Relaxed);
-                        Ok(with_background_cut(apply_question_guard(drop_unsaved_transcript(outcome, warned)), cut))
+                        Ok(apply_question_guard(drop_unsaved_transcript(outcome, warned)))
                     }
                     Err(_) => Ok(failed_stage(&format!(
                         "claude produced no parseable result: {}",

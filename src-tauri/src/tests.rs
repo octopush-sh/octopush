@@ -326,6 +326,178 @@ mod db_tests {
 }
 
 #[cfg(test)]
+mod builtin_crew_effort_tests {
+    use crate::db::Db;
+    use crate::orchestrator::cli_runner::{dialect_for_model, CliDialect};
+    use crate::providers::Effort;
+    use tempfile::NamedTempFile;
+
+    /// #1895: a Claude Code CLI stage with no effort runs at Claude Code's
+    /// per-model default, which 2.1.354 moved to medium on Opus 5.6 and
+    /// Sonnet 5.6. Every built-in crew's Claude Code stage states its own, so
+    /// an upstream default change never moves it.
+    #[test]
+    fn every_builtin_claude_code_stage_states_its_effort() {
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        db.seed_builtin_pipelines().unwrap();
+        let mut seen = 0;
+        for p in db.list_pipelines().unwrap().into_iter().filter(|p| p.is_builtin) {
+            for s in db.get_pipeline_stages(&p.id).unwrap() {
+                if s.substrate != "cli" || dialect_for_model(&s.agent_model) != CliDialect::Claude {
+                    continue;
+                }
+                seen += 1;
+                assert!(s.effort.is_some(), "{} · {} (position {}) has no effort", p.name, s.role, s.position);
+            }
+        }
+        assert!(seen >= 4, "the built-in crews have Claude Code stages to check ({seen})");
+    }
+
+    #[test]
+    fn the_claude_code_build_crew_reviews_at_high() {
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        db.seed_builtin_pipelines().unwrap();
+        let crew = db.list_pipelines().unwrap().into_iter().find(|p| p.is_builtin && p.name == "Claude Code build").unwrap();
+        let efforts: Vec<(String, Option<Effort>)> =
+            db.get_pipeline_stages(&crew.id).unwrap().into_iter().map(|s| (s.role, s.effort)).collect();
+        assert_eq!(
+            efforts,
+            vec![
+                ("plan".to_string(), None), // an API stage: no effort is no thinking, not a default
+                ("implement".to_string(), Some(Effort::High)),
+                ("code_review".to_string(), Some(Effort::High)),
+                ("test".to_string(), Some(Effort::Medium)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_claude_code_stage_with_no_effort_runs_at_the_default() {
+        use crate::orchestrator::runs_at_claude_default_effort as by_default;
+        assert!(by_default("cli", "claude-sonnet-5-6", None));
+        assert!(by_default("cli", "opus", None));
+        assert!(!by_default("cli", "claude-sonnet-5-6", Some(Effort::Medium)), "its own level");
+        assert!(!by_default("cli", "gpt-5.5", None), "Codex");
+        assert!(!by_default("api", "claude-sonnet-5-6", None), "no effort on the API is no thinking");
+    }
+
+    /// An escalated attempt runs on the escalate model at the escalate effort,
+    /// so that, not the base fields, decides whether it ran at the default.
+    #[test]
+    fn an_escalated_attempt_is_judged_on_what_it_runs_with() {
+        use crate::orchestrator::attempt_runs_at_claude_default_effort;
+        let by_default = |stage: &crate::db::RunStageRow| attempt_runs_at_claude_default_effort(stage, stage.effort);
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        db.insert_project("p", "P", "/tmp/p").unwrap();
+        db.insert_workspace("ws", "p", "ws", "", "main", None, "", None).unwrap();
+        let pid = db.insert_pipeline("P", "d", false).unwrap();
+        db.insert_pipeline_stage(&pid, 0, "implement", "claude-sonnet-5-6", "cli", false, None, 0, None, 25).unwrap();
+        let run = db.create_run("ws", &pid, "t", None, None, &[]).unwrap();
+        let stage = || db.list_run_stages(&run).unwrap().remove(0);
+        let set = |sql: &str| {
+            db.conn_ref().execute(sql, []).unwrap();
+        };
+        assert!(by_default(&stage()), "no level of its own, not escalated");
+        set("UPDATE run_stages SET escalate_effort = 'high'");
+        assert!(by_default(&stage()), "an escalation policy alone changes nothing until it fires");
+        set("UPDATE run_stages SET escalated = 1");
+        assert!(!by_default(&stage()), "escalated to high: its own level");
+        set("UPDATE run_stages SET escalate_effort = NULL, escalate_model = 'gpt-5.5'");
+        assert!(!by_default(&stage()), "escalated to Codex: not Claude Code's default");
+        set("UPDATE run_stages SET escalate_model = 'opus'");
+        assert!(by_default(&stage()), "escalated to another Claude model with no level");
+        set("UPDATE run_stages SET escalate_model = NULL, effort = 'medium', escalated = 0");
+        assert!(!by_default(&stage()));
+    }
+
+    /// An organization's level (#1502) is written over `effort` when a stage
+    /// runs, so what the stage itself states is kept apart from it.
+    #[test]
+    fn a_stage_states_only_its_own_effort() {
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        db.insert_project("p", "P", "/tmp/p").unwrap();
+        db.insert_workspace("ws", "p", "ws", "", "main", None, "", None).unwrap();
+        let pid = db.insert_pipeline("P", "d", false).unwrap();
+        for role in ["implement", "code_review"] {
+            db.insert_pipeline_stage(&pid, (role == "code_review") as i64, role, "claude-sonnet-5-6", "cli", false, None, 0, None, 25).unwrap();
+        }
+        db.conn_ref().execute("UPDATE pipeline_stages SET effort = 'max' WHERE position = 1", []).unwrap();
+        let run = db.create_run("ws", &pid, "t", None, None, &[]).unwrap();
+        let stated = || -> Vec<_> { db.list_run_stages(&run).unwrap().iter().map(|s| db.stated_effort(s).unwrap()).collect() };
+        assert_eq!(stated(), vec![None, Some(Effort::Max)]);
+        for s in db.list_run_stages(&run).unwrap() {
+            db.set_run_stage_effort(&s.id, Some(Effort::High)).unwrap();
+        }
+        assert_eq!(stated(), vec![None, Some(Effort::High)], "the first states none; the second its own, capped");
+        // A run from before this was kept: `effort` is all there is.
+        db.conn_ref().execute("ALTER TABLE run_stages DROP COLUMN states_effort", []).unwrap();
+        drop(db);
+        let db = Db::open(tmp.path()).unwrap();
+        for s in db.list_run_stages(&run).unwrap() {
+            assert_eq!(db.stated_effort(&s).unwrap(), Some(Effort::High));
+        }
+    }
+
+    /// A stage that ran before this was recorded is unknown: reading it as "its
+    /// own level" would put it on the wrong side of the comparison.
+    #[test]
+    fn a_run_stage_records_whether_it_ran_at_the_default() {
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        db.insert_project("p", "P", "/tmp/p").unwrap();
+        db.insert_workspace("ws", "p", "ws", "", "main", None, "", None).unwrap();
+        let pid = db.insert_pipeline("P", "d", false).unwrap();
+        db.insert_pipeline_stage(&pid, 0, "code_review", "claude-sonnet-5-6", "cli", false, None, 0, None, 25).unwrap();
+        let run = db.create_run("ws", &pid, "t", None, None, &[]).unwrap();
+        let stage = db.list_run_stages(&run).unwrap().remove(0).id;
+        assert_eq!(db.run_stage_effort_default(&stage).unwrap(), None, "not recorded until it runs");
+        db.set_run_stage_effort_default(&stage, true).unwrap();
+        assert_eq!(db.run_stage_effort_default(&stage).unwrap(), Some(true));
+        db.set_run_stage_effort_default(&stage, false).unwrap();
+        assert_eq!(db.run_stage_effort_default(&stage).unwrap(), Some(false));
+        assert_eq!(db.run_stage_effort_default("no-such-stage").unwrap(), None);
+        // The update that adds the column: a stage that ran before it.
+        db.complete_run_stage(&stage, "done", 10, 5, 0, 0, 0.1, None).unwrap();
+        db.conn_ref().execute("ALTER TABLE run_stages DROP COLUMN effort_default", []).unwrap();
+        drop(db);
+        let db = Db::open(tmp.path()).unwrap();
+        assert_eq!(db.list_run_stages(&run).unwrap()[0].status, "done");
+        assert_eq!(db.run_stage_effort_default(&stage).unwrap(), None, "an older run is unknown, not its own level");
+    }
+
+    /// The launcher follows a fork (Pin medium on a built-in crew), so the copy
+    /// keeps what the crew chose beside its stages.
+    #[test]
+    fn a_fork_keeps_the_crews_resume_after_a_plan_limit() {
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        db.seed_builtin_pipelines().unwrap();
+        let find = |id: &str| db.list_pipelines().unwrap().into_iter().find(|p| p.id == id).unwrap();
+        let builtin = db.list_pipelines().unwrap().into_iter().find(|p| p.is_builtin && p.name == "Claude Code build").unwrap();
+        let draft = crate::db::StageDraft {
+            role: "plan".into(), agent_model: "claude-haiku-4-5".into(), substrate: "api".into(),
+            checkpoint: false, loop_target_position: None, loop_max_iterations: 0, loop_mode: None,
+            max_iterations: 25, pos_x: None, pos_y: None, parents: Vec::new(), tools: None,
+            custom_name: None, instructions: None, effort: None,
+            escalate_model: None, escalate_effort: None, mcp_servers: vec![], parallel_safe: false,
+        };
+        for chosen in [Some(false), Some(true), None] {
+            db.set_pipeline_plan_auto_resume(&builtin.id, chosen).unwrap();
+            let fork = db.save_pipeline(Some(builtin.id.clone()), "Copy", "d", std::slice::from_ref(&draft)).unwrap();
+            assert_ne!(fork, builtin.id);
+            assert_eq!(find(&fork).plan_auto_resume, chosen);
+            assert_eq!(find(&builtin.id).plan_auto_resume, chosen, "the built-in keeps its own");
+        }
+        let new = db.save_pipeline(None, "New", "d", &[draft]).unwrap();
+        assert_eq!(find(&new).plan_auto_resume, None, "a new crew follows the default");
+    }
+}
+
+#[cfg(test)]
 mod workspace_tests {
     use crate::db::Db;
     use tempfile::NamedTempFile;
@@ -5156,6 +5328,71 @@ mod run_crud_tests {
     }
 
     #[test]
+    fn a_stage_stores_its_turns_and_none_is_null_not_zero() {
+        // #1876: evals read `run_stages.turns`; a stage that reported none
+        // must not read as one that used none.
+        let db = test_db();
+        let ws = seed_workspace(&db);
+        let pid = db.insert_pipeline("P", "d", false).unwrap();
+        db.insert_pipeline_stage(&pid, 0, "implement", "claude-opus-5-5", "cli", false, None, 0, None, 25)
+            .unwrap();
+        let run = db.create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        let stage = db.list_run_stages(&run).unwrap()[0].id.clone();
+        assert_eq!(db.run_stage_turns(&stage).unwrap(), None, "a new stage has reported nothing");
+
+        db.set_run_stage_turns(&stage, Some(7)).unwrap();
+        assert_eq!(db.run_stage_turns(&stage).unwrap(), Some(7));
+        // A reported 0 stays 0; nothing reported is NULL in the row itself.
+        db.set_run_stage_turns(&stage, Some(0)).unwrap();
+        assert_eq!(db.run_stage_turns(&stage).unwrap(), Some(0));
+        db.set_run_stage_turns(&stage, None).unwrap();
+        assert_eq!(db.run_stage_turns(&stage).unwrap(), None);
+        let raw: Option<i64> =
+            db.conn_ref().query_row("SELECT turns FROM run_stages WHERE id = ?1", [&stage], |r| r.get(0)).unwrap();
+        assert_eq!(raw, None, "stored as NULL, never 0");
+        // A re-run's reset forgets the last attempt's count.
+        db.set_run_stage_turns(&stage, Some(3)).unwrap();
+        db.reset_run_stage(&stage, None, None).unwrap();
+        assert_eq!(db.run_stage_turns(&stage).unwrap(), None);
+    }
+
+    #[test]
+    fn migrate_adds_the_stage_turns_column_to_an_older_database() {
+        // #1876: a database from before `run_stages.turns` loads; its stages
+        // read as not reported (NULL), never as 0 turns.
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let (run, stage) = {
+            let db = Db::open(tmp.path()).unwrap();
+            let ws = seed_workspace(&db);
+            let pid = db.insert_pipeline("P", "d", false).unwrap();
+            db.insert_pipeline_stage(&pid, 0, "implement", "claude-opus-5-5", "api", false, None, 0, None, 25)
+                .unwrap();
+            let run = db.create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+            let stage = db.list_run_stages(&run).unwrap()[0].id.clone();
+            db.complete_run_stage(&stage, "done", 1000, 500, 0, 0, 0.12, None).unwrap();
+            db.conn_ref().execute_batch("ALTER TABLE run_stages DROP COLUMN turns;").unwrap();
+            (run, stage)
+        };
+        let db = Db::open(tmp.path()).unwrap();
+        let notnull: i64 = {
+            let mut stmt = db.conn_ref().prepare("PRAGMA table_info(run_stages)").unwrap();
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(3)?))).unwrap();
+            let cols: Vec<(String, i64)> = rows.map(Result::unwrap).collect();
+            cols.iter().find(|(n, _)| n == "turns").expect("turns missing").1
+        };
+        assert_eq!(notnull, 0, "turns must be nullable");
+        let stages = db.list_run_stages(&run).unwrap();
+        assert_eq!(stages[0].status, "done", "the older stage loads as it was");
+        assert_eq!(db.run_stage_turns(&stage).unwrap(), None);
+        db.set_run_stage_turns(&stage, Some(4)).unwrap();
+        assert_eq!(db.run_stage_turns(&stage).unwrap(), Some(4));
+        // Opening it again changes nothing.
+        drop(db);
+        let db = Db::open(tmp.path()).unwrap();
+        assert_eq!(db.run_stage_turns(&stage).unwrap(), Some(4));
+    }
+
+    #[test]
     fn a_stage_keeps_its_last_context_reading_until_it_restarts() {
         // #895: the Direct context meter reads these two columns.
         let db = test_db();
@@ -6414,6 +6651,53 @@ mod orchestrator_tests {
         assert!(reloaded.escalated, "the sticky flag is set");
         assert_eq!(reloaded.status, "pending", "the stage is reset to pending for the retry");
         assert!(reloaded.error.is_none(), "the prior failure is cleared");
+    }
+
+    /// #1895: every attempt records whether it left its effort to Claude Code,
+    /// before it runs, judged on what the stage states: the first one does, the
+    /// retry escalates to high, and a later run on the base tier does again. An
+    /// organization's level that an earlier attempt ran at, left in `effort`,
+    /// is neither the stage's own nor passed as its own.
+    #[tokio::test]
+    async fn each_attempt_records_whether_it_ran_at_claude_codes_default() {
+        struct FailsOnce {
+            db: Arc<Mutex<Db>>,
+            seen: Arc<Mutex<Vec<(Option<bool>, Option<crate::providers::Effort>)>>>,
+        }
+        #[async_trait::async_trait]
+        impl AgentRunner for FailsOnce {
+            async fn run(&self, stage: &StageSpec, input: &StageInput, ctx: &StageContext) -> crate::error::AppResult<StageOutcome> {
+                let recorded = self.db.lock().run_stage_effort_default(&stage.stage_id)?;
+                self.seen.lock().push((recorded, stage.effort));
+                let mut out = MockRunner.run(stage, input, ctx).await?;
+                if self.seen.lock().len() == 1 {
+                    out.status = StageStatus::Failed;
+                    out.error = Some("boom".into());
+                }
+                Ok(out)
+            }
+        }
+        use crate::providers::Effort;
+        let (db, run) = esc_run_on("cli", "claude-sonnet-5-6", None, None, Some("high"));
+        let id = db.lock().list_run_stages(&run).unwrap()[0].id.clone();
+        let organization = |db: &Db| db.set_run_stage_effort(&id, Some(Effort::Medium)).unwrap();
+        organization(&db.lock());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let runner = FailsOnce { db: Arc::clone(&db), seen: Arc::clone(&seen) };
+        let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let orch = Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(runner));
+        orch.run_to_pause(&run).await.unwrap();
+        assert_eq!(*seen.lock(), vec![(Some(true), None), (Some(false), Some(Effort::High))]);
+        // Back to the base tier on a model of the director's choice.
+        {
+            let db = db.lock();
+            organization(&db);
+            db.reset_run_stage(&id, Some("claude-opus-5-6"), None).unwrap();
+            assert_eq!(db.run_stage_effort_default(&id).unwrap(), Some(false), "what the retry recorded");
+            db.set_run_status(&run, "running", false).unwrap();
+        }
+        orch.run_to_pause(&run).await.unwrap();
+        assert_eq!(seen.lock()[2..], [(Some(true), None)]);
     }
 
     #[test]
@@ -15780,8 +16064,8 @@ wait
             command_idle: Duration::from_secs(20),
             cap: Duration::from_secs(60),
             settle: Duration::from_millis(200),
-            background: Duration::from_millis(200),
             retry_watchdog: false,
+            stream_idle: None,
         };
         let end = tokio::time::timeout(
             Duration::from_secs(10),
@@ -18658,8 +18942,8 @@ mod live_tests {
             command_idle: Duration::from_secs(20),
             cap: Duration::from_secs(60),
             settle: Duration::from_millis(150),
-            background: Duration::from_millis(150),
             retry_watchdog: false,
+            stream_idle: None,
         };
         // Read a stream to EOF the way the runner does, keyed by message id.
         let read = |events: &[serde_json::Value]| {
@@ -18677,7 +18961,7 @@ mod live_tests {
                 },
                 |_| {},
             ));
-            assert!(matches!(end, ReadEnd::Eof(None, _, None)), "expected EOF with no result, got {end:?}");
+            assert!(matches!(end, ReadEnd::Eof(None, _)), "expected EOF with no result, got {end:?}");
             map
         };
         // An Opus 5 stage and its Haiku subagent each streamed a message, then the CLI died.
@@ -26866,9 +27150,11 @@ mod crew_tests {
 #[cfg(test)]
 mod cli_command_idle_tests {
     use crate::orchestrator::cli_runner::{
-        command_idle_window, idle_timeout_message, long_command_notice, read_stream, retry_idle_window,
-        retry_watchdog_notice, retry_watchdog_on, retry_watchdog_timeout_message, stage_retry_watchdog, CliDialect,
-        IdleStall, OpenTool, OpenTools, ReadEnd, ReadLimits,
+        bedrock_stream_idle_window, command_idle_window, idle_timeout_message, long_command_notice, read_stream,
+        retry_idle_window, retry_watchdog_notice, retry_watchdog_on, retry_watchdog_timeout_message,
+        settings_env_value, slow_stream_notice, slow_stream_timeout_message, stage_retry_watchdog,
+        stage_stream_idle_window, stream_idle_window, CliDialect, IdleStall, LongWait, OpenTool, OpenTools, ReadEnd,
+        ReadLimits,
     };
     use serde_json::{json, Value};
     use std::time::{Duration, Instant};
@@ -26879,8 +27165,8 @@ mod cli_command_idle_tests {
         command_idle: Duration::from_millis(1500),
         cap: Duration::from_secs(20),
         settle: Duration::from_secs(5),
-        background: Duration::from_secs(5),
         retry_watchdog: false,
+        stream_idle: None,
     };
 
     fn tool_use(id: &str, name: &str, command: &str) -> Value {
@@ -26917,13 +27203,23 @@ mod cli_command_idle_tests {
         (rx, task)
     }
 
-    async fn read(script: Vec<Option<Value>>, pause: Duration, eof: bool, dialect: CliDialect) -> (ReadEnd, Vec<Duration>, Duration) {
+    async fn read(script: Vec<Option<Value>>, pause: Duration, eof: bool, dialect: CliDialect) -> (ReadEnd, Vec<LongWait>, Duration) {
+        read_with(LIMITS, script, pause, eof, dialect).await
+    }
+
+    async fn read_with(
+        limits: ReadLimits,
+        script: Vec<Option<Value>>,
+        pause: Duration,
+        eof: bool,
+        dialect: CliDialect,
+    ) -> (ReadEnd, Vec<LongWait>, Duration) {
         let (rx, task) = stdout(script, pause, eof);
         let started = Instant::now();
         let mut notes = Vec::new();
         let end = tokio::time::timeout(
             Duration::from_secs(10),
-            read_stream(rx, dialect, LIMITS, |_| {}, |w| notes.push(w)),
+            read_stream(rx, dialect, limits, |_| {}, |w| notes.push(w)),
         )
         .await
         .expect("read_stream never ended");
@@ -26940,16 +27236,16 @@ mod cli_command_idle_tests {
             CliDialect::Claude,
         )
         .await;
-        assert!(matches!(end, ReadEnd::Eof(Some(_), _, None)), "got {end:?}");
+        assert!(matches!(end, ReadEnd::Eof(Some(_), _)), "got {end:?}");
         assert!(took >= Duration::from_millis(700), "{took:?}");
-        assert_eq!(notes, vec![LIMITS.command_idle], "one journal line, naming the window");
+        assert_eq!(notes, vec![LongWait::Command(LIMITS.command_idle)], "one journal line, naming the window");
     }
 
     #[tokio::test]
     async fn an_open_bash_call_still_times_out_after_the_command_window() {
         let (end, notes, took) =
             read(vec![Some(tool_use("toolu_1", "Bash", "npm test"))], Duration::ZERO, false, CliDialect::Claude).await;
-        let ReadEnd::Idle(_, _, stall, _) = end else { panic!("got {end:?}") };
+        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
         assert!(took >= LIMITS.command_idle, "{took:?}");
         assert_eq!(stall.window, LIMITS.command_idle);
         assert_eq!(stall.tool.as_ref().map(OpenTool::label).as_deref(), Some("Bash `npm test`"));
@@ -26965,7 +27261,7 @@ mod cli_command_idle_tests {
             CliDialect::Claude,
         )
         .await;
-        let ReadEnd::Idle(_, _, stall, _) = end else { panic!("got {end:?}") };
+        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
         assert!(took < LIMITS.command_idle, "{took:?}");
         assert_eq!(stall, IdleStall { tool: None, window: LIMITS.idle, after_retry: None, before_first_request: false });
         assert!(notes.is_empty());
@@ -26974,7 +27270,7 @@ mod cli_command_idle_tests {
     #[tokio::test]
     async fn an_unmatched_tool_result_does_not_extend_the_window() {
         let (end, notes, took) = read(vec![Some(tool_result("toolu_ghost"))], Duration::ZERO, false, CliDialect::Claude).await;
-        let ReadEnd::Idle(_, _, stall, _) = end else { panic!("got {end:?}") };
+        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
         assert!(took < LIMITS.command_idle, "{took:?}");
         assert_eq!(stall.tool, None);
         assert!(notes.is_empty());
@@ -26983,7 +27279,7 @@ mod cli_command_idle_tests {
     #[tokio::test]
     async fn an_open_non_command_tool_keeps_the_plain_window_but_is_named() {
         let (end, _, took) = read(vec![Some(tool_use("toolu_1", "Read", ""))], Duration::ZERO, false, CliDialect::Claude).await;
-        let ReadEnd::Idle(_, _, stall, _) = end else { panic!("got {end:?}") };
+        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
         assert!(took < LIMITS.command_idle, "{took:?}");
         assert_eq!(idle_timeout_message(&stall, None), "timed out — Read gave no result for 1 minute");
     }
@@ -26992,7 +27288,7 @@ mod cli_command_idle_tests {
     async fn codex_keeps_the_plain_idle_window() {
         let (end, notes, took) =
             read(vec![Some(tool_use("toolu_1", "Bash", "npm test"))], Duration::ZERO, false, CliDialect::Codex).await;
-        let ReadEnd::Idle(_, _, stall, _) = end else { panic!("got {end:?}") };
+        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
         assert!(took < LIMITS.command_idle, "{took:?}");
         assert_eq!(stall, IdleStall { tool: None, window: LIMITS.idle, after_retry: None, before_first_request: false });
         assert!(notes.is_empty());
@@ -27014,7 +27310,7 @@ mod cli_command_idle_tests {
             CliDialect::Claude,
         )
         .await;
-        assert!(matches!(end, ReadEnd::Eof(Some(_), _, None)), "got {end:?}");
+        assert!(matches!(end, ReadEnd::Eof(Some(_), _)), "got {end:?}");
         assert!(took >= Duration::from_millis(700), "{took:?}");
         assert!(notes.is_empty(), "a retry wait is not a long command: {notes:?}");
     }
@@ -27022,7 +27318,7 @@ mod cli_command_idle_tests {
     #[tokio::test]
     async fn silence_past_the_retry_delay_plus_idle_still_stalls_and_names_the_retry() {
         let (end, notes, took) = read(vec![Some(api_retry(600, "overloaded"))], Duration::ZERO, false, CliDialect::Claude).await;
-        let ReadEnd::Idle(_, _, stall, _) = end else { panic!("got {end:?}") };
+        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
         assert!(took >= Duration::from_millis(800), "{took:?}");
         assert_eq!(stall.window, Duration::from_millis(800));
         assert_eq!(stall.after_retry.as_deref(), Some("overloaded"));
@@ -27038,7 +27334,7 @@ mod cli_command_idle_tests {
             CliDialect::Claude,
         )
         .await;
-        let ReadEnd::Idle(_, _, stall, _) = end else { panic!("got {end:?}") };
+        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
         assert!(took < Duration::from_millis(1500), "{took:?}");
         assert_eq!(stall, IdleStall { tool: None, window: LIMITS.idle, after_retry: None, before_first_request: false });
     }
@@ -27047,7 +27343,7 @@ mod cli_command_idle_tests {
     async fn a_retry_without_a_numeric_delay_keeps_the_plain_window() {
         let bare = json!({"type": "system", "subtype": "api_retry", "error": "overloaded", "retry_delay_ms": "soon"});
         let (end, _, took) = read(vec![Some(bare)], Duration::ZERO, false, CliDialect::Claude).await;
-        let ReadEnd::Idle(_, _, stall, _) = end else { panic!("got {end:?}") };
+        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
         assert!(took < Duration::from_millis(1500), "{took:?}");
         assert_eq!(stall, IdleStall { tool: None, window: LIMITS.idle, after_retry: None, before_first_request: false });
     }
@@ -27055,7 +27351,7 @@ mod cli_command_idle_tests {
     #[tokio::test]
     async fn codex_ignores_a_retry_delay() {
         let (end, _, took) = read(vec![Some(api_retry(5000, "overloaded"))], Duration::ZERO, false, CliDialect::Codex).await;
-        let ReadEnd::Idle(_, _, stall, _) = end else { panic!("got {end:?}") };
+        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
         assert!(took < Duration::from_millis(1500), "{took:?}");
         assert_eq!(stall, IdleStall { tool: None, window: LIMITS.idle, after_retry: None, before_first_request: false });
     }
@@ -27101,7 +27397,7 @@ mod cli_command_idle_tests {
             .await
             .expect("read_stream never ended");
         task.abort();
-        assert!(matches!(end, ReadEnd::AbsCap(None, _, None)), "got {end:?}");
+        assert!(matches!(end, ReadEnd::AbsCap(None, _)), "got {end:?}");
     }
 
     #[test]
@@ -27164,6 +27460,34 @@ mod cli_command_idle_tests {
         // Past it, the wait is the watchdog's doing.
         let lengthened = IdleStall { window: retry_idle_window(&watchdog, Duration::from_secs(301)), ..stall };
         assert!(retry_watchdog_timeout_message(&lengthened, &watchdog).is_some());
+    }
+
+    #[test]
+    fn a_short_retry_inside_the_bedrock_stream_window_does_not_blame_the_retry_watchdog() {
+        // Watchdog on, CLAUDE_STREAM_IDLE_TIMEOUT_MS=900000, Bedrock on 2.1.354:
+        // a 10s retry then silence stalls in the 16-minute stream window, which
+        // read_stream picks over the retry's ~5-minute one.
+        let stream = stream_idle_window(true, Some("900000"), true, Some("2.1.354"));
+        assert_eq!(stream, Some(Duration::from_secs(960)));
+        let limits = ReadLimits { stream_idle: stream, ..ReadLimits::for_stage(None, true) };
+        let retry = retry_idle_window(&limits, Duration::from_secs(10));
+        let stall = IdleStall {
+            tool: None,
+            window: retry.max(stream.unwrap()),
+            after_retry: Some("overloaded".into()),
+            before_first_request: false,
+        };
+        assert_eq!(retry_watchdog_timeout_message(&stall, &limits), None);
+        assert_eq!(
+            idle_timeout_message(&stall, Some("2.1.354")),
+            "timed out — no output for 16 minutes after an API retry (overloaded)"
+        );
+        // A retry the watchdog stretched past the stream window still names it.
+        let long_retry = IdleStall { window: retry_idle_window(&limits, Duration::from_secs(1_500)), ..stall };
+        assert_eq!(
+            retry_watchdog_timeout_message(&long_retry, &limits).as_deref(),
+            Some("timed out — Claude Code was still waiting out an API outage (CLAUDE_CODE_RETRY_WATCHDOG) after 30 minutes")
+        );
     }
 
     #[test]
@@ -27275,6 +27599,160 @@ mod cli_command_idle_tests {
         assert_eq!(long_command_notice(Duration::from_secs(660)), "waiting on a long command (up to 11 min)");
     }
 
+    #[test]
+    fn a_bedrock_stage_on_a_new_cli_waits_as_long_as_claude_code_does() {
+        let new = Some("2.1.354");
+        // 15 minutes plus the minute of slack.
+        assert_eq!(stream_idle_window(true, None, false, new), Some(Duration::from_secs(960)));
+        assert_eq!(stream_idle_window(true, None, false, Some("2.2.0")), Some(Duration::from_secs(960)));
+        // Not Bedrock, an older or unknown CLI: today's window.
+        assert_eq!(stream_idle_window(false, None, false, new), None);
+        assert_eq!(stream_idle_window(true, None, false, Some("2.1.353")), None);
+        assert_eq!(stream_idle_window(true, None, false, None), None);
+        assert_eq!(stream_idle_window(true, None, false, Some("junk")), None);
+        assert_eq!(stream_idle_window(false, Some("1200000"), false, new), None);
+        assert_eq!(stream_idle_window(true, Some("1200000"), false, Some("2.1.353")), None);
+        // The variable: its value plus slack, never below the plain window.
+        assert_eq!(stream_idle_window(true, Some("1200000"), false, new), Some(Duration::from_secs(1_260)));
+        assert_eq!(stream_idle_window(true, Some("300000"), false, new), Some(Duration::from_secs(360)));
+        assert_eq!(stream_idle_window(true, Some("60000"), false, new), Some(Duration::from_secs(360)));
+        // Unreadable or zero counts as unset.
+        assert_eq!(stream_idle_window(true, Some("soon"), false, new), Some(Duration::from_secs(960)));
+        assert_eq!(stream_idle_window(true, Some("0"), false, new), Some(Duration::from_secs(960)));
+        // Under CLAUDE_CODE_RETRY_WATCHDOG Claude Code keeps its old wait,
+        // unless the variable says otherwise.
+        assert_eq!(stream_idle_window(true, None, true, new), None);
+        assert_eq!(stream_idle_window(true, Some("600000"), true, new), Some(Duration::from_secs(660)));
+    }
+
+    #[test]
+    fn the_bedrock_window_reads_the_env_and_settings_env_blocks() {
+        let new = Some("2.1.354");
+        let none = |_: &str| None::<String>;
+        let bedrock = |k: &str| (k == "CLAUDE_CODE_USE_BEDROCK").then(|| "1".to_string());
+        let env = |pairs: Value| json!({ "env": pairs });
+        assert_eq!(bedrock_stream_idle_window(none, &[], false, new), None);
+        assert_eq!(bedrock_stream_idle_window(bedrock, &[], false, new), Some(Duration::from_secs(960)));
+        assert_eq!(
+            bedrock_stream_idle_window(none, &[env(json!({"CLAUDE_CODE_USE_BEDROCK": "true"}))], false, new),
+            Some(Duration::from_secs(960))
+        );
+        assert_eq!(
+            bedrock_stream_idle_window(none, &[env(json!({"CLAUDE_CODE_USE_BEDROCK": 1}))], false, new),
+            Some(Duration::from_secs(960))
+        );
+        // The highest-precedence document that names it decides, over the env.
+        let off_then_on =
+            [env(json!({"CLAUDE_CODE_USE_BEDROCK": "0"})), env(json!({"CLAUDE_CODE_USE_BEDROCK": "1"}))];
+        assert_eq!(bedrock_stream_idle_window(bedrock, &off_then_on, false, new), None);
+        // The timeout variable, from the env or a settings block.
+        let timeout = |k: &str| match k {
+            "CLAUDE_CODE_USE_BEDROCK" => Some("1".to_string()),
+            "CLAUDE_STREAM_IDLE_TIMEOUT_MS" => Some("300000".to_string()),
+            _ => None,
+        };
+        assert_eq!(bedrock_stream_idle_window(timeout, &[], false, new), Some(Duration::from_secs(360)));
+        let longer = [json!({}), env(json!({"CLAUDE_STREAM_IDLE_TIMEOUT_MS": 1_200_000}))];
+        assert_eq!(bedrock_stream_idle_window(timeout, &longer, false, new), Some(Duration::from_secs(1_260)));
+        // A value the settings block holds as null doesn't count.
+        assert_eq!(settings_env_value("X", Some("env"), &[env(json!({"X": null}))]).as_deref(), Some("env"));
+        assert_eq!(settings_env_value("X", None, &[]), None);
+    }
+
+    #[test]
+    fn a_stage_reads_bedrock_from_its_worktree_settings() {
+        let ws = tempfile::tempdir().unwrap();
+        let claude = ws.path().join(".claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::write(claude.join("settings.json"), r#"{"env": {"CLAUDE_CODE_USE_BEDROCK": "1"}}"#).unwrap();
+        assert_eq!(stage_stream_idle_window(ws.path(), Some("2.1.354"), false), Some(Duration::from_secs(960)));
+        assert_eq!(stage_stream_idle_window(ws.path(), None, false), None, "an unknown CLI");
+        // The local file ranks above the shared one.
+        std::fs::write(claude.join("settings.local.json"), r#"{"env": {"CLAUDE_CODE_USE_BEDROCK": "0"}}"#).unwrap();
+        assert_eq!(stage_stream_idle_window(ws.path(), Some("2.1.354"), false), None);
+    }
+
+    #[test]
+    fn a_slow_bedrock_stream_is_journaled_and_its_stall_names_the_variable() {
+        assert_eq!(
+            slow_stream_notice(Duration::from_secs(960)),
+            "waiting on a slow Bedrock stream (up to 15 min, as Claude Code does)"
+        );
+        assert_eq!(LongWait::Stream(Duration::from_secs(960)).notice(), slow_stream_notice(Duration::from_secs(960)));
+        assert_eq!(LongWait::Command(Duration::from_secs(660)).notice(), "waiting on a long command (up to 11 min)");
+        let bedrock = ReadLimits { stream_idle: Some(Duration::from_secs(960)), ..ReadLimits::STAGE };
+        let stall = IdleStall { tool: None, window: Duration::from_secs(960), after_retry: None, before_first_request: true };
+        assert_eq!(
+            slow_stream_timeout_message(&stall, &bedrock).as_deref(),
+            Some(
+                "timed out — no output for 16 minutes while waiting on a Bedrock stream \
+                 (CLAUDE_STREAM_IDLE_TIMEOUT_MS shortens the wait)"
+            )
+        );
+        // Not in the stream window: the plain messages.
+        assert_eq!(slow_stream_timeout_message(&stall, &ReadLimits::STAGE), None);
+        let plain = IdleStall { window: Duration::from_secs(300), ..stall.clone() };
+        assert_eq!(slow_stream_timeout_message(&plain, &bedrock), None);
+        assert_eq!(slow_stream_timeout_message(&IdleStall { after_retry: Some("overloaded".into()), ..stall.clone() }, &bedrock), None);
+        let bash = OpenTool { id: "a".into(), name: "Bash".into(), command: Some("npm test".into()) };
+        assert_eq!(slow_stream_timeout_message(&IdleStall { tool: Some(bash), ..stall }, &bedrock), None);
+    }
+
+    /// Short limits with a Bedrock stream window of 1s.
+    const BEDROCK: ReadLimits = ReadLimits { stream_idle: Some(Duration::from_millis(1000)), ..LIMITS };
+
+    #[tokio::test]
+    async fn a_bedrock_stage_survives_a_silence_that_ends_any_other_stage() {
+        let script = || vec![Some(init()), None, Some(result())];
+        let pause = Duration::from_millis(600);
+        // Elsewhere, 600ms of silence after init is past the 200ms window.
+        let (end, notes, _) = read_with(LIMITS, script(), pause, true, CliDialect::Claude).await;
+        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
+        assert_eq!(stall.window, LIMITS.idle);
+        assert!(notes.is_empty());
+        // On Bedrock the answer still arrives inside the stream window.
+        let (end, notes, took) = read_with(BEDROCK, script(), pause, true, CliDialect::Claude).await;
+        assert!(matches!(end, ReadEnd::Eof(Some(_), _)), "got {end:?}");
+        assert!(took >= pause, "{took:?}");
+        assert_eq!(notes, vec![LongWait::Stream(Duration::from_millis(1000))], "one journal line");
+    }
+
+    #[tokio::test]
+    async fn a_bedrock_stage_still_stalls_after_its_stream_window() {
+        let text = json!({"type": "assistant", "message": {"id": "msg_1", "content": [{"type": "text", "text": "hi"}]}});
+        let (end, notes, took) = read_with(BEDROCK, vec![Some(init()), Some(text)], Duration::ZERO, false, CliDialect::Claude).await;
+        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
+        assert!(took >= Duration::from_millis(1000), "{took:?}");
+        assert_eq!(stall.window, Duration::from_millis(1000));
+        assert!(slow_stream_timeout_message(&stall, &BEDROCK).is_some());
+        assert_eq!(notes.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_bedrock_stage_keeps_the_plain_window_with_a_tool_open_or_before_init() {
+        // A Read call is open: no model request is out.
+        let (end, _, took) = read_with(
+            BEDROCK,
+            vec![Some(init()), Some(tool_use("toolu_1", "Read", ""))],
+            Duration::ZERO,
+            false,
+            CliDialect::Claude,
+        )
+        .await;
+        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
+        assert!(took < Duration::from_millis(1000), "{took:?}");
+        assert_eq!(stall.window, LIMITS.idle);
+        // Nothing yet, not even init.
+        let status = json!({"type": "system", "subtype": "status"});
+        let (end, _, _) = read_with(BEDROCK, vec![Some(status)], Duration::ZERO, false, CliDialect::Claude).await;
+        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
+        assert_eq!(stall.window, LIMITS.idle);
+        // Codex never gets it.
+        let (end, _, _) = read_with(BEDROCK, vec![Some(init())], Duration::ZERO, false, CliDialect::Codex).await;
+        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
+        assert_eq!(stall.window, LIMITS.idle);
+    }
+
     fn init() -> Value {
         json!({"type": "system", "subtype": "init", "session_id": "s", "model": "claude-sonnet-5-5"})
     }
@@ -27283,7 +27761,7 @@ mod cli_command_idle_tests {
     async fn an_init_only_stream_stalls_before_the_first_request() {
         let status = json!({"type": "system", "subtype": "status"});
         let (end, _, _) = read(vec![Some(init()), Some(status)], Duration::ZERO, false, CliDialect::Claude).await;
-        let ReadEnd::Idle(_, _, stall, _) = end else { panic!("got {end:?}") };
+        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
         assert_eq!(stall, IdleStall { tool: None, window: LIMITS.idle, after_retry: None, before_first_request: true });
     }
 
@@ -27295,7 +27773,7 @@ mod cli_command_idle_tests {
         for line in [text, delta, limits, api_retry(0, "overloaded")] {
             let (end, _, _) =
                 read(vec![Some(init()), Some(line.clone()), Some(init())], Duration::ZERO, false, CliDialect::Claude).await;
-            let ReadEnd::Idle(_, _, stall, _) = end else { panic!("got {end:?}") };
+            let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
             assert!(!stall.before_first_request, "{line}");
         }
     }
@@ -27304,10 +27782,10 @@ mod cli_command_idle_tests {
     async fn without_an_init_or_on_codex_a_stall_is_not_named_pre_request() {
         let status = json!({"type": "system", "subtype": "status"});
         let (end, _, _) = read(vec![Some(status)], Duration::ZERO, false, CliDialect::Claude).await;
-        let ReadEnd::Idle(_, _, stall, _) = end else { panic!("got {end:?}") };
+        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
         assert!(!stall.before_first_request);
         let (end, _, _) = read(vec![Some(init())], Duration::ZERO, false, CliDialect::Codex).await;
-        let ReadEnd::Idle(_, _, stall, _) = end else { panic!("got {end:?}") };
+        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
         assert!(!stall.before_first_request);
     }
 
@@ -40758,6 +41236,47 @@ mod inference_geo_tests {
                 self.0.lock().push(t.to_string());
             }
         }
+    }
+
+    #[test]
+    #[serial_test::serial(pricing_catalog)]
+    fn an_api_stage_reports_its_rounds_as_its_turns() {
+        // #1876: `run_stages.turns` of an API stage is its own rounds, however
+        // its requests were priced; peer consultations are not its rounds.
+        use crate::orchestrator::agentic::{add_peer_usage, add_request_usage, AgenticResult};
+        use crate::orchestrator::runner::api_stage_booking;
+        let _cfg = crate::provider_router::TestConfigDir::new();
+        let sink = Notices(Mutex::new(Vec::new()));
+        let emitter = crate::orchestrator::live::LiveEmitter::new(&sink, "r", "s");
+        let resp = |geo: Option<&str>| crate::providers::LlmResponse {
+            input_tokens: 1_000,
+            output_tokens: 100,
+            inference_geo: geo.map(str::to_string),
+            ..Default::default()
+        };
+        let run = |model: &str, geos: &[Option<&str>]| {
+            let mut r = AgenticResult::default();
+            for g in geos {
+                add_request_usage(&mut r, model, &resp(*g));
+            }
+            r
+        };
+        // Priced in full, re-priceable later, and flagged: each its rounds.
+        let (cli, _) = api_stage_booking(&run("claude-opus-5-5", &[None, None, None]), "claude-opus-5-5", &emitter);
+        assert_eq!(cli.turns, Some(3));
+        let (cli, _) = api_stage_booking(&run("claude-opus-9", &[None, None]), "claude-opus-9", &emitter);
+        assert_eq!(cli.turns, Some(2));
+        let (cli, _) = api_stage_booking(&run("claude-opus-9", &[Some("eu")]), "claude-opus-9", &emitter);
+        assert!(cli.usage_unreported);
+        assert_eq!(cli.turns, Some(1));
+        // A consultation is the peer's request, not one of the stage's rounds.
+        let mut r = run("claude-opus-5-5", &[None, None]);
+        add_peer_usage(&mut r, Some(0.01), 200, 20, None);
+        let (cli, _) = api_stage_booking(&r, "claude-opus-5-5", &emitter);
+        assert_eq!(cli.turns, Some(2));
+        // A loop that failed before its first response counted its rounds: 0.
+        let (cli, _) = api_stage_booking(&AgenticResult::default(), "claude-opus-5-5", &emitter);
+        assert_eq!(cli.turns, Some(0));
     }
 
     #[test]
