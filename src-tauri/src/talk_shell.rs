@@ -2519,7 +2519,11 @@ mod e2e {
             .spawn()
             .expect("spawn daemon");
         assert!(wait_for_socket(&sock), "daemon socket did not appear");
-        fs::write(tmp.path().join(".bash_profile"), "export NPM_TOKEN=npm_from_the_profile\nexport PATH=/usr/bin:/bin:$PATH\n").unwrap();
+        fs::write(
+            tmp.path().join(".bash_profile"),
+            "export NPM_TOKEN=npm_from_the_profile\nexport PATH=/usr/bin:/bin:$PATH\nexport NPM_CONFIG_USERCONFIG=\"$HOME/.npmrc-mine\"\n",
+        )
+        .unwrap();
         let ws = TempDir::new().unwrap();
         let wsp = ws.path().to_str().unwrap().to_string();
         let quick = Duration::from_secs(20);
@@ -2534,6 +2538,13 @@ mod e2e {
             assert!(r.exit_code != 0 && r.output.contains("Octopush refused `git`"), "{:?}", r.output);
             let r = done(shell.run("ship", &wsp, "git --version", quick, true).unwrap());
             assert!(r.exit_code == 0 && r.output.starts_with("git version"), "{:?}", r.output);
+            // The credential blinds (#1790): npm's user config is the
+            // barrier's, and the one the profile set is kept for the shim
+            // to give back.
+            let (_, blind) = barrier.blind_pairs().into_iter().find(|(name, _)| *name == "NPM_CONFIG_USERCONFIG").unwrap();
+            let kept = "printf '%s|%s' \"${NPM_CONFIG_USERCONFIG-unset}\" \"${OCTOPUSH_SHIP_NOTHING_KEPT_NPM_CONFIG_USERCONFIG-unset}\"";
+            let r = done(shell.run("ship", &wsp, kept, quick, true).unwrap());
+            assert_eq!(r.output, format!("{blind}|{}/.npmrc-mine", tmp.path().display()));
 
             for (thread, why) in [("ask", StrictFor::of(false, crate::permissions::Mode::Ask)), ("edit", None)] {
                 shell.set_strict_for(thread, why);
