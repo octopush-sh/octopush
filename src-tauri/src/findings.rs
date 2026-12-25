@@ -414,17 +414,27 @@ fn is_key_end(line: &str) -> bool {
 /// there is none. A key whose header isn't in the text (output that starts
 /// mid-key) loses the key material above its END line.
 fn withhold_key_blocks(text: &str) -> String {
+    withhold_keys(text, &mut |_| {})
+}
+
+/// [`withhold_key_blocks`], telling `withheld` the key material of each key it
+/// withholds (its lines past their prefixes, joined), so a caller can tell
+/// one key from another.
+pub(crate) fn withhold_keys(text: &str, withheld: &mut dyn FnMut(&str)) -> String {
+    let mut tell = |lines: &[&str]| withheld(&lines.iter().map(|l| line_content(l)).collect::<String>());
     let lines: Vec<&str> = text.split('\n').collect();
     let mut out: Vec<&str> = Vec::with_capacity(lines.len());
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
         if let Some(end_on_line) = header_view(line, &lines[i + 1..]) {
-            i = if end_on_line {
+            let after = if end_on_line {
                 i + 1
             } else {
                 lines[i + 1..].iter().position(|l| is_key_end(l)).map_or(lines.len(), |p| i + p + 2)
             };
+            tell(&lines[i..after]);
+            i = after;
             out.push(secret_scan::REDACTED);
             continue;
         }
@@ -443,6 +453,7 @@ fn withhold_key_blocks(text: &str) -> String {
                 start -= 1;
             }
             if start < out.len() {
+                tell(&out[start..]);
                 out.truncate(start);
                 out.push(secret_scan::REDACTED);
                 i += 1;

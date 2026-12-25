@@ -630,13 +630,11 @@ impl Orchestrator {
         let db = self.db.clone();
         tokio::spawn(async move {
             crate::sync::push_runs(&client, vec![payload]).await;
-            let mut details = Vec::with_capacity(stage_rows.len());
-            for stage in &stage_rows {
-                let raw = db.lock().list_stage_log(&stage.id).unwrap_or_default();
-                details.push(crate::sync::build_stage_detail(stage, raw));
-            }
-            let detail = crate::sync::SyncRunDetail { run_id: run_id_owned, stages: details };
-            crate::sync::push_run_detail(&client, crate::sync::enforce_detail_budget(detail)).await;
+            let detail = crate::sync::off_the_runtime(|| {
+                let log = |stage: &str| db.lock().list_stage_log(stage).unwrap_or_default();
+                crate::sync::build_run_detail(run_id_owned, &stage_rows, log, &crate::sync::saved_credentials())
+            });
+            crate::sync::push_run_detail(&client, detail).await;
         });
     }
 

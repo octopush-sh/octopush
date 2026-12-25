@@ -122,6 +122,10 @@ describe("AccountPane — Sync (opt-in)", () => {
     ]) {
       expect(SYNC_COPY.historyDescription).toContain(field);
     }
+    // The privacy sentence about credentials (#1818), word for word.
+    expect(SYNC_COPY.historyDescription).toMatch(
+      / Before a run's detail is uploaded, Octopush replaces anything its Secret guard recognises as a credential\.$/,
+    );
   });
 
   it("turning history sync on calls the setter and reflects the result", async () => {
@@ -373,6 +377,23 @@ describe("AccountPane — runs the sync service refused (#1603)", () => {
     expect(line.getAttribute("title")).toContain("Run run-2, its journals, artifacts and diffs: over the size limit");
   });
 
+  it("says how many secrets were withheld from what was uploaded, quietly (#1818)", async () => {
+    setup("pro");
+    getSyncPrefs.mockResolvedValue({ historySync: true, librarySync: false });
+    getSyncStatus.mockResolvedValue({
+      history: { at: "2026-11-09T14:02:00Z", outcome: "sent", count: 1 },
+      library: null,
+      historyWithheld: [{ id: "run-1", count: 2 }],
+    });
+    render(<AccountPane />);
+    const line = await screen.findByTestId("sync-history-withheld");
+    expect(line).toHaveTextContent("2 secrets withheld from 1 run's journals, artifacts and diffs");
+    expect(line).toHaveClass("font-sans", "text-octo-mute", "octo-fade-in");
+    expect(line).toHaveAttribute("data-tour", "settings-account-sync-history-withheld");
+    expect(line.getAttribute("title")).toContain("Run run-1: 2 secrets");
+    expect(screen.queryByTestId("sync-history-refused")).toBeNull();
+  });
+
   it("at the run cap, says how many of this Mac's runs aren't synced", async () => {
     setup("pro");
     getSyncPrefs.mockResolvedValue({ historySync: true, librarySync: false });
@@ -426,6 +447,7 @@ describe("AccountPane — runs the sync service refused (#1603)", () => {
     await screen.findByTestId("sync-history-status");
     expect(screen.queryByTestId("sync-history-run-cap")).toBeNull();
     expect(screen.queryByTestId("sync-history-refused")).toBeNull();
+    expect(screen.queryByTestId("sync-history-withheld")).toBeNull();
   });
 
   it("shows nothing when run-history sync is off", async () => {

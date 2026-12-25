@@ -15,12 +15,14 @@ import {
   rejectionReason,
   syncRefusedLine,
   syncRefusedTitle,
+  syncWithheldLine,
+  syncWithheldTitle,
   syncRunCapLine,
   syncSummaryLine,
   type LineSegment,
 } from "../../lib/syncStatusLine";
 import { tourId } from "../../lib/tour/ids";
-import type { HistoryRefusal, LibraryRejection, SyncAttempt, SyncKind, SyncSummary } from "../../lib/types";
+import type { HistoryRefusal, HistoryWithheld, LibraryRejection, SyncAttempt, SyncKind, SyncSummary } from "../../lib/types";
 import { ExternalLink } from "lucide-react";
 import { Button, buttonClass } from "../controls/Button";
 import { Chip } from "../controls/Chip";
@@ -31,7 +33,7 @@ import { PANE_SECTIONS, PaneHeader, ROW_PAD, SectionTitle, SettingRow, SettingsC
 export const SYNC_COPY = {
   historyLabel: "Sync run history across your Macs",
   historyDescription:
-    "Finished Direct runs upload to Octopush's sync service: task, status, cost, tokens, timestamps, workspace and machine name, and each stage's role and model, plus each stage's journal, artifacts and size-capped diff snapshots of your code. Turning this on also uploads up to 500 past runs from this Mac, with full detail for the 10 most recent.",
+    "Finished Direct runs upload to Octopush's sync service: task, status, cost, tokens, timestamps, workspace and machine name, and each stage's role and model, plus each stage's journal, artifacts and size-capped diff snapshots of your code. Turning this on also uploads up to 500 past runs from this Mac, with full detail for the 10 most recent. Before a run's detail is uploaded, Octopush replaces anything its Secret guard recognises as a credential.",
   libraryLabel: "Sync custom pipelines & roles",
   libraryDescription:
     "Your custom pipelines and roles upload to Octopush's sync service and follow you to your other Macs. Built-ins never travel.",
@@ -160,6 +162,32 @@ export function SyncUnsentNote({
       data-tour="settings-account-sync-library-unsent"
     >
       {line.text}
+    </p>
+  );
+}
+
+/** The line under the run-history toggle saying how many credentials were
+ *  withheld from the runs this Mac uploaded (#1818): a muted sentence, sans,
+ *  with its numbers in mono; its tooltip lists the runs. Nothing when off or
+ *  when nothing was withheld. */
+export function SyncWithheldNote({
+  enabled,
+  withheld,
+}: {
+  enabled: boolean;
+  withheld: HistoryWithheld[] | null | undefined;
+}) {
+  const line = syncWithheldLine(enabled, withheld);
+  if (!line?.segments || !withheld) return null;
+  return (
+    <p
+      key={line.text}
+      className="octo-fade-in -mt-1 px-3.5 pb-[11px] font-sans text-[12px] leading-[1.5] text-octo-mute"
+      title={syncWithheldTitle(withheld)}
+      data-testid="sync-history-withheld"
+      data-tour="settings-account-sync-history-withheld"
+    >
+      {sentenceWithData(line.segments)}
     </p>
   );
 }
@@ -391,6 +419,7 @@ export function AccountPane() {
               testId="sync-history-toggle"
             />
             <SyncStatusNote kind="history" enabled={historySync} attempt={syncStatus.history} />
+            <SyncWithheldNote enabled={historySync} withheld={syncStatus.historyWithheld} />
             <SyncRefusedNote
               enabled={historySync}
               refused={syncStatus.historyRefused}

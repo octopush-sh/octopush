@@ -4012,7 +4012,7 @@ pub(crate) async fn pull_history(
             }
             crate::sync::commit_run_pull(&pull);
             if heal_details == Some(true) {
-                crate::sync::heal_run_details(client, &pull, &DbRunDetails(db)).await;
+                crate::sync::heal_run_details(client, &pull, &DbRunDetails { db, saved: Default::default() }).await;
             }
             if pull.incremental {
                 db.lock().list_synced_runs()
@@ -4027,27 +4027,27 @@ pub(crate) async fn pull_history(
 /// This Mac's runs for the detail heal, read from the local database with
 /// one short lock per read and all string work outside: the lock is on the
 /// hot path of every live run's journal.
-struct DbRunDetails<'a>(&'a parking_lot::Mutex<crate::db::Db>);
+struct DbRunDetails<'a> {
+    db: &'a parking_lot::Mutex<crate::db::Db>,
+    /// The credentials saved in Octopush, read with the first detail.
+    saved: std::sync::OnceLock<Vec<crate::secret_scan::KnownSecret>>,
+}
 
 impl crate::sync::LocalRunDetails for DbRunDetails<'_> {
     fn detail(&self, run_id: &str) -> Option<crate::sync::TrimmedDetail> {
-        let run = self.0.lock().get_run(run_id).ok().flatten()?;
+        let run = self.db.lock().get_run(run_id).ok().flatten()?;
         if !matches!(run.status.as_str(), "completed" | "aborted") {
             return None; // only a terminal run is synced
         }
-        let stage_rows = self.0.lock().list_run_stages(&run.id).unwrap_or_default();
-        let mut stages = Vec::with_capacity(stage_rows.len());
-        for stage in &stage_rows {
-            let raw = self.0.lock().list_stage_log(&stage.id).unwrap_or_default();
-            stages.push(crate::sync::build_stage_detail(stage, raw));
-        }
-        let detail = crate::sync::SyncRunDetail { run_id: run.id, stages };
-        Some(crate::sync::enforce_detail_budget(detail))
+        let stage_rows = self.db.lock().list_run_stages(&run.id).unwrap_or_default();
+        let log = |stage: &str| self.db.lock().list_stage_log(stage).unwrap_or_default();
+        let saved = self.saved.get_or_init(crate::sync::saved_credentials);
+        Some(crate::sync::build_run_detail(run.id, &stage_rows, log, saved))
     }
 
     fn newest_terminal(&self, n: usize) -> Vec<String> {
         let limit = u32::try_from(n).unwrap_or(u32::MAX);
-        let runs = self.0.lock().list_terminal_runs(limit).unwrap_or_default();
+        let runs = self.db.lock().list_terminal_runs(limit).unwrap_or_default();
         runs.into_iter().map(|r| r.id).collect()
     }
 }
