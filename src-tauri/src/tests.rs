@@ -15781,6 +15781,7 @@ wait
             cap: Duration::from_secs(60),
             settle: Duration::from_millis(200),
             retry_watchdog: false,
+            stream_idle: None,
         };
         let end = tokio::time::timeout(
             Duration::from_secs(10),
@@ -18658,6 +18659,7 @@ mod live_tests {
             cap: Duration::from_secs(60),
             settle: Duration::from_millis(150),
             retry_watchdog: false,
+            stream_idle: None,
         };
         // Read a stream to EOF the way the runner does, keyed by message id.
         let read = |events: &[serde_json::Value]| {
@@ -26864,9 +26866,11 @@ mod crew_tests {
 #[cfg(test)]
 mod cli_command_idle_tests {
     use crate::orchestrator::cli_runner::{
-        command_idle_window, idle_timeout_message, long_command_notice, read_stream, retry_idle_window,
-        retry_watchdog_notice, retry_watchdog_on, retry_watchdog_timeout_message, stage_retry_watchdog, CliDialect,
-        IdleStall, OpenTool, OpenTools, ReadEnd, ReadLimits,
+        bedrock_stream_idle_window, command_idle_window, idle_timeout_message, long_command_notice, read_stream,
+        retry_idle_window, retry_watchdog_notice, retry_watchdog_on, retry_watchdog_timeout_message,
+        settings_env_value, slow_stream_notice, slow_stream_timeout_message, stage_retry_watchdog,
+        stage_stream_idle_window, stream_idle_window, CliDialect, IdleStall, LongWait, OpenTool, OpenTools, ReadEnd,
+        ReadLimits,
     };
     use serde_json::{json, Value};
     use std::time::{Duration, Instant};
@@ -26878,6 +26882,7 @@ mod cli_command_idle_tests {
         cap: Duration::from_secs(20),
         settle: Duration::from_secs(5),
         retry_watchdog: false,
+        stream_idle: None,
     };
 
     fn tool_use(id: &str, name: &str, command: &str) -> Value {
@@ -26914,13 +26919,23 @@ mod cli_command_idle_tests {
         (rx, task)
     }
 
-    async fn read(script: Vec<Option<Value>>, pause: Duration, eof: bool, dialect: CliDialect) -> (ReadEnd, Vec<Duration>, Duration) {
+    async fn read(script: Vec<Option<Value>>, pause: Duration, eof: bool, dialect: CliDialect) -> (ReadEnd, Vec<LongWait>, Duration) {
+        read_with(LIMITS, script, pause, eof, dialect).await
+    }
+
+    async fn read_with(
+        limits: ReadLimits,
+        script: Vec<Option<Value>>,
+        pause: Duration,
+        eof: bool,
+        dialect: CliDialect,
+    ) -> (ReadEnd, Vec<LongWait>, Duration) {
         let (rx, task) = stdout(script, pause, eof);
         let started = Instant::now();
         let mut notes = Vec::new();
         let end = tokio::time::timeout(
             Duration::from_secs(10),
-            read_stream(rx, dialect, LIMITS, |_| {}, |w| notes.push(w)),
+            read_stream(rx, dialect, limits, |_| {}, |w| notes.push(w)),
         )
         .await
         .expect("read_stream never ended");
@@ -26939,7 +26954,7 @@ mod cli_command_idle_tests {
         .await;
         assert!(matches!(end, ReadEnd::Eof(Some(_), _)), "got {end:?}");
         assert!(took >= Duration::from_millis(700), "{took:?}");
-        assert_eq!(notes, vec![LIMITS.command_idle], "one journal line, naming the window");
+        assert_eq!(notes, vec![LongWait::Command(LIMITS.command_idle)], "one journal line, naming the window");
     }
 
     #[tokio::test]
@@ -27270,6 +27285,160 @@ mod cli_command_idle_tests {
             "a stall after start-up keeps its message on an old CLI"
         );
         assert_eq!(long_command_notice(Duration::from_secs(660)), "waiting on a long command (up to 11 min)");
+    }
+
+    #[test]
+    fn a_bedrock_stage_on_a_new_cli_waits_as_long_as_claude_code_does() {
+        let new = Some("2.1.354");
+        // 15 minutes plus the minute of slack.
+        assert_eq!(stream_idle_window(true, None, false, new), Some(Duration::from_secs(960)));
+        assert_eq!(stream_idle_window(true, None, false, Some("2.2.0")), Some(Duration::from_secs(960)));
+        // Not Bedrock, an older or unknown CLI: today's window.
+        assert_eq!(stream_idle_window(false, None, false, new), None);
+        assert_eq!(stream_idle_window(true, None, false, Some("2.1.353")), None);
+        assert_eq!(stream_idle_window(true, None, false, None), None);
+        assert_eq!(stream_idle_window(true, None, false, Some("junk")), None);
+        assert_eq!(stream_idle_window(false, Some("1200000"), false, new), None);
+        assert_eq!(stream_idle_window(true, Some("1200000"), false, Some("2.1.353")), None);
+        // The variable: its value plus slack, never below the plain window.
+        assert_eq!(stream_idle_window(true, Some("1200000"), false, new), Some(Duration::from_secs(1_260)));
+        assert_eq!(stream_idle_window(true, Some("300000"), false, new), Some(Duration::from_secs(360)));
+        assert_eq!(stream_idle_window(true, Some("60000"), false, new), Some(Duration::from_secs(360)));
+        // Unreadable or zero counts as unset.
+        assert_eq!(stream_idle_window(true, Some("soon"), false, new), Some(Duration::from_secs(960)));
+        assert_eq!(stream_idle_window(true, Some("0"), false, new), Some(Duration::from_secs(960)));
+        // Under CLAUDE_CODE_RETRY_WATCHDOG Claude Code keeps its old wait,
+        // unless the variable says otherwise.
+        assert_eq!(stream_idle_window(true, None, true, new), None);
+        assert_eq!(stream_idle_window(true, Some("600000"), true, new), Some(Duration::from_secs(660)));
+    }
+
+    #[test]
+    fn the_bedrock_window_reads_the_env_and_settings_env_blocks() {
+        let new = Some("2.1.354");
+        let none = |_: &str| None::<String>;
+        let bedrock = |k: &str| (k == "CLAUDE_CODE_USE_BEDROCK").then(|| "1".to_string());
+        let env = |pairs: Value| json!({ "env": pairs });
+        assert_eq!(bedrock_stream_idle_window(none, &[], false, new), None);
+        assert_eq!(bedrock_stream_idle_window(bedrock, &[], false, new), Some(Duration::from_secs(960)));
+        assert_eq!(
+            bedrock_stream_idle_window(none, &[env(json!({"CLAUDE_CODE_USE_BEDROCK": "true"}))], false, new),
+            Some(Duration::from_secs(960))
+        );
+        assert_eq!(
+            bedrock_stream_idle_window(none, &[env(json!({"CLAUDE_CODE_USE_BEDROCK": 1}))], false, new),
+            Some(Duration::from_secs(960))
+        );
+        // The highest-precedence document that names it decides, over the env.
+        let off_then_on =
+            [env(json!({"CLAUDE_CODE_USE_BEDROCK": "0"})), env(json!({"CLAUDE_CODE_USE_BEDROCK": "1"}))];
+        assert_eq!(bedrock_stream_idle_window(bedrock, &off_then_on, false, new), None);
+        // The timeout variable, from the env or a settings block.
+        let timeout = |k: &str| match k {
+            "CLAUDE_CODE_USE_BEDROCK" => Some("1".to_string()),
+            "CLAUDE_STREAM_IDLE_TIMEOUT_MS" => Some("300000".to_string()),
+            _ => None,
+        };
+        assert_eq!(bedrock_stream_idle_window(timeout, &[], false, new), Some(Duration::from_secs(360)));
+        let longer = [json!({}), env(json!({"CLAUDE_STREAM_IDLE_TIMEOUT_MS": 1_200_000}))];
+        assert_eq!(bedrock_stream_idle_window(timeout, &longer, false, new), Some(Duration::from_secs(1_260)));
+        // A value the settings block holds as null doesn't count.
+        assert_eq!(settings_env_value("X", Some("env"), &[env(json!({"X": null}))]).as_deref(), Some("env"));
+        assert_eq!(settings_env_value("X", None, &[]), None);
+    }
+
+    #[test]
+    fn a_stage_reads_bedrock_from_its_worktree_settings() {
+        let ws = tempfile::tempdir().unwrap();
+        let claude = ws.path().join(".claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::write(claude.join("settings.json"), r#"{"env": {"CLAUDE_CODE_USE_BEDROCK": "1"}}"#).unwrap();
+        assert_eq!(stage_stream_idle_window(ws.path(), Some("2.1.354"), false), Some(Duration::from_secs(960)));
+        assert_eq!(stage_stream_idle_window(ws.path(), None, false), None, "an unknown CLI");
+        // The local file ranks above the shared one.
+        std::fs::write(claude.join("settings.local.json"), r#"{"env": {"CLAUDE_CODE_USE_BEDROCK": "0"}}"#).unwrap();
+        assert_eq!(stage_stream_idle_window(ws.path(), Some("2.1.354"), false), None);
+    }
+
+    #[test]
+    fn a_slow_bedrock_stream_is_journaled_and_its_stall_names_the_variable() {
+        assert_eq!(
+            slow_stream_notice(Duration::from_secs(960)),
+            "waiting on a slow Bedrock stream (up to 15 min, as Claude Code does)"
+        );
+        assert_eq!(LongWait::Stream(Duration::from_secs(960)).notice(), slow_stream_notice(Duration::from_secs(960)));
+        assert_eq!(LongWait::Command(Duration::from_secs(660)).notice(), "waiting on a long command (up to 11 min)");
+        let bedrock = ReadLimits { stream_idle: Some(Duration::from_secs(960)), ..ReadLimits::STAGE };
+        let stall = IdleStall { tool: None, window: Duration::from_secs(960), after_retry: None, before_first_request: true };
+        assert_eq!(
+            slow_stream_timeout_message(&stall, &bedrock).as_deref(),
+            Some(
+                "timed out — no output for 16 minutes while waiting on a Bedrock stream \
+                 (CLAUDE_STREAM_IDLE_TIMEOUT_MS shortens the wait)"
+            )
+        );
+        // Not in the stream window: the plain messages.
+        assert_eq!(slow_stream_timeout_message(&stall, &ReadLimits::STAGE), None);
+        let plain = IdleStall { window: Duration::from_secs(300), ..stall.clone() };
+        assert_eq!(slow_stream_timeout_message(&plain, &bedrock), None);
+        assert_eq!(slow_stream_timeout_message(&IdleStall { after_retry: Some("overloaded".into()), ..stall.clone() }, &bedrock), None);
+        let bash = OpenTool { id: "a".into(), name: "Bash".into(), command: Some("npm test".into()) };
+        assert_eq!(slow_stream_timeout_message(&IdleStall { tool: Some(bash), ..stall }, &bedrock), None);
+    }
+
+    /// Short limits with a Bedrock stream window of 1s.
+    const BEDROCK: ReadLimits = ReadLimits { stream_idle: Some(Duration::from_millis(1000)), ..LIMITS };
+
+    #[tokio::test]
+    async fn a_bedrock_stage_survives_a_silence_that_ends_any_other_stage() {
+        let script = || vec![Some(init()), None, Some(result())];
+        let pause = Duration::from_millis(600);
+        // Elsewhere, 600ms of silence after init is past the 200ms window.
+        let (end, notes, _) = read_with(LIMITS, script(), pause, true, CliDialect::Claude).await;
+        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
+        assert_eq!(stall.window, LIMITS.idle);
+        assert!(notes.is_empty());
+        // On Bedrock the answer still arrives inside the stream window.
+        let (end, notes, took) = read_with(BEDROCK, script(), pause, true, CliDialect::Claude).await;
+        assert!(matches!(end, ReadEnd::Eof(Some(_), _)), "got {end:?}");
+        assert!(took >= pause, "{took:?}");
+        assert_eq!(notes, vec![LongWait::Stream(Duration::from_millis(1000))], "one journal line");
+    }
+
+    #[tokio::test]
+    async fn a_bedrock_stage_still_stalls_after_its_stream_window() {
+        let text = json!({"type": "assistant", "message": {"id": "msg_1", "content": [{"type": "text", "text": "hi"}]}});
+        let (end, notes, took) = read_with(BEDROCK, vec![Some(init()), Some(text)], Duration::ZERO, false, CliDialect::Claude).await;
+        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
+        assert!(took >= Duration::from_millis(1000), "{took:?}");
+        assert_eq!(stall.window, Duration::from_millis(1000));
+        assert!(slow_stream_timeout_message(&stall, &BEDROCK).is_some());
+        assert_eq!(notes.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_bedrock_stage_keeps_the_plain_window_with_a_tool_open_or_before_init() {
+        // A Read call is open: no model request is out.
+        let (end, _, took) = read_with(
+            BEDROCK,
+            vec![Some(init()), Some(tool_use("toolu_1", "Read", ""))],
+            Duration::ZERO,
+            false,
+            CliDialect::Claude,
+        )
+        .await;
+        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
+        assert!(took < Duration::from_millis(1000), "{took:?}");
+        assert_eq!(stall.window, LIMITS.idle);
+        // Nothing yet, not even init.
+        let status = json!({"type": "system", "subtype": "status"});
+        let (end, _, _) = read_with(BEDROCK, vec![Some(status)], Duration::ZERO, false, CliDialect::Claude).await;
+        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
+        assert_eq!(stall.window, LIMITS.idle);
+        // Codex never gets it.
+        let (end, _, _) = read_with(BEDROCK, vec![Some(init())], Duration::ZERO, false, CliDialect::Codex).await;
+        let ReadEnd::Idle(_, _, stall) = end else { panic!("got {end:?}") };
+        assert_eq!(stall.window, LIMITS.idle);
     }
 
     fn init() -> Value {

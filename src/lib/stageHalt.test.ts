@@ -239,6 +239,14 @@ describe("haltCause", () => {
       "No answer for 6 minutes after an API retry",
     );
   });
+  it("names a Bedrock stream that stayed silent past Claude Code's wait", () => {
+    const c = haltCause(
+      "claude timed out — no output for 16 minutes while waiting on a Bedrock stream (CLAUDE_STREAM_IDLE_TIMEOUT_MS shortens the wait)\nlast lines…",
+      25,
+    );
+    expect(c.title).toBe("No answer from Bedrock for 16 minutes");
+    expect(c.remedy).toMatch(/CLAUDE_STREAM_IDLE_TIMEOUT_MS/);
+  });
   it("names an outage Claude Code's retry watchdog was still waiting out", () => {
     const c = haltCause(
       "claude timed out — Claude Code was still waiting out an API outage (CLAUDE_CODE_RETRY_WATCHDOG) after 30 minutes\nlast lines…",

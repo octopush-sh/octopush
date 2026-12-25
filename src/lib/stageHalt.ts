@@ -229,6 +229,16 @@ export function haltCause(error: string | null, maxIterations: number): HaltCaus
         "Claude Code's unattended retry mode (CLAUDE_CODE_RETRY_WATCHDOG) was still waiting for the API. Check the provider's status, then resume or re-run.",
     };
   }
+  // "claude timed out — no output for 16 minutes while waiting on a Bedrock
+  // stream (CLAUDE_STREAM_IDLE_TIMEOUT_MS shortens the wait)" (`slow_stream_timeout_message`).
+  const bedrock = /no output for (\d+ minutes?) while waiting on a Bedrock stream/.exec(raw.split("\n")[0]);
+  if (bedrock) {
+    return {
+      title: `No answer from Bedrock for ${bedrock[1]}`,
+      remedy:
+        "Claude Code was still waiting on a slow Bedrock stream. CLAUDE_STREAM_IDLE_TIMEOUT_MS shortens that wait. Check the provider, then resume or re-run.",
+    };
+  }
   // "claude timed out — no output for 10 minutes after an API retry (overloaded)".
   const retried = /no output for (\d+ minutes?) after an API retry(?: \(([^)]+)\))?/.exec(raw.split("\n")[0]);
   if (retried) {
