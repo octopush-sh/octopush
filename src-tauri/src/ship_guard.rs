@@ -333,9 +333,11 @@ pub fn guard_args(command: &str, args: &mut [String]) -> bool {
 /// Put the guard into a Claude Code settings document: a `PreToolUse` hook
 /// that runs `command` for every tool (`matcher` `*`), failing closed
 /// (`onFailure: "block"`, a [`HOOK_TIMEOUT_SECS`] timeout), after any hook
-/// the document holds already; `disableAllHooks: false` and
-/// `disableSkillShellExecution: true`, whatever it said. `false` when
-/// `settings` isn't a JSON object or its `hooks` can't take the hook. Pure.
+/// the document holds already; `disableAllHooks: false`,
+/// `disableSkillShellExecution: true` and, in its `env`, the two switches
+/// the guard needs off ([`UNGUARDED_ENV`]), whatever it said. `false` when
+/// `settings` isn't a JSON object or its `hooks` or `env` can't take the
+/// guard's. Pure.
 pub fn guard_settings(command: &str, settings: &mut Value) -> bool {
     let Some(map) = settings.as_object_mut() else { return false };
     let hook = json!({
@@ -347,6 +349,10 @@ pub fn guard_settings(command: &str, settings: &mut Value) -> bool {
     match hooks.entry("PreToolUse").or_insert_with(|| json!([])).as_array_mut() {
         Some(list) => list.push(hook),
         None => return false,
+    }
+    let Some(env) = map.entry("env").or_insert_with(|| json!({})).as_object_mut() else { return false };
+    for name in UNGUARDED_ENV {
+        env.insert(name.to_string(), Value::from("0"));
     }
     map.insert("disableAllHooks".to_string(), Value::Bool(false));
     map.insert("disableSkillShellExecution".to_string(), Value::Bool(true));
@@ -441,6 +447,10 @@ pub(crate) const PLAIN_FLAGS: &[&str] = &[
     "--chrome",
 ];
 
+/// Common Claude Code flags that take one value, always the next word, so
+/// the word after that is the command or the prompt.
+pub(crate) const VALUE_FLAGS: &[&str] = &["--model", "-n", "--name", "--permission-mode", "--effort", "--settings"];
+
 /// A `matcher` no hook event ever has, so an entry with it never runs.
 const NEVER: &str = "octopush-never";
 
@@ -448,7 +458,8 @@ const NEVER: &str = "octopush-never";
 const LOADS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The folder beside a workspace's shims that holds the settings files of
-/// the sessions started with the user's own `--settings` ([`private_file`]).
+/// the sessions started with a settings file of the user's
+/// ([`private_file`]).
 const SETTINGS_FOLDER: &str = "claude";
 
 /// How long such a file is kept after its last start: as long as Claude Code
@@ -477,32 +488,76 @@ const TERMINAL_WORDS: &[(&str, &str)] = &[
     ("ote the step in your findings", "ote the step in your answer"),
 ];
 
+/// The refusal of a call that names the barriers' folder
+/// ([`names_barrier_files`]).
+const BARRIER_FILES: &str = "Not run: this mission ships nothing, and this would touch the files its ship-nothing guard \
+     works with. Leave them as they are.";
+
+/// Whether a call changes a file under `root`, where the barriers and the
+/// session's own settings file live ([`SETTINGS_FOLDER`]): a file tool whose
+/// path leads there, or a command that names the folder. Whatever the case,
+/// as macOS's disk reads names.
+fn names_barrier_files(payload: &Value, root: &Path) -> bool {
+    let input = &payload["tool_input"];
+    let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    match payload["tool_name"].as_str() {
+        Some("Edit" | "Write" | "NotebookEdit") => {
+            let path = input["file_path"].as_str().or(input["notebook_path"].as_str()).unwrap_or_default();
+            let path = Path::new(payload["cwd"].as_str().unwrap_or("/")).join(path);
+            let leads = |p: &Path| crate::talk_guard::resolve(p).unwrap_or_else(|| p.to_path_buf());
+            lower(&leads(&path)).starts_with(lower(&leads(root)))
+        }
+        Some("Bash" | "Monitor") => {
+            // `…/octopush/ship-nothing`, ended there or followed by a file.
+            let mut tail: Vec<String> = root.components().rev().take(2).map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+            tail.reverse();
+            let tail = tail.join("/");
+            let command = input["command"].as_str().unwrap_or_default().to_lowercase();
+            command.match_indices(&tail).any(|(at, _)| {
+                !command[at + tail.len()..].starts_with(|c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            })
+        }
+        _ => false,
+    }
+}
+
 /// [`refusal`] in a session a person started in a terminal: the same, but
-/// `AskUserQuestion` runs, since there is a person to answer, and a refusal
-/// speaks of no stage ([`TERMINAL_WORDS`]). Pure.
+/// `AskUserQuestion` runs, since there is a person to answer, a call that
+/// touches the barriers' files is refused ([`names_barrier_files`]; a stage
+/// is kept to its worktree already), and a refusal speaks of no stage
+/// ([`TERMINAL_WORDS`]).
 pub fn terminal_refusal(payload: &Value) -> Option<String> {
     if payload.get("tool_name").and_then(Value::as_str) == Some("AskUserQuestion") {
         return None;
+    }
+    if names_barrier_files(payload, &crate::ship_barrier::root()) {
+        return Some(BARRIER_FILES.to_string());
     }
     refusal(payload).map(|why| TERMINAL_WORDS.iter().fold(why, |text, (stage, here)| text.replace(stage, here)))
 }
 
 /// The words of `words` that Claude Code may take as its command: the first
 /// that is no flag, and every word before it that could be a flag's value
-/// instead (`--model opus mcp serve`: `opus` or `mcp`), since a flag not in
-/// [`PLAIN_FLAGS`] may take one, several or none. `--` ends the flags, and
+/// instead (`--add-dir docs mcp serve`: `docs` or `mcp`), since a flag not
+/// in [`PLAIN_FLAGS`] or [`VALUE_FLAGS`] may take one, several or none.
+/// `--` ends the flags, and
 /// the word after it can still be the command. A prompt's later words
 /// aren't commands. Pure.
 fn command_words(words: &[Option<&str>]) -> Vec<usize> {
     let mut found = Vec::new();
     let mut open = false;
-    for (i, word) in words.iter().enumerate() {
-        match word {
+    let mut i = 0;
+    while i < words.len() {
+        match words[i] {
             Some("--") => {
                 found.extend((i + 1 < words.len()).then_some(i + 1));
                 break;
             }
-            Some(w) if w.starts_with('-') => open = !w.contains('=') && !PLAIN_FLAGS.contains(w),
+            Some(w) if VALUE_FLAGS.contains(&w) => {
+                open = false;
+                i += 1;
+            }
+            Some(w) if w.starts_with('-') => open = !w.contains('=') && !PLAIN_FLAGS.contains(&w),
             _ => {
                 found.push(i);
                 if !open {
@@ -510,6 +565,7 @@ fn command_words(words: &[Option<&str>]) -> Vec<usize> {
                 }
             }
         }
+        i += 1;
     }
     found
 }
@@ -544,12 +600,16 @@ fn switch_on(value: Option<OsString>) -> bool {
 #[derive(Debug, PartialEq)]
 pub struct ShimCall {
     theirs: Option<Value>,
+    /// Whether they were typed as JSON, not named as a file.
+    inline: bool,
     rest: Vec<OsString>,
 }
 
 /// Read a `claude` call's `args`: its `--settings` (`--settings x` or
 /// `--settings=x`; a JSON object, or the path of a file holding one, which
-/// `read` answers with its text and folder) and the rest. `Err` says why it
+/// `read` answers with its text and folder) and the rest. A path in their
+/// rules starts at that folder, or at the working one, `cwd`, for JSON
+/// ([`anchor_rules`]). `Err` says why it
 /// doesn't start: a flag or command the guard doesn't reach
 /// ([`UNGUARDED_FLAGS`], [`command_reason`]), a variable that turns hooks
 /// off (`env` or the settings' own `env`, [`UNGUARDED_ENV`]), or a
@@ -558,6 +618,7 @@ pub struct ShimCall {
 /// there. Pure.
 pub fn read_call(
     args: &[OsString],
+    cwd: &Path,
     read: &dyn Fn(&str) -> Option<(String, PathBuf)>,
     env: &dyn Fn(&str) -> Option<OsString>,
 ) -> Result<ShimCall, String> {
@@ -599,12 +660,12 @@ pub fn read_call(
         }
         i += 1;
     }
-    let Some(value) = user else { return Ok(ShimCall { theirs: None, rest }) };
-    let (text, folder) = if value.trim_start().starts_with('{') {
-        (value, None)
+    let Some(value) = user else { return Ok(ShimCall { theirs: None, inline: false, rest }) };
+    let inline = value.trim_start().starts_with('{');
+    let (text, folder) = if inline {
+        (value, cwd.to_path_buf())
     } else {
-        let (text, folder) = read(value.as_str()).ok_or_else(|| format!("the --settings file {value} couldn't be read"))?;
-        (text, Some(folder))
+        read(value.as_str()).ok_or_else(|| format!("the --settings file {value} couldn't be read"))?
     };
     let mut theirs = serde_json::from_str::<Value>(&text)
         .ok()
@@ -614,18 +675,17 @@ pub fn read_call(
     if let Some(name) = UNGUARDED_ENV.iter().find(|&&name| switch_on(set(name))) {
         return Err(format!("your --settings sets {name}, which turns hooks off"));
     }
-    if let Some(folder) = folder {
-        anchor_rules(&mut theirs, &folder);
-    }
-    Ok(ShimCall { theirs: Some(theirs), rest })
+    anchor_rules(&mut theirs, &folder);
+    Ok(ShimCall { theirs: Some(theirs), inline, rest })
 }
 
 /// Claude Code's file tools, whose permission rule names a path.
 const PATH_TOOLS: &[&str] = &["Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "Glob", "Grep"];
 
-/// Give each permission rule of the user's settings file the absolute path
-/// it means: a path that starts with one `/` (`Read(/drafts/**)`) starts at
-/// the file's own `folder`, and the settings the shim passes sit in another.
+/// Give each permission rule of the user's settings the absolute path it
+/// means: one that starts with one `/` (`Read(/drafts/**)`) starts at
+/// `folder`, the settings file's own (the working one for settings typed as
+/// JSON), and Claude Code would read it from where the shim's settings are.
 /// Pure.
 fn anchor_rules(settings: &mut Value, folder: &Path) {
     let mut root = String::new();
@@ -651,11 +711,10 @@ fn anchor_rules(settings: &mut Value, folder: &Path) {
 
 /// The settings a guarded `claude` starts with: `theirs`, the user's own,
 /// with [`guard_settings`] for the hook `command`, [`DENY_RULES`] in
-/// `permissions.deny`, the `SessionStart` hook `started`, [`UNGUARDED_ENV`]
-/// held off in `env`, and the agent view off, which starts background
-/// sessions from inside a session. Settings that hold the guard already (a
-/// session resumed with its own file) come out as they were. `None` when a
-/// part of `theirs` has another shape. Pure.
+/// `permissions.deny`, the `SessionStart` hook `started`, and the agent view
+/// off, which starts background sessions from inside a session. Settings
+/// that hold the guard already (a session resumed with its own file) come
+/// out as they were. `None` when a part of `theirs` has another shape. Pure.
 fn guarded(mut theirs: Value, command: &str, started: &str) -> Option<Value> {
     let hooks = theirs.get_mut("hooks").and_then(Value::as_object_mut);
     for entries in hooks.into_iter().flat_map(|h| h.values_mut()).filter_map(Value::as_array_mut) {
@@ -667,10 +726,6 @@ fn guarded(mut theirs: Value, command: &str, started: &str) -> Option<Value> {
     let map = theirs.as_object_mut()?;
     let entry = json!({ "hooks": [{ "type": "command", "command": started }] });
     map["hooks"].as_object_mut()?.entry("SessionStart").or_insert_with(|| json!([])).as_array_mut()?.push(entry);
-    let env = map.entry("env").or_insert_with(|| json!({})).as_object_mut()?;
-    for name in UNGUARDED_ENV {
-        env.insert(name.to_string(), Value::from("0"));
-    }
     map.insert("disableAgentView".to_string(), Value::Bool(true));
     Some(theirs)
 }
@@ -739,14 +794,10 @@ pub fn shim_refusal_text(why: &str) -> String {
     format!("Octopush didn't start `claude`: this workspace's mission ships nothing, and its ship-nothing guard can't run ({why}).")
 }
 
-/// Write `settings` to `folder` as a file only this user can read, named
-/// for what it holds, and take away the files no start has written for
-/// [`SETTINGS_KEPT`]: the command Claude Code prints to resume a session can
-/// name its settings file, so one has to outlive its session.
-fn private_file(folder: &Path, settings: &Value) -> std::io::Result<PathBuf> {
-    use sha2::{Digest, Sha256};
-    use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+/// Make `folder` one only this user can enter, and take away the files in
+/// it no start has written for [`SETTINGS_KEPT`].
+fn private_folder(folder: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(folder)?;
     if !std::fs::symlink_metadata(folder)?.is_dir() {
         return Err(std::io::ErrorKind::NotADirectory.into());
@@ -758,6 +809,17 @@ fn private_file(folder: &Path, settings: &Value) -> std::io::Result<PathBuf> {
             let _ = std::fs::remove_file(file.path());
         }
     }
+    Ok(())
+}
+
+/// Write `settings` to `folder` as a file only this user can read, named
+/// for what it holds. It outlives its session ([`SETTINGS_KEPT`]): the
+/// command Claude Code prints to resume one can name its settings file.
+fn private_file(folder: &Path, settings: &Value) -> std::io::Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    private_folder(folder)?;
     let text = settings.to_string();
     let name: String = Sha256::digest(text.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect();
     let path = folder.join(format!("{name}.json"));
@@ -770,25 +832,45 @@ fn private_file(folder: &Path, settings: &Value) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
+/// The value `--settings` takes for `settings`: their text when the user
+/// typed theirs as JSON (`inline`), which the process list showed already
+/// and nothing then writes down, else a file only they can read
+/// ([`private_file`]).
+fn settings_value(settings: &Value, inline: bool, folder: &Path) -> Result<OsString, String> {
+    if inline {
+        return Ok(settings.to_string().into());
+    }
+    private_file(folder, settings).map(Into::into).map_err(|e| format!("a private copy of your --settings couldn't be written: {e}"))
+}
+
 /// Whether the Claude Code at `real` loads the user's settings `theirs`
-/// with the guard's: it is started with both, `--init-only` (it runs its
-/// start hooks and exits, with no conversation and no sign-in), and the
-/// guard's own `SessionStart` hook must run. The user's hooks are kept from
-/// running ([`silenced`]), and no other settings file or MCP server is read.
-fn loads(real: &Path, theirs: &Value, helper: &Path, folder: &Path) -> Result<(), String> {
-    let written = |e: std::io::Error| format!("a private copy of your --settings couldn't be written: {e}");
+/// (`inline` as [`settings_value`] has it) with the guard's: it is started with both, `--init-only` (it
+/// runs its start hooks and exits, with no conversation and no sign-in),
+/// and the guard's own `SessionStart` hook must run within `limit`. The
+/// user's hooks are kept from running ([`silenced`]), and no other settings
+/// file or MCP server is read.
+fn loads(real: &Path, theirs: &Value, inline: bool, helper: &Path, folder: &Path, limit: std::time::Duration) -> Result<(), String> {
+    private_folder(folder).map_err(|e| format!("the folder the guard checks your --settings in couldn't be made: {e}"))?;
     let proof = folder.join(format!("{}.loaded", std::process::id()));
     let settings = guarded(silenced(theirs), &terminal_hook_command(helper), &started_command(helper, Some(&proof))).ok_or(CANT_JOIN)?;
-    let path = private_file(folder, &settings).map_err(written)?;
+    let value = settings_value(&settings, inline, folder)?;
     let _ = std::fs::remove_file(&proof);
     let mut check = std::process::Command::new(real);
-    check.arg("--settings").arg(&path).args(["--setting-sources", "", "--strict-mcp-config", "--init-only"]);
-    crate::agent_adapter::run_bounded(check, LOADS_TIMEOUT);
-    let _ = std::fs::remove_file(&path);
+    check.arg("--settings").arg(&value).args(["--setting-sources", "", "--strict-mcp-config", "--init-only"]);
+    let began = std::time::Instant::now();
+    crate::agent_adapter::run_bounded(check, limit);
+    let late = began.elapsed() >= limit;
+    if !inline {
+        let _ = std::fs::remove_file(&value);
+    }
     std::fs::remove_file(&proof).map_err(|_| {
-        "Claude Code doesn't load your --settings with the guard's, so neither would hold; check that each value in it is one \
-         Claude Code takes"
-            .to_string()
+        if late {
+            format!("Claude Code didn't answer within {} seconds whether it loads your --settings with the guard's; try again", limit.as_secs())
+        } else {
+            "Claude Code doesn't load your --settings with the guard's, so neither would hold; check that each value in it is one \
+             Claude Code takes"
+                .to_string()
+        }
     })
 }
 
@@ -801,10 +883,9 @@ const CANT_JOIN: &str = "your --settings has `hooks`, `permissions` or `env` the
 /// the checks a stage passes first: Claude Code's version ([`CLAUDE_FLOOR`],
 /// read from `real --version`), no managed policy that keeps the hook from
 /// running, and a helper (this program) that answers [`PROBE`]. The guard's
-/// settings come first, as text; with the user's own among them, as a file
-/// only they can read ([`private_file`]), so none of it shows in the
-/// process list, once Claude Code is seen to load them ([`loads`]). `Err`
-/// says why it doesn't start.
+/// settings come first, with the user's own among them once Claude Code is
+/// seen to load them ([`loads`]), and nothing of a file of theirs in the
+/// process list ([`settings_value`]). `Err` says why it doesn't start.
 pub fn shim_call(real: &Path, bin: &Path, args: &[OsString]) -> Result<Option<Vec<OsString>>, String> {
     if runs_as_typed(args) {
         return Ok(None);
@@ -813,7 +894,8 @@ pub fn shim_call(real: &Path, bin: &Path, args: &[OsString]) -> Result<Option<Ve
         let folder = std::fs::canonicalize(Path::new(".").join(path).parent()?).ok()?;
         Some((std::fs::read_to_string(path).ok()?, folder))
     };
-    let call = read_call(args, &read, &|name| std::env::var_os(name))?;
+    let cwd = std::env::current_dir().map_err(|e| format!("the working folder couldn't be read: {e}"))?;
+    let call = read_call(args, &cwd, &read, &|name| std::env::var_os(name))?;
     let mut version = std::process::Command::new(real);
     version.arg("--version");
     let version = crate::agent_adapter::run_bounded(version, crate::agent_adapter::VERSION_TIMEOUT)
@@ -832,10 +914,8 @@ pub fn shim_call(real: &Path, bin: &Path, args: &[OsString]) -> Result<Option<Ve
         None => settings(json!({}))?.to_string().into(),
         Some(theirs) => {
             let folder = bin.with_file_name(SETTINGS_FOLDER);
-            loads(real, &theirs, &helper, &folder)?;
-            private_file(&folder, &settings(theirs)?)
-                .map_err(|e| format!("a private copy of your --settings couldn't be written: {e}"))?
-                .into()
+            loads(real, &theirs, call.inline, &helper, &folder, LOADS_TIMEOUT)?;
+            settings_value(&settings(theirs)?, call.inline, &folder)?
         }
     };
     Ok(Some([vec!["--settings".into(), settings], call.rest].concat()))
@@ -949,10 +1029,15 @@ mod tests {
         Some((text.to_string(), PathBuf::from("/home/me/conf")))
     }
 
+    /// [`read_call`] in the working folder `/home/me/work`.
+    fn read(args: &[&str]) -> Result<ShimCall, String> {
+        read_call(&os(args), Path::new("/home/me/work"), &files, &no_env)
+    }
+
     /// The settings and the other arguments Claude Code gets for `args`.
     fn launch(args: &[&str]) -> (Value, Vec<String>) {
         let helper = Path::new("/opt/octopush-mcp");
-        let call = read_call(&os(args), &files, &no_env).unwrap();
+        let call = read(args).unwrap();
         let theirs = call.theirs.unwrap_or_else(|| json!({}));
         (guarded(theirs, &terminal_hook_command(helper), &started_command(helper, None)).unwrap(), texts(&call.rest))
     }
@@ -972,9 +1057,8 @@ mod tests {
             assert_eq!(s["disableAllHooks"], false);
             assert_eq!(s["disableSkillShellExecution"], true);
             assert_eq!(s["disableAgentView"], true, "the agent view starts background sessions");
-            for name in UNGUARDED_ENV {
-                assert_eq!(s["env"][name], "0", "{name}");
-            }
+            assert_eq!(s["env"]["CLAUDE_CODE_SIMPLE"], "0");
+            assert_eq!(s["env"]["CLAUDE_CODE_SAFE_MODE"], "0");
             let deny = s["permissions"]["deny"].as_array().unwrap();
             for rule in DENY_RULES {
                 assert_eq!(deny.iter().filter(|r| *r == rule).count(), 1, "{rule}");
@@ -1033,13 +1117,14 @@ mod tests {
         let command = hook_command(Path::new("/opt/octopush-mcp"));
         assert!(guard_settings(&command, &mut stage));
         assert_eq!(stage["hooks"]["PreToolUse"][0]["hooks"][0]["command"], command.as_str());
+        assert_eq!(stage["env"], json!({ "CLAUDE_CODE_SIMPLE": "0", "CLAUDE_CODE_SAFE_MODE": "0" }));
     }
 
-    /// A rule of the user's settings file whose path starts with one `/`
-    /// starts at that file's folder, so it is written out before the
-    /// settings move to another; every other rule stays as it is.
+    /// A rule of the user's settings whose path starts with one `/` starts
+    /// at a folder of theirs, so it is written out before the shim passes
+    /// the settings from another; every other rule stays as it is.
     #[test]
-    fn a_settings_files_path_rules_keep_their_folder() {
+    fn a_path_rule_of_the_users_settings_keeps_its_folder() {
         let mut settings = json!({ "permissions": {
             "allow": ["Edit(/drafts/**)", "Bash(/usr/bin/make:*)", "Read"],
             "ask": ["Read(~/notes/**)", "Read(//etc/hosts)", "Read(./a)", 5],
@@ -1053,9 +1138,15 @@ mod tests {
         anchor_rules(&mut root, Path::new("/"));
         assert_eq!(root["permissions"]["deny"], json!(["Read(//a)"]));
 
-        let read = |_: &str| Some((r#"{"permissions":{"deny":["Read(/a)"]}}"#.to_string(), PathBuf::from("/home/me")));
-        let call = read_call(&os(&["--settings", "mine.json"]), &read, &no_env).unwrap();
-        assert_eq!(call.theirs.unwrap()["permissions"]["deny"], json!(["Read(//home/me/a)"]));
+        // A file's rules start at the file's folder, and the ones typed as
+        // JSON at the working one.
+        let deny = |args: &[&str]| {
+            let read = |_: &str| Some((r#"{"permissions":{"deny":["Read(/a)"]}}"#.to_string(), PathBuf::from("/home/me")));
+            let call = read_call(&os(args), Path::new("/home/me/work"), &read, &no_env).unwrap();
+            (call.inline, call.theirs.unwrap()["permissions"]["deny"].clone())
+        };
+        assert_eq!(deny(&["--settings", "mine.json"]), (false, json!(["Read(//home/me/a)"])));
+        assert_eq!(deny(&["--settings", r#"{"permissions":{"deny":["Read(/a)"]}}"#]), (true, json!(["Read(//home/me/work/a)"])));
     }
 
     /// The shim doesn't start Claude Code where its guard can't run, and
@@ -1063,7 +1154,8 @@ mod tests {
     /// that takes the session where the hook doesn't run.
     #[test]
     fn the_shim_refuses_what_the_guard_cant_reach() {
-        let refused = |args: &[&str]| read_call(&os(args), &files, &no_env).unwrap_err();
+        let refused = |args: &[&str]| read(args).unwrap_err();
+        let hi = |env: &dyn Fn(&str) -> Option<OsString>| read_call(&os(&["-p", "hi"]), Path::new("/"), &files, env);
         assert!(refused(&["--settings", "missing.json"]).contains("couldn't be read"));
         assert!(refused(&["--settings", "list.json"]).contains("isn't a JSON object"));
         assert!(refused(&["--settings=broken.json"]).contains("isn't a JSON object"));
@@ -1091,9 +1183,9 @@ mod tests {
             assert!(refused(&args).contains(why), "{args:?}: {}", refused(&args));
         }
         let with = |name: &'static str, value: &'static str| move |n: &str| (n == name).then(|| OsString::from(value));
-        assert!(read_call(&os(&["-p", "hi"]), &files, &with("CLAUDE_CODE_SAFE_MODE", "1")).unwrap_err().contains("CLAUDE_CODE_SAFE_MODE"));
+        assert!(hi(&with("CLAUDE_CODE_SAFE_MODE", "1")).unwrap_err().contains("CLAUDE_CODE_SAFE_MODE"));
         for off in ["", "0", "false"] {
-            assert!(read_call(&os(&["-p", "hi"]), &files, &with("CLAUDE_CODE_SIMPLE", off)).is_ok(), "{off:?}");
+            assert!(hi(&with("CLAUDE_CODE_SIMPLE", off)).is_ok(), "{off:?}");
         }
         // The same switch in the user's own settings.
         for on in [json!("1"), json!("true"), json!(1), json!(true)] {
@@ -1133,12 +1225,12 @@ mod tests {
         ] {
             for flags in [&[][..], &["--verbose"], &["-p"], &["--model", "opus"], &["--model=opus"], &["--add-dir", "docs", "site", "--verbose"], &["--settings", "{}", "-c"], &["--some-new-flag"], &["-d", "hooks"], &["--"], &["--agents", "{}", "--"]] {
                 let args = [flags, command].concat();
-                let refusal = read_call(&os(&args), &files, &no_env);
+                let refusal = read(&args);
                 assert!(refusal.as_ref().is_err_and(|e| e.contains(why)), "{args:?}: {refusal:?}");
             }
         }
         for args in [["mcp", "--debug", "serve"], ["mcp", "--", "serve"]] {
-            assert!(read_call(&os(&args), &files, &no_env).is_err(), "{args:?}");
+            assert!(read(&args).is_err(), "{args:?}");
         }
         for args in [
             &["fix", "agents"][..],
@@ -1149,8 +1241,15 @@ mod tests {
             &["mcp", "add", "agents"],
             &["plugin", "list"],
             &["--", "fix", "agents"],
+            // One value each: the word after it is never the flag's.
+            &["-n", "rc", "-p", "hi"],
+            &["--model", "opus", "fix", "the", "agents", "view"],
+            &["--name", "agents", "hi"],
+            &["--permission-mode", "plan", "why", "attach"],
+            &["--effort", "high", "review", "agents"],
+            &["--settings", "{}", "fix", "agents"],
         ] {
-            assert!(read_call(&os(args), &files, &no_env).is_ok(), "{args:?}");
+            assert!(read(args).is_ok(), "{args:?}");
         }
     }
 
@@ -1220,6 +1319,60 @@ mod tests {
             "Stop": "wrong",
         } }));
         assert_eq!(silenced(&json!({ "hooks": [] })), json!({ "hooks": [] }));
+    }
+
+    /// A Claude Code that doesn't answer the check in time is said to be
+    /// late; the user's settings aren't blamed for it.
+    #[test]
+    fn a_settings_check_that_runs_out_of_time_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let real = tmp.path().join("claude");
+        let check = |script: &str| {
+            std::fs::write(&real, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let limit = std::time::Duration::from_secs(1);
+            loads(&real, &json!({}), true, Path::new("/opt/octopush-mcp"), &tmp.path().join("claude-settings"), limit).unwrap_err()
+        };
+        let late = check("exec sleep 20");
+        assert!(late.contains("didn't answer within 1 seconds"), "{late}");
+        let not_loaded = check("exit 0");
+        assert!(not_loaded.contains("doesn't load your --settings"), "{not_loaded}");
+    }
+
+    /// In a terminal's session no call changes the files the guard works
+    /// with, by a file tool or a command that names their folder; one that
+    /// only shares the name is another's.
+    #[test]
+    fn a_terminals_session_leaves_the_guards_files_alone() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("octopush").join("ship-nothing");
+        std::fs::create_dir_all(root.join("claude")).unwrap();
+        std::os::unix::fs::symlink(&root, tmp.path().join("link")).unwrap();
+        let cwd = tmp.path().to_string_lossy().into_owned();
+        let file = |tool: &str, key: &str, path: &str| json!({ "tool_name": tool, "cwd": cwd, "tool_input": { key: path } });
+        let folder = root.display();
+        for call in [
+            file("Write", "file_path", &format!("{folder}/claude/a.json")),
+            file("Edit", "file_path", "octopush/ship-nothing/claude/a.json"),
+            file("NotebookEdit", "notebook_path", "link/claude/a.ipynb"),
+            bash(&format!("rm -f '{folder}/claude/a.json'")),
+            bash("rm -r Octopush/Ship-Nothing"),
+        ] {
+            assert!(names_barrier_files(&call, &root), "{call}");
+        }
+        for call in [
+            file("Read", "file_path", &format!("{folder}/claude/a.json")),
+            file("Write", "file_path", "src/ship-nothing.md"),
+            bash("cat octopush/ship-nothing-notes.md"),
+            bash("npm test"),
+        ] {
+            assert!(!names_barrier_files(&call, &root), "{call}");
+        }
+        let own = crate::ship_barrier::root().join("claude").join("a.json");
+        let write = file("Write", "file_path", &own.to_string_lossy());
+        assert_eq!(terminal_refusal(&write).as_deref(), Some(BARRIER_FILES));
+        assert_eq!(terminal_refusal(&file("Write", "file_path", "src/a.rs")), None);
     }
 
     /// The file that carries the user's settings: only they can read it,
