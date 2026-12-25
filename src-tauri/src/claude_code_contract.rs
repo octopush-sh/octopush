@@ -439,6 +439,44 @@ fn stream_json_api_error_with_exit_1_still_carries_the_cli_message() {
     }
 }
 
+#[test]
+fn stream_json_result_carries_the_sessions_turns() {
+    // #1876: a Claude stage stores its `num_turns` (`run_stages.turns`),
+    // whatever the outcome; a line without it reports none, never 0.
+    for rec in recordings() {
+        for rel in ["stream-json/simple.jsonl", "stream-json/tool-use.jsonl", "stream-json/resume.jsonl", "stream-json/error-unknown-model.jsonl"] {
+            let fx = rec.label(rel);
+            let events = rec.jsonl(rel);
+            let r = result_event(&fx, &events);
+            let turns = require_u64(&fx, r, "num_turns");
+            assert!(turns > 0, "[{fx}] a session that ran reports its turns");
+            let line = serde_json::to_string(r).unwrap();
+            for exit_success in [true, false] {
+                let outcome = parse_cli_result(&line, exit_success, ArtifactKind::Diff, "").unwrap();
+                assert_eq!(outcome.cli.turns, Some(turns as u32), "[{fx}] exit_success={exit_success}");
+            }
+            let mut bare = r.clone();
+            bare.as_object_mut().unwrap().remove("num_turns");
+            let outcome = parse_cli_result(&bare.to_string(), true, ArtifactKind::Diff, "").unwrap();
+            assert_eq!(outcome.cli.turns, None, "[{fx}] no count is none, not 0");
+        }
+    }
+    // A start-up stop reports 0 turns: that is a count, kept as 0.
+    let rec = synthesized(SETTINGS_REFUSED_VERSION);
+    let fx = rec.label(SETTINGS_REFUSED_REL);
+    let r = result_event(&fx, &rec.jsonl(SETTINGS_REFUSED_REL)).clone();
+    assert_eq!(require_u64(&fx, &r, "num_turns"), 0, "[{fx}]");
+    let outcome = parse_cli_result(&r.to_string(), false, ArtifactKind::Diff, "").unwrap();
+    assert_eq!(outcome.status, StageStatus::Failed, "[{fx}]");
+    assert_eq!(outcome.cli.turns, Some(0), "[{fx}]");
+    // A longer session, through the refused-calls path.
+    let rec = synthesized(DENIALS_VERSION);
+    let fx = rec.label(DENIALS_REL);
+    let r = result_event(&fx, &rec.jsonl(DENIALS_REL)).clone();
+    let outcome = parse_cli_result(&r.to_string(), true, ArtifactKind::Diff, "").unwrap();
+    assert_eq!(outcome.cli.turns, Some(4), "[{fx}]");
+}
+
 const DEFERRED_VERSION: &str = "2.1.319";
 const TOOL_DEFERRED_REL: &str = "stream-json/tool-deferred.jsonl";
 const DEFERRED_UNAVAILABLE_REL: &str = "stream-json/resume-deferred-tool-unavailable.jsonl";

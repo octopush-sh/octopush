@@ -5156,6 +5156,71 @@ mod run_crud_tests {
     }
 
     #[test]
+    fn a_stage_stores_its_turns_and_none_is_null_not_zero() {
+        // #1876: evals read `run_stages.turns`; a stage that reported none
+        // must not read as one that used none.
+        let db = test_db();
+        let ws = seed_workspace(&db);
+        let pid = db.insert_pipeline("P", "d", false).unwrap();
+        db.insert_pipeline_stage(&pid, 0, "implement", "claude-opus-5-5", "cli", false, None, 0, None, 25)
+            .unwrap();
+        let run = db.create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        let stage = db.list_run_stages(&run).unwrap()[0].id.clone();
+        assert_eq!(db.run_stage_turns(&stage).unwrap(), None, "a new stage has reported nothing");
+
+        db.set_run_stage_turns(&stage, Some(7)).unwrap();
+        assert_eq!(db.run_stage_turns(&stage).unwrap(), Some(7));
+        // A reported 0 stays 0; nothing reported is NULL in the row itself.
+        db.set_run_stage_turns(&stage, Some(0)).unwrap();
+        assert_eq!(db.run_stage_turns(&stage).unwrap(), Some(0));
+        db.set_run_stage_turns(&stage, None).unwrap();
+        assert_eq!(db.run_stage_turns(&stage).unwrap(), None);
+        let raw: Option<i64> =
+            db.conn_ref().query_row("SELECT turns FROM run_stages WHERE id = ?1", [&stage], |r| r.get(0)).unwrap();
+        assert_eq!(raw, None, "stored as NULL, never 0");
+        // A re-run's reset forgets the last attempt's count.
+        db.set_run_stage_turns(&stage, Some(3)).unwrap();
+        db.reset_run_stage(&stage, None, None).unwrap();
+        assert_eq!(db.run_stage_turns(&stage).unwrap(), None);
+    }
+
+    #[test]
+    fn migrate_adds_the_stage_turns_column_to_an_older_database() {
+        // #1876: a database from before `run_stages.turns` loads; its stages
+        // read as not reported (NULL), never as 0 turns.
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let (run, stage) = {
+            let db = Db::open(tmp.path()).unwrap();
+            let ws = seed_workspace(&db);
+            let pid = db.insert_pipeline("P", "d", false).unwrap();
+            db.insert_pipeline_stage(&pid, 0, "implement", "claude-opus-5-5", "api", false, None, 0, None, 25)
+                .unwrap();
+            let run = db.create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+            let stage = db.list_run_stages(&run).unwrap()[0].id.clone();
+            db.complete_run_stage(&stage, "done", 1000, 500, 0, 0, 0.12, None).unwrap();
+            db.conn_ref().execute_batch("ALTER TABLE run_stages DROP COLUMN turns;").unwrap();
+            (run, stage)
+        };
+        let db = Db::open(tmp.path()).unwrap();
+        let notnull: i64 = {
+            let mut stmt = db.conn_ref().prepare("PRAGMA table_info(run_stages)").unwrap();
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(3)?))).unwrap();
+            let cols: Vec<(String, i64)> = rows.map(Result::unwrap).collect();
+            cols.iter().find(|(n, _)| n == "turns").expect("turns missing").1
+        };
+        assert_eq!(notnull, 0, "turns must be nullable");
+        let stages = db.list_run_stages(&run).unwrap();
+        assert_eq!(stages[0].status, "done", "the older stage loads as it was");
+        assert_eq!(db.run_stage_turns(&stage).unwrap(), None);
+        db.set_run_stage_turns(&stage, Some(4)).unwrap();
+        assert_eq!(db.run_stage_turns(&stage).unwrap(), Some(4));
+        // Opening it again changes nothing.
+        drop(db);
+        let db = Db::open(tmp.path()).unwrap();
+        assert_eq!(db.run_stage_turns(&stage).unwrap(), Some(4));
+    }
+
+    #[test]
     fn a_stage_keeps_its_last_context_reading_until_it_restarts() {
         // #895: the Direct context meter reads these two columns.
         let db = test_db();
@@ -40924,6 +40989,47 @@ mod inference_geo_tests {
                 self.0.lock().push(t.to_string());
             }
         }
+    }
+
+    #[test]
+    #[serial_test::serial(pricing_catalog)]
+    fn an_api_stage_reports_its_rounds_as_its_turns() {
+        // #1876: `run_stages.turns` of an API stage is its own rounds, however
+        // its requests were priced; peer consultations are not its rounds.
+        use crate::orchestrator::agentic::{add_peer_usage, add_request_usage, AgenticResult};
+        use crate::orchestrator::runner::api_stage_booking;
+        let _cfg = crate::provider_router::TestConfigDir::new();
+        let sink = Notices(Mutex::new(Vec::new()));
+        let emitter = crate::orchestrator::live::LiveEmitter::new(&sink, "r", "s");
+        let resp = |geo: Option<&str>| crate::providers::LlmResponse {
+            input_tokens: 1_000,
+            output_tokens: 100,
+            inference_geo: geo.map(str::to_string),
+            ..Default::default()
+        };
+        let run = |model: &str, geos: &[Option<&str>]| {
+            let mut r = AgenticResult::default();
+            for g in geos {
+                add_request_usage(&mut r, model, &resp(*g));
+            }
+            r
+        };
+        // Priced in full, re-priceable later, and flagged: each its rounds.
+        let (cli, _) = api_stage_booking(&run("claude-opus-5-5", &[None, None, None]), "claude-opus-5-5", &emitter);
+        assert_eq!(cli.turns, Some(3));
+        let (cli, _) = api_stage_booking(&run("claude-opus-9", &[None, None]), "claude-opus-9", &emitter);
+        assert_eq!(cli.turns, Some(2));
+        let (cli, _) = api_stage_booking(&run("claude-opus-9", &[Some("eu")]), "claude-opus-9", &emitter);
+        assert!(cli.usage_unreported);
+        assert_eq!(cli.turns, Some(1));
+        // A consultation is the peer's request, not one of the stage's rounds.
+        let mut r = run("claude-opus-5-5", &[None, None]);
+        add_peer_usage(&mut r, Some(0.01), 200, 20, None);
+        let (cli, _) = api_stage_booking(&r, "claude-opus-5-5", &emitter);
+        assert_eq!(cli.turns, Some(2));
+        // A loop that failed before its first response counted its rounds: 0.
+        let (cli, _) = api_stage_booking(&AgenticResult::default(), "claude-opus-5-5", &emitter);
+        assert_eq!(cli.turns, Some(0));
     }
 
     #[test]

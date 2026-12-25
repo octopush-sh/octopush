@@ -2505,6 +2505,8 @@ pub fn max_budget_args(cap: Option<f64>) -> Vec<String> {
 /// A [`TOOL_DEFERRED`] or [`DEFERRED_TOOL_UNAVAILABLE`] `terminal_reason` is
 /// read first, whatever the exit code and `is_error` say: Failed, the session
 /// kept for Resume ([`is_tool_deferred`], [`is_deferred_tool_unavailable`]).
+/// The turns the session ran (`num_turns`) go on `outcome.cli.turns`
+/// whatever the outcome; a line without them leaves it `None`.
 /// The calls Claude Code refused (`permission_denials`) go on
 /// `outcome.cli.refused_calls` whatever the outcome; a `Done` writer stage
 /// (diff or tests) also names them at the end of its artifact
@@ -2539,6 +2541,7 @@ pub fn parse_cli_result_redacting(
         outcome.artifact.text.push_str(&refused_handoff(&refused));
     }
     outcome.cli.refused_calls = refused;
+    outcome.cli.turns = parsed.num_turns.map(|n| u32::try_from(n).unwrap_or(u32::MAX));
     Ok(outcome)
 }
 
