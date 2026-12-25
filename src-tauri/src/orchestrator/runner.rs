@@ -743,7 +743,7 @@ pub(crate) fn unpriced_requests_notice(n: u32, model: &str, geo: Option<&str>) -
 }
 
 /// How an API stage on `model` is booked: the stage facts the drive
-/// persists, and the tokens its own figures keep.
+/// persists (its rounds among them), and the tokens its own figures keep.
 ///
 /// Its requests fall in three parts: priced (with their cost); its own
 /// requests unpriced only because `model` has no price yet, at one geo whose
@@ -771,7 +771,8 @@ pub(crate) fn api_stage_booking(
     emitter: &crate::orchestrator::live::LiveEmitter<'_>,
 ) -> (crate::orchestrator::types::CliOutcomeMeta, (u64, u64, u64, u64)) {
     use crate::token_engine::{geo_multiplier, UnpricedRequests, GEO_MIXED};
-    let mut cli = crate::orchestrator::types::CliOutcomeMeta::default();
+    // The loop counts its own rounds, so an API stage always reports them.
+    let mut cli = crate::orchestrator::types::CliOutcomeMeta { turns: Some(r.requests), ..Default::default() };
     let geo = if r.mixed_geo { Some(GEO_MIXED.to_string()) } else { r.inference_geo.clone() };
     if r.unpriced_requests() == 0 {
         // Priced in full. Requests at different geos already carry their own
