@@ -635,6 +635,20 @@ describe("GenesisPrompt pre-flight", () => {
     expect(onSubmit.mock.calls[0][2]).toBe("claude-sonnet-4-6");
   });
 
+  it("thinking it through talks on the model picked in Runs on (#1950)", async () => {
+    m.detect.mockResolvedValue(keyActive());
+    const onSketch = vi.fn();
+    render(<GenesisPrompt onSubmit={vi.fn()} onSketch={onSketch} />);
+    fireEvent.click(mode("Think it through"));
+    const pop = await openFact("Runs on");
+    fireEvent.click(await within(pop).findByLabelText("Crew model"));
+    fireEvent.click(await screen.findByRole("option", { name: /sonnet/i }));
+    fireEvent.keyDown(document, { key: "Escape" });
+    fireEvent.change(brief(), { target: { value: "a habit tracker" } });
+    fireEvent.click(screen.getByRole("button", { name: "Think it through" }));
+    await waitFor(() => expect(onSketch).toHaveBeenCalledWith("a habit tracker", "habit-tracker", "claude-sonnet-4-6"));
+  });
+
   it("with no pick, the model is null: the lineup as it is", async () => {
     m.detect.mockResolvedValue(keyActive());
     const onSubmit = vi.fn();

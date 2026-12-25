@@ -1,8 +1,8 @@
 /**
  * "Think it through" on the real `App` (#1950), over the clips' mocked IPC
  * with a small backend that remembers what it is asked: one project per idea,
- * its Talk open with the prompt sent once, the rail's label, and the words of
- * a sketch nothing was ever sent in.
+ * its Talk open with the prompt sent once, the rail's label, the words of a
+ * sketch nothing was ever sent in, and "Make it a project" where it is.
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -10,11 +10,12 @@ import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { createDispatcher } from "./clips/dispatcher";
 import { defaultScenario } from "../scripts/clips/scenarios/default";
 import { firstBuild } from "../scripts/clips/scenarios/first-build";
-import type { Connections } from "./lib/ipc";
+import type { Connections, ProjectContents } from "./lib/ipc";
 import type { ChatThread, ProjectInfo, Workspace } from "./lib/types";
 import App from "./App";
 import { useChatStore } from "./stores/chatStore";
 import { useConnectionStore } from "./stores/connectionStore";
+import { usePipelineStore } from "./stores/pipelineStore";
 import { useProjectStore } from "./stores/projectStore";
 import { useWorkspacePrefs } from "./stores/workspacePrefsStore";
 import { useWorkspaceStore } from "./stores/workspaceStore";
@@ -30,10 +31,17 @@ let threads: ChatThread[];
 let messages: { id: number; threadId: string; role: string; content: string }[];
 let made: Record<string, unknown>[];
 let sent: Record<string, unknown>[];
+let kept: Record<string, unknown>[];
+/** What the projects hold. */
+let contents: Partial<ProjectContents>;
+/** Every command asked, in order. */
+let asked: string[];
 /** The model the connection runs, when it runs one. */
 let oneModel: string | null;
 /** Refuses the next turn before its message is stored. */
 let refuse: string | null;
+/** Why no project can be made. */
+let full: string | null;
 /** Holds every workspace list but the first, until released. */
 let hold: Promise<void> | null;
 let lists: number;
@@ -57,10 +65,19 @@ function backend() {
       detect_connections: () => ({ ...CONNECTIONS, active: oneModel ? { id: "ollama", model: oneModel, unattendedCapable: true } : CONNECTIONS.active }),
       create_terminal: { id: "term", workspaceId: "", label: "zsh" },
       list_recent_projects: () => projects.map((p) => ({ ...p })),
-      open_project: (a: Record<string, unknown>) => projects.find((p) => p.path === a.path),
+      open_project: (a: Record<string, unknown>) => ({ ...projects.find((p) => p.path === a.path) }),
       create_project: (a: Record<string, unknown>) => {
+        if (full) throw full;
         made.push(a);
         return add(`p${++n}`, String(a.name), String(a.task ?? ""), !!a.sketch);
+      },
+      project_contents: (a: Record<string, unknown>) => ({ folder: `~/Octopush/${projects.find((p) => p.id === a.projectId)?.name}`, files: 3, onlyWords: false, conversations: 1, images: 0, missions: 0, sandboxed: true, sketchbook: false, ...contents }),
+      keep_sketch: (a: Record<string, unknown>) => {
+        kept.push(a);
+        const project = projects.find((p) => p.id === a.projectId)!;
+        if (!project.sketch) throw `other: “${project.name}” is a project already.`;
+        Object.assign(project, { name: String(a.name), sketch: false });
+        return { ...project };
       },
       list_workspaces: async (a: Record<string, unknown>) => {
         if (++lists > 1) await hold;
@@ -88,7 +105,8 @@ function backend() {
     },
   };
   mockWindows("main");
-  mockIPC(createDispatcher(scenario as never).handle as never);
+  const { handle } = createDispatcher(scenario as never);
+  mockIPC(((cmd: string, args: unknown) => (asked.push(cmd), handle(cmd, args))) as never);
 }
 
 /** What waits in the composer, which may not be mounted yet. */
@@ -96,14 +114,15 @@ const draft = () => (screen.queryByPlaceholderText(/Ask anything/) as HTMLTextAr
 const settle = () => act(async () => void (await new Promise((r) => setTimeout(r, 60))));
 const inTalk = () => expect(document.querySelector('[data-tour="mode-talk"]')).toHaveAttribute("aria-selected", "true");
 
-/** Press "Think it through" on the Welcome screen. */
-async function think() {
+/** Press "Think it through" on the Welcome screen, `times` before it answers. */
+async function think(times = 1) {
   render(<App />);
   fireEvent.click(await screen.findByRole("radio", { name: "Think it through" }));
   await waitFor(() => expect(useConnectionStore.getState().ready).toBe(true));
   fireEvent.change(screen.getByLabelText("What do you want to think through"), { target: { value: PROMPT } });
   expect(made).toEqual([]);
-  fireEvent.click(screen.getByRole("button", { name: "Think it through" }));
+  const press = screen.getByRole("button", { name: "Think it through" });
+  for (let i = 0; i < times; i++) fireEvent.click(press);
 }
 
 /** Open the app where the last launch left it. */
@@ -126,10 +145,12 @@ function forget() {
 
 beforeEach(() => {
   [projects, workspaces, threads, messages, made, sent] = [[], [], [], [], [], []];
-  [oneModel, refuse, hold, lists] = [null, null, null, 0];
+  [oneModel, refuse, full, hold, lists] = [null, null, null, null, 0];
+  [kept, contents, asked] = [[], {}, []];
   localStorage.clear();
   backend();
   forget();
+  useChatStore.setState({ streamingThreadsByWs: {}, streamingByWs: {} });
   // Not Talk, so opening there is the app's doing.
   useWorkspacePrefs.setState({ defaultMode: "review" });
 });
@@ -151,6 +172,13 @@ describe("Think it through (#1950)", () => {
     expect(within(line).getByText("Sketch")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Make it a project" })).toBeInTheDocument();
     expect(draft()).toBe("");
+  }, 30_000);
+
+  it("pressed twice at once, makes one project", async () => {
+    await think(2);
+    await waitFor(() => expect(sent).toHaveLength(1));
+    await settle();
+    expect([made.length, projects.length, sent.length]).toEqual([1, 1, 1]);
   }, 30_000);
 
   it("talks on the model its connection runs", async () => {
@@ -209,9 +237,131 @@ describe("Think it through (#1950)", () => {
     workspaces.push({ ...TEMPLATE, id: "other-mission", projectId: "other", task: PROMPT, worktreePath: "/Users/sample-person/Octopush/.octopus-worktrees/m1" });
     await relaunch(other, "other-mission");
     expect(draft()).toBe("");
+    useWorkspacePrefs.setState({ defaultMode: "talk" });
     await relaunch(add("plain", "plain", PROMPT, false));
+    inTalk();
     expect(draft()).toBe("");
+    expect(screen.queryByRole("button", { name: "Make it a project" })).toBeNull();
     const line = document.querySelector<HTMLElement>('[data-rail-project="plain"]')!;
     expect(within(line).queryByText("Sketch")).toBeNull();
+  }, 30_000);
+});
+
+describe("Make it a project (#1950)", () => {
+  const onRail = (id: string) => within(document.querySelector<HTMLElement>(`[data-rail-project="${id}"]`)!);
+
+  /** A sketch that has been talked in, on screen in Talk. */
+  async function talked(id = "idea") {
+    const sketch = add(id, "habit-tracker", PROMPT, true);
+    threads.push({ id: "t-idea", workspaceId: `${id}-main`, title: "A habit tracker", createdAt: "", updatedAt: "" } as ChatThread);
+    messages.push({ id: ++n, threadId: "t-idea", role: "user", content: PROMPT }, { id: ++n, threadId: "t-idea", role: "assistant", content: "Phone or Mac?" });
+    useWorkspacePrefs.setState({ defaultMode: "talk" });
+    await relaunch(sketch);
+    asked = [];
+    fireEvent.click(await screen.findByRole("button", { name: "Make it a project" }));
+    return screen.findByLabelText("Name");
+  }
+
+  it("keeps the folder, the workspace and the conversation, a turn still running, under the new name", async () => {
+    const name = await talked();
+    act(() => useChatStore.setState({ streamingThreadsByWs: { "idea-main": ["t-idea"] }, streamingByWs: { "idea-main": true } }));
+    expect(onRail("idea").getByText("Sketch")).toBeInTheDocument();
+    fireEvent.change(name, { target: { value: "Habits" } });
+    await screen.findByText("Everything stays in this folder: 3 files, their git history and this conversation.");
+    fireEvent.click(screen.getByRole("button", { name: "Keep it as a project" }));
+    await waitFor(() => expect(kept).toEqual([{ projectId: "idea", name: "Habits" }]));
+    await settle();
+    expect(screen.queryByLabelText("Name")).toBeNull();
+    expect(useProjectStore.getState().current).toMatchObject({ id: "idea", name: "Habits", sketch: false });
+    expect(onRail("idea").getByText("Habits")).toBeInTheDocument();
+    expect(onRail("idea").queryByText("Sketch")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Make it a project" })).toBeNull();
+    expect(screen.getByText("Habits is a project now")).toBeInTheDocument();
+    // Nothing was made, moved, stopped or started for it.
+    inTalk();
+    expect(screen.getByText("Phone or Mac?")).toBeInTheDocument();
+    expect(useChatStore.getState().streamingThreadsByWs["idea-main"]).toEqual(["t-idea"]);
+    expect([made, sent, projects.length, threads.length]).toEqual([[], [], 1, 1]);
+    expect(asked.filter((c) => /^(create|delete|cancel|stop|start|launch|update)_/.test(c) && c !== "create_terminal")).toEqual([]);
+  }, 30_000);
+
+  it("with only words, stages the crew right there, the conversation as its brief", async () => {
+    contents = { files: 0, onlyWords: true };
+    await talked();
+    fireEvent.click(await screen.findByRole("button", { name: "Begin step by step" }));
+    await waitFor(() => expect(document.querySelector('[data-tour="mode-direct"]')).toHaveAttribute("aria-selected", "true"));
+    await settle();
+    const briefs = [...document.querySelectorAll("textarea")].map((t) => t.value);
+    expect(briefs).toContain(`${PROMPT}\n\nHow the conversation went on:\n\nOctopush: Phone or Mac?`);
+    expect(kept).toHaveLength(1);
+    expect(made).toEqual([]);
+    expect(useWorkspaceStore.getState().activeId).toBe("idea-main");
+  }, 30_000);
+
+  it("from a mission of the sketch, keeps it and begins no crew in the mission's folder", async () => {
+    contents = { files: 0, onlyWords: true, missions: 1 };
+    add("idea", "habit-tracker", PROMPT, true);
+    workspaces[0].worktreePath = "/Users/sample-person/.octopush/worktrees/idea/second";
+    threads.push({ id: "t-idea", workspaceId: "idea-main", title: "A habit tracker", createdAt: "", updatedAt: "" } as ChatThread);
+    messages.push({ id: ++n, threadId: "t-idea", role: "user", content: PROMPT });
+    useWorkspacePrefs.setState({ defaultMode: "talk" });
+    await relaunch(projects[0]);
+    fireEvent.click(await screen.findByRole("button", { name: "Make it a project" }));
+    expect(await screen.findByText(/its git history, this conversation and 1 other mission/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Begin step by step" })).toBeNull();
+  }, 30_000);
+
+  it("made a project from elsewhere meanwhile, it says so, names nothing and stages nothing", async () => {
+    contents = { files: 0, onlyWords: true };
+    await talked();
+    const begin = await screen.findByRole("button", { name: "Begin step by step" });
+    Object.assign(projects[0], { name: "Named elsewhere", sketch: false });
+    fireEvent.click(begin);
+    expect(await screen.findByText("“Named elsewhere” is a project already.")).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByLabelText("Name")).toBeNull());
+    expect(onRail("idea").getByText("Named elsewhere")).toBeInTheDocument();
+    inTalk();
+  }, 30_000);
+
+  it("the Sketchbook gives the idea on screen a project of its own, and stays as it is", async () => {
+    contents = { folder: "~/.octopush/sketchbook", sandboxed: false, sketchbook: true, conversations: 4 };
+    await talked("book");
+    fireEvent.click(await screen.findByRole("button", { name: "Start fresh from this idea" }));
+    await waitFor(() => expect(made).toEqual([expect.objectContaining({ path: "~/Octopush", name: "habit-tracker-shows-week", task: PROMPT, sketch: false })]));
+    await settle();
+    expect(kept).toEqual([]);
+    expect(projects[0]).toMatchObject({ id: "book", sketch: true });
+    expect([...document.querySelectorAll("textarea")].map((t) => t.value)).toContain(`${PROMPT}\n\nHow the conversation went on:\n\nOctopush: Phone or Mac?`);
+  }, 30_000);
+
+  it("a crew that can't be readied leaves the project kept, and says where its words are", async () => {
+    contents = { files: 0, onlyWords: true };
+    await talked();
+    const { load } = usePipelineStore.getState();
+    usePipelineStore.setState({ pipelines: [], load: async () => {} });
+    fireEvent.click(await screen.findByRole("button", { name: "Begin step by step" }));
+    expect(await screen.findByText("The crew isn't ready")).toBeInTheDocument();
+    expect(screen.getByText("habit-tracker is a project, and its conversation is in Talk. The crews couldn't be read.")).toBeInTheDocument();
+    usePipelineStore.setState({ load });
+    expect(projects[0].sketch).toBe(false);
+    expect(messages).toHaveLength(2);
+  }, 30_000);
+
+  it("a fresh project that can't be made says why in the dialog, and the Sketchbook stays", async () => {
+    contents = { sandboxed: false, sketchbook: true };
+    await talked("book");
+    full = "other: No space left on device";
+    fireEvent.click(await screen.findByRole("button", { name: "Start fresh from this idea" }));
+    expect(await within(screen.getByRole("dialog", { name: "Make it a project" })).findByRole("alert")).toHaveTextContent("No space left on device");
+    expect(projects).toHaveLength(1);
+    expect(screen.getByLabelText("Name")).toBeInTheDocument();
+  }, 30_000);
+
+  it("Delete from disk… names the folder and what goes with it", async () => {
+    await relaunch(add("idea", "habit-tracker", "", true));
+    fireEvent.contextMenu(screen.getAllByTestId("project-line")[0]);
+    fireEvent.click(await screen.findByRole("menuitem", { name: /Delete from disk/ }));
+    expect(await screen.findByText("Delete this sketch from disk?")).toBeInTheDocument();
+    expect(await screen.findByText(/its folder ~\/Octopush\/habit-tracker go for good, with everything in it: 3 files/)).toBeInTheDocument();
   }, 30_000);
 });

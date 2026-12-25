@@ -249,6 +249,8 @@ pub fn run() {
             commands::list_recent_projects,
             commands::create_project,
             commands::list_project_templates,
+            commands::project_contents,
+            commands::keep_sketch,
             commands::claim_genesis_rename,
             commands::update_project_customization,
             commands::clear_project_tint,

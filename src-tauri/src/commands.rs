@@ -946,6 +946,77 @@ pub async fn list_project_templates() -> AppResult<Vec<crate::project_template::
         .map_err(|e| AppError::Other(format!("checking the templates failed: {e}")))
 }
 
+/// What a project holds, for the dialogs that name it: "Make it a project"
+/// and "Delete from disk…" (#1950).
+#[derive(serde::Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectContents {
+    /// Its folder, `~` for home.
+    pub folder: String,
+    /// Its files, ignored ones left out; `None` past [`CONTENTS_CAP`].
+    pub files: Option<usize>,
+    /// Its folder is as its first commit left it: only words so far.
+    pub only_words: bool,
+    /// Conversations with a message in them, and the images sent there.
+    pub conversations: i64,
+    pub images: i64,
+    /// Workspaces beside the main one.
+    pub missions: usize,
+    /// What Talk and crews run in its main workspace is sandboxed.
+    pub sandboxed: bool,
+    /// It is the Sketchbook's hidden folder, a sketch still or not.
+    pub sketchbook: bool,
+}
+
+/// Past this many files the dialogs say "more than".
+const CONTENTS_CAP: usize = 10_000;
+
+#[tauri::command]
+pub async fn project_contents(state: State<'_, AppState>, project_id: String) -> AppResult<ProjectContents> {
+    let db = std::sync::Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || project_contents_of(&db, &project_id))
+        .await
+        .map_err(|e| AppError::Other(format!("reading the project failed: {e}")))?
+}
+
+pub(crate) fn project_contents_of(db: &parking_lot::Mutex<crate::db::Db>, project_id: &str) -> AppResult<ProjectContents> {
+    let (path, workspaces, sandboxed, (conversations, images)) = {
+        let db = db.lock();
+        let path = db.get_project(project_id)?.ok_or_else(|| AppError::Other(format!("project not found: {project_id}")))?.path;
+        let workspaces = db.list_workspaces(project_id)?;
+        let main = workspaces.iter().find(|w| w.worktree_path.as_deref() == Some(path.as_str()));
+        let mission = main.map(|w| db.active_mission_for_workspace(&w.id)).transpose()?.flatten();
+        let sandboxed = mission.is_some_and(|m| m.exec_isolation == "sandbox");
+        (path, workspaces.len(), sandboxed, db.project_talk_counts(project_id)?)
+    };
+    let (folder, sketchbook) = shown_folder(&path);
+    // The disk is read off the lock.
+    Ok(ProjectContents {
+        folder,
+        files: crate::orchestrator::first_build::project_files(Path::new(&path), CONTENTS_CAP),
+        only_words: crate::orchestrator::first_build::grown_since_genesis(Path::new(&path)).is_none(),
+        conversations,
+        images,
+        missions: workspaces.saturating_sub(1),
+        sandboxed,
+        sketchbook,
+    })
+}
+
+/// A project's folder as a dialog names it, `~` for home, and whether it is
+/// the Sketchbook's.
+pub(crate) fn shown_folder(path: &str) -> (String, bool) {
+    let shown = dirs::home_dir().and_then(|h| Some(format!("~/{}", Path::new(path).strip_prefix(h).ok()?.display())));
+    (shown.unwrap_or_else(|| path.to_string()), path == sketchbook_path())
+}
+
+/// "Make it a project" (#1950): the sketch becomes one where it is
+/// (`Db::keep_sketch`). Nothing on disk moves, and what runs there goes on.
+#[tauri::command]
+pub async fn keep_sketch(state: State<'_, AppState>, project_id: String, name: String) -> AppResult<ProjectInfo> {
+    state.db.lock().keep_sketch(&project_id, &name)
+}
+
 /// Where the Sketchbook is: the one project every sketch shared before each
 /// got its own (#1950). `db::reads_as_sketch` compares a project's path with
 /// it exactly (a project opened from a folder inside it is not the Sketchbook).

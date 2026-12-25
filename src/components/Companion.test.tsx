@@ -63,13 +63,11 @@ describe("Companion cross-mode visibility of issue tracker block", () => {
     expect(screen.getByTestId("backlog")).toBeInTheDocument();
   });
 
-  it("shows 'Make it a project' in TALK only when onMakeProject is wired (a sketch), and says the sketch stays", () => {
+  it("shows 'Make it a project' in TALK only when onMakeProject is wired (a sketch)", () => {
     const { rerender } = render(<Companion mode="talk" {...baseProps} />);
     expect(screen.queryByText("Make it a project")).not.toBeInTheDocument();
-    expect(screen.queryByText(/The sketch and its files stay here/)).not.toBeInTheDocument();
     rerender(<Companion mode="talk" {...baseProps} onMakeProject={vi.fn()} />);
     expect(screen.getByText("Make it a project")).toBeInTheDocument();
-    expect(screen.getByText("A new project starts from this conversation's first message. The sketch and its files stay here.")).toBeInTheDocument();
   });
 
   it("hides all Jira panels when projectKey is null", () => {

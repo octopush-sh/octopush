@@ -1313,6 +1313,11 @@ export const ipc = {
   /** The bundled project templates (#1320), each with whether its toolchain
    *  is on this Mac (one version probe per program, 3 s, in parallel). */
   listProjectTemplates: () => invoke<ProjectTemplateCard[]>("list_project_templates"),
+  /** What a project holds, for the dialogs that name it (#1950). */
+  projectContents: (projectId: string) => invoke<ProjectContents>("project_contents", { projectId }),
+  /** "Make it a project" (#1950): the sketch becomes one where it is, by this
+   *  name. Refused when it is a project already. */
+  keepSketch: (projectId: string, name: string) => invoke<ProjectInfo>("keep_sketch", { projectId, name }),
   /** Post-build rename (G6): ATOMICALLY claim the one-shot rename for a
    *  workspace's project. Returns the prompt once (then marks it offered), else
    *  null (not a genesis project / already offered / unknown workspace). */
@@ -2887,6 +2892,25 @@ export interface ActiveConnection {
   /** The one model a single-model connection runs. */
   model: string | null;
   unattendedCapable: boolean;
+}
+
+/** What a project holds (mirrors Rust `commands::ProjectContents`). */
+export interface ProjectContents {
+  /** Its folder, `~` for home. */
+  folder: string;
+  /** Its files, ignored ones left out; null past 10,000. */
+  files: number | null;
+  /** Nothing was made in it since its first commit. */
+  onlyWords: boolean;
+  /** Conversations with a message in them, and the images sent there. */
+  conversations: number;
+  images: number;
+  /** Workspaces beside the main one. */
+  missions: number;
+  /** What Talk and crews run in its main workspace is sandboxed. */
+  sandboxed: boolean;
+  /** It is the Sketchbook's hidden folder. */
+  sketchbook: boolean;
 }
 
 /** What `detect_connections` returns (mirrors Rust `connection::Connections`). */

@@ -21458,6 +21458,100 @@ mod mission_tests {
         std::fs::set_permissions(&closed, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     }
 
+    /// Every row of a table, as text: what "nothing else changed" is checked on.
+    fn rows_of(db: &Db, table: &str) -> Vec<String> {
+        let mut stmt = db.conn_ref().prepare(&format!("SELECT * FROM {table} ORDER BY 1")).unwrap();
+        let n = stmt.column_count();
+        let rows = stmt.query_map([], |r| (0..n).map(|i| r.get::<_, rusqlite::types::Value>(i).map(|v| format!("{v:?}"))).collect::<Result<Vec<_>, _>>());
+        rows.unwrap().map(|r| r.unwrap().join("|")).collect()
+    }
+
+    const KEPT_TABLES: [&str; 6] = ["workspaces", "missions", "chat_threads", "chat_messages", "chat_attachments", "spend_events"];
+
+    /// "Make it a project" (#1950) names the sketch and unmarks it. Its folder,
+    /// history, checkpoints, conversations, costs and sandbox are the ones it had.
+    #[test]
+    fn a_sketch_becomes_a_project_where_it_is() {
+        let (file, tmp) = (NamedTempFile::new().unwrap(), tempfile::tempdir().unwrap());
+        let db = Mutex::new(Db::open(file.path()).unwrap());
+        let sketch = sketch_at(&db, tmp.path(), "habit-tracker", "Track my daily habits").unwrap();
+        let folder = std::path::Path::new(&sketch.path);
+        let words = crate::commands::project_contents_of(&db, &sketch.id).unwrap();
+        assert_eq!((words.only_words, words.files, words.conversations, words.sandboxed, words.sketchbook), (true, Some(0), 0, true, false));
+
+        let main = db.lock().list_workspaces(&sketch.id).unwrap().remove(0);
+        {
+            let db = db.lock();
+            let thread = db.create_chat_thread(&main.id, "A habit tracker").unwrap();
+            db.create_chat_thread(&main.id, "New conversation").unwrap();
+            let id = db.insert_chat_message(&main.id, &thread.id, "user", "Track my daily habits", None, None, None, None).unwrap();
+            db.add_chat_attachment(id, "mock.png", "image/png").unwrap();
+            db.add_chat_attachment(id, "week.png", "image/png").unwrap();
+        }
+        for (name, content) in [("index.html", "one"), (".gitignore", "dist\n"), ("dist", "built")] {
+            std::fs::write(folder.join(name), content).unwrap();
+        }
+        let repo = git2::Repository::open(folder).unwrap();
+        let head = repo.head().unwrap().target().unwrap();
+        repo.reference("refs/octopush/talk/t/1", head, false, "a checkpoint").unwrap();
+        let on_disk = || {
+            let refs: Vec<String> = repo.references().unwrap().map(|r| r.unwrap()).map(|r| format!("{:?} {:?}", r.name().ok(), r.target())).collect();
+            (names_in(folder), std::fs::read_to_string(folder.join("index.html")).unwrap(), refs)
+        };
+        let contents = crate::commands::project_contents_of(&db, &sketch.id).unwrap();
+        assert_eq!((contents.only_words, contents.files, contents.conversations, contents.images, contents.missions), (false, Some(2), 1, 2, 0), "an ignored file isn't counted, but it is something made there");
+
+        let (before, disk) = (KEPT_TABLES.map(|t| rows_of(&db.lock(), t)), on_disk());
+        let kept = db.lock().keep_sketch(&sketch.id, " Habits ").unwrap();
+        assert_eq!((kept.id.as_str(), kept.name.as_str(), kept.path.as_str(), kept.sketch), (sketch.id.as_str(), "Habits", sketch.path.as_str(), false));
+        assert_eq!(KEPT_TABLES.map(|t| rows_of(&db.lock(), t)), before);
+        assert_eq!(on_disk(), disk);
+        let row = db.lock().get_project(&sketch.id).unwrap().unwrap();
+        assert_eq!((row.name.as_str(), row.path.as_str(), row.sketch), ("Habits", sketch.path.as_str(), false));
+        assert_eq!(names_in(tmp.path()), ["habit-tracker"], "no second folder");
+        assert!(db.lock().claim_genesis_rename(&main.id).unwrap().is_none(), "the person named it: no other name is offered");
+        // Pressed again, from anywhere: it says so, and the name stays.
+        let again = db.lock().keep_sketch(&sketch.id, "Other").err().unwrap().to_string();
+        assert!(again.contains("\u{201c}Habits\u{201d} is a project already."), "{again}");
+        assert_eq!(db.lock().get_project(&sketch.id).unwrap().unwrap().name, "Habits");
+    }
+
+    #[test]
+    fn a_sketch_that_cant_be_kept_stays_a_sketch() {
+        let (file, tmp) = (NamedTempFile::new().unwrap(), tempfile::tempdir().unwrap());
+        let db = Mutex::new(Db::open(file.path()).unwrap());
+        let sketch = sketch_at(&db, tmp.path(), "idea", "x").unwrap();
+        let db = db.lock();
+        assert!(db.keep_sketch(&sketch.id, "  ").is_err() && db.keep_sketch("ghost", "x").is_err());
+        // It fails after the project's row was written.
+        db.conn_ref().execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON app_meta BEGIN SELECT RAISE(ABORT, 'refused'); END;").unwrap();
+        assert!(db.keep_sketch(&sketch.id, "Other").is_err());
+        let row = db.get_project(&sketch.id).unwrap().unwrap();
+        assert_eq!((row.name.as_str(), row.sketch), ("idea", true));
+    }
+
+    /// The old Sketchbook is adopted where it is, unsandboxed as it was: only
+    /// the person changes that.
+    #[test]
+    fn the_sketchbook_becomes_a_project_as_it_is() {
+        let file = NamedTempFile::new().unwrap();
+        let db = Mutex::new(Db::open(file.path()).unwrap());
+        let book = crate::commands::sketchbook_path();
+        crate::commands::insert_new_project(&db.lock(), "book", "Sketchbook", &book, None).unwrap();
+        let main = db.lock().list_workspaces("book").unwrap().remove(0);
+        assert_eq!(db.lock().active_mission_for_workspace(&main.id).unwrap().unwrap().exec_isolation, "none");
+        let before = KEPT_TABLES.map(|t| rows_of(&db.lock(), t));
+        let kept = db.lock().keep_sketch("book", "Ideas").unwrap();
+        assert_eq!((kept.path.as_str(), kept.sketch), (book.as_str(), false));
+        assert_eq!(KEPT_TABLES.map(|t| rows_of(&db.lock(), t)), before);
+        // Still known by its folder, for the delete dialog; one inside it isn't.
+        assert_eq!(crate::commands::shown_folder(&book), ("~/.octopush/sketchbook".to_string(), true));
+        assert_eq!(crate::commands::shown_folder(&format!("{book}/app")), ("~/.octopush/sketchbook/app".to_string(), false));
+        assert_eq!(crate::commands::shown_folder("/Volumes/disk/app"), ("/Volumes/disk/app".to_string(), false));
+        drop(db);
+        assert!(!Db::open(file.path()).unwrap().get_project("book").unwrap().unwrap().sketch, "it stays a project");
+    }
+
     /// A database from before `projects.sketch`: every project reads as it did,
     /// and only the Sketchbook, at its exact path, reads as a sketch.
     #[test]

@@ -2947,6 +2947,40 @@ impl Db {
         Ok(())
     }
 
+    /// Make a sketch a project, where it is (#1950): its name and its mark, in
+    /// one savepoint, and nothing else, so its folder, workspaces,
+    /// conversations and sandbox are what they were. The person named it, so
+    /// its first crew doesn't offer another name (`claim_genesis_rename`).
+    /// Refused when it isn't a sketch any more.
+    pub fn keep_sketch(&self, id: &str, name: &str) -> AppResult<crate::commands::ProjectInfo> {
+        let refuse = |why: String| crate::error::AppError::Other(why);
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(refuse("A project needs a name.".into()));
+        }
+        self.in_savepoint(|db| {
+            let sketch = db.get_project(id)?.ok_or_else(|| refuse("This sketch isn't in Octopush any more.".into()))?;
+            if !sketch.sketch {
+                return Err(refuse(format!("\u{201c}{}\u{201d} is a project already.", sketch.name)));
+            }
+            db.conn.execute("UPDATE projects SET name = ?1, sketch = 0 WHERE id = ?2", params![name, id])?;
+            db.meta_set(&format!("genesis_renamed:{id}"), "1")?;
+            Ok(crate::commands::ProjectInfo { name: name.to_string(), sketch: false, ..sketch })
+        })
+    }
+
+    /// A project's conversations that hold a message, and the images sent in
+    /// them, archived missions' too.
+    pub fn project_talk_counts(&self, id: &str) -> AppResult<(i64, i64)> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(DISTINCT m.thread_id), COUNT(a.message_id) FROM workspaces w
+             JOIN chat_messages m ON m.workspace_id = w.id LEFT JOIN chat_attachments a ON a.message_id = m.id
+             WHERE w.project_id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
     /// Every project's folder, closed ones too.
     pub fn project_paths(&self) -> AppResult<Vec<String>> {
         let mut stmt = self.conn.prepare("SELECT path FROM projects")?;

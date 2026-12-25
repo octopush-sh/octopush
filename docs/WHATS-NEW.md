@@ -89,7 +89,8 @@ Current anchors:
 | `genesis-modes` · `genesis-mode-own` · `genesis-desk` · `genesis-prompt` | Genesis block (Welcome / New-project "From a prompt"): the ways to begin (the radiogroup) · "A crew, on its own" · the prompt card · the prompt itself | `genesis/ModeChoice.tsx` · `GenesisPrompt.tsx` |
 | `genesis-project-name` | Genesis block, under the card: the project's folder name, editable (only once there is a prompt or a template; in "Think it through", once there is a prompt) | `GenesisPrompt.tsx` |
 | `rail-sketch` | Rail, on a sketch's project line: the mute "Sketch" label (only with a sketch; expanded rail only) | `WorkspaceRail.tsx` |
-| `talk-make-project` | Talk Companion, at its foot: "Make it a project" and the line that says what it starts (only in a sketch) | `Companion.tsx` |
+| `talk-make-project` | Talk Companion, at its foot: "Make it a project" (only in a sketch) | `Companion.tsx` |
+| `make-project` | The "Make it a project" dialog: its name, what stays and the folder (only while it is open) | `MakeProjectDialog.tsx` |
 | `genesis-budget` · `genesis-runs-in` | Genesis block, connected, on the card's bar: the **At most** fact · the **Runs in** fact (neither in "Think it through") | `GenesisPrompt.tsx` |
 | `welcome-recent-open-it` | Welcome, Recent: a project's "Open it" beside `kept … · opens as …` (only for a project that keeps a recipe, #1321) | `WelcomeScreen.tsx` |
 | `connect-panel` · `connect-claude-code` · `connect-codex` · `connect-other` · `connect-provenance` | The connect panel (genesis block with nothing connected, and Settings › Models' empty state): the panel · "Use Claude Code" (only when Claude Code is installed) · "Use Codex" (only when Codex is installed) · the "Other providers" header · the provenance line | `connect/ConnectRows.tsx` |

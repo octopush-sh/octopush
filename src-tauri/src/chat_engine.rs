@@ -64,8 +64,9 @@ fn default_talk_system_prompt(workspace_path: &str, sandboxed: bool) -> String {
          outside the project is refused. The project is already a git repository: \
          its git config, remotes and hooks can't be changed from here, and no other \
          repository can be made inside it, so don't run `git init`, `git remote add` \
-         or `git config`, nor clone a starter into it: say what the user should run \
-         instead. The shell"
+         or `git config`, nor clone a starter into it. First do what works in place: \
+         a starter comes with `npm create \u{2026}`, or as a download without its own \
+         `.git`. Only when nothing does, say what the user should run. The shell"
     } else {
         "run_command executes in a persistent shell SHARED with the user \u{2014} a \
          `cd` or env export (yours or theirs) carries over to later commands. It"
@@ -10291,7 +10292,8 @@ mod tests {
         let (shared, own) = (default_talk_system_prompt("/w", false), default_talk_system_prompt("/w", true));
         assert!(shared.contains("a persistent shell SHARED with the user") && shared.contains("carries over to later commands. It is NON-interactive"), "{shared}");
         assert!(!own.contains("persistent") && own.contains("does NOT carry over") && own.contains("The shell is NON-interactive"), "{own}");
-        for claim in ["already a git repository", "remotes and hooks can't be changed", "`git init`, `git remote add` or `git config`, nor clone a starter into it"] {
+        for claim in ["already a git repository", "remotes and hooks can't be changed", "`git init`, `git remote add` or `git config`, nor clone a starter into it",
+            "First do what works in place: a starter comes with `npm create \u{2026}`, or as a download without its own `.git`. Only when nothing does, say what the user should run."] {
             assert!(own.contains(claim) && !shared.contains(claim), "{claim}: {own}");
         }
         // The turn passes its mission's own sandbox, the one that decides the

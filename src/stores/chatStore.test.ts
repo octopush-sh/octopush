@@ -757,6 +757,15 @@ describe("chatStore — conversation threads (P5)", () => {
     expect(ipc.sendChatMessage).not.toHaveBeenCalled();
   });
 
+  it("a `$` command whose conversation can't be loaded is refused, not lost, and runs nothing (#1950)", async () => {
+    (ipc.listChatThreads as ReturnType<typeof vi.fn>).mockRejectedValueOnce("other: database is locked");
+    const run = vi.fn();
+    Object.assign(ipc, { runShellCommand: run });
+    await expect(useChatStore.getState().runShell("ws-1", "/r", "git status")).resolves.toBe("refused");
+    expect(useChatStore.getState().errorByWs["ws-1"]).toBe("Could not start a conversation.");
+    expect(run).not.toHaveBeenCalled();
+  });
+
   it("newThread prepends, activates, and clears the view", async () => {
     useChatStore.setState({
       messagesByWs: { "ws-1": [{ id: 9 } as never] },

@@ -73,8 +73,8 @@ interface Props {
   collapsed: boolean;
   /** Opens the Logbook Room (⌘⇧L) from the mission foot. */
   onOpenLogbook?: () => void;
-  /** Start a project from this sketch's first message. Only wired while the
-   *  active project is a sketch, so the CTA is hidden everywhere else. */
+  /** Name the sketch and make it a project where it is (#1950). Only wired
+   *  while the active project is a sketch, so the CTA is hidden elsewhere. */
   onMakeProject?: () => void;
 }
 
@@ -196,15 +196,12 @@ export function Companion({
               projectId={workspace?.projectId ?? project?.id ?? undefined}
               worktreePath={workspace?.worktreePath ?? undefined}
             />
-            {/* It starts a project: the ceremonial casting, one per surface. */}
+            {/* It begins a project: the ceremonial casting, one per surface. */}
             {onMakeProject && (
               <div data-tour="talk-make-project" className="px-3.5 pb-[22px]">
                 <Button variant="ceremonial" onClick={onMakeProject} className="w-full">
                   Make it a project
                 </Button>
-                <p className="m-0 mt-2 text-[11px] leading-[1.45] text-octo-mute">
-                  A new project starts from this conversation's first message. The sketch and its files stay here.
-                </p>
               </div>
             )}
           </div>

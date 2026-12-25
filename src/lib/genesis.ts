@@ -5,11 +5,11 @@
 /** How the genesis CTA starts (#1318). `first_build`: the project's First
  *  build starts at once, under this budget. `gated`: the Greenfield crew is
  *  staged at the Direct launcher, with this budget in its field (none:
- *  empty). `talk`: the project is a sketch (#1950), and the prompt is the
- *  first message of its Talk. */
+ *  empty) and the prompt, or `brief`, as its brief. `talk`: the project is a
+ *  sketch (#1950), and the prompt is the first message of its Talk. */
 export type GenesisStart =
   | { kind: "first_build"; budgetUsd: number }
-  | { kind: "gated"; budgetUsd: number | null }
+  | { kind: "gated"; budgetUsd: number | null; brief?: string }
   | { kind: "talk" };
 
 /** Filler words dropped when deriving a project name from a prompt. Exported so

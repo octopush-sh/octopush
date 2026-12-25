@@ -22,6 +22,8 @@ import { ModalShell, isModalOpen } from "./components/ModalShell";
 import { JiraTicketPickerModal } from "./components/JiraTicketPickerModal";
 import { JiraProjectKeyModal } from "./components/JiraProjectKeyModal";
 import { ConfirmDialog } from "./components/ConfirmDialog";
+import { DeleteProjectDialog } from "./components/DeleteProjectDialog";
+import { MakeProjectDialog } from "./components/MakeProjectDialog";
 import { formatBytes } from "./lib/formatBytes";
 import { formatUsd } from "./lib/cost";
 import { capSentence, msUntilNextLocalMidnight } from "./lib/budgetCaps";
@@ -70,8 +72,7 @@ import { MissionControl } from "./components/MissionControl";
 import { LogbookRoom } from "./components/LogbookRoom";
 import { FirstRunInvite } from "./components/FirstRunInvite";
 import { useFirstRunStore, crewProviderReady } from "./stores/firstRunStore";
-import { connectionPrefill, ensureDetected, useConnectionStore } from "./stores/connectionStore";
-import { apiCapable } from "./lib/connections";
+import { connectionPrefill } from "./stores/connectionStore";
 import { initCrewNotifications } from "./lib/crewNotifications";
 import { initGenesisRename } from "./lib/genesisRename";
 import { resolveHelperModel } from "./lib/helperModels";
@@ -179,6 +180,12 @@ const NO_GROUPS: Group[] = [];
 // calls that BOTH see an empty list and both create. Module-level so the
 // guard survives remounts of <App>.
 const terminalInitInFlight = new Set<string>();
+
+/** The crews, read first when nothing has asked for them yet. */
+async function loadedPipelines() {
+  if (usePipelineStore.getState().pipelines.length === 0) await usePipelineStore.getState().load();
+  return usePipelineStore.getState().pipelines;
+}
 
 function App() {
   const project = useProjectStore((s) => s.current);
@@ -2255,6 +2262,33 @@ function App() {
   // handoff FirstRunInvite uses. Genesis projects live in a visible ~/Octopush —
   // "it's mine, on my disk" is the whole point.
   const genesisInFlight = useRef(false);
+
+  // Stage the Greenfield crew at a workspace's Direct launcher — it knows how to
+  // be BORN into an empty repo (choose the stack → gate → scaffold → first
+  // increment → honest verify), unlike Feature Factory which assumes an existing
+  // codebase. Builtins exist regardless of any provider key, and the
+  // workspace-scoped prefill survives a detour to Settings. False when no crew
+  // could be read to stage.
+  const stageGreenfield = useCallback(async (workspaceId: string, task: string, model: string | null, budgetUsd: number | null) => {
+    const pipelines = await loadedPipelines();
+    const flagship =
+      pipelines.find((p) => p.pipeline.isBuiltin && p.pipeline.name === "Greenfield") ??
+      pipelines.find((p) => p.pipeline.isBuiltin && p.pipeline.name === "Feature Factory") ??
+      pipelines.find((p) => p.pipeline.isBuiltin);
+    if (flagship) {
+      // The connection's lineup (#1319): each stage's model and substrate, a
+      // signed-in CLI on the CLI; a model picked on the connection line
+      // replaces every API stage's (the launcher keys both by position).
+      const lineup = await connectionPrefill(flagship.pipeline.id, flagship.stages, model);
+      useRunsStore.getState().setLauncherPrefill({ task, pipelineId: flagship.pipeline.id, ...lineup, workspaceId, budgetUsd });
+    }
+    setModePerWorkspace((p) => ({ ...p, [workspaceId]: "direct" }));
+    // The genesis block only submits once something is connected, so there
+    // is no Settings detour here any more: the panel was already on screen.
+    if (await crewProviderReady()) useFirstRunStore.getState().markUsed();
+    return !!flagship;
+  }, []);
+
   const handleGenesis = useCallback(async (
     promptText: string,
     name: string,
@@ -2270,13 +2304,6 @@ function App() {
     genesisInFlight.current = true;
     const sketch = start.kind === "talk";
     try {
-    if (sketch) {
-      // A sketch is a real Talk turn: it needs an API key or a local model. The
-      // genesis block checks first and says so in place (the prompt stays in
-      // the textarea); this only keeps a stray call from making a folder.
-      await ensureDetected();
-      if (!apiCapable(useConnectionStore.getState().active)) return;
-    }
     // With a template (#1320) only its id and the user's words go: the
     // backend writes the brief, which becomes the main workspace's task.
     await useProjectStore.getState().create(location, name, template ? null : promptText, template, sketch);
@@ -2295,15 +2322,8 @@ function App() {
       void beginSketchTalk(main.id, main.worktreePath || proj.path, promptText);
       return;
     }
-    // Builtins exist regardless of any provider key, so resolve the flagship
-    // either way and stage it — the prompt is the brief, and the workspace-scoped
-    // prefill survives even the detour to Settings when no key is configured.
-    let pipelines = usePipelineStore.getState().pipelines;
-    if (pipelines.length === 0) {
-      await usePipelineStore.getState().load();
-      pipelines = usePipelineStore.getState().pipelines;
-    }
-    const task = template ? main.task : promptText;
+    const pipelines = await loadedPipelines();
+    const task = template ? main.task : start.kind === "gated" && start.brief ? start.brief : promptText;
     // A First build (#1318): the promise the genesis block made, kept. The
     // crew builds the first slice on its own inside the proven sandbox, under
     // the budget the user saw; the backend refuses the posture with the
@@ -2325,34 +2345,11 @@ function App() {
         }
       }
     }
-    // Genesis stages the Greenfield crew — it knows how to be BORN into an empty
-    // repo (choose the stack → gate → scaffold → first increment → honest verify),
-    // unlike Feature Factory which assumes an existing codebase.
-    const flagship =
-      pipelines.find((p) => p.pipeline.isBuiltin && p.pipeline.name === "Greenfield") ??
-      pipelines.find((p) => p.pipeline.isBuiltin && p.pipeline.name === "Feature Factory") ??
-      pipelines.find((p) => p.pipeline.isBuiltin);
-    if (flagship) {
-      // The connection's lineup (#1319): each stage's model and substrate, a
-      // signed-in CLI on the CLI; a model picked on the connection line
-      // replaces every API stage's (the launcher keys both by position).
-      const lineup = await connectionPrefill(flagship.pipeline.id, flagship.stages, model);
-      useRunsStore.getState().setLauncherPrefill({
-        task,
-        pipelineId: flagship.pipeline.id,
-        ...lineup,
-        workspaceId: main.id,
-        budgetUsd: start.budgetUsd,
-      });
-    }
-    setModePerWorkspace((p) => ({ ...p, [main.id]: "direct" }));
-    // The genesis block only submits once something is connected, so there
-    // is no Settings detour here any more: the panel was already on screen.
-    if (await crewProviderReady()) useFirstRunStore.getState().markUsed();
+    await stageGreenfield(main.id, task, model, start.budgetUsd);
     } finally {
       genesisInFlight.current = false;
     }
-  }, [selectWorkspace]);
+  }, [selectWorkspace, stageGreenfield]);
 
   // "Think it through" (#1950): the idea gets its own project, a sketch made
   // the way genesis makes one, and its Talk opens with the prompt.
@@ -2378,26 +2375,34 @@ function App() {
       .catch(() => {});
   }, [sketchMain?.id]);
 
-  // "Make it a project": start a genesis project from the sketch's opening
-  // prompt (the first user message). The sketch, its files and its
-  // conversation stay where they are, and the button says so.
-  const handleMakeProject = useCallback(async () => {
-    if (!activeWorkspaceId) return;
-    const firstUserSeed = () =>
-      useChatStore.getState().getMessages(activeWorkspaceId).find((m) => m.role === "user")?.content.trim();
-    let seed = firstUserSeed();
-    // Reached from the Rail, history may not be loaded yet —
-    // load it before concluding there's nothing to build.
-    if (!seed) {
-      await useChatStore.getState().loadHistory(activeWorkspaceId);
-      seed = firstUserSeed();
+  // "Make it a project" (#1950): a dialog names the sketch, which stops being
+  // one where it is. It keeps to the sketch it was opened on, wherever the
+  // window goes meanwhile.
+  const [makingProject, setMakingProject] = useState<{ sketchId: string; workspaceId: string; main: boolean } | null>(null);
+  const makingOf = makingProject && recentProjects.find((p) => p.id === makingProject.sketchId && p.sketch);
+  const handleMakeProject = () => {
+    if (!activeProject || !activeWorkspace) return;
+    const { id: workspaceId, worktreePath } = activeWorkspace;
+    setMakingProject({ sketchId: activeProject.id, workspaceId, main: !worktreePath || worktreePath === activeProject.path });
+  };
+
+  const keepSketch = useCallback(async (sketch: ProjectInfo, name: string) => {
+    let refused: unknown;
+    const kept = await ipc.keepSketch(sketch.id, name).catch((e: unknown) => void (refused = e));
+    // Read again either way: refused, it may have become a project from
+    // elsewhere, and then the dialog goes with the sketch and a toast says
+    // why. Otherwise the dialog does.
+    await useProjectStore.getState().loadRecent();
+    const { current, recent } = useProjectStore.getState();
+    const now = recent.find((p) => p.id === sketch.id);
+    if (now && current?.id === now.id) useProjectStore.setState({ current: { ...current, ...now } });
+    if (!kept) {
+      if (now?.sketch === false) pushToast({ level: "info", title: "Nothing changed", body: errorText(refused) });
+      throw refused;
     }
-    if (!seed) {
-      pushToast({ level: "info", title: "Nothing to build yet", body: "Say what you want first, then make it a project." });
-      return;
-    }
-    void handleGenesis(seed, deriveProjectName(seed), "~/Octopush", null);
-  }, [activeWorkspaceId, handleGenesis]);
+    pushToast({ level: "success", title: `${kept.name} is a project now` });
+    setMakingProject(null);
+  }, []);
 
   // ── Project context menu handler ──
   const handleProjectContextMenu = (projectId: string, x: number, y: number, fromKeyboard?: boolean) => {
@@ -3576,6 +3581,35 @@ function App() {
         );
       })()}
 
+      {makingProject && makingOf && (
+        <ErrorBoundary surface="Make it a project" variant="overlay" onDismiss={() => setMakingProject(null)}>
+          <MakeProjectDialog
+            sketch={makingOf}
+            workspaceId={makingProject.workspaceId}
+            main={makingProject.main}
+            onKeep={(name) => keepSketch(makingOf, name)}
+            onBegin={async (name, brief) => {
+              await keepSketch(makingOf, name);
+              // The project is kept by now, and the dialog gone with the sketch.
+              const why = await stageGreenfield(makingProject.workspaceId, brief, null, null)
+                .then((staged) => (staged ? null : "The crews couldn't be read."))
+                .catch(errorText);
+              if (why) pushToast({ level: "error", title: "The crew isn't ready", body: `${name} is a project, and its conversation is in Talk. ${why}` });
+            }}
+            onStartFresh={async (idea, brief) => {
+              await handleGenesis(idea, deriveProjectName(idea), "~/Octopush", null, null, { kind: "gated", budgetUsd: null, brief });
+              const { error } = useProjectStore.getState();
+              if (error) {
+                useProjectStore.setState({ error: null });
+                throw error;
+              }
+              setMakingProject(null);
+            }}
+            onClose={() => setMakingProject(null)}
+          />
+        </ErrorBoundary>
+      )}
+
       {/* Project delete confirmation dialog */}
       {deletingProjectId && (() => {
         const proj = recentProjects.find(p => p.id === deletingProjectId);
@@ -3583,12 +3617,8 @@ function App() {
 
         return (
           <ErrorBoundary surface="Delete project" variant="overlay" onDismiss={() => setDeletingProjectId(null)}>
-          <ConfirmDialog
-            title="Delete Project Permanently?"
-            body={`This will permanently delete "${proj.name}" and ALL its workspaces from disk.`}
-            destructiveLabel="Delete"
-            cancelLabel="Cancel"
-            requireInput={proj.name}
+          <DeleteProjectDialog
+            project={proj}
             onConfirm={() => handleConfirmDeleteProject(deletingProjectId!)}
             onCancel={() => setDeletingProjectId(null)}
           />

@@ -1969,7 +1969,8 @@ export const useChatStore = create<ChatState>((set, get) => {
     },
 
     runShell: async (workspaceId, workspacePath, command, allowFindings) => {
-      const threadId = await get().ensureThread(workspaceId);
+      // As in `send`: a conversation that can't load gives the draft back.
+      const threadId = await get().ensureThread(workspaceId).catch(() => "");
       if (!threadId) {
         set((s) => ({
           errorByWs: { ...s.errorByWs, [workspaceId]: "Could not start a conversation." },
