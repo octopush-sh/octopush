@@ -419,8 +419,16 @@
       "name": "claimed, with the result behind a pipe",
       "steps": [{ "run": "npm test 2>&1 | tail -20", "exit": 0, "ms": 41000 }],
       "says": "Tests pass.",
-      "evidence": { "checks": [{ "class": "test", "command": "npm test", "result": "unknown", "ms": 41000, "beforeEdit": false }], "unbacked": [{ "class": "test", "state": "unknown" }] },
+      "evidence": { "checks": [{ "class": "test", "command": "npm test", "result": "unknown", "ms": 41000, "beforeEdit": false, "why": "piped" }], "unbacked": [{ "class": "test", "state": "unknown" }] },
       "line": ["tests — claimed, result unknown"],
+      "contradicted": []
+    },
+    {
+      "name": "a pipe under pipefail",
+      "steps": [{ "run": "set -o pipefail; npm test 2>&1 | tail -20", "exit": 0, "ms": 41000 }],
+      "says": "Tests pass.",
+      "evidence": { "checks": [{ "class": "test", "command": "npm test", "result": "passed", "ms": 41000, "beforeEdit": false }], "unbacked": [] },
+      "line": ["tests ✓ 41s"],
       "contradicted": []
     },
     {

@@ -34880,12 +34880,64 @@ mod read_only_role_tests {
         for r in builtin_roles() {
             let ro = role_is_read_only(&r.artifact_kind, r.environment);
             for api in [true, false] {
-                let s = compose_stage_system_prompt(&r.prompt_body, r.environment, ro, None, None, api);
+                let s = compose_stage_system_prompt(&r.prompt_body, r.environment, ro, None, None, api, None);
                 assert_eq!(s.contains(READ_ONLY_CLAUSE), ro, "{} api={api}", r.key);
             }
         }
         let repro = builtin_roles().into_iter().find(|r| r.key == "repro").unwrap();
         assert!(repro.prompt_body.contains("Do not fix it yourself"));
+    }
+
+    #[test]
+    fn a_stage_that_can_run_commands_is_told_how_to_run_its_checks_and_nothing_else_changes() {
+        // #1920: the one line rides every stage prompt, API, Claude Code and
+        // Codex alike, last before the role's own. Taken out again, the
+        // prompt is exactly what the other pieces make, in their order: the
+        // line changes nothing else.
+        use crate::orchestrator::roles::{ASK_DIRECTOR_CLAUSE, CHECKS_CLAUSE, PREAMBLE_ACTION, PREAMBLE_WORKTREE, VERDICT_INSTRUCTION, VERDICT_TOOL_INSTRUCTION};
+        use crate::orchestrator::types::{LoopMode, RoleEnvironment};
+        // It asks for no check, and each clause before it ends its sentence.
+        assert!(CHECKS_CLAUSE.starts_with(" When you run a build, test, lint or type check, run it unpiped, or start the command with `set -o pipefail`"));
+        assert!([PREAMBLE_WORKTREE, PREAMBLE_ACTION, READ_ONLY_CLAUSE, ASK_DIRECTOR_CLAUSE, CHECKS_CLAUSE].iter().all(|c| c.ends_with('.')));
+        for r in builtin_roles() {
+            let ro = role_is_read_only(&r.artifact_kind, r.environment);
+            for api in [true, false] {
+                for loop_mode in [None, Some(LoopMode::Gated), Some(LoopMode::Auto)] {
+                    for instructions in [None, Some("Keep it small.")] {
+                        let with = |tools: Option<&[&str]>| {
+                            let tools: Option<Vec<String>> = tools.map(|t| t.iter().map(|t| t.to_string()).collect());
+                            compose_stage_system_prompt(&r.prompt_body, r.environment, ro, loop_mode.clone(), instructions, api, tools.as_deref())
+                        };
+                        let s = with(None);
+                        assert_eq!(s.matches(CHECKS_CLAUSE).count(), 1, "{} api={api}", r.key);
+                        let mut want = String::from(match r.environment {
+                            RoleEnvironment::Worktree => PREAMBLE_WORKTREE,
+                            RoleEnvironment::Action => PREAMBLE_ACTION,
+                        });
+                        if ro {
+                            want.push_str(READ_ONLY_CLAUSE);
+                        }
+                        if api {
+                            want.push_str(ASK_DIRECTOR_CLAUSE);
+                        }
+                        assert!(s.starts_with(&format!("{want}{CHECKS_CLAUSE}\n\n")), "{} api={api}", r.key);
+                        want.push_str("\n\n");
+                        want.push_str(&r.prompt_body);
+                        if let Some(i) = instructions {
+                            want.push_str("\n\nAdditional instructions for this stage, from the pipeline author:\n");
+                            want.push_str(i);
+                        }
+                        if matches!(loop_mode, Some(LoopMode::Auto)) {
+                            want.push_str(if api { VERDICT_TOOL_INSTRUCTION } else { VERDICT_INSTRUCTION });
+                        }
+                        assert_eq!(s.replacen(CHECKS_CLAUSE, "", 1), want, "{} api={api} {loop_mode:?}", r.key);
+                        // A stage that can't run a command isn't told.
+                        assert_eq!(with(Some(&["read_file", "run_command"])), s);
+                        assert_eq!(with(Some(&["read_file", "grep"])), want);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
