@@ -953,6 +953,12 @@ function DecisionBar({
   // plain Resume would only be refused again, so it isn't offered.
   const accountSwitch = failed && isAccountSwitchRefused(blockedStage.error);
   const startFresh = (t: number) => (onStartFresh ? onStartFresh(t) : onReject("", t));
+  // The notes a halted stage was given (a review's findings, answers, what
+  // Start fresh put in its prompt): a Re-run keeps them, and its editor
+  // starts with them, rather than replacing them with nothing (#1918).
+  const notes = failed ? blockedStage.feedback?.trim() ?? "" : "";
+  const rerun = (t: number) => onReject(notes, t);
+  const rerunTitle = notes ? "The notes the stage was given go in the prompt again" : undefined;
   // The stage's own title (its custom name, else its role): two stages of
   // one role must read apart ("Implement holds the gate" twice says nothing).
   const name = <b className="font-semibold text-octo-ivory">{stageTitle(blockedStage)}</b>;
@@ -992,7 +998,9 @@ function DecisionBar({
   // note asks for the run, editable before it goes.
   function askForChanges(next: "reject" | "sendback") {
     setMode(next);
-    if (!failed && !secret && feedback === "") setFeedback(unbackedPrefill(blockedStage.evidence));
+    if (feedback !== "") return;
+    if (failed) setFeedback(next === "reject" ? notes : "");
+    else if (!secret) setFeedback(unbackedPrefill(blockedStage.evidence));
   }
 
   function approveGate() {
@@ -1090,15 +1098,16 @@ function DecisionBar({
                     </Button>
                   )}
                   {resumeFirst ? (
-                    <Button variant="ghost" onClick={() => setMode("reject")}>
+                    <Button variant="ghost" onClick={() => askForChanges("reject")}>
                       Re-run
                     </Button>
                   ) : (
-                    <Button variant="ghost" onClick={() => setMode("reject")} tour={tourId("direct-halt-rerun-feedback")}>
+                    <Button variant="ghost" onClick={() => askForChanges("reject")} tour={tourId("direct-halt-rerun-feedback")}>
                       Re-run with feedback
                     </Button>
                   )}
-                  <Button variant="ink" onClick={() => (resumeFirst ? onResume(turns) : onReject("", turns))} className={pulse}>
+                  <Button variant="ink" onClick={() => (resumeFirst ? onResume(turns) : rerun(turns))}
+                    title={resumeFirst ? undefined : rerunTitle} className={pulse}>
                     {resumeFirst ? `Resume · ${turns} turns` : `Re-run · ${turns} turns`}
                   </Button>
                   </>
@@ -1134,7 +1143,8 @@ function DecisionBar({
                     </span>
                     {/* The account-switch halt's two actions above take this budget. */}
                     {!accountSwitch && (
-                      <Button variant="ghost" onClick={() => (resumeFirst ? onResume(turns) : onReject("", turns))}>
+                      <Button variant="ghost" onClick={() => (resumeFirst ? onResume(turns) : rerun(turns))}
+                        title={resumeFirst ? undefined : rerunTitle}>
                         {resumeFirst ? `Resume with ${turns} turns` : `Re-run with ${turns} turns`}
                       </Button>
                     )}

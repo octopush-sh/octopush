@@ -268,6 +268,26 @@ describe("RunControlBar", () => {
     expect(h.onApprove).toHaveBeenCalled();
   });
 
+  it("a halted stage's notes: Re-run keeps them and its editor starts with them (#1918)", async () => {
+    // Start fresh put the kept notes in the stage's prompt; the fresh run was
+    // stopped before it reported a session, so Re-run is the way on.
+    const notes = "Rename the column.\n\nWhich db? Director: Postgres";
+    const h = handlers();
+    render(<RunControlBar run={run("paused")}
+      blockedStage={stage({ status: "failed", substrate: "cli", sessionId: null, error: "stopped by the director", feedback: notes })}
+      loopTargetRole={null} loopState={null} {...h} />);
+    const primary = screen.getByRole("button", { name: /^Re-run · 50 turns$/i });
+    expect(primary).toHaveAttribute("title", "The notes the stage was given go in the prompt again");
+    fireEvent.click(primary);
+    expect(h.onReject).toHaveBeenCalledWith(notes, 50);
+    fireEvent.click(screen.getByRole("button", { name: /^Re-run with feedback$/i }));
+    const editor = await screen.findByRole("textbox");
+    expect(editor).toHaveValue(notes);
+    fireEvent.change(editor, { target: { value: "Rename the column." } });
+    fireEvent.click(screen.getByRole("button", { name: /Re-run the stage/i }));
+    expect(h.onReject).toHaveBeenLastCalledWith("Rename the column.", 50);
+  });
+
   it("failed stage reject (via Re-run button in mode=reject): passes turns override", async () => {
     const h = handlers();
     // Use a CLI substrate with a sessionId so the secondary "Re-run" button is visible.

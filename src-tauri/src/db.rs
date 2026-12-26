@@ -10419,6 +10419,17 @@ impl Db {
         Ok(())
     }
 
+    /// Forget the budget baseline and context reading kept for a resume
+    /// (`resume_prior_cost_usd`, `resume_context_tokens`): the stage starts
+    /// without its session.
+    pub fn forget_stage_resume_baseline(&self, stage_id: &str) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE run_stages SET resume_prior_cost_usd = 0, resume_context_tokens = NULL WHERE id = ?1",
+            params![stage_id],
+        )?;
+        Ok(())
+    }
+
     pub fn get_stage_resume_context(&self, stage_id: &str) -> AppResult<Option<u64>> {
         let tokens: Option<i64> = self
             .conn

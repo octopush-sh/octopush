@@ -1391,13 +1391,15 @@ pub fn is_account_switch_refused(error: &str) -> bool {
 /// two switches the changelog says let it continue (`--allow-account-switch`,
 /// `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`), which a refusal that says how to go
 /// on names, and on a session that belongs to, or was started with, another
-/// account or API key. Pure.
+/// account or API key, or "this session was started with an API key", where
+/// the key ends the clause (#1918). Pure.
 pub(crate) fn account_switch_refused_text(text: &str) -> bool {
     static REFUSAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(concat!(
             r"--allow-account-switch\b|\bCLAUDE_CODE_DISABLE_ACCOUNT_DIALOG\b",
             r"|(?i:\b(?:another|a different) (?:claude )?(?:account|api key)(?:(?:'s)? or (?:an? )?(?:account|api key))?'s session\b)",
             r"|(?i:\bsession (?:that |which )?(?:was )?(?:started|created|began|belongs) (?:on|with|by|under|to) (?:another|a different) (?:claude )?(?:account|api key)\b)",
+            r"|(?i:\bthis session (?:was (?:started|created)|began) (?:on|with|under) an api key(?:\s*[.,;:!)]|[ \t]*(?m:$)))",
         ))
         .expect("account switch pattern")
     });
