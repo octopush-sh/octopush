@@ -956,6 +956,22 @@ pub async fn project_contents(state: State<'_, AppState>, project_id: String) ->
         .map_err(|e| AppError::Other(format!("reading the project failed: {e}")))?
 }
 
+/// A Talk turn ended in this workspace: the sketch to offer to make a project
+/// of, or null (#1950, `project_contents::sketch_to_offer`).
+#[tauri::command]
+pub async fn sketch_to_offer(state: State<'_, AppState>, workspace_id: String) -> AppResult<Option<String>> {
+    let db = std::sync::Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || crate::project_contents::sketch_to_offer(&db, &workspace_id))
+        .await
+        .map_err(|e| AppError::Other(format!("looking at the sketch failed: {e}")))?
+}
+
+/// That offer is on screen: it is made once.
+#[tauri::command]
+pub async fn sketch_offered(state: State<'_, AppState>, project_id: String) -> AppResult<()> {
+    crate::project_contents::offered(&state.db.lock(), &project_id)
+}
+
 /// "Make it a project" (#1950): the sketch becomes one where it is
 /// (`Db::keep_sketch`). Nothing on disk moves, and what runs there goes on.
 #[tauri::command]
@@ -8153,12 +8169,12 @@ pub async fn secret_scan_text(blocks: Vec<crate::secret_scan::TextBlock>) -> App
     crate::secret_scan::preview(move || Ok(crate::secret_scan::text_files(blocks))).await
 }
 
-/// Each text with what `secret_scan_text` finds in it replaced (#1950): a
-/// brief made from a conversation is offered to a crew without its secrets.
+/// `text` with what `secret_scan_text` finds in it replaced (#1950): a brief
+/// made from a conversation is offered to a crew without its secrets.
 #[tauri::command]
-pub async fn secret_redact_text(texts: Vec<String>) -> AppResult<Vec<String>> {
+pub async fn secret_redact_text(text: String) -> AppResult<String> {
     let known = crate::secret_scan::known_secrets_from(&crate::settings::load_settings().unwrap_or_default());
-    tokio::task::spawn_blocking(move || texts.iter().map(|t| crate::secret_scan::redact_text(t, &known)).collect())
+    tokio::task::spawn_blocking(move || crate::secret_scan::redact_text(&text, &known))
         .await
         .map_err(|e| AppError::Other(format!("taking the secrets out failed: {e}")))
 }

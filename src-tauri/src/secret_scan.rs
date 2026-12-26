@@ -1413,12 +1413,9 @@ fn replace_spans(line: &str, mut spans: Vec<(usize, usize)>) -> String {
     out
 }
 
-/// A repeated value shorter than this may be an ordinary word elsewhere.
-const MIN_REPEATED_LEN: usize = 8;
-
 /// `text` with every secret a scan finds in it replaced by [`REDACTED`], so a
-/// scan of the result finds none (#1950): the value where it was found and
-/// wherever else it is written, a private key whole. A line the scan still
+/// scan of the result finds none (#1950): the value where it was found and,
+/// when it reads as a key, wherever else it is written, a private key whole. A line the scan still
 /// stops at goes whole. A text without one comes back as it was.
 pub fn redact_text(text: &str, known: &[KnownSecret]) -> String {
     let found = |lines: &[String]| -> Vec<(usize, String)> {
@@ -1457,7 +1454,9 @@ pub fn redact_text(text: &str, known: &[KnownSecret]) -> String {
         let line = format!("{before}{REDACTED}{after}");
         lines.splice(key, [line]);
     }
-    values.retain(|v| v.len() >= MIN_REPEATED_LEN);
+    // Elsewhere, only what reads as a made-up key: `STORE=postgres` beside a
+    // key goes there, and the word stays in the rest of the text.
+    values.retain(|v| v.len() >= 16 && v.bytes().any(|b| b.is_ascii_digit()) && (shannon_entropy(v) >= 3.5 || is_hex_secret(v)));
     values.sort_unstable_by_key(|v| std::cmp::Reverse(v.len()));
     // Nothing is left by now, unless a rule of the scan is one `secret_spans`
     // doesn't know.
