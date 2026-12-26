@@ -6328,6 +6328,11 @@ impl CliRunner {
                         return Ok(failed_stage(msg));
                     }
                     let write_roots = &ctx.allowed_write_roots;
+                    // Nothing it does in a workspace that is all Claude Code
+                    // config could be saved, so it isn't begun.
+                    if let Err(why) = crate::orchestrator::sandbox::claude_links_note(write_roots) {
+                        return Ok(failed_stage(&why));
+                    }
                     let tenant = cli_cache_tenant(&ctx.exec_choice, reads_confined);
                     // A Codex stage gets its own CODEX_HOME, made outside the
                     // sandbox after an unsandboxed sign-in preflight; it never
