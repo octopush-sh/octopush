@@ -412,7 +412,8 @@ describe("LogbookRoom", () => {
         productionMock.mockResolvedValue(due(open6, { before: then }));
         open();
         expect(await screen.findByText("Reading merges…")).toHaveAttribute("role", "status");
-        expect(readMergesMock).toHaveBeenCalledWith("p1", expect.any(String));
+        // The read starts in an effect after the text is drawn: wait for the call itself.
+        await waitFor(() => expect(readMergesMock).toHaveBeenCalledWith("p1", expect.any(String)));
         expect(shippedCard()).toHaveTextContent("—reading merges");
         expect(screen.queryByText(/^Against the/)).not.toBeInTheDocument();
         productionMock.mockResolvedValue(production({ ...SHIPPED, missions: 6, opened: 6, unmerged: 0, withoutMerge: 0 }, { before: then }));
@@ -460,10 +461,10 @@ describe("LogbookRoom", () => {
         productionMock.mockResolvedValue(production(SHIPPED, { toRead: [PROJECTS.p1, PROJECTS.p2], before: then }));
         open(null);
         expect(await screen.findByText("Reading merges… 0 of 2 projects")).toBeInTheDocument();
-        expect(asked()).toEqual(["p1"]);
+        await waitFor(() => expect(asked()).toEqual(["p1"]));
         await act(async () => reads.p1.resolve());
-        expect(screen.getByText("Reading merges… 1 of 2 projects")).toBeInTheDocument();
-        expect(asked()).toEqual(["p1", "p2"]);
+        expect(await screen.findByText("Reading merges… 1 of 2 projects")).toBeInTheDocument();
+        await waitFor(() => expect(asked()).toEqual(["p1", "p2"]));
       });
 
       it("reads on after a read that fails, and names what is left out", async () => {
@@ -477,7 +478,7 @@ describe("LogbookRoom", () => {
         );
         open(null);
         expect(await screen.findByText(/^Against the 30 days before, without atlas:/)).toBeInTheDocument();
-        expect(asked()).toEqual(["p1", "p2"]);
+        await waitFor(() => expect(asked()).toEqual(["p1", "p2"]));
         expect(screen.getByText("1 mission may have shipped or not, in atlas (gh couldn't read it).")).toBeInTheDocument();
         expect(shippedCard()).toHaveTextContent("7 opened · 1 unmerged · 1 not known");
       });
