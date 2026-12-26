@@ -534,6 +534,14 @@ describe("runsStore", () => {
     expect(ipc.startRun).toHaveBeenCalledWith("rNew", null);
   });
 
+  it("begin hands startRun what the launcher said won't run (#1822)", async () => {
+    (ipc.createRun as any).mockResolvedValue("rNew");
+    (ipc.startRun as any).mockResolvedValue(undefined);
+    (ipc.listRuns as any).mockResolvedValue([]);
+    await useRunsStore.getState().begin("w1", "p", "t", [], undefined, null, [], { hooks: true, skillShells: false });
+    expect(ipc.startRun).toHaveBeenCalledWith("rNew", null, { hooks: true, skillShells: false });
+  });
+
   it("launcherPrefill is consumed exactly once (R3)", () => {
     const prefill = { task: "again", pipelineId: "p1", overrides: [[0, "m"]] as [number, string][] };
     useRunsStore.getState().setLauncherPrefill(prefill);
