@@ -260,7 +260,7 @@ describe("syncWithheldLine (#1818)", () => {
     const two = [{ id: "run-1", count: 2 }, { id: "run-2", count: 1 }];
     expect(syncWithheldLine(true, two)?.text).toBe("3 secrets withheld from 2 runs");
     expect(syncWithheldTitle(two)).toBe(
-      "Run run-1: 2 secrets\nRun run-2: 1 secret\nEach is written as [redacted] in what was uploaded. This Mac keeps the original.",
+      "Run run-1: 2 secrets\nRun run-2: 1 secret\nCounted since Octopush started. Each is written as [redacted] in what was uploaded. This Mac keeps the original.",
     );
   });
 

@@ -605,6 +605,12 @@ impl Orchestrator {
         if !crate::sync::sync_active(crate::sync::SyncKind::History) {
             return;
         }
+        self.upload_ended_run(run_id);
+    }
+
+    /// [`Self::sync_run_history`] past its gates: upload the run, then its
+    /// detail, in a task of its own. `None` when there is nothing to send.
+    pub(crate) fn upload_ended_run(&self, run_id: &str) -> Option<tokio::task::JoinHandle<()>> {
         // Metadata payload under ONE short lock (the B1 shape). The heavy B2
         // detail is built inside the spawned task with GRANULAR locks — one
         // short lock per stage-journal read, all string work outside — because
@@ -616,26 +622,26 @@ impl Orchestrator {
             // one (empty would mis-attribute the row, which the server keys on).
             let machine_id = match db.get_or_create_machine_id() {
                 Ok(id) if !id.is_empty() => id,
-                _ => return,
+                _ => return None,
             };
             match db.get_run(run_id) {
                 Ok(Some(run)) => {
                     let stages = db.list_run_stages(run_id).unwrap_or_default();
                     (crate::sync::build_run_payload(&db, &run, &machine_id), run.id, stages)
                 }
-                _ => return,
+                _ => return None,
             }
         };
         let client = self.client.clone();
         let db = self.db.clone();
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             crate::sync::push_runs(&client, vec![payload]).await;
             let detail = crate::sync::off_the_runtime(|| {
                 let log = |stage: &str| db.lock().list_stage_log(stage).unwrap_or_default();
                 crate::sync::build_run_detail(run_id_owned, &stage_rows, log, &crate::sync::saved_credentials())
             });
             crate::sync::push_run_detail(&client, detail).await;
-        });
+        }))
     }
 
     fn emit_cost(&self, run_id: &str, cost: f64, baseline: f64) {

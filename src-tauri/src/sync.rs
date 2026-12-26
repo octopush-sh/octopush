@@ -1074,14 +1074,47 @@ pub(crate) fn withhold_run(run: &mut SyncRun, known: &[KnownSecret]) -> Seen {
     withholder.into_seen()
 }
 
-/// The credentials saved in Octopush, which an uploaded run never carries.
-/// Read once per push, and only with sync on: they come from `settings.json`.
+/// The credentials saved in Octopush, which an uploaded run never carries:
+/// from `settings.json`, the provider keys, the git hosts' tokens and the
+/// Jira token; from the Keychain, the Epiku token and the values Settings'
+/// MCP servers are started with. Read once per push, and only with sync on.
 pub fn saved_credentials() -> Vec<KnownSecret> {
     #[cfg(test)]
     if crate::settings::test_settings_path::get().is_none() {
         return Vec::new(); // never the developer's own settings
     }
-    crate::secret_scan::known_secrets_from(&crate::settings::load_settings().unwrap_or_default())
+    let settings = crate::settings::load_settings().unwrap_or_default();
+    let mut known = crate::secret_scan::known_secrets_from(&settings);
+    #[cfg(test)]
+    let (servers, mcp, epiku) = test_keychain::get();
+    #[cfg(not(test))]
+    let (servers, mcp, epiku) = (
+        crate::mcp::load_user_config(),
+        crate::mcp::secrets::keychain(),
+        crate::issue_tracker::epiku::token_store(),
+    );
+    known.extend(crate::secret_scan::known_secrets_in_keychain(&settings, &servers, &*mcp, &*epiku));
+    known
+}
+
+/// Test-only, per-thread stand-in for Settings' MCP servers and the two
+/// Keychain services [`saved_credentials`] reads: empty unless a test sets
+/// it, never this Mac's own.
+#[cfg(test)]
+pub mod test_keychain {
+    use crate::mcp::{secrets::{MemoryStore, SecretStore}, McpServerConfig};
+    use std::{cell::RefCell, collections::HashMap, sync::Arc};
+    type Kept = (HashMap<String, McpServerConfig>, Arc<dyn SecretStore>, Arc<dyn SecretStore>);
+    thread_local! {
+        static KEPT: RefCell<Option<Kept>> = const { RefCell::new(None) };
+    }
+    pub fn set(kept: Option<Kept>) {
+        KEPT.with(|k| *k.borrow_mut() = kept);
+    }
+    pub(super) fn get() -> Kept {
+        let none = || (HashMap::new(), Arc::new(MemoryStore::default()) as _, Arc::new(MemoryStore::default()) as _);
+        KEPT.with(|k| k.borrow().clone()).unwrap_or_else(none)
+    }
 }
 
 /// Run `work`, a run's string work, without holding up the runtime: a large

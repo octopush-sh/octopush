@@ -29371,6 +29371,21 @@ mod secret_guard_tests {
     }
 
     #[test]
+    fn a_key_with_a_dash_or_an_underscore_inside_is_judged_whole() {
+        for (rule, prefix, rest) in [
+            ("gitlab-token", ["gl", "pat-"], rnd(230, 14, B62) + "-" + &rnd(231, 5, B62)),
+            ("google-api-key", ["AI", "za"], rnd(232, 24, B62) + "-" + &rnd(233, 5, B62) + "_" + &rnd(234, 4, B62)),
+            ("xai-key", ["xa", "i-"], rnd(235, 70, B62) + "_" + &rnd(236, 9, B62)),
+            // A public number first, which reads like a stand-in's.
+            ("slack-token", ["xo", "xb-"], "1234567890-".to_string() + &rnd(237, 24, B62)),
+            ("github-token", ["gh", "s_"], format!("1234567_eyJ{}.eyJ{}.{}", rnd(238, 30, B62), rnd(239, 60, B62), rnd(240, 43, B62))),
+        ] {
+            let f = scan_one("src/config.ts", &[&format!("const k = `{}{rest}`;", prefix.concat())]);
+            assert_eq!(f.iter().map(|f| f.rule.as_str()).collect::<Vec<_>>(), [rule]);
+        }
+    }
+
+    #[test]
     fn the_added_provider_rules_skip_near_misses() {
         let near = vec![
             ["sk-", "or-", "v1-"].concat() + &rnd(210, 63, HEX),           // 63 hex
@@ -36941,6 +36956,73 @@ mod sync_contract_tests {
         test_settings_path::set(None);
     }
 
+    /// Takes every event and says nothing.
+    struct QuietSink;
+    impl crate::orchestrator::events::EventSink for QuietSink {
+        fn emit(&self, _event: &str, _payload: serde_json::Value) {}
+    }
+
+    #[tokio::test]
+    async fn a_run_that_ends_is_uploaded_without_what_is_saved_in_octopush() {
+        // Three no rule would know: in the settings, and in the Keychain for
+        // an MCP server and for Epiku.
+        reset(true, false);
+        let (in_settings, of_a_server, of_epiku) = ("plain-words-only-key", "words-for-a-server", "words-for-epiku-alone");
+        let task = format!("Use {in_settings}, {of_a_server} and {of_epiku}.");
+        let (db, run, _, dir) = run_with_task(&task);
+        let stage = db.list_run_stages(&run.id).unwrap().remove(0);
+        db.append_stage_log(&run.id, &stage.id, &serde_json::json!({ "kind": "text", "text": task }).to_string()).unwrap();
+        test_settings_path::set(Some(dir.path().join("settings.json")));
+        crate::settings::update_settings(|s| {
+            s.provider_keys.insert("sample".into(), in_settings.into());
+            s.epiku = Some(crate::issue_tracker::epiku::EpikuConfig {
+                base_url: "https://epiku.example.com".into(),
+                project: "sample-project".into(),
+            });
+        })
+        .unwrap();
+        let server = serde_json::from_value(serde_json::json!({ "command": "sample", "secret_env": ["SAMPLE_VALUE"] })).unwrap();
+        let store = |items: &[(&str, &str)]| Arc::new(crate::mcp::secrets::MemoryStore::with(items));
+        crate::sync::test_keychain::set(Some((
+            std::collections::HashMap::from([("sample".to_string(), server)]),
+            store(&[("sample/SAMPLE_VALUE", of_a_server)]),
+            store(&[("https://epiku.example.com", of_epiku)]),
+        )));
+        let ok = || (200, r#"{"ok":true,"refused":[]}"#.to_string());
+        let (base, seen) = scripted(vec![ok(), ok()]).await;
+        test_net::set(Some(base), token());
+
+        let id = run.id.clone();
+        let orch = crate::orchestrator::Orchestrator::new(Arc::new(parking_lot::Mutex::new(db)), Arc::new(QuietSink));
+        orch.upload_ended_run(&id).expect("something to send").await.unwrap();
+        let sent = requests(&seen);
+        assert_eq!(sent.iter().map(Seen::path).collect::<Vec<_>>(), ["/api/sync-runs", "/api/sync-run-detail"]);
+        for request in &sent {
+            assert!(request.body.contains("Use [redacted], [redacted] and [redacted]."), "{}", request.body);
+        }
+        assert_eq!(withheld(), [(id, 3)]);
+        // A run this Mac doesn't have sends nothing.
+        assert!(orch.upload_ended_run("no-such-run").is_none());
+        crate::sync::test_keychain::set(None);
+        test_settings_path::set(None);
+    }
+
+    #[test]
+    fn what_the_keychain_keeps_is_known_whole_and_without_its_scheme() {
+        use crate::mcp::secrets::MemoryStore;
+        let of = |env: &[&str]| -> crate::mcp::McpServerConfig {
+            serde_json::from_value(serde_json::json!({ "command": "sample", "secret_env": env })).unwrap()
+        };
+        let servers = std::collections::HashMap::from([("sample".to_string(), of(&["HEADER", "SHORT", "GONE"]))]);
+        let mcp = MemoryStore::with(&[("sample/HEADER", " Bearer words-for-a-server "), ("sample/SHORT", "eleven-char")]);
+        let known = crate::secret_scan::known_secrets_in_keychain(&AppSettings::default(), &servers, &mcp, &MemoryStore::default());
+        let mut w = crate::withhold::Withholder::new(&known);
+        assert_eq!(
+            w.text("Bearer words-for-a-server; words-for-a-server; eleven-char"),
+            "[redacted]; [redacted]; eleven-char"
+        );
+    }
+
     #[tokio::test]
     async fn every_name_that_travels_with_a_run_is_read_too() {
         // Its workspace, this Mac, each stage's role and model: with the
@@ -37185,6 +37267,33 @@ mod sync_contract_tests {
         crate::sync::heal_run_details(&client, &pull, &local).await;
         assert_eq!(detail_pushes(&seen), [id.clone(), id]);
         assert!(status::snapshot().history_detail_refused.is_empty());
+    }
+
+    #[test]
+    fn a_refusal_gives_way_to_the_next_one_and_a_count_alone_is_something_to_say() {
+        reset(true, false);
+        let refused = |reason: &str, rule: Option<&str>, stage| HistoryRefusal {
+            kind: "detail".into(),
+            id: "a".into(),
+            reason: reason.into(),
+            rule: rule.map(str::to_string),
+            stage,
+        };
+        for refusal in [
+            refused("secret_in_detail", Some("github-token"), Some(1)),
+            refused("secret_in_detail", Some("private-key"), Some(3)),
+            refused("too_large", None, None),
+        ] {
+            crate::sync::record_history_refusals(&[], vec![refusal.clone()], None);
+            assert_eq!(status::snapshot().history_detail_refused, [refusal]);
+        }
+
+        status::forget(SyncKind::History);
+        assert!(status::snapshot().is_empty());
+        crate::sync::record_withheld("a", crate::sync::Upload::Run, [1].into());
+        let status = status::snapshot();
+        assert!(!status.is_empty());
+        assert!(status.for_disk().is_empty(), "and it isn't kept on disk");
     }
 
     #[test]

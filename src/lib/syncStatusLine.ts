@@ -253,11 +253,12 @@ export function syncWithheldLine(
   return { text: segments.map((s) => s.text).join(""), tone: "mute", segments };
 }
 
-/** The tooltip of that line: each run by its id, and what it means. */
+/** The tooltip of that line: each run by its id, since when it counts (the
+ *  core keeps it in memory only), and what it means. */
 export function syncWithheldTitle(withheld: HistoryWithheld[]): string {
   return [
     ...withheld.map((w) => `Run ${w.id}: ${w.count} secret${w.count === 1 ? "" : "s"}`),
-    "Each is written as [redacted] in what was uploaded. This Mac keeps the original.",
+    "Counted since Octopush started. Each is written as [redacted] in what was uploaded. This Mac keeps the original.",
   ].join("\n");
 }
 
