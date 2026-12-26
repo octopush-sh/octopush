@@ -4854,8 +4854,9 @@ mod tests {
     }
 
     /// A home under `base` for a mission around Claude Code's config: `files`
-    /// made in it, then `links` (each `(link, target)`, the target as the link
-    /// has it, made as a folder unless it is there or ends in `?`).
+    /// made in it, then `links` (each `(link, target)`, both under home, the
+    /// target made as a folder unless it is there or ends in `?`). Each is a
+    /// relative link, up to home and down again.
     #[cfg(unix)]
     fn linked_home(base: &Path, files: &[&str], links: &[(&str, &str)]) -> PathBuf {
         let home = base.join(format!("h{}", std::fs::read_dir(base).unwrap().count()));
@@ -4865,13 +4866,14 @@ mod tests {
             std::fs::write(home.join(f), "x").unwrap();
         }
         for (link, target) in links {
+            let up: PathBuf = Path::new(link).components().skip(1).map(|_| std::path::Component::ParentDir).collect();
             let link = home.join(link);
             std::fs::create_dir_all(link.parent().unwrap()).unwrap();
-            let to = link.parent().unwrap().join(target.trim_end_matches('?'));
-            if !target.ends_with('?') && !to.exists() {
-                std::fs::create_dir_all(&to).unwrap();
+            let to = target.trim_end_matches('?');
+            if !target.ends_with('?') && !home.join(to).exists() {
+                std::fs::create_dir_all(home.join(to)).unwrap();
             }
-            std::os::unix::fs::symlink(target.trim_end_matches('?'), &link).unwrap();
+            std::os::unix::fs::symlink(up.join(to), &link).unwrap();
         }
         home
     }
@@ -4910,20 +4912,20 @@ mod tests {
         check(&home, "dotfiles", None, Some("claude-work"), &shut, &open);
         // Entries linked on their own, one to a place not made yet: closed
         // where they lead, that place in any case.
-        let links = [(".claude/settings.json", "../dotfiles/ai/settings.json"), (".claude/skills", "../dotfiles/ai/skills"), (".claude/rules", "../dotfiles/new/rules?")];
+        let links = [(".claude/settings.json", "dotfiles/ai/settings.json"), (".claude/skills", "dotfiles/ai/skills"), (".claude/rules", "dotfiles/new/rules?")];
         let home = linked_home(&base, &["dotfiles/ai/settings.json"], &links);
         let shut = ["dotfiles", "dotfiles/ai", "dotfiles/ai/settings.json", "dotfiles/ai/skills/s/SKILL.md", "dotfiles/New", "dotfiles/New/rules", "dotfiles/new/Rules/r.md"];
         check(&home, "dotfiles", None, None, &shut, &["dotfiles/ai/notes.md", "dotfiles/newer/x"]);
         // Through a link inside the mission, which stays too, by its own
-        // place however the link before it is written.
-        let home = linked_home(&base, &["code/x"], &[("dotfiles/current", "../dotfiles/v2"), (".claude", "code/../dotfiles/current/claude")]);
-        check(&home, "dotfiles", None, None, &["dotfiles", "dotfiles/current", "dotfiles/v2", "dotfiles/v2/claude", "dotfiles/v2/claude/skills/s"], &["dotfiles/v2/x"]);
+        // place whatever way the link before it takes there.
+        let home = linked_home(&base, &[], &[("dotfiles/current", "dotfiles/v2"), (".claude/skills", "dotfiles/current/skills")]);
+        check(&home, "dotfiles", None, None, &["dotfiles", "dotfiles/current", "dotfiles/v2", "dotfiles/v2/skills/s"], &["dotfiles/v2/x"]);
         // A hook linked on its own runs in every session; a skill's project
         // can still be worked on.
-        let home = linked_home(&base, &["code/app/tools/pre.sh"], &[(".claude/hooks/pre.sh", "../../code/app/tools/pre.sh"), (".claude/skills/s", "../../code/app/skill")]);
+        let home = linked_home(&base, &["code/app/tools/pre.sh"], &[(".claude/hooks/pre.sh", "code/app/tools/pre.sh"), (".claude/skills/s", "code/app/skill")]);
         check(&home, "code/app", None, None, &["code/app/tools", "code/app/tools/pre.sh"], &["code/app/skill", "code/app/skill/SKILL.md", "code/app/tools/x"]);
         // A state dir that is left out, two folders deep in a project.
-        let home = linked_home(&base, &[], &[(".claude/projects", "../code/app/a/b/transcripts")]);
+        let home = linked_home(&base, &[], &[(".claude/projects", "code/app/a/b/transcripts")]);
         check(&home, "code/app", None, None, &[".claude/projects", "code/app", "code/app/a", "code/app/a/b", "code/app/a/b/transcripts"], &["code/app/a/x"]);
         // A config dir two folders deep in `$TMPDIR`.
         let home = linked_home(&base, &[], &[]);
@@ -4946,7 +4948,7 @@ mod tests {
         let base = std::fs::canonicalize(dir.path()).unwrap();
         // The usual `~/.claude`, one linked into dotfiles, and one with a link
         // to the folder the projects are in, which is no config.
-        for links in [&[][..], &[(".claude", "dotfiles/claude")][..], &[(".claude/repos", "../code")][..]] {
+        for links in [&[][..], &[(".claude", "dotfiles/claude")][..], &[(".claude/repos", "code")][..]] {
             let home = linked_home(&base, &["code/app/x"], links);
             ensure_home_roots(home.to_str().unwrap(), None);
             std::fs::write(home.join(".claude/statusline.sh"), "x").unwrap();
@@ -4976,12 +4978,12 @@ mod tests {
             profile_and_refusals_for(home.to_str(), tmpdir.as_deref(), config.as_deref(), None, &[at(ws)], &[])
         };
         let told = |links: &[(&str, &str)], ws: &str, tmpdir: Option<&str>, config: Option<&str>| profile(links, ws, tmpdir, config).unwrap().1;
-        assert_eq!(told(&[(".claude/skills", "../dotfiles/skills")], "dotfiles", None, None), vec![format!("~/.claude/skills leads into this workspace, {NOTE}")]);
+        assert_eq!(told(&[(".claude/skills", "dotfiles/skills")], "dotfiles", None, None), vec![format!("~/.claude/skills leads into this workspace, {NOTE}")]);
         assert_eq!(told(&[(".claude", "dotfiles/claude")], "dotfiles", None, None), vec![format!("~/.claude leads into this workspace, {NOTE}")]);
         // The config dir by the variable that names it, never its path.
-        let named = [("private-client/settings.json", "../dotfiles/settings.json")];
+        let named = [("private-client/settings.json", "dotfiles/settings.json")];
         assert_eq!(told(&named, "dotfiles", None, Some("private-client")), vec![format!("$CLAUDE_CONFIG_DIR/settings.json leads into this workspace, {NOTE}")]);
-        let several = [(".claude/agents", "../dotfiles/a"), (".claude/commands", "../dotfiles/c"), (".claude/rules", "../dotfiles/r"), (".claude/skills", "../dotfiles/s")];
+        let several = [(".claude/agents", "dotfiles/a"), (".claude/commands", "dotfiles/c"), (".claude/rules", "dotfiles/r"), (".claude/skills", "dotfiles/s")];
         let them = NOTE.replace("edit it", "edit them");
         assert_eq!(
             told(&several, "dotfiles", None, None),
@@ -4989,12 +4991,12 @@ mod tests {
         );
         assert_eq!(told(&several[..2], "dotfiles", None, None), vec![format!("~/.claude/agents, ~/.claude/commands lead into this workspace, {them}")]);
         // Nothing to tell a mission that holds none, nor for `$TMPDIR`.
-        assert!(told(&[(".claude/skills", "../dotfiles/skills")], "code/app", None, None).is_empty());
+        assert!(told(&[(".claude/skills", "dotfiles/skills")], "code/app", None, None).is_empty());
         assert!(told(&[], "code/app", Some("tmp"), Some("tmp/claude-x")).is_empty());
         // One that is all config, where not even Git could write, isn't begun.
         for (links, ws, why) in [
-            (&[(".claude/skills", "../skills")][..], "skills", "~/.claude/skills holds this whole workspace"),
-            (&[(".claude/skills", "../skills")][..], "skills/one", "~/.claude/skills holds this whole workspace"),
+            (&[(".claude/skills", "skills")][..], "skills", "~/.claude/skills holds this whole workspace"),
+            (&[(".claude/skills", "skills")][..], "skills/one", "~/.claude/skills holds this whole workspace"),
             (&[(".claude", "claude")][..], "claude", "~/.claude is this whole workspace"),
             (&[][..], ".claude/agents", "~/.claude/agents holds this whole workspace"),
         ] {
@@ -5002,7 +5004,7 @@ mod tests {
             assert!(refused.ends_with(&format!(": {why}, {NOTE}")), "{ws}: {refused}");
         }
         // A skill linked on its own, and a state dir, are no such thing.
-        assert!(told(&[(".claude/skills/one", "../../one")], "one", None, None).is_empty());
+        assert!(told(&[(".claude/skills/one", "one")], "one", None, None).is_empty());
         assert!(told(&[], ".claude/plans", None, None).is_empty());
     }
 
