@@ -2852,6 +2852,48 @@ mod pty_manager_reattach_tests {
         }
     }
 
+    /// A daemon in a `HOME` of its own. Dropped, even by an assertion that
+    /// fails, it stops the daemon, so no server outlives its test (#2075).
+    struct Daemon {
+        child: std::process::Child,
+        sock: PathBuf,
+        _tmp: TempDir,
+    }
+
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            self.child.kill().ok();
+            self.child.wait().ok();
+        }
+    }
+
+    fn boot() -> Daemon {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().join(".octopush");
+        fs::create_dir_all(&base).unwrap();
+        let child = start_daemon(tmp.path());
+        let d = Daemon { child, sock: base.join("pty-server.sock"), _tmp: tmp };
+        assert!(wait_for_socket(&d.sock, Duration::from_secs(5)), "daemon socket did not appear");
+        d
+    }
+
+    /// A test that fails leaves no daemon running (#2075).
+    #[test]
+    #[serial]
+    fn a_failed_test_leaves_no_daemon_running() {
+        let pid = std::cell::Cell::new(0);
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let d = boot();
+            pid.set(d.child.id());
+            panic!("a forced failure");
+        }));
+        assert!(failed.is_err());
+        let pid = i32::try_from(pid.get()).unwrap();
+        assert!(pid > 0);
+        // SAFETY: signal 0 only checks that the process exists.
+        assert!(unsafe { libc::kill(pid, 0) } != 0, "the daemon outlived its test");
+    }
+
     /// When the daemon already has a running PTY for the requested id,
     /// `list_live_sessions` must report it as running = true — which is the
     /// signal `spawn_or_attach` uses to choose the `Reattached` path.
@@ -2863,16 +2905,8 @@ mod pty_manager_reattach_tests {
     #[test]
     #[serial]
     fn pty_manager_attach_when_daemon_has_session() {
-        let tmp = TempDir::new().unwrap();
-        let home = tmp.path();
-        let sock_path = home.join(".octopush").join("pty-server.sock");
-        fs::create_dir_all(home.join(".octopush")).unwrap();
-
-        let mut daemon = start_daemon(home);
-        assert!(
-            wait_for_socket(&sock_path, Duration::from_secs(5)),
-            "daemon socket did not appear"
-        );
+        let d = boot();
+        let sock_path = &d.sock;
 
         let client = DaemonClient::connect_to(sock_path.to_str().unwrap()).unwrap();
 
@@ -2898,8 +2932,6 @@ mod pty_manager_reattach_tests {
         // accepts it, which is exactly what spawn_or_attach's reattach branch does.
         let rx = pty.client.attach("reattach-test", 0);
         assert!(rx.is_ok(), "attach to running session must succeed");
-
-        daemon.kill().ok();
     }
 
     /// When the daemon has no PTY for the id, `list_live_sessions` returns an
@@ -2908,16 +2940,8 @@ mod pty_manager_reattach_tests {
     #[test]
     #[serial]
     fn pty_manager_spawn_when_daemon_doesnt_have_session() {
-        let tmp = TempDir::new().unwrap();
-        let home = tmp.path();
-        let sock_path = home.join(".octopush").join("pty-server.sock");
-        fs::create_dir_all(home.join(".octopush")).unwrap();
-
-        let mut daemon = start_daemon(home);
-        assert!(
-            wait_for_socket(&sock_path, Duration::from_secs(5)),
-            "daemon socket did not appear"
-        );
+        let d = boot();
+        let sock_path = &d.sock;
 
         let pty = PtyManager::new(
             DaemonClient::connect_to(sock_path.to_str().unwrap()).unwrap(),
@@ -2948,8 +2972,6 @@ mod pty_manager_reattach_tests {
         let found = sessions2.iter().find(|s| s.id == "fresh-id");
         assert!(found.is_some(), "fresh-id must appear after spawn");
         assert!(found.unwrap().running, "fresh-id must be running after spawn");
-
-        daemon.kill().ok();
     }
 }
 
