@@ -1218,10 +1218,8 @@ fn identifier(name: &str) -> bool {
 /// [`STOP_NEVER`] carrying the same reason. A credential blind that isn't
 /// held only gets a line on stderr ([`PRELUDE_BLINDS`]), and the script
 /// runs: the barrier itself holds without it. It holds against what a
-/// profile does for convenience, not one written to defeat it (#2071): a
-/// readonly `POSIXLY_CORRECT`, a readonly function for a shimmed program,
-/// `enable -n unset` or a function named `[` or `eval` still get out
-/// (docs/FEATURES.md).
+/// profile does for convenience, not one written to defeat it (#2071,
+/// docs/FEATURES.md).
 pub fn setup_prelude(env: &HashMap<String, String>) -> Option<String> {
     let bin = sh_quote(terminal_bin(env)?);
     let login = env.get(LOGIN_ENV).filter(|l| !l.is_empty())?;
@@ -2897,9 +2895,7 @@ if [ -n "${ENV-}" ] && [ "$ENV" != @ENV_FILE@ ] && [ -r "$ENV" ]; then if . "$EN
 /// read again or an exported function brought it (#2071), so `gh` and `npm`
 /// in that bash are the shims, never `gh() { /opt/homebrew/bin/gh "$@"; }`
 /// or `alias npm=…`. Like the finish step it never ends the shell; unlike
-/// the setup prelude it doesn't refuse, so a file that sabotages its own
-/// shell (a function named `command` or `unset`, a readonly function) can
-/// still get out (docs/FEATURES.md).
+/// the setup prelude it doesn't refuse (docs/FEATURES.md).
 const BASH_ENV_SH: &str = r#"if [ -n "${@USER_BASH_ENV@-}" ] && [ "$@USER_BASH_ENV@" != @BASH_ENV_FILE@ ] && [ -r "$@USER_BASH_ENV@" ]; then if . "$@USER_BASH_ENV@"; then :; fi; fi
 \command unalias -a 2>/dev/null || :
 \command unset -f @SHIMMED@ 2>/dev/null || :
