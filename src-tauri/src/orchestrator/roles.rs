@@ -65,6 +65,13 @@ pub const READ_ONLY_CLAUSE: &str = " This is a READ-ONLY stage: your job is to i
     workspace and include it in your report. Leave the worktree and git history exactly as you \
     found them.";
 
+/// Appended after the preamble for every stage, on every substrate (#1920):
+/// a check piped into `tail` exits with `tail`'s status, so the hand-off's
+/// evidence line can only call its result unknown. The leading space lets it
+/// append cleanly after the sentence before it.
+pub const CHECKS_CLAUSE: &str = " Run each build, test, lint or type check unpiped, or start the \
+    command with `set -o pipefail`, so its exit status is the check's own and its result can be read.";
+
 /// The escape-valve carve-out — appended to the preamble ONLY for API-substrate
 /// stages, which have the `ask_director` tool. It is deliberately kept out of the
 /// preamble constants so a CLI-substrate stage (which has no such tool) keeps the
@@ -94,7 +101,7 @@ pub const VERDICT_TOOL_INSTRUCTION: &str = "\n\nThis is an automated review. Whe
     acceptable, or `changes_requested` if they must be revised, with your full findings in the \
     `findings` field — that text is what the next stage receives, so make it complete and specific.";
 
-/// Compose the full system prompt: environment preamble + (API only) the
+/// Compose the full system prompt: environment preamble + the checks clause + (API only) the
 /// `ask_director` carve-out + role body + author instructions + (auto-loop only)
 /// the verdict instruction. `api_substrate` selects the substrate-specific
 /// pieces: API stages get the `ask_director` carve-out (they have the tool)
@@ -129,6 +136,7 @@ pub fn compose_stage_system_prompt(
     if read_only {
         s.push_str(READ_ONLY_CLAUSE);
     }
+    s.push_str(CHECKS_CLAUSE);
     if api_substrate {
         s.push_str(ASK_DIRECTOR_CLAUSE);
     }

@@ -66,6 +66,21 @@ pub struct Ran {
     /// What the rest of the command does to the files after the check.
     #[serde(default, skip_serializing_if = "Edits::none")]
     pub then_edits: Edits,
+    /// Why the exit status proves neither, when it is one of [`Hidden`]'s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<Hidden>,
+}
+
+/// Why a check's result can't be read (#1920): the hand-off's tooltip says it.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Hidden {
+    /// It ran in a pipe without `pipefail`: the exit status is a later part's.
+    Piped,
+    /// It ran in the background, so its result never came back.
+    Background,
+    /// The command, or what came back from it, couldn't be read.
+    Unread,
 }
 
 /// What the journal keeps of a shell call, in place of the command.
@@ -1395,6 +1410,9 @@ struct World<'a> {
     /// Under `pipefail`, a part of a pipe may have been cut off by a later
     /// one that didn't read to the end: this way may have ended badly too.
     cut_off: bool,
+    /// The commands whose exit status a later part of a pipe hid, with no
+    /// `pipefail` to keep it.
+    piped: Vec<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -1443,15 +1461,30 @@ impl World<'_> {
             return self.node(one, sh);
         }
         let (mut all, mut last) = (true, true);
-        for node in nodes {
+        for (i, node) in nodes.iter().enumerate() {
             let mut own = *sh;
             self.node(node, &mut own);
             last = own.ok;
             all &= last;
+            if !sh.pipefail && i + 1 < nodes.len() {
+                self.hide(node);
+            }
         }
         let reads_on = |n: &Node| matches!(n, Node::Cmd(i) if self.cmds[*i].relays);
         self.cut_off |= sh.pipefail && !nodes[1..].iter().all(reads_on);
         sh.ok = if sh.pipefail { all } else { last };
+    }
+
+    /// Marks every command of `node` as [`Hidden::Piped`].
+    fn hide(&mut self, node: &Node) {
+        match node {
+            Node::Cmd(i) => self.piped[*i] = true,
+            Node::Group(items, _) => {
+                for (_, pipeline) in items.iter().flat_map(|item| &item.parts) {
+                    pipeline.iter().for_each(|n| self.hide(n));
+                }
+            }
+        }
     }
 
     fn node(&mut self, node: &Node, sh: &mut Running) {
@@ -1502,13 +1535,15 @@ fn prove(items: &[Item], cmds: &[Cmd]) -> Facts {
     // Per class, whether 0 and another exit were seen, and still prove it.
     let mut seen = (false, false);
     let mut proved = [(true, true); CLASSES.len()];
+    let mut piped = vec![false; cmds.len()];
     // One command may run a class twice (`make test test-docs`): the weaker proof counts.
     let runs = |c: &Cmd, class: CheckClass| c.what.runs.iter().filter(|(k, _)| *k == class).map(|(_, p)| *p).max();
     if cmds.iter().any(|c| !c.what.runs.is_empty()) && varying as usize <= MAX_VARYING {
         for bits in 0..1u32 << varying {
-            let mut world = World { cmds, bits, bit: &bit, did: vec![Did::NotRun; cmds.len()], cut_off: false };
+            let mut world = World { cmds, bits, bit: &bit, did: vec![Did::NotRun; cmds.len()], cut_off: false, piped: vec![false; cmds.len()] };
             let mut sh = Running { ok: true, pipefail: false, errexit: false, over: false };
             world.list(items, &mut sh);
+            piped.iter_mut().zip(&world.piped).for_each(|(all, this)| *all |= this);
             let (good, bad) = (sh.ok, !sh.ok || world.cut_off);
             seen = (seen.0 | good, seen.1 | bad);
             for (proof, class) in proved.iter_mut().zip(CLASSES) {
@@ -1529,13 +1564,28 @@ fn prove(items: &[Item], cmds: &[Cmd]) -> Facts {
         let Some(last) = cmds.iter().rposition(|c| runs(c, class).is_some()) else { continue };
         // What runs in the background may still be at it after the check.
         let after = cmds.iter().enumerate().filter(|(i, c)| *i > last || c.background);
+        let (pass, fail) = (seen.0 && proof.0, seen.1 && proof.1);
+        // Why neither is proved, when it is that the check ran apart.
+        let checks = || cmds.iter().enumerate().filter(|(_, c)| runs(*c, class).is_some());
+        let hidden = if pass || fail {
+            None
+        } else if checks().any(|(_, c)| c.background) {
+            Some(Hidden::Background)
+        } else if checks().any(|(i, _)| piped[i]) {
+            Some(Hidden::Piped)
+        } else if varying as usize > MAX_VARYING {
+            Some(Hidden::Unread)
+        } else {
+            None
+        };
         out.checks.push(Ran {
             class,
             label: cmds[last].label.clone(),
-            pass: seen.0 && proof.0,
-            fail: seen.1 && proof.1,
+            pass,
+            fail,
             alone: varying == 1,
             then_edits: after.map(|(_, c)| c.what.edits.max(c.writes)).max().unwrap_or_default(),
+            hidden,
         });
     }
     out
@@ -1583,7 +1633,7 @@ pub fn read(command: &str, claude: bool, scope: &Scope) -> Facts {
 pub fn read_cut(first_line: &str) -> Facts {
     let mut facts = read(first_line, true, &Scope::default());
     for ran in &mut facts.checks {
-        (ran.pass, ran.fail, ran.alone) = (false, false, false);
+        (ran.pass, ran.fail, ran.alone, ran.hidden) = (false, false, false, Some(Hidden::Unread));
     }
     facts.maybe = CLASSES.to_vec();
     facts.edits = facts.edits.max(Edits::Maybe);
@@ -1597,7 +1647,7 @@ fn unread(command: &str, scope: &Scope) -> Facts {
     Facts {
         checks: mentions(command)
             .into_iter()
-            .map(|class| Ran { class, label: label.clone(), pass: false, fail: false, alone: false, then_edits: Edits::No })
+            .map(|class| Ran { class, label: label.clone(), pass: false, fail: false, alone: false, then_edits: Edits::No, hidden: Some(Hidden::Unread) })
             .collect(),
         maybe: CLASSES.to_vec(),
         edits: Edits::Maybe,
