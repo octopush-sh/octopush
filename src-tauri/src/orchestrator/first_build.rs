@@ -556,17 +556,19 @@ pub struct Done {
     pub ok: bool,
     /// What the boundary refused, in a few words, for the journal.
     pub refused: Option<String>,
+    /// The exit code of a command that ended by itself.
+    pub exit: Option<i32>,
 }
 
 impl Done {
     fn ok(text: String) -> Self {
-        Self { text, ok: true, refused: None }
+        Self { text, ok: true, refused: None, exit: None }
     }
     fn failed(text: String) -> Self {
-        Self { text, ok: false, refused: None }
+        Self { text, ok: false, refused: None, exit: None }
     }
     fn refused(text: String, action: String) -> Self {
-        Self { text, ok: false, refused: Some(action) }
+        Self { text, ok: false, refused: Some(action), exit: None }
     }
 }
 
@@ -992,7 +994,8 @@ impl StageTools {
             Ok(command) => command,
             Err(e) => return Done::refused(message(&e), format!("run {}", shown(cmd))),
         };
-        let (mut out, ok) = crate::chat_engine::wait_command_bounded(command, timeout, Some(cancel));
+        let (mut out, exit) = crate::chat_engine::wait_command_bounded(command, timeout, Some(cancel));
+        let ok = exit == Some(0);
         let refused = !ok && out.contains("Operation not permitted");
         if refused {
             if !out.ends_with('\n') {
@@ -1001,7 +1004,7 @@ impl StageTools {
             out.push_str(SANDBOX_NOTE);
         }
         let text = crate::chat_history::command_excerpt(&out, crate::chat_history::COMMAND_SHOWN_BYTES, !ok, "");
-        Done { text, ok, refused: refused.then(|| format!("run {}", shown(cmd))) }
+        Done { text, ok, refused: refused.then(|| format!("run {}", shown(cmd))), exit }
     }
 
     /// `read_file`, `list_files`, `grep` and `glob`, confined to the read
@@ -1028,9 +1031,9 @@ impl StageTools {
                 "grep" => "search",
                 _ => "read",
             };
-            return Done { text, ok, refused: Some(format!("{verb} {}", shown(path))) };
+            return Done { text, ok, refused: Some(format!("{verb} {}", shown(path))), exit: None };
         }
-        Done { text, ok, refused: None }
+        Done { text, ok, refused: None, exit: None }
     }
 }
 

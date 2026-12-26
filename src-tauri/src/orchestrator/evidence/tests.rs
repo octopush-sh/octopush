@@ -105,7 +105,7 @@ fn ran(command: &str, code: i64) -> [Value; 2] {
 fn api_ran(command: &str, code: i64) -> [Value; 2] {
     let mut call = json!({ "kind": "tool", "tool": "run_command" });
     note_call(&mut call, Some(&json!({ "command": command })), &scope());
-    [call, api_result(code == 0, "done", Some(code == 0), false)]
+    [call, api_result(code == 0, "done", Some(code as i32), false)]
 }
 
 /// Each class the journal shows, with its result.
@@ -155,6 +155,9 @@ fn an_unknown_result_says_why() {
         ("(npm test) | tail", (Unknown, piped)),
         ("set -o pipefail; npm test 2>&1 | tail -20", (Passed, None)),
         ("npm test &", (Unknown, background)),
+        ("wait; npm test &", (Unknown, background)),
+        // It did come back, and the exit still doesn't single it out.
+        ("npm test & PID=$!; wait $PID", (Unknown, None)),
         ("npm test $(cat files.txt)", (Unknown, unread)),
         // Not hidden: the exit doesn't single the check out.
         ("npm test || true", (Unknown, None)),
@@ -185,6 +188,15 @@ fn an_unknown_result_says_why() {
     assert_eq!(why_of(&[call(), answer("t", false, "Command running in background with ID: b1")]), Some((Unknown, background)));
     let codex_run = codex(json!("/bin/bash -lc 'npm test'"), json!({ "status": "completed" }));
     assert_eq!(why_of(&codex_run), Some((Unknown, unread)));
+    // pytest collected no test: no failure, and nothing hid it (#1921).
+    let pytest = "python -m pytest -q tests/parser";
+    let on_codex = codex(json!(format!("/bin/bash -lc '{pytest}'")), json!({ "exit_code": 5, "status": "failed" }));
+    for journal in [&ran(pytest, 5)[..], &api_ran(pytest, 5)[..], &on_codex[..]] {
+        assert_eq!(why_of(journal), Some((Unknown, None)), "{journal:?}");
+    }
+    assert_eq!(why_of(&api_ran(pytest, 1)), Some((CheckResult::Failed, None)));
+    assert_eq!(why_of(&api_ran("npm test", 5)), Some((CheckResult::Failed, None)), "5 is pytest's");
+    assert_eq!(why_of(&api_ran("npm test", 127)), Some((Unknown, unread)));
     // Started in the background is a result of its own, with no why.
     let started = [bash("t", json!({ "command": "npm test", "run_in_background": true })), exit("t", 0)];
     assert_eq!(why_of(&started), Some((CheckResult::Backgrounded, None)));
@@ -301,6 +313,12 @@ fn reading_is_bounded_for_any_command() {
         claims(&long("tests pass ", bytes));
         ran_no_test(&long("0 passed ", bytes));
         claims(&long("0 failed tests pass. ", bytes));
+        claims(&long("41/41 passed ", bytes));
+        claims(&long("`npm test` passes ", bytes));
+        claims(&long("1.", bytes));
+    }
+    for unit in ["npx vitest --reporter=dot ", "curl -o a ", "npm test > a/b 2>/dev/null; ", "npm test & wait; "] {
+        read(&long(unit, MAX_COMMAND - 100), true, &scope());
     }
     assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
 }
@@ -389,16 +407,28 @@ fn an_edit_from_the_shell_is_an_edit() {
         "echo x | tee src/a.ts", "git checkout -- src/a.ts", "git checkout main", "git restore src/a.ts", "git apply fix.patch", "git stash pop",
         "git reset --hard", "npx eslint --fix src", "npx prettier --write .", "npm run lint:fix", "npm run format", "cargo fmt", "npm install left-pad",
         "(cd app && sed -i s/a/b/ a.ts)", "bash -c 'echo x > a.ts'",
+        // Downloads, edits in place and checkouts the reader once took for nothing (#1921).
+        "curl -o src/data.json https://example.com/d.json", "curl -sSLO https://example.com/a.ts", "curl --output=src/a.ts https://example.com/a",
+        "wget https://example.com/a.ts", "wget -qO src/a.ts https://example.com/a", "gh pr checkout 12", "gh run download 12", "yq -iP '.a = 1' config.yml",
+        "sed --in-place s/a/b/ src/a.ts", "git sparse-checkout set src", "git lfs pull",
     ] {
         assert_eq!(after(command), [ClaimState::Stale], "{command}");
     }
-    // What may have changed the code leaves the run unknown.
-    for command in ["node scripts/codemod.js", "python3 fix.py", "mv src/a.ts src/b.ts", "rm src/a.ts", "cat > src/a.ts <<EOF\nx\nEOF", "./gen.sh"] {
+    // What may have changed the code leaves the run unknown, an npm
+    // subcommand the reader doesn't know too.
+    for command in [
+        "node scripts/codemod.js", "python3 fix.py", "mv src/a.ts src/b.ts", "rm src/a.ts", "cat > src/a.ts <<EOF\nx\nEOF", "./gen.sh", "npm tst", "npm cit",
+        "npm pack",
+    ] {
         assert_eq!(after(command), [ClaimState::Unknown], "{command}");
     }
     for command in [
         "git status", "git diff > /tmp/d.patch", "npm test 2>/dev/null", "ls src", "cat src/a.ts", "git checkout -b fix", "git add -A && git commit -m x", "rm -rf dist",
         "git restore --staged .", "sed -n 1,20p src/a.ts", "npm run build", "npm run lint > lint.txt", "mkdir -p out", "npm run dev > dev.log 2>&1 &",
+        "curl -s https://example.com", "curl -sSL https://example.com/i.json | jq .", "curl -o /tmp/d.json https://example.com", "curl -o - https://example.com",
+        "curl -O --output-dir /tmp https://example.com/a.ts", "gh release download v1 -D /tmp", "gh repo clone o/r", "yq -o json config.yml",
+        "wget -qO- https://example.com", "wget -O /dev/null https://example.com", "wget --version", "gh pr view 12", "gh pr checks", "npm whoami",
+        "git sparse-checkout list", "git lfs ls-files",
     ] {
         assert_eq!(after(command), [], "{command}");
     }
@@ -462,6 +492,12 @@ fn a_result_is_read_from_what_the_call_printed() {
     // What says that no test ran says nothing of a build.
     let build = [bash("b", json!({ "command": "npm run build" })), answer("b", false, "3 skipped")];
     assert_eq!(result_of(&build, CheckClass::Build), Some(CheckResult::Passed));
+    // pytest's exit 5 is no failure: it collected no test (#1921).
+    let exits = |command: &str, said: &str| result_of(&[bash("t", json!({ "command": command })), answer("t", true, said)], CheckClass::Test);
+    assert_eq!(exits("python -m pytest -q", "Exit code 5\nno tests ran in 0.01s"), Some(CheckResult::Unknown));
+    assert_eq!(exits("uv run pytest tests/a_test.py", "Exit code 5"), Some(CheckResult::Unknown));
+    assert_eq!(exits("pytest", "Exit code 1\n1 failed"), Some(CheckResult::Failed));
+    assert_eq!(exits("npm test", "Exit code 5"), Some(CheckResult::Failed));
 }
 
 /// Claude Code says when it calls an exit of 1 no error, for commands the
@@ -513,6 +549,9 @@ fn a_codex_command_without_an_exit_code_never_passes() {
         (json!({ "exit_code": 0, "status": "completed" }), CheckResult::Passed),
         (json!({ "exit_code": 1, "status": "failed" }), CheckResult::Failed),
         (json!({ "exit_code": 1, "status": "completed" }), CheckResult::Failed),
+        (json!({ "exit_code": 124, "status": "failed" }), CheckResult::TimedOut),
+        (json!({ "exit_code": 137, "status": "failed" }), CheckResult::Unknown),
+        (json!({ "exit_code": -1, "status": "failed" }), CheckResult::Unknown),
         (json!({ "status": "completed" }), CheckResult::Unknown),
         (json!({ "status": "failed" }), CheckResult::Unknown),
         (json!({ "exit_code": 0, "status": "failed" }), CheckResult::Unknown),
@@ -544,22 +583,29 @@ fn an_api_result_says_whether_the_command_ran() {
         e
     };
     for (output, exit, refused, want) in [
-        ("ok", Some(true), false, CheckResult::Passed),
-        ("FAIL src/a.test.ts", Some(false), false, CheckResult::Failed),
-        ("Denied by the director", Some(false), true, CheckResult::Refused),
-        ("Not run: keep_running is only available to Talk's main agent.", Some(false), false, CheckResult::Refused),
-        ("Sandbox unavailable — refusing to run the command unconfined: x", Some(false), false, CheckResult::Refused),
-        ("Command timed out after 120s and was killed.", Some(false), false, CheckResult::TimedOut),
-        ("Command stopped by the director.", Some(false), false, CheckResult::Unknown),
-        ("bash: line 0: cd: web: No such file or directory", Some(false), false, CheckResult::Unknown),
-        ("running 0 tests", Some(true), false, CheckResult::Unknown),
+        ("ok", Some(0), false, CheckResult::Passed),
+        ("FAIL src/a.test.ts", Some(1), false, CheckResult::Failed),
+        ("Denied by the director", None, true, CheckResult::Refused),
+        ("Not run: keep_running is only available to Talk's main agent.", None, false, CheckResult::Refused),
+        ("Sandbox unavailable — refusing to run the command unconfined: x", None, false, CheckResult::Refused),
+        ("Command timed out after 120s and was killed.", None, false, CheckResult::TimedOut),
+        ("Command stopped by the director.", None, false, CheckResult::Unknown),
+        ("bash: line 0: cd: web: No such file or directory", Some(1), false, CheckResult::Unknown),
+        ("running 0 tests", Some(0), false, CheckResult::Unknown),
         ("Operation not permitted", None, false, CheckResult::Unknown),
-        // Its own text is output, once it passed.
-        ("Not run: 0 suites", Some(true), false, CheckResult::Passed),
+        // The code says what no text does (#1921).
+        ("running", Some(124), false, CheckResult::TimedOut),
+        ("running", Some(137), false, CheckResult::Unknown),
+        // Its own text is output, once it ended by itself.
+        ("Not run: 0 suites", Some(0), false, CheckResult::Passed),
+        ("Not run: 0 suites", Some(1), false, CheckResult::Failed),
     ] {
         let journal = [call.clone(), api_result(true, output, exit, refused)];
         assert_eq!(result_of(&journal, CheckClass::Test), Some(want), "{output}");
     }
+    // An entry from before the code was kept.
+    let old = json!({ "kind": "tool_result", "ok": true, "detail": "running", "exitOk": false });
+    assert_eq!(result_of(&[call, old], CheckClass::Test), Some(CheckResult::Failed));
 }
 
 #[test]
@@ -590,6 +636,10 @@ fn a_resumed_session_keeps_its_checks_and_a_fresh_start_doesnt() {
     assert_eq!(after(resumed.clone(), &[edit("src/a.ts")]), [ClaimState::Stale]);
     // Another stage worked in between.
     assert_eq!(after(json!({ "kind": "reset", "resumed": true, "touched": true }), &[]), [ClaimState::Unknown]);
+    // A file changed while it waited: the director edited it by hand (#1921).
+    assert_eq!(after(json!({ "kind": "reset", "resumed": true, "edited": true }), &[]), [ClaimState::Stale]);
+    let [lint, linted] = [bash("l", json!({ "command": "npm run lint" })), exit("l", 0)];
+    assert_eq!(after(json!({ "kind": "reset", "resumed": true, "edited": true }), &[lint, linted]), [ClaimState::Stale], "a later lint is no test run");
     assert_eq!(after(json!({ "kind": "reset" }), &[]), [ClaimState::NotRun]);
     // The director discarded the stage's changes before the resume.
     let discarded = json!({ "kind": "notice", "text": "changes discarded", "reverted": true });
@@ -602,6 +652,57 @@ fn a_resumed_session_keeps_its_checks_and_a_fresh_start_doesnt() {
     let stopped = current_attempt(&rows(&[call.clone(), resumed, bash("c1", json!({ "command": "npm run lint" })), passed.clone()]));
     assert_eq!(shows(&stopped), BTreeMap::from([("lint".into(), "passed".into()), ("test".into(), "unknown".into())]));
     assert!(current_attempt(&["not json".to_string()]).is_empty());
+}
+
+/// A start that continues a session compares the worktree with how the
+/// attempt right before it left it, never an older one (#1921).
+#[test]
+fn a_start_uses_up_the_snapshot_the_last_attempt_kept() {
+    struct Null;
+    impl crate::orchestrator::events::EventSink for Null {
+        fn emit(&self, _: &str, _: Value) {}
+    }
+    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").args(args).current_dir(dir.path()).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    let write = |text: &str| std::fs::write(dir.path().join("a.txt"), text).unwrap();
+    let db = crate::db::Db::open(&data.path().join("o.db")).unwrap();
+    let rows = format!(
+        "INSERT INTO projects (id,name,path,created_at,last_opened) VALUES ('p1','P','/tmp/p','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
+         INSERT INTO workspaces (id,project_id,name,branch,worktree_path,created_at,last_active)
+         VALUES ('w1','p1','W','main','{}','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');",
+        dir.path().display()
+    );
+    db.conn_ref().execute_batch(&rows).unwrap();
+    let pipeline = db.insert_pipeline("Snapshot", "d", false).unwrap();
+    db.insert_pipeline_stage(&pipeline, 0, "implement", "m", "cli", false, None, 0, None, 25).unwrap();
+    let id = db.create_run("w1", &pipeline, "t", None, None, &[]).unwrap();
+    let (run, stage) = (db.get_run(&id).unwrap().expect("the run"), db.list_run_stages(&id).unwrap()[0].id.clone());
+    let orch = crate::orchestrator::Orchestrator::new(std::sync::Arc::new(parking_lot::Mutex::new(db)), std::sync::Arc::new(Null));
+    let since = |continues: bool| orch.worktree_since_park(&run, &stage, continues);
+
+    assert_eq!(since(true), None, "a folder git can't snapshot reads as before");
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "t"]);
+    git(&["config", "user.email", "t@example.com"]);
+    write("one");
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "init"]);
+    write("two");
+    orch.keep_parked_snapshot(&run, &stage);
+    git(&["commit", "-qam", "the same files"]);
+    assert_eq!(since(true), None, "nothing changed");
+    assert_eq!(since(true), Some("unknown"), "it is used once");
+    orch.keep_parked_snapshot(&run, &stage);
+    write("three");
+    assert_eq!(since(true), Some("changed"));
+    // A fresh start whose attempt kept none (the app quit).
+    orch.keep_parked_snapshot(&run, &stage);
+    assert_eq!(since(false), None);
+    write("four");
+    assert_eq!(since(true), Some("unknown"));
 }
 
 #[test]

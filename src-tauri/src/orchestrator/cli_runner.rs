@@ -4398,19 +4398,20 @@ fn codex_command_entry(command: &Value, id: &str, scope: &crate::orchestrator::e
     entry
 }
 
-/// Its `tool_result` entry. `exitOk` only when Codex gave the exit code: a
-/// command with none, or one it declined, has no result to read.
+/// Its `tool_result` entry, with how it ended (`evidence::note_exit`) only
+/// when Codex gave the exit code: a command with none, or one it declined,
+/// has no result to read.
 fn codex_result_entry(command: &Value, id: &str, output: &str) -> Value {
     let status = command.get("status").and_then(Value::as_str).unwrap_or("");
     let stopped = matches!(status, "failed" | "declined");
-    let exit = command.get("exit_code").and_then(Value::as_i64).map(|c| c == 0);
-    let ok = exit.unwrap_or(true) && !stopped;
+    let exit = command.get("exit_code").and_then(Value::as_i64);
+    let ok = exit.unwrap_or(0) == 0 && !stopped;
     let mut entry = serde_json::json!({ "kind": "tool_result", "ok": ok, "detail": crate::orchestrator::live::summarize(output) });
     match exit {
         _ if status == "declined" => entry["refused"] = serde_json::json!(true),
         // Exit 0 and a failed status say two things.
-        Some(true) if stopped => {}
-        Some(exit) => entry["exitOk"] = serde_json::json!(exit),
+        Some(0) if stopped => {}
+        Some(code) => crate::orchestrator::evidence::note_exit(&mut entry, code),
         None => {}
     }
     if let Some(id) = command.get(id).and_then(Value::as_str) {
