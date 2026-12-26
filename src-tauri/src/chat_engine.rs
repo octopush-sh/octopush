@@ -3814,8 +3814,6 @@ fn sandboxed_write(roots: &[String], full: &Path, content: &str, path: &str) -> 
         "octopush-write".to_string(),
         full.to_string_lossy().into_owned(),
     ];
-    // What the profile leaves out (`left_out`) isn't said here: this write
-    // needs the mission's own roots only, which the guard never leaves out.
     let prepared =
         match crate::orchestrator::sandbox::prepare(roots, None, std::ffi::OsStr::new(crate::talk_shell::TALK_BASH), &args) {
             Ok(p) => p,
@@ -4103,21 +4101,6 @@ fn with_read_only_note(mut out: String, ok: bool, sandbox_roots: Option<&[String
             out.push('\n');
         }
         out.push_str(READ_ONLY_NOTE);
-    }
-    out
-}
-
-/// `out` with the places left out of the command's sandbox (`left_out`,
-/// `sandbox::left_out_note`, #1900): a command has no launch line to name
-/// them, so one that failed, or whose output says something wasn't
-/// permitted, does. One that worked wasn't stopped by them, and says nothing.
-fn with_left_out_note(mut out: String, ok: bool, left_out: &[String]) -> String {
-    let Some(note) = crate::orchestrator::sandbox::left_out_note(left_out) else { return out };
-    if !ok || out.to_ascii_lowercase().contains("not permitted") {
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push_str(&note);
     }
     out
 }
@@ -4547,7 +4530,6 @@ fn run_command_kept(
     // opened from the Dock has launchd's minimal PATH, where Homebrew,
     // nvm and similar tools aren't found.
     let path = crate::orchestrator::cli_runner::resolved_cli_path();
-    let mut left_out: Vec<String> = Vec::new();
     let mut command = if let Some(roots) = sandbox_roots {
         let scope = workspace_path.to_string_lossy();
         match crate::orchestrator::sandbox::prepare(
@@ -4557,7 +4539,6 @@ fn run_command_kept(
             &["-c".to_string(), cmd.to_string()],
         ) {
             Ok(p) => {
-                left_out = p.left_out;
                 let mut c = std::process::Command::new(&p.program);
                 c.args(&p.args);
                 // Redirect build-tool caches into the workspace's own
@@ -4590,7 +4571,10 @@ fn run_command_kept(
     }
     command.current_dir(workspace_path);
     let (out, ok) = wait_command_bounded(command, timeout_secs, cancel);
-    (with_left_out_note(with_read_only_note(out, ok, sandbox_roots), ok, &left_out), ok)
+    let out = with_read_only_note(out, ok, sandbox_roots);
+    // No launch line names what its sandbox leaves out (#1900).
+    let out = if sandbox_roots.is_some() { crate::orchestrator::sandbox::note_left_out(out, ok) } else { out };
+    (out, ok)
 }
 
 /// Execute a built-in workspace tool. When `sandbox_roots` is `Some`, the
@@ -9739,22 +9723,11 @@ mod tests {
     const DEEP: Option<&str> = Some("max");
 
     #[test]
-    fn a_command_that_fails_names_what_its_sandbox_leaves_out() {
-        // #1900: a command has no launch line to say it.
-        let left_out = ["/u/tmp holds a Git folder; move it".to_string()];
-        let note = crate::orchestrator::sandbox::left_out_note(&left_out).unwrap();
-        let with = |out: &str, ok: bool| with_left_out_note(out.to_string(), ok, &left_out);
-        assert_eq!(with("mktemp: failed", false), format!("mktemp: failed\n{note}"));
-        assert_eq!(with("", false), note);
-        // One that went on past a refused write says so too, in any words.
-        assert_eq!(with("EPERM: operation not permitted\n", true), format!("EPERM: operation not permitted\n{note}"));
-        // One that worked wasn't stopped by it; nothing left out, nothing said.
-        assert_eq!(with("done", true), "done");
-        assert_eq!(with_left_out_note("mktemp: failed".into(), false, &[]), "mktemp: failed");
-        // `run_command` passes its profile's on.
+    fn only_a_sandboxed_command_says_what_its_sandbox_leaves_out() {
+        // #1900. No sandbox runs off macOS, so this reads the code.
         let run = include_str!("chat_engine.rs").split("fn run_command_kept(").nth(1).unwrap();
         let run = &run[..run.find("\n}\n").unwrap()];
-        assert!(run.contains("left_out = p.left_out;") && run.contains("(with_left_out_note(with_read_only_note(out, ok, sandbox_roots), ok, &left_out), ok)"));
+        assert!(run.contains("if sandbox_roots.is_some() { crate::orchestrator::sandbox::note_left_out(out, ok) } else { out }"));
     }
 
     #[test]

@@ -211,8 +211,7 @@ pub const COMMAND_KEEP_BYTES: usize = 4_000_000;
 
 /// Room within [`COMMAND_KEEP_BYTES`] for what a capture adds after its
 /// cut: the gap marker, the exit code, and the not-found, read-only,
-/// left-out and isolated-shell notes. Each of them is a short line, or a few
-/// (`sandbox::left_out_note`).
+/// left-out and isolated-shell notes. Each of them is a short line.
 pub const COMMAND_NOTE_ROOM: usize = 8_000;
 
 /// Most of one `run_command` output a capture keeps before its notes, so
