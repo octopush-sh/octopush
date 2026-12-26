@@ -17,6 +17,7 @@
 //! | `Total cost:` PTY tail | `token_engine::scan_pty_output` (via `agent_adapter`) |
 //! | `SKILL.md` / `.claude/agents/*.md` frontmatter (incl. `effort:`, and the 64 KB a project's may be) | `skills`, `skills::agents`, `repo_hooks::read` |
 //! | skill shell commands (`` !`…` ``, ```` ```! ````) and `disableSkillShellExecution` | `repo_hooks::parse_skill_shell`, `cli_runner::disable_skill_shell` |
+//! | user settings `disableAllHooks` / `disableSkillShellExecution` over a project's (2.1.353), and the same keys in a stage's `--settings` | `repo_hooks::UserSwitches`, `cli_runner::pin_off`, `ship_guard::guard_args` |
 //! | `worktree.baseRef` in a stage's `--settings` (subagent worktrees) | `cli_runner::CLAUDE_STAGE_SETTINGS`, `cli_runner::CLAUDE_SANDBOXED_STAGE_SETTINGS` |
 //! | `claude mcp add octopush …` argv | `mcp_setup` |
 //! | `Notification` / `Stop` / `StopFailure` / `Interrupt` hook stdin payloads | `agent_adapter::parse_hook_event`, `claude_hooks::record_hook` |
@@ -3513,6 +3514,10 @@ fn the_refusal_is_read_in_the_ways_it_can_be_worded_and_in_nothing_else() {
         "Stopped before continuing another account's session.",
         "Stopped before continuing another account's or API key's session.",
         "Can't continue another account or API key's session.",
+        // Neither switch named (#1918).
+        "This session was started with an API key.",
+        "Error: this session was started with an API key, so it can't be resumed here",
+        "this session was started with an API key",
     ] {
         assert!(account_switch_refused_text(refusal), "{refusal}");
     }
@@ -3527,14 +3532,20 @@ fn the_refusal_is_read_in_the_ways_it_can_be_worded_and_in_nothing_else() {
         "Start a session with another account.",
         "The test covers another account's sessions.",
         "--allow-account-switching is not an option",
+        "This session was started with an API key that is no longer valid.",
+        "This session was started with an API key helper.",
+        "A new session was started with an API key.",
+        "This session will be started with an API key.",
+        "This session was started with an API keyring entry.",
     ] {
         assert!(!account_switch_refused_text(other), "{other}");
     }
 }
 
 /// One resumed stage through the real `CliRunner`, on a stand-in `claude`
-/// that prints `stdout` and `stderr` and exits 1: what the stage ended as,
-/// and the argv the CLI got (one entry per line of it).
+/// that prints `stdout` and `stderr` and exits 1, in a run that keeps hooks
+/// and skill shell commands off (#1822): what the stage ended as, and the
+/// argv the CLI got (one entry per line of it).
 fn resume_on_a_failing_claude(
     allow_account_switch: bool,
     stdout: &str,
@@ -3607,6 +3618,7 @@ fn resume_on_a_failing_claude(
         peers: Vec::new(),
         quiet_claude_code: false,
         skill_shell_off: false,
+        pinned_off: crate::repo_hooks::UserOff { hooks: true, skill_shells: true },
         mcp: None,
         ships_nothing: false,
         first_build: None,
@@ -3637,6 +3649,8 @@ fn a_stage_meets_the_refusal_and_continues_only_with_the_flag() {
         assert_eq!(out.status, StageStatus::Failed);
         assert!(argv.iter().any(|a| a == "--resume"), "{argv:?}");
         assert_eq!(flags(&argv), 0, "never on its own: {argv:?}");
+        let settings: Value = argv.iter().find_map(|a| serde_json::from_str(a).ok().filter(Value::is_object)).expect("--settings");
+        assert_eq!((&settings["disableAllHooks"], &settings["disableSkillShellExecution"]), (&Value::Bool(true), &Value::Bool(true)), "what its run keeps off");
         let err = out.error.unwrap();
         assert!(is_account_switch_refused(&err), "{err}");
     }
@@ -5076,6 +5090,53 @@ fn pre_tool_use_guard_matches_its_fixtures() {
     let settings: Value = serde_json::from_str(&args[at + 1]).expect("--settings is JSON");
     assert_eq!(settings, rec.json("hooks/stage-settings.json"), "[{}]", rec.label("hooks/stage-settings.json"));
     assert_eq!(settings["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"], "block");
+}
+
+const USER_HOOKS_OFF_REL: &str = "settings/user-hooks-off.json";
+
+/// Claude Code 2.1.353 (#1822; synthetic, see its README): the user's
+/// `disableAllHooks` and `disableSkillShellExecution` win over a project's
+/// settings. A run that begins under them keeps both off in every stage's own
+/// `--settings`, fresh and resumed; a ship-nothing stage's guard turns hooks
+/// on over that, so its repo hooks count as running.
+#[test]
+fn a_run_keeps_off_what_the_users_settings_had_off_on_2_1_353() {
+    use crate::orchestrator::cli_runner::pin_off;
+    use crate::repo_hooks::{UserOff, UserSwitches, USER_SWITCHES_FLOOR};
+    let rec = synthesized(USER_SWITCHES_FLOOR);
+    let fx = rec.label(USER_HOOKS_OFF_REL);
+    let on = |version: &str| UserSwitches {
+        version: Some(version.into()),
+        user: Some(rec.json(USER_HOOKS_OFF_REL)),
+        managed: Some(Vec::new()),
+        path: None,
+    };
+    let off = on(rec.version.as_str()).off(None);
+    assert_eq!(off, UserOff { hooks: true, skill_shells: true }, "[{fx}]");
+    assert_eq!(on("2.1.351").off(None), UserOff::default(), "[{fx}] before 2.1.353 the project's file wins");
+    let settings = |args: &[String]| -> Value {
+        let at = args.iter().position(|a| a == "--settings").expect("--settings");
+        serde_json::from_str(&args[at + 1]).expect("--settings is JSON")
+    };
+    for mut args in [build_cli_args("claude-sonnet-5-5", "sys", 10, false), build_cli_args_resume("claude-sonnet-5-5", "sess", 10, false)] {
+        let before = args.clone();
+        assert!(pin_off(CliDialect::Claude, UserOff::default(), &mut args) && args == before, "nothing was off");
+        assert!(pin_off(CliDialect::Codex, off, &mut args) && args == before, "Codex loads neither");
+        assert!(pin_off(CliDialect::Claude, UserOff { hooks: true, skill_shells: false }, &mut args));
+        assert_eq!((&settings(&args)["disableAllHooks"], settings(&args).get("disableSkillShellExecution")), (&Value::Bool(true), None));
+        assert!(pin_off(CliDialect::Claude, off, &mut args));
+        assert_eq!(settings(&args)["disableSkillShellExecution"], true);
+        assert_eq!(settings(&args)["worktree"], serde_json::json!({ "baseRef": "head" }), "what was there stays");
+        // The guard needs its hook, whatever the run keeps off.
+        let command = crate::ship_guard::hook_command(Path::new("/Applications/Octopush.app/Contents/MacOS/octopush-mcp"));
+        assert!(crate::ship_guard::guard_args(&command, &mut args));
+        assert_eq!(settings(&args)["disableAllHooks"], false);
+        assert_eq!(settings(&args)["disableSkillShellExecution"], true);
+    }
+    assert_eq!(off.when_shipping_nothing(true), UserOff { hooks: false, skill_shells: true }, "so its repo hooks run there");
+    // An argv that can't take it says so: the stage doesn't start.
+    assert!(!pin_off(CliDialect::Claude, off, &mut ["-p".to_string()]));
+    assert!(!pin_off(CliDialect::Claude, off, &mut ["--settings".to_string(), "/tmp/settings.json".to_string()]));
 }
 
 // ─── Subagent worktrees: `worktree.baseRef` (#1668) ──────────────────────

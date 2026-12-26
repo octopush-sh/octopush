@@ -165,6 +165,72 @@ pub(crate) fn refuse_in_ship_nothing(db: &Mutex<Db>, run_id: &str) -> AppResult<
     Ok(())
 }
 
+/// What the error of a stage [`refuse_what_came_back`] stops ends with, on a
+/// line of its own: the run view offers "Run with these" beside it
+/// (`stageHalt.ts`).
+pub const REPO_HOOKS_ON: &str = "(halt: repo_hooks_on)";
+
+/// Whether a stage error is such a stop: no retry or stronger model lifts it.
+pub fn is_repo_hooks_on(error: &str) -> bool {
+    error.lines().any(|l| l == REPO_HOOKS_ON)
+}
+
+/// A Claude Code stage of a run that began with repo hooks or skill shell
+/// commands off by the user's own settings (`pinned`, #1822) stops where its
+/// `--settings` can't keep them off any more, unless the user has approved
+/// all that runs there by now: a mission that ships nothing turns hooks on
+/// for its guard, and a managed setting outranks `--settings`. Nobody was
+/// asked about them, since the run said they wouldn't run. Config that can't
+/// be read in full stops it too. The reason, or `None` when it can start.
+pub(crate) async fn refuse_what_came_back(
+    db: &Mutex<Db>,
+    switches: &crate::repo_hooks::SwitchSource,
+    run: &crate::db::RunRow,
+    pinned: crate::repo_hooks::UserOff,
+    ships_nothing: bool,
+    workspace: &std::path::Path,
+) -> AppResult<Option<String>> {
+    if !pinned.any() {
+        return Ok(None);
+    }
+    let held = pinned.held(ships_nothing, switches.managed().await.as_deref());
+    if held == pinned {
+        return Ok(None);
+    }
+    let (hooks_back, shells_back) = (pinned.hooks && !held.hooks, pinned.skill_shells && !held.skill_shells);
+    let stop = |what: &str, then: &str| {
+        let why = if ships_nothing && hooks_back && !shells_back {
+            "This mission ships nothing now, which turns hooks on."
+        } else {
+            "A managed Claude Code policy on this Mac decides about them now, or can't be read."
+        };
+        Some(format!(
+            "This run began with the repo's {what} off, as your own Claude Code settings had them, so you weren't asked \
+             about them. {why} {then}\n{REPO_HOOKS_ON}"
+        ))
+    };
+    let checkout = workspace.to_path_buf();
+    let read = crate::repo_hooks::bounded(crate::repo_hooks::READ_BOUND, move || crate::repo_hooks::read_strict(&checkout)).await;
+    let hooks = match read {
+        Ok(None) => return Ok(None),
+        Ok(Some(hooks)) => hooks.turned_off(held),
+        Err(why) => return Ok(stop("hooks", &format!("Octopush can't read them to ask you: {why}."))),
+    };
+    let what = match (hooks_back && !hooks.hooks.is_empty(), shells_back && !hooks.skill_shells.is_empty()) {
+        (false, false) => return Ok(None),
+        (true, false) => "hooks",
+        (false, true) => "skill shell commands",
+        (true, true) => "hooks and skill shell commands",
+    };
+    let db = db.lock();
+    let project = db.get_workspace(&run.workspace_id)?.map(|ws| ws.project_id);
+    let approved = match project {
+        Some(id) => db.repo_hooks_ack(&id, &hooks)?.acknowledged,
+        None => false,
+    };
+    Ok(if approved { None } else { stop(what, "Approve them, then re-run the stage.") })
+}
+
 /// An edit that gives stage `stage_id` of run `run_id` the model
 /// `agent_model` (the director's hot edit, a re-run's patch) is refused in a
 /// mission that ships nothing when the stage then couldn't run there

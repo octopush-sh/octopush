@@ -49,7 +49,14 @@ change", "tests cover it") is a claim to verify in the code, never evidence.
    `tests/backup-roundtrip.test.ts` must be explained in the PR text; an unexplained or loosening
    change is `changes`.
 5. **Human-only areas (VISION.md §2).** Nothing in `lib/identidad.ts`, `lib/auth.ts`,
-   `lib/api.ts`, `scripts/tokens.py`, `useToken` in `lib/store.ts`, `data/`, `.github/`,
+   `lib/api.ts`, `lib/person-tokens.ts`, `lib/unknown-route.ts`, `lib/github-app.ts`,
+   `lib/github-app-*.ts`, `app/api/personas/tokens/`, `app/api/[...path]/`,
+   `lib/github-user-access.ts`, `lib/github-webhook.ts`, `lib/link-authorization.ts`,
+   `lib/link-return.ts`, `lib/link-creation.ts`, `lib/link-changes.ts`, `lib/link-request.ts`,
+   `lib/link-reconcile.ts`, `lib/oauth/`, `components/Consent.tsx`, `app/api/oauth/`,
+   `app/oauth/authorize/`, `app/api/github/`, `app/github/callback/`,
+   `app/api/proyectos/[id]/links/`, `scripts/tokens.py`,
+   `useToken` in `lib/store.ts`, `data/`, `.github/`,
    `next.config.*`, `vercel.json`, `.vercel/`, `.npmrc`, `.env*`, `package.json`,
    `package-lock.json`, `tsconfig*.json`, `vitest.config.*`, `postcss.config.*`, a root `proxy.ts`,
    `middleware.ts` or `instrumentation*.ts`, `.gitmodules`, `CLAUDE.md`, `AGENTS.md`, `VISION.md`;

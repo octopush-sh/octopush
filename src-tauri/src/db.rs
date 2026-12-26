@@ -1184,6 +1184,12 @@ impl Db {
         // runs on its own, NULL otherwise. Older rows read NULL, which is
         // how every run behaved before this column.
         add_column_if_missing(&self.conn, "ALTER TABLE runs ADD COLUMN posture TEXT")?;
+        // What the user's own Claude Code settings had off when the run began
+        // (#1822): 1 = every Claude Code stage of it keeps the hooks (or the
+        // skill shell commands) off itself. Older rows read 0, which is how
+        // every run behaved before these columns.
+        add_column_if_missing(&self.conn, "ALTER TABLE runs ADD COLUMN hooks_pinned_off INTEGER NOT NULL DEFAULT 0")?;
+        add_column_if_missing(&self.conn, "ALTER TABLE runs ADD COLUMN skill_shells_pinned_off INTEGER NOT NULL DEFAULT 0")?;
         add_column_if_missing(&self.conn, "ALTER TABLE chat_threads ADD COLUMN mission_id TEXT")?;
         add_column_if_missing(&self.conn, "ALTER TABLE terminals ADD COLUMN mission_id TEXT")?;
         // One-shot re-parenting: every existing workspace becomes a 'build'
@@ -2170,6 +2176,14 @@ impl Db {
             )
             .optional()
             .map_err(Into::into)
+    }
+
+    /// The live workspaces (not archived) whose worktree is `path`, by id: a
+    /// folder can carry an archived one's row beside its own.
+    pub fn live_workspaces_at(&self, path: &str) -> AppResult<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT id FROM workspaces WHERE worktree_path = ?1 AND status != 'archived'")?;
+        let rows = stmt.query_map(params![path], |r| r.get(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     /// The first port of workspace `id`'s block (#1219), allocating the lowest
@@ -5380,15 +5394,17 @@ impl Db {
         Ok(())
     }
 
-    /// Whether the user approved the version `hash` of a project's repo
-    /// hooks, and, when not, whether they approved another one.
-    pub fn repo_hooks_ack(&self, project_id: &str, hash: &str) -> AppResult<RepoHooksAck> {
-        let (this, any): (i64, i64) = self.conn.query_row(
-            "SELECT COALESCE(SUM(hash = ?2), 0), COUNT(*) FROM repo_hook_acks WHERE project_id = ?1",
-            params![project_id, hash],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        Ok(RepoHooksAck { acknowledged: this > 0, changed_since_ack: this == 0 && any > 0 })
+    /// Whether the user approved everything `hooks` runs in a project: this
+    /// version, or it without what their own Claude Code settings turn off
+    /// (#1822, [`crate::repo_hooks::RepoHooks::covering_hashes`]); and, when
+    /// not, whether they approved another version. One approved without what
+    /// runs again is this version, not another: it is asked about in full.
+    pub fn repo_hooks_ack(&self, project_id: &str, hooks: &crate::repo_hooks::RepoHooks) -> AppResult<RepoHooksAck> {
+        let mut stmt = self.conn.prepare("SELECT hash FROM repo_hook_acks WHERE project_id = ?1")?;
+        let approved = stmt.query_map(params![project_id], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
+        let any_of = |hashes: Vec<&str>| hashes.iter().any(|h| approved.iter().any(|a| a == h));
+        let acknowledged = any_of(hooks.covering_hashes());
+        Ok(RepoHooksAck { acknowledged, changed_since_ack: !approved.is_empty() && !any_of(hooks.version_hashes()) })
     }
 
     /// Record the repo hooks a Routine's fire skipped on (#1620), replacing
@@ -7764,6 +7780,30 @@ impl Db {
             .flatten())
     }
 
+    /// Record what the user's own Claude Code settings had off when run
+    /// `run_id` began (#1822), so each of its Claude Code stages keeps it off
+    /// itself (`cli_runner::pin_off`). It only ever adds: a run told once that
+    /// its hooks won't run keeps them off to its end.
+    pub fn pin_run_off(&self, run_id: &str, off: crate::repo_hooks::UserOff) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE runs SET hooks_pinned_off = MAX(hooks_pinned_off, ?2),
+                             skill_shells_pinned_off = MAX(skill_shells_pinned_off, ?3) WHERE id = ?1",
+            params![run_id, off.hooks, off.skill_shells],
+        )?;
+        Ok(())
+    }
+
+    /// What [`Self::pin_run_off`] recorded; nothing for an older run.
+    pub fn run_pinned_off(&self, run_id: &str) -> AppResult<crate::repo_hooks::UserOff> {
+        Ok(self
+            .conn
+            .query_row("SELECT hooks_pinned_off, skill_shells_pinned_off FROM runs WHERE id = ?1", params![run_id], |r| {
+                Ok(crate::repo_hooks::UserOff { hooks: r.get(0)?, skill_shells: r.get(1)? })
+            })
+            .optional()?
+            .unwrap_or_default())
+    }
+
     /// End the run's posture for good (#1318): it is cleared and nothing
     /// sets it again. `true` when it was set.
     pub fn end_run_posture(&self, run_id: &str) -> AppResult<bool> {
@@ -8511,7 +8551,7 @@ impl Db {
                     max_iterations, parents, tools, custom_name, instructions,
                     session_id, resume_pending, baseline_commit, effort, blocked_questions,
                     escalate_model, escalate_effort, escalated, blocked_transcript, secret_hold,
-                    parallel_safe, co_writers, held_same_files
+                    parallel_safe, co_writers, held_same_files, resume_feedback
              FROM run_stages WHERE run_id = ?1 ORDER BY position",
         )?;
         let rows = stmt.query_map(params![run_id], |r| {
@@ -8558,6 +8598,7 @@ impl Db {
                 parallel_safe: r.get(36)?,
                 co_writers: parse_co_writers(co_writers),
                 held_same_files: r.get(38)?,
+                resume_feedback: r.get(39)?,
             }))
         })?;
         let (recorded, mut stages): (Vec<bool>, Vec<RunStageRow>) = rows.collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
@@ -10561,6 +10602,17 @@ impl Db {
         Ok(())
     }
 
+    /// Forget the budget baseline and context reading kept for a resume
+    /// (`resume_prior_cost_usd`, `resume_context_tokens`): the stage starts
+    /// without its session.
+    pub fn forget_stage_resume_baseline(&self, stage_id: &str) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE run_stages SET resume_prior_cost_usd = 0, resume_context_tokens = NULL WHERE id = ?1",
+            params![stage_id],
+        )?;
+        Ok(())
+    }
+
     pub fn get_stage_resume_context(&self, stage_id: &str) -> AppResult<Option<u64>> {
         let tokens: Option<i64> = self
             .conn
@@ -12362,6 +12414,10 @@ pub struct RunStageRow {
     /// An Action stage that waits, not started, for the director to see files
     /// that two stages changed side by side (#1944).
     pub held_same_files: bool,
+    /// The notes a Resume left out of the prompt because the session already
+    /// had them (`Db::set_stage_resume_feedback`). A Re-run starts without
+    /// the session, so it offers them with `feedback` (#1918).
+    pub resume_feedback: Option<String>,
 }
 
 /// Serialize a stored JSON string as its parsed value (or `null`) so a

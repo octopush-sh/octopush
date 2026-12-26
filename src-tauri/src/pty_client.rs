@@ -1419,20 +1419,70 @@ mod tests {
         }
     }
 
+    /// A daemon in a `HOME` of its own. Dropped, even by an assertion that
+    /// fails, it stops the daemon it started and the one a heal respawned
+    /// in its place, so no server outlives its test (#2075).
+    struct Daemon {
+        child: std::process::Child,
+        base: PathBuf,
+        sock: PathBuf,
+        tmp: TempDir,
+    }
+
+    impl Daemon {
+        fn home(&self) -> &std::path::Path {
+            self.tmp.path()
+        }
+    }
+
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            self.child.kill().ok();
+            self.child.wait().ok();
+            // A heal starts its daemon detached and writes its pid here.
+            let respawned = fs::read_to_string(self.base.join("pty-server.pid")).ok().and_then(|p| p.trim().parse::<i32>().ok());
+            if let Some(pid) = respawned.filter(|&pid| u32::try_from(pid).ok() != Some(self.child.id())) {
+                // SAFETY: a plain signal to a pid; nothing is dereferenced.
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                }
+            }
+        }
+    }
+
+    fn boot() -> Daemon {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().join(".octopush");
+        fs::create_dir_all(&base).unwrap();
+        let sock = base.join("pty-server.sock");
+        let child = start_daemon_process(tmp.path());
+        let d = Daemon { child, base, sock, tmp };
+        assert!(wait_for_socket(&d.sock, Duration::from_secs(5)), "daemon socket did not appear");
+        d
+    }
+
+    /// A test that fails leaves no daemon running (#2075).
+    #[test]
+    #[serial]
+    fn a_failed_test_leaves_no_daemon_running() {
+        let pid = std::cell::Cell::new(0);
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let d = boot();
+            pid.set(d.child.id());
+            panic!("a forced failure");
+        }));
+        assert!(failed.is_err());
+        let pid = i32::try_from(pid.get()).unwrap();
+        assert!(pid > 0);
+        // SAFETY: signal 0 only checks that the process exists.
+        assert!(unsafe { libc::kill(pid, 0) } != 0, "the daemon outlived its test");
+    }
+
     #[test]
     #[serial]
     fn client_spawn_write_exit_flow() {
-        let tmp = TempDir::new().unwrap();
-        let home = tmp.path();
-        let base = home.join(".octopush");
-        fs::create_dir_all(&base).unwrap();
-        let sock_path = base.join("pty-server.sock");
-
-        let mut daemon = start_daemon_process(home);
-        assert!(
-            wait_for_socket(&sock_path, Duration::from_secs(5)),
-            "daemon socket did not appear"
-        );
+        let d = boot();
+        let sock_path = &d.sock;
 
         let client = DaemonClient::connect_to(sock_path.to_str().unwrap()).unwrap();
 
@@ -1483,7 +1533,6 @@ mod tests {
             }
         }
 
-        daemon.kill().ok();
         assert!(found_hi, "expected 'hi' in PTY output");
         assert!(found_exit, "expected exit event after shell exits");
     }
@@ -1568,17 +1617,8 @@ mod tests {
     #[test]
     #[serial]
     fn daemon_reports_the_foreground_job() {
-        let tmp = TempDir::new().unwrap();
-        let home = tmp.path();
-        let base = home.join(".octopush");
-        fs::create_dir_all(&base).unwrap();
-        let sock_path = base.join("pty-server.sock");
-
-        let mut daemon = start_daemon_process(home);
-        assert!(
-            wait_for_socket(&sock_path, Duration::from_secs(5)),
-            "daemon socket did not appear"
-        );
+        let d = boot();
+        let sock_path = &d.sock;
         let client = DaemonClient::connect_to(sock_path.to_str().unwrap()).unwrap();
         let features = client.daemon_features().expect("version");
         assert!(features.iter().any(|f| f == FEATURE_FOREGROUND_JOB), "features: {features:?}");
@@ -1622,27 +1662,17 @@ mod tests {
         assert!(!back.shell, "the nested shell is not the session's shell: {back:?}");
         client.write("tc-job", b"exit\n").expect("write");
         assert!(next_job(&|j| j.shell, 8).is_some(), "expected the session's shell back");
-        daemon.kill().ok();
     }
 
     #[test]
     #[serial]
     fn client_self_heals_after_daemon_death() {
-        let tmp = TempDir::new().unwrap();
-        let home = tmp.path();
+        let mut d = boot();
         // Point THIS process's $HOME at the temp dir so the self-heal's
         // `ensure_daemon_running()` targets the temp socket — not the real
         // `~/.octopush` daemon on the dev machine.
-        std::env::set_var("HOME", home);
-        let base = home.join(".octopush");
-        fs::create_dir_all(&base).unwrap();
-        let sock_path = base.join("pty-server.sock");
-
-        let mut daemon = start_daemon_process(home);
-        assert!(
-            wait_for_socket(&sock_path, Duration::from_secs(5)),
-            "daemon socket did not appear"
-        );
+        std::env::set_var("HOME", d.home());
+        let sock_path = d.sock.clone();
 
         let client = DaemonClient::connect_to(sock_path.to_str().unwrap()).unwrap();
 
@@ -1650,8 +1680,8 @@ mod tests {
         assert!(client.list_terminals().expect("list before kill").is_empty());
 
         // Kill the daemon + clear its socket → the client's connection breaks.
-        daemon.kill().ok();
-        let _ = daemon.wait();
+        d.child.kill().ok();
+        let _ = d.child.wait();
         fs::remove_file(&sock_path).ok();
         // Let the reader thread notice EOF and mark the connection broken.
         std::thread::sleep(Duration::from_millis(200));
@@ -1664,15 +1694,7 @@ mod tests {
             "expected the client to self-heal after daemon death, got {healed:?}"
         );
         assert!(healed.unwrap().is_empty());
-
-        // Clean up the daemon the heal respawned (detached → kill via pid file).
-        if let Ok(pid_str) = fs::read_to_string(base.join("pty-server.pid")) {
-            if let Ok(pid) = pid_str.trim().parse::<i32>() {
-                unsafe {
-                    libc::kill(pid, libc::SIGTERM);
-                }
-            }
-        }
+        // `d` stops the daemon the heal respawned (detached → via its pid file).
     }
 
     /// Waits until the client's reader has seen its connection end.
@@ -1692,19 +1714,10 @@ mod tests {
     #[test]
     #[serial]
     fn reconnect_reattaches_open_panes() {
-        let tmp = TempDir::new().unwrap();
-        let home = tmp.path();
+        let d = boot();
         // The reconnect's `ensure_daemon_running()` must find this daemon.
-        std::env::set_var("HOME", home);
-        let base = home.join(".octopush");
-        fs::create_dir_all(&base).unwrap();
-        let sock_path = base.join("pty-server.sock");
-
-        let mut daemon = start_daemon_process(home);
-        assert!(
-            wait_for_socket(&sock_path, Duration::from_secs(5)),
-            "daemon socket did not appear"
-        );
+        std::env::set_var("HOME", d.home());
+        let sock_path = &d.sock;
         let client = DaemonClient::connect_to(sock_path.to_str().unwrap()).unwrap();
 
         let env = HashMap::new();
@@ -1738,7 +1751,6 @@ mod tests {
 
         client.kill("tc-heal", "KILL").ok();
         client.kill("tc-heal-2", "KILL").ok();
-        daemon.kill().ok();
 
         assert!(after.contains("AFTER_5"), "the pane stopped updating after the reconnect: {after:?}");
         assert!(!after.contains("BEFORE_2"), "the re-attach replayed history the pane already shows: {after:?}");
@@ -1785,18 +1797,9 @@ mod tests {
     #[test]
     #[serial]
     fn reconnect_after_more_than_the_ring_holds_replays_no_disk_history() {
-        let tmp = TempDir::new().unwrap();
-        let home = tmp.path();
-        std::env::set_var("HOME", home);
-        let base = home.join(".octopush");
-        fs::create_dir_all(&base).unwrap();
-        let sock_path = base.join("pty-server.sock");
-
-        let mut daemon = start_daemon_process(home);
-        assert!(
-            wait_for_socket(&sock_path, Duration::from_secs(5)),
-            "daemon socket did not appear"
-        );
+        let d = boot();
+        std::env::set_var("HOME", d.home());
+        let sock_path = &d.sock;
         let client = DaemonClient::connect_to(sock_path.to_str().unwrap()).unwrap();
 
         let env = HashMap::new();
@@ -1837,7 +1840,6 @@ mod tests {
         }
 
         client.kill("tc-gap", "KILL").ok();
-        daemon.kill().ok();
 
         let reattaching = got.iter().position(|e| matches!(e, TermEvent::Reattaching { .. }));
         let done = got.iter().position(|e| matches!(e, TermEvent::ReplayDone { .. }));
@@ -1859,18 +1861,9 @@ mod tests {
     #[test]
     #[serial]
     fn an_attach_that_heals_the_connection_gets_its_history_once() {
-        let tmp = TempDir::new().unwrap();
-        let home = tmp.path();
-        std::env::set_var("HOME", home);
-        let base = home.join(".octopush");
-        fs::create_dir_all(&base).unwrap();
-        let sock_path = base.join("pty-server.sock");
-
-        let mut daemon = start_daemon_process(home);
-        assert!(
-            wait_for_socket(&sock_path, Duration::from_secs(5)),
-            "daemon socket did not appear"
-        );
+        let d = boot();
+        std::env::set_var("HOME", d.home());
+        let sock_path = &d.sock;
         let client = DaemonClient::connect_to(sock_path.to_str().unwrap()).unwrap();
 
         let env = HashMap::new();
@@ -1903,7 +1896,6 @@ mod tests {
         }
 
         client.kill("tc-reopen", "KILL").ok();
-        daemon.kill().ok();
 
         assert!(
             !got.iter().any(|e| matches!(e, TermEvent::Reattaching { .. })),
@@ -1932,18 +1924,9 @@ mod tests {
     #[test]
     #[serial]
     fn reconnect_to_a_new_daemon_ends_lost_panes() {
-        let tmp = TempDir::new().unwrap();
-        let home = tmp.path();
-        std::env::set_var("HOME", home);
-        let base = home.join(".octopush");
-        fs::create_dir_all(&base).unwrap();
-        let sock_path = base.join("pty-server.sock");
-
-        let mut daemon = start_daemon_process(home);
-        assert!(
-            wait_for_socket(&sock_path, Duration::from_secs(5)),
-            "daemon socket did not appear"
-        );
+        let mut d = boot();
+        std::env::set_var("HOME", d.home());
+        let sock_path = d.sock.clone();
         let client = DaemonClient::connect_to(sock_path.to_str().unwrap()).unwrap();
 
         let env = HashMap::new();
@@ -1951,8 +1934,8 @@ mod tests {
         let rx = client.attach("tc-lost", 0).expect("attach");
         drain(&rx);
 
-        daemon.kill().ok();
-        let _ = daemon.wait();
+        d.child.kill().ok();
+        let _ = d.child.wait();
         fs::remove_file(&sock_path).ok();
         wait_broken(&client);
 
@@ -1972,13 +1955,6 @@ mod tests {
             }
         }
 
-        if let Ok(pid_str) = fs::read_to_string(base.join("pty-server.pid")) {
-            if let Ok(pid) = pid_str.trim().parse::<i32>() {
-                unsafe {
-                    libc::kill(pid, libc::SIGTERM);
-                }
-            }
-        }
         assert!(ended, "the lost pane's subscriber never heard its terminal is gone");
     }
 
@@ -1987,18 +1963,9 @@ mod tests {
     #[test]
     #[serial]
     fn reconnect_ends_a_pane_whose_shell_exited_meanwhile() {
-        let tmp = TempDir::new().unwrap();
-        let home = tmp.path();
-        std::env::set_var("HOME", home);
-        let base = home.join(".octopush");
-        fs::create_dir_all(&base).unwrap();
-        let sock_path = base.join("pty-server.sock");
-
-        let mut daemon = start_daemon_process(home);
-        assert!(
-            wait_for_socket(&sock_path, Duration::from_secs(5)),
-            "daemon socket did not appear"
-        );
+        let d = boot();
+        std::env::set_var("HOME", d.home());
+        let sock_path = &d.sock;
         let client = DaemonClient::connect_to(sock_path.to_str().unwrap()).unwrap();
 
         let env = HashMap::new();
@@ -2041,7 +2008,6 @@ mod tests {
         }
 
         client.remove("tc-gone").ok();
-        daemon.kill().ok();
 
         assert!(exited, "the pane of a shell that exited while the connection was down never heard it");
         assert!(text.contains("LAST_7"), "the exit came before the output missed meanwhile: {text:?}");
@@ -2241,17 +2207,8 @@ mod tests {
     #[test]
     #[serial]
     fn second_attach_supersedes_first() {
-        let tmp = TempDir::new().unwrap();
-        let home = tmp.path();
-        let base = home.join(".octopush");
-        fs::create_dir_all(&base).unwrap();
-        let sock_path = base.join("pty-server.sock");
-
-        let mut daemon = start_daemon_process(home);
-        assert!(
-            wait_for_socket(&sock_path, Duration::from_secs(5)),
-            "daemon socket did not appear"
-        );
+        let d = boot();
+        let sock_path = &d.sock;
 
         let client = DaemonClient::connect_to(sock_path.to_str().unwrap()).unwrap();
 
@@ -2283,7 +2240,6 @@ mod tests {
         let got_on_rx1 = saw_data_containing(&rx1, "SUPERSEDE_MARKER", Duration::from_secs(1));
 
         client.kill("dup-test", "KILL").ok();
-        daemon.kill().ok();
 
         assert!(got_on_rx2, "expected the active subscriber to receive output");
         assert!(

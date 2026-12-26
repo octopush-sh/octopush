@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 const PIPE = { pipeline: { id: "p1", name: "Feature Factory", description: "d", isBuiltin: true, createdAt: "t" },
   stages: [
@@ -832,7 +832,7 @@ describe("PipelineSetup Claude Code version preflight", () => {
     const onBegin = vi.fn();
     render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={onBegin} executingRun={false} onEditPipeline={vi.fn()} />);
     const note = await screen.findByTestId("launcher-repo-hooks");
-    expect(repoHooksMock).toHaveBeenCalledWith("/tmp/w1");
+    expect(repoHooksMock).toHaveBeenCalledWith("/tmp/w1", "w1");
     expect(note).toHaveAttribute("data-tour", "direct-launcher-repo-hooks");
     expect(note).toHaveTextContent("This repo's own Claude Code config runs 1 hook, a status line and 1 MCP server.");
     expect(note).toHaveTextContent("PreToolUse Bash · ./scripts/guard.sh");
@@ -920,6 +920,51 @@ describe("PipelineSetup Claude Code version preflight", () => {
       expect(onBegin).toHaveBeenCalledTimes(1);
     });
 
+    it("opens a row to all of what it runs, as it is written (#1922)", async () => {
+      const script = `set -e\n${"\n".repeat(500)}./second.sh`;
+      const spaced = `npm run lint${" ".repeat(4000)}&& ./third.sh`;
+      repoHooksMock.mockResolvedValue(hooksNotice({
+        hooks: [{ event: "Stop", matcher: null, kind: "command", runs: spaced }], servers: [], skillShells: [{ skill: "s", command: script }],
+      }));
+      storeState.pipelines = [cliPipe("claude-sonnet-5-5")];
+      // jsdom lays nothing out: every folded row reads as cut.
+      const width = vi.spyOn(HTMLElement.prototype, "scrollWidth", "get").mockReturnValue(900);
+      try {
+        renderLauncher();
+        const note = await screen.findByTestId("launcher-repo-hooks");
+        const [hook, skill] = within(note).getAllByRole("listitem");
+        expect(hook.textContent).toBe(`Stop · ${spaced}`);
+        expect(skill.textContent).toBe("Runs as the skill loads · /s · set -e; ./second.sh");
+        for (const [li, whole] of [[hook, `Stop · ${spaced}`], [skill, `Runs as the skill loads · /s · ${script}`]] as const) {
+          const open = within(li).getByRole("button", { name: "Whole message" });
+          expect(open).toHaveAttribute("aria-expanded", "false");
+          fireEvent.click(open);
+          expect(open).toHaveAttribute("aria-expanded", "true");
+          expect(li.textContent).toBe(whole);
+          expect(li.querySelector("[data-open]")).toHaveClass("whitespace-pre-wrap", "break-words");
+        }
+      } finally {
+        width.mockRestore();
+      }
+    });
+
+    it("says on an amber line, over Run with these, which file to read when a row can't hold it all (#1922)", async () => {
+      const servers = [{ name: "db", runs: "npx db", cut: { file: ".mcp.json", more: 1200 } }];
+      storeState.pipelines = [cliPipe("claude-sonnet-5-5")];
+      repoHooksMock.mockResolvedValue(hooksNotice({ hooks: [], servers, acknowledged: false }));
+      const { unmount } = renderLauncher();
+      const line = await screen.findByTestId("launcher-repo-hooks-cut");
+      expect(line).toHaveTextContent("Too long to show whole here: read the rest in .mcp.json before you approve. Run with these covers all of it.");
+      expect(line).toHaveClass("text-octo-warning");
+      expect(screen.getByText("MCP db · npx db… (1200 more characters in .mcp.json)")).toBeInTheDocument();
+      const approve = screen.getByRole("button", { name: "Run with these" });
+      expect(line.compareDocumentPosition(approve) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      unmount();
+      repoHooksMock.mockResolvedValue(hooksNotice({ hooks: [], servers, acknowledged: true }));
+      renderLauncher();
+      expect(await screen.findByTestId("launcher-repo-hooks-cut")).toHaveTextContent("the rest is in .mcp.json. You approved all of it.");
+    });
+
     it("lists a link Octopush didn't read among what it asks about", async () => {
       const unread = [{ path: ".claude/skills/deploy", why: "is a link that leads outside this worktree" }];
       repoHooksMock.mockResolvedValue(hooksNotice({ hooks: [], servers: [], unread, acknowledged: false, changedSinceAck: true }));
@@ -985,6 +1030,59 @@ describe("PipelineSetup Claude Code version preflight", () => {
     expect(files).toHaveTextContent(".claude/skills/huge/SKILL.md");
     expect(files).toHaveTextContent(".claude/agents/huge.md");
     expect(screen.queryByTestId("launcher-skill-shell-off")).not.toBeInTheDocument();
+  });
+
+  it("lists the hooks the user's own settings turn off, with nothing to approve (#1822)", async () => {
+    repoHooksMock.mockResolvedValue({
+      hooks: [{ event: "Stop", matcher: null, kind: "command", runs: "./stop.sh" }],
+      servers: [],
+      skillShells: [{ skill: "deploy", command: "git status" }],
+      hash: "ab".repeat(32),
+      wontLoad: [],
+      projectId: "p1",
+      hooksOff: true,
+      skillShellsOff: true,
+      offIn: "/opt/claude/settings.json",
+    });
+    storeState.pipelines = [cliPipe("claude-sonnet-5-5")];
+    const onBegin = vi.fn();
+    render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={onBegin} executingRun={false} onEditPipeline={vi.fn()} />);
+    const note = await screen.findByTestId("launcher-repo-hooks");
+    expect(note).toHaveAttribute("data-approval", "none");
+    const off = screen.getByTestId("launcher-repo-hooks-off");
+    expect(off).toHaveAttribute("data-tour", "direct-launcher-repo-hooks-off");
+    expect(off).toHaveTextContent("Off by your Claude Code settings: these hooks and skill shell commands won't run in this crew.");
+    expect(off).toHaveTextContent("Stop · ./stop.sh");
+    expect(off.title).toContain("(disableAllHooks and disableSkillShellExecution in /opt/claude/settings.json)");
+    expect(screen.queryByRole("button", { name: "Run with these" })).not.toBeInTheDocument();
+    expect(screen.queryByTestId("launcher-skill-shell-off")).not.toBeInTheDocument();
+    // The run it begins keeps off what the line says won't run in it.
+    fireEvent.click(screen.getByRole("button", { name: /Begin the run/i }));
+    expect(onBegin.mock.calls[0][5]).toEqual({ hooks: true, skillShells: true });
+  });
+
+  it("approves only what runs, and asks again when its mission turns the hooks on (#1822)", async () => {
+    const base = {
+      hooks: [{ event: "Stop", matcher: null, kind: "command", runs: "./stop.sh" }],
+      servers: [{ name: "db", runs: "npx db" }], skillShells: [], hash: "ab".repeat(32), wontLoad: [], projectId: "p1",
+      acknowledged: false, changedSinceAck: false,
+    };
+    repoHooksMock.mockResolvedValue({ ...base, hooksOff: true, approves: "cd".repeat(32) });
+    storeState.pipelines = [cliPipe("claude-sonnet-5-5")];
+    const onBegin = vi.fn();
+    render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={onBegin} executingRun={false} onEditPipeline={vi.fn()} />);
+    await screen.findByTestId("launcher-repo-hooks-off");
+    fireEvent.click(screen.getByRole("button", { name: "Run with these" }));
+    expect(acknowledgeHooksMock).toHaveBeenCalledWith("p1", "cd".repeat(32));
+    await waitFor(() => expect(screen.getByTestId("launcher-repo-hooks")).toHaveAttribute("data-approval", "approved"));
+    expect(screen.getByTestId("launcher-repo-hooks-off")).toHaveTextContent("Stop · ./stop.sh");
+
+    repoHooksMock.mockResolvedValue({ ...base, approves: base.hash });
+    act(() => useMissionsStore.setState({ missionByWorkspaceId: { w1: { intent: "test", gitIsolation: "ephemeral" } as any } }));
+    await waitFor(() => expect(screen.getByTestId("launcher-repo-hooks")).toHaveAttribute("data-approval", "pending"));
+    expect(screen.queryByTestId("launcher-repo-hooks-off")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Begin the run/i }));
+    expect(onBegin.mock.calls[0]).toHaveLength(4);
   });
 
   it("does not read the repo's hooks for a crew without a Claude Code stage", async () => {

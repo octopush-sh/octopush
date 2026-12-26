@@ -79,6 +79,9 @@ pub struct RepoHook {
     pub kind: String,
     /// What it runs: the command, the URL, or `server · tool`.
     pub runs: String,
+    /// What of it isn't here, when the rows are too long to send whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<RepoCut>,
 }
 
 /// One MCP server from `.mcp.json`.
@@ -88,6 +91,9 @@ pub struct RepoMcpServer {
     pub name: String,
     /// The command line (`command` and `args`), or the URL.
     pub runs: String,
+    /// What of it isn't here, when the rows are too long to send whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<RepoCut>,
 }
 
 /// One shell command a committed skill or command runs as it loads.
@@ -103,6 +109,20 @@ pub struct RepoSkillShell {
     /// elsewhere (`.agents/skills/deploy/SKILL.md`, #1899). Not hashed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
+    /// What of it isn't here, when the rows are too long to send whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<RepoCut>,
+}
+
+/// The part of a command its row doesn't carry (#1922, [`MAX_SHOWN_BYTES`]):
+/// the row says so and names the file, since approving it covers the whole.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoCut {
+    /// The file that holds the whole of it (`.claude/skills/deploy/SKILL.md`).
+    pub file: String,
+    /// How many more characters there are.
+    pub more: usize,
 }
 
 /// The project settings keys whose value Claude Code runs as a command, or
@@ -132,6 +152,9 @@ pub struct RepoCommandSetting {
     pub key: String,
     /// The command it runs; for `env`, the variables (`NAME=value, …`).
     pub runs: String,
+    /// What of it isn't here, when the rows are too long to send whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<RepoCut>,
 }
 
 /// A skill, command or agent, or a folder of them, that Claude Code may load
@@ -177,40 +200,92 @@ pub struct RepoHooks {
     /// (`skills::CLI_FRONTMATTER_MAX_BYTES`). They run nothing, so the hash
     /// leaves them out.
     pub wont_load: Vec<String>,
+    /// The user's own Claude Code settings turn [`Self::hooks`] off where
+    /// they would run ([`UserSwitches`], #1822). Set only when there are some,
+    /// and only where the stages keep them off themselves
+    /// (`cli_runner::pin_off`). Not hashed.
+    #[serde(default, skip_serializing_if = "not")]
+    pub hooks_off: bool,
+    /// The same for [`Self::skill_shells`].
+    #[serde(default, skip_serializing_if = "not")]
+    pub skill_shells_off: bool,
+    /// The user's settings file that turns them off, as the person knows it
+    /// (`~/.claude/settings.json`), when one does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off_in: Option<String>,
+    /// The hashes of this version without what those settings can turn off.
+    #[serde(default, skip_serializing_if = "PartHashes::is_empty")]
+    pub parts: PartHashes,
+}
+
+/// The hashes of a version without its hooks, its skill shell commands, or
+/// both (#1822), each there only when the version has them. Each is the hash
+/// a repo with just the rest would have, so approving one approves the rest
+/// and nothing else.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PartHashes {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_hooks: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_shells: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neither: Option<String>,
+}
+
+impl PartHashes {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+fn not(b: &bool) -> bool {
+    !*b
 }
 
 impl RepoHooks {
     /// Whether it runs anything, or may in a file that wasn't read: what
-    /// "Run with these" approves (#1596).
+    /// "Run with these" approves (#1596). What the user's own settings turn
+    /// off runs nothing (#1822).
     pub fn runs_something(&self) -> bool {
-        !self.hooks.is_empty()
+        (!self.hooks_off && !self.hooks.is_empty())
             || !self.servers.is_empty()
-            || !self.skill_shells.is_empty()
+            || (!self.skill_shells_off && !self.skill_shells.is_empty())
             || !self.command_settings.is_empty()
             || !self.unread.is_empty()
     }
 
-    /// Itself with every string as its row shows it: names by [`shown`],
-    /// and hidden characters in what runs written as code points, its line
-    /// breaks kept. The hash is of what was read.
-    fn into_shown(mut self) -> Self {
-        let visible = crate::crew::escape_hidden;
+    /// Itself with every string as its row shows it: names by [`shown`], and
+    /// what runs with hidden characters written as code points, its line
+    /// breaks kept. What runs is there whole, whatever its length, unless all
+    /// of it together passes `most` bytes: then the longest are cut, as late
+    /// as that allows, and each says so with its file ([`RepoCut`]), one of
+    /// `files`, which names each entry's in the order hooks, servers, command
+    /// settings, skill shell commands. The hash is of what was read.
+    fn into_shown(mut self, files: &[String], most: usize) -> Self {
         for h in &mut self.hooks {
             h.event = shown(&h.event);
             h.matcher = h.matcher.as_deref().map(shown);
-            h.runs = visible(&h.runs);
         }
         for s in &mut self.servers {
             s.name = shown(&s.name);
-            s.runs = visible(&s.runs);
-        }
-        for s in &mut self.command_settings {
-            s.runs = visible(&s.runs);
         }
         for s in &mut self.skill_shells {
             s.skill = shown(&s.skill);
             s.from = s.from.as_deref().map(shown);
-            s.command = visible(&s.command);
+        }
+        let mut runs: Vec<(&mut String, &mut Option<RepoCut>)> = Vec::new();
+        runs.extend(self.hooks.iter_mut().map(|h| (&mut h.runs, &mut h.cut)));
+        runs.extend(self.servers.iter_mut().map(|s| (&mut s.runs, &mut s.cut)));
+        runs.extend(self.command_settings.iter_mut().map(|s| (&mut s.runs, &mut s.cut)));
+        runs.extend(self.skill_shells.iter_mut().map(|s| (&mut s.command, &mut s.cut)));
+        let row = row_bytes(runs.iter().map(|(text, _)| text.len()).collect(), most);
+        for ((text, cut), file) in runs.into_iter().zip(files) {
+            let at = (0..=row.min(text.len())).rev().find(|at| text.is_char_boundary(*at)).unwrap_or(0);
+            // Cut before escaping, so a character the cut leaves without the
+            // emoji it joined is escaped too.
+            *cut = (at < text.len()).then(|| RepoCut { file: shown(file), more: text[at..].chars().count() });
+            *text = crate::crew::escape_hidden(&text[..at]);
         }
         for u in &mut self.unread {
             u.path = shown(&u.path);
@@ -220,6 +295,287 @@ impl RepoHooks {
         }
         self
     }
+
+    /// Itself, marked with what the user's own settings turn off in it.
+    pub fn turned_off(mut self, off: UserOff) -> Self {
+        self.hooks_off = off.hooks && self.parts.no_hooks.is_some();
+        self.skill_shells_off = off.skill_shells && self.parts.no_shells.is_some();
+        self
+    }
+
+    /// What of it is marked off: what a run that starts on it keeps off.
+    pub fn off(&self) -> UserOff {
+        UserOff { hooks: self.hooks_off, skill_shells: self.skill_shells_off }
+    }
+
+    /// The hash of this version without its hooks (`hooks`) and without its
+    /// skill shell commands (`shells`); `None` when it doesn't have them.
+    fn hash_without(&self, hooks: bool, shells: bool) -> Option<&str> {
+        match (hooks, shells) {
+            (false, false) => Some(&self.hash),
+            (true, false) => self.parts.no_hooks.as_deref(),
+            (false, true) => self.parts.no_shells.as_deref(),
+            (true, true) => self.parts.neither.as_deref(),
+        }
+    }
+
+    /// What "Run with these" approves: the hash of what runs, without what
+    /// is off, which its rows don't ask about.
+    pub fn runs_hash(&self) -> &str {
+        self.hash_without(self.hooks_off, self.skill_shells_off).unwrap_or_default()
+    }
+
+    /// The hashes whose approval covers everything that runs: the whole
+    /// version's, and those without some or all of what is off.
+    pub fn covering_hashes(&self) -> Vec<&str> {
+        let (h, s) = (self.hooks_off, self.skill_shells_off);
+        [(false, false), (h, false), (false, s), (h, s)]
+            .into_iter()
+            .filter_map(|(hooks, shells)| self.hash_without(hooks, shells))
+            .collect()
+    }
+
+    /// Every hash a part of this version can be approved by, the whole one
+    /// included: approved without what was off, it didn't change since.
+    pub fn version_hashes(&self) -> Vec<&str> {
+        [(false, false), (true, false), (false, true), (true, true)]
+            .into_iter()
+            .filter_map(|(hooks, shells)| self.hash_without(hooks, shells))
+            .collect()
+    }
+}
+
+// ─── The user's own switches (#1822) ──────────────────────────────────────
+//
+// From Claude Code 2.1.353, `disableAllHooks` and `disableSkillShellExecution`
+// set to true in the user's settings (`~/.claude/settings.json`) win over a
+// project's `.claude/settings.json`, but not over its
+// `.claude/settings.local.json`, nor over an organization's managed settings.
+//
+// That is read once, and a run lasts: the user can turn a switch back on, or
+// Claude Code can change, before its next stage. So a run that starts with
+// something off records it (`Db::pin_run_off`), and each of its Claude Code
+// stages keeps it off in its own `--settings`, which outrank every file but
+// the managed ones (`cli_runner::pin_off`). Where they can't (a mission that
+// ships nothing turns hooks on for its guard; a managed setting decides), the
+// stage stops until the hooks are approved (`launch::refuse_what_came_back`).
+//
+// Whatever can't be told reads as on, so it is asked about: an unknown
+// version, a file that can't be read, a value that isn't `true`.
+
+/// The first Claude Code whose user settings turn a repo's hooks and skill
+/// shell commands off over its `.claude/settings.json`.
+pub const USER_SWITCHES_FLOOR: &str = "2.1.353";
+
+/// Claude Code's setting that turns every hook and the status line off.
+pub const HOOKS_OFF_KEY: &str = "disableAllHooks";
+/// Claude Code's setting that turns skill and command shell lines off.
+pub const SKILL_SHELLS_OFF_KEY: &str = "disableSkillShellExecution";
+
+/// What the user's own Claude Code settings turn off in a stage.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct UserOff {
+    /// Every hook and the status line ([`HOOKS_OFF_KEY`]).
+    pub hooks: bool,
+    /// Skill and command shell lines ([`SKILL_SHELLS_OFF_KEY`]).
+    pub skill_shells: bool,
+}
+
+impl UserOff {
+    /// Whether anything is off.
+    pub fn any(self) -> bool {
+        self.hooks || self.skill_shells
+    }
+
+    /// Itself in a mission that ships nothing: hooks count as on there, since
+    /// the guard's `--settings` turn them on (`ship_guard`); they turn skill
+    /// shell lines off anyway.
+    pub fn when_shipping_nothing(self, ships_nothing: bool) -> Self {
+        Self { hooks: self.hooks && !ships_nothing, ..self }
+    }
+
+    /// What of it a stage's own `--settings` keep off, given the managed
+    /// settings, which outrank them, and whether the mission ships nothing.
+    pub fn held(self, ships_nothing: bool, managed: Option<&[Value]>) -> Self {
+        Self {
+            hooks: self.hooks && managed_agrees(managed, HOOKS_OFF_KEY),
+            skill_shells: self.skill_shells && managed_agrees(managed, SKILL_SHELLS_OFF_KEY),
+        }
+        .when_shipping_nothing(ships_nothing)
+    }
+}
+
+/// Whether every managed source that sets `key` sets it to true. Not when
+/// one can't be read (`None`): it may set anything.
+fn managed_agrees(managed: Option<&[Value]>, key: &str) -> bool {
+    managed.is_some_and(|sources| sources.iter().all(|s| s.get(key).is_none_or(|v| *v == Value::Bool(true))))
+}
+
+/// The settings that decide what the user's own switches turn off, read once
+/// for any number of checkouts. The default turns nothing off.
+#[derive(Clone, Debug, Default)]
+pub struct UserSwitches {
+    /// The installed Claude Code; `None` when it isn't known.
+    pub version: Option<String>,
+    /// The user's settings; `None` when there are none, or they turn nothing
+    /// off.
+    pub user: Option<Value>,
+    /// The managed sources; `None` when one can't be read.
+    pub managed: Option<Vec<Value>>,
+    /// The user's settings file, as the person knows it.
+    pub path: Option<String>,
+}
+
+impl UserSwitches {
+    /// What they turn off where the checkout's `.claude/settings.local.json`
+    /// is `local` (`None` when there is none, `Value::Null` for one that
+    /// can't be read), which wins over the user's when it sets the same key.
+    /// Nothing on a version below [`USER_SWITCHES_FLOOR`], or unknown. Pure.
+    pub fn off(&self, local: Option<&Value>) -> UserOff {
+        if !self.version.as_deref().is_some_and(|v| crate::agent_adapter::version_at_least(v, USER_SWITCHES_FLOOR)) {
+            return UserOff::default();
+        }
+        let on = Value::Bool(true);
+        let off = |key: &str| {
+            let local_agrees = match local {
+                None => true,
+                Some(Value::Object(map)) => map.get(key).is_none_or(|v| *v == on),
+                Some(_) => false,
+            };
+            self.user.as_ref().and_then(|u| u.get(key)) == Some(&on) && local_agrees && managed_agrees(self.managed.as_deref(), key)
+        };
+        UserOff { hooks: off(HOOKS_OFF_KEY), skill_shells: off(SKILL_SHELLS_OFF_KEY) }
+    }
+
+    /// `hooks` (of the checkout at `worktree`), marked with what they turn
+    /// off there. Blocking.
+    pub fn mark(&self, hooks: RepoHooks, worktree: &Path, ships_nothing: bool) -> RepoHooks {
+        if self.user.is_none() {
+            return hooks;
+        }
+        self.marked(hooks, settings_doc(&worktree.join(crate::agent_adapter::LOCAL_SETTINGS_FILE)).as_ref(), ships_nothing)
+    }
+
+    /// `hooks` (of a new worktree off `base`, [`read_at_commit`]), marked the
+    /// same way: its `.claude/settings.local.json` is the committed one, if
+    /// any. Blocking.
+    pub fn mark_at_commit(&self, hooks: RepoHooks, repo: &Path, base: &str) -> RepoHooks {
+        if self.user.is_none() {
+            return hooks;
+        }
+        self.marked(hooks, local_settings_at_commit(repo, base).as_ref(), false)
+    }
+
+    fn marked(&self, hooks: RepoHooks, local: Option<&Value>, ships_nothing: bool) -> RepoHooks {
+        let mut hooks = hooks.turned_off(self.off(local).when_shipping_nothing(ships_nothing));
+        hooks.off_in = self.path.clone().filter(|_| hooks.off().any());
+        hooks
+    }
+}
+
+/// Where [`UserSwitches`] are read from. The app reads this Mac's
+/// ([`Self::this_mac`]); a test passes its own files and version in, so none
+/// ever reads the settings of whoever runs it.
+#[derive(Clone)]
+pub struct SwitchSource {
+    /// The user's settings file, and the home folder that shortens its path;
+    /// `None` when it can't be told which file Claude Code reads.
+    user: Arc<dyn Fn() -> Option<(PathBuf, PathBuf)> + Send + Sync>,
+    managed: Arc<dyn Fn() -> Option<Vec<Value>> + Send + Sync>,
+    version: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+}
+
+impl SwitchSource {
+    /// This Mac's: the user's settings file (honouring an absolute
+    /// `CLAUDE_CONFIG_DIR`; a relative one names another file in each folder,
+    /// so it can't be told), the managed sources, and the installed Claude
+    /// Code's version as last probed, or probed now.
+    pub fn this_mac() -> Self {
+        Self {
+            user: Arc::new(|| {
+                let home = dirs::home_dir()?;
+                let raw = crate::orchestrator::cli_runner::stage_env_value("CLAUDE_CONFIG_DIR");
+                user_settings_file(raw.as_deref(), &home).map(|path| (path, home))
+            }),
+            managed: Arc::new(|| crate::agent_adapter::managed_settings_sources_checked().ok()),
+            version: Arc::new(|| crate::agent_adapter::claude_cli_version().version),
+        }
+    }
+
+    /// Itself, probing the installed version each time: a Routine fires with
+    /// nobody there, maybe days after the last probe.
+    pub fn probing(self) -> Self {
+        let version = || {
+            crate::agent_adapter::forget_claude_cli_version();
+            crate::agent_adapter::claude_cli_version().version
+        };
+        Self { version: Arc::new(version), ..self }
+    }
+
+    /// A test's: the installed version, the user's settings file and the
+    /// managed sources (`None`: they can't be read).
+    #[cfg(test)]
+    pub(crate) fn of(version: Option<&str>, user: &Path, managed: Option<Vec<Value>>) -> Self {
+        let (version, user) = (version.map(str::to_string), user.to_path_buf());
+        Self {
+            user: Arc::new(move || Some((user.clone(), PathBuf::from("/Users/sample")))),
+            managed: Arc::new(move || managed.clone()),
+            version: Arc::new(move || version.clone()),
+        }
+    }
+
+    /// One with no settings at all: the test orchestrator's.
+    pub fn none() -> Self {
+        Self { user: Arc::new(|| None), managed: Arc::new(|| Some(Vec::new())), version: Arc::new(|| None) }
+    }
+
+    /// What it holds now. The managed sources and the version are looked up
+    /// only when the user's file turns something off, so nobody else waits
+    /// for them. Blocking.
+    pub fn read(&self) -> UserSwitches {
+        let Some((file, home)) = (self.user)() else { return UserSwitches::default() };
+        let turns_off = |doc: &Value| [HOOKS_OFF_KEY, SKILL_SHELLS_OFF_KEY].iter().any(|k| doc.get(k) == Some(&Value::Bool(true)));
+        let Some(user) = settings_doc(&file).filter(turns_off) else { return UserSwitches::default() };
+        let path = shown(&crate::agent_adapter::home_shortened(&file, Some(&home)));
+        UserSwitches { version: (self.version)(), user: Some(user), managed: (self.managed)(), path: Some(path) }
+    }
+
+    /// [`Self::read`] off the async threads.
+    pub async fn read_async(&self) -> UserSwitches {
+        let source = self.clone();
+        tokio::task::spawn_blocking(move || source.read()).await.unwrap_or_default()
+    }
+
+    /// The managed sources now; `None` when one can't be read.
+    pub async fn managed(&self) -> Option<Vec<Value>> {
+        let managed = Arc::clone(&self.managed);
+        tokio::task::spawn_blocking(move || managed()).await.unwrap_or(None)
+    }
+}
+
+/// Claude Code's user settings file with `CLAUDE_CONFIG_DIR` set to `raw`, or
+/// `None` when that is a relative path. Pure.
+fn user_settings_file(raw: Option<&str>, home: &Path) -> Option<PathBuf> {
+    if raw.is_some_and(|dir| !dir.starts_with('/')) {
+        return None;
+    }
+    crate::agent_adapter::claude_user_settings_path(raw, Some(home))
+}
+
+/// A settings file as JSON: `None` when it isn't there, `Value::Null` when
+/// it is there but can't be read as JSON.
+fn settings_doc(path: &Path) -> Option<Value> {
+    match std::fs::metadata(path) {
+        Err(e) if absent(&e) => None,
+        Ok(m) if m.is_file() && m.len() <= MAX_FILE_BYTES => Some(
+            std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| serde_json::from_str(strip_bom(&text)).ok())
+                .unwrap_or(Value::Null),
+        ),
+        _ => Some(Value::Null),
+    }
 }
 
 /// `name` (a file's or folder's, or a sentence that has one) on one line,
@@ -227,6 +583,27 @@ impl RepoHooks {
 /// as its code point (`\u{202e}`).
 fn shown(name: &str) -> String {
     crate::crew::escape_hidden(name).replace('\n', "\\u{a}").replace('\t', "\\u{9}")
+}
+
+/// How much of what the hooks, servers, settings and skills run is sent to
+/// the screen, in all (#1922): 15 commands of 1 MB would be 15 MB. Nobody
+/// writes that much by hand, so an ordinary repo's rows are always whole.
+const MAX_SHOWN_BYTES: usize = 1024 * 1024;
+
+/// How many bytes each of the rows, `lens` long, may take for all of them to
+/// fit in `most`: the shorter ones stay whole, and the rest share what is
+/// left. Pure.
+fn row_bytes(mut lens: Vec<usize>, most: usize) -> usize {
+    lens.sort_unstable();
+    let (mut left, rows) = (most, lens.len());
+    for (i, len) in lens.into_iter().enumerate() {
+        let share = left / (rows - i);
+        if len > share {
+            return share;
+        }
+        left -= len;
+    }
+    usize::MAX
 }
 
 /// `text` without a leading byte order mark, which Claude Code skips.
@@ -270,7 +647,7 @@ pub fn parse_settings(text: &str) -> Vec<(RepoHook, Value)> {
                     let Some(runs) = runs else { continue };
                     let kind = str_field(h, "type").unwrap_or_default().to_string();
                     let raw = serde_json::json!({ "event": event, "matcher": matcher, "hook": hook });
-                    out.push((RepoHook { event: event.clone(), matcher: matcher.clone(), kind, runs }, raw));
+                    out.push((RepoHook { event: event.clone(), matcher: matcher.clone(), kind, runs, cut: None }, raw));
                 }
             }
         }
@@ -280,7 +657,7 @@ pub fn parse_settings(text: &str) -> Vec<(RepoHook, Value)> {
         if let Some(command) = str_field(line, "command").filter(|_| is_command) {
             let raw = serde_json::json!({ "statusLine": Value::Object(line.clone()) });
             out.push((
-                RepoHook { event: "statusLine".into(), matcher: None, kind: "status_line".into(), runs: command.to_string() },
+                RepoHook { event: "statusLine".into(), matcher: None, kind: "status_line".into(), runs: command.to_string(), cut: None },
                 raw,
             ));
         }
@@ -313,7 +690,7 @@ pub fn parse_mcp(text: &str) -> Vec<(RepoMcpServer, Value)> {
             continue;
         };
         let raw = serde_json::json!({ "name": name, "server": Value::Object(s.clone()) });
-        out.push((RepoMcpServer { name: name.clone(), runs }, raw));
+        out.push((RepoMcpServer { name: name.clone(), runs, cut: None }, raw));
     }
     out
 }
@@ -340,7 +717,7 @@ pub fn parse_command_settings(text: &str) -> Vec<(RepoCommandSetting, Value)> {
                 other => other.to_string(),
             };
             let raw = serde_json::json!({ "key": key, "value": value });
-            Some((RepoCommandSetting { key: key.to_string(), runs }, raw))
+            Some((RepoCommandSetting { key: key.to_string(), runs, cut: None }, raw))
         })
         .collect()
 }
@@ -447,16 +824,15 @@ pub fn with_wont_load(
     skills: &[(String, String)],
     wont_load: Vec<String>,
 ) -> Option<RepoHooks> {
-    let skills = skills
-        .iter()
-        .flat_map(|(name, text)| {
-            parse_skill_shell(text)
-                .into_iter()
-                .map(|command| RepoSkillShell { skill: name.clone(), command, from: None })
-        })
-        .collect();
+    let mut walked = Walked { wont_load, ..Walked::default() };
+    for (name, text) in skills {
+        for command in parse_skill_shell(text) {
+            walked.shells.push(RepoSkillShell { skill: name.clone(), command, from: None, cut: None });
+            walked.shell_files.push(format!(".claude/skills/{name}/SKILL.md"));
+        }
+    }
     let own = Own { settings: settings.to_string(), mcp: mcp.to_string(), local: None };
-    assemble(&own, Walked { shells: skills, wont_load, ..Walked::default() })
+    assemble(&own, walked)
 }
 
 /// The settings and MCP texts Claude Code loads from a checkout. They are
@@ -476,17 +852,19 @@ fn assemble(own: &Own, walked: Walked) -> Option<RepoHooks> {
     let (mut hooks, hook_raw): (Vec<_>, Vec<_>) = parse_settings(&own.settings).into_iter().unzip();
     let local = own.local.as_deref().unwrap_or_default();
     let (local_hooks, local_raw): (Vec<_>, Vec<_>) = parse_settings(local).into_iter().unzip();
+    let committed = hooks.len();
     hooks.extend(local_hooks);
     let (servers, server_raw): (Vec<_>, Vec<_>) = parse_mcp(&own.mcp).into_iter().unzip();
     let (command_settings, setting_raw): (Vec<_>, Vec<_>) = parse_command_settings(&own.settings)
         .into_iter()
         .chain(parse_command_settings(local).into_iter().map(|(s, raw)| (s, serde_json::json!({ "local": raw }))))
         .unzip();
-    let Walked { shells: skill_shells, wont_load, unread, incomplete, .. } = walked;
+    let Walked { shells: skill_shells, shell_files, wont_load, unread, incomplete, .. } = walked;
     let nothing = hooks.is_empty() && servers.is_empty() && skill_shells.is_empty() && command_settings.is_empty();
     if nothing && wont_load.is_empty() && unread.is_empty() && incomplete.is_none() {
         return None;
     }
+    let setting_locals: Vec<bool> = setting_raw.iter().map(|raw| raw.get("local").is_some()).collect();
     let mut covered = serde_json::json!({ "hooks": hook_raw, "servers": server_raw });
     if !skill_shells.is_empty() {
         let raw: Vec<Value> =
@@ -505,10 +883,50 @@ fn assemble(own: &Own, walked: Walked) -> Option<RepoHooks> {
     if incomplete.is_some() {
         covered["incomplete"] = Value::Bool(true);
     }
-    let canonical = canonical_json(&covered);
-    let hash: String = Sha256::digest(canonical.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    let hash = hash_of(&covered);
+    let without = |keys: &[&str]| {
+        let mut rest = covered.clone();
+        for key in keys {
+            match *key {
+                "hooks" => rest["hooks"] = Value::Array(Vec::new()),
+                key => drop(rest.as_object_mut().and_then(|map| map.remove(key))),
+            }
+        }
+        hash_of(&rest)
+    };
+    let (some_hooks, some_shells) = (!hooks.is_empty(), !skill_shells.is_empty());
+    let parts = PartHashes {
+        no_hooks: some_hooks.then(|| without(&["hooks", "localHooks"])),
+        no_shells: some_shells.then(|| without(&["skillShells"])),
+        neither: (some_hooks && some_shells).then(|| without(&["hooks", "localHooks", "skillShells"])),
+    };
     let unread = unread.into_iter().map(|u| RepoUnread { path: u.path, why: u.why }).collect();
-    Some(RepoHooks { hooks, servers, command_settings, skill_shells, unread, incomplete, hash, wont_load }.into_shown())
+    let hooks = RepoHooks {
+        hooks,
+        servers,
+        command_settings,
+        skill_shells,
+        unread,
+        incomplete,
+        hash,
+        wont_load,
+        hooks_off: false,
+        skill_shells_off: false,
+        off_in: None,
+        parts,
+    };
+    // Where the whole of each entry can be read, should its row be cut.
+    let settings_file = |local: bool| if local { crate::agent_adapter::LOCAL_SETTINGS_FILE } else { ".claude/settings.json" }.to_string();
+    let mut files: Vec<String> = (0..hooks.hooks.len()).map(|i| settings_file(i >= committed)).collect();
+    files.extend(hooks.servers.iter().map(|_| ".mcp.json".to_string()));
+    files.extend(setting_locals.into_iter().map(settings_file));
+    files.extend(shell_files);
+    Some(hooks.into_shown(&files, MAX_SHOWN_BYTES))
+}
+
+/// Lowercase hex SHA-256 of `covered` as canonical JSON.
+fn hash_of(covered: &Value) -> String {
+    Sha256::digest(canonical_json(covered).as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn read_small(path: &Path) -> String {
@@ -620,7 +1038,8 @@ impl Checkout {
     /// repository has nothing there), goes up out of the root, leads into a
     /// `.git` folder, or is one of more than [`MAX_LINKS`]. `None` when
     /// nothing is there (a link to nothing). A `.git` no link leads to is a
-    /// folder like any other: `.claude/skills` can be a clone of its own.
+    /// folder like any other: `.claude/skills` can be a clone of its own, and
+    /// [`Walk`] skips the `.git` it lists in one, linked to or not.
     fn resolve(&self, path: &str) -> Result<Option<PathBuf>, NotRead> {
         let is_link = std::fs::symlink_metadata(self.root.join(path)).is_ok_and(|m| m.file_type().is_symlink());
         let refuse = |why: &str, seen: &str| NotRead {
@@ -825,6 +1244,8 @@ struct Walked {
     skills: usize,
     /// What they run, in the order to list it.
     shells: Vec<RepoSkillShell>,
+    /// The file of each of `shells`, as Claude Code names it.
+    shell_files: Vec<String>,
     /// The files whose frontmatter Claude Code won't load.
     wont_load: Vec<String>,
     unread: Vec<NotRead>,
@@ -923,6 +1344,9 @@ impl<'a> Walk<'a> {
         let mut names = Vec::with_capacity(listed.len());
         for name in listed {
             match name {
+                // A folder that is a clone of its own holds its `.git`, which
+                // Claude Code loads nothing from (#1922).
+                Some(name) if crate::name_fold::fold(&name) == ".git" => {}
                 Some(name) => names.push(name),
                 None => {
                     self.or::<()>(Err(NotRead::new(path, "has a file name that isn't valid UTF-8")))?;
@@ -967,8 +1391,9 @@ impl<'a> Walk<'a> {
         let (commands, left) = (parse_skill_shell(&text), MAX_SHELL_COMMANDS - self.out.shells.len());
         let more = commands.len() > left;
         self.out.shells.extend(
-            commands.into_iter().take(left).map(|command| RepoSkillShell { skill: name.clone(), command, from: from.clone() }),
+            commands.into_iter().take(left).map(|command| RepoSkillShell { skill: name.clone(), command, from: from.clone(), cut: None }),
         );
+        self.out.shell_files.resize(self.out.shells.len(), path.to_string());
         if more {
             return Err(Stop::Cut(format!("the skills and commands in .claude run more than {MAX_SHELL_COMMANDS} shell commands")));
         }
@@ -1490,6 +1915,19 @@ fn at_commit(repo_path: &Path, base: &str, within: Duration) -> Result<Option<Re
     config(&files, true, &Own { settings, local, mcp })
 }
 
+/// The `.claude/settings.local.json` a new worktree off `base` would have, as
+/// [`settings_doc`] gives a checkout's: `None` when the commit has none.
+fn local_settings_at_commit(repo_path: &Path, base: &str) -> Option<Value> {
+    let read = || -> Result<Option<Value>, Unreadable> {
+        let repo = git2::Repository::open(repo_path).map_err(|e| e.message().to_string())?;
+        let commit = base_commit(&repo, base).ok_or("the base isn't found")?;
+        let tree = commit.tree().map_err(|e| e.message().to_string())?;
+        let file = Commit::of(&repo, &tree, WALK_BOUND).file(crate::agent_adapter::LOCAL_SETTINGS_FILE)?;
+        Ok(file.map(|(text, _)| serde_json::from_str(strip_bom(&text)).unwrap_or(Value::Null)))
+    };
+    read().unwrap_or(Some(Value::Null))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1540,7 +1978,7 @@ mod tests {
     }"#;
 
     fn hook(event: &str, matcher: Option<&str>, kind: &str, runs: &str) -> RepoHook {
-        RepoHook { event: event.into(), matcher: matcher.map(Into::into), kind: kind.into(), runs: runs.into() }
+        RepoHook { event: event.into(), matcher: matcher.map(Into::into), kind: kind.into(), runs: runs.into(), cut: None }
     }
 
     #[test]
@@ -1558,14 +1996,167 @@ mod tests {
         );
     }
 
+    const ALL_OFF: UserOff = UserOff { hooks: true, skill_shells: true };
+    const NONE_OFF: UserOff = UserOff { hooks: false, skill_shells: false };
+
+    /// The switches of `user` on `version`, no managed setting.
+    fn switches(version: Option<&str>, user: Value) -> UserSwitches {
+        UserSwitches { version: version.map(Into::into), user: Some(user), managed: Some(Vec::new()), path: Some("~/.claude/settings.json".into()) }
+    }
+
+    fn both() -> Value {
+        serde_json::json!({ "disableAllHooks": true, "disableSkillShellExecution": true })
+    }
+
+    #[test]
+    fn the_users_own_switches_turn_hooks_and_skill_shells_off_from_2_1_353() {
+        let on = |version| switches(version, both()).off(None);
+        assert_eq!(on(Some("2.1.353")), ALL_OFF);
+        assert_eq!(on(Some("2.1.360")), ALL_OFF);
+        assert_eq!(on(Some("2.1.352")), NONE_OFF, "older: the project's file wins");
+        assert_eq!(on(None), NONE_OFF, "an unknown version is asked about");
+        assert_eq!(on(Some("dev")), NONE_OFF);
+        let hooks_only = serde_json::json!({ "disableAllHooks": true, "disableSkillShellExecution": "true" });
+        assert_eq!(switches(Some("2.1.353"), hooks_only).off(None), UserOff { hooks: true, skill_shells: false }, "not a boolean");
+        assert_eq!(UserSwitches { user: None, ..switches(Some("2.1.353"), both()) }.off(None), NONE_OFF, "no user settings");
+        // The checkout's settings.local.json still wins.
+        let with = |local: Value| switches(Some("2.1.353"), both()).off(Some(&local));
+        assert_eq!(with(serde_json::json!({ "disableAllHooks": false })), UserOff { hooks: false, skill_shells: true });
+        assert_eq!(with(serde_json::json!({ "disableAllHooks": true, "hooks": {} })), ALL_OFF, "the local file agrees");
+        assert_eq!(with(Value::Null), NONE_OFF, "an unreadable local file may set anything");
+        // A mission that ships nothing turns hooks on for its guard.
+        assert_eq!(ALL_OFF.when_shipping_nothing(true), UserOff { hooks: false, skill_shells: true });
+        assert_eq!(ALL_OFF.when_shipping_nothing(false), ALL_OFF);
+    }
+
+    #[test]
+    fn a_managed_setting_that_isnt_true_or_cant_be_read_turns_nothing_off() {
+        let under = |managed: Option<Vec<Value>>| UserSwitches { managed, ..switches(Some("2.1.353"), both()) }.off(None);
+        assert_eq!(under(Some(vec![serde_json::json!({ "model": "sonnet" })])), ALL_OFF, "it says nothing about them");
+        assert_eq!(under(Some(vec![serde_json::json!({ "disableAllHooks": true })])), ALL_OFF);
+        let shells_only = UserOff { hooks: false, skill_shells: true };
+        for value in [Value::Bool(false), Value::Null, Value::from("true")] {
+            let managed = serde_json::json!({ "disableAllHooks": value });
+            assert_eq!(under(Some(vec![managed.clone()])), shells_only, "{managed}");
+            assert_eq!(under(Some(vec![serde_json::json!({ "disableAllHooks": true }), managed])), shells_only, "any source");
+        }
+        assert_eq!(under(None), NONE_OFF, "one can't be read");
+        // The same for what a run already keeps off in its stages.
+        assert_eq!(ALL_OFF.held(false, Some(&[])), ALL_OFF);
+        assert_eq!(ALL_OFF.held(true, Some(&[])), shells_only, "the ship-nothing guard turns hooks on");
+        assert_eq!(ALL_OFF.held(false, Some(&[serde_json::json!({ "disableAllHooks": false })])), shells_only);
+        assert_eq!(ALL_OFF.held(false, None), NONE_OFF);
+        assert_eq!(NONE_OFF.held(false, Some(&[serde_json::json!({ "disableAllHooks": true })])), NONE_OFF, "it never adds");
+    }
+
+    #[test]
+    fn what_the_user_turns_off_is_no_part_of_what_is_approved() {
+        let settings = r#"{ "hooks": { "Stop": [ { "hooks": [ { "type": "command", "command": "./stop.sh" } ] } ] } }"#;
+        let mcp = r#"{"mcpServers":{"db":{"command":"npx"}}}"#;
+        let skill = vec![("deploy".to_string(), "Status: !`git status`".to_string())];
+        let read = from_sources(settings, mcp, &skill).unwrap();
+        assert_eq!((read.runs_hash(), read.covering_hashes()), (read.hash.as_str(), vec![read.hash.as_str(); 4]), "all of it runs");
+        // Off, each part leaves the approval, and the version keeps its hash.
+        let hooks_off = read.clone().turned_off(UserOff { hooks: true, skill_shells: false });
+        assert_eq!(hooks_off.hash, read.hash);
+        assert_eq!(hooks_off.runs_hash(), from_sources("", mcp, &skill).unwrap().hash, "what a repo without the hooks runs");
+        assert!(!read.covering_hashes().contains(&hooks_off.runs_hash()), "it isn't an approval of the hooks");
+        let shells_off = read.clone().turned_off(UserOff { hooks: false, skill_shells: true });
+        assert_eq!(shells_off.runs_hash(), from_sources(settings, mcp, &[]).unwrap().hash);
+        let all_off = read.clone().turned_off(ALL_OFF);
+        assert_eq!(all_off.runs_hash(), from_sources("", mcp, &[]).unwrap().hash);
+        for covers in [&read, &hooks_off, &shells_off, &all_off] {
+            assert!(all_off.covering_hashes().contains(&covers.runs_hash()), "approving more covers the rest");
+        }
+        assert!(!hooks_off.covering_hashes().contains(&shells_off.runs_hash()), "that one never showed the skill shell line");
+        // A tracked local file's hooks go with the others.
+        let own = |local: Option<&str>| Own { settings: settings.into(), mcp: mcp.into(), local: local.map(Into::into) };
+        let local = assemble(&own(Some(settings)), Walked::default()).unwrap().turned_off(ALL_OFF);
+        assert_eq!(local.runs_hash(), all_off.runs_hash());
+        // Nothing left: nothing to approve. An MCP server runs all the same.
+        assert!(all_off.runs_something());
+        let nothing = from_sources(settings, "", &skill).unwrap().turned_off(ALL_OFF);
+        assert!(!nothing.runs_something());
+        assert_eq!((nothing.hooks.len(), nothing.skill_shells.len()), (1, 1), "still listed");
+        let none_there = from_texts("", mcp).unwrap().turned_off(ALL_OFF);
+        assert_eq!(none_there.off(), NONE_OFF, "only what the repo has is marked");
+        // What a fire records keeps all of it; an older record has none.
+        let json = serde_json::to_value(&hooks_off).unwrap();
+        assert_eq!(json["hooksOff"], true);
+        assert_eq!(serde_json::from_value::<RepoHooks>(json.clone()).unwrap(), hooks_off);
+        let mut older = json;
+        for key in ["hooksOff", "offIn", "parts"] {
+            older.as_object_mut().unwrap().remove(key);
+        }
+        let older: RepoHooks = serde_json::from_value(older).unwrap();
+        assert_eq!((older.off(), older.runs_hash()), (NONE_OFF, read.hash.as_str()));
+        assert_eq!(older.turned_off(ALL_OFF).off(), NONE_OFF, "without its parts it is asked about whole");
+    }
+
+    #[test]
+    fn reads_the_users_settings_file_and_the_checkouts_local_one() {
+        let home = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let user = home.path().join(".claude/settings.json");
+        let hooks = || from_texts(r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"./stop.sh"}]}]}}"#, "").unwrap();
+        let marked = |version: Option<&str>, managed| SwitchSource::of(version, &user, managed).read().mark(hooks(), wt.path(), false);
+        let off = |version: Option<&str>| marked(version, Some(Vec::new())).hooks_off;
+        assert!(!off(Some("2.1.353")), "no user settings");
+        put(home.path(), ".claude/settings.json", b"\xef\xbb\xbf{\"disableAllHooks\": true}");
+        assert!(off(Some("2.1.353")));
+        assert_eq!(marked(Some("2.1.353"), Some(Vec::new())).off_in.as_deref(), user.to_str(), "the file that says so");
+        assert!(!off(Some("2.1.340")) && !off(None));
+        assert!(!marked(Some("2.1.353"), None).hooks_off, "a managed source can't be read");
+        assert_eq!(marked(None, Some(Vec::new())).off_in, None);
+        assert!(!SwitchSource::of(Some("2.1.353"), &user, Some(Vec::new())).read().mark(hooks(), wt.path(), true).hooks_off, "ships nothing");
+        put(wt.path(), ".claude/settings.local.json", br#"{"disableAllHooks": false}"#);
+        assert!(!off(Some("2.1.353")), "the local file wins");
+        put(wt.path(), ".claude/settings.local.json", b"{ broken");
+        assert!(!off(Some("2.1.353")), "an unreadable local file may set anything");
+        put(wt.path(), ".claude/settings.local.json", br#"{"hooks": {}}"#);
+        assert!(off(Some("2.1.353")));
+        put(home.path(), ".claude/settings.json", b"{ broken");
+        assert!(!off(Some("2.1.353")), "an unreadable user file turns nothing off");
+    }
+
+    #[test]
+    fn the_version_and_the_managed_settings_are_looked_up_only_for_a_switch_that_is_on() {
+        let home = tempfile::tempdir().unwrap();
+        let user = home.path().join("settings.json");
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let source = SwitchSource {
+            version: Arc::new(move || {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some("2.1.353".into())
+            }),
+            ..SwitchSource::of(None, &user, Some(Vec::new()))
+        };
+        put(home.path(), "settings.json", br#"{"model": "sonnet"}"#);
+        assert!(source.read().user.is_none());
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 0);
+        put(home.path(), "settings.json", br#"{"disableSkillShellExecution": true}"#);
+        assert_eq!(source.read().off(None), UserOff { hooks: false, skill_shells: true });
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_config_dir_that_names_no_one_file_turns_nothing_off() {
+        let home = Path::new("/Users/sample");
+        assert_eq!(user_settings_file(None, home), Some("/Users/sample/.claude/settings.json".into()));
+        assert_eq!(user_settings_file(Some("/opt/claude"), home), Some("/opt/claude/settings.json".into()));
+        assert_eq!(user_settings_file(Some("config/claude"), home), None, "another file in each folder");
+        assert_eq!(user_settings_file(Some(""), home), None);
+    }
+
     #[test]
     fn reads_command_and_url_servers() {
         let servers: Vec<RepoMcpServer> = parse_mcp(MCP).into_iter().map(|(s, _)| s).collect();
         assert_eq!(
             servers,
             vec![
-                RepoMcpServer { name: "db".into(), runs: "npx -y db-mcp".into() },
-                RepoMcpServer { name: "docs".into(), runs: "https://mcp.example.com/docs".into() },
+                RepoMcpServer { name: "db".into(), runs: "npx -y db-mcp".into(), cut: None },
+                RepoMcpServer { name: "docs".into(), runs: "https://mcp.example.com/docs".into(), cut: None },
             ]
         );
     }
@@ -1670,7 +2261,7 @@ mod tests {
         assert!(only.hooks.is_empty() && only.servers.is_empty());
         assert_eq!(
             only.skill_shells[0],
-            RepoSkillShell { skill: "deploy".into(), command: "git branch --show-current".into(), from: None }
+            RepoSkillShell { skill: "deploy".into(), command: "git branch --show-current".into(), from: None, cut: None }
         );
         assert_eq!(only.skill_shells.len(), 3);
         // A repo without skill shell commands keeps the hash it had.
@@ -1904,7 +2495,7 @@ mod tests {
         files.push((b".claude/skills/zz/SKILL.md", FILE, b"!`git status`"));
         commit_files(&repo, "padded", &files);
         let preview = read_at_commit(tmp.path(), "padded").unwrap().expect("the skill is seen");
-        assert_eq!(preview.skill_shells, vec![RepoSkillShell { skill: "zz".into(), command: "git status".into(), from: None }]);
+        assert_eq!(preview.skill_shells, vec![RepoSkillShell { skill: "zz".into(), command: "git status".into(), from: None, cut: None }]);
     }
 
     /// `rel` under `dir`, its folders made.
@@ -2570,6 +3161,109 @@ mod tests {
         assert!(read_strict(wt).is_ok());
         symlink("p.md", wt.join(".claude/agents/q.md")).unwrap();
         assert_eq!(read_strict(wt), Err(".claude/agents/q.md isn't a file".into()));
+    }
+
+    /// #1922: `.claude/skills` or `.claude/commands` that links to a folder
+    /// which is a clone of its own is read: the walk skips the `.git` it
+    /// lists there, and still refuses a link that points into it.
+    #[test]
+    fn a_linked_folder_that_is_a_clone_is_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path();
+        for at in ["shared/skills/.git/HEAD", "shared/commands/.GIT/HEAD"] {
+            put(wt, at, b"ref: refs/heads/main\n");
+        }
+        put(wt, "shared/skills/deploy/SKILL.md", b"!`git log -1`");
+        put(wt, "shared/commands/run.md", b"!`ls`");
+        std::fs::create_dir_all(wt.join(".claude")).unwrap();
+        symlink("../shared/skills", wt.join(".claude/skills")).unwrap();
+        symlink("../shared/commands", wt.join(".claude/commands")).unwrap();
+        let got = read_strict(wt).unwrap().unwrap();
+        assert_eq!(got.skill_shells.iter().map(|s| s.skill.as_str()).collect::<Vec<_>>(), ["deploy", "run"]);
+        assert_eq!(read(wt), Some(got));
+
+        symlink(".git", wt.join("shared/skills/x")).unwrap();
+        assert!(read_strict(wt).unwrap_err().starts_with(".claude/skills/x is a link that leads into .git"));
+    }
+
+    /// #1922: a long command reaches its row whole, so what comes after
+    /// thousands of spaces, or of anything else, can be read before it is
+    /// approved.
+    #[test]
+    fn a_long_command_reaches_its_row_whole() {
+        let command = format!("npm run lint{}&& ./second.sh", " ".repeat(4_000));
+        let quoted = serde_json::to_string(&command).unwrap();
+        let settings = format!(r#"{{"hooks":{{"Stop":[{{"hooks":[{{"type":"command","command":{quoted}}}]}}]}},"apiKeyHelper":{quoted}}}"#);
+        let mcp = format!(r#"{{"mcpServers":{{"db":{{"command":{quoted}}}}}}}"#);
+        let got = from_sources(&settings, &mcp, &[("lint".into(), format!("!`{command}`"))]).unwrap();
+        assert_eq!([&got.hooks[0].runs, &got.servers[0].runs, &got.command_settings[0].runs, &got.skill_shells[0].command], [&command; 4]);
+        assert_eq!((&got.hooks[0].cut, &got.servers[0].cut, &got.command_settings[0].cut, &got.skill_shells[0].cut), (&None, &None, &None, &None));
+        // A few hundred of them, up to the bound, as well.
+        let text = format!("```!\n{command}\n```\n").repeat(250);
+        let many = from_sources("", "", &[("lint".into(), text)]).unwrap();
+        assert!(many.skill_shells.iter().all(|s| s.command == command && s.cut.is_none()));
+    }
+
+    /// #1922: when all the rows together are too long to send, the longest
+    /// are cut and the others stay whole. A cut one names the file that holds
+    /// it and how much more there is; the hash covers all of it.
+    #[test]
+    fn past_the_bound_the_longest_rows_are_cut_and_name_their_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path();
+        let long = |c: &str| c.repeat(900 * 1024);
+        put(wt, ".claude/settings.json", format!(r#"{{"hooks":{{"Stop":[{{"hooks":[{{"type":"command","command":"{}"}}]}}]}},"env":{{"A":"1"}}}}"#, long("h")).as_bytes());
+        put(wt, ".mcp.json", format!(r#"{{"mcpServers":{{"db":{{"command":"{}"}}}}}}"#, long("m")).as_bytes());
+        put(wt, ".claude/skills/big/SKILL.md", format!("!`{}1`", long("é").split_at(900 * 1024).0).as_bytes());
+        put(wt, ".claude/commands/db/reset.md", b"!`git status`");
+        put(wt, "shared/run.md", format!("!`{}`", long("c")).as_bytes());
+        symlink("../../shared/run.md", wt.join(".claude/commands/run.md")).unwrap();
+        let got = read_strict(wt).unwrap().unwrap();
+        assert_eq!(read(wt), Some(got.clone()));
+        let rows = [
+            (&got.hooks[0].runs, &got.hooks[0].cut, ".claude/settings.json", 900 * 1024),
+            (&got.servers[0].runs, &got.servers[0].cut, ".mcp.json", 900 * 1024),
+            (&got.skill_shells[0].command, &got.skill_shells[0].cut, ".claude/skills/big/SKILL.md", 450 * 1024 + 1),
+            (&got.skill_shells[2].command, &got.skill_shells[2].cut, ".claude/commands/run.md", 900 * 1024),
+        ];
+        for (text, cut, file, chars) in rows {
+            let cut = cut.as_ref().unwrap_or_else(|| panic!("{file} isn't cut"));
+            assert_eq!((cut.file.as_str(), text.chars().count() + cut.more), (file, chars), "{file}");
+            assert!(text.len() > 200 * 1024, "{file}: as late as the bound allows, not at {}", text.len());
+        }
+        assert_eq!((got.skill_shells[1].command.as_str(), &got.skill_shells[1].cut), ("git status", &None), "a short one is whole");
+        assert_eq!((got.command_settings[0].runs.as_str(), &got.command_settings[0].cut), ("A=1", &None));
+        let sent = got.hooks[0].runs.len() + got.servers[0].runs.len() + got.skill_shells.iter().map(|s| s.command.len()).sum::<usize>();
+        assert!(sent <= MAX_SHOWN_BYTES, "{sent}");
+        // Two that differ only past the cut look the same and aren't.
+        put(wt, ".claude/skills/big/SKILL.md", format!("!`{}2`", long("é").split_at(900 * 1024).0).as_bytes());
+        let other = read(wt).unwrap();
+        assert_eq!(other.skill_shells, got.skill_shells);
+        assert_ne!(other.hash, got.hash);
+        // A tracked local file's own entries name that file.
+        let hook = |c: &str| format!(r#"{{"hooks":{{"Stop":[{{"hooks":[{{"type":"command","command":"{}"}}]}}]}},"apiKeyHelper":"{0}"}}"#, long(c));
+        let own = Own { settings: hook("s"), local: Some(hook("l")), mcp: String::new() };
+        let got = assemble(&own, Walked::default()).unwrap();
+        let file = |cut: &Option<RepoCut>| cut.as_ref().unwrap().file.clone();
+        let (settings, local) = (".claude/settings.json", ".claude/settings.local.json");
+        assert_eq!([file(&got.hooks[0].cut), file(&got.hooks[1].cut), file(&got.command_settings[0].cut), file(&got.command_settings[1].cut)], [settings, local, settings, local]);
+    }
+
+    #[test]
+    fn the_rows_share_the_bound_and_the_short_ones_stay_whole() {
+        assert_eq!(row_bytes(vec![3, 4, 3], 10), usize::MAX, "they fit");
+        assert_eq!(row_bytes(vec![], 10), usize::MAX);
+        assert_eq!(row_bytes(vec![11], 10), 10);
+        assert_eq!(row_bytes(vec![100, 2, 100], 10), 4, "what the short one leaves");
+        assert_eq!(row_bytes(vec![1, 3, 100], 10), 6);
+        assert_eq!(row_bytes(vec![5; 4], 10), 2);
+        // Hidden characters are written out after the cut, and a cut never
+        // splits a character.
+        let text = format!("a{}", "\u{202e}".repeat(MAX_SHOWN_BYTES));
+        let own = Walked { shells: vec![RepoSkillShell { skill: "x".into(), command: text, from: None, cut: None }], shell_files: vec!["f\u{202e}".into()], ..Walked::default() };
+        let got = assemble(&Own::default(), own).unwrap().skill_shells.remove(0);
+        assert!(got.command.starts_with("a\\u{202e}\\u{202e}") && got.command.ends_with("\\u{202e}"));
+        assert_eq!(got.cut.unwrap(), RepoCut { file: "f\\u{202e}".into(), more: MAX_SHOWN_BYTES - (MAX_SHOWN_BYTES - 1) / 3 });
     }
 
     /// Each name is shown on one line, with every character that could hide

@@ -180,8 +180,10 @@ export const EPIKU_HUMAN_ONLY = [
   /(^|\/)\.gitattributes$/i, /(^|\/)\.gitmodules$/i,
   // Real project plans: read-only for agents, and nothing of theirs may be copied anywhere.
   /^data(\/|$)/i,
-  // Authentication and tokens.
-  /^lib\/(identidad|auth|api)\.[cm]?[jt]sx?$/i, /^scripts\/tokens\.py$/i,
+  // Authentication, tokens and credentials.
+  /^lib\/(identidad|auth|api|person-tokens|unknown-route|github-(app(-[^/]*)?|user-access|webhook)|link-(authorization|return|creation|changes|request|reconcile))\.[cm]?[jt]sx?$/i,
+  /^scripts\/tokens\.py$/i, /^lib\/oauth(\/|$)/i, /^components\/consent\.[jt]sx?$/i,
+  /^app\/api\/(personas\/tokens|\[\.\.\.path\]|oauth|github|proyectos\/\[id\]\/links)(\/|$)/i, /^app\/(oauth\/authorize|github\/callback)(\/|$)/i,
   // Deploy and environment configuration.
   /^next\.config\.[^/]+$/i, /^vercel\.json$/i, /^\.vercel(\/|$)/i, /^\.vercelignore$/i,
   /^\.npmrc$/i, /^\.nvmrc$/i, /(^|\/)\.env[^/]*$/i,
