@@ -1518,14 +1518,13 @@ fn in_git_dir(p: &Path) -> bool {
     p.ancestors().any(|d| name(d) == ".git" || (name(d) == "hooks" && d.parent().is_some_and(is_bare)))
 }
 
-/// The path regexes denied inside the granted root `root` of `kind`, so no
-/// stage plants a Git hook there (#1900). In a state dir, which may be a repo
-/// of the person's: what makes a folder a repo, a `.git` or a bare one's
-/// `HEAD`, at any depth and, when it is a bare repo already, what git takes
-/// its hooks and config from. In a `$TMPDIR` in `home`: the `.git` it holds,
-/// a repo they pointed it at. Any other temp folder is a command's to make
-/// repos in. Not covered: moving in a folder that already holds one. Reads
-/// the filesystem.
+/// The path regexes denied inside the granted root `root` of `kind`, for
+/// Git's own files (#1900). In a state dir, which may be a repo of the
+/// person's: what makes a folder a repo, a `.git` or a bare one's `HEAD`, at
+/// any depth and, when it is a bare repo already, what git takes its hooks
+/// and config from. In a `$TMPDIR` in `home`: the `.git` it holds, a repo
+/// they pointed it at. Any other temp folder is a command's to make repos
+/// in. Reads the filesystem.
 fn git_denies(root: &str, kind: RootKind, home: Option<&str>) -> Vec<String> {
     let r = regex_escape(root.trim_end_matches('/'));
     let holds = |name: &str| std::fs::symlink_metadata(Path::new(root).join(name)).is_ok();
@@ -1892,6 +1891,7 @@ struct WriteRoots {
     subpaths: Vec<String>,
     /// The system root dirs themselves (as given and as realpaths), denied as
     /// paths so a stage can write inside them but never remove or replace one.
+    /// A state dir that was left out is among them (#1900).
     system_roots: Vec<String>,
     /// Writable single files (`~/.claude.json`, an existing
     /// `.credentials.json`, and their realpaths).
@@ -2005,7 +2005,15 @@ fn assemble_write_roots(
                 out.subpaths.extend(paths.iter().cloned());
                 out.system_roots.extend(paths);
             }
-            Err(why) => out.refused.push(left_out(why, kind)),
+            Err(why) => {
+                out.refused.push(left_out(why, kind));
+                // Pinned all the same, with where it leads: neither may be
+                // replaced, since the next launch reads them again.
+                if is_state_dir {
+                    out.system_roots.extend(crate::talk_guard::resolve(Path::new(&r)).map(|p| p.to_string_lossy().into_owned()));
+                    out.system_roots.push(r);
+                }
+            }
         }
     }
     if let Some(c) = claude.as_deref() {
@@ -4408,6 +4416,10 @@ mod tests {
             let roots = assemble_write_roots(&[], Some(&h), None, None, current_uid(), &PrivateBases::default());
             let r = link.to_string_lossy().into_owned();
             assert!(!roots.subpaths.iter().any(|s| s == &r || Path::new(s).starts_with(home.join(t))), "{t}: {:?}", roots.subpaths);
+            // Neither the link nor the folder it leads to can be replaced.
+            for pin in [r.clone(), home.join(t).to_string_lossy().into_owned()] {
+                assert!(roots.system_roots.contains(&pin), "{pin}: {:?}", roots.system_roots);
+            }
             let why = format!("{r} resolves to {}, outside its Claude Code folder", home.join(t).display());
             assert!(roots.refused.iter().any(|w| w.starts_with(&why) && w.ends_with(RootKind::StateDir(&[]).fix())), "{t}: {:?}", roots.refused);
             std::fs::remove_file(&link).unwrap();
@@ -4415,6 +4427,15 @@ mod tests {
             let roots = assemble_write_roots(&[], Some(&h), None, Some(&cfg), current_uid(), &PrivateBases::default());
             assert!(roots.refused.is_empty(), "{t}: {:?}", roots.refused);
         }
+        // Pinned in the profile too, and where a link leads that isn't made yet.
+        symlink(home.join("src/other-repo/new"), home.join(".claude/debug")).unwrap();
+        let (profile, refused) = profile_and_refusals_for(Some(&h), None, None, None, &[], &[]).unwrap();
+        assert!(refused.len() == 1 && refused[0].contains("doesn't resolve"), "{refused:?}");
+        let denies = &profile[profile.find("(deny file-write*\n").unwrap()..];
+        for pin in [format!("{h}/.claude/debug"), format!("{h}/src/other-repo/new")] {
+            assert_eq!(denies.matches(&format!("(literal {})", sbpl_string(&pin))).count(), 2, "{pin}");
+        }
+        std::fs::remove_file(home.join(".claude/debug")).unwrap();
         // Linked into one, it is granted; never the folder itself, nor a
         // folder that can be a whole cloud drive.
         for (t, ok) in [
@@ -6378,6 +6399,7 @@ mod tests {
         assert!(sandboxed(format!("mkdir -p '{p}/s/subagents' && echo x >> '{p}/s.jsonl' && echo y > '{p}/s.tmp' && mv '{p}/s.tmp' '{p}/s2.jsonl' && echo z > '{p}/s/subagents/a.jsonl'")));
         assert!(sandboxed(format!("echo 1 > '{c}/sessions/1.json' && echo e > '{c}/shell-snapshots/snap.sh' && mkdir -p '{c}/file-history/s' && mkdir -p '{c}/session-env/s' && mkdir -p '{c}/tasks/l'")));
         assert!(sandboxed(format!("echo '{{}}' > '{h}/.claude.json'")));
+        assert!(sandboxed(format!("echo x > '{p}/.gitignore' && echo x > '{p}/a.git.txt' && mkdir '{p}/headers'")), "names like Git's are fine");
         assert_eq!(std::fs::read_to_string(format!("{p}/s.jsonl")).unwrap(), "x\n");
         // The login-refresh lock and its sidecar, so an expired token can be
         // refreshed.
@@ -6418,17 +6440,50 @@ mod tests {
             // Through a link planted in a writable state dir.
             format!("ln -s '{c}/skills' '{p}/to-skills' && mkdir -p '{p}/to-skills/y' && echo x > '{p}/to-skills/y/SKILL.md'"),
             format!("ln -s '{c}/settings.json' '{p}/to-settings' && echo x >> '{p}/to-settings'"),
+            // A repo in a state dir (#1900), in any case.
+            format!("mkdir '{p}/.git'"),
+            format!("mkdir '{p}/.GIT'"),
+            format!("echo x > '{p}/HEAD'"),
+            format!("git init -q '{c}/plans'"),
         ];
         for script in &denied {
             assert!(!sandboxed(script.clone()), "must be denied: {script}");
         }
         assert_eq!(std::fs::read_to_string(format!("{c}/settings.json")).unwrap(), "{}\n");
         assert_eq!(std::fs::read_to_string(format!("{c}/skills/existing/SKILL.md")).unwrap(), "original\n");
-        for gone in ["skills/x", "skills/existing/other.md", "settings.local.json", "hooks", "agents/a.md", "commands", "plugins", "CLAUDE.md", "projects/-ws/memory", "remote-settings.json", "mcp.json", ".config.json", "mods", "dev-mods", ".credentials.json", "anything-new", ".oauth_refresh.lockx", ".oauth_refresh", ".oauth_refresh.lock.linked", "skills/y"] {
+        for gone in ["skills/x", "skills/existing/other.md", "settings.local.json", "hooks", "agents/a.md", "commands", "plugins", "CLAUDE.md", "projects/-ws/memory", "remote-settings.json", "mcp.json", ".config.json", "mods", "dev-mods", ".credentials.json", "anything-new", ".oauth_refresh.lockx", ".oauth_refresh", ".oauth_refresh.lock.linked", "skills/y", "projects/-ws/.git", "projects/-ws/HEAD", "plans/.git"] {
             assert!(std::fs::symlink_metadata(format!("{c}/{gone}")).is_err(), "{gone} was created");
         }
         let plans = std::fs::symlink_metadata(format!("{c}/plans")).unwrap();
         assert!(plans.is_dir() && !plans.file_type().is_symlink(), "plans/ is still the real dir");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn seatbelt_keeps_the_git_files_of_a_state_dir_that_is_a_bare_repo() {
+        // #1900: only this one has the second pattern (`git_denies`).
+        let dir = tempfile::tempdir().unwrap();
+        let h = canonical_string(dir.path());
+        let plans = format!("{h}/.claude/plans");
+        ensure_home_roots(&h, None);
+        for d in ["objects", "refs", "hooks"] {
+            std::fs::create_dir(format!("{plans}/{d}")).unwrap();
+        }
+        std::fs::write(format!("{plans}/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(format!("{plans}/config"), "[core]\n").unwrap();
+        let (profile, refused) = profile_and_refusals_for(Some(&h), None, None, None, &[], &[]).unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+        let sandboxed = |script: String| -> bool {
+            let (prog, args) = sandbox_argv(OsStr::new("bash"), &["-c".to_string(), script], &profile);
+            std::process::Command::new(prog).args(args).output().map(|o| o.status.success()).unwrap_or(false)
+        };
+        assert!(sandboxed(format!("echo x > '{plans}/a.md' && echo x > '{plans}/objects/x'")), "a plan can still be saved");
+        for file in ["hooks/pre-commit", "Hooks/pre-commit", "config", "config.lock", "commondir", "HEAD"] {
+            assert!(!sandboxed(format!("echo x >> '{plans}/{file}'")), "must be denied: {file}");
+        }
+        assert!(!sandboxed(format!("mv '{plans}/hooks' '{plans}/old'")));
+        assert_eq!(std::fs::read_to_string(format!("{plans}/config")).unwrap(), "[core]\n");
+        assert_eq!(std::fs::read_dir(format!("{plans}/hooks")).unwrap().count(), 0);
     }
 
     #[test]
