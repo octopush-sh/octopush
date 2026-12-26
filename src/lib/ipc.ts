@@ -3022,6 +3022,10 @@ export interface ReadinessCheck {
    *  no longer sends your gateway token as x-api-key …", when the stage env has
    *  a gateway token and nothing that sets x-api-key (#1819). */
   gatewayNotice?: string | null;
+  /** A warning that is no verdict: the Claude Code row's
+   *  "CLAUDE_CODE_EXTRA_BODY sets thinking to disabled or between_tools …",
+   *  which Sonnet 5.6 refuses (#1855). */
+  thinkingNotice?: string | null;
 }
 
 /** A Claude Code fix worth updating for (mirrors Rust `agent_adapter::RecommendedFix`).

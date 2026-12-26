@@ -263,6 +263,26 @@ describe("ReadinessCard · recommended Claude Code note", () => {
     expect(within(r).queryByTestId("readiness-notice")).not.toBeInTheDocument();
   });
 
+  it("warns under the Claude Code row that Sonnet 5.6 refuses the thinking override", async () => {
+    const thinkingNotice =
+      "CLAUDE_CODE_EXTRA_BODY sets thinking to disabled or between_tools, which Sonnet 5.6 (the sonnet alias) refuses: crew stages on Sonnet will fail. Remove that override, or pin those stages to claude-sonnet-5-5.";
+    readinessCheck.mockResolvedValue([row({ id: "claude", label: "Claude Code", value: "2.1.354", thinkingNotice })]);
+    render(<ReadinessCard />);
+    const r = await screen.findByTestId("readiness-row-claude");
+    expect(r).toHaveAttribute("data-status", "ok");
+    const line = within(r).getByTestId("readiness-thinking-notice");
+    expect(line).toHaveTextContent(thinkingNotice);
+    expect(line).toHaveAttribute("data-tour", "settings-readiness-sonnet-thinking");
+    expect(line).toHaveClass("text-octo-warning");
+  });
+
+  it("shows no thinking warning when the row has none", async () => {
+    readinessCheck.mockResolvedValue([row({ id: "claude", label: "Claude Code", value: "2.1.354", thinkingNotice: null })]);
+    render(<ReadinessCard />);
+    const r = await screen.findByTestId("readiness-row-claude");
+    expect(within(r).queryByTestId("readiness-thinking-notice")).not.toBeInTheDocument();
+  });
+
   it("shows no gateway warning when the row has none", async () => {
     readinessCheck.mockResolvedValue([row({ id: "claude", label: "Claude Code", value: "2.1.353", gatewayNotice: null })]);
     render(<ReadinessCard />);

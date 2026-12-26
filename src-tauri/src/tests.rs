@@ -11065,6 +11065,65 @@ mod orchestrator_tests {
         assert!(!seen.lock().is_empty());
     }
 
+    /// A stage both halts could stop (#1822, #1855): the repo hooks come
+    /// first, since they stop it before Claude Code starts. Once approved, the
+    /// stage runs and the model's rule stops it. Neither escalates.
+    #[tokio::test]
+    async fn the_repo_hooks_stop_comes_before_the_models_rule() {
+        use crate::orchestrator::cli_runner::{apply_model_rule_refused, failed_stage, OPUS_RETENTION_REFUSED, SONNET_THINKING_REFUSED};
+        use crate::orchestrator::launch::REPO_HOOKS_ON;
+        /// A CLI stage the API answers with a 400.
+        struct RefusedRunner(&'static str, Arc<Mutex<usize>>);
+        #[async_trait::async_trait]
+        impl AgentRunner for RefusedRunner {
+            async fn run(&self, stage: &StageSpec, _: &StageInput, _: &StageContext) -> crate::error::AppResult<StageOutcome> {
+                *self.1.lock() += 1;
+                Ok(apply_model_rule_refused(failed_stage(self.0), &stage.agent_model, None, ""))
+            }
+        }
+        let retention = "API Error: 400 This model requires 30-day data retention";
+        let thinking = "API Error: 400 thinking.type: 'disabled' is not supported for this model";
+        for (model, says, rule) in [
+            ("claude-opus-5-6", retention, OPUS_RETENTION_REFUSED),
+            ("claude-sonnet-5-6", thinking, SONNET_THINKING_REFUSED),
+        ] {
+            let (db, ws) = db_with_workspace();
+            let (checkout, cli) = hooked_workspace(&db);
+            db.lock()
+                .conn_ref()
+                .execute("UPDATE pipeline_stages SET agent_model = ?1, escalate_model = 'claude-opus-5-5' WHERE pipeline_id = ?2", [model, &cli])
+                .unwrap();
+            ship_nothing_in_w1(&db);
+            let (_home, off) = user_settings(r#"{"disableAllHooks": true}"#, &[]);
+            let calls = Arc::new(Mutex::new(0));
+            let runner = Box::new(RefusedRunner(says, Arc::clone(&calls)));
+            let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+            let orch = Arc::new(Orchestrator::new_with_runner(Arc::clone(&db), sink, runner).with_switches(off.clone()));
+            let run = db.lock().create_run(&ws, &cli, "t", None, None, &[]).unwrap();
+            db.lock().pin_run_off(&run, HOOKS_OFF).unwrap();
+            let halt = || {
+                let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+                assert_eq!((stage.status.as_str(), stage.escalated), ("failed", false), "{model}");
+                (stage.id, stage.error.unwrap())
+            };
+
+            assert_eq!(orch.run_to_pause(&run).await.unwrap(), RunStatus::Paused);
+            let (id, error) = halt();
+            assert_eq!(error.lines().last(), Some(REPO_HOOKS_ON), "{model}: {error}");
+            assert!(!error.contains(rule));
+            assert_eq!(*calls.lock(), 0, "{model}: nothing was sent");
+
+            let path = checkout.path().to_string_lossy().to_string();
+            let notice = crate::commands::repo_hooks_notice_in(&db, &off, path, Some(ws.clone())).await.unwrap().unwrap();
+            db.lock().ack_repo_hooks("p1", &notice.approves).unwrap();
+            orch.rerun_from_stage(&run, &id, None).await.unwrap();
+            let (_, error) = halt();
+            assert_eq!(error.lines().nth(1), Some(rule), "{model}: {error}");
+            assert!(!error.contains(REPO_HOOKS_ON));
+            assert_eq!(*calls.lock(), 1, "{model}: it ran once and wasn't escalated");
+        }
+    }
+
     /// #1822: what a run keeps off is additive: a database from before it
     /// loads, and its runs keep nothing off, as they always ran.
     #[test]
