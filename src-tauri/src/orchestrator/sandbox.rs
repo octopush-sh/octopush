@@ -303,6 +303,33 @@ struct ClaudeLinks {
     denies: WriteRules,
     /// What the person is told, when that place is the mission's workspace.
     note: Option<String>,
+    /// The config closed in that workspace, for [`with_kept_note`].
+    closed: Vec<ClosedConfig>,
+}
+
+/// One config entry closed in a mission's workspace, wherever it leads there.
+#[derive(Debug)]
+struct ClosedConfig {
+    mission: PathBuf,
+    /// Its place in `mission`.
+    rel: PathBuf,
+    /// Its place in the config dir, as the environment gives that one.
+    given: PathBuf,
+    /// The name the person knows it by, such as `~/.claude/settings.json`.
+    shown: String,
+}
+
+impl ClosedConfig {
+    /// What finds it, or something in it, in a line of a command's output: by
+    /// its place in the workspace, as Git names a file, or by a whole path, in
+    /// any letter case; right after a quote or, in a line with none before it,
+    /// as a word of its own. `old/claude/settings.json` is another file. Pure.
+    fn named(&self) -> Option<regex::Regex> {
+        let whole = [&self.mission.join(&self.rel), &self.given].map(|p| ci_path_regex(p)).join("|");
+        let rel = ci_path_regex(&self.rel);
+        let path = format!(r"(?:{})?(?:{whole})|(?:\./)?{}", ci_path_regex(Path::new(DATA_VOLUME)), rel.strip_prefix('/')?);
+        regex::Regex::new(&format!(r#"(?:['"`]|^(?:[^'"`]*[\s:(=])?)(?:{path})(?:$|[/\s'"`:,;)])"#)).ok()
+    }
 }
 
 /// Keep the Claude Code config dirs `dirs` (each as given, and as the person
@@ -326,6 +353,7 @@ fn claude_links(dirs: &[(String, &str)], write_roots: &[String], missions: &[Str
     let inside = |place: &Path| missions.iter().any(|m| within_folded(place, m));
     let mut denies = WriteRules::default();
     let mut led: Vec<String> = Vec::new();
+    let mut closed: Vec<ClosedConfig> = Vec::new();
     for (dir, shown) in dirs {
         let real = unaliased(&canonical_lenient(Path::new(dir)));
         if missions.contains(&real) {
@@ -344,8 +372,13 @@ fn claude_links(dirs: &[(String, &str)], write_roots: &[String], missions: &[Str
                 ClaudeEntry::Own if around(end) => continue,
                 _ => {}
             }
-            if entry != ClaudeEntry::State && inside(end) && !inside(&real) {
-                led.push(format!("{shown}/{}", name.display()));
+            if let Some(mission) = missions.iter().find(|m| entry != ClaudeEntry::State && within_folded(end, m)) {
+                let shown = format!("{shown}/{}", name.display());
+                if !inside(&real) {
+                    led.push(shown.clone());
+                }
+                let rel = end.components().skip(mission.components().count()).collect();
+                closed.push(ClosedConfig { mission: mission.clone(), rel, given: Path::new(dir).join(&name), shown });
             }
             for (place, root) in trail.iter().flat_map(|p| write_roots.iter().map(move |r| (p, r.as_path()))) {
                 for up in place.ancestors().take_while(|p| within_folded(p, root)) {
@@ -370,13 +403,18 @@ fn claude_links(dirs: &[(String, &str)], write_roots: &[String], missions: &[Str
     denies.dedup();
     led.sort();
     led.dedup();
-    let shown = led.get(..LED_SHOWN).unwrap_or(&led).join(", ");
     let note = match led.len() {
         0 => None,
-        1 => Some(cant_edit(&format!("{shown} leads into this workspace"), "it")),
-        n => Some(cant_edit(&format!("{shown}{} lead into this workspace", if n > LED_SHOWN { " and more" } else { "" }), "them")),
+        1 => Some(cant_edit(&format!("{} leads into this workspace", first_few(&led)), "it")),
+        _ => Some(cant_edit(&format!("{} lead into this workspace", first_few(&led)), "them")),
     };
-    Ok(ClaudeLinks { denies, note })
+    Ok(ClaudeLinks { denies, note, closed })
+}
+
+/// The first [`LED_SHOWN`] of `names`, and whether there are more. Pure.
+fn first_few(names: &[String]) -> String {
+    let more = if names.len() > LED_SHOWN { " and more" } else { "" };
+    format!("{}{more}", names.get(..LED_SHOWN).unwrap_or(names).join(", "))
 }
 
 /// The user's `CLAUDE_CONFIG_DIR`, as a stage sees it, when it is absolute.
@@ -384,7 +422,7 @@ fn env_config_dir() -> Option<String> {
     claude_config_dir(crate::orchestrator::cli_runner::stage_env_value("CLAUDE_CONFIG_DIR").as_deref()).0
 }
 
-/// How many of the entries that lead into a workspace [`claude_links`] names.
+/// How many config entries a note names ([`first_few`]).
 const LED_SHOWN: usize = 3;
 
 /// What the person is told about Claude Code config a stage would work on:
@@ -2896,17 +2934,27 @@ fn places_left_out(home: Option<&str>, tmpdir: Option<&str>) -> Option<String> {
 /// `Err` when it is all of it, so nothing sandboxed can work there. `Ok(None)`
 /// off macOS, where no sandbox runs. Reads the environment and the filesystem.
 pub fn claude_links_note(roots: &[String]) -> Result<Option<String>, String> {
+    workspace_links(roots).map(|links| links.note)
+}
+
+/// [`claude_links`] for the workspace `roots` and the config dirs of the
+/// environment; none off macOS.
+fn workspace_links(roots: &[String]) -> Result<ClaudeLinks, String> {
     let home = std::env::var("HOME").ok().filter(|h| cfg!(target_os = "macos") && Path::new(h).is_absolute());
-    let Some(home) = home else { return Ok(None) };
+    let Some(home) = home else { return Ok(ClaudeLinks::default()) };
     let named = env_config_dir();
-    claude_links(&claude_shown_dirs(&home, named.as_deref()), &[], roots).map(|links| links.note)
+    claude_links(&claude_shown_dirs(&home, named.as_deref()), &[], roots)
 }
 
 /// `out`, what a command sandboxed to `roots` printed in-process, with a note
 /// on what its sandbox leaves out ([`commands_left_out`], #1900) and one on
 /// the config its workspace holds ([`claude_links_note`]) when it failed
-/// because something wasn't permitted, as the read-only note does.
+/// because something wasn't permitted, as the read-only note does. One that
+/// worked gets only what [`with_kept_note`] says.
 pub fn note_left_out(out: String, ok: bool, roots: &[String]) -> String {
+    if ok {
+        return with_kept_note(out, || workspace_links(roots).unwrap_or_default().closed);
+    }
     let left_out = || commands_left_out().map(|places| format!("Left out of this command's sandbox: {places}"));
     with_notes(out, ok, || left_out().into_iter().chain(claude_links_note(roots).ok().flatten()).collect())
 }
@@ -2921,10 +2969,58 @@ fn with_notes(mut out: String, ok: bool, notes: impl FnOnce() -> Vec<String>) ->
         return out;
     }
     for note in notes() {
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push_str(&format!("({note}.)"));
+        push_note(&mut out, &note);
+    }
+    out
+}
+
+fn push_note(out: &mut String, note: &str) {
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&format!("({note}.)"));
+}
+
+/// `out`, what a sandboxed command that worked printed, with a note when it
+/// went on without config it couldn't change: Git moves to another branch,
+/// say, leaves there the file it can't replace and still ends well, so a
+/// commit of everything would undo what that branch says. Only for a line that
+/// both says so and names one of the `closed` entries, so a warning about
+/// anything else adds nothing; and Git is mentioned only when it shows that
+/// entry as changed, which it doesn't after a merge that stopped there. Reads
+/// the workspace's Git status, for such a line only.
+fn with_kept_note(mut out: String, closed: impl FnOnce() -> Vec<ClosedConfig>) -> String {
+    let refused = |line: &&str| {
+        let line = line.to_ascii_lowercase();
+        line.contains("not permitted") || line.contains("unable to unlink")
+    };
+    let lines: Vec<&str> = out.lines().filter(refused).collect();
+    if lines.is_empty() {
+        return out;
+    }
+    let mut kept = closed();
+    kept.retain(|c| c.named().is_some_and(|re| lines.iter().any(|l| re.is_match(l))));
+    // What Git shows as changed in the working tree; a folder it doesn't track
+    // comes as one.
+    let mut shows: std::collections::HashMap<PathBuf, Vec<PathBuf>> = Default::default();
+    let (changed, same): (Vec<ClosedConfig>, Vec<ClosedConfig>) = kept.into_iter().partition(|c| {
+        let files = shows.entry(c.mission.clone()).or_insert_with(|| {
+            let files = crate::git_ops::status_files(&c.mission).map(|s| s.changed_files).unwrap_or_default();
+            files.into_iter().filter(|f| f.unstaged).map(|f| PathBuf::from(f.path)).collect()
+        });
+        files.iter().any(|f| within_folded(f, &c.rel) || within_folded(&c.rel, f))
+    });
+    let (kept, git) = match changed.is_empty() {
+        true => (same, ""),
+        false => (changed, ". Git now shows it as changed, so a commit of everything would put the old version on this branch"),
+    };
+    let mut names: Vec<String> = kept.into_iter().map(|c| c.shown).collect();
+    names.sort();
+    // One in another that is named too, such as a hook, says nothing more.
+    names.dedup_by(|b, a| Path::new(b).starts_with(a));
+    if !names.is_empty() {
+        let note = format!("The command went on, but this Claude Code config, closed to the sandbox, stayed as it was: {}{git}", first_few(&names));
+        push_note(&mut out, &note);
     }
     out
 }
@@ -5061,6 +5157,11 @@ mod tests {
             if cfg!(target_os = "macos") {
                 let note = claude_links_note(std::slice::from_ref(&ws)).unwrap().unwrap();
                 assert!(note.starts_with("$CLAUDE_CONFIG_DIR leads into this workspace"), "{note}");
+                // A command says it when it failed, or what it went on without.
+                let refused = "rm: a/claude-x/settings.json: Operation not permitted";
+                let said = |ok: bool| note_left_out(refused.to_string(), ok, std::slice::from_ref(&ws));
+                assert!(said(false).ends_with(&format!("({note}.)")), "{}", said(false));
+                assert!(said(true).ends_with("stayed as it was: $CLAUDE_CONFIG_DIR/settings.json.)"), "{}", said(true));
             }
         });
     }
@@ -5112,6 +5213,87 @@ mod tests {
         // Nor what the person keeps there that holds the workspace or is it.
         assert!(told(&[(".claude/repos", "code")], "code/app", None, None).is_empty());
         assert!(told(&[], ".claude/my-project", None, None).is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_command_that_went_on_without_linked_config_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let files = ["dotfiles/claude/settings.json", "dotfiles/claude/hooks/pre.sh", "dotfiles/claude/agents/a.md", "dotfiles/README.md"];
+        let home = linked_home(&base, &files, &[(".claude", "dotfiles/claude")]);
+        let (h, ws) = (home.display().to_string(), home.join("dotfiles").display().to_string());
+        let git = |script: &str| {
+            let script = format!("cd '{ws}' && {}", script.replace("git commit", "git -c user.name=t -c user.email=t@example.com commit -q"));
+            assert!(std::process::Command::new("bash").args(["-c", &script]).status().unwrap().success(), "{script}");
+        };
+        // What is added to the output of a command that worked.
+        let added = |out: &str| {
+            let closed = || claude_links(&claude_shown_dirs(&h, None), &[], std::slice::from_ref(&ws)).unwrap().closed;
+            with_kept_note(out.to_string(), closed).strip_prefix(out).unwrap().to_string()
+        };
+        let kept = |names: &str| format!("\n(The command went on, but this Claude Code config, closed to the sandbox, stayed as it was: {names}.)");
+        let changed = |names: &str| {
+            kept(&format!("{names}. Git now shows it as changed, so a commit of everything would put the old version on this branch"))
+        };
+        let settings = "~/.claude/settings.json";
+        let checkout = "error: unable to unlink old 'claude/settings.json': Operation not permitted\nSwitched to branch 'other'\nM\tclaude/settings.json";
+        git("git init -q && git add -A && git commit -m a");
+
+        // Git shows nothing as changed, as after a merge that stopped there in
+        // a longer command, so the note doesn't mention it. The entry is found
+        // by each way a program names it.
+        assert_eq!(added(checkout), kept(settings));
+        for named in [
+            "rm: claude/settings.json: Operation not permitted".to_string(),
+            "bash: line 1: ./claude/settings.json: Operation not permitted".into(),
+            "mv: rename claude/settings.json to old.json: Operation not permitted".into(),
+            "error: unable to unlink old 'Claude/Settings.json': Permission denied".into(),
+            format!("rm: {ws}/claude/settings.json: Operation not permitted"),
+            format!("rm: {DATA_VOLUME}{ws}/claude/settings.json: Operation not permitted"),
+            format!("PermissionError: [Errno 1] Operation not permitted: '{h}/.claude/settings.json'"),
+        ] {
+            assert_eq!(added(&named), kept(settings), "{named}");
+        }
+
+        // On a branch with its own version, which couldn't be put there.
+        git("echo other > claude/settings.json && git commit -am b && printf x > claude/settings.json");
+        assert_eq!(added(checkout), changed(settings));
+        assert_eq!(added(&format!("{checkout}\n")), changed(settings)[1..], "on a line of its own");
+        // Only what Git shows, when another refusal is beside it.
+        assert_eq!(added(&format!("{checkout}\nrm: claude/hooks/pre.sh: Operation not permitted")), changed(settings));
+        // One the branch added, and one it removed.
+        git("echo n > claude/agents/new.md && git add claude/agents && git commit -m c && rm claude/agents/new.md");
+        assert_eq!(added("error: unable to create file claude/agents/new.md: Operation not permitted"), changed("~/.claude/agents"));
+        git("git rm -q --cached claude/hooks/pre.sh && git commit -m d");
+        assert_eq!(added("warning: unable to unlink 'claude/hooks/pre.sh': Operation not permitted"), changed("~/.claude/hooks"));
+
+        // Nothing for a warning about anything else, though that config does
+        // show as changed.
+        for harmless in [
+            "bash: child setpgid (501 to 501): Operation not permitted",
+            "tar: ./notes.md: could not set the owner: Operation not permitted",
+            "warning: unable to unlink 'node_modules/.cache/x': Operation not permitted",
+            // Nor for the config named in a line that says no such thing.
+            " M claude/settings.json",
+            "claude/settings.json: ok\nchown: notes.md: Operation not permitted",
+        ] {
+            assert_eq!(added(harmless), "", "{harmless}");
+        }
+        // Nor for a line that names another path.
+        for other in ["old/claude/settings.json", "old-claude/settings.json", "my claude/settings.json", "claude/settings.json.bak", "claude/notes.md", "claude", "README.md", "/claude/settings.json"] {
+            assert_eq!(added(&format!("error: unable to unlink old '{other}': Operation not permitted")), "", "{other}");
+        }
+        for other in ["old/claude/settings.json", "old-claude/settings.json", "claude/settings.json.bak", "claude/notes.md"] {
+            assert_eq!(added(&format!("rm: {other}: Operation not permitted")), "", "{other}");
+        }
+        assert_eq!(with_kept_note("done\n".into(), || unreachable!("nothing was refused")), "done\n");
+
+        // Several, by the first few.
+        git("git rm -q --cached -r claude && git commit -m e");
+        let lines = ["settings.json", "hooks/pre.sh", "agents/a.md", "CLAUDE.md"].map(|f| format!("warning: unable to unlink 'claude/{f}': Operation not permitted"));
+        assert_eq!(added(&lines[..3].join("\n")), changed("~/.claude/agents, ~/.claude/hooks, ~/.claude/settings.json"));
+        assert_eq!(added(&lines.join("\n")), changed("~/.claude/CLAUDE.md, ~/.claude/agents, ~/.claude/hooks and more"));
     }
 
     #[test]
@@ -7277,27 +7459,37 @@ mod tests {
         // A command as Talk and an API stage run it, with the note at its end.
         let run = |script: &str| {
             let (ok, out) = run_sandboxed(&profile, &format!("cd '{ws}' && {script}"));
-            let note = || claude_links(&claude_shown_dirs(&h, None), &[], std::slice::from_ref(&ws)).unwrap().note;
-            (ok, with_notes(out, ok, || note().into_iter().collect()))
+            let links = || claude_links(&claude_shown_dirs(&h, None), &[], std::slice::from_ref(&ws)).unwrap();
+            let out = match ok {
+                true => with_kept_note(out, || links().closed),
+                false => with_notes(out, ok, || links().note.into_iter().collect()),
+            };
+            (ok, out)
         };
         let read = |file: &str| std::fs::read_to_string(format!("{ws}/{file}")).unwrap();
         const NOTE: &str = "(~/.claude leads into this workspace, so a sandboxed stage can't edit it; use a mission without the sandbox.)";
+        const WENT_ON: &str = "(The command went on, but this Claude Code config, closed to the sandbox, stayed as it was: ~/.claude/settings.json";
         // Git works on the rest of the repo, a branch of its own included.
         let (ok, out) = run(&format!("git checkout -q -b mine && echo mine > notes.md && git add notes.md && {commit} -m c && git checkout -q main"));
-        assert!(ok && !out.contains(NOTE), "{out}");
+        assert!(ok && !out.contains("~/.claude"), "{out}");
         // Taking the config of the other branch fails, and says why.
         for script in ["git checkout other -- claude/settings.json", "git checkout -f other"] {
             let (ok, out) = run(script);
             assert!(!ok && out.contains("not permitted") && out.ends_with(NOTE), "{script}: {out}");
             assert_eq!(read("claude/settings.json"), "main\n", "{script}");
         }
+        // There and back in one command: Git shows nothing as changed.
+        let (ok, out) = run("git checkout -f other; git checkout -q -f main; echo done");
+        assert!(ok && out.ends_with(&format!("{WENT_ON}.)")), "{out}");
         // Git moves to that branch all the same, but for the config, which it
-        // reports as changed.
-        let (_, out) = run("git checkout -q -f main; git checkout other; git status --short");
-        assert!(out.contains("not permitted") && out.contains(" M claude/settings.json"), "{out}");
+        // reports as changed: the command worked, and says so.
+        let (ok, out) = run("git checkout other");
+        let git = "Git now shows it as changed, so a commit of everything would put the old version on this branch";
+        assert!(ok && out.contains("not permitted") && out.ends_with(&format!("{WENT_ON}. {git}.)")), "{out}");
+        assert!(run("git status --short").1.contains(" M claude/settings.json"));
         assert_eq!((read("claude/settings.json"), read("README.md")), ("main\n".to_string(), "other\n".to_string()));
         let (ok, out) = run("echo x >> README.md && git add README.md");
-        assert!(ok, "the rest is still worked on: {out}");
+        assert!(ok && !out.contains("~/.claude"), "the rest is still worked on: {out}");
     }
 
     #[test]
