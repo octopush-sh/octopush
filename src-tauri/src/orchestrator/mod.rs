@@ -454,6 +454,10 @@ pub struct Orchestrator {
     /// Set by the app only (`with_mcp`): the detached worker never reads the
     /// Keychain, so its stages run without MCP and say so.
     mcp: Option<Arc<crate::mcp::McpRegistry>>,
+    /// Where the user's own hooks switches and the managed settings that
+    /// outrank them are read from (#1822): a Routine's fire and a stage that
+    /// keeps them off ask it.
+    pub(crate) switches: crate::repo_hooks::SwitchSource,
     /// Drive tests: the proof a First build's boundary gets instead of the
     /// real self-test (`first_build::prove_boundary`). Not in the app.
     #[cfg(test)]
@@ -495,6 +499,12 @@ impl Orchestrator {
             bridge_watch: Mutex::new(std::collections::HashMap::new()),
             transcripts_root: crate::transcripts::projects_root(),
             mcp: None,
+            // Never the real settings in a test (`with_switches` sets some).
+            switches: if cfg!(test) {
+                crate::repo_hooks::SwitchSource::none()
+            } else {
+                crate::repo_hooks::SwitchSource::this_mac().probing()
+            },
             #[cfg(test)]
             test_boundary_proof: Mutex::new(None),
             #[cfg(test)]
@@ -515,6 +525,14 @@ impl Orchestrator {
     /// `~/.claude/projects` (tests).
     pub fn with_transcripts_root(mut self, root: std::path::PathBuf) -> Self {
         self.transcripts_root = root;
+        self
+    }
+
+    /// Tests: read the user's hooks switches and the managed settings from
+    /// `switches`.
+    #[cfg(test)]
+    pub(crate) fn with_switches(mut self, switches: crate::repo_hooks::SwitchSource) -> Self {
+        self.switches = switches;
         self
     }
 
@@ -551,6 +569,7 @@ impl Orchestrator {
                 .join(format!("octopush-test-transcripts-{}", std::process::id()))
                 .join("none"),
             mcp: None,
+            switches: crate::repo_hooks::SwitchSource::none(),
             #[cfg(test)]
             test_boundary_proof: Mutex::new(None),
             #[cfg(test)]
@@ -627,6 +646,12 @@ impl Orchestrator {
         if !crate::sync::sync_active(crate::sync::SyncKind::History) {
             return;
         }
+        self.upload_ended_run(run_id);
+    }
+
+    /// [`Self::sync_run_history`] past its gates: upload the run, then its
+    /// detail, in a task of its own. `None` when there is nothing to send.
+    pub(crate) fn upload_ended_run(&self, run_id: &str) -> Option<tokio::task::JoinHandle<()>> {
         // Metadata payload under ONE short lock (the B1 shape). The heavy B2
         // detail is built inside the spawned task with GRANULAR locks — one
         // short lock per stage-journal read, all string work outside — because
@@ -638,28 +663,26 @@ impl Orchestrator {
             // one (empty would mis-attribute the row, which the server keys on).
             let machine_id = match db.get_or_create_machine_id() {
                 Ok(id) if !id.is_empty() => id,
-                _ => return,
+                _ => return None,
             };
             match db.get_run(run_id) {
                 Ok(Some(run)) => {
                     let stages = db.list_run_stages(run_id).unwrap_or_default();
                     (crate::sync::build_run_payload(&db, &run, &machine_id), run.id, stages)
                 }
-                _ => return,
+                _ => return None,
             }
         };
         let client = self.client.clone();
         let db = self.db.clone();
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             crate::sync::push_runs(&client, vec![payload]).await;
-            let mut details = Vec::with_capacity(stage_rows.len());
-            for stage in &stage_rows {
-                let raw = db.lock().list_stage_log(&stage.id).unwrap_or_default();
-                details.push(crate::sync::build_stage_detail(stage, raw));
-            }
-            let detail = crate::sync::SyncRunDetail { run_id: run_id_owned, stages: details };
-            crate::sync::push_run_detail(&client, crate::sync::enforce_detail_budget(detail)).await;
-        });
+            let detail = crate::sync::off_the_runtime(|| {
+                let log = |stage: &str| db.lock().list_stage_log(stage).unwrap_or_default();
+                crate::sync::build_run_detail(run_id_owned, &stage_rows, log, &crate::sync::saved_credentials())
+            });
+            crate::sync::push_run_detail(&client, detail).await;
+        }))
     }
 
     fn emit_cost(&self, run_id: &str, cost: f64, baseline: f64) {
@@ -1212,6 +1235,11 @@ impl Orchestrator {
         {
             return Ok(false);
         }
+        // Repo hooks nobody was asked about would run there (#1822): the
+        // person approves them, whatever the model.
+        if fresh.error.as_deref().is_some_and(crate::orchestrator::launch::is_repo_hooks_on) {
+            return Ok(false);
+        }
         // A skill or command in the prompt couldn't build its prompt (#1669):
         // a stronger model gets the same prompt, which can never build.
         if fresh
@@ -1711,6 +1739,18 @@ impl Orchestrator {
                     return Err(AppError::Other(why));
                 }
             }
+            // What the run keeps off, since the user's own Claude Code
+            // settings had it off when it began (#1822). A stage that can't
+            // keep it off stops, unless it is approved by now.
+            let pinned_off = self.db.lock().run_pinned_off(&run.id)?;
+            if matches!(spec.substrate, AgentSubstrate::Cli) && cli_runner::dialect_for_model(&spec.agent_model) == cli_runner::CliDialect::Claude {
+                let refused = crate::orchestrator::launch::refuse_what_came_back(
+                    &self.db, &self.switches, run, pinned_off, ships_nothing, &workspace_path,
+                );
+                if let Some(why) = refused.await? {
+                    return Ok(cli_runner::failed_stage(&why));
+                }
+            }
             let git_isolation = mission
                 .as_ref()
                 .map(|m| m.git_isolation.clone())
@@ -1787,6 +1827,7 @@ impl Orchestrator {
                 quiet_claude_code: crate::settings::quiet_claude_code(),
                 mcp,
                 skill_shell_off,
+                pinned_off,
                 ships_nothing,
                 first_build: first_build_tools,
                 ports,

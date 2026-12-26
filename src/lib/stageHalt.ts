@@ -88,6 +88,16 @@ export function isGatewayKeyRefused(error: string | null): boolean {
   return !!error && error.split("\n").includes(GATEWAY_KEY_MARKER);
 }
 
+/** The marker `launch::refuse_what_came_back` (`REPO_HOOKS_ON`) puts on a
+ *  stage that would run repo hooks the run began with off (#1822). */
+const REPO_HOOKS_MARKER = "(halt: repo_hooks_on)";
+
+/** Whether a stage error is such a stop: nothing ran, and it goes on once
+ *  the director approves the hooks ("Run with these") and re-runs it. */
+export function isRepoHooksOn(error: string | null): boolean {
+  return !!error && error.split("\n").includes(REPO_HOOKS_MARKER);
+}
+
 /** The instruction files a thrash halt names (its `file: ` lines, in order;
  *  `cli_runner::compaction_thrash_files`). Paths only. */
 export function thrashFiles(error: string | null): string[] {
@@ -167,6 +177,18 @@ export function haltCause(error: string | null, maxIterations: number): HaltCaus
     return {
       title: cut < 0 ? "Your gateway answered 401" : line.slice(0, cut),
       remedy: `A retry or a stronger model sends the same headers, so the run waits for you. ${fix}`,
+    };
+  }
+  if (isRepoHooksOn(raw)) {
+    // "This run began with the repo's hooks off, as your own Claude Code
+    // settings had them, so you weren't asked about them. This mission ships
+    // nothing now, which turns hooks on. Approve them, then re-run the stage."
+    const line = raw.split("\n")[0];
+    const cut = line.indexOf(". ");
+    return {
+      title: cut < 0 ? line : line.slice(0, cut),
+      remedy: cut < 0 ? undefined : `Nothing ran. ${line.slice(cut + 2)}`,
+      preferRerun: true,
     };
   }
   if (isDeferredToolHalt(raw)) {

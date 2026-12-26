@@ -24,6 +24,12 @@ pub const SERVICE: &str = "octopush-mcp";
 /// Where secret values are kept. The Keychain in the app; a map in tests.
 pub trait SecretStore: Send + Sync {
     fn get(&self, account: &str) -> Result<Option<String>, String>;
+    /// [`Self::get`] for a read nobody asked for (what an uploaded run must
+    /// not carry): `None` when it can't be read, and a read that failed isn't
+    /// tried again in this launch, so it never asks twice.
+    fn get_once(&self, account: &str) -> Option<String> {
+        self.get(account).ok().flatten()
+    }
     fn set(&self, account: &str, value: &str) -> Result<(), String>;
     fn delete(&self, account: &str) -> Result<(), String>;
 }
@@ -70,6 +76,8 @@ pub fn looks_secret(name: &str) -> bool {
 pub struct Keychain {
     service: &'static str,
     cache: Mutex<HashMap<String, Option<String>>>,
+    /// The items [`SecretStore::get_once`] couldn't read.
+    unread: Mutex<HashSet<String>>,
 }
 
 impl Default for Keychain {
@@ -81,11 +89,23 @@ impl Default for Keychain {
 impl Keychain {
     /// The items of another Octopush service (the Epiku token, #1127).
     pub fn for_service(service: &'static str) -> Self {
-        Self { service, cache: Mutex::default() }
+        Self { service, cache: Mutex::default(), unread: Mutex::default() }
     }
 
     fn entry(&self, account: &str) -> Result<keyring::Entry, String> {
         keyring::Entry::new(self.service, account).map_err(|e| format!("the Keychain is unavailable: {e}"))
+    }
+
+    /// `read`, unless an earlier one of `account` failed and nothing was
+    /// saved under it since.
+    fn once(&self, account: &str, read: impl FnOnce() -> Result<Option<String>, String>) -> Option<String> {
+        if self.unread.lock().contains(account) {
+            return None;
+        }
+        read().unwrap_or_else(|_| {
+            self.unread.lock().insert(account.to_string());
+            None
+        })
     }
 }
 
@@ -103,11 +123,16 @@ impl SecretStore for Keychain {
         Ok(value)
     }
 
+    fn get_once(&self, account: &str) -> Option<String> {
+        self.once(account, || self.get(account))
+    }
+
     fn set(&self, account: &str, value: &str) -> Result<(), String> {
         self.entry(account)?
             .set_password(value)
             .map_err(|e| format!("couldn't save it to the Keychain: {e}"))?;
         self.cache.lock().insert(account.to_string(), Some(value.to_string()));
+        self.unread.lock().remove(account);
         Ok(())
     }
 
@@ -402,6 +427,17 @@ impl SecretStore for MemoryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_read_that_failed_is_not_tried_again() {
+        // The closures stand in for the Keychain: nothing here opens it.
+        let keychain = Keychain::for_service("octopush-test");
+        assert_eq!(keychain.once("a", || Ok(Some("first".into()))).as_deref(), Some("first"));
+        assert_eq!(keychain.once("a", || Err("denied".into())), None);
+        assert_eq!(keychain.once("a", || panic!("asked again")), None);
+        assert_eq!(keychain.once("b", || Ok(None)), None);
+        assert_eq!(keychain.once("b", || Ok(Some("another item".into()))).as_deref(), Some("another item"));
+    }
 
     fn local(env: &[(&str, &str)], secret: &[&str]) -> McpServerConfig {
         McpServerConfig {

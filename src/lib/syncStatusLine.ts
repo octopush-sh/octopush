@@ -1,4 +1,4 @@
-import type { HistoryRefusal, LibraryRejection, SyncAttempt, SyncKind, SyncSummary } from "./types";
+import type { HistoryRefusal, HistoryWithheld, LibraryRejection, SyncAttempt, SyncKind, SyncSummary } from "./types";
 
 /** One run of a line's text. A `data` run (a time, an HTTP status) is set
  *  in mono inside a sans sentence. */
@@ -113,13 +113,37 @@ export function syncUnsentLine(
   return { text: `Not synced · ${named.join(" · ")}${tail}`, tone: "warning" };
 }
 
+/** What a rule of the Secret guard matched, in a sentence. */
+function credentialNamed(rule: string | null | undefined): string {
+  switch (rule) {
+    case "private-key":
+      return "a private key";
+    case "anthropic-key":
+      return "an Anthropic API key";
+    case "openai-key":
+      return "an OpenAI API key";
+    case "github-token":
+      return "a GitHub token";
+    case "aws-access-key":
+      return "an AWS access key";
+    default:
+      return "a credential";
+  }
+}
+
 /** Why the sync service refused a run or a run's detail, in a few words
  *  (#1603), for `count` entries. This Mac trims both under the service's size
  *  limits, so `too_large` is rare. `unknown_run` is no refusal for good: the
  *  account doesn't hold the detail's run yet, and the detail goes once it
- *  does (#1624). */
-export function refusalReason(reason: string, count = 1): string {
+ *  does (#1624). `secret_in_detail` names what was found and where: this Mac
+ *  withholds what its own rules know before it uploads (#1818), so it is a
+ *  credential only the service recognised. */
+export function refusalReason(reason: string, count = 1, found: Pick<HistoryRefusal, "rule" | "stage"> = {}): string {
   switch (reason) {
+    case "secret_in_detail": {
+      const where = typeof found.stage === "number" ? ` in stage ${found.stage + 1}` : "";
+      return `still held ${credentialNamed(found.rule)}${where}`;
+    }
     case "too_large":
       return "over the size limit";
     case "invalid_value":
@@ -182,15 +206,17 @@ export function syncRefusedLine(
   if (!enabled || !rest || rest.length === 0) return null;
   // Grouped by the one-entry wording, so every reason this build doesn't know
   // shares one group; the group's own count words it.
-  const groups: { detail: boolean; why: string; reason: string; count: number }[] = [];
+  const groups: { detail: boolean; why: string; first: HistoryRefusal; count: number }[] = [];
   for (const r of rest) {
     const detail = r.kind === "detail";
-    const why = refusalReason(r.reason);
+    const why = refusalReason(r.reason, 1, r);
     const group = groups.find((g) => g.detail === detail && g.why === why);
     if (group) group.count += 1;
-    else groups.push({ detail, why, reason: r.reason, count: 1 });
+    else groups.push({ detail, why, first: r, count: 1 });
   }
-  const parts = groups.map((g) => `${refusedWhat(g.detail, g.count)} (${refusalReason(g.reason, g.count)})`);
+  const parts = groups.map(
+    (g) => `${refusedWhat(g.detail, g.count)} (${refusalReason(g.first.reason, g.count, g.first)})`,
+  );
   return { text: `Not synced · ${parts.join(" · ")}`, tone: "warning" };
 }
 
@@ -200,10 +226,40 @@ export function syncRefusedTitle(refused: HistoryRefusal[]): string {
     .filter((r) => !atRunCap(r))
     .map((r) =>
       r.kind === "detail"
-        ? `Run ${r.id}, its journals, artifacts and diffs: ${refusalReason(r.reason)}`
+        ? `Run ${r.id}, its journals, artifacts and diffs: ${refusalReason(r.reason, 1, r)}`
         : `Run ${r.id}: ${refusalReason(r.reason)}`,
     )
     .join("\n");
+}
+
+/** The line under the run-history toggle saying how many credentials this
+ *  Mac withheld from the runs it uploaded (#1818): "3 secrets withheld from
+ *  2 runs", whether they were in a brief, a journal or a diff. A sentence, so
+ *  sans, with its numbers as data. `null` when the toggle is off or nothing
+ *  was withheld. */
+export function syncWithheldLine(
+  enabled: boolean,
+  withheld: HistoryWithheld[] | null | undefined,
+): SyncStatusLine | null {
+  const total = (withheld ?? []).reduce((n, w) => n + w.count, 0);
+  if (!enabled || !withheld || total === 0) return null;
+  const n = withheld.length;
+  const segments: LineSegment[] = [
+    { text: String(total), data: true },
+    { text: ` secret${total === 1 ? "" : "s"} withheld from ` },
+    { text: String(n), data: true },
+    { text: ` run${n === 1 ? "" : "s"}` },
+  ];
+  return { text: segments.map((s) => s.text).join(""), tone: "mute", segments };
+}
+
+/** The tooltip of that line: each run by its id, since when it counts (the
+ *  core keeps it in memory only), and what it means. */
+export function syncWithheldTitle(withheld: HistoryWithheld[]): string {
+  return [
+    ...withheld.map((w) => `Run ${w.id}: ${w.count} secret${w.count === 1 ? "" : "s"}`),
+    "Counted since Octopush started. Each is written as [redacted] in what was uploaded. This Mac keeps the original.",
+  ].join("\n");
 }
 
 /** The newest run's date on the summary line: local `Dec 12`, plus the year

@@ -3264,6 +3264,49 @@ pub fn disable_skill_shell(dialect: CliDialect, off: bool, args: &mut [String]) 
     true
 }
 
+/// Keep `off` (what the user's own Claude Code settings had off when the run
+/// began, #1822) off in a Claude stage's `--settings` value, fresh or resumed
+/// argv: `"disableAllHooks":true`, `"disableSkillShellExecution":true`. The
+/// stage's settings outrank the user's and the repo's files, so what the run
+/// said won't run doesn't, whatever becomes of those files or of the
+/// installed Claude Code meanwhile. Call it after
+/// [`confine_reads_in_sandbox`], which replaces the value, and before
+/// `ship_guard::guard_args`, which turns hooks on (the stage started only
+/// because they are approved then, `launch::refuse_what_came_back`). `false`
+/// when the argv can't take it, and then the stage mustn't start; Codex
+/// stages load neither, and are left as they are. Pure.
+pub fn pin_off(dialect: CliDialect, off: crate::repo_hooks::UserOff, args: &mut [String]) -> bool {
+    if dialect != CliDialect::Claude || !off.any() {
+        return true;
+    }
+    let Some(i) = args.iter().position(|a| a == "--settings").filter(|i| i + 1 < args.len()) else {
+        return false;
+    };
+    let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(&args[i + 1]) else {
+        return false;
+    };
+    let keys = [(off.hooks, crate::repo_hooks::HOOKS_OFF_KEY), (off.skill_shells, crate::repo_hooks::SKILL_SHELLS_OFF_KEY)];
+    for (_, key) in keys.into_iter().filter(|(off, _)| *off) {
+        map.insert(key.to_string(), Value::Bool(true));
+    }
+    args[i + 1] = Value::Object(map).to_string();
+    true
+}
+
+/// The launch line's note on what [`pin_off`] keeps off in a stage.
+pub fn pinned_off_label(off: crate::repo_hooks::UserOff) -> Option<&'static str> {
+    match (off.hooks, off.skill_shells) {
+        (true, true) => Some("hooks and skill shell commands off, as your own Claude Code settings had them when this run began"),
+        (true, false) => Some("hooks off, as your own Claude Code settings had them when this run began"),
+        (false, true) => Some("skill shell commands off, as your own Claude Code settings had them when this run began"),
+        (false, false) => None,
+    }
+}
+
+/// The error of a stage whose settings couldn't take [`pin_off`].
+const PIN_OFF_UNAVAILABLE: &str = "This run keeps the repo's hooks or skill shell commands off, and this stage's Claude \
+     Code settings couldn't take that, so the stage didn't start.";
+
 /// The phrase Claude Code (≥ 2.1.328) puts in a sandboxed Bash command's
 /// refusal when its own sandbox couldn't start, matched case-insensitively.
 const INNER_SANDBOX_OFF_PHRASE: &str = "sandbox is off for the session";
@@ -6172,6 +6215,11 @@ impl CliRunner {
         // The project's "Don't run skill shell commands in crews"; the launch
         // line records it in the run journal.
         let skill_shell_off = disable_skill_shell(dialect, ctx.skill_shell_off, &mut args);
+        // What the user's own Claude Code settings had off when the run began
+        // stays off for all of it (#1822).
+        if !pin_off(dialect, ctx.pinned_off, &mut args) {
+            return Ok(failed_stage(PIN_OFF_UNAVAILABLE));
+        }
         // A subagent worktree Claude Code checks out under `.claude/worktrees/`
         // stays out of Review and the collision radar (#1668).
         if dialect == CliDialect::Claude {
@@ -6467,7 +6515,11 @@ impl CliRunner {
                 _ => String::new(),
             },
             if skill_shell_off { format!(" · {SKILL_SHELL_OFF_LABEL}") } else { String::new() },
-            if guarded { format!(" · {SHIP_GUARD_LABEL}") } else { String::new() },
+            if guarded {
+                format!(" · {SHIP_GUARD_LABEL}")
+            } else {
+                pinned_off_label(ctx.pinned_off).filter(|_| dialect == CliDialect::Claude).map(|s| format!(" · {s}")).unwrap_or_default()
+            },
             if resuming { " · resuming session" } else { "" },
             crate::orchestrator::sandbox::left_out_label(&left_out).map(|s| format!(" · {s}")).unwrap_or_default(),
             dialect.version_label(codex_version.as_deref()).map(|s| format!(" · {s}")).unwrap_or_default(),

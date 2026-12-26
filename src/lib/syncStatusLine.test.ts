@@ -5,6 +5,8 @@ import {
   rejectionReason,
   syncRefusedLine,
   syncRefusedTitle,
+  syncWithheldLine,
+  syncWithheldTitle,
   syncRunCapLine,
   syncStatusLine,
   syncSummaryLine,
@@ -218,10 +220,54 @@ describe("syncRefusedLine (#1603)", () => {
     expect(syncRefusedLine(true, refused.filter((x) => x.id === "run-1"))).toBeNull();
   });
 
+  it("a detail that still held a credential names it and its stage, counted from 1 (#1818)", () => {
+    const held = (id: string, rule?: string, stage?: number) => ({ ...r("detail", id, "secret_in_detail"), rule, stage });
+    expect(syncRefusedLine(true, [held("run-1", "github-token", 1)])?.text).toBe(
+      "Not synced · 1 run's journals, artifacts and diffs (still held a GitHub token in stage 2)",
+    );
+    // Grouped only with the same credential in the same stage.
+    const refused = [held("run-1", "private-key", 0), held("run-2", "private-key", 0), held("run-3", "aws-access-key", 0)];
+    expect(syncRefusedLine(true, refused)?.text).toBe(
+      "Not synced · 2 runs' journals, artifacts and diffs (still held a private key in stage 1) · 1 run's journals, artifacts and diffs (still held an AWS access key in stage 1)",
+    );
+    expect(syncRefusedTitle([held("run-1", "openai-key", 2), held("run-2", "anthropic-key")])).toBe(
+      "Run run-1, its journals, artifacts and diffs: still held an OpenAI API key in stage 3\nRun run-2, its journals, artifacts and diffs: still held an Anthropic API key",
+    );
+    // A rule this build doesn't know, or none.
+    expect(refusalReason("secret_in_detail", 1, { rule: "new-rule", stage: null })).toBe("still held a credential");
+    expect(refusalReason("secret_in_detail")).toBe("still held a credential");
+  });
+
   it("shows nothing when off or empty", () => {
     expect(syncRefusedLine(false, [r("run", "a", "too_large")])).toBeNull();
     expect(syncRefusedLine(true, [])).toBeNull();
     expect(syncRefusedLine(true, undefined)).toBeNull();
+  });
+});
+
+describe("syncWithheldLine (#1818)", () => {
+  it("says how many secrets were withheld, and from how many runs, with its numbers as data", () => {
+    expect(syncWithheldLine(true, [{ id: "run-1", count: 1 }])).toEqual({
+      text: "1 secret withheld from 1 run",
+      tone: "mute",
+      segments: [
+        { text: "1", data: true },
+        { text: " secret withheld from " },
+        { text: "1", data: true },
+        { text: " run" },
+      ],
+    });
+    const two = [{ id: "run-1", count: 2 }, { id: "run-2", count: 1 }];
+    expect(syncWithheldLine(true, two)?.text).toBe("3 secrets withheld from 2 runs");
+    expect(syncWithheldTitle(two)).toBe(
+      "Run run-1: 2 secrets\nRun run-2: 1 secret\nCounted since Octopush started. Each is written as [redacted] in what was uploaded. This Mac keeps the original.",
+    );
+  });
+
+  it("shows nothing when off or when nothing was withheld", () => {
+    expect(syncWithheldLine(false, [{ id: "run-1", count: 1 }])).toBeNull();
+    expect(syncWithheldLine(true, [])).toBeNull();
+    expect(syncWithheldLine(true, undefined)).toBeNull();
   });
 });
 
