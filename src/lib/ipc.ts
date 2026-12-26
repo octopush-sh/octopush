@@ -3202,10 +3202,10 @@ export interface CodexTrustNote {
  *  name's line breaks too; the line breaks of what runs come as they are. */
 export interface RepoHooksNotice {
   hooks: { event: string; matcher: string | null; kind: "command" | "http" | "mcp_tool" | "status_line"; runs: string; cut?: RepoCut }[];
-  /** Each `.mcp.json` server: its command line or URL, and every other field
-   *  of its entry (`headersHelper`, `env.NODE_OPTIONS`), known or not. A value
-   *  the Secret guard takes for a credential is a note that says so and names
-   *  the file (#2092). */
+  /** Each `.mcp.json` server: its command line or URL, or that it has neither,
+   *  and every other field of its entry (`headersHelper`, `env.NODE_OPTIONS`),
+   *  known or not. A value that reads as a credential is a note that says so
+   *  and names the file (#2092). */
   servers: { name: string; runs: string; cut?: RepoCut; fields?: { name: string; value: string; cut?: RepoCut }[] }[];
   /** Each `!`…`` or ```! block of `.claude/skills/<skill>/SKILL.md` or
    *  `.claude/commands/<skill>.md`, run as the skill loads. `from` is where

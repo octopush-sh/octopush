@@ -112,7 +112,12 @@ describe("ReadinessCard · repo hooks (#1596)", () => {
     render(<ReadinessCard />);
     const hooks = await screen.findByTestId("readiness-row-repo-hooks");
     fireEvent.click(within(hooks).getByRole("button", { name: "Whole message" }));
-    expect(hooks.textContent).toContain("MCP db · npx db\n  headersHelper · ./scripts/headers.sh");
+    expect(hooks.innerHTML).toContain("MCP db · npx db\n  headersHelper · ./scripts/headers.sh");
+    // Data, in mono; a field keeps its indent when it wraps.
+    expect(within(hooks).getByText("MCP db · npx db")).toHaveClass("block", "font-mono");
+    expect(within(hooks).getByText("MCP db · npx db")).not.toHaveClass("pl-4");
+    expect(within(hooks).getByText("headersHelper · ./scripts/headers.sh")).toHaveClass("block", "font-mono", "pl-4");
+    expect(within(hooks).getByText("This repo's own Claude Code config runs 1 hook and 1 MCP server.")).not.toHaveClass("font-mono");
   });
 
   it("says which file to read when a row can't hold all it runs (#1922)", async () => {

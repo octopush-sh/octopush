@@ -1756,13 +1756,16 @@ fn is_cut_value(value: &str) -> bool {
     value.len() >= CUT_MIN && !says_placeholder(value) && !value.starts_with('$')
 }
 
-/// Whether `value`, which an MCP server's entry gives the name `name` (a
-/// variable, a header), is a credential: by its name, as the rule for an MCP
-/// config's `env` has it, here in any case (`X-Api-Key`, `clientSecret`), or
-/// as a private key. Pure.
-pub(crate) fn entry_is_credential(name: &str, value: &str) -> bool {
-    let keys = |text: &str| crate::findings::withhold_keys(text, crate::findings::Unfinished::StopsAtOtherText, &mut |_| {});
-    names_credential(name) && env_value_is_credential(value) || value.contains("BEGIN") && keys(value) != value
+/// Whether `value` reads as the credential an MCP config's `env` rule asks
+/// about, when its name has a word for one. Pure.
+pub(crate) fn reads_as_credential(value: &str) -> bool {
+    env_value_is_credential(value)
+}
+
+/// Whether `text` holds a private key. Pure.
+pub(crate) fn holds_private_key(text: &str) -> bool {
+    let without = |text: &str| crate::findings::withhold_keys(text, crate::findings::Unfinished::StopsAtOtherText, &mut |_| {});
+    text.contains("BEGIN") && without(text) != text
 }
 
 /// Where `text`, from an MCP config, holds a credential whatever it is
