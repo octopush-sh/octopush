@@ -16,6 +16,7 @@ on:
 permissions:
   contents: read
   issues: write   # idea issues and the digest
+  actions: read   # macOS CI that nothing will re-run (ideas.mjs stuckCi)
 
 concurrency:
   group: ideas

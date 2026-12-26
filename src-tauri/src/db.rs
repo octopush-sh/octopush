@@ -135,6 +135,19 @@ fn parse_tools(raw: Option<String>) -> Option<Vec<String>> {
     raw.and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok())
 }
 
+/// The effort a built-in crew's Claude Code CLI stage states (#1895). With no
+/// effort a stage runs at Claude Code's per-model default, which moves between
+/// releases (2.1.354 starts Opus 5.6 and Sonnet 5.6 at medium), so every one
+/// states its own: high where the crew's quality is decided (building and the
+/// review gate), medium for the mechanical stages.
+fn builtin_cli_stage_effort(role: &str) -> crate::providers::Effort {
+    use crate::providers::Effort;
+    match role {
+        "plan" | "plan_review" | "implement" | "fix" | "code_review" | "critique" | "refine" => Effort::High,
+        _ => Effort::Medium,
+    }
+}
+
 /// Serialize an optional tool allowlist back to JSON text for storage.
 fn tools_to_json(tools: &Option<Vec<String>>) -> Option<String> {
     tools.as_ref().and_then(|t| serde_json::to_string(t).ok())
@@ -210,13 +223,14 @@ impl Db {
     /// Run `f` in one savepoint (#1318): what it writes is kept only when it
     /// returns `Ok`, and on an error all of it is rolled back. Nests inside a
     /// transaction or another savepoint; `f` must not begin a transaction of
-    /// its own.
+    /// its own. The error is the first one: on a full disk SQLite may have
+    /// rolled everything back by itself, and the rollback here then fails
+    /// because there is nothing left to roll back.
     pub fn in_savepoint<T>(&self, f: impl FnOnce(&Db) -> AppResult<T>) -> AppResult<T> {
         self.conn.execute_batch("SAVEPOINT in_savepoint")?;
-        let result = f(self);
-        match &result {
-            Ok(_) => self.conn.execute_batch("RELEASE in_savepoint")?,
-            Err(_) => self.conn.execute_batch("ROLLBACK TO in_savepoint; RELEASE in_savepoint")?,
+        let result = f(self).and_then(|kept| Ok(self.conn.execute_batch("RELEASE in_savepoint").map(|()| kept)?));
+        if result.is_err() {
+            let _ = self.conn.execute_batch("ROLLBACK TO in_savepoint; RELEASE in_savepoint");
         }
         result
     }
@@ -571,6 +585,9 @@ impl Db {
         // the Epiku project it reads, NULL = the one in Settings.
         add_column_if_missing(&self.conn, "ALTER TABLE projects ADD COLUMN issue_tracker TEXT")?;
         add_column_if_missing(&self.conn, "ALTER TABLE projects ADD COLUMN epiku_project TEXT")?;
+        // A sketch, "Think it through"'s project (#1950): 1 = a sketch, 0 = made
+        // a project, NULL = every row before this (`reads_as_sketch`).
+        add_column_if_missing(&self.conn, "ALTER TABLE projects ADD COLUMN sketch INTEGER")?;
         add_column_if_missing(
             &self.conn,
             "ALTER TABLE workspaces ADD COLUMN linked_issue_key TEXT",
@@ -1039,6 +1056,20 @@ impl Db {
         // already has them. NULL ⇒ none. Start this stage fresh puts them
         // back in the prompt; every other reset clears them.
         add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN resume_feedback TEXT")?;
+        // #1895, written when an attempt starts, about that attempt: 1 ⇒ a
+        // Claude Code CLI stage that set no level of its own (escalation
+        // applied), so the level came from outside the crew: Claude Code's
+        // per-model default, the level the person chose in Claude Code, or an
+        // organization. `effort` beside it is the level when Octopush knows
+        // it. 0 ⇒ its own level, or not such a stage. NULL ⇒ not known: it
+        // never started, it ran before this column, or its run began before
+        // `stated_effort` and `effort` may hold an organization's level.
+        add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN effort_default INTEGER")?;
+        // The level the stage itself states ("none" when it states none),
+        // written once with the run and never after: `effort` can't say, since
+        // an organization's level is written over it when the stage runs
+        // (#1502). NULL ⇒ unknown: a run from before this column.
+        add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN stated_effort TEXT")?;
         // #1876: the turns the stage's last attempt used (an API stage's
         // rounds, a Claude stage's `num_turns`), for every run; evals read
         // it. NULL ⇒ not reported (Codex, older rows), never read as 0.
@@ -2935,34 +2966,96 @@ impl Db {
         Ok(())
     }
 
+    /// Mark a project as a sketch (#1950).
+    pub fn mark_project_sketch(&self, id: &str) -> AppResult<()> {
+        let n = self.conn.execute("UPDATE projects SET sketch = 1 WHERE id = ?1", params![id])?;
+        if n == 0 {
+            return Err(crate::error::AppError::Other(format!("no project with id '{id}'")));
+        }
+        Ok(())
+    }
+
+    /// Make a sketch a project, where it is (#1950): its name and its mark, in
+    /// one savepoint, and nothing else, so its folder, workspaces,
+    /// conversations and sandbox are what they were. The person named it, so
+    /// its first crew doesn't offer another name (`claim_genesis_rename`).
+    /// Refused when it isn't a sketch any more.
+    pub fn keep_sketch(&self, id: &str, name: &str) -> AppResult<crate::commands::ProjectInfo> {
+        let refuse = |why: String| crate::error::AppError::Other(why);
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(refuse("A project needs a name.".into()));
+        }
+        self.in_savepoint(|db| {
+            let sketch = db.get_project(id)?.ok_or_else(|| refuse("This sketch isn't in Octopush any more.".into()))?;
+            if !sketch.sketch {
+                return Err(refuse(format!("\u{201c}{}\u{201d} is a project already.", sketch.name)));
+            }
+            db.conn.execute("UPDATE projects SET name = ?1, sketch = 0 WHERE id = ?2", params![name, id])?;
+            db.meta_set(&format!("genesis_renamed:{id}"), "1")?;
+            Ok(crate::commands::ProjectInfo { name: name.to_string(), sketch: false, ..sketch })
+        })
+    }
+
+    /// A project's conversations that hold a message, and the images sent in
+    /// them, archived missions' too.
+    pub fn project_talk_counts(&self, id: &str) -> AppResult<(i64, i64)> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(DISTINCT m.thread_id), COUNT(a.message_id) FROM workspaces w
+             JOIN chat_messages m ON m.workspace_id = w.id LEFT JOIN chat_attachments a ON a.message_id = m.id
+             WHERE w.project_id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
+    /// Every folder of every other project, closed ones too: its own and its
+    /// missions', each with the project's name.
+    pub fn other_projects_folders(&self, id: &str) -> AppResult<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT name, path FROM projects WHERE id != ?1
+             UNION SELECT p.name, w.worktree_path FROM workspaces w JOIN projects p ON p.id = w.project_id
+             WHERE p.id != ?1 AND w.worktree_path IS NOT NULL ORDER BY 1",
+        )?;
+        let rows = stmt.query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Every project's folder, closed ones too.
+    pub fn project_paths(&self) -> AppResult<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT path FROM projects")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     pub fn list_projects(
         &self,
     ) -> AppResult<Vec<ProjectListRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, path, last_opened, jira_project_key, pinned, tint, group_id FROM projects \
+            "SELECT id, name, path, last_opened, jira_project_key, pinned, tint, group_id, sketch FROM projects \
              WHERE closed_at IS NULL \
              ORDER BY pinned DESC, sort_order IS NULL, sort_order ASC, created_at ASC",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get::<_, i64>(5)? != 0, r.get(6)?, r.get(7)?))
-        })?;
+        let rows = stmt.query_map([], row_to_project_list)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     pub fn get_project(&self, project_id: &str) -> AppResult<Option<crate::commands::ProjectInfo>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, path, jira_project_key, pinned, tint, group_id FROM projects WHERE id = ?1",
+            "SELECT id, name, path, jira_project_key, pinned, tint, group_id, sketch FROM projects WHERE id = ?1",
         )?;
         let row = stmt
             .query_row(params![project_id], |r| {
+                let path: String = r.get(2)?;
                 Ok(crate::commands::ProjectInfo {
                     id: r.get(0)?,
                     name: r.get(1)?,
-                    path: r.get(2)?,
                     jira_project_key: r.get(3)?,
                     pinned: r.get::<_, i64>(4)? != 0,
                     tint: r.get(5)?,
                     group_id: r.get(6)?,
+                    sketch: reads_as_sketch(r.get(7)?, &path),
+                    path,
                 })
             })
             .optional()?;
@@ -3255,12 +3348,10 @@ impl Db {
         &self,
     ) -> AppResult<Vec<ProjectListRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, path, last_opened, jira_project_key, pinned, tint, group_id FROM projects \
+            "SELECT id, name, path, last_opened, jira_project_key, pinned, tint, group_id, sketch FROM projects \
              WHERE closed_at IS NOT NULL ORDER BY closed_at DESC LIMIT 10",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get::<_, i64>(5)? != 0, r.get(6)?, r.get(7)?))
-        })?;
+        let rows = stmt.query_map([], row_to_project_list)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
@@ -7189,7 +7280,13 @@ impl Db {
             }
             let pid = self.insert_pipeline(name, desc, true)?;
             for (i, (role, model, substrate, checkpoint, lt, lm, lmode)) in stages.iter().enumerate() {
-                self.insert_pipeline_stage(&pid, i as i64, role, model, substrate, *checkpoint, *lt, *lm, *lmode, 25)?;
+                let sid = self.insert_pipeline_stage(&pid, i as i64, role, model, substrate, *checkpoint, *lt, *lm, *lmode, 25)?;
+                if *substrate == "cli" {
+                    self.conn.execute(
+                        "UPDATE pipeline_stages SET effort = ?2 WHERE id = ?1",
+                        params![sid, builtin_cli_stage_effort(role).as_str()],
+                    )?;
+                }
             }
         }
 
@@ -7515,7 +7612,7 @@ impl Db {
                 id
             }
             // Create (no target) or fork (builtin target): a fresh custom pipeline.
-            _ => {
+            source => {
                 let id = Uuid::new_v4().to_string();
                 let now = Utc::now().to_rfc3339();
                 tx.execute(
@@ -7523,6 +7620,14 @@ impl Db {
                      VALUES (?1,?2,?3,0,?4,?4)",
                     params![id, name, description, now],
                 )?;
+                // The launcher follows a fork, so it keeps the crew's own
+                // "Resume after a plan limit" (#831).
+                if let Some((source, _)) = source {
+                    tx.execute(
+                        "UPDATE pipelines SET plan_auto_resume = (SELECT plan_auto_resume FROM pipelines WHERE id = ?2) WHERE id = ?1",
+                        params![id, source],
+                    )?;
+                }
                 id
             }
         };
@@ -7764,8 +7869,8 @@ impl Db {
                     (id, run_id, position, role, agent_model, substrate, checkpoint, status,
                      loop_target_position, loop_max_iterations, loop_mode, max_iterations,
                      parents, tools, custom_name, instructions, effort,
-                     escalate_model, escalate_effort, mcp_servers, parallel_safe)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,'pending',?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+                     escalate_model, escalate_effort, mcp_servers, parallel_safe, stated_effort)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,'pending',?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
                 params![sid, id, s.position, s.role, model, substrate, s.checkpoint as i64,
                         s.loop_target_position, s.loop_max_iterations, s.loop_mode,
                         s.max_iterations,
@@ -7773,7 +7878,8 @@ impl Db {
                         s.effort.as_ref().map(|e| e.as_str()),
                         s.escalate_model.as_deref(),
                         s.escalate_effort.as_ref().map(|e| e.as_str()),
-                        mcp_servers_to_json(&s.mcp_servers), s.parallel_safe],
+                        mcp_servers_to_json(&s.mcp_servers), s.parallel_safe,
+                        s.effort.as_ref().map_or("none", |e| e.as_str())],
             )?;
         }
         Ok(id)
@@ -9594,6 +9700,42 @@ impl Db {
         Ok(())
     }
 
+    /// Record, when an attempt starts, whether it left its effort to Claude
+    /// Code (#1895): a Claude Code CLI stage that set no level of its own.
+    /// `None` when that isn't known.
+    pub fn set_run_stage_effort_default(&self, stage_id: &str, by_default: Option<bool>) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE run_stages SET effort_default = ?2 WHERE id = ?1",
+            params![stage_id, by_default.map(i64::from)],
+        )?;
+        Ok(())
+    }
+
+    /// Whether a run stage's latest attempt left its effort to Claude Code
+    /// (#1895). `None`: not known (it never started, it ran before this was
+    /// recorded, or there is no such stage), which isn't "its own level".
+    pub fn run_stage_effort_default(&self, stage_id: &str) -> AppResult<Option<bool>> {
+        Ok(self
+            .conn
+            .query_row("SELECT effort_default FROM run_stages WHERE id = ?1", params![stage_id], |r| r.get::<_, Option<i64>>(0))
+            .optional()?
+            .flatten()
+            .map(|v| v != 0))
+    }
+
+    /// The effort a run stage itself states (`Some(None)`: it states none),
+    /// whatever level an organization's setting ran it at since
+    /// ([`Db::set_run_stage_effort`]). `None`: unknown, a run from before this
+    /// was kept.
+    pub fn stated_effort(&self, stage_id: &str) -> AppResult<Option<Option<crate::providers::Effort>>> {
+        let stated: Option<String> = self
+            .conn
+            .query_row("SELECT stated_effort FROM run_stages WHERE id = ?1", params![stage_id], |r| r.get(0))
+            .optional()?
+            .flatten();
+        Ok(stated.map(|level| crate::providers::Effort::from_str(&level)))
+    }
+
     /// Tokens of the `limit` most recent stages of `role` at `effort` in
     /// completed runs, each summed over every attempt the ledger recorded
     /// (loop-backs and re-runs included — that is what the stage cost).
@@ -10907,9 +11049,26 @@ pub struct WorkspaceRow {
 }
 
 /// One `list_projects` / `list_closed_projects` row: id, name, path,
-/// last_opened, jira_project_key, pinned, tint, group_id.
+/// last_opened, jira_project_key, pinned, tint, group_id, whether it is a
+/// sketch.
 pub type ProjectListRow =
-    (String, String, String, String, Option<String>, bool, Option<String>, Option<String>);
+    (String, String, String, String, Option<String>, bool, Option<String>, Option<String>, bool);
+
+fn row_to_project_list(r: &rusqlite::Row) -> rusqlite::Result<ProjectListRow> {
+    let path: String = r.get(2)?;
+    let sketch = reads_as_sketch(r.get(8)?, &path);
+    Ok((r.get(0)?, r.get(1)?, path, r.get(3)?, r.get(4)?, r.get::<_, i64>(5)? != 0, r.get(6)?, r.get(7)?, sketch))
+}
+
+/// Whether a project whose `projects.sketch` is `mark` is a sketch (#1950).
+/// Every row from before the mark is an ordinary project, except the
+/// Sketchbook that every sketch shared, known by its exact path.
+pub(crate) fn reads_as_sketch(mark: Option<i64>, path: &str) -> bool {
+    match mark {
+        Some(mark) => mark == 1,
+        None => path == crate::commands::sketchbook_path(),
+    }
+}
 
 /// The tints a rail group may carry: the monogram tints of
 /// `src/lib/monogram.ts` (`TINT_NAMES`), in the same order.

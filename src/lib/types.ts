@@ -133,6 +133,9 @@ export interface ProjectInfo {
    *  a row built before the backend answers) means ungrouped; so does an id
    *  that matches no loaded group. */
   groupId?: string | null;
+  /** "Think it through" made it and it isn't a project yet (#1950): the rail
+   *  labels it, and its Talk offers "Make it a project". Absent: no. */
+  sketch?: boolean;
   /** On the Recent list only (`list_recent_projects`, #1321): the recipe a
    *  workspace of the project keeps, chosen in Octopush and unchanged since.
    *  Absent: none. */

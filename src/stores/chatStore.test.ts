@@ -731,6 +731,41 @@ describe("chatStore — conversation threads (P5)", () => {
     expect(useChatStore.getState().getThreads("ws-1")).toHaveLength(1);
   });
 
+  it("a send that lands while the canvas loads a new workspace uses the one conversation it makes (#1950)", async () => {
+    let list!: (threads: never[]) => void;
+    (ipc.listChatThreads as ReturnType<typeof vi.fn>).mockReturnValueOnce(new Promise((r) => (list = r)));
+    const onRefused = vi.fn();
+    const canvas = useChatStore.getState().loadHistory("ws-1");
+    const sent = useChatStore.getState().send("ws-1", "/tmp", "a habit tracker", undefined, { onRefused });
+    list([]);
+    await Promise.all([canvas, sent]);
+    expect(ipc.createChatThread).toHaveBeenCalledTimes(1);
+    expect(ipc.sendChatMessage).toHaveBeenCalledWith(expect.objectContaining({ threadId: "t1", userMessage: "a habit tracker" }));
+    expect(onRefused).not.toHaveBeenCalled();
+  });
+
+  it("a send whose conversation can't be loaded gives its draft back, whichever load failed", async () => {
+    for (const canvasFirst of [true, false]) {
+      (ipc.listChatThreads as ReturnType<typeof vi.fn>).mockRejectedValueOnce("other: database is locked");
+      const canvas = canvasFirst ? useChatStore.getState().loadHistory("ws-1").catch(() => {}) : null;
+      const onRefused = vi.fn();
+      expect(await useChatStore.getState().send("ws-1", "/tmp", "a draft", undefined, { onRefused })).toBe(false);
+      await canvas;
+      expect(onRefused).toHaveBeenCalledTimes(1);
+      expect(useChatStore.getState().errorByWs["ws-1"]).toBe("Could not start a conversation.");
+    }
+    expect(ipc.sendChatMessage).not.toHaveBeenCalled();
+  });
+
+  it("a `$` command whose conversation can't be loaded is refused, not lost, and runs nothing (#1950)", async () => {
+    (ipc.listChatThreads as ReturnType<typeof vi.fn>).mockRejectedValueOnce("other: database is locked");
+    const run = vi.fn();
+    Object.assign(ipc, { runShellCommand: run });
+    await expect(useChatStore.getState().runShell("ws-1", "/r", "git status")).resolves.toBe("refused");
+    expect(useChatStore.getState().errorByWs["ws-1"]).toBe("Could not start a conversation.");
+    expect(run).not.toHaveBeenCalled();
+  });
+
   it("newThread prepends, activates, and clears the view", async () => {
     useChatStore.setState({
       messagesByWs: { "ws-1": [{ id: 9 } as never] },

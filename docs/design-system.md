@@ -911,7 +911,8 @@ below, add their own):
    sans 13/500 (ivory for the project holding the active workspace), actions
    revealed on hover/focus (new mission · grip · chevron, 22px each). The
    `+` opens New mission for that project; its title names `⌘N` on the project
-   that holds the active mission, the one the key opens it for.
+   that holds the active mission, the one the key opens it for. A sketch adds
+   a mute **Sketch** in the label voice after its name (#1950), and nothing else.
 6. **One beacon.** `resolveAttention()` gives the pulse to the flagged workspace
    waiting longest (`flag.since`, the first ping of the current wait — never the
    latest `at`) and a static 5px brass dot to every other; the active
