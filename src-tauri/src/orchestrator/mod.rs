@@ -1079,6 +1079,42 @@ impl Orchestrator {
         }
     }
 
+    /// Best-effort: keep the worktree as the stage's attempt left it (#1921),
+    /// for a later start that continues its session to compare with. A
+    /// capture that fails keeps none, so that start can't tell.
+    fn keep_parked_snapshot(&self, run: &crate::db::RunRow, stage_id: &str) {
+        let snapshot = self.workspace_path(run).ok().and_then(|ws| {
+            crate::orchestrator::git_baseline::capture_baseline(&ws).unwrap_or_else(|e| {
+                tracing::warn!(stage_id = %stage_id, "parked snapshot capture failed: {e}");
+                None
+            })
+        });
+        let _ = self.db.lock().set_stage_parked_snapshot(stage_id, snapshot.as_deref());
+    }
+
+    /// How the worktree compares with when the stage's session stopped, for
+    /// a start that continues it (#1921): `changed` when a file differs (the
+    /// director edited one while it waited, say), so the checks it ran
+    /// before don't read as current; `unknown` when that can't be told; and
+    /// `None` when nothing changed. The snapshot is used once.
+    fn worktree_since_park(&self, run: &crate::db::RunRow, stage_id: &str) -> Option<&'static str> {
+        use crate::orchestrator::git_baseline::{capture_baseline, changed_since};
+        let parked = self.db.lock().get_stage_parked_snapshot(stage_id).ok().flatten();
+        let _ = self.db.lock().set_stage_parked_snapshot(stage_id, None);
+        let Ok(ws) = self.workspace_path(run) else { return Some("unknown") };
+        let changed = match parked {
+            Some(parked) => changed_since(&ws, &parked).ok().map(|files| !files.is_empty()),
+            // None was kept: a folder git can't snapshot (no commit yet) is
+            // read as before; any other reason can't be told.
+            None => matches!(capture_baseline(&ws), Ok(None)).then_some(false),
+        };
+        match changed {
+            Some(false) => None,
+            Some(true) => Some("changed"),
+            None => Some("unknown"),
+        }
+    }
+
     /// Append a notice entry to a stage's work journal, persisted AND emitted
     /// live — the shared shape for orchestration decisions that must explain
     /// themselves in the journal (gate fallbacks, escalations, loop events).
@@ -1598,10 +1634,12 @@ impl Orchestrator {
         );
         // Reset any prior live log for this stage (re-runs reuse the same id).
         // The stored marker keeps whether the session goes on, for the
-        // stage's evidence (#1483).
+        // stage's evidence (#1483), and whether the worktree changed while
+        // it waited (#1921).
+        let worktree = if continues { self.worktree_since_park(run, &stage.id) } else { None };
         self.events.emit(
             crate::orchestrator::live::RUN_LOG_EVENT,
-            serde_json::json!({ "runId": run.id, "stageId": stage.id, "reset": true, "resumed": continues }),
+            serde_json::json!({ "runId": run.id, "stageId": stage.id, "reset": true, "resumed": continues, "worktree": worktree }),
         );
         self.emit_run_update(&run.id);
 
@@ -1852,6 +1890,9 @@ impl Orchestrator {
         let evidence = crate::orchestrator::evidence::from_journal(&entries, &outcome.artifact.kind, &outcome.artifact.text);
         let evidence = (!evidence.is_empty()).then(|| serde_json::to_string(&evidence).ok()).flatten();
         let _ = self.db.lock().set_run_stage_evidence(&stage.id, evidence.as_deref());
+        // The worktree as it stops, which a start that continues the session
+        // compares with (#1921).
+        self.keep_parked_snapshot(run, &stage.id);
         // Part of the spend is unknown even if the stage finished (a failed
         // Codex resume before its fresh fallback) — flag it like an error
         // that carries the marker (that path flags and journals it itself).

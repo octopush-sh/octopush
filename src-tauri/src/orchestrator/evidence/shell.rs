@@ -598,6 +598,8 @@ struct Parser<'a> {
     /// depends on more than this reader follows.
     errexit: bool,
     grouped: bool,
+    /// Claude Code's Bash tool, which reports the exit code itself.
+    claude: bool,
     scope: &'a Scope,
 }
 
@@ -735,6 +737,12 @@ impl Parser<'_> {
         }
         while let Tok::Redirect(to) = self.peek()?.clone() {
             self.take()?;
+            // A file the shell can't open fails the group before it runs.
+            if to.as_ref().is_some_and(may_not_open) {
+                for cmd in &mut self.cmds[first..] {
+                    cmd.what = std::mem::take(&mut cmd.what).at_most(Proof::PassOnly);
+                }
+            }
             self.group_writes(first, to.map_or(Edits::No, |w| output(&w, self.scope)));
         }
         Ok(Node::Group(items, if until == Until::Close { Shell::Copy } else { Shell::Same }))
@@ -773,12 +781,13 @@ impl Parser<'_> {
     }
 
     fn simple(&mut self) -> Read<Node> {
-        let (mut words, mut writes, mut redirected) = (Vec::new(), Edits::No, false);
+        let (mut words, mut writes, mut redirected, mut opens) = (Vec::new(), Edits::No, false, false);
         loop {
             match self.peek()?.clone() {
                 Tok::Word(w) => words.push(w),
                 Tok::Redirect(to) => {
                     redirected = true;
+                    opens |= to.as_ref().is_some_and(may_not_open);
                     writes = writes.max(to.map_or(Edits::No, |w| output(&w, self.scope)));
                 }
                 Tok::Op(Op::Open) => return Err(Unreadable),
@@ -850,9 +859,11 @@ impl Parser<'_> {
                 if !redirected && (ALWAYS.contains(&bin.as_str()) || (bin == "mkdir" && rest.iter().any(|w| w.text == "-p"))) {
                     cmd.status = Status::Always;
                 }
-                // With a file to read, it could fail.
+                // With a file to read, it could fail; `tee`, with a file it
+                // may not open.
                 let reads_pipe = || rest[1..].iter().all(|w| w.text.starts_with('-') || w.text.parse::<u32>().is_ok());
-                cmd.relays = RELAYS.contains(&bin.as_str()) && (bin == "tee" || reads_pipe());
+                let tee_opens = || rest[1..].iter().filter(|w| !w.text.starts_with('-')).all(|w| !may_not_open(w));
+                cmd.relays = RELAYS.contains(&bin.as_str()) && if bin == "tee" { tee_opens() } else { reads_pipe() };
                 if bin == "tee" {
                     let to = rest[1..].iter().filter(|w| !w.text.starts_with('-')).map(|w| output(w, self.scope));
                     cmd.writes = cmd.writes.max(to.max().unwrap_or_default());
@@ -861,7 +872,18 @@ impl Parser<'_> {
                 if !cmd.what.runs.is_empty() {
                     cmd.label = self.scope.label(rest.iter().map(|w| w.text.as_str()));
                 }
+                // Codex and API stages report only whether it exited 0, and
+                // another exit may be no failure: a `timeout` that stopped
+                // it, pytest's 5 for no test collected.
+                let timed = words[..words.len() - rest.len()].iter().any(|w| matches!(w.bin().as_str(), "timeout" | "gtimeout"));
+                if !self.claude && (timed || runs_pytest(rest)) {
+                    cmd.what = std::mem::take(&mut cmd.what).at_most(Proof::PassOnly);
+                }
             }
+        }
+        // A file the shell can't open fails the command, which may never have run.
+        if opens {
+            cmd.what = std::mem::take(&mut cmd.what).at_most(Proof::PassOnly);
         }
         Ok(self.push(cmd))
     }
@@ -934,6 +956,103 @@ fn output(to: &Word, scope: &Scope) -> Edits {
     if scope.outside(&to.text) || to.text.ends_with(".log") { Edits::No } else { Edits::Yes }
 }
 
+/// A file the shell may fail to open, so the command that writes it fails
+/// whether or not it ran (#1921): one in a folder that may not exist
+/// (`reports/test.log`), or named by a variable.
+fn may_not_open(to: &Word) -> bool {
+    let dir = to.text.rsplit_once('/').map_or("", |(dir, _)| dir);
+    to.expands || !(matches!(dir, "" | "." | "/tmp" | "/private/tmp" | "/dev") || dir.starts_with("/dev/"))
+}
+
+/// The flags among `args`, each with its value when it takes one: `short`
+/// holds the one-letter flags that do, `long` the long ones. A cluster
+/// (`-sSLo out`) is read up to its flag that takes a value, whose value is
+/// the rest of the word or the next one; `--name=value` has its value.
+/// Also the words that are no flag nor value.
+fn flags<'w>(args: &'w [Word], short: &str, long: &[&str]) -> (Vec<(String, Option<Word>)>, Vec<&'w Word>) {
+    let (mut out, mut plain) = (Vec::new(), Vec::new());
+    let mut at = 0;
+    while let Some(w) = args.get(at) {
+        at += 1;
+        let text = w.text.as_str();
+        let value = |v: &str| Word { text: v.to_string(), ..w.clone() };
+        if text == "--" {
+            plain.extend(&args[at..]);
+            break;
+        } else if let Some(name) = text.strip_prefix("--") {
+            match name.split_once('=') {
+                Some((name, v)) => out.push((format!("--{name}"), Some(value(v)))),
+                None if long.contains(&text) => {
+                    out.push((text.to_string(), args.get(at).cloned()));
+                    at += 1;
+                }
+                None => out.push((text.to_string(), None)),
+            }
+        } else if text.len() > 1 && text.starts_with('-') {
+            for (i, c) in text.char_indices().skip(1) {
+                if !short.contains(c) {
+                    out.push((format!("-{c}"), None));
+                    continue;
+                }
+                let rest = &text[i + c.len_utf8()..];
+                let given = if rest.is_empty() {
+                    at += 1;
+                    args.get(at - 1).cloned()
+                } else {
+                    Some(value(rest))
+                };
+                out.push((format!("-{c}"), given));
+                break;
+            }
+        } else {
+            plain.push(w);
+        }
+    }
+    (out, plain)
+}
+
+/// What a program that checks nothing writes into the worktree as it runs,
+/// past what its redirections say (#1921): a download, a file edited in
+/// place, a pull request checked out.
+fn writes_files(words: &[Word], scope: &Scope) -> Edits {
+    let args = &words[1..];
+    // `-` is the output itself.
+    let into = |to: &Option<Word>| to.as_ref().map_or(Edits::Maybe, |w| if w.text == "-" { Edits::No } else { output(w, scope) });
+    match words[0].bin().as_str() {
+        "curl" => {
+            let (given, _) = flags(args, "AbcCdDeEFHKmoPQrtTuUwxXyYz", &["--output", "--output-dir", "--header", "--data", "--user", "--request", "--url"]);
+            let to = given.iter().map(|(flag, value)| match flag.as_str() {
+                "-O" | "--remote-name" | "--remote-name-all" => Edits::Yes,
+                "-o" | "--output" => into(value),
+                _ => Edits::No,
+            });
+            to.max().unwrap_or_default()
+        }
+        "wget" => {
+            let (given, urls) = flags(args, "OoaiePTtwUlARDXIBQ", &["--output-document", "--directory-prefix", "--output-file", "--input-file"]);
+            let last = |names: &[&str]| given.iter().rev().find(|(flag, _)| names.contains(&flag.as_str())).map(|(_, value)| value);
+            if urls.is_empty() || last(&["--spider"]).is_some() {
+                Edits::No
+            } else if let Some(to) = last(&["-O", "--output-document"]) {
+                into(to)
+            } else {
+                // Into the folder it runs in, or the one it is given.
+                last(&["-P", "--directory-prefix"]).map_or(Edits::Yes, into)
+            }
+        }
+        "gh" => {
+            let at = past_flags(words, 1, &["-R", "--repo"]);
+            let sub = |n: usize| words.get(at + n).map_or("", |w| w.text.as_str());
+            match (sub(0), sub(1)) {
+                ("pr", "checkout") | ("co", _) | ("repo", "clone" | "sync") | ("gist", "clone") | ("run" | "release", "download") => Edits::Yes,
+                _ => Edits::No,
+            }
+        }
+        "yq" if args.iter().any(|w| matches!(w.text.as_str(), "-i" | "--inplace")) => Edits::Yes,
+        _ => Edits::No,
+    }
+}
+
 /// A command that removes or moves only what a build or a test run leaves
 /// behind, or what is outside the worktree: it edits no source.
 fn left_over(words: &[Word], scope: &Scope) -> bool {
@@ -1001,8 +1120,8 @@ fn wrapper(words: &[Word]) -> Option<usize> {
     let bin = words.first()?.bin();
     let sub = |at: usize| words.get(at).map_or("", |w| w.text.as_str());
     Some(match bin.as_str() {
-        // `command -v npm` only looks it up.
-        "command" if sub(1).starts_with('-') => return None,
+        // `command -v npm` only looks it up; `command -- npm test` runs it.
+        "command" if sub(1).starts_with('-') && sub(1) != "--" => return None,
         "time" | "nohup" | "command" | "caffeinate" => past_flags(words, 1, &[]),
         "nice" => past_flags(words, 1, &["-n"]),
         "sudo" => past_flags(words, 1, &["-u"]),
@@ -1076,6 +1195,7 @@ fn settled(mut found: What, words: &[Word], place: Place, scope: &Scope) -> What
             value != "false" && flags.contains(&flag.to_ascii_lowercase().as_str())
         })
     };
+    found.edits = found.edits.max(writes_files(words, scope));
     if left_over(words, scope) {
         found.edits = Edits::No;
     }
@@ -1097,6 +1217,7 @@ fn settled(mut found: What, words: &[Word], place: Place, scope: &Scope) -> What
         // Go's compile-only and print-only runs, and a pattern no test matches.
         let compiles = |w: &Word| bin == "go" && (matches!(w.text.as_str(), "-c" | "-n") || w.text.starts_with("-list") || w.text.contains("^$"));
         let unsure = has(PROVES_NOTHING)
+            || hides_skips(words)
             || (has(&["-v"]) && !VERBOSE.contains(&bin.as_str()))
             || place == Place::Unsure
             || words[1..].iter().any(|w| w.expands || elsewhere(w) || clustered(w) || compiles(w));
@@ -1111,6 +1232,24 @@ fn settled(mut found: What, words: &[Word], place: Place, scope: &Scope) -> What
         return What { runs: Vec::new(), maybe: if any { CLASSES.to_vec() } else { Vec::new() }, edits: found.edits.min(Edits::Maybe) };
     }
     found
+}
+
+/// Flags under which a run's output can't show that nothing ran (#1921):
+/// node's runner counts a file whose tests a name pattern left out as one
+/// that passed, and a reporter other than these prints no count of what
+/// was skipped (`dot`, `json`, Vitest's `tap`).
+fn hides_skips(words: &[Word]) -> bool {
+    const PATTERNS: &[&str] = &["--test-name-pattern", "--test-skip-pattern", "--test-only"];
+    const COUNTS: &[&str] = &["default", "verbose", "basic", "spec"];
+    words[1..].iter().enumerate().any(|(i, w)| {
+        let (flag, value) = match w.text.split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (w.text.as_str(), words.get(i + 2).map(|next| next.text.as_str())),
+        };
+        // node's own `tap` counts what it skipped.
+        let counts = |v: &str| COUNTS.contains(&v) || (flag == "--test-reporter" && v == "tap");
+        PATTERNS.contains(&flag) || (matches!(flag, "--reporter" | "--reporters" | "--test-reporter") && !value.is_some_and(counts))
+    })
 }
 
 const TEST: CheckClass = CheckClass::Test;
@@ -1211,8 +1350,12 @@ fn tool(words: &[Word], depth: usize) -> Option<What> {
         }
         "cargo" if sub == "nextest" => if args.contains(&"run") { What::check(TEST).and_maybe(&[BUILD, TYPES]) } else { What::default() },
         "git" => git(words),
-        // `-i`, `-pi`, `-Ei`, `-i.bak`: in place.
-        "sed" | "perl" if args.iter().any(|a| a.strip_prefix('-').is_some_and(|f| f.trim_start_matches(|c| "pnlaE0rsz".contains(c)).starts_with('i'))) => {
+        // `-i`, `-pi`, `-Ei`, `-i.bak`, `--in-place`: in place.
+        "sed" | "perl"
+            if args.iter().any(|a| {
+                a.starts_with("--in-place") || a.strip_prefix('-').is_some_and(|f| f.trim_start_matches(|c| "pnlaE0rsz".contains(c)).starts_with('i'))
+            }) =>
+        {
             edits(Edits::Yes)
         }
         "sed" => What::default(),
@@ -1237,6 +1380,16 @@ fn tool(words: &[Word], depth: usize) -> Option<What> {
             What { runs: class.iter().map(|c| (*c, Proof::Full)).collect(), maybe: maybe.to_vec(), edits: *edits }
         }
     })
+}
+
+/// Whether `words` run pytest, as itself or as Python's module: its exit 5
+/// says it collected no test.
+pub fn names_pytest(mut words: impl Iterator<Item = &str>) -> bool {
+    words.any(|w| matches!(w.rsplit('/').next(), Some("pytest" | "py.test")))
+}
+
+fn runs_pytest(words: &[Word]) -> bool {
+    names_pytest(words.iter().map(|w| w.text.as_str()))
 }
 
 /// A command another one starts for each of its inputs: it may have none, and
@@ -1272,12 +1425,23 @@ fn git(words: &[Word]) -> What {
         "checkout" | "switch" | "restore" | "stash" | "reset" | "apply" | "merge" | "rebase" | "pull" | "cherry-pick" | "revert" | "am" | "clean" | "rm"
         | "mv" => Edits::Yes,
         "bisect" | "submodule" => Edits::Maybe,
+        // It writes the files it fetches, or the ones it leaves out.
+        "sparse-checkout" if !matches!(rest.get(1), Some(&"list")) => Edits::Yes,
+        "lfs" if matches!(rest.get(1), Some(&("pull" | "checkout"))) => Edits::Yes,
         _ => Edits::No,
     };
     // Their hooks may run any check.
     let hooks = matches!(sub, "commit" | "push" | "merge" | "rebase" | "pull" | "am" | "bisect") && !has("--no-verify");
     What { runs: Vec::new(), maybe: if hooks { CLASSES.to_vec() } else { Vec::new() }, edits }
 }
+
+/// npm's subcommands that run no script of the project and change none of
+/// its files, besides those [`package_manager`] names itself.
+const NPM_RUNS_NONE: &[&str] = &[
+    "access", "adduser", "login", "logout", "whoami", "bugs", "docs", "home", "repo", "cache", "completion", "deprecate", "diff", "dist-tag", "doctor",
+    "explain", "find-dupes", "fund", "help-search", "hook", "org", "owner", "ping", "prefix", "profile", "prune", "query", "search", "sbom", "star",
+    "stars", "unstar", "team", "token", "unpublish", "get", "set", "show", "ll", "la",
+];
 
 fn package_manager(words: &[Word], depth: usize) -> What {
     let at = sub_at(words);
@@ -1293,8 +1457,10 @@ fn package_manager(words: &[Word], depth: usize) -> What {
         "install" | "i" | "add" | "remove" | "rm" | "uninstall" | "update" | "up" | "upgrade" | "dedupe" => edits(Edits::Yes),
         "pkg" | "version" | "audit" => edits(Edits::Maybe),
         "ci" | "ls" | "list" | "why" | "view" | "info" | "outdated" | "config" | "root" | "bin" | "help" | "start" => What::default(),
-        // npm runs a script only through `run`, `test` and `start`.
-        _ if words[0].text == "npm" => What::default(),
+        // npm runs a script only through `run`, `test` and `start`, its
+        // aliases and the subcommands that run lifecycle scripts; one this
+        // doesn't know (`npm tst`, `npm cit`) may be any of them.
+        _ if words[0].text == "npm" => if NPM_RUNS_NONE.contains(&sub.text.as_str()) { What::default() } else { What::opaque(&line(words)) },
         // `yarn tsc --noEmit`, `pnpm lint`: a program or a script.
         name => {
             let program = if INERT.contains(&name) || depth >= MAX_STARTED { None } else { tool(&words[at..], depth + 1) };
@@ -1564,6 +1730,7 @@ pub fn read(command: &str, claude: bool, scope: &Scope) -> Facts {
         stops: !claude,
         errexit: false,
         grouped: false,
+        claude,
         scope,
     };
     match parser.script() {

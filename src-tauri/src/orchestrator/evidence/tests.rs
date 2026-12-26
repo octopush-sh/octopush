@@ -325,16 +325,27 @@ fn an_edit_from_the_shell_is_an_edit() {
         "echo x | tee src/a.ts", "git checkout -- src/a.ts", "git checkout main", "git restore src/a.ts", "git apply fix.patch", "git stash pop",
         "git reset --hard", "npx eslint --fix src", "npx prettier --write .", "npm run lint:fix", "npm run format", "cargo fmt", "npm install left-pad",
         "(cd app && sed -i s/a/b/ a.ts)", "bash -c 'echo x > a.ts'",
+        // Downloads, edits in place and checkouts the reader once took for nothing (#1921).
+        "curl -o src/data.json https://example.com/d.json", "curl -sSLO https://example.com/a.ts", "curl --output=src/a.ts https://example.com/a",
+        "wget https://example.com/a.ts", "wget -qO src/a.ts https://example.com/a", "gh pr checkout 12", "gh repo clone o/r", "yq -i '.a = 1' config.yml",
+        "sed --in-place s/a/b/ src/a.ts", "git sparse-checkout set src", "git lfs pull",
     ] {
         assert_eq!(after(command), [ClaimState::Stale], "{command}");
     }
-    // What may have changed the code leaves the run unknown.
-    for command in ["node scripts/codemod.js", "python3 fix.py", "mv src/a.ts src/b.ts", "rm src/a.ts", "cat > src/a.ts <<EOF\nx\nEOF", "./gen.sh"] {
+    // What may have changed the code leaves the run unknown, an npm
+    // subcommand the reader doesn't know too.
+    for command in [
+        "node scripts/codemod.js", "python3 fix.py", "mv src/a.ts src/b.ts", "rm src/a.ts", "cat > src/a.ts <<EOF\nx\nEOF", "./gen.sh", "npm tst", "npm cit",
+        "npm pack",
+    ] {
         assert_eq!(after(command), [ClaimState::Unknown], "{command}");
     }
     for command in [
         "git status", "git diff > /tmp/d.patch", "npm test 2>/dev/null", "ls src", "cat src/a.ts", "git checkout -b fix", "git add -A && git commit -m x", "rm -rf dist",
         "git restore --staged .", "sed -n 1,20p src/a.ts", "npm run build", "npm run lint > lint.txt", "mkdir -p out", "npm run dev > dev.log 2>&1 &",
+        "curl -s https://example.com", "curl -sSL https://example.com/i.json | jq .", "curl -o /tmp/d.json https://example.com", "curl -o - https://example.com",
+        "wget -qO- https://example.com", "wget -O /dev/null https://example.com", "wget --version", "gh pr view 12", "gh pr checks", "npm whoami",
+        "git sparse-checkout list", "git lfs ls-files",
     ] {
         assert_eq!(after(command), [], "{command}");
     }
@@ -398,6 +409,12 @@ fn a_result_is_read_from_what_the_call_printed() {
     // What says that no test ran says nothing of a build.
     let build = [bash("b", json!({ "command": "npm run build" })), answer("b", false, "3 skipped")];
     assert_eq!(result_of(&build, CheckClass::Build), Some(CheckResult::Passed));
+    // pytest's exit 5 is no failure: it collected no test (#1921).
+    let exits = |command: &str, said: &str| result_of(&[bash("t", json!({ "command": command })), answer("t", true, said)], CheckClass::Test);
+    assert_eq!(exits("python -m pytest -q", "Exit code 5\nno tests ran in 0.01s"), Some(CheckResult::Unknown));
+    assert_eq!(exits("uv run pytest tests/a_test.py", "Exit code 5"), Some(CheckResult::Unknown));
+    assert_eq!(exits("pytest", "Exit code 1\n1 failed"), Some(CheckResult::Failed));
+    assert_eq!(exits("npm test", "Exit code 5"), Some(CheckResult::Failed));
 }
 
 /// Claude Code says when it calls an exit of 1 no error, for commands the
@@ -526,6 +543,10 @@ fn a_resumed_session_keeps_its_checks_and_a_fresh_start_doesnt() {
     assert_eq!(after(resumed.clone(), &[edit("src/a.ts")]), [ClaimState::Stale]);
     // Another stage worked in between.
     assert_eq!(after(json!({ "kind": "reset", "resumed": true, "touched": true }), &[]), [ClaimState::Unknown]);
+    // A file changed while it waited: the director edited it by hand (#1921).
+    assert_eq!(after(json!({ "kind": "reset", "resumed": true, "edited": true }), &[]), [ClaimState::Stale]);
+    let [lint, linted] = [bash("l", json!({ "command": "npm run lint" })), exit("l", 0)];
+    assert_eq!(after(json!({ "kind": "reset", "resumed": true, "edited": true }), &[lint, linted]), [ClaimState::Stale], "a later lint is no test run");
     assert_eq!(after(json!({ "kind": "reset" }), &[]), [ClaimState::NotRun]);
     // The director discarded the stage's changes before the resume.
     let discarded = json!({ "kind": "notice", "text": "changes discarded", "reverted": true });

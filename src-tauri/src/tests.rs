@@ -43321,6 +43321,45 @@ mod evidence_wiring_tests {
         assert_eq!(last(), json!({ "kind": "reset", "resumed": true, "touched": true }));
         start(false);
         assert_eq!(last(), json!({ "kind": "reset" }));
+        // How the worktree compares with when the session stopped (#1921).
+        entry("s1", json!({ "kind": "text", "text": "again" }));
+        let on = |worktree: Value| sink.emit(RUN_LOG_EVENT, json!({ "runId": "r1", "stageId": "s1", "reset": true, "resumed": true, "worktree": worktree }));
+        on(json!("changed"));
+        assert_eq!(last(), json!({ "kind": "reset", "resumed": true, "edited": true }));
+        on(json!("unknown"));
+        assert_eq!(last(), json!({ "kind": "reset", "resumed": true, "touched": true }));
+        on(Value::Null);
+        assert_eq!(last(), json!({ "kind": "reset", "resumed": true }));
+    }
+
+    /// The director edits a file while a stage waits at its question, then
+    /// answers it: the pass it ran before reads as before that edit (#1921).
+    #[tokio::test]
+    async fn an_edit_made_while_a_stage_waits_outdates_its_checks() {
+        for edits in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let git = |args: &[&str]| {
+                let out = std::process::Command::new("git").args(args).current_dir(dir.path()).output().unwrap();
+                assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            };
+            git(&["init", "-q"]);
+            git(&["config", "user.name", "t"]);
+            git(&["config", "user.email", "t@t"]);
+            std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+            git(&["add", "-A"]);
+            git(&["commit", "-qm", "init"]);
+            let script: [(&'static [&'static str], End); 2] = [(&["npm test"], End::Asks), (&[], End::Says("Tests pass."))];
+            let (orch, db, run) = run_at(&dir.path().to_string_lossy(), "claude-sonnet-5", "cli", false, &script);
+            assert_eq!(orch.run_to_pause(&run).await.unwrap(), RunStatus::Paused);
+            if edits {
+                std::fs::write(dir.path().join("a.txt"), "two\n").unwrap();
+            }
+            let answer = CheckpointAction::AnswerBlocker { answers: vec!["B".into()], source: None };
+            assert_eq!(orch.resolve_checkpoint(&run, answer).await.unwrap(), RunStatus::Completed);
+            let ev = evidence_of(&db, &run).await;
+            let want = if edits { json!([{ "class": "test", "state": "stale" }]) } else { json!([]) };
+            assert_eq!((&ev["checks"][0]["beforeEdit"], &ev["unbacked"]), (&json!(edits), &want), "{ev}");
+        }
     }
 
     struct Turns(Mutex<VecDeque<LlmResponse>>);
