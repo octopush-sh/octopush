@@ -2889,14 +2889,25 @@ if [ -n "${ENV-}" ] && [ "$ENV" != @ENV_FILE@ ] && [ -r "$ENV" ]; then if . "$EN
 /// file, so a bash it starts finishes too. A profile that exports its own
 /// `BASH_ENV` replaces it in that shell; bash in POSIX mode (`sh`) and dash
 /// read no `BASH_ENV` (docs/FEATURES.md). The user's file is read as an
-/// `if` condition, so its status never ends the shell under `bash -e`.
+/// `if` condition, so its status never ends the shell under `bash -e`, and
+/// with `-u` off, given back after it: under `bash -u` a line as ordinary as
+/// `[ -z "$PS1" ] && return` ends all of bash's startup reading on the unset
+/// name, this file's own next lines included (#2071). Every other option is
+/// what the script or the user's file made it.
 /// Then every alias goes, and every function named for a [`SHIMMED`]
 /// program (`@SHIMMED@`), whether the user's file, the profile a login bash
 /// read again or an exported function brought it (#2071), so `gh` and `npm`
-/// in that bash are the shims, never `gh() { /opt/homebrew/bin/gh "$@"; }`
-/// or `alias npm=…`. Like the finish step it never ends the shell; unlike
-/// the setup prelude it doesn't refuse (docs/FEATURES.md).
-const BASH_ENV_SH: &str = r#"if [ -n "${@USER_BASH_ENV@-}" ] && [ "$@USER_BASH_ENV@" != @BASH_ENV_FILE@ ] && [ -r "$@USER_BASH_ENV@" ]; then if . "$@USER_BASH_ENV@"; then :; fi; fi
+/// in that bash are the shims, not a `gh() { /opt/homebrew/bin/gh "$@"; }`
+/// or an `alias npm=…`; a function marked read-only stays, since bash can't
+/// unset one. Like the finish step it never ends the shell; unlike the
+/// setup prelude it doesn't refuse (docs/FEATURES.md).
+const BASH_ENV_SH: &str = r#"if [ -n "${@USER_BASH_ENV@-}" ] && [ "$@USER_BASH_ENV@" != @BASH_ENV_FILE@ ] && [ -r "$@USER_BASH_ENV@" ]; then
+  case $- in *u*) __octo_u=u ;; *) __octo_u= ;; esac
+  \command set +u
+  if . "$@USER_BASH_ENV@"; then :; fi
+  case ${__octo_u-} in u) \command set -u ;; esac
+  \command unset -v __octo_u 2>/dev/null || :
+fi
 \command unalias -a 2>/dev/null || :
 \command unset -f @SHIMMED@ 2>/dev/null || :
 @FINISH_LINE@
@@ -6199,7 +6210,14 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
         let bash_env = [
             head,
             "if [ -n \"${OCTOPUSH_SHIP_NOTHING_USER_BASH_ENV-}\" ] && [ \"$OCTOPUSH_SHIP_NOTHING_USER_BASH_ENV\" != '/data/ship-nothing/shell-ab12/bash_env.sh' ] \
-             && [ -r \"$OCTOPUSH_SHIP_NOTHING_USER_BASH_ENV\" ]; then if . \"$OCTOPUSH_SHIP_NOTHING_USER_BASH_ENV\"; then :; fi; fi\n",
+             && [ -r \"$OCTOPUSH_SHIP_NOTHING_USER_BASH_ENV\" ]; then\n",
+            // The user's file never reads under `-u`, which comes back.
+            "  case $- in *u*) __octo_u=u ;; *) __octo_u= ;; esac\n",
+            "  \\command set +u\n",
+            "  if . \"$OCTOPUSH_SHIP_NOTHING_USER_BASH_ENV\"; then :; fi\n",
+            "  case ${__octo_u-} in u) \\command set -u ;; esac\n",
+            "  \\command unset -v __octo_u 2>/dev/null || :\n",
+            "fi\n",
             "\\command unalias -a 2>/dev/null || :\n",
             unset_shimmed.as_str(),
             finish_line,
@@ -6626,6 +6644,59 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
         let mut env = env.clone();
         env.insert(LOGIN_ENV.to_string(), r.ws.parent().unwrap().join("gone").join(LOGIN_WRAPPER).to_string_lossy().into_owned());
         env
+    }
+
+    /// #2071: a bash below the barrier, started as scripts start one, with
+    /// what a user's `BASH_ENV` file may do for convenience: whatever it
+    /// returns, fails at or sets, the shims come first, no token is left,
+    /// and `gh` and `npm` are the shims. `[ -z "$PS1" ] && return`, which
+    /// under `-u` ends bash's own startup reading, is one of them. The
+    /// script gets the options and arguments a plain bash that reads the
+    /// same file gives it, `-u` included, and none of the file's names.
+    #[test]
+    fn a_nested_bash_meets_the_shims_and_keeps_its_options() {
+        let r = repo();
+        let Some(bash) = real(&["/bin/bash", "/usr/bin/bash"]) else { return };
+        let bin = r.barrier.bin.display().to_string();
+        let home = r.ws.parent().unwrap().join("nested-home");
+        std::fs::create_dir_all(&home).unwrap();
+        let benv = home.join("benv");
+        let barrier_env = r.barrier.shell_dir.join(BASH_ENV_FILE);
+        let run = |start: &[&str], bash_env: &Path, script: &str| -> String {
+            let out = Command::new(bash)
+                .args(start)
+                .args(["-c", script, "zero", "one", "two"])
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", format!("{bin}:/usr/bin:/bin"))
+                // A bash that looks started by a remote shell reads other files.
+                .env("SHLVL", "1")
+                .env("BASH_ENV", bash_env)
+                .env(USER_BASH_ENV, &benv)
+                .current_dir(&r.ws)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(0), "bash {start:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let options = "set +o; shopt -p || :; echo \"$-|$#:$*|${__octo_u-gone}\"";
+        for last in ["", "[ -z \"$PS1\" ] && return", "return 3", "false", "set -e", "set -u", "set -f; set -o pipefail", "shopt -s extglob", "set -- a b"] {
+            let file = format!("export PATH=/usr/bin:/bin:$PATH\nexport GITHUB_TOKEN=ghp_benv\n{SHIMS_IN_BASH_ENV}{last}\n");
+            std::fs::write(&benv, &file).unwrap();
+            // What the PS1 line does where nothing trips on it.
+            let plain = home.join("plain");
+            std::fs::write(&plain, file.replace("[ -z \"$PS1\" ] && ", "")).unwrap();
+            for start in [&[][..], &["-e"], &["-u"], &["-eu"], &["-x"], &["-euo", "pipefail"]] {
+                let held = run(start, &barrier_env, "echo \"${PATH%%:*}|${GITHUB_TOKEN-unset}|$(command -v gh)|$(command -v npm)|\"");
+                assert_eq!(held, format!("{bin}|unset|{bin}/gh|{bin}/npm|\n"), "bash {start:?}, a file ending in {last:?}");
+                assert_eq!(run(start, &barrier_env, options), run(start, &plain, options), "bash {start:?}, a file ending in {last:?}");
+            }
+        }
+        // `-u` stays the script's even after a file that turns it off.
+        std::fs::write(&benv, "set +u\n").unwrap();
+        assert!(run(&["-u"], &barrier_env, "echo $-").contains('u'));
+        assert!(!run(&[], &barrier_env, "echo $-").contains('u'), "and is never added");
     }
 
     /// #1788: the setup script's shell, as the runner starts it (`<shell>
