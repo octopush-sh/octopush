@@ -4442,7 +4442,7 @@ mod tests {
         // A plain one is granted as given.
         assert_eq!(check(format!("{h}/.claude/new")).unwrap(), vec![format!("{h}/.claude/new")]);
         // Through `assemble_write_roots`: a `CLAUDE_CONFIG_DIR` not made yet.
-        let cfg = format!("{h}/.claude/../.ssh/claude");
+        let cfg = format!("{h}/to-ssh/claude");
         let roots = assemble_write_roots(&[], Some(&h), None, Some(&cfg), current_uid(), &PrivateBases::default());
         assert!(roots.refused.iter().any(|w| w.starts_with(&cfg)), "{:?}", roots.refused);
         assert!(roots.regexes.is_empty() && roots.files.is_empty());
@@ -6160,8 +6160,9 @@ mod tests {
     fn the_profile_grants_the_oauth_lock_files_of_the_claude_dir() {
         let roots = assemble_write_roots(&[], Some("/home/u"), None, None, None, &PrivateBases::default());
         assert_eq!(roots.regexes, oauth_lock_regexes(&["/home/u/.claude".to_string()]));
-        let roots = assemble_write_roots(&[], Some("/home/u"), None, Some("/cfg/claude"), None, &PrivateBases::default());
-        assert_eq!(roots.regexes, oauth_lock_regexes(&["/cfg/claude".to_string()]));
+        // A named config dir sits in home or on another disk (#1900).
+        let roots = assemble_write_roots(&[], Some("/home/u"), None, Some("/home/u/alt-claude"), None, &PrivateBases::default());
+        assert_eq!(roots.regexes, oauth_lock_regexes(&["/home/u/alt-claude".to_string()]));
     }
 
     #[test]
