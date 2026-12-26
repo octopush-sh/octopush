@@ -3,6 +3,7 @@ import { ipc } from "../lib/ipc";
 import { beginMembershipLoad, type MembershipLoad } from "../lib/membershipGuard";
 import type { ProjectInfo } from "../lib/types";
 import type { TemplateChoice } from "../lib/projectTemplate";
+import { errorText } from "../lib/statusReport";
 
 /**
  * `rows` in the order the backend lists them once `ids` is stored: pinned
@@ -94,8 +95,9 @@ interface ProjectState {
   error: string | null;
 
   open: (path: string) => Promise<void>;
-  /** With a template (#1320), only its id and the user's words go. */
-  create: (path: string, name: string, task?: string | null, template?: TemplateChoice | null) => Promise<void>;
+  /** With a template (#1320), only its id and the user's words go. A `sketch`
+   *  (#1950) is made the same way, and marked. */
+  create: (path: string, name: string, task?: string | null, template?: TemplateChoice | null, sketch?: boolean) => Promise<void>;
   loadRecent: () => Promise<void>;
   loadClosed: () => Promise<void>;
   closeProject: (id: string) => Promise<void>;
@@ -132,13 +134,13 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     }
   },
 
-  create: async (path, name, task, template) => {
+  create: async (path, name, task, template, sketch) => {
     set({ loading: true, error: null });
     try {
-      const project = await ipc.createProject(path, name, task, template);
+      const project = await ipc.createProject(path, name, task, template, sketch);
       set({ current: project, loading: false });
     } catch (e) {
-      set({ error: String(e), loading: false });
+      set({ error: errorText(e), loading: false });
     }
   },
 

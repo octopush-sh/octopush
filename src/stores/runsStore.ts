@@ -11,6 +11,7 @@ import {
   type CheckpointOptions,
   type RunStagePatch,
   type AnswerSource,
+  type HooksOff,
   type StageSubstrate,
 } from "../lib/ipc";
 import { useUpgradeStore } from "./upgradeStore";
@@ -61,6 +62,9 @@ export interface LauncherPrefill {
   /** The budget the launcher's field starts with (a genesis promise's, #1318).
    *  Absent or null = the field as it is. */
   budgetUsd?: number | null;
+  /** The brief takes the keyboard, from its top: the person came here from a
+   *  dialog or a desk that is gone. */
+  focus?: boolean;
 }
 
 /** How `beginFirstBuild` came out: started, or refused with the reason
@@ -155,6 +159,9 @@ interface RunsState {
     linkedIssueKey?: string,
     budgetUsd?: number | null,
     stageSubstrates?: [number, StageSubstrate][],
+    /** What the launcher said won't run in this crew: the run keeps it off
+     *  (#1822). */
+    hooksOff?: HooksOff,
   ) => Promise<void>;
   /** Create and start a new project's First build (#1318): the posture is
    *  asked of the backend, which refuses it with the reason when it can't
@@ -618,13 +625,14 @@ export const useRunsStore = create<RunsState>((set, get) => ({
     }
   },
 
-  begin: async (workspaceId, pipelineId, task, stageOverrides, linkedIssueKey, budgetUsd, stageSubstrates) => {
+  begin: async (workspaceId, pipelineId, task, stageOverrides, linkedIssueKey, budgetUsd, stageSubstrates, hooksOff) => {
     if (beginningWs.has(workspaceId)) return; // guard against double-click double-start
     beginningWs.add(workspaceId);
     try {
       const runId = await ipc.createRun(workspaceId, pipelineId, task, undefined, linkedIssueKey, stageOverrides, stageSubstrates);
       try {
-        await ipc.startRun(runId, budgetUsd ?? null);
+        if (hooksOff) await ipc.startRun(runId, budgetUsd ?? null, hooksOff);
+        else await ipc.startRun(runId, budgetUsd ?? null);
       } catch (e) {
         // start was refused — drop the orphaned draft.
         await ipc.abortRun(runId).catch(() => {});

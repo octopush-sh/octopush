@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ipc, type ClaudeCliVersion, type ClaudeModelFloorNote, type CodexTrustNote, type PipelineWithStages, type RepoCrew, type RepoHooksNotice, type RunEstimate, type StageSubstrate } from "../lib/ipc";
+import { ipc, type ClaudeCliVersion, type ClaudeModelFloorNote, type CodexTrustNote, type Effort, type HooksOff, type PipelineStage, type PipelineWithStages, type RepoCrew, type RepoHooksNotice, type RunEstimate, type StageSubstrate } from "../lib/ipc";
 import {
-  REPO_HOOKS_CHANGED_LINE, RUN_WITH_THESE, repoHooksApproval, repoHooksApprovedLine, repoHooksIncompleteLine, repoHooksItems, repoHooksLine,
-  runWithTheseTitle, SKILL_SHELL_OFF_LABEL, SKILL_SHELL_OFF_NOTE, WONT_LOAD_LINE,
+  REPO_HOOKS_CHANGED_LINE, RUN_WITH_THESE, repoHooksApproval, repoHooksApprovedLine, repoHooksApproves, repoHooksIncompleteLine, repoHooksItems,
+  repoHooksKeptOff, repoHooksLine, repoHooksOffItems, repoHooksOffLine, repoHooksOffTitle, runWithTheseTitle, SKILL_SHELL_OFF_LABEL, SKILL_SHELL_OFF_NOTE, WONT_LOAD_LINE,
 } from "../lib/repoHooks";
 import { Switch } from "./settings/shared";
 import { dragHasFiles, openDroppedCrew } from "../lib/crew";
@@ -26,6 +26,7 @@ import { RetiringModelLine } from "./direct/RetiringModelLine";
 import { blockingRetirement, crewModels, crewRetirements, platformName } from "../lib/modelRetirement";
 import { useModelRetirements } from "../hooks/useModelRetirements";
 import { CrewSuggestionLine } from "./direct/CrewSuggestionLine";
+import { pinEffortDraft } from "../lib/claudeDefaultEffort";
 import { GithubIssuePicker } from "./GithubIssuePicker";
 import { composeIssueTask } from "../lib/shipIssue";
 import { pushToast } from "./Toasts";
@@ -70,6 +71,9 @@ interface Props {
     /** Per-position substrates a connection's lineup gave the crew (#1319),
      *  only where they differ from the crew's own; absent when none do. */
     stageSubstrates?: [number, StageSubstrate][],
+    /** What the launcher said won't run in this crew (#1822); absent when
+     *  it said so of nothing. */
+    hooksOff?: HooksOff,
   ) => void;
   executingRun: boolean;
   onEditPipeline: (pipelineId: string | null) => void;
@@ -158,6 +162,7 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
   // "Run it again" (R3): consume the one-shot launcher prefill once the pipeline
   // list is in, so the existence check is meaningful. The task always applies;
   // pipeline + crew only when that pipeline still exists.
+  const briefRef = useRef<HTMLDivElement | null>(null);
   const consumeLauncherPrefill = useRunsStore((s) => s.consumeLauncherPrefill);
   const pendingPrefill = useRunsStore((s) => s.launcherPrefill);
   useEffect(() => {
@@ -177,6 +182,14 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
       setSelectedId(prefill.pipelineId);
       setOverrides(Object.fromEntries(prefill.overrides));
       setSubstrates(Object.fromEntries(prefill.substrates ?? []));
+    }
+    if (prefill.focus) {
+      // A frame later: the launcher may still be under the mode it came from.
+      requestAnimationFrame(() => {
+        const brief = briefRef.current?.querySelector("textarea");
+        brief?.focus({ preventScroll: true });
+        brief?.setSelectionRange(0, 0);
+      });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- consume exactly once per prefill
   }, [loaded, pendingPrefill]);
@@ -212,6 +225,35 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
     () => (selected?.stages ?? []).map((s) => (substrates[s.position] ? { ...s, substrate: substrates[s.position] } : s)),
     [selected, substrates],
   );
+
+  // Pin the level Claude Code starts a stage at (#1895): saved like a
+  // builder edit; a builtin is forked and the launcher follows the fork. A
+  // save writes every stage, so the crew is read again first: if it was saved
+  // elsewhere meanwhile (octopush-mcp), the stage the person saw is gone (a
+  // save gives every stage a new id) and nothing is written over it.
+  // The crew editor stays open on the copy, on the stage that was pinned.
+  const [pinnedCopy, setPinnedCopy] = useState<{ id: string; of: string } | null>(null);
+  const pinStageEffort = async (stage: PipelineStage, level: Effort): Promise<boolean> => {
+    const crewId = stage.pipelineId;
+    try {
+      await usePipelineStore.getState().load();
+      const { pipelines: now, error: unread, save } = usePipelineStore.getState();
+      if (unread) throw new Error(unread);
+      const crew = now.find((p) => p.pipeline.id === crewId);
+      if (!crew?.stages.some((s) => s.id === stage.id)) throw new Error("This crew changed since the launcher read it. Check it and pin again.");
+      const saved = await save(pinEffortDraft(crew, stage.position, level));
+      if (saved !== crewId) setPinnedCopy({ id: saved, of: crewId });
+      setSelectedId((current) => (current === crewId ? saved : current));
+      return true;
+    } catch (e) {
+      pushToast({
+        level: "error",
+        title: "Couldn't pin this stage's effort",
+        body: (e instanceof Error ? e.message : String(e)).replace(/^other: /, ""),
+      });
+      return false;
+    }
+  };
 
   // Crews committed under .octopush/crews/, re-read each time the launcher opens.
   const [repoCrews, setRepoCrews] = useState<RepoCrew[]>([]);
@@ -334,11 +376,12 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
     setRepoHooks(null);
     if (!usesClaudeCode || !workspacePath) return;
     let alive = true;
-    ipc.repoHooksNotice(workspacePath)
+    ipc.repoHooksNotice(workspacePath, workspaceId)
       .then((n) => { if (alive) setRepoHooks(n); })
       .catch(() => {});
     return () => { alive = false; };
-  }, [usesClaudeCode, workspacePath]);
+    // Its mission can turn hooks on (one that ships nothing, #1822).
+  }, [usesClaudeCode, workspacePath, workspaceId, missionIntent, gitIsolation]);
   // "Run with these" (#1596): approving this version quiets the note to one
   // line until the hooks change. Begin the run never waits on it.
   const hooksApproval = repoHooks ? repoHooksApproval(repoHooks) : "none";
@@ -346,10 +389,11 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
   const [approvingHooks, setApprovingHooks] = useState(false);
   const approveRepoHooks = () => {
     if (!repoHooks?.projectId) return;
-    const { projectId, hash } = repoHooks;
+    const { projectId } = repoHooks;
+    const approved = repoHooksApproves(repoHooks);
     setApprovingHooks(true);
-    ipc.acknowledgeRepoHooks(projectId, hash)
-      .then(() => setRepoHooks((n) => (n && n.hash === hash ? { ...n, acknowledged: true, changedSinceAck: false } : n)))
+    ipc.acknowledgeRepoHooks(projectId, approved)
+      .then(() => setRepoHooks((n) => (n && repoHooksApproves(n) === approved ? { ...n, acknowledged: true, changedSinceAck: false } : n)))
       .catch(() => pushToast({ level: "error", title: "Couldn't approve this repo's hooks" }))
       .finally(() => setApprovingHooks(false));
   };
@@ -369,7 +413,8 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
     setSkillShellOff(off);
     ipc.setSkillShellOff(workspaceId, off).catch(() => setSkillShellOff(!off));
   };
-  const skillShellOpt = usesClaudeCode && (skillShellOff || (repoHooks?.skillShells.length ?? 0) > 0);
+  const skillShellOpt =
+    usesClaudeCode && (skillShellOff || (!repoHooks?.skillShellsOff && (repoHooks?.skillShells.length ?? 0) > 0));
   // "Resume after a plan limit" (#831): only a Claude Code stage meets a
   // plan limit. The crew's own choice, else Settings › General's default.
   const setPlanAutoResume = usePipelineStore((s) => s.setPlanAutoResume);
@@ -463,7 +508,9 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
   const beginNow = () => {
     if (!ready || !selected) return;
     const subs = substrateTuples();
-    if (subs.length > 0) onBegin(selected.pipeline.id, task.trim(), overrideTuples(), parseBudget(budgetText), subs);
+    const keptOff = repoHooksKeptOff(repoHooks);
+    if (keptOff) onBegin(selected.pipeline.id, task.trim(), overrideTuples(), parseBudget(budgetText), subs, keptOff);
+    else if (subs.length > 0) onBegin(selected.pipeline.id, task.trim(), overrideTuples(), parseBudget(budgetText), subs);
     else onBegin(selected.pipeline.id, task.trim(), overrideTuples(), parseBudget(budgetText));
   };
 
@@ -550,6 +597,7 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
             Ship an issue, At most, Runs in, unattended, and the ceremonial
             CTA at the right edge. ⌘⏎ begins. */}
         <div
+          ref={briefRef}
           data-tour="direct-launcher-brief"
           className="rounded-card border border-octo-card-edge bg-octo-card shadow-[var(--lift-card)] transition-colors duration-[var(--dur-quick)] focus-within:border-octo-border-strong"
         >
@@ -858,6 +906,21 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                       )}
                     </>
                   )}
+                  {repoHooksOffLine(repoHooks) && (
+                    <div
+                      data-tour="direct-launcher-repo-hooks-off"
+                      data-testid="launcher-repo-hooks-off"
+                      title={repoHooksOffTitle(repoHooks)}
+                      className="mt-1"
+                    >
+                      <p className="m-0 text-[12px] leading-[1.5] text-octo-mute">{repoHooksOffLine(repoHooks)}</p>
+                      <ul className="m-0 mt-0.5 list-none p-0">
+                        {repoHooksOffItems(repoHooks).map((item, i) => (
+                          <li key={i} title={item} className="truncate font-mono text-[11px] text-octo-mute">{item}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
                   {repoHooks.incomplete && (
                     <p data-testid="launcher-repo-hooks-incomplete" className="m-0 mt-1 text-[12.5px] leading-[1.5] text-octo-warning">
                       {repoHooksIncompleteLine(repoHooks)}
@@ -1040,10 +1103,11 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                   <p className="mb-2.5 text-[12.5px] leading-[1.5] text-octo-sage">{selected.pipeline.description}</p>
                 )}
                 <StageFlow
-                  key={selected.pipeline.id}
+                  key={pinnedCopy?.id === selected.pipeline.id ? pinnedCopy.of : selected.pipeline.id}
                   stages={effectiveStages}
                   overrides={overrides}
                   onOverride={(position, model) => setOverrides((prev) => ({ ...prev, [position]: model }))}
+                  pin={{ savedStages: selected.stages, save: pinStageEffort }}
                 />
                 {connectionLine && (
                   <p className="octo-fade-in m-0 mt-2 px-0.5 font-mono text-[11px] text-octo-mute" data-tour="direct-launcher-connection">

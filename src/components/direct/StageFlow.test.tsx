@@ -1,5 +1,5 @@
 import { beforeEach, describe, it, expect, vi } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { act, render, screen, fireEvent } from "@testing-library/react";
 
 vi.mock("../ModelPicker", () => ({
   ModelPicker: ({ activeModel, onSelectModel }: { activeModel: string; onSelectModel: (m: string) => void }) => (
@@ -8,18 +8,23 @@ vi.mock("../ModelPicker", () => ({
 }));
 
 const managedEffortMock = vi.hoisted(() => vi.fn());
+const cliVersionMock = vi.hoisted(() => vi.fn());
 vi.mock("../../lib/ipc", async () => {
   const actual = await vi.importActual<any>("../../lib/ipc");
-  return { ...actual, ipc: { ...actual.ipc, managedClaudeEffort: managedEffortMock } };
+  return { ...actual, ipc: { ...actual.ipc, managedClaudeEffort: managedEffortMock, claudeCliVersion: cliVersionMock } };
 });
 
 const { StageFlow } = await import("./StageFlow");
 const { resetManagedClaudeEffortCache } = await import("../../lib/managedEffort");
+const { resetClaudeCliVersionCache } = await import("../../lib/claudeCli");
 
 beforeEach(() => {
   resetManagedClaudeEffortCache();
+  resetClaudeCliVersionCache();
   managedEffortMock.mockReset();
   managedEffortMock.mockResolvedValue({ locked: null, max: null });
+  cliVersionMock.mockReset();
+  cliVersionMock.mockResolvedValue({ version: "2.1.354", floor: "2.1.300", belowFloor: false });
 });
 
 const stages = [
@@ -114,5 +119,87 @@ describe("StageFlow — quiet crew line", () => {
     const pill = await screen.findByText("· high");
     expect(pill.getAttribute("title")).toBe("Effort capped by your organization: high");
     expect(screen.getAllByText(/^· /)).toHaveLength(1);
+  });
+});
+
+describe("StageFlow — an effort left to Claude Code on 5.6 (#1895)", () => {
+  const cli = (agentModel: string, effort: string | null) => [
+    { ...stages[1], agentModel, effort, loopTargetPosition: null },
+  ];
+
+  it("says a stage with no effort on Sonnet 5.6 leaves it to Claude Code, and pins it", async () => {
+    const save = vi.fn().mockResolvedValue(true);
+    const saved = cli("claude-sonnet-5-6", null);
+    render(<StageFlow stages={saved} overrides={{}} onOverride={vi.fn()} pin={{ savedStages: saved, save }} />);
+    const mark = await screen.findByText("· auto");
+    expect(mark.getAttribute("title")).toBe("Effort: left to Claude Code (medium unless set elsewhere)");
+    fireEvent.click(screen.getByRole("button", { name: "Edit the crew" }));
+    const line = document.querySelector('[data-tour="direct-launcher-default-effort"]');
+    expect(line?.textContent).toContain("Effort: left to Claude Code (medium unless set elsewhere)");
+    // It can lower a stage, so the button and its tooltip name the level.
+    const pin = screen.getByRole("button", { name: "Pin medium" });
+    expect(pin.title).toBe("Save medium as this stage's own effort, even if Claude Code is set higher");
+    fireEvent.click(pin);
+    expect(save).toHaveBeenCalledWith(saved[0], "medium");
+  });
+
+  it("offers no pin for a choice made only for this run", async () => {
+    const pin = (savedStages: any[]) => ({ savedStages, save: vi.fn() });
+    const note = () => document.querySelector('[data-tour="direct-launcher-default-effort"]');
+    // Sonnet picked in the launcher: the saved crew runs Sonnet 5.5.
+    const on55 = cli("claude-sonnet-5-5", null);
+    const picked = render(<StageFlow stages={on55} overrides={{ 1: "sonnet" }} onOverride={vi.fn()} pin={pin(on55)} />);
+    await screen.findByText("· auto");
+    fireEvent.click(screen.getByRole("button", { name: "Edit the crew" }));
+    expect(note()).not.toBeNull();
+    expect(screen.queryByRole("button", { name: "Pin medium" })).toBeNull();
+    picked.unmount();
+    // A connection runs a saved API stage on Claude Code: pinning would switch thinking on in the crew.
+    const asRun = cli("claude-sonnet-5-6", null);
+    render(<StageFlow stages={asRun} overrides={{}} onOverride={vi.fn()} pin={pin([{ ...asRun[0], substrate: "api" }])} />);
+    await screen.findByText("· auto");
+    fireEvent.click(screen.getByRole("button", { name: "Edit the crew" }));
+    expect(note()).not.toBeNull();
+    expect(screen.queryByRole("button", { name: "Pin medium" })).toBeNull();
+  });
+
+  it("says when only the retry, onto Opus 5.6 with no level, leaves it to Claude Code", async () => {
+    const escalating = (over: object) => [{ ...cli("claude-haiku-5-5", null)[0], escalateModel: "claude-opus-5-6", escalateEffort: null, ...over }];
+    const saved = escalating({});
+    const shown = render(<StageFlow stages={saved} overrides={{}} onOverride={vi.fn()} pin={{ savedStages: saved, save: vi.fn() }} />);
+    const mark = await screen.findByTitle(/^Escalates to claude-opus-5-6 if this stage fails\. Effort if it escalates: left to Claude Code \(medium unless set elsewhere\)$/);
+    expect(mark.textContent).toBe("·  opus-5-6");
+    fireEvent.click(screen.getByRole("button", { name: "Edit the crew" }));
+    expect(screen.getByText("Effort if it escalates: left to Claude Code (medium unless set elsewhere)")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Pin medium" })).toBeNull();
+    shown.unmount();
+    // Either level reaches the retry.
+    for (const over of [{ escalateEffort: "high" }, { effort: "low" }]) {
+      const quiet = render(<StageFlow stages={escalating(over)} overrides={{}} onOverride={vi.fn()} />);
+      await act(() => new Promise((r) => setTimeout(r, 0)));
+      expect(screen.queryByText(/auto/)).toBeNull();
+      quiet.unmount();
+    }
+  });
+
+  it("follows a launcher pick onto the sonnet alias", async () => {
+    render(<StageFlow stages={cli("claude-sonnet-5-5", null)} overrides={{ 1: "sonnet" }} onOverride={vi.fn()} />);
+    expect(await screen.findByText("· auto")).toBeInTheDocument();
+  });
+
+  it("says nothing for a pinned stage, a 5.5 model or an older Claude Code", async () => {
+    const pinned = render(<StageFlow stages={cli("claude-opus-5-6", "high")} overrides={{}} onOverride={vi.fn()} />);
+    expect(await screen.findByText("· high")).toBeInTheDocument();
+    expect(screen.queryByText("· auto")).toBeNull();
+    pinned.unmount();
+    const older = render(<StageFlow stages={cli("claude-sonnet-5-5", null)} overrides={{}} onOverride={vi.fn()} />);
+    await Promise.resolve();
+    expect(screen.queryByText("· auto")).toBeNull();
+    older.unmount();
+    resetClaudeCliVersionCache();
+    cliVersionMock.mockResolvedValue({ version: "2.1.353", floor: "2.1.300", belowFloor: false });
+    render(<StageFlow stages={cli("claude-sonnet-5-6", null)} overrides={{}} onOverride={vi.fn()} />);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(screen.queryByText("· auto")).toBeNull();
   });
 });

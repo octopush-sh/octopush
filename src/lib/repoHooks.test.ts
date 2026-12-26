@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  RUN_WITH_THESE_TITLE, repoHooksApprovedLine, repoHooksApproval, repoHooksIncompleteLine, repoHooksItems, repoHooksLine, repoHooksSkippedLine,
+  RUN_WITH_THESE_TITLE, repoHooksApprovedLine, repoHooksApproval, repoHooksApproves, repoHooksIncompleteLine, repoHooksItems, repoHooksKeptOff,
+  repoHooksLine, repoHooksOffItems, repoHooksOffLine, repoHooksOffTitle, repoHooksSkippedLine,
   repoHooksUnreadableLine, repoHooksUnreadableReason, runWithTheseTitle, skippedOnRepoHooks,
 } from "./repoHooks";
 import type { RepoHooksNotice } from "./ipc";
@@ -174,6 +175,52 @@ describe("repoHooksApproval (#1596)", () => {
   it("says what an approved version runs in one line", () => {
     expect(repoHooksApprovedLine(runs)).toBe("Runs 1 hook and 1 MCP server you approved");
     expect(repoHooksApprovedLine(notice([], [], [{ skill: "s", command: "ls" }]))).toBe("Runs 1 skill shell command you approved");
+  });
+});
+
+describe("what the user's own Claude Code settings turn off (#1822)", () => {
+  const stop = { event: "Stop", matcher: null, kind: "command" as const, runs: "./stop.sh" };
+  const shell = { skill: "deploy", command: "git status" };
+
+  it("asks nothing for hooks that won't run, and lists them under the off line", () => {
+    const off = { ...notice([stop], [], [shell]), hooksOff: true, skillShellsOff: true };
+    expect(repoHooksApproval(off)).toBe("none");
+    expect(repoHooksLine(off, false)).toBe("");
+    expect(repoHooksItems(off)).toEqual([]);
+    expect(repoHooksOffLine(off)).toBe("Off by your Claude Code settings: these hooks and skill shell commands won't run in this crew.");
+    expect(repoHooksOffItems(off)).toEqual(["Stop · ./stop.sh", "Runs as the skill loads · /deploy · git status"]);
+  });
+
+  it("still asks for what runs beside them", () => {
+    const hooksOff = { ...notice([stop], [{ name: "db", runs: "npx db" }], [shell]), hooksOff: true };
+    expect(repoHooksApproval(hooksOff)).toBe("pending");
+    expect(repoHooksLine(hooksOff, false)).toBe("This repo's own Claude Code config runs 1 MCP server and 1 skill shell command.");
+    expect(repoHooksOffLine(hooksOff)).toBe("Off by your Claude Code settings: these hooks won't run in this crew.");
+    expect(repoHooksOffItems(hooksOff)).toEqual(["Stop · ./stop.sh"]);
+    const shellsOff = { ...notice([stop], [], [shell]), skillShellsOff: true };
+    expect(repoHooksOffLine(shellsOff)).toBe("Off by your Claude Code settings: these skill shell commands won't run in this crew.");
+    expect(repoHooksApprovedLine({ ...shellsOff, acknowledged: true })).toBe("Runs 1 hook you approved");
+  });
+
+  it("approves what runs, keeps off what doesn't, and names the file that says so", () => {
+    const off = { ...notice([stop], [{ name: "db", runs: "npx db" }], [shell]), hooksOff: true, approves: "the rest", offIn: "~/.config/claude/settings.json" };
+    expect(repoHooksApproves(off)).toBe("the rest");
+    expect(runWithTheseTitle(off)).toBe(
+      `${RUN_WITH_THESE_TITLE} What your Claude Code settings turn off isn't part of it: Octopush asks if that comes back on.`,
+    );
+    expect(repoHooksKeptOff(off)).toEqual({ hooks: true, skillShells: false });
+    expect(repoHooksOffTitle(off)).toContain("(disableAllHooks in ~/.config/claude/settings.json)");
+    expect(repoHooksOffTitle({ ...off, skillShellsOff: true })).toContain("(disableAllHooks and disableSkillShellExecution in ");
+    const on = notice([stop], []);
+    expect(repoHooksApproves(on)).toBe(on.hash);
+    expect(repoHooksKeptOff(on)).toBeUndefined();
+    expect(repoHooksKeptOff(null)).toBeUndefined();
+  });
+
+  it("says nothing when the switches are off or the repo has none of those", () => {
+    expect(repoHooksOffLine(notice([stop], [], [shell]))).toBe("");
+    expect(repoHooksOffLine({ ...notice([], [{ name: "db", runs: "x" }]), hooksOff: true, skillShellsOff: true })).toBe("");
+    expect(repoHooksOffItems(notice([stop], [], [shell]))).toEqual([]);
   });
 });
 

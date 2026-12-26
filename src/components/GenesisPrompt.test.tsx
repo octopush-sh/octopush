@@ -219,7 +219,7 @@ describe("GenesisPrompt connect panel (#1319)", () => {
     fireEvent.change(brief(), { target: { value: "a habit tracker" } });
     fireEvent.click(screen.getByRole("button", { name: "Think it through" }));
     await act(async () => answer(keyActive()));
-    await waitFor(() => expect(onSketch).toHaveBeenCalledWith("a habit tracker"));
+    await waitFor(() => expect(onSketch).toHaveBeenCalledWith("a habit tracker", "habit-tracker", null));
   });
 
   it("a key Octopush already holds: no panel, the Runs on fact with the connection and the model picker", async () => {
@@ -635,6 +635,20 @@ describe("GenesisPrompt pre-flight", () => {
     expect(onSubmit.mock.calls[0][2]).toBe("claude-sonnet-4-6");
   });
 
+  it("thinking it through talks on the model picked in Runs on (#1950)", async () => {
+    m.detect.mockResolvedValue(keyActive());
+    const onSketch = vi.fn();
+    render(<GenesisPrompt onSubmit={vi.fn()} onSketch={onSketch} />);
+    fireEvent.click(mode("Think it through"));
+    const pop = await openFact("Runs on");
+    fireEvent.click(await within(pop).findByLabelText("Crew model"));
+    fireEvent.click(await screen.findByRole("option", { name: /sonnet/i }));
+    fireEvent.keyDown(document, { key: "Escape" });
+    fireEvent.change(brief(), { target: { value: "a habit tracker" } });
+    fireEvent.click(screen.getByRole("button", { name: "Think it through" }));
+    await waitFor(() => expect(onSketch).toHaveBeenCalledWith("a habit tracker", "habit-tracker", "claude-sonnet-4-6"));
+  });
+
   it("with no pick, the model is null: the lineup as it is", async () => {
     m.detect.mockResolvedValue(keyActive());
     const onSubmit = vi.fn();
@@ -696,7 +710,7 @@ describe("GenesisPrompt desk (#1341)", () => {
     expect(radios[2]).toHaveAttribute("aria-checked", "true");
   });
 
-  it("Think it through opens the Sketchbook with the prompt, and is left out when the host has no Sketchbook", async () => {
+  it("Think it through names the sketch's folder and starts it with the prompt, and is left out when the host has no sketches (#1950)", async () => {
     m.detect.mockResolvedValue(keyActive());
     const onSketch = vi.fn();
     const onSubmit = vi.fn();
@@ -705,9 +719,24 @@ describe("GenesisPrompt desk (#1341)", () => {
     fireEvent.click(mode("Think it through"));
     const cta = screen.getByRole("button", { name: "Think it through" });
     expect(cta).toBeDisabled();
+    expect(screen.queryByLabelText("Project name")).toBeNull();
     fireEvent.change(brief(), { target: { value: "a habit tracker" } });
+    // The line the other modes show, there before anything is made.
+    expect(screen.getByLabelText("Project name")).toHaveValue("habit-tracker");
+    expect(onSketch).not.toHaveBeenCalled();
     fireEvent.click(cta);
-    await waitFor(() => expect(onSketch).toHaveBeenCalledWith("a habit tracker"));
+    await waitFor(() => expect(onSketch).toHaveBeenLastCalledWith("a habit tracker", "habit-tracker", null));
+    // A name of the user's wins; cleared, the derived one is back; words no
+    // slug comes from still get a folder name.
+    fireEvent.change(screen.getByLabelText("Project name"), { target: { value: "h\u00e1bitos" } });
+    fireEvent.click(cta);
+    await waitFor(() => expect(onSketch).toHaveBeenLastCalledWith("a habit tracker", "h\u00e1bitos", null));
+    fireEvent.change(screen.getByLabelText("Project name"), { target: { value: "" } });
+    for (const words of ["\u00bf\u00a1\u2026!?", "\u00e1\u00e9 \u00f1"]) {
+      fireEvent.change(brief(), { target: { value: words } });
+      fireEvent.click(cta);
+      await waitFor(() => expect(onSketch).toHaveBeenLastCalledWith(words, "new-project", null));
+    }
     expect(onSubmit).not.toHaveBeenCalled();
     unmount();
     render(<GenesisPrompt onSubmit={onSubmit} />);

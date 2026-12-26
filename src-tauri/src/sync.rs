@@ -11,10 +11,13 @@
 //!
 //! What travels when on:
 //! - **Run history** — each TERMINAL Direct run's metadata (task / status /
-//!   cost / tokens / per-stage role+model+status / timestamps / machine name)
-//!   **and** its detail: per-stage journals, artifact texts and worktree
-//!   **diff snapshots** (capped — see [`enforce_detail_budget`]).
-//! - **Library** — custom pipelines and roles (definitions + tombstones).
+//!   cost / tokens / per-stage role+model+status / timestamps / workspace and
+//!   machine name) **and** its detail: per-stage journals, artifact texts and
+//!   worktree **diff snapshots** (capped — see [`enforce_detail_budget`]).
+//!   Every credential the Secret guard recognises is withheld from both
+//!   ([`push_runs_report`], [`build_run_detail`], `withhold.rs`, #1818).
+//! - **Library** — custom pipelines and roles (definitions + tombstones), as
+//!   they are: they come back to run, so nothing in them is withheld.
 //!
 //! The server owns each row by the authenticated Clerk principal and never
 //! trusts the client for ownership. Terminal runs are immutable ⇒
@@ -50,6 +53,8 @@
 
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
+use crate::secret_scan::KnownSecret;
+use crate::withhold::{Seen, Withholder};
 use serde::{Deserialize, Serialize};
 
 /// Production Octopush sync API (the same Vercel project as the billing webhook).
@@ -199,7 +204,7 @@ const MAX_LIBRARY_REJECTIONS_KEPT: usize = 50;
 /// The launch backfill re-pushes the newest runs, and the detail heal the
 /// newest runs' details the account lacks ([`heal_run_details`]), so a
 /// refusal among them is found again after a restart.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryRefusal {
     /// `"run"` (its metadata, `POST /api/sync-runs`) or `"detail"` (its
@@ -210,6 +215,38 @@ pub struct HistoryRefusal {
     /// The service's reason code, an open set read as sent (`too_large`,
     /// `invalid_value`, `run_cap`, …).
     pub reason: String,
+    /// For a detail refused because it still held a credential
+    /// (`secret_in_detail`, octopush-api#71): the rule it matched, by the
+    /// Secret guard's id, and its stage's index, `None` outside the stages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<u32>,
+}
+
+/// One run uploaded with credentials withheld (#1818), for Settings › Account
+/// › Sync: its id and how many different ones. In memory only, like
+/// [`HistoryRefusal`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryWithheld {
+    pub id: String,
+    pub count: u32,
+    /// Which ones, in what travels with its figures and in its detail: the
+    /// two are uploaded apart, and one in both counts once.
+    #[serde(skip)]
+    in_run: Seen,
+    #[serde(skip)]
+    in_detail: Seen,
+}
+
+/// Which of a run's two uploads [`record_withheld`] is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Upload {
+    /// `POST /api/sync-runs`: the figures, with the task and the names.
+    Run,
+    /// `POST /api/sync-run-detail`: the journals, artifacts and diffs.
+    Detail,
 }
 
 /// What a [`HistoryRefusal`] is about.
@@ -273,6 +310,10 @@ pub struct SyncStatus {
     /// only, like `history_refused`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_run_cap: Option<u64>,
+    /// The runs uploaded with credentials withheld (#1818).
+    /// In memory only, like `history_refused`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history_withheld: Vec<HistoryWithheld>,
 }
 
 impl SyncStatus {
@@ -300,8 +341,8 @@ impl SyncStatus {
                     .collect()
             })
             .unwrap_or_default();
-        // `history_refused`, `history_detail_refused` and `history_run_cap`
-        // are in memory only: never read from disk.
+        // `history_refused`, `history_detail_refused`, `history_run_cap` and
+        // `history_withheld` are in memory only: never read from disk.
         Ok(SyncStatus {
             history: entry("history"),
             library: entry("library"),
@@ -317,6 +358,7 @@ impl SyncStatus {
             && self.history_refused.is_empty()
             && self.history_detail_refused.is_empty()
             && self.history_run_cap.is_none()
+            && self.history_withheld.is_empty()
     }
 
     /// Forget everything recorded for one kind (its last attempt and its
@@ -328,6 +370,7 @@ impl SyncStatus {
                 self.history_refused.clear();
                 self.history_detail_refused.clear();
                 self.history_run_cap = None;
+                self.history_withheld.clear();
             }
             SyncKind::Library => self.library_rejected.clear(),
         }
@@ -339,6 +382,7 @@ impl SyncStatus {
             history_refused: Vec::new(),
             history_detail_refused: Vec::new(),
             history_run_cap: None,
+            history_withheld: Vec::new(),
             ..self
         }
     }
@@ -476,7 +520,7 @@ pub fn apply_history_refusals(
     list.retain(|r| !stored.iter().any(|(k, i)| r.kind == *k && r.id == *i));
     for r in refused {
         match list.iter_mut().find(|e| e.kind == r.kind && e.id == r.id) {
-            Some(e) => e.reason = r.reason,
+            Some(e) => *e = r,
             None => list.push(r),
         }
     }
@@ -507,6 +551,36 @@ pub(crate) fn record_history_refusals(
         apply_history_refusals(&mut s.history_detail_refused, stored, details);
         if run_cap.is_some() {
             s.history_run_cap = run_cap;
+        }
+    });
+}
+
+/// Record which credentials a run, or its detail, was stored without
+/// (#1818), in place of what the same upload said before. None in either: the
+/// run leaves the list. In memory only, and nothing once the toggle is off.
+pub(crate) fn record_withheld(run_id: &str, upload: Upload, seen: Seen) {
+    if !crate::settings::sync_flag_on(SyncKind::History) {
+        return;
+    }
+    status::with(|s| {
+        let listed = s.history_withheld.iter().position(|w| w.id == run_id);
+        if listed.is_none() && seen.is_empty() {
+            return;
+        }
+        let mut run = match listed {
+            Some(at) => s.history_withheld.remove(at),
+            None => HistoryWithheld { id: run_id.to_string(), ..Default::default() },
+        };
+        match upload {
+            Upload::Run => run.in_run = seen,
+            Upload::Detail => run.in_detail = seen,
+        }
+        run.count = u32::try_from(run.in_run.count_with(&run.in_detail)).unwrap_or(u32::MAX);
+        if run.count > 0 {
+            s.history_withheld.push(run);
+        }
+        if s.history_withheld.len() > MAX_HISTORY_REFUSALS_KEPT {
+            s.history_withheld.remove(0);
         }
     });
 }
@@ -835,6 +909,14 @@ pub struct SyncRunDetail {
     pub run_id: String,
     #[serde(default)]
     pub stages: Vec<SyncStageDetail>,
+    /// How many different credentials its texts held, each written as
+    /// `[redacted]` in them (#1818). Left out when there were none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub withheld: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -938,11 +1020,124 @@ fn json_len<T: Serialize + ?Sized>(value: &T) -> usize {
     }
 }
 
+/// One run's detail as it is uploaded: every stage's journal, artifact and
+/// diff with their credentials withheld (`withhold.rs`, #1818), cut to size.
+/// `log` reads one stage's journal, under its own short lock: the string work
+/// is all outside it. `known` are the credentials saved in Octopush
+/// ([`saved_credentials`]). The rows are only read: this Mac keeps the
+/// original.
+pub fn build_run_detail(
+    run_id: String,
+    stages: &[crate::db::RunStageRow],
+    mut log: impl FnMut(&str) -> Vec<String>,
+    known: &[KnownSecret],
+) -> TrimmedDetail {
+    let mut withholder = Withholder::new(known);
+    let stages = stages.iter().map(|s| build_stage_detail(s, log(&s.id), &mut withholder)).collect();
+    let withheld = u32::try_from(withholder.count()).unwrap_or(u32::MAX);
+    let trimmed = enforce_detail_budget(SyncRunDetail { run_id, stages, withheld });
+    TrimmedDetail { seen: withholder.into_seen(), ..trimmed }
+}
+
+/// Withhold the credentials of everything a run's metadata says in words
+/// (#1818): its task, the workspace's and this Mac's names, and each stage's
+/// role and model. Answers which. Every field is named here, so a new one
+/// doesn't compile until someone says whether it is words.
+pub(crate) fn withhold_run(run: &mut SyncRun, known: &[KnownSecret]) -> Seen {
+    let SyncRun {
+        task,
+        workspace_name,
+        machine_name,
+        stages,
+        // The app's own ids, words, times and figures.
+        run_id: _,
+        machine_id: _,
+        status: _,
+        cost_usd: _,
+        input_tokens: _,
+        output_tokens: _,
+        created_at: _,
+        finished_at: _,
+        has_detail: _,
+    } = run;
+    let mut texts = vec![task];
+    texts.extend([workspace_name, machine_name].into_iter().flatten());
+    for stage in stages {
+        let SyncStage { role, model, status: _, cost_usd: _, includes_unpriced: _ } = stage;
+        texts.push(role);
+        texts.extend(model.as_mut());
+    }
+    let mut withholder = Withholder::new(known);
+    for text in texts {
+        *text = withholder.text(text);
+    }
+    withholder.into_seen()
+}
+
+/// The credentials saved in Octopush, which an uploaded run never carries:
+/// from `settings.json`, the provider keys, the git hosts' tokens and the
+/// Jira token; from the Keychain, the Epiku token and the values Settings'
+/// MCP servers are started with. Read once per push, and only with sync on.
+pub fn saved_credentials() -> Vec<KnownSecret> {
+    #[cfg(test)]
+    if crate::settings::test_settings_path::get().is_none() {
+        return Vec::new(); // never the developer's own settings
+    }
+    let settings = crate::settings::load_settings().unwrap_or_default();
+    let mut known = crate::secret_scan::known_secrets_from(&settings);
+    #[cfg(test)]
+    let (servers, mcp, epiku) = test_keychain::get();
+    #[cfg(not(test))]
+    let (servers, mcp, epiku) = (
+        crate::mcp::load_user_config(),
+        crate::mcp::secrets::keychain(),
+        crate::issue_tracker::epiku::token_store(),
+    );
+    known.extend(crate::secret_scan::known_secrets_in_keychain(&settings, &servers, &*mcp, &*epiku));
+    known
+}
+
+/// Test-only, per-thread stand-in for Settings' MCP servers and the two
+/// Keychain services [`saved_credentials`] reads: empty unless a test sets
+/// it, never this Mac's own.
+#[cfg(test)]
+pub mod test_keychain {
+    use crate::mcp::{secrets::{MemoryStore, SecretStore}, McpServerConfig};
+    use std::{cell::RefCell, collections::HashMap, sync::Arc};
+    type Kept = (HashMap<String, McpServerConfig>, Arc<dyn SecretStore>, Arc<dyn SecretStore>);
+    thread_local! {
+        static KEPT: RefCell<Option<Kept>> = const { RefCell::new(None) };
+    }
+    pub fn set(kept: Option<Kept>) {
+        KEPT.with(|k| *k.borrow_mut() = kept);
+    }
+    pub(super) fn get() -> Kept {
+        let none = || (HashMap::new(), Arc::new(MemoryStore::default()) as _, Arc::new(MemoryStore::default()) as _);
+        KEPT.with(|k| k.borrow().clone()).unwrap_or_else(none)
+    }
+}
+
+/// Run `work`, a run's string work, without holding up the runtime: a large
+/// run's texts take a while to read, and so do a backfill's 500 tasks.
+pub(crate) fn off_the_runtime<R>(work: impl FnOnce() -> R) -> R {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        _ => work(),
+    }
+}
+
 /// Build ONE stage's detail from its row + raw journal lines. Pure — no DB
 /// access — so the caller can read each stage's journal under its own short
 /// lock and do all the string work outside (the global DB mutex must stay
-/// short: every live run://log line of every other run takes it).
-pub fn build_stage_detail(s: &crate::db::RunStageRow, raw_log: Vec<String>) -> SyncStageDetail {
+/// short: every live run://log line of every other run takes it). Each text
+/// has its credentials withheld BEFORE it is cut: a cut through a key would
+/// leave a piece no rule knows.
+pub fn build_stage_detail(
+    s: &crate::db::RunStageRow,
+    raw_log: Vec<String>,
+    withholder: &mut Withholder,
+) -> SyncStageDetail {
     // Journal: newest entries win the budget (the tail explains the outcome);
     // oversized text entries are truncated rather than sinking the whole
     // journal; malformed lines are skipped WITHOUT consuming an entry slot.
@@ -961,6 +1156,7 @@ pub fn build_stage_detail(s: &crate::db::RunStageRow, raw_log: Vec<String>) -> S
             entry.remove("files");
             entry.remove("filesCut");
         }
+        withholder.entry(&mut v);
         // Cap the entry's own text so no single line can dominate (or, worse,
         // exceed) the per-stage budget.
         if let Some(text) = v.get("text").and_then(|t| t.as_str()) {
@@ -984,21 +1180,21 @@ pub fn build_stage_detail(s: &crate::db::RunStageRow, raw_log: Vec<String>) -> S
         let text = serde_json::from_str::<crate::orchestrator::types::StageArtifact>(json)
             .map(|a| a.text)
             .unwrap_or_else(|_| json.to_string());
-        cap_str(&text, ARTIFACT_CAP_CHARS)
+        cap_str(&withholder.text(&text), ARTIFACT_CAP_CHARS)
     });
 
     SyncStageDetail {
         position: s.position,
-        role: s.role.clone(),
-        model: Some(s.agent_model.clone()),
+        role: withholder.text(&s.role),
+        model: Some(withholder.text(&s.agent_model)),
         status: s.status.clone(),
         // Never `null` on the wire (#1601). The detail has no marker of its
         // own; the run's stage summary carries it ([`sync_stage_of`]).
         cost_usd: finite_cost(s.cost_usd).unwrap_or(0.0),
-        error: s.error.as_deref().map(|e| cap_str(e, 2_000)),
+        error: s.error.as_deref().map(|e| cap_str(&withholder.cut_text(e), 2_000)),
         artifact,
         journal,
-        diff: s.diff_snapshot.as_deref().map(|d| cap_str(d, DIFF_CAP_CHARS)),
+        diff: s.diff_snapshot.as_deref().map(|d| cap_str(&withholder.diff(d), DIFF_CAP_CHARS)),
     }
 }
 
@@ -1011,7 +1207,7 @@ pub fn build_stage_detail(s: &crate::db::RunStageRow, raw_log: Vec<String>) -> S
 /// so the push doesn't measure it again (#1642).
 pub fn enforce_detail_budget(mut detail: SyncRunDetail) -> TrimmedDetail {
     let bytes = trim_detail(&mut detail, DETAIL_TOTAL_BUDGET);
-    TrimmedDetail { detail, bytes }
+    TrimmedDetail { detail, bytes, seen: Seen::default() }
 }
 
 /// A run detail past [`enforce_detail_budget`], the only way to make one,
@@ -1022,6 +1218,8 @@ pub fn enforce_detail_budget(mut detail: SyncRunDetail) -> TrimmedDetail {
 pub struct TrimmedDetail {
     detail: SyncRunDetail,
     bytes: usize,
+    /// The credentials withheld from it, for [`record_withheld`].
+    seen: Seen,
 }
 
 impl TrimmedDetail {
@@ -1035,7 +1233,7 @@ impl TrimmedDetail {
     /// tested with this.
     #[cfg(test)]
     pub(crate) fn unmeasured(detail: SyncRunDetail) -> Self {
-        TrimmedDetail { detail, bytes: usize::MAX }
+        TrimmedDetail { detail, bytes: usize::MAX, seen: Seen::default() }
     }
 }
 
@@ -1101,8 +1299,8 @@ pub(crate) fn trim_detail(detail: &mut SyncRunDetail, budget: usize) -> usize {
 }
 
 /// One entry of a 2xx push answer's `refused` list (`POST /api/sync-runs`,
-/// octopush-api#42/#43; `POST /api/sync-run-detail`, octopush-api#47):
-/// `{ id, reason, field?, bytes?, limit? }`.
+/// octopush-api#42/#43; `POST /api/sync-run-detail`, octopush-api#47, #71):
+/// `{ id, reason, field?, bytes?, limit?, rule?, stage? }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RefusedEntry {
     pub id: String,
@@ -1113,14 +1311,18 @@ pub struct RefusedEntry {
     pub bytes: Option<u64>,
     /// The service's limit, for a detail's `too_large`.
     pub limit: Option<u64>,
+    /// The rule and the stage, for a detail's `secret_in_detail`.
+    pub rule: Option<String>,
+    pub stage: Option<u32>,
 }
 
 impl RefusedEntry {
     /// The reason with whatever the service added, for the log.
     pub fn describe(&self) -> String {
         let mut extra: Vec<String> = Vec::new();
-        if let Some(field) = &self.field {
-            extra.push(field.clone());
+        extra.extend(self.field.iter().chain(&self.rule).cloned());
+        if let Some(stage) = self.stage {
+            extra.push(format!("stages[{stage}]"));
         }
         if let Some(bytes) = self.bytes {
             extra.push(format!("{bytes} bytes"));
@@ -1136,7 +1338,13 @@ impl RefusedEntry {
     }
 
     fn refusal(&self, kind: &str) -> HistoryRefusal {
-        HistoryRefusal { kind: kind.to_string(), id: self.id.clone(), reason: self.reason.clone() }
+        HistoryRefusal {
+            kind: kind.to_string(),
+            id: self.id.clone(),
+            reason: self.reason.clone(),
+            rule: self.rule.clone(),
+            stage: self.stage,
+        }
     }
 }
 
@@ -1180,6 +1388,8 @@ pub fn read_history_push_answer(body: &str) -> HistoryPushAnswer {
                         field: text(r, "field", 64),
                         bytes: r.get("bytes").and_then(|b| b.as_u64()),
                         limit: r.get("limit").and_then(|l| l.as_u64()),
+                        rule: text(r, "rule", 32),
+                        stage: r.get("stage").and_then(|s| s.as_u64()).and_then(|s| u32::try_from(s).ok()),
                     })
                 })
                 .collect()
@@ -1211,7 +1421,7 @@ pub async fn push_run_detail(client: &reqwest::Client, detail: TrimmedDetail) ->
     if !opted_in(SyncKind::History) {
         return PushOutcome::Disabled;
     }
-    let TrimmedDetail { detail, bytes } = detail;
+    let TrimmedDetail { detail, bytes, seen } = detail;
     // `usize::MAX` is no size: the detail couldn't be measured, so the
     // carried figure is not trusted as one. Refused as before #1643, when the
     // push measured the detail itself and read that as over the limit (#1653).
@@ -1232,6 +1442,7 @@ pub async fn push_run_detail(client: &reqwest::Client, detail: TrimmedDetail) ->
             kind: REFUSED_DETAIL.into(),
             id: detail.run_id.clone(),
             reason: "too_large".into(),
+            ..Default::default()
         };
         record_history_refusals(&[], vec![refusal], None);
         return PushOutcome::Refused;
@@ -1267,6 +1478,7 @@ pub async fn push_run_detail(client: &reqwest::Client, detail: TrimmedDetail) ->
                 None => {
                     tracing::debug!("history sync: pushed run detail");
                     record_history_refusals(&[(REFUSED_DETAIL, detail.run_id.as_str())], Vec::new(), None);
+                    record_withheld(&detail.run_id, Upload::Detail, seen);
                     (PushOutcome::Sent, None)
                 }
             }
@@ -1587,11 +1799,15 @@ pub async fn push_runs(client: &reqwest::Client, runs: Vec<SyncRun>) -> PushOutc
 
 /// POST runs to the sync API. **Best-effort**: logs and returns on any error
 /// (signed-out, network, non-2xx). A failed sync must never surface to the
-/// run. Each run is capped under [`MAX_RUN_PAYLOAD_BYTES`]
-/// ([`cap_run_payload`]), then the runs go in requests of at most
-/// [`MAX_PUSH`] runs and [`MAX_PUSH_BYTES`] bytes ([`split_run_push`]), one
-/// after another; the opt-in is re-checked before each. The server upserts by
-/// run id, so a re-push of an already-synced terminal run is a harmless no-op.
+/// run. Each run has its credentials withheld ([`withhold_run`], #1818: here,
+/// so no caller can send one that hasn't), and is then capped under
+/// [`MAX_RUN_PAYLOAD_BYTES`] ([`cap_run_payload`]), in that order: a cut
+/// through a key would leave a piece no rule knows. Then the runs go in
+/// requests of at most [`MAX_PUSH`] runs and [`MAX_PUSH_BYTES`] bytes
+/// ([`split_run_push`]), one after another; the opt-in is re-checked before
+/// each. The server upserts by run id: a re-push of an already-synced terminal
+/// run writes the same again, and one it holds with a credential in its texts
+/// is replaced by the copy without it.
 ///
 /// Each 2xx answer is read ([`read_history_push_answer`]): the runs stored are
 /// its `count`, and each run it names in `refused` is logged with its reason
@@ -1609,15 +1825,19 @@ pub async fn push_runs_report(client: &reqwest::Client, runs: Vec<SyncRun>) -> R
     if runs.is_empty() {
         return report(PushOutcome::Empty, 0);
     }
-    let runs: Vec<SyncRun> = runs
-        .into_iter()
-        .map(|mut run| {
-            if cap_run_payload(&mut run) {
-                tracing::debug!("history sync: a run was cut to fit the per-run size limit");
-            }
-            run
-        })
-        .collect();
+    let (runs, mut withheld): (Vec<SyncRun>, std::collections::HashMap<String, Seen>) = off_the_runtime(|| {
+        let known = saved_credentials();
+        runs.into_iter()
+            .map(|mut run| {
+                let seen = withhold_run(&mut run, &known);
+                if cap_run_payload(&mut run) {
+                    tracing::debug!("history sync: a run was cut to fit the per-run size limit");
+                }
+                let id = run.run_id.clone();
+                (run, (id, seen))
+            })
+            .unzip()
+    });
     let attempted = runs.len();
     let Some(token) = access_token().await else {
         return report(PushOutcome::SignedOut, 0); // signed out / no valid token → skip silently
@@ -1672,6 +1892,7 @@ pub async fn push_runs_report(client: &reqwest::Client, runs: Vec<SyncRun>) -> R
                 stored += here;
                 for run in &batch {
                     if !named.iter().any(|n| n.id == run.run_id) {
+                        record_withheld(&run.run_id, Upload::Run, withheld.remove(&run.run_id).unwrap_or_default());
                         stored_ids.push(run.run_id.clone());
                     }
                 }
@@ -2001,7 +2222,7 @@ pub fn details_to_heal(
 /// (`commands::history_sync_pull`), a fixed set in tests.
 pub trait LocalRunDetails {
     /// The detail of this Mac's terminal run `run_id`, built and trimmed as
-    /// at terminal time ([`build_stage_detail`], [`enforce_detail_budget`]),
+    /// at terminal time ([`build_run_detail`]),
     /// or `None` when this Mac holds no terminal run with that id.
     fn detail(&self, run_id: &str) -> Option<TrimmedDetail>;
     /// The ids of this Mac's newest `n` terminal runs, newest first.
@@ -2047,7 +2268,7 @@ pub async fn heal_run_details<L: LocalRunDetails + Sync + ?Sized>(
         }
     };
     for id in candidates {
-        let Some(detail) = local.detail(&id) else { continue };
+        let Some(detail) = off_the_runtime(|| local.detail(&id)) else { continue };
         let outcome = push_run_detail(client, detail).await;
         if matches!(outcome, PushOutcome::Disabled | PushOutcome::SignedOut) {
             break; // nothing was sent

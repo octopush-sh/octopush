@@ -16,7 +16,7 @@
 import { readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { makeGh, ghForRepo, hasWebToken, APP_REPO, API_REPO, WEB_REPO, ALL_REPOS, ciStatus, labelsOf, sanitize, reportFatal } from "./gh.mjs";
+import { makeGh, ghForRepo, hasWebToken, APP_REPO, API_REPO, WEB_REPO, ALL_REPOS, ciStatus, ciRuns, stuckRun, STARVED_MAX_ATTEMPTS, STARVED_LEFT_MS, labelsOf, sanitize, reportFatal } from "./gh.mjs";
 import { loadIdentities, requireIdentities, assertActingAs, sameLogin, inActions, idsForRepo } from "./identity.mjs";
 import { verdictFor } from "./automerge.mjs";
 
@@ -222,11 +222,33 @@ export function webWaiting(gh, webIds) {
 }
 
 /**
+ * macOS CI that ended without a verdict and was left there (gh.mjs stuckRun), on
+ * the open PRs, main's head and the newest release: a line each, with why and the
+ * run's link. By number only: anyone can title a PR. What couldn't be read is
+ * said, so silence means there is none.
+ */
+export function stuckCi(gh, prs, now = Date.now()) {
+  const out = [], unread = [];
+  const look = (what, runs) => {
+    try {
+      const run = stuckRun(gh, APP_REPO, runs(), now);
+      const why = run?.run_attempt >= STARVED_MAX_ATTEMPTS ? `its ${STARVED_MAX_ATTEMPTS} attempts are used up` : `nobody has re-run it for over ${STARVED_LEFT_MS / 3600e3} h`;
+      if (run) out.push(`macOS CI ended without a verdict on ${what}, and ${why}: [run ${run.id}](${run.html_url})`);
+    } catch { unread.push(what); }
+  };
+  for (const p of prs) look(`#${p.number}`, () => ciRuns(gh, APP_REPO, p.head.sha));
+  look("main's head", () => ciRuns(gh, APP_REPO, gh.get(`repos/${APP_REPO}/commits/main`).sha));
+  look("the newest release", () => gh.get(`repos/${APP_REPO}/actions/workflows/release.yml/runs?per_page=1`)?.workflow_runs ?? []);
+  if (unread.length) out.push(`Couldn't read the macOS CI of ${unread.join(", ")}: look there for a run without a verdict`);
+  return out;
+}
+
+/**
  * Everything waiting on a decision besides ideas, split by who makes it
  * (VISION.md §8, owner 2026-12-22): `owner` holds only what stays the owner's
  * (the stable promotion, and issues or PRs labelled `owner-decision`); `pm`
  * holds the rest (parked `needs-owner` issues and PRs, website and API PRs to
- * merge), which the PM answers at its check-ins. `ghFor(repo)` reaches
+ * merge, macOS CI nothing will re-run), which the PM answers at its check-ins. `ghFor(repo)` reaches
  * octopush-web with the App token.
  */
 export function waitingItems(gh, ids, ghFor = () => gh) {
@@ -247,12 +269,14 @@ export function waitingItems(gh, ids, ghFor = () => gh) {
   for (const i of listOrEmpty(webGh, `repos/${WEB_REPO}/issues?state=open&labels=needs-owner`)) {
     if (!i.pull_request && !ownerOnly(i)) pm.push(`Website issue parked: [web#${i.number} ${sanitize(i.title)}](${i.html_url})`);
   }
-  for (const p of gh.list(`repos/${APP_REPO}/pulls?state=open`)) {
+  const prs = gh.list(`repos/${APP_REPO}/pulls?state=open`);
+  for (const p of prs) {
     if (labelsOf(p).includes("needs-owner") && !ownerOnly(p) && sameLogin(p.user?.login, ids.builder)) pm.push(`App PR parked: [#${p.number} ${sanitize(p.title)}](${p.html_url})`);
   }
   for (const i of gh.list(`repos/${APP_REPO}/issues?state=open&labels=needs-owner`)) {
     if (!i.pull_request && !ownerOnly(i)) pm.push(`Issue parked: [#${i.number} ${sanitize(i.title)}](${i.html_url})`);
   }
+  pm.push(...stuckCi(gh, prs));
   const rels = gh.list(`repos/${APP_REPO}/releases`, 30)
     .filter((r) => /^v\d+\.\d+\.\d+$/.test(r.tag_name) && !r.draft)
     .sort((a, b) => cmpVersion(b.tag_name.slice(1), a.tag_name.slice(1)));

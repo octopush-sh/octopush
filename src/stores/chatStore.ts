@@ -888,6 +888,18 @@ interface ChatState {
   seedComposer: (workspaceId: string, draft: string, opts?: { brief?: boolean }) => void;
 }
 
+const talkDeletedKey = (workspaceId: string) => `talkDeleted:${workspaceId}`;
+
+/** Whether the person ever deleted a conversation of this workspace, so an
+ *  empty Talk there is one they emptied (`lib/sketch.ts`, #1950). */
+export function talkDeletedIn(workspaceId: string): boolean {
+  try {
+    return localStorage.getItem(talkDeletedKey(workspaceId)) !== null;
+  } catch {
+    return false;
+  }
+}
+
 /** A turn parked on a turn-limit card outlives a webview reload; when a
  *  thread opens, ask the backend what still waits and show it again. */
 async function rehydrateCaps(workspaceId: string, threadId: string): Promise<void> {
@@ -976,7 +988,7 @@ function syncApprovalAttention(workspaceId: string, cards: PendingApproval[]): v
 export const useChatStore = create<ChatState>((set, get) => {
   // Guards loadHistory against concurrent double-creation of a default thread
   // (rapid workspace switches / mount races). Mirrors the terminal-init guard.
-  const loadingHistory = new Set<string>();
+  const loadingHistory = new Map<string, Promise<void>>();
 
   // One load sequence per workspace, shared by loadHistory and selectThread:
   // only the newest load may fill the view, and only while its thread is
@@ -1663,12 +1675,13 @@ export const useChatStore = create<ChatState>((set, get) => {
       return buildTimeline(msgs);
     },
 
-    loadHistory: async (workspaceId) => {
+    loadHistory: (workspaceId) => {
       // In-flight guard: two concurrent calls would each see zero threads and
-      // both create a default. The loser simply skips (the winner populates).
-      if (loadingHistory.has(workspaceId)) return;
-      loadingHistory.add(workspaceId);
-      try {
+      // both create a default. The second waits for the first, so a send that
+      // lands while the canvas loads finds the thread it made (#1950).
+      const running = loadingHistory.get(workspaceId);
+      if (running) return running;
+      const load = (async () => {
         // Ensure the workspace has at least one thread, pick the active one
         // (keeping a valid prior selection), then load that thread's messages.
         let threads = await ipc.listChatThreads(workspaceId);
@@ -1690,9 +1703,9 @@ export const useChatStore = create<ChatState>((set, get) => {
         applyLoad(workspaceId, activeId, load, messages as ChatMessage[]);
         void rehydrateCaps(workspaceId, activeId);
         void rehydrateApprovals(workspaceId, activeId);
-      } finally {
-        loadingHistory.delete(workspaceId);
-      }
+      })().finally(() => loadingHistory.delete(workspaceId));
+      loadingHistory.set(workspaceId, load);
+      return load;
     },
 
     send: async (workspaceId, workspacePath, content, systemPrompt, sendOpts) => {
@@ -1707,7 +1720,9 @@ export const useChatStore = create<ChatState>((set, get) => {
 
       // Guarantee a real thread BEFORE persisting, so a fast first-send during
       // the loadHistory race can never orphan the turn under thread_id="".
-      const threadId = await get().ensureThread(workspaceId);
+      // A load that fails, this one's or the canvas's it waited for, leaves
+      // none: the caller gets its draft back rather than an error.
+      const threadId = await get().ensureThread(workspaceId).catch(() => "");
       if (!threadId) {
         set((s) => ({
           errorByWs: { ...s.errorByWs, [workspaceId]: "Could not start a conversation." },
@@ -1954,7 +1969,8 @@ export const useChatStore = create<ChatState>((set, get) => {
     },
 
     runShell: async (workspaceId, workspacePath, command, allowFindings) => {
-      const threadId = await get().ensureThread(workspaceId);
+      // As in `send`: a conversation that can't load gives the draft back.
+      const threadId = await get().ensureThread(workspaceId).catch(() => "");
       if (!threadId) {
         set((s) => ({
           errorByWs: { ...s.errorByWs, [workspaceId]: "Could not start a conversation." },
@@ -2408,6 +2424,11 @@ export const useChatStore = create<ChatState>((set, get) => {
     deleteThread: async (workspaceId, threadId) => {
       const wasActive = get().activeThreadByWs[workspaceId] === threadId;
       await ipc.deleteChatThread(threadId);
+      try {
+        localStorage.setItem(talkDeletedKey(workspaceId), "1");
+      } catch {
+        /* storage blocked: a sketch may offer its first words again */
+      }
       // Remove inside a functional update so interleaved deletes don't resurrect
       // a row from a stale snapshot. Also drop any pending approval card for the
       // deleted thread (the backend cancels its parked turn).

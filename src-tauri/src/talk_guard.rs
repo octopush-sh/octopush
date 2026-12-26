@@ -6445,13 +6445,14 @@ mod tests {
     }
 
     /// Ordinary commands of a coding agent run without a card, whichever kind
-    /// of workspace they run in: a project, the Sketchbook, a mission's
-    /// worktree.
+    /// of workspace they run in: a project, the Sketchbook, a sketch's own
+    /// folder (#1950), a mission's worktree.
     #[test]
     fn ordinary_commands_run_without_a_card_in_every_workspace() {
         let (_d, ws, home) = setup();
         let mission = home.join(".octopush/.octopus-worktrees/m1");
         let sketch = home.join(crate::secret_places::SKETCHBOOK);
+        let own = home.join("Octopush/habit-tracker");
         let commit = "git add -A && git commit -m \"$(cat <<'EOF'\nDon't drop the last token (it's a bug)\n\n- \"quoted\" names and `code` stay :)\nEOF\n)\"";
         let commands = [
             // Messages, with parens in their prose.
@@ -6522,7 +6523,7 @@ mod tests {
             "alias find=fd; find src -name x", "alias sed='gsed'\nsed '/x/d' a.txt", "alias cat='bat --paging=never'; cat a.txt", "alias grep=rg\ngrep '/api' src", "alias ls=eza; ls src", "alias ..='cd ..' ...='cd ../..'; ls",
         ];
         assert!(commands.len() >= 60);
-        for root in [&ws, &sketch, &mission] {
+        for root in [&ws, &sketch, &own, &mission] {
             for dir in ["web/src", "src", "lib"] {
                 std::fs::create_dir_all(root.join(dir)).unwrap();
             }
@@ -6543,6 +6544,32 @@ mod tests {
                     assert_eq!(crate::permissions::remote_effect(&command), None, "{command}");
                 }
             }
+        }
+    }
+
+    /// A sketch's own folder (#1950) asks for nothing the Sketchbook ran
+    /// without a card, and going up from it is a path outside like any
+    /// project's: the Sketchbook sits in `~/.octopush`, so there it was a
+    /// credentials card that nothing could answer for the conversation.
+    #[test]
+    fn a_sketch_in_its_own_folder_asks_no_more_than_the_sketchbook() {
+        let (_d, book, _) = sketchbook();
+        let (_d2, _ws, home) = octopush_home();
+        let (idea, other) = (home.join("Octopush/habit-tracker"), home.join("Octopush/other-idea"));
+        for dir in [&idea, &other] {
+            std::fs::create_dir_all(dir.join("sub")).unwrap();
+            std::fs::write(dir.join("a.txt"), "a").unwrap();
+        }
+        let reach = Reach::new(&idea, None, Some(&home));
+        for up in ["ls ..", "cat ../other-idea/a.txt", "cd .. && ls"] {
+            let (before, now) = (run(&book, up).expect(up), run(&reach, up).expect(up));
+            assert!(before.sensitive && before.grant.is_none(), "{up}: {}", before.reason);
+            assert!(!now.sensitive, "{up}: {}", now.reason);
+        }
+        assert!(run(&reach, "cat ../other-idea/a.txt").unwrap().grant.is_some(), "one yes answers for the conversation");
+        // Octopush's own settings and the home's credentials stay closed.
+        for command in ["cat ~/.octopush/settings.json", "cat ~/.ssh/id_ed25519"] {
+            assert!(run(&reach, command).is_some_and(|c| c.sensitive && c.grant.is_none()), "{command}");
         }
     }
 

@@ -63,6 +63,11 @@ pub struct StageContext {
     /// CLI stage then gets `disableSkillShellExecution` in its `--settings`
     /// (see `cli_runner::disable_skill_shell`); Codex and `ApiRunner` ignore it.
     pub skill_shell_off: bool,
+    /// What the user's own Claude Code settings had off when the run began
+    /// (#1822, `Db::run_pinned_off`): a Claude CLI stage keeps it off in its
+    /// own `--settings` (`cli_runner::pin_off`). Codex and `ApiRunner` load
+    /// neither.
+    pub pinned_off: crate::repo_hooks::UserOff,
     /// The MCP servers an API stage was given (#1134), when the app drives
     /// it. `None`: no server chosen, a CLI stage, or a run where MCP isn't
     /// available yet (the detached worker, a Routine; the drive says so).
@@ -386,8 +391,9 @@ pub const VERDICT_PASSED_NOTICE: &str = "Verdict: passed";
 pub const VERDICT_CHANGES_NOTICE: &str = "Verdict: changes requested";
 
 /// Parse the LAST `VERDICT: PASS|CHANGES_REQUESTED` line from a review stage's
-/// output (case/space tolerant). `None` when absent or malformed — the caller
-/// then falls back to a gated checkpoint rather than looping blindly.
+/// output (case/space tolerant). `None` when absent or malformed, or when that
+/// line is Octopush's own `VERDICT: NONE` — the caller then falls back to a
+/// gated checkpoint rather than looping blindly.
 pub fn parse_verdict(text: &str) -> Option<crate::orchestrator::types::ReviewVerdict> {
     use crate::orchestrator::types::ReviewVerdict;
     let mut found = None;
@@ -403,6 +409,9 @@ pub fn parse_verdict(text: &str) -> Option<crate::orchestrator::types::ReviewVer
             found = Some(ReviewVerdict::ChangesRequested);
         } else if rest.starts_with("PASS") {
             found = Some(ReviewVerdict::Pass);
+        } else if rest.starts_with("NONE") {
+            // Octopush withdrew the one above (`cli_runner::PASS_WITHDRAWN`).
+            found = None;
         }
     }
     found

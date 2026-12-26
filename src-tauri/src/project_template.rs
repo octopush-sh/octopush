@@ -1117,7 +1117,7 @@ mod tests {
         let location = base.path().to_string_lossy().to_string();
         let choice = TemplateChoice { id: "data-script".to_string(), subject: "the best month".to_string() };
         let plan = plan_from(&bundled(), &choice, |_| true).unwrap();
-        let project = crate::commands::create_project_at(&db, &location, "data-script-the-best-month", None, Some(&plan)).unwrap();
+        let project = crate::commands::create_project_at(&db, &location, "data-script-the-best-month", None, Some(&plan), false).unwrap();
         let db = db.lock();
         let main = db.list_workspaces(&project.id).unwrap().remove(0);
         assert_eq!(main.task, plan.brief);
@@ -1167,7 +1167,7 @@ mod tests {
         let (_file, db) = test_db();
         let plan = plan_from(&bundled(), &TemplateChoice { id: "rest-api".to_string(), subject: String::new() }, |_| true).unwrap();
         let db = db.lock();
-        crate::commands::insert_new_project_from(&db, "p-t", "api", "/tmp/octo-template-1", Some(&plan.brief), Some(&plan)).unwrap();
+        crate::commands::insert_new_project_from(&db, "p-t", "api", "/tmp/octo-template-1", Some(&plan.brief), Some(&plan), false).unwrap();
         let main = db.list_workspaces("p-t").unwrap().remove(0);
         let mission = db.active_mission_for_workspace(&main.id).unwrap().unwrap();
         assert_eq!((mission.exec_isolation.as_str(), mission.title.as_str()), ("sandbox", plan.title.as_str()));
@@ -1191,8 +1191,8 @@ mod tests {
         let (_file, db) = test_db();
         let base = TempDir::new().unwrap();
         let location = base.path().to_string_lossy().to_string();
-        let project = crate::commands::create_project_at(&db, &location, "todo", Some("Build a todo app".to_string()), None).unwrap();
-        let plain = crate::commands::create_project_at(&db, &location, "empty", None, None).unwrap();
+        let project = crate::commands::create_project_at(&db, &location, "todo", Some("Build a todo app".to_string()), None, false).unwrap();
+        let plain = crate::commands::create_project_at(&db, &location, "empty", None, None, false).unwrap();
         let db = db.lock();
         assert!(template_rows(&db).is_empty(), "no template rows, and none are needed");
         let main = db.list_workspaces(&project.id).unwrap().remove(0);
