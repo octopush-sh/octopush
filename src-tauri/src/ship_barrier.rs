@@ -1217,7 +1217,11 @@ fn identifier(name: &str) -> bool {
 /// function), the refusal ends the shell anyway, on the `${…:?}` error of
 /// [`STOP_NEVER`] carrying the same reason. A credential blind that isn't
 /// held only gets a line on stderr ([`PRELUDE_BLINDS`]), and the script
-/// runs: the barrier itself holds without it.
+/// runs: the barrier itself holds without it. It holds against what a
+/// profile does for convenience, not one written to defeat it (#2071): a
+/// readonly `POSIXLY_CORRECT`, a readonly function for a shimmed program,
+/// `enable -n unset` or a function named `[` or `eval` still get out
+/// (docs/FEATURES.md).
 pub fn setup_prelude(env: &HashMap<String, String>) -> Option<String> {
     let bin = sh_quote(terminal_bin(env)?);
     let login = env.get(LOGIN_ENV).filter(|l| !l.is_empty())?;
@@ -2888,7 +2892,17 @@ if [ -n "${ENV-}" ] && [ "$ENV" != @ENV_FILE@ ] && [ -r "$ENV" ]; then if . "$EN
 /// `BASH_ENV` replaces it in that shell; bash in POSIX mode (`sh`) and dash
 /// read no `BASH_ENV` (docs/FEATURES.md). The user's file is read as an
 /// `if` condition, so its status never ends the shell under `bash -e`.
+/// Then every alias goes, and every function named for a [`SHIMMED`]
+/// program (`@SHIMMED@`), whether the user's file, the profile a login bash
+/// read again or an exported function brought it (#2071), so `gh` and `npm`
+/// in that bash are the shims, never `gh() { /opt/homebrew/bin/gh "$@"; }`
+/// or `alias npm=…`. Like the finish step it never ends the shell; unlike
+/// the setup prelude it doesn't refuse, so a file that sabotages its own
+/// shell (a function named `command` or `unset`, a readonly function) can
+/// still get out (docs/FEATURES.md).
 const BASH_ENV_SH: &str = r#"if [ -n "${@USER_BASH_ENV@-}" ] && [ "$@USER_BASH_ENV@" != @BASH_ENV_FILE@ ] && [ -r "$@USER_BASH_ENV@" ]; then if . "$@USER_BASH_ENV@"; then :; fi; fi
+\command unalias -a 2>/dev/null || :
+\command unset -f @SHIMMED@ 2>/dev/null || :
 @FINISH_LINE@
 "#;
 
@@ -3070,6 +3084,7 @@ fn shell_files(barrier: &Barrier) -> Vec<(String, String)> {
                 BASH_ENV_SH
                     .replace("@USER_BASH_ENV@", USER_BASH_ENV)
                     .replace("@BASH_ENV_FILE@", &sh_quote(&barrier.shell_dir.join(BASH_ENV_FILE).to_string_lossy()))
+                    .replace("@SHIMMED@", &SHIMMED.join(" "))
                     .replace("@FINISH_LINE@", &finish)
             ),
         ),
@@ -6181,11 +6196,16 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
         .concat();
         assert_eq!(files["env.sh"], env_sh);
         // #2038: a bash below reads the user's own BASH_ENV file, then the
-        // finish step.
+        // finish step. #2071: between them, every alias and every function
+        // named for a shimmed program goes.
+        let unset_shimmed = format!("\\command unset -f {} 2>/dev/null || :\n", SHIMMED.join(" "));
+        assert!(unset_shimmed.contains(" gh ") && unset_shimmed.contains(" npm ") && unset_shimmed.contains(" docker-compose "), "{unset_shimmed}");
         let bash_env = [
             head,
             "if [ -n \"${OCTOPUSH_SHIP_NOTHING_USER_BASH_ENV-}\" ] && [ \"$OCTOPUSH_SHIP_NOTHING_USER_BASH_ENV\" != '/data/ship-nothing/shell-ab12/bash_env.sh' ] \
              && [ -r \"$OCTOPUSH_SHIP_NOTHING_USER_BASH_ENV\" ]; then if . \"$OCTOPUSH_SHIP_NOTHING_USER_BASH_ENV\"; then :; fi; fi\n",
+            "\\command unalias -a 2>/dev/null || :\n",
+            unset_shimmed.as_str(),
             finish_line,
         ]
         .concat();
@@ -6558,6 +6578,9 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
     const READONLY_BLIND: &str = "GLAB_CONFIG_DIR=/home/me/glab\nexport GLAB_CONFIG_DIR\nreadonly GLAB_CONFIG_DIR\n";
     /// A profile that marks a token read-only, PATH left as it was.
     const READONLY_TOKEN: &str = "GITHUB_TOKEN=ghp_profile\nexport GITHUB_TOKEN\nreadonly GITHUB_TOKEN\n";
+    /// #2071: what a user's own `BASH_ENV` file may hold for two shimmed
+    /// programs: a function for `gh` and an alias for `npm`.
+    const SHIMS_IN_BASH_ENV: &str = "gh() { /bin/echo function-gh; }\nshopt -s expand_aliases\nalias npm=/bin/echo\n";
 
     /// #1866: the profiles under which the old prelude (a bare `. finish.sh`)
     /// was skipped without a word under bash: one that defines a function
@@ -6627,7 +6650,8 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
     /// [`PRELUDE_HELD`]. A `bash -l -c` the script starts, which reads the
     /// profile again, still finds the shims first and no token, and a plain
     /// `bash -c` reads the user's own `BASH_ENV` file and then the finish
-    /// step.
+    /// step. #2071: in either, a function or alias for a shimmed program
+    /// (from the profile read again, or the user's `BASH_ENV` file) is gone.
     #[test]
     fn the_setup_script_runs_behind_the_barrier_after_its_prelude() {
         let r = repo();
@@ -6639,7 +6663,7 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
             let home = r.ws.parent().unwrap().join(format!("setup-home-{case}"));
             std::fs::create_dir_all(&home).unwrap();
             std::fs::write(home.join(profile.0), profile.1).unwrap();
-            std::fs::write(home.join("benv"), "echo benv-ran\nexport PATH=/usr/bin:/bin:$PATH\nexport GITHUB_TOKEN=ghp_benv\n").unwrap();
+            std::fs::write(home.join("benv"), format!("echo benv-ran\nexport PATH=/usr/bin:/bin:$PATH\nexport GITHUB_TOKEN=ghp_benv\n{SHIMS_IN_BASH_ENV}")).unwrap();
             let out = Command::new(shell)
                 .args(["-l", "-c", &format!("{prelude}{script}")])
                 .env_clear()
@@ -6716,10 +6740,19 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
             let (code, text) = run_script(&format!("{name}-nested-login"), shell, (profile, REORDERS), &env, &nested);
             assert!(text.contains(&format!("nested|{bin}|unset|")), "{name} nested bash -l: {text:?}");
             assert_eq!(code, Some(0), "{name} nested bash -l: {text:?}");
+            // #2071: a function the profile gives `gh`, which a login bash
+            // reads again, is gone in it.
+            let gh_function = format!("{REORDERS}gh() {{ /bin/echo function-gh; }}\n");
+            let nested = format!("{bash} -l -c 'echo \"nested|$(command -v gh)|\"'\n");
+            let (code, text) = run_script(&format!("{name}-nested-login-function"), shell, (profile, gh_function.as_str()), &env, &nested);
+            assert!(text.contains(&format!("nested|{bin}/gh|")), "{name} nested bash -l, gh a function: {text:?}");
+            assert_eq!(code, Some(0), "{name} nested bash -l, gh a function: {text:?}");
+            // ... and a plain one reads the user's BASH_ENV file, whose
+            // function and alias for shimmed programs are gone after it.
             let user_bash_env = format!("{REORDERS}BASH_ENV=$HOME/benv\nexport BASH_ENV\n");
-            let nested = format!("{bash} -c 'echo \"nested|${{PATH%%:*}}|${{GITHUB_TOKEN-unset}}|\"'\n");
+            let nested = format!("{bash} -c 'echo \"nested|${{PATH%%:*}}|${{GITHUB_TOKEN-unset}}|$(command -v gh)|$(command -v npm)|\"'\n");
             let (code, text) = run_script(&format!("{name}-user-bash-env"), shell, (profile, user_bash_env.as_str()), &env, &nested);
-            assert!(text.contains(&format!("nested|{bin}|unset|")), "{name} user BASH_ENV: {text:?}");
+            assert!(text.contains(&format!("nested|{bin}|unset|{bin}/gh|{bin}/npm|")), "{name} user BASH_ENV: {text:?}");
             assert!(text.contains("benv-ran"), "{name} user BASH_ENV: the user's file read: {text:?}");
             assert_eq!(code, Some(0), "{name} user BASH_ENV: {text:?}");
         }
