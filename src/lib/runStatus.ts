@@ -4,6 +4,7 @@ import {
   isCompactionThrash,
   isDeferredToolHalt,
   isGatewayKeyRefused,
+  isModelRuleRefused,
   isSignInExpired,
   isSkillPromptFailed,
 } from "./stageHalt";
@@ -134,6 +135,9 @@ export function isTransientHalt(error: string | null): boolean {
   if (isSkillPromptFailed(error)) return false;
   // Nor is a gateway refusing the token on 2.1.353+: it answers 401 until a key is set.
   if (isGatewayKeyRefused(error)) return false;
+  // Nor is a model's rule (Opus 5.6's retention, Sonnet 5.6's thinking): it
+  // refuses again until the setting or the stage's model changes.
+  if (isModelRuleRefused(error)) return false;
   // A Claude plan limit is the clearest wait-and-resume there is.
   if (isPlanLimitHalt(error)) return true;
   const e = error.toLowerCase();

@@ -1190,6 +1190,16 @@ impl Orchestrator {
         {
             return Ok(false);
         }
+        // The model an alias moved to refused the stage by rule (#1855): Opus
+        // 5.6's data retention, Sonnet 5.6's thinking setting. The stronger
+        // tier is the same model or meets the same request.
+        if fresh
+            .error
+            .as_deref()
+            .is_some_and(crate::orchestrator::cli_runner::is_model_rule_refused)
+        {
+            return Ok(false);
+        }
         // A skill or command in the prompt couldn't build its prompt (#1669):
         // a stronger model gets the same prompt, which can never build.
         if fresh

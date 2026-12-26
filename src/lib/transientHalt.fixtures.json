@@ -33,6 +33,8 @@
     "This session began on another Claude account or API key, so Claude Code didn't continue it on this one.\n(halt: account_switch_refused)\nclaude exited with an error\n— stderr —\nconnection reset; rate_limit retried",
     "The skill /deploy-check couldn't build its prompt: its shell command failed. Fix the skill in .claude/skills (or ask the repo's owner), then re-run.\n(halt: skill_prompt_failed)\n— stderr —\nError: /deploy-check: shell command timed out; rate_limit retried",
     "Your gateway answered 401: Claude Code 2.1.353+ no longer sends ANTHROPIC_AUTH_TOKEN as x-api-key. Set ANTHROPIC_API_KEY to the same token, or add an apiKeyHelper, then run the stage again.\n(halt: gateway_key_refused)\nclaude exited with an error\n— stderr —\nrequest timed out; connection refused; rate_limit retried",
+    "Claude Opus 5.6 requires 30-day data retention, and the API refused this stage with a 400: set ANTHROPIC_DEFAULT_OPUS_MODEL to claude-opus-5-5, or pin the stage to claude-opus-5-5, then run it again.\n(halt: opus_retention_required)\nAPI Error: 400 invalid_request_error\n— stderr —\nrequest timed out; rate_limit retried",
+    "Sonnet 5.6 refuses thinking set to disabled or between_tools, and the API refused this stage with a 400: remove the thinking override from CLAUDE_CODE_EXTRA_BODY, or pin the stage to claude-sonnet-5-5, then run it again.\n(halt: sonnet_thinking_refused)\nAPI Error: 400 invalid_request_error\n— stderr —\nconnection reset; overloaded",
     "tool mcp__cloudflare-dns__create_record crashed",
     "wrote dnsmasq.conf",
     "subrequest failedover",

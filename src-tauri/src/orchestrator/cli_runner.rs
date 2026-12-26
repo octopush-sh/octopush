@@ -1248,6 +1248,157 @@ pub(crate) fn apply_gateway_key_refused(
     outcome
 }
 
+// ─── A rule of the model an alias moved to (#1855) ───────────────────────
+//
+// The `opus` alias now resolves to Claude Opus 5.6, which the API refuses
+// with a 400 unless the organization keeps 30-day data retention (or is
+// cleared for zero data retention with it). The `sonnet` alias resolves to
+// Sonnet 5.6, which refuses thinking set to `disabled` or `between_tools`
+// (from `CLAUDE_CODE_EXTRA_BODY`). A stage that ran yesterday fails today with
+// no change of its own, and a retry or a stronger model meets the same rule:
+// the stage halts on the rule, with its two fixes. Matched on the error's
+// meaning (a 400 that names the rule), on a stage whose model is that one.
+
+/// The marker line of a stage Opus 5.6's retention rule refused
+/// ([`is_opus_retention_refused`]).
+pub const OPUS_RETENTION_REFUSED: &str = "(halt: opus_retention_required)";
+
+/// The first line of such a halt: what the journal, the run bar and Mission
+/// Control show.
+pub const OPUS_RETENTION_REFUSED_LINE: &str = "Claude Opus 5.6 requires 30-day data retention, and the API refused \
+     this stage with a 400: set ANTHROPIC_DEFAULT_OPUS_MODEL to claude-opus-5-5, or pin the stage to claude-opus-5-5, \
+     then run it again.";
+
+/// The marker line of a stage Sonnet 5.6's thinking rule refused
+/// ([`is_sonnet_thinking_refused`]).
+pub const SONNET_THINKING_REFUSED: &str = "(halt: sonnet_thinking_refused)";
+
+/// The first line of such a halt.
+pub const SONNET_THINKING_REFUSED_LINE: &str = "Sonnet 5.6 refuses thinking set to disabled or between_tools, and the \
+     API refused this stage with a 400: remove the thinking override from CLAUDE_CODE_EXTRA_BODY, or pin the stage \
+     to claude-sonnet-5-5, then run it again.";
+
+/// True when a stage error is Opus 5.6's retention rule: never escalated,
+/// never transient.
+pub fn is_opus_retention_refused(error: &str) -> bool {
+    error.lines().any(|l| l == OPUS_RETENTION_REFUSED)
+}
+
+/// True when a stage error is Sonnet 5.6's thinking rule: never escalated,
+/// never transient.
+pub fn is_sonnet_thinking_refused(error: &str) -> bool {
+    error.lines().any(|l| l == SONNET_THINKING_REFUSED)
+}
+
+/// Either rule ([`is_opus_retention_refused`], [`is_sonnet_thinking_refused`]).
+pub fn is_model_rule_refused(error: &str) -> bool {
+    is_opus_retention_refused(error) || is_sonnet_thinking_refused(error)
+}
+
+/// A model id or alias, lowercased, without a context suffix (`[1m]`).
+fn bare_model(model: &str) -> String {
+    let m = model.trim().to_ascii_lowercase();
+    match m.find('[') {
+        Some(i) => m[..i].trim_end().to_string(),
+        None => m,
+    }
+}
+
+/// Whether a stage on `model` runs on Claude Opus 5.6: its id (a dated or a
+/// Bedrock/Vertex form too), or an alias that resolves to it (`opus`,
+/// `opusplan`, `default`, `best`). Pure.
+pub(crate) fn runs_opus_5_6(model: &str) -> bool {
+    let m = bare_model(model);
+    m.contains("claude-opus-5-6") || matches!(m.as_str(), "opus" | "opusplan" | "default" | "best")
+}
+
+/// Whether a stage on `model` runs on Sonnet 5.6: its id, or `sonnet`. Pure.
+pub(crate) fn runs_sonnet_5_6(model: &str) -> bool {
+    let m = bare_model(model);
+    m.contains("claude-sonnet-5-6") || m == "sonnet"
+}
+
+/// Whether `text` is an API 400 (or an `invalid_request_error`). Pure.
+fn bad_request_text(text: &str) -> bool {
+    static BAD_REQUEST: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b400\b|\binvalid_request_error\b").expect("bad request pattern")
+    });
+    BAD_REQUEST.is_match(text)
+}
+
+/// Whether `text` is the API refusing a request for its data retention: a
+/// 400 that names data retention (or zero data retention, ZDR). Pure.
+pub(crate) fn retention_refused_text(text: &str) -> bool {
+    static RETENTION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\bdata[- ]retention\b|\bZDR\b").expect("retention pattern")
+    });
+    bad_request_text(text) && RETENTION.is_match(text)
+}
+
+/// Whether `text` is the API refusing a request's thinking setting: a 400
+/// that names thinking and `disabled` or `between_tools`. Pure.
+pub(crate) fn thinking_refused_text(text: &str) -> bool {
+    static THINKING: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bthinking\b").expect("thinking pattern"));
+    static SETTING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\bdisabled\b|\bbetween_tools\b").expect("thinking setting pattern")
+    });
+    bad_request_text(text) && THINKING.is_match(text) && SETTING.is_match(text)
+}
+
+/// Mark `outcome` as refused by the rule of the model its alias moved to: a
+/// failed Claude stage on Opus 5.6 ([`runs_opus_5_6`]) whose error or
+/// `evidence` (stderr) holds [`retention_refused_text`], or on Sonnet 5.6
+/// ([`runs_sonnet_5_6`]) with [`thinking_refused_text`]. The model is the
+/// one the session ran on (`ran_model`, from `system/init`), else the one the
+/// stage asked for (`requested`). The session and spend are kept. A budget
+/// or turn stop and every other named halt keep their own cause. Pure.
+pub(crate) fn apply_model_rule_refused(
+    mut outcome: StageOutcome,
+    requested: &str,
+    ran_model: Option<&str>,
+    evidence: &str,
+) -> StageOutcome {
+    if outcome.status != StageStatus::Failed || outcome.cli.plan_limit.is_some() {
+        return outcome;
+    }
+    let error = outcome.error.as_deref().unwrap_or_default();
+    let own_cause = is_plan_limit(error)
+        || is_budget_stop(error)
+        || error.contains("error_max_turns")
+        || is_tool_deferred(error)
+        || is_deferred_tool_unavailable(error)
+        || is_session_not_saved(error)
+        || is_compaction_thrash(error)
+        || is_settings_refused(error)
+        || is_sign_in_expired(error)
+        || is_account_switch_refused(error)
+        || is_skill_prompt_failed(error)
+        || is_gateway_key_refused(error)
+        || is_model_rule_refused(error);
+    if own_cause {
+        return outcome;
+    }
+    let model = ran_model.filter(|m| !m.trim().is_empty()).unwrap_or(requested);
+    let said = |f: fn(&str) -> bool| f(error) || f(evidence);
+    let (line, marker) = if runs_opus_5_6(model) && said(retention_refused_text) {
+        (OPUS_RETENTION_REFUSED_LINE, OPUS_RETENTION_REFUSED)
+    } else if runs_sonnet_5_6(model) && said(thinking_refused_text) {
+        (SONNET_THINKING_REFUSED_LINE, SONNET_THINKING_REFUSED)
+    } else {
+        return outcome;
+    };
+    let mut text = format!("{line}\n{marker}");
+    if !error.trim().is_empty() {
+        text.push('\n');
+        text.push_str(error);
+    }
+    outcome.error = Some(text);
+    outcome.verdict = None;
+    outcome.blocked = None;
+    outcome
+}
+
 // ─── An expired Claude sign-in (a stage stopped mid-run, #1501) ───────────
 //
 // Since 2.1.340 Claude Code "usually" stops when a Team or Enterprise login
@@ -6550,6 +6701,8 @@ impl CliRunner {
                             cli_version.as_ref().and_then(|v| v.version.as_deref()),
                             stage_has_custom_base_url(),
                         );
+                        let ran = outcome.cli.ran_model.clone();
+                        let outcome = apply_model_rule_refused(outcome, &stage.agent_model, ran.as_deref(), &stderr_out);
                         let warned = transcript_warned.load(std::sync::atomic::Ordering::Relaxed);
                         Ok(apply_question_guard(drop_unsaved_transcript(outcome, warned)))
                     }
@@ -6608,12 +6761,14 @@ impl CliRunner {
                     let out = apply_account_switch_refused(out, resuming, switch_allowed, ran_turns, &stderr_out);
                     let watch = plan_watch.lock();
                     let out = name_inner_sandbox_off(apply_sign_in_expired(apply_plan_limit(out, &watch), &watch), decisive);
-                    Ok(apply_gateway_key_refused(
+                    let out = apply_gateway_key_refused(
                         out,
                         &gateway_watch.lock(),
                         cli_version.as_ref().and_then(|v| v.version.as_deref()),
                         stage_has_custom_base_url(),
-                    ))
+                    );
+                    let ran = out.cli.ran_model.clone();
+                    Ok(apply_model_rule_refused(out, &stage.agent_model, ran.as_deref(), &stderr_out))
                 }
             },
         }
@@ -7267,5 +7422,80 @@ mod login_probe_tests {
         });
         with_login_shell_env(&[("PATH", "")], || assert_eq!(login_env_path(), None));
         with_login_shell_env(&[("PATH", "/opt/x/bin")], || assert_eq!(login_env_path(), Some("/opt/x/bin")));
+    }
+}
+
+/// A stage the model its alias moved to refused by rule (#1855).
+#[cfg(test)]
+mod model_rule_tests {
+    use super::*;
+
+    const RETENTION: &str = "API Error: 400 {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\
+         \"message\":\"This model requires 30-day data retention for your organization.\"}}";
+    const THINKING: &str = "API Error: 400 {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\
+         \"message\":\"thinking.type: 'disabled' is not supported for this model\"}}";
+
+    #[test]
+    fn opus_5_6_retention_400_halts_with_both_fixes() {
+        for model in ["opus", "opusplan", "default", "best", "claude-opus-5-6", "claude-opus-5-6[1m]", "us.anthropic.claude-opus-5-6-v1:0"] {
+            let out = apply_model_rule_refused(failed_stage(RETENTION), model, None, "");
+            let err = out.error.as_deref().unwrap();
+            assert!(is_opus_retention_refused(err), "{model}: {err}");
+            assert!(is_model_rule_refused(err));
+            assert_eq!(err.lines().next(), Some(OPUS_RETENTION_REFUSED_LINE));
+            assert!(err.ends_with(RETENTION), "the CLI's own error is kept");
+            assert_eq!(out.status, StageStatus::Failed);
+        }
+        for fix in ["ANTHROPIC_DEFAULT_OPUS_MODEL", "claude-opus-5-5"] {
+            assert!(OPUS_RETENTION_REFUSED_LINE.contains(fix), "{fix}");
+        }
+        // The words in stderr only count too.
+        let out = apply_model_rule_refused(failed_stage("claude exited with an error"), "opus", None, RETENTION);
+        assert!(is_opus_retention_refused(out.error.as_deref().unwrap()));
+        // Applied twice, it stays one halt.
+        let again = apply_model_rule_refused(out.clone(), "opus", None, RETENTION);
+        assert_eq!(again.error, out.error);
+    }
+
+    #[test]
+    fn sonnet_5_6_thinking_400_halts_with_both_fixes() {
+        for model in ["sonnet", "claude-sonnet-5-6", "Claude-Sonnet-5-6[1m]"] {
+            let err = apply_model_rule_refused(failed_stage(THINKING), model, None, "").error.unwrap();
+            assert!(is_sonnet_thinking_refused(&err), "{model}: {err}");
+            assert_eq!(err.lines().next(), Some(SONNET_THINKING_REFUSED_LINE));
+        }
+        let between = THINKING.replace("'disabled'", "'between_tools'");
+        assert!(is_sonnet_thinking_refused(
+            &apply_model_rule_refused(failed_stage(&between), "sonnet", None, "").error.unwrap()
+        ));
+        for fix in ["CLAUDE_CODE_EXTRA_BODY", "claude-sonnet-5-5"] {
+            assert!(SONNET_THINKING_REFUSED_LINE.contains(fix), "{fix}");
+        }
+    }
+
+    #[test]
+    fn another_model_or_another_failure_keeps_its_own_error() {
+        let same = |error: &str, model: &str, ran: Option<&str>| {
+            assert_eq!(apply_model_rule_refused(failed_stage(error), model, ran, "").error.as_deref(), Some(error), "{model}");
+        };
+        // Not the model whose rule it is.
+        for model in ["claude-opus-5-5", "sonnet", "haiku", "claude-sonnet-5-5"] {
+            same(RETENTION, model, None);
+        }
+        for model in ["claude-sonnet-5-5", "opus", "claude-opus-5-6", "haiku"] {
+            same(THINKING, model, None);
+        }
+        // The alias ran on a pinned predecessor (ANTHROPIC_DEFAULT_OPUS_MODEL).
+        same(RETENTION, "opus", Some("claude-opus-5-5"));
+        // Not a 400, or a 400 about something else.
+        same("data retention policy file is missing", "opus", None);
+        same("API Error: 400 prompt is too long", "opus", None);
+        same("API Error: 400 thinking budget too large", "sonnet", None);
+        // Another named halt keeps its cause.
+        same(&format!("{SIGN_IN_EXPIRED_LINE}\n{SIGN_IN_EXPIRED}\n{RETENTION}"), "opus", None);
+        // A finished stage is never a refusal.
+        let mut done = failed_stage(RETENTION);
+        done.status = StageStatus::Done;
+        assert_eq!(apply_model_rule_refused(done, "opus", None, RETENTION).status, StageStatus::Done);
     }
 }

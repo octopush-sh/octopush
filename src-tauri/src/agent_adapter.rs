@@ -1554,6 +1554,61 @@ pub fn gateway_key_note(cli_version: Option<&str>) -> Option<String> {
     gateway_key_note_for(cli_version, env, doc.as_ref()).map(str::to_string)
 }
 
+// ─── A thinking override Sonnet 5.6 refuses (#1855) ───────────────────
+//
+// The `sonnet` alias now resolves to Sonnet 5.6, which answers 400 when
+// `CLAUDE_CODE_EXTRA_BODY` sets thinking to `disabled` or `between_tools`.
+// Octopush only says so; it never changes the variable.
+
+/// The line Readiness shows when such an override is set.
+pub const SONNET_THINKING_LINE: &str = "CLAUDE_CODE_EXTRA_BODY sets thinking to disabled or between_tools, which \
+     Sonnet 5.6 (the sonnet alias) refuses: crew stages on Sonnet will fail. Remove that override, or pin those \
+     stages to claude-sonnet-5-5.";
+
+/// Whether an extra body (the JSON of `CLAUDE_CODE_EXTRA_BODY`) sets
+/// thinking to `disabled` or `between_tools` (`thinking.type`, or `thinking`
+/// as a plain string). Pure.
+pub fn extra_body_thinking_refused(extra_body: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(extra_body) else {
+        return false;
+    };
+    let thinking = v.get("thinking");
+    let kind = thinking
+        .and_then(|t| t.get("type"))
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| thinking.and_then(serde_json::Value::as_str));
+    matches!(kind, Some("disabled" | "between_tools"))
+}
+
+/// [`SONNET_THINKING_LINE`] when `CLAUDE_CODE_EXTRA_BODY` in the env a stage
+/// runs with (`env`) or in the `env` block of the user's Claude Code settings
+/// (`settings`) sets such a thinking override. Pure.
+pub fn sonnet_thinking_note_for(
+    env: impl Fn(&str) -> Option<String>,
+    settings: Option<&serde_json::Value>,
+) -> Option<&'static str> {
+    let from_settings = settings
+        .and_then(|s| s.get("env"))
+        .and_then(|e| e.get("CLAUDE_CODE_EXTRA_BODY"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(extra_body_thinking_refused);
+    let from_env = env("CLAUDE_CODE_EXTRA_BODY").is_some_and(|b| extra_body_thinking_refused(&b));
+    (from_env || from_settings).then_some(SONNET_THINKING_LINE)
+}
+
+/// [`sonnet_thinking_note_for`] for this Mac: the env a stage runs with and
+/// the user's settings file. Read-only. Blocking (it may resolve the login
+/// shell's env).
+pub fn sonnet_thinking_note() -> Option<String> {
+    let env = crate::orchestrator::cli_runner::stage_env_value;
+    let home = dirs::home_dir();
+    let path = claude_user_settings_path(env("CLAUDE_CONFIG_DIR").as_deref(), home.as_deref());
+    let doc = path
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    sonnet_thinking_note_for(env, doc.as_ref()).map(str::to_string)
+}
+
 // ─── Claude Code hooks (Run-mode attention, #287) ─────────────────
 //
 // In a worktree Octopush created, `Notification` (`permission_prompt`,
@@ -2598,6 +2653,33 @@ mod tests {
         assert!(note.contains("disableAllHooks in ~/settings.json"), "{note}");
         // The file is only read.
         assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"{"disableAllHooks": true}"#);
+    }
+
+    #[test]
+    fn sonnet_thinking_note_shows_only_for_a_thinking_override_sonnet_5_6_refuses() {
+        use serde_json::json;
+        let none = |_: &str| None::<String>;
+        let env_body = |body: &'static str| move |k: &str| (k == "CLAUDE_CODE_EXTRA_BODY").then(|| body.to_string());
+        // In the env, either refused setting, either shape.
+        for body in [
+            r#"{"thinking": {"type": "disabled"}}"#,
+            r#"{"thinking": {"type": "between_tools"}}"#,
+            r#"{"thinking": "disabled"}"#,
+        ] {
+            assert_eq!(sonnet_thinking_note_for(env_body(body), None), Some(SONNET_THINKING_LINE), "{body}");
+        }
+        // In settings.json's env block.
+        let settings = json!({"env": {"CLAUDE_CODE_EXTRA_BODY": r#"{"thinking":{"type":"between_tools"}}"#}});
+        assert_eq!(sonnet_thinking_note_for(none, Some(&settings)), Some(SONNET_THINKING_LINE));
+        // Anything else says nothing.
+        for body in [r#"{"thinking": {"type": "enabled", "budget_tokens": 2048}}"#, r#"{"metadata": {}}"#, "not json", ""] {
+            assert_eq!(sonnet_thinking_note_for(env_body(body), None), None, "{body}");
+        }
+        assert_eq!(sonnet_thinking_note_for(none, Some(&json!({"env": {"CLAUDE_CODE_EXTRA_BODY": 3}}))), None);
+        assert_eq!(sonnet_thinking_note_for(none, None), None);
+        for fix in ["CLAUDE_CODE_EXTRA_BODY", "claude-sonnet-5-5"] {
+            assert!(SONNET_THINKING_LINE.contains(fix), "{fix}");
+        }
     }
 
     #[test]
