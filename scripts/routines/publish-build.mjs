@@ -22,6 +22,8 @@
 //   { "action": "pr",     "title": "…", "summary": "…" }   new work for an issue
 //   { "action": "update", "summary": "…" }                  fixes pushed to an existing PR
 //   { "action": "stop",   "reason": "…" }                   can't build it safely — park for the owner
+// A `pr` or an `update` may add `"delete": ["path"]`: files of its own, new in this branch, that
+// must not be in it (the agent has no tool to delete one). Its leftovers (CACHE) go by themselves.
 //
 // Env: GH_TOKEN, OCTOPUSH_GIT_DIR (the checkout's .git, moved out of the agent's
 // reach), OCTOPUSH_SECRETS (newline-separated values that must never be
@@ -40,6 +42,7 @@ import { existsSync, readFileSync, rmSync, lstatSync, openSync, fstatSync, close
 import { join } from "node:path";
 import { makeGh, ghForRepo, APP_REPO, WEB_REPO, EPIKU_REPO, tokenEnvFor, isPrivateLane, markPrivate, safeError, labelsOf, sanitize, reportFatal } from "./gh.mjs";
 import { humanOnlyFor } from "./automerge.mjs";
+import { isBotLogin } from "./identity.mjs";
 import { usageLimitFile } from "./agent.mjs";
 
 export const MAX_TITLE = 90;
@@ -49,13 +52,29 @@ export const REF_DIR = ".agent-ref";
 /** Paths an agent's change may not touch: every human-only path of the repo, plus the agent's own output, references and git. */
 const forbiddenFor = (repo) => [...humanOnlyFor(repo), /^\.agent-out\//, /^\.agent-ref\//, /(^|\/)\.git(\/|$)/];
 /** Caches the checks leave behind — never committed. */
-// Build and test output, never committed: caches, and the JSON reports a test
-// run leaves behind (#383 shipped a 2,500-test Vitest dump with runner paths).
+// Build and test output, never committed: caches, the JSON reports a test run
+// leaves behind (#383 shipped a 2,500-test Vitest dump with runner paths), and the
+// agent's own temporary files (#2067 shipped another, `.agent-tmp-vitest.json`).
 export const CACHE = [
   /(^|\/)node_modules\//, /(^|\/)\.vite\//, /\.tsbuildinfo$/, /^coverage\//, /(^|\/)\.vitest/, /^dist\//, /(^|\/)\.astro\//,
   /^\.next\//, /^next-env\.d\.ts$/, /(^|\/)__pycache__\//, /\.pyc$/, // epiku: Next's build and typegen output, Python's bytecode
-  /(^|\/)vitest-report[^/]*\.json$/, /(^|\/)[^/]*\.tmp\.json$/, /(^|\/)junit[^/]*\.xml$/,
+  /(^|\/)vitest-report[^/]*\.json$/, /(^|\/)[^/]*\.tmp\.json$/, /(^|\/)junit[^/]*\.xml$/, /(^|\/)\.agent-tmp/,
 ];
+const isCache = (p) => CACHE.some((re) => re.test(p));
+/**
+ * The size, in bytes, over which a file is very large: a new one stops the
+ * publish, and the review gets one whose diff is larger as a line (review.mjs).
+ * The largest diff of one file in the agents' PRs so far was 177 KB
+ * (docs/FEATURES.md, whose lines are long).
+ */
+export const VERY_LARGE = 200_000;
+/** What the repo keeps at any size: images, fonts, media, test fixtures and lockfiles. */
+export const LOCKFILE = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock)$/;
+const KEPT = [/\.(png|jpe?g|gif|webp|avif|ico|icns|svg|woff2?|ttf|otf|mp4|webm|mov|mp3|wav|pdf)$/i, /(^|\/)(__)?fixtures?(__)?\//i, /\.fixtures?\.json$/i, LOCKFILE];
+/** Ends the comment that says why a change wasn't published, for the next round to read. */
+export const REFUSED_MARK = "<!-- octopush-build:refused -->";
+/** The most files a result may ask to delete. */
+const MAX_DELETE = 50;
 export const KINDS = ["issue", "pr", "app-issue"];
 /** Marks a builder fix round on a PR (jobs.mjs counts them). */
 export const UPDATE_MARK = "<!-- octopush-build:update -->";
@@ -87,6 +106,7 @@ export function parseResult(text, kind) {
   if (typeof r.title === "string") r.title = fit(r.title.split("\n")[0], MAX_TITLE);
   for (const k of ["summary", "reason"]) if (typeof r[k] === "string") r[k] = fit(r[k], MAX_TEXT);
   const str = (k, max) => typeof r[k] === "string" && r[k].trim().length > 0 && r[k].length <= max;
+  if (r.delete !== undefined && !(Array.isArray(r.delete) && r.delete.length <= MAX_DELETE && r.delete.every((p) => typeof p === "string" && /^[^\0/]/.test(p) && !p.includes("\0") && !p.split("/").includes("..")))) return { error: `delete must be a list of at most ${MAX_DELETE} paths in the repo` };
   if (r.action === "stop") return str("reason", MAX_TEXT) ? { result: r } : { error: "stop needs a reason" };
   if ((kind === "issue" || kind === "app-issue") && r.action === "pr") {
     if (!str("title", MAX_TITLE)) return { error: `pr needs a title (1–${MAX_TITLE} chars)` };
@@ -184,6 +204,32 @@ function changedPaths(gitDir) {
   return parsePorcelain(git(gitDir, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]));
 }
 
+/** The files this PR adds: in its branch, and not where it left main. None if git can't say. */
+function addedOnBranch(gitDir) {
+  try {
+    return new Set(git(gitDir, ["diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", "refs/remotes/origin/main...HEAD"], { stdio: ["pipe", "pipe", "pipe"] }).split("\0").filter(Boolean));
+  } catch { return new Set(); }
+}
+
+/** Which of `paths` git has. */
+const tracked = (gitDir, paths) => (paths.length ? git(gitDir, ["--literal-pathspecs", "ls-files", "-z", "--", ...paths]).split("\0").filter((p) => paths.includes(p)) : []);
+
+/** A file's size, or 0 for anything else. */
+const sizeOf = (p) => { try { const st = lstatSync(p); return st.isFile() ? st.size : 0; } catch { return 0; } };
+
+/**
+ * Nothing is pushed, and the next round reads why: the issue or PR stays in the
+ * queue. A second time on the same one, it is parked instead.
+ */
+function refuse(gh, repo, kind, n, reason) {
+  const before = gh.list(`repos/${repo}/issues/${n}/comments`).some((c) => isBotLogin(c.user?.login) && (c.body ?? "").trimEnd().endsWith(REFUSED_MARK));
+  if (before) { park(gh, repo, kind, n, `Nothing was published, for the second time: ${reason}`); return; }
+  console.log(`not published: ${kind} #${n} goes to another round`);
+  gh.send("POST", `repos/${repo}/issues/${n}/comments`, {
+    body: `The builder's change wasn't published:\n\n> ${sanitize(reason).replace(/\n/g, "\n> ")}\n\nThe next round starts from what was there before it.\n\n${REFUSED_MARK}`,
+  });
+}
+
 function park(gh, repo, kind, n, reason) {
   gh.send("POST", `repos/${repo}/issues/${n}/comments`, {
     body: `The nightly builder stopped and needs you:\n\n> ${sanitize(reason).replace(/\n/g, "\n> ")}\n\n<!-- octopush-build:stopped -->`,
@@ -263,11 +309,18 @@ export async function publish({ kind, n, existingBranch, repo, gitDir, token, se
   STAGE = "status";
   const entries = changedPaths(gitDir);
   const all = entries.map((e) => e.path);
+  // Files of the branch that leave it: a leftover a past round committed, and
+  // what the agent asks to delete. Only the PR's own: main's stay.
+  const added = kind === "pr" ? addedOnBranch(gitDir) : new Set();
+  const isNew = (p) => added.has(p) || entries.some((e) => e.path === p && e.xy === "??");
+  const gone = new Set(entries.filter((e) => e.xy.includes("D")).map((e) => e.path));
+  const drop = new Set([...added].filter(isCache).concat((r.delete ?? []).filter(isNew)));
+  const removals = [...drop].filter((p) => added.has(p) && !gone.has(p));
   // A PR job may have nothing left to change once main is merged in (the conflict GitHub saw is
   // gone, or main had the fix): the merge commit the workflow made is then the whole round.
-  const mergeOnly = !all.length && kind === "pr" && !!existingBranch && aheadOfRemote(gitDir, existingBranch);
-  if (!all.length && !mergeOnly) { park(jobGh, jobRepo, kind, n, "It reported success but changed no files."); return 1; }
-  const bad = forbiddenPaths(all, repo);
+  const mergeOnly = !all.length && !removals.length && kind === "pr" && !!existingBranch && aheadOfRemote(gitDir, existingBranch);
+  if (!all.length && !removals.length && !mergeOnly) { park(jobGh, jobRepo, kind, n, "It reported success but changed no files."); return 1; }
+  const bad = forbiddenPaths([...all, ...removals], repo);
   if (bad.length) { park(jobGh, jobRepo, kind, n, `It changed paths agents may not touch: ${bad.join(", ")}.`); return 1; }
   // A committed symlink could point the reviewer (or anyone) at /proc or runner files.
   const links = all.filter((p) => { try { return lstatSync(p).isSymbolicLink(); } catch { return false; } });
@@ -281,9 +334,17 @@ export async function publish({ kind, n, existingBranch, repo, gitDir, token, se
   // A cache file is never added, but removing one that is already committed
   // (a report a past round shipped) must still reach the branch.
   const paths = entries
-    .filter((e) => e.xy.includes("D") || !CACHE.some((re) => re.test(e.path)))
+    .filter((e) => e.xy.includes("D") || !isCache(e.path) && !drop.has(e.path))
     .map((e) => e.path);
-  if (!paths.length && !mergeOnly) { park(jobGh, jobRepo, kind, n, "It changed only cache files."); return 1; }
+  if (!paths.length && !removals.length && !mergeOnly) { park(jobGh, jobRepo, kind, n, "It changed only cache files."); return 1; }
+  const mains = tracked(gitDir, r.delete ?? []).filter((p) => !isNew(p));
+  if (mains.length) { refuse(jobGh, jobRepo, kind, n, `It asked to delete files that aren't new in this branch: ${mains.join(", ")}. Only those can be deleted.`); return 1; }
+  // A dump nobody meant to ship: the review can't read it, and it stays in the history for good.
+  const large = [...new Set([...paths, ...added])].filter((p) => isNew(p) && !drop.has(p) && !KEPT.some((re) => re.test(p)) && sizeOf(p) > VERY_LARGE);
+  if (large.length) {
+    refuse(jobGh, jobRepo, kind, n, `It adds files that are too large: ${large.map((p) => `${p} (${sizeOf(p).toLocaleString("en-US")} bytes)`).join(", ")}. A new file over ${VERY_LARGE.toLocaleString("en-US")} bytes that isn't an image, a font, a test fixture or a lockfile isn't published. Leave it out (\`"delete"\` in result.json, if it is already in the branch) or make it smaller.`);
+    return 1;
+  }
   const contents = paths.map(readRegular).filter((t) => t !== null);
   if (leaks([...contents, r.title ?? "", r.summary ?? ""], [...secrets, token])) {
     park(jobGh, jobRepo, kind, n, "Its output contained a secret value, so nothing was pushed. Look at the workflow run.");
@@ -293,10 +354,12 @@ export async function publish({ kind, n, existingBranch, repo, gitDir, token, se
   const branch = kind === "pr" ? existingBranch : branchFor(n, r.title, kind, repo);
   if (!branch) throw new Error("a PR job needs its branch");
   const closes = kind === "app-issue" ? `Closes ${APP_REPO}#${n}` : `Closes #${n}`;
-  if (paths.length) {
+  if (paths.length || removals.length) {
     STAGE = "stage";
     // Literal pathspecs from stdin: a file named "*" or ":(glob)**" is just a name.
-    git(gitDir, ["--literal-pathspecs", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"], { input: paths.join("\0") });
+    if (paths.length) git(gitDir, ["--literal-pathspecs", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"], { input: paths.join("\0") });
+    // Out of the index alone: nothing the agent names is deleted from the disk.
+    if (removals.length) git(gitDir, ["update-index", "--force-remove", "-z", "--stdin"], { input: removals.map((p) => `${p}\0`).join("") });
     STAGE = "commit";
     git(gitDir, [...botIdentity(), "commit", "--quiet", "--no-verify", "-m", kind === "pr" ? `Address review on #${n}` : `${r.title.slice(0, 72)}\n\n${closes}`]);
   }

@@ -18,7 +18,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { makeGh, ghForRepo, hasWebToken, APP_REPO, API_REPO, WEB_REPO, ALL_REPOS, ciStatus, ciRuns, stuckRun, STARVED_MAX_ATTEMPTS, STARVED_LEFT_MS, labelsOf, sanitize, reportFatal } from "./gh.mjs";
 import { loadIdentities, requireIdentities, assertActingAs, sameLogin, inActions, idsForRepo } from "./identity.mjs";
-import { verdictFor } from "./automerge.mjs";
+import { verdictFor, reviewFailedFor, reviewFailure } from "./automerge.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 export const REPO_FOR_AREA = { app: APP_REPO, api: API_REPO, web: WEB_REPO };
@@ -201,10 +201,20 @@ export function cmpVersion(a, b) {
 export const OWNER_DECISION = "owner-decision";
 
 /**
+ * An agent PR whose commit the review couldn't judge (automerge.mjs
+ * postReviewFailure, #2106), as a line, or null. Once it has a verdict, it is
+ * not one (pure).
+ */
+function unreviewed(p, link, comments, reviewer) {
+  const code = verdictFor(comments, p.head.sha, reviewer) ? null : reviewFailedFor(comments, p.head.sha, reviewer);
+  return code ? `No review yet: ${link} at ${p.head.sha.slice(0, 7)}, ${reviewFailure(code)}` : null;
+}
+
+/**
  * Website PRs from the web builder that wait on a decision (pure over `gh`):
  * approved by the web review on their head commit with green CI →
- * `merge web#N`; parked (`needs-owner`) → look at it. PRs still being built or
- * reviewed are the cycle's business. The PM decides all of these; a PR also
+ * `merge web#N`; parked (`needs-owner`) → look at it; one its review couldn't
+ * judge → `unreviewed`. PRs still being built or reviewed are the cycle's business. The PM decides all of these; a PR also
  * labelled `owner-decision` is listed with the owner's items instead.
  */
 export function webWaiting(gh, webIds) {
@@ -214,8 +224,14 @@ export function webWaiting(gh, webIds) {
     if (!sameLogin(p.user?.login, webIds.builder) || p.head?.repo?.full_name !== WEB_REPO || p.base?.ref !== "main") continue;
     const link = `[web#${p.number} ${sanitize(p.title)}](${p.html_url})`;
     if (labelsOf(p).includes("needs-owner")) { out.push(`Website PR parked: ${link}`); continue; }
-    let ci = "unknown", verdict = null;
-    try { ci = ciStatus(gh, WEB_REPO, p.head.sha); verdict = verdictFor(gh.list(`repos/${WEB_REPO}/issues/${p.number}/comments`), p.head.sha, webIds.reviewer); } catch { /* not readable */ }
+    let ci = "unknown", verdict = null, failed = null;
+    try {
+      ci = ciStatus(gh, WEB_REPO, p.head.sha);
+      const comments = gh.list(`repos/${WEB_REPO}/issues/${p.number}/comments`);
+      verdict = verdictFor(comments, p.head.sha, webIds.reviewer);
+      failed = unreviewed(p, link, comments, webIds.reviewer);
+    } catch { /* not readable */ }
+    if (failed) out.push(failed);
     if (verdict === "approve" && ci === "success") out.push(`${link} · approved by the web review, CI green — \`merge web#${p.number}\` publishes it`);
   }
   return out;
@@ -247,8 +263,8 @@ export function stuckCi(gh, prs, now = Date.now()) {
  * Everything waiting on a decision besides ideas, split by who makes it
  * (VISION.md §8, owner 2026-12-22): `owner` holds only what stays the owner's
  * (the stable promotion, and issues or PRs labelled `owner-decision`); `pm`
- * holds the rest (parked `needs-owner` issues and PRs, website and API PRs to
- * merge, macOS CI nothing will re-run), which the PM answers at its check-ins. `ghFor(repo)` reaches
+ * holds the rest (parked `needs-owner` issues and PRs, PRs whose review keeps
+ * failing, website and API PRs to merge, macOS CI nothing will re-run), which the PM answers at its check-ins. `ghFor(repo)` reaches
  * octopush-web with the App token.
  */
 export function waitingItems(gh, ids, ghFor = () => gh) {
@@ -271,7 +287,12 @@ export function waitingItems(gh, ids, ghFor = () => gh) {
   }
   const prs = gh.list(`repos/${APP_REPO}/pulls?state=open`);
   for (const p of prs) {
-    if (labelsOf(p).includes("needs-owner") && !ownerOnly(p) && sameLogin(p.user?.login, ids.builder)) pm.push(`App PR parked: [#${p.number} ${sanitize(p.title)}](${p.html_url})`);
+    if (ownerOnly(p) || !sameLogin(p.user?.login, ids.builder)) continue;
+    const link = `[#${p.number} ${sanitize(p.title)}](${p.html_url})`;
+    if (labelsOf(p).includes("needs-owner")) { pm.push(`App PR parked: ${link}`); continue; }
+    if (!labelsOf(p).includes("agent") || p.draft) continue;
+    const failed = unreviewed(p, link, listOrEmpty(gh, `repos/${APP_REPO}/issues/${p.number}/comments`), ids.reviewer);
+    if (failed) pm.push(failed);
   }
   for (const i of gh.list(`repos/${APP_REPO}/issues?state=open&labels=needs-owner`)) {
     if (!i.pull_request && !ownerOnly(i)) pm.push(`Issue parked: [#${i.number} ${sanitize(i.title)}](${i.html_url})`);

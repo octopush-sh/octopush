@@ -130,20 +130,19 @@ jobs:
               for issue in $(gh api "repos/$GITHUB_REPOSITORY/pulls/$num" --jq '.body // ""' | grep -oiE '(close[sd]?|fix(e[sd])?|resolve[sd]?):? +#[0-9]+' | grep -oE '[0-9]+$' | head -n 3); do
                 echo; node "$R/read.mjs" issue "$issue"
               done
-              echo; echo '## Diff (main...head)'; echo '```diff'
-              git -c core.attributesFile=/dev/null diff --text --no-textconv --no-ext-diff "origin/main...$sha"
-              echo '```'
             } > "$RUNNER_TEMP/prompt-$num.md"
-            # The agent gets neither GH_TOKEN nor anything else (agent.mjs rebuilds its env).
-            (cd "$work" && env -u GH_TOKEN -u OCTOPUSH_SECRETS node "$R/agent.mjs" reviewer "$RUNNER_TEMP/prompt-$num.md") \
+            # Then the diff, within the prompt's budget: a very large or generated file is a line in it.
+            env -u GH_TOKEN -u OCTOPUSH_SECRETS node "$R/review.mjs" diff "$num" . "$sha" "$work" || echo no-diff > "$RUNNER_TEMP/review-$num.failed"
+            # The agent gets neither GH_TOKEN nor anything else (agent.mjs rebuilds its env). Tried twice.
+            (cd "$work" && env -u GH_TOKEN -u OCTOPUSH_SECRETS node "$R/review.mjs" run "$GITHUB_REPOSITORY" "$num") \
               || echo "reviewer agent failed on #$num"
-            if [ -f "$work/.agent-out/review.json" ]; then
-              cp "$work/.agent-out/review.json" "$RUNNER_TEMP/review-$num.json"
+            if [ -f "$RUNNER_TEMP/review-$num.json" ]; then
               out="$(OCTOPUSH_REVIEWER_TOKEN="$GH_TOKEN" node "$R/automerge.mjs" review-json "$num" "$sha" "$RUNNER_TEMP/review-$num.json")" || true
               # An approval goes on to the merge job below; "changes" goes back to the builder.
               echo "$out"
-            else
-              echo "no verdict for #$num — it stays in the queue for tomorrow"
+            elif [ -f "$RUNNER_TEMP/review-$num.failed" ]; then
+              # Said on the PR, once for this commit: a review that fails must not wait in silence.
+              OCTOPUSH_REVIEWER_TOKEN="$GH_TOKEN" node "$R/automerge.mjs" review-failed "$num" "$sha" "$RUNNER_TEMP/review-$num.failed" || true
             fi
             echo "::endgroup::"
             # The usage limit is used up (agent.mjs): the other PRs would only meet it too.

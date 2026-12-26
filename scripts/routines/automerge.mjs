@@ -12,6 +12,9 @@
 //                                               ({"verdict":"approve|changes","body":"…",
 //                                               "user_visible":true|false,"user_visible_reason":"…"})
 //                                               after validating it and scanning it for secrets
+//   automerge.mjs review-failed <n> <sha> <code-file>
+//                                               say on the PR, once per head, that its review has no
+//                                               verdict, and why (a code of review.mjs)
 //   automerge.mjs approved                      builder PRs already approved on their head (merge retries)
 //   automerge.mjs queued                        builder PRs in main's merge queue (rechecked: a hard
 //                                               refusal takes one out of the queue)
@@ -20,11 +23,11 @@
 //                                               OCTOPUSH_QUEUE_TOKEN); exit 0 merged or queued,
 //                                               1 refused, 2 error
 //
-//   --repo octopush-sh/octopush-web (before the command) runs queue / review-json for the
+//   --repo octopush-sh/octopush-web (before the command) runs queue / review-json / review-failed for the
 //   website's agent PRs (web-review.yml). Website PRs never auto-merge (VISION.md §8): there is
 //   no `merge` for them here — the owner answers `merge web#N` in the digest (answers.mjs).
 //
-//   --repo octopush-sh/epiku runs queue / review-json / approved / merge <n> [--dry-run] for
+//   --repo octopush-sh/epiku runs queue / review-json / review-failed / approved / merge <n> [--dry-run] for
 //   Epiku's agent PRs (epiku-review.yml). Epiku PRs DO auto-merge (Epiku's VISION.md §2), under
 //   `epikuRefusals` below; everything else is parked for the owner. Epiku is private and this
 //   repo is public, so for it these commands print numbers, commit ids and reason codes only.
@@ -450,6 +453,33 @@ export function verdictFor(comments, sha, reviewer) {
   return v;
 }
 
+/**
+ * Why a review left no verdict, by code: what the PR and the daily digest say
+ * (#2106). `api-<status>` is the API's answer. Fixed words: a review's
+ * transcript never leaves the runner.
+ */
+export const REVIEW_FAILURES = {
+  "no-start": "the reviewer failed twice, the last time because it didn't start",
+  "no-result": "the reviewer failed twice, the last time because it ended without a result",
+  "max-turns": "the reviewer failed twice, the last time because it ran out of turns",
+  error: "the reviewer failed twice, the last time because it stopped with an error",
+  "no-verdict": "the reviewer failed twice, the last time because it wrote no verdict",
+  "bad-verdict": "the reviewer failed twice, the last time because its verdict couldn't be read",
+  "too-big": "its thread and the names of its files alone are too long for one review",
+  "no-diff": "its diff couldn't be read",
+  withheld: "the verdict held a secret value, so it wasn't posted",
+};
+export function reviewFailure(code) {
+  const api = /^api-([1-5]\d\d)$/.exec(code ?? "")?.[1];
+  return api ? `the reviewer failed twice, the last time because the API answered with an error (${api})` : Object.hasOwn(REVIEW_FAILURES, code ?? "") ? REVIEW_FAILURES[code] : null;
+}
+export const reviewFailedMarker = (sha, code) => `<!-- octopush-review-failed:${sha}:${code} -->`;
+/** The code the reviewer said `sha`'s review failed with, or null. Only a marker that ends its comment counts, as a verdict's. */
+export function reviewFailedFor(comments, sha, reviewer) {
+  const tail = new RegExp(`<!-- octopush-review-failed:${sha}:([a-z0-9-]+) -->$`);
+  return comments.filter((c) => sameLogin(c.user?.login, reviewer)).map((c) => tail.exec((c.body ?? "").trimEnd())?.[1]).find((code) => reviewFailure(code)) ?? null;
+}
+
 /** How many times the reviewer has sent this PR back (any commit). */
 export function reviewRounds(comments, reviewer) {
   return comments.filter((c) => sameLogin(c.user?.login, reviewer) && /<!-- octopush-review:\w+:changes -->/.test(c.body ?? "")).length;
@@ -532,7 +562,7 @@ export function parseVerdict(text, secrets = [], { dataClass = false } = {}) {
   if (typeof v.body !== "string" || v.body.trim().length < 20 || v.body.length > 20000) return { error: "body must be 20–20000 chars" };
   const s = secrets.map((x) => x.trim()).filter((x) => x.length >= 8);
   const visible = dataClass ? null : visibleAnswer(v);
-  if (s.some((x) => v.body.includes(x) || visible?.userVisibleReason.includes(x))) return { error: "the review contains a secret value — not posted" };
+  if (s.some((x) => v.body.includes(x) || visible?.userVisibleReason.includes(x))) return { error: "the review contains a secret value — not posted", withheld: true };
   // Epiku: the reviewer must also classify the change (DATA_CLASSES); an approval without it can't merge.
   if (dataClass && !DATA_CLASSES.includes(v.data_change)) return { error: `data_change must be one of ${DATA_CLASSES.join(" | ")}` };
   return dataClass ? { verdict: v.verdict, body: v.body, dataClass: v.data_change } : { verdict: v.verdict, body: v.body, ...(visible ?? {}) };
@@ -707,6 +737,29 @@ export function postReview(gh, reviewerGh, ids, n, sha, verdict, body, repo = AP
     }
   }
   return pr;
+}
+
+/**
+ * Say on the PR that the review of `sha` has no verdict and why, once for that
+ * commit however many runs fail on it (#2106). Returns whether it was said now.
+ */
+export function postReviewFailure(gh, reviewerGh, ids, n, sha, code, repo = APP_REPO) {
+  const why = reviewFailure(code);
+  if (!why) throw safeError("unknown review failure code");
+  if (gh.get(`repos/${repo}/pulls/${n}`).head.sha !== sha) return false; // another commit: its own review
+  const comments = gh.list(`repos/${repo}/issues/${n}/comments`);
+  if (verdictFor(comments, sha, ids.reviewer) || reviewFailedFor(comments, sha, ids.reviewer)) return false;
+  assertActingAs(reviewerGh, ids.reviewer, ids);
+  reviewerGh.send("POST", `repos/${repo}/issues/${n}/comments`, {
+    body: `Commit ${sha.slice(0, 7)} has no review: ${why}. The PR stays in the review's queue and later runs try again, without saying so here again; a new commit starts over.\n\n${reviewFailedMarker(sha, code)}`,
+  });
+  return true;
+}
+
+/** `review-failed`, and a verdict that can't be posted: prints a number, a commit and a code, nothing of the PR. */
+function sayReviewFailed(gh, reviewerGh, ids, n, sha, code, repo, name) {
+  const said = postReviewFailure(gh, reviewerGh, ids, n, sha, code, repo);
+  console.log(`::warning title=review::${name} has no review at ${sha.slice(0, 7)} (${code})${said ? ", said on the PR" : ""}`);
 }
 
 /** Approved-on-head builder PRs still open (a merge left for a transient reason). */
@@ -983,9 +1036,14 @@ async function main() {
     if (cmd === "review-json") {
       if (!/^\d+$/.test(a ?? "") || !/^[0-9a-f]{40}$/.test(b ?? "") || !c) throw new Error(`usage: --repo <${tag}> review-json <n> <head-sha> <file>`);
       const v = parseVerdict(readFileSync(c, "utf8"), (process.env.OCTOPUSH_SECRETS ?? "").split("\n"), { dataClass: epiku });
-      if (v.error) { console.error(`not posted ${tag}#${a}: ${v.error}`); return 1; }
+      if (v.error) { console.error(`not posted ${tag}#${a}: ${v.error}`); sayReviewFailed(gh, gh, ids, Number(a), b, v.withheld ? "withheld" : "bad-verdict", repo, `${tag}#${a}`); return 1; }
       postReview(gh, gh, ids, Number(a), b, v.verdict, v.body, repo, v.dataClass ?? null);
       console.log(`posted ${v.verdict} on ${tag}#${a} at ${b.slice(0, 7)}`);
+      return 0;
+    }
+    if (cmd === "review-failed") {
+      if (!/^\d+$/.test(a ?? "") || !/^[0-9a-f]{40}$/.test(b ?? "") || !c) throw new Error(`usage: --repo <${tag}> review-failed <n> <head-sha> <code-file>`);
+      sayReviewFailed(gh, gh, ids, Number(a), b, readFileSync(c, "utf8").trim(), repo, `${tag}#${a}`);
       return 0;
     }
     if (epiku && cmd === "approved") {
@@ -1005,8 +1063,8 @@ async function main() {
       return 1;
     }
     console.error(epiku
-      ? `usage: automerge.mjs --repo ${EPIKU_REPO} queue | review-json <n> <sha> <file> | approved | merge <n> [--dry-run]`
-      : `usage: automerge.mjs --repo ${WEB_REPO} queue | review-json <n> <sha> <file> (website PRs never auto-merge)`);
+      ? `usage: automerge.mjs --repo ${EPIKU_REPO} queue | review-json <n> <sha> <file> | review-failed <n> <sha> <code-file> | approved | merge <n> [--dry-run]`
+      : `usage: automerge.mjs --repo ${WEB_REPO} queue | review-json <n> <sha> <file> | review-failed <n> <sha> <code-file> (website PRs never auto-merge)`);
     return 64;
   }
   const gh = makeGh(); // the builder's default login — used for reads
@@ -1035,10 +1093,15 @@ async function main() {
   if (cmd === "review-json") {
     if (!/^\d+$/.test(a ?? "") || !/^[0-9a-f]{40}$/.test(b ?? "") || !c) throw new Error("usage: review-json <n> <head-sha> <file>");
     const v = parseVerdict(readFileSync(c, "utf8"), (process.env.OCTOPUSH_SECRETS ?? "").split("\n"));
-    if (v.error) { console.error(`not posted #${a}: ${v.error}`); return 1; }
+    if (v.error) { console.error(`not posted #${a}: ${v.error}`); sayReviewFailed(gh, reviewerGh(), ids, Number(a), b, v.withheld ? "withheld" : "bad-verdict", APP_REPO, `#${a}`); return 1; }
     const visible = typeof v.userVisible === "boolean" ? { userVisible: v.userVisible, userVisibleReason: v.userVisibleReason } : null;
     postReview(gh, reviewerGh(), ids, Number(a), b, v.verdict, v.body, APP_REPO, null, visible);
     console.log(`posted ${v.verdict} on #${a} at ${b.slice(0, 7)}`);
+    return 0;
+  }
+  if (cmd === "review-failed") {
+    if (!/^\d+$/.test(a ?? "") || !/^[0-9a-f]{40}$/.test(b ?? "") || !c) throw new Error("usage: review-failed <n> <head-sha> <code-file>");
+    sayReviewFailed(gh, reviewerGh(), ids, Number(a), b, readFileSync(c, "utf8").trim(), APP_REPO, `#${a}`);
     return 0;
   }
   if (cmd === "merge") {
@@ -1053,7 +1116,7 @@ async function main() {
     console.log(`not merged #${a}:\n${r.why.map((w) => `  - ${w}`).join("\n")}`);
     return 1;
   }
-  console.error("usage: automerge.mjs check | queue | approved | queued | review <n> <sha> approve|changes <file> | merge <n>");
+  console.error("usage: automerge.mjs check | queue | approved | queued | review <n> <sha> approve|changes <file> | review-json <n> <sha> <file> | review-failed <n> <sha> <code-file> | merge <n>");
   return 64;
 }
 

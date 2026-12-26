@@ -717,22 +717,22 @@ test("workflows: a used-up usage limit ends the review at once and tells the cha
     const review = (result) => {
       const dir = realpathSync(mkdtempSync(join(tmpdir(), "review-step-")));
       const block = script.replace(/\/tmp\/((?:web-|epiku-)?review)\//g, `${dir}/$1/`);
-      // The real agent.mjs with a `claude` that prints a recorded result; the rest of the step's commands do nothing.
+      // The real `review.mjs run` with a `claude` that prints a recorded result; the rest of the step's commands do nothing.
       cpSync(new URL(".", import.meta.url), join(dir, "routines"), { recursive: true });
       writeFileSync(join(dir, "result"), JSON.stringify(result));
       writeFileSync(join(dir, "claude"), `#!/bin/sh\ncat > /dev/null\necho asked >> "${dir}/asked"\ncat "${dir}/result"\nexit 1\n`, { mode: 0o755 });
-      writeFileSync(join(dir, "node"), `#!/bin/sh\ncase "$1" in */agent.mjs) exec "${process.execPath}" "$@" ;; esac\n`, { mode: 0o755 });
+      writeFileSync(join(dir, "node"), `#!/bin/sh\ncase "$1 $2" in */review.mjs\\ run) exec "${process.execPath}" "$@" ;; esac\n`, { mode: 0o755 });
       for (const x of ["git", "gh", "npm", "tar"]) writeFileSync(join(dir, x), "#!/bin/sh\n", { mode: 0o755 });
       const prs = [12, 34].map((n) => `${n}\t${"a".repeat(40)}${f === "nightly-review.yml" ? `\tTitle\thttps://x/${n}` : ""}\n`).join("");
       for (const q of ["queue.tsv", "ready.tsv"]) writeFileSync(join(dir, q), prs);
       for (const n of [12, 34]) { writeFileSync(join(dir, `prompt-${n}.md`), "x"); mkdirSync(join(dir, f.replace("nightly-", "").replace(".yml", ""), `pr-${n}`), { recursive: true }); }
-      const env = { PATH: `${dir}:${process.env.PATH}`, HOME: dir, RUNNER_TEMP: dir, GITHUB_OUTPUT: join(dir, "out"), CLAUDE_CODE_VERSION: "0", CLAUDE_CODE_OAUTH_TOKEN: "t", GH_TOKEN: "t", GITHUB_REPOSITORY: APP_REPO };
+      const env = { PATH: `${dir}:${process.env.PATH}`, HOME: dir, RUNNER_TEMP: dir, GITHUB_OUTPUT: join(dir, "out"), CLAUDE_CODE_VERSION: "0", CLAUDE_CODE_OAUTH_TOKEN: "t", GH_TOKEN: "t", GITHUB_REPOSITORY: APP_REPO, WEB_REPO, EPIKU_REPO };
       const r = spawnSync("/usr/bin/bash", ["-e", "-c", block], { cwd: dir, encoding: "utf8", env });
-      const o = { status: r.status, asked: readFileSync(join(dir, "asked"), "utf8").split("\n").filter(Boolean).length, out: existsSync(join(dir, "out")) ? readFileSync(join(dir, "out"), "utf8") : "", warned: (r.stdout.match(/^::warning title=Claude usage limit::/gm) ?? []).length };
+      const o = { status: r.status, asked: readFileSync(join(dir, "asked"), "utf8").split("\n").filter(Boolean).length, out: existsSync(join(dir, "out")) ? readFileSync(join(dir, "out"), "utf8") : "", warned: (r.stdout.match(/^::warning title=Claude usage limit::/gm) ?? []).length, failed: [12, 34].filter((n) => existsSync(join(dir, `review-${n}.failed`))).map((n) => readFileSync(join(dir, `review-${n}.failed`), "utf8")) };
       rmSync(dir, { recursive: true, force: true });
       return o;
     };
-    assert.deepEqual(review(said.fiveHour), { status: 0, asked: 1, out: "limit=true\n", warned: 1 }, f);
-    assert.deepEqual(review(said.passing429), { status: 0, asked: 2, out: "", warned: 0 }, `${f}: the next PR still gets its review`);
+    assert.deepEqual(review(said.fiveHour), { status: 0, asked: 1, out: "limit=true\n", warned: 1, failed: [] }, f);
+    assert.deepEqual(review(said.passing429), { status: 0, asked: 4, out: "", warned: 0, failed: ["api-429", "api-429"] }, `${f}: each PR gets its review, tried twice, and what to say on it`);
   }
 });

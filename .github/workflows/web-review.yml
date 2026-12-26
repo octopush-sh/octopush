@@ -147,10 +147,9 @@ jobs:
               for issue in $(printf '%s' "$body" | grep -oiE '(close[sd]?|fix(e[sd])?|resolve[sd]?):? +octopush-sh/octopush#[0-9]+' | grep -oE '[0-9]+$' | head -n 3); do
                 echo; node "$R/read.mjs" issue "$issue"
               done
-              echo; echo '## Diff (main...head)'; echo '```diff'
-              git -C web-main -c core.attributesFile=/dev/null diff --text --no-textconv --no-ext-diff "origin/main...$sha"
-              echo '```'
             } > "$RUNNER_TEMP/prompt-$num.md"
+            # Then the diff, within the prompt's budget: a very large or generated file is a line in it.
+            node "$R/review.mjs" diff "$num" web-main "$sha" "$work" || echo no-diff > "$RUNNER_TEMP/review-$num.failed"
             printf '%s\t%s\n' "$num" "$sha" >> "$RUNNER_TEMP/ready.tsv"
             echo "::endgroup::"
           done < "$RUNNER_TEMP/queue.tsv"
@@ -172,9 +171,8 @@ jobs:
           R="$RUNNER_TEMP/routines"
           while IFS=$'\t' read -r num sha; do
             work="/tmp/web-review/pr-$num"
-            (cd "$work" && node "$R/agent.mjs" reviewer "$RUNNER_TEMP/prompt-$num.md") || echo "reviewer agent failed on web#$num"
-            if [ -f "$work/.agent-out/review.json" ]; then cp "$work/.agent-out/review.json" "$RUNNER_TEMP/review-$num.json"
-            else echo "no verdict for web#$num — it stays in the queue"; fi
+            # Tried twice; leaves review-$num.json, or review-$num.failed with why.
+            (cd "$work" && node "$R/review.mjs" run "$WEB_REPO" "$num") || echo "reviewer agent failed on web#$num"
             # The usage limit is used up (agent.mjs): the other PRs would only meet it too.
             if [ -f "$RUNNER_TEMP/usage-limit" ]; then echo "limit=true" >> "$GITHUB_OUTPUT"; break; fi
           done < "$RUNNER_TEMP/ready.tsv"
@@ -202,7 +200,11 @@ jobs:
           set -uo pipefail
           while IFS=$'\t' read -r num sha; do
             f="$RUNNER_TEMP/review-$num.json"
-            [ -f "$f" ] || continue
+            if [ ! -f "$f" ]; then
+              # Said on the PR, once for this commit: a review that fails must not wait in silence.
+              if [ -f "$RUNNER_TEMP/review-$num.failed" ]; then node "$RUNNER_TEMP/routines/automerge.mjs" --repo "$WEB_REPO" review-failed "$num" "$sha" "$RUNNER_TEMP/review-$num.failed" || true; fi
+              continue
+            fi
             # Refuses if the head moved since the review; validates and scans the file first.
             node "$RUNNER_TEMP/routines/automerge.mjs" --repo "$WEB_REPO" review-json "$num" "$sha" "$f" || true
           done < "$RUNNER_TEMP/ready.tsv"

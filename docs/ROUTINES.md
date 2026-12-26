@@ -393,12 +393,49 @@ before the PR is parked:
   that already contains main gets no round (it would have nothing to merge): it is parked.
 - **Main moved past the fix for a red main.** See below.
 
+What the publish step (`publish-build.mjs`, the same in the three lanes) keeps out of a branch:
+
+- **The builder's leftovers**: caches, test reports and any file whose name starts with
+  `.agent-tmp`. They are never committed, and one an earlier round committed is taken out, if `main`
+  doesn't have it.
+- **Files the builder asks to delete.** It has no tool to delete one, so its result may carry
+  `"delete": ["path"]`: only files that are new in its branch. They leave the commit, not the disk.
+- **A very large new file**: over 200,000 bytes (`VERY_LARGE`), unless it is of a kind the repo keeps
+  (images, fonts, media, test fixtures, lockfiles). Nothing is published. The first time, a comment on
+  the issue or PR says which file and why, and the next round reads it; the second time it is parked.
+
 A missing changeset parks a PR only when the reviewer says users will notice the change: its
 verdict file carries `user_visible: true|false` and a one-line `user_visible_reason`, which the
 posting step shows in the comment and signs next to the verdict, for that commit
 (`<!-- octopush-visible:<sha>:<bool> -->`; agent text can't carry it). Without a usable answer
 (missing, not a boolean, no reason) the old path heuristic decides — non-test code under `src/` or
 `src-tauri/src/` — so a malformed verdict can only make the rule stricter.
+
+### What the reviewer reads
+
+The three review lanes share [`review.mjs`](../scripts/routines/review.mjs) (#2106: a stray 2.4 MB report
+made one PR's prompt too long for the model, on every run, and nobody was told).
+
+- **A budget.** The prompt (the brief, the PR, its issues and the diff) stays under 400,000 bytes
+  (`PROMPT_BUDGET`). Images, fonts, media, lockfiles, minified code and the builder's leftovers, and any
+  file whose own diff is over 200,000 bytes, go in as a line, never their content: name, size, how it
+  changed and why it is out, under **Files left out of the diff**, above the diff. If the rest is still
+  over the budget, the largest go in that way too, until it fits. The section says how many of the PR's
+  files are out, and the briefs tell the reviewer to open each in its copy of the PR before deciding
+  (one its copy doesn't have is marked so). Names are quoted, so one can't add a line. For Epiku the
+  section is outside the diff's fence. If not even the names fit, or git can't make the diff, no agent
+  runs and the review counts as failed.
+- **Two tries.** A run that leaves no verdict that can be read is tried again at once. When both fail,
+  the PR gets **one comment for that commit**, whatever later runs do, with the kind of error alone
+  ("Commit abc1234 has no review: the reviewer failed twice, the last time because the API answered with
+  an error (400)."; the codes are `automerge.mjs` `REVIEW_FAILURES`, signed `<!-- octopush-review-failed:<sha>:<code> -->`), never a
+  word of the transcript. The run's log has a warning with the PR's number, the commit and the code. The
+  PR stays in the queue, and a new commit starts over. A verdict that held a secret value isn't posted,
+  and is said the same way. A [used-up usage limit](#when-the-usage-limit-is-used-up) is no failure of
+  the PR: nothing is said.
+- **In the digest.** App and website PRs with such a comment on their head, and no verdict since, are
+  listed under **The PM decides** ("No review yet: …"). Epiku's aren't: the digest is public and has no
+  token for Epiku, so there it is the comment and the log's warning.
 
 ### When main is red
 
@@ -744,8 +781,10 @@ whenever you like. The digest (`ideas.mjs`, `digestBody` / `waitingItems`) ends 
   this repo, octopush-api and octopush-web, each with its link. With none, it reads "Nothing needs
   you today."
 - **The PM decides** — the rest: issues and PRs parked as `needs-owner` (a builder PR, or an issue,
-  here or in octopush-web), website PRs the web review approved (`merge web#N`), API PRs to
-  merge, and CI runs to re-run by hand ([Runs that never got a runner](#runs-that-never-got-a-runner)).
+  here or in octopush-web), PRs whose review failed twice
+  ([What the reviewer reads](#what-the-reviewer-reads)), website PRs the web review approved
+  (`merge web#N`), API PRs to merge, and CI runs to re-run by hand
+  ([Runs that never got a runner](#runs-that-never-got-a-runner)).
   An item that also carries `owner-decision` is listed under **Needs you** only, and an
   `owner-decision` idea is never numbered in the digest (not among the new ideas, not under
   "Still waiting from earlier digests", never resurfaced), so no `N yes` can answer it.
@@ -966,7 +1005,8 @@ trusted:
   last thing in a reviewer comment.
 - **The reviewer sees the PR without its tricks:** no symlinks, no `CLAUDE.md`/`AGENTS.md`/`.claude`
   from the PR anywhere in the tree (main's are used), and a diff with no textconv or external
-  diff drivers.
+  diff drivers. What the diff leaves out for its size is named above it
+  ([What the reviewer reads](#what-the-reviewer-reads)).
 - **The nightly release runs no agent code:** no credentials persisted in the checkout,
   dependencies installed without scripts, and no clip recording in Actions (it would run the
   frontend next to the token). **It tags only a tree its CI tested:** the release PR merges only
@@ -1242,7 +1282,7 @@ cycle itself keeps the repo active.
 
 Claude usage comes from your subscription's limits (no API billing). Runner minutes are free on
 public repositories — the website lane runs here for that reason, even though it works on the
-private octopush-web. Per run: one build, up to three reviews per lane; one ideas run and one social run (two agents) a day.
+private octopush-web. Per run: one build, up to three reviews per lane (one that fails is tried again once); one ideas run and one social run (two agents) a day.
 
 The chaining caps are deliberate budget limits on that shared Claude subscription, not only a
 guard against a loop: at most **20** chained app builds (`nightly-build`) and **12** chained runs of
