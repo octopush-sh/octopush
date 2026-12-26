@@ -1025,7 +1025,7 @@ mod workspace_tests {
             loop_target_position: None, loop_max_iterations: 0, loop_mode: None,
             loop_iterations: 0, diff_snapshot: None, max_iterations: 25, parents: vec![],
             tools: None, custom_name: None, instructions: None, session_id: None,
-            resume_pending: false, baseline_commit: None, blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![], held_same_files: false,
+            resume_pending: false, baseline_commit: None, blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![], held_same_files: false, resume_feedback: None,
             escalate_model: None, escalate_effort: None, escalated: false,
         };
         let huge = format!(
@@ -1060,7 +1060,7 @@ mod workspace_tests {
             loop_target_position: None, loop_max_iterations: 0, loop_mode: None,
             loop_iterations: 0, diff_snapshot: Some("+line\n".repeat(15_000)), max_iterations: 25,
             parents: vec![], tools: None, custom_name: None, instructions: None,
-            session_id: None, resume_pending: false, baseline_commit: None, blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![], held_same_files: false,
+            session_id: None, resume_pending: false, baseline_commit: None, blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![], held_same_files: false, resume_feedback: None,
             escalate_model: None, escalate_effort: None, escalated: false,
         };
         // 16 stages ≈ 16 × ~96KB capped diffs ≈ >1.5MB serialized before the budget.
@@ -2850,6 +2850,48 @@ mod pty_manager_reattach_tests {
         }
     }
 
+    /// A daemon in a `HOME` of its own. Dropped, even by an assertion that
+    /// fails, it stops the daemon, so no server outlives its test (#2075).
+    struct Daemon {
+        child: std::process::Child,
+        sock: PathBuf,
+        _tmp: TempDir,
+    }
+
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            self.child.kill().ok();
+            self.child.wait().ok();
+        }
+    }
+
+    fn boot() -> Daemon {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().join(".octopush");
+        fs::create_dir_all(&base).unwrap();
+        let child = start_daemon(tmp.path());
+        let d = Daemon { child, sock: base.join("pty-server.sock"), _tmp: tmp };
+        assert!(wait_for_socket(&d.sock, Duration::from_secs(5)), "daemon socket did not appear");
+        d
+    }
+
+    /// A test that fails leaves no daemon running (#2075).
+    #[test]
+    #[serial]
+    fn a_failed_test_leaves_no_daemon_running() {
+        let pid = std::cell::Cell::new(0);
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let d = boot();
+            pid.set(d.child.id());
+            panic!("a forced failure");
+        }));
+        assert!(failed.is_err());
+        let pid = i32::try_from(pid.get()).unwrap();
+        assert!(pid > 0);
+        // SAFETY: signal 0 only checks that the process exists.
+        assert!(unsafe { libc::kill(pid, 0) } != 0, "the daemon outlived its test");
+    }
+
     /// When the daemon already has a running PTY for the requested id,
     /// `list_live_sessions` must report it as running = true — which is the
     /// signal `spawn_or_attach` uses to choose the `Reattached` path.
@@ -2861,16 +2903,8 @@ mod pty_manager_reattach_tests {
     #[test]
     #[serial]
     fn pty_manager_attach_when_daemon_has_session() {
-        let tmp = TempDir::new().unwrap();
-        let home = tmp.path();
-        let sock_path = home.join(".octopush").join("pty-server.sock");
-        fs::create_dir_all(home.join(".octopush")).unwrap();
-
-        let mut daemon = start_daemon(home);
-        assert!(
-            wait_for_socket(&sock_path, Duration::from_secs(5)),
-            "daemon socket did not appear"
-        );
+        let d = boot();
+        let sock_path = &d.sock;
 
         let client = DaemonClient::connect_to(sock_path.to_str().unwrap()).unwrap();
 
@@ -2896,8 +2930,6 @@ mod pty_manager_reattach_tests {
         // accepts it, which is exactly what spawn_or_attach's reattach branch does.
         let rx = pty.client.attach("reattach-test", 0);
         assert!(rx.is_ok(), "attach to running session must succeed");
-
-        daemon.kill().ok();
     }
 
     /// When the daemon has no PTY for the id, `list_live_sessions` returns an
@@ -2906,16 +2938,8 @@ mod pty_manager_reattach_tests {
     #[test]
     #[serial]
     fn pty_manager_spawn_when_daemon_doesnt_have_session() {
-        let tmp = TempDir::new().unwrap();
-        let home = tmp.path();
-        let sock_path = home.join(".octopush").join("pty-server.sock");
-        fs::create_dir_all(home.join(".octopush")).unwrap();
-
-        let mut daemon = start_daemon(home);
-        assert!(
-            wait_for_socket(&sock_path, Duration::from_secs(5)),
-            "daemon socket did not appear"
-        );
+        let d = boot();
+        let sock_path = &d.sock;
 
         let pty = PtyManager::new(
             DaemonClient::connect_to(sock_path.to_str().unwrap()).unwrap(),
@@ -2946,8 +2970,6 @@ mod pty_manager_reattach_tests {
         let found = sessions2.iter().find(|s| s.id == "fresh-id");
         assert!(found.is_some(), "fresh-id must appear after spawn");
         assert!(found.unwrap().running, "fresh-id must be running after spawn");
-
-        daemon.kill().ok();
     }
 }
 
@@ -5479,8 +5501,11 @@ mod run_crud_tests {
         // The reset every loop-back, re-run and escalation goes through clears a note.
         db.set_stage_resume_feedback(&stage, Some("Add an index.")).unwrap();
         assert_eq!(db.get_stage_resume_feedback(&stage).unwrap().as_deref(), Some("Add an index."));
+        // The stage carries it to the app, where a Re-run offers it (#1918).
+        assert_eq!(db.list_run_stages(&run).unwrap()[0].resume_feedback.as_deref(), Some("Add an index."));
         db.reset_run_stage(&stage, None, Some("Drop it.")).unwrap();
         assert_eq!(db.get_stage_resume_feedback(&stage).unwrap(), None);
+        assert_eq!(db.list_run_stages(&run).unwrap()[0].resume_feedback, None);
     }
 
     #[test]
@@ -6974,6 +6999,25 @@ mod orchestrator_tests {
             "reviewer feedback survives — the retry must not run blind",
         );
         assert!(reloaded.escalated);
+    }
+
+    #[test]
+    fn try_escalate_gives_the_strong_tier_the_findings_a_resume_left_out() {
+        // #1918: a review sent the stage back with findings, and a Resume left
+        // them out of its prompt (its session had them), kept on the row. The
+        // resumed attempt fails hard. The escalated attempt starts without
+        // that session: it gets them back, before the row's own feedback.
+        let (db, run) = esc_run(None, Some("strong-m"), None);
+        let id = db.lock().list_run_stages(&run).unwrap()[0].id.clone();
+        db.lock().set_stage_feedback(&id, Some("Add an index.")).unwrap();
+        db.lock().set_stage_resume_feedback(&id, Some("Rename the column.")).unwrap();
+        db.lock().fail_run_stage(&id, "boom").unwrap();
+        let stale = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert!(orch_for(&db).try_escalate(&run, &stale).unwrap());
+        let reloaded = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert!(reloaded.escalated);
+        assert_eq!(reloaded.feedback.as_deref(), Some("Rename the column.\n\nAdd an index."));
+        assert_eq!(db.lock().get_stage_resume_feedback(&id).unwrap(), None, "it is in the prompt now");
     }
 
     #[test]
@@ -14444,8 +14488,9 @@ mod orchestrator_tests {
     }
 
     /// Run `n` (from 0) of the one stage ends the way `step(n)` says: status,
-    /// error, block and the session it reports, and costs `cost(n)`. Records
-    /// every built `StageSpec`.
+    /// error, block and the session it reports, and costs `cost(n)`; a run
+    /// that costs nothing used no tokens either. Records every built
+    /// `StageSpec`.
     struct ScriptedRunner {
         step: fn(usize) -> (StageStatus, Option<String>, Option<BlockedAsk>, Option<&'static str>),
         cost: fn(usize) -> f64,
@@ -14462,6 +14507,8 @@ mod orchestrator_tests {
             let n = self.seen.lock().len();
             self.seen.lock().push(stage.clone());
             let (status, error, blocked, session) = (self.step)(n);
+            let cost = (self.cost)(n);
+            let ran = cost > 0.0;
             Ok(StageOutcome {
                 cli: Default::default(),
                 peer_spend: Vec::new(),
@@ -14471,11 +14518,11 @@ mod orchestrator_tests {
                     payload: None,
                     refs_worktree: false,
                 },
-                input_tokens: 10,
-                output_tokens: 2,
+                input_tokens: if ran { 10 } else { 0 },
+                output_tokens: if ran { 2 } else { 0 },
                 cache_read_tokens: 0,
                 cache_creation_tokens: 0,
-                cost_usd: (self.cost)(n),
+                cost_usd: cost,
                 status,
                 tool_calls: vec![],
                 error,
@@ -14760,9 +14807,10 @@ mod orchestrator_tests {
 
     #[tokio::test]
     async fn a_plain_resume_of_a_refused_stage_keeps_what_the_refused_one_carried() {
-        // #1530: other surfaces offer a plain Resume on this halt. It never
-        // passes the flag, but it loses nothing either: the answers, the
-        // budget baseline and the context reading are the refused resume's.
+        // #1530: no surface offers a plain Resume on this halt, but the
+        // command still takes one. It never passes the flag, and it loses
+        // nothing either: the answers, the budget baseline and the context
+        // reading are the refused resume's.
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (orch, run_id, db) = scripted_cli_run(
             ScriptedRunner {
@@ -14803,6 +14851,104 @@ mod orchestrator_tests {
         assert_eq!(seen[2].feedback, seen[1].feedback);
         assert_eq!(seen[2].resume_prior_cost_usd, 0.25);
         assert_eq!(seen[2].resume_context_tokens, Some(120_000));
+    }
+
+    #[tokio::test]
+    async fn a_resume_after_a_continue_that_never_started_keeps_what_it_carried() {
+        // #1918: Continue on this account fails before its first turn; a
+        // plain Resume follows. That attempt ran nothing, so the Resume
+        // carries what it did: the answers, the budget baseline and the
+        // context reading of the last attempt that ran.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (orch, run_id, db) = scripted_cli_run(
+            ScriptedRunner {
+                step: |n| match n {
+                    0 => (
+                        StageStatus::Done,
+                        None,
+                        Some(BlockedAsk {
+                            summary: "which db?".into(),
+                            questions: vec![BlockedQuestion {
+                                question: "SQLite or Postgres?".into(),
+                                why_blocked: "both fit".into(),
+                                recommended_default: "SQLite".into(),
+                            }],
+                        }),
+                        Some("sess-a"),
+                    ),
+                    1 => (StageStatus::Failed, Some(account_switch_error()), None, None),
+                    2 => (StageStatus::Failed, Some("claude exited with code 1 before its first turn".into()), None, Some("sess-a")),
+                    _ => (StageStatus::Done, None, None, Some("sess-a")),
+                },
+                cost: |n| if n == 0 { 0.25 } else { 0.0 },
+                seen: Arc::clone(&seen),
+            },
+            false,
+        );
+        orch.run_to_pause(&run_id).await.unwrap();
+        let stage = db.lock().list_run_stages(&run_id).unwrap()[0].clone();
+        db.lock().set_run_stage_context(&stage.id, 120_000, Some(200_000)).unwrap();
+        orch.resolve_checkpoint(&run_id, CheckpointAction::AnswerBlocker { answers: vec!["Postgres".into()], source: None })
+            .await
+            .unwrap();
+        orch.resolve_checkpoint(&run_id, CheckpointAction::ContinueOnThisAccount { max_turns_override: None })
+            .await
+            .unwrap();
+        assert_eq!(db.lock().list_run_stages(&run_id).unwrap()[0].status, "failed", "the Continue never started");
+        orch.resolve_checkpoint(&run_id, CheckpointAction::Resume { max_turns_override: None }).await.unwrap();
+        let seen = seen.lock();
+        assert_eq!(seen.len(), 4);
+        assert!(seen[2].allow_account_switch && !seen[3].allow_account_switch);
+        assert_eq!(seen[3].resume_session.as_deref(), Some("sess-a"));
+        assert!(seen[3].feedback.as_deref().is_some_and(|f| f.contains("Postgres")), "{:?}", seen[3].feedback);
+        assert_eq!(seen[3].feedback, seen[2].feedback, "the answers never reached the session");
+        assert_eq!(seen[3].resume_prior_cost_usd, 0.25, "never the failed attempt's 0");
+        assert_eq!(seen[3].resume_context_tokens, Some(120_000), "never its missing reading");
+    }
+
+    #[tokio::test]
+    async fn a_resume_after_a_fresh_attempt_that_never_started_takes_no_older_baseline() {
+        // #1918: what a Resume kept for one session is forgotten when the
+        // stage starts fresh. A fresh attempt that fails before its first
+        // turn on a new session must not hand the old one's baseline and
+        // reading to the Resume that follows.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (orch, run_id, db) = scripted_cli_run(
+            ScriptedRunner {
+                step: |n| match n {
+                    0 => out_of_turns("sess-a"),
+                    1 => (StageStatus::Failed, Some("compile error".into()), None, Some("sess-a")),
+                    2 => (StageStatus::Failed, Some("claude exited with code 1 before its first turn".into()), None, Some("sess-b")),
+                    _ => (StageStatus::Done, None, None, Some("sess-b")),
+                },
+                cost: |n| match n {
+                    0 => 0.25,
+                    1 => 0.1,
+                    2 => 0.0,
+                    _ => 0.01,
+                },
+                seen: Arc::clone(&seen),
+            },
+            false,
+        );
+        orch.run_to_pause(&run_id).await.unwrap();
+        let stage = db.lock().list_run_stages(&run_id).unwrap()[0].clone();
+        db.lock().set_run_stage_context(&stage.id, 120_000, Some(200_000)).unwrap();
+        orch.resolve_checkpoint(&run_id, CheckpointAction::Resume { max_turns_override: None }).await.unwrap();
+        orch.resolve_checkpoint(
+            &run_id,
+            CheckpointAction::Reject { feedback: None, model_override: None, max_turns_override: None },
+        )
+        .await
+        .unwrap();
+        orch.resolve_checkpoint(&run_id, CheckpointAction::Resume { max_turns_override: None }).await.unwrap();
+        let seen = seen.lock();
+        assert_eq!(seen.len(), 4);
+        assert_eq!((seen[1].resume_prior_cost_usd, seen[1].resume_context_tokens), (0.25, Some(120_000)));
+        assert_eq!(seen[2].resume_session, None, "the re-run starts fresh");
+        assert_eq!(seen[3].resume_session.as_deref(), Some("sess-b"));
+        assert_eq!(seen[3].resume_prior_cost_usd, 0.0, "sess-b had spent nothing");
+        assert_eq!(seen[3].resume_context_tokens, None, "nor read any context");
     }
 
     #[tokio::test]
@@ -20774,7 +20920,7 @@ mod ancestry_tests {
             session_id: None,
             resume_pending: false,
             baseline_commit: None,
-            blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![], held_same_files: false,
+            blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![], held_same_files: false, resume_feedback: None,
         }
     }
 
@@ -37084,7 +37230,7 @@ mod sync_contract_tests {
             loop_target_position: None, loop_max_iterations: 0, loop_mode: None,
             loop_iterations: 0, diff_snapshot: None, max_iterations: 25, parents: vec![],
             tools: None, custom_name: None, instructions: None, session_id: None,
-            resume_pending: false, baseline_commit: None, blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![], held_same_files: false,
+            resume_pending: false, baseline_commit: None, blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![], held_same_files: false, resume_feedback: None,
             escalate_model: None, escalate_effort: None, escalated: false,
         }
     }

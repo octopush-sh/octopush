@@ -1684,6 +1684,9 @@ test("epiku human-only paths: VISION.md §2's list and the build/runtime configu
     "lib/identidad.ts", "lib/auth.ts", "lib/api.ts", "LIB/Auth.ts", "scripts/tokens.py",
     "lib/person-tokens.ts", "lib/unknown-route.ts", "lib/github-app.ts", "lib/github-app-settings.ts",
     "app/api/personas/tokens/route.ts", "app/api/personas/tokens/[id]/route.ts", "app/api/[...path]/route.ts",
+    "lib/github-user-access.ts", "lib/github-webhook.ts", "lib/link-authorization.ts", "lib/link-return.ts", "lib/link-creation.ts", "lib/link-changes.ts", "lib/link-request.ts", "lib/link-reconcile.ts",
+    "lib/oauth/secrets.ts", "components/Consent.tsx", "app/api/oauth/token/route.ts", "app/oauth/authorize/page.tsx", "app/github/callback/page.tsx", "app/api/github/webhook/route.ts",
+    "app/api/proyectos/[id]/links/route.ts", "app/api/proyectos/[id]/links/[link]/sync/route.ts",
     "data/plan.json", "data/planes/x.json", "data",
     ".github/workflows/ci.yml", ".github/dependabot.yml",
     "next.config.ts", "next.config.mjs", "next.config.production.js", "vercel.json", ".vercel/project.json", ".npmrc", ".env", ".env.local", "app/.env.production",
@@ -1695,7 +1698,7 @@ test("epiku human-only paths: VISION.md §2's list and the build/runtime configu
   ];
   for (const p of refused) assert.deepEqual(forbiddenPaths([p], EPIKU_REPO), [p], p);
   const allowed = [
-    "lib/almacen.ts", "lib/estado.ts", "lib/store.ts", "lib/apiary.ts", "lib/proxy.ts", "lib/github-source.ts", "lib/github-apps.ts", "lib/unknown-routes.ts",
+    "lib/almacen.ts", "lib/estado.ts", "lib/store.ts", "lib/apiary.ts", "lib/proxy.ts", "lib/github-source.ts", "lib/github-apps.ts", "lib/unknown-routes.ts", "lib/link-sync.ts", "lib/source-link.ts", "components/ConsentNote.tsx", "app/api/proyectos/[id]/route.ts",
     "app/api/historias/route.ts", "app/api/historias/[id]/route.ts", "app/api/personas/route.ts", "tests/person-tokens.test.ts", "app/page.tsx", "components/Tarjeta.tsx",
     "tests/estado.test.ts", "tests/rutas.test.ts", "tests/middleware.test.ts", "scripts/parse-plan.py", "scripts/test_tokens.py", "docs/FEATURES.md", "docs/DATA-SAFETY.md",
     "README.md", "app/database.ts",

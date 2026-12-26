@@ -4571,7 +4571,10 @@ fn run_command_kept(
     }
     command.current_dir(workspace_path);
     let (out, ok) = wait_command_bounded(command, timeout_secs, cancel);
-    (with_read_only_note(out, ok, sandbox_roots), ok)
+    let out = with_read_only_note(out, ok, sandbox_roots);
+    // No launch line names what its sandbox leaves out (#1900).
+    let out = if sandbox_roots.is_some() { crate::orchestrator::sandbox::note_left_out(out, ok) } else { out };
+    (out, ok)
 }
 
 /// Execute a built-in workspace tool. When `sandbox_roots` is `Some`, the
@@ -9718,6 +9721,14 @@ mod tests {
     const SWIFT: Option<&str> = Some("low");
     const STANDARD: Option<&str> = None;
     const DEEP: Option<&str> = Some("max");
+
+    #[test]
+    fn only_a_sandboxed_command_says_what_its_sandbox_leaves_out() {
+        // #1900. No sandbox runs off macOS, so this reads the code.
+        let run = include_str!("chat_engine.rs").split("fn run_command_kept(").nth(1).unwrap();
+        let run = &run[..run.find("\n}\n").unwrap()];
+        assert!(run.contains("if sandbox_roots.is_some() { crate::orchestrator::sandbox::note_left_out(out, ok) } else { out }"));
+    }
 
     #[test]
     fn swift_standard_and_deep_reach_every_director_request_as_effort() {

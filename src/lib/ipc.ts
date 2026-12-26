@@ -578,6 +578,9 @@ export interface RunStage {
   /** An Action stage held before it started, for files that two stages
    *  changed side by side (#1944). */
   heldSameFiles?: boolean;
+  /** The notes a Resume left out of the prompt because the session had them:
+   *  a Re-run starts without the session, so it offers them too (#1918). */
+  resumeFeedback?: string | null;
 }
 export interface RunDetail {
   run: Run | null;
