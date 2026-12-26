@@ -59,6 +59,24 @@ function Rail(props: Partial<React.ComponentProps<typeof WorkspaceRail>> = {}) {
   );
 }
 
+describe("a sketch's line (#1950)", () => {
+  it("carries the mute Sketch label, and no other project does", () => {
+    const [shop, idea] = PROJECTS();
+    render(<Rail projects={[shop, { ...idea, name: "habit-tracker", sketch: true }]} />);
+    const labels = screen.getAllByText("Sketch");
+    expect(labels).toHaveLength(1);
+    expect(labels[0]).toHaveClass("octo-label");
+    expect(labels[0].className).not.toMatch(/brass/);
+    const line = screen.getByRole("button", { name: /habit-tracker.*Sketch/, expanded: true });
+    expect(labels[0].closest("button")).toBe(line);
+    // Folded, it leaves its place to the counts.
+    expect(labels[0]).toHaveClass("opacity-100");
+    fireEvent.click(line);
+    expect(labels[0]).toHaveClass("max-w-0", "opacity-0");
+    expect(labels[0]).toHaveAttribute("aria-hidden", "true");
+  });
+});
+
 describe("the rail's ground and head", () => {
   it("sits on the chrome with a soft hairline toward the canvas", () => {
     const { container } = render(<Rail />);

@@ -33,7 +33,7 @@ The PM approves ideas at its check-ins, and you may too; everything else runs co
 | every 2 h (even hours, :47) | [`nightly-review.yml`](../.github/workflows/nightly-review.yml) | an independent Claude reviewer judges each green agent PR (up to 3) and says whether users will notice it (`user_visible`); `automerge.mjs` re-checks every rule on that exact commit and merges the approved ones (in a separate job; with a merge queue on `main`, puts them in it at that commit — [The merge queue](#the-merge-queue)) (retrying earlier approvals whose merge was skipped for a transient reason or a pause — main red, a release PR open), or parks them as `needs-owner`. Its `chain` job then starts the builder if it has work (a PR sent back, with red CI or a conflict, a PR that left the merge queue twice, an unclaimed `ready` issue) and the review again if a PR is ready that this run didn't look at ([Chaining](#chaining-the-lanes)) |
 | every 2 h (even hours, :07) | [`web-review.yml`](../.github/workflows/web-review.yml) | an independent Claude reviewer judges each green web PR (up to 3) against octopush-web's CLAUDE.md, the truth rule (the app's `FEATURES.md` at its latest **stable** release), the design rules and the human-only areas, and posts the verdict. It never merges: approved web PRs are listed in the digest, for the PM to merge or for your `merge web#N`. Its `chain` job then starts the web builder if it has work (a PR sent back or with red CI, a `ready` issue) and the review again if a PR is ready that this run didn't look at ([Chaining](#chaining-the-lanes)) |
 | 05:13, 17:13 | [`nightly-release.yml`](../.github/workflows/nightly-release.yml) | if `main` moved and CI is green: notes, What's new tips, clips, version bump, release PR, CI, merge (through `main`'s merge queue once it is on), tag → `release.yml` publishes a **beta** |
-| 06:37 | [`ideas.yml`](../.github/workflows/ideas.yml) | a Claude agent researches; at least 5 ranked ideas across app, API and site are filed — app and API ones here (label `area:app\|api`), website ones in octopush-web — and one digest issue here lists them all, then **Needs you** (only what stays yours: the stable promotion and `owner-decision` issues, or "Nothing needs you today.") and **The PM decides** (parked `needs-owner` issues and PRs, website and API PRs to merge) ([Answering the digest](#answering-the-digest)) |
+| 06:37 | [`ideas.yml`](../.github/workflows/ideas.yml) | a Claude agent researches; at least 5 ranked ideas across app, API and site are filed — app and API ones here (label `area:app\|api`), website ones in octopush-web — and one digest issue here lists them all, then **Needs you** (only what stays yours: the stable promotion and `owner-decision` issues, or "Nothing needs you today.") and **The PM decides** (parked `needs-owner` issues and PRs, website and API PRs to merge, macOS CI that nothing will re-run) ([Answering the digest](#answering-the-digest)) |
 | 06:47 | [`social.yml`](../.github/workflows/social.yml) | the community routines for octopush-web's `marketing/` work, two jobs (see [Community routines](#community-routines)): `intel` — a Claude agent researches the market and competitors → issue **Market report YYYY-MM-DD**; then `drafts` (also when `intel` failed) — a Claude agent reads that report and the Reddit threads → issue **Social drafts YYYY-MM-DD** with comment drafts. Both issues land in **octopush-web**, label `social`, filed by the App's bot, which closes its earlier open issue of the same kind when it files the new one. Nothing is posted anywhere: you approve each draft in your PM chat |
 | Mon 06:30 · after each promotion | [`social-owned.yml`](../.github/workflows/social-owned.yml) | posts for Octopush's own X, Bluesky and LinkedIn page accounts (see [Owned posts](#owned-posts)): a Claude agent writes 3–5 posts (1–2 after a promotion) → issue "Owned posts YYYY-MM-DD" in octopush-web and one **draft** per post and channel in Buffer; nothing is published until you tap Add to Queue in Buffer |
 | any time | [`answers.yml`](../.github/workflows/answers.yml) | the moment the digest gets an answer (the PM's at its check-in, or yours), it is applied and confirmed in a reply |
@@ -52,8 +52,9 @@ All six lane workflows (`nightly-build`, `nightly-review`, `web-build`, `web-rev
 the lane's code is fetched. It runs `main`'s scripts and prints numbers only.
 
 - **After a builder run that did a job** (opened a PR, pushed a fix round, or parked the job
-  because the agent stopped: `publish-build.mjs` exited 0). A run with nothing to build, or whose
-  publishing failed or refused the agent's output (a park that exits 1), starts nothing:
+  because the agent stopped: `publish-build.mjs` exited 0). A run with nothing to build, whose
+  publishing failed or refused the agent's output (a park that exits 1), or that the
+  [usage limit](#when-the-usage-limit-is-used-up) cut off, starts nothing:
   - **the app**: it starts the builder again at once if it has work. It doesn't start the review:
     the PR's CI does that the moment it is green (ci.yml `review-next`), and a red one is a fix
     round the next build takes;
@@ -67,10 +68,10 @@ the lane's code is fetched. It runs `main`'s scripts and prints numbers only.
   left the merge queue twice), the "main is red" issue, the oldest unclaimed `ready` issue, and for
   the website an app-repo `area:web` one. Where `next` writes (it opens the "main is red" issue,
   parks a PR out of fix rounds), `check` only reads, and skips the parked one.
-- **After a review run** (any run that wasn't cancelled): the website and Epiku wait, at most 30
-  minutes, while a builder PR's CI is still running (a branch Epiku's merge job just brought up to
-  date with `main`, say); the app doesn't, since an agent branch's green CI starts the review
-  itself. Then it starts the builder if it has work, and the review again if a PR is ready that
+- **After a review run** (any run that wasn't cancelled, or cut off by the usage limit): the
+  website and Epiku wait, at most 30 minutes, while a builder PR's CI is still running (a branch
+  Epiku's merge job just brought up to date with `main`, say); the app doesn't, since an agent
+  branch's green CI starts the review itself. Then it starts the builder if it has work, and the review again if a PR is ready that
   this run didn't look at, at its current head (more than `MAX_PRS` were waiting, or one turned
   green meanwhile). A review run that failed doesn't start another review.
 - **The cycle's pauses** (the app lane). A chain job starts nothing the rules would hold back, and
@@ -309,9 +310,14 @@ person. The step says so with a warning on its own run at each look.
 
 **The cap is 8 attempts per run, in all** (`STARVED_MAX_ATTEMPTS` in `lib.sh`), about two hours.
 Past it the run stays as it is, with a warning on the `rerun-starved` run: re-run its failed jobs by
-hand when GitHub has runners again. GitHub counts attempts on the run itself, so everything that
-re-runs one stops at the same number: this workflow, the step before each build and review, and
-`release-beta.sh`'s waits. GitHub also refuses a second re-run while the first is queued or running,
+hand when GitHub has runners again. The next digest lists it under **The PM decides**, with its
+link: on an open PR, `main`'s head or the newest release run, a run without a verdict that spent its
+8 attempts, or that starved and nobody touched for over 3 hours (one left for a person, say). A run
+that is still to be re-run, or whose commit has a verdict from another run, isn't listed, and what
+GitHub didn't answer is named (`ideas.mjs` `stuckCi`, with `actions: read`).
+
+GitHub counts attempts on the run itself, so everything that re-runs one stops at the same number:
+this workflow, the step before each build and review, and `release-beta.sh`'s waits. GitHub also refuses a second re-run while the first is queued or running,
 and all three take that refusal as done.
 
 **What the release waits for.** `release-beta.sh` waits for the release PR's CI and, when a release's
@@ -323,7 +329,8 @@ one attempt of one run at a time, so a re-run that lands while they look is neve
 CI on a merge is only the run started for it: an earlier night's on the same `release-check/…`
 branch, which GitHub still lists first for a few seconds, is ignored. When the earlier runs can't be
 read, after three tries, the release goes on without that: it is still tagged only on a green run of
-that exact commit, and an earlier run that spent its attempts only means no verdict that night.
+that exact commit, an earlier red one gives the version up, as a red run of that commit always does,
+and an earlier one that spent its attempts only means no verdict that night.
 When GitHub can't be read, or its list of jobs doesn't say yet why the run failed, they look again,
 and stop without a release if that is still so at the end.
 
@@ -737,8 +744,9 @@ whenever you like. The digest (`ideas.mjs`, `digestBody` / `waitingItems`) ends 
   this repo, octopush-api and octopush-web, each with its link. With none, it reads "Nothing needs
   you today."
 - **The PM decides** — the rest: issues and PRs parked as `needs-owner` (a builder PR, or an issue,
-  here or in octopush-web), website PRs the web review approved (`merge web#N`) and API PRs to
-  merge. An item that also carries `owner-decision` is listed under **Needs you** only, and an
+  here or in octopush-web), website PRs the web review approved (`merge web#N`), API PRs to
+  merge, and CI runs to re-run by hand ([Runs that never got a runner](#runs-that-never-got-a-runner)).
+  An item that also carries `owner-decision` is listed under **Needs you** only, and an
   `owner-decision` idea is never numbered in the digest (not among the new ideas, not under
   "Still waiting from earlier digests", never resurfaced), so no `N yes` can answer it.
 
@@ -982,6 +990,20 @@ trusted:
   a killed run and pauses nothing). With the merge queue on, "merge" means putting the PR in the
   queue at that commit, with the App's token ([The merge queue](#the-merge-queue)). Merges reach
   the **beta** channel only; stable needs your approval.
+- **The PM reviews some PRs itself.** Agents may change the ship-nothing barrier, the sandbox, the
+  secret guard, the Talk guard, credentials, repo hooks and the stored schema, but the lane never
+  merges such a PR, whatever its review said: `automerge.mjs` labels it `needs-owner`, with the
+  reason "the PM reviews this one" and the area, and the PM merges it. The paths are `PM_REVIEW`,
+  next to `HUMAN_ONLY`. Three files change too often to hold whole, so only some of their lines
+  count (`PM_REVIEW_LINES`):
+  - `db.rs`: `migrate` and the functions it calls, the ones that open the database or say where it
+    is, and any SQL that makes, alters or drops a table, a column or an index;
+  - `chat_engine.rs`: Talk's command check, from `dangerous_command` to the end of `danger_regexes`;
+  - `cli_runner.rs`: what a stage does with Claude Code's own sandbox (`turn_off_inner_sandbox`,
+    `inner_sandbox_on`, `open_workspace_ports`).
+
+  A test fails when a listed path is gone or one of those functions is renamed, and a PR whose head
+  lacks one is held. When one of the three files can't be read, the merge waits for the next run.
 - **Identities:** your account (`OCTOPUSH_OWNER_LOGIN`) is the only one whose answers count; the
   workflows act as `github-actions[bot]` (this repo) and the "Octopush Cycle" App's bot
   (octopush-web) and can never act as you. In this repo the App's token does one thing: put a PR
@@ -1089,9 +1111,9 @@ or Git → preview branch settings), or remove `KV_REST_API_URL`, `KV_REST_API_T
     with `OCTOPUSH_QUIET_ERRORS` every script reports a failure as an HTTP or exit status, never
     a command line, a stderr or the snippet a JSON error quotes; the dependency install and the
     sandbox setup log stay on the runner.
-  - From the agents: the exit code, and denied tool calls by tool name — only names from a fixed
-    list, since the model chooses the name. Prompts, diffs, reviews and transcripts stay in the
-    runner's temp dir; nothing is uploaded as an artifact or written to the run summary.
+  - From the agents: the exit code, denied tool calls by tool name (only names from a fixed
+    list, since the model chooses the name), and when a used-up usage limit resets. Prompts,
+    diffs, reviews and transcripts stay in the runner's temp dir; nothing is uploaded as an artifact or written to the run summary.
   - Epiku is not in `ALL_REPOS`: the digest, the answers, the weekly report and the audits never
     read it. Parked Epiku PRs reach you through GitHub's notifications for that repo
     (`needs-owner`), not through the digest.
@@ -1221,6 +1243,26 @@ each other lane workflow (`nightly-review`, `web-build`, `web-review`, `epiku-bu
 `epiku-review`) per UTC day, plus the crons. The only runs past them are those ci.yml starts
 (`review-next`, `main-red`) and main's fix ([Chaining the lanes](#chaining-the-lanes)). The
 builder's cap is 20 because on 2026-12-03 the old unguarded loop started it 20 times.
+
+### When the usage limit is used up
+
+Every agent runs on that one subscription. When its limit is used up, Claude Code says so in the
+result it prints (`"api_error": "usage_limit_reached"`), and only that counts (`agent.mjs`
+`usageLimit`): a crash, a sign-in that expired, an overloaded API or a passing 429 is a failed
+agent, and a failed builder's job is parked, as before. In every lane the run then ends with one
+warning on its summary, which says when the limit resets, and nothing is parked:
+
+- **The builds** (app, website, Epiku): the issue or PR keeps its labels, gets no comment, and the
+  claim is released. If the agent had already written its result, that is published as usual. Either
+  way the run is red, so its `chain` job starts nothing.
+- **The reviews**: the PR in hand gets no verdict, the ones behind it aren't tried, and the `chain`
+  job starts nothing. PRs approved before still merge: that takes no agent.
+- **The ideas digest, the social routines and the design review**: nothing is filed, and the run is
+  red. **Run workflow** once the limit has reset.
+
+The crons try again by themselves. The recorded results are in
+`scripts/routines/agent-results.fixtures.json`; when `CLAUDE_CODE_VERSION` changes, check that the
+new version still prints that field, or used-up limits park issues again.
 
 ---
 

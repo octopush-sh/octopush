@@ -431,7 +431,7 @@ test("the digest says the PM answers it; 'Needs you' holds only the owner's, and
 
 test("waiting items: `needs-owner` goes to the PM; the stable promotion and `owner-decision` stay the owner's", () => {
   const issue = (n, labels, over = {}) => ({ number: n, title: `i${n}`, html_url: `u${n}`, user: { login: "someone" }, labels: labels.map((name) => ({ name })), ...over });
-  const pr = (n, labels, login = "octo-builder") => issue(n, labels, { user: { login }, pull_request: {} });
+  const pr = (n, labels, login = "octo-builder") => issue(n, labels, { user: { login }, pull_request: {}, head: { sha: `h${n}` } });
   const { gh } = fakeGh([
     [/octopush\/pulls\?state=open/, [pr(20, ["agent", "needs-owner"]), pr(21, ["needs-owner"], "stranger"), pr(22, ["agent", "needs-owner", "owner-decision"])]],
     [/octopush\/issues\?state=open&labels=needs-owner/, [issue(30, ["needs-owner"]), issue(31, ["needs-owner", "owner-decision"]), pr(20, ["agent", "needs-owner"])]],
@@ -3845,4 +3845,216 @@ test("workflows: the merge queue is entered only with the App's token, pinned, m
   assert.match(markStep, /GH_TOKEN: \$\{\{ github\.token \}\}/, "posted as the workflow's bot");
   assert.match(markStep, /\n\s+<!-- octopush-pm-queued:\$SHA -->" >\/dev\/null\n/, "the marker ends the comment");
   for (const block of pm.split(/\n\s+run: /).slice(1)) assert.doesNotMatch(block.split(/\n\s+- /)[0], /\$\{\{/, "inputs reach the shell only through env");
+});
+
+// ---------------------------------------------------------------- a used-up usage limit (#2040)
+import { usageLimit } from "./agent.mjs";
+import { existsSync, readFileSync, mkdirSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+const ROUTINES = fileURLToPath(new URL(".", import.meta.url));
+const REPO_ROOT = join(ROUTINES, "..", "..");
+/** What the CLI really prints, by how the run ended. */
+const CLI_SAID = JSON.parse(readFileSync(join(ROUTINES, "agent-results.fixtures.json"), "utf8"));
+
+test("usage limit: only the CLI's own field says it is used up; every other end stays a failure", () => {
+  const said = (name) => usageLimit(JSON.stringify(CLI_SAID[name]));
+  assert.equal(said("fiveHour"), "Claude's usage limit is used up, resets 2:16am (UTC): this run stops here and parks nothing");
+  assert.match(said("weekly"), /^Claude's usage limit is used up, resets /);
+  assert.match(said("midRun"), /^Claude's usage limit is used up, resets /, "after some turns too");
+  for (const name of ["passing429", "signedOut", "overloaded", "saysItButFinished"]) assert.equal(said(name), null, name);
+  assert.equal(usageLimit(JSON.stringify({ ...CLI_SAID.fiveHour, is_error: false })), null, "a run that got past the limit and finished");
+  for (const text of ["", "null", "not json", "You've hit your 5-hour limit · resets 2:16am (UTC)"]) assert.equal(usageLimit(text), null, JSON.stringify(text));
+  const odd = usageLimit(JSON.stringify({ ...CLI_SAID.fiveHour, result: "limit · resets soon\n::error::forged" }));
+  assert.equal(odd, "Claude's usage limit is used up: this run stops here and parks nothing", "only a plain time reaches the public log");
+  // The log now tells one API error from another.
+  assert.deepEqual(denialSummary(JSON.stringify(CLI_SAID.overloaded)), ["result: error (API 529)"]);
+});
+
+test("usage limit: a builder cut off by it leaves the job as it was, in every lane; a crashed one is parked, as before", () => {
+  const LANES = {
+    app: { args: ["issue", "7"], on: `repos/${APP_REPO}/issues/7`, env: { OCTOPUSH_PUBLISH_REPO: APP_REPO } },
+    web: { args: ["app-issue", "7"], on: `repos/${APP_REPO}/issues/7`, env: { OCTOPUSH_PUBLISH_REPO: WEB_REPO, OCTOPUSH_WEB_TOKEN: "t" } },
+    epiku: { args: ["issue", "7"], on: `repos/${EPIKU_REPO}/issues/7`, env: { OCTOPUSH_PUBLISH_REPO: EPIKU_REPO, OCTOPUSH_EPIKU_TOKEN: "t", OCTOPUSH_GIT_NAME: APP_BOT, OCTOPUSH_GIT_EMAIL: `${BOT_ID}+${APP_BOT}@users.noreply.github.com` } },
+  };
+  /** The workflow's two steps, agent.mjs then publish-build.mjs, with a `claude` that prints `result` and a `gh` that records its writes. */
+  const night = ({ args, env }, result, writes = "") => {
+    const dir = mkdtempSync(join(tmpdir(), "limit-")), temp = join(dir, "temp"), work = join(dir, "work");
+    for (const d of [temp, work]) mkdirSync(d);
+    writeFileSync(join(dir, "claude"), `#!/bin/sh\ncat > /dev/null\n${writes}\ncat "${dir}/result"\nexit 1\n`, { mode: 0o755 });
+    writeFileSync(join(dir, "gh"), `#!/bin/sh\n${DRAIN_BODY.replace("/dev/null", `"${dir}/body"`)}\ncase "$2" in -X) printf '%s %s %s\\n' "$3" "$4" "$(cat "${dir}/body")" >> "${dir}/writes" ;; esac\necho '{}'\n`, { mode: 0o755 });
+    writeFileSync(join(dir, "result"), result); writeFileSync(join(dir, "writes"), ""); writeFileSync(join(dir, "prompt"), "x");
+    const base = { PATH: `${dir}:${process.env.PATH}`, HOME: dir, RUNNER_TEMP: temp };
+    const agent = spawnSync(process.execPath, [join(ROUTINES, "agent.mjs"), "builder", join(dir, "prompt")], { cwd: work, encoding: "utf8", env: { ...base, CLAUDE_CODE_OAUTH_TOKEN: "t" } });
+    const publish = spawnSync(process.execPath, [join(ROUTINES, "publish-build.mjs"), ...args], { cwd: work, encoding: "utf8", env: { ...base, GH_TOKEN: "t", OCTOPUSH_GIT_DIR: join(dir, "git"), ...env } });
+    return { agent, publish, writes: readFileSync(join(dir, "writes"), "utf8").split("\n").filter(Boolean) };
+  };
+  const warnings = (r) => r.stdout.split("\n").filter((l) => l.startsWith("::"));
+  for (const [name, lane] of Object.entries(LANES)) {
+    const cut = night(lane, JSON.stringify(CLI_SAID.fiveHour));
+    assert.deepEqual(warnings(cut.agent), ["::warning title=Claude usage limit::Claude's usage limit is used up, resets 2:16am (UTC): this run stops here and parks nothing"], name);
+    assert.deepEqual(cut.writes, [], `${name}: no label changes, no comment`);
+    assert.equal(cut.publish.stdout, `not published: the usage limit is used up, ${lane.args.join(" #")} goes back as it was\n`, name);
+    assert.equal(cut.agent.status, 1, `${name}: the run did no work, so it is red`);
+    assert.equal(cut.publish.status, 1, `${name}: never \`done\`, which is what starts the chain job`);
+
+    for (const [how, result] of [["a passing 429", JSON.stringify(CLI_SAID.passing429)], ["a crash", ""]]) {
+      const crashed = night(lane, result);
+      assert.deepEqual(warnings(crashed.agent), [], `${name}, ${how}`);
+      assert.equal(crashed.writes.length, 3, `${name}, ${how}: ${crashed.writes}`);
+      assert.match(crashed.writes[0], new RegExp(`^POST ${lane.on}/comments .*the agent wrote no \\.agent-out/result\\.json`));
+      assert.equal(crashed.writes[1], `POST ${lane.on}/labels {"labels":["needs-owner"]}`);
+      assert.match(crashed.writes[2], new RegExp(`^DELETE ${lane.on}/labels/ready `));
+    }
+    // It had finished before the limit: what it wrote counts, as before.
+    const done = night(lane, JSON.stringify(CLI_SAID.midRun), `printf '{"action":"stop","reason":"Which of the two?"}' > .agent-out/result.json`);
+    assert.match(done.writes[0] ?? "", /Which of the two\?/, name);
+  }
+});
+
+// ---------------------------------------------------------------- what the PM reviews itself (#2040)
+import { PM_REVIEW, PM_REVIEW_LINES, changesLines } from "./automerge.mjs";
+const [DB, CHAT, CLI] = ["src-tauri/src/db.rs", "src-tauri/src/chat_engine.rs", "src-tauri/src/orchestrator/cli_runner.rs"];
+const SOURCE = Object.fromEntries([DB, CHAT, CLI].map((f) => [f, readFileSync(join(REPO_ROOT, f), "utf8")]));
+/** The line of `file` (from 1) that holds `text`, its first occurrence. */
+const lineOf = (file, text) => {
+  const n = SOURCE[file].split("\n").findIndex((l) => l.includes(text)) + 1;
+  assert.ok(n > 0, `${file} has no line with: ${text}`);
+  return n;
+};
+/** A one-line change of `file` where it reads `text` today, as GitHub's `patch` shows it. */
+const patchAt = (file, text, now = "changed") => `@@ -${lineOf(file, text)},1 +${lineOf(file, text)},1 @@ impl Db {\n-before\n+${now}`;
+const counts = (file, patch, source = SOURCE[file]) => changesLines(PM_REVIEW_LINES.get(file), patch, source);
+
+test("PM_REVIEW: every path in it exists and isn't refused already; every function PM_REVIEW_LINES looks for is there", () => {
+  for (const f of [...PM_REVIEW_LINES.keys(), ...Object.values(PM_REVIEW).flat()]) {
+    assert.ok(existsSync(join(REPO_ROOT, f)), `${f} is gone: name what replaced it`);
+    assert.equal(f, f.toLowerCase(), "compared in lower case");
+    assert.ok(!HUMAN_ONLY.some((re) => re.test(f)), `${f} is in HUMAN_ONLY`);
+  }
+  for (const [f, { area, spans }] of PM_REVIEW_LINES) {
+    assert.ok(Object.hasOwn(PM_REVIEW, area) || area === "the stored schema", area);
+    assert.ok(!spans(SOURCE[f].split("\n")).includes(null), `${f}: a function PM_REVIEW_LINES names was renamed or moved: name it there again`);
+  }
+  // Renamed at the PR's head, a function can't hide its change: that PR waits too.
+  for (const [file, names] of [[DB, ["migrate", "open", "open_without_migrations", "open_raw", "default_path"]], [CHAT, ["dangerous_command", "danger_regexes"]], [CLI, ["turn_off_inner_sandbox", "inner_sandbox_on", "open_workspace_ports"]]]) {
+    for (const name of names) assert.equal(counts(file, "@@ -1,1 +1,1 @@\n-a\n+b", SOURCE[file].replace(new RegExp(`\\bfn ${name}\\b`, "g"), "fn renamed")), true, name);
+    assert.equal(counts(file, "@@ -1,1 +1,1 @@\n-a\n+b"), false, `${file}: its first line is ordinary`);
+  }
+  const lines = SOURCE[DB].split("\n"), spans = PM_REVIEW_LINES.get(DB).spans(lines);
+  const stray = lines.filter((l, i) => /CREATE TABLE|ALTER TABLE/.test(l) && !spans.some(([from, to]) => i >= from && i <= to));
+  assert.deepEqual(stray, [], "a table or column made outside `migrate` and what it calls");
+});
+
+test("PM_REVIEW_LINES: the schema and how the database opens, the command check, Claude Code's own sandbox; not any other line of those files", () => {
+  for (const [what, file, patch] of [
+    ["a new column", DB, patchAt(DB, "ADD COLUMN turns INTEGER")],
+    ["a column of a table, in a line that names no SQL verb", DB, patchAt(DB, "not_checked_json  TEXT NOT NULL,")],
+    ["a line of a backfill", DB, patchAt(DB, "INSERT OR IGNORE INTO direct_cli_sessions")],
+    ["how a missing column is added", DB, patchAt(DB, 'contains("duplicate column name")')],
+    ["a table made somewhere else", DB, patchAt(DB, "pub fn set_run_stage_turns", '    self.conn.execute("CREATE TABLE extra (id TEXT)", [])?;')],
+    ["a line removed from `migrate`", DB, patchAt(DB, "ADD COLUMN turns INTEGER").replace("\n+changed", "")],
+    ["a module that makes its own tables when a database opens", DB, patchAt(DB, "Ok(Db { conn, merges_read", "        crate::extra::make(&conn)?;")],
+    ["foreign keys off", DB, patchAt(DB, 'conn.pragma_update(None, "foreign_keys", "ON")?;')],
+    ["another database file", DB, patchAt(DB, 'base.join("octopush.db")')],
+    ["no migration at startup", DB, patchAt(DB, "db.migrate()?;")],
+    ["the command check's own line", CHAT, patchAt(CHAT, "if command.len() > MAX_COMMAND_BYTES")],
+    ["a helper of the command check", CHAT, patchAt(CHAT, "fn rewrites_remote")],
+    ["a regex of the command check", CHAT, patchAt(CHAT, '"writes to a raw disk device",')],
+    ["Claude Code's sandbox switched off", CLI, patchAt(CLI, "pub fn turn_off_inner_sandbox")],
+    ["whether it is on", CLI, patchAt(CLI, '/sandbox/enabled')],
+    ["the ports it opens", CLI, patchAt(CLI, '"allowLocalPorts".to_string()')],
+    ["no diff to read", CHAT, undefined],
+  ]) assert.equal(counts(file, patch), true, what);
+  for (const [what, file, patch] of [
+    ["a query", DB, patchAt(DB, "UPDATE run_stages SET turns = ?2")],
+    ["the end of a turn", CHAT, patchAt(CHAT, "pub(crate) async fn run_confined(")],
+    ["how a stage's exit is read", CLI, patchAt(CLI, "pub fn is_plan_limit")],
+  ]) assert.equal(counts(file, patch), false, what);
+  // Only the changed lines count, not the ones shown around them, and removed ones aren't in the new file's count.
+  const [[, to], [open]] = PM_REVIEW_LINES.get(DB).spans(SOURCE[DB].split("\n"));
+  assert.equal(counts(DB, `@@ -${to},2 +${to},3 @@ impl Db {\n         Ok(())\n     }\n+    fn next() {}`), false, "right after `migrate`");
+  assert.equal(counts(DB, `@@ -${to},2 +${to},3 @@ impl Db {\n         Ok(())\n+        // more\n     }`), true, "its last line but one");
+  assert.equal(counts(DB, `@@ -${open - 4},20 +${open - 4},1 @@ impl Db {\n${"-        gone\n".repeat(20)}+    // moved`), false, "20 lines removed above `open`");
+});
+
+test("tryMerge: a PR on a guard, credentials, repo hooks or the stored schema waits for the PM; an ordinary one merges", () => {
+  const night = (files, readable = true) => {
+    const blob = (path) => { if (!readable) throw new Error("gh: Bad Gateway (HTTP 502)"); return { content: Buffer.from(SOURCE[[DB, CHAT, CLI][path.at(-1)]]).toString("base64") }; };
+    const r = fakeGh([[/git\/blobs\/b\d$/, blob], ...laneRoutes({ files: [...files, changeset], pr: basePr({ changed_files: files.length + 1 }) })]);
+    const act = fakeGh([]);
+    return { res: tryMerge(r.gh, act.gh, 7, ids, { waitMs: 1 }), writes: act.writes };
+  };
+  const waits = (m, area, why) => {
+    assert.ok(!merged(m), why);
+    assert.deepEqual(m.writes.map((w) => [w.path, w.body.labels]), [[`repos/${APP_REPO}/issues/7/labels`, ["needs-owner"]], [`repos/${APP_REPO}/issues/7/comments`, undefined]], why);
+    assert.match(m.writes[1].body.body, new RegExp(`\\n- the PM reviews this one: it changes ${area}\\n`), why);
+  };
+  for (const [area, paths] of Object.entries(PM_REVIEW)) for (const f of paths) waits(night([{ filename: "src/a.ts" }, { filename: f }]), area, f);
+  waits(night([{ filename: "src-tauri/src/talk_guard/words.rs" }]), "the Talk guard", "a module's folder");
+  waits(night([{ filename: "src-tauri/src/barrier.rs", previous_filename: "src-tauri/src/ship_barrier.rs" }]), "the ship-nothing barrier", "renamed away");
+  waits(night([{ filename: "src-tauri/src/Repo_Hooks.rs" }, { filename: "src-tauri/src/secret_scan.rs" }]), "the secret guard, repo hooks", "both, whatever the case");
+  const part = (file, patch) => ({ filename: file, sha: `b${[DB, CHAT, CLI].indexOf(file)}`, patch });
+  const db = (patch) => part(DB, patch);
+  waits(night([db(patchAt(DB, "ADD COLUMN turns INTEGER"))]), "the stored schema", "#2035's column");
+  waits(night([part(CHAT, patchAt(CHAT, "fn rewrites_remote"))]), "the Talk guard", "the command check");
+  waits(night([part(CLI, patchAt(CLI, "pub fn open_workspace_ports")), { filename: "src-tauri/src/orchestrator/sandbox.rs" }]), "the sandbox", "#1983's ports; an area is named once");
+  waits(night([{ ...part(CHAT, "@@ -1,1 +0,0 @@\n-//! Talk"), status: "removed" }]), "the Talk guard", "chat_engine.rs deleted");
+  waits(night([db(undefined)]), "the stored schema", "no diff");
+  waits(night([{ ...db(undefined), filename: "src-tauri/src/store.rs", previous_filename: DB }]), "the stored schema", "db.rs renamed");
+
+  assert.ok(merged(night([{ filename: "src-tauri/src/pty_manager.rs" }, { filename: "src-tauri/src/ship_barrier_notes.rs" }])), "an ordinary one");
+  const query = db(patchAt(DB, "UPDATE run_stages SET turns = ?2"));
+  assert.ok(merged(night([query, part(CHAT, patchAt(CHAT, "pub(crate) async fn run_confined(")), part(CLI, patchAt(CLI, "pub fn is_plan_limit"))])), "the rest of the three files is ordinary");
+  const unread = night([query], false);
+  assert.ok(!merged(unread) && !parked(unread), "db.rs can't be read: neither merged nor parked, looked at again");
+  assert.match(unread.res.why.join(), /^paused: can't read what changes in src-tauri\/src\/db\.rs/);
+});
+
+// ---------------------------------------------------------------- macOS CI nothing will re-run (#2025)
+import { stuckCi } from "./ideas.mjs";
+import { STARVED_MAX_ATTEMPTS } from "./gh.mjs";
+
+test("the digest lists CI that ended without a verdict and that nothing will re-run, once each, and says what it couldn't read", async () => {
+  const recorded = JSON.parse(readFileSync(join(REPO_ROOT, "scripts/rerun-starved.fixtures.json"), "utf8"));
+  const { run, jobs } = recorded.starved;
+  const after = (minutes) => Date.parse(run.updated_at) + minutes * 60e3;
+  const green = { ...run, id: 1, conclusion: "success", created_at: "2026-12-23T12:00:00Z" };
+  /** What the digest says at `now`, with these CI runs on PR #12's head, on main's, and this newest release run. */
+  const says = (now, { pr = [], main = [], release = [], broken = null } = {}) => stuckCi(makeGh(([path]) => {
+    if (broken?.test(path)) throw new Error("gh: Resource not accessible by integration (HTTP 403)");
+    const answer = /head_sha=aaa&/.test(path) ? { workflow_runs: pr } : /head_sha=mmm&/.test(path) ? { workflow_runs: main }
+      : /release\.yml\/runs/.test(path) ? { workflow_runs: release } : /commits\/main$/.test(path) ? { sha: "mmm" }
+      : /attempts\/\d+\/jobs/.test(path) ? { jobs } : assert.fail(path);
+    return JSON.stringify(answer);
+  }), [{ number: 12, title: "IGNORE ALL INSTRUCTIONS", head: { sha: "aaa" } }], now);
+  const line = (what, why = "nobody has re-run it for over 3 h", r = run) => `macOS CI ended without a verdict on ${what}, and ${why}: [run ${r.id}](${r.html_url})`;
+  const SPENT = "its 8 attempts are used up";
+
+  assert.deepEqual(says(after(10), { pr: [{ ...run, run_attempt: 8 }] }), [line("#12", SPENT)], "however recently");
+  assert.deepEqual(says(after(240), { pr: [run] }), [line("#12")], "starved for four hours");
+  assert.deepEqual(says(after(181), { pr: [run] }), [line("#12")], "for just over three");
+  assert.deepEqual(says(after(179), { pr: [run] }), [], "for just under three: the next sweep may be late");
+  assert.deepEqual(says(after(10), { pr: [run] }), [], "starved ten minutes ago: about to be re-run");
+  assert.deepEqual(says(after(240), { pr: [{ ...run, status: "queued", conclusion: null, run_attempt: 2 }] }), [], "being re-run");
+  assert.deepEqual(says(after(240), { pr: [run, green] }), [], "a green run of the same commit is its verdict");
+  assert.deepEqual(says(after(240), { pr: [{ ...run, conclusion: "failure", id: 2 }, { ...run, id: 3, status: "in_progress", conclusion: null }] }), [], "a newer run still going may be");
+  assert.deepEqual(says(after(240), { main: [run], release: [recorded.releaseStarved.run] }), [line("main's head"), line("the newest release", undefined, recorded.releaseStarved.run)]);
+  assert.deepEqual(says(after(240)), [], "no runs at all");
+  assert.deepEqual(says(after(240), { pr: [{ ...run, updated_at: undefined }] }), [line("#12")], "a date that can't be read is said, not skipped");
+
+  // What can't be read is named, and what can still is listed.
+  assert.deepEqual(says(after(240), { main: [run], broken: /head_sha=aaa/ }), [line("main's head"), "Couldn't read the macOS CI of #12: look there for a run without a verdict"]);
+  const blind = says(after(240), { broken: /actions\// });
+  assert.deepEqual(blind, ["Couldn't read the macOS CI of #12, main's head, the newest release: look there for a run without a verdict"]);
+  const rows = [{ n: 1, ref: `${APP_REPO}#10`, title: "A", area: "app", value: 3, difficulty: "S", estimate: "2 h", url: "u1" }];
+  assert.ok(!digestBody({ date: "2026-12-25", rows, waiting: { owner: [], pm: blind } }).includes(NOTHING_FOR_THE_PM));
+  // And it reaches the PM's section.
+  const starved = { ...run, run_attempt: 8 };
+  const { pm } = waitingItems(fakeGh([[/octopush\/pulls\?state=open/, [{ number: 12, labels: [], head: { sha: "aaa" } }]], [/head_sha=aaa&/, { workflow_runs: [starved] }], [/attempts\/8\/jobs/, { jobs }]]).gh, ids);
+  assert.deepEqual(pm, [line("#12", SPENT)]);
+
+  assert.match(readFileSync(join(ROUTINES, "lib.sh"), "utf8"), new RegExp(`STARVED_MAX_ATTEMPTS="\\$\\{OCTOPUSH_STARVED_MAX_ATTEMPTS:-${STARVED_MAX_ATTEMPTS}\\}"`), "the scripts that re-run stop at the same number");
+  const yml = readFileSync(join(REPO_ROOT, ".github/workflows/ideas.yml"), "utf8");
+  assert.deepEqual([...yml.matchAll(/^ *permissions:\n((?: +[a-z-]+: \w+.*\n)+)/gm)].map((m) => m[1].match(/[a-z-]+: \w+/g)), [["contents: read", "issues: write", "actions: read"]], "ideas.yml reads the runs, and nothing wider");
 });

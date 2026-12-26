@@ -6,6 +6,10 @@ import { DIALOG_ACTIONS, DIALOG_SHEET, DIALOG_TEXT, DIALOG_TITLE, FIELD, FIELD_L
 interface Props {
   title: string;
   body: string;
+  /** What else it does, a line each under the body. */
+  details?: string[];
+  /** Why it can't be confirmed yet: what it does is still being read. */
+  notYet?: string | null;
   destructiveLabel: string;
   cancelLabel?: string;
   /** Optional third action rendered between Cancel and the confirm,
@@ -20,6 +24,8 @@ interface Props {
 export function ConfirmDialog({
   title,
   body,
+  details = [],
+  notYet = null,
   destructiveLabel,
   cancelLabel = "Cancel",
   secondaryLabel,
@@ -29,7 +35,8 @@ export function ConfirmDialog({
   onCancel,
 }: Props) {
   const [inputValue, setInputValue] = useState("");
-  const isConfirmDisabled = requireInput ? inputValue !== requireInput : false;
+  const off = requireInput && inputValue !== requireInput ? `Type "${requireInput}" first` : notYet;
+  const isConfirmDisabled = off !== null;
 
   // Enter → confirm (Escape → cancel is handled by ModalShell).
   useEffect(() => {
@@ -54,6 +61,11 @@ export function ConfirmDialog({
         <h2 className={DIALOG_TITLE}>{title}</h2>
 
         <p className={DIALOG_TEXT}>{body}</p>
+        {details.map((line) => (
+          <p key={line} className={`${DIALOG_TEXT} octo-fade-in`}>
+            {line}
+          </p>
+        ))}
 
         {requireInput && (
           <div className="mt-4">
@@ -85,7 +97,7 @@ export function ConfirmDialog({
           <Button
             variant="ink"
             onClick={() => void onConfirm()}
-            disabledReason={isConfirmDisabled ? `Type "${requireInput}" first` : null}
+            disabledReason={off}
           >
             {destructiveLabel}
           </Button>

@@ -6,7 +6,7 @@
 // alone), the bounded CI wait, and the chain jobs' shape and permissions.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync } from "node:fs";
+import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, cpSync, realpathSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -584,7 +584,8 @@ test("workflows: each lane workflow runs one at a time, keeps its cron, and chai
     // After a review run: whatever it found; a failed review doesn't start another.
     const r = code(wf(review)), rc = job(r, "chain");
     assert.match(rc, repo === WEB_REPO ? /\n    needs: review\n/ : /\n    needs: \[review, merge\]\n/, `${review}: after the merge job too, where there is one`);
-    assert.match(rc, /\n    if: \$\{\{ !cancelled\(\) && github\.ref == 'refs\/heads\/main' \}\}\n/);
+    assert.match(rc, /\n    if: \$\{\{ !cancelled\(\) && github\.ref == 'refs\/heads\/main' && needs\.review\.outputs\.limit != 'true' \}\}\n/, `${review}: and none once the usage limit is used up`);
+    assert.match(job(r, "review"), /\n      limit: \$\{\{ steps\.review\.outputs\.limit \}\}\n/);
     if (app) assert.doesNotMatch(rc, /wait-ci/, `${review}: an agent branch's CI starts the review itself`);
     else assert.match(rc, new RegExp(`node "\\$R/chain\\.mjs" --repo ${lane} wait-ci \\|\\| true\\n`));
     assert.match(rc, new RegExp(`if node "\\$R/chain\\.mjs" --repo ${lane} review-left "\\$LOOKED"; then echo "review=yes"`));
@@ -704,5 +705,34 @@ test("workflows: a review's queue step takes the first MAX_PRS of a long queue w
     assert.match(o, new RegExp(`^looked=1:${"0".repeat(39)}1 2:${"0".repeat(39)}2 3:${"0".repeat(39)}3 $`, "m"), f);
     assert.equal(readFileSync(join(dir, "queue.tsv"), "utf8").split("\n").filter(Boolean).length, 3);
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("workflows: a used-up usage limit ends the review at once and tells the chain job; a reviewer that fails doesn't (#2040)", () => {
+  const said = JSON.parse(readFileSync(new URL("./agent-results.fixtures.json", import.meta.url), "utf8"));
+  for (const f of ["nightly-review.yml", "web-review.yml", "epiku-review.yml"]) {
+    const from = wf(f).split("\n        id: review\n")[1];
+    assert.ok(from, f);
+    const script = from.slice(from.indexOf("        run: |\n") + 15, from.search(/\n {0,6}\S/)).split("\n").map((l) => l.replace(/^ {10}/, "")).join("\n");
+    const review = (result) => {
+      const dir = realpathSync(mkdtempSync(join(tmpdir(), "review-step-")));
+      const block = script.replace(/\/tmp\/((?:web-|epiku-)?review)\//g, `${dir}/$1/`);
+      // The real agent.mjs with a `claude` that prints a recorded result; the rest of the step's commands do nothing.
+      cpSync(new URL(".", import.meta.url), join(dir, "routines"), { recursive: true });
+      writeFileSync(join(dir, "result"), JSON.stringify(result));
+      writeFileSync(join(dir, "claude"), `#!/bin/sh\ncat > /dev/null\necho asked >> "${dir}/asked"\ncat "${dir}/result"\nexit 1\n`, { mode: 0o755 });
+      writeFileSync(join(dir, "node"), `#!/bin/sh\ncase "$1" in */agent.mjs) exec "${process.execPath}" "$@" ;; esac\n`, { mode: 0o755 });
+      for (const x of ["git", "gh", "npm", "tar"]) writeFileSync(join(dir, x), "#!/bin/sh\n", { mode: 0o755 });
+      const prs = [12, 34].map((n) => `${n}\t${"a".repeat(40)}${f === "nightly-review.yml" ? `\tTitle\thttps://x/${n}` : ""}\n`).join("");
+      for (const q of ["queue.tsv", "ready.tsv"]) writeFileSync(join(dir, q), prs);
+      for (const n of [12, 34]) { writeFileSync(join(dir, `prompt-${n}.md`), "x"); mkdirSync(join(dir, f.replace("nightly-", "").replace(".yml", ""), `pr-${n}`), { recursive: true }); }
+      const env = { PATH: `${dir}:${process.env.PATH}`, HOME: dir, RUNNER_TEMP: dir, GITHUB_OUTPUT: join(dir, "out"), CLAUDE_CODE_VERSION: "0", CLAUDE_CODE_OAUTH_TOKEN: "t", GH_TOKEN: "t", GITHUB_REPOSITORY: APP_REPO };
+      const r = spawnSync("/usr/bin/bash", ["-e", "-c", block], { cwd: dir, encoding: "utf8", env });
+      const o = { status: r.status, asked: readFileSync(join(dir, "asked"), "utf8").split("\n").filter(Boolean).length, out: existsSync(join(dir, "out")) ? readFileSync(join(dir, "out"), "utf8") : "", warned: (r.stdout.match(/^::warning title=Claude usage limit::/gm) ?? []).length };
+      rmSync(dir, { recursive: true, force: true });
+      return o;
+    };
+    assert.deepEqual(review(said.fiveHour), { status: 0, asked: 1, out: "limit=true\n", warned: 1 }, f);
+    assert.deepEqual(review(said.passing429), { status: 0, asked: 2, out: "", warned: 0 }, `${f}: the next PR still gets its review`);
   }
 });
