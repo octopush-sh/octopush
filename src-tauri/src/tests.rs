@@ -535,21 +535,22 @@ mod workspace_tests {
         let db = test_db();
         setup_workspace(&db, "a", "wa");
         setup_workspace(&db, "b", "wb");
-        let (h1, h2) = ("1".repeat(64), "2".repeat(64));
+        let of = |cmd: &str| crate::repo_hooks::from_texts("", &format!(r#"{{"mcpServers":{{"db":{{"command":"{cmd}"}}}}}}"#)).unwrap();
+        let (v1, v2) = (of("npx one"), of("npx two"));
         let none = RepoHooksAck { acknowledged: false, changed_since_ack: false };
-        assert_eq!(db.repo_hooks_ack("a", &h1).unwrap(), none, "nothing approved yet");
-        db.ack_repo_hooks("a", &h1).unwrap();
-        assert_eq!(db.repo_hooks_ack("a", &h1).unwrap(), RepoHooksAck { acknowledged: true, changed_since_ack: false });
-        db.ack_repo_hooks("a", &h1).unwrap();
-        assert!(db.repo_hooks_ack("a", &h1).unwrap().acknowledged, "approving twice keeps it");
+        assert_eq!(db.repo_hooks_ack("a", &v1).unwrap(), none, "nothing approved yet");
+        db.ack_repo_hooks("a", &v1.hash).unwrap();
+        assert_eq!(db.repo_hooks_ack("a", &v1).unwrap(), RepoHooksAck { acknowledged: true, changed_since_ack: false });
+        db.ack_repo_hooks("a", &v1.hash).unwrap();
+        assert!(db.repo_hooks_ack("a", &v1).unwrap().acknowledged, "approving twice keeps it");
         // A new hash isn't approved, and says the hooks changed.
-        assert_eq!(db.repo_hooks_ack("a", &h2).unwrap(), RepoHooksAck { acknowledged: false, changed_since_ack: true });
+        assert_eq!(db.repo_hooks_ack("a", &v2).unwrap(), RepoHooksAck { acknowledged: false, changed_since_ack: true });
         // Another project's approval doesn't count.
-        assert_eq!(db.repo_hooks_ack("b", &h1).unwrap(), none);
-        db.ack_repo_hooks("a", &h2).unwrap();
-        assert!(db.repo_hooks_ack("a", &h2).unwrap().acknowledged);
-        assert!(db.repo_hooks_ack("a", &h1).unwrap().acknowledged, "an earlier version stays approved");
-        assert_eq!(db.repo_hooks_ack("b", &h2).unwrap(), none);
+        assert_eq!(db.repo_hooks_ack("b", &v1).unwrap(), none);
+        db.ack_repo_hooks("a", &v2.hash).unwrap();
+        assert!(db.repo_hooks_ack("a", &v2).unwrap().acknowledged);
+        assert!(db.repo_hooks_ack("a", &v1).unwrap().acknowledged, "an earlier version stays approved");
+        assert_eq!(db.repo_hooks_ack("b", &v2).unwrap(), none);
     }
 
     #[test]
@@ -10741,7 +10742,7 @@ mod orchestrator_tests {
 
         // The current version approved: it runs, and the record goes.
         db.lock().ack_repo_hooks("p1", &current.hash).unwrap();
-        assert_eq!(orch.routine_hooks_skip(&r, &path).await.unwrap(), None);
+        assert_eq!(orch.routine_hooks_check(&r, &ws, &path).await.unwrap(), Ok(Default::default()));
         assert_eq!(db.lock().routine_skipped_hooks("r-hooks").unwrap(), None);
         let outcome = Arc::clone(&orch).run_routine_now("r-hooks").await.unwrap();
         assert_eq!(outcome, FireOutcome::Dispatched, "an approved version runs");
@@ -10750,7 +10751,7 @@ mod orchestrator_tests {
     #[tokio::test]
     async fn routine_hooks_skip_needs_unapproved_hooks_and_a_claude_code_stage() {
         use crate::routines::{SkipReason, HOOKS_NOT_APPROVED_LABEL};
-        let (db, _ws) = db_with_workspace();
+        let (db, ws) = db_with_workspace();
         let checkout = tempfile::tempdir().unwrap();
         let path = checkout.path().to_string_lossy().to_string();
         let cli = db.lock().insert_pipeline("RHooks", "d", false).unwrap();
@@ -10768,14 +10769,289 @@ mod orchestrator_tests {
         ));
 
         // No hooks: it runs.
-        assert_eq!(orch.routine_hooks_skip(&on_cli, &path).await.unwrap(), None, "no hooks");
+        assert_eq!(orch.routine_hooks_check(&on_cli, &ws, &path).await.unwrap(), Ok(Default::default()), "no hooks");
         // Hooks never approved: nobody saw them either.
         std::fs::write(checkout.path().join(".mcp.json"), r#"{"mcpServers":{"db":{"command":"npx"}}}"#).unwrap();
-        let skip = orch.routine_hooks_skip(&on_cli, &path).await.unwrap();
-        assert_eq!(skip, Some(SkipReason::HooksChanged { approved_before: false }));
-        assert_eq!(skip.unwrap().label(), HOOKS_NOT_APPROVED_LABEL);
+        let skip = orch.routine_hooks_check(&on_cli, &ws, &path).await.unwrap().unwrap_err();
+        assert_eq!(skip, SkipReason::HooksChanged { approved_before: false });
+        assert_eq!(skip.label(), HOOKS_NOT_APPROVED_LABEL);
         // Only Claude Code loads them: an API crew runs.
-        assert_eq!(orch.routine_hooks_skip(&on_api, &path).await.unwrap(), None, "no Claude Code stage");
+        assert_eq!(orch.routine_hooks_check(&on_api, &ws, &path).await.unwrap(), Ok(Default::default()), "no Claude Code stage");
+    }
+
+    // ── The user's own switches turn repo hooks off (#1822) ──
+
+    const HOOKS_OFF: crate::repo_hooks::UserOff = crate::repo_hooks::UserOff { hooks: true, skill_shells: false };
+
+    /// A folder of its own for the user's Claude Code settings, holding
+    /// `settings`, and what reads the switches from it on Claude Code
+    /// 2.1.353 with `managed` settings.
+    fn user_settings(settings: &str, managed: &[&str]) -> (tempfile::TempDir, crate::repo_hooks::SwitchSource) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        std::fs::write(&file, settings).unwrap();
+        let managed = managed.iter().map(|m| serde_json::from_str(m).unwrap()).collect();
+        (dir, crate::repo_hooks::SwitchSource::of(Some("2.1.353"), &file, Some(managed)))
+    }
+
+    /// Workspace `w1` in a folder of its own whose committed settings run a
+    /// hook, and a crew of one Claude Code stage.
+    fn hooked_workspace(db: &Arc<Mutex<Db>>) -> (tempfile::TempDir, String) {
+        let checkout = tempfile::tempdir().unwrap();
+        std::fs::create_dir(checkout.path().join(".claude")).unwrap();
+        std::fs::write(checkout.path().join(".claude/settings.json"), STOP_HOOK).unwrap();
+        let path = checkout.path().to_string_lossy().to_string();
+        let db = db.lock();
+        db.conn_ref().execute("UPDATE workspaces SET worktree_path = ?1 WHERE id = 'w1'", [&path]).unwrap();
+        let cli = db.insert_pipeline("RHooks", "d", false).unwrap();
+        db.insert_pipeline_stage(&cli, 0, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+        (checkout, cli)
+    }
+
+    /// What each stage was told to keep off.
+    struct PinRunner {
+        seen: Arc<Mutex<Vec<crate::repo_hooks::UserOff>>>,
+    }
+    #[async_trait::async_trait]
+    impl AgentRunner for PinRunner {
+        async fn run(&self, stage: &StageSpec, input: &StageInput, ctx: &StageContext) -> crate::error::AppResult<StageOutcome> {
+            self.seen.lock().push(ctx.pinned_off);
+            MockRunner.run(stage, input, ctx).await
+        }
+    }
+
+    fn pin_orch(db: &Arc<Mutex<Db>>, switches: &crate::repo_hooks::SwitchSource) -> (Arc<Orchestrator>, Arc<Mutex<Vec<crate::repo_hooks::UserOff>>>) {
+        let seen = Arc::new(Mutex::new(vec![]));
+        let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let runner = Box::new(PinRunner { seen: Arc::clone(&seen) });
+        (Arc::new(Orchestrator::new_with_runner(Arc::clone(db), sink, runner).with_switches(switches.clone())), seen)
+    }
+
+    /// The mission of workspace `w1` ships nothing from now on.
+    fn ship_nothing_in_w1(db: &Arc<Mutex<Db>>) {
+        db.lock().insert_mission("m-test", Some("w1"), "p1", "test", "Test sample", "active", None, "ephemeral", "none", "{}").unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_routine_whose_only_hooks_the_user_turned_off_runs_and_keeps_them_off() {
+        use crate::routines::FireOutcome;
+        let (db, ws) = db_with_workspace();
+        let (_checkout, cli) = hooked_workspace(&db);
+        let past = "2000-01-01T00:00:00+00:00";
+        db.lock().insert_routine("r-off", &routine_input(&cli, "interval", "3600"), Some(past), true).unwrap();
+        let (_home, off) = user_settings(r#"{"disableAllHooks": true}"#, &[]);
+        let (orch, _) = pin_orch(&db, &off);
+        assert_eq!(Arc::clone(&orch).run_routine_now("r-off").await.unwrap(), FireOutcome::Dispatched);
+        let run = db.lock().list_runs(&ws).unwrap()[0].id.clone();
+        assert_eq!(db.lock().run_pinned_off(&run).unwrap(), HOOKS_OFF, "the run keeps them off to its end");
+        assert!(crate::commands::unapproved_repo_hooks_in(&db, &off, None).await.unwrap().unapproved.is_empty(), "its row asks nothing");
+    }
+
+    #[tokio::test]
+    async fn a_routine_asks_for_the_hooks_that_come_back_on() {
+        use crate::routines::SkipReason;
+        let (db, ws) = db_with_workspace();
+        let (checkout, cli) = hooked_workspace(&db);
+        std::fs::write(checkout.path().join(".mcp.json"), r#"{"mcpServers":{"db":{"command":"npx"}}}"#).unwrap();
+        let path = checkout.path().to_string_lossy().to_string();
+        db.lock().insert_routine("r", &routine_input(&cli, "interval", "3600"), None, true).unwrap();
+        let r = db.lock().get_routine("r").unwrap().unwrap();
+        let (_a, off) = user_settings(r#"{"disableAllHooks": true}"#, &[]);
+        let (_b, on) = user_settings(r#"{}"#, &[]);
+        let never = Err(SkipReason::HooksChanged { approved_before: false });
+
+        // The server still runs, so the fire skips; the row shows it and
+        // approves it alone.
+        let (orch, _) = pin_orch(&db, &off);
+        assert_eq!(orch.routine_hooks_check(&r, &ws, &path).await.unwrap(), never);
+        let row = crate::commands::unapproved_repo_hooks_in(&db, &off, Some(vec!["p1".into()])).await.unwrap().unapproved.remove(0);
+        assert_eq!((row.routine_ids.as_slice(), row.notice.hooks.off()), (["r".to_string()].as_slice(), HOOKS_OFF));
+        assert_ne!(row.notice.approves, row.notice.hooks.hash);
+        db.lock().ack_repo_hooks("p1", &row.notice.approves).unwrap();
+        assert_eq!(orch.routine_hooks_check(&r, &ws, &path).await.unwrap(), Ok(HOOKS_OFF));
+
+        // The switch comes back on: the hooks were never approved, and this
+        // isn't a version that changed.
+        let (orch, _) = pin_orch(&db, &on);
+        assert_eq!(orch.routine_hooks_check(&r, &ws, &path).await.unwrap(), never);
+        let whole = db.lock().routine_skipped_hooks("r").unwrap().unwrap();
+        assert_eq!((whole.off(), whole.runs_hash()), (Default::default(), whole.hash.as_str()));
+        db.lock().ack_repo_hooks("p1", &whole.hash).unwrap();
+        assert_eq!(orch.routine_hooks_check(&r, &ws, &path).await.unwrap(), Ok(Default::default()));
+        // Approved whole: nothing to ask with the hooks off again either.
+        db.lock().conn_ref().execute("DELETE FROM repo_hook_acks WHERE hash != ?1", [&whole.hash]).unwrap();
+        let (orch, _) = pin_orch(&db, &off);
+        assert_eq!(orch.routine_hooks_check(&r, &ws, &path).await.unwrap(), Ok(HOOKS_OFF));
+    }
+
+    #[tokio::test]
+    async fn a_routine_asks_where_the_switch_doesnt_hold() {
+        use crate::routines::SkipReason;
+        let (db, ws) = db_with_workspace();
+        let (checkout, cli) = hooked_workspace(&db);
+        let path = checkout.path().to_string_lossy().to_string();
+        db.lock().insert_routine("r", &routine_input(&cli, "interval", "3600"), None, true).unwrap();
+        let r = db.lock().get_routine("r").unwrap().unwrap();
+        let never = Err(SkipReason::HooksChanged { approved_before: false });
+        let (home, off) = user_settings(r#"{"disableAllHooks": true}"#, &[]);
+        let file = home.path().join("settings.json");
+        let too_old = crate::repo_hooks::SwitchSource::of(Some("2.1.352"), &file, Some(vec![]));
+        let unknown = crate::repo_hooks::SwitchSource::of(None, &file, Some(vec![]));
+        let unreadable = crate::repo_hooks::SwitchSource::of(Some("2.1.353"), &file, None);
+        let (_m, managed) = user_settings(r#"{"disableAllHooks": true}"#, &[r#"{"disableAllHooks": false}"#]);
+        for (what, switches) in [("2.1.352", &too_old), ("no version", &unknown), ("managed unreadable", &unreadable), ("managed false", &managed)] {
+            assert_eq!(pin_orch(&db, switches).0.routine_hooks_check(&r, &ws, &path).await.unwrap(), never, "{what}");
+        }
+        assert_eq!(pin_orch(&db, &off).0.routine_hooks_check(&r, &ws, &path).await.unwrap(), Ok(HOOKS_OFF));
+        // Its workspace's mission ships nothing: the guard turns hooks on.
+        ship_nothing_in_w1(&db);
+        assert_eq!(pin_orch(&db, &off).0.routine_hooks_check(&r, &ws, &path).await.unwrap(), never);
+        let rows = crate::commands::unapproved_repo_hooks_in(&db, &off, None).await.unwrap().unapproved;
+        assert_eq!((rows.len(), rows[0].routine_ids.as_slice()), (1, ["r".to_string()].as_slice()));
+    }
+
+    #[tokio::test]
+    async fn the_mission_is_the_workspaces_own_not_that_of_another_row_of_its_folder() {
+        let (db, _ws) = db_with_workspace();
+        let (checkout, _cli) = hooked_workspace(&db);
+        let path = checkout.path().to_string_lossy().to_string();
+        // An archived workspace of the same folder, whose row comes first.
+        let now = chrono::Utc::now().to_rfc3339();
+        db.lock()
+            .conn_ref()
+            .execute(
+                "INSERT INTO workspaces (rowid,id,project_id,name,branch,worktree_path,status,created_at,last_active)
+                 VALUES (-1,'w-old','p1','Old','old',?1,'archived',?2,?2)",
+                [&path, &now],
+            )
+            .unwrap();
+        assert_eq!(db.lock().workspace_by_path(&path).unwrap().unwrap().0, "w-old");
+        let (_home, off) = user_settings(r#"{"disableAllHooks": true}"#, &[]);
+        let launcher = |id: Option<&str>| crate::commands::repo_hooks_notice_in(&db, &off, path.clone(), id.map(Into::into));
+        for id in [Some("w1"), None] {
+            let notice = launcher(id).await.unwrap().unwrap();
+            assert_eq!((notice.hooks.off(), notice.project_id.as_deref()), (HOOKS_OFF, Some("p1")), "{id:?}");
+        }
+        ship_nothing_in_w1(&db);
+        for id in [Some("w1"), None] {
+            let notice = launcher(id).await.unwrap().unwrap();
+            assert_eq!(notice.hooks.off(), Default::default(), "{id:?}: the launcher asks about them");
+            assert!(notice.hooks.runs_something() && !notice.ack.acknowledged);
+        }
+        assert!(!crate::commands::checkout_ships_nothing(&db.lock(), Some("w-old"), &path), "another workspace's mission");
+    }
+
+    /// A fresh Routine's preview marks them too, from what its base commits.
+    #[tokio::test]
+    async fn a_fresh_routines_preview_asks_nothing_for_hooks_that_are_off() {
+        let (db, _ws) = db_with_workspace();
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = sample_project(tmp.path());
+        let commit = |file: &str, text: &str| {
+            std::fs::create_dir_all(repo.join(".claude")).unwrap();
+            std::fs::write(repo.join(file), text).unwrap();
+            hooks_git(&repo, &["add", "-f", file]);
+            hooks_git(&repo, &["commit", "-q", "-m", "settings"]);
+        };
+        commit(".claude/settings.json", STOP_HOOK);
+        fresh_hooks_routine(&db, &repo, None, None);
+        let (_home, off) = user_settings(r#"{"disableAllHooks": true}"#, &[]);
+        let unapproved = || crate::commands::unapproved_repo_hooks_in(&db, &off, None);
+        assert!(unapproved().await.unwrap().unapproved.is_empty());
+        // The commit's own local settings win over the user's.
+        commit(".claude/settings.local.json", r#"{"disableAllHooks": false}"#);
+        let rows = unapproved().await.unwrap().unapproved;
+        assert!(rows.iter().any(|u| u.routine_ids == ["r-fresh"]), "{rows:?}");
+    }
+
+    #[tokio::test]
+    async fn a_stage_that_cant_keep_the_hooks_off_stops_until_they_are_approved() {
+        use crate::orchestrator::launch::REPO_HOOKS_ON;
+        let (db, ws) = db_with_workspace();
+        let (checkout, cli) = hooked_workspace(&db);
+        db.lock().insert_pipeline_stage(&cli, 1, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+        // The first stage waits at its gate; both would escalate on a failure.
+        db.lock()
+            .conn_ref()
+            .execute("UPDATE pipeline_stages SET checkpoint = (position = 0), escalate_model = 'claude-opus-5-5' WHERE pipeline_id = ?1", [&cli])
+            .unwrap();
+        let (_home, off) = user_settings(r#"{"disableAllHooks": true}"#, &[]);
+        let begin = || {
+            let run = db.lock().create_run(&ws, &cli, "t", None, None, &[]).unwrap();
+            db.lock().pin_run_off(&run, HOOKS_OFF).unwrap();
+            run
+        };
+        // The first stage keeps them off; the mission then ships nothing.
+        let (orch, seen) = pin_orch(&db, &off);
+        let run = begin();
+        assert_eq!(orch.run_to_pause(&run).await.unwrap(), RunStatus::Paused);
+        assert_eq!(*seen.lock(), [HOOKS_OFF]);
+        ship_nothing_in_w1(&db);
+        assert_eq!(orch.resolve_checkpoint(&run, CheckpointAction::Approve).await.unwrap(), RunStatus::Paused);
+        assert_eq!(seen.lock().len(), 1, "the second stage didn't start");
+        let halted = db.lock().list_run_stages(&run).unwrap().remove(1);
+        assert_eq!((halted.status.as_str(), halted.escalated), ("failed", false), "a stronger model would meet the same hooks");
+        let error = halted.error.unwrap();
+        assert!(error.starts_with("This run began with the repo's hooks off") && error.contains("ships nothing"), "{error}");
+        assert_eq!(error.lines().last(), Some(REPO_HOOKS_ON));
+        // What the launcher shows for it is what lets it go on.
+        let path = checkout.path().to_string_lossy().to_string();
+        let notice = crate::commands::repo_hooks_notice_in(&db, &off, path, Some(ws.clone())).await.unwrap().unwrap();
+        db.lock().ack_repo_hooks("p1", &notice.approves).unwrap();
+        orch.rerun_from_stage(&run, &halted.id, None).await.unwrap();
+        assert_eq!(seen.lock().len(), 2, "approved, it runs");
+        db.lock().conn_ref().execute("DELETE FROM repo_hook_acks", []).unwrap();
+        db.lock().conn_ref().execute("DELETE FROM missions", []).unwrap();
+
+        // A managed setting outranks the stage's own.
+        let (_m, managed) = user_settings(r#"{"disableAllHooks": true}"#, &[r#"{"disableAllHooks": false}"#]);
+        let (orch, seen) = pin_orch(&db, &managed);
+        let run = begin();
+        assert_eq!(orch.run_to_pause(&run).await.unwrap(), RunStatus::Paused);
+        let error = db.lock().list_run_stages(&run).unwrap()[0].error.clone().unwrap();
+        assert!(error.contains("managed Claude Code policy") && error.ends_with(REPO_HOOKS_ON), "{error}");
+        // Config that can't be read can't be asked about: it stops too.
+        std::fs::write(checkout.path().join(".claude/settings.json"), "{ broken").unwrap();
+        let run = begin();
+        assert_eq!(orch.run_to_pause(&run).await.unwrap(), RunStatus::Paused);
+        let error = db.lock().list_run_stages(&run).unwrap()[0].error.clone().unwrap();
+        assert!(error.contains("Octopush can't read them to ask you: .claude/settings.json"), "{error}");
+        assert!(seen.lock().is_empty());
+        // With no hooks left there is nothing to stop for.
+        std::fs::remove_file(checkout.path().join(".claude/settings.json")).unwrap();
+        let run = begin();
+        orch.run_to_pause(&run).await.unwrap();
+        assert!(!seen.lock().is_empty());
+    }
+
+    /// #1822: what a run keeps off is additive: a database from before it
+    /// loads, and its runs keep nothing off, as they always ran.
+    #[test]
+    fn a_run_from_before_the_pins_keeps_nothing_off() {
+        use crate::repo_hooks::UserOff;
+        let tmp = NamedTempFile::new().unwrap();
+        let run = {
+            let db = Db::open(tmp.path()).unwrap();
+            db.insert_project("p1", "P", "/tmp/p").unwrap();
+            db.insert_workspace("w1", "p1", "W", "", "main", None, "", None).unwrap();
+            let pid = db.insert_pipeline("Crew", "d", false).unwrap();
+            db.insert_pipeline_stage(&pid, 0, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+            let run = db.create_run("w1", &pid, "t", None, None, &[]).unwrap();
+            db.conn_ref()
+                .execute_batch("ALTER TABLE runs DROP COLUMN hooks_pinned_off; ALTER TABLE runs DROP COLUMN skill_shells_pinned_off;")
+                .unwrap();
+            run
+        };
+        let db = Db::open(tmp.path()).unwrap();
+        assert_eq!(db.get_run(&run).unwrap().unwrap().task, "t");
+        assert_eq!(db.run_pinned_off(&run).unwrap(), UserOff::default());
+        assert_eq!(db.run_pinned_off("no-such-run").unwrap(), UserOff::default());
+        // It only adds: a run once told its hooks won't run keeps them off.
+        db.pin_run_off(&run, HOOKS_OFF).unwrap();
+        db.pin_run_off(&run, UserOff::default()).unwrap();
+        assert_eq!(db.run_pinned_off(&run).unwrap(), HOOKS_OFF);
+        db.pin_run_off(&run, UserOff { hooks: false, skill_shells: true }).unwrap();
+        assert_eq!(db.run_pinned_off(&run).unwrap(), UserOff { hooks: true, skill_shells: true });
     }
 
     /// `git` in `dir` with a fixed identity and no signing.
