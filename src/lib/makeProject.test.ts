@@ -62,7 +62,13 @@ describe("what a delete says it takes (#1950)", () => {
     expect(deleteLines("Habits", contents({ missionFolders: [`${at}/week`] }))[1]).toBe(`The folder of 1 other mission goes too: ${at}/week.`);
     expect(deleteLines("Habits", contents({ missionFolders: [`${at}/week`, `${at}/month`] }))[1]).toBe(`The folders of 2 other missions go too, in ${at}.`);
     expect(deleteLines("Habits", contents({ missionFolders: ["~/a/week", "~/b/month"] }))[1]).toBe("The folders of 2 other missions go too, in ~/a/week and ~/b/month.");
-    expect(deleteLines("Habits", contents({ keptFolders: ["~/code/opened"] }))[1]).toBe("Octopush didn't make ~/code/opened, so that folder stays.");
+    // A folder Octopush only opened keeps its files, but its commits live in this project.
+    const goes = "git history is kept in this project's folder, so it goes: a commit you haven't pushed is lost.";
+    expect(deleteLines("Habits", contents({ keptFolders: ["~/code/opened"] }))[1]).toBe(`Octopush didn't make ~/code/opened, so that folder stays. Its ${goes}`);
+    expect(deleteLines("Habits", contents({ keptFolders: ["~/code/a", "~/code/b"] }))[1]).toContain(`so those folders stay. Their ${goes}`);
+    for (const place of ["link", "gone"] as const) {
+      expect(deleteLines("Habits", contents({ place, keptFolders: ["~/code/opened"] }))[1]).toBe("Octopush didn't make ~/code/opened, so that folder stays.");
+    }
   });
 
   it("through a link, only the link; with nothing there, nothing; unread, no number", () => {
