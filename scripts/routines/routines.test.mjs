@@ -1682,6 +1682,8 @@ test("epiku human-only paths: VISION.md §2's list and the build/runtime configu
   assert.equal(humanOnlyFor(EPIKU_REPO), EPIKU_HUMAN_ONLY);
   const refused = [
     "lib/identidad.ts", "lib/auth.ts", "lib/api.ts", "LIB/Auth.ts", "scripts/tokens.py",
+    "lib/person-tokens.ts", "lib/unknown-route.ts", "lib/github-app.ts", "lib/github-app-settings.ts",
+    "app/api/personas/tokens/route.ts", "app/api/personas/tokens/[id]/route.ts", "app/api/[...path]/route.ts",
     "data/plan.json", "data/planes/x.json", "data",
     ".github/workflows/ci.yml", ".github/dependabot.yml",
     "next.config.ts", "next.config.mjs", "next.config.production.js", "vercel.json", ".vercel/project.json", ".npmrc", ".env", ".env.local", "app/.env.production",
@@ -1693,7 +1695,8 @@ test("epiku human-only paths: VISION.md §2's list and the build/runtime configu
   ];
   for (const p of refused) assert.deepEqual(forbiddenPaths([p], EPIKU_REPO), [p], p);
   const allowed = [
-    "lib/almacen.ts", "lib/estado.ts", "lib/store.ts", "lib/apiary.ts", "lib/proxy.ts", "app/api/historias/route.ts", "app/page.tsx", "components/Tarjeta.tsx",
+    "lib/almacen.ts", "lib/estado.ts", "lib/store.ts", "lib/apiary.ts", "lib/proxy.ts", "lib/github-source.ts", "lib/github-apps.ts", "lib/unknown-routes.ts",
+    "app/api/historias/route.ts", "app/api/historias/[id]/route.ts", "app/api/personas/route.ts", "tests/person-tokens.test.ts", "app/page.tsx", "components/Tarjeta.tsx",
     "tests/estado.test.ts", "tests/rutas.test.ts", "tests/middleware.test.ts", "scripts/parse-plan.py", "scripts/test_tokens.py", "docs/FEATURES.md", "docs/DATA-SAFETY.md",
     "README.md", "app/database.ts",
   ];
