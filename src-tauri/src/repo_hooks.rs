@@ -206,9 +206,10 @@ pub struct RepoHooks {
     pub command_settings: Vec<RepoCommandSetting>,
     /// Skills first, then commands, each in name order; commands in file order.
     pub skill_shells: Vec<RepoSkillShell>,
-    /// The links it won't follow and the files it can't read among the
-    /// skills, commands and agents, in the order met. Only [`read`] has any:
-    /// [`read_strict`] refuses them.
+    /// The settings or `.mcp.json` file it can't read whole, then the links
+    /// it won't follow and the files it can't read among the skills, commands
+    /// and agents, in the order met. Only [`read`] has any: [`read_strict`]
+    /// refuses them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unread: Vec<RepoUnread>,
     /// The cap [`read`] stopped at, as a sentence, when it couldn't read
@@ -320,6 +321,7 @@ impl RepoHooks {
         }
         for u in &mut self.unread {
             u.path = shown(&u.path);
+            u.why = shown(&u.why);
         }
         for path in &mut self.wont_load {
             *path = shown(path);
@@ -1021,7 +1023,7 @@ pub fn with_wont_load(
             walked.shell_files.push(format!(".claude/skills/{name}/SKILL.md"));
         }
     }
-    let own = Own { settings: settings.to_string(), mcp: mcp.to_string(), local: None };
+    let own = Own { settings: settings.to_string(), mcp: mcp.to_string(), ..Own::default() };
     assemble(&own, walked)
 }
 
@@ -1033,6 +1035,43 @@ struct Own {
     /// `.claude/settings.local.json`, only when git tracks it.
     local: Option<String>,
     mcp: String,
+    /// Those of them Claude Code may load and Octopush can't read whole.
+    unread: Vec<NotRead>,
+}
+
+impl Own {
+    /// Those of the checkout at `worktree`, for both readers, so [`read`]
+    /// lists what [`read_strict`] refuses, for the same reason (#2092). A
+    /// file listed so reads as empty, but one with a setting it can't tell
+    /// runs a command keeps the rest. Blocking.
+    fn of(worktree: &Path) -> Self {
+        let mut own = Self::default();
+        let text = |rel: &str| strict_text(&worktree.join(rel), rel).and_then(|text| strict_json(rel, text));
+        let rel = ".claude/settings.json";
+        own.settings = own.settings_or_noted(rel, text(rel));
+        let rel = crate::agent_adapter::LOCAL_SETTINGS_FILE;
+        match tracks_local_settings(worktree) {
+            Ok(true) => own.local = Some(own.settings_or_noted(rel, text(rel))),
+            Ok(false) => {}
+            Err(what) => own.unread.push(what),
+        }
+        own.mcp = own.or_noted(text(".mcp.json"));
+        own
+    }
+
+    /// `got`, or an empty text with what isn't read noted.
+    fn or_noted(&mut self, got: Result<String, NotRead>) -> String {
+        got.unwrap_or_else(|what| {
+            self.unread.push(what);
+            String::new()
+        })
+    }
+
+    fn settings_or_noted(&mut self, rel: &str, got: Result<String, NotRead>) -> String {
+        let text = self.or_noted(got);
+        self.unread.extend(unknown_command(rel, &text));
+        text
+    }
 }
 
 /// What `own` and the files `walked` run, hashed. A repo without a tracked
@@ -1050,6 +1089,7 @@ fn assemble(own: &Own, walked: Walked) -> Option<RepoHooks> {
         .chain(parse_command_settings(local).into_iter().map(|(s, raw)| (s, serde_json::json!({ "local": raw }))))
         .unzip();
     let Walked { shells: skill_shells, shell_files, wont_load, unread, incomplete, .. } = walked;
+    let unread: Vec<NotRead> = own.unread.iter().cloned().chain(unread).collect();
     let nothing = hooks.is_empty() && servers.is_empty() && skill_shells.is_empty() && command_settings.is_empty();
     if nothing && wont_load.is_empty() && unread.is_empty() && incomplete.is_none() {
         return None;
@@ -1117,18 +1157,15 @@ fn assemble(own: &Own, walked: Walked) -> Option<RepoHooks> {
 
 /// Lowercase hex SHA-256 of `covered` as canonical JSON.
 fn hash_of(covered: &Value) -> String {
-    Sha256::digest(canonical_json(covered).as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    sha256(canonical_json(covered).as_bytes())
 }
 
-fn read_small(path: &Path) -> String {
-    match std::fs::metadata(path) {
-        Ok(m) if m.is_file() && m.len() <= MAX_FILE_BYTES => std::fs::read_to_string(path).unwrap_or_default(),
-        _ => String::new(),
-    }
+fn sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// A part of `.claude` that isn't read: what [`read_strict`] refuses with,
-/// and what [`read`] lists ([`RepoHooks::unread`]).
+/// A part of `.claude`, or `.mcp.json`, that isn't read: what [`read_strict`]
+/// refuses with, and what [`read`] lists ([`RepoHooks::unread`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct NotRead {
     /// Its path under the worktree, as Claude Code names it; empty when
@@ -1139,7 +1176,8 @@ struct NotRead {
     /// It is, or goes through, a link that isn't followed.
     link: bool,
     /// What was seen of it, which the hash covers: a link's target as
-    /// written, or a file's frontmatter.
+    /// written, a file's frontmatter, or the hash of a settings or
+    /// `.mcp.json` file's bytes.
     seen: String,
 }
 
@@ -1155,6 +1193,12 @@ impl NotRead {
 
     fn io(path: &str, e: &std::io::Error) -> Self {
         Self::new(path, format!("can't be read ({e})"))
+    }
+}
+
+impl From<NotRead> for Unreadable {
+    fn from(what: NotRead) -> Self {
+        what.to_string()
     }
 }
 
@@ -1676,13 +1720,16 @@ fn config(files: &dyn Files, strict: bool, own: &Own) -> Result<Option<RepoHooks
 /// installs its own hooks there). Unreadable when `.claude` isn't a plain
 /// folder of this checkout (a link, a repository of its own, a submodule):
 /// git's index here can't say what Claude Code will load there. Blocking.
-fn tracks_local_settings(worktree: &Path) -> Result<bool, Unreadable> {
+fn tracks_local_settings(worktree: &Path) -> Result<bool, NotRead> {
     let rel = crate::agent_adapter::LOCAL_SETTINGS_FILE;
     if std::fs::symlink_metadata(worktree.join(rel)).is_err() {
         return Ok(false);
     }
-    let unknown = |why: &str| format!(".claude is {why}, so Octopush can't tell whether its settings.local.json came with the repository");
-    let claude = std::fs::symlink_metadata(worktree.join(".claude")).map_err(|e| format!(".claude can't be read ({e})"))?;
+    let unknown = |why: &str| {
+        NotRead::new(".claude", format!("is {why}, so Octopush can't tell whether its settings.local.json came with the repository"))
+    };
+    let git = |e: git2::Error| NotRead::new(rel, format!("may have come with the repository, and git can't say ({})", e.message()));
+    let claude = std::fs::symlink_metadata(worktree.join(".claude")).map_err(|e| NotRead::io(".claude", &e))?;
     if claude.file_type().is_symlink() {
         return Err(unknown("a link"));
     }
@@ -1692,9 +1739,9 @@ fn tracks_local_settings(worktree: &Path) -> Result<bool, Unreadable> {
     let repo = match git2::Repository::open(worktree) {
         Ok(repo) => repo,
         Err(e) if e.code() == git2::ErrorCode::NotFound => return Ok(false),
-        Err(e) => return Err(format!("can't tell whether git tracks {rel} ({})", e.message())),
+        Err(e) => return Err(git(e)),
     };
-    let index = repo.index().map_err(|e| format!("can't tell whether git tracks {rel} ({})", e.message()))?;
+    let index = repo.index().map_err(git)?;
     let (want, folder) = (crate::name_fold::fold(rel), crate::name_fold::fold(".claude"));
     let mut tracked = index.get_path(Path::new(rel), 0).is_some();
     for entry in index.iter() {
@@ -1716,10 +1763,10 @@ fn tracks_local_settings(worktree: &Path) -> Result<bool, Unreadable> {
 /// What `worktree`'s `.claude/settings.json` (and `.claude/settings.local.json`
 /// when git tracks it), `.mcp.json`, skills and commands run, and the skill,
 /// command and agent files Claude Code won't load, or `None` when none runs
-/// anything and every file loads (or all are missing or malformed). Lenient:
-/// a settings or `.mcp.json` file it can't read reads as empty (see
-/// [`read_strict`]); a skill, command or agent it doesn't read, a link it
-/// won't follow included, is listed ([`RepoHooks::unread`]), and past a cap
+/// anything and every file loads (or all are missing). Lenient: a settings or
+/// `.mcp.json` file [`read_strict`] refuses is listed
+/// ([`RepoHooks::unread`]), as is a skill, command or agent it doesn't read,
+/// a link it won't follow included, and past a cap
 /// of [`Walk`]'s, or its time, it says so ([`RepoHooks::incomplete`]) beside
 /// what it had read. Blocking.
 pub fn read(worktree: &Path) -> Option<RepoHooks> {
@@ -1729,12 +1776,7 @@ pub fn read(worktree: &Path) -> Option<RepoHooks> {
 /// [`read`] with a walk of at most `within`, handing the settings and MCP
 /// texts to `keep` before it starts.
 fn lenient(worktree: &Path, within: Duration, keep: impl FnOnce(&Own)) -> Option<RepoHooks> {
-    let local = tracks_local_settings(worktree)
-        .unwrap_or(false)
-        .then(|| read_small(&worktree.join(crate::agent_adapter::LOCAL_SETTINGS_FILE)));
-    let settings = read_small(&worktree.join(".claude").join("settings.json"));
-    let mcp = read_small(&worktree.join(".mcp.json"));
-    let own = Own { settings, local, mcp };
+    let own = Own::of(worktree);
     keep(&own);
     // A lenient walk always ends with what it read.
     config(&Checkout::of(worktree, within), false, &own).ok().flatten()
@@ -1759,12 +1801,11 @@ pub fn read_strict(worktree: &Path) -> Result<Option<RepoHooks>, Unreadable> {
 
 /// [`read_strict`] with a walk of at most `within`.
 fn strict(worktree: &Path, within: Duration) -> Result<Option<RepoHooks>, Unreadable> {
-    let text = |rel: &str| strict_text(&worktree.join(rel), rel);
-    let settings = strict_settings(".claude/settings.json", text(".claude/settings.json")?)?;
-    let rel = crate::agent_adapter::LOCAL_SETTINGS_FILE;
-    let local = if tracks_local_settings(worktree)? { Some(strict_settings(rel, text(rel)?)?) } else { None };
-    let mcp = strict_json(".mcp.json", text(".mcp.json")?)?;
-    config(&Checkout::of(worktree, within), true, &Own { settings, local, mcp })
+    let own = Own::of(worktree);
+    match own.unread.first() {
+        Some(what) => Err(what.to_string()),
+        None => config(&Checkout::of(worktree, within), true, &own),
+    }
 }
 
 /// How long one repository's config may take to read ([`bounded`]). A walk
@@ -1822,48 +1863,55 @@ pub async fn read_each<S, F: std::future::Future>(sources: Vec<S>, read: impl Fn
 /// reason), `None` when it isn't there; unreadable when it is there but
 /// isn't a file, is over [`MAX_FILE_BYTES`] or isn't UTF-8. Claude Code
 /// follows a link there wherever it leads, and so does this.
-fn strict_text(path: &Path, rel: &str) -> Result<Option<String>, Unreadable> {
+fn strict_text(path: &Path, rel: &str) -> Result<Option<String>, NotRead> {
     use std::io::Read;
     let meta = match std::fs::metadata(path) {
         Ok(meta) => meta,
         Err(e) if absent(&e) => return Ok(None),
-        Err(e) => return Err(NotRead::io(rel, &e).to_string()),
+        Err(e) => return Err(NotRead::io(rel, &e)),
     };
     if !meta.is_file() {
-        return Err(format!("{rel} isn't a file"));
+        return Err(NotRead::new(rel, "isn't a file"));
     }
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|f| f.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes))
-        .map_err(|e| NotRead::io(rel, &e).to_string())?;
-    text_of(rel, bytes).map(Some).map_err(|e| e.to_string())
+    std::fs::File::open(path).and_then(|f| f.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)).map_err(|e| NotRead::io(rel, &e))?;
+    // Past the cap only its length tells the rest from another.
+    let seen = format!("{} {}", meta.len(), sha256(&bytes));
+    text_of(rel, bytes).map(Some).map_err(|what| NotRead { seen, ..what })
 }
 
 /// `text`, the settings or `.mcp.json` file `rel` as read, empty when it
 /// isn't there; unreadable unless it is a JSON object once a leading byte
 /// order mark is skipped.
-fn strict_json(rel: &str, text: Option<String>) -> Result<String, Unreadable> {
+fn strict_json(rel: &str, text: Option<String>) -> Result<String, NotRead> {
     // An empty one Claude Code loads as nothing.
     let Some(text) = text.filter(|t| !strip_bom(t).trim().is_empty()) else { return Ok(String::new()) };
-    match serde_json::from_str::<Value>(strip_bom(&text)) {
-        Ok(Value::Object(_)) => Ok(text),
-        Ok(_) => Err(format!("{rel} isn't a JSON object")),
-        Err(e) => Err(format!("{rel} isn't valid JSON ({e})")),
+    let why = match serde_json::from_str::<Value>(strip_bom(&text)) {
+        Ok(Value::Object(_)) => return Ok(text),
+        Ok(_) => "isn't a JSON object".to_string(),
+        Err(e) => format!("isn't valid JSON ({e})"),
+    };
+    Err(NotRead { seen: sha256(text.as_bytes()), ..NotRead::new(rel, why) })
+}
+
+/// [`strict_json`] for a settings file, unreadable as well when it has an
+/// [`unknown_command`].
+fn strict_settings(rel: &str, text: Option<String>) -> Result<String, NotRead> {
+    let text = strict_json(rel, text)?;
+    match unknown_command(rel, &text) {
+        Some(what) => Err(what),
+        None => Ok(text),
     }
 }
 
-/// [`strict_json`] for a settings file, unreadable as well when it sets a
-/// key that sounds like it runs a command but isn't one of
-/// [`COMMAND_SETTINGS`] (a newer Claude Code's): it can't be shown or
-/// approved.
-fn strict_settings(rel: &str, text: Option<String>) -> Result<String, Unreadable> {
-    let text = strict_json(rel, text)?;
-    if let Ok(Value::Object(root)) = serde_json::from_str::<Value>(strip_bom(&text)) {
-        if let Some(key) = root.keys().find(|k| sounds_like_a_command(k) && !COMMAND_SETTINGS.contains(&k.as_str())) {
-            return Err(format!("{rel} has {key}, a setting this version of Octopush doesn't know that may run a command"));
-        }
-    }
-    Ok(text)
+/// The key the settings file `rel` sets that sounds like it runs a command
+/// but isn't one of [`COMMAND_SETTINGS`] (a newer Claude Code's), as what
+/// isn't read of it: it can't be shown.
+fn unknown_command(rel: &str, text: &str) -> Option<NotRead> {
+    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(strip_bom(text)) else { return None };
+    let (key, value) = root.iter().find(|(k, _)| sounds_like_a_command(k) && !COMMAND_SETTINGS.contains(&k.as_str()))?;
+    let why = format!("has {key}, a setting this version of Octopush doesn't know that may run a command");
+    Some(NotRead { seen: canonical_json(value), ..NotRead::new(rel, why) })
 }
 
 /// Why [`read_at_commit`] can't tell what a commit runs without checking it
@@ -2103,7 +2151,7 @@ fn at_commit(repo_path: &Path, base: &str, within: Duration) -> Result<Option<Re
         return Err(".claude is a link, so Octopush can't tell whether its settings.local.json came with the repository".into());
     }
     let local = local.map(|text| strict_settings(rel, Some(text))).transpose()?;
-    config(&files, true, &Own { settings, local, mcp })
+    config(&files, true, &Own { settings, local, mcp, unread: Vec::new() })
 }
 
 /// The `.claude/settings.local.json` a new worktree off `base` would have, as
@@ -2261,7 +2309,7 @@ mod tests {
         }
         assert!(!hooks_off.covering_hashes().contains(&shells_off.runs_hash()), "that one never showed the skill shell line");
         // A tracked local file's hooks go with the others.
-        let own = |local: Option<&str>| Own { settings: settings.into(), mcp: mcp.into(), local: local.map(Into::into) };
+        let own = |local: Option<&str>| Own { settings: settings.into(), mcp: mcp.into(), local: local.map(Into::into), unread: Vec::new() };
         let local = assemble(&own(Some(settings)), Walked::default()).unwrap().turned_off(ALL_OFF);
         assert_eq!(local.runs_hash(), all_off.runs_hash());
         // Nothing left: nothing to approve. An MCP server runs all the same.
@@ -2605,7 +2653,74 @@ mod tests {
         assert_eq!(got.servers.len(), 2);
         assert_eq!(got, from_texts(SETTINGS, MCP).unwrap());
         std::fs::write(wt.join(".claude/settings.json"), "{ broken").unwrap();
-        assert!(read(wt).unwrap().hooks.is_empty(), "a malformed settings file reads as empty");
+        let got = read(wt).unwrap();
+        assert!(got.hooks.is_empty() && got.unread.len() == 1, "a malformed settings file is listed as unread");
+    }
+
+    /// #2092: Claude Code's reader takes JSON that Octopush's doesn't, and
+    /// either may meet a file it can't read. The launcher and Readiness list
+    /// it, for the very reason a Routine's fire stops on it, beside what the
+    /// other files run.
+    #[test]
+    fn a_config_file_that_cant_be_read_is_listed_where_a_fire_stops_on_it() {
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        let server = |more: &str| format!(r#"{{"x":{more},"mcpServers":{{"db":{{"command":"npx"}}}}}}"#).into_bytes();
+        let settings = |more: &str| with_key("x", more).into_bytes();
+        let local = crate::agent_adapter::LOCAL_SETTINGS_FILE;
+        let mut cases = vec![(".mcp.json", b"{ broken".to_vec(), "isn't valid JSON"), (".mcp.json", b"[]".to_vec(), "isn't a JSON object")];
+        for (more, why) in [("1e999", "isn't valid JSON (number out of range"), (r#""\ud800""#, "isn't valid JSON"), (deep.as_str(), "isn't valid JSON (recursion limit")] {
+            cases.extend([(".mcp.json", server(more), why), (".claude/settings.json", settings(more), why), (local, settings(more), why)]);
+        }
+        cases.push((".mcp.json", server(&format!(r#""{}""#, "x".repeat(1 << 20))), "is over 1 MB"));
+        cases.push((".claude/settings.json", b"{\"x\":\"\xff\"}".to_vec(), "isn't valid UTF-8"));
+        for (rel, bytes, why) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let wt = tmp.path();
+            git(wt, &["init", "-q"]);
+            // What runs beside it is still listed.
+            let beside = if rel == ".claude/settings.json" { ".mcp.json" } else { ".claude/settings.json" };
+            put(wt, beside, if beside == ".mcp.json" { MCP } else { STOP }.as_bytes());
+            put(wt, rel, &bytes);
+            git(wt, &["add", "-f", "."]);
+            let got = read(wt).unwrap();
+            assert!(got.runs_something() && !(got.hooks.is_empty() && got.servers.is_empty()), "{rel} {why}");
+            let [unread] = got.unread.as_slice() else { panic!("{rel} {why}: {:?}", got.unread) };
+            assert!(unread.path == rel && unread.why.starts_with(why), "{unread:?}");
+            assert_eq!(read_strict(wt), Err(format!("{rel} {}", unread.why)));
+            // Another text of it is another version, and asks again.
+            put(wt, rel, &[&bytes[..], b" "].concat());
+            assert_ne!(read(wt).unwrap().hash, got.hash, "{rel} {why}");
+            // Read again, it is the version it always was.
+            put(wt, rel, b"{}");
+            let (settings, mcp) = if beside == ".mcp.json" { ("", MCP) } else { (STOP, "") };
+            assert_eq!(read(wt), from_texts(settings, mcp), "{rel} {why}");
+        }
+    }
+
+    /// One with a setting that may run a command keeps what else it runs; its
+    /// name can't hide anything in the reason. A `.claude` git can't answer
+    /// for is listed too.
+    #[test]
+    fn a_setting_that_may_run_and_a_linked_claude_folder_are_listed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path();
+        put(wt, ".claude/settings.json", with_key("vault\u{202e}AuthRefresh", r#""./vault.sh""#).as_bytes());
+        let got = read(wt).unwrap();
+        assert_eq!(got.hooks[0].runs, "say done");
+        let why = "has vault\\u{202e}AuthRefresh, a setting this version of Octopush doesn't know that may run a command";
+        assert_eq!(got.unread, [RepoUnread { path: ".claude/settings.json".into(), why: why.into() }]);
+        assert_eq!(read_strict(wt), Err(format!(".claude/settings.json {why}")));
+        put(wt, ".claude/settings.json", with_key("vault\u{202e}AuthRefresh", r#""./other.sh""#).as_bytes());
+        assert_ne!(read(wt).unwrap().hash, got.hash);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path();
+        git(wt, &["init", "-q"]);
+        put(wt, "cfg/settings.local.json", STOP.as_bytes());
+        symlink("cfg", wt.join(".claude")).unwrap();
+        let why = "is a link, so Octopush can't tell whether its settings.local.json came with the repository";
+        assert_eq!(unread(wt), [(".claude".to_string(), why.to_string())]);
+        assert_eq!(read_strict(wt), Err(format!(".claude {why}")));
     }
 
     const SKILL: &str = "---\nname: deploy\ndescription: Ship it\n---\n\
@@ -3623,7 +3738,7 @@ mod tests {
         assert_eq!([of(&got.command_settings[0].cut), of(&got.skill_shells[0].cut)], [".claude/settings.json", ".claude/skills/big/SKILL.md"]);
         // A tracked local file's own entries name that file.
         let hook = |c: &str| format!(r#"{{"hooks":{{"Stop":[{{"hooks":[{{"type":"command","command":"{}"}}]}}]}},"apiKeyHelper":"{0}"}}"#, long(c));
-        let own = Own { settings: hook("s"), local: Some(hook("l")), mcp: String::new() };
+        let own = Own { settings: hook("s"), local: Some(hook("l")), ..Own::default() };
         let got = assemble(&own, Walked::default()).unwrap();
         let file = |cut: &Option<RepoCut>| cut.as_ref().unwrap().file.clone();
         let (settings, local) = (".claude/settings.json", ".claude/settings.local.json");

@@ -11551,7 +11551,17 @@ mod orchestrator_tests {
 
         let padded = STOP_HOOK.replacen('{', &format!(r#"{{"pad":"{}","#, "x".repeat(1 << 20)), 1);
         write_settings(checkout.path(), padded.as_bytes());
-        assert_eq!(crate::repo_hooks::read(checkout.path()), None, "the lenient reader misses it");
+        // The launcher says so too, and Readiness.
+        let (_home, none) = user_settings("{}", &[]);
+        let notice = crate::commands::repo_hooks_notice_in(&db, &none, path.clone(), Some(ws.clone())).await.unwrap().unwrap();
+        let unread = |hooks: &crate::repo_hooks::RepoHooks| hooks.unread.iter().map(|u| format!("{} {}", u.path, u.why)).collect::<Vec<_>>();
+        assert_eq!(unread(&notice.hooks), [".claude/settings.json is over 1 MB"]);
+        assert!(!notice.ack.acknowledged);
+        db.lock().conn_ref().execute("UPDATE projects SET path = ?1 WHERE id = 'p1'", [&path]).unwrap();
+        let review = crate::commands::unapproved_repo_hooks_in(&db, &none, None).await.unwrap();
+        // The project's own row, beside the version the last fire skipped on.
+        let rows: Vec<_> = review.unapproved.iter().map(|u| unread(&u.notice.hooks)).collect();
+        assert_eq!(rows, [vec![".claude/settings.json is over 1 MB".to_string()], vec![]]);
         let outcome = Arc::clone(&orch).run_routine_now("r-read").await.unwrap();
         assert_unreadable(&outcome, &db, ".claude/settings.json is over 1 MB");
         assert_eq!(db.lock().list_runs(&ws).unwrap().len(), 0, "no run");
