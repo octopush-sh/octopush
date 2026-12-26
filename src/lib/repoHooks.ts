@@ -189,7 +189,7 @@ export function repoHooksRows(notice: RepoHooksNotice): RepoHooksRow[] {
     ...notice.servers.flatMap(serverRows),
     ...runningShells(notice).map(shellItem).map(row),
     ...commandSettings(notice).map((s) => row(`${COMMAND_SETTING_WORDS[s.key] ?? s.key} · ${s.runs}${cutNote(s)}`)),
-    ...(notice.unread ?? []).map((u) => row(`Claude Code may load ${u.path}, which Octopush didn't read: it ${u.why}`)),
+    ...(notice.unread ?? []).map((u) => row(`Claude Code may load ${u.path}, which Octopush didn't read: it ${u.why}${u.missing ? `, so ${u.missing} aren't listed here` : ""}`)),
   ];
 }
 

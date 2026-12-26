@@ -306,11 +306,11 @@ describe("repoHooksItems", () => {
   });
 
   it("says why a config file isn't read, beside what the others run (#2092)", () => {
-    const unread = [{ path: ".mcp.json", why: "isn't valid JSON (number out of range at line 3 column 14)" }];
+    const unread = [{ path: ".mcp.json", why: "isn't valid JSON (number out of range at line 3 column 14)", missing: "its MCP servers" }];
     const beside = { ...notice([{ event: "Stop", matcher: null, kind: "command", runs: "a" }], []), unread };
     expect(repoHooksItems(beside)).toEqual([
       "Stop · a",
-      "Claude Code may load .mcp.json, which Octopush didn't read: it isn't valid JSON (number out of range at line 3 column 14)",
+      "Claude Code may load .mcp.json, which Octopush didn't read: it isn't valid JSON (number out of range at line 3 column 14), so its MCP servers aren't listed here",
     ]);
     expect(repoHooksApproval({ ...notice([], []), unread })).toBe("pending");
   });

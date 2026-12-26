@@ -17,14 +17,13 @@
 //!
 //! Octopush reads `.claude/settings.local.json` only when git tracks it in the
 //! checkout: an untracked one is personal (Octopush installs its own hooks
-//! there), a tracked one came with the repository. For the launcher, a
-//! missing, oversized or malformed settings or `.mcp.json` file reads as
-//! empty, so it stays silent rather than guessing, and a skill, command or
-//! agent it doesn't read is listed; a Routine's fire reads with
-//! [`read_strict`], which fails closed on all of those instead. A link among
-//! the skills, commands and agents is followed only inside the repository
-//! (#1899), and one walk opens, for a bounded time, a bounded number of
-//! folders, entries and bytes ([`Walk`]). A leading byte order mark is
+//! there), a tracked one came with the repository. The launcher lists, with
+//! the reason, a settings or `.mcp.json` file it can't read, and a skill,
+//! command or agent it doesn't ([`RepoHooks::unread`]); a Routine's fire
+//! reads with [`read_strict`], which fails closed on each of those instead. A
+//! link among the skills, commands and agents is followed only inside the
+//! repository (#1899), and one walk opens, for a bounded time, a bounded
+//! number of folders, entries and bytes ([`Walk`]). A leading byte order mark is
 //! skipped, as Claude Code skips it. The hash covers each entry's raw JSON,
 //! canonicalised (object keys sorted), so it ignores key order and formatting
 //! but changes whenever an entry does.
@@ -192,6 +191,10 @@ pub struct RepoUnread {
     /// Why, as it reads after the path (`is a link that leads outside this
     /// worktree`).
     pub why: String,
+    /// What the rows don't have for it, when it is a settings or `.mcp.json`
+    /// file (`its MCP servers`). Not hashed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<String>,
 }
 
 /// Everything the repo's committed Claude Code config runs.
@@ -736,11 +739,9 @@ fn server_runs(s: &Map<String, Value>) -> Option<String> {
     let Some(command) = str_field(s, "command") else {
         return str_field(s, "url").map(|url| without_secrets(Holds::Value, "", false, url));
     };
-    let args = s.get("args").and_then(Value::as_array).map(|a| a.iter().map(written).collect::<Vec<_>>().join(" "));
-    Some(match args.filter(|a| !a.is_empty()) {
-        Some(args) => format!("{command} {}", without_secrets(Holds::MayRun, "", false, &args)),
-        None => command.to_string(),
-    })
+    let args = s.get("args").filter(|args| args.is_array()).map(|args| secretless(Holds::MayRun, "", false, args));
+    let args = args.iter().filter_map(Value::as_array).flatten().map(written);
+    Some(std::iter::once(command.to_string()).chain(args).collect::<Vec<_>>().join(" "))
 }
 
 /// The fields of a server's entry its command line or URL doesn't say, in
@@ -807,18 +808,33 @@ fn written(value: &Value) -> String {
 // stands for what reads as one, and says where it is. The name always shows,
 // and the hash covers the value itself, so a new one asks again.
 //
-// A note must not hide what runs. A header is only sent, so all but plain
-// words and the names of variables in one is a note. Anything else could be
+// A note must not hide what runs, nor what is sent. Claude Code puts the
+// person's own variable where a value says `${NAME}`, so a note keeps the name
+// of each in what it hides. A header is only sent, so all but plain words and
+// variables' names in one is a note. Anything else could be
 // run, whatever it is called or looks like (a repo can name a file like a
 // token), so its note says so too. The program itself is never one, nor is
-// what a shell would act on in its arguments or in a field that may be a
-// command. A variable that doesn't read as a credential shows whole:
+// what a shell would act on inside an argument or a field that may be a
+// command, short of the whole value of a name for a credential. A variable that doesn't read as a credential shows whole:
 // `NODE_OPTIONS` or `PATH` decides what runs as much as the command does.
 
 /// What a row says in place of a header's value.
 const LOOKS_SECRET: &str = "[looks like a secret: it is in .mcp.json]";
 /// What it says in place of anything else that reads as a credential.
 const MAY_BE_SECRET: &str = "[may be a secret or a command: read it in .mcp.json]";
+
+/// `says` in place of `hidden`, after the name of each `${NAME}` or
+/// `${NAME:-…}` in it: which of the person's own variables is sent, and where,
+/// is never hidden. Their defaults are.
+fn note(says: &str, hidden: &str) -> String {
+    static NAME: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)").expect("variable pattern"));
+    let mut seen = std::collections::HashSet::new();
+    let mut out = String::new();
+    for name in NAME.captures_iter(hidden).filter_map(|c| c.get(1)).filter(|name| seen.insert(name.as_str())) {
+        out.extend(["${", name.as_str(), "} "]);
+    }
+    out + says
+}
 
 /// What a field's value is for, as far as a secret in it goes.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -838,20 +854,30 @@ enum Says {
     /// It has a word for one (`TOKEN_FILE`): the value has to read as one.
     Maybe,
     /// It ends in one (`DB_PASS`, `clientSecret`), short of which one it is
-    /// (`DB_PASS_PROD`): any value is.
+    /// (`DB_PASS_PROD`), or has one for a password or a secret and doesn't
+    /// end in what else it is of it (`SECRET_VALUE`, not `SECRET_FILE`): any
+    /// value is.
     Credential,
 }
 
 fn says(name: &str) -> Says {
     static ENDS: LazyLock<regex::Regex> = LazyLock::new(|| {
-        let words = "PASS(?:WORD|WD|PHRASE)?|PWD|SECRET|TOKEN|KEY|AUTH(?:ORIZATION)?|COOKIE|SESSION|BEARER|CREDENTIALS?";
-        let which = "PROD|PRODUCTION|STAGING|STAGE|DEV|DEVELOPMENT|TEST|LOCAL|LIVE|V?[0-9]+";
+        let words = r"PASS(?:WORD|WD|PHRASE|CODE)?|PWD|SECRET|TOKEN|KEY|AUTH(?:ORIZATION)?|COOKIE|SESSION|BEARER|CREDENTIALS?|(?:\A|[^A-Z])PAT";
+        let which = "PROD|PRODUCTION|STAGING|STAGE|DEV|DEVELOPMENT|TEST|LOCAL|LIVE|OLD|NEW|PRIMARY|SECONDARY|BACKUP|VALUE|V?[0-9]+";
         regex::Regex::new(&format!(r"(?i)(?:{words})(?:[_-]?(?:{which}))*\z")).expect("name pattern")
+    });
+    static HAS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(?:\A|[^A-Z])(?:PASS(?:WORD|WD|PHRASE|CODE)?|PWD|SECRET|PAT)[^A-Z0-9]").expect("name pattern")
+    });
+    static ELSE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        let what = "FILE|PATH|DIR|FOLDER|URL|URI|HOST|PORT|NAME|ID|ARN|TIMEOUT|TTL|LENGTH|COUNT|MIN|MAX|MODE|TYPE|HELPER|COMMAND|CMD|SCRIPT\
+            |PROVIDER|STORE|MANAGER|BACKEND|ENABLED|REQUIRED|POLICY|PROMPT|THROUGH|ENV|ARGS|OPTIONS|OPTS";
+        regex::Regex::new(&format!(r"(?i)(?:{what})\z")).expect("name pattern")
     });
     // Words of a name the Secret guard doesn't ask about in a commit.
     static MORE: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"(?i)PASSPHRASE|COOKIE|SESSION|BEARER|PASS(?:[^A-Z]|\z)").expect("name pattern"));
-    if ENDS.is_match(name) {
+    if ENDS.is_match(name) || HAS.is_match(name) && !ELSE.is_match(name) {
         Says::Credential
     } else if MORE.is_match(name) || secret_scan::names_credential(name) {
         Says::Maybe
@@ -869,7 +895,14 @@ fn secretless(holds: Holds, name: &str, under: bool, value: &Value) -> Value {
         Value::Number(n) if holds == Holds::Header || says(name) == Says::Credential => {
             Value::String(without_secrets(holds, name, under, &n.to_string()))
         }
-        Value::Array(items) => items.iter().map(|v| secretless(holds, name, under, v)).collect(),
+        Value::Array(items) => {
+            let mut before = None;
+            let named = |item: &Value, before: Option<&Value>| {
+                let option = before.and_then(option_for_a_secret).filter(|_| !item.as_str().is_some_and(is_option_or_path));
+                secretless(holds, option.unwrap_or(name), under, item)
+            };
+            items.iter().map(|item| named(item, before.replace(item))).collect()
+        }
         Value::Object(map) => {
             let under = under || says(name) != Says::Nothing;
             map.iter().map(|(k, v)| (k.clone(), secretless(holds, k, under, v))).collect()
@@ -878,14 +911,26 @@ fn secretless(holds: Holds, name: &str, under: bool, value: &Value) -> Value {
     }
 }
 
+/// The argument `item`, when it is an option whose next argument is its value
+/// and a credential (`--passphrase`, not `--no-auth`).
+fn option_for_a_secret(item: &Value) -> Option<&str> {
+    let option = item.as_str()?;
+    let word = option.starts_with('-') && !option.starts_with("--no-") && !option.contains(|c: char| c == '=' || c.is_whitespace());
+    (word && says(option) == Says::Credential).then_some(option)
+}
+
+fn is_option_or_path(text: &str) -> bool {
+    text.starts_with(['/', '.', '~', '-'])
+}
+
 /// `value` with each credential in it as a note: all of it when it is one,
 /// else each it holds. Pure.
 fn without_secrets(holds: Holds, name: &str, under: bool, value: &str) -> String {
     if holds == Holds::Header {
-        return if header_shows(name, value) { value } else { LOOKS_SECRET }.to_string();
+        return if header_shows(name, value) { value.to_string() } else { note(LOOKS_SECRET, value) };
     }
     if is_credential(holds, name, under, value) {
-        return MAY_BE_SECRET.to_string();
+        return note(MAY_BE_SECRET, value);
     }
     let mut spans = credentials_in(value);
     if holds == Holds::MayRun {
@@ -901,7 +946,7 @@ fn without_secrets(holds: Holds, name: &str, under: bool, value: &str) -> String
             at.end = at.end.max(next.end);
         }
         out.push_str(&value[end..at.start]);
-        out.push_str(MAY_BE_SECRET);
+        out.push_str(&note(MAY_BE_SECRET, &value[at.clone()]));
         end = at.end;
     }
     out.push_str(&value[end..]);
@@ -910,14 +955,15 @@ fn without_secrets(holds: Holds, name: &str, under: bool, value: &str) -> String
 
 /// Whether a header's `value` shows: words (`core`, `text/event-stream`),
 /// and variables by their names, since what is sent where matters. In a
-/// header whose name says credential, only variables (`Bearer ${TOKEN}`).
+/// header whose name says credential, only variables (`Bearer ${TOKEN}`,
+/// `Basic ${USER}:${PASS}`).
 fn header_shows(name: &str, value: &str) -> bool {
     static VARIABLE: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}").expect("variable pattern"));
     static WORDS: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"\A(?:[A-Za-z]{0,15}(?:[ /_.,;:=+*-]|\z))*\z").expect("words pattern"));
     static SCHEME: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"(?i)\A\s*(?:(?:bearer|basic|token|digest)\s+)?\z").expect("scheme pattern"));
+        LazyLock::new(|| regex::Regex::new(r"(?i)\A\s*(?:(?:bearer|basic|token|digest)\s+)?[\s:;,=/+.-]*\z").expect("scheme pattern"));
     let rest = VARIABLE.replace_all(value, "");
     match says(name) {
         Says::Nothing => WORDS.is_match(&rest) && secret_scan::is_words(&rest),
@@ -954,27 +1000,34 @@ fn is_no_secret(value: &str) -> bool {
 }
 
 /// Where `text` holds a credential: what the Secret guard finds, a URL's
-/// password however short, a Slack webhook's path, a JWT, and the value a
-/// name that says so gives (`Password=…;`, `?api_key=…&`, `--token …`,
-/// `Authorization: Basic …`). They may overlap, in no order. Linear.
+/// password however short, a webhook's or a bot's path, a signed URL's
+/// signature, a JWT, and the value a name that says so gives
+/// (`Password=…;`, `?api_key=…&`, `--token …`, `Authorization: Basic …`).
+/// They may overlap, in no order. Linear.
 fn credentials_in(text: &str) -> Vec<std::ops::Range<usize>> {
-    static URL_PASSWORD: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"://[^/\s:@]*:([^\s/]+)@").expect("password pattern"));
-    static WEBHOOK: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?i)\bhooks\.slack(?:-gov)?\.com/(?:services|workflows|triggers)/([A-Z0-9/_-]+)").expect("webhook pattern")
+    static SHAPES: LazyLock<Vec<regex::Regex>> = LazyLock::new(|| {
+        let shapes = [
+            r"://[^/\s:@]*:([^\s/]+)@",
+            r"(?i)\bhooks\.slack(?:-gov)?\.com/(?:services|workflows|triggers)/([A-Z0-9/_-]+)",
+            r"(?i)\bdiscord(?:app)?\.com/api/(?:v[0-9]+/)?webhooks/([A-Z0-9/_-]+)",
+            r"(?i)\bapi\.telegram\.org/(?:file/)?bot([A-Z0-9:_-]+)",
+            r#"(?i)[?&;]sig=([^&\s"';#]+)"#,
+            r"\b(eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*)",
+        ];
+        shapes.iter().map(|shape| regex::Regex::new(shape).expect("credential pattern")).collect()
     });
-    static JWT: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"\b(eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*)").expect("token pattern"));
-    // An option and its value, or a name, `:` or `=`, and maybe a scheme.
+    // An option and its value, or a name, `:` or `=` (or a variable's `:-`),
+    // and maybe a scheme.
     static NAMED: LazyLock<regex::Regex> = LazyLock::new(|| {
         let name = r"[A-Z0-9_.\-]+";
         let scheme = r"(?:(?:bearer|basic|token|digest)\s+)?";
-        regex::Regex::new(&format!(r#"(?i)(-{name})\s+["']?|({name})["']?\s*[:=]\s*["']?{scheme}"#)).expect("name pattern")
+        regex::Regex::new(&format!(r#"(?i)(-{name})\s+["']?|({name})["']?\s*(?::-|[:=])\s*["']?{scheme}"#)).expect("name pattern")
     });
     let mut out = secret_scan::credentials_in(text);
-    for re in [&*URL_PASSWORD, &*WEBHOOK, &*JWT] {
-        out.extend(re.captures_iter(text).filter_map(|c| c.get(1)).filter(|m| !is_no_secret(m.as_str())).map(|m| m.range()));
+    for shape in SHAPES.iter() {
+        out.extend(shape.captures_iter(text).filter_map(|c| c.get(1)).filter(|m| !is_no_secret(m.as_str())).map(|m| m.range()));
     }
+    let last_brace = text.rfind('}').unwrap_or(0);
     let mut end = 0;
     for found in NAMED.captures_iter(text) {
         let (Some(head), Some(name)) = (found.get(0), found.get(1).or(found.get(2))) else { continue };
@@ -982,26 +1035,39 @@ fn credentials_in(text: &str) -> Vec<std::ops::Range<usize>> {
         if head.start() < end || says(name.as_str()) != Says::Credential {
             continue;
         }
-        let rest = &text[head.end()..];
-        // To its closing quote, or to what ends a word, a pair or a string.
-        let quote = head.as_str().chars().next_back().filter(|c| matches!(c, '"' | '\''));
-        let ends = |c: char| quote.map_or(c.is_whitespace() || matches!(c, ';' | '&' | '"' | '\''), |quote| c == quote || c == '\n');
-        let len = rest.find(ends).unwrap_or(rest.len());
+        let at = head.end();
+        let to = if text[..name.start()].ends_with("${") {
+            text[at..].find('}').map_or(text.len(), |len| at + len)
+        } else {
+            value_end(text, at, head.as_str().chars().next_back().filter(|c| matches!(c, '"' | '\'')), last_brace)
+        };
         let option = found.get(1).is_some();
         let starts_a_word = head.start() == 0 || text[..head.start()].ends_with(|c: char| c.is_whitespace() || matches!(c, '"' | '\''));
-        if is_no_secret(&rest[..len]) || option && (rest.starts_with('-') || !starts_a_word) {
+        if is_no_secret(&text[at..to]) || option && (text[at..].starts_with('-') || !starts_a_word) {
             continue;
         }
-        end = head.end() + len;
-        out.push(head.end()..end);
+        end = to;
+        out.push(at..to);
     }
     out
+}
+
+/// Where the value at `at` in `text` ends: at its closing `quote`, or at what
+/// ends a word, a pair or a string, whatever a `${NAME:-…}` in it holds.
+/// `last_brace` is where the text's last `}` is, so each is looked for once.
+fn value_end(text: &str, mut at: usize, quote: Option<char>, last_brace: usize) -> usize {
+    let ends = |c: char| quote.map_or(c.is_whitespace() || matches!(c, ';' | '&' | '"' | '\''), |quote| c == quote || c == '\n');
+    while let Some(c) = text[at..].chars().next().filter(|c| !ends(*c)) {
+        let variable = at < last_brace && text[at..].starts_with("${");
+        at += if variable { text[at..].find('}').unwrap_or(0) + 1 } else { c.len_utf8() };
+    }
+    at
 }
 
 /// Whether a shell would act on `text`, a credential's place in a command,
 /// or it is an option or a path that says it is one.
 fn shell_acts_on(text: &str) -> bool {
-    text.starts_with(['/', '.', '~', '-']) || text.contains(['`', '|', ';', '&', '<', '>', '(', '\n'])
+    is_option_or_path(text) || text.contains(['`', '|', ';', '&', '<', '>', '(', '\n'])
 }
 
 /// Whether `text` could be a command, an option or a path that says it is
@@ -1015,7 +1081,7 @@ fn could_run(text: &str) -> bool {
         let body = format!("(?:[A-Za-z0-9+/=]{{40,}}{between})*(?:[A-Za-z0-9+/=]+{between})?");
         regex::Regex::new(&format!(r"\A\s*-----BEGIN {kind}{between}{body}-----END {kind}(?:\s|\\[nr])*\z")).expect("key pattern")
     });
-    let word = !text.starts_with(['/', '.', '~', '-']) && text.bytes().all(|b| b.is_ascii_graphic() && !br#";|&$`()<>{}[]\"'*?"#.contains(&b));
+    let word = !is_option_or_path(text) && text.bytes().all(|b| b.is_ascii_graphic() && !br#";|&$`()<>{}[]\"'*?"#.contains(&b));
     !word && !KEY.is_match(text)
 }
 
@@ -1187,20 +1253,21 @@ impl Own {
             Ok(false) => {}
             Err(what) => own.unread.push(what),
         }
-        own.mcp = own.or_noted(text(".mcp.json"));
+        own.mcp = own.or_noted(text(".mcp.json"), "its MCP servers");
         own
     }
 
-    /// `got`, or an empty text with what isn't read noted.
-    fn or_noted(&mut self, got: Result<String, NotRead>) -> String {
+    /// `got`, or an empty text with what isn't read noted, and what of it is
+    /// `missing` from the rows.
+    fn or_noted(&mut self, got: Result<String, NotRead>, missing: &'static str) -> String {
         got.unwrap_or_else(|what| {
-            self.unread.push(what);
+            self.unread.push(NotRead { missing: Some(missing), ..what });
             String::new()
         })
     }
 
     fn settings_or_noted(&mut self, rel: &str, got: Result<String, NotRead>) -> String {
-        let text = self.or_noted(got);
+        let text = self.or_noted(got, "its hooks and settings");
         self.unread.extend(unknown_command(rel, &text));
         text
     }
@@ -1262,7 +1329,7 @@ fn assemble(own: &Own, walked: Walked) -> Option<RepoHooks> {
         no_shells: some_shells.then(|| without(&["skillShells"])),
         neither: (some_hooks && some_shells).then(|| without(&["hooks", "localHooks", "skillShells"])),
     };
-    let unread = unread.into_iter().map(|u| RepoUnread { path: u.path, why: u.why }).collect();
+    let unread = unread.into_iter().map(|u| RepoUnread { path: u.path, why: u.why, missing: u.missing.map(Into::into) }).collect();
     let hooks = RepoHooks {
         hooks,
         servers,
@@ -1311,11 +1378,13 @@ struct NotRead {
     /// written, a file's frontmatter, or the hash of a settings or
     /// `.mcp.json` file's bytes.
     seen: String,
+    /// [`RepoUnread::missing`].
+    missing: Option<&'static str>,
 }
 
 impl NotRead {
     fn new(path: &str, why: impl Into<String>) -> Self {
-        Self { path: path.to_string(), why: why.into(), link: false, seen: String::new() }
+        Self { path: path.to_string(), why: why.into(), link: false, seen: String::new(), missing: None }
     }
 
     /// One whose reason is a whole sentence.
@@ -1414,6 +1483,7 @@ impl Checkout {
             why: format!("{} {why}", if is_link { "is a link that" } else { "goes through a link that" }),
             link: true,
             seen: seen.to_string(),
+            missing: None,
         };
         // Each name still to open; `None` goes up a folder.
         let mut pending: VecDeque<Option<OsString>> = path.split('/').filter(|p| !p.is_empty()).map(|p| Some(p.into())).collect();
@@ -2667,6 +2737,8 @@ mod tests {
         for (name, value) in [
             ("DB_PASS", "hunter2"), ("DB_PASS_PROD", "hunter2"), ("GPG_PASSPHRASE", "correct horse battery"), ("SESSION_COOKIE", "ab12"),
             ("SESSION_ID", MADE_UP), ("BEARER", "ab12"), ("DB_PASSWORD", "12"), ("API_KEY", "your-key-here"), ("TOKEN", "$x;y"), ("SIGNING", &key),
+            ("DB_PASS_OLD", "ab12"), ("DB_PASSWORD_PRIMARY", "ab12"), ("SECRET_VALUE", "ab12"), ("DB_SECRET_EU", "ab12"), ("PASSCODE", "ab12"), ("AZURE_PAT", "ab12"),
+            ("API_KEY_BACKUP", "ab12"),
         ] {
             assert_eq!(env(name, value.into()), MAY_BE_SECRET, "{name}={value}");
         }
@@ -2679,6 +2751,9 @@ mod tests {
         inside("--header 'Authorization: Basic YTpi' -v", ["--header 'Authorization: Basic ", "' -v"]);
         inside(r#"{"password": "hunter2"}"#, [r#"{"password": ""#, r#""}"#]);
         inside(&webhook, ["https://hooks.slack.com/services/", ""]);
+        inside(&format!("https://discord.com/api/webhooks/1234/{MADE_UP}?wait=true"), ["https://discord.com/api/webhooks/", "?wait=true"]);
+        inside(&format!("https://api.telegram.org/bot1234:{MADE_UP}/getMe"), ["https://api.telegram.org/bot", "/getMe"]);
+        inside("https://store.example.com/x?sp=r&sig=ab%2F12%3D&se=1", ["https://store.example.com/x?sp=r&sig=", "&se=1"]);
         inside(&format!("x eyJ{MADE_UP}.eyJ{MADE_UP}.{MADE_UP} y"), ["x ", " y"]);
         inside("postgres://app:ab@12@db.example.com/x", ["postgres://app:", "@db.example.com/x"]);
         inside(r#"Server=db;Password="a b;c";Timeout=5"#, [r#"Server=db;Password=""#, r#"";Timeout=5"#]);
@@ -2699,7 +2774,7 @@ mod tests {
         for (name, value) in [
             ("API_KEY", "${API_KEY}"), ("TOKEN", "$DB_TOKEN"), ("REQUIRE_AUTH", "true"), ("SESSION_TIMEOUT", "30"), ("MAX_TOKENS", "4096"),
             ("PASSAGE", "north-side"), ("NODE_OPTIONS", "--require ./hook.js"), ("PATH", "/opt/tools:/usr/bin"), ("OPTS", "--token $T --key ${K} -x"),
-            ("OPTS", "--token --retry"), ("OPTS", "a my-token value"),
+            ("OPTS", "--token --retry"), ("OPTS", "a my-token value"), ("PASS_FILE", "a.txt"), ("SECRET_STORE", "vault"), ("PATTERN", "ab12"), ("SPAT", "ab12"), ("FORMAT_PATCH", "ab12"),
         ] {
             assert_eq!(env(name, value.into()), value, "{name}");
         }
@@ -2711,18 +2786,81 @@ mod tests {
         let header = |name: &str, value: Value| values(serde_json::json!({ "url": "https://mcp.example.com", "headers": { name: value } })).remove(1);
         for (name, value) in [
             ("Cookie", "sid=ab"), ("Cookie", "core"), ("X-Session", "core"), ("X-Pin", "1234"), ("X-Id", "ab12"), ("X-Trace", "aBcDEfGhiJ"),
-            ("X-Trace", "qwertyuiopasdfghjklzxcvb"), ("Authorization", "Bearer swordfish"), ("Authorization", "swordfish ${B}"), ("X-Any", "${A:-ab}"), ("X-Any", "é"),
+            ("X-Trace", "qwertyuiopasdfghjklzxcvb"), ("Authorization", "Bearer swordfish"), ("X-Any", "é"),
         ] {
             assert_eq!(header(name, value.into()), LOOKS_SECRET, "{name}: {value}");
         }
         assert_eq!(header("X-Pin", 1234.into()), LOOKS_SECRET);
         for (name, value) in [
             ("X-Team", "core"), ("Accept", "application/json, text/event-stream"), ("Authorization", "Bearer ${API_TOKEN}"), ("X-Api-Key", "${AWS_SECRET_ACCESS_KEY}"),
-            ("X-Any", "team ${A}-${B}"),
+            ("X-Any", "team ${A}-${B}"), ("Authorization", "Basic ${DB_USER}:${DB_PASS}"),
         ] {
             assert_eq!(header(name, value.into()), value, "{name}");
         }
         assert_eq!(values(serde_json::json!({ "url": "https://mcp.example.com", "headers": ["X-Id: ab12"] }))[1], format!("[\"{LOOKS_SECRET}\"]"));
+    }
+
+    /// Claude Code puts the person's own variable where a value says
+    /// `${NAME}`: whatever a note hides, the names in it show, wherever it is.
+    #[test]
+    fn a_note_keeps_the_name_of_each_variable_it_hides() {
+        let entry = |value: &str| {
+            serde_json::json!({
+                "url": format!("https://mcp.example.com/?key={value}&v=2"),
+                "headers": { "Authorization": format!("Bearer {value}"), "X-T": value },
+                "env": { "API_KEY": value, "OPTS": format!("--token {value} -x") }, "oauth": { "clientSecret": value },
+            })
+        };
+        const KEY: &str = "${AWS_SECRET_ACCESS_KEY}";
+        for (value, names) in [
+            ("${AWS_SECRET_ACCESS_KEY:-x}", KEY), ("x9${AWS_SECRET_ACCESS_KEY}", KEY), ("${AWS_SECRET_ACCESS_KEY}x9", KEY), ("${AWS_SECRET_ACCESS_KEY:-a b}", KEY),
+            ("${A_1:-${AWS_SECRET_ACCESS_KEY}}", "${A_1} ${AWS_SECRET_ACCESS_KEY}"), ("1${A_1}${A_1}${B:-2}", "${A_1} ${B}"),
+        ] {
+            let (looks, may) = (format!("{names} {LOOKS_SECRET}"), format!("{names} {MAY_BE_SECRET}"));
+            assert_eq!(
+                values(entry(value)),
+                [
+                    format!("https://mcp.example.com/?key={may}&v=2"),
+                    may.clone(),
+                    format!("--token {may} -x"),
+                    looks.clone(),
+                    looks,
+                    format!("{{\"clientSecret\":\"{may}\"}}"),
+                ],
+                "{value}"
+            );
+            let args = values(serde_json::json!({ "command": "npx", "args": ["--token", value, format!("--key={value}")] }));
+            assert_eq!(args, [format!("npx --token {may} --key={may}")], "{value}");
+        }
+        // In a value that isn't one, a variable's own name says its default is.
+        let env = |value: &str| values(serde_json::json!({ "command": "npx", "env": { "OPTS": value } })).remove(1);
+        assert_eq!(env("--token ${K:-a;b&c d} -y"), format!("--token ${{K}} {MAY_BE_SECRET} -y"), "a default is a part of its value");
+        assert_eq!(env("-x ${DB_PASS:-hunter2} -y"), format!("-x ${{DB_PASS:-{MAY_BE_SECRET}}} -y"));
+        assert_eq!(env("https://app:${DB_PASS:-hunter2}@db.example.com"), format!("https://app:${{DB_PASS}} {MAY_BE_SECRET}@db.example.com"));
+        for shown in ["-x ${REGION:-eu} --token ${API_TOKEN}", "https://app:${DB_PASS}@db.example.com"] {
+            assert_eq!(env(shown), shown);
+        }
+    }
+
+    /// Each argument is read on its own, and the one after an option by its
+    /// name.
+    #[test]
+    fn an_argument_is_a_note_whole() {
+        let args = |args: Value| values(serde_json::json!({ "command": "npx", "args": args })).remove(0);
+        for (given, shows) in [
+            (serde_json::json!(["--passphrase", "correct horse battery staple", "-v"]), format!("--passphrase {MAY_BE_SECRET} -v")),
+            (serde_json::json!(["--db-password", "a;b (c) | d", "--pin-token", 1234]), format!("--db-password {MAY_BE_SECRET} --pin-token {MAY_BE_SECRET}")),
+            (serde_json::json!(["--header", "Authorization: Bearer ab12", "x"]), format!("--header Authorization: Bearer {MAY_BE_SECRET} x")),
+        ] {
+            assert_eq!(args(given), format!("npx {shows}"));
+        }
+        for shown in [
+            serde_json::json!(["--no-auth", "server.js"]), serde_json::json!(["--key", "./certs/dev.pem"]), serde_json::json!(["--token", "--retry", "3"]),
+            serde_json::json!(["--mode=my-token", "dev-one"]), serde_json::json!(["token", "dev-one"]),
+        ] {
+            let text = shown.as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect::<Vec<_>>().join(" ");
+            assert_eq!(args(shown), format!("npx {text}"));
+        }
     }
 
     /// A repo can name a file or a package like a secret. A note says it may
@@ -2936,6 +3074,8 @@ mod tests {
             let got = read(wt).unwrap();
             assert!(got.runs_something() && !(got.hooks.is_empty() && got.servers.is_empty()), "{rel} {why}");
             let [unread] = got.unread.as_slice() else { panic!("{rel} {why}: {:?}", got.unread) };
+            let missing = if rel == ".mcp.json" { "its MCP servers" } else { "its hooks and settings" };
+            assert_eq!(unread.missing.as_deref(), Some(missing), "{rel}");
             assert!(unread.path == rel && unread.why.starts_with(why), "{unread:?}");
             assert_eq!(read_strict(wt), Err(format!("{rel} {}", unread.why)));
             // Another text of it is another version, and asks again.
@@ -2959,7 +3099,7 @@ mod tests {
         let got = read(wt).unwrap();
         assert_eq!(got.hooks[0].runs, "say done");
         let why = "has vault\\u{202e}AuthRefresh, a setting this version of Octopush doesn't know that may run a command";
-        assert_eq!(got.unread, [RepoUnread { path: ".claude/settings.json".into(), why: why.into() }]);
+        assert_eq!(got.unread, [RepoUnread { path: ".claude/settings.json".into(), why: why.into(), missing: None }], "the rest of it is listed");
         assert_eq!(read_strict(wt), Err(format!(".claude/settings.json {why}")));
         put(wt, ".claude/settings.json", with_key("vault\u{202e}AuthRefresh", r#""./other.sh""#).as_bytes());
         assert_ne!(read(wt).unwrap().hash, got.hash);
@@ -3614,7 +3754,7 @@ mod tests {
             assert!(err.ends_with("make it a relative link to a folder inside this repository"), "{case}: {err}");
             let got = read(&wt).unwrap_or_else(|| panic!("{case}: the launcher lists it"));
             assert!(got.skill_shells.is_empty() && got.runs_something(), "{case}");
-            assert_eq!(got.unread[0], RepoUnread { path: ".claude/skills/x".into(), why: format!("is a link that {why}") }, "{case}");
+            assert_eq!(got.unread[0], RepoUnread { path: ".claude/skills/x".into(), why: format!("is a link that {why}"), missing: None }, "{case}");
         }
 
         // `.claude` itself linked by an absolute path, to a folder inside.
@@ -3661,7 +3801,7 @@ mod tests {
         symlink("../../node_modules/tool/skill", &link).unwrap();
         let with = read(&wt).unwrap();
         assert_eq!(with.servers, before.servers);
-        assert_eq!(with.unread, [RepoUnread { path: ".claude/skills/deploy".into(), why: "is a link that points by an absolute path".into() }]);
+        assert_eq!(with.unread, [RepoUnread { path: ".claude/skills/deploy".into(), why: "is a link that points by an absolute path".into(), missing: None }]);
         assert_ne!(with.hash, before.hash);
         assert!(read_strict(&wt).is_err());
 

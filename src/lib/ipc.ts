@@ -3220,8 +3220,9 @@ export interface RepoHooksNotice {
   commandSettings?: { key: string; runs: string; cut?: RepoCut }[];
   /** The skills, commands and agents Claude Code may load that Octopush
    *  didn't read, by path, and why, as it reads after "it" ("is a link that
-   *  leads outside this worktree"). */
-  unread?: { path: string; why: string }[];
+   *  leads outside this worktree"); for a settings or `.mcp.json` file, what
+   *  the rows don't have for it ("its MCP servers", #2092). */
+  unread?: { path: string; why: string; missing?: string }[];
   /** Why Octopush stopped before it had read every skill, command and agent
    *  ("there are more than 1000 folders in …", "reading them took more than
    *  5 s"); the entries it had read are listed all the same. */
