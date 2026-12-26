@@ -2006,7 +2006,8 @@ impl Orchestrator {
                 // keeps its artifact (Review and Approve use the real result),
                 // and drops the session: its transcript was never written, so
                 // a Resume must start fresh instead of `--resume`-ing it. One
-                // stopped after it had answered keeps both (#1820).
+                // that had answered before it was stopped or a later turn broke
+                // keeps both (#1820).
                 let session_not_saved = crate::orchestrator::cli_runner::is_session_not_saved(&err);
                 let kept_artifact = if (session_not_saved || outcome.cli.keeps_answer) && !outcome.artifact.text.trim().is_empty() {
                     Some(serde_json::to_string(&outcome.artifact)?)
@@ -3603,8 +3604,8 @@ impl Orchestrator {
                         // left it — the following review stage catches any gaps
                         // and loops back (the pipeline-native recovery).
                         // One that kept its real answer (it could not save its
-                        // session, or it was stopped after it answered) is
-                        // accepted with that, not a stub.
+                        // session, or it was stopped or broke after it
+                        // answered) is accepted with that, not a stub.
                         let kept = s
                             .artifact
                             .as_deref()

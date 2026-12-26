@@ -27194,10 +27194,11 @@ mod crew_tests {
 #[cfg(test)]
 mod background_wait_tests {
     use crate::orchestrator::cli_runner::{
-        background_cut_line, ceiling_stopped_work, joined_result_line, parse_cli_result, read_stream, with_background_cut,
-        BackgroundWatch, CliDialect, LongWait, ReadEnd, ReadLimits,
+        background_cut_line, ceiling_stopped_work, failed_stage, joined_result_line, keeping_answer, parse_cli_result, read_stream,
+        with_background_notes, Answers, BackgroundWatch, CliDialect, LongWait, ReadEnd, ReadLimits, Stderr, PASS_WITHDRAWN, SESSION_NOT_SAVED,
     };
-    use crate::orchestrator::types::{ArtifactKind, ReviewVerdict, StageStatus};
+    use crate::orchestrator::runner::parse_verdict;
+    use crate::orchestrator::types::{ArtifactKind, ReviewVerdict, StageOutcome, StageStatus};
     use serde_json::{json, Value};
     use std::time::{Duration, Instant};
     use tokio::io::AsyncWriteExt;
@@ -27302,6 +27303,23 @@ mod background_wait_tests {
         );
     }
 
+    /// Claude Code may hold its `result` until the background work is done.
+    #[tokio::test]
+    async fn a_turn_that_holds_its_answer_for_background_work_gets_the_longer_window() {
+        let held = |ms| vec![Pause(ms), reported("a", "completed"), says("All pass."), answers("All pass."), Exit];
+        let steps = in_background("a").into_iter().chain(held(1200)).collect();
+        let (end, waits, _, _) = read(LIMITS, steps).await;
+        assert!(matches!(end, ReadEnd::Eof(..)), "{end:?}");
+        assert_eq!((answer(&end).as_str(), waits), ("All pass.", vec![LongWait::Unanswered(LIMITS.background)]));
+        assert_eq!(LongWait::Unanswered(ReadLimits::STAGE.background).notice(), "waiting for the background work it started (up to 11 min)");
+        // It ends too, and a dev server lengthens nothing.
+        let (end, _, _, took) = read(LIMITS, in_background("a")).await;
+        assert!(matches!(end, ReadEnd::Idle(None, ..)) && took >= LIMITS.background, "{end:?} after {took:?}");
+        let server = vec![tool_use("a", "Bash", json!({"run_in_background": true})), returned("a", false)];
+        let (end, waits, _, took) = read(LIMITS, server.into_iter().chain(held(1200)).collect()).await;
+        assert!(matches!(end, ReadEnd::Idle(None, ..)) && took < LIMITS.background && waits.is_empty(), "{end:?} after {took:?}");
+    }
+
     #[tokio::test]
     async fn the_wait_starts_over_at_each_answer_until_the_last_work_reports() {
         let mut steps = in_background("a");
@@ -27402,20 +27420,97 @@ mod background_wait_tests {
         assert_eq!(watch(vec![]).cut(false, false, "Background tasks still running after 600s; terminating."), Some("background work"));
     }
 
+    fn review(text: &str) -> StageOutcome {
+        let line = json!({"type": "result", "subtype": "success", "result": text, "session_id": "s", "total_cost_usd": 0.01,
+            "num_turns": 4, "usage": {"input_tokens": 9, "output_tokens": 7}});
+        parse_cli_result(&line.to_string(), true, ArtifactKind::Review, "").unwrap()
+    }
+
+    /// The run's attestation reads the verdict from the text, so a PASS that
+    /// doesn't count is withdrawn there too.
     #[test]
-    fn a_cut_review_says_so_and_cannot_pass() {
-        let review = |text: &str| {
-            let line = json!({"type": "result", "subtype": "success", "result": text}).to_string();
-            parse_cli_result(&line, true, ArtifactKind::Review, "").unwrap()
-        };
+    fn a_hand_off_says_what_came_too_early() {
         let note = "Stopped while background work was still running: this answer came before its results.";
         assert_eq!(background_cut_line("background work"), note);
-        let cut = with_background_cut(review("Fine.\nVERDICT: PASS"), Some("background work"));
-        assert_eq!((cut.status, cut.verdict), (StageStatus::Done, None));
-        assert_eq!(cut.artifact.text, format!("Fine.\nVERDICT: PASS\n\n{note}"));
-        let cut = with_background_cut(review("No.\nVERDICT: CHANGES_REQUESTED"), Some("background work"));
-        assert_eq!(cut.verdict, Some(ReviewVerdict::ChangesRequested), "what it found stands");
-        assert_eq!(with_background_cut(review("Fine.\nVERDICT: PASS"), None).verdict, Some(ReviewVerdict::Pass));
+        let cut = with_background_notes(review("Fine.\nVERDICT: PASS"), Some("background work"), true);
+        assert_eq!(cut.artifact.text, format!("Fine.\nVERDICT: PASS\n\n{note}\n\n{PASS_WITHDRAWN}"));
+        assert_eq!(parse_verdict(&cut.artifact.text), None);
+        assert_eq!(parse_verdict(&format!("{}\nVERDICT: PASS", cut.artifact.text)), Some(ReviewVerdict::Pass), "a later one counts");
+        let cut = with_background_notes(review("No.\nVERDICT: CHANGES_REQUESTED"), Some("background work"), false);
+        assert_eq!(parse_verdict(&cut.artifact.text), Some(ReviewVerdict::ChangesRequested), "what it found stands");
+        assert_eq!(with_background_notes(review("Fine."), None, false).artifact.text, "Fine.");
+        assert_eq!(with_background_notes(failed_stage("boom"), Some("background work"), true).artifact.text, failed_stage("boom").artifact.text);
+        // It finished and only lost its session: its own answer, marked too.
+        let unsaved = || StageOutcome { status: StageStatus::Failed, error: Some(SESSION_NOT_SAVED.into()), session_id: None, ..review("Fine.") };
+        assert_eq!(with_background_notes(unsaved(), Some("background work"), false).artifact.text, format!("Fine.\n\n{note}"));
+        let kept = keeping_answer(unsaved(), Some(review("Older.")), true);
+        assert_eq!((kept.artifact.text.as_str(), kept.session_id), ("Fine.", None));
+    }
+
+    #[test]
+    fn a_pass_from_before_the_last_answer_does_not_count_alone() {
+        let (pass, changes) = ("Fine.\nVERDICT: PASS", "Two bugs.\nVERDICT: CHANGES_REQUESTED");
+        for (turns, verdict, early) in [
+            (vec![pass], Some(ReviewVerdict::Pass), false),
+            (vec![pass, "Done."], Some(ReviewVerdict::Pass), true),
+            (vec![pass, ""], Some(ReviewVerdict::Pass), true),
+            (vec![pass, "Done.", pass], Some(ReviewVerdict::Pass), false),
+            (vec![pass, changes], Some(ReviewVerdict::ChangesRequested), false),
+            (vec![changes, "Done."], Some(ReviewVerdict::ChangesRequested), false),
+            (vec![changes, pass], Some(ReviewVerdict::Pass), false),
+            (vec![changes, pass, "Done."], Some(ReviewVerdict::Pass), true),
+        ] {
+            let mut all = Answers::default();
+            for text in &turns {
+                all.add(&json!({"type": "result", "subtype": "success", "result": text}).to_string());
+            }
+            let out = parse_cli_result(all.line.as_deref().unwrap(), true, ArtifactKind::Review, "").unwrap();
+            assert_eq!((out.verdict, all.early_pass), (verdict, early), "{turns:?}");
+        }
+    }
+
+    #[test]
+    fn a_turn_that_breaks_leaves_the_answers_before_it() {
+        let ok = |text: &str| json!({"type": "result", "subtype": "success", "result": text, "total_cost_usd": 2.0}).to_string();
+        let broke = json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "result": "it broke", "total_cost_usd": 2.5}).to_string();
+        let parse = |line: &Option<String>| parse_cli_result(line.as_deref().unwrap(), true, ArtifactKind::Note, "").unwrap();
+        let mut all = Answers::default();
+        all.add(&ok("Two bugs."));
+        all.add(&broke);
+        assert_eq!((parse(&all.line).status, parse(&all.answered).artifact.text.as_str()), (StageStatus::Failed, "Two bugs."));
+        all.add(&ok("Fixed."));
+        assert_eq!((parse(&all.line).artifact.text.as_str(), parse(&all.line).cost_usd), ("Two bugs.\n\nFixed.", 2.5));
+        let mut only = Answers::default();
+        only.add(&broke);
+        assert_eq!(only.answered, None);
+    }
+
+    #[test]
+    fn a_failed_stage_keeps_its_earlier_answer_and_the_greater_spend() {
+        let stopped = || StageOutcome { cost_usd: 5.0, input_tokens: 1000, output_tokens: 3, ..failed_stage("stopped") };
+        let out = keeping_answer(stopped(), Some(review("Fine.\nVERDICT: PASS")), true);
+        assert_eq!((out.status, out.error.as_deref(), out.verdict.clone()), (StageStatus::Failed, Some("stopped"), None));
+        assert_eq!((out.cost_usd, out.input_tokens, out.output_tokens), (5.0, 1000, 7), "each the greater of the two");
+        assert_eq!((out.session_id.as_deref(), out.cli.turns, out.cli.keeps_answer), (Some("s"), Some(4), true));
+        assert_eq!(out.artifact.text, format!("Fine.\nVERDICT: PASS\n\n{PASS_WITHDRAWN}"));
+        // Stopped with nothing left to report: the PASS was the last word.
+        assert_eq!(keeping_answer(stopped(), Some(review("VERDICT: PASS")), false).artifact.text, "VERDICT: PASS");
+        // No answer to keep, and a stage that didn't fail.
+        let none = keeping_answer(stopped(), Some(failed_stage("it broke")), true);
+        assert_eq!((none.artifact.text, none.cli.keeps_answer), (stopped().artifact.text, false));
+        let done = keeping_answer(review("Fine."), Some(review("Older.")), true);
+        assert_eq!((done.status, done.artifact.text.as_str(), done.cli.keeps_answer), (StageStatus::Done, "Fine.", false));
+    }
+
+    #[tokio::test]
+    async fn stderr_keeps_what_came_from_a_pipe_that_never_closes() {
+        let (mut cli, pipe) = tokio::io::duplex(64);
+        let stderr = Stderr::collect(pipe);
+        cli.write_all(b"caf\xe9\nBackground tasks still running after 600s; terminating.\n").await.unwrap();
+        // Another process holds it open past the grace.
+        let text = stderr.text(Duration::from_millis(200)).await;
+        assert!(ceiling_stopped_work(&text), "{text:?}");
+        drop(cli);
     }
 
     #[test]

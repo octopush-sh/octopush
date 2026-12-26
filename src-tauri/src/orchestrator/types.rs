@@ -455,8 +455,8 @@ pub struct CliOutcomeMeta {
     /// journals `cli_runner::TRANSCRIPT_NOT_SAVED_LINE`.
     pub transcript_not_saved: bool,
     /// The stage failed, but its artifact is an answer it gave before the
-    /// director stopped it (`cli_runner::stopped_after_answer`): the drive
-    /// keeps it on the row, for Review and Approve.
+    /// director stopped it or a later turn broke (`cli_runner::keeping_answer`):
+    /// the drive keeps it on the row, for Review and Approve.
     pub keeps_answer: bool,
 }
 

@@ -216,6 +216,69 @@ event '{"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"t
 event '{"type":"result","subtype":"success","is_error":false,"result":"Two bugs found.","session_id":"sess-1","total_cost_usd":2.1,"usage":{"input_tokens":1,"output_tokens":7}}'
 "#;
 
+/// Its subagent reported, and the turn that reads it has streamed $5 so far.
+const A_LATER_TURN: &str = r#"
+event '{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m2","role":"assistant","model":"claude-haiku-4-5","content":[{"type":"text","text":"reading the report"}],"usage":{"input_tokens":0,"output_tokens":1000000}}}'
+"#;
+/// What both turns streamed, at the catalog's price.
+const STREAMED: f64 = 0.0015 + 5.0;
+/// Claude Code's own limit stopped the work.
+const CEILING: &str = "echo 'Background tasks still running 10m after the last turn (subagent \"tests\"); stopping them.' >&2";
+
+#[test]
+fn stop_in_a_later_turn_records_what_it_streamed_when_that_is_more() {
+    let first = ANSWERS_AND_WAITS.replace("found.", "found.\\nVERDICT: PASS");
+    let c = crew(&[stage("code_review", BASE, "cli", &[])], &[&format!("{first}{A_LATER_TURN}\nexec sleep 60")], false);
+    assert_eq!(c.drive_stopped_on("reading the report"), RunStatus::Paused);
+    let s = c.stage(0);
+    assert!((s.cost_usd - STREAMED).abs() < 1e-9 && (c.run_cost() - STREAMED).abs() < 1e-9, "$2.10 reported, ${} recorded", s.cost_usd);
+    assert_eq!((s.input_tokens, s.output_tokens, s.session_id.as_deref()), (1000, 1_000_100, Some("sess-1")));
+    assert!(s.artifact.is_some_and(|a| a.contains("Two bugs found.")));
+    assert_eq!(attested(&c, 0), None, "its PASS came before the report");
+}
+
+#[test]
+fn a_later_turn_that_breaks_leaves_the_answer_before_it() {
+    let c = crew(&[stage("implement", BASE, "cli", &[])], &[&format!("{ANSWERS_AND_WAITS}{A_LATER_TURN}\nbroke"), "ok"], false);
+    assert_eq!(c.on(c.orch.run_to_pause(&c.run)).unwrap(), RunStatus::Paused);
+    let (status, error) = c.left(0);
+    assert!(status == "failed" && error.as_deref().is_some_and(|e| e.contains("it broke")), "{status} {error:?}");
+    assert_eq!(c.decide(0, CheckpointAction::Approve), RunStatus::Completed);
+    assert!(c.stage(0).artifact.is_some_and(|a| a.contains("Two bugs found.")));
+    assert_eq!(c.starts().len(), 1);
+}
+
+/// What the run's attestation says of a stage's verdict.
+fn attested(c: &Crew, position: usize) -> Option<&'static str> {
+    let journal: Vec<String> = c.journal(position).lines().map(str::to_string).collect();
+    crate::attestation::stage_verdict(&journal, c.stage(position).artifact.as_deref())
+}
+
+/// An auto loop's review passes with a subagent still running: only a PASS in
+/// its last answer counts. Without one the person is asked, or finds the stage
+/// failed when that turn broke.
+#[test]
+fn a_review_that_passed_before_its_background_work_reported_asks() {
+    let review = |then: &str| {
+        let looping = StageDraft {
+            loop_target_position: Some(0),
+            loop_max_iterations: 2,
+            loop_mode: Some("auto".into()),
+            ..stage("code_review", BASE, "cli", &[0])
+        };
+        let first = ANSWERS_AND_WAITS.replace("Two bugs found.", "Looks fine.\\nVERDICT: PASS");
+        let c = crew(&[stage("implement", BASE, "cli", &[]), looping], &["ok", &format!("{first}\n{then}")], false);
+        let status = c.on(c.orch.run_to_pause(&c.run)).unwrap();
+        assert!(c.stage(1).artifact.is_some_and(|a| a.contains("Looks fine.")));
+        (status, c.left(1).0, attested(&c, 1), c.journal(1).contains(crate::orchestrator::cli_runner::EARLY_PASS))
+    };
+    let asks = || (RunStatus::Paused, "awaiting_checkpoint".to_string(), None, true);
+    assert_eq!(review("ok 'The tests are done.'"), asks());
+    assert_eq!(review(CEILING), asks());
+    assert_eq!(review("broke"), (RunStatus::Paused, "failed".into(), None, false));
+    assert_eq!(review("ok 'The tests pass.\\nVERDICT: PASS'"), (RunStatus::Completed, "done".into(), Some("pass"), false));
+}
+
 #[test]
 fn stop_while_a_stage_waits_for_its_background_work_keeps_what_it_answered() {
     let c = crew(&[stage("implement", BASE, "cli", &[])], &[&format!("{ANSWERS_AND_WAITS}\nexec sleep 60"), "ok"], false);
@@ -223,7 +286,8 @@ fn stop_while_a_stage_waits_for_its_background_work_keeps_what_it_answered() {
     assert_eq!(c.drive_stopped_on("waiting for the background work it left running"), RunStatus::Paused);
     assert_eq!(c.left(0), failed(STOPPED));
     let s = c.stage(0);
-    assert_eq!((s.cost_usd, s.output_tokens, s.session_id.as_deref()), (2.1, 7, Some("sess-1")));
+    // The tokens it streamed are more than its `result` counted.
+    assert_eq!((s.cost_usd, s.input_tokens, s.output_tokens, s.session_id.as_deref()), (2.1, 1000, 100, Some("sess-1")));
     assert!(s.artifact.as_deref().is_some_and(|a| a.contains("Two bugs found.")), "{:?}", s.artifact);
     // Its answer can be accepted as it is.
     assert_eq!(c.decide(0, CheckpointAction::Approve), RunStatus::Completed);
@@ -233,17 +297,22 @@ fn stop_while_a_stage_waits_for_its_background_work_keeps_what_it_answered() {
 
 #[test]
 fn a_stage_whose_background_work_claude_code_stopped_hands_on_every_answer_and_says_so() {
-    let ceiling = "echo 'Background tasks still running 10m after the last turn (subagent \"tests\"); stopping them.' >&2";
+    // After a byte that isn't UTF-8, on a stderr another process holds open.
+    let held = format!("printf '\\351\\n' >&2\n{CEILING}\nsleep 20 > /dev/null &");
     let cut = "Stopped while background work was still running: this answer came before its results.";
-    for (stderr, note) in [(ceiling, true), ("", false)] {
-        let script = format!("{ANSWERS_AND_WAITS}\nevent '{{\"type\":\"assistant\",\"message\":{{\"id\":\"m2\",\"content\":[]}}}}'\nok 'Still waiting.'\n{stderr}");
+    let unpriced = A_LATER_TURN.replace("claude-haiku-4-5", "sample-model");
+    // What the stopped work cost isn't in the `result`.
+    for (later, stderr, note, cost) in [(A_LATER_TURN, &*held, true, STREAMED), (&unpriced, CEILING, true, 2.1), (A_LATER_TURN, "", false, 2.1)] {
+        let script = format!("{ANSWERS_AND_WAITS}{later}\nok 'Still waiting.'\n{stderr}");
         let c = crew(&[stage("implement", BASE, "cli", &[])], &[&script], false);
         assert_eq!(c.on(c.orch.run_to_pause(&c.run)).unwrap(), RunStatus::Completed);
         let artifact: serde_json::Value = serde_json::from_str(&c.stage(0).artifact.unwrap()).unwrap();
         let answers = "Two bugs found.\n\nStill waiting.";
         let whole = if note { format!("{answers}\n\n{cut}") } else { answers.to_string() };
         assert_eq!(artifact["text"], whole);
-        assert_eq!((c.stage(0).cost_usd, c.journal(0).contains(cut)), (2.1, note));
+        let flagged = c.db.lock().usage_unreported_stage_ids(&c.run).unwrap().len();
+        assert_eq!(flagged, usize::from(later != A_LATER_TURN), "a model with no price leaves the cost open");
+        assert!((c.stage(0).cost_usd - cost).abs() < 1e-9 && c.journal(0).contains(cut) == note, "{}", c.stage(0).cost_usd);
     }
 }
 
