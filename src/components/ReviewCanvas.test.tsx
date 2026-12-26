@@ -202,13 +202,15 @@ describe("ReviewCanvas toolbar", () => {
   });
 
   // Visual review #398, Atelier refined #1352: brass is left for the ceremonial
-  // CTA. Accept all is the raised casting (it floats on the canvas's chrome);
-  // the icons are mute and take panel-2 while open or pressed, never brass.
-  it("Accept all is the raised button; the review pass and More are mute icons, never brass", () => {
+  // CTA. Accept all ends the review, so it is the surface's everyday primary:
+  // the ink casting, heavier than a hunk's ghost Accept (#1924). The icons are
+  // mute and take panel-2 while open or pressed, never brass.
+  it("Accept all is the ink button; the review pass and More are mute icons, never brass", () => {
     renderCanvas();
     const atRest = (el: Element) => el.className.split(/\s+/).filter((c) => !c.startsWith("focus-visible:")).join(" ");
     const accept = screen.getByRole("button", { name: /accept all changes/i });
-    expect(accept).toHaveAttribute("data-variant", "raised");
+    expect(accept).toHaveAttribute("data-variant", "ink");
+    expect(accept).toHaveClass("bg-octo-ink-fill", "text-octo-ink-on");
     expect(accept).toHaveAttribute("data-tour", "review-accept-all");
     expect(accept).toHaveTextContent("Accept all");
     expect(atRest(accept)).not.toMatch(/brass/);
