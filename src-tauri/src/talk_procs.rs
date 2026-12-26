@@ -1151,6 +1151,14 @@ impl TalkProcs {
             Some(e) => (e.view(), clean(&e.out.since(0).0), e.out.total),
             None => (record.view(), String::new(), 0),
         };
+        drop(st);
+        // One that ended at once with an error may have needed what its
+        // sandbox leaves out (#1900).
+        let failed = !view.running && view.exit_code.is_some_and(|code| code != 0);
+        let output = match failed && spec.sandbox_roots.is_some() {
+            true => crate::orchestrator::sandbox::note_left_out(output, false),
+            false => output,
+        };
         Ok(Started { view, output, cursor })
     }
 
@@ -1944,6 +1952,11 @@ mod tests {
         let failed = ProcView { running: false, exit_code: Some(127), ..view.clone() };
         let (text, ok) = started_result(&Started { view: failed, output: "bash: nope: command not found".into(), cursor: 30 }, "");
         assert!(!ok && text.starts_with("proc-2 ended at once (exit code 127)."), "{text}");
+        // One that ended at once with an error says what its sandbox left out
+        // (#1900; no sandbox runs off macOS, so this reads the code).
+        let start = include_str!("talk_procs.rs").split("mod tests {").next().unwrap();
+        assert!(start.contains("let failed = !view.running && view.exit_code.is_some_and(|code| code != 0);\n"));
+        assert!(start.contains("match failed && spec.sandbox_roots.is_some() {\n            true => crate::orchestrator::sandbox::note_left_out(output, false),"));
         let promoted = promoted_result(&view, 600, "\x1b[1mbuilding\x1b[0m\r\n");
         assert!(promoted.starts_with("Still running after 600s, so it was moved to the conversation's live process panel"), "{promoted}");
         assert!(promoted.ends_with("Output so far:\nbuilding"), "{promoted}");
