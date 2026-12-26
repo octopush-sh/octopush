@@ -94,6 +94,7 @@ describe("syncPrefsStore", () => {
       historyRefused: [],
       historyDetailRefused: [],
       historyWithheld: [],
+      historyKeychainUnread: false,
       historyRunCap: null,
     });
     getSyncStatus.mockRejectedValueOnce(new Error("boom"));
@@ -105,6 +106,7 @@ describe("syncPrefsStore", () => {
       historyRefused: [],
       historyDetailRefused: [],
       historyWithheld: [],
+      historyKeychainUnread: false,
       historyRunCap: null,
     });
   });

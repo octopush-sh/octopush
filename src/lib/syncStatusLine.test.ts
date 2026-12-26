@@ -5,6 +5,7 @@ import {
   rejectionReason,
   syncRefusedLine,
   syncRefusedTitle,
+  syncKeychainLine,
   syncWithheldLine,
   syncWithheldTitle,
   syncRunCapLine,
@@ -268,6 +269,21 @@ describe("syncWithheldLine (#1818)", () => {
     expect(syncWithheldLine(false, [{ id: "run-1", count: 1 }])).toBeNull();
     expect(syncWithheldLine(true, [])).toBeNull();
     expect(syncWithheldLine(true, undefined)).toBeNull();
+  });
+});
+
+describe("syncKeychainLine", () => {
+  it("says that details wait while a saved credential can't be read", () => {
+    expect(syncKeychainLine(true, true)).toEqual({
+      text: "A credential you saved couldn't be read from the Keychain, so your runs' journals, artifacts and diffs wait for the next launch.",
+      tone: "warning",
+    });
+  });
+
+  it("shows nothing when off or when every one could be read", () => {
+    expect(syncKeychainLine(false, true)).toBeNull();
+    expect(syncKeychainLine(true, false)).toBeNull();
+    expect(syncKeychainLine(true, undefined)).toBeNull();
   });
 });
 

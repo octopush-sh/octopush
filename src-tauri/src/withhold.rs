@@ -22,6 +22,7 @@
 //! Nothing here writes: the run on this Mac keeps its original text.
 
 use crate::findings::{withhold_keys, Unfinished};
+use crate::orchestrator::live::{HINT_CHARS, NOTICE_CHARS};
 use crate::secret_scan::{self, AddedFile, KnownSecret, REDACTED};
 use serde_json::Value;
 use std::borrow::Cow;
@@ -111,7 +112,7 @@ impl<'a> Withholder<'a> {
 
     fn saw(&mut self, value: &str) {
         let value = secret_scan::without_colours(value);
-        self.seen.add(value.trim_matches(['"', '\'', ' ']));
+        self.seen.add(value.trim_matches(['"', '\'', '\\', ' ']));
     }
 
     /// `text` (a task, a name, an artifact) with its credentials withheld.
@@ -141,7 +142,13 @@ impl<'a> Withholder<'a> {
     /// Its keys are the app's own words, not the crew's.
     pub fn entry(&mut self, entry: &mut Value) {
         match entry {
-            Value::String(s) if s.len() >= MIN_LEN => *s = self.cut_text(s),
+            Value::String(s) if s.len() >= MIN_LEN => {
+                // As long as the journal keeps: it may have been longer.
+                let full = [HINT_CHARS, NOTICE_CHARS].contains(&s.chars().count());
+                let mark = if full { "…" } else { "" };
+                let kept = self.cut_text(&format!("{s}{mark}"));
+                *s = kept.strip_suffix(mark).unwrap_or(&kept).to_string();
+            }
             Value::Array(items) => items.iter_mut().for_each(|v| self.entry(v)),
             Value::Object(fields) => fields.values_mut().for_each(|v| self.entry(v)),
             _ => {}
@@ -559,7 +566,17 @@ mod tests {
     #[test]
     fn ordinary_settings_leave_as_they_are() {
         let random = made_up(43);
+        let hex = "3f2a9c1e7b4d4e8fa6c59d0b1e2f3a4c";
+        let uuid = "3f2a9c1e-7b4d-4e8f-a6c5-9d0b1e2f3a4c";
         let public = [
+            // A path, a resource's name, an id, a digest, a cached thing and
+            // a request, told apart by a key that opens nothing.
+            format!("S3_KEY=uploads/2026/12/{random} OBJECT_KEY=2026/12/{random}.json S3_KEY=backups/{random}.sql.gz"),
+            format!("KMS_KEY_ARN=arn:aws:kms:eu-west-1:274658391027:key/{uuid} KMS_KEY_ID={uuid} AUTH_CLIENT_ID_PROD={random}"),
+            format!("SECRET_ARN=arn:aws:secretsmanager:eu-west-1:274658391027:secret:crew-{random}"),
+            format!("DEPLOY_KEY_FINGERPRINT=SHA256:{random} SIGNING_KEY_SHA256={hex}"),
+            format!("IDEMPOTENCY_KEY={uuid} ORDER_IDEMPOTENCY_KEY={random}"),
+            format!("CACHE_KEY=node-modules-{hex} TURBO_CACHE_KEY=linux_node_20.11_{hex} CACHE_KEY={uuid}"),
             format!("SAMPLE_ANON_KEY={random}"),
             format!("SAMPLE_PUBLISHABLE_KEY={random}"),
             format!("SIGNING_PUBLIC_KEY={random}="),
@@ -593,15 +610,16 @@ mod tests {
             "TOKENIZER=o200k_base_2024_08_q9x4Zr7k2Vn8mB5t",
             "TOKEN_URL=https://login.build.test/q9x4Zr7k2Vn8mB5t",
             "WEBHOOK_KEY=https://build.test/q9x4Zr7k2Vn8mB5t MIRROR_KEY=git+ssh://build.test/q9x4Zr7k2Vn8mB5t",
-            "AUTH_MODE=oauth2-pkce-q9x4Zr7k2Vn8mB5t",
+            "AUTH_MODE=oauth2-with-pkce-2026 AUTH_ENDPOINT=https://login.build.test/q9x4Zr7k2Vn8mB5t",
             "AUTHOR=crew-q9x4Zr7k2Vn8mB5t",
             "BASIC_AUTH=enabled-for-staging2 API_KEYS=build-cache-v2,node-modules-v3 KEY_PROD=eu-west-1-orders",
-            "TEST_KEY_NAME=q9x4Zr7k2Vn8mB5t API_KEY_PRODUCT=q9x4Zr7k2Vn8mB5t PASSWORD_LIVENESS=q9x4Zr7k2Vn8mB5t",
+            "TEST_KEY_NAME=deploy-key-2026-12 API_KEY_HEADER=X-Sample-Key-2026 SECRET_NAME=prod/db-creds-2026 PASSWORDLESS=q9x4Zr7k2Vn8mB5t",
             "KEYBOARD_LAYOUT=us-q9x4Zr7k2Vn8mB5t",
-            "PASSWORD_HINT=first-q9x4Zr7k2Vn8mB5t",
+            "PASSWORD_HINT=first-school-1987 PASSWORD_MIN_LENGTH=16 PASSWORD_POLICY=strict-v2-2026 TOKEN_TTL=86400000",
             "SECRETS_FILE=config/q9x4Zr7k2Vn8mB5t.yml",
             "PRIVATE_REGISTRY=npm.build.test/q9x4Zr7k2Vn8mB5t",
             "PWD=/work/q9x4Zr7k2Vn8mB5t OLDPWD=~/q9x4Zr7k2Vn8mB5t DB_PASSWORD=./q9x4Zr7k2Vn8mB5t",
+            r#"-c "DB_PASSWORD=\"/run/secrets/orders\" make""#,
             // Too short, no digit, one pattern over and over, digits alone.
             "API_KEY=q9x4-Zr7k2Vn8mB",
             "GRID_KEY=qWErTYuIOpASdFGhJ",
@@ -632,6 +650,28 @@ mod tests {
             ("API_KEYS", short.as_str()),
             ("ACCESS_TOKENS", short.as_str()),
             ("REGISTRY_AUTH", short.as_str()),
+            // The word anywhere in the name, with a value that reads made up.
+            ("DB_PASSWORD_EU", "q9x4Zr7k2V"),
+            ("PGPASSWORD_RO", "q9x4Zr7k2V"),
+            ("API_KEY_US_EAST_1", short.as_str()),
+            ("API_KEY_BACKUP", short.as_str()),
+            ("API_KEY2_EU", short.as_str()),
+            ("APIKEY_PRIMARY", short.as_str()),
+            ("API_SECRET_DEFAULT", short.as_str()),
+            ("CLIENT_SECRETS_GOOGLE", short.as_str()),
+            ("TOKEN_GITHUB", short.as_str()),
+            ("ENCRYPTION_KEY_B64", &format!("{short}==")),
+            ("MY_AUTHTOKEN_VALUE", short.as_str()),
+            ("MY_AUTH_VALUE", short.as_str()),
+            ("MYSQL_PWD_REPLICA", "q9x4Zr7k2V"),
+            ("VAULT_SECRET_ID", uuid),
+            // Nor does a `/` make a key a path, nor `CACHE` a name.
+            ("REDIS_CACHE_KEY", &format!("{short}/{short}=")),
+            ("S3_KEY", &format!("{short}/{short}")),
+            ("DEPLOY_KEY", &format!("Qx/{short}")),
+            ("DEPLOY_KEY", &format!("folder/{short}+Zr=")),
+            ("DEPLOY_KEY", &format!("folderQ9x4Z/{short}")),
+            ("SSHKEY", short.as_str()),
             ("SESSION_TOKEN", uuid),
             // Hex, with few of its digits in it: under 3.5 bits a character.
             ("SAMPLE_API_KEY", "a3a3f07a7f0a3f73a0f7c1b2d4a3f0a7"),
@@ -752,6 +792,85 @@ mod tests {
             ("Bash `CACHE_KEY=node-modules-v3…` gave no result", "Bash `CACHE_KEY=node-modules-v3…` gave no result"),
         ] {
             assert_eq!(Withholder::new(&[]).cut_text(hint), kept);
+        }
+    }
+
+    #[test]
+    fn a_urls_password_and_an_aws_secret_cut_short_are_withheld() {
+        let v: Value = serde_json::from_slice(&vectors_bytes()).unwrap();
+        let secret = piece(&serde_json::json!({ "chars": "base64", "n": 40 }), &v["alphabets"]).split_off(6);
+        for (before, value) in [
+            ("psql postgres://app:", "correct-horse-battery"),
+            ("git clone HTTPS://crew:", &made_up(24)),
+            ("git clone https://crew:", "correct%40horse%2Fbattery"),
+            ("aws_secret_access_key = ", secret.as_str()),
+            (r#"{"SecretAccessKey": ""#, secret.as_str()),
+            (r#"{\"SecretAccessKey\":\""#, secret.as_str()),
+            (r#"{\"api_key\":\""#, secret.as_str()),
+            ("密钥api_key: \"", secret.as_str()),
+        ] {
+            for cut in 0..value.len() {
+                for after in ["", "…` gave no result for 11 minutes"] {
+                    let hint = format!("{before}{}{after}", &value[..cut]);
+                    let kept = if cut < 8 { hint.clone() } else { format!("{before}{REDACTED}{after}") };
+                    assert_eq!(Withholder::new(&[]).cut_text(&hint), kept);
+                }
+            }
+        }
+        for line in [
+            "curl http://localhost:3000", "curl http://[::1]:30000000", "docker://node:20-alpine-3.19", "OCI://node:20-alpine-3.19",
+            "psql postgres://app:your-password-here", "psql postgres://app:$SAMPLE_DB_PASSWORD",
+            r#"let hosts = [("a", "http://localhost:5000".to_string())]"#, r#"{\"url\":\"http://localhost:5000\",\"on\":true"#,
+            "aws_secret_access_key = readFromVault", "aws_secret_access_key = your/secret/here",
+            "aws_secret_access_key = sample1Secret2here3",
+        ] {
+            assert_eq!(Withholder::new(&[]).cut_text(line), line);
+        }
+    }
+
+    #[test]
+    fn a_string_as_long_as_the_journal_keeps_reads_as_cut() {
+        // A short unquoted value says nothing by itself, but where the
+        // journal stops it is what is left of one.
+        for keeps in [HINT_CHARS, NOTICE_CHARS] {
+            for (longer, kept) in [(0, "API_KEY=[redacted]"), (1, "API_KEY=q9x4Zr7k2")] {
+                let before = "é".repeat(keeps - " API_KEY=q9x4Zr7k2".len() + longer);
+                let mut entry = serde_json::json!({ "kind": "tool", "hint": format!("{before} API_KEY=q9x4Zr7k2") });
+                Withholder::new(&[]).entry(&mut entry);
+                assert_eq!(entry["hint"], format!("{before} {kept}"));
+            }
+            // Nothing there: the string as it was, a mark of its own too.
+            for full in ["x ".repeat(keeps / 2), "é".repeat(keeps - 1) + "…"] {
+                let mut entry = Value::String(full.clone());
+                Withholder::new(&[]).entry(&mut entry);
+                assert_eq!(entry, full);
+            }
+        }
+    }
+
+    #[test]
+    fn a_token_right_after_any_other_text_is_withheld() {
+        for (prefix, body) in token_kinds() {
+            for before in ["密钥", "clé", "?key%3D", "?key=x%26t%3d", r#"{\u0022token\u0022:\u0022"#, r"\\u003d", r"done\n"] {
+                let whole = format!("{before}{prefix}{body} ok");
+                let mut w = Withholder::new(&[]);
+                assert_eq!((w.text(&whole), w.count()), (format!("{before}{REDACTED} ok"), 1), "{prefix}");
+                let cut = format!("{before}{prefix}{}…", &body[..12]);
+                assert_eq!(Withholder::new(&[]).cut_text(&cut), format!("{before}{REDACTED}…"), "{prefix}");
+            }
+        }
+        for (line, kept) in [
+            ("密钥API_KEY=q9x4Zr7k2Vn8mB5t", "密钥API_KEY=[redacted]"),
+            ("令牌Bearer q9x4Zr7k2Vn8mB5t", "令牌Bearer [redacted]"),
+            (r#"密钥API_KEY="q9x4Zr7k2Vn8mB5t"#, r#"密钥API_KEY="[redacted]"#),
+            (r#"-c \"API_KEY=\"q9x4Zr7k2Vn8mB5t"#, r#"-c \"API_KEY=\"[redacted]"#),
+            // The same one twice, its quotes escaped once.
+            (r#"API_KEY=\"q9x4Zr7k2Vn8mB5t\" API_KEY=q9x4Zr7k2Vn8mB5t"#, "API_KEY=[redacted] API_KEY=[redacted]"),
+            // A word that goes on isn't one.
+            ("clé_API_KEYS_q9x4Zr7k2Vn8mB5t", "clé_API_KEYS_q9x4Zr7k2Vn8mB5t"),
+        ] {
+            let (sent, withheld) = text(line);
+            assert_eq!((sent.as_str(), withheld > 1), (kept, false));
         }
     }
 

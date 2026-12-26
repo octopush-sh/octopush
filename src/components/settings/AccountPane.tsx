@@ -15,6 +15,8 @@ import {
   rejectionReason,
   syncRefusedLine,
   syncRefusedTitle,
+  SYNC_KEYCHAIN_TITLE,
+  syncKeychainLine,
   syncWithheldLine,
   syncWithheldTitle,
   syncRunCapLine,
@@ -188,6 +190,24 @@ export function SyncWithheldNote({
       data-tour="settings-account-sync-history-withheld"
     >
       {sentenceWithData(line.segments)}
+    </p>
+  );
+}
+
+/** The amber line under the run-history toggle when a credential saved in the
+ *  Keychain couldn't be read, so runs' journals, artifacts and diffs wait
+ *  for the next launch; its tooltip says why and what to do. */
+export function SyncKeychainNote({ enabled, unread }: { enabled: boolean; unread: boolean | null | undefined }) {
+  const line = syncKeychainLine(enabled, unread);
+  if (!line) return null;
+  return (
+    <p
+      className={REFUSED_NOTE_CLASS}
+      title={SYNC_KEYCHAIN_TITLE}
+      data-testid="sync-history-keychain"
+      data-tour="settings-account-sync-history-keychain"
+    >
+      {line.text}
     </p>
   );
 }
@@ -420,6 +440,7 @@ export function AccountPane() {
             />
             <SyncStatusNote kind="history" enabled={historySync} attempt={syncStatus.history} />
             <SyncWithheldNote enabled={historySync} withheld={syncStatus.historyWithheld} />
+            <SyncKeychainNote enabled={historySync} unread={syncStatus.historyKeychainUnread} />
             <SyncRefusedNote
               enabled={historySync}
               refused={syncStatus.historyRefused}

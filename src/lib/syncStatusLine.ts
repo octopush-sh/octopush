@@ -262,6 +262,22 @@ export function syncWithheldTitle(withheld: HistoryWithheld[]): string {
   ].join("\n");
 }
 
+/** The amber line under the run-history toggle when a credential saved in the
+ *  Keychain couldn't be read: what a run's journals, artifacts and diffs hold
+ *  can't be checked for it, so they wait. `null` when the toggle is off or
+ *  every one could be read. */
+export function syncKeychainLine(enabled: boolean, unread: boolean | null | undefined): SyncStatusLine | null {
+  if (!enabled || !unread) return null;
+  return {
+    text: "A credential you saved couldn't be read from the Keychain, so your runs' journals, artifacts and diffs wait for the next launch.",
+    tone: "warning",
+  };
+}
+
+/** The tooltip of that line: why, and what to do. */
+export const SYNC_KEYCHAIN_TITLE =
+  "Octopush looks for the credentials you saved so an upload never carries one. Open it again and let it read the Keychain, or save that credential again in Settings › Integrations. Your runs' briefs and figures still sync.";
+
 /** The newest run's date on the summary line: local `Dec 12`, plus the year
  *  when it isn't this year. A day is enough: it says how recent the history
  *  is, not when anything was sent. */

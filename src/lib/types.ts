@@ -1112,6 +1112,10 @@ export interface SyncStatus {
   /** Runs uploaded with credentials withheld (#1818); empty or absent when
    *  none. */
   historyWithheld?: HistoryWithheld[];
+  /** A credential saved in the Keychain couldn't be read, so runs' journals,
+   *  artifacts and diffs, which can't be checked for it, wait for the next
+   *  launch. Absent when all could. */
+  historyKeychainUnread?: boolean;
   /** The account's run cap, from the last run push answer that gave one
    *  (octopush-api#49); absent before that. */
   historyRunCap?: number | null;

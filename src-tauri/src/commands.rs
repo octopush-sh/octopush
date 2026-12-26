@@ -4070,7 +4070,7 @@ pub(crate) async fn pull_history(
 struct DbRunDetails<'a> {
     db: &'a parking_lot::Mutex<crate::db::Db>,
     /// The credentials saved in Octopush, read with the first detail.
-    saved: std::sync::OnceLock<Vec<crate::secret_scan::KnownSecret>>,
+    saved: std::sync::OnceLock<crate::sync::SavedCredentials>,
 }
 
 impl crate::sync::LocalRunDetails for DbRunDetails<'_> {
