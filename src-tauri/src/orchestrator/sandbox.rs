@@ -129,7 +129,7 @@ pub fn claude_config_dir(raw: Option<&str>) -> (Option<String>, Option<String>) 
     match raw.map(str::trim).filter(|v| !v.is_empty()) {
         None => (None, None),
         Some(v) if Path::new(v).is_absolute() => (Some(v.to_string()), None),
-        Some(v) => (None, Some(format!("CLAUDE_CONFIG_DIR {v} is not an absolute path, so ~/.claude was used"))),
+        Some(v) => (None, Some(format!("CLAUDE_CONFIG_DIR {v} is not an absolute path, so ~/.claude was used; set it to one"))),
     }
 }
 
@@ -235,18 +235,27 @@ fn claude_config_denies(bases: &[String], projects: &[String]) -> WriteRules {
 /// is, holds or sits inside one of Claude Code's config entries
 /// (`CLAUDE_CONFIG_DIRS`, `CLAUDE_CONFIG_FILES`), as given or resolved. A
 /// `~/.claude/projects` linked to `~/.claude` would otherwise make the whole
-/// dir writable. `None` when it overlaps none. Reads the filesystem (realpaths).
+/// dir writable. Both sides are compared as the volume compares names and by
+/// their name at `/` ([`unaliased`]), since either can come as the data
+/// volume's other name for the same folder. `None` when it overlaps none.
+/// Reads the filesystem (realpaths).
 fn claude_state_dir_conflict(root: &str, paths: &[String], bases: &[String]) -> Option<String> {
-    let config: Vec<PathBuf> = bases
+    let names = |p: &Path| folded_components(&unaliased(p));
+    let bases: Vec<(PathBuf, Vec<String>)> = bases.iter().map(|b| (PathBuf::from(b), names(Path::new(b)))).collect();
+    let config: Vec<(PathBuf, Vec<String>)> = bases
         .iter()
-        .flat_map(|b| CLAUDE_CONFIG_DIRS.iter().chain(CLAUDE_CONFIG_FILES).map(move |n| Path::new(b).join(n)))
+        .flat_map(|(b, _)| CLAUDE_CONFIG_DIRS.iter().chain(CLAUDE_CONFIG_FILES).map(move |n| b.join(n)))
         .flat_map(|p| [canonical_lenient(&p), p])
+        .map(|p| {
+            let n = names(&p);
+            (p, n)
+        })
         .collect();
-    for p in paths.iter().map(Path::new) {
-        if let Some(b) = bases.iter().find(|b| Path::new(b).starts_with(p)) {
-            return Some(format!("{root} resolves to {b} or above it"));
+    for p in paths.iter().map(|p| names(Path::new(p))) {
+        if let Some((b, _)) = bases.iter().find(|(_, b)| b.starts_with(&p)) {
+            return Some(format!("{root} resolves to {} or above it", b.display()));
         }
-        if let Some(c) = config.iter().find(|c| p.starts_with(c) || c.starts_with(p)) {
+        if let Some((c, _)) = config.iter().find(|(_, c)| p.starts_with(c) || c.starts_with(&p)) {
             return Some(format!("{root} overlaps {}", c.display()));
         }
     }
@@ -1475,23 +1484,46 @@ fn home_closed_places(claude_open: bool) -> impl Iterator<Item = &'static str> {
         .chain(HOME_CLOSED_DIRS.iter().copied())
 }
 
-/// The folders in home people make to keep their dotfiles in (#1900). A
-/// linked `~/.claude` or state dir may lead strictly inside one, and a
-/// folder by one of these names makes a synced cloud folder narrow enough
-/// ([`in_synced_folder`]).
+/// The names people give the folder they keep their dotfiles in (#1900),
+/// folded. A linked Claude Code folder may lead strictly inside one, wherever
+/// it is in home ([`in_dotfiles_folder`]), and a folder by one of these names
+/// makes a synced cloud folder narrow enough ([`in_synced_folder`]).
 const DOTFILES_DIRS: &[&str] = &["dotfiles", ".dotfiles"];
+
+/// Where chezmoi keeps the dotfiles it manages, under home (#1900): open
+/// strictly inside, like a folder of [`DOTFILES_DIRS`].
+const CHEZMOI_DIR: &str = ".local/share/chezmoi";
+
+/// Whether `name`, folded, is one of [`DOTFILES_DIRS`]. Pure.
+fn is_dotfiles_name(name: &str) -> bool {
+    DOTFILES_DIRS.contains(&name)
+}
 
 /// Whether `real` sits in a folder the person made on purpose to hold their
 /// dotfiles (#1900), with `homes` as `$HOME` as given and as its realpath:
-/// strictly inside one of [`DOTFILES_DIRS`], in `~/.config/claude`
-/// ([`CONFIG_OPEN_DIRS`]) or below a cloud provider's folder
-/// ([`in_synced_folder`]). Exact. Pure.
+/// strictly inside a folder called one of [`DOTFILES_DIRS`], in any case and
+/// at any depth in home, or chezmoi's own ([`CHEZMOI_DIR`]), in
+/// `~/.config/claude` ([`CONFIG_OPEN_DIRS`]) or below a cloud provider's
+/// folder ([`in_synced_folder`]). It only opens what the guards leave open: a
+/// closed place stays closed to a `dotfiles` folder in it. Pure.
 fn in_dotfiles_folder(real: &Path, homes: &[PathBuf]) -> bool {
     homes.iter().any(|h| {
-        DOTFILES_DIRS.iter().any(|d| inside_exactly(real, &h.join(d)))
+        let names = real.strip_prefix(h).map(folded_components).unwrap_or_default();
+        names.split_last().is_some_and(|(_, above)| above.iter().any(|n| is_dotfiles_name(n)))
+            || inside_exactly(real, &h.join(CHEZMOI_DIR))
             || CONFIG_OPEN_DIRS.iter().any(|d| real.starts_with(h.join(".config").join(d)))
             || in_synced_folder(real, &h.join("Library"))
     })
+}
+
+/// The bare Git repo `real` is or sits in, whatever its name, below `$HOME`
+/// (`homes`) when it is there (#1900): known by what git itself looks for
+/// (`HEAD`, `objects`, `refs`). People keep their dotfiles in one called
+/// `~/.dotfiles`, whose hooks [`in_git_dir`] can't tell by name. Reads the
+/// filesystem.
+fn bare_repo_around<'a>(real: &'a Path, homes: &[PathBuf]) -> Option<&'a Path> {
+    let is_repo = |d: &Path| ["HEAD", "objects", "refs"].iter().all(|n| std::fs::symlink_metadata(d.join(n)).is_ok());
+    real.ancestors().take_while(|d| !homes.iter().any(|h| h == d)).find(|d| is_repo(d))
 }
 
 /// Whether `p` is, or sits inside, a Git folder (#1900): a `.git` dir, or
@@ -1515,20 +1547,30 @@ const CONFIG_OPEN_DIRS: &[&str] = &["claude"];
 /// is open, and only one deep enough not to be a whole drive (#1900): four
 /// names below `~/Library` (`Mobile Documents/com~apple~CloudDocs/<dir>/<dir>`,
 /// `CloudStorage/GoogleDrive-<acct>/My Drive/<dir>`), or three when the
-/// third is one of [`DOTFILES_DIRS`] (`CloudStorage/Dropbox/dotfiles`). One
-/// that is or holds a provider's folder or a drive's root would hold
-/// everything it syncs. The rest of `~/Library` (keychains, launch agents,
-/// preferences, other apps' caches) is closed.
+/// third is one of [`DOTFILES_DIRS`], in any case
+/// (`CloudStorage/Dropbox/dotfiles`). One that is or holds a provider's
+/// folder or a drive's root would hold everything it syncs. The rest of
+/// `~/Library` (keychains, launch agents, preferences, other apps' caches) is
+/// closed.
 const LIBRARY_OPEN_DIRS: &[&str] = &["Mobile Documents", "CloudStorage"];
 
+/// How many names below `library` (`~/Library`) `real` is, when it is one of
+/// the cloud drives' folders ([`LIBRARY_OPEN_DIRS`]) or sits in one: 1 is all
+/// the drives, 2 a provider's own, 3 a folder directly in one (Google's `My
+/// Drive` too). Pure.
+fn cloud_depth(real: &Path, library: &Path) -> Option<usize> {
+    let rest = real.strip_prefix(library).ok()?;
+    let first = rest.components().next()?;
+    LIBRARY_OPEN_DIRS.iter().any(|d| first.as_os_str() == *d).then(|| rest.components().count())
+}
+
 /// Whether `real` sits deep enough below a cloud provider's own folder in
-/// `library` (`~/Library`, [`LIBRARY_OPEN_DIRS`]). Exact. Pure.
+/// `library` (`~/Library`, [`LIBRARY_OPEN_DIRS`]). Pure.
 fn in_synced_folder(real: &Path, library: &Path) -> bool {
-    real.strip_prefix(library).is_ok_and(|rest| {
-        let names: Vec<_> = rest.components().map(|c| c.as_os_str()).collect();
-        let dotfiles = names.len() == 3 && DOTFILES_DIRS.iter().any(|d| names[2] == *d);
-        (names.len() >= 4 || dotfiles) && LIBRARY_OPEN_DIRS.iter().any(|d| names[0] == *d)
-    })
+    match cloud_depth(real, library) {
+        Some(3) => folded_components(real).last().is_some_and(|n| is_dotfiles_name(n)),
+        depth => depth.is_some_and(|d| d > 3),
+    }
 }
 
 /// Why `real` must not be written, with `$HOME` as given and as its realpath
@@ -1545,7 +1587,8 @@ fn in_synced_folder(real: &Path, library: &Path) -> bool {
 /// `stage_tmp` (the process's own `$TMPDIR`, strictly inside the stage temp
 /// base in `~/Library/Caches`) skips the `~/Library` check only. The reason
 /// names the closed place itself, not one inside it (#1900): the shallowest
-/// closed place `real` sits in, else `~/.config` or `~/Library`, else the
+/// closed place `real` sits in, else `~/.config` or `~/Library` (for a cloud
+/// drive's folder, that it is the drive or sits directly in it), else the
 /// shallowest one it holds. Pure.
 fn guarded_home_dir(real: &Path, home: &str, home_real: &Path, stage_tmp: bool, claude_open: bool, typed: bool) -> Option<String> {
     let shown_home = home.trim_end_matches('/');
@@ -1566,7 +1609,7 @@ fn guarded_home_dir(real: &Path, home: &str, home_real: &Path, stage_tmp: bool, 
                 Path::new(o.rel).starts_with(rel) && (inside_exactly(real, &place) || (o.whole && real == place))
             })
         };
-        if let Some(rel) = home_closed_places(claude_open).filter(|rel| inside(*rel) && !opened(*rel)).min_by_key(depth) {
+        if let Some(rel) = home_closed_places(claude_open).filter(|rel| inside(rel) && !opened(rel)).min_by_key(depth) {
             return Some(match is_or_holds(rel) {
                 true => format!("{to} {} or above it", shown(rel)),
                 false => format!("{under} {}", shown(rel)),
@@ -1580,11 +1623,15 @@ fn guarded_home_dir(real: &Path, home: &str, home_real: &Path, stage_tmp: bool, 
                     _ => in_synced_folder(real, &place),
                 };
             if inside(rel) && !opened {
-                let outside = if rel == ".config" { "outside its claude folder" } else { "outside a synced cloud folder" };
-                return Some(format!("{under} {} {outside}", shown(rel)));
+                return Some(match cloud_depth(real, &place) {
+                    _ if rel == ".config" => format!("{under} {} outside its claude folder", shown(rel)),
+                    Some(3) => format!("{to} {}, directly in a cloud drive", real.display()),
+                    Some(_) => format!("{to} {}, a whole cloud drive or above it", real.display()),
+                    None => format!("{under} {} outside a synced cloud folder", shown(rel)),
+                });
             }
         }
-        if let Some(rel) = home_closed_places(claude_open).filter(|rel| is_or_holds(*rel)).min_by_key(depth) {
+        if let Some(rel) = home_closed_places(claude_open).filter(|rel| is_or_holds(rel)).min_by_key(depth) {
             return Some(format!("{to} {} or above it", shown(rel)));
         }
     }
@@ -1650,6 +1697,39 @@ enum RootKind<'a> {
     StateDir(&'a [String]),
 }
 
+impl RootKind<'_> {
+    /// What the person can do about a root of this kind that is left out,
+    /// for the launch line (#1900). True of every reason that has no advice
+    /// of its own ([`Refusal::fix`]).
+    fn fix(self) -> &'static str {
+        match self {
+            RootKind::Fixed => "restore macOS's own folder there",
+            RootKind::Tmp => "unset TMPDIR, or set it to a folder of its own in your home",
+            RootKind::ClaudeDir { named: true } => "set CLAUDE_CONFIG_DIR to a folder of its own in your home",
+            RootKind::ClaudeDir { named: false } => {
+                "make ~/.claude a real folder, or link it to one inside a `dotfiles` folder elsewhere in your home"
+            }
+            RootKind::StateDir(_) => "make it a real folder, or link it to one inside a `dotfiles` folder elsewhere in your home",
+        }
+    }
+}
+
+/// What to do about a CLI state file that is left out ([`resolve_state_file`]).
+const STATE_FILE_FIX: &str = "make it a plain file of your own, or link it to one in your Claude Code folder";
+
+/// Why a system root is left out of a profile and, when its kind's own advice
+/// ([`RootKind::fix`]) wouldn't help, what to do about it (#1900).
+struct Refusal {
+    why: String,
+    fix: Option<&'static str>,
+}
+
+impl From<String> for Refusal {
+    fn from(why: String) -> Self {
+        Refusal { why, fix: None }
+    }
+}
+
 /// The system write roots of [`RootKind::Fixed`], as their realpaths.
 const FIXED_SYSTEM_ROOTS: &[&str] = &["/dev", "/private/tmp"];
 
@@ -1673,9 +1753,10 @@ fn on_another_volume(real: &Path) -> bool {
 
 /// The first link (or `..`) on the way to `root`, a dir the user named, past
 /// `$HOME` (`homes[0]`, as given), or `None` when every existing component
-/// is a real dir (#1900). A named `CLAUDE_CONFIG_DIR` is judged where the
-/// user typed it, so nothing on the way may lead elsewhere. Reads the
-/// filesystem (no links followed).
+/// is a real dir (#1900). A named `CLAUDE_CONFIG_DIR` that goes through one
+/// may lead only where a linked `~/.claude` may ([`linked_claude_place`]).
+/// Links above `$HOME`, and `$HOME` itself when it is one, are the Mac's own
+/// setup and don't count. Reads the filesystem (no links followed).
 fn link_on_the_way(root: &str, homes: &[PathBuf]) -> Option<PathBuf> {
     let path = Path::new(root);
     let home = homes.first().filter(|h| path.starts_with(h));
@@ -1696,45 +1777,70 @@ fn link_on_the_way(root: &str, homes: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
-/// Where a linked `~/.claude` or state dir may lead in `$HOME`, for the
-/// launch line (#1900).
-const DOTFILES_PLACES: &str = "~/dotfiles, ~/.dotfiles, ~/.config/claude, a folder in a synced cloud drive";
+/// Whether a link to a Claude Code folder may lead to `real` (#1900):
+/// `~/.claude` itself, a dotfiles folder ([`in_dotfiles_folder`]) or another
+/// disk ([`on_another_volume`]). Pure.
+fn linked_claude_place(real: &Path, homes: &[PathBuf]) -> bool {
+    homes.iter().any(|h| real == h.join(".claude")) || on_another_volume(real) || in_dotfiles_folder(real, homes)
+}
+
+/// Whether `real` is or sits inside one of `~/.claude`'s own state dirs
+/// (`CLAUDE_STATE_DIRS`, #1900), which every stage without a
+/// `CLAUDE_CONFIG_DIR` writes: a second config dir may link its own there, so
+/// two accounts share their sessions. Pure.
+fn in_default_state_dir(real: &Path, homes: &[PathBuf]) -> bool {
+    homes.iter().any(|h| CLAUDE_STATE_DIRS.iter().any(|d| real.starts_with(h.join(".claude").join(d))))
+}
 
 /// Whether `real`, where the system root `root` of `kind` leads, sits under a
-/// parent its kind may use (#1888), matched exactly: [`RootKind::Fixed`]
-/// only as itself; `$TMPDIR` in the user's temp dir ([`in_user_temp_dir`]),
-/// in [`TEMP_PARENTS`], strictly inside the stage temp base
-/// (`own_stage_tmp`) or strictly inside `$HOME`. In home the others are
-/// narrowed to where the person put them on purpose (#1900): `~/.claude` is
-/// itself or leads into a dotfiles folder ([`in_dotfiles_folder`]); a
-/// `CLAUDE_CONFIG_DIR` is strictly inside `$HOME` as typed, with no link on
-/// the way (checked by the caller, [`link_on_the_way`]); a state dir sits
-/// strictly inside its config dir or in a dotfiles folder. Each of those
-/// may also sit on another disk ([`on_another_volume`]). `homes` is `$HOME`
-/// as given and as its realpath. Pure.
+/// parent its kind may use (#1888): [`RootKind::Fixed`] only as itself;
+/// `$TMPDIR` in the user's temp dir ([`in_user_temp_dir`]), in
+/// [`TEMP_PARENTS`], strictly inside the stage temp base (`own_stage_tmp`) or
+/// strictly inside `$HOME`. In home the others are narrowed to where the
+/// person put them on purpose (#1900): `~/.claude` is itself or leads where a
+/// link to it may ([`linked_claude_place`]); a `CLAUDE_CONFIG_DIR` is
+/// strictly inside `$HOME` as typed, and one that goes through a link leads
+/// where a linked `~/.claude` may (checked by the caller,
+/// [`link_on_the_way`]); a state dir sits strictly inside its config dir, in
+/// a dotfiles folder ([`in_dotfiles_folder`]) or in `~/.claude`'s own state
+/// ([`in_default_state_dir`]). Each of those may also sit on another disk
+/// ([`on_another_volume`]). Matched exactly but for a dotfiles folder's name.
+/// `homes` is `$HOME` as given and as its realpath. Pure.
 fn allowed_parent(root: &str, real: &Path, kind: RootKind, own_stage_tmp: bool, homes: &[PathBuf]) -> Result<(), String> {
     let in_home = homes.iter().any(|h| inside_exactly(real, h));
-    let dotfiles = || on_another_volume(real) || in_dotfiles_folder(real, homes);
     let (ok, why) = match kind {
-        RootKind::Fixed => (FIXED_SYSTEM_ROOTS.iter().any(|f| real == Path::new(f)), "not to itself".to_string()),
+        RootKind::Fixed => (FIXED_SYSTEM_ROOTS.iter().any(|f| real == Path::new(f)), "not to itself"),
         RootKind::Tmp => (
             own_stage_tmp || in_home || in_user_temp_dir(real) || TEMP_PARENTS.iter().any(|t| real.starts_with(t)),
-            "outside your temp folder, /private/tmp and your home folder".to_string(),
+            "outside your temp folder, /private/tmp and your home folder",
         ),
-        RootKind::ClaudeDir { named: true } => (in_home || on_another_volume(real), "outside your home folder and other disks".to_string()),
-        RootKind::ClaudeDir { named: false } => (
-            homes.iter().any(|h| real == h.join(".claude")) || dotfiles(),
-            format!("outside ~/.claude itself, {DOTFILES_PLACES} and other disks"),
-        ),
+        RootKind::ClaudeDir { named: true } => (in_home || on_another_volume(real), "outside your home folder and other disks"),
+        RootKind::ClaudeDir { named: false } => (linked_claude_place(real, homes), "not inside a `dotfiles` folder in your home or on another disk"),
         RootKind::StateDir(claude) => (
-            claude.iter().any(|c| inside_exactly(real, &unaliased(Path::new(c)))) || dotfiles(),
-            format!("outside its Claude Code folder, {DOTFILES_PLACES} and other disks"),
+            claude.iter().any(|c| inside_exactly(real, &unaliased(Path::new(c))))
+                || on_another_volume(real)
+                || in_dotfiles_folder(real, homes)
+                || in_default_state_dir(real, homes),
+            "outside its Claude Code folder, and not inside a `dotfiles` folder in your home or on another disk",
         ),
     };
     match ok {
         true => Ok(()),
         false => Err(format!("{root} resolves to {}, {why}", real.display())),
     }
+}
+
+/// The paths a profile may grant for the system write root dir `root` of
+/// `kind`, as [`judge_system_root`] says or, for one it refuses, why and what
+/// the person can do about it: the line the launch line shows (#1900).
+fn resolve_system_root(
+    root: &str,
+    home: Option<&str>,
+    owner: Option<u32>,
+    private: &PrivateBases,
+    kind: RootKind,
+) -> Result<Vec<String>, String> {
+    judge_system_root(root, home, owner, private, kind).map_err(|r| format!("{}; {}", r.why, r.fix.unwrap_or(kind.fix())))
 }
 
 /// The paths a profile may grant for the system write root dir `root` of
@@ -1747,21 +1853,23 @@ fn allowed_parent(root: &str, real: &Path, kind: RootKind, own_stage_tmp: bool, 
 /// stage temp base), is, holds or sits inside a closed place outside home
 /// ([`guarded_system_dir`]) or in it ([`guarded_home_dir`]; `~/.claude` is
 /// one but for the config dir and its state dirs), as typed or resolved
-/// (#1900), sits in a Git folder ([`in_git_dir`]) or holds one, is a named
-/// `CLAUDE_CONFIG_DIR` with a link on the way ([`link_on_the_way`]), sits
-/// outside the parents its kind may use ([`allowed_parent`]), doesn't
-/// resolve, isn't a directory, or (with `owner`, for the user-home roots) the
-/// entry or what it resolves to isn't owned by `owner`.
-fn resolve_system_root(
+/// (#1900), sits in a Git folder ([`in_git_dir`], [`bare_repo_around`]) or is
+/// a state dir or a `$TMPDIR` in home that holds one, sits outside the
+/// parents its kind may use ([`allowed_parent`]), is a named
+/// `CLAUDE_CONFIG_DIR` that goes through a link ([`link_on_the_way`]) to
+/// somewhere a linked `~/.claude` may not lead, doesn't resolve, isn't a
+/// directory, or (with `owner`, for the user-home roots) the entry or what it
+/// resolves to isn't owned by `owner`.
+fn judge_system_root(
     root: &str,
     home: Option<&str>,
     owner: Option<u32>,
     private: &PrivateBases,
     kind: RootKind,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<String>, Refusal> {
     let path = Path::new(root);
     if !path.is_absolute() {
-        return Err(format!("\"{root}\" is not an absolute path"));
+        return Err(format!("\"{root}\" is not an absolute path").into());
     }
     let entry = std::fs::symlink_metadata(path).ok();
     let real = leads_to(root, path, entry.is_some())?;
@@ -1770,10 +1878,10 @@ fn resolve_system_root(
     let forbidden = forbidden_root_targets(home);
     for r in [&real, &judged] {
         if forbidden.iter().any(|f| within_folded(f, r) && within_folded(r, f)) {
-            return Err(format!("{root} resolves to {}", r.display()));
+            return Err(format!("{root} resolves to {}", r.display()).into());
         }
         if let Some(base) = private.all.iter().find(|b| within_folded(b, r)) {
-            return Err(format!("{root} holds Octopush's own stage dirs ({})", base.display()));
+            return Err(format!("{root} holds Octopush's own stage dirs ({})", base.display()).into());
         }
     }
     let own_stage_tmp = matches!(kind, RootKind::Tmp) && private.stage_tmp.iter().any(|b| inside_exactly(&real, b));
@@ -1781,42 +1889,61 @@ fn resolve_system_root(
         if let Some(base) = private.all.iter().find(|b| !own_stage_tmp && within_folded(r, b)) {
             // One not made yet, too: Octopush may make it later, as another stage's.
             let how = if entry.is_some() { "resolves" } else { "is" };
-            return Err(format!("{root} {how} inside Octopush's own stage dirs ({})", base.display()));
+            return Err(format!("{root} {how} inside Octopush's own stage dirs ({})", base.display()).into());
         }
     }
     let homes: Vec<PathBuf> = home.map(|h| vec![PathBuf::from(h), unaliased(&canonical_lenient(Path::new(h)))]).unwrap_or_default();
     let claude_open = matches!(kind, RootKind::ClaudeDir { .. } | RootKind::StateDir(_));
+    // The Mac's own temp folder and a stage's own hold whatever a command
+    // left there: a repo in one closes nothing, or a single `git init` there
+    // would cost every later launch its `$TMPDIR`.
+    let scratch = matches!(kind, RootKind::Fixed)
+        || (matches!(kind, RootKind::Tmp) && (own_stage_tmp || !homes.iter().any(|h| inside_exactly(&judged, h))));
     // Where it leads, then as typed: a grant covers both (#1900).
     let typed_path = unaliased(path);
     for (p, typed) in [(judged.as_path(), false), (typed_path.as_path(), true)] {
         if let Some(why) = guarded_system_dir(p, typed) {
-            return Err(format!("{root} {why}"));
+            return Err(format!("{root} {why}").into());
         }
         if let Some(why) = home.and_then(|h| guarded_home_dir(p, h, &homes[1], own_stage_tmp, claude_open, typed)) {
-            return Err(format!("{root} {why}"));
+            let in_drive = homes.iter().any(|h| cloud_depth(p, &h.join("Library")).is_some());
+            let fix = (claude_open && in_drive).then_some("put it in a `dotfiles` folder there");
+            return Err(Refusal { why: format!("{root} {why}"), fix });
         }
         if in_git_dir(p) {
             let how = if typed { "is" } else { "resolves" };
-            return Err(format!("{root} {how} inside a Git folder, whose hooks run outside the sandbox"));
+            return Err(format!("{root} {how} inside a Git folder, whose hooks run outside the sandbox").into());
         }
+    }
+    if let Some(repo) = bare_repo_around(&judged, &homes).filter(|_| !scratch) {
+        let why = format!("{root} resolves inside a Git folder ({}), whose hooks run outside the sandbox", repo.display());
+        return Err(Refusal { why, fix: Some("keep it out of that repository") });
     }
     // The config dir itself is never granted whole, so a `~/.claude` kept
     // in Git is fine; a granted dir that holds a repo's own is not.
-    let granted_whole = matches!(kind, RootKind::Tmp | RootKind::StateDir(_));
-    if granted_whole && std::fs::symlink_metadata(real.join(".git")).is_ok() {
-        return Err(format!("{root} holds a Git folder ({}), whose hooks run outside the sandbox", real.join(".git").display()));
-    }
-    if let Some(link) = matches!(kind, RootKind::ClaudeDir { named: true }).then(|| link_on_the_way(root, &homes)).flatten() {
-        return Err(format!("{root} goes through a link or `..` ({}); name the folder it leads to", link.display()));
+    let granted_whole = !scratch && matches!(kind, RootKind::Tmp | RootKind::StateDir(_));
+    let git = real.join(".git");
+    if granted_whole && std::fs::symlink_metadata(&git).is_ok() {
+        let why = format!("{root} holds a Git folder ({}), whose hooks run outside the sandbox", git.display());
+        return Err(Refusal { why, fix: Some("move that Git folder out of it, or use a folder inside it") });
     }
     allowed_parent(root, &judged, kind, own_stage_tmp, &homes)?;
+    let elsewhere = matches!(kind, RootKind::ClaudeDir { named: true }) && !linked_claude_place(&judged, &homes);
+    if let Some(link) = elsewhere.then(|| link_on_the_way(root, &homes)).flatten() {
+        let why = format!(
+            "{root} goes through a link or `..` ({}) to {}, which isn't inside a `dotfiles` folder",
+            link.display(),
+            judged.display()
+        );
+        return Err(Refusal { why, fix: Some("set CLAUDE_CONFIG_DIR to that folder itself") });
+    }
     let Some(entry) = entry else { return Ok(vec![root.to_string()]) };
     let target = std::fs::metadata(&real).map_err(|e| format!("{root} can't be read ({e})"))?;
     if !target.is_dir() {
-        return Err(format!("{root} is not a directory"));
+        return Err(format!("{root} is not a directory").into());
     }
     if !owned_by(&entry, owner) || !owned_by(&target, owner) {
-        return Err(format!("{root} is not owned by you"));
+        return Err(format!("{root} is not owned by you").into());
     }
     let real = real.to_string_lossy().into_owned();
     Ok(if real == root { vec![real] } else { vec![root.to_string(), real] })
@@ -1886,7 +2013,7 @@ struct WriteRoots {
 fn absolute_env_dir<'a>(name: &str, value: Option<&'a str>, refused: &mut Vec<String>) -> Option<&'a str> {
     match value {
         Some(v) if !Path::new(v).is_absolute() => {
-            refused.push(format!("{name} \"{v}\" is not an absolute path"));
+            refused.push(format!("{name} \"{v}\" is not an absolute path; set it to one"));
             None
         }
         v => v,
@@ -1929,9 +2056,8 @@ fn assemble_write_roots(
     let claude = home.map(|h| claude_dir(h, config));
     let state_dirs = claude.as_deref().map(claude_state_dirs).unwrap_or_default();
     let deny_bases = home.map(|h| claude_deny_bases(h, config)).unwrap_or_default();
-    // The config dir itself: its realpath must be a dir of the user's in
-    // `$HOME` (or another disk, or where `CLAUDE_CONFIG_DIR` names it), not
-    // `$HOME` or above it, and in no closed place.
+    // The config dir itself: its realpath must be a dir of the user's where
+    // its kind may sit (`allowed_parent`), and in no closed place.
     let claude_paths = match &claude {
         Some(c) => match resolve_system_root(c, home, owner, private, RootKind::ClaudeDir { named: config.is_some() }) {
             Ok(paths) => {
@@ -1960,7 +2086,10 @@ fn assemble_write_roots(
         // Every kind, `$TMPDIR` too (#1900): none may be, hold or sit in
         // Claude Code's config.
         let resolved = resolve_system_root(&r, home, check_owner, private, kind)
-            .and_then(|paths| claude_state_dir_conflict(&r, &paths, &deny_bases).map_or(Ok(paths), Err));
+            .and_then(|paths| match claude_state_dir_conflict(&r, &paths, &deny_bases) {
+                Some(why) => Err(format!("{why}; {}", kind.fix())),
+                None => Ok(paths),
+            });
         match resolved {
             Ok(paths) => {
                 out.subpaths.extend(paths.iter().cloned());
@@ -1984,7 +2113,7 @@ fn assemble_write_roots(
         for f in files {
             match resolve_state_file(&f, c, owner) {
                 Ok(paths) => out.files.extend(paths),
-                Err(why) => out.refused.push(why),
+                Err(why) => out.refused.push(format!("{why}; {STATE_FILE_FIX}")),
             }
         }
     }
@@ -2000,25 +2129,29 @@ fn assemble_write_roots(
 /// before the profile is built: a stage can't create entries in `~/.claude`
 /// itself, and never gets to create a root entry. With `config` (the stage's
 /// `CLAUDE_CONFIG_DIR`), that dir takes `~/.claude`'s place. The config dir
-/// is created first when missing (the last component only), then resolved
-/// with the same checks as a system root (`resolve_system_root`: a real dir
-/// of the user's, not `$HOME` or above it); the state dirs are made in its
-/// realpath, and only when it passes. Each `create_dir` never follows a link
-/// in the dir's place, a new dir is owner-only (0700, as the CLI makes them),
-/// and it must be a real directory of the user's. An existing dir is left as
-/// it is. Best-effort: a dir that can't be made is still resolved (and
-/// checked) as usual.
+/// is judged first with the same checks as a system root
+/// (`resolve_system_root`: a dir of the user's, not `$HOME` or above it, in no
+/// closed place), so nothing is made where it may not be. When it passes and
+/// is missing it is made (the last component only) and judged again, now that
+/// it resolves; the state dirs go in its realpath. Each `create_dir` never
+/// follows a link in the dir's place, a new dir is owner-only (0700, as the
+/// CLI makes them), and it must be a real directory of the user's. An
+/// existing dir is left as it is. Best-effort: a dir that can't be made is
+/// still resolved (and checked) as usual.
 fn ensure_home_roots(home: &str, config: Option<&str>) {
     let claude = PathBuf::from(claude_dir(home, config));
-    if std::fs::symlink_metadata(&claude).is_err() {
+    let claude_str = claude.to_string_lossy();
+    let kind = RootKind::ClaudeDir { named: config.is_some() };
+    let judge = || resolve_system_root(&claude_str, Some(home), current_uid(), &private_bases(), kind);
+    let mut judged = judge();
+    if judged.is_ok() && std::fs::symlink_metadata(&claude).is_err() {
         if let Err(e) = create_dir_0700(&claude).and_then(|()| check_own_dir(&claude)) {
             tracing::warn!(dir = %claude.display(), error = %e, "sandbox: couldn't create the Claude config dir");
             return;
         }
+        judged = judge();
     }
-    let claude_str = claude.to_string_lossy();
-    let kind = RootKind::ClaudeDir { named: config.is_some() };
-    let base = match resolve_system_root(&claude_str, Some(home), current_uid(), &private_bases(), kind) {
+    let base = match judged {
         Ok(paths) => PathBuf::from(paths.last().cloned().unwrap_or_else(|| claude_str.to_string())),
         Err(why) => {
             tracing::warn!(reason = %why, "sandbox: not creating the ~/.claude state dirs");
@@ -2575,6 +2708,36 @@ fn profile_and_refusals_for(
 /// `left out of the sandbox: <why>; <why>`. `None` when nothing was. Pure.
 pub fn left_out_label(left_out: &[String]) -> Option<String> {
     (!left_out.is_empty()).then(|| format!("left out of the sandbox: {}", left_out.join("; ")))
+}
+
+/// How many of the reasons [`left_out_note`] gives.
+const LEFT_OUT_SHOWN: usize = 3;
+
+/// The note a sandboxed Talk or API-stage command's result carries for the
+/// system roots left out of its profile (`Prepared::left_out`, #1900), since
+/// it has no launch line: which, why and what to do, at most
+/// [`LEFT_OUT_SHOWN`] of them. `None` when nothing was. Pure.
+pub fn left_out_note(left_out: &[String]) -> Option<String> {
+    let more = match left_out.len().saturating_sub(LEFT_OUT_SHOWN) {
+        0 => String::new(),
+        n => format!("; and {n} more"),
+    };
+    let shown = left_out.get(..LEFT_OUT_SHOWN).unwrap_or(left_out).join("; ");
+    (!left_out.is_empty()).then(|| format!("(This command's sandbox can't write some places it normally may: {shown}{more}.)"))
+}
+
+/// [`left_out_label`] for the commands an API stage runs in-process, whose
+/// profiles are built one by one: the line its log starts with, as a CLI
+/// stage's launch line says it (#1900). `None` when nothing is left out, and
+/// off macOS, where nothing runs sandboxed. Reads the environment and the
+/// filesystem, writes nothing.
+pub fn commands_left_out() -> Option<String> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let (home, tmpdir) = (std::env::var("HOME").ok(), std::env::var("TMPDIR").ok());
+    let roots = assemble_write_roots(&[], home.as_deref(), tmpdir.as_deref(), None, current_uid(), &private_bases());
+    left_out_label(&roots.refused)
 }
 
 /// Wrap a program + args as a `sandbox-exec -p <profile> <program> <args…>` argv.
@@ -4104,6 +4267,14 @@ mod tests {
         for other_cache in ["/real/u/Library/Caches/x", "/real/u/Library/Caches", "/home/u/Library/Caches/go-build/ab", "/home/u/Library/Caches/Homebrew"] {
             assert_eq!(g(other_cache).as_deref(), Some("resolves under /home/u/Library outside a synced cloud folder"), "{other_cache}");
         }
+        // A cloud drive's own folder says what it is, not that it is outside one.
+        assert_eq!(
+            g("/home/u/Library/CloudStorage/Dropbox/claude").as_deref(),
+            Some("resolves to /home/u/Library/CloudStorage/Dropbox/claude, directly in a cloud drive")
+        );
+        for drive in ["/real/u/Library/Mobile Documents/com~apple~CloudDocs", "/real/u/Library/CloudStorage"] {
+            assert_eq!(g(drive), Some(format!("resolves to {drive}, a whole cloud drive or above it")));
+        }
         assert_eq!(g("/home/u/Library/Mobile Documents/com~apple~CloudDocs/dotfiles"), None);
         assert_eq!(g("/home/u/Library/CloudStorage/Dropbox/dotfiles"), None);
         assert_eq!(g("/home/u/Library/Caches2"), Some("resolves under /home/u/Library outside a synced cloud folder".into()));
@@ -4235,6 +4406,7 @@ mod tests {
             "/home/u/Library/Mobile Documents/com~apple~CloudDocs/config/claude",
             "/home/u/Library/CloudStorage/Dropbox/dotfiles",
             "/home/u/Library/CloudStorage/Dropbox/.dotfiles",
+            "/home/u/Library/CloudStorage/OneDrive-Personal/Dotfiles",
         ] {
             assert_eq!(g(deep), None, "{deep}");
         }
@@ -4331,7 +4503,8 @@ mod tests {
             let roots = assemble_write_roots(&[], Some(&h), None, None, current_uid(), &PrivateBases::default());
             let r = link.to_string_lossy().into_owned();
             assert!(!roots.subpaths.iter().any(|s| s == &r || Path::new(s).starts_with(home.join(t))), "{t}: {:?}", roots.subpaths);
-            assert!(roots.refused.iter().any(|w| w.starts_with(&r) && w.contains("~/dotfiles")), "{t}: {:?}", roots.refused);
+            let why = format!("{r} resolves to {}, outside its Claude Code folder", home.join(t).display());
+            assert!(roots.refused.iter().any(|w| w.starts_with(&why) && w.ends_with(RootKind::StateDir(&[]).fix())), "{t}: {:?}", roots.refused);
             std::fs::remove_file(&link).unwrap();
             let cfg = home.join(t).to_string_lossy().into_owned();
             let roots = assemble_write_roots(&[], Some(&h), None, Some(&cfg), current_uid(), &PrivateBases::default());
@@ -4386,17 +4559,25 @@ mod tests {
         symlink(home.join("dotfiles/skills"), home.join(".claude/skills")).unwrap();
         let t = format!("{h}/dotfiles/skills");
         refused(&assemble(Some(t.as_str()), None), &t, "overlaps");
-        // A named config dir with a link on the way, at its end or above it.
-        symlink(home.join("dotfiles/claude"), home.join("to-claude")).unwrap();
-        symlink(home.join("dotfiles"), home.join("to-dotfiles")).unwrap();
-        for cfg in [format!("{h}/to-claude"), format!("{h}/to-dotfiles/claude")] {
+        // Nor at the data volume's other name for that folder.
+        let t = format!("{DATA_VOLUME}{h}/dotfiles/skills");
+        refused(&assemble(Some(t.as_str()), None), &t, "overlaps");
+        // A named config dir with a link on the way, at its end or above it,
+        // to a plain folder: refused, and told to name that folder.
+        std::fs::create_dir_all(home.join("plain/claude")).unwrap();
+        symlink(home.join("plain/claude"), home.join("to-claude")).unwrap();
+        symlink(home.join("plain"), home.join("to-plain")).unwrap();
+        for cfg in [format!("{h}/to-claude"), format!("{h}/to-plain/claude")] {
             let roots = assemble(None, Some(cfg.as_str()));
             refused(&roots, &cfg, "goes through a link");
+            let told = format!(" to {h}/plain/claude, which isn't inside a `dotfiles` folder; set CLAUDE_CONFIG_DIR to that folder itself");
+            assert!(roots.refused[0].ends_with(&told), "{:?}", roots.refused);
             assert!(roots.files.is_empty() && roots.regexes.is_empty(), "{cfg}");
         }
         // Named where it is, it is granted.
-        let cfg = format!("{h}/dotfiles/claude");
-        assert!(assemble(None, Some(cfg.as_str())).refused.is_empty());
+        for cfg in [format!("{h}/plain/claude"), format!("{h}/dotfiles/claude")] {
+            assert!(assemble(None, Some(cfg.as_str())).refused.is_empty(), "{cfg}");
+        }
         // A root typed inside a closed place is refused, wherever it leads.
         symlink(home.join("alt"), home.join(".ssh/link-out")).unwrap();
         let typed = format!("{h}/.ssh/link-out");
@@ -4413,6 +4594,312 @@ mod tests {
         ensure_home_roots(&h, Some(&alias));
         let made: Vec<_> = std::fs::read_dir(home.join(".ssh")).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(made, vec![std::ffi::OsString::from("link-out")], "nothing made in ~/.ssh");
+    }
+
+    #[test]
+    fn a_state_dir_conflict_is_found_through_the_data_volumes_other_name() {
+        // Either side can come by it: the root (as given or as its realpath)
+        // or the config dir. Nothing here exists, so nothing is resolved.
+        let bases = ["/home/u/.claude".to_string()];
+        let alias = |p: &str| format!("{DATA_VOLUME}{p}");
+        let conflict = |real: String, bases: &[String]| claude_state_dir_conflict("/r", &["/r".to_string(), real], bases);
+        for real in [
+            "/home/u/.claude/skills",
+            "/home/u/.claude/skills/x",
+            "/home/u/.claude/settings.json",
+            "/home/u/.claude",
+            "/home/u",
+            // As the volume compares names, too.
+            "/home/u/.claude/Skills",
+        ] {
+            assert!(conflict(real.to_string(), &bases).is_some(), "{real}");
+            assert!(conflict(alias(real), &bases).is_some(), "{real} by its other name");
+            assert!(conflict(real.to_string(), &[alias("/home/u/.claude")]).is_some(), "{real} beside a config dir by its other name");
+        }
+        for fine in ["/home/u/.claude/projects", "/home/u/.claude/skills-old", "/home/u/dotfiles/x"] {
+            assert_eq!(conflict(fine.to_string(), &bases), None, "{fine}");
+            assert_eq!(conflict(alias(fine), &bases), None, "{fine} by its other name");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_claude_folder_kept_in_a_dotfiles_folder_works_wherever_that_is() {
+        use std::os::unix::fs::symlink;
+        // The setups people keep, each from its links to the rendered profile:
+        // the link, where it leads, a `CLAUDE_CONFIG_DIR` and the state dir
+        // that must be writable.
+        let setups: &[(&str, &str, Option<&str>, &str)] = &[
+            (".claude", "dotfiles/claude", None, "dotfiles/claude/projects"),
+            (".claude", ".dotfiles/claude", None, ".dotfiles/claude/projects"),
+            (".claude", "code/dotfiles/claude", None, "code/dotfiles/claude/projects"),
+            (".claude", "src/x/dotfiles/claude", None, "src/x/dotfiles/claude/projects"),
+            (".claude", "Dotfiles/claude", None, "Dotfiles/claude/projects"),
+            (".claude", "code/.DotFiles/ai/claude", None, "code/.DotFiles/ai/claude/projects"),
+            // GNU Stow's layout.
+            (".claude", "dotfiles/claude/.claude", None, "dotfiles/claude/.claude/projects"),
+            (".claude", "Dropbox/dotfiles/claude", None, "Dropbox/dotfiles/claude/projects"),
+            (
+                ".claude",
+                "Library/CloudStorage/Dropbox/Dotfiles/claude",
+                None,
+                "Library/CloudStorage/Dropbox/Dotfiles/claude/projects",
+            ),
+            (
+                ".claude",
+                "Library/Mobile Documents/com~apple~CloudDocs/dotfiles/claude",
+                None,
+                "Library/Mobile Documents/com~apple~CloudDocs/dotfiles/claude/projects",
+            ),
+            (".claude", ".local/share/chezmoi/dot_claude", None, ".local/share/chezmoi/dot_claude/projects"),
+            (".claude", ".config/claude", None, ".config/claude/projects"),
+            // A config dir named through its link.
+            (".claude", "dotfiles/claude", Some(".claude"), "dotfiles/claude/projects"),
+            (".claude", ".local/share/chezmoi/claude", Some(".claude"), ".local/share/chezmoi/claude/projects"),
+            (".config", "dotfiles/config", Some(".config/claude"), "dotfiles/config/claude/projects"),
+            (".config", "code/Dotfiles/.config", Some(".config/claude"), "code/Dotfiles/.config/claude/projects"),
+            ("claude-work", ".claude", Some("claude-work"), ".claude/projects"),
+            // One state dir on its own, and one two accounts share.
+            (".claude/projects", "code/dotfiles/claude/projects", None, "code/dotfiles/claude/projects"),
+            ("claude-work/projects", ".claude/projects", Some("claude-work"), ".claude/projects"),
+        ];
+        for (link, target, config, state) in setups {
+            let dir = tempfile::tempdir().unwrap();
+            let home = std::fs::canonicalize(dir.path()).unwrap();
+            let h = home.to_string_lossy().into_owned();
+            std::fs::create_dir_all(home.join(target)).unwrap();
+            std::fs::create_dir_all(home.join(link).parent().unwrap()).unwrap();
+            symlink(home.join(target), home.join(link)).unwrap();
+            let config = config.map(|c| format!("{h}/{c}"));
+            ensure_home_roots(&h, config.as_deref());
+            let (profile, refused) = profile_and_refusals_for(Some(&h), None, config.as_deref(), None, &[], &[]).unwrap();
+            assert!(refused.is_empty(), "{link} -> {target}: {refused:?}");
+            assert!(home.join(state).is_dir(), "{link} -> {target}: {state} was made");
+            let grant = profile.find(&format!("(subpath {})", sbpl_string(&format!("{h}/{state}")))).unwrap_or(usize::MAX);
+            assert!(grant < profile.find("(deny file-write*\n").unwrap(), "{link} -> {target}: {state} is writable");
+            // Its config stays shut there.
+            let skills = Path::new(state).parent().unwrap().join("skills");
+            if !link.ends_with("projects") {
+                let skills = format!("(subpath {})", sbpl_string(&format!("{h}/{}", skills.display())));
+                assert!(profile.find(&skills).unwrap() > grant, "{link} -> {target}: skills stay denied");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_dotfiles_folder_in_a_closed_place_opens_nothing() {
+        use std::os::unix::fs::symlink;
+        for (closed, why) in [
+            (".ssh/dotfiles/claude", "/.ssh;"),
+            (".codex/.dotfiles/claude", "/.codex;"),
+            (".octopush/dotfiles/claude", "/.octopush;"),
+            (".config/dotfiles/claude", "/.config outside its claude folder;"),
+            ("Documents/Dotfiles/claude", "/Documents;"),
+            ("Library/Application Support/dotfiles/claude", "/Library outside a synced cloud folder;"),
+            ("Library/Keychains/dotfiles/claude", "/Library/Keychains;"),
+            ("app/.git/dotfiles/claude", "inside a Git folder, whose hooks run outside the sandbox;"),
+            (".local/bin/dotfiles/claude", "/.local/bin;"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = std::fs::canonicalize(dir.path()).unwrap();
+            let h = home.to_string_lossy().into_owned();
+            std::fs::create_dir_all(home.join(closed)).unwrap();
+            std::fs::create_dir(home.join("claude-work")).unwrap();
+            symlink(home.join(closed), home.join("claude-work/projects")).unwrap();
+            symlink(home.join(closed), home.join("linked")).unwrap();
+            symlink(home.join(closed), home.join(".claude")).unwrap();
+            // As `~/.claude`, as a named config dir reached by a link, as one
+            // named there, and as a state dir.
+            for (config, root) in [
+                (None, ".claude"),
+                (Some("linked"), "linked"),
+                (Some(closed), closed),
+                (Some("claude-work"), "claude-work/projects"),
+            ] {
+                let config = config.map(|c| format!("{h}/{c}"));
+                ensure_home_roots(&h, config.as_deref());
+                let roots = assemble_write_roots(&[], Some(&h), None, config.as_deref(), current_uid(), &PrivateBases::default());
+                let root = format!("{h}/{root}");
+                assert!(roots.refused.iter().any(|w| w.starts_with(&root) && w.contains(why)), "{root}: {:?}", roots.refused);
+                assert!(!roots.subpaths.iter().any(|s| Path::new(s).starts_with(home.join(closed))), "{:?}", roots.subpaths);
+                assert_eq!(std::fs::read_dir(home.join(closed)).unwrap().count(), 0, "{root}: nothing made in {closed}");
+            }
+        }
+        // `~/.claude` stays closed to a `$TMPDIR`, a dotfiles folder in it too.
+        let (home, p) = (Some("/home/u"), PrivateBases::default());
+        for t in ["/home/u/.claude/dotfiles/tmp", "/home/u/.claude/projects/tmp"] {
+            let why = resolve_system_root(t, home, None, &p, RootKind::Tmp).unwrap_err();
+            assert_eq!(why, format!("{t} resolves under /home/u/.claude; {}", RootKind::Tmp.fix()));
+        }
+        // The dotfiles folder itself holds everything kept there.
+        for whole in ["/home/u/dotfiles", "/home/u/code/Dotfiles", "/home/u/.local/share/chezmoi"] {
+            assert!(resolve_system_root(whole, home, None, &p, IN_HOME).is_err(), "{whole}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_git_folder_closes_a_state_dir_or_a_tmpdir_in_home_but_no_temp_folder() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(dir.path()).unwrap();
+        let h = home.to_string_lossy().into_owned();
+        let stage_base = home.join("Library/Caches/octopush/tmp");
+        let private = PrivateBases { all: vec![stage_base.clone()], stage_tmp: vec![stage_base.clone()] };
+        let assemble = |tmpdir: &Path| {
+            assemble_write_roots(&[], Some(&h), tmpdir.to_str(), None, current_uid(), &private)
+        };
+        let bare = |d: &Path| {
+            for n in ["objects", "refs", "hooks"] {
+                std::fs::create_dir_all(d.join(n)).unwrap();
+            }
+            std::fs::write(d.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        };
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        // The Mac's own temp folder and a stage's own, where a command ran
+        // `git init`, or `git init --bare`: still granted.
+        let system = tempfile::tempdir().unwrap();
+        let system = std::fs::canonicalize(system.path()).unwrap();
+        let stage = stage_base.join("key");
+        for t in [&system, &stage] {
+            std::fs::create_dir_all(t.join(".git/hooks")).unwrap();
+            bare(t);
+            let roots = assemble(t);
+            assert!(roots.refused.is_empty(), "{}: {:?}", t.display(), roots.refused);
+            assert!(roots.subpaths.contains(&t.to_string_lossy().into_owned()), "{}", t.display());
+        }
+        // One in home that holds a repo is a project, not a temp folder.
+        let own = home.join("tmp");
+        std::fs::create_dir_all(own.join(".git")).unwrap();
+        let t = own.to_string_lossy().into_owned();
+        let roots = assemble(&own);
+        assert!(!roots.subpaths.contains(&t));
+        let why = format!("{t} holds a Git folder ({t}/.git), whose hooks run outside the sandbox; move that Git folder out of it, or use a folder inside it");
+        assert_eq!(roots.refused, vec![why]);
+        std::fs::remove_dir_all(own.join(".git")).unwrap();
+        assert!(assemble(&own).refused.is_empty());
+        // A state dir, too, even in a dotfiles folder.
+        std::fs::create_dir_all(home.join(".claude/plans/.git")).unwrap();
+        let roots = assemble(&own);
+        assert!(roots.refused.iter().any(|w| w.starts_with(&format!("{h}/.claude/plans holds a Git folder"))), "{:?}", roots.refused);
+        assert!(!roots.subpaths.contains(&format!("{h}/.claude/plans")));
+        std::fs::remove_dir_all(home.join(".claude/plans")).unwrap();
+        // A bare repo called `~/.dotfiles` is a Git folder, not a dotfiles one.
+        bare(&home.join(".dotfiles"));
+        symlink(home.join(".dotfiles/hooks"), home.join(".claude/debug")).unwrap();
+        let roots = assemble(&own);
+        let why = format!("{h}/.claude/debug resolves inside a Git folder ({h}/.dotfiles), whose hooks run outside the sandbox; keep it out of that repository");
+        assert_eq!(roots.refused, vec![why]);
+        std::fs::remove_file(home.join(".claude/debug")).unwrap();
+        // A home that is one itself, by a slip, closes nothing below it.
+        bare(&home);
+        assert!(assemble(&own).refused.is_empty(), "{:?}", assemble(&own).refused);
+        // A root typed inside a Git folder, or a closed place outside home,
+        // is refused wherever it leads.
+        std::fs::create_dir_all(home.join("app/.git")).unwrap();
+        symlink(&own, home.join("app/.git/out")).unwrap();
+        let typed = home.join("app/.git/out");
+        let roots = assemble(&typed);
+        assert!(roots.refused.iter().any(|w| w.starts_with(&format!("{} is inside a Git folder", typed.display()))), "{:?}", roots.refused);
+        let up = std::path::Component::ParentDir;
+        let typed = Path::new("/usr/local").join(up).join(up).join(own.strip_prefix("/").unwrap());
+        assert_eq!(leads_to("", &typed, false).unwrap(), own, "it leads to a folder that is fine");
+        let roots = assemble(&typed);
+        assert!(roots.refused.iter().any(|w| w.starts_with(&format!("{} is under /usr/local", typed.display()))), "{:?}", roots.refused);
+        assert!(!roots.subpaths.contains(&t), "{:?}", roots.subpaths);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_home_that_is_itself_a_link_keeps_a_named_config_dir() {
+        use std::os::unix::fs::symlink;
+        // A home moved to another place, its old path a link to it.
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(base.join("moved/me/alt-claude")).unwrap();
+        symlink(base.join("moved"), base.join("users")).unwrap();
+        symlink(base.join("moved/me"), base.join("me")).unwrap();
+        for home in [base.join("users/me"), base.join("me")] {
+            let h = home.to_string_lossy().into_owned();
+            let cfg = format!("{h}/alt-claude");
+            let roots = assemble_write_roots(&[], Some(&h), None, Some(&cfg), current_uid(), &PrivateBases::default());
+            assert!(roots.refused.is_empty(), "{:?}", roots.refused);
+            assert!(roots.subpaths.contains(&format!("{cfg}/projects")), "{:?}", roots.subpaths);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn every_reason_a_root_is_left_out_says_what_to_do() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(dir.path()).unwrap();
+        let h = home.to_string_lossy().into_owned();
+        let refused = |tmpdir: Option<&str>, config: Option<&str>| {
+            assemble_write_roots(&[], Some(&h), tmpdir, config, current_uid(), &PrivateBases::default()).refused
+        };
+        // `~/.claude` kept directly in a cloud drive: the reason is the drive,
+        // and a `dotfiles` folder there is the way out.
+        for drive in ["Library/Mobile Documents/com~apple~CloudDocs", "Library/CloudStorage/Dropbox", "Library/CloudStorage/OneDrive-Personal"] {
+            let kept = home.join(drive).join("claude");
+            std::fs::create_dir_all(&kept).unwrap();
+            symlink(&kept, home.join(".claude")).unwrap();
+            let why = format!("resolves to {}, directly in a cloud drive; put it in a `dotfiles` folder there", kept.display());
+            assert_eq!(refused(None, None), vec![format!("{h}/.claude {why}")]);
+            let named = kept.to_string_lossy().into_owned();
+            assert_eq!(refused(None, Some(&named)), vec![format!("{named} {why}")]);
+            // That is no advice for a `$TMPDIR`.
+            let tmp = refused(Some(&named), Some(&format!("{h}/alt-claude")));
+            assert!(tmp[0].ends_with(RootKind::Tmp.fix()), "{tmp:?}");
+            std::fs::remove_file(home.join(".claude")).unwrap();
+            // ...and following it works.
+            let there = home.join(drive).join("dotfiles/claude");
+            std::fs::create_dir_all(&there).unwrap();
+            symlink(&there, home.join(".claude")).unwrap();
+            assert!(refused(None, None).is_empty(), "{drive}");
+            std::fs::remove_file(home.join(".claude")).unwrap();
+        }
+        // A plain folder in home.
+        std::fs::create_dir_all(home.join("claude-config")).unwrap();
+        symlink(home.join("claude-config"), home.join(".claude")).unwrap();
+        assert_eq!(
+            refused(None, None),
+            vec![format!(
+                "{h}/.claude resolves to {h}/claude-config, not inside a `dotfiles` folder in your home or on another disk; \
+                 make ~/.claude a real folder, or link it to one inside a `dotfiles` folder elsewhere in your home"
+            )]
+        );
+        std::fs::remove_file(home.join(".claude")).unwrap();
+        // A `$TMPDIR` on a config entry, a config dir nowhere it may be, a
+        // state file with a second name and a relative path.
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(home.join("dotfiles/skills")).unwrap();
+        symlink(home.join("dotfiles/skills"), home.join(".claude/skills")).unwrap();
+        let skills = format!("{h}/dotfiles/skills");
+        assert_eq!(refused(Some(&skills), None), vec![format!("{skills} overlaps {skills}; {}", RootKind::Tmp.fix())]);
+        let named = refused(None, Some("/octopush-nowhere/claude"));
+        assert!(named[0].ends_with(RootKind::ClaudeDir { named: true }.fix()), "{named:?}");
+        std::fs::write(home.join(".claude.json"), "{}").unwrap();
+        std::fs::hard_link(home.join(".claude.json"), home.join("other-name")).unwrap();
+        assert_eq!(refused(None, None), vec![format!("{h}/.claude.json has more than one hard link; {STATE_FILE_FIX}")]);
+        std::fs::remove_file(home.join("other-name")).unwrap();
+        assert_eq!(refused(Some("rel"), None), vec!["TMPDIR \"rel\" is not an absolute path; set it to one".to_string()]);
+    }
+
+    #[test]
+    fn a_commands_note_names_what_its_sandbox_leaves_out() {
+        assert_eq!(left_out_note(&[]), None);
+        let why: Vec<String> = (1..=5).map(|n| format!("/u/{n} is not a directory")).collect();
+        assert_eq!(
+            left_out_note(&why[..1]).as_deref(),
+            Some("(This command's sandbox can't write some places it normally may: /u/1 is not a directory.)")
+        );
+        assert!(left_out_note(&why[..3]).unwrap().ends_with("/u/3 is not a directory.)"));
+        assert!(left_out_note(&why).unwrap().ends_with("/u/3 is not a directory; and 2 more.)"));
+        if !cfg!(target_os = "macos") {
+            assert_eq!(commands_left_out(), None);
+        }
     }
 
     #[test]
@@ -4473,6 +4960,8 @@ mod tests {
             "/home/u/.claude",
             "/home/u/dotfiles/claude",
             "/home/u/.dotfiles/claude",
+            "/home/u/src/deep/Dotfiles/ai/claude",
+            "/home/u/.local/share/chezmoi/claude",
             "/home/u/.config/claude",
             "/home/u/Library/CloudStorage/Dropbox/dotfiles/claude",
             "/Volumes/Disk/claude",
@@ -4485,11 +4974,15 @@ mod tests {
             "/home/u/Downloads/claude",
             "/home/u/dotfiles",
             "/home/u/src/claude",
+            "/home/u/src/dotfiles",
+            "/home/u/my-dotfiles/claude",
+            "/home/u/.local/share/other/claude",
             "/octopush-nowhere/claude",
+            "/octopush-nowhere/dotfiles/claude",
             "/Volumes/Disk",
             "/Users/Shared/claude",
         ] {
-            assert!(ok(refused, IN_HOME).unwrap_err().contains("outside ~/.claude itself, ~/dotfiles"), "{refused}");
+            assert!(ok(refused, IN_HOME).unwrap_err().contains("not inside a `dotfiles` folder"), "{refused}");
         }
         // A `CLAUDE_CONFIG_DIR`: anywhere in home as typed, or another disk;
         // no longer anywhere it is named (#1900).
@@ -4518,6 +5011,8 @@ mod tests {
         assert!(ok("/octopush-nowhere/claude/projects", RootKind::StateDir(&claude)).is_ok());
         assert!(ok("/home/u/dotfiles/projects", RootKind::StateDir(&claude)).is_ok());
         assert!(ok("/Volumes/Disk/projects", RootKind::StateDir(&claude)).is_ok());
+        assert!(ok("/home/u/.claude/projects", RootKind::StateDir(&claude)).is_ok(), "the default config dir's own state");
+        assert!(ok("/home/u/.claude/new", RootKind::StateDir(&claude)).is_err());
         for refused in ["/octopush-nowhere/projects", "/home/u/projects", "/home/u/Desktop/projects"] {
             assert!(ok(refused, RootKind::StateDir(&claude)).unwrap_err().contains("outside its Claude Code folder"), "{refused}");
         }
@@ -4561,8 +5056,8 @@ mod tests {
         // one a path seatbelt reads from wherever the stage runs.
         for (home, tmpdir) in [(Some(""), Some("")), (Some("rel/home"), Some("rel/tmp")), (Some(" /home/u"), Some(" /tmp/x"))] {
             let roots = assemble_write_roots(&[], home, tmpdir, None, None, &PrivateBases::default());
-            assert!(roots.refused.iter().any(|w| w.starts_with("HOME \"") && w.ends_with("is not an absolute path")), "{:?}", roots.refused);
-            assert!(roots.refused.iter().any(|w| w.starts_with("TMPDIR \"") && w.ends_with("is not an absolute path")), "{:?}", roots.refused);
+            assert!(roots.refused.iter().any(|w| w.starts_with("HOME \"") && w.contains("is not an absolute path")), "{:?}", roots.refused);
+            assert!(roots.refused.iter().any(|w| w.starts_with("TMPDIR \"") && w.contains("is not an absolute path")), "{:?}", roots.refused);
             assert!(roots.subpaths.iter().all(|s| Path::new(s).is_absolute()), "{:?}", roots.subpaths);
             assert!(!roots.subpaths.iter().any(|s| s.contains(".claude")), "{:?}", roots.subpaths);
             assert!(roots.files.is_empty() && roots.regexes.is_empty());
@@ -4652,7 +5147,7 @@ mod tests {
         assert!(!roots.subpaths.iter().any(|r| r == &p || r == &s));
         assert!(!roots.subpaths.iter().any(|r| r.ends_with("/dotfiles/sessions")));
         assert_eq!(roots.refused.len(), 1, "{:?}", roots.refused);
-        assert!(roots.refused[0].ends_with("/.claude is not owned by you"), "{:?}", roots.refused);
+        assert!(roots.refused[0].contains("/.claude is not owned by you; "), "{:?}", roots.refused);
         assert!(roots.regexes.is_empty(), "no lock files in a refused dir");
         assert!(roots.subpaths.contains(&"/dev".to_string()));
         let roots = assemble_write_roots(&[], Some(&h), None, None, Some(mine), &PrivateBases::default());
@@ -4781,6 +5276,19 @@ mod tests {
         assert!(claude.is_dir() && !claude.file_type().is_symlink(), "~/.claude was created");
         assert_eq!(claude.permissions().mode() & 0o777, 0o700, "~/.claude is owner-only");
         assert!(fresh.join(".claude/projects").is_dir());
+
+        // One not made yet is judged before it is made: in a closed place,
+        // by name or through a link, or where no config dir may be, nothing is.
+        std::fs::create_dir_all(fresh.join(".ssh")).unwrap();
+        symlink(fresh.join(".ssh"), fresh.join("to-ssh")).unwrap();
+        symlink(fresh.join("Desktop"), fresh.join("to-desktop")).unwrap();
+        std::fs::create_dir_all(fresh.join("Desktop")).unwrap();
+        for bad in [".ssh/claude", "to-ssh/claude", "to-desktop/claude"] {
+            ensure_home_roots(fresh.to_str().unwrap(), Some(fresh.join(bad).to_str().unwrap()));
+        }
+        for place in [".ssh", "Desktop"] {
+            assert_eq!(std::fs::read_dir(fresh.join(place)).unwrap().count(), 0, "nothing made in ~/{place}");
+        }
 
         // A `~/.claude` linked into a dotfiles folder gets them in its
         // target; one linked elsewhere in home, or that resolves to `$HOME`,

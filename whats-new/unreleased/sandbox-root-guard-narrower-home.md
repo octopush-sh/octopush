@@ -3,4 +3,4 @@ title: Sandboxed stages trust fewer folders in your home
 kind: fix
 area: app
 ---
-A sandboxed stage now writes Claude Code's state only in `~/.claude`, a folder it links into under `~/dotfiles`, `~/.config/claude` or a cloud folder, another disk, or a `CLAUDE_CONFIG_DIR` in your home. Shell, editor and Git folders, `~/.cache` and whole cloud drives are refused, as is a `$TMPDIR` in `~/.claude`. The launch line names each one left out.
+A sandboxed stage now skips these and says what to do: `~/.claude` or its state linked to a plain home folder, or directly in a cloud drive (a `dotfiles` folder works, at any depth); a `CLAUDE_CONFIG_DIR` outside home on this disk, or linked to a plain folder; state or a home `$TMPDIR` holding a Git repo; any of them in `~/.cache` or a shell, editor or npm folder; a `$TMPDIR` in `~/.claude`.

@@ -458,6 +458,21 @@ pub struct Started {
     pub view: ProcView,
     pub output: String,
     pub cursor: u64,
+    /// The places left out of its sandbox, and why (`sandbox::left_out_note`,
+    /// #1900). Said as it starts: nothing says later which failure they caused.
+    pub left_out: Option<String>,
+}
+
+impl Started {
+    /// What it printed at once, then what its sandbox leaves out: for a place
+    /// that shows this text alone (Open it, once the process ended). Pure.
+    pub fn printed(&self) -> String {
+        match &self.left_out {
+            Some(note) if !self.output.is_empty() => format!("{}\n{note}", self.output.trim_end()),
+            Some(note) => note.clone(),
+            None => self.output.clone(),
+        }
+    }
 }
 
 /// What [`TalkProcs::promote`] records.
@@ -1042,7 +1057,7 @@ impl TalkProcs {
         if !plain_id(&spec.thread_id) {
             return Err("Not started: this conversation's id can't name a terminal.".to_string());
         }
-        let (argv, sandbox_env) = argv_for(&spec)?;
+        let Launch { argv, env: sandbox_env, left_out } = argv_for(&spec)?;
         let launcher = self.store.lock().clone().ensure_launcher().map_err(|e| format!("Not started: the launcher couldn't be written ({e})."))?;
         let launcher = launcher.to_string_lossy().into_owned();
         let mut env = launch_env(&spec.env, &argv, sandbox_env);
@@ -1151,7 +1166,7 @@ impl TalkProcs {
             Some(e) => (e.view(), clean(&e.out.since(0).0), e.out.total),
             None => (record.view(), String::new(), 0),
         };
-        Ok(Started { view, output, cursor })
+        Ok(Started { view, output, cursor, left_out })
     }
 
     /// Track a promoted command, streaming it on a thread of its own until
@@ -1453,11 +1468,17 @@ fn signal_group(group: i32, sig: libc::c_int) -> bool {
     unsafe { libc::kill(-group, sig) == 0 }
 }
 
-/// What the launcher runs: its argv, and the sandbox's variables.
-type Launch = (Vec<String>, Vec<(String, String)>);
+/// What the launcher runs: its argv, the sandbox's variables and the note on
+/// what its profile leaves out ([`Started::left_out`]).
+#[derive(Debug)]
+struct Launch {
+    argv: Vec<String>,
+    env: Vec<(String, String)>,
+    left_out: Option<String>,
+}
 
-/// The argv the launcher runs, and the sandbox's variables: `/bin/bash -c`,
-/// under the mission's seatbelt profile when it is sandboxed. Fails closed.
+/// The [`Launch`] of `spec`'s command: `/bin/bash -c`, under the mission's
+/// seatbelt profile when it is sandboxed. Fails closed.
 fn argv_for(spec: &StartSpec) -> Result<Launch, String> {
     let shell = crate::talk_shell::TALK_BASH;
     let args = ["-c".to_string(), spec.command.clone()];
@@ -1468,9 +1489,10 @@ fn argv_for(spec: &StartSpec) -> Result<Launch, String> {
                 .map_err(|e| format!("Sandbox unavailable — refusing to start the command unconfined: {e}"))?;
             let mut argv = vec![prepared.program.to_string_lossy().into_owned()];
             argv.extend(prepared.args.iter().map(|a| a.to_string_lossy().into_owned()));
-            Ok((argv, prepared.env))
+            let left_out = crate::orchestrator::sandbox::left_out_note(&prepared.left_out);
+            Ok(Launch { argv, env: prepared.env, left_out })
         }
-        None => Ok((std::iter::once(shell.to_string()).chain(args).collect(), Vec::new())),
+        None => Ok(Launch { argv: std::iter::once(shell.to_string()).chain(args).collect(), env: Vec::new(), left_out: None }),
     }
 }
 
@@ -1545,6 +1567,10 @@ pub fn started_result(started: &Started, cwd_label: &str) -> (String, bool) {
     } else {
         format!("{} ended at once ({}).", v.id, if v.stopped { "stopped".to_string() } else { v.exit_code.map_or("ended".to_string(), |c| format!("exit code {c}")) })
     };
+    if let Some(note) = &started.left_out {
+        out.push('\n');
+        out.push_str(note);
+    }
     let output = if started.output.len() > READ_MAX_BYTES {
         crate::chat_history::command_excerpt(&started.output, READ_MAX_BYTES, !v.running, "")
     } else {
@@ -1931,19 +1957,29 @@ mod tests {
         };
         assert!(argv_for(&spec).unwrap_err().starts_with("Not started: this conversation is in Plan only mode"));
         let plain = StartSpec { sandbox_roots: None, ..spec };
-        assert_eq!(argv_for(&plain).unwrap().0, ["/bin/bash", "-c", "x"]);
+        assert_eq!(argv_for(&plain).unwrap().argv, ["/bin/bash", "-c", "x"]);
     }
 
     #[test]
     fn results_name_the_id_and_the_next_step() {
         let view = record(2, ProcKind::Background).view();
-        let (text, ok) = started_result(&Started { view: view.clone(), output: "ready".into(), cursor: 5 }, "web");
+        let (text, ok) = started_result(&Started { view: view.clone(), output: "ready".into(), cursor: 5, left_out: None }, "web");
         assert!(ok && text.starts_with("Started in the background as proc-2, in web."), "{text}");
         assert!(text.contains("read_output {\"id\": \"proc-2\"}") && text.contains("stop {\"id\": \"proc-2\"}"), "{text}");
         assert!(text.contains("Output so far:\nready") && text.ends_with("(cursor 5: pass \"since\": 5 to read_output to read only what comes after)"));
         let failed = ProcView { running: false, exit_code: Some(127), ..view.clone() };
-        let (text, ok) = started_result(&Started { view: failed, output: "bash: nope: command not found".into(), cursor: 30 }, "");
+        let (text, ok) = started_result(&Started { view: failed, output: "bash: nope: command not found".into(), cursor: 30, left_out: None }, "");
         assert!(!ok && text.starts_with("proc-2 ended at once (exit code 127)."), "{text}");
+        // What its sandbox leaves out is said as it starts (#1900).
+        let left_out = Some("(left out: /u/t)".to_string());
+        let started = Started { view: view.clone(), output: "ready".into(), cursor: 5, left_out };
+        assert_eq!(started.printed(), "ready\n(left out: /u/t)");
+        assert_eq!(Started { output: String::new(), left_out: None, ..started }.printed(), "");
+        let started = Started { view: view.clone(), output: "ready".into(), cursor: 5, left_out: Some("(left out: /u/t)".into()) };
+        let (text, _) = started_result(&started, "web");
+        assert!(text.contains("\n(left out: /u/t)\nOutput so far:\nready"), "{text}");
+        let start = include_str!("talk_procs.rs").split("mod tests {").next().unwrap();
+        assert!(start.contains("left_out_note(&prepared.left_out);") && start.contains("Ok(Started { view, output, cursor, left_out })"));
         let promoted = promoted_result(&view, 600, "\x1b[1mbuilding\x1b[0m\r\n");
         assert!(promoted.starts_with("Still running after 600s, so it was moved to the conversation's live process panel"), "{promoted}");
         assert!(promoted.ends_with("Output so far:\nbuilding"), "{promoted}");

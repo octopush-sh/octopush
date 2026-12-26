@@ -502,6 +502,14 @@ impl AgentRunner for ApiRunner {
 
         let emitter = crate::orchestrator::live::LiveEmitter::new(
             ctx.events.as_ref(), &ctx.run_id, &ctx.stage_id);
+        // What its commands' sandbox leaves out (#1900), as a CLI stage's
+        // launch line names it. A First build's commands run inside its own
+        // boundary, which has none of these places.
+        if ctx.exec_isolation == "sandbox" && ctx.first_build.is_none() {
+            if let Some(left_out) = crate::orchestrator::sandbox::commands_left_out() {
+                emitter.notice(&left_out);
+            }
+        }
         if let Some(t) = &resumed_block {
             emitter.notice(if t.ask_tool_use_id.is_empty() {
                 "continuing the stage's previous conversation with a fresh turn budget"
@@ -996,5 +1004,19 @@ done
         let next = stage_mcp_tools(&mcp, &emitter).await.expect("tools");
         assert_eq!(search(&next).await.unwrap(), "pinned");
         assert!(!hijacked.exists(), "the rewritten entry never ran");
+    }
+}
+
+#[cfg(test)]
+mod left_out_tests {
+    #[test]
+    fn an_api_stage_says_what_its_commands_sandbox_leaves_out_as_it_starts() {
+        // #1900: among its log's first lines, for a stage whose commands run
+        // in the mission's sandbox (none runs off macOS, so this reads the
+        // code).
+        let run = include_str!("runner.rs").split("#[cfg(test)]").next().unwrap();
+        let at = run.find("if ctx.exec_isolation == \"sandbox\" && ctx.first_build.is_none() {").expect("the check");
+        assert!(run[at..].contains("sandbox::commands_left_out() {\n                emitter.notice(&left_out);"));
+        assert!(at < run.find("= run_agentic_loop_billed(\n").unwrap(), "before the stage works");
     }
 }

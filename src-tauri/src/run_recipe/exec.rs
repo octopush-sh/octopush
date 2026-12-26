@@ -319,7 +319,7 @@ pub async fn start_dev(app: &tauri::AppHandle, state: &crate::state::AppState, c
             port,
             running: started.view.running,
             exit_code: started.view.exit_code,
-            output: tail(&started.output),
+            output: tail(&started.printed()),
         },
         Ok(Err(why)) => refused(why),
         Err(e) => refused(format!("Not started: {e}")),
