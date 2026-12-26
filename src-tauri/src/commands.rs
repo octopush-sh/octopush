@@ -3920,17 +3920,26 @@ pub async fn get_sync_status(state: State<'_, AppState>) -> AppResult<crate::syn
 /// What Octopush's sync service holds for the signed-in account (#1633): its
 /// runs, how many of them with details, the newest run's own time, the Macs
 /// they came from with this one marked (#1940), and its custom pipelines and
-/// roles. Settings › Account › Sync reads it when it
-/// opens and after a sync, while run-history or library sync is on. `None`
+/// roles. Settings › Account › Sync reads it when it opens and after a sync,
+/// while run-history or library sync is on. `None`
 /// (the pane shows nothing) with both off or when signed out, with no request
 /// made, on an older service (404), or on any error. Not gated on Pro: an
 /// account whose Pro lapsed with a sync still on reads it too.
 #[tauri::command]
 pub async fn get_sync_summary(state: State<'_, AppState>) -> AppResult<Option<crate::sync::SyncSummary>> {
-    let summary = crate::sync::fetch_sync_summary(crate::chat_engine::shared_http_client()).await;
+    Ok(sync_summary(crate::chat_engine::shared_http_client(), &state.db).await)
+}
+
+/// [`get_sync_summary`] on the database it is given, so a test can hold the
+/// mark on this Mac to the id its runs are sent with.
+pub(crate) async fn sync_summary(
+    client: &reqwest::Client,
+    db: &parking_lot::Mutex<crate::db::Db>,
+) -> Option<crate::sync::SyncSummary> {
+    let summary = crate::sync::fetch_sync_summary(client).await?;
     // Read, not made: a Mac without an id has sent no run.
-    let id = state.db.lock().meta_get("machine_id").ok().flatten();
-    Ok(summary.map(|s| s.with_this_mac(id.as_deref())))
+    let id = db.lock().meta_get("machine_id").ok().flatten();
+    Some(summary.with_this_mac(id.as_deref()))
 }
 
 /// What `get_sync_status` answers of a record: a kind that is off answers

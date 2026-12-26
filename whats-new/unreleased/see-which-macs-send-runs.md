@@ -9,5 +9,5 @@ steps:
     action: none
 ---
 With a sync on, Settings › Account › Sync lists the Macs your synced runs came from: how many
-runs each sent and when its newest one ran. If an old Mac still sends them, turn history sync off
-on that Mac to stop it.
+runs Octopush's servers hold from each and when its newest one ran. If an old Mac still sends them,
+turn history sync off on that Mac to stop it.

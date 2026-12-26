@@ -39228,8 +39228,8 @@ mod sync_contract_tests {
                 { "machine_id": "a", "machine_name": "Sample Laptop", "count": 5, "details": 2, "newest_created_at": "2026-11-01T12:00:00.123Z" },
                 // One the service says is this Mac: only this Mac says so.
                 { "machine_id": "b", "machine_name": null, "count": 3, "details": null, "newest_created_at": null, "this_mac": true },
-                // Ones this build can't read.
-                { "machine_id": "c", "count": "many" }, "d",
+                // Ones this build can't read: they count among the rest.
+                { "machine_id": "c", "count": "many" }, "d", { "machine_id": "e" },
                 { "machine_id": null, "count": 1 },
             ],
             "machines_more": 4,
@@ -39248,7 +39248,7 @@ mod sync_contract_tests {
         let read = |marked: Option<&str>| {
             [(Some("a"), 5), (Some("b"), 3), (None, 1)].map(|(id, n)| (id.map(String::from), n, id.is_some() && id == marked)).to_vec()
         };
-        assert_eq!((summary.runs.count, summary.runs.machines_more), (9, 4));
+        assert_eq!((summary.runs.count, summary.runs.machines_more), (9, 7));
         assert_eq!(summary.runs.machines[0].machine_name.as_deref(), Some("Sample Laptop"));
         assert_eq!(of(&summary), read(None));
         assert_eq!(of(&summary.clone().with_this_mac(Some("b"))), read(Some("b")));
@@ -39260,6 +39260,62 @@ mod sync_contract_tests {
             let runs = crate::sync::fetch_sync_summary(&client).await.unwrap().runs;
             assert_eq!((runs.count, runs.machines.len(), runs.machines_more), (9, 0, 0));
         }
+    }
+
+    #[test]
+    fn a_count_of_more_macs_that_is_none_leaves_the_rest_of_the_summary() {
+        for (more, reads) in [("-1", 0), (r#""4""#, 0), ("1.5", 0), ("{}", 0), ("4", 4), ("18446744073709551615", u64::MAX)] {
+            let runs: crate::sync::SyncSummaryRuns = serde_json::from_str(&format!(
+                r#"{{"count":9,"details":2,"machines":[{{"machine_id":"a","count":8}},"b"],"machines_more":{more}}}"#
+            ))
+            .unwrap();
+            assert_eq!((runs.count, runs.details, runs.machines.len()), (9, 2, 1), "{more}");
+            assert_eq!(runs.machines_more, u64::saturating_add(reads, 1), "{more}: and the one it can't read");
+        }
+    }
+
+    #[test]
+    fn a_macs_name_shows_what_it_holds_and_nothing_is_no_name() {
+        let shown = |name: &str| {
+            let mac = serde_json::json!({ "machine_id": "a", "machine_name": name, "count": 1 });
+            serde_json::from_value::<crate::sync::SyncSummaryMachine>(mac).unwrap().machine_name
+        };
+        for (name, shows) in [
+            ("Sample Laptop", "Sample Laptop"),
+            ("  Sample \u{e9}\u{26a0}\u{fe0f} ", "Sample \u{e9}\u{26a0}\u{fe0f}"),
+            ("Sample\u{202e}potpaL", "Sample\\u{202e}potpaL"),
+            ("Sam\u{200b}ple\nLaptop\u{7}", "Sam\\u{200b}ple\\u{a}Laptop\\u{7}"),
+        ] {
+            assert_eq!(shown(name).as_deref(), Some(shows));
+        }
+        for name in ["", "  ", "\u{202e}\u{200b}", " \n\u{feff}\t", "\u{3164}"] {
+            assert_eq!(shown(name), None, "{name:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn this_mac_is_the_one_whose_id_the_database_holds() {
+        reset(true, false);
+        let (dir, client) = (tempfile::tempdir().unwrap(), reqwest::Client::new());
+        let db = mirror_db(&dir);
+        let marked = |summary: Option<crate::sync::SyncSummary>| -> Vec<bool> {
+            summary.unwrap().runs.machines.iter().map(|mac| mac.this_mac).collect()
+        };
+        let serve = |id: &str| {
+            let mac = |id| serde_json::json!({ "machine_id": id, "count": 1 });
+            serde_json::json!({ "runs": { "count": 3, "machines": [mac(Some(OTHER_MAC)), mac(Some(id)), mac(None)] } }).to_string()
+        };
+        // None yet: no Mac is this one, and asking makes no id.
+        let (base, _) = scripted(vec![(200, serve(THIS_MAC))]).await;
+        test_net::set(Some(base), token());
+        assert_eq!(marked(crate::commands::sync_summary(&client, &db).await), [false; 3]);
+        assert_eq!(db.lock().meta_get("machine_id").unwrap(), None);
+        // The one a push sends its runs with.
+        let id = db.lock().get_or_create_machine_id().unwrap();
+        let (base, _) = scripted(vec![(200, serve(&id)), (404, "{}".into())]).await;
+        test_net::set(Some(base), token());
+        assert_eq!(marked(crate::commands::sync_summary(&client, &db).await), [false, true, false]);
+        assert_eq!(crate::commands::sync_summary(&client, &db).await, None, "nothing served, nothing marked");
     }
 
     #[tokio::test]

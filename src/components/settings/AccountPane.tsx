@@ -162,7 +162,7 @@ export function SyncMacsNote({ summary }: { summary: SyncSummary | null }) {
           </li>
         ))}
         {macs.more > 0 && (
-          <li className="pl-5" title="Macs whose newest run is older than these">
+          <li className="pl-5" title="Other Macs these runs came from">
             <span className="font-mono text-[11px]">+{macs.more.toLocaleString("en-US")}</span> more
           </li>
         )}

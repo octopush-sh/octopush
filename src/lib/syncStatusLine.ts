@@ -375,8 +375,8 @@ export interface SyncMacRow {
 
 /** The Macs the account's runs came from (#1940), so one that still sends its
  *  runs isn't forgotten: a row each, in the service's order (the newest run
- *  first), and how many more it didn't list. `others`: whether any of them
- *  isn't this Mac. `null` (show nothing) when the service doesn't say. */
+ *  first), and how many more there are. `others`: whether any of them isn't
+ *  this Mac. `null` (show nothing) when there is none to list. */
 export function syncMacs(
   summary: SyncSummary | null | undefined,
   now: Date = new Date(),
@@ -394,15 +394,17 @@ export function syncMacs(
     if (newest && !Number.isNaN(newest.getTime())) {
       segments.push({ text: " · newest run " }, { text: formatRunDate(newest, now), data: true });
     }
-    return [{ key: mac.machineId ?? `none-${at}`, name: macName(mac), thisMac: mac.thisMac === true, segments: joinText(segments) }];
+    return [{ key: mac.machineId || `none-${at}`, name: macName(mac), thisMac: mac.thisMac === true, segments: joinText(segments) }];
   });
   if (rows.length === 0) return null;
   const more = held(summary?.runs?.machinesMore) ?? 0;
   return { rows, more, others: more > 0 || rows.some((r) => !r.thisMac) };
 }
 
-/** What a Mac is called: the name its runs carry, never one made up. Runs with
- *  no id either may come from several. */
+/** What a row is called: the name the Mac's runs carry, never one made up. The
+ *  runs with no Mac's id may come from several, so a name one of them carries
+ *  isn't theirs. */
 function macName(mac: SyncSummaryMachine): string {
-  return mac.machineName?.trim() || (mac.machineId ? "A Mac with no name" : "One or more Macs with no name");
+  if (!mac.machineId) return "Runs that don't say which Mac";
+  return mac.machineName?.trim() || "A Mac with no name";
 }

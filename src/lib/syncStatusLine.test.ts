@@ -444,14 +444,20 @@ describe("syncMacs (#1940)", () => {
   });
 
   it("never makes a name up", () => {
-    const s = summary([mac("a", null, 2, null), mac("b", "  ", 3, "soon"), mac(null, null, 4, null)]);
+    const s = summary([
+      mac("a", null, 2, null), mac("b", "  ", 3, "soon"),
+      // Runs with no id may come from several Macs, whatever one is called.
+      mac(null, null, 4, null), mac("", "Sample Laptop", 5, null), mac("", null, 6, null),
+    ]);
     expect(text(s)).toEqual([
       ["A Mac with no name", false, "2 runs"],
       ["A Mac with no name", false, "3 runs"],
-      ["One or more Macs with no name", false, "4 runs"],
+      ["Runs that don't say which Mac", false, "4 runs"],
+      ["Runs that don't say which Mac", false, "5 runs"],
+      ["Runs that don't say which Mac", false, "6 runs"],
     ]);
     const keys = syncMacs(s, DEC)?.rows.map((r) => r.key) ?? [];
-    expect(new Set(keys).size).toBe(3);
+    expect(new Set(keys).size).toBe(5);
   });
 
   it("knows whether another Mac is among them, the ones not listed included", () => {

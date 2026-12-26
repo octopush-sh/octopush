@@ -1128,7 +1128,8 @@ export interface SyncSummaryMachine {
   /** The id its runs were pushed with; null for the runs that carry none,
    *  which may come from several Macs. */
   machineId: string | null;
-  /** The name its newest run carries, or null. */
+  /** The name its newest run carries, its hidden characters written as their
+   *  code, or null. */
   machineName: string | null;
   /** Its runs held, and how many of them with their details. */
   count: number;
@@ -1153,7 +1154,7 @@ export interface SyncSummary {
     /** The Macs the runs came from (#1940), the one with the newest run
      *  first, at most 20; empty or absent when the service doesn't say. */
     machines?: SyncSummaryMachine[];
-    /** How many more Macs there are past those. */
+    /** How many more Macs there are, past those or unreadable. */
     machinesMore?: number;
   };
   library: {
