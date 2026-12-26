@@ -990,7 +990,7 @@ mod workspace_tests {
         // given.
         let stages = db.list_run_stages(&run_id).unwrap();
         let log = |stage: &str| db.list_stage_log(stage).unwrap_or_default();
-        let detail = crate::sync::build_run_detail(run_id.clone(), &stages, log, &[]);
+        let detail = crate::sync::build_run_detail(run_id.clone(), &stages, log, &Default::default());
 
         assert_eq!(detail.run_id, run_id);
         assert_eq!(detail.stages.len(), stages.len());
@@ -29894,6 +29894,116 @@ mod secret_guard_tests {
         }
     }
 
+    /// An AWS secret is one wherever the brief says it again, one with no
+    /// digit in it (1 in 1,000) too, but not a word beside it.
+    #[test]
+    fn a_redacted_text_loses_an_aws_secret_with_no_digit_everywhere() {
+        let (id, aws) = (format!("AKIA{}", rnd(41, 16, UPPER)), rnd(7, 40, LETTERS));
+        let far = "\n".repeat(9);
+        let text = format!("{id}\naws_secret_access_key = {aws} STORE=postgres{far}Then use {aws} with postgres.");
+        let clean = format!("[redacted]\naws_secret_access_key = [redacted] STORE=postgres{far}Then use [redacted] with postgres.");
+        assert_eq!(redact_text(&text, &[]), clean);
+    }
+
+    /// JSON inside a shell command, or inside other JSON: its quotes are
+    /// escaped, and the value ends before the backslash of its last one.
+    #[test]
+    fn an_assignment_in_escaped_quotes_is_one() {
+        let v = rnd(50, 32, B62);
+        for line in [
+            format!(r#"curl -d "{{\"api_key\": \"{v}\"}}" https://api.build.test"#),
+            format!(r#""body": "{{\"clientSecret\":\"{v}\",\"a\":1}}""#),
+            format!(r#"log: \\\"accessToken\\\":\\\"{v}\\\""#),
+            format!(r#"'{{\'password\': \'{v}\'}}'"#),
+        ] {
+            let f = scan_one("scripts/seed.sh", &[&line]);
+            assert_eq!(f.iter().map(|f| f.rule.as_str()).collect::<Vec<_>>(), ["generic-secret"], "{line}");
+            assert_eq!(f[0].preview, masked_tail(&v), "the value alone");
+            assert_eq!(redact_line(&line, &[]), line.replace(&v, "[redacted]"));
+            let mut w = crate::withhold::Withholder::new(&[]);
+            assert_eq!((w.text(&line), w.count()), (line.replace(&v, "[redacted]"), 1));
+        }
+        // What stays quiet in plain quotes stays quiet in these.
+        for line in [
+            format!(r#"{{\"NEXT_PUBLIC_API_KEY\": \"{v}\"}}"#),
+            r#"{\"api_key\": \"your-api-key-goes-here-123\"}"#.to_string(),
+            r#"{\"api_key\": \"${SAMPLE_API_KEY_FROM_ENV_1}\"}"#.to_string(),
+            r#"{\"password\": \"correcthorsebatterystaple\"}"#.to_string(),
+        ] {
+            assert!(scan_one("scripts/seed.sh", &[&line]).is_empty(), "{line}");
+        }
+        assert!(scan_one("tests/seed.sh", &[&format!(r#"-d "{{\"api_key\": \"{v}\"}}""#)]).is_empty(), "test paths are quiet");
+        // An inline variable's too: the value goes with its quotes.
+        let line = format!(r#"bash -c "DEPLOY_KEY=\"{v}\" SAMPLE_KEY=\"$REF_TO_ANOTHER_1\" make""#);
+        let kept = r#"bash -c "DEPLOY_KEY=[redacted] SAMPLE_KEY=\"$REF_TO_ANOTHER_1\" make""#;
+        assert_eq!(redact_line(&line, &[]), kept);
+        assert_eq!(crate::withhold::Withholder::new(&[]).text(&line), kept);
+        // And it is the value that is looked for in the rest of the text.
+        let other = rnd(51, 32, B62);
+        let text = format!(r#"-d "{{\"api_key\": \"{v}\"}}" DEPLOY_KEY=\"{other}\""#) + &format!("\nthen {other} again");
+        assert_eq!(redact_text(&text, &[]), r#"-d "{\"api_key\": \"[redacted]\"}" DEPLOY_KEY=[redacted]"#.to_string() + "\nthen [redacted] again");
+    }
+
+    /// A public name, its quotes escaped, takes only its own value out of the
+    /// check; so does one whose name goes on.
+    #[test]
+    fn a_public_name_in_escaped_quotes_exempts_its_own_value_alone() {
+        let (v, google) = (rnd(50, 32, B62), format!("AIza{}", rnd(17, 35, B62)));
+        let escaped = r#"{\"NEXT_PUBLIC_API_KEY\": \"on\"}"#;
+        for (path, rule, line) in [
+            ("src/app.ts", "generic-secret", format!(r#"{escaped}, api_key: "{v}""#)),
+            ("src/app.ts", "generic-secret", format!(r#"{{\"NEXT_PUBLIC_API_KEY\": \"{v}\", \"api_key\": \"{v}\"}}"#)),
+            ("src/app.ts", "generic-secret", format!(r#"NEXT_PUBLIC_CONFIG.apiKey = "{v}""#)),
+            ("src/app.ts", "google-api-key", format!("{escaped} {google}")),
+            (".env", "env-credential", format!("API_KEY={escaped}{v}")),
+        ] {
+            let f = scan_one(path, &[&line]);
+            assert_eq!(f.iter().map(|f| f.rule.as_str()).collect::<Vec<_>>(), [rule], "{line}");
+        }
+    }
+
+    /// What is read between plain quotes is, whatever stands around it in
+    /// other ones.
+    #[test]
+    fn an_assignment_next_to_escaped_quotes_is_still_one() {
+        let v = rnd(50, 32, B62);
+        for line in [
+            format!(r#"ARGS=\"API_KEY={v} make\" run"#),
+            format!(r#"密钥A=1,API_KEY="{v}""#),
+        ] {
+            let kept = |line: &str| line.replace(&format!("\"{v}\""), "[redacted]").replace(&v, "[redacted]");
+            assert_eq!(redact_line(&line, &[]), kept(&line));
+            assert_eq!(crate::withhold::Withholder::new(&[]).text(&line), kept(&line));
+        }
+        for line in [format!(r#"password=\"the_names_of_all_api_key="{v}""#), format!(r#"{{\"body\": "api_key": "{v}\""#)] {
+            assert_eq!(scan_one("src/app.ts", &[&line]).len(), 1, "{line}");
+        }
+    }
+
+    /// A key right after text in another script, or after a character a URL
+    /// or a string encodes, starts a word like any other.
+    #[test]
+    fn a_key_next_to_other_text_is_found() {
+        for (rule, line) in true_positives().into_iter().map(|(rule, token, _)| (rule, token)).chain(
+            more_true_positives().into_iter().map(|(rule, line)| (rule, line.split(['"', '\'', ' ', '=']).filter(|w| w.len() > 20).last().unwrap().to_string())),
+        ) {
+            for before in ["密钥", "?key%3D", r"\u0022"] {
+                let f = scan_one("src/config.ts", &[&format!("{before}{line}")]);
+                assert!(f.iter().any(|f| f.rule == rule), "{rule} after {before}: {f:?}");
+            }
+        }
+        // Between two of them, and the name of an assignment too.
+        let (id, secret, v) = (format!("AKIA{}", rnd(41, 16, UPPER)), rnd(7, 40, B62), rnd(50, 32, B62));
+        for (rule, line) in [
+            ("aws-access-key", format!("密钥{id}的 aws_secret_access_key = {secret}")),
+            ("generic-secret", format!("密钥api_key = \"{v}\"")),
+        ] {
+            let f = scan_one("src/config.ts", &[&line]);
+            assert_eq!(f.iter().map(|f| f.rule.as_str()).collect::<Vec<_>>(), [rule]);
+        }
+        assert!(scan_one("src/config.ts", &[&format!("密钥NEXT_PUBLIC_API_KEY = \"{v}\"")]).is_empty());
+    }
+
     #[test]
     fn generic_assignment_is_entropy_gated_and_quiet_in_tests() {
         let v = rnd(50, 32, B62);
@@ -38528,10 +38638,9 @@ mod sync_contract_tests {
             });
         })
         .unwrap();
-        let server = serde_json::from_value(serde_json::json!({ "command": "sample", "secret_env": ["SAMPLE_VALUE"] })).unwrap();
         let store = |items: &[(&str, &str)]| Arc::new(crate::mcp::secrets::MemoryStore::with(items));
         crate::sync::test_keychain::set(Some((
-            std::collections::HashMap::from([("sample".to_string(), server)]),
+            Ok(sample_server()),
             store(&[("sample/SAMPLE_VALUE", of_a_server)]),
             store(&[("https://epiku.example.com", of_epiku)]),
         )));
@@ -38554,6 +38663,165 @@ mod sync_contract_tests {
         test_settings_path::set(None);
     }
 
+    /// The servers of Settings' MCP list: one, whose value is in the Keychain
+    /// under `sample/SAMPLE_VALUE`.
+    fn sample_server() -> std::collections::HashMap<String, crate::mcp::McpServerConfig> {
+        let server = serde_json::json!({ "command": "sample", "secret_env": ["SAMPLE_VALUE"] });
+        std::collections::HashMap::from([("sample".to_string(), serde_json::from_value(server).unwrap())])
+    }
+
+    #[tokio::test]
+    async fn a_run_waits_while_a_saved_credential_cant_be_read() {
+        reset(true, false);
+        let (db, run, _, dir) = run_with_task("Look at the orders page.");
+        test_settings_path::set(Some(dir.path().join("settings.json")));
+        let mcp = Arc::new(crate::mcp::secrets::MemoryStore::with(&[("sample/SAMPLE_VALUE", "words-for-a-server")]));
+        let epiku = Arc::new(crate::mcp::secrets::MemoryStore::default());
+        let keep = |servers| crate::sync::test_keychain::set(Some((servers, mcp.clone(), epiku.clone())));
+        keep(Ok(sample_server()));
+        let ok = || (200, r#"{"ok":true,"refused":[]}"#.to_string());
+        // The account's answer has no word of the run: it never got there.
+        let another = serde_json::json!({ "runs": [{
+            "run_id": run_id(1), "machine_id": THIS_MAC, "status": "completed",
+            "created_at": "2026-11-01T12:00:00+00:00", "has_detail": true,
+        }] });
+        let pull = || (200, another.to_string());
+        let (base, seen) = scripted(vec![pull(), ok(), ok(), pull(), ok()]).await;
+        test_net::set(Some(base), token());
+        let paths = || {
+            let sent = requests(&seen);
+            sent.iter().map(|r| r.path().split('?').next().unwrap().trim_start_matches("/api/").to_string()).collect::<Vec<_>>()
+        };
+        let db = Arc::new(parking_lot::Mutex::new(db));
+        let orch = crate::orchestrator::Orchestrator::new(Arc::clone(&db), Arc::new(QuietSink));
+        let client = reqwest::Client::new();
+
+        // The run ends: nothing of it goes, its brief included, whether the
+        // Keychain or the list of servers can't be read.
+        *mcp.unreadable.lock() = Some("sample/SAMPLE_VALUE".into());
+        orch.upload_ended_run(&run.id).unwrap().await.unwrap();
+        let held = status::snapshot();
+        assert_eq!((held.history_runs_held, &held.history_held_details), (true, &vec![run.id.clone()]));
+        assert!(!held.is_empty());
+        status::forget(SyncKind::History);
+        *mcp.unreadable.lock() = None;
+        keep(Err("not JSON".into()));
+        orch.upload_ended_run(&run.id).unwrap().await.unwrap();
+        assert_eq!(status::snapshot(), held);
+        keep(Ok(sample_server()));
+        *mcp.unreadable.lock() = Some("sample/SAMPLE_VALUE".into());
+        // Nor in the launch's backfill and heal.
+        let payload = crate::sync::build_run_payload(&db.lock(), &run, THIS_MAC);
+        let report = crate::sync::push_runs_report(&client, vec![payload.clone()]).await;
+        assert_eq!((report.outcome, report.stored), (PushOutcome::Held, 0));
+        assert!(paths().is_empty(), "nothing went");
+        crate::commands::pull_history(&client, &db, Some(true)).await.unwrap();
+        assert_eq!(paths(), ["sync-runs"], "the pull alone");
+        assert_eq!(status::snapshot().history, None, "no attempt is recorded");
+
+        // Saved again, a later run goes, and the first still waits: the line
+        // stays, and says so to the pane.
+        *mcp.unreadable.lock() = None;
+        let other = db.lock().create_run("sample-ws", &run.pipeline_id, "Another.", None, None, &[]).unwrap();
+        db.lock().set_run_status(&other, "completed", true).unwrap();
+        orch.upload_ended_run(&other).unwrap().await.unwrap();
+        assert_eq!(paths()[1..], ["sync-runs", "sync-run-detail"]);
+        let status = serde_json::to_value(status::snapshot()).unwrap();
+        assert_eq!((&status["historyHeldDetails"], &status["historyRunsHeld"]), (&serde_json::json!([run.id]), &true.into()));
+
+        // The next launch reads what this one kept, and its heal sends the
+        // detail though the pull says nothing of the run.
+        let disk = serde_json::to_string(&status::snapshot().for_disk()).unwrap();
+        assert!(!disk.contains("historyRunsHeld"), "every launch sends the runs again");
+        let read: crate::sync::SyncStatus =
+            crate::sync::SyncStatus::deserialize_lenient(&mut serde_json::Deserializer::from_str(&disk)).unwrap();
+        assert_eq!(read.history_held_details, [run.id.clone()]);
+        status::with(|s| *s = read);
+        crate::commands::pull_history(&client, &db, Some(true)).await.unwrap();
+        assert_eq!(paths()[3..], ["sync-runs", "sync-run-detail"]);
+        assert!(requests(&seen)[4].body.contains(&run.id));
+        // Nothing waits: the line is gone.
+        assert!(status::snapshot().history_held_details.is_empty() && !status::snapshot().history_runs_held);
+        crate::sync::test_keychain::set(None);
+        test_settings_path::set(None);
+    }
+
+    #[tokio::test]
+    async fn a_held_detail_goes_however_many_runs_ended_since() {
+        reset(true, false);
+        /// This Mac's newest run is `r9`; `gone` was deleted here.
+        struct Local(bool);
+        impl crate::sync::LocalRunDetails for Local {
+            fn detail(&self, id: &str) -> Option<crate::sync::TrimmedDetail> {
+                let saved = crate::sync::SavedCredentials { unread: self.0, ..Default::default() };
+                (id != "gone").then(|| crate::sync::build_run_detail(id.into(), &[], |_| vec![], &saved))
+            }
+            fn newest_terminal(&self, _: usize) -> Vec<String> {
+                vec!["r9".into(), "r8".into()]
+            }
+        }
+        let held = || status::snapshot().history_held_details;
+        let refused = |id: &str, reason: &str| (200, serde_json::json!({ "ok": true, "refused": [{ "id": id, "reason": reason }] }).to_string());
+        let ok = || (200, r#"{"ok":true,"refused":[]}"#.to_string());
+        let (base, seen) = scripted(vec![
+            ok(), ok(), refused("r3", "invalid_value"), refused("r2", "unknown_run"), refused("r1", "unknown_run"), (503, "{}".into()),
+        ])
+        .await;
+        test_net::set(Some(base), token());
+        let client = reqwest::Client::new();
+        crate::sync::hold_details(["r1", "r2", "r3", "gone", "r3"].map(String::from).iter());
+        assert_eq!(held(), ["r1", "r2", "r3", "gone"], "each once");
+
+        // The first one held is the last tried, and all of them wait.
+        let blind = crate::sync::RunPull::default();
+        let report = crate::sync::heal_run_details(&client, &blind, &Local(true)).await;
+        assert_eq!(report, crate::sync::DetailHealReport { blind: true, attempted: vec![] });
+        assert_eq!(held(), ["r1", "r2", "r3", "gone", "r9", "r8"]);
+
+        // They go, the newest first. One the service refuses for good, or
+        // whose run it refused, waits no more; one whose run isn't there yet
+        // does.
+        status::with(|s| s.history_refused.push(HistoryRefusal { kind: "run".into(), id: "r1".into(), reason: "run_cap".into(), ..Default::default() }));
+        let report = crate::sync::heal_run_details(&client, &blind, &Local(false)).await;
+        assert_eq!(report.attempted, ["r9", "r8", "r3", "r2", "r1"]);
+        assert_eq!(held(), ["r2"]);
+        // Nor does one stop waiting when its request fails.
+        let none = crate::sync::RunPull { incremental: true, ..Default::default() };
+        crate::sync::heal_run_details(&client, &none, &Local(false)).await;
+        assert_eq!((held(), requests(&seen).len()), (vec!["r2".to_string()], 6));
+
+        // Bounded, and gone with the toggle.
+        crate::sync::hold_details((0..500).map(|n| format!("n{n}")).collect::<Vec<_>>().iter());
+        assert_eq!((held().len(), held()[0].as_str()), (500, "n0"));
+        status::forget(SyncKind::History);
+        assert!(status::snapshot().is_empty());
+        // What was under way when it was turned off keeps nothing.
+        reset(false, false);
+        crate::sync::hold_details([&"r1".to_string()]);
+        assert!(status::snapshot().is_empty());
+    }
+
+    #[test]
+    fn what_waits_is_kept_in_the_settings_and_older_ones_still_read() {
+        reset(true, false);
+        crate::sync::hold_details([&"r1".to_string()]);
+        let mut s = AppSettings { history_sync_enabled: true, ..Default::default() };
+        crate::sync::merge_status_into(&mut s);
+        let read = |attempt: serde_json::Value| -> Vec<String> {
+            let settings: AppSettings = serde_json::from_value(serde_json::json!({ "lastSyncAttempt": attempt })).unwrap();
+            settings.last_sync_attempt.history_held_details
+        };
+        assert_eq!(read(serde_json::to_value(&s.last_sync_attempt).unwrap()), ["r1"]);
+        // A file from before it, and one that was edited by hand.
+        assert!(read(serde_json::json!({ "history": { "at": "2026-11-09T14:02:00Z", "outcome": "sent", "count": 1 } })).is_empty());
+        assert!(read(serde_json::json!({ "historyHeldDetails": "r1" })).is_empty());
+        assert_eq!(read(serde_json::json!({ "historyHeldDetails": [1, "r2", null] })), ["r2"]);
+        // Off: nothing waits.
+        s.history_sync_enabled = false;
+        crate::sync::merge_status_into(&mut s);
+        assert!(s.last_sync_attempt.is_empty());
+    }
+
     #[test]
     fn what_the_keychain_keeps_is_known_whole_and_without_its_scheme() {
         use crate::mcp::secrets::MemoryStore;
@@ -38569,7 +38837,12 @@ mod sync_contract_tests {
         let names: Vec<&str> = values.iter().map(|(account, _)| &account["sample/".len()..]).chain(["GONE"]).collect();
         let servers = std::collections::HashMap::from([("sample".to_string(), of(&names))]);
         let mcp = MemoryStore::with(&values.iter().map(|(account, value)| (account.as_str(), *value)).collect::<Vec<_>>());
-        let known = crate::secret_scan::known_secrets_in_keychain(&AppSettings::default(), &servers, &mcp, &MemoryStore::default());
+        let read = || crate::secret_scan::known_secrets_in_keychain(&AppSettings::default(), &servers, &mcp, &MemoryStore::default());
+        let (known, unread) = read();
+        assert!(!unread, "one that isn't there was read");
+        *mcp.unreadable.lock() = Some("sample/V1".into());
+        let (others, unread) = read();
+        assert!(unread && others.len() == known.len(), "the others are known all the same");
         let mut w = crate::withhold::Withholder::new(&known);
         assert_eq!(
             w.text(&format!("Bearer words-for-a-server; words-for-a-server; eleven-char; {hook}; https://crew:words@build.test/v1")),
@@ -38612,7 +38885,7 @@ mod sync_contract_tests {
 
         let mut row = stage_row(0.25);
         (row.role, row.agent_model) = (named.clone(), named);
-        let detail = crate::sync::build_run_detail(run_id(1), &[row], |_| Vec::new(), &[]);
+        let detail = crate::sync::build_run_detail(run_id(1), &[row], |_| Vec::new(), &Default::default());
         assert_eq!(detail.stages[0].role, "sample [redacted]");
         assert_eq!(detail.stages[0].model.as_deref(), Some("sample [redacted]"));
         assert_eq!(detail.withheld, 1);
@@ -38643,7 +38916,7 @@ mod sync_contract_tests {
         let stage = db.list_run_stages(&run.id).unwrap().remove(0);
         // The journal also cut one short: the same one.
         let entry = serde_json::json!({ "kind": "text", "text": format!("Used {in_both}, then {in_detail}."), "hint": format!("curl {}", &in_both[..30]) });
-        let detail = || crate::sync::build_run_detail(run.id.clone(), std::slice::from_ref(&stage), |_| vec![entry.to_string()], &[]);
+        let detail = || crate::sync::build_run_detail(run.id.clone(), std::slice::from_ref(&stage), |_| vec![entry.to_string()], &Default::default());
         let stored = || (200, r#"{"ok":true,"refused":[]}"#.to_string());
         let refused = serde_json::json!({ "ok": true, "count": 0, "refused": [{ "id": run.id, "reason": "run_cap" }] });
         let (base, _seen) = scripted(vec![(200, refused.to_string()), stored(), stored(), stored(), stored()]).await;
@@ -38782,7 +39055,7 @@ mod sync_contract_tests {
                 row
             })
             .collect();
-        let detail = crate::sync::build_run_detail(run_id(1), &stages, |_| Vec::new(), &[]);
+        let detail = crate::sync::build_run_detail(run_id(1), &stages, |_| Vec::new(), &Default::default());
         assert_eq!(detail.withheld, 1);
         assert!(detail.bytes() <= 1_200_000 && detail.bytes() == detail_json_len(&detail), "{}", detail.bytes());
         let sent = serde_json::to_value(&*detail).unwrap();
@@ -38791,7 +39064,7 @@ mod sync_contract_tests {
         }
         assert!(!sent.to_string().contains("MIIDKRYfmt07"));
         // Nothing withheld: the detail is written as before the field.
-        let clean = crate::sync::build_run_detail(run_id(1), &[stage_row(0.25)], |_| Vec::new(), &[]);
+        let clean = crate::sync::build_run_detail(run_id(1), &[stage_row(0.25)], |_| Vec::new(), &Default::default());
         let written = serde_json::to_value(&*clean).unwrap();
         assert_eq!(written.as_object().unwrap().keys().collect::<Vec<_>>(), ["run_id", "stages"]);
     }
