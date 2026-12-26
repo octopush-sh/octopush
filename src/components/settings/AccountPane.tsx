@@ -15,6 +15,8 @@ import {
   rejectionReason,
   syncRefusedLine,
   syncRefusedTitle,
+  SYNC_HELD_TITLE,
+  syncHeldLine,
   syncWithheldLine,
   syncWithheldTitle,
   syncRunCapLine,
@@ -225,6 +227,32 @@ export function SyncWithheldNote({
       data-tour="settings-account-sync-history-withheld"
     >
       {sentenceWithData(line.segments)}
+    </p>
+  );
+}
+
+/** The amber line under the run-history toggle while runs wait for the next
+ *  launch, because a credential saved in Octopush couldn't be read; its
+ *  tooltip says what waits, why and what to do. */
+export function SyncHeldNote({
+  enabled,
+  runsHeld,
+  heldDetails,
+}: {
+  enabled: boolean;
+  runsHeld: boolean | null | undefined;
+  heldDetails: string[] | null | undefined;
+}) {
+  const line = syncHeldLine(enabled, runsHeld, heldDetails);
+  if (!line) return null;
+  return (
+    <p
+      className={REFUSED_NOTE_CLASS}
+      title={SYNC_HELD_TITLE}
+      data-testid="sync-history-held"
+      data-tour="settings-account-sync-history-held"
+    >
+      {line.text}
     </p>
   );
 }
@@ -457,6 +485,11 @@ export function AccountPane() {
             />
             <SyncStatusNote kind="history" enabled={historySync} attempt={syncStatus.history} />
             <SyncWithheldNote enabled={historySync} withheld={syncStatus.historyWithheld} />
+            <SyncHeldNote
+              enabled={historySync}
+              runsHeld={syncStatus.historyRunsHeld}
+              heldDetails={syncStatus.historyHeldDetails}
+            />
             <SyncRefusedNote
               enabled={historySync}
               refused={syncStatus.historyRefused}

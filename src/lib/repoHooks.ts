@@ -168,6 +168,8 @@ const COMMAND_SETTING_WORDS: Record<string, string> = {
 export interface RepoHooksRow {
   line: string;
   whole: string;
+  /** It is a field of the MCP server above it. */
+  field?: boolean;
 }
 
 /** One row per entry, mono:
@@ -177,21 +179,30 @@ export interface RepoHooksRow {
  *  the command, #1899),
  *  "Gets the API key with · ./key.sh", "Claude Code may load
  *  .claude/skills/deploy, which Octopush didn't read: it is a link that
- *  leads outside this worktree". One too long to send whole ends by saying
- *  how much is missing, and in which file it is (#1922). */
+ *  leads outside this worktree". Under an MCP server, a row for each other
+ *  field of its entry: "env.NODE_OPTIONS · --max-old-space-size=4096",
+ *  "headersHelper · ./scripts/headers.sh" (#2092). One too long to send whole
+ *  ends by saying how much is missing, and in which file it is (#1922). */
 export function repoHooksRows(notice: RepoHooksNotice): RepoHooksRow[] {
   return [
-    ...runningHooks(notice).map(hookItem),
-    ...notice.servers.map((s) => `MCP ${s.name} · ${s.runs}${cutNote(s)}`),
-    ...runningShells(notice).map(shellItem),
-    ...commandSettings(notice).map((s) => `${COMMAND_SETTING_WORDS[s.key] ?? s.key} · ${s.runs}${cutNote(s)}`),
-    ...(notice.unread ?? []).map((u) => `Claude Code may load ${u.path}, which Octopush didn't read: it ${u.why}`),
-  ].map(row);
+    ...runningHooks(notice).map(hookItem).map(row),
+    ...notice.servers.flatMap(serverRows),
+    ...runningShells(notice).map(shellItem).map(row),
+    ...commandSettings(notice).map((s) => row(`${COMMAND_SETTING_WORDS[s.key] ?? s.key} · ${s.runs}${cutNote(s)}`)),
+    ...(notice.unread ?? []).map((u) => row(`Claude Code may load ${u.path}, which Octopush didn't read: it ${u.why}${u.missing ? `, so ${u.missing} aren't listed here` : ""}`)),
+  ];
 }
 
-/** `repoHooksRows`, each on its one line. */
+/** `repoHooksRows`, each on its one line, a server's fields indented. */
 export function repoHooksItems(notice: RepoHooksNotice): string[] {
-  return repoHooksRows(notice).map((r) => r.line);
+  return repoHooksRows(notice).map((r) => (r.field ? `  ${r.line}` : r.line));
+}
+
+function serverRows(s: RepoHooksNotice["servers"][number]): RepoHooksRow[] {
+  return [
+    row(`MCP ${s.name} · ${s.runs}${cutNote(s)}`),
+    ...(s.fields ?? []).map((f) => ({ ...row(`${f.name} · ${f.value}${cutNote(f)}`), field: true })),
+  ];
 }
 
 function hookItem(h: RepoHooksNotice["hooks"][number]): string {
@@ -218,7 +229,8 @@ function row(whole: string): RepoHooksRow {
  *  is too long to show whole (#1922), or "": the files to read before
  *  approving, since "Run with these" covers all of it. */
 export function repoHooksCutLine(notice: RepoHooksNotice): string {
-  const running = [...runningHooks(notice), ...notice.servers, ...runningShells(notice), ...commandSettings(notice)];
+  const servers = notice.servers.flatMap((s) => [s, ...(s.fields ?? [])]);
+  const running = [...runningHooks(notice), ...servers, ...runningShells(notice), ...commandSettings(notice)];
   const files = [...new Set(running.flatMap((r) => (r.cut ? [r.cut.file] : [])))];
   if (files.length === 0) return "";
   const named = files.length > 3 ? [...files.slice(0, 2), `${files.length - 2} more files, each named in its row`] : files;

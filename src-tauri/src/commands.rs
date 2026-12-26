@@ -4074,7 +4074,7 @@ pub(crate) async fn pull_history(
 struct DbRunDetails<'a> {
     db: &'a parking_lot::Mutex<crate::db::Db>,
     /// The credentials saved in Octopush, read with the first detail.
-    saved: std::sync::OnceLock<Vec<crate::secret_scan::KnownSecret>>,
+    saved: std::sync::OnceLock<crate::sync::SavedCredentials>,
 }
 
 impl crate::sync::LocalRunDetails for DbRunDetails<'_> {
@@ -4103,7 +4103,8 @@ impl crate::sync::LocalRunDetails for DbRunDetails<'_> {
 /// AND Pro; the server
 /// upserts by run id so re-running it is idempotent. Returns how many runs the
 /// service stored (a run it refused isn't counted, #1603); errors when the
-/// metadata push itself failed. Run details are healed after the pull that
+/// metadata push itself failed or was held
+/// ([`crate::sync::PushOutcome::Held`]). Run details are healed after the pull that
 /// follows (`history_sync_pull` with `heal_details`, #1624), once the pull
 /// says which ones the account lacks.
 #[tauri::command]
@@ -4127,6 +4128,9 @@ pub async fn history_sync_push_all(state: State<'_, AppState>) -> AppResult<usiz
     // Report a failed metadata push (offline / 5xx / no session) so the first
     // backfill after turning sync on can say so; the launch caller ignores it.
     let pushed = crate::sync::push_runs_report(client, runs).await;
+    if pushed.outcome == crate::sync::PushOutcome::Held {
+        return Err(AppError::Other("A credential you saved couldn't be read, so your runs wait.".into()));
+    }
     if pushed.outcome.is_failure() {
         return Err(AppError::Other("Couldn't reach Octopush's sync service".into()));
     }

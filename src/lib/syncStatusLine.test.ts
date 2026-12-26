@@ -5,6 +5,7 @@ import {
   rejectionReason,
   syncRefusedLine,
   syncRefusedTitle,
+  syncHeldLine,
   syncWithheldLine,
   syncWithheldTitle,
   syncRunCapLine,
@@ -269,6 +270,24 @@ describe("syncWithheldLine (#1818)", () => {
     expect(syncWithheldLine(false, [{ id: "run-1", count: 1 }])).toBeNull();
     expect(syncWithheldLine(true, [])).toBeNull();
     expect(syncWithheldLine(true, undefined)).toBeNull();
+  });
+});
+
+describe("syncHeldLine", () => {
+  const line = {
+    text: "A credential you saved couldn't be read, so runs from this Mac wait for the next launch.",
+    tone: "warning",
+  };
+
+  it("says that runs wait, or the details of some", () => {
+    expect(syncHeldLine(true, true, [])).toEqual(line);
+    expect(syncHeldLine(true, false, ["r1"])).toEqual(line);
+  });
+
+  it("shows nothing when off or when nothing waits", () => {
+    expect(syncHeldLine(false, true, ["r1"])).toBeNull();
+    expect(syncHeldLine(true, false, [])).toBeNull();
+    expect(syncHeldLine(true, undefined, undefined)).toBeNull();
   });
 });
 

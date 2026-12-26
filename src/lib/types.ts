@@ -1112,6 +1112,12 @@ export interface SyncStatus {
   /** Runs uploaded with credentials withheld (#1818); empty or absent when
    *  none. */
   historyWithheld?: HistoryWithheld[];
+  /** Runs whose detail waits for the next launch, by id: a credential saved
+   *  in Octopush couldn't be read, so it can't be looked for in them. Absent
+   *  when none does. */
+  historyHeldDetails?: string[];
+  /** Whether runs themselves wait for the next launch, for the same reason. */
+  historyRunsHeld?: boolean;
   /** The account's run cap, from the last run push answer that gave one
    *  (octopush-api#49); absent before that. */
   historyRunCap?: number | null;

@@ -270,6 +270,29 @@ export function syncWithheldTitle(withheld: HistoryWithheld[]): string {
   ].join("\n");
 }
 
+/** The amber line under the run-history toggle while anything waits because a
+ *  credential saved in Octopush couldn't be read: runs (`runsHeld`), or the
+ *  details of the runs in `heldDetails`, which a later launch may still have
+ *  to send. `null` when the toggle is off or nothing waits. */
+export function syncHeldLine(
+  enabled: boolean,
+  runsHeld: boolean | null | undefined,
+  heldDetails: string[] | null | undefined,
+): SyncStatusLine | null {
+  if (!enabled || !(runsHeld || heldDetails?.length)) return null;
+  return {
+    text: "A credential you saved couldn't be read, so runs from this Mac wait for the next launch.",
+    tone: "warning",
+  };
+}
+
+/** The tooltip of that line: why, what to do and what waits. */
+export const SYNC_HELD_TITLE = [
+  "Octopush looks for the credentials you saved so an upload never carries one. One in the Keychain couldn't be read, or the list of your MCP servers in ~/.claude/mcp.json couldn't.",
+  "Open Octopush again and let it read the Keychain, or save that credential again in Settings › Integrations. If it is ~/.claude/mcp.json, correct the file.",
+  "Until it can be read, runs aren't uploaded: not their briefs and figures, nor their journals, artifacts and diffs. They stay on this Mac, and the next launch sends what waits.",
+].join("\n");
+
 /** The newest run's date on the summary line: local `Dec 12`, plus the year
  *  when it isn't this year. A day is enough: it says how recent the history
  *  is, not when anything was sent. */

@@ -208,6 +208,24 @@ pub fn load_user_config() -> HashMap<String, McpServerConfig> {
     user_config_path().map(|p| load_config_at(&p)).unwrap_or_default()
 }
 
+/// [`load_user_config`], or why a file that is there can't be read: for who
+/// must not take that for no servers.
+pub fn read_user_config() -> Result<HashMap<String, McpServerConfig>, String> {
+    user_config_path().map_or_else(|| Ok(HashMap::new()), |p| read_config_at(&p))
+}
+
+/// [`read_user_config`] of the file at `path`.
+fn read_config_at(path: &Path) -> Result<HashMap<String, McpServerConfig>, String> {
+    let content = match std::fs::read_to_string(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+        content => content.unwrap_or_default(),
+    };
+    if !content.trim().is_empty() {
+        serde_json::from_str::<Value>(&content).map_err(|e| e.to_string())?;
+    }
+    Ok(parse_mcp_config(&content))
+}
+
 /// The servers of the config file at `path` (empty when it's missing).
 fn load_config_at(path: &Path) -> HashMap<String, McpServerConfig> {
     std::fs::read_to_string(path).map(|c| parse_mcp_config(&c)).unwrap_or_default()
@@ -1976,6 +1994,21 @@ mod tests {
         let args = &built["web"].args;
         assert_eq!(&args[1..], ["mcp-remote@^0.16", "https://mcp.example.com/mcp", "--header", "X-Api-Key:${OCTOPUSH_MCP_H_X_API_KEY}", "--transport", "http-only"]);
         assert!(!args.iter().any(|a| a.contains("k-123")));
+    }
+
+    #[test]
+    fn a_config_that_cant_be_read_is_not_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        let read = || read_config_at(&path).map(|servers| servers.len());
+        assert_eq!(read(), Ok(0), "no file, no servers");
+        for (content, servers) in [("", Some(0)), (" \n", Some(0)), ("{}", Some(0)), (r#"{"mcpServers":{"a":{"command":"x"}}}"#, Some(1)), ("{", None)] {
+            std::fs::write(&path, content).unwrap();
+            assert_eq!(read().ok(), servers, "{content}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(read().is_err(), "there, and not a file");
     }
 
     #[test]

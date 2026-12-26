@@ -514,6 +514,12 @@ impl AgentRunner for ApiRunner {
             if let Some(places) = crate::orchestrator::sandbox::commands_left_out() {
                 emitter.notice(&format!("left out of the sandbox: {places}"));
             }
+            // And the Claude Code config the workspace holds: when that is
+            // all of it, nothing this stage does there could be saved.
+            match crate::orchestrator::sandbox::claude_links_note(&ctx.allowed_write_roots) {
+                Err(why) => return Ok(crate::orchestrator::cli_runner::failed_stage(&why)),
+                Ok(note) => emitter.notice(&note.unwrap_or_default()),
+            }
         }
         if let Some(t) = &resumed_block {
             emitter.notice(if t.ask_tool_use_id.is_empty() {
@@ -1021,6 +1027,17 @@ mod left_out_tests {
         let run = include_str!("runner.rs").split("#[cfg(test)]").next().unwrap();
         let at = run.find("if ctx.exec_isolation == \"sandbox\" && ctx.first_build.is_none() {").expect("the check");
         assert!(run[at..].contains("sandbox::commands_left_out() {\n                emitter.notice(&format!(\"left out of the sandbox: {places}\"));"));
-        assert!(at < run.find("= run_agentic_loop_billed(\n").unwrap(), "before the stage works");
+        let config = "match crate::orchestrator::sandbox::claude_links_note(&ctx.allowed_write_roots) {\n                Err(why) => return Ok(crate::orchestrator::cli_runner::failed_stage(&why)),\n                Ok(note) => emitter.notice(";
+        let config = at + run[at..].find(config).expect("the config its workspace holds");
+        assert!(config < run.find("= run_agentic_loop_billed(\n").unwrap(), "before the stage works");
+    }
+
+    #[test]
+    fn a_cli_stage_whose_workspace_is_all_claude_code_config_isnt_begun() {
+        // Before anything is set up for it, Codex's home included.
+        let run = include_str!("cli_runner.rs");
+        let check = "if let Err(why) = crate::orchestrator::sandbox::claude_links_note(write_roots) {\n                        return Ok(failed_stage(&why));";
+        let at = run.find(check).expect("the check");
+        assert!(at < run.find("prepare_codex_stage_home(&scope, write_roots").unwrap() && at < run.find("sandbox::prepare_with(\n").unwrap());
     }
 }
