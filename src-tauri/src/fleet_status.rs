@@ -118,6 +118,7 @@ pub fn is_transient_halt(error: Option<&str>) -> bool {
         || is_skill_prompt_failed(error)
         || is_gateway_key_refused(error)
         || is_model_rule_refused(error)
+        || crate::orchestrator::launch::is_repo_hooks_on(error)
     {
         return false;
     }

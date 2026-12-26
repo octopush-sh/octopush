@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { type WorkspaceMode } from "../lib/modes";
 import type { Budget, SpendSnapshot, ProjectInfo, Workspace, Issue, GitStatus } from "../lib/types";
 import type { ChangeStats } from "../lib/runChanges";
@@ -10,12 +10,15 @@ import { CompanionRun, type CommitsAhead } from "./CompanionRun";
 import { CompanionRuns } from "./CompanionRuns";
 import { CompanionFoot } from "./CompanionFoot";
 import { Button } from "./controls/Button";
+import { SketchOffer, useSketchOffer } from "./SketchOffer";
 import { WorkContextPanel } from "./WorkContextPanel";
 import { ElsewhereFooter } from "./ElsewhereFooter";
 import { ElsewhereModal } from "./ElsewhereModal";
 import { FadeSwap } from "./primitives/FadeSwap";
+import { Reveal } from "./primitives/Reveal";
 import { useIssuesStore, useKnownStory } from "../stores/issuesStore";
 import { useChatStore } from "../stores/chatStore";
+import { useSketchOfferStore } from "../stores/sketchOfferStore";
 import { findCrewAgent } from "./chat/CrewCard";
 
 // Stable empties so the selectors never hand React a fresh array per render.
@@ -73,8 +76,8 @@ interface Props {
   collapsed: boolean;
   /** Opens the Logbook Room (⌘⇧L) from the mission foot. */
   onOpenLogbook?: () => void;
-  /** Promote a Sketchbook thread to a real project — only wired when the active
-   *  project IS the Sketchbook, so the CTA is hidden everywhere else. */
+  /** Name the sketch and make it a project where it is (#1950). Only wired
+   *  while the active project is a sketch, so the CTA is hidden elsewhere. */
   onMakeProject?: () => void;
 }
 
@@ -136,12 +139,26 @@ export function Companion({
   const showJiraBlock =
     issueTrackerConfigured && workspace !== null && project !== null && (epiku || projectKey !== null);
 
+  // The offer to make a sketch a project (#1950), where Talk's sections are.
+  const aside = useRef<HTMLElement | null>(null);
+  const sketchId = onMakeProject && mode === "talk" && !crewFocus && !collapsed ? projectId : null;
+  const body = useRef<HTMLDivElement | null>(null);
+  const offer = useSketchOffer(sketchId, aside, body);
+  const footCta = useRef<HTMLButtonElement | null>(null);
+  const notNow = (focused: boolean) => {
+    if (sketchId) useSketchOfferStore.getState().answer(sketchId);
+    if (!focused) return;
+    // The keyboard goes where the button went.
+    requestAnimationFrame(() => footCta.current?.focus({ preventScroll: true }));
+  };
+
   // ── Folded: nothing. The window bar's toggle and ⌘\\ bring it back. ──
   if (collapsed) return null;
 
   // ── Expanded panel ──────────────────────────────────────────────
   return (
     <aside
+      ref={aside}
       // Flush to the window's right edge, floor to ceiling, on the window's
       // ground — the mirror of the WorkspaceRail. One soft hairline toward
       // the canvas, no radius, no margin (Atelier, refined, #1352).
@@ -155,7 +172,7 @@ export function Companion({
       </div>
 
       {/* The sections scroll; the mission foot stays pinned under them. */}
-      <div data-testid="companion-body" className="flex min-h-0 flex-1 flex-col overflow-y-auto pt-1">
+      <div ref={body} data-testid="companion-body" className="flex min-h-0 flex-1 flex-col overflow-y-auto pt-1">
       {showJiraBlock && (
         <>
           <WorkContextPanel
@@ -189,6 +206,7 @@ export function Companion({
             {/* Two sections, one chrome: the conversations of this workspace,
                 and everything about the one on screen (context, cost,
                 capabilities, budgets). The mission line is the foot. */}
+            <SketchOffer shown={!!projectId && offer.shownFor === projectId} open={offer.open} onMakeProject={onMakeProject} onNotNow={notNow} />
             <CompanionHistory {...historyProps} />
             <CompanionContext
               {...contextProps}
@@ -196,18 +214,22 @@ export function Companion({
               projectId={workspace?.projectId ?? project?.id ?? undefined}
               worktreePath={workspace?.worktreePath ?? undefined}
             />
-            {/* It starts a project: the ceremonial casting, one per surface. */}
+            {/* It begins a project: the ceremonial casting, one per surface. */}
             {onMakeProject && (
-              <div className="px-3.5 pb-[22px]">
-                <Button
-                  variant="ceremonial"
-                  onClick={onMakeProject}
-                  title="Turn this sketch into a real project — a crew builds it from here"
-                  className="w-full"
-                >
-                  Make it a project
-                </Button>
-              </div>
+              <Reveal open={!offer.open}>
+                <div data-tour="talk-make-project" className="px-3.5 pb-[22px] pt-1">
+                  <Button
+                    ref={footCta}
+                    variant="ceremonial"
+                    onClick={onMakeProject}
+                    // The Enter still held from "Not now" isn't a press of this.
+                    onKeyDown={(e) => e.key === "Enter" && e.repeat && e.preventDefault()}
+                    className="w-full"
+                  >
+                    Make it a project
+                  </Button>
+                </div>
+              </Reveal>
             )}
           </div>
         )}

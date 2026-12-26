@@ -8,6 +8,7 @@ import {
   isGatewayKeyRefused,
   isModelRuleRefused,
   isOpusRetentionRefused,
+  isRepoHooksOn,
   isSignInExpired,
   isSkillPromptFailed,
   isSonnetThinkingRefused,
@@ -49,6 +50,19 @@ describe("a stage refused by the rule of the model its alias moved to (#1855)", 
     expect(isModelRuleRefused("API Error: 400 data retention required")).toBe(false);
     expect(isModelRuleRefused(null)).toBe(false);
     expect(haltCause("API Error: 400 data retention required", 25).title).toBe("API Error: 400 data retention required");
+  });
+
+  it("gives way to the repo hooks stop, which comes before any request (#1822)", () => {
+    for (const rule of [opus, sonnet]) {
+      const both = `This mission ships nothing now. Approve them, then re-run the stage.\n(halt: repo_hooks_on)\n${rule}`;
+      expect(isRepoHooksOn(both) && isModelRuleRefused(both)).toBe(true);
+      expect(haltCause(both, 25)).toEqual({
+        title: "This mission ships nothing now",
+        remedy: "Nothing ran. Approve them, then re-run the stage.",
+        preferRerun: true,
+      });
+      expect(isTransientHalt(both)).toBe(false);
+    }
   });
 });
 
@@ -95,6 +109,26 @@ describe("a gateway refusing the token on Claude Code 2.1.353+ (#1819)", () => {
     expect(isGatewayKeyRefused("Your gateway answered 401: request timed out")).toBe(false);
     expect(isGatewayKeyRefused(null)).toBe(false);
     expect(haltCause("API Error: 401 Unauthorized", 25).title).toBe("API Error: 401 Unauthorized");
+  });
+});
+
+describe("repo hooks the run began with off (#1822)", () => {
+  // `launch::refuse_what_came_back`, as Rust writes it.
+  const stopped =
+    "This run began with the repo's hooks off, as your own Claude Code settings had them, so you weren't asked about them. This mission ships nothing now, which turns hooks on. Approve them, then re-run the stage.\n(halt: repo_hooks_on)";
+
+  it("says why it stopped and what lifts it, and that a re-run is the way on", () => {
+    expect(isRepoHooksOn(stopped)).toBe(true);
+    expect(haltCause(stopped, 25)).toEqual({
+      title: "This run began with the repo's hooks off, as your own Claude Code settings had them, so you weren't asked about them",
+      remedy: "Nothing ran. This mission ships nothing now, which turns hooks on. Approve them, then re-run the stage.",
+      preferRerun: true,
+    });
+  });
+
+  it("isn't any error that mentions hooks", () => {
+    expect(isRepoHooksOn("the hook said (halt: repo_hooks_on) once")).toBe(false);
+    expect(isRepoHooksOn(null)).toBe(false);
   });
 });
 

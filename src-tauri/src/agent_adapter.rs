@@ -1465,13 +1465,18 @@ pub fn claude_user_settings_path(config_dir: Option<&str>, home: Option<&Path>) 
     }
 }
 
+/// `path` as the person knows it: `~/…` when it is under `home`. Pure.
+pub(crate) fn home_shortened(path: &Path, home: Option<&Path>) -> String {
+    match home.and_then(|h| path.strip_prefix(h).ok()) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
 /// The line Readiness and a Run pane show when the user's settings file at
 /// `path` turns hooks off. `home` shortens the path to `~`.
 pub fn user_hooks_off_line(path: &Path, home: Option<&Path>) -> String {
-    let shown = match home.and_then(|h| path.strip_prefix(h).ok()) {
-        Some(rest) => format!("~/{}", rest.display()),
-        None => path.display().to_string(),
-    };
+    let shown = home_shortened(path, home);
     format!(
         "Your Claude Code settings turn hooks off (disableAllHooks in {shown}), \
          so Run panes fall back to the terminal bell to notice when Claude waits on you."

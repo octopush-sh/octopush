@@ -476,7 +476,8 @@ release_merge() { # <next> <since>
 verify_merge() {
   local version="$1" merge="$2" ref="release-check/v$1" earlier try rc
   # If GitHub doesn't answer it goes on without the note: every run on this ref
-  # and commit tested what gets tagged, and a spent one still gives no verdict.
+  # and commit tested what gets tagged, so an earlier green one is a yes, a red
+  # one gives the version up, and a spent one still gives no verdict.
   for try in 1 2 3; do
     earlier="$(ci_run_for "$REPO" "$merge" "$ref")" && break
     earlier=""   # gh prints an error's body
@@ -596,7 +597,7 @@ Merging this and tagging \`v$next\` publishes a **beta** (GitHub prerelease). Pr
 $(cat "$WT/whats-new/$next/notes.md" 2>/dev/null || true)"
   if [[ -z "$PR" ]]; then
     PR="$(gh api "repos/$REPO/pulls?state=open&head=$OWNER:$BRANCH&per_page=1" --jq '.[0].number // empty')" \
-      || fail "could not look up an existing PR for $BRANCH"
+      || { PR=""; fail "could not look up an existing PR for $BRANCH"; }   # gh prints an error's body
     if [[ -z "$PR" ]]; then
       PR="$(gh api "repos/$REPO/pulls" -f title="chore: release v$next" -f head="$BRANCH" -f base=main -f body="$body" --jq .number)" \
         || { PR=""; fail "could not open the release PR"; }

@@ -105,6 +105,26 @@ describe("ReadinessCard · repo hooks (#1596)", () => {
     expect(screen.getByTestId("readiness-row-repo-hooks")).toHaveTextContent("beta");
   });
 
+  it("lists what the user's settings turn off apart, and doesn't approve it (#1822)", async () => {
+    const part = {
+      ...unapproved("a", "alpha"), servers: [{ name: "db", runs: "npx db" }], hooksOff: true, approves: "c".repeat(64),
+    };
+    // The same version, whole, in another checkout: approving the part leaves it.
+    const whole = { ...unapproved("a", "alpha"), servers: part.servers, approves: "a".padEnd(64, "0") };
+    unapprovedRepoHooks.mockResolvedValue({ unapproved: [part, whole], unreadableRoutineIds: [] });
+    readinessCheck.mockResolvedValue([row({ id: "git", value: "2.39.3" })]);
+    render(<ReadinessCard />);
+    await waitFor(() => expect(screen.getAllByTestId("readiness-row-repo-hooks")).toHaveLength(2));
+    const [first] = screen.getAllByTestId("readiness-row-repo-hooks");
+    expect(first).toHaveTextContent("This repo's own Claude Code config runs 1 MCP server.");
+    expect(first.innerHTML).toContain("Off by your Claude Code settings, so not part of this approval:\nStop · say done");
+    expect(first.innerHTML).not.toContain("won't run in this crew");
+    fireEvent.click(within(first).getByRole("button", { name: "Run with these" }));
+    expect(acknowledgeRepoHooks).toHaveBeenCalledWith("a", "c".repeat(64));
+    await waitFor(() => expect(screen.getAllByTestId("readiness-row-repo-hooks")).toHaveLength(1));
+    expect(screen.getByTestId("readiness-row-repo-hooks")).toHaveTextContent("runs 1 hook and 1 MCP server");
+  });
+
   it("adds no row when every project's hooks are approved", async () => {
     readinessCheck.mockResolvedValue([row({ id: "git", value: "2.39.3" })]);
     render(<ReadinessCard />);

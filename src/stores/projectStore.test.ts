@@ -6,6 +6,7 @@ function proj(id: string): ProjectInfo {
 }
 
 const mockIpc = {
+  createProject: vi.fn(),
   closeProject: vi.fn<(id: string) => Promise<void>>(),
   reopenProject: vi.fn<(id: string) => Promise<void>>(),
   listRecentProjects: vi.fn<() => Promise<ProjectInfo[]>>(),
@@ -23,6 +24,25 @@ function resetStore() {
   useProjectStore.setState({ current: null, recent: [], closed: [], loading: false, error: null });
   vi.clearAllMocks();
 }
+
+describe("projectStore — create", () => {
+  beforeEach(() => resetStore());
+
+  it("makes a sketch through the one create call, marked (#1950)", async () => {
+    mockIpc.createProject.mockResolvedValueOnce({ ...proj("a"), sketch: true });
+    await useProjectStore.getState().create("~/Octopush", "habit-tracker", "a habit tracker", null, true);
+    expect(mockIpc.createProject).toHaveBeenCalledWith("~/Octopush", "habit-tracker", "a habit tracker", null, true);
+    expect(useProjectStore.getState().current?.sketch).toBe(true);
+  });
+
+  it("a folder that can't be made is said in its own words, and nothing opens", async () => {
+    mockIpc.createProject.mockRejectedValueOnce("other: Couldn't make the folder /Users/sample-person/Octopush/idea: No space left on device (os error 28)");
+    await useProjectStore.getState().create("~/Octopush", "idea", "x", null, true);
+    const s = useProjectStore.getState();
+    expect(s.error).toBe("Couldn't make the folder /Users/sample-person/Octopush/idea: No space left on device (os error 28)");
+    expect([s.current, s.loading]).toEqual([null, false]);
+  });
+});
 
 describe("projectStore — closeProject", () => {
   beforeEach(() => resetStore());

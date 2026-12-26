@@ -326,6 +326,175 @@ mod db_tests {
 }
 
 #[cfg(test)]
+mod builtin_crew_effort_tests {
+    use crate::db::Db;
+    use crate::orchestrator::cli_runner::{dialect_for_model, CliDialect};
+    use crate::providers::Effort;
+    use tempfile::NamedTempFile;
+
+    /// #1895: a Claude Code CLI stage with no effort runs at Claude Code's
+    /// per-model default, which 2.1.354 moved to medium on Opus 5.6 and
+    /// Sonnet 5.6. Every built-in crew's Claude Code stage states its own, so
+    /// an upstream default change never moves it.
+    #[test]
+    fn every_builtin_claude_code_stage_states_its_effort() {
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        db.seed_builtin_pipelines().unwrap();
+        let mut seen = 0;
+        for p in db.list_pipelines().unwrap().into_iter().filter(|p| p.is_builtin) {
+            for s in db.get_pipeline_stages(&p.id).unwrap() {
+                if s.substrate != "cli" || dialect_for_model(&s.agent_model) != CliDialect::Claude {
+                    continue;
+                }
+                seen += 1;
+                assert!(s.effort.is_some(), "{} · {} (position {}) has no effort", p.name, s.role, s.position);
+            }
+        }
+        assert!(seen >= 4, "the built-in crews have Claude Code stages to check ({seen})");
+    }
+
+    #[test]
+    fn the_claude_code_build_crew_reviews_at_high() {
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        db.seed_builtin_pipelines().unwrap();
+        let crew = db.list_pipelines().unwrap().into_iter().find(|p| p.is_builtin && p.name == "Claude Code build").unwrap();
+        let efforts: Vec<(String, Option<Effort>)> =
+            db.get_pipeline_stages(&crew.id).unwrap().into_iter().map(|s| (s.role, s.effort)).collect();
+        assert_eq!(
+            efforts,
+            vec![
+                ("plan".to_string(), None), // an API stage: no effort is no thinking, not a default
+                ("implement".to_string(), Some(Effort::High)),
+                ("code_review".to_string(), Some(Effort::High)),
+                ("test".to_string(), Some(Effort::Medium)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_claude_code_stage_with_no_effort_runs_at_the_default() {
+        use crate::orchestrator::runs_at_claude_default_effort as by_default;
+        assert!(by_default("cli", "claude-sonnet-5-6", None));
+        assert!(by_default("cli", "opus", None));
+        assert!(!by_default("cli", "claude-sonnet-5-6", Some(Effort::Medium)), "its own level");
+        assert!(!by_default("cli", "gpt-5.5", None), "Codex");
+        assert!(!by_default("api", "claude-sonnet-5-6", None), "no effort on the API is no thinking");
+    }
+
+    /// An escalated attempt runs on the escalate model at the escalate effort,
+    /// so that, not the base fields, decides whether it ran at the default.
+    #[test]
+    fn an_escalated_attempt_is_judged_on_what_it_runs_with() {
+        use crate::orchestrator::attempt_runs_at_claude_default_effort;
+        let by_default = |stage: &crate::db::RunStageRow| attempt_runs_at_claude_default_effort(stage, stage.effort);
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        db.insert_project("p", "P", "/tmp/p").unwrap();
+        db.insert_workspace("ws", "p", "ws", "", "main", None, "", None).unwrap();
+        let pid = db.insert_pipeline("P", "d", false).unwrap();
+        db.insert_pipeline_stage(&pid, 0, "implement", "claude-sonnet-5-6", "cli", false, None, 0, None, 25).unwrap();
+        let run = db.create_run("ws", &pid, "t", None, None, &[]).unwrap();
+        let stage = || db.list_run_stages(&run).unwrap().remove(0);
+        let set = |sql: &str| {
+            db.conn_ref().execute(sql, []).unwrap();
+        };
+        assert!(by_default(&stage()), "no level of its own, not escalated");
+        set("UPDATE run_stages SET escalate_effort = 'high'");
+        assert!(by_default(&stage()), "an escalation policy alone changes nothing until it fires");
+        set("UPDATE run_stages SET escalated = 1");
+        assert!(!by_default(&stage()), "escalated to high: its own level");
+        set("UPDATE run_stages SET escalate_effort = NULL, escalate_model = 'gpt-5.5'");
+        assert!(!by_default(&stage()), "escalated to Codex: not Claude Code's default");
+        set("UPDATE run_stages SET escalate_model = 'opus'");
+        assert!(by_default(&stage()), "escalated to another Claude model with no level");
+        set("UPDATE run_stages SET escalate_model = NULL, effort = 'medium', escalated = 0");
+        assert!(!by_default(&stage()));
+    }
+
+    /// An organization's level (#1502) is written over `effort` when a stage
+    /// runs, so the level the stage itself states is kept apart from it.
+    #[test]
+    fn a_stage_states_only_its_own_effort() {
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        db.insert_project("p", "P", "/tmp/p").unwrap();
+        db.insert_workspace("ws", "p", "ws", "", "main", None, "", None).unwrap();
+        let pid = db.insert_pipeline("P", "d", false).unwrap();
+        for role in ["implement", "code_review"] {
+            db.insert_pipeline_stage(&pid, (role == "code_review") as i64, role, "claude-sonnet-5-6", "cli", false, None, 0, None, 25).unwrap();
+        }
+        db.conn_ref().execute("UPDATE pipeline_stages SET effort = 'max' WHERE position = 1", []).unwrap();
+        let run = db.create_run("ws", &pid, "t", None, None, &[]).unwrap();
+        let stated = |db: &Db| -> Vec<_> { db.list_run_stages(&run).unwrap().iter().map(|s| db.stated_effort(&s.id).unwrap()).collect() };
+        assert_eq!(stated(&db), vec![Some(None), Some(Some(Effort::Max))]);
+        for s in db.list_run_stages(&run).unwrap() {
+            db.set_run_stage_effort(&s.id, Some(Effort::High)).unwrap();
+        }
+        assert_eq!(stated(&db), vec![Some(None), Some(Some(Effort::Max))], "no level it ran at replaces what it states");
+        // The update that adds the column: unknown, not "states none".
+        db.conn_ref().execute("ALTER TABLE run_stages DROP COLUMN stated_effort", []).unwrap();
+        drop(db);
+        assert_eq!(stated(&Db::open(tmp.path()).unwrap()), vec![None, None]);
+    }
+
+    /// A stage that ran before this was recorded is unknown: reading it as "its
+    /// own level" would put it on the wrong side of the comparison.
+    #[test]
+    fn a_run_stage_records_whether_it_ran_at_the_default() {
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        db.insert_project("p", "P", "/tmp/p").unwrap();
+        db.insert_workspace("ws", "p", "ws", "", "main", None, "", None).unwrap();
+        let pid = db.insert_pipeline("P", "d", false).unwrap();
+        db.insert_pipeline_stage(&pid, 0, "code_review", "claude-sonnet-5-6", "cli", false, None, 0, None, 25).unwrap();
+        let run = db.create_run("ws", &pid, "t", None, None, &[]).unwrap();
+        let stage = db.list_run_stages(&run).unwrap().remove(0).id;
+        assert_eq!(db.run_stage_effort_default(&stage).unwrap(), None, "not recorded until it runs");
+        db.set_run_stage_effort_default(&stage, Some(true)).unwrap();
+        assert_eq!(db.run_stage_effort_default(&stage).unwrap(), Some(true));
+        db.set_run_stage_effort_default(&stage, Some(false)).unwrap();
+        assert_eq!(db.run_stage_effort_default(&stage).unwrap(), Some(false));
+        assert_eq!(db.run_stage_effort_default("no-such-stage").unwrap(), None);
+        // The update that adds the column: a stage that ran before it.
+        db.complete_run_stage(&stage, "done", 10, 5, 0, 0, 0.1, None).unwrap();
+        db.conn_ref().execute("ALTER TABLE run_stages DROP COLUMN effort_default", []).unwrap();
+        drop(db);
+        let db = Db::open(tmp.path()).unwrap();
+        assert_eq!(db.list_run_stages(&run).unwrap()[0].status, "done");
+        assert_eq!(db.run_stage_effort_default(&stage).unwrap(), None, "an older run is unknown, not its own level");
+    }
+
+    /// The launcher follows a fork (Pin medium on a built-in crew), so the copy
+    /// keeps what the crew chose beside its stages.
+    #[test]
+    fn a_fork_keeps_the_crews_resume_after_a_plan_limit() {
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        db.seed_builtin_pipelines().unwrap();
+        let find = |id: &str| db.list_pipelines().unwrap().into_iter().find(|p| p.id == id).unwrap();
+        let builtin = db.list_pipelines().unwrap().into_iter().find(|p| p.is_builtin && p.name == "Claude Code build").unwrap();
+        let draft = crate::db::StageDraft {
+            role: "plan".into(), agent_model: "claude-haiku-4-5".into(), substrate: "api".into(),
+            checkpoint: false, loop_target_position: None, loop_max_iterations: 0, loop_mode: None,
+            max_iterations: 25, pos_x: None, pos_y: None, parents: Vec::new(), tools: None,
+            custom_name: None, instructions: None, effort: None,
+            escalate_model: None, escalate_effort: None, mcp_servers: vec![], parallel_safe: false,
+        };
+        for chosen in [Some(false), Some(true), None] {
+            db.set_pipeline_plan_auto_resume(&builtin.id, chosen).unwrap();
+            let fork = db.save_pipeline(Some(builtin.id.clone()), "Copy", "d", std::slice::from_ref(&draft)).unwrap();
+            assert_ne!(fork, builtin.id);
+            assert_eq!(find(&fork).plan_auto_resume, chosen);
+            assert_eq!(find(&builtin.id).plan_auto_resume, chosen, "the built-in keeps its own");
+        }
+        let new = db.save_pipeline(None, "New", "d", &[draft]).unwrap();
+        assert_eq!(find(&new).plan_auto_resume, None, "a new crew follows the default");
+    }
+}
+
+#[cfg(test)]
 mod workspace_tests {
     use crate::db::Db;
     use tempfile::NamedTempFile;
@@ -366,21 +535,22 @@ mod workspace_tests {
         let db = test_db();
         setup_workspace(&db, "a", "wa");
         setup_workspace(&db, "b", "wb");
-        let (h1, h2) = ("1".repeat(64), "2".repeat(64));
+        let of = |cmd: &str| crate::repo_hooks::from_texts("", &format!(r#"{{"mcpServers":{{"db":{{"command":"{cmd}"}}}}}}"#)).unwrap();
+        let (v1, v2) = (of("npx one"), of("npx two"));
         let none = RepoHooksAck { acknowledged: false, changed_since_ack: false };
-        assert_eq!(db.repo_hooks_ack("a", &h1).unwrap(), none, "nothing approved yet");
-        db.ack_repo_hooks("a", &h1).unwrap();
-        assert_eq!(db.repo_hooks_ack("a", &h1).unwrap(), RepoHooksAck { acknowledged: true, changed_since_ack: false });
-        db.ack_repo_hooks("a", &h1).unwrap();
-        assert!(db.repo_hooks_ack("a", &h1).unwrap().acknowledged, "approving twice keeps it");
+        assert_eq!(db.repo_hooks_ack("a", &v1).unwrap(), none, "nothing approved yet");
+        db.ack_repo_hooks("a", &v1.hash).unwrap();
+        assert_eq!(db.repo_hooks_ack("a", &v1).unwrap(), RepoHooksAck { acknowledged: true, changed_since_ack: false });
+        db.ack_repo_hooks("a", &v1.hash).unwrap();
+        assert!(db.repo_hooks_ack("a", &v1).unwrap().acknowledged, "approving twice keeps it");
         // A new hash isn't approved, and says the hooks changed.
-        assert_eq!(db.repo_hooks_ack("a", &h2).unwrap(), RepoHooksAck { acknowledged: false, changed_since_ack: true });
+        assert_eq!(db.repo_hooks_ack("a", &v2).unwrap(), RepoHooksAck { acknowledged: false, changed_since_ack: true });
         // Another project's approval doesn't count.
-        assert_eq!(db.repo_hooks_ack("b", &h1).unwrap(), none);
-        db.ack_repo_hooks("a", &h2).unwrap();
-        assert!(db.repo_hooks_ack("a", &h2).unwrap().acknowledged);
-        assert!(db.repo_hooks_ack("a", &h1).unwrap().acknowledged, "an earlier version stays approved");
-        assert_eq!(db.repo_hooks_ack("b", &h2).unwrap(), none);
+        assert_eq!(db.repo_hooks_ack("b", &v1).unwrap(), none);
+        db.ack_repo_hooks("a", &v2.hash).unwrap();
+        assert!(db.repo_hooks_ack("a", &v2).unwrap().acknowledged);
+        assert!(db.repo_hooks_ack("a", &v1).unwrap().acknowledged, "an earlier version stays approved");
+        assert_eq!(db.repo_hooks_ack("b", &v2).unwrap(), none);
     }
 
     #[test]
@@ -815,17 +985,12 @@ mod workspace_tests {
         db.set_stage_diff_snapshot(&s0.id, &big_diff).unwrap();
 
         db.set_run_status(&run_id, "completed", true).unwrap();
-        // Build the way the orchestrator does: per-stage rows + raw logs
-        // through the PURE builder (granular locks in production), then the
-        // whole-payload budget. Re-list AFTER the setters above — the builder
-        // reads the row it is given.
+        // Build the way the orchestrator does (granular locks in production).
+        // Re-list AFTER the setters above — the builder reads the row it is
+        // given.
         let stages = db.list_run_stages(&run_id).unwrap();
-        let details: Vec<_> = stages
-            .iter()
-            .map(|st| crate::sync::build_stage_detail(st, db.list_stage_log(&st.id).unwrap_or_default()))
-            .collect();
-        let detail = crate::sync::SyncRunDetail { run_id: run_id.clone(), stages: details };
-        let detail = crate::sync::enforce_detail_budget(detail);
+        let log = |stage: &str| db.list_stage_log(stage).unwrap_or_default();
+        let detail = crate::sync::build_run_detail(run_id.clone(), &stages, log, &[]);
 
         assert_eq!(detail.run_id, run_id);
         assert_eq!(detail.stages.len(), stages.len());
@@ -870,7 +1035,7 @@ mod workspace_tests {
         let detail = crate::sync::build_stage_detail(&stage, vec![
             r#"{"kind":"text","text":"older line"}"#.into(),
             huge,
-        ]);
+        ], &mut crate::withhold::Withholder::new(&[]));
         assert_eq!(detail.journal.len(), 2, "the oversized entry must not sink the journal");
         let newest = detail.journal[1]["text"].as_str().unwrap();
         assert!(newest.contains("HEAD") && newest.contains("TAIL"));
@@ -878,7 +1043,7 @@ mod workspace_tests {
         assert_eq!(detail.journal[0]["text"], "older line");
         // Which files an edit changed stay on this Mac (#1944).
         let edit = r#"{"kind":"tool","tool":"Edit","hint":"a.ts","files":["src/a.ts"],"filesCut":true}"#;
-        let synced = crate::sync::build_stage_detail(&stage, vec![edit.into()]).journal;
+        let synced = crate::sync::build_stage_detail(&stage, vec![edit.into()], &mut crate::withhold::Withholder::new(&[])).journal;
         assert_eq!(synced, [serde_json::json!({ "kind": "tool", "tool": "Edit", "hint": "a.ts" })]);
     }
 
@@ -899,8 +1064,10 @@ mod workspace_tests {
             escalate_model: None, escalate_effort: None, escalated: false,
         };
         // 16 stages ≈ 16 × ~96KB capped diffs ≈ >1.5MB serialized before the budget.
-        let stages: Vec<_> = (0..16).map(|p| crate::sync::build_stage_detail(&mk(p), vec![])).collect();
-        let detail = crate::sync::SyncRunDetail { run_id: "r1".into(), stages };
+        let mut withholder = crate::withhold::Withholder::new(&[]);
+        let stages: Vec<_> =
+            (0..16).map(|p| crate::sync::build_stage_detail(&mk(p), vec![], &mut withholder)).collect();
+        let detail = crate::sync::SyncRunDetail { run_id: "r1".into(), stages, withheld: 0 };
         let before = serde_json::to_string(&detail).unwrap().len();
         assert!(before > 1_200_000, "fixture must exceed the budget, got {before}");
         let detail = crate::sync::enforce_detail_budget(detail);
@@ -6481,6 +6648,95 @@ mod orchestrator_tests {
         assert!(reloaded.error.is_none(), "the prior failure is cleared");
     }
 
+    /// What `run_stage_effort_default` recorded before each attempt ran, and
+    /// the effort the attempt was given. The first `fails` attempts fail.
+    #[derive(Clone)]
+    struct Efforts {
+        db: Arc<Mutex<Db>>,
+        fails: usize,
+        seen: Arc<Mutex<Vec<(Option<bool>, Option<crate::providers::Effort>)>>>,
+    }
+
+    impl Efforts {
+        /// Drives `run` to where it stops.
+        async fn drive(&self, run: &str) {
+            let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+            let orch = Orchestrator::new_with_runner(Arc::clone(&self.db), sink, Box::new(self.clone()));
+            orch.run_to_pause(run).await.unwrap();
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AgentRunner for Efforts {
+        async fn run(&self, stage: &StageSpec, input: &StageInput, ctx: &StageContext) -> crate::error::AppResult<StageOutcome> {
+            let recorded = self.db.lock().run_stage_effort_default(&stage.stage_id)?;
+            self.seen.lock().push((recorded, stage.effort));
+            let mut out = MockRunner.run(stage, input, ctx).await?;
+            if self.seen.lock().len() <= self.fails {
+                out.status = StageStatus::Failed;
+                out.error = Some("boom".into());
+            }
+            Ok(out)
+        }
+    }
+
+    /// An organization's lock or cap, lifted in the middle of a run (#1502,
+    /// #1895): the next attempt runs at what the stage states, and is recorded
+    /// as that. This Mac has no managed settings, so writing the level an
+    /// earlier attempt ran at and driving again is the lift.
+    #[tokio::test]
+    async fn an_organizations_level_ends_with_its_lock_or_cap() {
+        use crate::providers::Effort::{High, Low, Max, Medium};
+        for (states, organization, effort, left_to_claude_code) in [
+            (None, High, None, true),
+            (Some("max"), Medium, Some(Max), false),
+            (Some("low"), High, Some(Low), false),
+        ] {
+            let (db, run) = esc_run_on("cli", "claude-sonnet-5-6", states, None, None);
+            let row = || db.lock().list_run_stages(&run).unwrap().remove(0);
+            let id = row().id;
+            db.lock().set_run_stage_effort(&id, Some(organization)).unwrap();
+            let efforts = Efforts { db: Arc::clone(&db), fails: 0, seen: Default::default() };
+            efforts.drive(&run).await;
+            assert_eq!(*efforts.seen.lock(), [(Some(left_to_claude_code), effort)], "states {states:?}");
+            assert_eq!(row().effort, effort, "and the row says the level it ran at");
+        }
+        // A run in progress when the update came: a level on the row may be
+        // the stage's or the organization's. It is kept, and nothing is claimed.
+        for (level, recorded) in [(None, Some(true)), (Some(Medium), None)] {
+            let (db, run) = esc_run_on("cli", "claude-sonnet-5-6", level.map(|_| "medium"), None, None);
+            db.lock().conn_ref().execute("UPDATE run_stages SET stated_effort = NULL", []).unwrap();
+            let efforts = Efforts { db: Arc::clone(&db), fails: 0, seen: Default::default() };
+            efforts.drive(&run).await;
+            assert_eq!(*efforts.seen.lock(), [(recorded, level)]);
+        }
+    }
+
+    /// #1895: every attempt records whether it left its effort to Claude Code,
+    /// before it runs, judged on what the stage states: the first one does, the
+    /// retry escalates to high, and a later run on the base tier does again.
+    #[tokio::test]
+    async fn each_attempt_records_whether_it_ran_at_claude_codes_default() {
+        use crate::providers::Effort;
+        let (db, run) = esc_run_on("cli", "claude-sonnet-5-6", None, None, Some("high"));
+        let id = db.lock().list_run_stages(&run).unwrap()[0].id.clone();
+        let organization = |db: &Db| db.set_run_stage_effort(&id, Some(Effort::Medium)).unwrap();
+        organization(&db.lock());
+        let efforts = Efforts { db: Arc::clone(&db), fails: 1, seen: Default::default() };
+        efforts.drive(&run).await;
+        assert_eq!(*efforts.seen.lock(), [(Some(true), None), (Some(false), Some(Effort::High))]);
+        // Back to the base tier on a model of the director's choice.
+        {
+            let db = db.lock();
+            organization(&db);
+            db.reset_run_stage(&id, Some("claude-opus-5-6"), None).unwrap();
+            assert_eq!(db.run_stage_effort_default(&id).unwrap(), Some(false), "what the retry recorded");
+            db.set_run_status(&run, "running", false).unwrap();
+        }
+        efforts.drive(&run).await;
+        assert_eq!(efforts.seen.lock()[2..], [(Some(true), None)]);
+    }
+
     #[test]
     fn try_escalate_refuses_a_budget_stopped_stage() {
         // #362: escalating on a budget stop would spend more past the budget.
@@ -10483,7 +10739,7 @@ mod orchestrator_tests {
 
         // The current version approved: it runs, and the record goes.
         db.lock().ack_repo_hooks("p1", &current.hash).unwrap();
-        assert_eq!(orch.routine_hooks_skip(&r, &path).await.unwrap(), None);
+        assert_eq!(orch.routine_hooks_check(&r, &ws, &path).await.unwrap(), Ok(Default::default()));
         assert_eq!(db.lock().routine_skipped_hooks("r-hooks").unwrap(), None);
         let outcome = Arc::clone(&orch).run_routine_now("r-hooks").await.unwrap();
         assert_eq!(outcome, FireOutcome::Dispatched, "an approved version runs");
@@ -10492,7 +10748,7 @@ mod orchestrator_tests {
     #[tokio::test]
     async fn routine_hooks_skip_needs_unapproved_hooks_and_a_claude_code_stage() {
         use crate::routines::{SkipReason, HOOKS_NOT_APPROVED_LABEL};
-        let (db, _ws) = db_with_workspace();
+        let (db, ws) = db_with_workspace();
         let checkout = tempfile::tempdir().unwrap();
         let path = checkout.path().to_string_lossy().to_string();
         let cli = db.lock().insert_pipeline("RHooks", "d", false).unwrap();
@@ -10510,14 +10766,348 @@ mod orchestrator_tests {
         ));
 
         // No hooks: it runs.
-        assert_eq!(orch.routine_hooks_skip(&on_cli, &path).await.unwrap(), None, "no hooks");
+        assert_eq!(orch.routine_hooks_check(&on_cli, &ws, &path).await.unwrap(), Ok(Default::default()), "no hooks");
         // Hooks never approved: nobody saw them either.
         std::fs::write(checkout.path().join(".mcp.json"), r#"{"mcpServers":{"db":{"command":"npx"}}}"#).unwrap();
-        let skip = orch.routine_hooks_skip(&on_cli, &path).await.unwrap();
-        assert_eq!(skip, Some(SkipReason::HooksChanged { approved_before: false }));
-        assert_eq!(skip.unwrap().label(), HOOKS_NOT_APPROVED_LABEL);
+        let skip = orch.routine_hooks_check(&on_cli, &ws, &path).await.unwrap().unwrap_err();
+        assert_eq!(skip, SkipReason::HooksChanged { approved_before: false });
+        assert_eq!(skip.label(), HOOKS_NOT_APPROVED_LABEL);
         // Only Claude Code loads them: an API crew runs.
-        assert_eq!(orch.routine_hooks_skip(&on_api, &path).await.unwrap(), None, "no Claude Code stage");
+        assert_eq!(orch.routine_hooks_check(&on_api, &ws, &path).await.unwrap(), Ok(Default::default()), "no Claude Code stage");
+    }
+
+    // ── The user's own switches turn repo hooks off (#1822) ──
+
+    const HOOKS_OFF: crate::repo_hooks::UserOff = crate::repo_hooks::UserOff { hooks: true, skill_shells: false };
+
+    /// A folder of its own for the user's Claude Code settings, holding
+    /// `settings`, and what reads the switches from it on Claude Code
+    /// 2.1.353 with `managed` settings.
+    fn user_settings(settings: &str, managed: &[&str]) -> (tempfile::TempDir, crate::repo_hooks::SwitchSource) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        std::fs::write(&file, settings).unwrap();
+        let managed = managed.iter().map(|m| serde_json::from_str(m).unwrap()).collect();
+        (dir, crate::repo_hooks::SwitchSource::of(Some("2.1.353"), &file, Some(managed)))
+    }
+
+    /// Workspace `w1` in a folder of its own whose committed settings run a
+    /// hook, and a crew of one Claude Code stage.
+    fn hooked_workspace(db: &Arc<Mutex<Db>>) -> (tempfile::TempDir, String) {
+        let checkout = tempfile::tempdir().unwrap();
+        std::fs::create_dir(checkout.path().join(".claude")).unwrap();
+        std::fs::write(checkout.path().join(".claude/settings.json"), STOP_HOOK).unwrap();
+        let path = checkout.path().to_string_lossy().to_string();
+        let db = db.lock();
+        db.conn_ref().execute("UPDATE workspaces SET worktree_path = ?1 WHERE id = 'w1'", [&path]).unwrap();
+        let cli = db.insert_pipeline("RHooks", "d", false).unwrap();
+        db.insert_pipeline_stage(&cli, 0, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+        (checkout, cli)
+    }
+
+    /// What each stage was told to keep off.
+    struct PinRunner {
+        seen: Arc<Mutex<Vec<crate::repo_hooks::UserOff>>>,
+    }
+    #[async_trait::async_trait]
+    impl AgentRunner for PinRunner {
+        async fn run(&self, stage: &StageSpec, input: &StageInput, ctx: &StageContext) -> crate::error::AppResult<StageOutcome> {
+            self.seen.lock().push(ctx.pinned_off);
+            MockRunner.run(stage, input, ctx).await
+        }
+    }
+
+    fn pin_orch(db: &Arc<Mutex<Db>>, switches: &crate::repo_hooks::SwitchSource) -> (Arc<Orchestrator>, Arc<Mutex<Vec<crate::repo_hooks::UserOff>>>) {
+        let seen = Arc::new(Mutex::new(vec![]));
+        let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let runner = Box::new(PinRunner { seen: Arc::clone(&seen) });
+        (Arc::new(Orchestrator::new_with_runner(Arc::clone(db), sink, runner).with_switches(switches.clone())), seen)
+    }
+
+    /// The mission of workspace `w1` ships nothing from now on.
+    fn ship_nothing_in_w1(db: &Arc<Mutex<Db>>) {
+        db.lock().insert_mission("m-test", Some("w1"), "p1", "test", "Test sample", "active", None, "ephemeral", "none", "{}").unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_routine_whose_only_hooks_the_user_turned_off_runs_and_keeps_them_off() {
+        use crate::routines::FireOutcome;
+        let (db, ws) = db_with_workspace();
+        let (_checkout, cli) = hooked_workspace(&db);
+        let past = "2000-01-01T00:00:00+00:00";
+        db.lock().insert_routine("r-off", &routine_input(&cli, "interval", "3600"), Some(past), true).unwrap();
+        let (_home, off) = user_settings(r#"{"disableAllHooks": true}"#, &[]);
+        let (orch, _) = pin_orch(&db, &off);
+        assert_eq!(Arc::clone(&orch).run_routine_now("r-off").await.unwrap(), FireOutcome::Dispatched);
+        let run = db.lock().list_runs(&ws).unwrap()[0].id.clone();
+        assert_eq!(db.lock().run_pinned_off(&run).unwrap(), HOOKS_OFF, "the run keeps them off to its end");
+        assert!(crate::commands::unapproved_repo_hooks_in(&db, &off, None).await.unwrap().unapproved.is_empty(), "its row asks nothing");
+    }
+
+    #[tokio::test]
+    async fn a_routine_asks_for_the_hooks_that_come_back_on() {
+        use crate::routines::SkipReason;
+        let (db, ws) = db_with_workspace();
+        let (checkout, cli) = hooked_workspace(&db);
+        std::fs::write(checkout.path().join(".mcp.json"), r#"{"mcpServers":{"db":{"command":"npx"}}}"#).unwrap();
+        let path = checkout.path().to_string_lossy().to_string();
+        db.lock().insert_routine("r", &routine_input(&cli, "interval", "3600"), None, true).unwrap();
+        let r = db.lock().get_routine("r").unwrap().unwrap();
+        let (_a, off) = user_settings(r#"{"disableAllHooks": true}"#, &[]);
+        let (_b, on) = user_settings(r#"{}"#, &[]);
+        let never = Err(SkipReason::HooksChanged { approved_before: false });
+
+        // The server still runs, so the fire skips; the row shows it and
+        // approves it alone.
+        let (orch, _) = pin_orch(&db, &off);
+        assert_eq!(orch.routine_hooks_check(&r, &ws, &path).await.unwrap(), never);
+        let row = crate::commands::unapproved_repo_hooks_in(&db, &off, Some(vec!["p1".into()])).await.unwrap().unapproved.remove(0);
+        assert_eq!((row.routine_ids.as_slice(), row.notice.hooks.off()), (["r".to_string()].as_slice(), HOOKS_OFF));
+        assert_ne!(row.notice.approves, row.notice.hooks.hash);
+        db.lock().ack_repo_hooks("p1", &row.notice.approves).unwrap();
+        assert_eq!(orch.routine_hooks_check(&r, &ws, &path).await.unwrap(), Ok(HOOKS_OFF));
+
+        // The switch comes back on: the hooks were never approved, and this
+        // isn't a version that changed.
+        let (orch, _) = pin_orch(&db, &on);
+        assert_eq!(orch.routine_hooks_check(&r, &ws, &path).await.unwrap(), never);
+        let whole = db.lock().routine_skipped_hooks("r").unwrap().unwrap();
+        assert_eq!((whole.off(), whole.runs_hash()), (Default::default(), whole.hash.as_str()));
+        db.lock().ack_repo_hooks("p1", &whole.hash).unwrap();
+        assert_eq!(orch.routine_hooks_check(&r, &ws, &path).await.unwrap(), Ok(Default::default()));
+        // Approved whole: nothing to ask with the hooks off again either.
+        db.lock().conn_ref().execute("DELETE FROM repo_hook_acks WHERE hash != ?1", [&whole.hash]).unwrap();
+        let (orch, _) = pin_orch(&db, &off);
+        assert_eq!(orch.routine_hooks_check(&r, &ws, &path).await.unwrap(), Ok(HOOKS_OFF));
+    }
+
+    #[tokio::test]
+    async fn a_routine_asks_where_the_switch_doesnt_hold() {
+        use crate::routines::SkipReason;
+        let (db, ws) = db_with_workspace();
+        let (checkout, cli) = hooked_workspace(&db);
+        let path = checkout.path().to_string_lossy().to_string();
+        db.lock().insert_routine("r", &routine_input(&cli, "interval", "3600"), None, true).unwrap();
+        let r = db.lock().get_routine("r").unwrap().unwrap();
+        let never = Err(SkipReason::HooksChanged { approved_before: false });
+        let (home, off) = user_settings(r#"{"disableAllHooks": true}"#, &[]);
+        let file = home.path().join("settings.json");
+        let too_old = crate::repo_hooks::SwitchSource::of(Some("2.1.352"), &file, Some(vec![]));
+        let unknown = crate::repo_hooks::SwitchSource::of(None, &file, Some(vec![]));
+        let unreadable = crate::repo_hooks::SwitchSource::of(Some("2.1.353"), &file, None);
+        let (_m, managed) = user_settings(r#"{"disableAllHooks": true}"#, &[r#"{"disableAllHooks": false}"#]);
+        for (what, switches) in [("2.1.352", &too_old), ("no version", &unknown), ("managed unreadable", &unreadable), ("managed false", &managed)] {
+            assert_eq!(pin_orch(&db, switches).0.routine_hooks_check(&r, &ws, &path).await.unwrap(), never, "{what}");
+        }
+        assert_eq!(pin_orch(&db, &off).0.routine_hooks_check(&r, &ws, &path).await.unwrap(), Ok(HOOKS_OFF));
+        // Its workspace's mission ships nothing: the guard turns hooks on.
+        ship_nothing_in_w1(&db);
+        assert_eq!(pin_orch(&db, &off).0.routine_hooks_check(&r, &ws, &path).await.unwrap(), never);
+        let rows = crate::commands::unapproved_repo_hooks_in(&db, &off, None).await.unwrap().unapproved;
+        assert_eq!((rows.len(), rows[0].routine_ids.as_slice()), (1, ["r".to_string()].as_slice()));
+    }
+
+    #[tokio::test]
+    async fn the_mission_is_the_workspaces_own_not_that_of_another_row_of_its_folder() {
+        let (db, _ws) = db_with_workspace();
+        let (checkout, _cli) = hooked_workspace(&db);
+        let path = checkout.path().to_string_lossy().to_string();
+        // An archived workspace of the same folder, whose row comes first.
+        let now = chrono::Utc::now().to_rfc3339();
+        db.lock()
+            .conn_ref()
+            .execute(
+                "INSERT INTO workspaces (rowid,id,project_id,name,branch,worktree_path,status,created_at,last_active)
+                 VALUES (-1,'w-old','p1','Old','old',?1,'archived',?2,?2)",
+                [&path, &now],
+            )
+            .unwrap();
+        assert_eq!(db.lock().workspace_by_path(&path).unwrap().unwrap().0, "w-old");
+        let (_home, off) = user_settings(r#"{"disableAllHooks": true}"#, &[]);
+        let launcher = |id: Option<&str>| crate::commands::repo_hooks_notice_in(&db, &off, path.clone(), id.map(Into::into));
+        for id in [Some("w1"), None] {
+            let notice = launcher(id).await.unwrap().unwrap();
+            assert_eq!((notice.hooks.off(), notice.project_id.as_deref()), (HOOKS_OFF, Some("p1")), "{id:?}");
+        }
+        ship_nothing_in_w1(&db);
+        for id in [Some("w1"), None] {
+            let notice = launcher(id).await.unwrap().unwrap();
+            assert_eq!(notice.hooks.off(), Default::default(), "{id:?}: the launcher asks about them");
+            assert!(notice.hooks.runs_something() && !notice.ack.acknowledged);
+        }
+        assert!(!crate::commands::checkout_ships_nothing(&db.lock(), Some("w-old"), &path), "another workspace's mission");
+    }
+
+    /// A fresh Routine's preview marks them too, from what its base commits.
+    #[tokio::test]
+    async fn a_fresh_routines_preview_asks_nothing_for_hooks_that_are_off() {
+        let (db, _ws) = db_with_workspace();
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = sample_project(tmp.path());
+        let commit = |file: &str, text: &str| {
+            std::fs::create_dir_all(repo.join(".claude")).unwrap();
+            std::fs::write(repo.join(file), text).unwrap();
+            hooks_git(&repo, &["add", "-f", file]);
+            hooks_git(&repo, &["commit", "-q", "-m", "settings"]);
+        };
+        commit(".claude/settings.json", STOP_HOOK);
+        fresh_hooks_routine(&db, &repo, None, None);
+        let (_home, off) = user_settings(r#"{"disableAllHooks": true}"#, &[]);
+        let unapproved = || crate::commands::unapproved_repo_hooks_in(&db, &off, None);
+        assert!(unapproved().await.unwrap().unapproved.is_empty());
+        // The commit's own local settings win over the user's.
+        commit(".claude/settings.local.json", r#"{"disableAllHooks": false}"#);
+        let rows = unapproved().await.unwrap().unapproved;
+        assert!(rows.iter().any(|u| u.routine_ids == ["r-fresh"]), "{rows:?}");
+    }
+
+    #[tokio::test]
+    async fn a_stage_that_cant_keep_the_hooks_off_stops_until_they_are_approved() {
+        use crate::orchestrator::launch::REPO_HOOKS_ON;
+        let (db, ws) = db_with_workspace();
+        let (checkout, cli) = hooked_workspace(&db);
+        db.lock().insert_pipeline_stage(&cli, 1, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+        // The first stage waits at its gate; both would escalate on a failure.
+        db.lock()
+            .conn_ref()
+            .execute("UPDATE pipeline_stages SET checkpoint = (position = 0), escalate_model = 'claude-opus-5-5' WHERE pipeline_id = ?1", [&cli])
+            .unwrap();
+        let (_home, off) = user_settings(r#"{"disableAllHooks": true}"#, &[]);
+        let begin = || {
+            let run = db.lock().create_run(&ws, &cli, "t", None, None, &[]).unwrap();
+            db.lock().pin_run_off(&run, HOOKS_OFF).unwrap();
+            run
+        };
+        // The first stage keeps them off; the mission then ships nothing.
+        let (orch, seen) = pin_orch(&db, &off);
+        let run = begin();
+        assert_eq!(orch.run_to_pause(&run).await.unwrap(), RunStatus::Paused);
+        assert_eq!(*seen.lock(), [HOOKS_OFF]);
+        ship_nothing_in_w1(&db);
+        assert_eq!(orch.resolve_checkpoint(&run, CheckpointAction::Approve).await.unwrap(), RunStatus::Paused);
+        assert_eq!(seen.lock().len(), 1, "the second stage didn't start");
+        let halted = db.lock().list_run_stages(&run).unwrap().remove(1);
+        assert_eq!((halted.status.as_str(), halted.escalated), ("failed", false), "a stronger model would meet the same hooks");
+        let error = halted.error.unwrap();
+        assert!(error.starts_with("This run began with the repo's hooks off") && error.contains("ships nothing"), "{error}");
+        assert_eq!(error.lines().last(), Some(REPO_HOOKS_ON));
+        // What the launcher shows for it is what lets it go on.
+        let path = checkout.path().to_string_lossy().to_string();
+        let notice = crate::commands::repo_hooks_notice_in(&db, &off, path, Some(ws.clone())).await.unwrap().unwrap();
+        db.lock().ack_repo_hooks("p1", &notice.approves).unwrap();
+        orch.rerun_from_stage(&run, &halted.id, None).await.unwrap();
+        assert_eq!(seen.lock().len(), 2, "approved, it runs");
+        db.lock().conn_ref().execute("DELETE FROM repo_hook_acks", []).unwrap();
+        db.lock().conn_ref().execute("DELETE FROM missions", []).unwrap();
+
+        // A managed setting outranks the stage's own.
+        let (_m, managed) = user_settings(r#"{"disableAllHooks": true}"#, &[r#"{"disableAllHooks": false}"#]);
+        let (orch, seen) = pin_orch(&db, &managed);
+        let run = begin();
+        assert_eq!(orch.run_to_pause(&run).await.unwrap(), RunStatus::Paused);
+        let error = db.lock().list_run_stages(&run).unwrap()[0].error.clone().unwrap();
+        assert!(error.contains("managed Claude Code policy") && error.ends_with(REPO_HOOKS_ON), "{error}");
+        // Config that can't be read can't be asked about: it stops too.
+        std::fs::write(checkout.path().join(".claude/settings.json"), "{ broken").unwrap();
+        let run = begin();
+        assert_eq!(orch.run_to_pause(&run).await.unwrap(), RunStatus::Paused);
+        let error = db.lock().list_run_stages(&run).unwrap()[0].error.clone().unwrap();
+        assert!(error.contains("Octopush can't read them to ask you: .claude/settings.json"), "{error}");
+        assert!(seen.lock().is_empty());
+        // With no hooks left there is nothing to stop for.
+        std::fs::remove_file(checkout.path().join(".claude/settings.json")).unwrap();
+        let run = begin();
+        orch.run_to_pause(&run).await.unwrap();
+        assert!(!seen.lock().is_empty());
+    }
+
+    /// A stage both halts could stop (#1822, #1855): the repo hooks come
+    /// first, since they stop it before Claude Code starts. Once approved, the
+    /// stage runs and the model's rule stops it. Neither escalates.
+    #[tokio::test]
+    async fn the_repo_hooks_stop_comes_before_the_models_rule() {
+        use crate::orchestrator::cli_runner::{apply_model_rule_refused, failed_stage, OPUS_RETENTION_REFUSED, SONNET_THINKING_REFUSED};
+        use crate::orchestrator::launch::REPO_HOOKS_ON;
+        /// A CLI stage the API answers with a 400.
+        struct RefusedRunner(&'static str, Arc<Mutex<usize>>);
+        #[async_trait::async_trait]
+        impl AgentRunner for RefusedRunner {
+            async fn run(&self, stage: &StageSpec, _: &StageInput, _: &StageContext) -> crate::error::AppResult<StageOutcome> {
+                *self.1.lock() += 1;
+                Ok(apply_model_rule_refused(failed_stage(self.0), &stage.agent_model, None, ""))
+            }
+        }
+        let retention = "API Error: 400 This model requires 30-day data retention";
+        let thinking = "API Error: 400 thinking.type: 'disabled' is not supported for this model";
+        for (model, says, rule) in [
+            ("claude-opus-5-6", retention, OPUS_RETENTION_REFUSED),
+            ("claude-sonnet-5-6", thinking, SONNET_THINKING_REFUSED),
+        ] {
+            let (db, ws) = db_with_workspace();
+            let (checkout, cli) = hooked_workspace(&db);
+            db.lock()
+                .conn_ref()
+                .execute("UPDATE pipeline_stages SET agent_model = ?1, escalate_model = 'claude-opus-5-5' WHERE pipeline_id = ?2", [model, &cli])
+                .unwrap();
+            ship_nothing_in_w1(&db);
+            let (_home, off) = user_settings(r#"{"disableAllHooks": true}"#, &[]);
+            let calls = Arc::new(Mutex::new(0));
+            let runner = Box::new(RefusedRunner(says, Arc::clone(&calls)));
+            let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+            let orch = Arc::new(Orchestrator::new_with_runner(Arc::clone(&db), sink, runner).with_switches(off.clone()));
+            let run = db.lock().create_run(&ws, &cli, "t", None, None, &[]).unwrap();
+            db.lock().pin_run_off(&run, HOOKS_OFF).unwrap();
+            let halt = || {
+                let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+                assert_eq!((stage.status.as_str(), stage.escalated), ("failed", false), "{model}");
+                (stage.id, stage.error.unwrap())
+            };
+
+            assert_eq!(orch.run_to_pause(&run).await.unwrap(), RunStatus::Paused);
+            let (id, error) = halt();
+            assert_eq!(error.lines().last(), Some(REPO_HOOKS_ON), "{model}: {error}");
+            assert!(!error.contains(rule));
+            assert_eq!(*calls.lock(), 0, "{model}: nothing was sent");
+
+            let path = checkout.path().to_string_lossy().to_string();
+            let notice = crate::commands::repo_hooks_notice_in(&db, &off, path, Some(ws.clone())).await.unwrap().unwrap();
+            db.lock().ack_repo_hooks("p1", &notice.approves).unwrap();
+            orch.rerun_from_stage(&run, &id, None).await.unwrap();
+            let (_, error) = halt();
+            assert_eq!(error.lines().nth(1), Some(rule), "{model}: {error}");
+            assert!(!error.contains(REPO_HOOKS_ON));
+            assert_eq!(*calls.lock(), 1, "{model}: it ran once and wasn't escalated");
+        }
+    }
+
+    /// #1822: what a run keeps off is additive: a database from before it
+    /// loads, and its runs keep nothing off, as they always ran.
+    #[test]
+    fn a_run_from_before_the_pins_keeps_nothing_off() {
+        use crate::repo_hooks::UserOff;
+        let tmp = NamedTempFile::new().unwrap();
+        let run = {
+            let db = Db::open(tmp.path()).unwrap();
+            db.insert_project("p1", "P", "/tmp/p").unwrap();
+            db.insert_workspace("w1", "p1", "W", "", "main", None, "", None).unwrap();
+            let pid = db.insert_pipeline("Crew", "d", false).unwrap();
+            db.insert_pipeline_stage(&pid, 0, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+            let run = db.create_run("w1", &pid, "t", None, None, &[]).unwrap();
+            db.conn_ref()
+                .execute_batch("ALTER TABLE runs DROP COLUMN hooks_pinned_off; ALTER TABLE runs DROP COLUMN skill_shells_pinned_off;")
+                .unwrap();
+            run
+        };
+        let db = Db::open(tmp.path()).unwrap();
+        assert_eq!(db.get_run(&run).unwrap().unwrap().task, "t");
+        assert_eq!(db.run_pinned_off(&run).unwrap(), UserOff::default());
+        assert_eq!(db.run_pinned_off("no-such-run").unwrap(), UserOff::default());
+        // It only adds: a run once told its hooks won't run keeps them off.
+        db.pin_run_off(&run, HOOKS_OFF).unwrap();
+        db.pin_run_off(&run, UserOff::default()).unwrap();
+        assert_eq!(db.run_pinned_off(&run).unwrap(), HOOKS_OFF);
+        db.pin_run_off(&run, UserOff { hooks: false, skill_shells: true }).unwrap();
+        assert_eq!(db.run_pinned_off(&run).unwrap(), UserOff { hooks: true, skill_shells: true });
     }
 
     /// `git` in `dir` with a fixed identity and no signing.
@@ -15845,6 +16435,7 @@ wait
             command_idle: Duration::from_secs(20),
             cap: Duration::from_secs(60),
             settle: Duration::from_millis(200),
+            background: Duration::from_secs(5),
             retry_watchdog: false,
             stream_idle: None,
         };
@@ -18723,6 +19314,7 @@ mod live_tests {
             command_idle: Duration::from_secs(20),
             cap: Duration::from_secs(60),
             settle: Duration::from_millis(150),
+            background: Duration::from_secs(5),
             retry_watchdog: false,
             stream_idle: None,
         };
@@ -20718,6 +21310,8 @@ mod roles_tests {
 #[cfg(test)]
 mod mission_tests {
     use crate::db::Db;
+    use crate::error::AppResult;
+    use parking_lot::Mutex;
     use tempfile::NamedTempFile;
 
     fn test_db() -> Db {
@@ -21232,6 +21826,13 @@ mod mission_tests {
         // It nests.
         db.in_savepoint(|db| db.in_savepoint(|db| db.insert_project("p3", "R", "/tmp/octo-sp-3"))).unwrap();
         assert!(db.get_project("p3").unwrap().is_some());
+        // On a full disk SQLite rolls back by itself: the disk is what it says.
+        let pages: i64 = db.conn_ref().query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+        db.conn_ref().query_row(&format!("PRAGMA max_page_count = {pages}"), [], |_| Ok(())).unwrap();
+        let full = db.in_savepoint(|db| db.insert_project("p4", &"x".repeat(1 << 20), "/tmp/octo-sp-4")).unwrap_err().to_string();
+        assert!(full.contains("full"), "{full}");
+        db.conn_ref().query_row("PRAGMA max_page_count = 100000", [], |_| Ok(())).unwrap();
+        db.in_savepoint(|db| db.insert_project("p4", "S", "/tmp/octo-sp-4")).unwrap();
     }
 
     #[test]
@@ -21242,33 +21843,27 @@ mod mission_tests {
     }
 
     #[test]
-    fn resolve_free_project_dir_suffixes_only_on_nonempty_collision() {
+    fn claim_project_dir_suffixes_only_on_nonempty_collision() {
         // Prompt genesis derives names from prompts, so collisions are real; we
         // must never `git init` over someone's non-empty dir.
         let tmp = tempfile::tempdir().unwrap();
-        let base = tmp.path();
-        // Fresh name → used as-is.
-        let (p, n) = crate::commands::resolve_free_project_dir(base, "app").unwrap();
-        assert_eq!(n, "app");
-        assert_eq!(p, base.join("app"));
-        // A NON-empty dir at base/app → next call suffixes -2.
-        std::fs::create_dir_all(base.join("app")).unwrap();
-        std::fs::write(base.join("app").join("f"), "x").unwrap();
-        let (p2, n2) = crate::commands::resolve_free_project_dir(base, "app").unwrap();
-        assert_eq!(n2, "app-2");
-        assert_eq!(p2, base.join("app-2"));
+        let base = tmp.path().join("Octopush");
+        let claim = |name: &str| crate::commands::claim_project_dir(&base, name, |_| false);
+        // Fresh name → made as-is, its container too.
+        assert_eq!(claim("app").unwrap(), (base.join("app"), "app".to_string(), true));
+        // A NON-empty dir (a claimed one is, by its `.git`) → next call suffixes.
+        std::fs::create_dir_all(base.join("app-2")).unwrap();
+        std::fs::write(base.join("app-2").join("f"), "x").unwrap();
+        std::fs::write(base.join("app-3"), "a file").unwrap();
+        assert_eq!(claim("app").unwrap(), (base.join("app-4"), "app-4".to_string(), true));
         // An EMPTY existing dir is adopted, not suffixed.
         std::fs::create_dir_all(base.join("empty")).unwrap();
-        let (_, n3) = crate::commands::resolve_free_project_dir(base, "empty").unwrap();
-        assert_eq!(n3, "empty");
+        assert_eq!(claim("empty").unwrap(), (base.join("empty"), "empty".to_string(), false));
         // Names that aren't a single safe component are REJECTED (an editable
         // field feeds this — empty/`..`/separator/absolute would escape the box
         // or git-init the container itself).
         for bad in ["", "   ", ".", "..", "a/b", "/etc/evil", "..\\x"] {
-            assert!(
-                crate::commands::resolve_free_project_dir(base, bad).is_err(),
-                "expected '{bad}' to be rejected"
-            );
+            assert!(claim(bad).is_err(), "expected '{bad}' to be rejected");
         }
     }
 
@@ -21295,19 +21890,375 @@ mod mission_tests {
         assert!(db.claim_genesis_rename("ghost").unwrap().is_none());
     }
 
+    fn sketch_at(db: &Mutex<Db>, base: &std::path::Path, name: &str, words: &str) -> AppResult<crate::commands::ProjectInfo> {
+        crate::commands::create_project_at(db, &base.to_string_lossy(), name, Some(words.to_string()), None, true)
+    }
+
+    fn names_in(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
     #[test]
-    fn sketchbook_project_is_find_or_create_idempotent() {
-        // The Sketchbook (genesis G5) is a canonical singleton project — inserting
-        // it twice reuses the same row (find-or-create by path), never duplicates.
-        let db = test_db();
-        let path = "/tmp/octopush-test-sketchbook";
-        assert!(db.get_project_by_path(path).unwrap().is_none());
-        let id = uuid::Uuid::new_v4().to_string();
-        db.insert_project(&id, "Sketchbook", path).unwrap();
-        // A second "ensure" resolves the existing row rather than making a new one.
-        let found = db.get_project_by_path(path).unwrap();
-        assert_eq!(found.map(|(i, _, _)| i).as_deref(), Some(id.as_str()));
-        assert_eq!(db.list_projects().unwrap().len(), 1);
+    fn each_sketch_gets_its_own_folder() {
+        // #1950: every sketch is a git project of its own, so the next idea
+        // never starts on the last one's files.
+        let (file, tmp) = (NamedTempFile::new().unwrap(), tempfile::tempdir().unwrap());
+        let db = Mutex::new(Db::open(file.path()).unwrap());
+        let base = tmp.path().join("Octopush");
+        let first = sketch_at(&db, &base, "habit-tracker", "Track my daily habits").unwrap();
+        assert_eq!((first.name.as_str(), std::path::Path::new(&first.path), first.sketch), ("habit-tracker", base.join("habit-tracker").as_path(), true));
+        assert!(git2::Repository::open(&first.path).unwrap().head().unwrap().peel_to_commit().is_ok(), "a repository with its first commit");
+        std::fs::write(base.join("habit-tracker/index.html"), "one").unwrap();
+
+        // The same idea again, then names no slug comes from.
+        let second = sketch_at(&db, &base, "habit-tracker", "Track my daily habits").unwrap();
+        assert_eq!(second.name, "habit-tracker-2");
+        assert_eq!(names_in(std::path::Path::new(&second.path)), [".git"], "none of the first one's files");
+        for name in ["\u{a1}!\u{2026}", "dise\u{f1}o de p\u{e1}gina"] {
+            let named = sketch_at(&db, &base, name, "x").unwrap();
+            assert_eq!((named.name.as_str(), std::path::Path::new(&named.path)), (name, base.join(name).as_path()));
+        }
+
+        // As strict as a project born from a prompt, with its words kept.
+        let db = db.lock();
+        let main = db.list_workspaces(&first.id).unwrap().remove(0);
+        assert_eq!(main.task, "Track my daily habits");
+        assert_eq!(db.active_mission_for_workspace(&main.id).unwrap().unwrap().exec_isolation, "sandbox");
+        assert!(db.get_project(&first.id).unwrap().unwrap().sketch);
+        assert!(db.list_projects().unwrap().iter().all(|p| p.8));
+        db.close_project(&first.id).unwrap();
+        assert!(db.list_closed_projects().unwrap()[0].8, "a closed one comes back as a sketch");
+    }
+
+    /// Creations that reach one name at once get a folder each, whether it is
+    /// new or there already, empty.
+    #[test]
+    fn two_creations_at_once_never_share_a_folder() {
+        let (file, tmp) = (NamedTempFile::new().unwrap(), tempfile::tempdir().unwrap());
+        for round in 0..300 {
+            let base = tmp.path().join(round.to_string());
+            std::fs::create_dir_all(if round % 2 == 0 { base.join("idea") } else { base.clone() }).unwrap();
+            let start = std::sync::Barrier::new(8);
+            let claimed: std::collections::HashSet<_> = std::thread::scope(|s| {
+                let claim = || {
+                    start.wait();
+                    crate::commands::claim_project_dir(&base, "idea", |_| false).unwrap().0
+                };
+                let all: Vec<_> = (0..8).map(|_| s.spawn(claim)).collect();
+                all.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            assert_eq!(claimed.len(), 8, "round {round}");
+        }
+        // Whole projects too: neither fails, and both are repositories.
+        let db = Mutex::new(Db::open(file.path()).unwrap());
+        let start = std::sync::Barrier::new(2);
+        let base = tmp.path().join("Octopush");
+        let make = || {
+            start.wait();
+            sketch_at(&db, &base, "idea", "x").map(|p| p.path).map_err(|e| e.to_string())
+        };
+        let mut paths = std::thread::scope(|s| [s.spawn(make), s.spawn(make)].map(|t| t.join().unwrap().unwrap()));
+        paths.sort();
+        assert_eq!(paths, ["idea", "idea-2"].map(|n| base.join(n).to_string_lossy().into_owned()));
+        assert!(paths.iter().all(|p| git2::Repository::open(p).unwrap().head().is_ok()));
+    }
+
+    #[test]
+    fn a_folder_a_project_still_names_is_taken_though_it_is_gone() {
+        // The person deleted a sketch's folder by hand: its row would refuse a
+        // second one at the same path.
+        let (file, tmp) = (NamedTempFile::new().unwrap(), tempfile::tempdir().unwrap());
+        let db = Mutex::new(Db::open(file.path()).unwrap());
+        let first = sketch_at(&db, tmp.path(), "idea", "x").unwrap();
+        std::fs::remove_dir_all(&first.path).unwrap();
+        assert_eq!(sketch_at(&db, tmp.path(), "idea", "x").unwrap().name, "idea-2");
+        assert!(!std::path::Path::new(&first.path).exists());
+        // Nor under another spelling a Mac reads as the same folder, closed or not.
+        db.lock().close_project(&first.id).unwrap();
+        assert_eq!(sketch_at(&db, tmp.path(), "Idea", "x").unwrap().name, "Idea-3");
+        sketch_at(&db, tmp.path(), "caf\u{e9}", "x").map(|p| std::fs::remove_dir_all(p.path)).unwrap().unwrap();
+        assert_eq!(sketch_at(&db, tmp.path(), "Cafe\u{301}", "x").unwrap().name, "Cafe\u{301}-2");
+    }
+
+    #[test]
+    fn a_sketch_that_cant_be_stored_leaves_no_row_and_no_folder() {
+        let (file, tmp) = (NamedTempFile::new().unwrap(), tempfile::tempdir().unwrap());
+        let db = Mutex::new(Db::open(file.path()).unwrap());
+        assert!(sketch_at(&db, tmp.path(), "idea", "  ").is_err(), "a sketch without words would not be sandboxed");
+        // The mark is refused, then the sandbox: nothing is stored either way.
+        for refuse in ["UPDATE OF sketch ON projects", "UPDATE OF exec_isolation ON missions"] {
+            db.lock().conn_ref().execute_batch(&format!("CREATE TRIGGER refuse BEFORE {refuse} BEGIN SELECT RAISE(ABORT, 'refused'); END;")).unwrap();
+            let err = sketch_at(&db, tmp.path(), "idea", "x").err().unwrap().to_string();
+            assert!(err.contains("refused"), "{err}");
+            let db = db.lock();
+            let rows: i64 = db.conn_ref().query_row("SELECT (SELECT COUNT(*) FROM projects) + (SELECT COUNT(*) FROM workspaces) + (SELECT COUNT(*) FROM missions)", [], |r| r.get(0)).unwrap();
+            assert_eq!((rows, names_in(tmp.path())), (0, vec![]), "{refuse}");
+            db.conn_ref().execute_batch("DROP TRIGGER refuse").unwrap();
+        }
+        // An empty folder that was already there stays, empty, and is used next time.
+        std::fs::create_dir(tmp.path().join("idea")).unwrap();
+        db.lock().conn_ref().execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON projects BEGIN SELECT RAISE(ABORT, 'refused'); END;").unwrap();
+        assert!(sketch_at(&db, tmp.path(), "idea", "x").is_err());
+        assert_eq!((names_in(tmp.path()), names_in(&tmp.path().join("idea"))), (vec!["idea".to_string()], vec![]));
+        db.lock().conn_ref().execute_batch("DROP TRIGGER refuse").unwrap();
+        assert_eq!(sketch_at(&db, tmp.path(), "idea", "x").unwrap().name, "idea");
+    }
+
+    #[test]
+    fn a_failed_project_takes_back_only_what_it_made() {
+        let seeds = [crate::project_template::SeedFile { path: "data/a.csv".into(), content: "1,2".into() }];
+        let folder = |name: &str| {
+            let tmp = tempfile::tempdir().unwrap();
+            let at = tmp.path().join(name);
+            std::fs::create_dir(&at).unwrap();
+            crate::git_ops::init_repo(&at).unwrap();
+            crate::project_template::write_seeds(&at, &seeds).unwrap();
+            (tmp, at)
+        };
+        // Whole, and with a seed a full disk cut short.
+        for seed in ["1,2", "1,"] {
+            let (_tmp, at) = folder("ours");
+            std::fs::write(at.join("data/a.csv"), seed).unwrap();
+            crate::commands::take_back_project_dir(&at, &seeds, true);
+            assert!(!at.exists(), "{seed}");
+        }
+        // A file of the person's, or a seed they changed, stays, alone.
+        for (file, content) in [("notes.md", "mine"), ("data/mine.csv", "mine"), ("data/a.csv", "2")] {
+            let (_tmp, at) = folder("shared");
+            std::fs::write(at.join(file), content).unwrap();
+            crate::commands::take_back_project_dir(&at, &seeds, true);
+            assert_eq!(std::fs::read_to_string(at.join(file)).unwrap(), content);
+            assert_eq!(names_in(&at), [file.split('/').next().unwrap()], "{file}");
+        }
+        // An empty folder that was there before stays, empty.
+        let (_tmp, at) = folder("adopted");
+        crate::commands::take_back_project_dir(&at, &seeds, false);
+        assert_eq!(names_in(&at), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_folder_that_cant_be_made_says_so() {
+        let (file, tmp) = (NamedTempFile::new().unwrap(), tempfile::tempdir().unwrap());
+        let db = Mutex::new(Db::open(file.path()).unwrap());
+        // `~/Octopush` leads to a disk that isn't there, and one nobody may write in.
+        let (gone, closed) = (tmp.path().join("gone"), tmp.path().join("closed"));
+        std::os::unix::fs::symlink(tmp.path().join("no-disk"), &gone).unwrap();
+        std::fs::create_dir(&closed).unwrap();
+        std::fs::set_permissions(&closed, std::os::unix::fs::PermissionsExt::from_mode(0o555)).unwrap();
+        // Root writes anywhere, so there is nothing to refuse it.
+        let as_root = std::fs::write(closed.join("probe"), "").is_ok();
+        for base in [Some(&gone), (!as_root).then_some(&closed)].into_iter().flatten() {
+            let err = sketch_at(&db, base, "idea", "x").err().unwrap().to_string();
+            assert!(err.contains(&format!("Couldn't make the folder {}", base.display())), "{err}");
+        }
+        assert!(db.lock().list_projects().unwrap().is_empty());
+        std::fs::set_permissions(&closed, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+
+    /// Every row of a table, as text: what "nothing else changed" is checked on.
+    fn rows_of(db: &Db, table: &str) -> Vec<String> {
+        let mut stmt = db.conn_ref().prepare(&format!("SELECT * FROM {table} ORDER BY 1")).unwrap();
+        let n = stmt.column_count();
+        let rows = stmt.query_map([], |r| (0..n).map(|i| r.get::<_, rusqlite::types::Value>(i).map(|v| format!("{v:?}"))).collect::<Result<Vec<_>, _>>());
+        rows.unwrap().map(|r| r.unwrap().join("|")).collect()
+    }
+
+    const KEPT_TABLES: [&str; 6] = ["workspaces", "missions", "chat_threads", "chat_messages", "chat_attachments", "spend_events"];
+
+    /// "Make it a project" (#1950) names the sketch and unmarks it. Its folder,
+    /// history, checkpoints, conversations, costs and sandbox are the ones it had.
+    #[test]
+    fn a_sketch_becomes_a_project_where_it_is() {
+        let (file, tmp) = (NamedTempFile::new().unwrap(), tempfile::tempdir().unwrap());
+        let db = Mutex::new(Db::open(file.path()).unwrap());
+        let sketch = sketch_at(&db, tmp.path(), "habit-tracker", "Track my daily habits").unwrap();
+        let folder = std::path::Path::new(&sketch.path);
+        let words = crate::project_contents::read(&db, &sketch.id).unwrap();
+        assert_eq!((words.only_words, words.files, words.conversations, words.sandboxed, words.sketchbook), (true, Some(0), 0, true, false));
+
+        let main = db.lock().list_workspaces(&sketch.id).unwrap().remove(0);
+        {
+            let db = db.lock();
+            let thread = db.create_chat_thread(&main.id, "A habit tracker").unwrap();
+            db.create_chat_thread(&main.id, "New conversation").unwrap();
+            let id = db.insert_chat_message(&main.id, &thread.id, "user", "Track my daily habits", None, None, None, None).unwrap();
+            db.add_chat_attachment(id, "mock.png", "image/png").unwrap();
+            db.add_chat_attachment(id, "week.png", "image/png").unwrap();
+        }
+        for (name, content) in [("index.html", "one"), (".gitignore", "dist\n"), ("dist", "built")] {
+            std::fs::write(folder.join(name), content).unwrap();
+        }
+        let repo = git2::Repository::open(folder).unwrap();
+        let head = repo.head().unwrap().target().unwrap();
+        repo.reference("refs/octopush/talk/t/1", head, false, "a checkpoint").unwrap();
+        let on_disk = || {
+            let refs: Vec<String> = repo.references().unwrap().map(|r| r.unwrap()).map(|r| format!("{:?} {:?}", r.name().ok(), r.target())).collect();
+            (names_in(folder), std::fs::read_to_string(folder.join("index.html")).unwrap(), refs)
+        };
+        let contents = crate::project_contents::read(&db, &sketch.id).unwrap();
+        assert_eq!((contents.only_words, contents.files, contents.conversations, contents.images, contents.missions), (false, Some(2), 1, 2, 0), "an ignored file isn't counted, but it is something made there");
+        assert_eq!((contents.ignored, contents.history, contents.unread), (vec!["dist".to_string()], true, false));
+
+        let (before, disk) = (KEPT_TABLES.map(|t| rows_of(&db.lock(), t)), on_disk());
+        let kept = db.lock().keep_sketch(&sketch.id, " Habits ").unwrap();
+        assert_eq!((kept.id.as_str(), kept.name.as_str(), kept.path.as_str(), kept.sketch), (sketch.id.as_str(), "Habits", sketch.path.as_str(), false));
+        assert_eq!(KEPT_TABLES.map(|t| rows_of(&db.lock(), t)), before);
+        assert_eq!(on_disk(), disk);
+        let row = db.lock().get_project(&sketch.id).unwrap().unwrap();
+        assert_eq!((row.name.as_str(), row.path.as_str(), row.sketch), ("Habits", sketch.path.as_str(), false));
+        assert_eq!(names_in(tmp.path()), ["habit-tracker"], "no second folder");
+        assert!(db.lock().claim_genesis_rename(&main.id).unwrap().is_none(), "the person named it: no other name is offered");
+        // Pressed again, from anywhere: it says so, and the name stays.
+        let again = db.lock().keep_sketch(&sketch.id, "Other").err().unwrap().to_string();
+        assert!(again.contains("\u{201c}Habits\u{201d} is a project already."), "{again}");
+        assert_eq!(db.lock().get_project(&sketch.id).unwrap().unwrap().name, "Habits");
+    }
+
+    /// What a delete takes is said before it is asked for (#1950): the
+    /// missions' folders by where they are and who made them, and every other
+    /// project with files in the way.
+    #[test]
+    fn a_projects_contents_say_what_a_delete_takes() {
+        let (file, tmp) = (NamedTempFile::new().unwrap(), tempfile::tempdir().unwrap());
+        let db = Mutex::new(Db::open(file.path()).unwrap());
+        let sketch = sketch_at(&db, tmp.path(), "habit-tracker", "x").unwrap();
+        let folder = std::path::Path::new(&sketch.path);
+        let at = |path: &str| {
+            let path = tmp.path().join(path);
+            std::fs::create_dir_all(&path).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let link = |to: &std::path::Path, name: &str| {
+            std::os::unix::fs::symlink(to, tmp.path().join(name)).unwrap();
+            tmp.path().join(name).to_string_lossy().into_owned()
+        };
+        let (made, opened, inner) = (at(".octopus-worktrees/week"), at("opened"), at("habit-tracker/inner"));
+        {
+            let db = db.lock();
+            for (id, path, managed) in [("made", &made, true), ("opened", &opened, false), ("inner", &inner, true), ("moved", &format!("{made}-moved"), true)] {
+                db.insert_workspace_managed(id, &sketch.id, id, "", id, Some(path), "", None, managed, managed).unwrap();
+            }
+            db.insert_project("shop", "Shop", &at("habit-tracker/shop")).unwrap();
+            db.insert_project("again", "Again", &link(folder, "again")).unwrap();
+            db.insert_project("beside", "Beside", &at("habit-tracker-2")).unwrap();
+            db.insert_workspace_managed("theirs", "beside", "theirs", "", "x", Some(&at("habit-tracker/theirs")), "", None, false, false).unwrap();
+            db.insert_project("apart", "Apart", &at("apart")).unwrap();
+            db.insert_project("all", "All", &tmp.path().to_string_lossy()).unwrap();
+            db.insert_project("week", "Week", &made).unwrap();
+            db.insert_project("open", "Open", &opened).unwrap();
+            db.close_project("shop").unwrap();
+        }
+        let read = |id: &str| crate::project_contents::read(&db, id).unwrap();
+        let here = read(&sketch.id);
+        assert_eq!((here.place, here.missions), (crate::project_contents::Place::Here, 4));
+        assert_eq!((here.mission_folders, here.kept_folders), (vec![made.clone()], vec![opened]), "one inside goes with the folder; one that is gone isn't said");
+        assert_eq!(here.others, ["Again", "All", "Beside", "Shop", "Week"], "inside it, at it through a link, around it, a mission's of one apart, and at a mission's folder; not at the opened one, which stays");
+
+        // Through a link, only the link goes, and nothing behind it.
+        let linked = read("again");
+        assert_eq!((linked.place, linked.others.len(), linked.unread), (crate::project_contents::Place::Link, 0, false));
+        assert_eq!(linked.leads_to.map(std::path::PathBuf::from), std::fs::canonicalize(folder).ok());
+
+        crate::project_contents::remove_folder(&sketch.path).unwrap();
+        let gone = read(&sketch.id);
+        assert_eq!((gone.place, gone.files, gone.history, gone.only_words), (crate::project_contents::Place::Gone, None, false, false));
+        assert_eq!(gone.others, ["All", "Week"], "the mission's folder is still there, and goes");
+        assert_eq!(gone.mission_folders, [made], "it still goes");
+    }
+
+    /// The offer (#1950): the first Talk turn that ends with a project file in
+    /// the sketch, and never again once it was on screen, app restarts included.
+    #[test]
+    fn a_sketch_with_a_project_file_is_offered_once() {
+        let (file, tmp) = (NamedTempFile::new().unwrap(), tempfile::tempdir().unwrap());
+        let db = Mutex::new(Db::open(file.path()).unwrap());
+        let main = |id: &str| db.lock().list_workspaces(id).unwrap().remove(0).id;
+        let offer = |id: &str| crate::project_contents::sketch_to_offer(&db, &main(id)).unwrap();
+        let [first, second] = ["habit-tracker", "recipe-box"].map(|name| sketch_at(&db, tmp.path(), name, "x").unwrap());
+        assert_eq!(offer(&first.id), None, "only words so far");
+        for sketch in [&first, &second] {
+            std::fs::write(std::path::Path::new(&sketch.path).join("package.json"), "{}").unwrap();
+        }
+        // A turn in one of its missions is a turn in the sketch.
+        db.lock().insert_workspace("mission", &first.id, "m", "", "m", Some("/nowhere/m"), "", None).unwrap();
+        assert_eq!(crate::project_contents::sketch_to_offer(&db, "mission").unwrap().as_ref(), Some(&first.id));
+        assert_eq!(offer(&first.id).as_ref(), Some(&first.id), "until it was seen");
+        crate::project_contents::offered(&db.lock(), &first.id).unwrap();
+        assert_eq!((offer(&first.id), offer(&second.id).as_ref()), (None, Some(&second.id)));
+        // A project isn't offered, nor a workspace that isn't there.
+        db.lock().keep_sketch(&second.id, "Recipes").unwrap();
+        assert_eq!((offer(&second.id), crate::project_contents::sketch_to_offer(&db, "ghost").unwrap()), (None, None));
+        let again = Mutex::new(Db::open(file.path()).unwrap());
+        assert_eq!(crate::project_contents::sketch_to_offer(&again, &main(&first.id)).unwrap(), None);
+    }
+
+    #[test]
+    fn a_sketch_that_cant_be_kept_stays_a_sketch() {
+        let (file, tmp) = (NamedTempFile::new().unwrap(), tempfile::tempdir().unwrap());
+        let db = Mutex::new(Db::open(file.path()).unwrap());
+        let sketch = sketch_at(&db, tmp.path(), "idea", "x").unwrap();
+        let db = db.lock();
+        assert!(db.keep_sketch(&sketch.id, "  ").is_err() && db.keep_sketch("ghost", "x").is_err());
+        // It fails after the project's row was written.
+        db.conn_ref().execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON app_meta BEGIN SELECT RAISE(ABORT, 'refused'); END;").unwrap();
+        assert!(db.keep_sketch(&sketch.id, "Other").is_err());
+        let row = db.get_project(&sketch.id).unwrap().unwrap();
+        assert_eq!((row.name.as_str(), row.sketch), ("idea", true));
+    }
+
+    /// The old Sketchbook is adopted where it is, unsandboxed as it was: only
+    /// the person changes that.
+    #[test]
+    fn the_sketchbook_becomes_a_project_as_it_is() {
+        let file = NamedTempFile::new().unwrap();
+        let db = Mutex::new(Db::open(file.path()).unwrap());
+        let book = crate::commands::sketchbook_path();
+        crate::commands::insert_new_project(&db.lock(), "book", "Sketchbook", &book, None).unwrap();
+        let main = db.lock().list_workspaces("book").unwrap().remove(0);
+        assert_eq!(db.lock().active_mission_for_workspace(&main.id).unwrap().unwrap().exec_isolation, "none");
+        // The dialog is told so. Its folder isn't read here: it is the user's.
+        assert!(!crate::project_contents::kept_by_octopush(&db.lock(), "book").unwrap().sandboxed);
+        assert!(crate::project_contents::not_offered_yet(&db.lock(), &main.id).unwrap().is_none(), "many ideas are no one project");
+        let before = KEPT_TABLES.map(|t| rows_of(&db.lock(), t));
+        let kept = db.lock().keep_sketch("book", "Ideas").unwrap();
+        assert_eq!((kept.path.as_str(), kept.sketch), (book.as_str(), false));
+        assert_eq!(KEPT_TABLES.map(|t| rows_of(&db.lock(), t)), before);
+        // Still known by its folder, for the delete dialog; one inside it isn't.
+        assert_eq!(crate::project_contents::shown_folder(&book), ("~/.octopush/sketchbook".to_string(), true));
+        assert_eq!(crate::project_contents::shown_folder(&format!("{book}/app")), ("~/.octopush/sketchbook/app".to_string(), false));
+        assert_eq!(crate::project_contents::shown_folder("/Volumes/disk/app"), ("/Volumes/disk/app".to_string(), false));
+        drop(db);
+        assert!(!Db::open(file.path()).unwrap().get_project("book").unwrap().unwrap().sketch, "it stays a project");
+    }
+
+    /// A database from before `projects.sketch`: every project reads as it did,
+    /// and only the Sketchbook, at its exact path, reads as a sketch.
+    #[test]
+    fn a_database_from_before_sketches_reads_as_before() {
+        let tmp = NamedTempFile::new().unwrap();
+        let book = crate::commands::sketchbook_path();
+        let db = Db::open(tmp.path()).unwrap();
+        for (id, path) in [("book", book.clone()), ("inside", format!("{book}/app")), ("beside", format!("{book}-old")), ("plain", "/tmp/octo-plain".into())] {
+            crate::commands::insert_new_project(&db, id, id, &path, None).unwrap();
+        }
+        db.conn_ref().execute("ALTER TABLE projects DROP COLUMN sketch", []).unwrap();
+        drop(db);
+
+        let db = Db::open(tmp.path()).unwrap();
+        let sketches = || db.list_projects().unwrap().into_iter().filter(|p| p.8).map(|p| p.0).collect::<Vec<_>>();
+        assert_eq!(db.list_projects().unwrap().len(), 4);
+        assert_eq!(sketches(), ["book"]);
+        assert!(db.get_project("book").unwrap().unwrap().sketch && !db.get_project("inside").unwrap().unwrap().sketch);
+        let marks: i64 = db.conn_ref().query_row("SELECT COUNT(sketch) FROM projects", [], |r| r.get(0)).unwrap();
+        assert_eq!(marks, 0, "no old row is rewritten");
+        // Made a project (slice 2 stores 0), it isn't a sketch any more.
+        db.conn_ref().execute("UPDATE projects SET sketch = 0 WHERE id = 'book'", []).unwrap();
+        assert!(sketches().is_empty());
+        db.mark_project_sketch("plain").unwrap();
+        assert_eq!(sketches(), ["plain"]);
+        assert!(db.mark_project_sketch("ghost").is_err());
     }
 
     #[test]
@@ -24942,7 +25893,7 @@ mod sync_opt_in_tests {
         off_both();
         let client = reqwest::Client::new();
         assert_eq!(crate::sync::push_runs(&client, vec![a_run()]).await, PushOutcome::Disabled);
-        let detail = crate::sync::enforce_detail_budget(crate::sync::SyncRunDetail { run_id: "r1".into(), stages: vec![] });
+        let detail = crate::sync::enforce_detail_budget(crate::sync::SyncRunDetail { run_id: "r1".into(), stages: vec![], withheld: 0 });
         assert_eq!(crate::sync::push_run_detail(&client, detail).await, PushOutcome::Disabled);
         let pulled = crate::sync::pull_runs(&client, true).await.unwrap_err().to_string();
         assert!(pulled.contains("History sync is off"), "{pulled}");
@@ -25283,7 +26234,7 @@ mod sync_status_tests {
         test_net::set(Some(dead_base().await), Some(None));
         let client = reqwest::Client::new();
         assert_eq!(crate::sync::push_runs(&client, vec![a_run("a")]).await, PushOutcome::SignedOut);
-        let detail = crate::sync::enforce_detail_budget(crate::sync::SyncRunDetail { run_id: "a".into(), stages: vec![] });
+        let detail = crate::sync::enforce_detail_budget(crate::sync::SyncRunDetail { run_id: "a".into(), stages: vec![], withheld: 0 });
         assert_eq!(crate::sync::push_run_detail(&client, detail).await, PushOutcome::SignedOut);
         let item = crate::sync::SyncLibraryItem::tombstone("pipeline", "p1");
         assert_eq!(crate::sync::push_library_items(&client, vec![item]).await, PushOutcome::SignedOut);
@@ -25296,7 +26247,7 @@ mod sync_status_tests {
         test_net::set(Some(serve(200).await), token());
         let client = reqwest::Client::new();
         assert_eq!(crate::sync::push_runs(&client, vec![a_run("a")]).await, PushOutcome::Disabled);
-        let detail = crate::sync::enforce_detail_budget(crate::sync::SyncRunDetail { run_id: "a".into(), stages: vec![] });
+        let detail = crate::sync::enforce_detail_budget(crate::sync::SyncRunDetail { run_id: "a".into(), stages: vec![], withheld: 0 });
         assert_eq!(crate::sync::push_run_detail(&client, detail).await, PushOutcome::Disabled);
         let item = crate::sync::SyncLibraryItem::tombstone("pipeline", "p1");
         assert_eq!(crate::sync::push_library_items(&client, vec![item]).await, PushOutcome::Disabled);
@@ -26928,6 +27879,365 @@ mod crew_tests {
     }
 }
 
+/// A Claude stage that answers while work it started runs in the background
+/// (#1820). The events are the 2.1.353 fixture's; see its README for what is
+/// assumed.
+#[cfg(test)]
+mod background_wait_tests {
+    use crate::orchestrator::cli_runner::{
+        background_cut_line, ceiling_stopped_work, failed_stage, joined_result_line, keeping_answer, parse_cli_result, read_stream,
+        with_background_notes, Answers, BackgroundWatch, CliDialect, LongWait, ReadEnd, ReadLimits, Stderr, PASS_WITHDRAWN, SESSION_NOT_SAVED,
+    };
+    use crate::orchestrator::runner::parse_verdict;
+    use crate::orchestrator::types::{ArtifactKind, ReviewVerdict, StageOutcome, StageStatus};
+    use serde_json::{json, Value};
+    use std::time::{Duration, Instant};
+    use tokio::io::AsyncWriteExt;
+
+    /// A stage's limits in short, in their order: settle, idle, background.
+    const LIMITS: ReadLimits = ReadLimits {
+        settle: Duration::from_millis(150),
+        idle: Duration::from_millis(800),
+        command_idle: Duration::from_millis(800),
+        background: Duration::from_millis(3000),
+        cap: Duration::from_secs(20),
+        retry_watchdog: false,
+        stream_idle: None,
+    };
+
+    enum Step {
+        Line(Value),
+        Pause(u64),
+        Exit,
+    }
+    use Step::{Exit, Line, Pause};
+
+    fn launch(id: &str, input: Value) -> Step {
+        tool_use(id, "Agent", input)
+    }
+    fn tool_use(id: &str, name: &str, input: Value) -> Step {
+        Line(json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": format!("m_{id}"), "content": [
+            {"type": "tool_use", "id": id, "name": name, "input": input}]}}))
+    }
+    fn returned(id: &str, is_error: bool) -> Step {
+        Line(json!({"type": "user", "parent_tool_use_id": null, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": id, "is_error": is_error, "content": "…"}]}}))
+    }
+    fn started(id: &str, task_type: &str) -> Step {
+        Line(json!({"type": "system", "subtype": "task_started", "task_id": format!("t_{id}"), "tool_use_id": id, "task_type": task_type}))
+    }
+    fn reported(id: &str, status: &str) -> Step {
+        Line(json!({"type": "system", "subtype": "task_notification", "task_id": format!("t_{id}"), "status": status}))
+    }
+    fn says(text: &str) -> Step {
+        Line(json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": "m", "content": [{"type": "text", "text": text}]}}))
+    }
+    fn answers(text: &str) -> Step {
+        Line(json!({"type": "result", "subtype": "success", "is_error": false, "result": text, "total_cost_usd": 0.01}))
+    }
+    fn in_background(id: &str) -> Vec<Step> {
+        vec![launch(id, json!({"run_in_background": true})), started(id, "local_agent"), returned(id, false)]
+    }
+
+    /// Reads a CLI that does `steps`, then stays open unless it exits.
+    async fn read(limits: ReadLimits, steps: Vec<Step>) -> (ReadEnd, Vec<LongWait>, BackgroundWatch, Duration) {
+        let (mut cli, rx) = tokio::io::duplex(1 << 16);
+        let writer = tokio::spawn(async move {
+            for step in steps {
+                match step {
+                    Line(v) => drop(cli.write_all(format!("{v}\n").as_bytes()).await),
+                    Pause(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+                    Exit => return,
+                }
+            }
+            std::future::pending::<()>().await;
+        });
+        let (mut watch, mut waits, began) = (BackgroundWatch::default(), Vec::new(), Instant::now());
+        let read = read_stream(rx, CliDialect::Claude, limits, |v| watch.observe(v), |w| waits.push(w));
+        let end = tokio::time::timeout(Duration::from_secs(10), read).await.expect("read_stream never ended");
+        writer.abort();
+        (end, waits, watch, began.elapsed())
+    }
+    fn answer(end: &ReadEnd) -> String {
+        let (ReadEnd::Eof(Some(line), _) | ReadEnd::Settled(line, _) | ReadEnd::Idle(Some(line), ..)) = end else {
+            panic!("no answer: {end:?}")
+        };
+        serde_json::from_str::<Value>(line).unwrap()["result"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn the_wait_is_longer_than_the_idle_window_and_the_clis_own_ceiling() {
+        let stage = ReadLimits::STAGE;
+        assert!(stage.settle < stage.idle && stage.idle < stage.background && stage.background < stage.cap, "{stage:?}");
+        assert!(LIMITS.settle < LIMITS.idle && LIMITS.idle < LIMITS.background && LIMITS.background < LIMITS.cap);
+    }
+
+    #[tokio::test]
+    async fn a_stage_waits_in_silence_for_its_background_work_and_says_so_once() {
+        // Longer than the grace and than the idle window.
+        let subagent = in_background("a");
+        // The default is the background: the call comes back at once.
+        let by_default = vec![launch("a", json!({})), returned("a", false)];
+        let workflow = vec![tool_use("a", "Workflow", json!({})), started("a", "local_workflow"), returned("a", false)];
+        for work in [subagent, by_default, workflow] {
+            let mut steps = work;
+            steps.extend([answers("Interim."), Pause(1200), reported("a", "completed"), says("All pass."), answers("All pass."), Exit]);
+            let (end, waits, watch, _) = read(LIMITS, steps).await;
+            assert!(matches!(end, ReadEnd::Eof(..)), "{end:?}");
+            assert_eq!(answer(&end), "All pass.");
+            assert_eq!(waits, [LongWait::Background(LIMITS.background)]);
+            assert_eq!(watch.cut(false, false, ""), None);
+        }
+        assert_eq!(
+            LongWait::Background(ReadLimits::STAGE.background).notice(),
+            "answered · waiting for the background work it left running (up to 11 min)"
+        );
+    }
+
+    /// Claude Code may hold its `result` until the background work is done.
+    #[tokio::test]
+    async fn a_turn_that_holds_its_answer_for_background_work_gets_the_longer_window() {
+        let held = |ms| vec![Pause(ms), reported("a", "completed"), says("All pass."), answers("All pass."), Exit];
+        let steps = in_background("a").into_iter().chain(held(1200)).collect();
+        let (end, waits, _, _) = read(LIMITS, steps).await;
+        assert!(matches!(end, ReadEnd::Eof(..)), "{end:?}");
+        assert_eq!((answer(&end).as_str(), waits), ("All pass.", vec![LongWait::Unanswered(LIMITS.background)]));
+        assert_eq!(LongWait::Unanswered(ReadLimits::STAGE.background).notice(), "waiting for the background work it started (up to 11 min)");
+        // It ends too, and a dev server lengthens nothing.
+        let (end, _, _, took) = read(LIMITS, in_background("a")).await;
+        assert!(matches!(end, ReadEnd::Idle(None, ..)) && took >= LIMITS.background, "{end:?} after {took:?}");
+        let server = vec![tool_use("a", "Bash", json!({"run_in_background": true})), returned("a", false)];
+        let (end, waits, _, took) = read(LIMITS, server.into_iter().chain(held(1200)).collect()).await;
+        assert!(matches!(end, ReadEnd::Idle(None, ..)) && took < LIMITS.background && waits.is_empty(), "{end:?} after {took:?}");
+    }
+
+    #[tokio::test]
+    async fn the_wait_starts_over_at_each_answer_until_the_last_work_reports() {
+        let mut steps = in_background("a");
+        steps.extend(in_background("b"));
+        steps.push(answers("Interim."));
+        for id in ["a", "b"] {
+            // Two waits that only fit one after the other.
+            steps.extend([Pause(1700), reported(id, "completed"), says("Read it."), answers(id)]);
+        }
+        let (end, waits, watch, took) = read(LIMITS, steps).await;
+        assert!(matches!(end, ReadEnd::Settled(..)), "{end:?}");
+        assert_eq!((answer(&end).as_str(), waits.len(), watch.cut(true, false, "")), ("b", 1, None));
+        assert!(took < Duration::from_millis(3400) + LIMITS.background, "and then the plain grace: {took:?}");
+    }
+
+    #[tokio::test]
+    async fn work_that_never_reports_is_cut_and_named() {
+        let mut steps = in_background("a");
+        steps.push(answers("Interim."));
+        let (end, _, watch, took) = read(LIMITS, steps).await;
+        assert!(matches!(end, ReadEnd::Settled(..)) && took >= LIMITS.background, "{end:?} after {took:?}");
+        assert_eq!(watch.cut(true, false, ""), Some("background work"));
+    }
+
+    #[tokio::test]
+    async fn a_finished_stage_is_neither_held_nor_called_cut() {
+        let subagent_says = || Line(json!({"type": "assistant", "parent_tool_use_id": "a", "message": {"id": "s", "content": []}}));
+        let cases = [
+            ("a refused launch", vec![launch("a", json!({"run_in_background": true})), returned("a", true)]),
+            ("a foreground subagent", vec![launch("a", json!({})), started("a", "local_agent"), subagent_says(), returned("a", false)]),
+            ("asked for the foreground", vec![launch("a", json!({"run_in_background": false})), returned("a", false)]),
+            ("a dev server", vec![tool_use("a", "Bash", json!({"run_in_background": true})), started("a", "local_bash"), returned("a", false)]),
+            ("a Monitor", vec![tool_use("a", "Monitor", json!({})), started("a", "local_bash"), returned("a", false)]),
+        ];
+        for (case, mut steps) in cases {
+            steps.push(answers("Done."));
+            let (end, waits, watch, took) = read(LIMITS, steps).await;
+            assert!(matches!(end, ReadEnd::Settled(..)) && took < LIMITS.background, "{case}: {end:?} after {took:?}");
+            assert_eq!((waits.len(), watch.cut(true, false, "")), (0, None), "{case}");
+        }
+        // A CLI that names no task: the turn that follows is the report.
+        let steps = vec![launch("a", json!({"run_in_background": true})), returned("a", false), answers("Interim."), says("Done."), answers("Done.")];
+        let (end, _, watch, took) = read(LIMITS, steps).await;
+        assert!(matches!(end, ReadEnd::Settled(..)) && took < LIMITS.background, "{end:?} after {took:?}");
+        assert_eq!((answer(&end).as_str(), watch.cut(true, false, "")), ("Done.", None));
+    }
+
+    #[tokio::test]
+    async fn a_turn_begun_in_the_grace_is_read_to_its_answer_and_the_next_one_is_not() {
+        // A Monitor that reports for as long as it is let: its turns are paid.
+        let mut steps = vec![answers("0"), says("…"), Pause(300), answers("1")];
+        for n in 2..40 {
+            steps.extend([Pause(10), says("…"), Pause(10), answers(&n.to_string())]);
+        }
+        let (end, _, watch, _) = read(LIMITS, steps).await;
+        assert!(matches!(end, ReadEnd::Settled(..)), "{end:?}");
+        assert_eq!((answer(&end).as_str(), watch.cut(true, false, "")), ("1", None));
+    }
+
+    #[tokio::test]
+    async fn a_later_turn_gets_the_window_of_a_first_one() {
+        let steps = || vec![answers("Interim."), says("…"), Pause(1300), answers("Final."), Exit];
+        let (end, _, watch, _) = read(LIMITS, steps()).await;
+        assert!(matches!(end, ReadEnd::Idle(..)), "{end:?}");
+        assert_eq!((answer(&end).as_str(), watch.cut(true, true, "")), ("Interim.", Some("a later turn")));
+        // On Bedrock (#1893) a slow request has longer, in any turn.
+        let bedrock = ReadLimits { stream_idle: Some(Duration::from_millis(2500)), ..LIMITS };
+        let (end, ..) = read(bedrock, steps()).await;
+        assert!(matches!(end, ReadEnd::Eof(..)), "{end:?}");
+        assert_eq!(answer(&end), "Final.");
+    }
+
+    #[test]
+    fn an_exit_is_a_cut_only_when_claude_code_says_so() {
+        let watch = |tail: Vec<Step>| {
+            let mut watch = BackgroundWatch::default();
+            for step in in_background("a").into_iter().chain([answers("Interim.")]).chain(tail) {
+                if let Line(v) = step {
+                    watch.observe(&v);
+                }
+            }
+            watch
+        };
+        assert_eq!(watch(vec![]).cut(false, false, ""), None, "no report isn't a cut");
+        assert_eq!(watch(vec![reported("a", "stopped")]).cut(false, false, ""), Some("background work"));
+        let then_answered = |text| vec![reported("a", "stopped"), says(text), answers(text)];
+        assert_eq!(watch(then_answered("Without it.")).cut(false, false, ""), None, "Claude answered knowing it");
+        assert_eq!(watch(vec![reported("a", "stopped"), answers("Interim.")]).cut(false, false, ""), Some("background work"), "it said nothing");
+        // The one line it writes when its ceiling runs out.
+        for (line, cut) in [
+            ("Background tasks still running 10m after the last turn (subagent \"run the tests\", shell \"npm run dev\"); stopping them. Set CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 to wait indefinitely.", true),
+            ("Background tasks still running 10m after the last turn (shell \"npm run dev\"); stopping them.", false),
+            ("Background tasks still running after 600s; terminating.", true),
+            ("npm warn deprecated", false),
+        ] {
+            assert_eq!(ceiling_stopped_work(&format!("a warning\n{line}\n")), cut, "{line}");
+        }
+        assert_eq!(watch(vec![]).cut(false, false, "Background tasks still running after 600s; terminating."), Some("background work"));
+    }
+
+    fn review(text: &str) -> StageOutcome {
+        let line = json!({"type": "result", "subtype": "success", "result": text, "session_id": "s", "total_cost_usd": 0.01,
+            "num_turns": 4, "usage": {"input_tokens": 9, "output_tokens": 7}});
+        parse_cli_result(&line.to_string(), true, ArtifactKind::Review, "").unwrap()
+    }
+
+    /// The run's attestation reads the verdict from the text, so a PASS that
+    /// doesn't count is withdrawn there too.
+    #[test]
+    fn a_hand_off_says_what_came_too_early() {
+        let note = "Stopped while background work was still running: this answer came before its results.";
+        assert_eq!(background_cut_line("background work"), note);
+        let cut = with_background_notes(review("Fine.\nVERDICT: PASS"), Some("background work"), true);
+        assert_eq!(cut.artifact.text, format!("Fine.\nVERDICT: PASS\n\n{note}\n\n{PASS_WITHDRAWN}"));
+        assert_eq!(parse_verdict(&cut.artifact.text), None);
+        assert_eq!(parse_verdict(&format!("{}\nVERDICT: PASS", cut.artifact.text)), Some(ReviewVerdict::Pass), "a later one counts");
+        let cut = with_background_notes(review("No.\nVERDICT: CHANGES_REQUESTED"), Some("background work"), false);
+        assert_eq!(parse_verdict(&cut.artifact.text), Some(ReviewVerdict::ChangesRequested), "what it found stands");
+        assert_eq!(with_background_notes(review("Fine."), None, false).artifact.text, "Fine.");
+        assert_eq!(with_background_notes(failed_stage("boom"), Some("background work"), true).artifact.text, failed_stage("boom").artifact.text);
+        // It finished and only lost its session: its own answer, marked too.
+        let unsaved = || StageOutcome { status: StageStatus::Failed, error: Some(SESSION_NOT_SAVED.into()), session_id: None, ..review("Fine.") };
+        assert_eq!(with_background_notes(unsaved(), Some("background work"), false).artifact.text, format!("Fine.\n\n{note}"));
+        let kept = keeping_answer(unsaved(), Some(review("Older.")), true);
+        assert_eq!((kept.artifact.text.as_str(), kept.session_id), ("Fine.", None));
+    }
+
+    #[test]
+    fn a_pass_from_before_the_last_answer_does_not_count_alone() {
+        let (pass, changes) = ("Fine.\nVERDICT: PASS", "Two bugs.\nVERDICT: CHANGES_REQUESTED");
+        for (turns, verdict, early) in [
+            (vec![pass], Some(ReviewVerdict::Pass), false),
+            (vec![pass, "Done."], Some(ReviewVerdict::Pass), true),
+            (vec![pass, ""], Some(ReviewVerdict::Pass), true),
+            (vec![pass, "Done.", pass], Some(ReviewVerdict::Pass), false),
+            (vec![pass, changes], Some(ReviewVerdict::ChangesRequested), false),
+            (vec![changes, "Done."], Some(ReviewVerdict::ChangesRequested), false),
+            (vec![changes, pass], Some(ReviewVerdict::Pass), false),
+            (vec![changes, pass, "Done."], Some(ReviewVerdict::Pass), true),
+        ] {
+            let mut all = Answers::default();
+            for text in &turns {
+                all.add(&json!({"type": "result", "subtype": "success", "result": text}).to_string());
+            }
+            let out = parse_cli_result(all.line.as_deref().unwrap(), true, ArtifactKind::Review, "").unwrap();
+            assert_eq!((out.verdict, all.early_pass), (verdict, early), "{turns:?}");
+        }
+    }
+
+    #[test]
+    fn a_turn_that_breaks_leaves_the_answers_before_it() {
+        let ok = |text: &str| json!({"type": "result", "subtype": "success", "result": text, "total_cost_usd": 2.0}).to_string();
+        let broke = json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "result": "it broke", "total_cost_usd": 2.5}).to_string();
+        let parse = |line: &Option<String>| parse_cli_result(line.as_deref().unwrap(), true, ArtifactKind::Note, "").unwrap();
+        let mut all = Answers::default();
+        all.add(&ok("Two bugs."));
+        all.add(&broke);
+        assert_eq!((parse(&all.line).status, parse(&all.answered).artifact.text.as_str()), (StageStatus::Failed, "Two bugs."));
+        all.add(&ok("Fixed."));
+        assert_eq!((parse(&all.line).artifact.text.as_str(), parse(&all.line).cost_usd), ("Two bugs.\n\nFixed.", 2.5));
+        let mut only = Answers::default();
+        only.add(&broke);
+        assert_eq!(only.answered, None);
+    }
+
+    #[test]
+    fn a_failed_stage_keeps_its_earlier_answer_and_the_greater_spend() {
+        let stopped = || StageOutcome { cost_usd: 5.0, input_tokens: 1000, output_tokens: 3, ..failed_stage("stopped") };
+        let out = keeping_answer(stopped(), Some(review("Fine.\nVERDICT: PASS")), true);
+        assert_eq!((out.status, out.error.as_deref(), out.verdict.clone()), (StageStatus::Failed, Some("stopped"), None));
+        assert_eq!((out.cost_usd, out.input_tokens, out.output_tokens), (5.0, 1000, 7), "each the greater of the two");
+        assert_eq!((out.session_id.as_deref(), out.cli.turns, out.cli.keeps_answer), (Some("s"), Some(4), true));
+        assert_eq!(out.artifact.text, format!("Fine.\nVERDICT: PASS\n\n{PASS_WITHDRAWN}"));
+        // Stopped with nothing left to report: the PASS was the last word.
+        assert_eq!(keeping_answer(stopped(), Some(review("VERDICT: PASS")), false).artifact.text, "VERDICT: PASS");
+        // No answer to keep, and a stage that didn't fail.
+        let none = keeping_answer(stopped(), Some(failed_stage("it broke")), true);
+        assert_eq!((none.artifact.text, none.cli.keeps_answer), (stopped().artifact.text, false));
+        let done = keeping_answer(review("Fine."), Some(review("Older.")), true);
+        assert_eq!((done.status, done.artifact.text.as_str(), done.cli.keeps_answer), (StageStatus::Done, "Fine.", false));
+    }
+
+    #[tokio::test]
+    async fn stderr_keeps_what_came_from_a_pipe_that_never_closes() {
+        let (mut cli, pipe) = tokio::io::duplex(64);
+        let stderr = Stderr::collect(pipe);
+        cli.write_all(b"caf\xe9\nBackground tasks still running after 600s; terminating.\n").await.unwrap();
+        // Another process holds it open past the grace.
+        let text = stderr.text(Duration::from_millis(200)).await;
+        assert!(ceiling_stopped_work(&text), "{text:?}");
+        drop(cli);
+    }
+
+    #[test]
+    fn the_hand_off_joins_the_answers_and_counts_no_token_twice() {
+        let turn = |text: &str, cost: f64, turns: u64, (input, output): (u64, u64), refused: &[&str]| {
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": text, "total_cost_usd": cost, "num_turns": turns,
+                "session_id": "s", "usage": {"input_tokens": input, "output_tokens": output},
+                "permission_denials": refused.iter().map(|id| json!({"tool_name": "Bash", "tool_use_id": id})).collect::<Vec<_>>()})
+            .to_string()
+        };
+        let parse = |line: &str| parse_cli_result(line, true, ArtifactKind::Review, "").unwrap();
+        // A trivial last turn doesn't replace the review.
+        let review = turn("Two bugs.\nVERDICT: CHANGES_REQUESTED", 2.1, 9, (310, 62), &["a"]);
+        let out = parse(&joined_result_line(&review, &turn("Done.", 2.2, 3, (260, 9), &["b"])));
+        assert_eq!(out.artifact.text, "Two bugs.\nVERDICT: CHANGES_REQUESTED\n\nDone.");
+        assert_eq!((out.verdict.clone(), out.cost_usd, out.cli.turns), (Some(ReviewVerdict::ChangesRequested), 2.2, Some(9)));
+        assert_eq!((out.input_tokens, out.output_tokens), (570, 71), "each turn's own tokens add up");
+        assert_eq!(crate::orchestrator::cli_runner::refused_total(&out.cli.refused_calls), 2);
+        // The last verdict is the one that counts, and a third turn joins too.
+        let two = joined_result_line(&review, &turn("Fixed.\nVERDICT: PASS", 2.0, 12, (400, 80), &["a"]));
+        let out = parse(&joined_result_line(&two, &turn("Bye.", 2.3, 13, (410, 81), &[])));
+        assert_eq!(out.artifact.text, "Two bugs.\nVERDICT: CHANGES_REQUESTED\n\nFixed.\nVERDICT: PASS\n\nBye.");
+        assert_eq!((out.verdict.clone(), out.cost_usd), (Some(ReviewVerdict::Pass), 2.3));
+        assert_eq!((out.input_tokens, out.output_tokens), (410, 81), "a running total isn't added to itself");
+        assert_eq!(crate::orchestrator::cli_runner::refused_total(&out.cli.refused_calls), 1);
+        assert_eq!(parse(&two).cost_usd, 2.1, "the cost never goes back");
+        // An answer that repeats the earlier one, or is empty, adds nothing.
+        assert_eq!(parse(&joined_result_line(&two, &turn("", 2.3, 13, (500, 90), &[]))).artifact.text, parse(&two).artifact.text);
+        // A later turn that failed keeps its own reason.
+        let failed = json!({"type": "result", "subtype": "error_max_turns", "is_error": true, "result": "", "total_cost_usd": 0.1}).to_string();
+        let out = parse(&joined_result_line(&review, &failed));
+        assert_eq!((out.status, out.cost_usd), (StageStatus::Failed, 2.1));
+        assert_eq!(joined_result_line(&review, "not json"), "not json");
+    }
+}
+
 #[cfg(test)]
 mod cli_command_idle_tests {
     use crate::orchestrator::cli_runner::{
@@ -26946,6 +28256,7 @@ mod cli_command_idle_tests {
         command_idle: Duration::from_millis(1500),
         cap: Duration::from_secs(20),
         settle: Duration::from_secs(5),
+        background: Duration::from_secs(10),
         retry_watchdog: false,
         stream_idle: None,
     };
@@ -28359,6 +29670,74 @@ mod secret_guard_tests {
         assert_eq!(scan_one(".env", &[&http]).len(), 1);
     }
 
+    /// A brief is offered to a crew without what the scan finds in it (#1950):
+    /// the value wherever it is written, a private key whole, and nothing else.
+    #[test]
+    fn a_redacted_text_has_nothing_left_to_find() {
+        let (gh, pw, aws) = (format!("ghp_{}", rnd(3, 36, B62)), rnd(50, 32, B62), rnd(7, 40, B62));
+        let (mine, body) = (format!("team-gateway-{}", "Zq81".repeat(5)), rnd(9, 64, B62));
+        let known = [KnownSecret::new("your gateway key", mine.clone())];
+        let id = format!("AKIA{}", rnd(41, 16, UPPER));
+        let text = [
+            "A page that lists my repos".to_string(),
+            format!("  Use {gh} for it."),
+            format!("  password = \"{pw}\""),
+            format!("  Then log in with {pw} and tell me."),
+            format!("  the gateway takes {mine}"),
+            format!("  {id}"),
+            format!("  aws_secret_access_key = {aws}"),
+            "  key: -----BEGIN RSA PRIVATE KEY-----".into(),
+            format!("  {body}"),
+            "  q83vEjRW==".into(),
+            "  -----END RSA PRIVATE KEY----- and that is all".into(),
+            "  TOKEN counts are in tokens.ts".into(),
+        ]
+        .join("\n");
+        let clean = redact_text(&text, &known);
+        assert_eq!(clean.split('\n').collect::<Vec<_>>(), [
+            "A page that lists my repos", "  Use [redacted] for it.", "  password = \"[redacted]\"", "  Then log in with [redacted] and tell me.",
+            "  the gateway takes [redacted]", "  [redacted]", "  aws_secret_access_key = [redacted]", "  key: [redacted] and that is all",
+            "  TOKEN counts are in tokens.ts",
+        ]);
+        assert_eq!(redact_text(&clean, &known), clean);
+        // A key cut short goes as far as it reads as one.
+        let cut = format!("see\n-----BEGIN PRIVATE KEY-----\n{body}\nabc\n\n(The rest is in Talk.)");
+        assert_eq!(redact_text(&cut, &[]), "see\n[redacted]\n\n(The rest is in Talk.)");
+        assert_eq!(redact_text("nothing here\n\n", &known), "nothing here\n\n");
+        // What only sits beside a key is no key: the word stays elsewhere.
+        let beside = format!("postgres or sqlite?\nSECRET_STORE=postgres GH_TOKEN={gh}\npostgres it is, with {gh}");
+        assert_eq!(redact_text(&beside, &[]), "postgres or sqlite?\nSECRET_STORE=[redacted] GH_TOKEN=[redacted]\npostgres it is, with [redacted]");
+        // Each thing a key is, with the others in place: long, with a digit,
+        // and made up; a hexadecimal one is, however few its characters.
+        for (value, goes) in [
+            ("aB3dE5gH7jK9mN1p", true),
+            ("aB3dE5gH7jK9mN1", false),
+            ("aBcdEfgHijKlmNopQrst", false),
+            ("ab12ab12ab12ab12ab12", false),
+            ("a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1", true),
+        ] {
+            let clean = redact_text(&format!("{value}\nMY_SECRET={value} GH_TOKEN={gh}"), &[]);
+            assert_eq!(clean, format!("{}\nMY_SECRET=[redacted] GH_TOKEN=[redacted]", if goes { "[redacted]" } else { value }));
+        }
+    }
+
+    /// The scan reads a line break written as an escape, so the brief loses
+    /// both halves of an AWS pair one separates, not the key id alone.
+    #[test]
+    fn a_redacted_text_loses_a_pair_split_by_a_written_break() {
+        let (id, aws) = (format!("AKIA{}", rnd(41, 16, UPPER)), rnd(7, 40, B62));
+        for (text, clean) in [
+            (format!(r#"creds = "{id}\n{aws}\n""#), r#"creds = "[redacted]\n[redacted]\n""#),
+            (format!(r#"creds = "{aws}\r\n{id}""#), r#"creds = "[redacted]\r\n[redacted]""#),
+            (format!(r#"creds = "id\t{id}\tsecret\t{aws}""#), r#"creds = "id\t[redacted]\tsecret\t[redacted]""#),
+        ] {
+            assert_eq!(redact_text(&text, &[]), clean);
+            // And wherever else the secret is written, far from the id.
+            let far = "\n".repeat(9);
+            assert_eq!(redact_text(&format!("{text}{far}Then use {aws}."), &[]), format!("{clean}{far}Then use [redacted]."));
+        }
+    }
+
     #[test]
     fn generic_assignment_is_entropy_gated_and_quiet_in_tests() {
         let v = rnd(50, 32, B62);
@@ -29370,6 +30749,21 @@ mod secret_guard_tests {
             let f = scan_one("src/config.ts", &[&line]);
             assert_eq!(f.len(), 1, "{rule}: {f:?}");
             assert_eq!(f[0].rule, rule);
+        }
+    }
+
+    #[test]
+    fn a_key_with_a_dash_or_an_underscore_inside_is_judged_whole() {
+        for (rule, prefix, rest) in [
+            ("gitlab-token", ["gl", "pat-"], rnd(230, 14, B62) + "-" + &rnd(231, 5, B62)),
+            ("google-api-key", ["AI", "za"], rnd(232, 24, B62) + "-" + &rnd(233, 5, B62) + "_" + &rnd(234, 4, B62)),
+            ("xai-key", ["xa", "i-"], rnd(235, 70, B62) + "_" + &rnd(236, 9, B62)),
+            // A public number first, which reads like a stand-in's.
+            ("slack-token", ["xo", "xb-"], "1234567890-".to_string() + &rnd(237, 24, B62)),
+            ("github-token", ["gh", "s_"], format!("1234567_eyJ{}.eyJ{}.{}", rnd(238, 30, B62), rnd(239, 60, B62), rnd(240, 43, B62))),
+        ] {
+            let f = scan_one("src/config.ts", &[&format!("const k = `{}{rest}`;", prefix.concat())]);
+            assert_eq!(f.iter().map(|f| f.rule.as_str()).collect::<Vec<_>>(), [rule]);
         }
     }
 
@@ -35759,7 +37153,7 @@ mod sync_contract_tests {
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let stage = crate::sync::sync_stage_of(&stage_row(bad));
             assert_eq!((stage.cost_usd, stage.includes_unpriced), (0.0, true), "{bad}");
-            let detail = crate::sync::build_stage_detail(&stage_row(bad), vec![]);
+            let detail = crate::sync::build_stage_detail(&stage_row(bad), vec![], &mut crate::withhold::Withholder::new(&[]));
             assert_eq!(detail.cost_usd, 0.0, "{bad}");
             assert_eq!(serde_json::to_value(&detail).unwrap()["cost_usd"], serde_json::json!(0.0), "{bad}");
         }
@@ -35974,7 +37368,7 @@ mod sync_contract_tests {
         assert_eq!(snap.history.unwrap().count, 2, "Last sent counts the stored runs only");
         assert_eq!(
             snap.history_refused,
-            [HistoryRefusal { kind: "run".into(), id: run_id(3), reason: "too_large".into() }]
+            [HistoryRefusal { kind: "run".into(), id: run_id(3), reason: "too_large".into(), ..Default::default() }]
         );
         let text = log.text();
         assert!(
@@ -36097,7 +37491,7 @@ mod sync_contract_tests {
             journal: Vec::new(),
             diff: None,
         };
-        SyncRunDetail { run_id: id.into(), stages: (0..stages).map(stage).collect() }
+        SyncRunDetail { run_id: id.into(), stages: (0..stages).map(stage).collect(), withheld: 0 }
     }
 
     #[tokio::test]
@@ -36114,7 +37508,7 @@ mod sync_contract_tests {
         assert_eq!(crate::sync::push_run_detail(&client, big).await, PushOutcome::Refused);
         assert!(requests(&seen).is_empty(), "never sent");
         let snap = status::snapshot();
-        assert_eq!(snap.history_detail_refused, [HistoryRefusal { kind: "detail".into(), id: id.clone(), reason: "too_large".into() }]);
+        assert_eq!(snap.history_detail_refused, [HistoryRefusal { kind: "detail".into(), id: id.clone(), reason: "too_large".into(), ..Default::default() }]);
         assert!(snap.history.is_none(), "no attempt to count");
 
         // Over the 1,200,000-byte budget but under the service's limit: sent,
@@ -36149,7 +37543,7 @@ mod sync_contract_tests {
         let snap = status::snapshot();
         assert_eq!(
             snap.history_detail_refused,
-            [HistoryRefusal { kind: "detail".into(), id: detail.run_id.clone(), reason: "too_large".into() }]
+            [HistoryRefusal { kind: "detail".into(), id: detail.run_id.clone(), reason: "too_large".into(), ..Default::default() }]
         );
         assert_eq!(snap.history.unwrap().count, 3, "the metadata's record stands");
         let text = log.text();
@@ -36169,7 +37563,7 @@ mod sync_contract_tests {
     #[test]
     fn refused_runs_stay_in_memory_and_never_reach_settings_json() {
         reset(true, false);
-        let refusal = |kind: &str, id: &str| HistoryRefusal { kind: kind.into(), id: id.into(), reason: "invalid_value".into() };
+        let refusal = |kind: &str, id: &str| HistoryRefusal { kind: kind.into(), id: id.into(), reason: "invalid_value".into(), ..Default::default() };
         crate::sync::record_history_refusals(
             &[],
             vec![refusal("run", "refused-run-id"), refusal("detail", "refused-detail-id")],
@@ -36248,7 +37642,7 @@ mod sync_contract_tests {
     impl crate::sync::LocalRunDetails for LocalRuns {
         fn detail(&self, run_id: &str) -> Option<crate::sync::TrimmedDetail> {
             self.0.iter().any(|id| id == run_id).then(|| {
-                crate::sync::enforce_detail_budget(SyncRunDetail { run_id: run_id.into(), stages: Vec::new() })
+                crate::sync::enforce_detail_budget(SyncRunDetail { run_id: run_id.into(), stages: Vec::new(), withheld: 0 })
             })
         }
         fn newest_terminal(&self, n: usize) -> Vec<String> {
@@ -36434,7 +37828,7 @@ mod sync_contract_tests {
         let snap = status::snapshot();
         assert_eq!(
             snap.history_detail_refused,
-            [HistoryRefusal { kind: "detail".into(), id: id.clone(), reason: "unknown_run".into() }],
+            [HistoryRefusal { kind: "detail".into(), id: id.clone(), reason: "unknown_run".into(), ..Default::default() }],
             "listed, to read as waiting for its run"
         );
         assert!(snap.details_refused_for_good().is_empty(), "transient: never in the don't-retry set");
@@ -36516,6 +37910,7 @@ mod sync_contract_tests {
             kind: kind.into(),
             id: run_id(n),
             reason: reason.into(),
+            ..Default::default()
         };
         for n in 0..crate::sync::MAX_PUSH {
             // At the cap each new run is refused, then its detail: one entry in each list.
@@ -36540,8 +37935,8 @@ mod sync_contract_tests {
         crate::sync::record_history_refusals(
             &[],
             vec![
-                HistoryRefusal { kind: "run".into(), id: run_id(1), reason: "run_cap".into() },
-                HistoryRefusal { kind: "detail".into(), id: run_id(2), reason: "too_large".into() },
+                HistoryRefusal { kind: "run".into(), id: run_id(1), reason: "run_cap".into(), ..Default::default() },
+                HistoryRefusal { kind: "detail".into(), id: run_id(2), reason: "too_large".into(), ..Default::default() },
             ],
             Some(10_000),
         );
@@ -36662,6 +38057,7 @@ mod sync_contract_tests {
                     diff: sample_option(rng, large),
                 })
                 .collect(),
+            withheld: 0,
         }
     }
 
@@ -36737,7 +38133,7 @@ mod sync_contract_tests {
             ("never", stages_of(12, 4_000, 4_000, 4_000, 104_000)),
         ];
         for (case, stages) in cases {
-            let detail = SyncRunDetail { run_id: run_id(1), stages };
+            let detail = SyncRunDetail { run_id: run_id(1), stages, withheld: 0 };
             assert!(detail_json_len(&detail) > budget, "{case}");
             let size = assert_trims_as_before(&detail, budget, case);
             let trimmed = crate::sync::enforce_detail_budget(detail.clone());
@@ -36770,7 +38166,7 @@ mod sync_contract_tests {
         // stages' errors alone are still over the budget. It takes about
         // 0.17 s in a debug build; 3 s leaves room for a loaded CI runner
         // (#1642) and is still far under the old trim's 140 to 190 s.
-        let detail = SyncRunDetail { run_id: run_id(1), stages: stages_of(800, 1_050, 1_000, 1_000, 1_600) };
+        let detail = SyncRunDetail { run_id: run_id(1), stages: stages_of(800, 1_050, 1_000, 1_000, 1_600), withheld: 0 };
         assert!(detail_json_len(&detail) > 3_500_000);
         let start = std::time::Instant::now();
         let detail = crate::sync::enforce_detail_budget(detail);
@@ -36862,6 +38258,481 @@ mod sync_contract_tests {
         let mirror = crate::commands::pull_history(&client, &db, Some(true)).await.unwrap();
         assert_eq!(mirror.len(), 13);
         assert_eq!(requests(&seen).len(), 3 + 10 + 1);
+    }
+
+    // ── Credentials withheld from an uploaded run (#1818) ─────────────────
+
+    /// A made-up GitHub token, in pieces here so no scanner takes this file
+    /// for a leak.
+    fn sample_token(tail: &str) -> String {
+        ["gh", "p_", "DKRYfmt07ELSZgnu18FMTahov29GNU", tail].concat()
+    }
+
+    /// A made-up private key of `lines` lines, each followed by `brk`.
+    fn sample_key(lines: usize, brk: &str) -> String {
+        let body = "MIIDKRYfmt07ELSZgnu18FMTahov29GNUbipw3AMIIDKRYfmt07ELSZgnu18FMTa";
+        let (begin, end) = (["-----BEGIN PRIV", "ATE KEY-----"].concat(), ["-----END PRIV", "ATE KEY-----"].concat());
+        format!("{begin}{brk}{}{end}", format!("{body}{brk}").repeat(lines))
+    }
+
+    /// What Settings › Account › Sync says was withheld: each run, how many.
+    fn withheld() -> Vec<(String, u32)> {
+        status::snapshot().history_withheld.into_iter().map(|w| (w.id, w.count)).collect()
+    }
+
+    /// What was withheld from an upload that held these made-up passwords.
+    fn made_up_seen(values: std::ops::Range<u64>) -> crate::withhold::Seen {
+        let mut w = crate::withhold::Withholder::new(&[]);
+        for n in values {
+            w.text(&format!("DB_PASSWORD=correct-battery-{n}"));
+        }
+        w.into_seen()
+    }
+
+    /// A run on this Mac whose brief is `task`, as the runs list keeps it and
+    /// as it goes to the sync service.
+    fn run_with_task(task: &str) -> (crate::db::Db, crate::db::RunRow, SyncRun, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&dir.path().join("octopush.db")).unwrap();
+        db.insert_project("sample-project", "Sample project", "/tmp/sample-project").unwrap();
+        db.insert_workspace("sample-ws", "sample-project", "ws", "", "main", None, "", None).unwrap();
+        db.seed_builtin_pipelines().unwrap();
+        let pipeline = db.list_pipelines().unwrap()[0].id.clone();
+        let id = db.create_run("sample-ws", &pipeline, task, None, None, &[]).unwrap();
+        db.set_run_status(&id, "completed", true).unwrap();
+        let run = db.get_run(&id).unwrap().unwrap();
+        let payload = crate::sync::build_run_payload(&db, &run, THIS_MAC);
+        (db, run, payload, dir)
+    }
+
+    #[tokio::test]
+    async fn a_runs_brief_is_uploaded_without_its_credentials_and_the_run_here_keeps_them() {
+        reset(true, false);
+        let (token_in_brief, key) = (sample_token("bipw3A"), sample_key(20, "\n"));
+        // One saved in Octopush, which no rule would know.
+        let saved = "plain-words-only-key";
+        let brief = format!(
+            "Call the sample API.\nUse {token_in_brief} and {saved}.\nSAMPLE_PASSWORD=dk7Rf-mt07E\n{key}\nKeep `retry_token: String` as it is."
+        );
+        let (db, run, payload, dir) = run_with_task(&brief);
+        test_settings_path::set(Some(dir.path().join("settings.json")));
+        crate::settings::update_settings(|s| {
+            s.provider_keys.insert("sample".into(), saved.into());
+        })
+        .unwrap();
+        let (base, seen) = scripted(vec![(200, r#"{"ok":true,"count":1,"refused":[]}"#.into())]).await;
+        test_net::set(Some(base), token());
+
+        let figures = |run: &serde_json::Value| {
+            let mut run = run.clone();
+            run["task"] = serde_json::Value::Null;
+            run
+        };
+        let built = figures(&serde_json::to_value(&payload).unwrap());
+        let out = crate::sync::push_runs(&reqwest::Client::new(), vec![payload]).await;
+        assert_eq!(out, PushOutcome::Sent);
+        let body = &requests(&seen)[0].body;
+        for secret in [&token_in_brief[4..], saved, "dk7Rf-mt07E", "MIIDKRYfmt07"] {
+            assert!(!body.contains(secret), "{secret} left this Mac");
+        }
+        let sent = &serde_json::from_str::<serde_json::Value>(body).unwrap()["runs"][0];
+        assert_eq!(
+            sent["task"],
+            "Call the sample API.\nUse [redacted] and [redacted].\nSAMPLE_PASSWORD=[redacted]\n[redacted]\nKeep `retry_token: String` as it is."
+        );
+        assert_eq!(figures(sent), built, "the rest of the run is as it was");
+        assert_eq!(withheld(), [(run.id.clone(), 4)]);
+        // This Mac's own copy is as it was.
+        assert_eq!(db.get_run(&run.id).unwrap().unwrap().task, brief);
+        test_settings_path::set(None);
+    }
+
+    /// Takes every event and says nothing.
+    struct QuietSink;
+    impl crate::orchestrator::events::EventSink for QuietSink {
+        fn emit(&self, _event: &str, _payload: serde_json::Value) {}
+    }
+
+    #[tokio::test]
+    async fn a_run_that_ends_is_uploaded_without_what_is_saved_in_octopush() {
+        // Three no rule would know: in the settings, and in the Keychain for
+        // an MCP server and for Epiku.
+        reset(true, false);
+        let (in_settings, of_a_server, of_epiku) = ("plain-words-only-key", "words-for-a-server", "words-for-epiku-alone");
+        let task = format!("Use {in_settings}, {of_a_server} and {of_epiku}.");
+        let (db, run, _, dir) = run_with_task(&task);
+        let stage = db.list_run_stages(&run.id).unwrap().remove(0);
+        db.append_stage_log(&run.id, &stage.id, &serde_json::json!({ "kind": "text", "text": task }).to_string()).unwrap();
+        test_settings_path::set(Some(dir.path().join("settings.json")));
+        crate::settings::update_settings(|s| {
+            s.provider_keys.insert("sample".into(), in_settings.into());
+            s.epiku = Some(crate::issue_tracker::epiku::EpikuConfig {
+                base_url: "https://epiku.example.com".into(),
+                project: "sample-project".into(),
+            });
+        })
+        .unwrap();
+        let server = serde_json::from_value(serde_json::json!({ "command": "sample", "secret_env": ["SAMPLE_VALUE"] })).unwrap();
+        let store = |items: &[(&str, &str)]| Arc::new(crate::mcp::secrets::MemoryStore::with(items));
+        crate::sync::test_keychain::set(Some((
+            std::collections::HashMap::from([("sample".to_string(), server)]),
+            store(&[("sample/SAMPLE_VALUE", of_a_server)]),
+            store(&[("https://epiku.example.com", of_epiku)]),
+        )));
+        let ok = || (200, r#"{"ok":true,"refused":[]}"#.to_string());
+        let (base, seen) = scripted(vec![ok(), ok()]).await;
+        test_net::set(Some(base), token());
+
+        let id = run.id.clone();
+        let orch = crate::orchestrator::Orchestrator::new(Arc::new(parking_lot::Mutex::new(db)), Arc::new(QuietSink));
+        orch.upload_ended_run(&id).expect("something to send").await.unwrap();
+        let sent = requests(&seen);
+        assert_eq!(sent.iter().map(Seen::path).collect::<Vec<_>>(), ["/api/sync-runs", "/api/sync-run-detail"]);
+        for request in &sent {
+            assert!(request.body.contains("Use [redacted], [redacted] and [redacted]."), "{}", request.body);
+        }
+        assert_eq!(withheld(), [(id, 3)]);
+        // A run this Mac doesn't have sends nothing.
+        assert!(orch.upload_ended_run("no-such-run").is_none());
+        crate::sync::test_keychain::set(None);
+        test_settings_path::set(None);
+    }
+
+    #[test]
+    fn what_the_keychain_keeps_is_known_whole_and_without_its_scheme() {
+        use crate::mcp::secrets::MemoryStore;
+        let of = |env: &[&str]| -> crate::mcp::McpServerConfig {
+            serde_json::from_value(serde_json::json!({ "command": "sample", "secret_env": env })).unwrap()
+        };
+        let hook = format!("https://hooks.build.test/services/{}", "q9x4Zr7k2Vn8mB5t");
+        // Settings someone keeps there too: other text says the same.
+        let plain = ["Authorization", "/work/sample/config", "~/sample/config.json", "https://api.build.test/v1", "https://build.test/?page=orders"];
+        let kept = [(" Bearer words-for-a-server "), ("eleven-char"), &hook, "https://crew:words@build.test/v1"];
+        let values: Vec<(String, &str)> =
+            kept.into_iter().chain(plain).enumerate().map(|(n, value)| (format!("sample/V{n}"), value)).collect();
+        let names: Vec<&str> = values.iter().map(|(account, _)| &account["sample/".len()..]).chain(["GONE"]).collect();
+        let servers = std::collections::HashMap::from([("sample".to_string(), of(&names))]);
+        let mcp = MemoryStore::with(&values.iter().map(|(account, value)| (account.as_str(), *value)).collect::<Vec<_>>());
+        let known = crate::secret_scan::known_secrets_in_keychain(&AppSettings::default(), &servers, &mcp, &MemoryStore::default());
+        let mut w = crate::withhold::Withholder::new(&known);
+        assert_eq!(
+            w.text(&format!("Bearer words-for-a-server; words-for-a-server; eleven-char; {hook}; https://crew:words@build.test/v1")),
+            "[redacted]; [redacted]; eleven-char; [redacted]; [redacted]"
+        );
+        let ordinary = plain.join(", a ");
+        assert_eq!(w.text(&ordinary), ordinary);
+    }
+
+    #[tokio::test]
+    async fn every_name_that_travels_with_a_run_is_read_too() {
+        // Its workspace, this Mac, each stage's role and model: with the
+        // figures, and the last two again in the detail.
+        reset(true, false);
+        let secret = sample_token("bipw3A");
+        let named = format!("sample {secret}");
+        let mut runs = Vec::new();
+        for n in 0..4 {
+            let mut run = run_of_size(&run_id(n), 2_000);
+            run.stages = vec![crate::sync::sync_stage_of(&stage_row(0.25)); 2];
+            match n {
+                0 => run.workspace_name = Some(named.clone()),
+                1 => run.machine_name = Some(named.clone()),
+                2 => run.stages[1].role = named.clone(),
+                _ => run.stages[1].model = Some(named.clone()),
+            }
+            runs.push(run);
+        }
+        let (base, seen) = scripted(vec![(200, r#"{"ok":true,"count":4,"refused":[]}"#.into())]).await;
+        test_net::set(Some(base), token());
+        assert_eq!(crate::sync::push_runs_report(&reqwest::Client::new(), runs).await.stored, 4);
+        let sent = &serde_json::from_str::<serde_json::Value>(&requests(&seen)[0].body).unwrap()["runs"];
+        assert_eq!(sent[0]["workspace_name"], "sample [redacted]");
+        assert_eq!(sent[1]["machine_name"], "sample [redacted]");
+        assert_eq!(sent[2]["stages"][1]["role"], "sample [redacted]");
+        assert_eq!(sent[3]["stages"][1]["model"], "sample [redacted]");
+        assert_eq!(sent[2]["stages"][0]["role"], "plan");
+        assert_eq!(sent[3]["stages"][0]["model"], "claude-sonnet-4-5");
+        assert_eq!(withheld(), (0..4).map(|n| (run_id(n), 1)).collect::<Vec<_>>());
+
+        let mut row = stage_row(0.25);
+        (row.role, row.agent_model) = (named.clone(), named);
+        let detail = crate::sync::build_run_detail(run_id(1), &[row], |_| Vec::new(), &[]);
+        assert_eq!(detail.stages[0].role, "sample [redacted]");
+        assert_eq!(detail.stages[0].model.as_deref(), Some("sample [redacted]"));
+        assert_eq!(detail.withheld, 1);
+    }
+
+    #[tokio::test]
+    async fn a_brief_is_withheld_before_it_is_cut() {
+        // 287 KB of tokens, then 300 KB of words: cut to the size of a run
+        // first, it would end inside a token, in a piece no rule knows.
+        reset(true, false);
+        let secret = sample_token("bipw3A");
+        let brief = format!("{secret}\n").repeat(7_000) + &"word\n".repeat(60_000);
+        let (_db, _run, payload, _dir) = run_with_task(&brief);
+        let (base, seen) = scripted(vec![(200, r#"{"ok":true,"count":1,"refused":[]}"#.into())]).await;
+        test_net::set(Some(base), token());
+        crate::sync::push_runs(&reqwest::Client::new(), vec![payload]).await;
+        let body = &requests(&seen)[0].body;
+        let task = serde_json::from_str::<serde_json::Value>(body).unwrap()["runs"][0]["task"].as_str().unwrap().to_string();
+        assert!(task.ends_with("… (truncated)") && task.contains("[redacted]\nword\n"), "{}", task.len());
+        assert!(!body.contains(&secret[..8]), "a piece of a token left this Mac");
+    }
+
+    #[tokio::test]
+    async fn a_credential_in_a_runs_brief_and_in_its_detail_counts_once() {
+        reset(true, false);
+        let (in_both, in_detail) = (sample_token("bipw3A"), sample_token("Zq81Lw"));
+        let (db, run, payload, _dir) = run_with_task(&format!("Use {in_both}."));
+        let stage = db.list_run_stages(&run.id).unwrap().remove(0);
+        // The journal also cut one short: the same one.
+        let entry = serde_json::json!({ "kind": "text", "text": format!("Used {in_both}, then {in_detail}."), "hint": format!("curl {}", &in_both[..30]) });
+        let detail = || crate::sync::build_run_detail(run.id.clone(), std::slice::from_ref(&stage), |_| vec![entry.to_string()], &[]);
+        let stored = || (200, r#"{"ok":true,"refused":[]}"#.to_string());
+        let refused = serde_json::json!({ "ok": true, "count": 0, "refused": [{ "id": run.id, "reason": "run_cap" }] });
+        let (base, _seen) = scripted(vec![(200, refused.to_string()), stored(), stored(), stored(), stored()]).await;
+        test_net::set(Some(base), token());
+        let client = reqwest::Client::new();
+
+        // A run the service refused wasn't uploaded without anything.
+        crate::sync::push_runs(&client, vec![payload.clone()]).await;
+        assert!(withheld().is_empty());
+        crate::sync::push_runs(&client, vec![payload.clone()]).await;
+        assert_eq!(withheld(), [(run.id.clone(), 1)]);
+        assert_eq!(crate::sync::push_run_detail(&client, detail()).await, PushOutcome::Sent);
+        assert_eq!(withheld(), [(run.id.clone(), 2)], "not 3");
+        // The launch backfill sends the run again: the same, counted once.
+        crate::sync::push_runs(&client, vec![payload.clone()]).await;
+        assert_eq!(withheld(), [(run.id.clone(), 2)]);
+        // Each upload replaces what it said itself, and only that.
+        let clean = SyncRun { task: "sample task".into(), ..payload };
+        crate::sync::push_runs(&client, vec![clean]).await;
+        assert_eq!(withheld(), [(run.id, 2)], "its detail still held both");
+    }
+
+    #[tokio::test]
+    async fn a_runs_detail_is_uploaded_without_its_credentials_and_the_run_here_keeps_them() {
+        reset(true, false);
+        let dir = tempfile::tempdir().unwrap();
+        let (db, newest, _) = db_with_runs(&dir, 1);
+        let id = &newest[0];
+        // A credential saved in Octopush, which no rule would know.
+        test_settings_path::set(Some(dir.path().join("settings.json")));
+        let saved = "plain-words-only-key";
+        crate::settings::update_settings(|s| {
+            s.provider_keys.insert("sample".into(), saved.into());
+        })
+        .unwrap();
+        let session = token();
+        let (token, key) = (sample_token("bipw3A"), sample_key(20, "\n"));
+        // Code that only names a variable like a credential: a diff keeps it.
+        let script = "diff --git a/run.sh b/run.sh\n--- a/run.sh\n+++ b/run.sh\n@@ -0,0 +1 @@\n+DB_PASSWORD=words-in-a-script\n";
+        let stage = {
+            let db = db.lock();
+            let stage = db.list_run_stages(id).unwrap().remove(0);
+            let entry = serde_json::json!({ "kind": "text", "text": format!("It printed {token}.") });
+            db.append_stage_log(id, &stage.id, &entry.to_string()).unwrap();
+            let entry = serde_json::json!({ "kind": "tool_result", "ok": true, "detail": format!("key: {saved}") });
+            db.append_stage_log(id, &stage.id, &entry.to_string()).unwrap();
+            let artifact = serde_json::json!({
+                "kind": "plan", "refsWorktree": false,
+                "text": format!("In JSON: \"{}\"", sample_key(20, "\\u000a")),
+            });
+            db.set_run_stage_artifact(&stage.id, &artifact.to_string()).unwrap();
+            let added = key.replace('\n', "\n+");
+            let diff = format!(
+                "diff --git a/k.txt b/k.txt\n--- a/k.txt\n+++ b/k.txt\n@@ -0,0 +1,23 @@\n+{added}\n+const T = \"{token}\";\n{script}"
+            );
+            db.set_stage_diff_snapshot(&stage.id, &diff).unwrap();
+            db.list_run_stages(id).unwrap().remove(0)
+        };
+        let journal = db.lock().list_stage_log(&stage.id).unwrap();
+
+        let run = serde_json::json!({
+            "run_id": id, "machine_id": THIS_MAC, "status": "completed",
+            "created_at": "2026-11-01T12:00:00+00:00", "has_detail": false,
+        });
+        let pull = serde_json::json!({ "runs": [run] }).to_string();
+        let (base, seen) = scripted(vec![(200, pull), (200, r#"{"ok":true,"refused":[]}"#.into())]).await;
+        test_net::set(Some(base), session);
+        crate::commands::pull_history(&reqwest::Client::new(), &db, Some(true)).await.unwrap();
+
+        assert_eq!(requests(&seen).len(), 2);
+        let body = &requests(&seen)[1].body;
+        for secret in [&token[4..], saved, "MIIDKRYfmt07"] {
+            assert!(!body.contains(secret), "{secret} left this Mac");
+        }
+        let data = &serde_json::from_str::<serde_json::Value>(body).unwrap()["data"];
+        let sent = &data["stages"][0];
+        assert_eq!(sent["journal"][0]["text"], "It printed [redacted].");
+        assert_eq!(sent["journal"][1]["detail"], "key: [redacted]");
+        assert_eq!(sent["artifact"], "[redacted]");
+        let diff = sent["diff"].as_str().unwrap();
+        assert!(diff.ends_with(&format!("+1,23 @@\n[redacted]\n+const T = \"[redacted]\";\n{script}")), "{diff}");
+        // The token (in the journal and the diff), the saved key, and the key
+        // written two ways: as lines, and in a JSON string.
+        assert_eq!(data["withheld"], 4);
+        assert_eq!(withheld(), [(id.clone(), 4)], "Settings › Account › Sync says so");
+
+        // This Mac's own copy is as it was.
+        assert_eq!(db.lock().list_stage_log(&stage.id).unwrap(), journal);
+        let kept = db.lock().list_run_stages(id).unwrap().remove(0);
+        assert_eq!((kept.artifact, kept.diff_snapshot), (stage.artifact, stage.diff_snapshot));
+        test_settings_path::set(None);
+    }
+
+    #[test]
+    fn a_text_is_withheld_before_it_is_cut() {
+        // A cut keeps the first three quarters of its budget and the last
+        // one: a token across each edge would leave a piece no rule knows.
+        let token = sample_token("bipw3A");
+        let mut w = crate::withhold::Withholder::new(&[]);
+        for (budget, field) in [(16_000, "artifact"), (96_000, "diff"), (6_000, "journal"), (2_000, "error")] {
+            let head = budget * 3 / 4;
+            let line = |n: usize| "x\n".repeat(n / 2);
+            let long = format!("{}{token}\n{}{token}\n{}", line(head - 20), line(2 * budget), line(budget - head - 20));
+            let mut row = stage_row(0.0);
+            let mut log = Vec::new();
+            match field {
+                "artifact" => row.artifact = Some(serde_json::json!({ "kind": "plan", "text": long, "refsWorktree": false }).to_string()),
+                "diff" => row.diff_snapshot = Some(long.clone()),
+                "error" => row.error = Some(long.clone()),
+                _ => log.push(serde_json::json!({ "kind": "text", "text": long }).to_string()),
+            }
+            let sent = serde_json::to_string(&crate::sync::build_stage_detail(&row, log, &mut w)).unwrap();
+            assert!(sent.contains("truncated for sync"), "{field}");
+            assert!(!sent.contains(&token[..8]) && !sent.contains(&token[32..]), "{field} keeps a piece");
+        }
+        assert_eq!(w.count(), 1);
+
+        // An error quotes a command its notice already cut.
+        let mut row = stage_row(0.0);
+        row.error = Some(format!("timed out — Bash `curl -u {}…` gave no result for 11 minutes", &token[..24]));
+        let sent = crate::sync::build_stage_detail(&row, Vec::new(), &mut w);
+        assert_eq!(sent.error.as_deref(), Some("timed out — Bash `curl -u [redacted]…` gave no result for 11 minutes"));
+        assert_eq!(w.count(), 1, "the same token");
+    }
+
+    #[test]
+    fn a_withheld_detail_keeps_the_figures_and_the_budget() {
+        // 16 stages whose diffs are nothing but keys and code: over the
+        // budget before, within it after, and the size it carries is its own.
+        let code = "+  let total = items.iter().map(|i| i.price).sum::<f64>();\n".repeat(2_000);
+        let stages: Vec<_> = (0..16)
+            .map(|p| {
+                let mut row = stage_row(0.25);
+                row.position = p;
+                row.diff_snapshot = Some(format!("+{}\n{code}", sample_key(20, "\n+")));
+                row
+            })
+            .collect();
+        let detail = crate::sync::build_run_detail(run_id(1), &stages, |_| Vec::new(), &[]);
+        assert_eq!(detail.withheld, 1);
+        assert!(detail.bytes() <= 1_200_000 && detail.bytes() == detail_json_len(&detail), "{}", detail.bytes());
+        let sent = serde_json::to_value(&*detail).unwrap();
+        for stage in sent["stages"].as_array().unwrap() {
+            assert_eq!(stage["cost_usd"], 0.25);
+        }
+        assert!(!sent.to_string().contains("MIIDKRYfmt07"));
+        // Nothing withheld: the detail is written as before the field.
+        let clean = crate::sync::build_run_detail(run_id(1), &[stage_row(0.25)], |_| Vec::new(), &[]);
+        let written = serde_json::to_value(&*clean).unwrap();
+        assert_eq!(written.as_object().unwrap().keys().collect::<Vec<_>>(), ["run_id", "stages"]);
+    }
+
+    #[tokio::test]
+    async fn a_detail_refused_for_a_credential_is_listed_with_its_rule_and_stage_and_goes_once_withheld() {
+        reset(true, false);
+        let (log, _guard) = LogCapture::start();
+        let client = reqwest::Client::new();
+        let id = fixture_id(1);
+        let pull = full(vec![pulled(&id, THIS_MAC, Some(false))]);
+        let local = LocalRuns(vec![id.clone()]);
+        let (base, seen) = scripted(vec![
+            (200, fixture("sync-run-detail.push.secret.response.json")),
+            (200, r#"{"ok":true,"refused":[]}"#.into()),
+        ])
+        .await;
+        test_net::set(Some(base), token());
+
+        crate::sync::heal_run_details(&client, &pull, &local).await;
+        let refusal = HistoryRefusal {
+            kind: "detail".into(),
+            id: id.clone(),
+            reason: "secret_in_detail".into(),
+            rule: Some("github-token".into()),
+            stage: Some(1),
+        };
+        assert_eq!(status::snapshot().history_detail_refused, [refusal]);
+        assert!(status::snapshot().history.is_none(), "not a failed sync");
+        let said = log.text();
+        assert!(said.contains(&format!("the detail of run {id}: secret_in_detail (github-token, stages[1])")), "{said}");
+        // Not again in this session, where it would be the same.
+        crate::sync::heal_run_details(&client, &pull, &local).await;
+        assert_eq!(requests(&seen).len(), 1);
+        // The next launch, with an app that withholds it: sent and stored.
+        status::forget(SyncKind::History);
+        crate::sync::heal_run_details(&client, &pull, &local).await;
+        assert_eq!(detail_pushes(&seen), [id.clone(), id]);
+        assert!(status::snapshot().history_detail_refused.is_empty());
+    }
+
+    #[test]
+    fn a_refusal_gives_way_to_the_next_one_and_a_count_alone_is_something_to_say() {
+        reset(true, false);
+        let refused = |reason: &str, rule: Option<&str>, stage| HistoryRefusal {
+            kind: "detail".into(),
+            id: "a".into(),
+            reason: reason.into(),
+            rule: rule.map(str::to_string),
+            stage,
+        };
+        for refusal in [
+            refused("secret_in_detail", Some("github-token"), Some(1)),
+            refused("secret_in_detail", Some("private-key"), Some(3)),
+            refused("too_large", None, None),
+        ] {
+            crate::sync::record_history_refusals(&[], vec![refusal.clone()], None);
+            assert_eq!(status::snapshot().history_detail_refused, [refusal]);
+        }
+
+        status::forget(SyncKind::History);
+        assert!(status::snapshot().is_empty());
+        crate::sync::record_withheld("a", crate::sync::Upload::Run, made_up_seen(0..1));
+        let status = status::snapshot();
+        assert!(!status.is_empty());
+        assert!(status.for_disk().is_empty(), "and it isn't kept on disk");
+    }
+
+    #[test]
+    fn how_many_were_withheld_stays_in_memory_and_goes_with_the_toggle() {
+        reset(true, false);
+        use crate::sync::Upload;
+        let record = |id: &str, upload, values| crate::sync::record_withheld(id, upload, made_up_seen(values));
+        record("a", Upload::Detail, 0..2);
+        record("b", Upload::Run, 0..1);
+        record("a", Upload::Detail, 0..3);
+        record("c", Upload::Run, 0..0);
+        assert_eq!(withheld(), [("b".to_string(), 1), ("a".to_string(), 3)]);
+        // The frontend gets the count, never which.
+        let json = serde_json::to_value(status::snapshot()).unwrap();
+        assert_eq!(json["historyWithheld"][1], serde_json::json!({ "id": "a", "count": 3 }));
+        let mut s = AppSettings::default();
+        s.set_sync_opted_in_by(SyncKind::History, true, "user_1");
+        crate::sync::merge_status_into(&mut s);
+        assert!(!serde_json::to_string(&s).unwrap().contains("historyWithheld"));
+        // Sent again with nothing to withhold: off the list.
+        record("a", Upload::Detail, 0..0);
+        assert_eq!(withheld(), [("b".to_string(), 1)]);
+        for i in 0..crate::sync::MAX_PUSH + 20 {
+            record(&format!("r{i}"), Upload::Run, 0..1);
+        }
+        assert_eq!(status::snapshot().history_withheld.len(), crate::sync::MAX_PUSH);
+        status::forget(SyncKind::History);
+        assert!(status::snapshot().is_empty());
+        reset(false, false);
+        record("a", Upload::Run, 0..2);
+        assert!(status::snapshot().is_empty(), "nothing is kept with sync off");
     }
 
     // ── What the account holds: GET /api/sync-summary (#1633) ────────────
@@ -37519,7 +39390,7 @@ mod sync_contract_tests {
         assert_eq!(crate::sync::fetch_sync_summary(&client).await, None);
         assert_eq!(test_net::token_reads(), 0, "the opt-in gate comes before the keychain read");
         // Every other call is gated before it the same way.
-        let detail = crate::sync::enforce_detail_budget(SyncRunDetail { run_id: run_id(1), stages: Vec::new() });
+        let detail = crate::sync::enforce_detail_budget(SyncRunDetail { run_id: run_id(1), stages: Vec::new(), withheld: 0 });
         assert_eq!(crate::sync::push_runs(&client, vec![run_of_size(&run_id(1), 2_000)]).await, PushOutcome::Disabled);
         assert_eq!(crate::sync::push_run_detail(&client, detail).await, PushOutcome::Disabled);
         assert!(crate::sync::pull_runs(&client, true).await.is_err());
@@ -37544,7 +39415,7 @@ mod sync_contract_tests {
         let (log, _guard) = LogCapture::start();
         let (base, seen) = scripted(stored_answers(1)).await;
         test_net::set(Some(base), token());
-        let detail = crate::sync::TrimmedDetail::unmeasured(SyncRunDetail { run_id: run_id(1), stages: Vec::new() });
+        let detail = crate::sync::TrimmedDetail::unmeasured(SyncRunDetail { run_id: run_id(1), stages: Vec::new(), withheld: 0 });
         assert_eq!(detail.bytes(), usize::MAX);
         let outcome = crate::sync::push_run_detail(&reqwest::Client::new(), detail).await;
         assert_eq!(outcome, PushOutcome::Refused);
@@ -37553,7 +39424,7 @@ mod sync_contract_tests {
         let snap = status::snapshot();
         assert_eq!(
             snap.history_detail_refused,
-            [HistoryRefusal { kind: "detail".into(), id: run_id(1), reason: "too_large".into() }],
+            [HistoryRefusal { kind: "detail".into(), id: run_id(1), reason: "too_large".into(), ..Default::default() }],
             "the outcome a detail over the limit has"
         );
         assert!(snap.history.is_none(), "no attempt recorded");
@@ -39689,7 +41560,7 @@ mod project_instructions_tests {
         // The director's prompt is then exactly its base and the
         // untrusted-output note (#1147).
         assert_eq!(
-            director_system_prompt(Some("Base.".into()), "/repo", &got.section, None),
+            director_system_prompt(Some("Base.".into()), "/repo", false, &got.section, None),
             format!("Base.{}", crate::chat_history::UNTRUSTED_OUTPUT_NOTE)
         );
     }
@@ -39758,11 +41629,11 @@ mod project_instructions_tests {
         let ws = TempDir::new().unwrap();
         write(&ws.path().join("CLAUDE.md"), "Never write italics.");
         let got = load(ws.path(), None);
-        let p = director_system_prompt(None, "/repo", &got.section, Some("\n\nAUTO DOCTRINE"));
+        let p = director_system_prompt(None, "/repo", false, &got.section, Some("\n\nAUTO DOCTRINE"));
         let at = positions(&p, &["helpful coding assistant", "# Project instructions", "Never write italics.", "AUTO DOCTRINE", "[untrusted output from"]);
         assert!(at.windows(2).all(|w| w[0] < w[1]), "{p}");
         // A request's own prompt is followed by them too.
-        let own = director_system_prompt(Some("Custom.".into()), "/repo", &got.section, None);
+        let own = director_system_prompt(Some("Custom.".into()), "/repo", false, &got.section, None);
         assert!(own.starts_with("Custom.") && own.contains("Never write italics."), "{own}");
     }
 }

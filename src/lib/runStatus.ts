@@ -5,6 +5,7 @@ import {
   isDeferredToolHalt,
   isGatewayKeyRefused,
   isModelRuleRefused,
+  isRepoHooksOn,
   isSignInExpired,
   isSkillPromptFailed,
 } from "./stageHalt";
@@ -138,6 +139,8 @@ export function isTransientHalt(error: string | null): boolean {
   // Nor is a model's rule (Opus 5.6's retention, Sonnet 5.6's thinking): it
   // refuses again until the setting or the stage's model changes.
   if (isModelRuleRefused(error)) return false;
+  // Nor are repo hooks you weren't asked about: they wait for "Run with these".
+  if (isRepoHooksOn(error)) return false;
   // A Claude plan limit is the clearest wait-and-resume there is.
   if (isPlanLimitHalt(error)) return true;
   const e = error.toLowerCase();

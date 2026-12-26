@@ -1,4 +1,4 @@
-import type { RepoHooksNotice } from "./ipc";
+import type { HooksOff, RepoHooksNotice } from "./ipc";
 
 /** The launcher's line naming what the repo's own Claude Code config runs,
  *  e.g. "This repo's own Claude Code config runs 2 hooks and 1 MCP server.";
@@ -16,11 +16,22 @@ function commandSettings(notice: RepoHooksNotice): { key: string; runs: string }
   return notice.commandSettings ?? [];
 }
 
+/** The hooks and skill shell commands that run: none of those the user's own
+ *  Claude Code settings turn off (#1822). */
+function runningHooks(notice: RepoHooksNotice): RepoHooksNotice["hooks"] {
+  return notice.hooksOff ? [] : notice.hooks;
+}
+
+function runningShells(notice: RepoHooksNotice): RepoHooksNotice["skillShells"] {
+  return notice.skillShellsOff ? [] : notice.skillShells;
+}
+
 /** "2 hooks and 1 MCP server", or "" when it runs nothing. */
 function runsList(notice: RepoHooksNotice): string {
-  const hooks = notice.hooks.filter((h) => h.kind !== "status_line").length;
-  const status = notice.hooks.length - hooks;
-  const shells = notice.skillShells.length;
+  const running = runningHooks(notice);
+  const hooks = running.filter((h) => h.kind !== "status_line").length;
+  const status = running.length - hooks;
+  const shells = runningShells(notice).length;
   const helpers = commandSettings(notice).filter((s) => s.key !== "env").length;
   const parts = [
     hooks > 0 ? `${hooks} ${hooks === 1 ? "hook" : "hooks"}` : "",
@@ -125,11 +136,19 @@ export const RUN_WITH_THESE_TITLE =
   "Approve this version of the repo's hooks and MCP servers for this project. If they change, Octopush asks again.";
 
 /** "Run with these"'s tooltip for `notice`: what Octopush didn't read, it
- *  can't watch for a change either. */
+ *  can't watch for a change either, and what is off isn't approved. */
 export function runWithTheseTitle(notice: RepoHooksNotice): string {
-  return notice.unread?.length || notice.incomplete
-    ? `${RUN_WITH_THESE_TITLE} It can't tell when something it didn't read changes.`
-    : RUN_WITH_THESE_TITLE;
+  return [
+    RUN_WITH_THESE_TITLE,
+    notice.unread?.length || notice.incomplete ? "It can't tell when something it didn't read changes." : "",
+    notice.hooksOff || notice.skillShellsOff ? "What your Claude Code settings turn off isn't part of it: Octopush asks if that comes back on." : "",
+  ].filter(Boolean).join(" ");
+}
+
+/** The hash "Run with these" approves: what the notice says runs, and
+ *  nothing it says is off (#1822). */
+export function repoHooksApproves(notice: RepoHooksNotice): string {
+  return notice.approves ?? notice.hash;
 }
 
 /** What each command setting does, in plain words (`repo_hooks::COMMAND_SETTINGS`). */
@@ -154,14 +173,62 @@ const COMMAND_SETTING_WORDS: Record<string, string> = {
  *  leads outside this worktree". */
 export function repoHooksItems(notice: RepoHooksNotice): string[] {
   return [
-    ...notice.hooks.map((h) => `${h.event}${h.matcher ? ` ${h.matcher}` : ""} · ${h.runs}`),
+    ...runningHooks(notice).map(hookItem),
     ...notice.servers.map((s) => `MCP ${s.name} · ${s.runs}`),
-    ...notice.skillShells.map(
-      (s) => `Runs as the skill loads · /${s.skill}${s.from ? ` · read from ${s.from}` : ""} · ${s.command}`,
-    ),
+    ...runningShells(notice).map(shellItem),
     ...commandSettings(notice).map((s) => `${COMMAND_SETTING_WORDS[s.key] ?? s.key} · ${s.runs}`),
     ...(notice.unread ?? []).map((u) => `Claude Code may load ${u.path}, which Octopush didn't read: it ${u.why}`),
-  ].map((row) => row.split("\n").join("; "));
+  ].map(oneLine);
+}
+
+function hookItem(h: RepoHooksNotice["hooks"][number]): string {
+  return `${h.event}${h.matcher ? ` ${h.matcher}` : ""} · ${h.runs}`;
+}
+
+function shellItem(s: RepoHooksNotice["skillShells"][number]): string {
+  return `Runs as the skill loads · /${s.skill}${s.from ? ` · read from ${s.from}` : ""} · ${s.command}`;
+}
+
+function oneLine(row: string): string {
+  return row.split("\n").join("; ");
+}
+
+/** What a run begun on `notice` keeps off (`ipc.startRun`), so the launcher's
+ *  "won't run in this crew" holds to its end; undefined when nothing is. */
+export function repoHooksKeptOff(notice: RepoHooksNotice | null): HooksOff | undefined {
+  return notice?.hooksOff || notice?.skillShellsOff
+    ? { hooks: !!notice.hooksOff, skillShells: !!notice.skillShellsOff }
+    : undefined;
+}
+
+/** The launcher's line over what the user's own Claude Code settings turn off
+ *  (#1822): "Off by your Claude Code settings: these hooks won't run in this
+ *  crew.", or "" when they turn nothing of this repo's off. Only for a run
+ *  that keeps them off itself (`repoHooksKeptOff`). */
+export function repoHooksOffLine(notice: RepoHooksNotice): string {
+  const hooks = notice.hooksOff && notice.hooks.length > 0;
+  const shells = notice.skillShellsOff && notice.skillShells.length > 0;
+  const what = hooks && shells ? "hooks and skill shell commands" : hooks ? "hooks" : shells ? "skill shell commands" : "";
+  return what ? `Off by your Claude Code settings: these ${what} won't run in this crew.` : "";
+}
+
+/** That line's tooltip: the switches that are on, and the file they are in. */
+export function repoHooksOffTitle(notice: RepoHooksNotice): string {
+  const keys = [notice.hooksOff ? "disableAllHooks" : "", notice.skillShellsOff ? "disableSkillShellExecution" : ""].filter(Boolean);
+  return `Your own Claude Code settings (${keys.join(" and ")} in ${notice.offIn ?? "your settings.json"}) turn these off, and from Claude Code 2.1.353 they win over the repo's settings. A run you begin keeps them off to its end, even if you turn them back on meanwhile.`;
+}
+
+/** The heading over the same rows beside "Run with these" outside a crew (a
+ *  Routine's row, Readiness): they aren't part of what it approves. */
+export const REPO_HOOKS_OFF_ROWS_LINE = "Off by your Claude Code settings, so not part of this approval:";
+
+/** The rows of what the user's own settings turn off, as `repoHooksItems`
+ *  writes them. */
+export function repoHooksOffItems(notice: RepoHooksNotice): string[] {
+  return [
+    ...(notice.hooksOff ? notice.hooks.map(hookItem) : []),
+    ...(notice.skillShellsOff ? notice.skillShells.map(shellItem) : []),
+  ].map(oneLine);
 }
 
 /** The heading over the files Claude Code won't load (`notice.wontLoad`),

@@ -133,6 +133,9 @@ export interface ProjectInfo {
    *  a row built before the backend answers) means ungrouped; so does an id
    *  that matches no loaded group. */
   groupId?: string | null;
+  /** "Think it through" made it and it isn't a project yet (#1950): the rail
+   *  labels it, and its Talk offers "Make it a project". Absent: no. */
+  sketch?: boolean;
   /** On the Recent list only (`list_recent_projects`, #1321): the recipe a
    *  workspace of the project keeps, chosen in Octopush and unchanged since.
    *  Absent: none. */
@@ -1077,8 +1080,21 @@ export interface HistoryRefusal {
   id: string;
   /** The service's reason code, an open set: `too_large`, `invalid_value`,
    *  `run_cap`, `unknown_run` (a detail whose run the account doesn't hold
-   *  yet; it goes once the run does), … */
+   *  yet; it goes once the run does), `secret_in_detail`, … */
   reason: string;
+  /** For `secret_in_detail` (octopush-api#71): the rule the detail still
+   *  matched, by the Secret guard's id (`github-token`), and its stage's
+   *  index; absent outside the stages. */
+  rule?: string | null;
+  stage?: number | null;
+}
+
+/** A run uploaded with credentials withheld (#1818), from its brief and names
+ *  or from its detail: its id and how many different ones. The core keeps
+ *  these in memory only. */
+export interface HistoryWithheld {
+  id: string;
+  count: number;
 }
 
 /** The last attempt per kind (`get_sync_status`); `null` = nothing recorded,
@@ -1093,6 +1109,9 @@ export interface SyncStatus {
   /** Run details the service refused, a list of their own (#1624); empty or
    *  absent when none. */
   historyDetailRefused?: HistoryRefusal[];
+  /** Runs uploaded with credentials withheld (#1818); empty or absent when
+   *  none. */
+  historyWithheld?: HistoryWithheld[];
   /** The account's run cap, from the last run push answer that gave one
    *  (octopush-api#49); absent before that. */
   historyRunCap?: number | null;

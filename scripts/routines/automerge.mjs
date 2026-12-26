@@ -63,6 +63,79 @@ export const HUMAN_ONLY = [
 ];
 
 /**
+ * Paths an agent PR may change but this script never merges (#2040): the PM
+ * reviews those itself. By area, which the reason names. `x.rs` stands for the
+ * folder `x/` too. Files too busy to hold whole are in PM_REVIEW_LINES; more
+ * credentials live in auth.rs, settings.rs and entitlement.rs (HUMAN_ONLY).
+ */
+export const PM_REVIEW = {
+  "the ship-nothing barrier": ["src-tauri/src/ship_barrier.rs", "src-tauri/src/ship_guard.rs", "src-tauri/src/orchestrator/read_only.rs", "src-tauri/src/mission.rs"],
+  "the sandbox": ["src-tauri/src/orchestrator/sandbox.rs", "src-tauri/src/orchestrator/boundary.rs"],
+  "the secret guard": ["src-tauri/src/secret_scan.rs", "src-tauri/src/secret_places.rs", "src-tauri/src/findings.rs"],
+  "the Talk guard": ["src-tauri/src/talk_guard.rs", "src-tauri/src/permissions.rs", "src-tauri/src/mcp/trust.rs", "src-tauri/src/name_fold.rs"],
+  "credentials": ["src-tauri/src/mcp/secrets.rs", "src-tauri/src/entitlement_token.rs", "src-tauri/src/connection.rs", "src-tauri/src/issue_tracker/epiku.rs", "src-tauri/src/issue_tracker/jira.rs", "src-tauri/src/tls.rs"],
+  "repo hooks": ["src-tauri/src/repo_hooks.rs", "src-tauri/src/mcp/approval.rs", "src-tauri/src/codex_trust.rs"],
+};
+const pmAreas = (paths) => {
+  const touches = (file) => paths.map((p) => p.toLowerCase()).some((p) => p === file || p.startsWith(file.replace(/\.rs$/, "/")));
+  return Object.keys(PM_REVIEW).filter((area) => PM_REVIEW[area].some(touches));
+};
+
+/** The first and last line (from 0) of `fn name`, which rustfmt closes at its own indentation; null when there is none. */
+const fnSpan = (lines, name) => {
+  const fn = new RegExp(`^ *(pub\\S* )?fn ${name}\\b`);
+  const from = lines.findIndex((l) => fn.test(l));
+  const to = from < 0 ? -1 : lines.indexOf(`${/^ */.exec(lines[from])[0]}}`, from);
+  return to < 0 ? null : [from, to];
+};
+/** How a database is opened and made: these, and whatever `migrate` calls (the backfills). */
+const schemaSpans = (lines) => {
+  const own = ["migrate", "open", "open_without_migrations", "open_raw", "default_path"].map((f) => fnSpan(lines, f));
+  if (!own[0]) return [null];
+  const called = [...lines.slice(...own[0]).join("\n").matchAll(/\bself\.(\w+)\(|\b(add_column_if_missing)\(/g)].map((m) => m[1] ?? m[2]);
+  return [...own, ...[...new Set(called)].map((f) => fnSpan(lines, f)).filter(Boolean)];
+};
+/**
+ * The same, for files where only some lines count: the area, those lines (a
+ * null: a function it looks for is gone), and words that count on any line.
+ */
+export const PM_REVIEW_LINES = new Map([
+  ["src-tauri/src/db.rs", { area: "the stored schema", spans: schemaSpans, words: /\b(CREATE|ALTER|DROP)\b.*\b(TABLE|INDEX|VIEW|TRIGGER|COLUMN)\b/i }],
+  // From the command check's first function to the end of its last one, the regexes.
+  ["src-tauri/src/chat_engine.rs", { area: "the Talk guard", spans: (lines) => {
+    const [first, last] = ["dangerous_command", "danger_regexes"].map((f) => fnSpan(lines, f));
+    return [first && last && first[0] < last[1] ? [first[0], last[1]] : null];
+  } }],
+  ["src-tauri/src/orchestrator/cli_runner.rs", { area: "the sandbox", spans: (lines) => ["turn_off_inner_sandbox", "inner_sandbox_on", "open_workspace_ports"].map((f) => fnSpan(lines, f)) }],
+]);
+/**
+ * Does this diff change one of the lines that count? `source` is the file at the
+ * PR's head. Without a diff, or with a function gone, it can't be ruled out: yes.
+ */
+export function changesLines({ spans, words = null }, patch, source) {
+  const counted = spans(source.split("\n"));
+  if (!patch || counted.includes(null)) return true;
+  let at = 0; // the line of `source` the diff is at
+  return patch.split("\n").some((l) => {
+    const hunk = /^@@ -\S+ \+(\d+)/.exec(l);
+    if (hunk) { at = Number(hunk[1]) - 1; return false; }
+    const here = l.startsWith("-") ? at : at++;
+    return /^[-+]/.test(l) && (words?.test(l) || counted.some(([from, to]) => here >= from && here <= to));
+  });
+}
+/** PM_REVIEW_LINES for a PR's files: the areas it changes, and the files that couldn't be read to tell. */
+function lineAreas(gh, files) {
+  const areas = [], unread = [];
+  for (const f of files) {
+    const was = PM_REVIEW_LINES.get(f.previous_filename?.toLowerCase()), rule = PM_REVIEW_LINES.get(f.filename.toLowerCase());
+    if (was) areas.push(was.area); // renamed away
+    if (!rule) continue;
+    try { if (f.status === "removed" || changesLines(rule, f.patch, Buffer.from(gh.get(`repos/${APP_REPO}/git/blobs/${f.sha}`).content, "base64").toString())) areas.push(rule.area); } catch { unread.push(f.filename); }
+  }
+  return { areas, unread };
+}
+
+/**
  * octopush-web's human-only paths (its CLAUDE.md "Human-only areas"), plus the
  * same agent-instruction, git-attribute and dependency guards as the app. An
  * agent's web PR may not touch them (publish-build.mjs), and `merge web#N`
@@ -107,8 +180,9 @@ export const EPIKU_HUMAN_ONLY = [
   /(^|\/)\.gitattributes$/i, /(^|\/)\.gitmodules$/i,
   // Real project plans: read-only for agents, and nothing of theirs may be copied anywhere.
   /^data(\/|$)/i,
-  // Authentication and tokens.
-  /^lib\/(identidad|auth|api)\.[cm]?[jt]sx?$/i, /^scripts\/tokens\.py$/i,
+  // Authentication, tokens and credentials.
+  /^lib\/(identidad|auth|api|person-tokens|unknown-route|github-app(-[^/]*)?)\.[cm]?[jt]sx?$/i, /^scripts\/tokens\.py$/i,
+  /^app\/api\/personas\/tokens(\/|$)/i, /^app\/api\/\[\.\.\.path\](\/|$)/i,
   // Deploy and environment configuration.
   /^next\.config\.[^/]+$/i, /^vercel\.json$/i, /^\.vercel(\/|$)/i, /^\.vercelignore$/i,
   /^\.npmrc$/i, /^\.nvmrc$/i, /(^|\/)\.env[^/]*$/i,
@@ -391,10 +465,11 @@ export function reviewRounds(comments, reviewer) {
  *   - `queue`: main has a merge queue (true), none (false), "error" when its rules couldn't be read,
  *     or `{ mode: "incomplete", missing }` when it doesn't require CI's checks (merge-queue.mjs queueMode);
  *   - `canEnqueue`: this run holds the token to put a PR in that queue (OCTOPUSH_QUEUE_TOKEN);
- *   - `queueState`: "error" when the PR's place in that queue couldn't be read.
+ *   - `queueState`: "error" when the PR's place in that queue couldn't be read;
+ *   - `lines`: lineAreas' `{ areas, unread }`.
  * Paused, conflicted and not-yet reasons are transient: they never park the PR.
  */
-export function refusals({ pr, files, ci, verdict, ids, betaLive, userVisible = null, main = null, behind = null, release = null, queue = false, canEnqueue = false, queueState = null }) {
+export function refusals({ pr, files, ci, verdict, ids, betaLive, userVisible = null, main = null, behind = null, release = null, queue = false, canEnqueue = false, queueState = null, lines = { areas: [], unread: [] } }) {
   const r = [];
   const labels = labelsOf(pr);
   if (!betaLive) r.push("the beta channel isn't live yet (no .github/workflows/promote.yml on main) — auto-merge would reach every user");
@@ -423,6 +498,9 @@ export function refusals({ pr, files, ci, verdict, ids, betaLive, userVisible = 
   const paths = files.flatMap((f) => [f.filename, f.previous_filename].filter(Boolean));
   const blocked = [...new Set(paths.filter((n) => HUMAN_ONLY.some((re) => re.test(n))))];
   if (blocked.length) r.push(`touches human-only paths: ${blocked.join(", ")}`);
+  const areas = [...new Set([...pmAreas(paths), ...lines.areas])];
+  if (areas.length) r.push(`the PM reviews this one: it changes ${areas.join(", ")}`);
+  if (lines.unread.length) r.push(`paused: can't read what changes in ${lines.unread.join(", ")} — retried next run`);
   // The reviewer's answer wins either way; only without one does the path heuristic decide.
   const visible = typeof userVisible === "boolean" ? userVisible : files.some((f) => USER_VISIBLE(f.filename));
   const hasChangeset = files.some((f) => CHANGESET.test(f.filename) && f.status !== "removed");
@@ -687,7 +765,7 @@ export function tryMerge(gh, actGh, n, ids, { waitMs = 3000, tries = 6, queueGh 
   }
   if (main.state === "red") { try { behind = gh.get(`repos/${APP_REPO}/compare/${main.sha}...${sha}`)?.behind_by ?? null; } catch { behind = null; } }
   // Already queued at this head: no token is needed for it.
-  const why = refusals({ pr, files, ci, verdict, ids, betaLive: betaChannelLive(gh), userVisible: userVisibleFor(comments, sha, ids.reviewer), main, behind, release, queue, canEnqueue: !!queueGh || inQueue, queueState });
+  const why = refusals({ pr, files, ci, verdict, ids, betaLive: betaChannelLive(gh), userVisible: userVisibleFor(comments, sha, ids.reviewer), main, behind, release, queue, canEnqueue: !!queueGh || inQueue, queueState, lines: lineAreas(gh, files) });
   if (why.length) {
     let dequeued = null;
     if (why.some((w) => !transient(w))) {

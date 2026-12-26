@@ -1306,16 +1306,23 @@ export const ipc = {
   listRecentProjects: () => invoke<ProjectInfo[]>("list_recent_projects"),
   /** Create a project. With a template (#1320) only its id and the user's
    *  words go: the backend writes the brief, which becomes the main
-   *  workspace's task, and keeps the template's recipe outside the repo. */
-  createProject: (path: string, name: string, task?: string | null, template?: TemplateChoice | null) =>
-    invoke<ProjectInfo>("create_project", { path, name, task: task ?? null, template: template ?? null }),
+   *  workspace's task, and keeps the template's recipe outside the repo.
+   *  `sketch` (#1950): the folder of one "Think it through". */
+  createProject: (path: string, name: string, task?: string | null, template?: TemplateChoice | null, sketch = false) =>
+    invoke<ProjectInfo>("create_project", { path, name, task: task ?? null, template: template ?? null, sketch }),
   /** The bundled project templates (#1320), each with whether its toolchain
    *  is on this Mac (one version probe per program, 3 s, in parallel). */
   listProjectTemplates: () => invoke<ProjectTemplateCard[]>("list_project_templates"),
-  ensureSketchbook: () => invoke<ProjectInfo>("ensure_sketchbook"),
-  /** The canonical Sketchbook path (read-only; does NOT provision it). Compared
-   *  exactly against a project's path to detect the Sketchbook. */
-  sketchbookPath: () => invoke<string>("sketchbook_path"),
+  /** What a project holds, for the dialogs that name it (#1950). */
+  projectContents: (projectId: string) => invoke<ProjectContents>("project_contents", { projectId }),
+  /** A Talk turn ended in this workspace: the sketch to offer to make a
+   *  project of, once in its life, or null (#1950). */
+  sketchToOffer: (workspaceId: string) => invoke<string | null>("sketch_to_offer", { workspaceId }),
+  /** That offer is on screen, so it isn't made again. */
+  sketchOffered: (projectId: string) => invoke<void>("sketch_offered", { projectId }),
+  /** "Make it a project" (#1950): the sketch becomes one where it is, by this
+   *  name. Refused when it is a project already. */
+  keepSketch: (projectId: string, name: string) => invoke<ProjectInfo>("keep_sketch", { projectId, name }),
   /** Post-build rename (G6): ATOMICALLY claim the one-shot rename for a
    *  workspace's project. Returns the prompt once (then marks it offered), else
    *  null (not a genesis project / already offered / unknown workspace). */
@@ -2093,6 +2100,9 @@ export const ipc = {
    *  `file` is the block's `label`; its line counts from `firstLine`. */
   secretScanText: (blocks: { label: string; text: string; firstLine?: number; wholeFile?: boolean }[]) =>
     invoke<SecretPreview | null>("secret_scan_text", { blocks }),
+  /** The text with every secret `secretScanText` finds in it written
+   *  `[redacted]` (#1950). */
+  secretRedactText: (text: string) => invoke<string>("secret_redact_text", { text }),
 
   getStagedDiff: (path: string) => invoke<string>("get_staged_diff", { path }),
   amendCommit: (workspacePath: string, message: string, allowFindings?: string, trailers?: string[]) =>
@@ -2445,8 +2455,11 @@ export const ipc = {
    *  ended; refused with the reason. */
   raiseRunBudget: (runId: string, budgetUsd: number) => invoke<void>("raise_run_budget", { runId, budgetUsd }),
 
-  startRun: (runId: string, budgetUsd?: number | null) =>
-    invoke<void>("start_run", { runId, budgetUsd: budgetUsd ?? null }),
+  /** `hooksOff`: what the launcher said won't run in this crew, since the
+   *  user's own Claude Code settings turn it off (#1822). Every Claude Code
+   *  stage of the run keeps it off. */
+  startRun: (runId: string, budgetUsd?: number | null, hooksOff?: HooksOff) =>
+    invoke<void>("start_run", { runId, budgetUsd: budgetUsd ?? null, hooksOff: hooksOff ?? null }),
 
   getRun: (runId: string) =>
     invoke<RunDetail>("get_run", { runId }),
@@ -2758,10 +2771,10 @@ export const ipc = {
   /** The launcher's untrusted-Codex-project line for `workspacePath`, or null. Reads Codex's config only. */
   codexTrustNote: (workspacePath: string) =>
     invoke<CodexTrustNote | null>("codex_trust_note", { workspacePath }),
-  /** The hooks, MCP servers and skill shell commands the repo's own Claude Code config runs, or null. Read-only. */
-  repoHooksNotice: (workspacePath: string) =>
-    invoke<RepoHooksNotice | null>("repo_hooks_notice", { workspacePath }),
-  /** "Run with these" (#1596): approve this version (`hash`) of the project's repo hooks. */
+  /** The hooks, MCP servers and skill shell commands the repo's own Claude Code config runs in this workspace, or null. Read-only. */
+  repoHooksNotice: (workspacePath: string, workspaceId: string) =>
+    invoke<RepoHooksNotice | null>("repo_hooks_notice", { workspacePath, workspaceId }),
+  /** "Run with these" (#1596): approve what this version of the project's repo hooks runs (`repoHooksApproves`). */
   acknowledgeRepoHooks: (projectId: string, hash: string) =>
     invoke<void>("acknowledge_repo_hooks", { projectId, hash }),
   /** The repo hooks that run something not approved, one per project and
@@ -2890,6 +2903,43 @@ export interface ActiveConnection {
   /** The one model a single-model connection runs. */
   model: string | null;
   unattendedCapable: boolean;
+}
+
+/** What a project holds (mirrors Rust `commands::ProjectContents`). */
+export interface ProjectContents {
+  /** Its folder, `~` for home. */
+  folder: string;
+  /** At its path now: its folder, a link (a delete removes only the link), or
+   *  nothing. */
+  place: "here" | "link" | "gone";
+  /** Where a link leads. */
+  leadsTo: string | null;
+  /** Some of the folder can't be read, so nothing in it is counted. */
+  unread: boolean;
+  /** Its files, what git ignores left out; null past 10,000. */
+  files: number | null;
+  /** The first things git ignores there (`.env`, `data/`), and how many more. */
+  ignored: string[];
+  ignoredMore: number;
+  /** Its git history is in the folder too. */
+  history: boolean;
+  /** Nothing was made in it since its first commit. */
+  onlyWords: boolean;
+  /** Conversations with a message in them, and the images sent there. */
+  conversations: number;
+  images: number;
+  /** Workspaces beside the main one. */
+  missions: number;
+  /** The missions' folders outside the project's: the ones Octopush made go
+   *  with it, the ones it only opened stay. */
+  missionFolders: string[];
+  keptFolders: string[];
+  /** Other projects in Octopush with files in the folder, by name. */
+  others: string[];
+  /** What Talk and crews run in its main workspace is sandboxed. */
+  sandboxed: boolean;
+  /** It is the Sketchbook's hidden folder. */
+  sketchbook: boolean;
 }
 
 /** What `detect_connections` returns (mirrors Rust `connection::Connections`). */
@@ -3178,12 +3228,29 @@ export interface RepoHooksNotice {
   /** The skill, command and agent files (`.claude/skills/deploy/SKILL.md`)
    *  Claude Code 2.1.340+ won't load: their frontmatter is over 64 KB. */
   wontLoad: string[];
+  /** The user's own Claude Code settings turn `hooks` off where they would
+   *  run (`disableAllHooks`, Claude Code 2.1.353+, #1822): nothing to approve
+   *  while they do. */
+  hooksOff?: boolean;
+  /** The same for `skillShells` (`disableSkillShellExecution`). */
+  skillShellsOff?: boolean;
+  /** The settings file that turns them off (`~/.claude/settings.json`). */
+  offIn?: string;
+  /** The hash "Run with these" approves: `hash`, or that of what runs when
+   *  something is off. */
+  approves?: string;
   /** The project the worktree belongs to; null when none owns it (#1596). */
   projectId?: string | null;
   /** The user chose "Run with these" for this `hash` in this project. */
   acknowledged?: boolean;
   /** Not approved, but another version of this project's hooks was. */
   changedSinceAck?: boolean;
+}
+
+/** What a run keeps off in every Claude Code stage (`repo_hooks::UserOff`). */
+export interface HooksOff {
+  hooks: boolean;
+  skillShells: boolean;
 }
 
 /** A version of a project's repo hooks that runs something the user hasn't

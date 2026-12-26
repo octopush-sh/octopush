@@ -17,6 +17,7 @@
 //! | `Total cost:` PTY tail | `token_engine::scan_pty_output` (via `agent_adapter`) |
 //! | `SKILL.md` / `.claude/agents/*.md` frontmatter (incl. `effort:`, and the 64 KB a project's may be) | `skills`, `skills::agents`, `repo_hooks::read` |
 //! | skill shell commands (`` !`…` ``, ```` ```! ````) and `disableSkillShellExecution` | `repo_hooks::parse_skill_shell`, `cli_runner::disable_skill_shell` |
+//! | user settings `disableAllHooks` / `disableSkillShellExecution` over a project's (2.1.353), and the same keys in a stage's `--settings` | `repo_hooks::UserSwitches`, `cli_runner::pin_off`, `ship_guard::guard_args` |
 //! | `worktree.baseRef` in a stage's `--settings` (subagent worktrees) | `cli_runner::CLAUDE_STAGE_SETTINGS`, `cli_runner::CLAUDE_SANDBOXED_STAGE_SETTINGS` |
 //! | `claude mcp add octopush …` argv | `mcp_setup` |
 //! | `Notification` / `Stop` / `StopFailure` / `Interrupt` hook stdin payloads | `agent_adapter::parse_hook_event`, `claude_hooks::record_hook` |
@@ -1328,7 +1329,8 @@ fn a_stage_hands_on_the_whole_answer_and_never_rewrites_a_correct_one() {
     fixed[0]["claude_code_version"] = "2.1.352".into();
     assert_eq!(handed_on(&fixed), (last.into(), false));
 
-    // A correct answer after a reply that broke, and after another turn.
+    // A correct answer after a reply that broke is left alone, and after
+    // another turn follows that turn's own (#1820).
     let whole = rec.jsonl("stream-json/result-whole.jsonl");
     let (answer, result) = (whole.len() - 2, whole.len() - 1);
     let mut earlier = whole[answer].clone();
@@ -1342,7 +1344,7 @@ fn a_stage_hands_on_the_whole_answer_and_never_rewrites_a_correct_one() {
     let mut first_result = whole[result].clone();
     first_result["result"] = "Words before it.".into();
     two_turns.splice(answer..answer, [earlier, first_result]);
-    assert_eq!(handed_on(&two_turns), (FIXTURE_PLAN.into(), false));
+    assert_eq!(handed_on(&two_turns), (format!("Words before it.\n\n{FIXTURE_PLAN}"), false));
 }
 
 #[test]
@@ -1383,7 +1385,7 @@ fn recorded_results_without_a_terminal_reason_are_never_read_as_deferred() {
 #[test]
 fn synthetic_fixture_directories_are_not_recordings() {
     let names: Vec<String> = recordings().into_iter().map(|r| r.version).collect();
-    for v in [DEFERRED_VERSION, SUBAGENT_MODEL_VERSION, MODEL_PRICING_VERSION, MANAGED_EFFORT_VERSION, FULL_RESULT_VERSION] {
+    for v in [DEFERRED_VERSION, SUBAGENT_MODEL_VERSION, MODEL_PRICING_VERSION, MANAGED_EFFORT_VERSION, FULL_RESULT_VERSION, BACKGROUND_VERSION] {
         assert!(!names.iter().any(|n| n == v), "{names:?}");
         assert_eq!(synthesized(v).version, v);
     }
@@ -2237,6 +2239,7 @@ const TEST_LIMITS: ReadLimits = ReadLimits {
     command_idle: std::time::Duration::from_secs(20),
     cap: std::time::Duration::from_secs(60),
     settle: std::time::Duration::from_millis(150),
+    background: std::time::Duration::from_secs(5),
     retry_watchdog: false,
     stream_idle: None,
 };
@@ -2321,19 +2324,52 @@ async fn stream_json_result_then_eof_is_a_clean_exit_not_a_settle() {
     assert!(matches!(end, ReadEnd::Eof(Some(_), _)), "[{fx}] got {end:?}");
 }
 
+/// A synthetic stream (see the 2.1.353 README).
+const BACKGROUND_VERSION: &str = "2.1.353";
+
+#[tokio::test]
+async fn stream_json_background_subagent_keeps_the_stage_until_its_turn() {
+    use crate::orchestrator::cli_runner::joined_result_line;
+    use tokio::io::AsyncReadExt;
+    let rec = synthesized(BACKGROUND_VERSION);
+    let rel = "stream-json/background-subagent.jsonl";
+    let fx = rec.label(rel);
+    let events = rec.jsonl(rel);
+    let results: Vec<&Value> = events.iter().filter(|e| is_result_event(e)).collect();
+    // Its first answer alone, then a CLI that waits: past the settle grace.
+    let first = events.iter().position(is_result_event).unwrap();
+    check_stream_shape(&fx, &events[..=first]);
+    let head: String = events[..=first].iter().map(|e| format!("{e}\n")).collect();
+    let (_still_open, rx) = tokio::io::duplex(64);
+    let read = read_stream(std::io::Cursor::new(head.into_bytes()).chain(rx), CliDialect::Claude, TEST_LIMITS, |_| {}, |_| {});
+    assert!(tokio::time::timeout(TEST_LIMITS.settle * 4, read).await.is_err(), "[{fx}] it settled with the subagent running");
+    // The whole run: the hand-off holds both answers, and both turns' tokens.
+    let (end, seen, _) = read_bounded(stdout_bytes(&rec, rel), CliDialect::Claude).await;
+    assert!(matches!(&end, ReadEnd::Eof(Some(_), _)), "[{fx}] got {end:?}");
+    assert_eq!(seen, events.len(), "[{fx}] every event reaches the journal");
+    let line = joined_result_line(&results[0].to_string(), &results[1].to_string());
+    let out = parse_cli_result(&line, true, ArtifactKind::Note, "").unwrap();
+    let text = |r: &Value| r["result"].as_str().unwrap().to_string();
+    assert_eq!(out.artifact.text, format!("{}\n\n{}", text(results[0]), text(results[1])), "[{fx}]");
+    assert_eq!(out.cost_usd, results[1]["total_cost_usd"].as_f64().unwrap(), "[{fx}] the running total");
+    let sum: u64 = results.iter().map(|r| require_u64(&fx, r, "usage.output_tokens")).sum();
+    assert_eq!(out.output_tokens, sum, "[{fx}]");
+}
+
 #[test]
-fn claude_stage_env_ceils_background_waits_below_the_settle_grace() {
+fn claude_stage_env_ceils_background_waits_below_the_runners() {
     let env = CliDialect::Claude.stage_env();
     let ceiling = env
         .iter()
         .find(|(k, _)| *k == "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS")
         .map(|(_, v)| v.clone())
         .unwrap_or_else(|| panic!("no background-wait ceiling in {env:?}"));
-    assert_eq!(ceiling, "25000");
+    assert_eq!(ceiling, "600000");
     assert_eq!(ReadLimits::STAGE.settle, std::time::Duration::from_secs(30));
-    // The CLI's own clean exit must come before the runner stops it.
+    // The CLI's next turn, or its own clean exit, must come before the runner
+    // stops it.
     let ceiling = std::time::Duration::from_millis(ceiling.parse().unwrap());
-    assert!(ceiling < ReadLimits::STAGE.settle, "{ceiling:?} ≥ {:?}", ReadLimits::STAGE.settle);
+    assert!(ceiling < ReadLimits::STAGE.background, "{ceiling:?} ≥ {:?}", ReadLimits::STAGE.background);
     assert!(CliDialect::Codex.stage_env().is_empty());
 }
 
@@ -3498,8 +3534,9 @@ fn the_refusal_is_read_in_the_ways_it_can_be_worded_and_in_nothing_else() {
 }
 
 /// One resumed stage through the real `CliRunner`, on a stand-in `claude`
-/// that prints `stdout` and `stderr` and exits 1: what the stage ended as,
-/// and the argv the CLI got (one entry per line of it).
+/// that prints `stdout` and `stderr` and exits 1, in a run that keeps hooks
+/// and skill shell commands off (#1822): what the stage ended as, and the
+/// argv the CLI got (one entry per line of it).
 fn resume_on_a_failing_claude(
     allow_account_switch: bool,
     stdout: &str,
@@ -3572,6 +3609,7 @@ fn resume_on_a_failing_claude(
         peers: Vec::new(),
         quiet_claude_code: false,
         skill_shell_off: false,
+        pinned_off: crate::repo_hooks::UserOff { hooks: true, skill_shells: true },
         mcp: None,
         ships_nothing: false,
         first_build: None,
@@ -3602,6 +3640,8 @@ fn a_stage_meets_the_refusal_and_continues_only_with_the_flag() {
         assert_eq!(out.status, StageStatus::Failed);
         assert!(argv.iter().any(|a| a == "--resume"), "{argv:?}");
         assert_eq!(flags(&argv), 0, "never on its own: {argv:?}");
+        let settings: Value = argv.iter().find_map(|a| serde_json::from_str(a).ok().filter(Value::is_object)).expect("--settings");
+        assert_eq!((&settings["disableAllHooks"], &settings["disableSkillShellExecution"]), (&Value::Bool(true), &Value::Bool(true)), "what its run keeps off");
         let err = out.error.unwrap();
         assert!(is_account_switch_refused(&err), "{err}");
     }
@@ -5041,6 +5081,53 @@ fn pre_tool_use_guard_matches_its_fixtures() {
     let settings: Value = serde_json::from_str(&args[at + 1]).expect("--settings is JSON");
     assert_eq!(settings, rec.json("hooks/stage-settings.json"), "[{}]", rec.label("hooks/stage-settings.json"));
     assert_eq!(settings["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"], "block");
+}
+
+const USER_HOOKS_OFF_REL: &str = "settings/user-hooks-off.json";
+
+/// Claude Code 2.1.353 (#1822; synthetic, see its README): the user's
+/// `disableAllHooks` and `disableSkillShellExecution` win over a project's
+/// settings. A run that begins under them keeps both off in every stage's own
+/// `--settings`, fresh and resumed; a ship-nothing stage's guard turns hooks
+/// on over that, so its repo hooks count as running.
+#[test]
+fn a_run_keeps_off_what_the_users_settings_had_off_on_2_1_353() {
+    use crate::orchestrator::cli_runner::pin_off;
+    use crate::repo_hooks::{UserOff, UserSwitches, USER_SWITCHES_FLOOR};
+    let rec = synthesized(USER_SWITCHES_FLOOR);
+    let fx = rec.label(USER_HOOKS_OFF_REL);
+    let on = |version: &str| UserSwitches {
+        version: Some(version.into()),
+        user: Some(rec.json(USER_HOOKS_OFF_REL)),
+        managed: Some(Vec::new()),
+        path: None,
+    };
+    let off = on(rec.version.as_str()).off(None);
+    assert_eq!(off, UserOff { hooks: true, skill_shells: true }, "[{fx}]");
+    assert_eq!(on("2.1.351").off(None), UserOff::default(), "[{fx}] before 2.1.353 the project's file wins");
+    let settings = |args: &[String]| -> Value {
+        let at = args.iter().position(|a| a == "--settings").expect("--settings");
+        serde_json::from_str(&args[at + 1]).expect("--settings is JSON")
+    };
+    for mut args in [build_cli_args("claude-sonnet-5-5", "sys", 10, false), build_cli_args_resume("claude-sonnet-5-5", "sess", 10, false)] {
+        let before = args.clone();
+        assert!(pin_off(CliDialect::Claude, UserOff::default(), &mut args) && args == before, "nothing was off");
+        assert!(pin_off(CliDialect::Codex, off, &mut args) && args == before, "Codex loads neither");
+        assert!(pin_off(CliDialect::Claude, UserOff { hooks: true, skill_shells: false }, &mut args));
+        assert_eq!((&settings(&args)["disableAllHooks"], settings(&args).get("disableSkillShellExecution")), (&Value::Bool(true), None));
+        assert!(pin_off(CliDialect::Claude, off, &mut args));
+        assert_eq!(settings(&args)["disableSkillShellExecution"], true);
+        assert_eq!(settings(&args)["worktree"], serde_json::json!({ "baseRef": "head" }), "what was there stays");
+        // The guard needs its hook, whatever the run keeps off.
+        let command = crate::ship_guard::hook_command(Path::new("/Applications/Octopush.app/Contents/MacOS/octopush-mcp"));
+        assert!(crate::ship_guard::guard_args(&command, &mut args));
+        assert_eq!(settings(&args)["disableAllHooks"], false);
+        assert_eq!(settings(&args)["disableSkillShellExecution"], true);
+    }
+    assert_eq!(off.when_shipping_nothing(true), UserOff { hooks: false, skill_shells: true }, "so its repo hooks run there");
+    // An argv that can't take it says so: the stage doesn't start.
+    assert!(!pin_off(CliDialect::Claude, off, &mut ["-p".to_string()]));
+    assert!(!pin_off(CliDialect::Claude, off, &mut ["--settings".to_string(), "/tmp/settings.json".to_string()]));
 }
 
 // ─── Subagent worktrees: `worktree.baseRef` (#1668) ──────────────────────

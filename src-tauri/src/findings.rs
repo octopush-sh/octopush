@@ -403,6 +403,11 @@ fn is_key_end(line: &str) -> bool {
     line.contains("END") && KEY_END.is_match(&secret_scan::unescaped(line))
 }
 
+/// A line with a key's header, read as [`is_key_end`] reads an END.
+fn is_key_header(line: &str) -> bool {
+    line.contains("BEGIN") && KEY_HEADER.is_match(&secret_scan::unescaped(line))
+}
+
 /// `text` with every private key withheld as one [`secret_scan::REDACTED`]
 /// line. The scanner flags a key by its header alone, and only with nothing
 /// but space or a quote before its key material, so this doesn't lean on it.
@@ -414,17 +419,67 @@ fn is_key_end(line: &str) -> bool {
 /// there is none. A key whose header isn't in the text (output that starts
 /// mid-key) loses the key material above its END line.
 fn withhold_key_blocks(text: &str) -> String {
+    withhold_keys(text, Unfinished::TakesTheRest, &mut |_| {})
+}
+
+/// How much of a text a key with no END line takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unfinished {
+    /// All below its header: a report's evidence, where a key can be spelled
+    /// out in ways no reader knows.
+    TakesTheRest,
+    /// Its key material alone: a plan that quotes the first lines of an
+    /// example key goes on below it.
+    StopsAtOtherText,
+}
+
+/// How many of `below`, the lines under an unfinished key's header, are its
+/// own: lines of key material, the blank lines and armor headers over one,
+/// and a last, shorter line of base64 that is no word.
+fn own_lines(below: &[&str]) -> usize {
+    let material = |l: &str| is_key_line(l) || secret_scan::unescaped(l).split('\n').any(is_key_line);
+    let blank = |l: &str| {
+        let c = line_content(l);
+        c.is_empty() || ARMOR_HEADER.is_match(c)
+    };
+    let mut own = 0;
+    loop {
+        let ahead = below[own..].iter().take(KEY_LOOKAHEAD).take_while(|l| blank(l) && !material(l)).count();
+        match below.get(own + ahead) {
+            Some(l) if material(l) => own += ahead + 1,
+            _ => break,
+        }
+    }
+    let word = |c: &str| c.chars().skip(1).all(|c| c.is_ascii_lowercase()) || c.chars().all(|c| c.is_ascii_uppercase());
+    match below.get(own) {
+        Some(l) if own > 0 && is_key_tail(l) && !word(line_content(l)) => own + 1,
+        _ => own,
+    }
+}
+
+/// [`withhold_key_blocks`], with how far a key that has no END line reaches,
+/// telling `withheld` the key material of each key it withholds (its lines
+/// past their prefixes, joined), so a caller can tell one key from another.
+pub(crate) fn withhold_keys(text: &str, unfinished: Unfinished, withheld: &mut dyn FnMut(&str)) -> String {
+    let mut tell = |lines: &[&str]| withheld(&lines.iter().map(|l| line_content(l)).collect::<String>());
     let lines: Vec<&str> = text.split('\n').collect();
     let mut out: Vec<&str> = Vec::with_capacity(lines.len());
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
         if let Some(end_on_line) = header_view(line, &lines[i + 1..]) {
-            i = if end_on_line {
-                i + 1
-            } else {
-                lines[i + 1..].iter().position(|l| is_key_end(l)).map_or(lines.len(), |p| i + p + 2)
+            let below = &lines[i + 1..];
+            let after = i + 1 + match unfinished {
+                _ if end_on_line => 0,
+                Unfinished::TakesTheRest => below.iter().position(|l| is_key_end(l)).map_or(below.len(), |p| p + 1),
+                // An END under another key's header is that key's.
+                Unfinished::StopsAtOtherText => match below.iter().position(|l| is_key_end(l) || is_key_header(l)) {
+                    Some(p) if is_key_end(below[p]) => p + 1,
+                    _ => own_lines(below),
+                },
             };
+            tell(&lines[i..after]);
+            i = after;
             out.push(secret_scan::REDACTED);
             continue;
         }
@@ -443,6 +498,7 @@ fn withhold_key_blocks(text: &str) -> String {
                 start -= 1;
             }
             if start < out.len() {
+                tell(&out[start..]);
                 out.truncate(start);
                 out.push(secret_scan::REDACTED);
                 i += 1;

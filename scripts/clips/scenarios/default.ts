@@ -282,7 +282,6 @@ export const defaultScenario: Scenario = {
     get_settings: SETTINGS,
     unreadable_settings_path: null,
     get_sync_prefs: { historySync: false, librarySync: false } satisfies SyncPrefs,
-    sketchbook_path: "/Users/dev/.octopush/sketchbook",
     detect_editors: [],
     // run (terminals): the app opens one on first visit to a workspace
     // files (Review's tree, @file completion)

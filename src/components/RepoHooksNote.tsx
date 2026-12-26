@@ -2,12 +2,13 @@
 // row and a Readiness row: what the project's committed Claude Code config
 // runs (each entry in the tooltip, and under the line once it is opened), or
 // that it changed since approved. On a Routine whose last fire skipped on
-// them (#1620), it says so.
+// them (#1620), it says so. What the user's own Claude Code settings turn off
+// is listed apart: "Run with these" doesn't approve it (#1822).
 import { useState } from "react";
 import type { RepoHooksNotice } from "../lib/ipc";
 import {
-  REPO_HOOKS_CHANGED_LINE, RUN_WITH_THESE, repoHooksApproval, repoHooksIncompleteLine, repoHooksItems, repoHooksLine,
-  repoHooksSkippedLine, runWithTheseTitle,
+  REPO_HOOKS_CHANGED_LINE, REPO_HOOKS_OFF_ROWS_LINE, RUN_WITH_THESE, repoHooksApproval, repoHooksIncompleteLine, repoHooksItems,
+  repoHooksLine, repoHooksOffItems, repoHooksSkippedLine, runWithTheseTitle,
 } from "../lib/repoHooks";
 import { statusReport, type ReportFact } from "../lib/statusReport";
 import { Button } from "./controls/Button";
@@ -36,7 +37,10 @@ export function RepoHooksNote({
   const changed = repoHooksApproval(notice) === "changed";
   const warns = changed || skipped;
   const line = skipped ? repoHooksSkippedLine(notice) : changed ? REPO_HOOKS_CHANGED_LINE : repoHooksLine(notice, false);
-  const whole = [line, ...repoHooksItems(notice), repoHooksIncompleteLine(notice)].filter(Boolean).join("\n");
+  const off = repoHooksOffItems(notice);
+  const whole = [line, ...repoHooksItems(notice), ...(off.length > 0 ? [REPO_HOOKS_OFF_ROWS_LINE, ...off] : []), repoHooksIncompleteLine(notice)]
+    .filter(Boolean)
+    .join("\n");
   const approve = () => {
     setBusy(true);
     onApprove()

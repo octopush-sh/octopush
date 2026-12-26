@@ -89,7 +89,6 @@ export const empty: Scenario = {
     detect_connections: CONNECTIONS,
     list_project_templates: TEMPLATES,
     list_models: [],
-    sketchbook_path: "/Users/dev/.octopush/sketchbook",
     get_token_report: {
       totalInput: 0, totalOutput: 0, totalCached: 0, totalCostUsd: 0,
       costBySession: [], costByModel: [], hourlyTrend: [], budgetRemaining: null, projectedDailyCost: 0,
