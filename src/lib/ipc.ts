@@ -578,6 +578,9 @@ export interface RunStage {
   /** An Action stage held before it started, for files that two stages
    *  changed side by side (#1944). */
   heldSameFiles?: boolean;
+  /** The notes a Resume left out of the prompt because the session had them:
+   *  a Re-run starts without the session, so it offers them too (#1918). */
+  resumeFeedback?: string | null;
 }
 export interface RunDetail {
   run: Run | null;
@@ -1315,6 +1318,11 @@ export const ipc = {
   listProjectTemplates: () => invoke<ProjectTemplateCard[]>("list_project_templates"),
   /** What a project holds, for the dialogs that name it (#1950). */
   projectContents: (projectId: string) => invoke<ProjectContents>("project_contents", { projectId }),
+  /** A Talk turn ended in this workspace: the sketch to offer to make a
+   *  project of, once in its life, or null (#1950). */
+  sketchToOffer: (workspaceId: string) => invoke<string | null>("sketch_to_offer", { workspaceId }),
+  /** That offer is on screen, so it isn't made again. */
+  sketchOffered: (projectId: string) => invoke<void>("sketch_offered", { projectId }),
   /** "Make it a project" (#1950): the sketch becomes one where it is, by this
    *  name. Refused when it is a project already. */
   keepSketch: (projectId: string, name: string) => invoke<ProjectInfo>("keep_sketch", { projectId, name }),
@@ -2095,9 +2103,9 @@ export const ipc = {
    *  `file` is the block's `label`; its line counts from `firstLine`. */
   secretScanText: (blocks: { label: string; text: string; firstLine?: number; wholeFile?: boolean }[]) =>
     invoke<SecretPreview | null>("secret_scan_text", { blocks }),
-  /** Each text with every secret `secretScanText` finds in it written
+  /** The text with every secret `secretScanText` finds in it written
    *  `[redacted]` (#1950). */
-  secretRedactText: (texts: string[]) => invoke<string[]>("secret_redact_text", { texts }),
+  secretRedactText: (text: string) => invoke<string>("secret_redact_text", { text }),
 
   getStagedDiff: (path: string) => invoke<string>("get_staged_diff", { path }),
   amendCommit: (workspacePath: string, message: string, allowFindings?: string, trailers?: string[]) =>
@@ -2450,8 +2458,11 @@ export const ipc = {
    *  ended; refused with the reason. */
   raiseRunBudget: (runId: string, budgetUsd: number) => invoke<void>("raise_run_budget", { runId, budgetUsd }),
 
-  startRun: (runId: string, budgetUsd?: number | null) =>
-    invoke<void>("start_run", { runId, budgetUsd: budgetUsd ?? null }),
+  /** `hooksOff`: what the launcher said won't run in this crew, since the
+   *  user's own Claude Code settings turn it off (#1822). Every Claude Code
+   *  stage of the run keeps it off. */
+  startRun: (runId: string, budgetUsd?: number | null, hooksOff?: HooksOff) =>
+    invoke<void>("start_run", { runId, budgetUsd: budgetUsd ?? null, hooksOff: hooksOff ?? null }),
 
   getRun: (runId: string) =>
     invoke<RunDetail>("get_run", { runId }),
@@ -2763,10 +2774,10 @@ export const ipc = {
   /** The launcher's untrusted-Codex-project line for `workspacePath`, or null. Reads Codex's config only. */
   codexTrustNote: (workspacePath: string) =>
     invoke<CodexTrustNote | null>("codex_trust_note", { workspacePath }),
-  /** The hooks, MCP servers and skill shell commands the repo's own Claude Code config runs, or null. Read-only. */
-  repoHooksNotice: (workspacePath: string) =>
-    invoke<RepoHooksNotice | null>("repo_hooks_notice", { workspacePath }),
-  /** "Run with these" (#1596): approve this version (`hash`) of the project's repo hooks. */
+  /** The hooks, MCP servers and skill shell commands the repo's own Claude Code config runs in this workspace, or null. Read-only. */
+  repoHooksNotice: (workspacePath: string, workspaceId: string) =>
+    invoke<RepoHooksNotice | null>("repo_hooks_notice", { workspacePath, workspaceId }),
+  /** "Run with these" (#1596): approve what this version of the project's repo hooks runs (`repoHooksApproves`). */
   acknowledgeRepoHooks: (projectId: string, hash: string) =>
     invoke<void>("acknowledge_repo_hooks", { projectId, hash }),
   /** The repo hooks that run something not approved, one per project and
@@ -3011,6 +3022,10 @@ export interface ReadinessCheck {
    *  no longer sends your gateway token as x-api-key …", when the stage env has
    *  a gateway token and nothing that sets x-api-key (#1819). */
   gatewayNotice?: string | null;
+  /** A warning that is no verdict: the Claude Code row's
+   *  "CLAUDE_CODE_EXTRA_BODY sets thinking to disabled or between_tools …",
+   *  which Sonnet 5.6 refuses (#1855). */
+  thinkingNotice?: string | null;
 }
 
 /** A Claude Code fix worth updating for (mirrors Rust `agent_adapter::RecommendedFix`).
@@ -3190,23 +3205,28 @@ export interface CodexTrustNote {
  *  could hide or reorder text come written as code points (`\u{202e}`), a
  *  name's line breaks too; the line breaks of what runs come as they are. */
 export interface RepoHooksNotice {
-  hooks: { event: string; matcher: string | null; kind: "command" | "http" | "mcp_tool" | "status_line"; runs: string }[];
-  servers: { name: string; runs: string }[];
+  hooks: { event: string; matcher: string | null; kind: "command" | "http" | "mcp_tool" | "status_line"; runs: string; cut?: RepoCut }[];
+  /** Each `.mcp.json` server: its command line or URL, or that it has neither,
+   *  and every other field of its entry (`headersHelper`, `env.NODE_OPTIONS`),
+   *  known or not. A value that reads as a credential is a note that says so
+   *  and names the file (#2092). */
+  servers: { name: string; runs: string; cut?: RepoCut; fields?: { name: string; value: string; cut?: RepoCut }[] }[];
   /** Each `!`…`` or ```! block of `.claude/skills/<skill>/SKILL.md` or
    *  `.claude/commands/<skill>.md`, run as the skill loads. `from` is where
    *  the file resolved when a link inside the repo led elsewhere
    *  (`.agents/skills/<skill>/SKILL.md`, #1899). */
-  skillShells: { skill: string; command: string; from?: string }[];
+  skillShells: { skill: string; command: string; from?: string; cut?: RepoCut }[];
   /** Settings keys whose value Claude Code runs (`apiKeyHelper`,
    *  `awsAuthRefresh`, `awsCredentialExport`, `gcpAuthRefresh`,
    *  `otelHeadersHelper`, `proxyAuthHelper`) or puts in
    *  the environment (`env`, its `runs` the `NAME=value` pairs), from either
    *  project settings file (#1620). */
-  commandSettings?: { key: string; runs: string }[];
+  commandSettings?: { key: string; runs: string; cut?: RepoCut }[];
   /** The skills, commands and agents Claude Code may load that Octopush
    *  didn't read, by path, and why, as it reads after "it" ("is a link that
-   *  leads outside this worktree"). */
-  unread?: { path: string; why: string }[];
+   *  leads outside this worktree"); for a settings or `.mcp.json` file, what
+   *  the rows don't have for it ("its MCP servers", #2092). */
+  unread?: { path: string; why: string; missing?: string }[];
   /** Why Octopush stopped before it had read every skill, command and agent
    *  ("there are more than 1000 folders in …", "reading them took more than
    *  5 s"); the entries it had read are listed all the same. */
@@ -3216,12 +3236,37 @@ export interface RepoHooksNotice {
   /** The skill, command and agent files (`.claude/skills/deploy/SKILL.md`)
    *  Claude Code 2.1.340+ won't load: their frontmatter is over 64 KB. */
   wontLoad: string[];
+  /** The user's own Claude Code settings turn `hooks` off where they would
+   *  run (`disableAllHooks`, Claude Code 2.1.353+, #1822): nothing to approve
+   *  while they do. */
+  hooksOff?: boolean;
+  /** The same for `skillShells` (`disableSkillShellExecution`). */
+  skillShellsOff?: boolean;
+  /** The settings file that turns them off (`~/.claude/settings.json`). */
+  offIn?: string;
+  /** The hash "Run with these" approves: `hash`, or that of what runs when
+   *  something is off. */
+  approves?: string;
   /** The project the worktree belongs to; null when none owns it (#1596). */
   projectId?: string | null;
   /** The user chose "Run with these" for this `hash` in this project. */
   acknowledged?: boolean;
   /** Not approved, but another version of this project's hooks was. */
   changedSinceAck?: boolean;
+}
+
+/** The part of what an entry runs that isn't in its text, when all of them
+ *  together pass 1 MB (`repo_hooks::RepoCut`, #1922): the file that holds the
+ *  whole of it, and how many characters are missing. */
+export interface RepoCut {
+  file: string;
+  more: number;
+}
+
+/** What a run keeps off in every Claude Code stage (`repo_hooks::UserOff`). */
+export interface HooksOff {
+  hooks: boolean;
+  skillShells: boolean;
 }
 
 /** A version of a project's repo hooks that runs something the user hasn't

@@ -17,6 +17,10 @@
 //! out of test paths, and an exact-value canary for the credentials Octopush
 //! itself holds (provider keys, git tokens, the Jira token).
 //!
+//! The same rules withhold credentials from the copy of a run's detail that
+//! history sync uploads (#1818): [`credential_spots`] says where they are,
+//! and `withhold.rs` replaces them.
+//!
 //! **Privacy.** A finding carries the file, the line, a stable rule id, a
 //! human kind and a masked preview (`sk-ant-…9fQ2`, #820) — never the value
 //! or a hash of it. The preview reaches the screen only: summaries, the
@@ -37,11 +41,14 @@
 //! stored on a held stage.
 
 use crate::error::{AppError, AppResult};
+use crate::issue_tracker::epiku::normalized_base_url;
+use crate::mcp::secrets::{account, SecretStore};
 use git2::{Delta, Diff, DiffOptions, Oid, Repository};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -96,11 +103,29 @@ const MIN_PREVIEW_LEN: usize = 16;
 /// alternation): what tells an Anthropic key from an OpenAI one, never a
 /// character of the random part.
 static PUBLIC_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"^(?:sk-ant-|sk-(?:proj|svcacct|admin)-|sk-or-v1-|sk-|github_pat_|gh[pousr]_|(?:sk|rk)_live_|xox[abprs]-|xapp-|AIza|xai-|gsk_|hf_|glpat-|npm_|AKIA|ASIA)",
-    )
-    .unwrap()
+    let prefixes: Vec<&str> = TOKEN_SHAPES.iter().map(|(prefix, _)| *prefix).collect();
+    Regex::new(&format!("^(?:{}|AKIA|ASIA)", prefixes.join("|"))).unwrap()
 });
+/// The prefixes of the tokens that open something by themselves (an AWS key
+/// id needs its secret), each with the characters its tokens are made of.
+const TOKEN_SHAPES: &[(&str, &str)] = &[
+    ("sk-ant-", r"[A-Za-z0-9_\-]"),
+    ("sk-(?:proj|svcacct|admin)-", r"[A-Za-z0-9_\-]"),
+    ("sk-or-v1-", "[0-9a-f]"),
+    ("sk-", "[A-Za-z0-9]"),
+    ("github_pat_", "[A-Za-z0-9_]"),
+    ("ghs_", r"[A-Za-z0-9_.\-]"), // a JWT in the current ones
+    ("gh[pour]_", "[A-Za-z0-9]"),
+    ("(?:sk|rk)_live_", "[A-Za-z0-9]"),
+    ("xox[abprs]-", r"[A-Za-z0-9\-]"),
+    ("xapp-", r"[A-Za-z0-9\-]"),
+    ("AIza", r"[A-Za-z0-9_\-]"),
+    ("xai-", "[A-Za-z0-9_]"),
+    ("gsk_", "[A-Za-z0-9]"),
+    ("hf_", "[A-Za-z]"),
+    ("glpat-", r"[A-Za-z0-9_.\-]"),
+    ("npm_", "[A-Za-z0-9]"),
+];
 
 /// `sk-ant-…9fQ2` for `value`, or `None` when it is too short to show any
 /// of it. Only for a value a prefixed token rule (or the AWS key id rule)
@@ -329,6 +354,20 @@ struct Hit {
     finding: SecretFinding,
     tag: [u8; 32],
     shown: bool,
+    spot: Spot,
+}
+
+/// The bytes of a line a value takes.
+type Bytes = std::ops::Range<usize>;
+
+/// Where a hit's credential is written: the index of its file among those
+/// scanned, and the byte ranges of that file's lines (by their index in
+/// [`AddedFile::lines`]) that hold it. No range for a finding of the file's
+/// name alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Spot {
+    pub file: usize,
+    pub at: Vec<(usize, Bytes)>,
 }
 
 /// Fingerprint over the scope (`commit`, `push`, `pr`, `worktree`), every hit
@@ -446,6 +485,53 @@ fn provider_name(id: &str) -> String {
     }
 }
 
+/// The credentials Octopush keeps in the Keychain rather than in `settings`
+/// that are worth matching exactly: the Epiku token and the values Settings'
+/// MCP `servers` are started with, short of one that is no secret by itself
+/// ([`is_plain_setting`]). Each is read once per launch
+/// ([`SecretStore::get_once`]); the second answer is whether one couldn't be.
+/// For a copy that leaves this Mac, never a commit check.
+pub fn known_secrets_in_keychain(
+    settings: &crate::settings::AppSettings,
+    servers: &HashMap<String, crate::mcp::McpServerConfig>,
+    mcp: &dyn SecretStore,
+    epiku: &dyn SecretStore,
+) -> (Vec<KnownSecret>, bool) {
+    let (mut out, mut unread) = (Vec::new(), false);
+    let mut read = |store: &dyn SecretStore, account: &str| {
+        store.get_once(account).unwrap_or_else(|_| {
+            unread = true;
+            None
+        })
+    };
+    let base = settings.epiku.as_ref().and_then(|e| normalized_base_url(&e.base_url).ok());
+    if let Some(token) = base.and_then(|base| read(epiku, &base)) {
+        out.push(KnownSecret::new("your Epiku token", token.trim()));
+    }
+    for (server, cfg) in servers {
+        for value in cfg.secret_env.iter().filter_map(|name| read(mcp, &account(server, name))) {
+            let value = value.trim();
+            // A header's value is also known without its scheme.
+            let bare = value.split_once(' ').filter(|(s, _)| ["bearer", "basic"].contains(&s.to_ascii_lowercase().as_str()));
+            for value in [Some(value), bare.map(|(_, bare)| bare.trim())].into_iter().flatten() {
+                if !is_plain_setting(value) {
+                    out.push(KnownSecret::new("your MCP server's value", value));
+                }
+            }
+        }
+    }
+    out.retain(|k| k.value.len() >= MIN_KNOWN_SECRET_LEN);
+    (out, unread)
+}
+
+/// Whether a value someone keeps in the Keychain is a setting, which other
+/// text says too: a path, a single word (`Authorization`), or a URL with no
+/// password and no part that reads like a key (a webhook's does).
+fn is_plain_setting(value: &str) -> bool {
+    let url = value.contains("://") && !URL_PASSWORD.is_match(value) && !value.split(['/', '?', '&', '=']).any(reads_random);
+    url || value.starts_with(['/', '~', '.']) || (is_words(value) && value.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
 /// Every credential in `settings` worth matching exactly: provider API keys,
 /// git host tokens and the Jira API token.
 pub fn known_secrets_from(settings: &crate::settings::AppSettings) -> Vec<KnownSecret> {
@@ -479,36 +565,73 @@ struct TokenRule {
     fixed_len: bool,
 }
 
+/// Where a word starts or ends, its letters ASCII: a key right after text in
+/// another script (`密钥…`) starts one.
+const EDGE: &str = r"(?-u:\b)";
+
 fn rule(id: &'static str, kind: &'static str, pattern: &str, fixed_len: bool) -> TokenRule {
-    TokenRule { id, kind, re: Regex::new(pattern).expect("secret rule compiles"), fixed_len }
+    TokenRule { id, kind, re: Regex::new(&format!("{EDGE}(?:{pattern})")).expect("secret rule compiles"), fixed_len }
 }
 
 static TOKEN_RULES: LazyLock<Vec<TokenRule>> = LazyLock::new(|| {
     vec![
-        rule("anthropic-key", "Anthropic API key", r"\bsk-ant-[A-Za-z0-9_\-]{40,}", false),
-        rule("openai-key", "OpenAI API key", r"\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_\-]{40,}", false),
-        rule("openai-key", "OpenAI API key", r"\bsk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}", true),
-        rule("openai-key", "OpenAI API key", r"\bsk-[A-Za-z0-9]{48}", true),
-        rule("github-token", "GitHub token", r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}", true),
-        rule("github-token", "GitHub token", r"\bgithub_pat_[A-Za-z0-9_]{80,}", false),
-        rule("stripe-key", "Stripe live key", r"\b(?:sk|rk)_live_[A-Za-z0-9]{24,}", false),
-        rule("slack-token", "Slack token", r"\bxox[abprs]-[0-9]{6,}-[A-Za-z0-9\-]{10,}", false),
-        rule("google-api-key", "Google API key", r"\bAIza[0-9A-Za-z_\-]{35}", true),
+        rule("anthropic-key", "Anthropic API key", r"sk-ant-[A-Za-z0-9_\-]{40,}", false),
+        rule("openai-key", "OpenAI API key", r"sk-(?:proj|svcacct|admin)-[A-Za-z0-9_\-]{40,}", false),
+        rule("openai-key", "OpenAI API key", r"sk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}", true),
+        rule("openai-key", "OpenAI API key", r"sk-[A-Za-z0-9]{48}", true),
+        rule("github-token", "GitHub token", r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}", true),
+        rule("github-token", "GitHub token", r"github_pat_[A-Za-z0-9_]{80,}", false),
+        // An installation token since 2026-10-02: the app's number and a JWT
+        // (header, claims, signature), about 520 characters in all.
+        rule(
+            "github-token",
+            "GitHub token",
+            r"ghs_[0-9]{1,20}_[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{43,}",
+            false,
+        ),
+        rule("stripe-key", "Stripe live key", r"(?:sk|rk)_live_[A-Za-z0-9]{24,}", false),
+        rule("slack-token", "Slack token", r"xox[abprs]-[0-9]{6,}-[A-Za-z0-9\-]{10,}", false),
+        rule("google-api-key", "Google API key", r"AIza[0-9A-Za-z_\-]{35}", true),
         // Formats per TruffleHog's detectors (openrouter, xai, groq) and
         // gitleaks' rules (huggingface-access-token, gitlab-pat[-routable],
         // npm-access-token, slack-app-token; Slack's lengths tightened).
-        rule("openrouter-key", "OpenRouter API key", r"\bsk-or-v1-[0-9a-f]{64}", true),
-        rule("xai-key", "xAI API key", r"\bxai-[0-9A-Za-z_]{80}", true),
-        rule("groq-key", "Groq API key", r"\bgsk_[A-Za-z0-9]{52}", true),
-        rule("huggingface-token", "Hugging Face token", r"\bhf_[A-Za-z]{34}", true),
-        rule("gitlab-token", "GitLab token", r"\bglpat-[A-Za-z0-9_\-]{20,}", false),
-        rule("npm-token", "npm token", r"\bnpm_[A-Za-z0-9]{36}", true),
-        rule("slack-token", "Slack app token", r"(?i)\bxapp-[0-9]-[A-Z0-9]{8,}-[0-9]{8,}-[a-z0-9]{32,}", false),
+        rule("openrouter-key", "OpenRouter API key", r"sk-or-v1-[0-9a-f]{64}", true),
+        rule("xai-key", "xAI API key", r"xai-[0-9A-Za-z_]{80}", true),
+        rule("groq-key", "Groq API key", r"gsk_[A-Za-z0-9]{52}", true),
+        rule("huggingface-token", "Hugging Face token", r"hf_[A-Za-z]{34}", true),
+        rule("gitlab-token", "GitLab token", r"glpat-[A-Za-z0-9_\-]{20,}", false),
+        rule("npm-token", "npm token", r"npm_[A-Za-z0-9]{36}", true),
+        rule("slack-token", "Slack app token", r"(?i)xapp-[0-9]-[A-Z0-9]{8,}-[0-9]{8,}-[a-z0-9]{32,}", false),
     ]
 });
 
+/// A line break or a tab written as an escape.
+static WRITTEN_BREAK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\[nrt]").unwrap());
+/// A character written as an escape: a line break or a tab, any character by
+/// its number (`\u0022`), or one a URL or a form encodes (`%3D`).
+static WRITTEN_CHAR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\\[nrt]|\\u[0-9a-fA-F]{4}|%[0-9A-Fa-f]{2}").unwrap());
+
+/// `line` with each line break and tab written as an escape read as spaces.
+/// No byte moves: a match in it is at the same place in `line`. For the rules
+/// whose values hold no backslash.
+fn breaks_as_spaces(line: &str) -> Cow<'_, str> {
+    if line.contains('\\') { WRITTEN_BREAK.replace_all(line, "  ") } else { Cow::Borrowed(line) }
+}
+
+/// [`breaks_as_spaces`] of every character written as an escape, so a key
+/// right after one starts a word like any other. For the rules whose values
+/// hold no `%` either.
+fn escapes_as_spaces(line: &str) -> Cow<'_, str> {
+    if line.contains(['\\', '%']) {
+        WRITTEN_CHAR.replace_all(line, |c: &regex::Captures| " ".repeat(c[0].len()))
+    } else {
+        Cow::Borrowed(line)
+    }
+}
+
 static AWS_KEY_ID: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b").unwrap());
+    LazyLock::new(|| Regex::new(&format!("{EDGE}(?:AKIA|ASIA)[A-Z0-9]{{16}}{EDGE}")).unwrap());
 /// An AWS secret access key: 40 base64 characters, either named
 /// (`aws_secret_access_key = …`) or bare on the same line as the key id.
 static AWS_SECRET_NAMED: LazyLock<Regex> = LazyLock::new(|| {
@@ -634,11 +757,21 @@ static MCP_ENV_PAIR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#""([A-Z][A-Z0-9_]*)"\s*:\s*"([^"]*)""#).unwrap()
 });
 
-static GENERIC_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)\b[A-Za-z0-9_.\-]*(?:api[_\-]?key|apikey|secret|access[_\-]?token|auth[_\-]?token|passw(?:or)?d)[A-Za-z0-9_.\-]*["']?\s*(?::|=|:=|=>)\s*["']([^"'\s]{20,})["']"#,
-    )
-    .unwrap()
+/// A quote, written in a string at any depth too (`\"`, `\\\"`): JSON inside
+/// a shell command or inside other JSON.
+const QUOTE: &str = r#"\\*["']"#;
+/// A name that says its string is a credential, in any case and any place.
+const GENERIC_NAME: &str =
+    r"[A-Za-z0-9_.\-]*(?:api[_\-]?key|apikey|secret|access[_\-]?token|auth[_\-]?token|passw(?:or)?d)[A-Za-z0-9_.\-]*";
+/// Read twice, each time from the start of the line, so that neither way
+/// takes a part of what the other finds: between plain quotes, and between
+/// quotes escaped in a string or right after text in another script.
+static GENERIC_ASSIGN: LazyLock<[Regex; 2]> = LazyLock::new(|| {
+    [
+        Regex::new(&format!(r#"(?i)\b{GENERIC_NAME}["']?\s*(?::|=|:=|=>)\s*["']([^"'\s]{{20,}})["']"#)).unwrap(),
+        // The shortest value: the backslash of an escaped quote isn't its own.
+        Regex::new(&format!(r#"(?i){EDGE}{GENERIC_NAME}(?:{QUOTE})?\s*(?::|=|:=|=>)\s*{QUOTE}([^"'\s]{{20,}}?){QUOTE}"#)).unwrap(),
+    ]
 });
 
 // ─── Plausibility filters ──────────────────────────────────────────────
@@ -681,16 +814,22 @@ fn distinct_chars(s: &str) -> usize {
     s.chars().collect::<HashSet<char>>().len()
 }
 
-/// An obvious stand-in rather than a real credential: docs and examples say
-/// `xxxx`, `your-key-here`, `<token>`, `EXAMPLE`, or repeat one character.
-pub fn is_placeholder(token: &str) -> bool {
+/// Whether `token` says it is a stand-in (`xxxx`, `your-key-here`, `<token>`,
+/// `EXAMPLE`).
+fn says_placeholder(token: &str) -> bool {
     let lower = token.to_ascii_lowercase();
     const MARKERS: &[&str] = &[
         "example", "xxxx", "your_", "your-", "yourkey", "placeholder", "dummy", "redacted",
         "changeme", "change_me", "fake", "sample", "<", ">", "...", "****", "${", "{{", "%(",
         "000000", "123456", "abcdef",
     ];
-    if MARKERS.iter().any(|m| lower.contains(m)) {
+    MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// An obvious stand-in rather than a real credential: one that says so
+/// ([`says_placeholder`]), or repeats a character.
+pub fn is_placeholder(token: &str) -> bool {
+    if says_placeholder(token) {
         return true;
     }
     // A long run of one character.
@@ -792,7 +931,8 @@ fn is_mcp_config(path: &str) -> bool {
 const ZIP_MAGIC: &[u8; 4] = b"PK\x03\x04";
 
 /// A hex value of 32+ characters: below the generic rule's 4 bits/char by
-/// construction, so it gets its own path.
+/// construction (and often below [`reads_random`]'s 3.5), so it gets its own
+/// path.
 fn is_hex_secret(v: &str) -> bool {
     v.len() >= 32
         && v.bytes().all(|b| b.is_ascii_hexdigit())
@@ -874,12 +1014,24 @@ impl AddedFile {
 type SeenKey = (String, Option<u32>, String, [u8; 32]);
 
 /// Record a hit unless this file, line, rule and value were already recorded
-/// (two different values on one line are two findings). `shown: false`
-/// hashes the value into the fingerprint without listing it again.
-fn push_hit(out: &mut Vec<Hit>, seen: &mut HashSet<SeenKey>, finding: SecretFinding, value: &str, shown: bool) {
+/// (two different values on one line are two findings); the same value again
+/// only adds where it is. `shown: false` hashes the value into the
+/// fingerprint without listing it again.
+fn push_hit(
+    out: &mut Vec<Hit>,
+    seen: &mut HashMap<SeenKey, usize>,
+    finding: SecretFinding,
+    value: &str,
+    shown: bool,
+    spot: Spot,
+) {
     let tag = value_tag(value);
-    if seen.insert((finding.file.clone(), finding.line, finding.rule.clone(), tag)) {
-        out.push(Hit { finding, tag, shown });
+    match seen.entry((finding.file.clone(), finding.line, finding.rule.clone(), tag)) {
+        Entry::Occupied(at) => out[*at.get()].spot.at.extend(spot.at),
+        Entry::Vacant(new) => {
+            new.insert(out.len());
+            out.push(Hit { finding, tag, shown, spot });
+        }
     }
 }
 
@@ -926,9 +1078,13 @@ fn token_hits(line: &str, skip_google: bool, claimed: &mut Spans) -> Vec<(&'stat
                 continue;
             }
             let token = m.as_str();
-            // Judge randomness on the part after the fixed prefix.
-            let body = token.splitn(3, ['-', '_']).last().unwrap_or(token);
-            if is_placeholder(body) || shannon_entropy(body) < 3.0 {
+            // Judge randomness on what follows the provider's prefix, a dash
+            // or an underscore inside it included. Some tokens carry a public
+            // number first (a Slack team, a GitHub app) that can read like a
+            // stand-in's: what follows it is judged too.
+            let whole = &token[PUBLIC_PREFIX.find(token).map_or(0, |m| m.end())..];
+            let after_number = token.splitn(3, ['-', '_']).last().unwrap_or(token);
+            if [whole, after_number].iter().all(|b| is_placeholder(b) || shannon_entropy(b) < 3.0) {
                 continue;
             }
             // Your own key (reported as yours), or a token an earlier rule
@@ -940,21 +1096,28 @@ fn token_hits(line: &str, skip_google: bool, claimed: &mut Spans) -> Vec<(&'stat
     out
 }
 
-fn aws_secret_on(line: &str) -> bool {
-    AWS_SECRET_NAMED.captures_iter(line).any(|c| {
-        let v = c.get(1).map(|m| m.as_str()).unwrap_or("");
-        !is_placeholder(v) && shannon_entropy(v) >= 3.5
-    })
+/// Where `line` names an AWS secret key.
+fn aws_named_secrets(line: &str) -> impl Iterator<Item = Bytes> + '_ {
+    AWS_SECRET_NAMED
+        .captures_iter(line)
+        .filter_map(|c| c.get(1))
+        .filter(|m| !is_placeholder(m.as_str()) && shannon_entropy(m.as_str()) >= 3.5)
+        .map(|m| m.range())
 }
 
-fn aws_bare_secret_on(line: &str) -> bool {
-    AWS_SECRET_BARE.captures_iter(line).any(|c| {
-        let v = c.get(1).map(|m| m.as_str()).unwrap_or("");
-        !is_placeholder(v)
-            && shannon_entropy(v) >= 3.5
-            && v.chars().any(|c| c.is_ascii_lowercase())
-            && v.chars().any(|c| c.is_ascii_uppercase())
-    })
+/// Where `line` holds an AWS secret key with no name.
+fn aws_bare_secrets(line: &str) -> impl Iterator<Item = Bytes> + '_ {
+    AWS_SECRET_BARE
+        .captures_iter(line)
+        .filter_map(|c| c.get(1))
+        .filter(|m| {
+            let v = m.as_str();
+            !is_placeholder(v)
+                && shannon_entropy(v) >= 3.5
+                && v.chars().any(|c| c.is_ascii_lowercase())
+                && v.chars().any(|c| c.is_ascii_uppercase())
+        })
+        .map(|m| m.range())
 }
 
 /// The entries of `sorted` (by line number) within `w` lines of `n`.
@@ -1183,14 +1346,15 @@ fn worktree_starts_like_zip(repo: &Repository, path: &str, size: Option<u64>) ->
 /// Every hit in `files`, uncapped (the fingerprint covers all of them).
 fn scan_hits(files: &[AddedFile], known: &[KnownSecret]) -> Vec<Hit> {
     let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for file in files {
+    let mut seen = HashMap::new();
+    for (f, file) in files.iter().enumerate() {
+        let spot = |at: Vec<(usize, Bytes)>| Spot { file: f, at };
         let path = file.path.as_str();
         if let Some((rule, kind)) = sensitive_file(path).filter(|(r, _)| file.is_new && !(*r == "key-file" && file.zip)) {
             let body: String = file.lines.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join("\n");
             push_hit(&mut out, &mut seen, SecretFinding {
                 file: path.into(), line: None, rule: rule.into(), kind: kind.into(), yours: false, preview: None,
-            }, &body, true);
+            }, &body, true, spot(Vec::new()));
         }
         let env_file = is_env_file(path);
         let mcp_config = is_mcp_config(path);
@@ -1203,7 +1367,7 @@ fn scan_hits(files: &[AddedFile], known: &[KnownSecret]) -> Vec<Hit> {
             .lines
             .iter()
             .enumerate()
-            .filter(|(_, (_, l))| aws_secret_on(l))
+            .filter(|(_, (_, l))| aws_named_secrets(l).next().is_some())
             .map(|(i, (n, _))| (*n, i))
             .collect();
         aws_secret_lines.sort_unstable();
@@ -1232,29 +1396,33 @@ fn scan_hits(files: &[AddedFile], known: &[KnownSecret]) -> Vec<Hit> {
             let firebase_key = line.to_ascii_lowercase().contains("apikey")
                 && any_within(&firebase_lines, *n, 8);
             let public_web_value = next_public || firebase_key;
+            let words = escapes_as_spaces(line);
             // Every rule runs on every line and every value it flags is hashed
             // into the fingerprint, so editing any of them asks again. A value
             // inside a span already reported here is hashed but not listed twice.
             let mut claimed = Spans::default();
 
             for k in known.iter() {
-                let mut found = false;
-                for (at_byte, v) in line.match_indices(k.value.as_str()) {
-                    found = true;
-                    claimed.claim(at_byte, at_byte + v.len());
+                let found: Vec<(usize, Bytes)> =
+                    line.match_indices(k.value.as_str()).map(|(b, v)| (idx, b..b + v.len())).collect();
+                for (_, r) in &found {
+                    claimed.claim(r.start, r.end);
                 }
-                if found {
+                if !found.is_empty() {
                     let f = at("your-credential", k.label.clone(), true).masked_tail(&k.value);
-                    push_hit(&mut out, &mut seen, f, &k.value, true);
+                    push_hit(&mut out, &mut seen, f, &k.value, true, spot(found));
                 }
             }
-            for (r, start, end, shown) in token_hits(line, public_web_value, &mut claimed) {
+            for (r, start, end, shown) in token_hits(&words, public_web_value, &mut claimed) {
                 let token = &line[start..end];
-                push_hit(&mut out, &mut seen, at(r.id, r.kind.into(), false).masked(token), token, shown);
+                let f = at(r.id, r.kind.into(), false).masked(token);
+                push_hit(&mut out, &mut seen, f, token, shown, spot(vec![(idx, start..end)]));
             }
-            if let Some(m) = AWS_KEY_ID.find(line) {
+            if let Some(m) = AWS_KEY_ID.find(&words) {
                 let window = window_of(&aws_secret_lines, *n, 5);
-                let near = !window.is_empty() || aws_bare_secret_on(line);
+                // As it is written too: a `%` may stand before one.
+                let bare = || aws_bare_secrets(&words).chain(aws_bare_secrets(line));
+                let near = !window.is_empty() || bare().next().is_some();
                 if near && !is_placeholder(m.as_str()) {
                     // The id plus every secret line near it: a new secret is a new question.
                     let mut v = m.as_str().to_string();
@@ -1267,7 +1435,10 @@ fn scan_hits(files: &[AddedFile], known: &[KnownSecret]) -> Vec<Hit> {
                     claimed.claim(m.start(), m.end());
                     // The preview shows the key id, never the secret beside it.
                     let f = at("aws-access-key", "AWS access key".into(), false).masked(m.as_str());
-                    push_hit(&mut out, &mut seen, f, &v, true);
+                    // The id, the secret beside it and the named ones near it.
+                    let here = AWS_KEY_ID.find_iter(&words).map(|m| m.range()).chain(bare());
+                    let near = window.iter().flat_map(|&(_, i)| aws_named_secrets(&file.lines[i].1).map(move |r| (i, r)));
+                    push_hit(&mut out, &mut seen, f, &v, true, spot(here.map(|r| (idx, r)).chain(near).collect()));
                 }
             }
             let escaped = escaped_inline_key(line);
@@ -1293,7 +1464,9 @@ fn scan_hits(files: &[AddedFile], known: &[KnownSecret]) -> Vec<Hit> {
                         }
                         None => line.to_string(),
                     };
-                    push_hit(&mut out, &mut seen, at("private-key", "private key".into(), false), &v, true);
+                    let body = next.map(|l| (idx + 1, 0..l.len())).filter(|(i, _)| *i < block.len());
+                    let whole = spot([(idx, 0..line.len())].into_iter().chain(body).collect());
+                    push_hit(&mut out, &mut seen, at("private-key", "private key".into(), false), &v, true, whole);
                 }
             }
             if env_file && !next_public {
@@ -1305,7 +1478,7 @@ fn scan_hits(files: &[AddedFile], known: &[KnownSecret]) -> Vec<Hit> {
                         let (s0, e0) = raw.map(|m| (m.start(), m.end())).unwrap_or((0, line.len()));
                         let shown = claimed.claim(s0, e0);
                         let f = at("env-credential", format!("credential in a .env file ({name})"), false).masked_tail(value);
-                        push_hit(&mut out, &mut seen, f, value, shown);
+                        push_hit(&mut out, &mut seen, f, value, shown, spot(vec![(idx, s0..e0)]));
                     }
                 }
             }
@@ -1316,16 +1489,21 @@ fn scan_hits(files: &[AddedFile], known: &[KnownSecret]) -> Vec<Hit> {
                     if ENV_CREDENTIAL_NAME.is_match(name) && env_value_is_credential(m.as_str()) {
                         let shown = claimed.claim(m.start(), m.end());
                         let f = at("mcp-env-credential", format!("credential in an MCP config ({name})"), false).masked_tail(m.as_str());
-                        push_hit(&mut out, &mut seen, f, m.as_str(), shown);
+                        push_hit(&mut out, &mut seen, f, m.as_str(), shown, spot(vec![(idx, m.range())]));
                     }
                 }
             }
             if generic_ok && !public_web_value {
-                for c in GENERIC_ASSIGN.captures_iter(head) {
+                for c in GENERIC_ASSIGN.iter().flat_map(|re| re.captures_iter(head)) {
                     let Some(m) = c.get(1) else { continue };
                     let v = m.as_str();
                     let name = c.get(0).map(|all| &head[all.start()..m.start()]).unwrap_or("");
-                    let plausible = !is_placeholder(v)
+                    // Its quotes may be escaped, which `next_public` doesn't read.
+                    let public = name.strip_prefix("NEXT_PUBLIC_").is_some_and(|rest| {
+                        !rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_').starts_with(['.', '-'])
+                    });
+                    let plausible = !public
+                        && !is_placeholder(v)
                         && (shannon_entropy(v) > 4.0 || (is_hex_secret(v) && !names_a_digest(name)))
                         && v.chars().any(|c| c.is_ascii_digit())
                         && v.chars().any(|c| c.is_ascii_alphabetic())
@@ -1334,7 +1512,8 @@ fn scan_hits(files: &[AddedFile], known: &[KnownSecret]) -> Vec<Hit> {
                         && !(doc_file && JWT.is_match(v));
                     if plausible {
                         let shown = claimed.claim(m.start(), m.end());
-                        push_hit(&mut out, &mut seen, at("generic-secret", "hard-coded secret".into(), false).masked_tail(v), v, shown);
+                        let f = at("generic-secret", "hard-coded secret".into(), false).masked_tail(v);
+                        push_hit(&mut out, &mut seen, f, v, shown, spot(vec![(idx, m.range())]));
                     }
                 }
             }
@@ -1348,13 +1527,26 @@ fn scan_hits(files: &[AddedFile], known: &[KnownSecret]) -> Vec<Hit> {
 /// What a redacted value reads as.
 pub const REDACTED: &str = "[redacted]";
 
-/// `NAME=value` anywhere on a line (a command's inline env), quoted or not.
-static INLINE_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"\b([A-Za-z_][A-Za-z0-9_]*)=("[^"]*"|'[^']*'|[^\s"']+)"#).unwrap()
+/// `NAME=value` anywhere on a line (a command's inline env), quoted or not,
+/// read twice as [`GENERIC_ASSIGN`] is.
+static INLINE_ASSIGN: LazyLock<[Regex; 2]> = LazyLock::new(|| {
+    [
+        Regex::new(r#"\b([A-Za-z_][A-Za-z0-9_]*)=("[^"]*"|'[^']*'|[^\s"']+)"#).unwrap(),
+        Regex::new(&format!(r#"{EDGE}([A-Za-z_][A-Za-z0-9_]*)=(\\*"[^"]*"|\\*'[^']*'|[^\s"']+)"#)).unwrap(),
+    ]
 });
+/// What stands around a value and isn't its own.
+const AROUND_VALUE: [char; 3] = ['"', '\'', '\\'];
+
+/// `value` without the quotes around it, escaped or not.
+fn bare_value(value: &str) -> &str {
+    let quotes = ['"', '\''];
+    let escaped = value.starts_with('\\') && value.trim_start_matches('\\').starts_with(quotes);
+    if escaped { value.trim_matches(AROUND_VALUE) } else { value.trim_matches(quotes) }
+}
 /// A bearer token (`Authorization: Bearer …`, `curl -H "…Bearer …"`).
 static BEARER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bbearer\s+([A-Za-z0-9._~+/=\-]{8,})").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)(?-u:\b)bearer\s+([A-Za-z0-9._~+/=\-]{8,})").unwrap());
 /// The password of a URL's userinfo (`https://user:pass@host`).
 static URL_PASSWORD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"://[^/\s:@]+:([^@\s/]+)@").unwrap());
@@ -1375,18 +1567,19 @@ fn secret_spans(line: &str, known: &[KnownSecret]) -> Vec<(usize, usize)> {
     for k in known.iter().filter(|k| !k.value.is_empty()) {
         spans.extend(line.match_indices(k.value.as_str()).map(|(at, v)| (at, at + v.len())));
     }
+    let words = escapes_as_spaces(line);
     for r in TOKEN_RULES.iter() {
-        spans.extend(r.re.find_iter(line).map(|m| (m.start(), m.end())));
+        spans.extend(r.re.find_iter(&words).map(|m| (m.start(), m.end())));
     }
-    spans.extend(AWS_KEY_ID.find_iter(line).map(|m| (m.start(), m.end())));
-    for c in INLINE_ASSIGN.captures_iter(line) {
+    spans.extend(AWS_KEY_ID.find_iter(&words).map(|m| (m.start(), m.end())));
+    for c in INLINE_ASSIGN.iter().flat_map(|re| re.captures_iter(line)) {
         let (Some(name), Some(v)) = (c.get(1), c.get(2)) else { continue };
-        let value = v.as_str().trim_matches(['"', '\'']);
-        if ENV_CREDENTIAL_NAME.is_match(name.as_str()) && !value.is_empty() && !value.starts_with('$') {
+        let value = bare_value(v.as_str());
+        if ENV_CREDENTIAL_NAME.is_match(name.as_str()) && !value.trim_matches('\\').is_empty() && !value.starts_with('$') {
             spans.push((v.start(), v.end()));
         }
     }
-    for re in [&*GENERIC_ASSIGN, &*BEARER, &*URL_PASSWORD] {
+    for re in GENERIC_ASSIGN.iter().chain([&*BEARER, &*URL_PASSWORD]) {
         spans.extend(re.captures_iter(line).filter_map(|c| c.get(1)).map(|m| (m.start(), m.end())));
     }
     spans
@@ -1413,12 +1606,9 @@ fn replace_spans(line: &str, mut spans: Vec<(usize, usize)>) -> String {
     out
 }
 
-/// A repeated value shorter than this may be an ordinary word elsewhere.
-const MIN_REPEATED_LEN: usize = 8;
-
 /// `text` with every secret a scan finds in it replaced by [`REDACTED`], so a
-/// scan of the result finds none (#1950): the value where it was found and
-/// wherever else it is written, a private key whole. A line the scan still
+/// scan of the result finds none (#1950): the value where it was found and,
+/// when it reads as a key, wherever else it is written, a private key whole. A line the scan still
 /// stops at goes whole. A text without one comes back as it was.
 pub fn redact_text(text: &str, known: &[KnownSecret]) -> String {
     let found = |lines: &[String]| -> Vec<(usize, String)> {
@@ -1427,8 +1617,23 @@ pub fn redact_text(text: &str, known: &[KnownSecret]) -> String {
         hits.into_iter().filter_map(|h| Some((h.finding.line? as usize - 1, h.finding.rule))).collect()
     };
     let mut lines: Vec<String> = text.split('\n').map(String::from).collect();
-    let (mut values, mut keys) = (Vec::new(), Vec::new());
+    let (mut values, mut aws_values, mut keys) = (Vec::new(), Vec::new(), Vec::new());
     let hits = found(&lines);
+    // An AWS secret is beside its key id, up to five lines away.
+    let last = lines.len() - 1;
+    let beside: BTreeSet<usize> = hits
+        .iter()
+        .filter(|(_, rule)| rule == "aws-access-key")
+        .flat_map(|(at, _)| at.saturating_sub(5)..=(at + 5).min(last))
+        .collect();
+    // Read as the scan reads it, an escaped character ending a word, and as
+    // it is written.
+    let reads = |line: &str| [escapes_as_spaces(line).into_owned(), line.to_string()];
+    for &i in &beside {
+        for read in reads(&lines[i]) {
+            aws_values.extend(aws_named_secrets(&read).chain(aws_bare_secrets(&read)).map(|r| lines[i][r].to_string()));
+        }
+    }
     for (at, rule) in &hits {
         if rule == "private-key" {
             if !keys.iter().any(|k: &std::ops::RangeInclusive<usize>| k.contains(at)) {
@@ -1436,19 +1641,21 @@ pub fn redact_text(text: &str, known: &[KnownSecret]) -> String {
             }
             continue;
         }
-        // An AWS secret is beside its key id, up to five lines away.
-        let around = if rule == "aws-access-key" { at.saturating_sub(5)..=(at + 5).min(lines.len() - 1) } else { *at..=*at };
-        for i in around {
-            let line = &lines[i];
-            let mut spans = if i == *at { secret_spans(line, known) } else { Vec::new() };
-            if rule == "aws-access-key" {
-                let aws = [&*AWS_SECRET_NAMED, &*AWS_SECRET_BARE];
-                spans.extend(aws.iter().flat_map(|re| re.captures_iter(line)).filter_map(|c| c.get(1)).map(|m| (m.start(), m.end())));
-            }
-            values.extend(spans.iter().map(|&(start, end)| line[start..end].trim_matches(['"', '\'']).to_string()));
-            lines[i] = replace_spans(line, spans);
-        }
+        let spans = secret_spans(&lines[*at], known);
+        values.extend(spans.iter().map(|&(start, end)| lines[*at][start..end].to_string()));
+        lines[*at] = replace_spans(&lines[*at], spans);
     }
+    // After every line's own values: with a part of one gone, no rule finds it.
+    for i in beside {
+        let mut spans = Vec::new();
+        for read in reads(&lines[i]) {
+            let found = [&*AWS_SECRET_NAMED, &*AWS_SECRET_BARE].into_iter().flat_map(|re| re.captures_iter(&read));
+            spans.extend(found.filter_map(|c| c.get(1)).map(|m| (m.start(), m.end())));
+        }
+        values.extend(spans.iter().map(|&(start, end)| lines[i][start..end].to_string()));
+        lines[i] = replace_spans(&lines[i], spans);
+    }
+    values.iter_mut().for_each(|v| *v = v.trim_matches(AROUND_VALUE).to_string());
     // The last first, so the lines before it keep their places.
     for key in keys.into_iter().rev() {
         let (first, last) = (&lines[*key.start()], &lines[*key.end()]);
@@ -1457,7 +1664,11 @@ pub fn redact_text(text: &str, known: &[KnownSecret]) -> String {
         let line = format!("{before}{REDACTED}{after}");
         lines.splice(key, [line]);
     }
-    values.retain(|v| v.len() >= MIN_REPEATED_LEN);
+    // Elsewhere, only what reads as a made-up key: `STORE=postgres` beside a
+    // key goes there, and the word stays in the rest of the text. What an AWS
+    // rule found is one, a digit in it or not.
+    values.retain(|v| v.len() >= 16 && v.bytes().any(|b| b.is_ascii_digit()) && (shannon_entropy(v) >= 3.5 || is_hex_secret(v)));
+    values.extend(aws_values);
     values.sort_unstable_by_key(|v| std::cmp::Reverse(v.len()));
     // Nothing is left by now, unless a rule of the scan is one `secret_spans`
     // doesn't know.
@@ -1484,6 +1695,320 @@ fn key_end(lines: &[String], at: usize) -> usize {
     let rest = &lines[at + 1..];
     let ends = rest.iter().take_while(|l| !PEM_HEADER.is_match(l)).position(|l| l.contains("-----END"));
     at + ends.map_or_else(|| rest.iter().take_while(|l| body(l) || header(l)).count(), |n| n + 1)
+}
+
+/// Where the guard's rules find a credential in `files`: every hit, a value
+/// inside another one's included.
+pub(crate) fn credential_spots(files: &[AddedFile], known: &[KnownSecret]) -> Vec<Spot> {
+    scan_hits(files, known).into_iter().map(|h| h.spot).collect()
+}
+
+/// `NAME="value` with no closing quote on its line: a command cut short.
+static OPEN_ASSIGN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r#"{EDGE}([A-Za-z_][A-Za-z0-9_]*)={QUOTE}([^"']+)$"#)).unwrap());
+/// A terminal's colour (or any other `ESC [` sequence), as its bytes or
+/// written as an escape (`\u001b[32m`).
+static COLOUR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:\x1b|\\(?:u001[bB]|x1[bB]|0?33|e))\[[0-9;:?]*[A-Za-z]").unwrap());
+
+/// `text` without its colour codes.
+pub(crate) fn without_colours(text: &str) -> Cow<'_, str> {
+    COLOUR.replace_all(text, "")
+}
+
+/// `text` with each colour code read as spaces, so a key right after one
+/// starts a word like any other. No byte moves, as in [`breaks_as_spaces`].
+pub(crate) fn colours_as_spaces(text: &str) -> Cow<'_, str> {
+    COLOUR.replace_all(text, |c: &regex::Captures| " ".repeat(c[0].len()))
+}
+
+/// What a scan doesn't ask about on a line, and a copy that leaves this Mac
+/// shouldn't carry either: a bearer token and a URL's password and, with
+/// `env` (text that is no code), the value of an `UPPER_SNAKE` variable named
+/// like a credential (`cat .env`, a command's inline env), as
+/// [`variable_is_credential`] judges it.
+pub(crate) fn carried_credentials(line: &str, env: bool) -> Vec<Bytes> {
+    let mut out = Vec::new();
+    for (re, words) in [(&*BEARER, false), (&*URL_PASSWORD, true)] {
+        let values = re.captures_iter(line).filter_map(|c| c.get(1));
+        let real = values.filter(|m| {
+            let v = m.as_str();
+            // "Bearer authentication" is prose: a token has a digit.
+            env_value_is_credential(v) && shannon_entropy(v) >= 3.0 && (words || v.bytes().any(|b| b.is_ascii_digit()))
+        });
+        out.extend(real.map(|m| m.range()));
+    }
+    if env {
+        let open = OPEN_ASSIGN.captures_iter(line).map(|c| (c, true));
+        for (c, open) in INLINE_ASSIGN.iter().flat_map(|re| re.captures_iter(line)).map(|c| (c, false)).chain(open) {
+            let (Some(name), Some(v)) = (c.get(1), c.get(2)) else { continue };
+            // What marks a cut, or closes the quote around the command, is no
+            // part of the value, nor are the words after it.
+            let written = if open { v.as_str().split('…').next().unwrap_or_default() } else { v.as_str() };
+            let written = written.trim_end_matches(['…', '`']);
+            let value = without_colours(written);
+            let least = if open || v.as_str().contains('…') { CUT_MIN } else { MADE_UP_MIN };
+            if variable_is_credential(name.as_str(), bare_value(&value), least) {
+                out.push(v.start()..v.start() + written.len());
+            }
+        }
+    }
+    out
+}
+
+/// A made-up value is at least this long…
+const MADE_UP_MIN: usize = 16;
+/// …and one cut short is taken from this many of its characters on.
+const CUT_MIN: usize = 8;
+
+/// Whether `value` reads like the credential its variable's `name` says it
+/// is. After a last word like `PASSWORD` or `SECRET`, short of what only says
+/// which one ([`which_one`]), it can be any text, short of code that names one
+/// (`config.db.password`). A `KEY`, a `TOKEN` or an `AUTH`, and any of these
+/// words elsewhere in the name (`DB_PASSWORD_EU`, `TOKEN_GITHUB`), is as often
+/// a setting's (`JIRA_KEY`, `SSH_KEY_PATH`), so there the value has to read as
+/// made up ([`reads_made_up`], from `least` characters on). Never `$TOKEN`, a
+/// placeholder, a number, a path, or what the name says is no credential
+/// ([`names_no_credential`]).
+fn variable_is_credential(name: &str, value: &str, least: usize) -> bool {
+    if !name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') || name.starts_with("NEXT_PUBLIC_") {
+        return false;
+    }
+    if value.starts_with(['/', '~', '.']) || !(env_value_is_credential(value) || least == CUT_MIN && is_cut_value(value)) {
+        return false;
+    }
+    let last = which_one(name);
+    if ["PASSWORD", "PASSWD", "PWD", "SECRET", "CREDENTIAL", "CREDENTIALS"].iter().any(|w| last.ends_with(w)) {
+        // `correct.horse.battery` may be one: code says what it reads.
+        return !(value.contains('.') && names_credential(value) && is_words(value));
+    }
+    let words = || name.split('_').map(|w| w.trim_end_matches(|c: char| c.is_ascii_digit())).map(|w| w.strip_suffix('S').unwrap_or(w));
+    let password = words().any(|w| w == "PWD" || ["PASSWORD", "PASSWD", "SECRET", "CREDENTIAL"].iter().any(|p| w.ends_with(p)));
+    let key = ends_in_key(name) || words().any(|w| w == "KEY" || w == "AUTH" || w.ends_with("APIKEY") || w.ends_with("TOKEN"));
+    // A password is often shorter than a key.
+    let least = if password { CUT_MIN } else { least };
+    (password || key && !names_no_credential(name, value)) && !is_path(value) && reads_made_up(value, least)
+}
+
+/// Whether the last word of `name`, short of which one it is, ends in `KEY`,
+/// `TOKEN` or `AUTH` (`SSHKEY`, `GOOGLE_OAUTH`).
+fn ends_in_key(name: &str) -> bool {
+    let last = which_one(name);
+    let last = last.strip_suffix('S').unwrap_or(last);
+    ["KEY", "TOKEN", "AUTH"].iter().any(|w| last.ends_with(w))
+}
+
+/// Whether a `KEY`, a `TOKEN` or an `AUTH` in `name` is no credential's: a
+/// public key, a key that only tells one request or one cached thing from
+/// another, and the id or the digest of a key.
+fn names_no_credential(name: &str, value: &str) -> bool {
+    const PUBLIC: [&str; 3] = ["PUBLIC_KEY", "PUBLISHABLE_KEY", "ANON_KEY"];
+    const OF_A_REQUEST: [&str; 3] = ["IDEMPOTENCY_KEY", "DEDUPE_KEY", "DEDUPLICATION_KEY"];
+    let which = which_one(name);
+    if ends_in_key(name) {
+        // What comes last says what it is: `IDEMPOTENCY_SERVICE_API_KEY` and
+        // `CACHE_ENCRYPTION_KEY` are credentials.
+        let ends = |words: &[&str]| words.iter().any(|w| which.ends_with(w));
+        // Words and a digest of what is cached.
+        let cached = |part: &str| is_words(part) || part.bytes().all(|b| b.is_ascii_hexdigit());
+        let id = plain_id(value);
+        return PUBLIC.iter().any(|k| which.strip_suffix('S').unwrap_or(which).ends_with(k))
+            || ends(&OF_A_REQUEST) && id.is_some()
+            || ends(&["CACHE_KEY"]) && id.is_some_and(|id| id.split(['-', '_', ':', '/']).all(cached));
+    }
+    let last = |name: &str| name.rsplit('_').next().unwrap_or_default().to_string();
+    PUBLIC.iter().chain(&OF_A_REQUEST).any(|k| name.contains(k))
+        || matches!(last(which).as_str(), "ID" | "IDS" | "FINGERPRINT")
+        || names_a_digest(&last(name))
+}
+
+/// `value`, short of what closes the list or the string around it, when it
+/// is made of an id's characters alone (with any other, more than one thing
+/// may be in it: `KEY=…&TOKEN=…`) and starts like no provider's token.
+fn plain_id(value: &str) -> Option<&str> {
+    let id = value.trim_end_matches(['\\', ',', ';', ')']);
+    let plain = id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:/".contains(&b));
+    (plain && !PUBLIC_PREFIX.is_match(id)).then_some(id)
+}
+
+/// Whether `value` is a file's or an object's path with no `/` in front, or a
+/// cloud resource's name (`arn:aws:…`): folders with names, then anything. A
+/// base64 key has a `/` too, and no words before it: with no extension to
+/// tell, the first folder is lower-case. A path has no `:`.
+fn is_path(value: &str) -> bool {
+    let Some(value) = plain_id(value) else { return false };
+    if value.starts_with("arn:") {
+        return true;
+    }
+    let Some((folders, file)) = value.rsplit_once('/') else { return false };
+    static EXTENSION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\.[A-Za-z][A-Za-z0-9]{0,5}$").unwrap());
+    let first = folders.split('/').next().unwrap_or_default();
+    let word = first.len() >= 4 && first.bytes().all(|b| b.is_ascii_lowercase() || b"-_.".contains(&b));
+    !value.contains(':') && is_words(folders) && (word || EXTENSION.is_match(file))
+}
+
+/// `name` without what follows its last word and only says which one it is
+/// (`API_KEY_2`, `API_KEY_V2`, `DB_PASSWORD_PRODUCTION`, `API_KEY_CI_TEST_1`).
+fn which_one(name: &str) -> &str {
+    static WHICH: LazyLock<Regex> = LazyLock::new(|| {
+        let environments = "PROD|PRODUCTION|STAGING|STAGE|DEV|DEVELOPMENT|TEST|TESTING|LOCAL|LIVE|SANDBOX|PREVIEW|QA|UAT|CI";
+        Regex::new(&format!("(?:_(?:{environments}|V)?|[0-9]+)+$")).unwrap()
+    });
+    &name[..WHICH.find(name).map_or(name.len(), |m| m.start())]
+}
+
+/// [`reads_made_up`] of a whole value.
+fn reads_random(value: &str) -> bool {
+    reads_made_up(value, MADE_UP_MIN)
+}
+
+/// Whether `value` reads like a made-up key rather than a name for
+/// something: `least` or more characters with no space, a digit among them,
+/// as varied as a random one, and not words (digits alone are).
+fn reads_made_up(value: &str, least: usize) -> bool {
+    // A short one can't have 3.5 bits a character.
+    let varied = (value.len() as f64).log2() - 0.5;
+    value.len() >= least
+        && !value.contains(char::is_whitespace)
+        && value.bytes().any(|b| b.is_ascii_digit())
+        && (shannon_entropy(value) >= varied.min(3.5) || is_hex_secret(value))
+        && !value.contains("://")
+        && !is_words(value)
+}
+
+/// Whether the start of a value that was cut short could be a credential's:
+/// no stand-in, and no reference to another variable.
+fn is_cut_value(value: &str) -> bool {
+    value.len() >= CUT_MIN && !says_placeholder(value) && !value.starts_with('$')
+}
+
+/// Whether `value` reads as the credential an MCP config's `env` rule asks
+/// about, when its name has a word for one. Pure.
+pub(crate) fn reads_as_credential(value: &str) -> bool {
+    env_value_is_credential(value)
+}
+
+/// Whether `text` holds a private key. Pure.
+pub(crate) fn holds_private_key(text: &str) -> bool {
+    let without = |text: &str| crate::findings::withhold_keys(text, crate::findings::Unfinished::StopsAtOtherText, &mut |_| {});
+    text.contains("BEGIN") && without(text) != text
+}
+
+/// Where `text`, from an MCP config, holds a credential whatever it is
+/// called: what a scan finds, and [`carried_credentials`]. They may overlap,
+/// in no order. Pure.
+pub(crate) fn credentials_in(text: &str) -> Vec<Bytes> {
+    let (mut starts, mut lines, mut start) = (Vec::new(), Vec::new(), 0);
+    for (line, n) in text.split('\n').zip(1..) {
+        // A shorter one holds nothing a rule knows.
+        if line.len() >= CUT_MIN {
+            starts.push(start);
+            lines.push((n, line.to_string()));
+        }
+        start += line.len() + 1;
+    }
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let file = AddedFile { path: MCP_CONFIG_FILES[0].into(), lines, ..AddedFile::default() };
+    let found = credential_spots(std::slice::from_ref(&file), &[]).into_iter().flat_map(|spot| spot.at);
+    let carried = file.lines.iter().enumerate().flat_map(|(i, (_, line))| carried_credentials(line, true).into_iter().map(move |at| (i, at)));
+    found.chain(carried).map(|(i, at)| starts[i] + at.start..starts[i] + at.end).collect()
+}
+
+/// Whether `value` is words, joined by hyphens, dots or the like
+/// (`node-modules-v3-linux`, `keys/deploy_ed25519`,
+/// `process.env.API_TOKEN`): each letters of one case, a capital first or in
+/// camel case, with numbers only after a word.
+pub(crate) fn is_words(value: &str) -> bool {
+    static WORD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:(?:[A-Z]?[a-z]+|[A-Z]+)[0-9]*(?:[A-Z][a-z]+[0-9]*)*|[0-9]+)$").unwrap()
+    });
+    value.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).all(|w| WORD.is_match(w))
+}
+
+/// Where a text the journal may have cut holds a credential cut short, too
+/// short for the rule that knows it whole: a provider's prefix with
+/// [`CUT_MIN`] or more of its own characters, the value of a quoted `api_key`
+/// or the like whose closing quote is gone, a URL's password with no `@` yet,
+/// a named AWS secret under its 40 characters, or half or more of a `known`
+/// one (never under [`MIN_KNOWN_SECRET_LEN`] characters). The journal keeps the
+/// first 120 characters of a command and of a result's first line, and a
+/// stalled stage's notice the first 59 of its command and a `…` with more
+/// words after it: so each is looked for at the end of `text` and before a
+/// `…`. Colour codes and written line breaks read as spaces; a value that may
+/// hold an escape is looked for as it is written too.
+pub(crate) fn cut_credentials(text: &str, known: &[KnownSecret]) -> Vec<Bytes> {
+    const END: &str = r"(?:…|\.\.\.\z|\z)";
+    static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+        let shapes: Vec<String> = TOKEN_SHAPES.iter().map(|(p, of)| format!("{p}{of}{{{CUT_MIN},}}")).collect();
+        Regex::new(&format!(r"{EDGE}({}){END}", shapes.join("|"))).unwrap()
+    });
+    static QUOTED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(r#"(?i){EDGE}{GENERIC_NAME}(?:{QUOTE})?\s*(?::|=|:=|=>)\s*{QUOTE}([^"'\s…]{{{CUT_MIN},}}?){END}"#)).unwrap()
+    });
+    static URL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(r"(?i)([a-z][a-z0-9+.\-]*)://[^/\s:@\[]+:([^@\s/…]{{{CUT_MIN},}}?){END}")).unwrap()
+    });
+    static AWS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"(?i)secret_?(?:access_?)?key(?:{QUOTE})?\s*[:=>]+\s*(?:{QUOTE})?([A-Za-z0-9/+]{{{CUT_MIN},39}}){END}"
+        ))
+        .unwrap()
+    });
+    let written = colours_as_spaces(text);
+    let text = breaks_as_spaces(&written);
+    let mut out: Vec<Bytes> = Vec::new();
+    // `docker://node:20-alpine` is an image and its tag.
+    let urls = URL.captures_iter(&written).filter(|c| !["docker", "oci"].contains(&c[1].to_ascii_lowercase().as_str()));
+    // …and `http://localhost:5000"` is a host with its port, and what may
+    // follow one.
+    let port = |v: &str| {
+        let after = v.trim_start_matches(|c: char| c.is_ascii_digit());
+        (1..=5).contains(&(v.len() - after.len())) && after.starts_with(['"', '\'', '`', '\\', ')', ']', '}', '>', ',', ';', '?', '#', '-'])
+    };
+    let urls = urls.filter_map(|c| c.get(2)).filter(|m| is_cut_value(m.as_str()) && !port(m.as_str()));
+    let aws = AWS.captures_iter(&text).filter_map(|c| c.get(1)).filter(|m| is_cut_value(m.as_str()) && !is_words(m.as_str()));
+    out.extend(urls.chain(aws).map(|m| m.range()));
+    for token in TOKEN.captures_iter(&escapes_as_spaces(&written)).filter_map(|c| c.get(1)) {
+        // The dots after it mark the cut.
+        let written = token.as_str().trim_end_matches('.');
+        let rest = &written[PUBLIC_PREFIX.find(written).map_or(0, |m| m.end())..];
+        if rest.len() >= CUT_MIN && !is_plain_words(rest) {
+            out.push(token.start()..token.start() + written.len());
+        }
+    }
+    let as_written = matches!(text, Cow::Owned(_)).then_some(&*written);
+    for read in [Some(&*text), as_written].into_iter().flatten() {
+        for value in QUOTED.captures_iter(read).filter_map(|c| c.get(1)) {
+            if is_cut_value(value.as_str()) && reads_made_up(value.as_str(), CUT_MIN) {
+                out.push(value.range());
+            }
+        }
+        let ends = read.match_indices('…').map(|(at, _)| at).chain([read.trim_end_matches('.').len()]);
+        for end in ends {
+            out.extend(known.iter().filter_map(|k| {
+                let least = MIN_KNOWN_SECRET_LEN.max(k.value.len().div_ceil(2));
+                let mut starts = (least..k.value.len()).rev().filter_map(|n| k.value.get(..n));
+                starts.find(|start| read[..end].ends_with(start)).map(|start| end - start.len()..end)
+            }));
+        }
+    }
+    out
+}
+
+/// Lower-case words, with numbers when there are several, or a stand-in: what
+/// follows a prefix in a name that only starts like a token
+/// (`npm_config_registry`, `xai-grok-2-latest`, `ghp_xxxxxxxx`).
+fn is_plain_words(rest: &str) -> bool {
+    let lower = |w: &str| w.bytes().all(|b| b.is_ascii_lowercase());
+    let plain = |w: &str| lower(w.trim_end_matches(|c: char| c.is_ascii_digit()));
+    distinct_chars(rest) < 5
+        || says_placeholder(rest)
+        || lower(rest)
+        || (rest.starts_with(|c: char| c.is_ascii_lowercase())
+            && rest.contains(['-', '_', '.'])
+            && rest.split(['-', '_', '.']).all(plain))
 }
 
 /// Scan the added lines of `files` and return the first [`MAX_FINDINGS`]

@@ -28,7 +28,8 @@ interface SyncPrefsState extends SyncPrefs {
   consumeJustEnabled: (kind: SyncKind) => boolean;
   /** The last push attempt per kind (`get_sync_status`), for the line under
    *  each toggle, and what the service refused: library items (#799), runs
-   *  and, in their own list, run details (#1603, #1624). Unreadable ⇒ nothing
+   *  and, in their own list, run details (#1603, #1624), and the runs sent
+   *  with credentials withheld (#1818). Unreadable ⇒ nothing
    *  recorded (the lines stay hidden). */
   status: SyncStatus;
   loadStatus: () => Promise<void>;
@@ -55,6 +56,9 @@ const NO_STATUS: SyncStatus = {
   libraryRejected: [],
   historyRefused: [],
   historyDetailRefused: [],
+  historyWithheld: [],
+  historyHeldDetails: [],
+  historyRunsHeld: false,
   historyRunCap: null,
 };
 
@@ -125,6 +129,9 @@ export const useSyncPrefsStore = create<SyncPrefsState>((set, get) => ({
         libraryRejected: Array.isArray(s?.libraryRejected) ? s.libraryRejected : [],
         historyRefused: Array.isArray(s?.historyRefused) ? s.historyRefused : [],
         historyDetailRefused: Array.isArray(s?.historyDetailRefused) ? s.historyDetailRefused : [],
+        historyWithheld: Array.isArray(s?.historyWithheld) ? s.historyWithheld : [],
+        historyHeldDetails: Array.isArray(s?.historyHeldDetails) ? s.historyHeldDetails : [],
+        historyRunsHeld: s?.historyRunsHeld === true,
         historyRunCap: typeof s?.historyRunCap === "number" ? s.historyRunCap : null,
       };
     } catch {

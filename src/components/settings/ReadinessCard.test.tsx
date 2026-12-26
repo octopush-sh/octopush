@@ -105,6 +105,53 @@ describe("ReadinessCard · repo hooks (#1596)", () => {
     expect(screen.getByTestId("readiness-row-repo-hooks")).toHaveTextContent("beta");
   });
 
+  it("opens to every field of an MCP server's entry (#2092)", async () => {
+    const servers = [{ name: "db", runs: "npx db", fields: [{ name: "headersHelper", value: "./scripts/headers.sh" }] }];
+    unapprovedRepoHooks.mockResolvedValue({ unapproved: [{ ...unapproved("a", "alpha"), servers }], unreadableRoutineIds: [] });
+    readinessCheck.mockResolvedValue([row({ id: "git", value: "2.39.3" })]);
+    render(<ReadinessCard />);
+    const hooks = await screen.findByTestId("readiness-row-repo-hooks");
+    fireEvent.click(within(hooks).getByRole("button", { name: "Whole message" }));
+    expect(hooks.innerHTML).toContain("MCP db · npx db\n  headersHelper · ./scripts/headers.sh");
+    // Data, in mono; a field keeps its indent when it wraps.
+    expect(within(hooks).getByText("MCP db · npx db")).toHaveClass("block", "font-mono");
+    expect(within(hooks).getByText("MCP db · npx db")).not.toHaveClass("pl-4");
+    expect(within(hooks).getByText("headersHelper · ./scripts/headers.sh")).toHaveClass("block", "font-mono", "pl-4");
+    expect(within(hooks).getByText("This repo's own Claude Code config runs 1 hook and 1 MCP server.")).not.toHaveClass("font-mono");
+  });
+
+  it("says which file to read when a row can't hold all it runs (#1922)", async () => {
+    const long = { ...unapproved("a", "alpha"), servers: [{ name: "db", runs: "npx db", cut: { file: ".mcp.json", more: 7 } }] };
+    unapprovedRepoHooks.mockResolvedValue({ unapproved: [long, unapproved("b", "beta")], unreadableRoutineIds: [] });
+    readinessCheck.mockResolvedValue([row({ id: "git", value: "2.39.3" })]);
+    render(<ReadinessCard />);
+    await waitFor(() => expect(screen.getAllByTestId("readiness-row-repo-hooks")).toHaveLength(2));
+    const lines = screen.getAllByTestId("repo-hooks-cut");
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toHaveTextContent("read the rest in .mcp.json before you approve. Run with these covers all of it.");
+    expect(lines[0]).toHaveClass("text-octo-warning");
+  });
+
+  it("lists what the user's settings turn off apart, and doesn't approve it (#1822)", async () => {
+    const part = {
+      ...unapproved("a", "alpha"), servers: [{ name: "db", runs: "npx db" }], hooksOff: true, approves: "c".repeat(64),
+    };
+    // The same version, whole, in another checkout: approving the part leaves it.
+    const whole = { ...unapproved("a", "alpha"), servers: part.servers, approves: "a".padEnd(64, "0") };
+    unapprovedRepoHooks.mockResolvedValue({ unapproved: [part, whole], unreadableRoutineIds: [] });
+    readinessCheck.mockResolvedValue([row({ id: "git", value: "2.39.3" })]);
+    render(<ReadinessCard />);
+    await waitFor(() => expect(screen.getAllByTestId("readiness-row-repo-hooks")).toHaveLength(2));
+    const [first] = screen.getAllByTestId("readiness-row-repo-hooks");
+    expect(first).toHaveTextContent("This repo's own Claude Code config runs 1 MCP server.");
+    expect(first.innerHTML).toContain("Off by your Claude Code settings, so not part of this approval:\nStop · say done");
+    expect(first.innerHTML).not.toContain("won't run in this crew");
+    fireEvent.click(within(first).getByRole("button", { name: "Run with these" }));
+    expect(acknowledgeRepoHooks).toHaveBeenCalledWith("a", "c".repeat(64));
+    await waitFor(() => expect(screen.getAllByTestId("readiness-row-repo-hooks")).toHaveLength(1));
+    expect(screen.getByTestId("readiness-row-repo-hooks")).toHaveTextContent("runs 1 hook and 1 MCP server");
+  });
+
   it("adds no row when every project's hooks are approved", async () => {
     readinessCheck.mockResolvedValue([row({ id: "git", value: "2.39.3" })]);
     render(<ReadinessCard />);
@@ -214,6 +261,26 @@ describe("ReadinessCard · recommended Claude Code note", () => {
     expect(line).toHaveAttribute("data-tour", "settings-readiness-gateway-key");
     expect(line).toHaveClass("text-octo-warning");
     expect(within(r).queryByTestId("readiness-notice")).not.toBeInTheDocument();
+  });
+
+  it("warns under the Claude Code row that Sonnet 5.6 refuses the thinking override", async () => {
+    const thinkingNotice =
+      "CLAUDE_CODE_EXTRA_BODY sets thinking to disabled or between_tools, which Sonnet 5.6 (the sonnet alias) refuses: crew stages on Sonnet will fail. Remove that override, or pin those stages to claude-sonnet-5-5.";
+    readinessCheck.mockResolvedValue([row({ id: "claude", label: "Claude Code", value: "2.1.354", thinkingNotice })]);
+    render(<ReadinessCard />);
+    const r = await screen.findByTestId("readiness-row-claude");
+    expect(r).toHaveAttribute("data-status", "ok");
+    const line = within(r).getByTestId("readiness-thinking-notice");
+    expect(line).toHaveTextContent(thinkingNotice);
+    expect(line).toHaveAttribute("data-tour", "settings-readiness-sonnet-thinking");
+    expect(line).toHaveClass("text-octo-warning");
+  });
+
+  it("shows no thinking warning when the row has none", async () => {
+    readinessCheck.mockResolvedValue([row({ id: "claude", label: "Claude Code", value: "2.1.354", thinkingNotice: null })]);
+    render(<ReadinessCard />);
+    const r = await screen.findByTestId("readiness-row-claude");
+    expect(within(r).queryByTestId("readiness-thinking-notice")).not.toBeInTheDocument();
   });
 
   it("shows no gateway warning when the row has none", async () => {

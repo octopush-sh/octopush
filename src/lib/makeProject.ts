@@ -44,7 +44,9 @@ export function staysLine(c: ProjectContents, here: boolean): string {
   const kept = inOctopush(c, here);
   if (c.place === "gone") return `The folder isn't there now.${kept.length > 0 ? ` What Octopush keeps of it stays: ${listed(kept)}.` : ""}`;
   const all = c.sketchbook ? "Everything in the Sketchbook becomes this one project, every idea in it" : "Everything stays where it is";
-  return c.unread ? `${all}. ${CANT_READ}.` : `${all}: ${listed([...inFolder(c), ...kept])}.`;
+  if (c.unread) return `${all}. ${CANT_READ}.`;
+  const held = [...inFolder(c), ...kept];
+  return held.length > 0 ? `${all}: ${listed(held)}.` : `${all}.`;
 }
 
 /** Where it stays, under its path. */
@@ -79,6 +81,12 @@ export interface ConversationBrief {
 }
 
 const CUT = "(The rest of this message is in the conversation.)";
+const WENT_ON = "How the conversation went on:";
+
+/** The first message, as a brief holds it. Read from a brief without its
+ *  secrets it is without them too, one that only a later message names
+ *  included. */
+export const openingOf = (brief: string) => brief.split(`\n\n${WENT_ON}`)[0].replace(`\n\n${CUT}`, "");
 
 /** `text` up to `max` characters, ending with a whole word: half a word may be
  *  half a key, which nothing would know for one. Of one endless word, what fits. */
@@ -129,7 +137,7 @@ export function conversationBrief(messages: readonly ChatMessage[], max = BRIEF_
   const gap = left > 0 ? [`(${count(left, "message")} between these ${left === 1 ? "is" : "are"} left out. The conversation holds ${left === 1 ? "it" : "them"}.)`] : [];
   return {
     idea,
-    text: [idea, ...(cutFirst ? [CUT] : []), ...(turns.length > 0 ? ["How the conversation went on:", ...gap, ...kept] : [])].join("\n\n"),
+    text: [idea, ...(cutFirst ? [CUT] : []), ...(turns.length > 0 ? [WENT_ON, ...gap, ...kept] : [])].join("\n\n"),
     said: said.length,
     kept: turnsKept + 1,
     cutFirst,
@@ -178,21 +186,22 @@ export function deleteLines(name: string, c: ProjectContents): string[] {
           ? `“${name}” and its folder ${c.folder} go for good, with everything in it. ${CANT_READ}.`
           : `“${name}” and its folder ${c.folder} go for good, with everything in it${inside.length > 0 ? `: ${listed(inside)}` : ""}.`,
   ];
-  if (c.others.length > 0) {
-    const names = some(c.others.map((o) => `“${o}”`));
-    lines.push(c.others.length === 1 ? `${names} is another project in Octopush with files in this folder. Those files go too.` : `${names} are other projects in Octopush with files in this folder. Those files go too.`);
-  }
   const made = c.missionFolders.length;
   if (made > 0) {
     // Behind a link the repository stays, less the branches made for them.
     const branches = c.place === "link" ? ", and so do the branches Octopush made for them" : "";
     lines.push(made === 1 ? `The folder of 1 other mission goes too: ${folders(c.missionFolders)}${branches}.` : `The folders of ${made} other missions go too, in ${folders(c.missionFolders)}${branches}.`);
   }
+  if (c.others.length > 0) {
+    const names = some(c.others.map((o) => `“${o}”`));
+    lines.push(c.others.length === 1 ? `${names} is another project in Octopush, and it loses the files it has there.` : `${names} are other projects in Octopush, and they lose the files they have there.`);
+  }
   if (c.keptFolders.length > 0) {
     const one = c.keptFolders.length === 1;
     // Its files stay, but it is a checkout of this repository: the commits
-    // live in the project's folder. A link leaves them; a gone folder has none.
-    const history = c.place === "gone" || c.place === "link" ? "" : ` ${one ? "Its" : "Their"} git history is kept in this project's folder, so it goes: a commit you haven't pushed is lost.`;
+    // live in the project's folder, unless that is a checkout itself, a link
+    // or gone.
+    const history = c.place !== "here" || !c.history ? "" : ` ${one ? "Its" : "Their"} git history is kept in this project's folder, so it goes: a commit you haven't pushed is lost.`;
     lines.push(`Octopush didn't make ${folders(c.keptFolders)}, so ${one ? "that folder stays" : "those folders stay"}.${history}`);
   }
   if (c.conversations > 0) lines.push(`${count(c.conversations, "conversation")} ${c.conversations === 1 ? "goes" : "go"} too.`);

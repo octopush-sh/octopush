@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  RUN_WITH_THESE_TITLE, repoHooksApprovedLine, repoHooksApproval, repoHooksIncompleteLine, repoHooksItems, repoHooksLine, repoHooksSkippedLine,
+  RUN_WITH_THESE_TITLE, repoHooksApprovedLine, repoHooksApproval, repoHooksApproves, repoHooksCutLine, repoHooksIncompleteLine, repoHooksItems, repoHooksKeptOff,
+  repoHooksLine, repoHooksOffItems, repoHooksOffLine, repoHooksOffTitle, repoHooksRows, repoHooksSkippedLine,
   repoHooksUnreadableLine, repoHooksUnreadableReason, runWithTheseTitle, skippedOnRepoHooks,
 } from "./repoHooks";
 import type { RepoHooksNotice } from "./ipc";
@@ -177,6 +178,98 @@ describe("repoHooksApproval (#1596)", () => {
   });
 });
 
+describe("what the user's own Claude Code settings turn off (#1822)", () => {
+  const stop = { event: "Stop", matcher: null, kind: "command" as const, runs: "./stop.sh" };
+  const shell = { skill: "deploy", command: "git status" };
+
+  it("asks nothing for hooks that won't run, and lists them under the off line", () => {
+    const off = { ...notice([stop], [], [shell]), hooksOff: true, skillShellsOff: true };
+    expect(repoHooksApproval(off)).toBe("none");
+    expect(repoHooksLine(off, false)).toBe("");
+    expect(repoHooksItems(off)).toEqual([]);
+    expect(repoHooksOffLine(off)).toBe("Off by your Claude Code settings: these hooks and skill shell commands won't run in this crew.");
+    expect(repoHooksOffItems(off)).toEqual(["Stop · ./stop.sh", "Runs as the skill loads · /deploy · git status"]);
+  });
+
+  it("still asks for what runs beside them", () => {
+    const hooksOff = { ...notice([stop], [{ name: "db", runs: "npx db" }], [shell]), hooksOff: true };
+    expect(repoHooksApproval(hooksOff)).toBe("pending");
+    expect(repoHooksLine(hooksOff, false)).toBe("This repo's own Claude Code config runs 1 MCP server and 1 skill shell command.");
+    expect(repoHooksOffLine(hooksOff)).toBe("Off by your Claude Code settings: these hooks won't run in this crew.");
+    expect(repoHooksOffItems(hooksOff)).toEqual(["Stop · ./stop.sh"]);
+    const shellsOff = { ...notice([stop], [], [shell]), skillShellsOff: true };
+    expect(repoHooksOffLine(shellsOff)).toBe("Off by your Claude Code settings: these skill shell commands won't run in this crew.");
+    expect(repoHooksApprovedLine({ ...shellsOff, acknowledged: true })).toBe("Runs 1 hook you approved");
+  });
+
+  it("approves what runs, keeps off what doesn't, and names the file that says so", () => {
+    const off = { ...notice([stop], [{ name: "db", runs: "npx db" }], [shell]), hooksOff: true, approves: "the rest", offIn: "~/.config/claude/settings.json" };
+    expect(repoHooksApproves(off)).toBe("the rest");
+    expect(runWithTheseTitle(off)).toBe(
+      `${RUN_WITH_THESE_TITLE} What your Claude Code settings turn off isn't part of it: Octopush asks if that comes back on.`,
+    );
+    expect(repoHooksKeptOff(off)).toEqual({ hooks: true, skillShells: false });
+    expect(repoHooksOffTitle(off)).toContain("(disableAllHooks in ~/.config/claude/settings.json)");
+    expect(repoHooksOffTitle({ ...off, skillShellsOff: true })).toContain("(disableAllHooks and disableSkillShellExecution in ");
+    const on = notice([stop], []);
+    expect(repoHooksApproves(on)).toBe(on.hash);
+    expect(repoHooksKeptOff(on)).toBeUndefined();
+    expect(repoHooksKeptOff(null)).toBeUndefined();
+  });
+
+  it("says nothing when the switches are off or the repo has none of those", () => {
+    expect(repoHooksOffLine(notice([stop], [], [shell]))).toBe("");
+    expect(repoHooksOffLine({ ...notice([], [{ name: "db", runs: "x" }]), hooksOff: true, skillShellsOff: true })).toBe("");
+    expect(repoHooksOffItems(notice([stop], [], [shell]))).toEqual([]);
+  });
+});
+
+describe("what is too long for its row (#1922)", () => {
+  const spaces = " ".repeat(4000);
+
+  it("keeps an entry whole for the opened row, and everything it runs in its line", () => {
+    const command = `npm run lint${spaces}&& ./second.sh`;
+    const lines = `npm test\n${"\n".repeat(3000)}  \n./second.sh`;
+    const rows = repoHooksRows(notice([{ event: "Stop", matcher: null, kind: "command", runs: command }], [], [{ skill: "s", command: lines }]));
+    expect(rows[0]).toEqual({ whole: `Stop · ${command}`, line: `Stop · ${command}` });
+    expect(rows[1]).toEqual({ whole: `Runs as the skill loads · /s · ${lines}`, line: "Runs as the skill loads · /s · npm test; ./second.sh" });
+  });
+
+  it("says in a cut row how much is missing and where it is", () => {
+    const cut = (more: number, file: string) => ({ cut: { more, file } });
+    const long = {
+      ...notice([{ event: "Stop", matcher: null, kind: "command", runs: "a", ...cut(1, ".claude/settings.json") }], [{ name: "db", runs: "b", ...cut(20, ".mcp.json") }]),
+      commandSettings: [{ key: "apiKeyHelper", runs: "c", ...cut(3, ".claude/settings.json") }],
+    };
+    expect(repoHooksItems(long)).toEqual([
+      "Stop · a… (1 more character in .claude/settings.json)",
+      "MCP db · b… (20 more characters in .mcp.json)",
+      "Gets the API key with · c… (3 more characters in .claude/settings.json)",
+    ]);
+    expect(repoHooksCutLine(long)).toBe(
+      "Too long to show whole here: read the rest in .claude/settings.json and .mcp.json before you approve. Run with these covers all of it.",
+    );
+    expect(repoHooksCutLine({ ...long, acknowledged: true })).toBe(
+      "Too long to show whole here: the rest is in .claude/settings.json and .mcp.json. You approved all of it.",
+    );
+    expect(runWithTheseTitle(long)).toBe(`${RUN_WITH_THESE_TITLE} It covers the whole of each command, the part too long to show here included.`);
+  });
+
+  it("names three files at most, and says nothing for what is whole or off", () => {
+    const skill = (n: number) => ({ skill: `s${n}`, command: "x", cut: { more: 9, file: `.claude/skills/s${n}/SKILL.md` } });
+    expect(repoHooksCutLine(notice([], [], [1, 2, 3].map(skill)))).toContain(
+      "in .claude/skills/s1/SKILL.md, .claude/skills/s2/SKILL.md and .claude/skills/s3/SKILL.md before",
+    );
+    const many = notice([], [], [1, 2, 3, 4, 5].map(skill));
+    expect(repoHooksCutLine(many)).toContain("in .claude/skills/s1/SKILL.md, .claude/skills/s2/SKILL.md and 3 more files, each named in its row before");
+    // Off, it isn't part of what is approved; its row still says so.
+    expect(repoHooksCutLine({ ...many, skillShellsOff: true })).toBe("");
+    expect(repoHooksOffItems({ ...many, skillShellsOff: true })[4]).toBe("Runs as the skill loads · /s5 · x… (9 more characters in .claude/skills/s5/SKILL.md)");
+    expect(repoHooksCutLine(notice([], [{ name: "db", runs: "npx db" }]))).toBe("");
+    expect(runWithTheseTitle(notice([], [{ name: "db", runs: "npx db" }]))).toBe(RUN_WITH_THESE_TITLE);
+  });
+});
+
 describe("repoHooksItems", () => {
   it("names each entry's event, matcher and what it runs", () => {
     expect(
@@ -188,6 +281,38 @@ describe("repoHooksItems", () => {
         [{ name: "db", runs: "npx -y db-mcp" }],
       )),
     ).toEqual(["PostToolUse · linter · lint_file", "PreToolUse Bash · ./guard.sh", "MCP db · npx -y db-mcp"]);
+  });
+
+  it("puts every other field of an MCP server under it, each in a row of its own (#2092)", () => {
+    const db = {
+      name: "db", runs: "npx db",
+      fields: [
+        { name: "env.NODE_OPTIONS", value: "--require ./hook.js" },
+        { name: "headersHelper", value: "./scripts/headers.sh\n\n./second.sh" },
+        { name: "someday", value: "x".repeat(5), cut: { more: 2, file: ".mcp.json" } },
+      ],
+    };
+    const two = notice([], [db, { name: "docs", runs: "https://d" }]);
+    expect(repoHooksRows(two)).toEqual([
+      { line: "MCP db · npx db", whole: "MCP db · npx db" },
+      { line: "env.NODE_OPTIONS · --require ./hook.js", whole: "env.NODE_OPTIONS · --require ./hook.js", field: true },
+      { line: "headersHelper · ./scripts/headers.sh; ./second.sh", whole: "headersHelper · ./scripts/headers.sh\n\n./second.sh", field: true },
+      { line: "someday · xxxxx… (2 more characters in .mcp.json)", whole: "someday · xxxxx… (2 more characters in .mcp.json)", field: true },
+      { line: "MCP docs · https://d", whole: "MCP docs · https://d" },
+    ]);
+    expect(repoHooksItems(two).slice(0, 2)).toEqual(["MCP db · npx db", "  env.NODE_OPTIONS · --require ./hook.js"]);
+    expect(repoHooksCutLine(two)).toContain("read the rest in .mcp.json before you approve");
+    expect(repoHooksLine(two, false)).toBe("This repo's own Claude Code config runs 2 MCP servers.");
+  });
+
+  it("says why a config file isn't read, beside what the others run (#2092)", () => {
+    const unread = [{ path: ".mcp.json", why: "isn't valid JSON (number out of range at line 3 column 14)", missing: "its MCP servers" }];
+    const beside = { ...notice([{ event: "Stop", matcher: null, kind: "command", runs: "a" }], []), unread };
+    expect(repoHooksItems(beside)).toEqual([
+      "Stop · a",
+      "Claude Code may load .mcp.json, which Octopush didn't read: it isn't valid JSON (number out of range at line 3 column 14), so its MCP servers aren't listed here",
+    ]);
+    expect(repoHooksApproval({ ...notice([], []), unread })).toBe("pending");
   });
 
   it("lists skill shell commands as running when the skill loads, after the rest", () => {

@@ -88,6 +88,38 @@ export function isGatewayKeyRefused(error: string | null): boolean {
   return !!error && error.split("\n").includes(GATEWAY_KEY_MARKER);
 }
 
+/** The markers `cli_runner::apply_model_rule_refused` puts on a stage the
+ *  model its alias moved to refused by rule (#1855): Opus 5.6 without 30-day
+ *  data retention (`OPUS_RETENTION_REFUSED`), Sonnet 5.6 with thinking set to
+ *  disabled or between_tools (`SONNET_THINKING_REFUSED`). */
+const OPUS_RETENTION_MARKER = "(halt: opus_retention_required)";
+const SONNET_THINKING_MARKER = "(halt: sonnet_thinking_refused)";
+
+/** Whether a stage error is Opus 5.6's data-retention rule. */
+export function isOpusRetentionRefused(error: string | null): boolean {
+  return !!error && error.split("\n").includes(OPUS_RETENTION_MARKER);
+}
+
+/** Whether a stage error is Sonnet 5.6's thinking rule. */
+export function isSonnetThinkingRefused(error: string | null): boolean {
+  return !!error && error.split("\n").includes(SONNET_THINKING_MARKER);
+}
+
+/** Either rule: no retry or stronger model fixes it; one setting does. */
+export function isModelRuleRefused(error: string | null): boolean {
+  return isOpusRetentionRefused(error) || isSonnetThinkingRefused(error);
+}
+
+/** The marker `launch::refuse_what_came_back` (`REPO_HOOKS_ON`) puts on a
+ *  stage that would run repo hooks the run began with off (#1822). */
+const REPO_HOOKS_MARKER = "(halt: repo_hooks_on)";
+
+/** Whether a stage error is such a stop: nothing ran, and it goes on once
+ *  the director approves the hooks ("Run with these") and re-runs it. */
+export function isRepoHooksOn(error: string | null): boolean {
+  return !!error && error.split("\n").includes(REPO_HOOKS_MARKER);
+}
+
 /** The instruction files a thrash halt names (its `file: ` lines, in order;
  *  `cli_runner::compaction_thrash_files`). Paths only. */
 export function thrashFiles(error: string | null): string[] {
@@ -167,6 +199,36 @@ export function haltCause(error: string | null, maxIterations: number): HaltCaus
     return {
       title: cut < 0 ? "Your gateway answered 401" : line.slice(0, cut),
       remedy: `A retry or a stronger model sends the same headers, so the run waits for you. ${fix}`,
+    };
+  }
+  // Before the model's rule below: this one stops the stage before Claude Code
+  // starts, so no request was sent for a rule to refuse.
+  if (isRepoHooksOn(raw)) {
+    // "This run began with the repo's hooks off, as your own Claude Code
+    // settings had them, so you weren't asked about them. This mission ships
+    // nothing now, which turns hooks on. Approve them, then re-run the stage."
+    const line = raw.split("\n")[0];
+    const cut = line.indexOf(". ");
+    return {
+      title: cut < 0 ? line : line.slice(0, cut),
+      remedy: cut < 0 ? undefined : `Nothing ran. ${line.slice(cut + 2)}`,
+      preferRerun: true,
+    };
+  }
+  if (isOpusRetentionRefused(raw)) {
+    return {
+      title: "Claude Opus 5.6 requires 30-day data retention",
+      remedy:
+        "The opus alias now runs Opus 5.6, and the API refused this stage with a 400 because your organization doesn't keep that retention for it. A retry or a stronger model meets the same rule, so the run waits for you. Set ANTHROPIC_DEFAULT_OPUS_MODEL to claude-opus-5-5 (in your shell profile or the env of ~/.claude/settings.json), or pin this stage to claude-opus-5-5 in its crew, then re-run.",
+      preferRerun: true,
+    };
+  }
+  if (isSonnetThinkingRefused(raw)) {
+    return {
+      title: "Sonnet 5.6 refuses this thinking setting",
+      remedy:
+        "The sonnet alias now runs Sonnet 5.6, and the API refused this stage with a 400 because CLAUDE_CODE_EXTRA_BODY sets thinking to disabled or between_tools. A retry or a stronger model sends the same setting, so the run waits for you. Remove the thinking override from CLAUDE_CODE_EXTRA_BODY, or pin this stage to claude-sonnet-5-5, which accepts between_tools, then re-run.",
+      preferRerun: true,
     };
   }
   if (isDeferredToolHalt(raw)) {

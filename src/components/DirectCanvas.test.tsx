@@ -5,9 +5,10 @@ import type { Run } from "../lib/ipc";
 // DirectCanvas renders PipelineSetup (the launcher); stub it — its real form
 // reaches ipc/stores, absent in jsdom.
 vi.mock("./PipelineSetup", () => ({
-  PipelineSetup: ({ onEditPipeline }: any) => (
+  PipelineSetup: ({ onEditPipeline, onBegin }: any) => (
     <div>
       LAUNCHER
+      <button onClick={() => onBegin("p", "t", [], null, [], { hooks: true, skillShells: false })}>begin, hooks off</button>
       <button onClick={() => onEditPipeline(null)}>compose</button>
     </div>
   ),
@@ -32,6 +33,7 @@ vi.mock("./StageFocus", () => ({
   ),
 }));
 vi.mock("./direct/DirectResult", () => ({ DirectResult: () => <div>RESULTCARD</div> }));
+vi.mock("./direct/RepoHooksHalt", () => ({ RepoHooksHalt: ({ stage }: any) => <div>HOOKSHALT:{stage.id}</div> }));
 vi.mock("./RunLedger", () => ({ RunLedger: () => <div /> }));
 const TERMINAL = new Set(["completed", "aborted", "failed"]);
 vi.mock("./RunControlBar", () => ({
@@ -86,6 +88,15 @@ describe("DirectCanvas viewed-run routing", () => {
     expect(screen.getByText("LAUNCHER")).toBeInTheDocument();
   });
 
+  it("begins a run with what the launcher said won't run in it (#1822)", () => {
+    const begin = vi.fn(async () => {});
+    useRunsStore.setState({ begin });
+    useRunsStore.getState().selectRun("w1", null);
+    render(<DirectCanvas active workspaceId="w1" defaultTask="" linkedIssueKey={null} workspacePath="/tmp" />);
+    fireEvent.click(screen.getByText("begin, hooks off"));
+    expect(begin).toHaveBeenCalledWith("w1", "p", "t", [], undefined, null, [], { hooks: true, skillShells: false });
+  });
+
   it("renders the run view for the selected (non-active) run when its detail is loaded", () => {
     useRunsStore.setState({ detailByRun: { r1: { run, stages: [] } } });
     useRunsStore.getState().selectRun("w1", "r1");
@@ -125,6 +136,19 @@ describe("DirectCanvas viewed-run routing", () => {
     unmount();
     show("done");
     expect(screen.queryByRole("button", { name: "Stop the current stage" })).not.toBeInTheDocument();
+  });
+
+  it("offers Run with these beside a halt on repo hooks, and beside no other halt (#1822)", () => {
+    const show = (error: string) => {
+      useRunsStore.setState({ detailByRun: { r1: { run: { ...run, status: "paused" }, stages: [{ ...mkStage("s1", 0, "failed"), error }] } } });
+      useRunsStore.getState().selectRun("w1", "r1");
+      return render(<DirectCanvas active workspaceId="w1" defaultTask="" linkedIssueKey={null} workspacePath="/tmp" />);
+    };
+    const { unmount } = show("This run began with the repo's hooks off.\n(halt: repo_hooks_on)");
+    expect(screen.getByText("HOOKSHALT:s1")).toBeInTheDocument();
+    unmount();
+    show("claude exited with an error");
+    expect(screen.queryByText(/HOOKSHALT/)).not.toBeInTheDocument();
   });
 
   it("asks for no decision while a sibling is still at work, and the running card keeps the beacon (#1944)", () => {

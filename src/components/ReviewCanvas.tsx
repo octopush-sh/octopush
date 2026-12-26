@@ -3,8 +3,8 @@
  *
  * Hosts the toolbar (Atelier, refined, #1352, spec §4.5: Diff / Editor and
  * the diff's source as small segmented controls; the Side by side, Ignore
- * whitespace, Tests and Commit history icons; the review pass; Accept all at
- * the end, next to the diff), the DiffView with one card per file, the
+ * whitespace, Tests and Commit history icons; the review pass; Accept all, the
+ * surface's ink primary, at the end, next to the diff, #1924), the DiffView with one card per file, the
  * "Why?" agent-origin drawer under the hunk that asked, the reject-undo
  * card and the test output.
  */
@@ -766,7 +766,7 @@ export function ReviewCanvas({
 
               {!readOnly && !turnView && (
                 <Button
-                  variant="raised"
+                  variant="ink"
                   icon={Check}
                   onClick={handleAcceptAll}
                   tour={tourId("review-accept-all")}

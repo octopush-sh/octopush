@@ -71,6 +71,7 @@ pub mod permissions;
 pub mod talk_procs;
 pub mod talk_shell;
 pub mod talk_stop;
+pub mod withhold;
 pub mod workspace;
 pub mod workspace_ports;
 pub mod workspace_setup;
@@ -252,6 +253,8 @@ pub fn run() {
             commands::list_project_templates,
             commands::project_contents,
             commands::keep_sketch,
+            commands::sketch_to_offer,
+            commands::sketch_offered,
             commands::claim_genesis_rename,
             commands::update_project_customization,
             commands::clear_project_tint,

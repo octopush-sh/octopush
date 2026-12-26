@@ -86,14 +86,15 @@ pub fn calm_plan_wait(resume_at: Option<i64>, other_hold: bool) -> bool {
 /// connection or a time-out, the relaunch's `interrupted` stamp, a Claude plan
 /// limit) rather than a standing one: Mission Control's `stalled`. Never a
 /// hook-deferred tool halt, a compaction thrash, an expired sign-in or a
-/// resume refused because its session began on another Claude account,
+/// resume refused because its session began on another Claude account, or a
+/// model's rule (Opus 5.6's retention, Sonnet 5.6's thinking, #1855),
 /// whatever its stderr tail says. Mirrors TS `isTransientHalt` (runStatus.ts);
 /// `src/lib/transientHalt.fixtures.json` pins the two. Word boundaries are
 /// ASCII, as in JavaScript.
 pub fn is_transient_halt(error: Option<&str>) -> bool {
     use crate::orchestrator::cli_runner::{
         is_account_switch_refused, is_compaction_thrash, is_deferred_tool_unavailable, is_gateway_key_refused,
-        is_plan_limit, is_sign_in_expired, is_skill_prompt_failed, is_tool_deferred,
+        is_model_rule_refused, is_plan_limit, is_sign_in_expired, is_skill_prompt_failed, is_tool_deferred,
     };
     static TRANSIENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(concat!(
@@ -116,6 +117,8 @@ pub fn is_transient_halt(error: Option<&str>) -> bool {
         || is_account_switch_refused(error)
         || is_skill_prompt_failed(error)
         || is_gateway_key_refused(error)
+        || is_model_rule_refused(error)
+        || crate::orchestrator::launch::is_repo_hooks_on(error)
     {
         return false;
     }
