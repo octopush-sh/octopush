@@ -1161,6 +1161,11 @@ pub const PRELUDE_PATH: &str =
 /// readonly).
 pub const PRELUDE_TOKEN: &str =
     "Not run: this mission ships nothing, and after the shell's profile a token is still set (a variable marked readonly can't be unset).";
+/// … after the profile, the finish step didn't hold whole (#2038, [`HELD`]
+/// unset): the askpass refuser, `GIT_SSH_COMMAND` or the push rewrite isn't
+/// in place, or the report's nonce is still set (a profile that marked one
+/// readonly).
+pub const PRELUDE_HELD: &str = "Not run: this mission ships nothing, and after the shell's profile the push rewrite, the askpass refuser or the SSH command isn't in place, or the report's nonce is still set (a variable marked readonly can't be changed).";
 /// What the prelude says, and goes on, when a credential blind isn't held
 /// after the profile (#1790), as the terminal does.
 pub const PRELUDE_BLINDS: &str = "This mission ships nothing, but cargo, glab or podman may use your sign-in here outside Octopush's check: the shell's \
@@ -1169,6 +1174,22 @@ pub const PRELUDE_BLINDS: &str = "This mission ships nothing, but cargo, glab or
 /// can't run.
 pub const PRELUDE_EXIT: i32 = 126;
 
+/// The variable the finish step sets to `1` when all it checks holds
+/// ([`FINISH_SH`]: shims first, no token, the refuser, the push rewrite,
+/// `GIT_SSH_COMMAND`, and the nonce unset), and unsets otherwise (#2038).
+const HELD: &str = "__octo_held";
+/// The variable whose `${…:?}` ends a refused prelude's shell when
+/// `command exit` didn't (#2038): the prelude sets it empty, so the
+/// expansion is always an error, which no function, alias or `enable -n`
+/// can turn into anything else.
+const STOP_NEVER: &str = "__octo_stop_never";
+
+/// Whether `name` is a shell identifier, which bash in POSIX mode can name
+/// to `unset -f` without an error.
+fn identifier(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 /// What the setup runner puts in front of the setup script when the
 /// terminal's shell is bash, sh or dash (#1788,
 /// `workspace_setup::PRELUDE_ENV`): the lines that read the barrier's
@@ -1176,23 +1197,37 @@ pub const PRELUDE_EXIT: i32 = 126;
 /// profile, from the folder of the login wrapper `env` names. `None`
 /// outside a barrier. zsh needs none: `.zlogin` already finishes. Pure.
 ///
-/// It fails closed (#1866): the step is read with `\command .`, so a
-/// function or alias the profile named `.` can't stand in for it; a step
-/// that can't be read, a PATH that doesn't start with the shims after it,
-/// or a token still set after it (a profile that marked PATH or a token
-/// readonly) ends the shell with [`PRELUDE_EXIT`] and one line on stderr
-/// ([`PRELUDE_UNREAD`], [`PRELUDE_PATH`], [`PRELUDE_TOKEN`]) before the
-/// script's first line. A credential blind that isn't held only gets a line
-/// on stderr ([`PRELUDE_BLINDS`]), and the script runs: the barrier itself
-/// holds without it. The checks use only `case` and expansions, which
-/// no function or alias can replace. A profile that redefines `command`
-/// itself is beyond it.
+/// It fails closed (#1866, #2038). It first clears what the profile could
+/// stand in front of it with, as `talk_shell`'s strict shell does: in POSIX
+/// mode (`POSIXLY_CORRECT`, an assignment no function or alias can take),
+/// where `unset` is found before a function of that name, it removes the
+/// functions named `unset`, `command`, `exit`, `unalias` and every
+/// [`SHIMMED`] program, and every alias, so `git` and `npm` in the script
+/// are the shims, never `alias npm=/opt/homebrew/bin/npm`; then POSIX mode
+/// goes back off unless the shell had it. The step is read with
+/// `\command .`. A step that can't be read, a PATH that doesn't start with
+/// the shims after it, a token still set after it, or anything else the
+/// step checks not in place ([`HELD`]: a profile that marked PATH,
+/// a token, `GIT_CONFIG_COUNT`, `GIT_ASKPASS` or the nonce readonly) ends
+/// the shell with [`PRELUDE_EXIT`] and one line on stderr
+/// ([`PRELUDE_UNREAD`], [`PRELUDE_PATH`], [`PRELUDE_TOKEN`],
+/// [`PRELUDE_HELD`]) before the script's first line. The checks use only
+/// `case` and expansions. Where `command` still isn't the builtin (`enable
+/// -n command`, which runs `/usr/bin/command` in a child, or a readonly
+/// function), the refusal ends the shell anyway, on the `${…:?}` error of
+/// [`STOP_NEVER`] carrying the same reason. A credential blind that isn't
+/// held only gets a line on stderr ([`PRELUDE_BLINDS`]), and the script
+/// runs: the barrier itself holds without it.
 pub fn setup_prelude(env: &HashMap<String, String>) -> Option<String> {
     let bin = sh_quote(terminal_bin(env)?);
     let login = env.get(LOGIN_ENV).filter(|l| !l.is_empty())?;
     let finish = sh_quote(&Path::new(login).parent()?.join(FINISH_FILE).to_string_lossy());
-    let refuse = |why: &str| format!("{{ \\command printf '%s\\n' {} >&2; \\command exit {PRELUDE_EXIT}; }}", sh_quote(why));
+    let refuse = |why: &str| {
+        let why = sh_quote(why);
+        format!("{{ \\command printf '%s\\n' {why} >&2; \\command exit {PRELUDE_EXIT}; {STOP_NEVER}=${{{STOP_NEVER}:?{why}}}; }}")
+    };
     let tokens: String = scrubbed_names().iter().map(|t| format!("${{{t}+x}}")).collect();
+    let (named, other): (Vec<&str>, Vec<&str>) = SHIMMED.iter().partition(|n| identifier(n));
     let (switches, held): (Vec<String>, Vec<String>) =
         BLINDS.iter().filter_map(|b| env.get(b.name).map(|value| (format!("${{{}-}}", b.name), sh_quote(value)))).unzip();
     let blinds = match switches.is_empty() {
@@ -1200,13 +1235,19 @@ pub fn setup_prelude(env: &HashMap<String, String>) -> Option<String> {
         false => format!("case {} in {}) ;; *) \\command printf '%s\\n' {} >&2 ;; esac\n", switches.join(":"), held.join(":"), sh_quote(PRELUDE_BLINDS)),
     };
     Some(format!(
-        "\\command test -r {finish} && \\command . {finish} || {}\n\
+        "__octo_px=${{POSIXLY_CORRECT+y}}:${{SHELLOPTS-}}:; POSIXLY_CORRECT=${{POSIXLY_CORRECT-y}}; \\unset -f unset command exit unalias {}; {HELD}=; {STOP_NEVER}=; \\unalias -a\n\
+         case $__octo_px in y*|*:posix:*) ;; *) \\unset POSIXLY_CORRECT; \\unset -f . {} 2>/dev/null || : ;; esac; \\unset -v __octo_px\n\
+         \\command test -r {finish} && \\command . {finish} || {}\n\
          case ${{PATH-}} in {bin}|{bin}:*) ;; *) {} ;; esac\n\
          case {tokens} in '') ;; *) {} ;; esac\n\
-         {blinds}",
+         case ${{{HELD}-}} in 1) ;; *) {} ;; esac\n\
+         {blinds}\\unset -v {HELD} {STOP_NEVER}\n",
+        named.join(" "),
+        other.join(" "),
         refuse(PRELUDE_UNREAD),
         refuse(PRELUDE_PATH),
         refuse(PRELUDE_TOKEN),
+        refuse(PRELUDE_HELD),
     ))
 }
 
@@ -2760,6 +2801,10 @@ const USER_ENV: &str = "OCTOPUSH_SHIP_NOTHING_USER_ENV";
 const BASHRC_FILE: &str = "bashrc";
 const ENV_FILE: &str = "env.sh";
 const FINISH_FILE: &str = "finish.sh";
+const BASH_ENV_FILE: &str = "bash_env.sh";
+/// Where the finish step keeps the user's own `BASH_ENV` while `BASH_ENV`
+/// names the barrier's [`BASH_ENV_FILE`], which reads it (#2038).
+const USER_BASH_ENV: &str = "OCTOPUSH_SHIP_NOTHING_USER_BASH_ENV";
 
 /// The login wrapper (#1788), with `@NAME@` for what [`login_script`]
 /// fills in. The PTY daemon runs it as the terminal's shell (`login -l`,
@@ -2832,6 +2877,21 @@ if [ -n "${ENV-}" ] && [ "$ENV" != @ENV_FILE@ ] && [ -r "$ENV" ]; then if . "$EN
 @FINISH_LINE@
 "#;
 
+/// What a bash that isn't interactive reads (#2038), as the file
+/// `BASH_ENV` names once the finish step ran ([`FINISH_SH`]): the user's
+/// own `BASH_ENV` file, if they had one ([`USER_BASH_ENV`]), then the
+/// finish step. So a `bash -l -c 'gh …'` that a setup script, a test
+/// command or a terminal starts, whose profile puts PATH back in its own
+/// order or exports a token, finishes after it: bash reads `BASH_ENV` after
+/// a login shell's profile. Unlike [`ENV_SH`], `BASH_ENV` keeps naming this
+/// file, so a bash it starts finishes too. A profile that exports its own
+/// `BASH_ENV` replaces it in that shell; bash in POSIX mode (`sh`) and dash
+/// read no `BASH_ENV` (docs/FEATURES.md). The user's file is read as an
+/// `if` condition, so its status never ends the shell under `bash -e`.
+const BASH_ENV_SH: &str = r#"if [ -n "${@USER_BASH_ENV@-}" ] && [ "$@USER_BASH_ENV@" != @BASH_ENV_FILE@ ] && [ -r "$@USER_BASH_ENV@" ]; then if . "$@USER_BASH_ENV@"; then :; fi; fi
+@FINISH_LINE@
+"#;
+
 /// The end of a bash, sh or dash terminal's startup, and the setup
 /// script's prelude (#1788): what [`zsh_finish`] does, in POSIX sh, with
 /// the barrier's paths written in, so a user file that unsets an
@@ -2839,8 +2899,12 @@ if [ -n "${ENV-}" ] && [ "$ENV" != @ENV_FILE@ ] && [ -r "$ENV" ]; then if . "$EN
 /// each token and any kept copy of one unset, the credential blinds
 /// ([`finish_blind_lines`]; one not held has its own count), the askpass refuser, the package script shell,
 /// `GIT_SSH_COMMAND` and each entry of the push rewrite the environment
-/// lost; then, in an interactive shell with a nonce, the report
-/// ([`ReportScanner`], `$$` the shell's own pid), and the nonce unset. It
+/// lost; `BASH_ENV` naming the barrier's [`BASH_ENV_SH`], the user's own
+/// kept in [`USER_BASH_ENV`], so a bash started below finishes too (#2038);
+/// then, in an interactive shell with a nonce, the report
+/// ([`ReportScanner`], `$$` the shell's own pid), the nonce unset, and
+/// [`HELD`] set to `1` only when all five parts of the report hold and the
+/// nonce is gone (the setup prelude refuses otherwise). It
 /// never ends the shell: each assignment is tried in a subshell first, and
 /// each unset is `command unset`, one name at a time, so a read-only PATH
 /// or token under `set -e` and `set -u` (which a non-interactive sh or dash
@@ -2875,6 +2939,15 @@ for __octo_n in @TOKENS@; do \command unset -v "$__octo_n" 2>/dev/null || :; don
 if (\command export GIT_ASKPASS="$__octo_askpass" SSH_ASKPASS="$__octo_askpass") </dev/null 2>/dev/null; then GIT_ASKPASS=$__octo_askpass; SSH_ASKPASS=$__octo_askpass; \command export GIT_ASKPASS SSH_ASKPASS; fi
 if (\command export @SCRIPT_SHELL_VAR@="$__octo_script") </dev/null 2>/dev/null; then @SCRIPT_SHELL_VAR@=$__octo_script; \command export @SCRIPT_SHELL_VAR@; fi
 if (\command export GIT_SSH_COMMAND="$__octo_ssh") </dev/null 2>/dev/null; then GIT_SSH_COMMAND=$__octo_ssh; \command export GIT_SSH_COMMAND; fi
+case ${BASH_ENV-} in
+  @BASH_ENV_FILE@) ;;
+  *) if [ -n "${BASH_ENV+set}" ]; then
+       if (\command export @USER_BASH_ENV@="$BASH_ENV") </dev/null 2>/dev/null; then @USER_BASH_ENV@=$BASH_ENV; \command export @USER_BASH_ENV@; fi
+     else
+       \command unset -v @USER_BASH_ENV@ 2>/dev/null || :
+     fi ;;
+esac
+if (\command export BASH_ENV=@BASH_ENV_FILE@) </dev/null 2>/dev/null; then BASH_ENV=@BASH_ENV_FILE@; \command export BASH_ENV; fi
 __octo_gc() {
   __octo_n=${GIT_CONFIG_COUNT:-0}
   case $__octo_n in ''|*[!0-9]*) __octo_n=0 ;; esac
@@ -2918,6 +2991,10 @@ case $- in
   *i*) if [ -n "${@NONCE@-}" ]; then \command printf '\033]@OSC@;barrier=%s:%s:%s:%s:%s:%s:%s:%s\007' "$@NONCE@" "$$" "$__octo_s" "$__octo_t" "$__octo_a" "$__octo_r" "$__octo_h" "$__octo_b"; fi ;;
 esac
 \command unset -v @NONCE@ 2>/dev/null || :
+case $__octo_s$__octo_t$__octo_a$__octo_r$__octo_h${@NONCE@+x} in
+  10111) @HELD@=1 ;;
+  *) \command unset -v @HELD@ 2>/dev/null || : ;;
+esac
 \command unset -v __octo_bin __octo_askpass __octo_script __octo_ssh __octo_p __octo_n __octo_i __octo_k __octo_v __octo_x __octo_s __octo_t __octo_b __octo_a __octo_r __octo_h 2>/dev/null || :
 "#;
 
@@ -2954,6 +3031,9 @@ fn finish_script(barrier: &Barrier) -> String {
         .replace("@BLIND_CHECKS@", &checks.join("\n"))
         .replace("@REWRITE@", &sh_quote(&rewrite_key()))
         .replace("@NONCE@", NONCE_ENV)
+        .replace("@HELD@", HELD)
+        .replace("@USER_BASH_ENV@", USER_BASH_ENV)
+        .replace("@BASH_ENV_FILE@", &sh_quote(&barrier.shell_dir.join(BASH_ENV_FILE).to_string_lossy()))
         .replace("@OSC@", &crate::workspace_setup::EXIT_OSC.to_string());
     format!("{SHELL_HEAD}{body}")
 }
@@ -2971,8 +3051,9 @@ fn finish_blind_lines(name: &str, value: &str) -> String {
 }
 
 /// The login wrapper's folder (#1788): the wrapper ([`login_script`]),
-/// bash's file ([`BASHRC_SH`]), sh's and dash's ([`ENV_SH`]) and the
-/// finish step they and the setup prelude read ([`finish_script`]).
+/// bash's file ([`BASHRC_SH`]), sh's and dash's ([`ENV_SH`]), the file
+/// `BASH_ENV` names below them ([`BASH_ENV_SH`], #2038) and the finish
+/// step they and the setup prelude read ([`finish_script`]).
 fn shell_files(barrier: &Barrier) -> Vec<(String, String)> {
     let finish = FINISH_LINE
         .replace("@FINISH@", &sh_quote(&barrier.shell_dir.join(FINISH_FILE).to_string_lossy()))
@@ -2982,6 +3063,16 @@ fn shell_files(barrier: &Barrier) -> Vec<(String, String)> {
         (LOGIN_WRAPPER.to_string(), login_script(barrier)),
         (BASHRC_FILE.to_string(), format!("{SHELL_HEAD}{}", BASHRC_SH.replace("@FINISH_LINE@", &finish))),
         (ENV_FILE.to_string(), format!("{SHELL_HEAD}{}", ENV_SH.replace("@USER_ENV@", USER_ENV).replace("@ENV_FILE@", &env_file).replace("@FINISH_LINE@", &finish))),
+        (
+            BASH_ENV_FILE.to_string(),
+            format!(
+                "{SHELL_HEAD}{}",
+                BASH_ENV_SH
+                    .replace("@USER_BASH_ENV@", USER_BASH_ENV)
+                    .replace("@BASH_ENV_FILE@", &sh_quote(&barrier.shell_dir.join(BASH_ENV_FILE).to_string_lossy()))
+                    .replace("@FINISH_LINE@", &finish)
+            ),
+        ),
         (FINISH_FILE.to_string(), finish_script(barrier)),
     ]
 }
@@ -5976,33 +6067,55 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
         // function or alias named `.`, then PATH and the tokens checked.
         let prelude = setup_prelude(&env).expect("a prelude");
         let lines: Vec<&str> = prelude.lines().collect();
-        assert_eq!(lines.len(), 4, "{prelude}");
+        assert_eq!(lines.len(), 8, "{prelude}");
+        // #2038: each refusal ends the shell on an expansion error when
+        // `command exit` didn't.
+        let refuse = |why: &str| {
+            let why = sh_quote(why);
+            format!("{{ \\command printf '%s\\n' {why} >&2; \\command exit 126; __octo_stop_never=${{__octo_stop_never:?{why}}}; }}")
+        };
+        // #2038: in POSIX mode, the functions that could stand in for the
+        // prelude's own words or a shim, then every alias; POSIX mode back
+        // off unless the shell had it, and the names bash in POSIX mode
+        // won't take only then.
+        let named: Vec<&str> = SHIMMED.iter().copied().filter(|n| !n.contains('-')).collect();
         assert_eq!(
             lines[0],
-            "\\command test -r '/data/ship-nothing/shell-ab12/finish.sh' && \\command . '/data/ship-nothing/shell-ab12/finish.sh' || \
-             { \\command printf '%s\\n' 'Not run: this mission ships nothing, and the process barrier'\\''s finish step couldn'\\''t be read.' >&2; \\command exit 126; }"
+            format!(
+                "__octo_px=${{POSIXLY_CORRECT+y}}:${{SHELLOPTS-}}:; POSIXLY_CORRECT=${{POSIXLY_CORRECT-y}}; \\unset -f unset command exit unalias {}; __octo_held=; __octo_stop_never=; \\unalias -a",
+                named.join(" ")
+            )
         );
         assert_eq!(
             lines[1],
+            "case $__octo_px in y*|*:posix:*) ;; *) \\unset POSIXLY_CORRECT; \\unset -f . docker-compose podman-compose 2>/dev/null || : ;; esac; \\unset -v __octo_px"
+        );
+        assert!(!lines[0].contains("case ") && !lines[0].contains("if "), "no reserved word an alias could replace before the aliases are gone");
+        assert_eq!(
+            lines[2],
             format!(
-                "case ${{PATH-}} in '/data/ship-nothing/ws-ab12'|'/data/ship-nothing/ws-ab12':*) ;; *) {{ \\command printf '%s\\n' {} >&2; \\command exit 126; }} ;; esac",
-                sh_quote(PRELUDE_PATH)
+                "\\command test -r '/data/ship-nothing/shell-ab12/finish.sh' && \\command . '/data/ship-nothing/shell-ab12/finish.sh' || {}",
+                refuse(PRELUDE_UNREAD)
             )
         );
-        assert!(lines[2].starts_with("case ${GH_TOKEN+x}${GITHUB_TOKEN+x}"), "{}", lines[2]);
-        assert_eq!(lines[2].matches("+x}").count(), scrubbed_names().len(), "every token checked, and a kept copy of one");
-        assert!(lines[2].ends_with(&format!(" in '') ;; *) {{ \\command printf '%s\\n' {} >&2; \\command exit 126; }} ;; esac", sh_quote(PRELUDE_TOKEN))));
+        assert_eq!(lines[3], format!("case ${{PATH-}} in '/data/ship-nothing/ws-ab12'|'/data/ship-nothing/ws-ab12':*) ;; *) {} ;; esac", refuse(PRELUDE_PATH)));
+        assert!(lines[4].starts_with("case ${GH_TOKEN+x}${GITHUB_TOKEN+x}"), "{}", lines[4]);
+        assert_eq!(lines[4].matches("+x}").count(), scrubbed_names().len(), "every token checked, and a kept copy of one");
+        assert!(lines[4].ends_with(&format!(" in '') ;; *) {} ;; esac", refuse(PRELUDE_TOKEN))));
+        assert_eq!(lines[5], format!("case ${{__octo_held-}} in 1) ;; *) {} ;; esac", refuse(PRELUDE_HELD)));
         // A credential blind that isn't held is only said (#1790).
         assert_eq!(
-            lines[3],
+            lines[6],
             format!(
                 "case ${{GLAB_CONFIG_DIR-}}:${{REGISTRY_AUTH_FILE-}}:${{CARGO_REGISTRY_CREDENTIAL_PROVIDER-}}:${{CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS-}} in \
                  '/data/ship-nothing/blind':'/data/ship-nothing/blind/auth.json':'/usr/bin/false':'/usr/bin/false') ;; *) \\command printf '%s\\n' {} >&2 ;; esac",
                 sh_quote(PRELUDE_BLINDS)
             )
         );
+        assert_eq!(lines[7], "\\unset -v __octo_held __octo_stop_never");
         assert_eq!(env.get(BLINDED_ENV).map(String::as_str), Some("glab cargo"), "named for the pane's line");
         assert!(prelude.ends_with('\n'));
+        assert!(identifier("git") && identifier("docker_compose") && !identifier("docker-compose") && !identifier(".") && !identifier("1x"));
         assert_eq!(setup_prelude(&no_login), None);
         assert_eq!(setup_prelude(&HashMap::new()), None);
         // The image the wrapper runs is never named as the terminal's shell.
@@ -6019,7 +6132,7 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
         let files: HashMap<String, String> = shell_files(&b).into_iter().collect();
         let mut names: Vec<&str> = files.keys().map(String::as_str).collect();
         names.sort_unstable();
-        assert_eq!(names, ["bashrc", "env.sh", "finish.sh", "login"]);
+        assert_eq!(names, ["bash_env.sh", "bashrc", "env.sh", "finish.sh", "login"]);
         let head = "# Octopush: this workspace's mission ships nothing, so a terminal's shell starts through these files. Written by the app; read-only.\n";
         // #1866: the finish step read past any function or alias named
         // `.`, and a line on stderr when it can't be read.
@@ -6067,6 +6180,16 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
         ]
         .concat();
         assert_eq!(files["env.sh"], env_sh);
+        // #2038: a bash below reads the user's own BASH_ENV file, then the
+        // finish step.
+        let bash_env = [
+            head,
+            "if [ -n \"${OCTOPUSH_SHIP_NOTHING_USER_BASH_ENV-}\" ] && [ \"$OCTOPUSH_SHIP_NOTHING_USER_BASH_ENV\" != '/data/ship-nothing/shell-ab12/bash_env.sh' ] \
+             && [ -r \"$OCTOPUSH_SHIP_NOTHING_USER_BASH_ENV\" ]; then if . \"$OCTOPUSH_SHIP_NOTHING_USER_BASH_ENV\"; then :; fi; fi\n",
+            finish_line,
+        ]
+        .concat();
+        assert_eq!(files["bash_env.sh"], bash_env);
 
         let finish = &files["finish.sh"];
         assert!(finish.starts_with(head), "{finish}");
@@ -6084,6 +6207,13 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
             "\\command unset -f __octo_gc 2>/dev/null || :\n",
             "  *i*) if [ -n \"${OCTOPUSH_SHIP_NOTHING_NONCE-}\" ]; then \\command printf '\\033]6973;barrier=%s:%s:%s:%s:%s:%s:%s:%s\\007' \"$OCTOPUSH_SHIP_NOTHING_NONCE\" \"$$\" ",
             "\\command unset -v OCTOPUSH_SHIP_NOTHING_NONCE 2>/dev/null || :\n",
+            // #2038: BASH_ENV names the barrier's file, the user's kept.
+            "  '/data/ship-nothing/shell-ab12/bash_env.sh') ;;\n",
+            "       if (\\command export OCTOPUSH_SHIP_NOTHING_USER_BASH_ENV=\"$BASH_ENV\") </dev/null 2>/dev/null; then OCTOPUSH_SHIP_NOTHING_USER_BASH_ENV=$BASH_ENV; \\command export OCTOPUSH_SHIP_NOTHING_USER_BASH_ENV; fi\n",
+            "if (\\command export BASH_ENV='/data/ship-nothing/shell-ab12/bash_env.sh') </dev/null 2>/dev/null; then BASH_ENV='/data/ship-nothing/shell-ab12/bash_env.sh'; \\command export BASH_ENV; fi\n",
+            // #2038: held only when every part holds and the nonce is gone,
+            // checked after the nonce's unset.
+            "\\command unset -v OCTOPUSH_SHIP_NOTHING_NONCE 2>/dev/null || :\ncase $__octo_s$__octo_t$__octo_a$__octo_r$__octo_h${OCTOPUSH_SHIP_NOTHING_NONCE+x} in\n  10111) __octo_held=1 ;;\n  *) \\command unset -v __octo_held 2>/dev/null || : ;;\nesac\n",
         ] {
             assert!(finish.contains(line), "{line:?} in {finish}");
         }
@@ -6437,6 +6567,40 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
         [("function-dot", format!("{REORDERS}.() {{ :; }}\n")), ("alias-dot", format!("{REORDERS}shopt -s expand_aliases\nalias .=:\n"))]
     }
 
+    /// #2038: profiles that redefine `command`, each after [`REORDERS`]: a
+    /// function the prelude removes, so the finish step runs and holds.
+    fn command_replaced() -> String {
+        format!("{REORDERS}command() {{ :; }}\n")
+    }
+
+    /// #2038, bash only: profiles that leave `command` something else than
+    /// the builtin, which the prelude can't remove: a readonly function, and
+    /// the builtin turned off (`/usr/bin/command`, where there is one, runs
+    /// each call in a child). Each after [`REORDERS`], so the script must
+    /// not run.
+    fn command_disabled() -> [(&'static str, String); 2] {
+        [("readonly-command", format!("{REORDERS}command() {{ :; }}\nreadonly -f command\n")), ("enable-n-command", format!("{REORDERS}enable -n command\n"))]
+    }
+
+    /// #2038: a profile that gives two shimmed programs a path of their own,
+    /// an alias for `npm` (bash expands it once `expand_aliases` is on, dash
+    /// always) and a function for `git`, after [`REORDERS`].
+    fn shims_aliased() -> String {
+        format!("{REORDERS}shopt -s expand_aliases 2>/dev/null\nalias npm=/bin/echo\ngit() {{ /bin/echo function-git; }}\n")
+    }
+
+    /// #2038: profiles under which the finish step can't put the rest of the
+    /// barrier in place, each after [`REORDERS`] (so PATH and the tokens are
+    /// put right): a readonly `GIT_CONFIG_COUNT` (no push rewrite), a
+    /// readonly `GIT_ASKPASS`, and a readonly nonce.
+    fn unheld() -> [(&'static str, String); 3] {
+        [
+            ("readonly-config-count", format!("{REORDERS}GIT_CONFIG_COUNT=0\nexport GIT_CONFIG_COUNT\nreadonly GIT_CONFIG_COUNT\n")),
+            ("readonly-askpass", format!("{REORDERS}GIT_ASKPASS=/usr/bin/true\nexport GIT_ASKPASS\nreadonly GIT_ASKPASS\n")),
+            ("readonly-nonce", format!("{REORDERS}{NONCE_ENV}=n1\nreadonly {NONCE_ENV}\n")),
+        ]
+    }
+
     /// `env` with its login wrapper moved to a folder that doesn't exist, so
     /// the prelude names a finish step that is gone (#1866).
     fn finish_gone(r: &Repo, env: &HashMap<String, String>) -> HashMap<String, String> {
@@ -6455,17 +6619,27 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
     /// step that is gone, a profile that marks PATH read-only (with and
     /// without `set -eu`) and one that marks a token read-only each end the
     /// shell with 126 and their reason, before the script's first line.
+    /// #2038: a profile's function named `command` is removed and the step
+    /// holds; under bash a readonly one, or the builtin turned off, still
+    /// never lets the script run. A profile's alias or function for a
+    /// shimmed program is gone before the script. A readonly
+    /// `GIT_CONFIG_COUNT`, `GIT_ASKPASS` or nonce refuses with
+    /// [`PRELUDE_HELD`]. A `bash -l -c` the script starts, which reads the
+    /// profile again, still finds the shims first and no token, and a plain
+    /// `bash -c` reads the user's own `BASH_ENV` file and then the finish
+    /// step.
     #[test]
     fn the_setup_script_runs_behind_the_barrier_after_its_prelude() {
         let r = repo();
         let bin = r.barrier.bin.display().to_string();
         let env = r.barrier.terminal_env("/usr/bin:/bin");
         let script = "echo \"af\"\"ter|${PATH%%:*}|${GITHUB_TOKEN-unset}|\"\necho script-end\n";
-        let run = |case: &str, shell: &str, profile: (&str, &str), env: &HashMap<String, String>| -> (Option<i32>, String) {
+        let run_script = |case: &str, shell: &str, profile: (&str, &str), env: &HashMap<String, String>, script: &str| -> (Option<i32>, String) {
             let prelude = setup_prelude(env).expect("a prelude");
             let home = r.ws.parent().unwrap().join(format!("setup-home-{case}"));
             std::fs::create_dir_all(&home).unwrap();
             std::fs::write(home.join(profile.0), profile.1).unwrap();
+            std::fs::write(home.join("benv"), "echo benv-ran\nexport PATH=/usr/bin:/bin:$PATH\nexport GITHUB_TOKEN=ghp_benv\n").unwrap();
             let out = Command::new(shell)
                 .args(["-l", "-c", &format!("{prelude}{script}")])
                 .env_clear()
@@ -6479,8 +6653,10 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
                 .unwrap();
             (out.status.code(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
         };
+        let run = |case: &str, shell: &str, profile: (&str, &str), env: &HashMap<String, String>| run_script(case, shell, profile, env, script);
         let held = format!("after|{bin}|unset|\nscript-end\n");
         let gone = finish_gone(&r, &env);
+        let bash = real(&["/bin/bash", "/usr/bin/bash"]);
         for (name, shell, profile) in prelude_shells() {
             let (code, text) = run(&format!("{name}-held"), shell, (profile, REORDERS), &env);
             assert!(text.contains(&held), "{name}: {text:?}");
@@ -6491,7 +6667,9 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
             assert!(text.contains(&held) && text.contains(PRELUDE_BLINDS), "{name}: said, and the script runs: {text:?}");
             assert_eq!(code, Some(0), "{name}: {text:?}");
 
-            for (case, text_of) in dot_replaced() {
+            let mut replaced = dot_replaced().to_vec();
+            replaced.push(("function-command", command_replaced()));
+            for (case, text_of) in replaced {
                 let (code, text) = run(&format!("{name}-{case}"), shell, (profile, text_of.as_str()), &env);
                 if name == "bash" {
                     assert!(text.contains(&held), "{name} {case}: the finish step ran: {text:?}");
@@ -6499,6 +6677,21 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
                     assert!(text.contains(&held) || (!text.contains("after|") && code != Some(0)), "{name} {case}: held, or nothing ran: {text:?}");
                 }
             }
+            if name == "bash" {
+                // #2038: `command` that isn't the builtin can't run the
+                // script outside the barrier: the refusal ends the shell.
+                for (case, text_of) in command_disabled() {
+                    let (code, text) = run(&format!("{name}-{case}"), shell, (profile, text_of.as_str()), &env);
+                    assert!(code.is_some_and(|c| c != 0), "{name} {case}: {text:?}");
+                    assert!(!text.contains("after|") && !text.contains("script-end"), "{name} {case}: the script never ran: {text:?}");
+                }
+            }
+
+            // #2038: an alias or function for a shimmed program is gone.
+            let probe = "echo \"x|$(command -v git)|$(command -v npm)|\"\n";
+            let (code, text) = run_script(&format!("{name}-aliased"), shell, (profile, shims_aliased().as_str()), &env, probe);
+            assert!(text.contains(&format!("x|{bin}/git|{bin}/npm|")), "{name} aliased: {text:?}");
+            assert_eq!(code, Some(0), "{name} aliased: {text:?}");
 
             let refusals = [
                 ("gone", REORDERS, &gone, PRELUDE_UNREAD),
@@ -6506,12 +6699,29 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
                 ("readonly-plain", READONLY_PLAIN, &env, PRELUDE_PATH),
                 ("readonly-token", READONLY_TOKEN, &env, PRELUDE_TOKEN),
             ];
-            for (case, text_of, env, why) in refusals {
+            let unheld = unheld();
+            let unheld = unheld.iter().map(|(case, text_of)| (*case, text_of.as_str(), &env, PRELUDE_HELD));
+            for (case, text_of, env, why) in refusals.into_iter().chain(unheld) {
                 let (code, text) = run(&format!("{name}-{case}"), shell, (profile, text_of), env);
                 assert_eq!(code, Some(PRELUDE_EXIT), "{name} {case}: {text:?}");
                 assert!(text.contains(&format!("{why}\n")), "{name} {case}: the reason: {text:?}");
                 assert!(!text.contains("after|") && !text.contains("script-end"), "{name} {case}: the script never ran: {text:?}");
             }
+
+            // #2038: a bash the script starts finishes after its own
+            // startup: a login one after the profile it reads again, a plain
+            // one after the user's own BASH_ENV file.
+            let Some(bash) = bash else { continue };
+            let nested = format!("{bash} -l -c 'echo \"nested|${{PATH%%:*}}|${{GITHUB_TOKEN-unset}}|\"'\n");
+            let (code, text) = run_script(&format!("{name}-nested-login"), shell, (profile, REORDERS), &env, &nested);
+            assert!(text.contains(&format!("nested|{bin}|unset|")), "{name} nested bash -l: {text:?}");
+            assert_eq!(code, Some(0), "{name} nested bash -l: {text:?}");
+            let user_bash_env = format!("{REORDERS}BASH_ENV=$HOME/benv\nexport BASH_ENV\n");
+            let nested = format!("{bash} -c 'echo \"nested|${{PATH%%:*}}|${{GITHUB_TOKEN-unset}}|\"'\n");
+            let (code, text) = run_script(&format!("{name}-user-bash-env"), shell, (profile, user_bash_env.as_str()), &env, &nested);
+            assert!(text.contains(&format!("nested|{bin}|unset|")), "{name} user BASH_ENV: {text:?}");
+            assert!(text.contains("benv-ran"), "{name} user BASH_ENV: the user's file read: {text:?}");
+            assert_eq!(code, Some(0), "{name} user BASH_ENV: {text:?}");
         }
     }
 
@@ -6564,12 +6774,24 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
                 assert!(!git(&stdout).starts_with(&shim), "{name}: the control run finds the system's git: {stdout:?}");
             }
 
-            for (case, text_of) in dot_replaced() {
+            let mut replaced = dot_replaced().to_vec();
+            replaced.push(("function-command", command_replaced()));
+            replaced.push(("aliased", shims_aliased()));
+            for (case, text_of) in replaced {
                 let (code, stdout, stderr) = run(&format!("{name}-{case}"), shell, (profile, text_of.as_str()), &env, &script);
                 if name == "bash" {
                     assert_eq!(git(&stdout), held, "{name} {case}: the finish step ran: {stderr:?}");
                 } else {
                     assert!(git(&stdout) == held || (!stdout.contains("git=") && code != Some(0)), "{name} {case}: held, or nothing ran: {stdout:?} {stderr:?}");
+                }
+            }
+            if name == "bash" {
+                // #2038: `command` that isn't the builtin never lets the
+                // command run outside the barrier.
+                for (case, text_of) in command_disabled() {
+                    let (code, stdout, stderr) = run(&format!("{name}-{case}"), shell, (profile, text_of.as_str()), &env, &script);
+                    assert!(code.is_some_and(|c| c != 0), "{name} {case}: {stdout:?} {stderr:?}");
+                    assert!(!stdout.contains("git="), "{name} {case}: the command never ran: {stdout:?}");
                 }
             }
 
@@ -6579,7 +6801,9 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
                 ("readonly-plain", READONLY_PLAIN, &env, PRELUDE_PATH),
                 ("readonly-token", READONLY_TOKEN, &env, PRELUDE_TOKEN),
             ];
-            for (case, text_of, env, why) in refusals {
+            let unheld = unheld();
+            let unheld = unheld.iter().map(|(case, text_of)| (*case, text_of.as_str(), &env, PRELUDE_HELD));
+            for (case, text_of, env, why) in refusals.into_iter().chain(unheld) {
                 let script = test_command_script(env, shell, command);
                 let (code, stdout, stderr) = run(&format!("{name}-{case}"), shell, (profile, text_of), env, &script);
                 assert_eq!(code, Some(PRELUDE_EXIT), "{name} {case}: {stdout:?} {stderr:?}");

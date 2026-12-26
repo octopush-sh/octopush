@@ -299,6 +299,16 @@ process that sets out to forge it (any program in the terminal can print the seq
 program of the same user can read the nonce from the shell's first environment). The first-report
 rule keeps a later forgery from overturning a `Fell`.
 
+**The nonce's limits (#2038).** The first-report rule also means a forgery printed *before* the
+shell's own report wins. The setup terminal is where that could happen: the setup script runs
+first, in the same pane, and the terminal it hands over to reports after it. So the setup prelude
+refuses to run the script while the nonce is still set after the finish step (a profile that made
+it readonly), and the finish step counts a nonce it couldn't unset as not held. What stays out of
+reach: a program that reads the nonce from the shell's first environment (it is the same user's)
+and prints a report itself, and a nonce that survives in an interactive terminal (its own report
+still comes first there, and a later one is ignored). The report remains evidence against
+misconfiguration, not against a process that sets out to forge it.
+
 ### 3.6 Failure modes
 
 | The user's files… | What happens | Caught? |
