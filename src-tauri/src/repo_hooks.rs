@@ -191,10 +191,9 @@ impl RepoHooks {
     }
 
     /// Itself with every string as its row shows it: names by [`shown`],
-    /// and hidden characters in what runs written as code points, its line
-    /// breaks kept. The hash is of what was read.
+    /// and what runs by [`shown_runs`]. The hash is of what was read.
     fn into_shown(mut self) -> Self {
-        let visible = crate::crew::escape_hidden;
+        let visible = shown_runs;
         for h in &mut self.hooks {
             h.event = shown(&h.event);
             h.matcher = h.matcher.as_deref().map(shown);
@@ -227,6 +226,21 @@ impl RepoHooks {
 /// as its code point (`\u{202e}`).
 fn shown(name: &str) -> String {
     crate::crew::escape_hidden(name).replace('\n', "\\u{a}").replace('\t', "\\u{9}")
+}
+
+/// At most this many characters of what a hook, server, setting or skill
+/// runs reach its row: 15 commands of 1 MB each would be 15 MB (#1922).
+const MAX_SHOWN_RUNS: usize = 4000;
+
+/// What runs, as its row shows it: its first [`MAX_SHOWN_RUNS`] characters
+/// and how many more there are, hidden characters written as code points,
+/// line breaks kept. Cut before escaping, so a character the cut leaves
+/// without the emoji it joined is escaped too.
+fn shown_runs(runs: &str) -> String {
+    let Some((at, _)) = runs.char_indices().nth(MAX_SHOWN_RUNS) else { return crate::crew::escape_hidden(runs) };
+    let more = runs[at..].chars().count();
+    let s = if more == 1 { "" } else { "s" };
+    format!("{}… ({more} more character{s})", crate::crew::escape_hidden(&runs[..at]))
 }
 
 /// `text` without a leading byte order mark, which Claude Code skips.
@@ -620,7 +634,8 @@ impl Checkout {
     /// repository has nothing there), goes up out of the root, leads into a
     /// `.git` folder, or is one of more than [`MAX_LINKS`]. `None` when
     /// nothing is there (a link to nothing). A `.git` no link leads to is a
-    /// folder like any other: `.claude/skills` can be a clone of its own.
+    /// folder like any other: `.claude/skills` can be a clone of its own, and
+    /// [`Walk`] skips the `.git` it lists in one, linked to or not.
     fn resolve(&self, path: &str) -> Result<Option<PathBuf>, NotRead> {
         let is_link = std::fs::symlink_metadata(self.root.join(path)).is_ok_and(|m| m.file_type().is_symlink());
         let refuse = |why: &str, seen: &str| NotRead {
@@ -923,6 +938,9 @@ impl<'a> Walk<'a> {
         let mut names = Vec::with_capacity(listed.len());
         for name in listed {
             match name {
+                // A folder that is a clone of its own holds its `.git`, which
+                // Claude Code loads nothing from (#1922).
+                Some(name) if crate::name_fold::fold(&name) == ".git" => {}
                 Some(name) => names.push(name),
                 None => {
                     self.or::<()>(Err(NotRead::new(path, "has a file name that isn't valid UTF-8")))?;
@@ -2570,6 +2588,56 @@ mod tests {
         assert!(read_strict(wt).is_ok());
         symlink("p.md", wt.join(".claude/agents/q.md")).unwrap();
         assert_eq!(read_strict(wt), Err(".claude/agents/q.md isn't a file".into()));
+    }
+
+    /// #1922: `.claude/skills` or `.claude/commands` that links to a folder
+    /// which is a clone of its own is read: the walk skips the `.git` it
+    /// lists there, and still refuses a link that points into it.
+    #[test]
+    fn a_linked_folder_that_is_a_clone_is_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path();
+        for at in ["shared/skills/.git/HEAD", "shared/commands/.GIT/HEAD"] {
+            put(wt, at, b"ref: refs/heads/main\n");
+        }
+        put(wt, "shared/skills/deploy/SKILL.md", b"!`git log -1`");
+        put(wt, "shared/commands/run.md", b"!`ls`");
+        std::fs::create_dir_all(wt.join(".claude")).unwrap();
+        symlink("../shared/skills", wt.join(".claude/skills")).unwrap();
+        symlink("../shared/commands", wt.join(".claude/commands")).unwrap();
+        let got = read_strict(wt).unwrap().unwrap();
+        assert_eq!(got.skill_shells.iter().map(|s| s.skill.as_str()).collect::<Vec<_>>(), ["deploy", "run"]);
+        assert_eq!(read(wt), Some(got));
+
+        symlink(".git", wt.join("shared/skills/x")).unwrap();
+        assert!(read_strict(wt).unwrap_err().starts_with(".claude/skills/x is a link that leads into .git"));
+    }
+
+    /// #1922: a very long command reaches its row cut, with how much more
+    /// there is; the hash still covers the whole of it.
+    #[test]
+    fn a_very_long_command_is_cut_for_its_row_and_hashed_whole() {
+        let skill = |tail: &str| {
+            let text = format!("!`echo {}{tail}`", "a".repeat(1024 * 1024));
+            from_sources("", "", &[("big".into(), text)]).unwrap()
+        };
+        let (one, two) = (skill("1"), skill("2"));
+        let command = &one.skill_shells[0].command;
+        let more = 5 + 1024 * 1024 + 1 - MAX_SHOWN_RUNS;
+        assert_eq!(command.chars().count(), MAX_SHOWN_RUNS + format!("… ({more} more characters)").chars().count());
+        assert!(command.starts_with("echo aaa") && command.ends_with(&format!("a… ({more} more characters)")), "{}", &command[..40]);
+        assert_eq!(one.skill_shells, two.skill_shells);
+        assert_ne!(one.hash, two.hash);
+
+        let long = "b".repeat(MAX_SHOWN_RUNS + 1);
+        let settings = format!(r#"{{"hooks":{{"Stop":[{{"hooks":[{{"type":"command","command":"{long}"}}]}}]}},"apiKeyHelper":"{long}"}}"#);
+        let mcp = format!(r#"{{"mcpServers":{{"db":{{"command":"{long}"}}}}}}"#);
+        let got = from_texts(&settings, &mcp).unwrap();
+        let cut = format!("{}… (1 more character)", "b".repeat(MAX_SHOWN_RUNS));
+        assert_eq!([&got.hooks[0].runs, &got.servers[0].runs, &got.command_settings[0].runs], [&cut, &cut, &cut]);
+        // At the bound, nothing is cut.
+        let whole = "c".repeat(MAX_SHOWN_RUNS);
+        assert_eq!(shown_runs(&whole), whole);
     }
 
     /// Each name is shown on one line, with every character that could hide
