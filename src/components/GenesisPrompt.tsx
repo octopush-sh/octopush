@@ -145,9 +145,11 @@ interface Props {
     template: TemplateChoice | null,
     start: GenesisStart,
   ) => void;
-  /** "Think it through": open the Sketchbook with this prompt instead of
-   *  building. Omit to leave that mode out. */
-  onSketch?: (prompt: string) => void;
+  /** "Think it through": talk this prompt over in a project of its own, a
+   *  sketch by this name (#1950), instead of building, on the model picked in
+   *  **Runs on** or the connection's one model (null: Talk's own). Omit to
+   *  leave that mode out. */
+  onSketch?: (prompt: string, name: string, model: string | null) => void;
   /** Icon actions on the desk's bar, before the CTA (`GENESIS_ICON_BUTTON_CLASS`):
    *  the host's own routes, such as opening a folder. */
   actions?: ReactNode;
@@ -439,7 +441,7 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, actions = n
   async function sketch() {
     if (!canSketch || !onSketch) return;
     await ensureDetected();
-    // The Sketchbook is a git project too.
+    // A sketch is a git project too.
     if (useConnectionStore.getState().report?.git === "missing") return;
     const current = useConnectionStore.getState().active;
     if (!current) {
@@ -451,7 +453,7 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, actions = n
       setSketchNote(true);
       return;
     }
-    onSketch(prompt.trim());
+    onSketch(prompt.trim(), effectiveName, model ?? current.model);
   }
 
   /** The facts for the promise `k` (#1318, spec moment 4). The six-line
@@ -858,8 +860,12 @@ export function GenesisPrompt({ loading = false, onSubmit, onSketch, actions = n
 
       {/* Under the desk: the project's name and what the user must know now. */}
       <div className="mt-2 flex flex-col gap-1.5 px-1">
-        {canGenesis && mode !== "talk" && (
-          <label className="octo-fade-in flex min-w-0 items-center gap-1.5" title="The project's folder name">
+        {(mode === "talk" ? canSketch : canGenesis) && (
+          <label
+            data-tour="genesis-project-name"
+            className="octo-fade-in flex min-w-0 items-center gap-1.5"
+            title="The project's folder name"
+          >
             <FolderGit2 size={12} aria-hidden className="shrink-0 text-octo-mute" />
             <span className="octo-label">project</span>
             <input

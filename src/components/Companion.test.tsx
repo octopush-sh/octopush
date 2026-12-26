@@ -63,7 +63,7 @@ describe("Companion cross-mode visibility of issue tracker block", () => {
     expect(screen.getByTestId("backlog")).toBeInTheDocument();
   });
 
-  it("shows 'Make it a project' in TALK only when onMakeProject is wired (Sketchbook)", () => {
+  it("shows 'Make it a project' in TALK only when onMakeProject is wired (a sketch)", () => {
     const { rerender } = render(<Companion mode="talk" {...baseProps} />);
     expect(screen.queryByText("Make it a project")).not.toBeInTheDocument();
     rerender(<Companion mode="talk" {...baseProps} onMakeProject={vi.fn()} />);

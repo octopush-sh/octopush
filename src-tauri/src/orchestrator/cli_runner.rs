@@ -30,12 +30,18 @@ const ABS_CAP_SECS: u64 = 3600; // 60 minutes total
 /// Claude Code only: how long the process may stay open after its terminal
 /// `result` event. Recent CLIs keep `-p` alive to wait for background work
 /// the turn started (a dev server, a watch build); the stage's hand-off is the
-/// `result`, so the runner stops the CLI once this grace runs out.
+/// `result`, so the runner stops the CLI once this grace runs out. A `result`
+/// that leaves a background subagent or workflow running waits longer
+/// ([`BACKGROUND_WAIT_SECS`]): that work brings another turn.
 const SETTLE_AFTER_RESULT_SECS: u64 = 30;
-/// Claude Code only: the CLI's own ceiling on waiting for subagents and
-/// Monitor after its turn (`CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`). Below
-/// [`SETTLE_AFTER_RESULT_SECS`], so the CLI's own clean exit comes first.
-pub(crate) const BG_WAIT_CEILING_MS: u64 = 25_000;
+/// Claude Code only: the CLI's own ceiling on waiting for background work
+/// after a turn (`CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`). Its default, passed
+/// explicitly so that it stays below [`BACKGROUND_WAIT_SECS`].
+pub(crate) const BG_WAIT_CEILING_MS: u64 = 600_000;
+/// How long a stage waits after a `result` for the background work it left
+/// ([`BackgroundWatch`], #1820): the CLI's own ceiling plus the settle grace,
+/// so its next turn, or its own exit, comes first.
+const BACKGROUND_WAIT_SECS: u64 = BG_WAIT_CEILING_MS / 1000 + SETTLE_AFTER_RESULT_SECS;
 
 #[derive(Deserialize, Debug, Default)]
 struct CliResult {
@@ -3927,9 +3933,9 @@ impl CliDialect {
     }
 
     /// Extra environment for the stage's CLI process. Claude: bound its own
-    /// waits on subagents and Monitor to [`BG_WAIT_CEILING_MS`], below the
-    /// settle grace after its `result` ([`SETTLE_AFTER_RESULT_SECS`]), so the
-    /// CLI's own clean exit (EOF) comes before the runner stops it. Fast mode
+    /// wait on background work to [`BG_WAIT_CEILING_MS`], below the runner's
+    /// ([`BACKGROUND_WAIT_SECS`]), so the CLI's next turn or its own clean exit
+    /// (EOF) comes before the runner stops it. Fast mode
     /// is off for stages (`CLAUDE_CODE_DISABLE_FAST_MODE`): a stage runs at the
     /// rate its model was routed for, not the doubled fast-mode rate. MCP tasks
     /// run inside their tool call (`CLAUDE_CODE_DISABLE_MCP_TASK_BACKGROUND`):
@@ -5363,14 +5369,22 @@ pub(crate) enum LongWait {
     Command(std::time::Duration),
     /// A model request is open on a Bedrock stage ([`ReadLimits::stream_idle`]).
     Stream(std::time::Duration),
+    /// The stage answered and left background work running
+    /// ([`ReadLimits::background`]); journaled as soon as the wait starts.
+    Background(std::time::Duration),
+    /// Background work runs and the turn hasn't answered: Claude Code may hold
+    /// its `result` until the work ends.
+    Unanswered(std::time::Duration),
 }
 
 impl LongWait {
-    /// The journal line: [`long_command_notice`] or [`slow_stream_notice`].
+    /// The journal line.
     pub(crate) fn notice(self) -> String {
         match self {
             LongWait::Command(w) => long_command_notice(w),
             LongWait::Stream(w) => slow_stream_notice(w),
+            LongWait::Background(w) => format!("answered · waiting for the background work it left running (up to {} min)", minutes(w)),
+            LongWait::Unanswered(w) => format!("waiting for the background work it started (up to {} min)", minutes(w)),
         }
     }
 
@@ -5378,7 +5392,317 @@ impl LongWait {
         match self {
             LongWait::Command(_) => 0,
             LongWait::Stream(_) => 1,
+            LongWait::Background(_) => 2,
+            LongWait::Unanswered(_) => 3,
         }
+    }
+}
+
+/// The background subagents and workflows of a Claude stage (#1820). Claude
+/// Code keeps `-p` open for them after a `result`, and takes another turn when
+/// one reports. A background command and a Monitor aren't followed: they may
+/// never end (a dev server), so they get the plain settle grace.
+///
+/// A subagent runs in the background when its call asked for it, or didn't say
+/// and came back before the subagent streamed anything (background is the
+/// default since 2.1.198); a refused launch or a foreground answer doesn't. A
+/// `system/task_notification` that names it ends it. On a CLI that sends none,
+/// a turn that starts after a `result` ends the oldest: something reported.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BackgroundWatch {
+    work: Vec<BackgroundTask>,
+    /// A `result` arrived.
+    answered: bool,
+    /// A notification arrived since the latest `result`.
+    notified: bool,
+    /// A turn started after the latest `result`.
+    turn_open: bool,
+    /// Claude Code stopped some of the work, and Claude said nothing since.
+    stopped: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct BackgroundTask {
+    call: Option<String>,
+    task: Option<String>,
+    /// The call's `run_in_background`.
+    asked: Option<bool>,
+    /// The subagent streamed before its call came back: it runs in the foreground.
+    streamed: bool,
+    running: bool,
+}
+
+impl BackgroundWatch {
+    pub(crate) fn observe(&mut self, v: &Value) {
+        let text = |key: &str| v.get(key).and_then(Value::as_str);
+        if let Some(parent) = text("parent_tool_use_id") {
+            if let Some(w) = self.work.iter_mut().find(|w| w.call.as_deref() == Some(parent)) {
+                w.streamed = true;
+            }
+            return;
+        }
+        if is_result_event(v) {
+            self.answered = true;
+            self.notified = false;
+            self.turn_open = false;
+            return;
+        }
+        let blocks = || v.pointer("/message/content").and_then(Value::as_array).into_iter().flatten();
+        let str_of = |b: &Value, key: &str| b.get(key).and_then(Value::as_str).map(str::to_string);
+        match (text("type"), text("subtype")) {
+            (Some("assistant"), _) => {
+                self.turn_starts();
+                self.stopped = false;
+                for b in blocks().filter(|b| matches!(b.get("name").and_then(Value::as_str), Some("Agent" | "Task"))) {
+                    let asked = b.pointer("/input/run_in_background").and_then(Value::as_bool);
+                    self.work.push(BackgroundTask { call: str_of(b, "id"), asked, ..Default::default() });
+                }
+            }
+            (Some("user"), _) => {
+                self.turn_starts();
+                for b in blocks() {
+                    let Some(call) = str_of(b, "tool_use_id") else { continue };
+                    let refused = b.get("is_error").and_then(Value::as_bool) == Some(true);
+                    self.work.retain_mut(|w| {
+                        if !w.running && w.call.as_ref() == Some(&call) {
+                            w.running = !refused && w.asked.unwrap_or(!w.streamed);
+                            return w.running;
+                        }
+                        true
+                    });
+                }
+            }
+            (Some("system"), Some("task_started")) => {
+                let (call, task) = (str_of(v, "tool_use_id"), str_of(v, "task_id"));
+                if let Some(w) = self.work.iter_mut().find(|w| call.is_some() && w.call == call) {
+                    w.task = task;
+                } else if text("task_type").is_some_and(|t| t.contains("workflow")) {
+                    self.work.push(BackgroundTask { call, task, running: true, ..Default::default() });
+                }
+            }
+            (Some("system"), Some("task_notification")) => {
+                self.notified = true;
+                let (call, task) = (str_of(v, "tool_use_id"), str_of(v, "task_id"));
+                let named = |w: &BackgroundTask| (call.is_some() && w.call == call) || (task.is_some() && w.task == task);
+                if let Some(i) = self.work.iter().position(named) {
+                    self.work.remove(i);
+                    let stopped = text("status") == Some("stopped");
+                    self.stopped |= stopped;
+                    self.turn_open |= self.answered && !stopped;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A top-level message: after a `result`, a turn that something started.
+    fn turn_starts(&mut self) {
+        if self.answered && !self.turn_open {
+            self.turn_open = true;
+            if let Some(i) = self.work.iter().position(|w| w.running).filter(|_| !self.notified) {
+                self.work.remove(i);
+            }
+        }
+    }
+
+    /// Whether work the stage left still runs.
+    pub(crate) fn running(&self) -> bool {
+        self.work.iter().any(|w| w.running)
+    }
+
+    /// A turn started after the latest `result` and hasn't reached its own.
+    pub(crate) fn turn_open(&self) -> bool {
+        self.turn_open
+    }
+
+    /// What was cut, when the run ended before its answer could cover it, for
+    /// [`background_cut_line`]. `stopped`: the runner ended it, and
+    /// `timed_out`: on the idle window or the stage cap. A CLI that exited by
+    /// itself is a cut only when it says it stopped the work, on `stderr`
+    /// ([`ceiling_stopped_work`]) or in the stream.
+    pub(crate) fn cut(&self, stopped: bool, timed_out: bool, stderr: &str) -> Option<&'static str> {
+        if self.stopped || ceiling_stopped_work(stderr) || (stopped && self.running()) {
+            return Some("background work");
+        }
+        (timed_out && self.turn_open).then_some("a later turn")
+    }
+}
+
+/// Whether Claude Code says on stderr that its ceiling on background work
+/// ([`BG_WAIT_CEILING_MS`]) ran out and it stopped the work, whose results its
+/// answer then lacks; the run still ends as a success. "Background tasks still
+/// running 10m after the last turn (subagent "…", shell "…"); stopping them."
+/// An older wording names no task. A list of nothing but commands isn't a cut.
+pub(crate) fn ceiling_stopped_work(stderr: &str) -> bool {
+    let Some(line) = stderr.lines().find(|l| l.trim_start().starts_with("Background tasks still running")) else { return false };
+    line.split_once('(').is_none_or(|(_, tasks)| tasks.contains("agent \"") || tasks.contains("workflow \""))
+}
+
+/// The journal line, and the note on the hand-off, of a stage that ended while
+/// `what` ([`BackgroundWatch::cut`]) was running.
+pub(crate) fn background_cut_line(what: &str) -> String {
+    format!("Stopped while {what} was still running: this answer came before its results.")
+}
+
+/// The journal line of a review whose PASS doesn't count: it was given while
+/// background work ran, and no later answer gives a verdict.
+pub(crate) const EARLY_PASS: &str = "the review's PASS came before its background work reported, so it doesn't count";
+
+/// What the hand-off of that review ends with: whatever reads the verdict from
+/// the text (`runner::parse_verdict`, the run's attestation) finds none.
+pub(crate) const PASS_WITHDRAWN: &str = "VERDICT: NONE (the PASS above came before the background work reported)";
+
+/// `outcome` with what its hand-off has to say after its text, so the next
+/// stage doesn't read the answer as the final one: [`background_cut_line`] for
+/// a `cut`, and [`PASS_WITHDRAWN`]. A failed stage's text is no answer, unless
+/// it finished and only lost its session. Pure.
+pub(crate) fn with_background_notes(mut outcome: StageOutcome, cut: Option<&str>, pass_withdrawn: bool) -> StageOutcome {
+    if outcome.status == StageStatus::Failed && !outcome.error.as_deref().is_some_and(is_session_not_saved) {
+        return outcome;
+    }
+    for note in cut.map(background_cut_line).into_iter().chain(pass_withdrawn.then(|| PASS_WITHDRAWN.to_string())) {
+        outcome.artifact.text = format!("{}\n\n{note}", outcome.artifact.text.trim_end());
+    }
+    outcome
+}
+
+/// The text of a `result` line that is an answer; `None` for a failed turn's.
+fn answer_text(line: &Value) -> Option<String> {
+    let ok = line.get("is_error").and_then(Value::as_bool) != Some(true)
+        && line.get("subtype").and_then(Value::as_str).is_none_or(|s| s == "success");
+    ok.then(|| line.get("result").and_then(Value::as_str).unwrap_or_default().trim().to_string())
+}
+
+/// The `result` lines a Claude stage gave so far (#1820).
+#[derive(Default)]
+pub(crate) struct Answers {
+    /// All of them, joined ([`joined_result_line`]): the stage's outcome.
+    pub(crate) line: Option<String>,
+    /// The same up to the latest answer, which a stage that was stopped, or
+    /// whose later turn broke, still hands on ([`keeping_answer`]).
+    pub(crate) answered: Option<String>,
+    /// The verdict is a PASS from before the latest answer, which gives none.
+    /// What brought a later turn was running then, so it doesn't count alone.
+    pub(crate) early_pass: bool,
+}
+
+impl Answers {
+    pub(crate) fn add(&mut self, line: &str) {
+        use crate::orchestrator::{runner::parse_verdict, types::ReviewVerdict};
+        let mut joined = self.line.as_deref().map_or_else(|| line.to_string(), |prev| joined_result_line(prev, line));
+        if self.line != self.answered {
+            // After a turn that failed, the text of those before it.
+            joined = self.answered.as_deref().map_or_else(|| joined.clone(), |a| joined_result_line(a, &joined));
+        }
+        let text = |line: &str| serde_json::from_str::<Value>(line).ok().as_ref().and_then(answer_text);
+        if let (Some(own), Some(all)) = (text(line), text(&joined)) {
+            self.early_pass = parse_verdict(&own).is_none() && parse_verdict(&all) == Some(ReviewVerdict::Pass);
+            self.answered = Some(joined.clone());
+        }
+        self.line = Some(joined);
+    }
+}
+
+/// The hand-off of a Claude stage that ran another turn after a `result`
+/// (#1820): the `next` result line, with the answers joined in order, so a
+/// last turn that only says "done" doesn't replace the review before it. A
+/// `next` that failed keeps its own text, the reason it failed.
+///
+/// Cost and turns never go below `prev`'s. Whether `usage` is each turn's own
+/// or the session's running total isn't documented: a count below `prev`'s
+/// can't be a running total, so the turns are added up; otherwise `next`
+/// covers them. `prev` may itself be joined. Pure.
+pub(crate) fn joined_result_line(prev: &str, next: &str) -> String {
+    let (Ok(before), Ok(mut line)) = (serde_json::from_str::<Value>(prev), serde_json::from_str::<Value>(next)) else {
+        return next.to_string();
+    };
+    if let (Some(earlier), Some(last)) = (answer_text(&before), answer_text(&line)) {
+        let joined = if last.contains(&earlier) { last } else { format!("{earlier}\n\n{last}") };
+        line["result"] = Value::String(joined.trim_end().to_string());
+    }
+    for key in ["total_cost_usd", "num_turns"] {
+        let of = |v: &Value| v.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+        if of(&before) > of(&line) {
+            line[key] = before[key].clone();
+        }
+    }
+    const COUNTS: [&str; 4] = ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"];
+    let count = |v: &Value, key: &str| v.pointer(&format!("/usage/{key}")).and_then(Value::as_u64).unwrap_or(0);
+    if COUNTS.iter().any(|k| count(&line, k) < count(&before, k)) {
+        let sums = COUNTS.map(|k| (k.to_string(), Value::from(count(&before, k) + count(&line, k))));
+        line["usage"] = Value::Object(sums.into_iter().collect());
+    }
+    if let Some(earlier) = before.get("permission_denials").and_then(Value::as_array) {
+        let mut refused = earlier.clone();
+        let later = line.get("permission_denials").and_then(Value::as_array).cloned().unwrap_or_default();
+        refused.extend(later.into_iter().filter(|d| !earlier.contains(d)));
+        line["permission_denials"] = Value::Array(refused);
+    }
+    line.to_string()
+}
+
+/// `out` with the greater of its spend and `other`'s, tokens too: what a
+/// `result` reported leaves out what was streamed after it, and the streamed
+/// estimate leaves out what never reached the stream. Pure.
+pub(crate) fn with_greater_spend(mut out: StageOutcome, other: &StageOutcome) -> StageOutcome {
+    out.input_tokens = out.input_tokens.max(other.input_tokens);
+    out.output_tokens = out.output_tokens.max(other.output_tokens);
+    out.cache_read_tokens = out.cache_read_tokens.max(other.cache_read_tokens);
+    out.cache_creation_tokens = out.cache_creation_tokens.max(other.cache_creation_tokens);
+    out.cost_usd = out.cost_usd.max(other.cost_usd);
+    out
+}
+
+/// A Claude stage that had answered (`answer`, its [`Answers::answered`]
+/// parsed) before the director stopped it or a later turn broke: `outcome`
+/// stays failed for its own reason, and keeps that answer and its session, for
+/// the person to accept or resume, and the greater spend. An `early` answer's
+/// PASS is withdrawn. One that finished and only lost its session already
+/// holds its answer. Pure.
+pub(crate) fn keeping_answer(mut outcome: StageOutcome, answer: Option<StageOutcome>, early: bool) -> StageOutcome {
+    let broke = outcome.status == StageStatus::Failed && !outcome.error.as_deref().is_some_and(is_session_not_saved);
+    let Some(answer) = answer.filter(|a| broke && a.status == StageStatus::Done) else { return outcome };
+    let withdrawn = early && answer.verdict == Some(crate::orchestrator::types::ReviewVerdict::Pass);
+    let answer = with_background_notes(answer, None, withdrawn);
+    outcome = with_greater_spend(outcome, &answer);
+    outcome.artifact = answer.artifact;
+    outcome.session_id = outcome.session_id.or(answer.session_id);
+    outcome.cli.turns = outcome.cli.turns.or(answer.cli.turns);
+    outcome.cli.keeps_answer = true;
+    outcome
+}
+
+/// A child's stderr, collected as it arrives: a process the CLI left behind
+/// can hold it open after the CLI exits, and a byte that isn't UTF-8 can come
+/// with it, and neither may lose what Claude Code wrote there.
+pub(crate) struct Stderr {
+    read: std::sync::Arc<parking_lot::Mutex<Vec<u8>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Stderr {
+    pub(crate) fn collect(mut pipe: impl tokio::io::AsyncRead + Unpin + Send + 'static) -> Stderr {
+        let read = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let into = std::sync::Arc::clone(&read);
+        let task = tokio::spawn(async move {
+            let mut chunk = vec![0u8; 8192];
+            while let Ok(n @ 1..) = pipe.read(&mut chunk).await {
+                into.lock().extend_from_slice(&chunk[..n]);
+            }
+        });
+        Stderr { read, task }
+    }
+
+    /// Everything up to its end, or what came by `grace` if it stays open.
+    pub(crate) async fn text(mut self, grace: std::time::Duration) -> String {
+        let _ = tokio::time::timeout(grace, &mut self.task).await;
+        String::from_utf8_lossy(&self.read.lock()).into_owned()
+    }
+}
+
+impl Drop for Stderr {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
@@ -5389,7 +5713,8 @@ pub(crate) enum ReadEnd {
     Idle(Option<String>, std::collections::VecDeque<String>, IdleStall),
     AbsCap(Option<String>, std::collections::VecDeque<String>),
     /// Claude emitted its `result` line and the process was still open
-    /// [`ReadLimits::settle`] later (waiting on background work).
+    /// [`ReadLimits::settle`] later (a background command), or
+    /// [`ReadLimits::background`] later with [`BackgroundWatch`] work running.
     Settled(String, std::collections::VecDeque<String>),
 }
 
@@ -5403,6 +5728,9 @@ pub(crate) struct ReadLimits {
     pub command_idle: std::time::Duration,
     pub cap: std::time::Duration,
     pub settle: std::time::Duration,
+    /// The wait while [`BackgroundWatch`] work runs (Claude only): after a
+    /// `result`, and in a silence before one. Longer than `idle`.
+    pub background: std::time::Duration,
     /// The user turned on [`RETRY_WATCHDOG_ENV`]: a retry's delay is waited
     /// out up to `cap` ([`retry_idle_window`]).
     pub retry_watchdog: bool,
@@ -5417,6 +5745,7 @@ impl ReadLimits {
         command_idle: std::time::Duration::from_secs(BASH_MAX_TIMEOUT_DEFAULT_MS / 1000 + COMMAND_RESULT_SLACK_SECS),
         cap: std::time::Duration::from_secs(ABS_CAP_SECS),
         settle: std::time::Duration::from_secs(SETTLE_AFTER_RESULT_SECS),
+        background: std::time::Duration::from_secs(BACKGROUND_WAIT_SECS),
         retry_watchdog: false,
         stream_idle: None,
     };
@@ -5451,6 +5780,14 @@ impl ReadLimits {
 /// ([`retry_idle_window`]) — the CLI is waiting out its own backoff; the
 /// next line of any other kind goes back to the plain window. Codex keeps
 /// the plain idle window.
+///
+/// Claude, with background subagents or workflows (#1820,
+/// [`BackgroundWatch`]): while they run, silence may last
+/// [`ReadLimits::background`], before a `result` too, since Claude Code may
+/// hold it until they end. After a `result` the loop waits that long for them,
+/// from the latest one. With none left it settles [`ReadLimits::settle`] after
+/// the first such `result`, whatever a dev server or a Monitor prints or starts
+/// meanwhile. A turn that starts in either wait is read to its own `result`.
 pub(crate) async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
     stdout: R,
     dialect: CliDialect,
@@ -5460,17 +5797,22 @@ pub(crate) async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
 ) -> ReadEnd {
     let mut reader = tokio::io::BufReader::new(stdout);
     let mut result_line: Option<String> = None;
-    // When the `result` line arrived — starts the settle grace. Not reset by
-    // later lines: a background server that keeps logging must not hold the
-    // stage open.
+    // When the latest `result` line arrived.
     let mut result_at: Option<std::time::Instant> = None;
+    // Since when an answered stage has nothing to wait for: starts the settle
+    // grace. Not reset by later lines or turns: a background server that keeps
+    // logging, or a Monitor that keeps reporting, must not hold the stage open.
+    let mut quiet_at: Option<std::time::Instant> = None;
+    let mut background = BackgroundWatch::default();
     let mut tail: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     let mut raw: Vec<u8> = Vec::new();
     let started = std::time::Instant::now();
-    let settled = |at: Option<std::time::Instant>| at.is_some_and(|t| t.elapsed() >= limits.settle);
+    // What a CLI gets to exit by itself after a turn that outlived the grace:
+    // 5 s of a stage's 30.
+    let exit_grace = limits.settle / 6;
     let mut open = OpenTools::default();
     // Which long waits were journaled already, by [`LongWait::slot`].
-    let mut long_wait_noted = [false; 2];
+    let mut long_wait_noted = [false; 4];
     // The last line was a Claude `system/api_retry`: its cause and the
     // silence it allows ([`retry_idle_window`]).
     let mut retry_wait: Option<(String, std::time::Duration)> = None;
@@ -5479,7 +5821,14 @@ pub(crate) async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
     let mut awaiting_request = false;
     let mut past_start_up = false;
     loop {
-        if settled(result_at) {
+        let settles_at = match (result_at, quiet_at) {
+            (Some(at), _) if background.running() => Some(at + limits.background),
+            (Some(at), Some(quiet)) => Some((quiet + limits.settle).max(at + exit_grace)),
+            _ => None,
+        }
+        .filter(|_| !background.turn_open());
+        let settled = || settles_at.is_some_and(|t| std::time::Instant::now() >= t);
+        if settled() {
             if let Some(line) = result_line.take() {
                 return ReadEnd::Settled(line, tail);
             }
@@ -5495,7 +5844,7 @@ pub(crate) async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
         let stream = limits.stream_idle.filter(|_| {
             dialect == CliDialect::Claude
                 && open.latest().is_none()
-                && result_at.is_none()
+                && (result_at.is_none() || background.turn_open())
                 && (awaiting_request || past_start_up)
         });
         let mut window = match (command, stream) {
@@ -5510,17 +5859,21 @@ pub(crate) async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
         let long = match (command, stream) {
             (true, _) => Some(LongWait::Command(window)),
             (false, Some(_)) if retry_wait.is_none() => Some(LongWait::Stream(window)),
+            _ if background.running() && settles_at.is_none() => Some(LongWait::Unanswered(limits.background)),
             _ => None,
         };
+        if background.running() {
+            window = window.max(limits.background);
+        }
         let mut wait = window.min(limits.cap - elapsed);
-        if let Some(at) = result_at {
-            wait = wait.min(limits.settle.saturating_sub(at.elapsed()));
+        if let Some(at) = settles_at {
+            wait = wait.min(at.saturating_duration_since(std::time::Instant::now()));
         }
         let read = match long.filter(|_| wait > limits.idle) {
             Some(kind) => {
-                // Only an open command or a Bedrock request waits past `idle`:
-                // say so once when it does, then wait out the rest. `raw`
-                // keeps a partial line.
+                // Only an open command, a Bedrock request or a turn with
+                // background work waits past `idle`: say so once when it
+                // does, then wait out the rest. `raw` keeps a partial line.
                 let first = tokio::time::timeout(limits.idle, reader.read_until(b'\n', &mut raw)).await;
                 match first {
                     Err(_) => {
@@ -5539,7 +5892,7 @@ pub(crate) async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
             Err(_) => {
                 // Timed out after `wait`: the settle grace ran out, the
                 // absolute cap was reached, or it's a genuine idle stall.
-                if settled(result_at) {
+                if settled() {
                     continue;
                 }
                 if started.elapsed() >= limits.cap {
@@ -5577,12 +5930,29 @@ pub(crate) async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
                 past_start_up = true;
             }
             awaiting_request = !past_start_up && (awaiting_request || is_init_event(&value));
+            let turn_was_open = background.turn_open();
+            background.observe(&value);
             if is_result_event(&value) {
                 result_line = Some(trimmed.to_string());
-                result_at.get_or_insert_with(std::time::Instant::now);
+                result_at = Some(std::time::Instant::now());
+                if background.running() {
+                    quiet_at = None;
+                }
+            } else if !turn_was_open && background.turn_open() && quiet_at.is_some_and(|t| t.elapsed() >= limits.settle) {
+                // The grace is over: this turn is a dev server's or a
+                // Monitor's, and the next one would be too.
+                if let Some(line) = result_line.take() {
+                    return ReadEnd::Settled(line, tail);
+                }
+            }
+            if result_at.is_some() && !background.running() && !background.turn_open() {
+                quiet_at.get_or_insert_with(std::time::Instant::now);
             }
         }
         on_event(&value);
+        if is_result_event(&value) && background.running() && !std::mem::replace(&mut long_wait_noted[2], true) {
+            on_long_wait(LongWait::Background(limits.background));
+        }
     }
     ReadEnd::Eof(result_line, tail)
 }
@@ -6171,11 +6541,7 @@ impl CliRunner {
 
         // Drain stderr concurrently: a chatty proxy/debug log can fill the pipe
         // buffer and block the child if we only ever read stdout.
-        let stderr_task = tokio::spawn(async move {
-            let mut buf = String::new();
-            let _ = tokio::io::BufReader::new(stderr).read_to_string(&mut buf).await;
-            buf
-        });
+        let stderr = Stderr::collect(stderr);
 
         // Stream stdout line-by-line (`read_stream`): emit live progress per
         // NDJSON event and keep the final `result` event.
@@ -6254,6 +6620,11 @@ impl CliRunner {
         // The answer streamed after the stage's last tool call: the artifact
         // when `result` holds only its end (#1766, below).
         let final_answer = parking_lot::Mutex::new(FinalAnswerWatch::default());
+        // The `result` lines so far, joined into the hand-off, and the work
+        // that brings another one (#1820).
+        let answers = parking_lot::Mutex::new(Answers::default());
+        let background = parking_lot::Mutex::new(BackgroundWatch::default());
+        let probed = cli_version.as_ref().and_then(|v| v.version.as_deref());
         // Claude Code's own unattended retry mode, when the user turned it on
         // (#1478): a reported retry delay is waited out up to the hard cap.
         let retry_watchdog = dialect == CliDialect::Claude && stage_retry_watchdog(&ctx.workspace_path);
@@ -6276,6 +6647,18 @@ impl CliRunner {
             CliDialect::Claude => {
                 sandbox_watch_in_loop.lock().observe(value);
                 final_answer.lock().observe(value);
+                background.lock().observe(value);
+                if is_result_event(value) {
+                    let line = value.to_string();
+                    // A `result` that held only the end of the answer: the
+                    // stream's whole answer is the artifact, and the journal
+                    // says so.
+                    let full = final_answer.lock().rebuilt(&line, probed);
+                    if full.is_some() {
+                        emitter.notice(FULL_ANSWER_KEPT);
+                    }
+                    answers.lock().add(&full.unwrap_or(line));
+                }
                 gateway_watch.lock().observe(value);
                 if transcript_not_saved_event(value) {
                     transcript_warned_in_loop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -6354,6 +6737,12 @@ impl CliRunner {
                 codex_accum.lock().session_id.as_deref(),
             )
         };
+        // What the stage had answered, for one that ends failed after it.
+        let known_secrets = || crate::secret_scan::known_secrets_from(&crate::settings::load_settings().unwrap_or_default());
+        let answered = || {
+            let line = answers.lock().answered.clone()?;
+            parse_cli_result_redacting(&line, true, stage.artifact_kind.clone(), "", &known_secrets()).ok()
+        };
         let on_long_wait = |wait: LongWait| emitter.notice(&wait.notice());
         let read_loop = read_stream(stdout, dialect, limits, on_event, on_long_wait);
 
@@ -6390,7 +6779,11 @@ impl CliRunner {
                 );
                 flag_usage_drift(&mut out, drift.as_deref(), &emitter);
                 out.cli.ran_model = ran;
-                return Ok(out);
+                let early = {
+                    let work = background.lock();
+                    work.running() || work.turn_open()
+                };
+                return Ok(keeping_answer(out, answered(), early));
             }
         };
         // An empty resume is never trusted, even when the stream already
@@ -6400,7 +6793,6 @@ impl CliRunner {
             (None, Some(end)) => end,
             (why, _) => {
                 stop_cli_child(&mut child, STOP_GRACE).await;
-                stderr_task.abort();
                 let (counted, drift) = counted_usage();
                 let ran = ran_model.lock().clone();
                 let mut out = stopped_stage(
@@ -6450,7 +6842,6 @@ impl CliRunner {
         };
         if let (Some(kind), false) = (timeout_kind.as_deref(), has_terminal) {
             stop_cli_child(&mut child, STOP_GRACE).await;
-            stderr_task.abort();
             let (counted, drift) = counted_usage();
             let ran = ran_model.lock().clone();
             let mut out = stopped_stage(
@@ -6482,14 +6873,7 @@ impl CliRunner {
         } else {
             child.wait().await.map(|s| s.success()).unwrap_or(true)
         };
-        let stderr_out = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            stderr_task,
-        )
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .unwrap_or_default();
+        let stderr_out = stderr.text(std::time::Duration::from_secs(5)).await;
 
         // Question-as-result guard (both dialects): a Done outcome whose text
         // is a person-addressed question becomes a director block — the
@@ -6510,17 +6894,14 @@ impl CliRunner {
             outcome
         };
 
-        // A Claude `result` that held only the end of the answer: the
-        // stream's whole answer is the artifact, and the journal says so.
-        let probed = cli_version.as_ref().and_then(|v| v.version.as_deref());
-        let final_answer = final_answer.into_inner();
-        let result_line = result_line.map(|line| match final_answer.rebuilt(&line, probed) {
-            Some(full) => {
-                emitter.notice(FULL_ANSWER_KEPT);
-                full
-            }
-            None => line,
-        });
+        let result_line = result_line.map(|line| answers.lock().line.clone().unwrap_or(line));
+        // The answer came before the results of work that was still running.
+        let cut = result_line.as_ref().and_then(|_| background.lock().cut(salvaged, timeout_kind.is_some(), &stderr_out));
+        if let Some(what) = cut {
+            emitter.notice(&background_cut_line(what));
+        }
+        // Work or a turn that outlived the last `result` isn't in its cost.
+        let spent_after = cut.is_some() || background.lock().turn_open();
 
         match dialect {
             CliDialect::Codex => {
@@ -6554,10 +6935,16 @@ impl CliRunner {
                     exit_success,
                     stage.artifact_kind.clone(),
                     &stderr_out,
-                    &crate::secret_scan::known_secrets_from(&crate::settings::load_settings().unwrap_or_default()),
+                    &known_secrets(),
                 ) {
                     Ok(mut outcome) => {
                         outcome.cli.ran_model = ran_model.lock().clone();
+                        if spent_after {
+                            let ran = outcome.cli.ran_model.as_deref().unwrap_or(&stage.agent_model);
+                            let streamed = failed_stage_with_usage("", ran, &counted_usage().0);
+                            outcome.cli.usage_unreported |= streamed.error.as_deref().is_some_and(is_usage_unreported);
+                            outcome = with_greater_spend(outcome, &streamed);
+                        }
                         for call in &outcome.cli.refused_calls {
                             emitter.notice(&refused_notice(call));
                         }
@@ -6603,7 +6990,15 @@ impl CliRunner {
                             stage_has_custom_base_url(),
                         );
                         let warned = transcript_warned.load(std::sync::atomic::Ordering::Relaxed);
-                        Ok(apply_question_guard(drop_unsaved_transcript(outcome, warned)))
+                        let mut outcome = drop_unsaved_transcript(outcome, warned);
+                        let early_pass = outcome.verdict == Some(crate::orchestrator::types::ReviewVerdict::Pass)
+                            && (cut.is_some() || answers.lock().early_pass);
+                        if early_pass {
+                            emitter.notice(EARLY_PASS);
+                            outcome.verdict = None;
+                        }
+                        let outcome = with_background_notes(apply_question_guard(outcome), cut, early_pass);
+                        Ok(keeping_answer(outcome, answered(), true))
                     }
                     Err(_) => Ok(failed_stage(&format!(
                         "claude produced no parseable result: {}",

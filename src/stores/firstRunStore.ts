@@ -58,7 +58,7 @@ export const useFirstRunStore = create<FirstRunState>()(
 
 /** Whether a crew can run: a connection is ready (#1319). A thin read of
  *  `connectionStore` (detecting once first if nothing has been asked this
- *  session), so the first-run invite, genesis and the Sketchbook agree. A
+ *  session), so the first-run invite, genesis and a sketch agree. A
  *  signed-in CLI counts: the crew's handoff applies the connection's lineup
  *  (`connection_lineup`), which puts every stage on the CLI. */
 export async function crewProviderReady(): Promise<boolean> {

@@ -4,7 +4,7 @@ import { ModelPicker } from "../ModelPicker";
 import { Listbox } from "../controls/Listbox";
 import { SegmentedControl } from "../controls/SegmentedControl";
 import { Switch } from "../settings/shared";
-import { FOCUS_RING, IconAction } from "../controls/Button";
+import { Button, FOCUS_RING, IconAction } from "../controls/Button";
 import { Stepper } from "../controls/Stepper";
 import { Reveal } from "../primitives/Reveal";
 import { TrackRecord, type StageRecord } from "./TrackRecord";
@@ -23,6 +23,7 @@ import {
 } from "../../lib/claudeCli";
 import { apiEffortOffTitle, EFFORT_OFF_TITLE } from "../../lib/apiEffort";
 import { managedEffortNote, useManagedClaudeEffort } from "../../lib/managedEffort";
+import { claudeDefaultEffort, claudeDefaultEffortNote, pinEffortTitle, usePinFocus } from "../../lib/claudeDefaultEffort";
 import type { ClaudeCliVersion, Effort, ManagedClaudeEffort } from "../../lib/ipc";
 import { CHOICE_CHIP, CHOICE_CHIP_OFF, CHOICE_CHIP_ON, DIRECT_FIELD, DISCLOSURE_CLASS, gateMarkClass } from "../../lib/directStyles";
 
@@ -104,6 +105,7 @@ function EffortControl({
   onChange,
   ariaLabel,
   noteTourId,
+  byDefault = null,
 }: {
   substrate: "api" | "cli";
   model: string;
@@ -115,6 +117,9 @@ function EffortControl({
   ariaLabel: string;
   /** The managed-effort note's tour id; only the control that shows the note has one. */
   noteTourId?: string;
+  /** The level Claude Code starts this stage at when it states none, when
+   *  worth saying (#1895); only the stage's own control has one. */
+  byDefault?: Effort | null;
 }) {
   const isCli = substrate === "cli";
   // Auto on the CLI, where the null state is the CLI's own default.
@@ -125,6 +130,9 @@ function EffortControl({
   const locked = binding?.locked ?? null;
   const note = managedEffortNote(binding, value);
   const applies = effortApplies(substrate, model) && !locked;
+  // After a pin the focus goes to the level it chose, just above.
+  const track = useRef<HTMLDivElement>(null);
+  const pinned = usePinFocus(byDefault, () => track.current?.querySelector<HTMLElement>('[tabindex="0"]'));
   const options = !isCli ? apiEffortOptions(model) : claudeCli ? CLI_EFFORT_OPTIONS : codexEffortOptions(model);
   return (
     <>
@@ -133,6 +141,7 @@ function EffortControl({
             reason rides this wrapper, and the pointer passes through the
             disabled control to it. */}
         <div
+          ref={track}
           title={note ?? (!applies ? (codexEffortOffTitle(model) ?? undefined) : undefined)}
           className={!applies ? "cursor-not-allowed *:pointer-events-none" : undefined}
         >
@@ -153,6 +162,26 @@ function EffortControl({
           <span className={HINT} data-tour={noteTourId}>
             {note}
           </span>
+        </Reveal>
+      )}
+      {noteTourId && (
+        <Reveal open={!tooOld && byDefault !== null}>
+          <div className="flex flex-col items-start gap-0.5" data-tour="builder-stage-default-effort">
+            <span className={HINT}>{claudeDefaultEffortNote(byDefault ?? "medium")}</span>
+            <Button
+              variant="quiet"
+              size="sm"
+              title={pinEffortTitle(byDefault ?? "medium")}
+              onClick={() => {
+                if (!byDefault) return;
+                pinned.current = true;
+                onChange(byDefault);
+              }}
+              className="-ml-2"
+            >
+              Pin {byDefault ?? "medium"}
+            </Button>
+          </div>
         </Reveal>
       )}
       <Reveal open={tooOld}>
@@ -329,6 +358,7 @@ export function StageInspector({ node, ancestors, loop, issue, record, onPatch, 
               onChange={(v) => onPatch({ effort: v })}
               ariaLabel="Reasoning effort"
               noteTourId="builder-stage-managed-effort"
+              byDefault={claudeDefaultEffort(data.substrate, data.agentModel, data.effort, managed, cli?.version)}
             />
           </div>
 
