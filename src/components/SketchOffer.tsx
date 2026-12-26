@@ -8,50 +8,78 @@ import { useSketchOfferStore } from "../stores/sketchOfferStore";
 /** How often an offer that waits looks whether the Companion is free. */
 const LOOK_MS = 1_000;
 
-/** Whether the offer to make this sketch a project (#1950) is on screen.
- *  `sketchId` is the sketch whose Talk Companion is, null for any other view.
- *  While the pointer or the keyboard is in the `companion`, or a dialog is
- *  open, it waits: what slides in would move what the person is about to press,
- *  or the button the dialog came from. Shown once, it
- *  isn't made again in another launch, whatever the answer. */
-export function useSketchOffer(sketchId: string | null, companion: RefObject<HTMLElement | null>) {
+/** The offer to make this sketch a project (#1950): `open` while it is on
+ *  screen, and `shownFor`, the last sketch it came up in. `sketchId` is the
+ *  sketch whose Talk Companion is on screen, null for any other view. It waits
+ *  while the pointer or the keyboard is in the `companion`, or a dialog is open:
+ *  what slides in would move what the person is about to press, or the button
+ *  the dialog came from. It waits while the `body` is scrolled too, since it
+ *  would come up above what is seen. Shown once, it isn't made again in another
+ *  launch, whatever the answer. */
+export function useSketchOffer(sketchId: string | null, companion: RefObject<HTMLElement | null>, body: RefObject<HTMLElement | null>) {
   const waiting = useSketchOfferStore((s) => !!sketchId && !!s.waiting[sketchId]);
-  const [shown, setShown] = useState<string | null>(null);
+  const [shownFor, setShownFor] = useState<string | null>(null);
   useEffect(() => {
-    if (!sketchId || !waiting || shown === sketchId) return;
+    if (!sketchId || !waiting || shownFor === sketchId) return;
     const show = () => {
       const el = companion.current;
       if (!el || isModalOpen() || el.matches(":hover") || el.contains(document.activeElement)) return;
-      setShown(sketchId);
+      if ((body.current?.scrollTop ?? 0) > 0) return;
+      setShownFor(sketchId);
       void ipc.sketchOffered(sketchId).catch(() => {});
     };
     show();
     const look = setInterval(show, LOOK_MS);
     return () => clearInterval(look);
-  }, [sketchId, waiting, shown, companion]);
-  return { shown: !!sketchId && shown === sketchId, open: waiting && shown === sketchId };
+  }, [sketchId, waiting, shownFor, companion, body]);
+  return { shownFor, open: waiting && shownFor === sketchId };
 }
 
-/** The offer itself, at the top of a sketch's Talk Companion: the foot's button,
- *  moved up under a line that says why. Its words stay while it closes. */
-export function SketchOffer({ shown, open, onMakeProject, onNotNow }: { shown: boolean; open: boolean; onMakeProject: () => void; onNotNow: () => void }) {
+const LINE = "This sketch is becoming a project. Nothing moves.";
+
+interface Props {
+  /** It came up in the project on screen: its words stay while it closes. */
+  shown: boolean;
+  open: boolean;
+  onMakeProject?: () => void;
+  /** `focused`: "Not now" had the keyboard when it was pressed. */
+  onNotNow: (focused: boolean) => void;
+}
+
+/** The offer itself, at the top of Talk's Companion: the foot's button, moved up
+ *  under a line that says why. It is always there, closed, so it glides shut
+ *  when the sketch becomes a project, and so a screen reader hears its line:
+ *  a live region has to be there before its words are. */
+export function SketchOffer({ shown, open, onMakeProject, onNotNow }: Props) {
   return (
-    <Reveal open={open}>
-      {shown && (
-        <div data-tour="sketch-offer" className="px-3.5 pb-[22px] pt-1">
-          <p role="status" className="m-0 mb-2.5 text-[12.5px] leading-[1.5] text-octo-sage">
-            This sketch is becoming a project. Nothing moves.
-          </p>
-          <Button variant="ceremonial" onClick={onMakeProject} className="w-full">
-            Make it a project
-          </Button>
-          <div className="mt-1.5 flex justify-end">
-            <Button size="sm" onClick={onNotNow} title="Keep it a sketch. “Make it a project” stays at the foot of the Companion.">
-              Not now
+    <>
+      <p role="status" className="sr-only">
+        {open ? LINE : ""}
+      </p>
+      <Reveal open={open}>
+        {shown && (
+          <div data-tour="sketch-offer" className="px-3.5 pb-[22px] pt-1">
+            <p aria-hidden className="m-0 mb-2.5 text-[12.5px] leading-[1.5] text-octo-sage">
+              {LINE}
+            </p>
+            <Button variant="ceremonial" onClick={onMakeProject} className="w-full">
+              Make it a project
             </Button>
+            <div className="mt-1.5 flex justify-end">
+              {/* Pressed with the mouse it takes no focus: the person may be
+                  typing in the composer, and goes on there. */}
+              <Button
+                size="sm"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={(e) => onNotNow(e.currentTarget === document.activeElement)}
+                title="Keep it a sketch. “Make it a project” stays at the foot of the Companion."
+              >
+                Not now
+              </Button>
+            </div>
           </div>
-        </div>
-      )}
-    </Reveal>
+        )}
+      </Reveal>
+    </>
   );
 }

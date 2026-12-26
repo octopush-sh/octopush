@@ -21813,13 +21813,14 @@ mod mission_tests {
             db.insert_project("apart", "Apart", &at("apart")).unwrap();
             db.insert_project("all", "All", &tmp.path().to_string_lossy()).unwrap();
             db.insert_project("week", "Week", &made).unwrap();
+            db.insert_project("open", "Open", &opened).unwrap();
             db.close_project("shop").unwrap();
         }
         let read = |id: &str| crate::project_contents::read(&db, id).unwrap();
         let here = read(&sketch.id);
         assert_eq!((here.place, here.missions), (crate::project_contents::Place::Here, 4));
         assert_eq!((here.mission_folders, here.kept_folders), (vec![made.clone()], vec![opened]), "one inside goes with the folder; one that is gone isn't said");
-        assert_eq!(here.others, ["Again", "All", "Beside", "Shop", "Week"], "inside it, at it through a link, around it, a mission's of one apart, and at a mission's folder");
+        assert_eq!(here.others, ["Again", "All", "Beside", "Shop", "Week"], "inside it, at it through a link, around it, a mission's of one apart, and at a mission's folder; not at the opened one, which stays");
 
         // Through a link, only the link goes, and nothing behind it.
         let linked = read("again");
@@ -29012,6 +29013,18 @@ mod secret_guard_tests {
         // What only sits beside a key is no key: the word stays elsewhere.
         let beside = format!("postgres or sqlite?\nSECRET_STORE=postgres GH_TOKEN={gh}\npostgres it is, with {gh}");
         assert_eq!(redact_text(&beside, &[]), "postgres or sqlite?\nSECRET_STORE=[redacted] GH_TOKEN=[redacted]\npostgres it is, with [redacted]");
+        // Each thing a key is, with the others in place: long, with a digit,
+        // and made up; a hexadecimal one is, however few its characters.
+        for (value, goes) in [
+            ("aB3dE5gH7jK9mN1p", true),
+            ("aB3dE5gH7jK9mN1", false),
+            ("aBcdEfgHijKlmNopQrst", false),
+            ("ab12ab12ab12ab12ab12", false),
+            ("a1b2c3d4e5a1b2c3d4e5a1b2c3d4e5a1", true),
+        ] {
+            let clean = redact_text(&format!("{value}\nMY_SECRET={value} GH_TOKEN={gh}"), &[]);
+            assert_eq!(clean, format!("{}\nMY_SECRET=[redacted] GH_TOKEN=[redacted]", if goes { "[redacted]" } else { value }));
+        }
     }
 
     #[test]

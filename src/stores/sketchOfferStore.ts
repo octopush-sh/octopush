@@ -9,22 +9,29 @@ import type { ChatStreamEvent } from "../lib/types";
  *  (`useSketchOffer`), until the person answers or the app closes. */
 interface SketchOfferState {
   waiting: Record<string, true>;
-  /** Answered: the offer goes, for good. */
+  /** Answered since the app opened: not offered again, even when the backend
+   *  couldn't note it. */
+  answered: Record<string, true>;
+  /** Answered: the offer goes, for good. Noted once more, in case the note it
+   *  came up with failed. */
   answer: (sketchId: string) => void;
 }
 
-export const useSketchOfferStore = create<SketchOfferState>((set) => {
+export const useSketchOfferStore = create<SketchOfferState>((set, get) => {
   void listen<ChatStreamEvent>("chat://stream", async ({ payload }) => {
     if (!payload.done || !payload.workspaceId) return;
     const sketchId = await ipc.sketchToOffer(payload.workspaceId).catch(() => null);
-    if (sketchId) set((s) => ({ waiting: { ...s.waiting, [sketchId]: true } }));
+    if (sketchId && !get().answered[sketchId]) set((s) => ({ waiting: { ...s.waiting, [sketchId]: true } }));
   });
   return {
     waiting: {},
-    answer: (sketchId) =>
+    answered: {},
+    answer: (sketchId) => {
       set((s) => {
         const { [sketchId]: _gone, ...waiting } = s.waiting;
-        return { waiting };
-      }),
+        return { waiting, answered: { ...s.answered, [sketchId]: true } };
+      });
+      void ipc.sketchOffered(sketchId).catch(() => {});
+    },
   };
 });

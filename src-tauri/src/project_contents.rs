@@ -147,7 +147,7 @@ fn offer_key(project_id: &str) -> String {
 /// Whether a project file is in `folder` or one folder down, those a build or
 /// an install makes and hidden ones aside, and none through a link.
 fn has_project_file(folder: &Path) -> bool {
-    let here = |dir: &Path| PROJECT_FILES.iter().any(|name| dir.join(name).is_file());
+    let here = |dir: &Path| PROJECT_FILES.iter().any(|name| std::fs::symlink_metadata(dir.join(name)).is_ok_and(|m| m.is_file()));
     let down = || {
         let folders = std::fs::read_dir(folder).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir()));
         let own = folders.filter(|e| {
@@ -344,10 +344,11 @@ mod tests {
         for at in ["notes.md", "week.csv", "a/b/package.json", "node_modules/package.json", "dist/index.html", ".cache2/package.json", "package.json.md"] {
             assert!(!seen(&["notes.md", at]), "{at}");
         }
-        // Not through a link, whose folder is something else.
+        // Not through a link, to a folder or to the file: it is something else's.
         let (tmp, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         write(other.path().join("package.json"), "x");
         symlink(other.path(), tmp.path().join("other")).unwrap();
+        symlink(other.path().join("package.json"), tmp.path().join("package.json")).unwrap();
         assert!(!has_project_file(tmp.path()) && !has_project_file(&tmp.path().join("nowhere")));
     }
 

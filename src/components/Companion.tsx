@@ -142,10 +142,12 @@ export function Companion({
   // The offer to make a sketch a project (#1950), where Talk's sections are.
   const aside = useRef<HTMLElement | null>(null);
   const sketchId = onMakeProject && mode === "talk" && !crewFocus && !collapsed ? projectId : null;
-  const offer = useSketchOffer(sketchId, aside);
+  const body = useRef<HTMLDivElement | null>(null);
+  const offer = useSketchOffer(sketchId, aside, body);
   const footCta = useRef<HTMLButtonElement | null>(null);
-  const notNow = () => {
+  const notNow = (focused: boolean) => {
     if (sketchId) useSketchOfferStore.getState().answer(sketchId);
+    if (!focused) return;
     // The keyboard goes where the button went.
     requestAnimationFrame(() => footCta.current?.focus({ preventScroll: true }));
   };
@@ -170,7 +172,7 @@ export function Companion({
       </div>
 
       {/* The sections scroll; the mission foot stays pinned under them. */}
-      <div data-testid="companion-body" className="flex min-h-0 flex-1 flex-col overflow-y-auto pt-1">
+      <div ref={body} data-testid="companion-body" className="flex min-h-0 flex-1 flex-col overflow-y-auto pt-1">
       {showJiraBlock && (
         <>
           <WorkContextPanel
@@ -204,7 +206,7 @@ export function Companion({
             {/* Two sections, one chrome: the conversations of this workspace,
                 and everything about the one on screen (context, cost,
                 capabilities, budgets). The mission line is the foot. */}
-            {onMakeProject && <SketchOffer {...offer} onMakeProject={onMakeProject} onNotNow={notNow} />}
+            <SketchOffer shown={!!projectId && offer.shownFor === projectId} open={offer.open} onMakeProject={onMakeProject} onNotNow={notNow} />
             <CompanionHistory {...historyProps} />
             <CompanionContext
               {...contextProps}
@@ -216,7 +218,14 @@ export function Companion({
             {onMakeProject && (
               <Reveal open={!offer.open}>
                 <div data-tour="talk-make-project" className="px-3.5 pb-[22px] pt-1">
-                  <Button ref={footCta} variant="ceremonial" onClick={onMakeProject} className="w-full">
+                  <Button
+                    ref={footCta}
+                    variant="ceremonial"
+                    onClick={onMakeProject}
+                    // The Enter still held from "Not now" isn't a press of this.
+                    onKeyDown={(e) => e.key === "Enter" && e.repeat && e.preventDefault()}
+                    className="w-full"
+                  >
                     Make it a project
                   </Button>
                 </div>

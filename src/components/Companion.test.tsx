@@ -176,7 +176,7 @@ describe("the offer to make a sketch a project (#1950)", () => {
   const talk = (over: object = {}) => <Companion mode="talk" {...baseProps} onMakeProject={vi.fn()} {...over} />;
   beforeEach(() => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    useSketchOfferStore.setState({ waiting: {} });
+    useSketchOfferStore.setState({ waiting: {}, answered: {} });
     ask = vi.spyOn(ipc, "sketchToOffer").mockResolvedValue("p1");
     offered = vi.spyOn(ipc, "sketchOffered").mockResolvedValue(undefined as never);
   });
@@ -185,16 +185,25 @@ describe("the offer to make a sketch a project (#1950)", () => {
     vi.restoreAllMocks();
   });
   const later = () => act(async () => void vi.advanceTimersByTime(1_100));
+  /** A click as a browser does it: the press takes the focus, unless it is
+   *  told not to. */
+  const clickOn = (el: HTMLElement) => {
+    if (fireEvent.mouseDown(el)) el.focus();
+    fireEvent.click(el, { detail: 1 });
+  };
 
   it("comes up at the top when a turn ends, the button with it, and is noted as made", async () => {
     render(<><input aria-label="composer" />{talk()}</>);
     screen.getByLabelText("composer").focus();
-    expect(screen.queryByText(LINE)).toBeNull();
+    // The live region is there before its words are, so they are read out.
+    const region = screen.getByRole("status");
+    expect(region).toBeEmptyDOMElement();
     await turnEnded("w1", false);
     expect(ask).not.toHaveBeenCalled();
     await turnEnded("w1");
     expect(ask).toHaveBeenCalledWith("w1");
-    expect(screen.getByRole("status")).toHaveTextContent(LINE);
+    expect(region).toHaveTextContent(LINE);
+    expect(screen.getByRole("status")).toBe(region);
     expect(ctas().map(inOffer)).toEqual([true]);
     expect(ctas()[0].compareDocumentPosition(screen.getByTestId("hist")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(offered.mock.calls).toEqual([["p1"]]);
@@ -205,15 +214,52 @@ describe("the offer to make a sketch a project (#1950)", () => {
   it("goes for good on Not now, the button and the keyboard back at the foot", async () => {
     render(talk());
     await turnEnded("w1");
-    fireEvent.click(screen.getByRole("button", { name: "Not now" }));
+    const no = screen.getByRole("button", { name: "Not now" });
+    no.focus();
+    fireEvent.click(no);
     expect(ctas().map(inOffer)).toEqual([false]);
+    expect(screen.getByRole("status")).toBeEmptyDOMElement();
     await waitFor(() => expect(ctas()[0]).toHaveFocus());
+    // The Enter that said no, still held, doesn't press what it moved to.
+    expect(fireEvent.keyDown(ctas()[0], { key: "Enter", repeat: true })).toBe(false);
+    for (const key of [{ key: "Enter" }, { key: "Tab", repeat: true }]) expect(fireEvent.keyDown(ctas()[0], key)).toBe(true);
     // The backend has it noted, so the next turn asks for nothing.
     ask.mockResolvedValue(null);
     await turnEnded("w1");
     await later();
     expect(ctas().map(inOffer)).toEqual([false]);
+  });
+
+  it("Not now by mouse leaves the keyboard where the person types", async () => {
+    const onMakeProject = vi.fn();
+    render(<><input aria-label="composer" />{talk({ onMakeProject })}</>);
+    const composer = screen.getByLabelText("composer");
+    composer.focus();
+    await turnEnded("w1");
+    clickOn(screen.getByRole("button", { name: "Not now" }));
+    expect(ctas().map(inOffer)).toEqual([false]);
+    await later();
+    expect(composer).toHaveFocus();
+    // Nor from the offer's own button, which has it after the dialog is cancelled.
+    act(() => useSketchOfferStore.setState({ waiting: { p1: true } }));
+    ctas()[0].focus();
+    clickOn(screen.getByRole("button", { name: "Not now" }));
+    await later();
+    expect(ctas()[0]).not.toHaveFocus();
+    expect(onMakeProject).not.toHaveBeenCalled();
+  });
+
+  it("isn't made again after an answer, though it couldn't be noted when it came up", async () => {
+    offered.mockRejectedValueOnce("other: database is locked");
+    render(talk());
+    await turnEnded("w1");
     expect(offered).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Not now" }));
+    expect(offered.mock.calls).toEqual([["p1"], ["p1"]]);
+    // The backend still says it is time, as it would had both failed.
+    await turnEnded("w1");
+    await later();
+    expect(ctas().map(inOffer)).toEqual([false]);
   });
 
   it("opens the same dialog the foot does, and stays until it is answered", async () => {
@@ -223,12 +269,17 @@ describe("the offer to make a sketch a project (#1950)", () => {
     fireEvent.click(ctas()[0]);
     expect(onMakeProject).toHaveBeenCalledTimes(1);
     expect(ctas().map(inOffer)).toEqual([true]);
-    // Made a project, there is nothing left to offer.
+    // Made a project, there is nothing left to offer: it glides shut, as after
+    // Not now, with its words still in it.
     rerender(talk({ onMakeProject: undefined }));
     expect(screen.queryByRole("button", { name: "Make it a project" })).toBeNull();
+    const closing = document.querySelector('[data-tour="sketch-offer"]')!;
+    expect(closing.closest<HTMLElement>("[aria-hidden=true]")!.style.gridTemplateRows).toBe("0fr");
+    rerender(talk({ onMakeProject: undefined, project: { ...baseProps.project, id: "p2" } }));
+    expect(document.querySelector('[data-tour="sketch-offer"]')).toBeNull();
   });
 
-  it("waits, unseen and not noted, while the pointer, the keyboard or a dialog is there", async () => {
+  it("waits, unseen and not noted, while the pointer, the keyboard or a dialog is there, or what it would come up over is scrolled away", async () => {
     render(talk());
     const aside = screen.getByRole("complementary", { name: "Companion" });
     const matches = vi.spyOn(aside, "matches").mockReturnValue(true);
@@ -245,6 +296,12 @@ describe("the offer to make a sketch a project (#1950)", () => {
     expect(ctas().map(inOffer)).toEqual([false]);
     expect(offered).not.toHaveBeenCalled();
     dialog.unmount();
+    const body = screen.getByTestId("companion-body");
+    body.scrollTop = 40;
+    await later();
+    expect(ctas().map(inOffer)).toEqual([false]);
+    expect(offered).not.toHaveBeenCalled();
+    body.scrollTop = 0;
     await later();
     expect(ctas().map(inOffer)).toEqual([true]);
     expect(offered).toHaveBeenCalledTimes(1);

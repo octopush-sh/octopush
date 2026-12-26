@@ -131,6 +131,8 @@ export function MakeProjectDialog({ sketch, workspaceId, main, onKeep, onBegin, 
           e.preventDefault();
           void (crew ? begin() : keep());
         }}
+        // The Enter still held from the button that opened it isn't an answer.
+        onKeyDown={(e) => e.key === "Enter" && e.repeat && e.preventDefault()}
       >
         <h2 className={DIALOG_TITLE}>Make it a project</h2>
         <label htmlFor="make-project-name" className={`mt-4 ${FIELD_LABEL}`}>

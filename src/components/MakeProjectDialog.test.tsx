@@ -137,6 +137,13 @@ describe("Make it a project (#1950)", () => {
     }
   });
 
+  it("the Enter still held from the button that opened it doesn't answer it", async () => {
+    await open(FILES);
+    const name = screen.getByLabelText("Name");
+    expect(fireEvent.keyDown(name, { key: "Enter", repeat: true })).toBe(false);
+    for (const key of [{ key: "Enter" }, { key: "Backspace", repeat: true }]) expect(fireEvent.keyDown(name, key)).toBe(true);
+  });
+
   it("a step that fails says why, keeps the name and can be pressed again", async () => {
     const on = await open(FILES);
     on.onKeep.mockRejectedValueOnce("other: database is locked");
