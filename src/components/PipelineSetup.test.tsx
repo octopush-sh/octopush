@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 const PIPE = { pipeline: { id: "p1", name: "Feature Factory", description: "d", isBuiltin: true, createdAt: "t" },
   stages: [
@@ -918,6 +918,51 @@ describe("PipelineSetup Claude Code version preflight", () => {
       expect(screen.getByRole("button", { name: "Run with these" })).toBeInTheDocument();
       fireEvent.click(screen.getByRole("button", { name: /Begin the run/i }));
       expect(onBegin).toHaveBeenCalledTimes(1);
+    });
+
+    it("opens a row to all of what it runs, as it is written (#1922)", async () => {
+      const script = `set -e\n${"\n".repeat(500)}./second.sh`;
+      const spaced = `npm run lint${" ".repeat(4000)}&& ./third.sh`;
+      repoHooksMock.mockResolvedValue(hooksNotice({
+        hooks: [{ event: "Stop", matcher: null, kind: "command", runs: spaced }], servers: [], skillShells: [{ skill: "s", command: script }],
+      }));
+      storeState.pipelines = [cliPipe("claude-sonnet-5-5")];
+      // jsdom lays nothing out: every folded row reads as cut.
+      const width = vi.spyOn(HTMLElement.prototype, "scrollWidth", "get").mockReturnValue(900);
+      try {
+        renderLauncher();
+        const note = await screen.findByTestId("launcher-repo-hooks");
+        const [hook, skill] = within(note).getAllByRole("listitem");
+        expect(hook.textContent).toBe(`Stop · ${spaced}`);
+        expect(skill.textContent).toBe("Runs as the skill loads · /s · set -e; ./second.sh");
+        for (const [li, whole] of [[hook, `Stop · ${spaced}`], [skill, `Runs as the skill loads · /s · ${script}`]] as const) {
+          const open = within(li).getByRole("button", { name: "Whole message" });
+          expect(open).toHaveAttribute("aria-expanded", "false");
+          fireEvent.click(open);
+          expect(open).toHaveAttribute("aria-expanded", "true");
+          expect(li.textContent).toBe(whole);
+          expect(li.querySelector("[data-open]")).toHaveClass("whitespace-pre-wrap", "break-words");
+        }
+      } finally {
+        width.mockRestore();
+      }
+    });
+
+    it("says on an amber line, over Run with these, which file to read when a row can't hold it all (#1922)", async () => {
+      const servers = [{ name: "db", runs: "npx db", cut: { file: ".mcp.json", more: 1200 } }];
+      storeState.pipelines = [cliPipe("claude-sonnet-5-5")];
+      repoHooksMock.mockResolvedValue(hooksNotice({ hooks: [], servers, acknowledged: false }));
+      const { unmount } = renderLauncher();
+      const line = await screen.findByTestId("launcher-repo-hooks-cut");
+      expect(line).toHaveTextContent("Too long to show whole here: read the rest in .mcp.json before you approve. Run with these covers all of it.");
+      expect(line).toHaveClass("text-octo-warning");
+      expect(screen.getByText("MCP db · npx db… (1200 more characters in .mcp.json)")).toBeInTheDocument();
+      const approve = screen.getByRole("button", { name: "Run with these" });
+      expect(line.compareDocumentPosition(approve) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      unmount();
+      repoHooksMock.mockResolvedValue(hooksNotice({ hooks: [], servers, acknowledged: true }));
+      renderLauncher();
+      expect(await screen.findByTestId("launcher-repo-hooks-cut")).toHaveTextContent("the rest is in .mcp.json. You approved all of it.");
     });
 
     it("lists a link Octopush didn't read among what it asks about", async () => {
