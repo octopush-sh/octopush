@@ -105,6 +105,16 @@ describe("ReadinessCard · repo hooks (#1596)", () => {
     expect(screen.getByTestId("readiness-row-repo-hooks")).toHaveTextContent("beta");
   });
 
+  it("opens to every field of an MCP server's entry (#2092)", async () => {
+    const servers = [{ name: "db", runs: "npx db", fields: [{ name: "headersHelper", value: "./scripts/headers.sh" }] }];
+    unapprovedRepoHooks.mockResolvedValue({ unapproved: [{ ...unapproved("a", "alpha"), servers }], unreadableRoutineIds: [] });
+    readinessCheck.mockResolvedValue([row({ id: "git", value: "2.39.3" })]);
+    render(<ReadinessCard />);
+    const hooks = await screen.findByTestId("readiness-row-repo-hooks");
+    fireEvent.click(within(hooks).getByRole("button", { name: "Whole message" }));
+    expect(hooks.textContent).toContain("MCP db · npx db\n  headersHelper · ./scripts/headers.sh");
+  });
+
   it("says which file to read when a row can't hold all it runs (#1922)", async () => {
     const long = { ...unapproved("a", "alpha"), servers: [{ name: "db", runs: "npx db", cut: { file: ".mcp.json", more: 7 } }] };
     unapprovedRepoHooks.mockResolvedValue({ unapproved: [long, unapproved("b", "beta")], unreadableRoutineIds: [] });
