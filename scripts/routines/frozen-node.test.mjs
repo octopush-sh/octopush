@@ -4,12 +4,17 @@
 // as octo-sandbox: their Node and Claude Code CLI come from frozen-node.sh, and
 // every step after the agent is guarded. These tests read the workflows as
 // text and run the parts of frozen-node.sh that need no sudo.
-import { test } from "node:test";
+import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, mkdtempSync, readdirSync } from "node:fs";
+import { readFileSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+// Every folder a test makes goes in this one, removed when the suite ends.
+const SUITE_TMP = mkdtempSync(join(tmpdir(), "frozen-node-tests-"));
+process.env.TMPDIR = SUITE_TMP;
+after(() => { try { rmSync(SUITE_TMP, { recursive: true, force: true }); } catch { /* one a test closed */ } });
 
 const wf = (f) => readFileSync(new URL(`../../.github/workflows/${f}`, import.meta.url), "utf8");
 const live = (text) => text.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");

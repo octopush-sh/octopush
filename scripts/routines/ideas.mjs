@@ -206,8 +206,8 @@ export const OWNER_DECISION = "owner-decision";
  * not one (pure).
  */
 function unreviewed(p, link, comments, reviewer) {
-  const code = verdictFor(comments, p.head.sha, reviewer) ? null : reviewFailedFor(comments, p.head.sha, reviewer);
-  return code ? `No review yet: ${link} at ${p.head.sha.slice(0, 7)}, ${reviewFailure(code)}` : null;
+  const failed = verdictFor(comments, p.head.sha, reviewer) ? null : reviewFailedFor(comments, p.head.sha, reviewer);
+  return failed ? `No review yet: ${link} at ${p.head.sha.slice(0, 7)}, ${reviewFailure(failed.code)}` : null;
 }
 
 /**

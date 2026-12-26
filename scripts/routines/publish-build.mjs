@@ -39,7 +39,7 @@
 // starts, and the workflow releases the claim.
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, rmSync, lstatSync, openSync, fstatSync, closeSync, constants } from "node:fs";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { makeGh, ghForRepo, APP_REPO, WEB_REPO, EPIKU_REPO, tokenEnvFor, isPrivateLane, markPrivate, safeError, labelsOf, sanitize, reportFatal } from "./gh.mjs";
 import { humanOnlyFor } from "./automerge.mjs";
 import { isBotLogin } from "./identity.mjs";
@@ -69,8 +69,10 @@ const isCache = (p) => CACHE.some((re) => re.test(p));
  */
 export const VERY_LARGE = 200_000;
 /** What the repo keeps at any size: images, fonts, media, test fixtures and lockfiles. */
-export const LOCKFILE = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock)$/;
-const KEPT = [/\.(png|jpe?g|gif|webp|avif|ico|icns|svg|woff2?|ttf|otf|mp4|webm|mov|mp3|wav|pdf)$/i, /(^|\/)(__)?fixtures?(__)?\//i, /\.fixtures?\.json$/i, LOCKFILE];
+const KEPT = [
+  /\.(png|jpe?g|gif|webp|avif|ico|icns|svg|woff2?|ttf|otf|mp4|webm|mov|mp3|wav|pdf)$/i, /(^|\/)(__)?fixtures?(__)?\//i, /\.fixtures?\.json$/i,
+  /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock)$/,
+];
 /** Ends the comment that says why a change wasn't published, for the next round to read. */
 export const REFUSED_MARK = "<!-- octopush-build:refused -->";
 /** The most files a result may ask to delete. */
@@ -211,8 +213,11 @@ function addedOnBranch(gitDir) {
   } catch { return new Set(); }
 }
 
-/** Which of `paths` git has. */
-const tracked = (gitDir, paths) => (paths.length ? git(gitDir, ["--literal-pathspecs", "ls-files", "-z", "--", ...paths]).split("\0").filter((p) => paths.includes(p)) : []);
+/** Whether `path`, however it is written, is a file git has or would add, or a folder with one. */
+function namesFiles(gitDir, path, entries) {
+  const p = posix.normalize(path).replace(/\/$/, "");
+  return git(gitDir, ["--literal-pathspecs", "ls-files", "-z", "--", p]) !== "" || entries.some((e) => p === "." || e.path === p || e.path.startsWith(`${p}/`));
+}
 
 /** A file's size, or 0 for anything else. */
 const sizeOf = (p) => { try { const st = lstatSync(p); return st.isFile() ? st.size : 0; } catch { return 0; } };
@@ -337,8 +342,9 @@ export async function publish({ kind, n, existingBranch, repo, gitDir, token, se
     .filter((e) => e.xy.includes("D") || !isCache(e.path) && !drop.has(e.path))
     .map((e) => e.path);
   if (!paths.length && !removals.length && !mergeOnly) { park(jobGh, jobRepo, kind, n, "It changed only cache files."); return 1; }
-  const mains = tracked(gitDir, r.delete ?? []).filter((p) => !isNew(p));
-  if (mains.length) { refuse(jobGh, jobRepo, kind, n, `It asked to delete files that aren't new in this branch: ${mains.join(", ")}. Only those can be deleted.`); return 1; }
+  // What it names that would stay in the branch: main's files, a folder, `./x`. A name git has nothing under is gone already.
+  const kept = (r.delete ?? []).filter((p) => !isNew(p) && namesFiles(gitDir, p, entries));
+  if (kept.length) { refuse(jobGh, jobRepo, kind, n, `It asked to delete ${kept.join(", ")}. Only a file that is new in this branch can be deleted, by its path as git writes it (\`src/a.ts\`: no \`./\`, no folder).`); return 1; }
   // A dump nobody meant to ship: the review can't read it, and it stays in the history for good.
   const large = [...new Set([...paths, ...added])].filter((p) => isNew(p) && !drop.has(p) && !KEPT.some((re) => re.test(p)) && sizeOf(p) > VERY_LARGE);
   if (large.length) {

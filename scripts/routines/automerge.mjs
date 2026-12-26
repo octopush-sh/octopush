@@ -473,12 +473,27 @@ export function reviewFailure(code) {
   const api = /^api-([1-5]\d\d)$/.exec(code ?? "")?.[1];
   return api ? `the reviewer failed twice, the last time because the API answered with an error (${api})` : Object.hasOwn(REVIEW_FAILURES, code ?? "") ? REVIEW_FAILURES[code] : null;
 }
-export const reviewFailedMarker = (sha, code) => `<!-- octopush-review-failed:${sha}:${code} -->`;
-/** The code the reviewer said `sha`'s review failed with, or null. Only a marker that ends its comment counts, as a verdict's. */
+export const reviewFailedMarker = (sha, code, again = 0) => `<!-- octopush-review-failed:${sha}:${code}:${again} -->`;
+/**
+ * What the reviewer's comment says of `sha`'s failed review, or null: `{ code,
+ * again, id, at }`, `again` the later runs that failed too and `at` when the
+ * last run did (the comment is edited then). Only a marker that ends the
+ * comment counts, as a verdict's.
+ */
 export function reviewFailedFor(comments, sha, reviewer) {
-  const tail = new RegExp(`<!-- octopush-review-failed:${sha}:([a-z0-9-]+) -->$`);
-  return comments.filter((c) => sameLogin(c.user?.login, reviewer)).map((c) => tail.exec((c.body ?? "").trimEnd())?.[1]).find((code) => reviewFailure(code)) ?? null;
+  const tail = new RegExp(`<!-- octopush-review-failed:${sha}:([a-z0-9-]+):(\\d+) -->$`);
+  for (const c of comments) {
+    const m = sameLogin(c.user?.login, reviewer) && tail.exec((c.body ?? "").trimEnd());
+    if (m && reviewFailure(m[1])) return { code: m[1], again: Number(m[2]), id: c.id, at: Date.parse(c.updated_at ?? c.created_at) };
+  }
+  return null;
 }
+/**
+ * How long a commit whose review failed waits for its next run. Each run tries
+ * the reviewer twice at most (review.mjs REVIEW_TRIES), so one commit gets at
+ * most four tries in a day, however many runs there are.
+ */
+export const FAILED_REVIEW_WAIT_MS = 12 * 3600e3;
 
 /** How many times the reviewer has sent this PR back (any commit). */
 export function reviewRounds(comments, reviewer) {
@@ -690,19 +705,28 @@ export function betaChannelLive(gh) {
   try { return !!gh.get(`repos/${APP_REPO}/contents/.github/workflows/promote.yml?ref=main`)?.sha; } catch { return false; }
 }
 
-export function reviewQueue(gh, ids, repo = APP_REPO) {
-  const out = [];
+/**
+ * Builder PRs with green CI and no verdict on their head, for the review to
+ * take from the front. One whose review failed on that head goes after the
+ * others, and only once FAILED_REVIEW_WAIT_MS has passed, so that a few the
+ * review can't judge never take every place of a run.
+ */
+export function reviewQueue(gh, ids, repo = APP_REPO, now = Date.now()) {
+  const out = [], failed = [];
   for (const p of gh.list(`repos/${repo}/pulls?state=open`)) {
     const l = labelsOf(p);
     if (!l.includes("agent") || l.includes("needs-owner") || l.includes("in-progress") || p.draft) continue;
     if (!sameLogin(p.user?.login, ids.builder) || p.head?.repo?.full_name !== repo || p.base?.ref !== "main") continue;
     if (ciStatus(gh, repo, p.head.sha) !== "success") continue;
-    if (verdictFor(gh.list(`repos/${repo}/issues/${p.number}/comments`), p.head.sha, ids.reviewer)) continue;
+    const comments = gh.list(`repos/${repo}/issues/${p.number}/comments`);
+    if (verdictFor(comments, p.head.sha, ids.reviewer)) continue;
+    const last = reviewFailedFor(comments, p.head.sha, ids.reviewer);
+    if (last && now - last.at < FAILED_REVIEW_WAIT_MS) continue;
     // A conflicted app PR goes to the builder first (a fix round merges main): its head will change.
     if (repo === APP_REPO && gh.get(`repos/${repo}/pulls/${p.number}`)?.mergeable === false) continue;
-    out.push(p);
+    (last ? failed : out).push(p);
   }
-  return out;
+  return [...out, ...failed];
 }
 
 /**
@@ -740,26 +764,34 @@ export function postReview(gh, reviewerGh, ids, n, sha, verdict, body, repo = AP
 }
 
 /**
- * Say on the PR that the review of `sha` has no verdict and why, once for that
- * commit however many runs fail on it (#2106). Returns whether it was said now.
+ * Say on the PR that the review of `sha` has no verdict and why, in one comment
+ * for that commit however many runs fail on it (#2106): a later failure edits
+ * it, which notifies nobody and starts the wait of reviewQueue again. Returns
+ * "said", "again" or, when there is nothing to say, null.
  */
-export function postReviewFailure(gh, reviewerGh, ids, n, sha, code, repo = APP_REPO) {
+export function postReviewFailure(gh, reviewerGh, ids, n, sha, code, repo = APP_REPO, now = Date.now()) {
   const why = reviewFailure(code);
   if (!why) throw safeError("unknown review failure code");
-  if (gh.get(`repos/${repo}/pulls/${n}`).head.sha !== sha) return false; // another commit: its own review
+  if (gh.get(`repos/${repo}/pulls/${n}`).head.sha !== sha) return null; // another commit: its own review
   const comments = gh.list(`repos/${repo}/issues/${n}/comments`);
-  if (verdictFor(comments, sha, ids.reviewer) || reviewFailedFor(comments, sha, ids.reviewer)) return false;
+  if (verdictFor(comments, sha, ids.reviewer)) return null;
+  const last = reviewFailedFor(comments, sha, ids.reviewer);
+  const again = last ? last.again + 1 : 0;
+  const body = [
+    `Commit ${sha.slice(0, 7)} has no review: ${why}. The PR waits behind the others: the review takes it again ${FAILED_REVIEW_WAIT_MS / 3600e3} hours after the last failure at the soonest, and says so only here. A new commit starts over; so does deleting this comment.`,
+    ...(again ? [`Failed in ${again} later run${again === 1 ? "" : "s"} too, the last on ${new Date(now).toISOString().slice(0, 16).replace("T", " at ")} UTC.`] : []),
+    reviewFailedMarker(sha, code, again),
+  ].join("\n\n");
   assertActingAs(reviewerGh, ids.reviewer, ids);
-  reviewerGh.send("POST", `repos/${repo}/issues/${n}/comments`, {
-    body: `Commit ${sha.slice(0, 7)} has no review: ${why}. The PR stays in the review's queue and later runs try again, without saying so here again; a new commit starts over.\n\n${reviewFailedMarker(sha, code)}`,
-  });
-  return true;
+  if (last) reviewerGh.send("PATCH", `repos/${repo}/issues/comments/${last.id}`, { body });
+  else reviewerGh.send("POST", `repos/${repo}/issues/${n}/comments`, { body });
+  return last ? "again" : "said";
 }
 
 /** `review-failed`, and a verdict that can't be posted: prints a number, a commit and a code, nothing of the PR. */
 function sayReviewFailed(gh, reviewerGh, ids, n, sha, code, repo, name) {
   const said = postReviewFailure(gh, reviewerGh, ids, n, sha, code, repo);
-  console.log(`::warning title=review::${name} has no review at ${sha.slice(0, 7)} (${code})${said ? ", said on the PR" : ""}`);
+  console.log(`::warning title=review::${name} has no review at ${sha.slice(0, 7)} (${code})${said ? `, ${said === "said" ? "said" : "noted"} on the PR` : ""}`);
 }
 
 /** Approved-on-head builder PRs still open (a merge left for a transient reason). */

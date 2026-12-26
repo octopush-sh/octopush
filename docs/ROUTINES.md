@@ -399,7 +399,9 @@ What the publish step (`publish-build.mjs`, the same in the three lanes) keeps o
   `.agent-tmp`. They are never committed, and one an earlier round committed is taken out, if `main`
   doesn't have it.
 - **Files the builder asks to delete.** It has no tool to delete one, so its result may carry
-  `"delete": ["path"]`: only files that are new in its branch. They leave the commit, not the disk.
+  `"delete": ["path"]`: only files that are new in its branch, by their path as git writes it. They leave
+  the commit, not the disk. A name that would leave something behind (one of `main`'s files, a folder,
+  `./x`) stops the publish, with a comment as below.
 - **A very large new file**: over 200,000 bytes (`VERY_LARGE`), unless it is of a kind the repo keeps
   (images, fonts, media, test fixtures, lockfiles). Nothing is published. The first time, a comment on
   the issue or PR says which file and why, and the next round reads it; the second time it is parked.
@@ -417,22 +419,29 @@ The three review lanes share [`review.mjs`](../scripts/routines/review.mjs) (#21
 made one PR's prompt too long for the model, on every run, and nobody was told).
 
 - **A budget.** The prompt (the brief, the PR, its issues and the diff) stays under 400,000 bytes
-  (`PROMPT_BUDGET`). Images, fonts, media, lockfiles, minified code and the builder's leftovers, and any
-  file whose own diff is over 200,000 bytes, go in as a line, never their content: name, size, how it
+  (`PROMPT_BUDGET`). Images, fonts, media and the builder's leftovers, and any file whose own diff is
+  over 200,000 bytes (minified code or a lockfile too: only for its size), go in as a line, never their
+  content: name, size, how it
   changed and why it is out, under **Files left out of the diff**, above the diff. If the rest is still
   over the budget, the largest go in that way too, until it fits. The section says how many of the PR's
   files are out, and the briefs tell the reviewer to open each in its copy of the PR before deciding
   (one its copy doesn't have is marked so). Names are quoted, so one can't add a line. For Epiku the
   section is outside the diff's fence. If not even the names fit, or git can't make the diff, no agent
   runs and the review counts as failed.
-- **Two tries.** A run that leaves no verdict that can be read is tried again at once. When both fail,
-  the PR gets **one comment for that commit**, whatever later runs do, with the kind of error alone
+- **Two tries.** A reviewer that leaves no verdict that can be read is tried again in the same run: at
+  once, or after a minute when the API had no room or broke down (429, 5xx). When both fail, the PR gets
+  **one comment for that commit**, whatever later runs do, with the kind of error alone
   ("Commit abc1234 has no review: the reviewer failed twice, the last time because the API answered with
-  an error (400)."; the codes are `automerge.mjs` `REVIEW_FAILURES`, signed `<!-- octopush-review-failed:<sha>:<code> -->`), never a
-  word of the transcript. The run's log has a warning with the PR's number, the commit and the code. The
-  PR stays in the queue, and a new commit starts over. A verdict that held a secret value isn't posted,
+  an error (400)."; the codes are `automerge.mjs` `REVIEW_FAILURES`, signed `<!-- octopush-review-failed:<sha>:<code>:<later failed runs> -->`), never a
+  word of the transcript. The run's log has a warning with the PR's number, the commit and the code. A verdict that held a secret value isn't posted,
   and is said the same way. A [used-up usage limit](#when-the-usage-limit-is-used-up) is no failure of
   the PR: nothing is said.
+- **Behind the others.** A PR whose head has that comment goes last in the review's queue, and only once
+  12 hours have passed since the last failure (`FAILED_REVIEW_WAIT_MS`), so three that fail can't take the
+  three places of every run. That is at most two runs a day, so **at most four tries a day** on one
+  commit. A later failure edits the comment (which notifies nobody) with the last kind of error, how many
+  later runs failed and when. A new commit starts over; so does deleting the comment, to have it reviewed
+  by the next run.
 - **In the digest.** App and website PRs with such a comment on their head, and no verdict since, are
   listed under **The PM decides** ("No review yet: …"). Epiku's aren't: the digest is public and has no
   token for Epiku, so there it is the comment and the log's warning.

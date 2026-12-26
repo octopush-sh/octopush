@@ -20,7 +20,7 @@ import { join } from "node:path";
 import { APP_REPO, WEB_REPO, EPIKU_REPO, markPrivate, reportFatal } from "./gh.mjs";
 import { OUT_DIR, runAgent } from "./agent.mjs";
 import { parseVerdict } from "./automerge.mjs";
-import { CACHE, LOCKFILE, VERY_LARGE, readRegular } from "./publish-build.mjs";
+import { CACHE, VERY_LARGE, readRegular } from "./publish-build.mjs";
 
 /**
  * The most bytes a reviewer's prompt may take: its brief, the PR's thread and
@@ -29,8 +29,12 @@ import { CACHE, LOCKFILE, VERY_LARGE, readRegular } from "./publish-build.mjs";
  */
 export const PROMPT_BUDGET = 400_000;
 
-/** Files whose diff tells a reviewer nothing: images, fonts, media, lockfiles, minified code, and a run's leftovers. */
-const GENERATED = [...CACHE, LOCKFILE, /\.(png|jpe?g|gif|webp|avif|ico|icns|woff2?|ttf|otf|mp4|webm|mov|mp3|wav|pdf)$/i, /\.min\.(js|css)$/i, /\.(js|css)\.map$/i];
+/**
+ * Files whose diff tells a reviewer nothing: images, fonts, media, and a run's
+ * leftovers. Anything a program reads (minified code, a lockfile) is left out
+ * for its size alone.
+ */
+const GENERATED = [...CACHE, /\.(png|jpe?g|gif|webp|avif|ico|icns|woff2?|ttf|otf|mp4|webm|mov|mp3|wav|pdf)$/i];
 
 const CHANGE = { A: "added", C: "copied", D: "deleted", M: "changed", R: "renamed", T: "changed type" };
 const bytes = (text) => Buffer.byteLength(text, "utf8");
@@ -109,24 +113,27 @@ export function promptDiff(files, room, nonce = null) {
   return size <= room ? text : null;
 }
 
+/** Each file of git's list with its own patch, in the same order; throws when the two don't match (pure). */
+export function withPatches(files, patches) {
+  let at = 0;
+  // A file that became a link, or the reverse, is a deletion and an addition.
+  const out = files.map((f) => ({ ...f, patch: patches.slice(at, (at += f.change === "T" ? 2 : 1)).join("") }));
+  if (at !== patches.length) throw new Error("the diff's files and patches don't match");
+  return out;
+}
+
 /** The files `sha` changes since it left main, each with its patch and size; `tree` is the reviewer's copy. */
 export function changedFiles(gitDir, sha, tree) {
   const git = (args, opts = {}) => execFileSync("git", ["-C", gitDir, "-c", "core.attributesFile=/dev/null", ...args], { maxBuffer: 256 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"], ...opts });
   const diff = (...how) => git(["diff", "--no-color", "--text", "--no-textconv", "--no-ext-diff", ...how, `origin/main...${sha}`]).toString("utf8");
-  const files = parseRaw(diff("--raw", "-z", "--no-abbrev"));
-  const patches = splitPatch(diff());
+  const files = withPatches(parseRaw(diff("--raw", "-z", "--no-abbrev")), splitPatch(diff()));
   const sizes = git(["cat-file", "--batch-check=%(objectsize)"], { input: files.map((f) => `${f.blob}\n`).join("") }).toString("utf8").split("\n");
-  let at = 0;
-  const out = files.map((f, i) => {
+  return files.map((f, i) => {
     const size = /^\d+$/.test(sizes[i]) ? Number(sizes[i]) : null; // a submodule's commit has none here
     let inTree = false;
     try { const st = lstatSync(join(tree, f.path)); inTree = st.isFile() && st.size === size; } catch { /* taken out of the copy, or deleted */ }
-    // A file that became a link, or the reverse, is a deletion and an addition.
-    const own = patches.slice(at, (at += f.change === "T" ? 2 : 1));
-    return { ...f, size, inTree, patch: own.join("") };
+    return { ...f, size, inTree };
   });
-  if (at !== patches.length) throw new Error("the diff's files and patches don't match");
-  return out;
 }
 
 const temp = (env = process.env) => { if (!env.RUNNER_TEMP) throw new Error("RUNNER_TEMP is not set"); return env.RUNNER_TEMP; };
@@ -145,17 +152,22 @@ function diff([n, gitDir, sha, tree, nonce]) {
   return 0;
 }
 
-/** The reviewer's runs on one commit before the PR is told it has no review. */
+/** The reviewer's tries on one commit in a run, before the PR is told it has no review. */
 export const REVIEW_TRIES = 2;
+/** An API that had no room or broke down, not one that refused the request: worth a wait before the second try. */
+const BUSY = /^api-(429|5\d\d)$/;
+export const BUSY_WAIT_MS = 60_000;
+const sleepMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
 /**
  * The reviewer in the current directory, up to REVIEW_TRIES times: `{ verdict }`
  * (the file's text), `{ code }` of the last failure, or `{ limited }`. `agent`
- * is runAgent, or a test's.
+ * is runAgent and `sleep` a real wait, or a test's.
  */
-export function reviewed(agent, { dataClass = false } = {}) {
+export function reviewed(agent, { dataClass = false, sleep = sleepMs } = {}) {
   let code;
   for (let i = 0; i < REVIEW_TRIES; i++) {
+    if (BUSY.test(code ?? "")) sleep(BUSY_WAIT_MS);
     rmSync(OUT_DIR, { recursive: true, force: true });
     const { limited, end } = agent();
     let dir = false;
