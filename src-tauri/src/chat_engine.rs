@@ -3842,10 +3842,8 @@ fn sandboxed_write(roots: &[String], full: &Path, content: &str, path: &str) -> 
         Ok(out) if out.status.success() => (format!("Wrote {} bytes to {path}", content.len()), true),
         Ok(out) => {
             let err = String::from_utf8_lossy(&out.stderr);
-            (
-                format!("Sandboxed: could not write {path} (blocked or failed): {}", err.trim()),
-                false,
-            )
+            let why = format!("Sandboxed: could not write {path} (blocked or failed): {}", err.trim());
+            (crate::orchestrator::sandbox::note_claude_links(why, false, roots), false)
         }
         Err(e) => (format!("Sandboxed write failed: {e}"), false),
     }
@@ -4573,7 +4571,10 @@ fn run_command_kept(
     let (out, ok) = wait_command_bounded(command, timeout_secs, cancel);
     let out = with_read_only_note(out, ok, sandbox_roots);
     // No launch line names what its sandbox leaves out (#1900).
-    let out = if sandbox_roots.is_some() { crate::orchestrator::sandbox::note_left_out(out, ok) } else { out };
+    let out = match sandbox_roots {
+        Some(roots) => crate::orchestrator::sandbox::note_left_out(out, ok, roots),
+        None => out,
+    };
     (out, ok)
 }
 
@@ -9727,7 +9728,14 @@ mod tests {
         // #1900. No sandbox runs off macOS, so this reads the code.
         let run = include_str!("chat_engine.rs").split("fn run_command_kept(").nth(1).unwrap();
         let run = &run[..run.find("\n}\n").unwrap()];
-        assert!(run.contains("if sandbox_roots.is_some() { crate::orchestrator::sandbox::note_left_out(out, ok) } else { out }"));
+        assert!(run.contains("Some(roots) => crate::orchestrator::sandbox::note_left_out(out, ok, roots),\n        None => out,"));
+    }
+
+    #[test]
+    fn a_sandboxed_write_that_fails_names_the_config_its_workspace_holds() {
+        // It needs the workspace only, so nothing else is named.
+        let write = include_str!("chat_engine.rs").split("fn sandboxed_write(").nth(1).unwrap();
+        assert!(write[..write.find("\n}\n").unwrap()].contains("(crate::orchestrator::sandbox::note_claude_links(why, false, roots), false)"));
     }
 
     #[test]
