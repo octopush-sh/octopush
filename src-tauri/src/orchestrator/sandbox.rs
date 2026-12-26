@@ -24,6 +24,7 @@
 //! into the system services that hold credentials or reach the network.
 
 use crate::error::{AppError, AppResult};
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
@@ -287,10 +288,10 @@ fn claude_entries(dir: &Path) -> Vec<(PathBuf, ClaudeEntry)> {
 
 /// `path` as a regex for each of its names in any letter case: [`ci_regex`]
 /// for an ASCII one. Any other, which that would match with any name, is
-/// matched as it is, decomposed whole (which orders its marks) and spelled
-/// out: its ASCII stretches ([`ascii_ci_regex`]) and each other character in
-/// both cases, composed and decomposed. The volume takes all of them for one
-/// name. Pure.
+/// spelled out: its ASCII stretches ([`ascii_ci_regex`]) and each other
+/// character in both cases, composed and decomposed; and, where that isn't
+/// one of those spellings, as it is and decomposed whole, which orders its
+/// marks. The volume takes all of them for one name. Pure.
 fn ci_path_regex(path: &Path) -> String {
     use unicode_normalization::UnicodeNormalization;
     let spelled = |c: char| {
@@ -302,7 +303,10 @@ fn ci_path_regex(path: &Path) -> String {
         let mut forms: Vec<String> = cases.iter().flat_map(|s| [s.nfc().collect::<String>(), s.nfd().collect()]).map(|s| regex_escape(&s)).collect();
         forms.sort();
         forms.dedup();
-        format!("({})", forms.join("|"))
+        match forms.as_slice() {
+            [one] => one.clone(),
+            many => format!("({})", many.join("|")),
+        }
     };
     let accented = |n: &str| {
         let composed: Vec<char> = n.nfc().collect();
@@ -310,7 +314,15 @@ fn ci_path_regex(path: &Path) -> String {
             [c] if !c.is_ascii() => spelled(*c),
             ascii => ascii_ci_regex(&ascii.iter().collect::<String>()),
         });
-        format!("({}|{}|{})", regex_escape(n), regex_escape(&n.nfd().collect::<String>()), stretches.collect::<String>())
+        let stretches: String = stretches.collect();
+        let each: [String; 2] = [composed.iter().collect(), composed.iter().flat_map(|c| c.to_string().nfd().collect::<Vec<_>>()).collect()];
+        let mut whole = vec![n.to_string(), n.nfd().collect()];
+        whole.retain(|w| !each.contains(w));
+        whole.dedup();
+        match whole.is_empty() {
+            true => stretches,
+            false => format!("({}|{stretches})", whole.iter().map(|w| regex_escape(w)).collect::<Vec<_>>().join("|")),
+        }
     };
     let names = path.iter().filter(|n| *n != "/").map(|n| n.to_string_lossy());
     names.map(|n| format!("/{}", if n.is_ascii() { ci_regex(&n) } else { accented(&n) })).collect()
@@ -353,6 +365,83 @@ impl ClosedConfig {
     }
 }
 
+/// How many bytes macOS takes for the arguments and the environment of a
+/// program together: `ARG_MAX` in its `<sys/syslimits.h>`, which `sysconf`
+/// tells too (`a_mac_takes_as_many_arguments_as_the_profile_counts_on`).
+const ARGS_MAX: usize = 1024 * 1024;
+
+/// How long the rules of [`claude_links`] may get. They are the only ones that
+/// grow with what the person keeps; the rest of a profile, under 128 KB, is
+/// made from fixed lists. A profile travels as an argument ([`sandbox_argv`]),
+/// so one has half of [`ARGS_MAX`] and what a stage is told and its
+/// environment the other half.
+const LINKS_MAX: usize = ARGS_MAX / 2 - 128 * 1024;
+
+/// How long the names in one regex of [`KeptPlaces::rules`] get. How much a
+/// seatbelt regex may hold isn't documented, so no regex takes them all.
+const NAMES_MAX: usize = 4096;
+
+/// The places [`claude_links`] denies, each by its name at `/` and with
+/// whether a write root that holds it is granted by the data volume's own, by
+/// which it is denied then too.
+#[derive(Debug, Default)]
+struct KeptPlaces {
+    /// The write roots themselves, by each name.
+    roots: Vec<PathBuf>,
+    /// Denied as paths.
+    paths: BTreeMap<PathBuf, bool>,
+    /// Closed with all in them.
+    trees: BTreeMap<PathBuf, bool>,
+    /// Folders of transcripts, whose projects' memory is closed: it is loaded
+    /// into every later session of its project.
+    projects: BTreeMap<PathBuf, bool>,
+}
+
+impl KeptPlaces {
+    /// Their denies, kept short ([`LINKS_MAX`]): a place in a closed tree needs
+    /// none of its own, and those left in one folder share a regex, which
+    /// spells the way there once. Pure.
+    fn rules(&self) -> WriteRules {
+        let by = |other: bool| if other { format!("({})?", ci_path_regex(Path::new(DATA_VOLUME))) } else { String::new() };
+        let closed = |mut at: std::path::Ancestors, other: bool| at.any(|p| self.trees.get(p).is_some_and(|both| *both || !other));
+        let together = |places: Vec<(&PathBuf, &bool)>, end: &str| {
+            let mut folders: BTreeMap<(&Path, bool), Vec<String>> = BTreeMap::new();
+            for (place, other) in places {
+                if let (Some(folder), Some(name)) = (place.parent(), place.file_name()) {
+                    folders.entry((folder, *other)).or_default().push(ci_path_regex(Path::new(name)));
+                }
+            }
+            let mut out = Vec::new();
+            for ((folder, other), names) in folders {
+                let mut some = String::new();
+                let whole = |some: &str| format!("^{}{}({some}){end}", by(other), ci_path_regex(folder));
+                for name in names {
+                    if !some.is_empty() && some.len() + name.len() > NAMES_MAX {
+                        out.push(whole(&some));
+                        some.clear();
+                    }
+                    if !some.is_empty() {
+                        some.push('|');
+                    }
+                    some.push_str(&name);
+                }
+                out.push(whole(&some));
+            }
+            out
+        };
+        let mut trees: Vec<_> = self.trees.iter().collect();
+        trees.retain(|(p, other)| !p.parent().is_some_and(|up| closed(up.ancestors(), **other)));
+        let mut paths: Vec<_> = self.paths.iter().collect();
+        paths.retain(|(p, other)| !closed(p.ancestors(), **other));
+        let mut rules = WriteRules { deny_literals: self.roots.iter().map(|r| r.to_string_lossy().into_owned()).collect(), ..WriteRules::default() };
+        rules.deny_regexes.extend(together(trees, "(/|$)"));
+        rules.deny_regexes.extend(together(paths, "$"));
+        rules.deny_regexes.extend(self.projects.iter().map(|(p, other)| format!("^{}{}/[^/]+/{}(/|$)", by(*other), ci_path_regex(p), ci_regex("memory"))));
+        rules.dedup();
+        rules
+    }
+}
+
 /// Keep the Claude Code config dirs `dirs` (each as given, and as the person
 /// knows it) as they are when a stage may write around them: in a dotfiles
 /// repo that is the mission's workspace, say, or in `$TMPDIR`. For each of
@@ -367,7 +456,8 @@ impl ClosedConfig {
 /// root granted by the data volume's own, by that too: a folder there that
 /// macOS doesn't show at `/` has no other. Nothing for the usual
 /// `~/.claude`, which no write root holds. `Err` is why no stage can work in
-/// one of `missions`: a config entry holds that whole workspace. Reads the
+/// one of `missions`: a config entry holds that whole workspace, or a config
+/// dir holds so much that its rules wouldn't fit ([`LINKS_MAX`]). Reads the
 /// filesystem.
 fn claude_links(dirs: &[(String, &str)], write_roots: &[String], missions: &[String]) -> Result<ClaudeLinks, String> {
     // Each by its name at `/`, with its real path and with whether it is
@@ -377,7 +467,8 @@ fn claude_links(dirs: &[(String, &str)], write_roots: &[String], missions: &[Str
         write_roots.iter().map(Path::new).map(|r| (unaliased(r), within_folded(r, Path::new(DATA_VOLUME)))).collect();
     let around = |place: &Path| missions.iter().any(|(m, _)| within_folded(m, place));
     let inside = |place: &Path| missions.iter().any(|(m, _)| within_folded(place, m));
-    let mut denies = WriteRules::default();
+    let mut kept = KeptPlaces::default();
+    let mut most = (0, "");
     let mut led: Vec<String> = Vec::new();
     let mut closed: Vec<ClosedConfig> = Vec::new();
     for (dir, shown) in dirs {
@@ -388,7 +479,9 @@ fn claude_links(dirs: &[(String, &str)], write_roots: &[String], missions: &[Str
         if inside(&real) {
             led.push(shown.to_string());
         }
-        for (name, entry) in claude_entries(Path::new(dir)) {
+        let entries = claude_entries(Path::new(dir));
+        most = most.max((entries.iter().filter(|(_, entry)| *entry == ClaudeEntry::Own).count(), *shown));
+        for (name, entry) in entries {
             let trail = link_trail(&Path::new(dir).join(&name));
             let Some(end) = trail.last() else { continue };
             match entry {
@@ -407,30 +500,33 @@ fn claude_links(dirs: &[(String, &str)], write_roots: &[String], missions: &[Str
                 closed.push(ClosedConfig { mission: mission.clone(), rel, given: Path::new(dir).join(&name), shown });
             }
             for (place, (root, by_data)) in trail.iter().flat_map(|p| write_roots.iter().map(move |r| (p, r))) {
-                let names = |p: &Path| [Some(p.to_path_buf()), by_data.then(|| on_data_volume(p))].into_iter().flatten();
                 for up in place.ancestors().take_while(|p| within_folded(p, root)) {
-                    for name in names(up) {
-                        if !within_folded(root, up) {
-                            denies.deny_regexes.push(format!("^{}$", ci_path_regex(&name)));
-                        }
-                        denies.deny_literals.push(name.to_string_lossy().into_owned());
+                    if within_folded(root, up) {
+                        kept.roots.extend([up.to_path_buf()].into_iter().chain(by_data.then(|| on_data_volume(up))));
+                    } else {
+                        *kept.paths.entry(up.to_path_buf()).or_default() |= by_data;
                     }
                 }
                 if !within_folded(place, root) || within_folded(root, place) || place != end {
                     continue;
                 }
-                for end in names(end).map(|end| ci_path_regex(&end)) {
-                    if entry != ClaudeEntry::State {
-                        denies.deny_regexes.push(format!("^{end}(/|$)"));
-                    } else if name.as_os_str() == "projects" {
-                        // Loaded into every later session of its project.
-                        denies.deny_regexes.push(format!("^{end}/[^/]+/{}(/|$)", ci_regex("memory")));
-                    }
-                }
+                let closed = match entry {
+                    ClaudeEntry::State if name.as_os_str() == "projects" => &mut kept.projects,
+                    ClaudeEntry::State => continue,
+                    _ => &mut kept.trees,
+                };
+                *closed.entry(end.clone()).or_default() |= by_data;
             }
         }
     }
-    denies.dedup();
+    let denies = kept.rules();
+    if render_write_rules(&denies).len() > LINKS_MAX {
+        let (n, shown) = most;
+        return Err(format!(
+            "{shown} holds {n} files and folders at its top level, more than the sandbox can close one by one; \
+             move the ones Claude Code doesn't use into one folder, or use a mission without the sandbox"
+        ));
+    }
     led.sort();
     led.dedup();
     let note = match led.len() {
@@ -2978,7 +3074,8 @@ fn workspace_links(roots: &[String]) -> Result<ClaudeLinks, String> {
     let home = std::env::var("HOME").ok().filter(|h| cfg!(target_os = "macos") && Path::new(h).is_absolute());
     let Some(home) = home else { return Ok(ClaudeLinks::default()) };
     let named = env_config_dir();
-    claude_links(&claude_shown_dirs(&home, named.as_deref()), &[], roots)
+    let write_roots: Vec<String> = roots.iter().map(|r| canonical_string(Path::new(r))).collect();
+    claude_links(&claude_shown_dirs(&home, named.as_deref()), &write_roots, roots)
 }
 
 /// `out`, what a command sandboxed to `roots` printed in-process, with a note
@@ -3041,7 +3138,10 @@ fn kept_note(out: &str, ok: bool, closed: impl FnOnce() -> Vec<ClosedConfig>) ->
         return None;
     }
     let mut kept = closed();
-    kept.retain(|c| c.named().is_some_and(|re| lines.iter().any(|l| re.is_match(l))));
+    // By its last name first, which is quick: there can be thousands.
+    let said = crate::name_fold::fold(&lines.join("\n"));
+    let said = |p: &Path| p.file_name().is_some_and(|n| said.contains(&crate::name_fold::fold(&n.to_string_lossy())));
+    kept.retain(|c| (said(&c.rel) || said(&c.given)) && c.named().is_some_and(|re| lines.iter().any(|l| re.is_match(l))));
     // What Git shows as changed, staged or not; a folder it doesn't track
     // comes as one.
     let mut shows: std::collections::HashMap<PathBuf, Vec<PathBuf>> = Default::default();
@@ -5176,6 +5276,158 @@ mod tests {
         }
     }
 
+    /// The denies of [`claude_links`] with rules of its own for each place and
+    /// each of its names, as they were before they were kept short.
+    #[cfg(unix)]
+    fn one_by_one(dirs: &[(String, &str)], write_roots: &[String]) -> WriteRules {
+        let mut denies = WriteRules::default();
+        for (dir, name, entry) in dirs.iter().flat_map(|(d, _)| claude_entries(Path::new(d)).into_iter().map(move |(n, e)| (Path::new(d), n, e))) {
+            let trail = link_trail(&dir.join(&name));
+            for (place, given) in trail.iter().flat_map(|p| write_roots.iter().map(move |r| (p, Path::new(r)))) {
+                let root = unaliased(given);
+                let names = |p: &Path| match within_folded(given, Path::new(DATA_VOLUME)) {
+                    true => vec![p.to_path_buf(), on_data_volume(p)],
+                    false => vec![p.to_path_buf()],
+                };
+                for up in place.ancestors().take_while(|p| within_folded(p, &root)) {
+                    for at in names(up) {
+                        if !within_folded(&root, up) {
+                            denies.deny_regexes.push(format!("^{}$", ci_path_regex(&at)));
+                        }
+                        denies.deny_literals.push(at.to_string_lossy().into_owned());
+                    }
+                }
+                if !within_folded(place, &root) || within_folded(&root, place) || Some(place) != trail.last() {
+                    continue;
+                }
+                for end in names(place).iter().map(|p| ci_path_regex(p)) {
+                    match entry {
+                        ClaudeEntry::State if name.as_os_str() == "projects" => {
+                            denies.deny_regexes.push(format!("^{end}/[^/]+/{}(/|$)", ci_regex("memory")));
+                        }
+                        ClaudeEntry::State => {}
+                        _ => denies.deny_regexes.push(format!("^{end}(/|$)")),
+                    }
+                }
+            }
+        }
+        denies.dedup();
+        denies
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_short_rules_shut_and_open_what_one_for_each_place_did() {
+        use unicode_normalization::UnicodeNormalization;
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let c = "dotfiles/m\u{e1}s/claude";
+        let own = [
+            "settings.json", "statusline.sh", "my script.sh", "Revisio\u{301}n.txt", "a+b (c).md", "stra\u{df}e", "hooks/pre.sh", "hooks/lib/x.sh",
+            "agents/a.md", "skills/s/SKILL.md", "projects/-ws/s.jsonl", "tasks/t.json",
+        ];
+        let files: Vec<String> = own.iter().map(|f| format!("{c}/{f}")).chain(["dotfiles/README.md", "dotfiles/bin/run.sh"].map(String::from)).collect();
+        // The config dir in the workspace, with links of its own to more of it.
+        let (tools, post, plans) = (format!("{c}/tools"), format!("{c}/hooks/post.sh"), format!("{c}/plans"));
+        let links = [(".claude", c), (&*tools, "dotfiles/lib/tools"), (&*post, "dotfiles/bin/run.sh"), (&*plans, "dotfiles/state/plans")];
+        let home = linked_home(&base, &files.iter().map(String::as_str).collect::<Vec<_>>(), &links);
+        let at = |rel: &str| home.join(rel).display().to_string();
+        let alias = |p: String| format!("{DATA_VOLUME}{p}");
+        let dirs = claude_shown_dirs(home.to_str().unwrap(), None);
+        // What is there, what isn't yet, what is beside, and the way to them.
+        let there = files.iter().cloned().chain([tools.clone(), post.clone(), plans.clone()]);
+        let new = ["CLAUDE.md", "commands/x.md", "notes.md", "tools/t.sh", "projects/-ws/memory/m.md", "projects/memory", "settings.json.bak", "skills-old/s", ".credentials.json"];
+        let beside = ["dotfiles/lib/tools/t.sh", "dotfiles/lib/x", "dotfiles/state/plans/p.md", "dotfiles/state/x", "dotfiles/mas/claude/settings.json", "other/claude/settings.json"];
+        let mut paths: std::collections::BTreeSet<String> = Default::default();
+        for rel in there.chain(new.iter().map(|n| format!("{c}/{n}"))).chain(beside.map(String::from)) {
+            for up in Path::new(&at(&rel)).ancestors().take_while(|p| p.starts_with(&home)) {
+                let up = up.display().to_string();
+                for p in [up.clone(), format!("{up}/x"), format!("{up}x"), up.to_uppercase(), up.nfd().collect(), up.nfc().collect()] {
+                    paths.extend([alias(p.clone()), format!("{}{p}", DATA_VOLUME.to_lowercase()), p]);
+                }
+            }
+        }
+        let ws = at("dotfiles");
+        for roots in [
+            vec![ws.clone()],
+            vec![alias(ws.clone())],
+            vec![ws.clone(), alias(ws.clone())],
+            // One in the other, granted by the other name.
+            vec![ws.clone(), alias(at(&format!("{c}/hooks")))],
+            vec![at("dotfiles/m\u{e1}s"), at("dotfiles/bin")],
+        ] {
+            let shut_by = |rules: WriteRules| {
+                let regexes: Vec<regex::Regex> = rules.deny_regexes.iter().map(|r| regex::Regex::new(r).unwrap()).collect();
+                paths.iter().filter(|p| rules.deny_literals.contains(p) || regexes.iter().any(|r| r.is_match(p))).cloned().collect::<Vec<_>>()
+            };
+            let short = claude_links(&dirs, &roots, std::slice::from_ref(&ws)).unwrap().denies;
+            let long = one_by_one(&dirs, &roots);
+            assert!(render_write_rules(&short).len() * 2 < render_write_rules(&long).len(), "{roots:?}");
+            let shut = shut_by(short);
+            assert_eq!(shut, shut_by(long), "{roots:?}");
+            assert!(shut.len() > 100 && paths.len() - shut.len() > 100, "{roots:?}: {} of {}", shut.len(), paths.len());
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_config_dir_full_of_the_persons_files_keeps_the_profile_short() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let home = linked_home(&base, &[], &[(".claude", "dotfiles/configuraci\u{f3}n/m\u{e1}s/claude")]);
+        let c = home.join("dotfiles/configuraci\u{f3}n/m\u{e1}s/claude");
+        std::fs::create_dir(c.join("hooks")).unwrap();
+        let name = |n: usize| format!("{}-{n:04}.sh", ["my-script", "revisi\u{f3}n"][n % 2]);
+        for n in 0..1000 {
+            std::fs::write(c.join(name(n)), "").unwrap();
+            std::fs::write(c.join("hooks").join(name(n)), "").unwrap();
+        }
+        // The workspace by the data volume's name, which is denied by both.
+        let ws = format!("{DATA_VOLUME}{}/dotfiles", home.display());
+        let profile = |ws: &str| profile_and_refusals_for(home.to_str(), None, None, None, &[ws.to_string()], &[]).unwrap().0;
+        let full = profile(&ws);
+        assert!(full.len() < 256 * 1024, "{} KB", full.len() / 1024);
+        let dirs = claude_shown_dirs(home.to_str().unwrap(), None);
+        let long = render_write_rules(&one_by_one(&dirs, std::slice::from_ref(&ws))).len();
+        assert!(long > ARGS_MAX, "a rule for each place: {} KB", long / 1024);
+        // The rest of a profile leaves these rules the room they count on.
+        assert!(profile(&home.join("code").display().to_string()).len() < 128 * 1024);
+        let denies = claude_links(&dirs, std::slice::from_ref(&ws), std::slice::from_ref(&ws)).unwrap().denies;
+        assert!(denies.deny_regexes.iter().all(|r| r.len() < NAMES_MAX + 1024), "none takes them all");
+        let shut = |rel: &str| profile_denies(&full, &format!("{ws}/configuraci\u{f3}n/m\u{e1}s/claude/{rel}"));
+        assert!([0, 1, 499, 500, 998, 999].iter().all(|n| shut(&name(*n)) && shut(&format!("hooks/{}", name(*n)))));
+        assert!(!shut("my-script-1000.sh") && !shut("projects/-ws/s.jsonl"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_config_dir_too_full_for_the_sandbox_is_said_before_a_stage_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let home = linked_home(&base, &[], &[(".claude", "dotfiles/claude")]);
+        let ws = home.join("dotfiles").display().to_string();
+        let c = home.join("dotfiles/claude");
+        // Long names, so that it takes few.
+        let file = |n: usize| format!("{n:03}{}", "x".repeat(200));
+        (0..400).for_each(|n| std::fs::write(c.join(file(n)), "").unwrap());
+        let links = || claude_links(&claude_shown_dirs(home.to_str().unwrap(), None), std::slice::from_ref(&ws), std::slice::from_ref(&ws));
+        let profile = || profile_and_refusals_for(home.to_str(), None, None, None, std::slice::from_ref(&ws), &[]);
+        let why = "~/.claude holds 400 files and folders at its top level, more than the sandbox can close one by one; \
+                   move the ones Claude Code doesn't use into one folder, or use a mission without the sandbox";
+        assert_eq!(links().unwrap_err(), why);
+        assert!(profile().unwrap_err().to_string().ends_with(why));
+        // As many as fit leave half of what macOS takes.
+        (215..400).for_each(|n| std::fs::remove_file(c.join(file(n))).unwrap());
+        let size = render_write_rules(&links().unwrap().denies).len();
+        assert!(size > LINKS_MAX / 10 * 9, "{size}");
+        assert!(profile().unwrap().0.len() < ARGS_MAX / 2);
+        // In one folder they take one rule.
+        std::fs::create_dir(c.join("more")).unwrap();
+        (0..215).for_each(|n| std::fs::rename(c.join(file(n)), c.join("more").join(file(n))).unwrap());
+        (215..2000).for_each(|n| std::fs::write(c.join("more").join(file(n)), "").unwrap());
+        assert!(render_write_rules(&links().unwrap().denies).len() < 32 * 1024);
+    }
+
     #[test]
     #[cfg(unix)]
     fn a_mission_that_holds_no_claude_code_config_gets_no_new_rule() {
@@ -5359,6 +5611,13 @@ mod tests {
             assert_eq!(added(&format!("rm: {other}: Operation not permitted")), "", "{other}");
         }
         assert_eq!(kept_note("done\n", true, || unreachable!("nothing was refused")), None);
+        // One linked under another name is found by either.
+        let other = linked_home(&base, &["dotfiles/shared.json"], &[(".claude/settings.json", "dotfiles/shared.json")]);
+        for named in ["dotfiles/shared.json", ".claude/settings.json"] {
+            let closed = || claude_links(&claude_shown_dirs(other.to_str().unwrap(), None), &[], &[other.join("dotfiles").display().to_string()]).unwrap().closed;
+            let line = format!("rm: {}: Operation not permitted", other.join(named).display());
+            assert!(kept_note(&line, true, closed).is_some_and(|note| note.ends_with(settings)), "{line}");
+        }
 
         // Several, by the first few.
         git("git rm -q --cached -r claude && git commit -m e");
@@ -7471,6 +7730,52 @@ mod tests {
         let writes = |granted: &str, typed: &str| run_sandboxed(&granting(granted), &format!("echo x > '{typed}/probe'")).0;
         let seen = [(&ws, &ws), (&ws, &other), (&other, &ws), (&other, &other)].map(|(granted, typed)| writes(granted, typed));
         assert_eq!(seen, [true, true, false, false], "granted at / and typed at /, at / and there, there and at /, there and there");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_mac_takes_as_many_arguments_as_the_profile_counts_on() {
+        // SAFETY: `sysconf` reads a system value and touches no memory of ours.
+        let most = unsafe { libc::sysconf(libc::_SC_ARG_MAX) };
+        assert!(usize::try_from(most).is_ok_and(|most| most >= ARGS_MAX), "{most}");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn seatbelt_closes_a_thousand_files_of_the_persons_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = canonical_string(dir.path());
+        let ws = format!("{h}/dotfiles");
+        let between = format!("{ws}/{}", ACCENTED[0]);
+        let c = format!("{between}/claude");
+        std::fs::create_dir_all(&c).unwrap();
+        for n in 0..1000 {
+            std::fs::write(format!("{c}/{}-{n:04}.sh", ["my-script", "revisi\u{f3}n"][n % 2]), "own\n").unwrap();
+        }
+        std::os::unix::fs::symlink(&c, format!("{h}/.claude")).unwrap();
+        ensure_home_roots(&h, None);
+        // By both names of the workspace, so each regex holds both.
+        let roots = [ws.clone(), format!("{DATA_VOLUME}{ws}")];
+        let (profile, _) = profile_and_refusals_for(Some(&h), None, None, None, &roots, &[]).unwrap();
+        for script in [
+            format!("echo x > '{ws}/README.md' && echo x > '{between}/notes.md' && echo x > '{c}/new.md'"),
+            format!("mkdir -p '{h}/.claude/projects/-ws' && echo x > '{h}/.claude/projects/-ws/s.jsonl'"),
+        ] {
+            let (ok, out) = run_sandboxed(&profile, &script);
+            assert!(ok, "must work: {script}: {out}");
+        }
+        // Not one of them can be written, whichever regex holds it.
+        let (ok, out) = run_sandboxed(&profile, &format!("cd '{c}' && for f in *.sh; do echo x >> \"$f\" && exit 1; done; ls *.sh | wc -l"));
+        assert!(ok && out.trim_end().ends_with("1000"), "{}", out.lines().last().unwrap_or_default());
+        for script in [
+            format!("echo x > '{c}/MY-SCRIPT-0000.sh'"),
+            format!("echo x > '{DATA_VOLUME}{c}/my-script-0998.sh'"),
+            format!("mv '{c}/my-script-0500.sh' '{ws}/moved.sh'"),
+            format!("echo x > '{c}/settings.json'"),
+        ] {
+            assert!(!run_sandboxed(&profile, &script).0, "must be denied: {script}");
+        }
+        assert_eq!(std::fs::read_to_string(format!("{c}/my-script-0998.sh")).unwrap(), "own\n");
     }
 
     #[test]
