@@ -2005,9 +2005,11 @@ impl Orchestrator {
                 // A Claude stage that finished but could not save its session
                 // keeps its artifact (Review and Approve use the real result),
                 // and drops the session: its transcript was never written, so
-                // a Resume must start fresh instead of `--resume`-ing it.
+                // a Resume must start fresh instead of `--resume`-ing it. One
+                // that had answered before it was stopped or a later turn broke
+                // keeps both (#1820).
                 let session_not_saved = crate::orchestrator::cli_runner::is_session_not_saved(&err);
-                let kept_artifact = if session_not_saved && !outcome.artifact.text.trim().is_empty() {
+                let kept_artifact = if (session_not_saved || outcome.cli.keeps_answer) && !outcome.artifact.text.trim().is_empty() {
                     Some(serde_json::to_string(&outcome.artifact)?)
                 } else {
                     None
@@ -3601,14 +3603,13 @@ impl Orchestrator {
                         // input and runs against the worktree as the halted agent
                         // left it — the following review stage catches any gaps
                         // and loops back (the pipeline-native recovery).
-                        // A stage that finished but could not save its session
-                        // kept its real result — accept that, not a stub.
+                        // One that kept its real answer (it could not save its
+                        // session, or it was stopped or broke after it
+                        // answered) is accepted with that, not a stub.
                         let kept = s
-                            .error
+                            .artifact
                             .as_deref()
-                            .is_some_and(crate::orchestrator::cli_runner::is_session_not_saved)
-                            .then(|| s.artifact.as_deref().and_then(|j| serde_json::from_str::<StageArtifact>(j).ok()))
-                            .flatten()
+                            .and_then(|j| serde_json::from_str::<StageArtifact>(j).ok())
                             .filter(|a| !a.text.trim().is_empty());
                         let artifact = match kept {
                             Some(a) => a,
