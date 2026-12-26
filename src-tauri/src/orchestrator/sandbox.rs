@@ -210,12 +210,15 @@ fn claude_deny_bases(home: &str, config: Option<&str>) -> Vec<String> {
 /// cached managed-policy files (`policy-limits.json` and its sidecars), and
 /// every project's auto memory (`projects/<p>/memory`, loaded into each later
 /// session of that project), also under each of `projects` (the realpaths of
-/// `~/.claude/projects`, for one linked elsewhere). Pure.
+/// `~/.claude/projects`, for one linked elsewhere). The memory folder is
+/// matched in any letter case, as the volume compares names: it sits beside
+/// the transcripts a stage writes, and may not be there yet. Pure.
 fn claude_config_denies(bases: &[String], projects: &[String]) -> WriteRules {
     let mut rules = WriteRules::default();
+    let memory = ci_regex("memory");
     for p in projects {
         let p = regex_escape(p.trim_end_matches('/'));
-        rules.deny_regexes.push(format!("^{p}/[^/]+/memory(/|$)"));
+        rules.deny_regexes.push(format!("^{p}/[^/]+/{memory}(/|$)"));
     }
     for b in bases {
         let b = b.trim_end_matches('/');
@@ -224,7 +227,7 @@ fn claude_config_denies(bases: &[String], projects: &[String]) -> WriteRules {
         rules.deny_literals.extend(CLAUDE_CONFIG_FILES.iter().map(|f| format!("{b}/{f}")));
         let re = regex_escape(b);
         rules.deny_regexes.push(format!("^{re}/policy-limits\\.json"));
-        rules.deny_regexes.push(format!("^{re}/projects/[^/]+/memory(/|$)"));
+        rules.deny_regexes.push(format!("^{re}/projects/[^/]+/{memory}(/|$)"));
     }
     rules.dedup();
     rules
@@ -249,29 +252,45 @@ fn link_trail(path: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// What a stage may never change of the Claude Code config dir `dir`, by name
-/// under it: its config entries, there or not, and whatever else it holds now
-/// (a script `settings.json` runs, say) but its state dirs, its sign-in, its
-/// state file and their lock files. An entry of its own naming that only links
-/// to a folder elsewhere isn't config, so it is left alone. Every entry of
-/// `hooks` too, since a hook runs by itself in each session; a skill linked on
-/// its own isn't one, so its project can still be worked on. Reads the
-/// filesystem.
-fn claude_shut_entries(dir: &Path) -> Vec<PathBuf> {
+/// What an entry of a Claude Code config dir is to a stage ([`claude_links`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ClaudeEntry {
+    /// Its config, there or not, and each hook, which runs by itself in every
+    /// session: never changed. A skill linked on its own isn't one, so its
+    /// project can still be worked on.
+    Config,
+    /// Whatever else it holds now, such as the scripts `settings.json` runs:
+    /// never changed either, unless it is, or holds, the mission's workspace,
+    /// as a project of the person's own kept there does.
+    Own,
+    /// One of `CLAUDE_STATE_DIRS`: written, never replaced.
+    State,
+}
+
+/// The entries of the Claude Code config dir `dir`, by name under it, but for
+/// its sign-in, its state file and their lock files. Reads the filesystem.
+fn claude_entries(dir: &Path) -> Vec<(PathBuf, ClaudeEntry)> {
     let list = |sub: &str| {
         let entries = std::fs::read_dir(dir.join(sub)).into_iter().flatten().flatten();
         entries.map(|e| Path::new(sub).join(e.file_name())).collect::<Vec<_>>()
     };
-    let real = canonical_lenient(dir);
-    let config = |rel: &PathBuf| {
+    let own = |rel: &PathBuf| {
         let name = crate::name_fold::fold(&rel.to_string_lossy());
-        let end = canonical_lenient(&dir.join(rel));
         !CLAUDE_STATE_DIRS.contains(&name.as_str())
             && ![CLAUDE_CREDENTIALS_FILE, ".oauth_refresh.lock", ".claude.json"].iter().any(|open| name.starts_with(open))
-            && (!end.is_dir() || end.starts_with(&real))
     };
-    let named = CLAUDE_CONFIG_DIRS.iter().chain(CLAUDE_CONFIG_FILES).chain(&["policy-limits.json"]).map(PathBuf::from);
-    named.chain(list("").into_iter().filter(config)).chain(list("hooks")).collect()
+    let config = CLAUDE_CONFIG_DIRS.iter().chain(CLAUDE_CONFIG_FILES).chain(&["policy-limits.json"]).map(PathBuf::from);
+    let config = config.chain(list("hooks")).map(|n| (n, ClaudeEntry::Config));
+    let own = list("").into_iter().filter(own).map(|n| (n, ClaudeEntry::Own));
+    config.chain(own).chain(CLAUDE_STATE_DIRS.iter().map(|n| (PathBuf::from(n), ClaudeEntry::State))).collect()
+}
+
+/// `path` as a regex for each of its names in any letter case ([`ci_regex`]).
+/// One that isn't all ASCII is matched as it is: [`ci_regex`] can't spell it
+/// out and would match any name there. Pure.
+fn ci_path_regex(path: &Path) -> String {
+    let names = path.iter().filter(|n| *n != "/").map(|n| n.to_string_lossy());
+    names.map(|n| format!("/{}", if n.is_ascii() { ci_regex(&n) } else { regex_escape(&n) })).collect()
 }
 
 /// What a stage's profile adds when a place it may write holds a Claude Code
@@ -286,12 +305,13 @@ struct ClaudeLinks {
 /// Keep the Claude Code config dirs `dirs` (each as given, and as the person
 /// knows it) as they are when a stage may write around them: in a dotfiles
 /// repo that is the mission's workspace, say, or in `$TMPDIR`. For each of
-/// their config entries ([`claude_shut_entries`]) and state dirs, whatever its
+/// their entries ([`claude_entries`]), whatever its
 /// link trail ([`link_trail`]) passes inside one of `write_roots` is denied as
 /// a path, with every folder up to that root and the root itself, so none can
-/// be moved or replaced; and where a config entry ends is closed with all in
-/// it. All of it in any letter case too, as the volume compares names, since
-/// what isn't there yet could be made in another. Nothing for the usual
+/// be moved or replaced; and where one that isn't a state dir ends is closed
+/// with all in it. All of it in any letter case too ([`ci_path_regex`]), as
+/// the volume compares names, since what isn't there yet could be made in
+/// another. Nothing for the usual
 /// `~/.claude`, which no write root holds. `Err` is why no stage can work in
 /// one of `missions`: a config entry holds that whole workspace. Reads the
 /// filesystem.
@@ -309,33 +329,35 @@ fn claude_links(dirs: &[(String, &str)], write_roots: &[String], missions: &[Str
         if inside(&real) {
             led.push(shown.to_string());
         }
-        let shut = claude_shut_entries(Path::new(dir)).into_iter().map(|name| (name, true));
-        for (name, shut) in shut.chain(CLAUDE_STATE_DIRS.iter().map(|d| (PathBuf::from(d), false))) {
+        for (name, entry) in claude_entries(Path::new(dir)) {
             let trail = link_trail(&Path::new(dir).join(&name));
             let Some(end) = trail.last() else { continue };
-            if shut && around(end) {
-                return Err(cant_edit(&format!("{shown}/{} holds this whole workspace", name.display()), "it"));
+            match entry {
+                ClaudeEntry::Config if around(end) => {
+                    return Err(cant_edit(&format!("{shown}/{} holds this whole workspace", name.display()), "it"));
+                }
+                ClaudeEntry::Own if around(end) => continue,
+                _ => {}
             }
-            if shut && inside(end) && !inside(&real) {
+            if entry != ClaudeEntry::State && inside(end) && !inside(&real) {
                 led.push(format!("{shown}/{}", name.display()));
             }
             for (place, root) in trail.iter().flat_map(|p| write_roots.iter().map(move |r| (p, Path::new(r)))) {
                 for up in place.ancestors().take_while(|p| within_folded(p, root)) {
-                    let up = up.to_string_lossy();
-                    if !within_folded(root, Path::new(&*up)) {
-                        denies.deny_regexes.push(format!("^{}$", ci_regex(&up)));
+                    if !within_folded(root, up) {
+                        denies.deny_regexes.push(format!("^{}$", ci_path_regex(up)));
                     }
-                    denies.deny_literals.push(up.into_owned());
+                    denies.deny_literals.push(up.to_string_lossy().into_owned());
                 }
                 if !within_folded(place, root) || within_folded(root, place) || place != end {
                     continue;
                 }
-                let end = ci_regex(&end.to_string_lossy());
-                match shut {
-                    true => denies.deny_regexes.push(format!("^{end}(/|$)")),
+                let end = ci_path_regex(end);
+                if entry != ClaudeEntry::State {
+                    denies.deny_regexes.push(format!("^{end}(/|$)"));
+                } else if name.as_os_str() == "projects" {
                     // Loaded into every later session of its project.
-                    false if name.as_os_str() == "projects" => denies.deny_regexes.push(format!("^{end}/[^/]+/{}(/|$)", ci_regex("memory"))),
-                    false => {}
+                    denies.deny_regexes.push(format!("^{end}/[^/]+/{}(/|$)", ci_regex("memory")));
                 }
             }
         }
@@ -350,6 +372,11 @@ fn claude_links(dirs: &[(String, &str)], write_roots: &[String], missions: &[Str
         n => Some(cant_edit(&format!("{shown}{} lead into this workspace", if n > LED_SHOWN { " and more" } else { "" }), "them")),
     };
     Ok(ClaudeLinks { denies, note })
+}
+
+/// The user's `CLAUDE_CONFIG_DIR`, as a stage sees it, when it is absolute.
+fn env_config_dir() -> Option<String> {
+    claude_config_dir(crate::orchestrator::cli_runner::stage_env_value("CLAUDE_CONFIG_DIR").as_deref()).0
 }
 
 /// How many of the entries that lead into a workspace [`claude_links`] names.
@@ -2745,7 +2772,7 @@ fn seatbelt_profile_and_refusals(
     let tmpdir = std::env::var("TMPDIR").ok();
     // Only a Claude stage's state goes in its `CLAUDE_CONFIG_DIR`, but no
     // sandboxed command may change what is in it.
-    let named = claude_config_dir(crate::orchestrator::cli_runner::stage_env_value("CLAUDE_CONFIG_DIR").as_deref()).0;
+    let named = env_config_dir();
     // Nothing is made under a `$HOME` that isn't an absolute path (#1888).
     if let (true, Some(h)) = (cfg!(target_os = "macos"), home.as_deref().filter(|h| Path::new(h).is_absolute())) {
         ensure_home_roots(h, claude_config);
@@ -2866,7 +2893,7 @@ fn places_left_out(home: Option<&str>, tmpdir: Option<&str>) -> Option<String> {
 pub fn claude_links_note(roots: &[String]) -> Result<Option<String>, String> {
     let home = std::env::var("HOME").ok().filter(|h| cfg!(target_os = "macos") && Path::new(h).is_absolute());
     let Some(home) = home else { return Ok(None) };
-    let named = claude_config_dir(crate::orchestrator::cli_runner::stage_env_value("CLAUDE_CONFIG_DIR").as_deref()).0;
+    let named = env_config_dir();
     claude_links(&claude_shown_dirs(&home, named.as_deref()), &[], roots).map(|links| links.note)
 }
 
@@ -4900,22 +4927,36 @@ mod tests {
         // A dotfiles repo in Stow's layout, two folders deep: the folder
         // between and the mission's own can't be moved away, nor any config
         // written, in any case, whether it is there or not.
-        let c = "dotfiles/claude/.claude";
-        let home = linked_home(&base, &[&format!("{c}/settings.json"), &format!("{c}/statusline.sh"), &format!("{c}/.credentials.json")], &[(".claude", c)]);
-        let inside = |names: &[&str]| names.iter().map(|n| format!("{c}/{n}")).collect::<Vec<_>>();
-        let shut = inside(&["settings.json", "statusline.sh", "agents/a.md", "Agents/a.md", "Hooks/pre.sh", "Settings.local.json", "claude.md", "Policy-limits.json", "projects", "projects/-ws/Memory/MEMORY.md"]);
-        let open = inside(&["projects/-ws/s.jsonl", ".credentials.json", ".oauth_refresh.lock", "notes.md"]);
-        let shut: Vec<&str> = ["dotfiles", "dotfiles/claude", c].into_iter().chain(shut.iter().map(String::as_str)).collect();
-        let open: Vec<&str> = ["dotfiles/README.md", "dotfiles/zsh/rc", "dotfiles/claude/notes.md"].into_iter().chain(open.iter().map(String::as_str)).collect();
-        check(&home, "dotfiles", None, None, &shut, &open);
-        // The same for `~/.claude` when a `CLAUDE_CONFIG_DIR` is set.
-        check(&home, "dotfiles", None, Some("claude-work"), &shut, &open);
+        // The same where a name isn't plain ASCII: in the home's path, on the
+        // way to the config dir and in it, none of which closes what is beside.
+        let accented = base.join("cafetería");
+        std::fs::create_dir(&accented).unwrap();
+        for (base, between) in [(&base, "claude"), (&accented, "claude"), (&base, "configuración")] {
+            let c = &format!("dotfiles/{between}/.claude");
+            let files = ["settings.json", "statusline.sh", ".credentials.json", "configuración/x.sh"].map(|f| format!("{c}/{f}"));
+            let home = linked_home(base, &files.each_ref().map(String::as_str), &[(".claude", c)]);
+            let inside = |names: &[&str]| names.iter().map(|n| format!("{c}/{n}")).collect::<Vec<_>>();
+            let shut = inside(&["settings.json", "statusline.sh", "agents/a.md", "Agents/a.md", "Hooks/pre.sh", "Settings.local.json", "claude.md", "Policy-limits.json", "configuración", "configuración/x.sh", "projects", "projects/-ws/Memory/MEMORY.md"]);
+            let open = inside(&["projects/-ws/s.jsonl", ".credentials.json", ".oauth_refresh.lock", "notes.md"]);
+            let between = format!("dotfiles/{between}");
+            let notes = format!("{between}/notes.md");
+            let shut: Vec<&str> = ["dotfiles", &between, c].into_iter().chain(shut.iter().map(String::as_str)).collect();
+            let open: Vec<&str> = ["dotfiles/README.md", "dotfiles/zsh/rc", "dotfiles/node_modules/a/i.js", &notes].into_iter().chain(open.iter().map(String::as_str)).collect();
+            check(&home, "dotfiles", None, None, &shut, &open);
+            // The same for `~/.claude` when a `CLAUDE_CONFIG_DIR` is set.
+            check(&home, "dotfiles", None, Some("claude-work"), &shut, &open);
+        }
         // Entries linked on their own, one to a place not made yet: closed
         // where they lead, that place in any case.
         let links = [(".claude/settings.json", "dotfiles/ai/settings.json"), (".claude/skills", "dotfiles/ai/skills"), (".claude/rules", "dotfiles/new/rules?")];
         let home = linked_home(&base, &["dotfiles/ai/settings.json"], &links);
         let shut = ["dotfiles", "dotfiles/ai", "dotfiles/ai/settings.json", "dotfiles/ai/skills/s/SKILL.md", "dotfiles/New", "dotfiles/New/rules", "dotfiles/new/Rules/r.md"];
         check(&home, "dotfiles", None, None, &shut, &["dotfiles/ai/notes.md", "dotfiles/newer/x"]);
+        // So is a folder of the person's own naming, whose scripts the
+        // settings may run.
+        let home = linked_home(&base, &["dotfiles/claude/scripts/run.sh"], &[(".claude/scripts", "dotfiles/claude/scripts")]);
+        let shut = ["dotfiles/claude", "dotfiles/claude/scripts/run.sh", "dotfiles/claude/Scripts/new.sh"];
+        check(&home, "dotfiles", None, None, &shut, &["dotfiles/claude/x", "dotfiles/scripts/x"]);
         // Through a link inside the mission, which stays too, by its own
         // place whatever way the link before it takes there.
         let home = linked_home(&base, &[], &[("dotfiles/current", "dotfiles/v2"), (".claude/skills", "dotfiles/current/skills")]);
@@ -4947,7 +4988,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
         // The usual `~/.claude`, one linked into dotfiles, and one with a link
-        // to the folder the projects are in, which is no config.
+        // to the folder the projects are in, which is left alone.
         for links in [&[][..], &[(".claude", "dotfiles/claude")][..], &[(".claude/repos", "code")][..]] {
             let home = linked_home(&base, &["code/app/x"], links);
             ensure_home_roots(home.to_str().unwrap(), None);
@@ -4960,6 +5001,31 @@ mod tests {
             assert!(kept.denies.deny_regexes.is_empty() && kept.denies.deny_subpaths.is_empty(), "{links:?}: {:?}", kept.denies);
             assert!(kept.denies.deny_literals.iter().all(|l| roots.system_roots.contains(l)), "{links:?}: {:?}", kept.denies);
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn every_launch_leaves_the_config_dir_of_the_environment_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = canonical_string(dir.path());
+        let config = format!("{ws}/a/claude-x");
+        std::fs::create_dir_all(&config).unwrap();
+        crate::orchestrator::cli_runner::with_login_shell_env(&[("CLAUDE_CONFIG_DIR", &config)], || {
+            // A command or a Codex stage, which isn't granted that dir's state,
+            // and a Claude stage, which is.
+            for granted in [None, Some(config.as_str())] {
+                let (profile, told) = seatbelt_profile_and_refusals(std::slice::from_ref(&ws), &[], granted, None).unwrap();
+                for shut in ["a", "a/claude-x", "a/claude-x/settings.json", "a/claude-x/Hooks/x"] {
+                    assert!(profile_denies(&profile, &format!("{ws}/{shut}")), "{granted:?}: {shut}");
+                }
+                assert!(!profile_denies(&profile, &format!("{ws}/x")) && !profile_denies(&profile, &format!("{ws}/a/x")));
+                assert!(told.iter().any(|t| t.starts_with("$CLAUDE_CONFIG_DIR leads into this workspace")), "{told:?}");
+            }
+            if cfg!(target_os = "macos") {
+                let note = claude_links_note(std::slice::from_ref(&ws)).unwrap().unwrap();
+                assert!(note.starts_with("$CLAUDE_CONFIG_DIR leads into this workspace"), "{note}");
+            }
+        });
     }
 
     #[test]
@@ -5006,6 +5072,9 @@ mod tests {
         // A skill linked on its own, and a state dir, are no such thing.
         assert!(told(&[(".claude/skills/one", "one")], "one", None, None).is_empty());
         assert!(told(&[], ".claude/plans", None, None).is_empty());
+        // Nor what the person keeps there that holds the workspace or is it.
+        assert!(told(&[(".claude/repos", "code")], "code/app", None, None).is_empty());
+        assert!(told(&[], ".claude/my-project", None, None).is_empty());
     }
 
     #[test]
@@ -5701,6 +5770,39 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn a_projects_memory_is_closed_in_any_case_beside_its_transcripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        // In a home whose path isn't plain ASCII, too: only its own is closed.
+        let base = base.join("cafetería");
+        std::fs::create_dir(&base).unwrap();
+        // The usual `~/.claude`, one linked elsewhere, its `projects` linked on
+        // its own, and a `CLAUDE_CONFIG_DIR`.
+        for (links, config, projects) in [
+            (&[][..], None, ".claude/projects"),
+            (&[(".claude", "dotfiles/claude")][..], None, "dotfiles/claude/projects"),
+            (&[(".claude/projects", "dotfiles/claude/projects")][..], None, "dotfiles/claude/projects"),
+            (&[][..], Some("claude-work"), "claude-work/projects"),
+        ] {
+            let home = linked_home(&base, &[], links);
+            let at = |rel: &str| home.join(rel).to_string_lossy().into_owned();
+            let config = config.map(at);
+            ensure_home_roots(home.to_str().unwrap(), config.as_deref());
+            let (profile, refused) = profile_and_refusals_for(home.to_str(), None, config.as_deref(), None, &[], &[]).unwrap();
+            assert!(refused.is_empty() && profile.contains(&format!("(subpath {})", sbpl_string(&at(projects)))), "{projects}: {refused:?}");
+            for shut in ["memory", "memory/MEMORY.md", "Memory", "Memory/MEMORY.md", "MEMORY/notes.md"] {
+                assert!(profile_denies(&profile, &at(&format!("{projects}/-ws/{shut}"))), "{projects}: {shut}");
+            }
+            for open in ["", "/s.jsonl", "/s2.jsonl.tmp", "/s/subagents/a.jsonl", "/memory.jsonl", "/Memories/x"] {
+                assert!(!profile_denies(&profile, &at(&format!("{projects}/-ws{open}"))), "{projects}: {open}");
+            }
+            let beside = at(&format!("{projects}/-ws/memory")).replace("cafetería", "otra");
+            assert!(!profile_denies(&profile, &beside), "{beside}");
+        }
+    }
+
+    #[test]
     fn claude_config_denies_cover_every_config_entry_after_the_allows() {
         let rules = claude_config_denies(&["/h/.claude".to_string(), "/real/claude".to_string()], &["/vol/projects".to_string()]);
         assert!(regex_denies(&rules, "/vol/projects/-ws/memory/MEMORY.md"), "a linked projects dir's memory too");
@@ -5720,6 +5822,7 @@ mod tests {
             for d in [
                 format!("{b}/projects/-ws/memory"),
                 format!("{b}/projects/-ws/memory/MEMORY.md"),
+                format!("{b}/projects/-ws/Memory/MEMORY.md"),
                 format!("{b}/policy-limits.json"),
                 format!("{b}/policy-limits.json.stamp.json"),
             ] {
@@ -6869,6 +6972,7 @@ mod tests {
             format!("mkdir -p '{c}/plugins/p'"),
             format!("echo x > '{c}/CLAUDE.md'"),
             format!("mkdir -p '{p}/memory' && echo x > '{p}/memory/MEMORY.md'"),
+            format!("mkdir '{p}/Memory'"),
             format!("echo x > '{c}/remote-settings.json'"),
             format!("echo x > '{c}/mcp.json'"),
             format!("echo x > '{c}/.config.json'"),
@@ -7228,7 +7332,7 @@ mod tests {
         }
         assert!(profile.contains(&format!("(subpath {})", sbpl_string(&format!("{cfg}/skills")))));
         assert!(profile.contains(&format!("(subpath {})", sbpl_string(&format!("{h}/.claude/skills")))));
-        assert!(profile.contains(&sbpl_string(&format!("^{}/projects/[^/]+/memory(/|$)", regex_escape(&cfg)))));
+        assert!(profile.contains(&sbpl_string(&format!("^{}/projects/[^/]+/{}(/|$)", regex_escape(&cfg), ci_regex("memory")))));
         // An unsafe config dir is left out, with everything in it, and named.
         let (ssh, xdg) = (format!("{h}/.ssh"), format!("{h}/.config/claude"));
         std::fs::create_dir_all(&ssh).unwrap();
