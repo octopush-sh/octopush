@@ -48,7 +48,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -605,16 +605,24 @@ static TOKEN_RULES: LazyLock<Vec<TokenRule>> = LazyLock::new(|| {
     ]
 });
 
+/// A line break or a tab written as an escape.
+static WRITTEN_BREAK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\[nrt]").unwrap());
 /// A character written as an escape: a line break or a tab, any character by
 /// its number (`\u0022`), or one a URL or a form encodes (`%3D`).
 static WRITTEN_CHAR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\\[nrt]|\\u[0-9a-fA-F]{4}|%[0-9A-Fa-f]{2}").unwrap());
 
-/// `line` with each character written as an escape read as spaces, so a key
-/// right after one starts a word like any other. No byte moves: a match in it
-/// is at the same place in `line`. For the rules whose values hold no
-/// backslash and no `%`.
+/// `line` with each line break and tab written as an escape read as spaces.
+/// No byte moves: a match in it is at the same place in `line`. For the rules
+/// whose values hold no backslash.
 fn breaks_as_spaces(line: &str) -> Cow<'_, str> {
+    if line.contains('\\') { WRITTEN_BREAK.replace_all(line, "  ") } else { Cow::Borrowed(line) }
+}
+
+/// [`breaks_as_spaces`] of every character written as an escape, so a key
+/// right after one starts a word like any other. For the rules whose values
+/// hold no `%` either.
+fn escapes_as_spaces(line: &str) -> Cow<'_, str> {
     if line.contains(['\\', '%']) {
         WRITTEN_CHAR.replace_all(line, |c: &regex::Captures| " ".repeat(c[0].len()))
     } else {
@@ -720,7 +728,7 @@ pub(crate) fn escaped_inline_key(line: &str) -> bool {
 /// bundle, so they are public by design (a prefixed provider key there is
 /// still flagged).
 static NEXT_PUBLIC_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(r"{EDGE}NEXT_PUBLIC_[A-Za-z0-9_]*(?:{QUOTE})?\s*(?::|=|:=|=>)")).unwrap()
+    Regex::new(r#"\bNEXT_PUBLIC_[A-Za-z0-9_]*["']?\s*(?::|=|:=|=>)"#).unwrap()
 });
 /// A Firebase web config's tell-tale keys: its `apiKey` is a public
 /// identifier, not a credential (Firebase docs).
@@ -755,9 +763,15 @@ const QUOTE: &str = r#"\\*["']"#;
 /// A name that says its string is a credential, in any case and any place.
 const GENERIC_NAME: &str =
     r"[A-Za-z0-9_.\-]*(?:api[_\-]?key|apikey|secret|access[_\-]?token|auth[_\-]?token|passw(?:or)?d)[A-Za-z0-9_.\-]*";
-static GENERIC_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
-    // The shortest value: the backslash of an escaped quote isn't its own.
-    Regex::new(&format!(r#"(?i){EDGE}{GENERIC_NAME}(?:{QUOTE})?\s*(?::|=|:=|=>)\s*{QUOTE}([^"'\s]{{20,}}?){QUOTE}"#)).unwrap()
+/// Read twice, each time from the start of the line, so that neither way
+/// takes a part of what the other finds: between plain quotes, and between
+/// quotes escaped in a string or right after text in another script.
+static GENERIC_ASSIGN: LazyLock<[Regex; 2]> = LazyLock::new(|| {
+    [
+        Regex::new(&format!(r#"(?i)\b{GENERIC_NAME}["']?\s*(?::|=|:=|=>)\s*["']([^"'\s]{{20,}})["']"#)).unwrap(),
+        // The shortest value: the backslash of an escaped quote isn't its own.
+        Regex::new(&format!(r#"(?i){EDGE}{GENERIC_NAME}(?:{QUOTE})?\s*(?::|=|:=|=>)\s*{QUOTE}([^"'\s]{{20,}}?){QUOTE}"#)).unwrap(),
+    ]
 });
 
 // ─── Plausibility filters ──────────────────────────────────────────────
@@ -1382,7 +1396,7 @@ fn scan_hits(files: &[AddedFile], known: &[KnownSecret]) -> Vec<Hit> {
             let firebase_key = line.to_ascii_lowercase().contains("apikey")
                 && any_within(&firebase_lines, *n, 8);
             let public_web_value = next_public || firebase_key;
-            let words = breaks_as_spaces(line);
+            let words = escapes_as_spaces(line);
             // Every rule runs on every line and every value it flags is hashed
             // into the fingerprint, so editing any of them asks again. A value
             // inside a span already reported here is hashed but not listed twice.
@@ -1406,7 +1420,9 @@ fn scan_hits(files: &[AddedFile], known: &[KnownSecret]) -> Vec<Hit> {
             }
             if let Some(m) = AWS_KEY_ID.find(&words) {
                 let window = window_of(&aws_secret_lines, *n, 5);
-                let near = !window.is_empty() || aws_bare_secrets(&words).next().is_some();
+                // As it is written too: a `%` may stand before one.
+                let bare = || aws_bare_secrets(&words).chain(aws_bare_secrets(line));
+                let near = !window.is_empty() || bare().next().is_some();
                 if near && !is_placeholder(m.as_str()) {
                     // The id plus every secret line near it: a new secret is a new question.
                     let mut v = m.as_str().to_string();
@@ -1420,7 +1436,7 @@ fn scan_hits(files: &[AddedFile], known: &[KnownSecret]) -> Vec<Hit> {
                     // The preview shows the key id, never the secret beside it.
                     let f = at("aws-access-key", "AWS access key".into(), false).masked(m.as_str());
                     // The id, the secret beside it and the named ones near it.
-                    let here = AWS_KEY_ID.find_iter(&words).map(|m| m.range()).chain(aws_bare_secrets(&words));
+                    let here = AWS_KEY_ID.find_iter(&words).map(|m| m.range()).chain(bare());
                     let near = window.iter().flat_map(|&(_, i)| aws_named_secrets(&file.lines[i].1).map(move |r| (i, r)));
                     push_hit(&mut out, &mut seen, f, &v, true, spot(here.map(|r| (idx, r)).chain(near).collect()));
                 }
@@ -1478,11 +1494,16 @@ fn scan_hits(files: &[AddedFile], known: &[KnownSecret]) -> Vec<Hit> {
                 }
             }
             if generic_ok && !public_web_value {
-                for c in GENERIC_ASSIGN.captures_iter(head) {
+                for c in GENERIC_ASSIGN.iter().flat_map(|re| re.captures_iter(head)) {
                     let Some(m) = c.get(1) else { continue };
                     let v = m.as_str();
                     let name = c.get(0).map(|all| &head[all.start()..m.start()]).unwrap_or("");
-                    let plausible = !is_placeholder(v)
+                    // Its quotes may be escaped, which `next_public` doesn't read.
+                    let public = name.strip_prefix("NEXT_PUBLIC_").is_some_and(|rest| {
+                        !rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_').starts_with(['.', '-'])
+                    });
+                    let plausible = !public
+                        && !is_placeholder(v)
                         && (shannon_entropy(v) > 4.0 || (is_hex_secret(v) && !names_a_digest(name)))
                         && v.chars().any(|c| c.is_ascii_digit())
                         && v.chars().any(|c| c.is_ascii_alphabetic())
@@ -1506,12 +1527,23 @@ fn scan_hits(files: &[AddedFile], known: &[KnownSecret]) -> Vec<Hit> {
 /// What a redacted value reads as.
 pub const REDACTED: &str = "[redacted]";
 
-/// `NAME=value` anywhere on a line (a command's inline env), quoted or not.
-static INLINE_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?-u:\b)([A-Za-z_][A-Za-z0-9_]*)=(\\*"[^"]*"|\\*'[^']*'|[^\s"']+)"#).unwrap()
+/// `NAME=value` anywhere on a line (a command's inline env), quoted or not,
+/// read twice as [`GENERIC_ASSIGN`] is.
+static INLINE_ASSIGN: LazyLock<[Regex; 2]> = LazyLock::new(|| {
+    [
+        Regex::new(r#"\b([A-Za-z_][A-Za-z0-9_]*)=("[^"]*"|'[^']*'|[^\s"']+)"#).unwrap(),
+        Regex::new(&format!(r#"{EDGE}([A-Za-z_][A-Za-z0-9_]*)=(\\*"[^"]*"|\\*'[^']*'|[^\s"']+)"#)).unwrap(),
+    ]
 });
 /// What stands around a value and isn't its own.
 const AROUND_VALUE: [char; 3] = ['"', '\'', '\\'];
+
+/// `value` without the quotes around it, escaped or not.
+fn bare_value(value: &str) -> &str {
+    let quotes = ['"', '\''];
+    let escaped = value.starts_with('\\') && value.trim_start_matches('\\').starts_with(quotes);
+    if escaped { value.trim_matches(AROUND_VALUE) } else { value.trim_matches(quotes) }
+}
 /// A bearer token (`Authorization: Bearer …`, `curl -H "…Bearer …"`).
 static BEARER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(?-u:\b)bearer\s+([A-Za-z0-9._~+/=\-]{8,})").unwrap());
@@ -1535,19 +1567,19 @@ fn secret_spans(line: &str, known: &[KnownSecret]) -> Vec<(usize, usize)> {
     for k in known.iter().filter(|k| !k.value.is_empty()) {
         spans.extend(line.match_indices(k.value.as_str()).map(|(at, v)| (at, at + v.len())));
     }
-    let words = breaks_as_spaces(line);
+    let words = escapes_as_spaces(line);
     for r in TOKEN_RULES.iter() {
         spans.extend(r.re.find_iter(&words).map(|m| (m.start(), m.end())));
     }
     spans.extend(AWS_KEY_ID.find_iter(&words).map(|m| (m.start(), m.end())));
-    for c in INLINE_ASSIGN.captures_iter(line) {
+    for c in INLINE_ASSIGN.iter().flat_map(|re| re.captures_iter(line)) {
         let (Some(name), Some(v)) = (c.get(1), c.get(2)) else { continue };
-        let value = v.as_str().trim_matches(AROUND_VALUE);
-        if ENV_CREDENTIAL_NAME.is_match(name.as_str()) && !value.is_empty() && !value.starts_with('$') {
+        let value = bare_value(v.as_str());
+        if ENV_CREDENTIAL_NAME.is_match(name.as_str()) && !value.trim_matches('\\').is_empty() && !value.starts_with('$') {
             spans.push((v.start(), v.end()));
         }
     }
-    for re in [&*GENERIC_ASSIGN, &*BEARER, &*URL_PASSWORD] {
+    for re in GENERIC_ASSIGN.iter().chain([&*BEARER, &*URL_PASSWORD]) {
         spans.extend(re.captures_iter(line).filter_map(|c| c.get(1)).map(|m| (m.start(), m.end())));
     }
     spans
@@ -1587,6 +1619,21 @@ pub fn redact_text(text: &str, known: &[KnownSecret]) -> String {
     let mut lines: Vec<String> = text.split('\n').map(String::from).collect();
     let (mut values, mut aws_values, mut keys) = (Vec::new(), Vec::new(), Vec::new());
     let hits = found(&lines);
+    // An AWS secret is beside its key id, up to five lines away.
+    let last = lines.len() - 1;
+    let beside: BTreeSet<usize> = hits
+        .iter()
+        .filter(|(_, rule)| rule == "aws-access-key")
+        .flat_map(|(at, _)| at.saturating_sub(5)..=(at + 5).min(last))
+        .collect();
+    // Read as the scan reads it, an escaped character ending a word, and as
+    // it is written.
+    let reads = |line: &str| [escapes_as_spaces(line).into_owned(), line.to_string()];
+    for &i in &beside {
+        for read in reads(&lines[i]) {
+            aws_values.extend(aws_named_secrets(&read).chain(aws_bare_secrets(&read)).map(|r| lines[i][r].to_string()));
+        }
+    }
     for (at, rule) in &hits {
         if rule == "private-key" {
             if !keys.iter().any(|k: &std::ops::RangeInclusive<usize>| k.contains(at)) {
@@ -1594,22 +1641,21 @@ pub fn redact_text(text: &str, known: &[KnownSecret]) -> String {
             }
             continue;
         }
-        // An AWS secret is beside its key id, up to five lines away.
-        let around = if rule == "aws-access-key" { at.saturating_sub(5)..=(at + 5).min(lines.len() - 1) } else { *at..=*at };
-        for i in around {
-            let line = &lines[i];
-            let mut spans = if i == *at { secret_spans(line, known) } else { Vec::new() };
-            if rule == "aws-access-key" {
-                // Read as the scan reads it: a written line break ends a word.
-                let words = breaks_as_spaces(line);
-                aws_values.extend(aws_named_secrets(&words).chain(aws_bare_secrets(&words)).map(|r| line[r].to_string()));
-                let aws = [&*AWS_SECRET_NAMED, &*AWS_SECRET_BARE];
-                spans.extend(aws.iter().flat_map(|re| re.captures_iter(&words)).filter_map(|c| c.get(1)).map(|m| (m.start(), m.end())));
-            }
-            values.extend(spans.iter().map(|&(start, end)| line[start..end].trim_matches(AROUND_VALUE).to_string()));
-            lines[i] = replace_spans(line, spans);
-        }
+        let spans = secret_spans(&lines[*at], known);
+        values.extend(spans.iter().map(|&(start, end)| lines[*at][start..end].to_string()));
+        lines[*at] = replace_spans(&lines[*at], spans);
     }
+    // After every line's own values: with a part of one gone, no rule finds it.
+    for i in beside {
+        let mut spans = Vec::new();
+        for read in reads(&lines[i]) {
+            let found = [&*AWS_SECRET_NAMED, &*AWS_SECRET_BARE].into_iter().flat_map(|re| re.captures_iter(&read));
+            spans.extend(found.filter_map(|c| c.get(1)).map(|m| (m.start(), m.end())));
+        }
+        values.extend(spans.iter().map(|&(start, end)| lines[i][start..end].to_string()));
+        lines[i] = replace_spans(&lines[i], spans);
+    }
+    values.iter_mut().for_each(|v| *v = v.trim_matches(AROUND_VALUE).to_string());
     // The last first, so the lines before it keep their places.
     for key in keys.into_iter().rev() {
         let (first, last) = (&lines[*key.start()], &lines[*key.end()]);
@@ -1694,7 +1740,7 @@ pub(crate) fn carried_credentials(line: &str, env: bool) -> Vec<Bytes> {
     }
     if env {
         let open = OPEN_ASSIGN.captures_iter(line).map(|c| (c, true));
-        for (c, open) in INLINE_ASSIGN.captures_iter(line).map(|c| (c, false)).chain(open) {
+        for (c, open) in INLINE_ASSIGN.iter().flat_map(|re| re.captures_iter(line)).map(|c| (c, false)).chain(open) {
             let (Some(name), Some(v)) = (c.get(1), c.get(2)) else { continue };
             // What marks a cut, or closes the quote around the command, is no
             // part of the value, nor are the words after it.
@@ -1702,7 +1748,7 @@ pub(crate) fn carried_credentials(line: &str, env: bool) -> Vec<Bytes> {
             let written = written.trim_end_matches(['…', '`']);
             let value = without_colours(written);
             let least = if open || v.as_str().contains('…') { CUT_MIN } else { MADE_UP_MIN };
-            if variable_is_credential(name.as_str(), value.trim_matches(AROUND_VALUE), least) {
+            if variable_is_credential(name.as_str(), bare_value(&value), least) {
                 out.push(v.start()..v.start() + written.len());
             }
         }
@@ -1738,37 +1784,67 @@ fn variable_is_credential(name: &str, value: &str, least: usize) -> bool {
     }
     let words = || name.split('_').map(|w| w.trim_end_matches(|c: char| c.is_ascii_digit())).map(|w| w.strip_suffix('S').unwrap_or(w));
     let password = words().any(|w| w == "PWD" || ["PASSWORD", "PASSWD", "SECRET", "CREDENTIAL"].iter().any(|p| w.ends_with(p)));
-    let key = words().any(|w| w == "KEY" || w == "AUTH" || w.ends_with("APIKEY") || w.ends_with("TOKEN"));
-    // `SSHKEY`: one word, and the last.
-    let glued = last.strip_suffix('S').unwrap_or(last).ends_with("KEY");
+    let key = ends_in_key(name) || words().any(|w| w == "KEY" || w == "AUTH" || w.ends_with("APIKEY") || w.ends_with("TOKEN"));
     // A password is often shorter than a key.
     let least = if password { CUT_MIN } else { least };
-    (password || (key || glued) && !names_no_credential(name, value)) && !is_path(value) && reads_made_up(value, least)
+    (password || key && !names_no_credential(name, value)) && !is_path(value) && reads_made_up(value, least)
+}
+
+/// Whether the last word of `name`, short of which one it is, ends in `KEY`,
+/// `TOKEN` or `AUTH` (`SSHKEY`, `GOOGLE_OAUTH`).
+fn ends_in_key(name: &str) -> bool {
+    let last = which_one(name);
+    let last = last.strip_suffix('S').unwrap_or(last);
+    ["KEY", "TOKEN", "AUTH"].iter().any(|w| last.ends_with(w))
 }
 
 /// Whether a `KEY`, a `TOKEN` or an `AUTH` in `name` is no credential's: a
-/// public key, the id or the digest of one, a key that only tells one request
-/// or one cached thing from another.
+/// public key, a key that only tells one request or one cached thing from
+/// another, and the id or the digest of a key.
 fn names_no_credential(name: &str, value: &str) -> bool {
-    let has = |words: &[&str]| name.split('_').any(|w| words.contains(&w));
-    let last = |name: &str| name.rsplit('_').next().unwrap_or_default().to_string();
-    let cached = |part: &str| is_words(part) || part.bytes().all(|b| b.is_ascii_hexdigit());
-    ["PUBLIC_KEY", "PUBLISHABLE_KEY", "ANON_KEY"].iter().any(|k| name.contains(k))
-        || matches!(last(which_one(name)).as_str(), "ID" | "IDS" | "FINGERPRINT")
-        || names_a_digest(&last(name))
-        || has(&["IDEMPOTENCY", "IDEMPOTENT", "DEDUPE", "DEDUPLICATION"])
+    const PUBLIC: [&str; 3] = ["PUBLIC_KEY", "PUBLISHABLE_KEY", "ANON_KEY"];
+    const OF_A_REQUEST: [&str; 3] = ["IDEMPOTENCY_KEY", "DEDUPE_KEY", "DEDUPLICATION_KEY"];
+    let which = which_one(name);
+    if ends_in_key(name) {
+        // What comes last says what it is: `IDEMPOTENCY_SERVICE_API_KEY` and
+        // `CACHE_ENCRYPTION_KEY` are credentials.
+        let ends = |words: &[&str]| words.iter().any(|w| which.ends_with(w));
         // Words and a digest of what is cached.
-        || has(&["CACHE"]) && value.split(['-', '_', ':', '/']).all(cached)
+        let cached = |part: &str| is_words(part) || part.bytes().all(|b| b.is_ascii_hexdigit());
+        let id = plain_id(value);
+        return PUBLIC.iter().any(|k| which.strip_suffix('S').unwrap_or(which).ends_with(k))
+            || ends(&OF_A_REQUEST) && id.is_some()
+            || ends(&["CACHE_KEY"]) && id.is_some_and(|id| id.split(['-', '_', ':', '/']).all(cached));
+    }
+    let last = |name: &str| name.rsplit('_').next().unwrap_or_default().to_string();
+    PUBLIC.iter().chain(&OF_A_REQUEST).any(|k| name.contains(k))
+        || matches!(last(which).as_str(), "ID" | "IDS" | "FINGERPRINT")
+        || names_a_digest(&last(name))
+}
+
+/// `value`, short of what closes the list or the string around it, when it
+/// is made of an id's characters alone (with any other, more than one thing
+/// may be in it: `KEY=…&TOKEN=…`) and starts like no provider's token.
+fn plain_id(value: &str) -> Option<&str> {
+    let id = value.trim_end_matches(['\\', ',', ';', ')']);
+    let plain = id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:/".contains(&b));
+    (plain && !PUBLIC_PREFIX.is_match(id)).then_some(id)
 }
 
 /// Whether `value` is a file's or an object's path with no `/` in front, or a
 /// cloud resource's name (`arn:aws:…`): folders with names, then anything. A
-/// base64 key has a `/` too, and no words before it.
+/// base64 key has a `/` too, and no words before it: with no extension to
+/// tell, the first folder is lower-case. A path has no `:`.
 fn is_path(value: &str) -> bool {
-    let Some((folders, file)) = value.rsplit_once('/') else { return value.starts_with("arn:") };
+    let Some(value) = plain_id(value) else { return false };
+    if value.starts_with("arn:") {
+        return true;
+    }
+    let Some((folders, file)) = value.rsplit_once('/') else { return false };
     static EXTENSION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\.[A-Za-z][A-Za-z0-9]{0,5}$").unwrap());
-    let word = folders.bytes().take_while(u8::is_ascii_lowercase).count() >= 4;
-    value.starts_with("arn:") || !value.contains(['+', '=']) && is_words(folders) && (word || EXTENSION.is_match(file))
+    let first = folders.split('/').next().unwrap_or_default();
+    let word = first.len() >= 4 && first.bytes().all(|b| b.is_ascii_lowercase() || b"-_.".contains(&b));
+    !value.contains(':') && is_words(folders) && (word || EXTENSION.is_match(file))
 }
 
 /// `name` without what follows its last word and only says which one it is
@@ -1826,7 +1902,8 @@ fn is_words(value: &str) -> bool {
 /// first 120 characters of a command and of a result's first line, and a
 /// stalled stage's notice the first 59 of its command and a `…` with more
 /// words after it: so each is looked for at the end of `text` and before a
-/// `…`. Colour codes and written line breaks read as spaces.
+/// `…`. Colour codes and written line breaks read as spaces; a value that may
+/// hold an escape is looked for as it is written too.
 pub(crate) fn cut_credentials(text: &str, known: &[KnownSecret]) -> Vec<Bytes> {
     const END: &str = r"(?:…|\.\.\.\z|\z)";
     static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
@@ -1845,21 +1922,21 @@ pub(crate) fn cut_credentials(text: &str, known: &[KnownSecret]) -> Vec<Bytes> {
         ))
         .unwrap()
     });
-    let coloured = colours_as_spaces(text);
-    let text = breaks_as_spaces(&coloured);
+    let written = colours_as_spaces(text);
+    let text = breaks_as_spaces(&written);
     let mut out: Vec<Bytes> = Vec::new();
-    // As it is written: a URL's password may hold a `%40`.
     // `docker://node:20-alpine` is an image and its tag.
-    let urls = URL.captures_iter(&coloured).filter(|c| !["docker", "oci"].contains(&c[1].to_ascii_lowercase().as_str()));
-    // …and `http://localhost:5000"` is a host with its port.
+    let urls = URL.captures_iter(&written).filter(|c| !["docker", "oci"].contains(&c[1].to_ascii_lowercase().as_str()));
+    // …and `http://localhost:5000"` is a host with its port, and what may
+    // follow one.
     let port = |v: &str| {
         let after = v.trim_start_matches(|c: char| c.is_ascii_digit());
-        (1..=5).contains(&(v.len() - after.len())) && after.starts_with(['"', '\'', '`', '\\', ')', ']', '}', '>', ',', ';'])
+        (1..=5).contains(&(v.len() - after.len())) && after.starts_with(['"', '\'', '`', '\\', ')', ']', '}', '>', ',', ';', '?', '#', '-'])
     };
     let urls = urls.filter_map(|c| c.get(2)).filter(|m| is_cut_value(m.as_str()) && !port(m.as_str()));
     let aws = AWS.captures_iter(&text).filter_map(|c| c.get(1)).filter(|m| is_cut_value(m.as_str()) && !is_words(m.as_str()));
     out.extend(urls.chain(aws).map(|m| m.range()));
-    for token in TOKEN.captures_iter(&text).filter_map(|c| c.get(1)) {
+    for token in TOKEN.captures_iter(&escapes_as_spaces(&written)).filter_map(|c| c.get(1)) {
         // The dots after it mark the cut.
         let written = token.as_str().trim_end_matches('.');
         let rest = &written[PUBLIC_PREFIX.find(written).map_or(0, |m| m.end())..];
@@ -1867,18 +1944,21 @@ pub(crate) fn cut_credentials(text: &str, known: &[KnownSecret]) -> Vec<Bytes> {
             out.push(token.start()..token.start() + written.len());
         }
     }
-    for value in QUOTED.captures_iter(&text).filter_map(|c| c.get(1)) {
-        if is_cut_value(value.as_str()) && reads_made_up(value.as_str(), CUT_MIN) {
-            out.push(value.range());
+    let as_written = matches!(text, Cow::Owned(_)).then_some(&*written);
+    for read in [Some(&*text), as_written].into_iter().flatten() {
+        for value in QUOTED.captures_iter(read).filter_map(|c| c.get(1)) {
+            if is_cut_value(value.as_str()) && reads_made_up(value.as_str(), CUT_MIN) {
+                out.push(value.range());
+            }
         }
-    }
-    let ends = text.match_indices('…').map(|(at, _)| at).chain([text.trim_end_matches('.').len()]);
-    for end in ends {
-        out.extend(known.iter().filter_map(|k| {
-            let least = MIN_KNOWN_SECRET_LEN.max(k.value.len().div_ceil(2));
-            let mut starts = (least..k.value.len()).rev().filter_map(|n| k.value.get(..n));
-            starts.find(|start| text[..end].ends_with(start)).map(|start| end - start.len()..end)
-        }));
+        let ends = read.match_indices('…').map(|(at, _)| at).chain([read.trim_end_matches('.').len()]);
+        for end in ends {
+            out.extend(known.iter().filter_map(|k| {
+                let least = MIN_KNOWN_SECRET_LEN.max(k.value.len().div_ceil(2));
+                let mut starts = (least..k.value.len()).rev().filter_map(|n| k.value.get(..n));
+                starts.find(|start| read[..end].ends_with(start)).map(|start| end - start.len()..end)
+            }));
+        }
     }
     out
 }

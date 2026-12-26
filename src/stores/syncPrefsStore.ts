@@ -57,7 +57,8 @@ const NO_STATUS: SyncStatus = {
   historyRefused: [],
   historyDetailRefused: [],
   historyWithheld: [],
-  historyKeychainUnread: false,
+  historyHeldDetails: [],
+  historyRunsHeld: false,
   historyRunCap: null,
 };
 
@@ -129,7 +130,8 @@ export const useSyncPrefsStore = create<SyncPrefsState>((set, get) => ({
         historyRefused: Array.isArray(s?.historyRefused) ? s.historyRefused : [],
         historyDetailRefused: Array.isArray(s?.historyDetailRefused) ? s.historyDetailRefused : [],
         historyWithheld: Array.isArray(s?.historyWithheld) ? s.historyWithheld : [],
-        historyKeychainUnread: s?.historyKeychainUnread === true,
+        historyHeldDetails: Array.isArray(s?.historyHeldDetails) ? s.historyHeldDetails : [],
+        historyRunsHeld: s?.historyRunsHeld === true,
         historyRunCap: typeof s?.historyRunCap === "number" ? s.historyRunCap : null,
       };
     } catch {

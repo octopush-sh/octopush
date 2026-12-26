@@ -676,7 +676,10 @@ impl Orchestrator {
         let client = self.client.clone();
         let db = self.db.clone();
         Some(tokio::spawn(async move {
-            crate::sync::push_runs(&client, vec![payload]).await;
+            if crate::sync::push_runs(&client, vec![payload]).await == crate::sync::PushOutcome::Held {
+                crate::sync::hold_details([&run_id_owned]);
+                return;
+            }
             let detail = crate::sync::off_the_runtime(|| {
                 let log = |stage: &str| db.lock().list_stage_log(stage).unwrap_or_default();
                 crate::sync::build_run_detail(run_id_owned, &stage_rows, log, &crate::sync::saved_credentials())

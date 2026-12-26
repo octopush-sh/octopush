@@ -5,7 +5,7 @@ import {
   rejectionReason,
   syncRefusedLine,
   syncRefusedTitle,
-  syncKeychainLine,
+  syncHeldLine,
   syncWithheldLine,
   syncWithheldTitle,
   syncRunCapLine,
@@ -272,18 +272,21 @@ describe("syncWithheldLine (#1818)", () => {
   });
 });
 
-describe("syncKeychainLine", () => {
-  it("says that details wait while a saved credential can't be read", () => {
-    expect(syncKeychainLine(true, true)).toEqual({
-      text: "A credential you saved couldn't be read from the Keychain, so your runs' journals, artifacts and diffs wait for the next launch.",
-      tone: "warning",
-    });
+describe("syncHeldLine", () => {
+  const line = {
+    text: "A credential you saved couldn't be read, so runs from this Mac wait for the next launch.",
+    tone: "warning",
+  };
+
+  it("says that runs wait, or the details of some", () => {
+    expect(syncHeldLine(true, true, [])).toEqual(line);
+    expect(syncHeldLine(true, false, ["r1"])).toEqual(line);
   });
 
-  it("shows nothing when off or when every one could be read", () => {
-    expect(syncKeychainLine(false, true)).toBeNull();
-    expect(syncKeychainLine(true, false)).toBeNull();
-    expect(syncKeychainLine(true, undefined)).toBeNull();
+  it("shows nothing when off or when nothing waits", () => {
+    expect(syncHeldLine(false, true, ["r1"])).toBeNull();
+    expect(syncHeldLine(true, false, [])).toBeNull();
+    expect(syncHeldLine(true, undefined, undefined)).toBeNull();
   });
 });
 

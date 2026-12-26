@@ -41,7 +41,10 @@
 //! Run details are healed after the launch pull ([`heal_run_details`],
 //! #1624): the pull says which runs' details the account holds
 //! (`has_detail`), and this Mac re-pushes only the missing ones among its
-//! 10 newest terminal runs.
+//! 10 newest terminal runs. While a credential saved in Octopush can't be
+//! read, and so not looked for, nothing of a run is sent
+//! ([`PushOutcome::Held`]): the next launch sends it, a detail held earlier
+//! ([`SyncStatus::history_held_details`]) however many runs ended since.
 //!
 //! What the account holds is read by [`fetch_sync_summary`] (#1633), counts
 //! and times only, when Settings › Account › Sync opens and after a sync
@@ -131,9 +134,11 @@ pub enum PushOutcome {
     /// attempt, and not a failure. A run push with some runs refused is
     /// still `Sent`: it stored the rest.
     Refused,
-    /// A run detail push only: not sent in this launch, because a credential
-    /// saved in the Keychain couldn't be read and so not looked for in it
-    /// ([`SyncStatus::history_keychain_unread`]).
+    /// Nothing of a run, or of its detail, was sent in this launch: a
+    /// credential saved in Octopush couldn't be read, and so not looked for in
+    /// it ([`SavedCredentials::unread`]). The next launch sends it. Never
+    /// recorded as an attempt; Settings › Sync says that runs wait
+    /// ([`SyncStatus::history_runs_held`]).
     Held,
 }
 
@@ -318,12 +323,17 @@ pub struct SyncStatus {
     /// In memory only, like `history_refused`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history_withheld: Vec<HistoryWithheld>,
-    /// A credential saved in the Keychain couldn't be read, so what a run's
-    /// journals, artifacts and diffs hold can't be checked for it: the details
-    /// wait for the next launch ([`PushOutcome::Held`]). In memory only, like
+    /// The runs whose detail waits ([`PushOutcome::Held`]), the first held
+    /// first: ids alone. In `settings.json` too, so the next launch's heal
+    /// sends each of them ([`heal_run_details`]); one leaves the list when its
+    /// detail is sent or refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history_held_details: Vec<String>,
+    /// Whether a push of runs was held in this launch: it stays until the
+    /// next one, which sends the newest runs again. In memory only, like
     /// `history_refused`.
     #[serde(default, skip_serializing_if = "is_false")]
-    pub history_keychain_unread: bool,
+    pub history_runs_held: bool,
 }
 
 impl SyncStatus {
@@ -351,13 +361,19 @@ impl SyncStatus {
                     .collect()
             })
             .unwrap_or_default();
+        let history_held_details = v
+            .get("historyHeldDetails")
+            .and_then(|r| r.as_array())
+            .map(|ids| ids.iter().filter_map(|id| id.as_str().map(String::from)).take(MAX_HISTORY_REFUSALS_KEPT).collect())
+            .unwrap_or_default();
         // `history_refused`, `history_detail_refused`, `history_run_cap`,
-        // `history_withheld` and `history_keychain_unread` are in memory
-        // only: never read from disk.
+        // `history_withheld` and `history_runs_held` are in memory only:
+        // never read from disk.
         Ok(SyncStatus {
             history: entry("history"),
             library: entry("library"),
             library_rejected,
+            history_held_details,
             ..Default::default()
         })
     }
@@ -370,7 +386,8 @@ impl SyncStatus {
             && self.history_detail_refused.is_empty()
             && self.history_run_cap.is_none()
             && self.history_withheld.is_empty()
-            && !self.history_keychain_unread
+            && self.history_held_details.is_empty()
+            && !self.history_runs_held
     }
 
     /// Forget everything recorded for one kind (its last attempt and its
@@ -383,7 +400,8 @@ impl SyncStatus {
                 self.history_detail_refused.clear();
                 self.history_run_cap = None;
                 self.history_withheld.clear();
-                self.history_keychain_unread = false;
+                self.history_held_details.clear();
+                self.history_runs_held = false;
             }
             SyncKind::Library => self.library_rejected.clear(),
         }
@@ -396,7 +414,7 @@ impl SyncStatus {
             history_detail_refused: Vec::new(),
             history_run_cap: None,
             history_withheld: Vec::new(),
-            history_keychain_unread: false,
+            history_runs_held: false,
             ..self
         }
     }
@@ -569,12 +587,37 @@ pub(crate) fn record_history_refusals(
     });
 }
 
-/// Record whether a credential saved in the Keychain couldn't be read for a
-/// push ([`SavedCredentials::unread`]). In memory only, and nothing once the
-/// toggle is off.
-pub(crate) fn record_keychain(unread: bool) {
-    if crate::settings::sync_flag_on(SyncKind::History) {
-        status::with(|s| s.history_keychain_unread = unread);
+/// Record that the details of `runs` wait ([`PushOutcome::Held`]), bounded
+/// like the refusals. Nothing once the toggle is off.
+pub(crate) fn hold_details<'a>(runs: impl IntoIterator<Item = &'a String>) {
+    if !crate::settings::sync_flag_on(SyncKind::History) {
+        return;
+    }
+    let changed = status::with(|s| {
+        let held = &mut s.history_held_details;
+        let before = held.clone();
+        for run in runs {
+            if !held.contains(run) {
+                held.push(run.clone());
+            }
+        }
+        held.drain(..held.len().saturating_sub(MAX_HISTORY_REFUSALS_KEPT));
+        *held != before
+    });
+    if changed {
+        persist_status();
+    }
+}
+
+/// The detail of `run_id` waits no more: it was sent, or it never will be.
+fn release_detail(run_id: &str) {
+    let changed = status::with(|s| {
+        let before = s.history_held_details.len();
+        s.history_held_details.retain(|id| id != run_id);
+        s.history_held_details.len() != before
+    });
+    if changed {
+        persist_status();
     }
 }
 
@@ -1099,8 +1142,9 @@ pub(crate) fn withhold_run(run: &mut SyncRun, known: &[KnownSecret]) -> Seen {
 
 /// The credentials saved in Octopush, which an uploaded run never carries:
 /// from `settings.json`, the provider keys, the git hosts' tokens and the
-/// Jira token; from the Keychain, the Epiku token and the values Settings'
-/// MCP servers are started with. Read once per push, and only with sync on.
+/// Jira token; from the Keychain, the Epiku token and the values the MCP
+/// servers of Settings (`~/.claude/mcp.json`) are started with. Read once per
+/// push, and only with sync on.
 pub fn saved_credentials() -> SavedCredentials {
     #[cfg(test)]
     if crate::settings::test_settings_path::get().is_none() {
@@ -1112,20 +1156,23 @@ pub fn saved_credentials() -> SavedCredentials {
     let (servers, mcp, epiku) = test_keychain::get();
     #[cfg(not(test))]
     let (servers, mcp, epiku) = (
-        crate::mcp::load_user_config(),
+        crate::mcp::read_user_config(),
         crate::mcp::secrets::keychain(),
         crate::issue_tracker::epiku::token_store(),
     );
-    let (kept, unread) = crate::secret_scan::known_secrets_in_keychain(&settings, &servers, &*mcp, &*epiku);
+    // With no list of the servers, nothing says which values are theirs.
+    let unlisted = servers.is_err();
+    let (kept, unread) =
+        crate::secret_scan::known_secrets_in_keychain(&settings, &servers.unwrap_or_default(), &*mcp, &*epiku);
     known.extend(kept);
-    SavedCredentials { known, unread }
+    SavedCredentials { known, unread: unread || unlisted }
 }
 
 /// What [`saved_credentials`] read.
 #[derive(Default)]
 pub struct SavedCredentials {
     pub known: Vec<KnownSecret>,
-    /// One in the Keychain couldn't be read: it can't be looked for.
+    /// One of them couldn't be read, so it can't be looked for.
     pub unread: bool,
 }
 
@@ -1136,7 +1183,7 @@ pub struct SavedCredentials {
 pub mod test_keychain {
     use crate::mcp::{secrets::{MemoryStore, SecretStore}, McpServerConfig};
     use std::{cell::RefCell, collections::HashMap, sync::Arc};
-    type Kept = (HashMap<String, McpServerConfig>, Arc<dyn SecretStore>, Arc<dyn SecretStore>);
+    type Kept = (Result<HashMap<String, McpServerConfig>, String>, Arc<dyn SecretStore>, Arc<dyn SecretStore>);
     thread_local! {
         static KEPT: RefCell<Option<Kept>> = const { RefCell::new(None) };
     }
@@ -1144,7 +1191,7 @@ pub mod test_keychain {
         KEPT.with(|k| *k.borrow_mut() = kept);
     }
     pub(super) fn get() -> Kept {
-        let none = || (HashMap::new(), Arc::new(MemoryStore::default()) as _, Arc::new(MemoryStore::default()) as _);
+        let none = || (Ok(HashMap::new()), Arc::new(MemoryStore::default()) as _, Arc::new(MemoryStore::default()) as _);
         KEPT.with(|k| k.borrow().clone()).unwrap_or_else(none)
     }
 }
@@ -1451,16 +1498,16 @@ pub fn read_history_push_answer(body: &str) -> HistoryPushAnswer {
 /// was stored. A detail refused `unknown_run` (its run isn't in the account
 /// yet) is listed too, but is transient: the heal sends it again once its run
 /// is stored ([`detail_refused_for_good`]). One built while a credential saved
-/// in the Keychain couldn't be read isn't sent at all ([`PushOutcome::Held`]):
-/// the next launch's heal sends it.
+/// in Octopush couldn't be read isn't sent at all ([`PushOutcome::Held`]): the
+/// next launch's heal sends it.
 pub async fn push_run_detail(client: &reqwest::Client, detail: TrimmedDetail) -> PushOutcome {
     if !opted_in(SyncKind::History) {
         return PushOutcome::Disabled;
     }
     let TrimmedDetail { detail, bytes, seen, unread } = detail;
     if unread {
-        tracing::warn!("history sync: a credential in the Keychain couldn't be read; the detail of run {} waits", detail.run_id);
-        record_keychain(true);
+        tracing::warn!("history sync: a saved credential couldn't be read; the detail of run {} waits", detail.run_id);
+        hold_details([&detail.run_id]);
         return PushOutcome::Held;
     }
     // `usize::MAX` is no size: the detail couldn't be measured, so the
@@ -1485,6 +1532,7 @@ pub async fn push_run_detail(client: &reqwest::Client, detail: TrimmedDetail) ->
             reason: "too_large".into(),
             ..Default::default()
         };
+        release_detail(&detail.run_id);
         record_history_refusals(&[], vec![refusal], None);
         return PushOutcome::Refused;
     }
@@ -1498,6 +1546,11 @@ pub async fn push_run_detail(client: &reqwest::Client, detail: TrimmedDetail) ->
             let answer = read_history_push_answer(&resp.text().await.unwrap_or_default());
             match answer.refused.iter().find(|r| r.id == detail.run_id) {
                 Some(r) => {
+                    // With its run refused too, nothing will take it.
+                    let run_refused = || status::with(|s| s.history_refused.iter().any(|run| run.id == r.id));
+                    if detail_refused_for_good(&r.reason) || run_refused() {
+                        release_detail(&r.id);
+                    }
                     if detail_refused_for_good(&r.reason) {
                         tracing::warn!(
                             "history sync: the sync service refused the detail of run {}: {}",
@@ -1518,6 +1571,7 @@ pub async fn push_run_detail(client: &reqwest::Client, detail: TrimmedDetail) ->
                 }
                 None => {
                     tracing::debug!("history sync: pushed run detail");
+                    release_detail(&detail.run_id);
                     record_history_refusals(&[(REFUSED_DETAIL, detail.run_id.as_str())], Vec::new(), None);
                     record_withheld(&detail.run_id, Upload::Detail, seen);
                     (PushOutcome::Sent, None)
@@ -1843,7 +1897,11 @@ pub async fn push_runs(client: &reqwest::Client, runs: Vec<SyncRun>) -> PushOutc
 /// run. Each run has its credentials withheld ([`withhold_run`], #1818: here,
 /// so no caller can send one that hasn't), and is then capped under
 /// [`MAX_RUN_PAYLOAD_BYTES`] ([`cap_run_payload`]), in that order: a cut
-/// through a key would leave a piece no rule knows. Then the runs go in
+/// through a key would leave a piece no rule knows. While a credential saved
+/// in Octopush can't be read, none goes, figures included
+/// ([`PushOutcome::Held`]): the service keeps a run's last copy whole, so
+/// one without its brief would take the place of the one it has. The next
+/// launch sends the newest runs again. Then the runs go in
 /// requests of at most [`MAX_PUSH`] runs and [`MAX_PUSH_BYTES`] bytes
 /// ([`split_run_push`]), one after another; the opt-in is re-checked before
 /// each. The server upserts by run id: a re-push of an already-synced terminal
@@ -1866,10 +1924,13 @@ pub async fn push_runs_report(client: &reqwest::Client, runs: Vec<SyncRun>) -> R
     if runs.is_empty() {
         return report(PushOutcome::Empty, 0);
     }
-    let (runs, mut withheld): (Vec<SyncRun>, std::collections::HashMap<String, Seen>) = off_the_runtime(|| {
+    let checked = off_the_runtime(|| {
         let saved = saved_credentials();
-        record_keychain(saved.unread);
-        runs.into_iter()
+        if saved.unread {
+            return None;
+        }
+        let checked: (Vec<SyncRun>, std::collections::HashMap<String, Seen>) = runs
+            .into_iter()
             .map(|mut run| {
                 let seen = withhold_run(&mut run, &saved.known);
                 if cap_run_payload(&mut run) {
@@ -1878,8 +1939,16 @@ pub async fn push_runs_report(client: &reqwest::Client, runs: Vec<SyncRun>) -> R
                 let id = run.run_id.clone();
                 (run, (id, seen))
             })
-            .unzip()
+            .unzip();
+        Some(checked)
     });
+    let Some((runs, mut withheld)) = checked else {
+        tracing::warn!("history sync: a saved credential couldn't be read; runs wait for the next launch");
+        if crate::settings::sync_flag_on(SyncKind::History) {
+            status::with(|s| s.history_runs_held = true);
+        }
+        return report(PushOutcome::Held, 0);
+    };
     let attempted = runs.len();
     let Some(token) = access_token().await else {
         return report(PushOutcome::SignedOut, 0); // signed out / no valid token → skip silently
@@ -2287,11 +2356,14 @@ pub struct DetailHealReport {
 /// incremental pull only those pushed since the last one), newest first, or
 /// all of them after a full pull from a service that doesn't say. A detail
 /// refused for good this session is skipped either way; one refused
-/// `unknown_run` is not, so it goes again once its run is stored.
+/// `unknown_run` is not, so it goes again once its run is stored. Then the
+/// details held earlier ([`SyncStatus::history_held_details`]), the last held
+/// first, whatever the pull says: each belongs to a run that ended with sync
+/// on, or was in this window when it was held.
 /// **Best-effort**: each detail goes through [`push_run_detail`] (so it is
 /// listed if refused); the heal stops when sync is turned off, the session
-/// ends, one is held ([`PushOutcome::Held`]), or a request fails (the next
-/// launch tries again).
+/// ends, one is held ([`PushOutcome::Held`], and so are the rest), or a
+/// request fails (the next launch tries again).
 pub async fn heal_run_details<L: LocalRunDetails + Sync + ?Sized>(
     client: &reqwest::Client,
     pull: &RunPull,
@@ -2301,25 +2373,34 @@ pub async fn heal_run_details<L: LocalRunDetails + Sync + ?Sized>(
     if !opted_in(SyncKind::History) {
         return report;
     }
-    let skip = status::with(|s| s.details_refused_for_good());
+    let (skip, held) = status::with(|s| (s.details_refused_for_good(), s.history_held_details.clone()));
     let newest = local.newest_terminal(DETAIL_HEAL_RECENT);
-    let candidates = match details_to_heal(pull, &newest, &skip) {
+    let mut candidates = match details_to_heal(pull, &newest, &skip) {
         DetailHeal::Missing(ids) => ids,
         DetailHeal::Blind(ids) => {
             report.blind = true;
             ids
         }
     };
-    for id in candidates {
-        let Some(detail) = off_the_runtime(|| local.detail(&id)) else { continue };
+    for id in held.into_iter().rev() {
+        if !candidates.contains(&id) {
+            candidates.push(id);
+        }
+    }
+    for (at, id) in candidates.iter().enumerate() {
+        let Some(detail) = off_the_runtime(|| local.detail(id)) else {
+            release_detail(id); // gone from this Mac, or running again: its end sends it
+            continue;
+        };
         let outcome = push_run_detail(client, detail).await;
         if matches!(outcome, PushOutcome::Disabled | PushOutcome::SignedOut) {
             break; // nothing was sent
         }
         if outcome == PushOutcome::Held {
-            break; // nor will the others be
+            hold_details(&candidates[at..]); // nor will the others be
+            break;
         }
-        report.attempted.push(id);
+        report.attempted.push(id.clone());
         if outcome == PushOutcome::Failed {
             break;
         }

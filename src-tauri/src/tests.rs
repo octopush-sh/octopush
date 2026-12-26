@@ -29875,6 +29875,42 @@ mod secret_guard_tests {
         assert_eq!(redact_text(&text, &[]), r#"-d "{\"api_key\": \"[redacted]\"}" DEPLOY_KEY=[redacted]"#.to_string() + "\nthen [redacted] again");
     }
 
+    /// A public name, its quotes escaped, takes only its own value out of the
+    /// check; so does one whose name goes on.
+    #[test]
+    fn a_public_name_in_escaped_quotes_exempts_its_own_value_alone() {
+        let (v, google) = (rnd(50, 32, B62), format!("AIza{}", rnd(17, 35, B62)));
+        let escaped = r#"{\"NEXT_PUBLIC_API_KEY\": \"on\"}"#;
+        for (path, rule, line) in [
+            ("src/app.ts", "generic-secret", format!(r#"{escaped}, api_key: "{v}""#)),
+            ("src/app.ts", "generic-secret", format!(r#"{{\"NEXT_PUBLIC_API_KEY\": \"{v}\", \"api_key\": \"{v}\"}}"#)),
+            ("src/app.ts", "generic-secret", format!(r#"NEXT_PUBLIC_CONFIG.apiKey = "{v}""#)),
+            ("src/app.ts", "google-api-key", format!("{escaped} {google}")),
+            (".env", "env-credential", format!("API_KEY={escaped}{v}")),
+        ] {
+            let f = scan_one(path, &[&line]);
+            assert_eq!(f.iter().map(|f| f.rule.as_str()).collect::<Vec<_>>(), [rule], "{line}");
+        }
+    }
+
+    /// What is read between plain quotes is, whatever stands around it in
+    /// other ones.
+    #[test]
+    fn an_assignment_next_to_escaped_quotes_is_still_one() {
+        let v = rnd(50, 32, B62);
+        for line in [
+            format!(r#"ARGS=\"API_KEY={v} make\" run"#),
+            format!(r#"密钥A=1,API_KEY="{v}""#),
+        ] {
+            let kept = |line: &str| line.replace(&format!("\"{v}\""), "[redacted]").replace(&v, "[redacted]");
+            assert_eq!(redact_line(&line, &[]), kept(&line));
+            assert_eq!(crate::withhold::Withholder::new(&[]).text(&line), kept(&line));
+        }
+        for line in [format!(r#"password=\"the_names_of_all_api_key="{v}""#), format!(r#"{{\"body\": "api_key": "{v}\""#)] {
+            assert_eq!(scan_one("src/app.ts", &[&line]).len(), 1, "{line}");
+        }
+    }
+
     /// A key right after text in another script, or after a character a URL
     /// or a string encodes, starts a word like any other.
     #[test]
@@ -38533,10 +38569,9 @@ mod sync_contract_tests {
             });
         })
         .unwrap();
-        let server = serde_json::from_value(serde_json::json!({ "command": "sample", "secret_env": ["SAMPLE_VALUE"] })).unwrap();
         let store = |items: &[(&str, &str)]| Arc::new(crate::mcp::secrets::MemoryStore::with(items));
         crate::sync::test_keychain::set(Some((
-            std::collections::HashMap::from([("sample".to_string(), server)]),
+            Ok(sample_server()),
             store(&[("sample/SAMPLE_VALUE", of_a_server)]),
             store(&[("https://epiku.example.com", of_epiku)]),
         )));
@@ -38559,79 +38594,163 @@ mod sync_contract_tests {
         test_settings_path::set(None);
     }
 
-    #[tokio::test]
-    async fn a_detail_waits_while_a_saved_credential_cant_be_read() {
-        reset(true, false);
-        let (saved, brief) = ("words-for-a-server", "Look at the orders page.");
-        let (db, run, _, dir) = run_with_task(brief);
-        test_settings_path::set(Some(dir.path().join("settings.json")));
-        let server = serde_json::from_value(serde_json::json!({ "command": "sample", "secret_env": ["SAMPLE_VALUE"] })).unwrap();
-        let mcp = Arc::new(crate::mcp::secrets::MemoryStore::with(&[("sample/SAMPLE_VALUE", saved)]));
-        *mcp.unreadable.lock() = Some("sample/SAMPLE_VALUE".into());
-        let servers = std::collections::HashMap::from([("sample".to_string(), server)]);
-        crate::sync::test_keychain::set(Some((servers, mcp.clone(), Arc::new(crate::mcp::secrets::MemoryStore::default()))));
-        let ok = || (200, r#"{"ok":true,"refused":[]}"#.to_string());
-        let pull = serde_json::json!({ "runs": [{
-            "run_id": run.id, "machine_id": THIS_MAC, "status": "completed",
-            "created_at": "2026-11-01T12:00:00+00:00", "has_detail": false,
-        }] });
-        let (base, seen) = scripted(vec![ok(), (200, pull.to_string()), ok(), ok()]).await;
-        test_net::set(Some(base), token());
-        let paths = || requests(&seen).iter().map(|r| r.path().split('?').next().unwrap().to_string()).collect::<Vec<_>>();
+    /// The servers of Settings' MCP list: one, whose value is in the Keychain
+    /// under `sample/SAMPLE_VALUE`.
+    fn sample_server() -> std::collections::HashMap<String, crate::mcp::McpServerConfig> {
+        let server = serde_json::json!({ "command": "sample", "secret_env": ["SAMPLE_VALUE"] });
+        std::collections::HashMap::from([("sample".to_string(), serde_json::from_value(server).unwrap())])
+    }
 
-        // The run ends: its brief and figures go, its detail waits, and the
-        // Sync line says so.
+    #[tokio::test]
+    async fn a_run_waits_while_a_saved_credential_cant_be_read() {
+        reset(true, false);
+        let (db, run, _, dir) = run_with_task("Look at the orders page.");
+        test_settings_path::set(Some(dir.path().join("settings.json")));
+        let mcp = Arc::new(crate::mcp::secrets::MemoryStore::with(&[("sample/SAMPLE_VALUE", "words-for-a-server")]));
+        let epiku = Arc::new(crate::mcp::secrets::MemoryStore::default());
+        let keep = |servers| crate::sync::test_keychain::set(Some((servers, mcp.clone(), epiku.clone())));
+        keep(Ok(sample_server()));
+        let ok = || (200, r#"{"ok":true,"refused":[]}"#.to_string());
+        // The account's answer has no word of the run: it never got there.
+        let another = serde_json::json!({ "runs": [{
+            "run_id": run_id(1), "machine_id": THIS_MAC, "status": "completed",
+            "created_at": "2026-11-01T12:00:00+00:00", "has_detail": true,
+        }] });
+        let pull = || (200, another.to_string());
+        let (base, seen) = scripted(vec![pull(), ok(), ok(), pull(), ok()]).await;
+        test_net::set(Some(base), token());
+        let paths = || {
+            let sent = requests(&seen);
+            sent.iter().map(|r| r.path().split('?').next().unwrap().trim_start_matches("/api/").to_string()).collect::<Vec<_>>()
+        };
         let db = Arc::new(parking_lot::Mutex::new(db));
         let orch = crate::orchestrator::Orchestrator::new(Arc::clone(&db), Arc::new(QuietSink));
-        orch.upload_ended_run(&run.id).unwrap().await.unwrap();
-        assert_eq!(paths(), ["/api/sync-runs"]);
-        let status = status::snapshot();
-        assert!(status.history_keychain_unread && !status.is_empty());
-        assert_eq!(serde_json::to_value(&status).unwrap()["historyKeychainUnread"], true);
-        assert!(!status.for_disk().history_keychain_unread);
-        // So does the launch's heal.
         let client = reqwest::Client::new();
-        crate::commands::pull_history(&client, &db, Some(true)).await.unwrap();
-        assert_eq!(paths(), ["/api/sync-runs", "/api/sync-runs"]);
 
-        // With no run to send too, and the first one held is the last tried.
-        struct Two;
-        impl crate::sync::LocalRunDetails for Two {
-            fn detail(&self, id: &str) -> Option<crate::sync::TrimmedDetail> {
-                assert_eq!(id, "r1");
-                let saved = crate::sync::SavedCredentials { unread: true, ..Default::default() };
-                Some(crate::sync::build_run_detail(id.into(), &[], |_| vec![], &saved))
-            }
-            fn newest_terminal(&self, _: usize) -> Vec<String> {
-                vec!["r1".into(), "r2".into()]
-            }
-        }
-        status::forget(SyncKind::History);
-        assert!(status::snapshot().is_empty());
-        let pull = crate::sync::RunPull { incremental: false, ..Default::default() };
-        let report = crate::sync::heal_run_details(&client, &pull, &Two).await;
-        assert_eq!(report, crate::sync::DetailHealReport { blind: true, attempted: vec![] });
-        assert_eq!(paths().len(), 2);
-        assert!(!status::snapshot().is_empty() && status::snapshot().history_keychain_unread);
-
-        // It can be read again: all goes, and the line is gone.
-        *mcp.unreadable.lock() = None;
-        orch.upload_ended_run(&run.id).unwrap().await.unwrap();
-        assert_eq!(paths()[2..], ["/api/sync-runs", "/api/sync-run-detail"]);
-        assert!(!status::snapshot().history_keychain_unread);
-        assert!(!serde_json::to_string(&status::snapshot()).unwrap().contains("Keychain"));
-        // And it goes with the toggle.
+        // The run ends: nothing of it goes, its brief included, whether the
+        // Keychain or the list of servers can't be read.
         *mcp.unreadable.lock() = Some("sample/SAMPLE_VALUE".into());
         orch.upload_ended_run(&run.id).unwrap().await.unwrap();
-        assert!(status::snapshot().history_keychain_unread);
+        let held = status::snapshot();
+        assert_eq!((held.history_runs_held, &held.history_held_details), (true, &vec![run.id.clone()]));
+        assert!(!held.is_empty());
         status::forget(SyncKind::History);
-        assert!(status::snapshot().is_empty());
-        // A push that was under way when it was turned off says nothing.
-        reset(false, false);
-        crate::sync::record_keychain(true);
-        assert!(status::snapshot().is_empty());
+        *mcp.unreadable.lock() = None;
+        keep(Err("not JSON".into()));
+        orch.upload_ended_run(&run.id).unwrap().await.unwrap();
+        assert_eq!(status::snapshot(), held);
+        keep(Ok(sample_server()));
+        *mcp.unreadable.lock() = Some("sample/SAMPLE_VALUE".into());
+        // Nor in the launch's backfill and heal.
+        let payload = crate::sync::build_run_payload(&db.lock(), &run, THIS_MAC);
+        let report = crate::sync::push_runs_report(&client, vec![payload.clone()]).await;
+        assert_eq!((report.outcome, report.stored), (PushOutcome::Held, 0));
+        assert!(paths().is_empty(), "nothing went");
+        crate::commands::pull_history(&client, &db, Some(true)).await.unwrap();
+        assert_eq!(paths(), ["sync-runs"], "the pull alone");
+        assert_eq!(status::snapshot().history, None, "no attempt is recorded");
+
+        // Saved again, a later run goes, and the first still waits: the line
+        // stays, and says so to the pane.
+        *mcp.unreadable.lock() = None;
+        let other = db.lock().create_run("sample-ws", &run.pipeline_id, "Another.", None, None, &[]).unwrap();
+        db.lock().set_run_status(&other, "completed", true).unwrap();
+        orch.upload_ended_run(&other).unwrap().await.unwrap();
+        assert_eq!(paths()[1..], ["sync-runs", "sync-run-detail"]);
+        let status = serde_json::to_value(status::snapshot()).unwrap();
+        assert_eq!((&status["historyHeldDetails"], &status["historyRunsHeld"]), (&serde_json::json!([run.id]), &true.into()));
+
+        // The next launch reads what this one kept, and its heal sends the
+        // detail though the pull says nothing of the run.
+        let disk = serde_json::to_string(&status::snapshot().for_disk()).unwrap();
+        assert!(!disk.contains("historyRunsHeld"), "every launch sends the runs again");
+        let read: crate::sync::SyncStatus =
+            crate::sync::SyncStatus::deserialize_lenient(&mut serde_json::Deserializer::from_str(&disk)).unwrap();
+        assert_eq!(read.history_held_details, [run.id.clone()]);
+        status::with(|s| *s = read);
+        crate::commands::pull_history(&client, &db, Some(true)).await.unwrap();
+        assert_eq!(paths()[3..], ["sync-runs", "sync-run-detail"]);
+        assert!(requests(&seen)[4].body.contains(&run.id));
+        // Nothing waits: the line is gone.
+        assert!(status::snapshot().history_held_details.is_empty() && !status::snapshot().history_runs_held);
         crate::sync::test_keychain::set(None);
         test_settings_path::set(None);
+    }
+
+    #[tokio::test]
+    async fn a_held_detail_goes_however_many_runs_ended_since() {
+        reset(true, false);
+        /// This Mac's newest run is `r9`; `gone` was deleted here.
+        struct Local(bool);
+        impl crate::sync::LocalRunDetails for Local {
+            fn detail(&self, id: &str) -> Option<crate::sync::TrimmedDetail> {
+                let saved = crate::sync::SavedCredentials { unread: self.0, ..Default::default() };
+                (id != "gone").then(|| crate::sync::build_run_detail(id.into(), &[], |_| vec![], &saved))
+            }
+            fn newest_terminal(&self, _: usize) -> Vec<String> {
+                vec!["r9".into(), "r8".into()]
+            }
+        }
+        let held = || status::snapshot().history_held_details;
+        let refused = |id: &str, reason: &str| (200, serde_json::json!({ "ok": true, "refused": [{ "id": id, "reason": reason }] }).to_string());
+        let ok = || (200, r#"{"ok":true,"refused":[]}"#.to_string());
+        let (base, seen) = scripted(vec![
+            ok(), ok(), refused("r3", "invalid_value"), refused("r2", "unknown_run"), refused("r1", "unknown_run"), (503, "{}".into()),
+        ])
+        .await;
+        test_net::set(Some(base), token());
+        let client = reqwest::Client::new();
+        crate::sync::hold_details(["r1", "r2", "r3", "gone", "r3"].map(String::from).iter());
+        assert_eq!(held(), ["r1", "r2", "r3", "gone"], "each once");
+
+        // The first one held is the last tried, and all of them wait.
+        let blind = crate::sync::RunPull::default();
+        let report = crate::sync::heal_run_details(&client, &blind, &Local(true)).await;
+        assert_eq!(report, crate::sync::DetailHealReport { blind: true, attempted: vec![] });
+        assert_eq!(held(), ["r1", "r2", "r3", "gone", "r9", "r8"]);
+
+        // They go, the newest first. One the service refuses for good, or
+        // whose run it refused, waits no more; one whose run isn't there yet
+        // does.
+        status::with(|s| s.history_refused.push(HistoryRefusal { kind: "run".into(), id: "r1".into(), reason: "run_cap".into(), ..Default::default() }));
+        let report = crate::sync::heal_run_details(&client, &blind, &Local(false)).await;
+        assert_eq!(report.attempted, ["r9", "r8", "r3", "r2", "r1"]);
+        assert_eq!(held(), ["r2"]);
+        // Nor does one stop waiting when its request fails.
+        let none = crate::sync::RunPull { incremental: true, ..Default::default() };
+        crate::sync::heal_run_details(&client, &none, &Local(false)).await;
+        assert_eq!((held(), requests(&seen).len()), (vec!["r2".to_string()], 6));
+
+        // Bounded, and gone with the toggle.
+        crate::sync::hold_details((0..500).map(|n| format!("n{n}")).collect::<Vec<_>>().iter());
+        assert_eq!((held().len(), held()[0].as_str()), (500, "n0"));
+        status::forget(SyncKind::History);
+        assert!(status::snapshot().is_empty());
+        // What was under way when it was turned off keeps nothing.
+        reset(false, false);
+        crate::sync::hold_details([&"r1".to_string()]);
+        assert!(status::snapshot().is_empty());
+    }
+
+    #[test]
+    fn what_waits_is_kept_in_the_settings_and_older_ones_still_read() {
+        reset(true, false);
+        crate::sync::hold_details([&"r1".to_string()]);
+        let mut s = AppSettings { history_sync_enabled: true, ..Default::default() };
+        crate::sync::merge_status_into(&mut s);
+        let read = |attempt: serde_json::Value| -> Vec<String> {
+            let settings: AppSettings = serde_json::from_value(serde_json::json!({ "lastSyncAttempt": attempt })).unwrap();
+            settings.last_sync_attempt.history_held_details
+        };
+        assert_eq!(read(serde_json::to_value(&s.last_sync_attempt).unwrap()), ["r1"]);
+        // A file from before it, and one that was edited by hand.
+        assert!(read(serde_json::json!({ "history": { "at": "2026-11-09T14:02:00Z", "outcome": "sent", "count": 1 } })).is_empty());
+        assert!(read(serde_json::json!({ "historyHeldDetails": "r1" })).is_empty());
+        assert_eq!(read(serde_json::json!({ "historyHeldDetails": [1, "r2", null] })), ["r2"]);
+        // Off: nothing waits.
+        s.history_sync_enabled = false;
+        crate::sync::merge_status_into(&mut s);
+        assert!(s.last_sync_attempt.is_empty());
     }
 
     #[test]

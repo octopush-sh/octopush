@@ -15,8 +15,8 @@ import {
   rejectionReason,
   syncRefusedLine,
   syncRefusedTitle,
-  SYNC_KEYCHAIN_TITLE,
-  syncKeychainLine,
+  SYNC_HELD_TITLE,
+  syncHeldLine,
   syncWithheldLine,
   syncWithheldTitle,
   syncRunCapLine,
@@ -194,18 +194,26 @@ export function SyncWithheldNote({
   );
 }
 
-/** The amber line under the run-history toggle when a credential saved in the
- *  Keychain couldn't be read, so runs' journals, artifacts and diffs wait
- *  for the next launch; its tooltip says why and what to do. */
-export function SyncKeychainNote({ enabled, unread }: { enabled: boolean; unread: boolean | null | undefined }) {
-  const line = syncKeychainLine(enabled, unread);
+/** The amber line under the run-history toggle while runs wait for the next
+ *  launch, because a credential saved in Octopush couldn't be read; its
+ *  tooltip says what waits, why and what to do. */
+export function SyncHeldNote({
+  enabled,
+  runsHeld,
+  heldDetails,
+}: {
+  enabled: boolean;
+  runsHeld: boolean | null | undefined;
+  heldDetails: string[] | null | undefined;
+}) {
+  const line = syncHeldLine(enabled, runsHeld, heldDetails);
   if (!line) return null;
   return (
     <p
       className={REFUSED_NOTE_CLASS}
-      title={SYNC_KEYCHAIN_TITLE}
-      data-testid="sync-history-keychain"
-      data-tour="settings-account-sync-history-keychain"
+      title={SYNC_HELD_TITLE}
+      data-testid="sync-history-held"
+      data-tour="settings-account-sync-history-held"
     >
       {line.text}
     </p>
@@ -440,7 +448,11 @@ export function AccountPane() {
             />
             <SyncStatusNote kind="history" enabled={historySync} attempt={syncStatus.history} />
             <SyncWithheldNote enabled={historySync} withheld={syncStatus.historyWithheld} />
-            <SyncKeychainNote enabled={historySync} unread={syncStatus.historyKeychainUnread} />
+            <SyncHeldNote
+              enabled={historySync}
+              runsHeld={syncStatus.historyRunsHeld}
+              heldDetails={syncStatus.historyHeldDetails}
+            />
             <SyncRefusedNote
               enabled={historySync}
               refused={syncStatus.historyRefused}

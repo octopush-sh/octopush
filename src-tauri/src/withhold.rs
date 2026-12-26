@@ -89,6 +89,15 @@ enum Cut {
     Line,
 }
 
+/// What a text is, for the rules that read it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Whole,
+    /// The journal may have cut it short.
+    Cut,
+    Diff,
+}
+
 impl Cut {
     fn range(range: Range<usize>) -> Self {
         Cut::Ranges(vec![range])
@@ -117,15 +126,15 @@ impl<'a> Withholder<'a> {
 
     /// `text` (a task, a name, an artifact) with its credentials withheld.
     pub fn text(&mut self, text: &str) -> String {
-        self.withhold(text, false)
+        self.withhold(text, Kind::Whole)
     }
 
     /// [`Self::text`] of what the journal may have cut (an entry's string, a
     /// stage's error), with a credential it cut short withheld too.
     pub fn cut_text(&mut self, text: &str) -> String {
-        let mut text = self.text(text);
-        let cuts = merged(secret_scan::cut_credentials(&text, self.known), text.len());
-        for range in cuts.into_iter().rev() {
+        let mut text = self.withhold(text, Kind::Cut);
+        // Again, now that what stood around one is gone.
+        for range in merged(secret_scan::cut_credentials(&text, self.known), text.len()).into_iter().rev() {
             self.saw(&text[range.clone()]);
             text.replace_range(range, REDACTED);
         }
@@ -135,7 +144,7 @@ impl<'a> Withholder<'a> {
     /// `diff`, a unified diff of any number of files, with its credentials
     /// withheld.
     pub fn diff(&mut self, diff: &str) -> String {
-        self.withhold(diff, true)
+        self.withhold(diff, Kind::Diff)
     }
 
     /// A journal entry with the credentials of every string in it withheld.
@@ -145,9 +154,11 @@ impl<'a> Withholder<'a> {
             Value::String(s) if s.len() >= MIN_LEN => {
                 // As long as the journal keeps: it may have been longer.
                 let full = [HINT_CHARS, NOTICE_CHARS].contains(&s.chars().count());
-                let mark = if full { "…" } else { "" };
-                let kept = self.cut_text(&format!("{s}{mark}"));
-                *s = kept.strip_suffix(mark).unwrap_or(&kept).to_string();
+                *s = self.cut_text(s);
+                if full {
+                    let marked = self.cut_text(&format!("{s}…"));
+                    *s = marked.strip_suffix('…').unwrap_or(&marked).to_string();
+                }
             }
             Value::Array(items) => items.iter_mut().for_each(|v| self.entry(v)),
             Value::Object(fields) => fields.values_mut().for_each(|v| self.entry(v)),
@@ -155,13 +166,25 @@ impl<'a> Withholder<'a> {
         }
     }
 
-    fn withhold(&mut self, text: &str, is_diff: bool) -> String {
+    fn withhold(&mut self, text: &str, kind: Kind) -> String {
+        let is_diff = kind == Kind::Diff;
         if text.len() < MIN_LEN {
             return text.to_string();
         }
         let mut text = self.without_keys(text, is_diff);
         for read in 0..MAX_READS {
             let mut cuts = self.cuts(&text, is_diff);
+            if read == 0 && kind == Kind::Cut {
+                // With the rest, not after it: what the rules flag may be a
+                // part of one, or its name.
+                for range in secret_scan::cut_credentials(&text, self.known) {
+                    let start = text[..range.start].rfind('\n').map_or(0, |at| at + 1);
+                    let line = text[..start].matches('\n').count();
+                    if let Cut::Ranges(ranges) = cuts.entry(line).or_insert_with(|| Cut::Ranges(Vec::new())) {
+                        ranges.push(range.start - start..range.end - start);
+                    }
+                }
+            }
             if cuts.is_empty() {
                 return text;
             }
@@ -636,6 +659,7 @@ mod tests {
     fn a_value_that_reads_like_a_credential_is_withheld() {
         let (short, long) = (made_up(24), made_up(43));
         let uuid = "3f2a9c1e-7b4d-4e8f-a6c5-9d0b1e2f3a4c";
+        let hex = "3f2a9c1e7b4d4e8fa6c59d0b1e2f3a4c";
         for (name, value) in [
             ("API_KEY", short.as_str()),
             ("API_KEY_2", short.as_str()),
@@ -672,6 +696,20 @@ mod tests {
             ("DEPLOY_KEY", &format!("folder/{short}+Zr=")),
             ("DEPLOY_KEY", &format!("folderQ9x4Z/{short}")),
             ("SSHKEY", short.as_str()),
+            // The key of a service that caches, or that keeps requests apart.
+            ("TURBO_REMOTE_CACHE_SIGNATURE_KEY", hex),
+            ("NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN", hex),
+            ("CACHE_ENCRYPTION_KEY", hex),
+            ("IDEMPOTENCY_SERVICE_API_KEY", short.as_str()),
+            ("PUBLIC_KEY_SERVICE_TOKEN", short.as_str()),
+            // One word, a digest's name in it or not.
+            ("SAMPLE_OAUTH", short.as_str()),
+            ("SAMPLE_HASHKEY", short.as_str()),
+            // An address, or a name, and a key: no path.
+            ("DEPLOY_TOKEN", &format!("crew@build.test/token:{short}")),
+            ("DEPLOY_TOKEN", &format!("agents/token:{short}")),
+            ("DEPLOY_TOKEN", &format!("agents/crew@{short}")),
+            ("DEPLOY_TOKEN", &format!("crewx4Zr/{short}")),
             ("SESSION_TOKEN", uuid),
             // Hex, with few of its digits in it: under 3.5 bits a character.
             ("SAMPLE_API_KEY", "a3a3f07a7f0a3f73a0f7c1b2d4a3f0a7"),
@@ -796,6 +834,36 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_value_that_holds_an_encoded_character_is_withheld() {
+        let value = "q9x4%40Zr7k2%2FVn8mB5tQd";
+        for (before, known) in [(r#"{"api_key": ""#, false), (r#"\n{"api_key":\t""#, false), ("it printed ", true)] {
+            let known = if known { vec![KnownSecret::new("sample", value)] } else { Vec::new() };
+            for after in ["", "…", "...", "…` gave no result for 11 minutes"] {
+                for cut in 13..value.len() {
+                    let hint = format!("{before}{}{after}", &value[..cut]);
+                    assert_eq!(Withholder::new(&known).cut_text(&hint), format!("{before}{REDACTED}{after}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_cut_value_is_withheld_whole_whatever_stands_before_or_in_it() {
+        let (value, token) = (made_up(30), ["gh", "p_", &made_up(36)].concat());
+        for (hint, kept) in [
+            // Its name goes with the value before it; a token inside it.
+            (format!(r#"API_SECRET_HASH={value},\napi_key: "{value}"#), r#"API_SECRET_HASH=[redacted] "[redacted]"#.to_string()),
+            (format!(r#"ok\n{{"api_key": "q9x4Zr7k2%22{token}"#), r#"ok\n{"api_key": "[redacted]"#.into()),
+        ] {
+            for hint in [hint.clone(), format!("first line\n{hint}…")] {
+                let sent = Withholder::new(&[]).cut_text(&hint);
+                let mark = if hint.ends_with('…') { ("first line\n", "…") } else { ("", "") };
+                assert_eq!(sent, format!("{}{kept}{}", mark.0, mark.1));
+            }
+        }
+    }
+
+    #[test]
     fn a_urls_password_and_an_aws_secret_cut_short_are_withheld() {
         let v: Value = serde_json::from_slice(&vectors_bytes()).unwrap();
         let secret = piece(&serde_json::json!({ "chars": "base64", "n": 40 }), &v["alphabets"]).split_off(6);
@@ -818,7 +886,8 @@ mod tests {
             }
         }
         for line in [
-            "curl http://localhost:3000", "curl http://[::1]:30000000", "docker://node:20-alpine-3.19", "OCI://node:20-alpine-3.19",
+            "curl http://localhost:3000", "curl http://localhost:5173?debug=true", "open http://localhost:5173#orders-page",
+            "ran on http://localhost:5173-in-the-crew", "curl http://[::1]:30000000", "docker://node:20-alpine-3.19", "OCI://node:20-alpine-3.19",
             "psql postgres://app:your-password-here", "psql postgres://app:$SAMPLE_DB_PASSWORD",
             r#"let hosts = [("a", "http://localhost:5000".to_string())]"#, r#"{\"url\":\"http://localhost:5000\",\"on\":true"#,
             "aws_secret_access_key = readFromVault", "aws_secret_access_key = your/secret/here",
@@ -839,6 +908,11 @@ mod tests {
                 Withholder::new(&[]).entry(&mut entry);
                 assert_eq!(entry["hint"], format!("{before} {kept}"));
             }
+            // One that ends in a mark of its own is read as it is too.
+            let before = "é".repeat(keeps - r#" "api_key": "q9x4Zr7k2V..."#.len());
+            let mut entry = Value::String(format!(r#"{before} "api_key": "q9x4Zr7k2V..."#));
+            Withholder::new(&[]).entry(&mut entry);
+            assert_eq!(entry, format!(r#"{before} "api_key": "[redacted]..."#));
             // Nothing there: the string as it was, a mark of its own too.
             for full in ["x ".repeat(keeps / 2), "é".repeat(keeps - 1) + "…"] {
                 let mut entry = Value::String(full.clone());
