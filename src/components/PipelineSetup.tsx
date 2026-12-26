@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ipc, type ClaudeCliVersion, type ClaudeModelFloorNote, type CodexTrustNote, type Effort, type PipelineStage, type PipelineWithStages, type RepoCrew, type RepoHooksNotice, type RunEstimate, type StageSubstrate } from "../lib/ipc";
+import { ipc, type ClaudeCliVersion, type ClaudeModelFloorNote, type CodexTrustNote, type Effort, type HooksOff, type PipelineStage, type PipelineWithStages, type RepoCrew, type RepoHooksNotice, type RunEstimate, type StageSubstrate } from "../lib/ipc";
 import {
-  REPO_HOOKS_CHANGED_LINE, RUN_WITH_THESE, repoHooksApproval, repoHooksApprovedLine, repoHooksIncompleteLine, repoHooksItems, repoHooksLine,
-  runWithTheseTitle, SKILL_SHELL_OFF_LABEL, SKILL_SHELL_OFF_NOTE, WONT_LOAD_LINE,
+  REPO_HOOKS_CHANGED_LINE, RUN_WITH_THESE, repoHooksApproval, repoHooksApprovedLine, repoHooksApproves, repoHooksIncompleteLine, repoHooksItems,
+  repoHooksKeptOff, repoHooksLine, repoHooksOffItems, repoHooksOffLine, repoHooksOffTitle, runWithTheseTitle, SKILL_SHELL_OFF_LABEL, SKILL_SHELL_OFF_NOTE, WONT_LOAD_LINE,
 } from "../lib/repoHooks";
 import { Switch } from "./settings/shared";
 import { dragHasFiles, openDroppedCrew } from "../lib/crew";
@@ -71,6 +71,9 @@ interface Props {
     /** Per-position substrates a connection's lineup gave the crew (#1319),
      *  only where they differ from the crew's own; absent when none do. */
     stageSubstrates?: [number, StageSubstrate][],
+    /** What the launcher said won't run in this crew (#1822); absent when
+     *  it said so of nothing. */
+    hooksOff?: HooksOff,
   ) => void;
   executingRun: boolean;
   onEditPipeline: (pipelineId: string | null) => void;
@@ -373,11 +376,12 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
     setRepoHooks(null);
     if (!usesClaudeCode || !workspacePath) return;
     let alive = true;
-    ipc.repoHooksNotice(workspacePath)
+    ipc.repoHooksNotice(workspacePath, workspaceId)
       .then((n) => { if (alive) setRepoHooks(n); })
       .catch(() => {});
     return () => { alive = false; };
-  }, [usesClaudeCode, workspacePath]);
+    // Its mission can turn hooks on (one that ships nothing, #1822).
+  }, [usesClaudeCode, workspacePath, workspaceId, missionIntent, gitIsolation]);
   // "Run with these" (#1596): approving this version quiets the note to one
   // line until the hooks change. Begin the run never waits on it.
   const hooksApproval = repoHooks ? repoHooksApproval(repoHooks) : "none";
@@ -385,10 +389,11 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
   const [approvingHooks, setApprovingHooks] = useState(false);
   const approveRepoHooks = () => {
     if (!repoHooks?.projectId) return;
-    const { projectId, hash } = repoHooks;
+    const { projectId } = repoHooks;
+    const approved = repoHooksApproves(repoHooks);
     setApprovingHooks(true);
-    ipc.acknowledgeRepoHooks(projectId, hash)
-      .then(() => setRepoHooks((n) => (n && n.hash === hash ? { ...n, acknowledged: true, changedSinceAck: false } : n)))
+    ipc.acknowledgeRepoHooks(projectId, approved)
+      .then(() => setRepoHooks((n) => (n && repoHooksApproves(n) === approved ? { ...n, acknowledged: true, changedSinceAck: false } : n)))
       .catch(() => pushToast({ level: "error", title: "Couldn't approve this repo's hooks" }))
       .finally(() => setApprovingHooks(false));
   };
@@ -408,7 +413,8 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
     setSkillShellOff(off);
     ipc.setSkillShellOff(workspaceId, off).catch(() => setSkillShellOff(!off));
   };
-  const skillShellOpt = usesClaudeCode && (skillShellOff || (repoHooks?.skillShells.length ?? 0) > 0);
+  const skillShellOpt =
+    usesClaudeCode && (skillShellOff || (!repoHooks?.skillShellsOff && (repoHooks?.skillShells.length ?? 0) > 0));
   // "Resume after a plan limit" (#831): only a Claude Code stage meets a
   // plan limit. The crew's own choice, else Settings › General's default.
   const setPlanAutoResume = usePipelineStore((s) => s.setPlanAutoResume);
@@ -502,7 +508,9 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
   const beginNow = () => {
     if (!ready || !selected) return;
     const subs = substrateTuples();
-    if (subs.length > 0) onBegin(selected.pipeline.id, task.trim(), overrideTuples(), parseBudget(budgetText), subs);
+    const keptOff = repoHooksKeptOff(repoHooks);
+    if (keptOff) onBegin(selected.pipeline.id, task.trim(), overrideTuples(), parseBudget(budgetText), subs, keptOff);
+    else if (subs.length > 0) onBegin(selected.pipeline.id, task.trim(), overrideTuples(), parseBudget(budgetText), subs);
     else onBegin(selected.pipeline.id, task.trim(), overrideTuples(), parseBudget(budgetText));
   };
 
@@ -897,6 +905,21 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                         </Button>
                       )}
                     </>
+                  )}
+                  {repoHooksOffLine(repoHooks) && (
+                    <div
+                      data-tour="direct-launcher-repo-hooks-off"
+                      data-testid="launcher-repo-hooks-off"
+                      title={repoHooksOffTitle(repoHooks)}
+                      className="mt-1"
+                    >
+                      <p className="m-0 text-[12px] leading-[1.5] text-octo-mute">{repoHooksOffLine(repoHooks)}</p>
+                      <ul className="m-0 mt-0.5 list-none p-0">
+                        {repoHooksOffItems(repoHooks).map((item, i) => (
+                          <li key={i} title={item} className="truncate font-mono text-[11px] text-octo-mute">{item}</li>
+                        ))}
+                      </ul>
+                    </div>
                   )}
                   {repoHooks.incomplete && (
                     <p data-testid="launcher-repo-hooks-incomplete" className="m-0 mt-1 text-[12.5px] leading-[1.5] text-octo-warning">

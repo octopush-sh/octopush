@@ -956,6 +956,22 @@ pub async fn project_contents(state: State<'_, AppState>, project_id: String) ->
         .map_err(|e| AppError::Other(format!("reading the project failed: {e}")))?
 }
 
+/// A Talk turn ended in this workspace: the sketch to offer to make a project
+/// of, or null (#1950, `project_contents::sketch_to_offer`).
+#[tauri::command]
+pub async fn sketch_to_offer(state: State<'_, AppState>, workspace_id: String) -> AppResult<Option<String>> {
+    let db = std::sync::Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || crate::project_contents::sketch_to_offer(&db, &workspace_id))
+        .await
+        .map_err(|e| AppError::Other(format!("looking at the sketch failed: {e}")))?
+}
+
+/// That offer is on screen: it is made once.
+#[tauri::command]
+pub async fn sketch_offered(state: State<'_, AppState>, project_id: String) -> AppResult<()> {
+    crate::project_contents::offered(&state.db.lock(), &project_id)
+}
+
 /// "Make it a project" (#1950): the sketch becomes one where it is
 /// (`Db::keep_sketch`). Nothing on disk moves, and what runs there goes on.
 #[tauri::command]
@@ -3460,7 +3476,12 @@ pub async fn start_run(
     orch: State<'_, Arc<Orchestrator>>,
     run_id: String,
     budget_usd: Option<f64>,
+    hooks_off: Option<crate::repo_hooks::UserOff>,
 ) -> AppResult<()> {
+    // What the launcher said won't run in this crew, since the user's own
+    // Claude Code settings turn it off (#1822): every stage keeps it off,
+    // whatever becomes of those settings.
+    state.db.lock().pin_run_off(&run_id, hooks_off.unwrap_or_default())?;
     // All start-time guards + the detached-spawn/fallback discipline live in
     // one shared path so the routines scheduler applies exactly the same gates.
     crate::orchestrator::launch::launch_run(&orch, &state.db, &run_id, budget_usd).await
@@ -4031,7 +4052,7 @@ pub(crate) async fn pull_history(
             }
             crate::sync::commit_run_pull(&pull);
             if heal_details == Some(true) {
-                crate::sync::heal_run_details(client, &pull, &DbRunDetails(db)).await;
+                crate::sync::heal_run_details(client, &pull, &DbRunDetails { db, saved: Default::default() }).await;
             }
             if pull.incremental {
                 db.lock().list_synced_runs()
@@ -4046,27 +4067,27 @@ pub(crate) async fn pull_history(
 /// This Mac's runs for the detail heal, read from the local database with
 /// one short lock per read and all string work outside: the lock is on the
 /// hot path of every live run's journal.
-struct DbRunDetails<'a>(&'a parking_lot::Mutex<crate::db::Db>);
+struct DbRunDetails<'a> {
+    db: &'a parking_lot::Mutex<crate::db::Db>,
+    /// The credentials saved in Octopush, read with the first detail.
+    saved: std::sync::OnceLock<Vec<crate::secret_scan::KnownSecret>>,
+}
 
 impl crate::sync::LocalRunDetails for DbRunDetails<'_> {
     fn detail(&self, run_id: &str) -> Option<crate::sync::TrimmedDetail> {
-        let run = self.0.lock().get_run(run_id).ok().flatten()?;
+        let run = self.db.lock().get_run(run_id).ok().flatten()?;
         if !matches!(run.status.as_str(), "completed" | "aborted") {
             return None; // only a terminal run is synced
         }
-        let stage_rows = self.0.lock().list_run_stages(&run.id).unwrap_or_default();
-        let mut stages = Vec::with_capacity(stage_rows.len());
-        for stage in &stage_rows {
-            let raw = self.0.lock().list_stage_log(&stage.id).unwrap_or_default();
-            stages.push(crate::sync::build_stage_detail(stage, raw));
-        }
-        let detail = crate::sync::SyncRunDetail { run_id: run.id, stages };
-        Some(crate::sync::enforce_detail_budget(detail))
+        let stage_rows = self.db.lock().list_run_stages(&run.id).unwrap_or_default();
+        let log = |stage: &str| self.db.lock().list_stage_log(stage).unwrap_or_default();
+        let saved = self.saved.get_or_init(crate::sync::saved_credentials);
+        Some(crate::sync::build_run_detail(run.id, &stage_rows, log, saved))
     }
 
     fn newest_terminal(&self, n: usize) -> Vec<String> {
         let limit = u32::try_from(n).unwrap_or(u32::MAX);
-        let runs = self.0.lock().list_terminal_runs(limit).unwrap_or_default();
+        let runs = self.db.lock().list_terminal_runs(limit).unwrap_or_default();
         runs.into_iter().map(|r| r.id).collect()
     }
 }
@@ -8153,12 +8174,12 @@ pub async fn secret_scan_text(blocks: Vec<crate::secret_scan::TextBlock>) -> App
     crate::secret_scan::preview(move || Ok(crate::secret_scan::text_files(blocks))).await
 }
 
-/// Each text with what `secret_scan_text` finds in it replaced (#1950): a
-/// brief made from a conversation is offered to a crew without its secrets.
+/// `text` with what `secret_scan_text` finds in it replaced (#1950): a brief
+/// made from a conversation is offered to a crew without its secrets.
 #[tauri::command]
-pub async fn secret_redact_text(texts: Vec<String>) -> AppResult<Vec<String>> {
+pub async fn secret_redact_text(text: String) -> AppResult<String> {
     let known = crate::secret_scan::known_secrets_from(&crate::settings::load_settings().unwrap_or_default());
-    tokio::task::spawn_blocking(move || texts.iter().map(|t| crate::secret_scan::redact_text(t, &known)).collect())
+    tokio::task::spawn_blocking(move || crate::secret_scan::redact_text(&text, &known))
         .await
         .map_err(|e| AppError::Other(format!("taking the secrets out failed: {e}")))
 }
@@ -10909,6 +10930,9 @@ pub struct RepoHooksNotice {
     pub hooks: crate::repo_hooks::RepoHooks,
     /// `None` for a worktree no project owns: nothing to approve it for.
     pub project_id: Option<String>,
+    /// The hash "Run with these" approves: what runs, without what the
+    /// user's own Claude Code settings turn off (#1822).
+    pub approves: String,
     #[serde(flatten)]
     pub ack: crate::db::RepoHooksAck,
 }
@@ -10920,10 +10944,10 @@ pub fn repo_hooks_notice_for(
     project_id: Option<String>,
 ) -> AppResult<RepoHooksNotice> {
     let ack = match &project_id {
-        Some(id) => db.repo_hooks_ack(id, &hooks.hash)?,
+        Some(id) => db.repo_hooks_ack(id, &hooks)?,
         None => crate::db::RepoHooksAck::default(),
     };
-    Ok(RepoHooksNotice { hooks, project_id, ack })
+    Ok(RepoHooksNotice { approves: hooks.runs_hash().to_string(), hooks, project_id, ack })
 }
 
 /// Direct launcher: the hooks, status line and MCP servers this worktree's
@@ -10931,14 +10955,50 @@ pub fn repo_hooks_notice_for(
 /// stage, and whether the user approved them for its project. Read-only;
 /// `None` when they run nothing or are missing or malformed. Config that
 /// can't be read whole in time (`repo_hooks::read_within`) says so, beside
-/// what was read.
+/// what was read. What the user's own Claude Code settings turn off there is
+/// marked (`repo_hooks::UserSwitches`, #1822); the launcher hands that to
+/// [`start_run`], which keeps it off in every stage.
 #[tauri::command]
-pub async fn repo_hooks_notice(state: State<'_, AppState>, workspace_path: String) -> AppResult<Option<RepoHooksNotice>> {
+pub async fn repo_hooks_notice(
+    state: State<'_, AppState>,
+    workspace_path: String,
+    workspace_id: Option<String>,
+) -> AppResult<Option<RepoHooksNotice>> {
+    repo_hooks_notice_in(&state.db, &crate::repo_hooks::SwitchSource::this_mac(), workspace_path, workspace_id).await
+}
+
+/// [`repo_hooks_notice`], the user's switches read from `switches`.
+pub(crate) async fn repo_hooks_notice_in(
+    db: &parking_lot::Mutex<crate::db::Db>,
+    switches: &crate::repo_hooks::SwitchSource,
+    workspace_path: String,
+    workspace_id: Option<String>,
+) -> AppResult<Option<RepoHooksNotice>> {
     let read = crate::repo_hooks::read_within(workspace_path.clone().into(), crate::repo_hooks::READ_BOUND);
     let Some(hooks) = read.await else { return Ok(None) };
-    let db = state.db.lock();
-    let project_id = db.project_id_for_worktree(&workspace_path)?;
+    let ships_nothing = checkout_ships_nothing(&db.lock(), workspace_id.as_deref(), &workspace_path);
+    let switches = switches.read_async().await;
+    let path = std::path::PathBuf::from(&workspace_path);
+    let unmarked = hooks.clone();
+    let hooks = tokio::task::spawn_blocking(move || switches.mark(hooks, &path, ships_nothing)).await.unwrap_or(unmarked);
+    let db = db.lock();
+    let project_id = match workspace_id.as_deref().map(|id| db.get_workspace(id)).transpose()?.flatten() {
+        Some(ws) => Some(ws.project_id),
+        None => db.project_id_for_worktree(&workspace_path)?,
+    };
     repo_hooks_notice_for(&db, hooks, project_id).map(Some)
+}
+
+/// Whether the active mission of workspace `workspace_id` ships nothing, or,
+/// with no workspace named, that of any live one whose worktree is `path`.
+/// One that can't be read counts as one that does: hooks then read as on,
+/// and are asked about.
+pub(crate) fn checkout_ships_nothing(db: &crate::db::Db, workspace_id: Option<&str>, path: &str) -> bool {
+    let ships_nothing = |id: &str| crate::permissions::mission_ships_nothing(&db.active_mission_for_workspace(id));
+    match workspace_id {
+        Some(id) => ships_nothing(id),
+        None => db.live_workspaces_at(path).map_or(true, |ids| ids.iter().any(|id| ships_nothing(id))),
+    }
 }
 
 /// "Run with these" (#1596): approve the version `hash` of the repo hooks of
@@ -10972,6 +11032,9 @@ pub struct RepoHooksTarget {
     pub project_name: String,
     pub source: crate::routines::HooksSource,
     pub routine_id: Option<String>,
+    /// The workspace a fixed Routine runs in: its mission says whether hooks
+    /// are turned on there (#1822).
+    pub workspace_id: Option<String>,
     /// The version the Routine's last fire read in its checkout and skipped
     /// on, while it still isn't approved: shown instead of the preview, so
     /// "Run with these" approves exactly what the fire saw (#1620).
@@ -11005,6 +11068,7 @@ pub fn repo_hooks_targets(db: &crate::db::Db, project_ids: Option<Vec<String>>) 
             project_name,
             source: crate::routines::HooksSource::Checkout(path),
             routine_id: None,
+            workspace_id: None,
             skipped_on: None,
         })
         .collect();
@@ -11016,10 +11080,11 @@ pub fn repo_hooks_targets(db: &crate::db::Db, project_ids: Option<Vec<String>>) 
             continue;
         };
         let skipped_on = match db.routine_skipped_hooks(&r.id)? {
-            Some(hooks) if !db.repo_hooks_ack(&r.project_id, &hooks.hash)?.acknowledged => Some(hooks),
+            Some(hooks) if !db.repo_hooks_ack(&r.project_id, &hooks)?.acknowledged => Some(hooks),
             _ => None,
         };
-        out.push(RepoHooksTarget { project_id: p.id, project_name: p.name, source, routine_id: Some(r.id), skipped_on });
+        let workspace_id = r.fixed_workspace_id.filter(|_| r.workspace_mode != "fresh");
+        out.push(RepoHooksTarget { project_id: p.id, project_name: p.name, source, routine_id: Some(r.id), workspace_id, skipped_on });
     }
     Ok(out)
 }
@@ -11072,9 +11137,9 @@ pub struct RepoHooksReview {
     pub unreadable_routine_ids: Vec<String>,
 }
 
-/// The unapproved versions among `read`, one row per project and version,
-/// each naming the Routines that read it, and the Routines whose preview
-/// can't be read.
+/// The unapproved versions among `read`, one row per project, version and
+/// what the user's own settings turn off in it, each naming the Routines
+/// that read it, and the Routines whose preview can't be read.
 pub fn unapproved_repo_hooks_rows(
     db: &crate::db::Db,
     read: Vec<(RepoHooksTarget, crate::repo_hooks::HooksRead)>,
@@ -11092,7 +11157,11 @@ pub fn unapproved_repo_hooks_rows(
         let same = out
             .unapproved
             .iter_mut()
-            .find(|u| u.notice.project_id.as_deref() == Some(t.project_id.as_str()) && u.notice.hooks.hash == hooks.hash);
+            .find(|u| {
+                u.notice.project_id.as_deref() == Some(t.project_id.as_str())
+                    && u.notice.hooks.hash == hooks.hash
+                    && u.notice.approves == hooks.runs_hash()
+            });
         if let Some(row) = same {
             row.routine_ids.extend(t.routine_id);
             continue;
@@ -11113,15 +11182,48 @@ pub fn unapproved_repo_hooks_rows(
 /// approved, read from the checkouts of the projects of `project_ids` (every
 /// open project when `None`) and, for each of their Routines, the version
 /// its last fire skipped on or else a preview of where its crew loads them
-/// (#1620), plus the Routines whose preview can't be read.
+/// (#1620), plus the Routines whose preview can't be read. What the user's
+/// own Claude Code settings turn off there runs nothing (#1822); a recorded
+/// skip stays as its fire saw it.
 #[tauri::command]
 pub async fn unapproved_repo_hooks(
     state: State<'_, AppState>,
     project_ids: Option<Vec<String>>,
 ) -> AppResult<RepoHooksReview> {
-    let targets = repo_hooks_targets(&state.db.lock(), project_ids)?;
+    unapproved_repo_hooks_in(&state.db, &crate::repo_hooks::SwitchSource::this_mac(), project_ids).await
+}
+
+/// [`unapproved_repo_hooks`], the user's switches read from `switches`.
+pub(crate) async fn unapproved_repo_hooks_in(
+    db: &parking_lot::Mutex<crate::db::Db>,
+    switches: &crate::repo_hooks::SwitchSource,
+    project_ids: Option<Vec<String>>,
+) -> AppResult<RepoHooksReview> {
+    let targets = repo_hooks_targets(&db.lock(), project_ids)?;
     let read = read_repo_hooks_targets(targets).await;
-    unapproved_repo_hooks_rows(&state.db.lock(), read)
+    let ships_nothing: Vec<bool> = {
+        let db = db.lock();
+        let of = |t: &RepoHooksTarget| match &t.source {
+            crate::routines::HooksSource::Checkout(path) => checkout_ships_nothing(&db, t.workspace_id.as_deref(), path),
+            crate::routines::HooksSource::Commit { .. } => false,
+        };
+        read.iter().map(|(t, _)| of(t)).collect()
+    };
+    let switches = switches.read_async().await;
+    let unmarked = read.clone();
+    let marked = tokio::task::spawn_blocking(move || {
+        let mark = |((t, hooks), ships_nothing): ((RepoHooksTarget, crate::repo_hooks::HooksRead), bool)| {
+            let hooks = match hooks {
+                Ok(Some(hooks)) if t.skipped_on.is_none() => Ok(Some(t.source.mark(&switches, hooks, ships_nothing))),
+                hooks => hooks,
+            };
+            (t, hooks)
+        };
+        read.into_iter().zip(ships_nothing).map(mark).collect()
+    })
+    .await
+    .unwrap_or(unmarked);
+    unapproved_repo_hooks_rows(&db.lock(), marked)
 }
 
 /// Direct launcher: whether the project of `workspace_id` turned on "Don't

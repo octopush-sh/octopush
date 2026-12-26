@@ -21,6 +21,8 @@ import { PromiseStrip } from "./PromiseStrip";
 import { ipc } from "../lib/ipc";
 import { runAtEnd } from "../lib/resultCard";
 import { DirectResult } from "./direct/DirectResult";
+import { RepoHooksHalt } from "./direct/RepoHooksHalt";
+import { isRepoHooksOn } from "../lib/stageHalt";
 import { useFirstBuildEnd } from "../hooks/useFirstBuildEnd";
 import { useFirstBuildStore } from "../stores/firstBuildStore";
 import { isBudgetPark } from "../lib/firstBuild";
@@ -158,8 +160,8 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
         workspacePath={workspacePath}
         defaultTask={defaultTask}
         linkedIssueKey={linkedIssueKey}
-        onBegin={(pipelineId, task, stageOverrides, budgetUsd, stageSubstrates) =>
-          void begin(workspaceId, pipelineId, task, stageOverrides, linkedIssueKey ?? undefined, budgetUsd, stageSubstrates)
+        onBegin={(pipelineId, task, stageOverrides, budgetUsd, stageSubstrates, hooksOff) =>
+          void begin(workspaceId, pipelineId, task, stageOverrides, linkedIssueKey ?? undefined, budgetUsd, stageSubstrates, hooksOff)
         }
         executingRun={executingRun}
         onEditPipeline={(id) => setBuilder(id)}
@@ -338,6 +340,9 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
             <StatusLine role="status" text={l.text} lines={4} box="flex-1" className="text-[12.5px] leading-snug text-octo-warning" />
           </div>
         ))}
+        {blockedStage?.status === "failed" && isRepoHooksOn(blockedStage.error) && (
+          <RepoHooksHalt key={blockedStage.id} run={run} stage={blockedStage} workspacePath={workspacePath} />
+        )}
         <RunControlBar
           run={run}
           blockedStage={blockedStage}

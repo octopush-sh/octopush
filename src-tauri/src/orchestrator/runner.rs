@@ -63,6 +63,11 @@ pub struct StageContext {
     /// CLI stage then gets `disableSkillShellExecution` in its `--settings`
     /// (see `cli_runner::disable_skill_shell`); Codex and `ApiRunner` ignore it.
     pub skill_shell_off: bool,
+    /// What the user's own Claude Code settings had off when the run began
+    /// (#1822, `Db::run_pinned_off`): a Claude CLI stage keeps it off in its
+    /// own `--settings` (`cli_runner::pin_off`). Codex and `ApiRunner` load
+    /// neither.
+    pub pinned_off: crate::repo_hooks::UserOff,
     /// The MCP servers an API stage was given (#1134), when the app drives
     /// it. `None`: no server chosen, a CLI stage, or a run where MCP isn't
     /// available yet (the detached worker, a Routine; the drive says so).

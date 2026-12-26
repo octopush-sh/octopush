@@ -393,7 +393,7 @@ impl TalkShell {
             return Err(e);
         }
 
-        match probe(&rx, timeout, &nonce) {
+        match probe_command(&rx, timeout, &nonce, &just_started) {
             Probe::Done { output, exit_code, cwd: new_cwd } => {
                 let final_cwd = if new_cwd.is_empty() { cwd } else { new_cwd };
                 self.cwd_store.lock().record(thread_id, &final_cwd);
@@ -996,12 +996,16 @@ impl CommandDir {
 /// dropped, in POSIX mode, where `unset` is found before a function (as
 /// [`STRICT_SHELL_LINES`] does it). Every expansion that makes a word is
 /// quoted: the person's `IFS` may hold any character.
+///
+/// `__octo_take` runs with stderr closed, which its steps don't use to say
+/// anything: bash 3.2 prints a line of its own about a child it starts
+/// ([`drop_setpgid_lines`], #2020), before any redirection of that child's.
 const RUNNER_LINES: [&str; 5] = [
     r#"__octo_st() { return "$__octo_s"; }; __octo_no() { /bin/echo "Not run: $1, so none of it ran."; }; __octo_ok() { __octo_e=$(\builtin printf '%s\n' "$2" | BASH_ENV= /bin/bash "$1" extglob -n 2>&1) || return 1; case $__octo_e in *'syntax error'*|*'unexpected EOF'*) return 1;; esac; }; __octo_same() { case $(\builtin printf %s "$__octo_t" | "$2" "$3" "$4" 2>/dev/null) in *"$1"*) ;; *) return 1;; esac; }"#,
     r#"__octo_end() { __octo_s=$?; __octo_c=; __octo_x=; case $__octo_r in '') case $__octo_s in 0) __octo_s=1; /bin/echo "Cut short: a break or continue outside a loop ended this command, so the rest of it didn't run.";; *) /bin/echo "Cut short: a line of this command didn't parse, so the rest of it didn't run.";; esac;; *) __octo_s=$__octo_r;; esac; return "$__octo_s"; }"#,
     r#"__octo_check() { __octo_w="bash can't parse this command"; __octo_p=+O; __octo_g=; \builtin shopt -q extglob && __octo_p=-O; __octo_ok "$__octo_p" "$__octo_t" || { case $__octo_p$__octo_t in +O*extglob*) __octo_p=-O; __octo_g=$'\\builtin shopt -s extglob\n';; *) return 1;; esac; __octo_ok "$__octo_p" "$__octo_t" || return 1; }; case $__octo_t in *'<<'*) __octo_ok "$__octo_p" "$__octo_t"$'\n\n)' && { __octo_e=; __octo_w='a here-document in this command never ends'; return 1; };; esac; :; }"#,
     r#"__octo_real() { __octo_p=; \builtin eval __octo_p=1; case $__octo_p in 1) return;; esac; __octo_px=${POSIXLY_CORRECT+y}; POSIXLY_CORRECT=y; \unset -f builtin; \builtin test -n "$__octo_px" || \builtin unset POSIXLY_CORRECT; __octo_p=; \builtin eval __octo_p=1; case $__octo_p in 1) ;; *) return 1;; esac; }; __octo_go() { \builtin history -s -- "$__octo_t"; __octo_r=; __octo_c="$__octo_g{ ${__octo_c:-\\builtin :}; __octo_c=; __octo_st && \\builtin :; } 2>/dev/null; $__octo_t"$'\n\n{ __octo_r=$?; } 2>/dev/null'; }"#,
-    r#"__octo_take() { __octo_o=; for __octo_p in e a x; do case $__octo_f in *$__octo_p*) __octo_o=$__octo_o$__octo_p;; esac; done; __octo_c=${__octo_o:+\\builtin set -$__octo_o}; __octo_t=; __octo_real || { __octo_no "this shell has a function named builtin that can't be removed"; return; }; IFS= \builtin read -r -d '' __octo_t 2>/dev/null < "$__octo_d$1"; /bin/rm -f "$__octo_d$1"; if ! __octo_same "$2" /usr/bin/openssl dgst -sha256 && ! __octo_same "$2" /usr/bin/shasum -a 256; then __octo_no "the command didn't reach the shell as it was sent"; elif ! __octo_check; then case $__octo_e in '') ;; *) \builtin printf '%s\n' "$__octo_e";; esac; __octo_no "$__octo_w"; else __octo_go; fi; \builtin unset __octo_t __octo_e __octo_o __octo_p __octo_px __octo_w __octo_g; }"#,
+    r#"__octo_take() { __octo_o=; for __octo_p in e a x; do case $__octo_f in *$__octo_p*) __octo_o=$__octo_o$__octo_p;; esac; done; __octo_c=${__octo_o:+\\builtin set -$__octo_o}; __octo_t=; __octo_real || { __octo_no "this shell has a function named builtin that can't be removed"; return; }; IFS= \builtin read -r -d '' __octo_t 2>/dev/null < "$__octo_d$1"; /bin/rm -f "$__octo_d$1"; if ! __octo_same "$2" /usr/bin/openssl dgst -sha256 && ! __octo_same "$2" /usr/bin/shasum -a 256; then __octo_no "the command didn't reach the shell as it was sent"; elif ! __octo_check; then case $__octo_e in '') ;; *) \builtin printf '%s\n' "$__octo_e";; esac; __octo_no "$__octo_w"; else __octo_go; fi; \builtin unset __octo_t __octo_e __octo_o __octo_p __octo_px __octo_w __octo_g; } 2>/dev/null"#,
 ];
 
 /// The functions [`RUNNER_LINES`] defines, that [`run_line`] can't do without.
@@ -1488,9 +1492,16 @@ fn drain_pending(rx: &CaptureRx) {
 /// capture dropped while this fell behind is marked where it was
 /// ([`skipped_note`]), so a truncated log never reads as complete (#1747).
 fn probe(rx: &CaptureRx, timeout: Duration, nonce: &str) -> Probe {
+    probe_command(rx, timeout, nonce, &|_| false)
+}
+
+/// [`probe`] from the start of a command's output, without what bash itself
+/// says there of a child it has `just_started` ([`drop_setpgid_lines`]).
+fn probe_command(rx: &CaptureRx, timeout: Duration, nonce: &str, just_started: &dyn Fn(u32) -> bool) -> Probe {
     let deadline = Instant::now() + timeout;
     let mut scan = MarkerScan::new(nonce);
     let mut buf = String::new();
+    let mut at_start = true;
     loop {
         if Instant::now() >= deadline {
             return Probe::NotYet { raw: buf };
@@ -1502,6 +1513,7 @@ fn probe(rx: &CaptureRx, timeout: Duration, nonce: &str) -> Probe {
         match event {
             Ok(TermEvent::Data { bytes, .. }) => {
                 buf.push_str(&String::from_utf8_lossy(&bytes));
+                at_start = at_start && drop_setpgid_lines(&mut buf, just_started);
                 if let Some((start, exit_code, cwd)) = scan.find(&buf) {
                     let output = clean_output(&buf[..start]);
                     return Probe::Done { output, exit_code, cwd };
@@ -1520,6 +1532,58 @@ fn probe(rx: &CaptureRx, timeout: Duration, nonce: &str) -> Probe {
             }
         }
     }
+}
+
+/// Take off the start of a command's output the lines bash prints about its
+/// own children there (#2020), and say whether one could still come:
+///
+/// `bash: child setpgid (45709 to 45709): Operation not permitted`
+///
+/// With job control on, bash and the child it starts for a command both put
+/// that child in a process group of its own, so that whoever comes second
+/// finds it done. On macOS the second one is sometimes refused, and bash 3.2
+/// says so in the command's place, though the group is right. Job control
+/// stays on: Stop signals that group, and background jobs need it.
+///
+/// Only that whole line goes: bash's own name, one number twice (a child that
+/// joins another's group has two), a child it has `just_started`, and nothing
+/// before it but what the terminal prints for the line typed. A command that
+/// prints the same words, from a log or an `echo`, keeps them.
+fn drop_setpgid_lines(buf: &mut String, just_started: &dyn Fn(u32) -> bool) -> bool {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r"^(?:\x1b\[\?2004l)?\r*\n?(?:(bash: child setpgid \((\d+) to (\d+)\): Operation not permitted\r?\n)|(.*\n)|)").unwrap()
+    });
+    loop {
+        let caps = re.captures(buf).expect("matches the start of any text");
+        let (Some(line), child) = (caps.get(1), caps.get(2)) else {
+            // A line that isn't whole yet may still be one of these.
+            return caps.get(4).is_none() && buf.len() < 100;
+        };
+        let child = child.map(|c| c.as_str()).filter(|c| *c == &caps[3]).and_then(|c| c.parse().ok());
+        if !child.is_some_and(just_started) {
+            return false;
+        }
+        let line = line.range();
+        buf.replace_range(line, "");
+    }
+}
+
+/// Whether the OS gave `pid` out a moment ago, as it did to a child a shell
+/// has just started, and not to a number read from a log. It gives them out in
+/// order, so the next process there is tells. When it can't tell (they
+/// started over since, say), it isn't.
+fn just_started(pid: u32) -> bool {
+    /// How many processes a busy machine starts before the line is read, at
+    /// most: one in a hundred of the numbers macOS uses.
+    const RECENT: u32 = 1000;
+    let quiet = std::process::Stdio::null;
+    let Ok(mut next) = std::process::Command::new("/usr/bin/true").stdin(quiet()).stdout(quiet()).stderr(quiet()).spawn() else {
+        return false;
+    };
+    let since = next.id().checked_sub(pid);
+    let _ = next.wait();
+    since.is_some_and(|n| (1..=RECENT).contains(&n))
 }
 
 /// Finds the prompt marker in a buffer that only grows, searching each time
@@ -1914,6 +1978,89 @@ mod tests {
         }
     }
 
+    const OWN: &str = "bash: child setpgid (45709 to 45709): Operation not permitted\r\n";
+
+    /// #2020: bash's own line about a child it has just started isn't the
+    /// command's output; the same words from the command are.
+    #[test]
+    fn only_bashs_own_setpgid_line_leaves_the_start_of_the_output() {
+        let left = |text: &str| {
+            let mut buf = text.to_string();
+            let more = drop_setpgid_lines(&mut buf, &|pid| [45709, 45712].contains(&pid));
+            (buf, more)
+        };
+        let typed = "\u{1b}[?2004l\r\r\n";
+        let other = OWN.replace("45709", "45712");
+        for (text, output, more) in [
+            // Its own, alone, first, or once for each of two children.
+            (OWN.to_string(), "", true),
+            (format!("{typed}{OWN}written\r\n"), &*format!("{typed}written\r\n"), false),
+            (format!("\r\n{OWN}{other}written\r\n"), "\r\nwritten\r\n", false),
+            // Not whole yet.
+            (OWN[..30].to_string(), &OWN[..30], true),
+            (format!("{OWN}{}", &other[..40]), &other[..40], true),
+        ] {
+            assert_eq!(left(&text), (output.to_string(), more), "{text:?}");
+        }
+        for kept in [
+            // The command's output came first, an empty line too.
+            format!("written\r\n{OWN}"),
+            format!("{typed}\r\n{OWN}"),
+            // Not a child it has just started: an old log.
+            OWN.replace("45709", "3108"),
+            OWN.replace("45709", "99999999999"),
+            // Another child, another error, another shell, more on the line.
+            OWN.replace("to 45709", "to 45712"),
+            OWN.replace("Operation not permitted", "No such process"),
+            OWN.replace("bash:", "sh:"),
+            format!("log: {OWN}"),
+            OWN.replace("permitted", "permitted (twice)"),
+        ] {
+            assert_eq!(left(&kept), (kept.clone(), false), "{kept:?}");
+        }
+    }
+
+    /// The same as the shell's reader meets it: in pieces, and only for a
+    /// command's output.
+    #[test]
+    fn a_commands_output_is_read_without_bashs_own_line() {
+        let read = |pieces: &[&str], just_started: &dyn Fn(u32) -> bool| {
+            let (push, rx) = crate::pty_client::test_capture(CaptureLimits::TALK_SHELL);
+            let marker = format!("{RS}{RS}OCTO_DONE_{N}:0:/w{RS}{RS}");
+            for (seq, piece) in pieces.iter().chain([&&*marker]).enumerate() {
+                push(TermEvent::Data { seq: seq as u64, bytes: piece.as_bytes().to_vec() });
+            }
+            match probe_command(&rx, Duration::from_secs(5), N, just_started) {
+                Probe::Done { output, .. } => output,
+                _ => panic!("expected the command done"),
+            }
+        };
+        let pieces = ["\r\n", &OWN[..6], &OWN[6..45], &OWN[45..], "one\r\n", OWN, "two\r\n"];
+        assert_eq!(read(&pieces, &|_| true), format!("one\n{}\ntwo", OWN.trim_end()), "only before the output");
+        assert_eq!(read(&pieces, &|_| false), format!("{0}\none\n{0}\ntwo", OWN.trim_end()), "the command's own words");
+    }
+
+    /// #2020: the shell starts programs of its own before each command, and
+    /// what is said on stderr about them isn't the command's. The redirection
+    /// is the whole function's: a program's own comes after bash has made its
+    /// process, which is when bash 3.2 prints its line.
+    #[test]
+    fn the_shells_own_steps_say_nothing_on_stderr() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let commands = CommandDir(dir.path().to_path_buf());
+        let rm = dir.path().join("rm");
+        std::fs::write(&rm, format!("#!/bin/sh\necho '{}' >&2\nexec /bin/rm \"$@\"\n", OWN.trim_end())).unwrap();
+        std::fs::set_permissions(&rm, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let steps = RUNNER_LINES.join("\n").replace("/bin/rm", rm.to_str().unwrap());
+        assert!(RUNNER_LINES[4].starts_with("__octo_take() {") && RUNNER_LINES[4].ends_with("; } 2>/dev/null"));
+        let file = commands.write("echo sent; echo said >&2").unwrap();
+        let script = format!("__octo_d='{}/'\n{steps}\n{}", dir.path().display(), run_line(&file.name, &file.digest));
+        let out = std::process::Command::new(TALK_BASH).args(["--norc", "-c", &script]).output().unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        assert_eq!((text(&out.stdout), text(&out.stderr)), ("sent\n".into(), "said\n".into()));
+        assert!(!file.path.exists(), "the stand-in removed it");
+    }
+
     #[test]
     fn probe_done_parses_via_done_re() {
         // parse the same way probe() does, on a synthetic completed buffer.
@@ -2179,15 +2326,16 @@ mod e2e {
         crate::test_support::pty_server_bin()
     }
 
-    fn start_daemon(home: &std::path::Path) -> std::process::Child {
-        let child = Command::new(find_daemon_bin())
+    fn start_daemon(home: &std::path::Path, setup: impl FnOnce(&mut Command)) -> std::process::Child {
+        let mut daemon = Command::new(find_daemon_bin());
+        daemon
             .env("HOME", home)
             .env("OCTOPUSH_PTY_AUTO_EXIT_SECS", "20")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn daemon");
+            .stderr(Stdio::null());
+        setup(&mut daemon);
+        let child = daemon.spawn().expect("spawn daemon");
         std::thread::sleep(Duration::from_millis(250));
         child
     }
@@ -2225,19 +2373,26 @@ mod e2e {
         }
     }
 
+    /// The daemon of one test, killed however the test ends: with a shell
+    /// open it never exits by itself.
     struct Daemon {
         _tmp: TempDir,
         child: std::process::Child,
         sock: PathBuf,
     }
     fn boot() -> Daemon {
+        boot_with(|_| {})
+    }
+    /// [`boot`], with what `setup` changes in the daemon's environment.
+    fn boot_with(setup: impl FnOnce(&mut Command)) -> Daemon {
         let tmp = TempDir::new().unwrap();
         let base = tmp.path().join(".octopush");
         fs::create_dir_all(&base).unwrap();
         let sock = base.join("pty-server.sock");
-        let child = start_daemon(tmp.path());
-        assert!(wait_for_socket(&sock), "daemon socket did not appear");
-        Daemon { _tmp: tmp, child, sock }
+        let child = start_daemon(tmp.path(), setup);
+        let daemon = Daemon { _tmp: tmp, child, sock };
+        assert!(wait_for_socket(&daemon.sock), "daemon socket did not appear");
+        daemon
     }
     impl Drop for Daemon {
         fn drop(&mut self) {
@@ -2508,22 +2663,12 @@ mod e2e {
     #[serial]
     fn a_ship_nothing_shell_starts_behind_the_process_barrier() {
         use crate::orchestrator::cli_runner::with_login_shell_env;
-        let tmp = TempDir::new().unwrap();
-        let base = tmp.path().join(".octopush");
-        fs::create_dir_all(&base).unwrap();
-        let sock = base.join("pty-server.sock");
-        let mut child = Command::new(find_daemon_bin())
-            .env("HOME", tmp.path())
-            .env("OCTOPUSH_PTY_AUTO_EXIT_SECS", "20")
-            .env("GITHUB_TOKEN", "ghp_from_the_daemon")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn daemon");
-        assert!(wait_for_socket(&sock), "daemon socket did not appear");
+        let d = boot_with(|daemon| {
+            daemon.env("GITHUB_TOKEN", "ghp_from_the_daemon");
+        });
+        let home = d._tmp.path();
         fs::write(
-            tmp.path().join(".bash_profile"),
+            home.join(".bash_profile"),
             "export NPM_TOKEN=npm_from_the_profile\nexport PATH=/usr/bin:/bin:$PATH\nexport GLAB_CONFIG_DIR=\"$HOME/glab-mine\"\n",
         )
         .unwrap();
@@ -2532,7 +2677,7 @@ mod e2e {
         let quick = Duration::from_secs(20);
         let probe = "printf '%s|%s|%s|%s' \"${GITHUB_TOKEN-unset}\" \"${NPM_TOKEN-unset}\" \"${PATH%%:*}\" \"${GIT_ASKPASS-unset}\"";
         with_login_shell_env(&[], || {
-            let shell = shell_on(&sock);
+            let shell = shell_on(&d.sock);
             shell.set_strict_for("ship", Some(StrictFor::ShipsNothing));
             let barrier = crate::ship_barrier::Barrier::for_workspace(ws.path()).unwrap();
             let r = done(shell.run("ship", &wsp, probe, quick, true).unwrap());
@@ -2546,7 +2691,7 @@ mod e2e {
             let (_, blind) = barrier.blind_pairs().into_iter().find(|(name, _)| *name == "GLAB_CONFIG_DIR").unwrap();
             let kept = "printf '%s|%s' \"${GLAB_CONFIG_DIR-unset}\" \"${OCTOPUSH_SHIP_NOTHING_KEPT_GLAB_CONFIG_DIR-unset}\"";
             let r = done(shell.run("ship", &wsp, kept, quick, true).unwrap());
-            assert_eq!(r.output, format!("{blind}|{}/glab-mine", tmp.path().display()));
+            assert_eq!(r.output, format!("{blind}|{}/glab-mine", home.display()));
 
             for (thread, why) in [("ask", StrictFor::of(false, crate::permissions::Mode::Ask)), ("edit", None)] {
                 shell.set_strict_for(thread, why);
@@ -2563,7 +2708,6 @@ mod e2e {
                 shell.close(thread);
             }
         });
-        child.kill().ok();
     }
 
     /// `lines` numbered lines of plain words, about `width` characters each,
@@ -2609,25 +2753,12 @@ mod e2e {
         let say = |line: &str| {
             let _ = writeln!(std::io::stderr().lock(), "#1949 {line}");
         };
-        let tmp = TempDir::new().unwrap();
-        let base = tmp.path().join(".octopush");
-        fs::create_dir_all(&base).unwrap();
-        let sock = base.join("pty-server.sock");
-        let mut child = Command::new(find_daemon_bin())
-            .env("HOME", tmp.path())
-            .env("OCTOPUSH_PTY_AUTO_EXIT_SECS", "20")
-            .env_remove("LANG")
-            .env_remove("LC_ALL")
-            .env_remove("LC_CTYPE")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn daemon");
-        assert!(wait_for_socket(&sock), "daemon socket did not appear");
+        let d = boot_with(|daemon| {
+            daemon.env_remove("LANG").env_remove("LC_ALL").env_remove("LC_CTYPE");
+        });
         let out = TempDir::new().unwrap();
         let wsp = out.path().to_str().unwrap().to_string();
-        let shell = shell_on(&sock);
+        let shell = shell_on(&d.sock);
         let r = done(
             shell
                 .run("env", &wsp, "echo \"$BASH_VERSION LANG=$LANG LC_ALL=$LC_ALL LC_CTYPE=$LC_CTYPE\"; bind -v | grep meta; stty -a", Duration::from_secs(10), false)
@@ -2696,8 +2827,35 @@ mod e2e {
             }
             shell.close(&thread);
         }
-        child.kill().ok();
         assert!(damaged.is_empty(), "{} of {} cases went wrong:\n{}", damaged.len(), cases.len(), damaged.join("\n"));
+    }
+
+    /// #2020: bash's own line about a child of its isn't part of what a
+    /// command printed, and a command's own words are. A stand-in for that
+    /// child prints the line, with its own number, where bash's would.
+    #[test]
+    #[serial]
+    fn a_line_bash_prints_about_its_own_child_isnt_the_commands() {
+        const CHILD: &str = r#"sh -c 'echo "bash: child setpgid ($$ to $$): Operation not permitted" >&2'"#;
+        const WORDS: &str = "bash: child setpgid (4000000000 to 4000000000): Operation not permitted";
+        let d = boot();
+        let shell = shell_on(&d.sock);
+        let quick = Duration::from_secs(10);
+        let run = |command: &str| done(shell.run("p", "/tmp", command, quick, false).unwrap()).output;
+        assert_eq!(run(CHILD), "");
+        assert_eq!(run(&format!("{CHILD}\n{CHILD}\necho written")), "written");
+        assert_eq!(run(&format!("echo '{WORDS}'; echo written")), format!("{WORDS}\nwritten"));
+        let after = run(&format!("echo written; {CHILD}"));
+        assert!(after.starts_with("written\nbash: child setpgid ("), "after the output it stays: {after:?}");
+        // One that moves on to the live panel.
+        match shell.run("p", "/tmp", &format!("{CHILD}; echo on; sleep 1; echo off"), Duration::from_millis(600), true).unwrap() {
+            RunOutcome::Live(live) => {
+                let exit = live.stream(|_| {});
+                assert!(exit.full_output.starts_with("on") && exit.full_output.ends_with("off"), "{exit:?}");
+            }
+            _ => panic!("expected the command to promote"),
+        }
+        shell.close("p");
     }
 
     /// A command of several lines ends when its last line does: its result

@@ -4,6 +4,7 @@ import {
   isCompactionThrash,
   isDeferredToolHalt,
   isGatewayKeyRefused,
+  isRepoHooksOn,
   isSignInExpired,
   isSkillPromptFailed,
 } from "./stageHalt";
@@ -134,6 +135,8 @@ export function isTransientHalt(error: string | null): boolean {
   if (isSkillPromptFailed(error)) return false;
   // Nor is a gateway refusing the token on 2.1.353+: it answers 401 until a key is set.
   if (isGatewayKeyRefused(error)) return false;
+  // Nor are repo hooks you weren't asked about: they wait for "Run with these".
+  if (isRepoHooksOn(error)) return false;
   // A Claude plan limit is the clearest wait-and-resume there is.
   if (isPlanLimitHalt(error)) return true;
   const e = error.toLowerCase();

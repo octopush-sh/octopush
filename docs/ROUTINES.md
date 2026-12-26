@@ -1140,7 +1140,9 @@ or Git → preview branch settings), or remove `KV_REST_API_URL`, `KV_REST_API_T
     it; the PR's first line closes an open issue whose `ready` label was last applied **by you**
     (`OCTOPUSH_OWNER_LOGIN`, from the issue's events);
   - *the paths*: no human-only path (`EPIKU_HUMAN_ONLY`: `lib/identidad.ts`, `lib/auth.ts`,
-    `lib/api.ts`, `scripts/tokens.py`, `data/`, `.github/`, `next.config.*`, `vercel.json`,
+    `lib/api.ts`, `lib/person-tokens.ts`, `lib/unknown-route.ts`, `lib/github-app.ts`,
+    `lib/github-app-*.ts`, `app/api/personas/tokens/`, `app/api/[...path]/`,
+    `scripts/tokens.py`, `data/`, `.github/`, `next.config.*`, `vercel.json`,
     `.vercel/`, `.npmrc`, `.env*`, `package.json` and lockfiles, `tsconfig*.json`,
     `vitest.config.*`, `postcss.config.*`, a root `proxy.ts` / `middleware.ts` /
     `instrumentation*.ts`, `.gitmodules`, `.gitattributes`, `CLAUDE.md`, `AGENTS.md`, `VISION.md`,
