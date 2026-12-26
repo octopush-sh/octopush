@@ -1756,11 +1756,45 @@ fn is_cut_value(value: &str) -> bool {
     value.len() >= CUT_MIN && !says_placeholder(value) && !value.starts_with('$')
 }
 
+/// Whether `value` reads as the credential an MCP config's `env` rule asks
+/// about, when its name has a word for one. Pure.
+pub(crate) fn reads_as_credential(value: &str) -> bool {
+    env_value_is_credential(value)
+}
+
+/// Whether `text` holds a private key. Pure.
+pub(crate) fn holds_private_key(text: &str) -> bool {
+    let without = |text: &str| crate::findings::withhold_keys(text, crate::findings::Unfinished::StopsAtOtherText, &mut |_| {});
+    text.contains("BEGIN") && without(text) != text
+}
+
+/// Where `text`, from an MCP config, holds a credential whatever it is
+/// called: what a scan finds, and [`carried_credentials`]. They may overlap,
+/// in no order. Pure.
+pub(crate) fn credentials_in(text: &str) -> Vec<Bytes> {
+    let (mut starts, mut lines, mut start) = (Vec::new(), Vec::new(), 0);
+    for (line, n) in text.split('\n').zip(1..) {
+        // A shorter one holds nothing a rule knows.
+        if line.len() >= CUT_MIN {
+            starts.push(start);
+            lines.push((n, line.to_string()));
+        }
+        start += line.len() + 1;
+    }
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let file = AddedFile { path: MCP_CONFIG_FILES[0].into(), lines, ..AddedFile::default() };
+    let found = credential_spots(std::slice::from_ref(&file), &[]).into_iter().flat_map(|spot| spot.at);
+    let carried = file.lines.iter().enumerate().flat_map(|(i, (_, line))| carried_credentials(line, true).into_iter().map(move |at| (i, at)));
+    found.chain(carried).map(|(i, at)| starts[i] + at.start..starts[i] + at.end).collect()
+}
+
 /// Whether `value` is words, joined by hyphens, dots or the like
 /// (`node-modules-v3-linux`, `keys/deploy_ed25519`,
 /// `process.env.API_TOKEN`): each letters of one case, a capital first or in
 /// camel case, with numbers only after a word.
-fn is_words(value: &str) -> bool {
+pub(crate) fn is_words(value: &str) -> bool {
     static WORD: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^(?:(?:[A-Z]?[a-z]+|[A-Z]+)[0-9]*(?:[A-Z][a-z]+[0-9]*)*|[0-9]+)$").unwrap()
     });

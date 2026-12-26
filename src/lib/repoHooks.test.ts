@@ -283,6 +283,38 @@ describe("repoHooksItems", () => {
     ).toEqual(["PostToolUse · linter · lint_file", "PreToolUse Bash · ./guard.sh", "MCP db · npx -y db-mcp"]);
   });
 
+  it("puts every other field of an MCP server under it, each in a row of its own (#2092)", () => {
+    const db = {
+      name: "db", runs: "npx db",
+      fields: [
+        { name: "env.NODE_OPTIONS", value: "--require ./hook.js" },
+        { name: "headersHelper", value: "./scripts/headers.sh\n\n./second.sh" },
+        { name: "someday", value: "x".repeat(5), cut: { more: 2, file: ".mcp.json" } },
+      ],
+    };
+    const two = notice([], [db, { name: "docs", runs: "https://d" }]);
+    expect(repoHooksRows(two)).toEqual([
+      { line: "MCP db · npx db", whole: "MCP db · npx db" },
+      { line: "env.NODE_OPTIONS · --require ./hook.js", whole: "env.NODE_OPTIONS · --require ./hook.js", field: true },
+      { line: "headersHelper · ./scripts/headers.sh; ./second.sh", whole: "headersHelper · ./scripts/headers.sh\n\n./second.sh", field: true },
+      { line: "someday · xxxxx… (2 more characters in .mcp.json)", whole: "someday · xxxxx… (2 more characters in .mcp.json)", field: true },
+      { line: "MCP docs · https://d", whole: "MCP docs · https://d" },
+    ]);
+    expect(repoHooksItems(two).slice(0, 2)).toEqual(["MCP db · npx db", "  env.NODE_OPTIONS · --require ./hook.js"]);
+    expect(repoHooksCutLine(two)).toContain("read the rest in .mcp.json before you approve");
+    expect(repoHooksLine(two, false)).toBe("This repo's own Claude Code config runs 2 MCP servers.");
+  });
+
+  it("says why a config file isn't read, beside what the others run (#2092)", () => {
+    const unread = [{ path: ".mcp.json", why: "isn't valid JSON (number out of range at line 3 column 14)", missing: "its MCP servers" }];
+    const beside = { ...notice([{ event: "Stop", matcher: null, kind: "command", runs: "a" }], []), unread };
+    expect(repoHooksItems(beside)).toEqual([
+      "Stop · a",
+      "Claude Code may load .mcp.json, which Octopush didn't read: it isn't valid JSON (number out of range at line 3 column 14), so its MCP servers aren't listed here",
+    ]);
+    expect(repoHooksApproval({ ...notice([], []), unread })).toBe("pending");
+  });
+
   it("lists skill shell commands as running when the skill loads, after the rest", () => {
     expect(
       repoHooksItems(notice(
