@@ -955,6 +955,45 @@ describe("PipelineSetup Claude Code version preflight", () => {
       expect(screen.queryByRole("button", { name: "Run with these" })).not.toBeInTheDocument();
     });
 
+    it("asks nothing about hooks and skill shell commands the user's own Claude Code settings turn off (#1822)", async () => {
+      repoHooksMock.mockResolvedValue(hooksNotice({
+        servers: [],
+        skillShells: [{ skill: "deploy", command: "git status --short" }],
+        offByUser: { hooks: true, skillShells: true },
+        acknowledged: false,
+        changedSinceAck: true,
+      }));
+      storeState.pipelines = [cliPipe("claude-sonnet-5-5")];
+      const onBegin = vi.fn();
+      renderLauncher(onBegin);
+      const note = await screen.findByTestId("launcher-repo-hooks");
+      expect(note).toHaveAttribute("data-approval", "none");
+      expect(screen.queryByRole("button", { name: "Run with these" })).not.toBeInTheDocument();
+      expect(screen.queryByTestId("launcher-repo-hooks-changed")).not.toBeInTheDocument();
+      const off = screen.getByTestId("launcher-repo-hooks-off");
+      expect(off).toHaveAttribute("data-tour", "direct-launcher-repo-hooks-off");
+      expect(off).toHaveTextContent("Off by your Claude Code settings: these hooks and skill shell commands won't run in this crew.");
+      expect(off).toHaveTextContent("PreToolUse Bash · ./scripts/guard.sh");
+      expect(off).toHaveTextContent("Runs as the skill loads · /deploy · git status --short");
+      expect(off.querySelector(".text-octo-warning")).toBeNull();
+      // Nothing to turn off that runs, so no switch for it.
+      await act(async () => {});
+      expect(screen.queryByTestId("launcher-skill-shell-off")).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: /Begin the run/i }));
+      expect(onBegin).toHaveBeenCalledTimes(1);
+    });
+
+    it("still asks about an MCP server beside hooks the user's settings turn off (#1822)", async () => {
+      repoHooksMock.mockResolvedValue(hooksNotice({ offByUser: { hooks: true, skillShells: false }, acknowledged: false, changedSinceAck: false }));
+      storeState.pipelines = [cliPipe("claude-sonnet-5-5")];
+      renderLauncher();
+      const note = await screen.findByTestId("launcher-repo-hooks");
+      expect(note).toHaveAttribute("data-approval", "pending");
+      expect(note).toHaveTextContent("This repo's own Claude Code config runs 1 MCP server.");
+      expect(screen.getByTestId("launcher-repo-hooks-off")).toHaveTextContent("Off by your Claude Code settings: these hooks won't run in this crew.");
+      expect(screen.getByRole("button", { name: "Run with these" })).toBeInTheDocument();
+    });
+
     it("offers nothing to approve when only files that won't load are found", async () => {
       repoHooksMock.mockResolvedValue(hooksNotice({ hooks: [], servers: [], wontLoad: [".claude/agents/huge.md"] }));
       storeState.pipelines = [cliPipe("claude-sonnet-5-5")];

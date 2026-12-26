@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
-  RUN_WITH_THESE_TITLE, repoHooksApprovedLine, repoHooksApproval, repoHooksIncompleteLine, repoHooksItems, repoHooksLine, repoHooksSkippedLine,
-  repoHooksUnreadableLine, repoHooksUnreadableReason, runWithTheseTitle, skippedOnRepoHooks,
+  RUN_WITH_THESE_TITLE, repoHooksApprovedLine, repoHooksApproval, repoHooksIncompleteLine, repoHooksItems, repoHooksLine, repoHooksOffItems,
+  repoHooksOffLine, repoHooksSkippedLine, repoHooksUnreadableLine, repoHooksUnreadableReason, runningSkillShells, runWithTheseTitle,
+  skippedOnRepoHooks,
 } from "./repoHooks";
 import type { RepoHooksNotice } from "./ipc";
 
@@ -227,5 +228,37 @@ describe("repoHooksItems", () => {
     ).toEqual([
       "Runs as the skill loads · /upstash-ratelimit-js · read from .agents/skills/upstash-ratelimit-js/SKILL.md · npx upstash",
     ]);
+  });
+});
+
+describe("what the user's own Claude Code settings turn off (#1822)", () => {
+  const hook = { event: "Stop", matcher: null, kind: "command" as const, runs: "./notify.sh" };
+  const shell = { skill: "deploy", command: "git status" };
+  const server = { name: "db", runs: "npx db" };
+
+  it("needs no approval for hooks that won't run, and lists them apart", () => {
+    const off = { ...notice([hook], [], [shell]), offByUser: { hooks: true, skillShells: true } };
+    expect(repoHooksApproval(off)).toBe("none");
+    expect(repoHooksLine(off, false)).toBe("");
+    expect(repoHooksItems(off)).toEqual([]);
+    expect(repoHooksOffLine(off)).toBe("Off by your Claude Code settings: these hooks and skill shell commands won't run in this crew.");
+    expect(repoHooksOffItems(off)).toEqual(["Stop · ./notify.sh", "Runs as the skill loads · /deploy · git status"]);
+    expect(runningSkillShells(off)).toEqual([]);
+  });
+
+  it("still asks for what does run", () => {
+    const hooksOff = { ...notice([hook], [server], [shell]), offByUser: { hooks: true, skillShells: false } };
+    expect(repoHooksApproval(hooksOff)).toBe("pending");
+    expect(repoHooksLine(hooksOff, false)).toBe("This repo's own Claude Code config runs 1 MCP server and 1 skill shell command.");
+    expect(repoHooksItems(hooksOff)).toEqual(["MCP db · npx db", "Runs as the skill loads · /deploy · git status"]);
+    expect(repoHooksOffLine(hooksOff)).toBe("Off by your Claude Code settings: these hooks won't run in this crew.");
+    expect(repoHooksApprovedLine({ ...hooksOff, acknowledged: true })).toBe("Runs 1 MCP server and 1 skill shell command you approved");
+    expect(runningSkillShells(hooksOff)).toEqual([shell]);
+  });
+
+  it("says nothing when nothing listed is off", () => {
+    expect(repoHooksOffLine(notice([hook], []))).toBe("");
+    expect(repoHooksOffLine({ ...notice([hook], []), offByUser: { hooks: false, skillShells: true } })).toBe("");
+    expect(repoHooksOffItems(notice([hook], []))).toEqual([]);
   });
 });

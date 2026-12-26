@@ -1,10 +1,32 @@
 import type { RepoHooksNotice } from "./ipc";
 
+/** What the user's own Claude Code settings turn off (#1822; nothing from an
+ *  older reader). */
+function offByUser(notice: RepoHooksNotice): { hooks: boolean; skillShells: boolean } {
+  return notice.offByUser ?? { hooks: false, skillShells: false };
+}
+
+/** The notice less what the user's own settings turn off: what runs, and
+ *  what "Run with these" approves. */
+function running(notice: RepoHooksNotice): RepoHooksNotice {
+  const off = offByUser(notice);
+  return {
+    ...notice,
+    hooks: off.hooks ? [] : notice.hooks,
+    skillShells: off.skillShells ? [] : notice.skillShells,
+  };
+}
+
+/** The notice's skill shell commands that run in a crew stage. */
+export function runningSkillShells(notice: RepoHooksNotice): RepoHooksNotice["skillShells"] {
+  return running(notice).skillShells;
+}
+
 /** The launcher's line naming what the repo's own Claude Code config runs,
  *  e.g. "This repo's own Claude Code config runs 2 hooks and 1 MCP server.";
  *  "" when all there is to say is `repoHooksIncompleteLine`. */
 export function repoHooksLine(notice: RepoHooksNotice, sandboxed: boolean): string {
-  const does = doesPhrase(notice);
+  const does = doesPhrase(running(notice));
   if (!does) {
     return notice.wontLoad.length > 0 ? `Some of this repo's own Claude Code files won't load in Claude CLI stages.` : "";
   }
@@ -57,7 +79,7 @@ function doesPhrase(notice: RepoHooksNotice): string {
 export type RepoHooksApproval = "none" | "pending" | "approved" | "changed";
 
 export function repoHooksApproval(notice: RepoHooksNotice): RepoHooksApproval {
-  if (!doesPhrase(notice)) return "none";
+  if (!doesPhrase(running(notice))) return "none";
   if (notice.acknowledged) return "approved";
   return notice.changedSinceAck ? "changed" : "pending";
 }
@@ -65,7 +87,7 @@ export function repoHooksApproval(notice: RepoHooksNotice): RepoHooksApproval {
 /** The one mute line of an approved notice: "Runs 2 hooks and 1 MCP server
  *  you approved", then what it may load that wasn't read. */
 export function repoHooksApprovedLine(notice: RepoHooksNotice): string {
-  const read = readPhrase(notice);
+  const read = readPhrase(running(notice));
   const line = [read ? `${read} you approved` : "", unreadPhrase(notice)].filter(Boolean).join(", and ");
   return `${line.charAt(0).toUpperCase()}${line.slice(1)}`;
 }
@@ -151,18 +173,54 @@ const COMMAND_SETTING_WORDS: Record<string, string> = {
  *  the command, #1899),
  *  "Gets the API key with · ./key.sh", "Claude Code may load
  *  .claude/skills/deploy, which Octopush didn't read: it is a link that
- *  leads outside this worktree". */
+ *  leads outside this worktree". What the user's own settings turn off is
+ *  listed by `repoHooksOffItems` instead. */
 export function repoHooksItems(notice: RepoHooksNotice): string[] {
-  return [
-    ...notice.hooks.map((h) => `${h.event}${h.matcher ? ` ${h.matcher}` : ""} · ${h.runs}`),
+  const on = running(notice);
+  return oneLine([
+    ...hookRows(on),
     ...notice.servers.map((s) => `MCP ${s.name} · ${s.runs}`),
-    ...notice.skillShells.map(
-      (s) => `Runs as the skill loads · /${s.skill}${s.from ? ` · read from ${s.from}` : ""} · ${s.command}`,
-    ),
+    ...skillShellRows(on),
     ...commandSettings(notice).map((s) => `${COMMAND_SETTING_WORDS[s.key] ?? s.key} · ${s.runs}`),
     ...(notice.unread ?? []).map((u) => `Claude Code may load ${u.path}, which Octopush didn't read: it ${u.why}`),
-  ].map((row) => row.split("\n").join("; "));
+  ]);
 }
+
+function hookRows(notice: RepoHooksNotice): string[] {
+  return notice.hooks.map((h) => `${h.event}${h.matcher ? ` ${h.matcher}` : ""} · ${h.runs}`);
+}
+
+function skillShellRows(notice: RepoHooksNotice): string[] {
+  return notice.skillShells.map(
+    (s) => `Runs as the skill loads · /${s.skill}${s.from ? ` · read from ${s.from}` : ""} · ${s.command}`,
+  );
+}
+
+function oneLine(rows: string[]): string[] {
+  return rows.map((row) => row.split("\n").join("; "));
+}
+
+/** The line over what the user's own Claude Code settings turn off (#1822),
+ *  e.g. "Off by your Claude Code settings: these hooks won't run in this
+ *  crew."; "" when nothing listed is off. */
+export function repoHooksOffLine(notice: RepoHooksNotice): string {
+  const off = offByUser(notice);
+  const what = [
+    off.hooks && notice.hooks.length > 0 ? "hooks" : "",
+    off.skillShells && notice.skillShells.length > 0 ? "skill shell commands" : "",
+  ].filter(Boolean);
+  return what.length > 0 ? `Off by your Claude Code settings: these ${what.join(" and ")} won't run in this crew.` : "";
+}
+
+/** Its rows, as `repoHooksItems` writes them. */
+export function repoHooksOffItems(notice: RepoHooksNotice): string[] {
+  const off = offByUser(notice);
+  return oneLine([...(off.hooks ? hookRows(notice) : []), ...(off.skillShells ? skillShellRows(notice) : [])]);
+}
+
+/** The tooltip of that line. */
+export const REPO_HOOKS_OFF_TITLE =
+  "disableAllHooks or disableSkillShellExecution in your user settings (~/.claude/settings.json) turns them off, and Claude Code 2.1.353 and newer let that win over this repo's .claude/settings.json. A .claude/settings.local.json in the worktree still wins over it.";
 
 /** The heading over the files Claude Code won't load (`notice.wontLoad`),
  *  each listed by its path under it. */

@@ -18,8 +18,9 @@
 //!   times out blocks the call), which needs Claude Code [`CLAUDE_FLOOR`] or
 //!   later: an older CLI doesn't run the stage. The same settings keep hooks
 //!   on (`disableAllHooks: false`, which outranks the user's and the
-//!   project's files) and turn skill shell commands off, which run without a
-//!   tool call.
+//!   project's files, the user's too since Claude Code 2.1.353 let it win
+//!   over the project's: `claude_code_contract`, #1822) and turn skill shell
+//!   commands off, which run without a tool call.
 //! - **Deny rules** ([`DENY_RULES`], added to `--disallowedTools`): the
 //!   ship verbs refused in every case, and `WebFetch`, as a first layer that
 //!   holds even where a hook doesn't run.

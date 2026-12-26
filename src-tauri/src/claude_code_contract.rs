@@ -17,6 +17,7 @@
 //! | `Total cost:` PTY tail | `token_engine::scan_pty_output` (via `agent_adapter`) |
 //! | `SKILL.md` / `.claude/agents/*.md` frontmatter (incl. `effort:`, and the 64 KB a project's may be) | `skills`, `skills::agents`, `repo_hooks::read` |
 //! | skill shell commands (`` !`…` ``, ```` ```! ````) and `disableSkillShellExecution` | `repo_hooks::parse_skill_shell`, `cli_runner::disable_skill_shell` |
+//! | the user's `disableAllHooks` / `disableSkillShellExecution` over a project's (2.1.353), and the ship-nothing guard's `disableAllHooks: false` over the user's | `repo_hooks::UserClaude`, `ship_guard::guard_settings` |
 //! | `worktree.baseRef` in a stage's `--settings` (subagent worktrees) | `cli_runner::CLAUDE_STAGE_SETTINGS`, `cli_runner::CLAUDE_SANDBOXED_STAGE_SETTINGS` |
 //! | `claude mcp add octopush …` argv | `mcp_setup` |
 //! | `Notification` / `Stop` / `StopFailure` / `Interrupt` hook stdin payloads | `agent_adapter::parse_hook_event`, `claude_hooks::record_hook` |
@@ -5076,6 +5077,53 @@ fn pre_tool_use_guard_matches_its_fixtures() {
     let settings: Value = serde_json::from_str(&args[at + 1]).expect("--settings is JSON");
     assert_eq!(settings, rec.json("hooks/stage-settings.json"), "[{}]", rec.label("hooks/stage-settings.json"));
     assert_eq!(settings["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"], "block");
+}
+
+/// Claude Code 2.1.353 lets the user's `disableAllHooks` win over a
+/// project's `.claude/settings.json` (#1822). The ship-nothing guard's
+/// `--settings` sets `disableAllHooks: false`, which must still win over the
+/// user's `true`: the guard's hook answers a stage's MCP call. Synthetic (see
+/// the 2.1.353 README) until a stage like it is recorded; if a recording
+/// shows the call going through, ship-nothing stages must refuse to start
+/// under such user settings, as they do under managed ones.
+#[test]
+fn ship_nothing_guard_runs_over_the_users_disable_all_hooks_on_2_1_353() {
+    let rec = synthesized("2.1.353");
+    let user_rel = "settings/user-settings-hooks-off.json";
+    let user = rec.json(user_rel);
+    assert!(crate::agent_adapter::user_hooks_disabled(Some(&user)), "[{}]", rec.label(user_rel));
+    // The stage: Octopush's own `--settings`, which turns hooks back on.
+    let mut args = build_cli_args("claude-sonnet-5-5", "sys", 10, false);
+    let command = crate::ship_guard::hook_command(Path::new("/Applications/Octopush.app/Contents/MacOS/octopush-mcp"));
+    assert!(crate::ship_guard::guard_args(&command, &mut args));
+    let at = args.iter().position(|a| a == "--settings").expect("--settings");
+    let settings: Value = serde_json::from_str(&args[at + 1]).expect("--settings is JSON");
+    assert_eq!(settings["disableAllHooks"], false);
+    // Its stream: the guard's own refusal is what the MCP call got.
+    let rel = "stream-json/ship-nothing-user-hooks-off.jsonl";
+    let events = rec.jsonl(rel);
+    assert_eq!(events[0]["claude_code_version"], "2.1.353", "[{}]", rec.label(rel));
+    let call = events
+        .iter()
+        .flat_map(|e| e["message"]["content"].as_array().cloned().unwrap_or_default())
+        .find(|c| c["type"] == "tool_use" && c["name"].as_str().is_some_and(|n| n.starts_with("mcp__")))
+        .unwrap_or_else(|| panic!("[{}] no MCP call", rec.label(rel)));
+    let answer = events
+        .iter()
+        .flat_map(|e| e["message"]["content"].as_array().cloned().unwrap_or_default())
+        .find(|c| c["type"] == "tool_result" && c["tool_use_id"] == call["id"])
+        .unwrap_or_else(|| panic!("[{}] the MCP call has no result", rec.label(rel)));
+    let payload = serde_json::json!({ "hook_event_name": "PreToolUse", "tool_name": call["name"], "tool_input": call["input"] });
+    let reply: Value = serde_json::from_str(&crate::ship_guard::reply_for(&payload.to_string()).expect("refused")).unwrap();
+    assert_eq!(answer["content"], reply["hookSpecificOutput"]["permissionDecisionReason"], "[{}] the guard didn't answer", rec.label(rel));
+    assert_eq!(answer["is_error"], true);
+    // So in such a stage the repo's hooks run too: they still need approval.
+    let dir = tempfile::tempdir().unwrap();
+    let user_file = dir.path().join("settings.json");
+    std::fs::write(&user_file, user.to_string()).unwrap();
+    let claude = crate::repo_hooks::UserClaude { version: Some("2.1.353".into()), settings: Some(user_file) };
+    assert_eq!(claude.turns_off(None, true), crate::repo_hooks::UserTurnsOff::default());
+    assert_eq!(claude.turns_off(None, false), crate::repo_hooks::UserTurnsOff { hooks: true, skill_shells: true });
 }
 
 // ─── Subagent worktrees: `worktree.baseRef` (#1668) ──────────────────────

@@ -10936,9 +10936,36 @@ pub fn repo_hooks_notice_for(
 pub async fn repo_hooks_notice(state: State<'_, AppState>, workspace_path: String) -> AppResult<Option<RepoHooksNotice>> {
     let read = crate::repo_hooks::read_within(workspace_path.clone().into(), crate::repo_hooks::READ_BOUND);
     let Some(hooks) = read.await else { return Ok(None) };
-    let db = state.db.lock();
-    let project_id = db.project_id_for_worktree(&workspace_path)?;
-    repo_hooks_notice_for(&db, hooks, project_id).map(Some)
+    let user = tokio::task::spawn_blocking(crate::repo_hooks::UserClaude::of_this_mac).await.unwrap_or_default();
+    launcher_repo_hooks_notice(&state.db.lock(), hooks, &workspace_path, &user).map(Some)
+}
+
+/// [`RepoHooksNotice`] of `hooks`, read in the worktree at
+/// `workspace_path`, with what `user`'s own Claude Code settings turn off
+/// in a crew stage there (#1822). Reads two small settings files.
+pub fn launcher_repo_hooks_notice(
+    db: &crate::db::Db,
+    hooks: crate::repo_hooks::RepoHooks,
+    workspace_path: &str,
+    user: &crate::repo_hooks::UserClaude,
+) -> AppResult<RepoHooksNotice> {
+    let off_by_user = user.turns_off(Some(std::path::Path::new(workspace_path)), checkout_ships_nothing(db, workspace_path)?);
+    let project_id = db.project_id_for_worktree(workspace_path)?;
+    repo_hooks_notice_for(db, crate::repo_hooks::RepoHooks { off_by_user, ..hooks }, project_id)
+}
+
+/// Whether the workspace whose worktree is `path` is in a mission that ships
+/// nothing, whose guard turns hooks back on; a mission that can't be read
+/// counts as one. False for a path no workspace has.
+fn checkout_ships_nothing(db: &crate::db::Db, path: &str) -> AppResult<bool> {
+    Ok(match db.workspace_by_path(path)? {
+        Some((id, _)) => workspace_ships_nothing(db, &id),
+        None => false,
+    })
+}
+
+fn workspace_ships_nothing(db: &crate::db::Db, workspace_id: &str) -> bool {
+    crate::permissions::mission_ships_nothing(&db.active_mission_for_workspace(workspace_id))
 }
 
 /// "Run with these" (#1596): approve the version `hash` of the repo hooks of
@@ -10976,6 +11003,9 @@ pub struct RepoHooksTarget {
     /// on, while it still isn't approved: shown instead of the preview, so
     /// "Run with these" approves exactly what the fire saw (#1620).
     pub skipped_on: Option<crate::repo_hooks::RepoHooks>,
+    /// Its crew's mission ships nothing, so the user's own settings turn no
+    /// hook off there (#1822).
+    pub ships_nothing: bool,
 }
 
 /// What [`unapproved_repo_hooks`] reads: the checkouts of the projects of
@@ -10998,16 +11028,18 @@ pub fn repo_hooks_targets(db: &crate::db::Db, project_ids: Option<Vec<String>>) 
             }
         }
     }
-    let mut out: Vec<RepoHooksTarget> = projects
-        .into_iter()
-        .map(|(project_id, project_name, path)| RepoHooksTarget {
+    let mut out: Vec<RepoHooksTarget> = Vec::new();
+    for (project_id, project_name, path) in projects {
+        let ships_nothing = checkout_ships_nothing(db, &path)?;
+        out.push(RepoHooksTarget {
             project_id,
             project_name,
             source: crate::routines::HooksSource::Checkout(path),
             routine_id: None,
             skipped_on: None,
-        })
-        .collect();
+            ships_nothing,
+        });
+    }
     for r in db.list_routines()? {
         if project_ids.as_ref().is_some_and(|ids| !ids.contains(&r.project_id)) {
             continue;
@@ -11019,7 +11051,9 @@ pub fn repo_hooks_targets(db: &crate::db::Db, project_ids: Option<Vec<String>>) 
             Some(hooks) if !db.repo_hooks_ack(&r.project_id, &hooks.hash)?.acknowledged => Some(hooks),
             _ => None,
         };
-        out.push(RepoHooksTarget { project_id: p.id, project_name: p.name, source, routine_id: Some(r.id), skipped_on });
+        let ships_nothing = r.workspace_mode != "fresh"
+            && r.fixed_workspace_id.as_deref().is_some_and(|id| workspace_ships_nothing(db, id));
+        out.push(RepoHooksTarget { project_id: p.id, project_name: p.name, source, routine_id: Some(r.id), skipped_on, ships_nothing });
     }
     Ok(out)
 }
@@ -11029,8 +11063,13 @@ pub fn repo_hooks_targets(db: &crate::db::Db, project_ids: Option<Vec<String>>) 
 /// its fire does (`HooksSource::read`, failing closed), or the Routine's
 /// recorded skip instead. The sources are read side by side, each within a
 /// bound (`repo_hooks::read_each`), so one repository's config can't keep
-/// the others' from showing.
-pub async fn read_repo_hooks_targets(targets: Vec<RepoHooksTarget>) -> Vec<(RepoHooksTarget, crate::repo_hooks::HooksRead)> {
+/// the others' from showing. What is read carries what `user`'s own Claude
+/// Code settings turn off where the target runs (#1822); a recorded skip
+/// keeps what its fire saw.
+pub async fn read_repo_hooks_targets(
+    targets: Vec<RepoHooksTarget>,
+    user: &crate::repo_hooks::UserClaude,
+) -> Vec<(RepoHooksTarget, crate::repo_hooks::HooksRead)> {
     use crate::routines::HooksSource;
     let key = |t: &RepoHooksTarget| (t.source.clone(), t.routine_id.is_some());
     let mut sources: Vec<(HooksSource, bool)> = Vec::new();
@@ -11052,7 +11091,15 @@ pub async fn read_repo_hooks_targets(targets: Vec<RepoHooksTarget>) -> Vec<(Repo
         .map(|t| {
             let hooks = match &t.skipped_on {
                 Some(hooks) => Ok(Some(hooks.clone())),
-                None => sources.iter().position(|s| *s == key(&t)).map_or(Ok(None), |at| read[at].clone()),
+                None => {
+                    let hooks = sources.iter().position(|s| *s == key(&t)).map_or(Ok(None), |at| read[at].clone());
+                    let checkout = match &t.source {
+                        HooksSource::Checkout(path) => Some(std::path::Path::new(path)),
+                        HooksSource::Commit { .. } => None,
+                    };
+                    let off_by_user = user.turns_off(checkout, t.ships_nothing);
+                    hooks.map(|hooks| hooks.map(|h| crate::repo_hooks::RepoHooks { off_by_user, ..h }))
+                }
             };
             (t, hooks)
         })
@@ -11120,7 +11167,8 @@ pub async fn unapproved_repo_hooks(
     project_ids: Option<Vec<String>>,
 ) -> AppResult<RepoHooksReview> {
     let targets = repo_hooks_targets(&state.db.lock(), project_ids)?;
-    let read = read_repo_hooks_targets(targets).await;
+    let user = tokio::task::spawn_blocking(crate::repo_hooks::UserClaude::of_this_mac).await.unwrap_or_default();
+    let read = read_repo_hooks_targets(targets, &user).await;
     unapproved_repo_hooks_rows(&state.db.lock(), read)
 }
 

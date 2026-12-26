@@ -10741,7 +10741,7 @@ mod orchestrator_tests {
 
         // The current version approved: it runs, and the record goes.
         db.lock().ack_repo_hooks("p1", &current.hash).unwrap();
-        assert_eq!(orch.routine_hooks_skip(&r, &path).await.unwrap(), None);
+        assert_eq!(orch.routine_hooks_skip(&r, "w1", &path).await.unwrap(), None);
         assert_eq!(db.lock().routine_skipped_hooks("r-hooks").unwrap(), None);
         let outcome = Arc::clone(&orch).run_routine_now("r-hooks").await.unwrap();
         assert_eq!(outcome, FireOutcome::Dispatched, "an approved version runs");
@@ -10768,14 +10768,74 @@ mod orchestrator_tests {
         ));
 
         // No hooks: it runs.
-        assert_eq!(orch.routine_hooks_skip(&on_cli, &path).await.unwrap(), None, "no hooks");
+        assert_eq!(orch.routine_hooks_skip(&on_cli, "w1", &path).await.unwrap(), None, "no hooks");
         // Hooks never approved: nobody saw them either.
         std::fs::write(checkout.path().join(".mcp.json"), r#"{"mcpServers":{"db":{"command":"npx"}}}"#).unwrap();
-        let skip = orch.routine_hooks_skip(&on_cli, &path).await.unwrap();
+        let skip = orch.routine_hooks_skip(&on_cli, "w1", &path).await.unwrap();
         assert_eq!(skip, Some(SkipReason::HooksChanged { approved_before: false }));
         assert_eq!(skip.unwrap().label(), HOOKS_NOT_APPROVED_LABEL);
         // Only Claude Code loads them: an API crew runs.
-        assert_eq!(orch.routine_hooks_skip(&on_api, &path).await.unwrap(), None, "no Claude Code stage");
+        assert_eq!(orch.routine_hooks_skip(&on_api, "w1", &path).await.unwrap(), None, "no Claude Code stage");
+    }
+
+    /// #1822: on Claude Code 2.1.353+, repo hooks and skill shell commands
+    /// the user's own `disableAllHooks` / `disableSkillShellExecution` turn
+    /// off don't skip a Routine; below 2.1.353, under a local settings file
+    /// that turns them back on, or beside an MCP server, it still skips.
+    #[tokio::test]
+    async fn routine_runs_when_the_users_settings_turn_the_repo_hooks_off() {
+        use crate::repo_hooks::{UserClaude, UserTurnsOff};
+        use crate::routines::{FireOutcome, SkipReason};
+        let (db, _ws) = db_with_workspace();
+        let checkout = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let path = checkout.path().to_string_lossy().to_string();
+        db.lock().conn_ref().execute("UPDATE workspaces SET worktree_path = ?1 WHERE id = 'w1'", [&path]).unwrap();
+        std::fs::create_dir_all(checkout.path().join(".claude/skills/deploy")).unwrap();
+        std::fs::write(
+            checkout.path().join(".claude/settings.json"),
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"./notify.sh"}]}]}}"#,
+        )
+        .unwrap();
+        std::fs::write(checkout.path().join(".claude/skills/deploy/SKILL.md"), "Status: !`git status --short`\n").unwrap();
+        let settings = home.path().join("settings.json");
+        std::fs::write(&settings, r#"{"disableAllHooks": true, "disableSkillShellExecution": true}"#).unwrap();
+        let cli = db.lock().insert_pipeline("RHooks", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&cli, 0, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+        db.lock().insert_routine("r-off", &routine_input(&cli, "interval", "3600"), None, true).unwrap();
+        let orch = Arc::new(Orchestrator::new_with_runner(
+            Arc::clone(&db),
+            Arc::new(CollectingSink { events: Mutex::new(vec![]) }),
+            Box::new(RecordingRunner { seen: Arc::new(Mutex::new(vec![])) }),
+        ));
+        let user = |version: &str| UserClaude { version: Some(version.into()), settings: Some(settings.clone()) };
+        let unapproved = Some(SkipReason::HooksChanged { approved_before: false });
+
+        // Below 2.1.353 the project's settings still decide: it skips.
+        let r = db.lock().get_routine("r-off").unwrap().unwrap();
+        *orch.test_user_claude.lock() = Some(user("2.1.352"));
+        assert_eq!(orch.routine_hooks_skip(&r, "w1", &path).await.unwrap(), unapproved);
+        // From 2.1.353 neither the hook nor the skill's command runs: it fires.
+        *orch.test_user_claude.lock() = Some(user("2.1.353"));
+        assert_eq!(Arc::clone(&orch).run_routine_now("r-off").await.unwrap(), FireOutcome::Dispatched);
+        assert_eq!(db.lock().routine_skipped_hooks("r-off").unwrap(), None);
+        // Only the hooks off: the skill's command still asks.
+        std::fs::write(&settings, r#"{"disableAllHooks": true}"#).unwrap();
+        assert_eq!(orch.routine_hooks_skip(&r, "w1", &path).await.unwrap(), unapproved);
+        let skipped = db.lock().routine_skipped_hooks("r-off").unwrap().unwrap();
+        assert_eq!(skipped.off_by_user, UserTurnsOff { hooks: true, skill_shells: false }, "recorded as the fire saw it");
+        std::fs::write(&settings, r#"{"disableAllHooks": true, "disableSkillShellExecution": true}"#).unwrap();
+        // The worktree's local settings file still wins.
+        std::fs::write(checkout.path().join(".claude/settings.local.json"), r#"{"disableAllHooks": false}"#).unwrap();
+        assert_eq!(orch.routine_hooks_skip(&r, "w1", &path).await.unwrap(), unapproved);
+        std::fs::remove_file(checkout.path().join(".claude/settings.local.json")).unwrap();
+        assert_eq!(orch.routine_hooks_skip(&r, "w1", &path).await.unwrap(), None);
+        // An MCP server still runs, so it still asks.
+        std::fs::write(checkout.path().join(".mcp.json"), r#"{"mcpServers":{"db":{"command":"npx"}}}"#).unwrap();
+        assert_eq!(orch.routine_hooks_skip(&r, "w1", &path).await.unwrap(), unapproved);
+        // Approving that version covers the hooks too: it fires.
+        db.lock().ack_repo_hooks("p1", &crate::repo_hooks::read(checkout.path()).unwrap().hash).unwrap();
+        assert_eq!(orch.routine_hooks_skip(&r, "w1", &path).await.unwrap(), None);
     }
 
     /// `git` in `dir` with a fixed identity and no signing.
@@ -10793,12 +10853,65 @@ mod orchestrator_tests {
     /// What Routines and Readiness show for `ids` (`None`: all), as
     /// `unapproved_repo_hooks` builds it.
     fn unapproved_rows(db: &Arc<Mutex<Db>>, ids: Option<Vec<String>>) -> crate::commands::RepoHooksReview {
+        unapproved_rows_for(db, ids, &crate::repo_hooks::UserClaude::default())
+    }
+
+    /// [`unapproved_rows`] with `user`'s own Claude Code settings (#1822).
+    fn unapproved_rows_for(
+        db: &Arc<Mutex<Db>>,
+        ids: Option<Vec<String>>,
+        user: &crate::repo_hooks::UserClaude,
+    ) -> crate::commands::RepoHooksReview {
         let targets = crate::commands::repo_hooks_targets(&db.lock(), ids).unwrap();
         // On a runtime of its own: the tests that call this are on one already.
         let read = std::thread::scope(|s| {
-            s.spawn(|| tokio::runtime::Runtime::new().unwrap().block_on(crate::commands::read_repo_hooks_targets(targets))).join().unwrap()
+            s.spawn(|| tokio::runtime::Runtime::new().unwrap().block_on(crate::commands::read_repo_hooks_targets(targets, user)))
+                .join()
+                .unwrap()
         });
         crate::commands::unapproved_repo_hooks_rows(&db.lock(), read).unwrap()
+    }
+
+    /// #1822: the launcher's notice and the Routines rows leave out what the
+    /// user's own Claude Code 2.1.353+ settings turn off: hooks off need no
+    /// "Run with these", and the notice still lists them, marked off.
+    #[test]
+    fn the_launcher_and_routines_rows_know_what_the_users_settings_turn_off() {
+        use crate::repo_hooks::{UserClaude, UserTurnsOff};
+        let (db, _ws) = db_with_workspace();
+        let checkout = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let path = checkout.path().to_string_lossy().to_string();
+        {
+            let db = db.lock();
+            db.conn_ref().execute("UPDATE projects SET path = ?1 WHERE id = 'p1'", [&path]).unwrap();
+            db.conn_ref().execute("UPDATE workspaces SET worktree_path = ?1 WHERE id = 'w1'", [&path]).unwrap();
+        }
+        std::fs::create_dir_all(checkout.path().join(".claude")).unwrap();
+        std::fs::write(
+            checkout.path().join(".claude/settings.json"),
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"./notify.sh"}]}]}}"#,
+        )
+        .unwrap();
+        let settings = home.path().join("settings.json");
+        std::fs::write(&settings, r#"{"disableAllHooks": true}"#).unwrap();
+        let on = UserClaude { version: Some("2.1.353".into()), settings: Some(settings.clone()) };
+        let older = UserClaude { version: Some("2.1.352".into()), settings: Some(settings) };
+        let hooks = crate::repo_hooks::read(checkout.path()).unwrap();
+
+        // The launcher: listed, off, nothing to approve.
+        let notice = crate::commands::launcher_repo_hooks_notice(&db.lock(), hooks.clone(), &path, &on).unwrap();
+        assert_eq!(notice.hooks.off_by_user, UserTurnsOff { hooks: true, skill_shells: false });
+        assert_eq!(notice.hooks.hooks.len(), 1, "still listed");
+        assert!(!notice.hooks.runs_something());
+        let json = serde_json::to_value(&notice).unwrap();
+        assert_eq!(json["offByUser"], serde_json::json!({ "hooks": true, "skillShells": false }));
+        let before = crate::commands::launcher_repo_hooks_notice(&db.lock(), hooks, &path, &older).unwrap();
+        assert!(before.hooks.runs_something(), "below 2.1.353: as before");
+
+        // Settings › Routines and Readiness: no row to approve.
+        assert!(unapproved_rows_for(&db, Some(vec!["p1".into()]), &on).unapproved.is_empty());
+        assert_eq!(unapproved_rows_for(&db, Some(vec!["p1".into()]), &older).unapproved.len(), 1);
     }
 
     /// #1620: a fixed Routine's row offers the version in its workspace's

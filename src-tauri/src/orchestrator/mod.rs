@@ -461,6 +461,10 @@ pub struct Orchestrator {
     /// Drive tests: press Stop while the stand-in proof is taken.
     #[cfg(test)]
     test_stop_while_proving: std::sync::atomic::AtomicBool,
+    /// Routine tests: the user's own Claude Code a fire reads (#1822), in
+    /// place of this Mac's. Unset: none, so nothing is off.
+    #[cfg(test)]
+    pub(crate) test_user_claude: Mutex<Option<crate::repo_hooks::UserClaude>>,
 }
 
 impl Orchestrator {
@@ -499,6 +503,8 @@ impl Orchestrator {
             test_boundary_proof: Mutex::new(None),
             #[cfg(test)]
             test_stop_while_proving: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            test_user_claude: Mutex::new(None),
         }
     }
 
@@ -555,6 +561,8 @@ impl Orchestrator {
             test_boundary_proof: Mutex::new(None),
             #[cfg(test)]
             test_stop_while_proving: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            test_user_claude: Mutex::new(None),
         }
     }
 

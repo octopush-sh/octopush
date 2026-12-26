@@ -177,15 +177,21 @@ pub struct RepoHooks {
     /// (`skills::CLI_FRONTMATTER_MAX_BYTES`). They run nothing, so the hash
     /// leaves them out.
     pub wont_load: Vec<String>,
+    /// What the user's own Claude Code settings turn off of the above in a
+    /// crew stage ([`UserClaude::turns_off`], #1822). Not read from the
+    /// repository, so not hashed: approving covers what is off too.
+    #[serde(default)]
+    pub off_by_user: UserTurnsOff,
 }
 
 impl RepoHooks {
     /// Whether it runs anything, or may in a file that wasn't read: what
-    /// "Run with these" approves (#1596).
+    /// "Run with these" approves (#1596). Hooks and skill shell commands the
+    /// user's own settings turn off ([`Self::off_by_user`]) don't count.
     pub fn runs_something(&self) -> bool {
-        !self.hooks.is_empty()
+        (!self.hooks.is_empty() && !self.off_by_user.hooks)
             || !self.servers.is_empty()
-            || !self.skill_shells.is_empty()
+            || (!self.skill_shells.is_empty() && !self.off_by_user.skill_shells)
             || !self.command_settings.is_empty()
             || !self.unread.is_empty()
     }
@@ -508,7 +514,85 @@ fn assemble(own: &Own, walked: Walked) -> Option<RepoHooks> {
     let canonical = canonical_json(&covered);
     let hash: String = Sha256::digest(canonical.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
     let unread = unread.into_iter().map(|u| RepoUnread { path: u.path, why: u.why }).collect();
-    Some(RepoHooks { hooks, servers, command_settings, skill_shells, unread, incomplete, hash, wont_load }.into_shown())
+    let off_by_user = UserTurnsOff::default();
+    Some(RepoHooks { hooks, servers, command_settings, skill_shells, unread, incomplete, hash, wont_load, off_by_user }.into_shown())
+}
+
+// ─── What the user's own Claude Code settings turn off (#1822) ─────────
+//
+// Claude Code 2.1.353: `disableAllHooks` and `disableSkillShellExecution` in
+// the user's settings win over a project's `.claude/settings.json`, but not
+// over `.claude/settings.local.json`. The repo's hooks (and status line) or
+// skill shell commands then don't run in a crew stage, so they need no
+// approval. A stage of a mission that ships nothing is the exception: its
+// guard's `--settings` turns hooks back on (`ship_guard::guard_settings`).
+
+/// The first Claude Code whose user settings outrank a project's for those
+/// two switches.
+pub const USER_SWITCHES_OUTRANK_PROJECT: &str = "2.1.353";
+
+/// What the user's own Claude Code settings turn off of a repo's config.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UserTurnsOff {
+    /// `disableAllHooks`: the hooks and the status line.
+    pub hooks: bool,
+    /// `disableSkillShellExecution`: the skill and command shell commands.
+    pub skill_shells: bool,
+}
+
+/// [`UserTurnsOff`] for the Claude Code `version` (`None`: unknown, nothing
+/// is off), the user's settings document `user` and the worktree's
+/// `.claude/settings.local.json` document `local`, which wins when it sets
+/// the switch to anything but `true`. Pure.
+pub fn user_turns_off(version: Option<&str>, user: Option<&Value>, local: Option<&Value>) -> UserTurnsOff {
+    let outranks = version.is_some_and(|v| crate::agent_adapter::version_at_least(v, USER_SWITCHES_OUTRANK_PROJECT));
+    let on = Value::Bool(true);
+    let off = |key: &str| {
+        outranks && user.and_then(|s| s.get(key)) == Some(&on) && local.and_then(|s| s.get(key)).is_none_or(|v| *v == on)
+    };
+    UserTurnsOff { hooks: off("disableAllHooks"), skill_shells: off("disableSkillShellExecution") }
+}
+
+/// A JSON settings file, or `None` when it is missing, too big or doesn't
+/// parse. Read-only.
+fn settings_doc(path: &Path) -> Option<Value> {
+    let text = read_small(path);
+    serde_json::from_str(strip_bom(&text)).ok()
+}
+
+/// The user's own Claude Code: its version and its user settings file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UserClaude {
+    pub version: Option<String>,
+    pub settings: Option<PathBuf>,
+}
+
+impl UserClaude {
+    /// This Mac's: the probed version and `settings.json` in
+    /// `CLAUDE_CONFIG_DIR` or `~/.claude`. Blocking (the probe, and the login
+    /// shell's `CLAUDE_CONFIG_DIR`).
+    pub fn of_this_mac() -> Self {
+        let home = dirs::home_dir();
+        let raw = crate::orchestrator::cli_runner::stage_env_value("CLAUDE_CONFIG_DIR");
+        UserClaude {
+            version: crate::agent_adapter::claude_cli_version().version,
+            settings: crate::agent_adapter::claude_user_settings_path(raw.as_deref(), home.as_deref()),
+        }
+    }
+
+    /// What it turns off of the repo config of a crew stage in `worktree`
+    /// (`None`: no checkout yet, as for a fresh Routine's preview, so no
+    /// local settings file). Nothing in a mission that ships nothing.
+    /// Read-only.
+    pub fn turns_off(&self, worktree: Option<&Path>, ships_nothing: bool) -> UserTurnsOff {
+        if ships_nothing {
+            return UserTurnsOff::default();
+        }
+        let user = self.settings.as_deref().and_then(settings_doc);
+        let local = worktree.and_then(|w| settings_doc(&w.join(crate::agent_adapter::LOCAL_SETTINGS_FILE)));
+        user_turns_off(self.version.as_deref(), user.as_ref(), local.as_ref())
+    }
 }
 
 fn read_small(path: &Path) -> String {
@@ -1538,6 +1622,64 @@ mod tests {
         "empty": { "type": "stdio" }
       }
     }"#;
+
+    /// #1822: the user's own switches turn the repo's hooks or skill shell
+    /// commands off from Claude Code 2.1.353, unless the local settings file
+    /// sets them otherwise.
+    #[test]
+    fn user_switches_turn_off_from_2_1_353() {
+        let user = serde_json::json!({ "disableAllHooks": true, "disableSkillShellExecution": true });
+        let both = UserTurnsOff { hooks: true, skill_shells: true };
+        assert_eq!(user_turns_off(Some("2.1.353"), Some(&user), None), both);
+        assert_eq!(user_turns_off(Some("2.1.360"), Some(&user), None), both);
+        assert_eq!(user_turns_off(Some("2.1.352"), Some(&user), None), UserTurnsOff::default(), "below 2.1.353: as before");
+        assert_eq!(user_turns_off(None, Some(&user), None), UserTurnsOff::default(), "an unknown version: as before");
+        assert_eq!(user_turns_off(Some("2.1.353"), None, None), UserTurnsOff::default(), "no user settings");
+        let only_hooks = serde_json::json!({ "disableAllHooks": true, "disableSkillShellExecution": "true" });
+        assert_eq!(user_turns_off(Some("2.1.353"), Some(&only_hooks), None), UserTurnsOff { hooks: true, skill_shells: false });
+        // The local settings file still wins.
+        let local = serde_json::json!({ "disableAllHooks": false });
+        assert_eq!(user_turns_off(Some("2.1.353"), Some(&user), Some(&local)), UserTurnsOff { hooks: false, skill_shells: true });
+        let local = serde_json::json!({ "disableAllHooks": true, "disableSkillShellExecution": null });
+        assert_eq!(user_turns_off(Some("2.1.353"), Some(&user), Some(&local)), UserTurnsOff { hooks: true, skill_shells: false });
+    }
+
+    #[test]
+    fn hooks_the_user_turns_off_need_no_approval() {
+        let hooks = from_texts(SETTINGS, "").unwrap();
+        assert!(hooks.runs_something());
+        let off = RepoHooks { off_by_user: UserTurnsOff { hooks: true, skill_shells: false }, ..hooks.clone() };
+        assert!(!off.runs_something(), "only hooks, all off");
+        assert_eq!(off.hash, hooks.hash, "what is off is still hashed");
+        let with_server = RepoHooks { off_by_user: off.off_by_user, ..from_texts(SETTINGS, MCP).unwrap() };
+        assert!(with_server.runs_something(), "a server still runs");
+        let skill = "Status: !`git status --short`\n";
+        let shells = from_sources("", "", &[("deploy".into(), skill.into())]).unwrap();
+        assert!(!RepoHooks { off_by_user: UserTurnsOff { hooks: false, skill_shells: true }, ..shells.clone() }.runs_something());
+        assert!(RepoHooks { off_by_user: UserTurnsOff { hooks: true, skill_shells: false }, ..shells }.runs_something());
+    }
+
+    #[test]
+    fn user_claude_reads_its_settings_and_the_local_file() {
+        let home = tempfile::tempdir().unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        let settings = home.path().join("settings.json");
+        std::fs::write(&settings, "\u{feff}{\"disableAllHooks\": true}").unwrap();
+        let user = UserClaude { version: Some("2.1.353".into()), settings: Some(settings.clone()) };
+        let hooks_off = UserTurnsOff { hooks: true, skill_shells: false };
+        assert_eq!(user.turns_off(Some(worktree.path()), false), hooks_off);
+        assert_eq!(user.turns_off(None, false), hooks_off, "no checkout yet");
+        assert_eq!(user.turns_off(Some(worktree.path()), true), UserTurnsOff::default(), "the guard turns hooks back on");
+        std::fs::create_dir_all(worktree.path().join(".claude")).unwrap();
+        std::fs::write(worktree.path().join(".claude/settings.local.json"), r#"{"disableAllHooks": false}"#).unwrap();
+        assert_eq!(user.turns_off(Some(worktree.path()), false), UserTurnsOff::default(), "the local file wins");
+        let older = UserClaude { version: Some("2.1.352".into()), ..user.clone() };
+        assert_eq!(older.turns_off(None, false), UserTurnsOff::default());
+        std::fs::write(&settings, "{ not json").unwrap();
+        assert_eq!(user.turns_off(None, false), UserTurnsOff::default(), "unreadable: nothing is off");
+        let unset = UserClaude { version: Some("2.1.353".into()), settings: None };
+        assert_eq!(unset.turns_off(None, false), UserTurnsOff::default());
+    }
 
     fn hook(event: &str, matcher: Option<&str>, kind: &str, runs: &str) -> RepoHook {
         RepoHook { event: event.into(), matcher: matcher.map(Into::into), kind: kind.into(), runs: runs.into() }

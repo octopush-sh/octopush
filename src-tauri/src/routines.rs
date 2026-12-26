@@ -1370,17 +1370,28 @@ impl Orchestrator {
     /// unapproved version is recorded (`Db::record_routine_hooks_skip`) for
     /// the row's "Run with these"; any other outcome forgets it. `None` when
     /// they run nothing, or this version is approved, or no stage runs
-    /// Claude Code (only it loads them).
-    pub(crate) async fn routine_hooks_skip(&self, r: &RoutineRow, checkout: &str) -> crate::error::AppResult<Option<SkipReason>> {
+    /// Claude Code (only it loads them). Hooks and skill shell commands the
+    /// user's own Claude Code settings turn off in workspace `workspace_id`
+    /// run nothing (#1822, [`crate::repo_hooks::UserClaude::turns_off`]).
+    pub(crate) async fn routine_hooks_skip(
+        &self,
+        r: &RoutineRow,
+        workspace_id: &str,
+        checkout: &str,
+    ) -> crate::error::AppResult<Option<SkipReason>> {
         if !runs_claude_code(&self.routine_crew(r)?) {
             self.db().lock().clear_routine_hooks_skip(&r.id)?;
             return Ok(None);
         }
         let path = std::path::PathBuf::from(checkout);
         let read = crate::repo_hooks::bounded(crate::repo_hooks::READ_BOUND, move || crate::repo_hooks::read_strict(&path)).await;
+        let off = match &read {
+            Ok(Some(_)) => self.user_turns_off(workspace_id, checkout).await,
+            _ => crate::repo_hooks::UserTurnsOff::default(),
+        };
         let db = self.db().lock();
         let hooks = match read {
-            Ok(hooks) => hooks,
+            Ok(hooks) => hooks.map(|h| crate::repo_hooks::RepoHooks { off_by_user: off, ..h }),
             Err(why) => {
                 db.clear_routine_hooks_skip(&r.id)?;
                 return Ok(Some(SkipReason::HooksUnreadable(why)));
@@ -1395,6 +1406,27 @@ impl Orchestrator {
         }
         db.clear_routine_hooks_skip(&r.id)?;
         Ok(None)
+    }
+
+    /// What the user's own Claude Code settings turn off of the repo config
+    /// in `checkout`, for a crew in workspace `workspace_id` (#1822): nothing
+    /// when its mission ships nothing, or may (a failed read).
+    async fn user_turns_off(&self, workspace_id: &str, checkout: &str) -> crate::repo_hooks::UserTurnsOff {
+        let ships_nothing = {
+            let db = self.db().lock();
+            crate::permissions::mission_ships_nothing(&db.active_mission_for_workspace(workspace_id))
+        };
+        // Tests never read this Mac's: none unless they set one.
+        #[cfg(test)]
+        let user = Some(self.test_user_claude.lock().clone().unwrap_or_default());
+        #[cfg(not(test))]
+        let user: Option<crate::repo_hooks::UserClaude> = None;
+        let checkout = std::path::PathBuf::from(checkout);
+        tokio::task::spawn_blocking(move || {
+            user.unwrap_or_else(crate::repo_hooks::UserClaude::of_this_mac).turns_off(Some(checkout.as_path()), ships_nothing)
+        })
+        .await
+        .unwrap_or_default()
     }
 
     /// Fixed mode: resolve + guard the chosen workspace FIRST (so a deleted
@@ -1444,7 +1476,7 @@ impl Orchestrator {
                 .ok_or_else(|| crate::error::AppError::Other("routine's project not found".into()))?
                 .2,
         };
-        if let Some(skip) = self.routine_hooks_skip(r, &checkout).await? {
+        if let Some(skip) = self.routine_hooks_skip(r, &workspace_id, &checkout).await? {
             return Ok(FireOutcome::Skipped(skip));
         }
 
@@ -1535,7 +1567,7 @@ impl Orchestrator {
         // wasn't turned off or deleted meanwhile.
         self.enter_phase(&r.id, PHASE_CHECKS);
         let skip = match self.routine_to_fire(&r.id, trigger) {
-            Ok(Ok(_)) => self.routine_hooks_skip(r, &checkout).await,
+            Ok(Ok(_)) => self.routine_hooks_skip(r, &ws.id, &checkout).await,
             Ok(Err(skip)) => Ok(Some(skip)),
             Err(e) => Err(e),
         };
