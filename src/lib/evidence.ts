@@ -55,7 +55,7 @@ const CLAIM: Record<ClaimState, string> = {
 
 /** Why a result is unknown, in a few words (#1920). */
 const WHY: Record<NonNullable<StageCheck["why"]>, string> = {
-  piped: "It was piped, so its exit status is the last command's, not the check's.",
+  piped: "It was piped, so the command's exit status isn't the check's own.",
   background: "It ran in the background, so its result never came back.",
   unread: "Its result couldn't be read.",
 };

@@ -159,9 +159,24 @@ fn an_unknown_result_says_why() {
         // Not hidden: the exit doesn't single the check out.
         ("npm test || true", (Unknown, None)),
         ("npm test", (Passed, None)),
+        // In a pipe only when the command before it passed.
+        ("npm run build && npm test | tail", (Unknown, piped)),
+        // `pipefail` keeps its exit, and a pipe's last part has its own: it is
+        // `echo` that hides them.
+        ("set -o pipefail; npm test | tail; echo done", (Unknown, None)),
+        ("yes | npm test; echo done", (Unknown, None)),
+        // The reason is the last one's, as the label is.
+        ("npm test | tail -5; npm run test:e2e || true", (Unknown, None)),
+        ("npm test & npm run test:e2e; echo done", (Unknown, None)),
+        ("npm run test:e2e; npm test | tail -5", (Unknown, piped)),
+        // Another exit would prove a failure: the pipe doesn't hide that.
+        ("npm run test:e2e || npm test | ./report.sh", (Unknown, None)),
+        // More commands than the outcomes tried.
+        (&format!("{}npm test", "./step.sh; ".repeat(10)), (Unknown, unread)),
     ] {
         assert_eq!(why_of(&ran(command, 0)), Some(want), "{command}");
     }
+    assert_eq!(why_of(&ran("npm run test:e2e || npm test | ./report.sh", 1)), Some((CheckResult::Failed, None)));
     assert_eq!(why_of(&api_ran("npm test | tail", 0)), Some((Unknown, piped)));
     // What came back says nothing.
     let call = || bash("t", json!({ "command": "npm test" }));
@@ -173,6 +188,17 @@ fn an_unknown_result_says_why() {
     // Started in the background is a result of its own, with no why.
     let started = [bash("t", json!({ "command": "npm test", "run_in_background": true })), exit("t", 0)];
     assert_eq!(why_of(&started), Some((CheckResult::Backgrounded, None)));
+    let started = [bash("t", json!({ "command": "npm test | tail", "run_in_background": true })), exit("t", 0)];
+    assert_eq!(why_of(&started), Some((CheckResult::Backgrounded, None)), "though it is piped too");
+    // An exit 1 that Claude Code doesn't call an error: the command says why.
+    for (command, want) in [("npm test 2>&1 | grep FAIL", piped), ("npm test && git diff --stat", None)] {
+        let mut quiet = answer("t", false, "");
+        quiet["exitHidden"] = json!(true);
+        assert_eq!(why_of(&[bash("t", json!({ "command": command })), quiet]), Some((Unknown, want)), "{command}");
+    }
+    // An entry from before the facts were kept has only a cut first line.
+    let old = json!({ "kind": "tool", "tool": "Bash", "callId": "t", "hint": "npm test" });
+    assert_eq!(why_of(&[old, exit("t", 0)]), Some((Unknown, unread)));
     // Edits since, or no test in the run: unknown for another reason.
     assert_eq!(why_of(&[call(), exit("t", 0), bash("e", json!({ "command": "./gen.sh" })), exit("e", 0)]), Some((Unknown, None)));
     assert_eq!(why_of(&[call(), answer("t", false, "running 0 tests")]), Some((Unknown, None)));

@@ -288,6 +288,9 @@ enum Ended {
     /// Claude Code moved it to the background while it ran: what came back
     /// says nothing of how it went.
     Detached,
+    /// An exit 1 that Claude Code doesn't call an error (a last `grep` that
+    /// matched nothing).
+    NoError,
     Refused,
     /// No result came, or it doesn't say.
     Unknown,
@@ -328,7 +331,6 @@ fn ended(call: &Call, entry: &Value) -> Ended {
             Some(true) if call.background => return Ended::Backgrounded,
             // Moved to the background by Claude Code itself.
             Some(true) if lower.starts_with("command ") && lower.contains("background") => return Ended::Detached,
-            // An exit 1 that it doesn't call an error.
             Some(true) if is("exitHidden") == Some(true) => None,
             Some(true) => Some(true),
             _ if NEVER_RAN.iter().any(|s| detail.starts_with(s)) => return Ended::Refused,
@@ -347,6 +349,7 @@ fn ended(call: &Call, entry: &Value) -> Ended {
         Some(false) if is("shellError") == Some(true) => Ended::Unknown,
         Some(ok) => Ended::Exit(ok),
         None if lower.starts_with("command timed out after") => Ended::TimedOut,
+        None if is("exitHidden") == Some(true) => Ended::NoError,
         None => Ended::Unknown,
     }
 }

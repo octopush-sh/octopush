@@ -54,13 +54,14 @@ describe("evidence line", () => {
   it("says why a result is unknown, when the journal can say", () => {
     const title = (over: Partial<StageCheck>, state?: ClaimState) =>
       evidenceItems({ checks: [ran({ result: "unknown", ...over })], unbacked: state ? [claim("test", state)] : [] })[0].title;
-    expect(title({ why: "piped" })).toBe("Last run: npm test. It was piped, so its exit status is the last command's, not the check's.");
+    expect(title({ why: "piped" })).toBe("Last run: npm test. It was piped, so the command's exit status isn't the check's own.");
     expect(title({ why: "background" })).toBe("Last run: npm test. It ran in the background, so its result never came back.");
     expect(title({ why: "unread" })).toBe("Last run: npm test. Its result couldn't be read.");
     expect(title({})).toBe("Last run: npm test. Its journal can't prove how that went for the final code.");
+    expect(title({ result: "backgrounded" })).toBe("Last run: npm test. It ran in the background, so its result never came back.");
     // The claim's tooltip carries it too.
     expect(title({ why: "piped" }, "unknown")).toBe(
-      "The hand-off says the tests passed. Last run: npm test. It was piped, so its exit status is the last command's, not the check's.",
+      "The hand-off says the tests passed. Last run: npm test. It was piped, so the command's exit status isn't the check's own.",
     );
     // The line itself stays as it was.
     expect(evidenceItems({ checks: [ran({ result: "unknown", why: "piped" })], unbacked: [] })[0].text).toBe("tests — result unknown");

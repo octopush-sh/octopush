@@ -75,7 +75,8 @@ pub struct Ran {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Hidden {
-    /// It ran in a pipe without `pipefail`: the exit status is a later part's.
+    /// It is in a pipe without `pipefail`: the command's exit status isn't
+    /// the check's own.
     Piped,
     /// It ran in the background, so its result never came back.
     Background,
@@ -1565,13 +1566,13 @@ fn prove(items: &[Item], cmds: &[Cmd]) -> Facts {
         // What runs in the background may still be at it after the check.
         let after = cmds.iter().enumerate().filter(|(i, c)| *i > last || c.background);
         let (pass, fail) = (seen.0 && proof.0, seen.1 && proof.1);
-        // Why neither is proved, when it is that the check ran apart.
-        let checks = || cmds.iter().enumerate().filter(|(_, c)| runs(*c, class).is_some());
+        // Why neither is proved, when it is that the command the label names
+        // ran apart.
         let hidden = if pass || fail {
             None
-        } else if checks().any(|(_, c)| c.background) {
+        } else if cmds[last].background {
             Some(Hidden::Background)
-        } else if checks().any(|(i, _)| piped[i]) {
+        } else if piped[last] {
             Some(Hidden::Piped)
         } else if varying as usize > MAX_VARYING {
             Some(Hidden::Unread)

@@ -65,12 +65,14 @@ pub const READ_ONLY_CLAUSE: &str = " This is a READ-ONLY stage: your job is to i
     workspace and include it in your report. Leave the worktree and git history exactly as you \
     found them.";
 
-/// Appended after the preamble for every stage, on every substrate (#1920):
-/// a check piped into `tail` exits with `tail`'s status, so the hand-off's
-/// evidence line can only call its result unknown. The leading space lets it
-/// append cleanly after the sentence before it.
-pub const CHECKS_CLAUSE: &str = " Run each build, test, lint or type check unpiped, or start the \
-    command with `set -o pipefail`, so its exit status is the check's own and its result can be read.";
+/// Appended last before the role's own prompt, on every substrate, for a
+/// stage that can run commands (#1920): a check piped into `tail` exits with
+/// `tail`'s status, so the hand-off's evidence line can only call its result
+/// unknown. It asks for no check, only how to run one. The leading space lets
+/// it append cleanly after the sentence before it.
+pub const CHECKS_CLAUSE: &str = " When you run a build, test, lint or type check, run it unpiped, or \
+    start the command with `set -o pipefail` if you cut its output, so its exit status belongs to \
+    the check and its result can be read.";
 
 /// The escape-valve carve-out — appended to the preamble ONLY for API-substrate
 /// stages, which have the `ask_director` tool. It is deliberately kept out of the
@@ -101,9 +103,9 @@ pub const VERDICT_TOOL_INSTRUCTION: &str = "\n\nThis is an automated review. Whe
     acceptable, or `changes_requested` if they must be revised, with your full findings in the \
     `findings` field — that text is what the next stage receives, so make it complete and specific.";
 
-/// Compose the full system prompt: environment preamble + the checks clause + (API only) the
-/// `ask_director` carve-out + role body + author instructions + (auto-loop only)
-/// the verdict instruction. `api_substrate` selects the substrate-specific
+/// Compose the full system prompt: environment preamble + (API only) the
+/// `ask_director` carve-out + the checks clause + role body + author
+/// instructions + (auto-loop only) the verdict instruction. `api_substrate` selects the substrate-specific
 /// pieces: API stages get the `ask_director` carve-out (they have the tool)
 /// and the tool-based verdict instruction; CLI stages keep the strict
 /// never-ask preamble and the text-sentinel verdict.
@@ -114,12 +116,14 @@ pub fn compose_system_prompt(
     instructions: Option<&str>,
     api_substrate: bool,
 ) -> String {
-    compose_stage_system_prompt(prompt_body, environment, false, loop_mode, instructions, api_substrate)
+    compose_stage_system_prompt(prompt_body, environment, false, loop_mode, instructions, api_substrate, None)
 }
 
 /// [`compose_system_prompt`] for a stage whose role may be read-only:
 /// `read_only` (see [`crate::orchestrator::read_only::role_is_read_only`])
-/// adds [`READ_ONLY_CLAUSE`] right after the preamble. Both runners use this.
+/// adds [`READ_ONLY_CLAUSE`] right after the preamble. `tools`: an API
+/// stage's allowlist, `None` for all of them or for a CLI's own; one without
+/// `run_command` leaves [`CHECKS_CLAUSE`] out. Both runners use this.
 pub fn compose_stage_system_prompt(
     prompt_body: &str,
     environment: RoleEnvironment,
@@ -127,6 +131,7 @@ pub fn compose_stage_system_prompt(
     loop_mode: Option<LoopMode>,
     instructions: Option<&str>,
     api_substrate: bool,
+    tools: Option<&[String]>,
 ) -> String {
     let preamble = match environment {
         RoleEnvironment::Worktree => PREAMBLE_WORKTREE,
@@ -136,9 +141,11 @@ pub fn compose_stage_system_prompt(
     if read_only {
         s.push_str(READ_ONLY_CLAUSE);
     }
-    s.push_str(CHECKS_CLAUSE);
     if api_substrate {
         s.push_str(ASK_DIRECTOR_CLAUSE);
+    }
+    if tools.is_none_or(|t| t.iter().any(|t| t == "run_command")) {
+        s.push_str(CHECKS_CLAUSE);
     }
     s.push_str("\n\n");
     s.push_str(prompt_body);
