@@ -7,7 +7,7 @@
 import { useState } from "react";
 import type { RepoHooksNotice } from "../lib/ipc";
 import {
-  REPO_HOOKS_CHANGED_LINE, REPO_HOOKS_OFF_ROWS_LINE, RUN_WITH_THESE, repoHooksApproval, repoHooksIncompleteLine, repoHooksItems,
+  REPO_HOOKS_CHANGED_LINE, REPO_HOOKS_OFF_ROWS_LINE, RUN_WITH_THESE, repoHooksApproval, repoHooksCutLine, repoHooksIncompleteLine, repoHooksItems,
   repoHooksLine, repoHooksOffItems, repoHooksSkippedLine, runWithTheseTitle,
 } from "../lib/repoHooks";
 import { statusReport, type ReportFact } from "../lib/statusReport";
@@ -49,16 +49,22 @@ export function RepoHooksNote({
   };
   return (
     <div data-tour={tour} data-testid="repo-hooks-note" className="octo-fade-in mt-0.5 flex min-w-0 items-start gap-2">
-      <StatusLine
-        text={whole}
-        lines={2}
-        summary
-        tour={skipped ? skipTour : undefined}
-        copy={warns ? () => statusReport(whole, facts()) : undefined}
-        copyLabel="Copy this note"
-        box="flex-1"
-        className={`text-[12px] leading-[1.5] ${warns ? "text-octo-warning" : "text-octo-sage"}`}
-      />
+      <div className="min-w-0 flex-1">
+        <StatusLine
+          text={whole}
+          lines={2}
+          summary
+          tour={skipped ? skipTour : undefined}
+          copy={warns ? () => statusReport(whole, facts()) : undefined}
+          copyLabel="Copy this note"
+          className={`text-[12px] leading-[1.5] ${warns ? "text-octo-warning" : "text-octo-sage"}`}
+        />
+        {repoHooksCutLine(notice) && (
+          <p data-testid="repo-hooks-cut" className="m-0 mt-0.5 break-words text-[12px] leading-[1.5] text-octo-warning">
+            {repoHooksCutLine(notice)}
+          </p>
+        )}
+      </div>
       <Button variant="quiet" size="sm" title={runWithTheseTitle(notice)} disabledReason={busy ? "Approving…" : null} onClick={approve} className="-my-[3px]">
         {RUN_WITH_THESE}
       </Button>
