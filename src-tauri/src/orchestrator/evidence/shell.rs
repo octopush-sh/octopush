@@ -1384,7 +1384,7 @@ fn tool(words: &[Word], depth: usize) -> Option<What> {
 
 /// Whether `words` run pytest, as itself or as Python's module: its exit 5
 /// says it collected no test.
-pub fn names_pytest(mut words: impl Iterator<Item = &str>) -> bool {
+pub fn names_pytest<'w>(mut words: impl Iterator<Item = &'w str>) -> bool {
     words.any(|w| matches!(w.rsplit('/').next(), Some("pytest" | "py.test")))
 }
 
