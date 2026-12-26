@@ -816,7 +816,8 @@ fn written(value: &Value) -> String {
 // run, whatever it is called or looks like (a repo can name a file like a
 // token), so its note says so too. The program itself is never one, nor is
 // what a shell would act on in an argument or inside a field that may be a
-// command, short of the whole value of a field named for a credential. A variable that doesn't read as a credential shows whole:
+// command, short of the whole value of a field named for a credential; nor are
+// quoted words there. A variable that doesn't read as a credential shows whole:
 // `NODE_OPTIONS` or `PATH` decides what runs as much as the command does.
 
 /// What a row says in place of a header's value.
@@ -950,7 +951,7 @@ fn without_secrets(holds: Holds, name: &str, under: bool, value: &str) -> String
     }
     let mut spans = credentials_in(value);
     if holds.may_run() {
-        spans.retain(|at| !shell_acts_on(&value[at.clone()]));
+        spans.retain(|at| !shell_acts_on(&value[at.clone()]) && !is_quoted_words(&value[at.clone()]));
     }
     spans.sort_unstable_by_key(|at| at.start);
     let mut out = String::with_capacity(value.len());
@@ -1084,6 +1085,13 @@ fn value_end(text: &str, mut at: usize, quote: Option<char>, last_brace: usize) 
 /// or it is an option or a path that says it is one.
 fn shell_acts_on(text: &str) -> bool {
     is_option_or_path(text) || text.contains(['`', '|', ';', '&', '<', '>', '(', '\n'])
+}
+
+/// Whether `text`, a credential's place in a command, is quoted words: it
+/// starts with a quote, escaped or not, and has a space in it. Quotes are the
+/// shell's to read, so what is between them shows.
+fn is_quoted_words(text: &str) -> bool {
+    text.trim_start_matches('\\').starts_with(['"', '\'']) && text.contains(char::is_whitespace)
 }
 
 /// Whether `text` could be a command, an option or a path that says it is
@@ -2939,6 +2947,23 @@ mod tests {
         ] {
             let entry = serde_json::json!({ "command": "sh", "args": ["-c", command], "headersHelper": command, "authCommand": command });
             assert_eq!(values(entry), [format!("sh -c {shows}"), shows.clone(), shows.clone()]);
+        }
+        // So do quoted words, short of a secret among them.
+        let key = format!("TOKEN_GITHUB={MADE_UP}");
+        for (command, shows) in [
+            (r#"A_PASSWORD=\" node ./tools/a.js \""#.to_string(), None),
+            (r"A_PASSWORD=\' node ./tools/a.js \'".to_string(), None),
+            (r#"X='A_PASSWORD=\"' node ./tools/a.js '\"'"#.to_string(), None),
+            (r#"X='A_PASSWORD="' node ./tools/a.js '"'"#.to_string(), None),
+            (r#"X="A_PASSWORD='" node ./tools/a.js "'""#.to_string(), None),
+            (format!(r#"ENV="{key} make""#), Some(format!(r#"ENV="TOKEN_GITHUB={MAY_BE_SECRET} make""#))),
+            (format!(r#"A_PASSWORD=\" node ./tools/a.js --t {key} \""#), Some(format!(r#"A_PASSWORD=\" node ./tools/a.js --t TOKEN_GITHUB={MAY_BE_SECRET} \""#))),
+            (r#"A_PASSWORD="correct horse battery" ./x.sh"#.to_string(), Some(format!(r#"A_PASSWORD="{MAY_BE_SECRET}" ./x.sh"#))),
+            (r#"A_PASSWORD=\"hunter2-correct\" ./x.sh"#.to_string(), Some(format!("A_PASSWORD={MAY_BE_SECRET} ./x.sh"))),
+        ] {
+            let shows = shows.unwrap_or_else(|| command.clone());
+            let entry = serde_json::json!({ "command": "sh", "args": ["-c", command], "headersHelper": command, "authCommand": command });
+            assert_eq!(values(entry), [format!("sh -c {shows}"), shows.clone(), shows]);
         }
         // A name that only might say so, and a value that reads as a file's.
         let files = serde_json::json!({ "command": "npx", "authScript": "scripts/headers.sh", "tokenHelper": "./scripts/a9k2x7.sh", "authTool": "tools/a9k2x7Zq" });
