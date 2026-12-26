@@ -287,9 +287,10 @@ fn claude_entries(dir: &Path) -> Vec<(PathBuf, ClaudeEntry)> {
 
 /// `path` as a regex for each of its names in any letter case: [`ci_regex`]
 /// for an ASCII one. Any other, which that would match with any name, is
-/// matched as it is and spelled out: its ASCII stretches ([`ascii_ci_regex`])
-/// and each other character in both cases, composed and decomposed, all of
-/// which the volume takes for one name. Pure.
+/// matched as it is, decomposed whole (which orders its marks) and spelled
+/// out: its ASCII stretches ([`ascii_ci_regex`]) and each other character in
+/// both cases, composed and decomposed. The volume takes all of them for one
+/// name. Pure.
 fn ci_path_regex(path: &Path) -> String {
     use unicode_normalization::UnicodeNormalization;
     let spelled = |c: char| {
@@ -309,7 +310,7 @@ fn ci_path_regex(path: &Path) -> String {
             [c] if !c.is_ascii() => spelled(*c),
             ascii => ascii_ci_regex(&ascii.iter().collect::<String>()),
         });
-        format!("({}|{})", regex_escape(n), stretches.collect::<String>())
+        format!("({}|{}|{})", regex_escape(n), regex_escape(&n.nfd().collect::<String>()), stretches.collect::<String>())
     };
     let names = path.iter().filter(|n| *n != "/").map(|n| n.to_string_lossy());
     names.map(|n| format!("/{}", if n.is_ascii() { ci_regex(&n) } else { accented(&n) })).collect()
@@ -3026,9 +3027,10 @@ fn push_note(out: &mut String, note: &str) {
 /// The note on config a sandboxed command that printed `out` couldn't change,
 /// when it worked without it, or when Git shows that config as changed: Git
 /// moves to another branch, say, and leaves there the file it can't replace,
-/// so a commit of everything would include it. Only for a line that both says
-/// so and names one of the `closed` entries, so a warning about anything else
-/// adds nothing. Reads the workspace's Git status, for such a line only.
+/// or stages the other branch's and leaves this one on the disk. Only for a
+/// line that both says so and names one of the `closed` entries, so a warning
+/// about anything else adds nothing. Reads the workspace's Git status, for
+/// such a line only.
 fn kept_note(out: &str, ok: bool, closed: impl FnOnce() -> Vec<ClosedConfig>) -> Option<String> {
     let refused = |line: &&str| {
         let line = line.to_ascii_lowercase();
@@ -3054,7 +3056,7 @@ fn kept_note(out: &str, ok: bool, closed: impl FnOnce() -> Vec<ClosedConfig>) ->
         // One that failed has said it can't edit it.
         true if !ok => return None,
         true => (same, ""),
-        false => (changed, ". Git shows it as changed, so a commit of everything would include it as it is"),
+        false => (changed, ". Git shows it as changed, so check it before you commit"),
     };
     let mut names: Vec<String> = kept.into_iter().map(|c| c.shown).collect();
     names.sort();
@@ -5293,7 +5295,7 @@ mod tests {
         };
         let added = |out: &str| noted(out, true);
         let kept = |names: &str| format!("\n(The command went on, but this Claude Code config, closed to the sandbox, stayed as it was: {names}.)");
-        const GIT: &str = "Git shows it as changed, so a commit of everything would include it as it is";
+        const GIT: &str = "Git shows it as changed, so check it before you commit";
         let changed = |names: &str| kept(&format!("{names}. {GIT}"));
         let cant = format!("\n({}.)", cant_edit("~/.claude leads into this workspace", "it"));
         let failed = |names: &str| format!("{cant}\n(This Claude Code config, closed to the sandbox, stayed as it was: {names}. {GIT}.)");
@@ -7378,6 +7380,7 @@ mod tests {
         // Marks in an order of their own; more than one accent, each in its
         // own form; and a letter that folds to two.
         assert!(closes("/ws/a\u{301}\u{323}", "/ws/a\u{301}\u{323}"));
+        assert!(closes("/ws/\u{e1}\u{331}", "/ws/a\u{331}\u{301}"), "decomposed, the mark below comes first");
         assert!(closes("/ws/\u{e1}rea-\u{e9}lite", "/ws/A\u{301}REA-\u{c9}lite") && !closes("/ws/\u{e1}rea-\u{e9}lite", "/ws/\u{e1}rea-elite"));
         assert!(closes("/ws/stra\u{df}e-\u{e1}", "/ws/StrasSe-\u{c1}") && !closes("/ws/stra\u{df}e-\u{e1}", "/ws/strase-\u{e1}"));
     }
@@ -7544,7 +7547,7 @@ mod tests {
         let read = |file: &str| std::fs::read_to_string(format!("{ws}/{file}")).unwrap();
         const NOTE: &str = "(~/.claude leads into this workspace, so a sandboxed stage can't edit it; use a mission without the sandbox.)";
         const STAYED: &str = "Claude Code config, closed to the sandbox, stayed as it was: ~/.claude/settings.json";
-        const GIT: &str = "Git shows it as changed, so a commit of everything would include it as it is";
+        const GIT: &str = "Git shows it as changed, so check it before you commit";
         // Git works on the rest of the repo, a branch of its own included.
         let (ok, out) = run(&format!("git checkout -q -b mine && echo mine > notes.md && git add notes.md && {commit} -m c && git checkout -q main"));
         assert!(ok && !out.contains("~/.claude"), "{out}");
