@@ -1161,19 +1161,15 @@ pub const PRELUDE_PATH: &str =
 /// readonly).
 pub const PRELUDE_TOKEN: &str =
     "Not run: this mission ships nothing, and after the shell's profile a token is still set (a variable marked readonly can't be unset).";
-<<<<<<< HEAD
 /// … after the profile, the finish step didn't hold whole (#2038, [`HELD`]
 /// unset): the askpass refuser, `GIT_SSH_COMMAND` or the push rewrite isn't
 /// in place, or the report's nonce is still set (a profile that marked one
 /// readonly).
 pub const PRELUDE_HELD: &str = "Not run: this mission ships nothing, and after the shell's profile the push rewrite, the askpass refuser or the SSH command isn't in place, or the report's nonce is still set (a variable marked readonly can't be changed).";
-||||||| 3c0d3114
-=======
 /// What the prelude says, and goes on, when a credential blind isn't held
 /// after the profile (#1790), as the terminal does.
 pub const PRELUDE_BLINDS: &str = "This mission ships nothing, but cargo, glab or podman may use your sign-in here outside Octopush's check: the shell's \
      profile marks a sign-in setting of theirs readonly. Take the readonly off it there.";
->>>>>>> origin/main
 /// The status a refused prelude ends the shell with, as a command that
 /// can't run.
 pub const PRELUDE_EXIT: i32 = 126;
@@ -1201,7 +1197,6 @@ fn identifier(name: &str) -> bool {
 /// profile, from the folder of the login wrapper `env` names. `None`
 /// outside a barrier. zsh needs none: `.zlogin` already finishes. Pure.
 ///
-<<<<<<< HEAD
 /// It fails closed (#1866, #2038). It first clears what the profile could
 /// stand in front of it with, as `talk_shell`'s strict shell does: in POSIX
 /// mode (`POSIXLY_CORRECT`, an assignment no function or alias can take),
@@ -1220,70 +1215,35 @@ fn identifier(name: &str) -> bool {
 /// `case` and expansions. Where `command` still isn't the builtin (`enable
 /// -n command`, which runs `/usr/bin/command` in a child, or a readonly
 /// function), the refusal ends the shell anyway, on the `${…:?}` error of
-/// [`STOP_NEVER`] carrying the same reason.
-||||||| 3c0d3114
-/// It fails closed (#1866): the step is read with `\command .`, so a
-/// function or alias the profile named `.` can't stand in for it; a step
-/// that can't be read, a PATH that doesn't start with the shims after it,
-/// or a token still set after it (a profile that marked PATH or a token
-/// readonly) ends the shell with [`PRELUDE_EXIT`] and one line on stderr
-/// ([`PRELUDE_UNREAD`], [`PRELUDE_PATH`], [`PRELUDE_TOKEN`]) before the
-/// script's first line. The checks use only `case` and expansions, which
-/// no function or alias can replace. A profile that redefines `command`
-/// itself is beyond it.
-=======
-/// It fails closed (#1866): the step is read with `\command .`, so a
-/// function or alias the profile named `.` can't stand in for it; a step
-/// that can't be read, a PATH that doesn't start with the shims after it,
-/// or a token still set after it (a profile that marked PATH or a token
-/// readonly) ends the shell with [`PRELUDE_EXIT`] and one line on stderr
-/// ([`PRELUDE_UNREAD`], [`PRELUDE_PATH`], [`PRELUDE_TOKEN`]) before the
-/// script's first line. A credential blind that isn't held only gets a line
-/// on stderr ([`PRELUDE_BLINDS`]), and the script runs: the barrier itself
-/// holds without it. The checks use only `case` and expansions, which
-/// no function or alias can replace. A profile that redefines `command`
-/// itself is beyond it.
->>>>>>> origin/main
+/// [`STOP_NEVER`] carrying the same reason. A credential blind that isn't
+/// held only gets a line on stderr ([`PRELUDE_BLINDS`]), and the script
+/// runs: the barrier itself holds without it.
 pub fn setup_prelude(env: &HashMap<String, String>) -> Option<String> {
     let bin = sh_quote(terminal_bin(env)?);
     let login = env.get(LOGIN_ENV).filter(|l| !l.is_empty())?;
     let finish = sh_quote(&Path::new(login).parent()?.join(FINISH_FILE).to_string_lossy());
-<<<<<<< HEAD
     let refuse = |why: &str| {
         let why = sh_quote(why);
         format!("{{ \\command printf '%s\\n' {why} >&2; \\command exit {PRELUDE_EXIT}; {STOP_NEVER}=${{{STOP_NEVER}:?{why}}}; }}")
     };
-    let tokens: String = SCRUBBED.iter().map(|t| format!("${{{t}+x}}")).collect();
-    let (named, other): (Vec<&str>, Vec<&str>) = SHIMMED.iter().partition(|n| identifier(n));
-||||||| 3c0d3114
-    let refuse = |why: &str| format!("{{ \\command printf '%s\\n' {} >&2; \\command exit {PRELUDE_EXIT}; }}", sh_quote(why));
-    let tokens: String = SCRUBBED.iter().map(|t| format!("${{{t}+x}}")).collect();
-=======
-    let refuse = |why: &str| format!("{{ \\command printf '%s\\n' {} >&2; \\command exit {PRELUDE_EXIT}; }}", sh_quote(why));
     let tokens: String = scrubbed_names().iter().map(|t| format!("${{{t}+x}}")).collect();
+    let (named, other): (Vec<&str>, Vec<&str>) = SHIMMED.iter().partition(|n| identifier(n));
     let (switches, held): (Vec<String>, Vec<String>) =
         BLINDS.iter().filter_map(|b| env.get(b.name).map(|value| (format!("${{{}-}}", b.name), sh_quote(value)))).unzip();
     let blinds = match switches.is_empty() {
         true => String::new(),
         false => format!("case {} in {}) ;; *) \\command printf '%s\\n' {} >&2 ;; esac\n", switches.join(":"), held.join(":"), sh_quote(PRELUDE_BLINDS)),
     };
->>>>>>> origin/main
     Some(format!(
         "__octo_px=${{POSIXLY_CORRECT+y}}:${{SHELLOPTS-}}:; POSIXLY_CORRECT=${{POSIXLY_CORRECT-y}}; \\unset -f unset command exit unalias {}; {HELD}=; {STOP_NEVER}=; \\unalias -a\n\
          case $__octo_px in y*|*:posix:*) ;; *) \\unset POSIXLY_CORRECT; \\unset -f . {} 2>/dev/null || : ;; esac; \\unset -v __octo_px\n\
          \\command test -r {finish} && \\command . {finish} || {}\n\
          case ${{PATH-}} in {bin}|{bin}:*) ;; *) {} ;; esac\n\
          case {tokens} in '') ;; *) {} ;; esac\n\
-<<<<<<< HEAD
          case ${{{HELD}-}} in 1) ;; *) {} ;; esac\n\
-         \\unset -v {HELD} {STOP_NEVER}\n",
+         {blinds}\\unset -v {HELD} {STOP_NEVER}\n",
         named.join(" "),
         other.join(" "),
-||||||| 3c0d3114
-         case {tokens} in '') ;; *) {} ;; esac\n",
-=======
-         {blinds}",
->>>>>>> origin/main
         refuse(PRELUDE_UNREAD),
         refuse(PRELUDE_PATH),
         refuse(PRELUDE_TOKEN),
@@ -3031,17 +2991,11 @@ case $- in
   *i*) if [ -n "${@NONCE@-}" ]; then \command printf '\033]@OSC@;barrier=%s:%s:%s:%s:%s:%s:%s:%s\007' "$@NONCE@" "$$" "$__octo_s" "$__octo_t" "$__octo_a" "$__octo_r" "$__octo_h" "$__octo_b"; fi ;;
 esac
 \command unset -v @NONCE@ 2>/dev/null || :
-<<<<<<< HEAD
 case $__octo_s$__octo_t$__octo_a$__octo_r$__octo_h${@NONCE@+x} in
   10111) @HELD@=1 ;;
   *) \command unset -v @HELD@ 2>/dev/null || : ;;
 esac
-\command unset -v __octo_bin __octo_askpass __octo_script __octo_ssh __octo_p __octo_n __octo_i __octo_k __octo_v __octo_x __octo_s __octo_t __octo_a __octo_r __octo_h 2>/dev/null || :
-||||||| 3c0d3114
-\command unset -v __octo_bin __octo_askpass __octo_script __octo_ssh __octo_p __octo_n __octo_i __octo_k __octo_v __octo_x __octo_s __octo_t __octo_a __octo_r __octo_h 2>/dev/null || :
-=======
 \command unset -v __octo_bin __octo_askpass __octo_script __octo_ssh __octo_p __octo_n __octo_i __octo_k __octo_v __octo_x __octo_s __octo_t __octo_b __octo_a __octo_r __octo_h 2>/dev/null || :
->>>>>>> origin/main
 "#;
 
 /// The header of each file of the login wrapper's folder.
@@ -6113,8 +6067,7 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
         // function or alias named `.`, then PATH and the tokens checked.
         let prelude = setup_prelude(&env).expect("a prelude");
         let lines: Vec<&str> = prelude.lines().collect();
-<<<<<<< HEAD
-        assert_eq!(lines.len(), 7, "{prelude}");
+        assert_eq!(lines.len(), 8, "{prelude}");
         // #2038: each refusal ends the shell on an expansion error when
         // `command exit` didn't.
         let refuse = |why: &str| {
@@ -6126,11 +6079,6 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
         // off unless the shell had it, and the names bash in POSIX mode
         // won't take only then.
         let named: Vec<&str> = SHIMMED.iter().copied().filter(|n| !n.contains('-')).collect();
-||||||| 3c0d3114
-        assert_eq!(lines.len(), 3, "{prelude}");
-=======
-        assert_eq!(lines.len(), 4, "{prelude}");
->>>>>>> origin/main
         assert_eq!(
             lines[0],
             format!(
@@ -6150,32 +6098,22 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
                 refuse(PRELUDE_UNREAD)
             )
         );
-<<<<<<< HEAD
         assert_eq!(lines[3], format!("case ${{PATH-}} in '/data/ship-nothing/ws-ab12'|'/data/ship-nothing/ws-ab12':*) ;; *) {} ;; esac", refuse(PRELUDE_PATH)));
         assert!(lines[4].starts_with("case ${GH_TOKEN+x}${GITHUB_TOKEN+x}"), "{}", lines[4]);
-        assert_eq!(lines[4].matches("+x}").count(), SCRUBBED.len(), "every token checked");
+        assert_eq!(lines[4].matches("+x}").count(), scrubbed_names().len(), "every token checked, and a kept copy of one");
         assert!(lines[4].ends_with(&format!(" in '') ;; *) {} ;; esac", refuse(PRELUDE_TOKEN))));
         assert_eq!(lines[5], format!("case ${{__octo_held-}} in 1) ;; *) {} ;; esac", refuse(PRELUDE_HELD)));
-        assert_eq!(lines[6], "\\unset -v __octo_held __octo_stop_never");
-||||||| 3c0d3114
-        assert!(lines[2].starts_with("case ${GH_TOKEN+x}${GITHUB_TOKEN+x}"), "{}", lines[2]);
-        assert_eq!(lines[2].matches("+x}").count(), SCRUBBED.len(), "every token checked");
-        assert!(lines[2].ends_with(&format!(" in '') ;; *) {{ \\command printf '%s\\n' {} >&2; \\command exit 126; }} ;; esac", sh_quote(PRELUDE_TOKEN))));
-=======
-        assert!(lines[2].starts_with("case ${GH_TOKEN+x}${GITHUB_TOKEN+x}"), "{}", lines[2]);
-        assert_eq!(lines[2].matches("+x}").count(), scrubbed_names().len(), "every token checked, and a kept copy of one");
-        assert!(lines[2].ends_with(&format!(" in '') ;; *) {{ \\command printf '%s\\n' {} >&2; \\command exit 126; }} ;; esac", sh_quote(PRELUDE_TOKEN))));
         // A credential blind that isn't held is only said (#1790).
         assert_eq!(
-            lines[3],
+            lines[6],
             format!(
                 "case ${{GLAB_CONFIG_DIR-}}:${{REGISTRY_AUTH_FILE-}}:${{CARGO_REGISTRY_CREDENTIAL_PROVIDER-}}:${{CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS-}} in \
                  '/data/ship-nothing/blind':'/data/ship-nothing/blind/auth.json':'/usr/bin/false':'/usr/bin/false') ;; *) \\command printf '%s\\n' {} >&2 ;; esac",
                 sh_quote(PRELUDE_BLINDS)
             )
         );
+        assert_eq!(lines[7], "\\unset -v __octo_held __octo_stop_never");
         assert_eq!(env.get(BLINDED_ENV).map(String::as_str), Some("glab cargo"), "named for the pane's line");
->>>>>>> origin/main
         assert!(prelude.ends_with('\n'));
         assert!(identifier("git") && identifier("docker_compose") && !identifier("docker-compose") && !identifier(".") && !identifier("1x"));
         assert_eq!(setup_prelude(&no_login), None);
