@@ -29341,6 +29341,23 @@ mod secret_guard_tests {
         assert_eq!(redact_text("nothing here\n\n", &known), "nothing here\n\n");
     }
 
+    /// The scan reads a line break written as an escape, so the brief loses
+    /// both halves of an AWS pair one separates, not the key id alone.
+    #[test]
+    fn a_redacted_text_loses_a_pair_split_by_a_written_break() {
+        let (id, aws) = (format!("AKIA{}", rnd(41, 16, UPPER)), rnd(7, 40, B62));
+        for (text, clean) in [
+            (format!(r#"creds = "{id}\n{aws}\n""#), r#"creds = "[redacted]\n[redacted]\n""#),
+            (format!(r#"creds = "{aws}\r\n{id}""#), r#"creds = "[redacted]\r\n[redacted]""#),
+            (format!(r#"creds = "id\t{id}\tsecret\t{aws}""#), r#"creds = "id\t[redacted]\tsecret\t[redacted]""#),
+        ] {
+            assert_eq!(redact_text(&text, &[]), clean);
+            // And wherever else the secret is written, far from the id.
+            let far = "\n".repeat(9);
+            assert_eq!(redact_text(&format!("{text}{far}Then use {aws}."), &[]), format!("{clean}{far}Then use [redacted]."));
+        }
+    }
+
     #[test]
     fn generic_assignment_is_entropy_gated_and_quiet_in_tests() {
         let v = rnd(50, 32, B62);

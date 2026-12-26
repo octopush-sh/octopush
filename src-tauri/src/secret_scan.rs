@@ -1581,8 +1581,10 @@ pub fn redact_text(text: &str, known: &[KnownSecret]) -> String {
             let line = &lines[i];
             let mut spans = if i == *at { secret_spans(line, known) } else { Vec::new() };
             if rule == "aws-access-key" {
+                // Read as the scan reads it: a written line break ends a word.
+                let words = breaks_as_spaces(line);
                 let aws = [&*AWS_SECRET_NAMED, &*AWS_SECRET_BARE];
-                spans.extend(aws.iter().flat_map(|re| re.captures_iter(line)).filter_map(|c| c.get(1)).map(|m| (m.start(), m.end())));
+                spans.extend(aws.iter().flat_map(|re| re.captures_iter(&words)).filter_map(|c| c.get(1)).map(|m| (m.start(), m.end())));
             }
             values.extend(spans.iter().map(|&(start, end)| line[start..end].trim_matches(['"', '\'']).to_string()));
             lines[i] = replace_spans(line, spans);
