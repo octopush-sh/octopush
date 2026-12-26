@@ -12,9 +12,9 @@
 //! ([`crate::findings::withhold_keys`]). What is read more widely than a
 //! commit: a bearer token, a URL's password and, outside a diff, a
 //! credential-named `UPPER_SNAKE` variable's value
-//! ([`secret_scan::carried_credentials`]); a token the journal cut short
-//! ([`secret_scan::cut_credential`]); and a terminal's colour codes, which
-//! read as spaces.
+//! ([`secret_scan::carried_credentials`]); in a journal entry or an error, a
+//! credential it cut short ([`secret_scan::cut_credentials`]); and a
+//! terminal's colour codes, which read as spaces.
 //!
 //! A diff is read file by file, so a rule that goes by a file's name (an
 //! `.env` file, an MCP config, a test) judges each part as the guard would.
@@ -39,12 +39,41 @@ const MIN_LEN: usize = 12;
 
 /// The credentials withheld from a run's texts, each as a hash: one that is in
 /// the task, the journal and every stage's diff counts once, though the run
-/// and its detail are uploaded apart.
-pub type Seen = HashSet<u64>;
+/// and its detail are uploaded apart, and so does one the journal also holds
+/// cut short.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Seen {
+    values: HashSet<u64>,
+    /// How each of them starts, at every length a cut could leave.
+    starts: HashSet<u64>,
+}
+
+/// The most characters of a credential a cut leaves, with room to spare: the
+/// journal keeps up to 200 of a line.
+const MAX_CUT: usize = 256;
 
 /// What [`Seen`] is hashed with: random at each launch, and in memory only,
 /// as the hashes are.
 static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+
+impl Seen {
+    fn add(&mut self, value: &str) {
+        if self.values.insert(HASHER.hash_one(value)) {
+            let starts = value.char_indices().skip(1).take(MAX_CUT).map(|(end, _)| HASHER.hash_one(&value[..end]));
+            self.starts.extend(starts);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    /// How many different credentials `self` and `other` hold, a cut one that
+    /// another starts with not counted.
+    pub fn count_with(&self, other: &Seen) -> usize {
+        self.values.union(&other.values).filter(|v| !self.starts.contains(v) && !other.starts.contains(v)).count()
+    }
+}
 
 /// Withholds the credentials of one run's texts, and counts them.
 pub struct Withholder<'a> {
@@ -67,12 +96,12 @@ impl Cut {
 
 impl<'a> Withholder<'a> {
     pub fn new(known: &'a [KnownSecret]) -> Self {
-        Withholder { known, seen: Seen::new() }
+        Withholder { known, seen: Seen::default() }
     }
 
     /// How many different credentials were withheld so far.
     pub fn count(&self) -> usize {
-        self.seen.len()
+        self.seen.count_with(&Seen::default())
     }
 
     /// Which ones, to count with those of the run's other upload.
@@ -82,13 +111,24 @@ impl<'a> Withholder<'a> {
 
     fn saw(&mut self, value: &str) {
         let value = secret_scan::without_colours(value);
-        self.seen.insert(HASHER.hash_one(value.trim_matches(['"', '\'', ' '])));
+        self.seen.add(value.trim_matches(['"', '\'', ' ']));
     }
 
-    /// `text` (a task, a name, a journal entry, an artifact, an error) with
-    /// its credentials withheld.
+    /// `text` (a task, a name, an artifact) with its credentials withheld.
     pub fn text(&mut self, text: &str) -> String {
         self.withhold(text, false)
+    }
+
+    /// [`Self::text`] of what the journal may have cut (an entry's string, a
+    /// stage's error), with a credential it cut short withheld too.
+    pub fn cut_text(&mut self, text: &str) -> String {
+        let mut text = self.text(text);
+        let cuts = merged(secret_scan::cut_credentials(&text, self.known), text.len());
+        for range in cuts.into_iter().rev() {
+            self.saw(&text[range.clone()]);
+            text.replace_range(range, REDACTED);
+        }
+        text
     }
 
     /// `diff`, a unified diff of any number of files, with its credentials
@@ -97,18 +137,11 @@ impl<'a> Withholder<'a> {
         self.withhold(diff, true)
     }
 
-    /// A journal entry with the credentials of every string in it withheld,
-    /// one the journal cut short at a string's end included.
+    /// A journal entry with the credentials of every string in it withheld.
     /// Its keys are the app's own words, not the crew's.
     pub fn entry(&mut self, entry: &mut Value) {
         match entry {
-            Value::String(s) if s.len() >= MIN_LEN => {
-                *s = self.text(s);
-                if let Some(at) = secret_scan::cut_credential(&secret_scan::colours_as_spaces(s), self.known) {
-                    self.saw(&s[at..]);
-                    s.replace_range(at.., REDACTED);
-                }
-            }
+            Value::String(s) if s.len() >= MIN_LEN => *s = self.cut_text(s),
             Value::Array(items) => items.iter_mut().for_each(|v| self.entry(v)),
             Value::Object(fields) => fields.values_mut().for_each(|v| self.entry(v)),
             _ => {}
@@ -533,6 +566,7 @@ mod tests {
             format!("NEXT_PUBLIC_MAPS_KEY={random}"),
             format!("DEPLOY_KEY=\"ssh-ed25519 {random} crew@build\""),
             format!("PRIVATE_KEY_ID={random}"),
+            format!("SIGNING_PUBLIC_KEY_PROD={random} SAMPLE_ANON_KEYS={random}"),
         ];
         let lines = [
             r#"GIT_AUTHOR_NAME="Crew Builder" GIT_AUTHOR_DATE="2026-12-25T10:00:00Z""#,
@@ -561,6 +595,8 @@ mod tests {
             "WEBHOOK_KEY=https://build.test/q9x4Zr7k2Vn8mB5t MIRROR_KEY=git+ssh://build.test/q9x4Zr7k2Vn8mB5t",
             "AUTH_MODE=oauth2-pkce-q9x4Zr7k2Vn8mB5t",
             "AUTHOR=crew-q9x4Zr7k2Vn8mB5t",
+            "BASIC_AUTH=enabled-for-staging2 API_KEYS=build-cache-v2,node-modules-v3 KEY_PROD=eu-west-1-orders",
+            "TEST_KEY_NAME=q9x4Zr7k2Vn8mB5t API_KEY_PRODUCT=q9x4Zr7k2Vn8mB5t PASSWORD_LIVENESS=q9x4Zr7k2Vn8mB5t",
             "KEYBOARD_LAYOUT=us-q9x4Zr7k2Vn8mB5t",
             "PASSWORD_HINT=first-q9x4Zr7k2Vn8mB5t",
             "SECRETS_FILE=config/q9x4Zr7k2Vn8mB5t.yml",
@@ -585,6 +621,17 @@ mod tests {
         for (name, value) in [
             ("API_KEY", short.as_str()),
             ("API_KEY_2", short.as_str()),
+            // What only says which one it is: a version, an environment.
+            ("API_KEY_V2", short.as_str()),
+            ("API_KEY_PROD", short.as_str()),
+            ("API_KEY_CI_TEST_2", short.as_str()),
+            ("STRIPE_SECRET_KEY_LIVE", short.as_str()),
+            ("DB_PASSWORD_PRODUCTION", "correct-horse-battery"),
+            ("DB_PASSWORD_STAGING2", "correct-horse-battery"),
+            ("CLIENT_SECRET_DEV", "correct-horse-battery"),
+            ("API_KEYS", short.as_str()),
+            ("ACCESS_TOKENS", short.as_str()),
+            ("REGISTRY_AUTH", short.as_str()),
             ("SESSION_TOKEN", uuid),
             // Hex, with few of its digits in it: under 3.5 bits a character.
             ("SAMPLE_API_KEY", "a3a3f07a7f0a3f73a0f7c1b2d4a3f0a7"),
@@ -599,6 +646,8 @@ mod tests {
             ("DB_PASSWORD", "q9x4Zr.7secretB5t"),
             ("PGPASSWORD", "correct-horse-battery"),
             ("MYSQL_PWD", "correct-horse-battery"),
+            ("DB_PASSWD", "correct-horse-battery"),
+            ("SAMPLE_CREDENTIAL", "crew:correct-horse"),
             ("CLIENT_SECRET", "correct-horse-battery"),
             ("SAMPLE_CREDENTIALS", "crew:correct-horse"),
         ] {
@@ -609,62 +658,134 @@ mod tests {
         }
     }
 
+    /// Each kind of token as its provider's prefix, the public characters
+    /// after it and the made-up ones of its own alphabet.
+    fn token_kinds() -> Vec<(&'static str, String)> {
+        let v: Value = serde_json::from_slice(&vectors_bytes()).unwrap();
+        let of = |chars: &str, n: usize| piece(&serde_json::json!({ "chars": chars, "n": n }), &v["alphabets"]);
+        let letters: String = made_up(100).chars().filter(char::is_ascii_alphabetic).take(34).collect();
+        vec![
+            ("sk-ant-", "api03-".to_string() + &of("urlsafe", 95)), ("sk-proj-", of("urlsafe", 90)),
+            ("sk-svcacct-", of("urlsafe", 90)), ("sk-admin-", of("urlsafe", 90)), ("sk-or-v1-", of("hex", 64)),
+            ("sk-", made_up(48)), ("github_pat_", of("alnum", 22) + "_" + &of("alnum", 59)), ("ghp_", made_up(36)),
+            ("gho_", made_up(36)), ("ghu_", made_up(36)), ("ghr_", made_up(36)), ("ghs_", made_up(36)),
+            ("ghs_", format!("27465_eyJ{}.eyJ{}.{}", made_up(33), made_up(60), of("urlsafe", 43))),
+            ("sk_live_", made_up(24)), ("rk_live_", made_up(24)), ("xoxb-", "27465839102-".to_string() + &made_up(40)),
+            ("xapp-", format!("1-A{}-27465839102-{}", of("base32", 10), of("lower", 64))), ("AIza", of("urlsafe", 35)),
+            ("xai-", made_up(80)), ("gsk_", made_up(52)), ("hf_", letters), ("glpat-", of("urlsafe", 20)), ("npm_", made_up(36)),
+        ]
+    }
+
     #[test]
     fn a_token_the_journal_cut_short_is_withheld() {
-        let body = made_up(100);
-        for (prefix, len) in [
-            ("sk-ant-api03-", 95), ("sk-proj-", 90), ("sk-or-v1-", 64), ("sk-", 48), ("github_pat_", 82), ("ghp_", 36),
-            ("ghs_", 36), ("sk_live_", 24), ("xoxb-27465839102-", 40), ("xapp-1-", 60), ("AIza", 35), ("xai-", 80),
-            ("gsk_", 52), ("hf_", 34), ("glpat-", 20), ("npm_", 36),
-        ] {
-            for cut in 0..=len {
-                let hint = format!("curl -H 'X-Token: {prefix}{}", &body[..cut]);
-                let mut entry = serde_json::json!({ "kind": "tool", "hint": hint });
-                let mut w = Withholder::new(&[]);
-                w.entry(&mut entry);
-                let sent = entry["hint"].as_str().unwrap();
-                let kept = sent.strip_prefix("curl -H 'X-Token: ").unwrap();
-                assert!(kept == REDACTED && w.count() == 1 || cut < 8 && *sent == hint, "{prefix} cut at {cut}: {kept}");
+        // Around the cut: the end of a string, a written line break before
+        // it, a colour, and a stalled stage's notice with words after it.
+        let places = [
+            ("curl -H 'X-Token: ", ""),
+            (r#"{"stdout":"done\n"#, ""),
+            ("it printed \u{1b}[32m", "…"),
+            ("it printed ", "..."),
+            ("timed out — Bash `curl -u crew:", "…` gave no result for 11 minutes"),
+        ];
+        for (prefix, body) in token_kinds() {
+            for (before, after) in places {
+                for cut in 0..=body.len() {
+                    let hint = format!("{before}{prefix}{}{after}", &body[..cut]);
+                    let mut w = Withholder::new(&[]);
+                    let sent = w.cut_text(&hint);
+                    // A dot it ends in could be the mark's.
+                    let dot = if body[..cut].ends_with('.') { "." } else { "" };
+                    let kept = if cut < 8 { (hint, 0) } else { (format!("{before}{REDACTED}{dot}{after}"), 1) };
+                    assert_eq!((sent, w.count()), kept, "{prefix} cut at {cut}");
+                }
             }
             // Eight characters of one in the middle of a text name it.
-            let named = serde_json::json!({ "text": format!("{prefix}{} is the one", &body[..8]) });
-            let mut entry = named.clone();
-            Withholder::new(&[]).entry(&mut entry);
-            assert_eq!(entry, named);
+            let named = format!("{prefix}{} is the one", &body[..8]);
+            assert_eq!(Withholder::new(&[]).cut_text(&named), named);
         }
 
-        // As the journal cuts them, and as it marks a cut.
-        let command = format!("curl https://api.build.test/v1/orders?page=2 -H 'Accept: application/json' -H 'X-Token: ghp_{}'", &body[..36]);
+        // As the journal cuts a command, a result and a stalled stage's
+        // command: an entry's strings and a stage's error.
+        let body = made_up(36);
+        let command = format!("curl https://api.build.test/v1/orders?page=2 -H 'Accept: application/json' -H 'X-Token: ghp_{body}'");
         let hint = crate::orchestrator::live::tool_hint(&serde_json::json!({ "command": command }));
-        let result = crate::orchestrator::live::summarize(&command);
-        let coloured = hint.replace("ghp_", "\u{1b}[32mghp_");
-        for cut in [hint.clone(), result, format!("{hint}…"), format!("{hint}..."), coloured] {
-            assert!(cut.contains(&body[..20]) && !cut.contains(&body[..36]), "{cut}");
-            let mut entry = Value::String(cut);
+        for cut in [hint, crate::orchestrator::live::summarize(&command)] {
+            assert!(cut.contains(&body[..20]) && !cut.contains(&body), "{cut}");
+            let mut entry = serde_json::json!({ "kind": "tool", "hint": cut });
             Withholder::new(&[]).entry(&mut entry);
-            let sent = entry.as_str().unwrap().replace("\u{1b}[32m", "");
-            assert!(sent.ends_with("-H 'X-Token: [redacted]"), "{sent}");
+            assert!(entry["hint"].as_str().unwrap().ends_with("-H 'X-Token: [redacted]"), "{entry}");
         }
+    }
 
-        // A saved one that no rule knows, from half of it on.
-        let known = [KnownSecret::new("sample", "plain-words-only-key-of-mine")];
-        for cut in 1..=28 {
-            let mut entry = Value::String(format!("it printed {}", &"plain-words-only-key-of-mine"[..cut]));
-            let before = entry.clone();
-            Withholder::new(&known).entry(&mut entry);
-            assert!(if cut < 14 { entry == before } else { entry == "it printed [redacted]" }, "{cut}: {entry}");
-        }
-
-        // Names that only start like a token, and stand-ins.
+    #[test]
+    fn names_that_start_like_a_token_stay_and_so_do_stand_ins() {
         for line in [
-            "npm run lint && echo $npm_config_registry", "echo $npm_lifecycle_event2", "pip install hf_transfer",
-            "pip install sk-learn-contrib-1.2.3", "crews run on xai-grok-2-latest", "GH_TOKEN=ghp_xxxxxxxxxxxxxxxx",
-            "put it in as ghp_YOUR_TOKEN_HERE", "put it in as ghp_AAAAAAAAAAAA",
+            "npm run lint && echo $npm_config_registry", "echo $npm_lifecycle_event2", "git switch npm_and_yarn-7d0b5b1f2a",
+            "cat npm_README.md", "code src/sk-Slider.tsx", "pip install hf_transfer", "serve hf_Llama-3.1-8B-Instruct",
+            "pip install sk-learn-contrib-1.2.3", "crews run on xai-grok-2-latest", "git switch glpat-rotation-2026",
+            "GH_TOKEN=ghp_xxxxxxxxxxxxxxxx", "put it in as glpat-YOUR-TOKEN-HERE", "put it in as ghp_AAAAAAAAAAAA",
+            r#"{"api_key":"your-key-here"#, r#"{"api_key":"$GH_KEY_q9x4Zr7k"#, r#"{"secret_name":"deploy-key-2026"#,
         ] {
-            let mut entry = Value::String(line.into());
-            Withholder::new(&[]).entry(&mut entry);
-            assert_eq!(entry, line);
+            for line in [line.to_string(), format!("Bash `{line}…` gave no result")] {
+                assert_eq!(Withholder::new(&[]).cut_text(&line), line);
+            }
         }
+    }
+
+    #[test]
+    fn a_value_whose_quote_was_cut_is_withheld() {
+        let value = made_up(49).split_off(6); // its first six are a word's
+        for before in [r#"{"api_key": ""#, "const apiKey = '", r#""client_secret":""#, r#"export SAMPLE_API_KEY=""#, r#"export DEPLOY_KEY=""#, "access_token: '"] {
+            for cut in 0..=43 {
+                for after in ["", "…", "…` gave no result for 11 minutes"] {
+                    let hint = format!("{before}{}{after}", &value[..cut]);
+                    let kept = if cut < 8 { hint.clone() } else { format!("{before}{REDACTED}{after}") };
+                    assert_eq!(Withholder::new(&[]).cut_text(&hint), kept);
+                }
+            }
+        }
+        // An unquoted one before the mark of a cut, and a password.
+        for (hint, kept) in [
+            ("Bash `API_KEY=q9x4Zr7k2…` gave no result", "Bash `API_KEY=[redacted]…` gave no result"),
+            ("Bash `DB_PASSWORD=correct-h…` gave no result", "Bash `DB_PASSWORD=[redacted]…` gave no result"),
+            ("Bash `DB_PASSWORD='correct h…` gave no result", "Bash `DB_PASSWORD='[redacted]…` gave no result"),
+            ("Bash `CACHE_KEY=node-modules-v3…` gave no result", "Bash `CACHE_KEY=node-modules-v3…` gave no result"),
+        ] {
+            assert_eq!(Withholder::new(&[]).cut_text(hint), kept);
+        }
+    }
+
+    #[test]
+    fn a_saved_credential_cut_short_is_withheld_from_half_of_it_on() {
+        // No rule knows it. Never under 12 characters, whatever its length.
+        for (saved, from) in [("plain-words-only-key-of-mine", 14), ("plain-words-only-key-of-min", 14), ("fourteen-chars", 12)] {
+            let known = [KnownSecret::new("sample", saved)];
+            for cut in 1..=saved.len() {
+                for after in ["", "…", "…` gave no result"] {
+                    let hint = format!("it printed {}{after}", &saved[..cut]);
+                    let kept = if cut < from { hint.clone() } else { format!("it printed {REDACTED}{after}") };
+                    assert_eq!(Withholder::new(&known).cut_text(&hint), kept, "{cut}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_token_and_what_a_cut_left_of_it_count_once() {
+        let token = |tail: &str| ["gh", "p_", &made_up(34), tail].concat();
+        let (one, other) = (token("Q2"), token("R3"));
+        let mut run = Withholder::new(&[]);
+        run.cut_text(&format!("printed {}", &one[..30]));
+        run.cut_text(&format!("printed {}", &one[..20]));
+        assert_eq!(run.count(), 1);
+        run.text(&format!("{one} and {other}"));
+        assert_eq!(run.count(), 2);
+        // The same across a run's two uploads, in either order.
+        let mut detail = Withholder::new(&[]);
+        detail.cut_text(&format!("printed {}", &one[..25]));
+        let (run, detail) = (run.into_seen(), detail.into_seen());
+        assert_eq!((run.count_with(&detail), detail.count_with(&run)), (2, 2));
+        assert_eq!(detail.count_with(&Seen::default()), 1);
     }
 
     #[test]
@@ -688,6 +809,15 @@ mod tests {
         }
         // A word right under it is the plan's.
         assert_eq!(text(&format!("{header}\n{body}\nThen")).0, "[redacted]\nThen");
+        // Lines a format escaped are its own too.
+        let part = |n: usize| made_up(n * 15)[(n - 1) * 15..].to_string();
+        let escaped = [part(1), part(2), part(3)].join("\\/");
+        assert_eq!(text(&format!("{header}\n{body}\n{escaped}\n{escaped}\n{rest}")).0, format!("[redacted]\n{rest}"));
+        // One in a diff takes no line of the next file, where another ends.
+        let end = lines[lines.len() - 1];
+        let next = adds("b.txt", &format!("kept\n{body}\n{end}\nlast"));
+        let (out, _) = diff(&(adds("a.txt", &format!("{header}\n{body}")) + &next));
+        assert!(out.ends_with(&adds("b.txt", "kept\n@@\nlast").replace("+@@", REDACTED).replace("+1,3 @@", "+1,4 @@")), "{out}");
         // One with lines left out still goes through its END.
         let elided = format!("{header}\n{body}\n...\n{}\n{rest}", lines[lines.len() - 1]);
         assert_eq!(text(&elided).0, format!("[redacted]\n{rest}"));

@@ -37521,6 +37521,15 @@ mod sync_contract_tests {
         status::snapshot().history_withheld.into_iter().map(|w| (w.id, w.count)).collect()
     }
 
+    /// What was withheld from an upload that held these made-up passwords.
+    fn made_up_seen(values: std::ops::Range<u64>) -> crate::withhold::Seen {
+        let mut w = crate::withhold::Withholder::new(&[]);
+        for n in values {
+            w.text(&format!("DB_PASSWORD=correct-battery-{n}"));
+        }
+        w.into_seen()
+    }
+
     /// A run on this Mac whose brief is `task`, as the runs list keeps it and
     /// as it goes to the sync service.
     fn run_with_task(task: &str) -> (crate::db::Db, crate::db::RunRow, SyncRun, tempfile::TempDir) {
@@ -37636,14 +37645,23 @@ mod sync_contract_tests {
         let of = |env: &[&str]| -> crate::mcp::McpServerConfig {
             serde_json::from_value(serde_json::json!({ "command": "sample", "secret_env": env })).unwrap()
         };
-        let servers = std::collections::HashMap::from([("sample".to_string(), of(&["HEADER", "SHORT", "GONE"]))]);
-        let mcp = MemoryStore::with(&[("sample/HEADER", " Bearer words-for-a-server "), ("sample/SHORT", "eleven-char")]);
+        let hook = format!("https://hooks.build.test/services/{}", "q9x4Zr7k2Vn8mB5t");
+        // Settings someone keeps there too: other text says the same.
+        let plain = ["Authorization", "/work/sample/config", "~/sample/config.json", "https://api.build.test/v1", "https://build.test/?page=orders"];
+        let kept = [(" Bearer words-for-a-server "), ("eleven-char"), &hook, "https://crew:words@build.test/v1"];
+        let values: Vec<(String, &str)> =
+            kept.into_iter().chain(plain).enumerate().map(|(n, value)| (format!("sample/V{n}"), value)).collect();
+        let names: Vec<&str> = values.iter().map(|(account, _)| &account["sample/".len()..]).chain(["GONE"]).collect();
+        let servers = std::collections::HashMap::from([("sample".to_string(), of(&names))]);
+        let mcp = MemoryStore::with(&values.iter().map(|(account, value)| (account.as_str(), *value)).collect::<Vec<_>>());
         let known = crate::secret_scan::known_secrets_in_keychain(&AppSettings::default(), &servers, &mcp, &MemoryStore::default());
         let mut w = crate::withhold::Withholder::new(&known);
         assert_eq!(
-            w.text("Bearer words-for-a-server; words-for-a-server; eleven-char"),
-            "[redacted]; [redacted]; eleven-char"
+            w.text(&format!("Bearer words-for-a-server; words-for-a-server; eleven-char; {hook}; https://crew:words@build.test/v1")),
+            "[redacted]; [redacted]; eleven-char; [redacted]; [redacted]"
         );
+        let ordinary = plain.join(", a ");
+        assert_eq!(w.text(&ordinary), ordinary);
     }
 
     #[tokio::test]
@@ -37708,7 +37726,8 @@ mod sync_contract_tests {
         let (in_both, in_detail) = (sample_token("bipw3A"), sample_token("Zq81Lw"));
         let (db, run, payload, _dir) = run_with_task(&format!("Use {in_both}."));
         let stage = db.list_run_stages(&run.id).unwrap().remove(0);
-        let entry = serde_json::json!({ "kind": "text", "text": format!("Used {in_both}, then {in_detail}.") });
+        // The journal also cut one short: the same one.
+        let entry = serde_json::json!({ "kind": "text", "text": format!("Used {in_both}, then {in_detail}."), "hint": format!("curl {}", &in_both[..30]) });
         let detail = || crate::sync::build_run_detail(run.id.clone(), std::slice::from_ref(&stage), |_| vec![entry.to_string()], &[]);
         let stored = || (200, r#"{"ok":true,"refused":[]}"#.to_string());
         let refused = serde_json::json!({ "ok": true, "count": 0, "refused": [{ "id": run.id, "reason": "run_cap" }] });
@@ -37826,6 +37845,13 @@ mod sync_contract_tests {
             assert!(!sent.contains(&token[..8]) && !sent.contains(&token[32..]), "{field} keeps a piece");
         }
         assert_eq!(w.count(), 1);
+
+        // An error quotes a command its notice already cut.
+        let mut row = stage_row(0.0);
+        row.error = Some(format!("timed out — Bash `curl -u {}…` gave no result for 11 minutes", &token[..24]));
+        let sent = crate::sync::build_stage_detail(&row, Vec::new(), &mut w);
+        assert_eq!(sent.error.as_deref(), Some("timed out — Bash `curl -u [redacted]…` gave no result for 11 minutes"));
+        assert_eq!(w.count(), 1, "the same token");
     }
 
     #[test]
@@ -37913,7 +37939,7 @@ mod sync_contract_tests {
 
         status::forget(SyncKind::History);
         assert!(status::snapshot().is_empty());
-        crate::sync::record_withheld("a", crate::sync::Upload::Run, [1].into());
+        crate::sync::record_withheld("a", crate::sync::Upload::Run, made_up_seen(0..1));
         let status = status::snapshot();
         assert!(!status.is_empty());
         assert!(status.for_disk().is_empty(), "and it isn't kept on disk");
@@ -37923,7 +37949,7 @@ mod sync_contract_tests {
     fn how_many_were_withheld_stays_in_memory_and_goes_with_the_toggle() {
         reset(true, false);
         use crate::sync::Upload;
-        let record = |id: &str, upload, values: std::ops::Range<u64>| crate::sync::record_withheld(id, upload, values.collect());
+        let record = |id: &str, upload, values| crate::sync::record_withheld(id, upload, made_up_seen(values));
         record("a", Upload::Detail, 0..2);
         record("b", Upload::Run, 0..1);
         record("a", Upload::Detail, 0..3);

@@ -102,11 +102,30 @@ const MIN_PREVIEW_LEN: usize = 16;
 /// The public prefixes a preview may keep, longest first (leftmost-first
 /// alternation): what tells an Anthropic key from an OpenAI one, never a
 /// character of the random part.
-static PUBLIC_PREFIX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!("^(?:{TOKEN_PREFIXES}|AKIA|ASIA)")).unwrap());
+static PUBLIC_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+    let prefixes: Vec<&str> = TOKEN_SHAPES.iter().map(|(prefix, _)| *prefix).collect();
+    Regex::new(&format!("^(?:{}|AKIA|ASIA)", prefixes.join("|"))).unwrap()
+});
 /// The prefixes of the tokens that open something by themselves (an AWS key
-/// id needs its secret).
-const TOKEN_PREFIXES: &str = "sk-ant-|sk-(?:proj|svcacct|admin)-|sk-or-v1-|sk-|github_pat_|gh[pousr]_|(?:sk|rk)_live_|xox[abprs]-|xapp-|AIza|xai-|gsk_|hf_|glpat-|npm_";
+/// id needs its secret), each with the characters its tokens are made of.
+const TOKEN_SHAPES: &[(&str, &str)] = &[
+    ("sk-ant-", r"[A-Za-z0-9_\-]"),
+    ("sk-(?:proj|svcacct|admin)-", r"[A-Za-z0-9_\-]"),
+    ("sk-or-v1-", "[0-9a-f]"),
+    ("sk-", "[A-Za-z0-9]"),
+    ("github_pat_", "[A-Za-z0-9_]"),
+    ("ghs_", r"[A-Za-z0-9_.\-]"), // a JWT in the current ones
+    ("gh[pour]_", "[A-Za-z0-9]"),
+    ("(?:sk|rk)_live_", "[A-Za-z0-9]"),
+    ("xox[abprs]-", r"[A-Za-z0-9\-]"),
+    ("xapp-", r"[A-Za-z0-9\-]"),
+    ("AIza", r"[A-Za-z0-9_\-]"),
+    ("xai-", "[A-Za-z0-9_]"),
+    ("gsk_", "[A-Za-z0-9]"),
+    ("hf_", "[A-Za-z]"),
+    ("glpat-", r"[A-Za-z0-9_.\-]"),
+    ("npm_", "[A-Za-z0-9]"),
+];
 
 /// `sk-ant-…9fQ2` for `value`, or `None` when it is too short to show any
 /// of it. Only for a value a prefixed token rule (or the AWS key id rule)
@@ -468,9 +487,10 @@ fn provider_name(id: &str) -> String {
 
 /// The credentials Octopush keeps in the Keychain rather than in `settings`
 /// that are worth matching exactly: the Epiku token and the values Settings'
-/// MCP `servers` are started with. Each store reads an item once per launch;
-/// one that can't be read is left out. For a copy that leaves this Mac, never
-/// a commit check.
+/// MCP `servers` are started with, short of one that is no secret by itself
+/// ([`is_plain_setting`]). Each is read once per launch, and one that can't be
+/// is left out ([`SecretStore::get_once`]). For a copy that leaves this Mac,
+/// never a commit check.
 pub fn known_secrets_in_keychain(
     settings: &crate::settings::AppSettings,
     servers: &HashMap<String, crate::mcp::McpServerConfig>,
@@ -478,27 +498,32 @@ pub fn known_secrets_in_keychain(
     epiku: &dyn SecretStore,
 ) -> Vec<KnownSecret> {
     let mut out = Vec::new();
-    let mut read = |label: &str, store: &dyn SecretStore, account: &str| {
-        let Ok(Some(value)) = store.get(account) else { return };
-        let value = value.trim();
-        out.push(KnownSecret::new(label, value));
-        // A header's value is also known without its scheme.
-        if let Some((scheme, bare)) = value.split_once(' ') {
-            if ["bearer", "basic"].contains(&scheme.to_ascii_lowercase().as_str()) {
-                out.push(KnownSecret::new(label, bare.trim()));
-            }
-        }
-    };
-    if let Some(base) = settings.epiku.as_ref().and_then(|e| normalized_base_url(&e.base_url).ok()) {
-        read("your Epiku token", epiku, &base);
+    let base = settings.epiku.as_ref().and_then(|e| normalized_base_url(&e.base_url).ok());
+    if let Some(token) = base.and_then(|base| epiku.get_once(&base)) {
+        out.push(KnownSecret::new("your Epiku token", token.trim()));
     }
     for (server, cfg) in servers {
-        for name in &cfg.secret_env {
-            read("your MCP server's value", mcp, &account(server, name));
+        for value in cfg.secret_env.iter().filter_map(|name| mcp.get_once(&account(server, name))) {
+            let value = value.trim();
+            // A header's value is also known without its scheme.
+            let bare = value.split_once(' ').filter(|(s, _)| ["bearer", "basic"].contains(&s.to_ascii_lowercase().as_str()));
+            for value in [Some(value), bare.map(|(_, bare)| bare.trim())].into_iter().flatten() {
+                if !is_plain_setting(value) {
+                    out.push(KnownSecret::new("your MCP server's value", value));
+                }
+            }
         }
     }
     out.retain(|k| k.value.len() >= MIN_KNOWN_SECRET_LEN);
     out
+}
+
+/// Whether a value someone keeps in the Keychain is a setting, which other
+/// text says too: a path, a single word (`Authorization`), or a URL with no
+/// password and no part that reads like a key (a webhook's does).
+fn is_plain_setting(value: &str) -> bool {
+    let url = value.contains("://") && !URL_PASSWORD.is_match(value) && !value.split(['/', '?', '&', '=']).any(reads_random);
+    url || value.starts_with(['/', '~', '.']) || (is_words(value) && value.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 /// Every credential in `settings` worth matching exactly: provider API keys,
@@ -708,11 +733,11 @@ static MCP_ENV_PAIR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#""([A-Z][A-Z0-9_]*)"\s*:\s*"([^"]*)""#).unwrap()
 });
 
+/// A name that says its string is a credential, in any case and any place.
+const GENERIC_NAME: &str =
+    r"[A-Za-z0-9_.\-]*(?:api[_\-]?key|apikey|secret|access[_\-]?token|auth[_\-]?token|passw(?:or)?d)[A-Za-z0-9_.\-]*";
 static GENERIC_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)\b[A-Za-z0-9_.\-]*(?:api[_\-]?key|apikey|secret|access[_\-]?token|auth[_\-]?token|passw(?:or)?d)[A-Za-z0-9_.\-]*["']?\s*(?::|=|:=|=>)\s*["']([^"'\s]{20,})["']"#,
-    )
-    .unwrap()
+    Regex::new(&format!(r#"(?i)\b{GENERIC_NAME}["']?\s*(?::|=|:=|=>)\s*["']([^"'\s]{{20,}})["']"#)).unwrap()
 });
 
 // ─── Plausibility filters ──────────────────────────────────────────────
@@ -1642,53 +1667,92 @@ pub(crate) fn carried_credentials(line: &str, env: bool) -> Vec<Bytes> {
         out.extend(real.map(|m| m.range()));
     }
     if env {
-        for c in INLINE_ASSIGN.captures_iter(line).chain(OPEN_ASSIGN.captures_iter(line)) {
+        let open = OPEN_ASSIGN.captures_iter(line).map(|c| (c, true));
+        for (c, open) in INLINE_ASSIGN.captures_iter(line).map(|c| (c, false)).chain(open) {
             let (Some(name), Some(v)) = (c.get(1), c.get(2)) else { continue };
-            let value = without_colours(v.as_str());
-            if variable_is_credential(name.as_str(), value.trim_matches(['"', '\''])) {
-                out.push(v.range());
+            // What marks a cut, or closes the quote around the command, is no
+            // part of the value, nor are the words after it.
+            let written = if open { v.as_str().split('…').next().unwrap_or_default() } else { v.as_str() };
+            let written = written.trim_end_matches(['…', '`']);
+            let value = without_colours(written);
+            let least = if open || v.as_str().contains('…') { CUT_MIN } else { MADE_UP_MIN };
+            if variable_is_credential(name.as_str(), value.trim_matches(['"', '\'']), least) {
+                out.push(v.start()..v.start() + written.len());
             }
         }
     }
     out
 }
 
+/// A made-up value is at least this long…
+const MADE_UP_MIN: usize = 16;
+/// …and one cut short is taken from this many of its characters on.
+const CUT_MIN: usize = 8;
+
 /// Whether `value` reads like the credential its variable's `name` says it
-/// is. The name's last word says it, a trailing number aside
-/// (`GIT_CONFIG_KEY_0`): `GIT_AUTHOR_NAME` and `SSH_KEY_PATH` name something
-/// else. A password or a secret can be any text, short of code that names one
-/// (`config.db.password`); a `KEY` or a `TOKEN` is as often a name
-/// (`JIRA_KEY`, `CACHE_KEY`), so its value has to read as made up
-/// ([`reads_random`]). Never `$TOKEN`, a placeholder, a number, a path or
-/// what is public by its name.
-fn variable_is_credential(name: &str, value: &str) -> bool {
+/// is. The name's last word says it, short of what only says which one: a
+/// number, a version or an environment ([`which_one`]). So `GIT_AUTHOR_NAME`
+/// and `SSH_KEY_PATH` name something else. A password or a secret can be any
+/// text, short of code that names one (`config.db.password`); a `KEY`, a
+/// `TOKEN` or an `AUTH` is as often a name (`JIRA_KEY`, `CACHE_KEY`), so its
+/// value has to read as made up ([`reads_made_up`], from `least` characters
+/// on). Never `$TOKEN`, a placeholder, a number, a path or what is public by
+/// its name.
+fn variable_is_credential(name: &str, value: &str, least: usize) -> bool {
     if !name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') || name.starts_with("NEXT_PUBLIC_") {
         return false;
     }
-    let name = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
     // Rails' own name for its signing key.
-    let name = if name == "SECRET_KEY_BASE" { "SECRET_KEY" } else { name };
+    let name = match which_one(name) {
+        "SECRET_KEY_BASE" => "SECRET_KEY",
+        name => name,
+    };
     let ends = |words: &[&str]| words.iter().any(|w| name.ends_with(w));
-    if !env_value_is_credential(value) || value.starts_with(['/', '~', '.']) {
+    if value.starts_with(['/', '~', '.']) || !(env_value_is_credential(value) || least == CUT_MIN && is_cut_value(value)) {
         return false;
     }
     if ends(&["PASSWORD", "PASSWD", "PWD", "SECRET", "CREDENTIAL", "CREDENTIALS"]) {
         // `correct.horse.battery` may be one: code says what it reads.
         return !(value.contains('.') && names_credential(value) && is_words(value));
     }
-    ends(&["KEY", "TOKEN"]) && !ends(&["PUBLIC_KEY", "PUBLISHABLE_KEY", "ANON_KEY"]) && reads_random(value)
+    let name = name.strip_suffix('S').unwrap_or(name);
+    let ends = |words: &[&str]| words.iter().any(|w| name.ends_with(w));
+    ends(&["KEY", "TOKEN", "AUTH"]) && !ends(&["PUBLIC_KEY", "PUBLISHABLE_KEY", "ANON_KEY"]) && reads_made_up(value, least)
+}
+
+/// `name` without what follows its last word and only says which one it is
+/// (`API_KEY_2`, `API_KEY_V2`, `DB_PASSWORD_PRODUCTION`, `API_KEY_CI_TEST_1`).
+fn which_one(name: &str) -> &str {
+    static WHICH: LazyLock<Regex> = LazyLock::new(|| {
+        let environments = "PROD|PRODUCTION|STAGING|STAGE|DEV|DEVELOPMENT|TEST|TESTING|LOCAL|LIVE|SANDBOX|PREVIEW|QA|UAT|CI";
+        Regex::new(&format!("(?:_(?:{environments}|V)?|[0-9]+)+$")).unwrap()
+    });
+    &name[..WHICH.find(name).map_or(name.len(), |m| m.start())]
+}
+
+/// [`reads_made_up`] of a whole value.
+fn reads_random(value: &str) -> bool {
+    reads_made_up(value, MADE_UP_MIN)
 }
 
 /// Whether `value` reads like a made-up key rather than a name for
-/// something: 16 or more characters with no space, a digit among them, and
-/// not words (digits alone are).
-fn reads_random(value: &str) -> bool {
-    value.len() >= 16
+/// something: `least` or more characters with no space, a digit among them,
+/// as varied as a random one, and not words (digits alone are).
+fn reads_made_up(value: &str, least: usize) -> bool {
+    // A short one can't have 3.5 bits a character.
+    let varied = (value.len() as f64).log2() - 0.5;
+    value.len() >= least
         && !value.contains(char::is_whitespace)
         && value.bytes().any(|b| b.is_ascii_digit())
-        && (shannon_entropy(value) >= 3.5 || is_hex_secret(value))
+        && (shannon_entropy(value) >= varied.min(3.5) || is_hex_secret(value))
         && !value.contains("://")
         && !is_words(value)
+}
+
+/// Whether the start of a value that was cut short could be a credential's:
+/// no stand-in, and no reference to another variable.
+fn is_cut_value(value: &str) -> bool {
+    value.len() >= CUT_MIN && !says_placeholder(value) && !value.starts_with('$')
 }
 
 /// Whether `value` is words, joined by hyphens, dots or the like
@@ -1702,23 +1766,49 @@ fn is_words(value: &str) -> bool {
     value.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).all(|w| WORD.is_match(w))
 }
 
-/// Where `text` ends in a credential cut short: a provider's prefix with 8 or
-/// more of its characters, or most of a `known` one. The journal keeps the
-/// first 120 characters of a command and of a result's first line, so a token
-/// can end there, too short for the rule that knows it whole.
-pub(crate) fn cut_credential(text: &str, known: &[KnownSecret]) -> Option<usize> {
-    static CUT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(&format!(r"\b(?:{TOKEN_PREFIXES})([A-Za-z0-9_.\-]{{8,}})\z")).unwrap()
+/// Where a text the journal may have cut holds a credential cut short, too
+/// short for the rule that knows it whole: a provider's prefix with
+/// [`CUT_MIN`] or more of its own characters, the value of a quoted `api_key`
+/// or the like whose closing quote is gone, or half or more of a `known` one
+/// (never under [`MIN_KNOWN_SECRET_LEN`] characters). The journal keeps the
+/// first 120 characters of a command and of a result's first line, and a
+/// stalled stage's notice the first 59 of its command and a `…` with more
+/// words after it: so each is looked for at the end of `text` and before a
+/// `…`. Colour codes and written line breaks read as spaces.
+pub(crate) fn cut_credentials(text: &str, known: &[KnownSecret]) -> Vec<Bytes> {
+    const END: &str = r"(?:…|\.\.\.\z|\z)";
+    static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+        let shapes: Vec<String> = TOKEN_SHAPES.iter().map(|(p, of)| format!("{p}{of}{{{CUT_MIN},}}")).collect();
+        Regex::new(&format!(r"\b({}){END}", shapes.join("|"))).unwrap()
     });
-    // What marks a cut isn't the token's.
-    let text = text.trim_end_matches(['…', '.']);
-    let token = CUT.captures(text).filter(|c| !is_plain_words(&c[1])).and_then(|c| c.get(0)).map(|m| m.start());
-    let of_known = |k: &KnownSecret| {
-        let least = MIN_KNOWN_SECRET_LEN.max(k.value.len() / 2);
-        let cuts = (least..k.value.len()).rev().filter_map(|n| k.value.get(..n));
-        cuts.into_iter().find(|start| text.ends_with(start)).map(|start| text.len() - start.len())
-    };
-    token.into_iter().chain(known.iter().filter_map(of_known)).min()
+    static QUOTED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(r#"(?i)\b{GENERIC_NAME}["']?\s*(?::|=|:=|=>)\s*["']([^"'\s…]{{{CUT_MIN},}}?){END}"#)).unwrap()
+    });
+    let text = colours_as_spaces(text);
+    let text = breaks_as_spaces(&text);
+    let mut out: Vec<Bytes> = Vec::new();
+    for token in TOKEN.captures_iter(&text).filter_map(|c| c.get(1)) {
+        // The dots after it mark the cut.
+        let written = token.as_str().trim_end_matches('.');
+        let rest = &written[PUBLIC_PREFIX.find(written).map_or(0, |m| m.end())..];
+        if rest.len() >= CUT_MIN && !is_plain_words(rest) {
+            out.push(token.start()..token.start() + written.len());
+        }
+    }
+    for value in QUOTED.captures_iter(&text).filter_map(|c| c.get(1)) {
+        if is_cut_value(value.as_str()) && reads_made_up(value.as_str(), CUT_MIN) {
+            out.push(value.range());
+        }
+    }
+    let ends = text.match_indices('…').map(|(at, _)| at).chain([text.trim_end_matches('.').len()]);
+    for end in ends {
+        out.extend(known.iter().filter_map(|k| {
+            let least = MIN_KNOWN_SECRET_LEN.max(k.value.len().div_ceil(2));
+            let mut starts = (least..k.value.len()).rev().filter_map(|n| k.value.get(..n));
+            starts.find(|start| text[..end].ends_with(start)).map(|start| end - start.len()..end)
+        }));
+    }
+    out
 }
 
 /// Lower-case words, with numbers when there are several, or a stand-in: what

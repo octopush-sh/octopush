@@ -575,7 +575,7 @@ pub(crate) fn record_withheld(run_id: &str, upload: Upload, seen: Seen) {
             Upload::Run => run.in_run = seen,
             Upload::Detail => run.in_detail = seen,
         }
-        run.count = u32::try_from(run.in_run.union(&run.in_detail).count()).unwrap_or(u32::MAX);
+        run.count = u32::try_from(run.in_run.count_with(&run.in_detail)).unwrap_or(u32::MAX);
         if run.count > 0 {
             s.history_withheld.push(run);
         }
@@ -1191,7 +1191,7 @@ pub fn build_stage_detail(
         // Never `null` on the wire (#1601). The detail has no marker of its
         // own; the run's stage summary carries it ([`sync_stage_of`]).
         cost_usd: finite_cost(s.cost_usd).unwrap_or(0.0),
-        error: s.error.as_deref().map(|e| cap_str(&withholder.text(e), 2_000)),
+        error: s.error.as_deref().map(|e| cap_str(&withholder.cut_text(e), 2_000)),
         artifact,
         journal,
         diff: s.diff_snapshot.as_deref().map(|d| cap_str(&withholder.diff(d), DIFF_CAP_CHARS)),
@@ -1207,7 +1207,7 @@ pub fn build_stage_detail(
 /// so the push doesn't measure it again (#1642).
 pub fn enforce_detail_budget(mut detail: SyncRunDetail) -> TrimmedDetail {
     let bytes = trim_detail(&mut detail, DETAIL_TOTAL_BUDGET);
-    TrimmedDetail { detail, bytes, seen: Seen::new() }
+    TrimmedDetail { detail, bytes, seen: Seen::default() }
 }
 
 /// A run detail past [`enforce_detail_budget`], the only way to make one,
@@ -1233,7 +1233,7 @@ impl TrimmedDetail {
     /// tested with this.
     #[cfg(test)]
     pub(crate) fn unmeasured(detail: SyncRunDetail) -> Self {
-        TrimmedDetail { detail, bytes: usize::MAX, seen: Seen::new() }
+        TrimmedDetail { detail, bytes: usize::MAX, seen: Seen::default() }
     }
 }
 
