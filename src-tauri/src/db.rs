@@ -8551,7 +8551,7 @@ impl Db {
                     max_iterations, parents, tools, custom_name, instructions,
                     session_id, resume_pending, baseline_commit, effort, blocked_questions,
                     escalate_model, escalate_effort, escalated, blocked_transcript, secret_hold,
-                    parallel_safe, co_writers, held_same_files
+                    parallel_safe, co_writers, held_same_files, resume_feedback
              FROM run_stages WHERE run_id = ?1 ORDER BY position",
         )?;
         let rows = stmt.query_map(params![run_id], |r| {
@@ -8598,6 +8598,7 @@ impl Db {
                 parallel_safe: r.get(36)?,
                 co_writers: parse_co_writers(co_writers),
                 held_same_files: r.get(38)?,
+                resume_feedback: r.get(39)?,
             }))
         })?;
         let (recorded, mut stages): (Vec<bool>, Vec<RunStageRow>) = rows.collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
@@ -10601,6 +10602,17 @@ impl Db {
         Ok(())
     }
 
+    /// Forget the budget baseline and context reading kept for a resume
+    /// (`resume_prior_cost_usd`, `resume_context_tokens`): the stage starts
+    /// without its session.
+    pub fn forget_stage_resume_baseline(&self, stage_id: &str) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE run_stages SET resume_prior_cost_usd = 0, resume_context_tokens = NULL WHERE id = ?1",
+            params![stage_id],
+        )?;
+        Ok(())
+    }
+
     pub fn get_stage_resume_context(&self, stage_id: &str) -> AppResult<Option<u64>> {
         let tokens: Option<i64> = self
             .conn
@@ -12402,6 +12414,10 @@ pub struct RunStageRow {
     /// An Action stage that waits, not started, for the director to see files
     /// that two stages changed side by side (#1944).
     pub held_same_files: bool,
+    /// The notes a Resume left out of the prompt because the session already
+    /// had them (`Db::set_stage_resume_feedback`). A Re-run starts without
+    /// the session, so it offers them with `feedback` (#1918).
+    pub resume_feedback: Option<String>,
 }
 
 /// Serialize a stored JSON string as its parsed value (or `null`) so a
