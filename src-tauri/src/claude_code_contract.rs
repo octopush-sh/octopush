@@ -3514,6 +3514,10 @@ fn the_refusal_is_read_in_the_ways_it_can_be_worded_and_in_nothing_else() {
         "Stopped before continuing another account's session.",
         "Stopped before continuing another account's or API key's session.",
         "Can't continue another account or API key's session.",
+        // Neither switch named (#1918).
+        "This session was started with an API key.",
+        "Error: this session was started with an API key, so it can't be resumed here",
+        "this session was started with an API key",
     ] {
         assert!(account_switch_refused_text(refusal), "{refusal}");
     }
@@ -3528,6 +3532,11 @@ fn the_refusal_is_read_in_the_ways_it_can_be_worded_and_in_nothing_else() {
         "Start a session with another account.",
         "The test covers another account's sessions.",
         "--allow-account-switching is not an option",
+        "This session was started with an API key that is no longer valid.",
+        "This session was started with an API key helper.",
+        "A new session was started with an API key.",
+        "This session will be started with an API key.",
+        "This session was started with an API keyring entry.",
     ] {
         assert!(!account_switch_refused_text(other), "{other}");
     }

@@ -1,4 +1,4 @@
-import type { HooksOff, RepoHooksNotice } from "./ipc";
+import type { HooksOff, RepoCut, RepoHooksNotice } from "./ipc";
 
 /** The launcher's line naming what the repo's own Claude Code config runs,
  *  e.g. "This repo's own Claude Code config runs 2 hooks and 1 MCP server.";
@@ -12,7 +12,7 @@ export function repoHooksLine(notice: RepoHooksNotice, sandboxed: boolean): stri
 }
 
 /** The command settings of a notice (#1620; none from an older reader). */
-function commandSettings(notice: RepoHooksNotice): { key: string; runs: string }[] {
+function commandSettings(notice: RepoHooksNotice): NonNullable<RepoHooksNotice["commandSettings"]> {
   return notice.commandSettings ?? [];
 }
 
@@ -141,6 +141,7 @@ export function runWithTheseTitle(notice: RepoHooksNotice): string {
   return [
     RUN_WITH_THESE_TITLE,
     notice.unread?.length || notice.incomplete ? "It can't tell when something it didn't read changes." : "",
+    repoHooksCutLine(notice) ? "It covers the whole of each command, the part too long to show here included." : "",
     notice.hooksOff || notice.skillShellsOff ? "What your Claude Code settings turn off isn't part of it: Octopush asks if that comes back on." : "",
   ].filter(Boolean).join(" ");
 }
@@ -162,35 +163,69 @@ const COMMAND_SETTING_WORDS: Record<string, string> = {
   env: "Sets environment variables",
 };
 
-/** One row per entry, mono, on one line (the line breaks of what runs, such
- *  as a fenced block's, become "; "; a name's come written out from Rust):
+/** An entry's row: on one line, and as it is written, which the opened row
+ *  shows. */
+export interface RepoHooksRow {
+  line: string;
+  whole: string;
+}
+
+/** One row per entry, mono:
  *  "PreToolUse Bash · ./scripts/guard.sh",
  *  "Runs as the skill loads · /deploy · git status --short" (a skill linked
  *  inside the repo adds "· read from .agents/skills/deploy/SKILL.md" before
  *  the command, #1899),
  *  "Gets the API key with · ./key.sh", "Claude Code may load
  *  .claude/skills/deploy, which Octopush didn't read: it is a link that
- *  leads outside this worktree". */
-export function repoHooksItems(notice: RepoHooksNotice): string[] {
+ *  leads outside this worktree". One too long to send whole ends by saying
+ *  how much is missing, and in which file it is (#1922). */
+export function repoHooksRows(notice: RepoHooksNotice): RepoHooksRow[] {
   return [
     ...runningHooks(notice).map(hookItem),
-    ...notice.servers.map((s) => `MCP ${s.name} · ${s.runs}`),
+    ...notice.servers.map((s) => `MCP ${s.name} · ${s.runs}${cutNote(s)}`),
     ...runningShells(notice).map(shellItem),
-    ...commandSettings(notice).map((s) => `${COMMAND_SETTING_WORDS[s.key] ?? s.key} · ${s.runs}`),
+    ...commandSettings(notice).map((s) => `${COMMAND_SETTING_WORDS[s.key] ?? s.key} · ${s.runs}${cutNote(s)}`),
     ...(notice.unread ?? []).map((u) => `Claude Code may load ${u.path}, which Octopush didn't read: it ${u.why}`),
-  ].map(oneLine);
+  ].map(row);
+}
+
+/** `repoHooksRows`, each on its one line. */
+export function repoHooksItems(notice: RepoHooksNotice): string[] {
+  return repoHooksRows(notice).map((r) => r.line);
 }
 
 function hookItem(h: RepoHooksNotice["hooks"][number]): string {
-  return `${h.event}${h.matcher ? ` ${h.matcher}` : ""} · ${h.runs}`;
+  return `${h.event}${h.matcher ? ` ${h.matcher}` : ""} · ${h.runs}${cutNote(h)}`;
 }
 
 function shellItem(s: RepoHooksNotice["skillShells"][number]): string {
-  return `Runs as the skill loads · /${s.skill}${s.from ? ` · read from ${s.from}` : ""} · ${s.command}`;
+  return `Runs as the skill loads · /${s.skill}${s.from ? ` · read from ${s.from}` : ""} · ${s.command}${cutNote(s)}`;
 }
 
-function oneLine(row: string): string {
-  return row.split("\n").join("; ");
+function cutNote({ cut }: { cut?: RepoCut }): string {
+  return cut ? `… (${cut.more} more ${cut.more === 1 ? "character" : "characters"} in ${cut.file})` : "";
+}
+
+/** `whole` as a row. Its line breaks (a fenced block's; a name's come written
+ *  out from Rust) become "; ", and blank lines go, so nothing after them is
+ *  pushed out of the line. */
+function row(whole: string): RepoHooksRow {
+  const lines = whole.split("\n");
+  return { whole, line: lines.length > 1 ? lines.filter((l) => l.trim()).join("; ") : whole };
+}
+
+/** What the notice says, on an amber line of its own, when some of what runs
+ *  is too long to show whole (#1922), or "": the files to read before
+ *  approving, since "Run with these" covers all of it. */
+export function repoHooksCutLine(notice: RepoHooksNotice): string {
+  const running = [...runningHooks(notice), ...notice.servers, ...runningShells(notice), ...commandSettings(notice)];
+  const files = [...new Set(running.flatMap((r) => (r.cut ? [r.cut.file] : [])))];
+  if (files.length === 0) return "";
+  const named = files.length > 3 ? [...files.slice(0, 2), `${files.length - 2} more files, each named in its row`] : files;
+  const list = named.length > 1 ? `${named.slice(0, -1).join(", ")} and ${named[named.length - 1]}` : named[0];
+  return notice.acknowledged
+    ? `Too long to show whole here: the rest is in ${list}. You approved all of it.`
+    : `Too long to show whole here: read the rest in ${list} before you approve. Run with these covers all of it.`;
 }
 
 /** What a run begun on `notice` keeps off (`ipc.startRun`), so the launcher's
@@ -222,13 +257,18 @@ export function repoHooksOffTitle(notice: RepoHooksNotice): string {
  *  Routine's row, Readiness): they aren't part of what it approves. */
 export const REPO_HOOKS_OFF_ROWS_LINE = "Off by your Claude Code settings, so not part of this approval:";
 
-/** The rows of what the user's own settings turn off, as `repoHooksItems`
+/** The rows of what the user's own settings turn off, as `repoHooksRows`
  *  writes them. */
-export function repoHooksOffItems(notice: RepoHooksNotice): string[] {
+export function repoHooksOffRows(notice: RepoHooksNotice): RepoHooksRow[] {
   return [
     ...(notice.hooksOff ? notice.hooks.map(hookItem) : []),
     ...(notice.skillShellsOff ? notice.skillShells.map(shellItem) : []),
-  ].map(oneLine);
+  ].map(row);
+}
+
+/** `repoHooksOffRows`, each on its one line. */
+export function repoHooksOffItems(notice: RepoHooksNotice): string[] {
+  return repoHooksOffRows(notice).map((r) => r.line);
 }
 
 /** The heading over the files Claude Code won't load (`notice.wontLoad`),

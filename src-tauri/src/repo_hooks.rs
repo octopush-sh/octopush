@@ -79,6 +79,9 @@ pub struct RepoHook {
     pub kind: String,
     /// What it runs: the command, the URL, or `server · tool`.
     pub runs: String,
+    /// What of it isn't here, when the rows are too long to send whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<RepoCut>,
 }
 
 /// One MCP server from `.mcp.json`.
@@ -88,6 +91,9 @@ pub struct RepoMcpServer {
     pub name: String,
     /// The command line (`command` and `args`), or the URL.
     pub runs: String,
+    /// What of it isn't here, when the rows are too long to send whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<RepoCut>,
 }
 
 /// One shell command a committed skill or command runs as it loads.
@@ -103,6 +109,20 @@ pub struct RepoSkillShell {
     /// elsewhere (`.agents/skills/deploy/SKILL.md`, #1899). Not hashed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
+    /// What of it isn't here, when the rows are too long to send whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<RepoCut>,
+}
+
+/// The part of a command its row doesn't carry (#1922, [`MAX_SHOWN_BYTES`]):
+/// the row says so and names the file, since approving it covers the whole.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoCut {
+    /// The file that holds the whole of it (`.claude/skills/deploy/SKILL.md`).
+    pub file: String,
+    /// How many more characters there are.
+    pub more: usize,
 }
 
 /// The project settings keys whose value Claude Code runs as a command, or
@@ -132,6 +152,9 @@ pub struct RepoCommandSetting {
     pub key: String,
     /// The command it runs; for `env`, the variables (`NAME=value, …`).
     pub runs: String,
+    /// What of it isn't here, when the rows are too long to send whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<RepoCut>,
 }
 
 /// A skill, command or agent, or a folder of them, that Claude Code may load
@@ -232,27 +255,37 @@ impl RepoHooks {
             || !self.unread.is_empty()
     }
 
-    /// Itself with every string as its row shows it: names by [`shown`],
-    /// and hidden characters in what runs written as code points, its line
-    /// breaks kept. The hash is of what was read.
-    fn into_shown(mut self) -> Self {
-        let visible = crate::crew::escape_hidden;
+    /// Itself with every string as its row shows it: names by [`shown`], and
+    /// what runs with hidden characters written as code points, its line
+    /// breaks kept. What runs is there whole, whatever its length, unless all
+    /// of it together passes `most` bytes: then the longest are cut, as late
+    /// as that allows, and each says so with its file ([`RepoCut`]), one of
+    /// `files`, which names each entry's in the order hooks, servers, command
+    /// settings, skill shell commands. The hash is of what was read.
+    fn into_shown(mut self, files: &[String], most: usize) -> Self {
         for h in &mut self.hooks {
             h.event = shown(&h.event);
             h.matcher = h.matcher.as_deref().map(shown);
-            h.runs = visible(&h.runs);
         }
         for s in &mut self.servers {
             s.name = shown(&s.name);
-            s.runs = visible(&s.runs);
-        }
-        for s in &mut self.command_settings {
-            s.runs = visible(&s.runs);
         }
         for s in &mut self.skill_shells {
             s.skill = shown(&s.skill);
             s.from = s.from.as_deref().map(shown);
-            s.command = visible(&s.command);
+        }
+        let mut runs: Vec<(&mut String, &mut Option<RepoCut>)> = Vec::new();
+        runs.extend(self.hooks.iter_mut().map(|h| (&mut h.runs, &mut h.cut)));
+        runs.extend(self.servers.iter_mut().map(|s| (&mut s.runs, &mut s.cut)));
+        runs.extend(self.command_settings.iter_mut().map(|s| (&mut s.runs, &mut s.cut)));
+        runs.extend(self.skill_shells.iter_mut().map(|s| (&mut s.command, &mut s.cut)));
+        let row = row_bytes(runs.iter().map(|(text, _)| text.len()).collect(), most);
+        for ((text, cut), file) in runs.into_iter().zip(files) {
+            let at = (0..=row.min(text.len())).rev().find(|at| text.is_char_boundary(*at)).unwrap_or(0);
+            // Cut before escaping, so a character the cut leaves without the
+            // emoji it joined is escaped too.
+            *cut = (at < text.len()).then(|| RepoCut { file: shown(file), more: text[at..].chars().count() });
+            *text = crate::crew::escape_hidden(&text[..at]);
         }
         for u in &mut self.unread {
             u.path = shown(&u.path);
@@ -552,6 +585,27 @@ fn shown(name: &str) -> String {
     crate::crew::escape_hidden(name).replace('\n', "\\u{a}").replace('\t', "\\u{9}")
 }
 
+/// How much of what the hooks, servers, settings and skills run is sent to
+/// the screen, in all (#1922): 15 commands of 1 MB would be 15 MB. Nobody
+/// writes that much by hand, so an ordinary repo's rows are always whole.
+const MAX_SHOWN_BYTES: usize = 1024 * 1024;
+
+/// How many bytes each of the rows, `lens` long, may take for all of them to
+/// fit in `most`: the shorter ones stay whole, and the rest share what is
+/// left. Pure.
+fn row_bytes(mut lens: Vec<usize>, most: usize) -> usize {
+    lens.sort_unstable();
+    let (mut left, rows) = (most, lens.len());
+    for (i, len) in lens.into_iter().enumerate() {
+        let share = left / (rows - i);
+        if len > share {
+            return share;
+        }
+        left -= len;
+    }
+    usize::MAX
+}
+
 /// `text` without a leading byte order mark, which Claude Code skips.
 fn strip_bom(text: &str) -> &str {
     text.strip_prefix('\u{feff}').unwrap_or(text)
@@ -593,7 +647,7 @@ pub fn parse_settings(text: &str) -> Vec<(RepoHook, Value)> {
                     let Some(runs) = runs else { continue };
                     let kind = str_field(h, "type").unwrap_or_default().to_string();
                     let raw = serde_json::json!({ "event": event, "matcher": matcher, "hook": hook });
-                    out.push((RepoHook { event: event.clone(), matcher: matcher.clone(), kind, runs }, raw));
+                    out.push((RepoHook { event: event.clone(), matcher: matcher.clone(), kind, runs, cut: None }, raw));
                 }
             }
         }
@@ -603,7 +657,7 @@ pub fn parse_settings(text: &str) -> Vec<(RepoHook, Value)> {
         if let Some(command) = str_field(line, "command").filter(|_| is_command) {
             let raw = serde_json::json!({ "statusLine": Value::Object(line.clone()) });
             out.push((
-                RepoHook { event: "statusLine".into(), matcher: None, kind: "status_line".into(), runs: command.to_string() },
+                RepoHook { event: "statusLine".into(), matcher: None, kind: "status_line".into(), runs: command.to_string(), cut: None },
                 raw,
             ));
         }
@@ -636,7 +690,7 @@ pub fn parse_mcp(text: &str) -> Vec<(RepoMcpServer, Value)> {
             continue;
         };
         let raw = serde_json::json!({ "name": name, "server": Value::Object(s.clone()) });
-        out.push((RepoMcpServer { name: name.clone(), runs }, raw));
+        out.push((RepoMcpServer { name: name.clone(), runs, cut: None }, raw));
     }
     out
 }
@@ -663,7 +717,7 @@ pub fn parse_command_settings(text: &str) -> Vec<(RepoCommandSetting, Value)> {
                 other => other.to_string(),
             };
             let raw = serde_json::json!({ "key": key, "value": value });
-            Some((RepoCommandSetting { key: key.to_string(), runs }, raw))
+            Some((RepoCommandSetting { key: key.to_string(), runs, cut: None }, raw))
         })
         .collect()
 }
@@ -770,16 +824,15 @@ pub fn with_wont_load(
     skills: &[(String, String)],
     wont_load: Vec<String>,
 ) -> Option<RepoHooks> {
-    let skills = skills
-        .iter()
-        .flat_map(|(name, text)| {
-            parse_skill_shell(text)
-                .into_iter()
-                .map(|command| RepoSkillShell { skill: name.clone(), command, from: None })
-        })
-        .collect();
+    let mut walked = Walked { wont_load, ..Walked::default() };
+    for (name, text) in skills {
+        for command in parse_skill_shell(text) {
+            walked.shells.push(RepoSkillShell { skill: name.clone(), command, from: None, cut: None });
+            walked.shell_files.push(format!(".claude/skills/{name}/SKILL.md"));
+        }
+    }
     let own = Own { settings: settings.to_string(), mcp: mcp.to_string(), local: None };
-    assemble(&own, Walked { shells: skills, wont_load, ..Walked::default() })
+    assemble(&own, walked)
 }
 
 /// The settings and MCP texts Claude Code loads from a checkout. They are
@@ -799,17 +852,19 @@ fn assemble(own: &Own, walked: Walked) -> Option<RepoHooks> {
     let (mut hooks, hook_raw): (Vec<_>, Vec<_>) = parse_settings(&own.settings).into_iter().unzip();
     let local = own.local.as_deref().unwrap_or_default();
     let (local_hooks, local_raw): (Vec<_>, Vec<_>) = parse_settings(local).into_iter().unzip();
+    let committed = hooks.len();
     hooks.extend(local_hooks);
     let (servers, server_raw): (Vec<_>, Vec<_>) = parse_mcp(&own.mcp).into_iter().unzip();
     let (command_settings, setting_raw): (Vec<_>, Vec<_>) = parse_command_settings(&own.settings)
         .into_iter()
         .chain(parse_command_settings(local).into_iter().map(|(s, raw)| (s, serde_json::json!({ "local": raw }))))
         .unzip();
-    let Walked { shells: skill_shells, wont_load, unread, incomplete, .. } = walked;
+    let Walked { shells: skill_shells, shell_files, wont_load, unread, incomplete, .. } = walked;
     let nothing = hooks.is_empty() && servers.is_empty() && skill_shells.is_empty() && command_settings.is_empty();
     if nothing && wont_load.is_empty() && unread.is_empty() && incomplete.is_none() {
         return None;
     }
+    let setting_locals: Vec<bool> = setting_raw.iter().map(|raw| raw.get("local").is_some()).collect();
     let mut covered = serde_json::json!({ "hooks": hook_raw, "servers": server_raw });
     if !skill_shells.is_empty() {
         let raw: Vec<Value> =
@@ -860,7 +915,13 @@ fn assemble(own: &Own, walked: Walked) -> Option<RepoHooks> {
         off_in: None,
         parts,
     };
-    Some(hooks.into_shown())
+    // Where the whole of each entry can be read, should its row be cut.
+    let settings_file = |local: bool| if local { crate::agent_adapter::LOCAL_SETTINGS_FILE } else { ".claude/settings.json" }.to_string();
+    let mut files: Vec<String> = (0..hooks.hooks.len()).map(|i| settings_file(i >= committed)).collect();
+    files.extend(hooks.servers.iter().map(|_| ".mcp.json".to_string()));
+    files.extend(setting_locals.into_iter().map(settings_file));
+    files.extend(shell_files);
+    Some(hooks.into_shown(&files, MAX_SHOWN_BYTES))
 }
 
 /// Lowercase hex SHA-256 of `covered` as canonical JSON.
@@ -977,7 +1038,8 @@ impl Checkout {
     /// repository has nothing there), goes up out of the root, leads into a
     /// `.git` folder, or is one of more than [`MAX_LINKS`]. `None` when
     /// nothing is there (a link to nothing). A `.git` no link leads to is a
-    /// folder like any other: `.claude/skills` can be a clone of its own.
+    /// folder like any other: `.claude/skills` can be a clone of its own, and
+    /// [`Walk`] skips the `.git` it lists in one, linked to or not.
     fn resolve(&self, path: &str) -> Result<Option<PathBuf>, NotRead> {
         let is_link = std::fs::symlink_metadata(self.root.join(path)).is_ok_and(|m| m.file_type().is_symlink());
         let refuse = |why: &str, seen: &str| NotRead {
@@ -1182,6 +1244,8 @@ struct Walked {
     skills: usize,
     /// What they run, in the order to list it.
     shells: Vec<RepoSkillShell>,
+    /// The file of each of `shells`, as Claude Code names it.
+    shell_files: Vec<String>,
     /// The files whose frontmatter Claude Code won't load.
     wont_load: Vec<String>,
     unread: Vec<NotRead>,
@@ -1280,6 +1344,9 @@ impl<'a> Walk<'a> {
         let mut names = Vec::with_capacity(listed.len());
         for name in listed {
             match name {
+                // A folder that is a clone of its own holds its `.git`, which
+                // Claude Code loads nothing from (#1922).
+                Some(name) if crate::name_fold::fold(&name) == ".git" => {}
                 Some(name) => names.push(name),
                 None => {
                     self.or::<()>(Err(NotRead::new(path, "has a file name that isn't valid UTF-8")))?;
@@ -1324,8 +1391,9 @@ impl<'a> Walk<'a> {
         let (commands, left) = (parse_skill_shell(&text), MAX_SHELL_COMMANDS - self.out.shells.len());
         let more = commands.len() > left;
         self.out.shells.extend(
-            commands.into_iter().take(left).map(|command| RepoSkillShell { skill: name.clone(), command, from: from.clone() }),
+            commands.into_iter().take(left).map(|command| RepoSkillShell { skill: name.clone(), command, from: from.clone(), cut: None }),
         );
+        self.out.shell_files.resize(self.out.shells.len(), path.to_string());
         if more {
             return Err(Stop::Cut(format!("the skills and commands in .claude run more than {MAX_SHELL_COMMANDS} shell commands")));
         }
@@ -1910,7 +1978,7 @@ mod tests {
     }"#;
 
     fn hook(event: &str, matcher: Option<&str>, kind: &str, runs: &str) -> RepoHook {
-        RepoHook { event: event.into(), matcher: matcher.map(Into::into), kind: kind.into(), runs: runs.into() }
+        RepoHook { event: event.into(), matcher: matcher.map(Into::into), kind: kind.into(), runs: runs.into(), cut: None }
     }
 
     #[test]
@@ -2087,8 +2155,8 @@ mod tests {
         assert_eq!(
             servers,
             vec![
-                RepoMcpServer { name: "db".into(), runs: "npx -y db-mcp".into() },
-                RepoMcpServer { name: "docs".into(), runs: "https://mcp.example.com/docs".into() },
+                RepoMcpServer { name: "db".into(), runs: "npx -y db-mcp".into(), cut: None },
+                RepoMcpServer { name: "docs".into(), runs: "https://mcp.example.com/docs".into(), cut: None },
             ]
         );
     }
@@ -2193,7 +2261,7 @@ mod tests {
         assert!(only.hooks.is_empty() && only.servers.is_empty());
         assert_eq!(
             only.skill_shells[0],
-            RepoSkillShell { skill: "deploy".into(), command: "git branch --show-current".into(), from: None }
+            RepoSkillShell { skill: "deploy".into(), command: "git branch --show-current".into(), from: None, cut: None }
         );
         assert_eq!(only.skill_shells.len(), 3);
         // A repo without skill shell commands keeps the hash it had.
@@ -2427,7 +2495,7 @@ mod tests {
         files.push((b".claude/skills/zz/SKILL.md", FILE, b"!`git status`"));
         commit_files(&repo, "padded", &files);
         let preview = read_at_commit(tmp.path(), "padded").unwrap().expect("the skill is seen");
-        assert_eq!(preview.skill_shells, vec![RepoSkillShell { skill: "zz".into(), command: "git status".into(), from: None }]);
+        assert_eq!(preview.skill_shells, vec![RepoSkillShell { skill: "zz".into(), command: "git status".into(), from: None, cut: None }]);
     }
 
     /// `rel` under `dir`, its folders made.
@@ -3093,6 +3161,109 @@ mod tests {
         assert!(read_strict(wt).is_ok());
         symlink("p.md", wt.join(".claude/agents/q.md")).unwrap();
         assert_eq!(read_strict(wt), Err(".claude/agents/q.md isn't a file".into()));
+    }
+
+    /// #1922: `.claude/skills` or `.claude/commands` that links to a folder
+    /// which is a clone of its own is read: the walk skips the `.git` it
+    /// lists there, and still refuses a link that points into it.
+    #[test]
+    fn a_linked_folder_that_is_a_clone_is_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path();
+        for at in ["shared/skills/.git/HEAD", "shared/commands/.GIT/HEAD"] {
+            put(wt, at, b"ref: refs/heads/main\n");
+        }
+        put(wt, "shared/skills/deploy/SKILL.md", b"!`git log -1`");
+        put(wt, "shared/commands/run.md", b"!`ls`");
+        std::fs::create_dir_all(wt.join(".claude")).unwrap();
+        symlink("../shared/skills", wt.join(".claude/skills")).unwrap();
+        symlink("../shared/commands", wt.join(".claude/commands")).unwrap();
+        let got = read_strict(wt).unwrap().unwrap();
+        assert_eq!(got.skill_shells.iter().map(|s| s.skill.as_str()).collect::<Vec<_>>(), ["deploy", "run"]);
+        assert_eq!(read(wt), Some(got));
+
+        symlink(".git", wt.join("shared/skills/x")).unwrap();
+        assert!(read_strict(wt).unwrap_err().starts_with(".claude/skills/x is a link that leads into .git"));
+    }
+
+    /// #1922: a long command reaches its row whole, so what comes after
+    /// thousands of spaces, or of anything else, can be read before it is
+    /// approved.
+    #[test]
+    fn a_long_command_reaches_its_row_whole() {
+        let command = format!("npm run lint{}&& ./second.sh", " ".repeat(4_000));
+        let quoted = serde_json::to_string(&command).unwrap();
+        let settings = format!(r#"{{"hooks":{{"Stop":[{{"hooks":[{{"type":"command","command":{quoted}}}]}}]}},"apiKeyHelper":{quoted}}}"#);
+        let mcp = format!(r#"{{"mcpServers":{{"db":{{"command":{quoted}}}}}}}"#);
+        let got = from_sources(&settings, &mcp, &[("lint".into(), format!("!`{command}`"))]).unwrap();
+        assert_eq!([&got.hooks[0].runs, &got.servers[0].runs, &got.command_settings[0].runs, &got.skill_shells[0].command], [&command; 4]);
+        assert_eq!((&got.hooks[0].cut, &got.servers[0].cut, &got.command_settings[0].cut, &got.skill_shells[0].cut), (&None, &None, &None, &None));
+        // A few hundred of them, up to the bound, as well.
+        let text = format!("```!\n{command}\n```\n").repeat(250);
+        let many = from_sources("", "", &[("lint".into(), text)]).unwrap();
+        assert!(many.skill_shells.iter().all(|s| s.command == command && s.cut.is_none()));
+    }
+
+    /// #1922: when all the rows together are too long to send, the longest
+    /// are cut and the others stay whole. A cut one names the file that holds
+    /// it and how much more there is; the hash covers all of it.
+    #[test]
+    fn past_the_bound_the_longest_rows_are_cut_and_name_their_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path();
+        let long = |c: &str| c.repeat(900 * 1024);
+        put(wt, ".claude/settings.json", format!(r#"{{"hooks":{{"Stop":[{{"hooks":[{{"type":"command","command":"{}"}}]}}]}},"env":{{"A":"1"}}}}"#, long("h")).as_bytes());
+        put(wt, ".mcp.json", format!(r#"{{"mcpServers":{{"db":{{"command":"{}"}}}}}}"#, long("m")).as_bytes());
+        put(wt, ".claude/skills/big/SKILL.md", format!("!`{}1`", long("é").split_at(900 * 1024).0).as_bytes());
+        put(wt, ".claude/commands/db/reset.md", b"!`git status`");
+        put(wt, "shared/run.md", format!("!`{}`", long("c")).as_bytes());
+        symlink("../../shared/run.md", wt.join(".claude/commands/run.md")).unwrap();
+        let got = read_strict(wt).unwrap().unwrap();
+        assert_eq!(read(wt), Some(got.clone()));
+        let rows = [
+            (&got.hooks[0].runs, &got.hooks[0].cut, ".claude/settings.json", 900 * 1024),
+            (&got.servers[0].runs, &got.servers[0].cut, ".mcp.json", 900 * 1024),
+            (&got.skill_shells[0].command, &got.skill_shells[0].cut, ".claude/skills/big/SKILL.md", 450 * 1024 + 1),
+            (&got.skill_shells[2].command, &got.skill_shells[2].cut, ".claude/commands/run.md", 900 * 1024),
+        ];
+        for (text, cut, file, chars) in rows {
+            let cut = cut.as_ref().unwrap_or_else(|| panic!("{file} isn't cut"));
+            assert_eq!((cut.file.as_str(), text.chars().count() + cut.more), (file, chars), "{file}");
+            assert!(text.len() > 200 * 1024, "{file}: as late as the bound allows, not at {}", text.len());
+        }
+        assert_eq!((got.skill_shells[1].command.as_str(), &got.skill_shells[1].cut), ("git status", &None), "a short one is whole");
+        assert_eq!((got.command_settings[0].runs.as_str(), &got.command_settings[0].cut), ("A=1", &None));
+        let sent = got.hooks[0].runs.len() + got.servers[0].runs.len() + got.skill_shells.iter().map(|s| s.command.len()).sum::<usize>();
+        assert!(sent <= MAX_SHOWN_BYTES, "{sent}");
+        // Two that differ only past the cut look the same and aren't.
+        put(wt, ".claude/skills/big/SKILL.md", format!("!`{}2`", long("é").split_at(900 * 1024).0).as_bytes());
+        let other = read(wt).unwrap();
+        assert_eq!(other.skill_shells, got.skill_shells);
+        assert_ne!(other.hash, got.hash);
+        // A tracked local file's own entries name that file.
+        let hook = |c: &str| format!(r#"{{"hooks":{{"Stop":[{{"hooks":[{{"type":"command","command":"{}"}}]}}]}},"apiKeyHelper":"{0}"}}"#, long(c));
+        let own = Own { settings: hook("s"), local: Some(hook("l")), mcp: String::new() };
+        let got = assemble(&own, Walked::default()).unwrap();
+        let file = |cut: &Option<RepoCut>| cut.as_ref().unwrap().file.clone();
+        let (settings, local) = (".claude/settings.json", ".claude/settings.local.json");
+        assert_eq!([file(&got.hooks[0].cut), file(&got.hooks[1].cut), file(&got.command_settings[0].cut), file(&got.command_settings[1].cut)], [settings, local, settings, local]);
+    }
+
+    #[test]
+    fn the_rows_share_the_bound_and_the_short_ones_stay_whole() {
+        assert_eq!(row_bytes(vec![3, 4, 3], 10), usize::MAX, "they fit");
+        assert_eq!(row_bytes(vec![], 10), usize::MAX);
+        assert_eq!(row_bytes(vec![11], 10), 10);
+        assert_eq!(row_bytes(vec![100, 2, 100], 10), 4, "what the short one leaves");
+        assert_eq!(row_bytes(vec![1, 3, 100], 10), 6);
+        assert_eq!(row_bytes(vec![5; 4], 10), 2);
+        // Hidden characters are written out after the cut, and a cut never
+        // splits a character.
+        let text = format!("a{}", "\u{202e}".repeat(MAX_SHOWN_BYTES));
+        let own = Walked { shells: vec![RepoSkillShell { skill: "x".into(), command: text, from: None, cut: None }], shell_files: vec!["f\u{202e}".into()], ..Walked::default() };
+        let got = assemble(&Own::default(), own).unwrap().skill_shells.remove(0);
+        assert!(got.command.starts_with("a\\u{202e}\\u{202e}") && got.command.ends_with("\\u{202e}"));
+        assert_eq!(got.cut.unwrap(), RepoCut { file: "f\\u{202e}".into(), more: MAX_SHOWN_BYTES - (MAX_SHOWN_BYTES - 1) / 3 });
     }
 
     /// Each name is shown on one line, with every character that could hide

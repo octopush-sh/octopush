@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ipc, type ClaudeCliVersion, type ClaudeModelFloorNote, type CodexTrustNote, type Effort, type HooksOff, type PipelineStage, type PipelineWithStages, type RepoCrew, type RepoHooksNotice, type RunEstimate, type StageSubstrate } from "../lib/ipc";
 import {
-  REPO_HOOKS_CHANGED_LINE, RUN_WITH_THESE, repoHooksApproval, repoHooksApprovedLine, repoHooksApproves, repoHooksIncompleteLine, repoHooksItems,
-  repoHooksKeptOff, repoHooksLine, repoHooksOffItems, repoHooksOffLine, repoHooksOffTitle, runWithTheseTitle, SKILL_SHELL_OFF_LABEL, SKILL_SHELL_OFF_NOTE, WONT_LOAD_LINE,
+  REPO_HOOKS_CHANGED_LINE, RUN_WITH_THESE, repoHooksApproval, repoHooksApprovedLine, repoHooksApproves, repoHooksCutLine, repoHooksIncompleteLine,
+  repoHooksKeptOff, repoHooksLine, repoHooksOffLine, repoHooksOffRows, repoHooksOffTitle, repoHooksRows, runWithTheseTitle, SKILL_SHELL_OFF_LABEL, SKILL_SHELL_OFF_NOTE, WONT_LOAD_LINE,
 } from "../lib/repoHooks";
+import { RepoHookRows } from "./RepoHookRows";
 import { Switch } from "./settings/shared";
 import { dragHasFiles, openDroppedCrew } from "../lib/crew";
 import { useCrewImportStore } from "../stores/crewImportStore";
@@ -434,6 +435,11 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
   };
   const sandboxed = missionRunsSandboxed(execIsolation, gitIsolation);
   const hooksLine = repoHooks ? repoHooksLine(repoHooks, sandboxed) : "";
+  const hooksCut = repoHooks && repoHooksCutLine(repoHooks) ? (
+    <p data-testid="launcher-repo-hooks-cut" className="m-0 mt-1 break-words text-[12.5px] leading-[1.5] text-octo-warning">
+      {repoHooksCutLine(repoHooks)}
+    </p>
+  ) : null;
   // An Action stage on Codex outside a sandboxed mission can't commit.
   const codexCommitLine = selected ? codexCommitNote(effectiveStages, overrides, roles, execIsolation) : null;
   // A read-only Codex stage in a sandboxed (or readonly) mission is refused
@@ -871,12 +877,9 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                         />
                       </button>
                       <Reveal open={hooksOpen} id="launcher-repo-hooks-list">
-                        <ul className="m-0 mt-0.5 list-none p-0">
-                          {repoHooksItems(repoHooks).map((item, i) => (
-                            <li key={i} title={item} className="truncate font-mono text-[11px] text-octo-mute">{item}</li>
-                          ))}
-                        </ul>
+                        <RepoHookRows rows={repoHooksRows(repoHooks)} />
                       </Reveal>
+                      {hooksCut}
                     </>
                   ) : (
                     <>
@@ -886,11 +889,8 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                         </p>
                       )}
                       {hooksLine && <p className="m-0 text-[12.5px] leading-[1.5] text-octo-sage">{hooksLine}</p>}
-                      <ul className="m-0 mt-0.5 list-none p-0">
-                        {repoHooksItems(repoHooks).map((item, i) => (
-                          <li key={i} title={item} className="truncate font-mono text-[11px] text-octo-mute">{item}</li>
-                        ))}
-                      </ul>
+                      <RepoHookRows rows={repoHooksRows(repoHooks)} />
+                      {hooksCut}
                       {hooksApproval !== "none" && repoHooks.projectId && (
                         <Button
                           variant="quiet"
@@ -914,11 +914,7 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                       className="mt-1"
                     >
                       <p className="m-0 text-[12px] leading-[1.5] text-octo-mute">{repoHooksOffLine(repoHooks)}</p>
-                      <ul className="m-0 mt-0.5 list-none p-0">
-                        {repoHooksOffItems(repoHooks).map((item, i) => (
-                          <li key={i} title={item} className="truncate font-mono text-[11px] text-octo-mute">{item}</li>
-                        ))}
-                      </ul>
+                      <RepoHookRows rows={repoHooksOffRows(repoHooks)} />
                     </div>
                   )}
                   {repoHooks.incomplete && (
