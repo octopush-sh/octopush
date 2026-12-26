@@ -618,7 +618,7 @@ fn settings_doc(path: &Path) -> Option<Value> {
 /// `name` (a file's or folder's, or a sentence that has one) on one line,
 /// each character that could hide or reorder it, or break its line, written
 /// as its code point (`\u{202e}`).
-fn shown(name: &str) -> String {
+pub(crate) fn shown(name: &str) -> String {
     crate::crew::escape_hidden(name).replace('\n', "\\u{a}").replace('\t', "\\u{9}")
 }
 

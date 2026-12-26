@@ -4,8 +4,9 @@
  * turning sync off doesn't delete what's already on Octopush's servers.
  */
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import type { Entitlement } from "../../lib/ipc";
+import type { SyncSummaryMachine } from "../../lib/types";
 
 const getSyncPrefs = vi.fn();
 const setSyncPref = vi.fn();
@@ -635,6 +636,73 @@ describe("AccountPane — what Octopush's servers hold (#1633)", () => {
     await screen.findByTestId("sync-summary");
     unmount();
     expect(useSyncPrefsStore.getState().summary).toBeNull();
+  });
+});
+
+describe("AccountPane — the Macs the runs came from (#1940)", () => {
+  const mac = (machineId: string, machineName: string | null, count: number, thisMac = false) => ({
+    machineId, machineName, count, details: 0, newestCreatedAt: "2025-03-02T12:00:00Z", thisMac,
+  });
+  const held = (machines: SyncSummaryMachine[], machinesMore = 0) => ({
+    runs: { count: 9, details: 0, lastUpdatedAt: null, machines, machinesMore },
+    library: { count: 0, lastUpdatedAt: null },
+  });
+  const open = async (summary: unknown) => {
+    setup("pro");
+    getSyncPrefs.mockResolvedValue({ historySync: true, librarySync: false });
+    getSyncSummary.mockResolvedValue(summary);
+    render(<AccountPane />);
+    await screen.findByTestId("sync-summary");
+  };
+  const HOW = "Each Mac stops sending when you turn history sync off on it.";
+
+  it("lists them with this one marked, and says how to stop another", async () => {
+    await open(held([mac("a", "Sample Laptop", 1200, true), mac("b", null, 1)], 3));
+    const list = screen.getByTestId("sync-macs");
+    expect(list).toHaveAttribute("data-tour", "settings-account-sync-macs");
+    expect(list).toHaveClass("octo-fade-in", "text-octo-mute");
+    expect(screen.getAllByRole("listitem", { hidden: false }).filter((li) => list.contains(li)).map((li) => li.textContent)).toEqual([
+      "Sample Laptop· this Mac · 1,200 runs · newest run Mar 2, 2025",
+      "A Mac with no name· 1 run · newest run Mar 2, 2025",
+      "+3 more",
+    ]);
+    expect(list).toHaveTextContent(HOW);
+    expect(screen.getByText("Sample Laptop")).toHaveAttribute("title", "Sample Laptop");
+    expect(within(list).getByTitle("Other Macs these runs came from")).toHaveTextContent("+3 more");
+  });
+
+  it("with this Mac alone, has nothing to say about another", async () => {
+    await open(held([mac("a", "Sample Laptop", 9, true)]));
+    expect(screen.getByTestId("sync-macs")).toHaveTextContent("this Mac");
+    expect(screen.getByTestId("sync-macs")).not.toHaveTextContent(HOW);
+  });
+
+  it("with every Mac listed, has no line for more", async () => {
+    await open(held([mac("a", "Sample Laptop", 9, true), mac("b", "Old work Mac", 2)], 0));
+    const list = screen.getByTestId("sync-macs");
+    expect(within(list).getAllByRole("listitem")).toHaveLength(2);
+    expect(list).not.toHaveTextContent(/\+|more/);
+  });
+
+  it.each([
+    ["signed out", { signedIn: false, historySync: true }],
+    ["both syncs off", { signedIn: true, historySync: false }],
+  ])("%s, isn't shown, whatever was read before", async (_, { signedIn, historySync }) => {
+    setup("pro");
+    if (!signedIn) useAuthStore.setState({ status: { signedIn: false, email: null, name: null }, loaded: true });
+    getSyncPrefs.mockResolvedValue({ historySync, librarySync: false });
+    useSyncPrefsStore.setState({ summary: held([mac("a", "Sample Laptop", 9, true)]) });
+    render(<AccountPane />);
+    await waitFor(() => expect(getSyncPrefs).toHaveBeenCalled());
+    await act(async () => {});
+    expect(useSyncPrefsStore.getState().summary).not.toBeNull();
+    expect(screen.queryByTestId("sync-macs")).toBeNull();
+    expect(screen.queryByTestId("sync-summary")).toBeNull();
+  });
+
+  it("shows nothing when the service doesn't say", async () => {
+    await open({ runs: { count: 9, details: 0, lastUpdatedAt: null }, library: { count: 0, lastUpdatedAt: null } });
+    expect(screen.queryByTestId("sync-macs")).toBeNull();
   });
 });
 
