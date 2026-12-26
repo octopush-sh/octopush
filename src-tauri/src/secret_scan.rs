@@ -1535,6 +1535,21 @@ static INLINE_ASSIGN: LazyLock<[Regex; 2]> = LazyLock::new(|| {
         Regex::new(&format!(r#"{EDGE}([A-Za-z_][A-Za-z0-9_]*)=(\\*"[^"]*"|\\*'[^']*'|[^\s"']+)"#)).unwrap(),
     ]
 });
+/// Every assignment on `line`, one inside another's quotes too
+/// (`ENV="API_KEY=… make"`): group 1 its name, group 2 its value.
+fn inline_assignments(line: &str) -> impl Iterator<Item = regex::Captures<'_>> {
+    INLINE_ASSIGN.iter().flat_map(move |re| {
+        let mut at = 0;
+        std::iter::from_fn(move || {
+            let found = re.captures_at(line, at)?;
+            let value = found.get(2)?;
+            let quoted = value.as_str().trim_start_matches('\\').starts_with(['"', '\'']);
+            at = if quoted { value.start() } else { value.end() };
+            Some(found)
+        })
+    })
+}
+
 /// What stands around a value and isn't its own.
 const AROUND_VALUE: [char; 3] = ['"', '\'', '\\'];
 
@@ -1740,7 +1755,7 @@ pub(crate) fn carried_credentials(line: &str, env: bool) -> Vec<Bytes> {
     }
     if env {
         let open = OPEN_ASSIGN.captures_iter(line).map(|c| (c, true));
-        for (c, open) in INLINE_ASSIGN.iter().flat_map(|re| re.captures_iter(line)).map(|c| (c, false)).chain(open) {
+        for (c, open) in inline_assignments(line).map(|c| (c, false)).chain(open) {
             let (Some(name), Some(v)) = (c.get(1), c.get(2)) else { continue };
             // What marks a cut, or closes the quote around the command, is no
             // part of the value, nor are the words after it.

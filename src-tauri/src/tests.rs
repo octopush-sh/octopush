@@ -29905,6 +29905,15 @@ mod secret_guard_tests {
         assert_eq!(redact_text(&text, &[]), clean);
     }
 
+    /// A value near a key id goes whole, and not only the part of it that
+    /// reads like the id's secret.
+    #[test]
+    fn a_value_beside_an_aws_key_id_is_redacted_whole() {
+        let (id, secret, value) = (format!("AKIA{}", rnd(41, 16, UPPER)), rnd(7, 40, B62), format!("{}%29{}", rnd(3, 4, B62), rnd(9, 40, B62)));
+        let text = format!("{id} {secret}\naccess_token: '{value}'");
+        assert_eq!(redact_text(&text, &[]), "[redacted] [redacted]\naccess_token: '[redacted]'");
+    }
+
     /// JSON inside a shell command, or inside other JSON: its quotes are
     /// escaped, and the value ends before the backslash of its last one.
     #[test]
@@ -29975,6 +29984,9 @@ mod secret_guard_tests {
             assert_eq!(redact_line(&line, &[]), kept(&line));
             assert_eq!(crate::withhold::Withholder::new(&[]).text(&line), kept(&line));
         }
+        // One whose name stands in a value between escaped quotes.
+        let line = format!(r#"{{\"password\": \"the_names_of_all_api_key": "{v}""#);
+        assert!(!redact_line(&line, &[]).contains(&v));
         for line in [format!(r#"password=\"the_names_of_all_api_key="{v}""#), format!(r#"{{\"body\": "api_key": "{v}\""#)] {
             assert_eq!(scan_one("src/app.ts", &[&line]).len(), 1, "{line}");
         }
@@ -38703,7 +38715,9 @@ mod sync_contract_tests {
         let held = status::snapshot();
         assert_eq!((held.history_runs_held, &held.history_held_details), (true, &vec![run.id.clone()]));
         assert!(!held.is_empty());
+        // Turning sync off forgets both.
         status::forget(SyncKind::History);
+        assert_eq!(status::snapshot(), Default::default());
         *mcp.unreadable.lock() = None;
         keep(Err("not JSON".into()));
         orch.upload_ended_run(&run.id).unwrap().await.unwrap();
@@ -38742,6 +38756,64 @@ mod sync_contract_tests {
         assert!(requests(&seen)[4].body.contains(&run.id));
         // Nothing waits: the line is gone.
         assert!(status::snapshot().history_held_details.is_empty() && !status::snapshot().history_runs_held);
+        crate::sync::test_keychain::set(None);
+        test_settings_path::set(None);
+    }
+
+    /// As the app does it: the backfill, and no pull after it when it answers
+    /// with an error (`historyStore.backfill`).
+    #[tokio::test]
+    async fn a_held_backfill_keeps_the_newest_details_for_a_later_launch() {
+        reset(true, false);
+        let (db, first, _, dir) = run_with_task("Look at the orders page.");
+        test_settings_path::set(Some(dir.path().join("settings.json")));
+        let mcp = Arc::new(crate::mcp::secrets::MemoryStore::with(&[("sample/SAMPLE_VALUE", "words-for-a-server")]));
+        crate::sync::test_keychain::set(Some((Ok(sample_server()), mcp.clone(), Arc::new(crate::mcp::secrets::MemoryStore::default()))));
+        let ended = |db: &crate::db::Db| {
+            let id = db.create_run("sample-ws", &first.pipeline_id, "Another.", None, None, &[]).unwrap();
+            db.set_run_status(&id, "completed", true).unwrap();
+            id
+        };
+        // The first one is the tenth newest: its detail failed when it ended.
+        let mut newest = vec![first.id.clone()];
+        newest.extend((0..9).map(|_| ended(&db)));
+        let older = db.create_run("sample-ws", &first.pipeline_id, "Still going.", None, None, &[]).unwrap();
+        let db = parking_lot::Mutex::new(db);
+        let client = reqwest::Client::new();
+
+        *mcp.unreadable.lock() = Some("sample/SAMPLE_VALUE".into());
+        let answer = crate::commands::push_history(&client, &db).await;
+        assert!(answer.unwrap_err().to_string().contains("couldn't be read"));
+        assert_eq!(status::snapshot().history_held_details, newest, "the ten newest, the oldest first");
+
+        // Ten more end, and the next launch can read it. The account holds the
+        // details of those ten, and says the first one's is missing.
+        let later: Vec<String> = (0..10).map(|_| ended(&db.lock())).collect();
+        let disk = serde_json::to_string(&status::snapshot().for_disk()).unwrap();
+        status::with(|s| *s = crate::sync::SyncStatus::deserialize_lenient(&mut serde_json::Deserializer::from_str(&disk)).unwrap());
+        *mcp.unreadable.lock() = None;
+        let pulled: Vec<serde_json::Value> = newest.iter().chain(&later).map(|id| serde_json::json!({
+            "run_id": id, "machine_id": THIS_MAC, "status": "completed",
+            "created_at": "2026-11-01T12:00:00+00:00", "has_detail": *id != first.id,
+        })).collect();
+        let ok = || (200, r#"{"ok":true,"refused":[]}"#.to_string());
+        let mut script = vec![ok(), (200, serde_json::json!({ "runs": pulled }).to_string())];
+        script.extend((0..10).map(|_| ok()));
+        let (base, seen) = scripted(script).await;
+        test_net::set(Some(base), token());
+        assert_eq!(crate::commands::push_history(&client, &db).await.unwrap(), 20);
+        crate::commands::pull_history(&client, &db, Some(true)).await.unwrap();
+        let sent = requests(&seen);
+        let details: Vec<String> = sent[2..]
+            .iter()
+            .map(|r| {
+                assert_eq!(r.path(), "/api/sync-run-detail");
+                serde_json::from_str::<serde_json::Value>(&r.body).unwrap()["run_id"].as_str().unwrap().to_string()
+            })
+            .collect();
+        newest.reverse();
+        assert_eq!(details, newest, "and no other");
+        assert!(status::snapshot().history_held_details.is_empty() && !sent.iter().any(|r| r.body.contains(&older)));
         crate::sync::test_keychain::set(None);
         test_settings_path::set(None);
     }
@@ -38785,6 +38857,11 @@ mod sync_contract_tests {
         let report = crate::sync::heal_run_details(&client, &blind, &Local(false)).await;
         assert_eq!(report.attempted, ["r9", "r8", "r3", "r2", "r1"]);
         assert_eq!(held(), ["r2"]);
+        // Too large to send, it never will be.
+        crate::sync::hold_details([&run_id(1)]);
+        let large = crate::sync::TrimmedDetail::unmeasured(crate::sync::SyncRunDetail { run_id: run_id(1), stages: Vec::new(), withheld: 0 });
+        assert_eq!(crate::sync::push_run_detail(&client, large).await, PushOutcome::Refused);
+        assert_eq!(held(), ["r2"]);
         // Nor does one stop waiting when its request fails.
         let none = crate::sync::RunPull { incremental: true, ..Default::default() };
         crate::sync::heal_run_details(&client, &none, &Local(false)).await;
@@ -38807,11 +38884,15 @@ mod sync_contract_tests {
         crate::sync::hold_details([&"r1".to_string()]);
         let mut s = AppSettings { history_sync_enabled: true, ..Default::default() };
         crate::sync::merge_status_into(&mut s);
+        // With nothing else recorded, it is still something to keep.
+        let file = serde_json::to_value(&s).unwrap();
+        assert_eq!(file["lastSyncAttempt"], serde_json::json!({ "history": null, "library": null, "historyHeldDetails": ["r1"] }));
+        assert!(!crate::sync::SyncStatus { history_runs_held: true, ..Default::default() }.is_empty());
         let read = |attempt: serde_json::Value| -> Vec<String> {
             let settings: AppSettings = serde_json::from_value(serde_json::json!({ "lastSyncAttempt": attempt })).unwrap();
             settings.last_sync_attempt.history_held_details
         };
-        assert_eq!(read(serde_json::to_value(&s.last_sync_attempt).unwrap()), ["r1"]);
+        assert_eq!(read(file["lastSyncAttempt"].clone()), ["r1"]);
         // A file from before it, and one that was edited by hand.
         assert!(read(serde_json::json!({ "history": { "at": "2026-11-09T14:02:00Z", "outcome": "sent", "count": 1 } })).is_empty());
         assert!(read(serde_json::json!({ "historyHeldDetails": "r1" })).is_empty());

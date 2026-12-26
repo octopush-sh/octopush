@@ -4100,16 +4100,23 @@ impl crate::sync::LocalRunDetails for DbRunDetails<'_> {
 /// upserts by run id so re-running it is idempotent. Returns how many runs the
 /// service stored (a run it refused isn't counted, #1603); errors when the
 /// metadata push itself failed or was held
-/// ([`crate::sync::PushOutcome::Held`]). Run details are healed after the pull that
-/// follows (`history_sync_pull` with `heal_details`, #1624), once the pull
-/// says which ones the account lacks.
+/// ([`crate::sync::PushOutcome::Held`]). Run details are healed after the pull
+/// that follows (`history_sync_pull` with `heal_details`, #1624), once the pull
+/// says which ones the account lacks. After an error the app makes no pull, so
+/// a held push puts the details that heal would have looked at on the list of
+/// those that wait ([`crate::sync::SyncStatus::history_held_details`]).
 #[tauri::command]
 pub async fn history_sync_push_all(state: State<'_, AppState>) -> AppResult<usize> {
     if !crate::sync::sync_active(crate::sync::SyncKind::History) {
         return Ok(0);
     }
+    push_history(crate::chat_engine::shared_http_client(), &state.db).await
+}
+
+/// [`history_sync_push_all`] past its gate, on the database it is given.
+pub(crate) async fn push_history(client: &reqwest::Client, db: &parking_lot::Mutex<crate::db::Db>) -> AppResult<usize> {
     let runs = {
-        let db = state.db.lock();
+        let db = db.lock();
         let machine_id = match db.get_or_create_machine_id() {
             Ok(id) if !id.is_empty() => id,
             _ => return Ok(0), // can't mint an id → skip (empty would mis-attribute)
@@ -4120,11 +4127,13 @@ pub async fn history_sync_push_all(state: State<'_, AppState>) -> AppResult<usiz
             .map(|r| crate::sync::build_run_payload(&db, r, &machine_id))
             .collect::<Vec<_>>()
     };
-    let client = crate::chat_engine::shared_http_client();
+    // The heal's window, oldest first.
+    let newest: Vec<String> = runs.iter().take(crate::sync::DETAIL_HEAL_RECENT).rev().map(|r| r.run_id.clone()).collect();
     // Report a failed metadata push (offline / 5xx / no session) so the first
     // backfill after turning sync on can say so; the launch caller ignores it.
     let pushed = crate::sync::push_runs_report(client, runs).await;
     if pushed.outcome == crate::sync::PushOutcome::Held {
+        crate::sync::hold_details(&newest);
         return Err(AppError::Other("A credential you saved couldn't be read, so your runs wait.".into()));
     }
     if pushed.outcome.is_failure() {
