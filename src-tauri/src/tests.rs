@@ -1029,7 +1029,7 @@ mod workspace_tests {
             loop_target_position: None, loop_max_iterations: 0, loop_mode: None,
             loop_iterations: 0, diff_snapshot: None, max_iterations: 25, parents: vec![],
             tools: None, custom_name: None, instructions: None, session_id: None,
-            resume_pending: false, baseline_commit: None, blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![], held_same_files: false,
+            resume_pending: false, baseline_commit: None, blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![], held_same_files: false, resume_feedback: None,
             escalate_model: None, escalate_effort: None, escalated: false,
         };
         let huge = format!(
@@ -1064,7 +1064,7 @@ mod workspace_tests {
             loop_target_position: None, loop_max_iterations: 0, loop_mode: None,
             loop_iterations: 0, diff_snapshot: Some("+line\n".repeat(15_000)), max_iterations: 25,
             parents: vec![], tools: None, custom_name: None, instructions: None,
-            session_id: None, resume_pending: false, baseline_commit: None, blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![], held_same_files: false,
+            session_id: None, resume_pending: false, baseline_commit: None, blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![], held_same_files: false, resume_feedback: None,
             escalate_model: None, escalate_effort: None, escalated: false,
         };
         // 16 stages ≈ 16 × ~96KB capped diffs ≈ >1.5MB serialized before the budget.
@@ -5481,8 +5481,11 @@ mod run_crud_tests {
         // The reset every loop-back, re-run and escalation goes through clears a note.
         db.set_stage_resume_feedback(&stage, Some("Add an index.")).unwrap();
         assert_eq!(db.get_stage_resume_feedback(&stage).unwrap().as_deref(), Some("Add an index."));
+        // The stage carries it to the app, where a Re-run offers it (#1918).
+        assert_eq!(db.list_run_stages(&run).unwrap()[0].resume_feedback.as_deref(), Some("Add an index."));
         db.reset_run_stage(&stage, None, Some("Drop it.")).unwrap();
         assert_eq!(db.get_stage_resume_feedback(&stage).unwrap(), None);
+        assert_eq!(db.list_run_stages(&run).unwrap()[0].resume_feedback, None);
     }
 
     #[test]
@@ -20622,7 +20625,7 @@ mod ancestry_tests {
             session_id: None,
             resume_pending: false,
             baseline_commit: None,
-            blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![], held_same_files: false,
+            blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![], held_same_files: false, resume_feedback: None,
         }
     }
 
@@ -36855,7 +36858,7 @@ mod sync_contract_tests {
             loop_target_position: None, loop_max_iterations: 0, loop_mode: None,
             loop_iterations: 0, diff_snapshot: None, max_iterations: 25, parents: vec![],
             tools: None, custom_name: None, instructions: None, session_id: None,
-            resume_pending: false, baseline_commit: None, blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![], held_same_files: false,
+            resume_pending: false, baseline_commit: None, blocked_questions: None, blocked_transcript: None, secret_hold: None, parallel_safe: false, co_writers: vec![], held_same_files: false, resume_feedback: None,
             escalate_model: None, escalate_effort: None, escalated: false,
         }
     }

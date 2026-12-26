@@ -830,7 +830,10 @@ impl Orchestrator {
 
     /// Whether the failed attempt `s` (its fresh row) ran nothing: it spent
     /// nothing, used no tokens and reported no turn or context reading, so it
-    /// stopped before its first turn.
+    /// stopped before its first turn. Only Claude CLI stages record a context
+    /// reading, so another CLI's attempt that broke before it reported any
+    /// spend, tokens or turns reads as one that ran nothing too: its next
+    /// Resume sends the session its feedback again, a repeat, never a loss.
     fn ran_nothing(&self, s: &crate::db::RunStageRow) -> AppResult<bool> {
         if s.cost_usd > 0.0 || s.input_tokens > 0 || s.output_tokens > 0 {
             return Ok(false);

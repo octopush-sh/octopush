@@ -8511,7 +8511,7 @@ impl Db {
                     max_iterations, parents, tools, custom_name, instructions,
                     session_id, resume_pending, baseline_commit, effort, blocked_questions,
                     escalate_model, escalate_effort, escalated, blocked_transcript, secret_hold,
-                    parallel_safe, co_writers, held_same_files
+                    parallel_safe, co_writers, held_same_files, resume_feedback
              FROM run_stages WHERE run_id = ?1 ORDER BY position",
         )?;
         let rows = stmt.query_map(params![run_id], |r| {
@@ -8558,6 +8558,7 @@ impl Db {
                 parallel_safe: r.get(36)?,
                 co_writers: parse_co_writers(co_writers),
                 held_same_files: r.get(38)?,
+                resume_feedback: r.get(39)?,
             }))
         })?;
         let (recorded, mut stages): (Vec<bool>, Vec<RunStageRow>) = rows.collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
@@ -12373,6 +12374,10 @@ pub struct RunStageRow {
     /// An Action stage that waits, not started, for the director to see files
     /// that two stages changed side by side (#1944).
     pub held_same_files: bool,
+    /// The notes a Resume left out of the prompt because the session already
+    /// had them (`Db::set_stage_resume_feedback`). A Re-run starts without
+    /// the session, so it offers them with `feedback` (#1918).
+    pub resume_feedback: Option<String>,
 }
 
 /// Serialize a stored JSON string as its parsed value (or `null`) so a

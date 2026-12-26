@@ -955,8 +955,16 @@ function DecisionBar({
   const startFresh = (t: number) => (onStartFresh ? onStartFresh(t) : onReject("", t));
   // The notes a halted stage was given (a review's findings, answers, what
   // Start fresh put in its prompt): a Re-run keeps them, and its editor
-  // starts with them, rather than replacing them with nothing (#1918).
-  const notes = failed ? blockedStage.feedback?.trim() ?? "" : "";
+  // starts with them, rather than replacing them with nothing (#1918). After
+  // a Resume, the ones its session already had sit in `resumeFeedback`; the
+  // Re-run starts without the session, so they come first, as the backend
+  // joins them (`join_feedback`).
+  const notes = failed
+    ? [blockedStage.resumeFeedback, blockedStage.feedback]
+        .map((n) => n?.trim() ?? "")
+        .filter(Boolean)
+        .join("\n\n")
+    : "";
   const rerun = (t: number) => onReject(notes, t);
   const rerunTitle = notes ? "The notes the stage was given go in the prompt again" : undefined;
   // The stage's own title (its custom name, else its role): two stages of
