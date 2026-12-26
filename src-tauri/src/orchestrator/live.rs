@@ -118,10 +118,16 @@ impl<'a> LiveEmitter<'a> {
     }
 }
 
+/// The most characters the journal keeps of a tool call and of a result's
+/// first line, with no mark where it cut one.
+pub(crate) const HINT_CHARS: usize = 120;
+/// The same for a line of a notice.
+pub(crate) const NOTICE_CHARS: usize = 200;
+
 /// A descriptive one-line hint from a tool-call input object (path/command/…),
 /// else the first string value, else "".
 pub fn tool_hint(input: &Value) -> String {
-    tool_hint_line(input).chars().take(120).collect()
+    tool_hint_line(input).chars().take(HINT_CHARS).collect()
 }
 
 /// [`tool_hint`]'s first line, uncut — for a caller that redacts it before
@@ -139,7 +145,7 @@ pub fn tool_hint_line(input: &Value) -> &str {
 /// First line of a tool result, capped to 120 chars — for the result detail line.
 pub fn summarize(result: &str) -> String {
     let first = result.trim().lines().next().unwrap_or("").trim();
-    first.chars().take(120).collect()
+    first.chars().take(HINT_CHARS).collect()
 }
 
 /// tool_result `content` is a string OR an array of `{type,text}` blocks.
@@ -169,7 +175,7 @@ fn is_cli_subagent_tool(name: &str) -> bool {
 
 /// First line of an upstream message, capped to 200 chars.
 fn one_line(s: &str) -> String {
-    s.trim().lines().next().unwrap_or("").trim().chars().take(200).collect()
+    s.trim().lines().next().unwrap_or("").trim().chars().take(NOTICE_CHARS).collect()
 }
 
 /// The first non-empty string among `keys` of `v`.
@@ -357,7 +363,7 @@ pub fn entries_in(v: &Value, scope: &crate::orchestrator::evidence::Scope) -> Ve
                             let hint = input
                                 .and_then(|i| i.get("description"))
                                 .and_then(Value::as_str)
-                                .map(|d| d.chars().take(120).collect::<String>())
+                                .map(|d| d.chars().take(HINT_CHARS).collect::<String>())
                                 .or_else(|| input.map(tool_hint))
                                 .unwrap_or_default();
                             json!({ "kind": "tool", "tool": name, "hint": hint })

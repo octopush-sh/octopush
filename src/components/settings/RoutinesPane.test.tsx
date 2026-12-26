@@ -58,7 +58,8 @@ describe("RoutinesPane repo hooks (#1596)", () => {
     const unapproved = {
       projectId: "pa", projectName: "alpha", routineIds: ["Nightly", "Weekly"],
       hash: "ab".repeat(32), acknowledged: false, changedSinceAck: false, wontLoad: [],
-      hooks: [{ event: "Stop", matcher: null, kind: "command", runs: "say done" }], servers: [{ name: "db", runs: "npx db" }], skillShells: [],
+      hooks: [{ event: "Stop", matcher: null, kind: "command", runs: "say done" }], skillShells: [],
+      servers: [{ name: "db", runs: "npx db", fields: [{ name: "headersHelper", value: "./scripts/headers.sh" }] }],
     };
     hooksMock.list = [unapproved];
     useRoutinesStore.setState({ routines: [routine("Nightly", "pa"), routine("Other", "pb"), routine("Weekly", "pa")] });
@@ -69,6 +70,8 @@ describe("RoutinesPane repo hooks (#1596)", () => {
     expect(notes[0]).toHaveTextContent("This repo's own Claude Code config runs 1 hook and 1 MCP server.");
     expect(notes[0]).toHaveAttribute("data-tour", "routines-repo-hooks");
     expect(notes[1]).not.toHaveAttribute("data-tour");
+    // Each opens to every field of the server's entry (#2092).
+    expect(notes[1].innerHTML).toContain("MCP db · npx db\n  headersHelper · ./scripts/headers.sh");
     const buttons = screen.getAllByRole("button", { name: "Run with these" });
     expect(buttons).toHaveLength(2);
     await act(async () => fireEvent.click(buttons[0]));

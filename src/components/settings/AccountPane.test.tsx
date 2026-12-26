@@ -394,6 +394,25 @@ describe("AccountPane — runs the sync service refused (#1603)", () => {
     expect(screen.queryByTestId("sync-history-refused")).toBeNull();
   });
 
+  it("says that runs wait while a saved credential can't be read", async () => {
+    setup("pro");
+    getSyncPrefs.mockResolvedValue({ historySync: true, librarySync: false });
+    getSyncStatus.mockResolvedValue({
+      history: { at: "2026-11-09T14:02:00Z", outcome: "sent", count: 1 },
+      library: null,
+      historyRunsHeld: true,
+    });
+    render(<AccountPane />);
+    const line = await screen.findByTestId("sync-history-held");
+    expect(line).toHaveTextContent(/couldn't be read.*wait for the next launch\.$/);
+    expect(line).toHaveClass("text-octo-warning", "octo-fade-in");
+    expect(line).toHaveAttribute("data-tour", "settings-account-sync-history-held");
+    // What waits, all of it, and what to do.
+    const title = line.getAttribute("title");
+    expect(title).toContain("let it read the Keychain");
+    expect(title).toMatch(/briefs and figures.*journals, artifacts and diffs/);
+  });
+
   it("at the run cap, says how many of this Mac's runs aren't synced", async () => {
     setup("pro");
     getSyncPrefs.mockResolvedValue({ historySync: true, librarySync: false });

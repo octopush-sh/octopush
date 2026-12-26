@@ -823,7 +823,7 @@ describe("PipelineSetup Claude Code version preflight", () => {
         { event: "PreToolUse", matcher: "Bash", kind: "command", runs: "./scripts/guard.sh" },
         { event: "statusLine", matcher: null, kind: "status_line", runs: "~/.claude/status.sh" },
       ],
-      servers: [{ name: "db", runs: "npx -y db-mcp" }],
+      servers: [{ name: "db", runs: "npx -y db-mcp", fields: [{ name: "headersHelper", value: "./scripts/headers.sh" }] }],
       skillShells: [],
       hash: "ab".repeat(32),
       wontLoad: [],
@@ -837,6 +837,9 @@ describe("PipelineSetup Claude Code version preflight", () => {
     expect(note).toHaveTextContent("This repo's own Claude Code config runs 1 hook, a status line and 1 MCP server.");
     expect(note).toHaveTextContent("PreToolUse Bash · ./scripts/guard.sh");
     expect(note).toHaveTextContent("MCP db · npx -y db-mcp");
+    // Under it, each other field of its entry (#2092).
+    expect(screen.getByText("MCP db · npx -y db-mcp").closest("li")).not.toHaveClass("pl-4");
+    expect(screen.getByText("headersHelper · ./scripts/headers.sh").closest("li")).toHaveClass("pl-4");
     expect(note).not.toHaveTextContent("inside the sandbox");
     expect(note.querySelector(".text-octo-warning")).toBeNull();
     act(() => useMissionsStore.setState({ missionByWorkspaceId: { w1: { execIsolation: "sandbox" } as any } }));
