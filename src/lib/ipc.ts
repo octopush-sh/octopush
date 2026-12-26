@@ -3174,6 +3174,11 @@ export interface RepoHooksNotice {
   /** The skill, command and agent files (`.claude/skills/deploy/SKILL.md`)
    *  Claude Code 2.1.340+ won't load: their frontmatter is over 64 KB. */
   wontLoad: string[];
+  /** The user's own Claude Code settings turn `hooks` off where they would
+   *  run (`disableAllHooks`, Claude Code 2.1.353+, #1822): nothing to approve. */
+  hooksOff?: boolean;
+  /** The same for `skillShells` (`disableSkillShellExecution`). */
+  skillShellsOff?: boolean;
   /** The project the worktree belongs to; null when none owns it (#1596). */
   projectId?: string | null;
   /** The user chose "Run with these" for this `hash` in this project. */

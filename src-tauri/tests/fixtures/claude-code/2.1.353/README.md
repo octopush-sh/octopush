@@ -22,6 +22,24 @@ error emits a `system/api_retry` event before each retry.
 
 The exit code isn't in the file; the tests pass it (1).
 
+A second change in the same changelog (#1822): `disableAllHooks`,
+`disableSkillShellExecution` and `"skipWebFetchPreflight": false` in the user's
+settings now win over a project's `.claude/settings.json`, but not over its
+`.claude/settings.local.json`.
+
+| File | Surface | Source |
+|---|---|---|
+| `settings/user-hooks-off.json` | a user's `~/.claude/settings.json` that turns hooks and skill shell commands off | **synthetic** — the two keys as the changelog and the settings docs ([settings](https://code.claude.com/docs/en/settings)) name them. **Assumed**: that a stage's `--settings` (the command-line scope, above local, project and user in the documented order) still wins over it, so the ship-nothing guard's `"disableAllHooks": false` keeps the guard hook running |
+
+## How to record the user switch
+
+With Claude Code 2.1.353 or later, put `settings/user-hooks-off.json` in a
+scratch `CLAUDE_CONFIG_DIR`, then start a ship-nothing stage in a scratch
+project with the guard's `--settings` (`ship_guard::guard_args`) and ask it to
+run `git push`. The guard hook ran if the push comes back refused with
+`ship_guard`'s reason. If it doesn't, ship-nothing stages must refuse to start
+under a user `disableAllHooks`, as they do under a managed one.
+
 ## How to record it
 
 With Claude Code 2.1.353 or later installed, start a local server that answers

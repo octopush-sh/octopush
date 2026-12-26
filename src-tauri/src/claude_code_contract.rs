@@ -17,6 +17,7 @@
 //! | `Total cost:` PTY tail | `token_engine::scan_pty_output` (via `agent_adapter`) |
 //! | `SKILL.md` / `.claude/agents/*.md` frontmatter (incl. `effort:`, and the 64 KB a project's may be) | `skills`, `skills::agents`, `repo_hooks::read` |
 //! | skill shell commands (`` !`…` ``, ```` ```! ````) and `disableSkillShellExecution` | `repo_hooks::parse_skill_shell`, `cli_runner::disable_skill_shell` |
+//! | user settings `disableAllHooks` / `disableSkillShellExecution` over a project's (2.1.353), against the ship-nothing `--settings` | `repo_hooks::user_off`, `ship_guard::guard_args` |
 //! | `worktree.baseRef` in a stage's `--settings` (subagent worktrees) | `cli_runner::CLAUDE_STAGE_SETTINGS`, `cli_runner::CLAUDE_SANDBOXED_STAGE_SETTINGS` |
 //! | `claude mcp add octopush …` argv | `mcp_setup` |
 //! | `Notification` / `Stop` / `StopFailure` / `Interrupt` hook stdin payloads | `agent_adapter::parse_hook_event`, `claude_hooks::record_hook` |
@@ -5041,6 +5042,31 @@ fn pre_tool_use_guard_matches_its_fixtures() {
     let settings: Value = serde_json::from_str(&args[at + 1]).expect("--settings is JSON");
     assert_eq!(settings, rec.json("hooks/stage-settings.json"), "[{}]", rec.label("hooks/stage-settings.json"));
     assert_eq!(settings["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"], "block");
+}
+
+const USER_HOOKS_OFF_REL: &str = "settings/user-hooks-off.json";
+
+/// Claude Code 2.1.353 (#1822; synthetic, see its README): the user's
+/// `disableAllHooks` and `disableSkillShellExecution` win over a project's
+/// settings, so a crew's repo hooks and skill shell lines are off; a
+/// ship-nothing stage's `--settings` outrank them and keep its guard hook on.
+#[test]
+fn the_users_hooks_switch_on_2_1_353_leaves_the_ship_nothing_guard_on() {
+    use crate::repo_hooks::{off_when_shipping_nothing, user_off, UserOff, USER_SWITCHES_FLOOR};
+    let rec = synthesized(USER_SWITCHES_FLOOR);
+    let fx = rec.label(USER_HOOKS_OFF_REL);
+    let user = rec.json(USER_HOOKS_OFF_REL);
+    let off = user_off(Some(rec.version.as_str()), Some(&user), None);
+    assert_eq!(off, UserOff { hooks: true, skill_shells: true }, "[{fx}]");
+    assert_eq!(user_off(Some("2.1.351"), Some(&user), None), UserOff::default(), "[{fx}] before 2.1.353 the project's file wins");
+    let mut args = build_cli_args("claude-sonnet-5-5", "sys", 10, false);
+    let command = crate::ship_guard::hook_command(Path::new("/Applications/Octopush.app/Contents/MacOS/octopush-mcp"));
+    assert!(crate::ship_guard::guard_args(&command, &mut args));
+    let at = args.iter().position(|a| a == "--settings").expect("--settings");
+    let settings: Value = serde_json::from_str(&args[at + 1]).expect("--settings is JSON");
+    assert_eq!(settings["disableAllHooks"], false, "the guard's stage keeps hooks on over [{fx}]");
+    assert_eq!(settings["disableSkillShellExecution"], true);
+    assert_eq!(off_when_shipping_nothing(off, true), UserOff { hooks: false, skill_shells: true }, "so its repo hooks run there");
 }
 
 // ─── Subagent worktrees: `worktree.baseRef` (#1668) ──────────────────────

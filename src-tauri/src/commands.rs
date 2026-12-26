@@ -10904,14 +10904,28 @@ pub fn repo_hooks_notice_for(
 /// stage, and whether the user approved them for its project. Read-only;
 /// `None` when they run nothing or are missing or malformed. Config that
 /// can't be read whole in time (`repo_hooks::read_within`) says so, beside
-/// what was read.
+/// what was read. What the user's own Claude Code settings turn off there is
+/// marked (`repo_hooks::user_off_in`, #1822).
 #[tauri::command]
 pub async fn repo_hooks_notice(state: State<'_, AppState>, workspace_path: String) -> AppResult<Option<RepoHooksNotice>> {
     let read = crate::repo_hooks::read_within(workspace_path.clone().into(), crate::repo_hooks::READ_BOUND);
     let Some(hooks) = read.await else { return Ok(None) };
+    let ships_nothing = worktree_ships_nothing(&state.db.lock(), &workspace_path)?;
+    let path = std::path::PathBuf::from(&workspace_path);
+    let off = tokio::task::spawn_blocking(move || crate::repo_hooks::user_off_in(&path)).await.unwrap_or_default();
+    let hooks = hooks.turned_off(crate::repo_hooks::off_when_shipping_nothing(off, ships_nothing));
     let db = state.db.lock();
     let project_id = db.project_id_for_worktree(&workspace_path)?;
     repo_hooks_notice_for(&db, hooks, project_id).map(Some)
+}
+
+/// Whether the workspace whose worktree is `path` has an active mission that
+/// ships nothing (unknown: it does). A worktree no workspace owns doesn't.
+pub fn worktree_ships_nothing(db: &crate::db::Db, path: &str) -> AppResult<bool> {
+    Ok(match db.workspace_by_path(path)? {
+        Some((workspace_id, _)) => crate::permissions::mission_ships_nothing(&db.active_mission_for_workspace(&workspace_id)),
+        None => false,
+    })
 }
 
 /// "Run with these" (#1596): approve the version `hash` of the repo hooks of
@@ -11086,14 +11100,40 @@ pub fn unapproved_repo_hooks_rows(
 /// approved, read from the checkouts of the projects of `project_ids` (every
 /// open project when `None`) and, for each of their Routines, the version
 /// its last fire skipped on or else a preview of where its crew loads them
-/// (#1620), plus the Routines whose preview can't be read.
+/// (#1620), plus the Routines whose preview can't be read. What the user's
+/// own Claude Code settings turn off in a checkout runs nothing there (#1822).
 #[tauri::command]
 pub async fn unapproved_repo_hooks(
     state: State<'_, AppState>,
     project_ids: Option<Vec<String>>,
 ) -> AppResult<RepoHooksReview> {
     let targets = repo_hooks_targets(&state.db.lock(), project_ids)?;
-    let read = read_repo_hooks_targets(targets).await;
+    let mut read = read_repo_hooks_targets(targets).await;
+    let mut checkouts: Vec<(usize, String, bool)> = Vec::new();
+    {
+        let db = state.db.lock();
+        for (at, (t, hooks)) in read.iter().enumerate() {
+            if let (crate::routines::HooksSource::Checkout(path), None, Ok(Some(_))) = (&t.source, &t.skipped_on, hooks) {
+                checkouts.push((at, path.clone(), worktree_ships_nothing(&db, path)?));
+            }
+        }
+    }
+    let offs = tokio::task::spawn_blocking(move || {
+        checkouts
+            .into_iter()
+            .map(|(at, path, ships_nothing)| {
+                let off = crate::repo_hooks::user_off_in(std::path::Path::new(&path));
+                (at, crate::repo_hooks::off_when_shipping_nothing(off, ships_nothing))
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    for (at, off) in offs {
+        if let Ok(Some(hooks)) = &mut read[at].1 {
+            *hooks = hooks.clone().turned_off(off);
+        }
+    }
     unapproved_repo_hooks_rows(&state.db.lock(), read)
 }
 

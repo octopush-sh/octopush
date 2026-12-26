@@ -1370,14 +1370,20 @@ impl Orchestrator {
     /// unapproved version is recorded (`Db::record_routine_hooks_skip`) for
     /// the row's "Run with these"; any other outcome forgets it. `None` when
     /// they run nothing, or this version is approved, or no stage runs
-    /// Claude Code (only it loads them).
+    /// Claude Code (only it loads them). What the user's own Claude Code
+    /// settings turn off in the checkout runs nothing (#1822).
     pub(crate) async fn routine_hooks_skip(&self, r: &RoutineRow, checkout: &str) -> crate::error::AppResult<Option<SkipReason>> {
         if !runs_claude_code(&self.routine_crew(r)?) {
             self.db().lock().clear_routine_hooks_skip(&r.id)?;
             return Ok(None);
         }
+        let ships_nothing = crate::commands::worktree_ships_nothing(&self.db().lock(), checkout)?;
         let path = std::path::PathBuf::from(checkout);
-        let read = crate::repo_hooks::bounded(crate::repo_hooks::READ_BOUND, move || crate::repo_hooks::read_strict(&path)).await;
+        let read = crate::repo_hooks::bounded(crate::repo_hooks::READ_BOUND, move || {
+            let off = crate::repo_hooks::off_when_shipping_nothing(crate::repo_hooks::user_off_in(&path), ships_nothing);
+            crate::repo_hooks::read_strict(&path).map(|hooks| hooks.map(|h| h.turned_off(off)))
+        })
+        .await;
         let db = self.db().lock();
         let hooks = match read {
             Ok(hooks) => hooks,

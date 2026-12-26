@@ -977,6 +977,29 @@ describe("PipelineSetup Claude Code version preflight", () => {
     expect(screen.queryByTestId("launcher-skill-shell-off")).not.toBeInTheDocument();
   });
 
+  it("lists the hooks the user's own settings turn off, with nothing to approve (#1822)", async () => {
+    repoHooksMock.mockResolvedValue({
+      hooks: [{ event: "Stop", matcher: null, kind: "command", runs: "./stop.sh" }],
+      servers: [],
+      skillShells: [{ skill: "deploy", command: "git status" }],
+      hash: "ab".repeat(32),
+      wontLoad: [],
+      projectId: "p1",
+      hooksOff: true,
+      skillShellsOff: true,
+    });
+    storeState.pipelines = [cliPipe("claude-sonnet-5-5")];
+    render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={vi.fn()} executingRun={false} onEditPipeline={vi.fn()} />);
+    const note = await screen.findByTestId("launcher-repo-hooks");
+    expect(note).toHaveAttribute("data-approval", "none");
+    const off = screen.getByTestId("launcher-repo-hooks-off");
+    expect(off).toHaveAttribute("data-tour", "direct-launcher-repo-hooks-off");
+    expect(off).toHaveTextContent("Off by your Claude Code settings: these hooks and skill shell commands won't run in this crew.");
+    expect(off).toHaveTextContent("Stop · ./stop.sh");
+    expect(screen.queryByRole("button", { name: "Run with these" })).not.toBeInTheDocument();
+    expect(screen.queryByTestId("launcher-skill-shell-off")).not.toBeInTheDocument();
+  });
+
   it("does not read the repo's hooks for a crew without a Claude Code stage", async () => {
     repoHooksMock.mockResolvedValue({ hooks: [], servers: [{ name: "db", runs: "npx db" }], skillShells: [{ skill: "s", command: "ls" }], hash: "h", wontLoad: [] });
     skillShellOffMock.mockResolvedValue(true);

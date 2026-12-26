@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ipc, type ClaudeCliVersion, type ClaudeModelFloorNote, type CodexTrustNote, type PipelineWithStages, type RepoCrew, type RepoHooksNotice, type RunEstimate, type StageSubstrate } from "../lib/ipc";
 import {
-  REPO_HOOKS_CHANGED_LINE, RUN_WITH_THESE, repoHooksApproval, repoHooksApprovedLine, repoHooksIncompleteLine, repoHooksItems, repoHooksLine,
-  runWithTheseTitle, SKILL_SHELL_OFF_LABEL, SKILL_SHELL_OFF_NOTE, WONT_LOAD_LINE,
+  REPO_HOOKS_CHANGED_LINE, REPO_HOOKS_OFF_TITLE, RUN_WITH_THESE, repoHooksApproval, repoHooksApprovedLine, repoHooksIncompleteLine, repoHooksItems,
+  repoHooksLine, repoHooksOffItems, repoHooksOffLine, runWithTheseTitle, SKILL_SHELL_OFF_LABEL, SKILL_SHELL_OFF_NOTE, WONT_LOAD_LINE,
 } from "../lib/repoHooks";
 import { Switch } from "./settings/shared";
 import { dragHasFiles, openDroppedCrew } from "../lib/crew";
@@ -369,7 +369,8 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
     setSkillShellOff(off);
     ipc.setSkillShellOff(workspaceId, off).catch(() => setSkillShellOff(!off));
   };
-  const skillShellOpt = usesClaudeCode && (skillShellOff || (repoHooks?.skillShells.length ?? 0) > 0);
+  const skillShellOpt =
+    usesClaudeCode && (skillShellOff || (!repoHooks?.skillShellsOff && (repoHooks?.skillShells.length ?? 0) > 0));
   // "Resume after a plan limit" (#831): only a Claude Code stage meets a
   // plan limit. The crew's own choice, else Settings › General's default.
   const setPlanAutoResume = usePipelineStore((s) => s.setPlanAutoResume);
@@ -857,6 +858,21 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                         </Button>
                       )}
                     </>
+                  )}
+                  {repoHooksOffLine(repoHooks) && (
+                    <div
+                      data-tour="direct-launcher-repo-hooks-off"
+                      data-testid="launcher-repo-hooks-off"
+                      title={REPO_HOOKS_OFF_TITLE}
+                      className="mt-1"
+                    >
+                      <p className="m-0 text-[12px] leading-[1.5] text-octo-mute">{repoHooksOffLine(repoHooks)}</p>
+                      <ul className="m-0 mt-0.5 list-none p-0">
+                        {repoHooksOffItems(repoHooks).map((item, i) => (
+                          <li key={i} title={item} className="truncate font-mono text-[11px] text-octo-mute">{item}</li>
+                        ))}
+                      </ul>
+                    </div>
                   )}
                   {repoHooks.incomplete && (
                     <p data-testid="launcher-repo-hooks-incomplete" className="m-0 mt-1 text-[12.5px] leading-[1.5] text-octo-warning">
