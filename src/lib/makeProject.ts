@@ -188,7 +188,13 @@ export function deleteLines(name: string, c: ProjectContents): string[] {
     const branches = c.place === "link" ? ", and so do the branches Octopush made for them" : "";
     lines.push(made === 1 ? `The folder of 1 other mission goes too: ${folders(c.missionFolders)}${branches}.` : `The folders of ${made} other missions go too, in ${folders(c.missionFolders)}${branches}.`);
   }
-  if (c.keptFolders.length > 0) lines.push(`Octopush didn't make ${folders(c.keptFolders)}, so ${c.keptFolders.length === 1 ? "that folder stays" : "those folders stay"}.`);
+  if (c.keptFolders.length > 0) {
+    const one = c.keptFolders.length === 1;
+    // Its files stay, but it is a checkout of this repository: the commits
+    // live in the project's folder. A link leaves them; a gone folder has none.
+    const history = c.place === "gone" || c.place === "link" ? "" : ` ${one ? "Its" : "Their"} git history is kept in this project's folder, so it goes: a commit you haven't pushed is lost.`;
+    lines.push(`Octopush didn't make ${folders(c.keptFolders)}, so ${one ? "that folder stays" : "those folders stay"}.${history}`);
+  }
   if (c.conversations > 0) lines.push(`${count(c.conversations, "conversation")} ${c.conversations === 1 ? "goes" : "go"} too.`);
   if (c.sketchbook) lines.push("This is the Sketchbook, hidden in Finder: every idea thought through there goes too.");
   lines.push("Nothing goes to the Trash.");
