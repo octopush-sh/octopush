@@ -1,4 +1,12 @@
-import type { HistoryRefusal, HistoryWithheld, LibraryRejection, SyncAttempt, SyncKind, SyncSummary } from "./types";
+import type {
+  HistoryRefusal,
+  HistoryWithheld,
+  LibraryRejection,
+  SyncAttempt,
+  SyncKind,
+  SyncSummary,
+  SyncSummaryMachine,
+} from "./types";
 
 /** One run of a line's text. A `data` run (a time, an HTTP status) is set
  *  in mono inside a sans sentence. */
@@ -331,4 +339,47 @@ export function syncSummaryLine(
   }
   const joined = joinText(segments);
   return { text: joined.map((s) => s.text).join(""), tone: "mute", segments: joined };
+}
+
+/** One row of the list of Macs: what it is called, whether it is this one,
+ *  and what the service holds of it ("41 runs · newest run Dec 21"). */
+export interface SyncMacRow {
+  key: string;
+  name: string;
+  thisMac: boolean;
+  segments: LineSegment[];
+}
+
+/** The Macs the account's runs came from (#1940), so one that still sends its
+ *  runs isn't forgotten: a row each, in the service's order (the newest run
+ *  first), and how many more it didn't list. `others`: whether any of them
+ *  isn't this Mac. `null` (show nothing) when the service doesn't say. */
+export function syncMacs(
+  summary: SyncSummary | null | undefined,
+  now: Date = new Date(),
+): { rows: SyncMacRow[]; more: number; others: boolean } | null {
+  const macs = summary?.runs?.machines;
+  if (!Array.isArray(macs)) return null;
+  const rows = macs.flatMap((mac, at): SyncMacRow[] => {
+    const runs = held(mac?.count);
+    if (runs === null || runs === 0) return [];
+    const segments: LineSegment[] = [
+      { text: runs.toLocaleString("en-US"), data: true },
+      { text: runs === 1 ? " run" : " runs" },
+    ];
+    const newest = mac.newestCreatedAt ? new Date(mac.newestCreatedAt) : null;
+    if (newest && !Number.isNaN(newest.getTime())) {
+      segments.push({ text: " · newest run " }, { text: formatRunDate(newest, now), data: true });
+    }
+    return [{ key: mac.machineId ?? `none-${at}`, name: macName(mac), thisMac: mac.thisMac === true, segments: joinText(segments) }];
+  });
+  if (rows.length === 0) return null;
+  const more = held(summary?.runs?.machinesMore) ?? 0;
+  return { rows, more, others: more > 0 || rows.some((r) => !r.thisMac) };
+}
+
+/** What a Mac is called: the name its runs carry, never one made up. Runs with
+ *  no id either may come from several. */
+function macName(mac: SyncSummaryMachine): string {
+  return mac.machineName?.trim() || (mac.machineId ? "A Mac with no name" : "One or more Macs with no name");
 }

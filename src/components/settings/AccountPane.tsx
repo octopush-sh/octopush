@@ -19,11 +19,12 @@ import {
   syncWithheldTitle,
   syncRunCapLine,
   syncSummaryLine,
+  syncMacs,
   type LineSegment,
 } from "../../lib/syncStatusLine";
 import { tourId } from "../../lib/tour/ids";
 import type { HistoryRefusal, HistoryWithheld, LibraryRejection, SyncAttempt, SyncKind, SyncSummary } from "../../lib/types";
-import { ExternalLink } from "lucide-react";
+import { ExternalLink, Laptop } from "lucide-react";
 import { Button, buttonClass } from "../controls/Button";
 import { Chip } from "../controls/Chip";
 import { PANE_SECTIONS, PaneHeader, ROW_PAD, SectionTitle, SettingRow, SettingsCard, ToggleRow } from "./shared";
@@ -130,6 +131,42 @@ export function SyncSummaryNote({ summary }: { summary: SyncSummary | null }) {
     >
       {sentenceWithData(line.segments)}
     </p>
+  );
+}
+
+/** The Macs those runs came from (#1940), under the line that counts them: a
+ *  muted row each, this Mac marked, so one that was forgotten and still sends
+ *  its runs shows. With another Mac there, how to stop it. */
+export function SyncMacsNote({ summary }: { summary: SyncSummary | null }) {
+  const macs = syncMacs(summary);
+  if (!macs) return null;
+  return (
+    <div
+      className="octo-fade-in mt-2 font-sans text-[12px] leading-[1.5] text-octo-mute"
+      data-testid="sync-macs"
+      data-tour="settings-account-sync-macs"
+    >
+      <ul className="flex flex-col gap-1" aria-label="The Macs these runs came from">
+        {macs.rows.map((mac) => (
+          <li key={mac.key} className="flex min-w-0 items-center gap-1">
+            <Laptop size={12} aria-hidden className="mr-1 shrink-0" />
+            <span className="truncate text-octo-sage" title={mac.name}>
+              {mac.name}
+            </span>
+            <span className="shrink-0">
+              {mac.thisMac ? "· this Mac · " : "· "}
+              {sentenceWithData(mac.segments)}
+            </span>
+          </li>
+        ))}
+        {macs.more > 0 && (
+          <li className="pl-5" title="Macs whose newest run is older than these">
+            <span className="font-mono text-[11px]">+{macs.more.toLocaleString("en-US")}</span> more
+          </li>
+        )}
+      </ul>
+      {macs.others && <p className="mt-1.5">Each Mac stops sending when you turn history sync off on it.</p>}
+    </div>
   );
 }
 
@@ -446,6 +483,7 @@ export function AccountPane() {
             {SYNC_COPY.note}
           </p>
           {summaryShown && <SyncSummaryNote summary={syncSummary} />}
+          {summaryShown && <SyncMacsNote summary={syncSummary} />}
           {syncError && (
             <p
               className="octo-fade-in mt-1.5 font-sans text-[12px] leading-[1.5] text-octo-rouge"

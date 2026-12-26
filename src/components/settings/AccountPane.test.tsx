@@ -619,6 +619,49 @@ describe("AccountPane — what Octopush's servers hold (#1633)", () => {
   });
 });
 
+describe("AccountPane — the Macs the runs came from (#1940)", () => {
+  const mac = (machineId: string, machineName: string | null, count: number, thisMac = false) => ({
+    machineId, machineName, count, details: 0, newestCreatedAt: "2025-03-02T12:00:00Z", thisMac,
+  });
+  const held = (machines: unknown[], machinesMore = 0) => ({
+    runs: { count: 9, details: 0, lastUpdatedAt: null, machines, machinesMore },
+    library: { count: 0, lastUpdatedAt: null },
+  });
+  const open = async (summary: unknown) => {
+    setup("pro");
+    getSyncPrefs.mockResolvedValue({ historySync: true, librarySync: false });
+    getSyncSummary.mockResolvedValue(summary);
+    render(<AccountPane />);
+    await screen.findByTestId("sync-summary");
+  };
+  const HOW = "Each Mac stops sending when you turn history sync off on it.";
+
+  it("lists them with this one marked, and says how to stop another", async () => {
+    await open(held([mac("a", "Sample Laptop", 1200, true), mac("b", null, 1)], 3));
+    const list = screen.getByTestId("sync-macs");
+    expect(list).toHaveAttribute("data-tour", "settings-account-sync-macs");
+    expect(list).toHaveClass("octo-fade-in", "text-octo-mute");
+    expect(screen.getAllByRole("listitem", { hidden: false }).filter((li) => list.contains(li)).map((li) => li.textContent)).toEqual([
+      "Sample Laptop· this Mac · 1,200 runs · newest run Mar 2, 2025",
+      "A Mac with no name· 1 run · newest run Mar 2, 2025",
+      "+3 more",
+    ]);
+    expect(list).toHaveTextContent(HOW);
+    expect(screen.getByText("Sample Laptop")).toHaveAttribute("title", "Sample Laptop");
+  });
+
+  it("with this Mac alone, has nothing to say about another", async () => {
+    await open(held([mac("a", "Sample Laptop", 9, true)]));
+    expect(screen.getByTestId("sync-macs")).toHaveTextContent("this Mac");
+    expect(screen.getByTestId("sync-macs")).not.toHaveTextContent(HOW);
+  });
+
+  it("shows nothing when the service doesn't say", async () => {
+    await open({ runs: { count: 9, details: 0, lastUpdatedAt: null }, library: { count: 0, lastUpdatedAt: null } });
+    expect(screen.queryByTestId("sync-macs")).toBeNull();
+  });
+});
+
 describe("AccountPane — the sign-in error (#1642)", () => {
   it("is a sentence: sans 12px rouge, not mono", async () => {
     useAuthStore.setState({

@@ -38896,6 +38896,15 @@ mod sync_contract_tests {
                     count: 1,
                     details: 1,
                     last_updated_at: Some("2026-11-01T12:00:00.123Z".into()),
+                    machines: vec![crate::sync::SyncSummaryMachine {
+                        machine_id: Some("00000000-0000-4000-8000-00000000a001".into()),
+                        machine_name: Some("Fixture MacBook".into()),
+                        count: 1,
+                        details: 1,
+                        newest_created_at: Some("2026-11-01T12:00:00.123Z".into()),
+                        this_mac: false,
+                    }],
+                    machines_more: 0,
                 },
                 library: crate::sync::SyncSummaryLibrary {
                     count: 2,
@@ -38908,14 +38917,66 @@ mod sync_contract_tests {
         assert!(seen[0].line.starts_with("GET /api/sync-summary "), "{}", seen[0].line);
         assert!(seen[0].authed(), "the session token is sent");
         assert!(seen[0].body.is_empty(), "nothing is uploaded");
-        // To the frontend, in its casing.
+        // To the frontend, in its casing, with this Mac marked.
+        let summary = summary.with_this_mac(Some("00000000-0000-4000-8000-00000000a001"));
         assert_eq!(
             serde_json::to_value(&summary).unwrap(),
             serde_json::json!({
-                "runs": { "count": 1, "details": 1, "lastUpdatedAt": "2026-11-01T12:00:00.123Z" },
+                "runs": {
+                    "count": 1, "details": 1, "lastUpdatedAt": "2026-11-01T12:00:00.123Z",
+                    "machines": [{
+                        "machineId": "00000000-0000-4000-8000-00000000a001", "machineName": "Fixture MacBook",
+                        "count": 1, "details": 1, "newestCreatedAt": "2026-11-01T12:00:00.123Z", "thisMac": true,
+                    }],
+                    "machinesMore": 0,
+                },
                 "library": { "count": 2, "lastUpdatedAt": "2026-11-01T13:00:00.500Z" },
             })
         );
+    }
+
+    #[tokio::test]
+    async fn the_macs_the_runs_came_from_are_read_and_this_one_marked() {
+        reset(true, false);
+        let client = reqwest::Client::new();
+        let answer = serde_json::json!({ "runs": {
+            "count": 9, "details": 2, "last_updated_at": "2026-11-01T12:00:00.123Z",
+            "machines": [
+                { "machine_id": "a", "machine_name": "Sample Laptop", "count": 5, "details": 2, "newest_created_at": "2026-11-01T12:00:00.123Z" },
+                // One the service says is this Mac: only this Mac says so.
+                { "machine_id": "b", "machine_name": null, "count": 3, "details": null, "newest_created_at": null, "this_mac": true },
+                // Ones this build can't read.
+                { "machine_id": "c", "count": "many" }, "d",
+                { "machine_id": null, "count": 1 },
+            ],
+            "machines_more": 4,
+        } });
+        // A service from before it, and one that says something else.
+        let older = r#"{"runs":{"count":9,"details":2}}"#;
+        let (base, _) = scripted(vec![
+            (200, answer.to_string()), (200, older.into()), (200, r#"{"runs":{"count":9,"machines":null,"machines_more":null}}"#.into()),
+        ])
+        .await;
+        test_net::set(Some(base), token());
+        let summary = crate::sync::fetch_sync_summary(&client).await.unwrap();
+        let of = |s: &crate::sync::SyncSummary| -> Vec<(Option<String>, u64, bool)> {
+            s.runs.machines.iter().map(|m| (m.machine_id.clone(), m.count, m.this_mac)).collect()
+        };
+        let read = |marked: Option<&str>| {
+            [(Some("a"), 5), (Some("b"), 3), (None, 1)].map(|(id, n)| (id.map(String::from), n, id.is_some() && id == marked)).to_vec()
+        };
+        assert_eq!((summary.runs.count, summary.runs.machines_more), (9, 4));
+        assert_eq!(summary.runs.machines[0].machine_name.as_deref(), Some("Sample Laptop"));
+        assert_eq!(of(&summary), read(None));
+        assert_eq!(of(&summary.clone().with_this_mac(Some("b"))), read(Some("b")));
+        // A Mac with no id yet is none of them, the runs with none included.
+        for id in [None, Some("")] {
+            assert_eq!(of(&summary.clone().with_this_mac(id)), read(None));
+        }
+        for _ in 0..2 {
+            let runs = crate::sync::fetch_sync_summary(&client).await.unwrap().runs;
+            assert_eq!((runs.count, runs.machines.len(), runs.machines_more), (9, 0, 0));
+        }
     }
 
     #[tokio::test]

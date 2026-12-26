@@ -1117,8 +1117,24 @@ export interface SyncStatus {
   historyRunCap?: number | null;
 }
 
+/** One Mac's runs on the sync service (#1940), as the runs name it. */
+export interface SyncSummaryMachine {
+  /** The id its runs were pushed with; null for the runs that carry none,
+   *  which may come from several Macs. */
+  machineId: string | null;
+  /** The name its newest run carries, or null. */
+  machineName: string | null;
+  /** Its runs held, and how many of them with their details. */
+  count: number;
+  details: number;
+  /** Its newest run's own creation time, never a push time. */
+  newestCreatedAt: string | null;
+  /** Whether it is this Mac. */
+  thisMac: boolean;
+}
+
 /** What Octopush's sync service holds for the signed-in account
- *  (`get_sync_summary`, #1633): counts and times only. */
+ *  (`get_sync_summary`, #1633): counts, times and the Macs' names only. */
 export interface SyncSummary {
   runs: {
     /** Runs held. */
@@ -1128,6 +1144,11 @@ export interface SyncSummary {
     /** The newest held run's own creation time, never a push time; null
      *  when no run is held. */
     lastUpdatedAt: string | null;
+    /** The Macs the runs came from (#1940), the one with the newest run
+     *  first, at most 20; empty or absent when the service doesn't say. */
+    machines?: SyncSummaryMachine[];
+    /** How many more Macs there are past those. */
+    machinesMore?: number;
   };
   library: {
     /** Custom pipelines and roles held (deletions not counted). */

@@ -43,8 +43,8 @@
 //! (`has_detail`), and this Mac re-pushes only the missing ones among its
 //! 10 newest terminal runs.
 //!
-//! What the account holds is read by [`fetch_sync_summary`] (#1633), counts
-//! and times only, when Settings › Account › Sync opens and after a sync
+//! What the account holds is read by [`fetch_sync_summary`] (#1633), counts,
+//! times and the names of the Macs the runs came from (#1940), when Settings › Account › Sync opens and after a sync
 //! there. It is behind the toggles like every call here: with run-history and
 //! library sync both off it sends nothing, and either one on is enough. It
 //! keeps the opt-in gate but not the Pro one, since the service answers Free
@@ -2849,7 +2849,8 @@ pub async fn pull_library(client: &reqwest::Client) -> AppResult<LibraryPull> {
 // ─── What the account holds (Settings › Account › Sync, #1633) ───────────────
 
 /// What the sync service holds for the signed-in account (`GET
-/// /api/sync-summary`, octopush-api#55): counts and times, never a payload.
+/// /api/sync-summary`, octopush-api#55): counts, times and the names of the
+/// Macs the runs came from, never a payload.
 /// Read from the service's snake_case, sent to the frontend in camelCase.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all(serialize = "camelCase"))]
@@ -2858,6 +2859,17 @@ pub struct SyncSummary {
     pub runs: SyncSummaryRuns,
     #[serde(default)]
     pub library: SyncSummaryLibrary,
+}
+
+impl SyncSummary {
+    /// Mark the Mac whose id is `id` as this one.
+    pub fn with_this_mac(mut self, id: Option<&str>) -> Self {
+        let id = id.filter(|id| !id.is_empty());
+        for mac in &mut self.runs.machines {
+            mac.this_mac = id.is_some() && mac.machine_id.as_deref() == id;
+        }
+        self
+    }
 }
 
 /// The account's run history on the service.
@@ -2875,6 +2887,48 @@ pub struct SyncSummaryRuns {
     /// `None` when no run is held (or none has a time).
     #[serde(default)]
     pub last_updated_at: Option<String>,
+    /// The Macs those runs came from (#1940), the one with the newest run
+    /// first, at most 20. Empty from a service that doesn't say.
+    #[serde(default, deserialize_with = "readable_machines")]
+    pub machines: Vec<SyncSummaryMachine>,
+    /// How many more Macs there are past those.
+    #[serde(default, deserialize_with = "null_as_zero")]
+    pub machines_more: u64,
+}
+
+/// One Mac's runs on the service (#1940), as the runs themselves name it.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all(serialize = "camelCase"))]
+pub struct SyncSummaryMachine {
+    /// The id its runs were pushed with. `None` for the runs that carry none,
+    /// which may come from several Macs.
+    #[serde(default)]
+    pub machine_id: Option<String>,
+    /// The name its newest run carries, if it carries one.
+    #[serde(default)]
+    pub machine_name: Option<String>,
+    /// Its runs held.
+    #[serde(default, deserialize_with = "null_as_zero")]
+    pub count: u64,
+    /// Of those, runs whose detail is held.
+    #[serde(default, deserialize_with = "null_as_zero")]
+    pub details: u64,
+    /// Its newest run's own `created_at`, as
+    /// [`SyncSummaryRuns::last_updated_at`] is of all of them.
+    #[serde(default)]
+    pub newest_created_at: Option<String>,
+    /// Whether it is this Mac: said here ([`SyncSummary::with_this_mac`]),
+    /// never by the service.
+    #[serde(default, skip_deserializing)]
+    pub this_mac: bool,
+}
+
+/// The Macs this build can read: one it can't doesn't take the rest of the
+/// summary with it.
+fn readable_machines<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<SyncSummaryMachine>, D::Error> {
+    let machines = serde_json::Value::deserialize(d)?;
+    let read = |m: &serde_json::Value| serde_json::from_value(m.clone()).ok();
+    Ok(machines.as_array().map(|all| all.iter().filter_map(read).collect()).unwrap_or_default())
 }
 
 /// The account's custom pipelines and roles on the service.

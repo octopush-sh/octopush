@@ -9,6 +9,7 @@ import {
   syncWithheldTitle,
   syncRunCapLine,
   syncStatusLine,
+  syncMacs,
   syncSummaryLine,
   syncUnsentLine,
 } from "./syncStatusLine";
@@ -396,5 +397,53 @@ describe("syncSummaryLine (#1633)", () => {
     expect(syncSummaryLine(bad as unknown as SyncSummary, DEC)).toBeNull();
     expect(syncSummaryLine({ runs: { count: 1, details: 0 } } as unknown as SyncSummary, DEC)).toBeNull();
     expect(syncSummaryLine(summary(-1, 0, 0), DEC)).toBeNull();
+  });
+});
+
+describe("syncMacs (#1940)", () => {
+  const DEC = new Date(2026, 11, 26, 12);
+  const at = (month: number, day: number, year = 2026) => new Date(year, month - 1, day, 9).toISOString();
+  const mac = (machineId: string | null, machineName: string | null, count: number, newestCreatedAt: string | null, thisMac = false) => ({
+    machineId, machineName, count, details: 0, newestCreatedAt, thisMac,
+  });
+  const summary = (machines: unknown, machinesMore?: unknown) =>
+    ({ runs: { count: 1, details: 0, lastUpdatedAt: null, machines, machinesMore }, library: { count: 0, lastUpdatedAt: null } }) as SyncSummary;
+  const text = (s: SyncSummary) =>
+    syncMacs(s, DEC)?.rows.map((r) => [r.name, r.thisMac, r.segments.map((x) => x.text).join("")]);
+
+  it("is a row for each Mac, in the service's order, with this one marked", () => {
+    const s = summary([
+      mac("a", "Sample Laptop", 1234, at(12, 21), true),
+      mac("b", "Old work Mac", 1, at(3, 2, 2025)),
+    ]);
+    expect(text(s)).toEqual([
+      ["Sample Laptop", true, "1,234 runs · newest run Dec 21"],
+      ["Old work Mac", false, "1 run · newest run Mar 2, 2025"],
+    ]);
+    expect(syncMacs(s, DEC)?.rows[0].segments.filter((x) => x.data).map((x) => x.text)).toEqual(["1,234", "Dec 21"]);
+    expect(syncMacs(s, DEC)).toMatchObject({ more: 0, others: true });
+  });
+
+  it("never makes a name up", () => {
+    const s = summary([mac("a", null, 2, null), mac("b", "  ", 3, "soon"), mac(null, null, 4, null)]);
+    expect(text(s)).toEqual([
+      ["A Mac with no name", false, "2 runs"],
+      ["A Mac with no name", false, "3 runs"],
+      ["One or more Macs with no name", false, "4 runs"],
+    ]);
+    const keys = syncMacs(s, DEC)?.rows.map((r) => r.key) ?? [];
+    expect(new Set(keys).size).toBe(3);
+  });
+
+  it("knows whether another Mac is among them, the ones not listed included", () => {
+    expect(syncMacs(summary([mac("a", "Sample Laptop", 3, null, true)], 0), DEC)).toMatchObject({ more: 0, others: false });
+    expect(syncMacs(summary([mac("a", "Sample Laptop", 3, null, true)], 4), DEC)).toMatchObject({ more: 4, others: true });
+  });
+
+  it("is nothing when no Mac is listed or the service doesn't say", () => {
+    for (const machines of [undefined, null, "a", [], [null], [mac("a", "Sample Laptop", 0, null)]]) {
+      expect(syncMacs(summary(machines), DEC)).toBeNull();
+    }
+    expect(syncMacs(null, DEC)).toBeNull();
   });
 });
