@@ -246,7 +246,7 @@ Current anchors:
 | `ai-review-partial` | AI review drawer, under the summary: "Read the first 2 of 14 files; the rest wasn't reviewed." (only when the review read part of the diff) | `review/AiReviewPanel.tsx` |
 | `ai-review-rubric` · `ai-review-rubric-edited` | AI review drawer, under the summary: "Followed REVIEW.md from main (abc1234)." (only when the review followed the repo's REVIEW.md) · "This change edits REVIEW.md; the review followed main's copy." (only when the workspace's copy differs) | `review/AiReviewPanel.tsx` |
 | `settings-projects-review-rules` | Settings › Projects: the "Follow REVIEW.md" card, one switch per open project | `settings/ProjectsPane.tsx` |
-| `review-accept-all` | Review: "Accept all", the raised button at the toolbar's end, next to the diff (diff view, with changes) | `ReviewCanvas.tsx` |
+| `review-accept-all` | Review: "Accept all", the ink button at the toolbar's end, next to the diff (diff view, with changes) | `ReviewCanvas.tsx` |
 | `review-toolbar-more` | Review: "More view options" (only while the canvas toolbar is ≤ 600px wide; hidden at 1280×800) | `ReviewCanvas.tsx` |
 | `review-editor` | Review, Editor view: the code editor pane (tabs excluded, status bar included) | `EditorPane.tsx` |
 | `review-editor-ask-talk` | Review, Editor view, status bar: "Ask Talk about this" (only while text is selected) | `EditorStatusBar.tsx` |
