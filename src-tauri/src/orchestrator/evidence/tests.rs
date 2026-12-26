@@ -140,6 +140,44 @@ fn a_command_shows_only_what_its_exit_status_proves() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The result of the test check, and why it is unknown (#1920).
+fn why_of(journal: &[Value]) -> Option<(CheckResult, Option<Hidden>)> {
+    from_journal(journal, DIFF, "").checks.into_iter().find(|c| c.class == CheckClass::Test).map(|c| (c.result, c.why))
+}
+
+#[test]
+fn an_unknown_result_says_why() {
+    use CheckResult::{Passed, Unknown};
+    let (piped, background, unread) = (Some(Hidden::Piped), Some(Hidden::Background), Some(Hidden::Unread));
+    for (command, want) in [
+        ("npm test 2>&1 | tail -20", (Unknown, piped)),
+        ("npm test | tee out.txt", (Unknown, piped)),
+        ("(npm test) | tail", (Unknown, piped)),
+        ("set -o pipefail; npm test 2>&1 | tail -20", (Passed, None)),
+        ("npm test &", (Unknown, background)),
+        ("npm test $(cat files.txt)", (Unknown, unread)),
+        // Not hidden: the exit doesn't single the check out.
+        ("npm test || true", (Unknown, None)),
+        ("npm test", (Passed, None)),
+    ] {
+        assert_eq!(why_of(&ran(command, 0)), Some(want), "{command}");
+    }
+    assert_eq!(why_of(&api_ran("npm test | tail", 0)), Some((Unknown, piped)));
+    // What came back says nothing.
+    let call = || bash("t", json!({ "command": "npm test" }));
+    assert_eq!(why_of(&[call()]), Some((Unknown, unread)), "no result");
+    assert_eq!(why_of(&[call(), exit("t", 127)]), Some((Unknown, unread)), "not found");
+    assert_eq!(why_of(&[call(), answer("t", false, "Command running in background with ID: b1")]), Some((Unknown, background)));
+    let codex_run = codex(json!("/bin/bash -lc 'npm test'"), json!({ "status": "completed" }));
+    assert_eq!(why_of(&codex_run), Some((Unknown, unread)));
+    // Started in the background is a result of its own, with no why.
+    let started = [bash("t", json!({ "command": "npm test", "run_in_background": true })), exit("t", 0)];
+    assert_eq!(why_of(&started), Some((CheckResult::Backgrounded, None)));
+    // Edits since, or no test in the run: unknown for another reason.
+    assert_eq!(why_of(&[call(), exit("t", 0), bash("e", json!({ "command": "./gen.sh" })), exit("e", 0)]), Some((Unknown, None)));
+    assert_eq!(why_of(&[call(), answer("t", false, "running 0 tests")]), Some((Unknown, None)));
+}
+
 #[test]
 fn an_artifact_claims_only_what_it_says_passes() {
     for case in cases()["claims"].as_array().expect("claims") {

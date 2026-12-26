@@ -14,7 +14,7 @@
 
 mod shell;
 
-pub use shell::{Edits, Facts, Scope};
+pub use shell::{Edits, Facts, Hidden, Scope};
 
 use crate::orchestrator::types::ArtifactKind;
 use serde::{Deserialize, Serialize};
@@ -64,6 +64,11 @@ pub struct Check {
     pub ms: Option<u64>,
     /// The stage edited a file after the run started.
     pub before_edit: bool,
+    /// Why an unknown result is unknown, when it is one of [`Hidden`]'s
+    /// (#1920): none when it is something else (a chain whose exit doesn't
+    /// single the check out, an edit since, no test in the run).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<Hidden>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,6 +285,9 @@ enum Ended {
     Exit(bool),
     TimedOut,
     Backgrounded,
+    /// Claude Code moved it to the background while it ran: what came back
+    /// says nothing of how it went.
+    Detached,
     Refused,
     /// No result came, or it doesn't say.
     Unknown,
@@ -318,9 +326,10 @@ fn ended(call: &Call, entry: &Value) -> Ended {
     let exit = if call.claude {
         match is("ok") {
             Some(true) if call.background => return Ended::Backgrounded,
-            // Moved to the background by Claude Code itself, or an exit 1
-            // that it doesn't call an error.
-            Some(true) if (lower.starts_with("command ") && lower.contains("background")) || is("exitHidden") == Some(true) => None,
+            // Moved to the background by Claude Code itself.
+            Some(true) if lower.starts_with("command ") && lower.contains("background") => return Ended::Detached,
+            // An exit 1 that it doesn't call an error.
+            Some(true) if is("exitHidden") == Some(true) => None,
             Some(true) => Some(true),
             _ if NEVER_RAN.iter().any(|s| detail.starts_with(s)) => return Ended::Refused,
             _ => match detail.strip_prefix("Exit code ").map(|code| code.trim()) {
@@ -452,7 +461,14 @@ pub fn from_journal(entries: &[Value], kind: &ArtifactKind, artifact: &str) -> E
                     Ended::Backgrounded => CheckResult::Backgrounded,
                     _ => CheckResult::Unknown,
                 };
-                Some(Check { class, command: run.label, result, ms: call.ms.filter(|_| run.alone), before_edit: since == Edits::Yes })
+                let why = match call.ended {
+                    _ if result != CheckResult::Unknown => None,
+                    Ended::Detached => Some(Hidden::Background),
+                    Ended::Unknown => Some(Hidden::Unread),
+                    // The exit was read: what hid the check is in the command.
+                    _ => run.hidden,
+                };
+                Some(Check { class, command: run.label, result, ms: call.ms.filter(|_| run.alone), before_edit: since == Edits::Yes, why })
             }
             None => calls.iter().rev().find_map(of).map(|run| Check {
                 class,
@@ -460,6 +476,7 @@ pub fn from_journal(entries: &[Value], kind: &ArtifactKind, artifact: &str) -> E
                 result: CheckResult::Refused,
                 ms: None,
                 before_edit: false,
+                why: None,
             }),
         };
         if claimed.contains(&class) {

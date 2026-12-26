@@ -2,7 +2,7 @@
 // read from its own journal by the backend (`orchestrator/evidence.rs`), and
 // the claims of its artifact they don't back. Pure, so every surface says it
 // the same way. A result the journal can't prove is said to be unknown:
-// neither a tick nor an accusation.
+// neither a tick nor an accusation, and its tooltip says why when it can.
 import type { CheckClass, ClaimState, RunStage, StageCheck, StageEvidence } from "./ipc";
 import { stageTitle } from "./stageMeta";
 
@@ -53,6 +53,13 @@ const CLAIM: Record<ClaimState, string> = {
   unknown: "claimed, result unknown",
 };
 
+/** Why a result is unknown, in a few words (#1920). */
+const WHY: Record<NonNullable<StageCheck["why"]>, string> = {
+  piped: "It was piped, so its exit status is the last command's, not the check's.",
+  background: "It ran in the background, so its result never came back.",
+  unread: "Its result couldn't be read.",
+};
+
 /** What the journal has on the class, for the tooltip. */
 function lastRun(check: StageCheck | undefined, state: ClaimState | undefined, noun: string): string {
   if (!check) {
@@ -62,8 +69,11 @@ function lastRun(check: StageCheck | undefined, state: ClaimState | undefined, n
   }
   if (check.result === "refused") return `Refused before it ran: ${check.command}`;
   const last = `Last run: ${check.command}`;
-  if (check.result === "unknown") return `${last}. Its journal can't prove how that went for the final code.`;
-  return check.result === "backgrounded" ? `${last}. It ran in the background, so its result never came back.` : last;
+  if (check.result === "unknown") {
+    const why = check.why && WHY[check.why];
+    return `${last}. ${why ?? "Its journal can't prove how that went for the final code."}`;
+  }
+  return check.result === "backgrounded" ? `${last}. ${WHY.background}` : last;
 }
 
 function claimTitle(state: ClaimState, check: StageCheck | undefined, noun: string): string {
