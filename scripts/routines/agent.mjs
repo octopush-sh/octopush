@@ -21,7 +21,7 @@
 // checkout's .git is moved out of the agent's reach first (no planted hooks or
 // config can run where the GitHub token is).
 import { spawnSync } from "node:child_process";
-import { readFileSync, mkdirSync, openSync, closeSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, openSync, closeSync } from "node:fs";
 import { join } from "node:path";
 
 export const OUT_DIR = ".agent-out";
@@ -134,9 +134,29 @@ export function denialSummary(resultJson) {
     counts.set(name, (counts.get(name) ?? 0) + 1);
   }
   const lines = [...counts].map(([name, n]) => `denied: ${name} ×${n}`);
-  if (r.is_error || r.subtype && r.subtype !== "success") lines.push(`result: ${KNOWN_SUBTYPES.has(r.subtype) ? r.subtype : "error"}`);
+  if (r.is_error || r.subtype && r.subtype !== "success") lines.push(`result: ${KNOWN_SUBTYPES.has(r.subtype) ? r.subtype : "error"}${Number.isInteger(r.api_error_status) ? ` (API ${r.api_error_status})` : ""}`);
   return lines;
 }
+
+/**
+ * What to say when the subscription's usage limit ended the run, or null (pure,
+ * tested on recorded results: agent-results.fixtures.json). Only the CLI's own
+ * field says so: a crash, a missing file, an overloaded API or a passing 429
+ * doesn't carry it, and stays a failure.
+ */
+export function usageLimit(resultJson) {
+  let r;
+  try { r = JSON.parse(resultJson); } catch { return null; }
+  if (r?.is_error !== true || r.api_error !== "usage_limit_reached") return null;
+  const resets = / · (resets [A-Za-z0-9:,+/_() -]{1,40})$/.exec(r.result)?.[1];
+  return `Claude's usage limit is used up${resets ? `, ${resets}` : ""}: this run stops here and parks nothing`;
+}
+/**
+ * The mark such a run leaves for the job's later steps (publish-build.mjs, the
+ * review loops), in the runner's temp dir: new for every job, and closed to the
+ * agent. "" outside a runner.
+ */
+export const usageLimitFile = (env = process.env) => (env.RUNNER_TEMP ? join(env.RUNNER_TEMP, "usage-limit") : "");
 
 /** The agent's whole environment (pure, tested). */
 export function agentEnv(env = process.env) {
@@ -171,7 +191,13 @@ function main() {
   closeSync(fd);
   if (r.error) { console.error(`agent: ${r.error.message}`); return 2; }
   console.log(`agent ${role} exited ${r.status} (transcript kept on the runner, not printed)`);
-  for (const line of denialSummary(readFileSync(logFile, "utf8"))) console.log(`  ${line}`);
+  const log = readFileSync(logFile, "utf8");
+  for (const line of denialSummary(log)) console.log(`  ${line}`);
+  const limit = usageLimit(log);
+  if (limit) {
+    if (usageLimitFile()) writeFileSync(usageLimitFile(), "");
+    console.log(`::warning title=Claude usage limit::${limit}`);
+  }
   return r.status ?? 2;
 }
 
