@@ -46,11 +46,11 @@
 //! ([`PushOutcome::Held`]): the next launch sends it, a detail held earlier
 //! ([`SyncStatus::history_held_details`]) however many runs ended since.
 //!
-//! What the account holds is read by [`fetch_sync_summary`] (#1633), counts
-//! and times only, when Settings › Account › Sync opens and after a sync
-//! there. It is behind the toggles like every call here: with run-history and
-//! library sync both off it sends nothing, and either one on is enough. It
-//! keeps the opt-in gate but not the Pro one, since the service answers Free
+//! What the account holds is read by [`fetch_sync_summary`] (#1633), counts,
+//! times and the names of the Macs the runs came from (#1940), when Settings ›
+//! Account › Sync opens and after a sync there. It is behind the toggles like
+//! every call here: with run-history and library sync both off it sends
+//! nothing, and either one on is enough. It keeps the opt-in gate but not the Pro one, since the service answers Free
 //! accounts too, so an account whose Pro lapsed with a sync still on can see
 //! what is stored. It sends nothing but the session token.
 
@@ -2976,7 +2976,8 @@ pub async fn pull_library(client: &reqwest::Client) -> AppResult<LibraryPull> {
 // ─── What the account holds (Settings › Account › Sync, #1633) ───────────────
 
 /// What the sync service holds for the signed-in account (`GET
-/// /api/sync-summary`, octopush-api#55): counts and times, never a payload.
+/// /api/sync-summary`, octopush-api#55): counts, times and the names of the
+/// Macs the runs came from, never a payload.
 /// Read from the service's snake_case, sent to the frontend in camelCase.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all(serialize = "camelCase"))]
@@ -2987,21 +2988,104 @@ pub struct SyncSummary {
     pub library: SyncSummaryLibrary,
 }
 
+impl SyncSummary {
+    /// Mark the Mac whose id is `id` as this one.
+    pub fn with_this_mac(mut self, id: Option<&str>) -> Self {
+        let id = id.filter(|id| !id.is_empty());
+        for mac in &mut self.runs.machines {
+            mac.this_mac = id.is_some() && mac.machine_id.as_deref() == id;
+        }
+        self
+    }
+}
+
 /// The account's run history on the service.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
-#[serde(rename_all(serialize = "camelCase"))]
+#[serde(rename_all(serialize = "camelCase"), from = "ServedRuns")]
 pub struct SyncSummaryRuns {
     /// Runs held.
-    #[serde(default, deserialize_with = "null_as_zero")]
     pub count: u64,
     /// Runs whose detail (journals, artifacts, diffs) is held.
-    #[serde(default, deserialize_with = "null_as_zero")]
     pub details: u64,
     /// The newest held run's own `created_at`, as stored: when that run was
     /// made, not when anything was pushed, so it is never "last synced".
     /// `None` when no run is held (or none has a time).
-    #[serde(default)]
     pub last_updated_at: Option<String>,
+    /// The Macs those runs came from (#1940), the one with the newest run
+    /// first, at most 20. Empty from a service that doesn't say.
+    pub machines: Vec<SyncSummaryMachine>,
+    /// How many more Macs there are: past those 20, or listed in a way this
+    /// build can't read.
+    pub machines_more: u64,
+}
+
+/// [`SyncSummaryRuns`] as the service answers it: what it says of the Macs is
+/// read apart, so that nothing wrong there takes the counts with it.
+#[derive(Deserialize)]
+struct ServedRuns {
+    #[serde(default, deserialize_with = "null_as_zero")]
+    count: u64,
+    #[serde(default, deserialize_with = "null_as_zero")]
+    details: u64,
+    #[serde(default)]
+    last_updated_at: Option<String>,
+    #[serde(default)]
+    machines: serde_json::Value,
+    #[serde(default)]
+    machines_more: serde_json::Value,
+}
+
+impl From<ServedRuns> for SyncSummaryRuns {
+    fn from(served: ServedRuns) -> Self {
+        let listed = served.machines.as_array().map(Vec::as_slice).unwrap_or_default();
+        let machines: Vec<SyncSummaryMachine> =
+            listed.iter().filter_map(|mac| SyncSummaryMachine::deserialize(mac).ok()).collect();
+        let unread = (listed.len() - machines.len()) as u64;
+        Self {
+            count: served.count,
+            details: served.details,
+            last_updated_at: served.last_updated_at,
+            // Anything but a count (`-1`, `"4"`, `1.5`) says nothing: 0.
+            machines_more: served.machines_more.as_u64().unwrap_or_default().saturating_add(unread),
+            machines,
+        }
+    }
+}
+
+/// One Mac's runs on the service (#1940), as the runs themselves name it.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all(serialize = "camelCase"))]
+pub struct SyncSummaryMachine {
+    /// The id its runs were pushed with. `None` for the runs that carry none,
+    /// which may come from several Macs.
+    #[serde(default)]
+    pub machine_id: Option<String>,
+    /// The name its newest run carries, if it carries one, as it can be shown
+    /// ([`name_to_show`]).
+    #[serde(default, deserialize_with = "name_to_show")]
+    pub machine_name: Option<String>,
+    /// Its runs held. A Mac that doesn't say how many can't be read.
+    pub count: u64,
+    /// Of those, runs whose detail is held.
+    #[serde(default, deserialize_with = "null_as_zero")]
+    pub details: u64,
+    /// Its newest run's own `created_at`, as
+    /// [`SyncSummaryRuns::last_updated_at`] is of all of them.
+    #[serde(default)]
+    pub newest_created_at: Option<String>,
+    /// Whether it is this Mac: said here ([`SyncSummary::with_this_mac`]),
+    /// never by the service.
+    #[serde(default, skip_deserializing)]
+    pub this_mac: bool,
+}
+
+/// A Mac's name on one line, each character that could hide or reorder it
+/// written as its code point, as the rows of a repo's hooks write theirs.
+/// `None` for one with nothing else in it: it would show as no name does.
+fn name_to_show<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let name = Option::<String>::deserialize(d)?.unwrap_or_default();
+    let nothing = |c: char| c.is_whitespace() || crate::crew::is_hidden_char(c);
+    Ok((!name.chars().all(nothing)).then(|| crate::repo_hooks::shown(name.trim())))
 }
 
 /// The account's custom pipelines and roles on the service.
