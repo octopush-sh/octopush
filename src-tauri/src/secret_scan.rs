@@ -681,22 +681,9 @@ static PEM_UNESCAPED_INLINE: LazyLock<Regex> = LazyLock::new(|| {
 pub(crate) fn unescaped(line: &str) -> Cow<'_, str> {
     let mut out = Cow::Borrowed(line);
     for _ in 0..UNESCAPE_PASSES {
-        let next = CHAR_ESCAPE.replace_all(&out, |c: &regex::Captures| {
-            let code = if let Some(m) = c.get(1).or_else(|| c.get(3)).or_else(|| c.get(5)) {
-                u32::from_str_radix(m.as_str(), 16).ok()
-            } else if let Some(m) = c.get(2) {
-                Some(match m.as_str() {
-                    "n" => 0x0a,
-                    "r" => 0x0d,
-                    _ => 0x2f,
-                })
-            } else {
-                c.get(4).and_then(|m| m.as_str().parse::<u32>().ok())
-            };
-            match code.filter(|c| *c < 0x80).and_then(char::from_u32) {
-                Some(ch) => ch.to_string(),
-                None => c[0].to_string(),
-            }
+        let next = CHAR_ESCAPE.replace_all(&out, |c: &regex::Captures| match escaped_ascii(c) {
+            Some(ch) => ch.to_string(),
+            None => c[0].to_string(),
         });
         let next = match next {
             Cow::Borrowed(_) => break,
@@ -708,6 +695,44 @@ pub(crate) fn unescaped(line: &str) -> Cow<'_, str> {
         out = Cow::Owned(next);
     }
     out
+}
+
+/// The ASCII character an escape [`CHAR_ESCAPE`] found stands for.
+fn escaped_ascii(c: &regex::Captures) -> Option<char> {
+    let code = if let Some(m) = c.get(1).or_else(|| c.get(3)).or_else(|| c.get(5)) {
+        u32::from_str_radix(m.as_str(), 16).ok()
+    } else if let Some(m) = c.get(2) {
+        Some(match m.as_str() {
+            "n" => 0x0a,
+            "r" => 0x0d,
+            _ => 0x2f,
+        })
+    } else {
+        c.get(4).and_then(|m| m.as_str().parse::<u32>().ok())
+    };
+    code.filter(|c| *c < 0x80).and_then(char::from_u32)
+}
+
+/// [`unescaped`], with where in `text` each byte of it, and its end, is.
+fn unescaped_at(text: &str) -> (String, Vec<usize>) {
+    let (mut out, mut at) = (text.to_string(), (0..=text.len()).collect::<Vec<_>>());
+    for _ in 0..UNESCAPE_PASSES {
+        let (mut next, mut next_at, mut end) = (String::with_capacity(out.len()), Vec::with_capacity(at.len()), 0);
+        for c in CHAR_ESCAPE.captures_iter(&out) {
+            let (Some(escape), Some(ch)) = (c.get(0), escaped_ascii(&c)) else { continue };
+            next.push_str(&out[end..escape.start()]);
+            next.push(ch);
+            next_at.extend(&at[end..=escape.start()]);
+            end = escape.end();
+        }
+        if end == 0 {
+            break;
+        }
+        next.push_str(&out[end..]);
+        next_at.extend(&at[end..]);
+        (out, at) = (next, next_at);
+    }
+    (out, at)
 }
 
 /// Whether `line` holds a private key inline whose line breaks a format
@@ -1909,9 +1934,86 @@ pub(crate) fn holds_private_key(text: &str) -> bool {
     text.contains("BEGIN") && without(text) != text
 }
 
+/// Where `text` holds the material of its private keys, its escapes read as
+/// [`unescaped`] does: after a header, and any armor headers under it
+/// (`Proc-Type: …`), its lines. A line is one word of [`KEY_LINE_MIN`] or more
+/// base64 characters, and the last may be shorter. Anything else ends the
+/// key, a word that names a program too ([`names_a_program`]): the text may
+/// be a command, with more of it after or between. Lines with only breaks
+/// between them are one place. In order, apart. Linear. Pure.
+///
+/// [`KEY_LINE_MIN`]: crate::findings::KEY_LINE_MIN
+pub(crate) fn key_material(text: &str) -> Vec<Bytes> {
+    use crate::findings::{KEY_HEADER, KEY_LINE_MIN};
+    // Between two lines: breaks, and what a string split across lines puts
+    // there (`\n" +`).
+    const BETWEEN: &str = r#"(?:[\s"',\\]|\+[\s"'])*"#;
+    static ARMOR: LazyLock<Regex> = LazyLock::new(|| {
+        let encrypted = r"Proc-Type:[ +]*[0-9],[ +]*ENCRYPTED|DEK-Info:[ +]*[A-Z0-9-]+,[ +]*[0-9A-Fa-f]+";
+        Regex::new(&format!(r"\A{BETWEEN}(?:{encrypted}|[A-Za-z][A-Za-z0-9-]{{0,30}}:[^\n]*\n)")).unwrap()
+    });
+    static LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"\A({BETWEEN})([A-Za-z0-9+/]+={{0,2}})")).unwrap());
+    // What follows a last line: it is alone on its own, or in quotes.
+    static ENDS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"\A(?:["',\\)\]}]|[ \t]*[\r\n]|\s*(?:-----END|\z))"#).unwrap());
+    if !text.contains("BEGIN") {
+        return Vec::new();
+    }
+    let (read, at) = unescaped_at(text);
+    let headers: Vec<regex::Match> = KEY_HEADER.find_iter(&read).collect();
+    let mut out: Vec<Bytes> = Vec::new();
+    for (n, header) in headers.iter().enumerate() {
+        let own = &read[..headers.get(n + 1).map_or(read.len(), |next| next.start())];
+        let mut end = header.end();
+        while let Some(armor) = ARMOR.find(&own[end..]) {
+            end += armor.end();
+        }
+        let mut lines = 0;
+        while let Some(line) = LINE.captures(&own[end..]) {
+            let (between, word) = (&line[1], &line[2]);
+            let start = end + between.len();
+            let full = word.len() >= KEY_LINE_MIN;
+            let last = || lines > 0 && (word.ends_with('=') || ENDS.is_match(&own[start + word.len()..]));
+            // A first line this long is taken for a key's, whatever it spells,
+            // short of a path from the root.
+            let runs = names_a_program(word) && (lines > 0 || word.starts_with('/'));
+            if lines > 0 && between.is_empty() || runs || !full && !last() {
+                break;
+            }
+            end = start + word.len();
+            match out.last_mut().filter(|_| lines > 0 && between.trim().is_empty()) {
+                Some(place) => place.end = at[end],
+                None => out.push(at[start]..at[end]),
+            }
+            lines += 1;
+            if !full {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Whether a shell could find a program by `word`, all of base64's
+/// characters: a path from the root or a command's name, in any case since a
+/// Mac's disk reads `/BIN/Make` as `/bin/make`, or a path in words.
+fn names_a_program(word: &str) -> bool {
+    /// More than the commands with a name of letters and digits alone take.
+    const NAME_MAX: usize = 16;
+    if word.contains('=') {
+        return false;
+    }
+    let words = is_words(&word.to_ascii_lowercase());
+    match word.find('/') {
+        Some(0) => words,
+        Some(_) => is_words(word),
+        None => words && word.len() <= NAME_MAX && !word.contains('+'),
+    }
+}
+
 /// Where `text`, from an MCP config, holds a credential whatever it is
-/// called: what a scan finds, and [`carried_credentials`]. They may overlap,
-/// in no order. Pure.
+/// called: what a scan finds, but for private keys ([`key_material`]), and
+/// [`carried_credentials`]. They may overlap, in no order. Pure.
 pub(crate) fn credentials_in(text: &str) -> Vec<Bytes> {
     let (mut starts, mut lines, mut start) = (Vec::new(), Vec::new(), 0);
     for (line, n) in text.split('\n').zip(1..) {
@@ -1926,7 +2028,8 @@ pub(crate) fn credentials_in(text: &str) -> Vec<Bytes> {
         return Vec::new();
     }
     let file = AddedFile { path: MCP_CONFIG_FILES[0].into(), lines, ..AddedFile::default() };
-    let found = credential_spots(std::slice::from_ref(&file), &[]).into_iter().flat_map(|spot| spot.at);
+    let hits = scan_hits(std::slice::from_ref(&file), &[]).into_iter().filter(|hit| hit.finding.rule != "private-key");
+    let found = hits.flat_map(|hit| hit.spot.at);
     let carried = file.lines.iter().enumerate().flat_map(|(i, (_, line))| carried_credentials(line, true).into_iter().map(move |at| (i, at)));
     found.chain(carried).map(|(i, at)| starts[i] + at.start..starts[i] + at.end).collect()
 }

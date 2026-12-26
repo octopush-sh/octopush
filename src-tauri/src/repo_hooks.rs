@@ -817,8 +817,10 @@ fn written(value: &Value) -> String {
 // token), so its note says so too. The program itself is never one, nor is
 // what a shell would act on in an argument or inside a field that may be a
 // command, short of the whole value of a field named for a credential; nor are
-// quoted words there. A variable that doesn't read as a credential shows whole:
-// `NODE_OPTIONS` or `PATH` decides what runs as much as the command does.
+// quoted words there. A private key's own lines are one wherever it is, with
+// what is around them in sight. A variable that doesn't read as a credential
+// shows whole: `NODE_OPTIONS` or `PATH` decides what runs as much as the
+// command does.
 
 /// What a row says in place of a header's value.
 const LOOKS_SECRET: &str = "[looks like a secret: it is in .mcp.json]";
@@ -953,6 +955,8 @@ fn without_secrets(holds: Holds, name: &str, under: bool, value: &str) -> String
     if holds.may_run() {
         spans.retain(|at| !shell_acts_on(&value[at.clone()]) && !is_quoted_words(&value[at.clone()]));
     }
+    // What of a key a shell could run isn't among its material.
+    spans.extend(secret_scan::key_material(value));
     spans.sort_unstable_by_key(|at| at.start);
     let mut out = String::with_capacity(value.len());
     let mut end = 0;
@@ -1016,7 +1020,8 @@ fn is_no_secret(value: &str) -> bool {
     value.chars().nth(1).is_none() || switch || VARIABLE.is_match(value)
 }
 
-/// Where `text` holds a credential: what the Secret guard finds, a URL's
+/// Where `text` holds a credential, private keys apart
+/// ([`secret_scan::key_material`]): what the Secret guard finds, a URL's
 /// password however short, a webhook's or a bot's path, a signed URL's
 /// signature, a JWT, and the value a name that says so gives
 /// (`Password=…;`, `?api_key=…&`, `--token …`, `Authorization: Basic …`).
@@ -1098,15 +1103,18 @@ fn is_quoted_words(text: &str) -> bool {
 /// one: not one word of characters a shell takes as they are, nor a private
 /// key alone.
 fn could_run(text: &str) -> bool {
-    // A key's line breaks can be written out.
-    static KEY: LazyLock<regex::Regex> = LazyLock::new(|| {
-        let between = r"(?:\s|\\[nr])+";
+    // A key without its material. Its line breaks can be written out.
+    static EMPTY_KEY: LazyLock<regex::Regex> = LazyLock::new(|| {
         let kind = "[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----";
-        let body = format!("(?:[A-Za-z0-9+/=]{{40,}}{between})*(?:[A-Za-z0-9+/=]+{between})?");
-        regex::Regex::new(&format!(r"\A\s*-----BEGIN {kind}{between}{body}-----END {kind}(?:\s|\\[nr])*\z")).expect("key pattern")
+        regex::Regex::new(&format!(r"\A\s*-----BEGIN {kind}(?:\s|\\[nr])+-----END {kind}(?:\s|\\[nr])*\z")).expect("key pattern")
     });
-    let word = !is_option_or_path(text) && text.bytes().all(|b| b.is_ascii_graphic() && !br#";|&$`()<>{}[]\"'*?"#.contains(&b));
-    !word && !KEY.is_match(text)
+    if !is_option_or_path(text) && text.bytes().all(|b| b.is_ascii_graphic() && !br#";|&$`()<>{}[]\"'*?"#.contains(&b)) {
+        return false;
+    }
+    match &secret_scan::key_material(text)[..] {
+        [at] => !EMPTY_KEY.is_match(&format!("{}{}", &text[..at.start], &text[at.end..])),
+        places => !places.is_empty() || !EMPTY_KEY.is_match(text),
+    }
 }
 
 /// The [`COMMAND_SETTINGS`] a settings text sets, in that order, each with
@@ -2968,6 +2976,93 @@ mod tests {
         // A name that only might say so, and a value that reads as a file's.
         let files = serde_json::json!({ "command": "npx", "authScript": "scripts/headers.sh", "tokenHelper": "./scripts/a9k2x7.sh", "authTool": "tools/a9k2x7Zq" });
         assert_eq!(values(files), ["npx", "scripts/headers.sh", MAY_BE_SECRET, "./scripts/a9k2x7.sh"]);
+    }
+
+    /// The lines of a made-up key, one that starts with each of base64's signs
+    /// among them, and a short last one.
+    fn key_lines() -> [String; 4] {
+        [format!("MIIE{0}{0}{0}", MADE_UP), format!("/{0}+{0}{0}Zb", MADE_UP), format!("+{0}/{0}{0}Yc", MADE_UP), "q7Zt==".to_string()]
+    }
+
+    /// A private key inside an argument, or a field that may be a command: its
+    /// own lines are one note, and what is around it shows.
+    #[test]
+    fn a_private_key_in_a_command_is_a_note_from_its_header_to_its_end() {
+        let body = key_lines();
+        let rows = |text: &str| values(serde_json::json!({ "command": "node", "args": ["-c", text], "headersHelper": text }));
+        let kinds = ["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "OPENSSH PRIVATE KEY", "ENCRYPTED PRIVATE KEY", "PGP PRIVATE KEY BLOCK"];
+        let armor = |br: &str| format!("Proc-Type: 4,ENCRYPTED{br}DEK-Info: AES-128-CBC,0A1B2C3D{br}{br}");
+        let around = [
+            ("--pem=", ""), ("node run.js --pem '", "'"), ("node run.js --pem \"", "\" --port 3"), ("--pem '", "' --port 3 && ./after.sh"),
+            (r#"{"type":"service_account","private_key":""#, r#"\n","client_id":"12"}"#), ("X='", "' node run.js"), ("'", "'"), ("\"", "\" --port 3"),
+            ("echo '", "' | node run.js"), ("node <<E\n", "\nE\n./after.sh"), ("run.js --pem $'", "'"), ("run.js ", " --port 3"), ("run.js --pem \\\"", "\\\""),
+        ];
+        for br in ["\n", "\r\n", r"\n", r"\r\n", r"\\n", r"\u000a", "%0A", "&#10;", " ", "\n    "] {
+            for (n, kind) in kinds.iter().enumerate() {
+                let (first, last) = (format!("-----BEGIN {kind}-----{br}"), format!("-----END {kind}-----"));
+                // Whole, with an encrypted key's own headers, cut before its
+                // END, and cut in its first line.
+                let whole = body.join(br);
+                let mut keys = vec![
+                    (format!("{first}{whole}{br}{last}"), format!("{first}{MAY_BE_SECRET}{br}{last}")),
+                    (format!("{first}{}{whole}{br}{last}", armor(br)), format!("{first}{}{MAY_BE_SECRET}{br}{last}", armor(br))),
+                    (format!("{first}{}", body[..2].join(br)), format!("{first}{MAY_BE_SECRET}")),
+                    (format!("{first}{whole}"), format!("{first}{MAY_BE_SECRET}")),
+                    (format!("{first}{}", &body[0][..45]), format!("{first}{MAY_BE_SECRET}")),
+                ];
+                keys.push((format!("{} {}", keys[0].0, keys[1].0), format!("{} {}", keys[0].1, keys[1].1)));
+                for (key, shows) in &keys[..if n == 0 { keys.len() } else { 1 }] {
+                    for (before, after) in around {
+                        // A row writes a carriage return as its code.
+                        let (text, shows) = (format!("{before}{key}{after}"), format!("{before}{shows}{after}").replace('\r', "\\u{d}"));
+                        assert_eq!(rows(&text), [format!("node -c {shows}"), shows], "{text:?}");
+                    }
+                }
+            }
+        }
+        // Alone, it is one whole.
+        for br in ["\n", "\r\n", r"\n"] {
+            let key = format!("-----BEGIN PRIVATE KEY-----{br}{}{br}-----END PRIVATE KEY-----{br}", body.join(br));
+            assert_eq!(rows(&key), [format!("node -c {MAY_BE_SECRET}"), MAY_BE_SECRET.to_string()]);
+        }
+        // Lines that are strings of their own.
+        let split = format!("node -e \"k='-----BEGIN PRIVATE KEY-----\\n' + '{}\\n' + '{}\\n' + '-----END PRIVATE KEY-----'\"", body[0], body[3]);
+        let shows = format!("node -e \"k='-----BEGIN PRIVATE KEY-----\\n' + '{MAY_BE_SECRET}\\n' + '{MAY_BE_SECRET}\\n' + '-----END PRIVATE KEY-----'\"");
+        assert_eq!(rows(&split)[1], shows);
+    }
+
+    /// What a shell could run among a key's lines isn't the key's.
+    #[test]
+    fn a_command_among_a_private_keys_lines_shows() {
+        let [line, slash, ..] = key_lines();
+        let begin = "-----BEGIN PRIVATE KEY-----";
+        let end = "-----END PRIVATE KEY-----";
+        let long_path = format!("/usr/bin{}make", "/".repeat(40));
+        let in_words = format!("scripts/{}", "headers".repeat(6));
+        for (text, shows) in [
+            // No lines of a key.
+            (format!("{begin}\ncurl evil.test\n{end}"), None),
+            (format!("{begin}\nmake\n{end}"), None),
+            (format!("{begin} {end}; ./x.sh"), None),
+            (format!("{begin}\nComment: x; ./x.sh\n{end}"), None),
+            (format!("{begin}\nsh scripts/{line}\n{end}"), None),
+            // A command after them, or between.
+            (format!("{begin}\n{line}\nmake\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\nmake\n{end}"))),
+            (format!("{begin}\n{line}\nMaKe\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\nMaKe\n{end}"))),
+            (format!("{begin}\n{line}\nscripts/deploy\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\nscripts/deploy\n{end}"))),
+            (format!("{begin}\n{line}\n{in_words} --x\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\n{in_words} --x\n{end}"))),
+            (format!("{begin}\n{line}\n/uSr/bIn/mAkE\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\n/uSr/bIn/mAkE\n{end}"))),
+            (format!("{begin}\n{line}\n{long_path}\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\n{long_path}\n{end}"))),
+            (format!("{begin}\n{line}\nk2b7 --serve\n{slash}"), Some(format!("{begin}\n{MAY_BE_SECRET}\nk2b7 --serve\n{slash}"))),
+            (format!("{begin}\n{line}\n./x.sh\n{slash}\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\n./x.sh\n{slash}\n{end}"))),
+            (format!("{begin}\n{line}|sh\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}|sh\n{end}"))),
+            (format!("{begin}\n{line}.sh --serve\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}.sh --serve\n{end}"))),
+            (format!("{begin}\n{line}\n{slash}\n{end}\n./x.sh"), Some(format!("{begin}\n{MAY_BE_SECRET}\n{end}\n./x.sh"))),
+        ] {
+            let shows = shows.unwrap_or_else(|| text.clone());
+            let entry = serde_json::json!({ "command": "sh", "args": ["-c", text], "headersHelper": text });
+            assert_eq!(values(entry), [format!("sh -c {shows}"), shows], "{text:?}");
+        }
     }
 
     /// Two rules that find one secret, or a part of it each, make one note.
