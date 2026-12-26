@@ -1,12 +1,20 @@
-import { describe, it, expect, vi } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
+import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
 // Companion reads the crew focus from the chat store, whose module-level
 // listeners need the Tauri event bridge stubbed under jsdom.
+const { heard } = vi.hoisted(() => ({ heard: [] as [string, (event: unknown) => void][] }));
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn(() => Promise.resolve(() => {})),
+  listen: vi.fn((event: string, hear: (event: unknown) => void) => {
+    heard.push([event, hear]);
+    return Promise.resolve(() => {});
+  }),
 }));
 
 import { Companion } from "./Companion";
+import { ModalShell } from "./ModalShell";
+import { ipc } from "../lib/ipc";
+import { useChatStore } from "../stores/chatStore";
+import { useSketchOfferStore } from "../stores/sketchOfferStore";
 
 // Minimal stubs for child components so the test focuses on structure.
 vi.mock("./CompanionContext",   () => ({ CompanionContext:   () => <div data-testid="ctx" />   }));
@@ -153,5 +161,120 @@ describe("Companion · the mission foot (#1352)", () => {
   it("draws no foot without a workspace", () => {
     render(<Companion mode="talk" {...baseProps} workspaceId={null} />);
     expect(screen.queryByTestId("companion-foot")).toBeNull();
+  });
+});
+
+describe("the offer to make a sketch a project (#1950)", () => {
+  const LINE = "This sketch is becoming a project. Nothing moves.";
+  const turnEnded = (workspaceId: string, done = true) =>
+    act(async () => heard.filter(([event]) => event === "chat://stream").forEach(([, hear]) => hear({ payload: { workspaceId, done, delta: "" } })));
+  const ctas = () => screen.getAllByRole("button", { name: "Make it a project" });
+  const inOffer = (el: HTMLElement) => !!el.closest('[data-tour="sketch-offer"]');
+
+  let offered: ReturnType<typeof vi.spyOn>;
+  let ask: ReturnType<typeof vi.spyOn>;
+  const talk = (over: object = {}) => <Companion mode="talk" {...baseProps} onMakeProject={vi.fn()} {...over} />;
+  beforeEach(() => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    useSketchOfferStore.setState({ waiting: {} });
+    ask = vi.spyOn(ipc, "sketchToOffer").mockResolvedValue("p1");
+    offered = vi.spyOn(ipc, "sketchOffered").mockResolvedValue(undefined as never);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+  const later = () => act(async () => void vi.advanceTimersByTime(1_100));
+
+  it("comes up at the top when a turn ends, the button with it, and is noted as made", async () => {
+    render(<><input aria-label="composer" />{talk()}</>);
+    screen.getByLabelText("composer").focus();
+    expect(screen.queryByText(LINE)).toBeNull();
+    await turnEnded("w1", false);
+    expect(ask).not.toHaveBeenCalled();
+    await turnEnded("w1");
+    expect(ask).toHaveBeenCalledWith("w1");
+    expect(screen.getByRole("status")).toHaveTextContent(LINE);
+    expect(ctas().map(inOffer)).toEqual([true]);
+    expect(ctas()[0].compareDocumentPosition(screen.getByTestId("hist")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(offered.mock.calls).toEqual([["p1"]]);
+    // It takes nothing from the person.
+    expect(screen.getByLabelText("composer")).toHaveFocus();
+  });
+
+  it("goes for good on Not now, the button and the keyboard back at the foot", async () => {
+    render(talk());
+    await turnEnded("w1");
+    fireEvent.click(screen.getByRole("button", { name: "Not now" }));
+    expect(ctas().map(inOffer)).toEqual([false]);
+    await waitFor(() => expect(ctas()[0]).toHaveFocus());
+    // The backend has it noted, so the next turn asks for nothing.
+    ask.mockResolvedValue(null);
+    await turnEnded("w1");
+    await later();
+    expect(ctas().map(inOffer)).toEqual([false]);
+    expect(offered).toHaveBeenCalledTimes(1);
+  });
+
+  it("opens the same dialog the foot does, and stays until it is answered", async () => {
+    const onMakeProject = vi.fn();
+    const { rerender } = render(talk({ onMakeProject }));
+    await turnEnded("w1");
+    fireEvent.click(ctas()[0]);
+    expect(onMakeProject).toHaveBeenCalledTimes(1);
+    expect(ctas().map(inOffer)).toEqual([true]);
+    // Made a project, there is nothing left to offer.
+    rerender(talk({ onMakeProject: undefined }));
+    expect(screen.queryByRole("button", { name: "Make it a project" })).toBeNull();
+  });
+
+  it("waits, unseen and not noted, while the pointer, the keyboard or a dialog is there", async () => {
+    render(talk());
+    const aside = screen.getByRole("complementary", { name: "Companion" });
+    const matches = vi.spyOn(aside, "matches").mockReturnValue(true);
+    await turnEnded("w1");
+    await later();
+    expect(ctas().map(inOffer)).toEqual([false]);
+    matches.mockReturnValue(false);
+    ctas()[0].focus();
+    await later();
+    expect(ctas().map(inOffer)).toEqual([false]);
+    ctas()[0].blur();
+    const dialog = render(<ModalShell onClose={vi.fn()}><p>A dialog</p></ModalShell>);
+    await later();
+    expect(ctas().map(inOffer)).toEqual([false]);
+    expect(offered).not.toHaveBeenCalled();
+    dialog.unmount();
+    await later();
+    expect(ctas().map(inOffer)).toEqual([true]);
+    expect(offered).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves a folded Companion folded, and is there when it opens", async () => {
+    const { rerender, container } = render(talk({ collapsed: true }));
+    await turnEnded("w1");
+    await later();
+    expect(container).toBeEmptyDOMElement();
+    expect(offered).not.toHaveBeenCalled();
+    rerender(talk());
+    expect(ctas().map(inOffer)).toEqual([true]);
+  });
+
+  it("waits for its own sketch's Talk", async () => {
+    const { rerender } = render(<Companion mode="run" {...baseProps} onMakeProject={vi.fn()} />);
+    await turnEnded("w1");
+    rerender(<Companion mode="run" {...baseProps} onMakeProject={vi.fn()} />);
+    await later();
+    rerender(talk({ project: { ...baseProps.project, id: "p2" } }));
+    await later();
+    // A sub-agent's journal takes the whole panel, this offer's place too.
+    const row = { id: 1, workspaceId: "w1", role: "tool", content: JSON.stringify({ callId: "c1", toolName: "Agent", toolInput: { description: "Look" }, output: "", success: true }) };
+    useChatStore.setState({ crewFocusByWs: { w1: "c1" }, messagesByWs: { w1: [row as never] } });
+    rerender(talk());
+    await later();
+    expect(offered).not.toHaveBeenCalled();
+    act(() => useChatStore.setState({ crewFocusByWs: {}, messagesByWs: {} }));
+    await waitFor(() => expect(ctas().map(inOffer)).toEqual([true]));
+    expect(offered.mock.calls).toEqual([["p1"]]);
   });
 });

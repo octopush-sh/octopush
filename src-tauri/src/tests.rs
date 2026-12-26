@@ -21812,13 +21812,14 @@ mod mission_tests {
             db.insert_workspace_managed("theirs", "beside", "theirs", "", "x", Some(&at("habit-tracker/theirs")), "", None, false, false).unwrap();
             db.insert_project("apart", "Apart", &at("apart")).unwrap();
             db.insert_project("all", "All", &tmp.path().to_string_lossy()).unwrap();
+            db.insert_project("week", "Week", &made).unwrap();
             db.close_project("shop").unwrap();
         }
         let read = |id: &str| crate::project_contents::read(&db, id).unwrap();
         let here = read(&sketch.id);
         assert_eq!((here.place, here.missions), (crate::project_contents::Place::Here, 4));
         assert_eq!((here.mission_folders, here.kept_folders), (vec![made.clone()], vec![opened]), "one inside goes with the folder; one that is gone isn't said");
-        assert_eq!(here.others, ["Again", "All", "Beside", "Shop"], "inside it, at it through a link, around it, and a mission's of one apart");
+        assert_eq!(here.others, ["Again", "All", "Beside", "Shop", "Week"], "inside it, at it through a link, around it, a mission's of one apart, and at a mission's folder");
 
         // Through a link, only the link goes, and nothing behind it.
         let linked = read("again");
@@ -21827,8 +21828,35 @@ mod mission_tests {
 
         crate::project_contents::remove_folder(&sketch.path).unwrap();
         let gone = read(&sketch.id);
-        assert_eq!((gone.place, gone.files, gone.history, gone.only_words, gone.others.len()), (crate::project_contents::Place::Gone, None, false, false, 0));
+        assert_eq!((gone.place, gone.files, gone.history, gone.only_words), (crate::project_contents::Place::Gone, None, false, false));
+        assert_eq!(gone.others, ["All", "Week"], "the mission's folder is still there, and goes");
         assert_eq!(gone.mission_folders, [made], "it still goes");
+    }
+
+    /// The offer (#1950): the first Talk turn that ends with a project file in
+    /// the sketch, and never again once it was on screen, app restarts included.
+    #[test]
+    fn a_sketch_with_a_project_file_is_offered_once() {
+        let (file, tmp) = (NamedTempFile::new().unwrap(), tempfile::tempdir().unwrap());
+        let db = Mutex::new(Db::open(file.path()).unwrap());
+        let main = |id: &str| db.lock().list_workspaces(id).unwrap().remove(0).id;
+        let offer = |id: &str| crate::project_contents::sketch_to_offer(&db, &main(id)).unwrap();
+        let [first, second] = ["habit-tracker", "recipe-box"].map(|name| sketch_at(&db, tmp.path(), name, "x").unwrap());
+        assert_eq!(offer(&first.id), None, "only words so far");
+        for sketch in [&first, &second] {
+            std::fs::write(std::path::Path::new(&sketch.path).join("package.json"), "{}").unwrap();
+        }
+        // A turn in one of its missions is a turn in the sketch.
+        db.lock().insert_workspace("mission", &first.id, "m", "", "m", Some("/nowhere/m"), "", None).unwrap();
+        assert_eq!(crate::project_contents::sketch_to_offer(&db, "mission").unwrap().as_ref(), Some(&first.id));
+        assert_eq!(offer(&first.id).as_ref(), Some(&first.id), "until it was seen");
+        crate::project_contents::offered(&db.lock(), &first.id).unwrap();
+        assert_eq!((offer(&first.id), offer(&second.id).as_ref()), (None, Some(&second.id)));
+        // A project isn't offered, nor a workspace that isn't there.
+        db.lock().keep_sketch(&second.id, "Recipes").unwrap();
+        assert_eq!((offer(&second.id), crate::project_contents::sketch_to_offer(&db, "ghost").unwrap()), (None, None));
+        let again = Mutex::new(Db::open(file.path()).unwrap());
+        assert_eq!(crate::project_contents::sketch_to_offer(&again, &main(&first.id)).unwrap(), None);
     }
 
     #[test]
@@ -21857,6 +21885,7 @@ mod mission_tests {
         assert_eq!(db.lock().active_mission_for_workspace(&main.id).unwrap().unwrap().exec_isolation, "none");
         // The dialog is told so. Its folder isn't read here: it is the user's.
         assert!(!crate::project_contents::kept_by_octopush(&db.lock(), "book").unwrap().sandboxed);
+        assert!(crate::project_contents::not_offered_yet(&db.lock(), &main.id).unwrap().is_none(), "many ideas are no one project");
         let before = KEPT_TABLES.map(|t| rows_of(&db.lock(), t));
         let kept = db.lock().keep_sketch("book", "Ideas").unwrap();
         assert_eq!((kept.path.as_str(), kept.sketch), (book.as_str(), false));
@@ -28980,6 +29009,9 @@ mod secret_guard_tests {
         let cut = format!("see\n-----BEGIN PRIVATE KEY-----\n{body}\nabc\n\n(The rest is in Talk.)");
         assert_eq!(redact_text(&cut, &[]), "see\n[redacted]\n\n(The rest is in Talk.)");
         assert_eq!(redact_text("nothing here\n\n", &known), "nothing here\n\n");
+        // What only sits beside a key is no key: the word stays elsewhere.
+        let beside = format!("postgres or sqlite?\nSECRET_STORE=postgres GH_TOKEN={gh}\npostgres it is, with {gh}");
+        assert_eq!(redact_text(&beside, &[]), "postgres or sqlite?\nSECRET_STORE=[redacted] GH_TOKEN=[redacted]\npostgres it is, with [redacted]");
     }
 
     #[test]

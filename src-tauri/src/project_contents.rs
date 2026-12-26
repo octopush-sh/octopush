@@ -50,8 +50,8 @@ pub struct ProjectContents {
     /// with the project, the ones it only opened stay.
     pub mission_folders: Vec<String>,
     pub kept_folders: Vec<String>,
-    /// Other projects in Octopush, closed ones too, with files in the folder:
-    /// in it, at it, or around it.
+    /// Other projects in Octopush, closed ones too, that lose files: in, at or
+    /// around the folder or a mission's that goes.
     pub others: Vec<String>,
     /// What Talk and crews run in its main workspace is sandboxed.
     pub sandboxed: bool,
@@ -75,8 +75,11 @@ pub fn read(db: &parking_lot::Mutex<crate::db::Db>, project_id: &str) -> AppResu
         let there = kept.missions.iter().filter(|m| m.managed == managed && Path::new(&m.folder).exists());
         there.filter(|m| !goes_with_it(&m.folder)).map(|m| shown_folder(&m.folder).0).collect()
     };
-    // One that holds this folder loses the same files.
-    let shares = |at: &str| goes_with_it(at) || place == Place::Here && is_inside(&folder, Path::new(at));
+    // One around a folder that goes loses the same files, and one can be at a
+    // mission's folder.
+    let going = kept.missions.iter().filter(|m| m.managed).map(|m| Path::new(&m.folder)).chain((place == Place::Here).then_some(folder.as_path()));
+    let going: Vec<&Path> = going.collect();
+    let shares = |at: &str| going.iter().any(|gone| is_inside(Path::new(at), gone) || is_inside(gone, Path::new(at)));
     let mut others: Vec<String> = kept.others.iter().filter(|(_, at)| shares(at)).map(|(name, _)| name.clone()).collect();
     others.dedup();
     let (shown, sketchbook) = shown_folder(&kept.path);
@@ -101,6 +104,59 @@ pub fn read(db: &parking_lot::Mutex<crate::db::Db>, project_id: &str) -> AppResu
         sandboxed: kept.sandboxed,
         sketchbook,
     })
+}
+
+/// The files a toolchain starts a project with. Its install leaves one too, so
+/// no command has to be read.
+const PROJECT_FILES: [&str; 18] = [
+    "package.json", "deno.json", "index.html", "Cargo.toml", "go.mod", "pyproject.toml", "requirements.txt", "setup.py", "Gemfile",
+    "composer.json", "pom.xml", "build.gradle", "build.gradle.kts", "Package.swift", "pubspec.yaml", "mix.exs", "CMakeLists.txt", "Makefile",
+];
+/// How many of a sketch's folders are looked into: a project's is among the first.
+const FOLDERS_LOOKED_IN: usize = 200;
+
+/// The sketch a Talk turn just ended in, when it is time to offer to make it a
+/// project (#1950): the first time a project file is in its folder, or one
+/// folder down.
+pub fn sketch_to_offer(db: &parking_lot::Mutex<crate::db::Db>, workspace_id: &str) -> AppResult<Option<String>> {
+    // The disk is read off the lock.
+    let sketch = not_offered_yet(&db.lock(), workspace_id)?;
+    Ok(sketch.filter(|s| has_project_file(Path::new(&s.path))).map(|s| s.id))
+}
+
+/// The workspace's sketch, unless it was offered ([`offered`]). Never the
+/// Sketchbook, whose files are many ideas'.
+pub(crate) fn not_offered_yet(db: &crate::db::Db, workspace_id: &str) -> AppResult<Option<crate::commands::ProjectInfo>> {
+    let Some(workspace) = db.get_workspace(workspace_id)? else { return Ok(None) };
+    let sketch = db.get_project(&workspace.project_id)?.filter(|p| p.sketch && p.path != crate::commands::sketchbook_path());
+    Ok(match sketch {
+        Some(sketch) if db.meta_get(&offer_key(&sketch.id))?.is_none() => Some(sketch),
+        _ => None,
+    })
+}
+
+/// The offer is on screen: it isn't made again, whatever the answer.
+pub fn offered(db: &crate::db::Db, project_id: &str) -> AppResult<()> {
+    db.meta_set(&offer_key(project_id), "1")
+}
+
+fn offer_key(project_id: &str) -> String {
+    format!("sketch_offer:{project_id}")
+}
+
+/// Whether a project file is in `folder` or one folder down, those a build or
+/// an install makes and hidden ones aside, and none through a link.
+fn has_project_file(folder: &Path) -> bool {
+    let here = |dir: &Path| PROJECT_FILES.iter().any(|name| dir.join(name).is_file());
+    let down = || {
+        let folders = std::fs::read_dir(folder).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir()));
+        let own = folders.filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            !name.starts_with('.') && !crate::git_ops::is_rebuildable_ignored(&name)
+        });
+        own.take(FOLDERS_LOOKED_IN).any(|e| here(&e.path()))
+    };
+    here(folder) || down()
 }
 
 struct Mission {
@@ -273,6 +329,26 @@ mod tests {
         assert_eq!(held(&app, 2).unwrap(), of(None, &[".env", "data/", "node_modules/"], 0), "past the cap, only what is at the top");
         assert_eq!(crate::orchestrator::first_build::project_files(&app, 10), Some(3));
         assert_eq!(crate::orchestrator::first_build::project_files(&app, 2), None);
+    }
+
+    #[test]
+    fn a_project_file_is_seen_at_the_top_and_one_folder_down() {
+        let seen = |files: &[&str]| {
+            let tmp = tempfile::tempdir().unwrap();
+            files.iter().for_each(|at| write(tmp.path().join(at), "x"));
+            has_project_file(tmp.path())
+        };
+        for at in ["package.json", "index.html", "Cargo.toml", "go.mod", "pyproject.toml", "web/package.json"] {
+            assert!(seen(&["notes.md", at]), "{at}");
+        }
+        for at in ["notes.md", "week.csv", "a/b/package.json", "node_modules/package.json", "dist/index.html", ".cache2/package.json", "package.json.md"] {
+            assert!(!seen(&["notes.md", at]), "{at}");
+        }
+        // Not through a link, whose folder is something else.
+        let (tmp, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        write(other.path().join("package.json"), "x");
+        symlink(other.path(), tmp.path().join("other")).unwrap();
+        assert!(!has_project_file(tmp.path()) && !has_project_file(&tmp.path().join("nowhere")));
     }
 
     #[test]

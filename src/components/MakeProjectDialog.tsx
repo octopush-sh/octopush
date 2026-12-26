@@ -3,7 +3,7 @@ import { ModalShell } from "./ModalShell";
 import { Button } from "./controls/Button";
 import { Switch } from "./controls/Switch";
 import { DIALOG_ACTIONS, DIALOG_SHEET, DIALOG_TEXT, DIALOG_TITLE, FIELD, FIELD_LABEL } from "../lib/sheetStyles";
-import { briefLine, conversationBrief, NOT_SANDBOXED, placeLine, SECRETS_UNCHECKED, secretsLine, staysLine } from "../lib/makeProject";
+import { briefLine, conversationBrief, NOT_SANDBOXED, openingOf, placeLine, SECRETS_UNCHECKED, secretsLine, staysLine } from "../lib/makeProject";
 import { deriveProjectName } from "../lib/genesis";
 import { errorText } from "../lib/statusReport";
 import { ipc, type ProjectContents } from "../lib/ipc";
@@ -24,12 +24,12 @@ interface Checked {
 }
 
 /** The brief as the guard sees it: what it finds, and the same without it. */
-async function checkBrief(idea: string, text: string): Promise<Checked> {
+async function checkBrief(text: string): Promise<Checked> {
   try {
     const found = (await ipc.secretScanText([{ label: "conversation", text }]))?.total ?? 0;
     if (found === 0) return { text, found, clean: null };
-    const [cleanIdea, cleanText] = await ipc.secretRedactText([idea, text]);
-    return { text, found, clean: { idea: cleanIdea, text: cleanText } };
+    const clean = await ipc.secretRedactText(text);
+    return { text, found, clean: { idea: openingOf(clean), text: clean } };
   } catch {
     return { text, found: "unchecked", clean: null };
   }
@@ -93,11 +93,11 @@ export function MakeProjectDialog({ sketch, workspaceId, main, onKeep, onBegin, 
   useEffect(() => {
     if (!offered) return;
     let live = true;
-    void checkBrief(idea, text).then((c) => live && setChecked(c));
+    void checkBrief(text).then((c) => live && setChecked(c));
     return () => {
       live = false;
     };
-  }, [offered, idea, text]);
+  }, [offered, text]);
   const check = checked?.text === text ? checked : null;
   const instead = `Replace ${check?.found === 1 ? "it" : "them"} with [redacted] in the brief`;
   const passed = (redact && check?.clean) || { idea, text };

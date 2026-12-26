@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { type WorkspaceMode } from "../lib/modes";
 import type { Budget, SpendSnapshot, ProjectInfo, Workspace, Issue, GitStatus } from "../lib/types";
 import type { ChangeStats } from "../lib/runChanges";
@@ -10,12 +10,15 @@ import { CompanionRun, type CommitsAhead } from "./CompanionRun";
 import { CompanionRuns } from "./CompanionRuns";
 import { CompanionFoot } from "./CompanionFoot";
 import { Button } from "./controls/Button";
+import { SketchOffer, useSketchOffer } from "./SketchOffer";
 import { WorkContextPanel } from "./WorkContextPanel";
 import { ElsewhereFooter } from "./ElsewhereFooter";
 import { ElsewhereModal } from "./ElsewhereModal";
 import { FadeSwap } from "./primitives/FadeSwap";
+import { Reveal } from "./primitives/Reveal";
 import { useIssuesStore, useKnownStory } from "../stores/issuesStore";
 import { useChatStore } from "../stores/chatStore";
+import { useSketchOfferStore } from "../stores/sketchOfferStore";
 import { findCrewAgent } from "./chat/CrewCard";
 
 // Stable empties so the selectors never hand React a fresh array per render.
@@ -136,12 +139,24 @@ export function Companion({
   const showJiraBlock =
     issueTrackerConfigured && workspace !== null && project !== null && (epiku || projectKey !== null);
 
+  // The offer to make a sketch a project (#1950), where Talk's sections are.
+  const aside = useRef<HTMLElement | null>(null);
+  const sketchId = onMakeProject && mode === "talk" && !crewFocus && !collapsed ? projectId : null;
+  const offer = useSketchOffer(sketchId, aside);
+  const footCta = useRef<HTMLButtonElement | null>(null);
+  const notNow = () => {
+    if (sketchId) useSketchOfferStore.getState().answer(sketchId);
+    // The keyboard goes where the button went.
+    requestAnimationFrame(() => footCta.current?.focus({ preventScroll: true }));
+  };
+
   // ── Folded: nothing. The window bar's toggle and ⌘\\ bring it back. ──
   if (collapsed) return null;
 
   // ── Expanded panel ──────────────────────────────────────────────
   return (
     <aside
+      ref={aside}
       // Flush to the window's right edge, floor to ceiling, on the window's
       // ground — the mirror of the WorkspaceRail. One soft hairline toward
       // the canvas, no radius, no margin (Atelier, refined, #1352).
@@ -189,6 +204,7 @@ export function Companion({
             {/* Two sections, one chrome: the conversations of this workspace,
                 and everything about the one on screen (context, cost,
                 capabilities, budgets). The mission line is the foot. */}
+            {onMakeProject && <SketchOffer {...offer} onMakeProject={onMakeProject} onNotNow={notNow} />}
             <CompanionHistory {...historyProps} />
             <CompanionContext
               {...contextProps}
@@ -198,11 +214,13 @@ export function Companion({
             />
             {/* It begins a project: the ceremonial casting, one per surface. */}
             {onMakeProject && (
-              <div data-tour="talk-make-project" className="px-3.5 pb-[22px]">
-                <Button variant="ceremonial" onClick={onMakeProject} className="w-full">
-                  Make it a project
-                </Button>
-              </div>
+              <Reveal open={!offer.open}>
+                <div data-tour="talk-make-project" className="px-3.5 pb-[22px] pt-1">
+                  <Button ref={footCta} variant="ceremonial" onClick={onMakeProject} className="w-full">
+                    Make it a project
+                  </Button>
+                </div>
+              </Reveal>
             )}
           </div>
         )}

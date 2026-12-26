@@ -162,32 +162,33 @@ describe("Make it a project (#1950)", () => {
 });
 
 describe("a brief with secrets in it (#1950)", () => {
+  const CLEAN = "My [redacted] page\n\nHow the conversation went on:\n\nOctopush:\n  clean or Mac?";
   beforeEach(() => {
     ipc.secretScanText.mockResolvedValue({ findings: [], total: 2, partial: false });
-    ipc.secretRedactText.mockResolvedValue(["clean idea", "clean brief"]);
+    ipc.secretRedactText.mockImplementation(async (text: string) => text.replace("A habit tracker", "My [redacted] page").replace("Phone", "clean"));
   });
 
   it("says how many, and goes without them unless the person keeps them", async () => {
     const on = await open(WORDS);
     on.onBegin.mockRejectedValue("other: no");
     expect(await screen.findByText(/holds 2 possible secrets\. A brief goes to the crew's models/)).toBeInTheDocument();
-    expect(ipc.secretRedactText).toHaveBeenCalledWith(["A habit tracker", BRIEF]);
+    expect(ipc.secretRedactText).toHaveBeenCalledWith(BRIEF);
     const without = screen.getByRole("switch", { name: /Replace them with \[redacted\]/ });
     expect(without).toBeChecked();
     fireEvent.click(button("Begin step by step"));
-    await waitFor(() => expect(on.onBegin).toHaveBeenLastCalledWith("habit-tracker", "clean brief"));
+    await waitFor(() => expect(on.onBegin).toHaveBeenLastCalledWith("habit-tracker", CLEAN));
     await screen.findByRole("alert");
     fireEvent.click(without);
     fireEvent.click(button("Begin step by step"));
     await waitFor(() => expect(on.onBegin).toHaveBeenLastCalledWith("habit-tracker", BRIEF));
   });
 
-  it("starts fresh without them too, the project's first words included", async () => {
+  it("starts fresh without them too, the first message as the cleaned brief has it", async () => {
     ipc.secretScanText.mockResolvedValue({ findings: [], total: 1, partial: false });
     const on = await open(BOOK);
     await screen.findByRole("switch", { name: "Replace it with [redacted] in the brief" });
     fireEvent.click(button("Start fresh from this idea"));
-    await waitFor(() => expect(on.onStartFresh).toHaveBeenCalledWith("clean-idea", "clean idea", "clean brief"));
+    await waitFor(() => expect(on.onStartFresh).toHaveBeenCalledWith(expect.stringMatching(/redacted/), "My [redacted] page", CLEAN));
   });
 
   it("no crew is staged before the brief was read, nor from a brief that changed since", async () => {

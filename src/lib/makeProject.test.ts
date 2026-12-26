@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BRIEF_MAX, briefLine, conversationBrief, deleteLines, placeLine, secretsLine, staysLine } from "./makeProject";
+import { BRIEF_MAX, briefLine, conversationBrief, deleteLines, openingOf, placeLine, secretsLine, staysLine } from "./makeProject";
 import type { ProjectContents } from "./ipc";
 import type { ChatMessage } from "./types";
 
@@ -24,6 +24,7 @@ describe("what stays when a sketch becomes a project (#1950)", () => {
       "Everything stays where it is: more than 10,000 files, their git history, what git ignores there (.env, a/, b/ and 4 more), 3 conversations and 1 other mission.",
     );
     expect(staysLine(book, true)).toBe("Everything in the Sketchbook becomes this one project, every idea in it: 42 files, their git history, 4 conversations and 2 other missions.");
+    expect(staysLine(contents({ files: 0, history: false, conversations: 0 }), false)).toBe("Everything stays where it is.");
     expect(placeLine(contents())).toContain("The folder keeps its name.");
     expect(placeLine(book)).toContain("hidden in Finder");
   });
@@ -53,8 +54,11 @@ describe("what a delete says it takes (#1950)", () => {
   });
 
   it("names every other project with files in the folder", () => {
-    expect(deleteLines("Habits", contents({ others: ["Shop"] }))[1]).toBe("“Shop” is another project in Octopush with files in this folder. Those files go too.");
-    expect(deleteLines("Code", contents({ others: ["A", "B", "C", "D", "E"] }))[1]).toBe("“A”, “B”, “C” and 2 more are other projects in Octopush with files in this folder. Those files go too.");
+    expect(deleteLines("Habits", contents({ others: ["Shop"] }))[1]).toBe("“Shop” is another project in Octopush, and it loses the files it has there.");
+    expect(deleteLines("Code", contents({ others: ["A", "B", "C", "D", "E"] }))[1]).toBe("“A”, “B”, “C” and 2 more are other projects in Octopush, and they lose the files they have there.");
+    // After the missions' folders, which one of them may be at.
+    const lines = deleteLines("Habits", contents({ missionFolders: ["~/w/week"], others: ["Week"], keptFolders: ["~/code/opened"] }));
+    expect(lines.slice(1, 4).map((l) => l.split(" ").slice(0, 3).join(" "))).toEqual(["The folder of", "“Week” is another", "Octopush didn't make"]);
   });
 
   it("says where its missions' folders are, and which of them stay", () => {
@@ -66,8 +70,9 @@ describe("what a delete says it takes (#1950)", () => {
     const goes = "git history is kept in this project's folder, so it goes: a commit you haven't pushed is lost.";
     expect(deleteLines("Habits", contents({ keptFolders: ["~/code/opened"] }))[1]).toBe(`Octopush didn't make ~/code/opened, so that folder stays. Its ${goes}`);
     expect(deleteLines("Habits", contents({ keptFolders: ["~/code/a", "~/code/b"] }))[1]).toContain(`so those folders stay. Their ${goes}`);
-    for (const place of ["link", "gone"] as const) {
-      expect(deleteLines("Habits", contents({ place, keptFolders: ["~/code/opened"] }))[1]).toBe("Octopush didn't make ~/code/opened, so that folder stays.");
+    // A folder that is a checkout itself keeps its history elsewhere, so nothing of it goes.
+    for (const over of [{ place: "link" }, { place: "gone" }, { history: false }] as const) {
+      expect(deleteLines("Habits", contents({ ...over, keptFolders: ["~/code/opened"] }))[1]).toBe("Octopush didn't make ~/code/opened, so that folder stays.");
     }
   });
 
@@ -144,6 +149,13 @@ describe("a conversation as a brief (#1950)", () => {
     expect(briefLine(alone, 0)).toContain("with the start of your message as its brief: all of it is too long for one.");
     // One endless word is cut where it fits, never inside a character.
     expect(conversationBrief([say("user", "x" + "😀".repeat(BRIEF_MAX))]).idea).toMatch(/^x(😀)+$/);
+  });
+
+  it("gives its first message back, as it holds it", () => {
+    const cut = conversationBrief([say("user", "word ".repeat(BRIEF_MAX / 4)), say("assistant", "Which?")]);
+    for (const brief of [cut, conversationBrief([say("user", "A page\n\nwith two parts"), say("assistant", "Which?")]), conversationBrief([say("user", "A page")])]) {
+      expect(openingOf(brief.text)).toBe(brief.idea);
+    }
   });
 
   it("counts the possible secrets", () => {

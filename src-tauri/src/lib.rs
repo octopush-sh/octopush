@@ -252,6 +252,8 @@ pub fn run() {
             commands::list_project_templates,
             commands::project_contents,
             commands::keep_sketch,
+            commands::sketch_to_offer,
+            commands::sketch_offered,
             commands::claim_genesis_rename,
             commands::update_project_customization,
             commands::clear_project_tint,

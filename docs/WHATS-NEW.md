@@ -90,6 +90,7 @@ Current anchors:
 | `genesis-project-name` | Genesis block, under the card: the project's folder name, editable (only once there is a prompt or a template; in "Think it through", once there is a prompt) | `GenesisPrompt.tsx` |
 | `rail-sketch` | Rail, on a sketch's project line: the mute "Sketch" label (only with a sketch; expanded rail only) | `WorkspaceRail.tsx` |
 | `talk-make-project` | Talk Companion, at its foot: "Make it a project" (only in a sketch) | `Companion.tsx` |
+| `sketch-offer` | Talk Companion, at its top: "This sketch is becoming a project. Nothing moves.", the button and "Not now" (once in a sketch's life, after a turn that left a project file) | `SketchOffer.tsx` |
 | `make-project` | The "Make it a project" dialog: its name, what stays and the folder (only while it is open) | `MakeProjectDialog.tsx` |
 | `make-project-secrets` | That dialog: the possible secrets a crew's brief would carry, and the switch that takes them out (only when it offers a brief and the secret guard found some) | `MakeProjectDialog.tsx` |
 | `genesis-budget` · `genesis-runs-in` | Genesis block, connected, on the card's bar: the **At most** fact · the **Runs in** fact (neither in "Think it through") | `GenesisPrompt.tsx` |

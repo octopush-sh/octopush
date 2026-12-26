@@ -1315,6 +1315,11 @@ export const ipc = {
   listProjectTemplates: () => invoke<ProjectTemplateCard[]>("list_project_templates"),
   /** What a project holds, for the dialogs that name it (#1950). */
   projectContents: (projectId: string) => invoke<ProjectContents>("project_contents", { projectId }),
+  /** A Talk turn ended in this workspace: the sketch to offer to make a
+   *  project of, once in its life, or null (#1950). */
+  sketchToOffer: (workspaceId: string) => invoke<string | null>("sketch_to_offer", { workspaceId }),
+  /** That offer is on screen, so it isn't made again. */
+  sketchOffered: (projectId: string) => invoke<void>("sketch_offered", { projectId }),
   /** "Make it a project" (#1950): the sketch becomes one where it is, by this
    *  name. Refused when it is a project already. */
   keepSketch: (projectId: string, name: string) => invoke<ProjectInfo>("keep_sketch", { projectId, name }),
@@ -2095,9 +2100,9 @@ export const ipc = {
    *  `file` is the block's `label`; its line counts from `firstLine`. */
   secretScanText: (blocks: { label: string; text: string; firstLine?: number; wholeFile?: boolean }[]) =>
     invoke<SecretPreview | null>("secret_scan_text", { blocks }),
-  /** Each text with every secret `secretScanText` finds in it written
+  /** The text with every secret `secretScanText` finds in it written
    *  `[redacted]` (#1950). */
-  secretRedactText: (texts: string[]) => invoke<string[]>("secret_redact_text", { texts }),
+  secretRedactText: (text: string) => invoke<string>("secret_redact_text", { text }),
 
   getStagedDiff: (path: string) => invoke<string>("get_staged_diff", { path }),
   amendCommit: (workspacePath: string, message: string, allowFindings?: string, trailers?: string[]) =>
