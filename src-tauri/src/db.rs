@@ -975,6 +975,11 @@ impl Db {
         // #1944: 1 while an Action stage waits, not started, for the director
         // to see files that two stages changed side by side.
         add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN held_same_files INTEGER NOT NULL DEFAULT 0")?;
+        // #1921: the worktree as the stage's last attempt left it (a dangling
+        // snapshot commit, `git_baseline::capture_baseline`), which a start
+        // that continues its session compares with the worktree then. NULL ⇒
+        // none was taken, or a start since cleared it.
+        add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN parked_snapshot TEXT")?;
         // The Routine that dispatched the run, stamped once at dispatch and
         // kept after the Routine fires again or is deleted. NULL ⇒ not a
         // Routine's run.
@@ -10720,6 +10725,21 @@ impl Db {
         Ok(())
     }
 
+    /// Persist the worktree as the stage's attempt left it (#1921), or clear it.
+    pub fn set_stage_parked_snapshot(&self, stage_id: &str, snapshot: Option<&str>) -> AppResult<()> {
+        self.conn.execute("UPDATE run_stages SET parked_snapshot = ?2 WHERE id = ?1", params![stage_id, snapshot])?;
+        Ok(())
+    }
+
+    /// The worktree as the stage's last attempt left it, when it was taken.
+    pub fn get_stage_parked_snapshot(&self, stage_id: &str) -> AppResult<Option<String>> {
+        let snapshot = self
+            .conn
+            .query_row("SELECT parked_snapshot FROM run_stages WHERE id = ?1", params![stage_id], |r| r.get::<_, Option<String>>(0))
+            .optional()?;
+        Ok(snapshot.flatten())
+    }
+
     /// Record which other stages could write in the worktree since this
     /// stage's attempt began (#1944); none is recorded too.
     pub fn set_stage_co_writers(&self, stage_id: &str, co: &[crate::orchestrator::parallel::CoWriter]) -> AppResult<()> {
@@ -10763,9 +10783,19 @@ impl Db {
     /// another stage worked in the worktree since this one last did, so what
     /// this one checked before may no longer hold. Notices are no work.
     pub fn append_stage_log_resumed(&self, run_id: &str, stage_id: &str) -> AppResult<()> {
+        self.append_stage_log_resumed_on(run_id, stage_id, None)
+    }
+
+    /// [`Self::append_stage_log_resumed`], told how the worktree compares
+    /// with when the stage's session stopped (#1921): `changed` (a hand edit
+    /// while it waited, say) makes the marker say `edited`, and `unknown`
+    /// says `touched` as another stage's work does.
+    pub fn append_stage_log_resumed_on(&self, run_id: &str, stage_id: &str, worktree: Option<&str>) -> AppResult<()> {
+        let (edited, unsure) = (worktree == Some("changed"), worktree == Some("unknown"));
         self.conn.execute(
             "INSERT INTO stage_log (run_id, stage_id, entry)
-             SELECT ?1, ?2, CASE WHEN EXISTS (
+             SELECT ?1, ?2, CASE WHEN ?3 THEN '{\"kind\":\"reset\",\"resumed\":true,\"edited\":true}'
+             WHEN ?4 OR EXISTS (
                  SELECT 1 FROM stage_log other
                  WHERE other.run_id = ?1 AND other.stage_id <> ?2
                    AND CASE WHEN json_valid(other.entry) THEN json_extract(other.entry, '$.kind') END IN ('text', 'tool', 'tool_result')
@@ -10777,7 +10807,7 @@ impl Db {
                ) THEN '{\"kind\":\"reset\",\"resumed\":true,\"touched\":true}'
                ELSE '{\"kind\":\"reset\",\"resumed\":true}' END
              WHERE EXISTS (SELECT 1 FROM stage_log WHERE stage_id = ?2)",
-            params![run_id, stage_id],
+            params![run_id, stage_id, edited, unsure],
         )?;
         Ok(())
     }
