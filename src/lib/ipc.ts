@@ -451,6 +451,10 @@ export interface StageCheck {
   ms: number | null;
   /** The stage edited a file after the run started. */
   beforeEdit: boolean;
+  /** Why an `unknown` result is unknown, when the journal can say (#1920):
+   *  piped without `pipefail`, run in the background, or not readable.
+   *  Absent otherwise. Mirrors `evidence::Hidden`. */
+  why?: "piped" | "background" | "unread";
 }
 
 /** A claim of the artifact the journal doesn't back: the check never ran

@@ -34769,6 +34769,47 @@ mod read_only_role_tests {
     }
 
     #[test]
+    fn every_stage_is_asked_to_run_its_checks_unpiped_and_nothing_else_changes() {
+        // #1920: the one line rides every stage prompt, API, Claude Code and
+        // Codex alike. Taken out again, the prompt is exactly what the other
+        // pieces make, in their order: the line changes nothing else.
+        use crate::orchestrator::roles::{ASK_DIRECTOR_CLAUSE, CHECKS_CLAUSE, PREAMBLE_ACTION, PREAMBLE_WORKTREE, VERDICT_INSTRUCTION, VERDICT_TOOL_INSTRUCTION};
+        use crate::orchestrator::types::{LoopMode, RoleEnvironment};
+        assert!(CHECKS_CLAUSE.contains("unpiped") && CHECKS_CLAUSE.contains("set -o pipefail"));
+        for r in builtin_roles() {
+            let ro = role_is_read_only(&r.artifact_kind, r.environment);
+            for api in [true, false] {
+                for loop_mode in [None, Some(LoopMode::Gated), Some(LoopMode::Auto)] {
+                    for instructions in [None, Some("Keep it small.")] {
+                        let s = compose_stage_system_prompt(&r.prompt_body, r.environment, ro, loop_mode.clone(), instructions, api);
+                        assert_eq!(s.matches(CHECKS_CLAUSE).count(), 1, "{} api={api}", r.key);
+                        let mut want = String::from(match r.environment {
+                            RoleEnvironment::Worktree => PREAMBLE_WORKTREE,
+                            RoleEnvironment::Action => PREAMBLE_ACTION,
+                        });
+                        if ro {
+                            want.push_str(READ_ONLY_CLAUSE);
+                        }
+                        if api {
+                            want.push_str(ASK_DIRECTOR_CLAUSE);
+                        }
+                        want.push_str("\n\n");
+                        want.push_str(&r.prompt_body);
+                        if let Some(i) = instructions {
+                            want.push_str("\n\nAdditional instructions for this stage, from the pipeline author:\n");
+                            want.push_str(i);
+                        }
+                        if matches!(loop_mode, Some(LoopMode::Auto)) {
+                            want.push_str(if api { VERDICT_TOOL_INSTRUCTION } else { VERDICT_INSTRUCTION });
+                        }
+                        assert_eq!(s.replacen(CHECKS_CLAUSE, "", 1), want, "{} api={api} {loop_mode:?}", r.key);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn read_only_claude_stages_deny_git_writes_in_cli_args() {
         let denied = |args: &[String]| -> Vec<String> {
             let i = args.iter().position(|a| a == "--disallowedTools").expect("denial flag present");
