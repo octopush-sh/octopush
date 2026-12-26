@@ -6138,7 +6138,8 @@ impl CliRunner {
         }
 
         let path_env = resolved_cli_path();
-        let real_program: std::ffi::OsString = resolve_executable(dialect.binary(), &path_env)
+        // Never a ship-nothing shim (#1792): the stage adds its own guard.
+        let real_program: std::ffi::OsString = resolve_executable(dialect.binary(), &crate::ship_barrier::outside_shims(&path_env))
             .map(Into::into)
             .unwrap_or_else(|| dialect.binary().into());
 
