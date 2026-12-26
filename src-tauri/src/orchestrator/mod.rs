@@ -135,6 +135,28 @@ pub(crate) fn managed_stage_effort(
     }
 }
 
+/// Whether a stage leaves its effort to Claude Code (#1895): a Claude Code CLI
+/// stage that set no level of its own, so the CLI's per-model default applies,
+/// or the level the person chose in Claude Code, or an organization's (which
+/// `effort` records). Pure.
+pub(crate) fn runs_at_claude_default_effort(substrate: &str, model: &str, effort: Option<crate::providers::Effort>) -> bool {
+    substrate == "cli" && effort.is_none() && cli_runner::dialect_for_model(model) == cli_runner::CliDialect::Claude
+}
+
+/// [`runs_at_claude_default_effort`] for the attempt a run stage is about to
+/// make: once escalated, it runs on the escalate model (or the base) at the
+/// escalate effort (or the base effort), so that is what is judged. `stated`
+/// is the level the stage itself states ([`crate::db::Db::stated_effort`]),
+/// not the one its row says an attempt ran at. Pure.
+pub(crate) fn attempt_runs_at_claude_default_effort(stage: &crate::db::RunStageRow, stated: Option<crate::providers::Effort>) -> bool {
+    let (model, effort) = if stage.escalated {
+        (stage.escalate_model.as_deref().unwrap_or(&stage.agent_model), stage.escalate_effort.or(stated))
+    } else {
+        (stage.agent_model.as_str(), stated)
+    };
+    runs_at_claude_default_effort(&stage.substrate, model, effort)
+}
+
 /// The transitive ancestors of the stage at `position`, following the recorded
 /// `parents` (flow-edge) links. Excludes `position` itself. Cycle-safe (the
 /// `seen` set bounds the walk) even though saved graphs are acyclic.
@@ -1414,7 +1436,22 @@ impl Orchestrator {
             crate::agent_adapter::ManagedEffort::default()
         };
         let cli_version = crate::agent_adapter::claude_cli_version_cached().and_then(|v| v.version);
-        let base_effort = managed_stage_effort(&stage.substrate, &stage.agent_model, stage.effort, &managed_effort, cli_version.as_deref());
+        // The level the stage itself states: one an organization's lock or cap
+        // wrote into `effort` on an earlier attempt isn't it. In a run from
+        // before it was kept, `effort` is all there is.
+        let stated_effort = {
+            let db = self.db.lock();
+            let known = db.stated_effort(&stage.id)?;
+            let stated = known.unwrap_or(stage.effort);
+            // Whether this attempt leaves its effort to Claude Code (#1895),
+            // beside that effort, so like is compared with like. Not recorded
+            // when it hangs on a level that may be the organization's.
+            let left = |stated| attempt_runs_at_claude_default_effort(stage, stated);
+            let sure = known.is_some() || left(stated) == left(None);
+            db.set_run_stage_effort_default(&stage.id, sure.then(|| left(stated)))?;
+            stated
+        };
+        let base_effort = managed_stage_effort(&stage.substrate, &stage.agent_model, stated_effort, &managed_effort, cli_version.as_deref());
         if base_effort != stage.effort {
             self.db.lock().set_run_stage_effort(&stage.id, base_effort)?;
         }
@@ -1435,7 +1472,7 @@ impl Orchestrator {
                 managed_stage_effort(
                     &stage.substrate,
                     Self::effective_model(stage),
-                    stage.escalate_effort.or(stage.effort),
+                    stage.escalate_effort.or(stated_effort),
                     &managed_effort,
                     cli_version.as_deref(),
                 )
@@ -1968,9 +2005,11 @@ impl Orchestrator {
                 // A Claude stage that finished but could not save its session
                 // keeps its artifact (Review and Approve use the real result),
                 // and drops the session: its transcript was never written, so
-                // a Resume must start fresh instead of `--resume`-ing it.
+                // a Resume must start fresh instead of `--resume`-ing it. One
+                // that had answered before it was stopped or a later turn broke
+                // keeps both (#1820).
                 let session_not_saved = crate::orchestrator::cli_runner::is_session_not_saved(&err);
-                let kept_artifact = if session_not_saved && !outcome.artifact.text.trim().is_empty() {
+                let kept_artifact = if (session_not_saved || outcome.cli.keeps_answer) && !outcome.artifact.text.trim().is_empty() {
                     Some(serde_json::to_string(&outcome.artifact)?)
                 } else {
                     None
@@ -3564,14 +3603,13 @@ impl Orchestrator {
                         // input and runs against the worktree as the halted agent
                         // left it — the following review stage catches any gaps
                         // and loops back (the pipeline-native recovery).
-                        // A stage that finished but could not save its session
-                        // kept its real result — accept that, not a stub.
+                        // One that kept its real answer (it could not save its
+                        // session, or it was stopped or broke after it
+                        // answered) is accepted with that, not a stub.
                         let kept = s
-                            .error
+                            .artifact
                             .as_deref()
-                            .is_some_and(crate::orchestrator::cli_runner::is_session_not_saved)
-                            .then(|| s.artifact.as_deref().and_then(|j| serde_json::from_str::<StageArtifact>(j).ok()))
-                            .flatten()
+                            .and_then(|j| serde_json::from_str::<StageArtifact>(j).ok())
                             .filter(|a| !a.text.trim().is_empty());
                         let artifact = match kept {
                             Some(a) => a,

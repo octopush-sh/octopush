@@ -35,9 +35,10 @@ pub const HOME_SECRETS: &[(&str, &str)] = &[
     ("Library/Application Support/go/env", "Go settings, which can hold proxy credentials"),
 ];
 
-/// The Sketchbook, under home (#1948): the project "Think it through" opens.
-/// The one place its path is written: `commands::ensure_sketchbook` makes it
-/// and `commands::sketchbook_path` names it from here.
+/// The Sketchbook, under home (#1948): the one project every sketch shared
+/// before each got its own folder in `~/Octopush` (#1950). It stays where it
+/// is. The one place its path is written: `commands::sketchbook_path` names
+/// it from here.
 pub const SKETCHBOOK: &str = ".octopush/sketchbook";
 
 /// A folder inside a [`HOME_SECRETS`] place that holds ordinary work.

@@ -73,7 +73,7 @@ export function isCli(id: ConnectionId): id is "claude-code" | "codex" {
   return id === "claude-code" || id === "codex";
 }
 
-/** A Talk turn (the Sketchbook) runs on an API provider or a local model,
+/** A Talk turn (a sketch) runs on an API provider or a local model,
  *  never on a CLI sign-in. */
 export function apiCapable(active: ActiveConnection | null): boolean {
   return !!active && !isCli(active.id);

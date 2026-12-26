@@ -1643,15 +1643,32 @@ pub fn stopped_result(view: &ProcView) -> String {
 
 /// `run_command`'s definition for Talk's director, with `keep_running`
 /// (#1160); sub-agents and Direct stages keep the shared one, which waits.
-fn director_run_command() -> crate::providers::LlmTool {
+/// A `sandboxed` mission's commands skip the shared shell: each has its own,
+/// from the project root, and is killed at its timeout (#1950), as Talk's
+/// system prompt says (`chat_engine::default_talk_system_prompt`).
+fn director_run_command(sandboxed: bool) -> crate::providers::LlmTool {
+    let (shell, at_timeout, from, waits) = if sandboxed {
+        (
+            "in a sandboxed shell of its own that starts at the project root",
+            "is stopped",
+            "from the project root",
+            "One still running then is stopped.",
+        )
+    } else {
+        (
+            "in the shell you share with the user",
+            "is moved to the conversation's live process panel instead of being stopped, and the result gives its process id",
+            "from the shared shell's directory",
+            "One still running then keeps running in the live process panel.",
+        )
+    };
     crate::providers::LlmTool {
         name: "run_command".to_string(),
         description: format!(
-            "Run a shell command in the workspace directory, with bash, in the shell you share with the user. Use this for \
+            "Run a shell command in the workspace directory, with bash, {shell}. Use this for \
              git, tests, installs or any shell task. A command still running at its timeout (timeout_secs, default 600, \
-             max 3600) is moved to the conversation's live process panel instead of being stopped, and the result gives \
-             its process id. To start a dev server, a watcher or anything else that doesn't exit, pass keep_running: true: \
-             it starts at once as a background process (its own shell, from the shared shell's directory, with the \
+             max 3600) {at_timeout}. To start a dev server, a watcher or anything else that doesn't exit, pass keep_running: true: \
+             it starts at once as a background process (its own shell, {from}, with the \
              workspace's OCTOPUSH_PORT) and the result gives its id. Read what a process prints with read_output and \
              end it with stop. Stop every process you started once you no longer need it, before you finish. A \
              background start meets the same checks and approvals as any command; Plan only starts none, and a \
@@ -1666,7 +1683,7 @@ fn director_run_command() -> crate::providers::LlmTool {
                 },
                 "timeout_secs": {
                     "type": "integer",
-                    "description": "Optional seconds to wait for the command (default 600, max 3600). One still running then keeps running in the live process panel. Not used with keep_running."
+                    "description": format!("Optional seconds to wait for the command (default 600, max 3600). {waits} Not used with keep_running.")
                 },
                 "keep_running": {
                     "type": "boolean",
@@ -1683,7 +1700,7 @@ fn read_output_tool() -> crate::providers::LlmTool {
         name: READ_OUTPUT_TOOL.to_string(),
         description: format!(
             "Read what a background process of this conversation printed: one run_command started with keep_running, or \
-             a command moved to the live process panel at its timeout. Pass since, the cursor the last read returned, to \
+             one it moved to the live process panel, as its result says. Pass since, the cursor the last read returned, to \
              get only what is new. The output has its terminal colours removed and is capped like a command's; a process \
              keeps its last {} KB.",
             RING_BYTES / 1024
@@ -1716,10 +1733,11 @@ fn stop_tool() -> crate::providers::LlmTool {
 }
 
 /// Give Talk's director its `run_command` with `keep_running` in place of
-/// the shared one. The tool list keeps its order.
-pub fn director_command_tool(tools: &mut [crate::providers::LlmTool]) {
+/// the shared one, worded for the shell a `sandboxed` mission gives it. The
+/// tool list keeps its order.
+pub fn director_command_tool(tools: &mut [crate::providers::LlmTool], sandboxed: bool) {
     if let Some(t) = tools.iter_mut().find(|t| t.name == "run_command") {
-        *t = director_run_command();
+        *t = director_run_command(sandboxed);
     }
 }
 
@@ -2046,13 +2064,41 @@ mod tests {
         let shared = tools.iter().find(|t| t.name == "run_command").unwrap().clone();
         assert!(shared.input_schema["properties"].get("keep_running").is_none());
         let names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
-        director_command_tool(&mut tools);
+        director_command_tool(&mut tools, false);
         assert_eq!(tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>(), names, "same tools, same order");
         let run = tools.iter().find(|t| t.name == "run_command").unwrap();
         assert_eq!(run.input_schema["properties"]["keep_running"]["type"], "boolean");
         assert!(run.description.contains("Stop every process you started"), "{}", run.description);
         let extra: Vec<String> = proc_tools().into_iter().map(|t| t.name).collect();
         assert_eq!(extra, ["read_output", "stop"]);
+    }
+
+    /// `run_command` says which shell runs it, where a background start
+    /// begins and what a timeout does, each true where it is offered (#1950).
+    #[test]
+    fn run_command_says_what_a_sandboxed_mission_does_with_it() {
+        let told = |sandboxed| {
+            let t = director_run_command(sandboxed);
+            format!("{} {}", t.description, t.input_schema["properties"]["timeout_secs"]["description"].as_str().unwrap())
+        };
+        let (shared, own) = (told(false), told(true));
+        for claim in [
+            "with bash, in the shell you share with the user.",
+            "max 3600) is moved to the conversation's live process panel instead of being stopped, and the result gives its process id. To start",
+            "(its own shell, from the shared shell's directory, with the workspace's OCTOPUSH_PORT)",
+            "One still running then keeps running in the live process panel.",
+        ] {
+            assert!(shared.contains(claim), "{claim}: {shared}");
+        }
+        for claim in [
+            "with bash, in a sandboxed shell of its own that starts at the project root.",
+            "max 3600) is stopped. To start",
+            "(its own shell, from the project root, with the workspace's OCTOPUSH_PORT)",
+            "One still running then is stopped.",
+        ] {
+            assert!(own.contains(claim), "{claim}: {own}");
+        }
+        assert!(!own.contains("shared shell") && !own.contains("you share") && !own.contains("panel"), "{own}");
     }
 }
 

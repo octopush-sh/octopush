@@ -76,7 +76,9 @@ case "$args" in
           printf '{"data":{"repository":{"pullRequest":{"state":"OPEN","merged":false,"headRefOid":"%s","mergeCommit":null,"mergeQueueEntry":null}}}}\\n' "$q"
         fi ;;
     esac ;;
-  *"pulls?state=open&head="*) echo "\${STUB_OPEN_PR:-}" ;;
+  *"pulls?state=open&head="*)
+    if [[ "\${STUB_LOOKUP_FAIL:-0}" == 1 ]]; then echo '{"message":"Server Error","status":"502"}'; echo "gh: Server Error (HTTP 502)" >&2; exit 1; fi
+    echo "\${STUB_OPEN_PR:-}" ;;
   *"-X PUT"*"/pulls/"*"/merge"*)
     sha="$(echo "$args" | sed -nE 's/.*sha=([0-9a-f]+).*/\\1/p')"
     work="$(mktemp -d)"
@@ -284,7 +286,7 @@ const originTags = (fx) => git(fx.origin, "tag", "--list");
  *   broken          [{ path, times }]: GETs that fail; refused: re-run requests that fail
  *   attempt         the attempt those runs are on already
  *   lag             seconds until a run the script dispatches is in GitHub's lists
- *   nights          so many earlier nights' runs on release-check/…, each starved 8 times
+ *   nights          so many earlier nights' runs on release-check/…, each starved 8 times, or ended as `earlier` says
  *   late            what GitHub's answers about the jobs of an ended run lack, one after another: "empty", "unsettled"
  * `go` runs the script on the simulated clock; the result also has the runs, the
  * re-runs the script asked for, and how long it took on that clock.
@@ -292,7 +294,7 @@ const originTags = (fx) => git(fx.origin, "tag", "--list");
 function withActions(fx, { main = [], ...scenario }) {
   const sha = git(fx.origin, "rev-parse", "main");
   const runs = main.length ? [{ id: 100, branch: "main", sha, event: "push", created: -3600, started: -3600, attempt: scenario.attempt ?? 1, attempts: main }] : [];
-  for (let n = scenario.nights ?? 0; n > 0; n--) runs.push({ id: 100 + runs.length, branch: "release-check/v0.4.90", sha, event: "workflow_dispatch", created: -86400 * n, started: -86400 * n, attempt: 8, attempts: ["starved"] });
+  for (let n = scenario.nights ?? 0; n > 0; n--) runs.push({ id: 100 + runs.length, branch: "release-check/v0.4.90", sha, event: "workflow_dispatch", created: -86400 * n, started: -86400 * n, attempt: 8, attempts: [scenario.earlier ?? "starved"] });
   copyFileSync(join(fx.bin, "gh"), join(fx.bin, "gh-rest"));
   writeFileSync(join(fx.bin, "gh"), ACTIONS_STUB);
   writeFileSync(join(fx.bin, "sleep"), SLEEP_STUB); chmodSync(join(fx.bin, "sleep"), 0o755);
@@ -448,6 +450,15 @@ test("run: a PR CI that only lost its runner is re-run, then the release goes on
   assert.match(r.out, /re-running it \(1\)/);
   assert.equal(r.asked.length, 1, r.calls.join("\n"));
   assert.match(originTags(fx), /v0\.4\.90/);
+  rmSync(fx.dir, { recursive: true, force: true });
+});
+
+test("run: the lookup of an open release PR fails → stops, and the error's text is never used as a PR number", () => {
+  const fx = fixture();
+  const r = routine(fx, "run", { STUB_LOOKUP_FAIL: "1" });
+  assert.equal(r.code, 2, r.out);
+  assert.match(r.out, /could not look up an existing PR for release\/v0\.4\.90/);
+  assert.deepEqual(r.calls.filter((c) => /Server Error|\/comments|state=closed|-f title=/.test(c)), [], "nothing is commented on, closed or opened");
   rmSync(fx.dir, { recursive: true, force: true });
 });
 
@@ -1027,13 +1038,14 @@ test("starved: an earlier night's spent run on the merge is never read as tonigh
 
 test("starved: the earlier runs that can't be read cost three tries, not the night, and never a tag without a green run", () => {
   // Two reads come before the note: is the merge, or the head it has the tree of, tested already?
-  const wait = (attempts, reads, lag) => WAITS["CI on the release's merge"](attempts, { nights: 2, lag, broken: [{ path: "head_sha=", times: 2 + reads }] }, { OCTOPUSH_RELEASE_CI_POLL: "30" });
+  const wait = (attempts, reads, lag, more = {}) => WAITS["CI on the release's merge"](attempts, { nights: 2, lag, broken: [{ path: "head_sha=", times: 2 + reads }], ...more }, { OCTOPUSH_RELEASE_CI_POLL: "30" });
   const tries = (r) => (r.out.match(/could not read the runs on release-check\/v0\.4\.90 \(try \d of 3\)/g) ?? []).length;
   // Read at the second or third try, or not at all but tonight's run is listed at once: a night like any other.
   for (const [reads, lag] of [[1, 40], [2, 40], [3, 0]]) {
     const { fx, r, green } = wait(["success"], reads, lag);
     assert.ok(green, `${reads}: ${r.out}`);
     assert.equal(tries(r), reads, r.out);
+    assert.equal(r.took, reads * 30 + 600, `${reads}: 30 s after each try that failed, then CI's 10 min`);
     gone(fx);
   }
   // Not at all, and an earlier night's spent run is listed first: no verdict. Nor can what follows be read: the same.
@@ -1045,6 +1057,11 @@ test("starved: the earlier runs that can't be read cost three tries, not the nig
     untouched(fx, r, `${reads}`);
     gone(fx);
   }
+  // Not at all, and an earlier night's red run of that commit is listed first: the version is given up on it.
+  const red = wait(["success"], 3, 40, { earlier: "failure" });
+  assert.match(red.r.out, /v0\.4\.90 abandoned: CI failed on its merge/);
+  assert.equal(originTags(red.fx), "abandoned/v0.4.90\nv0.4.89", red.r.out);
+  gone(red.fx);
 });
 
 test("starved: a job list that is empty, or has a job that hasn't settled, means \"look again\" before a version is given up", () => {

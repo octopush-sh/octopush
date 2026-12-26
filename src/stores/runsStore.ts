@@ -61,6 +61,9 @@ export interface LauncherPrefill {
   /** The budget the launcher's field starts with (a genesis promise's, #1318).
    *  Absent or null = the field as it is. */
   budgetUsd?: number | null;
+  /** The brief takes the keyboard, from its top: the person came here from a
+   *  dialog or a desk that is gone. */
+  focus?: boolean;
 }
 
 /** How `beginFirstBuild` came out: started, or refused with the reason
