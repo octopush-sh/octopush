@@ -3025,6 +3025,16 @@ mod tests {
             let key = format!("-----BEGIN PRIVATE KEY-----{br}{}{br}-----END PRIVATE KEY-----{br}", body.join(br));
             assert_eq!(rows(&key), [format!("node -c {MAY_BE_SECRET}"), MAY_BE_SECRET.to_string()]);
         }
+        // Each line written by a command of its own.
+        let [one, two, _, last] = &body;
+        for (before, after) in [
+            ("echo '", "' >> k.pem\n"), ("echo \"", "\" >> \"$HOME/k.pem\"; "), ("printf '%s\\n' '", "' >> k.pem && "), ("printf '", "\\n' >> k.pem\n"),
+            ("echo -n ", " >> k.pem\n"), ("echo '", "' >> k.pem && "), ("  echo '", "' | tee -a k.pem\n"),
+        ] {
+            let written = |lines: [&str; 5]| lines.map(|line| format!("{before}{line}{after}")).concat() + "node run.js";
+            let (first, end) = ("-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----");
+            assert_eq!(rows(&written([first, one, two, last, end]))[1], written([first, MAY_BE_SECRET, MAY_BE_SECRET, MAY_BE_SECRET, end]), "{before}");
+        }
         // Lines that are strings of their own.
         let split = format!("node -e \"k='-----BEGIN PRIVATE KEY-----\\n' + '{}\\n' + '{}\\n' + '-----END PRIVATE KEY-----'\"", body[0], body[3]);
         let shows = format!("node -e \"k='-----BEGIN PRIVATE KEY-----\\n' + '{MAY_BE_SECRET}\\n' + '{MAY_BE_SECRET}\\n' + '-----END PRIVATE KEY-----'\"");
@@ -3055,6 +3065,19 @@ mod tests {
             (format!("{begin}\n{line}\n{long_path}\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\n{long_path}\n{end}"))),
             (format!("{begin}\n{line}\nk2b7 --serve\n{slash}"), Some(format!("{begin}\n{MAY_BE_SECRET}\nk2b7 --serve\n{slash}"))),
             (format!("{begin}\n{line}\n./x.sh\n{slash}\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\n./x.sh\n{slash}\n{end}"))),
+            // A variable set for one, its name in sight.
+            (format!("{begin}\n{line}\nPATH=./evil:$PATH make\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\nPATH=./evil:$PATH make\n{end}"))),
+            (format!("{begin}\n{line}\nPATH=\"./a b:$PATH\" make\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\nPATH=\"./a b:$PATH\" make\n{end}"))),
+            (format!("{begin}\n{line}\nPATH='' make\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\nPATH='' make\n{end}"))),
+            (format!("{begin}\n{line}\nCI=1 make\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\nCI=1 make\n{end}"))),
+            // A key ends with its short last line, and a word that touches the
+            // one before it is no line.
+            (format!("{begin}\n{line}\nq7Zt==\nk2b7x9q\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\nk2b7x9q\n{end}"))),
+            (format!("{begin}\n{line}={slash}\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}{slash}\n{end}"))),
+            // What an `echo` writes can run too, and so can what comes with it.
+            (format!("{begin}\n{line}\necho 'make' | sh\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\necho 'make' | sh\n{end}"))),
+            (format!("{begin}\n{line}\nmake; echo '{slash}'\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\nmake; echo '{slash}'\n{end}"))),
+            (format!("{begin}' > k; echo '{line}' >> k; ./x.sh; echo '{slash}'"), Some(format!("{begin}' > k; echo '{MAY_BE_SECRET}' >> k; ./x.sh; echo '{slash}'"))),
             (format!("{begin}\n{line}|sh\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}|sh\n{end}"))),
             (format!("{begin}\n{line}.sh --serve\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}.sh --serve\n{end}"))),
             (format!("{begin}\n{line}\n{slash}\n{end}\n./x.sh"), Some(format!("{begin}\n{MAY_BE_SECRET}\n{end}\n./x.sh"))),
