@@ -235,7 +235,7 @@ fn claude_config_denies(bases: &[String], projects: &[String]) -> WriteRules {
 
 /// The places that decide where `path` leads: each link on the way, by its
 /// own place, and the realpath at the end (where it would be, for one not made
-/// yet). Reads the filesystem.
+/// yet), each by its name at `/` ([`unaliased`]). Reads the filesystem.
 fn link_trail(path: &Path) -> Vec<PathBuf> {
     let is_link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
     let mut out = Vec::new();
@@ -245,10 +245,10 @@ fn link_trail(path: &Path) -> Vec<PathBuf> {
         let Some(link) = at.ancestors().filter(|p| is_link(p)).last().map(Path::to_path_buf) else { break };
         let (Some(dir), Some(name), Ok(target)) = (link.parent(), link.file_name(), std::fs::read_link(&link)) else { break };
         // No link above it, so its folder is a real one.
-        out.push(canonical_lenient(dir).join(name));
+        out.push(unaliased(&canonical_lenient(dir)).join(name));
         at = dir.join(target).join(at.strip_prefix(&link).unwrap_or(Path::new("")));
     }
-    out.extend(crate::talk_guard::resolve(path));
+    out.extend(crate::talk_guard::resolve(path).map(|end| unaliased(&end)));
     out
 }
 
@@ -314,18 +314,20 @@ struct ClaudeLinks {
 /// be moved or replaced; and where one that isn't a state dir ends is closed
 /// with all in it. All of it in any letter case too ([`ci_path_regex`]), as
 /// the volume compares names, since what isn't there yet could be made in
-/// another. Nothing for the usual
+/// another, and every place by its name at `/` ([`unaliased`]), whichever of
+/// its two it came by. Nothing for the usual
 /// `~/.claude`, which no write root holds. `Err` is why no stage can work in
 /// one of `missions`: a config entry holds that whole workspace. Reads the
 /// filesystem.
 fn claude_links(dirs: &[(String, &str)], write_roots: &[String], missions: &[String]) -> Result<ClaudeLinks, String> {
-    let missions: Vec<PathBuf> = missions.iter().map(|m| canonical_lenient(Path::new(m))).collect();
+    let missions: Vec<PathBuf> = missions.iter().map(|m| unaliased(&canonical_lenient(Path::new(m)))).collect();
+    let write_roots: Vec<PathBuf> = write_roots.iter().map(|r| unaliased(Path::new(r))).collect();
     let around = |place: &Path| missions.iter().any(|m| within_folded(m, place));
     let inside = |place: &Path| missions.iter().any(|m| within_folded(place, m));
     let mut denies = WriteRules::default();
     let mut led: Vec<String> = Vec::new();
     for (dir, shown) in dirs {
-        let real = canonical_lenient(Path::new(dir));
+        let real = unaliased(&canonical_lenient(Path::new(dir)));
         if missions.contains(&real) {
             return Err(cant_edit(&format!("{shown} is this whole workspace"), "it"));
         }
@@ -345,7 +347,7 @@ fn claude_links(dirs: &[(String, &str)], write_roots: &[String], missions: &[Str
             if entry != ClaudeEntry::State && inside(end) && !inside(&real) {
                 led.push(format!("{shown}/{}", name.display()));
             }
-            for (place, root) in trail.iter().flat_map(|p| write_roots.iter().map(move |r| (p, Path::new(r)))) {
+            for (place, root) in trail.iter().flat_map(|p| write_roots.iter().map(move |r| (p, r.as_path()))) {
                 for up in place.ancestors().take_while(|p| within_folded(p, root)) {
                     if !within_folded(root, up) {
                         denies.deny_regexes.push(format!("^{}$", ci_path_regex(up)));
@@ -4987,6 +4989,38 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn linked_config_is_kept_whichever_of_its_two_names_a_place_comes_by() {
+        // Nothing is at the data volume's name here, so a path through it
+        // comes back as it is, as a realpath can on a Mac.
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let alias = |p: &str| format!("{DATA_VOLUME}{p}");
+        let kept = |config: &str, ws: &str| claude_links(&[(config.to_string(), "~/.claude")], &[ws.to_string()], &[ws.to_string()]);
+        let denies = |links: &ClaudeLinks, place: &str| {
+            links.denies.deny_literals.iter().any(|l| l == place) || links.denies.deny_regexes.iter().any(|r| regex::Regex::new(r).unwrap().is_match(place))
+        };
+        // The config dir in the workspace, either of them by either name.
+        let home = linked_home(&base, &["dotfiles/claude/settings.json"], &[]);
+        let (ws, config) = (home.join("dotfiles").display().to_string(), home.join("dotfiles/claude").display().to_string());
+        for (config, by) in [(&config, &ws), (&alias(&config), &ws), (&config, &alias(&ws)), (&alias(&config), &alias(&ws))] {
+            let links = kept(config, by).unwrap();
+            assert_eq!(links.note, Some(cant_edit("~/.claude leads into this workspace", "it")), "{config} in {by}");
+            for shut in ["claude", "claude/settings.json", "claude/Agents/a.md"] {
+                assert!(denies(&links, &format!("{ws}/{shut}")), "{config} in {by}: {shut}");
+            }
+            assert!(!denies(&links, &format!("{ws}/README.md")), "{config} in {by}");
+        }
+        assert!(kept(&alias(&config), &config).unwrap_err().starts_with("~/.claude is this whole workspace"));
+        // An entry whose own link is written through that name.
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::os::unix::fs::symlink(alias(&format!("{ws}/skills")), home.join(".claude/skills")).unwrap();
+        let links = kept(&home.join(".claude").display().to_string(), &ws).unwrap();
+        assert_eq!(links.note, Some(cant_edit("~/.claude/skills leads into this workspace", "it")));
+        assert!(denies(&links, &format!("{ws}/skills/s/SKILL.md")) && !denies(&links, &format!("{ws}/claude/x")));
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn a_mission_that_holds_no_claude_code_config_gets_no_new_rule() {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
@@ -7145,11 +7179,13 @@ mod tests {
         let ws = format!("{h}/dotfiles");
         std::fs::create_dir_all(format!("{ws}/ai/claude")).unwrap();
         std::fs::write(format!("{ws}/ai/claude/settings.json"), "{}\n").unwrap();
-        std::os::unix::fs::symlink(format!("{ws}/ai/claude"), format!("{h}/.claude")).unwrap();
-        ensure_home_roots(&h, None);
         let other = format!("{DATA_VOLUME}{ws}");
+        // The link itself is written through that name.
+        std::os::unix::fs::symlink(format!("{other}/ai/claude"), format!("{h}/.claude")).unwrap();
+        ensure_home_roots(&h, None);
         assert!(!ws.starts_with(DATA_VOLUME) && Path::new(&other).is_dir(), "{ws} has another name there");
-        let (profile, _) = profile_and_refusals_for(Some(&h), None, None, None, std::slice::from_ref(&ws), &[]).unwrap();
+        let (profile, told) = profile_and_refusals_for(Some(&h), None, None, None, std::slice::from_ref(&ws), &[]).unwrap();
+        assert!(told.iter().any(|t| t.starts_with("~/.claude leads into this workspace")), "{told:?}");
         // A grant and a deny by the name at `/` hold for a path typed by either.
         for name in [&ws, &other] {
             let (ok, out) = run_sandboxed(&profile, &format!("echo x > '{name}/README.md' && echo x > '{name}/ai/notes.md'"));
