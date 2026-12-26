@@ -6,6 +6,7 @@ import {
   isCodexSignedOut,
   isDeferredToolUnavailable,
   isGatewayKeyRefused,
+  isRepoHooksOn,
   isSignInExpired,
   isSkillPromptFailed,
   thrashFiles,
@@ -55,6 +56,26 @@ describe("a gateway refusing the token on Claude Code 2.1.353+ (#1819)", () => {
     expect(isGatewayKeyRefused("Your gateway answered 401: request timed out")).toBe(false);
     expect(isGatewayKeyRefused(null)).toBe(false);
     expect(haltCause("API Error: 401 Unauthorized", 25).title).toBe("API Error: 401 Unauthorized");
+  });
+});
+
+describe("repo hooks the run began with off (#1822)", () => {
+  // `launch::refuse_what_came_back`, as Rust writes it.
+  const stopped =
+    "This run began with the repo's hooks off, as your own Claude Code settings had them, so you weren't asked about them. This mission ships nothing now, which turns hooks on. Approve them, then re-run the stage.\n(halt: repo_hooks_on)";
+
+  it("says why it stopped and what lifts it, and that a re-run is the way on", () => {
+    expect(isRepoHooksOn(stopped)).toBe(true);
+    expect(haltCause(stopped, 25)).toEqual({
+      title: "This run began with the repo's hooks off, as your own Claude Code settings had them, so you weren't asked about them",
+      remedy: "Nothing ran. This mission ships nothing now, which turns hooks on. Approve them, then re-run the stage.",
+      preferRerun: true,
+    });
+  });
+
+  it("isn't any error that mentions hooks", () => {
+    expect(isRepoHooksOn("the hook said (halt: repo_hooks_on) once")).toBe(false);
+    expect(isRepoHooksOn(null)).toBe(false);
   });
 });
 

@@ -1356,10 +1356,10 @@ impl Orchestrator {
             .collect())
     }
 
-    /// #1620: the skip for a routine whose crew runs Claude Code where the
-    /// checkout it is about to run in (`checkout`) has repo hooks, MCP
-    /// servers, skill shell commands or command settings that run something
-    /// not approved for the routine's project at this version. A Routine
+    /// #1620: the skip (`Err`) for a routine whose crew runs Claude Code
+    /// where the checkout it is about to run in (`checkout`) has repo hooks,
+    /// MCP servers, skill shell commands or command settings that run
+    /// something not approved for the routine's project at this version. A Routine
     /// runs unattended, so nobody would see the launcher's warning. Read on
     /// the real checkout ([`crate::repo_hooks::read_strict`]: symlinks,
     /// letter case and the initial commit as Claude Code meets them), and
@@ -1368,20 +1368,28 @@ impl Orchestrator {
     /// or in time ([`crate::repo_hooks::bounded`]), skips too
     /// (`SkipReason::HooksUnreadable`), with nothing to approve. An
     /// unapproved version is recorded (`Db::record_routine_hooks_skip`) for
-    /// the row's "Run with these"; any other outcome forgets it. `None` when
+    /// the row's "Run with these"; any other outcome forgets it. `Ok` when
     /// they run nothing, or this version is approved, or no stage runs
     /// Claude Code (only it loads them). What the user's own Claude Code
-    /// settings turn off in the checkout runs nothing (#1822).
-    pub(crate) async fn routine_hooks_skip(&self, r: &RoutineRow, checkout: &str) -> crate::error::AppResult<Option<SkipReason>> {
+    /// settings turn off in the checkout runs nothing (#1822), on the Claude
+    /// Code installed at the fire; the `Ok` says what that is, for the run to
+    /// keep it off. `workspace_id`: the workspace the crew runs in, whose
+    /// mission can turn hooks on.
+    pub(crate) async fn routine_hooks_check(
+        &self,
+        r: &RoutineRow,
+        workspace_id: &str,
+        checkout: &str,
+    ) -> crate::error::AppResult<Result<crate::repo_hooks::UserOff, SkipReason>> {
         if !runs_claude_code(&self.routine_crew(r)?) {
             self.db().lock().clear_routine_hooks_skip(&r.id)?;
-            return Ok(None);
+            return Ok(Ok(Default::default()));
         }
-        let ships_nothing = crate::commands::worktree_ships_nothing(&self.db().lock(), checkout)?;
+        let ships_nothing = crate::commands::checkout_ships_nothing(&self.db().lock(), Some(workspace_id), checkout);
+        let switches = self.switches.read_async().await;
         let path = std::path::PathBuf::from(checkout);
         let read = crate::repo_hooks::bounded(crate::repo_hooks::READ_BOUND, move || {
-            let off = crate::repo_hooks::off_when_shipping_nothing(crate::repo_hooks::user_off_in(&path), ships_nothing);
-            crate::repo_hooks::read_strict(&path).map(|hooks| hooks.map(|h| h.turned_off(off)))
+            Ok(crate::repo_hooks::read_strict(&path)?.map(|hooks| switches.mark(hooks, &path, ships_nothing)))
         })
         .await;
         let db = self.db().lock();
@@ -1389,18 +1397,18 @@ impl Orchestrator {
             Ok(hooks) => hooks,
             Err(why) => {
                 db.clear_routine_hooks_skip(&r.id)?;
-                return Ok(Some(SkipReason::HooksUnreadable(why)));
+                return Ok(Err(SkipReason::HooksUnreadable(why)));
             }
         };
-        if let Some(hooks) = hooks.filter(crate::repo_hooks::RepoHooks::runs_something) {
-            let ack = db.repo_hooks_ack(&r.project_id, &hooks.hash)?;
+        if let Some(hooks) = hooks.as_ref().filter(|h| h.runs_something()) {
+            let ack = db.repo_hooks_ack(&r.project_id, hooks)?;
             if !ack.acknowledged {
-                db.record_routine_hooks_skip(&r.id, &hooks)?;
-                return Ok(Some(SkipReason::HooksChanged { approved_before: ack.changed_since_ack }));
+                db.record_routine_hooks_skip(&r.id, hooks)?;
+                return Ok(Err(SkipReason::HooksChanged { approved_before: ack.changed_since_ack }));
             }
         }
         db.clear_routine_hooks_skip(&r.id)?;
-        Ok(None)
+        Ok(Ok(hooks.map(|h| h.off()).unwrap_or_default()))
     }
 
     /// Fixed mode: resolve + guard the chosen workspace FIRST (so a deleted
@@ -1450,11 +1458,10 @@ impl Orchestrator {
                 .ok_or_else(|| crate::error::AppError::Other("routine's project not found".into()))?
                 .2,
         };
-        if let Some(skip) = self.routine_hooks_skip(r, &checkout).await? {
-            return Ok(FireOutcome::Skipped(skip));
+        match self.routine_hooks_check(r, &workspace_id, &checkout).await? {
+            Ok(off) => self.dispatch_run(r, &workspace_id, off).await,
+            Err(skip) => Ok(FireOutcome::Skipped(skip)),
         }
-
-        self.dispatch_run(r, &workspace_id).await
     }
 
     /// Whether the last run this routine launched is still going.
@@ -1540,14 +1547,14 @@ impl Orchestrator {
         // The setup script may have taken minutes too: first, that the routine
         // wasn't turned off or deleted meanwhile.
         self.enter_phase(&r.id, PHASE_CHECKS);
-        let skip = match self.routine_to_fire(&r.id, trigger) {
-            Ok(Ok(_)) => self.routine_hooks_skip(r, &checkout).await,
-            Ok(Err(skip)) => Ok(Some(skip)),
+        let checked = match self.routine_to_fire(&r.id, trigger) {
+            Ok(Ok(_)) => self.routine_hooks_check(r, &ws.id, &checkout).await,
+            Ok(Err(skip)) => Ok(Err(skip)),
             Err(e) => Err(e),
         };
-        match skip {
-            Ok(None) => self.dispatch_run(r, &ws.id).await,
-            Ok(Some(skip)) => Ok(self.skip_fresh(&project_path, &ws, outcome, skip)),
+        match checked {
+            Ok(Ok(off)) => self.dispatch_run(r, &ws.id, off).await,
+            Ok(Err(skip)) => Ok(self.skip_fresh(&project_path, &ws, outcome, skip)),
             Err(e) => {
                 self.discard_fresh_workspace(&project_path, &ws, outcome);
                 Err(e)
@@ -1648,7 +1655,14 @@ impl Orchestrator {
     /// Create the draft run, stamp it on the routine, and launch through the one
     /// shared guarded path (quota / parallel / lease / detached). A launch
     /// refusal deletes the never-started draft and skips.
-    async fn dispatch_run(self: &Arc<Self>, r: &RoutineRow, workspace_id: &str) -> crate::error::AppResult<FireOutcome> {
+    /// `off`: what the hooks check let through because the user's own
+    /// Claude Code settings turn it off; the run keeps it off (#1822).
+    async fn dispatch_run(
+        self: &Arc<Self>,
+        r: &RoutineRow,
+        workspace_id: &str,
+        off: crate::repo_hooks::UserOff,
+    ) -> crate::error::AppResult<FireOutcome> {
         // Decided under the lock the app's quit takes: from here on it leaves
         // this fire alone, or it already ended it and nothing is launched (a
         // detached crew would outlive the app).
@@ -1664,6 +1678,7 @@ impl Orchestrator {
             // run stays a Routine's (it skips MCP servers) after this
             // Routine fires again or is deleted.
             db.stamp_run_routine(&run_id, &r.id)?;
+            db.pin_run_off(&run_id, off)?;
             run_id
         };
 
@@ -1804,7 +1819,7 @@ pub(crate) fn fresh_plan_windows(
 
 /// Where a Routine's crew loads the repo's Claude Code config (#1620), as
 /// its row and Readiness preview it before a fire. The fire itself reads the
-/// checkout it is about to run in (`Orchestrator::routine_hooks_skip`).
+/// checkout it is about to run in (`Orchestrator::routine_hooks_check`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HooksSource {
     /// A fixed Routine's workspace worktree, or its project's checkout.
@@ -1822,6 +1837,20 @@ impl HooksSource {
         match self {
             HooksSource::Checkout(path) => crate::repo_hooks::read_strict(Path::new(path)),
             HooksSource::Commit { repo, base } => crate::repo_hooks::read_at_commit(Path::new(repo), base),
+        }
+    }
+
+    /// `hooks`, read here, marked with what the user's own Claude Code
+    /// settings turn off (#1822), as the fire marks them. Blocking.
+    pub fn mark(
+        &self,
+        switches: &crate::repo_hooks::UserSwitches,
+        hooks: crate::repo_hooks::RepoHooks,
+        ships_nothing: bool,
+    ) -> crate::repo_hooks::RepoHooks {
+        match self {
+            HooksSource::Checkout(path) => switches.mark(hooks, Path::new(path), ships_nothing),
+            HooksSource::Commit { repo, base } => switches.mark_at_commit(hooks, Path::new(repo), base),
         }
     }
 }

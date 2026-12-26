@@ -3441,7 +3441,12 @@ pub async fn start_run(
     orch: State<'_, Arc<Orchestrator>>,
     run_id: String,
     budget_usd: Option<f64>,
+    hooks_off: Option<crate::repo_hooks::UserOff>,
 ) -> AppResult<()> {
+    // What the launcher said won't run in this crew, since the user's own
+    // Claude Code settings turn it off (#1822): every stage keeps it off,
+    // whatever becomes of those settings.
+    state.db.lock().pin_run_off(&run_id, hooks_off.unwrap_or_default())?;
     // All start-time guards + the detached-spawn/fallback discipline live in
     // one shared path so the routines scheduler applies exactly the same gates.
     crate::orchestrator::launch::launch_run(&orch, &state.db, &run_id, budget_usd).await
@@ -10882,6 +10887,9 @@ pub struct RepoHooksNotice {
     pub hooks: crate::repo_hooks::RepoHooks,
     /// `None` for a worktree no project owns: nothing to approve it for.
     pub project_id: Option<String>,
+    /// The hash "Run with these" approves: what runs, without what the
+    /// user's own Claude Code settings turn off (#1822).
+    pub approves: String,
     #[serde(flatten)]
     pub ack: crate::db::RepoHooksAck,
 }
@@ -10893,10 +10901,10 @@ pub fn repo_hooks_notice_for(
     project_id: Option<String>,
 ) -> AppResult<RepoHooksNotice> {
     let ack = match &project_id {
-        Some(id) => db.repo_hooks_ack(id, &hooks.hash)?,
+        Some(id) => db.repo_hooks_ack(id, &hooks)?,
         None => crate::db::RepoHooksAck::default(),
     };
-    Ok(RepoHooksNotice { hooks, project_id, ack })
+    Ok(RepoHooksNotice { approves: hooks.runs_hash().to_string(), hooks, project_id, ack })
 }
 
 /// Direct launcher: the hooks, status line and MCP servers this worktree's
@@ -10905,27 +10913,49 @@ pub fn repo_hooks_notice_for(
 /// `None` when they run nothing or are missing or malformed. Config that
 /// can't be read whole in time (`repo_hooks::read_within`) says so, beside
 /// what was read. What the user's own Claude Code settings turn off there is
-/// marked (`repo_hooks::user_off_in`, #1822).
+/// marked (`repo_hooks::UserSwitches`, #1822); the launcher hands that to
+/// [`start_run`], which keeps it off in every stage.
 #[tauri::command]
-pub async fn repo_hooks_notice(state: State<'_, AppState>, workspace_path: String) -> AppResult<Option<RepoHooksNotice>> {
+pub async fn repo_hooks_notice(
+    state: State<'_, AppState>,
+    workspace_path: String,
+    workspace_id: Option<String>,
+) -> AppResult<Option<RepoHooksNotice>> {
+    repo_hooks_notice_in(&state.db, &crate::repo_hooks::SwitchSource::this_mac(), workspace_path, workspace_id).await
+}
+
+/// [`repo_hooks_notice`], the user's switches read from `switches`.
+pub(crate) async fn repo_hooks_notice_in(
+    db: &parking_lot::Mutex<crate::db::Db>,
+    switches: &crate::repo_hooks::SwitchSource,
+    workspace_path: String,
+    workspace_id: Option<String>,
+) -> AppResult<Option<RepoHooksNotice>> {
     let read = crate::repo_hooks::read_within(workspace_path.clone().into(), crate::repo_hooks::READ_BOUND);
     let Some(hooks) = read.await else { return Ok(None) };
-    let ships_nothing = worktree_ships_nothing(&state.db.lock(), &workspace_path)?;
+    let ships_nothing = checkout_ships_nothing(&db.lock(), workspace_id.as_deref(), &workspace_path);
+    let switches = switches.read_async().await;
     let path = std::path::PathBuf::from(&workspace_path);
-    let off = tokio::task::spawn_blocking(move || crate::repo_hooks::user_off_in(&path)).await.unwrap_or_default();
-    let hooks = hooks.turned_off(crate::repo_hooks::off_when_shipping_nothing(off, ships_nothing));
-    let db = state.db.lock();
-    let project_id = db.project_id_for_worktree(&workspace_path)?;
+    let unmarked = hooks.clone();
+    let hooks = tokio::task::spawn_blocking(move || switches.mark(hooks, &path, ships_nothing)).await.unwrap_or(unmarked);
+    let db = db.lock();
+    let project_id = match workspace_id.as_deref().map(|id| db.get_workspace(id)).transpose()?.flatten() {
+        Some(ws) => Some(ws.project_id),
+        None => db.project_id_for_worktree(&workspace_path)?,
+    };
     repo_hooks_notice_for(&db, hooks, project_id).map(Some)
 }
 
-/// Whether the workspace whose worktree is `path` has an active mission that
-/// ships nothing (unknown: it does). A worktree no workspace owns doesn't.
-pub fn worktree_ships_nothing(db: &crate::db::Db, path: &str) -> AppResult<bool> {
-    Ok(match db.workspace_by_path(path)? {
-        Some((workspace_id, _)) => crate::permissions::mission_ships_nothing(&db.active_mission_for_workspace(&workspace_id)),
-        None => false,
-    })
+/// Whether the active mission of workspace `workspace_id` ships nothing, or,
+/// with no workspace named, that of any live one whose worktree is `path`.
+/// One that can't be read counts as one that does: hooks then read as on,
+/// and are asked about.
+pub(crate) fn checkout_ships_nothing(db: &crate::db::Db, workspace_id: Option<&str>, path: &str) -> bool {
+    let ships_nothing = |id: &str| crate::permissions::mission_ships_nothing(&db.active_mission_for_workspace(id));
+    match workspace_id {
+        Some(id) => ships_nothing(id),
+        None => db.live_workspaces_at(path).map_or(true, |ids| ids.iter().any(|id| ships_nothing(id))),
+    }
 }
 
 /// "Run with these" (#1596): approve the version `hash` of the repo hooks of
@@ -10959,6 +10989,9 @@ pub struct RepoHooksTarget {
     pub project_name: String,
     pub source: crate::routines::HooksSource,
     pub routine_id: Option<String>,
+    /// The workspace a fixed Routine runs in: its mission says whether hooks
+    /// are turned on there (#1822).
+    pub workspace_id: Option<String>,
     /// The version the Routine's last fire read in its checkout and skipped
     /// on, while it still isn't approved: shown instead of the preview, so
     /// "Run with these" approves exactly what the fire saw (#1620).
@@ -10992,6 +11025,7 @@ pub fn repo_hooks_targets(db: &crate::db::Db, project_ids: Option<Vec<String>>) 
             project_name,
             source: crate::routines::HooksSource::Checkout(path),
             routine_id: None,
+            workspace_id: None,
             skipped_on: None,
         })
         .collect();
@@ -11003,10 +11037,11 @@ pub fn repo_hooks_targets(db: &crate::db::Db, project_ids: Option<Vec<String>>) 
             continue;
         };
         let skipped_on = match db.routine_skipped_hooks(&r.id)? {
-            Some(hooks) if !db.repo_hooks_ack(&r.project_id, &hooks.hash)?.acknowledged => Some(hooks),
+            Some(hooks) if !db.repo_hooks_ack(&r.project_id, &hooks)?.acknowledged => Some(hooks),
             _ => None,
         };
-        out.push(RepoHooksTarget { project_id: p.id, project_name: p.name, source, routine_id: Some(r.id), skipped_on });
+        let workspace_id = r.fixed_workspace_id.filter(|_| r.workspace_mode != "fresh");
+        out.push(RepoHooksTarget { project_id: p.id, project_name: p.name, source, routine_id: Some(r.id), workspace_id, skipped_on });
     }
     Ok(out)
 }
@@ -11059,9 +11094,9 @@ pub struct RepoHooksReview {
     pub unreadable_routine_ids: Vec<String>,
 }
 
-/// The unapproved versions among `read`, one row per project and version,
-/// each naming the Routines that read it, and the Routines whose preview
-/// can't be read.
+/// The unapproved versions among `read`, one row per project, version and
+/// what the user's own settings turn off in it, each naming the Routines
+/// that read it, and the Routines whose preview can't be read.
 pub fn unapproved_repo_hooks_rows(
     db: &crate::db::Db,
     read: Vec<(RepoHooksTarget, crate::repo_hooks::HooksRead)>,
@@ -11079,7 +11114,11 @@ pub fn unapproved_repo_hooks_rows(
         let same = out
             .unapproved
             .iter_mut()
-            .find(|u| u.notice.project_id.as_deref() == Some(t.project_id.as_str()) && u.notice.hooks.hash == hooks.hash);
+            .find(|u| {
+                u.notice.project_id.as_deref() == Some(t.project_id.as_str())
+                    && u.notice.hooks.hash == hooks.hash
+                    && u.notice.approves == hooks.runs_hash()
+            });
         if let Some(row) = same {
             row.routine_ids.extend(t.routine_id);
             continue;
@@ -11101,40 +11140,47 @@ pub fn unapproved_repo_hooks_rows(
 /// open project when `None`) and, for each of their Routines, the version
 /// its last fire skipped on or else a preview of where its crew loads them
 /// (#1620), plus the Routines whose preview can't be read. What the user's
-/// own Claude Code settings turn off in a checkout runs nothing there (#1822).
+/// own Claude Code settings turn off there runs nothing (#1822); a recorded
+/// skip stays as its fire saw it.
 #[tauri::command]
 pub async fn unapproved_repo_hooks(
     state: State<'_, AppState>,
     project_ids: Option<Vec<String>>,
 ) -> AppResult<RepoHooksReview> {
-    let targets = repo_hooks_targets(&state.db.lock(), project_ids)?;
-    let mut read = read_repo_hooks_targets(targets).await;
-    let mut checkouts: Vec<(usize, String, bool)> = Vec::new();
-    {
-        let db = state.db.lock();
-        for (at, (t, hooks)) in read.iter().enumerate() {
-            if let (crate::routines::HooksSource::Checkout(path), None, Ok(Some(_))) = (&t.source, &t.skipped_on, hooks) {
-                checkouts.push((at, path.clone(), worktree_ships_nothing(&db, path)?));
-            }
-        }
-    }
-    let offs = tokio::task::spawn_blocking(move || {
-        checkouts
-            .into_iter()
-            .map(|(at, path, ships_nothing)| {
-                let off = crate::repo_hooks::user_off_in(std::path::Path::new(&path));
-                (at, crate::repo_hooks::off_when_shipping_nothing(off, ships_nothing))
-            })
-            .collect::<Vec<_>>()
+    unapproved_repo_hooks_in(&state.db, &crate::repo_hooks::SwitchSource::this_mac(), project_ids).await
+}
+
+/// [`unapproved_repo_hooks`], the user's switches read from `switches`.
+pub(crate) async fn unapproved_repo_hooks_in(
+    db: &parking_lot::Mutex<crate::db::Db>,
+    switches: &crate::repo_hooks::SwitchSource,
+    project_ids: Option<Vec<String>>,
+) -> AppResult<RepoHooksReview> {
+    let targets = repo_hooks_targets(&db.lock(), project_ids)?;
+    let read = read_repo_hooks_targets(targets).await;
+    let ships_nothing: Vec<bool> = {
+        let db = db.lock();
+        let of = |t: &RepoHooksTarget| match &t.source {
+            crate::routines::HooksSource::Checkout(path) => checkout_ships_nothing(&db, t.workspace_id.as_deref(), path),
+            crate::routines::HooksSource::Commit { .. } => false,
+        };
+        read.iter().map(|(t, _)| of(t)).collect()
+    };
+    let switches = switches.read_async().await;
+    let unmarked = read.clone();
+    let marked = tokio::task::spawn_blocking(move || {
+        let mark = |((t, hooks), ships_nothing): ((RepoHooksTarget, crate::repo_hooks::HooksRead), bool)| {
+            let hooks = match hooks {
+                Ok(Some(hooks)) if t.skipped_on.is_none() => Ok(Some(t.source.mark(&switches, hooks, ships_nothing))),
+                hooks => hooks,
+            };
+            (t, hooks)
+        };
+        read.into_iter().zip(ships_nothing).map(mark).collect()
     })
     .await
-    .unwrap_or_default();
-    for (at, off) in offs {
-        if let Ok(Some(hooks)) = &mut read[at].1 {
-            *hooks = hooks.clone().turned_off(off);
-        }
-    }
-    unapproved_repo_hooks_rows(&state.db.lock(), read)
+    .unwrap_or(unmarked);
+    unapproved_repo_hooks_rows(&db.lock(), marked)
 }
 
 /// Direct launcher: whether the project of `workspace_id` turned on "Don't

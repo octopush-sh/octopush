@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { ipc, type UnapprovedRepoHooks } from "../lib/ipc";
+import { repoHooksApproves } from "../lib/repoHooks";
 
 /** The repo hooks that run something the user hasn't approved (#1596), one
  *  per project and version: those of `projectIds` and their Routines, or of
@@ -26,8 +27,10 @@ export function useUnapprovedRepoHooks(projectIds: string[] | null, refresh?: un
     return () => { alive = false; };
   }, [key, refresh]);
   const approve = useCallback(async (u: UnapprovedRepoHooks) => {
-    await ipc.acknowledgeRepoHooks(u.projectId, u.hash);
-    setList((l) => l.filter((x) => x.projectId !== u.projectId || x.hash !== u.hash));
+    const approved = repoHooksApproves(u);
+    await ipc.acknowledgeRepoHooks(u.projectId, approved);
+    // A version approved whole is approved without what is off, too.
+    setList((l) => l.filter((x) => x.projectId !== u.projectId || (x.hash !== approved && repoHooksApproves(x) !== approved)));
   }, []);
   return { list, unreadable, approve };
 }
