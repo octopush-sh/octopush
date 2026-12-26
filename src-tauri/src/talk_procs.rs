@@ -2403,10 +2403,20 @@ pub(crate) mod e2e {
         let procs = procs_on(&d);
         let shell = crate::talk_shell::TalkShell::new();
         shell.set_client(Some(DaemonClient::connect_to(d.sock.to_str().unwrap()).unwrap()));
-        let live = match shell.run_agent("t-p", "/tmp", "echo promoted; sleep 300", Duration::from_millis(500)).unwrap() {
+        let dir = TempDir::new().unwrap();
+        let began = dir.path().join("began");
+        let command = format!("echo promoted; sh -c \"touch '{}' && exec sleep 300\"", began.display());
+        let live = match shell.run_agent("t-p", "/tmp", &command, Duration::from_millis(500)).unwrap() {
             crate::talk_shell::RunOutcome::Live(l) => l,
             _ => panic!("expected the command to be promoted"),
         };
+        // Promoted once its job holds the shell: a slow Mac may not have
+        // started it 500 ms in, and then there is no job to record (#2075).
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !began.exists() {
+            assert!(Instant::now() < deadline, "the command never started");
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = Arc::clone(&exited);
         let hooks = LiveHooks {

@@ -105,6 +105,18 @@ describe("ReadinessCard · repo hooks (#1596)", () => {
     expect(screen.getByTestId("readiness-row-repo-hooks")).toHaveTextContent("beta");
   });
 
+  it("says which file to read when a row can't hold all it runs (#1922)", async () => {
+    const long = { ...unapproved("a", "alpha"), servers: [{ name: "db", runs: "npx db", cut: { file: ".mcp.json", more: 7 } }] };
+    unapprovedRepoHooks.mockResolvedValue({ unapproved: [long, unapproved("b", "beta")], unreadableRoutineIds: [] });
+    readinessCheck.mockResolvedValue([row({ id: "git", value: "2.39.3" })]);
+    render(<ReadinessCard />);
+    await waitFor(() => expect(screen.getAllByTestId("readiness-row-repo-hooks")).toHaveLength(2));
+    const lines = screen.getAllByTestId("repo-hooks-cut");
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toHaveTextContent("read the rest in .mcp.json before you approve. Run with these covers all of it.");
+    expect(lines[0]).toHaveClass("text-octo-warning");
+  });
+
   it("lists what the user's settings turn off apart, and doesn't approve it (#1822)", async () => {
     const part = {
       ...unapproved("a", "alpha"), servers: [{ name: "db", runs: "npx db" }], hooksOff: true, approves: "c".repeat(64),

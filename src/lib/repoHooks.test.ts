@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  RUN_WITH_THESE_TITLE, repoHooksApprovedLine, repoHooksApproval, repoHooksApproves, repoHooksIncompleteLine, repoHooksItems, repoHooksKeptOff,
-  repoHooksLine, repoHooksOffItems, repoHooksOffLine, repoHooksOffTitle, repoHooksSkippedLine,
+  RUN_WITH_THESE_TITLE, repoHooksApprovedLine, repoHooksApproval, repoHooksApproves, repoHooksCutLine, repoHooksIncompleteLine, repoHooksItems, repoHooksKeptOff,
+  repoHooksLine, repoHooksOffItems, repoHooksOffLine, repoHooksOffTitle, repoHooksRows, repoHooksSkippedLine,
   repoHooksUnreadableLine, repoHooksUnreadableReason, runWithTheseTitle, skippedOnRepoHooks,
 } from "./repoHooks";
 import type { RepoHooksNotice } from "./ipc";
@@ -221,6 +221,52 @@ describe("what the user's own Claude Code settings turn off (#1822)", () => {
     expect(repoHooksOffLine(notice([stop], [], [shell]))).toBe("");
     expect(repoHooksOffLine({ ...notice([], [{ name: "db", runs: "x" }]), hooksOff: true, skillShellsOff: true })).toBe("");
     expect(repoHooksOffItems(notice([stop], [], [shell]))).toEqual([]);
+  });
+});
+
+describe("what is too long for its row (#1922)", () => {
+  const spaces = " ".repeat(4000);
+
+  it("keeps an entry whole for the opened row, and everything it runs in its line", () => {
+    const command = `npm run lint${spaces}&& ./second.sh`;
+    const lines = `npm test\n${"\n".repeat(3000)}  \n./second.sh`;
+    const rows = repoHooksRows(notice([{ event: "Stop", matcher: null, kind: "command", runs: command }], [], [{ skill: "s", command: lines }]));
+    expect(rows[0]).toEqual({ whole: `Stop · ${command}`, line: `Stop · ${command}` });
+    expect(rows[1]).toEqual({ whole: `Runs as the skill loads · /s · ${lines}`, line: "Runs as the skill loads · /s · npm test; ./second.sh" });
+  });
+
+  it("says in a cut row how much is missing and where it is", () => {
+    const cut = (more: number, file: string) => ({ cut: { more, file } });
+    const long = {
+      ...notice([{ event: "Stop", matcher: null, kind: "command", runs: "a", ...cut(1, ".claude/settings.json") }], [{ name: "db", runs: "b", ...cut(20, ".mcp.json") }]),
+      commandSettings: [{ key: "apiKeyHelper", runs: "c", ...cut(3, ".claude/settings.json") }],
+    };
+    expect(repoHooksItems(long)).toEqual([
+      "Stop · a… (1 more character in .claude/settings.json)",
+      "MCP db · b… (20 more characters in .mcp.json)",
+      "Gets the API key with · c… (3 more characters in .claude/settings.json)",
+    ]);
+    expect(repoHooksCutLine(long)).toBe(
+      "Too long to show whole here: read the rest in .claude/settings.json and .mcp.json before you approve. Run with these covers all of it.",
+    );
+    expect(repoHooksCutLine({ ...long, acknowledged: true })).toBe(
+      "Too long to show whole here: the rest is in .claude/settings.json and .mcp.json. You approved all of it.",
+    );
+    expect(runWithTheseTitle(long)).toBe(`${RUN_WITH_THESE_TITLE} It covers the whole of each command, the part too long to show here included.`);
+  });
+
+  it("names three files at most, and says nothing for what is whole or off", () => {
+    const skill = (n: number) => ({ skill: `s${n}`, command: "x", cut: { more: 9, file: `.claude/skills/s${n}/SKILL.md` } });
+    expect(repoHooksCutLine(notice([], [], [1, 2, 3].map(skill)))).toContain(
+      "in .claude/skills/s1/SKILL.md, .claude/skills/s2/SKILL.md and .claude/skills/s3/SKILL.md before",
+    );
+    const many = notice([], [], [1, 2, 3, 4, 5].map(skill));
+    expect(repoHooksCutLine(many)).toContain("in .claude/skills/s1/SKILL.md, .claude/skills/s2/SKILL.md and 3 more files, each named in its row before");
+    // Off, it isn't part of what is approved; its row still says so.
+    expect(repoHooksCutLine({ ...many, skillShellsOff: true })).toBe("");
+    expect(repoHooksOffItems({ ...many, skillShellsOff: true })[4]).toBe("Runs as the skill loads · /s5 · x… (9 more characters in .claude/skills/s5/SKILL.md)");
+    expect(repoHooksCutLine(notice([], [{ name: "db", runs: "npx db" }]))).toBe("");
+    expect(runWithTheseTitle(notice([], [{ name: "db", runs: "npx db" }]))).toBe(RUN_WITH_THESE_TITLE);
   });
 });
 

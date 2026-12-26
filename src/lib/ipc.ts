@@ -578,6 +578,9 @@ export interface RunStage {
   /** An Action stage held before it started, for files that two stages
    *  changed side by side (#1944). */
   heldSameFiles?: boolean;
+  /** The notes a Resume left out of the prompt because the session had them:
+   *  a Re-run starts without the session, so it offers them too (#1918). */
+  resumeFeedback?: string | null;
 }
 export interface RunDetail {
   run: Run | null;
@@ -3198,19 +3201,19 @@ export interface CodexTrustNote {
  *  could hide or reorder text come written as code points (`\u{202e}`), a
  *  name's line breaks too; the line breaks of what runs come as they are. */
 export interface RepoHooksNotice {
-  hooks: { event: string; matcher: string | null; kind: "command" | "http" | "mcp_tool" | "status_line"; runs: string }[];
-  servers: { name: string; runs: string }[];
+  hooks: { event: string; matcher: string | null; kind: "command" | "http" | "mcp_tool" | "status_line"; runs: string; cut?: RepoCut }[];
+  servers: { name: string; runs: string; cut?: RepoCut }[];
   /** Each `!`…`` or ```! block of `.claude/skills/<skill>/SKILL.md` or
    *  `.claude/commands/<skill>.md`, run as the skill loads. `from` is where
    *  the file resolved when a link inside the repo led elsewhere
    *  (`.agents/skills/<skill>/SKILL.md`, #1899). */
-  skillShells: { skill: string; command: string; from?: string }[];
+  skillShells: { skill: string; command: string; from?: string; cut?: RepoCut }[];
   /** Settings keys whose value Claude Code runs (`apiKeyHelper`,
    *  `awsAuthRefresh`, `awsCredentialExport`, `gcpAuthRefresh`,
    *  `otelHeadersHelper`, `proxyAuthHelper`) or puts in
    *  the environment (`env`, its `runs` the `NAME=value` pairs), from either
    *  project settings file (#1620). */
-  commandSettings?: { key: string; runs: string }[];
+  commandSettings?: { key: string; runs: string; cut?: RepoCut }[];
   /** The skills, commands and agents Claude Code may load that Octopush
    *  didn't read, by path, and why, as it reads after "it" ("is a link that
    *  leads outside this worktree"). */
@@ -3241,6 +3244,14 @@ export interface RepoHooksNotice {
   acknowledged?: boolean;
   /** Not approved, but another version of this project's hooks was. */
   changedSinceAck?: boolean;
+}
+
+/** The part of what an entry runs that isn't in its text, when all of them
+ *  together pass 1 MB (`repo_hooks::RepoCut`, #1922): the file that holds the
+ *  whole of it, and how many characters are missing. */
+export interface RepoCut {
+  file: string;
+  more: number;
 }
 
 /** What a run keeps off in every Claude Code stage (`repo_hooks::UserOff`). */

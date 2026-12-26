@@ -790,7 +790,9 @@ impl Orchestrator {
     /// runs with `--allow-account-switch`. A resume refused for that ran
     /// nothing, so whichever action resumes its row, the next resume carries
     /// what the refused one did: its feedback (an answered question's
-    /// decisions), budget baseline, context reading and dropped call.
+    /// decisions), budget baseline, context reading and dropped call. So does
+    /// any attempt that failed before its first turn (#1918), a Continue that
+    /// couldn't start, say, but for the dropped call.
     fn resume_failed_stage_with(
         &self,
         run_id: &str,
@@ -800,6 +802,8 @@ impl Orchestrator {
         account_switch: bool,
     ) -> AppResult<()> {
         let refused = s.error.as_deref().is_some_and(crate::orchestrator::cli_runner::is_account_switch_refused);
+        // Read before the reset forgets the attempt's turns and context.
+        let ran_nothing = refused || self.ran_nothing(s)?;
         if s.artifact.is_some() || s.error.is_some() {
             self.db.lock().archive_stage_attempt(s, None)?;
         }
@@ -818,25 +822,25 @@ impl Orchestrator {
         // The same for continuing on this account (#1530).
         self.db.lock().set_stage_account_switch(&s.id, account_switch && can_resume)?;
         // The session's spend so far, taken from THIS row: the resumed run's
-        // budget cap sits on top of it. A refused resume ran nothing, so the
-        // baseline stays the one it carried (from the last attempt that ran),
-        // never the refusal's 0.
-        let prior_cost = match (can_resume, refused) {
+        // budget cap sits on top of it. An attempt that ran nothing (a refused
+        // resume) keeps the baseline it carried (from the last attempt that
+        // ran), never its own 0.
+        let prior_cost = match (can_resume, ran_nothing) {
             (false, _) => 0.0,
             (true, false) => s.cost_usd,
             (true, true) => self.db.lock().get_stage_resume_prior_cost(&s.id)?.max(s.cost_usd),
         };
         self.db.lock().set_stage_resume_prior_cost(&s.id, prior_cost)?;
-        // The context reading likewise: a refused resume took none.
-        if !refused {
+        // The context reading likewise: such an attempt took none.
+        if !ran_nothing {
             self.db.lock().keep_stage_resume_context(&s.id)?;
         }
         // A resume's prompt leaves the feedback out: the session was given it
         // already. The row keeps it, for a stage that later starts without
-        // that session. A refused resume delivered nothing, so its feedback
-        // goes in the next prompt.
+        // that session. An attempt that ran nothing delivered nothing, so its
+        // feedback goes in the next prompt.
         let held = self.db.lock().get_stage_resume_feedback(&s.id)?;
-        let (feedback, held) = if refused {
+        let (feedback, held) = if ran_nothing {
             (s.feedback.clone(), held)
         } else {
             (None, join_feedback(held.as_deref(), s.feedback.as_deref()))
@@ -845,6 +849,21 @@ impl Orchestrator {
         self.db.lock().set_stage_resume_feedback(&s.id, held.as_deref())?;
         self.recompute_run_cost(run_id)?;
         Ok(())
+    }
+
+    /// Whether the failed attempt `s` (its fresh row) ran nothing: it spent
+    /// nothing, used no tokens and reported no turn or context reading, so it
+    /// stopped before its first turn. Only Claude CLI stages record a context
+    /// reading, so another CLI's attempt that broke before it reported any
+    /// spend, tokens or turns reads as one that ran nothing too: its next
+    /// Resume sends the session its feedback again, a repeat, never a loss.
+    fn ran_nothing(&self, s: &crate::db::RunStageRow) -> AppResult<bool> {
+        if s.cost_usd > 0.0 || s.input_tokens > 0 || s.output_tokens > 0 {
+            return Ok(false);
+        }
+        let turns = self.db.lock().run_stage_turns(&s.id)?;
+        let read = self.db.lock().stage_contexts(&s.run_id)?.contains_key(&s.id);
+        Ok(turns.unwrap_or(0) == 0 && !read)
     }
 
     /// The model the stage's next attempt runs on: the escalate model once the
@@ -1344,7 +1363,12 @@ impl Orchestrator {
         // retry. `archive_and_reset_stage` resets with model_override `None`, so
         // the sticky `escalated` flag set below survives, and `recompute_run_cost`
         // folds the retired spend back into the run total.
-        self.archive_and_reset_stage(run_id, &fresh, None, fresh.feedback.as_deref(), false)?;
+        // The escalated attempt starts without the session, so it also gets
+        // the notes a Resume left out of its prompt because the session had
+        // them (`resume_failed_stage_with`), before the row's own (#1918).
+        let held = self.db.lock().get_stage_resume_feedback(&fresh.id)?;
+        let feedback = join_feedback(held.as_deref(), fresh.feedback.as_deref());
+        self.archive_and_reset_stage(run_id, &fresh, None, feedback.as_deref(), false)?;
         self.db.lock().set_run_stage_escalated(&fresh.id, true)?;
         self.recompute_run_cost(run_id)?;
         // Narrate it in the stage journal (persisted + live), like `record_halt`.
@@ -1559,6 +1583,11 @@ impl Orchestrator {
                 && stage.blocked_transcript.as_deref().is_some_and(|t| serde_json::from_str::<agentic::BlockedTranscript>(t).is_ok()));
         if stage.resume_pending {
             self.db.lock().set_stage_resume_pending(&stage.id, false)?;
+        } else {
+            // A fresh start: the baseline and reading kept for an earlier
+            // resume are another session's. A Resume after this attempt ran
+            // nothing must not take them for its own (#1918).
+            self.db.lock().forget_stage_resume_baseline(&stage.id)?;
         }
         // The same for a dropped deferred call: only this run drops it.
         if drop_deferred {
