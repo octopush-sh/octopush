@@ -985,17 +985,12 @@ mod workspace_tests {
         db.set_stage_diff_snapshot(&s0.id, &big_diff).unwrap();
 
         db.set_run_status(&run_id, "completed", true).unwrap();
-        // Build the way the orchestrator does: per-stage rows + raw logs
-        // through the PURE builder (granular locks in production), then the
-        // whole-payload budget. Re-list AFTER the setters above — the builder
-        // reads the row it is given.
+        // Build the way the orchestrator does (granular locks in production).
+        // Re-list AFTER the setters above — the builder reads the row it is
+        // given.
         let stages = db.list_run_stages(&run_id).unwrap();
-        let details: Vec<_> = stages
-            .iter()
-            .map(|st| crate::sync::build_stage_detail(st, db.list_stage_log(&st.id).unwrap_or_default()))
-            .collect();
-        let detail = crate::sync::SyncRunDetail { run_id: run_id.clone(), stages: details };
-        let detail = crate::sync::enforce_detail_budget(detail);
+        let log = |stage: &str| db.list_stage_log(stage).unwrap_or_default();
+        let detail = crate::sync::build_run_detail(run_id.clone(), &stages, log, &[]);
 
         assert_eq!(detail.run_id, run_id);
         assert_eq!(detail.stages.len(), stages.len());
@@ -1040,7 +1035,7 @@ mod workspace_tests {
         let detail = crate::sync::build_stage_detail(&stage, vec![
             r#"{"kind":"text","text":"older line"}"#.into(),
             huge,
-        ]);
+        ], &mut crate::withhold::Withholder::new(&[]));
         assert_eq!(detail.journal.len(), 2, "the oversized entry must not sink the journal");
         let newest = detail.journal[1]["text"].as_str().unwrap();
         assert!(newest.contains("HEAD") && newest.contains("TAIL"));
@@ -1048,7 +1043,7 @@ mod workspace_tests {
         assert_eq!(detail.journal[0]["text"], "older line");
         // Which files an edit changed stay on this Mac (#1944).
         let edit = r#"{"kind":"tool","tool":"Edit","hint":"a.ts","files":["src/a.ts"],"filesCut":true}"#;
-        let synced = crate::sync::build_stage_detail(&stage, vec![edit.into()]).journal;
+        let synced = crate::sync::build_stage_detail(&stage, vec![edit.into()], &mut crate::withhold::Withholder::new(&[])).journal;
         assert_eq!(synced, [serde_json::json!({ "kind": "tool", "tool": "Edit", "hint": "a.ts" })]);
     }
 
@@ -1069,8 +1064,10 @@ mod workspace_tests {
             escalate_model: None, escalate_effort: None, escalated: false,
         };
         // 16 stages ≈ 16 × ~96KB capped diffs ≈ >1.5MB serialized before the budget.
-        let stages: Vec<_> = (0..16).map(|p| crate::sync::build_stage_detail(&mk(p), vec![])).collect();
-        let detail = crate::sync::SyncRunDetail { run_id: "r1".into(), stages };
+        let mut withholder = crate::withhold::Withholder::new(&[]);
+        let stages: Vec<_> =
+            (0..16).map(|p| crate::sync::build_stage_detail(&mk(p), vec![], &mut withholder)).collect();
+        let detail = crate::sync::SyncRunDetail { run_id: "r1".into(), stages, withheld: 0 };
         let before = serde_json::to_string(&detail).unwrap().len();
         assert!(before > 1_200_000, "fixture must exceed the budget, got {before}");
         let detail = crate::sync::enforce_detail_budget(detail);
@@ -25837,7 +25834,7 @@ mod sync_opt_in_tests {
         off_both();
         let client = reqwest::Client::new();
         assert_eq!(crate::sync::push_runs(&client, vec![a_run()]).await, PushOutcome::Disabled);
-        let detail = crate::sync::enforce_detail_budget(crate::sync::SyncRunDetail { run_id: "r1".into(), stages: vec![] });
+        let detail = crate::sync::enforce_detail_budget(crate::sync::SyncRunDetail { run_id: "r1".into(), stages: vec![], withheld: 0 });
         assert_eq!(crate::sync::push_run_detail(&client, detail).await, PushOutcome::Disabled);
         let pulled = crate::sync::pull_runs(&client, true).await.unwrap_err().to_string();
         assert!(pulled.contains("History sync is off"), "{pulled}");
@@ -26178,7 +26175,7 @@ mod sync_status_tests {
         test_net::set(Some(dead_base().await), Some(None));
         let client = reqwest::Client::new();
         assert_eq!(crate::sync::push_runs(&client, vec![a_run("a")]).await, PushOutcome::SignedOut);
-        let detail = crate::sync::enforce_detail_budget(crate::sync::SyncRunDetail { run_id: "a".into(), stages: vec![] });
+        let detail = crate::sync::enforce_detail_budget(crate::sync::SyncRunDetail { run_id: "a".into(), stages: vec![], withheld: 0 });
         assert_eq!(crate::sync::push_run_detail(&client, detail).await, PushOutcome::SignedOut);
         let item = crate::sync::SyncLibraryItem::tombstone("pipeline", "p1");
         assert_eq!(crate::sync::push_library_items(&client, vec![item]).await, PushOutcome::SignedOut);
@@ -26191,7 +26188,7 @@ mod sync_status_tests {
         test_net::set(Some(serve(200).await), token());
         let client = reqwest::Client::new();
         assert_eq!(crate::sync::push_runs(&client, vec![a_run("a")]).await, PushOutcome::Disabled);
-        let detail = crate::sync::enforce_detail_budget(crate::sync::SyncRunDetail { run_id: "a".into(), stages: vec![] });
+        let detail = crate::sync::enforce_detail_budget(crate::sync::SyncRunDetail { run_id: "a".into(), stages: vec![], withheld: 0 });
         assert_eq!(crate::sync::push_run_detail(&client, detail).await, PushOutcome::Disabled);
         let item = crate::sync::SyncLibraryItem::tombstone("pipeline", "p1");
         assert_eq!(crate::sync::push_library_items(&client, vec![item]).await, PushOutcome::Disabled);
@@ -29665,6 +29662,23 @@ mod secret_guard_tests {
         }
     }
 
+    /// The scan reads a line break written as an escape, so the brief loses
+    /// both halves of an AWS pair one separates, not the key id alone.
+    #[test]
+    fn a_redacted_text_loses_a_pair_split_by_a_written_break() {
+        let (id, aws) = (format!("AKIA{}", rnd(41, 16, UPPER)), rnd(7, 40, B62));
+        for (text, clean) in [
+            (format!(r#"creds = "{id}\n{aws}\n""#), r#"creds = "[redacted]\n[redacted]\n""#),
+            (format!(r#"creds = "{aws}\r\n{id}""#), r#"creds = "[redacted]\r\n[redacted]""#),
+            (format!(r#"creds = "id\t{id}\tsecret\t{aws}""#), r#"creds = "id\t[redacted]\tsecret\t[redacted]""#),
+        ] {
+            assert_eq!(redact_text(&text, &[]), clean);
+            // And wherever else the secret is written, far from the id.
+            let far = "\n".repeat(9);
+            assert_eq!(redact_text(&format!("{text}{far}Then use {aws}."), &[]), format!("{clean}{far}Then use [redacted]."));
+        }
+    }
+
     #[test]
     fn generic_assignment_is_entropy_gated_and_quiet_in_tests() {
         let v = rnd(50, 32, B62);
@@ -30676,6 +30690,21 @@ mod secret_guard_tests {
             let f = scan_one("src/config.ts", &[&line]);
             assert_eq!(f.len(), 1, "{rule}: {f:?}");
             assert_eq!(f[0].rule, rule);
+        }
+    }
+
+    #[test]
+    fn a_key_with_a_dash_or_an_underscore_inside_is_judged_whole() {
+        for (rule, prefix, rest) in [
+            ("gitlab-token", ["gl", "pat-"], rnd(230, 14, B62) + "-" + &rnd(231, 5, B62)),
+            ("google-api-key", ["AI", "za"], rnd(232, 24, B62) + "-" + &rnd(233, 5, B62) + "_" + &rnd(234, 4, B62)),
+            ("xai-key", ["xa", "i-"], rnd(235, 70, B62) + "_" + &rnd(236, 9, B62)),
+            // A public number first, which reads like a stand-in's.
+            ("slack-token", ["xo", "xb-"], "1234567890-".to_string() + &rnd(237, 24, B62)),
+            ("github-token", ["gh", "s_"], format!("1234567_eyJ{}.eyJ{}.{}", rnd(238, 30, B62), rnd(239, 60, B62), rnd(240, 43, B62))),
+        ] {
+            let f = scan_one("src/config.ts", &[&format!("const k = `{}{rest}`;", prefix.concat())]);
+            assert_eq!(f.iter().map(|f| f.rule.as_str()).collect::<Vec<_>>(), [rule]);
         }
     }
 
@@ -37065,7 +37094,7 @@ mod sync_contract_tests {
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let stage = crate::sync::sync_stage_of(&stage_row(bad));
             assert_eq!((stage.cost_usd, stage.includes_unpriced), (0.0, true), "{bad}");
-            let detail = crate::sync::build_stage_detail(&stage_row(bad), vec![]);
+            let detail = crate::sync::build_stage_detail(&stage_row(bad), vec![], &mut crate::withhold::Withholder::new(&[]));
             assert_eq!(detail.cost_usd, 0.0, "{bad}");
             assert_eq!(serde_json::to_value(&detail).unwrap()["cost_usd"], serde_json::json!(0.0), "{bad}");
         }
@@ -37280,7 +37309,7 @@ mod sync_contract_tests {
         assert_eq!(snap.history.unwrap().count, 2, "Last sent counts the stored runs only");
         assert_eq!(
             snap.history_refused,
-            [HistoryRefusal { kind: "run".into(), id: run_id(3), reason: "too_large".into() }]
+            [HistoryRefusal { kind: "run".into(), id: run_id(3), reason: "too_large".into(), ..Default::default() }]
         );
         let text = log.text();
         assert!(
@@ -37403,7 +37432,7 @@ mod sync_contract_tests {
             journal: Vec::new(),
             diff: None,
         };
-        SyncRunDetail { run_id: id.into(), stages: (0..stages).map(stage).collect() }
+        SyncRunDetail { run_id: id.into(), stages: (0..stages).map(stage).collect(), withheld: 0 }
     }
 
     #[tokio::test]
@@ -37420,7 +37449,7 @@ mod sync_contract_tests {
         assert_eq!(crate::sync::push_run_detail(&client, big).await, PushOutcome::Refused);
         assert!(requests(&seen).is_empty(), "never sent");
         let snap = status::snapshot();
-        assert_eq!(snap.history_detail_refused, [HistoryRefusal { kind: "detail".into(), id: id.clone(), reason: "too_large".into() }]);
+        assert_eq!(snap.history_detail_refused, [HistoryRefusal { kind: "detail".into(), id: id.clone(), reason: "too_large".into(), ..Default::default() }]);
         assert!(snap.history.is_none(), "no attempt to count");
 
         // Over the 1,200,000-byte budget but under the service's limit: sent,
@@ -37455,7 +37484,7 @@ mod sync_contract_tests {
         let snap = status::snapshot();
         assert_eq!(
             snap.history_detail_refused,
-            [HistoryRefusal { kind: "detail".into(), id: detail.run_id.clone(), reason: "too_large".into() }]
+            [HistoryRefusal { kind: "detail".into(), id: detail.run_id.clone(), reason: "too_large".into(), ..Default::default() }]
         );
         assert_eq!(snap.history.unwrap().count, 3, "the metadata's record stands");
         let text = log.text();
@@ -37475,7 +37504,7 @@ mod sync_contract_tests {
     #[test]
     fn refused_runs_stay_in_memory_and_never_reach_settings_json() {
         reset(true, false);
-        let refusal = |kind: &str, id: &str| HistoryRefusal { kind: kind.into(), id: id.into(), reason: "invalid_value".into() };
+        let refusal = |kind: &str, id: &str| HistoryRefusal { kind: kind.into(), id: id.into(), reason: "invalid_value".into(), ..Default::default() };
         crate::sync::record_history_refusals(
             &[],
             vec![refusal("run", "refused-run-id"), refusal("detail", "refused-detail-id")],
@@ -37554,7 +37583,7 @@ mod sync_contract_tests {
     impl crate::sync::LocalRunDetails for LocalRuns {
         fn detail(&self, run_id: &str) -> Option<crate::sync::TrimmedDetail> {
             self.0.iter().any(|id| id == run_id).then(|| {
-                crate::sync::enforce_detail_budget(SyncRunDetail { run_id: run_id.into(), stages: Vec::new() })
+                crate::sync::enforce_detail_budget(SyncRunDetail { run_id: run_id.into(), stages: Vec::new(), withheld: 0 })
             })
         }
         fn newest_terminal(&self, n: usize) -> Vec<String> {
@@ -37740,7 +37769,7 @@ mod sync_contract_tests {
         let snap = status::snapshot();
         assert_eq!(
             snap.history_detail_refused,
-            [HistoryRefusal { kind: "detail".into(), id: id.clone(), reason: "unknown_run".into() }],
+            [HistoryRefusal { kind: "detail".into(), id: id.clone(), reason: "unknown_run".into(), ..Default::default() }],
             "listed, to read as waiting for its run"
         );
         assert!(snap.details_refused_for_good().is_empty(), "transient: never in the don't-retry set");
@@ -37822,6 +37851,7 @@ mod sync_contract_tests {
             kind: kind.into(),
             id: run_id(n),
             reason: reason.into(),
+            ..Default::default()
         };
         for n in 0..crate::sync::MAX_PUSH {
             // At the cap each new run is refused, then its detail: one entry in each list.
@@ -37846,8 +37876,8 @@ mod sync_contract_tests {
         crate::sync::record_history_refusals(
             &[],
             vec![
-                HistoryRefusal { kind: "run".into(), id: run_id(1), reason: "run_cap".into() },
-                HistoryRefusal { kind: "detail".into(), id: run_id(2), reason: "too_large".into() },
+                HistoryRefusal { kind: "run".into(), id: run_id(1), reason: "run_cap".into(), ..Default::default() },
+                HistoryRefusal { kind: "detail".into(), id: run_id(2), reason: "too_large".into(), ..Default::default() },
             ],
             Some(10_000),
         );
@@ -37968,6 +37998,7 @@ mod sync_contract_tests {
                     diff: sample_option(rng, large),
                 })
                 .collect(),
+            withheld: 0,
         }
     }
 
@@ -38043,7 +38074,7 @@ mod sync_contract_tests {
             ("never", stages_of(12, 4_000, 4_000, 4_000, 104_000)),
         ];
         for (case, stages) in cases {
-            let detail = SyncRunDetail { run_id: run_id(1), stages };
+            let detail = SyncRunDetail { run_id: run_id(1), stages, withheld: 0 };
             assert!(detail_json_len(&detail) > budget, "{case}");
             let size = assert_trims_as_before(&detail, budget, case);
             let trimmed = crate::sync::enforce_detail_budget(detail.clone());
@@ -38076,7 +38107,7 @@ mod sync_contract_tests {
         // stages' errors alone are still over the budget. It takes about
         // 0.17 s in a debug build; 3 s leaves room for a loaded CI runner
         // (#1642) and is still far under the old trim's 140 to 190 s.
-        let detail = SyncRunDetail { run_id: run_id(1), stages: stages_of(800, 1_050, 1_000, 1_000, 1_600) };
+        let detail = SyncRunDetail { run_id: run_id(1), stages: stages_of(800, 1_050, 1_000, 1_000, 1_600), withheld: 0 };
         assert!(detail_json_len(&detail) > 3_500_000);
         let start = std::time::Instant::now();
         let detail = crate::sync::enforce_detail_budget(detail);
@@ -38168,6 +38199,481 @@ mod sync_contract_tests {
         let mirror = crate::commands::pull_history(&client, &db, Some(true)).await.unwrap();
         assert_eq!(mirror.len(), 13);
         assert_eq!(requests(&seen).len(), 3 + 10 + 1);
+    }
+
+    // ── Credentials withheld from an uploaded run (#1818) ─────────────────
+
+    /// A made-up GitHub token, in pieces here so no scanner takes this file
+    /// for a leak.
+    fn sample_token(tail: &str) -> String {
+        ["gh", "p_", "DKRYfmt07ELSZgnu18FMTahov29GNU", tail].concat()
+    }
+
+    /// A made-up private key of `lines` lines, each followed by `brk`.
+    fn sample_key(lines: usize, brk: &str) -> String {
+        let body = "MIIDKRYfmt07ELSZgnu18FMTahov29GNUbipw3AMIIDKRYfmt07ELSZgnu18FMTa";
+        let (begin, end) = (["-----BEGIN PRIV", "ATE KEY-----"].concat(), ["-----END PRIV", "ATE KEY-----"].concat());
+        format!("{begin}{brk}{}{end}", format!("{body}{brk}").repeat(lines))
+    }
+
+    /// What Settings › Account › Sync says was withheld: each run, how many.
+    fn withheld() -> Vec<(String, u32)> {
+        status::snapshot().history_withheld.into_iter().map(|w| (w.id, w.count)).collect()
+    }
+
+    /// What was withheld from an upload that held these made-up passwords.
+    fn made_up_seen(values: std::ops::Range<u64>) -> crate::withhold::Seen {
+        let mut w = crate::withhold::Withholder::new(&[]);
+        for n in values {
+            w.text(&format!("DB_PASSWORD=correct-battery-{n}"));
+        }
+        w.into_seen()
+    }
+
+    /// A run on this Mac whose brief is `task`, as the runs list keeps it and
+    /// as it goes to the sync service.
+    fn run_with_task(task: &str) -> (crate::db::Db, crate::db::RunRow, SyncRun, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&dir.path().join("octopush.db")).unwrap();
+        db.insert_project("sample-project", "Sample project", "/tmp/sample-project").unwrap();
+        db.insert_workspace("sample-ws", "sample-project", "ws", "", "main", None, "", None).unwrap();
+        db.seed_builtin_pipelines().unwrap();
+        let pipeline = db.list_pipelines().unwrap()[0].id.clone();
+        let id = db.create_run("sample-ws", &pipeline, task, None, None, &[]).unwrap();
+        db.set_run_status(&id, "completed", true).unwrap();
+        let run = db.get_run(&id).unwrap().unwrap();
+        let payload = crate::sync::build_run_payload(&db, &run, THIS_MAC);
+        (db, run, payload, dir)
+    }
+
+    #[tokio::test]
+    async fn a_runs_brief_is_uploaded_without_its_credentials_and_the_run_here_keeps_them() {
+        reset(true, false);
+        let (token_in_brief, key) = (sample_token("bipw3A"), sample_key(20, "\n"));
+        // One saved in Octopush, which no rule would know.
+        let saved = "plain-words-only-key";
+        let brief = format!(
+            "Call the sample API.\nUse {token_in_brief} and {saved}.\nSAMPLE_PASSWORD=dk7Rf-mt07E\n{key}\nKeep `retry_token: String` as it is."
+        );
+        let (db, run, payload, dir) = run_with_task(&brief);
+        test_settings_path::set(Some(dir.path().join("settings.json")));
+        crate::settings::update_settings(|s| {
+            s.provider_keys.insert("sample".into(), saved.into());
+        })
+        .unwrap();
+        let (base, seen) = scripted(vec![(200, r#"{"ok":true,"count":1,"refused":[]}"#.into())]).await;
+        test_net::set(Some(base), token());
+
+        let figures = |run: &serde_json::Value| {
+            let mut run = run.clone();
+            run["task"] = serde_json::Value::Null;
+            run
+        };
+        let built = figures(&serde_json::to_value(&payload).unwrap());
+        let out = crate::sync::push_runs(&reqwest::Client::new(), vec![payload]).await;
+        assert_eq!(out, PushOutcome::Sent);
+        let body = &requests(&seen)[0].body;
+        for secret in [&token_in_brief[4..], saved, "dk7Rf-mt07E", "MIIDKRYfmt07"] {
+            assert!(!body.contains(secret), "{secret} left this Mac");
+        }
+        let sent = &serde_json::from_str::<serde_json::Value>(body).unwrap()["runs"][0];
+        assert_eq!(
+            sent["task"],
+            "Call the sample API.\nUse [redacted] and [redacted].\nSAMPLE_PASSWORD=[redacted]\n[redacted]\nKeep `retry_token: String` as it is."
+        );
+        assert_eq!(figures(sent), built, "the rest of the run is as it was");
+        assert_eq!(withheld(), [(run.id.clone(), 4)]);
+        // This Mac's own copy is as it was.
+        assert_eq!(db.get_run(&run.id).unwrap().unwrap().task, brief);
+        test_settings_path::set(None);
+    }
+
+    /// Takes every event and says nothing.
+    struct QuietSink;
+    impl crate::orchestrator::events::EventSink for QuietSink {
+        fn emit(&self, _event: &str, _payload: serde_json::Value) {}
+    }
+
+    #[tokio::test]
+    async fn a_run_that_ends_is_uploaded_without_what_is_saved_in_octopush() {
+        // Three no rule would know: in the settings, and in the Keychain for
+        // an MCP server and for Epiku.
+        reset(true, false);
+        let (in_settings, of_a_server, of_epiku) = ("plain-words-only-key", "words-for-a-server", "words-for-epiku-alone");
+        let task = format!("Use {in_settings}, {of_a_server} and {of_epiku}.");
+        let (db, run, _, dir) = run_with_task(&task);
+        let stage = db.list_run_stages(&run.id).unwrap().remove(0);
+        db.append_stage_log(&run.id, &stage.id, &serde_json::json!({ "kind": "text", "text": task }).to_string()).unwrap();
+        test_settings_path::set(Some(dir.path().join("settings.json")));
+        crate::settings::update_settings(|s| {
+            s.provider_keys.insert("sample".into(), in_settings.into());
+            s.epiku = Some(crate::issue_tracker::epiku::EpikuConfig {
+                base_url: "https://epiku.example.com".into(),
+                project: "sample-project".into(),
+            });
+        })
+        .unwrap();
+        let server = serde_json::from_value(serde_json::json!({ "command": "sample", "secret_env": ["SAMPLE_VALUE"] })).unwrap();
+        let store = |items: &[(&str, &str)]| Arc::new(crate::mcp::secrets::MemoryStore::with(items));
+        crate::sync::test_keychain::set(Some((
+            std::collections::HashMap::from([("sample".to_string(), server)]),
+            store(&[("sample/SAMPLE_VALUE", of_a_server)]),
+            store(&[("https://epiku.example.com", of_epiku)]),
+        )));
+        let ok = || (200, r#"{"ok":true,"refused":[]}"#.to_string());
+        let (base, seen) = scripted(vec![ok(), ok()]).await;
+        test_net::set(Some(base), token());
+
+        let id = run.id.clone();
+        let orch = crate::orchestrator::Orchestrator::new(Arc::new(parking_lot::Mutex::new(db)), Arc::new(QuietSink));
+        orch.upload_ended_run(&id).expect("something to send").await.unwrap();
+        let sent = requests(&seen);
+        assert_eq!(sent.iter().map(Seen::path).collect::<Vec<_>>(), ["/api/sync-runs", "/api/sync-run-detail"]);
+        for request in &sent {
+            assert!(request.body.contains("Use [redacted], [redacted] and [redacted]."), "{}", request.body);
+        }
+        assert_eq!(withheld(), [(id, 3)]);
+        // A run this Mac doesn't have sends nothing.
+        assert!(orch.upload_ended_run("no-such-run").is_none());
+        crate::sync::test_keychain::set(None);
+        test_settings_path::set(None);
+    }
+
+    #[test]
+    fn what_the_keychain_keeps_is_known_whole_and_without_its_scheme() {
+        use crate::mcp::secrets::MemoryStore;
+        let of = |env: &[&str]| -> crate::mcp::McpServerConfig {
+            serde_json::from_value(serde_json::json!({ "command": "sample", "secret_env": env })).unwrap()
+        };
+        let hook = format!("https://hooks.build.test/services/{}", "q9x4Zr7k2Vn8mB5t");
+        // Settings someone keeps there too: other text says the same.
+        let plain = ["Authorization", "/work/sample/config", "~/sample/config.json", "https://api.build.test/v1", "https://build.test/?page=orders"];
+        let kept = [(" Bearer words-for-a-server "), ("eleven-char"), &hook, "https://crew:words@build.test/v1"];
+        let values: Vec<(String, &str)> =
+            kept.into_iter().chain(plain).enumerate().map(|(n, value)| (format!("sample/V{n}"), value)).collect();
+        let names: Vec<&str> = values.iter().map(|(account, _)| &account["sample/".len()..]).chain(["GONE"]).collect();
+        let servers = std::collections::HashMap::from([("sample".to_string(), of(&names))]);
+        let mcp = MemoryStore::with(&values.iter().map(|(account, value)| (account.as_str(), *value)).collect::<Vec<_>>());
+        let known = crate::secret_scan::known_secrets_in_keychain(&AppSettings::default(), &servers, &mcp, &MemoryStore::default());
+        let mut w = crate::withhold::Withholder::new(&known);
+        assert_eq!(
+            w.text(&format!("Bearer words-for-a-server; words-for-a-server; eleven-char; {hook}; https://crew:words@build.test/v1")),
+            "[redacted]; [redacted]; eleven-char; [redacted]; [redacted]"
+        );
+        let ordinary = plain.join(", a ");
+        assert_eq!(w.text(&ordinary), ordinary);
+    }
+
+    #[tokio::test]
+    async fn every_name_that_travels_with_a_run_is_read_too() {
+        // Its workspace, this Mac, each stage's role and model: with the
+        // figures, and the last two again in the detail.
+        reset(true, false);
+        let secret = sample_token("bipw3A");
+        let named = format!("sample {secret}");
+        let mut runs = Vec::new();
+        for n in 0..4 {
+            let mut run = run_of_size(&run_id(n), 2_000);
+            run.stages = vec![crate::sync::sync_stage_of(&stage_row(0.25)); 2];
+            match n {
+                0 => run.workspace_name = Some(named.clone()),
+                1 => run.machine_name = Some(named.clone()),
+                2 => run.stages[1].role = named.clone(),
+                _ => run.stages[1].model = Some(named.clone()),
+            }
+            runs.push(run);
+        }
+        let (base, seen) = scripted(vec![(200, r#"{"ok":true,"count":4,"refused":[]}"#.into())]).await;
+        test_net::set(Some(base), token());
+        assert_eq!(crate::sync::push_runs_report(&reqwest::Client::new(), runs).await.stored, 4);
+        let sent = &serde_json::from_str::<serde_json::Value>(&requests(&seen)[0].body).unwrap()["runs"];
+        assert_eq!(sent[0]["workspace_name"], "sample [redacted]");
+        assert_eq!(sent[1]["machine_name"], "sample [redacted]");
+        assert_eq!(sent[2]["stages"][1]["role"], "sample [redacted]");
+        assert_eq!(sent[3]["stages"][1]["model"], "sample [redacted]");
+        assert_eq!(sent[2]["stages"][0]["role"], "plan");
+        assert_eq!(sent[3]["stages"][0]["model"], "claude-sonnet-4-5");
+        assert_eq!(withheld(), (0..4).map(|n| (run_id(n), 1)).collect::<Vec<_>>());
+
+        let mut row = stage_row(0.25);
+        (row.role, row.agent_model) = (named.clone(), named);
+        let detail = crate::sync::build_run_detail(run_id(1), &[row], |_| Vec::new(), &[]);
+        assert_eq!(detail.stages[0].role, "sample [redacted]");
+        assert_eq!(detail.stages[0].model.as_deref(), Some("sample [redacted]"));
+        assert_eq!(detail.withheld, 1);
+    }
+
+    #[tokio::test]
+    async fn a_brief_is_withheld_before_it_is_cut() {
+        // 287 KB of tokens, then 300 KB of words: cut to the size of a run
+        // first, it would end inside a token, in a piece no rule knows.
+        reset(true, false);
+        let secret = sample_token("bipw3A");
+        let brief = format!("{secret}\n").repeat(7_000) + &"word\n".repeat(60_000);
+        let (_db, _run, payload, _dir) = run_with_task(&brief);
+        let (base, seen) = scripted(vec![(200, r#"{"ok":true,"count":1,"refused":[]}"#.into())]).await;
+        test_net::set(Some(base), token());
+        crate::sync::push_runs(&reqwest::Client::new(), vec![payload]).await;
+        let body = &requests(&seen)[0].body;
+        let task = serde_json::from_str::<serde_json::Value>(body).unwrap()["runs"][0]["task"].as_str().unwrap().to_string();
+        assert!(task.ends_with("… (truncated)") && task.contains("[redacted]\nword\n"), "{}", task.len());
+        assert!(!body.contains(&secret[..8]), "a piece of a token left this Mac");
+    }
+
+    #[tokio::test]
+    async fn a_credential_in_a_runs_brief_and_in_its_detail_counts_once() {
+        reset(true, false);
+        let (in_both, in_detail) = (sample_token("bipw3A"), sample_token("Zq81Lw"));
+        let (db, run, payload, _dir) = run_with_task(&format!("Use {in_both}."));
+        let stage = db.list_run_stages(&run.id).unwrap().remove(0);
+        // The journal also cut one short: the same one.
+        let entry = serde_json::json!({ "kind": "text", "text": format!("Used {in_both}, then {in_detail}."), "hint": format!("curl {}", &in_both[..30]) });
+        let detail = || crate::sync::build_run_detail(run.id.clone(), std::slice::from_ref(&stage), |_| vec![entry.to_string()], &[]);
+        let stored = || (200, r#"{"ok":true,"refused":[]}"#.to_string());
+        let refused = serde_json::json!({ "ok": true, "count": 0, "refused": [{ "id": run.id, "reason": "run_cap" }] });
+        let (base, _seen) = scripted(vec![(200, refused.to_string()), stored(), stored(), stored(), stored()]).await;
+        test_net::set(Some(base), token());
+        let client = reqwest::Client::new();
+
+        // A run the service refused wasn't uploaded without anything.
+        crate::sync::push_runs(&client, vec![payload.clone()]).await;
+        assert!(withheld().is_empty());
+        crate::sync::push_runs(&client, vec![payload.clone()]).await;
+        assert_eq!(withheld(), [(run.id.clone(), 1)]);
+        assert_eq!(crate::sync::push_run_detail(&client, detail()).await, PushOutcome::Sent);
+        assert_eq!(withheld(), [(run.id.clone(), 2)], "not 3");
+        // The launch backfill sends the run again: the same, counted once.
+        crate::sync::push_runs(&client, vec![payload.clone()]).await;
+        assert_eq!(withheld(), [(run.id.clone(), 2)]);
+        // Each upload replaces what it said itself, and only that.
+        let clean = SyncRun { task: "sample task".into(), ..payload };
+        crate::sync::push_runs(&client, vec![clean]).await;
+        assert_eq!(withheld(), [(run.id, 2)], "its detail still held both");
+    }
+
+    #[tokio::test]
+    async fn a_runs_detail_is_uploaded_without_its_credentials_and_the_run_here_keeps_them() {
+        reset(true, false);
+        let dir = tempfile::tempdir().unwrap();
+        let (db, newest, _) = db_with_runs(&dir, 1);
+        let id = &newest[0];
+        // A credential saved in Octopush, which no rule would know.
+        test_settings_path::set(Some(dir.path().join("settings.json")));
+        let saved = "plain-words-only-key";
+        crate::settings::update_settings(|s| {
+            s.provider_keys.insert("sample".into(), saved.into());
+        })
+        .unwrap();
+        let session = token();
+        let (token, key) = (sample_token("bipw3A"), sample_key(20, "\n"));
+        // Code that only names a variable like a credential: a diff keeps it.
+        let script = "diff --git a/run.sh b/run.sh\n--- a/run.sh\n+++ b/run.sh\n@@ -0,0 +1 @@\n+DB_PASSWORD=words-in-a-script\n";
+        let stage = {
+            let db = db.lock();
+            let stage = db.list_run_stages(id).unwrap().remove(0);
+            let entry = serde_json::json!({ "kind": "text", "text": format!("It printed {token}.") });
+            db.append_stage_log(id, &stage.id, &entry.to_string()).unwrap();
+            let entry = serde_json::json!({ "kind": "tool_result", "ok": true, "detail": format!("key: {saved}") });
+            db.append_stage_log(id, &stage.id, &entry.to_string()).unwrap();
+            let artifact = serde_json::json!({
+                "kind": "plan", "refsWorktree": false,
+                "text": format!("In JSON: \"{}\"", sample_key(20, "\\u000a")),
+            });
+            db.set_run_stage_artifact(&stage.id, &artifact.to_string()).unwrap();
+            let added = key.replace('\n', "\n+");
+            let diff = format!(
+                "diff --git a/k.txt b/k.txt\n--- a/k.txt\n+++ b/k.txt\n@@ -0,0 +1,23 @@\n+{added}\n+const T = \"{token}\";\n{script}"
+            );
+            db.set_stage_diff_snapshot(&stage.id, &diff).unwrap();
+            db.list_run_stages(id).unwrap().remove(0)
+        };
+        let journal = db.lock().list_stage_log(&stage.id).unwrap();
+
+        let run = serde_json::json!({
+            "run_id": id, "machine_id": THIS_MAC, "status": "completed",
+            "created_at": "2026-11-01T12:00:00+00:00", "has_detail": false,
+        });
+        let pull = serde_json::json!({ "runs": [run] }).to_string();
+        let (base, seen) = scripted(vec![(200, pull), (200, r#"{"ok":true,"refused":[]}"#.into())]).await;
+        test_net::set(Some(base), session);
+        crate::commands::pull_history(&reqwest::Client::new(), &db, Some(true)).await.unwrap();
+
+        assert_eq!(requests(&seen).len(), 2);
+        let body = &requests(&seen)[1].body;
+        for secret in [&token[4..], saved, "MIIDKRYfmt07"] {
+            assert!(!body.contains(secret), "{secret} left this Mac");
+        }
+        let data = &serde_json::from_str::<serde_json::Value>(body).unwrap()["data"];
+        let sent = &data["stages"][0];
+        assert_eq!(sent["journal"][0]["text"], "It printed [redacted].");
+        assert_eq!(sent["journal"][1]["detail"], "key: [redacted]");
+        assert_eq!(sent["artifact"], "[redacted]");
+        let diff = sent["diff"].as_str().unwrap();
+        assert!(diff.ends_with(&format!("+1,23 @@\n[redacted]\n+const T = \"[redacted]\";\n{script}")), "{diff}");
+        // The token (in the journal and the diff), the saved key, and the key
+        // written two ways: as lines, and in a JSON string.
+        assert_eq!(data["withheld"], 4);
+        assert_eq!(withheld(), [(id.clone(), 4)], "Settings › Account › Sync says so");
+
+        // This Mac's own copy is as it was.
+        assert_eq!(db.lock().list_stage_log(&stage.id).unwrap(), journal);
+        let kept = db.lock().list_run_stages(id).unwrap().remove(0);
+        assert_eq!((kept.artifact, kept.diff_snapshot), (stage.artifact, stage.diff_snapshot));
+        test_settings_path::set(None);
+    }
+
+    #[test]
+    fn a_text_is_withheld_before_it_is_cut() {
+        // A cut keeps the first three quarters of its budget and the last
+        // one: a token across each edge would leave a piece no rule knows.
+        let token = sample_token("bipw3A");
+        let mut w = crate::withhold::Withholder::new(&[]);
+        for (budget, field) in [(16_000, "artifact"), (96_000, "diff"), (6_000, "journal"), (2_000, "error")] {
+            let head = budget * 3 / 4;
+            let line = |n: usize| "x\n".repeat(n / 2);
+            let long = format!("{}{token}\n{}{token}\n{}", line(head - 20), line(2 * budget), line(budget - head - 20));
+            let mut row = stage_row(0.0);
+            let mut log = Vec::new();
+            match field {
+                "artifact" => row.artifact = Some(serde_json::json!({ "kind": "plan", "text": long, "refsWorktree": false }).to_string()),
+                "diff" => row.diff_snapshot = Some(long.clone()),
+                "error" => row.error = Some(long.clone()),
+                _ => log.push(serde_json::json!({ "kind": "text", "text": long }).to_string()),
+            }
+            let sent = serde_json::to_string(&crate::sync::build_stage_detail(&row, log, &mut w)).unwrap();
+            assert!(sent.contains("truncated for sync"), "{field}");
+            assert!(!sent.contains(&token[..8]) && !sent.contains(&token[32..]), "{field} keeps a piece");
+        }
+        assert_eq!(w.count(), 1);
+
+        // An error quotes a command its notice already cut.
+        let mut row = stage_row(0.0);
+        row.error = Some(format!("timed out — Bash `curl -u {}…` gave no result for 11 minutes", &token[..24]));
+        let sent = crate::sync::build_stage_detail(&row, Vec::new(), &mut w);
+        assert_eq!(sent.error.as_deref(), Some("timed out — Bash `curl -u [redacted]…` gave no result for 11 minutes"));
+        assert_eq!(w.count(), 1, "the same token");
+    }
+
+    #[test]
+    fn a_withheld_detail_keeps_the_figures_and_the_budget() {
+        // 16 stages whose diffs are nothing but keys and code: over the
+        // budget before, within it after, and the size it carries is its own.
+        let code = "+  let total = items.iter().map(|i| i.price).sum::<f64>();\n".repeat(2_000);
+        let stages: Vec<_> = (0..16)
+            .map(|p| {
+                let mut row = stage_row(0.25);
+                row.position = p;
+                row.diff_snapshot = Some(format!("+{}\n{code}", sample_key(20, "\n+")));
+                row
+            })
+            .collect();
+        let detail = crate::sync::build_run_detail(run_id(1), &stages, |_| Vec::new(), &[]);
+        assert_eq!(detail.withheld, 1);
+        assert!(detail.bytes() <= 1_200_000 && detail.bytes() == detail_json_len(&detail), "{}", detail.bytes());
+        let sent = serde_json::to_value(&*detail).unwrap();
+        for stage in sent["stages"].as_array().unwrap() {
+            assert_eq!(stage["cost_usd"], 0.25);
+        }
+        assert!(!sent.to_string().contains("MIIDKRYfmt07"));
+        // Nothing withheld: the detail is written as before the field.
+        let clean = crate::sync::build_run_detail(run_id(1), &[stage_row(0.25)], |_| Vec::new(), &[]);
+        let written = serde_json::to_value(&*clean).unwrap();
+        assert_eq!(written.as_object().unwrap().keys().collect::<Vec<_>>(), ["run_id", "stages"]);
+    }
+
+    #[tokio::test]
+    async fn a_detail_refused_for_a_credential_is_listed_with_its_rule_and_stage_and_goes_once_withheld() {
+        reset(true, false);
+        let (log, _guard) = LogCapture::start();
+        let client = reqwest::Client::new();
+        let id = fixture_id(1);
+        let pull = full(vec![pulled(&id, THIS_MAC, Some(false))]);
+        let local = LocalRuns(vec![id.clone()]);
+        let (base, seen) = scripted(vec![
+            (200, fixture("sync-run-detail.push.secret.response.json")),
+            (200, r#"{"ok":true,"refused":[]}"#.into()),
+        ])
+        .await;
+        test_net::set(Some(base), token());
+
+        crate::sync::heal_run_details(&client, &pull, &local).await;
+        let refusal = HistoryRefusal {
+            kind: "detail".into(),
+            id: id.clone(),
+            reason: "secret_in_detail".into(),
+            rule: Some("github-token".into()),
+            stage: Some(1),
+        };
+        assert_eq!(status::snapshot().history_detail_refused, [refusal]);
+        assert!(status::snapshot().history.is_none(), "not a failed sync");
+        let said = log.text();
+        assert!(said.contains(&format!("the detail of run {id}: secret_in_detail (github-token, stages[1])")), "{said}");
+        // Not again in this session, where it would be the same.
+        crate::sync::heal_run_details(&client, &pull, &local).await;
+        assert_eq!(requests(&seen).len(), 1);
+        // The next launch, with an app that withholds it: sent and stored.
+        status::forget(SyncKind::History);
+        crate::sync::heal_run_details(&client, &pull, &local).await;
+        assert_eq!(detail_pushes(&seen), [id.clone(), id]);
+        assert!(status::snapshot().history_detail_refused.is_empty());
+    }
+
+    #[test]
+    fn a_refusal_gives_way_to_the_next_one_and_a_count_alone_is_something_to_say() {
+        reset(true, false);
+        let refused = |reason: &str, rule: Option<&str>, stage| HistoryRefusal {
+            kind: "detail".into(),
+            id: "a".into(),
+            reason: reason.into(),
+            rule: rule.map(str::to_string),
+            stage,
+        };
+        for refusal in [
+            refused("secret_in_detail", Some("github-token"), Some(1)),
+            refused("secret_in_detail", Some("private-key"), Some(3)),
+            refused("too_large", None, None),
+        ] {
+            crate::sync::record_history_refusals(&[], vec![refusal.clone()], None);
+            assert_eq!(status::snapshot().history_detail_refused, [refusal]);
+        }
+
+        status::forget(SyncKind::History);
+        assert!(status::snapshot().is_empty());
+        crate::sync::record_withheld("a", crate::sync::Upload::Run, made_up_seen(0..1));
+        let status = status::snapshot();
+        assert!(!status.is_empty());
+        assert!(status.for_disk().is_empty(), "and it isn't kept on disk");
+    }
+
+    #[test]
+    fn how_many_were_withheld_stays_in_memory_and_goes_with_the_toggle() {
+        reset(true, false);
+        use crate::sync::Upload;
+        let record = |id: &str, upload, values| crate::sync::record_withheld(id, upload, made_up_seen(values));
+        record("a", Upload::Detail, 0..2);
+        record("b", Upload::Run, 0..1);
+        record("a", Upload::Detail, 0..3);
+        record("c", Upload::Run, 0..0);
+        assert_eq!(withheld(), [("b".to_string(), 1), ("a".to_string(), 3)]);
+        // The frontend gets the count, never which.
+        let json = serde_json::to_value(status::snapshot()).unwrap();
+        assert_eq!(json["historyWithheld"][1], serde_json::json!({ "id": "a", "count": 3 }));
+        let mut s = AppSettings::default();
+        s.set_sync_opted_in_by(SyncKind::History, true, "user_1");
+        crate::sync::merge_status_into(&mut s);
+        assert!(!serde_json::to_string(&s).unwrap().contains("historyWithheld"));
+        // Sent again with nothing to withhold: off the list.
+        record("a", Upload::Detail, 0..0);
+        assert_eq!(withheld(), [("b".to_string(), 1)]);
+        for i in 0..crate::sync::MAX_PUSH + 20 {
+            record(&format!("r{i}"), Upload::Run, 0..1);
+        }
+        assert_eq!(status::snapshot().history_withheld.len(), crate::sync::MAX_PUSH);
+        status::forget(SyncKind::History);
+        assert!(status::snapshot().is_empty());
+        reset(false, false);
+        record("a", Upload::Run, 0..2);
+        assert!(status::snapshot().is_empty(), "nothing is kept with sync off");
     }
 
     // ── What the account holds: GET /api/sync-summary (#1633) ────────────
@@ -38825,7 +39331,7 @@ mod sync_contract_tests {
         assert_eq!(crate::sync::fetch_sync_summary(&client).await, None);
         assert_eq!(test_net::token_reads(), 0, "the opt-in gate comes before the keychain read");
         // Every other call is gated before it the same way.
-        let detail = crate::sync::enforce_detail_budget(SyncRunDetail { run_id: run_id(1), stages: Vec::new() });
+        let detail = crate::sync::enforce_detail_budget(SyncRunDetail { run_id: run_id(1), stages: Vec::new(), withheld: 0 });
         assert_eq!(crate::sync::push_runs(&client, vec![run_of_size(&run_id(1), 2_000)]).await, PushOutcome::Disabled);
         assert_eq!(crate::sync::push_run_detail(&client, detail).await, PushOutcome::Disabled);
         assert!(crate::sync::pull_runs(&client, true).await.is_err());
@@ -38850,7 +39356,7 @@ mod sync_contract_tests {
         let (log, _guard) = LogCapture::start();
         let (base, seen) = scripted(stored_answers(1)).await;
         test_net::set(Some(base), token());
-        let detail = crate::sync::TrimmedDetail::unmeasured(SyncRunDetail { run_id: run_id(1), stages: Vec::new() });
+        let detail = crate::sync::TrimmedDetail::unmeasured(SyncRunDetail { run_id: run_id(1), stages: Vec::new(), withheld: 0 });
         assert_eq!(detail.bytes(), usize::MAX);
         let outcome = crate::sync::push_run_detail(&reqwest::Client::new(), detail).await;
         assert_eq!(outcome, PushOutcome::Refused);
@@ -38859,7 +39365,7 @@ mod sync_contract_tests {
         let snap = status::snapshot();
         assert_eq!(
             snap.history_detail_refused,
-            [HistoryRefusal { kind: "detail".into(), id: run_id(1), reason: "too_large".into() }],
+            [HistoryRefusal { kind: "detail".into(), id: run_id(1), reason: "too_large".into(), ..Default::default() }],
             "the outcome a detail over the limit has"
         );
         assert!(snap.history.is_none(), "no attempt recorded");
