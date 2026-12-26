@@ -308,9 +308,13 @@ pub struct RetirementRow {
 ///
 /// First-party rows: Anthropic's model deprecations page
 /// (<https://platform.claude.com/docs/en/about-claude/model-deprecations>,
-/// fetched 2026-11-12): requests to a model past its retirement date fail.
+/// fetched 2026-11-12) and the release notes of 2026-11-23
+/// (<https://platform.claude.com/docs/en/release-notes/overview>, checked
+/// 2026-12-26): requests to a model past its retirement date fail.
 /// That page says partner platforms set their own schedules, so a
-/// first-party row never matches a Bedrock or Vertex id.
+/// first-party row never matches a Bedrock or Vertex id. Opus 4.5's notes
+/// recommend Opus 5.5; the row offers Opus 5.6, the newest Opus the builtin
+/// catalog lists, at the same price, so a switched crew isn't moved again.
 ///
 /// Partner rows: Claude Code 2.1.353's changelog
 /// (<https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md>),
@@ -323,6 +327,13 @@ pub const MODEL_RETIREMENTS: &[RetirementRow] = &[
         label: "Sonnet 4.5",
         retires: "2026-11-30",
         replacement: Some(("claude-sonnet-5-5", "Sonnet 5.5")),
+    },
+    RetirementRow {
+        prefix: "claude-opus-4-5",
+        platform: ModelPlatform::FirstParty,
+        label: "Opus 4.5",
+        retires: "2027-01-22",
+        replacement: Some(("claude-opus-5-6", "Opus 5.6")),
     },
     RetirementRow {
         prefix: "claude-opus-4-1",
@@ -2874,6 +2885,37 @@ mod retirement_tests {
         assert!(model_retirement("claude-sonnet-4-50").is_none(), "a prefix only ends at a dash");
         assert!(model_retirement("claude-sonnet-5-5").is_none());
         assert!(model_retirement("claude-sonnet-4-5-latest").is_none(), "only a dated snapshot follows the dash");
+    }
+
+    #[test]
+    fn opus_4_5_retires_on_the_claude_api_bare_and_dated() {
+        for id in ["claude-opus-4-5", "claude-opus-4-5-20251101"] {
+            let r = model_retirement(id).unwrap_or_else(|| panic!("{id} retires"));
+            assert_eq!(r.model, id);
+            assert_eq!((r.label.as_str(), r.platform, r.retires.as_str()), ("Opus 4.5", ModelPlatform::FirstParty, "2027-01-22"));
+            assert_eq!(r.replacement.as_deref(), Some("claude-opus-5-6"));
+            assert_eq!(r.replacement_label.as_deref(), Some("Opus 5.6"));
+        }
+        // The newest Opus the builtin catalog offers, so a switched crew
+        // isn't asked to move again.
+        let opus: Vec<String> = crate::provider_router::builtin_providers()
+            .into_values()
+            .flat_map(|p| p.models)
+            .map(|m| m.id)
+            .filter(|id| id.starts_with("claude-opus-"))
+            .collect();
+        assert_eq!(opus.iter().max().map(String::as_str), Some("claude-opus-5-6"), "{opus:?}");
+        assert!(model_retirement("claude-opus-4-6").is_none());
+        assert!(model_retirement("claude-opus-4-50").is_none(), "a prefix only ends at a dash");
+        // Bedrock and Vertex set their own dates.
+        for id in [
+            "claude-opus-4-5@20251101",
+            "anthropic.claude-opus-4-5-20251101-v1:0",
+            "us.anthropic.claude-opus-4-5-20251101-v1:0",
+            "global.anthropic.claude-opus-4-5-20251101-v1:0",
+        ] {
+            assert!(model_retirement(id).is_none(), "{id}");
+        }
     }
 
     #[test]

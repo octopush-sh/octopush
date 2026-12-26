@@ -52,14 +52,29 @@ const RECALL_DEFAULT_LIMIT: usize = 40_000;
 /// Hard ceiling on one `recall_tool_output` window.
 const RECALL_MAX_LIMIT: usize = 100_000;
 
-/// Talk's system prompt when the request brings none.
-fn default_talk_system_prompt(workspace_path: &str) -> String {
+/// Talk's system prompt when the request brings none. It says which shell
+/// `run_command` gets: a `sandboxed` mission's commands skip the shared one,
+/// so a model told that a `cd` carries over would name paths from a folder it
+/// isn't in, and each would ask as a path outside the workspace (#1950).
+fn default_talk_system_prompt(workspace_path: &str, sandboxed: bool) -> String {
+    let shell = if sandboxed {
+        "run_command runs each command in its own sandboxed shell, which starts at \
+         the project root: a `cd` or env export does NOT carry over to the next \
+         command, so write `cd sub && \u{2026}` in the command that needs it. A write \
+         outside the project is refused. The project is already a git repository: \
+         its git config, remotes and hooks can't be changed from here, and no other \
+         repository can be made inside it, so don't run `git init`, `git remote add` \
+         or `git config`, nor clone a starter into it. First do what works in place: \
+         a starter comes with `npm create \u{2026}`, or as a download without its own \
+         `.git`. Only when nothing does, say what the user should run. The shell"
+    } else {
+        "run_command executes in a persistent shell SHARED with the user \u{2014} a \
+         `cd` or env export (yours or theirs) carries over to later commands. It"
+    };
     format!(
         "You are a helpful coding assistant working in the project at {workspace_path}. \
          You have tools to run commands, read/write files, and list directories. \
-         run_command executes in a persistent shell SHARED with the user — a \
-         `cd` or env export (yours or theirs) carries over to later commands. It \
-         is NON-interactive: don't run REPLs or commands that wait for stdin \
+         {shell} is NON-interactive: don't run REPLs or commands that wait for stdin \
          (pass input via flags or a heredoc instead). read_file/write_file/\
          list_files paths are ALWAYS relative to the project root, regardless of \
          the shell's current directory — pass a path relative to the root. Tool \
@@ -85,10 +100,11 @@ fn default_talk_system_prompt(workspace_path: &str) -> String {
 pub(crate) fn director_system_prompt(
     system: Option<String>,
     workspace_path: &str,
+    sandboxed: bool,
     instructions: &str,
     doctrine: Option<&str>,
 ) -> String {
-    let mut prompt = system.unwrap_or_else(|| default_talk_system_prompt(workspace_path));
+    let mut prompt = system.unwrap_or_else(|| default_talk_system_prompt(workspace_path, sandboxed));
     prompt.push_str(instructions);
     if let Some(doctrine) = doctrine {
         prompt.push_str(doctrine);
@@ -7300,7 +7316,7 @@ impl ChatEngine {
         let mut tools = build_llm_tools();
         // Talk's director may keep a command running (#1160); sub-agents and
         // Direct stages keep the shared `run_command`, which waits.
-        crate::talk_procs::director_command_tool(&mut tools);
+        crate::talk_procs::director_command_tool(&mut tools, sandbox_roots.is_some());
 
         // ── Skills invoked by this message ───────────────────────
         // A message names the skills it wants as `/name` tokens (several,
@@ -7341,6 +7357,7 @@ impl ChatEngine {
         let mut system_prompt = director_system_prompt(
             request.system.clone(),
             &request.workspace_path,
+            sandbox_roots.is_some(),
             &format!("{}{skill_list}", instructions.section),
             doctrine.as_deref(),
         );
@@ -10260,12 +10277,36 @@ mod tests {
 
     #[test]
     fn talks_prompt_sends_mcp_problems_to_settings_not_the_cli() {
-        let prompt = default_talk_system_prompt("/w");
+        let prompt = default_talk_system_prompt("/w", false);
         assert!(prompt.starts_with("You are a helpful coding assistant working in the project at /w."));
         assert!(prompt.contains("the user manages in Settings › Integrations"), "{prompt}");
         assert!(prompt.contains("never point the user to Claude Code's `/mcp` or `claude mcp` commands"), "{prompt}");
         // A hint such as "run `which npx` in Terminal" may still reach the user.
         assert!(!prompt.contains("any CLI command"), "{prompt}");
+    }
+
+    /// What the model is told about its shell is the shell its commands get
+    /// (#1950): a sandboxed mission's each start at the root, in their own.
+    #[test]
+    fn talks_prompt_says_which_shell_a_command_gets() {
+        let (shared, own) = (default_talk_system_prompt("/w", false), default_talk_system_prompt("/w", true));
+        assert!(shared.contains("a persistent shell SHARED with the user") && shared.contains("carries over to later commands. It is NON-interactive"), "{shared}");
+        assert!(!own.contains("persistent") && own.contains("does NOT carry over") && own.contains("The shell is NON-interactive"), "{own}");
+        for claim in ["already a git repository", "remotes and hooks can't be changed", "`git init`, `git remote add` or `git config`, nor clone a starter into it",
+            "First do what works in place: a starter comes with `npm create \u{2026}`, or as a download without its own `.git`. Only when nothing does, say what the user should run."] {
+            assert!(own.contains(claim) && !shared.contains(claim), "{claim}: {own}");
+        }
+        // The turn passes its mission's own sandbox, the one that decides the
+        // shell, to both texts it sends.
+        let engine = include_str!("chat_engine.rs");
+        assert!(engine.contains("&request.workspace_path,\n            sandbox_roots.is_some(),\n"));
+        assert!(engine.contains("director_command_tool(&mut tools, sandbox_roots.is_some());\n"));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        for (command, at_root) in [("cd sub && pwd", false), ("pwd", true)] {
+            let (out, ok) = execute_tool(dir.path(), "run_command", &serde_json::json!({ "command": command }), None);
+            assert!(ok && out.contains("/sub") != at_root, "{command}: {out}");
+        }
     }
 
     #[test]

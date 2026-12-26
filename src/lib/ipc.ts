@@ -1306,16 +1306,18 @@ export const ipc = {
   listRecentProjects: () => invoke<ProjectInfo[]>("list_recent_projects"),
   /** Create a project. With a template (#1320) only its id and the user's
    *  words go: the backend writes the brief, which becomes the main
-   *  workspace's task, and keeps the template's recipe outside the repo. */
-  createProject: (path: string, name: string, task?: string | null, template?: TemplateChoice | null) =>
-    invoke<ProjectInfo>("create_project", { path, name, task: task ?? null, template: template ?? null }),
+   *  workspace's task, and keeps the template's recipe outside the repo.
+   *  `sketch` (#1950): the folder of one "Think it through". */
+  createProject: (path: string, name: string, task?: string | null, template?: TemplateChoice | null, sketch = false) =>
+    invoke<ProjectInfo>("create_project", { path, name, task: task ?? null, template: template ?? null, sketch }),
   /** The bundled project templates (#1320), each with whether its toolchain
    *  is on this Mac (one version probe per program, 3 s, in parallel). */
   listProjectTemplates: () => invoke<ProjectTemplateCard[]>("list_project_templates"),
-  ensureSketchbook: () => invoke<ProjectInfo>("ensure_sketchbook"),
-  /** The canonical Sketchbook path (read-only; does NOT provision it). Compared
-   *  exactly against a project's path to detect the Sketchbook. */
-  sketchbookPath: () => invoke<string>("sketchbook_path"),
+  /** What a project holds, for the dialogs that name it (#1950). */
+  projectContents: (projectId: string) => invoke<ProjectContents>("project_contents", { projectId }),
+  /** "Make it a project" (#1950): the sketch becomes one where it is, by this
+   *  name. Refused when it is a project already. */
+  keepSketch: (projectId: string, name: string) => invoke<ProjectInfo>("keep_sketch", { projectId, name }),
   /** Post-build rename (G6): ATOMICALLY claim the one-shot rename for a
    *  workspace's project. Returns the prompt once (then marks it offered), else
    *  null (not a genesis project / already offered / unknown workspace). */
@@ -2093,6 +2095,9 @@ export const ipc = {
    *  `file` is the block's `label`; its line counts from `firstLine`. */
   secretScanText: (blocks: { label: string; text: string; firstLine?: number; wholeFile?: boolean }[]) =>
     invoke<SecretPreview | null>("secret_scan_text", { blocks }),
+  /** Each text with every secret `secretScanText` finds in it written
+   *  `[redacted]` (#1950). */
+  secretRedactText: (texts: string[]) => invoke<string[]>("secret_redact_text", { texts }),
 
   getStagedDiff: (path: string) => invoke<string>("get_staged_diff", { path }),
   amendCommit: (workspacePath: string, message: string, allowFindings?: string, trailers?: string[]) =>
@@ -2890,6 +2895,43 @@ export interface ActiveConnection {
   /** The one model a single-model connection runs. */
   model: string | null;
   unattendedCapable: boolean;
+}
+
+/** What a project holds (mirrors Rust `commands::ProjectContents`). */
+export interface ProjectContents {
+  /** Its folder, `~` for home. */
+  folder: string;
+  /** At its path now: its folder, a link (a delete removes only the link), or
+   *  nothing. */
+  place: "here" | "link" | "gone";
+  /** Where a link leads. */
+  leadsTo: string | null;
+  /** Some of the folder can't be read, so nothing in it is counted. */
+  unread: boolean;
+  /** Its files, what git ignores left out; null past 10,000. */
+  files: number | null;
+  /** The first things git ignores there (`.env`, `data/`), and how many more. */
+  ignored: string[];
+  ignoredMore: number;
+  /** Its git history is in the folder too. */
+  history: boolean;
+  /** Nothing was made in it since its first commit. */
+  onlyWords: boolean;
+  /** Conversations with a message in them, and the images sent there. */
+  conversations: number;
+  images: number;
+  /** Workspaces beside the main one. */
+  missions: number;
+  /** The missions' folders outside the project's: the ones Octopush made go
+   *  with it, the ones it only opened stay. */
+  missionFolders: string[];
+  keptFolders: string[];
+  /** Other projects in Octopush with files in the folder, by name. */
+  others: string[];
+  /** What Talk and crews run in its main workspace is sandboxed. */
+  sandboxed: boolean;
+  /** It is the Sketchbook's hidden folder. */
+  sketchbook: boolean;
 }
 
 /** What `detect_connections` returns (mirrors Rust `connection::Connections`). */

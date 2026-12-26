@@ -82,6 +82,8 @@ jobs:
     outputs:
       # For the chain job: the PRs this run looked at, as number:head pairs.
       looked: ${{ steps.queue.outputs.looked }}
+      # "true" when Claude's usage limit is used up: the chain job starts nothing.
+      limit: ${{ steps.review.outputs.limit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -199,6 +201,7 @@ jobs:
         run: npm install --global --no-audit --no-fund "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION"
 
       - name: Review each PR (Claude agent, no GitHub access)
+        id: review
         if: steps.queue.outputs.count != '0'
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -210,6 +213,8 @@ jobs:
             (cd "$work" && node "$R/agent.mjs" reviewer "$RUNNER_TEMP/prompt-$num.md") || echo "reviewer agent failed on epiku#$num"
             if [ -f "$work/.agent-out/review.json" ]; then cp "$work/.agent-out/review.json" "$RUNNER_TEMP/review-$num.json"
             else echo "no verdict for epiku#$num — it stays in the queue"; fi
+            # The usage limit is used up (agent.mjs): the other PRs would only meet it too.
+            if [ -f "$RUNNER_TEMP/usage-limit" ]; then echo "limit=true" >> "$GITHUB_OUTPUT"; break; fi
           done < "$RUNNER_TEMP/ready.tsv"
 
       - name: Epiku token (post verdicts)
@@ -320,7 +325,7 @@ jobs:
     # and whether the review succeeded. Its one write is starting this repo's
     # epiku-build and epiku-review.
     needs: [review, merge]
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.review.outputs.limit != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:

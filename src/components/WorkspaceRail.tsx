@@ -153,6 +153,8 @@ export interface ProjectGroup {
   /** Pinned projects are listed first; the rail needs it to know which
    *  reorders the list would undo (`stepInRail`). */
   pinned?: boolean;
+  /** An idea being thought through (#1950): its line says so. */
+  sketch?: boolean;
   workspaces: Workspace[];
 }
 
@@ -1650,6 +1652,20 @@ function SortableProjectGroup(props: SortableProjectGroupProps) {
           >
             <MidTruncate text={project.name} tail={RAIL_NAME_TAIL} />
           </span>
+          {/* Folded, it gives its place to the aggregates, as they give
+              theirs while the project is open. */}
+          {project.sketch && (
+            <span
+              data-tour="rail-sketch"
+              title="Made to think an idea through; not a project yet"
+              aria-hidden={folded || undefined}
+              className={`octo-label shrink-0 overflow-hidden transition-[max-width,opacity] duration-[220ms] ${EASE} ${
+                folded ? "max-w-0 opacity-0" : "max-w-[64px] opacity-100"
+              }`}
+            >
+              Sketch
+            </span>
+          )}
           {attention && <span className="sr-only"> — needs attention</span>}
         </button>
 
