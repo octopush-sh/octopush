@@ -136,7 +136,7 @@ jobs:
             } > "$RUNNER_TEMP/prompt-$num.md"
             # The agent gets neither GH_TOKEN nor anything else (agent.mjs rebuilds its env).
             (cd "$work" && env -u GH_TOKEN -u OCTOPUSH_SECRETS node "$R/agent.mjs" reviewer "$RUNNER_TEMP/prompt-$num.md") \
-              || [ -f "$RUNNER_TEMP/usage-limit" ] || echo "reviewer agent failed on #$num"
+              || echo "reviewer agent failed on #$num"
             if [ -f "$work/.agent-out/review.json" ]; then
               cp "$work/.agent-out/review.json" "$RUNNER_TEMP/review-$num.json"
               out="$(OCTOPUSH_REVIEWER_TOKEN="$GH_TOKEN" node "$R/automerge.mjs" review-json "$num" "$sha" "$RUNNER_TEMP/review-$num.json")" || true

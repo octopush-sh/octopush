@@ -994,9 +994,16 @@ trusted:
   secret guard, the Talk guard, credentials, repo hooks and the stored schema, but the lane never
   merges such a PR, whatever its review said: `automerge.mjs` labels it `needs-owner`, with the
   reason "the PM reviews this one" and the area, and the PM merges it. The paths are `PM_REVIEW`,
-  next to `HUMAN_ONLY`, and a test fails when one of them is gone. In `db.rs` only the schema
-  counts: a changed line of `migrate` or of a function it calls, or SQL that makes, alters or drops
-  a table, a column or an index. When `db.rs` can't be read the merge waits for the next run.
+  next to `HUMAN_ONLY`. Three files change too often to hold whole, so only some of their lines
+  count (`PM_REVIEW_LINES`):
+  - `db.rs`: `migrate` and the functions it calls, the ones that open the database or say where it
+    is, and any SQL that makes, alters or drops a table, a column or an index;
+  - `chat_engine.rs`: Talk's command check, from `dangerous_command` to the end of `danger_regexes`;
+  - `cli_runner.rs`: what a stage does with Claude Code's own sandbox (`turn_off_inner_sandbox`,
+    `inner_sandbox_on`, `open_workspace_ports`).
+
+  A test fails when a listed path is gone or one of those functions is renamed, and a PR whose head
+  lacks one is held. When one of the three files can't be read, the merge waits for the next run.
 - **Identities:** your account (`OCTOPUSH_OWNER_LOGIN`) is the only one whose answers count; the
   workflows act as `github-actions[bot]` (this repo) and the "Octopush Cycle" App's bot
   (octopush-web) and can never act as you. In this repo the App's token does one thing: put a PR

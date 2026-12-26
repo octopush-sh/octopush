@@ -210,7 +210,7 @@ jobs:
           R="$RUNNER_TEMP/routines"
           while IFS=$'\t' read -r num sha; do
             work="/tmp/epiku-review/pr-$num"
-            (cd "$work" && node "$R/agent.mjs" reviewer "$RUNNER_TEMP/prompt-$num.md") || [ -f "$RUNNER_TEMP/usage-limit" ] || echo "reviewer agent failed on epiku#$num"
+            (cd "$work" && node "$R/agent.mjs" reviewer "$RUNNER_TEMP/prompt-$num.md") || echo "reviewer agent failed on epiku#$num"
             if [ -f "$work/.agent-out/review.json" ]; then cp "$work/.agent-out/review.json" "$RUNNER_TEMP/review-$num.json"
             else echo "no verdict for epiku#$num — it stays in the queue"; fi
             # The usage limit is used up (agent.mjs): the other PRs would only meet it too.

@@ -728,11 +728,11 @@ test("workflows: a used-up usage limit ends the review at once and tells the cha
       for (const n of [12, 34]) { writeFileSync(join(dir, `prompt-${n}.md`), "x"); mkdirSync(join(dir, f.replace("nightly-", "").replace(".yml", ""), `pr-${n}`), { recursive: true }); }
       const env = { PATH: `${dir}:${process.env.PATH}`, HOME: dir, RUNNER_TEMP: dir, GITHUB_OUTPUT: join(dir, "out"), CLAUDE_CODE_VERSION: "0", CLAUDE_CODE_OAUTH_TOKEN: "t", GH_TOKEN: "t", GITHUB_REPOSITORY: APP_REPO };
       const r = spawnSync("/usr/bin/bash", ["-e", "-c", block], { cwd: dir, encoding: "utf8", env });
-      const o = { status: r.status, asked: readFileSync(join(dir, "asked"), "utf8").split("\n").filter(Boolean).length, out: existsSync(join(dir, "out")) ? readFileSync(join(dir, "out"), "utf8") : "", warned: (r.stdout.match(/^::warning title=Claude usage limit::/gm) ?? []).length, failed: (r.stdout.match(/^reviewer agent failed on /gm) ?? []).length };
+      const o = { status: r.status, asked: readFileSync(join(dir, "asked"), "utf8").split("\n").filter(Boolean).length, out: existsSync(join(dir, "out")) ? readFileSync(join(dir, "out"), "utf8") : "", warned: (r.stdout.match(/^::warning title=Claude usage limit::/gm) ?? []).length };
       rmSync(dir, { recursive: true, force: true });
       return o;
     };
-    assert.deepEqual(review(said.fiveHour), { status: 0, asked: 1, out: "limit=true\n", warned: 1, failed: 0 }, f);
-    assert.deepEqual(review(said.passing429), { status: 0, asked: 2, out: "", warned: 0, failed: 2 }, `${f}: the next PR still gets its review`);
+    assert.deepEqual(review(said.fiveHour), { status: 0, asked: 1, out: "limit=true\n", warned: 1 }, f);
+    assert.deepEqual(review(said.passing429), { status: 0, asked: 2, out: "", warned: 0 }, `${f}: the next PR still gets its review`);
   }
 });

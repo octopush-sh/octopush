@@ -16,7 +16,7 @@
 import { readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { makeGh, ghForRepo, hasWebToken, APP_REPO, API_REPO, WEB_REPO, ALL_REPOS, ciStatus, ciRuns, stuckRun, labelsOf, sanitize, reportFatal } from "./gh.mjs";
+import { makeGh, ghForRepo, hasWebToken, APP_REPO, API_REPO, WEB_REPO, ALL_REPOS, ciStatus, ciRuns, stuckRun, STARVED_MAX_ATTEMPTS, STARVED_LEFT_MS, labelsOf, sanitize, reportFatal } from "./gh.mjs";
 import { loadIdentities, requireIdentities, assertActingAs, sameLogin, inActions, idsForRepo } from "./identity.mjs";
 import { verdictFor } from "./automerge.mjs";
 
@@ -222,17 +222,18 @@ export function webWaiting(gh, webIds) {
 }
 
 /**
- * macOS CI that ended without a verdict and that nothing will re-run (gh.mjs
- * stuckRun), on the open PRs, main's head and the newest release: a line each,
- * with the run's link. By number only: anyone can title a PR. What couldn't be
- * read is said, so silence means there is none.
+ * macOS CI that ended without a verdict and was left there (gh.mjs stuckRun), on
+ * the open PRs, main's head and the newest release: a line each, with why and the
+ * run's link. By number only: anyone can title a PR. What couldn't be read is
+ * said, so silence means there is none.
  */
 export function stuckCi(gh, prs, now = Date.now()) {
   const out = [], unread = [];
   const look = (what, runs) => {
     try {
       const run = stuckRun(gh, APP_REPO, runs(), now);
-      if (run) out.push(`macOS CI ended without a verdict on ${what}, and nothing will re-run it (attempt ${run.run_attempt}): [run ${run.id}](${run.html_url})`);
+      const why = run?.run_attempt >= STARVED_MAX_ATTEMPTS ? `its ${STARVED_MAX_ATTEMPTS} attempts are used up` : `nobody has re-run it for over ${STARVED_LEFT_MS / 3600e3} h`;
+      if (run) out.push(`macOS CI ended without a verdict on ${what}, and ${why}: [run ${run.id}](${run.html_url})`);
     } catch { unread.push(what); }
   };
   for (const p of prs) look(`#${p.number}`, () => ciRuns(gh, APP_REPO, p.head.sha));

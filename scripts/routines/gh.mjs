@@ -195,11 +195,12 @@ export function latestCiRun(gh, repo, sha) {
 
 /** Attempts a starved run gets in all (lib.sh STARVED_MAX_ATTEMPTS is the same number). */
 export const STARVED_MAX_ATTEMPTS = 8;
-/** A starved run nobody has re-run by now, nobody will: each nightly build and review sweeps (rerun-starved.sh), every 2 h. */
+/** Nobody has re-run it for over 3 h, though each nightly build and review sweeps, every 2 h (rerun-starved.sh). */
 export const STARVED_LEFT_MS = 3 * 3600e3;
 /**
- * Of a commit's runs (oldest first), the newest one, when it is starved, nothing
- * will re-run it and no other run gave the commit a verdict or still may. Else null.
+ * Of a commit's runs (oldest first), the newest one, when it is starved with its
+ * attempts used up or STARVED_LEFT_MS gone by, and no other run gave the commit a
+ * verdict or still may. Else null.
  */
 export function stuckRun(gh, repo, runs, now = Date.now()) {
   const last = runs.at(-1);
