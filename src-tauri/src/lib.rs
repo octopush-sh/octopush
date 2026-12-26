@@ -46,6 +46,7 @@ pub mod otel_run_cost;
 pub mod provider_router;
 pub mod providers;
 pub mod production;
+pub mod project_contents;
 pub mod project_instructions;
 pub mod instruction_memory;
 pub mod pty_client;
@@ -250,8 +251,8 @@ pub fn run() {
             commands::list_recent_projects,
             commands::create_project,
             commands::list_project_templates,
-            commands::ensure_sketchbook,
-            commands::sketchbook_path,
+            commands::project_contents,
+            commands::keep_sketch,
             commands::claim_genesis_rename,
             commands::update_project_customization,
             commands::clear_project_tint,
@@ -490,6 +491,7 @@ pub fn run() {
             commands::secret_scan_staged,
             commands::secret_scan_branch,
             commands::secret_scan_text,
+            commands::secret_redact_text,
             commands::get_staged_diff,
             commands::get_last_commit,
             commands::git_log,

@@ -18,17 +18,23 @@
 //! shims of a workspace whose mission ships nothing call, #1275), it is not
 //! an MCP server either: it reads the call with the ship-nothing check and
 //! either refuses it or becomes the real program (`ship_barrier::shim_main`).
-//! It never opens the database or reads stdin, which is the program's.
+//! For `claude` it becomes the real Claude Code with the ship-nothing guard
+//! a stage gets in its `--settings`, whose hook runs this same binary as
+//! `guard`, or refuses to start it and says why (`ship_guard::shim_call`,
+//! #1792). It never opens the database or reads stdin, which is the
+//! program's.
 //!
 //! Run as `octopush-mcp boundary-lookup <service>…` (the first-build
 //! boundary's dialog probe, #1349), it looks each system service up and
 //! prints the kernel's answer (`orchestrator::boundary::lookup_main`). It
 //! never opens the database or reads stdin.
 //!
-//! Run as `octopush-mcp guard` (a Claude Code stage's `PreToolUse` hook in a
-//! mission that ships nothing), it reads one hook payload from stdin and
-//! prints a refusal or nothing (`ship_guard::guard_main`). It never opens the
-//! database.
+//! Run as `octopush-mcp guard` (the `PreToolUse` hook of a Claude Code stage
+//! in a mission that ships nothing; `guard --terminal` for Claude Code
+//! started through the shim), it reads one hook payload from stdin and
+//! prints a refusal or nothing (`ship_guard::guard_main`). `guard --started`
+//! is the shim's `SessionStart` hook, which says the guard is on. It never
+//! opens the database.
 //!
 //! The loop is deliberately synchronous: stdio MCP is one JSON object per line,
 //! and a single rusqlite connection is neither needed on multiple threads nor

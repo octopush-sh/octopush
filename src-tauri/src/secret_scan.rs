@@ -1479,6 +1479,11 @@ static URL_PASSWORD: LazyLock<Regex> =
 /// entropy or placeholder filter): it guards text shown on screen, such as a
 /// refused command in the journal, not a commit. Pure.
 pub fn redact_line(line: &str, known: &[KnownSecret]) -> String {
+    replace_spans(line, secret_spans(line, known))
+}
+
+/// Where in `line` [`redact_line`] finds a value, in no order.
+fn secret_spans(line: &str, known: &[KnownSecret]) -> Vec<(usize, usize)> {
     let mut spans: Vec<(usize, usize)> = Vec::new();
     for k in known.iter().filter(|k| !k.value.is_empty()) {
         spans.extend(line.match_indices(k.value.as_str()).map(|(at, v)| (at, at + v.len())));
@@ -1498,6 +1503,10 @@ pub fn redact_line(line: &str, known: &[KnownSecret]) -> String {
     for re in [&*GENERIC_ASSIGN, &*BEARER, &*URL_PASSWORD] {
         spans.extend(re.captures_iter(line).filter_map(|c| c.get(1)).map(|m| (m.start(), m.end())));
     }
+    spans
+}
+
+fn replace_spans(line: &str, mut spans: Vec<(usize, usize)>) -> String {
     if spans.is_empty() {
         return line.to_string();
     }
@@ -1516,6 +1525,79 @@ pub fn redact_line(line: &str, known: &[KnownSecret]) -> String {
     }
     out.push_str(&line[at..]);
     out
+}
+
+/// A repeated value shorter than this may be an ordinary word elsewhere.
+const MIN_REPEATED_LEN: usize = 8;
+
+/// `text` with every secret a scan finds in it replaced by [`REDACTED`], so a
+/// scan of the result finds none (#1950): the value where it was found and
+/// wherever else it is written, a private key whole. A line the scan still
+/// stops at goes whole. A text without one comes back as it was.
+pub fn redact_text(text: &str, known: &[KnownSecret]) -> String {
+    let found = |lines: &[String]| -> Vec<(usize, String)> {
+        let block = TextBlock { label: "text".into(), text: lines.join("\n"), first_line: None, whole_file: false };
+        let hits = scan_hits(&text_files(vec![block]).files, known);
+        hits.into_iter().filter_map(|h| Some((h.finding.line? as usize - 1, h.finding.rule))).collect()
+    };
+    let mut lines: Vec<String> = text.split('\n').map(String::from).collect();
+    let (mut values, mut keys) = (Vec::new(), Vec::new());
+    let hits = found(&lines);
+    for (at, rule) in &hits {
+        if rule == "private-key" {
+            if !keys.iter().any(|k: &std::ops::RangeInclusive<usize>| k.contains(at)) {
+                keys.push(*at..=key_end(&lines, *at));
+            }
+            continue;
+        }
+        // An AWS secret is beside its key id, up to five lines away.
+        let around = if rule == "aws-access-key" { at.saturating_sub(5)..=(at + 5).min(lines.len() - 1) } else { *at..=*at };
+        for i in around {
+            let line = &lines[i];
+            let mut spans = if i == *at { secret_spans(line, known) } else { Vec::new() };
+            if rule == "aws-access-key" {
+                let aws = [&*AWS_SECRET_NAMED, &*AWS_SECRET_BARE];
+                spans.extend(aws.iter().flat_map(|re| re.captures_iter(line)).filter_map(|c| c.get(1)).map(|m| (m.start(), m.end())));
+            }
+            values.extend(spans.iter().map(|&(start, end)| line[start..end].trim_matches(['"', '\'']).to_string()));
+            lines[i] = replace_spans(line, spans);
+        }
+    }
+    // The last first, so the lines before it keep their places.
+    for key in keys.into_iter().rev() {
+        let (first, last) = (&lines[*key.start()], &lines[*key.end()]);
+        let before = first.find("-----BEGIN").map_or("", |i| &first[..i]);
+        let after = last.rfind("-----END").and_then(|i| last[i..].splitn(3, "-----").nth(2)).unwrap_or("");
+        let line = format!("{before}{REDACTED}{after}");
+        lines.splice(key, [line]);
+    }
+    values.retain(|v| v.len() >= MIN_REPEATED_LEN);
+    values.sort_unstable_by_key(|v| std::cmp::Reverse(v.len()));
+    // Nothing is left by now, unless a rule of the scan is one `secret_spans`
+    // doesn't know.
+    let mut lines: Vec<String> = values.iter().fold(lines.join("\n"), |t, v| t.replace(v.as_str(), REDACTED)).split('\n').map(String::from).collect();
+    loop {
+        let left = found(&lines);
+        if left.is_empty() {
+            return lines.join("\n");
+        }
+        for (at, _) in left {
+            lines[at] = REDACTED.to_string();
+        }
+    }
+}
+
+/// The last line of the private key whose header is on line `at`: its END, or,
+/// for a key cut short, the last line that reads as key material.
+fn key_end(lines: &[String], at: usize) -> usize {
+    let body = |l: &String| !l.trim().is_empty() && !l.trim().contains(' ') && l.trim().bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b));
+    let header = |l: &String| l.trim_start().starts_with("Proc-Type:") || l.trim_start().starts_with("DEK-Info:");
+    if lines[at].contains("-----END") {
+        return at;
+    }
+    let rest = &lines[at + 1..];
+    let ends = rest.iter().take_while(|l| !PEM_HEADER.is_match(l)).position(|l| l.contains("-----END"));
+    at + ends.map_or_else(|| rest.iter().take_while(|l| body(l) || header(l)).count(), |n| n + 1)
 }
 
 /// Where the guard's rules find a credential in `files`: every hit, a value

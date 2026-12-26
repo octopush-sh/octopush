@@ -540,25 +540,11 @@ pub fn auto_resumed(entries: &[String]) -> bool {
     })
 }
 
-/// How many files the project at `path` holds (`.gitignore` respected,
-/// `.git` left out), counted up to `cap`: `None` past it.
+/// How many files the project at `path` holds (its own `.gitignore`
+/// respected, `.git` left out), counted up to `cap`: `None` past it.
 pub fn project_files(path: &Path, cap: usize) -> Option<usize> {
-    let mut n = 0;
-    let walker = ignore::WalkBuilder::new(path).hidden(false).git_global(false).require_git(false).build();
-    for entry in walker.flatten() {
-        if !entry.file_type().is_some_and(|t| t.is_file()) {
-            continue;
-        }
-        let rel = entry.path().strip_prefix(path).unwrap_or(entry.path());
-        if rel.components().any(|c| c.as_os_str() == ".git") {
-            continue;
-        }
-        n += 1;
-        if n > cap {
-            return None;
-        }
-    }
-    Some(n)
+    let files = crate::project_contents::walk(path).build().flatten().filter(|e| e.file_type().is_some_and(|t| t.is_file()));
+    Some(files.take(cap + 1).count()).filter(|n| *n <= cap)
 }
 
 // ─── A first-build stage's tools ──────────────────────────────────────────

@@ -2156,6 +2156,29 @@ fn stream_json_argv_flags_are_all_known_to_the_cli() {
 /// accepts — the recordings themselves were made with them (see the README).
 const CLI_HIDDEN_FLAGS: &[&str] = &["--max-turns"];
 
+/// The flags the ship-nothing `claude` shim takes for ones with no value, and
+/// with one (#1792), so that it knows which word is the command or the
+/// prompt: the help shows none for the first, and one for the second.
+#[test]
+fn the_shims_flags_take_the_values_it_counts() {
+    let rec = recordings().pop().expect("a recording");
+    let fx = rec.label("cli-help.txt");
+    let help = rec.text("cli-help.txt");
+    let names = |flag: &str| {
+        let named = |l: &&str| l.split([' ', ',']).any(|w| w == flag);
+        let line = help.lines().filter_map(|l| l.strip_prefix("  ").filter(|l| l.starts_with('-'))).find(named);
+        let line = line.unwrap_or_else(|| panic!("[{fx}] no `{flag}`"));
+        line.split("  ").next().unwrap_or(line).to_string()
+    };
+    for flag in crate::ship_guard::PLAIN_FLAGS {
+        assert!(!names(flag).contains(['<', '[']), "[{fx}] `{flag}` takes a value: {}", names(flag));
+    }
+    for flag in crate::ship_guard::VALUE_FLAGS {
+        let shown = names(flag);
+        assert!(shown.matches('<').count() == 1 && !shown.contains("...") && !shown.contains('['), "[{fx}] `{flag}` doesn't take one value: {shown}");
+    }
+}
+
 /// Every `-x` / `--xyz` in `argv` (up to a bare `--`) appears in the help
 /// text as a flag token, or is a known hidden flag.
 fn flags_documented(fixture: &str, help: &str, argv: &[String], hidden: &[&str]) -> Result<(), String> {

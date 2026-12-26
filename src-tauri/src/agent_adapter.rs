@@ -548,7 +548,7 @@ pub fn model_floor_note(models: &[String], installed: Option<&str>) -> Option<Cl
 }
 
 /// How long `claude --version` may take before the version counts as unknown.
-const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The installed Claude Code CLI's version against the tested floor — drives
 /// the Settings row and the run preflight warning. Never blocks a run.
@@ -1944,7 +1944,7 @@ fn write_settings(path: &Path, value: &serde_json::Value) -> std::io::Result<()>
 
 /// Run `cmd` to completion and return its stdout, or `None` when it can't
 /// start, exits non-zero, or outlives `timeout` (then it is killed).
-fn run_bounded(mut cmd: Command, timeout: Duration) -> Option<String> {
+pub(crate) fn run_bounded(mut cmd: Command, timeout: Duration) -> Option<String> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
