@@ -6,12 +6,65 @@ import {
   isCodexSignedOut,
   isDeferredToolUnavailable,
   isGatewayKeyRefused,
+  isModelRuleRefused,
+  isOpusRetentionRefused,
   isRepoHooksOn,
   isSignInExpired,
   isSkillPromptFailed,
+  isSonnetThinkingRefused,
   thrashFiles,
 } from "./stageHalt";
 import { isTransientHalt } from "./runStatus";
+
+describe("a stage refused by the rule of the model its alias moved to (#1855)", () => {
+  // `cli_runner::apply_model_rule_refused`: its line, the marker, the CLI's error.
+  const opus =
+    "Claude Opus 5.6 requires 30-day data retention, and the API refused this stage with a 400: set ANTHROPIC_DEFAULT_OPUS_MODEL to claude-opus-5-5, or pin the stage to claude-opus-5-5, then run it again.\n(halt: opus_retention_required)\nAPI Error: 400 invalid_request_error\n— stderr —\nrequest timed out";
+  const sonnet =
+    "Sonnet 5.6 refuses thinking set to disabled or between_tools, and the API refused this stage with a 400: remove the thinking override from CLAUDE_CODE_EXTRA_BODY, or pin the stage to claude-sonnet-5-5, then run it again.\n(halt: sonnet_thinking_refused)\nAPI Error: 400 invalid_request_error\n— stderr —\noverloaded";
+
+  it("names Opus 5.6's retention rule and both fixes", () => {
+    expect(isOpusRetentionRefused(opus)).toBe(true);
+    expect(isSonnetThinkingRefused(opus)).toBe(false);
+    const c = haltCause(opus, 25);
+    expect(c.title).toBe("Claude Opus 5.6 requires 30-day data retention");
+    expect(c.remedy).toContain("A retry or a stronger model meets the same rule");
+    expect(c.remedy).toContain("Set ANTHROPIC_DEFAULT_OPUS_MODEL to claude-opus-5-5");
+    expect(c.remedy).toContain("pin this stage to claude-opus-5-5");
+    expect(c.preferRerun).toBe(true);
+  });
+
+  it("names Sonnet 5.6's thinking rule and both fixes", () => {
+    expect(isSonnetThinkingRefused(sonnet)).toBe(true);
+    expect(isOpusRetentionRefused(sonnet)).toBe(false);
+    const c = haltCause(sonnet, 25);
+    expect(c.title).toBe("Sonnet 5.6 refuses this thinking setting");
+    expect(c.remedy).toContain("Remove the thinking override from CLAUDE_CODE_EXTRA_BODY");
+    expect(c.remedy).toContain("pin this stage to claude-sonnet-5-5");
+    expect(c.preferRerun).toBe(true);
+  });
+
+  it("is never a transient wait, and the words alone are not the halt", () => {
+    expect(isTransientHalt(opus)).toBe(false);
+    expect(isTransientHalt(sonnet)).toBe(false);
+    expect(isModelRuleRefused("API Error: 400 data retention required")).toBe(false);
+    expect(isModelRuleRefused(null)).toBe(false);
+    expect(haltCause("API Error: 400 data retention required", 25).title).toBe("API Error: 400 data retention required");
+  });
+
+  it("gives way to the repo hooks stop, which comes before any request (#1822)", () => {
+    for (const rule of [opus, sonnet]) {
+      const both = `This mission ships nothing now. Approve them, then re-run the stage.\n(halt: repo_hooks_on)\n${rule}`;
+      expect(isRepoHooksOn(both) && isModelRuleRefused(both)).toBe(true);
+      expect(haltCause(both, 25)).toEqual({
+        title: "This mission ships nothing now",
+        remedy: "Nothing ran. Approve them, then re-run the stage.",
+        preferRerun: true,
+      });
+      expect(isTransientHalt(both)).toBe(false);
+    }
+  });
+});
 
 describe("a skill or command that can't build its prompt (#1669)", () => {
   const failed =

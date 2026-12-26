@@ -340,6 +340,15 @@ function ReadinessRow({
           {check.gatewayNotice}
         </p>
       )}
+      {check.thinkingNotice && (
+        <p
+          data-tour={check.id === "claude" ? tourId("settings-readiness-sonnet-thinking") : undefined}
+          data-testid="readiness-thinking-notice"
+          className="octo-fade-in octo-selectable mt-1.5 pl-[26px] text-[12px] leading-[1.5] text-octo-warning"
+        >
+          {check.thinkingNotice}
+        </p>
+      )}
     </li>
   );
 }
