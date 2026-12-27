@@ -52,6 +52,7 @@ pub mod instruction_memory;
 pub mod pty_client;
 pub mod pty_daemon;
 mod pty_manager;
+pub mod push_check;
 pub mod repo_hooks;
 pub mod review_rubric;
 mod session;
