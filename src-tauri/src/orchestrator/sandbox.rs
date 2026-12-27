@@ -1061,7 +1061,8 @@ pub(crate) fn codex_home_dir(base: &Path, scope: &str, write_roots: &[String], t
 /// out: it, the ASCII letters on either side of it (a composed character or
 /// a ligature can take them in) and the character before it (a mark's
 /// base) match any run of characters but `/`, so the regex denies the whole
-/// family of names. Pure.
+/// family of names. So does a longer run of ligatures' letters than
+/// [`STRETCH_MAX`]. Pure.
 fn ci_regex(s: &str) -> String {
     let folded: Vec<char> = crate::name_fold::fold(s).chars().collect();
     let mut family = vec![false; folded.len()];
@@ -1095,8 +1096,13 @@ fn ci_regex(s: &str) -> String {
     out
 }
 
+/// How many letters that ligatures can join, one after another, are spelled
+/// out ([`spelled`]). No word has as many; more, such as twenty `f`s, match any
+/// run of characters but `/`, so that no name takes much room.
+const STRETCH_MAX: usize = 16;
+
 /// [`ci_regex`] of the ASCII `s`: cut into the shortest stretches no
-/// ligature crosses, each written as the alternation of its spellings.
+/// ligature crosses, each spelled out ([`spelled`]) up to [`STRETCH_MAX`].
 fn ascii_ci_regex(s: &str) -> String {
     let folded = crate::name_fold::fold(s);
     let longest = |i: usize| crate::name_fold::forms_at(&folded[i..]).iter().map(|(n, _)| *n).max().unwrap_or(1);
@@ -1108,31 +1114,41 @@ fn ascii_ci_regex(s: &str) -> String {
             end = end.max(i + longest(i));
             i += 1;
         }
-        match spellings(&folded[start..end]).as_slice() {
-            [one] => out.push_str(one),
-            many => out.push_str(&format!("({})", many.join("|"))),
+        match end - start > STRETCH_MAX {
+            true => out.push_str("[^/]+"),
+            false => out.push_str(&spelled(&folded[start..end])),
         }
         start = end;
     }
     out
 }
 
-/// Every spelling of the folded ASCII `stretch` as regexes, one per way to
-/// cut it into the characters `name_fold::forms_at` gives.
-fn spellings(stretch: &str) -> Vec<String> {
-    if stretch.is_empty() {
-        return vec![String::new()];
+/// Every spelling of the folded ASCII `stretch`, as one regex. Each has either
+/// a break or a ligature in the middle, so it is the two halves, or that
+/// ligature and what is on either side of it, spelled the same way: a stretch
+/// twice as long takes some four times the room, where a list of its spellings
+/// more than doubles with every two letters. Pure.
+fn spelled(stretch: &str) -> String {
+    let any_of = |forms: &[char]| match forms {
+        [one] => regex_escape(&one.to_string()),
+        _ if forms.iter().all(char::is_ascii_alphabetic) => format!("[{}]", forms.iter().collect::<String>()),
+        _ => format!("({})", forms.iter().map(|c| regex_escape(&c.to_string())).collect::<Vec<_>>().join("|")),
+    };
+    let forms_at = crate::name_fold::forms_at;
+    let middle = stretch.len() / 2;
+    if middle == 0 {
+        return forms_at(stretch).iter().map(|(_, forms)| any_of(forms)).collect();
     }
-    let mut v = Vec::new();
-    for (n, forms) in crate::name_fold::forms_at(stretch) {
-        let head = match forms.as_slice() {
-            [one] => regex_escape(&one.to_string()),
-            _ if forms.iter().all(char::is_ascii_alphabetic) => format!("[{}]", forms.iter().collect::<String>()),
-            _ => format!("({})", forms.iter().map(|c| regex_escape(&c.to_string())).collect::<Vec<_>>().join("|")),
-        };
-        v.extend(spellings(&stretch[n..]).into_iter().map(|tail| format!("{head}{tail}")));
+    let mut ways = vec![format!("{}{}", spelled(&stretch[..middle]), spelled(&stretch[middle..]))];
+    for at in 0..middle {
+        for (long, forms) in forms_at(&stretch[at..]).iter().filter(|(long, _)| at + long > middle) {
+            ways.push(format!("{}{}{}", spelled(&stretch[..at]), any_of(forms), spelled(&stretch[at + long..])));
+        }
     }
-    v
+    match ways.as_slice() {
+        [one] => one.clone(),
+        many => format!("({})", many.join("|")),
+    }
 }
 
 /// The deny regexes for the Codex home `base` (as given): every file of
@@ -8434,6 +8450,57 @@ mod tests {
         assert!(!ci_matches("offline", "o\u{FB00}\u{FB02}ine"));
         assert_eq!(ci_regex("st"), "((S|s|\u{17F})[Tt]|(\u{FB05}|\u{FB06}))");
         assert_eq!(ci_regex(".env"), "\\.[Ee][Nn][Vv]");
+    }
+
+    #[test]
+    fn a_long_run_of_ligatures_letters_is_matched_in_little_room() {
+        use crate::name_fold::{fold, forms_at};
+        let regex = |name: &str| regex::Regex::new(&format!("^{}$", ci_regex(name))).unwrap();
+        // Every name of up to four of these, against what the volume takes for
+        // one name.
+        let chars = ['f', 'F', '\u{FB00}', 'i', '\u{FB01}', '\u{FB03}', '\u{FB04}', 's', '\u{17F}', '\u{DF}', 't', '\u{FB06}'];
+        let mut names = vec![String::new()];
+        for from in [0, 1, 1 + 12, 1 + 12 + 144] {
+            names.extend(names[from..].iter().flat_map(|n| chars.iter().map(move |c| format!("{n}{c}"))).collect::<Vec<_>>());
+        }
+        let names: Vec<(String, String)> = names.into_iter().map(|n| (fold(&n), n)).collect();
+        assert_eq!(names.len(), 1 + 12 + 144 + 1728 + 20736);
+        for run in ["f", "ff", "fff", "ffff", "ffi", "ffl", "fffi", "ffffi", "ffifi", "ffiffl", "ss", "sss", "ssss", "st", "sst", "ssst", "stst", "fist"] {
+            let re = regex(run);
+            for (folded, name) in &names {
+                assert_eq!(re.is_match(name), folded == run, "{name} for {run}");
+            }
+        }
+        // Long runs, each in many of its spellings.
+        let spell = |run: &str, mut seed: u64| {
+            let (mut at, mut out) = (0, String::new());
+            while at < run.len() {
+                let ways: Vec<(usize, char)> = forms_at(&run[at..]).into_iter().flat_map(|(n, cs)| cs.into_iter().map(move |c| (n, c))).collect();
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                let (n, c) = ways[(seed >> 33) as usize % ways.len()];
+                out.push(c);
+                at += n;
+            }
+            out
+        };
+        for long in [8, 15, 16, 17, 20, 40, 200] {
+            let of = |letter: &str, end: &str| format!("{}{end}", letter.repeat(long - end.len()));
+            for run in [of("f", ""), of("f", "i"), of("f", "l"), of("s", ""), of("s", "t")] {
+                let name = format!("a-{run}.sh");
+                let re = regex(&name);
+                let mut spelled: Vec<String> = (0..200).map(|seed| format!("A-{}.SH", spell(&run, seed))).collect();
+                spelled.extend([name.clone(), name.to_uppercase(), name.replace("ff", "\u{FB00}"), name.replace("ss", "\u{DF}")]);
+                for spelled in &spelled {
+                    assert_eq!(fold(spelled), name);
+                    assert!(re.is_match(spelled), "{spelled} for {name}");
+                }
+                for other in [format!("a-{}.sh", &run[1..]), format!("a-{}{run}.sh", &run[..1])] {
+                    assert_eq!(re.is_match(&other), long > STRETCH_MAX, "{other} for {name}");
+                }
+                assert!(!re.is_match(&format!("a-{run}/x.sh")) && !re.is_match(&format!("b-{run}.sh")));
+                assert!(ci_regex(&run).len() <= 80 * long.min(STRETCH_MAX), "{run}: {}", ci_regex(&run).len());
+            }
+        }
     }
 
     #[test]
