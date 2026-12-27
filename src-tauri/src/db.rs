@@ -2175,17 +2175,48 @@ impl Db {
     /// they were made.
     pub fn workspace_folders(&self) -> AppResult<Vec<WorkspaceFolder>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, worktree_path, status = 'archived' FROM workspaces WHERE worktree_path IS NOT NULL AND worktree_path != ''
-             ORDER BY created_at, rowid",
+            "SELECT id, project_id, worktree_path, status = 'archived' FROM workspaces
+             WHERE worktree_path IS NOT NULL AND worktree_path != '' ORDER BY created_at, rowid",
         )?;
-        let rows = stmt.query_map([], |r| Ok(WorkspaceFolder { id: r.get(0)?, worktree: r.get(1)?, archived: r.get(2)? }))?;
+        let rows = stmt.query_map([], row_to_workspace_folder)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// [`Self::workspace_folders`], each with whether its mission ships nothing:
+    /// a live workspace's active one; for an archived one the missions it had
+    /// last, its row once for each (archiving a workspace archives its missions
+    /// with it). Read in one query, so a workspace archived meanwhile is one or
+    /// the other, never a live one without its mission. A mission whose posture
+    /// can't be read counts as one that ships nothing.
+    pub fn workspace_folders_held(&self) -> AppResult<Vec<(WorkspaceFolder, bool)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT w.id, w.project_id, w.worktree_path, w.status = 'archived', m.id IS NOT NULL, m.intent, m.git_isolation
+             FROM workspaces w LEFT JOIN missions m ON m.workspace_id = w.id AND CASE
+                 WHEN w.status != 'archived' THEN m.id = (
+                     SELECT id FROM missions WHERE workspace_id = w.id AND status = 'active' ORDER BY created_at ASC LIMIT 1)
+                 WHEN EXISTS(SELECT 1 FROM missions WHERE workspace_id = w.id AND status = 'active') THEN m.status = 'active'
+                 ELSE m.archived_at IS (SELECT MAX(archived_at) FROM missions WHERE workspace_id = w.id) END
+             WHERE w.worktree_path IS NOT NULL AND w.worktree_path != '' ORDER BY w.created_at, w.rowid",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let posture = r.get::<_, String>(5).and_then(|intent| Ok((intent, r.get::<_, String>(6)?)));
+            let ships_nothing = r.get(4)? && posture.map_or(true, |(intent, isolation)| crate::mission::ships_nothing(&intent, &isolation));
+            Ok((row_to_workspace_folder(r)?, ships_nothing))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Every project and its folder, closed ones too: `(id, path)`.
+    pub fn project_folders(&self) -> AppResult<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare("SELECT id, path FROM projects ORDER BY created_at, rowid")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     /// A workspace whose worktree is `path`, as `(id, project_id)`: any row's,
     /// an archived one's too, so only for what belongs to one as well (its
     /// spend). What asks which workspace a folder is now uses
-    /// `workspace::workspaces_at`.
+    /// `same_folder::Here`.
     pub fn workspace_by_path(&self, path: &str) -> AppResult<Option<(String, String)>> {
         self.conn
             .query_row(
@@ -2195,14 +2226,6 @@ impl Db {
             )
             .optional()
             .map_err(Into::into)
-    }
-
-    /// The live workspaces (not archived) whose worktree is `path`, by id: a
-    /// folder can carry an archived one's row beside its own.
-    pub fn live_workspaces_at(&self, path: &str) -> AppResult<Vec<String>> {
-        let mut stmt = self.conn.prepare("SELECT id FROM workspaces WHERE worktree_path = ?1 AND status != 'archived'")?;
-        let rows = stmt.query_map(params![path], |r| r.get(0))?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     /// The first port of workspace `id`'s block (#1219), allocating the lowest
@@ -4526,21 +4549,6 @@ impl Db {
             .map_err(Into::into)
     }
 
-    /// The missions a workspace has, or had when it was last on any: its
-    /// active ones, else those archived last (archiving a workspace archives
-    /// its missions with it).
-    pub fn last_missions_for_workspace(&self, workspace_id: &str) -> AppResult<Vec<MissionRow>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, workspace_id, project_id, intent, title, status, linked_issue_key, git_isolation, exec_isolation, payload, created_at, updated_at, archived_at
-             FROM missions m WHERE workspace_id = ?1 AND CASE
-                 WHEN EXISTS(SELECT 1 FROM missions WHERE workspace_id = ?1 AND status = 'active') THEN status = 'active'
-                 ELSE archived_at IS (SELECT MAX(archived_at) FROM missions WHERE workspace_id = ?1) END
-             ORDER BY created_at ASC",
-        )?;
-        let rows = stmt.query_map(params![workspace_id], row_to_mission)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-    }
-
     /// The `git_isolation` of an active mission on this workspace that DIFFERS
     /// from `git_isolation`, if any. Keeps one checkout to a single isolation
     /// mode — the invariant the `active_mission_for_workspace`-based confinement
@@ -5369,21 +5377,6 @@ impl Db {
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-    }
-
-    /// The project a worktree belongs to: a workspace's, or a project opened
-    /// at that path.
-    pub fn project_id_for_worktree(&self, path: &str) -> AppResult<Option<String>> {
-        let id: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT project_id FROM workspaces WHERE worktree_path = ?1
-                 UNION ALL SELECT id FROM projects WHERE path = ?1 LIMIT 1",
-                params![path],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(id)
     }
 
     /// The entry hash the user approved for a project's MCP server (#1245).
@@ -11134,8 +11127,13 @@ pub struct StageCommits {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkspaceFolder {
     pub id: String,
+    pub project_id: String,
     pub worktree: String,
     pub archived: bool,
+}
+
+fn row_to_workspace_folder(r: &rusqlite::Row) -> rusqlite::Result<WorkspaceFolder> {
+    Ok(WorkspaceFolder { id: r.get(0)?, project_id: r.get(1)?, worktree: r.get(2)?, archived: r.get(3)? })
 }
 
 #[derive(serde::Serialize, Clone, Debug)]

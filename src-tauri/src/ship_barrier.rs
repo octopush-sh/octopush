@@ -305,7 +305,7 @@ pub(crate) fn helper() -> Result<PathBuf, String> {
 /// barrier can't be set up: the terminal doesn't start.
 pub fn terminal_env_for(db: &parking_lot::Mutex<crate::db::Db>, workspace_id: &str) -> Result<HashMap<String, String>, String> {
     Ok(match barrier_for(db, workspace_id)? {
-        Some(barrier) => barrier.terminal_env(&std::env::var("PATH").unwrap_or_default()),
+        Some(barrier) => env_behind(&barrier),
         None => HashMap::new(),
     })
 }
@@ -323,52 +323,90 @@ pub(crate) fn barrier_for(db: &parking_lot::Mutex<crate::db::Db>, workspace_id: 
     if !crate::permissions::mission_ships_nothing(&mission) {
         return Ok(None);
     }
-    let worktree = worktree.ok_or_else(|| "the workspace has no worktree".to_string())?;
+    let worktree = worktree.ok_or_else(|| NO_WORKTREE.to_string())?;
     Barrier::for_workspace(Path::new(&worktree)).map(Some)
 }
 
-/// The worktree to hold what the app starts in the folder `root` to, when a
-/// mission there ships nothing; `None` when none does, or `root` is no
-/// workspace's worktree (#2080).
+/// What the app starts in a folder is held to: a workspace whose mission ships
+/// nothing.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Held {
+    pub worktree: PathBuf,
+    /// Archived, as every workspace of the folder is then: nobody sees it.
+    pub archived: bool,
+}
+
+/// What to hold what the app starts in the folder `root` to, when a mission
+/// there ships nothing; `None` when none does, or `root` is no workspace's
+/// worktree (#2080). `Err` when the database can't say.
 ///
 /// The caller has a folder and no workspace's id, and what it starts acts on
 /// the folder, so where the answer isn't clear it is the one that holds:
 /// - every live workspace of the folder counts, however each writes it
-///   (`workspace::workspaces_at`), and one whose mission ships nothing is
-///   enough; an archived one beside a live one doesn't count;
+///   (`same_folder::Here`), and one whose mission ships nothing is enough; an
+///   archived one beside a live one doesn't count;
 /// - with archived ones alone (archived while something still runs there), the
-///   missions each had last decide;
-/// - what can't be read counts as a mission that ships nothing.
-fn held_worktree(db: &parking_lot::Mutex<crate::db::Db>, root: &str) -> Option<PathBuf> {
-    let Ok(rows) = crate::workspace::workspaces_at(db, root) else { return Some(PathBuf::from(root)) };
-    let live = rows.iter().any(|row| !row.archived);
-    let db = db.lock();
-    let ships_nothing = |id: &str| match db.last_missions_for_workspace(id) {
-        Ok(missions) => missions.iter().any(|m| crate::mission::ships_nothing(&m.intent, &m.git_isolation)),
-        Err(_) => true,
-    };
-    let held = rows.iter().filter(|row| row.archived != live).find(|row| match row.archived {
-        true => ships_nothing(&row.id),
-        false => crate::permissions::mission_ships_nothing(&db.active_mission_for_workspace(&row.id)),
-    })?;
-    Some(PathBuf::from(&held.worktree))
+///   missions each had last decide.
+///
+/// The disk is asked only about the workspaces that can change the answer:
+/// none, where no mission ships nothing.
+fn held(db: &parking_lot::Mutex<crate::db::Db>, root: &str) -> crate::error::AppResult<Option<Held>> {
+    held_by(crate::same_folder::Here::new(root), db)
 }
 
-/// Whether what the app starts in the folder `root` is held to a mission that
-/// ships nothing ([`held_worktree`]).
-pub fn ships_nothing_at(db: &parking_lot::Mutex<crate::db::Db>, root: &str) -> bool {
-    held_worktree(db, root).is_some()
+/// [`held`] for the folder `here`.
+pub(crate) fn held_by(mut here: crate::same_folder::Here, db: &parking_lot::Mutex<crate::db::Db>) -> crate::error::AppResult<Option<Held>> {
+    let rows = db.lock().workspace_folders_held()?;
+    let mut first = |archived: bool, ships_nothing: bool| {
+        let rows = rows.iter().filter(|(row, held)| row.archived == archived && *held == ships_nothing);
+        here.first(rows.map(|(row, _)| (row.worktree.as_str(), Held { worktree: PathBuf::from(&row.worktree), archived })))
+    };
+    if let Some(live) = first(false, true) {
+        return Ok(Some(live));
+    }
+    if !rows.iter().any(|(row, held)| row.archived && *held) || first(false, false).is_some() {
+        return Ok(None);
+    }
+    Ok(first(true, true))
+}
+
+/// [`held`], where what can't be read counts as a mission that ships nothing.
+fn held_or_unread(db: &parking_lot::Mutex<crate::db::Db>, root: &str) -> Option<Held> {
+    held(db, root).unwrap_or_else(|_| Some(Held { worktree: PathBuf::from(root), archived: false }))
+}
+
+/// Whether the mission of a live workspace whose worktree is the folder `path`
+/// ships nothing, or can't be read.
+pub fn live_mission_ships_nothing_at(db: &parking_lot::Mutex<crate::db::Db>, path: &str) -> bool {
+    let Ok(rows) = db.lock().workspace_folders_held() else { return true };
+    let live = rows.iter().filter(|(row, held)| !row.archived && *held);
+    crate::same_folder::Here::new(path).first(live.map(|(row, _)| (row.worktree.as_str(), ()))).is_some()
 }
 
 /// The barrier Review's own git actions run behind in `root` (#1853):
 /// Commit, Amend, Continue, Abort, Fetch, Pull, switching branch and
 /// cherry-pick, which otherwise run in the user's login shell. The one of the
-/// worktree `root` is held to ([`held_worktree`]); `None` for any other
-/// folder, as for its terminals. `Err` when the barrier can't be set up: the
-/// action doesn't run ([`git_refusal`]).
+/// worktree `root` is held to ([`held`]); `None` for any other folder, as for
+/// its terminals. `Err` when the barrier can't be set up: the action doesn't
+/// run ([`git_refusal`]).
 pub fn review_git_barrier(db: &parking_lot::Mutex<crate::db::Db>, root: &str) -> Result<Option<Barrier>, String> {
-    held_worktree(db, root).map(|worktree| Barrier::for_workspace(&worktree)).transpose()
+    held_or_unread(db, root).map(|held| barrier_of(&held)).transpose()
 }
+
+/// The barrier of what a folder is held to. Why it couldn't be set up names an
+/// archived workspace, which the person can't see.
+fn barrier_of(held: &Held) -> Result<Barrier, String> {
+    Barrier::for_workspace(&held.worktree).map_err(|why| archived_too(held, why))
+}
+
+/// `why` something was refused in a folder that is held, and that its workspace
+/// is archived when it is.
+pub(crate) fn archived_too(held: &Held, why: String) -> String {
+    if held.archived { format!("{why}. {ARCHIVED}") } else { why }
+}
+
+/// What a refusal adds in a folder whose workspaces are all archived.
+const ARCHIVED: &str = "This folder's workspace is archived: restore it, or open a new one here";
 
 /// Why one of Review's git actions didn't run in a ship-nothing workspace.
 pub fn git_refusal(why: &str) -> String {
@@ -376,13 +414,45 @@ pub fn git_refusal(why: &str) -> String {
 }
 
 /// [`terminal_env_for`] for a Run session opened on `root`: the barrier of the
-/// worktree it is held to ([`held_worktree`]); nothing for any other folder.
+/// worktree it is held to ([`held`]); nothing for any other folder.
 pub fn terminal_env_for_root(db: &parking_lot::Mutex<crate::db::Db>, root: &str) -> Result<HashMap<String, String>, String> {
-    Ok(match review_git_barrier(db, root)? {
-        Some(barrier) => barrier.terminal_env(&std::env::var("PATH").unwrap_or_default()),
-        None => HashMap::new(),
-    })
+    Ok(review_git_barrier(db, root)?.map(|barrier| env_behind(&barrier)).unwrap_or_default())
 }
+
+fn env_behind(barrier: &Barrier) -> HashMap<String, String> {
+    barrier.terminal_env(&std::env::var("PATH").unwrap_or_default())
+}
+
+/// What the sweep (`commands::restart_unheld_terminals`) holds a Run session
+/// open on `root` to: its barrier's environment, or why that couldn't be set
+/// up. `None` leaves the session as it is: no mission there ships nothing, or
+/// the database can't say this time. Nothing new starts here, so what can't be
+/// read is no reason to stop what runs; the next round asks again.
+pub fn sweep_env_at(db: &parking_lot::Mutex<crate::db::Db>, root: &str) -> Option<Result<HashMap<String, String>, String>> {
+    let held = read_this_time(held(db, root))??;
+    Some(barrier_of(&held).map(|barrier| env_behind(&barrier)))
+}
+
+/// [`sweep_env_at`] for a terminal of workspace `workspace_id`.
+pub fn sweep_env_for(db: &parking_lot::Mutex<crate::db::Db>, workspace_id: &str) -> Option<Result<HashMap<String, String>, String>> {
+    let (mission, workspace) = {
+        let db = db.lock();
+        (db.active_mission_for_workspace(workspace_id), db.get_workspace(workspace_id))
+    };
+    let mission = Ok(read_this_time(mission)?);
+    let worktree = read_this_time(workspace)?.and_then(|w| w.worktree_path);
+    if !crate::permissions::mission_ships_nothing(&mission) {
+        return None;
+    }
+    let barrier = worktree.ok_or_else(|| NO_WORKTREE.to_string()).and_then(|w| Barrier::for_workspace(Path::new(&w)));
+    Some(barrier.map(|barrier| env_behind(&barrier)))
+}
+
+fn read_this_time<T>(read: crate::error::AppResult<T>) -> Option<T> {
+    read.inspect_err(|e| tracing::warn!(error = %e, "the database can't say what a terminal's mission is; it is left as it is")).ok()
+}
+
+const NO_WORKTREE: &str = "the workspace has no worktree";
 
 /// Why a terminal of a ship-nothing workspace didn't start.
 pub fn terminal_refusal(why: &str) -> String {
@@ -395,12 +465,19 @@ pub fn terminal_refusal(why: &str) -> String {
 /// this line, so a Rust change that drifts fails there.
 pub const PUBLISH_REFUSAL: &str = "This mission ships nothing, so Octopush doesn't push or open pull requests from it.";
 
+/// The same in a folder whose only workspace is archived: "this mission" would
+/// name one the person can't see.
+pub const ARCHIVED_PUBLISH_REFUSAL: &str = "This folder's workspace is archived and its mission ships nothing, so Octopush doesn't push or open pull requests from it. Restore the workspace, or open a new one here.";
+
 /// Refuse a push or a pull request the app itself would start from `root`
 /// (#1592) when a mission there ships nothing ([`PUBLISH_REFUSAL`],
-/// [`ships_nothing_at`]); a folder that is no workspace's worktree is let
-/// through, as its terminals are.
+/// [`ARCHIVED_PUBLISH_REFUSAL`]) or can't be read; a folder that is no
+/// workspace's worktree is let through, as its terminals are.
 pub fn refuse_publish(db: &parking_lot::Mutex<crate::db::Db>, root: &str) -> Result<(), String> {
-    if ships_nothing_at(db, root) { Err(PUBLISH_REFUSAL.to_string()) } else { Ok(()) }
+    match held_or_unread(db, root) {
+        Some(held) => Err(if held.archived { ARCHIVED_PUBLISH_REFUSAL } else { PUBLISH_REFUSAL }.to_string()),
+        None => Ok(()),
+    }
 }
 
 /// What Review's test drawer runs its command with on top of the app's own
