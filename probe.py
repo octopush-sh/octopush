@@ -64,86 +64,132 @@ def q(s):
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def profile(regexes, ops=("file-write*", "file-link"), one_rule=True):
-    p = "(version 1)\n(allow default)\n(deny file-write*)\n(deny file-link)\n"
+PIECE = 1000
+
+
+def pieces(s, most=PIECE):
+    """The string s, joined from pieces the reader takes when it is long."""
+    out, cur, n = [], "", 0
+    for c in s:
+        b = len(q(c).encode()) - 2
+        if n + b > most:
+            out.append(cur)
+            cur, n = "", 0
+        cur += c
+        n += b
+    out.append(cur)
+    return q(out[0]) if len(out) == 1 else "(string-append %s)" % " ".join(q(x) for x in out)
+
+
+def profile(rules, head=""):
+    p = "(version 1)\n" + head + "(allow default)\n(deny file-write*)\n(deny file-link)\n"
     p += "(allow file-write*\n  (subpath \"/dev\")\n  (subpath %s)\n)\n(allow file-link\n  (subpath %s)\n)\n" % (q(W), q(W))
-    for op in ops:
-        if one_rule:
-            p += "(deny %s\n%s)\n" % (op, "".join("  (regex %s)\n" % q(r) for r in regexes))
-        else:
-            p += "".join("(deny %s (regex %s))\n" % (op, q(r)) for r in regexes)
+    for op in ("file-write*", "file-link"):
+        p += "(deny %s\n%s)\n" % (op, "".join("  %s\n" % r for r in rules))
     return p
 
 
-def write(prof, path):
-    r = subprocess.run(["/usr/bin/sandbox-exec", "-p", prof, "/bin/bash", "-c", 'echo x > "$0"', path], capture_output=True)
+def run(prof, script, *args):
+    t = time.time()
+    r = subprocess.run(["/usr/bin/sandbox-exec", "-p", prof, "/bin/bash", "-c", script, *args], capture_output=True)
     code = r.returncode
     how = "ok" if code == 0 else ("signal %d" % -code if code < 0 else "exit %d" % code)
-    return how, " ".join(r.stderr.decode("utf-8", "replace").split())[:230]
+    return how, r.stdout.decode("utf-8", "replace").strip(), " ".join(r.stderr.decode("utf-8", "replace").split())[:160], time.time() - t
 
 
-def probe(label, regexes, refused, allowed=None, **kw):
-    prof = profile(regexes, **kw)
-    t = time.time()
-    a, ea = write(prof, allowed or W + "/free.txt")
-    b, eb = write(prof, refused)
-    good = a == "ok" and b == "exit 1" and "not permitted" in eb
-    longest = max(len(r.encode()) for r in regexes)
-    print("%-4s %-46s regexes %4d longest %6d profile %7d | allowed: %s %s | refused: %s %s | %.2fs"
-          % ("GOOD" if good else "BAD", label, len(regexes), longest, len(prof.encode()), a, "" if a == "ok" else ea, b, "" if good else eb, time.time() - t), flush=True)
-    return good
+def takes(rule):
+    how, _, err, _ = run(profile([rule]), "true")
+    return how == "ok", how + " " + err
+
+
+def longest(make, lo=100, hi=5000):
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        lo, hi = (mid, hi) if takes(make(mid))[0] else (lo, mid)
+    return lo
 
 
 print(subprocess.run(["sw_vers"], capture_output=True, text=True).stdout.replace("\n", " "), "ARG_MAX", os.sysconf("SC_ARG_MAX"), "path length", len(P))
 E, C = esc(P), ci_path(P)
 D = ci_path("/System/Volumes/Data")
 
-print("\n# each form by itself")
-probe("plain", ["^%s/a(/|$)" % E], P + "/a")
-probe("letter case", ["^%s/[Aa](/|$)" % C], P + "/a")
-probe("optional start", ["^(%s)?%s/a(/|$)" % (esc("/System/Volumes/Data"), E)], P + "/a")
-probe("optional start, any case", ["^(%s)?%s/a(/|$)" % (D, C)], P + "/a")
-probe("a group of one, slash inside", ["^%s(/a)(/|$)" % E], P + "/a")
-probe("a group of two, slash inside", ["^%s(/b|/a)(/|$)" % E], P + "/a")
-probe("a group of two, slash outside", ["^%s/(b|a)(/|$)" % E], P + "/a")
-probe("a group of two, ends there", ["^%s(/b|/a)$" % E], P + "/a")
-probe("groups in a group", ["^%s(/((S|s)[Tt]|(x|y))z|/a)(/|$)" % E], P + "/a")
-probe("letters past ASCII", ["^%s(/((S|s|\u017f)[Tt]|(\ufb05|\ufb06))z|/a)(/|$)" % E], P + "/a")
-probe("letters past ASCII, matched", ["^%s/r\u00e9(/|$)" % E], P + "/r\u00e9")
-probe("escaped dot", ["^%s(/b\\.c|/a\\.d)(/|$)" % E], P + "/a.d")
-probe("any run", ["^%s/[^/]+\\.d(/|$)" % E], P + "/a.d")
-probe("a group with plus", ["^%s/(f|F|\ufb00)+(/|$)" % E], P + "/ffff")
 
-print("\n# the names the real rule holds")
-NAMES = "skills agents commands plugins hooks rules output-styles workflows agent-memory themes ide jobs daemon local mods dev-mods settings.json settings.local.json claude.md agents.md keybindings.json remote-settings.json mcp.json .config.json policy-limits.json".split()
-for label, f, at in (("as written", esc, E), ("any case", ci, C)):
-    for n in (1, 2, 3, 4, 6, 8, 12, 16, 20, 25):
-        some = sorted(NAMES)[:n]
-        probe("%d names in one, %s" % (n, label), ["^%s(%s)(/|$)" % (at, "|".join("/" + f(x) for x in some))], P + "/" + some[-1])
-probe("one regex a name, any case", ["^%s/%s(/|$)" % (C, ci(x)) for x in NAMES], P + "/" + NAMES[-1])
+print("\n# the longest string the reader takes, by what is in it")
+for label, make in (
+    ("regex, letters", lambda n: "(regex %s)" % q("^/" + "a" * (n - 2))),
+    ("regex, two bytes a character (count in characters)", lambda n: "(regex %s)" % q("^/" + "\u00e9" * (n - 2))),
+    ("regex, escaped backslashes (count once read)", lambda n: "(regex %s)" % q("^/" + "\\." * ((n - 2) // 2))),
+    ("subpath, letters", lambda n: "(subpath %s)" % q("/" + "a" * (n - 1))),
+    ("literal, letters", lambda n: "(literal %s)" % q("/" + "a" * (n - 1))),
+):
+    n = longest(make)
+    print("%-52s takes %d, not %d: %s" % (label, n, n + 1, takes(make(n + 1))[1]), flush=True)
 
-print("\n# growing: names of 14 characters in one regex")
-for label, f, at in (("as written", esc, E), ("any case", ci, C)):
-    for size in (512, 1024, 2048, 4096, 8192, 16384):
-        some, n = [], 0
-        while sum(len(x.encode()) + 1 for x in some) < size:
-            some.append("/" + f("script-%04d.md" % n))
-            n += 1
-        probe("%d bytes, %d names, %s" % (size, n, label), ["^%s(%s)(/|$)" % (at, "|".join(some))], P + "/script-%04d.md" % (n - 1))
+NAMES = ["script-%04d.sh" % n if n % 10 != 5 else "revisi\u00f3n-%04d.sh" % n for n in range(3000)]
 
-print("\n# growing: how many regexes")
-for n in (1, 10, 40, 100, 300, 1000):
-    probe("%d regexes in one rule" % n, ["^%s/%s(/|$)" % (C, ci("script-%04d.md" % i)) for i in range(n)], P + "/script-%04d.md" % (n - 1))
-for n in (300, 1000):
-    probe("%d regexes, a rule each" % n, ["^%s/%s(/|$)" % (C, ci("script-%04d.md" % i)) for i in range(n)], P + "/script-%04d.md" % (n - 1), one_rule=False)
-for n in (10, 40):
-    for size in (1024, 4096):
-        regexes, k = [], 0
-        for _ in range(n):
-            some = []
-            while sum(len(x.encode()) + 1 for x in some) < size:
-                some.append("/" + ci("script-%04d.md" % k))
-                k += 1
-            regexes.append("^%s(%s)(/|$)" % (C, "|".join(some)))
-        probe("%d regexes of %d bytes" % (n, size), regexes, P + "/script-%04d.md" % (k - 1))
+
+def name_ci(n):
+    return "".join(ci(x) if x.isascii() else "(\u00f3|\u00d3|o\u0301|O\u0301)" for x in re.split("(\u00f3)", n))
+
+
+def rules_for(names, size, start, head=""):
+    out, some, n = [], [], 0
+    for x in names:
+        x = "/" + name_ci(x)
+        b = len(x.encode()) + 1
+        if some and n + b > size:
+            out.append(some)
+            some, n = [], 0
+        some.append(x)
+        n += b
+    out.append(some)
+    return [start("(" + "|".join(s) + ")(/|$)") for s in out]
+
+
+def check(label, names, rules, head=""):
+    prof = profile(rules, head)
+    took = min(run(prof, "true")[3] for _ in range(3))
+    how, _, err, _ = run(prof, "true")
+    if how != "ok":
+        print("BAD  %-44s rules %4d profile %7d | %s %s" % (label, len(rules), len(prof.encode()), how, err), flush=True)
+        return
+    for n in names:
+        open(P + "/" + n, "w").write("own")
+    # Each of them refused, by its name and in capitals; and each with one more letter taken.
+    script = 'cd "$1"; shift; for n in "$@"; do if (echo x > "$n") 2>/dev/null; then echo "wrote $n"; fi; if ! (echo x > "z$n") 2>/dev/null; then echo "closed z$n"; fi; done'
+    wrong = []
+    for k in range(0, len(names), 500):
+        _, out, err, _ = run(prof, "" + script, "bash", P, *names[k:k + 500])
+        wrong += out.splitlines()
+    print("%-4s %-44s rules %4d profile %7d | start %.2fs | wrong %d %s" % ("BAD" if wrong else "GOOD", label, len(rules), len(prof.encode()), took, len(wrong), wrong[:3]), flush=True)
+    shutil.rmtree(P)
+    os.makedirs(P)
+
+
+def whole(t):
+    return "(regex %s)" % pieces("^" + C + t)
+
+
+print("\n# one long regex, joined from pieces")
+for size in (1024, 2048, 4096, 8192, 16384, 32768):
+    names, n = [], 0
+    while n < size:
+        names.append(NAMES[len(names)])
+        n += len(name_ci(names[-1]).encode()) + 2
+    check("%d bytes, %d names" % (size, len(names)), names, rules_for(names, 10 ** 9, whole))
+
+print("\n# all of them, by the size of each regex")
+for total in (300, 1000, 3000):
+    for size in (600, 2048, 4096, 8192, 16384):
+        if total == 3000 and size in (600, 16384):
+            continue
+        check("%d names, %d bytes each" % (total, size), NAMES[:total], rules_for(NAMES[:total], size, whole))
+
+print("\n# the way there written once")
+head = '(define here %s)\n' % pieces("^" + C)
+for total, size in ((1000, 900), (1000, 4096), (3000, 900), (3000, 4096)):
+    def start(t):
+        p = pieces(t)
+        return "(regex (string-append here %s))" % (p if p.startswith('"') else p[len("(string-append "):-1])
+    check("%d names, %d bytes each" % (total, size), NAMES[:total], rules_for(NAMES[:total], size, start), head)
 shutil.rmtree(H)
