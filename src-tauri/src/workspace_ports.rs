@@ -4,8 +4,8 @@
 //! A block is [`BLOCK_SIZE`] ports from a fixed range ([`RANGE_START`] up to
 //! [`RANGE_END`], below macOS's ephemeral ports). It is allocated the first
 //! time a workspace needs one (a Run terminal, the Talk shell, the header
-//! showing it) and stored in `workspaces.port_base`. A block whose base
-//! can't be bound on `127.0.0.1` right now is skipped. Allocations are unique
+//! showing it) and stored in `workspaces.port_base`. A block with a port
+//! in use right now ([`port_is_free`]) is skipped. Allocations are unique
 //! across every workspace row: archiving keeps the block, deleting the row
 //! frees it for the next workspace.
 //!
@@ -112,24 +112,37 @@ pub fn prompt_section(ports: Option<PortBlock>) -> String {
     )
 }
 
-/// Whether `port` can be bound on `127.0.0.1` right now (nothing listens on it).
-pub fn base_is_free(port: u16) -> bool {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+/// A stage's ports (#1989): its own part of the workspace's block, as the
+/// `at`th of `of` stages at work side by side ([`PortBlock::share`]; its
+/// variables and prompt), and the whole block, which Claude Code's own
+/// sandbox may reach so it can still reach a server another stage or a Run
+/// terminal serves there. Pure.
+pub fn stage_ports(block: Option<PortBlock>, at: usize, of: usize) -> (Option<PortBlock>, Option<PortBlock>) {
+    (block.map(|b| b.share(at, of)), block)
 }
 
-/// The lowest base in the range that no workspace holds and `is_free` accepts.
-/// `None` when the range is used up.
+/// Whether `port` is free right now: it can be bound on `127.0.0.1` and
+/// nothing answers on it, IPv4 or IPv6 (a server on every address, such as
+/// a container's published port, may not stop the bind).
+pub fn port_is_free(port: u16) -> bool {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() && !crate::run_recipe::preview::answers(port)
+}
+
+/// The lowest base in the range that no workspace holds and whose every port
+/// `is_free` accepts (#1989): a deleted workspace's server still listening
+/// on one of them keeps its block from being handed out. `None` when the
+/// range is used up.
 pub fn pick_base(taken: &HashSet<u16>, is_free: impl Fn(u16) -> bool) -> Option<u16> {
     (RANGE_START..RANGE_END)
         .step_by(BLOCK_SIZE as usize)
-        .find(|b| !taken.contains(b) && is_free(*b))
+        .find(|b| !taken.contains(b) && (*b..*b + BLOCK_SIZE).all(&is_free))
 }
 
 /// The block of workspace `workspace_id`, allocated now if it has none. `None`
 /// when the workspace doesn't exist, the range is used up or the database
 /// can't be read; spawning goes on without the variables then.
 pub fn ensure(db: &Db, workspace_id: &str) -> Option<PortBlock> {
-    match db.ensure_workspace_port_base(workspace_id, base_is_free) {
+    match db.ensure_workspace_port_base(workspace_id, port_is_free) {
         Ok(base) => base.map(PortBlock::new),
         Err(e) => {
             tracing::warn!(workspace = %workspace_id, error = %e, "workspace ports unavailable");
@@ -442,6 +455,30 @@ mod tests {
     }
 
     #[test]
+    fn a_block_with_any_port_in_use_is_skipped() {
+        // A deleted workspace's server still on its block's last port (#1989).
+        let busy = RANGE_START + BLOCK_SIZE - 1;
+        assert_eq!(pick_base(&HashSet::new(), |p| p != busy), Some(RANGE_START + BLOCK_SIZE));
+        let middle = RANGE_START + BLOCK_SIZE + 4;
+        assert_eq!(pick_base(&HashSet::new(), |p| p != busy && p != middle), Some(RANGE_START + 2 * BLOCK_SIZE));
+        // Every port of the block is asked about, and none past it.
+        let asked = Mutex::new(Vec::new());
+        pick_base(&HashSet::new(), |p| {
+            asked.lock().push(p);
+            true
+        });
+        assert_eq!(*asked.lock(), (RANGE_START..RANGE_START + BLOCK_SIZE).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_stage_beside_others_keeps_the_whole_block_for_the_sandbox() {
+        let block = PortBlock::new(40020);
+        assert_eq!(stage_ports(Some(block), 1, 2), (Some(PortBlock { base: 40025, count: 5 }), Some(block)));
+        assert_eq!(stage_ports(Some(block), 0, 1), (Some(block), Some(block)));
+        assert_eq!(stage_ports(None, 1, 2), (None, None));
+    }
+
+    #[test]
     fn a_used_up_range_gives_none() {
         assert_eq!(pick_base(&HashSet::new(), |_| false), None);
         let all: HashSet<u16> = (RANGE_START..RANGE_END).step_by(BLOCK_SIZE as usize).collect();
@@ -458,7 +495,16 @@ mod tests {
     fn a_listening_port_is_not_free() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        assert!(!base_is_free(port));
+        assert!(!port_is_free(port));
+        drop(listener);
+    }
+
+    #[test]
+    fn a_port_served_on_every_address_is_not_free() {
+        // A container's published port listens on all addresses, not 127.0.0.1 alone.
+        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(!port_is_free(port));
         drop(listener);
     }
 

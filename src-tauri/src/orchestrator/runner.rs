@@ -84,8 +84,16 @@ pub struct StageContext {
     /// DB when the stage starts; the block is stored, so a resumed stage gets
     /// the same one. A CLI stage's process and an API stage's `run_command`
     /// get `OCTOPUSH_PORT`, `OCTOPUSH_PORT_COUNT` and `CONDUCTOR_PORT`, and
-    /// the stage's prompt names the range. `None` runs without them.
+    /// the stage's prompt names the range. `None` runs without them. A stage
+    /// at work beside others gets only its part of the block here
+    /// (`PortBlock::share`, #1944).
     pub ports: Option<crate::workspace_ports::PortBlock>,
+    /// The workspace's whole block, even for a stage that gets only part of
+    /// it in [`Self::ports`]: the ports a Claude CLI stage under Claude Code's
+    /// own sandbox may reach (`cli_runner::open_workspace_ports`, #1989), so it
+    /// reaches a server on `$OCTOPUSH_PORT` that a Run terminal or another
+    /// stage serves. Still no other workspace's.
+    pub workspace_ports: Option<crate::workspace_ports::PortBlock>,
 }
 
 /// An API stage's MCP servers, resolved in the app process: the registry
