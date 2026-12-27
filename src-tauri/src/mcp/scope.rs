@@ -106,6 +106,20 @@ impl McpRegistry {
         (out, missing)
     }
 
+    /// Whether every tool of each server in `only` is known to be marked
+    /// read-only (#1956): each runs on its config in `pinned` and every tool
+    /// it listed carries `readOnlyHint: true`. Spawns nothing, so a server
+    /// not started yet, or started on another config, counts as writing.
+    pub fn known_read_only(&self, pinned: &HashMap<String, McpServerConfig>, only: &[String]) -> bool {
+        let conns = self.conns.lock();
+        only.iter().all(|name| {
+            pinned
+                .get(name)
+                .and_then(|cfg| conns.get(name.as_str()).filter(|e| &e.cfg == cfg))
+                .is_some_and(|e| e.tools.iter().all(|t| t.read_only))
+        })
+    }
+
     /// Every server it may start for `worktree` (Settings ∪ approved project), sorted, with
     /// what this session knows about it. Reads the registry only: it spawns
     /// nothing, and takes one registry lock at a time and never a

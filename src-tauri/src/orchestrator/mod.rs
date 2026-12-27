@@ -350,7 +350,9 @@ impl<'o> Drop for ActiveGuard<'o> {
 
 /// True when a stage CANNOT mutate the worktree — the bar for running it
 /// concurrently with a writer. API: the tool allowlist grants no
-/// write/edit/run. CLI: only a CODEX worktree review counts — codex's
+/// write/edit/run, and `mcp_reads` says every MCP tool it may call is marked
+/// read-only (true with no servers; an MCP tool may write files, #1956). CLI:
+/// only a CODEX worktree review counts — codex's
 /// `--sandbox read-only` is kernel-enforced; a Claude CLI review keeps
 /// Bash (reviewers run builds/tests), and a Bash that can `git stash` or
 /// `npm install` into the shared checkout is a writer for scheduling
@@ -362,10 +364,11 @@ pub fn stage_read_only(
     agent_model: &str,
     tools: Option<&[String]>,
     role: Option<&roles::RoleDef>,
+    mcp_reads: bool,
 ) -> bool {
     use crate::orchestrator::cli_runner::{dialect_for_model, CliDialect};
     match AgentSubstrate::from_db(substrate) {
-        Some(AgentSubstrate::Api) => tools
+        Some(AgentSubstrate::Api) => mcp_reads && tools
             .map(|t| {
                 !t.iter()
                     .any(|x| matches!(x.as_str(), "write_file" | "edit_file" | "run_command"))
@@ -1426,7 +1429,7 @@ impl Orchestrator {
         self.archive_and_reset_stage(run_id, &fresh, None, feedback.as_deref(), false)?;
         self.db.lock().set_run_stage_escalated(&fresh.id, true)?;
         self.recompute_run_cost(run_id)?;
-        // Narrate it in the stage journal (persisted + live), like `record_halt`.
+        // Narrate it in the stage journal, stored once and shown live (#1956).
         // Name the model only when the swap is the real change; an effort-only
         // bump reads as "higher effort".
         let target = fresh
@@ -1434,17 +1437,7 @@ impl Orchestrator {
             .clone()
             .filter(|m| m != &fresh.agent_model)
             .unwrap_or_else(|| "higher effort".to_string());
-        let entry = serde_json::json!({
-            "kind": "notice",
-            "text": format!("↑ Escalating to {target} after a failed attempt"),
-        });
-        if let Err(e) = self.db.lock().append_stage_log(run_id, &fresh.id, &entry.to_string()) {
-            tracing::warn!(stage_id = %fresh.id, "escalation journal write failed: {e}");
-        }
-        self.events.emit(
-            crate::orchestrator::live::RUN_LOG_EVENT,
-            serde_json::json!({ "runId": run_id, "stageId": fresh.id, "entry": entry }),
-        );
+        self.journal_notice(run_id, &fresh.id, &format!("↑ Escalating to {target} after a failed attempt"));
         Ok(true)
     }
 
@@ -1678,7 +1671,8 @@ impl Orchestrator {
         // Other stages writing beside this one, when it can write too
         // (#1944): only a marked stage's batch has them. The note goes with
         // a session that is resumed too: it may have run alone before.
-        let sharing = match self.stage_is_read_only(stage) {
+        let runs_as_reader = self.stage_is_read_only(stage);
+        let sharing = match runs_as_reader {
             true => Vec::new(),
             false => parallel::beside(&stage.co_writers),
         };
@@ -1884,7 +1878,11 @@ impl Orchestrator {
                             pinned: Arc::new(self.db.lock().get_stage_mcp_pinned(&stage.id)?),
                             // A mission that ships nothing offers only read-only
                             // MCP tools too (#1275), as Talk calls only those.
-                            read_only: stage_read_only || git_isolation == "readonly" || ships_nothing,
+                            // So does a stage that runs as a reader because its
+                            // servers' tools were all marked read-only (#1956):
+                            // a server that lists a writing tool since can't
+                            // write beside a writer.
+                            read_only: stage_read_only || git_isolation == "readonly" || ships_nothing || runs_as_reader,
                         }),
                         None => None,
                     },
@@ -3095,7 +3093,7 @@ impl Orchestrator {
 
     /// [`parallel::read_only`] for a run stage.
     fn stage_is_read_only(&self, s: &crate::db::RunStageRow) -> bool {
-        parallel::read_only(&self.db.lock(), s)
+        parallel::read_only(&self.db.lock(), s, self.mcp.as_deref())
     }
 
     /// How `s` may share the worktree with other stages, and whether it is a
