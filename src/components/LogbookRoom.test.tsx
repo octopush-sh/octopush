@@ -267,6 +267,53 @@ describe("LogbookRoom", () => {
     expect(cell.className).not.toContain("brass");
   });
 
+  describe("archived missions (#2017)", () => {
+    const mission = (over: Record<string, unknown>) =>
+      ({
+        missionId: "m1", title: "Refund webhooks", intent: "build", status: "active",
+        hoursSecs: 3600, costUsd: 2, savingsUsd: 0, runsCount: 1, messagesCount: 2, perSurface: [], ...over,
+      }) as never;
+
+    it("lists them with a quiet mark and counts them in the header's totals", async () => {
+      setPlan(["logbook.reports"]);
+      logbookSummaryMock.mockResolvedValue([
+        mission({}),
+        mission({ missionId: "m2", title: "Ledger export", status: "archived", hoursSecs: 1800, costUsd: 5 }),
+      ]);
+      render(<LogbookRoom open onClose={vi.fn()} project={null} />);
+      expect(await screen.findByTitle("Total spend")).toHaveTextContent("spent $7.00");
+      expect(screen.getByTitle("Total worked time")).toHaveTextContent("1h 30m");
+      // Sorted by spend: the archived mission ($5) heads the list.
+      const [, shipped, open] = screen.getAllByRole("row");
+      expect(within(shipped).getByText("Ledger export")).toBeInTheDocument();
+      const mark = within(shipped).getByRole("img", { name: "Archived" });
+      expect(mark).toHaveClass("text-octo-mute");
+      expect(mark).toHaveAttribute("data-tour", "logbook-archived");
+      expect(mark.className).not.toMatch(/brass|rouge|verdigris/);
+      expect(within(open).queryByRole("img", { name: "Archived" })).not.toBeInTheDocument();
+    });
+
+    it("keeps the totals of a Logbook with no archived mission as they were", async () => {
+      setPlan(["logbook.reports"]);
+      logbookSummaryMock.mockResolvedValue([mission({}), mission({ missionId: "m2", title: "Docs", costUsd: 1, hoursSecs: 600 })]);
+      render(<LogbookRoom open onClose={vi.fn()} project={null} />);
+      expect(await screen.findByTitle("Total spend")).toHaveTextContent("spent $3.00");
+      expect(screen.getByTitle("Total worked time")).toHaveTextContent("1h 10m");
+      expect(screen.queryByRole("img", { name: "Archived" })).not.toBeInTheDocument();
+    });
+
+    it("asks again for the period chosen, which decides the archived missions listed", async () => {
+      setPlan(["logbook.reports"]);
+      render(<LogbookRoom open onClose={vi.fn()} project={{ id: "p1", name: "atlas" } as ProjectInfo} />);
+      await waitFor(() => expect(logbookSummaryMock).toHaveBeenCalledTimes(1));
+      fireEvent.click(screen.getByRole("button", { name: "7 days" }));
+      await waitFor(() => expect(logbookSummaryMock).toHaveBeenCalledTimes(2));
+      const [scope, scopeId, from, to] = logbookSummaryMock.mock.lastCall!;
+      expect([scope, scopeId]).toEqual(["project", "p1"]);
+      expect(Date.parse(to) - Date.parse(from)).toBe(7 * 86_400_000);
+    });
+  });
+
   it("fits an option label by its mono character count", () => {
     expect(optionLabelFits("x".repeat(19))).toBe(true);
     expect(optionLabelFits("x".repeat(20))).toBe(false);
@@ -299,7 +346,9 @@ describe("LogbookRoom", () => {
       expect(within(section).getByTestId("production-cost")).toHaveTextContent("$1.006 of 6 missions");
       // Only archived missions: the metrics, never "Nothing logged yet." under them.
       expect(screen.queryByText("Nothing logged yet.")).not.toBeInTheDocument();
-      expect(screen.getByText("No open missions to list.")).toBeInTheDocument();
+      expect(screen.getByText("No mission logged work in this period.")).toBeInTheDocument();
+      // The list and the metrics agree now: no note setting them apart (#2017).
+      expect(section).not.toHaveTextContent(/list below/);
       expect(section.querySelector(".font-serif")).toBeNull();
       expect(section.innerHTML).not.toMatch(/(text|bg)-octo-(brass|rouge|verdigris)/);
     });

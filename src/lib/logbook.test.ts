@@ -102,4 +102,14 @@ describe("logbookToMarkdown", () => {
     });
     expect(md).toContain("| a \\| b |");
   });
+
+  it("counts an archived mission in the totals and marks its row (#2017)", () => {
+    const md = logbookToMarkdown(
+      [row({ title: "Open", costUsd: 1.0 }), row({ title: "Shipped", status: "archived", costUsd: 2.0, hoursSecs: 60 })],
+      { scopeLabel: "s", periodLabel: "p" },
+    );
+    expect(md).toContain("**Total:** 1m worked · $3.00 spent · saved $0.00 across 2 missions");
+    expect(md).toContain("| Shipped (archived) | build | 1m | $2.00 |");
+    expect(md).toContain("| Open | build |");
+  });
 });

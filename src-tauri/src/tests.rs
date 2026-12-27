@@ -22043,6 +22043,67 @@ mod mission_tests {
     }
 
     #[test]
+    fn logbook_summary_counts_archived_missions_that_logged_work_in_the_period() {
+        // #2017: archiving is what a shipped mission gets, so the Logbook counts
+        // it. An archived mission with nothing in the period isn't listed; an
+        // open one always is, as before.
+        let db = test_db();
+        db.insert_project("p1", "P", "/tmp/p1").unwrap();
+        let mission = |ws: &str| {
+            let path = format!("/tmp/wt-{ws}");
+            db.insert_workspace(ws, "p1", ws, "", &format!("b-{ws}"), Some(&path), "", None).unwrap();
+            let w = db.get_workspace(ws).unwrap().unwrap();
+            crate::mission::ensure_for_workspace(&db, &w, "build", "worktree").unwrap()
+        };
+        let (open, idle, shipped, quiet) = (mission("w1"), mission("w2"), mission("w3"), mission("w4"));
+        db.insert_work_span_for_test(&open.id, "w1", "p1", "talk", "2026-07-17T10:00:00+00:00", "2026-07-17T10:10:00+00:00");
+        // Overlapping surfaces of the shipped mission: their union, 30 min.
+        db.insert_work_span_for_test(&shipped.id, "w3", "p1", "talk", "2026-07-18T10:00:00+00:00", "2026-07-18T10:20:00+00:00");
+        db.insert_work_span_for_test(&shipped.id, "w3", "p1", "terminal", "2026-07-18T10:10:00+00:00", "2026-07-18T10:30:00+00:00");
+        db.record_token_spend(
+            &crate::token_engine::TokenEvent {
+                id: None,
+                session_id: "w3".into(),
+                timestamp: "2026-07-18T10:05:00+00:00".into(),
+                input_tokens: 100,
+                output_tokens: 50,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                model: "claude-opus-4-8".into(),
+                cost_usd: 0.25,
+            },
+            "talk",
+        )
+        .unwrap();
+        // The quiet mission's work is all before the period.
+        db.insert_work_span_for_test(&quiet.id, "w4", "p1", "talk", "2026-06-01T10:00:00+00:00", "2026-06-01T11:00:00+00:00");
+        db.archive_mission(&shipped.id).unwrap();
+        db.archive_mission(&quiet.id).unwrap();
+
+        let from = "2026-07-01T00:00:00+00:00";
+        let to = "2026-08-01T00:00:00+00:00";
+        for (scope, id) in [("project", Some("p1")), ("global", None)] {
+            let rows = db.logbook_summary(scope, id, from, to).unwrap();
+            let mut listed: Vec<(&str, i64)> = rows.iter().map(|r| (r.mission_id.as_str(), r.hours_secs)).collect();
+            listed.sort();
+            let mut want = vec![(open.id.as_str(), 600), (idle.id.as_str(), 0), (shipped.id.as_str(), 1800)];
+            want.sort();
+            assert_eq!(listed, want, "{scope}: the open missions and the archived one that logged work");
+            let row = rows.iter().find(|r| r.mission_id == shipped.id).unwrap();
+            assert_eq!(row.status, "archived");
+            assert!((row.cost_usd - 0.25).abs() < 1e-9, "{scope}: its spend counts");
+            assert_eq!(row.per_surface.iter().map(|s| s.secs).sum::<i64>(), 2400);
+        }
+        // A mission's own scope still answers for it, archived or not.
+        let own = db.logbook_summary("mission", Some(&quiet.id), from, to).unwrap();
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0].hours_secs, 0);
+        // All time: the quiet mission's hour counts too.
+        let all = db.logbook_summary("project", Some("p1"), "2000-01-01T00:00:00+00:00", to).unwrap();
+        assert_eq!(all.iter().find(|r| r.mission_id == quiet.id).map(|r| r.hours_secs), Some(3600));
+    }
+
+    #[test]
     fn create_run_stamps_the_active_mission_so_direct_rolls_up() {
         // Regression (M2.1 review #1): a run must carry mission_id at birth, else
         // DIRECT spend / savings / run-count never roll up into the Logbook —

@@ -43,7 +43,6 @@ export function ProductionSummary({ metrics, error, crews, crew, onCrew, read, p
     <section aria-label="Production" data-tour={tourId("logbook-production")} className="octo-fade-in mt-5">
       <div className="flex min-h-[30px] flex-wrap items-center gap-x-3 gap-y-1">
         <h2 className="octo-label">Production</h2>
-        <span className="text-[12px] text-octo-mute">Archived missions count here; the list below leaves them out.</span>
         <span className="ml-auto flex items-center gap-2">
           {metrics && (
             <IconAction
