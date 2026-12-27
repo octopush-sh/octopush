@@ -88,6 +88,7 @@ pub mod project_template;
 pub mod issue_tracker;
 pub mod github;
 pub mod orchestrator;
+mod own_git;
 pub mod routines;
 pub mod git_lock;
 pub mod start_from;
