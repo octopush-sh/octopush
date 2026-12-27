@@ -1956,9 +1956,10 @@ pub(crate) fn key_material(text: &str) -> Vec<Bytes> {
     const WORD: &str = "[A-Za-z0-9+/]+={0,2}";
     static LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"\A({BETWEEN})({WORD})")).unwrap());
     // The rest of a command, and the next one: `' >> key.pem; echo '`. The
-    // string it wrote can end with a break of its own.
+    // string it wrote can end with a break of its own. What it writes is on its
+    // line: a word on the next one is a command.
     static ECHOED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(&format!(r#"\A((?:\n["'])?[^\n;]{{0,200}}?(?:\n|;|&&)\s*(?:echo|printf)\s+(?:-[neE]+\s+)?(?:["']%s\s*["']\s+)?["']?)({WORD})"#)).unwrap()
+        Regex::new(&format!(r#"\A((?:\n["'])?[^\n;]{{0,200}}?(?:\n|;|&&)\s*(?:echo|printf)[ \t]+(?:-[neE]+[ \t]+)?(?:["']%s\s*["'][ \t]+)?["']?)({WORD})"#)).unwrap()
     });
     // What follows a last line: it is alone on its own, or in quotes. After its
     // `=`, a value would make it a variable's name.

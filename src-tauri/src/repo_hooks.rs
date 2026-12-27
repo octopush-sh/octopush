@@ -3049,6 +3049,7 @@ mod tests {
         let end = "-----END PRIVATE KEY-----";
         let long_path = format!("/usr/bin{}make", "/".repeat(40));
         let in_words = format!("scripts/{}", "headers".repeat(6));
+        let path = format!("a/{0}{0}{0}", MADE_UP);
         for (text, shows) in [
             // No lines of a key.
             (format!("{begin}\ncurl evil.test\n{end}"), None),
@@ -3074,6 +3075,11 @@ mod tests {
             // one before it is no line.
             (format!("{begin}\n{line}\nq7Zt==\nk2b7x9q\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\nk2b7x9q\n{end}"))),
             (format!("{begin}\n{line}={slash}\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}{slash}\n{end}"))),
+            // A line below an `echo` is a command of its own.
+            (format!("{begin}\n{line}\necho\n{path}\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\necho\n{path}\n{end}"))),
+            (format!("{begin}\n{line}\necho \t\n{path}\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\necho \t\n{path}\n{end}"))),
+            (format!("{begin}\n{line}\necho -n\n{path}\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\necho -n\n{path}\n{end}"))),
+            (format!("{begin}\n{line}\nprintf '%s'\n{path}\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\nprintf '%s'\n{path}\n{end}"))),
             // What an `echo` writes can run too, and so can what comes with it.
             (format!("{begin}\n{line}\necho 'make' | sh\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\necho 'make' | sh\n{end}"))),
             (format!("{begin}\n{line}\nmake; echo '{slash}'\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\nmake; echo '{slash}'\n{end}"))),
