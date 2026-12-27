@@ -24,7 +24,7 @@
 //! into the system services that hold credentials or reach the network.
 
 use crate::error::{AppError, AppResult};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
@@ -32,11 +32,28 @@ use std::path::{Component, Path, PathBuf};
 /// PATH; it is a stable macOS system binary.
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
-/// Escape a path for an SBPL string literal (`"…"`). Backslash and quote are the
-/// only characters the SBPL string grammar requires escaping.
+/// How many bytes a profile writes in one string. macOS reads up to 1,023,
+/// counted once unescaped; one more is "Error reading string", and nothing is
+/// started (asked on macOS 15.8.3).
+const SBPL_STRING_MAX: usize = 1000;
+
+/// `s` as an SBPL string (`"…"`), joined from several when it is longer than
+/// macOS reads in one ([`SBPL_STRING_MAX`]). Backslash and quote are the only
+/// characters the SBPL string grammar requires escaping.
 fn sbpl_string(s: &str) -> String {
-    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
-    format!("\"{escaped}\"")
+    let quoted = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+    let mut parts = Vec::new();
+    let mut rest = s;
+    while rest.len() > SBPL_STRING_MAX {
+        let (part, more) = rest.split_at(rest.floor_char_boundary(SBPL_STRING_MAX));
+        parts.push(quoted(part));
+        rest = more;
+    }
+    parts.push(quoted(rest));
+    match parts.as_slice() {
+        [one] => one.clone(),
+        many => format!("(string-append {})", many.join(" ")),
+    }
 }
 
 /// The `~/.claude` subdirs a headless `claude -p` stage writes as it runs
@@ -377,8 +394,16 @@ const ARGS_MAX: usize = 1024 * 1024;
 /// environment the other half.
 const LINKS_MAX: usize = ARGS_MAX / 2 - 128 * 1024;
 
-/// How long the names in one regex of [`KeptPlaces::rules`] get. How much a
-/// seatbelt regex may hold isn't documented, so no regex takes them all.
+/// How big those rules may be once compiled ([`KeptPlaces::compiled`]). macOS
+/// puts the places of a whole profile together in one object of up to 65,535
+/// bytes, however many regexes and rules they are written in, and starts
+/// nothing with more ("data object length … exceeds maximum"; asked on macOS
+/// 15.8.3). The rest of a profile has 12 KB of it.
+const LINKS_COMPILED_MAX: usize = 65_535 - 12 * 1024;
+
+/// How long the names in one regex of [`KeptPlaces::rules`] get. A long regex
+/// takes macOS more time than several short ones: 300 names in one of 16 KB
+/// start in 0.2 s, in four of 4 KB in 0.06 s (what else it takes: [`spelled`]).
 const NAMES_MAX: usize = 4096;
 
 /// The places [`claude_links`] denies, each by its name at `/` and with
@@ -398,24 +423,59 @@ struct KeptPlaces {
 }
 
 impl KeptPlaces {
+    /// The names closed whole and those denied as paths that need a rule, by
+    /// the folder they are in and whether it is by the other name too: one in
+    /// a closed tree needs none of its own. Pure.
+    fn by_folder(&self) -> [BTreeMap<(&Path, bool), Vec<&Path>>; 2] {
+        let closed = |at: Option<&Path>, other: bool| {
+            at.is_some_and(|at| at.ancestors().any(|p| self.trees.get(p).is_some_and(|both| *both || !other)))
+        };
+        let mut out = [BTreeMap::new(), BTreeMap::new()];
+        let trees = self.trees.iter().filter(|(p, other)| !closed(p.parent(), **other)).map(|t| (0, t));
+        let paths = self.paths.iter().filter(|(p, other)| !closed(Some(p), **other)).map(|p| (1, p));
+        for (i, (place, other)) in trees.chain(paths) {
+            if let (Some(folder), Some(name)) = (place.parent(), place.file_name()) {
+                out[i].entry((folder, *other)).or_insert_with(Vec::new).push(Path::new(name));
+            }
+        }
+        out
+    }
+
+    /// How many bytes macOS makes of them at most ([`LINKS_COMPILED_MAX`]). It
+    /// folds names itself and keeps them in one tree, so each takes what its
+    /// folded name doesn't share with the one before it and 9 to 12 bytes more,
+    /// whatever spellings its regex lists; and again by the data volume's
+    /// name. Pure.
+    fn compiled(&self) -> usize {
+        let fold = |p: &Path| crate::name_fold::fold(&p.to_string_lossy());
+        let one = |long: usize| long + long / 16 + 12;
+        let mut all: usize = self.roots.iter().collect::<BTreeSet<_>>().into_iter().map(|r| one(fold(r).len())).sum();
+        for ((folder, other), names) in self.by_folder().into_iter().flatten() {
+            let mut names: Vec<String> = names.into_iter().map(fold).collect();
+            names.sort();
+            let mut some = one(fold(folder).len());
+            let mut before = "";
+            for name in &names {
+                let same = name.bytes().zip(before.bytes()).take_while(|(a, b)| a == b).count();
+                some += one(name.len() - same);
+                before = name;
+            }
+            all += if other { 2 * some + one(DATA_VOLUME.len()) } else { some };
+        }
+        all
+    }
+
     /// Their denies, kept short ([`LINKS_MAX`]): a place in a closed tree needs
     /// none of its own, and those left in one folder share a regex, which
     /// spells the way there once. Pure.
     fn rules(&self) -> WriteRules {
         let by = |other: bool| if other { format!("({})?", ci_path_regex(Path::new(DATA_VOLUME))) } else { String::new() };
-        let closed = |mut at: std::path::Ancestors, other: bool| at.any(|p| self.trees.get(p).is_some_and(|both| *both || !other));
-        let together = |places: Vec<(&PathBuf, &bool)>, end: &str| {
-            let mut folders: BTreeMap<(&Path, bool), Vec<String>> = BTreeMap::new();
-            for (place, other) in places {
-                if let (Some(folder), Some(name)) = (place.parent(), place.file_name()) {
-                    folders.entry((folder, *other)).or_default().push(ci_path_regex(Path::new(name)));
-                }
-            }
+        let together = |folders: BTreeMap<(&Path, bool), Vec<&Path>>, end: &str| {
             let mut out = Vec::new();
             for ((folder, other), names) in folders {
                 let mut some = String::new();
                 let whole = |some: &str| format!("^{}{}({some}){end}", by(other), ci_path_regex(folder));
-                for name in names {
+                for name in names.into_iter().map(ci_path_regex) {
                     if !some.is_empty() && some.len() + name.len() > NAMES_MAX {
                         out.push(whole(&some));
                         some.clear();
@@ -429,10 +489,7 @@ impl KeptPlaces {
             }
             out
         };
-        let mut trees: Vec<_> = self.trees.iter().collect();
-        trees.retain(|(p, other)| !p.parent().is_some_and(|up| closed(up.ancestors(), **other)));
-        let mut paths: Vec<_> = self.paths.iter().collect();
-        paths.retain(|(p, other)| !closed(p.ancestors(), **other));
+        let [trees, paths] = self.by_folder();
         let mut rules = WriteRules { deny_literals: self.roots.iter().map(|r| r.to_string_lossy().into_owned()).collect(), ..WriteRules::default() };
         rules.deny_regexes.extend(together(trees, "(/|$)"));
         rules.deny_regexes.extend(together(paths, "$"));
@@ -457,8 +514,8 @@ impl KeptPlaces {
 /// macOS doesn't show at `/` has no other. Nothing for the usual
 /// `~/.claude`, which no write root holds. `Err` is why no stage can work in
 /// one of `missions`: a config entry holds that whole workspace, or a config
-/// dir holds so much that its rules wouldn't fit ([`LINKS_MAX`]). Reads the
-/// filesystem.
+/// dir holds so much that its rules wouldn't fit ([`LINKS_MAX`],
+/// [`LINKS_COMPILED_MAX`]). Reads the filesystem.
 fn claude_links(dirs: &[(String, &str)], write_roots: &[String], missions: &[String]) -> Result<ClaudeLinks, String> {
     // Each by its name at `/`, with its real path and with whether it is
     // granted by the data volume's own.
@@ -520,7 +577,7 @@ fn claude_links(dirs: &[(String, &str)], write_roots: &[String], missions: &[Str
         }
     }
     let denies = kept.rules();
-    if render_write_rules(&denies).len() > LINKS_MAX {
+    if render_write_rules(&denies).len() > LINKS_MAX || kept.compiled() > LINKS_COMPILED_MAX {
         let (n, shown) = most;
         return Err(format!(
             "{shown} holds {n} files and folders at its top level, more than the sandbox can close one by one; \
@@ -1128,6 +1185,15 @@ fn ascii_ci_regex(s: &str) -> String {
 /// ligature and what is on either side of it, spelled the same way: a stretch
 /// twice as long takes some four times the room, where a list of its spellings
 /// more than doubles with every two letters. Pure.
+///
+/// What seatbelt's regexes take isn't documented, so a Mac was asked (macOS
+/// 15.8.3). It takes an alternation, groups in groups, `(…)?` right after `^`,
+/// `(…)+`, `[^/]+`, escaped characters and letters past ASCII, each for what it
+/// says; a regex of 32 KB; and a thousand regexes in one rule. What it doesn't
+/// take is a long string in the profile's text, whatever is in it
+/// ([`sbpl_string`] joins short ones), and too many places in the whole of it
+/// ([`LINKS_COMPILED_MAX`]). A regex without `+` or `*` counts there by the
+/// names it lists, folded, so another spelling of one adds nothing.
 fn spelled(stretch: &str) -> String {
     let any_of = |forms: &[char]| match forms {
         [one] => regex_escape(&one.to_string()),
@@ -4255,6 +4321,39 @@ mod tests {
         assert_eq!(sbpl_string("/a\\b"), "\"/a\\\\b\"");
     }
 
+    /// Every string of a profile's text, as macOS reads each.
+    fn sbpl_strings(text: &str) -> Vec<String> {
+        let (mut out, mut one, mut chars) = (Vec::new(), None::<String>, text.chars());
+        while let Some(c) = chars.next() {
+            match (&mut one, c) {
+                (None, '"') => one = Some(String::new()),
+                (None, _) => {}
+                (Some(_), '"') => out.extend(one.take()),
+                (Some(s), '\\') => s.extend(chars.next()),
+                (Some(s), c) => s.push(c),
+            }
+        }
+        assert!(one.is_none(), "a string that doesn't end");
+        out
+    }
+
+    #[test]
+    fn a_long_sbpl_string_is_joined_from_short_ones() {
+        assert_eq!(sbpl_string(&"a".repeat(SBPL_STRING_MAX)), format!("\"{}\"", "a".repeat(SBPL_STRING_MAX)));
+        assert_eq!(sbpl_string(&"a".repeat(SBPL_STRING_MAX + 1)), format!("(string-append \"{}\" \"a\")", "a".repeat(SBPL_STRING_MAX)));
+        // Never cut inside a character or its escape.
+        for of in ["\u{e9}", "\u{fb03}x", "\\.", "\"", "\\\"\u{f3}", "ab\\"] {
+            for long in [999, 1000, 1001, 1023, 1024, 5000] {
+                let s: String = of.chars().cycle().take(long).collect();
+                let written = sbpl_string(&s);
+                let parts = sbpl_strings(&written);
+                assert_eq!(parts.concat(), s);
+                assert!(parts.iter().all(|p| p.len() <= SBPL_STRING_MAX && !p.is_empty()), "{of}: {long}");
+                assert_eq!(written.starts_with("(string-append \""), s.len() > SBPL_STRING_MAX, "{of}: {long}");
+            }
+        }
+    }
+
     #[test]
     fn render_profile_confines_writes_but_allows_default() {
         let p = render_profile(&WriteRules {
@@ -5128,8 +5227,8 @@ mod tests {
     #[cfg(unix)]
     fn profile_denies(profile: &str, path: &str) -> bool {
         let denies = &profile[profile.find("(deny file-write*\n").unwrap()..profile.find("(deny file-link\n").unwrap()];
-        denies.lines().filter_map(|l| l.trim().strip_prefix('(')?.strip_suffix("\")")?.split_once(" \"")).any(|(kind, value)| {
-            let value = value.replace("\\\"", "\"").replace("\\\\", "\\");
+        denies.lines().filter_map(|l| l.strip_prefix("  (")?.split_once(' ')).any(|(kind, value)| {
+            let value = sbpl_strings(value).concat();
             match kind {
                 "literal" => path == value,
                 "subpath" => Path::new(path).starts_with(&value),
@@ -5405,6 +5504,7 @@ mod tests {
         let profile = |ws: &str| profile_and_refusals_for(home.to_str(), None, None, None, &[ws.to_string()], &[]).unwrap().0;
         let full = profile(&ws);
         assert!(full.len() < 256 * 1024, "{} KB", full.len() / 1024);
+        assert!(sbpl_strings(&full).iter().all(|s| s.len() <= SBPL_STRING_MAX), "macOS reads each");
         let dirs = claude_shown_dirs(home.to_str().unwrap(), None);
         let long = render_write_rules(&one_by_one(&dirs, std::slice::from_ref(&ws))).len();
         assert!(long > ARGS_MAX, "a rule for each place: {} KB", long / 1024);
@@ -5415,6 +5515,59 @@ mod tests {
         let shut = |rel: &str| profile_denies(&full, &format!("{ws}/configuraci\u{f3}n/m\u{e1}s/claude/{rel}"));
         assert!([0, 1, 499, 500, 998, 999].iter().all(|n| shut(&name(*n)) && shut(&format!("hooks/{}", name(*n)))));
         assert!(!shut("my-script-1000.sh") && !shut("projects/-ws/s.jsonl"));
+    }
+
+    /// `n` names of `long` of `letters`, always the same ones.
+    #[cfg(unix)]
+    fn names_of(letters: &str, long: usize, n: usize) -> Vec<String> {
+        let mut seed = 7u64;
+        let mut letter = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            char::from(letters.as_bytes()[(seed >> 33) as usize % letters.len()])
+        };
+        (0..n).map(|_| (0..long).map(|_| letter()).collect()).collect()
+    }
+
+    /// Names of 17 characters that share little, which take macOS more room
+    /// than others as long, and how many of them a config dir may hold.
+    #[cfg(unix)]
+    fn unlike_names(n: usize) -> Vec<String> {
+        names_of("abcdefghijklmnopqrstuvwxyz0123456789-_", 14, n).into_iter().map(|n| n + ".sh").collect()
+    }
+    #[cfg(unix)]
+    const UNLIKE_MAX: usize = 1750;
+
+    #[test]
+    #[cfg(unix)]
+    fn as_many_places_are_let_through_as_macos_takes_in_one_profile() {
+        let kept = |names: Vec<String>, other: bool| {
+            let folder = Path::new("/Users/u/dotfiles/claude");
+            KeptPlaces { trees: names.iter().map(|n| (folder.join(n), other)).collect(), ..KeptPlaces::default() }.compiled()
+        };
+        // What a Mac (macOS 15.8.3) made of names like these: never more than
+        // is counted, and not much less.
+        let letters = "abcdefghijlmnopqrtuvwxyz";
+        for (what, names, took) in [
+            ("unlike", unlike_names(2750), 69_209),
+            ("unlike", unlike_names(5000), 124_663),
+            ("alike", (0..5000).map(|n| format!("script-{n:04}.sh")).collect(), 67_757),
+            ("short", names_of(letters, 8, 100), 1_593),
+            ("long", names_of(letters, 34, 100), 4_180),
+            ("longer", names_of(letters, 68, 100), 7_732),
+            ("of two letters", names_of("sk", 17, 100), 2_224),
+        ] {
+            let counted = kept(names, false);
+            assert!(counted >= took && counted < took + took / 4 + 100, "{what}: {counted} for {took}");
+        }
+        assert!(kept(unlike_names(1500), true) >= 76_083, "by both names");
+        assert!(kept(unlike_names(UNLIKE_MAX), false) < LINKS_COMPILED_MAX && kept(unlike_names(UNLIKE_MAX + 250), false) > LINKS_COMPILED_MAX);
+        // One in a closed folder takes nothing.
+        let mut one = KeptPlaces::default();
+        one.trees.insert("/w/claude/hooks".into(), false);
+        let before = one.compiled();
+        one.trees.insert("/w/claude/hooks/pre.sh".into(), false);
+        one.paths.insert("/w/claude/hooks/lib".into(), false);
+        assert_eq!(one.compiled(), before);
     }
 
     #[test]
@@ -5439,6 +5592,20 @@ mod tests {
         let size = render_write_rules(&links().unwrap().denies).len();
         assert!(size > LINKS_MAX / 10 * 9, "{size}");
         assert!(profile().unwrap().0.len() < ARGS_MAX / 2);
+        // Short names that share little fill what macOS compiles first.
+        (0..215).for_each(|n| std::fs::remove_file(c.join(file(n))).unwrap());
+        let names = unlike_names(UNLIKE_MAX + 300);
+        names.iter().for_each(|n| std::fs::write(c.join(n), "").unwrap());
+        assert_eq!(links().unwrap_err(), why.replace("400", &names.len().to_string()));
+        names[UNLIKE_MAX..].iter().for_each(|n| std::fs::remove_file(c.join(n)).unwrap());
+        assert!(render_write_rules(&links().unwrap().denies).len() < LINKS_MAX);
+        names[..UNLIKE_MAX].iter().for_each(|n| std::fs::remove_file(c.join(n)).unwrap());
+        // Letters with more spellings than two fill the argument first.
+        let names = names_of("sk", 100, 400);
+        names.iter().for_each(|n| std::fs::write(c.join(n), "").unwrap());
+        assert_eq!(links().unwrap_err(), why);
+        names.iter().for_each(|n| std::fs::remove_file(c.join(n)).unwrap());
+        (0..215).for_each(|n| std::fs::write(c.join(file(n)), "").unwrap());
         // In one folder they take one rule.
         std::fs::create_dir(c.join("more")).unwrap();
         (0..215).for_each(|n| std::fs::rename(c.join(file(n)), c.join("more").join(file(n))).unwrap());
@@ -7599,10 +7766,7 @@ mod tests {
         ensure_home_roots(&h, None);
         let (profile, refused) = profile_and_refusals_for(Some(&h), None, None, None, std::slice::from_ref(&ws), &[]).unwrap();
         assert!(refused.len() == 1 && refused[0].starts_with("~/.claude leads into this workspace"), "{refused:?}");
-        let sandboxed = |script: String| -> bool {
-            let (prog, args) = sandbox_argv(OsStr::new("bash"), &["-c".to_string(), script], &profile);
-            std::process::Command::new(prog).args(args).output().map(|o| o.status.success()).unwrap_or(false)
-        };
+        let sandboxed = |script: String| run_sandboxed(&profile, &script).0;
         // The mission's own work goes on around them.
         assert!(sandboxed(format!("echo x > '{ws}/README.md' && mkdir '{ws}/zsh' && mv '{ws}/zsh' '{ws}/shell' && echo x > '{ws}/claude/notes.md' && echo x > '{ws}/ai/a.md'")));
         assert!(sandboxed(format!("cd '{ws}' && git add README.md && git -c user.name=t -c user.email=t@example.com commit -qm x")), "Git works");
@@ -7663,10 +7827,15 @@ mod tests {
     }
 
     /// Run `script` under `profile`: whether it worked, and what it printed.
+    /// Stops the test when `sandbox-exec` didn't run it, which would pass for a
+    /// refusal, with its exit code or signal and what it said.
     #[cfg(target_os = "macos")]
     fn run_sandboxed(profile: &str, script: &str) -> (bool, String) {
         let (prog, args) = sandbox_argv(OsStr::new("bash"), &["-c".to_string(), format!("{{ {script}\n}} 2>&1")], profile);
         let out = std::process::Command::new(prog).args(args).output().unwrap();
+        // The script's own errors are in what it printed.
+        let itself = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.code().is_some() && itself.is_empty(), "sandbox-exec: {}: {itself}", out.status);
         (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
@@ -7760,41 +7929,44 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "macos")]
-    fn seatbelt_closes_three_thousand_files_of_the_persons_own() {
-        let dir = tempfile::tempdir().unwrap();
-        let h = canonical_string(dir.path());
-        let ws = format!("{h}/dotfiles");
-        let between = format!("{ws}/{}", ACCENTED[0]);
-        let c = format!("{between}/claude");
-        std::fs::create_dir_all(&c).unwrap();
-        for n in 0..3000 {
-            std::fs::write(format!("{c}/{}-{n:04}.sh", if n % 10 == 5 { "revisi\u{f3}n" } else { "script" }), "own\n").unwrap();
+    fn seatbelt_closes_as_many_files_of_the_persons_own_as_are_let_through() {
+        // The workspace by its name at `/`, and by the data volume's too.
+        for both in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let h = canonical_string(dir.path());
+            let ws = format!("{h}/dotfiles");
+            let between = format!("{ws}/{}", ACCENTED[0]);
+            let c = format!("{between}/claude");
+            std::fs::create_dir_all(&c).unwrap();
+            let names = unlike_names(if both { UNLIKE_MAX / 2 - 60 } else { UNLIKE_MAX });
+            names.iter().for_each(|n| std::fs::write(format!("{c}/{n}"), "own\n").unwrap());
+            std::fs::write(format!("{c}/revisi\u{f3}n.sh"), "own\n").unwrap();
+            std::os::unix::fs::symlink(&c, format!("{h}/.claude")).unwrap();
+            ensure_home_roots(&h, None);
+            let roots = [ws.clone(), format!("{DATA_VOLUME}{ws}")];
+            let (profile, _) = profile_and_refusals_for(Some(&h), None, None, None, &roots[..if both { 2 } else { 1 }], &[]).unwrap();
+            for script in [
+                format!("echo x > '{ws}/README.md' && echo x > '{between}/notes.md' && echo x > '{c}/new.md'"),
+                format!("mkdir -p '{h}/.claude/projects/-ws' && echo x > '{h}/.claude/projects/-ws/s.jsonl'"),
+            ] {
+                let (ok, out) = run_sandboxed(&profile, &script);
+                assert!(ok, "must work: {script}: {out}");
+            }
+            // Not one of them can be written, whichever regex holds it.
+            let (ok, out) = run_sandboxed(&profile, &format!("cd '{c}' && for f in *.sh; do echo x >> \"$f\" && exit 1; done; ls *.sh | wc -l"));
+            assert!(ok && out.trim_end().ends_with(&format!(" {}", names.len() + 1)), "{}", out.lines().last().unwrap_or_default());
+            let (first, last) = (&names[0], &names[names.len() - 1]);
+            for script in [
+                format!("echo x > '{c}/{}'", first.to_uppercase()),
+                format!("echo x > '{c}/REVISIO\u{301}N.SH'"),
+                format!("echo x > '{DATA_VOLUME}{c}/{last}'"),
+                format!("mv '{c}/{last}' '{ws}/moved.sh'"),
+                format!("echo x > '{c}/settings.json'"),
+            ] {
+                assert!(!run_sandboxed(&profile, &script).0, "must be denied: {script}");
+            }
+            assert_eq!(std::fs::read_to_string(format!("{c}/{last}")).unwrap(), "own\n");
         }
-        std::os::unix::fs::symlink(&c, format!("{h}/.claude")).unwrap();
-        ensure_home_roots(&h, None);
-        // By both names of the workspace, so each regex holds both.
-        let roots = [ws.clone(), format!("{DATA_VOLUME}{ws}")];
-        let (profile, _) = profile_and_refusals_for(Some(&h), None, None, None, &roots, &[]).unwrap();
-        assert!(profile.len() > 300 * 1024, "close to the longest there can be: {}", profile.len());
-        for script in [
-            format!("echo x > '{ws}/README.md' && echo x > '{between}/notes.md' && echo x > '{c}/new.md'"),
-            format!("mkdir -p '{h}/.claude/projects/-ws' && echo x > '{h}/.claude/projects/-ws/s.jsonl'"),
-        ] {
-            let (ok, out) = run_sandboxed(&profile, &script);
-            assert!(ok, "must work: {script}: {out}");
-        }
-        // Not one of them can be written, whichever regex holds it.
-        let (ok, out) = run_sandboxed(&profile, &format!("cd '{c}' && for f in *.sh; do echo x >> \"$f\" && exit 1; done; ls *.sh | wc -l"));
-        assert!(ok && out.trim_end().ends_with("3000"), "{}", out.lines().last().unwrap_or_default());
-        for script in [
-            format!("echo x > '{c}/SCRIPT-0000.sh'"),
-            format!("echo x > '{DATA_VOLUME}{c}/script-2998.sh'"),
-            format!("mv '{c}/script-1500.sh' '{ws}/moved.sh'"),
-            format!("echo x > '{c}/settings.json'"),
-        ] {
-            assert!(!run_sandboxed(&profile, &script).0, "must be denied: {script}");
-        }
-        assert_eq!(std::fs::read_to_string(format!("{c}/script-2998.sh")).unwrap(), "own\n");
     }
 
     #[test]
