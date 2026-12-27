@@ -34,6 +34,7 @@ const cliVersionMock = vi.hoisted(() => vi.fn());
 const floorNoteMock = vi.hoisted(() => vi.fn());
 const knownBadMock = vi.hoisted(() => vi.fn());
 const homeInstructionsMock = vi.hoisted(() => vi.fn());
+const userSettingsMock = vi.hoisted(() => vi.fn());
 const codexTrustMock = vi.hoisted(() => vi.fn());
 const repoHooksMock = vi.hoisted(() => vi.fn());
 const skillShellOffMock = vi.hoisted(() => vi.fn());
@@ -51,7 +52,7 @@ vi.mock("../lib/ipc", async (importOriginal) => {
   return {
     ...actual,
     ipc: {
-      ...actual.ipc, estimateRunCost: estimateMock, claudeCliVersion: cliVersionMock, claudeModelFloorNote: floorNoteMock, claudeKnownBadNote: knownBadMock, claudeHomeInstructionsNote: homeInstructionsMock, codexTrustNote: codexTrustMock, repoHooksNotice: repoHooksMock,
+      ...actual.ipc, estimateRunCost: estimateMock, claudeCliVersion: cliVersionMock, claudeModelFloorNote: floorNoteMock, claudeKnownBadNote: knownBadMock, claudeHomeInstructionsNote: homeInstructionsMock, claudeUserSettingsNote: userSettingsMock, codexTrustNote: codexTrustMock, repoHooksNotice: repoHooksMock,
       skillShellOff: skillShellOffMock, setSkillShellOff: setSkillShellOffMock, acknowledgeRepoHooks: acknowledgeHooksMock,
       listRepoCrews: repoCrewsMock, readRepoCrew: readRepoCrewMock,
       planAutoResumeDefault: planResumeDefaultMock, modelRetirements: retirementsMock, managedClaudeEffort: managedEffortMock,
@@ -93,6 +94,8 @@ beforeEach(() => {
   knownBadMock.mockResolvedValue(null);
   homeInstructionsMock.mockReset();
   homeInstructionsMock.mockResolvedValue(null);
+  userSettingsMock.mockReset();
+  userSettingsMock.mockResolvedValue(null);
   codexTrustMock.mockReset();
   codexTrustMock.mockResolvedValue(null);
   repoHooksMock.mockReset();
@@ -717,6 +720,29 @@ describe("PipelineSetup Claude Code version preflight", () => {
     await screen.findByTestId("estimate-range");
     expect(homeInstructionsMock).not.toHaveBeenCalled();
     expect(screen.queryByTestId("launcher-claude-home-instructions")).not.toBeInTheDocument();
+  });
+
+  it("warns in amber when the user's own Claude Code settings won't load in a Claude Code stage, and still begins", async () => {
+    storeState.pipelines = [cliPipe("claude-sonnet-5-5")];
+    const note =
+      "~/.claude/settings.json isn't valid JSON (line 4): crew stages skip the whole file, so its permission rules, hooks and sandbox settings don't apply. Run claude doctor to see what it dropped.";
+    userSettingsMock.mockResolvedValue(note);
+    const onBegin = vi.fn();
+    render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={onBegin} executingRun={false} onEditPipeline={vi.fn()} />);
+    const line = await screen.findByTestId("launcher-claude-user-settings");
+    expect(line).toHaveTextContent(note);
+    expect(line).toHaveAttribute("data-tour", "direct-launcher-user-settings");
+    expect(line).toHaveClass("text-octo-warning");
+    fireEvent.click(screen.getByRole("button", { name: /Begin the run/i }));
+    expect(onBegin).toHaveBeenCalled();
+  });
+
+  it("never reads the user's Claude Code settings for a crew with no Claude Code stage", async () => {
+    userSettingsMock.mockResolvedValue("~/.claude/settings.json isn't valid JSON (line 1): …");
+    render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={vi.fn()} executingRun={false} onEditPipeline={vi.fn()} />);
+    await screen.findByTestId("estimate-range");
+    expect(userSettingsMock).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("launcher-claude-user-settings")).not.toBeInTheDocument();
   });
 
   it("reads the version for a Codex stage escalating to Claude, and names the model", async () => {

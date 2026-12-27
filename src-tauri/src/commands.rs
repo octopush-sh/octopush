@@ -10924,6 +10924,17 @@ pub async fn claude_user_hooks_off_note() -> AppResult<Option<String>> {
     .map_err(|e| AppError::Other(format!("hooks note task failed: {e}")))
 }
 
+/// Direct launcher, on a crew with a Claude Code CLI stage: "~/.claude/settings.json
+/// isn't valid JSON (line 3): crew stages skip the whole file, …" (#1937).
+/// Reads the user's settings file only, and never quotes it; `None` when it
+/// loads, or isn't there.
+#[tauri::command]
+pub async fn claude_user_settings_note() -> AppResult<Option<String>> {
+    tokio::task::spawn_blocking(crate::readiness::claude_settings_note)
+        .await
+        .map_err(|e| AppError::Other(format!("settings note task failed: {e}")))
+}
+
 /// Direct launcher: the line saying Codex will skip this repo's `.codex/`
 /// settings and MCP servers because the project isn't trusted in Codex, and
 /// how to trust it. Reads Codex's config only; `None` when the repo has no
@@ -11350,8 +11361,11 @@ pub async fn readiness_check(
     let login = crate::claude_login::load(&state.db.lock()).ok().flatten().map(|l| l.expires_at);
     // The Codex CLI row only when a saved crew or Routine runs a Codex stage.
     let want_codex = crate::readiness::wants_codex(&state.db.lock());
+    // The Claude Code settings row only when one runs a Claude Code CLI stage (#1937).
+    let want_claude_settings = crate::readiness::wants_claude_cli(&state.db.lock());
     let ask_claude = ask_claude.unwrap_or(false);
-    let (checks, probed) = tokio::task::spawn_blocking(move || crate::readiness::run_all(login, ask_claude, want_codex))
+    let (checks, probed) =
+        tokio::task::spawn_blocking(move || crate::readiness::run_all(login, ask_claude, want_codex, want_claude_settings))
         .await
         .map_err(|e| AppError::Other(format!("readiness task failed: {e}")))?;
     // Signed in with a date: stored. Signed out: the stored end is cleared,

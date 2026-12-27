@@ -357,6 +357,19 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
       .catch(() => {});
     return () => { alive = false; };
   }, [usesClaudeCode, cli?.version]);
+  // The user's own ~/.claude/settings.json that a crew stage's claude -p
+  // would skip without a word (#1937): amber, since its rules and hooks are
+  // gone, but the run can still begin.
+  const [userSettingsLine, setUserSettingsLine] = useState<string | null>(null);
+  useEffect(() => {
+    setUserSettingsLine(null);
+    if (!usesClaudeCode) return;
+    let alive = true;
+    ipc.claudeUserSettingsNote()
+      .then((n) => { if (alive) setUserSettingsLine(n); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [usesClaudeCode]);
   // A Codex stage in a repo whose .codex/ config Codex will skip, because the
   // project isn't trusted in Codex. Octopush never trusts it for the user.
   const usesCodex = !!selected && crewUsesCodex(effectiveStages, overrides);
@@ -803,6 +816,17 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
               >
                 <Info size={14} aria-hidden className="mt-px shrink-0 text-octo-mute" />
                 <span className="min-w-0 break-words">{homeInstructionsLine}</span>
+              </p>
+            )}
+            {userSettingsLine && (
+              <p
+                data-tour="direct-launcher-user-settings"
+                data-testid="launcher-claude-user-settings"
+                title="This crew's Claude Code stages may run without your own Claude Code settings. The run can still begin."
+                className={`octo-rise-in ${NOTE} text-octo-warning`}
+              >
+                <AlertTriangle size={14} aria-hidden className="mt-px shrink-0" />
+                <span className="min-w-0 break-words">{userSettingsLine}</span>
               </p>
             )}
             <RetiringModelLine
