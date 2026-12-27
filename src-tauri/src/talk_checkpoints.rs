@@ -59,9 +59,8 @@ impl Budget {
 }
 
 fn git_cmd(ws: &Path, index: Option<&Path>, args: &[&str]) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::own_git::on_index(ws);
     cmd.args(args)
-        .current_dir(ws)
         // A snapshot commit needs an identity, also where the user set none.
         .env("GIT_AUTHOR_NAME", "Octopush")
         .env("GIT_AUTHOR_EMAIL", "talk@octopush.local")
@@ -851,11 +850,11 @@ fn check_ignore(
         return Ok(());
     }
     let ask = |batch: &[String]| -> AppResult<Option<Vec<String>>> {
-        let mut cmd = Command::new("git");
+        let mut cmd = crate::own_git::own_git(dir);
         if let Some(gd) = git_dir {
             cmd.arg(format!("--git-dir={gd}")).arg(format!("--work-tree={}", dir.display()));
         }
-        cmd.args(["check-ignore", "--no-index", "-z", "--stdin"]).current_dir(dir);
+        cmd.args(["check-ignore", "--no-index", "-z", "--stdin"]);
         let out = run_until(cmd, Some(join_z(batch)), None, "check-ignore")?;
         // 0: some are ignored · 1: none is · anything else: git refused.
         Ok(match out.status.code() {

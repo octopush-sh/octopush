@@ -7911,9 +7911,8 @@ pub async fn revert_hunk(workspace_path: String, hunk_text: String) -> AppResult
     tmp.flush()
         .map_err(|e| AppError::Other(format!("failed to flush hunk: {e}")))?;
 
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::own_git(&workspace_path)
         .args(["apply", "--reverse", "-p1", tmp.path().to_str().unwrap_or("")])
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git apply: {e}")))?;
 
@@ -7938,9 +7937,8 @@ pub async fn apply_hunk(workspace_path: String, hunk_text: String) -> AppResult<
     tmp.flush()
         .map_err(|e| AppError::Other(format!("failed to flush hunk: {e}")))?;
 
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::own_git(&workspace_path)
         .args(["apply", "-p1", tmp.path().to_str().unwrap_or("")])
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git apply: {e}")))?;
 
@@ -7965,9 +7963,8 @@ pub async fn stage_hunk(workspace_path: String, hunk_text: String) -> AppResult<
     tmp.flush()
         .map_err(|e| AppError::Other(format!("failed to flush hunk: {e}")))?;
 
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::on_index(&workspace_path)
         .args(["apply", "--cached", "-p1", tmp.path().to_str().unwrap_or("")])
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git apply: {e}")))?;
 
@@ -7982,9 +7979,8 @@ pub async fn stage_hunk(workspace_path: String, hunk_text: String) -> AppResult<
 #[tauri::command]
 pub async fn stage_all_changes(workspace_path: String) -> AppResult<()> {
     let workspace_path = expand_tilde(&workspace_path);
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::on_index(&workspace_path)
         .args(["add", "-A"])
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git add: {e}")))?;
 
@@ -7999,9 +7995,8 @@ pub async fn stage_all_changes(workspace_path: String) -> AppResult<()> {
 #[tauri::command]
 pub async fn stage_file(workspace_path: String, file_path: String) -> AppResult<()> {
     let workspace_path = expand_tilde(&workspace_path);
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::on_index(&workspace_path)
         .args(["add", "--", &file_path])
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git add: {e}")))?;
     if !output.status.success() {
@@ -8016,9 +8011,8 @@ pub async fn stage_file(workspace_path: String, file_path: String) -> AppResult<
 #[tauri::command]
 pub async fn unstage_all_changes(workspace_path: String) -> AppResult<()> {
     let workspace_path = expand_tilde(&workspace_path);
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::on_index(&workspace_path)
         .args(["reset", "HEAD", "--"])
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git reset: {e}")))?;
     if !output.status.success() {
@@ -8034,18 +8028,16 @@ pub async fn unstage_all_changes(workspace_path: String) -> AppResult<()> {
 pub async fn unstage_file(workspace_path: String, file_path: String) -> AppResult<()> {
     let workspace_path = expand_tilde(&workspace_path);
     // Try `git restore --staged` first (Git 2.23+).
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::on_index(&workspace_path)
         .args(["restore", "--staged", "--", &file_path])
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git restore: {e}")))?;
     if output.status.success() {
         return Ok(());
     }
     // Fall back to `git reset HEAD -- <path>` for older git or empty repos.
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::on_index(&workspace_path)
         .args(["reset", "HEAD", "--", &file_path])
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git reset: {e}")))?;
     if !output.status.success() {
@@ -8077,10 +8069,9 @@ pub async fn resolve_conflict_take(
     let workspace_path = expand_tilde(&workspace_path);
     let _guard = crate::git_lock::git_lock(&workspace_path).await;
 
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::on_index(&workspace_path)
         .args(["checkout", flag, "--"])
         .arg(&file)
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git checkout: {e}")))?;
     if !output.status.success() {
@@ -8089,10 +8080,9 @@ pub async fn resolve_conflict_take(
         return Err(AppError::Other(friendly_git_error(&stderr)));
     }
 
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::on_index(&workspace_path)
         .args(["add", "--"])
         .arg(&file)
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git add: {e}")))?;
     if !output.status.success() {
@@ -8108,10 +8098,9 @@ pub async fn resolve_conflict_take(
 pub async fn mark_conflict_resolved(workspace_path: String, file: String) -> AppResult<()> {
     let workspace_path = expand_tilde(&workspace_path);
     let _guard = crate::git_lock::git_lock(&workspace_path).await;
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::on_index(&workspace_path)
         .args(["add", "--"])
         .arg(&file)
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git add: {e}")))?;
     if !output.status.success() {
@@ -8451,9 +8440,8 @@ pub(crate) fn commit_with_trailers(
     }
 
     // Return the new HEAD short SHA so the frontend can show a confirmation.
-    let head = std::process::Command::new("git")
+    let head = crate::own_git::own_git(workspace_path)
         .args(["rev-parse", "--short", "HEAD"])
-        .current_dir(workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to read HEAD: {e}")))?;
     Ok(String::from_utf8_lossy(&head.stdout).trim().to_string())
@@ -9371,9 +9359,8 @@ pub async fn push_branch_in(
     }
 
     // Read current branch shorthand to pass as upstream target.
-    let branch_out = std::process::Command::new("git")
+    let branch_out = crate::own_git::own_git(&workspace_path)
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to read branch: {e}")))?;
     let branch = String::from_utf8_lossy(&branch_out.stdout).trim().to_string();
@@ -10623,16 +10610,14 @@ pub(crate) fn discard_file_inner(workspace_path: &str, file_path: &str) -> AppRe
     }
 
     // Is the file tracked (exists in HEAD)?
-    let tracked = std::process::Command::new("git")
+    let tracked = crate::own_git::own_git(workspace_path)
         .args(["cat-file", "-e", &format!("HEAD:{file_path}")])
-        .current_dir(workspace_path)
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
     if tracked {
-        let output = std::process::Command::new("git")
+        let output = crate::own_git::on_index(workspace_path)
             .args(["restore", "--staged", "--worktree", "--", file_path])
-            .current_dir(workspace_path)
             .output()
             .map_err(|e| AppError::Other(format!("failed to run git restore: {e}")))?;
         if !output.status.success() {
@@ -10642,9 +10627,8 @@ pub(crate) fn discard_file_inner(workspace_path: &str, file_path: &str) -> AppRe
     } else {
         // Not in HEAD. It may still be staged as a new file — drain that index
         // entry first (best-effort), then delete the worktree copy (file or dir).
-        let _ = std::process::Command::new("git")
+        let _ = crate::own_git::on_index(workspace_path)
             .args(["restore", "--staged", "--", file_path])
-            .current_dir(workspace_path)
             .output();
         if full.is_dir() {
             std::fs::remove_dir_all(&full)
