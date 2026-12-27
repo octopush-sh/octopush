@@ -11123,7 +11123,7 @@ mod orchestrator_tests {
             assert_eq!(notice.hooks.off(), Default::default(), "{id:?}: the launcher asks about them");
             assert!(notice.hooks.runs_something() && !notice.ack.acknowledged);
         }
-        assert!(!crate::commands::checkout_ships_nothing(&db.lock(), Some("w-old"), &path), "another workspace's mission");
+        assert!(!crate::commands::checkout_ships_nothing(&db, Some("w-old"), &path), "another workspace's mission");
     }
 
     /// A fresh Routine's preview marks them too, from what its base commits.
@@ -31160,11 +31160,11 @@ mod secret_guard_tests {
     /// Whether the folder is held to a mission that ships nothing, as each of
     /// the callers that only have a folder is told (#2080).
     fn held(db: &parking_lot::Mutex<crate::db::Db>, folder: &str) -> bool {
-        let held = crate::ship_barrier::ships_nothing_at(db, folder);
-        assert_eq!(crate::ship_barrier::refuse_publish(db, folder).is_err(), held, "{folder}: a push");
+        let held = crate::ship_barrier::refuse_publish(db, folder).is_err();
         if !held {
             assert!(crate::ship_barrier::review_git_barrier(db, folder).unwrap().is_none(), "{folder}: Review's git");
             assert!(crate::ship_barrier::terminal_env_for_root(db, folder).unwrap().is_empty(), "{folder}: a Run session");
+            assert!(crate::ship_barrier::sweep_env_at(db, folder).is_none(), "{folder}: a Run session already open");
         }
         held
     }
@@ -31319,6 +31319,216 @@ mod secret_guard_tests {
             assert!(crate::workspace::is_a_worktree(&db, folder));
             assert_eq!(crate::workspace::is_a_worktree(&db, "/tmp/octo-2080-elsewhere"), table == "workspaces");
         }
+        // One mission that can't be read holds its own folder, not every one.
+        let db = workspaces_on(&[("w", folder, "build", false), ("other", "/tmp/octo-2080-other/tree", "build", false)]);
+        db.lock().conn_ref().execute("UPDATE missions SET intent = x'ff' WHERE id = 'm-w'", []).unwrap();
+        assert!(held(&db, folder) && !held(&db, "/tmp/octo-2080-other/tree"));
+    }
+
+    /// Only the workspaces that can change the answer are looked for on the
+    /// disk, so old ones hold nothing up: none where no mission ships nothing,
+    /// and one on a volume that doesn't answer is compared by name.
+    #[cfg(unix)]
+    #[test]
+    fn the_disk_is_asked_only_about_workspaces_that_can_change_the_answer() {
+        use crate::same_folder::{tests::{Watched, PATIENT}, Here};
+        let tmp = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(tmp.path()).unwrap();
+        let at = |name: &str| real.join(name).to_str().unwrap().to_string();
+        for name in ["tree", "other", "old", "gone"] {
+            std::fs::create_dir(at(name)).unwrap();
+        }
+        std::os::unix::fs::symlink(at("tree"), at("link")).unwrap();
+        let (tree, other, old, gone) = (at("tree"), at("other"), at("old"), at("gone"));
+        let answer = |disk: &Watched, db: &parking_lot::Mutex<crate::db::Db>, folder: &str| {
+            let held = crate::ship_barrier::held_by(Here::on(&disk.disk, folder), db).unwrap();
+            (held.map(|held| (held.worktree, held.archived)), disk.asked().iter().filter_map(|p| p.file_name()?.to_str().map(String::from)).collect::<Vec<_>>())
+        };
+        let disk = Watched::new(vec![], vec![], PATIENT);
+        let mut rows = vec![("w", tree.as_str(), "build", false), ("o", &other, "build", false), ("x", &old, "build", true)];
+        assert_eq!(answer(&disk, &workspaces_on(&rows), &at("link")), (None, vec![]), "no mission ships nothing");
+        // Its own row says it, and a live one that ships nothing could too.
+        rows.extend([("y", old.as_str(), "test", true), ("s", &other, "test", false)]);
+        let (held, asked) = answer(&disk, &workspaces_on(&rows), &tree);
+        assert_eq!(held, None);
+        assert!(asked.contains(&"other".into()) && !asked.contains(&"old".into()), "{asked:?}");
+        let db = workspaces_on(&rows[..4]);
+        assert_eq!(answer(&disk, &db, &tree), (None, vec![]));
+        // With no live one there, the archived ones are asked about too.
+        let (held, asked) = answer(&disk, &db, &format!("{}/../old", at("link")));
+        assert_eq!(held, Some((old.clone().into(), true)));
+        assert!(asked.contains(&"old".into()));
+
+        let disk = Watched::new(vec![], vec![gone.clone().into()], [1_500, 60_000, 60_000]);
+        let db = workspaces_on(&[("z", &gone, "test", true), ("y", &old, "test", true), ("t", &tree, "test", false), ("g", &gone, "test", false)]);
+        let began = std::time::Instant::now();
+        assert_eq!(answer(&disk, &db, &at("link")).0, Some((tree.into(), false)));
+        assert_eq!(answer(&disk, &db, &other).0, None);
+        assert_eq!(answer(&disk, &db, &gone).0, Some((gone.into(), false)));
+        assert!(began.elapsed() < std::time::Duration::from_secs(10), "{:?}", began.elapsed());
+    }
+
+    /// A workspace archived while its folder is asked about is held as a live
+    /// one or as an archived one: never one that has lost its mission.
+    #[test]
+    fn a_workspace_archived_meanwhile_is_still_held() {
+        let db = workspaces_on(&[("w", "/tmp/octo-2080-w/tree", "test", false)]);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    db.lock().archive_workspace("w").unwrap();
+                    std::thread::yield_now();
+                    db.lock().restore_workspace("w").unwrap();
+                    std::thread::yield_now();
+                }
+            });
+            let held = (0..3_000).all(|_| crate::ship_barrier::refuse_publish(&db, "/tmp/octo-2080-w/tree").is_err());
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(held);
+        });
+    }
+
+    /// In a folder whose only workspace is archived, a refusal says so and what
+    /// to do: its mission is nowhere to be seen.
+    #[test]
+    fn a_refusal_names_the_archived_workspace_nobody_sees() {
+        use crate::ship_barrier::{archived_too, refuse_publish, Held, ARCHIVED_PUBLISH_REFUSAL, PUBLISH_REFUSAL};
+        let folder = "/tmp/octo-2080-w/tree";
+        let db = workspaces_on(&[("w", folder, "test", false)]);
+        assert_eq!(refuse_publish(&db, folder).unwrap_err(), PUBLISH_REFUSAL);
+        db.lock().archive_workspace("w").unwrap();
+        assert_eq!(refuse_publish(&db, folder).unwrap_err(), ARCHIVED_PUBLISH_REFUSAL);
+        for said in ["workspace is archived", "Restore the workspace", "open a new one here"] {
+            assert!(ARCHIVED_PUBLISH_REFUSAL.contains(said), "{said}");
+        }
+        let why = |archived: bool| archived_too(&Held { worktree: folder.into(), archived }, "why".into());
+        assert_eq!(why(false), "why");
+        assert_eq!(why(true), "why. This folder's workspace is archived: restore it, or open a new one here");
+        // A live one beside it whose mission can be seen.
+        let db = workspaces_on(&[("old", folder, "test", true), ("live", folder, "test", false)]);
+        assert_eq!(refuse_publish(&db, folder).unwrap_err(), PUBLISH_REFUSAL);
+        db.lock().conn_ref().execute_batch("PRAGMA foreign_keys = OFF; ALTER TABLE workspaces RENAME TO gone;").unwrap();
+        assert_eq!(refuse_publish(&db, folder).unwrap_err(), PUBLISH_REFUSAL);
+    }
+
+    /// The sweep restarts what runs in a folder held to a mission that ships
+    /// nothing, by the same rule as what starts there; what the database can't
+    /// say this time is no reason to stop anything.
+    #[test]
+    fn the_sweep_leaves_a_terminal_alone_while_the_database_cant_be_read() {
+        use crate::ship_barrier::{sweep_env_at, sweep_env_for, terminal_bin};
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().to_str().unwrap();
+        let bin = crate::ship_barrier::Barrier::for_workspace(Path::new(folder)).unwrap().bin().to_path_buf();
+        let behind = |env: Option<Result<std::collections::HashMap<String, String>, String>>| terminal_bin(&env.unwrap().unwrap()).map(std::path::PathBuf::from);
+        for table in ["missions", "workspaces"] {
+            let db = workspaces_on(&[("old", folder, "build", true), ("w", folder, "test", false)]);
+            assert_eq!(behind(sweep_env_at(&db, folder)).as_ref(), Some(&bin));
+            assert_eq!(behind(sweep_env_for(&db, "w")).as_ref(), Some(&bin));
+            assert!(sweep_env_for(&db, "old").is_none(), "its mission is archived with it");
+            db.lock().conn_ref().execute_batch(&format!("PRAGMA foreign_keys = OFF; ALTER TABLE {table} RENAME TO gone;")).unwrap();
+            assert!(held(&db, folder), "{table}: what starts there is held");
+            assert!(sweep_env_at(&db, folder).is_none(), "{table}: a Run session stays");
+            assert!(sweep_env_for(&db, "w").is_none(), "{table}: a Run terminal stays");
+        }
+        let db = workspaces_on(&[("w", folder, "build", false)]);
+        assert!(sweep_env_at(&db, folder).is_none() && sweep_env_for(&db, "w").is_none());
+        // A terminal of a workspace with no folder can't get its barrier.
+        ship_nothing_in(&db, "w");
+        db.lock().conn_ref().execute("UPDATE workspaces SET worktree_path = NULL", []).unwrap();
+        assert_eq!(sweep_env_for(&db, "w"), Some(Err("the workspace has no worktree".into())));
+        // Both of the sweep's kinds of terminal ask here, and nowhere else.
+        let commands = include_str!("commands.rs");
+        for (sweeps, asks) in [("fn restart_terminal_if_unheld(", "sweep_env_for(&state.db, ws) else { return Ok(false) };"), ("fn restart_session_if_unheld(", "sweep_env_at(&state.db, &session.project_root) else { return Ok(false) };")] {
+            let body = commands.split_once(sweeps).unwrap().1.split_once("\n}\n").unwrap().0;
+            assert!(body.contains(asks), "{sweeps}");
+            assert_eq!(body.matches("ship_barrier::").count(), 1, "{sweeps}");
+        }
+    }
+
+    fn ship_nothing_in(db: &parking_lot::Mutex<crate::db::Db>, id: &str) {
+        db.lock().conn_ref().execute("UPDATE missions SET intent = 'test', git_isolation = 'ephemeral' WHERE workspace_id = ?1", [id]).unwrap();
+    }
+
+    /// Whose project a folder is (its MCP approvals, its hooks), whether its
+    /// hooks count as on, and its ports: the live workspace's, however the
+    /// folder is written.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_is_its_live_workspaces_project_too() {
+        use crate::{commands::checkout_ships_nothing, mcp::approval::{DbApprovals, ProjectApprovals}, workspace::project_at, workspace_ports};
+        let tmp = tempfile::tempdir().unwrap();
+        let at = |name: &str| tmp.path().join(name).to_str().unwrap().to_string();
+        std::fs::create_dir(at("tree")).unwrap();
+        std::fs::create_dir(at("project")).unwrap();
+        std::os::unix::fs::symlink(at("tree"), at("link")).unwrap();
+        std::os::unix::fs::symlink(at("project"), at("project-link")).unwrap();
+        let (tree, link) = (at("tree"), at("link"));
+        let db = std::sync::Arc::new(workspaces_on(&[("old", &tree, "test", true), ("live", &tree, "build", false)]));
+        db.lock().insert_project("p", "P", &at("project")).unwrap();
+        db.lock().approve_project_mcp_server("p-live", "server", "hash").unwrap();
+        let approvals = DbApprovals(std::sync::Arc::clone(&db));
+        for asked in [&tree, &link] {
+            assert_eq!(project_at(&db, asked).unwrap().as_deref(), Some("p-live"), "{asked}");
+            assert_eq!(approvals.approved(Path::new(asked), "server", "hash"), Some(true), "{asked}");
+            assert!(!checkout_ships_nothing(&db, None, asked), "{asked}: an archived one's mission");
+        }
+        ship_nothing_in(&db, "live");
+        assert!(checkout_ships_nothing(&db, None, &tree) && checkout_ships_nothing(&db, None, &link));
+        assert!(!checkout_ships_nothing(&db, None, &at("project")));
+        db.lock().archive_workspace("live").unwrap();
+        assert!(!checkout_ships_nothing(&db, None, &tree));
+        assert_eq!(project_at(&db, &link).unwrap().as_deref(), Some("p-old"), "archived ones, in the order they were made");
+        for asked in ["project", "project-link", "project/"] {
+            assert_eq!(project_at(&db, &at(asked)).unwrap().as_deref(), Some("p"), "{asked}");
+        }
+        assert_eq!(project_at(&db, &at("elsewhere")).unwrap(), None);
+        // Of two live ones, the one that writes the folder the way it is asked.
+        let db = workspaces_on(&[("a", &tree, "build", false), ("b", &link, "build", false)]);
+        let [a, b] = ["a", "b"].map(|id| workspace_ports::ensure(&db.lock(), id));
+        assert_eq!([&tree, &link].map(|asked| workspace_ports::ensure_for_root(&db, asked)), [a, b]);
+        assert_eq!(project_at(&db, &format!("{link}/../link")).unwrap().as_deref(), Some("p-a"));
+        db.lock().conn_ref().execute_batch("PRAGMA foreign_keys = OFF; ALTER TABLE workspaces RENAME TO gone;").unwrap();
+        assert!(checkout_ships_nothing(&db, None, &tree) && project_at(&db, &tree).is_err());
+    }
+
+    /// Deleting a workspace leaves the folder's build caches to another that
+    /// still has the folder, an archived one too.
+    #[test]
+    fn a_deleted_workspaces_build_caches_stay_while_another_has_its_folder() {
+        let folder = "/tmp/octo-2080-w/tree";
+        let removed = |db: &parking_lot::Mutex<crate::db::Db>, folder: Option<&str>| {
+            let mut removed = None;
+            crate::workspace::remove_kept_for(db, folder.map(String::from), |folder| removed = Some(folder));
+            removed
+        };
+        for archived in [false, true] {
+            let db = workspaces_on(&[("w", folder, "build", false), ("other", "/tmp/octo-2080-w/Tree/", "build", archived)]);
+            db.lock().delete_workspace("w").unwrap();
+            assert_eq!(removed(&db, Some(folder)), None, "archived: {archived}");
+            db.lock().delete_workspace("other").unwrap();
+            assert_eq!(removed(&db, None), None);
+            assert_eq!(removed(&db, Some(folder)).as_deref(), Some(folder));
+            db.lock().conn_ref().execute_batch("PRAGMA foreign_keys = OFF; ALTER TABLE workspaces RENAME TO gone;").unwrap();
+            assert_eq!(removed(&db, Some(folder)), None, "can't be ruled out");
+        }
+        // The command goes through it, once its row is gone.
+        let delete = include_str!("commands.rs").split_once("pub async fn delete_workspace(").unwrap().1.split_once("\n}\n").unwrap().0;
+        let (before, after) = delete.split_once(".delete_workspace(&workspace_id)").unwrap();
+        assert!(!before.contains("remove_workspace_build_caches"));
+        let kept = after.split_once("crate::workspace::remove_kept_for(&db, db_path, |folder| {").unwrap();
+        assert!(!kept.0.contains("remove_workspace_build_caches") && kept.1.contains("remove_workspace_build_caches(&folder)"));
+    }
+
+    /// The sessions open at the last quit are restored off the main thread:
+    /// whose folder each is on is asked of the disk.
+    #[test]
+    fn sessions_are_restored_off_the_main_thread() {
+        let lib = include_str!("lib.rs");
+        assert_eq!(lib.matches("restore_active_sessions(").count(), 2, "its definition and one call");
+        let (before, _) = lib.split_once("restore_active_sessions(handle.clone(),").unwrap();
+        assert!(before.trim_end().ends_with(".name(\"restore-sessions\".into()).spawn(move || {"));
     }
 
     /// Review's test drawer runs as a Run terminal of its workspace does
@@ -31933,6 +32143,83 @@ mod secret_guard_tests {
             assert_eq!(f.len(), 1, "{c}: {f:?}");
             assert_eq!(f[0].file, "leak.ts");
         }
+    }
+
+    /// A ref under a remote's name says nothing of what it holds when another
+    /// remote's fetch writes it too: one named `team/alice` next to `team`, or
+    /// one fetched into `refs/remotes/origin/`.
+    #[test]
+    fn a_ref_another_remote_writes_too_bounds_no_push() {
+        let fetched_into = |repo: &git2::Repository, name: &str, into: &str| {
+            let mut config = repo.config().unwrap();
+            config.set_str(&format!("remote.{name}.url"), &format!("https://example.invalid/{name}.git")).unwrap();
+            config.set_str(&format!("remote.{name}.fetch"), &format!("+refs/heads/*:refs/remotes/{into}/*")).unwrap();
+        };
+        let leak = |dir: &Path, repo: &git2::Repository| {
+            std::fs::write(dir.join("leak.ts"), format!("{}\n", true_positives().remove(1).2)).unwrap();
+            commit_all(repo, "on the other remote only")
+        };
+        let names = |c: Collected| scan_added(&c, &[]).into_iter().map(|f| f.file).collect::<Vec<_>>();
+        let shell = |dir: &Path, c: &str| shell_files(dir, &shell_plan(c).unwrap()).unwrap();
+
+        let (dir, repo) = repo();
+        let dir = dir.path();
+        let root = repo.head().unwrap().peel_to_commit().unwrap().id();
+        let theirs = leak(dir, &repo);
+        repo.reference("refs/remotes/team/main", root, true, "test").unwrap();
+        repo.reference("refs/remotes/team/alice/main", theirs, true, "test").unwrap();
+        fetched_into(&repo, "team", "team");
+        for c in ["git push team main:new", "git push team main:alice/main"] {
+            assert!(names(shell(dir, c)).is_empty(), "team has it: {c}");
+        }
+        assert!(!shell(dir, "git fetch origin && git merge team/alice/main && git push team main").partial);
+        fetched_into(&repo, "team/alice", "team/alice");
+        for c in ["git push team main:new", "git push team main:alice/main"] {
+            assert_eq!(names(shell(dir, c)), ["leak.ts"], "{c}");
+        }
+        assert!(shell(dir, "git fetch team/alice && git merge team/alice/main && git push team main").partial, "what the fetch brings");
+        // One ref only, the default branch: the branch's own ref still counts.
+        let mut config = repo.config().unwrap();
+        config.set_str("remote.fork.fetch", "+refs/heads/main:refs/remotes/team/main").unwrap();
+        repo.reference("refs/remotes/team/main", theirs, true, "test").unwrap();
+        repo.reference("refs/remotes/team/old", root, true, "test").unwrap();
+        repo.reference_symbolic("refs/remotes/team/HEAD", "refs/remotes/team/main", true, "test").unwrap();
+        assert_eq!(names(shell(dir, "git push team main:old")), ["leak.ts"]);
+
+        let (dir, repo) = super::secret_guard_tests::repo();
+        let dir = dir.path();
+        fetched_into(&repo, "origin", "origin");
+        let theirs = leak(dir, &repo);
+        repo.reference("refs/remotes/origin/main", theirs, true, "test").unwrap();
+        repo.find_branch("main", git2::BranchType::Local).unwrap().set_upstream(Some("origin/main")).unwrap();
+        repo.branch("feat", &repo.find_commit(theirs).unwrap(), false).unwrap();
+        let all = |on: &str| -> Vec<(&str, Vec<String>)> {
+            repo.set_head(&format!("refs/heads/{on}")).unwrap();
+            vec![
+                ("the Push button", names(push_files(dir).unwrap())),
+                ("git push origin HEAD", names(shell(dir, "git push origin HEAD"))),
+                ("git push origin main feat", names(shell(dir, "git push origin main feat"))),
+                ("git push", names(shell(dir, "git push"))),
+                ("gh pr create", names(shell(dir, "gh pr create --base main"))),
+                ("a pull request", names(pr_files(dir, "main").unwrap())),
+                ("a crew's worktree", names(worktree_files(dir, Some("main")).unwrap())),
+            ]
+        };
+        for on in ["main", "feat"] {
+            assert!(all(on).iter().all(|(_, found)| found.is_empty()), "origin has it: {:?}", all(on));
+        }
+        fetched_into(&repo, "fork", "origin");
+        repo.reference_symbolic("refs/remotes/origin/HEAD", "refs/remotes/origin/main", true, "test").unwrap();
+        for fetch in ["+refs/heads/*:refs/remotes/origin/*", "+refs/heads/main:refs/remotes/origin/main"] {
+            repo.config().unwrap().set_str("remote.fork.fetch", fetch).unwrap();
+            for on in ["main", "feat"] {
+                let clean: Vec<&str> = all(on).into_iter().filter(|(_, found)| *found != ["leak.ts"]).map(|(what, _)| what).collect();
+                assert!(clean.is_empty(), "on {on}, {fetch}, left out by {clean:?}");
+            }
+        }
+        fetched_into(&repo, "fork", "origin");
+        repo.reference("refs/remotes/origin/topic", theirs, true, "test").unwrap();
+        assert!(shell(dir, "git fetch fork && git checkout topic && git push origin topic").partial, "what the fetch brings");
     }
 
     /// A URL, a path or a remote never fetched is taken to hold nothing

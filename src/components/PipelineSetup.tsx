@@ -64,6 +64,8 @@ interface Props {
   workspacePath: string;
   defaultTask: string;
   linkedIssueKey?: string | null;
+  /** Whether Direct is on screen: its canvas stays mounted behind the other modes. */
+  active?: boolean;
   onBegin: (
     pipelineId: string,
     task: string,
@@ -104,7 +106,7 @@ function runsTone(used: number, limit: number | null): string {
  * lands on "Begin the run" only when brief + ensemble + quota + concurrency
  * are all satisfied; until then the CTA is a ghost.
  */
-export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedIssueKey = null, onBegin, executingRun, onEditPipeline }: Props) {
+export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedIssueKey = null, active = true, onBegin, executingRun, onEditPipeline }: Props) {
   // The First build crew runs only as a new project's first build (#1318).
   const allPipelines = usePipelineStore((s) => s.pipelines);
   const pipelines = useMemo(() => launchablePipelines(allPipelines), [allPipelines]);
@@ -357,6 +359,29 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
       .catch(() => {});
     return () => { alive = false; };
   }, [usesClaudeCode, cli?.version]);
+  // The user's own ~/.claude/settings.json that a crew stage's claude -p
+  // would skip without a word (#1937): amber, since its rules and hooks are
+  // gone, but the run can still begin. The file is fixed outside Octopush, so
+  // it is read again each time the launcher is shown or the window gets the
+  // focus; the line stays as it is until the answer comes.
+  const [userSettingsLine, setUserSettingsLine] = useState<string | null>(null);
+  useEffect(() => {
+    if (!usesClaudeCode) setUserSettingsLine(null);
+    if (!usesClaudeCode || !active) return;
+    let asked = 0;
+    const read = () => {
+      const mine = ++asked;
+      ipc.claudeUserSettingsNote()
+        .then((n) => { if (mine === asked) setUserSettingsLine(n); })
+        .catch(() => {});
+    };
+    read();
+    window.addEventListener("focus", read);
+    return () => {
+      asked = -1;
+      window.removeEventListener("focus", read);
+    };
+  }, [usesClaudeCode, active]);
   // A Codex stage in a repo whose .codex/ config Codex will skip, because the
   // project isn't trusted in Codex. Octopush never trusts it for the user.
   const usesCodex = !!selected && crewUsesCodex(effectiveStages, overrides);
@@ -803,6 +828,17 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
               >
                 <Info size={14} aria-hidden className="mt-px shrink-0 text-octo-mute" />
                 <span className="min-w-0 break-words">{homeInstructionsLine}</span>
+              </p>
+            )}
+            {userSettingsLine && (
+              <p
+                data-tour="direct-launcher-user-settings"
+                data-testid="launcher-claude-user-settings"
+                title="This crew's Claude Code stages may run without your own Claude Code settings. The run can still begin."
+                className={`octo-rise-in ${NOTE} text-octo-warning`}
+              >
+                <AlertTriangle size={14} aria-hidden className="mt-px shrink-0" />
+                <span className="min-w-0 break-words">{userSettingsLine}</span>
               </p>
             )}
             <RetiringModelLine

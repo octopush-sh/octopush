@@ -44,7 +44,6 @@
 //! never reach [`apply`]).
 
 use std::path::Path;
-use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
@@ -137,9 +136,8 @@ impl ShareOutcome {
 /// Whether git ignores `name` (relative to `dir`). Anything but a clear "yes"
 /// (git missing, not a repo) counts as not ignored: fail closed.
 fn git_ignores(dir: &Path, name: &str) -> bool {
-    Command::new("git")
+    crate::own_git::own_git(dir)
         .args(["check-ignore", "-q", "--", name])
-        .current_dir(dir)
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
@@ -171,9 +169,8 @@ pub fn candidates(root: &Path) -> ShareSpec {
 
 /// The repo's shared git dir as seen from `worktree` (`--git-common-dir`).
 fn common_git_dir(worktree: &Path) -> Option<std::path::PathBuf> {
-    let out = Command::new("git")
+    let out = crate::own_git::own_git(worktree)
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .current_dir(worktree)
         .output()
         .ok()?;
     if !out.status.success() {
@@ -239,9 +236,8 @@ fn exclude_links(worktree: &Path, names: &[String]) {
 /// The worktree's own git directory (`.git/worktrees/<name>` for a linked
 /// worktree).
 fn own_git_dir(worktree: &Path) -> Option<std::path::PathBuf> {
-    let out = Command::new("git")
+    let out = crate::own_git::own_git(worktree)
         .args(["rev-parse", "--absolute-git-dir"])
-        .current_dir(worktree)
         .output()
         .ok()?;
     if !out.status.success() {
@@ -502,7 +498,7 @@ mod tests {
     use super::*;
 
     fn git(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
+        let out = std::process::Command::new("git")
             .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
             .args(args)
             .current_dir(dir)

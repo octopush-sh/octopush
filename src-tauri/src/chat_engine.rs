@@ -8835,12 +8835,9 @@ impl ChatEngine {
 /// `git status --porcelain` inside `workspace_path`. Used to credit file
 /// changes to the current agent turn when a tool other than write_file
 /// (e.g. run_command with sed) is what actually modified the file.
-fn git_status_files(workspace_path: &std::path::Path) -> std::collections::HashSet<String> {
+pub(crate) fn git_status_files(workspace_path: &std::path::Path) -> std::collections::HashSet<String> {
     let mut files = std::collections::HashSet::new();
-    let output = std::process::Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(workspace_path)
-        .output();
+    let output = crate::own_git::on_index(workspace_path).args(["status", "--porcelain"]).output();
     let Ok(output) = output else { return files };
     if !output.status.success() {
         return files;
@@ -10900,6 +10897,10 @@ mod tests {
         let marker = format!("octopush-sandbox-escape-{}.txt", std::process::id());
         std::os::unix::fs::symlink(&home, wp.join("link")).unwrap();
 
+        // One inside works, so what stops the other is not a sandbox that
+        // didn't start.
+        let (msg, ok) = execute_tool(wp, "write_file", &serde_json::json!({"path": "in.txt", "content": "x"}), Some(&roots));
+        assert!(ok, "a write inside the workspace works: {msg}");
         let (msg, ok) = execute_tool(
             wp,
             "write_file",
@@ -10909,7 +10910,7 @@ mod tests {
         let escaped = std::path::Path::new(&home).join(&marker);
         let existed = escaped.exists();
         let _ = std::fs::remove_file(&escaped); // best-effort cleanup
-        assert!(!ok, "symlink traversal must be blocked by the kernel: {msg}");
+        assert!(!ok && msg.contains("not permitted"), "symlink traversal must be blocked by the kernel: {msg}");
         assert!(!existed, "nothing may be written outside the workspace ($HOME)");
     }
 
@@ -12648,7 +12649,7 @@ mod tests {
         assert!(gate < cont.find("update_chat_message_content(").unwrap());
         // Nothing in the director writes a row around them.
         let turn = src.find("async fn run_agentic_turn(").unwrap();
-        let loop_body = &src[turn..turn + src[turn..].find("\nfn git_status_files").unwrap()];
+        let loop_body = &src[turn..turn + src[turn..].find("\npub(crate) fn git_status_files").unwrap()];
         assert!(!loop_body.contains(".insert_chat_message("), "the director writes rows only through the writers");
     }
 
@@ -12839,7 +12840,7 @@ mod tests {
     fn the_director_marks_what_winds_down_after_stop() {
         let engine = include_str!("chat_engine.rs");
         let turn = engine.find("async fn run_agentic_turn(").unwrap();
-        let body = &engine[turn..turn + engine[turn..].find("\nfn git_status_files").unwrap()];
+        let body = &engine[turn..turn + engine[turn..].find("\npub(crate) fn git_status_files").unwrap()];
         let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("the director's loop no longer has: {s}"));
         let command = at("backstop.set_winding(Some(crate::talk_stop::Winding::Command));");
         assert!(command < at("let join_result = loop {"), "marked before the command's wait");
@@ -12873,7 +12874,7 @@ mod tests {
         let claim = body.find("if !backstop.claim_note() {").expect("finish_stopped claims the note");
         assert!(claim < body.find("self.finish_with_note(").unwrap(), "{body}");
         let turn = engine.find("async fn run_agentic_turn(").unwrap();
-        let loop_body = &engine[turn..turn + engine[turn..].find("\nfn git_status_files").unwrap()];
+        let loop_body = &engine[turn..turn + engine[turn..].find("\npub(crate) fn git_status_files").unwrap()];
         assert!(!loop_body.contains("STOPPED_NOTE"), "the turn writes the note only through finish_stopped");
         let stops = loop_body.matches("self.finish_stopped(").count();
         assert!(stops >= 6, "{stops}");

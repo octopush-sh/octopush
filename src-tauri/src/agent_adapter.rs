@@ -1494,9 +1494,10 @@ pub fn user_hooks_off_note() -> Option<String> {
 }
 
 /// [`user_hooks_off_line`] when the settings file at `path` turns hooks off;
-/// `None` when it doesn't, or is missing or doesn't parse. Read-only.
+/// `None` when it doesn't, or is missing or doesn't load. Read-only, through
+/// the same reader as the Readiness row for a broken file (#1937).
 pub(crate) fn user_hooks_off_at(path: &Path, home: Option<&Path>) -> Option<String> {
-    let doc = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    let doc = crate::repo_hooks::user_settings_at(path).loaded();
     user_hooks_disabled(doc.as_ref()).then(|| user_hooks_off_line(path, home))
 }
 
@@ -2656,6 +2657,10 @@ mod tests {
         assert_eq!(at(Some("{}")), None);
         let note = at(Some(r#"{"disableAllHooks": true}"#)).unwrap();
         assert!(note.contains("disableAllHooks in ~/settings.json"), "{note}");
+        // The reader the Readiness row shares (#1937) skips a byte order mark.
+        assert!(at(Some("\u{feff}{\"disableAllHooks\": true}")).is_some(), "a leading BOM");
+        assert_eq!(at(Some("[]")), None, "not an object");
+        std::fs::write(&file, r#"{"disableAllHooks": true}"#).unwrap();
         // The file is only read.
         assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"{"disableAllHooks": true}"#);
     }
