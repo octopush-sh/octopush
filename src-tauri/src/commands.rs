@@ -3497,7 +3497,7 @@ pub async fn get_run(
 
 /// What [`get_run`] answers, from the store alone.
 pub(crate) async fn run_detail(store: &parking_lot::Mutex<crate::db::Db>, run_id: &str) -> AppResult<serde_json::Value> {
-    let (run, stages, unreported, ran, (refused, evidence), (contexts, compacts), posture, first_build, journal, ends_with, earlier_loops) = {
+    let (run, stages, unreported, (ran, tiers), (refused, evidence), (contexts, compacts), posture, first_build, journal, ends_with, earlier_loops) = {
         let db = store.lock();
         let run = db.get_run(run_id)?;
         let first_build = match &run {
@@ -3516,7 +3516,7 @@ pub(crate) async fn run_detail(store: &parking_lot::Mutex<crate::db::Db>, run_id
             run,
             db.list_run_stages(run_id)?,
             db.usage_unreported_stage_ids(run_id)?,
-            db.ran_models(run_id)?,
+            (db.ran_models(run_id)?, db.service_tiers(run_id)?),
             (db.refused_call_counts(run_id)?, db.stage_evidence(run_id)?),
             (db.stage_contexts(run_id)?, db.stage_compact_points(run_id)?),
             db.run_posture(run_id)?,
@@ -3546,6 +3546,13 @@ pub(crate) async fn run_detail(store: &parking_lot::Mutex<crate::db::Db>, run_id
                     "ranModel".into(),
                     ran.get(&s.id).map_or(serde_json::Value::Null, |m| serde_json::Value::String(m.clone())),
                 );
+                // A Codex stage on a service tier Octopush can't price (#1938):
+                // the tier (or `unreadable`), null when it is priced.
+                let tier = tiers.get(&s.id).filter(|t| {
+                    crate::token_engine::prices_at_speed(model, crate::token_engine::prices_in(router.as_deref(), model), Some(t.as_str()))
+                        .is_none()
+                });
+                obj.insert("unpricedTier".into(), tier.map_or(serde_json::Value::Null, |t| serde_json::Value::String(t.clone())));
                 obj.insert("refusedCalls".into(), serde_json::Value::from(refused.get(&s.id).copied().unwrap_or(0)));
                 // The checks its last attempt ran and the claims they don't
                 // back (#1483); null when it ran none and claimed none.
@@ -10938,6 +10945,17 @@ pub async fn codex_trust_note(workspace_path: String) -> AppResult<Option<CodexT
     })
     .await
     .map_err(|e| AppError::Other(format!("codex trust task failed: {e}")))
+}
+
+/// Direct launcher, for a crew with a Codex stage: the amber line naming the
+/// service tier the user's Codex config sets and the file it comes from,
+/// which leaves those stages unpriced (#1938). Reads Codex's config only;
+/// `None` on the standard tier or with no config.
+#[tauri::command]
+pub async fn codex_service_tier_note() -> AppResult<Option<String>> {
+    tokio::task::spawn_blocking(|| crate::codex_service_tier::tier_note(&crate::codex_service_tier::user_codex_service_tier()))
+        .await
+        .map_err(|e| AppError::Other(format!("codex service tier task failed: {e}")))
 }
 
 #[derive(serde::Serialize, Clone, Debug, PartialEq)]

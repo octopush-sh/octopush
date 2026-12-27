@@ -894,13 +894,55 @@ pub fn fast_prices(model: &str, base: ModelPrices) -> Option<ModelPrices> {
 }
 
 /// The prices of a request at `speed`: `base` at standard speed (or no
-/// speed reported), [`fast_prices`] in fast mode. `None` means unpriced.
+/// speed reported), [`fast_prices`] in fast mode. A speed this table doesn't
+/// know (a Codex stage's service tier with no row here, #1938) is unpriced,
+/// never the standard rate. `None` means unpriced.
 pub fn prices_at_speed(model: &str, base: Option<ModelPrices>, speed: Option<&str>) -> Option<ModelPrices> {
-    if is_fast(speed) {
-        base.and_then(|b| fast_prices(model, b))
-    } else {
-        base
+    match speed {
+        Some(SPEED_FAST) => base.and_then(|b| fast_prices(model, b)),
+        s if is_standard_speed(s) => base,
+        _ => None,
     }
+}
+
+/// A speed or service tier billed at the standard rate: none reported,
+/// Claude's `"standard"` (`"normal"` in its telemetry), and the API's
+/// `"default"` tier.
+pub fn is_standard_speed(speed: Option<&str>) -> bool {
+    matches!(speed, None | Some("standard") | Some("normal") | Some("default"))
+}
+
+// ─── Codex service tier ───────────────────────────────────────────────
+//
+// A Codex stage follows the user's `service_tier` in ~/.codex/config.toml
+// (https://learn.chatgpt.com/docs/config-file/config-reference.md: "fast"
+// maps to the request value "priority"), which Octopush doesn't pin. The
+// stage is priced on its tier only when this table has a row for the model
+// at that tier ([`prices_at_speed`]: `fast` scales by
+// [`fast_mode_multiplier`], which lists no OpenAI model yet), so today any
+// tier but the standard one is unpriced. Its DIRECT row carries the tier in
+// `speed`, so the re-pricer keeps it unpriced too.
+
+/// The stage-row value of a Codex stage whose config couldn't be read: its
+/// tier is unknown, so it is unpriced.
+pub const SERVICE_TIER_UNREADABLE: &str = "unreadable";
+
+/// A Codex stage's cost on `tier` (`None`: the standard tier): `standard`,
+/// its cost at the standard rate, on the standard tier; on another, its cost
+/// at that tier's prices, or `None` (unpriced) when there are none.
+pub fn cost_at_service_tier(
+    model: &str,
+    tier: Option<&str>,
+    standard: f64,
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_creation: u64,
+) -> Option<f64> {
+    if is_standard_speed(tier) {
+        return Some(standard);
+    }
+    prices_at_speed(model, prices_for(model), tier).map(|p| p.cost(input, output, cache_read, cache_creation))
 }
 
 // ─── Inference geography ──────────────────────────────────────────────

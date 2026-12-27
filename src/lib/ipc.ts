@@ -513,6 +513,11 @@ export interface RunStage {
    *  `system/init` named another than `agentModel` (set by `get_run`; #791).
    *  null/absent = it ran on the model it asked for. */
   ranModel?: string | null;
+  /** The service tier a Codex stage's last attempt ran on, when Octopush has
+   *  no price for it (`fast`, or `unreadable` when Codex's config couldn't be
+   *  read; set by `get_run`; #1938): its spend reads "unpriced", never at the
+   *  standard rate. null/absent = priced. */
+  unpricedTier?: string | null;
   /** How many tool calls Claude Code refused in the stage's last attempt
    *  (its result event's `permission_denials`; set by `get_run`; #893).
    *  0/absent = none. Each is in the stage's journal as "refused · …". */
@@ -2778,6 +2783,10 @@ export const ipc = {
   /** The launcher's untrusted-Codex-project line for `workspacePath`, or null. Reads Codex's config only. */
   codexTrustNote: (workspacePath: string) =>
     invoke<CodexTrustNote | null>("codex_trust_note", { workspacePath }),
+  /** The launcher's amber line naming the service tier the user's Codex config sets and its file,
+   *  which leaves Codex stages unpriced (#1938); null on the standard tier. Reads Codex's config only. */
+  codexServiceTierNote: () =>
+    invoke<string | null>("codex_service_tier_note"),
   /** The hooks, MCP servers and skill shell commands the repo's own Claude Code config runs in this workspace, or null. Read-only. */
   repoHooksNotice: (workspacePath: string, workspaceId: string) =>
     invoke<RepoHooksNotice | null>("repo_hooks_notice", { workspacePath, workspaceId }),

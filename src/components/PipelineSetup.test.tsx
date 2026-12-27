@@ -35,6 +35,7 @@ const floorNoteMock = vi.hoisted(() => vi.fn());
 const knownBadMock = vi.hoisted(() => vi.fn());
 const homeInstructionsMock = vi.hoisted(() => vi.fn());
 const codexTrustMock = vi.hoisted(() => vi.fn());
+const codexTierMock = vi.hoisted(() => vi.fn());
 const repoHooksMock = vi.hoisted(() => vi.fn());
 const skillShellOffMock = vi.hoisted(() => vi.fn());
 const setSkillShellOffMock = vi.hoisted(() => vi.fn());
@@ -51,7 +52,7 @@ vi.mock("../lib/ipc", async (importOriginal) => {
   return {
     ...actual,
     ipc: {
-      ...actual.ipc, estimateRunCost: estimateMock, claudeCliVersion: cliVersionMock, claudeModelFloorNote: floorNoteMock, claudeKnownBadNote: knownBadMock, claudeHomeInstructionsNote: homeInstructionsMock, codexTrustNote: codexTrustMock, repoHooksNotice: repoHooksMock,
+      ...actual.ipc, estimateRunCost: estimateMock, claudeCliVersion: cliVersionMock, claudeModelFloorNote: floorNoteMock, claudeKnownBadNote: knownBadMock, claudeHomeInstructionsNote: homeInstructionsMock, codexTrustNote: codexTrustMock, codexServiceTierNote: codexTierMock, repoHooksNotice: repoHooksMock,
       skillShellOff: skillShellOffMock, setSkillShellOff: setSkillShellOffMock, acknowledgeRepoHooks: acknowledgeHooksMock,
       listRepoCrews: repoCrewsMock, readRepoCrew: readRepoCrewMock,
       planAutoResumeDefault: planResumeDefaultMock, modelRetirements: retirementsMock, managedClaudeEffort: managedEffortMock,
@@ -95,6 +96,8 @@ beforeEach(() => {
   homeInstructionsMock.mockResolvedValue(null);
   codexTrustMock.mockReset();
   codexTrustMock.mockResolvedValue(null);
+  codexTierMock.mockReset();
+  codexTierMock.mockResolvedValue(null);
   repoHooksMock.mockReset();
   repoHooksMock.mockResolvedValue(null);
   skillShellOffMock.mockReset();
@@ -815,6 +818,33 @@ describe("PipelineSetup Claude Code version preflight", () => {
     await act(async () => {});
     expect(codexTrustMock).not.toHaveBeenCalled();
     expect(screen.queryByTestId("launcher-codex-trust")).not.toBeInTheDocument();
+  });
+
+  it("names the Codex service tier the config sets, which leaves its stages unpriced, and still lets the run begin", async () => {
+    codexTierMock.mockResolvedValue(
+      "Codex runs on the `fast` service tier (service_tier in ~/.codex/config.toml), which Octopush can't price yet: its Codex stages read unpriced, not at the standard rate.",
+    );
+    storeState.pipelines = [cliPipe("gpt-5-codex")];
+    const onBegin = vi.fn();
+    render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={onBegin} executingRun={false} onEditPipeline={vi.fn()} />);
+    const line = await screen.findByTestId("launcher-codex-tier");
+    expect(line).toHaveTextContent("`fast` service tier");
+    expect(line).toHaveTextContent("~/.codex/config.toml");
+    fireEvent.click(screen.getByRole("button", { name: /Begin the run/i }));
+    expect(onBegin).toHaveBeenCalled();
+  });
+
+  it("does not read the Codex service tier for a crew without a Codex stage, nor show a line on the standard tier", async () => {
+    storeState.pipelines = [cliPipe("claude-sonnet-5-5")];
+    const { unmount } = render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={vi.fn()} executingRun={false} onEditPipeline={vi.fn()} />);
+    await act(async () => {});
+    expect(codexTierMock).not.toHaveBeenCalled();
+    unmount();
+    storeState.pipelines = [cliPipe("gpt-5-codex")];
+    render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={vi.fn()} executingRun={false} onEditPipeline={vi.fn()} />);
+    await act(async () => {});
+    expect(codexTierMock).toHaveBeenCalled();
+    expect(screen.queryByTestId("launcher-codex-tier")).not.toBeInTheDocument();
   });
 
   it("shows what the repo's own hooks and MCP servers run for a Claude Code crew, and says the sandbox holds them", async () => {

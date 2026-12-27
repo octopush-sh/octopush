@@ -6171,7 +6171,8 @@ fn stage_is_read_only(stage: &StageSpec) -> bool {
 /// the run meter stays truthful. Pure.
 pub fn fail_keeping_usage(outcome: StageOutcome, msg: &str) -> StageOutcome {
     StageOutcome {
-        cli: Default::default(),
+        // Its cost is priced on this tier (#1938): the ledger needs it.
+        cli: crate::orchestrator::types::CliOutcomeMeta { service_tier: outcome.cli.service_tier, ..Default::default() },
         peer_spend: outcome.peer_spend,
         input_tokens: outcome.input_tokens,
         output_tokens: outcome.output_tokens,
@@ -6226,7 +6227,29 @@ impl CliRunner {
     /// A resumed Claude stage whose `--resume` came back on an empty
     /// conversation ([`ResumeWatch`]) is stopped and runs fresh ONCE the same
     /// way, with its full input and any feedback; the attempt journals why.
+    ///
+    /// A Codex stage is then priced on the service tier the user's Codex
+    /// config sets (#1938, [`apply_service_tier`]), journaled once.
     async fn run_stage(
+        &self,
+        stage: &StageSpec,
+        input: &StageInput,
+        ctx: &StageContext,
+    ) -> AppResult<StageOutcome> {
+        if dialect_for_model(&stage.agent_model) != CliDialect::Codex {
+            return self.run_stage_attempts(stage, input, ctx).await;
+        }
+        let tier = tokio::task::spawn_blocking(crate::codex_service_tier::user_codex_service_tier)
+            .await
+            .unwrap_or(crate::codex_service_tier::CodexServiceTier::Standard);
+        if let Some(note) = crate::codex_service_tier::tier_note(&tier) {
+            crate::orchestrator::live::LiveEmitter::new(ctx.events.as_ref(), &ctx.run_id, &ctx.stage_id).notice(&note);
+        }
+        let outcome = self.run_stage_attempts(stage, input, ctx).await?;
+        Ok(apply_service_tier(outcome, &stage.agent_model, tier.recorded()))
+    }
+
+    async fn run_stage_attempts(
         &self,
         stage: &StageSpec,
         input: &StageInput,
@@ -7558,6 +7581,26 @@ pub(crate) fn merge_resume_fallback(resumed: StageOutcome, mut fresh: StageOutco
     fresh.cli.usage_unreported |= resumed.cli.usage_unreported || resumed_stopped;
     fresh.cli.usage_unreported_journaled = fresh.cli.usage_unreported && journaled;
     fresh
+}
+
+/// A Codex stage's outcome priced on `tier`, its service tier (`None`: the
+/// standard one) (#1938): at that tier's prices when the table has them,
+/// else at $0 with its tokens kept, which the ledger books unpriced. Never
+/// the standard rate. The tier rides on the outcome for the drive. Pure.
+pub(crate) fn apply_service_tier(mut outcome: StageOutcome, model: &str, tier: Option<String>) -> StageOutcome {
+    let Some(tier) = tier else { return outcome };
+    outcome.cost_usd = crate::token_engine::cost_at_service_tier(
+        model,
+        Some(&tier),
+        outcome.cost_usd,
+        outcome.input_tokens,
+        outcome.output_tokens,
+        outcome.cache_read_tokens,
+        outcome.cache_creation_tokens,
+    )
+    .unwrap_or(0.0);
+    outcome.cli.service_tier = Some(tier);
+    outcome
 }
 
 /// A failed Claude stage on a gateway model ([`is_gateway_model`]) whose

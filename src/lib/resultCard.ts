@@ -216,7 +216,7 @@ export function costRow(run: Run, stages: RunStage[]): ReceiptRow {
   const loops = stages.reduce((n, s) => n + (s.loopTargetPosition != null ? s.loopIterations : 0), 0);
   const ran = stages.filter((s) => s.status === "done" || s.status === "awaiting_checkpoint").length;
   const shape = `${ran} ${ran === 1 ? "stage" : "stages"} · ${loops} review ${loops === 1 ? "loop" : "loops"}`;
-  const blind = stages.some((s) => s.unpricedModel || s.usageUnreported);
+  const blind = stages.some((s) => s.unpricedModel || !!s.unpricedTier || s.usageUnreported);
   const value = run.budgetUsd != null ? `${spent} of ${formatUsd(run.budgetUsd)}` : `${spent} · no budget was set`;
   if (blind) {
     return {

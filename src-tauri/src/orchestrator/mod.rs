@@ -1945,6 +1945,10 @@ impl Orchestrator {
         // An API stage's inference geography, for its DIRECT row (the
         // re-pricer applies it). `None` clears an earlier attempt's.
         self.db.lock().set_run_stage_inference_geo(&stage.id, outcome.cli.inference_geo.as_deref())?;
+        // A Codex stage's service tier when it isn't the standard one (#1938),
+        // for its DIRECT row (unpriced while the tier has no price) and its
+        // card. `None` clears an earlier attempt's.
+        self.db.lock().set_run_stage_service_tier(&stage.id, outcome.cli.service_tier.as_deref())?;
         // An API stage's requests with no price that its figures leave out:
         // each its own $0 unpriced DIRECT row, carrying its geo.
         if !outcome.cli.unpriced_rows.is_empty() {

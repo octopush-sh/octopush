@@ -13,6 +13,7 @@ pub mod connection;
 pub mod claude_hooks;
 pub mod claude_login;
 pub mod claude_plan;
+pub mod codex_service_tier;
 pub mod codex_trust;
 mod commands;
 pub mod context;
@@ -593,6 +594,7 @@ pub fn run() {
             commands::claude_home_instructions_note,
             commands::claude_user_hooks_off_note,
             commands::codex_trust_note,
+            commands::codex_service_tier_note,
             commands::repo_hooks_notice,
             commands::acknowledge_repo_hooks,
             commands::unapproved_repo_hooks,
