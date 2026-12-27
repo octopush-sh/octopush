@@ -123,76 +123,36 @@ def regexes(names, size, start="^" + C, end="(/|$)"):
     return ["(regex %s)" % pieces(start + "(" + "|".join(s) + ")" + end) for s in out]
 
 
-WRITE = "file-write*"
+FILL = "(deny file-write*\n%s)\n" % "".join("  %s\n" % r for r in regexes(UNLIKE[:2750], 4096))
 
 
-def length(blocks):
-    """The compiled length, which is told only when it is over the limit."""
-    how, _, err, _ = run(profile(blocks), "true")
-    m = re.search(r"data object length (\d+)", err)
-    return int(m.group(1)) if m else (how + " " + err)
+def length(prof):
+    r = subprocess.run(["/usr/bin/sandbox-exec", "-p", prof, "/usr/bin/true"], capture_output=True)
+    m = re.search(r"data object length (\d+)", r.stderr.decode())
+    return int(m.group(1)) if m else 0
 
 
-F = UNLIKE[:2750]
-FILL = regexes(F, 4096)
-L0 = length([(WRITE, FILL)])
-print("filler of 2750 unlike names:", L0, "| in two operations:", length([(op, FILL) for op in W2]), "| in 900 byte regexes:", length([(WRITE, regexes(F, 900))]),
-      "| a rule a regex:", length([(WRITE, [r]) for r in FILL]), "| twice:", length([(WRITE, FILL + FILL)]))
-for n in (3000, 3500, 4000, 5000):
-    print("  %d unlike names: %s" % (n, length([(WRITE, regexes(UNLIKE[:n], 4096))])))
-for n in (4000, 5000, 6000):
-    print("  %d word names: %s   %d alike names: %s" % (n, length([(WRITE, regexes(WORDY[:n], 4096))]), n, length([(WRITE, regexes(ALIKE[:n], 4096))])), flush=True)
+NONE = length("(version 1)\n(allow default)\n" + FILL)
+print("the filler alone:", NONE)
+import glob
 
+B = "/Users/Shared/probe-seat"
+bad = 0
+for sb in sorted(glob.glob(B + "/*.sb")):
+    name, prof = os.path.basename(sb)[:-3], open(sb, encoding="utf-8").read()
 
-def adds(label, names=None, rules=None, per=None):
-    rules = rules if rules is not None else regexes(names, 4096)
-    got = length([(WRITE, FILL + rules)])
-    n = per or (len(names) if names else 1)
-    print("%-62s %s" % (label, "adds %d, %.1f each" % (got - L0, (got - L0) / n) if isinstance(got, int) and isinstance(L0, int) else got), flush=True)
+    def run(script):
+        t = time.time()
+        r = subprocess.run(["/usr/bin/sandbox-exec", "-p", prof, "/bin/bash", "-c", "{ %s\n} 2>&1" % script], capture_output=True)
+        return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace").strip()[:200], time.time() - t
 
-
-def rnd(chars, long, n=100):
-    out = set()
-    while len(out) < n:
-        out.add("".join(R.choice(chars) for _ in range(long)))
-    return sorted(out)
-
-
-az = "abcdefghijlmnopqrtuvwxyz"
-print("\n# what 100 more names add, all in the same folder")
-for long in (8, 17, 34, 68):
-    adds("letters, %d" % long, rnd(az, long))
-for long in (17, 34):
-    adds("digits, %d" % long, rnd("0123456789", long))
-    adds("s and k, %d" % long, rnd("sk", long))
-    adds("letters as written, %d" % long, None, ["(regex %s)" % pieces("^" + C + "(" + "|".join("/" + esc(x) for x in rnd(az, long)) + ")(/|$)")], 100)
-
-
-def raw(make, n=100):
-    return ["(regex %s)" % pieces("^" + C + "(" + "|".join(make() for _ in range(n)) + ")(/|$)")]
-
-
-ACC = [("\u00e1", "\u00c1", "a\u0301", "A\u0301"), ("\u00e9", "\u00c9", "e\u0301", "E\u0301"), ("\u00f3", "\u00d3", "o\u0301", "O\u0301"), ("\u00fa", "\u00da", "u\u0301", "U\u0301")]
-HAN = [chr(x) for x in range(0x4e00, 0x4e40)]
-for long in (17, 34):
-    adds("letters with an accent, %d" % long, None, raw(lambda: "/" + "".join("(" + "|".join(R.choice(ACC)) + ")" for _ in range(long))), 100)
-    adds("letters of three bytes, %d" % long, None, raw(lambda: "/" + "".join(R.choice(HAN) for _ in range(long))), 100)
-adds("runs of f, 16, after 6 letters", [x + "f" * 16 for x in rnd(az.replace("f", ""), 6)])
-adds("runs of s, 16, after 6 letters", [x + "s" * 16 for x in rnd(az, 6)])
-adds("any run after 6 letters", None, raw(lambda: "/" + ci("".join(R.choice(az) for _ in range(6))) + "[^/]+\\.x"), 100)
-
-print("\n# the way there")
-ten = rnd(az, 17)
-deep = "".join("/" + x for x in rnd(az, 17, 5))
-adds("the 100 in a folder beside, 17 letters", None, regexes(ten, 4096, "^" + C + "/" + ci(rnd(az, 17, 1)[0])), 100)
-adds("the 100 five folders of 17 down", None, regexes(ten, 4096, "^" + C + ci_path(deep)), 100)
-adds("the 100 from the root, 17 letters", None, regexes(ten, 4096, "^/" + ci(rnd(az, 17, 1)[0])), 100)
-adds("the 100, ending there", None, regexes(ten, 4096, "^" + C, "$"), 100)
-adds("the 100 by the other start, on its own", None, regexes(ten, 4096, "^" + D + C), 100)
-adds("the 100 by either start, optional", None, regexes(ten, 4096, "^(%s)?%s" % (D, C)), 100)
-adds("the 100 by either start, twice the regexes", None, regexes(ten, 4096) + regexes(ten, 4096, "^" + D + C), 100)
-for n in (1200, 1500):
-    print("%d unlike by either start, optional: %s; twice the regexes: %s" % (n, length([(WRITE, regexes(UNLIKE[:n], 4096, "^(%s)?%s" % (D, C)))]), length([(WRITE, regexes(UNLIKE[:n], 4096) + regexes(UNLIKE[:n], 4096, "^" + D + C))])), flush=True)
-adds("100 subpaths", None, ["(subpath %s)" % q(P + "/" + x) for x in ten], 100)
-adds("100 literals", None, ["(literal %s)" % q(P + "/" + x) for x in ten], 100)
-shutil.rmtree(H)
+    start = min(run("true")[3] for _ in range(3))
+    print("\n# %s: %d bytes, starts in %.2fs, takes %d of 65535 compiled" % (name, len(prof.encode()), start, length(prof + FILL) - NONE), flush=True)
+    for line in open(B + "/%s.checks" % name, encoding="utf-8").read().splitlines():
+        want, script = line.split("\t", 1)
+        code, out, itself, took = run(script)
+        # Anything sandbox-exec says itself is neither.
+        good = not itself and code >= 0 and (code == 0 if want == "ok" else code != 0 and "not permitted" in out)
+        bad += not good
+        print("%-4s %-7s exit %s %.2fs %s %s" % ("GOOD" if good else "BAD", "taken" if want == "ok" else "refused", code, took, itself, "" if good else script.replace(B, "")[:120] + " | " + out[-160:]), flush=True)
+print("\nBAD in all: %d" % bad)
