@@ -214,6 +214,9 @@ pub(crate) fn downstream_of(
 pub(crate) const BLOCKER_FEEDBACK_HEADER: &str =
     "You paused and asked the director; here are their decisions — proceed with these and do not ask again unless a NEW blocking ambiguity arises:\n";
 
+/// The journal line of a stage the director's Pause parked before it started.
+pub(crate) const PAUSED_BY_DIRECTOR: &str = "paused by the director";
+
 /// A decision named a stage that is no longer waiting for one.
 pub(crate) fn stale_stage_error() -> AppError {
     AppError::Other("This stage was already decided — refresh to see what's waiting.".into())
@@ -2686,7 +2689,7 @@ impl Orchestrator {
             serde_json::json!({
                 "runId": run_id,
                 "stageId": stage_id,
-                "entry": { "kind": "notice", "text": "paused by the director" },
+                "entry": { "kind": "notice", "text": PAUSED_BY_DIRECTOR },
             }),
         );
         self.emit_run_update(run_id);

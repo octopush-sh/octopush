@@ -214,14 +214,17 @@ enum Lease {
 }
 
 /// Reserve and confirm the lease again, riding out transient database
-/// errors (a busy database is not "someone else owns it").
+/// errors (a busy database is not "someone else owns it"). A reserve is
+/// refused while any fresh lease holds the run, our own included: one an
+/// earlier attempt reserved before its confirm failed. So the confirm, which
+/// only takes the lease under our nonce, is what tells ours from another's.
 async fn retake_lease(db: &Arc<Mutex<Db>>, run_id: &str, nonce: &str) -> Lease {
     let pid = std::process::id() as i64;
     for attempt in 1..=LEASE_RETRIES {
         let reserved = db.lock().reserve_worker_lease(run_id, nonce);
         let taken = match reserved {
-            Ok(true) => db.lock().confirm_worker_lease(run_id, nonce, pid),
-            refused => refused,
+            Ok(_) => db.lock().confirm_worker_lease(run_id, nonce, pid),
+            Err(e) => Err(e),
         };
         match taken {
             Ok(true) => return Lease::Ours,
@@ -587,17 +590,19 @@ mod tests {
 
     #[test]
     fn the_lease_is_taken_back_after_a_plan_wait() {
-        let retake = |nonce: &'static str| {
+        let retake = |nonce: &'static str, cleared: bool| {
             within(20, move || {
                 let (_dir, db, run) = leased_run();
-                if nonce == "nonce" {
+                if cleared {
                     // As the drive's end leaves it.
                     db.lock().clear_worker_lease(&run, "nonce").unwrap();
                 }
                 block_on(retake_lease(&db, &run, nonce))
             })
         };
-        assert_eq!((retake("nonce"), retake("another")), (Lease::Ours, Lease::Theirs));
+        assert_eq!((retake("nonce", true), retake("another", false)), (Lease::Ours, Lease::Theirs));
+        // Reserved by an attempt whose confirm then failed: still ours.
+        assert_eq!(retake("nonce", false), Lease::Ours);
     }
 
     /// A store with no tables: every read and write of it fails.
