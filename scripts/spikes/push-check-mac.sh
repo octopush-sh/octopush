@@ -80,7 +80,7 @@ table="$T/table"
 # A line of a program's output, with nothing of this machine in it.
 clean() {
   printf '%s' "$1" | head -n 1 | tr -d '\r|`' | perl -pe '
-    BEGIN { @paths = grep { length } @ENV{qw(SPIKE_TMP SPIKE_HOME)}; @names = grep { length } @ENV{qw(SPIKE_WHO SPIKE_HOST)} }
+    BEGIN { @paths = grep { length > 1 } @ENV{qw(SPIKE_TMP SPIKE_HOME)}; @names = grep { length } @ENV{qw(SPIKE_WHO SPIKE_HOST)} }
     for my $path (@paths) { s/\Q$path\E/.../g }
     for my $name (@names) { s/(?<![A-Za-z0-9])\Q$name\E(?![A-Za-z0-9])/.../g }' | cut -c 1-160
 }
@@ -350,7 +350,7 @@ if [ -n "$mac" ]; then
     row "A sandboxed command (writes confined): does it reach the check's socket?" "$(connects "$writes")" "$version" "$rule"
     row "The first build's sandbox (only the loopback open): the same" "$(connects "$writes$closed")" "$version" "$rule"
     in_sandbox "$writes$closed" /bin/sh -c "mkdir '$stage/notes' && echo refused > '$stage/notes/note'" >/dev/null
-    row "Does either leave a note in the stage's own temporary folder?" "$([ -s "$stage/notes/note" ] && echo yes || echo no)" "$version" "$rule"
+    row "That one, the stricter: does it leave a note in the stage's own temporary folder?" "$([ -s "$stage/notes/note" ] && echo yes || echo no)" "$version" "$rule"
   fi
 else
   row "The check's socket and the notes folder, from a sandboxed command" "skipped: macOS only" "" "$rule"
@@ -412,6 +412,7 @@ EOF
   shell=/bin/bash; [ -x /bin/zsh ] && shell=/bin/zsh
   printf '#!/bin/sh\nexec "%s" "$@"\n' "$SPIKE_GIT" > "$T/other/git"; chmod 755 "$T/other/git"
   printf 'unalias git 2>/dev/null\nunset -f git 2>/dev/null\nexport PATH="%s:$PATH"\n' "$T/bin" > "$T/env.sh"
+  : > "$T/keychain"
   printf '#!/bin/sh\necho asked >> "%s"\nexit 44\n' "$T/keychain" > "$T/bin/security"; chmod 755 "$T/bin/security"
   mkdir -p "$T/project"
 
@@ -440,7 +441,7 @@ EOF
   row "The same, with startup files that put another folder first on PATH" "$(asked "$T/home-path")" "$version" "$file"
   row "With startup files that make \`git\` an alias" "$(asked "$T/home-alias")" "$version" "$file"
   row "The same alias, and \`CLAUDE_ENV_FILE\` naming a file of ours" "$(asked "$T/home-alias" CLAUDE_ENV_FILE="$T/env.sh")" "$version" "$file"
-  say "It asked for the keychain $(grep -c . "$T/keychain" 2>/dev/null || true) times, and was told it is empty."
+  say "It asked for the keychain $(grep -c . "$T/keychain" || true) times, and was told that it is empty."
 fi
 
 echo
