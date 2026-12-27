@@ -6276,7 +6276,7 @@ impl CliRunner {
         // instructions still shape the stage via the system prompt.
         // CLI substrate has no `ask_director` tool — keep the strict never-ask
         // preamble by NOT appending the carve-out (`can_ask_director = false`).
-        let mut system = crate::orchestrator::roles::compose_stage_system_prompt(&stage.role_prompt, stage.role_environment, stage_is_read_only(stage), stage.loop_mode.clone(), stage.instructions.as_deref(), false);
+        let mut system = crate::orchestrator::roles::compose_stage_system_prompt(&stage.role_prompt, stage.role_environment, stage_is_read_only(stage), stage.loop_mode.clone(), stage.instructions.as_deref(), false, None);
         // Same skill instructions the API substrate gets. The CLI resolves
         // `/slug` itself only for its own interactive input; a stage prompt is
         // not that, so the body is inlined here rather than hoping the CLI

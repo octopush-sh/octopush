@@ -1,5 +1,5 @@
 // node --test scripts/routines/owned.test.mjs
-import { test } from "node:test";
+import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -14,6 +14,11 @@ import {
 import {
   parseMedia, recordable, catalogProblems, loadCatalog, resolveMedia, clipJobs, postsOf, releaseChanges, mp4Args, allClips,
 } from "./owned-media.mjs";
+
+// Every folder a test makes goes in this one, removed when the suite ends.
+const SUITE_TMP = mkdtempSync(join(tmpdir(), "owned-tests-"));
+process.env.TMPDIR = SUITE_TMP;
+after(() => { try { rmSync(SUITE_TMP, { recursive: true, force: true }); } catch { /* one a test closed */ } });
 
 delete process.env.GITHUB_ACTIONS;
 const BOT = "octopush-cycle[bot]";

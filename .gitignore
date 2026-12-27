@@ -76,3 +76,6 @@ vitest-summary.json
 
 # Vitest JSON reports written by local or agent runs
 vt-report.json
+
+# Scratch files of the lane agents
+.agent-tmp*
