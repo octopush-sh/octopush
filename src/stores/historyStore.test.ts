@@ -129,6 +129,15 @@ describe("historyStore", () => {
     expect(historySyncPullMock).toHaveBeenCalledWith({ healDetails: true });
   });
 
+  it("a backfill whose push fails or is held makes no pull, so nothing is healed", async () => {
+    // `commands::push_history` counts on it: a held push lists the details
+    // that wait itself.
+    historySyncPushAllMock.mockRejectedValue(new Error("A credential you saved couldn't be read, so your runs wait."));
+
+    await expect(useHistoryStore.getState().backfill()).rejects.toThrow("couldn't be read");
+    expect(historySyncPullMock).not.toHaveBeenCalled();
+  });
+
   it("syncOnLaunch stays silent when not entitled / offline", async () => {
     historySyncPushAllMock.mockRejectedValue(new Error("upgrade required"));
 

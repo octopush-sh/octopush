@@ -29905,6 +29905,15 @@ mod secret_guard_tests {
         assert_eq!(redact_text(&text, &[]), clean);
     }
 
+    /// A value near a key id goes whole, and not only the part of it that
+    /// reads like the id's secret.
+    #[test]
+    fn a_value_beside_an_aws_key_id_is_redacted_whole() {
+        let (id, secret, value) = (format!("AKIA{}", rnd(41, 16, UPPER)), rnd(7, 40, B62), format!("{}%29{}", rnd(3, 4, B62), rnd(9, 40, B62)));
+        let text = format!("{id} {secret}\naccess_token: '{value}'");
+        assert_eq!(redact_text(&text, &[]), "[redacted] [redacted]\naccess_token: '[redacted]'");
+    }
+
     /// JSON inside a shell command, or inside other JSON: its quotes are
     /// escaped, and the value ends before the backslash of its last one.
     #[test]
@@ -29975,6 +29984,9 @@ mod secret_guard_tests {
             assert_eq!(redact_line(&line, &[]), kept(&line));
             assert_eq!(crate::withhold::Withholder::new(&[]).text(&line), kept(&line));
         }
+        // One whose name stands in a value between escaped quotes.
+        let line = format!(r#"{{\"password\": \"the_names_of_all_api_key": "{v}""#);
+        assert!(!redact_line(&line, &[]).contains(&v));
         for line in [format!(r#"password=\"the_names_of_all_api_key="{v}""#), format!(r#"{{\"body\": "api_key": "{v}\""#)] {
             assert_eq!(scan_one("src/app.ts", &[&line]).len(), 1, "{line}");
         }
@@ -38755,7 +38767,9 @@ mod sync_contract_tests {
         let held = status::snapshot();
         assert_eq!((held.history_runs_held, &held.history_held_details), (true, &vec![run.id.clone()]));
         assert!(!held.is_empty());
+        // Turning sync off forgets both.
         status::forget(SyncKind::History);
+        assert_eq!(status::snapshot(), Default::default());
         *mcp.unreadable.lock() = None;
         keep(Err("not JSON".into()));
         orch.upload_ended_run(&run.id).unwrap().await.unwrap();
@@ -38794,6 +38808,65 @@ mod sync_contract_tests {
         assert!(requests(&seen)[4].body.contains(&run.id));
         // Nothing waits: the line is gone.
         assert!(status::snapshot().history_held_details.is_empty() && !status::snapshot().history_runs_held);
+        crate::sync::test_keychain::set(None);
+        test_settings_path::set(None);
+    }
+
+    /// As the app does it: the backfill, and no pull after it when it answers
+    /// with an error (`historyStore.backfill`).
+    #[tokio::test]
+    async fn a_held_backfill_keeps_the_newest_details_for_a_later_launch() {
+        reset(true, false);
+        let (db, eleventh, _, dir) = run_with_task("Look at the orders page.");
+        test_settings_path::set(Some(dir.path().join("settings.json")));
+        let mcp = Arc::new(crate::mcp::secrets::MemoryStore::with(&[("sample/SAMPLE_VALUE", "words-for-a-server")]));
+        crate::sync::test_keychain::set(Some((Ok(sample_server()), mcp.clone(), Arc::new(crate::mcp::secrets::MemoryStore::default()))));
+        let ended = |db: &crate::db::Db| {
+            let id = db.create_run("sample-ws", &eleventh.pipeline_id, "Another.", None, None, &[]).unwrap();
+            db.set_run_status(&id, "completed", true).unwrap();
+            id
+        };
+        // The details of the tenth newest and of the one before it failed when
+        // they ended: the older one is past what a heal looks at.
+        let mut newest: Vec<String> = (0..10).map(|_| ended(&db)).collect();
+        let lacking = [eleventh.id.clone(), newest[0].clone()];
+        let going = db.create_run("sample-ws", &eleventh.pipeline_id, "Still going.", None, None, &[]).unwrap();
+        let db = parking_lot::Mutex::new(db);
+        let client = reqwest::Client::new();
+
+        *mcp.unreadable.lock() = Some("sample/SAMPLE_VALUE".into());
+        let answer = crate::commands::push_history(&client, &db).await;
+        assert!(answer.unwrap_err().to_string().contains("couldn't be read"));
+        assert_eq!(status::snapshot().history_held_details, newest, "the ten newest and no other, the oldest first");
+
+        // Ten more end, and the next launch can read it. The account holds the
+        // details of those ten, and says which two it lacks.
+        let later: Vec<String> = (0..10).map(|_| ended(&db.lock())).collect();
+        let disk = serde_json::to_string(&status::snapshot().for_disk()).unwrap();
+        status::with(|s| *s = crate::sync::SyncStatus::deserialize_lenient(&mut serde_json::Deserializer::from_str(&disk)).unwrap());
+        *mcp.unreadable.lock() = None;
+        let pulled: Vec<serde_json::Value> = [&eleventh.id].into_iter().chain(&newest).chain(&later).map(|id| serde_json::json!({
+            "run_id": id, "machine_id": THIS_MAC, "status": "completed",
+            "created_at": "2026-11-01T12:00:00+00:00", "has_detail": !lacking.contains(id),
+        })).collect();
+        let ok = || (200, r#"{"ok":true,"refused":[]}"#.to_string());
+        let mut script = vec![ok(), (200, serde_json::json!({ "runs": pulled }).to_string())];
+        script.extend((0..10).map(|_| ok()));
+        let (base, seen) = scripted(script).await;
+        test_net::set(Some(base), token());
+        assert_eq!(crate::commands::push_history(&client, &db).await.unwrap(), 21);
+        crate::commands::pull_history(&client, &db, Some(true)).await.unwrap();
+        let sent = requests(&seen);
+        let details: Vec<String> = sent[2..]
+            .iter()
+            .map(|r| {
+                assert_eq!(r.path(), "/api/sync-run-detail");
+                serde_json::from_str::<serde_json::Value>(&r.body).unwrap()["run_id"].as_str().unwrap().to_string()
+            })
+            .collect();
+        newest.reverse();
+        assert_eq!(details, newest, "and not the eleventh's");
+        assert!(status::snapshot().history_held_details.is_empty() && !sent.iter().any(|r| r.body.contains(&going)));
         crate::sync::test_keychain::set(None);
         test_settings_path::set(None);
     }
@@ -38837,6 +38910,11 @@ mod sync_contract_tests {
         let report = crate::sync::heal_run_details(&client, &blind, &Local(false)).await;
         assert_eq!(report.attempted, ["r9", "r8", "r3", "r2", "r1"]);
         assert_eq!(held(), ["r2"]);
+        // Too large to send, it never will be.
+        crate::sync::hold_details([&run_id(1)]);
+        let large = crate::sync::TrimmedDetail::unmeasured(crate::sync::SyncRunDetail { run_id: run_id(1), stages: Vec::new(), withheld: 0 });
+        assert_eq!(crate::sync::push_run_detail(&client, large).await, PushOutcome::Refused);
+        assert_eq!(held(), ["r2"]);
         // Nor does one stop waiting when its request fails.
         let none = crate::sync::RunPull { incremental: true, ..Default::default() };
         crate::sync::heal_run_details(&client, &none, &Local(false)).await;
@@ -38859,11 +38937,15 @@ mod sync_contract_tests {
         crate::sync::hold_details([&"r1".to_string()]);
         let mut s = AppSettings { history_sync_enabled: true, ..Default::default() };
         crate::sync::merge_status_into(&mut s);
+        // With nothing else recorded, it is still something to keep.
+        let file = serde_json::to_value(&s).unwrap();
+        assert_eq!(file["lastSyncAttempt"], serde_json::json!({ "history": null, "library": null, "historyHeldDetails": ["r1"] }));
+        assert!(!crate::sync::SyncStatus { history_runs_held: true, ..Default::default() }.is_empty());
         let read = |attempt: serde_json::Value| -> Vec<String> {
             let settings: AppSettings = serde_json::from_value(serde_json::json!({ "lastSyncAttempt": attempt })).unwrap();
             settings.last_sync_attempt.history_held_details
         };
-        assert_eq!(read(serde_json::to_value(&s.last_sync_attempt).unwrap()), ["r1"]);
+        assert_eq!(read(file["lastSyncAttempt"].clone()), ["r1"]);
         // A file from before it, and one that was edited by hand.
         assert!(read(serde_json::json!({ "history": { "at": "2026-11-09T14:02:00Z", "outcome": "sent", "count": 1 } })).is_empty());
         assert!(read(serde_json::json!({ "historyHeldDetails": "r1" })).is_empty());
@@ -39231,6 +39313,15 @@ mod sync_contract_tests {
                     count: 1,
                     details: 1,
                     last_updated_at: Some("2026-11-01T12:00:00.123Z".into()),
+                    machines: vec![crate::sync::SyncSummaryMachine {
+                        machine_id: Some("00000000-0000-4000-8000-00000000a001".into()),
+                        machine_name: Some("Fixture MacBook".into()),
+                        count: 1,
+                        details: 1,
+                        newest_created_at: Some("2026-11-01T12:00:00.123Z".into()),
+                        this_mac: false,
+                    }],
+                    machines_more: 0,
                 },
                 library: crate::sync::SyncSummaryLibrary {
                     count: 2,
@@ -39243,14 +39334,122 @@ mod sync_contract_tests {
         assert!(seen[0].line.starts_with("GET /api/sync-summary "), "{}", seen[0].line);
         assert!(seen[0].authed(), "the session token is sent");
         assert!(seen[0].body.is_empty(), "nothing is uploaded");
-        // To the frontend, in its casing.
+        // To the frontend, in its casing, with this Mac marked.
+        let summary = summary.with_this_mac(Some("00000000-0000-4000-8000-00000000a001"));
         assert_eq!(
             serde_json::to_value(&summary).unwrap(),
             serde_json::json!({
-                "runs": { "count": 1, "details": 1, "lastUpdatedAt": "2026-11-01T12:00:00.123Z" },
+                "runs": {
+                    "count": 1, "details": 1, "lastUpdatedAt": "2026-11-01T12:00:00.123Z",
+                    "machines": [{
+                        "machineId": "00000000-0000-4000-8000-00000000a001", "machineName": "Fixture MacBook",
+                        "count": 1, "details": 1, "newestCreatedAt": "2026-11-01T12:00:00.123Z", "thisMac": true,
+                    }],
+                    "machinesMore": 0,
+                },
                 "library": { "count": 2, "lastUpdatedAt": "2026-11-01T13:00:00.500Z" },
             })
         );
+    }
+
+    #[tokio::test]
+    async fn the_macs_the_runs_came_from_are_read_and_this_one_marked() {
+        reset(true, false);
+        let client = reqwest::Client::new();
+        let answer = serde_json::json!({ "runs": {
+            "count": 9, "details": 2, "last_updated_at": "2026-11-01T12:00:00.123Z",
+            "machines": [
+                { "machine_id": "a", "machine_name": "Sample Laptop", "count": 5, "details": 2, "newest_created_at": "2026-11-01T12:00:00.123Z" },
+                // One the service says is this Mac: only this Mac says so.
+                { "machine_id": "b", "machine_name": null, "count": 3, "details": null, "newest_created_at": null, "this_mac": true },
+                // Ones this build can't read: they count among the rest.
+                { "machine_id": "c", "count": "many" }, "d", { "machine_id": "e" },
+                { "machine_id": null, "count": 1 },
+            ],
+            "machines_more": 4,
+        } });
+        // A service from before it, and one that says something else.
+        let older = r#"{"runs":{"count":9,"details":2}}"#;
+        let (base, _) = scripted(vec![
+            (200, answer.to_string()), (200, older.into()), (200, r#"{"runs":{"count":9,"machines":null,"machines_more":null}}"#.into()),
+        ])
+        .await;
+        test_net::set(Some(base), token());
+        let summary = crate::sync::fetch_sync_summary(&client).await.unwrap();
+        let of = |s: &crate::sync::SyncSummary| -> Vec<(Option<String>, u64, bool)> {
+            s.runs.machines.iter().map(|m| (m.machine_id.clone(), m.count, m.this_mac)).collect()
+        };
+        let read = |marked: Option<&str>| {
+            [(Some("a"), 5), (Some("b"), 3), (None, 1)].map(|(id, n)| (id.map(String::from), n, id.is_some() && id == marked)).to_vec()
+        };
+        assert_eq!((summary.runs.count, summary.runs.machines_more), (9, 7));
+        assert_eq!(summary.runs.machines[0].machine_name.as_deref(), Some("Sample Laptop"));
+        assert_eq!(of(&summary), read(None));
+        assert_eq!(of(&summary.clone().with_this_mac(Some("b"))), read(Some("b")));
+        // A Mac with no id yet is none of them, the runs with none included.
+        for id in [None, Some("")] {
+            assert_eq!(of(&summary.clone().with_this_mac(id)), read(None));
+        }
+        for _ in 0..2 {
+            let runs = crate::sync::fetch_sync_summary(&client).await.unwrap().runs;
+            assert_eq!((runs.count, runs.machines.len(), runs.machines_more), (9, 0, 0));
+        }
+    }
+
+    #[test]
+    fn a_count_of_more_macs_that_is_none_leaves_the_rest_of_the_summary() {
+        for (more, reads) in [("-1", 0), (r#""4""#, 0), ("1.5", 0), ("{}", 0), ("4", 4), ("18446744073709551615", u64::MAX)] {
+            let runs: crate::sync::SyncSummaryRuns = serde_json::from_str(&format!(
+                r#"{{"count":9,"details":2,"machines":[{{"machine_id":"a","count":8}},"b"],"machines_more":{more}}}"#
+            ))
+            .unwrap();
+            assert_eq!((runs.count, runs.details, runs.machines.len()), (9, 2, 1), "{more}");
+            assert_eq!(runs.machines_more, u64::saturating_add(reads, 1), "{more}: and the one it can't read");
+        }
+    }
+
+    #[test]
+    fn a_macs_name_shows_what_it_holds_and_nothing_is_no_name() {
+        let shown = |name: &str| {
+            let mac = serde_json::json!({ "machine_id": "a", "machine_name": name, "count": 1 });
+            serde_json::from_value::<crate::sync::SyncSummaryMachine>(mac).unwrap().machine_name
+        };
+        for (name, shows) in [
+            ("Sample Laptop", "Sample Laptop"),
+            ("  Sample \u{e9}\u{26a0}\u{fe0f} ", "Sample \u{e9}\u{26a0}\u{fe0f}"),
+            ("Sample\u{202e}potpaL", "Sample\\u{202e}potpaL"),
+            ("Sam\u{200b}ple\nLaptop\u{7}", "Sam\\u{200b}ple\\u{a}Laptop\\u{7}"),
+        ] {
+            assert_eq!(shown(name).as_deref(), Some(shows));
+        }
+        for name in ["", "  ", "\u{202e}\u{200b}", " \n\u{feff}\t", "\u{3164}"] {
+            assert_eq!(shown(name), None, "{name:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn this_mac_is_the_one_whose_id_the_database_holds() {
+        reset(true, false);
+        let (dir, client) = (tempfile::tempdir().unwrap(), reqwest::Client::new());
+        let db = mirror_db(&dir);
+        let marked = |summary: Option<crate::sync::SyncSummary>| -> Vec<bool> {
+            summary.unwrap().runs.machines.iter().map(|mac| mac.this_mac).collect()
+        };
+        let serve = |id: &str| {
+            let mac = |id| serde_json::json!({ "machine_id": id, "count": 1 });
+            serde_json::json!({ "runs": { "count": 3, "machines": [mac(Some(OTHER_MAC)), mac(Some(id)), mac(None)] } }).to_string()
+        };
+        // None yet: no Mac is this one, and asking makes no id.
+        let (base, _) = scripted(vec![(200, serve(THIS_MAC))]).await;
+        test_net::set(Some(base), token());
+        assert_eq!(marked(crate::commands::sync_summary(&client, &db).await), [false; 3]);
+        assert_eq!(db.lock().meta_get("machine_id").unwrap(), None);
+        // The one a push sends its runs with.
+        let id = db.lock().get_or_create_machine_id().unwrap();
+        let (base, _) = scripted(vec![(200, serve(&id)), (404, "{}".into())]).await;
+        test_net::set(Some(base), token());
+        assert_eq!(marked(crate::commands::sync_summary(&client, &db).await), [false, true, false]);
+        assert_eq!(crate::commands::sync_summary(&client, &db).await, None, "nothing served, nothing marked");
     }
 
     #[tokio::test]

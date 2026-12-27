@@ -238,7 +238,7 @@ pub fn resolve_evidence(ids: &[String], rows: &[String]) -> Result<Vec<Evidence>
 
 /// A private key's header ([`secret_scan::PEM_HEADER`]), its spaces written
 /// as `+` too (form encoding).
-static KEY_HEADER: LazyLock<Regex> =
+pub(crate) static KEY_HEADER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"-----BEGIN[ +](?:[A-Z0-9]+[ +])*PRIVATE[ +]KEY(?:[ +]BLOCK)?-----").unwrap());
 /// A private key's closing line (`-----END RSA PRIVATE KEY-----`), anywhere
 /// on its line, its spaces written as `+` too.
@@ -262,7 +262,7 @@ static ARMOR_HEADER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z][A
 /// The most [`LINE_PREFIX`] layers read off one line (`a.diff:12:+> …`).
 const PREFIX_LAYERS: usize = 16;
 /// A full line of key material: at least this many base64 characters.
-const KEY_LINE_MIN: usize = 40;
+pub(crate) const KEY_LINE_MIN: usize = 40;
 /// How many lines below a header its key material may start, past blank
 /// lines and armor headers (a PGP key's blank line and `Version:` line).
 const KEY_LOOKAHEAD: usize = 4;

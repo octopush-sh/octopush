@@ -652,6 +652,11 @@ mod tests {
         ];
         for line in lines.into_iter().chain(public.iter().map(String::as_str)) {
             assert_eq!(text(line), (line.to_string(), 0));
+            // Nor inside another one's quotes.
+            if !line.contains('"') {
+                let inside = format!("ENV=\"{line}\" make");
+                assert_eq!(text(&inside), (inside.clone(), 0));
+            }
         }
     }
 
@@ -851,7 +856,9 @@ mod tests {
     fn a_cut_value_is_withheld_whole_whatever_stands_before_or_in_it() {
         let (value, token) = (made_up(30), ["gh", "p_", &made_up(36)].concat());
         for (hint, kept) in [
-            // Its name goes with the value before it; a token inside it.
+            // Its name goes with the value before it; a token inside it; and a
+            // written tab, which elsewhere reads as spaces.
+            (r#"{"password": "q9x4Zr\t7k2Vn8mB5t"#.into(), r#"{"password": "[redacted]"#.into()),
             (format!(r#"API_SECRET_HASH={value},\napi_key: "{value}"#), r#"API_SECRET_HASH=[redacted] "[redacted]"#.to_string()),
             (format!(r#"ok\n{{"api_key": "q9x4Zr7k2%22{token}"#), r#"ok\n{"api_key": "[redacted]"#.into()),
         ] {
@@ -860,6 +867,36 @@ mod tests {
                 let mark = if hint.ends_with('…') { ("first line\n", "…") } else { ("", "") };
                 assert_eq!(sent, format!("{}{kept}{}", mark.0, mark.1));
             }
+        }
+    }
+
+    #[test]
+    fn a_token_cut_short_right_after_a_saved_credential_is_withheld() {
+        // It starts a word only once what stands before it is gone.
+        let known = [KnownSecret::new("sample", "plain-words-only-key")];
+        let hint = format!("it printed plain-words-only-key{}{}", ["gh", "p_"].concat(), &made_up(36)[..12]);
+        let mut w = Withholder::new(&known);
+        assert_eq!((w.cut_text(&hint), w.count()), (format!("it printed {REDACTED}{REDACTED}"), 2));
+    }
+
+    #[test]
+    fn an_assignment_inside_another_ones_quotes_is_read() {
+        let v = made_up(24);
+        for (line, kept) in [
+            (format!(r#"ENV="API_KEY={v} make""#), r#"ENV="API_KEY=[redacted] make""#),
+            (format!("export OPTS='-e API_KEY=\"{v}\" -e PORT=3000'"), "export OPTS='-e API_KEY=[redacted] -e PORT=3000'"),
+            (format!(r#"RUN="sh -c 'DB_PASSWORD=our-secret-word make'" OPTS="API_KEY={v}""#), r#"RUN="sh -c 'DB_PASSWORD=[redacted] make'" OPTS="API_KEY=[redacted]""#),
+            // What follows a value whose quotes cross another's.
+            (format!(r#"A='B="c' API_KEY={v} D="e""#), r#"A='B="c' API_KEY=[redacted] D="e""#),
+        ] {
+            assert_eq!(text(&line).0, kept);
+        }
+        for line in [r#"ENV="API_KEY=$SAMPLE_API_KEY make""#, r#"ENV="API_KEY=your-key-here CACHE_KEY=node-modules-v3 make""#, r#"DOCS="set API_KEY=process.env.API_KEY""#] {
+            assert_eq!(text(line).0, line);
+        }
+        // A long line of them is read once, not once for each.
+        for long in ["a=".repeat(200_000), r#"a="b='"#.repeat(80_000)] {
+            assert_eq!(text(&long).0, long);
         }
     }
 
