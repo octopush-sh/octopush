@@ -329,8 +329,12 @@ merge cancels the older commit's run (`ci.yml`), so the check reads `main` again
 waits for the CI of the newest commit, however often it moves, but never for longer. If the limit
 passes with no result (a run that hasn't ended, a cancelled one, none at all, or one that spent its
 attempts), the `nightly-release` run fails, and its summary says there was something to release and
-which commit gave no answer. A day with nothing to release, or with a red `main`, stays green and says
-that instead. The next scheduled run tries again.
+which commit gave no answer. The limit is looked at between two calls, so a `git` or a `gh` that hangs
+could outlast it: the script cuts the whole check 2 minutes after it, and the step has its own limit
+of 34. Both fail the run too, as does a check that ends without saying why. A day with nothing to
+release, or with a red `main`, stays green and says that instead. The next scheduled run tries again.
+The cut starts with the same check, which the script cuts at the same point: if a release made by hand
+landed meanwhile and left nothing to cut, it leaves without a release, and the run stays green.
 
 All three waits judge one attempt of one run at a time, so a re-run that lands while they look is never
 read as a failure.

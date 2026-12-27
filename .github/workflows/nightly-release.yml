@@ -30,10 +30,11 @@ concurrency:
 jobs:
   release:
     runs-on: ubuntu-24.04
-    # The check waits up to 30 min for main's CI, however often main moves; the
-    # cut and the landing have their own limits below, and the job leaves room
-    # after them for the clean-up step: 30 + 180 + 135 + a few minutes, under
-    # GitHub's 360-minute cap. (gh.mjs RELEASE_PR_STALE_MS outlasts it.)
+    # The check waits up to 30 min for main's CI, however often main moves, and
+    # is cut soon after; the cut and the landing have their own limits below,
+    # and the job leaves room around them for the checkout and the clean-up
+    # step: 34 + 180 + 135 + a few minutes, under GitHub's 360-minute cap.
+    # (gh.mjs RELEASE_PR_STALE_MS outlasts it.)
     timeout-minutes: 355
     env:
       OCTOPUSH_DISPATCH: "1"
@@ -53,16 +54,21 @@ jobs:
 
       - name: Anything to release?
         id: check
+        # The script cuts itself at 32 min (its wait and 2 more) and says so
+        # in the summary. This is for a script that doesn't: the run is red too.
+        timeout-minutes: 34
         env:
           GH_TOKEN: ${{ github.token }}
-        # The summary says why there is no beta. 1 is a day with none to cut; 3,
-        # that main's CI gave no result in time: there was one to cut, so the
-        # run isn't green (#2128).
+        # The summary says why there is no beta. 1 is a day with none to cut, and
+        # always says why: with no reason, the script died. 3 is that main's CI
+        # gave no result in time: there was one to cut, so the run isn't green
+        # (#2128).
         run: |
           set +e
           reason="$(bash scripts/routines/release-beta.sh check)"
           rc=$?
           echo "$reason"
+          if [ "$rc" = 1 ] && [ -z "$reason" ]; then rc=2; fi
           case "$rc" in
             0) echo "go=1" >> "$GITHUB_OUTPUT"; said="Cutting a beta" ;;
             1) said="No beta this time" ;;

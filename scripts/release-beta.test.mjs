@@ -128,14 +128,21 @@ const again = (r, at) => { r.attempt++; r.started = at; };
 const add = (run) => s.runs.push({ id: 100 + s.runs.length, created: clock, started: clock, attempt: 1, event: "workflow_dispatch", ...run });
 const headOf = (branch) => execFileSync("git", ["-C", process.env.STUB_ORIGIN, "rev-parse", "refs/heads/" + branch], { encoding: "utf8" }).trim();
 // A push to main: the run in progress on its older head is cancelled (ci.yml's concurrency group).
-const push = (attempts) => {
-  const g = (...a) => execFileSync("git", ["-C", process.env.STUB_ORIGIN, ...a], { encoding: "utf8" }).trim();
-  const sha = g("commit-tree", "main^{tree}", "-p", "main", "-m", "Merge pull request #8 from octo/feature-y");
-  g("update-ref", "refs/heads/main", sha);
+// With a version it is that release, made by hand: its bump, merged and tagged.
+const push = (attempts, version) => {
+  const g = (args, input) => execFileSync("git", ["-C", process.env.STUB_ORIGIN, ...args], { encoding: "utf8", input }).trim();
+  let tree = "main^{tree}";
+  if (version) {
+    const pkg = g(["hash-object", "-w", "--stdin"], g(["show", "main:package.json"]).replace(/"version": "[^"]+"/, '"version": "' + version + '"') + "\n");
+    tree = g(["mktree"], g(["ls-tree", "main"]).replace(/[0-9a-f]{40}(?=\tpackage\.json$)/m, pkg) + "\n");
+  }
+  const sha = g(["commit-tree", tree, "-p", "main", "-m", version ? "Merge pull request #9 from octo/release/v" + version : "Merge pull request #8 from octo/feature-y"]);
+  g(["update-ref", "refs/heads/main", sha]);
+  if (version) g(["tag", "v" + version, sha]);
   for (const r of s.runs) if (r.branch === "main" && !ended(r)) r.cancelled = true;
   add({ branch: "main", sha, event: "push", attempts });
 };
-for (const m of s.moves ?? []) if (!m.done && clock >= m.at) { m.done = true; push(m.attempts); }
+for (const m of s.moves ?? []) if (!m.done && clock >= m.at) { m.done = true; push(m.attempts, m.release); }
 if (s.restless && path.includes("head_sha=")) push(["never"]);
 if (s.rerunner) for (const r of s.runs) while (starved(r) && r.attempt < 8 && clock >= end(r) + 10) again(r, end(r) + 10);
 
@@ -297,7 +304,8 @@ const originTags = (fx) => git(fx.origin, "tag", "--list");
  *   attempt         the attempt those runs are on already
  *   lag             seconds until a run the script dispatches is in GitHub's lists
  *   nights          so many earlier nights' runs on release-check/…, each starved 8 times, or ended as `earlier` says
- *   moves           [{ at, attempts }]: main gets a newer commit then, whose CI comes to `attempts`; the older one's run is cancelled
+ *   moves           [{ at, attempts, release }]: main gets a newer commit then, whose CI comes to `attempts`; the older one's run is
+ *                   cancelled. With `release`, that commit is this version's release, made by hand and tagged
  *   restless        main moves right before each look at a commit's CI, and no run gets to end
  *   cancelled       main's run was cancelled, and nothing took its place
  *   late            what GitHub's answers about the jobs of an ended run lack, one after another: "empty", "unsettled"
@@ -360,23 +368,100 @@ test("check: main moves during the wait → it waits for the new head's CI, not 
   const fx = fixture();
   const old = git(fx.origin, "rev-parse", "main");
   // The merge comes 4 minutes in, and another one after that; the last head's CI takes 10 minutes.
-  const r = withActions(fx, { main: ["never"], moves: [{ at: 240, attempts: ["never"] }, { at: 600, attempts: ["success"] }] })("check", { OCTOPUSH_RELEASE_MAIN_CI_WAIT: "60", OCTOPUSH_RELEASE_CI_POLL: "30" });
+  const r = withActions(fx, { main: ["never"], moves: [{ at: 240, attempts: ["never"] }, { at: 600, attempts: ["success"] }] })("check", { OCTOPUSH_RELEASE_MAIN_CI_WAIT: "60", OCTOPUSH_RELEASE_CI_POLL: "120" });
   const head = git(fx.origin, "rev-parse", "main");
   assert.equal(r.code, 0, r.out);
   assert.match(r.out, new RegExp(`main moved to ${head} during the wait`));
   assert.match(r.out, /3 change\(s\) on main since v0\.4\.89, CI green/, "what landed meanwhile counts");
   assert.deepEqual(r.runs.map((x) => [x.sha === old, x.sha === head, x.cancelled ?? false]), [[true, false, true], [false, false, true], [false, true, false]]);
-  assert.ok(r.took >= 1200 && r.took <= 1290, `${r.took} s: as long as the last head's CI, no longer`);
+  assert.ok(r.took >= 1200 && r.took <= 1320, `${r.took} s: as long as the last head's CI, no longer`);
   rmSync(fx.dir, { recursive: true, force: true });
 
   // The new head is judged like any other: red is red, and one that lost its runner is re-run.
   for (const [attempts, code, says] of [[["failure"], 1, /is failure — waiting/], [["starved", "success"], 0, /re-running it \(1\)/]]) {
     const fy = fixture();
-    const n = withActions(fy, { main: ["never"], moves: [{ at: 60, attempts }] })("check", { OCTOPUSH_RELEASE_MAIN_CI_WAIT: "60", OCTOPUSH_RELEASE_CI_POLL: "30" });
+    const n = withActions(fy, { main: ["never"], moves: [{ at: 60, attempts }] })("check", { OCTOPUSH_RELEASE_MAIN_CI_WAIT: "60", OCTOPUSH_RELEASE_CI_POLL: "120" });
     assert.equal(n.code, code, n.out);
     assert.match(n.out, says);
     rmSync(fy.dir, { recursive: true, force: true });
   }
+});
+
+test("check, run: a release made by hand during the wait leaves nothing to cut, and no red run (#2128)", () => {
+  const scenario = { main: ["never"], moves: [{ at: 240, attempts: ["success"], release: "0.4.90" }] };
+  const env = { OCTOPUSH_RELEASE_MAIN_CI_WAIT: "60", OCTOPUSH_RELEASE_CI_POLL: "120" };
+  const says = /nothing to release since v0\.4\.90, which landed during the wait/;
+  const fx = fixture();
+  const c = withActions(fx, scenario)("check", env);
+  assert.equal(c.code, 1, c.out);
+  assert.match(c.out, says);
+  rmSync(fx.dir, { recursive: true, force: true });
+
+  const fy = fixture(), summary = join(fy.dir, "summary");
+  const r = withActions(fy, scenario)("run", { ...env, GITHUB_STEP_SUMMARY: summary });
+  assert.equal(r.code, 0, r.out);
+  assert.match(readFileSync(summary, "utf8"), /^\*\*No beta after all\*\*: nothing to release since v0\.4\.90, which landed during the wait\n$/);
+  assert.equal(originTags(fy), "v0.4.89\nv0.4.90", "no empty release after it");
+  assert.equal(git(fy.origin, "branch", "--list"), "* main");
+  assert.deepEqual(r.calls.filter((x) => /^npm|dispatches|\/pulls/.test(x)), []);
+  rmSync(fy.dir, { recursive: true, force: true });
+
+  // Something else landed after that release: there is a beta to cut, and it counts from there.
+  const fz = fixture();
+  const more = withActions(fz, { main: ["never"], moves: [...scenario.moves, { at: 300, attempts: ["success"] }] })("check", env);
+  assert.equal(more.code, 0, more.out);
+  assert.match(more.out, /1 change\(s\) on main since v0\.4\.90, CI green/);
+  rmSync(fz.dir, { recursive: true, force: true });
+});
+
+test("check: a new head has all its re-runs, whatever the older one used (#2128)", () => {
+  const fx = fixture();
+  const r = withActions(fx, { main: ["starved", "never"], moves: [{ at: 60, attempts: ["starved", "success"] }] })("check", { OCTOPUSH_RELEASE_MAIN_CI_WAIT: "60", OCTOPUSH_RELEASE_CI_POLL: "120", OCTOPUSH_RELEASE_CI_STARVED_RETRIES: "1" });
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(r.asked.map((c) => /runs\/(\d+)\//.exec(c)[1]), ["100", "101"], "one each");
+  rmSync(fx.dir, { recursive: true, force: true });
+});
+
+/** A `git` or a `gh` that hangs from its `nth` call that matches `pattern` (a bash glob) on. */
+function hangs(fx, name, pattern, nth) {
+  const real = existsSync(join(fx.bin, name)) ? join(fx.bin, `${name}-real`) : execFileSync("bash", ["-c", `command -v ${name}`], { encoding: "utf8" }).trim();
+  if (existsSync(join(fx.bin, name))) copyFileSync(join(fx.bin, name), real);
+  writeFileSync(join(fx.bin, name), `#!/usr/bin/env bash\ncase " $* " in ${pattern}) echo x >> "${fx.dir}/${name}-calls"; [ "$(wc -l < "${fx.dir}/${name}-calls")" -lt ${nth} ] || /bin/sleep 50 ;; esac\nexec "${real}" "$@"\n`);
+  chmodSync(join(fx.bin, name), 0o755);
+}
+
+test("check, run: a git or a gh that hangs is cut soon after the wait's limit, and that is an error with its reason (#2128)", () => {
+  const env = { OCTOPUSH_RELEASE_MAIN_CI_WAIT: "2", OCTOPUSH_RELEASE_CHECK_GRACE: "1" };
+  for (const [name, cmd, tool, pattern, nth] of [
+    ["the first fetch", "check", "git", '*" fetch "*', 1],
+    ["a fetch of the wait", "check", "git", '*" fetch "*', 2],
+    ["a look at main's CI", "check", "gh", '*"head_sha="*', 1],
+    ["the check of `run`", "run", "gh", '*"head_sha="*', 1],
+  ]) {
+    const fx = fixture(), summary = join(fx.dir, "summary");
+    const go = withActions(fx, { main: ["never"] });
+    hangs(fx, tool, pattern, nth);
+    const from = Date.now(), r = go(cmd, { ...env, GITHUB_STEP_SUMMARY: summary }), took = (Date.now() - from) / 1000;
+    assert.equal(r.code, 2, `${name}: ${r.out}`);
+    assert.match(r.out, /^git or GitHub didn't answer, and the check was cut after \d+ min$/m, name);
+    assert.ok(took >= 2 && took < 20, `${name}: ${took} s`);
+    if (cmd === "run") assert.match(readFileSync(summary, "utf8"), /^\*\*No beta after all\*\*: git or GitHub didn't answer/);
+    assert.equal(originTags(fx), "v0.4.89");
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+test("nightly-release: the check's own limit comes first, then its step's, and the job has room for every step", () => {
+  const wf = readFileSync(join(REPO_ROOT, ".github/workflows/nightly-release.yml"), "utf8");
+  const sh = readFileSync(join(REPO_ROOT, "scripts/routines/release-beta.sh"), "utf8");
+  const minutes = [...wf.matchAll(/\n( +)timeout-minutes: (\d+)/g)].map((m) => [m[1].length, Number(m[2])]);
+  const [job] = minutes.filter(([i]) => i === 4).map(([, n]) => n), steps = minutes.filter(([i]) => i === 8).map(([, n]) => n);
+  const check = Number(/- name: Anything to release\?\n(?: [^\n]*\n)*? {8}timeout-minutes: (\d+)\n/.exec(wf)?.[1]);
+  const wait = Number(/CI_TIMEOUT < (\d+) \?/.exec(sh)[1]), grace = Number(/OCTOPUSH_RELEASE_CHECK_GRACE:-(\d+)/.exec(sh)[1]);
+  assert.equal(wait, 1800);
+  assert.ok(wait + grace + 10 < check * 60 && check * 60 <= wait + 300, `the wait ${wait} s, cut ${grace} s later, then the step at ${check} min`);
+  assert.equal(steps.length, 3);
+  assert.ok(steps.reduce((a, b) => a + b) + 5 <= job && job < 360, `${steps} in ${job}`);
 });
 
 test("check: a wait that ends with no result is its own exit, never a day with nothing to release (#2128)", () => {
@@ -404,7 +489,7 @@ test("check: a fetch that fails during the wait means \"look again\", at the com
   // The second fetch, the first one of the wait, fails.
   writeFileSync(join(fx.bin, "git"), `#!/usr/bin/env bash\ncase " $* " in *" fetch "*) echo x >> "${fx.dir}/fetches"; [ "$(wc -l < "${fx.dir}/fetches")" = 2 ] && { echo "fatal: unable to access" >&2; exit 128; } ;; esac\nexec "${real}" "$@"\n`);
   chmodSync(join(fx.bin, "git"), 0o755);
-  const r = withActions(fx, { main: ["never"], moves: [{ at: 60, attempts: ["success"] }] })("check", { OCTOPUSH_RELEASE_MAIN_CI_WAIT: "60", OCTOPUSH_RELEASE_CI_POLL: "30" });
+  const r = withActions(fx, { main: ["never"], moves: [{ at: 60, attempts: ["success"] }] })("check", { OCTOPUSH_RELEASE_MAIN_CI_WAIT: "60", OCTOPUSH_RELEASE_CI_POLL: "120" });
   assert.equal(r.code, 0, r.out);
   assert.match(r.out, /git fetch origin failed — looking at the same commit again/);
   rmSync(fx.dir, { recursive: true, force: true });
@@ -429,15 +514,38 @@ function checkStep(fx, env = {}, scenario = null) {
   return { code: r.status, out: `${r.stdout}\n${r.stderr}`, output: readFileSync(output, "utf8"), summary: readFileSync(summary, "utf8") };
 }
 
+/** The fixture's script stops with a 1 and not a word right after `line`. */
+function dies(fx, line) {
+  const f = join(fx.ws, "scripts/routines/release-beta.sh"), text = readFileSync(f, "utf8");
+  assert.equal(text.split(`\n${line}\n`).length, 2, line);
+  writeFileSync(f, text.replace(`\n${line}\n`, `\n${line}\nexit 1\n`));
+}
+
+test("run: a check that ends with a 1 and no reason is an error, not a day with nothing to cut (#2128)", () => {
+  const fx = fixture(), summary = join(fx.dir, "summary");
+  dies(fx, "should_release() {");
+  const r = routine(fx, "run", { GITHUB_STEP_SUMMARY: summary });
+  assert.equal(r.code, 2, r.out);
+  assert.match(r.out, /the check ended \(exit 1\) without a reason/);
+  assert.match(readFileSync(summary, "utf8"), /^\*\*No beta after all\*\*: the check failed, see the log\n$/);
+  rmSync(fx.dir, { recursive: true, force: true });
+});
+
 test("nightly-release: a check that gave up isn't green and says why; only a day with none to cut reads as one (#2128)", () => {
   for (const [name, after, env, scenario, green, go, says] of [
     ["changes, CI green", undefined, {}, null, true, "go=1\n", /^Cutting a beta: 1 change\(s\) on main since v0\.4\.89, CI green\n$/],
     ["nothing since the tag", [], {}, null, true, "", /^No beta this time: nothing to release since v0\.4\.89\n$/],
     ["main is red", undefined, { STUB_CI: "failure" }, null, true, "", /^No beta this time: CI on main \([0-9a-f]{40}\) is failure — waiting\n$/],
     ["the wait gave up", undefined, { OCTOPUSH_RELEASE_MAIN_CI_WAIT: "1" }, { main: ["never"], cancelled: true }, false, "", /^\*\*No beta, though there is something to release\*\*: CI on main \([0-9a-f]{40}\) is none, .* gave up with 1 change\(s\)/],
+    ["git hangs", undefined, { OCTOPUSH_RELEASE_MAIN_CI_WAIT: "1", OCTOPUSH_RELEASE_CHECK_GRACE: "1" }, { main: ["never"] }, false, "", /^\*\*The check failed\*\* \(exit 2\): git or GitHub didn't answer, and the check was cut after \d+ min\n$/],
+    ["the script died with a 1", undefined, { OCTOPUSH_RELEASE_MAIN_CI_WAIT: "0" }, null, false, "", /^\*\*The check failed\*\* \(exit 2\): see the log\n$/],
+    ["the script died before its check", undefined, {}, null, false, "", /^\*\*The check failed\*\* \(exit 2\): see the log\n$/],
     ["GitHub can't be read", undefined, { STUB_GH_FAIL: "1", OCTOPUSH_RELEASE_MAIN_CI_WAIT: "0" }, null, false, "", /^\*\*The check failed\*\* \(exit 2\): see the log\n$/],
   ]) {
     const fx = fixture(after ? { after } : {});
+    if (name === "git hangs") hangs(fx, "git", '*" fetch "*', 1);
+    if (name === "the script died with a 1") dies(fx, "should_release() {");
+    if (name === "the script died before its check") dies(fx, "set -euo pipefail");
     const r = checkStep(fx, env, scenario);
     assert.equal(r.code === 0, green, `${name}: ${r.out}`);
     assert.equal(r.output, go, name);

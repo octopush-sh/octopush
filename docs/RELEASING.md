@@ -140,11 +140,13 @@ twice a day ([`ROUTINES.md`](ROUTINES.md)):
   gave a runner (macOS capacity). If main moves meanwhile, it waits for the new
   head's CI, within the same 30 min. Exit 1 means nothing to cut now (no
   changes, a red main, a release running); 3 that the wait ended with no result,
-  which fails the workflow run and is said in its summary. A run that found no
+  which fails the workflow run and is said in its summary. A check that hangs is
+  cut 2 minutes after the wait's limit, as an error (2). A run that found no
   runner gets 8 attempts in all, shared by everything that re-runs it
   ([`ROUTINES.md`](ROUTINES.md#runs-that-never-got-a-runner)). Off Actions it
   doesn't wait.
-- **`run`** computes the next patch version, and in a temporary worktree of
+- **`run`** checks again, and leaves (exit 0) if there is nothing to cut any
+  more; else it computes the next patch version, and in a temporary worktree of
   `origin/main`: creates `release/v<next>`, runs `npm ci`, `node
   scripts/whats-new.mjs collect <next> --since v<prev>`, `npm run clips:record --
   <next>` when that script exists (optional — a failure is logged and skipped),
