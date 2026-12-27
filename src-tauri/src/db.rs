@@ -2171,7 +2171,21 @@ impl Db {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    /// The workspace whose worktree is `path`, as `(id, project_id)`.
+    /// Every workspace that has a worktree, archived ones too, in the order
+    /// they were made.
+    pub fn workspace_folders(&self) -> AppResult<Vec<WorkspaceFolder>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, worktree_path, status = 'archived' FROM workspaces WHERE worktree_path IS NOT NULL AND worktree_path != ''
+             ORDER BY created_at, rowid",
+        )?;
+        let rows = stmt.query_map([], |r| Ok(WorkspaceFolder { id: r.get(0)?, worktree: r.get(1)?, archived: r.get(2)? }))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// A workspace whose worktree is `path`, as `(id, project_id)`: any row's,
+    /// an archived one's too, so only for what belongs to one as well (its
+    /// spend). What asks which workspace a folder is now uses
+    /// `workspace::workspaces_at`.
     pub fn workspace_by_path(&self, path: &str) -> AppResult<Option<(String, String)>> {
         self.conn
             .query_row(
@@ -4510,6 +4524,21 @@ impl Db {
         stmt.query_row(params![workspace_id], |r| row_to_mission(r))
             .optional()
             .map_err(Into::into)
+    }
+
+    /// The missions a workspace has, or had when it was last on any: its
+    /// active ones, else those archived last (archiving a workspace archives
+    /// its missions with it).
+    pub fn last_missions_for_workspace(&self, workspace_id: &str) -> AppResult<Vec<MissionRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, workspace_id, project_id, intent, title, status, linked_issue_key, git_isolation, exec_isolation, payload, created_at, updated_at, archived_at
+             FROM missions m WHERE workspace_id = ?1 AND CASE
+                 WHEN EXISTS(SELECT 1 FROM missions WHERE workspace_id = ?1 AND status = 'active') THEN status = 'active'
+                 ELSE archived_at IS (SELECT MAX(archived_at) FROM missions WHERE workspace_id = ?1) END
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![workspace_id], row_to_mission)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     /// The `git_isolation` of an active mission on this workspace that DIFFERS
@@ -11098,6 +11127,15 @@ pub struct StageCommits {
     /// Limit: a commit made in the same worktree by another process during
     /// the batch (Talk, a terminal, Review) still counts.
     pub new_tip: bool,
+}
+
+/// Where a workspace's worktree is, and whether the workspace is archived: an
+/// archived one keeps its path, which another can have by now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceFolder {
+    pub id: String,
+    pub worktree: String,
+    pub archived: bool,
 }
 
 #[derive(serde::Serialize, Clone, Debug)]
