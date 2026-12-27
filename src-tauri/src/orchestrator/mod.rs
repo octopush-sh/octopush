@@ -841,12 +841,17 @@ impl Orchestrator {
         // A resume's prompt leaves the feedback out: the session was given it
         // already. The row keeps it, for a stage that later starts without
         // that session. An attempt that ran nothing delivered nothing, so its
-        // feedback goes in the next prompt.
+        // feedback goes in the next prompt. A start that continues neither a
+        // CLI session nor an API stage's conversation is a fresh one: every
+        // note goes in its prompt (#1975).
+        let continues = can_resume
+            || (s.substrate == "api"
+                && s.blocked_transcript.as_deref().is_some_and(|t| serde_json::from_str::<agentic::BlockedTranscript>(t).is_ok()));
         let held = self.db.lock().get_stage_resume_feedback(&s.id)?;
-        let (feedback, held) = if ran_nothing {
-            (s.feedback.clone(), held)
-        } else {
-            (None, join_feedback(held.as_deref(), s.feedback.as_deref()))
+        let (feedback, held) = match (continues, ran_nothing) {
+            (false, _) => (join_feedback(held.as_deref(), s.feedback.as_deref()), None),
+            (true, true) => (s.feedback.clone(), held),
+            (true, false) => (None, join_feedback(held.as_deref(), s.feedback.as_deref())),
         };
         self.db.lock().reset_run_stage(&s.id, None, feedback.as_deref())?;
         self.db.lock().set_stage_resume_feedback(&s.id, held.as_deref())?;
@@ -1601,6 +1606,13 @@ impl Orchestrator {
             // resume are another session's. A Resume after this attempt ran
             // nothing must not take them for its own (#1918).
             self.db.lock().forget_stage_resume_baseline(&stage.id)?;
+        }
+        // A fresh CLI start supersedes the session an earlier attempt left,
+        // which never got this attempt's notes (a review's findings, say):
+        // stopped or quit before this one reports its own, a Resume must not
+        // continue that one (#1975).
+        if stage.substrate == "cli" && spec.resume_session.is_none() && stage.session_id.is_some() {
+            self.db.lock().set_stage_session(&stage.id, None)?;
         }
         // The same for a dropped deferred call: only this run drops it.
         if drop_deferred {
