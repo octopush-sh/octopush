@@ -158,6 +158,18 @@ export function usageLimit(resultJson) {
  */
 export const usageLimitFile = (env = process.env) => (env.RUNNER_TEMP ? join(env.RUNNER_TEMP, "usage-limit") : "");
 
+/**
+ * How a run ended, as a code (pure, tested): what a review with no verdict
+ * says on the PR (automerge.mjs REVIEW_FAILURES). Never a word of the transcript.
+ */
+export function runEnd(resultJson) {
+  let r;
+  try { r = JSON.parse(resultJson); } catch { return "no-result"; }
+  if (r?.is_error && Number.isInteger(r.api_error_status) && r.api_error_status >= 100 && r.api_error_status <= 599) return `api-${r.api_error_status}`;
+  if (r?.subtype === "error_max_turns") return "max-turns";
+  return r?.is_error || r?.subtype !== "success" ? "error" : "finished";
+}
+
 /** The agent's whole environment (pure, tested). */
 export function agentEnv(env = process.env) {
   if (!env.CLAUDE_CODE_OAUTH_TOKEN) throw new Error("CLAUDE_CODE_OAUTH_TOKEN is not set");
@@ -172,9 +184,11 @@ export function agentEnv(env = process.env) {
   };
 }
 
-function main() {
-  const [role, promptFile] = process.argv.slice(2);
-  if (!role || !promptFile) { console.error(`usage: agent.mjs <${Object.keys(ROLES).join("|")}> <prompt-file>`); return 64; }
+/**
+ * One run of `role`'s agent in the current directory. Returns its exit status,
+ * whether the usage limit ended it, and how it ended (runEnd).
+ */
+export function runAgent(role, promptFile) {
   const env = agentEnv();
   mkdirSync(env.TMPDIR, { recursive: true, mode: 0o700 });
   mkdirSync(OUT_DIR, { recursive: true });
@@ -189,7 +203,7 @@ function main() {
     maxBuffer: 64 * 1024 * 1024,
   });
   closeSync(fd);
-  if (r.error) { console.error(`agent: ${r.error.message}`); return 2; }
+  if (r.error) { console.error(`agent: ${r.error.message}`); return { status: 2, limited: false, end: "no-start" }; }
   console.log(`agent ${role} exited ${r.status} (transcript kept on the runner, not printed)`);
   const log = readFileSync(logFile, "utf8");
   for (const line of denialSummary(log)) console.log(`  ${line}`);
@@ -198,7 +212,13 @@ function main() {
     if (usageLimitFile()) writeFileSync(usageLimitFile(), "");
     console.log(`::warning title=Claude usage limit::${limit}`);
   }
-  return r.status ?? 2;
+  return { status: r.status ?? 2, limited: !!limit, end: runEnd(log) };
+}
+
+function main() {
+  const [role, promptFile] = process.argv.slice(2);
+  if (!role || !promptFile) { console.error(`usage: agent.mjs <${Object.keys(ROLES).join("|")}> <prompt-file>`); return 64; }
+  return runAgent(role, promptFile).status;
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) process.exit(main());
