@@ -2775,6 +2775,12 @@ export const ipc = {
    *  falls back to the terminal bell (#1778); null otherwise. Read-only. */
   claudeUserHooksOffNote: () =>
     invoke<string | null>("claude_user_hooks_off_note"),
+  /** Direct launcher, on a crew with a Claude Code CLI stage: the line saying
+   *  the user's own Claude Code settings.json isn't valid JSON (by line only,
+   *  never quoted), so crew stages skip it, or can't be read (#1937); null
+   *  when Octopush knows of nothing wrong. Read-only. */
+  claudeUserSettingsNote: () =>
+    invoke<string | null>("claude_user_settings_note"),
   /** The launcher's untrusted-Codex-project line for `workspacePath`, or null. Reads Codex's config only. */
   codexTrustNote: (workspacePath: string) =>
     invoke<CodexTrustNote | null>("codex_trust_note", { workspacePath }),
@@ -3002,8 +3008,9 @@ export interface StageChoice {
 
 /** One row of the readiness card (mirrors Rust `readiness::ReadinessCheck`). */
 export interface ReadinessCheck {
-  /** `models` is built in the frontend (`modelRetirement.readinessRetirementCheck`), not by the backend. */
-  id: "claude" | "auth" | "codex" | "git" | "gh" | "disk" | "ollama" | "models";
+  /** `models` is built in the frontend (`modelRetirement.readinessRetirementCheck`), not by the backend.
+   *  `claude-settings` (#1937) shows only while a saved crew or Routine has a Claude Code CLI stage. */
+  id: "claude" | "auth" | "claude-settings" | "codex" | "git" | "gh" | "disk" | "ollama" | "models";
   label: string;
   status: "ok" | "warn" | "fail";
   /** The live value: a version, "Token found", "No answer in 3 s"… */

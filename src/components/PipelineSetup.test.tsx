@@ -34,6 +34,7 @@ const cliVersionMock = vi.hoisted(() => vi.fn());
 const floorNoteMock = vi.hoisted(() => vi.fn());
 const knownBadMock = vi.hoisted(() => vi.fn());
 const homeInstructionsMock = vi.hoisted(() => vi.fn());
+const userSettingsMock = vi.hoisted(() => vi.fn());
 const codexTrustMock = vi.hoisted(() => vi.fn());
 const repoHooksMock = vi.hoisted(() => vi.fn());
 const skillShellOffMock = vi.hoisted(() => vi.fn());
@@ -51,7 +52,7 @@ vi.mock("../lib/ipc", async (importOriginal) => {
   return {
     ...actual,
     ipc: {
-      ...actual.ipc, estimateRunCost: estimateMock, claudeCliVersion: cliVersionMock, claudeModelFloorNote: floorNoteMock, claudeKnownBadNote: knownBadMock, claudeHomeInstructionsNote: homeInstructionsMock, codexTrustNote: codexTrustMock, repoHooksNotice: repoHooksMock,
+      ...actual.ipc, estimateRunCost: estimateMock, claudeCliVersion: cliVersionMock, claudeModelFloorNote: floorNoteMock, claudeKnownBadNote: knownBadMock, claudeHomeInstructionsNote: homeInstructionsMock, claudeUserSettingsNote: userSettingsMock, codexTrustNote: codexTrustMock, repoHooksNotice: repoHooksMock,
       skillShellOff: skillShellOffMock, setSkillShellOff: setSkillShellOffMock, acknowledgeRepoHooks: acknowledgeHooksMock,
       listRepoCrews: repoCrewsMock, readRepoCrew: readRepoCrewMock,
       planAutoResumeDefault: planResumeDefaultMock, modelRetirements: retirementsMock, managedClaudeEffort: managedEffortMock,
@@ -93,6 +94,8 @@ beforeEach(() => {
   knownBadMock.mockResolvedValue(null);
   homeInstructionsMock.mockReset();
   homeInstructionsMock.mockResolvedValue(null);
+  userSettingsMock.mockReset();
+  userSettingsMock.mockResolvedValue(null);
   codexTrustMock.mockReset();
   codexTrustMock.mockResolvedValue(null);
   repoHooksMock.mockReset();
@@ -717,6 +720,67 @@ describe("PipelineSetup Claude Code version preflight", () => {
     await screen.findByTestId("estimate-range");
     expect(homeInstructionsMock).not.toHaveBeenCalled();
     expect(screen.queryByTestId("launcher-claude-home-instructions")).not.toBeInTheDocument();
+  });
+
+  it("warns in amber when the user's own Claude Code settings won't load in a Claude Code stage, and still begins", async () => {
+    storeState.pipelines = [cliPipe("claude-sonnet-5-5")];
+    const note =
+      "~/.claude/settings.json isn't valid JSON (line 4): crew stages skip the whole file, so its permission rules, hooks and sandbox settings don't apply. Run claude doctor to see what it dropped.";
+    userSettingsMock.mockResolvedValue(note);
+    const onBegin = vi.fn();
+    render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={onBegin} executingRun={false} onEditPipeline={vi.fn()} />);
+    const line = await screen.findByTestId("launcher-claude-user-settings");
+    expect(line).toHaveTextContent(note);
+    expect(line).toHaveAttribute("data-tour", "direct-launcher-user-settings");
+    expect(line).toHaveClass("text-octo-warning");
+    fireEvent.click(screen.getByRole("button", { name: /Begin the run/i }));
+    expect(onBegin).toHaveBeenCalled();
+  });
+
+  it("reads the user's settings again when the window gets the focus or the launcher is shown, and the line goes once the file is fixed", async () => {
+    storeState.pipelines = [cliPipe("claude-sonnet-5-5")];
+    const broken = "~/.claude/settings.json isn't valid JSON (line 4): …";
+    const launcher = (active: boolean) => (
+      <PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" active={active} onBegin={vi.fn()} executingRun={false} onEditPipeline={vi.fn()} />
+    );
+    const line = () => screen.queryByTestId("launcher-claude-user-settings");
+    // Behind another mode it reads nothing, the focus included.
+    userSettingsMock.mockResolvedValue(broken);
+    const { rerender, unmount } = render(launcher(false));
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(userSettingsMock).not.toHaveBeenCalled();
+    rerender(launcher(true));
+    expect(await screen.findByTestId("launcher-claude-user-settings")).toHaveTextContent(broken);
+    // Fixed in another app: back in Octopush, the line stays until the answer comes, then goes.
+    let answer!: (note: string | null) => void;
+    userSettingsMock.mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(line()).toHaveTextContent(broken);
+    await act(async () => { answer(null); });
+    expect(line()).not.toBeInTheDocument();
+    // Broken again while another mode is up: said when the launcher is back.
+    rerender(launcher(false));
+    rerender(launcher(true));
+    expect(await screen.findByTestId("launcher-claude-user-settings")).toHaveTextContent(broken);
+    // Of two answers, the later question's stands.
+    let first!: (note: string | null) => void;
+    userSettingsMock.mockReturnValueOnce(new Promise((resolve) => { first = resolve; })).mockResolvedValueOnce(null);
+    await act(async () => { window.dispatchEvent(new Event("focus")); window.dispatchEvent(new Event("focus")); });
+    expect(line()).not.toBeInTheDocument();
+    await act(async () => { first(broken); });
+    expect(line()).not.toBeInTheDocument();
+    const asked = userSettingsMock.mock.calls.length;
+    unmount();
+    window.dispatchEvent(new Event("focus"));
+    expect(userSettingsMock).toHaveBeenCalledTimes(asked);
+  });
+
+  it("never reads the user's Claude Code settings for a crew with no Claude Code stage", async () => {
+    userSettingsMock.mockResolvedValue("~/.claude/settings.json isn't valid JSON (line 1): …");
+    render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={vi.fn()} executingRun={false} onEditPipeline={vi.fn()} />);
+    await screen.findByTestId("estimate-range");
+    expect(userSettingsMock).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("launcher-claude-user-settings")).not.toBeInTheDocument();
   });
 
   it("reads the version for a Codex stage escalating to Claude, and names the model", async () => {
