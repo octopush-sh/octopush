@@ -123,7 +123,7 @@ def regexes(names, size, start="^" + C, end="(/|$)"):
     return ["(regex %s)" % pieces(start + "(" + "|".join(s) + ")" + end) for s in out]
 
 
-ONE = "file-write*"
+WRITE = "file-write*"
 
 
 def length(blocks):
@@ -135,18 +135,18 @@ def length(blocks):
 
 F = UNLIKE[:2750]
 FILL = regexes(F, 4096)
-L0 = length([(ONE, FILL)])
-print("filler of 2750 unlike names:", L0, "| in two operations:", length([(op, FILL) for op in W2]), "| in 900 byte regexes:", length([(ONE, regexes(F, 900))]),
-      "| a rule a regex:", length([(ONE, [r]) for r in FILL]), "| twice:", length([(ONE, FILL + FILL)]))
+L0 = length([(WRITE, FILL)])
+print("filler of 2750 unlike names:", L0, "| in two operations:", length([(op, FILL) for op in W2]), "| in 900 byte regexes:", length([(WRITE, regexes(F, 900))]),
+      "| a rule a regex:", length([(WRITE, [r]) for r in FILL]), "| twice:", length([(WRITE, FILL + FILL)]))
 for n in (3000, 3500, 4000, 5000):
-    print("  %d unlike names: %s" % (n, length([(ONE, regexes(UNLIKE[:n], 4096))])))
+    print("  %d unlike names: %s" % (n, length([(WRITE, regexes(UNLIKE[:n], 4096))])))
 for n in (4000, 5000, 6000):
-    print("  %d word names: %s   %d alike names: %s" % (n, length([(ONE, regexes(WORDY[:n], 4096))]), n, length([(ONE, regexes(ALIKE[:n], 4096))])), flush=True)
+    print("  %d word names: %s   %d alike names: %s" % (n, length([(WRITE, regexes(WORDY[:n], 4096))]), n, length([(WRITE, regexes(ALIKE[:n], 4096))])), flush=True)
 
 
 def adds(label, names=None, rules=None, per=None):
     rules = rules if rules is not None else regexes(names, 4096)
-    got = length([(ONE, FILL + rules)])
+    got = length([(WRITE, FILL + rules)])
     n = per or (len(names) if names else 1)
     print("%-62s %s" % (label, "adds %d, %.1f each" % (got - L0, (got - L0) / n) if isinstance(got, int) and isinstance(L0, int) else got), flush=True)
 
@@ -192,7 +192,7 @@ adds("the 100 by the other start, on its own", None, regexes(ten, 4096, "^" + D 
 adds("the 100 by either start, optional", None, regexes(ten, 4096, "^(%s)?%s" % (D, C)), 100)
 adds("the 100 by either start, twice the regexes", None, regexes(ten, 4096) + regexes(ten, 4096, "^" + D + C), 100)
 for n in (1200, 1500):
-    print("%d unlike by either start, optional: %s; twice the regexes: %s" % (n, length([(ONE, regexes(UNLIKE[:n], 4096, "^(%s)?%s" % (D, C)))]), length([(ONE, regexes(UNLIKE[:n], 4096) + regexes(UNLIKE[:n], 4096, "^" + D + C))])), flush=True)
+    print("%d unlike by either start, optional: %s; twice the regexes: %s" % (n, length([(WRITE, regexes(UNLIKE[:n], 4096, "^(%s)?%s" % (D, C)))]), length([(WRITE, regexes(UNLIKE[:n], 4096) + regexes(UNLIKE[:n], 4096, "^" + D + C))])), flush=True)
 adds("100 subpaths", None, ["(subpath %s)" % q(P + "/" + x) for x in ten], 100)
 adds("100 literals", None, ["(literal %s)" % q(P + "/" + x) for x in ten], 100)
 shutil.rmtree(H)
