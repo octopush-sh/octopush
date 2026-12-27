@@ -14,5 +14,4 @@ jobs:
       - uses: actions/checkout@v7
       - name: Which profile syntax sandbox-exec takes
         run: |
-          tar -xzf rendered.tgz -C /Users/Shared
           python3 -I probe.py
