@@ -1385,7 +1385,7 @@ impl Orchestrator {
             self.db().lock().clear_routine_hooks_skip(&r.id)?;
             return Ok(Ok(Default::default()));
         }
-        let ships_nothing = crate::commands::checkout_ships_nothing(&self.db().lock(), Some(workspace_id), checkout);
+        let ships_nothing = crate::commands::checkout_ships_nothing(self.db(), Some(workspace_id), checkout);
         let switches = self.switches.read_async().await;
         let path = std::path::PathBuf::from(checkout);
         let read = crate::repo_hooks::bounded(crate::repo_hooks::READ_BOUND, move || {

@@ -2022,17 +2022,16 @@ pub async fn delete_workspace(
 
     // Its sandbox build caches go with it, unless another workspace still
     // has the same folder, an archived one too (it can be restored); one that
-    // can't be ruled out keeps them. Off the IPC thread: a cargo or npm cache
-    // can be large.
-    if let Some(path) = db_path {
-        if !crate::workspace::is_a_worktree(&state.db, &path) {
-            tauri::async_runtime::spawn_blocking(move || {
-                if let Err(e) = crate::orchestrator::sandbox::remove_workspace_build_caches(&path) {
-                    tracing::warn!(error = %e, "could not remove the workspace's build caches");
-                }
-            });
-        }
-    }
+    // can't be ruled out keeps them. Off the IPC thread: the disk is asked
+    // whose folder it is, and a cargo or npm cache can be large.
+    let db = std::sync::Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::workspace::remove_kept_for(&db, db_path, |folder| {
+            if let Err(e) = crate::orchestrator::sandbox::remove_workspace_build_caches(&folder) {
+                tracing::warn!(error = %e, "could not remove the workspace's build caches");
+            }
+        });
+    });
     Ok(())
 }
 
@@ -2809,7 +2808,7 @@ pub async fn revoke_project_mcp_server(
 ) -> AppResult<bool> {
     let project = match (project_id, workspace_path) {
         (Some(p), _) => Some(p),
-        (None, Some(w)) => state.db.lock().project_id_for_worktree(&w)?,
+        (None, Some(w)) => crate::workspace::project_at(&state.db, &w)?,
         (None, None) => None,
     };
     let project = project.ok_or_else(|| AppError::Other("No project to revoke the server in.".into()))?;
@@ -5226,8 +5225,10 @@ fn terminal_session_options(
 /// says so. Called every few seconds (`lib.rs`), so a mission that comes to
 /// ship nothing, in the app or through `octopush-mcp`, reaches terminals
 /// already open, attached or not. A terminal whose barrier can't be set up
-/// is stopped rather than left running outside it. Talk's own shells and
-/// background commands keep their own rules. Then each terminal's proof is
+/// is stopped rather than left running outside it; one whose mission the
+/// database can't say this time is left as it is until the next round.
+/// Talk's own shells and background commands keep their own rules. Then each
+/// terminal's proof is
 /// judged (#1787, `PtyManager::judge_proofs`): a shell that hasn't reported
 /// after its startup files, or that an exec replaced, gets its pane's line,
 /// and nothing more. Only while its mission still ships nothing: a terminal
@@ -5302,12 +5303,10 @@ fn unheld_barrier(
 /// first hands over). The sweep's verdict
 /// stands: the shell isn't read again, nor restarted twice for a posture
 /// (`PtyManager::restart_judged`, #1725). `Ok(true)` while the mission
-/// ships nothing.
+/// ships nothing (`ship_barrier::sweep_env_for`).
 fn restart_terminal_if_unheld(app: &AppHandle, state: &AppState, t: &crate::pty_client::TerminalInfo, ws: &str) -> AppResult<bool> {
-    if !crate::permissions::mission_ships_nothing(&state.db.lock().active_mission_for_workspace(ws)) {
-        return Ok(false);
-    }
-    if unheld_barrier(app, state, t, crate::ship_barrier::terminal_env_for(&state.db, ws))?.is_none() {
+    let Some(barrier) = crate::ship_barrier::sweep_env_for(&state.db, ws) else { return Ok(false) };
+    if unheld_barrier(app, state, t, barrier)?.is_none() {
         return Ok(true);
     }
     let (label, cwd) = {
@@ -5325,19 +5324,15 @@ fn restart_terminal_if_unheld(app: &AppHandle, state: &AppState, t: &crate::pty_
 
 /// [`restart_unheld_terminals`] for a Run session opened on a workspace's
 /// worktree, with the environment `create_session` gives one. `Ok(true)`
-/// while a mission there ships nothing (`ship_barrier::ships_nothing_at`).
+/// while a mission there ships nothing (`ship_barrier::sweep_env_at`).
 fn restart_session_if_unheld(
     app: &AppHandle,
     state: &AppState,
     t: &crate::pty_client::TerminalInfo,
     session: &Session,
 ) -> AppResult<bool> {
-    if !crate::ship_barrier::ships_nothing_at(&state.db, &session.project_root) {
-        return Ok(false);
-    }
-    let Some(barrier) = unheld_barrier(app, state, t, crate::ship_barrier::terminal_env_for_root(&state.db, &session.project_root))? else {
-        return Ok(true);
-    };
+    let Some(barrier) = crate::ship_barrier::sweep_env_at(&state.db, &session.project_root) else { return Ok(false) };
+    let Some(barrier) = unheld_barrier(app, state, t, barrier)? else { return Ok(true) };
     let mut guard = ContextGuard::auto_configure(&session.id, Path::new(&session.project_root));
     if let Some(block) = crate::workspace_ports::ensure_for_root(&state.db, &session.project_root) {
         guard.set_ports(block);
@@ -10997,28 +10992,27 @@ pub(crate) async fn repo_hooks_notice_in(
 ) -> AppResult<Option<RepoHooksNotice>> {
     let read = crate::repo_hooks::read_within(workspace_path.clone().into(), crate::repo_hooks::READ_BOUND);
     let Some(hooks) = read.await else { return Ok(None) };
-    let ships_nothing = checkout_ships_nothing(&db.lock(), workspace_id.as_deref(), &workspace_path);
+    let ships_nothing = checkout_ships_nothing(db, workspace_id.as_deref(), &workspace_path);
     let switches = switches.read_async().await;
     let path = std::path::PathBuf::from(&workspace_path);
     let unmarked = hooks.clone();
     let hooks = tokio::task::spawn_blocking(move || switches.mark(hooks, &path, ships_nothing)).await.unwrap_or(unmarked);
-    let db = db.lock();
-    let project_id = match workspace_id.as_deref().map(|id| db.get_workspace(id)).transpose()?.flatten() {
+    let workspace = workspace_id.as_deref().map(|id| db.lock().get_workspace(id)).transpose()?.flatten();
+    let project_id = match workspace {
         Some(ws) => Some(ws.project_id),
-        None => db.project_id_for_worktree(&workspace_path)?,
+        None => crate::workspace::project_at(db, &workspace_path)?,
     };
-    repo_hooks_notice_for(&db, hooks, project_id).map(Some)
+    repo_hooks_notice_for(&db.lock(), hooks, project_id).map(Some)
 }
 
 /// Whether the active mission of workspace `workspace_id` ships nothing, or,
-/// with no workspace named, that of any live one whose worktree is `path`.
-/// One that can't be read counts as one that does: hooks then read as on,
-/// and are asked about.
-pub(crate) fn checkout_ships_nothing(db: &crate::db::Db, workspace_id: Option<&str>, path: &str) -> bool {
-    let ships_nothing = |id: &str| crate::permissions::mission_ships_nothing(&db.active_mission_for_workspace(id));
+/// with no workspace named, that of any live one whose worktree is the folder
+/// `path` (`ship_barrier::live_mission_ships_nothing_at`). One that can't be
+/// read counts as one that does: hooks then read as on, and are asked about.
+pub(crate) fn checkout_ships_nothing(db: &parking_lot::Mutex<crate::db::Db>, workspace_id: Option<&str>, path: &str) -> bool {
     match workspace_id {
-        Some(id) => ships_nothing(id),
-        None => db.live_workspaces_at(path).map_or(true, |ids| ids.iter().any(|id| ships_nothing(id))),
+        Some(id) => crate::permissions::mission_ships_nothing(&db.lock().active_mission_for_workspace(id)),
+        None => crate::ship_barrier::live_mission_ships_nothing_at(db, path),
     }
 }
 
@@ -11222,14 +11216,11 @@ pub(crate) async fn unapproved_repo_hooks_in(
 ) -> AppResult<RepoHooksReview> {
     let targets = repo_hooks_targets(&db.lock(), project_ids)?;
     let read = read_repo_hooks_targets(targets).await;
-    let ships_nothing: Vec<bool> = {
-        let db = db.lock();
-        let of = |t: &RepoHooksTarget| match &t.source {
-            crate::routines::HooksSource::Checkout(path) => checkout_ships_nothing(&db, t.workspace_id.as_deref(), path),
-            crate::routines::HooksSource::Commit { .. } => false,
-        };
-        read.iter().map(|(t, _)| of(t)).collect()
+    let ships_nothing = |t: &RepoHooksTarget| match &t.source {
+        crate::routines::HooksSource::Checkout(path) => checkout_ships_nothing(db, t.workspace_id.as_deref(), path),
+        crate::routines::HooksSource::Commit { .. } => false,
     };
+    let ships_nothing: Vec<bool> = read.iter().map(|(t, _)| ships_nothing(t)).collect();
     let switches = switches.read_async().await;
     let unmarked = read.clone();
     let marked = tokio::task::spawn_blocking(move || {

@@ -96,6 +96,7 @@ pub mod readiness;
 pub mod reduce_transparency;
 pub mod request_context;
 pub mod run_recipe;
+pub mod same_folder;
 
 #[cfg(test)]
 mod tests;
@@ -673,9 +674,16 @@ pub fn run() {
                 }
             }
 
-            // Restore sessions that were active when the app last closed.
+            // Restore sessions that were active when the app last closed. On
+            // a thread of their own: whose folder each one is on is asked of
+            // the disk (`same_folder`), and the window doesn't wait for that.
+            {
+                let handle = app.handle().clone();
+                let _ = std::thread::Builder::new().name("restore-sessions".into()).spawn(move || {
+                    restore_active_sessions(handle.clone(), &handle.state::<AppState>());
+                });
+            }
             let state = app.state::<AppState>();
-            restore_active_sessions(app.handle().clone(), &state);
 
             // A background skill listing that changes what an MCP server
             // lists (#1263): the Companion re-reads the servers' status.
