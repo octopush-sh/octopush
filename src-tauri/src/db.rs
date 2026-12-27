@@ -2187,8 +2187,8 @@ impl Db {
     }
 
     /// The first port of workspace `id`'s block (#1219), allocating the lowest
-    /// free block (`workspace_ports::pick_base`, with `is_free` as the bind
-    /// test) when it has none. `None` when the workspace doesn't exist or the
+    /// free block (`workspace_ports::pick_base`, with `is_free` asked of each
+    /// of its ports) when it has none. `None` when the workspace doesn't exist or the
     /// range is used up. Every row counts as holding its block, archived ones
     /// too; a deleted row's block is free again.
     pub fn ensure_workspace_port_base(&self, id: &str, is_free: impl Fn(u16) -> bool) -> AppResult<Option<u16>> {

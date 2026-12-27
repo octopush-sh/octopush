@@ -16909,14 +16909,43 @@ mod cli_args_tests {
             assert_eq!(args, before, "{version:?}");
         }
         assert_eq!(
-            local_ports_too_old_notice(block),
+            local_ports_too_old_notice(block, Some("2.1.351")),
             "Claude Code's own Bash sandbox is on, and before Claude Code 2.1.352 it can't let this stage's commands \
              reach this workspace's ports (40020–40029): its tests can't reach a server there. Update Claude Code."
         );
+        // #1989: a version that couldn't be read is not called old.
+        let unknown = local_ports_too_old_notice(block, None);
         assert_eq!(
-            local_ports_label(block),
+            unknown,
+            "Claude Code's own Bash sandbox is on, and Octopush couldn't read which Claude Code this is, so this \
+             stage's commands can't reach this workspace's ports (40020–40029): its tests can't reach a server there. \
+             Opening them needs Claude Code 2.1.352 or newer."
+        );
+        assert!(!unknown.contains("before Claude Code") && !unknown.contains("Update"), "{unknown}");
+        assert_eq!(
+            local_ports_label(block, None),
             "Claude Code's own Bash sandbox may reach this workspace's ports 40020–40029, and no other workspace's"
         );
+        // #1989: when the user's own settings may open more, the line says so
+        // instead of "no other workspace's".
+        for key in ["allowLocalPorts", "allowLocalBinding"] {
+            let label = local_ports_label(block, Some(key));
+            assert_eq!(
+                label,
+                format!(
+                    "Claude Code's own Bash sandbox may reach this workspace's ports 40020–40029, and others: \
+                     your Claude Code settings set sandbox.network.{key}"
+                )
+            );
+            assert!(!label.contains("no other"), "{label}");
+        }
+        // #1989: a stage beside others gets only part of the block in its
+        // variables, but its sandbox may reach the whole block.
+        let (part, whole) = crate::workspace_ports::stage_ports(Some(block), 1, 2);
+        assert_eq!(part, Some(PortBlock { base: 40025, count: 5 }));
+        let mut args = build_cli_args("m", "sys", 10, false);
+        assert_eq!(open_workspace_ports(CliDialect::Claude, "none", true, Some("2.1.358"), whole, &mut args), LocalPorts::Opened(block));
+        assert_eq!(settings(&args)["sandbox"]["network"]["allowLocalPorts"], serde_json::json!(ports), "the whole block");
 
         // Nothing to do: Claude Code's sandbox off, no port block, Octopush's
         // sandbox (which turns Claude Code's off), or a Codex stage.
@@ -16939,7 +16968,7 @@ mod cli_args_tests {
 
     #[test]
     fn claude_codes_own_sandbox_is_on_where_the_highest_settings_say_so() {
-        use crate::orchestrator::cli_runner::{inner_sandbox_on, stage_inner_sandbox_on};
+        use crate::orchestrator::cli_runner::{inner_sandbox_on, stage_inner_sandbox};
         use serde_json::json;
         assert!(!inner_sandbox_on(&[]), "off by default");
         assert!(inner_sandbox_on(&[json!({ "sandbox": { "enabled": true } })]));
@@ -16951,9 +16980,33 @@ mod cli_args_tests {
         let claude = ws.path().join(".claude");
         std::fs::create_dir_all(&claude).unwrap();
         std::fs::write(claude.join("settings.json"), r#"{"sandbox": {"enabled": true}}"#).unwrap();
-        assert!(stage_inner_sandbox_on(ws.path()));
+        assert!(stage_inner_sandbox(ws.path()).0);
         std::fs::write(claude.join("settings.local.json"), r#"{"sandbox": {"enabled": false}}"#).unwrap();
-        assert!(!stage_inner_sandbox_on(ws.path()));
+        assert!(!stage_inner_sandbox(ws.path()).0);
+    }
+
+    #[test]
+    fn the_users_own_settings_that_open_more_local_ports_are_found() {
+        use crate::orchestrator::cli_runner::{more_local_ports, stage_inner_sandbox};
+        use serde_json::json;
+        // #1989: what makes "no other workspace's" untrue.
+        assert_eq!(more_local_ports(&[]), None);
+        assert_eq!(more_local_ports(&[json!({ "sandbox": { "enabled": true, "network": {} } })]), None);
+        let ports = json!({ "sandbox": { "network": { "allowLocalPorts": [3000] } } });
+        let binding = json!({ "sandbox": { "network": { "allowLocalBinding": true } } });
+        assert_eq!(more_local_ports(&[json!({}), ports.clone()]), Some("allowLocalPorts"));
+        assert_eq!(more_local_ports(&[ports.clone(), binding.clone()]), Some("allowLocalBinding"));
+        // The first document that sets allowLocalBinding decides.
+        let unbound = json!({ "sandbox": { "network": { "allowLocalBinding": false } } });
+        assert_eq!(more_local_ports(&[unbound.clone(), binding.clone()]), None);
+        assert_eq!(more_local_ports(&[unbound, binding, ports]), Some("allowLocalPorts"));
+        assert_eq!(more_local_ports(&[json!({ "sandbox": { "network": { "allowLocalBinding": "true" } } })]), None, "not a boolean");
+        // Read from the worktree's settings beside the sandbox switch.
+        let ws = tempfile::tempdir().unwrap();
+        let claude = ws.path().join(".claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::write(claude.join("settings.local.json"), r#"{"sandbox": {"enabled": true, "network": {"allowLocalBinding": true}}}"#).unwrap();
+        assert_eq!(stage_inner_sandbox(ws.path()), (true, Some("allowLocalBinding")));
     }
 
     #[test]
