@@ -489,11 +489,15 @@ export function reviewFailedFor(comments, sha, reviewer) {
   return null;
 }
 /**
- * How long a commit whose review failed waits for its next run. Each run tries
- * the reviewer twice at most (review.mjs REVIEW_TRIES), so one commit gets at
- * most four tries in a day, however many runs there are.
+ * How long a commit whose review failed with `code` waits for its next run
+ * (pure). Each run tries the reviewer twice at most (review.mjs REVIEW_TRIES),
+ * so 12 hours is four tries a day at most, however many runs there are. A
+ * failure that says nothing of the commit (a sign-in, an API with no room or
+ * broken down, a reviewer that didn't start) waits an hour, 48 tries a day at
+ * most: less than the two hours between the review's own runs, so the next one
+ * takes it.
  */
-export const FAILED_REVIEW_WAIT_MS = 12 * 3600e3;
+export const failedReviewWait = (code) => (/^(api-(401|403|429|5\d\d)|no-start)$/.test(code) ? 1 : 12) * 3600e3;
 
 /** How many times the reviewer has sent this PR back (any commit). */
 export function reviewRounds(comments, reviewer) {
@@ -708,8 +712,8 @@ export function betaChannelLive(gh) {
 /**
  * Builder PRs with green CI and no verdict on their head, for the review to
  * take from the front. One whose review failed on that head goes after the
- * others, and only once FAILED_REVIEW_WAIT_MS has passed, so that a few the
- * review can't judge never take every place of a run.
+ * others, and only once its wait has passed (failedReviewWait), so that a few
+ * the review can't judge never take every place of a run.
  */
 export function reviewQueue(gh, ids, repo = APP_REPO, now = Date.now()) {
   const out = [], failed = [];
@@ -721,7 +725,7 @@ export function reviewQueue(gh, ids, repo = APP_REPO, now = Date.now()) {
     const comments = gh.list(`repos/${repo}/issues/${p.number}/comments`);
     if (verdictFor(comments, p.head.sha, ids.reviewer)) continue;
     const last = reviewFailedFor(comments, p.head.sha, ids.reviewer);
-    if (last && now - last.at < FAILED_REVIEW_WAIT_MS) continue;
+    if (last && now - last.at < failedReviewWait(last.code)) continue;
     // A conflicted app PR goes to the builder first (a fix round merges main): its head will change.
     if (repo === APP_REPO && gh.get(`repos/${repo}/pulls/${p.number}`)?.mergeable === false) continue;
     (last ? failed : out).push(p);
@@ -777,8 +781,9 @@ export function postReviewFailure(gh, reviewerGh, ids, n, sha, code, repo = APP_
   if (verdictFor(comments, sha, ids.reviewer)) return null;
   const last = reviewFailedFor(comments, sha, ids.reviewer);
   const again = last ? last.again + 1 : 0;
+  const hours = failedReviewWait(code) / 3600e3;
   const body = [
-    `Commit ${sha.slice(0, 7)} has no review: ${why}. The PR waits behind the others: the review takes it again ${FAILED_REVIEW_WAIT_MS / 3600e3} hours after the last failure at the soonest, and says so only here. A new commit starts over; so does deleting this comment.`,
+    `Commit ${sha.slice(0, 7)} has no review: ${why}. The PR waits behind the others: the review takes it again ${hours} hour${hours === 1 ? "" : "s"} after the last failure at the soonest, and says so only here. A new commit starts over; so does deleting this comment.`,
     ...(again ? [`Failed in ${again} later run${again === 1 ? "" : "s"} too, the last on ${new Date(now).toISOString().slice(0, 16).replace("T", " at ")} UTC.`] : []),
     reviewFailedMarker(sha, code, again),
   ].join("\n\n");

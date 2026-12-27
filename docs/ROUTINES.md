@@ -437,9 +437,11 @@ made one PR's prompt too long for the model, on every run, and nobody was told).
   and is said the same way. A [used-up usage limit](#when-the-usage-limit-is-used-up) is no failure of
   the PR: nothing is said.
 - **Behind the others.** A PR whose head has that comment goes last in the review's queue, and only once
-  12 hours have passed since the last failure (`FAILED_REVIEW_WAIT_MS`), so three that fail can't take the
+  12 hours have passed since the last failure (`failedReviewWait`), so three that fail can't take the
   three places of every run. That is at most two runs a day, so **at most four tries a day** on one
-  commit. A later failure edits the comment (which notifies nobody) with the last kind of error, how many
+  commit. When the failure says nothing of the commit (the API answered 401, 403, 429 or 5xx, or the
+  reviewer didn't start) the wait is **one hour**, so the next run, two hours later, takes it: 48 tries a
+  day at most, if a run started every hour. A later failure edits the comment (which notifies nobody) with the last kind of error, how many
   later runs failed and when. A new commit starts over; so does deleting the comment, to have it reviewed
   by the next run.
 - **In the digest.** App and website PRs with such a comment on their head, and no verdict since, are

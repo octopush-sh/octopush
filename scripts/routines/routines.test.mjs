@@ -4071,7 +4071,7 @@ test("the digest lists CI that ended without a verdict and that nothing will re-
 });
 
 // ---------------------------------------------------------------- what the reviewer reads, and a review that fails (#2106)
-import { REVIEW_FAILURES, FAILED_REVIEW_WAIT_MS, reviewFailure, reviewFailedMarker, reviewFailedFor, postReviewFailure } from "./automerge.mjs";
+import { REVIEW_FAILURES, failedReviewWait, reviewFailure, reviewFailedMarker, reviewFailedFor, postReviewFailure } from "./automerge.mjs";
 import { VERY_LARGE, REFUSED_MARK } from "./publish-build.mjs";
 import { runEnd } from "./agent.mjs";
 import { PROMPT_BUDGET, REVIEW_TRIES, BUSY_WAIT_MS, promptDiff, parseRaw, splitPatch, withPatches, changedFiles, reviewed } from "./review.mjs";
@@ -4243,6 +4243,9 @@ test("a review that fails is said on the PR in one comment for a commit, however
   assert.equal(reviewFailedFor(said, "b".repeat(40), a.reviewer), null, "another commit starts over");
   assert.equal(verdictFor(said, sha, a.reviewer), null, "and it is no verdict");
   assert.equal(reviewRounds(said, a.reviewer), 0);
+  // It says how long this kind waits.
+  assert.deepEqual(fail("api-529", "2026-12-27T22:10:00Z"), ["again", ["PATCH"]]);
+  assert.match(said[0].body, /the review takes it again 1 hour after the last failure at the soonest/);
   // Moved on, or judged after all: nothing to say.
   said.length = 0;
   assert.deepEqual(fail("error", undefined, "c".repeat(40)), [null, []]);
@@ -4262,7 +4265,7 @@ test("a review that fails is said on the PR in one comment for a commit, however
 test("the review queue: a commit whose review failed goes last, and waits 12 hours for each new run: four tries a day at most", () => {
   const T0 = Date.parse("2026-12-26T00:00:00Z"), HOUR = 3600e3, sha = (n) => String(n).repeat(40);
   const pr = (n) => ({ number: n, title: `p${n}`, user: { login: "octo-builder" }, labels: [{ name: "agent" }], head: { sha: sha(n), repo: { full_name: WEB_REPO } }, base: { ref: "main" } });
-  const failed = (n, at, of = sha(n)) => [{ id: n, user: { login: "octo-reviewer" }, body: `x\n\n${reviewFailedMarker(of, "api-400")}`, created_at: "2026-12-20T00:00:00Z", updated_at: new Date(at).toISOString() }];
+  const failed = (n, at, of = sha(n), code = "api-400") => [{ id: n, user: { login: "octo-reviewer" }, body: `x\n\n${reviewFailedMarker(of, code)}`, created_at: "2026-12-20T00:00:00Z", updated_at: new Date(at).toISOString() }];
   const comments = { 1: failed(1, T0), 2: failed(2, T0), 3: failed(3, T0), 4: failed(4, T0, sha(9)) };
   const queue = (now) => reviewQueue(fakeGh([
     [/pulls\?state=open/, [1, 2, 3, 4, 5].map(pr)],
@@ -4275,7 +4278,12 @@ test("the review queue: a commit whose review failed goes last, and waits 12 hou
   let tries = 0;
   for (let h = 12; h < 36; h++) if (queue(T0 + h * HOUR).includes(1)) { tries += REVIEW_TRIES; comments[1] = failed(1, T0 + h * HOUR); }
   assert.equal(tries, 4);
-  assert.equal(FAILED_REVIEW_WAIT_MS, 12 * HOUR);
+  // A failure that says nothing of the commit waits an hour, still behind the others: the next run, two hours later, takes it.
+  for (const code of ["api-401", "api-403", "api-429", "api-500", "api-503", "api-529", "no-start"]) {
+    comments[1] = failed(1, T0, sha(1), code);
+    assert.deepEqual([0.9, 1].map((h) => queue(T0 + h * HOUR)), [[4, 5], [4, 5, 1]], code);
+  }
+  for (const code of ["api-400", "api-404", "api-413", ...Object.keys(REVIEW_FAILURES).filter((c) => c !== "no-start")]) assert.equal(failedReviewWait(code), 12 * HOUR, code);
 });
 
 test("a verdict that can't be posted is said on the PR too, never with what it held (the app's lane)", () => {
