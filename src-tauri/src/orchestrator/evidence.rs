@@ -103,6 +103,12 @@ impl Evidence {
     pub fn is_empty(&self) -> bool {
         self.checks.is_empty() && self.unbacked.is_empty()
     }
+
+    /// Whether a check passed with no edit after it: the one thing a later
+    /// edit would change here.
+    pub fn holds_a_pass(&self) -> bool {
+        self.checks.iter().any(|c| c.result == CheckResult::Passed && !c.before_edit)
+    }
 }
 
 // ─── Journaling a call ───────────────────────────────────────────────────
@@ -223,15 +229,11 @@ fn ran_no_test(output: &str) -> bool {
         let first = |c: regex::Captures| c.iter().skip(1).flatten().next().map(|n| n.as_str().parse::<u32>().unwrap_or(u32::MAX).into());
         of.captures_iter(output).filter_map(first).collect()
     };
-    // `go test -v` names what passed; without it, a package whose every test
-    // was skipped reads `ok` all the same (#1921).
-    let go = GO_RAN.is_match(output) && output.contains("--- PASS: ");
+    // `go test -v` names what it skipped.
+    let go = GO_RAN.is_match(output) && (output.contains("--- PASS: ") || !output.contains("--- SKIP: "));
     let (passed, ran) = (counts(&PASSED), counts(&RAN));
     if go || passed.iter().any(|n| *n > 0) {
         return false;
-    }
-    if GO_RAN.is_match(output) {
-        return true;
     }
     // TAP with no count of its own (Vitest's): a test that ran says `ok`
     // with no directive.

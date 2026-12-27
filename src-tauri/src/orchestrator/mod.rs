@@ -1166,7 +1166,7 @@ impl Orchestrator {
     /// `None` when nothing changed. Any start uses the snapshot up: an attempt
     /// that keeps none of its own leaves no older one to compare with.
     fn worktree_since_park(&self, run: &crate::db::RunRow, stage_id: &str, continues: bool) -> Option<&'static str> {
-        use crate::orchestrator::git_baseline::{capture_baseline, changed_since};
+        use crate::orchestrator::git_baseline::{changed_since, has_no_head};
         let parked = self.db.lock().get_stage_parked_snapshot(stage_id).ok().flatten();
         let _ = self.db.lock().set_stage_parked_snapshot(stage_id, None);
         if !continues {
@@ -1176,8 +1176,9 @@ impl Orchestrator {
         let changed = match parked {
             Some(parked) => changed_since(&ws, &parked).ok().map(|files| !files.is_empty()),
             // None was kept: a folder git can't snapshot (no commit yet) is
-            // read as before; any other reason can't be told.
-            None => matches!(capture_baseline(&ws), Ok(None)).then_some(false),
+            // read as before. Otherwise it can't be told, which outdates
+            // nothing when there was no pass to keep it for.
+            None => has_no_head(&ws).then_some(false),
         };
         match changed {
             Some(false) => None,
@@ -2012,11 +2013,14 @@ impl Orchestrator {
         let rows = self.db.lock().list_stage_log(&stage.id).unwrap_or_default();
         let entries = crate::orchestrator::evidence::current_attempt(&rows);
         let evidence = crate::orchestrator::evidence::from_journal(&entries, &outcome.artifact.kind, &outcome.artifact.text);
+        // The worktree as it stops, which a start that continues the session
+        // compares with (#1921). Only for a pass that an edit would outdate:
+        // on a large repository a snapshot takes seconds.
+        if evidence.holds_a_pass() {
+            self.keep_parked_snapshot(run, &stage.id);
+        }
         let evidence = (!evidence.is_empty()).then(|| serde_json::to_string(&evidence).ok()).flatten();
         let _ = self.db.lock().set_run_stage_evidence(&stage.id, evidence.as_deref());
-        // The worktree as it stops, which a start that continues the session
-        // compares with (#1921).
-        self.keep_parked_snapshot(run, &stage.id);
         // Part of the spend is unknown even if the stage finished (a failed
         // Codex resume before its fresh fallback) — flag it like an error
         // that carries the marker (that path flags and journals it itself).

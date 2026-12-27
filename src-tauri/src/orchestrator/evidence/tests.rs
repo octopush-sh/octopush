@@ -298,29 +298,57 @@ fn a_command_past_the_cap_is_unknown() {
     }
 }
 
+/// The time this thread has had the processor: what else the machine runs
+/// isn't in it.
+fn cpu_time() -> Duration {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `t` is the `timespec` the call fills.
+    assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) }, 0);
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
+
+/// Reading takes a time that grows with the text, not with its square: four
+/// times the text takes about four times as long, not sixteen.
 #[test]
 fn reading_is_bounded_for_any_command() {
-    let start = Instant::now();
-    let long = |unit: &str, bytes: usize| unit.repeat(bytes / unit.len() + 1);
-    for bytes in [MAX_COMMAND - 100, 400_000] {
-        for unit in [
-            "npm test && ", "npm test | ", "npm test;", "(", "{ ", "bash -c '", "xargs ", "python -m ", "pnpm yarn ", "npx ", "time ", "a=b ", "$(", "\"", "# ",
-            "find -exec ", "npm test || (", "\\\n", "type-check", "env A=1 ", "--filter x ", "make test ",
-        ] {
-            read(&long(unit, bytes), true, &scope());
+    // An even number of them, so that quotes close in both lengths or in none.
+    let long = |unit: &str, bytes: usize| unit.repeat(bytes / unit.len() / 2 * 2);
+    let grows = |what: &str, bytes: usize, read: &dyn Fn(usize)| {
+        let time = |bytes: usize| {
+            let start = cpu_time();
+            read(bytes);
+            cpu_time() - start
+        };
+        let mut tries = Vec::new();
+        // One try can still be a slow one.
+        while tries.len() < 5 {
+            let (quarter, whole) = (time(bytes / 4), time(bytes));
+            if whole < quarter * 8 || whole < Duration::from_millis(20) {
+                return;
+            }
+            tries.push((quarter, whole));
         }
-        read(&format!("{}npm test{}", "(".repeat(bytes / 3), ")".repeat(bytes / 3)), true, &scope());
-        claims(&long("tests pass ", bytes));
-        ran_no_test(&long("0 passed ", bytes));
-        claims(&long("0 failed tests pass. ", bytes));
-        claims(&long("41/41 passed ", bytes));
-        claims(&long("`npm test` passes ", bytes));
-        claims(&long("1.", bytes));
+        panic!("{what:?}, {bytes} bytes: {tries:?}");
+    };
+    let reads = |unit: &str, bytes: usize| grows(unit, bytes, &|bytes| drop(read(&long(unit, bytes), true, &scope())));
+    for unit in [
+        "npm test && ", "npm test | ", "npm test;", "(", "{ ", "bash -c '", "xargs ", "python -m ", "pnpm yarn ", "npx ", "time ", "a=b ", "$(", "\"", "# ",
+        "find -exec ", "npm test || (", "\\\n", "type-check", "env A=1 ", "--filter x ", "make test ", "npx vitest --reporter=dot ", "curl -o a ",
+        "npm test > a/b 2>/dev/null; ", "npm test & wait; ",
+    ] {
+        reads(unit, MAX_COMMAND - 100);
     }
-    for unit in ["npx vitest --reporter=dot ", "curl -o a ", "npm test > a/b 2>/dev/null; ", "npm test & wait; "] {
-        read(&long(unit, MAX_COMMAND - 100), true, &scope());
+    let nested = |bytes: usize| format!("{}npm test{}", "(".repeat(bytes / 3), ")".repeat(bytes / 3));
+    grows("((npm test))", MAX_COMMAND - 100, &|bytes| drop(read(&nested(bytes), true, &scope())));
+    grows("npm test '", MAX_COMMAND - 100, &|bytes| drop(read(&(long("npm test ", bytes) + "'"), true, &scope())));
+    // Past the cap, a command is only searched for the checks it names.
+    for unit in ["npm test && ", "(", "\"", "\\\n", "type-check"] {
+        reads(unit, MAX_COMMAND * 5);
     }
-    assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+    for text in ["tests pass ", "0 failed tests pass. ", "41/41 passed ", "`npm test` passes ", "1."] {
+        grows(text, 80_000, &|bytes| drop(claims(&long(text, bytes))));
+    }
+    grows("0 passed ", 80_000, &|bytes| drop(ran_no_test(&long("0 passed ", bytes))));
 }
 
 /// Random commands from the pieces that matter: reading never panics, stays

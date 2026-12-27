@@ -45883,22 +45883,44 @@ mod evidence_wiring_tests {
         assert_eq!(last(), json!({ "kind": "reset", "resumed": true }));
     }
 
+    /// A repository with one file, committed.
+    fn repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.name", "t"],
+            &["config", "user.email", "t@example.com"],
+            &["add", "-A"],
+            &["commit", "-qm", "init"],
+        ] {
+            let out = std::process::Command::new("git").args(args).current_dir(dir.path()).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        dir
+    }
+
+    /// A snapshot reads the whole worktree, so a stage keeps one only for a
+    /// pass that a later edit would outdate (#1921).
+    #[tokio::test]
+    async fn only_a_pass_an_edit_would_outdate_keeps_a_snapshot() {
+        const CASES: [(&[&str], bool); 4] =
+            [(&["npm test"], true), (&["npm ci"], false), (&["npm test | tail"], false), (&["npm test", "sed -i s/a/b/ a.txt"], false)];
+        for (commands, kept) in CASES {
+            let dir = repo();
+            let (orch, db, run) = run_at(&dir.path().to_string_lossy(), "claude-sonnet-5", "cli", false, &[(commands, End::Asks)]);
+            assert_eq!(orch.run_to_pause(&run).await.unwrap(), RunStatus::Paused);
+            let stage = db.lock().list_run_stages(&run).unwrap()[0].id.clone();
+            assert_eq!(db.lock().get_stage_parked_snapshot(&stage).unwrap().is_some(), kept, "{commands:?}");
+        }
+    }
+
     /// The director edits a file while a stage waits at its question, then
     /// answers it: the pass it ran before reads as before that edit (#1921).
     #[tokio::test]
     async fn an_edit_made_while_a_stage_waits_outdates_its_checks() {
         for edits in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let git = |args: &[&str]| {
-                let out = std::process::Command::new("git").args(args).current_dir(dir.path()).output().unwrap();
-                assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-            };
-            git(&["init", "-q"]);
-            git(&["config", "user.name", "t"]);
-            git(&["config", "user.email", "t@t"]);
-            std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
-            git(&["add", "-A"]);
-            git(&["commit", "-qm", "init"]);
+            let dir = repo();
             let script: [(&'static [&'static str], End); 2] = [(&["npm test"], End::Asks), (&[], End::Says("Tests pass."))];
             let (orch, db, run) = run_at(&dir.path().to_string_lossy(), "claude-sonnet-5", "cli", false, &script);
             assert_eq!(orch.run_to_pause(&run).await.unwrap(), RunStatus::Paused);

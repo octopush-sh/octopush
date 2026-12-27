@@ -58,6 +58,12 @@ pub fn capture_baseline(ws: &Path) -> AppResult<Option<String>> {
     Ok(Some(String::from_utf8_lossy(&commit_out.stdout).trim().to_string()))
 }
 
+/// Whether `ws` has nothing [`capture_baseline`] could snapshot, without
+/// taking one: no HEAD, or not a repo.
+pub fn has_no_head(ws: &Path) -> bool {
+    git(ws, None, &["rev-parse", "HEAD"]).is_ok_and(|out| !out.status.success())
+}
+
 /// When a baseline was taken (epoch seconds), `None` when it can't be read.
 pub fn taken_at(ws: &Path, baseline: &str) -> Option<i64> {
     let out = git(ws, None, &["show", "-s", "--format=%ct", baseline]).ok()?;
