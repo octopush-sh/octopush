@@ -93,6 +93,22 @@ describe("supersededModels", () => {
     });
   });
 
+  it("copies every field a stage holds, its MCP servers too (#1956)", () => {
+    // `Required`: a field added to a stage has to be listed here, so a switch
+    // (or a crew suggestion, which saves through `toDraft`) that drops it
+    // fails this test instead of a crew.
+    const full: Required<PipelineStage> = {
+      id: "s1", pipelineId: "p", position: 1, role: "plan", agentModel: "claude-fable-5-1", effort: "high",
+      escalateModel: "claude-fable-5-1", escalateEffort: "xhigh", substrate: "api", checkpoint: true,
+      loopTargetPosition: 0, loopMaxIterations: 2, loopMode: "gated", maxIterations: 40, posX: 12, posY: 34, parents: [0],
+      tools: ["read_file"], customName: "Second look", instructions: "Read the tests first.", mcpServers: ["tracker", "wiki"],
+      parallelSafe: true,
+    };
+    const [draft] = switchedDraft(crew([full]), "claude-fable-5-1", "claude-fable-5-2").stages;
+    const { id: _id, pipelineId: _crew, position: _position, ...rest } = full;
+    expect(draft).toEqual({ ...rest, agentModel: "claude-fable-5-2", escalateModel: "claude-fable-5-2" });
+  });
+
   it("keeps a stage's side-by-side mark, and adds none (#1944)", () => {
     const p = crew([stage(0, "claude-fable-5-1", { parallelSafe: true }), stage(1, "claude-fable-5-1")]);
     expect(switchedDraft(p, "claude-fable-5-1", "claude-fable-5-2").stages.map((s) => s.parallelSafe)).toEqual([true, undefined]);
