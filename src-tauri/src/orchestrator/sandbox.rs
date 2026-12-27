@@ -270,6 +270,36 @@ fn link_trail(path: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// [`link_trail`] of `name` in the folder `dir`, whose own trail is `way`.
+/// `name` is as the folder lists it, so when it isn't a link its trail is
+/// `way` with that name at the end, and the disk isn't asked again for each
+/// folder on the way: there can be thousands of names. Reads the filesystem.
+fn link_trail_in(dir: &Path, name: &Path, way: &[PathBuf]) -> Vec<PathBuf> {
+    let path = dir.join(name);
+    match (std::fs::symlink_metadata(&path), way.split_last()) {
+        (Ok(m), Some((end, links))) if !m.file_type().is_symlink() => links.iter().cloned().chain([end.join(name)]).collect(),
+        _ => link_trail(&path),
+    }
+}
+
+/// A path with its names folded once ([`folded_components`]), to compare it
+/// with many others.
+struct Folded {
+    at: PathBuf,
+    names: Vec<String>,
+}
+
+impl Folded {
+    fn new(at: PathBuf) -> Folded {
+        Folded { names: folded_components(&at), at }
+    }
+
+    /// [`within_folded`]. Pure.
+    fn within(&self, base: &Folded) -> bool {
+        self.names.starts_with(&base.names)
+    }
+}
+
 /// What an entry of a Claude Code config dir is to a stage ([`claude_links`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ClaudeEntry {
@@ -305,7 +335,7 @@ fn claude_entries(dir: &Path) -> Vec<(PathBuf, ClaudeEntry)> {
 
 /// `path` as a regex for each of its names in any letter case: [`ci_regex`]
 /// for an ASCII one. Any other, which that would match with any name, is
-/// spelled out: its ASCII stretches ([`ascii_ci_regex`]) and each other
+/// spelled out: what is ASCII to the volume ([`ascii_ci_regex`]) and each other
 /// character in both cases, composed and decomposed; and, where that isn't
 /// one of those spellings, as it is and decomposed whole, which orders its
 /// marks. The volume takes all of them for one name, so a case that folds to
@@ -315,9 +345,6 @@ fn ci_path_regex(path: &Path) -> String {
     use unicode_normalization::UnicodeNormalization;
     let spelled = |c: char| {
         let folded = crate::name_fold::fold(&c.to_string());
-        if folded.is_ascii() {
-            return ascii_ci_regex(&folded);
-        }
         let mut cases = vec![c.to_string(), c.to_lowercase().collect(), c.to_uppercase().collect(), folded.clone()];
         cases.retain(|s| crate::name_fold::fold(s) == folded);
         let mut forms: Vec<String> = cases.iter().flat_map(|s| [s.nfc().collect::<String>(), s.nfd().collect()]).map(|s| regex_escape(&s)).collect();
@@ -330,7 +357,11 @@ fn ci_path_regex(path: &Path) -> String {
     };
     let accented = |n: &str| {
         let composed: Vec<char> = n.nfc().collect();
-        let stretches = composed.chunk_by(|a, b| a.is_ascii() && b.is_ascii()).map(|s| match s {
+        // A character that is ASCII letters to the volume, as a ligature or the
+        // sharp s, is spelled with the letters beside it.
+        let plain = |c: &char| Some(crate::name_fold::fold(&c.to_string())).filter(|f| f.is_ascii()).unwrap_or(c.to_string());
+        let letters: Vec<char> = composed.iter().flat_map(|c| plain(c).chars().collect::<Vec<_>>()).collect();
+        let stretches = letters.chunk_by(|a, b| a.is_ascii() && b.is_ascii()).map(|s| match s {
             [c] if !c.is_ascii() => spelled(*c),
             ascii => ascii_ci_regex(&ascii.iter().collect::<String>()),
         });
@@ -522,27 +553,40 @@ impl KeptPlaces {
 fn claude_links(dirs: &[(String, &str)], write_roots: &[String], missions: &[String]) -> Result<ClaudeLinks, String> {
     // Each by its name at `/`, with its real path and with whether it is
     // granted by the data volume's own.
-    let missions: Vec<(PathBuf, PathBuf)> = missions.iter().map(|m| canonical_lenient(Path::new(m))).map(|m| (unaliased(&m), m)).collect();
-    let write_roots: Vec<(PathBuf, bool)> =
-        write_roots.iter().map(Path::new).map(|r| (unaliased(r), within_folded(r, Path::new(DATA_VOLUME)))).collect();
-    let around = |place: &Path| missions.iter().any(|(m, _)| within_folded(m, place));
-    let inside = |place: &Path| missions.iter().any(|(m, _)| within_folded(place, m));
+    let missions: Vec<(Folded, PathBuf)> = missions.iter().map(|m| canonical_lenient(Path::new(m))).map(|m| (Folded::new(unaliased(&m)), m)).collect();
+    let write_roots: Vec<(Folded, bool)> =
+        write_roots.iter().map(Path::new).map(|r| (Folded::new(unaliased(r)), within_folded(r, Path::new(DATA_VOLUME)))).collect();
+    let around = |place: &Folded| missions.iter().any(|(m, _)| m.within(place));
+    let inside = |place: &Folded| missions.iter().any(|(m, _)| place.within(m));
     let mut kept = KeptPlaces::default();
     let mut most = (0, "");
     let mut led: Vec<String> = Vec::new();
     let mut closed: Vec<ClosedConfig> = Vec::new();
     for (dir, shown) in dirs {
-        let real = unaliased(&canonical_lenient(Path::new(dir)));
-        if missions.iter().any(|(m, _)| *m == real) {
+        let real = Folded::new(unaliased(&canonical_lenient(Path::new(dir))));
+        if missions.iter().any(|(m, _)| m.at == real.at) {
             return Err(cant_edit(&format!("{shown} is this whole workspace"), "it"));
         }
-        if inside(&real) {
+        let led_whole = inside(&real);
+        if led_whole {
             led.push(shown.to_string());
         }
         let entries = claude_entries(Path::new(dir));
         most = most.max((entries.iter().filter(|(_, entry)| *entry == ClaudeEntry::Own).count(), *shown));
+        // The way to each folder that is listed: the config dir and its hooks.
+        let mut ways: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
         for (name, entry) in entries {
-            let trail = link_trail(&Path::new(dir).join(&name));
+            let path = Path::new(dir).join(&name);
+            // The person's own and each hook are named as their folder lists them.
+            let listed = entry == ClaudeEntry::Own || name.components().count() > 1;
+            let trail = match (path.parent(), path.file_name()) {
+                (Some(folder), Some(file)) if listed => {
+                    let way = ways.entry(folder.to_path_buf()).or_insert_with(|| link_trail(folder));
+                    link_trail_in(folder, Path::new(file), way)
+                }
+                _ => link_trail(&path),
+            };
+            let trail: Vec<Folded> = trail.into_iter().map(Folded::new).collect();
             let Some(end) = trail.last() else { continue };
             match entry {
                 ClaudeEntry::Config if around(end) => {
@@ -551,31 +595,33 @@ fn claude_links(dirs: &[(String, &str)], write_roots: &[String], missions: &[Str
                 ClaudeEntry::Own if around(end) => continue,
                 _ => {}
             }
-            if let Some((at, mission)) = missions.iter().find(|(m, _)| entry != ClaudeEntry::State && within_folded(end, m)) {
+            if let Some((at, mission)) = missions.iter().find(|(m, _)| entry != ClaudeEntry::State && end.within(m)) {
                 let shown = format!("{shown}/{}", name.display());
-                if !inside(&real) {
+                if !led_whole {
                     led.push(shown.clone());
                 }
-                let rel = end.components().skip(at.components().count()).collect();
-                closed.push(ClosedConfig { mission: mission.clone(), rel, given: Path::new(dir).join(&name), shown });
+                let rel = end.at.components().skip(at.names.len()).collect();
+                closed.push(ClosedConfig { mission: mission.clone(), rel, given: path, shown });
             }
-            for (place, (root, by_data)) in trail.iter().flat_map(|p| write_roots.iter().map(move |r| (p, r))) {
-                for up in place.ancestors().take_while(|p| within_folded(p, root)) {
-                    if within_folded(root, up) {
-                        kept.roots.extend([up.to_path_buf()].into_iter().chain(by_data.then(|| on_data_volume(up))));
-                    } else {
+            for place in &trail {
+                for (root, by_data) in write_roots.iter().filter(|(root, _)| place.within(root)) {
+                    // It and each folder it is in, up to the root itself.
+                    let below = place.names.len() - root.names.len();
+                    for up in place.at.ancestors().take(below) {
                         *kept.paths.entry(up.to_path_buf()).or_default() |= by_data;
                     }
+                    let top = place.at.ancestors().nth(below).unwrap_or(&place.at);
+                    kept.roots.extend([top.to_path_buf()].into_iter().chain(by_data.then(|| on_data_volume(top))));
+                    if below == 0 || place.at != end.at {
+                        continue;
+                    }
+                    let closed = match entry {
+                        ClaudeEntry::State if name.as_os_str() == "projects" => &mut kept.projects,
+                        ClaudeEntry::State => continue,
+                        _ => &mut kept.trees,
+                    };
+                    *closed.entry(end.at.clone()).or_default() |= by_data;
                 }
-                if !within_folded(place, root) || within_folded(root, place) || place != end {
-                    continue;
-                }
-                let closed = match entry {
-                    ClaudeEntry::State if name.as_os_str() == "projects" => &mut kept.projects,
-                    ClaudeEntry::State => continue,
-                    _ => &mut kept.trees,
-                };
-                *closed.entry(end.clone()).or_default() |= by_data;
             }
         }
     }
@@ -1121,8 +1167,8 @@ pub(crate) fn codex_home_dir(base: &Path, scope: &str, write_roots: &[String], t
 /// out: it, the ASCII letters on either side of it (a composed character or
 /// a ligature can take them in) and the character before it (a mark's
 /// base) match any run of characters but `/`, so the regex denies the whole
-/// family of names. So does a longer run of ligatures' letters than
-/// [`STRETCH_MAX`]. Pure.
+/// family of names. A longer run of ligatures' letters than [`STRETCH_MAX`]
+/// matches any run of those. Pure.
 fn ci_regex(s: &str) -> String {
     let folded: Vec<char> = crate::name_fold::fold(s).chars().collect();
     let mut family = vec![false; folded.len()];
@@ -1157,8 +1203,8 @@ fn ci_regex(s: &str) -> String {
 }
 
 /// How many letters that ligatures can join, one after another, are spelled
-/// out ([`spelled`]). No word has as many; more, such as twenty `f`s, match any
-/// run of characters but `/`, so that no name takes much room.
+/// out ([`spelled`]). No word has as many; more, such as twenty `f`s, match a
+/// run of the same letters of any length, so that no name takes much room.
 const STRETCH_MAX: usize = 16;
 
 /// [`ci_regex`] of the ASCII `s`: cut into the shortest stretches no
@@ -1175,7 +1221,11 @@ fn ascii_ci_regex(s: &str) -> String {
             i += 1;
         }
         match end - start > STRETCH_MAX {
-            true => out.push_str("[^/]+"),
+            true => {
+                let forms = (start..end).flat_map(|i| crate::name_fold::forms_at(&folded[i..end])).flat_map(|(_, forms)| forms);
+                let letters: BTreeSet<char> = forms.collect();
+                out.push_str(&format!("({})+", letters.iter().map(|c| regex_escape(&c.to_string())).collect::<Vec<_>>().join("|")));
+            }
             false => out.push_str(&spelled(&folded[start..end])),
         }
         start = end;
@@ -5493,6 +5543,82 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn a_name_in_a_folder_has_the_trail_it_has_by_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let files = ["repo/v2/claude/settings.json", "repo/v2/claude/revisi\u{f3}n.sh", "repo/v2/claude/lib/x", "repo/shared.json"];
+        // Two links on the way to the folder, and in it a link to a file, to a
+        // folder, through another link and to nothing.
+        let links = [
+            ("repo/current", "repo/v2"),
+            (".claude", "repo/current/claude"),
+            ("repo/v2/claude/shared.json", "repo/shared.json"),
+            ("repo/v2/claude/tools", "repo/current/claude/lib"),
+            ("repo/v2/claude/late.json", "repo/none/late.json?"),
+        ];
+        let home = linked_home(&base, &files, &links);
+        let mut seen = 0;
+        for folder in [".claude", "repo/current/claude", "repo/v2/claude", ".claude/tools", ".claude/lib"].map(|d| home.join(d)) {
+            let way = link_trail(&folder);
+            for name in std::fs::read_dir(&folder).unwrap().map(|e| PathBuf::from(e.unwrap().file_name())) {
+                assert_eq!(link_trail_in(&folder, &name, &way), link_trail(&folder.join(&name)), "{} in {}", name.display(), folder.display());
+                seen += 1;
+            }
+            // One that isn't there any more.
+            assert_eq!(link_trail_in(&folder, Path::new("gone"), &way), link_trail(&folder.join("gone")));
+        }
+        assert_eq!(seen, 3 * 6 + 2);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_rules_follow_links_that_change_between_two_commands() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let files = ["dotfiles/claude/run.sh", "dotfiles/claude/hooks/pre.sh", "dotfiles/bin/run.sh", "dotfiles/other/x.sh", "dotfiles/README.md"];
+        let home = linked_home(&base, &files, &[(".claude", "dotfiles/claude")]);
+        let at = |rel: &str| home.join(rel);
+        let ws = at("dotfiles").display().to_string();
+        let roots = [ws.clone(), format!("{DATA_VOLUME}{ws}")];
+        let dirs = claude_shown_dirs(home.to_str().unwrap(), None);
+        // What one command's rules shut, the same as with one for each place.
+        let shut = |rel: &str| {
+            let short = claude_links(&dirs, &roots, std::slice::from_ref(&ws)).unwrap().denies;
+            let by = |rules: &WriteRules, place: &str| {
+                rules.deny_literals.iter().any(|l| l == place) || rules.deny_regexes.iter().any(|r| regex::Regex::new(r).unwrap().is_match(place))
+            };
+            let long = one_by_one(&dirs, &roots);
+            for place in files.iter().map(|f| f.to_string()).chain(["claude", "claude/hooks", "bin", "other", "other/settings.json"].map(|d| format!("dotfiles/{d}"))) {
+                for place in [at(&place).display().to_string(), format!("{DATA_VOLUME}{}", at(&place).display())] {
+                    assert_eq!(by(&short, &place), by(&long, &place), "{place}");
+                }
+            }
+            by(&short, &at(rel).display().to_string())
+        };
+        assert!(shut("dotfiles/claude/run.sh") && !shut("dotfiles/bin/run.sh") && !shut("dotfiles/other/x.sh"));
+        // One of the person's own becomes a link to a file beside the config.
+        std::fs::remove_file(at("dotfiles/claude/run.sh")).unwrap();
+        symlink(at("dotfiles/bin/run.sh"), at("dotfiles/claude/run.sh")).unwrap();
+        assert!(shut("dotfiles/bin/run.sh") && shut("dotfiles/claude/run.sh"));
+        // The hooks folder becomes a link to another one.
+        std::fs::remove_dir_all(at("dotfiles/claude/hooks")).unwrap();
+        symlink(at("dotfiles/other"), at("dotfiles/claude/hooks")).unwrap();
+        assert!(shut("dotfiles/other/x.sh"));
+        // And `~/.claude` leads somewhere else.
+        std::fs::remove_file(at(".claude")).unwrap();
+        symlink(at("dotfiles/other"), at(".claude")).unwrap();
+        assert!(shut("dotfiles/other/settings.json") && !shut("dotfiles/bin/run.sh") && !shut("dotfiles/claude/run.sh"));
+        // Back to a file of its own.
+        std::fs::remove_file(at(".claude")).unwrap();
+        symlink(at("dotfiles/claude"), at(".claude")).unwrap();
+        std::fs::remove_file(at("dotfiles/claude/run.sh")).unwrap();
+        std::fs::write(at("dotfiles/claude/run.sh"), "x").unwrap();
+        assert!(shut("dotfiles/claude/run.sh") && !shut("dotfiles/bin/run.sh") && shut("dotfiles/other/x.sh"));
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn a_config_dir_full_of_the_persons_files_keeps_the_profile_short() {
         let dir = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(dir.path()).unwrap();
@@ -7815,6 +7941,13 @@ mod tests {
                 assert!(!closes(&path, &beside), "{beside}");
             }
         }
+        // One typed as fewer characters than it has letters, however they are
+        // cut, by itself and beside an accent.
+        for same in ["\u{fb00}fl", "f\u{fb00}l", "ff\u{fb02}", "F\u{fb00}L", "f\u{fb04}", "fffl"] {
+            assert!(closes("/ws/\u{fb00}fl", &format!("/ws/{same}")) && closes("/ws/\u{fb00}fl-\u{e1}", &format!("/ws/{same}-\u{c1}")), "{same}");
+        }
+        assert!(!closes("/ws/\u{fb00}fl", "/ws/ffl") && !closes("/ws/\u{fb00}fl-\u{e1}", "/ws/ffl-\u{e1}"));
+        assert!(closes("/ws/ma\u{df}e", "/ws/MAS\u{17f}E"));
         // Marks in an order of their own; more than one accent, each in its
         // own form; and a letter that folds to two.
         assert!(closes("/ws/a\u{301}\u{323}", "/ws/a\u{301}\u{323}"));
@@ -8696,6 +8829,8 @@ mod tests {
                 for other in [format!("a-{}.sh", &run[1..]), format!("a-{}{run}.sh", &run[..1])] {
                     assert_eq!(re.is_match(&other), long > STRETCH_MAX, "{other} for {name}");
                 }
+                // Alone, it closes no name of other letters beside it.
+                assert!(!regex(&run).is_match("projects") && !regex(&run).is_match("tasks"), "{run}");
                 assert!(!re.is_match(&format!("a-{run}/x.sh")) && !re.is_match(&format!("b-{run}.sh")));
                 assert!(ci_regex(&run).len() <= 80 * long.min(STRETCH_MAX), "{run}: {}", ci_regex(&run).len());
             }
