@@ -2770,6 +2770,16 @@ export const ipc = {
    *  without probing; null otherwise. */
   claudeHomeInstructionsNote: () =>
     invoke<string | null>("claude_home_instructions_note"),
+  /** Direct launcher, on a crew with an unsandboxed Claude Code CLI stage:
+   *  the repo's auto memory `MEMORY.md` when it is past what Claude Code loads
+   *  (#2009), measured only; null otherwise. */
+  autoMemoryNote: (workspacePath: string) =>
+    invoke<AutoMemoryOverLimit | null>("auto_memory_note", { workspacePath }),
+  /** Readiness: every open project whose repo's auto memory is past what
+   *  Claude Code loads, only while a saved crew or Routine has a Claude Code
+   *  CLI stage (#2009). */
+  autoMemoryOverLimit: () =>
+    invoke<ProjectAutoMemory[]>("auto_memory_over_limit"),
   /** Run pane, on a Claude Code session: the line saying the user's own
    *  Claude Code settings turn hooks off (`disableAllHooks`), so the pane
    *  falls back to the terminal bell (#1778); null otherwise. Read-only. */
@@ -3201,6 +3211,23 @@ export interface CodexTrustNote {
   line: string;
   /** How the user can trust it themselves; differs between the two states. */
   how: string;
+}
+
+/** A repo's Claude Code auto memory past the 200 lines / 25 KB Claude Code
+ *  loads (`auto_memory::OverLimit`, #2009). Measured only, never read out. */
+export interface AutoMemoryOverLimit {
+  /** The `MEMORY.md` it measured, for "Open MEMORY.md". */
+  path: string;
+  lines: number;
+  bytes: number;
+  /** "This repo's Claude Code memory is 312 lines (31 KB), past …". */
+  line: string;
+}
+
+/** Readiness: one open project whose repo's auto memory is over the limit. */
+export interface ProjectAutoMemory extends AutoMemoryOverLimit {
+  projectId: string;
+  projectName: string;
 }
 
 /** What a worktree's committed `.claude/settings.json` (hooks, status line),

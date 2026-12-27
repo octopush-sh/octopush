@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ipc, type ClaudeCliVersion, type ClaudeModelFloorNote, type CodexTrustNote, type Effort, type HooksOff, type PipelineStage, type PipelineWithStages, type RepoCrew, type RepoHooksNotice, type RunEstimate, type StageSubstrate } from "../lib/ipc";
+import { ipc, type AutoMemoryOverLimit, type ClaudeCliVersion, type ClaudeModelFloorNote, type CodexTrustNote, type Effort, type HooksOff, type PipelineStage, type PipelineWithStages, type RepoCrew, type RepoHooksNotice, type RunEstimate, type StageSubstrate } from "../lib/ipc";
 import {
   REPO_HOOKS_CHANGED_LINE, RUN_WITH_THESE, repoHooksApproval, repoHooksApprovedLine, repoHooksApproves, repoHooksCutLine, repoHooksIncompleteLine,
   repoHooksKeptOff, repoHooksLine, repoHooksOffLine, repoHooksOffRows, repoHooksOffTitle, repoHooksRows, runWithTheseTitle, SKILL_SHELL_OFF_LABEL, SKILL_SHELL_OFF_NOTE, WONT_LOAD_LINE,
@@ -78,6 +78,8 @@ interface Props {
   ) => void;
   executingRun: boolean;
   onEditPipeline: (pipelineId: string | null) => void;
+  /** Open an absolute path in Review's editor ("Open MEMORY.md", #2009). */
+  onOpenFile?: (path: string) => void;
 }
 
 /** A budget is a positive finite dollar amount; anything else means "no budget". */
@@ -104,7 +106,7 @@ function runsTone(used: number, limit: number | null): string {
  * lands on "Begin the run" only when brief + ensemble + quota + concurrency
  * are all satisfied; until then the CTA is a ghost.
  */
-export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedIssueKey = null, onBegin, executingRun, onEditPipeline }: Props) {
+export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedIssueKey = null, onBegin, executingRun, onEditPipeline, onOpenFile }: Props) {
   // The First build crew runs only as a new project's first build (#1318).
   const allPipelines = usePipelineStore((s) => s.pipelines);
   const pipelines = useMemo(() => launchablePipelines(allPipelines), [allPipelines]);
@@ -357,6 +359,20 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
       .catch(() => {});
     return () => { alive = false; };
   }, [usesClaudeCode, cli?.version]);
+  // The repo's Claude Code auto memory, shared by every worktree and crew of
+  // it, past the 200 lines / 25 KB Claude Code loads (#2009). A sandboxed
+  // stage runs with auto memory off, so only an unsandboxed one hears of it.
+  const memorySandboxed = missionRunsSandboxed(execIsolation, gitIsolation);
+  const [autoMemory, setAutoMemory] = useState<AutoMemoryOverLimit | null>(null);
+  useEffect(() => {
+    setAutoMemory(null);
+    if (!usesClaudeCode || memorySandboxed || !workspacePath) return;
+    let alive = true;
+    ipc.autoMemoryNote(workspacePath)
+      .then((n) => { if (alive) setAutoMemory(n); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [usesClaudeCode, memorySandboxed, workspacePath]);
   // A Codex stage in a repo whose .codex/ config Codex will skip, because the
   // project isn't trusted in Codex. Octopush never trusts it for the user.
   const usesCodex = !!selected && crewUsesCodex(effectiveStages, overrides);
@@ -804,6 +820,29 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                 <Info size={14} aria-hidden className="mt-px shrink-0 text-octo-mute" />
                 <span className="min-w-0 break-words">{homeInstructionsLine}</span>
               </p>
+            )}
+            {autoMemory && (
+              <div data-tour="direct-launcher-auto-memory" data-testid="launcher-auto-memory" className="octo-rise-in flex items-start gap-2 px-1">
+                <AlertTriangle size={14} aria-hidden className="mt-0.5 shrink-0 text-octo-warning" />
+                <div className="min-w-0">
+                  <p className="m-0 octo-tabular text-[12.5px] leading-[1.5] text-octo-warning">{autoMemory.line}</p>
+                  <p className="m-0 text-[12px] leading-[1.5] text-octo-sage">
+                    Every workspace and crew of this repo adds to it. Octopush only measures it. The run can still begin.
+                  </p>
+                  {onOpenFile && (
+                    <Button
+                      variant="quiet"
+                      size="sm"
+                      tour={tourId("direct-launcher-auto-memory-open")}
+                      title={`Open ${autoMemory.path} in Review's editor to trim it`}
+                      onClick={() => onOpenFile(autoMemory.path)}
+                      className="-ml-2 mt-0.5"
+                    >
+                      Open MEMORY.md
+                    </Button>
+                  )}
+                </div>
+              </div>
             )}
             <RetiringModelLine
               key={`retiring-${selected.pipeline.id}`}

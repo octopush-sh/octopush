@@ -25,7 +25,7 @@ export const TALK_TURNS_MIN = 5;
 export const TALK_TURNS_MAX = 200;
 export const TALK_TURNS_STEP = 5;
 
-export function GeneralPane({ onShowCaches }: { onShowCaches?: () => void } = {}) {
+export function GeneralPane({ onShowCaches, onOpenFile }: { onShowCaches?: () => void; onOpenFile?: (path: string) => void } = {}) {
   const crewNotifications = useNotifyPrefs((s) => s.crewNotifications);
   const setCrewNotifications = useNotifyPrefs((s) => s.setCrewNotifications);
   const soundEnabled = useAttentionStore((s) => s.soundEnabled);
@@ -38,7 +38,7 @@ export function GeneralPane({ onShowCaches }: { onShowCaches?: () => void } = {}
       <PaneHeader title="General" lead="How Octopush behaves on this Mac." />
 
       <div className={PANE_SECTIONS}>
-        <ReadinessCard onShowCaches={onShowCaches} />
+        <ReadinessCard onShowCaches={onShowCaches} onOpenFile={onOpenFile} />
 
         <section>
           <SectionTitle>Workspace defaults</SectionTitle>

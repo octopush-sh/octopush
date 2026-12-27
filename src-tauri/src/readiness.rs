@@ -728,6 +728,35 @@ pub fn wants_codex(db: &crate::db::Db) -> bool {
         })
 }
 
+/// Whether a stage with this substrate and model runs `claude`.
+pub fn stage_runs_claude(substrate: &str, model: &str) -> bool {
+    use crate::orchestrator::AgentSubstrate;
+    matches!(AgentSubstrate::from_db(substrate), Some(AgentSubstrate::Cli)) && !stage_runs_codex(substrate, model)
+}
+
+/// [`pipeline_runs_codex`] for Claude Code: a CLI stage, or its escalation,
+/// that runs `claude`.
+pub fn pipeline_runs_claude(stages: &[crate::db::PipelineStageRow], overrides: &[(i64, String)]) -> bool {
+    stages.iter().any(|s| {
+        let model = overrides.iter().find(|(pos, _)| *pos == s.position).map_or(s.agent_model.as_str(), |(_, m)| m.as_str());
+        stage_runs_claude(&s.substrate, model) || s.escalate_model.as_deref().is_some_and(|m| stage_runs_claude(&s.substrate, m))
+    })
+}
+
+/// Whether a saved pipeline, or a Routine with its model overrides, has a
+/// Claude Code CLI stage: the auto memory rows (#2009) show only then. A db
+/// error hides them.
+pub fn wants_claude_cli(db: &crate::db::Db) -> bool {
+    let crews = db.list_pipelines().unwrap_or_default();
+    let routines = db.list_routines().unwrap_or_default();
+    let stages = |id: &str| db.get_pipeline_stages(id).unwrap_or_default();
+    crews.iter().any(|p| pipeline_runs_claude(&stages(&p.id), &[]))
+        || routines.iter().any(|r| {
+            let overrides = crate::routines::parse_stage_overrides(r.stage_overrides.as_deref());
+            !overrides.is_empty() && pipeline_runs_claude(&stages(&r.pipeline_id), &overrides)
+        })
+}
+
 /// `codex` on the login-shell PATH (`found`), what `codex login status`
 /// said (`login`; `None` when not asked): its exit code only, and the
 /// version `codex --version` printed (`None`: unknown, which never warns).
@@ -1566,6 +1595,18 @@ mod tests {
         assert!(!pipeline_runs_codex(&claude, &over(1, "gpt-5.5")), "position 1 is an API stage");
         assert!(!pipeline_runs_codex(&codex, &over(1, "sonnet")));
         assert!(pipeline_runs_codex(&codex, &over(7, "sonnet")), "an override for no stage changes nothing");
+    }
+
+    #[test]
+    fn the_auto_memory_rows_need_a_claude_code_cli_stage() {
+        assert!(stage_runs_claude("cli", "sonnet"));
+        assert!(!stage_runs_claude("cli", "gpt-6.1-terra"), "a Codex stage");
+        assert!(!stage_runs_claude("api", "sonnet"), "an API stage never runs claude");
+
+        let api = [stage(0, "api", "sonnet", None), stage(1, "cli", "gpt-6.1-terra", None)];
+        assert!(!pipeline_runs_claude(&api, &[]));
+        assert!(pipeline_runs_claude(&[stage(0, "cli", "gpt-6.1-terra", Some("sonnet"))], &[]), "an escalation onto Claude Code");
+        assert!(pipeline_runs_claude(&api, &[(1, "sonnet".to_string())]), "a Routine's override");
     }
 
     #[test]
