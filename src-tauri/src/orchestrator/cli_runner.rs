@@ -4879,7 +4879,7 @@ pub fn codex_home_failure(e: &crate::orchestrator::sandbox::CodexHomeError) -> S
     match e {
         CodexHomeError::SignIn(msg) => (*msg).to_string(),
         CodexHomeError::Setup(why) => {
-            format!("Sandbox setup failed — refusing to run the stage without the requested isolation: {why}")
+            format!("{} — refusing to run the stage without the requested isolation: {why}", crate::orchestrator::sandbox::SETUP_FAILED)
         }
     }
 }
@@ -6484,7 +6484,7 @@ impl CliRunner {
                     // Nothing it does in a workspace that is all Claude Code
                     // config could be saved, so it isn't begun.
                     if let Err(why) = crate::orchestrator::sandbox::claude_links_note(write_roots) {
-                        return Ok(failed_stage(&why));
+                        return Ok(failed_stage(&crate::orchestrator::sandbox::not_started(&why)));
                     }
                     let tenant = cli_cache_tenant(&ctx.exec_choice, reads_confined);
                     // A Codex stage gets its own CODEX_HOME, made outside the
@@ -6514,6 +6514,11 @@ impl CliRunner {
                         |own_dirs| sandbox_read_dir_args(reads_confined, own_dirs),
                     ) {
                         Ok(prepared) => {
+                            // One that macOS doesn't start would end the CLI
+                            // before it runs, as if the model had failed.
+                            if let Err(why) = crate::orchestrator::sandbox::check_starts(&prepared.profile) {
+                                return Ok(failed_stage(&why));
+                            }
                             sandbox_env = sandboxed_stage_env(dialect, prepared.env);
                             left_out = prepared.left_out;
                             left_out.extend(config_note);
@@ -6521,8 +6526,8 @@ impl CliRunner {
                         }
                         Err(e) => {
                             return Ok(failed_stage(&format!(
-                                "Sandbox setup failed — refusing to run the stage without the \
-                                 requested isolation: {e}"
+                                "{} — refusing to run the stage without the requested isolation: {e}",
+                                crate::orchestrator::sandbox::SETUP_FAILED,
                             )));
                         }
                     }

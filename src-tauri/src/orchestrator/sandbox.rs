@@ -3326,6 +3326,84 @@ pub struct Prepared {
     /// Why each system root or state file was left out of the profile (see
     /// [`left_out_label`]).
     pub left_out: Vec<String>,
+    /// The profile in `args`, for [`check_starts`] and [`never_ran`].
+    pub profile: String,
+}
+
+/// The start of what is said of a stage, a command or a write whose sandbox
+/// didn't start: the reason follows.
+pub const NOT_STARTED: &str = "The sandbox couldn't start, so nothing ran";
+
+/// The start of the error of a CLI stage whose sandbox couldn't be set up.
+pub const SETUP_FAILED: &str = "Sandbox setup failed";
+
+/// What is said when a sandbox didn't start, and why. Pure.
+pub fn not_started(why: &str) -> String {
+    format!("{NOT_STARTED}: {why}")
+}
+
+/// True when a stage error is that its sandbox didn't start: the drive must
+/// not escalate it, since a stronger model gets the same sandbox. Pure.
+pub fn is_not_started(error: &str) -> bool {
+    error.starts_with(NOT_STARTED) || error.starts_with(SETUP_FAILED)
+}
+
+/// The first line of its own `sandbox-exec` has in `said`, what a command
+/// printed (its stderr tagged, or not), without its name. Pure.
+fn sandbox_exec_line(said: &str) -> Option<&str> {
+    said.lines().find_map(|l| l.strip_prefix("[stderr] ").unwrap_or(l).strip_prefix("sandbox-exec: ")).map(str::trim_end)
+}
+
+/// Start `profile` with nothing in it through `driver`: `Err` is what it said,
+/// or how it ended, when it doesn't start.
+fn start_empty(driver: &str, profile: &str) -> Result<(), String> {
+    let out = std::process::Command::new(driver)
+        .args(["-p", profile, "/usr/bin/true"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    let said = String::from_utf8_lossy(&out.stderr);
+    match out.status.success() {
+        true => Ok(()),
+        false => Err(sandbox_exec_line(&said).map_or_else(|| format!("sandbox-exec ended with {}", out.status), str::to_string)),
+    }
+}
+
+/// `Err` when macOS doesn't start `profile`, with what to say ([`not_started`]):
+/// asked before a stage begins, so nothing is spent on one that can't work.
+pub fn check_starts(profile: &str) -> Result<(), String> {
+    start_empty(SANDBOX_EXEC, profile).map_err(|why| not_started(&short(&why)))
+}
+
+/// [`check_starts`] for the commands of an API stage that writes `roots`, on the
+/// workspace `scope`. `Ok` off macOS, where each command says that no sandbox
+/// runs.
+pub fn check_commands_start(roots: &[String], scope: &str) -> Result<(), String> {
+    if !cfg!(target_os = "macos") {
+        return Ok(());
+    }
+    let prepared = prepare(roots, Some(scope), OsStr::new("/usr/bin/true"), &[]).map_err(|e| not_started(&e.to_string()))?;
+    check_starts(&prepared.profile)
+}
+
+/// What to say of a command that failed under `profile`, having printed `said`,
+/// when it was never started ([`not_started`]). A line of `sandbox-exec`'s own
+/// is only a hint, since any program can print one: the profile is started
+/// again with nothing in it, and only the same line from that one counts.
+pub fn never_ran(profile: &str, said: &str) -> Option<String> {
+    never_ran_through(SANDBOX_EXEC, profile, said)
+}
+
+fn never_ran_through(driver: &str, profile: &str, said: &str) -> Option<String> {
+    let line = sandbox_exec_line(said)?;
+    let again = start_empty(driver, profile).err()?;
+    (again == line).then(|| not_started(&short(line)))
+}
+
+/// `sandbox-exec`'s line as it is quoted. Pure.
+fn short(line: &str) -> String {
+    let some: String = line.chars().take(200).collect();
+    format!("macOS says \u{201c}{some}\u{201d}")
 }
 
 /// Make `dir` owner-only (0700), refusing unless it is a real directory (not a
@@ -3589,7 +3667,7 @@ pub fn prepare_with(
     let (prog, wrapped) = sandbox_argv(program, &args, &profile);
     let mut env = stage_dirs.env();
     env.extend(codex.map(|c| c.env.clone()).unwrap_or_default());
-    Ok(Prepared { program: prog, args: wrapped, env, left_out })
+    Ok(Prepared { program: prog, args: wrapped, env, left_out, profile })
 }
 
 /// Refuse a sandboxed launch where the sandbox can't run: off macOS, or
@@ -4301,7 +4379,7 @@ pub fn prepare_confined(
     let project = write_roots.first().map(String::as_str).unwrap_or("");
     let mut env = first_build_env(&cache_root, &stage_home, project, &reads.home, &|p: &Path| p.is_dir());
     env.push(("TMPDIR".to_string(), tmp));
-    Ok(Prepared { program: prog, args: wrapped, env, left_out: Vec::new() })
+    Ok(Prepared { program: prog, args: wrapped, env, left_out: Vec::new(), profile })
 }
 
 /// A first-build stage's own dirs on the project `scope` with
@@ -7954,6 +8032,78 @@ mod tests {
         assert!(closes("/ws/\u{e1}\u{331}", "/ws/a\u{331}\u{301}"), "decomposed, the mark below comes first");
         assert!(closes("/ws/\u{e1}rea-\u{e9}lite", "/ws/A\u{301}REA-\u{c9}lite") && !closes("/ws/\u{e1}rea-\u{e9}lite", "/ws/\u{e1}rea-elite"));
         assert!(closes("/ws/stra\u{df}e-\u{e1}", "/ws/StrasSe-\u{c1}") && !closes("/ws/stra\u{df}e-\u{e1}", "/ws/strase-\u{e1}"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_sandbox_that_didnt_start_is_told_from_a_command_that_failed() {
+        use std::os::unix::fs::PermissionsExt;
+        // A stand-in for `sandbox-exec`: it doesn't start the profile `bad`,
+        // is killed on `killed`, and runs what it is given on any other.
+        let dir = tempfile::tempdir().unwrap();
+        let driver = dir.path().join("driver");
+        let script = "#!/bin/sh\nif [ \"$2\" = bad ]; then\n  echo 'sandbox-exec: Error reading string' >&2\n  echo 'Backtrace: (subpath \"/a/folder\")' >&2\n  exit 65\nfi\n\
+                      if [ \"$2\" = killed ]; then kill -9 $$; fi\nshift 2\nexec \"$@\"\n";
+        std::fs::write(&driver, script).unwrap();
+        std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let driver = driver.to_str().unwrap();
+        // Another test's child may still hold it open for a moment.
+        let ready = (0..200).any(|_| start_empty(driver, "good").is_ok() || { std::thread::sleep(std::time::Duration::from_millis(10)); false });
+        assert!(ready, "{:?}", start_empty(driver, "good"));
+        assert_eq!(start_empty(driver, "bad"), Err("Error reading string".to_string()), "its own line, and no folder's name");
+        assert_eq!(start_empty(driver, "killed"), Err("sandbox-exec ended with signal: 9 (SIGKILL)".to_string()));
+        assert!(start_empty("/nowhere/sandbox-exec", "good").is_err());
+
+        let ran = |profile: &str, said: &str| never_ran_through(driver, profile, said);
+        let why = "The sandbox couldn't start, so nothing ran: macOS says \u{201c}Error reading string\u{201d}";
+        // As a pipe, a tagged stream and a terminal bring it.
+        for said in ["sandbox-exec: Error reading string\nBacktrace: x\n", "[stderr] sandbox-exec: Error reading string\n[stderr] Backtrace: x", "sandbox-exec: Error reading string\r\n"] {
+            assert_eq!(ran("bad", said).as_deref(), Some(why), "{said:?}");
+        }
+        // A program that prints that line ran: its profile starts.
+        assert_eq!(ran("good", "sandbox-exec: Error reading string\n"), None);
+        // Nor does another line of its own count: one about the program it was
+        // given, say, or anything when it can't be asked again.
+        assert_eq!(ran("bad", "sandbox-exec: execvp() of 'npx' failed: No such file or directory"), None);
+        assert_eq!(never_ran_through("/nowhere/sandbox-exec", "bad", "sandbox-exec: Error reading string"), None);
+        for said in ["", "bash: a: Operation not permitted", "see sandbox-exec: Error reading string", "(exit code 65)"] {
+            assert_eq!(never_ran_through("/nowhere/sandbox-exec", "bad", said), None, "{said:?}");
+        }
+
+        // What a stage's error starts with, so it isn't escalated.
+        for error in [why, &not_started("~/.claude is this whole workspace"), "Sandbox setup failed \u{2014} refusing to run the stage"] {
+            assert!(is_not_started(error), "{error}");
+        }
+        for error in ["claude exited with an error", "sandbox-exec: Error reading string", "Error: The sandbox couldn't start, so nothing ran"] {
+            assert!(!is_not_started(error), "{error}");
+        }
+        assert!(short(&"x".repeat(5000)).chars().count() < 220);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn seatbelt_that_doesnt_start_is_told_from_a_command_that_failed() {
+        let written = |subpath: &str| format!("(version 1)\n(allow default)\n(deny file-write* (subpath \"{subpath}\"))\n");
+        // One string longer than macOS reads ([`SBPL_STRING_MAX`]).
+        let (bad, good) = (written(&format!("/{}", "a".repeat(2000))), written("/a"));
+        assert_eq!(check_starts(&good), Ok(()));
+        let why = check_starts(&bad).unwrap_err();
+        assert!(why.starts_with(NOT_STARTED) && why.contains("Error reading string"), "{why}");
+        let said = |profile: &str, script: &str| {
+            let (prog, args) = sandbox_argv(OsStr::new("bash"), &["-c".to_string(), script.to_string()], profile);
+            let out = std::process::Command::new(prog).args(args).output().unwrap();
+            assert!(!out.status.success());
+            String::from_utf8_lossy(&out.stderr).into_owned()
+        };
+        assert_eq!(never_ran(&bad, &said(&bad, "exit 1")), Some(why));
+        let forged = said(&good, "echo 'sandbox-exec: Error reading string' >&2; exit 65");
+        assert!(sandbox_exec_line(&forged).is_some() && never_ran(&good, &forged).is_none(), "{forged}");
+        assert_eq!(never_ran(&good, &said(&good, "echo x > /a/b")), None);
+        // The commands of an API stage, on a workspace that is fine.
+        let ws = tempfile::tempdir().unwrap();
+        let ws = canonical_string(ws.path());
+        assert_eq!(check_commands_start(std::slice::from_ref(&ws), &ws), Ok(()));
+        let _ = remove_workspace_build_caches(&ws);
     }
 
     #[test]

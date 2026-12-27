@@ -1042,7 +1042,7 @@ impl TalkProcs {
         if !plain_id(&spec.thread_id) {
             return Err("Not started: this conversation's id can't name a terminal.".to_string());
         }
-        let (argv, sandbox_env) = argv_for(&spec)?;
+        let (argv, sandbox_env, profile) = argv_for(&spec)?;
         let launcher = self.store.lock().clone().ensure_launcher().map_err(|e| format!("Not started: the launcher couldn't be written ({e})."))?;
         let launcher = launcher.to_string_lossy().into_owned();
         let mut env = launch_env(&spec.env, &argv, sandbox_env);
@@ -1156,7 +1156,11 @@ impl TalkProcs {
         // (#1900), or gone on without it.
         let ended = view.exit_code.filter(|_| !view.running);
         let output = match (spec.sandbox_roots.as_deref(), ended) {
-            (Some(roots), Some(code)) => crate::orchestrator::sandbox::note_left_out(output, code == 0, roots),
+            (Some(roots), Some(code)) => {
+                // Or the sandbox itself didn't start it.
+                let never_ran = profile.filter(|_| code != 0).and_then(|p| crate::orchestrator::sandbox::never_ran(&p, &output));
+                never_ran.unwrap_or_else(|| crate::orchestrator::sandbox::note_left_out(output, code == 0, roots))
+            }
             _ => output,
         };
         Ok(Started { view, output, cursor })
@@ -1461,8 +1465,9 @@ fn signal_group(group: i32, sig: libc::c_int) -> bool {
     unsafe { libc::kill(-group, sig) == 0 }
 }
 
-/// What the launcher runs: its argv, and the sandbox's variables.
-type Launch = (Vec<String>, Vec<(String, String)>);
+/// What the launcher runs: its argv, the sandbox's variables, and its profile
+/// when it is sandboxed.
+type Launch = (Vec<String>, Vec<(String, String)>, Option<String>);
 
 /// The argv the launcher runs, and the sandbox's variables: `/bin/bash -c`,
 /// under the mission's seatbelt profile when it is sandboxed. Fails closed.
@@ -1476,9 +1481,9 @@ fn argv_for(spec: &StartSpec) -> Result<Launch, String> {
                 .map_err(|e| format!("Sandbox unavailable — refusing to start the command unconfined: {e}"))?;
             let mut argv = vec![prepared.program.to_string_lossy().into_owned()];
             argv.extend(prepared.args.iter().map(|a| a.to_string_lossy().into_owned()));
-            Ok((argv, prepared.env))
+            Ok((argv, prepared.env, Some(prepared.profile)))
         }
-        None => Ok((std::iter::once(shell.to_string()).chain(args).collect(), Vec::new())),
+        None => Ok((std::iter::once(shell.to_string()).chain(args).collect(), Vec::new(), None)),
     }
 }
 
@@ -1956,7 +1961,8 @@ mod tests {
         // sandbox runs off macOS, so this reads the code).
         let start = include_str!("talk_procs.rs").split("mod tests {").next().unwrap();
         assert!(start.contains("let ended = view.exit_code.filter(|_| !view.running);\n        let output = match (spec.sandbox_roots.as_deref(), ended) {\n"));
-        assert!(start.contains("(Some(roots), Some(code)) => crate::orchestrator::sandbox::note_left_out(output, code == 0, roots),\n            _ => output,"));
+        assert!(start.contains("let never_ran = profile.filter(|_| code != 0).and_then(|p| crate::orchestrator::sandbox::never_ran(&p, &output));\n"));
+        assert!(start.contains("never_ran.unwrap_or_else(|| crate::orchestrator::sandbox::note_left_out(output, code == 0, roots))\n"));
         let promoted = promoted_result(&view, 600, "\x1b[1mbuilding\x1b[0m\r\n");
         assert!(promoted.starts_with("Still running after 600s, so it was moved to the conversation's live process panel"), "{promoted}");
         assert!(promoted.ends_with("Output so far:\nbuilding"), "{promoted}");

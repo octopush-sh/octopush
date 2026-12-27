@@ -7277,6 +7277,43 @@ mod orchestrator_tests {
         assert!(!orch.try_escalate(&run, &stage).unwrap(), "asked again, it still refuses");
     }
 
+    /// A stage whose sandbox didn't start.
+    struct SandboxNotStartedRunner {
+        calls: Arc<Mutex<u32>>,
+        error: String,
+    }
+    #[async_trait::async_trait]
+    impl AgentRunner for SandboxNotStartedRunner {
+        async fn run(&self, _stage: &StageSpec, _input: &StageInput, _ctx: &StageContext) -> crate::error::AppResult<StageOutcome> {
+            *self.calls.lock() += 1;
+            Ok(crate::orchestrator::cli_runner::failed_stage(&self.error))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stage_whose_sandbox_didnt_start_halts_once_and_never_escalates() {
+        use crate::orchestrator::sandbox::{not_started, SETUP_FAILED};
+        // A stronger model gets the same sandbox. The same stage does escalate
+        // when it fails having printed what `sandbox-exec` says.
+        for (error, runs) in [
+            (not_started("macOS says \u{201c}Error reading string\u{201d}"), 1),
+            (format!("{SETUP_FAILED} as the stage worked, so its commands no longer ran: x\nThe stage used all its turns"), 1),
+            (format!("{SETUP_FAILED} \u{2014} refusing to run the stage"), 1),
+            ("sandbox-exec: Error reading string".to_string(), 2),
+        ] {
+            let (db, run) = esc_run_on("cli", "claude-sonnet-4-5", None, Some("claude-opus-4-5"), None);
+            let calls = Arc::new(Mutex::new(0));
+            let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+            let runner = SandboxNotStartedRunner { calls: Arc::clone(&calls), error: error.clone() };
+            let orch = Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(runner));
+            assert_eq!(orch.run_to_pause(&run).await.unwrap(), RunStatus::Paused);
+            assert_eq!(*calls.lock(), runs, "{error}");
+            let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
+            assert_eq!((stage.status.as_str(), stage.escalated), ("failed", runs == 2), "{error}");
+            assert_eq!(stage.error.as_deref(), Some(error.as_str()));
+        }
+    }
+
     /// A Codex stage that stalled before any `turn.completed`, through the
     /// real stopped-stage path: `map` is the usage it streamed (none).
     struct CodexStalledRunner;

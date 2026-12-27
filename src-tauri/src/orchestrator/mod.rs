@@ -1281,6 +1281,11 @@ impl Orchestrator {
         {
             return Ok(false);
         }
+        // The mission's sandbox couldn't start, so nothing ran: a stronger
+        // model gets the same one.
+        if fresh.error.as_deref().is_some_and(crate::orchestrator::sandbox::is_not_started) {
+            return Ok(false);
+        }
         // Claude Code's own Bash sandbox couldn't start, and its refusal was
         // the stage's last Bash result: a stronger model meets the same refusal.
         if fresh

@@ -3842,6 +3842,9 @@ fn sandboxed_write(roots: &[String], full: &Path, content: &str, path: &str) -> 
         Ok(out) if out.status.success() => (format!("Wrote {} bytes to {path}", content.len()), true),
         Ok(out) => {
             let err = String::from_utf8_lossy(&out.stderr);
+            if let Some(why) = crate::orchestrator::sandbox::never_ran(&prepared.profile, &err) {
+                return (format!("{why}. {path} wasn't written."), false);
+            }
             let why = format!("Sandboxed: could not write {path} (blocked or failed): {}", err.trim());
             (crate::orchestrator::sandbox::note_claude_links(why, false, roots), false)
         }
@@ -4528,6 +4531,7 @@ fn run_command_kept(
     // opened from the Dock has launchd's minimal PATH, where Homebrew,
     // nvm and similar tools aren't found.
     let path = crate::orchestrator::cli_runner::resolved_cli_path();
+    let mut profile = None;
     let mut command = if let Some(roots) = sandbox_roots {
         let scope = workspace_path.to_string_lossy();
         match crate::orchestrator::sandbox::prepare(
@@ -4545,6 +4549,7 @@ fn run_command_kept(
                 // them, so it is the login PATH whatever they carry.
                 c.envs(p.env);
                 c.env("PATH", &path);
+                profile = Some(p.profile);
                 c
             }
             Err(e) => {
@@ -4569,6 +4574,10 @@ fn run_command_kept(
     }
     command.current_dir(workspace_path);
     let (out, ok) = wait_command_bounded(command, timeout_secs, cancel);
+    // The sandbox itself may not have started it.
+    if let Some(why) = profile.filter(|_| !ok).and_then(|p| crate::orchestrator::sandbox::never_ran(&p, &out)) {
+        return (why, false);
+    }
     let out = with_read_only_note(out, ok, sandbox_roots);
     // No launch line names what its sandbox leaves out (#1900).
     let out = match sandbox_roots {
@@ -9729,13 +9738,19 @@ mod tests {
         let run = include_str!("chat_engine.rs").split("fn run_command_kept(").nth(1).unwrap();
         let run = &run[..run.find("\n}\n").unwrap()];
         assert!(run.contains("Some(roots) => crate::orchestrator::sandbox::note_left_out(out, ok, roots),\n        None => out,"));
+        // Before that, whether its sandbox started it at all.
+        let started = run.find("profile.filter(|_| !ok).and_then(|p| crate::orchestrator::sandbox::never_ran(&p, &out)) {\n        return (why, false);").unwrap();
+        assert!(started < run.find("with_read_only_note(out, ok, sandbox_roots)").unwrap());
     }
 
     #[test]
     fn a_sandboxed_write_that_fails_names_the_config_its_workspace_holds() {
         // It needs the workspace only, so nothing else is named.
         let write = include_str!("chat_engine.rs").split("fn sandboxed_write(").nth(1).unwrap();
-        assert!(write[..write.find("\n}\n").unwrap()].contains("(crate::orchestrator::sandbox::note_claude_links(why, false, roots), false)"));
+        let write = &write[..write.find("\n}\n").unwrap()];
+        assert!(write.contains("(crate::orchestrator::sandbox::note_claude_links(why, false, roots), false)"));
+        // Or that its sandbox never started it.
+        assert!(write.contains("crate::orchestrator::sandbox::never_ran(&prepared.profile, &err) {\n                return ("));
     }
 
     #[test]

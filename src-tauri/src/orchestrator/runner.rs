@@ -517,8 +517,12 @@ impl AgentRunner for ApiRunner {
             // And the Claude Code config the workspace holds: when that is
             // all of it, nothing this stage does there could be saved.
             match crate::orchestrator::sandbox::claude_links_note(&ctx.allowed_write_roots) {
-                Err(why) => return Ok(crate::orchestrator::cli_runner::failed_stage(&why)),
+                Err(why) => return Ok(crate::orchestrator::cli_runner::failed_stage(&crate::orchestrator::sandbox::not_started(&why))),
                 Ok(note) => emitter.notice(&note.unwrap_or_default()),
+            }
+            // Nor is it begun when macOS doesn't start its commands' sandbox.
+            if let Err(why) = commands_start(ctx) {
+                return Ok(crate::orchestrator::cli_runner::failed_stage(&why));
             }
         }
         if let Some(t) = &resumed_block {
@@ -655,7 +659,7 @@ impl AgentRunner for ApiRunner {
                         cost_usd: cost,
                         status: StageStatus::Failed,
                         tool_calls: r.tool_calls,
-                        error: Some(unfinished_stage_error(cancelled, max_iterations)),
+                        error: Some(with_sandbox_reason(ctx, unfinished_stage_error(cancelled, max_iterations))),
                         verdict: None,
                         session_id: None,
                         blocked: None,
@@ -718,6 +722,7 @@ impl AgentRunner for ApiRunner {
             // conversation so a Resume continues instead of re-paying.
             Err(f) => {
                 let LoopFailure { error, partial: r } = *f;
+                let error = with_sandbox_reason(ctx, error.to_string());
                 let (cli, usage) = api_stage_booking(&r, &stage.agent_model, &emitter);
                 Ok(StageOutcome {
                     cli,
@@ -735,7 +740,7 @@ impl AgentRunner for ApiRunner {
                     cost_usd: r.cost_usd + r.peer_cost_usd,
                     status: StageStatus::Failed,
                     tool_calls: r.tool_calls,
-                    error: Some(error.to_string()),
+                    error: Some(error),
                     verdict: None,
                     session_id: None,
                     blocked: None,
@@ -747,6 +752,31 @@ impl AgentRunner for ApiRunner {
             }
         }
     }
+}
+
+/// Whether macOS starts the sandbox of this API stage's commands; `Err` is what
+/// to say ([`check_commands_start`](crate::orchestrator::sandbox::check_commands_start)).
+/// `Ok` for a stage whose commands don't run in the mission's sandbox.
+fn commands_start(ctx: &StageContext) -> Result<(), String> {
+    match ctx.exec_isolation == "sandbox" && ctx.first_build.is_none() {
+        true => crate::orchestrator::sandbox::check_commands_start(&ctx.allowed_write_roots, &ctx.workspace_path.to_string_lossy()),
+        false => Ok(()),
+    }
+}
+
+/// `error`, why an API stage failed, after the reason its commands' sandbox
+/// doesn't start, when it stopped starting as the stage worked: a stronger
+/// model would get the same one, so it isn't escalated
+/// ([`is_not_started`](crate::orchestrator::sandbox::is_not_started)). One that
+/// was stopped says only that.
+fn with_sandbox_reason(ctx: &StageContext, error: String) -> String {
+    if ctx.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return error;
+    }
+    let Err(why) = commands_start(ctx) else { return error };
+    // Earlier commands did run, so not in the words of one that never began.
+    let why = why.strip_prefix(crate::orchestrator::sandbox::NOT_STARTED).unwrap_or(&why).trim_start_matches(": ");
+    format!("{} as the stage worked, so its commands no longer ran: {why}\n{error}", crate::orchestrator::sandbox::SETUP_FAILED)
 }
 
 /// The journal line of an API stage on `model` whose requests include `n`
@@ -1027,17 +1057,25 @@ mod left_out_tests {
         let run = include_str!("runner.rs").split("#[cfg(test)]").next().unwrap();
         let at = run.find("if ctx.exec_isolation == \"sandbox\" && ctx.first_build.is_none() {").expect("the check");
         assert!(run[at..].contains("sandbox::commands_left_out() {\n                emitter.notice(&format!(\"left out of the sandbox: {places}\"));"));
-        let config = "match crate::orchestrator::sandbox::claude_links_note(&ctx.allowed_write_roots) {\n                Err(why) => return Ok(crate::orchestrator::cli_runner::failed_stage(&why)),\n                Ok(note) => emitter.notice(";
+        let config = "match crate::orchestrator::sandbox::claude_links_note(&ctx.allowed_write_roots) {\n                Err(why) => return Ok(crate::orchestrator::cli_runner::failed_stage(&crate::orchestrator::sandbox::not_started(&why))),\n                Ok(note) => emitter.notice(";
         let config = at + run[at..].find(config).expect("the config its workspace holds");
-        assert!(config < run.find("= run_agentic_loop_billed(\n").unwrap(), "before the stage works");
+        let starts = config + run[config..].find("if let Err(why) = commands_start(ctx) {\n                return Ok(").expect("that its sandbox starts");
+        assert!(starts < run.find("= run_agentic_loop_billed(\n").unwrap(), "before the stage works");
+        // Asked again when it fails.
+        assert!(run.contains("let error = with_sandbox_reason(ctx, error.to_string());"));
+        assert!(run.contains("error: Some(with_sandbox_reason(ctx, unfinished_stage_error(cancelled, max_iterations))),"));
     }
 
     #[test]
     fn a_cli_stage_whose_workspace_is_all_claude_code_config_isnt_begun() {
         // Before anything is set up for it, Codex's home included.
         let run = include_str!("cli_runner.rs");
-        let check = "if let Err(why) = crate::orchestrator::sandbox::claude_links_note(write_roots) {\n                        return Ok(failed_stage(&why));";
+        let check = "if let Err(why) = crate::orchestrator::sandbox::claude_links_note(write_roots) {\n                        return Ok(failed_stage(&crate::orchestrator::sandbox::not_started(&why)));";
         let at = run.find(check).expect("the check");
         assert!(at < run.find("prepare_codex_stage_home(&scope, write_roots").unwrap() && at < run.find("sandbox::prepare_with(\n").unwrap());
+        // Nor one whose sandbox macOS doesn't start: asked before the launch.
+        let starts = "if let Err(why) = crate::orchestrator::sandbox::check_starts(&prepared.profile) {\n                                return Ok(failed_stage(&why));";
+        let starts = run.find(starts).expect("that its sandbox starts");
+        assert!(at < starts && starts < run.find("let mut child = match command.spawn() {").unwrap());
     }
 }
