@@ -123,51 +123,76 @@ def regexes(names, size, start="^" + C, end="(/|$)"):
     return ["(regex %s)" % pieces(start + "(" + "|".join(s) + ")" + end) for s in out]
 
 
-def tell(label, blocks):
-    prof = profile(blocks)
-    how, _, err, took = run(prof, "true")
-    print("%-66s rules %4d filters %5d profile %7d | %s %.2fs %s" % (label, len(blocks), sum(len(r) for _, r in blocks), len(prof.encode()), how, took, err.replace("sandbox-exec: ", "")), flush=True)
-    return how == "ok"
+ONE = "file-write*"
 
 
-print("\n# how it grows: one rule an operation, 4 KB regexes")
-for kind, names in (("alike", ALIKE), ("words", WORDY), ("unlike", UNLIKE)):
-    for n in (100, 200, 300, 500, 1000, 2000, 3000):
-        tell("%d %s names" % (n, kind), [(op, regexes(names[:n], 4096)) for op in W2])
+def length(blocks):
+    """The compiled length, which is told only when it is over the limit."""
+    how, _, err, _ = run(profile(blocks), "true")
+    m = re.search(r"data object length (\d+)", err)
+    return int(m.group(1)) if m else (how + " " + err)
 
-print("\n# 1,000 unlike names, put otherwise")
-N = UNLIKE[:1000]
-tell("one operation only", [("file-write*", regexes(N, 4096))])
-tell("both operations in one rule", [("file-write* file-link", regexes(N, 4096))])
-tell("900 byte regexes", [(op, regexes(N, 900)) for op in W2])
-tell("a regex a name", [(op, regexes(N, 1)) for op in W2])
-tell("one regex for all", [(op, regexes(N, 10 ** 9)) for op in W2])
-for k in (2, 4, 8, 16):
-    many = regexes(N, 4096)
-    tell("split over %d rules an operation" % k, [(op, many[i::k]) for op in W2 for i in range(k)])
-tell("a rule a regex", [(op, [r]) for op in W2 for r in regexes(N, 4096)])
-tell("as written, not in any case", [(op, ["(regex %s)" % pieces("^" + esc(P) + "/(" + "|".join(esc(x) for x in N[i:i + 80]) + ")(/|$)") for i in range(0, 1000, 80)]) for op in W2])
-tell("subpaths", [(op, ["(subpath %s)" % q(P + "/" + x) for x in N]) for op in W2])
-tell("literals", [(op, ["(literal %s)" % q(P + "/" + x) for x in N]) for op in W2])
-tell("with the other start, optional", [(op, regexes(N, 4096, "^(%s)?%s" % (D, C))) for op in W2])
-tell("with the other start, twice as many regexes", [(op, regexes(N, 4096) + regexes(N, 4096, "^" + D + C)) for op in W2])
 
-print("\n# how many fit")
-for kind, names in (("words", WORDY), ("unlike", UNLIKE)):
-    for label, make in (
-        ("one rule", lambda n: [(op, regexes(names[:n], 4096)) for op in W2]),
-        ("a rule a 4 KB regex", lambda n: [(op, [r]) for op in W2 for r in regexes(names[:n], 4096)]),
-        ("a rule a 900 byte regex", lambda n: [(op, [r]) for op in W2 for r in regexes(names[:n], 900)]),
-        ("a regex a name, one rule", lambda n: [(op, regexes(names[:n], 1)) for op in W2]),
-    ):
-        lo, hi = 10, 6000
-        t = time.time()
-        while hi - lo > 20:
-            mid = (lo + hi) // 2
-            prof = profile(make(mid))
-            fits = len(prof.encode()) < 900000 and run(prof, "true")[0] == "ok"
-            lo, hi = (mid, hi) if fits else (lo, mid)
-        prof = profile(make(hi))
-        how, _, err, took = run(prof, "true") if len(prof.encode()) < 900000 else ("too long an argument", "", "", 0)
-        print("%-10s %-28s some %4d fit; %d: %s %s; %d start in %.2fs" % (kind, label, lo, hi, how, err, lo, run(profile(make(lo)), "true")[3]), flush=True)
+F = UNLIKE[:2750]
+FILL = regexes(F, 4096)
+L0 = length([(ONE, FILL)])
+print("filler of 2750 unlike names:", L0, "| in two operations:", length([(op, FILL) for op in W2]), "| in 900 byte regexes:", length([(ONE, regexes(F, 900))]),
+      "| a rule a regex:", length([(ONE, [r]) for r in FILL]), "| twice:", length([(ONE, FILL + FILL)]))
+for n in (3000, 3500, 4000, 5000):
+    print("  %d unlike names: %s" % (n, length([(ONE, regexes(UNLIKE[:n], 4096))])))
+for n in (4000, 5000, 6000):
+    print("  %d word names: %s   %d alike names: %s" % (n, length([(ONE, regexes(WORDY[:n], 4096))]), n, length([(ONE, regexes(ALIKE[:n], 4096))])), flush=True)
+
+
+def adds(label, names=None, rules=None, per=None):
+    rules = rules if rules is not None else regexes(names, 4096)
+    got = length([(ONE, FILL + rules)])
+    n = per or (len(names) if names else 1)
+    print("%-62s %s" % (label, "adds %d, %.1f each" % (got - L0, (got - L0) / n) if isinstance(got, int) and isinstance(L0, int) else got), flush=True)
+
+
+def rnd(chars, long, n=100):
+    out = set()
+    while len(out) < n:
+        out.add("".join(R.choice(chars) for _ in range(long)))
+    return sorted(out)
+
+
+az = "abcdefghijlmnopqrtuvwxyz"
+print("\n# what 100 more names add, all in the same folder")
+for long in (8, 17, 34, 68):
+    adds("letters, %d" % long, rnd(az, long))
+for long in (17, 34):
+    adds("digits, %d" % long, rnd("0123456789", long))
+    adds("s and k, %d" % long, rnd("sk", long))
+    adds("letters as written, %d" % long, None, ["(regex %s)" % pieces("^" + C + "(" + "|".join("/" + esc(x) for x in rnd(az, long)) + ")(/|$)")], 100)
+
+
+def raw(make, n=100):
+    return ["(regex %s)" % pieces("^" + C + "(" + "|".join(make() for _ in range(n)) + ")(/|$)")]
+
+
+ACC = [("\u00e1", "\u00c1", "a\u0301", "A\u0301"), ("\u00e9", "\u00c9", "e\u0301", "E\u0301"), ("\u00f3", "\u00d3", "o\u0301", "O\u0301"), ("\u00fa", "\u00da", "u\u0301", "U\u0301")]
+HAN = [chr(x) for x in range(0x4e00, 0x4e40)]
+for long in (17, 34):
+    adds("letters with an accent, %d" % long, None, raw(lambda: "/" + "".join("(" + "|".join(R.choice(ACC)) + ")" for _ in range(long))), 100)
+    adds("letters of three bytes, %d" % long, None, raw(lambda: "/" + "".join(R.choice(HAN) for _ in range(long))), 100)
+adds("runs of f, 16, after 6 letters", [x + "f" * 16 for x in rnd(az.replace("f", ""), 6)])
+adds("runs of s, 16, after 6 letters", [x + "s" * 16 for x in rnd(az, 6)])
+adds("any run after 6 letters", None, raw(lambda: "/" + ci("".join(R.choice(az) for _ in range(6))) + "[^/]+\\.x"), 100)
+
+print("\n# the way there")
+ten = rnd(az, 17)
+deep = "".join("/" + x for x in rnd(az, 17, 5))
+adds("the 100 in a folder beside, 17 letters", None, regexes(ten, 4096, "^" + C + "/" + ci(rnd(az, 17, 1)[0])), 100)
+adds("the 100 five folders of 17 down", None, regexes(ten, 4096, "^" + C + ci_path(deep)), 100)
+adds("the 100 from the root, 17 letters", None, regexes(ten, 4096, "^/" + ci(rnd(az, 17, 1)[0])), 100)
+adds("the 100, ending there", None, regexes(ten, 4096, "^" + C, "$"), 100)
+adds("the 100 by the other start, on its own", None, regexes(ten, 4096, "^" + D + C), 100)
+adds("the 100 by either start, optional", None, regexes(ten, 4096, "^(%s)?%s" % (D, C)), 100)
+adds("the 100 by either start, twice the regexes", None, regexes(ten, 4096) + regexes(ten, 4096, "^" + D + C), 100)
+for n in (1200, 1500):
+    print("%d unlike by either start, optional: %s; twice the regexes: %s" % (n, length([(ONE, regexes(UNLIKE[:n], 4096, "^(%s)?%s" % (D, C)))]), length([(ONE, regexes(UNLIKE[:n], 4096) + regexes(UNLIKE[:n], 4096, "^" + D + C))])), flush=True)
+adds("100 subpaths", None, ["(subpath %s)" % q(P + "/" + x) for x in ten], 100)
+adds("100 literals", None, ["(literal %s)" % q(P + "/" + x) for x in ten], 100)
 shutil.rmtree(H)
