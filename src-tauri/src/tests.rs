@@ -34868,7 +34868,7 @@ mod read_only_role_tests {
         let runner = include_str!("orchestrator/runner.rs");
         assert!(runner.contains("let ship_gate = ctx.ships_nothing.then(|| crate::orchestrator::read_only::ShipNothingGate {"));
         let orch = include_str!("orchestrator/mod.rs");
-        assert!(orch.contains(r#"read_only: stage_read_only || git_isolation == "readonly" || ships_nothing,"#));
+        assert!(orch.contains(r#"read_only: stage_read_only || git_isolation == "readonly" || ships_nothing || runs_as_reader,"#));
     }
 
     #[test]
