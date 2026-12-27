@@ -84,8 +84,17 @@ pub struct StageContext {
     /// DB when the stage starts; the block is stored, so a resumed stage gets
     /// the same one. A CLI stage's process and an API stage's `run_command`
     /// get `OCTOPUSH_PORT`, `OCTOPUSH_PORT_COUNT` and `CONDUCTOR_PORT`, and
-    /// the stage's prompt names the range. `None` runs without them.
+    /// the stage's prompt names the range. `None` runs without them. A stage
+    /// at work beside others gets only its part of the block here
+    /// (`PortBlock::share`, #1944).
     pub ports: Option<crate::workspace_ports::PortBlock>,
+    /// The workspace's whole block, even for a stage that gets only part of
+    /// it in [`Self::ports`]: the ports a Claude CLI stage under Claude Code's
+    /// own sandbox may reach (`cli_runner::open_workspace_ports`, #1989), so it
+    /// reaches a server on the Run terminal's `$OCTOPUSH_PORT`, the block's
+    /// first port, or on another stage's; its prompt names the block too
+    /// (`workspace_ports::prompt_section`). Still no other workspace's.
+    pub workspace_ports: Option<crate::workspace_ports::PortBlock>,
 }
 
 /// An API stage's MCP servers, resolved in the app process: the registry
@@ -438,18 +447,20 @@ pub(crate) fn continued_messages(
     crate::orchestrator::agentic::resume_messages_for_answered_block(t, &input.continued(answer))
 }
 
-/// An API stage's ports (#1303): the line its system prompt gets and the
-/// variables its `run_command` gets, a value the user's login shell exports
-/// kept, as a CLI stage keeps it (`cli_runner::stage_port_env`). A First
-/// build gets neither: its commands run inside its proven boundary
-/// (`first_build::StageTools`), which doesn't pass the variables on.
+/// An API stage's ports (#1303), its own of its workspace's `block`: the line
+/// its system prompt gets and the variables its `run_command` gets, a value
+/// the user's login shell exports kept, as a CLI stage keeps it
+/// (`cli_runner::stage_port_env`). A First build gets neither: its commands run
+/// inside its proven boundary (`first_build::StageTools`), which doesn't pass
+/// the variables on.
 pub(crate) fn api_stage_ports(
     ports: Option<crate::workspace_ports::PortBlock>,
+    block: Option<crate::workspace_ports::PortBlock>,
     first_build: bool,
 ) -> (String, Vec<(String, String)>) {
     let ports = ports.filter(|_| !first_build);
     (
-        crate::workspace_ports::prompt_section(ports),
+        crate::workspace_ports::prompt_section(ports, block),
         crate::orchestrator::cli_runner::stage_port_env(ports),
     )
 }
@@ -481,7 +492,7 @@ impl AgentRunner for ApiRunner {
         // the moment this role actually runs.
         system.push_str(&crate::skills::skill_prompt_section(&ctx.skills));
         // The workspace's ports (#1303), which its `run_command` gets.
-        let (ports_section, command_env) = api_stage_ports(ctx.ports, ctx.first_build.is_some());
+        let (ports_section, command_env) = api_stage_ports(ctx.ports, ctx.workspace_ports, ctx.first_build.is_some());
         system.push_str(&ports_section);
         // Its tool results come marked untrusted, as Talk's do (#1147). Last,
         // after the repo's conventions and skills, which are repo content.

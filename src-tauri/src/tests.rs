@@ -1450,6 +1450,32 @@ mod workspace_tests {
         assert_eq!(db.ensure_workspace_port_base("w1", |_| true).unwrap(), base);
     }
 
+    /// The app and a run worker can both find a workspace without a block: the
+    /// one that writes second answers what the first stored, not its own pick
+    /// (#1989).
+    #[test]
+    fn a_block_given_meanwhile_by_another_process_is_the_answer() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("octopush.db");
+        let (app, worker) = (Db::open(&path).unwrap(), Db::open(&path).unwrap());
+        app.insert_project("p", "P", "/tmp/octo-ports6-p").unwrap();
+        app.insert_workspace("w1", "p", "a", "", "feat/a", None, "", None).unwrap();
+        let theirs = RANGE_START + 3 * BLOCK_SIZE;
+        let gave = std::cell::Cell::new(false);
+        let while_picking = |_| {
+            if !gave.replace(true) {
+                assert_eq!(worker.ensure_workspace_port_base("w1", |b| b >= theirs).unwrap(), Some(theirs));
+            }
+            true
+        };
+        assert_eq!(app.ensure_workspace_port_base("w1", while_picking).unwrap(), Some(theirs));
+        assert_eq!(app.ensure_workspace_port_base("w1", |_| true).unwrap(), Some(theirs));
+        // Deleted meanwhile: no workspace, no block.
+        app.insert_workspace("w2", "p", "b", "", "feat/b", None, "", None).unwrap();
+        let deleted = |_| worker.delete_workspace("w2").is_ok();
+        assert_eq!(app.ensure_workspace_port_base("w2", deleted).unwrap(), None);
+    }
+
     #[test]
     fn two_workspaces_can_never_share_a_block() {
         let db = test_db();
@@ -8728,13 +8754,17 @@ mod orchestrator_tests {
         use crate::orchestrator::runner::api_stage_ports;
         use crate::workspace_ports::{PortBlock, CONDUCTOR_PORT, PORT_ENV};
         let block = Some(PortBlock::new(40020));
-        let (line, env) = with_login_shell_env(&[(PORT_ENV, "3000")], || api_stage_ports(block, false));
+        let (line, env) = with_login_shell_env(&[(PORT_ENV, "3000")], || api_stage_ports(block, block, false));
         assert!(line.contains("40020 to 40029"), "{line}");
         assert!(env.contains(&(PORT_ENV.to_string(), "3000".to_string())), "{env:?}");
         assert!(env.contains(&(CONDUCTOR_PORT.to_string(), "40020".to_string())), "{env:?}");
-        let (line, env) = with_login_shell_env(&[], || api_stage_ports(block, true));
+        let (line, env) = with_login_shell_env(&[], || api_stage_ports(block, block, true));
         assert_eq!(line, "", "a First build's system prompt has no ports line");
         assert!(env.is_empty(), "{env:?}");
+        // #1989: beside others, its own part to serve on and the whole block to reach.
+        let (line, env) = with_login_shell_env(&[], || api_stage_ports(Some(PortBlock { base: 40025, count: 5 }), block, false));
+        assert!(line.contains("40020 to 40029") && line.contains("40025 to 40029"), "{line}");
+        assert!(env.contains(&(PORT_ENV.to_string(), "40025".to_string())), "{env:?}");
     }
 
     /// #1303: two crews in two workspaces of one project run on different
@@ -17053,14 +17083,49 @@ mod cli_args_tests {
             assert_eq!(args, before, "{version:?}");
         }
         assert_eq!(
-            local_ports_too_old_notice(block),
+            local_ports_too_old_notice(block, Some("2.1.351"), None).unwrap(),
             "Claude Code's own Bash sandbox is on, and before Claude Code 2.1.352 it can't let this stage's commands \
              reach this workspace's ports (40020–40029): its tests can't reach a server there. Update Claude Code."
         );
+        // #1989: a version that couldn't be read is not called old.
+        let unknown = local_ports_too_old_notice(block, None, None).unwrap();
         assert_eq!(
-            local_ports_label(block),
+            unknown,
+            "Claude Code's own Bash sandbox is on, and Octopush couldn't read which Claude Code this is, so this \
+             stage's commands can't reach this workspace's ports (40020–40029): its tests can't reach a server there. \
+             Opening them needs Claude Code 2.1.352 or newer."
+        );
+        assert!(!unknown.contains("before Claude Code") && !unknown.contains("Update"), "{unknown}");
+        // With every local port open in the user's own settings the stage's
+        // tests do reach these, so neither notice is true.
+        for version in [Some("2.1.351"), None] {
+            assert_eq!(local_ports_too_old_notice(block, version, Some("allowLocalBinding")), None, "{version:?}");
+            assert!(local_ports_too_old_notice(block, version, Some("allowLocalPorts")).is_some(), "{version:?}");
+        }
+        assert_eq!(
+            local_ports_label(block, None),
             "Claude Code's own Bash sandbox may reach this workspace's ports 40020–40029, and no other workspace's"
         );
+        // #1989: when the user's own settings may open more, the line says so
+        // instead of "no other workspace's".
+        for key in ["allowLocalPorts", "allowLocalBinding"] {
+            let label = local_ports_label(block, Some(key));
+            assert_eq!(
+                label,
+                format!(
+                    "Claude Code's own Bash sandbox may reach this workspace's ports 40020–40029, and others: \
+                     your Claude Code settings set sandbox.network.{key}"
+                )
+            );
+            assert!(!label.contains("no other"), "{label}");
+        }
+        // #1989: a stage beside others gets only part of the block in its
+        // variables, but its sandbox may reach the whole block.
+        let (part, whole) = crate::workspace_ports::stage_ports(Some(block), 1, 2);
+        assert_eq!(part, Some(PortBlock { base: 40025, count: 5 }));
+        let mut args = build_cli_args("m", "sys", 10, false);
+        assert_eq!(open_workspace_ports(CliDialect::Claude, "none", true, Some("2.1.358"), whole, &mut args), LocalPorts::Opened(block));
+        assert_eq!(settings(&args)["sandbox"]["network"]["allowLocalPorts"], serde_json::json!(ports), "the whole block");
 
         // Nothing to do: Claude Code's sandbox off, no port block, Octopush's
         // sandbox (which turns Claude Code's off), or a Codex stage.
@@ -17083,7 +17148,7 @@ mod cli_args_tests {
 
     #[test]
     fn claude_codes_own_sandbox_is_on_where_the_highest_settings_say_so() {
-        use crate::orchestrator::cli_runner::{inner_sandbox_on, stage_inner_sandbox_on};
+        use crate::orchestrator::cli_runner::{inner_sandbox_on, stage_settings_docs};
         use serde_json::json;
         assert!(!inner_sandbox_on(&[]), "off by default");
         assert!(inner_sandbox_on(&[json!({ "sandbox": { "enabled": true } })]));
@@ -17095,9 +17160,79 @@ mod cli_args_tests {
         let claude = ws.path().join(".claude");
         std::fs::create_dir_all(&claude).unwrap();
         std::fs::write(claude.join("settings.json"), r#"{"sandbox": {"enabled": true}}"#).unwrap();
-        assert!(stage_inner_sandbox_on(ws.path()));
+        assert!(inner_sandbox_on(&stage_settings_docs(ws.path())));
         std::fs::write(claude.join("settings.local.json"), r#"{"sandbox": {"enabled": false}}"#).unwrap();
-        assert!(!stage_inner_sandbox_on(ws.path()));
+        assert!(!inner_sandbox_on(&stage_settings_docs(ws.path())));
+    }
+
+    #[test]
+    fn the_users_own_settings_that_open_more_local_ports_are_found() {
+        use crate::orchestrator::cli_runner::{inner_sandbox_on, more_local_ports, stage_settings_docs};
+        use serde_json::json;
+        let block = crate::workspace_ports::PortBlock::new(40020);
+        let more_local_ports = |settings: &[serde_json::Value]| more_local_ports(settings, block);
+        // #1989: what makes "no other workspace's" untrue.
+        assert_eq!(more_local_ports(&[]), None);
+        assert_eq!(more_local_ports(&[json!({ "sandbox": { "enabled": true, "network": {} } })]), None);
+        let ports = json!({ "sandbox": { "network": { "allowLocalPorts": [3000] } } });
+        let binding = json!({ "sandbox": { "network": { "allowLocalBinding": true } } });
+        assert_eq!(more_local_ports(&[json!({}), ports.clone()]), Some("allowLocalPorts"));
+        assert_eq!(more_local_ports(&[ports.clone(), binding.clone()]), Some("allowLocalBinding"));
+        // The first document that sets allowLocalBinding decides.
+        let unbound = json!({ "sandbox": { "network": { "allowLocalBinding": false } } });
+        assert_eq!(more_local_ports(&[unbound.clone(), binding.clone()]), None);
+        assert_eq!(more_local_ports(&[unbound, binding, ports]), Some("allowLocalPorts"));
+        assert_eq!(more_local_ports(&[json!({ "sandbox": { "network": { "allowLocalBinding": "true" } } })]), None, "not a boolean");
+        // A list that opens nothing past this block opens no others.
+        let listed = |ports: serde_json::Value| more_local_ports(&[json!({ "sandbox": { "network": { "allowLocalPorts": ports } } })]);
+        for within in [json!([]), json!([40020]), json!([40029, 40020, 40025]), json!(null)] {
+            assert_eq!(listed(within.clone()), None, "{within}");
+        }
+        for past in [json!([40019]), json!([40030]), json!([40020, 3000]), json!([40020.5]), json!(["40020"]), json!("40020-40029"), json!(40020)] {
+            assert_eq!(listed(past.clone()), Some("allowLocalPorts"), "{past}");
+        }
+        // Read from the worktree's settings beside the sandbox switch.
+        let ws = tempfile::tempdir().unwrap();
+        let claude = ws.path().join(".claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::write(claude.join("settings.local.json"), r#"{"sandbox": {"enabled": true, "network": {"allowLocalBinding": true}}}"#).unwrap();
+        let docs = stage_settings_docs(ws.path());
+        assert_eq!((inner_sandbox_on(&docs), more_local_ports(&docs)), (true, Some("allowLocalBinding")));
+    }
+
+    /// What an organization manages decides over the worktree's settings, its
+    /// configuration profile over its settings files (#1989).
+    #[test]
+    fn a_stages_settings_start_with_the_managed_ones_profile_first() {
+        use crate::agent_adapter::managed_documents;
+        use crate::orchestrator::cli_runner::settings_docs;
+        use serde_json::json;
+        let binding = |on: bool| json!({ "sandbox": { "network": { "allowLocalBinding": on } } });
+        let (profile, files) = (binding(true), binding(false));
+        assert_eq!(managed_documents(Some(&profile), Some(&files)), [&profile], "the first that sets policy");
+        assert_eq!(managed_documents(None, Some(&files)), [&files]);
+        assert_eq!(managed_documents(Some(&json!({ "wslInheritsWindowsSettings": true })), Some(&files)), [&files]);
+        assert_eq!(managed_documents(None, None), Vec::<&serde_json::Value>::new());
+        let merge = json!({ "managedSourcesBehavior": "merge", "model": "sample" });
+        assert_eq!(managed_documents(Some(&merge), Some(&files)), [&merge, &files]);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (ws, managed, plist) = (tmp.path().join("ws"), tmp.path().join("managed"), tmp.path().join("profile.plist"));
+        std::fs::create_dir_all(ws.join(".claude")).unwrap();
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::write(ws.join(".claude/settings.json"), r#"{"model": "worktree"}"#).unwrap();
+        std::fs::write(managed.join("managed-settings.json"), files.to_string()).unwrap();
+        assert_eq!(settings_docs(&plist, &managed, &ws)[..2], [files, json!({ "model": "worktree" })]);
+        // `plutil`, which reads the profile, is the Mac's.
+        if cfg!(target_os = "macos") {
+            let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>sandbox</key><dict><key>network</key><dict><key>allowLocalBinding</key><true/></dict></dict></dict></plist>"#;
+            std::fs::write(&plist, xml).unwrap();
+            assert_eq!(settings_docs(&plist, &managed, &ws)[..2], [profile, json!({ "model": "worktree" })]);
+        }
+        let runner = include_str!("orchestrator/cli_runner.rs");
+        assert!(runner.contains("settings_docs(MANAGED_PREFERENCES_PLIST.as_ref(), MANAGED_SETTINGS_DIR.as_ref(), workspace)"));
     }
 
     #[test]
@@ -28609,7 +28744,7 @@ mod cli_command_idle_tests {
         bedrock_stream_idle_window, command_idle_window, idle_timeout_message, long_command_notice, read_stream,
         retry_idle_window, retry_watchdog_notice, retry_watchdog_on, retry_watchdog_timeout_message,
         settings_env_value, slow_stream_notice, slow_stream_timeout_message, stage_retry_watchdog,
-        stage_stream_idle_window, stream_idle_window, CliDialect, IdleStall, LongWait, OpenTool, OpenTools, ReadEnd,
+        stage_settings_docs, stage_stream_idle_window, stream_idle_window, CliDialect, IdleStall, LongWait, OpenTool, OpenTools, ReadEnd,
         ReadLimits,
     };
     use serde_json::{json, Value};
@@ -28970,10 +29105,10 @@ mod cli_command_idle_tests {
         let claude = ws.path().join(".claude");
         std::fs::create_dir_all(&claude).unwrap();
         std::fs::write(claude.join("settings.json"), r#"{"env": {"CLAUDE_CODE_RETRY_WATCHDOG": "1"}}"#).unwrap();
-        assert!(stage_retry_watchdog(ws.path()));
+        assert!(stage_retry_watchdog(&stage_settings_docs(ws.path())));
         // The local file ranks above the shared one.
         std::fs::write(claude.join("settings.local.json"), r#"{"env": {"CLAUDE_CODE_RETRY_WATCHDOG": "0"}}"#).unwrap();
-        assert!(!stage_retry_watchdog(ws.path()));
+        assert!(!stage_retry_watchdog(&stage_settings_docs(ws.path())));
     }
 
     #[test]
@@ -29122,11 +29257,11 @@ mod cli_command_idle_tests {
         let claude = ws.path().join(".claude");
         std::fs::create_dir_all(&claude).unwrap();
         std::fs::write(claude.join("settings.json"), r#"{"env": {"CLAUDE_CODE_USE_BEDROCK": "1"}}"#).unwrap();
-        assert_eq!(stage_stream_idle_window(ws.path(), Some("2.1.354"), false), Some(Duration::from_secs(960)));
-        assert_eq!(stage_stream_idle_window(ws.path(), None, false), None, "an unknown CLI");
+        assert_eq!(stage_stream_idle_window(&stage_settings_docs(ws.path()), Some("2.1.354"), false), Some(Duration::from_secs(960)));
+        assert_eq!(stage_stream_idle_window(&stage_settings_docs(ws.path()), None, false), None, "an unknown CLI");
         // The local file ranks above the shared one.
         std::fs::write(claude.join("settings.local.json"), r#"{"env": {"CLAUDE_CODE_USE_BEDROCK": "0"}}"#).unwrap();
-        assert_eq!(stage_stream_idle_window(ws.path(), Some("2.1.354"), false), None);
+        assert_eq!(stage_stream_idle_window(&stage_settings_docs(ws.path()), Some("2.1.354"), false), None);
     }
 
     #[test]

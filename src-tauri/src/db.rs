@@ -2206,18 +2206,24 @@ impl Db {
     }
 
     /// The first port of workspace `id`'s block (#1219), allocating the lowest
-    /// free block (`workspace_ports::pick_base`, with `is_free` as the bind
-    /// test) when it has none. `None` when the workspace doesn't exist or the
-    /// range is used up. Every row counts as holding its block, archived ones
-    /// too; a deleted row's block is free again.
+    /// free block (`workspace_ports::pick_base`, with `is_free` asked of each
+    /// of its ports) when it has none. `None` when the workspace doesn't exist
+    /// or the range is used up. Every row counts as holding its block, archived
+    /// ones too; a deleted row's block is free again. Another process (the app,
+    /// a run worker) can give the workspace one while this picks: that one
+    /// stands, and is the answer.
     pub fn ensure_workspace_port_base(&self, id: &str, is_free: impl Fn(u16) -> bool) -> AppResult<Option<u16>> {
-        let current: Option<Option<i64>> = self
-            .conn
-            .query_row("SELECT port_base FROM workspaces WHERE id = ?1", params![id], |r| r.get(0))
-            .optional()?;
-        let Some(current) = current else { return Ok(None) };
-        if let Some(base) = current.and_then(|b| u16::try_from(b).ok()) {
-            return Ok(Some(base));
+        let current = || -> AppResult<Option<Option<u16>>> {
+            let base: Option<Option<i64>> = self
+                .conn
+                .query_row("SELECT port_base FROM workspaces WHERE id = ?1", params![id], |r| r.get(0))
+                .optional()?;
+            Ok(base.map(|base| base.and_then(|b| u16::try_from(b).ok())))
+        };
+        match current()? {
+            None => return Ok(None),
+            Some(Some(base)) => return Ok(Some(base)),
+            Some(None) => {}
         }
         let taken: std::collections::HashSet<u16> = {
             let mut stmt = self.conn.prepare("SELECT port_base FROM workspaces WHERE port_base IS NOT NULL")?;
@@ -2225,10 +2231,13 @@ impl Db {
             rows.filter_map(|b| b.ok().and_then(|b| u16::try_from(b).ok())).collect()
         };
         let Some(base) = crate::workspace_ports::pick_base(&taken, is_free) else { return Ok(None) };
-        self.conn.execute(
+        let given = self.conn.execute(
             "UPDATE workspaces SET port_base = ?2 WHERE id = ?1 AND port_base IS NULL",
             params![id, base as i64],
         )?;
+        if given == 0 {
+            return Ok(current()?.flatten());
+        }
         Ok(Some(base))
     }
 

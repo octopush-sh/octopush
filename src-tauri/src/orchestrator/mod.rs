@@ -1890,10 +1890,14 @@ impl Orchestrator {
             };
             let skill_shell_off = self.db.lock().workspace_skill_shell_off(&run.workspace_id).unwrap_or(false);
             // Stages that run commands side by side each get their own part
-            // of the workspace's ports, or both would serve on its first one.
+            // of the workspace's ports, or both would serve on its first one;
+            // Claude Code's own sandbox may still reach the whole block.
             let ahead = sharing.iter().filter(|c| c.position < stage.position).count();
-            let ports = crate::workspace_ports::ensure(&self.db.lock(), &run.workspace_id)
-                .map(|block| block.share(ahead, sharing.len() + 1));
+            let (ports, workspace_ports) = crate::workspace_ports::stage_ports(
+                crate::workspace_ports::ensure(&self.db.lock(), &run.workspace_id),
+                ahead,
+                sharing.len() + 1,
+            );
             let ctx = StageContext {
                 workspace_path,
                 task: run.task.clone(),
@@ -1915,6 +1919,7 @@ impl Orchestrator {
                 ships_nothing,
                 first_build: first_build_tools,
                 ports,
+                workspace_ports,
             };
             // A detached run's Stop, ahead of the worker's next poll: the
             // runner checks the flag before it starts the stage's CLI, its MCP

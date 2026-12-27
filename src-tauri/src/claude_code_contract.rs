@@ -3623,6 +3623,7 @@ fn resume_on_a_failing_claude(
         ships_nothing: false,
         first_build: None,
         ports: None,
+        workspace_ports: None,
     };
     // The stand-in comes first on the PATH stages are launched with. The
     // stub is this thread's, so the stage runs on it too.

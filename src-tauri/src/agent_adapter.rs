@@ -1236,26 +1236,32 @@ pub fn managed_model_pricing(mdm: Option<&serde_json::Value>, files: Option<&ser
     parse_model_pricing(managed_setting(mdm, files, "modelPricing")?)
 }
 
-/// The value of managed setting `key` Claude Code would apply from the
-/// configuration profile (`mdm`) and the merged files (`files`), by the
-/// source rules [`managed_model_pricing`] describes. Pure.
-fn managed_setting<'a>(mdm: Option<&'a serde_json::Value>, files: Option<&'a serde_json::Value>, key: &str) -> Option<&'a serde_json::Value> {
-    let sources: Vec<&serde_json::Map<String, serde_json::Value>> =
-        [mdm, files].into_iter().flatten().filter_map(serde_json::Value::as_object).collect();
-    let merge = sources
-        .iter()
-        .find_map(|s| s.get("managedSourcesBehavior"))
-        .and_then(serde_json::Value::as_str)
-        == Some("merge");
+/// The managed documents Claude Code applies, highest precedence first, from
+/// the configuration profile (`mdm`) and the merged files (`files`), by the
+/// source rules [`managed_model_pricing`] describes: both under `"merge"`, else
+/// the first that sets any policy key. Pure.
+pub fn managed_documents<'a>(mdm: Option<&'a serde_json::Value>, files: Option<&'a serde_json::Value>) -> Vec<&'a serde_json::Value> {
+    let sources: Vec<&serde_json::Value> = [mdm, files].into_iter().flatten().filter(|s| s.is_object()).collect();
+    let merge = sources.iter().find_map(|s| s.get("managedSourcesBehavior")).and_then(serde_json::Value::as_str) == Some("merge");
     if merge {
-        sources.iter().find_map(|s| s.get(key))
-    } else {
-        sources
-            .iter()
-            .copied()
-            .find(|s| s.keys().any(|k| !NON_POLICY_KEYS.contains(&k.as_str())))?
-            .get(key)
+        return sources;
     }
+    let sets_policy = |s: &serde_json::Value| s.as_object().is_some_and(|s| s.keys().any(|k| !NON_POLICY_KEYS.contains(&k.as_str())));
+    sources.into_iter().find(|s| sets_policy(s)).into_iter().collect()
+}
+
+/// The value of managed setting `key` Claude Code would apply
+/// ([`managed_documents`]). Pure.
+fn managed_setting<'a>(mdm: Option<&'a serde_json::Value>, files: Option<&'a serde_json::Value>, key: &str) -> Option<&'a serde_json::Value> {
+    managed_documents(mdm, files).into_iter().find_map(|s| s.get(key))
+}
+
+/// [`managed_documents`] from the configuration profile at `profile` and the
+/// managed settings files in `dir`, read-only.
+pub fn read_managed_documents(profile: &Path, dir: &Path) -> Vec<serde_json::Value> {
+    let mdm = read_managed_preferences(profile);
+    let files = merge_managed_files(&read_managed_settings_files(dir));
+    managed_documents(mdm.as_ref(), files.as_ref()).into_iter().cloned().collect()
 }
 
 // ─── Managed effort (#1502) ─────────────────────────────────────────────

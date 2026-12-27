@@ -3,8 +3,8 @@
 Not a full recording. This directory holds a `SYNTHETIC` file instead of
 `VERSION`, so `claude_code_contract.rs` doesn't run the full recording suite on
 it; only the tests that name these files read them. `otel/logs-api-request.json`
-is a real capture, not hand-written; `settings/allow-local-ports.txt` is observed
-by hand. When a full recording of 2.1.358 (or later) is made, carry these files
+is a real capture, not hand-written; `settings/allow-local-ports.txt` is
+transcribed by hand from what Claude Code answered, and no raw output was kept. When a full recording of 2.1.358 (or later) is made, carry these files
 into it by hand.
 
 ## `canonical_model` in OpenTelemetry
@@ -27,7 +27,8 @@ key yet, so its value shape comes from the observation below (#1768).
 
 Observed by the PM on 2026-12-23 with the real `claude -p --settings <file>`
 against a local server that answers like the API, with no login. Each row is
-one `--settings` file whose `sandbox.network.allowLocalPorts` held the value:
+one `--settings` file whose `sandbox.network.allowLocalPorts` held the value.
+The answers below were transcribed by hand; the raw outputs weren't kept:
 
 | `sandbox.network.allowLocalPorts` | Answer |
 |---|---|
@@ -49,7 +50,7 @@ not checked.
 | File | Surface | Source |
 |---|---|---|
 | `otel/logs-api-request.json` | one OTLP/HTTP JSON logs export (`ExportLogsServiceRequest`) of one `api_request` event, from `claude -p --model gateway/claude-sonnet-5-5` with `CLAUDE_CODE_ENABLE_TELEMETRY=1`, `OTEL_LOGS_EXPORTER=otlp` and `http/json`: `model` is the id as given (`gateway/claude-sonnet-5-5`), `canonical_model` the provider-neutral name (`claude-sonnet-5-5`), token counts as `intValue` numbers | **recorded** by the PM on 2026-12-24 (#1567) with the real Claude Code 2.1.358, against a local server that answers like the API (no login, no network, a throwaway home). User, session, prompt and request ids and the host are scrubbed to `sample` values. In the same session `--model my-team-alias` came back with `canonical_model` unchanged (`my-team-alias`), and a Bedrock id (`us.anthropic.claude-opus-5-5-v1:0`) as `claude-opus-5-5` |
-| `settings/allow-local-ports.txt` | one value per line: `loads` or `refused`, a space, then the value as JSON | **observed** — the table above, by hand on 2.1.358. `cli_runner::allow_local_ports_value` writes only values of the shape that loads (`allow_local_ports_fixture_pins_the_shape_we_write`) |
+| `settings/allow-local-ports.txt` | one value per line: `loads` or `refused`, a space, then the value as JSON | **transcribed by hand** — the table above, from what 2.1.358 answered; no raw output kept. `cli_runner::allow_local_ports_value` writes only values of the shape that loads (`allow_local_ports_fixture_pins_the_shape_we_write`) |
 
 ## How to record it
 
