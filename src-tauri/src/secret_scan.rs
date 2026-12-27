@@ -2789,6 +2789,60 @@ pub fn push_files(path: &Path) -> AppResult<Collected> {
     Ok(budget.into_collected(files, "push"))
 }
 
+/// What a push sends, from the lines git gives its `pre-push` hook (#1914,
+/// [`crate::push_check::given`]): the commits the pushed refs reach that
+/// nothing the destination is known to hold reaches, each read as
+/// [`add_commit`] reads it, and a tag on a folder or a file read whole. Past a
+/// limit, or with something that can't be read, the scan is partial ("Not
+/// fully checked"), never clean; a walk that fails is too. The repository is
+/// read with `git2` only.
+pub fn given_files(path: &Path, given: &crate::push_check::given::Given) -> AppResult<Collected> {
+    let repo = crate::git_ops::open_repo(path)?;
+    let plan = crate::push_check::given::plan(&repo, given);
+    let mut budget = Budget::new();
+    for what in plan.unread {
+        budget.miss(what);
+    }
+    let range = Range { base: RangeBase::After(plan.held), tips: plan.tips.clone() };
+    let mut files = range_files(&repo, &[range], Some(MAX_RANGE_COMMITS), &mut budget).unwrap_or_else(|_| {
+        plan.tips.iter().for_each(|tip| budget.miss(format!("commit {tip}")));
+        Vec::new()
+    });
+    for (_, id) in &plan.trees {
+        let read = repo.find_tree(*id).map_err(failed).and_then(|tree| {
+            let diff = repo.diff_tree_to_tree(None, Some(&tree), Some(&mut opts())).map_err(failed)?;
+            collect_added(&repo, &diff, &Skip { merged: Vec::new(), only: &[] }, &mut files, &mut budget)
+        });
+        if read.is_err() {
+            budget.miss(format!("tree {id}"));
+        }
+    }
+    for (name, id) in &plan.blobs {
+        add_blob(&repo, name, *id, &mut files, &mut budget);
+    }
+    Ok(budget.into_collected(files, "push"))
+}
+
+/// A tag on a file: the blob read whole, as a new file named after its ref.
+fn add_blob(repo: &Repository, name: &str, id: Oid, files: &mut Vec<AddedFile>, budget: &mut Budget) {
+    let blob = repo.find_blob(id).ok().filter(|b| b.size() <= budget.left);
+    let patch = blob.as_ref().and_then(|b| git2::Patch::from_buffers(&[], None, b.content(), Some(Path::new(name)), Some(&mut opts())).ok());
+    let (Some(blob), Some(patch)) = (blob.as_ref(), patch) else {
+        budget.miss(format!("{name}@{id}"));
+        return;
+    };
+    let mut lines = Vec::new();
+    let read = each_added(&patch, |at, content| {
+        lines.push((at, String::from_utf8_lossy(content).trim_end_matches(['\n', '\r']).to_string()));
+        true
+    });
+    if read.is_err() {
+        budget.miss(format!("{name}@{id}"));
+    }
+    budget.left = budget.left.saturating_sub(blob.size());
+    files.push(AddedFile { path: name.to_string(), is_new: true, lines, ..Default::default() });
+}
+
 /// The commits the refs `glob` matches point at. A ref that can't be read,
 /// or that points at something else than a commit, makes the scan partial.
 fn ref_tips(repo: &Repository, glob: &str, budget: &mut Budget) -> Vec<Oid> {
