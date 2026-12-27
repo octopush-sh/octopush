@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "description": "The Claude Code that src/orchestrator/sandboxed_ports_tests.rs asks which local ports its own sandbox opens. CI's backend job installs it; nothing ships it.",
+  "dependencies": {
+    "@anthropic-ai/claude-code-darwin-arm64": "2.1.358"
+  }
+}

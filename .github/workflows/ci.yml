@@ -7,17 +7,35 @@ permissions:
   contents: read
 
 jobs:
-  probe:
+  backend:
     runs-on: macos-15
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: What the script says on a Mac
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          save-if: false
+      - run: mkdir -p dist && touch dist/index.html
+      - name: install the pinned Claude Code
         run: |
-          npm install --prefix "$RUNNER_TEMP/claude" --no-audit --no-fund @anthropic-ai/claude-code@2.1.358 >/dev/null 2>&1
-          PATH="$RUNNER_TEMP/claude/node_modules/.bin:$PATH" bash scripts/spikes/push-check-mac.sh --claude
-      - name: Which local ports a sandboxed command reaches
-        if: ${{ !cancelled() }}
-        run: python3 -I ports_probe.py "$RUNNER_TEMP/claude/node_modules/.bin/claude"
+          cp -R src-tauri/tests/claude-code-cli "$RUNNER_TEMP/claude"
+          npm ci --prefix "$RUNNER_TEMP/claude" --ignore-scripts --no-audit --no-fund
+      - name: build the tests
+        working-directory: src-tauri
+        run: cargo test --locked --lib --no-run
+      - name: without the pinned Claude Code it must fail
+        working-directory: src-tauri
+        run: |
+          if cargo test --locked --lib sandboxed_ports > "$RUNNER_TEMP/without" 2>&1; then echo "::error::it passed"; exit 1; fi
+          grep "isn't set" "$RUNNER_TEMP/without"
+      - name: the test
+        working-directory: src-tauri
+        env:
+          OCTOPUSH_TEST_CLAUDE: ${{ runner.temp }}/claude/node_modules/@anthropic-ai/claude-code-darwin-arm64/claude
+        run: for n in 1 2 3; do cargo test --locked --lib sandboxed_ports || exit 1; done

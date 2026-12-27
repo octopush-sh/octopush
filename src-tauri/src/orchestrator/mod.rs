@@ -21,6 +21,8 @@ pub mod read_only;
 pub mod roles;
 pub mod runner;
 pub mod sandbox;
+#[cfg(test)]
+mod sandboxed_ports_tests;
 pub mod sign_in;
 pub mod stop;
 pub mod types;
