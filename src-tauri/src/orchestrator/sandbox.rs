@@ -5351,7 +5351,9 @@ mod tests {
         for roots in [
             vec![ws.clone()],
             vec![alias(ws.clone())],
+            // By both names, whichever comes last.
             vec![ws.clone(), alias(ws.clone())],
+            vec![alias(ws.clone()), ws.clone()],
             // One in the other, granted by the other name.
             vec![ws.clone(), alias(at(&format!("{c}/hooks")))],
             vec![at("dotfiles/m\u{e1}s"), at("dotfiles/bin")],
@@ -7742,21 +7744,22 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "macos")]
-    fn seatbelt_closes_a_thousand_files_of_the_persons_own() {
+    fn seatbelt_closes_three_thousand_files_of_the_persons_own() {
         let dir = tempfile::tempdir().unwrap();
         let h = canonical_string(dir.path());
         let ws = format!("{h}/dotfiles");
         let between = format!("{ws}/{}", ACCENTED[0]);
         let c = format!("{between}/claude");
         std::fs::create_dir_all(&c).unwrap();
-        for n in 0..1000 {
-            std::fs::write(format!("{c}/{}-{n:04}.sh", ["my-script", "revisi\u{f3}n"][n % 2]), "own\n").unwrap();
+        for n in 0..3000 {
+            std::fs::write(format!("{c}/{}-{n:04}.sh", if n % 10 == 5 { "revisi\u{f3}n" } else { "script" }), "own\n").unwrap();
         }
         std::os::unix::fs::symlink(&c, format!("{h}/.claude")).unwrap();
         ensure_home_roots(&h, None);
         // By both names of the workspace, so each regex holds both.
         let roots = [ws.clone(), format!("{DATA_VOLUME}{ws}")];
         let (profile, _) = profile_and_refusals_for(Some(&h), None, None, None, &roots, &[]).unwrap();
+        assert!(profile.len() > 300 * 1024, "close to the longest there can be: {}", profile.len());
         for script in [
             format!("echo x > '{ws}/README.md' && echo x > '{between}/notes.md' && echo x > '{c}/new.md'"),
             format!("mkdir -p '{h}/.claude/projects/-ws' && echo x > '{h}/.claude/projects/-ws/s.jsonl'"),
@@ -7766,16 +7769,16 @@ mod tests {
         }
         // Not one of them can be written, whichever regex holds it.
         let (ok, out) = run_sandboxed(&profile, &format!("cd '{c}' && for f in *.sh; do echo x >> \"$f\" && exit 1; done; ls *.sh | wc -l"));
-        assert!(ok && out.trim_end().ends_with("1000"), "{}", out.lines().last().unwrap_or_default());
+        assert!(ok && out.trim_end().ends_with("3000"), "{}", out.lines().last().unwrap_or_default());
         for script in [
-            format!("echo x > '{c}/MY-SCRIPT-0000.sh'"),
-            format!("echo x > '{DATA_VOLUME}{c}/my-script-0998.sh'"),
-            format!("mv '{c}/my-script-0500.sh' '{ws}/moved.sh'"),
+            format!("echo x > '{c}/SCRIPT-0000.sh'"),
+            format!("echo x > '{DATA_VOLUME}{c}/script-2998.sh'"),
+            format!("mv '{c}/script-1500.sh' '{ws}/moved.sh'"),
             format!("echo x > '{c}/settings.json'"),
         ] {
             assert!(!run_sandboxed(&profile, &script).0, "must be denied: {script}");
         }
-        assert_eq!(std::fs::read_to_string(format!("{c}/my-script-0998.sh")).unwrap(), "own\n");
+        assert_eq!(std::fs::read_to_string(format!("{c}/script-2998.sh")).unwrap(), "own\n");
     }
 
     #[test]
