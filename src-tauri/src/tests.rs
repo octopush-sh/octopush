@@ -32145,6 +32145,83 @@ mod secret_guard_tests {
         }
     }
 
+    /// A ref under a remote's name says nothing of what it holds when another
+    /// remote's fetch writes it too: one named `team/alice` next to `team`, or
+    /// one fetched into `refs/remotes/origin/`.
+    #[test]
+    fn a_ref_another_remote_writes_too_bounds_no_push() {
+        let fetched_into = |repo: &git2::Repository, name: &str, into: &str| {
+            let mut config = repo.config().unwrap();
+            config.set_str(&format!("remote.{name}.url"), &format!("https://example.invalid/{name}.git")).unwrap();
+            config.set_str(&format!("remote.{name}.fetch"), &format!("+refs/heads/*:refs/remotes/{into}/*")).unwrap();
+        };
+        let leak = |dir: &Path, repo: &git2::Repository| {
+            std::fs::write(dir.join("leak.ts"), format!("{}\n", true_positives().remove(1).2)).unwrap();
+            commit_all(repo, "on the other remote only")
+        };
+        let names = |c: Collected| scan_added(&c, &[]).into_iter().map(|f| f.file).collect::<Vec<_>>();
+        let shell = |dir: &Path, c: &str| shell_files(dir, &shell_plan(c).unwrap()).unwrap();
+
+        let (dir, repo) = repo();
+        let dir = dir.path();
+        let root = repo.head().unwrap().peel_to_commit().unwrap().id();
+        let theirs = leak(dir, &repo);
+        repo.reference("refs/remotes/team/main", root, true, "test").unwrap();
+        repo.reference("refs/remotes/team/alice/main", theirs, true, "test").unwrap();
+        fetched_into(&repo, "team", "team");
+        for c in ["git push team main:new", "git push team main:alice/main"] {
+            assert!(names(shell(dir, c)).is_empty(), "team has it: {c}");
+        }
+        assert!(!shell(dir, "git fetch origin && git merge team/alice/main && git push team main").partial);
+        fetched_into(&repo, "team/alice", "team/alice");
+        for c in ["git push team main:new", "git push team main:alice/main"] {
+            assert_eq!(names(shell(dir, c)), ["leak.ts"], "{c}");
+        }
+        assert!(shell(dir, "git fetch team/alice && git merge team/alice/main && git push team main").partial, "what the fetch brings");
+        // One ref only, the default branch: the branch's own ref still counts.
+        let mut config = repo.config().unwrap();
+        config.set_str("remote.fork.fetch", "+refs/heads/main:refs/remotes/team/main").unwrap();
+        repo.reference("refs/remotes/team/main", theirs, true, "test").unwrap();
+        repo.reference("refs/remotes/team/old", root, true, "test").unwrap();
+        repo.reference_symbolic("refs/remotes/team/HEAD", "refs/remotes/team/main", true, "test").unwrap();
+        assert_eq!(names(shell(dir, "git push team main:old")), ["leak.ts"]);
+
+        let (dir, repo) = super::secret_guard_tests::repo();
+        let dir = dir.path();
+        fetched_into(&repo, "origin", "origin");
+        let theirs = leak(dir, &repo);
+        repo.reference("refs/remotes/origin/main", theirs, true, "test").unwrap();
+        repo.find_branch("main", git2::BranchType::Local).unwrap().set_upstream(Some("origin/main")).unwrap();
+        repo.branch("feat", &repo.find_commit(theirs).unwrap(), false).unwrap();
+        let all = |on: &str| -> Vec<(&str, Vec<String>)> {
+            repo.set_head(&format!("refs/heads/{on}")).unwrap();
+            vec![
+                ("the Push button", names(push_files(dir).unwrap())),
+                ("git push origin HEAD", names(shell(dir, "git push origin HEAD"))),
+                ("git push origin main feat", names(shell(dir, "git push origin main feat"))),
+                ("git push", names(shell(dir, "git push"))),
+                ("gh pr create", names(shell(dir, "gh pr create --base main"))),
+                ("a pull request", names(pr_files(dir, "main").unwrap())),
+                ("a crew's worktree", names(worktree_files(dir, Some("main")).unwrap())),
+            ]
+        };
+        for on in ["main", "feat"] {
+            assert!(all(on).iter().all(|(_, found)| found.is_empty()), "origin has it: {:?}", all(on));
+        }
+        fetched_into(&repo, "fork", "origin");
+        repo.reference_symbolic("refs/remotes/origin/HEAD", "refs/remotes/origin/main", true, "test").unwrap();
+        for fetch in ["+refs/heads/*:refs/remotes/origin/*", "+refs/heads/main:refs/remotes/origin/main"] {
+            repo.config().unwrap().set_str("remote.fork.fetch", fetch).unwrap();
+            for on in ["main", "feat"] {
+                let clean: Vec<&str> = all(on).into_iter().filter(|(_, found)| *found != ["leak.ts"]).map(|(what, _)| what).collect();
+                assert!(clean.is_empty(), "on {on}, {fetch}, left out by {clean:?}");
+            }
+        }
+        fetched_into(&repo, "fork", "origin");
+        repo.reference("refs/remotes/origin/topic", theirs, true, "test").unwrap();
+        assert!(shell(dir, "git fetch fork && git checkout topic && git push origin topic").partial, "what the fetch brings");
+    }
+
     /// A URL, a path or a remote never fetched is taken to hold nothing
     /// (#1887): an upstream on another remote that has the commit doesn't
     /// bound the range.
