@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { FileDiffSection, UnshownFileCard } from "./FileDiffSection";
 import { DiffErrorState, DiffLoadingState, EmptyDiffState, type EmptyDiffContext } from "./EmptyDiffState";
-import { useDiffKeyboard, type FlatHunk } from "./useDiffKeyboard";
+import { focusStops, useDiffKeyboard, type FlatHunk } from "./useDiffKeyboard";
 import type { DiffFile } from "../../lib/diffParser";
 import { fileFingerprints } from "../../lib/binaryChange";
 import { commentAnchor, liveHunkKeys, reanchorDraft, stepPick, type CommentDraft } from "../../lib/reviewComments";
@@ -156,10 +156,7 @@ export function DiffView(props: Props) {
   // _setAnchor is intentionally unused here; G5 will call it when wiring selection.
   void _setAnchor;
 
-  const flat: FlatHunk[] = useMemo(
-    () => files.flatMap((f, fi) => f.hunks.map((_, hi) => ({ fileIdx: fi, hunkIdx: hi }))),
-    [files],
-  );
+  const flat: FlatHunk[] = useMemo(() => focusStops(files), [files]);
   // Keep focus in range when the diff shrinks/grows after an accept/reject refetch,
   // so the focus ring and the next bare a/x act on a real hunk.
   useEffect(() => {
@@ -167,6 +164,8 @@ export function DiffView(props: Props) {
   }, [flat.length]);
   const cur = flat[focused];
   const curFile = cur ? files[cur.fileIdx] : undefined;
+  // The hunk-only keys (a, x, w, m) skip a focused card: it has no hunk.
+  const curHunk = cur && cur.hunkIdx >= 0 ? cur : undefined;
 
   // After a refetch, a viewed file with a hunk it didn't have when marked was
   // changed again: unmark it and open it so the new hunks can't slip past.
@@ -209,14 +208,18 @@ export function DiffView(props: Props) {
     setFocused,
     containerRef,
     actions: {
-      accept: () => !readOnly && !revertOnly && cur && props.onAccept(files[cur.fileIdx].filePath, cur.hunkIdx),
-      reject: () => !readOnly && cur && props.onReject(files[cur.fileIdx].filePath, cur.hunkIdx),
+      accept: () => !readOnly && !revertOnly && curHunk && props.onAccept(files[curHunk.fileIdx].filePath, curHunk.hunkIdx),
+      reject: () => !readOnly && curHunk && props.onReject(files[curHunk.fileIdx].filePath, curHunk.hunkIdx),
       acceptFile: () =>
         !readOnly && !revertOnly && curFile && curFile.hunks.forEach((_, hi) => props.onAccept(curFile.filePath, hi)),
       toggleViewed: () => curFile && toggleViewed(curFile),
-      open: () => cur && props.onOpen(files[cur.fileIdx].filePath, firstChangedLine(files[cur.fileIdx], cur.hunkIdx)),
-      why: () => cur && props.onWhy(files[cur.fileIdx].filePath, cur.hunkIdx),
-      ...(commentWs && { comment: () => cur && startComment(files[cur.fileIdx].filePath, cur.hunkIdx) }),
+      // A focused card opens its file at the top; a deleted one has none to open.
+      open: () =>
+        curHunk
+          ? props.onOpen(files[curHunk.fileIdx].filePath, firstChangedLine(files[curHunk.fileIdx], curHunk.hunkIdx))
+          : curFile && curFile.changeType !== "deleted" && props.onOpen(curFile.filePath, 1),
+      why: () => curHunk && props.onWhy(files[curHunk.fileIdx].filePath, curHunk.hunkIdx),
+      ...(commentWs && { comment: () => curHunk && startComment(files[curHunk.fileIdx].filePath, curHunk.hunkIdx) }),
       toggleCollapse: () => curFile && setCollapsed((m) => ({ ...m, [curFile.filePath]: !m[curFile.filePath] })),
       focusFilter: () => props.onFocusFilter?.(),
       focusCommit: () => props.onFocusCommit?.(),
@@ -260,6 +263,7 @@ export function DiffView(props: Props) {
             readOnly={readOnly}
             revertOnly={revertOnly}
             focusedHunk={cur?.fileIdx === fi ? cur.hunkIdx : -1}
+            cardFocused={cur?.fileIdx === fi && cur.hunkIdx < 0}
             viewed={!!viewed[file.filePath]}
             collapsed={!!collapsed[file.filePath]}
             changedSinceViewed={!!changed[file.filePath] && !viewed[file.filePath]}

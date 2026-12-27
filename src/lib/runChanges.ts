@@ -5,6 +5,7 @@
 import type { FileChange, GitStatus } from "./types";
 import type { DiffStat } from "./modeMeta";
 import { isDiffTruncated } from "./reviewSource";
+import { diffHeaderPath } from "./gitPath";
 
 /** The one-letter status of a changed file — the letters Review's Changes
  *  list shows, so a file reads the same on both sides of the handoff. */
@@ -52,9 +53,8 @@ export function changeStats(diff: string): ChangeStats {
   let inHunk = false;
   for (const line of diff.split("\n")) {
     if (line.startsWith("diff --git ")) {
-      const m = line.match(/^diff --git a\/(.+) b\/(.+)$/);
       cur = null;
-      last = m ? m[2] : null;
+      last = diffHeaderPath(line);
       inHunk = false;
       continue;
     }
