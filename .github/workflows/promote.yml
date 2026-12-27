@@ -799,7 +799,8 @@ jobs:
     # it checks nothing out and gets no secret. The one value it passes is the
     # version, once the stable release is that one. The promotion is done by
     # now: if the posts can't be started, the job stays green, warns, and the
-    # summary says so and how to start them.
+    # summary says so and how to start them. Each request is cut after a minute,
+    # so one that hangs ends the same way and not at the job's limit, as red.
     needs: promote
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -821,12 +822,13 @@ jobs:
               echo "### Release posts NOT started"
               echo
               echo "v$VERSION **is** stable (nothing was undone), but its posts didn't start: $1."
-              echo "Start them by hand: \`gh workflow run social-owned.yml -f version=$VERSION\`"
+              echo "Start them by hand (if they did start, a second run files nothing): \`gh workflow run social-owned.yml -f version=$VERSION\`"
             } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           }
-          stable="$(gh api "repos/$REPO/releases/latest" --jq .tag_name)" || not_started "GitHub didn't say which release is stable"
+          api() { timeout --kill-after=5 60 gh api "$@"; }
+          stable="$(api "repos/$REPO/releases/latest" --jq .tag_name)" || not_started "GitHub didn't say which release is stable"
           [ "$stable" = "v$VERSION" ] || not_started "the latest stable release is another one"
-          gh api -X POST "repos/$REPO/actions/workflows/social-owned.yml/dispatches" \
-            -f ref=main -f "inputs[version]=$VERSION" >/dev/null || not_started "GitHub refused the request (see this job's log)"
+          api -X POST "repos/$REPO/actions/workflows/social-owned.yml/dispatches" \
+            -f ref=main -f "inputs[version]=$VERSION" >/dev/null || not_started "GitHub refused the request or didn't answer (see this job's log)"
           echo "Release posts: started for **v$VERSION** (\`social-owned.yml\`)." >> "$GITHUB_STEP_SUMMARY"

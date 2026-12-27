@@ -1238,18 +1238,21 @@ test("promote release-posts: once the release is stable, a job of its own starts
   assert.doesNotMatch(ok.out, /::warning/);
   // Whatever fails here, the promotion stands: green, a warning, and the summary with the way out.
   for (const [name, gh, calls, why] of [
-    ["the dispatch is refused", `${STABLE("v0.4.153")}\ncase "$*" in *dispatches*) echo "gh: Resource not accessible by integration (HTTP 403)" >&2; exit 1 ;; esac`, 2, /GitHub refused the request/],
+    ["the dispatch is refused", `${STABLE("v0.4.153")}\ncase "$*" in *dispatches*) echo "gh: Resource not accessible by integration (HTTP 403)" >&2; exit 1 ;; esac`, 2, /GitHub refused the request or didn't answer/],
+    ["the dispatch hangs", `${STABLE("v0.4.153")}\ncase "$*" in *dispatches*) /bin/sleep 40 ;; esac`, 2, /GitHub refused the request or didn't answer/],
+    ["the stable release's answer hangs", "/bin/sleep 40", 1, /didn't say which release is stable/],
     ["the stable release can't be read", "echo 'gh: HTTP 502' >&2; exit 1", 1, /didn't say which release is stable/],
     ["another release is the stable one", STABLE("v0.4.154"), 1, /the latest stable release is another one/],
     ["an empty answer", "", 1, /the latest stable release is another one/],
   ]) {
-    const r = await ownedStep(step, { VERSION: "0.4.153" }, { gh });
+    const from = Date.now(), r = await ownedStep(step.replace("--kill-after=5 60 ", "--kill-after=5 1 "), { VERSION: "0.4.153" }, { gh });
     assert.equal(r.code, 0, `${name}: ${r.out}`);
+    assert.ok(Date.now() - from < 30_000, `${name}: a request that hangs is cut`);
     assert.equal(r.calls.length, calls, name);
     assert.match(r.out, /^::warning title=Release posts::not started for v0\.4\.153: /m, name);
     assert.match(r.summary, /^### Release posts NOT started\n\nv0\.4\.153 \*\*is\*\* stable \(nothing was undone\), but its posts didn't start: /, name);
     assert.match(r.summary, why, name);
-    assert.match(r.summary, /`gh workflow run social-owned\.yml -f version=0\.4\.153`/, name);
+    assert.match(r.summary, /files nothing\): `gh workflow run social-owned\.yml -f version=0\.4\.153`\n/, name);
     assert.doesNotMatch(r.summary, /started for \*\*/, name);
   }
   for (const VERSION of ["", "0.4", "0.4.153\n::error::x", "0.4.153 -f ref=other", "$(id)"]) {
@@ -1259,7 +1262,10 @@ test("promote release-posts: once the release is stable, a job of its own starts
 
   // The least it can hold: after `promote`, no environment, no secret, no checkout, and the only `actions: write` of the file.
   const j = live(job);
-  assert.match(j, /\n    needs: promote\n    runs-on: ubuntu-24\.04\n/, "only a promotion that succeeded, whatever the other jobs do");
+  assert.match(j, /\n    needs: promote\n    runs-on: ubuntu-24\.04\n    timeout-minutes: 5\n/, "only a promotion that succeeded, whatever the other jobs do");
+  // Its two requests, cut after a minute each, end well before the job's limit would make the run red.
+  assert.match(step, /\napi\(\) \{ timeout --kill-after=5 60 gh api "\$@"; \}\n/);
+  assert.equal((step.match(/\bgh api\b/g) ?? []).length, 1, "no request without that limit");
   assert.doesNotMatch(j, /environment:|secrets\.|uses:|\n    if:/);
   assert.match(j, /\n    permissions:\n      actions: write [^\n]*\n      contents: read [^\n]*\n    env:\n/);
   assert.equal((live(wf).match(/actions: write/g) ?? []).length, 1);
@@ -1271,6 +1277,9 @@ test("social-owned: a promotion's version means its release, checked against the
   const wf = live(await ownedJob());
   assert.match(wf, /\non:\n  schedule:\n(?:    - cron: "[^"]+"\n)+  workflow_dispatch:\n/, "the promotion's own dispatch is the only way in after one: no event says it ended");
   assert.doesNotMatch(wf, /workflow_run/);
+  assert.match(wf, /\nconcurrency:\n  group: social-owned\n  cancel-in-progress: false\n/, "one run at a time, whatever started it: the second sees what the first filed");
+  assert.match(await ownedJob("record"), /\n  record:\n    if: github\.ref == 'refs\/heads\/main'\n/, "only main's code");
+  assert.match(await ownedJob("owned"), /\n    if: \$\{\{ !cancelled\(\) && github\.ref == 'refs\/heads\/main' && /);
   assert.match(wf, /\n      version:\n        description: [^\n]+\n        type: string\n        required: false\n/);
   for (const m of wf.matchAll(/\n(\s+)run: (?:\||[^\n]*)\n((?:\1  [^\n]*\n|[ \t]*\n)*)/g)) assert.doesNotMatch(m[0], /inputs\./, "an input reaches a script only through env:");
 

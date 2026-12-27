@@ -904,11 +904,17 @@ backup schedule at 11:10 skips a week already filed), and once after each promot
 `release-posts` job, the only one there with `actions: write`, dispatches this workflow with the
 version, once `releases/latest` is that version. No event would do it: a promotion that the digest
 starts runs on `GITHUB_TOKEN`, and GitHub emits neither `release` nor `workflow_run` for what that
-token does; a dispatch is the exception. If the dispatch fails, the promotion stands and its run
-stays green, with a warning and, in the summary, the command that starts the posts:
-`gh workflow run social-owned.yml -f version=X.Y.Z`. A run with a `version` checks again that it is
-the latest stable release, and files nothing if that release already has its posts, so a second
-start is harmless.
+token does; a dispatch is the exception. If the dispatch fails, or GitHub doesn't answer within a
+minute, the promotion stands and its run stays green, with a warning and, in the summary, the
+command that starts the posts: `gh workflow run social-owned.yml -f version=X.Y.Z`. A run with a
+`version` checks again that it is the latest stable release, and files nothing if that release
+already has its posts, so a second start is harmless. Two cases need a start by hand with
+`-f kind=release` and no `version`:
+- The issue was filed but Buffer failed: that run writes new posts, adds them to the same issue and
+  saves their drafts.
+- The release's run was waiting behind another one when a third arrived: runs go one at a time, and
+  GitHub keeps only the newest waiting one, so the release's is dropped (it shows as cancelled).
+
 **Run workflow** takes `mode` (`agent`; `seed` to file the hand-written first batch
 [`owned-seed.json`](../scripts/routines/owned-seed.json) with no agent; or `clips` to record
 every clip of the catalog as a workflow artifact, filing nothing) and `kind`. A run you start
