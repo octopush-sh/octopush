@@ -10,8 +10,9 @@
 //!   [`EACH`] a path and [`TOTAL`] a folder. A thread that isn't answered is
 //!   left behind;
 //! - the place where the disk went quiet isn't asked about again while a thread
-//!   still waits there, nor for [`AGAIN`] after it answered, so a volume that
-//!   is gone holds one thread, not one more each time;
+//!   still waits there, nor for [`AGAIN`] after it answered. A volume that is
+//!   gone whole holds one thread; one that answers while the folders under it
+//!   hang holds one for each of them. Neither holds one more each time;
 //! - what the disk hasn't said is compared by name, letter case ignored.
 //!
 //! Whoever asks still waits up to [`TOTAL`], so never from the main thread.
