@@ -10948,13 +10948,17 @@ pub async fn codex_trust_note(workspace_path: String) -> AppResult<Option<CodexT
 }
 
 /// Direct launcher, for a crew with a Codex stage: the amber line naming the
-/// service tier the user's Codex config sets and the file it comes from,
-/// which leaves those stages unpriced (#1938). Reads Codex's config only;
-/// `None` on the standard tier or with no config.
+/// service tier Codex's config layers set (a trusted `workspace_path`'s
+/// `.codex/config.toml` included) and the file it comes from, which leaves
+/// those stages unpriced (#1938). Reads Codex's config only; `None` on the
+/// standard tier or with no config.
 #[tauri::command]
-pub async fn codex_service_tier_note() -> AppResult<Option<String>> {
-    tokio::task::spawn_blocking(|| crate::codex_service_tier::tier_note(&crate::codex_service_tier::user_codex_service_tier()))
-        .await
+pub async fn codex_service_tier_note(workspace_path: Option<String>) -> AppResult<Option<String>> {
+    tokio::task::spawn_blocking(move || {
+        let ws = workspace_path.filter(|p| !p.is_empty()).map(std::path::PathBuf::from);
+        crate::codex_service_tier::tier_note(&crate::codex_service_tier::user_codex_service_tier(ws.as_deref()))
+    })
+    .await
         .map_err(|e| AppError::Other(format!("codex service tier task failed: {e}")))
 }
 

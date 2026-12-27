@@ -914,8 +914,8 @@ pub fn is_standard_speed(speed: Option<&str>) -> bool {
 
 // ─── Codex service tier ───────────────────────────────────────────────
 //
-// A Codex stage follows the user's `service_tier` in ~/.codex/config.toml
-// (https://learn.chatgpt.com/docs/config-file/config-reference.md: "fast"
+// A Codex stage follows the `service_tier` its Codex config layers set
+// (`codex_service_tier`; https://learn.chatgpt.com/docs/config-file/config-reference.md: "fast"
 // maps to the request value "priority"), which Octopush doesn't pin. The
 // stage is priced on its tier only when this table has a row for the model
 // at that tier ([`prices_at_speed`]: `fast` scales by

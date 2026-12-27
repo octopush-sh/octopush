@@ -11,6 +11,7 @@ steps:
   - target: direct-stage-service-tier
     caption: A Codex stage that ran on that tier says so, and its cost reads unpriced, never the standard rate.
 ---
-When your `~/.codex/config.toml` sets a `service_tier` such as `fast`, Codex stages run on it.
-Octopush can't price that tier yet, so those stages now read **unpriced** and stay out of savings,
-instead of being billed at standard rates. The Direct launcher names the tier and its file.
+When your Codex config sets a `service_tier` such as `fast` (in `~/.codex/config.toml`, a managed
+or system config, or a trusted repo's `.codex/config.toml`), Codex stages run on it. Octopush can't
+price that tier yet, so those stages now read **unpriced** and stay out of savings, instead of being
+billed at standard rates. The Direct launcher names the tier and the file it comes from.

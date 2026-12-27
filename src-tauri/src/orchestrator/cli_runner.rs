@@ -6228,8 +6228,9 @@ impl CliRunner {
     /// conversation ([`ResumeWatch`]) is stopped and runs fresh ONCE the same
     /// way, with its full input and any feedback; the attempt journals why.
     ///
-    /// A Codex stage is then priced on the service tier the user's Codex
-    /// config sets (#1938, [`apply_service_tier`]), journaled once.
+    /// A Codex stage is then priced on the service tier the Codex config
+    /// layers set for its worktree (#1938, [`apply_service_tier`]), journaled
+    /// once.
     async fn run_stage(
         &self,
         stage: &StageSpec,
@@ -6239,7 +6240,8 @@ impl CliRunner {
         if dialect_for_model(&stage.agent_model) != CliDialect::Codex {
             return self.run_stage_attempts(stage, input, ctx).await;
         }
-        let tier = tokio::task::spawn_blocking(crate::codex_service_tier::user_codex_service_tier)
+        let ws = ctx.workspace_path.clone();
+        let tier = tokio::task::spawn_blocking(move || crate::codex_service_tier::user_codex_service_tier(Some(ws.as_path())))
             .await
             .unwrap_or(crate::codex_service_tier::CodexServiceTier::Standard);
         if let Some(note) = crate::codex_service_tier::tier_note(&tier) {

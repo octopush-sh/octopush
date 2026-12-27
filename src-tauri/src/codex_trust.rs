@@ -140,26 +140,51 @@ pub(crate) fn codex_home() -> Option<PathBuf> {
     var("HOME").map(PathBuf::from).or_else(dirs::home_dir).map(|h| h.join(".codex"))
 }
 
-/// The config files read for `[projects]`, lowest precedence first:
-/// `/etc/codex/config.toml`, `<codex_home>/config.toml` (required: `None`
-/// without it), `<codex_home>/managed_config.toml`, then
-/// `/etc/codex/managed_config.toml`. Each optional file counts only when it
-/// exists; any that exists but can't be read gives `None`. macOS MDM and
-/// cloud config are not read.
-fn config_texts(codex_home: &Path) -> Option<Vec<String>> {
-    let user = std::fs::read_to_string(codex_home.join("config.toml")).ok()?;
-    let mut texts = Vec::new();
-    let optional = |p: PathBuf, texts: &mut Vec<String>| -> Option<()> {
-        if p.exists() {
-            texts.push(std::fs::read_to_string(&p).ok()?);
+/// A Codex config file that exists: its path and its text, `None` when it
+/// can't be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigLayer {
+    pub file: PathBuf,
+    pub text: Option<String>,
+}
+
+impl ConfigLayer {
+    /// `file` as a layer: `None` when it doesn't exist.
+    pub fn read(file: PathBuf) -> Option<Self> {
+        match std::fs::read_to_string(&file) {
+            Ok(text) => Some(Self { file, text: Some(text) }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => Some(Self { file, text: None }),
         }
-        Some(())
-    };
-    optional(PathBuf::from("/etc/codex/config.toml"), &mut texts)?;
-    texts.push(user);
-    optional(codex_home.join("managed_config.toml"), &mut texts)?;
-    optional(PathBuf::from("/etc/codex/managed_config.toml"), &mut texts)?;
-    Some(texts)
+    }
+}
+
+/// The layers below a project's: `/etc/codex/config.toml`, then
+/// `<codex_home>/config.toml`, those that exist.
+pub fn user_layers(codex_home: &Path) -> Vec<ConfigLayer> {
+    [PathBuf::from("/etc/codex/config.toml"), codex_home.join("config.toml")].into_iter().filter_map(ConfigLayer::read).collect()
+}
+
+/// The managed layers, above every other: `<codex_home>/managed_config.toml`,
+/// then `/etc/codex/managed_config.toml`, those that exist. macOS MDM and
+/// cloud config are not read.
+pub fn managed_layers(codex_home: &Path) -> Vec<ConfigLayer> {
+    [codex_home.join("managed_config.toml"), PathBuf::from("/etc/codex/managed_config.toml")]
+        .into_iter()
+        .filter_map(ConfigLayer::read)
+        .collect()
+}
+
+/// The config files read for `[projects]`, lowest precedence first:
+/// [`user_layers`] then [`managed_layers`]. `None` without
+/// `<codex_home>/config.toml` or when any that exists can't be read.
+fn config_texts(codex_home: &Path) -> Option<Vec<String>> {
+    let user = codex_home.join("config.toml");
+    let layers: Vec<ConfigLayer> = user_layers(codex_home).into_iter().chain(managed_layers(codex_home)).collect();
+    if !layers.iter().any(|l| l.file == user) {
+        return None;
+    }
+    layers.into_iter().map(|l| l.text).collect()
 }
 
 /// The project's trust in `codex_home`'s config for a stage running in
@@ -179,14 +204,27 @@ pub fn trust_in(codex_home: &Path, worktree: &Path) -> CodexTrust {
 /// has its own `.git` file, so the main checkout's `.codex/` is never looked
 /// at.
 pub fn has_codex_dir(cwd: &Path) -> bool {
+    project_dirs(cwd).iter().any(|d| d.join(".codex").is_dir())
+}
+
+/// The dirs Codex looks for `.codex/` in, cwd first: the cwd up to its
+/// project root ([`has_codex_dir`]).
+fn project_dirs(cwd: &Path) -> Vec<&Path> {
     let mut checked = Vec::new();
     for dir in cwd.ancestors() {
         checked.push(dir);
         if dir.join(".git").exists() {
-            return checked.iter().any(|d| d.join(".codex").is_dir());
+            return checked;
         }
     }
-    cwd.join(".codex").is_dir()
+    vec![cwd]
+}
+
+/// The project's `.codex/config.toml` layers for a stage whose cwd is `cwd`,
+/// lowest precedence first (the project root's, then down to the cwd's),
+/// those that exist. Codex loads them only for a trusted project.
+pub fn project_layers(cwd: &Path) -> Vec<ConfigLayer> {
+    project_dirs(cwd).into_iter().rev().filter_map(|d| ConfigLayer::read(d.join(".codex/config.toml"))).collect()
 }
 
 /// The note when Codex will find a `.codex/` dir in `worktree` and skip it

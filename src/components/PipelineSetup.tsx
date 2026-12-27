@@ -370,18 +370,19 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
       .catch(() => {});
     return () => { alive = false; };
   }, [usesCodex, workspacePath]);
-  // A Codex service tier the user's config sets and Octopush can't price
-  // (#1938): those stages read unpriced, never at the standard rate.
+  // A Codex service tier Codex's config layers set (the repo's own when it's
+  // trusted) and Octopush can't price (#1938): those stages read unpriced,
+  // never at the standard rate.
   const [codexTierLine, setCodexTierLine] = useState<string | null>(null);
   useEffect(() => {
     setCodexTierLine(null);
     if (!usesCodex) return;
     let alive = true;
-    ipc.codexServiceTierNote()
+    ipc.codexServiceTierNote(workspacePath || null)
       .then((n) => { if (alive) setCodexTierLine(n); })
       .catch(() => {});
     return () => { alive = false; };
-  }, [usesCodex]);
+  }, [usesCodex, workspacePath]);
   // What the repo's own committed Claude Code config (hooks, status line,
   // .mcp.json servers) runs in a Claude Code stage. Read-only, calm.
   const [repoHooks, setRepoHooks] = useState<RepoHooksNotice | null>(null);

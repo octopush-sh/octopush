@@ -2783,10 +2783,11 @@ export const ipc = {
   /** The launcher's untrusted-Codex-project line for `workspacePath`, or null. Reads Codex's config only. */
   codexTrustNote: (workspacePath: string) =>
     invoke<CodexTrustNote | null>("codex_trust_note", { workspacePath }),
-  /** The launcher's amber line naming the service tier the user's Codex config sets and its file,
-   *  which leaves Codex stages unpriced (#1938); null on the standard tier. Reads Codex's config only. */
-  codexServiceTierNote: () =>
-    invoke<string | null>("codex_service_tier_note"),
+  /** The launcher's amber line naming the service tier Codex's config layers set (a trusted
+   *  `workspacePath`'s `.codex/config.toml` included) and its file, which leaves Codex stages
+   *  unpriced (#1938); null on the standard tier. Reads Codex's config only. */
+  codexServiceTierNote: (workspacePath: string | null) =>
+    invoke<string | null>("codex_service_tier_note", { workspacePath }),
   /** The hooks, MCP servers and skill shell commands the repo's own Claude Code config runs in this workspace, or null. Read-only. */
   repoHooksNotice: (workspacePath: string, workspaceId: string) =>
     invoke<RepoHooksNotice | null>("repo_hooks_notice", { workspacePath, workspaceId }),

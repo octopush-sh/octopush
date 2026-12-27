@@ -828,6 +828,8 @@ describe("PipelineSetup Claude Code version preflight", () => {
     const onBegin = vi.fn();
     render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={onBegin} executingRun={false} onEditPipeline={vi.fn()} />);
     const line = await screen.findByTestId("launcher-codex-tier");
+    // The workspace's own .codex/config.toml counts when the project is trusted.
+    expect(codexTierMock).toHaveBeenCalledWith("/tmp/w1");
     expect(line).toHaveTextContent("`fast` service tier");
     expect(line).toHaveTextContent("~/.codex/config.toml");
     fireEvent.click(screen.getByRole("button", { name: /Begin the run/i }));
