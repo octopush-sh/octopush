@@ -13,7 +13,8 @@
 # After the promotion, `homebrew-tap` publishes the Homebrew cask
 # (docs/DISTRIBUTION.md), then `web-gate` and `web-version` open the website's
 # version PR, with its crew pricing regenerated and its consistency gate run
-# against the promoted tag. None of them can undo the promotion.
+# against the promoted tag; `release-posts` starts social-owned.yml for the
+# version (docs/ROUTINES.md "Owned posts"). None of them can undo the promotion.
 #
 # OWNER-ONLY, ENFORCED: the job runs in the `stable` environment, which must
 # require the owner's approval (repo → Settings → Environments → stable →
@@ -785,3 +786,47 @@ jobs:
             echo "v$VERSION **is** stable (the promote job succeeded and nothing was undone), but octopush-sh/homebrew-tap still has the previous cask."
             echo "See the failed step above, then re-run this job (\`homebrew-tap\`) — it is safe to repeat."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  release-posts:
+    # Start social-owned.yml, which writes the posts about this release (#1930).
+    # From here because it can't hear of the promotion by itself: a digest's
+    # `promote <version>` starts this workflow with GITHUB_TOKEN, and GitHub
+    # emits no `release` or workflow_run event for that. A workflow_dispatch is
+    # the exception: it starts a run whichever token asks.
+    #
+    # It needs only `promote`, so the posts don't wait for the tap's macOS
+    # runner or the website. It is the one job here that can start a workflow;
+    # it checks nothing out and gets no secret. The one value it passes is the
+    # version, once the stable release is that one. The promotion is done by
+    # now: if the posts can't be started, the job stays green, warns, and the
+    # summary says so and how to start them.
+    needs: promote
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write   # the dispatch
+      contents: read   # which release is stable
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      VERSION: ${{ github.event.inputs.version }}
+    steps:
+      - name: Start the release posts
+        run: |
+          set -uo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::bad version"; exit 1; }
+          not_started() {
+            echo "::warning title=Release posts::not started for v$VERSION: $1"
+            {
+              echo "### Release posts NOT started"
+              echo
+              echo "v$VERSION **is** stable (nothing was undone), but its posts didn't start: $1."
+              echo "Start them by hand: \`gh workflow run social-owned.yml -f version=$VERSION\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          }
+          stable="$(gh api "repos/$REPO/releases/latest" --jq .tag_name)" || not_started "GitHub didn't say which release is stable"
+          [ "$stable" = "v$VERSION" ] || not_started "the latest stable release is another one"
+          gh api -X POST "repos/$REPO/actions/workflows/social-owned.yml/dispatches" \
+            -f ref=main -f "inputs[version]=$VERSION" >/dev/null || not_started "GitHub refused the request (see this job's log)"
+          echo "Release posts: started for **v$VERSION** (\`social-owned.yml\`)." >> "$GITHUB_STEP_SUMMARY"

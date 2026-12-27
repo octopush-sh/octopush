@@ -105,7 +105,14 @@ shows. Without it, the notes fall back to the generic `Octopush <version>` text.
     in the job summary.
   An older `release/v*` PR still open is closed as superseded. The PM merges it
   (VISION.md §8), or the owner does with `merge web#N`; until then the website's
-  consistency gate fails for web builds. None of these jobs can undo the promotion.
+  consistency gate fails for web builds.
+
+  `release-posts` starts `social-owned.yml` for the version just promoted
+  ([`ROUTINES.md`](ROUTINES.md#owned-posts)). It waits only for the promotion, not
+  for the jobs above. If it can't start the posts, it stays green and the run's
+  summary says so, with the command to start them by hand.
+
+  None of these jobs can undo the promotion.
   If only `homebrew-tap`, `web-gate` or `web-version` failed, use **Re-run failed jobs**:
   re-running all jobs stops at promote's "not a prerelease" check, because the version
   is already stable. Re-running a failed `homebrew-tap` re-runs the two website jobs
