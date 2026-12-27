@@ -16,7 +16,8 @@
 #
 # --claude also asks Claude Code which git its own shell finds. It runs the
 # `claude` on PATH with that home, against a stand-in for the API that this
-# script starts on the loopback: no account, no cost.
+# script starts on the loopback: no account, no cost. When it looks for a
+# sign-in in the keychain (`security`), a stand-in answers that there is none.
 #
 # On Linux the lines that need macOS are skipped.
 set -u
@@ -322,7 +323,7 @@ if [ -n "$mac" ]; then
   perl -MIO::Socket::UNIX -e '
     my $s = IO::Socket::UNIX->new(Local => shift, Listen => 5) or die;
     while (my $c = $s->accept) { my $line = <$c>; print $c "allow\n"; close $c }' "$sock" 2>/dev/null &
-  servers="$servers $!"
+  servers="$servers $!"; disown
   for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S "$sock" ] && break; sleep 0.2; done
   asks='use IO::Socket::UNIX; my $c = IO::Socket::UNIX->new(Peer => shift) or do { print "$!"; exit 1 }; print $c "push\n"; print scalar <$c>'
 
@@ -405,12 +406,13 @@ while (my $c = $s->accept) {
 }
 EOF
   perl "$T/api.pl" "$T/port" "command -v git > $T/found" 2>/dev/null &
-  servers="$servers $!"
+  servers="$servers $!"; disown
   for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$T/port" ] && break; sleep 0.2; done
   version=$(limited 60 claude --version 2>/dev/null | awk '{print $1}')
   shell=/bin/bash; [ -x /bin/zsh ] && shell=/bin/zsh
   printf '#!/bin/sh\nexec "%s" "$@"\n' "$SPIKE_GIT" > "$T/other/git"; chmod 755 "$T/other/git"
   printf 'unalias git 2>/dev/null\nunset -f git 2>/dev/null\nexport PATH="%s:$PATH"\n' "$T/bin" > "$T/env.sh"
+  printf '#!/bin/sh\necho asked >> "%s"\nexit 44\n' "$T/keychain" > "$T/bin/security"; chmod 755 "$T/bin/security"
   mkdir -p "$T/project"
 
   # asked <home> [<variable>…]: which git that shell finds.
@@ -438,6 +440,7 @@ EOF
   row "The same, with startup files that put another folder first on PATH" "$(asked "$T/home-path")" "$version" "$file"
   row "With startup files that make \`git\` an alias" "$(asked "$T/home-alias")" "$version" "$file"
   row "The same alias, and \`CLAUDE_ENV_FILE\` naming a file of ours" "$(asked "$T/home-alias" CLAUDE_ENV_FILE="$T/env.sh")" "$version" "$file"
+  say "It asked for the keychain $(grep -c . "$T/keychain" 2>/dev/null || true) times, and was told it is empty."
 fi
 
 echo
