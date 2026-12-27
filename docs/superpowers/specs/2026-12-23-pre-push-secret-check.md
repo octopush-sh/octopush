@@ -386,8 +386,9 @@ a home of its own, so nobody has to be signed in.
 | `git` in Claude Code 2.1.358's own shell | Ours. It keeps the PATH it was started with, also when startup files put another folder first. **Not** when they make `git` an alias | An alias is what slice 7 must handle |
 | The same alias, and `CLAUDE_ENV_FILE` naming a file that drops it | Ours | Slice 7 sets that file |
 
-Not covered: the sandbox profiles were written as the app writes them, but aren't the app's own (slice
-7's tests use those); startup files other than a PATH and an alias; an older macOS.
+Not covered: it was one clean GitHub runner, with zsh as Claude Code's shell, not a Mac someone works
+on; the sandbox profiles were written as the app writes them, but aren't the app's own (slice 7's
+tests use those); startup files other than a PATH and an alias; bash or fish; an older macOS.
 
 **1. From git's lines to a scan.** `push_check/given.rs`, `secret_scan::given_files`. No surface.
 *Real git:* new, forced, deleted, `--all`, `--tags`, `--mirror`; tags on anything; 6.2's two rules and
