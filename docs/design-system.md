@@ -506,26 +506,24 @@ The one way to point at a piece of the real UI (What's new → **Show me**, and 
 
 ### Mode choice (2026-11-30, #1341)
 
-A few ways to do **one** thing, exactly one chosen: how the Welcome desk begins (a crew on its own · step by step · think it through). Source: `src/components/genesis/ModeChoice.tsx`.
+A few ways to do **one** thing, exactly one chosen: how the Welcome desk begins (a crew on its own · step by step · think it through). Source: `src/components/genesis/ModeChoice.tsx`. It wears the segmented control's tray and segments (`SEGMENT_TRAY`, `segmentClass`), so the desk keeps one serif headline: the brief (#1925).
 
 ```tsx
 <div role="radiogroup" aria-label="How to begin"
-     className="mx-auto flex w-max max-w-full gap-1 rounded-[10px] border border-octo-border-strong bg-octo-panel-2 p-[3px]">
-  <button role="radio" aria-checked title="…"
-          className="inline-flex items-center gap-1.5 rounded-md border border-octo-hairline bg-octo-panel
-                     px-3 py-1 font-serif text-[14px] text-octo-ivory shadow-[var(--lift-soft)]">
+     className={`${SEGMENT_TRAY} mx-auto flex w-max max-w-full flex-wrap justify-center`}>
+  <button role="radio" aria-checked title="…" className={segmentClass({ chosen: true })}>
     <Users size={13} aria-hidden className="text-octo-brass" /> A crew, on its own
   </button>
   <button role="radio" aria-checked={false} tabIndex={-1} title="…"
-          className="… border-transparent text-octo-mute hover:text-octo-ivory">
+          className={`${segmentClass({ chosen: false })} aria-disabled:cursor-default aria-disabled:opacity-60 aria-disabled:hover:text-octo-mute`}>
     <Footprints size={13} aria-hidden /> Step by step
   </button>
 </div>
 ```
 
 - **A radiogroup, not navigation tabs.** It changes how one action behaves (its helper line, the prompt's placeholder, the CTA's phrase), never which surface is shown. Don't use it to switch views: that is the ModeSwitcher's job, and tabs stay retired.
-- **Serif phrases, 6px radius.** Each choice is an upright-serif phrase with voice in a 6px-radius segment, inside a 10px tray on `panel-2`. Never a pill, never uppercase mono. The tray is a control's boundary, so its border is `border-octo-border-strong` (3:1, WCAG 1.4.11), not the decorative hairline; `themePalette.drift.test.ts` holds every radiogroup to that.
-- **One brass detail.** The chosen segment takes the `panel` ground, ivory ink, a hairline and `--lift-soft`; its icon turns brass. Everything else is mute, ivory on hover. No brass border, no brass fill.
+- **Sans segments, 6px radius.** Each choice is a phrase with voice in sans 12.5/500 (`segmentClass`), in a 6px-radius segment inside the segmented control's tray on `panel-2`. Never serif (the brief is the desk's headline, #1925), never a pill, never uppercase mono. The tray is a control's boundary, so its border is `border-octo-border-strong` (3:1, WCAG 1.4.11), not the decorative hairline; `themePalette.drift.test.ts` holds every radiogroup to that.
+- **One brass detail.** The chosen segment takes the `panel` ground, ivory ink, the soft hairline and `--lift-soft`; its icon turns brass. Everything else is mute, ivory on hover. No brass border, no brass fill.
 - **Every choice has a `lucide-react` icon, a `title` and an `aria-label`.**
 - **Honest about what can't be chosen.** A choice this Mac or this connection can't do stays in place, mute at 60%, `aria-disabled`, with the reason as its `title`; the helper line under the group says why in words and offers the way out. Never hide it.
 - **Keyboard:** one tab stop (the chosen one); the arrow keys move and choose, wrap, and skip a choice that is off.

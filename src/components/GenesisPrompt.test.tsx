@@ -10,6 +10,7 @@ import { HINT_CLI, HINT_CONNECT, HINT_GATES, HINT_OWN, HINT_TALK, TALK_NEEDS_API
 import { composite, contrastRatio, hexToRgb } from "../lib/contrast";
 import { PROVENANCE_LINE, STEP_BY_STEP_TITLE, USE_THAT_KEY_TITLE } from "../lib/connections";
 import type { ConnectionCandidate, ConnectionId, Connections } from "../lib/ipc";
+import { SEGMENT_TRAY } from "./controls/SegmentedControl";
 // `?raw`, as in lib/themePalette.drift.test.ts: the real palettes, not a copy.
 import themeRs from "../../src-tauri/src/theme.rs?raw";
 
@@ -670,12 +671,15 @@ describe("GenesisPrompt desk (#1341)", () => {
     expect(container.querySelector('[data-tour="genesis-modes"]')).toBe(group);
     const radios = within(group).getAllByRole("radio");
     expect(radios.map((r) => r.textContent)).toEqual(["A crew, on its own", "Step by step", "Think it through"]);
+    // The segmented control's tray, so the brief stays the desk's one serif headline (#1925).
+    for (const c of SEGMENT_TRAY.split(/\s+/)) expect(group).toHaveClass(c);
     // Each carries an icon; only the chosen one's is brass. One tab stop.
     for (const r of radios) {
       expect(r.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
       expect(r).toHaveAttribute("title");
-      expect(r).toHaveClass("rounded-md");
-      expect(r.className).not.toMatch(/rounded-full|underline/);
+      // A segment: sans 12.5/500, 6px radius, never serif.
+      expect(r).toHaveClass("rounded-control", "font-sans", "font-medium", "text-[12.5px]");
+      expect(r.className).not.toMatch(/font-serif|rounded-full|underline/);
     }
     expect(radios.map((r) => r.getAttribute("aria-checked"))).toEqual(["true", "false", "false"]);
     expect(radios.map((r) => r.getAttribute("tabindex"))).toEqual(["0", "-1", "-1"]);
@@ -753,6 +757,8 @@ describe("GenesisPrompt desk (#1341)", () => {
     expect(own).toHaveAttribute("aria-disabled", "true");
     expect(own).toHaveAttribute("title", STEP_BY_STEP_TITLE);
     expect(own).toHaveAttribute("tabindex", "-1");
+    // Mute at 60%, and hover keeps it mute.
+    expect(own).toHaveClass("aria-disabled:opacity-60", "aria-disabled:hover:text-octo-mute");
     expect(gates).toHaveAttribute("aria-checked", "true");
     fireEvent.click(own);
     expect(own).toHaveAttribute("aria-checked", "false");
