@@ -274,6 +274,7 @@ Current anchors:
 | `pr-composer-draft-note` | PR composer, once a draft answered: the note under the form ("Drafted by claude-sonnet-5-5 · $0.02") | `PrComposer.tsx` |
 | `settings-nav-<tab>` | Settings nav item, for `general` `projects` `editor` `models` `routines` `appearance` `usage` `shortcuts` `privacy` `integrations` `account` `about` | `Settings.tsx` |
 | `settings-editor-font-size` | Settings › Editor: the Font size row (its title, help and stepper) | `settings/EditorPane.tsx` |
+| `settings-editor-command` | Settings › Editor: the Editor command row (its field, and the "Detected: …" editors in its help) | `settings/EditorPane.tsx` |
 | `settings-shortcuts-modes` | Settings › Shortcuts, Navigation: the first mode row ("Run mode" `⌘⇧1`) | `settings/ShortcutsPane.tsx` |
 | `settings-models-add-provider` · `settings-models-add-model` | Settings › Models: "Connect another provider" under the provider list · "Bring in another model" in the selected provider's Models header | `settings/ModelsPane.tsx` |
 | `settings-models-tier` | Settings › Models › Model tiers: the Fast tier's model selector (`Cpu`, the model's name or "Choose a model", a chevron) | `settings/ModelTiersSection.tsx` |

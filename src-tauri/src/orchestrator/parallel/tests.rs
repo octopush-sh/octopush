@@ -848,7 +848,7 @@ fn sent_back(first: &str, starts: &[(&str, &str)], beside: bool) -> (usize, Vec<
         db.reset_run_stage(&a.id, None, Some("fix it")).unwrap();
         db.set_stage_co_writers(&a.id, &[]).unwrap();
         db.set_run_stage_status(&a.id, "running").unwrap();
-        db.append_stage_log_resumed(&c.run, &a.id).unwrap();
+        db.append_stage_log_resumed(&c.run, &a.id, None).unwrap();
         if !file.is_empty() {
             let at = chrono::Utc::now().timestamp_millis() + 1;
             let edit = serde_json::json!({ "kind": "tool", "tool": "edit_file", "hint": file, "files": [file], "at": at });
@@ -1014,4 +1014,33 @@ fn a_crew_says_which_branches_take_turns_and_what_to_turn_on() {
          If they won't touch the same ones, turn on Side by side for {label} (stage 5)."
     );
     assert_eq!(said(&[root(), marked(a), marked(b), review(1), review(2)]), [(vec![4], true, reviews)]);
+}
+
+/// An API review that may only read files, with the MCP servers named.
+fn api_reader(servers: &[&str]) -> StageDraft {
+    StageDraft {
+        substrate: "api".into(),
+        tools: Some(vec!["read_file".into(), "list_files".into()]),
+        mcp_servers: servers.iter().map(|s| s.to_string()).collect(),
+        ..stage("r", "code_review", &[0])
+    }
+}
+
+#[test]
+fn an_api_reader_with_mcp_servers_takes_the_writers_turn() {
+    // #1956: an MCP tool may write files, so the stage counts as a writer
+    // until its servers' tools are known to be marked read-only.
+    let c = crew(vec![api_reader(&["tracker"])], &[]);
+    let stages = c.stages();
+    let db = c.db.lock();
+    let (root, a) = (stage("root", "implement", &[]), stage("a", "implement", &[0]));
+    assert!(turns(&db, &[root.clone(), a.clone(), api_reader(&[])]).is_empty(), "with no server it only reads");
+    let waits: Vec<Vec<i64>> = turns(&db, &[root, a, api_reader(&["tracker"])]).into_iter().map(|t| t.waits).collect();
+    assert_eq!(waits, [vec![2]]);
+    // In a run: no server, or servers not started (nothing says what they list).
+    assert!(mcp_reads(&db, &stages[0].id, None));
+    assert!(!mcp_reads(&db, &stages[1].id, None));
+    assert!(!read_only(&db, &stages[1], None));
+    let registry = crate::mcp::McpRegistry::new();
+    assert!(!read_only(&db, &stages[1], Some(&registry)), "a registry that never started it knows nothing");
 }

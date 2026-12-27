@@ -107,6 +107,7 @@ function EditorCommandRow() {
     <SettingRow
       title="Editor command"
       htmlFor="editor-command-input"
+      tour={tourId("settings-editor-command")}
       help={
         <>
           Used by "Open in editor" in the rail. Leave empty to auto-detect.

@@ -331,6 +331,14 @@ fn stop_between_two_attempts_starts_no_second_one() {
     }
 }
 
+#[test]
+fn an_escalation_is_written_in_the_journal_once() {
+    // #1956: it was stored, then stored again by the sink that showed it.
+    let c = crew(&[escalating()], &["broke", "ok"], false);
+    assert_eq!(c.on(c.orch.run_to_pause(&c.run)).unwrap(), RunStatus::Completed);
+    assert_eq!(c.journal(0).matches("Escalating to").count(), 1, "{}", c.journal(0));
+}
+
 /// Abort raises the same flag. Landing after the drive last read the run's
 /// status, it isn't turned into a pause, nor told to the person as one.
 #[test]

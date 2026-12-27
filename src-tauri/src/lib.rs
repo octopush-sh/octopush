@@ -945,7 +945,7 @@ fn restore_active_sessions(app: tauri::AppHandle, state: &AppState) {
 
         let mut guard =
             crate::context_guard::ContextGuard::auto_configure(&session.id, std::path::Path::new(&session.project_root));
-        let ports = crate::workspace_ports::ensure_for_root(&state.db.lock(), &session.project_root);
+        let ports = crate::workspace_ports::ensure_for_root(&state.db, &session.project_root);
         if let Some(block) = ports {
             guard.set_ports(block);
         }

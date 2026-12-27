@@ -983,6 +983,37 @@ done
     }
 
     #[cfg(unix)]
+    #[test]
+    fn only_servers_known_to_list_read_only_tools_count_as_reading() {
+        // #1956: what decides whether an API stage with MCP servers may run
+        // beside a writer.
+        let wt = tempfile::tempdir().unwrap();
+        let reader_script = wt.path().join("reader.sh");
+        std::fs::write(&reader_script, TRACKER.replace(r#",{"name":"post","inputSchema":{"type":"object"}}"#, "")).unwrap();
+        let reader = crate::mcp::McpServerConfig {
+            command: "bash".into(),
+            args: vec![reader_script.to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        let pinned = std::collections::HashMap::from([
+            ("reader".to_string(), reader),
+            ("tracker".to_string(), tracker(wt.path(), "tracker.sh", "r", None)),
+        ]);
+        let only = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let registry = crate::mcp::McpRegistry::new();
+        assert!(registry.known_read_only(&pinned, &[]), "no server");
+        assert!(!registry.known_read_only(&pinned, &only(&["reader"])), "not started: nothing is known");
+        let (tools, missing) = registry.list_tools_of(&pinned, &only(&["reader", "tracker"]));
+        assert!(missing.is_empty(), "{missing:?}");
+        assert_eq!(tools.len(), 3);
+        assert!(registry.known_read_only(&pinned, &only(&["reader"])));
+        assert!(!registry.known_read_only(&pinned, &only(&["reader", "tracker"])), "post has no annotation");
+        // Another config under the same name isn't the one that listed them.
+        let other = std::collections::HashMap::from([("reader".to_string(), tracker(wt.path(), "other.sh", "o", None))]);
+        assert!(!registry.known_read_only(&other, &only(&["reader"])));
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_stage_that_rewrites_mcp_json_still_runs_the_pinned_server() {
         let wt = tempfile::tempdir().unwrap();

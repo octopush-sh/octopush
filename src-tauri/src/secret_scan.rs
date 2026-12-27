@@ -1937,10 +1937,11 @@ pub(crate) fn holds_private_key(text: &str) -> bool {
 /// Where `text` holds the material of its private keys, its escapes read as
 /// [`unescaped`] does: after a header, and any armor headers under it
 /// (`Proc-Type: …`), its lines. A line is one word of [`KEY_LINE_MIN`] or more
-/// base64 characters, and the last may be shorter. Anything else ends the
-/// key, a word that names a program too ([`names_a_program`]): the text may
-/// be a command, with more of it after or between. Lines with only breaks
-/// between them are one place. In order, apart. Linear. Pure.
+/// base64 characters, and the last may be shorter. Each can be what an `echo`
+/// or a `printf` of its own writes. Anything else ends the key, a word that
+/// names a program too ([`names_a_program`]): the text may be a command, with
+/// more of it after or between. Lines with only breaks between them are one
+/// place. In order, apart. Linear. Pure.
 ///
 /// [`KEY_LINE_MIN`]: crate::findings::KEY_LINE_MIN
 pub(crate) fn key_material(text: &str) -> Vec<Bytes> {
@@ -1952,10 +1953,24 @@ pub(crate) fn key_material(text: &str) -> Vec<Bytes> {
         let encrypted = r"Proc-Type:[ +]*[0-9],[ +]*ENCRYPTED|DEK-Info:[ +]*[A-Z0-9-]+,[ +]*[0-9A-Fa-f]+";
         Regex::new(&format!(r"\A{BETWEEN}(?:{encrypted}|[A-Za-z][A-Za-z0-9-]{{0,30}}:[^\n]*\n)")).unwrap()
     });
-    static LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"\A({BETWEEN})([A-Za-z0-9+/]+={{0,2}})")).unwrap());
-    // What follows a last line: it is alone on its own, or in quotes.
+    const WORD: &str = "[A-Za-z0-9+/]+={0,2}";
+    static LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"\A({BETWEEN})({WORD})")).unwrap());
+    // The rest of a command, and the next one: `' >> key.pem; echo '`. The
+    // string it wrote can end with a break of its own. What it writes is on its
+    // line: a word on the next one is a command.
+    static ECHOED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(r#"\A((?:\n["'])?[^\n;]{{0,200}}?(?:\n|;|&&)\s*(?:echo|printf)[ \t]+(?:-[neE]+[ \t]+)?(?:["']%s\s*["'][ \t]+)?["']?)({WORD})"#)).unwrap()
+    });
+    // What follows a last line: it is alone on its own, or in quotes. After its
+    // `=`, a value would make it a variable's name.
     static ENDS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"\A(?:["',\\)\]}]|[ \t]*[\r\n]|\s*(?:-----END|\z))"#).unwrap());
+    static ENDS_PADDED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"\A["'\\]*(?:[\s,;&|<>)\]}]|-----END|\z)"#).unwrap());
+    let ends = |word: &str, rest: &str| match word.ends_with('=') {
+        true => ENDS_PADDED.is_match(rest) && !rest.starts_with("\"\"") && !rest.starts_with("''"),
+        false => ENDS.is_match(rest),
+    };
     if !text.contains("BEGIN") {
         return Vec::new();
     }
@@ -1969,24 +1984,27 @@ pub(crate) fn key_material(text: &str) -> Vec<Bytes> {
             end += armor.end();
         }
         let mut lines = 0;
-        while let Some(line) = LINE.captures(&own[end..]) {
+        loop {
+            let rest = &own[end..];
+            let its_own = |line: &regex::Captures| {
+                let (between, word) = (&line[1], &line[2]);
+                // A first line this long is taken for a key's, whatever it
+                // spells, short of a path from the root.
+                let runs = names_a_program(word) && (lines > 0 || word.starts_with('/'));
+                let last = || lines > 0 && ends(word, &rest[line[0].len()..]);
+                !(lines > 0 && between.is_empty()) && !runs && (word.len() >= KEY_LINE_MIN || last())
+            };
+            let found = [&LINE, &ECHOED].into_iter().find_map(|line| line.captures(rest).filter(its_own));
+            let Some(line) = found else { break };
             let (between, word) = (&line[1], &line[2]);
             let start = end + between.len();
-            let full = word.len() >= KEY_LINE_MIN;
-            let last = || lines > 0 && (word.ends_with('=') || ENDS.is_match(&own[start + word.len()..]));
-            // A first line this long is taken for a key's, whatever it spells,
-            // short of a path from the root.
-            let runs = names_a_program(word) && (lines > 0 || word.starts_with('/'));
-            if lines > 0 && between.is_empty() || runs || !full && !last() {
-                break;
-            }
             end = start + word.len();
             match out.last_mut().filter(|_| lines > 0 && between.trim().is_empty()) {
                 Some(place) => place.end = at[end],
                 None => out.push(at[start]..at[end]),
             }
             lines += 1;
-            if !full {
+            if word.len() < KEY_LINE_MIN {
                 break;
             }
         }
