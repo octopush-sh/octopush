@@ -10900,6 +10900,10 @@ mod tests {
         let marker = format!("octopush-sandbox-escape-{}.txt", std::process::id());
         std::os::unix::fs::symlink(&home, wp.join("link")).unwrap();
 
+        // One inside works, so what stops the other is not a sandbox that
+        // didn't start.
+        let (msg, ok) = execute_tool(wp, "write_file", &serde_json::json!({"path": "in.txt", "content": "x"}), Some(&roots));
+        assert!(ok, "a write inside the workspace works: {msg}");
         let (msg, ok) = execute_tool(
             wp,
             "write_file",
@@ -10909,7 +10913,7 @@ mod tests {
         let escaped = std::path::Path::new(&home).join(&marker);
         let existed = escaped.exists();
         let _ = std::fs::remove_file(&escaped); // best-effort cleanup
-        assert!(!ok, "symlink traversal must be blocked by the kernel: {msg}");
+        assert!(!ok && msg.contains("not permitted"), "symlink traversal must be blocked by the kernel: {msg}");
         assert!(!existed, "nothing may be written outside the workspace ($HOME)");
     }
 
