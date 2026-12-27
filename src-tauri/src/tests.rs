@@ -3386,6 +3386,149 @@ mod editor_detection_tests {
         assert!(binary_on_path("sh"));
         assert!(!binary_on_path("definitely-not-a-real-binary-xyz"));
     }
+
+    // A synthetic machine: an empty PATH dir, a system Applications folder and
+    // a HOME with its own Applications folder (#1993).
+    struct Machine {
+        _root: tempfile::TempDir,
+        bin: std::path::PathBuf,
+        system_apps: std::path::PathBuf,
+        home_apps: std::path::PathBuf,
+    }
+
+    impl Machine {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let bin = root.path().join("bin");
+            let system_apps = root.path().join("Applications");
+            let home_apps = root.path().join("home/Applications");
+            for d in [&bin, &system_apps, &home_apps] {
+                std::fs::create_dir_all(d).unwrap();
+            }
+            Machine { _root: root, bin, system_apps, home_apps }
+        }
+        fn path_var(&self) -> std::ffi::OsString {
+            self.bin.clone().into_os_string()
+        }
+        fn app_dirs(&self) -> Vec<std::path::PathBuf> {
+            vec![self.system_apps.clone(), self.home_apps.clone()]
+        }
+        /// Puts the `cursor` CLI inside `bundle` in `apps`; returns its path.
+        fn install_bundle(&self, apps: &std::path::Path, bundle: &str) -> std::path::PathBuf {
+            let cli = apps.join(bundle).join("Contents/Resources/app/bin/cursor");
+            std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+            std::fs::write(&cli, "#!/bin/sh\n").unwrap();
+            cli
+        }
+        fn detect(&self) -> Vec<crate::commands::EditorChoice> {
+            let path_var = self.path_var();
+            crate::commands::detect_editors_in(Some(path_var.as_os_str()), &self.app_dirs())
+        }
+    }
+
+    fn find<'a>(
+        found: &'a [crate::commands::EditorChoice],
+        id: &str,
+    ) -> Option<&'a crate::commands::EditorChoice> {
+        found.iter().find(|e| e.id == id)
+    }
+
+    #[test]
+    fn detects_grok_build_from_its_bundle_alone() {
+        let m = Machine::new();
+        let cli = m.install_bundle(&m.home_apps, "Grok Build.app");
+        let found = m.detect();
+        let cursor = find(&found, "cursor").expect("the renamed app is still detected");
+        assert_eq!(cursor.name, "Grok Build");
+        assert_eq!(cursor.command, cli.to_string_lossy());
+    }
+
+    #[test]
+    fn detects_cursor_from_the_old_bundle_alone() {
+        let m = Machine::new();
+        let cli = m.install_bundle(&m.system_apps, "Cursor.app");
+        let found = m.detect();
+        let cursor = find(&found, "cursor").unwrap();
+        assert_eq!(cursor.name, "Cursor");
+        assert_eq!(cursor.command, cli.to_string_lossy());
+    }
+
+    #[test]
+    fn prefers_grok_build_when_both_bundles_exist() {
+        let m = Machine::new();
+        m.install_bundle(&m.system_apps, "Cursor.app");
+        let grok = m.install_bundle(&m.home_apps, "Grok Build.app");
+        let found = m.detect();
+        let cursor = find(&found, "cursor").unwrap();
+        assert_eq!(cursor.id, "cursor", "the saved choice keeps its id");
+        assert_eq!(cursor.name, "Grok Build");
+        assert_eq!(cursor.command, grok.to_string_lossy());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_on_path_falls_back_to_the_bundle() {
+        let m = Machine::new();
+        let gone = m.system_apps.join("Cursor.app/Contents/Resources/app/bin/cursor");
+        std::os::unix::fs::symlink(&gone, m.bin.join("cursor")).unwrap();
+        std::os::unix::fs::symlink(m.bin.join("no-such-code"), m.bin.join("code")).unwrap();
+        let grok = m.install_bundle(&m.system_apps, "Grok Build.app");
+
+        let found = m.detect();
+        let cursor = find(&found, "cursor").unwrap();
+        assert_eq!(cursor.name, "Grok Build");
+        assert_eq!(cursor.command, grok.to_string_lossy());
+        assert!(find(&found, "vscode").is_none(), "a link to nothing isn't an editor");
+
+        // A saved `cursor` opens the bundle's CLI; an unknown command runs as written.
+        let path_var = m.path_var();
+        assert_eq!(
+            crate::commands::resolve_editor_program("cursor", Some(path_var.as_os_str()), &m.app_dirs()),
+            grok
+        );
+        assert_eq!(
+            crate::commands::resolve_editor_program("nvim", Some(path_var.as_os_str()), &m.app_dirs()),
+            std::path::PathBuf::from("nvim")
+        );
+    }
+
+    #[test]
+    fn an_editor_on_path_is_found_as_today() {
+        let m = Machine::new();
+        std::fs::write(m.bin.join("code"), "#!/bin/sh\n").unwrap();
+        std::fs::write(m.bin.join("cursor"), "#!/bin/sh\n").unwrap();
+        m.install_bundle(&m.system_apps, "Grok Build.app");
+
+        let found = m.detect();
+        let code = find(&found, "vscode").unwrap();
+        assert_eq!((code.name.as_str(), code.command.as_str()), ("VS Code", "code"));
+        let cursor = find(&found, "cursor").unwrap();
+        assert_eq!((cursor.name.as_str(), cursor.command.as_str()), ("Cursor", "cursor"));
+        assert!(find(&found, "zed").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cursor_link_into_grok_build_is_named_grok_build() {
+        let m = Machine::new();
+        let grok = m.install_bundle(&m.system_apps, "Grok Build.app");
+        std::os::unix::fs::symlink(&grok, m.bin.join("cursor")).unwrap();
+        let found = m.detect();
+        let cursor = find(&found, "cursor").unwrap();
+        assert_eq!((cursor.name.as_str(), cursor.command.as_str()), ("Grok Build", "cursor"));
+    }
+
+    #[test]
+    fn editor_spawn_error_names_the_command_and_why() {
+        use crate::commands::editor_spawn_error;
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let msg = editor_spawn_error("cursor", &missing);
+        assert!(msg.contains("`cursor`"), "{msg}");
+        assert!(msg.contains("moved or renamed"), "{msg}");
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let msg = editor_spawn_error("/opt/zed", &denied);
+        assert!(msg.contains("`/opt/zed`") && msg.contains("didn't start"), "{msg}");
+    }
 }
 
 #[cfg(test)]
