@@ -1049,12 +1049,15 @@ trusted:
   count (`PM_REVIEW_LINES`):
   - `db.rs`: `migrate` and the functions it calls, the ones that open the database or say where it
     is, and any SQL that makes, alters or drops a table, a column or an index;
-  - `chat_engine.rs`: Talk's command check, from `dangerous_command` to the end of `danger_regexes`;
-  - `cli_runner.rs`: what a stage does with Claude Code's own sandbox (`turn_off_inner_sandbox`,
-    `inner_sandbox_on`, `open_workspace_ports`).
+  - `chat_engine.rs`: Talk's command check, everything from `dangerous_command` to the end of
+    `danger_regexes`, and any removed line that calls one of the functions there;
+  - `cli_runner.rs`: what a stage does with Claude Code's own sandbox, everything from
+    `turn_off_inner_sandbox` to the end of `open_workspace_ports`, and any removed line that calls one
+    of the functions there.
 
   A test fails when a listed path is gone or one of those functions is renamed, and a PR whose head
-  lacks one is held. When one of the three files can't be read, the merge waits for the next run.
+  lacks one is held. If it lacks it only because the branch is older than the function, the reason
+  says "its branch is behind main" and the file, instead of the area. When one of the three files can't be read, the merge waits for the next run.
 - **Identities:** your account (`OCTOPUSH_OWNER_LOGIN`) is the only one whose answers count; the
   workflows act as `github-actions[bot]` (this repo) and the "Octopush Cycle" App's bot
   (octopush-web) and can never act as you. In this repo the App's token does one thing: put a PR

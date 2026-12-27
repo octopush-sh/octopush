@@ -3935,7 +3935,16 @@ const lineOf = (file, text) => {
 };
 /** A one-line change of `file` where it reads `text` today, as GitHub's `patch` shows it. */
 const patchAt = (file, text, now = "changed") => `@@ -${lineOf(file, text)},1 +${lineOf(file, text)},1 @@ impl Db {\n-before\n+${now}`;
-const counts = (file, patch, source = SOURCE[file]) => changesLines(PM_REVIEW_LINES.get(file), patch, source);
+/** The first line of `file` that holds `text`; and a diff that removes it. */
+const lineAt = (file, text) => SOURCE[file].split("\n")[lineOf(file, text) - 1];
+const removed = (file, text) => `@@ -${lineOf(file, text)},1 +${lineOf(file, text) - 1},0 @@\n-${lineAt(file, text)}`;
+const what = (file, patch, source = SOURCE[file]) => changesLines(PM_REVIEW_LINES.get(file), patch, source);
+const counts = (file, patch) => what(file, patch) === "changed";
+/** `file` without `fn name`, as it was before that function; what else is in it stays. */
+const before = (file, name, source = SOURCE[file]) => source.replace(new RegExp(`\\bfn ${name}\\b`, "g"), "fn other");
+
+/** A change of the file's first line, which is ordinary. */
+const FIRST = "@@ -1,1 +1,1 @@\n-a\n+b";
 
 test("PM_REVIEW: every path in it exists and isn't refused already; every function PM_REVIEW_LINES looks for is there", () => {
   for (const f of [...PM_REVIEW_LINES.keys(), ...Object.values(PM_REVIEW).flat()]) {
@@ -3947,11 +3956,34 @@ test("PM_REVIEW: every path in it exists and isn't refused already; every functi
     assert.ok(Object.hasOwn(PM_REVIEW, area) || area === "the stored schema", area);
     assert.ok(!spans(SOURCE[f].split("\n")).includes(null), `${f}: a function PM_REVIEW_LINES names was renamed or moved: name it there again`);
   }
-  // Renamed at the PR's head, a function can't hide its change: that PR waits too.
-  for (const [file, names] of [[DB, ["migrate", "open", "open_without_migrations", "open_raw", "default_path"]], [CHAT, ["dangerous_command", "danger_regexes"]], [CLI, ["turn_off_inner_sandbox", "inner_sandbox_on", "open_workspace_ports"]]]) {
-    for (const name of names) assert.equal(counts(file, "@@ -1,1 +1,1 @@\n-a\n+b", SOURCE[file].replace(new RegExp(`\\bfn ${name}\\b`, "g"), "fn renamed")), true, name);
-    assert.equal(counts(file, "@@ -1,1 +1,1 @@\n-a\n+b"), false, `${file}: its first line is ordinary`);
+  for (const [file, names] of [[DB, ["migrate", "open", "open_without_migrations", "open_raw", "default_path"]], [CHAT, ["dangerous_command", "danger_regexes"]], [CLI, ["turn_off_inner_sandbox", "open_workspace_ports"]]]) {
+    assert.deepEqual(PM_REVIEW_LINES.get(file).names, names, file);
+    assert.equal(what(file, FIRST), null, `${file}: its first line is ordinary`);
+    for (const name of names) {
+      // Renamed or removed by the PR, a function can't hide its change; one whose end can't be found neither.
+      for (const pub of ["", "pub ", "pub(crate) ", "    "]) assert.equal(what(file, `${FIRST}\n@@ -9,2 +9,1 @@\n-${pub}fn ${name}(a: &str) {\n b`, before(file, name)), "changed", `${name} renamed`);
+      const broken = SOURCE[file].split("\n"), at = broken.findIndex((l) => new RegExp(`^ *(pub\\S* )?fn ${name}\\b`).test(l)), indent = /^ */.exec(broken[at])[0];
+      assert.equal(what(file, FIRST, broken.filter((l, i) => i <= at || l !== `${indent}}`).join("\n")), "changed", `${name} has no end`);
+      // Gone with nothing in the diff to say so, it is main's and newer than the branch.
+      assert.equal(what(file, FIRST, before(file, name)), "behind", `${name} is newer`);
+      assert.equal(what(file, undefined, before(file, name)), "changed", `${name}: no diff to tell`);
+    }
+    assert.equal(what(file, FIRST, names.reduce((s, n) => before(file, n, s), SOURCE[file])), "behind", `${file}: before all of them`);
+    assert.equal(what(file, `${FIRST}\n@@ -9,1 +9,0 @@\n-fn ${names[0]}() {`, names.reduce((s, n) => before(file, n, s), SOURCE[file])), "changed", `${file}: one of them removed`);
   }
+  // What a branch can be seen to change counts, however old it is.
+  assert.equal(what(DB, patchAt(DB, "ADD COLUMN turns INTEGER"), before(DB, "open_raw")), "changed", "a column");
+  assert.equal(what(DB, patchAt(DB, "INSERT OR IGNORE INTO direct_cli_sessions"), before(DB, "open_raw")), "changed", "a backfill");
+  assert.equal(what(CHAT, patchAt(CHAT, "pub(crate) fn dangerous_command("), before(CHAT, "danger_regexes")), "changed", "the block's first function");
+  assert.equal(what(CLI, patchAt(CLI, '"allowLocalPorts".to_string()'), before(CLI, "turn_off_inner_sandbox")), "changed", "its last one");
+  assert.equal(what(CHAT, patchAt(CHAT, "pub(crate) async fn run_confined(").replace("before", "    if dangerous_command(line).is_some() {"), before(CHAT, "danger_regexes")), "changed", "a call removed");
+  // Every function of Claude Code's own sandbox is in its block, and each block in the right order.
+  const [[from, end]] = PM_REVIEW_LINES.get(CLI).spans(SOURCE[CLI].split("\n"));
+  for (const f of ["turn_off_inner_sandbox", "inner_sandbox_on", "allow_local_ports_value", "open_workspace_ports"]) {
+    const n = lineOf(CLI, `fn ${f}(`) - 1;
+    assert.ok(n >= from && n <= end, `${f} left the block PM_REVIEW_LINES holds`);
+  }
+  assert.equal(what(CHAT, FIRST, "a\nfn danger_regexes() {\n}\nfn dangerous_command() {\n}\n"), "changed", "the other way round");
   const lines = SOURCE[DB].split("\n"), spans = PM_REVIEW_LINES.get(DB).spans(lines);
   const stray = lines.filter((l, i) => /CREATE TABLE|ALTER TABLE/.test(l) && !spans.some(([from, to]) => i >= from && i <= to));
   assert.deepEqual(stray, [], "a table or column made outside `migrate` and what it calls");
@@ -3975,12 +4007,25 @@ test("PM_REVIEW_LINES: the schema and how the database opens, the command check,
     ["Claude Code's sandbox switched off", CLI, patchAt(CLI, "pub fn turn_off_inner_sandbox")],
     ["whether it is on", CLI, patchAt(CLI, '/sandbox/enabled')],
     ["the ports it opens", CLI, patchAt(CLI, '"allowLocalPorts".to_string()')],
+    ["which ports those are, between two of its functions", CLI, patchAt(CLI, ".filter_map(|i| block.base.checked_add(i))")],
+    ["the release they need", CLI, patchAt(CLI, "pub const ALLOW_LOCAL_PORTS_FLOOR")],
+    ["a call that switches it off, gone", CLI, patchAt(CLI, "let inner_sandbox_off = turn_off_inner_sandbox(", "        let inner_sandbox_off = false;").replace("before", lineAt(CLI, "let inner_sandbox_off = turn_off_inner_sandbox("))],
+    ["the call that asks whether it is on", CLI, removed(CLI, "    inner_sandbox_on(&stage_settings_docs(workspace))")],
+    ["the call that opens the ports", CLI, removed(CLI, "let local_ports = open_workspace_ports(")],
+    ["the call of the command check", CHAT, removed(CHAT, "if let Some(reason) = dangerous_command(command)")],
+    ["a test of a helper of the command check", CHAT, removed(CHAT, "assert!(rewrites_remote(c)")],
     ["no diff to read", CHAT, undefined],
   ]) assert.equal(counts(file, patch), true, what);
   for (const [what, file, patch] of [
     ["a query", DB, patchAt(DB, "UPDATE run_stages SET turns = ?2")],
     ["the end of a turn", CHAT, patchAt(CHAT, "pub(crate) async fn run_confined(")],
     ["how a stage's exit is read", CLI, patchAt(CLI, "pub fn is_plan_limit")],
+    ["the label right after the ports", CLI, patchAt(CLI, "pub fn local_ports_label")],
+    ["the label right before the switch", CLI, patchAt(CLI, "pub const INNER_SANDBOX_OFF_LABEL")],
+    ["one more call of the command check", CHAT, patchAt(CHAT, "pub(crate) async fn run_confined(", "    if dangerous_command(line).is_some() {")],
+    ["a call shown around the change", CLI, `@@ -${lineOf(CLI, "let local_ports = open_workspace_ports(") - 1},2 +${lineOf(CLI, "let local_ports = open_workspace_ports(") - 1},2 @@\n-        // a\n+        // b\n         let local_ports = open_workspace_ports(`],
+    ["a method that shares a name with the lexer's", CHAT, patchAt(CHAT, "pub(crate) async fn run_confined(").replace("before", "        let n = file.read(&mut buf)?;")],
+    ["a function whose name ends like one", CLI, patchAt(CLI, "pub fn is_plan_limit").replace("before", "    let on = stage_inner_sandbox_on(&ws);")],
   ]) assert.equal(counts(file, patch), false, what);
   // Only the changed lines count, not the ones shown around them, and removed ones aren't in the new file's count.
   const [[, to], [open]] = PM_REVIEW_LINES.get(DB).spans(SOURCE[DB].split("\n"));
@@ -3990,9 +4035,10 @@ test("PM_REVIEW_LINES: the schema and how the database opens, the command check,
 });
 
 test("tryMerge: a PR on a guard, credentials, repo hooks or the stored schema waits for the PM; an ordinary one merges", () => {
+  const SOURCES = [DB, CHAT, CLI].map((f) => SOURCE[f]);
   const night = (files, readable = true) => {
-    const blob = (path) => { if (!readable) throw new Error("gh: Bad Gateway (HTTP 502)"); return { content: Buffer.from(SOURCE[[DB, CHAT, CLI][path.at(-1)]]).toString("base64") }; };
-    const r = fakeGh([[/git\/blobs\/b\d$/, blob], ...laneRoutes({ files: [...files, changeset], pr: basePr({ changed_files: files.length + 1 }) })]);
+    const blob = (path) => { if (!readable) throw new Error("gh: Bad Gateway (HTTP 502)"); return { content: Buffer.from(SOURCES[/b(\d+)$/.exec(path)[1]]).toString("base64") }; };
+    const r = fakeGh([[/git\/blobs\/b\d+$/, blob], ...laneRoutes({ files: [...files, changeset], pr: basePr({ changed_files: files.length + 1 }) })]);
     const act = fakeGh([]);
     return { res: tryMerge(r.gh, act.gh, 7, ids, { waitMs: 1 }), writes: act.writes };
   };
@@ -4007,6 +4053,17 @@ test("tryMerge: a PR on a guard, credentials, repo hooks or the stored schema wa
   waits(night([{ filename: "src-tauri/src/Repo_Hooks.rs" }, { filename: "src-tauri/src/secret_scan.rs" }]), "the secret guard, repo hooks", "both, whatever the case");
   const part = (file, patch) => ({ filename: file, sha: `b${[DB, CHAT, CLI].indexOf(file)}`, patch });
   const db = (patch) => part(DB, patch);
+  // A branch from before a function: held, and the reason is its age, not an area it didn't touch.
+  const old = (file, name, patch) => ({ ...part(file, patch), sha: `b${SOURCES.push(before(file, name)) - 1}` });
+  const AGE = (file) => `the PM reviews this one: its branch is behind main, so what it changes in ${file} can't be told`;
+  const reason = (m) => m.writes[1]?.body.body.split("\n").filter((l) => l.startsWith("- the PM"));
+  for (const [file, name] of [[DB, "open_raw"], [CHAT, "danger_regexes"], [CLI, "open_workspace_ports"]]) {
+    const m = night([old(file, name, FIRST)]);
+    assert.ok(!merged(m) && parked(m), file);
+    assert.deepEqual(reason(m), [`- ${AGE(file)}`], file);
+  }
+  waits(night([old(CLI, "open_workspace_ports", `${FIRST}\n@@ -9,1 +9,0 @@\n-pub fn open_workspace_ports(`)]), "the sandbox", "the function is gone because the PR removed it");
+  assert.deepEqual(reason(night([old(CLI, "open_workspace_ports", FIRST), { filename: "src-tauri/src/secret_scan.rs" }])), [`- the PM reviews this one: it changes the secret guard; ${AGE(CLI).slice("the PM reviews this one: ".length)}`], "both reasons");
   waits(night([db(patchAt(DB, "ADD COLUMN turns INTEGER"))]), "the stored schema", "#2035's column");
   waits(night([part(CHAT, patchAt(CHAT, "fn rewrites_remote"))]), "the Talk guard", "the command check");
   waits(night([part(CLI, patchAt(CLI, "pub fn open_workspace_ports")), { filename: "src-tauri/src/orchestrator/sandbox.rs" }]), "the sandbox", "#1983's ports; an area is named once");

@@ -84,58 +84,82 @@ const pmAreas = (paths) => {
   return Object.keys(PM_REVIEW).filter((area) => PM_REVIEW[area].some(touches));
 };
 
+/** The line that starts `fn name`. */
+const fnLine = (name) => new RegExp(`^ *(pub\\S* )?fn ${name}\\b`);
 /** The first and last line (from 0) of `fn name`, which rustfmt closes at its own indentation; null when there is none. */
 const fnSpan = (lines, name) => {
-  const fn = new RegExp(`^ *(pub\\S* )?fn ${name}\\b`);
-  const from = lines.findIndex((l) => fn.test(l));
+  const fn = fnLine(name), from = lines.findIndex((l) => fn.test(l));
   const to = from < 0 ? -1 : lines.indexOf(`${/^ */.exec(lines[from])[0]}}`, from);
   return to < 0 ? null : [from, to];
 };
 /** How a database is opened and made: these, and whatever `migrate` calls (the backfills). */
+const SCHEMA_FNS = ["migrate", "open", "open_without_migrations", "open_raw", "default_path"];
 const schemaSpans = (lines) => {
-  const own = ["migrate", "open", "open_without_migrations", "open_raw", "default_path"].map((f) => fnSpan(lines, f));
+  const own = SCHEMA_FNS.map((f) => fnSpan(lines, f));
   if (!own[0]) return [null];
   const called = [...lines.slice(...own[0]).join("\n").matchAll(/\bself\.(\w+)\(|\b(add_column_if_missing)\(/g)].map((m) => m[1] ?? m[2]);
   return [...own, ...[...new Set(called)].map((f) => fnSpan(lines, f)).filter(Boolean)];
 };
+/** Everything from the start of `fn first` to the end of `fn last`, and any line removed that calls one of the functions there. */
+const block = (first, last) => ({
+  names: [first, last],
+  spans: (lines) => {
+    const [from, to] = [first, last].map((f) => fnSpan(lines, f));
+    if (!from || !to) return [from, to]; // the one that is there still counts
+    return [from[0] < to[1] ? [from[0], to[1]] : null];
+  },
+  calls: (lines, [span]) => {
+    const inIt = span ? lines.slice(span[0], span[1] + 1).map((l) => /^(?:pub\S* )?(?:\w+ )*fn (\w+)/.exec(l)?.[1]).filter(Boolean) : [];
+    return new RegExp(`\\b(${[...new Set([first, last, ...inIt])].join("|")})\\(`);
+  },
+});
 /**
- * The same, for files where only some lines count: the area, those lines (a
- * null: a function it looks for is gone), and words that count on any line.
+ * The same, for files where only some lines count: the area, the functions the
+ * rule looks for, the lines that count (a null: one of those is gone), words
+ * that count on any line, and calls that count on a removed one.
  */
 export const PM_REVIEW_LINES = new Map([
-  ["src-tauri/src/db.rs", { area: "the stored schema", spans: schemaSpans, words: /\b(CREATE|ALTER|DROP)\b.*\b(TABLE|INDEX|VIEW|TRIGGER|COLUMN)\b/i }],
+  ["src-tauri/src/db.rs", { area: "the stored schema", names: SCHEMA_FNS, spans: schemaSpans, words: /\b(CREATE|ALTER|DROP)\b.*\b(TABLE|INDEX|VIEW|TRIGGER|COLUMN)\b/i }],
   // From the command check's first function to the end of its last one, the regexes.
-  ["src-tauri/src/chat_engine.rs", { area: "the Talk guard", spans: (lines) => {
-    const [first, last] = ["dangerous_command", "danger_regexes"].map((f) => fnSpan(lines, f));
-    return [first && last && first[0] < last[1] ? [first[0], last[1]] : null];
-  } }],
-  ["src-tauri/src/orchestrator/cli_runner.rs", { area: "the sandbox", spans: (lines) => ["turn_off_inner_sandbox", "inner_sandbox_on", "open_workspace_ports"].map((f) => fnSpan(lines, f)) }],
+  ["src-tauri/src/chat_engine.rs", { area: "the Talk guard", ...block("dangerous_command", "danger_regexes") }],
+  // From where Claude Code's own sandbox is switched off to the end of what opens its ports.
+  ["src-tauri/src/orchestrator/cli_runner.rs", { area: "the sandbox", ...block("turn_off_inner_sandbox", "open_workspace_ports") }],
 ]);
 /**
- * Does this diff change one of the lines that count? `source` is the file at the
- * PR's head. Without a diff, or with a function gone, it can't be ruled out: yes.
+ * What a diff does to the lines that count: "changed", null for nothing, or
+ * "behind" when it touches none it can see but the file, at the PR's head
+ * (`source`), is from before a function the rule looks for: main has it and the
+ * diff didn't remove it, so the branch is behind main. Without a diff, or with
+ * a function that it removes, renames or breaks, a change can't be ruled out.
  */
-export function changesLines({ spans, words = null }, patch, source) {
-  const counted = spans(source.split("\n"));
-  if (!patch || counted.includes(null)) return true;
+export function changesLines({ names, spans, words = null, calls = null }, patch, source) {
+  if (!patch) return "changed";
+  const lines = source.split("\n"), counted = spans(lines), diff = patch.split("\n"), call = calls?.(lines, counted);
   let at = 0; // the line of `source` the diff is at
-  return patch.split("\n").some((l) => {
+  const touched = diff.some((l) => {
     const hunk = /^@@ -\S+ \+(\d+)/.exec(l);
     if (hunk) { at = Number(hunk[1]) - 1; return false; }
-    const here = l.startsWith("-") ? at : at++;
-    return /^[-+]/.test(l) && (words?.test(l) || counted.some(([from, to]) => here >= from && here <= to));
+    const removed = l.startsWith("-"), here = removed ? at : at++;
+    return /^[-+]/.test(l) && (words?.test(l) || (removed && call?.test(l)) || counted.some((s) => s && here >= s[0] && here <= s[1]));
   });
+  if (touched) return "changed";
+  if (!counted.includes(null)) return null;
+  const gone = names.filter((n) => !fnSpan(lines, n)), had = [...lines, ...diff.filter((l) => l.startsWith("-")).map((l) => l.slice(1))];
+  return gone.length && !gone.some((n) => had.some((l) => fnLine(n).test(l))) ? "behind" : "changed";
 }
-/** PM_REVIEW_LINES for a PR's files: the areas it changes, and the files that couldn't be read to tell. */
+/** PM_REVIEW_LINES for a PR's files: the areas it changes, the files its branch is too old to tell for, and those that couldn't be read. */
 function lineAreas(gh, files) {
-  const areas = [], unread = [];
+  const areas = [], behind = [], unread = [];
   for (const f of files) {
     const was = PM_REVIEW_LINES.get(f.previous_filename?.toLowerCase()), rule = PM_REVIEW_LINES.get(f.filename.toLowerCase());
     if (was) areas.push(was.area); // renamed away
     if (!rule) continue;
-    try { if (f.status === "removed" || changesLines(rule, f.patch, Buffer.from(gh.get(`repos/${APP_REPO}/git/blobs/${f.sha}`).content, "base64").toString())) areas.push(rule.area); } catch { unread.push(f.filename); }
+    try {
+      const what = f.status === "removed" ? "changed" : changesLines(rule, f.patch, Buffer.from(gh.get(`repos/${APP_REPO}/git/blobs/${f.sha}`).content, "base64").toString());
+      if (what) (what === "behind" ? behind : areas).push(what === "behind" ? f.filename : rule.area);
+    } catch { unread.push(f.filename); }
   }
-  return { areas, unread };
+  return { areas, behind, unread };
 }
 
 /**
@@ -516,10 +540,10 @@ export function reviewRounds(comments, reviewer) {
  *     or `{ mode: "incomplete", missing }` when it doesn't require CI's checks (merge-queue.mjs queueMode);
  *   - `canEnqueue`: this run holds the token to put a PR in that queue (OCTOPUSH_QUEUE_TOKEN);
  *   - `queueState`: "error" when the PR's place in that queue couldn't be read;
- *   - `lines`: lineAreas' `{ areas, unread }`.
+ *   - `lines`: lineAreas' `{ areas, behind, unread }`.
  * Paused, conflicted and not-yet reasons are transient: they never park the PR.
  */
-export function refusals({ pr, files, ci, verdict, ids, betaLive, userVisible = null, main = null, behind = null, release = null, queue = false, canEnqueue = false, queueState = null, lines = { areas: [], unread: [] } }) {
+export function refusals({ pr, files, ci, verdict, ids, betaLive, userVisible = null, main = null, behind = null, release = null, queue = false, canEnqueue = false, queueState = null, lines = { areas: [], behind: [], unread: [] } }) {
   const r = [];
   const labels = labelsOf(pr);
   if (!betaLive) r.push("the beta channel isn't live yet (no .github/workflows/promote.yml on main) — auto-merge would reach every user");
@@ -549,7 +573,8 @@ export function refusals({ pr, files, ci, verdict, ids, betaLive, userVisible = 
   const blocked = [...new Set(paths.filter((n) => HUMAN_ONLY.some((re) => re.test(n))))];
   if (blocked.length) r.push(`touches human-only paths: ${blocked.join(", ")}`);
   const areas = [...new Set([...pmAreas(paths), ...lines.areas])];
-  if (areas.length) r.push(`the PM reviews this one: it changes ${areas.join(", ")}`);
+  const held = [areas.length ? `it changes ${areas.join(", ")}` : "", lines.behind.length ? `its branch is behind main, so what it changes in ${lines.behind.join(", ")} can't be told` : ""].filter(Boolean);
+  if (held.length) r.push(`the PM reviews this one: ${held.join("; ")}`);
   if (lines.unread.length) r.push(`paused: can't read what changes in ${lines.unread.join(", ")} — retried next run`);
   // The reviewer's answer wins either way; only without one does the path heuristic decide.
   const visible = typeof userVisible === "boolean" ? userVisible : files.some((f) => USER_VISIBLE(f.filename));
