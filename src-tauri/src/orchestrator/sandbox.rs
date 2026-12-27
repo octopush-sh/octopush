@@ -308,7 +308,9 @@ fn claude_entries(dir: &Path) -> Vec<(PathBuf, ClaudeEntry)> {
 /// spelled out: its ASCII stretches ([`ascii_ci_regex`]) and each other
 /// character in both cases, composed and decomposed; and, where that isn't
 /// one of those spellings, as it is and decomposed whole, which orders its
-/// marks. The volume takes all of them for one name. Pure.
+/// marks. The volume takes all of them for one name, so a case that folds to
+/// another letter isn't one: the capital of the dotless `ı` is `I`, which is
+/// `i`. Pure.
 fn ci_path_regex(path: &Path) -> String {
     use unicode_normalization::UnicodeNormalization;
     let spelled = |c: char| {
@@ -316,7 +318,8 @@ fn ci_path_regex(path: &Path) -> String {
         if folded.is_ascii() {
             return ascii_ci_regex(&folded);
         }
-        let cases = [c.to_string(), c.to_lowercase().collect(), c.to_uppercase().collect(), folded];
+        let mut cases = vec![c.to_string(), c.to_lowercase().collect(), c.to_uppercase().collect(), folded.clone()];
+        cases.retain(|s| crate::name_fold::fold(s) == folded);
         let mut forms: Vec<String> = cases.iter().flat_map(|s| [s.nfc().collect::<String>(), s.nfd().collect()]).map(|s| regex_escape(&s)).collect();
         forms.sort();
         forms.dedup();
@@ -4310,6 +4313,8 @@ pub fn is_write_allowed(target: &Path, write_roots: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    use crate::test_support::{ran, sandbox_started};
 
     /// A read-confined Claude stage's tenant (a `sandbox` mission).
     const RC: CacheTenant<'static> = CacheTenant::Cli { exec_choice: "sandbox", reads_confined: true };
@@ -6648,7 +6653,7 @@ mod tests {
         let (profile, _) = profile_and_refusals_for(Some(&home), Some(&tmpdir), None, None, &roots, &[]).unwrap();
         let run = |script: &str| -> bool {
             let (prog, args) = sandbox_argv(OsStr::new("bash"), &["-c".to_string(), script.to_string()], &profile);
-            std::process::Command::new(prog).args(args).output().map(|o| o.status.success()).unwrap_or(false)
+            ran(std::process::Command::new(prog).args(args))
         };
         let cache = format!("{home}/.claude/projects");
         let tag = format!("octopush-root-test-{}", std::process::id());
@@ -6676,7 +6681,7 @@ mod tests {
         });
         let sandboxed = |script: String| -> bool {
             let (prog, args) = sandbox_argv(OsStr::new("bash"), &["-c".to_string(), script], &profile);
-            std::process::Command::new(prog).args(args).output().map(|o| o.status.success()).unwrap_or(false)
+            ran(std::process::Command::new(prog).args(args))
         };
         assert!(sandboxed(format!("echo x > '{root}/probe' && rm '{root}/probe'")), "the root's contents stay writable");
         assert!(!sandboxed(format!("rmdir '{root}'")), "the empty root can't be removed");
@@ -6698,12 +6703,11 @@ mod tests {
         let profile = render_profile(&WriteRules { subpaths: vec![root.clone()], ..WriteRules::default() });
         let sandboxed = |script: String| -> bool {
             let (prog, args) = sandbox_argv(OsStr::new("bash"), &["-c".to_string(), script], &profile);
-            std::process::Command::new(prog)
-                .args(args)
-                .current_dir(&root)
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
+            ran(
+                std::process::Command::new(prog)
+                    .args(args)
+                    .current_dir(&root)
+            )
         };
         // A hard link to the outside file is refused, or at least can't be
         // written through.
@@ -6730,12 +6734,11 @@ mod tests {
             let roots = vec![ws.to_string_lossy().into_owned()];
             let args = vec!["-c".to_string(), script.to_string()];
             let prepared = prepare(&roots, None, OsStr::new("bash"), &args).unwrap();
-            std::process::Command::new(&prepared.program)
-                .args(&prepared.args)
-                .current_dir(ws)
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
+            ran(
+                std::process::Command::new(&prepared.program)
+                    .args(&prepared.args)
+                    .current_dir(ws)
+            )
         };
         for ws in [&main, &wt] {
             let commit = "echo x >> note.txt && git add note.txt && git -c user.name=t -c user.email=t@example.com commit -qm note";
@@ -6916,12 +6919,11 @@ mod tests {
             let roots = vec![ws.to_string_lossy().into_owned()];
             let args = vec!["-c".to_string(), script.to_string()];
             let prepared = prepare(&roots, None, OsStr::new("bash"), &args).unwrap();
-            std::process::Command::new(&prepared.program)
-                .args(&prepared.args)
-                .current_dir(ws)
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
+            ran(
+                std::process::Command::new(&prepared.program)
+                    .args(&prepared.args)
+                    .current_dir(ws)
+            )
         };
         for ws in [&main, &wt] {
             assert!(run(ws, "echo x > note.txt"), "workspace writes still work");
@@ -7512,12 +7514,11 @@ mod tests {
         let prepared = prepare(&roots, Some(scope.as_str()), OsStr::new("bash"), &args).unwrap();
         let cargo_home = prepared.env.iter().find(|(k, _)| k == "CARGO_HOME").unwrap().1.clone();
         let own = Path::new(&cargo_home).parent().unwrap().to_path_buf();
-        let swapped = std::process::Command::new(&prepared.program)
-            .args(&prepared.args)
-            .envs(prepared.env.iter().cloned())
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        let swapped = ran(
+            std::process::Command::new(&prepared.program)
+                .args(&prepared.args)
+                .envs(prepared.env.iter().cloned())
+        );
         assert!(!swapped, "the stage can't replace its cache root");
         let meta = std::fs::symlink_metadata(&own).unwrap();
         assert!(meta.is_dir() && !meta.file_type().is_symlink(), "the cache root is still a real dir");
@@ -7549,12 +7550,11 @@ mod tests {
                 Vec::new()
             })
             .unwrap();
-            let ok = std::process::Command::new(&prepared.program)
-                .args(&prepared.args)
-                .envs(prepared.env.iter().cloned())
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
+            let ok = ran(
+                std::process::Command::new(&prepared.program)
+                    .args(&prepared.args)
+                    .envs(prepared.env.iter().cloned())
+            );
             (ok, prepared.env, seen)
         };
         let (ok, env, seen) = run("echo x > \"$TMPDIR/probe\" && mkdir -p \"$TMPDIR/d\"");
@@ -7597,23 +7597,21 @@ mod tests {
         let scope = format!("{}-cache-test", roots[0]);
         let args = vec!["-c".to_string(), "mkdir -p \"$CARGO_HOME\" && echo x > \"$CARGO_HOME/probe\"".to_string()];
         let prepared = prepare(&roots, Some(scope.as_str()), OsStr::new("bash"), &args).unwrap();
-        let ok = std::process::Command::new(&prepared.program)
-            .args(&prepared.args)
-            .envs(prepared.env.iter().cloned())
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        let ok = ran(
+            std::process::Command::new(&prepared.program)
+                .args(&prepared.args)
+                .envs(prepared.env.iter().cloned())
+        );
         assert!(ok, "the mission's own cache is writable");
         // A sibling under the shared base is another mission's cache.
         let base = build_cache_base().unwrap();
         let sibling = base.join("not-this-mission");
         let plant = vec!["-c".to_string(), format!("mkdir -p '{}'", sibling.display())];
         let prepared = prepare(&roots, Some(scope.as_str()), OsStr::new("bash"), &plant).unwrap();
-        let planted = std::process::Command::new(&prepared.program)
-            .args(&prepared.args)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        let planted = ran(
+            std::process::Command::new(&prepared.program)
+                .args(&prepared.args)
+        );
         assert!(!planted && !sibling.exists(), "another mission's cache is denied");
 
         // The same workspace's roots for other access modes sit beside this
@@ -7622,11 +7620,10 @@ mod tests {
         let run = |script: String| {
             let args = vec!["-c".to_string(), script];
             let prepared = prepare(&roots, Some(scope.as_str()), OsStr::new("bash"), &args).unwrap();
-            std::process::Command::new(&prepared.program)
-                .args(&prepared.args)
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
+            ran(
+                std::process::Command::new(&prepared.program)
+                    .args(&prepared.args)
+            )
         };
         let readonly = mission_cache_root(&base, &scope, &[], RC);
         let codex = codex_cache_root(&base, &scope);
@@ -7676,7 +7673,7 @@ mod tests {
         assert!(refused.is_empty(), "{refused:?}");
         let sandboxed = |script: String| -> bool {
             let (prog, args) = sandbox_argv(OsStr::new("bash"), &["-c".to_string(), script], &profile);
-            std::process::Command::new(prog).args(args).output().map(|o| o.status.success()).unwrap_or(false)
+            ran(std::process::Command::new(prog).args(args))
         };
         // What a `-p` stage writes works: a transcript (atomically, too), a
         // session record, a shell snapshot, a checkpoint, and `~/.claude.json`.
@@ -7826,6 +7823,36 @@ mod tests {
         assert!(closes("/ws/stra\u{df}e-\u{e1}", "/ws/StrasSe-\u{c1}") && !closes("/ws/stra\u{df}e-\u{e1}", "/ws/strase-\u{e1}"));
     }
 
+    #[test]
+    fn a_character_is_spelled_only_as_the_volume_takes_for_the_same_one() {
+        use crate::name_fold::fold;
+        // Each group of a regex, as the names it lists, folded: one, or macOS
+        // keeps as many of every name under a folder as there are.
+        let ways = |path: &str| {
+            let re = ci_path_regex(Path::new(path));
+            let groups = regex::Regex::new(r"\(([^()]*)\)").unwrap();
+            let ways = groups.captures_iter(&re).map(|g| g[1].split('|').map(fold).collect::<BTreeSet<_>>().len());
+            ways.max().unwrap_or(1)
+        };
+        let cased = ('\u{80}'..='\u{1FFFF}').filter(|c| !fold(&c.to_string()).is_ascii() && (c.to_uppercase().ne([*c]) || c.to_lowercase().ne([*c])));
+        let mut seen = 0;
+        for c in cased {
+            assert_eq!(ways(&format!("/{c}")), 1, "{c} U+{:04X}", c as u32);
+            seen += 1;
+        }
+        assert!(seen > 2000, "{seen}");
+        // A path with seven dotless ones, by both names of the volume: what is
+        // counted for it is what there is.
+        let folder = "/Users/u/k\u{131}\u{15f}l\u{131}k/\u{131}\u{15f}\u{131}kl\u{131}/yaz\u{131}l\u{131}m/claude";
+        assert_eq!(folder.matches('\u{131}').count(), 7);
+        assert_eq!(ways(folder), 1);
+        let closes = |other: &str| regex::Regex::new(&format!("^{}$", ci_path_regex(Path::new(folder)))).unwrap().is_match(other);
+        assert!(closes(folder) && closes(&folder.replace('\u{15f}', "S\u{327}").replace("yaz", "YAZ")));
+        assert!(!closes(&folder.replacen('\u{131}', "I", 1)) && !closes(&folder.replacen('\u{131}', "i", 1)), "another name");
+        let kept = KeptPlaces { trees: unlike_names(10).iter().map(|n| (Path::new(folder).join(n), true)).collect(), ..KeptPlaces::default() };
+        assert!((500..1_000).contains(&kept.compiled()), "{}", kept.compiled());
+    }
+
     /// Run `script` under `profile`: whether it worked, and what it printed.
     /// Stops the test when `sandbox-exec` didn't run it, which would pass for a
     /// refusal, with its exit code or signal and what it said.
@@ -7834,8 +7861,7 @@ mod tests {
         let (prog, args) = sandbox_argv(OsStr::new("bash"), &["-c".to_string(), format!("{{ {script}\n}} 2>&1")], profile);
         let out = std::process::Command::new(prog).args(args).output().unwrap();
         // The script's own errors are in what it printed.
-        let itself = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.code().is_some() && itself.is_empty(), "sandbox-exec: {}: {itself}", out.status);
+        sandbox_started(&out);
         (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
@@ -8084,7 +8110,7 @@ mod tests {
         assert!(refused.is_empty(), "{refused:?}");
         let sandboxed = |script: String| -> bool {
             let (prog, args) = sandbox_argv(OsStr::new("bash"), &["-c".to_string(), script], &profile);
-            std::process::Command::new(prog).args(args).output().map(|o| o.status.success()).unwrap_or(false)
+            ran(std::process::Command::new(prog).args(args))
         };
         assert!(sandboxed(format!("echo x > '{plans}/a.md' && echo x > '{plans}/objects/x'")), "a plan can still be saved");
         for file in ["hooks/pre-commit", "Hooks/pre-commit", "config", "config.lock", "commondir", "HEAD"] {
@@ -8109,7 +8135,7 @@ mod tests {
         assert!(refused.is_empty(), "{refused:?}");
         let sandboxed = |script: String| -> bool {
             let (prog, args) = sandbox_argv(OsStr::new("bash"), &["-c".to_string(), script], &profile);
-            std::process::Command::new(prog).args(args).output().map(|o| o.status.success()).unwrap_or(false)
+            ran(std::process::Command::new(prog).args(args))
         };
         // A refreshed token can be saved in place, under the refresh lock.
         assert!(sandboxed(format!("echo 1 > '{c}/.oauth_refresh.lock' && echo '{{\"new\":1}}' > '{creds}' && rm '{c}/.oauth_refresh.lock'")));
@@ -8122,7 +8148,7 @@ mod tests {
         let (profile, refused) = profile_and_refusals_for(Some(&h), None, None, None, &[], &[]).unwrap();
         assert!(refused.iter().any(|w| w.contains(".credentials.json")), "{refused:?}");
         let (prog, args) = sandbox_argv(OsStr::new("bash"), &["-c".to_string(), format!("echo x > '{creds}'")], &profile);
-        assert!(!std::process::Command::new(prog).args(args).output().unwrap().status.success());
+        assert!(!ran(std::process::Command::new(prog).args(args)));
     }
 
     #[test]
@@ -8137,7 +8163,7 @@ mod tests {
         assert!(refused.is_empty(), "{refused:?}");
         let sandboxed = |script: String| -> bool {
             let (prog, args) = sandbox_argv(OsStr::new("bash"), &["-c".to_string(), script], &profile);
-            std::process::Command::new(prog).args(args).output().map(|o| o.status.success()).unwrap_or(false)
+            ran(std::process::Command::new(prog).args(args))
         };
         assert!(sandboxed(format!("mkdir -p '{cfg}/projects/-ws' && echo x > '{cfg}/projects/-ws/s.jsonl'")));
         assert!(sandboxed(format!("echo '{{}}' > '{cfg}/.claude.json' && echo 1 > '{cfg}/.oauth_refresh.lock'")));
@@ -8169,6 +8195,7 @@ mod tests {
                 .envs(prepared.env.iter().cloned())
                 .output()
                 .unwrap();
+            sandbox_started(&out);
             (out.status.success(), String::from_utf8_lossy(&out.stdout).trim().to_string())
         };
         let (made, _) = run(format!("mkdir -p '{probe}' && echo x > '{probe}/foo'"));
@@ -9170,12 +9197,11 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn run_codex_stub(profile: &str, codex: &CodexHome, script: &str) -> bool {
         let (prog, args) = sandbox_argv(OsStr::new("bash"), &["-c".to_string(), script.to_string()], profile);
-        std::process::Command::new(prog)
-            .args(args)
-            .envs(codex.env.iter().cloned())
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+        ran(
+            std::process::Command::new(prog)
+                .args(args)
+                .envs(codex.env.iter().cloned())
+        )
     }
 
     #[test]

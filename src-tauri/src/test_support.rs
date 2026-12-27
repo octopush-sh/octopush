@@ -119,6 +119,23 @@ fn why_unusable(p: &Path) -> Option<String> {
     None
 }
 
+
+/// Whether a command run through `sandbox-exec` worked ([`sandbox_started`]).
+#[cfg(target_os = "macos")]
+pub(crate) fn ran(command: &mut std::process::Command) -> bool {
+    let out = command.output().unwrap();
+    sandbox_started(&out);
+    out.status.success()
+}
+
+/// Stop the test when `sandbox-exec` didn't start what it was given, which
+/// would pass for a refusal, with how it ended and what it said.
+#[cfg(target_os = "macos")]
+pub(crate) fn sandbox_started(out: &std::process::Output) {
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.code().is_some() && !said.lines().any(|l| l.starts_with("sandbox-exec: ")), "{}: {said}", out.status);
+}
+
 #[cfg(test)]
 mod tests {
     use super::{is_target_root, why_unusable};
