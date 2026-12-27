@@ -54,13 +54,29 @@ fn name(custom: Option<&str>, role: &str) -> String {
 /// Whether `s` can't change the worktree: [`super::stage_read_only`] on its
 /// EFFECTIVE model (escalation applied), the one `Orchestrator::is_codex_cli`
 /// uses, so an escalated stage isn't classed on a dialect it no longer runs.
-pub(crate) fn read_only(db: &Db, s: &RunStageRow) -> bool {
+/// `mcp` is the registry its MCP servers would run in ([`mcp_reads`]).
+pub(crate) fn read_only(db: &Db, s: &RunStageRow, mcp: Option<&crate::mcp::McpRegistry>) -> bool {
     use super::cli_runner::{dialect_for_model, CliDialect};
     let model = super::Orchestrator::effective_model(s);
     // The role matters only for a Codex CLI stage; skip the lookup otherwise.
     let needs_role = s.substrate == "cli" && dialect_for_model(model) == CliDialect::Codex;
     let role = if needs_role { db.get_role(&s.role).ok().flatten() } else { None };
-    super::stage_read_only(&s.substrate, model, s.tools.as_deref(), role.as_ref())
+    // Only an API stage gets its servers' tools.
+    let reads = s.substrate != "api" || mcp_reads(db, &s.id, mcp);
+    super::stage_read_only(&s.substrate, model, s.tools.as_deref(), role.as_ref(), reads)
+}
+
+/// Whether every MCP tool run stage `stage_id` may call is marked read-only
+/// (#1956): true with no servers; with some, only when `mcp` runs each on
+/// its pinned config and every tool it listed is marked read-only. Starts
+/// nothing, so a server not started yet counts as one that may write.
+pub(crate) fn mcp_reads(db: &Db, stage_id: &str, mcp: Option<&crate::mcp::McpRegistry>) -> bool {
+    let Ok(servers) = db.get_stage_mcp_servers(stage_id) else { return false };
+    if servers.is_empty() {
+        return true;
+    }
+    let (Some(registry), Ok(pinned)) = (mcp, db.get_stage_mcp_pinned(stage_id)) else { return false };
+    registry.known_read_only(&pinned, &servers)
 }
 
 /// The co-writers of `s`, whose row is from before they were recorded: every
@@ -72,7 +88,7 @@ pub(crate) fn by_time(db: &Db, stages: &[RunStageRow], s: &RunStageRow) -> Vec<C
     let after = |end: &str| end > began;
     stages
         .iter()
-        .filter(|w| w.id != s.id && !read_only(db, w))
+        .filter(|w| w.id != s.id && !read_only(db, w, None))
         .filter(|w| match (&w.started_at, &w.finished_at) {
             (Some(_), end) => end.as_deref().is_none_or(after),
             (None, _) => db.last_attempt_archived_at(&w.id).as_deref().is_some_and(after),
@@ -166,7 +182,9 @@ pub fn turns(db: &Db, crew: &[StageDraft]) -> Vec<Turns> {
         .iter()
         .zip(&roles)
         .map(|(s, role)| {
-            let reads = super::stage_read_only(&s.substrate, &s.agent_model, s.tools.as_deref(), role.as_ref());
+            // Before a run nothing says what its MCP servers' tools are.
+            let reads =
+                super::stage_read_only(&s.substrate, &s.agent_model, s.tools.as_deref(), role.as_ref(), s.mcp_servers.is_empty());
             lane(db, reads, &s.role, s.parallel_safe, s.substrate == "cli" && dialect_for_model(&s.agent_model) == CliDialect::Codex)
         })
         .collect();

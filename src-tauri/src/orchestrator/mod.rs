@@ -350,7 +350,9 @@ impl<'o> Drop for ActiveGuard<'o> {
 
 /// True when a stage CANNOT mutate the worktree — the bar for running it
 /// concurrently with a writer. API: the tool allowlist grants no
-/// write/edit/run. CLI: only a CODEX worktree review counts — codex's
+/// write/edit/run, and `mcp_reads` says every MCP tool it may call is marked
+/// read-only (true with no servers; an MCP tool may write files, #1956). CLI:
+/// only a CODEX worktree review counts — codex's
 /// `--sandbox read-only` is kernel-enforced; a Claude CLI review keeps
 /// Bash (reviewers run builds/tests), and a Bash that can `git stash` or
 /// `npm install` into the shared checkout is a writer for scheduling
@@ -362,10 +364,11 @@ pub fn stage_read_only(
     agent_model: &str,
     tools: Option<&[String]>,
     role: Option<&roles::RoleDef>,
+    mcp_reads: bool,
 ) -> bool {
     use crate::orchestrator::cli_runner::{dialect_for_model, CliDialect};
     match AgentSubstrate::from_db(substrate) {
-        Some(AgentSubstrate::Api) => tools
+        Some(AgentSubstrate::Api) => mcp_reads && tools
             .map(|t| {
                 !t.iter()
                     .any(|x| matches!(x.as_str(), "write_file" | "edit_file" | "run_command"))
@@ -1146,6 +1149,48 @@ impl Orchestrator {
         }
     }
 
+    /// Best-effort: keep the worktree as the stage's attempt left it (#1921),
+    /// for a later start that continues its session to compare with. A
+    /// capture that fails keeps none, so that start can't tell. Off the async
+    /// worker, as the comparison is: on a large worktree Git takes seconds.
+    async fn keep_parked_snapshot(&self, run: &crate::db::RunRow, stage_id: &str) {
+        let Ok(ws) = self.workspace_path(run) else { return };
+        let capture = tokio::task::spawn_blocking(move || crate::orchestrator::git_baseline::capture_baseline(&ws));
+        let snapshot = capture.await.unwrap_or(Ok(None)).unwrap_or_else(|e| {
+            tracing::warn!(stage_id = %stage_id, "parked snapshot capture failed: {e}");
+            None
+        });
+        let _ = self.db.lock().set_stage_parked_snapshot(stage_id, snapshot.as_deref());
+    }
+
+    /// How the worktree compares with when the stage's session stopped, for
+    /// a start that `continues` it (#1921): `changed` when a file differs (the
+    /// director edited one while it waited, say), so the checks it ran
+    /// before don't read as current; `unknown` when that can't be told; and
+    /// `None` when nothing changed. Any start uses the snapshot up: an attempt
+    /// that keeps none of its own leaves no older one to compare with.
+    async fn worktree_since_park(&self, run: &crate::db::RunRow, stage_id: &str, continues: bool) -> Option<&'static str> {
+        use crate::orchestrator::git_baseline::{changed_since, has_no_head};
+        let parked = self.db.lock().get_stage_parked_snapshot(stage_id).ok().flatten();
+        let _ = self.db.lock().set_stage_parked_snapshot(stage_id, None);
+        if !continues {
+            return None;
+        }
+        let Ok(ws) = self.workspace_path(run) else { return Some("unknown") };
+        let compare = move || match parked {
+            Some(parked) => changed_since(&ws, &parked).ok().map(|files| !files.is_empty()),
+            // None was kept: a folder git can't snapshot (no commit yet) is
+            // read as before. Otherwise it can't be told, which outdates
+            // nothing when there was no pass to keep it for.
+            None => has_no_head(&ws).then_some(false),
+        };
+        match tokio::task::spawn_blocking(compare).await.ok().flatten() {
+            Some(false) => None,
+            Some(true) => Some("changed"),
+            None => Some("unknown"),
+        }
+    }
+
     /// Append a notice entry to a stage's work journal, persisted AND emitted
     /// live — the shared shape for orchestration decisions that must explain
     /// themselves in the journal (gate fallbacks, escalations, loop events).
@@ -1389,7 +1434,7 @@ impl Orchestrator {
         self.archive_and_reset_stage(run_id, &fresh, None, feedback.as_deref(), false)?;
         self.db.lock().set_run_stage_escalated(&fresh.id, true)?;
         self.recompute_run_cost(run_id)?;
-        // Narrate it in the stage journal (persisted + live), like `record_halt`.
+        // Narrate it in the stage journal, stored once and shown live (#1956).
         // Name the model only when the swap is the real change; an effort-only
         // bump reads as "higher effort".
         let target = fresh
@@ -1397,17 +1442,7 @@ impl Orchestrator {
             .clone()
             .filter(|m| m != &fresh.agent_model)
             .unwrap_or_else(|| "higher effort".to_string());
-        let entry = serde_json::json!({
-            "kind": "notice",
-            "text": format!("↑ Escalating to {target} after a failed attempt"),
-        });
-        if let Err(e) = self.db.lock().append_stage_log(run_id, &fresh.id, &entry.to_string()) {
-            tracing::warn!(stage_id = %fresh.id, "escalation journal write failed: {e}");
-        }
-        self.events.emit(
-            crate::orchestrator::live::RUN_LOG_EVENT,
-            serde_json::json!({ "runId": run_id, "stageId": fresh.id, "entry": entry }),
-        );
+        self.journal_notice(run_id, &fresh.id, &format!("↑ Escalating to {target} after a failed attempt"));
         Ok(true)
     }
 
@@ -1641,7 +1676,8 @@ impl Orchestrator {
         // Other stages writing beside this one, when it can write too
         // (#1944): only a marked stage's batch has them. The note goes with
         // a session that is resumed too: it may have run alone before.
-        let sharing = match self.stage_is_read_only(stage) {
+        let runs_as_reader = self.stage_is_read_only(stage);
+        let sharing = match runs_as_reader {
             true => Vec::new(),
             false => parallel::beside(&stage.co_writers),
         };
@@ -1710,10 +1746,12 @@ impl Orchestrator {
         );
         // Reset any prior live log for this stage (re-runs reuse the same id).
         // The stored marker keeps whether the session goes on, for the
-        // stage's evidence (#1483).
+        // stage's evidence (#1483), and whether the worktree changed while
+        // it waited (#1921).
+        let worktree = self.worktree_since_park(run, &stage.id, continues).await;
         self.events.emit(
             crate::orchestrator::live::RUN_LOG_EVENT,
-            serde_json::json!({ "runId": run.id, "stageId": stage.id, "reset": true, "resumed": continues }),
+            serde_json::json!({ "runId": run.id, "stageId": stage.id, "reset": true, "resumed": continues, "worktree": worktree }),
         );
         self.emit_run_update(&run.id);
 
@@ -1845,7 +1883,11 @@ impl Orchestrator {
                             pinned: Arc::new(self.db.lock().get_stage_mcp_pinned(&stage.id)?),
                             // A mission that ships nothing offers only read-only
                             // MCP tools too (#1275), as Talk calls only those.
-                            read_only: stage_read_only || git_isolation == "readonly" || ships_nothing,
+                            // So does a stage that runs as a reader because its
+                            // servers' tools were all marked read-only (#1956):
+                            // a server that lists a writing tool since can't
+                            // write beside a writer.
+                            read_only: stage_read_only || git_isolation == "readonly" || ships_nothing || runs_as_reader,
                         }),
                         None => None,
                     },
@@ -1975,6 +2017,12 @@ impl Orchestrator {
         let rows = self.db.lock().list_stage_log(&stage.id).unwrap_or_default();
         let entries = crate::orchestrator::evidence::current_attempt(&rows);
         let evidence = crate::orchestrator::evidence::from_journal(&entries, &outcome.artifact.kind, &outcome.artifact.text);
+        // The worktree as it stops, which a start that continues the session
+        // compares with (#1921). Only for a pass that an edit would outdate:
+        // on a large repository a snapshot takes seconds.
+        if evidence.holds_a_pass() {
+            self.keep_parked_snapshot(run, &stage.id).await;
+        }
         let evidence = (!evidence.is_empty()).then(|| serde_json::to_string(&evidence).ok()).flatten();
         let _ = self.db.lock().set_run_stage_evidence(&stage.id, evidence.as_deref());
         // Part of the spend is unknown even if the stage finished (a failed
@@ -3050,7 +3098,7 @@ impl Orchestrator {
 
     /// [`parallel::read_only`] for a run stage.
     fn stage_is_read_only(&self, s: &crate::db::RunStageRow) -> bool {
-        parallel::read_only(&self.db.lock(), s)
+        parallel::read_only(&self.db.lock(), s, self.mcp.as_deref())
     }
 
     /// How `s` may share the worktree with other stages, and whether it is a

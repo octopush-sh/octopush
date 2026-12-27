@@ -66,7 +66,7 @@ pub async fn create_session(
     // Auto-configure context from project root.
     let mut guard = ContextGuard::auto_configure(&id, root_path);
     // The workspace's port block (#1219), when the root is a workspace's worktree.
-    let ports = crate::workspace_ports::ensure_for_root(&state.db.lock(), &session.project_root);
+    let ports = crate::workspace_ports::ensure_for_root(&state.db, &session.project_root);
     if let Some(block) = ports {
         guard.set_ports(block);
     }
@@ -2021,14 +2021,11 @@ pub async fn delete_workspace(
     crate::fleet_status::refresh_later(&app);
 
     // Its sandbox build caches go with it, unless another workspace still
-    // sits at the same path (they key the cache by path, a trailing `/`
-    // ignored). Off the IPC thread: a cargo or npm cache can be large.
+    // has the same folder, an archived one too (it can be restored); one that
+    // can't be ruled out keeps them. Off the IPC thread: a cargo or npm cache
+    // can be large.
     if let Some(path) = db_path {
-        let trimmed = path.trim_end_matches('/').to_string();
-        let shared = [trimmed.clone(), format!("{trimmed}/")]
-            .iter()
-            .any(|p| state.db.lock().workspace_by_path(p).ok().flatten().is_some());
-        if !shared {
+        if !crate::workspace::is_a_worktree(&state.db, &path) {
             tauri::async_runtime::spawn_blocking(move || {
                 if let Err(e) = crate::orchestrator::sandbox::remove_workspace_build_caches(&path) {
                     tracing::warn!(error = %e, "could not remove the workspace's build caches");
@@ -4935,32 +4932,142 @@ pub struct EditorChoice {
     pub command: String,
 }
 
-/// (id, display name, CLI binary) for editors we know how to launch.
-const KNOWN_EDITORS: &[(&str, &str, &str)] = &[
-    ("vscode", "VS Code", "code"),
-    ("cursor", "Cursor", "cursor"),
-    ("zed", "Zed", "zed"),
-    ("sublime", "Sublime Text", "subl"),
-    ("intellij", "IntelliJ IDEA", "idea"),
+/// An editor we know how to launch.
+struct KnownEditor {
+    id: &'static str,
+    name: &'static str,
+    /// Its CLI binary, looked for on PATH.
+    bin: &'static str,
+    /// (app bundle, display name) to look in, in order, when `bin` isn't on
+    /// PATH or links to nothing. The CLI sits at `Contents/Resources/app/bin/<bin>`.
+    bundles: &'static [(&'static str, &'static str)],
+}
+
+const KNOWN_EDITORS: &[KnownEditor] = &[
+    KnownEditor { id: "vscode", name: "VS Code", bin: "code", bundles: &[] },
+    // Cursor became Grok Build (Nov 30, 2026); its update renames the app,
+    // which leaves the `cursor` link on PATH pointing at nothing (#1993).
+    KnownEditor {
+        id: "cursor",
+        name: "Cursor",
+        bin: "cursor",
+        bundles: &[("Grok Build.app", "Grok Build"), ("Cursor.app", "Cursor")],
+    },
+    KnownEditor { id: "zed", name: "Zed", bin: "zed", bundles: &[] },
+    KnownEditor { id: "sublime", name: "Sublime Text", bin: "subl", bundles: &[] },
+    KnownEditor { id: "intellij", name: "IntelliJ IDEA", bin: "idea", bundles: &[] },
 ];
 
-/// True if `bin` is an executable found on PATH.
-pub(crate) fn binary_on_path(bin: &str) -> bool {
-    let Some(paths) = std::env::var_os("PATH") else {
-        return false;
-    };
-    for dir in std::env::split_paths(&paths) {
-        if dir.join(bin).is_file() {
-            return true;
+/// The first file named `bin` in `path_var`'s directories. A link to nothing
+/// doesn't count: `is_file` follows links, so a dangling one is skipped.
+fn find_on_path(bin: &str, path_var: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
+    for dir in std::env::split_paths(path_var?) {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return Some(candidate);
         }
         #[cfg(target_os = "windows")]
         for ext in ["exe", "cmd", "bat"] {
-            if dir.join(format!("{bin}.{ext}")).is_file() {
-                return true;
+            let candidate = dir.join(format!("{bin}.{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
             }
         }
     }
-    false
+    None
+}
+
+/// True if `bin` is an executable found on PATH.
+pub(crate) fn binary_on_path(bin: &str) -> bool {
+    find_on_path(bin, std::env::var_os("PATH").as_deref()).is_some()
+}
+
+/// The Applications folders an editor's app bundle may sit in: the system's,
+/// then the user's.
+fn editor_app_dirs() -> Vec<std::path::PathBuf> {
+    let mut out = vec![std::path::PathBuf::from("/Applications")];
+    if let Some(home) = dirs::home_dir() {
+        out.push(home.join("Applications"));
+    }
+    out
+}
+
+/// Where `editor`'s CLI is, and the name to show for it: on PATH first, else
+/// inside one of its app bundles in `app_dirs`. The name follows the bundle
+/// the CLI belongs to, so a `cursor` link into Grok Build reads "Grok Build".
+fn locate_editor(
+    editor: &KnownEditor,
+    path_var: Option<&std::ffi::OsStr>,
+    app_dirs: &[std::path::PathBuf],
+) -> Option<(String, std::path::PathBuf)> {
+    if let Some(found) = find_on_path(editor.bin, path_var) {
+        let real = std::fs::canonicalize(&found).unwrap_or_else(|_| found.clone());
+        let name = editor
+            .bundles
+            .iter()
+            .find(|(bundle, _)| real.components().any(|c| c.as_os_str() == *bundle))
+            .map_or(editor.name, |(_, name)| *name);
+        return Some((name.to_string(), found));
+    }
+    for (bundle, name) in editor.bundles {
+        for dir in app_dirs {
+            let cli = dir
+                .join(bundle)
+                .join("Contents/Resources/app/bin")
+                .join(editor.bin);
+            if cli.is_file() {
+                return Some((name.to_string(), cli));
+            }
+        }
+    }
+    None
+}
+
+/// The editors found with this PATH and these Applications folders.
+pub(crate) fn detect_editors_in(
+    path_var: Option<&std::ffi::OsStr>,
+    app_dirs: &[std::path::PathBuf],
+) -> Vec<EditorChoice> {
+    KNOWN_EDITORS
+        .iter()
+        .filter_map(|e| {
+            let (name, program) = locate_editor(e, path_var, app_dirs)?;
+            // On PATH the command stays the bare binary, as the user would type it.
+            let command = if find_on_path(e.bin, path_var).is_some() {
+                e.bin.to_string()
+            } else {
+                program.to_string_lossy().into_owned()
+            };
+            Some(EditorChoice { id: e.id.to_string(), name, command })
+        })
+        .collect()
+}
+
+/// The program to run for a configured editor command's first word: a known
+/// editor's bare binary resolves through `locate_editor` (so a saved `cursor`
+/// still opens after the app was renamed); anything else runs as written.
+pub(crate) fn resolve_editor_program(
+    program: &str,
+    path_var: Option<&std::ffi::OsStr>,
+    app_dirs: &[std::path::PathBuf],
+) -> std::path::PathBuf {
+    KNOWN_EDITORS
+        .iter()
+        .find(|e| e.bin == program)
+        .and_then(|e| locate_editor(e, path_var, app_dirs))
+        .map_or_else(|| std::path::PathBuf::from(program), |(_, p)| p)
+}
+
+/// The error shown when an editor command couldn't start: it names the command.
+pub(crate) fn editor_spawn_error(program: &str, e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        format!(
+            "Couldn't open the editor: `{program}` wasn't found. It isn't on PATH, \
+             or it links to an app that was moved or renamed."
+        )
+    } else {
+        format!("Couldn't open the editor: `{program}` didn't start ({e}).")
+    }
 }
 
 /// Split an editor command string into (program, args). Returns None if empty.
@@ -4971,48 +5078,59 @@ pub(crate) fn split_editor_command(cmd: &str) -> Option<(String, Vec<String>)> {
     Some((program, args))
 }
 
-/// Resolve which editor command to run: the configured override, else the
-/// first autodetected editor.
-fn resolve_editor_command() -> Option<String> {
+/// Resolve which editor to run, as (program, args): the configured override,
+/// else the first autodetected editor.
+fn resolve_editor() -> Option<(std::path::PathBuf, Vec<String>)> {
+    let path_var = std::env::var_os("PATH");
+    let app_dirs = editor_app_dirs();
     if let Ok(settings) = crate::settings::load_settings() {
-        if let Some(cmd) = settings.editor_command {
-            let trimmed = cmd.trim().to_string();
-            if !trimmed.is_empty() {
-                return Some(trimmed);
-            }
+        if let Some((program, args)) = settings
+            .editor_command
+            .as_deref()
+            .and_then(split_editor_command)
+        {
+            let program = resolve_editor_program(&program, path_var.as_deref(), &app_dirs);
+            return Some((program, args));
         }
     }
     KNOWN_EDITORS
         .iter()
-        .find(|(_, _, cmd)| binary_on_path(cmd))
-        .map(|(_, _, cmd)| cmd.to_string())
+        .find_map(|e| locate_editor(e, path_var.as_deref(), &app_dirs))
+        .map(|(_, program)| (program, Vec::new()))
 }
 
 #[tauri::command]
 pub async fn detect_editors() -> AppResult<Vec<EditorChoice>> {
-    Ok(KNOWN_EDITORS
-        .iter()
-        .filter(|(_, _, cmd)| binary_on_path(cmd))
-        .map(|(id, name, cmd)| EditorChoice {
-            id: id.to_string(),
-            name: name.to_string(),
-            command: cmd.to_string(),
-        })
-        .collect())
+    Ok(detect_editors_in(
+        std::env::var_os("PATH").as_deref(),
+        &editor_app_dirs(),
+    ))
 }
 
 #[tauri::command]
 pub async fn open_in_editor(path: String) -> AppResult<()> {
     let path = expand_tilde(&path);
-    if let Some(cmd) = resolve_editor_command() {
-        if let Some((program, args)) = split_editor_command(&cmd) {
-            std::process::Command::new(&program)
-                .args(&args)
-                .arg(&path)
-                .spawn()
-                .map_err(|e| AppError::Other(format!("Failed to open editor: {e}")))?;
-            return Ok(());
+    if let Some((program, args)) = resolve_editor() {
+        let shown = program.display().to_string();
+        let mut child = std::process::Command::new(&program)
+            .args(&args)
+            .arg(&path)
+            .spawn()
+            .map_err(|e| AppError::Other(editor_spawn_error(&shown, &e)))?;
+        // An editor CLI hands the path to its app and exits. One that fails
+        // straight away (its app gone) is reported, not swallowed.
+        for _ in 0..15 {
+            match child.try_wait() {
+                Ok(Some(status)) if !status.success() => {
+                    return Err(AppError::Other(format!(
+                        "Couldn't open the editor: `{shown}` failed ({status})."
+                    )));
+                }
+                Ok(Some(_)) | Err(_) => return Ok(()),
+                Ok(None) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            }
         }
+        return Ok(());
     }
     // No editor configured or detected — fall back to the OS default.
     open_file_in_system(path).await
@@ -5328,23 +5446,21 @@ fn restart_terminal_if_unheld(app: &AppHandle, state: &AppState, t: &crate::pty_
 
 /// [`restart_unheld_terminals`] for a Run session opened on a workspace's
 /// worktree, with the environment `create_session` gives one. `Ok(true)`
-/// while the workspace's mission ships nothing.
+/// while a mission there ships nothing (`ship_barrier::ships_nothing_at`).
 fn restart_session_if_unheld(
     app: &AppHandle,
     state: &AppState,
     t: &crate::pty_client::TerminalInfo,
     session: &Session,
 ) -> AppResult<bool> {
-    let ws = state.db.lock().workspace_by_path(&session.project_root).ok().flatten().map(|(id, _)| id);
-    let Some(ws) = ws else { return Ok(false) };
-    if !crate::permissions::mission_ships_nothing(&state.db.lock().active_mission_for_workspace(&ws)) {
+    if !crate::ship_barrier::ships_nothing_at(&state.db, &session.project_root) {
         return Ok(false);
     }
-    let Some(barrier) = unheld_barrier(app, state, t, crate::ship_barrier::terminal_env_for(&state.db, &ws))? else {
+    let Some(barrier) = unheld_barrier(app, state, t, crate::ship_barrier::terminal_env_for_root(&state.db, &session.project_root))? else {
         return Ok(true);
     };
     let mut guard = ContextGuard::auto_configure(&session.id, Path::new(&session.project_root));
-    if let Some(block) = crate::workspace_ports::ensure_for_root(&state.db.lock(), &session.project_root) {
+    if let Some(block) = crate::workspace_ports::ensure_for_root(&state.db, &session.project_root) {
         guard.set_ports(block);
     }
     let mut env = run_terminal_env(&guard, &session.agent.model);

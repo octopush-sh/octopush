@@ -310,6 +310,22 @@ describe("Stepper", () => {
     expect(value).toHaveTextContent("4");
   });
 
+  it("sits on the control edge in the segmented tray, its steps lucide icons with titles", () => {
+    render(<Stepper value={13} min={10} max={20} onChange={() => {}} ariaLabel="Editor font size" />);
+    const group = screen.getByRole("group", { name: "Editor font size" });
+    expect(group.className).toContain(SEGMENT_TRAY);
+    expect(group.className).toContain("border-octo-border-strong");
+    expect(group.className).not.toContain("border-octo-hairline");
+    for (const name of ["Decrease", "Increase"]) {
+      const button = screen.getByRole("button", { name });
+      expect(button).toHaveAttribute("title", name);
+      expect(button.querySelector("svg")).not.toBeNull();
+      expect(button.textContent).toBe("");
+      // A segment's 22px, so the tray is 28px like the small SegmentedControl.
+      expect(button.className).toContain("h-[22px]");
+    }
+  });
+
   it("keeps the keyboard on a button that reaches its limit", () => {
     let v = 8;
     const { rerender } = render(<Stepper value={v} max={9} onChange={(n) => (v = n)} ariaLabel="Size" />);

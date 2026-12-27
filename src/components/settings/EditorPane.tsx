@@ -5,6 +5,7 @@
 import { useEffect, useState } from "react";
 import { useEditorPrefs, FONT_MIN, FONT_MAX, TAB_WIDTHS } from "../../stores/editorPrefsStore";
 import { ipc } from "../../lib/ipc";
+import { tourId } from "../../lib/tour/ids";
 import type { EditorChoice } from "../../lib/types";
 import { SegmentedControl } from "../controls/SegmentedControl";
 import { Stepper } from "../controls/Stepper";
@@ -49,6 +50,7 @@ function FontSizeRow() {
   return (
     <SettingRow
       title="Font size"
+      tour={tourId("settings-editor-font-size")}
       help={`Editor text size in pixels, from ${FONT_MIN} to ${FONT_MAX}.`}
       control={
         <Stepper
@@ -105,6 +107,7 @@ function EditorCommandRow() {
     <SettingRow
       title="Editor command"
       htmlFor="editor-command-input"
+      tour={tourId("settings-editor-command")}
       help={
         <>
           Used by "Open in editor" in the rail. Leave empty to auto-detect.
