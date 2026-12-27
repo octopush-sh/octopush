@@ -286,16 +286,20 @@ impl Boundary {
     }
 }
 
-/// A short digest of the profile `command` runs under (`sandbox-exec -p
-/// <profile> …`), so the journal can tie a proof to a profile.
-fn profile_digest(command: &Command) -> Option<String> {
-    use sha2::{Digest, Sha256};
+/// The profile `command` runs under (`sandbox-exec -p <profile> …`).
+pub fn profile_of(command: &Command) -> Option<String> {
     let mut args = command.get_args();
     if args.next()? != "-p" {
         return None;
     }
-    let profile = args.next()?;
-    Some(Sha256::digest(profile.to_string_lossy().as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect())
+    Some(args.next()?.to_string_lossy().into_owned())
+}
+
+/// A short digest of [`profile_of`] `command`, so the journal can tie a proof
+/// to a profile.
+fn profile_digest(command: &Command) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    Some(Sha256::digest(profile_of(command)?.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect())
 }
 
 /// One of the checks [`Boundary::self_test`] runs.

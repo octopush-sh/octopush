@@ -616,6 +616,8 @@ fn an_api_result_says_whether_the_command_ran() {
         ("Denied by the director", None, true, CheckResult::Refused),
         ("Not run: keep_running is only available to Talk's main agent.", None, false, CheckResult::Refused),
         ("Sandbox unavailable — refusing to run the command unconfined: x", None, false, CheckResult::Refused),
+        ("The sandbox couldn't start, so nothing ran: macOS says \u{201c}Error reading string\u{201d}", None, false, CheckResult::Refused),
+        ("Failed to execute command: No such file or directory", None, false, CheckResult::Refused),
         ("Command timed out after 120s and was killed.", None, false, CheckResult::TimedOut),
         ("Command stopped by the director.", None, false, CheckResult::Unknown),
         // As `run_command` gives them: each line of the errors is marked.
@@ -633,6 +635,7 @@ fn an_api_result_says_whether_the_command_ran() {
         // Its own text is output, once it ended by itself.
         ("Not run: 0 suites", Some(0), false, CheckResult::Passed),
         ("Not run: 0 suites", Some(1), false, CheckResult::Failed),
+        ("The sandbox couldn't start, so nothing ran: my own words", Some(1), false, CheckResult::Failed),
     ] {
         let journal = [call.clone(), api_result(true, output, exit, refused)];
         assert_eq!(result_of(&journal, CheckClass::Test), Some(want), "{output}");
@@ -640,6 +643,38 @@ fn an_api_result_says_whether_the_command_ran() {
     // An entry from before the code was kept.
     let old = json!({ "kind": "tool_result", "ok": true, "detail": "running", "exitOk": false });
     assert_eq!(result_of(&[call, old], CheckClass::Test), Some(CheckResult::Failed));
+}
+
+/// A command that the sandbox never started is no test that ran: it neither
+/// passed nor failed, backs no claim, and takes nothing from an earlier run.
+#[test]
+fn a_command_the_sandbox_never_started_is_no_run() {
+    let call = |id: &str, command: &str| {
+        let mut e = json!({ "kind": "tool", "tool": "run_command", "callId": id });
+        note_command(&mut e, command, &scope());
+        e
+    };
+    let result = |id: &str, output: &str, exit: Option<i32>| {
+        let mut e = api_result(true, output, exit, false);
+        e["callId"] = json!(id);
+        e
+    };
+    let why = crate::orchestrator::sandbox::not_started("macOS says \u{201c}Error reading string\u{201d}");
+    let never = [call("a", "npm test"), result("a", &why, None)];
+    assert!(never[1].get("exitOk").is_none() && never[1].get("exitCode").is_none(), "{}", never[1]);
+    let evidence = from_journal(&never, &ArtifactKind::Diff, "All tests pass.");
+    assert_eq!(evidence.checks.iter().map(|c| c.result).collect::<Vec<_>>(), [CheckResult::Refused]);
+    assert!(!evidence.holds_a_pass());
+    assert_eq!(claim_state(&never, "All tests pass."), [ClaimState::NotRun]);
+    // What ran before it still counts, and what it would have changed it didn't.
+    let passed = [call("a", "npm test"), result("a", "3 passed", Some(0))];
+    for after in ["npm test", "git checkout main", "npm run format"] {
+        let journal = [&passed[..], &[call("b", after), result("b", &why, None)]].concat();
+        assert_eq!(result_of(&journal, CheckClass::Test), Some(CheckResult::Passed), "{after}");
+        assert_eq!(claim_state(&journal, "All tests pass."), [], "{after}");
+    }
+    let failed = [call("a", "npm test"), result("a", "3 failed", Some(1)), call("b", "npm test"), result("b", &why, None)];
+    assert_eq!(claim_state(&failed, "All tests pass."), [ClaimState::LastFailed]);
 }
 
 /// macOS's own bash (3.2) names no line when it can't open a file.

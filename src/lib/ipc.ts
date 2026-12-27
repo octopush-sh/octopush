@@ -444,7 +444,8 @@ export interface StageCheck {
   class: CheckClass;
   /** Its short label, credentials redacted. */
   command: string;
-  /** `refused`: stopped before it ran (a denial, the sandbox's boundary).
+  /** `refused`: stopped before it ran (a denial, the sandbox's boundary, a
+   *  sandbox that didn't start).
    *  `unknown`: it ran, and the journal can't tell how it went. */
   result: "passed" | "failed" | "timed_out" | "backgrounded" | "refused" | "unknown";
   /** How long it ran; null when the journal can't tell. */

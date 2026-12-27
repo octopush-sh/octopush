@@ -4251,12 +4251,29 @@ pub(crate) async fn run_confined(
     cancel: &std::sync::Arc<AtomicBool>,
     ships_nothing: bool,
 ) -> (String, bool) {
+    let (out, exit) = run_confined_exit(workspace, input, roots, cancel, ships_nothing).await;
+    (out, exit == Some(0))
+}
+
+/// [`run_confined`] with the command's exit code, when it ended by itself.
+pub(crate) async fn run_confined_exit(
+    workspace: &Path,
+    input: &serde_json::Value,
+    roots: Option<Vec<String>>,
+    cancel: &std::sync::Arc<AtomicBool>,
+    ships_nothing: bool,
+) -> (String, Option<i32>) {
     let (wp, input, flag) = (workspace.to_path_buf(), input.clone(), std::sync::Arc::clone(cancel));
     let run = move || run_command_kept(&wp, &input, roots.as_deref(), Some(&flag), ships_nothing, &[]);
-    tokio::task::spawn_blocking(run)
-        .await
-        .map(|(out, exit)| (out, exit == Some(0)))
-        .unwrap_or_else(|e| (format!("tool execution task failed: {e}"), false))
+    tokio::task::spawn_blocking(run).await.unwrap_or_else(|e| (format!("tool execution task failed: {e}"), None))
+}
+
+/// Whether a command was never started, from its exit and what was said of it
+/// ([`run_command_kept`]): one with an exit of its own ran, and one without
+/// was stopped here or never started. Pure.
+pub(crate) fn never_started(exit: Option<i32>, said: &str) -> bool {
+    let openings = ["Not run:", "Sandbox unavailable", "Failed to execute command:", crate::orchestrator::sandbox::NOT_STARTED];
+    exit.is_none() && openings.iter().any(|s| said.starts_with(s))
 }
 
 /// The built-in tool `name` on a blocking thread, so a long walk or command

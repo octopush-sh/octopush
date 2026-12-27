@@ -45,7 +45,8 @@ pub enum CheckResult {
     TimedOut,
     /// Started in the background: its result never came back to the stage.
     Backgrounded,
-    /// Refused before it ran (a denial, the sandbox's boundary).
+    /// Refused before it ran (a denial, the sandbox's boundary, a sandbox
+    /// that didn't start).
     Refused,
     /// It ran, and the journal can't tell how it went for the final code.
     Unknown,
@@ -261,11 +262,9 @@ pub fn api_result(ok: bool, output: &str, exit: Option<i32>, refused: bool) -> V
     // What `run_command` puts before each line of the errors.
     static MARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^\[stderr\] ").expect("error line pattern"));
     let mut entry = json!({ "kind": "tool_result", "ok": ok, "detail": crate::orchestrator::live::summarize(output) });
-    let never_ran = ["Not run:", "Sandbox unavailable", "Failed to execute command:"].iter().any(|s| output.starts_with(s));
     match exit {
-        _ if refused => entry["refused"] = json!(true),
+        _ if refused || crate::chat_engine::never_started(exit, output) => entry["refused"] = json!(true),
         Some(code) => note_exit(&mut entry, code.into()),
-        None if never_ran => entry["refused"] = json!(true),
         None => {}
     }
     note_output(&mut entry, exit == Some(0), &MARK.replace_all(output, ""));

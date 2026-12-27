@@ -570,6 +570,15 @@ impl Done {
     fn refused(text: String, action: String) -> Self {
         Self { text, ok: false, refused: Some(action), exit: None }
     }
+    /// `cmd` came to its end, and printed `out`: it ran ([`Self::ran`]), unless
+    /// `never_ran` says of what it printed that its sandbox didn't start it.
+    /// The boundary refused nothing then, so its receipt counts nothing.
+    fn ended(cmd: &str, out: String, exit: Option<i32>, never_ran: impl FnOnce(&str) -> Option<String>) -> Self {
+        match (exit != Some(0)).then(|| never_ran(&out)).flatten() {
+            Some(why) => Self::failed(why),
+            None => Self::ran(cmd, out, exit),
+        }
+    }
     /// `cmd` ran, and printed `out`. One that met the boundary on the way has
     /// no exit of its own: it may be the boundary's.
     fn ran(cmd: &str, mut out: String, exit: Option<i32>) -> Self {
@@ -1008,8 +1017,9 @@ impl StageTools {
             Ok(command) => command,
             Err(e) => return Done::refused(message(&e), format!("run {}", shown(cmd))),
         };
+        let profile = crate::orchestrator::boundary::profile_of(&command);
         let (out, exit) = crate::chat_engine::wait_command_bounded(command, timeout, Some(cancel));
-        Done::ran(cmd, out, exit)
+        Done::ended(cmd, out, exit, |said| crate::orchestrator::sandbox::never_ran(&profile?, said))
     }
 
     /// `read_file`, `list_files`, `grep` and `glob`, confined to the read

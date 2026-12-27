@@ -1228,6 +1228,22 @@ fn a_command_that_met_the_boundary_has_no_exit_of_its_own() {
     }
 }
 
+/// A command its sandbox never started has no exit and no output, and the
+/// boundary refused it nothing: the evidence reads it as not run.
+#[test]
+fn a_command_the_sandbox_never_started_did_not_run() {
+    use crate::orchestrator::{evidence::api_result, sandbox::not_started};
+    let why = || Some(not_started("macOS says \u{201c}Error reading string\u{201d}"));
+    let line = "[stderr] sandbox-exec: Error reading string";
+    let never = Done::ended("npm test", line.into(), Some(65), |said| (said == line).then(why).flatten());
+    assert_eq!(never, Done::failed(why().unwrap()));
+    let entry = api_result(true, &never.text, never.exit, never.refused.is_some());
+    assert!(entry["refused"] == true && entry.get("exitOk").is_none(), "{entry}");
+    // One that ran keeps its own exit, and one that passed isn't asked.
+    assert_eq!(Done::ended("npm test", "3 failed".into(), Some(1), |_| None), Done::ran("npm test", "3 failed".into(), Some(1)));
+    assert_eq!(Done::ended("npm test", "3 passed".into(), Some(0), |_| why()), Done::ran("npm test", "3 passed".into(), Some(0)));
+}
+
 // ─── Inside the real sandbox (macOS) ──────────────────────────────────────
 
 /// A first-build boundary around a fresh git project, in a stand-in home in

@@ -1152,15 +1152,18 @@ impl TalkProcs {
             None => (record.view(), String::new(), 0),
         };
         drop(st);
+        let ended = view.exit_code.filter(|_| !view.running);
+        // The sandbox itself may not have started it: no process, then, and no
+        // exit code of one.
+        if let Some(why) = profile.filter(|_| ended.is_some_and(|code| code != 0)).and_then(|p| crate::orchestrator::sandbox::never_ran(&p, &output)) {
+            let not_started = abandon(why);
+            self.tell(thread, Some(&record.workspace_id));
+            return not_started;
+        }
         // One that ended at once may have needed what its sandbox leaves out
         // (#1900), or gone on without it.
-        let ended = view.exit_code.filter(|_| !view.running);
         let output = match (spec.sandbox_roots.as_deref(), ended) {
-            (Some(roots), Some(code)) => {
-                // Or the sandbox itself didn't start it.
-                let never_ran = profile.filter(|_| code != 0).and_then(|p| crate::orchestrator::sandbox::never_ran(&p, &output));
-                never_ran.unwrap_or_else(|| crate::orchestrator::sandbox::note_left_out(output, code == 0, roots))
-            }
+            (Some(roots), Some(code)) => crate::orchestrator::sandbox::note_left_out(output, code == 0, roots),
             _ => output,
         };
         Ok(Started { view, output, cursor })
@@ -1960,9 +1963,12 @@ mod tests {
         // One that ended at once says what its sandbox left out (#1900; no
         // sandbox runs off macOS, so this reads the code).
         let start = include_str!("talk_procs.rs").split("mod tests {").next().unwrap();
-        assert!(start.contains("let ended = view.exit_code.filter(|_| !view.running);\n        let output = match (spec.sandbox_roots.as_deref(), ended) {\n"));
-        assert!(start.contains("let never_ran = profile.filter(|_| code != 0).and_then(|p| crate::orchestrator::sandbox::never_ran(&p, &output));\n"));
-        assert!(start.contains("never_ran.unwrap_or_else(|| crate::orchestrator::sandbox::note_left_out(output, code == 0, roots))\n"));
+        assert!(start.contains("let ended = view.exit_code.filter(|_| !view.running);\n") && start.contains("let output = match (spec.sandbox_roots.as_deref(), ended) {\n"));
+        assert!(start.contains("(Some(roots), Some(code)) => crate::orchestrator::sandbox::note_left_out(output, code == 0, roots),\n            _ => output,"));
+        // Before that, whether its sandbox started it at all: one that it
+        // didn't leaves no process, and no exit code to read.
+        let never = "profile.filter(|_| ended.is_some_and(|code| code != 0)).and_then(|p| crate::orchestrator::sandbox::never_ran(&p, &output)) {\n            let not_started = abandon(why);\n";
+        assert!(start.find(never).unwrap() < start.find("note_left_out(output, code == 0, roots)").unwrap());
         let promoted = promoted_result(&view, 600, "\x1b[1mbuilding\x1b[0m\r\n");
         assert!(promoted.starts_with("Still running after 600s, so it was moved to the conversation's live process panel"), "{promoted}");
         assert!(promoted.ends_with("Output so far:\nbuilding"), "{promoted}");

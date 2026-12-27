@@ -344,10 +344,18 @@ pub async fn run_once(state: &crate::state::AppState, ctx: &Context, recipe: &Re
     };
     let timeout = if recipe.kind == RecipeKind::Tests { TESTS_TIMEOUT_SECS } else { CLI_TIMEOUT_SECS };
     let input = serde_json::json!({ "command": command, "timeout_secs": timeout });
-    let (output, ok) = crate::chat_engine::run_confined(&ctx.root, &input, ctx.exec_roots(), &run.cancel, ctx.posture.ships_nothing).await;
+    let (output, exit) = crate::chat_engine::run_confined_exit(&ctx.root, &input, ctx.exec_roots(), &run.cancel, ctx.posture.ships_nothing).await;
     let stopped = run.cancel.load(Ordering::Relaxed);
     drop(run);
-    Outcome::Ran { ok: ok && !stopped, stopped, output: tail(&output) }
+    came_out(&output, exit, stopped)
+}
+
+/// How a run came out: one that was never started didn't fail. Pure.
+fn came_out(output: &str, exit: Option<i32>, stopped: bool) -> Outcome {
+    if crate::chat_engine::never_started(exit, output) {
+        return refused(output);
+    }
+    Outcome::Ran { ok: exit == Some(0) && !stopped, stopped, output: tail(output) }
 }
 
 /// Run `recipe` for the workspace `workspace_id` at `root`, in the
@@ -470,6 +478,26 @@ mod tests {
         let b = Run::begin("w-quit-b").unwrap();
         stop_all();
         assert!(a.cancel.load(Ordering::Relaxed) && b.cancel.load(Ordering::Relaxed));
+    }
+
+    /// A test run that was never started is no failed run.
+    #[test]
+    fn a_run_that_never_started_is_not_one_that_failed() {
+        let ran = |ok: bool, stopped: bool, output: &str| Outcome::Ran { ok, stopped, output: output.into() };
+        for why in [
+            crate::orchestrator::sandbox::not_started("macOS says \u{201c}Error reading string\u{201d}"),
+            "Sandbox unavailable \u{2014} refusing to run the command unconfined: x".to_string(),
+        ] {
+            assert_eq!(came_out(&why, None, false), Outcome::Refused { message: why.clone() });
+            // Its own words, from one that ran.
+            assert_eq!(came_out(&why, Some(1), false), ran(false, false, &why));
+        }
+        assert_eq!(came_out("3 passed", Some(0), false), ran(true, false, "3 passed"));
+        assert_eq!(came_out("3 failed", Some(1), false), ran(false, false, "3 failed"));
+        let timed_out = "Command timed out after 5s and was killed.";
+        assert_eq!(came_out(timed_out, None, false), ran(false, false, timed_out));
+        let stopped = "Command stopped by the director.";
+        assert_eq!(came_out(stopped, None, true), ran(false, true, stopped));
     }
 
     #[test]
