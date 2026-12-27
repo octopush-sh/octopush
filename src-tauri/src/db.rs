@@ -975,6 +975,11 @@ impl Db {
         // #1944: 1 while an Action stage waits, not started, for the director
         // to see files that two stages changed side by side.
         add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN held_same_files INTEGER NOT NULL DEFAULT 0")?;
+        // #1921: the worktree as the stage's last attempt left it (a dangling
+        // snapshot commit, `git_baseline::capture_baseline`), which a start
+        // that continues its session compares with the worktree then. NULL ⇒
+        // none was taken, or a start since cleared it.
+        add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN parked_snapshot TEXT")?;
         // The Routine that dispatched the run, stamped once at dispatch and
         // kept after the Routine fires again or is deleted. NULL ⇒ not a
         // Routine's run.
@@ -2166,7 +2171,21 @@ impl Db {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    /// The workspace whose worktree is `path`, as `(id, project_id)`.
+    /// Every workspace that has a worktree, archived ones too, in the order
+    /// they were made.
+    pub fn workspace_folders(&self) -> AppResult<Vec<WorkspaceFolder>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, worktree_path, status = 'archived' FROM workspaces WHERE worktree_path IS NOT NULL AND worktree_path != ''
+             ORDER BY created_at, rowid",
+        )?;
+        let rows = stmt.query_map([], |r| Ok(WorkspaceFolder { id: r.get(0)?, worktree: r.get(1)?, archived: r.get(2)? }))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// A workspace whose worktree is `path`, as `(id, project_id)`: any row's,
+    /// an archived one's too, so only for what belongs to one as well (its
+    /// spend). What asks which workspace a folder is now uses
+    /// `workspace::workspaces_at`.
     pub fn workspace_by_path(&self, path: &str) -> AppResult<Option<(String, String)>> {
         self.conn
             .query_row(
@@ -4505,6 +4524,21 @@ impl Db {
         stmt.query_row(params![workspace_id], |r| row_to_mission(r))
             .optional()
             .map_err(Into::into)
+    }
+
+    /// The missions a workspace has, or had when it was last on any: its
+    /// active ones, else those archived last (archiving a workspace archives
+    /// its missions with it).
+    pub fn last_missions_for_workspace(&self, workspace_id: &str) -> AppResult<Vec<MissionRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, workspace_id, project_id, intent, title, status, linked_issue_key, git_isolation, exec_isolation, payload, created_at, updated_at, archived_at
+             FROM missions m WHERE workspace_id = ?1 AND CASE
+                 WHEN EXISTS(SELECT 1 FROM missions WHERE workspace_id = ?1 AND status = 'active') THEN status = 'active'
+                 ELSE archived_at IS (SELECT MAX(archived_at) FROM missions WHERE workspace_id = ?1) END
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![workspace_id], row_to_mission)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     /// The `git_isolation` of an active mission on this workspace that DIFFERS
@@ -10720,6 +10754,21 @@ impl Db {
         Ok(())
     }
 
+    /// Persist the worktree as the stage's attempt left it (#1921), or clear it.
+    pub fn set_stage_parked_snapshot(&self, stage_id: &str, snapshot: Option<&str>) -> AppResult<()> {
+        self.conn.execute("UPDATE run_stages SET parked_snapshot = ?2 WHERE id = ?1", params![stage_id, snapshot])?;
+        Ok(())
+    }
+
+    /// The worktree as the stage's last attempt left it, when it was taken.
+    pub fn get_stage_parked_snapshot(&self, stage_id: &str) -> AppResult<Option<String>> {
+        let snapshot = self
+            .conn
+            .query_row("SELECT parked_snapshot FROM run_stages WHERE id = ?1", params![stage_id], |r| r.get::<_, Option<String>>(0))
+            .optional()?;
+        Ok(snapshot.flatten())
+    }
+
     /// Record which other stages could write in the worktree since this
     /// stage's attempt began (#1944); none is recorded too.
     pub fn set_stage_co_writers(&self, stage_id: &str, co: &[crate::orchestrator::parallel::CoWriter]) -> AppResult<()> {
@@ -10762,10 +10811,15 @@ impl Db {
     /// stage's session (#1483): the marker says `resumed`, and `touched` when
     /// another stage worked in the worktree since this one last did, so what
     /// this one checked before may no longer hold. Notices are no work.
-    pub fn append_stage_log_resumed(&self, run_id: &str, stage_id: &str) -> AppResult<()> {
+    /// `worktree` is how it compares with when the stage's session stopped
+    /// (#1921): `changed` (a hand edit while it waited, say) makes the marker
+    /// say `edited`, and `unknown` says `touched` too.
+    pub fn append_stage_log_resumed(&self, run_id: &str, stage_id: &str, worktree: Option<&str>) -> AppResult<()> {
+        let (edited, unsure) = (worktree == Some("changed"), worktree == Some("unknown"));
         self.conn.execute(
             "INSERT INTO stage_log (run_id, stage_id, entry)
-             SELECT ?1, ?2, CASE WHEN EXISTS (
+             SELECT ?1, ?2, CASE WHEN ?3 THEN '{\"kind\":\"reset\",\"resumed\":true,\"edited\":true}'
+             WHEN ?4 OR EXISTS (
                  SELECT 1 FROM stage_log other
                  WHERE other.run_id = ?1 AND other.stage_id <> ?2
                    AND CASE WHEN json_valid(other.entry) THEN json_extract(other.entry, '$.kind') END IN ('text', 'tool', 'tool_result')
@@ -10777,7 +10831,7 @@ impl Db {
                ) THEN '{\"kind\":\"reset\",\"resumed\":true,\"touched\":true}'
                ELSE '{\"kind\":\"reset\",\"resumed\":true}' END
              WHERE EXISTS (SELECT 1 FROM stage_log WHERE stage_id = ?2)",
-            params![run_id, stage_id],
+            params![run_id, stage_id, edited, unsure],
         )?;
         Ok(())
     }
@@ -11073,6 +11127,15 @@ pub struct StageCommits {
     /// Limit: a commit made in the same worktree by another process during
     /// the batch (Talk, a terminal, Review) still counts.
     pub new_tip: bool,
+}
+
+/// Where a workspace's worktree is, and whether the workspace is archived: an
+/// archived one keeps its path, which another can have by now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceFolder {
+    pub id: String,
+    pub worktree: String,
+    pub archived: bool,
 }
 
 #[derive(serde::Serialize, Clone, Debug)]

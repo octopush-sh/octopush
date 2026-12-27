@@ -848,7 +848,7 @@ fn sent_back(first: &str, starts: &[(&str, &str)], beside: bool) -> (usize, Vec<
         db.reset_run_stage(&a.id, None, Some("fix it")).unwrap();
         db.set_stage_co_writers(&a.id, &[]).unwrap();
         db.set_run_stage_status(&a.id, "running").unwrap();
-        db.append_stage_log_resumed(&c.run, &a.id).unwrap();
+        db.append_stage_log_resumed(&c.run, &a.id, None).unwrap();
         if !file.is_empty() {
             let at = chrono::Utc::now().timestamp_millis() + 1;
             let edit = serde_json::json!({ "kind": "tool", "tool": "edit_file", "hint": file, "files": [file], "at": at });

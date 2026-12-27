@@ -182,7 +182,7 @@ fn folded(name: &std::ffi::OsStr) -> String {
 
 /// Whether `a` and `b` are the same path, by components and as the volume
 /// compares names ([`folded`]).
-fn same_path(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     let low = |p: &Path| p.components().map(|c| folded(c.as_os_str())).collect::<Vec<_>>();
     low(a) == low(b)
 }

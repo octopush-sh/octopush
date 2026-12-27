@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use parking_lot::Mutex;
 
-use crate::db::{Db, WorkspaceRow};
+use crate::db::{Db, WorkspaceFolder, WorkspaceRow};
 use crate::error::{AppError, AppResult};
 
 
@@ -570,6 +570,40 @@ pub fn lock_managed_worktrees(db: &Mutex<Db>) -> usize {
         }
     }
     locked
+}
+
+/// The workspaces whose worktree is the folder `path`, in the order they were
+/// made: for a caller that has a folder and no workspace's id. More than one
+/// can be, archived ones among them. A folder is the same however it is written (through
+/// a link, with a trailing `/`, in another letter case where the disk ignores
+/// it), as the disk says; one the disk can't say of is compared by name, letter
+/// case ignored. The disk is read with `db` free.
+pub fn workspaces_at(db: &Mutex<Db>, path: &str) -> AppResult<Vec<WorkspaceFolder>> {
+    let rows = db.lock().workspace_folders()?;
+    let written = |path: &str| PathBuf::from(crate::commands::expand_tilde(path));
+    let here = written(path);
+    let here_on_disk = on_disk(&here);
+    let same = |other: &Path| {
+        // Components leave out a trailing `/`.
+        other.components().eq(here.components())
+            || match (here_on_disk, on_disk(other)) {
+                (Some(a), Some(b)) => a == b,
+                _ => crate::talk_guard::same_path(other, &here),
+            }
+    };
+    Ok(rows.into_iter().filter(|row| same(&written(&row.worktree))).collect())
+}
+
+/// Whether the folder `path` is some workspace's worktree, an archived one's
+/// too, or can't be ruled out: what is kept for the folder stays.
+pub fn is_a_worktree(db: &Mutex<Db>, path: &str) -> bool {
+    workspaces_at(db, path).map_or(true, |rows| !rows.is_empty())
+}
+
+/// Which folder `path` is on the disk (its device and inode, links followed).
+fn on_disk(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
 
 fn canonical_or(p: &Path) -> PathBuf {

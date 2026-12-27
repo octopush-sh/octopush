@@ -66,7 +66,7 @@ pub async fn create_session(
     // Auto-configure context from project root.
     let mut guard = ContextGuard::auto_configure(&id, root_path);
     // The workspace's port block (#1219), when the root is a workspace's worktree.
-    let ports = crate::workspace_ports::ensure_for_root(&state.db.lock(), &session.project_root);
+    let ports = crate::workspace_ports::ensure_for_root(&state.db, &session.project_root);
     if let Some(block) = ports {
         guard.set_ports(block);
     }
@@ -2021,14 +2021,11 @@ pub async fn delete_workspace(
     crate::fleet_status::refresh_later(&app);
 
     // Its sandbox build caches go with it, unless another workspace still
-    // sits at the same path (they key the cache by path, a trailing `/`
-    // ignored). Off the IPC thread: a cargo or npm cache can be large.
+    // has the same folder, an archived one too (it can be restored); one that
+    // can't be ruled out keeps them. Off the IPC thread: a cargo or npm cache
+    // can be large.
     if let Some(path) = db_path {
-        let trimmed = path.trim_end_matches('/').to_string();
-        let shared = [trimmed.clone(), format!("{trimmed}/")]
-            .iter()
-            .any(|p| state.db.lock().workspace_by_path(p).ok().flatten().is_some());
-        if !shared {
+        if !crate::workspace::is_a_worktree(&state.db, &path) {
             tauri::async_runtime::spawn_blocking(move || {
                 if let Err(e) = crate::orchestrator::sandbox::remove_workspace_build_caches(&path) {
                     tracing::warn!(error = %e, "could not remove the workspace's build caches");
@@ -5328,23 +5325,21 @@ fn restart_terminal_if_unheld(app: &AppHandle, state: &AppState, t: &crate::pty_
 
 /// [`restart_unheld_terminals`] for a Run session opened on a workspace's
 /// worktree, with the environment `create_session` gives one. `Ok(true)`
-/// while the workspace's mission ships nothing.
+/// while a mission there ships nothing (`ship_barrier::ships_nothing_at`).
 fn restart_session_if_unheld(
     app: &AppHandle,
     state: &AppState,
     t: &crate::pty_client::TerminalInfo,
     session: &Session,
 ) -> AppResult<bool> {
-    let ws = state.db.lock().workspace_by_path(&session.project_root).ok().flatten().map(|(id, _)| id);
-    let Some(ws) = ws else { return Ok(false) };
-    if !crate::permissions::mission_ships_nothing(&state.db.lock().active_mission_for_workspace(&ws)) {
+    if !crate::ship_barrier::ships_nothing_at(&state.db, &session.project_root) {
         return Ok(false);
     }
-    let Some(barrier) = unheld_barrier(app, state, t, crate::ship_barrier::terminal_env_for(&state.db, &ws))? else {
+    let Some(barrier) = unheld_barrier(app, state, t, crate::ship_barrier::terminal_env_for_root(&state.db, &session.project_root))? else {
         return Ok(true);
     };
     let mut guard = ContextGuard::auto_configure(&session.id, Path::new(&session.project_root));
-    if let Some(block) = crate::workspace_ports::ensure_for_root(&state.db.lock(), &session.project_root) {
+    if let Some(block) = crate::workspace_ports::ensure_for_root(&state.db, &session.project_root) {
         guard.set_ports(block);
     }
     let mut env = run_terminal_env(&guard, &session.agent.model);
