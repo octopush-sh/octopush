@@ -1,0 +1,21 @@
+{
+  "models": [
+    {
+      "name": "sample-coder:7b",
+      "model": "sample-coder:7b",
+      "size": 6654289920,
+      "digest": "0000000000000000000000000000000000000000000000000000000000000001",
+      "details": {
+        "parent_model": "",
+        "format": "gguf",
+        "family": "qwen2",
+        "families": ["qwen2"],
+        "parameter_size": "7.6B",
+        "quantization_level": "Q4_K_M"
+      },
+      "expires_at": "2026-12-27T10:05:00.000000+01:00",
+      "size_vram": 6654289920,
+      "context_length": 8192
+    }
+  ]
+}

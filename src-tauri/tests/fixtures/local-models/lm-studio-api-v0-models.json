@@ -1,0 +1,41 @@
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "sample-coder-14b-instruct",
+      "object": "model",
+      "type": "llm",
+      "publisher": "sample-publisher",
+      "arch": "qwen2",
+      "compatibility_type": "gguf",
+      "quantization": "Q4_K_M",
+      "state": "loaded",
+      "max_context_length": 32768,
+      "loaded_context_length": 16384,
+      "capabilities": ["tool_use"]
+    },
+    {
+      "id": "sample-vision-7b",
+      "object": "model",
+      "type": "vlm",
+      "publisher": "sample-publisher",
+      "arch": "qwen2_vl",
+      "compatibility_type": "mlx",
+      "quantization": "4bit",
+      "state": "not-loaded",
+      "max_context_length": 32768,
+      "capabilities": []
+    },
+    {
+      "id": "sample-older-8b",
+      "object": "model",
+      "type": "llm",
+      "publisher": "sample-publisher",
+      "arch": "llama",
+      "compatibility_type": "gguf",
+      "quantization": "Q8_0",
+      "state": "not-loaded",
+      "max_context_length": 8192
+    }
+  ]
+}

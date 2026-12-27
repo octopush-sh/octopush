@@ -1,0 +1,21 @@
+{
+  "license": "a made-up license line for the test",
+  "modelfile": "# a made-up modelfile for the test\nFROM sample-vision:11b\n",
+  "parameters": "temperature 0.6",
+  "template": "{{ .Prompt }}",
+  "details": {
+    "parent_model": "",
+    "format": "gguf",
+    "family": "mllama",
+    "families": ["mllama"],
+    "parameter_size": "10.7B",
+    "quantization_level": "Q4_K_M"
+  },
+  "model_info": {
+    "general.architecture": "mllama",
+    "general.parameter_count": 9775701536,
+    "mllama.context_length": 131072
+  },
+  "capabilities": ["completion", "vision"],
+  "modified_at": "2026-12-02T09:00:00.000000+01:00"
+}

@@ -7024,6 +7024,19 @@ pub async fn detect_connections(state: State<'_, AppState>) -> AppResult<crate::
     Ok(crate::connection::detect(providers, keys, base_urls, preferred).await)
 }
 
+/// What the model server behind `provider_name` has: each model's size,
+/// quantisation, contexts, tools and vision, asked of the server itself
+/// (`local_models::discover`). Only the builtin `ollama` and the person's own
+/// providers, and only on a base URL on this Mac; any other is never asked.
+/// No key is sent, no redirect followed, all of it within 3 s. Never cached.
+#[tauri::command]
+pub async fn discover_local_models(state: State<'_, AppState>, provider_name: String) -> AppResult<crate::local_models::LocalModels> {
+    let providers: Vec<crate::provider_router::ProviderConfig> =
+        state.router.lock().list_providers().into_iter().cloned().collect();
+    let base_urls = crate::settings::load_settings().unwrap_or_default().provider_base_urls;
+    crate::local_models::discover(&providers, &base_urls, &provider_name, crate::local_models::DISCOVERY_BUDGET).await
+}
+
 /// "Use Claude Code": `claude auth status --json` (only on this click; up to
 /// 15 s, since it may refresh the sign-in) and `claude --version`. The
 /// sign-in end it reports is stored like Readiness's Check again; signed in,
