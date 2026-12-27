@@ -4823,84 +4823,14 @@ impl Db {
             .unwrap();
     }
 
-    /// Worked seconds for a mission in `[from, to]` = the UNION of its span
-    /// intervals (overlapping surfaces counted once), plus a display-only
-    /// per-surface breakdown (raw, may exceed the union).
-    fn mission_spans_summary(
-        &self,
-        mission_id: &str,
-        from: &str,
-        to: &str,
-    ) -> AppResult<(i64, Vec<LogbookSurfaceSecs>)> {
-        let mut stmt = self.conn.prepare(
-            "SELECT surface, started_at, ended_at FROM work_spans
-             WHERE mission_id = ?1 AND started_at <= ?3 AND ended_at >= ?2
-             ORDER BY started_at ASC",
-        )?;
-        let rows: Vec<(String, String, String)> = stmt
-            .query_map(params![mission_id, from, to], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        let (from_s, to_s) = (parse_epoch(from), parse_epoch(to));
-        let mut intervals: Vec<(i64, i64)> = Vec::new();
-        let mut per: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
-        for (surface, s, e) in &rows {
-            let a = parse_epoch(s).max(from_s);
-            let b = parse_epoch(e).min(to_s);
-            if b <= a {
-                continue;
-            }
-            intervals.push((a, b));
-            *per.entry(surface.clone()).or_insert(0) += b - a;
-        }
-        intervals.sort_by_key(|iv| iv.0);
-        let mut total = 0i64;
-        let mut cur: Option<(i64, i64)> = None;
-        for (a, b) in intervals {
-            match cur {
-                None => cur = Some((a, b)),
-                Some((ca, cb)) if a <= cb => cur = Some((ca, cb.max(b))),
-                Some((ca, cb)) => {
-                    total += cb - ca;
-                    cur = Some((a, b));
-                }
-            }
-        }
-        if let Some((ca, cb)) = cur {
-            total += cb - ca;
-        }
-        let mut per_vec: Vec<LogbookSurfaceSecs> =
-            per.into_iter().map(|(surface, secs)| LogbookSurfaceSecs { surface, secs }).collect();
-        per_vec.sort_by(|a, b| b.secs.cmp(&a.secs));
-        Ok((total, per_vec))
-    }
-
-    /// (savings_usd, runs_count) for a mission's DIRECT runs in `[from, to]`.
-    /// Savings = baseline − actual, DIRECT-only (only runs carry a baseline).
-    fn mission_run_stats(&self, mission_id: &str, from: &str, to: &str) -> AppResult<(f64, i64)> {
-        self.conn
-            .query_row(
-                "SELECT COALESCE(SUM(MAX(baseline_usd - cost_usd, 0)), 0.0), COUNT(*)
-                 FROM runs WHERE mission_id = ?1 AND created_at >= ?2 AND created_at <= ?3",
-                params![mission_id, from, to],
-                |r| Ok((r.get::<_, f64>(0)?, r.get::<_, i64>(1)?)),
-            )
-            .map_err(Into::into)
-    }
-
-    fn mission_message_count(&self, mission_id: &str, from: &str, to: &str) -> AppResult<i64> {
-        self.conn
-            .query_row(
-                "SELECT COUNT(*) FROM chat_messages cm
-                 JOIN chat_threads ct ON ct.id = cm.thread_id
-                 WHERE ct.mission_id = ?1 AND cm.created_at >= ?2 AND cm.created_at <= ?3",
-                params![mission_id, from, to],
-                |r| r.get(0),
-            )
-            .map_err(Into::into)
-    }
-
     /// The Logbook rollup: hours (span union) + cost + savings + counts per
-    /// mission, for a mission / project / global scope over `[from, to]`.
+    /// mission, for a mission / project / global scope over `[from, to]`, in
+    /// one query (#2017). Archived missions count: archiving is what a shipped
+    /// mission gets. In a project or global scope an archived one is listed
+    /// only when it logged something in the period; an open one always is.
+    /// Savings = baseline − actual, DIRECT-only (only runs carry a baseline).
+    /// Cost rolls up `spend_events` by the denormalized `mission_id`, as
+    /// [`Self::mission_spend`] does.
     pub fn logbook_summary(
         &self,
         scope_type: &str,
@@ -4908,46 +4838,105 @@ impl Db {
         from: &str,
         to: &str,
     ) -> AppResult<Vec<LogbookMissionRow>> {
-        let missions: Vec<MissionRow> = match scope_type {
-            "mission" => {
-                let id = scope_id
-                    .ok_or_else(|| crate::error::AppError::Other("mission scope needs an id".into()))?;
-                self.get_mission(id)?.into_iter().collect()
-            }
-            "project" => {
-                let id = scope_id
-                    .ok_or_else(|| crate::error::AppError::Other("project scope needs an id".into()))?;
-                self.list_missions(id)?
-            }
-            "global" => {
-                let mut stmt = self.conn.prepare(
-                    "SELECT id, workspace_id, project_id, intent, title, status, linked_issue_key, git_isolation, exec_isolation, payload, created_at, updated_at, archived_at
-                     FROM missions WHERE status != 'archived' ORDER BY created_at ASC",
-                )?;
-                let rows = stmt.query_map([], |r| row_to_mission(r))?;
-                rows.collect::<Result<Vec<_>, _>>()?
-            }
+        let (scope, id) = match scope_type {
+            "mission" => (
+                "m.id = ?1",
+                Some(scope_id.ok_or_else(|| crate::error::AppError::Other("mission scope needs an id".into()))?),
+            ),
+            "project" => (
+                "m.project_id = ?1",
+                Some(scope_id.ok_or_else(|| crate::error::AppError::Other("project scope needs an id".into()))?),
+            ),
+            "global" => ("?1 IS NULL", None),
             other => {
                 return Err(crate::error::AppError::Other(format!("unknown logbook scope '{other}'")))
             }
         };
+        // One row per span of a mission in the period (or one with no span),
+        // each carrying its mission's figures; ordered so a mission's rows
+        // are together.
+        let mut stmt = self.conn.prepare(&format!(
+            "WITH ms AS MATERIALIZED (
+                 SELECT m.id, m.title, m.intent, m.status, m.created_at FROM missions m WHERE {scope}),
+             spend AS (
+                 SELECT s.mission_id AS mission, SUM(s.cost_usd) AS usd FROM spend_events s
+                 WHERE s.mission_id IN (SELECT id FROM ms) AND s.ts_utc >= ?2 AND s.ts_utc <= ?3
+                 GROUP BY s.mission_id),
+             ran AS (
+                 SELECT r.mission_id AS mission, SUM(MAX(r.baseline_usd - r.cost_usd, 0)) AS saved, COUNT(*) AS n
+                 FROM runs r
+                 WHERE r.mission_id IN (SELECT id FROM ms) AND r.created_at >= ?2 AND r.created_at <= ?3
+                 GROUP BY r.mission_id),
+             said AS (
+                 SELECT ct.mission_id AS mission, COUNT(*) AS n
+                 FROM chat_threads ct JOIN chat_messages cm ON cm.thread_id = ct.id
+                 WHERE ct.mission_id IN (SELECT id FROM ms) AND cm.created_at >= ?2 AND cm.created_at <= ?3
+                 GROUP BY ct.mission_id)
+             SELECT ms.id, ms.title, ms.intent, ms.status,
+                    COALESCE(spend.usd, 0.0), spend.mission IS NOT NULL,
+                    COALESCE(ran.saved, 0.0), COALESCE(ran.n, 0), COALESCE(said.n, 0),
+                    w.surface, w.started_at, w.ended_at
+             FROM ms
+             LEFT JOIN spend ON spend.mission = ms.id
+             LEFT JOIN ran ON ran.mission = ms.id
+             LEFT JOIN said ON said.mission = ms.id
+             LEFT JOIN work_spans w ON w.mission_id = ms.id AND w.started_at <= ?3 AND w.ended_at >= ?2
+             ORDER BY ms.created_at ASC, ms.id ASC",
+        ))?;
+        struct Line {
+            id: String,
+            title: String,
+            intent: String,
+            status: String,
+            cost_usd: f64,
+            spent: bool,
+            savings_usd: f64,
+            runs_count: i64,
+            messages_count: i64,
+            span: Option<(String, String, String)>,
+        }
+        let lines = stmt
+            .query_map(params![id, from, to], |r| {
+                let surface: Option<String> = r.get(9)?;
+                let span = surface.map(|s| Ok::<_, rusqlite::Error>((s, r.get(10)?, r.get(11)?))).transpose()?;
+                Ok(Line {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    intent: r.get(2)?,
+                    status: r.get(3)?,
+                    cost_usd: r.get(4)?,
+                    spent: r.get(5)?,
+                    savings_usd: r.get(6)?,
+                    runs_count: r.get(7)?,
+                    messages_count: r.get(8)?,
+                    span,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
 
-        let mut out = Vec::with_capacity(missions.len());
-        for m in missions {
-            let (cost_usd, _tokens) = self.mission_spend(&m.id, from, to)?;
-            let (hours_secs, per_surface) = self.mission_spans_summary(&m.id, from, to)?;
-            let (savings_usd, runs_count) = self.mission_run_stats(&m.id, from, to)?;
-            let messages_count = self.mission_message_count(&m.id, from, to)?;
+        let (from_s, to_s) = (parse_epoch(from), parse_epoch(to));
+        let mut out = Vec::new();
+        let mut rest = lines.as_slice();
+        while let Some(first) = rest.first() {
+            let n = rest.iter().take_while(|l| l.id == first.id).count();
+            let (group, next) = rest.split_at(n);
+            rest = next;
+            let spans: Vec<&(String, String, String)> = group.iter().filter_map(|l| l.span.as_ref()).collect();
+            let (hours_secs, per_surface) = worked_secs(&spans, from_s, to_s);
+            let logged = first.spent || first.runs_count > 0 || first.messages_count > 0 || !per_surface.is_empty();
+            if scope_type != "mission" && first.status == "archived" && !logged {
+                continue;
+            }
             out.push(LogbookMissionRow {
-                mission_id: m.id,
-                title: m.title,
-                intent: m.intent,
-                status: m.status,
+                mission_id: first.id.clone(),
+                title: first.title.clone(),
+                intent: first.intent.clone(),
+                status: first.status.clone(),
                 hours_secs,
-                cost_usd,
-                savings_usd,
-                runs_count,
-                messages_count,
+                cost_usd: first.cost_usd,
+                savings_usd: first.savings_usd,
+                runs_count: first.runs_count,
+                messages_count: first.messages_count,
                 per_surface,
             });
         }
@@ -7906,7 +7895,7 @@ impl Db {
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
         // Stamp the run's mission at birth so DIRECT spend/savings/run-count roll
-        // up in the Logbook. `record_direct_spend` and `mission_run_stats` both
+        // up in the Logbook. `record_direct_spend` and `logbook_summary` both
         // read `runs.mission_id`; without this they'd stay NULL forever (only the
         // one-shot backfill ever wrote the column otherwise).
         let mission_id = self
@@ -12337,6 +12326,44 @@ pub struct LogbookMissionRow {
     pub runs_count: i64,
     pub messages_count: i64,
     pub per_surface: Vec<LogbookSurfaceSecs>,
+}
+
+/// Worked seconds of one mission's `(surface, started_at, ended_at)` spans,
+/// clipped to `[from, to]` (epoch seconds) = the UNION of their intervals
+/// (overlapping surfaces counted once), plus a display-only per-surface
+/// breakdown (raw, may exceed the union).
+fn worked_secs(spans: &[&(String, String, String)], from: i64, to: i64) -> (i64, Vec<LogbookSurfaceSecs>) {
+    let mut intervals: Vec<(i64, i64)> = Vec::new();
+    let mut per: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    for (surface, s, e) in spans.iter().copied() {
+        let a = parse_epoch(s).max(from);
+        let b = parse_epoch(e).min(to);
+        if b <= a {
+            continue;
+        }
+        intervals.push((a, b));
+        *per.entry(surface.clone()).or_insert(0) += b - a;
+    }
+    intervals.sort_by_key(|iv| iv.0);
+    let mut total = 0i64;
+    let mut cur: Option<(i64, i64)> = None;
+    for (a, b) in intervals {
+        match cur {
+            None => cur = Some((a, b)),
+            Some((ca, cb)) if a <= cb => cur = Some((ca, cb.max(b))),
+            Some((ca, cb)) => {
+                total += cb - ca;
+                cur = Some((a, b));
+            }
+        }
+    }
+    if let Some((ca, cb)) = cur {
+        total += cb - ca;
+    }
+    let mut per_vec: Vec<LogbookSurfaceSecs> =
+        per.into_iter().map(|(surface, secs)| LogbookSurfaceSecs { surface, secs }).collect();
+    per_vec.sort_by(|a, b| b.secs.cmp(&a.secs));
+    (total, per_vec)
 }
 
 /// RFC3339 → epoch seconds (0 on parse failure — callers pass Utc timestamps).

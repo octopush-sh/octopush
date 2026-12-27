@@ -1,6 +1,6 @@
 import { tourId } from "../lib/tour/ids";
 import { useEffect, useMemo, useState } from "react";
-import { Copy, Lock } from "lucide-react";
+import { Archive, Copy, Lock } from "lucide-react";
 import { OverlayRoom, RoomClose, RoomHeader } from "./primitives/OverlayRoom";
 import { Button } from "./controls/Button";
 import { SEGMENT_TRAY, segmentClass } from "./controls/SegmentedControl";
@@ -240,7 +240,7 @@ export function LogbookRoom({ open, onClose, project }: Props) {
             {hasRows ? (
               <LogbookTable rows={sorted} />
             ) : (
-              <p className="mt-6 text-[13px] text-octo-sage">No open missions to list.</p>
+              <p className="mt-6 text-[13px] text-octo-sage">No mission logged work in this period.</p>
             )}
           </>
         )}
@@ -303,6 +303,7 @@ function Segmented({
 }
 
 function LogbookTable({ rows }: { rows: LogbookMissionRow[] }) {
+  const firstArchived = rows.find((r) => r.status === "archived")?.missionId;
   return (
     <table className="mt-6 w-full border-collapse text-[13px]">
       <thead>
@@ -330,6 +331,17 @@ function LogbookTable({ rows }: { rows: LogbookMissionRow[] }) {
                   <span className="truncate text-octo-ivory" title={r.title}>
                     {r.title}
                   </span>
+                  {r.status === "archived" && (
+                    <span
+                      role="img"
+                      aria-label="Archived"
+                      title="Archived: counted in the totals"
+                      data-tour={r.missionId === firstArchived ? tourId("logbook-archived") : undefined}
+                      className="flex shrink-0 text-octo-mute"
+                    >
+                      <Archive size={12} aria-hidden />
+                    </span>
+                  )}
                 </span>
               </td>
               <td className="octo-tabular py-2.5 pr-4 text-right font-mono text-[12px] text-octo-sage">

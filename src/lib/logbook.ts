@@ -95,7 +95,7 @@ export function logbookToMarkdown(
   lines.push("| --- | --- | ---: | ---: | ---: | ---: | ---: |");
   for (const r of [...rows].sort((a, b) => b.costUsd - a.costUsd)) {
     // Guard the pipe so a mission title can't break the table.
-    const title = r.title.replace(/\|/g, "\\|");
+    const title = r.title.replace(/\|/g, "\\|") + (r.status === "archived" ? " (archived)" : "");
     lines.push(
       `| ${title} | ${r.intent} | ${fmtHours(r.hoursSecs)} | ${formatUsd(r.costUsd)} | ` +
         `${formatUsd(r.savingsUsd)} | ${r.runsCount} | ${r.messagesCount} |`,
