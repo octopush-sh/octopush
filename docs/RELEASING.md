@@ -137,9 +137,13 @@ twice a day ([`ROUTINES.md`](ROUTINES.md)):
   that aren't just a release bump, CI is green on main's head, and no `release`
   workflow run is in progress. In Actions it waits up to 30 min for main's CI
   to finish, and it re-runs a CI run whose only problem was a job GitHub never
-  gave a runner (macOS capacity). Such a run gets 8 attempts in all, shared by
-  everything that re-runs it ([`ROUTINES.md`](ROUTINES.md#runs-that-never-got-a-runner)).
-  Off Actions it doesn't wait.
+  gave a runner (macOS capacity). If main moves meanwhile, it waits for the new
+  head's CI, within the same 30 min. Exit 1 means nothing to cut now (no
+  changes, a red main, a release running); 3 that the wait ended with no result,
+  which fails the workflow run and is said in its summary. A run that found no
+  runner gets 8 attempts in all, shared by everything that re-runs it
+  ([`ROUTINES.md`](ROUTINES.md#runs-that-never-got-a-runner)). Off Actions it
+  doesn't wait.
 - **`run`** computes the next patch version, and in a temporary worktree of
   `origin/main`: creates `release/v<next>`, runs `npm ci`, `node
   scripts/whats-new.mjs collect <next> --since v<prev>`, `npm run clips:record --

@@ -6,7 +6,9 @@
 #
 #   check   exit 0 when origin/main has commits since the latest v* tag that are
 #           not only a release bump, CI is green on main's head, and no
-#           `release` workflow run is in progress; else 1; errors: 2
+#           `release` workflow run is in progress; else 1; errors: 2; 3 when it
+#           waited for that CI (Actions only) and no result came: there is
+#           something to release, and nobody can say yet whether it is green
 #   run     cut the next patch version: temp worktree of origin/main → branch
 #           release/v<next> → collect changesets → (record clips) → bump →
 #           commit → PR (label `release`) → wait for CI → merge → tag v<next>.
@@ -105,6 +107,8 @@ real_changes() {
   g log --format=%s "$1..origin/main" | grep -vE '^chore: release v[0-9]|^Merge pull request #[0-9]+ from [^ ]+/release/v[0-9]' || true
 }
 
+count() { echo "$1" | wc -l | tr -d ' '; }   # lines of a non-empty text
+
 # on | off | incomplete (a queue that doesn't require CI's checks): merge-queue.mjs
 # decides, the one place that knows which checks those are. Non-zero when unreadable.
 queue_mode() {
@@ -129,31 +133,41 @@ release_in_progress() {
     --jq '[.workflow_runs[] | select(.status != "completed")] | length'
 }
 
-# Main's CI for `sha` once it settles: waits while it runs, or can't be read
-# (up to MAIN_CI_WAIT in all, re-runs included), and re-runs a run that only
-# lost its macOS runner. Prints success | failure | pending | none | starved (no
-# more re-runs); returns non-zero only when GitHub still can't be read at the end.
+# CI on main's head once it settles: waits while it runs, or can't be read (up
+# to MAIN_CI_WAIT in all, re-runs and new heads included), and re-runs a run that
+# only lost its macOS runner. It reads main again before each look: a merge
+# during the wait cancels the older commit's run (ci.yml), so that one's result
+# never comes and the new head's is the one to wait for (#2128). Prints
+# "<state> <sha>", the state success | failure | pending | none (no run, or a
+# cancelled one) | starved (no more re-runs); returns non-zero only when GitHub
+# still can't be read at the end.
 main_ci_settled() {
-  local sha="$1" verdict ci id attempt rc retries=0 start=$SECONDS
+  local sha="" head verdict ci id attempt rc retries=0 start=$SECONDS
   while :; do
+    head="$(g rev-parse origin/main)"
+    if [[ "$head" != "$sha" ]]; then
+      [[ -z "$sha" ]] || echo "main moved to $head during the wait — waiting for its CI instead" >&2
+      sha="$head"; retries=0
+    fi
     verdict="$(ci_verdict_for "$REPO" "$sha")" || verdict=unreadable
     read -r ci id attempt <<< "$verdict"
     case "$ci" in
-      success|failure) echo "$ci"; return 0 ;;
+      success|failure) echo "$ci $sha"; return 0 ;;
       starved)
-        if [[ "$retries" -ge "$CI_STARVED_RETRIES" ]]; then echo starved; return 0; fi
+        if [[ "$retries" -ge "$CI_STARVED_RETRIES" ]]; then echo "starved $sha"; return 0; fi
         echo "main's CI run $id only lost its runner — re-running it ($((retries + 1)))" >&2
         rerun_starved_run "$REPO" "$id" "$attempt" && rc=0 || rc=$?
         case "$rc" in
           0) retries=$((retries + 1)); ci=pending ;;
-          1) echo starved; return 0 ;;
+          1) echo "starved $sha"; return 0 ;;
         esac ;;
     esac
     if (( SECONDS - start >= MAIN_CI_WAIT )); then
       [[ "$ci" != unreadable ]] || return 1
-      echo "$ci"; return 0
+      echo "$ci $sha"; return 0
     fi
     sleep "$CI_POLL"
+    g fetch --quiet --tags --force origin main || echo "git fetch origin failed — looking at the same commit again" >&2
   done
 }
 
@@ -168,9 +182,10 @@ pending_version() {
   if [[ "$mv" == "$(next_after "$prev")" ]] && ! abandoned "$mv"; then echo "$mv"; fi
 }
 
-# Prints a one-line reason; returns 0 (fire) / 1 (nothing to do). Errors exit 2.
+# Prints a one-line reason; returns 0 (fire) / 1 (nothing to do) / 3 (it waited
+# for main's CI and no result came). Errors exit 2.
 should_release() {
-  local prev changes sha ci busy
+  local prev changes settled sha ci busy
   prev="$(latest_tag)"
   [[ -n "$prev" ]] || die "no v* tag found — cut the first release by hand"
   changes="$(real_changes "$prev")"
@@ -185,12 +200,17 @@ should_release() {
     echo "v$pending is merged on main but not tagged — verifying it"
     return 0
   fi
-  sha="$(g rev-parse origin/main)"
-  ci="$(main_ci_settled "$sha")" || die "could not read CI status for main ($sha)"
+  settled="$(main_ci_settled)" || die "could not read CI status for main ($(g rev-parse origin/main))"
+  read -r ci sha <<< "$settled"
+  changes="$(real_changes "$prev")"   # main may have moved during the wait
+  if [[ "$ci" != success && "$ci" != failure ]] && (( MAIN_CI_WAIT > 0 )); then
+    echo "CI on main ($sha) is $ci, and the wait for it is over (at most $((MAIN_CI_WAIT / 60)) min): gave up with $(count "$changes") change(s) since $prev unreleased"
+    return 3
+  fi
   if [[ "$ci" != "success" ]]; then echo "CI on main ($sha) is $ci — waiting"; return 1; fi
   busy="$(release_in_progress)" || die "could not list release workflow runs"
   if [[ "$busy" != "0" ]]; then echo "a release workflow run is in progress"; return 1; fi
-  echo "$(echo "$changes" | wc -l | tr -d ' ') change(s) on main since $prev, CI green"
+  echo "$(count "$changes") change(s) on main since $prev, CI green"
   return 0
 }
 
@@ -300,7 +320,11 @@ do_run() {
   local reason rc prev next main_version merge head tested
   reason="$(should_release)" && rc=0 || rc=$?
   echo "$reason"
-  [[ "$rc" == 0 ]] || exit "$rc"   # 1 = nothing to do, 2 = the check itself failed
+  if [[ "$rc" != 0 ]]; then   # 1 = nothing to do, 2 = the check itself failed, 3 = no result from main's CI
+    # `check` said yes a moment ago, so main moved since: the summary says what stopped it.
+    [[ -z "${GITHUB_STEP_SUMMARY:-}" ]] || echo "**No beta after all**: ${reason:-the check failed, see the log}" >> "$GITHUB_STEP_SUMMARY"
+    exit "$rc"
+  fi
   prev="$(latest_tag)"; prev="${prev#v}"
   next="$(next_after "$prev")"
   main_version="$(main_pkg_version)"
