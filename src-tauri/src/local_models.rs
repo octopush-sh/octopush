@@ -417,10 +417,13 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
-    fn fixture(rel: &str) -> String {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/local-models").join(rel);
-        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
-    }
+    const OLLAMA_TAGS: &str = include_str!("../tests/fixtures/local-models/ollama-api-tags.json");
+    const OLLAMA_PS: &str = include_str!("../tests/fixtures/local-models/ollama-api-ps.json");
+    const OLLAMA_SHOW_CODER: &str = include_str!("../tests/fixtures/local-models/ollama-api-show-coder.json");
+    const OLLAMA_SHOW_VISION: &str = include_str!("../tests/fixtures/local-models/ollama-api-show-vision.json");
+    const OLLAMA_SHOW_NO_CAPABILITIES: &str = include_str!("../tests/fixtures/local-models/ollama-api-show-no-capabilities.json");
+    const LM_STUDIO_V0_MODELS: &str = include_str!("../tests/fixtures/local-models/lm-studio-api-v0-models.json");
+    const V1_MODELS: &str = include_str!("../tests/fixtures/local-models/v1-models.json");
 
     fn http(status: &str, body: &str) -> Option<String> {
         Some(format!(
@@ -490,18 +493,18 @@ mod tests {
 
     fn ollama_show(model: &str) -> Option<String> {
         match model {
-            "sample-coder:7b" => http("200 OK", &fixture("ollama-api-show-coder.json")),
-            "sample-vision:11b" => http("200 OK", &fixture("ollama-api-show-vision.json")),
-            "sample-old:3b" => http("200 OK", &fixture("ollama-api-show-no-capabilities.json")),
+            "sample-coder:7b" => http("200 OK", OLLAMA_SHOW_CODER),
+            "sample-vision:11b" => http("200 OK", OLLAMA_SHOW_VISION),
+            "sample-old:3b" => http("200 OK", OLLAMA_SHOW_NO_CAPABILITIES),
             _ => not_found(),
         }
     }
 
     fn ollama(req: &str) -> Option<String> {
         if req.starts_with("GET /api/tags ") {
-            http("200 OK", &fixture("ollama-api-tags.json"))
+            http("200 OK", OLLAMA_TAGS)
         } else if req.starts_with("GET /api/ps ") {
-            http("200 OK", &fixture("ollama-api-ps.json"))
+            http("200 OK", OLLAMA_PS)
         } else if req.starts_with("POST /api/show ") {
             ollama_show(&asked_model(req))
         } else {
@@ -661,7 +664,7 @@ mod tests {
 
     fn lm_studio(req: &str) -> Option<String> {
         if req.starts_with("GET /api/v0/models ") {
-            http("200 OK", &fixture("lm-studio-api-v0-models.json"))
+            http("200 OK", LM_STUDIO_V0_MODELS)
         } else {
             not_found()
         }
@@ -669,7 +672,7 @@ mod tests {
 
     fn v1_only(req: &str) -> Option<String> {
         if req.starts_with("GET /v1/models ") {
-            http("200 OK", &fixture("v1-models.json"))
+            http("200 OK", V1_MODELS)
         } else {
             not_found()
         }
