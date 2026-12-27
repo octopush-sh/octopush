@@ -8190,7 +8190,7 @@ pub async fn resolve_conflict_take(
     let workspace_path = expand_tilde(&workspace_path);
     let _guard = crate::git_lock::git_lock(&workspace_path).await;
 
-    let output = crate::own_git::on_index(&workspace_path)
+    let output = crate::own_git::with_hooks(&workspace_path)
         .args(["checkout", flag, "--"])
         .arg(&file)
         .output()
@@ -8201,7 +8201,7 @@ pub async fn resolve_conflict_take(
         return Err(AppError::Other(friendly_git_error(&stderr)));
     }
 
-    let output = crate::own_git::on_index(&workspace_path)
+    let output = crate::own_git::with_hooks(&workspace_path)
         .args(["add", "--"])
         .arg(&file)
         .output()
@@ -10737,7 +10737,7 @@ pub(crate) fn discard_file_inner(workspace_path: &str, file_path: &str) -> AppRe
         .map(|o| o.status.success())
         .unwrap_or(false);
     if tracked {
-        let output = crate::own_git::on_index(workspace_path)
+        let output = crate::own_git::with_hooks(workspace_path)
             .args(["restore", "--staged", "--worktree", "--", file_path])
             .output()
             .map_err(|e| AppError::Other(format!("failed to run git restore: {e}")))?;
@@ -10748,7 +10748,7 @@ pub(crate) fn discard_file_inner(workspace_path: &str, file_path: &str) -> AppRe
     } else {
         // Not in HEAD. It may still be staged as a new file — drain that index
         // entry first (best-effort), then delete the worktree copy (file or dir).
-        let _ = crate::own_git::on_index(workspace_path)
+        let _ = crate::own_git::with_hooks(workspace_path)
             .args(["restore", "--staged", "--", file_path])
             .output();
         if full.is_dir() {

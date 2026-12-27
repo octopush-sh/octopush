@@ -1,7 +1,8 @@
 //! Git as the app runs it for itself: to read a repository, to snapshot a
 //! worktree, and for a click that stages, unstages or discards a change.
-//! The app needs Git's own work from those and nothing around it, so each is
-//! set up here, the same way; a test finds one that isn't.
+//! Each is set up here, the same way, and a test finds one that isn't: a read
+//! or a snapshot needs Git's own work and nothing around it, and a click that
+//! moves a branch or puts files back runs the person's hooks too.
 //!
 //! What the person asks for by its name (a commit, a push, a pull) runs in
 //! their login shell, as in a terminal, and has no place here.
@@ -29,10 +30,13 @@ pub(crate) fn on_index(dir: impl AsRef<Path>) -> Command {
     git(dir.as_ref(), true, false)
 }
 
-/// [`on_index`] for a command that moves a branch (a reset, a merge): the
-/// person's hooks run as in a terminal, where the tools that follow their
-/// branches listen.
-pub(crate) fn moves_branch(dir: impl AsRef<Path>) -> Command {
+/// [`on_index`] for a click that moves a branch (a reset, a fast-forward) or
+/// puts files back (a discard, a side of a conflict): the person's hooks run
+/// as in a terminal, where the tools that follow their branches and files
+/// listen (Git LFS makes its lockable files read-only again from
+/// `post-checkout`). With `merge.verifySignatures=true` a merge also runs
+/// `gpg.program`, on purpose: the person asked for that check on every merge.
+pub(crate) fn with_hooks(dir: impl AsRef<Path>) -> Command {
     git(dir.as_ref(), true, true)
 }
 
@@ -80,6 +84,13 @@ fn monitor(config: &git2::Config, dir: &Path) -> Monitor {
 /// (`hook.<name>.command`, Git 2.54): the hooks folder isn't all there is,
 /// and no one setting covers them. A Git that wouldn't know `enabled` is
 /// given a command that does nothing.
+///
+/// They are read as libgit2 reads the configuration, so one of these still
+/// runs: a hook in a submodule's own configuration, for the Git started in
+/// it; one whose name is empty or isn't UTF-8; one from an `includeIf
+/// "hasconfig:…"`; and one of a repository libgit2 can't open (its ids are
+/// SHA-256), where only the person's own configuration is read. Asking Git
+/// for the names would cost a process more on every call.
 fn configured_hooks(config: &git2::Config) -> Vec<(String, &'static str)> {
     let mut off = Vec::new();
     let _ = config.entries(Some(r"^hook\..+\.command$")).and_then(|found| {

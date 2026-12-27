@@ -58,7 +58,9 @@ impl Budget {
         Budget { files: 5_000, bytes: 200 * 1024 * 1024, timeout: Duration::from_secs(20) };
 }
 
-fn git_cmd(ws: &Path, index: Option<&Path>, args: &[&str]) -> Command {
+/// Git on the repository's index, or on `index`, a snapshot's copy of it:
+/// what Git's own monitor told the first holds for the second.
+pub(crate) fn git_cmd(ws: &Path, index: Option<&Path>, args: &[&str]) -> Command {
     let mut cmd = crate::own_git::on_index(ws);
     cmd.args(args)
         // A snapshot commit needs an identity, also where the user set none.

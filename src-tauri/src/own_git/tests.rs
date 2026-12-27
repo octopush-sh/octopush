@@ -3,11 +3,13 @@ use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
-/// The files whose one `Command::new("git")` isn't set up here, and why.
+/// The files whose one `git` isn't set up here, and why.
 const ELSEWHERE: &[(&str, &str)] = &[
     ("own_git.rs", "the set-up itself"),
     ("orchestrator/sandbox.rs", "it asks where Git runs hooks from, which the repository's own setting answers"),
     ("talk_guard.rs", "the same question, for the approval card"),
+    ("connection.rs", "it asks for the version only"),
+    ("readiness.rs", "the same question, for the readiness card"),
 ];
 
 /// `text` without the items under `#[cfg(test)]`.
@@ -29,10 +31,22 @@ fn app_code(text: &str) -> String {
 
 #[test]
 fn every_git_the_app_starts_is_set_up_here() {
-    let call = regex::Regex::new(r#"Command::new\(\s*(?:"(?:[^"]*/)?git"|git)\s*\)"#).unwrap();
+    // By its name, on the login shell's PATH, or through `xcrun` or `env`.
+    let git = r#""(?:[^"]*/)?git""#;
+    let call = format!(r#"Command::new\(\s*(?:{git}|git)\s*,?\s*\)|local_command\(\s*{git}|Command::new\(\s*"(?:[^"]*/)?(?:xcrun|env)"\s*,?\s*\)[^;]*?{git}"#);
+    let call = regex::Regex::new(&call).unwrap();
     let found = |text: &str| call.find_iter(&app_code(text)).count();
     let sample = "fn a() {\n    Command::new(\n        \"git\")\n}\n#[cfg(test)]\nmod tests {\n    Command::new(\"git\")\n}\n#[cfg(test)]\nuse x;\nfn b() { Command::new(\"/usr/bin/git\") }\n";
     assert_eq!(found(sample), 2, "the app's own, on one line or two, and no test's");
+    for one in [
+        "Command::new(\n    \"git\",\n)",
+        "local_command(\"git\", &[\"status\"])",
+        "Command::new(\"xcrun\").arg(\"git\")",
+        "Command::new(\"/usr/bin/env\")\n    .args([\"-i\", \"git\", \"status\"])",
+    ] {
+        assert_eq!(found(one), 1, "{one}");
+    }
+    assert_eq!(found("Command::new(\"env\").arg(\"node\");\nlocal_command(\"codex\", &[]);\nlet name = \"git\";"), 0);
 
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let (mut folders, mut calls) = (vec![src.clone()], Vec::new());
@@ -150,6 +164,13 @@ impl Repo {
     fn quiet(&self, call: &str) {
         assert_eq!(self.ran(), BTreeSet::new(), "{call}");
     }
+
+    /// The person's hooks ran, `hook` among them, and nothing else did.
+    #[track_caller]
+    fn hooks(&self, hook: &str) {
+        let ran = self.ran();
+        assert!(ran.contains(&format!("hooks/{hook}")) && ran.iter().all(|r| r.contains("hook")), "{ran:?}");
+    }
 }
 
 #[tokio::test]
@@ -228,27 +249,28 @@ async fn gits_own_work_is_all_that_runs() {
     commands::mark_conflict_resolved(path.clone(), file()).await.unwrap();
     repo.quiet("mark_conflict_resolved");
     repo.write("new.txt", "new\n");
-    commands::discard_file(path.clone(), file()).await.unwrap();
-    commands::discard_file(path.clone(), "new.txt".into()).await.unwrap();
-    assert!(std::fs::read_to_string(ws.join("a.txt")).unwrap() == "two\n" && !ws.join("new.txt").exists());
-    repo.quiet("discard_file");
-    repo.write("new.txt", "new\n");
     assert_eq!(crate::git_ops::clean_untracked(ws).unwrap(), ["new.txt"]);
     repo.quiet("clean_untracked");
     crate::worktree_share::candidates(ws);
     repo.quiet("worktree_share::candidates");
 
-    // What moves a branch runs the person's hooks, and nothing else.
+    // What puts files back or moves a branch runs the person's hooks, and
+    // nothing else.
+    commands::discard_file(path.clone(), file()).await.unwrap();
+    repo.hooks("post-checkout");
+    repo.write("new.txt", "new\n");
+    commands::stage_file(path.clone(), "new.txt".into()).await.unwrap();
+    commands::discard_file(path.clone(), "new.txt".into()).await.unwrap();
+    repo.hooks("post-checkout");
+    assert!(std::fs::read_to_string(ws.join("a.txt")).unwrap() == "two\n" && !ws.join("new.txt").exists());
     crate::git_ops::reset_head(ws, "hard", Some("HEAD~1")).unwrap();
-    let ran = repo.ran();
-    assert!(ran.contains("hooks/reference-transaction") && ran.iter().all(|r| r.contains("hook")), "{ran:?}");
-    assert!(moves_branch(ws).args(["merge", "--ff-only", "refs/heads/up"]).output().unwrap().status.success());
-    let ran = repo.ran();
-    assert!(ran.contains("hooks/post-merge") && ran.iter().all(|r| r.contains("hook")), "{ran:?}");
+    repo.hooks("reference-transaction");
+    assert!(with_hooks(ws).args(["merge", "--ff-only", "refs/heads/up"]).output().unwrap().status.success());
+    repo.hooks("post-merge");
 }
 
 #[tokio::test]
-async fn taking_a_side_of_a_conflict_runs_nothing_more() {
+async fn taking_a_side_of_a_conflict_runs_the_persons_hooks() {
     let repo = Repo::new();
     let ws = repo.ws();
     repo.write("a.txt", "mine\n");
@@ -257,7 +279,7 @@ async fn taking_a_side_of_a_conflict_runs_nothing_more() {
     repo.name_programs();
     crate::commands::resolve_conflict_take(repo.path(), "a.txt".into(), "theirs".into()).await.unwrap();
     assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "three\n");
-    repo.quiet("resolve_conflict_take");
+    repo.hooks("post-checkout");
 }
 
 /// A submodule is read with the same settings, whatever its own say, and a
@@ -323,7 +345,9 @@ fn only_gits_own_monitor_stays() {
     };
     assert_eq!(said(on_index(ws)), (false, false), "no monitor");
     plain(ws, &["config", "core.fsmonitor", "true"]);
-    assert_eq!((said(on_index(ws)), said(moves_branch(ws)), said(own_git(ws))), ((true, false), (true, false), (false, false)));
+    assert_eq!((said(on_index(ws)), said(with_hooks(ws)), said(own_git(ws))), ((true, false), (true, false), (false, false)));
+    let snapshot = |index| said(crate::talk_checkpoints::git_cmd(ws, index, &["ls-files"]));
+    assert_eq!((snapshot(None), snapshot(Some(Path::new("copy")))), ((true, false), (true, false)), "a copy of that index too");
     repo.write(".gitmodules", "");
     assert_eq!(said(on_index(ws)), (false, true), "each submodule would start one");
     std::fs::remove_file(ws.join(".gitmodules")).unwrap();
@@ -354,5 +378,25 @@ fn a_configured_hook_is_turned_off_by_its_name() {
     plain(repo.ws(), &["config", "hook.Own=1.x.command", "./sample"]);
     let off = [("hook.Own=1.x.enabled", "false"), ("hook.Own=1.x.command", "true")].map(|(k, v)| (k.to_string(), v.to_string()));
     assert_eq!((set(own_git(repo.ws())), set(on_index(repo.ws()))), (off.to_vec(), off.to_vec()));
-    assert!(set(moves_branch(repo.ws())).is_empty(), "the person's hooks run");
+    assert!(set(with_hooks(repo.ws())).is_empty(), "the person's hooks run");
+}
+
+/// What the app's own environment sets stays, and in a folder that is no
+/// repository a hook of the person's own configuration is turned off as well.
+#[test]
+fn the_apps_environment_and_the_persons_configuration_are_read() {
+    let own = tempfile::tempdir().unwrap();
+    if std::env::var("GIT_CONFIG_KEY_0").as_deref() != Ok("sample.key") {
+        // Again, in a process with an environment of its own.
+        std::fs::write(own.path().join(".gitconfig"), "[hook \"mine\"]\n\tcommand = ./sample\n").unwrap();
+        let mut again = Command::new(std::env::current_exe().unwrap());
+        again.args(["--exact", "own_git::tests::the_apps_environment_and_the_persons_configuration_are_read"]);
+        again.env("HOME", own.path()).env_remove("XDG_CONFIG_HOME").env_remove("GIT_CONFIG_GLOBAL");
+        let out = again.env("GIT_CONFIG_COUNT", "1").env("GIT_CONFIG_KEY_0", "sample.key").env("GIT_CONFIG_VALUE_0", "kept").output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}");
+        return;
+    }
+    let value = |key: &str| String::from_utf8(own_git(own.path()).args(["config", "--get", key]).output().unwrap().stdout).unwrap();
+    assert_eq!(["sample.key", "hook.mine.enabled", "hook.mine.command"].map(value), ["kept\n", "false\n", "true\n"]);
 }

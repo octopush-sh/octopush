@@ -126,7 +126,7 @@ fn fast_forward(t: &Target, barrier: Option<&crate::ship_barrier::Barrier>) -> A
             crate::git_ops::quote_git_ref(&format!("refs/heads/{}", t.after_branch))
         )),
         None => {
-            let mut git = crate::own_git::moves_branch(path);
+            let mut git = crate::own_git::with_hooks(path);
             git.args(["merge", "--ff-only"]).arg(format!("refs/heads/{}", t.after_branch));
             git
         }

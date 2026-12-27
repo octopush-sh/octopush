@@ -1741,7 +1741,7 @@ pub fn reset_head(path: &Path, mode: &str, target: Option<&str>) -> AppResult<St
     if target.starts_with('-') {
         return Err(AppError::Other(format!("invalid reset target '{target}'")));
     }
-    let output = crate::own_git::moves_branch(path)
+    let output = crate::own_git::with_hooks(path)
         .arg("reset")
         .arg(format!("--{mode}"))
         .arg(target)
