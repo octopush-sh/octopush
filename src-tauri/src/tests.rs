@@ -21079,6 +21079,71 @@ mod cli_result_tests {
 
 #[cfg(test)]
 mod git_baseline_tests {
+    /// A repository with one file, committed.
+    fn repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        for args in [&["init", "-q"][..], &["config", "user.name", "t"], &["config", "user.email", "t@example.com"], &["add", "-A"], &["commit", "-qm", "init"]] {
+            assert!(std::process::Command::new("git").args(args).current_dir(dir.path()).status().unwrap().success(), "git {args:?}");
+        }
+        dir
+    }
+
+    /// A snapshot, a comparison and a restore need no hook and no file
+    /// monitor of the repository's.
+    #[test]
+    fn a_snapshot_runs_no_hook_and_no_file_monitor() {
+        use crate::orchestrator::git_baseline::{capture_baseline, changed_since, restore_baseline};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = repo();
+        let (hook, monitor, ran) = (dir.path().join(".git/hooks/post-index-change"), dir.path().join(".git/monitor"), dir.path().join(".git/ran"));
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        for program in [&hook, &monitor] {
+            std::fs::write(program, format!("#!/bin/sh\necho \"$0\" >> '{}'\nprintf 'token\\0/\\0'\n", ran.display())).unwrap();
+            std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let git = |args: &[&str]| std::process::Command::new("git").args(args).current_dir(dir.path()).output().unwrap();
+        git(&["config", "core.fsmonitor", &monitor.to_string_lossy()]);
+        std::fs::write(dir.path().join("a.txt"), "two\n").unwrap();
+        git(&["add", "-A"]);
+        let both = std::fs::read_to_string(&ran).unwrap();
+        assert!(both.contains("post-index-change") && both.contains("monitor"), "Git runs them by itself: {both}");
+        std::fs::remove_file(&ran).unwrap();
+
+        let baseline = capture_baseline(dir.path()).unwrap().expect("a baseline");
+        std::fs::write(dir.path().join("a.txt"), "three\n").unwrap();
+        assert_eq!(changed_since(dir.path(), &baseline).unwrap(), ["a.txt"]);
+        restore_baseline(dir.path(), &baseline).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "two\n");
+        assert!(!ran.exists(), "{}", std::fs::read_to_string(&ran).unwrap_or_default());
+    }
+
+    /// Git refuses to add a nested repository with no commit, so the
+    /// snapshot fails, and its index goes all the same.
+    #[test]
+    fn a_failed_snapshot_leaves_no_index_behind() {
+        let dir = repo();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&nested).status().unwrap().success());
+        // Other tests' snapshots come and go there.
+        let kept = || -> std::collections::HashSet<_> {
+            let names = std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().map(|e| e.file_name());
+            names.filter(|n| n.to_string_lossy().starts_with("octopush-idx-")).collect()
+        };
+        let before = kept();
+        assert!(crate::orchestrator::git_baseline::capture_baseline(dir.path()).is_err());
+        let mut left = kept();
+        for _ in 0..100 {
+            left = left.intersection(&kept()).filter(|n| !before.contains(*n)).cloned().collect();
+            if left.is_empty() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("left behind: {left:?}");
+    }
+
     #[test]
     fn baseline_round_trip_reverts_only_stage_changes() {
         use crate::orchestrator::git_baseline::{capture_baseline, restore_baseline};
@@ -45964,11 +46029,14 @@ mod evidence_wiring_tests {
     #[tokio::test]
     async fn an_api_stage_journals_what_its_commands_prove() {
         let dir = tempfile::tempdir().unwrap();
-        // A stand-in for the runner: it says all is well and exits as asked.
-        std::fs::write(dir.path().join("pytest"), "#!/bin/bash\necho 'all is well'\nexit \"$1\"\n").unwrap();
+        // A stand-in for the runner: it says all is well, and exits as asked
+        // or ends by the signal it is given.
+        let script = "#!/bin/bash\necho 'all is well'\ncase \"$1\" in [A-Z]*) kill -s \"$1\" $$ ;; esac\nexit \"$1\"\n";
+        std::fs::write(dir.path().join("pytest"), script).unwrap();
+        std::fs::set_permissions(dir.path().join("pytest"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let turn = |tool_use: LlmToolUse| LlmResponse { tool_uses: vec![tool_use], stop_reason: LlmStopReason::ToolUse, ..Default::default() };
         let call = |id: &str, input: Value, input_error: Option<String>| LlmToolUse { id: id.into(), name: "run_command".into(), input, input_error };
-        let runs = |code: &str| format!("chmod +x pytest; ./pytest {code}");
+        let runs = |code: &str| format!("./pytest {code}");
         for (command, want, exit_ok) in [
             (runs("0"), CheckResult::Passed, json!(true)),
             (runs("3"), CheckResult::Failed, json!(false)),
@@ -45978,6 +46046,17 @@ mod evidence_wiring_tests {
             (runs("5"), CheckResult::Unknown, json!(false)),
             (runs("124"), CheckResult::TimedOut, json!(false)),
             (runs("137"), CheckResult::Unknown, json!(false)),
+            // A crash is a failure, whether the shell became the runner or
+            // says how it ended; a kill comes from outside.
+            (runs("SEGV"), CheckResult::Failed, json!(false)),
+            (runs("ABRT"), CheckResult::Failed, json!(false)),
+            (runs("SEGV") + " && true", CheckResult::Failed, json!(false)),
+            (runs("KILL"), CheckResult::Unknown, json!(false)),
+            (runs("TERM"), CheckResult::Unknown, json!(false)),
+            // The shell, or `tee`, couldn't open the file.
+            (runs("0") + " > nope/out.txt", CheckResult::Unknown, json!(false)),
+            ("set -o pipefail; ".to_string() + &runs("0") + " | tee nope/out.log", CheckResult::Unknown, json!(false)),
+            ("set -o pipefail; ".to_string() + &runs("3") + " | tee out.log", CheckResult::Failed, json!(false)),
             (runs("0") + " denied", CheckResult::Refused, Value::Null),
         ] {
             let done = LlmResponse { text: "done".into(), stop_reason: LlmStopReason::EndTurn, ..Default::default() };

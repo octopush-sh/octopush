@@ -60,6 +60,9 @@ pub struct Ran {
     /// Any other exit proves one of them failed.
     #[serde(default)]
     pub fail: bool,
+    /// Except 1: a file may not have opened, with the errors sent away.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unopened: bool,
     /// The call's time is this check's own.
     #[serde(default)]
     pub alone: bool,
@@ -560,6 +563,8 @@ struct Cmd {
     waits: bool,
     /// It writes a file that may fail to open ([`may_not_open`]).
     opens: bool,
+    /// So it does, with the errors sent away.
+    unseen: bool,
     /// Its output can't show that no test ran ([`hides_skips`]).
     uncounted: bool,
 }
@@ -803,15 +808,10 @@ impl Parser<'_> {
 
     /// A file that can't be opened (#1921) fails the command before it runs,
     /// and `tee` after. The error shows in the output (`note_output`), unless
-    /// that was sent away: then another exit proves no failure.
+    /// that was sent away ([`doubted`]).
     fn may_not_run(&mut self, first: usize, sent: &Sent) {
         for cmd in &mut self.cmds[first..] {
-            if sent.unseen || (sent.muted && cmd.opens) {
-                cmd.what = std::mem::take(&mut cmd.what).at_most(Proof::PassOnly);
-                if cmd.relays {
-                    (cmd.relays, cmd.status) = (false, Status::Varies);
-                }
-            }
+            cmd.unseen |= sent.unseen || (sent.muted && cmd.opens);
             cmd.opens |= sent.opens;
         }
     }
@@ -868,6 +868,7 @@ impl Parser<'_> {
             background: false,
             waits: false,
             opens: false,
+            unseen: false,
             uncounted: false,
         };
         let rest = unwrapped(&words);
@@ -1794,12 +1795,30 @@ fn prove(items: &[Item], cmds: &[Cmd]) -> Facts {
             label: cmds[last].label.clone(),
             pass,
             fail,
+            unopened: false,
             alone: varying == 1,
             then_edits: after.map(|(_, c)| c.what.edits.max(c.writes)).max().unwrap_or_default(),
             hidden,
         });
     }
     out
+}
+
+/// `facts`, when a file one of the commands writes may not open and nothing
+/// would say so: the shell exits 1 for it, as `tee` does, so 0 and 1 prove
+/// only what they would if it hadn't.
+fn doubted(mut facts: Facts, items: &[Item], mut cmds: Vec<Cmd>) -> Facts {
+    for cmd in cmds.iter_mut().filter(|c| c.unseen) {
+        cmd.what = std::mem::take(&mut cmd.what).at_most(Proof::PassOnly);
+        if cmd.relays {
+            (cmd.relays, cmd.status) = (false, Status::Varies);
+        }
+    }
+    for (ran, doubt) in facts.checks.iter_mut().zip(prove(items, &cmds).checks) {
+        ran.pass &= doubt.pass;
+        ran.unopened = ran.fail && !doubt.fail;
+    }
+    facts
 }
 
 /// Whether what a script ends with is one of [`QUIET`].
@@ -1833,6 +1852,9 @@ pub fn read(command: &str, claude: bool, scope: &Scope) -> Facts {
             if claude && ends_quiet(&items, &parser.cmds) {
                 facts.checks.iter_mut().for_each(|c| c.pass = false);
             }
+            if parser.cmds.iter().any(|c| c.unseen) {
+                facts = doubted(facts, &items, parser.cmds);
+            }
             facts
         }
         _ => unread(command, scope),
@@ -1858,7 +1880,7 @@ fn unread(command: &str, scope: &Scope) -> Facts {
     Facts {
         checks: mentions(command)
             .into_iter()
-            .map(|class| Ran { class, label: label.clone(), pass: false, fail: false, alone: false, then_edits: Edits::No, hidden: Some(Hidden::Unread) })
+            .map(|class| Ran { class, label: label.clone(), pass: false, fail: false, unopened: false, alone: false, then_edits: Edits::No, hidden: Some(Hidden::Unread) })
             .collect(),
         maybe: CLASSES.to_vec(),
         edits: Edits::Maybe,

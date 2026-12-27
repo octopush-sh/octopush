@@ -3956,8 +3956,9 @@ impl MergedOutput {
 /// are drained on threads (a full pipe buffer would deadlock the child).
 /// On timeout/cancel the whole process GROUP is killed and whatever output was
 /// captured so far is returned as evidence. With it, the exit code of a
-/// command that ended by itself: `None` for one that was stopped or killed,
-/// or that never started.
+/// command that ended by itself, as a shell says it: 128 + N for one that
+/// signal N ended (a crash). `None` for one that was stopped here, or that
+/// never started.
 pub(crate) fn wait_command_bounded(
     mut command: std::process::Command,
     timeout_secs: u64,
@@ -4041,8 +4042,10 @@ pub(crate) fn wait_command_bounded(
     let mut result = String::from_utf8_lossy(&bytes).into_owned();
     match ended {
         Ok(status) => {
+            use std::os::unix::process::ExitStatusExt;
+            let exit = status.code().or_else(|| status.signal().map(|signal| 128 + signal));
             if result.is_empty() {
-                result = format!("(exit code {})", status.code().unwrap_or(-1));
+                result = format!("(exit code {})", exit.unwrap_or(-1));
             }
             let note = (status.code() == Some(NOT_FOUND_EXIT)).then(|| not_found_note(&result));
             if result.len() > crate::chat_history::COMMAND_CAPTURE_BYTES {
@@ -4059,7 +4062,7 @@ pub(crate) fn wait_command_bounded(
                 }
                 result.push_str(&note);
             }
-            (result, status.code())
+            (result, exit)
         }
         Err(msg) => {
             // Timeout / stop / wait error: surface the reason first, then any

@@ -618,8 +618,14 @@ fn an_api_result_says_whether_the_command_ran() {
         ("Sandbox unavailable — refusing to run the command unconfined: x", None, false, CheckResult::Refused),
         ("Command timed out after 120s and was killed.", None, false, CheckResult::TimedOut),
         ("Command stopped by the director.", None, false, CheckResult::Unknown),
-        ("bash: line 0: cd: web: No such file or directory", Some(1), false, CheckResult::Unknown),
+        // As `run_command` gives them: each line of the errors is marked.
+        ("[stderr] /bin/bash: line 0: cd: web: No such file or directory", Some(1), false, CheckResult::Unknown),
+        ("[stderr] /bin/bash: reports/out.txt: No such file or directory", Some(1), false, CheckResult::Unknown),
+        ("3 passed\n[stderr] tee: reports/out.log: No such file or directory", Some(1), false, CheckResult::Unknown),
+        ("[stderr] /bin/bash: line 1: 4321 Segmentation fault      npm test", Some(139), false, CheckResult::Failed),
+        ("[stderr] open reports/in.txt: No such file or directory", Some(1), false, CheckResult::Failed),
         ("running 0 tests", Some(0), false, CheckResult::Unknown),
+        ("[stderr] Ran 0 tests in 0.000s\n[stderr] \n[stderr] OK", Some(0), false, CheckResult::Unknown),
         ("Operation not permitted", None, false, CheckResult::Unknown),
         // The code says what no text does (#1921).
         ("running", Some(124), false, CheckResult::TimedOut),
@@ -634,6 +640,37 @@ fn an_api_result_says_whether_the_command_ran() {
     // An entry from before the code was kept.
     let old = json!({ "kind": "tool_result", "ok": true, "detail": "running", "exitOk": false });
     assert_eq!(result_of(&[call, old], CheckClass::Test), Some(CheckResult::Failed));
+}
+
+/// macOS's own bash (3.2) names no line when it can't open a file.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_file_the_macs_bash_cant_open_is_no_failed_run() {
+    let ws = tempfile::tempdir().unwrap();
+    let command = "pytest > nope/out.txt";
+    let (output, ok) = crate::chat_engine::execute_tool(ws.path(), "run_command", &json!({ "command": command }), None);
+    assert!(!ok && output.contains("nope/out.txt: No such file or directory"), "{output}");
+    let mut call = json!({ "kind": "tool", "tool": "run_command" });
+    note_command(&mut call, command, &scope());
+    assert_eq!(result_of(&[call, api_result(false, &output, Some(1), false)], CheckClass::Test), Some(CheckResult::Unknown), "{output}");
+}
+
+/// With the errors sent away, nothing says that a file didn't open. The
+/// shell, or `tee`, exits 1 for that, so only a 1 is in doubt.
+#[test]
+fn only_an_exit_of_1_can_be_a_file_that_didnt_open() {
+    for command in [
+        "npm test 2>/dev/null > reports/out.txt", "{ npm test > reports/out.txt; } 2>/dev/null",
+        "set -o pipefail; npm test | tee reports/out.log 2>/dev/null",
+    ] {
+        for (code, want) in [
+            (0, CheckResult::Passed), (1, CheckResult::Unknown), (2, CheckResult::Failed), (101, CheckResult::Failed), (134, CheckResult::Failed),
+            (124, CheckResult::TimedOut), (137, CheckResult::Unknown),
+        ] {
+            assert_eq!(result_of(&ran(command, code), CheckClass::Test), Some(want), "{command} exit {code}");
+            assert_eq!(result_of(&api_ran(command, code), CheckClass::Test), Some(want), "{command} exit {code}, on an API stage");
+        }
+    }
 }
 
 #[test]
@@ -684,8 +721,8 @@ fn a_resumed_session_keeps_its_checks_and_a_fresh_start_doesnt() {
 
 /// A start that continues a session compares the worktree with how the
 /// attempt right before it left it, never an older one (#1921).
-#[test]
-fn a_start_uses_up_the_snapshot_the_last_attempt_kept() {
+#[tokio::test]
+async fn a_start_uses_up_the_snapshot_the_last_attempt_kept() {
     struct Null;
     impl crate::orchestrator::events::EventSink for Null {
         fn emit(&self, _: &str, _: Value) {}
@@ -711,7 +748,7 @@ fn a_start_uses_up_the_snapshot_the_last_attempt_kept() {
     let orch = crate::orchestrator::Orchestrator::new(std::sync::Arc::new(parking_lot::Mutex::new(db)), std::sync::Arc::new(Null));
     let since = |continues: bool| orch.worktree_since_park(&run, &stage, continues);
 
-    assert_eq!(since(true), None, "a folder git can't snapshot reads as before");
+    assert_eq!(since(true).await, None, "a folder git can't snapshot reads as before");
     git(&["init", "-q"]);
     git(&["config", "user.name", "t"]);
     git(&["config", "user.email", "t@example.com"]);
@@ -719,18 +756,25 @@ fn a_start_uses_up_the_snapshot_the_last_attempt_kept() {
     git(&["add", "-A"]);
     git(&["commit", "-qm", "init"]);
     write("two");
-    orch.keep_parked_snapshot(&run, &stage);
+    orch.keep_parked_snapshot(&run, &stage).await;
     git(&["commit", "-qam", "the same files"]);
-    assert_eq!(since(true), None, "nothing changed");
-    assert_eq!(since(true), Some("unknown"), "it is used once");
-    orch.keep_parked_snapshot(&run, &stage);
+    assert_eq!(since(true).await, None, "nothing changed");
+    assert_eq!(since(true).await, Some("unknown"), "it is used once");
+    orch.keep_parked_snapshot(&run, &stage).await;
     write("three");
-    assert_eq!(since(true), Some("changed"));
+    assert_eq!(since(true).await, Some("changed"));
     // A fresh start whose attempt kept none (the app quit).
-    orch.keep_parked_snapshot(&run, &stage);
-    assert_eq!(since(false), None);
+    orch.keep_parked_snapshot(&run, &stage).await;
+    assert_eq!(since(false).await, None);
     write("four");
-    assert_eq!(since(true), Some("unknown"));
+    assert_eq!(since(true).await, Some("unknown"));
+
+    // Neither holds up what else runs on this one thread while Git works.
+    let order = parking_lot::Mutex::new(Vec::new());
+    let other = || async { order.lock().push("other") };
+    tokio::join!(async { orch.keep_parked_snapshot(&run, &stage).await; order.lock().push("kept") }, other());
+    tokio::join!(async { since(true).await; order.lock().push("compared") }, other());
+    assert_eq!(*order.lock(), ["other", "kept", "other", "compared"]);
 }
 
 #[test]

@@ -1148,13 +1148,14 @@ impl Orchestrator {
 
     /// Best-effort: keep the worktree as the stage's attempt left it (#1921),
     /// for a later start that continues its session to compare with. A
-    /// capture that fails keeps none, so that start can't tell.
-    fn keep_parked_snapshot(&self, run: &crate::db::RunRow, stage_id: &str) {
-        let snapshot = self.workspace_path(run).ok().and_then(|ws| {
-            crate::orchestrator::git_baseline::capture_baseline(&ws).unwrap_or_else(|e| {
-                tracing::warn!(stage_id = %stage_id, "parked snapshot capture failed: {e}");
-                None
-            })
+    /// capture that fails keeps none, so that start can't tell. Off the async
+    /// worker, as the comparison is: on a large worktree Git takes seconds.
+    async fn keep_parked_snapshot(&self, run: &crate::db::RunRow, stage_id: &str) {
+        let Ok(ws) = self.workspace_path(run) else { return };
+        let capture = tokio::task::spawn_blocking(move || crate::orchestrator::git_baseline::capture_baseline(&ws));
+        let snapshot = capture.await.unwrap_or(Ok(None)).unwrap_or_else(|e| {
+            tracing::warn!(stage_id = %stage_id, "parked snapshot capture failed: {e}");
+            None
         });
         let _ = self.db.lock().set_stage_parked_snapshot(stage_id, snapshot.as_deref());
     }
@@ -1165,7 +1166,7 @@ impl Orchestrator {
     /// before don't read as current; `unknown` when that can't be told; and
     /// `None` when nothing changed. Any start uses the snapshot up: an attempt
     /// that keeps none of its own leaves no older one to compare with.
-    fn worktree_since_park(&self, run: &crate::db::RunRow, stage_id: &str, continues: bool) -> Option<&'static str> {
+    async fn worktree_since_park(&self, run: &crate::db::RunRow, stage_id: &str, continues: bool) -> Option<&'static str> {
         use crate::orchestrator::git_baseline::{changed_since, has_no_head};
         let parked = self.db.lock().get_stage_parked_snapshot(stage_id).ok().flatten();
         let _ = self.db.lock().set_stage_parked_snapshot(stage_id, None);
@@ -1173,14 +1174,14 @@ impl Orchestrator {
             return None;
         }
         let Ok(ws) = self.workspace_path(run) else { return Some("unknown") };
-        let changed = match parked {
+        let compare = move || match parked {
             Some(parked) => changed_since(&ws, &parked).ok().map(|files| !files.is_empty()),
             // None was kept: a folder git can't snapshot (no commit yet) is
             // read as before. Otherwise it can't be told, which outdates
             // nothing when there was no pass to keep it for.
             None => has_no_head(&ws).then_some(false),
         };
-        match changed {
+        match tokio::task::spawn_blocking(compare).await.ok().flatten() {
             Some(false) => None,
             Some(true) => Some("changed"),
             None => Some("unknown"),
@@ -1748,7 +1749,7 @@ impl Orchestrator {
         // The stored marker keeps whether the session goes on, for the
         // stage's evidence (#1483), and whether the worktree changed while
         // it waited (#1921).
-        let worktree = self.worktree_since_park(run, &stage.id, continues);
+        let worktree = self.worktree_since_park(run, &stage.id, continues).await;
         self.events.emit(
             crate::orchestrator::live::RUN_LOG_EVENT,
             serde_json::json!({ "runId": run.id, "stageId": stage.id, "reset": true, "resumed": continues, "worktree": worktree }),
@@ -2017,7 +2018,7 @@ impl Orchestrator {
         // compares with (#1921). Only for a pass that an edit would outdate:
         // on a large repository a snapshot takes seconds.
         if evidence.holds_a_pass() {
-            self.keep_parked_snapshot(run, &stage.id);
+            self.keep_parked_snapshot(run, &stage.id).await;
         }
         let evidence = (!evidence.is_empty()).then(|| serde_json::to_string(&evidence).ok()).flatten();
         let _ = self.db.lock().set_run_stage_evidence(&stage.id, evidence.as_deref());

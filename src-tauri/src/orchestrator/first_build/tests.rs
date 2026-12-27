@@ -1212,6 +1212,22 @@ async fn greenfield_keeps_every_gate() {
     assert!(db.lock().first_build_journal(&run).unwrap().is_empty(), "no proof, no decisions of its own");
 }
 
+/// A failure with the sandbox's refusal in it may be the sandbox's, so it is
+/// no failed check; any other exit is the command's own.
+#[test]
+fn a_command_that_met_the_boundary_has_no_exit_of_its_own() {
+    for (out, exit, own, met) in [
+        ("cat: settings.json: Operation not permitted", Some(1), None, true),
+        ("3 failed", Some(1), Some(1), false),
+        ("Operation not permitted, as expected\n3 passed", Some(0), Some(0), false),
+        ("Command timed out after 5s and was killed.", None, None, false),
+    ] {
+        let done = Done::ran("npm test", out.into(), exit);
+        assert_eq!((done.exit, done.refused.is_some(), ran_in_sandbox(&done.text)), (own, met, met), "{out}");
+        assert_eq!(done.ok, exit == Some(0), "{out}");
+    }
+}
+
 // ─── Inside the real sandbox (macOS) ──────────────────────────────────────
 
 /// A first-build boundary around a fresh git project, in a stand-in home in
@@ -1275,9 +1291,9 @@ fn stage_commands_run_only_under_the_proven_profile() {
     let wrote = call(&tools, &ws, "write_file", serde_json::json!({ "path": "src/index.html", "content": "<p>hi</p>" }));
     cleanup();
 
-    assert!(made.ok && made.text.contains("built") && made.refused.is_none(), "{made:?}");
+    assert!(made.ok && made.exit == Some(0) && made.text.contains("built") && made.refused.is_none(), "{made:?}");
     assert!(ws.join("made.txt").is_file());
-    assert!(!read_keys.ok && read_keys.refused.is_some() && !read_keys.text.contains("secret"), "{read_keys:?}");
+    assert!(!read_keys.ok && read_keys.exit.is_none() && read_keys.refused.is_some() && !read_keys.text.contains("secret"), "{read_keys:?}");
     assert!(read_keys.text.contains("first build's sandbox"), "{read_keys:?}");
     assert!(!never.ok && never.text.starts_with("Not run"), "{never:?}");
     assert!(!ws.join("never.txt").exists());

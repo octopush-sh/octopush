@@ -1363,8 +1363,7 @@ pub async fn run_agentic_loop_billed(
             };
             // What the first-build boundary refused goes into the journal,
             // counted for the build's receipt (#1318).
-            // A command that ran and met the boundary on the way did run, but
-            // its exit status may be the boundary's.
+            // A command that ran and met the boundary on the way did run.
             let met_boundary = refused.is_some() && crate::orchestrator::first_build::ran_in_sandbox(&result);
             let never_ran = stopped_before || (refused.is_some() && !met_boundary);
             if let Some(action) = refused {
@@ -1374,7 +1373,7 @@ pub async fn run_agentic_loop_billed(
             let mut entry = if u.name == "run_command" {
                 // The exit code too, for the stage's evidence (#1483), and
                 // whether it was refused before it ran: that is no failed run.
-                crate::orchestrator::evidence::api_result(ok, &result, exit.filter(|_| !met_boundary), never_ran)
+                crate::orchestrator::evidence::api_result(ok, &result, exit, never_ran)
             } else {
                 serde_json::json!({ "kind": "tool_result", "ok": ok, "detail": crate::orchestrator::live::summarize(&result) })
             };

@@ -8,18 +8,14 @@
 
 use crate::error::{AppError, AppResult};
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Process-wide monotonic counter — makes each temp index unique per call so
-/// two concurrent capture/restore calls (e.g. double-click Discard) never
-/// collide on the same file.
-static IDX_SEQ: AtomicU64 = AtomicU64::new(0);
-
+/// Git, with no hook and no file monitor of the repository's: a snapshot
+/// needs neither.
 fn git(ws: &Path, index: Option<&Path>, args: &[&str]) -> AppResult<std::process::Output> {
     let mut cmd = Command::new("git");
-    cmd.args(args).current_dir(ws);
+    cmd.args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]).args(args).current_dir(ws);
     if let Some(idx) = index {
         cmd.env("GIT_INDEX_FILE", idx);
     }
@@ -31,9 +27,12 @@ fn ok(out: &std::process::Output, what: &str) -> AppResult<()> {
     else { Err(AppError::Other(format!("{what}: {}", String::from_utf8_lossy(&out.stderr)))) }
 }
 
-fn temp_index(_ws: &Path) -> std::path::PathBuf {
-    let seq = IDX_SEQ.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("octopush-idx-{}-{}", std::process::id(), seq))
+/// Where a call's own index goes: a new folder, gone with all that Git left
+/// in it once the first value is dropped, however the call ends.
+fn temp_index() -> AppResult<(tempfile::TempDir, PathBuf)> {
+    let dir = tempfile::Builder::new().prefix("octopush-idx-").tempdir()?;
+    let index = dir.path().join("index");
+    Ok((dir, index))
 }
 
 /// Snapshot the current worktree (tracked + newly-added, honoring .gitignore) as
@@ -45,8 +44,7 @@ pub fn capture_baseline(ws: &Path) -> AppResult<Option<String>> {
         return Ok(None);
     }
     let head_sha = String::from_utf8_lossy(&head.stdout).trim().to_string();
-    let idx = temp_index(ws);
-    let _ = std::fs::remove_file(&idx);
+    let (_dir, idx) = temp_index()?;
     ok(&git(ws, Some(&idx), &["read-tree", &head_sha])?, "read-tree HEAD")?;
     ok(&git(ws, Some(&idx), &["add", "-A"])?, "add -A")?;
     let tree_out = git(ws, Some(&idx), &["write-tree"])?;
@@ -54,7 +52,6 @@ pub fn capture_baseline(ws: &Path) -> AppResult<Option<String>> {
     let tree = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
     let commit_out = git(ws, None, &["commit-tree", &tree, "-p", &head_sha, "-m", "octopush stage baseline"])?;
     ok(&commit_out, "commit-tree")?;
-    let _ = std::fs::remove_file(&idx);
     Ok(Some(String::from_utf8_lossy(&commit_out.stdout).trim().to_string()))
 }
 
@@ -91,11 +88,9 @@ pub fn restore_baseline(ws: &Path, baseline: &str) -> AppResult<()> {
         .map(|s| String::from_utf8_lossy(s).into_owned())
         .collect();
 
-    let idx = temp_index(ws);
-    let _ = std::fs::remove_file(&idx);
+    let (_dir, idx) = temp_index()?;
     ok(&git(ws, Some(&idx), &["read-tree", baseline])?, "read-tree baseline")?;
     ok(&git(ws, Some(&idx), &["checkout-index", "-a", "-f"])?, "checkout-index")?;
-    let _ = std::fs::remove_file(&idx);
 
     let tracked = git(ws, None, &["ls-files", "-z"])?;
     ok(&tracked, "ls-files")?;

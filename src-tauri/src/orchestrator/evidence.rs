@@ -190,8 +190,14 @@ pub fn command_text(command: Option<&Value>) -> String {
 /// a pattern matched nothing), so the check may never have run, or `tee`
 /// couldn't write its file; or the run passed with no test in it.
 pub fn note_output(entry: &mut Value, ok: bool, output: &str) {
-    static SHELL_ERROR: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?m)^(?:(?:\(eval\)|(?:/\S*/)?(?:zsh|bash|sh)):(?:\w+:)? ?(?:line )?\d+:|(?:/\S*/)?tee: \S)").expect("shell error pattern"));
+    // bash 3.2, macOS's own, names no line when a file can't be opened.
+    static SHELL_ERROR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?m)^(?:(?:\(eval\)|(?:/\S*/)?(?:zsh|bash|sh)):(?:\w+:)? ?(?:line )?\d+:|(?:/\S*/)?tee: \S",
+            r"|(?:/\S*/)?(?:bash|sh): .+: (?:No such file or directory|Permission denied|Is a directory|Not a directory|Read-only file system|ambiguous redirect)$)",
+        ))
+        .expect("shell error pattern")
+    });
     if ok && ran_no_test(output) {
         entry["noTests"] = json!(true);
     }
@@ -252,6 +258,8 @@ fn ran_no_test(output: &str) -> bool {
 /// journal's; `exit` is the exit code of a command that ended by itself, when
 /// it is the command's own, and `refused` says it never started.
 pub fn api_result(ok: bool, output: &str, exit: Option<i32>, refused: bool) -> Value {
+    // What `run_command` puts before each line of the errors.
+    static MARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^\[stderr\] ").expect("error line pattern"));
     let mut entry = json!({ "kind": "tool_result", "ok": ok, "detail": crate::orchestrator::live::summarize(output) });
     let never_ran = ["Not run:", "Sandbox unavailable", "Failed to execute command:"].iter().any(|s| output.starts_with(s));
     match exit {
@@ -260,7 +268,7 @@ pub fn api_result(ok: bool, output: &str, exit: Option<i32>, refused: bool) -> V
         None if never_ran => entry["refused"] = json!(true),
         None => {}
     }
-    note_output(&mut entry, exit == Some(0), output);
+    note_output(&mut entry, exit == Some(0), &MARK.replace_all(output, ""));
     entry
 }
 
@@ -310,7 +318,7 @@ fn has_no_result(tool: &str) -> bool {
 /// How a call ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ended {
-    Exit(bool),
+    Exit(i64),
     TimedOut,
     Backgrounded,
     /// Claude Code moved it to the background while it ran: what came back
@@ -349,13 +357,12 @@ const NEVER_RAN: &[&str] = &["Permission to use ", "<tool_use_error>", "The user
 fn exited(call: &Call, code: i64) -> Ended {
     let pytest = |r: &shell::Ran| r.class == CheckClass::Test && shell::names_pytest(&r.label);
     match code {
-        0 => Ended::Exit(true),
         5 if call.facts.checks.iter().any(pytest) => Ended::NoError,
         // `timeout`'s own.
         124 => Ended::TimedOut,
         // Not found, not executable, or killed.
         126 | 127 | 130 | 137 | 143 | i64::MIN..0 => Ended::Unknown,
-        _ => Ended::Exit(false),
+        code => Ended::Exit(code),
     }
 }
 
@@ -382,7 +389,8 @@ fn ended(call: &Call, entry: &Value) -> Ended {
         is("exitOk").map(|ok| if ok { 0 } else { entry["exitCode"].as_i64().unwrap_or(1) })
     };
     match exit.map(|code| exited(call, code)) {
-        Some(Ended::Exit(false)) if is("shellError") == Some(true) => Ended::Unknown,
+        // From 128 on a signal ended it: the shell's line is about that.
+        Some(Ended::Exit(1..128)) if is("shellError") == Some(true) => Ended::Unknown,
         Some(ended) => ended,
         None if lower.starts_with("command timed out after") => Ended::TimedOut,
         None if is("exitHidden") == Some(true) => Ended::NoError,
@@ -494,11 +502,13 @@ pub fn from_journal(entries: &[Value], kind: &ArtifactKind, artifact: &str) -> E
                 // From when it started: an edit made while it ran counts.
                 let since = edits.iter().filter(|(at, _)| *at > call.at).map(|(_, e)| *e).max().unwrap_or_default().max(run.then_edits);
                 let result = match call.ended {
-                    Ended::Exit(true) if class == CheckClass::Test && call.no_tests => CheckResult::Unknown,
+                    Ended::Exit(0) if class == CheckClass::Test && call.no_tests => CheckResult::Unknown,
                     // Something that may have changed the code ran since.
-                    Ended::Exit(true) if run.pass && since == Edits::Maybe => CheckResult::Unknown,
-                    Ended::Exit(true) if run.pass => CheckResult::Passed,
-                    Ended::Exit(false) if run.fail => CheckResult::Failed,
+                    Ended::Exit(0) if run.pass && since == Edits::Maybe => CheckResult::Unknown,
+                    Ended::Exit(0) if run.pass => CheckResult::Passed,
+                    Ended::Exit(0) => CheckResult::Unknown,
+                    Ended::Exit(1) if run.unopened => CheckResult::Unknown,
+                    Ended::Exit(_) if run.fail => CheckResult::Failed,
                     Ended::TimedOut if run.fail => CheckResult::TimedOut,
                     Ended::Backgrounded => CheckResult::Backgrounded,
                     _ => CheckResult::Unknown,
@@ -696,6 +706,18 @@ fn sentences(text: &str) -> impl Iterator<Item = &str> + '_ {
     })
 }
 
+/// `sentence` without the words that look like paths: a file's name denies
+/// nothing ("Fixed fail.test.ts"). `pass/fail` is no path.
+fn without_paths(sentence: &str) -> String {
+    let path = |word: &str| {
+        let joins = |c: char| {
+            word.match_indices(c).any(|(at, _)| word[..at].ends_with(char::is_alphanumeric) && word[at + 1..].starts_with(char::is_alphanumeric))
+        };
+        joins('.') || (joins('/') && !word.contains("pass"))
+    };
+    sentence.split_whitespace().filter(|w| !path(w)).collect::<Vec<_>>().join(" ")
+}
+
 /// The classes whose passing the artifact claims, one sentence at a time. A
 /// sentence that also says something failed, that asks or intends, or that
 /// is an unticked box, is no claim.
@@ -717,9 +739,10 @@ pub fn claims(artifact: &str) -> Vec<CheckClass> {
                 said.replace_range(at..at + nothing.len(), "");
             }
         }
-        let spoken: Vec<&str> = words(&said).collect();
+        let plain = without_paths(&said);
+        let spoken: Vec<&str> = words(&plain).collect();
         let intends = INTENT.iter().any(|m| spoken.windows(m.len()).any(|w| w == *m));
-        if intends || DENIES.iter().any(|n| said.contains(n)) {
+        if intends || DENIES.iter().any(|n| plain.contains(n)) {
             continue;
         }
         for (class, phrases) in CLAIMS {
