@@ -151,6 +151,7 @@ fn run_stage(claude: &Path, user: &Value, args: &[String], command: String) -> S
         .env("ANTHROPIC_BASE_URL", api(command))
         .env("ANTHROPIC_API_KEY", "sample")
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        .env("CLAUDE_CODE_TMPDIR", home.path())
         .envs((!cfg!(target_os = "macos")).then_some(("IS_SANDBOX", "1")))
         .stdin(Stdio::piped())
         .stdout(std::fs::File::create(at("out")).unwrap())

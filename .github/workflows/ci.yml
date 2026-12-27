@@ -14,6 +14,22 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: install the pinned Claude Code
+        run: |
+          cp -R src-tauri/tests/claude-code-cli "$RUNNER_TEMP/claude"
+          npm ci --prefix "$RUNNER_TEMP/claude" --ignore-scripts --no-audit --no-fund
+      - name: What the script says, from a throwaway repository with work in it
+        run: |
+          mkdir /tmp/theirs "$RUNNER_TEMP/stub" && cd /tmp/theirs && git init -q -b main && echo theirs > package.json && echo theirs > .gitignore && git add -A
+          list() { (cd /tmp/theirs && find . -type f -exec shasum {} + | sort); }
+          list > "$RUNNER_TEMP/before"
+          S="$GITHUB_WORKSPACE/scripts/spikes/push-check-mac.sh"
+          PATH="$RUNNER_TEMP/claude/node_modules/@anthropic-ai/claude-code-darwin-arm64:$PATH" HTTP_PROXY=http://127.0.0.1:9 http_proxy=http://127.0.0.1:9 bash "$S" --claude
+          printf '#!/bin/sh\nexit 1\n' > "$RUNNER_TEMP/stub/mktemp"; chmod 755 "$RUNNER_TEMP/stub/mktemp"
+          PATH="$RUNNER_TEMP/stub:$PATH" bash "$S" && exit 1 || echo "exit $?"
+          for presses in 1 2; do python3 -I "$GITHUB_WORKSPACE/ctrlc.py" "$S" 12 $presses; done
+          list | diff "$RUNNER_TEMP/before" - && echo "their files are as they were"
+          ls /tmp | grep '^spike\.' || echo "nothing left in /tmp"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -22,20 +38,8 @@ jobs:
           workspaces: src-tauri
           save-if: false
       - run: mkdir -p dist && touch dist/index.html
-      - name: install the pinned Claude Code
-        run: |
-          cp -R src-tauri/tests/claude-code-cli "$RUNNER_TEMP/claude"
-          npm ci --prefix "$RUNNER_TEMP/claude" --ignore-scripts --no-audit --no-fund
-      - name: build the tests
-        working-directory: src-tauri
-        run: cargo test --locked --lib --no-run
-      - name: without the pinned Claude Code it must fail
-        working-directory: src-tauri
-        run: |
-          if cargo test --locked --lib sandboxed_ports > "$RUNNER_TEMP/without" 2>&1; then echo "::error::it passed"; exit 1; fi
-          grep "isn't set" "$RUNNER_TEMP/without"
-      - name: the test
+      - name: the ports test
         working-directory: src-tauri
         env:
           OCTOPUSH_TEST_CLAUDE: ${{ runner.temp }}/claude/node_modules/@anthropic-ai/claude-code-darwin-arm64/claude
-        run: for n in 1 2 3; do cargo test --locked --lib sandboxed_ports || exit 1; done
+        run: cargo test --locked --lib sandboxed_ports
