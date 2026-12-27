@@ -10084,16 +10084,19 @@ mod orchestrator_tests {
     #[test]
     fn routine_condition_exit_classification_and_stderr_tail() {
         use crate::routines::{classify_condition_exit, stderr_tail, ConditionEval};
-        assert_eq!(classify_condition_exit(Some(0), "noise"), ConditionEval::Met);
-        assert_eq!(classify_condition_exit(Some(1), "noise"), ConditionEval::NotMet);
-        assert_eq!(classify_condition_exit(Some(2), ""), ConditionEval::Error("exit 2".into()));
-        assert_eq!(classify_condition_exit(Some(2), "b\nc\n"), ConditionEval::Error("exit 2 · b · c".into()));
-        assert_eq!(classify_condition_exit(None, "x"), ConditionEval::Error("killed by a signal · x".into()));
+        assert_eq!(classify_condition_exit("check", Some(0), "noise"), ConditionEval::Met);
+        assert_eq!(classify_condition_exit("check", Some(1), "noise"), ConditionEval::NotMet);
+        assert_eq!(classify_condition_exit("check", Some(2), ""), ConditionEval::Error("exit 2".into()));
+        assert_eq!(classify_condition_exit("check", Some(2), "b\nc\n"), ConditionEval::Error("exit 2 · b · c".into()));
+        assert_eq!(classify_condition_exit("check", None, "x"), ConditionEval::Error("killed by a signal · x".into()));
         // What the first line leaves out follows it, whole (#1898): earlier
         // lines, and the end of a line it cut.
-        assert_eq!(classify_condition_exit(Some(2), "a\n\nb\nc\n"), ConditionEval::Error("exit 2 · b · c\na\n\nb\nc".into()));
+        assert_eq!(
+            classify_condition_exit("check", Some(2), "a\n\nb\nc\n"),
+            ConditionEval::Error("exit 2 · b · c\na\n\nb\nc".into())
+        );
         let long = "e".repeat(500);
-        match classify_condition_exit(Some(2), &long) {
+        match classify_condition_exit("check", Some(2), &long) {
             ConditionEval::Error(msg) => assert_eq!(msg.split_once('\n').map(|(_, rest)| rest), Some(long.as_str())),
             other => panic!("expected an error, got {other:?}"),
         }
@@ -10111,7 +10114,7 @@ mod orchestrator_tests {
         use crate::routines::classify_setup_exit;
         let token = format!("ghp_{}", "a1B2".repeat(9));
         let (head, rest) = token.split_at(8);
-        let shown = |stderr: &str| classify_setup_exit(Some(1), stderr).unwrap_err();
+        let shown = |stderr: &str| classify_setup_exit("npm ci", Some(1), stderr).unwrap_err();
         for stderr in [
             format!("+ export SAMPLE_TOKEN={token}\n+ npm ci\nnpm error 403"),
             format!("npm error 403 for {token}"),
@@ -10131,16 +10134,51 @@ mod orchestrator_tests {
         assert_eq!(shown("a\n  b\n\tc"), "exit 1 · b · c\na\n  b\n\tc");
     }
 
+    /// Redaction leaves a failure's harmless causes readable (#2000): a status
+    /// code, and a message the script leads with its own name.
+    #[test]
+    fn routine_failure_report_keeps_status_codes_and_the_scripts_name() {
+        use crate::routines::{classify_condition_exit, classify_setup_exit, ConditionEval};
+        assert_eq!(
+            classify_setup_exit("./bin/deploy-check.sh", Some(1), "status code=403"),
+            Err("exit 1 · status code=403".to_string())
+        );
+        assert_eq!(
+            classify_condition_exit("fetch-token | grep -q .", Some(2), "fetch-token: jq is not installed"),
+            ConditionEval::Error("exit 2 · fetch-token: jq is not installed".into())
+        );
+        // A header of another name is still a header.
+        assert_eq!(
+            classify_setup_exit("npm ci", Some(1), "fetch-token: jq is not installed"),
+            Err("exit 1 · fetch-token: [redacted]".to_string())
+        );
+    }
+
+    /// A command whose only output is one line longer than what is read
+    /// still says something (#2000): the cut line is dropped only when
+    /// something follows it.
+    #[test]
+    fn routine_failure_report_keeps_a_lone_long_line() {
+        use crate::routines::classify_setup_exit;
+        let line = "e".repeat(70_000);
+        let report = classify_setup_exit("npm ci", Some(1), &format!("{line}\n")).unwrap_err();
+        assert!(report.starts_with("exit 1 · eee"), "{report}");
+        assert!(report.contains('\n'), "the line follows the tail: {report}");
+        // With a line after it, that line is what is shown.
+        let report = classify_setup_exit("npm ci", Some(1), &format!("{line}\nnpm error 403\n")).unwrap_err();
+        assert_eq!(report, "exit 1 · npm error 403");
+    }
+
     /// It is kept as a terminal would leave it (#1898): the last draw of a
     /// progress bar, and no colour code or control character.
     #[test]
     fn routine_failure_report_drops_colours_and_redraws() {
         use crate::routines::classify_setup_exit;
         let stderr = "\u{1b}[2K\r 10%\r 60%\rdone 100%\r\u{1b}[K\r\n\u{1b}[31merror\u{1b}[39m: no lockfile\u{8}\u{7}\r\nsecond\nthird";
-        let report = classify_setup_exit(Some(1), stderr).unwrap_err();
+        let report = classify_setup_exit("npm ci", Some(1), stderr).unwrap_err();
         assert_eq!(report, "exit 1 · second · third\ndone 100%\nerror: no lockfile\nsecond\nthird");
         // Only a redraw: nothing to say but the exit.
-        assert_eq!(classify_setup_exit(Some(1), "\u{1b}[?25l\r\u{1b}[K"), Err("exit 1".to_string()));
+        assert_eq!(classify_setup_exit("npm ci", Some(1), "\u{1b}[?25l\r\u{1b}[K"), Err("exit 1".to_string()));
     }
 
     /// A fresh routine worktree's setup script: exit 0 passes, anything else is
@@ -10161,8 +10199,8 @@ mod orchestrator_tests {
         );
         let hung = run_setup_with_path("sleep 5", dir.path(), Duration::from_millis(200), path).await;
         assert_eq!(hung, Err("setup timed out after 0s".to_string()));
-        assert_eq!(classify_setup_exit(None, ""), Err("killed by a signal".to_string()));
-        assert_eq!(classify_setup_exit(Some(0), "warnings"), Ok(()));
+        assert_eq!(classify_setup_exit("sleep 5", None, ""), Err("killed by a signal".to_string()));
+        assert_eq!(classify_setup_exit("sleep 5", Some(0), "warnings"), Ok(()));
     }
 
     /// A Routine's headless setup gets Conductor's variables passed to it.

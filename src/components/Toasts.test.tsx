@@ -138,6 +138,21 @@ describe("ToastContainer", () => {
       expect(screen.queryByText("Opened")).toBeNull();
     });
 
+    it("takes the keyboard's focus once opened, so its scrolling text can be scrolled by keys (#2000)", () => {
+      render(<ToastContainer />);
+      const body = ["fatal: no remote", "a", "b", "c", "d", "e", "hint: add one"].join("\n");
+      act(() => pushToast({ level: "error", title: "Scrolls", body }));
+      const text = () => screen.getByRole("alert").querySelector(".octo-selectable:not(.font-medium)")!;
+      expect(text()).not.toHaveAttribute("tabindex");
+      fireEvent.click(screen.getByRole("button", { name: "Whole message" }));
+      expect(text()).toHaveClass("max-h-[40vh]", "overflow-y-auto");
+      expect(text()).toHaveAttribute("tabindex", "0");
+      act(() => (text() as HTMLElement).focus());
+      expect(document.activeElement).toBe(text());
+      fireEvent.click(screen.getByRole("button", { name: "Whole message" }));
+      expect(text()).not.toHaveAttribute("tabindex");
+    });
+
     it("shows and announces a rejected push's rejection, not only its first line", () => {
       render(<ToastContainer />);
       const body = "git push failed: To https://git.example.test/sample.git\n ! [rejected]        topic -> topic (fetch first)\nerror: failed to push some refs";

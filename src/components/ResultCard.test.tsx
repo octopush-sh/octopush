@@ -221,6 +221,19 @@ describe("ResultCard", () => {
     expect(screen.queryByText("other")).toBeNull();
   });
 
+  it("scrolls a long refusal once opened, rather than letting the window clip it (#2000)", async () => {
+    mount(report({ inferred: [cli] }));
+    await screen.findByRole("button", { name: "Run it" });
+    const message = Array.from({ length: 30 }, (_, i) => `line ${i + 1} of why it didn't run`).join("\n");
+    act(() => useRunRecipeStore.getState().noteOutcome(WS, { outcome: "refused", message }));
+    const line = await screen.findByRole("alert");
+    expect(line).not.toHaveTextContent("line 30");
+    fireEvent.click(screen.getByRole("button", { name: "Whole message" }));
+    expect(line).toHaveTextContent("line 30 of why it didn't run");
+    expect(line).toHaveClass("max-h-32", "overflow-y-auto");
+    expect(line).toHaveAttribute("tabindex", "0");
+  });
+
   it("says plainly when it found no way to run the workspace", async () => {
     mount(report({ inferred: [unknown] }));
     expect(await screen.findByText("Octopush couldn't find a way to run this.")).toBeInTheDocument();
