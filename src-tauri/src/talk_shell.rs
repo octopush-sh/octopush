@@ -1148,8 +1148,8 @@ const BEHIND_TAG: &str = "OCTO_STILL_BEHIND";
 /// process barrier's refuser, which only a shell put behind it has.
 fn behind_line(barriers: &std::path::Path) -> String {
     let (head, tail) = BEHIND_TAG.split_at(5);
-    let root = barriers.to_string_lossy().replace('\'', "'\\''");
-    format!("case ${{GIT_ASKPASS-}} in '{root}'/*) \\builtin printf '%s%s\\n' {head} {tail};; esac\n")
+    let root = crate::mcp::approval::shell_quote(&barriers.to_string_lossy());
+    format!("case ${{GIT_ASKPASS-}} in {root}/*) \\builtin printf '%s%s\\n' {head} {tail};; esac\n")
 }
 
 /// Whether the shell just reattached still sits behind the process barrier
