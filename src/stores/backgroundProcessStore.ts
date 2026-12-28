@@ -251,6 +251,7 @@ export function listedProcesses(
 export function processStatus(p: BackgroundProcess): string {
   if (p.running) return "running";
   if (p.stopped) return "stopped";
+  if (p.unknown) return "unknown";
   if (p.lost) return "lost";
   return p.exitCode === null ? "ended" : `exit ${p.exitCode}`;
 }
