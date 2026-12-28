@@ -600,6 +600,9 @@ export interface RunDetail {
   /** `first_build` while the First build runs on its own; null once its
    *  posture ended (or for any other run). */
   posture?: string | null;
+  /** A Routine dispatched the run, so its mission's `readonly` git axis
+   *  confined it (#2155). Absent from older builds. */
+  byRoutine?: boolean;
   /** Decisions the First build made on its own, each counted once. */
   autoDecisions?: number;
   /** What the first-build boundary refused, each counted once. */
@@ -1485,7 +1488,7 @@ export const ipc = {
    *  `since` on. The next `productionMetrics` says what came of it. */
   readMerges: (projectId: string, since: string) => invoke<void>("read_merges", { projectId, since }),
 
-  // ─── Ship-nothing findings (#1238) ──────────────────────────────
+  // ─── A mission's findings (#1238) ───────────────────────────────
   /** A mission's newest findings report and how many came before it; `null`
    *  until its director files one. Reports outlive the workspace. */
   getMissionFindings: (missionId: string) =>
@@ -1748,9 +1751,8 @@ export const ipc = {
     invoke<string[]>("set_thread_mcp_server", { threadId, server, off }),
   /** A Talk conversation's permission mode, as stored and as its turns run
    *  it: `plan` (Plan only), `ask` (Ask first) or `edit` (Edit freely, the
-   *  default). `effective` is `plan` while the workspace's mission is
-   *  read-only, and `forced` says so (whatever is stored, Plan only too).
-   *  Talk reads it at each round boundary. */
+   *  default). No mission changes it (#2155), so `effective` is what is
+   *  stored and `forced` is false. Talk reads it at each round boundary. */
   getThreadPermissionMode: (threadId: string) =>
     invoke<{ stored: PermissionMode; effective: PermissionMode; forced: boolean }>("get_thread_permission_mode", { threadId }),
   /** Set a conversation's permission mode; resolves to the mode stored. A
@@ -1828,7 +1830,7 @@ export const ipc = {
   /** Run a recipe the user confirmed: a static site on the read-only
    *  preview server, a dev server in the background in `threadId` (#1160),
    *  a CLI or tests on the normal command path, each behind the
-   *  conversation's mode and the mission's sandbox and ship-nothing rules. */
+   *  conversation's mode and the mission's sandbox. */
   startRunRecipe: (workspaceId: string, threadId: string | null, recipe: RunRecipe) =>
     invoke<RecipeOutcome>("start_run_recipe", { workspaceId, threadId, recipe }),
   /** Stop the workspace's CLI or test recipe run. */

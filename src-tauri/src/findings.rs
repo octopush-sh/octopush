@@ -40,7 +40,7 @@ pub const TAIL_BYTES: usize = 4 * 1024;
 /// A mission that can't be read gets no tool: there is nothing to file under.
 pub fn offered(read: &AppResult<Option<MissionRow>>) -> Option<&MissionRow> {
     match read {
-        Ok(Some(m)) if crate::mission::reports_findings(&m.intent, &m.git_isolation) => Some(m),
+        Ok(Some(m)) if crate::mission::reports_findings(&m.intent) => Some(m),
         _ => None,
     }
 }
@@ -763,14 +763,13 @@ mod tests {
         let (_f, d) = db();
         let (test, _) = seed(&d, "test", "ephemeral");
         assert_eq!(offered(&Ok(Some(test.clone()))).map(|m| m.id.as_str()), Some(test.id.as_str()));
-        for intent in ["review", "probe", "perf"] {
-            let own_checkout = MissionRow { intent: intent.into(), ..test.clone() };
-            assert!(offered(&Ok(Some(own_checkout))).is_some(), "{intent}");
+        // Whichever checkout it has: one that stays (`readonly`) reports too.
+        for (intent, git) in [("review", "ephemeral"), ("probe", "ephemeral"), ("perf", "ephemeral"), ("review", "readonly")] {
+            let m = MissionRow { intent: intent.into(), git_isolation: git.into(), ..test.clone() };
+            assert!(offered(&Ok(Some(m))).is_some(), "{intent} on {git}");
         }
-        let build = MissionRow { intent: "build".into(), git_isolation: "worktree".into(), ..test.clone() };
+        let build = MissionRow { intent: "build".into(), git_isolation: "worktree".into(), ..test };
         assert!(offered(&Ok(Some(build))).is_none());
-        let readonly = MissionRow { intent: "review".into(), git_isolation: "readonly".into(), ..test };
-        assert!(offered(&Ok(Some(readonly))).is_none(), "one made as read-only isn't offered it, as before");
         assert!(offered(&Ok(None)).is_none());
         assert!(offered(&Err(crate::error::AppError::Other("locked".into()))).is_none());
         assert_eq!(tool_definition().name, SUBMIT_FINDINGS_TOOL);

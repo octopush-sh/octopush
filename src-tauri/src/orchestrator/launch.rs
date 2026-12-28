@@ -123,11 +123,11 @@ fn routine_run_ships_nothing(db: &Db, run: &crate::db::RunRow) -> AppResult<bool
 
 /// Whether the runs a Routine dispatches in workspace `workspace_id` ship
 /// nothing: its active mission is one that reports instead of delivering
-/// ([`crate::mission::reports_findings`]). One that can't be read counts as
-/// one, since nobody is watching.
+/// ([`crate::mission::routines_ship_nothing`]). One that can't be read counts
+/// as one, since nobody is watching.
 pub(crate) fn routines_ship_nothing(db: &Db, workspace_id: &str) -> bool {
     match db.active_mission_for_workspace(workspace_id) {
-        Ok(mission) => mission.is_some_and(|m| crate::mission::reports_findings(&m.intent, &m.git_isolation)),
+        Ok(mission) => mission.is_some_and(|m| crate::mission::routines_ship_nothing(&m.intent, &m.git_isolation)),
         Err(_) => true,
     }
 }

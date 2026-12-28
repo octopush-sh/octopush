@@ -17826,7 +17826,7 @@ mod cli_dialect_tests {
         // escalation model, and the mission's sandbox.
         use crate::orchestrator::cli_runner::{codex_read_only_refusal, codex_write_scope, dialect_for_model};
         use crate::orchestrator::read_only::role_is_read_only;
-        use crate::orchestrator::sandbox::stage_isolation;
+        use crate::orchestrator::sandbox::{stage_isolation, UNHELD_GIT};
         use crate::orchestrator::types::{ArtifactKind, RoleEnvironment};
         let fixtures: serde_json::Value =
             serde_json::from_str(include_str!("../tests/fixtures/codex-read-only-refusal.json")).expect("fixtures");
@@ -17838,7 +17838,7 @@ mod cli_dialect_tests {
                 (Some(kind), Some(env)) => role_is_read_only(&kind, env),
                 _ => false,
             };
-            let scope = codex_write_scope(&stage_isolation(s("gitIsolation"), s("execIsolation"), "/ws").exec_isolation);
+            let scope = codex_write_scope(&stage_isolation(UNHELD_GIT, s("execIsolation"), "/ws").exec_isolation);
             let refused = s("substrate") == "cli"
                 && [s("model"), s("escalateModel")]
                     .into_iter()

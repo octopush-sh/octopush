@@ -332,29 +332,28 @@ describe("MissionCreator", () => {
       expect(mockCreate.mock.calls[0][7]).toBe("fix");
     });
 
-    it("a Review mission is read-only by default — records `review` with `readonly` git isolation", async () => {
-      const mockCreate = vi.fn().mockResolvedValue(mockWorkspace);
-      vi.mocked(useWorkspaceStore).mockReturnValue(mockCreate);
-      const onCreated = vi.fn();
-      render(
-        <MissionCreator projectId="proj-1" projectPath="/home/user/proj" onCreated={onCreated} onCancel={vi.fn()} initialTask="Audit the auth flow" />,
-      );
-      fireEvent.click(screen.getByText("Review the work"));
-      await screen.findByPlaceholderText(TASK_PLACEHOLDER);
-      // Git is a choice, read-only by default, with no Runs in while it is.
-      const git = screen.getByRole("button", { name: "Git: Read-only" });
-      expect(git).toHaveAttribute("data-tour", "mission-git-local");
-      expect(git.getAttribute("title")).toMatch(/enforced by the sandbox rather than asked of the agent/);
-      expect(screen.queryByRole("button", { name: /^Runs in:/ })).toBeNull();
-      expect(screen.queryByText("Own worktree")).not.toBeInTheDocument();
-      await beginMission();
-      await waitFor(() => expect(onCreated).toHaveBeenCalled());
-      expect(mockCreate.mock.calls[0][7]).toBe("review");
-      expect(mockCreate.mock.calls[0][8]).toBe("readonly");
-      expect(mockCreate.mock.calls[0][9]).toBe("none");
+    it("Review, Spike and Perf default to a throwaway checkout of their own, with Runs in shown (#2155)", async () => {
+      for (const [card, intent] of [["Review the work", "review"], ["Spike a question", "probe"], ["Chase a regression", "perf"]]) {
+        const mockCreate = vi.fn().mockResolvedValue(mockWorkspace);
+        vi.mocked(useWorkspaceStore).mockReturnValue(mockCreate);
+        const onCreated = vi.fn();
+        const { unmount } = render(
+          <MissionCreator projectId="proj-1" projectPath="/home/user/proj" onCreated={onCreated} onCancel={vi.fn()} initialTask="Audit the auth flow" />,
+        );
+        fireEvent.click(screen.getByText(card));
+        await screen.findByPlaceholderText(TASK_PLACEHOLDER);
+        expect(screen.getByRole("button", { name: "Git: Throwaway checkout" })).toHaveAttribute("data-tour", "mission-git-local");
+        fireEvent.click(screen.getByRole("button", { name: "Runs in: this Mac" }));
+        fireEvent.click(within(screen.getByRole("radiogroup", { name: "Execution isolation" })).getByRole("radio", { name: /a sandbox/ }));
+        await beginMission();
+        await waitFor(() => expect(onCreated).toHaveBeenCalled());
+        const call = mockCreate.mock.calls[0];
+        expect([call[7], call[8], call[9]]).toEqual([intent, "ephemeral", "sandbox"]);
+        unmount();
+      }
     });
 
-    it("Runs locally, ships nothing sends `ephemeral` and shows Runs in, as Test a ticket does", async () => {
+    it("their checkout can be kept instead, which changes nothing else: the choice is a checkout, not a permission", async () => {
       const mockCreate = vi.fn().mockResolvedValue(mockWorkspace);
       vi.mocked(useWorkspaceStore).mockReturnValue(mockCreate);
       const onCreated = vi.fn();
@@ -363,22 +362,31 @@ describe("MissionCreator", () => {
       );
       fireEvent.click(screen.getByText("Chase a regression"));
       await screen.findByPlaceholderText(TASK_PLACEHOLDER);
-      fireEvent.click(screen.getByRole("button", { name: "Git: Read-only" }));
-      const list = screen.getByRole("radiogroup", { name: "Git: read-only or runs locally" });
-      expect(within(list).getByRole("radio", { name: /^Read-only/ })).toHaveAttribute("aria-checked", "true");
-      const local = within(list).getByRole("radio", { name: /^Runs locally, ships nothing/ });
-      expect(local).toHaveTextContent(/Octopush refuses the git pushes, pull requests/);
-      fireEvent.click(local);
-      expect(screen.getByRole("button", { name: "Git: Runs locally, ships nothing" })).toHaveFocus();
+      fireEvent.click(screen.getByRole("button", { name: "Git: Throwaway checkout" }));
+      const list = screen.getByRole("radiogroup", { name: "Git: the mission's checkout" });
+      expect(within(list).getByRole("radio", { name: /^Throwaway checkout/ })).toHaveAttribute("aria-checked", "true");
+      expect(list).not.toHaveTextContent(/read-only|never|refuse|ship/i);
+      fireEvent.click(within(list).getByRole("radio", { name: /^Kept checkout/ }));
+      expect(screen.getByRole("button", { name: "Git: Kept checkout" })).toHaveFocus();
       fireEvent.click(screen.getByRole("button", { name: "Runs in: this Mac" }));
       fireEvent.click(within(screen.getByRole("radiogroup", { name: "Execution isolation" })).getByRole("radio", { name: /a sandbox/ }));
       await beginMission();
       await waitFor(() => expect(onCreated).toHaveBeenCalled());
       const call = mockCreate.mock.calls[0];
-      expect([call[7], call[8], call[9]]).toEqual(["perf", "ephemeral", "sandbox"]);
+      expect([call[7], call[8], call[9]]).toEqual(["perf", "readonly", "sandbox"]);
     });
 
-    it("a review from a PR with Runs locally sends `ephemeral`, based on the PR head", async () => {
+    it("no card says what a mission may not do (#2155)", () => {
+      render(<MissionCreator projectId="proj-1" projectPath="/home/user/proj" onCreated={vi.fn()} onCancel={vi.fn()} initialTask="Audit" />);
+      const cards = screen.getByRole("radiogroup", { name: "Intent" });
+      expect(cards).not.toHaveTextContent(/read-only|ships? nothing/i);
+      expect(cards).toHaveTextContent("Build it, run it, report what you found.");
+      // `probe` is labelled Spike.
+      expect(cards).toHaveTextContent("Investigate, and prototype if it helps.");
+      expect(screen.queryByText(/Probe a question/)).toBeNull();
+    });
+
+    it("a review from a PR sends `ephemeral`, based on the PR head", async () => {
       vi.mocked(ipcModule.ipc.listPrs).mockResolvedValue([{ number: 42, title: "Keep the return path", headRefName: "feat/return-path", author: null }]);
       vi.mocked(ipcModule.ipc.ensurePrBranch).mockResolvedValue(undefined);
       const mockCreate = vi.fn().mockResolvedValue(mockWorkspace);
@@ -390,47 +398,12 @@ describe("MissionCreator", () => {
       fireEvent.click(screen.getByTitle("Start from a pull request"));
       fireEvent.click(await screen.findByRole("menuitem", { name: /#42/ }));
       await screen.findByText(/from PR #42/);
-      fireEvent.click(screen.getByRole("button", { name: "Git: Read-only" }));
-      fireEvent.click(screen.getByRole("radio", { name: /^Runs locally, ships nothing/ }));
+      expect(screen.getByRole("button", { name: "Git: Throwaway checkout" })).toBeInTheDocument();
       await beginMission();
       await waitFor(() => expect(onCreated).toHaveBeenCalled());
       const call = mockCreate.mock.calls[0];
       expect(vi.mocked(ipcModule.ipc.ensurePrBranch)).toHaveBeenCalledWith("/home/user/proj", 42, "feat/return-path");
       expect([call[3], call[5], call[7], call[8]]).toEqual(["Keep the return path", "feat/return-path", "review", "ephemeral"]);
-    });
-
-    it("a probe is labelled Spike, and its stored value is still `probe` (read-only by default)", async () => {
-      const mockCreate = vi.fn().mockResolvedValue(mockWorkspace);
-      vi.mocked(useWorkspaceStore).mockReturnValue(mockCreate);
-      const onCreated = vi.fn();
-      render(
-        <MissionCreator projectId="proj-1" projectPath="/home/user/proj" onCreated={onCreated} onCancel={vi.fn()} initialTask="Why is startup slow" />,
-      );
-      expect(screen.queryByText(/Probe a question/)).toBeNull();
-      expect(screen.getByText("Investigate, and prototype if it helps. Ships nothing.")).toBeInTheDocument();
-      // No card says "Read-only": each is true for both Git choices.
-      expect(screen.getByRole("radiogroup", { name: "Intent" })).not.toHaveTextContent(/Read-only/);
-      fireEvent.click(screen.getByText("Spike a question"));
-      await screen.findByPlaceholderText(TASK_PLACEHOLDER);
-      await beginMission();
-      await waitFor(() => expect(onCreated).toHaveBeenCalled());
-      expect(mockCreate.mock.calls[0][7]).toBe("probe");
-      expect(mockCreate.mock.calls[0][8]).toBe("readonly");
-    });
-
-    it("a Perf (Chase a regression) mission records `perf` + defaults to `readonly`", async () => {
-      const mockCreate = vi.fn().mockResolvedValue(mockWorkspace);
-      vi.mocked(useWorkspaceStore).mockReturnValue(mockCreate);
-      const onCreated = vi.fn();
-      render(
-        <MissionCreator projectId="proj-1" projectPath="/home/user/proj" onCreated={onCreated} onCancel={vi.fn()} initialTask="Startup got 2x slower" />,
-      );
-      fireEvent.click(screen.getByText("Chase a regression"));
-      await screen.findByPlaceholderText(TASK_PLACEHOLDER);
-      await beginMission();
-      await waitFor(() => expect(onCreated).toHaveBeenCalled());
-      expect(mockCreate.mock.calls[0][7]).toBe("perf");
-      expect(mockCreate.mock.calls[0][8]).toBe("readonly");
     });
   });
 
@@ -471,12 +444,9 @@ describe("MissionCreator", () => {
       expect(screen.getByLabelText("Branch name")).toHaveValue("test/ENG-42");
       // The ticket the mission links shows under the task.
       expect(screen.getByText("ENG-42")).toBeInTheDocument();
-      // Git reads "Ships nothing"; its popover says what that allows.
-      const ships = screen.getByRole("button", { name: "Git: Ships nothing" });
-      expect(ships).toHaveAttribute("data-tour", "mission-ships-nothing");
-      fireEvent.click(ships);
-      expect(await screen.findByText(/Octopush refuses the git pushes, pull requests/)).toBeInTheDocument();
-      fireEvent.click(ships);
+      // Git says which checkout, and nothing about what the mission may do.
+      expect(screen.getByRole("group", { name: "Git: Throwaway checkout" })).toBeInTheDocument();
+      expect(screen.queryByText(/ships? nothing/i)).toBeNull();
       await beginMission();
       await waitFor(() => expect(onCreated).toHaveBeenCalled());
       const call = mockCreate.mock.calls[0];
@@ -1355,26 +1325,6 @@ describe("MissionCreator · the sheet (#1352)", () => {
     expect(await screen.findByPlaceholderText(TASK_PLACEHOLDER)).toHaveFocus();
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
     await waitFor(() => expect(screen.getByRole("radio", { name: /Build something new/ })).toHaveFocus());
-  });
-
-  it("the Ships nothing account is a scroll region the keyboard can reach", async () => {
-    open();
-    fireEvent.keyDown(window, { key: "6" });
-    await screen.findByPlaceholderText(TASK_PLACEHOLDER);
-    fireEvent.click(screen.getByRole("button", { name: "Git: Ships nothing" }));
-    const region = await screen.findByRole("region", { name: "What a mission that ships nothing allows" });
-    expect(region).toHaveAttribute("tabindex", "0");
-    expect(region).toHaveClass("overflow-y-auto");
-    expect(region).toHaveTextContent(/Octopush refuses the git pushes/);
-    // Where the tools on PATH are checked, and where only git push is
-    // (#1786; bash, sh and dash terminals joined zsh in #1788).
-    expect(region).toHaveTextContent(
-      "Programs this workspace starts find git, gh and the publish and deploy tools on PATH behind the same check, in Talk, in crews and in zsh, bash, sh and dash terminals. In a fish terminal in Run, or one whose shell the barrier doesn't wrap, only git push is refused once the shell's startup files have run.",
-    );
-    region.focus();
-    expect(region).toHaveFocus();
-    // Focus inside the popover keeps it open.
-    expect(screen.getByRole("dialog", { name: "Runs locally, ships nothing" })).toBeInTheDocument();
   });
 
   it("shows the branch preview under the Branch field: the base and the worktree path", async () => {

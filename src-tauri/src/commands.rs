@@ -3492,7 +3492,7 @@ pub async fn get_run(
 
 /// What [`get_run`] answers, from the store alone.
 pub(crate) async fn run_detail(store: &parking_lot::Mutex<crate::db::Db>, run_id: &str) -> AppResult<serde_json::Value> {
-    let (run, stages, unreported, ran, (refused, evidence), (contexts, compacts), posture, first_build, journal, ends_with, earlier_loops) = {
+    let (run, stages, unreported, ran, (refused, evidence), (contexts, compacts), (posture, by_routine), first_build, journal, ends_with, earlier_loops) = {
         let db = store.lock();
         let run = db.get_run(run_id)?;
         let first_build = match &run {
@@ -3514,7 +3514,7 @@ pub(crate) async fn run_detail(store: &parking_lot::Mutex<crate::db::Db>, run_id
             db.ran_models(run_id)?,
             (db.refused_call_counts(run_id)?, db.stage_evidence(run_id)?),
             (db.stage_contexts(run_id)?, db.stage_compact_points(run_id)?),
-            db.run_posture(run_id)?,
+            (db.run_posture(run_id)?, db.run_routine_id(run_id)?.is_some()),
             first_build,
             if first_build { db.first_build_journal(run_id)? } else { Vec::new() },
             ends_with,
@@ -3597,6 +3597,7 @@ pub(crate) async fn run_detail(store: &parking_lot::Mutex<crate::db::Db>, run_id
         "provenanceSubjects": provenance_subjects,
         "firstBuild": first_build,
         "posture": posture,
+        "byRoutine": by_routine,
         "autoDecisions": tally.auto_decisions,
         "boundaryRefusals": tally.boundary_refusals,
         "boundaryProof": tally.proof,

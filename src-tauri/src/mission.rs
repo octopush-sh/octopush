@@ -57,22 +57,27 @@ pub fn delivers(intent: &str) -> bool {
 
 /// Whether a mission ends in a report rather than in shipped work: Talk's
 /// director is offered `submit_findings` there ([`crate::findings::offered`]).
-/// Derived from the two stored axes and never stored, so it can't disagree
-/// with the intent. A `readonly` mission isn't counted, as before.
-///
-/// It says nothing about what a person or their agents may do (#2155). Only a
-/// Routine's run, which nobody watches, still ships nothing where this holds
-/// (`orchestrator::launch::routines_ship_nothing`), until a Routine carries
-/// its own posture.
-pub fn reports_findings(intent: &str, git_isolation: &str) -> bool {
-    !delivers(intent) && git_isolation != "readonly"
+/// Derived from the stored intent and never stored itself, so it can't
+/// disagree with it. It says nothing about what a person or their agents may
+/// do (#2155).
+pub fn reports_findings(intent: &str) -> bool {
+    !delivers(intent)
+}
+
+/// Whether the runs a Routine dispatches in a mission of these axes ship
+/// nothing: nobody watches them, so there the mission still holds them until
+/// a Routine carries its own posture (`orchestrator::launch::run_ships_nothing`,
+/// #2155). A `readonly` one confines them instead, read-only
+/// (`launch::run_git_isolation`), so it isn't counted.
+pub fn routines_ship_nothing(intent: &str, git_isolation: &str) -> bool {
+    reports_findings(intent) && git_isolation != "readonly"
 }
 
 /// Whether moving a mission from one pair of axes to another would lift what
 /// a Routine's runs are held to there: read-only (#1235), or shipping nothing.
 /// Asked only where a Routine runs ([`ensure_for_workspace`]).
 pub fn loosens(intent: &str, git_isolation: &str, to_intent: &str, to_git_isolation: &str) -> bool {
-    (git_isolation == "readonly" && to_git_isolation != "readonly") || (reports_findings(intent, git_isolation) && delivers(to_intent))
+    (git_isolation == "readonly" && to_git_isolation != "readonly") || (routines_ship_nothing(intent, git_isolation) && delivers(to_intent))
 }
 
 fn validate(intent: &str, git_isolation: &str, exec_isolation: &str) -> AppResult<()> {
@@ -199,15 +204,17 @@ pub fn ensure_for_workspace(
 mod tests {
     use super::*;
 
-    /// Every (intent, git-state) pair: whether it delivers, whether it ends in
-    /// a report, and whether a new mission may take it.
+    /// Every (intent, git-state) pair: whether it delivers or ends in a report,
+    /// whether a Routine's runs ship nothing there, and whether a new mission
+    /// may take it.
     #[test]
     fn what_every_intent_and_git_state_is() {
         for intent in INTENTS {
             for git in GIT_ISOLATIONS {
                 let delivering = matches!(*intent, "build" | "fix" | "design" | "ops");
                 assert_eq!(delivers(intent), delivering, "{intent}");
-                assert_eq!(reports_findings(intent, git), !delivering && *git != "readonly", "{intent} on {git}");
+                assert_eq!(reports_findings(intent), !delivering, "{intent}");
+                assert_eq!(routines_ship_nothing(intent, git), !delivering && *git != "readonly", "{intent} on {git}");
                 let allowed = match *intent {
                     "test" => *git == "ephemeral",
                     _ if delivering => true,
@@ -220,7 +227,7 @@ mod tests {
                 }
             }
         }
-        assert!(reports_findings("test", "ephemeral") && !reports_findings("build", "ephemeral"));
+        assert!(routines_ship_nothing("test", "ephemeral") && !routines_ship_nothing("build", "ephemeral"));
     }
 
     /// A row `octopush-mcp` could store before the rule (`review` on its own
@@ -232,7 +239,7 @@ mod tests {
         db.insert_project("p1", "P", "/tmp/octo-mission-posture").unwrap();
         db.insert_mission("m1", None, "p1", "review", "Old review", "active", None, "worktree", "none", "{}").unwrap();
         let m = db.get_mission("m1").unwrap().expect("the old row loads");
-        assert!(reports_findings(&m.intent, &m.git_isolation));
+        assert!(reports_findings(&m.intent) && routines_ship_nothing(&m.intent, &m.git_isolation));
         assert!(create(&db, "p1", "review", "New review", "worktree", "none", None, None).is_err(), "a new one is refused");
     }
 

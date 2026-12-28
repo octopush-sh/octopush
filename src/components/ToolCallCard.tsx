@@ -88,7 +88,7 @@ export function summarizeTool(
     case "recall_tool_output":
       return `#${String(toolInput?.message_id ?? "")}`;
     case "submit_findings": {
-      // A ship-nothing mission's report (#1597): its verdict, never the summary.
+      // A mission's report (#1597): its verdict, never the summary.
       const verdict = String(toolInput?.verdict ?? "");
       return `verdict: ${FINDINGS_VERDICTS[verdict] ?? verdict}`;
     }
