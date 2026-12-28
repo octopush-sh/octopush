@@ -18,6 +18,7 @@
 //! | `SKILL.md` / `.claude/agents/*.md` frontmatter (incl. `effort:`, and the 64 KB a project's may be) | `skills`, `skills::agents`, `repo_hooks::read` |
 //! | skill shell commands (`` !`…` ``, ```` ```! ````) and `disableSkillShellExecution` | `repo_hooks::parse_skill_shell`, `cli_runner::disable_skill_shell` |
 //! | user settings `disableAllHooks` / `disableSkillShellExecution` over a project's (2.1.353), and the same keys in a stage's `--settings` | `repo_hooks::UserSwitches`, `cli_runner::pin_off`, `ship_guard::guard_args` |
+//! | `--disallowedTools` of a read-only stage, `mcp__*` included (#2044) | `cli_runner::cli_disallowed_tools`, `cli_runner::MCP_TOOLS_DENY_RULE` |
 //! | `worktree.baseRef` in a stage's `--settings` (subagent worktrees) | `cli_runner::CLAUDE_STAGE_SETTINGS`, `cli_runner::CLAUDE_SANDBOXED_STAGE_SETTINGS` |
 //! | `claude mcp add octopush …` argv | `mcp_setup` |
 //! | `Notification` / `Stop` / `StopFailure` / `Interrupt` hook stdin payloads | `agent_adapter::parse_hook_event`, `claude_hooks::record_hook` |
@@ -6591,4 +6592,32 @@ fn recorded_auth_status_kinds_read_through_the_parser() {
             assert!(crate::agent_adapter::parse_claude_logged_in(&text).is_some(), "[{fx}] loggedIn unread");
         }
     }
+}
+
+// ─── Read-only stages withhold MCP tools (#2044) ─────────────────────────
+//
+// Claude Code's permission docs
+// (code.claude.com/docs/en/agent-sdk/permissions#allow-and-deny-rules):
+// "`"mcp__*"` matches every MCP tool across all servers", and a deny holds in
+// every permission mode, `bypassPermissions` included. A review stage's argv,
+// fresh and resumed, is pinned here whole.
+
+#[test]
+fn a_review_stage_denies_every_mcp_tool_under_bypass() {
+    let git = crate::orchestrator::cli_runner::review_disallowed_tools();
+    let denied = format!("AskUserQuestion,EnterWorktree,ExitWorktree,{git},mcp__*");
+    let settings = crate::orchestrator::cli_runner::CLAUDE_STAGE_SETTINGS.to_string();
+    let argv = |middle: [&str; 2]| -> Vec<String> {
+        ["-p", "--output-format", "stream-json", "--verbose", "--model", "claude-sonnet-5-5"]
+            .into_iter()
+            .chain(middle)
+            .chain(["--permission-mode", "bypassPermissions", "--max-turns", "10", "--settings", settings.as_str(), "--disallowedTools", denied.as_str()])
+            .map(str::to_string)
+            .collect()
+    };
+    assert_eq!(build_cli_args("claude-sonnet-5-5", "sys", 10, true), argv(["--append-system-prompt", "sys"]));
+    assert_eq!(build_cli_args_resume("claude-sonnet-5-5", "sess", 10, true), argv(["--resume", "sess"]));
+    // A writer keeps the servers it has.
+    assert!(!build_cli_args("claude-sonnet-5-5", "sys", 10, false).iter().any(|a| a.contains("mcp__")));
+    assert!(!build_cli_args_resume("claude-sonnet-5-5", "sess", 10, false).iter().any(|a| a.contains("mcp__")));
 }

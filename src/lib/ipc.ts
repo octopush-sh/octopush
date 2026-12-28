@@ -2784,6 +2784,9 @@ export const ipc = {
   /** The launcher's untrusted-Codex-project line for `workspacePath`, or null. Reads Codex's config only. */
   codexTrustNote: (workspacePath: string) =>
     invoke<CodexTrustNote | null>("codex_trust_note", { workspacePath }),
+  /** The MCP servers a read-only Claude Code stage in this workspace goes without (the repo's `.mcp.json` and the user's own), sorted. Read-only. */
+  claudeWithheldMcpServers: (workspacePath: string) =>
+    invoke<string[]>("claude_withheld_mcp_servers", { workspacePath }),
   /** The hooks, MCP servers and skill shell commands the repo's own Claude Code config runs in this workspace, or null. Read-only. */
   repoHooksNotice: (workspacePath: string, workspaceId: string) =>
     invoke<RepoHooksNotice | null>("repo_hooks_notice", { workspacePath, workspaceId }),

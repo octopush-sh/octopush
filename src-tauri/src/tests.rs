@@ -35663,6 +35663,52 @@ mod read_only_role_tests {
         assert_eq!(cli_disallowed_tools(false), "AskUserQuestion,EnterWorktree,ExitWorktree");
         assert!(cli_disallowed_tools(true).starts_with("AskUserQuestion,EnterWorktree,ExitWorktree,"));
     }
+
+    #[test]
+    fn read_only_claude_stages_withhold_every_mcp_tool() {
+        use crate::orchestrator::cli_runner::MCP_TOOLS_DENY_RULE;
+        let denied = |args: &[String]| -> Vec<String> {
+            let i = args.iter().position(|a| a == "--disallowedTools").expect("denial flag present");
+            args[i + 1].split(',').map(str::to_string).collect()
+        };
+        assert_eq!(MCP_TOOLS_DENY_RULE, "mcp__*");
+        assert!(cli_disallowed_tools(true).split(',').any(|t| t == "mcp__*"));
+        assert!(!cli_disallowed_tools(false).contains("mcp__"));
+        for ro in [build_cli_args("m", "sys", 10, true), build_cli_args_resume("m", "sess", 10, true)] {
+            let tools = denied(&ro[..]);
+            assert!(tools.iter().any(|t| t == "mcp__*"), "{ro:?}");
+            // Resource reads aren't an `mcp__` tool and stay allowed.
+            assert!(!tools.iter().any(|t| t.contains("McpResource")), "{ro:?}");
+        }
+        for rw in [build_cli_args("m", "sys", 10, false), build_cli_args_resume("m", "sess", 10, false)] {
+            assert!(!denied(&rw[..]).iter().any(|t| t.starts_with("mcp__")), "{rw:?}");
+        }
+    }
+
+    #[test]
+    fn the_journal_names_the_mcp_servers_a_read_only_claude_stage_goes_without() {
+        use crate::orchestrator::cli_runner::{claude_state_path, read_only_mcp_notice, withheld_mcp_servers, READ_ONLY_MCP_OFF};
+        let repo = r#"{ "mcpServers": { "tracker": { "command": "npx" }, "docs": { "url": "https://x" } } }"#;
+        let state = r#"{
+          "mcpServers": { "github": { "command": "gh-mcp" }, "docs": {} },
+          "projects": {
+            "/ws/app": { "mcpServers": { "fs": { "command": "fs-mcp" } } },
+            "/elsewhere": { "mcpServers": { "other": {} } }
+          }
+        }"#;
+        assert_eq!(withheld_mcp_servers(repo, state, "/ws/app/"), vec!["docs", "fs", "github", "tracker"]);
+        assert_eq!(withheld_mcp_servers("\u{feff}{\"mcpServers\":{\"a\":{}}}", "", "/ws"), vec!["a"]);
+        assert!(withheld_mcp_servers("not json", "{\"mcpServers\": []}", "/ws").is_empty());
+        assert_eq!(read_only_mcp_notice(&[]), READ_ONLY_MCP_OFF);
+        assert_eq!(
+            read_only_mcp_notice(&["github".into(), "tracker".into()]),
+            format!("{READ_ONLY_MCP_OFF} Withheld: github, tracker.")
+        );
+        let home = std::path::Path::new("/home/u");
+        assert_eq!(claude_state_path(None, Some(home)), Some(home.join(".claude.json")));
+        assert_eq!(claude_state_path(Some("/cfg"), Some(home)), Some(std::path::PathBuf::from("/cfg/.claude.json")));
+        assert_eq!(claude_state_path(Some("rel"), Some(home)), Some(home.join(".claude.json")));
+    }
 }
 
 /// Rail groups: the `groups` table, `group_id` on projects and workspaces,
