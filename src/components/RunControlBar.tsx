@@ -32,7 +32,7 @@ import { StatusLine, useStatusLine } from "./StatusLine";
 import { stageFacts } from "../lib/stageReport";
 import { statusReport } from "../lib/statusReport";
 import { formatUsd } from "../lib/cost";
-import { isPlanLimitHalt, planWaitSentence, planWaitWhy } from "../lib/planWait";
+import { isPlanLimitHalt, planWaitSentence, planWaitWhy, withoutPlanMarker } from "../lib/planWait";
 import { useRunsStore } from "../stores/runsStore";
 import { findingLocation, guardLabel, holdSummary } from "../lib/secretGuard";
 import { commentCount, composeGateFeedback, gateKey, type GateComment } from "../lib/gateComments";
@@ -317,7 +317,7 @@ function WaitingBar({ run, blockedStage, waitsFor, onAbort }: { run: Run; blocke
   const [requestAbort, abortDialog] = useAbortConfirm(onAbort);
   const planLimit = isPlanLimitHalt(blockedStage.error);
   const halted = blockedStage.status === "failed" && !planLimit;
-  const said = blockedStage.error ?? blockedStage.blockedQuestions?.summary;
+  const said = (blockedStage.error && withoutPlanMarker(blockedStage.error)) || blockedStage.blockedQuestions?.summary;
   return (
     <div className={DECISION_CARD} data-tour="direct-waits-for-sibling">
       <div className={DECISION_ROW}>
