@@ -1005,7 +1005,7 @@ const RUNNER_LINES: [&str; 5] = [
     r#"__octo_end() { __octo_s=$?; __octo_c=; __octo_x=; case $__octo_r in '') case $__octo_s in 0) __octo_s=1; /bin/echo "Cut short: a break or continue outside a loop ended this command, so the rest of it didn't run.";; *) /bin/echo "Cut short: a line of this command didn't parse, so the rest of it didn't run.";; esac;; *) __octo_s=$__octo_r;; esac; return "$__octo_s"; }"#,
     r#"__octo_check() { __octo_w="bash can't parse this command"; __octo_p=+O; __octo_g=; \builtin shopt -q extglob && __octo_p=-O; __octo_ok "$__octo_p" "$__octo_t" || { case $__octo_p$__octo_t in +O*extglob*) __octo_p=-O; __octo_g=$'\\builtin shopt -s extglob\n';; *) return 1;; esac; __octo_ok "$__octo_p" "$__octo_t" || return 1; }; case $__octo_t in *'<<'*) __octo_ok "$__octo_p" "$__octo_t"$'\n\n)' && { __octo_e=; __octo_w='a here-document in this command never ends'; return 1; };; esac; :; }"#,
     r#"__octo_real() { __octo_p=; \builtin eval __octo_p=1; case $__octo_p in 1) return;; esac; __octo_px=${POSIXLY_CORRECT+y}; POSIXLY_CORRECT=y; \unset -f builtin; \builtin test -n "$__octo_px" || \builtin unset POSIXLY_CORRECT; __octo_p=; \builtin eval __octo_p=1; case $__octo_p in 1) ;; *) return 1;; esac; }; __octo_go() { \builtin history -s -- "$__octo_t"; __octo_r=; __octo_c="$__octo_g{ ${__octo_c:-\\builtin :}; __octo_c=; __octo_st && \\builtin :; } 2>/dev/null; $__octo_t"$'\n\n{ __octo_r=$?; } 2>/dev/null'; }"#,
-    r#"__octo_take() { __octo_o=; for __octo_p in e a x; do case $__octo_f in *$__octo_p*) __octo_o=$__octo_o$__octo_p;; esac; done; __octo_c=${__octo_o:+\\builtin set -$__octo_o}; __octo_t=; __octo_real || { __octo_no "this shell has a function named builtin that can't be removed"; return; }; IFS= \builtin read -r -d '' __octo_t 2>/dev/null < "$__octo_d$1"; /bin/rm -f "$__octo_d$1"; if ! __octo_same "$2" /usr/bin/openssl dgst -sha256 && ! __octo_same "$2" /usr/bin/shasum -a 256; then __octo_no "the command didn't reach the shell as it was sent"; elif ! __octo_check; then case $__octo_e in '') ;; *) \builtin printf '%s\n' "$__octo_e";; esac; __octo_no "$__octo_w"; else __octo_go; fi; \builtin unset __octo_t __octo_e __octo_o __octo_p __octo_px __octo_w __octo_g; } 2>/dev/null"#,
+    r#"__octo_take() { __octo_o=; for __octo_p in e a x; do case $__octo_f in *$__octo_p*) __octo_o=$__octo_o$__octo_p;; esac; done; __octo_c=${__octo_o:+\\builtin set -$__octo_o}; __octo_t=; __octo_real || { __octo_no "this shell has a function named builtin that can't be removed"; return; }; IFS= \builtin read -r -d '' __octo_t 2>/dev/null < "$__octo_d$1"; /bin/rm -f "$__octo_d$1"; if ! __octo_same "$2" /usr/bin/openssl dgst -sha256 && ! __octo_same "$2" /usr/bin/shasum -a 256; then __octo_no "the command didn't reach the shell as it was sent, or this Mac couldn't start the programs that check it"; elif ! __octo_check; then case $__octo_e in '') ;; *) \builtin printf '%s\n' "$__octo_e";; esac; __octo_no "$__octo_w"; else __octo_go; fi; \builtin unset __octo_t __octo_e __octo_o __octo_p __octo_px __octo_w __octo_g; } 2>/dev/null"#,
 ];
 
 /// The functions [`RUNNER_LINES`] defines, that [`run_line`] can't do without.
@@ -1548,7 +1548,8 @@ fn probe_command(rx: &CaptureRx, timeout: Duration, nonce: &str, just_started: &
 /// Only that whole line goes: bash's own name, one number twice (a child that
 /// joins another's group has two), a child it has `just_started`, and nothing
 /// before it but what the terminal prints for the line typed. A command that
-/// prints the same words, from a log or an `echo`, keeps them.
+/// prints the same words, from a log or an `echo`, keeps them, unless the
+/// process they name started moments ago.
 fn drop_setpgid_lines(buf: &mut String, just_started: &dyn Fn(u32) -> bool) -> bool {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| {
@@ -2961,7 +2962,7 @@ mod e2e {
                 _ => panic!("no answer to {line:?}"),
             }
         };
-        let not_sent = "Not run: the command didn't reach the shell as it was sent, so none of it ran.";
+        let not_sent = "Not run: the command didn't reach the shell as it was sent, or this Mac couldn't start the programs that check it, so none of it ran.";
         let changed: [(&str, &dyn Fn(&std::path::Path)); 4] = [
             ("changed", &|p| fs::write(p, "echo other").unwrap()),
             ("cut short", &|p| fs::write(p, "echo ").unwrap()),
@@ -3326,6 +3327,31 @@ mod e2e {
         assert_eq!(r.output, "after-stop");
 
         shell.close("s");
+    }
+
+    /// Stop while the shell still reads and checks a long command, in its own
+    /// steps that run with stderr closed, leaves stderr open for the next
+    /// command (#2081).
+    #[test]
+    #[serial]
+    fn stop_during_the_shells_own_steps_leaves_stderr_open() {
+        let d = boot();
+        let shell = shell_on(&d.sock);
+        let long = format!("{}echo never", ": a very long command\n".repeat(100_000));
+        for wait in [0u64, 50, 200] {
+            if let RunOutcome::Live(live) = shell.run("e", "/tmp", &long, Duration::from_millis(50), true).unwrap() {
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        std::thread::sleep(Duration::from_millis(wait));
+                        shell.interrupt("e"); // Stop button
+                    });
+                    live.stream(|_| {})
+                });
+            }
+            let r = cap(shell.run_capture("e", "/tmp", "echo err >&2", Duration::from_secs(5)).unwrap());
+            assert_eq!(r.output, "err", "Stop {wait} ms into a long command");
+        }
+        shell.close("e");
     }
 
     /// The agent's commands reach bash as written: a `!` isn't taken as a
