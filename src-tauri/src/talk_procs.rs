@@ -181,6 +181,11 @@ pub struct ProcRecord {
     /// another process. Nothing signals it then.
     #[serde(default)]
     pub lost: bool,
+    /// A promoted command with no job of its own (a shell loop), its shell
+    /// still there after a restart: nothing says whether it still runs, so
+    /// it is no longer tracked, and nothing signals it (#2074).
+    #[serde(default)]
+    pub unknown: bool,
     /// Its process group as it started or was promoted: its own pid for a
     /// background process, the job that held the shared shell for a
     /// promoted one. A stop signals this group and no other.
@@ -214,6 +219,9 @@ impl ProcRecord {
         if self.stopped {
             return "stopped".to_string();
         }
+        if self.unknown {
+            return "unknown: it had no job of its own, so after a restart Octopush can't tell whether it still runs in its shell, and it isn't signalled".to_string();
+        }
         if self.lost {
             return "lost: Octopush can no longer tell it from another process (after a restart), so it isn't signalled".to_string();
         }
@@ -234,10 +242,12 @@ impl ProcRecord {
             exit_code: self.exit_code,
             stopped: self.stopped,
             lost: self.lost,
+            unknown: self.unknown,
             thread_id: self.thread_id.clone(),
             workspace_id: self.workspace_id.clone(),
             ended_at: self.ended_at,
             port: None,
+            stop_tried: None,
         }
     }
 }
@@ -255,6 +265,8 @@ pub struct ProcView {
     pub exit_code: Option<i32>,
     pub stopped: bool,
     pub lost: bool,
+    /// Whether it still runs can't be told after a restart (#2074).
+    pub unknown: bool,
     /// The conversation that started it, and its workspace.
     pub thread_id: String,
     pub workspace_id: String,
@@ -263,6 +275,18 @@ pub struct ProcView {
     /// The local port it serves, while it runs: one it printed as a local
     /// URL (`http://localhost:5173`) that answers a connection.
     pub port: Option<u16>,
+    /// What a stop that left it running tried, for its result.
+    #[serde(skip)]
+    pub stop_tried: Option<StopTried>,
+}
+
+/// What a stop of a promoted command sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopTried {
+    /// SIGINT, SIGTERM and SIGKILL to the job holding its shell.
+    Signals,
+    /// Ctrl-C to its terminal: it had no job of its own to signal (#2074).
+    CtrlC,
 }
 
 /// A process's most recent output, with an absolute cursor: `total` counts
@@ -423,7 +447,7 @@ enum Holder {
 enum Stopping {
     Ended,
     Gone,
-    Running,
+    Running(StopTried),
 }
 
 /// The job holding the terminal of the shell `pid`, and when its leader
@@ -675,6 +699,8 @@ impl TalkProcs {
     /// pid is now another process, is lost. A promoted one runs while the
     /// job it was promoted as (its group and start time) still holds its
     /// shell; another job there means it is lost, and nothing signals it.
+    /// One promoted with no job of its own, its shell still there, is
+    /// unknown: nothing says whether it still runs.
     fn load(self: &Arc<Self>) {
         let mut loaded = self.loaded.lock();
         if *loaded {
@@ -713,21 +739,25 @@ impl TalkProcs {
                 if record.running() {
                     let term = terminals.iter().find(|t| t.id == record.term_id);
                     let running_pid = term.filter(|t| t.running).and_then(|t| t.pid);
-                    let (alive, lost) = match record.kind {
+                    let (alive, lost, unknown) = match record.kind {
                         ProcKind::Background => match running_pid {
-                            Some(pid) if same_process(&record, pid) => (true, false),
-                            Some(_) => (false, true),
-                            None => (false, term.is_none()),
+                            Some(pid) if same_process(&record, pid) => (true, false, false),
+                            Some(_) => (false, true, false),
+                            None => (false, term.is_none(), false),
                         },
+                        // No job of its own (a shell loop), its shell still
+                        // there: nothing says whether it still runs (#2074).
+                        ProcKind::Promoted if record.pgid.is_none() && running_pid.is_some() => (false, false, true),
                         ProcKind::Promoted => match judge(&record, job_on(running_pid)) {
-                            Holder::Ours(_) => (true, false),
-                            Holder::Other => (false, true),
-                            Holder::Nobody | Holder::Leaderless => (false, false),
+                            Holder::Ours(_) => (true, false, false),
+                            Holder::Other => (false, true, false),
+                            Holder::Nobody | Holder::Leaderless => (false, false, false),
                         },
                     };
                     if !alive {
                         record.ended_at = Some(now());
                         record.lost = lost;
+                        record.unknown = unknown;
                     } else if record.kind == ProcKind::Background {
                         attach.push((record.thread_id.clone(), record.id.clone(), record.term_id.clone()));
                     }
@@ -1087,6 +1117,7 @@ impl TalkProcs {
                 exit_code: None,
                 stopped: false,
                 lost: false,
+                unknown: false,
                 pgid: None,
                 pgid_started: None,
                 starting: true,
@@ -1193,6 +1224,7 @@ impl TalkProcs {
                 exit_code: None,
                 stopped: false,
                 lost: false,
+                unknown: false,
                 pgid: job.map(|(group, _)| group),
                 pgid_started: job.and_then(|(_, started)| started),
                 starting: false,
@@ -1273,6 +1305,7 @@ impl TalkProcs {
                 return Err(unknown(id, st.threads.get(thread_id).map(Vec::as_slice).unwrap_or_default()));
             }
         };
+        let mut stop_tried = None;
         if record.running() {
             match record.kind {
                 ProcKind::Background => {
@@ -1282,11 +1315,11 @@ impl TalkProcs {
                 ProcKind::Promoted => match self.stop_promoted(&record) {
                     Stopping::Ended => self.finish(thread_id, id, None, true),
                     Stopping::Gone => self.mark_lost(thread_id, id),
-                    Stopping::Running => {}
+                    Stopping::Running(tried) => stop_tried = Some(tried),
                 },
             }
         }
-        Ok(self.record(thread_id, id).unwrap_or(record).view())
+        Ok(ProcView { stop_tried, ..self.record(thread_id, id).unwrap_or(record).view() })
     }
 
     fn wait_ended(&self, record: &ProcRecord, within: Duration, alive: impl Fn() -> bool) -> bool {
@@ -1334,8 +1367,14 @@ impl TalkProcs {
     /// the job holding the shell is the group it was promoted as, with the
     /// same start time; another job there means it is gone, and nothing is
     /// signalled.
+    ///
+    /// One promoted with no job of its own (a shell loop, run by the shell
+    /// itself) has no group to signal: while its stream runs, Ctrl-C goes to
+    /// its terminal, as the panel's Stop sends, and it ended once the shell
+    /// is back at its prompt, or its terminal is gone (#2074).
     fn stop_promoted(&self, record: &ProcRecord) -> Stopping {
         let restored = self.is_restored(record);
+        let by_terminal = !restored && record.pgid.is_none();
         for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGKILL] {
             {
                 let st = self.state.lock();
@@ -1343,19 +1382,29 @@ impl TalkProcs {
                 if !running {
                     return Stopping::Ended;
                 }
-                let job = job_on(self.terminal_pid(&record.term_id));
-                let target = match (restored, judge(record, job)) {
-                    (true, Holder::Ours(group)) => Some(group),
-                    (true, Holder::Other) => return Stopping::Gone,
-                    (true, Holder::Nobody | Holder::Leaderless) => return Stopping::Ended,
-                    (false, _) => job.map(|(group, _)| group),
-                };
-                if let Some(group) = target {
-                    signal_group(group, sig);
+                if by_terminal {
+                    if let Some(client) = self.client() {
+                        let _ = client.write(&record.term_id, b"\x03");
+                    }
+                } else {
+                    let job = job_on(self.terminal_pid(&record.term_id));
+                    let target = match (restored, judge(record, job)) {
+                        (true, Holder::Ours(group)) => Some(group),
+                        (true, Holder::Other) => return Stopping::Gone,
+                        (true, Holder::Nobody | Holder::Leaderless) => return Stopping::Ended,
+                        (false, _) => job.map(|(group, _)| group),
+                    };
+                    if let Some(group) = target {
+                        signal_group(group, sig);
+                    }
                 }
                 drop(st);
             }
-            let alive = || !restored || matches!(self.holder(record), Holder::Ours(_));
+            let alive = || match (restored, by_terminal) {
+                (true, _) => matches!(self.holder(record), Holder::Ours(_)),
+                (false, true) => self.terminal_pid(&record.term_id).is_some(),
+                (false, false) => true,
+            };
             if self.wait_ended(record, STOP_GRACE, alive) {
                 return match restored {
                     true if matches!(self.holder(record), Holder::Other) => Stopping::Gone,
@@ -1363,7 +1412,7 @@ impl TalkProcs {
                 };
             }
         }
-        Stopping::Running
+        Stopping::Running(if by_terminal { StopTried::CtrlC } else { StopTried::Signals })
     }
 
     /// Stop the conversation's processes that started under a looser
@@ -1635,10 +1684,25 @@ pub fn stopped_notice(ids: &[String], now: Posture) -> String {
 
 /// `stop`'s result. Pure.
 pub fn stopped_result(view: &ProcView) -> String {
+    // Only its shell's end ends a command with no job of its own.
+    let close = "Closing its terminal ends it, with everything else in that shell: deleting this conversation closes it.";
     if view.running {
-        format!("{} is still running: it didn't end after SIGINT, SIGTERM and SIGKILL to its process group.", view.id)
+        match view.stop_tried {
+            Some(StopTried::CtrlC) => format!(
+                "{} is still running: it has no job of its own (a shell loop, for example), so there was no process group to \
+                 signal, and Ctrl-C to its terminal, sent three times, didn't bring its shell back to the prompt. {close}",
+                view.id
+            ),
+            _ => format!("{} is still running: it didn't end after SIGINT, SIGTERM and SIGKILL to its process group.", view.id),
+        }
     } else if view.stopped {
         format!("Stopped {} ({}).", view.id, view.command)
+    } else if view.unknown {
+        format!(
+            "{} may still be running: it had no job of its own, and since Octopush restarted it can't tell whether it ended, \
+             so nothing was signalled. {close}",
+            view.id
+        )
     } else {
         let how = if view.lost {
             "Octopush lost track of it (after a restart, or its shell now holds another command), so nothing was signalled".to_string()
@@ -1778,6 +1842,7 @@ mod tests {
             exit_code: None,
             stopped: false,
             lost: false,
+            unknown: false,
             pgid: None,
             pgid_started: None,
             starting: false,
@@ -1961,7 +2026,20 @@ mod tests {
         assert!(promoted.starts_with("Still running after 600s, so it was moved to the conversation's live process panel"), "{promoted}");
         assert!(promoted.ends_with("Output so far:\nbuilding"), "{promoted}");
         assert_eq!(stopped_result(&ProcView { running: false, stopped: true, ..view.clone() }), "Stopped proc-2 (npm run dev).");
-        assert_eq!(stopped_result(&ProcView { running: false, exit_code: Some(0), ..view }), "proc-2 was no longer running: it had exited 0.");
+        assert_eq!(stopped_result(&ProcView { running: false, exit_code: Some(0), ..view.clone() }), "proc-2 was no longer running: it had exited 0.");
+        // With no job of its own, only Ctrl-C was sent, and only that is
+        // named (#2074).
+        let looped = stopped_result(&ProcView { stop_tried: Some(StopTried::CtrlC), ..view.clone() });
+        assert!(looped.starts_with("proc-2 is still running: it has no job of its own"), "{looped}");
+        assert!(looped.contains("Ctrl-C to its terminal, sent three times") && looped.contains("Closing its terminal ends it"), "{looped}");
+        assert!(!looped.contains("SIG"), "{looped}");
+        let signalled = stopped_result(&ProcView { stop_tried: Some(StopTried::Signals), ..view.clone() });
+        assert!(signalled.contains("SIGINT, SIGTERM and SIGKILL"), "{signalled}");
+        let unknown = stopped_result(&ProcView { running: false, unknown: true, ..view });
+        assert!(unknown.starts_with("proc-2 may still be running") && unknown.contains("nothing was signalled"), "{unknown}");
+        assert!(!unknown.contains("ended:") && !unknown.contains("no longer running"), "{unknown}");
+        let kept = ProcRecord { ended_at: Some(2), unknown: true, ..record(2, ProcKind::Promoted) };
+        assert!(kept.status().starts_with("unknown:"), "{}", kept.status());
     }
 
     /// A command still running at its timeout keeps running only on a
@@ -2697,6 +2775,125 @@ mod e2e_races {
         shell.close("t-x");
         procs.close_thread("t-x");
     }
+
+    /// A shell loop: the shell runs it itself, with no job of its own.
+    const LOOP: &str = "while :; do :; done";
+
+    /// Promote `live` as the agent's command, as Talk does at its timeout.
+    fn promote_live(procs: &Arc<TalkProcs>, thread: &str, command: &str, live: crate::talk_shell::LiveRun) -> ProcView {
+        let hooks = LiveHooks { on_start: Box::new(|_| {}), on_chunk: Box::new(|_| {}), on_exit: Box::new(|_| false) };
+        let spec = PromoteSpec {
+            thread_id: thread.into(),
+            workspace_id: "w-1".into(),
+            command: command.into(),
+            posture: super::e2e::EDIT,
+            posture_now: Arc::new(|| super::e2e::EDIT),
+        };
+        procs.promote(spec, live, hooks)
+    }
+
+    /// The record ends before its stream hands the shell back: a moment of
+    /// Busy is that, not a shell still running the loop.
+    fn takes_the_next_command(shell: &crate::talk_shell::TalkShell, thread: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match shell.run_agent(thread, "/tmp", "echo after", Duration::from_secs(5)).unwrap() {
+                crate::talk_shell::RunOutcome::Done(r) => {
+                    assert_eq!(r.output, "after");
+                    return;
+                }
+                crate::talk_shell::RunOutcome::Busy if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+                _ => panic!("the shell didn't take the next command"),
+            }
+        }
+    }
+
+    /// A promoted command with no job of its own has no group to signal:
+    /// the agent's stop and a stricter mode end it with Ctrl-C to its
+    /// terminal, and the shell takes the next command (#2074).
+    #[test]
+    #[serial]
+    fn a_promoted_shell_loop_ends_with_stop_and_with_a_stricter_mode() {
+        let d = super::e2e::boot();
+        let procs = super::e2e::procs_on(&d);
+        let shell = crate::talk_shell::TalkShell::new();
+        shell.set_client(Some(daemon_client(&d)));
+
+        let view = promote_live(&procs, "t-l", LOOP, live_in(&shell, "t-l", LOOP));
+        let recorded = procs.record("t-l", &view.id).unwrap();
+        assert!(recorded.running() && recorded.pgid.is_none(), "no job of its own: {recorded:?}");
+        let stopped = procs.stop("t-l", &view.id).unwrap();
+        assert!(stopped.stopped && !stopped.running, "{stopped:?}");
+        assert_eq!(stopped_result(&stopped), format!("Stopped {} ({LOOP}).", view.id));
+        takes_the_next_command(&shell, "t-l");
+
+        let view = promote_live(&procs, "t-l", LOOP, live_in(&shell, "t-l", LOOP));
+        let ask = Posture { mode: Mode::Ask, ..super::e2e::EDIT };
+        assert_eq!(procs.enforce("t-l", ask), vec![view.id.clone()]);
+        let after = procs.list("t-l").into_iter().find(|p| p.id == view.id).unwrap();
+        assert!(after.stopped && !after.running, "{after:?}");
+        takes_the_next_command(&shell, "t-l");
+        shell.close("t-l");
+        procs.close_thread("t-l");
+    }
+
+    /// One that ignores Ctrl-C still runs, and the stop's result says what
+    /// was sent, no signal it didn't send; once its terminal is gone, it
+    /// ended (#2074).
+    #[test]
+    #[serial]
+    fn a_shell_loop_that_ignores_ctrl_c_says_what_was_tried() {
+        let d = super::e2e::boot();
+        let procs = super::e2e::procs_on(&d);
+        let shell = crate::talk_shell::TalkShell::new();
+        shell.set_client(Some(daemon_client(&d)));
+        let command = format!("trap '' INT; {LOOP}");
+        let view = promote_live(&procs, "t-n", &command, live_in(&shell, "t-n", &command));
+        let view = procs.stop("t-n", &view.id).unwrap();
+        assert!(view.running && view.stop_tried == Some(StopTried::CtrlC), "{view:?}");
+        let said = stopped_result(&view);
+        assert!(said.contains("Ctrl-C to its terminal") && said.contains("Closing its terminal ends it") && !said.contains("SIG"), "{said}");
+        shell.close("t-n");
+        let view = procs.stop("t-n", &view.id).unwrap();
+        assert!(!view.running, "{view:?}");
+        procs.close_thread("t-n");
+    }
+
+    /// After a restart, a promoted command with no recorded group whose
+    /// shell is still there may still run: it reads as unknown, not ended,
+    /// and nothing signals it. With its shell gone, it ended (#2074).
+    #[test]
+    #[serial]
+    fn a_restored_shell_loop_reads_as_unknown() {
+        let d = super::e2e::boot();
+        let shell = crate::talk_shell::TalkShell::new();
+        shell.set_client(Some(daemon_client(&d)));
+        let store = ProcStore(Some(d.tmp.path().join("talk-procs")));
+        let _running = live_in(&shell, "t-u", LOOP);
+        let record = |n: u64, term: &str| ProcRecord {
+            id: format!("proc-{n}"),
+            n,
+            term_id: term.into(),
+            thread_id: "t-u".into(),
+            kind: ProcKind::Promoted,
+            command: LOOP.into(),
+            ..tests_record()
+        };
+        store.write("t-u", &[record(1, "talk-t-u"), record(2, "talk-t-gone")]);
+
+        let procs = super::e2e::procs_on(&d);
+        let listed = procs.list("t-u");
+        assert!(!listed[0].running && listed[0].unknown && !listed[0].lost && !listed[0].stopped, "{listed:?}");
+        assert!(!listed[1].running && !listed[1].unknown && !listed[1].lost, "its shell is gone: {listed:?}");
+        let read = procs.read("t-u", "proc-1", None).unwrap();
+        assert!(read.starts_with("proc-1 \u{b7} unknown"), "{read}");
+        let view = procs.stop("t-u", "proc-1").unwrap();
+        assert!(view.unknown && !view.stopped, "{view:?}");
+        assert!(stopped_result(&view).contains("nothing was signalled"), "{}", stopped_result(&view));
+        assert!(store.read_all().iter().any(|r| r.id == "proc-1" && r.unknown), "kept as unknown");
+        shell.close("t-u");
+        procs.close_thread("t-u");
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -2718,6 +2915,7 @@ fn tests_record() -> ProcRecord {
         exit_code: None,
         stopped: false,
         lost: false,
+        unknown: false,
         pgid: None,
         pgid_started: None,
         starting: false,

@@ -49,6 +49,9 @@ export interface BackgroundProcess {
   stopped: boolean;
   /** Octopush lost track of it (after a restart), so nothing signals it. */
   lost: boolean;
+  /** A promoted command with no job of its own, its shell still there after
+   *  a restart: whether it still runs can't be told, so nothing signals it. */
+  unknown?: boolean;
   /** The conversation that started it, and its workspace. */
   threadId: string;
   workspaceId: string;

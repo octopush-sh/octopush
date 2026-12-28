@@ -18322,6 +18322,20 @@ mod verdict_tests {
         assert_eq!(parse_verdict("VERDICT : pass"), Some(ReviewVerdict::Pass));
         assert_eq!(parse_verdict("VERDICTS: not a verdict line"), None);
     }
+
+    /// Only Octopush's own `VERDICT: NONE` withdraws the verdict above it; a
+    /// reviewer's prose that starts with "none" is no verdict line (#2063).
+    #[test]
+    fn a_line_that_starts_with_none_keeps_the_verdict_above() {
+        for (verdict, expected) in [("VERDICT: PASS", ReviewVerdict::Pass), ("VERDICT: CHANGES_REQUESTED", ReviewVerdict::ChangesRequested)] {
+            for prose in ["Verdict: none of the style points block.", "VERDICT: NONE OF THESE", "verdict: nonetheless fine"] {
+                assert_eq!(parse_verdict(&format!("{verdict}\n{prose}")), Some(expected.clone()), "{prose}");
+            }
+            for withdrawn in ["VERDICT: NONE", "verdict: none", "VERDICT: NONE (no answer)", crate::orchestrator::cli_runner::PASS_WITHDRAWN] {
+                assert_eq!(parse_verdict(&format!("{verdict}\n{withdrawn}")), None, "{withdrawn}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -28556,6 +28570,33 @@ mod background_wait_tests {
         assert_eq!((none.artifact.text, none.cli.keeps_answer), (stopped().artifact.text, false));
         let done = keeping_answer(review("Fine."), Some(review("Older.")), true);
         assert_eq!((done.status, done.artifact.text.as_str(), done.cli.keeps_answer), (StageStatus::Done, "Fine.", false));
+    }
+
+    /// Claude Code's limit notice, if it ever comes as a success, is not the
+    /// stage's answer, alone or joined to the real one before it (#2063).
+    #[test]
+    fn a_limit_notice_is_not_kept_as_an_answer() {
+        let notice = "You've hit your limit · resets 5pm";
+        let limited = || failed_stage(&format!("Paused by your Claude plan.\n{notice}"));
+        let none = keeping_answer(limited(), Some(review(notice)), true);
+        assert_eq!((none.artifact.text, none.cli.keeps_answer), (String::new(), false));
+        let ok = |text: &str| json!({"type": "result", "subtype": "success", "result": text}).to_string();
+        let parse = |line: Option<String>| parse_cli_result(&line.unwrap(), true, ArtifactKind::Review, "").unwrap();
+        let mut all = Answers::default();
+        all.add(&ok("Two bugs.\nVERDICT: CHANGES_REQUESTED"));
+        all.add(&ok(notice));
+        assert_eq!(parse(all.answered.clone()).artifact.text, format!("Two bugs.\nVERDICT: CHANGES_REQUESTED\n\n{notice}"));
+        // The error carries the joined text: it still ends with the notice.
+        let joined = failed_stage(&format!("Paused by your Claude plan.\nTwo bugs.\nVERDICT: CHANGES_REQUESTED\n\n{notice}"));
+        let kept = keeping_answer(joined.clone(), Some(parse(all.kept(&joined))), true);
+        assert_eq!((kept.artifact.text.as_str(), kept.cli.keeps_answer), ("Two bugs.\nVERDICT: CHANGES_REQUESTED", true));
+        // Only the notice: nothing before it to keep.
+        let mut alone = Answers::default();
+        alone.add(&ok(notice));
+        assert_eq!(alone.kept(&limited()), None);
+        // Another failure keeps every answer, and a stage that didn't fail its own.
+        assert_eq!(all.kept(&failed_stage("stopped")), all.answered);
+        assert_eq!(all.kept(&review(notice)), all.answered);
     }
 
     #[tokio::test]
