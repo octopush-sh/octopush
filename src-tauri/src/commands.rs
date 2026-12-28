@@ -11133,6 +11133,43 @@ pub(crate) async fn repo_hooks_notice_in(
     repo_hooks_notice_for(&db.lock(), hooks, project_id).map(Some)
 }
 
+/// Beside a stage `launch::refuse_what_came_back` stopped (#2083): what the
+/// repo's config runs in `workspace_path`, marked off with what run `run_id`
+/// still keeps off there, read as the stage reads it, so "Run with these"
+/// approves what the stage asks for, whatever today's settings say. `None`
+/// when the run is gone or the config can't be read in full: there is
+/// nothing to approve, and the halt's reason says what to fix. Read-only.
+#[tauri::command]
+pub async fn repo_hooks_halt_notice(
+    state: State<'_, AppState>,
+    run_id: String,
+    workspace_path: String,
+) -> AppResult<Option<RepoHooksNotice>> {
+    repo_hooks_halt_notice_in(&state.db, &crate::repo_hooks::SwitchSource::this_mac(), run_id, workspace_path).await
+}
+
+/// [`repo_hooks_halt_notice`], the managed settings read from `switches`.
+pub(crate) async fn repo_hooks_halt_notice_in(
+    db: &parking_lot::Mutex<crate::db::Db>,
+    switches: &crate::repo_hooks::SwitchSource,
+    run_id: String,
+    workspace_path: String,
+) -> AppResult<Option<RepoHooksNotice>> {
+    let (workspace_id, pinned, first_build) = {
+        let db = db.lock();
+        let Some(run) = db.get_run(&run_id)? else { return Ok(None) };
+        let first_build = db.run_posture(&run_id)?.as_deref() == Some(crate::orchestrator::first_build::POSTURE);
+        (run.workspace_id, db.run_pinned_off(&run_id)?, first_build)
+    };
+    let ships_nothing = first_build || checkout_ships_nothing(db, Some(workspace_id.as_str()), &workspace_path);
+    let held = pinned.held(ships_nothing, switches.managed().await.as_deref());
+    let checkout = std::path::PathBuf::from(&workspace_path);
+    let read = crate::repo_hooks::bounded(crate::repo_hooks::READ_BOUND, move || crate::repo_hooks::read_strict(&checkout));
+    let Ok(Some(hooks)) = read.await else { return Ok(None) };
+    let project_id = db.lock().get_workspace(&workspace_id)?.map(|ws| ws.project_id);
+    repo_hooks_notice_for(&db.lock(), hooks.turned_off(held), project_id).map(Some)
+}
+
 /// Whether the active mission of workspace `workspace_id` ships nothing, or,
 /// with no workspace named, that of any live one whose worktree is the folder
 /// `path` (`ship_barrier::live_mission_ships_nothing_at`). One that can't be

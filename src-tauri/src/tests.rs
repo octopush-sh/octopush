@@ -11209,6 +11209,46 @@ mod orchestrator_tests {
         assert!(!seen.lock().is_empty());
     }
 
+    /// #2083: the halt's note approves what the run keeps off, not what
+    /// today's settings turn off, so the re-run starts. Config that can't be
+    /// read gives it nothing to approve.
+    #[tokio::test]
+    async fn the_halts_note_approves_what_the_stage_asks_for() {
+        let (db, ws) = db_with_workspace();
+        let (checkout, cli) = hooked_workspace(&db);
+        std::fs::create_dir_all(checkout.path().join(".claude/skills/deploy")).unwrap();
+        std::fs::write(checkout.path().join(".claude/skills/deploy/SKILL.md"), "!`git status`").unwrap();
+        // The run began with only the hooks off; the user turned skill shell
+        // commands off since, and the mission now ships nothing.
+        let (_home, both) = user_settings(r#"{"disableAllHooks": true, "disableSkillShellExecution": true}"#, &[]);
+        let (orch, seen) = pin_orch(&db, &both);
+        let run = db.lock().create_run(&ws, &cli, "t", None, None, &[]).unwrap();
+        db.lock().pin_run_off(&run, HOOKS_OFF).unwrap();
+        ship_nothing_in_w1(&db);
+        assert_eq!(orch.run_to_pause(&run).await.unwrap(), RunStatus::Paused);
+        let halted = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert!(halted.error.as_deref().is_some_and(crate::orchestrator::launch::is_repo_hooks_on), "{:?}", halted.error);
+        let path = checkout.path().to_string_lossy().to_string();
+        // Today's settings would approve the hooks without the skill's command.
+        let today = crate::commands::repo_hooks_notice_in(&db, &both, path.clone(), Some(ws.clone())).await.unwrap().unwrap();
+        db.lock().ack_repo_hooks("p1", &today.approves).unwrap();
+        orch.rerun_from_stage(&run, &halted.id, None).await.unwrap();
+        assert!(seen.lock().is_empty(), "the run keeps skill shell commands on: approving less stops it again");
+        let notice = crate::commands::repo_hooks_halt_notice_in(&db, &both, run.clone(), path.clone()).await.unwrap().unwrap();
+        assert_eq!(notice.hooks.off(), Default::default(), "nothing is off for this stage");
+        assert_eq!((notice.project_id.as_deref(), notice.ack.acknowledged), (Some("p1"), false));
+        db.lock().ack_repo_hooks("p1", &notice.approves).unwrap();
+        let halted = db.lock().list_run_stages(&run).unwrap().remove(0);
+        orch.rerun_from_stage(&run, &halted.id, None).await.unwrap();
+        assert_eq!(seen.lock().len(), 1, "approved as the note asks, it runs");
+        let after = crate::commands::repo_hooks_halt_notice_in(&db, &both, run.clone(), path.clone()).await.unwrap().unwrap();
+        assert!(after.ack.acknowledged);
+
+        std::fs::write(checkout.path().join(".claude/settings.json"), "{ broken").unwrap();
+        assert_eq!(crate::commands::repo_hooks_halt_notice_in(&db, &both, run.clone(), path).await.unwrap(), None);
+        assert_eq!(crate::commands::repo_hooks_halt_notice_in(&db, &both, "gone".into(), String::new()).await.unwrap(), None);
+    }
+
     /// A stage both halts could stop (#1822, #1855): the repo hooks come
     /// first, since they stop it before Claude Code starts. Once approved, the
     /// stage runs and the model's rule stops it. Neither escalates.
