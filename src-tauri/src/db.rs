@@ -1079,6 +1079,10 @@ impl Db {
         // rounds, a Claude stage's `num_turns`), for every run; evals read
         // it. NULL ⇒ not reported (Codex, older rows), never read as 0.
         add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN turns INTEGER")?;
+        // #2039: an archived attempt's `turns`, so a loop-back's reset doesn't
+        // lose the earlier iteration's count. NULL ⇒ not reported, or archived
+        // by a build from before the column.
+        add_column_if_missing(&self.conn, "ALTER TABLE stage_iterations ADD COLUMN turns INTEGER")?;
         self.conn.execute_batch(
             "UPDATE pipelines SET updated_at = created_at WHERE updated_at IS NULL;
              UPDATE roles SET updated_at = created_at WHERE updated_at IS NULL;",
@@ -9609,6 +9613,14 @@ impl Db {
         Ok(turns)
     }
 
+    /// The turns each archived attempt of a stage used, oldest first (#2039);
+    /// `None` where it reported none.
+    pub fn stage_iteration_turns(&self, stage_id: &str) -> AppResult<Vec<Option<u32>>> {
+        let mut stmt = self.conn.prepare("SELECT turns FROM stage_iterations WHERE stage_id = ?1 ORDER BY iteration")?;
+        let rows = stmt.query_map(params![stage_id], |r| r.get::<_, Option<u32>>(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     /// Record the evidence of a stage's attempt (#1483); `None` clears an
     /// earlier attempt's.
     pub fn set_run_stage_evidence(&self, stage_id: &str, evidence: Option<&str>) -> AppResult<()> {
@@ -10114,6 +10126,21 @@ impl Db {
         self.conn.execute(
             "UPDATE run_stages SET status = 'failed', error = ?2, finished_at = ?3 WHERE id = ?1",
             params![stage_id, error, now],
+        )?;
+        Ok(())
+    }
+
+    /// Fail a stage whose attempt reported nothing: it stopped before its
+    /// runner returned (an unknown substrate or role, a runner error). Clears
+    /// what the attempt would have written (`turns`, `refused_calls`,
+    /// `evidence`, `ran_model`), so no earlier attempt's values pass for its
+    /// own (#2039). Not `fail_run_stage` itself: a failed attempt that ran
+    /// keeps the turns it used, which evals read.
+    pub fn fail_unreported_run_stage(&self, stage_id: &str, error: &str) -> AppResult<()> {
+        self.fail_run_stage(stage_id, error)?;
+        self.conn.execute(
+            "UPDATE run_stages SET turns = NULL, refused_calls = 0, evidence = NULL, ran_model = NULL WHERE id = ?1",
+            params![stage_id],
         )?;
         Ok(())
     }
@@ -10885,6 +10912,8 @@ impl Db {
     /// Snapshot a stage attempt into `stage_iterations` before it gets reset.
     /// Ordinal = number of prior archives for the stage + 1. `closing_feedback`
     /// is the feedback that ended the attempt (recorded on the review row only).
+    /// Its `turns` comes from the stored row, not `stage` (`RunStageRow` leaves
+    /// it out so it never syncs).
     pub fn archive_stage_attempt(
         &self,
         stage: &RunStageRow,
@@ -10900,8 +10929,9 @@ impl Db {
         self.conn.execute(
             "INSERT INTO stage_iterations
                 (id, run_id, stage_id, iteration, role, agent_model, status, artifact, error,
-                 cost_usd, input_tokens, output_tokens, closing_feedback, created_at, diff_snapshot, co_writers)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                 cost_usd, input_tokens, output_tokens, closing_feedback, created_at, diff_snapshot, co_writers, turns)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,
+                     (SELECT turns FROM run_stages WHERE id = ?3))",
             params![
                 id,
                 stage.run_id,

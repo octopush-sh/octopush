@@ -162,7 +162,8 @@ pub struct AgenticResult {
     /// geo, so the ledger books it unpriced on the PEER's model
     /// (`runner::api_stage_booking`) and a later price re-prices it there.
     pub peer_unpriced_by_model: Vec<crate::orchestrator::types::PeerUnpriced>,
-    /// The loop's own provider responses.
+    /// The loop's own provider responses. The forced close counts too (#2039):
+    /// a loop closed at its cap of N tool turns reports N + 1.
     pub requests: u32,
     /// The `inference_geo` its first response reported.
     pub inference_geo: Option<String>,

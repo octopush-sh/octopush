@@ -1497,7 +1497,8 @@ impl Orchestrator {
         let substrate = match AgentSubstrate::from_db(&stage.substrate) {
             Some(s) => s,
             None => {
-                self.db.lock().fail_run_stage(
+                // Nothing ran: no earlier attempt's turns or evidence stay.
+                self.db.lock().fail_unreported_run_stage(
                     &stage.id,
                     &format!("unknown substrate '{}'", stage.substrate),
                 )?;
@@ -1514,13 +1515,13 @@ impl Orchestrator {
             Ok(Some(rd)) => rd,
             Ok(None) => {
                 let msg = format!("unknown role '{}'", stage.role);
-                let _ = self.db.lock().fail_run_stage(&stage.id, &msg);
+                let _ = self.db.lock().fail_unreported_run_stage(&stage.id, &msg);
                 self.record_halt(&run.id, &stage.id, &msg);
                 return Ok((StageStatus::Failed, None));
             }
             Err(_) => {
                 let msg = format!("could not resolve role '{}'", stage.role);
-                let _ = self.db.lock().fail_run_stage(&stage.id, &msg);
+                let _ = self.db.lock().fail_unreported_run_stage(&stage.id, &msg);
                 self.record_halt(&run.id, &stage.id, &msg);
                 return Ok((StageStatus::Failed, None));
             }
@@ -1950,9 +1951,8 @@ impl Orchestrator {
             Ok(o) => o,
             Err(e) => {
                 let err_str = e.to_string();
-                self.db.lock().fail_run_stage(&stage.id, &err_str)?;
                 // The attempt reported no turns: not an earlier attempt's.
-                let _ = self.db.lock().set_run_stage_turns(&stage.id, None);
+                self.db.lock().fail_unreported_run_stage(&stage.id, &err_str)?;
                 self.record_halt(&run.id, &stage.id, &err_str);
                 return Ok((StageStatus::Failed, None));
             }
