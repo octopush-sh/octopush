@@ -528,9 +528,9 @@ so the scripts would take `main` for unqueued and try direct merges that the que
 Unchanged, because they don't merge into this repo's `main`: `merge web#N` / `merge api#N`
 (`answers.mjs`, other repos), Epiku's auto-merge (`automerge.mjs --repo octopush-sh/epiku`, which
 keeps its "head contains `main`" rule), `promote.yml` (edits the release, opens a PR in
-octopush-web, pushes the Homebrew tap), the release's `v*`, `abandoned/v*` tags and
-`release-check/v*` branches (the ruleset covers `main` only), and the builder's `merge-main.sh`
-(merges `main` into an agent branch).
+octopush-web, pushes the Homebrew tap, starts the release's posts), the release's `v*`,
+`abandoned/v*` tags and `release-check/v*` branches (the ruleset covers `main` only), and the
+builder's `merge-main.sh` (merges `main` into an agent branch).
 
 **Enqueue, not auto-merge.** Every path uses GraphQL `enqueuePullRequest` with
 `expectedHeadOid` (`scripts/routines/merge-queue.mjs`), never `enablePullRequestAutoMerge`:
@@ -911,12 +911,26 @@ anything else fails the job.
 [`social-owned.yml`](../.github/workflows/social-owned.yml) writes the posts for Octopush's own
 accounts (X, Bluesky, the LinkedIn company page) around
 [`scripts/routines/owned.mjs`](../scripts/routines/owned.mjs). It runs Mondays at 06:30 Bogotá (a
-backup schedule at 11:10 skips a week already filed), and once after each successful
-`promote.yml` (kind `release`, about the latest stable release; `promote.yml` edits the release
-with `GITHUB_TOKEN`, which fires no `release` event, so the job listens for its completion).
+backup schedule at 11:10 skips a week already filed), and once after each promotion (kind
+`release`, about the release just promoted). `promote.yml` starts that one itself: its
+`release-posts` job, the only one there with `actions: write`, dispatches this workflow with the
+version, once `releases/latest` is that version. No event would do it: a promotion that the digest
+starts runs on `GITHUB_TOKEN`, and GitHub emits neither `release` nor `workflow_run` for what that
+token does; a dispatch is the exception. If the dispatch fails, or GitHub doesn't answer within a
+minute, the promotion stands and its run stays green, with a warning and, in the summary, the
+command that starts the posts: `gh workflow run social-owned.yml -f version=X.Y.Z`. A run with a
+`version` checks again that it is the latest stable release, and files nothing if that release
+already has its posts, so a second start is harmless. Two cases need a start by hand with
+`-f kind=release` and no `version`:
+- The issue was filed but Buffer failed: that run writes new posts, adds them to the same issue and
+  saves their drafts.
+- The release's run was waiting behind another one when a third arrived: runs go one at a time, and
+  GitHub keeps only the newest waiting one, so the release's is dropped (it shows as cancelled).
+
 **Run workflow** takes `mode` (`agent`; `seed` to file the hand-written first batch
 [`owned-seed.json`](../scripts/routines/owned-seed.json) with no agent; or `clips` to record
-every clip of the catalog as a workflow artifact, filing nothing) and `kind`.
+every clip of the catalog as a workflow artifact, filing nothing) and `kind`. A run you start
+without a `version` still adds to the issue when that week or release has one.
 
 - **The agent** (role `social`, brief `briefs/social-owned.md`) has web search, the checkout
   read-only and one output file, `.agent-out/social-owned.json`. No GitHub, no Buffer, no shell.
