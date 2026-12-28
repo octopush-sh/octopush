@@ -29,9 +29,9 @@ pub async fn launch_run(
     run_id: &str,
     budget_usd: Option<f64>,
 ) -> AppResult<()> {
-    // A Codex stage or an action role in a mission that ships nothing
-    // (#1275). The drive refuses too (`Orchestrator::drive_inner`); this says
-    // so before the run is handed to a worker.
+    // A Codex stage or an action role in a run that ships nothing (#1275).
+    // The drive refuses too (`Orchestrator::drive_inner`); this says so
+    // before the run is handed to a worker.
     refuse_in_ship_nothing(db, run_id)?;
     // A First build (#1318) starts only when every fact of its posture
     // holds, the budget this launch stores included; its reason is the
@@ -105,7 +105,46 @@ pub async fn launch_run(
     Ok(())
 }
 
-/// Why a stage of a crew doesn't run in a mission that ships nothing
+/// Whether run `run` ships nothing (#2155). A run nobody watches is held by
+/// what it is, never by its mission alone: a First build by its posture
+/// (#1318), whatever its mission, and a Routine's run, known by the
+/// `routine_id` stamped at dispatch, by the mission of the workspace it runs
+/// in ([`routines_ship_nothing`]). A run a person started is never held. `Err`
+/// when the run's own row can't be read: nothing starts on a guess.
+pub(crate) fn run_ships_nothing(db: &Db, run: &crate::db::RunRow) -> AppResult<bool> {
+    let first_build = db.run_posture(&run.id)?.as_deref() == Some(crate::orchestrator::first_build::POSTURE);
+    Ok(first_build || routine_run_ships_nothing(db, run)?)
+}
+
+/// [`run_ships_nothing`] for a Routine's run alone.
+fn routine_run_ships_nothing(db: &Db, run: &crate::db::RunRow) -> AppResult<bool> {
+    Ok(db.run_routine_id(&run.id)?.is_some() && routines_ship_nothing(db, &run.workspace_id))
+}
+
+/// Whether the runs a Routine dispatches in workspace `workspace_id` ship
+/// nothing: its active mission is one that reports instead of delivering
+/// ([`crate::mission::reports_findings`]). One that can't be read counts as
+/// one, since nobody is watching.
+pub(crate) fn routines_ship_nothing(db: &Db, workspace_id: &str) -> bool {
+    match db.active_mission_for_workspace(workspace_id) {
+        Ok(mission) => mission.is_some_and(|m| crate::mission::reports_findings(&m.intent, &m.git_isolation)),
+        Err(_) => true,
+    }
+}
+
+/// The git axis run `run`'s stages are confined by, in a workspace whose
+/// active mission is `mission`: a read-only mission confines a Routine's run
+/// (its sandbox forced on with no folder to write, `sandbox::stage_isolation`)
+/// and no other (#2155). A crew a person starts follows its roles and the
+/// mission's own sandbox choice.
+pub(crate) fn run_git_isolation(db: &Db, run: &crate::db::RunRow, mission: Option<&crate::db::MissionRow>) -> AppResult<String> {
+    let unheld = crate::orchestrator::sandbox::UNHELD_GIT;
+    let git = mission.map_or(unheld, |m| m.git_isolation.as_str());
+    let keeps = git != "readonly" || db.run_routine_id(&run.id)?.is_some();
+    Ok(if keeps { git } else { unheld }.to_string())
+}
+
+/// Why a stage of a crew doesn't run in a run that ships nothing
 /// (#1275), or `None`. Its API stages run behind `ShipNothingGate` and its
 /// Claude Code stages behind the ship-nothing guard hook, both behind the
 /// process barrier; Octopush can't check what a Codex stage's commands send,
@@ -122,38 +161,34 @@ pub(crate) fn ship_nothing_stage_refusal(
     let on_codex = std::iter::once(stage.agent_model.as_str()).chain(stage.escalate_model.as_deref()).any(codex);
     if stage.substrate == "cli" && on_codex {
         return Some(format!(
-            "The {} stage runs on Codex, which doesn't run in a mission that ships nothing: Octopush can't check \
-             what its commands send. Use a Claude Code or API stage, or test it in Talk.",
+            "The {} stage runs on Codex, which doesn't start in a run that ships nothing: Octopush can't check \
+             what its commands send. Use a Claude Code or API stage, or begin the crew yourself.",
             stage.role
         ));
     }
     match role {
         Ok(Some(def)) if def.environment == crate::orchestrator::types::RoleEnvironment::Action => Some(format!(
-            "The {} stage doesn't run in a mission that ships nothing: it commits, pushes or publishes by design. \
-             Remove it from the crew, or test it in Talk.",
+            "The {} stage doesn't start in a run that ships nothing: it commits, pushes or publishes by design. \
+             Remove it from the crew, or begin the crew yourself.",
             stage.role
         )),
         Ok(Some(_)) => None,
         _ => Some(format!(
-            "The {} stage's role couldn't be read, so it doesn't run in a mission that ships nothing.",
+            "The {} stage's role couldn't be read, so it doesn't start in a run that ships nothing.",
             stage.role
         )),
     }
 }
 
-/// A crew in a workspace whose active mission ships nothing runs only when
-/// every stage can (#1275, [`ship_nothing_stage_refusal`]); the first that
-/// can't refuses the drive. Asked where every crew drive starts
+/// A run that ships nothing ([`run_ships_nothing`]) drives only when every
+/// stage can (#1275, [`ship_nothing_stage_refusal`]); the first that can't
+/// refuses the drive. Asked where every crew drive starts
 /// (`Orchestrator::drive_inner`: Begin, a Routine, a re-run, a checkpoint
-/// decision, the detached and unattended worker) and by `launch_run`. A
-/// mission that can't be read counts as one that ships nothing: the posture
-/// never loosens on an error. A First build ships nothing whatever its
-/// mission (#1318), so it meets the same rule.
+/// decision, the detached and unattended worker) and by `launch_run`.
 pub(crate) fn refuse_in_ship_nothing(db: &Mutex<Db>, run_id: &str) -> AppResult<()> {
     let db = db.lock();
     let Some(run) = db.get_run(run_id)? else { return Ok(()) };
-    let first_build = db.run_posture(run_id)?.as_deref() == Some(crate::orchestrator::first_build::POSTURE);
-    if !first_build && !crate::permissions::mission_ships_nothing(&db.active_mission_for_workspace(&run.workspace_id)) {
+    if !run_ships_nothing(&db, &run)? {
         return Ok(());
     }
     for stage in db.list_run_stages(run_id)? {
@@ -178,7 +213,7 @@ pub fn is_repo_hooks_on(error: &str) -> bool {
 /// A Claude Code stage of a run that began with repo hooks or skill shell
 /// commands off by the user's own settings (`pinned`, #1822) stops where its
 /// `--settings` can't keep them off any more, unless the user has approved
-/// all that runs there by now: a mission that ships nothing turns hooks on
+/// all that runs there by now: a run that ships nothing turns hooks on
 /// for its guard, and a managed setting outranks `--settings`. Nobody was
 /// asked about them, since the run said they wouldn't run. Config that can't
 /// be read in full stops it too. The reason, or `None` when it can start.
@@ -200,7 +235,7 @@ pub(crate) async fn refuse_what_came_back(
     let (hooks_back, shells_back) = (pinned.hooks && !held.hooks, pinned.skill_shells && !held.skill_shells);
     let stop = |what: &str, then: &str| {
         let why = if ships_nothing && hooks_back && !shells_back {
-            "This mission ships nothing now, which turns hooks on."
+            "This run ships nothing now, which turns hooks on."
         } else {
             "A managed Claude Code policy on this Mac decides about them now, or can't be read."
         };
@@ -233,14 +268,15 @@ pub(crate) async fn refuse_what_came_back(
 
 /// An edit that gives stage `stage_id` of run `run_id` the model
 /// `agent_model` (the director's hot edit, a re-run's patch) is refused in a
-/// mission that ships nothing when the stage then couldn't run there
+/// Routine's run that ships nothing when the stage then couldn't run there
 /// ([`ship_nothing_stage_refusal`]: a model that runs on Codex), with that
-/// reason (#1275). The stage is checked again right before it launches.
+/// reason (#1275). A First build's isn't: its re-run ends the posture. The
+/// stage is checked again right before it launches.
 pub(crate) fn refuse_edit_in_ship_nothing(db: &Mutex<Db>, run_id: &str, stage_id: &str, agent_model: Option<&str>) -> AppResult<()> {
     let Some(model) = agent_model else { return Ok(()) };
     let db = db.lock();
     let Some(run) = db.get_run(run_id)? else { return Ok(()) };
-    if !crate::permissions::mission_ships_nothing(&db.active_mission_for_workspace(&run.workspace_id)) {
+    if !routine_run_ships_nothing(&db, &run)? {
         return Ok(());
     }
     let Some(mut stage) = db.list_run_stages(run_id)?.into_iter().find(|s| s.id == stage_id) else { return Ok(()) };

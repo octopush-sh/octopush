@@ -2182,28 +2182,13 @@ impl Db {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    /// [`Self::workspace_folders`], each with whether its mission ships nothing:
-    /// a live workspace's active one; for an archived one the missions it had
-    /// last, its row once for each (archiving a workspace archives its missions
-    /// with it). Read in one query, so a workspace archived meanwhile is one or
-    /// the other, never a live one without its mission. A mission whose posture
-    /// can't be read counts as one that ships nothing.
+    /// [`Self::workspace_folders`], each with whether what a person starts in it
+    /// is held to its mission: never, since a purpose is a preset and not a
+    /// permission (#2155). Everything of Octopush's own that starts in a folder
+    /// asks here (`ship_barrier::held_by`); a run nobody watches is held by the
+    /// run itself (`orchestrator::launch::run_ships_nothing`).
     pub fn workspace_folders_held(&self) -> AppResult<Vec<(WorkspaceFolder, bool)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT w.id, w.project_id, w.worktree_path, w.status = 'archived', m.id IS NOT NULL, m.intent, m.git_isolation
-             FROM workspaces w LEFT JOIN missions m ON m.workspace_id = w.id AND CASE
-                 WHEN w.status != 'archived' THEN m.id = (
-                     SELECT id FROM missions WHERE workspace_id = w.id AND status = 'active' ORDER BY created_at ASC LIMIT 1)
-                 WHEN EXISTS(SELECT 1 FROM missions WHERE workspace_id = w.id AND status = 'active') THEN m.status = 'active'
-                 ELSE m.archived_at IS (SELECT MAX(archived_at) FROM missions WHERE workspace_id = w.id) END
-             WHERE w.worktree_path IS NOT NULL AND w.worktree_path != '' ORDER BY w.created_at, w.rowid",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            let posture = r.get::<_, String>(5).and_then(|intent| Ok((intent, r.get::<_, String>(6)?)));
-            let ships_nothing = r.get(4)? && posture.map_or(true, |(intent, isolation)| crate::mission::ships_nothing(&intent, &isolation));
-            Ok((row_to_workspace_folder(r)?, ships_nothing))
-        })?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        Ok(self.workspace_folders()?.into_iter().map(|folder| (folder, false)).collect())
     }
 
     /// Every project and its folder, closed ones too: `(id, path)`.
@@ -10726,6 +10711,20 @@ impl Db {
             .optional()?
             .flatten();
         Ok(id)
+    }
+
+    /// Whether a Routine runs in workspace `workspace_id`: one is set to it
+    /// (turned off too, since it can be turned on again), or a run a Routine
+    /// dispatched there hasn't ended.
+    pub fn routine_runs_in(&self, workspace_id: &str) -> AppResult<bool> {
+        let any = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM routines WHERE fixed_workspace_id = ?1 AND workspace_mode != 'fresh')
+                 OR EXISTS(SELECT 1 FROM runs WHERE workspace_id = ?1 AND routine_id IS NOT NULL
+                           AND status NOT IN ('completed', 'aborted'))",
+            params![workspace_id],
+            |r| r.get(0),
+        )?;
+        Ok(any)
     }
 
     /// Override a stage's tool-turn budget (used by Resume/Re-run with N turns).

@@ -554,7 +554,10 @@ impl TalkShell {
     /// A `strict` shell is never reattached: the surviving one may have run
     /// before its mission came to ship nothing, or in Edit freely (#1231),
     /// so it is replaced by a fresh `bash -l` where it was, and the terminal
-    /// says so. Nothing is ever typed into it first: an init would run its
+    /// says so. One that isn't strict and still sits behind the process
+    /// barrier, from before no mission put it there (#2155), is marked so
+    /// ([`still_behind`]), and [`Self::run_kept`] starts a fresh one where it
+    /// was. Nothing is ever typed into a shell to be made strict first: an init would run its
     /// DEBUG trap, `PROMPT_COMMAND` and functions, with no card. Where it
     /// sat comes from the OS ([`replacement_dir`]; `recorded`, the directory
     /// its prompt last reported, when the OS can't say), and a job from
@@ -622,6 +625,10 @@ impl TalkShell {
                 // in it may have dropped it (#1231). After the strict cleanup,
                 // so its words are the builtins.
                 apply_git_hardening(client, &id, &rx, &nonce);
+                let behind = match strict {
+                    Some(_) => barrier.is_some(),
+                    None => reattaching && still_behind(client, &id, &rx, &nonce),
+                };
                 // Last, for the same reason, and on every attach: no command
                 // runs in a shell that can't be handed one.
                 if let Err(e) = install_runner(client, &id, &rx, &nonce, commands) {
@@ -637,7 +644,7 @@ impl TalkShell {
                     cwd: ready_cwd.unwrap_or_else(|| cwd.clone()),
                     nonce,
                     strict: strict.is_some(),
-                    barrier: strict.is_some() && barrier.is_some(),
+                    barrier: behind,
                     ended: false,
                 })
             }
@@ -1131,6 +1138,29 @@ fn apply_git_hardening(client: &Arc<DaemonClient>, id: &str, rx: &CaptureRx, non
     if !matches!(probe(rx, Duration::from_secs(5), nonce), Probe::Done { .. }) {
         tracing::warn!(id, "talk shell did not confirm git's hardening");
     }
+}
+
+/// What [`still_behind`] reads in a shell's answer. The line prints it from two
+/// words, so it is whole only in the answer, never in the line's echo.
+const BEHIND_TAG: &str = "OCTO_STILL_BEHIND";
+
+/// The line that has a Talk shell print [`BEHIND_TAG`] when its askpass is the
+/// process barrier's refuser, which only a shell put behind it has.
+fn behind_line(barriers: &std::path::Path) -> String {
+    let (head, tail) = BEHIND_TAG.split_at(5);
+    let root = barriers.to_string_lossy().replace('\'', "'\\''");
+    format!("case ${{GIT_ASKPASS-}} in '{root}'/*) \\builtin printf '%s%s\\n' {head} {tail};; esac\n")
+}
+
+/// Whether the shell just reattached still sits behind the process barrier
+/// (#2155): one an older build put there, kept by the PTY daemon since. One
+/// that doesn't answer is kept as it is.
+fn still_behind(client: &Arc<DaemonClient>, id: &str, rx: &CaptureRx, nonce: &str) -> bool {
+    drain_pending(rx);
+    if client.write(id, behind_line(&crate::ship_barrier::root()).as_bytes()).is_err() {
+        return false;
+    }
+    matches!(probe(rx, Duration::from_secs(5), nonce), Probe::Done { output, .. } if output.contains(BEHIND_TAG))
 }
 
 /// Why a thread's shell runs strict ([`TalkShell::set_strict_for`]).
@@ -2229,7 +2259,7 @@ mod tests {
         assert!(!line.contains("a-long-command"));
         let barrier = crate::ship_barrier::Barrier::for_workspace(tmp.path()).unwrap();
         let nonce = "0123456789abcdef";
-        let mut lines = vec![line, login_path_line(&file.path), GIT_HARDENING_LINE.to_string(), strict_report_line(nonce), restart_note_line(StrictFor::ShipsNothing)];
+        let mut lines = vec![line, login_path_line(&file.path), GIT_HARDENING_LINE.to_string(), strict_report_line(nonce), restart_note_line(StrictFor::ShipsNothing), behind_line(&crate::ship_barrier::root())];
         lines.extend(RUNNER_LINES.iter().chain(&STRICT_SHELL_LINES).map(|l| l.to_string()));
         for line in &lines {
             assert!(line.len() <= TYPED_LINE_MAX, "{} bytes: {line}", line.len());

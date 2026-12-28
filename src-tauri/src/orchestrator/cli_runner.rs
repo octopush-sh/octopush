@@ -3484,7 +3484,7 @@ pub const SHIP_GUARD_LABEL: &str =
 
 /// The start of a Claude stage's error when its ship-nothing guard can't run.
 pub const SHIP_GUARD_UNAVAILABLE: &str =
-    "This mission ships nothing, and the stage's ship-nothing guard can't run, so the stage didn't start";
+    "This run ships nothing, and the stage's ship-nothing guard can't run, so the stage didn't start";
 
 /// The launch line's note on a Claude stage whose project turned skill shell
 /// commands off ([`disable_skill_shell`]).
