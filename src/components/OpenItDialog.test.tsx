@@ -81,6 +81,7 @@ const proc = (over: object = {}) => ({
   exitCode: null,
   stopped: false,
   lost: false,
+  unknown: false,
   threadId: "t-1",
   workspaceId: WS,
   endedAt: null,

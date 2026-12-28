@@ -55,6 +55,7 @@ function proc(over: Partial<BackgroundProcess> = {}): BackgroundProcess {
     exitCode: null,
     stopped: false,
     lost: false,
+    unknown: false,
     threadId: "t-1",
     workspaceId: "w-1",
     endedAt: null,
@@ -218,6 +219,7 @@ describe("backgroundProcessStore", () => {
     expect(processStatus(proc())).toBe("running");
     expect(processStatus(proc({ running: false, stopped: true }))).toBe("stopped");
     expect(processStatus(proc({ running: false, lost: true }))).toBe("lost");
+    expect(processStatus(proc({ running: false, unknown: true }))).toBe("unknown");
     expect(processStatus(proc({ running: false, exitCode: 2 }))).toBe("exit 2");
     expect(processStatus(proc({ running: false }))).toBe("ended");
     expect(formatUptime(1_000, null, 1_030)).toBe("<1m");
