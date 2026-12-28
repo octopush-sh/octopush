@@ -5211,6 +5211,10 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
             std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let helper = crate::test_support::mcp_bin();
+        // The shims know the stand-ins alone, so not even a failing run
+        // starts this Mac's own Claude Code.
+        let path = format!("{}:{}", tools.display(), r.path);
+        let barrier = Barrier::install(&r.ws.parent().unwrap().join("root-before"), &r.ws, &path, &helper).unwrap();
         let payload = |file: &str, tool: &str, input: serde_json::Value| {
             let file = r.ws.parent().unwrap().join(format!("{file}.json"));
             std::fs::write(&file, serde_json::json!({ "tool_name": tool, "tool_input": input }).to_string()).unwrap();
@@ -5251,7 +5255,7 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
             "exit".to_string(),
         ]);
         std::fs::write(&script, lines.join("\n")).unwrap();
-        let mut env = r.barrier.terminal_env(&format!("{}:{}", tools.display(), r.path));
+        let mut env = barrier.terminal_env(&path);
         let home = r.ws.parent().unwrap().join("pty-home-before");
         std::fs::create_dir_all(&home).unwrap();
         // After `/etc/profile`, which can put a folder of its own first.
@@ -5260,7 +5264,7 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
         env.insert("SHELL".to_string(), bash.to_string());
         let text = typed_in_a_terminal(&client, "before", &r.ws.to_string_lossy(), &env, spawn_shell(&env, None).as_deref(), &format!(". '{}'\n", script.display()));
         let after = |mark: &str| text.split_once(mark).unwrap_or_else(|| panic!("{mark}: {text}")).1;
-        assert!(after("path=").starts_with(&r.barrier.bin().display().to_string()), "the shims are first there: {text}");
+        assert!(after("path=").starts_with(&barrier.bin().display().to_string()), "the shims are first there: {text}");
         // As a run's stage: held.
         assert!(text.contains("Octopush refused `git`") && text.contains("stage=1"), "{text}");
         assert!(after("stage=1").split("guarded-stage").next().unwrap().contains("\"permissionDecision\":\"deny\""), "{text}");
