@@ -5518,6 +5518,71 @@ mod run_crud_tests {
     }
 
     #[test]
+    fn a_stage_failed_before_it_ran_keeps_no_earlier_attempts_record() {
+        // #2039: an unknown substrate or role, or a runner error, fails the
+        // stage before its attempt reports anything: the turns, refused calls,
+        // evidence and model of an earlier attempt must not read as its own.
+        let db = test_db();
+        let ws = seed_workspace(&db);
+        let pid = db.insert_pipeline("P", "d", false).unwrap();
+        db.insert_pipeline_stage(&pid, 0, "implement", "claude-opus-5-5", "cli", false, None, 0, None, 25)
+            .unwrap();
+        let run = db.create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        let stage = db.list_run_stages(&run).unwrap()[0].id.clone();
+        let earlier = |db: &Db| {
+            db.set_run_stage_turns(&stage, Some(9)).unwrap();
+            db.set_run_stage_refused_calls(&stage, 2).unwrap();
+            db.set_run_stage_evidence(&stage, Some("{}")).unwrap();
+            db.set_run_stage_ran_model(&stage, Some("claude-sonnet-5-5")).unwrap();
+        };
+        let left = |db: &Db| -> (Option<u32>, i64, Option<String>, Option<String>) {
+            db.conn_ref()
+                .query_row(
+                    "SELECT turns, refused_calls, evidence, ran_model FROM run_stages WHERE id = ?1",
+                    [&stage],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap()
+        };
+
+        earlier(&db);
+        db.fail_unreported_run_stage(&stage, "unknown role 'gone'").unwrap();
+        assert_eq!(left(&db), (None, 0, None, None));
+        let row = db.list_run_stages(&run).unwrap().remove(0);
+        assert_eq!(row.status, "failed");
+        assert_eq!(row.error.as_deref(), Some("unknown role 'gone'"));
+
+        // A failed attempt that ran keeps the turns it used.
+        earlier(&db);
+        db.fail_run_stage(&stage, "error_max_turns").unwrap();
+        assert_eq!(db.run_stage_turns(&stage).unwrap(), Some(9));
+    }
+
+    #[test]
+    fn a_loop_back_archives_each_iterations_turns() {
+        // #2039: the reset before a re-run clears `run_stages.turns`; the
+        // archived attempt keeps its own count, NULL where none was reported.
+        let db = test_db();
+        let ws = seed_workspace(&db);
+        let pid = db.insert_pipeline("P", "d", false).unwrap();
+        db.insert_pipeline_stage(&pid, 0, "implement", "claude-opus-5-5", "cli", false, None, 0, None, 25)
+            .unwrap();
+        let run = db.create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        let stage = db.list_run_stages(&run).unwrap()[0].id.clone();
+        let attempt = |turns: Option<u32>| {
+            db.set_run_stage_turns(&stage, turns).unwrap();
+            let row = db.list_run_stages(&run).unwrap().remove(0);
+            db.archive_stage_attempt(&row, Some("again")).unwrap();
+            db.reset_run_stage(&stage, None, Some("again")).unwrap();
+        };
+        attempt(Some(12));
+        attempt(None);
+        attempt(Some(0));
+        assert_eq!(db.stage_iteration_turns(&stage).unwrap(), vec![Some(12), None, Some(0)]);
+        assert_eq!(db.run_stage_turns(&stage).unwrap(), None);
+    }
+
+    #[test]
     fn migrate_adds_the_stage_turns_column_to_an_older_database() {
         // #1876: a database from before `run_stages.turns` loads; its stages
         // read as not reported (NULL), never as 0 turns.
@@ -5531,7 +5596,18 @@ mod run_crud_tests {
             let run = db.create_run(&ws, &pid, "t", None, None, &[]).unwrap();
             let stage = db.list_run_stages(&run).unwrap()[0].id.clone();
             db.complete_run_stage(&stage, "done", 1000, 500, 0, 0, 0.12, None).unwrap();
-            db.conn_ref().execute_batch("ALTER TABLE run_stages DROP COLUMN turns;").unwrap();
+            let row = db.list_run_stages(&run).unwrap().remove(0);
+            db.conn_ref()
+                .execute_batch("ALTER TABLE run_stages DROP COLUMN turns; ALTER TABLE stage_iterations DROP COLUMN turns;")
+                .unwrap();
+            // An attempt archived by a build from before the column (#2039).
+            db.conn_ref()
+                .execute(
+                    "INSERT INTO stage_iterations (id, run_id, stage_id, iteration, role, agent_model, status, created_at)
+                     VALUES ('old', ?1, ?2, 1, ?3, ?4, 'done', 'then')",
+                    [&run, &stage, &row.role, &row.agent_model],
+                )
+                .unwrap();
             (run, stage)
         };
         let db = Db::open(tmp.path()).unwrap();
@@ -5547,10 +5623,14 @@ mod run_crud_tests {
         assert_eq!(db.run_stage_turns(&stage).unwrap(), None);
         db.set_run_stage_turns(&stage, Some(4)).unwrap();
         assert_eq!(db.run_stage_turns(&stage).unwrap(), Some(4));
+        // The older archive reads as not reported; a new one keeps its count.
+        db.archive_stage_attempt(&stages[0], None).unwrap();
+        assert_eq!(db.stage_iteration_turns(&stage).unwrap(), vec![None, Some(4)]);
         // Opening it again changes nothing.
         drop(db);
         let db = Db::open(tmp.path()).unwrap();
         assert_eq!(db.run_stage_turns(&stage).unwrap(), Some(4));
+        assert_eq!(db.stage_iteration_turns(&stage).unwrap(), vec![None, Some(4)]);
     }
 
     #[test]
@@ -18938,6 +19018,9 @@ mod live_tests {
         // Usage from ALL calls (including the close) is preserved.
         assert_eq!(out.input_tokens, 3);
         assert_eq!(out.tool_calls.len(), 2);
+        // #2039: the close is a request of its own, so a stage closed at its
+        // cap of 2 reads 3 turns (`run_stages.turns`).
+        assert_eq!(out.requests, 3);
         // The transcript a continuation resumes from: the close instruction
         // never leaks into it (a resumed run must not be told it cannot call
         // tools), and it ends with the answer the model gave, as its own turn.
