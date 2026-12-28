@@ -6553,8 +6553,11 @@ mod orchestrator_tests {
     /// through.
     #[tokio::test]
     async fn a_persons_crew_runs_in_any_mission_as_in_a_build_one() {
+        /// A stage's role, whether it was held to shipping nothing, its
+        /// sandbox, and the folders it may write.
+        type Held = (String, bool, String, Vec<String>);
         /// Keeps what each stage was held to.
-        struct HeldRunner(Arc<Mutex<Vec<(String, bool, String, Vec<String>)>>>);
+        struct HeldRunner(Arc<Mutex<Vec<Held>>>);
         #[async_trait::async_trait]
         impl AgentRunner for HeldRunner {
             async fn run(&self, stage: &StageSpec, input: &StageInput, ctx: &StageContext) -> crate::error::AppResult<StageOutcome> {
@@ -31277,15 +31280,6 @@ mod secret_guard_tests {
     fn remote_refs(remote: &Path) -> String {
         let out = std::process::Command::new("git").args(["--git-dir", remote.to_str().unwrap(), "for-each-ref"]).output().unwrap();
         String::from_utf8_lossy(&out.stdout).trim().to_string()
-    }
-
-    /// The message of an `AppError::Other` refusal (its `Display` adds
-    /// `other: `, which the frontend strips).
-    fn refusal(r: crate::error::AppResult<()>) -> String {
-        match r {
-            Err(crate::error::AppError::Other(m)) => m,
-            other => panic!("expected a refusal, got {other:?}"),
-        }
     }
 
     /// The missions a person's work must be the same in, whatever each is for
