@@ -3111,6 +3111,78 @@ fn outcome_of_result(
 /// denied separately ([`review_disallowed_tools`]).
 pub const REVIEW_DISALLOWED_TOOLS: &str = "Write,Edit,MultiEdit,NotebookEdit";
 
+/// Every MCP tool, of every server, denied to a read-only Claude stage
+/// (#2044). The API substrate offers a reader only the tools a server marks
+/// `readOnlyHint` (`runner::stage_mcp_offer`); Claude Code can't tell which
+/// tools of the repo's `.mcp.json` or the user's servers only read, so none
+/// is offered. Claude Code's permission docs: "`"mcp__*"` matches every MCP
+/// tool across all servers", and such a deny holds "in every permission
+/// mode, including `bypassPermissions`"
+/// (<https://code.claude.com/docs/en/agent-sdk/permissions>).
+/// `ReadMcpResourceTool` isn't an `mcp__` tool and stays, so resource reads
+/// still work. A Claude stage chooses no MCP servers of its own yet (the
+/// builder's field is off on CLI stages), so there are none to keep.
+pub const MCP_TOOLS_DENY_RULE: &str = "mcp__*";
+
+/// The journal's line at the start of a read-only Claude stage (#2044).
+pub const READ_ONLY_MCP_OFF: &str =
+    "MCP tools are off for this read-only Claude stage; Claude Code can't tell which ones only read.";
+
+/// [`READ_ONLY_MCP_OFF`], naming the servers withheld when any is known
+/// ([`withheld_mcp_servers`]). Pure.
+pub fn read_only_mcp_notice(withheld: &[String]) -> String {
+    if withheld.is_empty() {
+        return READ_ONLY_MCP_OFF.to_string();
+    }
+    format!("{READ_ONLY_MCP_OFF} Withheld: {}.", withheld.join(", "))
+}
+
+/// The MCP servers a read-only Claude stage in `worktree` goes without: those
+/// of the repo's `.mcp.json` (`repo_mcp`) and, from Claude Code's state file
+/// (`claude_state`, `~/.claude.json`), the user's own and the ones it keeps
+/// for this folder. Sorted, each once; a text that isn't JSON names none.
+/// Servers a plugin brings aren't named, though they are withheld too. Pure.
+pub fn withheld_mcp_servers(repo_mcp: &str, claude_state: &str, worktree: &str) -> Vec<String> {
+    fn names(servers: Option<&Value>, out: &mut Vec<String>) {
+        if let Some(Value::Object(m)) = servers {
+            out.extend(m.keys().cloned());
+        }
+    }
+    let parse = |text: &str| serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok();
+    let mut out = Vec::new();
+    if let Some(repo) = parse(repo_mcp) {
+        names(repo.get("mcpServers"), &mut out);
+    }
+    if let Some(state) = parse(claude_state) {
+        names(state.get("mcpServers"), &mut out);
+        let here = worktree.trim_end_matches('/');
+        names(state.get("projects").and_then(|p| p.get(here)).and_then(|p| p.get("mcpServers")), &mut out);
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Claude Code's state file, which holds the user's MCP servers:
+/// `.claude.json` in `config_dir` (the raw `CLAUDE_CONFIG_DIR`) when that is
+/// an absolute path, else in `home`. Pure.
+pub fn claude_state_path(config_dir: Option<&str>, home: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    match config_dir.filter(|d| d.starts_with('/')) {
+        Some(dir) => Some(std::path::Path::new(dir).join(".claude.json")),
+        None => home.map(|h| h.join(".claude.json")),
+    }
+}
+
+/// [`withheld_mcp_servers`] for `worktree` on this Mac, read-only; a file
+/// that is missing or can't be read names none. Blocking.
+pub fn withheld_mcp_servers_in(worktree: &std::path::Path) -> Vec<String> {
+    let repo = std::fs::read_to_string(worktree.join(".mcp.json")).unwrap_or_default();
+    let state = claude_state_path(stage_env_value("CLAUDE_CONFIG_DIR").as_deref(), dirs::home_dir().as_deref())
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default();
+    withheld_mcp_servers(&repo, &state, &worktree.to_string_lossy())
+}
+
 /// Everything a read-only (review-kind worktree) Claude stage is denied:
 /// [`REVIEW_DISALLOWED_TOOLS`] plus one `Bash(git <sub>:*)` rule per
 /// [`GIT_WRITE_SUBCOMMANDS`](crate::orchestrator::read_only::GIT_WRITE_SUBCOMMANDS)
@@ -3155,7 +3227,8 @@ pub const ASK_USER_QUESTION_TOOL: &str = "AskUserQuestion";
 pub const WORKTREE_TOOLS: &[&str] = &["EnterWorktree", "ExitWorktree"];
 
 /// The one `--disallowedTools` value for a Claude CLI stage: the question
-/// tool and the worktree tools, plus the review denial on a read-only stage.
+/// tool and the worktree tools, plus the review denial and every MCP tool
+/// ([`MCP_TOOLS_DENY_RULE`]) on a read-only stage.
 pub fn cli_disallowed_tools(read_only: bool) -> String {
     let mut tools: String = std::iter::once(ASK_USER_QUESTION_TOOL)
         .chain(WORKTREE_TOOLS.iter().copied())
@@ -3164,6 +3237,8 @@ pub fn cli_disallowed_tools(read_only: bool) -> String {
     if read_only {
         tools.push(',');
         tools.push_str(&review_disallowed_tools());
+        tools.push(',');
+        tools.push_str(MCP_TOOLS_DENY_RULE);
     }
     tools
 }
@@ -6616,6 +6691,13 @@ impl CliRunner {
             {
                 emitter.notice(&note);
             }
+        }
+        // A read-only Claude stage gets no MCP tool (#2044); the journal names
+        // the servers it goes without, so a quiet reviewer has a reason.
+        if dialect == CliDialect::Claude && read_only && !resuming {
+            let ws = ctx.workspace_path.clone();
+            let withheld = tokio::task::spawn_blocking(move || withheld_mcp_servers_in(&ws)).await.unwrap_or_default();
+            emitter.notice(&read_only_mcp_notice(&withheld));
         }
         if let (LocalPorts::TooOld(block), false) = (local_ports, resuming) {
             emitter.notice(&local_ports_too_old_notice(block));

@@ -26,11 +26,34 @@ const {
   resetClaudeCliVersionCache,
   roleIsReadOnly,
   runsOnClaudeCode,
+  withheldMcpLine,
 } = await import("./claudeCli");
 
 beforeEach(() => {
   resetClaudeCliVersionCache();
   cliVersionMock.mockReset();
+});
+
+describe("withheldMcpLine (#2044)", () => {
+  const roles = [
+    { key: "code_review", artifactKind: "review", environment: "worktree" },
+    { key: "implement", artifactKind: "diff", environment: "worktree" },
+  ];
+  const stage = (role: string, substrate = "cli") => ({ role, substrate });
+
+  it("names the servers a read-only Claude Code CLI stage goes without", () => {
+    expect(withheldMcpLine(stage("code_review"), "claude-sonnet-5-5", roles, ["github", "tracker"])).toBe(
+      "MCP tools are off for this read-only stage; Claude Code can't tell which ones only read. Withheld: github, tracker.",
+    );
+  });
+
+  it("says nothing for a writer, an API or Codex stage, or with no server", () => {
+    expect(withheldMcpLine(stage("implement"), "claude-sonnet-5-5", roles, ["github"])).toBeNull();
+    expect(withheldMcpLine(stage("code_review", "api"), "claude-sonnet-5-5", roles, ["github"])).toBeNull();
+    expect(withheldMcpLine(stage("code_review"), "gpt-5.5", roles, ["github"])).toBeNull();
+    expect(withheldMcpLine(stage("code_review"), "claude-sonnet-5-5", roles, [])).toBeNull();
+    expect(withheldMcpLine(stage("unknown"), "claude-sonnet-5-5", roles, ["github"])).toBeNull();
+  });
 });
 
 describe("crewClaudeModels", () => {

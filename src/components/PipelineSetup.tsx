@@ -10,6 +10,7 @@ import { dragHasFiles, openDroppedCrew } from "../lib/crew";
 import { useCrewImportStore } from "../stores/crewImportStore";
 import {
   CLAUDE_UPDATE_REASON, claudeSecurityLabel, claudeUpdateLabel, codexCommitNote, codexReadOnlySandboxNote, crewClaudeModels, missionRunsSandboxed, crewUsesClaudeCode, crewUsesCodex, loadClaudeCliVersion, modelFloorLabel,
+  withheldMcpLine,
 } from "../lib/claudeCli";
 import { usePipelineStore } from "../stores/pipelineStore";
 import { useRolesStore } from "../stores/rolesStore";
@@ -408,6 +409,18 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
     return () => { alive = false; };
     // Its mission can turn hooks on (one that ships nothing, #1822).
   }, [usesClaudeCode, workspacePath, workspaceId, missionIntent, gitIsolation]);
+  // The MCP servers a read-only Claude Code stage goes without (#2044).
+  const [mcpServers, setMcpServers] = useState<string[]>([]);
+  useEffect(() => {
+    setMcpServers([]);
+    if (!usesClaudeCode || !workspacePath) return;
+    let alive = true;
+    Promise.resolve()
+      .then(() => ipc.claudeWithheldMcpServers(workspacePath))
+      .then((s) => { if (alive) setMcpServers(s ?? []); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [usesClaudeCode, workspacePath]);
   // "Run with these" (#1596): approving this version quiets the note to one
   // line until the hooks change. Begin the run never waits on it.
   const hooksApproval = repoHooks ? repoHooksApproval(repoHooks) : "none";
@@ -1140,6 +1153,7 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                   overrides={overrides}
                   onOverride={(position, model) => setOverrides((prev) => ({ ...prev, [position]: model }))}
                   pin={{ savedStages: selected.stages, save: pinStageEffort }}
+                  mcpWithheld={(s, model) => withheldMcpLine(s, model, roles, mcpServers)}
                 />
                 {connectionLine && (
                   <p className="octo-fade-in m-0 mt-2 px-0.5 font-mono text-[11px] text-octo-mute" data-tour="direct-launcher-connection">
