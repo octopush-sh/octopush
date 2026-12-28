@@ -65,11 +65,30 @@ export function talkProviders(report: Connections, providers: ProviderConfig[]):
   const ollama = candidate(report, "ollama");
   if (ollama?.state === "detected" || ollama?.state === "ready") {
     // Only what Ollama has pulled, when it said; a model it lacks can't answer.
-    const pulled = ollama.models;
-    add("ollama", catalog("ollama").map((m) => m.id).filter((m) => !pulled || pulled.includes(m)));
+    const ids = catalog("ollama").map((m) => m.id);
+    add("ollama", ollama.models ? pulledInCatalog(ollama.models, ids) : ids);
   }
   const compatible = candidate(report, "compatible");
   if (compatible?.state === "ready" && compatible.detail) add(compatible.detail, catalog(compatible.detail).map((m) => m.id));
+  return out;
+}
+
+/** The models Ollama has pulled that the catalog knows, as Talk names them,
+ *  in the catalog's order. Ollama lists tagged names (`llama3.3:latest`,
+ *  `qwen2.5-coder:7b`); the backend resolves a tagged name to its untagged
+ *  catalog entry (`normalize_model_id`) and sends the name as given, so a
+ *  `:latest` pull runs as the catalog id and any other tag keeps its own. */
+export function pulledInCatalog(pulled: string[], catalogIds: string[]): string[] {
+  const out: string[] = [];
+  for (const id of catalogIds) {
+    for (const name of pulled) {
+      const colon = name.indexOf(":");
+      if ((colon < 0 ? name : name.slice(0, colon)) !== id) continue;
+      const tag = colon < 0 ? "latest" : name.slice(colon + 1);
+      const asTalk = tag === "latest" ? id : name;
+      if (!out.includes(asTalk)) out.push(asTalk);
+    }
+  }
   return out;
 }
 
@@ -126,8 +145,15 @@ export function talkStartModel(s: TalkStart): string | null {
 }
 
 /** What Talk says with nothing to run on: what to connect. A CLI sign-in is
- *  named, since it can look like enough. */
+ *  named, since it can look like enough; so is a running Ollama, with why
+ *  none of its models can answer. */
 export function connectHint(report: Connections | null): string {
+  const ollama = report ? candidate(report, "ollama") : undefined;
+  if (ollama?.state === "detected" || ollama?.state === "ready") {
+    return ollama.models?.length
+      ? "Ollama is running, but none of the models it has pulled is one Talk knows. Pull one listed in Settings › Models, or add yours there."
+      : "Ollama is running with no model pulled. Pull one listed in Settings › Models, or add an Anthropic, OpenAI or DeepSeek key.";
+  }
   const cli = report?.active?.id === "claude-code" ? "Claude Code" : report?.active?.id === "codex" ? "Codex" : null;
   const what = "Add an Anthropic, OpenAI or DeepSeek key, or run a model in Ollama.";
   return cli

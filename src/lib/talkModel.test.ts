@@ -89,6 +89,33 @@ describe("Talk's starting model (#2042)", () => {
     expect(start(report({ ollama: { ...ollama, models: ["qwen2.5-coder", "llama3.3"] } }))).toBe("qwen2.5-coder");
   });
 
+  it("only Ollama, with the tagged names /api/tags lists, not the active connection", () => {
+    // `:latest` runs as the catalog id; another tag keeps its own name, which
+    // the backend resolves to the catalog entry and sends to Ollama as is.
+    const latest = report({ ollama: { state: "detected", models: ["llama3.3:latest"] } }, key("openai-key"));
+    expect(talkProviders(latest, CATALOG).get("ollama")).toEqual(["llama3.3"]);
+    expect(start(latest)).toBe("llama3.3");
+    const sized = report({ ollama: { state: "ready", models: ["qwen2.5-coder:7b"] } });
+    expect(start(sized)).toBe("qwen2.5-coder:7b");
+    // Untagged `qwen2.5-coder` asks Ollama for `:latest`, which isn't pulled.
+    expect(start(sized, { picked: "qwen2.5-coder" })).toBe("qwen2.5-coder:7b");
+    expect(start(sized, { picked: "qwen2.5-coder:7b" })).toBe("qwen2.5-coder:7b");
+    const chosen = { id: "ollama" as const, model: "qwen2.5-coder:7b", unattendedCapable: true };
+    expect(start(report({ ollama: { state: "ready", models: ["llama3.3:latest", "qwen2.5-coder:7b"] } }, chosen))).toBe(
+      "qwen2.5-coder:7b",
+    );
+  });
+
+  it("Ollama running with nothing Talk knows: the hint says so, not that nothing is connected", () => {
+    const unknown = report({ ollama: { state: "detected", models: ["phi4:latest"] } });
+    expect(start(unknown)).toBeNull();
+    expect(connectHint(unknown)).toContain("Ollama is running, but none of the models it has pulled");
+    const empty = report({ ollama: { state: "ready", models: [] } });
+    expect(start(empty)).toBeNull();
+    expect(connectHint(empty)).toContain("Ollama is running with no model pulled");
+    expect(connectHint(empty)).not.toContain("Nothing Talk can run on");
+  });
+
   it("a Claude plan and no key: nothing Talk can run on", () => {
     const r = report({ "claude-code": { state: "detected" } }, { id: "claude-code", model: null, unattendedCapable: false });
     expect(talkProviders(r, CATALOG).size).toBe(0);

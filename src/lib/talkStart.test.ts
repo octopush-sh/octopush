@@ -127,6 +127,21 @@ describe("settleTalkModel (#2042)", () => {
     expect(useChatStore.getState()).toMatchObject({ model: "gpt-6.1-terra", noTalkModel: false });
   });
 
+  it("Ollama running with tagged pulls, not the active connection: Talk can run", async () => {
+    const ollamaCatalog: ProviderConfig = { ...PROVIDERS[0], name: "ollama", local: true, models: [{ ...PROVIDERS[0].models[0], id: "qwen2.5-coder" }] };
+    useProvidersStore.setState({ providers: [...PROVIDERS, ollamaCatalog] });
+    const r = report(false);
+    r.providers.push({
+      provider: "ollama",
+      label: "Ollama",
+      other: true,
+      candidates: [{ ...r.providers[0].candidates[0], id: "ollama", state: "detected", models: ["qwen2.5-coder:7b"] }],
+    });
+    useConnectionStore.setState({ report: r });
+    await settleTalkModel("ws");
+    expect(useChatStore.getState()).toMatchObject({ model: "qwen2.5-coder:7b", noTalkModel: false });
+  });
+
   it("changes nothing before detection has answered", async () => {
     vi.mocked(ipc.detectConnections).mockRejectedValue("no backend");
     useConnectionStore.setState({ phase: "idle", report: null });
