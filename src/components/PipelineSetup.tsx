@@ -28,6 +28,7 @@ import { blockingRetirement, crewModels, crewRetirements, platformName } from ".
 import { useModelRetirements } from "../hooks/useModelRetirements";
 import { CrewSuggestionLine } from "./direct/CrewSuggestionLine";
 import { pinEffortDraft } from "../lib/claudeDefaultEffort";
+import { crewChangedLine, saveCrewEdit } from "../lib/crewEdit";
 import { GithubIssuePicker } from "./GithubIssuePicker";
 import { composeIssueTask } from "../lib/shipIssue";
 import { pushToast } from "./Toasts";
@@ -230,32 +231,23 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
   );
 
   // Pin the level Claude Code starts a stage at (#1895): saved like a
-  // builder edit; a builtin is forked and the launcher follows the fork. A
-  // save writes every stage, so the crew is read again first: if it was saved
-  // elsewhere meanwhile (octopush-mcp), the stage the person saw is gone (a
-  // save gives every stage a new id) and nothing is written over it.
+  // builder edit; a builtin is forked and the launcher follows the fork.
+  // `saveCrewEdit` writes nothing over a crew saved elsewhere meanwhile.
   // The crew editor stays open on the copy, on the stage that was pinned.
   const [pinnedCopy, setPinnedCopy] = useState<{ id: string; of: string } | null>(null);
   const pinStageEffort = async (stage: PipelineStage, level: Effort): Promise<boolean> => {
     const crewId = stage.pipelineId;
-    try {
-      await usePipelineStore.getState().load();
-      const { pipelines: now, error: unread, save } = usePipelineStore.getState();
-      if (unread) throw new Error(unread);
-      const crew = now.find((p) => p.pipeline.id === crewId);
-      if (!crew?.stages.some((s) => s.id === stage.id)) throw new Error("This crew changed since the launcher read it. Check it and pin again.");
-      const saved = await save(pinEffortDraft(crew, stage.position, level));
-      if (saved !== crewId) setPinnedCopy({ id: saved, of: crewId });
-      setSelectedId((current) => (current === crewId ? saved : current));
-      return true;
-    } catch (e) {
-      pushToast({
-        level: "error",
-        title: "Couldn't pin this stage's effort",
-        body: (e instanceof Error ? e.message : String(e)).replace(/^other: /, ""),
-      });
+    const words = { title: "Couldn't pin this stage's effort", again: "pin again" };
+    const loadedCrew = allPipelines.find((p) => p.pipeline.id === crewId);
+    if (!loadedCrew?.stages.some((s) => s.id === stage.id)) {
+      pushToast({ level: "error", title: words.title, body: crewChangedLine(words.again) });
       return false;
     }
+    const saved = await saveCrewEdit(loadedCrew, (crew) => pinEffortDraft(crew, stage.position, level), words);
+    if (saved === null) return false;
+    if (saved !== crewId) setPinnedCopy({ id: saved, of: crewId });
+    setSelectedId((current) => (current === crewId ? saved : current));
+    return true;
   };
 
   // Crews committed under .octopush/crews/, re-read each time the launcher opens.
