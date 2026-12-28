@@ -3859,8 +3859,8 @@ const RUN_COMMAND_TIMEOUT_SECS: u64 = 600;
 const RUN_COMMAND_TIMEOUT_MAX: u64 = 3600;
 
 /// A conversation's posture as stored now (#1160): its mode in force, and
-/// its workspace's mission (ships nothing, runs sandboxed). A read that
-/// fails is the stricter answer.
+/// whether its workspace's mission runs sandboxed. A sandbox choice that
+/// can't be read counts as on.
 pub(crate) fn thread_posture(db: &Mutex<Db>, thread_id: &str) -> crate::talk_procs::Posture {
     let state = crate::permissions::thread_mode_state(db, thread_id);
     let db = db.lock();

@@ -6782,6 +6782,46 @@ mod orchestrator_tests {
         assert!(journal.contains("now ships nothing"), "{journal}");
     }
 
+    /// A stage of a crew a person began goes on whatever its workspace's
+    /// mission becomes while it runs (#2155).
+    #[tokio::test]
+    async fn a_persons_stage_runs_on_when_its_mission_changes() {
+        /// Runs past the posture's check, unless its cancel flag is raised.
+        struct SlowRunner(Arc<Mutex<Option<bool>>>);
+        #[async_trait::async_trait]
+        impl AgentRunner for SlowRunner {
+            async fn run(&self, stage: &StageSpec, input: &StageInput, ctx: &StageContext) -> crate::error::AppResult<StageOutcome> {
+                let stopped = || ctx.cancel.load(std::sync::atomic::Ordering::Relaxed);
+                *self.0.lock() = Some(false);
+                for _ in 0..350 {
+                    if stopped() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                *self.0.lock() = Some(stopped());
+                MockRunner.run(stage, input, ctx).await
+            }
+        }
+        let (db, ws) = db_with_workspace();
+        let pid = db.lock().insert_pipeline("Sample", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&pid, 0, "plan", "m", "api", false, None, 0, None, 25).unwrap();
+        let run_id = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        let stopped = Arc::new(Mutex::new(None));
+        let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let orch = Arc::new(Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(SlowRunner(Arc::clone(&stopped)))));
+        let drive = tokio::spawn({
+            let orch = Arc::clone(&orch);
+            async move { orch.run_to_pause(&run_id).await }
+        });
+        while stopped.lock().is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        db.lock().insert_mission("m-test", Some(ws.as_str()), "p1", "test", "Test sample", "active", None, "ephemeral", "none", "{}").unwrap();
+        assert_eq!(drive.await.unwrap().unwrap(), RunStatus::Completed);
+        assert_eq!(*stopped.lock(), Some(false), "nothing stopped it");
+    }
+
     #[tokio::test]
     async fn stop_current_stage_without_inflight_stage_is_a_noop() {
         let (db, _ws) = db_with_workspace();
@@ -11193,6 +11233,22 @@ mod orchestrator_tests {
         assert_eq!(pin_orch(&db, &off).0.routine_hooks_check(&r, &ws, &path).await.unwrap(), never);
         let rows = crate::commands::unapproved_repo_hooks_in(&db, &off, None).await.unwrap().unapproved;
         assert_eq!((rows.len(), rows[0].routine_ids.as_slice()), (1, ["r".to_string()].as_slice()));
+    }
+
+    /// The review lists what a Routine's crew would run before its first fire
+    /// too: with the hooks off by the user's settings it asks nothing, except
+    /// in a mission that holds the Routine's runs, whose guard turns them on
+    /// (#2155).
+    #[tokio::test]
+    async fn the_review_reads_the_mission_a_routine_runs_in() {
+        let (db, _ws) = db_with_workspace();
+        let (_checkout, cli) = hooked_workspace(&db);
+        db.lock().insert_routine("r", &routine_input(&cli, "interval", "3600"), None, true).unwrap();
+        let (_home, off) = user_settings(r#"{"disableAllHooks": true}"#, &[]);
+        assert!(crate::commands::unapproved_repo_hooks_in(&db, &off, None).await.unwrap().unapproved.is_empty());
+        ship_nothing_in_w1(&db);
+        let rows = crate::commands::unapproved_repo_hooks_in(&db, &off, None).await.unwrap().unapproved;
+        assert_eq!(rows.iter().map(|r| r.routine_ids.clone()).collect::<Vec<_>>(), [["r".to_string()]]);
     }
 
     #[tokio::test]
