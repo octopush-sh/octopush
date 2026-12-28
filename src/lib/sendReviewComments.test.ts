@@ -54,7 +54,7 @@ describe("sendReviewComments", () => {
     pushToastMock.mockClear();
     forgetPendingGateSends();
     useRunsStore.setState({ runsByWs: {}, detailByRun: {}, runErrors: {}, resolve });
-    useChatStore.setState({ send });
+    useChatStore.setState({ send, noTalkModel: false });
   });
 
   it("sends to the open Talk thread when no run waits at a gate, and empties the tray", async () => {
@@ -73,6 +73,21 @@ describe("sendReviewComments", () => {
     await sendReviewComments("w1", "/w1");
     expect(send).toHaveBeenCalledTimes(1);
     expect(useReviewComments.getState().byWs.w1).toEqual([expect.objectContaining({ note: "Rename x." })]);
+  });
+
+  it("says why when Talk has nothing to run on (#2042), and keeps the comments", async () => {
+    send.mockResolvedValueOnce(false);
+    useChatStore.setState({ noTalkModel: true });
+    useReviewComments.getState().add("w1", note);
+    await sendReviewComments("w1", "/w1");
+    expect(useReviewComments.getState().byWs.w1).toEqual([expect.objectContaining({ note: "Rename x." })]);
+    expect(pushToastMock).toHaveBeenCalledWith(expect.objectContaining({ title: "Comments not sent", body: expect.stringContaining("Settings › Models") }));
+    // Any other refusal says it where it happened, not here.
+    pushToastMock.mockClear();
+    useChatStore.setState({ noTalkModel: false });
+    send.mockResolvedValueOnce(false);
+    await sendReviewComments("w1", "/w1");
+    expect(pushToastMock).not.toHaveBeenCalled();
   });
 
   it("keeps the comments when the gate refuses the send-back", async () => {

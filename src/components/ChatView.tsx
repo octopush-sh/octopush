@@ -14,6 +14,8 @@ interface Props {
   onOpenSettings?: () => void;
   /** Open Settings › Budgets (the Composer's budget line). */
   onOpenBudgets?: () => void;
+  /** Open Settings › Models (the Composer's connect line). */
+  onOpenModels?: () => void;
   /** Open a file (relative or absolute) in the in-app editor. When provided,
    *  WRITE tool cards show an "Open in editor" button, and bare file paths
    *  rendered in chat messages become clickable links. */
@@ -34,6 +36,7 @@ export function ChatView({
   active = true,
   onOpenSettings,
   onOpenBudgets,
+  onOpenModels,
   onOpenInEditor,
   onRunInTerminal,
 }: Props) {
@@ -54,7 +57,7 @@ export function ChatView({
       {/* The composer card sits on the canvas's ground, pinned under the
           conversation in the same column (Atelier, refined, spec §4.3). */}
       <div className="shrink-0">
-        <Composer workspaceId={workspaceId} workspacePath={workspacePath} onOpenBudgets={onOpenBudgets} />
+        <Composer workspaceId={workspaceId} workspacePath={workspacePath} onOpenBudgets={onOpenBudgets} onOpenModels={onOpenModels} />
       </div>
     </div>
   );
