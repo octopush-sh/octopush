@@ -5211,14 +5211,14 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
             std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let helper = crate::test_support::mcp_bin();
-        let payload = |tool: &str, input: serde_json::Value| {
-            let file = r.ws.parent().unwrap().join(format!("{tool}.json"));
+        let payload = |file: &str, tool: &str, input: serde_json::Value| {
+            let file = r.ws.parent().unwrap().join(format!("{file}.json"));
             std::fs::write(&file, serde_json::json!({ "tool_name": tool, "tool_input": input }).to_string()).unwrap();
             file.display().to_string()
         };
-        let ticket = payload("mcp__tracker__get_issue", serde_json::json!({ "key": "ENG-42" }));
-        let expands = payload("Bash", serde_json::json!({ "command": "b=$(git branch); echo $b | cat" }));
-        let push = payload("Bash", serde_json::json!({ "command": "cd sub && git push origin main" }));
+        let ticket = payload("ticket", "mcp__tracker__get_issue", serde_json::json!({ "key": "ENG-42" }));
+        let expands = payload("expands", "Bash", serde_json::json!({ "command": "b=$(git branch); echo $b | cat" }));
+        let push = payload("push", "Bash", serde_json::json!({ "command": "cd sub && git push origin main" }));
         let guard = |flags: &str, file: &str| format!("'{}' guard {flags} < '{file}'", helper.display());
         // A stage of a run whose worker is from before the mark: the same
         // commands, under a process with the worker's name.
@@ -5277,6 +5277,7 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
         }
         assert_eq!(after("ran claude").matches("permissionDecision").count(), 0, "{text}");
         assert!(text.contains("ticket-went-through") && text.contains("command-went-through"), "{text}");
+        assert!(!after("ran claude").split("command-went-through").next().unwrap().contains("systemMessage"), "{text}");
         // Its own deny rules are Claude Code's to apply; the line says what
         // lifts them.
         let said = after("command-went-through").split("push-went-on").next().unwrap();

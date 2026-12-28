@@ -7550,8 +7550,8 @@ impl Db {
         // The `critique` role is read-only-oriented ("verify claims with your
         // tools"); we override the per-stage tool allowlist so the measure/find
         // stages can RUN profilers (`run_command`) while the report stage stays
-        // read-only. (The mission is readonly regardless — the sandbox blocks any
-        // write — but a tight allowlist keeps the agent from even trying.)
+        // read-only. The crew is read-only through its roles and tools, whatever
+        // the mission's checkout (#2155).
         let profile_tools = r#"["read_file","list_files","run_command"]"#;
         let read_tools = r#"["read_file","list_files"]"#;
         let model = crate::provider_router::builtin_anthropic_model_tagged("balanced");
@@ -7574,8 +7574,8 @@ impl Db {
             ),
             (
                 "Report", true,
-                "Write the findings as your final answer (the stage artifact — you can't write files in a \
-                 read-only mission): the regression, the evidence, and a RECOMMENDED fix described in \
+                "Write the findings as your final answer (the stage artifact: this stage writes no files): \
+                 the regression, the evidence, and a RECOMMENDED fix described in \
                  words (not applied). End with the honest boundary — what you could and could NOT measure \
                  in this environment. To actually apply the fix, the director starts a `fix` mission.",
                 read_tools,

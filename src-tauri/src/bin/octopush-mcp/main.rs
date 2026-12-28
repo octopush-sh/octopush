@@ -15,14 +15,12 @@
 //! queues one `hook_signals` row in the database and exits.
 //!
 //! Run as `octopush-mcp barrier <program> <real path> <shims folder> <workspace> <args…>` (what the PATH
-//! shims of a workspace whose mission ships nothing call, #1275), it is not
-//! an MCP server either: it reads the call with the ship-nothing check and
-//! either refuses it or becomes the real program (`ship_barrier::shim_main`).
-//! For `claude` it becomes the real Claude Code with the ship-nothing guard
-//! a stage gets in its `--settings`, whose hook runs this same binary as
-//! `guard`, or refuses to start it and says why (`ship_guard::shim_call`,
-//! #1792). It never opens the database or reads stdin, which is the
-//! program's.
+//! shims of a run that ships nothing call, #1275), it is not an MCP server
+//! either: it reads the call with the ship-nothing check and either refuses
+//! it or becomes the real program (`ship_barrier::shim_main`). Called from a
+//! shell a person opened before missions stopped holding one (#2155), it
+//! becomes the real program with the person's own environment, unchecked. It
+//! never opens the database or reads stdin, which is the program's.
 //!
 //! Run as `octopush-mcp boundary-lookup <service>…` (the first-build
 //! boundary's dialog probe, #1349), it looks each system service up and
@@ -30,10 +28,10 @@
 //! never opens the database or reads stdin.
 //!
 //! Run as `octopush-mcp guard` (the `PreToolUse` hook of a Claude Code stage
-//! in a mission that ships nothing; `guard --terminal` for Claude Code
-//! started through the shim), it reads one hook payload from stdin and
-//! prints a refusal or nothing (`ship_guard::guard_main`). `guard --started`
-//! is the shim's `SessionStart` hook, which says the guard is on. It never
+//! in a run that ships nothing), it reads one hook payload from stdin and
+//! prints a refusal or nothing (`ship_guard::guard_main`). `guard --terminal`
+//! and `guard --started` are the hooks of a Claude Code session started in a
+//! terminal before #2155: a person's session is refused nothing. It never
 //! opens the database.
 //!
 //! The loop is deliberately synchronous: stdio MCP is one JSON object per line,
@@ -55,8 +53,8 @@ fn main() {
     if std::env::args_os().nth(1).is_some_and(|a| a == octopush_lib::ship_barrier::HELPER_MODE) {
         std::process::exit(octopush_lib::ship_barrier::shim_main(std::env::args_os().skip(2).collect()));
     }
-    // `octopush-mcp guard`: a Claude Code stage's PreToolUse hook in a
-    // mission that ships nothing (#1275).
+    // `octopush-mcp guard`: a Claude Code stage's PreToolUse hook in a run
+    // that ships nothing (#1275).
     if std::env::args_os().nth(1).is_some_and(|a| a == octopush_lib::ship_guard::HELPER_MODE) {
         std::process::exit(octopush_lib::ship_guard::guard_main(std::env::args_os().skip(2).collect()));
     }
