@@ -1517,4 +1517,23 @@ describe("PipelineSetup — pinning an effort left to Claude Code (#1895)", () =
     expect(storeState.save).not.toHaveBeenCalled();
     expect(toastMock).toHaveBeenCalledWith(expect.objectContaining({ body: "This crew changed since the launcher read it. Check it and pin again." }));
   });
+
+  it("writes nothing over a crew whose other stage changed, or that was deleted, meanwhile", async () => {
+    for (const after of [
+      // Same stage ids, another stage's model changed (a save that kept them).
+      { list: () => [{ ...crew("c", false), stages: [stage("c0", "c", 0, { substrate: "api", agentModel: "claude-haiku-5-5" }), crew("c", false).stages[1]] }],
+        body: "This crew changed since the launcher read it. Check it and pin again." },
+      { list: () => [], body: "This crew was deleted since the launcher read it." },
+    ]) {
+      toastMock.mockClear();
+      storeState.save.mockClear();
+      storeState.pipelines = [crew("c", false)];
+      storeState.load.mockImplementation(async () => { storeState.pipelines = after.list(); });
+      await renderLauncher();
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Pin medium" })); });
+      expect(storeState.save).not.toHaveBeenCalled();
+      expect(toastMock).toHaveBeenCalledWith({ level: "error", title: "Couldn't pin this stage's effort", body: after.body });
+      cleanup();
+    }
+  });
 });
