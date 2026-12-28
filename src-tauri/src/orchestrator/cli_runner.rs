@@ -1333,23 +1333,24 @@ fn bad_request_text(text: &str) -> bool {
 }
 
 /// Whether `text` is the API refusing a request for its data retention: a
-/// 400 that names data retention (or zero data retention, ZDR). Pure.
+/// line that is a 400 and names data retention (or zero data retention,
+/// ZDR). Words spread over several lines don't count (#2093). Pure.
 pub(crate) fn retention_refused_text(text: &str) -> bool {
     static RETENTION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)\bdata[- ]retention\b|\bZDR\b").expect("retention pattern")
     });
-    bad_request_text(text) && RETENTION.is_match(text)
+    text.lines().any(|l| bad_request_text(l) && RETENTION.is_match(l))
 }
 
-/// Whether `text` is the API refusing a request's thinking setting: a 400
-/// that names thinking and `disabled` or `between_tools`. Pure.
+/// Whether `text` is the API refusing a request's thinking setting: a line
+/// that is a 400 and names thinking and `disabled` or `between_tools`. Pure.
 pub(crate) fn thinking_refused_text(text: &str) -> bool {
     static THINKING: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bthinking\b").expect("thinking pattern"));
     static SETTING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)\bdisabled\b|\bbetween_tools\b").expect("thinking setting pattern")
     });
-    bad_request_text(text) && THINKING.is_match(text) && SETTING.is_match(text)
+    text.lines().any(|l| bad_request_text(l) && THINKING.is_match(l) && SETTING.is_match(l))
 }
 
 /// Mark `outcome` as refused by the rule of the model its alias moved to: a
@@ -1360,10 +1361,32 @@ pub(crate) fn thinking_refused_text(text: &str) -> bool {
 /// stage asked for (`requested`). The session and spend are kept. A budget
 /// or turn stop and every other named halt keep their own cause. Pure.
 pub(crate) fn apply_model_rule_refused(
+    outcome: StageOutcome,
+    requested: &str,
+    ran_model: Option<&str>,
+    evidence: &str,
+) -> StageOutcome {
+    model_rule_refused(outcome, requested, ran_model, evidence, true)
+}
+
+/// [`apply_model_rule_refused`] for a stage with no `result` line, judged on
+/// `stderr` alone: its error may be the last lines of the stage's own
+/// stream, the agent's words, not the API's (#2093). Pure.
+pub(crate) fn apply_model_rule_refused_by_stderr(
+    outcome: StageOutcome,
+    requested: &str,
+    ran_model: Option<&str>,
+    stderr: &str,
+) -> StageOutcome {
+    model_rule_refused(outcome, requested, ran_model, stderr, false)
+}
+
+fn model_rule_refused(
     mut outcome: StageOutcome,
     requested: &str,
     ran_model: Option<&str>,
     evidence: &str,
+    judge_error: bool,
 ) -> StageOutcome {
     if outcome.status != StageStatus::Failed || outcome.cli.plan_limit.is_some() {
         return outcome;
@@ -1381,6 +1404,8 @@ pub(crate) fn apply_model_rule_refused(
         || is_account_switch_refused(error)
         || is_skill_prompt_failed(error)
         || is_gateway_key_refused(error)
+        || is_output_lost(error)
+        || is_inner_sandbox_off(error)
         // The stage stopped before Claude Code started: no request was sent.
         || crate::orchestrator::launch::is_repo_hooks_on(error)
         || is_model_rule_refused(error);
@@ -1388,7 +1413,7 @@ pub(crate) fn apply_model_rule_refused(
         return outcome;
     }
     let model = ran_model.filter(|m| !m.trim().is_empty()).unwrap_or(requested);
-    let said = |f: fn(&str) -> bool| f(error) || f(evidence);
+    let said = |f: fn(&str) -> bool| (judge_error && f(error)) || f(evidence);
     let (line, marker) = if runs_opus_5_6(model) && said(retention_refused_text) {
         (OPUS_RETENTION_REFUSED_LINE, OPUS_RETENTION_REFUSED)
     } else if runs_sonnet_5_6(model) && said(thinking_refused_text) {
@@ -7333,7 +7358,7 @@ impl CliRunner {
                         stage_has_custom_base_url(),
                     );
                     let ran = out.cli.ran_model.clone();
-                    Ok(apply_model_rule_refused(out, &stage.agent_model, ran.as_deref(), &stderr_out))
+                    Ok(apply_model_rule_refused_by_stderr(out, &stage.agent_model, ran.as_deref(), &stderr_out))
                 }
             },
         }
@@ -8066,5 +8091,66 @@ mod model_rule_tests {
         let mut done = failed_stage(RETENTION);
         done.status = StageStatus::Done;
         assert_eq!(apply_model_rule_refused(done, "opus", None, RETENTION).status, StageStatus::Done);
+    }
+
+    #[test]
+    fn with_no_result_only_stderr_is_judged() {
+        // Empty stderr: the error is the stage's own stream, the agent's words (#2093).
+        for (tail, model) in [
+            ("Seeded 400 rows for the data-retention job", "opus"),
+            ("Status 400: I was thinking the button is disabled", "sonnet"),
+        ] {
+            let out = claude_no_result_stage(
+                &failure_detail("", tail),
+                model,
+                &std::collections::HashMap::new(),
+                false,
+                None,
+            );
+            let error = out.error.clone().unwrap();
+            let out = apply_model_rule_refused_by_stderr(out, model, None, "");
+            assert_eq!(out.error.as_deref(), Some(error.as_str()), "{model}");
+        }
+        // Stderr with the API's refusal still counts.
+        let no_result = || claude_no_result_stage("", "opus", &std::collections::HashMap::new(), false, None);
+        assert!(is_opus_retention_refused(
+            apply_model_rule_refused_by_stderr(no_result(), "opus", None, RETENTION).error.as_deref().unwrap()
+        ));
+        assert!(is_sonnet_thinking_refused(
+            apply_model_rule_refused_by_stderr(no_result(), "sonnet", None, THINKING).error.as_deref().unwrap()
+        ));
+    }
+
+    #[test]
+    fn the_words_count_only_on_one_line() {
+        let error = "API Error: 500 {\"type\":\"error\",\"error\":{\"type\":\"api_error\"}}";
+        let stderr = "wrote 400 lines\ndata retention check ok";
+        assert!(!retention_refused_text(stderr));
+        let out = apply_model_rule_refused(failed_stage(error), "opus", None, stderr);
+        assert_eq!(out.error.as_deref(), Some(error));
+        let stderr = "wrote 400 lines\nthinking: the toggle is disabled";
+        assert!(!thinking_refused_text(stderr));
+        let out = apply_model_rule_refused(failed_stage(error), "sonnet", None, stderr);
+        assert_eq!(out.error.as_deref(), Some(error));
+        // The fixtures, alone or among other stderr lines, are still each rule.
+        assert!(retention_refused_text(RETENTION));
+        assert!(thinking_refused_text(THINKING));
+        assert!(retention_refused_text(&format!("starting\n{RETENTION}\nexiting")));
+        assert!(thinking_refused_text(&format!("starting\n{THINKING}\nexiting")));
+    }
+
+    #[test]
+    fn lost_output_and_inner_sandbox_off_keep_their_cause() {
+        let lost = claude_no_result_stage("", "opus", &std::collections::HashMap::new(), true, Some("2.1.300"));
+        let lost_error = lost.error.clone().unwrap();
+        assert!(is_output_lost(&lost_error));
+        for (model, stderr) in [("opus", RETENTION), ("sonnet", THINKING)] {
+            let out = apply_model_rule_refused_by_stderr(lost.clone(), model, None, stderr);
+            assert_eq!(out.error.as_deref(), Some(lost_error.as_str()), "{model}");
+            let off = name_inner_sandbox_off(failed_stage(stderr), true);
+            let off_error = off.error.clone().unwrap();
+            assert!(is_inner_sandbox_off(&off_error));
+            assert_eq!(apply_model_rule_refused(off, model, None, stderr).error, Some(off_error), "{model}");
+        }
     }
 }
