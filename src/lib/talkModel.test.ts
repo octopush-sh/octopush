@@ -32,14 +32,15 @@ const CATALOG: ProviderConfig[] = [
 
 type Found = Partial<Record<ConnectionId, Partial<ConnectionCandidate>>>;
 
-/** A detection report: every connection absent but those in `found`. */
+/** A detection report: every connection absent but those in `found`. Ollama
+ *  was asked and didn't answer, as detection reads it when it isn't running. */
 function report(found: Found, active: ActiveConnection | null = null): Connections {
   const c = (id: ConnectionId): ConnectionCandidate => ({
     id,
     state: "absent",
     detail: null,
     source: null,
-    foundBy: null,
+    foundBy: id === "ollama" ? "GET http://localhost:11434/api/tags" : null,
     unattendedCapable: false,
     updateTo: null,
     timedOut: false,
@@ -144,9 +145,32 @@ describe("Talk's starting model (#2042)", () => {
     );
   });
 
-  it("an old conversation keeps its own model", () => {
+  it("an old conversation keeps its own model, while that can run", () => {
     const r = report({ "openai-key": { state: "ready" } }, key("openai-key"));
-    expect(start(r, { conversation: "claude-haiku-5-5", picked: "gpt-4o-mini" })).toBe("claude-haiku-5-5");
+    expect(start(r, { conversation: "gpt-6.2-astra", picked: "gpt-4o-mini" })).toBe("gpt-6.2-astra");
+    // Its Anthropic key is gone: the pick, else OpenAI's default, not the missing-key error.
+    expect(start(r, { conversation: "claude-haiku-5-5", picked: "gpt-4o-mini" })).toBe("gpt-4o-mini");
+    expect(start(r, { conversation: "claude-haiku-5-5" })).toBe("gpt-6.1-terra");
+  });
+
+  it("an Ollama detection couldn't read is not 'nothing connected'", () => {
+    // `/api/tags` timed out, or Ollama's URL isn't on this Mac so it is never asked.
+    for (const ollama of [
+      { timedOut: true, foundBy: "GET http://localhost:11434/api/tags" },
+      { foundBy: null },
+    ]) {
+      const r = report({ ollama });
+      expect(talkProviders(r, CATALOG).get("ollama")).toEqual(["llama3.3", "qwen2.5-coder", "deepseek-r1"]);
+      expect(start(r)).toBe("qwen2.5-coder");
+      expect(start(r, { picked: "llama3.3" })).toBe("llama3.3");
+      // A tagged model the person ran stays: what is pulled isn't known.
+      expect(start(r, { conversation: "qwen2.5-coder:14b" })).toBe("qwen2.5-coder:14b");
+      const chosen = { id: "ollama" as const, model: "llama3.3:70b", unattendedCapable: true };
+      expect(start(report({ ollama }, chosen))).toBe("llama3.3:70b");
+    }
+    // Off in the catalog: never asked, and nothing Talk can run on.
+    const off = CATALOG.map((p) => (p.name === "ollama" ? { ...p, enabled: false } : p));
+    expect(start(report({ ollama: { foundBy: null } }), { providers: off })).toBeNull();
   });
 
   it("the model picked last, when it can run; Auto stays Auto", () => {
@@ -160,6 +184,19 @@ describe("Talk's starting model (#2042)", () => {
     const providers = [...CATALOG, provider("lm-studio", ["qwen3-coder", "phi-5"], true)];
     const r = report({ compatible: { state: "ready", detail: "lm-studio" } }, { id: "compatible", model: "phi-5", unattendedCapable: true });
     expect(start(r, { providers })).toBe("phi-5");
+  });
+
+  it("two servers the person added: a pick on either can run", () => {
+    // Detection names only the first by name; the pick is on the second.
+    const providers = [...CATALOG, provider("lm-studio", ["qwen3-coder"], true), provider("zz-gateway", ["my-model"])];
+    const r = report({ compatible: { state: "ready", detail: "lm-studio" } });
+    expect(talkProviders(r, providers).get("zz-gateway")).toEqual(["my-model"]);
+    expect(start(r, { providers, picked: "my-model" })).toBe("my-model");
+    expect(start(r, { providers, conversation: "my-model" })).toBe("my-model");
+    // With no pick, the one detection named.
+    expect(start(r, { providers })).toBe("qwen3-coder");
+    // None of them runs (no key, none on this Mac): none counts.
+    expect(start(report({}), { providers, picked: "my-model" })).toBeNull();
   });
 
   it("each provider's default is one of its builtin models", () => {

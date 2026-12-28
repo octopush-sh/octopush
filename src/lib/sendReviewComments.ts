@@ -110,6 +110,15 @@ export async function sendReviewComments(workspaceId: string, workspacePath: str
       // taking the message (its own budget gate) or failed midway. The thread
       // says which; `send` has already read it again.
       sent = ended || (dispatched && inThread(workspaceId, message));
+      // Refused with nothing to run on (#2042): Talk's line says so, but the
+      // person is in Review.
+      if (!sent && !dispatched && useChatStore.getState().noTalkModel) {
+        pushToast({
+          level: "info",
+          title: "Comments not sent",
+          body: "Talk has nothing to run on. Connect a provider in Settings › Models. They are back in Review's tray.",
+        });
+      }
     }
   } finally {
     if (!sent) useReviewComments.getState().restore(workspaceId, comments);

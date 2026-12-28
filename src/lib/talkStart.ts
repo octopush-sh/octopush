@@ -39,7 +39,7 @@ export async function settleTalkModel(workspaceId: string, keepCurrent = false):
   const chat = useChatStore.getState();
   const picked = loadTalkPick();
   if (keepCurrent) {
-    const runnable = talkProviders(report, providers);
+    const runnable = talkProviders(report, providers, [chat.model, picked]);
     if (runnable.size > 0 && (chat.model === picked || canRunInTalk(chat.model, runnable))) {
       chat.startModel(chat.model);
       return;

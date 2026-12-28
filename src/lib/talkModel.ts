@@ -52,8 +52,14 @@ function candidate(report: Connections, id: ConnectionId): ConnectionCandidate |
 }
 
 /** The providers Talk can run on, each with the models it can run there, in
- *  the catalog's order. Empty: nothing Talk can use is connected. */
-export function talkProviders(report: Connections, providers: ProviderConfig[]): Map<string, string[]> {
+ *  the catalog's order. Empty: nothing Talk can use is connected. `chosen`:
+ *  models the person chose (the conversation's, their pick), which count on
+ *  an Ollama detection couldn't read when the catalog knows their base. */
+export function talkProviders(
+  report: Connections,
+  providers: ProviderConfig[],
+  chosen: readonly (string | null)[] = [],
+): Map<string, string[]> {
   const out = new Map<string, string[]>();
   const catalog = (name: string) => providers.find((p) => p.name === name && p.enabled)?.models ?? [];
   const add = (name: string, models: string[]) => {
@@ -63,13 +69,32 @@ export function talkProviders(report: Connections, providers: ProviderConfig[]):
     if (candidate(report, id as ConnectionId)?.state === "ready") add(name, catalog(name).map((m) => m.id));
   }
   const ollama = candidate(report, "ollama");
+  const ollamaIds = catalog("ollama").map((m) => m.id);
   if (ollama?.state === "detected" || ollama?.state === "ready") {
     // Only what Ollama has pulled, when it said; a model it lacks can't answer.
-    const ids = catalog("ollama").map((m) => m.id);
-    add("ollama", ollama.models ? pulledInCatalog(ollama.models, ids) : ids);
+    add("ollama", ollama.models ? pulledInCatalog(ollama.models, ollamaIds) : ollamaIds);
+  } else if (ollama && (ollama.timedOut || ollama.foundBy === null)) {
+    // Not read: `/api/tags` didn't answer in time, or Ollama is never asked
+    // (its URL isn't on this Mac). Talk runs it with no key, so it may well
+    // answer: every model the catalog lists counts, and a tagged one chosen.
+    const active = report.active?.id === "ollama" ? report.active.model : null;
+    const tagged = [active, ...chosen].filter(
+      (m): m is string => !!m && m.includes(":") && ollamaIds.includes(m.slice(0, m.indexOf(":"))),
+    );
+    add("ollama", [...new Set([...ollamaIds, ...tagged])]);
   }
+  // Detection names one server the person added (the chosen model's, else the
+  // first by name), but each enabled one with a key or on this Mac runs, and
+  // the report doesn't say which have a key: with one that runs, every
+  // enabled added server counts, the named one first.
   const compatible = candidate(report, "compatible");
-  if (compatible?.state === "ready" && compatible.detail) add(compatible.detail, catalog(compatible.detail).map((m) => m.id));
+  if (compatible?.state === "ready" && compatible.detail) {
+    const named = compatible.detail;
+    add(named, catalog(named).map((m) => m.id));
+    for (const p of providers) {
+      if (p.enabled && p.name !== named && !PROVIDER_ORDER.includes(p.name)) add(p.name, p.models.map((m) => m.id));
+    }
+  }
   return out;
 }
 
@@ -114,15 +139,14 @@ export interface TalkStart {
  * The model Talk starts on: the conversation's own, else the one the person
  * picked last, else Talk's default, each only when it can run; else the
  * default of a connected provider, the active connection's first. Null when
- * nothing Talk can run on is connected. A conversation that already has a
- * model keeps it; one the person runs on Auto stays on Auto.
+ * nothing Talk can run on is connected. A conversation keeps its model while
+ * that can run; one the person runs on Auto stays on Auto.
  */
 export function talkStartModel(s: TalkStart): string | null {
-  const runnable = talkProviders(s.report, s.providers);
+  const runnable = talkProviders(s.report, s.providers, [s.conversation, s.picked]);
   if (runnable.size === 0) return null;
   if (s.picked === AUTO_MODEL) return AUTO_MODEL;
-  if (s.conversation) return s.conversation;
-  for (const m of [s.picked, s.fallback]) if (m && canRunInTalk(m, runnable)) return m;
+  for (const m of [s.conversation, s.picked, s.fallback]) if (m && canRunInTalk(m, runnable)) return m;
   const active = s.report.active;
   const activeProvider = active
     ? active.id === "compatible"

@@ -100,11 +100,26 @@ describe("settleTalkModel (#2042)", () => {
     expect(useChatStore.getState().model).toBe("gpt-4o-mini");
   });
 
-  it("a conversation that ran on a model keeps it", async () => {
-    useChatStore.setState({ messagesByWs: { ws: [answer("claude-sonnet-5-5")] } });
-    expect(conversationModel(useChatStore.getState().getMessages("ws"))).toBe("claude-sonnet-5-5");
+  it("a conversation that ran on a model keeps it, while that can run", async () => {
+    useChatStore.setState({ messagesByWs: { ws: [answer("gpt-4o-mini")] } });
+    expect(conversationModel(useChatStore.getState().getMessages("ws"))).toBe("gpt-4o-mini");
     await settleTalkModel("ws");
-    expect(useChatStore.getState().model).toBe("claude-sonnet-5-5");
+    expect(useChatStore.getState().model).toBe("gpt-4o-mini");
+    // Its Anthropic key is gone, only OpenAI's is saved: not the Claude model.
+    useChatStore.setState({ model: "gpt-4o-mini", messagesByWs: { ws: [answer("claude-sonnet-5-5")] } });
+    await settleTalkModel("ws");
+    expect(useChatStore.getState()).toMatchObject({ model: "gpt-6.1-terra", noTalkModel: false });
+  });
+
+  it("an Ollama whose /api/tags timed out leaves Send on", async () => {
+    const ollamaCatalog: ProviderConfig = { ...PROVIDERS[0], name: "ollama", local: true, models: [{ ...PROVIDERS[0].models[0], id: "qwen2.5-coder" }] };
+    useProvidersStore.setState({ providers: [...PROVIDERS, ollamaCatalog] });
+    const r = report(false);
+    const asked = { ...r.providers[0].candidates[0], id: "ollama" as const, foundBy: "GET http://localhost:11434/api/tags", timedOut: true };
+    r.providers.push({ provider: "ollama", label: "Ollama", other: true, candidates: [asked] });
+    useConnectionStore.setState({ report: r });
+    await settleTalkModel("ws");
+    expect(useChatStore.getState()).toMatchObject({ model: "qwen2.5-coder", noTalkModel: false });
   });
 
   it("when only the connections change, keeps the person's pick on the chip", async () => {
