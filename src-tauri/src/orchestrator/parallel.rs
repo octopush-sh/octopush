@@ -312,9 +312,15 @@ pub fn same_files(db: &Db, run_id: &str) -> AppResult<Vec<SameFilesLine>> {
 pub(crate) struct Checked {
     /// A stage's id and what to say on it.
     pub notices: Vec<(String, String)>,
-    /// The files the stages report having changed, in lower case, when each
+    /// The files the stages report having changed, by [`file_key`], when each
     /// of them says them all.
     pub reported: Option<HashSet<String>>,
+}
+
+/// A file's name as a Mac's volume compares it (`name_fold::fold`): two
+/// names that differ only in case or in Unicode form are one file there.
+pub(crate) fn file_key(file: &str) -> String {
+    crate::name_fold::fold(file)
 }
 
 /// Compare the files that the stages of `batch`, just ended, report having
@@ -328,8 +334,7 @@ pub(crate) fn check_same_files(db: &Db, run_id: &str, batch: &[String]) -> AppRe
     let near = |a: &RunStageRow, b: &RunStageRow| (batch.contains(&a.id) || batch.contains(&b.id)) && (lists(a, b) || lists(b, a));
     let group: Vec<&RunStageRow> = stages.iter().filter(|s| stages.iter().any(|o| near(s, o))).collect();
     let mut out = Checked { reported: Some(HashSet::new()), ..Default::default() };
-    // Each file by its name in lower case (two names that differ only in it
-    // are one file on a Mac), as first written, with who changed it.
+    // Each file by its [`file_key`], as first written, with who changed it.
     let mut changed: BTreeMap<String, (String, Vec<usize>)> = BTreeMap::new();
     let (mut resumed, mut cut, mut idle) = (Vec::new(), Vec::new(), Vec::new());
     // A review's loop-back can go on with the session of an attempt that was
@@ -339,7 +344,11 @@ pub(crate) fn check_same_files(db: &Db, run_id: &str, batch: &[String]) -> AppRe
         let mut entries = evidence::current_attempt(&db.list_stage_log(&s.id)?);
         let done = since[i].as_deref().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
         let done = done.map_or(i64::MIN, |at| at.timestamp_millis());
-        if let Some(last) = entries.iter().rposition(|e| e["at"].as_i64().is_some_and(|at| at <= done)) {
+        // That attempt's entries are before the marker of a start that went
+        // on with its session: never past the last one, so a pass whose
+        // clock was set back since isn't taken for it.
+        let carried = entries.iter().rposition(|e| e["kind"] == "reset").unwrap_or(0);
+        if let Some(last) = entries[..carried].iter().rposition(|e| e["at"].as_i64().is_some_and(|at| at <= done)) {
             entries.drain(..=last);
         }
         resumed.push(entries.iter().any(|e| e["kind"] == "reset" && e["resumed"] == true));
@@ -350,17 +359,25 @@ pub(crate) fn check_same_files(db: &Db, run_id: &str, batch: &[String]) -> AppRe
             out.reported = None;
         }
         for file in files.unwrap_or_default().0.into_iter().collect::<BTreeSet<_>>() {
-            let key = file.to_lowercase();
+            let key = file_key(&file);
             if let Some(reported) = &mut out.reported {
                 reported.insert(key.clone());
             }
-            changed.entry(key).or_insert_with(|| (file, Vec::new())).1.push(i);
+            // A stage can name one file in two ways: it is named once.
+            let by = &mut changed.entry(key).or_insert_with(|| (file, Vec::new())).1;
+            if !by.contains(&i) {
+                by.push(i);
+            }
         }
     }
     // Both list each other, or the one that doesn't went on with the session
     // that ran beside the other. One that ended before the other was sent back
-    // ran beside an earlier attempt of it.
-    let beside = |i: usize, j: usize| lists(group[i], group[j]) && (group[i].finished_at.is_none() || group[i].finished_at >= since[j]);
+    // ran beside an earlier attempt of it; two of the batch just ended ran
+    // together, whatever the clock said in between.
+    let ended = |i: usize| batch.contains(&group[i].id);
+    let beside = |i: usize, j: usize| {
+        lists(group[i], group[j]) && ((ended(i) && ended(j)) || group[i].finished_at.is_none() || group[i].finished_at >= since[j])
+    };
     let together = |i: usize, j: usize| {
         let (ij, ji) = (beside(i, j), beside(j, i));
         i != j && (ij || ji) && (ij || resumed[i]) && (ji || resumed[j])
@@ -386,7 +403,7 @@ pub(crate) fn check_same_files(db: &Db, run_id: &str, batch: &[String]) -> AppRe
         let ids = |of: &[CoWriter]| of.iter().map(|s| s.stage_id.clone()).collect::<Vec<_>>();
         let said: Vec<&SameFiles> = unseen.iter().filter(|r| ids(&r.stages) == ids(&stages)).collect();
         let cut = files.len() > evidence::FILES_KEPT || who.iter().any(|i| cut[*i]);
-        files.retain(|f| !said.iter().any(|r| r.files.contains(f)));
+        files.retain(|f| !said.iter().any(|r| r.files.iter().any(|s| file_key(s) == file_key(f))));
         if said.iter().any(|r| r.cut) || (files.is_empty() && !cut) {
             continue;
         }

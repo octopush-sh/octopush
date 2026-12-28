@@ -2711,7 +2711,7 @@ impl Orchestrator {
         let rows = self.db.lock().list_run_stages(&run.id).unwrap_or_default();
         let Some(baseline) = rows.into_iter().find(|s| s.id == first.id).and_then(|s| s.baseline_commit) else { return };
         let mut others = git_baseline::changed_since(&ws, &baseline).unwrap_or_default();
-        others.retain(|f| !reported.contains(&f.to_lowercase()));
+        others.retain(|f| !reported.contains(&parallel::file_key(f)));
         if !others.is_empty() {
             for s in writers {
                 self.journal_notice(&run.id, &s.id, &parallel::unreported_line(&others));
