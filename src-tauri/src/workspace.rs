@@ -49,6 +49,11 @@ const STOPWORDS: &[&str] = &[
     "lets", "some", "new", "app", "apps", "application", "project", "program",
     "software", "tool", "thing", "something", "which", "can", "will", "should",
     "us",
+    "de", "del", "la", "las", "el", "los", "lo", "un", "una", "unos", "unas",
+    "para", "por", "que", "con", "en", "al", "y", "o", "mi", "mis", "tu", "tus",
+    "su", "sus", "se", "te", "como", "quiero", "necesito", "crear", "crea",
+    "hacer", "haz", "construir", "construye", "nueva", "nuevo", "aplicacion",
+    "proyecto", "programa", "herramienta", "algo",
 ];
 
 /// Cut a `-`-joined slug to at most `max` characters on a word boundary —
@@ -66,10 +71,36 @@ pub fn shorten_slug(slug: &str, max: usize) -> String {
     cut.trim_end_matches('-').to_string()
 }
 
-/// Lowercase, then ASCII letters and digits only, at most 24 — the
-/// frontend's `cleanToken`, in that order (`İstanbul` → `istanbul`).
+/// A Latin letter Unicode NFD doesn't split into a base letter and a mark,
+/// spelled the usual plain way — the frontend's `PLAIN_LETTERS`.
+fn plain_letter(c: char) -> Option<&'static str> {
+    Some(match c {
+        'ß' => "ss",
+        'ø' => "o",
+        'ł' => "l",
+        'æ' => "ae",
+        'œ' => "oe",
+        'đ' | 'ð' => "d",
+        'þ' => "th",
+        'ı' => "i",
+        _ => return None,
+    })
+}
+
+/// Lowercase, NFD with those letters spelled plain, then ASCII letters and
+/// digits only (the marks NFD split off go with the rest), at most 24 — the
+/// frontend's `cleanToken`, in that order (`İstanbul` → `istanbul`,
+/// `página` → `pagina`, `straße` → `strasse`).
 fn clean_token(t: &str) -> String {
-    t.to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).take(24).collect()
+    use unicode_normalization::UnicodeNormalization;
+    let mut out = String::new();
+    for c in t.to_lowercase().nfd() {
+        match plain_letter(c) {
+            Some(s) => out.push_str(s),
+            None => out.push(c),
+        }
+    }
+    out.chars().filter(|c| c.is_ascii_alphanumeric()).take(24).collect()
 }
 
 /// The first `n` significant words of a text (filler dropped), or its first
@@ -666,6 +697,20 @@ mod tests {
             assert!(out.len() <= BRANCH_NAME_MAX.max(key.map_or(0, str::len)), "{out}");
             assert!(!out.ends_with('-'));
         }
+    }
+
+    #[test]
+    fn clean_token_keeps_an_accented_letter_as_its_plain_one() {
+        assert_eq!(clean_token("página"), "pagina");
+        assert_eq!(clean_token("Diseño"), "diseno");
+        assert_eq!(clean_token("über"), "uber");
+        assert_eq!(clean_token("Straße"), "strasse");
+        assert_eq!(clean_token("Ørsted"), "orsted");
+        assert_eq!(clean_token("Łódź"), "lodz");
+        assert_eq!(clean_token("Æsir"), "aesir");
+        assert_eq!(clean_token("東京"), "");
+        assert_eq!(pick_words("Quiero una aplicación para la lista de compras con mi familia", 4), ["lista", "compras", "familia"]);
+        assert_eq!(pick_words("Build me an iOS app to track my daily tasks", 4), ["ios", "track", "daily", "tasks"]);
     }
 
     #[test]
