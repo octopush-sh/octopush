@@ -2828,6 +2828,7 @@ function App() {
                       active={activeMode === "talk"}
                       onOpenSettings={() => setSettingsTab("general")}
                       onOpenBudgets={openBudgetsSettings}
+                      onOpenModels={() => setSettingsTab("models")}
                       onOpenInEditor={(p) => navigateToFile(p, "editor")}
                       onRunInTerminal={handleRunInTerminal}
                     />

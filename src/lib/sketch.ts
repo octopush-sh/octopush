@@ -2,6 +2,7 @@
 // idea (`App.handleGenesis`), and its Talk opens with the words that made it.
 import { talkDeletedIn, useChatStore } from "../stores/chatStore";
 import { ipc } from "./ipc";
+import { settleTalkModel } from "./talkStart";
 import type { Workspace } from "./types";
 
 /** The workspaces whose first message this session sent, or gave back. */
@@ -16,10 +17,13 @@ async function hasMessages(workspaceId: string): Promise<boolean> {
 }
 
 /** Send a new sketch's first message. When it fails before the words are
- *  stored (a budget cap, a model with no key, no conversation to send them
- *  to), they wait in the composer beside what went wrong. */
+ *  stored (a budget cap, nothing Talk can run on, a model with no key, no
+ *  conversation to send them to), they wait in the composer beside what went
+ *  wrong. */
 export async function beginSketchTalk(workspaceId: string, folder: string, words: string): Promise<void> {
   answered.add(workspaceId);
+  // On a model the person can run (#2042); with none, the words wait.
+  await settleTalkModel(workspaceId);
   const chat = useChatStore.getState();
   if (await chat.send(workspaceId, folder, words)) return;
   if (!(await hasMessages(workspaceId).catch(() => false))) chat.seedComposer(workspaceId, words);

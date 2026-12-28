@@ -1,0 +1,146 @@
+import { describe, expect, it } from "vitest";
+import routerRs from "../../src-tauri/src/provider_router.rs?raw";
+import type { ActiveConnection, ConnectionCandidate, ConnectionId, Connections } from "./ipc";
+import type { ModelInfo, ProviderConfig } from "./types";
+import { HELPER_MODEL_FALLBACK, PROVIDER_DEFAULT_MODEL } from "./helperModelIds";
+import { connectHint, talkProviders, talkStartModel, type TalkStart } from "./talkModel";
+
+function model(id: string, supportsTools = true): ModelInfo {
+  return {
+    id,
+    displayName: id,
+    inputCostPerM: 1,
+    outputCostPerM: 1,
+    cacheReadCostPerM: 0,
+    cacheCreationCostPerM: 0,
+    maxContext: 200_000,
+    supportsVision: false,
+    supportsTools,
+  };
+}
+
+function provider(name: string, ids: string[], local = false): ProviderConfig {
+  return { name, apiBase: "", apiKeyEnv: "", models: ids.map((id) => model(id)), enabled: true, protocol: "openai-compatible", local };
+}
+
+const CATALOG: ProviderConfig[] = [
+  provider("anthropic", ["claude-fable-5-2", "claude-sonnet-5-5", "claude-haiku-5-5"]),
+  provider("openai", ["gpt-6.2-astra", "gpt-6.1-terra", "gpt-4o-mini"]),
+  provider("deepseek", ["deepseek-chat", "deepseek-reasoner"]),
+  provider("ollama", ["llama3.3", "qwen2.5-coder", "deepseek-r1"], true),
+];
+
+type Found = Partial<Record<ConnectionId, Partial<ConnectionCandidate>>>;
+
+/** A detection report: every connection absent but those in `found`. */
+function report(found: Found, active: ActiveConnection | null = null): Connections {
+  const c = (id: ConnectionId): ConnectionCandidate => ({
+    id,
+    state: "absent",
+    detail: null,
+    source: null,
+    foundBy: null,
+    unattendedCapable: false,
+    updateTo: null,
+    timedOut: false,
+    models: null,
+    ...found[id],
+  });
+  return {
+    providers: [
+      { provider: "claude", label: "Claude", other: false, candidates: [c("claude-code"), c("anthropic-key")] },
+      { provider: "openai", label: "OpenAI", other: false, candidates: [c("codex"), c("openai-key")] },
+      { provider: "ollama", label: "Ollama", other: true, candidates: [c("ollama")] },
+      { provider: "deepseek", label: "DeepSeek", other: true, candidates: [c("deepseek-key")] },
+      { provider: "compatible", label: "OpenAI-compatible", other: true, candidates: [c("compatible")] },
+    ],
+    active,
+    git: "found",
+  };
+}
+
+const key = (id: ConnectionId): ActiveConnection => ({ id, model: null, unattendedCapable: true });
+
+function start(r: Connections, over: Partial<TalkStart> = {}): string | null {
+  return talkStartModel({
+    conversation: null,
+    picked: null,
+    fallback: HELPER_MODEL_FALLBACK.review,
+    report: r,
+    providers: CATALOG,
+    ...over,
+  });
+}
+
+describe("Talk's starting model (#2042)", () => {
+  it("only OpenAI: OpenAI's default, never the Claude default", () => {
+    expect(start(report({ "openai-key": { state: "ready" } }, key("openai-key")))).toBe("gpt-6.1-terra");
+  });
+
+  it("only DeepSeek: DeepSeek's default", () => {
+    expect(start(report({ "deepseek-key": { state: "ready" } }, key("deepseek-key")))).toBe("deepseek-chat");
+  });
+
+  it("only Ollama: a model it has pulled, the one chosen for the connection first", () => {
+    const ollama = { state: "detected" as const, models: ["llama3.3", "deepseek-r1"] };
+    // qwen2.5-coder, the table's, isn't pulled: the first pulled one in the catalog.
+    expect(start(report({ ollama }))).toBe("llama3.3");
+    expect(start(report({ ollama }, { id: "ollama", model: "deepseek-r1", unattendedCapable: true }))).toBe("deepseek-r1");
+    expect(start(report({ ollama: { ...ollama, models: ["qwen2.5-coder", "llama3.3"] } }))).toBe("qwen2.5-coder");
+  });
+
+  it("a Claude plan and no key: nothing Talk can run on", () => {
+    const r = report({ "claude-code": { state: "detected" } }, { id: "claude-code", model: null, unattendedCapable: false });
+    expect(talkProviders(r, CATALOG).size).toBe(0);
+    expect(start(r)).toBeNull();
+    expect(connectHint(r)).toContain("your Claude Code sign-in can't run it");
+    // A key in the environment, not yet copied in, isn't one Talk can use.
+    expect(start(report({ "anthropic-key": { state: "detected" } }))).toBeNull();
+  });
+
+  it("two providers, with the default's connected: the default", () => {
+    const r = report({ "openai-key": { state: "ready" }, "anthropic-key": { state: "ready" } }, key("openai-key"));
+    expect(start(r)).toBe("claude-sonnet-5-5");
+  });
+
+  it("two providers, neither the default's: the active connection's", () => {
+    const found: Found = { "openai-key": { state: "ready" }, "deepseek-key": { state: "ready" } };
+    expect(start(report(found, key("deepseek-key")))).toBe("deepseek-chat");
+    expect(start(report(found))).toBe("gpt-6.1-terra");
+  });
+
+  it("nothing connected: null, and the hint says what to connect", () => {
+    expect(start(report({}))).toBeNull();
+    expect(start(report({}), { picked: "gpt-4o-mini", conversation: "claude-sonnet-5-5" })).toBeNull();
+    expect(connectHint(report({}))).toBe(
+      "Nothing Talk can run on is connected. Add an Anthropic, OpenAI or DeepSeek key, or run a model in Ollama.",
+    );
+  });
+
+  it("an old conversation keeps its own model", () => {
+    const r = report({ "openai-key": { state: "ready" } }, key("openai-key"));
+    expect(start(r, { conversation: "claude-haiku-5-5", picked: "gpt-4o-mini" })).toBe("claude-haiku-5-5");
+  });
+
+  it("the model picked last, when it can run; Auto stays Auto", () => {
+    const r = report({ "openai-key": { state: "ready" }, "anthropic-key": { state: "ready" } });
+    expect(start(r, { picked: "gpt-4o-mini" })).toBe("gpt-4o-mini");
+    expect(start(report({ "openai-key": { state: "ready" } }), { picked: "claude-haiku-5-5" })).toBe("gpt-6.1-terra");
+    expect(start(r, { picked: "auto", conversation: "claude-fable-5-2" })).toBe("auto");
+  });
+
+  it("a server the person added: the model chosen for it", () => {
+    const providers = [...CATALOG, provider("lm-studio", ["qwen3-coder", "phi-5"], true)];
+    const r = report({ compatible: { state: "ready", detail: "lm-studio" } }, { id: "compatible", model: "phi-5", unattendedCapable: true });
+    expect(start(r, { providers })).toBe("phi-5");
+  });
+
+  it("each provider's default is one of its builtin models", () => {
+    const builtins = routerRs.slice(routerRs.indexOf("fn builtin_providers()"));
+    for (const [name, id] of Object.entries(PROVIDER_DEFAULT_MODEL)) {
+      // The provider's entry: from its name to the next entry or the fn's end.
+      const block = builtins.split(`name: "${name}".into(),`)[1]?.split(/map\.insert\(|\n\}\n/)[0] ?? "";
+      expect(block, `${name} → ${id}`).toContain(`id: "${id}".into()`);
+    }
+  });
+});

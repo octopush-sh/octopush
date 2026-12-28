@@ -52,7 +52,7 @@ import { FadeSwap } from "../primitives/FadeSwap";
 import { SecretGuardDialog } from "../SecretGuardDialog";
 import { Reveal } from "../primitives/Reveal";
 import { BudgetCapLine } from "./BudgetCapLine";
-import { Bot, CircleHelp, Maximize2, Paperclip, Square, TerminalSquare, WifiOff, X } from "lucide-react";
+import { Bot, CircleHelp, Maximize2, Paperclip, Plug, Square, TerminalSquare, WifiOff, X } from "lucide-react";
 import { draftCarriesBrief, useHandoffStore, type HeldHandoff } from "../../stores/handoffStore";
 import { handoffProvenance } from "../../lib/handoffs";
 import { Button, IconAction } from "../controls/Button";
@@ -74,12 +74,17 @@ import { composerWindowKey, useComposerPrefs } from "../../stores/composerPrefsS
 import { useCanvasBox } from "../../hooks/useCanvasBox";
 import { DraftSheet, type DraftCaret } from "./DraftSheet";
 import { scrollCaretIntoView } from "../../lib/caretScroll";
+import { useConnectionStore } from "../../stores/connectionStore";
+import { connectHint } from "../../lib/talkModel";
+import { conversationModel, settleTalkModel } from "../../lib/talkStart";
 
 interface Props {
   workspaceId: string;
   workspacePath: string;
   /** Open Settings › Budgets (the budget line's "Raise the cap"). */
   onOpenBudgets?: () => void;
+  /** Open Settings › Models (the connect line's "Connect a provider"). */
+  onOpenModels?: () => void;
 }
 
 const NO_SYMBOLS: SymbolRow[] = [];
@@ -99,12 +104,14 @@ const NO_SYMBOLS: SymbolRow[] = [];
  * read and edit; a seeded brief opens readable, at its start. Tests in
  * Composer.room.test.tsx.
  */
-export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
+export function Composer({ workspaceId, workspacePath, onOpenBudgets, onOpenModels }: Props) {
   const streaming = useChatStore((s) => s.getStreaming(workspaceId));
   const error = useChatStore((s) => s.getError(workspaceId));
   const messages = useChatStore((s) => s.getMessages(workspaceId));
   const model = useChatStore((s) => s.model);
   const setModel = useChatStore((s) => s.setModel);
+  const noTalkModel = useChatStore((s) => s.noTalkModel);
+  const connections = useConnectionStore((s) => s.report);
   const send = useChatStore((s) => s.send);
   const runShell = useChatStore((s) => s.runShell);
   const shellSecret = useChatStore((s) => s.shellSecretByWs[workspaceId] ?? null);
@@ -126,6 +133,18 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
   const projectId = useWorkspaceStore((s) => findWorkspaceProjectId(s, workspaceId));
   const threadId = useChatStore((s) => s.getActiveThread(workspaceId));
   const cycleMode = usePermissionModeStore((s) => s.cycle);
+
+  // Talk's model is one the person can run (#2042): settled when the shown
+  // conversation (or the model it last ran on) changes; when only the
+  // connections or the catalog change, the chip keeps a model that still runs.
+  const modelCatalog = useProvidersStore((s) => s.providers);
+  const conversationKey = `${workspaceId}:${threadId ?? ""}:${conversationModel(messages) ?? ""}`;
+  const settledKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    const keep = settledKeyRef.current === conversationKey;
+    settledKeyRef.current = conversationKey;
+    void settleTalkModel(workspaceId, keep);
+  }, [workspaceId, conversationKey, connections, modelCatalog]);
 
   const [input, setInputState] = useState("");
   // The draft holds a brief an outside agent handed over (#1686): one line
@@ -825,7 +844,6 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
   }, [draftInsert, workspaceId]);
 
   // ── Inline cost preview ─────────────────────────────────────────────
-  const modelCatalog = useProvidersStore((s) => s.providers);
   const refreshCatalog = useProvidersStore((s) => s.refresh);
   useEffect(() => {
     void refreshCatalog();
@@ -935,6 +953,9 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
       useChatStore.getState().getAttachments(workspaceId).length > 0;
     if ((!trimmed && !hasAttachments) || streaming || expandingRef.current) return false;
     const shellCmd = parseShellCommand(trimmed);
+    // Nothing to run a turn on (#2042): the draft stays and the line above
+    // the card says what to connect. A shell command needs no model.
+    if (shellCmd === null && useChatStore.getState().noTalkModel) return false;
     // A draft carrying an agent's brief (#1686) never runs as shell: the
     // person's own `$ …` before it would carry the brief's lines into the
     // script. Nothing is sent; the draft and its hand-off stay, and the note
@@ -1216,6 +1237,7 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
     !streaming &&
     !expanding &&
     (input.trim().length > 0 || attachments.length > 0) &&
+    (!noTalkModel || parseShellCommand(input.trim()) !== null) &&
     (!capBlocks || overrideActive);
 
   /** "Send this turn anyway": the next turn skips the cap; a draft waiting
@@ -1291,6 +1313,27 @@ export function Composer({ workspaceId, workspacePath, onOpenBudgets }: Props) {
           <WifiOff size={14} aria-hidden className="shrink-0 text-octo-warning" />
           You're offline. Cloud models can't answer; a local model still can.
         </p>
+      </Reveal>
+      {/* Nothing Talk can run on (#2042): what to connect, instead of a
+          turn that fails on a missing key. */}
+      <Reveal open={noTalkModel}>
+        <div
+          role="status"
+          data-tour="talk-connect"
+          className="flex flex-wrap items-center gap-x-3 gap-y-1 px-1 pb-2 text-[12.5px] text-octo-sage"
+        >
+          <span className="flex min-w-0 items-center gap-2">
+            <Plug size={14} aria-hidden className="shrink-0 text-octo-mute" />
+            {connectHint(connections)}
+          </span>
+          {onOpenModels && (
+            <span className="ml-auto flex items-center">
+              <Button variant="quiet" tour={tourId("talk-connect-open")} onClick={onOpenModels}>
+                Connect a provider
+              </Button>
+            </span>
+          )}
+        </div>
       </Reveal>
       {/* A reached budget cap: one quiet line above the box, not an alarm
           in the canvas. */}

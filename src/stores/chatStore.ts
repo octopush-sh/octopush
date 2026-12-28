@@ -13,6 +13,7 @@ import { notifyApprovalWaiting } from "../lib/approvalNotifications";
 import { deriveChatTitle } from "../lib/chatTitle";
 import { isAutoTitle, requestChatTitle, type TitleFailure } from "../lib/chatTitleGen";
 import { helperModelNow } from "../lib/helperModels";
+import { loadTalkPick, saveTalkPick } from "../lib/talkModel";
 import { secretRefusal, type SecretRefusal } from "../lib/secretGuard";
 import { parseSentContext, typedText, type SentContextBlock } from "../lib/sentContext";
 
@@ -688,6 +689,9 @@ interface ChatState {
 
   /** Global model preference. Applies to whichever workspace the user types in. */
   model: string;
+  /** Nothing Talk can run on is connected (#2042): the composer says what to
+   *  connect, and a turn isn't tried. */
+  noTalkModel: boolean;
   /** Global generation-effort preference (the turn's reasoning effort and
    *  output-token budget). */
   effort: Effort;
@@ -824,7 +828,11 @@ interface ChatState {
   showPendingApproval: (workspaceId: string) => void;
   /** Resolve a dangerous-command approval card (removes it + tells the backend). */
   respondApproval: (workspaceId: string, callId: string, decision: ApprovalAnswer) => void;
+  /** The person's pick: Talk runs on it, and starts on it next time. */
   setModel: (model: string) => void;
+  /** Talk's starting model, as `lib/talkStart.ts` settled it; null: nothing
+   *  Talk can run on is connected (the model stays as it was). */
+  startModel: (model: string | null) => void;
   setEffort: (effort: Effort) => void;
   setSkillNames: (workspaceId: string, names: string[]) => void;
   addAttachment: (workspaceId: string, attachment: Attachment) => void;
@@ -1632,7 +1640,8 @@ export const useChatStore = create<ChatState>((set, get) => {
     composerBriefByWs: {},
     turnNoticeByThread: {},
     toolDraftByThread: {},
-    model: helperModelNow("review"),
+    model: loadTalkPick() ?? helperModelNow("review"),
+    noTalkModel: false,
     effort: "standard",
 
     getMessages: (workspaceId) => get().messagesByWs[workspaceId] ?? EMPTY_MESSAGES,
@@ -1709,6 +1718,12 @@ export const useChatStore = create<ChatState>((set, get) => {
     },
 
     send: async (workspaceId, workspacePath, content, systemPrompt, sendOpts) => {
+      // Nothing to run on (#2042): the composer says what to connect; the
+      // words stay with the caller instead of failing on a missing key.
+      if (get().noTalkModel) {
+        sendOpts?.onRefused?.();
+        return false;
+      }
       // ── Budget hard-stop (client fast-path; the backend gate is authoritative) ──
       const gate = budgetGate(workspaceId);
       if (gate.cap) {
@@ -2114,7 +2129,11 @@ export const useChatStore = create<ChatState>((set, get) => {
       }
     },
 
-    setModel: (model) => set({ model }),
+    setModel: (model) => {
+      saveTalkPick(model);
+      set({ model });
+    },
+    startModel: (model) => set(model === null ? { noTalkModel: true } : { model, noTalkModel: false }),
     setEffort: (effort) => set({ effort }),
     setSkillNames: (workspaceId, names) =>
       set((s) => ({ skillNamesByWs: { ...s.skillNamesByWs, [workspaceId]: names } })),

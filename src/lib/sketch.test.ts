@@ -1,11 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { ipc, chat, deleted } = vi.hoisted(() => ({
+const { ipc, chat, deleted, settle } = vi.hoisted(() => ({
   ipc: { listChatThreads: vi.fn(), listChatMessages: vi.fn() },
   chat: { send: vi.fn(), seedComposer: vi.fn() },
   deleted: new Set<string>(),
+  settle: vi.fn(),
 }));
 vi.mock("./ipc", () => ({ ipc }));
+vi.mock("./talkStart", () => ({ settleTalkModel: settle }));
 vi.mock("../stores/chatStore", () => ({ useChatStore: { getState: () => chat }, talkDeletedIn: (id: string) => deleted.has(id) }));
 
 const { beginSketchTalk, offerUnsentWords } = await import("./sketch");
@@ -22,6 +24,15 @@ describe("beginSketchTalk (#1950)", () => {
     await beginSketchTalk("w1", "/Users/sample-person/Octopush/habit-tracker", "a habit tracker");
     expect(chat.send.mock.calls).toEqual([["w1", "/Users/sample-person/Octopush/habit-tracker", "a habit tracker"]]);
     expect(chat.seedComposer).not.toHaveBeenCalled();
+  });
+
+  it("settles Talk's model on what is connected before it sends (#2042)", async () => {
+    const order: string[] = [];
+    settle.mockImplementation(async () => void order.push("settle"));
+    chat.send.mockImplementation(async () => (order.push("send"), true));
+    await beginSketchTalk("w10", "/p", "an idea");
+    expect(settle).toHaveBeenCalledWith("w10");
+    expect(order).toEqual(["settle", "send"]);
   });
 
   it("gives the words back when the turn failed with nothing stored, and only then", async () => {
