@@ -230,7 +230,7 @@ should_release() {
 bounded_check() {
   local reason rc limit=$((MAIN_CI_WAIT + CHECK_GRACE))
   local cut=()
-  if (( MAIN_CI_WAIT > 0 )); then cut=(timeout --kill-after=10 "$limit"); fi
+  if (( MAIN_CI_WAIT > 0 )); then cut=(timeout --signal=KILL "$limit"); fi
   reason="$(${cut[@]+"${cut[@]}"} bash "$ROOT/scripts/routines/release-beta.sh" look)" && rc=0 || rc=$?
   if [[ "$rc" == 124 || "$rc" == 137 ]]; then reason="git or GitHub didn't answer, and the check was cut after $((limit / 60)) min"; rc=2; fi
   if [[ -z "$reason" ]]; then echo "release-beta: the check ended (exit $rc) without a reason" >&2; return 2; fi
