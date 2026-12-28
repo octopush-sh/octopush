@@ -2793,6 +2793,11 @@ export const ipc = {
   /** The hooks, MCP servers and skill shell commands the repo's own Claude Code config runs in this workspace, or null. Read-only. */
   repoHooksNotice: (workspacePath: string, workspaceId: string) =>
     invoke<RepoHooksNotice | null>("repo_hooks_notice", { workspacePath, workspaceId }),
+  /** Beside a stage that halted on repo hooks its run began with off (#2083):
+   *  the same, marked off with what the run still keeps off, as the stage
+   *  checks it; null when the config can't be read in full. Read-only. */
+  repoHooksHaltNotice: (runId: string, workspacePath: string) =>
+    invoke<RepoHooksNotice | null>("repo_hooks_halt_notice", { runId, workspacePath }),
   /** "Run with these" (#1596): approve what this version of the project's repo hooks runs (`repoHooksApproves`). */
   acknowledgeRepoHooks: (projectId: string, hash: string) =>
     invoke<void>("acknowledge_repo_hooks", { projectId, hash }),
