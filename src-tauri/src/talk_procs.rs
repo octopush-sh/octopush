@@ -2372,9 +2372,10 @@ pub(crate) mod e2e {
         procs.close_thread("t-o");
     }
 
-    /// In a mission that ships nothing a background command starts behind
-    /// the process barrier (#1275): the shims first on its PATH, no token,
-    /// and a push refused by the git shim.
+    /// Under a posture that ships nothing a background command starts behind
+    /// the process barrier (#1275): the shims first on its PATH and no token.
+    /// It is still a person's shell, started by the PTY daemon, so a push
+    /// from it reaches git (#2155). No mission puts one there.
     #[test]
     #[serial]
     fn a_ship_nothing_background_command_starts_behind_the_barrier() {
@@ -2392,7 +2393,7 @@ pub(crate) mod e2e {
         let out = read_until(&procs, "t-s", "proc-1", None, "push=");
         let barrier = crate::ship_barrier::Barrier::for_workspace(std::path::Path::new(&cwd)).unwrap();
         assert!(out.contains(&format!("first={} token=none", barrier.bin().display())), "{out}");
-        assert!(out.contains("Octopush refused `git`") && out.contains("push=1"), "{out}");
+        assert!(out.contains("not a git repository") && !out.contains("Octopush refused"), "{out}");
         procs.stop("t-s", "proc-1").unwrap();
         procs.close_thread("t-s");
     }

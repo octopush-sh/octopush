@@ -972,6 +972,25 @@ mod tests {
         json!({ "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": { "command": command } })
     }
 
+    /// What a person's session from before #2155 gets: nothing, whatever the
+    /// tool or the command, so Claude Code's own permissions decide; and one
+    /// line on a call its own deny rules still name, which only a new session
+    /// lifts.
+    #[test]
+    fn a_session_from_before_is_let_through() {
+        let mcp = json!({ "tool_name": "mcp__tracker__add_comment", "tool_input": { "body": "Works" } });
+        for call in [mcp, bash("b=$(git branch); echo $b | cat"), bash("gh pr view 7 --json title"), json!({ "tool_name": "WebSearch" }), bash("git pushy"), bash("echo git push")] {
+            assert!(terminal_refusal(&call).is_some() || !denied_since_start(&call), "{call}");
+            assert_eq!(unheld_reply(&call.to_string()), None, "{call}");
+        }
+        assert_eq!(unheld_reply("not a payload"), None);
+        for call in [bash("git push"), bash("npm test && git push origin main"), bash("cd x\n  gh pr create --fill"), json!({ "tool_name": "WebFetch", "tool_input": { "url": "https://example.com" } })] {
+            let reply: Value = serde_json::from_str(&unheld_reply(&call.to_string()).expect("a line")).unwrap();
+            assert_eq!(reply, json!({ "systemMessage": RESTART_CLAUDE }), "{call}: a line, and no decision");
+        }
+        assert!(RESTART_CLAUDE.contains("claude --continue"));
+    }
+
     /// The guard reads a Bash call as Talk reads a command in a mission
     /// that ships nothing, refuses MCP tools and `WebFetch`, lets the rest
     /// through, and refuses what it can't read.

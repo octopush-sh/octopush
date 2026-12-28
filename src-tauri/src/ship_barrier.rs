@@ -1568,11 +1568,12 @@ impl Barrier {
 
     /// Put `command` behind the barrier: [`Self::env`] over `path` (the
     /// PATH it would get) after the app's own `GIT_CONFIG_*` entries, and
-    /// [`SCRUBBED`] removed ([`scrubbed_names`]). Never a terminal's mark
-    /// ([`BIN_ENV`]), which an app started from one would pass on.
+    /// [`SCRUBBED`] removed ([`scrubbed_names`]). It carries a run's mark
+    /// ([`RUN_ENV`]) and never a terminal's ([`BIN_ENV`]), which an app
+    /// started from one would pass on.
     pub fn apply(&self, command: &mut std::process::Command, path: &str) {
         let count = std::env::var("GIT_CONFIG_COUNT").ok();
-        command.envs(self.env(path, count.as_deref())).env_remove(BIN_ENV);
+        command.envs(self.env(path, count.as_deref())).env(RUN_ENV, "1").env_remove(BIN_ENV);
         for name in scrubbed_names() {
             command.env_remove(name);
         }
@@ -1597,7 +1598,7 @@ impl Barrier {
     /// [`Self::apply`] for a CLI stage's process, whose `GIT_CONFIG_*`
     /// entries may come from the login shell (`count`).
     pub fn apply_tokio(&self, command: &mut tokio::process::Command, path: &str, count: Option<&str>) {
-        command.envs(self.env(path, count)).env_remove(BIN_ENV);
+        command.envs(self.env(path, count)).env(RUN_ENV, "1").env_remove(BIN_ENV);
         for name in scrubbed_names() {
             command.env_remove(name);
         }
@@ -2729,6 +2730,10 @@ const USER_ZDOTDIR: &str = "OCTOPUSH_USER_ZDOTDIR";
 /// The variables the zsh startup files read the shims and the refuser from.
 pub(crate) const BIN_ENV: &str = "OCTOPUSH_SHIP_NOTHING_BIN";
 const ASKPASS_ENV: &str = "OCTOPUSH_SHIP_NOTHING_ASKPASS";
+/// The mark of a run's stage: every process it starts behind the barrier
+/// carries it ([`Barrier::apply`], [`Barrier::apply_tokio`], the first-build
+/// boundary), so its calls are held whatever is above it ([`by_a_person`]).
+pub(crate) const RUN_ENV: &str = "OCTOPUSH_SHIP_NOTHING_RUN";
 /// The variable the zsh startup files read the package script shell from.
 const SCRIPT_SHELL_KEPT_ENV: &str = "OCTOPUSH_SHIP_NOTHING_SCRIPT_SHELL";
 /// The variable the zsh startup files read `GIT_SSH_COMMAND` from.
@@ -3453,10 +3458,11 @@ pub fn shim_main(args: Vec<std::ffi::OsString>) -> i32 {
 // A person's shells outlive the app: the PTY daemon keeps them, with the
 // environment they started with. One opened behind the barrier still finds
 // the shims, and a Claude Code session started in one still runs the guard's
-// hook. Both land in this program, which tells them from a run's stage by who
-// started them: every shell and background command of a person's is started
-// by the PTY daemon, and every process of a stage by the app or by a run's
-// worker.
+// hook. Both land in this program, which tells them from a run's stage: a
+// stage's processes carry its mark ([`RUN_ENV`]), and, for a run whose worker
+// is from before the mark, are started by the app or by the worker, where
+// every shell and background command of a person's is started by the PTY
+// daemon.
 
 /// The process names of the PTY daemon, of a run's worker (as much of each as
 /// the OS keeps of a name) and of the app.
@@ -3468,10 +3474,11 @@ const APP_NAME: &str = "octopush";
 const ANCESTORS_MAX: usize = 128;
 
 /// Whether this process answers a call from a shell a person opened, and not
-/// one of a run's stage ([`started_by_a_person`]).
+/// one of a run's stage: never one that carries a run's mark ([`RUN_ENV`]),
+/// and else by who started it ([`started_by_a_person`]).
 pub(crate) fn by_a_person() -> bool {
-    let marked = std::env::var_os(BIN_ENV).is_some_and(|bin| !bin.is_empty());
-    started_by_a_person(std::process::id(), marked, &parent_of)
+    let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    !set(RUN_ENV) && started_by_a_person(std::process::id(), set(BIN_ENV), &parent_of)
 }
 
 /// Whether process `pid` comes from a shell a person opened: of Octopush's
@@ -5062,6 +5069,237 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
         assert!(!Ledger::holds(ours, Some(NO_PID)), "an ended shell loses its trust");
         assert!(!Ledger::holds(ours, None), "an ended shell loses its trust");
         assert!(!Ledger::holds(ours, Some(elsewhere)));
+    }
+
+    /// Who started a call is the nearest of Octopush's programs above it
+    /// (#2155): the PTY daemon, a person's shell; the app or a run's worker, a
+    /// stage, wherever the app itself was started. With none of them, only a
+    /// terminal's mark says it is a person's; what the OS doesn't show isn't.
+    #[test]
+    fn who_started_a_call_is_the_nearest_octopush_program_above_it() {
+        // Each chain from the call up to the first process, as the kernel
+        // names them: at most 15 characters.
+        let person = |chain: &[&str], marked: bool| {
+            let parent = |pid: u32| {
+                let i = usize::try_from(pid).unwrap().checked_sub(100)?;
+                let above = if i + 1 == chain.len() { 1 } else { pid + 1 };
+                chain.get(i).filter(|name| !name.is_empty()).map(|name| (above, name.to_string()))
+            };
+            started_by_a_person(100, marked, &parent)
+        };
+        let daemon = &"octopush-pty-server"[..15];
+        let worker = &"octopush-run-worker"[..15];
+        for marked in [false, true] {
+            assert!(person(&["octopush-mcp", "zsh", daemon], marked), "a terminal, or Talk's shell");
+            assert!(person(&["octopush-mcp", "sh", "claude", "zsh", daemon, "octopush"], marked), "Claude Code in a terminal");
+            assert!(!person(&["octopush-mcp", "bash", "octopush"], marked), "an API stage");
+            assert!(!person(&["octopush-mcp", "sh", "claude", "sandbox-exec", worker], marked), "a Claude Code stage of a detached run");
+            assert!(!person(&["octopush-mcp", "claude", "octopush", "node", "zsh", daemon], marked), "a stage of an app started from a terminal");
+            assert!(!person(&["octopush-mcp", "zsh", "", daemon], marked), "a process the OS doesn't show");
+            assert_eq!(person(&["octopush-mcp", "zsh", "tmux"], marked), marked, "a multiplexer: the terminal's mark says it");
+            assert!(!person(&["bash"; ANCESTORS_MAX + 1], marked), "a tree with no end");
+        }
+        // The names are the programs' own, and the kernel answers for them.
+        assert!("octopush-pty-server".starts_with(DAEMON_NAME) && "octopush-run-worker".starts_with(WORKER_NAME));
+        for bin in ["octopush-pty-server", "octopush-run-worker"] {
+            assert!(include_str!("../Cargo.toml").contains(&format!("name = \"{bin}\"")), "{bin}");
+        }
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        assert!(settle(&|| parent_of(child.id()).is_some_and(|(_, name)| name == "sleep")), "{:?}", parent_of(child.id()));
+        assert_eq!(parent_of(child.id()).unwrap().0, std::process::id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(parent_of(u32::MAX).is_none());
+    }
+
+    /// A stage's processes carry the run's mark and never a terminal's, so
+    /// their calls are held even in an app started from an old terminal, and
+    /// a terminal's environment carries its own and no run's.
+    #[test]
+    fn a_stages_processes_carry_the_runs_mark() {
+        let r = repo();
+        let mut sync = Command::new("true");
+        sync.env(BIN_ENV, r.barrier.bin());
+        r.barrier.apply(&mut sync, &r.path);
+        let mut stage = tokio::process::Command::new("true");
+        stage.env(BIN_ENV, r.barrier.bin());
+        r.barrier.apply_tokio(&mut stage, &r.path, None);
+        for command in [&sync, stage.as_std()] {
+            let set = |name: &str| command.get_envs().find(|(k, _)| *k == name).and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+            assert_eq!((set(RUN_ENV).as_deref(), set(BIN_ENV)), (Some("1"), None));
+        }
+        assert!(include_str!("orchestrator/boundary.rs").contains(".env(crate::ship_barrier::RUN_ENV, \"1\");"), "a First build's too");
+        let env = r.barrier.terminal_env(&r.path);
+        assert!(env.contains_key(BIN_ENV) && !env.contains_key(RUN_ENV));
+        let mut background = HashMap::new();
+        r.barrier.daemon_env(&mut background);
+        assert!(!background.contains_key(RUN_ENV), "a background command of Talk's is a person's");
+        // Held with the mark, whoever is above: this test's own process tree.
+        assert!(!r.run("git push origin main").0 && !r.pushed());
+    }
+
+    /// The barrier's part of a terminal's environment comes out whole, and
+    /// nothing of the person's own does.
+    #[test]
+    fn an_environment_loses_the_barriers_part_and_no_other() {
+        let r = repo();
+        let root = r.barrier.bin().parent().unwrap().to_path_buf();
+        let own: HashMap<String, String> = [
+            ("PATH", "/opt/tools:/usr/bin:/bin"),
+            ("HOME", "/home/sample"),
+            ("EDITOR", "vi"),
+            ("GIT_CONFIG_COUNT", "2"),
+            ("GIT_CONFIG_KEY_0", "user.name"),
+            ("GIT_CONFIG_VALUE_0", "Sample"),
+            ("GIT_CONFIG_KEY_1", "credential.helper"),
+            ("GIT_CONFIG_VALUE_1", "store"),
+            ("CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS", "cargo:token"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .into();
+        let mut behind = own.clone();
+        behind.extend(r.barrier.env_with(&own["PATH"], own.get("GIT_CONFIG_COUNT").map(String::as_str), &|name| own.get(name).cloned()));
+        let terminal = r.barrier.terminal_env("");
+        for name in [BIN_ENV, ASKPASS_ENV, SCRIPT_SHELL_KEPT_ENV, SSH_KEPT_ENV, LOGIN_ENV, "ZDOTDIR"] {
+            behind.insert(name.to_string(), terminal[name].clone());
+        }
+        behind.insert(USER_ZDOTDIR.to_string(), "/home/sample/zsh".to_string());
+        behind.insert("BASH_ENV".to_string(), r.barrier.shell_dir.join(BASH_ENV_FILE).to_string_lossy().into_owned());
+        behind.insert("NPM_TOKEN".to_string(), String::new());
+        let apply = |mut env: HashMap<String, String>| {
+            for (name, value) in unheld_env(&env.clone(), &root) {
+                match value {
+                    Some(value) => env.insert(name, value),
+                    None => env.remove(&name),
+                };
+            }
+            env
+        };
+        let mut want = own.clone();
+        want.insert("ZDOTDIR".to_string(), "/home/sample/zsh".to_string());
+        assert_eq!(apply(behind.clone()), want);
+        // What the person set since stays, a token included.
+        for (name, value) in [("GIT_ASKPASS", "/home/sample/ask"), ("GIT_SSH_COMMAND", "ssh -v"), ("NPM_TOKEN", "npm_since"), ("GLAB_CONFIG_DIR", "/home/sample/glab")] {
+            behind.insert(name.to_string(), value.to_string());
+            want.insert(name.to_string(), value.to_string());
+        }
+        assert_eq!(apply(behind), want);
+        // An environment that was never behind it doesn't change.
+        assert_eq!(apply(own.clone()), own);
+    }
+
+    /// A terminal opened before no mission put it behind the barrier (#2155),
+    /// kept by the PTY daemon: what is typed there goes through at once. A
+    /// push reaches the remote, a tool's program gets the person's arguments
+    /// and an environment with nothing of the barrier's, `claude` starts with
+    /// no guard, and the hook of a Claude Code session already running there
+    /// lets an MCP tool and any command through. The same line as a run's
+    /// stage is still refused, in the same terminal too.
+    #[test]
+    #[serial_test::serial]
+    fn a_terminal_from_before_holds_nothing_and_a_stage_still_does() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(bash) = real(&["/bin/bash", "/usr/bin/bash"]) else { return };
+        let d = crate::talk_procs::e2e::boot();
+        let client = crate::pty_client::DaemonClient::connect_to(d.sock.to_str().unwrap()).unwrap();
+        let r = repo();
+        let tools = r.ws.parent().unwrap().join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        for name in ["gh", "claude"] {
+            let tool = tools.join(name);
+            std::fs::write(&tool, "#!/bin/sh\necho \"ran $(basename \"$0\") $*\"\nenv | grep -c ship-nothing\n").unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let helper = crate::test_support::mcp_bin();
+        let payload = |tool: &str, input: serde_json::Value| {
+            let file = r.ws.parent().unwrap().join(format!("{tool}.json"));
+            std::fs::write(&file, serde_json::json!({ "tool_name": tool, "tool_input": input }).to_string()).unwrap();
+            file.display().to_string()
+        };
+        let ticket = payload("mcp__tracker__get_issue", serde_json::json!({ "key": "ENG-42" }));
+        let expands = payload("Bash", serde_json::json!({ "command": "b=$(git branch); echo $b | cat" }));
+        let push = payload("Bash", serde_json::json!({ "command": "cd sub && git push origin main" }));
+        let guard = |flags: &str, file: &str| format!("'{}' guard {flags} < '{file}'", helper.display());
+        // A stage of a run whose worker is from before the mark: the same
+        // commands, under a process with the worker's name.
+        let worker = tools.join("octopush-run-worker");
+        std::fs::copy(bash, &worker).unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = r.ws.parent().unwrap().join("typed.sh");
+        let mut lines = vec![
+            "echo \"path=${PATH%%:*}\"".to_string(),
+            format!("env {RUN_ENV}=1 git push -q origin main; echo \"stage=$?\""),
+            format!("env {RUN_ENV}=1 {}; echo guarded-stage", guard("--terminal", &ticket)),
+            format!("{}; echo guarded-crew", guard("", &ticket)),
+        ];
+        if cfg!(target_os = "linux") {
+            lines.push(format!("'{}' -c 'git push -q origin main; echo \"worker=$?\"'", worker.display()));
+        }
+        lines.extend([
+            "git ls-remote origin | wc -l | tr -d ' '".to_string(),
+            "git push -q origin main; echo \"pushed=$?\"".to_string(),
+            // Only the stand-ins may run, never this Mac's own programs.
+            format!(
+                "for t in gh claude; do [ \"$(PATH=\"${{PATH#*:}}\" command -v $t)\" = '{}'/$t ] || {{ echo not-the-stand-in; exit 3; }}; done",
+                tools.display()
+            ),
+            "gh pr comment 7 --body done".to_string(),
+            "claude --model opus 'test the ticket'".to_string(),
+            format!("{}; echo ticket-went-through", guard("--terminal", &ticket)),
+            format!("{}; echo command-went-through", guard("--terminal", &expands)),
+            format!("{}; echo push-went-on", guard("--terminal", &push)),
+            "exit".to_string(),
+        ]);
+        std::fs::write(&script, lines.join("\n")).unwrap();
+        let mut env = r.barrier.terminal_env(&format!("{}:{}", tools.display(), r.path));
+        let home = r.ws.parent().unwrap().join("pty-home-before");
+        std::fs::create_dir_all(&home).unwrap();
+        // After `/etc/profile`, which can put a folder of its own first.
+        std::fs::write(home.join(".bash_profile"), format!("export PATH='{}':\"$PATH\"\n", tools.display())).unwrap();
+        env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+        env.insert("SHELL".to_string(), bash.to_string());
+        let text = typed_in_a_terminal(&client, "before", &r.ws.to_string_lossy(), &env, spawn_shell(&env, None).as_deref(), &format!(". '{}'\n", script.display()));
+        let after = |mark: &str| text.split_once(mark).unwrap_or_else(|| panic!("{mark}: {text}")).1;
+        assert!(after("path=").starts_with(&r.barrier.bin().display().to_string()), "the shims are first there: {text}");
+        // As a run's stage: held.
+        assert!(text.contains("Octopush refused `git`") && text.contains("stage=1"), "{text}");
+        assert!(after("stage=1").split("guarded-stage").next().unwrap().contains("\"permissionDecision\":\"deny\""), "{text}");
+        assert!(after("guarded-stage").split("guarded-crew").next().unwrap().contains("\"permissionDecision\":\"deny\""), "a stage's own hook: {text}");
+        if cfg!(target_os = "linux") {
+            assert!(text.contains("worker=1"), "{text}");
+        }
+        // As the person: through.
+        assert!(text.contains("pushed=0"), "{text}");
+        assert!(r.pushed(), "the remote has the branch");
+        for ran in ["ran gh pr comment 7 --body done", "ran claude --model opus test the ticket"] {
+            let next = after(ran).lines().nth(1).unwrap_or_default().trim().to_string();
+            assert_eq!(next, "0", "{ran}, with nothing of the barrier's: {text}");
+        }
+        assert_eq!(after("ran claude").matches("permissionDecision").count(), 0, "{text}");
+        assert!(text.contains("ticket-went-through") && text.contains("command-went-through"), "{text}");
+        // Its own deny rules are Claude Code's to apply; the line says what
+        // lifts them.
+        let said = after("command-went-through").split("push-went-on").next().unwrap();
+        assert!(said.contains("systemMessage") && said.contains("claude --continue"), "{text}");
+    }
+
+    /// What terminal `id` shows for `typed` until it ends.
+    fn typed_in_a_terminal(client: &crate::pty_client::DaemonClient, id: &str, cwd: &str, env: &HashMap<String, String>, shell: Option<&str>, typed: &str) -> String {
+        use crate::pty_client::TermEvent;
+        client.spawn(id, cwd, env, shell, 24, 4000).unwrap();
+        let rx = client.attach(id, 0).unwrap();
+        client.write(id, typed.as_bytes()).unwrap();
+        let mut out = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        while std::time::Instant::now() < deadline {
+            match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(TermEvent::Data { bytes, .. }) => out.extend(bytes),
+                Ok(TermEvent::Exit { .. }) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                _ => {}
+            }
+        }
+        let _ = client.remove(id);
+        String::from_utf8_lossy(&out).into_owned()
     }
 
     /// A terminal opened before its mission came to ship nothing (#1275) is

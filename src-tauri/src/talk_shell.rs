@@ -2713,8 +2713,11 @@ mod e2e {
             let barrier = crate::ship_barrier::Barrier::for_workspace(ws.path()).unwrap();
             let r = done(shell.run("ship", &wsp, probe, quick, true).unwrap());
             assert_eq!(r.output, format!("unset|unset|{}|{}", barrier.bin().display(), barrier.askpass().display()));
+            // A shell the PTY daemon keeps is a person's, so the shims let its
+            // calls through (#2155, `ship_barrier::by_a_person`): the push
+            // fails on its own, in a folder that is no repository.
             let r = done(shell.run("ship", &wsp, "git push origin main", quick, true).unwrap());
-            assert!(r.exit_code != 0 && r.output.contains("Octopush refused `git`"), "{:?}", r.output);
+            assert!(r.exit_code != 0 && !r.output.contains("Octopush refused"), "{:?}", r.output);
             let r = done(shell.run("ship", &wsp, "git --version", quick, true).unwrap());
             assert!(r.exit_code == 0 && r.output.starts_with("git version"), "{:?}", r.output);
             // The credential blinds (#1790): glab's config is the barrier's,
@@ -2737,6 +2740,49 @@ mod e2e {
             assert!(r.output.ends_with(&format!("unset|unset|{}|{}", barrier.bin().display(), barrier.askpass().display())), "{:?}", r.output);
             for thread in ["ship", "ask", "edit"] {
                 shell.close(thread);
+            }
+        });
+    }
+
+    /// A conversation's shell an older build put behind the process barrier,
+    /// kept by the PTY daemon while the app was closed (#2155): its next
+    /// command, in a conversation nothing holds, runs in a fresh shell where
+    /// the old one sat, with the person's own environment. One that was never
+    /// behind it goes on as it was.
+    #[test]
+    #[serial]
+    fn a_shell_left_behind_the_barrier_is_replaced_where_it_was() {
+        use crate::orchestrator::cli_runner::with_login_shell_env;
+        let d = boot();
+        fs::write(d._tmp.path().join(".bash_profile"), "export NPM_TOKEN=npm_from_the_profile\n").unwrap();
+        let ws = TempDir::new().unwrap();
+        let sub = ws.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let sub = fs::canonicalize(&sub).unwrap().display().to_string();
+        let wsp = ws.path().to_str().unwrap().to_string();
+        let quick = Duration::from_secs(20);
+        let probe = "printf '%s|%s|%s|%s|%s' \"${NPM_TOKEN-unset}\" \"${GIT_ASKPASS-unset}\" \"${GIT_SSH_COMMAND-unset}\" \"${kept-gone}\" \"$PWD\"";
+        with_login_shell_env(&[], || {
+            let before = shell_on(&d.sock);
+            before.set_strict_for("held", Some(StrictFor::ShipsNothing));
+            for thread in ["held", "free"] {
+                done(before.run(thread, &wsp, "cd sub; kept=mine", quick, true).unwrap());
+            }
+            let barrier = crate::ship_barrier::Barrier::for_workspace(ws.path()).unwrap();
+            let r = done(before.run("held", &wsp, probe, quick, true).unwrap());
+            assert!(r.output.starts_with(&format!("unset|{}|", barrier.askpass().display())), "{:?}", r.output);
+            drop(before);
+
+            let after = shell_on(&d.sock);
+            // The person's own values, or none.
+            let own = |name: &str| std::env::var(name).unwrap_or_else(|_| "unset".to_string());
+            let plain = |kept: &str| format!("npm_from_the_profile|{}|{}|{kept}|{sub}", own("GIT_ASKPASS"), own("GIT_SSH_COMMAND"));
+            let r = done(after.run("held", &wsp, probe, quick, true).unwrap());
+            assert_eq!(r.output, plain("gone"));
+            let r = done(after.run("free", &wsp, probe, quick, true).unwrap());
+            assert_eq!(r.output, plain("mine"));
+            for thread in ["held", "free"] {
+                after.close(thread);
             }
         });
     }
@@ -3256,7 +3302,8 @@ mod e2e {
     }
 
     /// The strict shells and the process barrier (#1231, #1275) run a command
-    /// of several lines whole, in one go, behind what they put there.
+    /// of several lines whole, in one go, behind what they put there. A push
+    /// typed in one is the person's own (#2155), so git answers it.
     #[test]
     #[serial]
     fn strict_shells_take_commands_of_several_lines() {
@@ -3276,7 +3323,7 @@ mod e2e {
                 assert!(!r.ok && r.output.contains("Not run: bash can't parse"), "{why:?}: {:?}", r.output);
             }
             let r = done(shell.run("st", &wsp, "true\ngit push origin main", quick, true).unwrap());
-            assert!(r.exit_code != 0 && r.output.contains("Octopush refused `git`"), "{:?}", r.output);
+            assert!(r.exit_code != 0 && r.output.contains("not a git repository"), "{:?}", r.output);
             assert_eq!(waiting(&dir), 0);
             shell.close("st");
         });
