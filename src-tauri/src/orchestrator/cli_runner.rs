@@ -5740,6 +5740,9 @@ pub(crate) struct Answers {
     /// The verdict is a PASS from before the latest answer, which gives none.
     /// What brought a later turn was running then, so it doesn't count alone.
     pub(crate) early_pass: bool,
+    /// The latest answer's own text, and [`Self::answered`] before it.
+    own: Option<String>,
+    before: Option<String>,
 }
 
 impl Answers {
@@ -5753,10 +5756,29 @@ impl Answers {
         let text = |line: &str| serde_json::from_str::<Value>(line).ok().as_ref().and_then(answer_text);
         if let (Some(own), Some(all)) = (text(line), text(&joined)) {
             self.early_pass = parse_verdict(&own).is_none() && parse_verdict(&all) == Some(ReviewVerdict::Pass);
-            self.answered = Some(joined.clone());
+            self.before = self.answered.replace(joined.clone());
+            self.own = Some(own);
         }
         self.line = Some(joined);
     }
+
+    /// What [`keeping_answer`] keeps of a stage that ended as `outcome`: not
+    /// the latest answer when `outcome` failed over its very text (Claude
+    /// Code's limit notice, sent as a success), only the answers before it.
+    pub(crate) fn kept(&self, outcome: &StageOutcome) -> Option<String> {
+        match &self.own {
+            Some(own) if outcome.status == StageStatus::Failed && failure_says(outcome, own) => self.before.clone(),
+            _ => self.answered.clone(),
+        }
+    }
+}
+
+/// `text` is what failed `outcome` is about: its own text, or the last lines
+/// of its error (`apply_plan_limit` puts the notice there). Pure.
+fn failure_says(outcome: &StageOutcome, text: &str) -> bool {
+    let text = text.trim();
+    let error = outcome.error.as_deref().unwrap_or_default().trim_end();
+    !text.is_empty() && (outcome.artifact.text.trim() == text || error == text || error.ends_with(&format!("\n{text}")))
 }
 
 /// The hand-off of a Claude stage that ran another turn after a `result`
@@ -5814,10 +5836,12 @@ pub(crate) fn with_greater_spend(mut out: StageOutcome, other: &StageOutcome) ->
 /// stays failed for its own reason, and keeps that answer and its session, for
 /// the person to accept or resume, and the greater spend. An `early` answer's
 /// PASS is withdrawn. One that finished and only lost its session already
-/// holds its answer. Pure.
+/// holds its answer. An answer that is the failure's own text (a limit notice
+/// sent as a success) is no answer. Pure.
 pub(crate) fn keeping_answer(mut outcome: StageOutcome, answer: Option<StageOutcome>, early: bool) -> StageOutcome {
     let broke = outcome.status == StageStatus::Failed && !outcome.error.as_deref().is_some_and(is_session_not_saved);
-    let Some(answer) = answer.filter(|a| broke && a.status == StageStatus::Done) else { return outcome };
+    let answers = |a: &StageOutcome| a.status == StageStatus::Done && !failure_says(&outcome, &a.artifact.text);
+    let Some(answer) = answer.filter(|a| broke && answers(a)) else { return outcome };
     let withdrawn = early && answer.verdict == Some(crate::orchestrator::types::ReviewVerdict::Pass);
     let answer = with_background_notes(answer, None, withdrawn);
     outcome = with_greater_spend(outcome, &answer);
@@ -6900,8 +6924,8 @@ impl CliRunner {
         };
         // What the stage had answered, for one that ends failed after it.
         let known_secrets = || crate::secret_scan::known_secrets_from(&crate::settings::load_settings().unwrap_or_default());
-        let answered = || {
-            let line = answers.lock().answered.clone()?;
+        let answered = |outcome: &StageOutcome| {
+            let line = answers.lock().kept(outcome)?;
             parse_cli_result_redacting(&line, true, stage.artifact_kind.clone(), "", &known_secrets()).ok()
         };
         let on_long_wait = |wait: LongWait| emitter.notice(&wait.notice());
@@ -6944,7 +6968,8 @@ impl CliRunner {
                     let work = background.lock();
                     work.running() || work.turn_open()
                 };
-                return Ok(keeping_answer(out, answered(), early));
+                let answer = answered(&out);
+                return Ok(keeping_answer(out, answer, early));
             }
         };
         // An empty resume is never trusted, even when the stream already
@@ -7161,7 +7186,8 @@ impl CliRunner {
                             outcome.verdict = None;
                         }
                         let outcome = with_background_notes(apply_question_guard(outcome), cut, early_pass);
-                        Ok(keeping_answer(outcome, answered(), true))
+                        let answer = answered(&outcome);
+                        Ok(keeping_answer(outcome, answer, true))
                     }
                     Err(_) => Ok(failed_stage(&format!(
                         "claude produced no parseable result: {}",
