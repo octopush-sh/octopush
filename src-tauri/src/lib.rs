@@ -597,6 +597,7 @@ pub fn run() {
             commands::claude_user_hooks_off_note,
             commands::claude_user_settings_note,
             commands::codex_trust_note,
+            commands::claude_withheld_mcp_servers,
             commands::repo_hooks_notice,
             commands::acknowledge_repo_hooks,
             commands::unapproved_repo_hooks,

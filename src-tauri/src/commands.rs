@@ -11046,6 +11046,18 @@ pub async fn codex_trust_note(workspace_path: String) -> AppResult<Option<CodexT
     .map_err(|e| AppError::Other(format!("codex trust task failed: {e}")))
 }
 
+/// The MCP servers a read-only Claude Code stage in this workspace goes
+/// without (#2044): the repo's `.mcp.json` and the user's own, from Claude
+/// Code's state file. Read-only; empty when there are none or they can't be read.
+#[tauri::command]
+pub async fn claude_withheld_mcp_servers(workspace_path: String) -> AppResult<Vec<String>> {
+    tokio::task::spawn_blocking(move || {
+        crate::orchestrator::cli_runner::withheld_mcp_servers_in(std::path::Path::new(&workspace_path))
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("MCP server read failed: {e}")))
+}
+
 #[derive(serde::Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexTrustNote {

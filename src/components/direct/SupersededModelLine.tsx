@@ -4,10 +4,9 @@ import { loadClaudeCliVersion } from "../../lib/claudeCli";
 import {
   keepLabel, pipelineSupersessions, supersededLine, supersededOnCli, supersessionMap, switchedDraft,
 } from "../../lib/supersededModels";
-import { usePipelineStore } from "../../stores/pipelineStore";
+import { saveCrewEdit } from "../../lib/crewEdit";
 import { useProvidersStore } from "../../stores/providersStore";
 import { useSupersededModelStore } from "../../stores/supersededModelStore";
-import { pushToast } from "../Toasts";
 
 interface Props {
   pipeline: PipelineWithStages;
@@ -24,7 +23,6 @@ export function SupersededModelLine({ pipeline, onSwitched }: Props) {
   const refreshProviders = useProvidersStore((s) => s.refresh);
   const kept = useSupersededModelStore((s) => s.kept[pipeline.pipeline.id]);
   const keep = useSupersededModelStore((s) => s.keep);
-  const save = usePipelineStore((s) => s.save);
   const [saving, setSaving] = useState(false);
   const [floor, setFloor] = useState<ClaudeModelFloorNote | null>(null);
 
@@ -55,18 +53,9 @@ export function SupersededModelLine({ pipeline, onSwitched }: Props) {
 
   const switchCrew = async () => {
     setSaving(true);
-    try {
-      const id = await save(switchedDraft(pipeline, fromId, toId));
-      onSwitched(id, fromId, toId);
-    } catch (e) {
-      pushToast({
-        level: "error",
-        title: "Couldn't switch this crew",
-        body: (e instanceof Error ? e.message : String(e)).replace(/^other: /, ""),
-      });
-    } finally {
-      setSaving(false);
-    }
+    const id = await saveCrewEdit(pipeline, (crew) => switchedDraft(crew, fromId, toId), { title: "Couldn't switch this crew", again: "switch it again" });
+    setSaving(false);
+    if (id !== null) onSwitched(id, fromId, toId);
   };
 
   return (

@@ -10,6 +10,7 @@ import { dragHasFiles, openDroppedCrew } from "../lib/crew";
 import { useCrewImportStore } from "../stores/crewImportStore";
 import {
   CLAUDE_UPDATE_REASON, claudeSecurityLabel, claudeUpdateLabel, codexCommitNote, codexReadOnlySandboxNote, crewClaudeModels, missionRunsSandboxed, crewUsesClaudeCode, crewUsesCodex, loadClaudeCliVersion, modelFloorLabel,
+  withheldMcpLine,
 } from "../lib/claudeCli";
 import { usePipelineStore } from "../stores/pipelineStore";
 import { useRolesStore } from "../stores/rolesStore";
@@ -28,6 +29,7 @@ import { blockingRetirement, crewModels, crewRetirements, platformName } from ".
 import { useModelRetirements } from "../hooks/useModelRetirements";
 import { CrewSuggestionLine } from "./direct/CrewSuggestionLine";
 import { pinEffortDraft } from "../lib/claudeDefaultEffort";
+import { crewChangedLine, saveCrewEdit } from "../lib/crewEdit";
 import { GithubIssuePicker } from "./GithubIssuePicker";
 import { composeIssueTask } from "../lib/shipIssue";
 import { pushToast } from "./Toasts";
@@ -230,32 +232,23 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
   );
 
   // Pin the level Claude Code starts a stage at (#1895): saved like a
-  // builder edit; a builtin is forked and the launcher follows the fork. A
-  // save writes every stage, so the crew is read again first: if it was saved
-  // elsewhere meanwhile (octopush-mcp), the stage the person saw is gone (a
-  // save gives every stage a new id) and nothing is written over it.
+  // builder edit; a builtin is forked and the launcher follows the fork.
+  // `saveCrewEdit` writes nothing over a crew saved elsewhere meanwhile.
   // The crew editor stays open on the copy, on the stage that was pinned.
   const [pinnedCopy, setPinnedCopy] = useState<{ id: string; of: string } | null>(null);
   const pinStageEffort = async (stage: PipelineStage, level: Effort): Promise<boolean> => {
     const crewId = stage.pipelineId;
-    try {
-      await usePipelineStore.getState().load();
-      const { pipelines: now, error: unread, save } = usePipelineStore.getState();
-      if (unread) throw new Error(unread);
-      const crew = now.find((p) => p.pipeline.id === crewId);
-      if (!crew?.stages.some((s) => s.id === stage.id)) throw new Error("This crew changed since the launcher read it. Check it and pin again.");
-      const saved = await save(pinEffortDraft(crew, stage.position, level));
-      if (saved !== crewId) setPinnedCopy({ id: saved, of: crewId });
-      setSelectedId((current) => (current === crewId ? saved : current));
-      return true;
-    } catch (e) {
-      pushToast({
-        level: "error",
-        title: "Couldn't pin this stage's effort",
-        body: (e instanceof Error ? e.message : String(e)).replace(/^other: /, ""),
-      });
+    const words = { title: "Couldn't pin this stage's effort", again: "pin again" };
+    const loadedCrew = allPipelines.find((p) => p.pipeline.id === crewId);
+    if (!loadedCrew?.stages.some((s) => s.id === stage.id)) {
+      pushToast({ level: "error", title: words.title, body: crewChangedLine(words.again) });
       return false;
     }
+    const saved = await saveCrewEdit(loadedCrew, (crew) => pinEffortDraft(crew, stage.position, level), words);
+    if (saved === null) return false;
+    if (saved !== crewId) setPinnedCopy({ id: saved, of: crewId });
+    setSelectedId((current) => (current === crewId ? saved : current));
+    return true;
   };
 
   // Crews committed under .octopush/crews/, re-read each time the launcher opens.
@@ -408,6 +401,18 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
     return () => { alive = false; };
     // Its mission can turn hooks on (one that ships nothing, #1822).
   }, [usesClaudeCode, workspacePath, workspaceId, missionIntent, gitIsolation]);
+  // The MCP servers a read-only Claude Code stage goes without (#2044).
+  const [mcpServers, setMcpServers] = useState<string[]>([]);
+  useEffect(() => {
+    setMcpServers([]);
+    if (!usesClaudeCode || !workspacePath) return;
+    let alive = true;
+    Promise.resolve()
+      .then(() => ipc.claudeWithheldMcpServers(workspacePath))
+      .then((s) => { if (alive) setMcpServers(s ?? []); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [usesClaudeCode, workspacePath]);
   // "Run with these" (#1596): approving this version quiets the note to one
   // line until the hooks change. Begin the run never waits on it.
   const hooksApproval = repoHooks ? repoHooksApproval(repoHooks) : "none";
@@ -1140,6 +1145,7 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                   overrides={overrides}
                   onOverride={(position, model) => setOverrides((prev) => ({ ...prev, [position]: model }))}
                   pin={{ savedStages: selected.stages, save: pinStageEffort }}
+                  mcpWithheld={(s, model) => withheldMcpLine(s, model, roles, mcpServers)}
                 />
                 {connectionLine && (
                   <p className="octo-fade-in m-0 mt-2 px-0.5 font-mono text-[11px] text-octo-mute" data-tour="direct-launcher-connection">
