@@ -138,8 +138,9 @@ pub struct PolicyCtx<'a> {
     /// Plan only is forced by a read-only mission rather than chosen, so a
     /// refusal names the mission and offers no switch.
     pub forced: bool,
-    /// The mission ships nothing ([`crate::mission::ships_nothing`]): in
-    /// every mode, a command that changes something elsewhere
+    /// The call's run ships nothing (one nobody watches,
+    /// `orchestrator::launch::run_ships_nothing`): in every mode, a command
+    /// that changes something elsewhere
     /// ([`remote_effect_local`]) and an MCP tool its server doesn't mark
     /// read-only are refused. Everything else is the mode's to decide.
     pub ships_nothing: bool,
@@ -207,12 +208,12 @@ pub fn plan_refusal(refused: Refused, forced: bool) -> String {
     }
 }
 
-/// The fixed result a ship-nothing mission gives a command that changes
-/// something elsewhere. It names the mission and offers no other mode, since
-/// none lifts it.
+/// The fixed result a run that ships nothing gives a command that changes
+/// something elsewhere. It names the run and offers no other mode, since none
+/// lifts it.
 pub fn ship_nothing_refusal(what: &str) -> String {
     format!(
-        "Not run: this mission runs everything locally and ships nothing, so no command that changes something \
+        "Not run: this run ships nothing, so no command that changes something \
          elsewhere ({what}). Note it in your findings instead."
     )
 }
@@ -220,21 +221,21 @@ pub fn ship_nothing_refusal(what: &str) -> String {
 /// The fixed result a ship-nothing mission gives a command that would leave
 /// `what` in Talk's shell, where it holds for every command after it.
 pub fn ship_nothing_state_refusal(what: &str) -> String {
-    format!("Not run: this mission ships nothing, and Talk's shell can keep {what} for every command after it. Note the step in your findings instead.")
+    format!("Not run: this run ships nothing, and Talk's shell can keep {what} for every command after it. Note the step in your findings instead.")
 }
 
 /// The fixed result a ship-nothing mission gives a command whose program
 /// or subcommand the check can't read.
-pub const SHIP_NOTHING_HIDDEN: &str = "Not run: this mission ships nothing, and this command's program or subcommand comes \
+pub const SHIP_NOTHING_HIDDEN: &str = "Not run: this run ships nothing, and this command's program or subcommand comes \
      from a substitution, a variable or its input, so Octopush can't tell what it runs. Write the command out.";
 
-/// The one line a ship-nothing mission gives a command that isn't plain
+/// The one line a run that ships nothing gives a command that isn't plain
 /// ([`plain_command`]).
 pub const SHIP_NOTHING_PLAIN: &str =
-    "Ship-nothing missions run plain commands only: no shell expansions, no nested shells. Use Build or Fix for this.";
+    "Not run: this run ships nothing, so it runs plain commands only: no shell expansions, no nested shells. Write the command out.";
 
 /// The fixed result a ship-nothing mission gives an MCP tool that isn't read-only.
-pub const SHIP_NOTHING_NET: &str = "Not called: this mission ships nothing, and this MCP tool's server doesn't mark it \
+pub const SHIP_NOTHING_NET: &str = "Not called: this run ships nothing, and this MCP tool's server doesn't mark it \
      read-only. Use a read-only tool, or note the step in your findings.";
 
 /// What a call Ask first holds gets from a gate that has no one to ask.
@@ -1668,7 +1669,7 @@ fn refused_feature(seg: &Segment) -> Option<&'static str> {
 /// The fixed result a ship-nothing mission gives a shell feature it refuses.
 pub fn ship_nothing_feature_refusal(feature: &str) -> String {
     format!(
-        "Not run: this mission ships nothing, and refuses {feature}, which Octopush can't follow to what it runs. \
+        "Not run: this run ships nothing, and refuses {feature}, which Octopush can't follow to what it runs. \
          Write the command out, or note the step in your findings."
     )
 }
@@ -2773,8 +2774,10 @@ fn deploy_remote(args: &[&str]) -> Option<&'static str> {
         .then_some("changes a cluster or infrastructure (kubectl, helm, terraform)")
 }
 
-/// The mode a call runs in: a read-only mission forces Plan only, since a
-/// mode can narrow a mission's isolation, never widen it.
+/// The mode a call runs in: roots with no folder to write force Plan only,
+/// since a mode can narrow an isolation, never widen it. No mission has such
+/// roots any more (`sandbox::mission_write_roots`, #2155), so a conversation
+/// runs in the mode it has.
 pub fn effective(mode: Mode, mission_roots: Option<&[String]>) -> Mode {
     if forced(mission_roots) {
         Mode::Plan
@@ -2783,7 +2786,7 @@ pub fn effective(mode: Mode, mission_roots: Option<&[String]>) -> Mode {
     }
 }
 
-/// Whether the mission's roots (`Some([])`: read-only) force Plan only.
+/// Whether the roots (`Some([])`: nothing to write) force Plan only.
 pub fn forced(mission_roots: Option<&[String]>) -> bool {
     matches!(mission_roots, Some([]))
 }
@@ -2810,16 +2813,17 @@ pub fn thread_mode(db: &Mutex<Db>, thread_id: &str) -> Mode {
     }
 }
 
-/// A thread's stored mode, and the mode its turns run in now: Plan only
-/// when its workspace's active mission is read-only.
+/// A thread's stored mode, and the mode its turns run in now ([`effective`]).
 pub fn thread_modes(db: &Mutex<Db>, thread_id: &str) -> (Mode, Mode) {
     let state = thread_mode_state(db, thread_id);
     (state.stored, state.effective)
 }
 
 /// A thread's mode as the Composer shows it (#1231): stored, in force, and
-/// whether a read-only mission forces Plan only, by the rule its turns run
-/// under ([`forced`]), whatever is stored (Plan only included).
+/// whether Plan only is forced, by the rule its turns run under ([`forced`]).
+/// A read-only mission no longer forces it (#2155): the conversation's own
+/// mode is in force there too, and one that was never chosen is Edit freely,
+/// as in any other mission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThreadModeState {
     pub stored: Mode,
@@ -2836,18 +2840,19 @@ pub fn thread_mode_state(db: &Mutex<Db>, thread_id: &str) -> ThreadModeState {
         .flatten()
         .and_then(|w| db.active_mission_for_workspace(&w).ok().flatten());
     // Only whether the roots are empty matters here, not the workspace's path.
-    let roots = mission.and_then(|m| crate::orchestrator::sandbox::sandbox_write_roots(&m.git_isolation, &m.exec_isolation, ""));
+    let roots = mission.and_then(|m| crate::orchestrator::sandbox::mission_write_roots(&m, ""));
     ThreadModeState { stored, effective: effective(stored, roots.as_deref()), forced: forced(roots.as_deref()) }
 }
 
-/// Whether a workspace's active mission, as read, ships nothing
-/// ([`crate::mission::ships_nothing`]). A read that fails counts as one, so
-/// the posture never loosens on an error.
-pub fn mission_ships_nothing(read: &crate::error::AppResult<Option<crate::db::MissionRow>>) -> bool {
-    match read {
-        Ok(mission) => mission.as_ref().is_some_and(|m| crate::mission::ships_nothing(&m.intent, &m.git_isolation)),
-        Err(_) => true,
-    }
+/// Whether a workspace's active mission, as read, holds what a person and
+/// their agents do there to shipping nothing. It never does, and a read that
+/// failed doesn't either (#2155): a mission's purpose is a preset, never a
+/// permission. Everything a person starts asks here: Talk's turns, its shell,
+/// its background processes and its sub-agents, the terminals, the start from
+/// another mission's branch. A run nobody watches carries its own hold
+/// (`orchestrator::launch::run_ships_nothing`) and never asks here.
+pub fn mission_ships_nothing(_read: &crate::error::AppResult<Option<crate::db::MissionRow>>) -> bool {
+    false
 }
 
 /// How a gate learns the mode at the moment a call is checked.
@@ -3742,11 +3747,11 @@ mod tests {
         assert_eq!(sub.reason, "Sub-agent \u{201c}Run the app\u{201d}: starts a command that keeps running in the background (Ask first)");
     }
 
-    /// A mission that ships nothing (#1239): in every mode, a command that
+    /// A run that ships nothing (#1239): in every mode, a command that
     /// changes something elsewhere and an MCP tool that isn't read-only are
-    /// refused with the mission's text; the rest is the mode's to decide.
+    /// refused with the run's text; the rest is the mode's to decide.
     #[test]
-    fn a_ship_nothing_mission_refuses_remote_changes_in_every_mode() {
+    fn a_run_that_ships_nothing_refuses_remote_changes_in_every_mode() {
         let ro: HashSet<String> = ["mcp__docs__search".to_string()].into();
         let sandboxed: &[String] = &[];
         let d = |mode: Mode, name: &str, input: Value| {
@@ -3786,10 +3791,11 @@ mod tests {
             assert_eq!(d(mode, "mcp__jira__create_issue", json!({})), net, "{mode:?}");
             assert_eq!(d(mode, "mcp__docs__search", json!({})), Decision::Allow, "{mode:?}");
         }
-        // The text names the mission and offers no way around it.
-        for text in [ship_nothing_refusal("git push"), SHIP_NOTHING_NET.to_string()] {
-            assert!(text.contains("this mission") && text.contains("ships nothing"), "{text}");
-            assert!(!text.contains("Edit freely") && !text.contains("switch"), "{text}");
+        // The text names the run, not the mission (#2155): it offers no way
+        // around it and sends nobody to another mission.
+        for text in [ship_nothing_refusal("git push"), SHIP_NOTHING_NET.to_string(), SHIP_NOTHING_PLAIN.to_string(), SHIP_NOTHING_HIDDEN.to_string()] {
+            assert!(text.contains("this run ships nothing"), "{text}");
+            assert!(!text.contains("Edit freely") && !text.contains("switch") && !text.contains("mission"), "{text}");
         }
         // Without the posture, Edit freely runs all of it.
         let off = PolicyCtx { exec_roots: None, mcp_read_only: &ro, delegate_writes: false, forced: false, ships_nothing: false };
@@ -4007,7 +4013,7 @@ mod tests {
             assert!(matches!(decided, Decision::Deny { .. }), "refused, never asked: {command}");
         }
         for text in [ship_nothing_state_refusal("an alias"), SHIP_NOTHING_HIDDEN.to_string()] {
-            assert!(text.contains("this mission ships nothing") && !text.contains("Edit freely") && !text.contains("switch"), "{text}");
+            assert!(text.contains("this run ships nothing") && !text.contains("Edit freely") && !text.contains("switch"), "{text}");
         }
         for command in [
             "export PORT=3000",
@@ -4071,7 +4077,7 @@ mod tests {
             }
         }
         let text = ship_nothing_feature_refusal("eval");
-        assert!(text.contains("this mission ships nothing") && text.contains("refuses eval") && !text.contains("switch"), "{text}");
+        assert!(text.contains("this run ships nothing") && text.contains("refuses eval") && !text.contains("switch"), "{text}");
         for command in [
             "trap -p",
             "command -v git",
@@ -4385,12 +4391,37 @@ mod tests {
         assert_eq!(check("npm test"), None);
         let open = ModeGate::new(Arc::new(|| Mode::Edit), None, false, false, HashSet::new(), None);
         assert_eq!(rt.block_on(open.check("run_command", &json!({ "command": "git push" }))), None);
-        // A mission that can't be read counts as one that ships nothing.
-        assert!(mission_ships_nothing(&Err(crate::error::AppError::Other("locked".into()))));
-        assert!(!mission_ships_nothing(&Ok(None)));
         // The loop's commands start behind the process barrier only in the
         // posture (#1275).
         assert!(gate.ships_nothing() && !open.ships_nothing());
+    }
+
+    /// No mission holds what a person starts in it to shipping nothing,
+    /// whatever its purpose, and neither does one that can't be read (#2155).
+    #[test]
+    fn no_mission_holds_a_person_to_shipping_nothing() {
+        let mission = |intent: &str, git: &str| crate::db::MissionRow {
+            id: "m1".into(),
+            workspace_id: Some("w1".into()),
+            project_id: "p1".into(),
+            intent: intent.into(),
+            title: "Sample".into(),
+            status: "active".into(),
+            linked_issue_key: None,
+            git_isolation: git.into(),
+            exec_isolation: "none".into(),
+            payload: "{}".into(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            archived_at: None,
+        };
+        for intent in crate::mission::INTENTS {
+            for git in crate::mission::GIT_ISOLATIONS {
+                assert!(!mission_ships_nothing(&Ok(Some(mission(intent, git)))), "{intent} on {git}");
+            }
+        }
+        assert!(!mission_ships_nothing(&Ok(None)));
+        assert!(!mission_ships_nothing(&Err(crate::error::AppError::Other("locked".into()))), "a failed read holds nothing");
     }
 
     /// The classifier gaps slice 2 closes (#1275), in a mission that ships
@@ -4827,7 +4858,7 @@ mod tests {
     fn a_mode_narrows_a_mission_never_widens_it() {
         let ws: &[String] = &["/ws".to_string()];
         let read_only: &[String] = &[];
-        // A read-only mission forces Plan only, whatever the thread says.
+        // Roots with no folder to write force Plan only, whatever the thread says.
         for m in [Mode::Plan, Mode::Ask, Mode::Edit] {
             assert_eq!(effective(m, Some(read_only)), Mode::Plan);
             assert_eq!(effective(m, Some(ws)), m);
@@ -4935,10 +4966,11 @@ mod tests {
         assert_eq!(assigned, None, "the loop replaces the tool list");
     }
 
-    /// `get_thread_permission_mode` reports the stored mode and the mode the
-    /// turns run in, so a control can show when a mission forces Plan only.
+    /// `get_thread_permission_mode` reports the mode the conversation has, in
+    /// force and with the switch live, in a read-only mission too (#2155): one
+    /// that was never chosen is what it is in any other mission.
     #[test]
-    fn a_read_only_mission_shows_as_the_effective_mode() {
+    fn a_read_only_mission_leaves_the_conversation_its_own_mode() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
         let db = Mutex::new(Db::open(tmp.path()).unwrap());
         let thread = {
@@ -4947,20 +4979,16 @@ mod tests {
             d.insert_workspace("w-eff", "p-eff", "ws", "", "main", None, "", None).unwrap();
             d.create_chat_thread("w-eff", "Look").unwrap().id
         };
-        assert_eq!(thread_modes(&db, &thread), (Mode::Edit, Mode::Edit));
-        db.lock().set_thread_permission_mode(&thread, Mode::Plan).unwrap();
-        assert_eq!(thread_modes(&db, &thread), (Mode::Plan, Mode::Plan));
-        db.lock().set_thread_permission_mode(&thread, Mode::Edit).unwrap();
+        let own = |mode: Mode| ThreadModeState { stored: mode, effective: mode, forced: false };
+        assert_eq!(thread_mode_state(&db, &thread), own(Mode::Edit), "with no mission");
         db.lock().insert_mission("m-ro", Some("w-eff"), "p-eff", "review", "Review it", "active", None, "readonly", "none", "{}").unwrap();
-        assert_eq!(thread_modes(&db, &thread), (Mode::Edit, Mode::Plan), "the mission forces Plan only");
-        assert_eq!(thread_modes(&db, "gone"), (Mode::Edit, Mode::Edit));
-        // The Composer reads `forced` from this rule, Plan only stored too
-        // (#1231): its control locks, and offers no mode the turns won't run.
-        let state = |db: &Mutex<Db>| thread_mode_state(db, &thread);
-        assert_eq!(state(&db), ThreadModeState { stored: Mode::Edit, effective: Mode::Plan, forced: true });
-        db.lock().set_thread_permission_mode(&thread, Mode::Plan).unwrap();
-        assert_eq!(state(&db), ThreadModeState { stored: Mode::Plan, effective: Mode::Plan, forced: true }, "stored=plan under a read-only mission");
-        assert!(!thread_mode_state(&db, "gone").forced);
+        assert_eq!(thread_mode_state(&db, &thread), own(Mode::Edit), "never chosen, in a read-only mission");
+        for mode in [Mode::Plan, Mode::Ask, Mode::Edit] {
+            db.lock().set_thread_permission_mode(&thread, mode).unwrap();
+            assert_eq!(thread_mode_state(&db, &thread), own(mode));
+            assert_eq!(thread_modes(&db, &thread), (mode, mode));
+        }
+        assert_eq!(thread_mode_state(&db, "gone"), own(Mode::Edit));
     }
 
     /// A Plan only command runs off the turn's runtime thread and stops with
@@ -5019,7 +5047,8 @@ mod tests {
         ] {
             assert!(body.contains(call), "the director's loop no longer has: {call}");
         }
-        // The posture comes from the turn's one read of the mission.
+        // The turn reads the mission once and asks the one place that says
+        // what it holds: nothing (#2155).
         let turn = &engine[..from];
         let read = turn.rfind("let mission = self.db.lock().active_mission_for_workspace(&request.workspace_id);").expect("the mission read");
         assert!(turn[read..].contains("let ships_nothing = crate::permissions::mission_ships_nothing(&mission);"));
@@ -5047,9 +5076,8 @@ mod tests {
         let gate = &agents[at..at + agents[at..].find("\n}\n").unwrap()];
         assert_eq!(gate.matches("self.broker.await_card(").count(), gate.matches(", c, mode)").count(), "{gate}");
         assert!(gate.contains("&card_reason, grant, mode)"), "{gate}");
-        // The thread's shell runs strict in a mission that ships nothing,
-        // and in Ask first and Plan only (#1231), for the agent's commands
-        // and the `$` ones alike.
+        // The thread's shell runs strict in Ask first and Plan only (#1231),
+        // for the agent's commands and the `$` ones alike.
         let at = engine.find("fn prepare_shell(").expect("the shell's preparation");
         let prepare = &engine[at..at + engine[at..].find("\n    }\n").unwrap()];
         for line in [

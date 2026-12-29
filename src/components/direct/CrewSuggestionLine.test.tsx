@@ -35,7 +35,7 @@ const report = (suggestions: CrewSuggestion[]): CrewReport => ({ minRuns: 8, sta
 beforeEach(() => {
   vi.clearAllMocks();
   ipcMock.savePipeline.mockResolvedValue("p");
-  ipcMock.listPipelines.mockResolvedValue([]);
+  ipcMock.listPipelines.mockResolvedValue([crew()]);
 });
 
 describe("CrewSuggestionLine", () => {
@@ -68,6 +68,7 @@ describe("CrewSuggestionLine", () => {
       escalateModel: "claude-sonnet-5-5", escalateLabel: "Sonnet 5.5", savingUsd: null,
     })]));
     ipcMock.savePipeline.mockResolvedValue("fork-1");
+    ipcMock.listPipelines.mockResolvedValue([crew(true)]);
     const onApplied = vi.fn();
     render(<CrewSuggestionLine pipeline={crew(true)} onApplied={onApplied} onOpenBuilder={vi.fn()} />);
     fireEvent.click(await screen.findByTestId("launcher-crew-suggestion"));
@@ -123,6 +124,30 @@ describe("CrewSuggestionLine", () => {
     expect(onApplied).not.toHaveBeenCalled();
     expect(screen.getByRole("menu", { name: "Crew suggestions" })).toBeInTheDocument();
     await waitFor(() => expect(screen.getByRole("menuitem", { name: "Change this crew" })).not.toBeDisabled());
+  });
+
+  it("writes nothing over a crew changed or deleted since the launcher read it", async () => {
+    const { pushToast } = await import("../Toasts");
+    const changed = crew();
+    changed.stages = changed.stages.map((s) => ({ ...s, id: `${s.id}-resaved`, customName: s.position === 1 ? "Build" : s.customName }));
+    for (const [list, body] of [
+      [[changed], "This crew changed since the launcher read it. Check it and apply it again."],
+      [[], "This crew was deleted since the launcher read it."],
+    ] as const) {
+      vi.clearAllMocks();
+      ipcMock.getCrewReport.mockResolvedValue(report([suggestion({})]));
+      ipcMock.listPipelines.mockResolvedValue(list);
+      const onApplied = vi.fn();
+      const { unmount } = render(<CrewSuggestionLine pipeline={crew()} onApplied={onApplied} onOpenBuilder={vi.fn()} />);
+      fireEvent.click(await screen.findByTestId("launcher-crew-suggestion"));
+      fireEvent.click(screen.getByRole("menuitem", { name: "Start Plan on Opus 5.5" }));
+      fireEvent.click(screen.getByRole("menuitem", { name: "Change this crew" }));
+      await waitFor(() => expect(pushToast).toHaveBeenCalledWith({ level: "error", title: "Couldn't change this crew", body }));
+      expect(ipcMock.listPipelines).toHaveBeenCalled();
+      expect(ipcMock.savePipeline).not.toHaveBeenCalled();
+      expect(onApplied).not.toHaveBeenCalled();
+      unmount();
+    }
   });
 
   it("\"Not now\" goes back to the offer without saving", async () => {

@@ -554,7 +554,10 @@ impl TalkShell {
     /// A `strict` shell is never reattached: the surviving one may have run
     /// before its mission came to ship nothing, or in Edit freely (#1231),
     /// so it is replaced by a fresh `bash -l` where it was, and the terminal
-    /// says so. Nothing is ever typed into it first: an init would run its
+    /// says so. One that isn't strict and still sits behind the process
+    /// barrier, from before no mission put it there (#2155), is marked so
+    /// ([`still_behind`]), and [`Self::run_kept`] starts a fresh one where it
+    /// was. Nothing is ever typed into a shell to be made strict first: an init would run its
     /// DEBUG trap, `PROMPT_COMMAND` and functions, with no card. Where it
     /// sat comes from the OS ([`replacement_dir`]; `recorded`, the directory
     /// its prompt last reported, when the OS can't say), and a job from
@@ -622,6 +625,10 @@ impl TalkShell {
                 // in it may have dropped it (#1231). After the strict cleanup,
                 // so its words are the builtins.
                 apply_git_hardening(client, &id, &rx, &nonce);
+                let behind = match strict {
+                    Some(_) => barrier.is_some(),
+                    None => reattaching && still_behind(client, &id, &rx, &nonce),
+                };
                 // Last, for the same reason, and on every attach: no command
                 // runs in a shell that can't be handed one.
                 if let Err(e) = install_runner(client, &id, &rx, &nonce, commands) {
@@ -637,7 +644,7 @@ impl TalkShell {
                     cwd: ready_cwd.unwrap_or_else(|| cwd.clone()),
                     nonce,
                     strict: strict.is_some(),
-                    barrier: strict.is_some() && barrier.is_some(),
+                    barrier: behind,
                     ended: false,
                 })
             }
@@ -1005,7 +1012,7 @@ const RUNNER_LINES: [&str; 5] = [
     r#"__octo_end() { __octo_s=$?; __octo_c=; __octo_x=; case $__octo_r in '') case $__octo_s in 0) __octo_s=1; /bin/echo "Cut short: a break or continue outside a loop ended this command, so the rest of it didn't run.";; *) /bin/echo "Cut short: a line of this command didn't parse, so the rest of it didn't run.";; esac;; *) __octo_s=$__octo_r;; esac; return "$__octo_s"; }"#,
     r#"__octo_check() { __octo_w="bash can't parse this command"; __octo_p=+O; __octo_g=; \builtin shopt -q extglob && __octo_p=-O; __octo_ok "$__octo_p" "$__octo_t" || { case $__octo_p$__octo_t in +O*extglob*) __octo_p=-O; __octo_g=$'\\builtin shopt -s extglob\n';; *) return 1;; esac; __octo_ok "$__octo_p" "$__octo_t" || return 1; }; case $__octo_t in *'<<'*) __octo_ok "$__octo_p" "$__octo_t"$'\n\n)' && { __octo_e=; __octo_w='a here-document in this command never ends'; return 1; };; esac; :; }"#,
     r#"__octo_real() { __octo_p=; \builtin eval __octo_p=1; case $__octo_p in 1) return;; esac; __octo_px=${POSIXLY_CORRECT+y}; POSIXLY_CORRECT=y; \unset -f builtin; \builtin test -n "$__octo_px" || \builtin unset POSIXLY_CORRECT; __octo_p=; \builtin eval __octo_p=1; case $__octo_p in 1) ;; *) return 1;; esac; }; __octo_go() { \builtin history -s -- "$__octo_t"; __octo_r=; __octo_c="$__octo_g{ ${__octo_c:-\\builtin :}; __octo_c=; __octo_st && \\builtin :; } 2>/dev/null; $__octo_t"$'\n\n{ __octo_r=$?; } 2>/dev/null'; }"#,
-    r#"__octo_take() { __octo_o=; for __octo_p in e a x; do case $__octo_f in *$__octo_p*) __octo_o=$__octo_o$__octo_p;; esac; done; __octo_c=${__octo_o:+\\builtin set -$__octo_o}; __octo_t=; __octo_real || { __octo_no "this shell has a function named builtin that can't be removed"; return; }; IFS= \builtin read -r -d '' __octo_t 2>/dev/null < "$__octo_d$1"; /bin/rm -f "$__octo_d$1"; if ! __octo_same "$2" /usr/bin/openssl dgst -sha256 && ! __octo_same "$2" /usr/bin/shasum -a 256; then __octo_no "the command didn't reach the shell as it was sent"; elif ! __octo_check; then case $__octo_e in '') ;; *) \builtin printf '%s\n' "$__octo_e";; esac; __octo_no "$__octo_w"; else __octo_go; fi; \builtin unset __octo_t __octo_e __octo_o __octo_p __octo_px __octo_w __octo_g; } 2>/dev/null"#,
+    r#"__octo_take() { __octo_o=; for __octo_p in e a x; do case $__octo_f in *$__octo_p*) __octo_o=$__octo_o$__octo_p;; esac; done; __octo_c=${__octo_o:+\\builtin set -$__octo_o}; __octo_t=; __octo_real || { __octo_no "this shell has a function named builtin that can't be removed"; return; }; IFS= \builtin read -r -d '' __octo_t 2>/dev/null < "$__octo_d$1"; /bin/rm -f "$__octo_d$1"; if ! __octo_same "$2" /usr/bin/openssl dgst -sha256 && ! __octo_same "$2" /usr/bin/shasum -a 256; then __octo_no "the command didn't reach the shell as it was sent, or this Mac couldn't start the programs that check it"; elif ! __octo_check; then case $__octo_e in '') ;; *) \builtin printf '%s\n' "$__octo_e";; esac; __octo_no "$__octo_w"; else __octo_go; fi; \builtin unset __octo_t __octo_e __octo_o __octo_p __octo_px __octo_w __octo_g; } 2>/dev/null"#,
 ];
 
 /// The functions [`RUNNER_LINES`] defines, that [`run_line`] can't do without.
@@ -1131,6 +1138,29 @@ fn apply_git_hardening(client: &Arc<DaemonClient>, id: &str, rx: &CaptureRx, non
     if !matches!(probe(rx, Duration::from_secs(5), nonce), Probe::Done { .. }) {
         tracing::warn!(id, "talk shell did not confirm git's hardening");
     }
+}
+
+/// What [`still_behind`] reads in a shell's answer. The line prints it from two
+/// words, so it is whole only in the answer, never in the line's echo.
+const BEHIND_TAG: &str = "OCTO_STILL_BEHIND";
+
+/// The line that has a Talk shell print [`BEHIND_TAG`] when its askpass is the
+/// process barrier's refuser, which only a shell put behind it has.
+fn behind_line(barriers: &std::path::Path) -> String {
+    let (head, tail) = BEHIND_TAG.split_at(5);
+    let root = crate::mcp::approval::shell_quote(&barriers.to_string_lossy());
+    format!("case ${{GIT_ASKPASS-}} in {root}/*) \\builtin printf '%s%s\\n' {head} {tail};; esac\n")
+}
+
+/// Whether the shell just reattached still sits behind the process barrier
+/// (#2155): one an older build put there, kept by the PTY daemon since. One
+/// that doesn't answer is kept as it is.
+fn still_behind(client: &Arc<DaemonClient>, id: &str, rx: &CaptureRx, nonce: &str) -> bool {
+    drain_pending(rx);
+    if client.write(id, behind_line(&crate::ship_barrier::root()).as_bytes()).is_err() {
+        return false;
+    }
+    matches!(probe(rx, Duration::from_secs(5), nonce), Probe::Done { output, .. } if output.contains(BEHIND_TAG))
 }
 
 /// Why a thread's shell runs strict ([`TalkShell::set_strict_for`]).
@@ -1548,7 +1578,8 @@ fn probe_command(rx: &CaptureRx, timeout: Duration, nonce: &str, just_started: &
 /// Only that whole line goes: bash's own name, one number twice (a child that
 /// joins another's group has two), a child it has `just_started`, and nothing
 /// before it but what the terminal prints for the line typed. A command that
-/// prints the same words, from a log or an `echo`, keeps them.
+/// prints the same words, from a log or an `echo`, keeps them, unless the
+/// process they name started moments ago.
 fn drop_setpgid_lines(buf: &mut String, just_started: &dyn Fn(u32) -> bool) -> bool {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| {
@@ -2228,7 +2259,7 @@ mod tests {
         assert!(!line.contains("a-long-command"));
         let barrier = crate::ship_barrier::Barrier::for_workspace(tmp.path()).unwrap();
         let nonce = "0123456789abcdef";
-        let mut lines = vec![line, login_path_line(&file.path), GIT_HARDENING_LINE.to_string(), strict_report_line(nonce), restart_note_line(StrictFor::ShipsNothing)];
+        let mut lines = vec![line, login_path_line(&file.path), GIT_HARDENING_LINE.to_string(), strict_report_line(nonce), restart_note_line(StrictFor::ShipsNothing), behind_line(&crate::ship_barrier::root())];
         lines.extend(RUNNER_LINES.iter().chain(&STRICT_SHELL_LINES).map(|l| l.to_string()));
         for line in &lines {
             assert!(line.len() <= TYPED_LINE_MAX, "{} bytes: {line}", line.len());
@@ -2673,6 +2704,7 @@ mod e2e {
         )
         .unwrap();
         let ws = TempDir::new().unwrap();
+        crate::test_support::own_repo(ws.path());
         let wsp = ws.path().to_str().unwrap().to_string();
         let quick = Duration::from_secs(20);
         let probe = "printf '%s|%s|%s|%s' \"${GITHUB_TOKEN-unset}\" \"${NPM_TOKEN-unset}\" \"${PATH%%:*}\" \"${GIT_ASKPASS-unset}\"";
@@ -2682,8 +2714,11 @@ mod e2e {
             let barrier = crate::ship_barrier::Barrier::for_workspace(ws.path()).unwrap();
             let r = done(shell.run("ship", &wsp, probe, quick, true).unwrap());
             assert_eq!(r.output, format!("unset|unset|{}|{}", barrier.bin().display(), barrier.askpass().display()));
+            // A shell the PTY daemon keeps is a person's, so the shims let its
+            // calls through (#2155, `ship_barrier::Caller`): the push
+            // fails on its own, in a repository with no remote.
             let r = done(shell.run("ship", &wsp, "git push origin main", quick, true).unwrap());
-            assert!(r.exit_code != 0 && r.output.contains("Octopush refused `git`"), "{:?}", r.output);
+            assert!(r.exit_code != 0 && r.output.contains("failed to push some refs to 'origin'"), "{:?}", r.output);
             let r = done(shell.run("ship", &wsp, "git --version", quick, true).unwrap());
             assert!(r.exit_code == 0 && r.output.starts_with("git version"), "{:?}", r.output);
             // The credential blinds (#1790): glab's config is the barrier's,
@@ -2706,6 +2741,49 @@ mod e2e {
             assert!(r.output.ends_with(&format!("unset|unset|{}|{}", barrier.bin().display(), barrier.askpass().display())), "{:?}", r.output);
             for thread in ["ship", "ask", "edit"] {
                 shell.close(thread);
+            }
+        });
+    }
+
+    /// A conversation's shell an older build put behind the process barrier,
+    /// kept by the PTY daemon while the app was closed (#2155): its next
+    /// command, in a conversation nothing holds, runs in a fresh shell where
+    /// the old one sat, with the person's own environment. One that was never
+    /// behind it goes on as it was.
+    #[test]
+    #[serial]
+    fn a_shell_left_behind_the_barrier_is_replaced_where_it_was() {
+        use crate::orchestrator::cli_runner::with_login_shell_env;
+        let d = boot();
+        fs::write(d._tmp.path().join(".bash_profile"), "export NPM_TOKEN=npm_from_the_profile\n").unwrap();
+        let ws = TempDir::new().unwrap();
+        let sub = ws.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let sub = fs::canonicalize(&sub).unwrap().display().to_string();
+        let wsp = ws.path().to_str().unwrap().to_string();
+        let quick = Duration::from_secs(20);
+        let probe = "printf '%s|%s|%s|%s|%s' \"${NPM_TOKEN-unset}\" \"${GIT_ASKPASS-unset}\" \"${GIT_SSH_COMMAND-unset}\" \"${kept-gone}\" \"$PWD\"";
+        with_login_shell_env(&[], || {
+            let before = shell_on(&d.sock);
+            before.set_strict_for("held", Some(StrictFor::ShipsNothing));
+            for thread in ["held", "free"] {
+                done(before.run(thread, &wsp, "cd sub; kept=mine", quick, true).unwrap());
+            }
+            let barrier = crate::ship_barrier::Barrier::for_workspace(ws.path()).unwrap();
+            let r = done(before.run("held", &wsp, probe, quick, true).unwrap());
+            assert!(r.output.starts_with(&format!("unset|{}|", barrier.askpass().display())), "{:?}", r.output);
+            drop(before);
+
+            let after = shell_on(&d.sock);
+            // The person's own values, or none.
+            let own = |name: &str| std::env::var(name).unwrap_or_else(|_| "unset".to_string());
+            let plain = |kept: &str| format!("npm_from_the_profile|{}|{}|{kept}|{sub}", own("GIT_ASKPASS"), own("GIT_SSH_COMMAND"));
+            let r = done(after.run("held", &wsp, probe, quick, true).unwrap());
+            assert_eq!(r.output, plain("gone"));
+            let r = done(after.run("free", &wsp, probe, quick, true).unwrap());
+            assert_eq!(r.output, plain("mine"));
+            for thread in ["held", "free"] {
+                after.close(thread);
             }
         });
     }
@@ -2961,7 +3039,7 @@ mod e2e {
                 _ => panic!("no answer to {line:?}"),
             }
         };
-        let not_sent = "Not run: the command didn't reach the shell as it was sent, so none of it ran.";
+        let not_sent = "Not run: the command didn't reach the shell as it was sent, or this Mac couldn't start the programs that check it, so none of it ran.";
         let changed: [(&str, &dyn Fn(&std::path::Path)); 4] = [
             ("changed", &|p| fs::write(p, "echo other").unwrap()),
             ("cut short", &|p| fs::write(p, "echo ").unwrap()),
@@ -3225,7 +3303,8 @@ mod e2e {
     }
 
     /// The strict shells and the process barrier (#1231, #1275) run a command
-    /// of several lines whole, in one go, behind what they put there.
+    /// of several lines whole, in one go, behind what they put there. A push
+    /// typed in one is the person's own (#2155), so git answers it.
     #[test]
     #[serial]
     fn strict_shells_take_commands_of_several_lines() {
@@ -3233,6 +3312,7 @@ mod e2e {
         let d = boot();
         fs::write(d._tmp.path().join(".bash_profile"), PROFILE).unwrap();
         let ws = TempDir::new().unwrap();
+        crate::test_support::own_repo(ws.path());
         let wsp = ws.path().to_str().unwrap().to_string();
         let quick = Duration::from_secs(20);
         with_login_shell_env(&[], || {
@@ -3245,7 +3325,7 @@ mod e2e {
                 assert!(!r.ok && r.output.contains("Not run: bash can't parse"), "{why:?}: {:?}", r.output);
             }
             let r = done(shell.run("st", &wsp, "true\ngit push origin main", quick, true).unwrap());
-            assert!(r.exit_code != 0 && r.output.contains("Octopush refused `git`"), "{:?}", r.output);
+            assert!(r.exit_code != 0 && r.output.contains("failed to push some refs to 'origin'"), "{:?}", r.output);
             assert_eq!(waiting(&dir), 0);
             shell.close("st");
         });
@@ -3326,6 +3406,31 @@ mod e2e {
         assert_eq!(r.output, "after-stop");
 
         shell.close("s");
+    }
+
+    /// Stop while the shell still reads and checks a long command, in its own
+    /// steps that run with stderr closed, leaves stderr open for the next
+    /// command (#2081).
+    #[test]
+    #[serial]
+    fn stop_during_the_shells_own_steps_leaves_stderr_open() {
+        let d = boot();
+        let shell = shell_on(&d.sock);
+        let long = format!("{}echo never", ": a very long command\n".repeat(100_000));
+        for wait in [0u64, 50, 200] {
+            if let RunOutcome::Live(live) = shell.run("e", "/tmp", &long, Duration::from_millis(50), true).unwrap() {
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        std::thread::sleep(Duration::from_millis(wait));
+                        shell.interrupt("e"); // Stop button
+                    });
+                    live.stream(|_| {})
+                });
+            }
+            let r = cap(shell.run_capture("e", "/tmp", "echo err >&2", Duration::from_secs(5)).unwrap());
+            assert_eq!(r.output, "err", "Stop {wait} ms into a long command");
+        }
+        shell.close("e");
     }
 
     /// The agent's commands reach bash as written: a `!` isn't taken as a

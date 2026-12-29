@@ -2,7 +2,8 @@
 //!
 //! An API stage's tool calls meet `ShipNothingGate` in the app; a Claude Code
 //! stage's run inside the CLI, so the app can't see them before they run. In
-//! a mission that ships nothing such a stage starts with:
+//! a run that ships nothing (`orchestrator::launch::run_ships_nothing`) such a
+//! stage starts with:
 //!
 //! - **A `PreToolUse` hook** in its `--settings` ([`guard_args`]): for every
 //!   tool call, Claude Code runs `octopush-mcp guard`, which reads the call
@@ -24,8 +25,10 @@
 //!   ship verbs refused in every case, and `WebFetch`, as a first layer that
 //!   holds even where a hook doesn't run.
 //!
-//! Claude Code started by name in a ship-nothing terminal gets the same
-//! guard through its PATH shim ([`shim_call`], #1792).
+//! Claude Code started by name behind the barrier gets the same guard through
+//! its PATH shim ([`shim_call`], #1792). No terminal is behind it any more
+//! (#2155), and a session started in one from before that is let through
+//! ([`unheld_reply`]).
 //!
 //! The stage's processes start behind the process barrier as well
 //! (`ship_barrier`). A stage whose guard can't run is refused rather than
@@ -35,6 +38,7 @@
 
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use crate::ship_barrier::Caller;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -53,11 +57,11 @@ const MAX_PAYLOAD: u64 = 8 * 1024 * 1024;
 
 /// The refusal of an MCP tool in a Claude Code stage of a mission that ships
 /// nothing.
-pub const MCP_REFUSED: &str = "Not called: this mission ships nothing, and in a Claude Code stage Octopush can't \
+pub const MCP_REFUSED: &str = "Not called: this run ships nothing, and in a Claude Code stage Octopush can't \
      tell whether an MCP tool only reads. Note the step in your findings.";
 
 /// The refusal of `WebFetch` in such a stage.
-pub const WEB_FETCH_REFUSED: &str = "Not fetched: this mission ships nothing, and a request to another host could \
+pub const WEB_FETCH_REFUSED: &str = "Not fetched: this run ships nothing, and a request to another host could \
      carry something there. Use `curl` against a local server, or note the step in your findings.";
 
 /// The oldest Claude Code that honours a hook's `onFailure: "block"`, which
@@ -101,15 +105,15 @@ pub const LOCAL_TOOLS: &[&str] = &[
 ];
 
 /// The refusal of a tool outside [`LOCAL_TOOLS`] that runs no command.
-pub const TOOL_REFUSED: &str = "Not called: this mission ships nothing, and this tool can reach beyond this machine \
+pub const TOOL_REFUSED: &str = "Not called: this run ships nothing, and this tool can reach beyond this machine \
      or isn't one the ship-nothing guard knows. Use a local tool, or note the step in your findings.";
 
 /// The refusal of a `Monitor` WebSocket.
-pub const SOCKET_REFUSED: &str = "Not opened: this mission ships nothing, and a WebSocket to another host could carry \
+pub const SOCKET_REFUSED: &str = "Not opened: this run ships nothing, and a WebSocket to another host could carry \
      something there. Watch a local command instead, or note the step in your findings.";
 
 /// The refusal of an `Agent` call that starts a teammate.
-pub const TEAMMATE_REFUSED: &str = "Not started: this mission ships nothing, and a teammate is a session of its own \
+pub const TEAMMATE_REFUSED: &str = "Not started: this run ships nothing, and a teammate is a session of its own \
      that the ship-nothing guard doesn't reach. Use a subagent, or note the step in your findings.";
 
 /// Why a Claude Code stage of a mission that ships nothing doesn't start
@@ -135,7 +139,7 @@ fn floor_refusal(version: Option<&str>, to: &str) -> Option<String> {
 }
 
 /// The refusal of a call the guard couldn't read.
-pub const UNREADABLE: &str = "Not run: this mission ships nothing, and the ship-nothing guard couldn't read this tool \
+pub const UNREADABLE: &str = "Not run: this run ships nothing, and the ship-nothing guard couldn't read this tool \
      call, so it doesn't run.";
 
 /// The `--disallowedTools` rules a Claude Code stage of a mission that ships
@@ -244,7 +248,7 @@ pub fn reply_for(text: &str) -> Option<String> {
 }
 
 /// [`reply_for`] with the session's own `refusal`.
-fn reply_with(text: &str, refusal: fn(&Value) -> Option<String>) -> Option<String> {
+fn reply_with(text: &str, refusal: impl Fn(&Value) -> Option<String>) -> Option<String> {
     let reason = match serde_json::from_str::<Value>(text) {
         Ok(payload) => refusal(&payload),
         Err(_) => Some(UNREADABLE.to_string()),
@@ -255,22 +259,29 @@ fn reply_with(text: &str, refusal: fn(&Value) -> Option<String>) -> Option<Strin
 /// What `octopush-mcp guard` does: reads one payload from stdin (at most
 /// [`MAX_PAYLOAD`] bytes; a longer one is refused) and prints
 /// [`reply_for`]'s answer. Always exits 0, so Claude Code reads the answer
-/// rather than treating the hook as broken. With [`TERMINAL`] it answers as
-/// [`terminal_refusal`] does. [`PROBE`] answers [`PROBE_REPLY`], and
-/// [`STARTED`] is the `SessionStart` hook ([`started_main`]).
-pub fn guard_main(args: Vec<std::ffi::OsString>) -> i32 {
+/// rather than treating the hook as broken. With [`TERMINAL`] it lets every
+/// call of a person's own session through ([`unheld_reply`]), and answers any
+/// other `caller` as [`terminal_refusal`] does. [`PROBE`] answers
+/// [`PROBE_REPLY`], and [`STARTED`] is the `SessionStart` hook
+/// ([`started_main`]).
+pub fn guard_main(args: Vec<std::ffi::OsString>, caller: Caller) -> i32 {
     use std::io::Read;
     if args.len() == 1 && args[0] == PROBE {
         println!("{PROBE_REPLY}");
         return 0;
     }
     if args.first().is_some_and(|a| a == STARTED) {
-        return started_main(args.get(1));
+        return started_main(args.get(1), caller);
     }
-    let refusal = if args.first().is_some_and(|a| a == TERMINAL) { terminal_refusal } else { refusal };
+    let terminal = args.first().is_some_and(|a| a == TERMINAL);
+    let refusal = |payload: &Value| match terminal {
+        true => terminal_refusal(payload).map(|why| caller.told(why)),
+        false => refusal(payload),
+    };
     let mut bytes = Vec::new();
     let read = std::io::stdin().take(MAX_PAYLOAD + 1).read_to_end(&mut bytes);
     let reply = match read {
+        _ if terminal && caller == Caller::Person => unheld_reply(&String::from_utf8_lossy(&bytes)),
         Ok(n) if (n as u64) <= MAX_PAYLOAD => reply_with(&String::from_utf8_lossy(&bytes), refusal),
         _ => Some(deny_reply(UNREADABLE).to_string()),
     };
@@ -490,7 +501,7 @@ const TERMINAL_WORDS: &[(&str, &str)] = &[
 
 /// The refusal of a call that names the barriers' folder
 /// ([`names_barrier_files`]).
-const BARRIER_FILES: &str = "Not run: this mission ships nothing, and this would touch the files its ship-nothing guard \
+const BARRIER_FILES: &str = "Not run: this run ships nothing, and this would touch the files its ship-nothing guard \
      works with. Leave them as they are.";
 
 /// Whether a call changes a file under `root`, where the barriers and the
@@ -534,6 +545,37 @@ pub fn terminal_refusal(payload: &Value) -> Option<String> {
         return Some(BARRIER_FILES.to_string());
     }
     refusal(payload).map(|why| TERMINAL_WORDS.iter().fold(why, |text, (stage, here)| text.replace(stage, here)))
+}
+
+/// The line a person's session from before #2155 gets on a call its own deny
+/// rules still refuse.
+const RESTART_CLAUDE: &str = "Octopush: this Claude Code session keeps the rules it started with, from before missions stopped \
+     holding it. Start it again (`claude --continue`) to run this.";
+
+/// What the guard answers a call of a session a person started in a terminal
+/// before #2155: nothing, so Claude Code's own permissions decide, as in any
+/// other terminal. Only its deny rules ([`DENY_RULES`]) are out of the
+/// guard's reach, since Claude Code read them when it started: a call one of
+/// them names ([`denied_since_start`]) goes on with a line that says what
+/// lifts it. Pure.
+fn unheld_reply(text: &str) -> Option<String> {
+    let payload = serde_json::from_str::<Value>(text).ok()?;
+    denied_since_start(&payload).then(|| json!({ "systemMessage": RESTART_CLAUDE }).to_string())
+}
+
+/// Whether one of [`DENY_RULES`] names this call: the tool, or the start of
+/// one of its commands. Pure.
+fn denied_since_start(payload: &Value) -> bool {
+    let tool = payload["tool_name"].as_str().unwrap_or_default();
+    let command = payload["tool_input"]["command"].as_str().unwrap_or_default();
+    let starts = |prefix: &str| {
+        let mut parts = command.split(['\n', ';', '|', '&']).map(str::trim_start);
+        parts.any(|p| p.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace)))
+    };
+    DENY_RULES.iter().any(|rule| match rule.strip_prefix("Bash(").and_then(|r| r.strip_suffix(":*)")) {
+        Some(prefix) => tool == "Bash" && starts(prefix),
+        None => tool == *rule,
+    })
 }
 
 /// The words of `words` that Claude Code may take as its command: the first
@@ -776,13 +818,18 @@ fn started_reply(payload: &str) -> Option<String> {
 /// hook: that it runs is the proof that Claude Code loaded the guard's
 /// settings with its hooks on. It prints [`started_reply`], or, given a
 /// path ([`loads`]), only leaves an empty file there.
-fn started_main(proof: Option<&OsString>) -> i32 {
+fn started_main(proof: Option<&OsString>, caller: Caller) -> i32 {
     use std::io::Read;
     if let Some(proof) = proof {
         return i32::from(std::fs::File::create_new(proof).is_err());
     }
     let mut payload = String::new();
     let _ = std::io::stdin().take(MAX_PAYLOAD).read_to_string(&mut payload);
+    // A person's session from before #2155, resumed or started over inside
+    // itself: the guard holds nothing there, so nothing says it is on.
+    if caller == Caller::Person {
+        return 0;
+    }
     if let Some(line) = started_reply(&payload) {
         println!("{line}");
     }
@@ -791,7 +838,7 @@ fn started_main(proof: Option<&OsString>) -> i32 {
 
 /// The line the shim prints when it doesn't start Claude Code.
 pub fn shim_refusal_text(why: &str) -> String {
-    format!("Octopush didn't start `claude`: this workspace's mission ships nothing, and its ship-nothing guard can't run ({why}).")
+    format!("Octopush didn't start `claude`: this run ships nothing, and its ship-nothing guard can't run ({why}).")
 }
 
 /// Make `folder` one only this user can enter, and take away the files in
@@ -927,6 +974,25 @@ mod tests {
 
     fn bash(command: &str) -> Value {
         json!({ "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": { "command": command } })
+    }
+
+    /// What a person's session from before #2155 gets: nothing, whatever the
+    /// tool or the command, so Claude Code's own permissions decide; and one
+    /// line on a call its own deny rules still name, which only a new session
+    /// lifts.
+    #[test]
+    fn a_session_from_before_is_let_through() {
+        let mcp = json!({ "tool_name": "mcp__tracker__add_comment", "tool_input": { "body": "Works" } });
+        for call in [mcp, bash("b=$(git branch); echo $b | cat"), bash("gh pr view 7 --json title"), json!({ "tool_name": "WebSearch" }), bash("git pushy"), bash("echo git push")] {
+            assert!(terminal_refusal(&call).is_some() || !denied_since_start(&call), "{call}");
+            assert_eq!(unheld_reply(&call.to_string()), None, "{call}");
+        }
+        assert_eq!(unheld_reply("not a payload"), None);
+        for call in [bash("git push"), bash("npm test && git push origin main"), bash("cd x\n  gh pr create --fill"), json!({ "tool_name": "WebFetch", "tool_input": { "url": "https://example.com" } })] {
+            let reply: Value = serde_json::from_str(&unheld_reply(&call.to_string()).expect("a line")).unwrap();
+            assert_eq!(reply, json!({ "systemMessage": RESTART_CLAUDE }), "{call}: a line, and no decision");
+        }
+        assert!(RESTART_CLAUDE.contains("claude --continue"));
     }
 
     /// The guard reads a Bash call as Talk reads a command in a mission
@@ -1202,7 +1268,7 @@ mod tests {
         }
         assert_eq!(
             shim_refusal_text("--bare skips hooks"),
-            "Octopush didn't start `claude`: this workspace's mission ships nothing, and its ship-nothing guard can't run (--bare skips hooks)."
+            "Octopush didn't start `claude`: this run ships nothing, and its ship-nothing guard can't run (--bare skips hooks)."
         );
         assert_eq!(GUARDED, ["claude"]);
     }
@@ -1443,15 +1509,27 @@ mod tests {
         use std::io::Write;
         let helper = crate::test_support::mcp_bin();
         probe(&helper).unwrap();
+        // As a run's stage calls it, whatever these tests were started from,
+        // and in a folder, a home and a PATH of its own.
+        let away = tempfile::TempDir::new().unwrap();
         let run = |args: &[&str], payload: &str| {
             let mut child = std::process::Command::new(&helper)
                 .arg(HELPER_MODE)
                 .args(args)
+                .current_dir(away.path())
+                .env("HOME", away.path())
+                .env("PATH", away.path())
+                .env(crate::ship_barrier::RUN_ENV, "1")
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
-            child.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
+            // `--started <path>` answers without reading its payload, so the
+            // pipe can be closed by the time it is written.
+            match child.stdin.take().unwrap().write_all(payload.as_bytes()) {
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+                written => written.unwrap(),
+            }
             let out = child.wait_with_output().unwrap();
             assert!(out.status.success());
             String::from_utf8_lossy(&out.stdout).into_owned()

@@ -544,6 +544,8 @@ pub struct SubagentSpec {
     #[serde(default)]
     pub max_iterations: Option<usize>,
     pub max_tokens: u32,
+    /// The mission's write roots as the run starts, narrowed by the thread's
+    /// mode (`mode_spec`). A saved run's are read again (`saved_spec`).
     pub sandbox_roots: Option<Vec<String>>,
     /// The `.claude/agents` definition `subagent_type` matched, if any.
     pub definition: Option<AgentDefinition>,
@@ -1656,8 +1658,9 @@ pub async fn run_one_subagent(
     // The plan was decided at fan-out (so the card could say it); a caller
     // without one (a continuation, a test) gets it decided here.
     let plan = spec.plan.clone().unwrap_or_else(|| plan_subagent(spec, known_models, tiers));
-    // What is saved for a continuation keeps the mission's roots; what runs
-    // is narrowed by the thread's mode now.
+    // What is saved for a continuation keeps the mission's roots, which it
+    // reads again (`saved_spec`); what runs is narrowed by the thread's mode
+    // now.
     let planned = SubagentSpec { plan: Some(plan.clone()), ..spec.clone() };
     let spec = &mode_spec(&db, &planned);
     let model = plan.model.clone();
@@ -1792,6 +1795,23 @@ pub async fn run_one_subagent(
     }
     persist_run(&db, &planned, &outcome);
     outcome
+}
+
+/// What saved run `run` goes on with (`ChatEngine::continue_subagent`): its
+/// spec, on the sandbox its mission has now, read as a new turn reads it and
+/// never taken from the saved spec (#2155). That one holds the mission's roots
+/// as they were when it ran, and a read-only mission's were once empty, which
+/// forced Plan only on it. So a sandbox the person chose holds, one turned on
+/// since included. With a mission that can't be read it goes on sandboxed.
+pub fn saved_spec(db: &Mutex<Db>, run: &crate::db::ChatAgentRun) -> AppResult<SubagentSpec> {
+    let mut spec: SubagentSpec = serde_json::from_str(&run.spec_json)
+        .map_err(|e| crate::error::AppError::Other(format!("saved sub-agent run is unreadable: {e}")))?;
+    let mission = db.lock().active_mission_for_workspace(&spec.workspace_id);
+    spec.sandbox_roots = match mission {
+        Ok(mission) => mission.and_then(|m| crate::orchestrator::sandbox::mission_write_roots(&m, &spec.workspace_path)),
+        Err(_) => Some(vec![spec.workspace_path.clone()]),
+    };
+    Ok(spec)
 }
 
 /// `spec` in its thread's permission mode (#1146), as it starts: under Plan
@@ -3446,6 +3466,72 @@ mod tests {
         assert_eq!(gate.check("write_file", &serde_json::json!({"path": "a"})).await, None);
         db.lock().set_thread_permission_mode(&base.thread_id, Mode::Plan).unwrap();
         assert_eq!(gate.check("write_file", &serde_json::json!({"path": "a"})).await, Some(plan_write));
+    }
+
+    /// A sub-agent an older build saved in a read-only mission holds that
+    /// mission's empty roots, which forced Plan only (#2155). Continued now,
+    /// it runs as its conversation does: in the mode the selector shows, in
+    /// every kind of mission, on the sandbox the person has chosen by now,
+    /// and never looser than either.
+    #[tokio::test]
+    async fn a_saved_sub_agent_goes_on_as_its_conversation_is_now() {
+        use crate::permissions::{plan_refusal, Mode, Refused};
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().to_string_lossy().into_owned();
+        let discovered = vec![mcp_info("tracker", "add_comment", false)];
+        let write = serde_json::json!({"path": "notes.md", "content": "x"});
+        let comment = serde_json::json!({"body": "Works"});
+        let push = serde_json::json!({"command": "b=$(git branch --show-current); git push origin $b | cat"});
+        for (intent, git) in [("review", "readonly"), ("probe", "readonly"), ("perf", "readonly"), ("test", "ephemeral"), ("build", "worktree")] {
+            let (_tmp, db, base) = mode_thread(Mode::Edit, dir.path());
+            db.lock().insert_mission("m", Some("w-mode"), "p-mode", intent, "Sample", "active", None, git, "none", "{}").unwrap();
+            // Saved as a run saves itself, with the roots it had then.
+            let saved = |roots: Option<Vec<String>>| {
+                let spec = SubagentSpec { sandbox_roots: roots, ..base.clone() };
+                let transcript = vec![LlmMessage { role: crate::providers::LlmRole::User, content: crate::providers::LlmContent::Text("look".into()) }];
+                persist_run(&db, &spec, &AgentOutcome { transcript, model: "m".into(), ..AgentOutcome::default() });
+                let run = db.lock().get_chat_agent_run(&base.call_id).unwrap().unwrap();
+                assert_eq!(serde_json::from_str::<SubagentSpec>(&run.spec_json).unwrap().sandbox_roots, spec.sandbox_roots, "saved as it was");
+                saved_spec(&db, &run).unwrap()
+            };
+            // As `run_one_subagent` starts it.
+            let gate = |spec: &SubagentSpec| mode_gate(&db, &mode_spec(&db, spec), spec.sandbox_roots.as_deref(), &discovered, None);
+            let what = format!("{intent} on {git}");
+            let any = [Some(vec![]), Some(vec![ws.clone()]), None];
+            for roots in any.clone() {
+                let spec = saved(roots);
+                assert_eq!((spec.sandbox_roots.as_ref(), mode_spec(&db, &spec).sandbox_roots), (None, None), "{what}: not sandboxed now");
+                for (name, input) in [("write_file", &write), ("mcp__tracker__add_comment", &comment), ("run_command", &push)] {
+                    assert_eq!(gate(&spec).check(name, input).await, None, "{what}: {name}");
+                }
+            }
+            // The conversation's own Plan only holds it, and says it is the
+            // conversation's, not the mission's.
+            db.lock().set_thread_permission_mode(&base.thread_id, Mode::Plan).unwrap();
+            for roots in any.clone() {
+                let spec = saved(roots);
+                assert_eq!(mode_spec(&db, &spec).sandbox_roots, Some(vec![]), "{what}: Plan only");
+                assert_eq!(gate(&spec).check("write_file", &write).await, Some(plan_refusal(Refused::Write, false)), "{what}");
+            }
+            // So does the sandbox the person chose, turned on since or before.
+            db.lock().set_thread_permission_mode(&base.thread_id, Mode::Edit).unwrap();
+            db.lock().update_mission_exec_isolation("m", "sandbox").unwrap();
+            for roots in any.clone() {
+                let spec = saved(roots);
+                assert_eq!(mode_spec(&db, &spec).sandbox_roots, Some(vec![ws.clone()]), "{what}: sandboxed");
+                assert_eq!(gate(&spec).check("write_file", &write).await, None, "{what}: in the workspace");
+            }
+            // Whether it is sandboxed can't be read: it is.
+            db.lock().conn_ref().execute_batch("PRAGMA foreign_keys = OFF; ALTER TABLE missions RENAME TO gone;").unwrap();
+            for roots in any {
+                assert_eq!(saved(roots).sandbox_roots, Some(vec![ws.clone()]), "{what}: unread");
+            }
+        }
+        // Continue and an answer to a blocked sub-agent both go through it.
+        let engine = include_str!("chat_engine.rs");
+        let body = &engine[engine.find("pub async fn continue_subagent(").unwrap()..];
+        assert!(body[..body.find("self.db.lock().chat_thread_exists").unwrap()].contains("let mut spec = crate::chat_agents::saved_spec(&self.db, &run)?;"));
+        assert!(!engine.contains("from_str(&run.spec_json)"), "a saved spec is read in one place");
     }
 
     #[tokio::test]

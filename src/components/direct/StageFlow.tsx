@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowUp, Pencil } from "lucide-react";
+import { ArrowUp, Pencil, Unplug } from "lucide-react";
 import type { PipelineStage } from "../../lib/ipc";
 import { TOOLS } from "../builder/graph";
 import { iconForRole } from "../../lib/roleIcons";
@@ -27,6 +27,9 @@ interface Props {
    *  leaves its level to Claude Code: a model picked for this run says nothing
    *  about the crew. Absent = no pin offered. */
   pin?: { savedStages: PipelineStage[]; save: (stage: PipelineStage, level: Effort) => Promise<boolean> };
+  /** The line saying which MCP servers a stage running `model` goes without
+   *  (a read-only Claude Code stage, #2044), or null. Absent = none said. */
+  mcpWithheld?: (stage: PipelineStage, model: string) => string | null;
 }
 
 /** The escalation-policy label for a stage running `model`: the escalate model
@@ -55,7 +58,7 @@ function stageEffort(s: PipelineStage, model: string, managed: ManagedClaudeEffo
  *  review. The pencil unfolds the crew editor (Reveal): wrapping stage cards
  *  whose ModelPicker overrides that stage in place. Progressive disclosure
  *  over a standing table (§9); nothing lost, one click away. */
-export function StageFlow({ stages, overrides, onOverride, pin }: Props) {
+export function StageFlow({ stages, overrides, onOverride, pin, mcpWithheld }: Props) {
   const sorted = [...stages].sort((a, b) => a.position - b.position);
   const [editing, setEditing] = useState(false);
   // The crew editor mounts lazily on first open, then stays mounted so later
@@ -100,6 +103,7 @@ export function StageFlow({ stages, overrides, onOverride, pin }: Props) {
             // Said in the tooltip and on the card: on the line a mark more cuts
             // the stage's name in a 960px window.
             const escDefault = escalatedClaudeDefaultEffort(s, model, managed, cliVersion);
+            const withheld = mcpWithheld?.(s, model) ?? null;
             return (
               <span key={s.id} className="flex items-center">
                 {i > 0 && <span className="mx-2.5 h-px w-[22px] shrink-0 bg-octo-hairline" aria-hidden="true" />}
@@ -145,6 +149,18 @@ export function StageFlow({ stages, overrides, onOverride, pin }: Props) {
                     ⟲ ×{s.loopMaxIterations}
                   </span>
                 )}
+                {withheld && (
+                  <span
+                    className="octo-fade-in ml-1.5 text-octo-mute"
+                    title={withheld}
+                    role="img"
+                    aria-label={withheld}
+                    data-tour="direct-launcher-mcp-withheld"
+                    data-testid="launcher-mcp-withheld"
+                  >
+                    <Unplug size={11} strokeWidth={1.75} aria-hidden className="inline align-[-1px]" />
+                  </span>
+                )}
               </span>
             );
           })}
@@ -176,6 +192,7 @@ export function StageFlow({ stages, overrides, onOverride, pin }: Props) {
                 managed={managed}
                 byDefault={defaultEffort(s, overrides[s.position] ?? s.agentModel)}
                 escalatedByDefault={escalatedClaudeDefaultEffort(s, overrides[s.position] ?? s.agentModel, managed, cliVersion)}
+                mcpWithheld={mcpWithheld?.(s, overrides[s.position] ?? s.agentModel) ?? null}
                 onModel={(m) => onOverride(s.position, m)}
                 onPin={pinFor(s.position)}
               />
@@ -194,6 +211,7 @@ function CrewCard({
   managed,
   byDefault,
   escalatedByDefault,
+  mcpWithheld,
   onModel,
   onPin,
 }: {
@@ -206,6 +224,8 @@ function CrewCard({
   byDefault: Effort | null;
   /** The same for its retry, when only that is left to Claude Code. */
   escalatedByDefault: Effort | null;
+  /** The MCP servers this stage goes without, as a line (#2044), or null. */
+  mcpWithheld: string | null;
   onModel: (m: string) => void;
   onPin?: (level: Effort) => Promise<boolean>;
 }) {
@@ -335,6 +355,11 @@ function CrewCard({
           title="Set it in the builder, under Escalate on failure"
         >
           {escalatedDefaultEffortNote(escalatedByDefault)}
+        </span>
+      )}
+      {mcpWithheld && (
+        <span className="octo-fade-in text-[12px] leading-snug text-octo-mute" data-testid="crew-card-mcp-withheld">
+          {mcpWithheld}
         </span>
       )}
     </div>

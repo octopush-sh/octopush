@@ -1,11 +1,14 @@
-//! The process barrier of a mission that ships nothing (#1238, slice 2).
+//! The process barrier of a run that ships nothing (#1238, slice 2).
 //!
-//! Talk's command check (`permissions::decide`) reads the commands an agent
+//! The command check (`permissions::decide`) reads the commands an agent
 //! asks for, not the processes they start: a release script that pushes
-//! three calls deep is a command the check never sees. So every process a
-//! ship-nothing workspace spawns (the Talk shell, the confined runner,
-//! sub-agent commands, CLI stages, Run terminals and the setup terminal)
-//! starts behind this barrier:
+//! three calls deep is a command the check never sees. So every process such
+//! a run's stages spawn starts behind this barrier. Only a run nobody watches
+//! is one (`orchestrator::launch::run_ships_nothing`): no mission puts a
+//! person's own work behind it any more (#2155), so the parts below that
+//! belong to terminals, Talk and Review have nothing to hold until they are
+//! removed. What is still open from before that is let through
+//! ([`Caller`]).
 //!
 //! - **PATH shims**, first on its PATH ([`SHIMMED`]): one small script per
 //!   program the ship-nothing check has a rule for. Each hands its
@@ -299,19 +302,18 @@ pub(crate) fn helper() -> Result<PathBuf, String> {
 
 /// What a terminal of workspace `workspace_id` (a Run terminal, the setup
 /// terminal) starts with on top of its own variables: the barrier's
-/// ([`Barrier::terminal_env`]) when the workspace's active mission ships
-/// nothing, else nothing. A mission that can't be read counts as one that
-/// ships nothing (`permissions::mission_ships_nothing`). `Err` when the
-/// barrier can't be set up: the terminal doesn't start.
+/// ([`Barrier::terminal_env`]) when its mission holds what a person starts
+/// there, which none does (#2155, `permissions::mission_ships_nothing`), so
+/// nothing. `Err` when the barrier can't be set up: the terminal doesn't start.
 pub fn terminal_env_for(db: &parking_lot::Mutex<crate::db::Db>, workspace_id: &str) -> Result<HashMap<String, String>, String> {
     Ok(match barrier_for(db, workspace_id)? {
-        Some(barrier) => barrier.terminal_env(&std::env::var("PATH").unwrap_or_default()),
+        Some(barrier) => env_behind(&barrier),
         None => HashMap::new(),
     })
 }
 
-/// The barrier of workspace `workspace_id` when its active mission ships
-/// nothing (one that can't be read counts as one that does), else `None`.
+/// The barrier of what a person starts in workspace `workspace_id`: `None`,
+/// since no mission holds it (#2155, `permissions::mission_ships_nothing`).
 /// `Err` when the barrier can't be set up.
 pub(crate) fn barrier_for(db: &parking_lot::Mutex<crate::db::Db>, workspace_id: &str) -> Result<Option<Barrier>, String> {
     let (mission, worktree) = {
@@ -323,63 +325,159 @@ pub(crate) fn barrier_for(db: &parking_lot::Mutex<crate::db::Db>, workspace_id: 
     if !crate::permissions::mission_ships_nothing(&mission) {
         return Ok(None);
     }
-    let worktree = worktree.ok_or_else(|| "the workspace has no worktree".to_string())?;
+    let worktree = worktree.ok_or_else(|| NO_WORKTREE.to_string())?;
     Barrier::for_workspace(Path::new(&worktree)).map(Some)
+}
+
+/// What the app starts in a folder is held to: a workspace whose mission ships
+/// nothing.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Held {
+    pub worktree: PathBuf,
+    /// Archived, as every workspace of the folder is then: nobody sees it.
+    pub archived: bool,
+}
+
+/// What to hold what the app starts in the folder `root` to, when a mission
+/// there ships nothing; `None` when none does, or `root` is no workspace's
+/// worktree (#2080). `Err` when the database can't say.
+///
+/// The caller has a folder and no workspace's id, and what it starts acts on
+/// the folder, so where the answer isn't clear it is the one that holds:
+/// - every live workspace of the folder counts, however each writes it
+///   (`same_folder::Here`), and one whose mission ships nothing is enough; an
+///   archived one beside a live one doesn't count;
+/// - with archived ones alone (archived while something still runs there), the
+///   missions each had last decide.
+///
+/// The disk is asked only about the workspaces that can change the answer:
+/// none, where no mission ships nothing.
+fn held(db: &parking_lot::Mutex<crate::db::Db>, root: &str) -> crate::error::AppResult<Option<Held>> {
+    held_by(crate::same_folder::Here::new(root), db)
+}
+
+/// [`held`] for the folder `here`.
+pub(crate) fn held_by(mut here: crate::same_folder::Here, db: &parking_lot::Mutex<crate::db::Db>) -> crate::error::AppResult<Option<Held>> {
+    let rows = db.lock().workspace_folders_held()?;
+    let mut first = |archived: bool, ships_nothing: bool| {
+        let rows = rows.iter().filter(|(row, held)| row.archived == archived && *held == ships_nothing);
+        here.first(rows.map(|(row, _)| (row.worktree.as_str(), Held { worktree: PathBuf::from(&row.worktree), archived })))
+    };
+    if let Some(live) = first(false, true) {
+        return Ok(Some(live));
+    }
+    if !rows.iter().any(|(row, held)| row.archived && *held) || first(false, false).is_some() {
+        return Ok(None);
+    }
+    Ok(first(true, true))
+}
+
+/// [`held`], where what can't be read holds nothing (#2155).
+fn held_if_read(db: &parking_lot::Mutex<crate::db::Db>, root: &str) -> Option<Held> {
+    held(db, root).unwrap_or(None)
+}
+
+/// Whether the mission of a live workspace whose worktree is the folder `path`
+/// holds what a person starts there. What can't be read doesn't.
+pub fn live_mission_ships_nothing_at(db: &parking_lot::Mutex<crate::db::Db>, path: &str) -> bool {
+    let Ok(rows) = db.lock().workspace_folders_held() else { return false };
+    let live = rows.iter().filter(|(row, held)| !row.archived && *held);
+    crate::same_folder::Here::new(path).first(live.map(|(row, _)| (row.worktree.as_str(), ()))).is_some()
 }
 
 /// The barrier Review's own git actions run behind in `root` (#1853):
 /// Commit, Amend, Continue, Abort, Fetch, Pull, switching branch and
-/// cherry-pick, which otherwise run in the user's login shell. Its
-/// workspace's ([`barrier_for`]) when `root` is the worktree of a workspace
-/// whose mission ships nothing; `None` for any other folder, as for its
-/// terminals. `Err` when the barrier can't be set up: the action doesn't run
-/// ([`git_refusal`]).
+/// cherry-pick, which otherwise run in the user's login shell. The one of the
+/// worktree `root` is held to ([`held`]); `None` for any other folder, as for
+/// its terminals. `Err` when the barrier can't be set up: the action doesn't
+/// run ([`git_refusal`]).
 pub fn review_git_barrier(db: &parking_lot::Mutex<crate::db::Db>, root: &str) -> Result<Option<Barrier>, String> {
-    let workspace = db.lock().workspace_by_path(root).ok().flatten().map(|(id, _)| id);
-    match workspace {
-        Some(id) => barrier_for(db, &id),
-        None => Ok(None),
-    }
+    held_if_read(db, root).map(|held| barrier_of(&held)).transpose()
 }
+
+/// The barrier of what a folder is held to. Why it couldn't be set up names an
+/// archived workspace, which the person can't see.
+fn barrier_of(held: &Held) -> Result<Barrier, String> {
+    Barrier::for_workspace(&held.worktree).map_err(|why| archived_too(held, why))
+}
+
+/// `why` something was refused in a folder that is held, and that its workspace
+/// is archived when it is.
+pub(crate) fn archived_too(held: &Held, why: String) -> String {
+    if held.archived { format!("{why}. {ARCHIVED}") } else { why }
+}
+
+/// What a refusal adds in a folder whose workspaces are all archived.
+const ARCHIVED: &str = "This folder's workspace is archived: restore it, or open a new one here";
 
 /// Why one of Review's git actions didn't run in a ship-nothing workspace.
 pub fn git_refusal(why: &str) -> String {
     format!("This workspace's mission ships nothing, and Review's git couldn't be put behind the process barrier ({why}).")
 }
 
-/// [`terminal_env_for`] for a Run session opened on `root`, when `root` is
-/// a workspace's worktree; nothing for any other folder.
+/// [`terminal_env_for`] for a Run session opened on `root`: the barrier of the
+/// worktree it is held to ([`held`]); nothing for any other folder.
 pub fn terminal_env_for_root(db: &parking_lot::Mutex<crate::db::Db>, root: &str) -> Result<HashMap<String, String>, String> {
-    let workspace = db.lock().workspace_by_path(root).ok().flatten().map(|(id, _)| id);
-    match workspace {
-        Some(id) => terminal_env_for(db, &id),
-        None => Ok(HashMap::new()),
-    }
+    Ok(review_git_barrier(db, root)?.map(|barrier| env_behind(&barrier)).unwrap_or_default())
 }
+
+fn env_behind(barrier: &Barrier) -> HashMap<String, String> {
+    barrier.terminal_env(&std::env::var("PATH").unwrap_or_default())
+}
+
+/// What the sweep (`commands::restart_unheld_terminals`) holds a Run session
+/// open on `root` to: its barrier's environment, or why that couldn't be set
+/// up. `None` leaves the session as it is: no mission there ships nothing, or
+/// the database can't say this time. Nothing new starts here, so what can't be
+/// read is no reason to stop what runs; the next round asks again.
+pub fn sweep_env_at(db: &parking_lot::Mutex<crate::db::Db>, root: &str) -> Option<Result<HashMap<String, String>, String>> {
+    let held = read_this_time(held(db, root))??;
+    Some(barrier_of(&held).map(|barrier| env_behind(&barrier)))
+}
+
+/// [`sweep_env_at`] for a terminal of workspace `workspace_id`.
+pub fn sweep_env_for(db: &parking_lot::Mutex<crate::db::Db>, workspace_id: &str) -> Option<Result<HashMap<String, String>, String>> {
+    let (mission, workspace) = {
+        let db = db.lock();
+        (db.active_mission_for_workspace(workspace_id), db.get_workspace(workspace_id))
+    };
+    let mission = Ok(read_this_time(mission)?);
+    let worktree = read_this_time(workspace)?.and_then(|w| w.worktree_path);
+    if !crate::permissions::mission_ships_nothing(&mission) {
+        return None;
+    }
+    let barrier = worktree.ok_or_else(|| NO_WORKTREE.to_string()).and_then(|w| Barrier::for_workspace(Path::new(&w)));
+    Some(barrier.map(|barrier| env_behind(&barrier)))
+}
+
+fn read_this_time<T>(read: crate::error::AppResult<T>) -> Option<T> {
+    read.inspect_err(|e| tracing::warn!(error = %e, "the database can't say what a terminal's mission is; it is left as it is")).ok()
+}
+
+const NO_WORKTREE: &str = "the workspace has no worktree";
 
 /// Why a terminal of a ship-nothing workspace didn't start.
 pub fn terminal_refusal(why: &str) -> String {
     format!("This workspace's mission ships nothing, and its terminal couldn't be put behind the process barrier ({why}).")
 }
 
-/// What Review's push and the PR composer get in a workspace whose mission
-/// ships nothing (#1592). The frontend says the same
-/// (`src/lib/missionIntent.ts`, `PUBLISH_REFUSAL`); a Vitest beside it reads
-/// this line, so a Rust change that drifts fails there.
+/// What Review's push and the PR composer get in a folder that is held
+/// ([`held`], #1592).
 pub const PUBLISH_REFUSAL: &str = "This mission ships nothing, so Octopush doesn't push or open pull requests from it.";
 
+/// The same in a folder whose only workspace is archived: "this mission" would
+/// name one the person can't see.
+pub const ARCHIVED_PUBLISH_REFUSAL: &str = "This folder's workspace is archived and its mission ships nothing, so Octopush doesn't push or open pull requests from it. Restore the workspace, or open a new one here.";
+
 /// Refuse a push or a pull request the app itself would start from `root`
-/// (#1592) when it is a workspace's worktree whose active mission ships
-/// nothing ([`PUBLISH_REFUSAL`]). A mission that can't be read counts as
-/// one that ships nothing (`permissions::mission_ships_nothing`); a folder
-/// that is no workspace's worktree is let through, as its terminals are.
+/// (#1592) when the folder is held ([`held`], [`PUBLISH_REFUSAL`],
+/// [`ARCHIVED_PUBLISH_REFUSAL`]). None is (#2155): the push goes through the
+/// secret guard, as in every mission.
 pub fn refuse_publish(db: &parking_lot::Mutex<crate::db::Db>, root: &str) -> Result<(), String> {
-    let db = db.lock();
-    let Some((id, _)) = db.workspace_by_path(root).ok().flatten() else { return Ok(()) };
-    if crate::permissions::mission_ships_nothing(&db.active_mission_for_workspace(&id)) {
-        return Err(PUBLISH_REFUSAL.to_string());
+    match held_if_read(db, root) {
+        Some(held) => Err(if held.archived { ARCHIVED_PUBLISH_REFUSAL } else { PUBLISH_REFUSAL }.to_string()),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// What Review's test drawer runs its command with on top of the app's own
@@ -389,7 +487,7 @@ pub fn refuse_publish(db: &parking_lot::Mutex<crate::db::Db>, root: &str) -> Res
 /// when the barrier can't be set up: the command doesn't run.
 pub fn test_command_env(db: &parking_lot::Mutex<crate::db::Db>, root: &str) -> Result<HashMap<String, String>, String> {
     let mut env = terminal_env_for_root(db, root)?;
-    if let Some(block) = crate::workspace_ports::ensure_for_root(&db.lock(), root) {
+    if let Some(block) = crate::workspace_ports::ensure_for_root(db, root) {
         block.apply_env(&mut env);
     }
     Ok(env)
@@ -1152,20 +1250,20 @@ pub fn spawn_shell(env: &HashMap<String, String>, shell: Option<&str>) -> Option
 /// Why a setup script or a test command didn't run behind its prelude
 /// ([`setup_prelude`]): the finish step couldn't be read (the file is
 /// gone).
-pub const PRELUDE_UNREAD: &str = "Not run: this mission ships nothing, and the process barrier's finish step couldn't be read.";
+pub const PRELUDE_UNREAD: &str = "Not run: this run ships nothing, and the process barrier's finish step couldn't be read.";
 /// … after the profile, PATH doesn't start with the shims (a profile that
 /// marked PATH readonly).
 pub const PRELUDE_PATH: &str =
-    "Not run: this mission ships nothing, and after the shell's profile its PATH doesn't start with the shims (a variable marked readonly can't be changed).";
+    "Not run: this run ships nothing, and after the shell's profile its PATH doesn't start with the shims (a variable marked readonly can't be changed).";
 /// … after the profile, a token is still set (a profile that marked one
 /// readonly).
 pub const PRELUDE_TOKEN: &str =
-    "Not run: this mission ships nothing, and after the shell's profile a token is still set (a variable marked readonly can't be unset).";
+    "Not run: this run ships nothing, and after the shell's profile a token is still set (a variable marked readonly can't be unset).";
 /// … after the profile, the finish step didn't hold whole (#2038, [`HELD`]
 /// unset): the askpass refuser, `GIT_SSH_COMMAND` or the push rewrite isn't
 /// in place, or the report's nonce is still set (a profile that marked one
 /// readonly).
-pub const PRELUDE_HELD: &str = "Not run: this mission ships nothing, and after the shell's profile the push rewrite, the askpass refuser or the SSH command isn't in place, or the report's nonce is still set (a variable marked readonly can't be changed).";
+pub const PRELUDE_HELD: &str = "Not run: this run ships nothing, and after the shell's profile the push rewrite, the askpass refuser or the SSH command isn't in place, or the report's nonce is still set (a variable marked readonly can't be changed).";
 /// What the prelude says, and goes on, when a credential blind isn't held
 /// after the profile (#1790), as the terminal does.
 pub const PRELUDE_BLINDS: &str = "This mission ships nothing, but cargo, glab or podman may use your sign-in here outside Octopush's check: the shell's \
@@ -1325,7 +1423,7 @@ pub fn restart_unheld(
 /// doesn't run, as a sandbox that can't be set up doesn't.
 pub fn unavailable(why: &str) -> String {
     format!(
-        "Not run: this mission ships nothing, and its process barrier couldn't be set up ({why}). \
+        "Not run: this run ships nothing, and its process barrier couldn't be set up ({why}). \
          Nothing ran; note the step in your findings."
     )
 }
@@ -1470,10 +1568,12 @@ impl Barrier {
 
     /// Put `command` behind the barrier: [`Self::env`] over `path` (the
     /// PATH it would get) after the app's own `GIT_CONFIG_*` entries, and
-    /// [`SCRUBBED`] removed ([`scrubbed_names`]).
+    /// [`SCRUBBED`] removed ([`scrubbed_names`]). It carries a run's mark
+    /// ([`RUN_ENV`]) and never a terminal's ([`BIN_ENV`]), which an app
+    /// started from one would pass on.
     pub fn apply(&self, command: &mut std::process::Command, path: &str) {
         let count = std::env::var("GIT_CONFIG_COUNT").ok();
-        command.envs(self.env(path, count.as_deref()));
+        command.envs(self.env(path, count.as_deref())).env(RUN_ENV, "1").env_remove(BIN_ENV);
         for name in scrubbed_names() {
             command.env_remove(name);
         }
@@ -1498,7 +1598,7 @@ impl Barrier {
     /// [`Self::apply`] for a CLI stage's process, whose `GIT_CONFIG_*`
     /// entries may come from the login shell (`count`).
     pub fn apply_tokio(&self, command: &mut tokio::process::Command, path: &str, count: Option<&str>) {
-        command.envs(self.env(path, count));
+        command.envs(self.env(path, count)).env(RUN_ENV, "1").env_remove(BIN_ENV);
         for name in scrubbed_names() {
             command.env_remove(name);
         }
@@ -2630,6 +2730,10 @@ const USER_ZDOTDIR: &str = "OCTOPUSH_USER_ZDOTDIR";
 /// The variables the zsh startup files read the shims and the refuser from.
 pub(crate) const BIN_ENV: &str = "OCTOPUSH_SHIP_NOTHING_BIN";
 const ASKPASS_ENV: &str = "OCTOPUSH_SHIP_NOTHING_ASKPASS";
+/// The mark of a run's stage: every process it starts behind the barrier
+/// carries it ([`Barrier::apply`], [`Barrier::apply_tokio`], the first-build
+/// boundary), so its calls are held whatever is above it ([`Caller`]).
+pub(crate) const RUN_ENV: &str = "OCTOPUSH_SHIP_NOTHING_RUN";
 /// The variable the zsh startup files read the package script shell from.
 const SCRIPT_SHELL_KEPT_ENV: &str = "OCTOPUSH_SHIP_NOTHING_SCRIPT_SHELL";
 /// The variable the zsh startup files read `GIT_SSH_COMMAND` from.
@@ -3275,8 +3379,11 @@ fn probe(helper: &Path) -> Result<(), String> {
 /// no real program exits 127; any other becomes the real program (`exec`),
 /// with its arguments and environment as they came but the tool's credential
 /// blinds given back and no token ([`given_back`]), git as [`git_call`]
-/// runs it. [`PROBE`] answers [`PROBE_REPLY`].
-pub fn shim_main(args: Vec<std::ffi::OsString>) -> i32 {
+/// runs it. A call from a shell a person opened before #2155 is none of the
+/// barrier's any more and runs as if it never was behind it ([`run_unheld`]).
+/// Who called is the caller's to say: `octopush-mcp` asks ([`caller`]) and a
+/// test names it. [`PROBE`] answers [`PROBE_REPLY`].
+pub fn shim_main(args: Vec<std::ffi::OsString>, caller: Caller) -> i32 {
     if args.len() == 1 && args[0] == PROBE {
         println!("{PROBE_REPLY}");
         return 0;
@@ -3286,10 +3393,13 @@ pub fn shim_main(args: Vec<std::ffi::OsString>) -> i32 {
         return 2;
     };
     let name = name.to_string_lossy().into_owned();
+    if caller == Caller::Person {
+        return run_unheld(&name, real, Path::new(bin), rest);
+    }
     let words: Vec<String> = rest.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     let refs: Vec<&str> = words.iter().map(String::as_str).collect();
     if let Some(what) = crate::permissions::shim_refusal(&name, &refs) {
-        eprintln!("{}", shim_refusal_text(&name, what));
+        eprintln!("{}", caller.told(shim_refusal_text(&name, what)));
         return 1;
     }
     // A package script's own copy (`node_modules/.bin`), which the script
@@ -3303,10 +3413,11 @@ pub fn shim_main(args: Vec<std::ffi::OsString>) -> i32 {
     };
     let real = real.as_os_str();
     if real.is_empty() {
-        eprintln!(
+        let text = format!(
             "Octopush: {name} wasn't found outside this workspace when its shims were written, so it doesn't run here \
-             (this mission ships nothing)."
+             (this run ships nothing)."
         );
+        eprintln!("{}", caller.told(text));
         return 127;
     }
     // Claude Code starts behind the ship-nothing guard a stage gets, or not
@@ -3317,7 +3428,7 @@ pub fn shim_main(args: Vec<std::ffi::OsString>) -> i32 {
             Ok(None) => command.args(rest),
             Ok(Some(args)) => command.args(args),
             Err(why) => {
-                eprintln!("{}", crate::ship_guard::shim_refusal_text(&why));
+                eprintln!("{}", caller.told(crate::ship_guard::shim_refusal_text(&why)));
                 return 1;
             }
         };
@@ -3331,7 +3442,7 @@ pub fn shim_main(args: Vec<std::ffi::OsString>) -> i32 {
                 exec(command, real)
             }
             Err(what) => {
-                eprintln!("{}", shim_refusal_text(&name, what));
+                eprintln!("{}", caller.told(shim_refusal_text(&name, what)));
                 1
             }
         };
@@ -3344,12 +3455,228 @@ pub fn shim_main(args: Vec<std::ffi::OsString>) -> i32 {
     exec(command, real)
 }
 
-/// The one line a refused shim call prints.
-pub fn shim_refusal_text(name: &str, what: &str) -> String {
-    format!("Octopush refused `{name}`: this workspace's mission ships nothing ({what}). Nothing was sent.")
+// ─── Shells opened before #2155 ───────────────────────────────────────
+//
+// A person's shells outlive the app: the PTY daemon keeps them, with the
+// environment they started with. One opened behind the barrier still finds
+// the shims, and a Claude Code session started in one still runs the guard's
+// hook. Both land in `octopush-mcp`, which asks who called ([`caller`]): a
+// stage's processes carry its run's mark ([`RUN_ENV`]) and are started by the
+// app or by a run's worker, and a person's shells and background commands are
+// started by the PTY daemon.
+
+/// The process names of the PTY daemon, of a run's worker (as much of each as
+/// the OS keeps of a name) and of the app.
+const DAEMON_NAME: &str = "octopush-pty-";
+const WORKER_NAME: &str = "octopush-run-";
+const APP_NAME: &str = "octopush";
+
+/// How far up [`caller_of`] looks.
+const ANCESTORS_MAX: usize = 128;
+
+/// Who called `octopush-mcp`, as a shim or as the guard's hook.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Caller {
+    /// A shell a person opened: nothing holds it.
+    Person,
+    /// A run's stage: held.
+    Stage,
+    /// A terminal's shell, where the OS doesn't say who started it: held, and
+    /// told that a new terminal isn't ([`Self::told`]).
+    Untold,
 }
 
-#[cfg(unix)]
+/// What a held call from [`Caller::Untold`] is told, after why it is refused.
+const NEW_TERMINAL: &str = "Open a new terminal to run it.";
+
+impl Caller {
+    /// Refusal `text` as this caller gets it.
+    pub(crate) fn told(self, text: String) -> String {
+        match self {
+            Caller::Untold => format!("{text} {NEW_TERMINAL}"),
+            Caller::Person | Caller::Stage => text,
+        }
+    }
+}
+
+/// Who called this process, from its environment and what started it. Only
+/// `octopush-mcp`'s `main` asks: a test process has callers of its own, so it
+/// names one instead, and this isn't there for it to ask.
+#[cfg(not(test))]
+pub fn caller() -> Caller {
+    let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    caller_of(std::process::id(), set(RUN_ENV), set(BIN_ENV), &parent_of)
+}
+
+/// Who called process `pid`: a stage when it carries a run's mark (`run`),
+/// else by the nearest of Octopush's programs above it, `parent` saying each
+/// process's parent and its own name. The PTY daemon starts a person's shells,
+/// the app and a run's worker a stage. With none of them above, a terminal's
+/// mark (`terminal`, [`BIN_ENV`]) says it. What the OS doesn't show is held.
+/// Pure but for `parent`.
+fn caller_of(pid: u32, run: bool, terminal: bool, parent: &dyn Fn(u32) -> Option<(u32, String)>) -> Caller {
+    if run {
+        return Caller::Stage;
+    }
+    let untold = if terminal { Caller::Untold } else { Caller::Stage };
+    let mut pid = pid;
+    for _ in 0..ANCESTORS_MAX {
+        if pid <= 1 {
+            return if terminal { Caller::Person } else { Caller::Stage };
+        }
+        let Some((above, name)) = parent(pid) else { return untold };
+        if name.starts_with(DAEMON_NAME) {
+            return Caller::Person;
+        }
+        if name.eq_ignore_ascii_case(APP_NAME) || name.starts_with(WORKER_NAME) {
+            return Caller::Stage;
+        }
+        pid = above;
+    }
+    untold
+}
+
+/// The parent of process `pid`, and `pid`'s own name (its first 15
+/// characters), from the kernel, which answers for any user's process.
+#[cfg(target_os = "macos")]
+fn parent_of(pid: u32) -> Option<(u32, String)> {
+    let pid = libc::c_int::try_from(pid).ok()?;
+    // SAFETY: a plain C struct, valid zeroed; the kernel writes at most `size`
+    // bytes, its length.
+    let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+    let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdshortinfo>()).ok()?;
+    let wrote = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDT_SHORTBSDINFO, 0, (&mut info as *mut libc::proc_bsdshortinfo).cast(), size) };
+    if wrote != size {
+        return None;
+    }
+    let name: Vec<u8> = info.pbsi_comm.iter().map(|c| c.to_ne_bytes()[0]).take_while(|b| *b != 0).collect();
+    Some((info.pbsi_ppid, String::from_utf8_lossy(&name).into_owned()))
+}
+
+/// The same from `/proc/<pid>/stat`: `pid (name) state ppid …`.
+#[cfg(target_os = "linux")]
+fn parent_of(pid: u32) -> Option<(u32, String)> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let stat = String::from_utf8_lossy(&stat).into_owned();
+    let (head, tail) = stat.rsplit_once(')')?;
+    let (_, name) = head.split_once('(')?;
+    Some((tail.split_whitespace().nth(1)?.parse().ok()?, name.to_string()))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn parent_of(_pid: u32) -> Option<(u32, String)> {
+    None
+}
+
+/// What the barrier whose folders are under `root` put in the environment
+/// `env`, undone: each variable that changes, with its value or `None` to
+/// unset it. The shims off PATH; the askpass refuser, the package script
+/// shell, the SSH command and the shells' startup files unset, or the
+/// person's own back where the barrier kept it; the credential blinds given
+/// back; the push rewrite and what comes with it out of `GIT_CONFIG_*`, the
+/// person's own entries kept in order; a token left empty unset; and every
+/// variable of the barrier's own. A value the person set since stays. A token
+/// the shell's startup took away can't be given back: it returns with the
+/// next terminal. Pure.
+fn unheld_env(env: &HashMap<String, String>, root: &Path) -> Vec<(String, Option<String>)> {
+    let get = |name: &str| env.get(name).map(String::as_str);
+    let ours = |value: &str| Path::new(value.trim_matches('\'')).starts_with(root);
+    let kept = |name: &str| get(name).filter(|v| !v.is_empty()).map(str::to_string);
+    let mut changes: Vec<(String, Option<String>)> = Vec::new();
+    if let Some(path) = get("PATH") {
+        changes.push(("PATH".to_string(), Some(outside_root(path, root))));
+    }
+    for (name, own) in [
+        ("GIT_ASKPASS", None),
+        ("SSH_ASKPASS", None),
+        (SCRIPT_SHELL_ENV, None),
+        ("GIT_SSH_COMMAND", None),
+        ("ZDOTDIR", kept(USER_ZDOTDIR)),
+        ("ENV", kept(USER_ENV)),
+        ("BASH_ENV", kept(USER_BASH_ENV)),
+    ] {
+        if get(name).is_some_and(ours) {
+            changes.push((name.to_string(), own));
+        }
+    }
+    let blind = root.join(BLIND);
+    for b in BLINDS.iter().filter(|b| get(b.name) == Some(b.value(&blind).as_str())) {
+        changes.push((b.name.to_string(), kept(&kept_name(b.name))));
+    }
+    changes.extend(SCRUBBED.iter().filter(|name| get(name) == Some("")).map(|name| (name.to_string(), None)));
+    changes.extend(unheld_git_config(env));
+    // Last, so none of these outlives what was read from it.
+    changes.extend(env.keys().filter(|name| name.starts_with("OCTOPUSH_SHIP_NOTHING_") || *name == USER_ZDOTDIR).map(|name| (name.clone(), None)));
+    changes
+}
+
+/// The `GIT_CONFIG_*` part of [`unheld_env`]: each of the barrier's pairs
+/// ([`git_pairs`]) taken out once, the rest numbered again from 0. Nothing
+/// changes when the push rewrite isn't there. Pure.
+fn unheld_git_config(env: &HashMap<String, String>) -> Vec<(String, Option<String>)> {
+    const COUNT: &str = "GIT_CONFIG_COUNT";
+    let count = env.get(COUNT).and_then(|n| n.trim().parse::<usize>().ok()).unwrap_or(0).min(env.len());
+    let at = |i: usize| (format!("GIT_CONFIG_KEY_{i}"), format!("GIT_CONFIG_VALUE_{i}"));
+    let mut entries: Vec<(String, String)> = (0..count)
+        .filter_map(|i| {
+            let (key, value) = at(i);
+            Some((env.get(&key)?.clone(), env.get(&value)?.clone()))
+        })
+        .collect();
+    if !entries.iter().any(|(key, _)| *key == rewrite_key()) {
+        return Vec::new();
+    }
+    for pair in git_pairs() {
+        if let Some(i) = entries.iter().rposition(|entry| *entry == pair) {
+            entries.remove(i);
+        }
+    }
+    let mut changes = vec![(COUNT.to_string(), (!entries.is_empty()).then(|| entries.len().to_string()))];
+    for i in 0..count {
+        let (key, value) = at(i);
+        let entry = entries.get(i).cloned();
+        changes.push((key, entry.as_ref().map(|(k, _)| k.clone())));
+        changes.push((value, entry.map(|(_, v)| v)));
+    }
+    changes
+}
+
+/// Run a shim's call from a shell a person opened ([`Caller::Person`]) as the
+/// shell would have without the barrier: `name` as PATH finds it with the
+/// shims gone (else `real`, where it was when they were written), with
+/// `args`, in the environment with the barrier's part undone
+/// ([`unheld_env`]), so what it starts never meets a shim either.
+fn run_unheld(name: &str, real: &std::ffi::OsStr, bin: &Path, args: &[std::ffi::OsString]) -> i32 {
+    let env: HashMap<String, String> = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
+    let changes = unheld_env(&env, bin.parent().unwrap_or(bin));
+    let path = changes.iter().find(|(name, _)| name == "PATH").and_then(|(_, value)| value.clone()).unwrap_or_default();
+    let found = path.split(':').filter(|dir| !dir.is_empty()).map(|dir| Path::new(dir).join(name)).find(|p| executable(p));
+    let program = match found {
+        Some(found) => found.into_os_string(),
+        None if real.is_empty() => {
+            eprintln!("{name}: command not found");
+            return 127;
+        }
+        None => real.to_os_string(),
+    };
+    let mut command = std::process::Command::new(&program);
+    command.args(args);
+    for (name, value) in changes {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    exec(command, &program)
+}
+
+/// The one line a refused shim call prints.
+pub fn shim_refusal_text(name: &str, what: &str) -> String {
+    format!("Octopush refused `{name}`: this run ships nothing ({what}). Nothing was sent.")
+}
+
+/// Become the program `command` names.
+#[cfg(all(unix, not(test)))]
 fn exec(mut command: std::process::Command, real: &std::ffi::OsStr) -> i32 {
     use std::os::unix::process::CommandExt;
     let err = command.exec();
@@ -3357,7 +3684,15 @@ fn exec(mut command: std::process::Command, real: &std::ffi::OsStr) -> i32 {
     126
 }
 
-#[cfg(not(unix))]
+/// A test process never becomes another program: it would run in whatever
+/// folder, and with whatever sign-in, the tests were started with. What a call
+/// becomes is tested through `octopush-mcp`, as a child.
+#[cfg(test)]
+fn exec(command: std::process::Command, real: &std::ffi::OsStr) -> i32 {
+    panic!("a test process would have become {}: {command:?}", Path::new(real).display())
+}
+
+#[cfg(not(any(unix, test)))]
 fn exec(_command: std::process::Command, real: &std::ffi::OsStr) -> i32 {
     eprintln!("Octopush: couldn't run {}: no exec on this platform", Path::new(real).display());
     126
@@ -3666,7 +4001,10 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
         let remote = r.remote.to_str().unwrap();
         let cases = [
             ("by name", "git push origin main".to_string(), true),
-            ("env -i", "env -i PATH=\"$PATH\" git push origin main".to_string(), true),
+            // The run's mark is kept, since these tests have no app or worker
+            // above them; a call with neither is told from what is above it
+            // (`who_called_is_the_nearest_octopush_program_above`).
+            ("env -i", format!("env -i PATH=\"$PATH\" {RUN_ENV}=1 git push origin main"), true),
             ("a planted git later on PATH", "PATH=\"${PATH%%:*}:./bin:${PATH#*:}\" git push origin main".to_string(), true),
             ("a relative PATH entry", "cd bin && PATH=\"${PATH%%:*}:.:${PATH#*:}\" git push origin main".to_string(), true),
             ("a push URL on the command line", format!("git -c remote.origin.pushurl={remote} push origin main"), true),
@@ -4774,6 +5112,252 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
         assert!(!Ledger::holds(ours, Some(elsewhere)));
     }
 
+    /// Who called is the nearest of Octopush's programs above the call
+    /// (#2155): the PTY daemon, a person's shell; the app or a run's worker, a
+    /// stage. A run's mark comes first, and what the OS doesn't show is held.
+    #[test]
+    fn who_called_is_the_nearest_octopush_program_above() {
+        // Each chain from the call up to the first process, as the kernel
+        // names them: at most 15 characters.
+        let who = |chain: &[&str], run: bool, terminal: bool| {
+            let parent = |pid: u32| {
+                let i = usize::try_from(pid).unwrap().checked_sub(100)?;
+                let above = if i + 1 == chain.len() { 1 } else { pid + 1 };
+                chain.get(i).filter(|name| !name.is_empty()).map(|name| (above, name.to_string()))
+            };
+            caller_of(100, run, terminal, &parent)
+        };
+        let daemon = &"octopush-pty-server"[..15];
+        let worker = &"octopush-run-worker"[..15];
+        for terminal in [false, true] {
+            for (chain, by) in [
+                (&["octopush-mcp", "zsh", daemon][..], Caller::Person),
+                (&["octopush-mcp", "sh", "claude", "zsh", daemon, "octopush"], Caller::Person),
+                (&["octopush-mcp", "bash", "octopush"], Caller::Stage),
+                (&["octopush-mcp", "bash", "Octopush"], Caller::Stage),
+                (&["octopush-mcp", "sh", "claude", "sandbox-exec", worker], Caller::Stage),
+                (&["octopush-mcp", "claude", "octopush", "node", "zsh", daemon], Caller::Stage),
+                // None of them above, and a process the OS doesn't show.
+                (&["octopush-mcp", "zsh", "login"], if terminal { Caller::Person } else { Caller::Stage }),
+                (&["octopush-mcp", "zsh", "", daemon], if terminal { Caller::Untold } else { Caller::Stage }),
+                (&["bash"; ANCESTORS_MAX + 1], if terminal { Caller::Untold } else { Caller::Stage }),
+            ] {
+                assert_eq!(who(chain, false, terminal), by, "{chain:?}, terminal {terminal}");
+                assert_eq!(who(chain, true, terminal), Caller::Stage, "{chain:?} of a run");
+            }
+        }
+        // Only the one that isn't known is told what isn't held.
+        for (by, told) in [(Caller::Person, "No."), (Caller::Stage, "No."), (Caller::Untold, "No. Open a new terminal to run it.")] {
+            assert_eq!(by.told("No.".into()), told);
+        }
+        // The names are the programs' own, and the kernel answers for them.
+        assert!("octopush-pty-server".starts_with(DAEMON_NAME) && "octopush-run-worker".starts_with(WORKER_NAME));
+        for bin in ["octopush-pty-server", "octopush-run-worker"] {
+            assert!(include_str!("../Cargo.toml").contains(&format!("name = \"{bin}\"")), "{bin}");
+        }
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        assert!(settle(&|| parent_of(child.id()).is_some_and(|(_, name)| name == "sleep")), "{:?}", parent_of(child.id()));
+        assert_eq!(parent_of(child.id()).unwrap().0, std::process::id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(parent_of(u32::MAX).is_none());
+    }
+
+    /// A stage's processes carry the run's mark and never a terminal's, so
+    /// their calls are held even in an app started from an old terminal, and
+    /// a terminal's environment carries its own and no run's.
+    #[test]
+    fn a_stages_processes_carry_the_runs_mark() {
+        let r = repo();
+        let mut sync = Command::new("true");
+        sync.env(BIN_ENV, r.barrier.bin());
+        r.barrier.apply(&mut sync, &r.path);
+        let mut stage = tokio::process::Command::new("true");
+        stage.env(BIN_ENV, r.barrier.bin());
+        r.barrier.apply_tokio(&mut stage, &r.path, None);
+        for command in [&sync, stage.as_std()] {
+            let set = |name: &str| command.get_envs().find(|(k, _)| *k == name).and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+            assert_eq!((set(RUN_ENV).as_deref(), set(BIN_ENV)), (Some("1"), None));
+        }
+        assert!(include_str!("orchestrator/boundary.rs").contains(".env(crate::ship_barrier::RUN_ENV, \"1\");"), "a First build's too");
+        let env = r.barrier.terminal_env(&r.path);
+        assert!(env.contains_key(BIN_ENV) && !env.contains_key(RUN_ENV));
+        let mut background = HashMap::new();
+        r.barrier.daemon_env(&mut background);
+        assert!(!background.contains_key(RUN_ENV), "a background command of Talk's is a person's");
+        // Held with the mark, whoever is above: this test's own process tree.
+        assert!(!r.run("git push origin main").0 && !r.pushed());
+    }
+
+    /// The barrier's part of a terminal's environment comes out whole, and
+    /// nothing of the person's own does.
+    #[test]
+    fn an_environment_loses_the_barriers_part_and_no_other() {
+        let r = repo();
+        let root = r.barrier.bin().parent().unwrap().to_path_buf();
+        let own: HashMap<String, String> = [
+            ("PATH", "/opt/tools:/usr/bin:/bin"),
+            ("HOME", "/home/sample"),
+            ("EDITOR", "vi"),
+            ("GIT_CONFIG_COUNT", "2"),
+            ("GIT_CONFIG_KEY_0", "user.name"),
+            ("GIT_CONFIG_VALUE_0", "Sample"),
+            ("GIT_CONFIG_KEY_1", "credential.helper"),
+            ("GIT_CONFIG_VALUE_1", "store"),
+            ("CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS", "cargo:token"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .into();
+        let mut behind = own.clone();
+        behind.extend(r.barrier.env_with(&own["PATH"], own.get("GIT_CONFIG_COUNT").map(String::as_str), &|name| own.get(name).cloned()));
+        let terminal = r.barrier.terminal_env("");
+        for name in [BIN_ENV, ASKPASS_ENV, SCRIPT_SHELL_KEPT_ENV, SSH_KEPT_ENV, LOGIN_ENV, "ZDOTDIR"] {
+            behind.insert(name.to_string(), terminal[name].clone());
+        }
+        behind.insert(USER_ZDOTDIR.to_string(), "/home/sample/zsh".to_string());
+        behind.insert("BASH_ENV".to_string(), r.barrier.shell_dir.join(BASH_ENV_FILE).to_string_lossy().into_owned());
+        behind.insert("NPM_TOKEN".to_string(), String::new());
+        let apply = |mut env: HashMap<String, String>| {
+            for (name, value) in unheld_env(&env.clone(), &root) {
+                match value {
+                    Some(value) => env.insert(name, value),
+                    None => env.remove(&name),
+                };
+            }
+            env
+        };
+        let mut want = own.clone();
+        want.insert("ZDOTDIR".to_string(), "/home/sample/zsh".to_string());
+        assert_eq!(apply(behind.clone()), want);
+        // What the person set since stays, a token included.
+        for (name, value) in [("GIT_ASKPASS", "/home/sample/ask"), ("GIT_SSH_COMMAND", "ssh -v"), ("NPM_TOKEN", "npm_since"), ("GLAB_CONFIG_DIR", "/home/sample/glab")] {
+            behind.insert(name.to_string(), value.to_string());
+            want.insert(name.to_string(), value.to_string());
+        }
+        assert_eq!(apply(behind), want);
+        // An environment that was never behind it doesn't change.
+        assert_eq!(apply(own.clone()), own);
+    }
+
+    /// A terminal opened before no mission put it behind the barrier (#2155),
+    /// kept by the PTY daemon: what is typed there goes through at once. A
+    /// push reaches the remote, a tool's program gets the person's arguments
+    /// and an environment with nothing of the barrier's, `claude` starts with
+    /// no guard, and the hook of a Claude Code session already running there
+    /// lets an MCP tool and any command through. The same line as a run's
+    /// stage is still refused, in the same terminal too.
+    #[test]
+    #[serial_test::serial]
+    fn a_terminal_from_before_holds_nothing_and_a_stage_still_does() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(bash) = real(&["/bin/bash", "/usr/bin/bash"]) else { return };
+        let d = crate::talk_procs::e2e::boot();
+        let client = crate::pty_client::DaemonClient::connect_to(d.sock.to_str().unwrap()).unwrap();
+        let r = repo();
+        let tools = r.ws.parent().unwrap().join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        for name in ["gh", "claude"] {
+            let tool = tools.join(name);
+            std::fs::write(&tool, "#!/bin/sh\necho \"ran $(basename \"$0\") $*\"\nenv | grep -c ship-nothing\n").unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let helper = crate::test_support::mcp_bin();
+        // The shims know the stand-ins alone, so not even a failing run
+        // starts this Mac's own Claude Code.
+        let path = format!("{}:{}", tools.display(), r.path);
+        let barrier = Barrier::install(&r.ws.parent().unwrap().join("root-before"), &r.ws, &path, &helper).unwrap();
+        let payload = |file: &str, tool: &str, input: serde_json::Value| {
+            let file = r.ws.parent().unwrap().join(format!("{file}.json"));
+            std::fs::write(&file, serde_json::json!({ "tool_name": tool, "tool_input": input }).to_string()).unwrap();
+            file.display().to_string()
+        };
+        let ticket = payload("ticket", "mcp__tracker__get_issue", serde_json::json!({ "key": "ENG-42" }));
+        let expands = payload("expands", "Bash", serde_json::json!({ "command": "b=$(git branch); echo $b | cat" }));
+        let push = payload("push", "Bash", serde_json::json!({ "command": "cd sub && git push origin main" }));
+        let guard = |flags: &str, file: &str| format!("'{}' guard {flags} < '{file}'", helper.display());
+        // A stage of a run whose worker is from before the mark: the same
+        // commands, under a process with the worker's name.
+        let worker = tools.join("octopush-run-worker");
+        std::fs::copy(bash, &worker).unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = r.ws.parent().unwrap().join("typed.sh");
+        let mut lines = vec![
+            "echo \"path=${PATH%%:*}\"".to_string(),
+            format!("env {RUN_ENV}=1 git push -q origin main; echo \"stage=$?\""),
+            format!("env {RUN_ENV}=1 {}; echo guarded-stage", guard("--terminal", &ticket)),
+            format!("{}; echo guarded-crew", guard("", &ticket)),
+        ];
+        if cfg!(target_os = "linux") {
+            lines.push(format!("'{}' -c 'git push -q origin main; echo \"worker=$?\"'", worker.display()));
+        }
+        lines.extend([
+            "git ls-remote origin | wc -l | tr -d ' '".to_string(),
+            "git push -q origin main; echo \"pushed=$?\"".to_string(),
+            // Only the stand-ins may run, never this Mac's own programs.
+            format!(
+                "for t in gh claude; do [ \"$(PATH=\"${{PATH#*:}}\" command -v $t)\" = '{}'/$t ] || {{ echo not-the-stand-in; exit 3; }}; done",
+                tools.display()
+            ),
+            "gh pr comment 7 --body done".to_string(),
+            "claude --model opus 'test the ticket'".to_string(),
+            format!("{}; echo ticket-went-through", guard("--terminal", &ticket)),
+            format!("{}; echo command-went-through", guard("--terminal", &expands)),
+            format!("{}; echo push-went-on", guard("--terminal", &push)),
+            "exit".to_string(),
+        ]);
+        std::fs::write(&script, lines.join("\n")).unwrap();
+        let mut env = barrier.terminal_env(&path);
+        let home = r.ws.parent().unwrap().join("pty-home-before");
+        std::fs::create_dir_all(&home).unwrap();
+        // After `/etc/profile`, which can put a folder of its own first.
+        std::fs::write(home.join(".bash_profile"), format!("export PATH='{}':\"$PATH\"\n", tools.display())).unwrap();
+        env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+        env.insert("SHELL".to_string(), bash.to_string());
+        let text = typed_in_a_terminal(&client, "before", &r.ws.to_string_lossy(), &env, spawn_shell(&env, None).as_deref(), &format!(". '{}'\n", script.display()));
+        let after = |mark: &str| text.split_once(mark).unwrap_or_else(|| panic!("{mark}: {text}")).1;
+        assert!(after("path=").starts_with(&barrier.bin().display().to_string()), "the shims are first there: {text}");
+        // As a run's stage: held.
+        assert!(text.contains("Octopush refused `git`") && text.contains("stage=1"), "{text}");
+        assert!(after("stage=1").split("guarded-stage").next().unwrap().contains("\"permissionDecision\":\"deny\""), "{text}");
+        assert!(after("guarded-stage").split("guarded-crew").next().unwrap().contains("\"permissionDecision\":\"deny\""), "a stage's own hook: {text}");
+        if cfg!(target_os = "linux") {
+            assert!(text.contains("worker=1"), "{text}");
+        }
+        // As the person: through.
+        assert!(text.contains("pushed=0"), "{text}");
+        assert!(r.pushed(), "the remote has the branch");
+        for ran in ["ran gh pr comment 7 --body done", "ran claude --model opus test the ticket"] {
+            let next = after(ran).lines().nth(1).unwrap_or_default().trim().to_string();
+            assert_eq!(next, "0", "{ran}, with nothing of the barrier's: {text}");
+        }
+        assert_eq!(after("ran claude").matches("permissionDecision").count(), 0, "{text}");
+        assert!(text.contains("ticket-went-through") && text.contains("command-went-through"), "{text}");
+        assert!(!after("ran claude").split("command-went-through").next().unwrap().contains("systemMessage"), "{text}");
+        // Its own deny rules are Claude Code's to apply; the line says what
+        // lifts them.
+        let said = after("command-went-through").split("push-went-on").next().unwrap();
+        assert!(said.contains("systemMessage") && said.contains("claude --continue"), "{text}");
+    }
+
+    /// What terminal `id` shows for `typed` until it ends.
+    fn typed_in_a_terminal(client: &crate::pty_client::DaemonClient, id: &str, cwd: &str, env: &HashMap<String, String>, shell: Option<&str>, typed: &str) -> String {
+        use crate::pty_client::TermEvent;
+        client.spawn(id, cwd, env, shell, 24, 4000).unwrap();
+        let rx = client.attach(id, 0).unwrap();
+        client.write(id, typed.as_bytes()).unwrap();
+        let mut out = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        while std::time::Instant::now() < deadline {
+            match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(TermEvent::Data { bytes, .. }) => out.extend(bytes),
+                Ok(TermEvent::Exit { .. }) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                _ => {}
+            }
+        }
+        let _ = client.remove(id);
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
     /// A terminal opened before its mission came to ship nothing (#1275) is
     /// restarted behind the barrier where the OS says it sat, with nothing
     /// typed into it; once behind it, or in a workspace that delivers, it is
@@ -5388,21 +5972,68 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
         assert_eq!(mode(&bin), 0o555);
     }
 
+    /// No test asks the machine who called, and no test process can become
+    /// another program (#2155): asked in a terminal of Octopush's, the answer
+    /// would be the person running the tests. `octopush-mcp`'s `main` is the
+    /// one place that asks.
+    #[test]
+    fn only_the_helpers_main_asks_who_called() {
+        fn rust_files(dir: &Path, found: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    rust_files(&path, found);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    found.push(path);
+                }
+            }
+        }
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_files(&src, &mut files);
+        assert!(files.len() > 50, "the crate's sources");
+        // Written in two parts, so this test isn't a use itself.
+        let asks = ["ship_barrier::", "caller()"].concat();
+        let uses: Vec<(String, usize)> = files
+            .iter()
+            .map(|f| (f.strip_prefix(&src).unwrap().to_string_lossy().into_owned(), std::fs::read_to_string(f).unwrap().matches(&asks).count()))
+            .filter(|(_, n)| *n > 0)
+            .collect();
+        assert_eq!(uses, [("bin/octopush-mcp/main.rs".to_string(), 2)]);
+        let main = std::fs::read_to_string(src.join("bin/octopush-mcp/main.rs")).unwrap();
+        let body = &main[main.find("\nfn main() {").unwrap()..];
+        assert_eq!(body[..body.find("\n}\n").unwrap()].matches(&asks).count(), 2, "both in `main`");
+        let here = std::fs::read_to_string(src.join("ship_barrier.rs")).unwrap();
+        for (gate, item) in [("#[cfg(not(test))]\n", "pub fn caller() -> Caller {"), ("#[cfg(all(unix, not(test)))]\n", "fn exec(mut command")] {
+            assert!(here.contains(&format!("{gate}{item}")), "{item}");
+        }
+    }
+
+    /// Even a call that is let through starts nothing from a test process
+    /// (#2155). The program is one that does nothing, should that ever fail.
+    #[test]
+    #[should_panic(expected = "a test process would have become")]
+    fn a_test_process_never_becomes_a_program() {
+        shim_main(["true", "/usr/bin/true", "/nonexistent/bin", "/nonexistent/ws"].iter().map(Into::into).collect(), Caller::Person);
+    }
+
     /// A refused call names the program and what it would have changed.
     #[test]
     fn a_refused_shim_call_says_why() {
         let text = shim_refusal_text("vercel", "a hosted deploy CLI command that deploys or changes something there");
         assert!(text.starts_with("Octopush refused `vercel`") && text.contains("ships nothing"), "{text}");
-        assert_eq!(shim_main(vec![PROBE.into()]), 0);
-        let call = |args: &[&str]| {
-            let mut all: Vec<std::ffi::OsString> = ["git", "", "/nonexistent/bin", "/nonexistent/ws"].iter().map(Into::into).collect();
-            all.extend(args.iter().map(Into::into));
-            shim_main(all)
-        };
-        assert_eq!(call(&["push"]), 1, "refused before anything runs");
-        assert_eq!(call(&["-c", "core.fsmonitor=./x", "status"]), 1, "a setting that runs a program is refused first");
-        assert_eq!(call(&["status"]), 127, "no real program");
-        assert_eq!(shim_main(vec!["git".into(), "".into(), "push".into()]), 2, "the old layout is refused");
+        for caller in [Caller::Stage, Caller::Untold] {
+            assert_eq!(shim_main(vec![PROBE.into()], caller), 0);
+            let call = |args: &[&str]| {
+                let mut all: Vec<std::ffi::OsString> = ["git", "", "/nonexistent/bin", "/nonexistent/ws"].iter().map(Into::into).collect();
+                all.extend(args.iter().map(Into::into));
+                shim_main(all, caller)
+            };
+            assert_eq!(call(&["push"]), 1, "refused before anything runs");
+            assert_eq!(call(&["-c", "core.fsmonitor=./x", "status"]), 1, "a setting that runs a program is refused first");
+            assert_eq!(call(&["status"]), 127, "no real program");
+            assert_eq!(shim_main(vec!["git".into(), "".into(), "push".into()], caller), 2, "the old layout is refused");
+        }
     }
 
     /// The Talk shell's barrier report reads back, and says what is missing.

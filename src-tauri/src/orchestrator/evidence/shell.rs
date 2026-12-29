@@ -60,6 +60,9 @@ pub struct Ran {
     /// Any other exit proves one of them failed.
     #[serde(default)]
     pub fail: bool,
+    /// Except 1: a file may not have opened, with the errors sent away.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unopened: bool,
     /// The call's time is this check's own.
     #[serde(default)]
     pub alone: bool,
@@ -301,8 +304,9 @@ enum Tok {
     Word(Word),
     Op(Op),
     Newline,
-    /// Output sent to a file (`None`: input, or another descriptor).
-    Redirect(Option<Word>),
+    /// Output sent to a file (`to`; `None`: input, or another descriptor),
+    /// and whether the errors no longer show (`2>/dev/null`).
+    Redirect { to: Option<Word>, mutes: bool },
     End,
 }
 
@@ -345,7 +349,7 @@ impl Lexer {
             ('&', Some('&')) => (Tok::Op(Op::And), 2),
             ('&', Some('>')) => {
                 self.at += 1;
-                return self.redirect();
+                return self.redirect(true);
             }
             ('&', Some('|' | '!')) => return Err(Unreadable),
             ('&', _) => (Tok::Op(Op::Background), 1),
@@ -356,12 +360,12 @@ impl Lexer {
             ('(', Some('(')) => return Err(Unreadable),
             ('(', _) => (Tok::Op(Op::Open), 1),
             (')', _) => (Tok::Op(Op::Close), 1),
-            ('<' | '>', _) => return self.redirect(),
+            ('<' | '>', _) => return self.redirect(false),
             _ => {
                 let w = self.word()?;
                 // `2>`: the digits name a descriptor.
                 if !w.quoted && w.text.chars().all(|c| c.is_ascii_digit()) && matches!(self.peek(0), Some('<' | '>')) {
-                    return self.redirect();
+                    return self.redirect(w.text == "2");
                 }
                 return Ok(Tok::Word(w));
             }
@@ -370,7 +374,8 @@ impl Lexer {
         Ok(tok)
     }
 
-    fn redirect(&mut self) -> Read<Tok> {
+    /// `errors`: it is the errors' own descriptor, or both (`&>`).
+    fn redirect(&mut self, errors: bool) -> Read<Tok> {
         let write = self.bump() == Some('>');
         let mut duplicates = false;
         match self.peek(0) {
@@ -389,7 +394,9 @@ impl Lexer {
         // Not a word: a process substitution, or a syntax error.
         let to = self.word()?;
         let descriptor = duplicates && to.text.chars().all(|c| c.is_ascii_digit() || c == '-');
-        Ok(Tok::Redirect((write && !descriptor).then_some(to)))
+        // `2>&1` shows them where the output goes; `2>&-` closes them.
+        let mutes = write && if descriptor { errors && to.text == "-" } else { errors || duplicates };
+        Ok(Tok::Redirect { to: (write && !descriptor).then_some(to), mutes })
     }
 
     fn word(&mut self) -> Read<Word> {
@@ -552,6 +559,38 @@ struct Cmd {
     /// One of [`QUIET`].
     quiet: bool,
     background: bool,
+    /// `wait`: what ran in the background before it did come back.
+    waits: bool,
+    /// It writes a file that may fail to open ([`may_not_open`]).
+    opens: bool,
+    /// So it does, with the errors sent away.
+    unseen: bool,
+    /// Its output can't show that no test ran ([`hides_skips`]).
+    uncounted: bool,
+}
+
+/// The redirections of a command or a group, in the order the shell opens them.
+#[derive(Default)]
+struct Sent {
+    any: bool,
+    writes: Edits,
+    /// It writes a file that may fail to open.
+    opens: bool,
+    /// So it does, with the errors already sent away: nothing would say so.
+    unseen: bool,
+    muted: bool,
+}
+
+impl Sent {
+    fn add(&mut self, to: Option<&Word>, mutes: bool, scope: &Scope) {
+        self.any = true;
+        if let Some(to) = to {
+            self.writes = self.writes.max(output(to, scope));
+            self.unseen |= self.muted && may_not_open(to);
+            self.opens |= may_not_open(to);
+        }
+        self.muted |= mutes;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -749,17 +788,31 @@ impl Parser<'_> {
         if until == Until::Close {
             self.place = place;
         }
-        while let Tok::Redirect(to) = self.peek()?.clone() {
+        let mut sent = Sent::default();
+        while let Tok::Redirect { to, mutes } = self.peek()?.clone() {
             self.take()?;
-            self.group_writes(first, to.map_or(Edits::No, |w| output(&w, self.scope)));
+            sent.add(to.as_ref(), mutes, self.scope);
         }
+        self.group_sent(first, &sent);
         Ok(Node::Group(items, if until == Until::Close { Shell::Copy } else { Shell::Same }))
     }
 
-    /// The redirection of a group is its last command's.
-    fn group_writes(&mut self, first: usize, writes: Edits) {
+    /// What a group's redirections do to its commands, from `first` on: the
+    /// file is its last command's.
+    fn group_sent(&mut self, first: usize, sent: &Sent) {
         if let Some(last) = self.cmds[first..].last_mut() {
-            last.writes = last.writes.max(writes);
+            last.writes = last.writes.max(sent.writes);
+        }
+        self.may_not_run(first, sent);
+    }
+
+    /// A file that can't be opened (#1921) fails the command before it runs,
+    /// and `tee` after. The error shows in the output (`note_output`), unless
+    /// that was sent away ([`doubted`]).
+    fn may_not_run(&mut self, first: usize, sent: &Sent) {
+        for cmd in &mut self.cmds[first..] {
+            cmd.unseen |= sent.unseen || (sent.muted && cmd.opens);
+            cmd.opens |= sent.opens;
         }
     }
 
@@ -789,20 +842,17 @@ impl Parser<'_> {
     }
 
     fn simple(&mut self) -> Read<Node> {
-        let (mut words, mut writes, mut redirected) = (Vec::new(), Edits::No, false);
+        let (mut words, mut sent) = (Vec::new(), Sent::default());
         loop {
             match self.peek()?.clone() {
                 Tok::Word(w) => words.push(w),
-                Tok::Redirect(to) => {
-                    redirected = true;
-                    writes = writes.max(to.map_or(Edits::No, |w| output(&w, self.scope)));
-                }
+                Tok::Redirect { to, mutes } => sent.add(to.as_ref(), mutes, self.scope),
                 Tok::Op(Op::Open) => return Err(Unreadable),
                 _ => break,
             }
             self.take()?;
         }
-        if words.is_empty() && !redirected {
+        if words.is_empty() && !sent.any {
             return Err(Unreadable);
         }
         if words.first().is_some_and(|w| !w.quoted && NOT_READ.contains(&w.text.as_str())) {
@@ -812,10 +862,14 @@ impl Parser<'_> {
             status: Status::Varies,
             what: What::default(),
             label: String::new(),
-            writes,
+            writes: sent.writes,
             relays: false,
             quiet: false,
             background: false,
+            waits: false,
+            opens: false,
+            unseen: false,
+            uncounted: false,
         };
         let rest = unwrapped(&words);
         let Some(first) = rest.first() else {
@@ -828,12 +882,13 @@ impl Parser<'_> {
         }
         let bin = first.bin();
         cmd.quiet = QUIET.contains(&bin.as_str()) || (bin == "git" && rest[1..].iter().any(|w| matches!(w.text.as_str(), "diff" | "grep")));
+        cmd.waits = bin == "wait";
         if SHELLS.contains(&bin.as_str()) {
             let options = options(rest)?;
             if let Some(script) = rest.get(options.next).filter(|_| options.inline) {
                 let first = self.cmds.len();
                 let node = self.child(script, &options)?;
-                self.group_writes(first, writes);
+                self.group_sent(first, &sent);
                 return Ok(node);
             }
         }
@@ -841,7 +896,7 @@ impl Parser<'_> {
         match bin.as_str() {
             "cd" | "pushd" => {
                 // Its failure shows in the output (`note_output`), when that isn't sent away.
-                cmd.status = if redirected { Status::Varies } else { Status::Always };
+                cmd.status = if sent.any { Status::Varies } else { Status::Always };
                 let to = rest[1..].iter().find(|w| !w.text.starts_with('-') || w.text == "-");
                 self.place = to.map_or(Place::Unsure, |w| self.place.join(w, self.scope));
             }
@@ -863,23 +918,27 @@ impl Parser<'_> {
                 cmd.status = Status::Set { pipefail: options.pipefail, errexit: options.errexit.filter(|_| self.stops) };
             }
             _ => {
-                if !redirected && (ALWAYS.contains(&bin.as_str()) || (bin == "mkdir" && rest.iter().any(|w| w.text == "-p"))) {
+                if !sent.any && (ALWAYS.contains(&bin.as_str()) || (bin == "mkdir" && rest.iter().any(|w| w.text == "-p"))) {
                     cmd.status = Status::Always;
                 }
                 // With a file to read, it could fail.
                 let reads_pipe = || rest[1..].iter().all(|w| w.text.starts_with('-') || w.text.parse::<u32>().is_ok());
                 cmd.relays = RELAYS.contains(&bin.as_str()) && (bin == "tee" || reads_pipe());
                 if bin == "tee" {
-                    let to = rest[1..].iter().filter(|w| !w.text.starts_with('-')).map(|w| output(w, self.scope));
-                    cmd.writes = cmd.writes.max(to.max().unwrap_or_default());
+                    let to = || rest[1..].iter().filter(|w| !w.text.starts_with('-'));
+                    cmd.writes = cmd.writes.max(to().map(|w| output(w, self.scope)).max().unwrap_or_default());
+                    cmd.opens = to().any(may_not_open);
                 }
                 cmd.what = settled(what(rest, 0), rest, place, self.scope);
                 if !cmd.what.runs.is_empty() {
                     cmd.label = self.scope.label(rest.iter().map(|w| w.text.as_str()));
+                    cmd.uncounted = hides_skips(rest);
                 }
             }
         }
-        Ok(self.push(cmd))
+        let node = self.push(cmd);
+        self.may_not_run(self.cmds.len() - 1, &sent);
+        Ok(node)
     }
 
     fn push(&mut self, cmd: Cmd) -> Node {
@@ -950,6 +1009,110 @@ fn output(to: &Word, scope: &Scope) -> Edits {
     if scope.outside(&to.text) || to.text.ends_with(".log") { Edits::No } else { Edits::Yes }
 }
 
+/// A file the shell may fail to open (#1921): one in a folder that may not
+/// exist (`reports/test.log`), or named by a variable.
+fn may_not_open(to: &Word) -> bool {
+    let dir = to.text.rsplit_once('/').map_or("", |(dir, _)| dir);
+    to.expands || !(matches!(dir, "" | "." | "/tmp" | "/private/tmp" | "/dev") || dir.starts_with("/dev/"))
+}
+
+/// The flags among `args`, each with its value when it takes one: `short`
+/// holds the one-letter flags that do, `long` the long ones. A cluster
+/// (`-sSLo out`) is read up to its flag that takes a value, whose value is
+/// the rest of the word or the next one; `--name=value` has its value.
+/// Also the words that are no flag nor value.
+fn flags<'w>(args: &'w [Word], short: &str, long: &[&str]) -> (Vec<(String, Option<Word>)>, Vec<&'w Word>) {
+    let (mut out, mut plain) = (Vec::new(), Vec::new());
+    let mut at = 0;
+    while let Some(w) = args.get(at) {
+        at += 1;
+        let text = w.text.as_str();
+        let value = |v: &str| Word { text: v.to_string(), ..w.clone() };
+        if text == "--" {
+            plain.extend(&args[at..]);
+            break;
+        } else if let Some(name) = text.strip_prefix("--") {
+            match name.split_once('=') {
+                Some((name, v)) => out.push((format!("--{name}"), Some(value(v)))),
+                None if long.contains(&text) => {
+                    out.push((text.to_string(), args.get(at).cloned()));
+                    at += 1;
+                }
+                None => out.push((text.to_string(), None)),
+            }
+        } else if text.len() > 1 && text.starts_with('-') {
+            for (i, c) in text.char_indices().skip(1) {
+                if !short.contains(c) {
+                    out.push((format!("-{c}"), None));
+                    continue;
+                }
+                let rest = &text[i + c.len_utf8()..];
+                let given = if rest.is_empty() {
+                    at += 1;
+                    args.get(at - 1).cloned()
+                } else {
+                    Some(value(rest))
+                };
+                out.push((format!("-{c}"), given));
+                break;
+            }
+        } else {
+            plain.push(w);
+        }
+    }
+    (out, plain)
+}
+
+/// What a program that checks nothing writes into the worktree as it runs,
+/// past what its redirections say (#1921): a download, a file edited in
+/// place, a pull request checked out.
+fn writes_files(words: &[Word], scope: &Scope) -> Edits {
+    let args = &words[1..];
+    // `-` is the output itself.
+    let into = |to: &Option<Word>| to.as_ref().map_or(Edits::Maybe, |w| if w.text == "-" { Edits::No } else { output(w, scope) });
+    match words[0].bin().as_str() {
+        "curl" => {
+            let (given, _) = flags(args, "AbcCdDeEFHKmoPQrtTuUwxXyYz", &["--output", "--output-dir", "--header", "--data", "--user", "--request", "--url"]);
+            let to = given.iter().map(|(flag, value)| match flag.as_str() {
+                "-O" | "--remote-name" | "--remote-name-all" => Edits::Yes,
+                "-o" | "--output" => into(value),
+                _ => Edits::No,
+            });
+            let folder = given.iter().rev().find(|(flag, _)| flag == "--output-dir").map_or(Edits::Yes, |(_, dir)| into(dir));
+            to.max().unwrap_or_default().min(folder)
+        }
+        "wget" => {
+            let (given, urls) = flags(args, "OoaiePTtwUlARDXIBQ", &["--output-document", "--directory-prefix", "--output-file", "--input-file"]);
+            let last = |names: &[&str]| given.iter().rev().find(|(flag, _)| names.contains(&flag.as_str())).map(|(_, value)| value);
+            if urls.is_empty() || last(&["--spider"]).is_some() {
+                Edits::No
+            } else if let Some(to) = last(&["-O", "--output-document"]) {
+                into(to)
+            } else {
+                // Into the folder it runs in, or the one it is given.
+                last(&["-P", "--directory-prefix"]).map_or(Edits::Yes, into)
+            }
+        }
+        "gh" => {
+            let at = past_flags(words, 1, &["-R", "--repo"]);
+            let sub = |n: usize| words.get(at + n).map_or("", |w| w.text.as_str());
+            match (sub(0), sub(1)) {
+                ("pr", "checkout") | ("co", _) | ("repo", "sync") => Edits::Yes,
+                // Into the folder it runs in, unless it is given one or a file.
+                ("run" | "release", "download") => {
+                    let (given, _) = flags(args, "ADnOpR", &["--archive", "--dir", "--name", "--output", "--pattern", "--repo"]);
+                    let to = given.iter().filter(|(flag, _)| matches!(flag.as_str(), "-D" | "--dir" | "-O" | "--output"));
+                    to.map(|(_, to)| into(to)).max().unwrap_or(Edits::Yes)
+                }
+                _ => Edits::No,
+            }
+        }
+        // `-i`, `-iP`.
+        "yq" if flags(args, "Iops", &[]).0.iter().any(|(flag, _)| matches!(flag.as_str(), "-i" | "--inplace" | "--in-place")) => Edits::Yes,
+        _ => Edits::No,
+    }
+}
+
 /// A command that removes or moves only what a build or a test run leaves
 /// behind, or what is outside the worktree: it edits no source.
 fn left_over(words: &[Word], scope: &Scope) -> bool {
@@ -1017,8 +1180,8 @@ fn wrapper(words: &[Word]) -> Option<usize> {
     let bin = words.first()?.bin();
     let sub = |at: usize| words.get(at).map_or("", |w| w.text.as_str());
     Some(match bin.as_str() {
-        // `command -v npm` only looks it up.
-        "command" if sub(1).starts_with('-') => return None,
+        // `command -v npm` only looks it up; `command -- npm test` runs it.
+        "command" if sub(1).starts_with('-') && sub(1) != "--" => return None,
         "time" | "nohup" | "command" | "caffeinate" => past_flags(words, 1, &[]),
         "nice" => past_flags(words, 1, &["-n"]),
         "sudo" => past_flags(words, 1, &["-u"]),
@@ -1092,6 +1255,7 @@ fn settled(mut found: What, words: &[Word], place: Place, scope: &Scope) -> What
             value != "false" && flags.contains(&flag.to_ascii_lowercase().as_str())
         })
     };
+    found.edits = found.edits.max(writes_files(words, scope));
     if left_over(words, scope) {
         found.edits = Edits::No;
     }
@@ -1127,6 +1291,34 @@ fn settled(mut found: What, words: &[Word], place: Place, scope: &Scope) -> What
         return What { runs: Vec::new(), maybe: if any { CLASSES.to_vec() } else { Vec::new() }, edits: found.edits.min(Edits::Maybe) };
     }
     found
+}
+
+/// Whether the flags of a test run keep its output from showing that nothing
+/// ran (#1921), so its exit 0 proves nothing. node's runner counts a file
+/// whose tests a name pattern left out as one that passed; and only these
+/// reporters are known to print how many ran or were skipped (Vitest's and
+/// Jest's, Mocha's, Playwright's; node's `dot` doesn't).
+fn hides_skips(words: &[Word]) -> bool {
+    const PATTERNS: &[&str] = &["--test-name-pattern", "--test-skip-pattern", "--test-only"];
+    const COUNTS: &[&str] = &["default", "verbose", "basic", "spec", "dot", "list", "line"];
+    let (mut given, mut counted) = (false, false);
+    for (i, w) in words.iter().enumerate().skip(1) {
+        let (flag, value) = match w.text.split_once('=') {
+            Some((flag, value)) => (flag, value),
+            None => (w.text.as_str(), words.get(i + 1).map_or("", |next| next.text.as_str())),
+        };
+        match flag {
+            f if PATTERNS.contains(&f) => return true,
+            "--test-reporter" if !matches!(value, "spec" | "tap") => return true,
+            // One that counts is enough (`--reporter=default --reporter=junit`).
+            "--reporter" | "--reporters" => {
+                given = true;
+                counted |= value.split(',').any(|v| COUNTS.contains(&v));
+            }
+            _ => {}
+        }
+    }
+    given && !counted
 }
 
 const TEST: CheckClass = CheckClass::Test;
@@ -1255,6 +1447,11 @@ fn tool(words: &[Word], depth: usize) -> Option<What> {
     })
 }
 
+/// Whether a check's label runs pytest, as itself or as Python's module.
+pub fn names_pytest(label: &str) -> bool {
+    label.split_whitespace().any(|w| matches!(w.rsplit('/').next(), Some("pytest" | "py.test")))
+}
+
 /// A command another one starts for each of its inputs: it may have none, and
 /// the exit status is the other's.
 fn started(words: &[Word], depth: usize) -> What {
@@ -1288,12 +1485,23 @@ fn git(words: &[Word]) -> What {
         "checkout" | "switch" | "restore" | "stash" | "reset" | "apply" | "merge" | "rebase" | "pull" | "cherry-pick" | "revert" | "am" | "clean" | "rm"
         | "mv" => Edits::Yes,
         "bisect" | "submodule" => Edits::Maybe,
+        // It writes the files it fetches, or the ones it leaves out.
+        "sparse-checkout" if !matches!(rest.get(1), Some(&"list")) => Edits::Yes,
+        "lfs" if matches!(rest.get(1), Some(&("pull" | "checkout"))) => Edits::Yes,
         _ => Edits::No,
     };
     // Their hooks may run any check.
     let hooks = matches!(sub, "commit" | "push" | "merge" | "rebase" | "pull" | "am" | "bisect") && !has("--no-verify");
     What { runs: Vec::new(), maybe: if hooks { CLASSES.to_vec() } else { Vec::new() }, edits }
 }
+
+/// npm's subcommands that run no script of the project and change none of
+/// its files, besides those [`package_manager`] names itself.
+const NPM_RUNS_NONE: &[&str] = &[
+    "access", "adduser", "login", "logout", "whoami", "bugs", "docs", "home", "repo", "cache", "completion", "deprecate", "diff", "dist-tag", "doctor",
+    "explain", "find-dupes", "fund", "help-search", "hook", "org", "owner", "ping", "prefix", "profile", "prune", "query", "search", "sbom", "star",
+    "stars", "unstar", "team", "token", "unpublish", "get", "set", "show", "ll", "la",
+];
 
 fn package_manager(words: &[Word], depth: usize) -> What {
     let at = sub_at(words);
@@ -1309,8 +1517,10 @@ fn package_manager(words: &[Word], depth: usize) -> What {
         "install" | "i" | "add" | "remove" | "rm" | "uninstall" | "update" | "up" | "upgrade" | "dedupe" => edits(Edits::Yes),
         "pkg" | "version" | "audit" => edits(Edits::Maybe),
         "ci" | "ls" | "list" | "why" | "view" | "info" | "outdated" | "config" | "root" | "bin" | "help" | "start" => What::default(),
-        // npm runs a script only through `run`, `test` and `start`.
-        _ if words[0].text == "npm" => What::default(),
+        // npm runs a script only through `run`, `test` and `start`, its
+        // aliases and the subcommands that run lifecycle scripts; one this
+        // doesn't know (`npm tst`, `npm cit`) may be any of them.
+        _ if words[0].text == "npm" => if NPM_RUNS_NONE.contains(&sub.text.as_str()) { What::default() } else { What::opaque(&line(words)) },
         // `yarn tsc --noEmit`, `pnpm lint`: a program or a script.
         name => {
             let program = if INERT.contains(&name) || depth >= MAX_STARTED { None } else { tool(&words[at..], depth + 1) };
@@ -1548,12 +1758,13 @@ fn prove(items: &[Item], cmds: &[Cmd]) -> Facts {
             let (good, bad) = (sh.ok, !sh.ok || world.cut_off);
             seen = (seen.0 | good, seen.1 | bad);
             for (proof, class) in proved.iter_mut().zip(CLASSES) {
-                let of = || cmds.iter().zip(&world.did).filter_map(|(c, did)| runs(c, class).map(|p| (p, *did)));
+                let of = || cmds.iter().zip(&world.did).filter_map(|(c, did)| runs(c, class).map(|p| (c, p, *did)));
                 if good {
-                    proof.0 &= of().all(|(p, did)| p != Proof::Nothing && did == Did::Passed);
+                    let shows = |c: &Cmd| class != TEST || !c.uncounted;
+                    proof.0 &= of().all(|(c, p, did)| p != Proof::Nothing && did == Did::Passed && shows(c));
                 }
                 if bad {
-                    proof.1 &= of().any(|(p, did)| p == Proof::Full && did == Did::Failed);
+                    proof.1 &= of().any(|(_, p, did)| p == Proof::Full && did == Did::Failed);
                 }
             }
         }
@@ -1570,7 +1781,7 @@ fn prove(items: &[Item], cmds: &[Cmd]) -> Facts {
         // ran apart.
         let hidden = if pass || fail {
             None
-        } else if cmds[last].background {
+        } else if cmds[last].background && !cmds[last..].iter().any(|c| c.waits) {
             Some(Hidden::Background)
         } else if piped[last] {
             Some(Hidden::Piped)
@@ -1584,12 +1795,30 @@ fn prove(items: &[Item], cmds: &[Cmd]) -> Facts {
             label: cmds[last].label.clone(),
             pass,
             fail,
+            unopened: false,
             alone: varying == 1,
             then_edits: after.map(|(_, c)| c.what.edits.max(c.writes)).max().unwrap_or_default(),
             hidden,
         });
     }
     out
+}
+
+/// `facts`, when a file one of the commands writes may not open and nothing
+/// would say so: the shell exits 1 for it, as `tee` does, so 0 and 1 prove
+/// only what they would if it hadn't.
+fn doubted(mut facts: Facts, items: &[Item], mut cmds: Vec<Cmd>) -> Facts {
+    for cmd in cmds.iter_mut().filter(|c| c.unseen) {
+        cmd.what = std::mem::take(&mut cmd.what).at_most(Proof::PassOnly);
+        if cmd.relays {
+            (cmd.relays, cmd.status) = (false, Status::Varies);
+        }
+    }
+    for (ran, doubt) in facts.checks.iter_mut().zip(prove(items, &cmds).checks) {
+        ran.pass &= doubt.pass;
+        ran.unopened = ran.fail && !doubt.fail;
+    }
+    facts
 }
 
 /// Whether what a script ends with is one of [`QUIET`].
@@ -1623,6 +1852,9 @@ pub fn read(command: &str, claude: bool, scope: &Scope) -> Facts {
             if claude && ends_quiet(&items, &parser.cmds) {
                 facts.checks.iter_mut().for_each(|c| c.pass = false);
             }
+            if parser.cmds.iter().any(|c| c.unseen) {
+                facts = doubted(facts, &items, parser.cmds);
+            }
             facts
         }
         _ => unread(command, scope),
@@ -1648,7 +1880,7 @@ fn unread(command: &str, scope: &Scope) -> Facts {
     Facts {
         checks: mentions(command)
             .into_iter()
-            .map(|class| Ran { class, label: label.clone(), pass: false, fail: false, alone: false, then_edits: Edits::No, hidden: Some(Hidden::Unread) })
+            .map(|class| Ran { class, label: label.clone(), pass: false, fail: false, unopened: false, alone: false, then_edits: Edits::No, hidden: Some(Hidden::Unread) })
             .collect(),
         maybe: CLASSES.to_vec(),
         edits: Edits::Maybe,
