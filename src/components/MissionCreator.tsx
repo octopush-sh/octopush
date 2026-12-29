@@ -65,21 +65,17 @@ interface Props {
 
 type Step = 1 | 2 | 3;
 /** What the mission is for: a preset, never a permission (#2155). It picks
- *  the checkout below, a ticket's test brief and branch, and whether Talk is
- *  offered a report at the end. `probe` shows as Spike. */
+ *  the crew the launcher starts on, a ticket's test brief and branch, and
+ *  whether Talk is offered a report at the end. `probe` shows as Spike. */
 export type Intent = "build" | "fix" | "review" | "probe" | "perf" | "test";
-/** Intents that end in a report: their checkout is thrown away with the
- *  mission unless kept. */
-const REPORT_INTENTS: Intent[] = ["review", "probe", "perf"];
+/** Intents that end in a report. Each has a branch and a folder of its own, as
+ *  the preview under Branch says, so there is no Git fact to choose. */
+const REPORT_INTENTS: Intent[] = ["review", "probe", "perf", "test"];
 /** Card order for keyboard navigation. */
 const INTENT_ORDER: Intent[] = ["build", "fix", "review", "probe", "perf", "test"];
 /** The manual git-isolation choices. `pr` is derived (picking a PR), never a
  *  Listbox option — one state, two entry points. */
 type GitIsolation = "worktree" | "ephemeral";
-/** The checkout of a review, spike or perf mission: thrown away with the
- *  mission (`ephemeral`) or kept (`readonly`, the stored name of a checkout
- *  that stays; it confines a Routine's runs there, and nobody else's). */
-type ReportCheckout = "ephemeral" | "readonly";
 
 /** The execution-isolation choices offered in the wizard. `container`/`cloud`
  *  arrive with later movements — zero dead options until they're real. */
@@ -143,12 +139,6 @@ const EXEC_OPTIONS: OptionItem<ExecIsolation>[] = [
   { value: "none", label: "this Mac", help: "The agent runs with your normal permissions. The default." },
 ];
 
-/** Git: the checkout of a mission that ends in a report (review, spike, perf). */
-const REPORT_CHECKOUT_OPTIONS: OptionItem<ReportCheckout>[] = [
-  { value: "ephemeral", label: "Throwaway checkout", help: "A branch and a folder of its own, archived when the mission is done. The default." },
-  { value: "readonly", label: "Kept checkout", help: "A branch and a folder of its own that stay when the mission is done." },
-];
-
 /** The sheet's text field (spec §3.6): 34px, the control edge, the ground. */
 const FIELD =
   "h-[34px] w-full rounded-control border border-octo-border-strong bg-octo-onyx px-2.5 text-[13px] text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] placeholder:font-sans placeholder:text-octo-mute focus:border-octo-brass";
@@ -184,9 +174,6 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
   const [prError, setPrError] = useState<string | null>(null);
   /** Manual git-isolation choice (overridden to `pr` when a PR is picked). */
   const [gitIsolation, setGitIsolation] = useState<GitIsolation>("worktree");
-  /** A review, spike or perf mission's checkout: its own, thrown away with it
-   *  unless kept. */
-  const [reportCheckout, setReportCheckout] = useState<ReportCheckout>("ephemeral");
   /** Execution isolation — free security: sandbox confines the agent's writes. */
   const [execIsolation, setExecIsolation] = useState<ExecIsolation>("none");
   /** Base in effect before a PR retargeted it — restored when the chip clears. */
@@ -349,16 +336,9 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
     setCreating(true);
     setError(null);
     // Picking a PR overrides the manual isolation choice — one effective value.
-    // A review, spike or perf mission has its own checkout, thrown away or
-    // kept; testing a ticket always throws it away. Either one of a PR starts
-    // from its head (the base).
-    const gitIso: string = REPORT_INTENTS.includes(intent)
-      ? reportCheckout
-      : intent === "test"
-        ? "ephemeral"
-        : fromPr
-          ? "pr"
-          : gitIsolation;
+    // A mission that ends in a report works on a branch of its own, from a PR
+    // too (its head is the base), so the PR's branch never moves.
+    const gitIso: string = REPORT_INTENTS.includes(intent) ? "ephemeral" : fromPr ? "pr" : gitIsolation;
     // The share list is a project setting the backend applies while it makes
     // the worktree, so it is saved first; a failed save stops here.
     const shareSpec = specFromRows(shareList);
@@ -554,7 +534,7 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
           <FadeSwap swapKey={String(step)}>
             {step === 1 ? (
               <>
-                <Headline title="What is this mission about?" sub="It picks the checkout the mission starts with, never what its agents may do." />
+                <Headline title="What is this mission about?" sub="It picks how the mission starts, never what its agents may do." />
                 <div role="radiogroup" aria-label="Intent" className="grid grid-cols-2 gap-2">
                   {INTENT_ORDER.map((key, i) => (
                     <IntentCard
@@ -656,35 +636,7 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
                     value={base}
                     onSelect={setBase}
                   />
-                  {reports ? (
-                    // Review, spike, perf: a checkout of the mission's own,
-                    // thrown away with it (the default) or kept; from a PR,
-                    // either starts from its head.
-                    <SheetSelector
-                      icon={FolderGit2}
-                      label="Git"
-                      listLabel="Git: the mission's checkout"
-                      value={reportCheckout}
-                      options={REPORT_CHECKOUT_OPTIONS}
-                      title="Git: whether this mission's checkout stays when it is done"
-                      tour={tourId("mission-git-local")}
-                      open={openFact === "git"}
-                      onToggle={() => setOpenFact((f) => (f === "git" ? null : "git"))}
-                      onClose={closeFact}
-                      onChoose={setReportCheckout}
-                    />
-                  ) : intent === "test" ? (
-                    <Fact
-                      icon={FolderGit2}
-                      label="Git"
-                      value="Throwaway checkout"
-                      title="A branch and a folder of its own, archived when the mission is done"
-                      popLabel="Git"
-                      open={false}
-                      onToggle={() => {}}
-                      onClose={() => {}}
-                    />
-                  ) : fromPr ? (
+                  {reports ? null : fromPr ? (
                     <Fact
                       icon={GitPullRequest}
                       label="Git"

@@ -38,6 +38,7 @@
 
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use crate::ship_barrier::Caller;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -247,7 +248,7 @@ pub fn reply_for(text: &str) -> Option<String> {
 }
 
 /// [`reply_for`] with the session's own `refusal`.
-fn reply_with(text: &str, refusal: fn(&Value) -> Option<String>) -> Option<String> {
+fn reply_with(text: &str, refusal: impl Fn(&Value) -> Option<String>) -> Option<String> {
     let reason = match serde_json::from_str::<Value>(text) {
         Ok(payload) => refusal(&payload),
         Err(_) => Some(UNREADABLE.to_string()),
@@ -259,25 +260,28 @@ fn reply_with(text: &str, refusal: fn(&Value) -> Option<String>) -> Option<Strin
 /// [`MAX_PAYLOAD`] bytes; a longer one is refused) and prints
 /// [`reply_for`]'s answer. Always exits 0, so Claude Code reads the answer
 /// rather than treating the hook as broken. With [`TERMINAL`] it lets every
-/// call of a person's own session through ([`unheld_reply`],
-/// `ship_barrier::by_a_person`), and answers as [`terminal_refusal`] does for
-/// one a run's stage started. [`PROBE`] answers [`PROBE_REPLY`], and
-/// [`STARTED`] is the `SessionStart` hook ([`started_main`]).
-pub fn guard_main(args: Vec<std::ffi::OsString>) -> i32 {
+/// call of a person's own session through ([`unheld_reply`]), and answers any
+/// other `caller` as [`terminal_refusal`] does. [`PROBE`] answers
+/// [`PROBE_REPLY`], and [`STARTED`] is the `SessionStart` hook
+/// ([`started_main`]).
+pub fn guard_main(args: Vec<std::ffi::OsString>, caller: Caller) -> i32 {
     use std::io::Read;
     if args.len() == 1 && args[0] == PROBE {
         println!("{PROBE_REPLY}");
         return 0;
     }
     if args.first().is_some_and(|a| a == STARTED) {
-        return started_main(args.get(1));
+        return started_main(args.get(1), caller);
     }
     let terminal = args.first().is_some_and(|a| a == TERMINAL);
-    let refusal = if terminal { terminal_refusal } else { refusal };
+    let refusal = |payload: &Value| match terminal {
+        true => terminal_refusal(payload).map(|why| caller.told(why)),
+        false => refusal(payload),
+    };
     let mut bytes = Vec::new();
     let read = std::io::stdin().take(MAX_PAYLOAD + 1).read_to_end(&mut bytes);
     let reply = match read {
-        _ if terminal && crate::ship_barrier::by_a_person() => unheld_reply(&String::from_utf8_lossy(&bytes)),
+        _ if terminal && caller == Caller::Person => unheld_reply(&String::from_utf8_lossy(&bytes)),
         Ok(n) if (n as u64) <= MAX_PAYLOAD => reply_with(&String::from_utf8_lossy(&bytes), refusal),
         _ => Some(deny_reply(UNREADABLE).to_string()),
     };
@@ -814,7 +818,7 @@ fn started_reply(payload: &str) -> Option<String> {
 /// hook: that it runs is the proof that Claude Code loaded the guard's
 /// settings with its hooks on. It prints [`started_reply`], or, given a
 /// path ([`loads`]), only leaves an empty file there.
-fn started_main(proof: Option<&OsString>) -> i32 {
+fn started_main(proof: Option<&OsString>, caller: Caller) -> i32 {
     use std::io::Read;
     if let Some(proof) = proof {
         return i32::from(std::fs::File::create_new(proof).is_err());
@@ -823,7 +827,7 @@ fn started_main(proof: Option<&OsString>) -> i32 {
     let _ = std::io::stdin().take(MAX_PAYLOAD).read_to_string(&mut payload);
     // A person's session from before #2155, resumed or started over inside
     // itself: the guard holds nothing there, so nothing says it is on.
-    if crate::ship_barrier::by_a_person() {
+    if caller == Caller::Person {
         return 0;
     }
     if let Some(line) = started_reply(&payload) {
@@ -1505,15 +1509,27 @@ mod tests {
         use std::io::Write;
         let helper = crate::test_support::mcp_bin();
         probe(&helper).unwrap();
+        // As a run's stage calls it, whatever these tests were started from,
+        // and in a folder, a home and a PATH of its own.
+        let away = tempfile::TempDir::new().unwrap();
         let run = |args: &[&str], payload: &str| {
             let mut child = std::process::Command::new(&helper)
                 .arg(HELPER_MODE)
                 .args(args)
+                .current_dir(away.path())
+                .env("HOME", away.path())
+                .env("PATH", away.path())
+                .env(crate::ship_barrier::RUN_ENV, "1")
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
-            child.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
+            // `--started <path>` answers without reading its payload, so the
+            // pipe can be closed by the time it is written.
+            match child.stdin.take().unwrap().write_all(payload.as_bytes()) {
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+                written => written.unwrap(),
+            }
             let out = child.wait_with_output().unwrap();
             assert!(out.status.success());
             String::from_utf8_lossy(&out.stdout).into_owned()

@@ -2704,6 +2704,7 @@ mod e2e {
         )
         .unwrap();
         let ws = TempDir::new().unwrap();
+        crate::test_support::own_repo(ws.path());
         let wsp = ws.path().to_str().unwrap().to_string();
         let quick = Duration::from_secs(20);
         let probe = "printf '%s|%s|%s|%s' \"${GITHUB_TOKEN-unset}\" \"${NPM_TOKEN-unset}\" \"${PATH%%:*}\" \"${GIT_ASKPASS-unset}\"";
@@ -2714,10 +2715,10 @@ mod e2e {
             let r = done(shell.run("ship", &wsp, probe, quick, true).unwrap());
             assert_eq!(r.output, format!("unset|unset|{}|{}", barrier.bin().display(), barrier.askpass().display()));
             // A shell the PTY daemon keeps is a person's, so the shims let its
-            // calls through (#2155, `ship_barrier::by_a_person`): the push
-            // fails on its own, in a folder that is no repository.
+            // calls through (#2155, `ship_barrier::Caller`): the push
+            // fails on its own, in a repository with no remote.
             let r = done(shell.run("ship", &wsp, "git push origin main", quick, true).unwrap());
-            assert!(r.exit_code != 0 && !r.output.contains("Octopush refused"), "{:?}", r.output);
+            assert!(r.exit_code != 0 && r.output.contains("failed to push some refs to 'origin'"), "{:?}", r.output);
             let r = done(shell.run("ship", &wsp, "git --version", quick, true).unwrap());
             assert!(r.exit_code == 0 && r.output.starts_with("git version"), "{:?}", r.output);
             // The credential blinds (#1790): glab's config is the barrier's,
@@ -3311,6 +3312,7 @@ mod e2e {
         let d = boot();
         fs::write(d._tmp.path().join(".bash_profile"), PROFILE).unwrap();
         let ws = TempDir::new().unwrap();
+        crate::test_support::own_repo(ws.path());
         let wsp = ws.path().to_str().unwrap().to_string();
         let quick = Duration::from_secs(20);
         with_login_shell_env(&[], || {
@@ -3323,7 +3325,7 @@ mod e2e {
                 assert!(!r.ok && r.output.contains("Not run: bash can't parse"), "{why:?}: {:?}", r.output);
             }
             let r = done(shell.run("st", &wsp, "true\ngit push origin main", quick, true).unwrap());
-            assert!(r.exit_code != 0 && r.output.contains("not a git repository"), "{:?}", r.output);
+            assert!(r.exit_code != 0 && r.output.contains("failed to push some refs to 'origin'"), "{:?}", r.output);
             assert_eq!(waiting(&dir), 0);
             shell.close("st");
         });

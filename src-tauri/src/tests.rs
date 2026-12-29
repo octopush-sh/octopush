@@ -6547,24 +6547,25 @@ mod orchestrator_tests {
         assert!(stages.iter().all(|s| s.started_at.is_none()), "no stage of the parked run ran");
     }
 
+    /// A stage's role, whether the driver held it to shipping nothing, its
+    /// sandbox, and the folders it may write.
+    type Held = (String, bool, String, Vec<String>);
+    /// Keeps what the driver held each stage to.
+    struct HeldRunner(Arc<Mutex<Vec<Held>>>);
+    #[async_trait::async_trait]
+    impl AgentRunner for HeldRunner {
+        async fn run(&self, stage: &StageSpec, input: &StageInput, ctx: &StageContext) -> crate::error::AppResult<StageOutcome> {
+            self.0.lock().push((stage.role.clone(), ctx.ships_nothing, ctx.exec_isolation.clone(), ctx.allowed_write_roots.clone()));
+            MockRunner.run(stage, input, ctx).await
+        }
+    }
+
     /// A run a person begins is held by no mission (#2155): in a test, review
     /// or read-only one its Codex and action stages start, no stage is held to
     /// shipping nothing or to a read-only sandbox, and an edit onto Codex goes
     /// through.
     #[tokio::test]
     async fn a_persons_crew_runs_in_any_mission_as_in_a_build_one() {
-        /// A stage's role, whether it was held to shipping nothing, its
-        /// sandbox, and the folders it may write.
-        type Held = (String, bool, String, Vec<String>);
-        /// Keeps what each stage was held to.
-        struct HeldRunner(Arc<Mutex<Vec<Held>>>);
-        #[async_trait::async_trait]
-        impl AgentRunner for HeldRunner {
-            async fn run(&self, stage: &StageSpec, input: &StageInput, ctx: &StageContext) -> crate::error::AppResult<StageOutcome> {
-                self.0.lock().push((stage.role.clone(), ctx.ships_nothing, ctx.exec_isolation.clone(), ctx.allowed_write_roots.clone()));
-                MockRunner.run(stage, input, ctx).await
-            }
-        }
         for (intent, git) in [("test", "ephemeral"), ("review", "readonly"), ("probe", "ephemeral"), ("perf", "readonly"), ("build", "worktree")] {
             let (db, ws) = db_with_workspace();
             db.lock().insert_mission("m", Some(ws.as_str()), "p1", intent, "Sample", "active", None, git, "none", "{}").unwrap();
@@ -6638,19 +6639,29 @@ mod orchestrator_tests {
 
     /// Slice 1's crew refusal is lifted (#1275): a crew of API and Claude
     /// Code stages with no action role runs in a Routine's run that ships
-    /// nothing, each stage held to it.
+    /// nothing, and the driver holds each stage to it. In a read-only mission
+    /// it confines each one read-only instead: sandboxed, with no folder to
+    /// write.
     #[tokio::test]
     async fn a_crew_without_codex_or_action_stages_runs_in_a_routines_run_that_ships_nothing() {
-        let (db, ws) = db_with_workspace();
-        let pid = db.lock().insert_pipeline("Crew", "d", false).unwrap();
-        db.lock().insert_pipeline_stage(&pid, 0, "plan", "m", "api", false, None, 0, None, 25).unwrap();
-        db.lock().insert_pipeline_stage(&pid, 1, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
-        let run_id = routines_run(&db, &ws, &pid);
-        db.lock().insert_mission("m-test", Some(ws.as_str()), "p1", "test", "Test sample", "active", None, "ephemeral", "none", "{}").unwrap();
-        assert!(crate::orchestrator::launch::refuse_in_ship_nothing(&db, &run_id).is_ok());
-        let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
-        let orch = Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(MockRunner));
-        assert_eq!(orch.run_to_pause(&run_id).await.unwrap(), RunStatus::Completed);
+        for (intent, git, held) in [("test", "ephemeral", (true, "none", 1)), ("review", "ephemeral", (true, "none", 1)), ("review", "readonly", (false, "sandbox", 0)), ("build", "worktree", (false, "none", 1))] {
+            let (db, ws) = db_with_workspace();
+            let pid = db.lock().insert_pipeline("Crew", "d", false).unwrap();
+            db.lock().insert_pipeline_stage(&pid, 0, "plan", "m", "api", false, None, 0, None, 25).unwrap();
+            db.lock().insert_pipeline_stage(&pid, 1, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+            let run_id = routines_run(&db, &ws, &pid);
+            db.lock().insert_mission("m", Some(ws.as_str()), "p1", intent, "Sample", "active", None, git, "none", "{}").unwrap();
+            assert!(crate::orchestrator::launch::refuse_in_ship_nothing(&db, &run_id).is_ok());
+            let stages = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+            let orch = Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(HeldRunner(Arc::clone(&stages))));
+            assert_eq!(orch.run_to_pause(&run_id).await.unwrap(), RunStatus::Completed);
+            let stages = stages.lock().clone();
+            assert_eq!(stages.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), ["plan", "implement"], "{intent} on {git}");
+            for (role, ships_nothing, exec, roots) in stages {
+                assert_eq!((ships_nothing, exec.as_str(), roots.len()), held, "{role} in {intent} on {git}");
+            }
+        }
     }
 
     /// A runner that, while the first stage runs, edits the next pending
@@ -22907,8 +22918,8 @@ mod mission_tests {
 
     #[test]
     fn a_workspace_cannot_mix_isolation_modes() {
-        // One checkout, one isolation mode — else a readonly agent could resolve
-        // (via active_mission_for_workspace) as a writer and modify the checkout.
+        // One workspace, one git state: what a Routine's run there is held to is
+        // read from any of its active missions (active_mission_for_workspace).
         let db = test_db();
         seed_project_ws(&db, "p1", "w1", "task");
         crate::mission::create(&db, "p1", "build", "b", "worktree", "none", Some("w1"), None)
@@ -22916,8 +22927,8 @@ mod mission_tests {
         // A readonly mission on the SAME workspace (different isolation) is rejected.
         let mixed =
             crate::mission::create(&db, "p1", "review", "r", "readonly", "none", Some("w1"), None);
-        assert!(mixed.is_err(), "readonly can't share a checkout with a writer mission");
-        // Same isolation is fine — two readonly missions may share a checkout.
+        assert!(mixed.is_err(), "readonly can't share a workspace with a mission on another git state");
+        // The same one is fine: two readonly missions may share a workspace.
         let build_id = db.list_missions("p1").unwrap()[0].id.clone();
         db.archive_mission(&build_id).unwrap();
         crate::mission::create(&db, "p1", "review", "r1", "readonly", "none", Some("w1"), None)

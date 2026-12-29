@@ -1579,7 +1579,7 @@ Spec §3.6, §3.7, §4.6. The wizard sheet pattern, as `MissionCreator` draws it
 - **Focus across steps:** a step change never drops the focus to the page: the sheet (`tabIndex=-1`) holds it while the body crossfades, then the step's first field takes it on mount. A key hint like ↵ always sits in a mono `<kbd>`.
 - **A popover that only explains** and scrolls makes its scroll area a named region with `tabIndex=0`, so the keyboard can reach and scroll it.
 - **Choice cards (§3.7):** one radiogroup with one tab stop; each card on the sheet's ground (`bg`), 10px, `hairline-soft`, `border-strong` on hover; chosen: `brass-dim` edge, `brass-ghost` ground, brass icon. Title sans 13.5/600 with a 15px icon, one line of sage help, the key in a mono corner on `panel-2`.
-- **Facts row:** keyed facts with a chevron (`Fact` + `OptionList`), one popover at a time, rising above. A fact that can't change is a chip (Test a ticket's `Throwaway checkout`).
+- **Facts row:** keyed facts with a chevron (`Fact` + `OptionList`), one popover at a time, rising above. A fact that can't change is a chip (`PR #42 head`); one that says nothing the sheet doesn't say already is left out.
 - **Switch rows:** inside a `hairline-soft` card with no lift: the mono name over one sans line of help, the `Switch` at the right.
 
 ### Direct mode — canvas patterns

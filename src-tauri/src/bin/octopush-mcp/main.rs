@@ -51,12 +51,12 @@ fn main() {
     // `octopush-mcp barrier …`: a PATH shim's call (#1275), before anything
     // else runs.
     if std::env::args_os().nth(1).is_some_and(|a| a == octopush_lib::ship_barrier::HELPER_MODE) {
-        std::process::exit(octopush_lib::ship_barrier::shim_main(std::env::args_os().skip(2).collect()));
+        std::process::exit(octopush_lib::ship_barrier::shim_main(std::env::args_os().skip(2).collect(), octopush_lib::ship_barrier::caller()));
     }
     // `octopush-mcp guard`: a Claude Code stage's PreToolUse hook in a run
     // that ships nothing (#1275).
     if std::env::args_os().nth(1).is_some_and(|a| a == octopush_lib::ship_guard::HELPER_MODE) {
-        std::process::exit(octopush_lib::ship_guard::guard_main(std::env::args_os().skip(2).collect()));
+        std::process::exit(octopush_lib::ship_guard::guard_main(std::env::args_os().skip(2).collect(), octopush_lib::ship_barrier::caller()));
     }
     // `octopush-mcp boundary-lookup <service>…`: the first-build boundary's
     // dialog probe (#1349).

@@ -1133,8 +1133,8 @@ impl Db {
         // axes: git-state (worktree/readonly/ephemeral/pr) and execution
         // (none/sandbox/container/cloud). `workspace_id` is NULLABLE so
         // design/probe missions can live without a worktree. The partial UNIQUE
-        // index enforces the core invariant: never two *active* missions writing
-        // the same checkout (readonly missions may share freely). See
+        // index keeps one *active* mission per workspace, except that several on
+        // `readonly` may share one (whose agents may write it, #2155). See
         // docs/superpowers/plans/2026-07-17-missions-reframe-master-plan.md.
         self.conn.execute_batch(
             r#"
@@ -4535,10 +4535,9 @@ impl Db {
     }
 
     /// The `git_isolation` of an active mission on this workspace that DIFFERS
-    /// from `git_isolation`, if any. Keeps one checkout to a single isolation
-    /// mode — the invariant the `active_mission_for_workspace`-based confinement
-    /// resolution relies on (a readonly + writer mix on one checkout would be
-    /// unsafe). `None` = no conflict.
+    /// from `git_isolation`, if any. Keeps one workspace to a single git state,
+    /// which what a Routine's run is held to is read from
+    /// (`active_mission_for_workspace`, any one of them). `None` = no conflict.
     pub fn conflicting_active_isolation(
         &self,
         workspace_id: &str,

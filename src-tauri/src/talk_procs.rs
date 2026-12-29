@@ -2382,6 +2382,7 @@ pub(crate) mod e2e {
         let d = boot();
         let procs = procs_on(&d);
         let dir = TempDir::new().unwrap();
+        crate::test_support::own_repo(dir.path());
         let cwd = dir.path().canonicalize().unwrap().to_string_lossy().into_owned();
         let ships = Posture { mode: Mode::Edit, ships_nothing: true, sandboxed: false };
         let command = "printf 'first=%s token=%s\\n' \"${PATH%%:*}\" \"${GITHUB_TOKEN:-none}\"; git push origin main; echo \"push=$?\"; sleep 30";
@@ -2393,7 +2394,7 @@ pub(crate) mod e2e {
         let out = read_until(&procs, "t-s", "proc-1", None, "push=");
         let barrier = crate::ship_barrier::Barrier::for_workspace(std::path::Path::new(&cwd)).unwrap();
         assert!(out.contains(&format!("first={} token=none", barrier.bin().display())), "{out}");
-        assert!(out.contains("not a git repository") && !out.contains("Octopush refused"), "{out}");
+        assert!(out.contains("failed to push some refs to 'origin'") && !out.contains("Octopush refused"), "{out}");
         procs.stop("t-s", "proc-1").unwrap();
         procs.close_thread("t-s");
     }

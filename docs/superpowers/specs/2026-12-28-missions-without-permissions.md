@@ -55,11 +55,11 @@ Why "keep it, but allow read-only MCP" isn't enough: the server doesn't say whic
 **4. The wizard gets shorter.** Two steps instead of three:
 
 1. **Purpose**: the six cards. Sub-line: "Picks the brief, the crew and the branch. You can change all three." Skipped when opened from a ticket, as today.
-2. **Task & branch**: task, branch, base, and two facts with defaults: Checkout (kept or throwaway, default by purpose) and Runs in. The setup script becomes a fact row here showing the project's last script. **Begin the mission** is on this step.
+2. **Task & branch**: task, branch, base, and Runs in, with its default. (The design also had a Checkout fact, kept or throwaway; it was dropped, see "What is built".) The setup script becomes a fact row here showing the project's last script. **Begin the mission** is on this step.
 
 Gone: the "Read-only / Runs locally, ships nothing" choice, the "Ships nothing" fact and its popover, the Setup step.
 
-**Existing missions need no migration and no click.** The posture was never stored; it is computed from the intent. When the function stops reading the intent, every existing mission is free at the next start.
+**Existing missions need no migration and no click.** The posture was worked out from the intent each time it was asked, so when the function stops reading the intent, every existing mission is free at the next start. One copy was kept and acted on: a sub-agent's saved run holds the sandbox roots it ran with, which were empty in a read-only mission. Continuing it reads them from the mission again.
 
 **5. Unattended runs keep the hold through the run, not the mission.**
 
@@ -77,9 +77,10 @@ Slice 1 as written below, and from slice 2: a read-only mission no longer decide
 - **Read-only is freed for a person's crews too**, in the same place the hold is (`launch::run_git_isolation`, read by the stage driver). A Routine's run keeps the read-only sandbox.
 - **`mission::loosens` keeps both halves, and applies only where a Routine runs** (`Db::routine_runs_in`). Re-pairing is free anywhere else, and a Routine's hold can't be lifted from under it.
 - **A Routine's run in a mission that can't be read counts as held**; so does one whose stamp can't be read while it is watched.
-- **The report is offered whatever the checkout** (`mission::reports_findings`), so a mission on a kept checkout ends in one too. The table that holds a Routine's run is `mission::routines_ship_nothing`, and leaves `readonly` out, since the sandbox confines it.
-- **Sessions that outlive the update go on where they are.** No terminal is restarted. The `barrier` helper and the guard's hook answer by who started the call (`ship_barrier::by_a_person`): a stage's processes carry the run's mark, and for a worker from before the mark, the nearest Octopush program above the call says it. What the OS doesn't show counts as a stage. Two things stay until the session is opened again: a terminal doesn't get back the tokens its start removed, and a running Claude Code keeps the deny rules it read when it started, which one line says when a call meets them.
-- **The wizard** names the two checkouts by what happens to them: Throwaway checkout (`ephemeral`, the default) and Kept checkout (`readonly`). Its steps are as they were. `create_mission` over MCP still defaults to `readonly` for a review, spike or perf mission, because only that value may share a workspace that already has a mission.
+- **The report is offered whatever the checkout** (`mission::reports_findings`), so a `readonly` mission ends in one too. The table that holds a Routine's run is `mission::routines_ship_nothing`, and leaves `readonly` out, since the sandbox confines it.
+- **Sessions that outlive the update go on where they are.** No terminal is restarted. The `barrier` helper and the guard's hook answer by who called (`ship_barrier::Caller`): a stage's processes carry the run's mark and are started by the app or the run's worker, and a person's shells are started by the PTY daemon. What can't be read is held, and a terminal is then told to open a new one. Two things stay until the session is opened again: a terminal doesn't get back the tokens its start removed, and a running Claude Code keeps the deny rules it read when it started, which one line says when a call meets them.
+- **The wizard has no checkout choice** for Review, Spike, Perf and Test a ticket. The design offered a kept or a throwaway checkout, but nothing in the app marks a mission done, so the two would have been the same thing under two names. All four store `ephemeral` and have a branch and a folder of their own, which the preview under Branch says. The steps are as they were. `create_mission` over MCP still defaults to `readonly` for a review, spike or perf mission, because several on that value may share a workspace.
+- **`create_workspace` over MCP keeps the mission it finds** unless an intent is given, so a default nobody asked for can't turn a test into a build and drop its report.
 - **Refusals say "this run ships nothing"**, since the run carries the hold.
 
 **Slice 1 (built): the mission is no longer a source.**

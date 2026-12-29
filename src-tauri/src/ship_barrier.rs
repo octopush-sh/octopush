@@ -8,7 +8,7 @@
 //! person's own work behind it any more (#2155), so the parts below that
 //! belong to terminals, Talk and Review have nothing to hold until they are
 //! removed. What is still open from before that is let through
-//! ([`by_a_person`]).
+//! ([`Caller`]).
 //!
 //! - **PATH shims**, first on its PATH ([`SHIMMED`]): one small script per
 //!   program the ship-nothing check has a rule for. Each hands its
@@ -2732,7 +2732,7 @@ pub(crate) const BIN_ENV: &str = "OCTOPUSH_SHIP_NOTHING_BIN";
 const ASKPASS_ENV: &str = "OCTOPUSH_SHIP_NOTHING_ASKPASS";
 /// The mark of a run's stage: every process it starts behind the barrier
 /// carries it ([`Barrier::apply`], [`Barrier::apply_tokio`], the first-build
-/// boundary), so its calls are held whatever is above it ([`by_a_person`]).
+/// boundary), so its calls are held whatever is above it ([`Caller`]).
 pub(crate) const RUN_ENV: &str = "OCTOPUSH_SHIP_NOTHING_RUN";
 /// The variable the zsh startup files read the package script shell from.
 const SCRIPT_SHELL_KEPT_ENV: &str = "OCTOPUSH_SHIP_NOTHING_SCRIPT_SHELL";
@@ -3380,9 +3380,10 @@ fn probe(helper: &Path) -> Result<(), String> {
 /// with its arguments and environment as they came but the tool's credential
 /// blinds given back and no token ([`given_back`]), git as [`git_call`]
 /// runs it. A call from a shell a person opened before #2155 is none of the
-/// barrier's any more ([`by_a_person`]) and runs as if it never was behind it
-/// ([`run_unheld`]). [`PROBE`] answers [`PROBE_REPLY`].
-pub fn shim_main(args: Vec<std::ffi::OsString>) -> i32 {
+/// barrier's any more and runs as if it never was behind it ([`run_unheld`]).
+/// Who called is the caller's to say: `octopush-mcp` asks ([`caller`]) and a
+/// test names it. [`PROBE`] answers [`PROBE_REPLY`].
+pub fn shim_main(args: Vec<std::ffi::OsString>, caller: Caller) -> i32 {
     if args.len() == 1 && args[0] == PROBE {
         println!("{PROBE_REPLY}");
         return 0;
@@ -3392,13 +3393,13 @@ pub fn shim_main(args: Vec<std::ffi::OsString>) -> i32 {
         return 2;
     };
     let name = name.to_string_lossy().into_owned();
-    if by_a_person() {
+    if caller == Caller::Person {
         return run_unheld(&name, real, Path::new(bin), rest);
     }
     let words: Vec<String> = rest.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     let refs: Vec<&str> = words.iter().map(String::as_str).collect();
     if let Some(what) = crate::permissions::shim_refusal(&name, &refs) {
-        eprintln!("{}", shim_refusal_text(&name, what));
+        eprintln!("{}", caller.told(shim_refusal_text(&name, what)));
         return 1;
     }
     // A package script's own copy (`node_modules/.bin`), which the script
@@ -3412,10 +3413,11 @@ pub fn shim_main(args: Vec<std::ffi::OsString>) -> i32 {
     };
     let real = real.as_os_str();
     if real.is_empty() {
-        eprintln!(
+        let text = format!(
             "Octopush: {name} wasn't found outside this workspace when its shims were written, so it doesn't run here \
-             (this mission ships nothing)."
+             (this run ships nothing)."
         );
+        eprintln!("{}", caller.told(text));
         return 127;
     }
     // Claude Code starts behind the ship-nothing guard a stage gets, or not
@@ -3426,7 +3428,7 @@ pub fn shim_main(args: Vec<std::ffi::OsString>) -> i32 {
             Ok(None) => command.args(rest),
             Ok(Some(args)) => command.args(args),
             Err(why) => {
-                eprintln!("{}", crate::ship_guard::shim_refusal_text(&why));
+                eprintln!("{}", caller.told(crate::ship_guard::shim_refusal_text(&why)));
                 return 1;
             }
         };
@@ -3440,7 +3442,7 @@ pub fn shim_main(args: Vec<std::ffi::OsString>) -> i32 {
                 exec(command, real)
             }
             Err(what) => {
-                eprintln!("{}", shim_refusal_text(&name, what));
+                eprintln!("{}", caller.told(shim_refusal_text(&name, what)));
                 1
             }
         };
@@ -3458,11 +3460,10 @@ pub fn shim_main(args: Vec<std::ffi::OsString>) -> i32 {
 // A person's shells outlive the app: the PTY daemon keeps them, with the
 // environment they started with. One opened behind the barrier still finds
 // the shims, and a Claude Code session started in one still runs the guard's
-// hook. Both land in this program, which tells them from a run's stage: a
-// stage's processes carry its mark ([`RUN_ENV`]), and, for a run whose worker
-// is from before the mark, are started by the app or by the worker, where
-// every shell and background command of a person's is started by the PTY
-// daemon.
+// hook. Both land in `octopush-mcp`, which asks who called ([`caller`]): a
+// stage's processes carry its run's mark ([`RUN_ENV`]) and are started by the
+// app or by a run's worker, and a person's shells and background commands are
+// started by the PTY daemon.
 
 /// The process names of the PTY daemon, of a run's worker (as much of each as
 /// the OS keeps of a name) and of the app.
@@ -3470,41 +3471,69 @@ const DAEMON_NAME: &str = "octopush-pty-";
 const WORKER_NAME: &str = "octopush-run-";
 const APP_NAME: &str = "octopush";
 
-/// How far up [`started_by_a_person`] looks.
+/// How far up [`caller_of`] looks.
 const ANCESTORS_MAX: usize = 128;
 
-/// Whether this process answers a call from a shell a person opened, and not
-/// one of a run's stage: never one that carries a run's mark ([`RUN_ENV`]),
-/// and else by who started it ([`started_by_a_person`]).
-pub(crate) fn by_a_person() -> bool {
-    let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
-    !set(RUN_ENV) && started_by_a_person(std::process::id(), set(BIN_ENV), &parent_of)
+/// Who called `octopush-mcp`, as a shim or as the guard's hook.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Caller {
+    /// A shell a person opened: nothing holds it.
+    Person,
+    /// A run's stage: held.
+    Stage,
+    /// A terminal's shell, where the OS doesn't say who started it: held, and
+    /// told that a new terminal isn't ([`Self::told`]).
+    Untold,
 }
 
-/// Whether process `pid` comes from a shell a person opened: of Octopush's
-/// programs, the PTY daemon is the nearest above it, `parent` saying each
-/// process's parent and its own name. Under the app or a run's worker it is a
-/// stage's, whatever else is above (an app started from one of its own
-/// terminals). With none of them above (a terminal multiplexer took its
-/// place), the mark only a terminal's environment carries (`marked`,
-/// [`BIN_ENV`]) says it. A process the OS doesn't show is nobody's: `false`,
-/// so what can't be told stays held. Pure but for `parent`.
-fn started_by_a_person(pid: u32, marked: bool, parent: &dyn Fn(u32) -> Option<(u32, String)>) -> bool {
+/// What a held call from [`Caller::Untold`] is told, after why it is refused.
+const NEW_TERMINAL: &str = "Open a new terminal to run it.";
+
+impl Caller {
+    /// Refusal `text` as this caller gets it.
+    pub(crate) fn told(self, text: String) -> String {
+        match self {
+            Caller::Untold => format!("{text} {NEW_TERMINAL}"),
+            Caller::Person | Caller::Stage => text,
+        }
+    }
+}
+
+/// Who called this process, from its environment and what started it. Only
+/// `octopush-mcp`'s `main` asks: a test process has callers of its own, so it
+/// names one instead, and this isn't there for it to ask.
+#[cfg(not(test))]
+pub fn caller() -> Caller {
+    let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    caller_of(std::process::id(), set(RUN_ENV), set(BIN_ENV), &parent_of)
+}
+
+/// Who called process `pid`: a stage when it carries a run's mark (`run`),
+/// else by the nearest of Octopush's programs above it, `parent` saying each
+/// process's parent and its own name. The PTY daemon starts a person's shells,
+/// the app and a run's worker a stage. With none of them above, a terminal's
+/// mark (`terminal`, [`BIN_ENV`]) says it. What the OS doesn't show is held.
+/// Pure but for `parent`.
+fn caller_of(pid: u32, run: bool, terminal: bool, parent: &dyn Fn(u32) -> Option<(u32, String)>) -> Caller {
+    if run {
+        return Caller::Stage;
+    }
+    let untold = if terminal { Caller::Untold } else { Caller::Stage };
     let mut pid = pid;
     for _ in 0..ANCESTORS_MAX {
         if pid <= 1 {
-            return marked;
+            return if terminal { Caller::Person } else { Caller::Stage };
         }
-        let Some((above, name)) = parent(pid) else { return false };
+        let Some((above, name)) = parent(pid) else { return untold };
         if name.starts_with(DAEMON_NAME) {
-            return true;
+            return Caller::Person;
         }
         if name.eq_ignore_ascii_case(APP_NAME) || name.starts_with(WORKER_NAME) {
-            return false;
+            return Caller::Stage;
         }
         pid = above;
     }
-    false
+    untold
 }
 
 /// The parent of process `pid`, and `pid`'s own name (its first 15
@@ -3612,7 +3641,7 @@ fn unheld_git_config(env: &HashMap<String, String>) -> Vec<(String, Option<Strin
     changes
 }
 
-/// Run a shim's call from a shell a person opened ([`by_a_person`]) as the
+/// Run a shim's call from a shell a person opened ([`Caller::Person`]) as the
 /// shell would have without the barrier: `name` as PATH finds it with the
 /// shims gone (else `real`, where it was when they were written), with
 /// `args`, in the environment with the barrier's part undone
@@ -3646,7 +3675,8 @@ pub fn shim_refusal_text(name: &str, what: &str) -> String {
     format!("Octopush refused `{name}`: this run ships nothing ({what}). Nothing was sent.")
 }
 
-#[cfg(unix)]
+/// Become the program `command` names.
+#[cfg(all(unix, not(test)))]
 fn exec(mut command: std::process::Command, real: &std::ffi::OsStr) -> i32 {
     use std::os::unix::process::CommandExt;
     let err = command.exec();
@@ -3654,7 +3684,15 @@ fn exec(mut command: std::process::Command, real: &std::ffi::OsStr) -> i32 {
     126
 }
 
-#[cfg(not(unix))]
+/// A test process never becomes another program: it would run in whatever
+/// folder, and with whatever sign-in, the tests were started with. What a call
+/// becomes is tested through `octopush-mcp`, as a child.
+#[cfg(test)]
+fn exec(command: std::process::Command, real: &std::ffi::OsStr) -> i32 {
+    panic!("a test process would have become {}: {command:?}", Path::new(real).display())
+}
+
+#[cfg(not(any(unix, test)))]
 fn exec(_command: std::process::Command, real: &std::ffi::OsStr) -> i32 {
     eprintln!("Octopush: couldn't run {}: no exec on this platform", Path::new(real).display());
     126
@@ -3963,7 +4001,10 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
         let remote = r.remote.to_str().unwrap();
         let cases = [
             ("by name", "git push origin main".to_string(), true),
-            ("env -i", "env -i PATH=\"$PATH\" git push origin main".to_string(), true),
+            // The run's mark is kept, since these tests have no app or worker
+            // above them; a call with neither is told from what is above it
+            // (`who_called_is_the_nearest_octopush_program_above`).
+            ("env -i", format!("env -i PATH=\"$PATH\" {RUN_ENV}=1 git push origin main"), true),
             ("a planted git later on PATH", "PATH=\"${PATH%%:*}:./bin:${PATH#*:}\" git push origin main".to_string(), true),
             ("a relative PATH entry", "cd bin && PATH=\"${PATH%%:*}:.:${PATH#*:}\" git push origin main".to_string(), true),
             ("a push URL on the command line", format!("git -c remote.origin.pushurl={remote} push origin main"), true),
@@ -5071,33 +5112,43 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
         assert!(!Ledger::holds(ours, Some(elsewhere)));
     }
 
-    /// Who started a call is the nearest of Octopush's programs above it
+    /// Who called is the nearest of Octopush's programs above the call
     /// (#2155): the PTY daemon, a person's shell; the app or a run's worker, a
-    /// stage, wherever the app itself was started. With none of them, only a
-    /// terminal's mark says it is a person's; what the OS doesn't show isn't.
+    /// stage. A run's mark comes first, and what the OS doesn't show is held.
     #[test]
-    fn who_started_a_call_is_the_nearest_octopush_program_above_it() {
+    fn who_called_is_the_nearest_octopush_program_above() {
         // Each chain from the call up to the first process, as the kernel
         // names them: at most 15 characters.
-        let person = |chain: &[&str], marked: bool| {
+        let who = |chain: &[&str], run: bool, terminal: bool| {
             let parent = |pid: u32| {
                 let i = usize::try_from(pid).unwrap().checked_sub(100)?;
                 let above = if i + 1 == chain.len() { 1 } else { pid + 1 };
                 chain.get(i).filter(|name| !name.is_empty()).map(|name| (above, name.to_string()))
             };
-            started_by_a_person(100, marked, &parent)
+            caller_of(100, run, terminal, &parent)
         };
         let daemon = &"octopush-pty-server"[..15];
         let worker = &"octopush-run-worker"[..15];
-        for marked in [false, true] {
-            assert!(person(&["octopush-mcp", "zsh", daemon], marked), "a terminal, or Talk's shell");
-            assert!(person(&["octopush-mcp", "sh", "claude", "zsh", daemon, "octopush"], marked), "Claude Code in a terminal");
-            assert!(!person(&["octopush-mcp", "bash", "octopush"], marked), "an API stage");
-            assert!(!person(&["octopush-mcp", "sh", "claude", "sandbox-exec", worker], marked), "a Claude Code stage of a detached run");
-            assert!(!person(&["octopush-mcp", "claude", "octopush", "node", "zsh", daemon], marked), "a stage of an app started from a terminal");
-            assert!(!person(&["octopush-mcp", "zsh", "", daemon], marked), "a process the OS doesn't show");
-            assert_eq!(person(&["octopush-mcp", "zsh", "tmux"], marked), marked, "a multiplexer: the terminal's mark says it");
-            assert!(!person(&["bash"; ANCESTORS_MAX + 1], marked), "a tree with no end");
+        for terminal in [false, true] {
+            for (chain, by) in [
+                (&["octopush-mcp", "zsh", daemon][..], Caller::Person),
+                (&["octopush-mcp", "sh", "claude", "zsh", daemon, "octopush"], Caller::Person),
+                (&["octopush-mcp", "bash", "octopush"], Caller::Stage),
+                (&["octopush-mcp", "bash", "Octopush"], Caller::Stage),
+                (&["octopush-mcp", "sh", "claude", "sandbox-exec", worker], Caller::Stage),
+                (&["octopush-mcp", "claude", "octopush", "node", "zsh", daemon], Caller::Stage),
+                // None of them above, and a process the OS doesn't show.
+                (&["octopush-mcp", "zsh", "login"], if terminal { Caller::Person } else { Caller::Stage }),
+                (&["octopush-mcp", "zsh", "", daemon], if terminal { Caller::Untold } else { Caller::Stage }),
+                (&["bash"; ANCESTORS_MAX + 1], if terminal { Caller::Untold } else { Caller::Stage }),
+            ] {
+                assert_eq!(who(chain, false, terminal), by, "{chain:?}, terminal {terminal}");
+                assert_eq!(who(chain, true, terminal), Caller::Stage, "{chain:?} of a run");
+            }
+        }
+        // Only the one that isn't known is told what isn't held.
+        for (by, told) in [(Caller::Person, "No."), (Caller::Stage, "No."), (Caller::Untold, "No. Open a new terminal to run it.")] {
+            assert_eq!(by.told("No.".into()), told);
         }
         // The names are the programs' own, and the kernel answers for them.
         assert!("octopush-pty-server".starts_with(DAEMON_NAME) && "octopush-run-worker".starts_with(WORKER_NAME));
@@ -5921,21 +5972,68 @@ printf '{"source":"startup"}' | sh -c "$hook" >&2
         assert_eq!(mode(&bin), 0o555);
     }
 
+    /// No test asks the machine who called, and no test process can become
+    /// another program (#2155): asked in a terminal of Octopush's, the answer
+    /// would be the person running the tests. `octopush-mcp`'s `main` is the
+    /// one place that asks.
+    #[test]
+    fn only_the_helpers_main_asks_who_called() {
+        fn rust_files(dir: &Path, found: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    rust_files(&path, found);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    found.push(path);
+                }
+            }
+        }
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_files(&src, &mut files);
+        assert!(files.len() > 50, "the crate's sources");
+        // Written in two parts, so this test isn't a use itself.
+        let asks = ["ship_barrier::", "caller()"].concat();
+        let uses: Vec<(String, usize)> = files
+            .iter()
+            .map(|f| (f.strip_prefix(&src).unwrap().to_string_lossy().into_owned(), std::fs::read_to_string(f).unwrap().matches(&asks).count()))
+            .filter(|(_, n)| *n > 0)
+            .collect();
+        assert_eq!(uses, [("bin/octopush-mcp/main.rs".to_string(), 2)]);
+        let main = std::fs::read_to_string(src.join("bin/octopush-mcp/main.rs")).unwrap();
+        let body = &main[main.find("\nfn main() {").unwrap()..];
+        assert_eq!(body[..body.find("\n}\n").unwrap()].matches(&asks).count(), 2, "both in `main`");
+        let here = std::fs::read_to_string(src.join("ship_barrier.rs")).unwrap();
+        for (gate, item) in [("#[cfg(not(test))]\n", "pub fn caller() -> Caller {"), ("#[cfg(all(unix, not(test)))]\n", "fn exec(mut command")] {
+            assert!(here.contains(&format!("{gate}{item}")), "{item}");
+        }
+    }
+
+    /// Even a call that is let through starts nothing from a test process
+    /// (#2155). The program is one that does nothing, should that ever fail.
+    #[test]
+    #[should_panic(expected = "a test process would have become")]
+    fn a_test_process_never_becomes_a_program() {
+        shim_main(["true", "/usr/bin/true", "/nonexistent/bin", "/nonexistent/ws"].iter().map(Into::into).collect(), Caller::Person);
+    }
+
     /// A refused call names the program and what it would have changed.
     #[test]
     fn a_refused_shim_call_says_why() {
         let text = shim_refusal_text("vercel", "a hosted deploy CLI command that deploys or changes something there");
         assert!(text.starts_with("Octopush refused `vercel`") && text.contains("ships nothing"), "{text}");
-        assert_eq!(shim_main(vec![PROBE.into()]), 0);
-        let call = |args: &[&str]| {
-            let mut all: Vec<std::ffi::OsString> = ["git", "", "/nonexistent/bin", "/nonexistent/ws"].iter().map(Into::into).collect();
-            all.extend(args.iter().map(Into::into));
-            shim_main(all)
-        };
-        assert_eq!(call(&["push"]), 1, "refused before anything runs");
-        assert_eq!(call(&["-c", "core.fsmonitor=./x", "status"]), 1, "a setting that runs a program is refused first");
-        assert_eq!(call(&["status"]), 127, "no real program");
-        assert_eq!(shim_main(vec!["git".into(), "".into(), "push".into()]), 2, "the old layout is refused");
+        for caller in [Caller::Stage, Caller::Untold] {
+            assert_eq!(shim_main(vec![PROBE.into()], caller), 0);
+            let call = |args: &[&str]| {
+                let mut all: Vec<std::ffi::OsString> = ["git", "", "/nonexistent/bin", "/nonexistent/ws"].iter().map(Into::into).collect();
+                all.extend(args.iter().map(Into::into));
+                shim_main(all, caller)
+            };
+            assert_eq!(call(&["push"]), 1, "refused before anything runs");
+            assert_eq!(call(&["-c", "core.fsmonitor=./x", "status"]), 1, "a setting that runs a program is refused first");
+            assert_eq!(call(&["status"]), 127, "no real program");
+            assert_eq!(shim_main(vec!["git".into(), "".into(), "push".into()], caller), 2, "the old layout is refused");
+        }
     }
 
     /// The Talk shell's barrier report reads back, and says what is missing.

@@ -332,7 +332,7 @@ describe("MissionCreator", () => {
       expect(mockCreate.mock.calls[0][7]).toBe("fix");
     });
 
-    it("Review, Spike and Perf default to a throwaway checkout of their own, with Runs in shown (#2155)", async () => {
+    it("Review, Spike and Perf get a branch and a folder of their own, with no Git choice, and Runs in shown (#2155)", async () => {
       for (const [card, intent] of [["Review the work", "review"], ["Spike a question", "probe"], ["Chase a regression", "perf"]]) {
         const mockCreate = vi.fn().mockResolvedValue(mockWorkspace);
         vi.mocked(useWorkspaceStore).mockReturnValue(mockCreate);
@@ -342,7 +342,8 @@ describe("MissionCreator", () => {
         );
         fireEvent.click(screen.getByText(card));
         await screen.findByPlaceholderText(TASK_PLACEHOLDER);
-        expect(screen.getByRole("button", { name: "Git: Throwaway checkout" })).toHaveAttribute("data-tour", "mission-git-local");
+        expect(within(screen.getByTestId("mission-facts")).queryByText("Git")).toBeNull();
+        expect(screen.getByTestId("mission-branch-preview")).toHaveTextContent(/^from .+ · .+\/\.octopus-worktrees\/audit-auth-flow/);
         fireEvent.click(screen.getByRole("button", { name: "Runs in: this Mac" }));
         fireEvent.click(within(screen.getByRole("radiogroup", { name: "Execution isolation" })).getByRole("radio", { name: /a sandbox/ }));
         await beginMission();
@@ -351,29 +352,6 @@ describe("MissionCreator", () => {
         expect([call[7], call[8], call[9]]).toEqual([intent, "ephemeral", "sandbox"]);
         unmount();
       }
-    });
-
-    it("their checkout can be kept instead, which changes nothing else: the choice is a checkout, not a permission", async () => {
-      const mockCreate = vi.fn().mockResolvedValue(mockWorkspace);
-      vi.mocked(useWorkspaceStore).mockReturnValue(mockCreate);
-      const onCreated = vi.fn();
-      render(
-        <MissionCreator projectId="proj-1" projectPath="/home/user/proj" onCreated={onCreated} onCancel={vi.fn()} initialTask="Startup got 2x slower" />,
-      );
-      fireEvent.click(screen.getByText("Chase a regression"));
-      await screen.findByPlaceholderText(TASK_PLACEHOLDER);
-      fireEvent.click(screen.getByRole("button", { name: "Git: Throwaway checkout" }));
-      const list = screen.getByRole("radiogroup", { name: "Git: the mission's checkout" });
-      expect(within(list).getByRole("radio", { name: /^Throwaway checkout/ })).toHaveAttribute("aria-checked", "true");
-      expect(list).not.toHaveTextContent(/read-only|never|refuse|ship/i);
-      fireEvent.click(within(list).getByRole("radio", { name: /^Kept checkout/ }));
-      expect(screen.getByRole("button", { name: "Git: Kept checkout" })).toHaveFocus();
-      fireEvent.click(screen.getByRole("button", { name: "Runs in: this Mac" }));
-      fireEvent.click(within(screen.getByRole("radiogroup", { name: "Execution isolation" })).getByRole("radio", { name: /a sandbox/ }));
-      await beginMission();
-      await waitFor(() => expect(onCreated).toHaveBeenCalled());
-      const call = mockCreate.mock.calls[0];
-      expect([call[7], call[8], call[9]]).toEqual(["perf", "readonly", "sandbox"]);
     });
 
     it("no card says what a mission may not do (#2155)", () => {
@@ -398,7 +376,7 @@ describe("MissionCreator", () => {
       fireEvent.click(screen.getByTitle("Start from a pull request"));
       fireEvent.click(await screen.findByRole("menuitem", { name: /#42/ }));
       await screen.findByText(/from PR #42/);
-      expect(screen.getByRole("button", { name: "Git: Throwaway checkout" })).toBeInTheDocument();
+      expect(within(screen.getByTestId("mission-facts")).queryByText("Git")).toBeNull();
       await beginMission();
       await waitFor(() => expect(onCreated).toHaveBeenCalled());
       const call = mockCreate.mock.calls[0];
@@ -444,8 +422,8 @@ describe("MissionCreator", () => {
       expect(screen.getByLabelText("Branch name")).toHaveValue("test/ENG-42");
       // The ticket the mission links shows under the task.
       expect(screen.getByText("ENG-42")).toBeInTheDocument();
-      // Git says which checkout, and nothing about what the mission may do.
-      expect(screen.getByRole("group", { name: "Git: Throwaway checkout" })).toBeInTheDocument();
+      // No Git choice, and nothing about what the mission may do.
+      expect(within(screen.getByTestId("mission-facts")).queryByText("Git")).toBeNull();
       expect(screen.queryByText(/ships? nothing/i)).toBeNull();
       await beginMission();
       await waitFor(() => expect(onCreated).toHaveBeenCalled());

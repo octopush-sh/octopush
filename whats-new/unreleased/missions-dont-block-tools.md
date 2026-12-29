@@ -7,4 +7,4 @@ steps:
   - target: mission-intent-test
     caption: Test a ticket fills in the brief and the branch. Its agents work as in any other mission.
 ---
-Reading a ticket over MCP, a push or a pull request now follow your own settings, whatever the mission is for, in new and existing missions alike. Terminals already open are free too; restart Claude Code in one if it says so. First builds and Routines keep their limits.
+What a mission is for no longer blocks an MCP tool, a push or a pull request, in new and existing missions. Missions made as read-only now follow the conversation's mode, so their agents can edit files unless you choose Plan only. In a terminal opened before the update, open a new one to get your publish tokens back, and start Claude Code again for its skill shell commands.

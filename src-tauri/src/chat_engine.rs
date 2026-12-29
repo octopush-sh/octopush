@@ -6682,8 +6682,7 @@ impl ChatEngine {
             .lock()
             .get_chat_message(message_id)?
             .ok_or_else(|| AppError::Other("This sub-agent's report row is gone — nothing to update.".into()))?;
-        let mut spec: SubagentSpec = serde_json::from_str(&run.spec_json)
-            .map_err(|e| AppError::Other(format!("saved sub-agent run is unreadable: {e}")))?;
+        let mut spec = crate::chat_agents::saved_spec(&self.db, &run)?;
         let transcript: BlockedTranscript = serde_json::from_str(&run.transcript_json)
             .map_err(|e| AppError::Other(format!("saved sub-agent transcript is unreadable: {e}")))?;
         if transcript.messages.is_empty() {
@@ -9639,6 +9638,7 @@ mod continuation_tests {
     #[test]
     fn a_ship_nothing_command_starts_behind_the_process_barrier() {
         let ws = tempfile::tempdir().unwrap();
+        crate::test_support::own_repo(ws.path());
         let path = crate::orchestrator::cli_runner::resolved_cli_path();
         let probe = serde_json::json!({ "command": "printf '%s|%s|%s' \"$PATH\" \"$GIT_CONFIG_COUNT\" \"${GIT_ASKPASS-unset}\"" });
         let hardening = crate::talk_shell::git_hardening_env()[0].1.clone();

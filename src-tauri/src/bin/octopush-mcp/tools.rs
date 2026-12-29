@@ -206,7 +206,7 @@ pub fn tool_definitions() -> Value {
                     "name": { "type": ["string", "null"], "description": "Optional display name for the rail. Defaults to the branch." },
                     "fromBranch": { "type": ["string", "null"], "description": "Optional base to branch from (local like 'dev' or remote-tracking like 'origin/dev'). Defaults to the repo's default branch. Ignored when the branch already exists." },
                     "setupScript": { "type": ["string", "null"], "description": "Optional shell script to seed the workspace's setup. Default empty." },
-                    "intent": { "type": ["string", "null"], "description": "Intent for the auto-paired mission: 'build' (default) or 'fix'." },
+                    "intent": { "type": ["string", "null"], "description": "Intent for the paired mission: 'build' (the default for a new one) or 'fix'. Omitted on a branch whose workspace has a mission, that mission stays as it is." },
                     "brief": { "type": ["string", "null"], "description": "Optional hand-off: the prompt for the agent that will work in this workspace, placed (unsent) in its Talk composer when the person opens it. Plain text, at most 32768 bytes; newlines and tabs are fine, other control or invisible characters are refused, and so is a brief starting with `$ ` or `/run ` (Talk would run it as a shell command). Only with a workspace this call creates: refused for a branch that already has a workspace or is the project's main checkout. Omit or leave blank for none." }
                 },
                 "required": ["projectId", "task"],
@@ -248,7 +248,7 @@ pub fn tool_definitions() -> Value {
                     "projectId": { "type": "string" },
                     "title": { "type": "string" },
                     "intent": { "type": ["string", "null"], "description": "build | fix | review | probe | design | perf | ops | test. Default 'build'." },
-                    "gitIsolation": { "type": ["string", "null"], "description": "The checkout the mission is on, never a limit on what a person's agents may do in it: worktree | readonly (kept, and may share a workspace that has a mission) | ephemeral | pr. Defaults by intent: readonly for review, probe and perf; ephemeral for test; worktree otherwise. review, probe and perf take only readonly or ephemeral, and test only ephemeral." },
+                    "gitIsolation": { "type": ["string", "null"], "description": "The checkout the mission is on, never a limit on what a person's agents may do in it: worktree | readonly (may share a workspace with other readonly missions) | ephemeral | pr. Defaults by intent: readonly for review, probe and perf; ephemeral for test; worktree otherwise. review, probe and perf take only readonly or ephemeral, and test only ephemeral." },
                     "workspaceId": { "type": ["string", "null"], "description": "Optional workspace this mission owns (code missions). Omit for design/probe." },
                     "linkedIssueKey": { "type": ["string", "null"], "description": "Optional issue-tracker key." }
                 },
@@ -915,10 +915,8 @@ fn create_workspace(db: &Mutex<Db>, args: &Value) -> Result<Value, String> {
     // create_workspace materializes a worktree, so it only pairs a *code*
     // mission — build/fix. Non-code intents (review/probe/design/perf/ops) don't
     // want a fresh worktree; use create_mission for those.
-    let intent = opt_str(args, "intent")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "build".to_string());
+    let asked = opt_str(args, "intent").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let intent = asked.clone().unwrap_or_else(|| "build".to_string());
     if intent != "build" && intent != "fix" {
         return Err(format!(
             "create_workspace only pairs a code mission — intent must be 'build' or 'fix' \
@@ -963,11 +961,16 @@ fn create_workspace(db: &Mutex<Db>, args: &Value) -> Result<Value, String> {
 
     // Pair the workspace with its mission — the same "no workspace without a
     // mission" guarantee the desktop app makes, now honored for MCP-created
-    // workspaces. Idempotent: a reused/adopted workspace keeps its mission.
+    // workspaces. One that already has a mission (reused, restored, adopted)
+    // keeps it unless this call names an intent: a default nobody asked for
+    // never turns a review or a test into a build and drops its report.
     {
         let dbg = db.lock();
-        octopush_lib::mission::ensure_for_workspace(&dbg, &ws, &intent, "worktree")
-            .map_err(|e| e.to_string())?;
+        let paired = dbg.active_mission_for_workspace(&ws.id).map_err(|e| e.to_string())?.is_some();
+        if asked.is_some() || !paired {
+            octopush_lib::mission::ensure_for_workspace(&dbg, &ws, &intent, "worktree")
+                .map_err(|e| e.to_string())?;
+        }
     }
     // Claude Code hooks for Run-mode attention, as the app does (#287); a
     // no-op unless the setting is on. This binary is the hook command.
@@ -2408,6 +2411,44 @@ mod tests {
             db.lock().delete_routine(branch).unwrap();
             build().unwrap();
             assert_eq!(now(), ("build".to_string(), "worktree".to_string()), "{branch}");
+        }
+    }
+
+    /// `create_workspace` with no intent on a branch whose workspace has a
+    /// mission leaves that mission as it is, on a restored workspace too; one
+    /// that has none is paired as a build (#2155).
+    #[test]
+    fn create_workspace_keeps_the_mission_it_finds_unless_an_intent_is_given() {
+        use tempfile::TempDir;
+        let repo = TempDir::new().unwrap();
+        let path = repo.path();
+        octopush_lib::git_ops::init_repo(path).unwrap();
+        octopush_lib::git_ops::ensure_initial_commit(path).unwrap();
+        let db = parking_lot::Mutex::new(test_db());
+        db.lock().insert_project("p1", "P", path.to_str().unwrap()).unwrap();
+        for (branch, intent, git) in [("audit-x", "review", "readonly"), ("test/ENG-42", "test", "ephemeral"), ("bug-y", "fix", "worktree")] {
+            let call = |given: Option<&str>| {
+                let mut args = json!({ "projectId": "p1", "task": "t", "branch": branch });
+                if let Some(given) = given {
+                    args["intent"] = json!(given);
+                }
+                create_workspace(&db, &args).unwrap()
+            };
+            let ws_id = call(None)["workspace"]["id"].as_str().unwrap().to_string();
+            let now = || db.lock().active_mission_for_workspace(&ws_id).unwrap().map(|m| (m.id, m.intent, m.git_isolation)).unwrap();
+            let (id, paired, _) = now();
+            assert_eq!(paired, "build", "{branch}: a new one");
+            db.lock().update_mission_axes(&id, intent, git).unwrap();
+            let kept = (id.clone(), intent.to_string(), git.to_string());
+            for given in [None, Some(""), Some("  ")] {
+                call(given);
+                assert_eq!(now(), kept, "{branch}: {given:?}");
+            }
+            db.lock().archive_workspace(&ws_id).unwrap();
+            assert_eq!(call(None)["status"], "restored");
+            assert_eq!(now(), kept, "{branch}: restored");
+            call(Some("build"));
+            assert_eq!(now(), (id, "build".to_string(), "worktree".to_string()), "{branch}: asked");
         }
     }
 

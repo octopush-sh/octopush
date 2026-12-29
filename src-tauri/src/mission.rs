@@ -105,9 +105,9 @@ fn validate(intent: &str, git_isolation: &str, exec_isolation: &str) -> AppResul
     Ok(())
 }
 
-/// Create a mission. Validates the two isolation axes; the writer-uniqueness
-/// invariant (never two active missions writing one checkout) is enforced by the
-/// partial unique index and surfaced as a legible error from `insert_mission`.
+/// Create a mission. Validates the two isolation axes; a workspace's one
+/// active mission, or its several on `readonly`, is kept by the partial unique
+/// index and surfaced as a legible error from `insert_mission`.
 #[allow(clippy::too_many_arguments)]
 pub fn create(
     db: &Db,
@@ -120,12 +120,13 @@ pub fn create(
     linked_issue_key: Option<&str>,
 ) -> AppResult<MissionRow> {
     validate(intent, git_isolation, exec_isolation)?;
-    // One workspace, one isolation mode. A workspace may host several active
-    // missions (readonly review/probe share a checkout), but they must ALL agree
-    // on git_isolation — because execution confinement is resolved from
-    // `active_mission_for_workspace` (any active mission), so a mix of readonly +
-    // writer missions on one checkout could let a readonly agent resolve as a
-    // writer and modify the checkout. Reject the mix at the source.
+    // One workspace, one git state. A workspace may have several active
+    // missions only when they are all on `readonly`, and what a Routine's run
+    // there is held to is read from any one of them
+    // (`active_mission_for_workspace`), so they must agree: a mix is refused
+    // here. This says nothing of who writes: `readonly` confines a Routine's
+    // runs alone (#2155), and a person's agents may write the checkout from
+    // each of those missions.
     if let Some(ws) = workspace_id {
         if let Some(other) = db.conflicting_active_isolation(ws, git_isolation)? {
             return Err(AppError::Other(format!(
