@@ -19,8 +19,7 @@ import { errorText } from "../lib/statusReport";
  * readable at rest and changed one click away.
  *  - **Runs in** (FREE, everyone): `a sandbox` or `this Mac`, the mission's
  *    sandbox (security is never gated). Turning the sandbox off asks first
- *    (`SandboxOffDialog`, #1230); a read-only mission reads `read-only` and
- *    can't change. A genesis project sandboxed by default can turn it off here
+ *    (`SandboxOffDialog`, #1230). A genesis project sandboxed by default can turn it off here
  *    when a build needs to write outside the workspace.
  *  - **Unattended** (Pro): Pro reads "Runs unattended" (the crew survives app
  *    quit); Free reads `Pro`, whose popover offers the `runs.detached` upsell.
@@ -70,7 +69,6 @@ const OFF_TITLE =
 export function RunsInFact({ workspaceId, openFact, onOpenFact }: { workspaceId: string } & FactHost) {
   const missionId = useMissionsStore((s) => s.missionByWorkspaceId[workspaceId]?.id ?? null);
   const execIso = useMissionsStore((s) => s.missionByWorkspaceId[workspaceId]?.execIsolation ?? null);
-  const gitIso = useMissionsStore((s) => s.missionByWorkspaceId[workspaceId]?.gitIsolation ?? null);
   const setExecIsolation = useMissionsStore((s) => s.setExecIsolation);
   const endsFirstBuild = useFirstBuildOnItsOwn(workspaceId);
   const [enabling, setEnabling] = useState(false);
@@ -79,7 +77,7 @@ export function RunsInFact({ workspaceId, openFact, onOpenFact }: { workspaceId:
   const sandboxed = execIso === "sandbox";
   // Turning it off asks first (#1230), on the mission it was opened for.
   const [confirmFor, setConfirmFor] = useState<string | null>(null);
-  const confirming = confirmFor !== null && confirmFor === missionId && sandboxed && gitIso !== "readonly";
+  const confirming = confirmFor !== null && confirmFor === missionId && sandboxed;
   useEffect(() => {
     if (confirmFor !== null && !confirming) setConfirmFor(null);
   }, [confirmFor, confirming]);
@@ -100,23 +98,6 @@ export function RunsInFact({ workspaceId, openFact, onOpenFact }: { workspaceId:
     }
   };
 
-  // Read-only missions are confined by construction: a fact with nothing
-  // behind it.
-  if (gitIso === "readonly") {
-    return (
-      <Fact
-        icon={Shield}
-        label="Runs in"
-        value="read-only"
-        title="Read-only: this mission's agents read the checkout but can't modify it"
-        tour={tourId("direct-launcher-runs-in")}
-        open={false}
-        onToggle={() => {}}
-        onClose={() => {}}
-        popLabel="Runs in"
-      />
-    );
-  }
   if (!missionId) return null;
 
   const choose = (next: "sandbox" | "none") => {

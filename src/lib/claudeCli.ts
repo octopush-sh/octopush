@@ -207,10 +207,10 @@ export function withheldMcpLine(
   return `MCP tools are off for this read-only stage; Claude Code can't tell which ones only read. Withheld: ${servers.join(", ")}.`;
 }
 
-/** Whether a mission's stages run in Octopush's sandbox: its own choice, or a
- *  readonly mission, which forces it on. Mirrors `sandbox::stage_isolation`. */
-export function missionRunsSandboxed(execIsolation: string | null, gitIsolation: string | null): boolean {
-  return execIsolation === "sandbox" || gitIsolation === "readonly";
+/** Whether the stages of a crew begun here run in Octopush's sandbox: the
+ *  mission's own choice. Mirrors `sandbox::mission_write_roots`. */
+export function missionRunsSandboxed(execIsolation: string | null): boolean {
+  return execIsolation === "sandbox";
 }
 
 /** The warning for a crew with a read-only CLI stage (`roleIsReadOnly`) that
@@ -226,9 +226,8 @@ export function codexReadOnlySandboxNote(
   overrides: Record<number, string>,
   roles: { key: string; artifactKind?: string; environment: string }[],
   execIsolation: string | null,
-  gitIsolation: string | null,
 ): CodexReadOnlyNote | null {
-  if (!missionRunsSandboxed(execIsolation, gitIsolation)) return null;
+  if (!missionRunsSandboxed(execIsolation)) return null;
   const readOnly = stages.filter((s) => s.substrate === "cli" && roleIsReadOnly(roles.find((r) => r.key === s.role)));
   const onCodex = (model: string | null | undefined) => !!model && !runsOnClaudeCode(model);
   if (readOnly.some((s) => onCodex(overrides[s.position] || s.agentModel))) {

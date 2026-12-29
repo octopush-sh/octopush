@@ -2896,9 +2896,8 @@ pub async fn set_thread_mcp_server(
 
 /// A Talk conversation's permission mode (#1146), as stored and as its
 /// turns run it: `plan` (Plan only), `edit` (Edit freely, also every
-/// conversation that never set one) or `ask`. `effective` is `plan` when the
-/// workspace's active mission is read-only, whatever is stored, and
-/// `forced` says so (Plan only stored too), so the Composer locks its control.
+/// conversation that never set one) or `ask`. `effective` is the one in
+/// force, which no mission changes (#2155); `forced` stays false.
 #[derive(serde::Serialize)]
 pub struct ThreadPermissionMode {
     stored: &'static str,
@@ -3493,7 +3492,7 @@ pub async fn get_run(
 
 /// What [`get_run`] answers, from the store alone.
 pub(crate) async fn run_detail(store: &parking_lot::Mutex<crate::db::Db>, run_id: &str) -> AppResult<serde_json::Value> {
-    let (run, stages, unreported, ran, (refused, evidence), (contexts, compacts), posture, first_build, journal, ends_with, earlier_loops) = {
+    let (run, stages, unreported, ran, (refused, evidence), (contexts, compacts), (posture, by_routine), first_build, journal, ends_with, earlier_loops) = {
         let db = store.lock();
         let run = db.get_run(run_id)?;
         let first_build = match &run {
@@ -3515,7 +3514,7 @@ pub(crate) async fn run_detail(store: &parking_lot::Mutex<crate::db::Db>, run_id
             db.ran_models(run_id)?,
             (db.refused_call_counts(run_id)?, db.stage_evidence(run_id)?),
             (db.stage_contexts(run_id)?, db.stage_compact_points(run_id)?),
-            db.run_posture(run_id)?,
+            (db.run_posture(run_id)?, db.run_routine_id(run_id)?.is_some()),
             first_build,
             if first_build { db.first_build_journal(run_id)? } else { Vec::new() },
             ends_with,
@@ -3598,6 +3597,7 @@ pub(crate) async fn run_detail(store: &parking_lot::Mutex<crate::db::Db>, run_id
         "provenanceSubjects": provenance_subjects,
         "firstBuild": first_build,
         "posture": posture,
+        "byRoutine": by_routine,
         "autoDecisions": tally.auto_decisions,
         "boundaryRefusals": tally.boundary_refusals,
         "boundaryProof": tally.proof,
@@ -4653,7 +4653,7 @@ pub async fn update_run_stage(
     max_iterations: Option<i64>,
     loop_mode: Option<String>,
 ) -> AppResult<()> {
-    // A model that runs on Codex in a mission that ships nothing (#1275).
+    // A model that runs on Codex in a Routine's run that ships nothing (#1275).
     crate::orchestrator::launch::refuse_edit_in_ship_nothing(&state.db, &run_id, &stage_id, agent_model.as_deref())?;
     // A First build keeps its last gate (#1318).
     if checkpoint == Some(false) {
@@ -11155,13 +11155,12 @@ pub(crate) async fn repo_hooks_halt_notice_in(
     run_id: String,
     workspace_path: String,
 ) -> AppResult<Option<RepoHooksNotice>> {
-    let (workspace_id, pinned, first_build) = {
+    let (workspace_id, pinned, ships_nothing) = {
         let db = db.lock();
         let Some(run) = db.get_run(&run_id)? else { return Ok(None) };
-        let first_build = db.run_posture(&run_id)?.as_deref() == Some(crate::orchestrator::first_build::POSTURE);
-        (run.workspace_id, db.run_pinned_off(&run_id)?, first_build)
+        let ships_nothing = crate::orchestrator::launch::run_ships_nothing(&db, &run)?;
+        (run.workspace_id, db.run_pinned_off(&run_id)?, ships_nothing)
     };
-    let ships_nothing = first_build || checkout_ships_nothing(db, Some(workspace_id.as_str()), &workspace_path);
     let held = pinned.held(ships_nothing, switches.managed().await.as_deref());
     let checkout = std::path::PathBuf::from(&workspace_path);
     let read = crate::repo_hooks::bounded(crate::repo_hooks::READ_BOUND, move || crate::repo_hooks::read_strict(&checkout));
@@ -11170,10 +11169,10 @@ pub(crate) async fn repo_hooks_halt_notice_in(
     repo_hooks_notice_for(&db.lock(), hooks.turned_off(held), project_id).map(Some)
 }
 
-/// Whether the active mission of workspace `workspace_id` ships nothing, or,
-/// with no workspace named, that of any live one whose worktree is the folder
-/// `path` (`ship_barrier::live_mission_ships_nothing_at`). One that can't be
-/// read counts as one that does: hooks then read as on, and are asked about.
+/// Whether a crew a person starts in workspace `workspace_id` ships nothing,
+/// or, with no workspace named, one started in the folder `path`: never, since
+/// no mission holds it (#2155, `permissions::mission_ships_nothing`). A
+/// Routine's crew asks `launch::routines_ship_nothing` instead.
 pub(crate) fn checkout_ships_nothing(db: &parking_lot::Mutex<crate::db::Db>, workspace_id: Option<&str>, path: &str) -> bool {
     match workspace_id {
         Some(id) => crate::permissions::mission_ships_nothing(&db.lock().active_mission_for_workspace(id)),
@@ -11212,8 +11211,8 @@ pub struct RepoHooksTarget {
     pub project_name: String,
     pub source: crate::routines::HooksSource,
     pub routine_id: Option<String>,
-    /// The workspace a fixed Routine runs in: its mission says whether hooks
-    /// are turned on there (#1822).
+    /// The workspace a fixed Routine runs in: its mission says whether the
+    /// Routine's runs turn hooks on there (#1822).
     pub workspace_id: Option<String>,
     /// The version the Routine's last fire read in its checkout and skipped
     /// on, while it still isn't approved: shown instead of the preview, so
@@ -11381,9 +11380,12 @@ pub(crate) async fn unapproved_repo_hooks_in(
 ) -> AppResult<RepoHooksReview> {
     let targets = repo_hooks_targets(&db.lock(), project_ids)?;
     let read = read_repo_hooks_targets(targets).await;
-    let ships_nothing = |t: &RepoHooksTarget| match &t.source {
-        crate::routines::HooksSource::Checkout(path) => checkout_ships_nothing(db, t.workspace_id.as_deref(), path),
-        crate::routines::HooksSource::Commit { .. } => false,
+    // As each one's crew would meet it: a Routine's in its fixed workspace is
+    // held by that workspace's mission, a person's by none (#2155).
+    let ships_nothing = |t: &RepoHooksTarget| match (&t.source, &t.routine_id, &t.workspace_id) {
+        (crate::routines::HooksSource::Commit { .. }, ..) => false,
+        (_, Some(_), Some(ws)) => crate::orchestrator::launch::routines_ship_nothing(&db.lock(), ws),
+        (crate::routines::HooksSource::Checkout(path), ..) => checkout_ships_nothing(db, t.workspace_id.as_deref(), path),
     };
     let ships_nothing: Vec<bool> = read.iter().map(|(t, _)| ships_nothing(t)).collect();
     let switches = switches.read_async().await;

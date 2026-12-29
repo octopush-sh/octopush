@@ -463,7 +463,7 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
     if (!selected) return;
     setPlanAutoResume(selected.pipeline.id, on).catch(() => {});
   };
-  const sandboxed = missionRunsSandboxed(execIsolation, gitIsolation);
+  const sandboxed = missionRunsSandboxed(execIsolation);
   const hooksLine = repoHooks ? repoHooksLine(repoHooks, sandboxed) : "";
   const hooksCut = repoHooks && repoHooksCutLine(repoHooks) ? (
     <p data-testid="launcher-repo-hooks-cut" className="m-0 mt-1 break-words text-[12.5px] leading-[1.5] text-octo-warning">
@@ -475,7 +475,7 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
   // A read-only Codex stage in a sandboxed (or readonly) mission is refused
   // at launch: Codex's own read-only sandbox can't run inside Octopush's.
   const codexReadOnlyLine = selected
-    ? codexReadOnlySandboxNote(effectiveStages, overrides, roles, execIsolation, gitIsolation)
+    ? codexReadOnlySandboxNote(effectiveStages, overrides, roles, execIsolation)
     : null;
 
   const estimateRange = estimate ? estimateRangeText(estimate) : "";

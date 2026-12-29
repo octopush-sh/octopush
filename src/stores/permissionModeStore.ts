@@ -6,10 +6,9 @@ import { nextPermissionMode, type PermissionMode, type ThreadMode } from "../lib
 interface PermissionModeState {
   /** Each conversation's mode, once read. */
   byThread: Record<string, ThreadMode>;
-  /** Read a conversation's mode (and whether a mission forces it). */
+  /** Read a conversation's mode. */
   load: (threadId: string) => Promise<void>;
-  /** Set it. Shown at once; a running turn takes it from its next round.
-   *  Does nothing while a read-only mission forces Plan only. */
+  /** Set it. Shown at once; a running turn takes it from its next round. */
   set: (threadId: string, mode: PermissionMode) => Promise<void>;
   /** The next mode in the cycle (the Composer's chord). */
   cycle: (threadId: string) => Promise<void>;
@@ -38,7 +37,6 @@ export const usePermissionModeStore = create<PermissionModeState>((set, get) => 
 
   set: async (threadId, mode) => {
     const before = get().byThread[threadId];
-    if (before?.forced) return;
     set((s) => ({ byThread: { ...s.byThread, [threadId]: { stored: mode, effective: mode, forced: false } } }));
     pendingSets[threadId] = (pendingSets[threadId] ?? 0) + 1;
     const run = (queues[threadId] ?? Promise.resolve()).then(() => ipc.setThreadPermissionMode(threadId, mode));
@@ -64,7 +62,7 @@ export const usePermissionModeStore = create<PermissionModeState>((set, get) => 
 
   cycle: async (threadId) => {
     const current = get().byThread[threadId];
-    if (!current || current.forced) return;
+    if (!current) return;
     await get().set(threadId, nextPermissionMode(current.effective));
   },
 }));

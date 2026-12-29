@@ -2945,13 +2945,27 @@ fn render_write_rules(rules: &WriteRules) -> String {
     p
 }
 
-/// Resolve the effective sandbox write-roots for a mission's execution, unifying
-/// the two isolation axes into one confinement decision:
+/// The write roots of a mission's sandbox for the work a person starts in it:
+/// the mission's Execution choice alone ([`sandbox_write_roots`]). A mission
+/// made as read-only is an ordinary one there (#2155): what may write is the
+/// conversation's mode, the crew's roles and this sandbox, all the person's
+/// to choose. Pure.
+pub fn mission_write_roots(mission: &crate::db::MissionRow, workspace_path: &str) -> Option<Vec<String>> {
+    sandbox_write_roots(UNHELD_GIT, &mission.exec_isolation, workspace_path)
+}
+
+/// The git axis a stage is given where its mission's `readonly` doesn't hold
+/// it (`launch::run_git_isolation`).
+pub(crate) const UNHELD_GIT: &str = "worktree";
+
+/// Resolve the effective sandbox write-roots of a run's stages, unifying the
+/// two isolation axes into one confinement decision:
 ///
-/// - **`git_isolation = "readonly"`** (review/probe missions) is *read-only by
-///   construction*: the sandbox is forced ON with **no workspace in the write
-///   roots** (temp-only writes), so the agent can read the checkout but never
-///   modify it — regardless of the mission's own `exec_isolation`.
+/// - **`git_isolation = "readonly"`** is *read-only by construction*: the
+///   sandbox is forced ON with **no workspace in the write roots** (temp-only
+///   writes), so the agent can read the checkout but never modify it,
+///   regardless of the mission's own `exec_isolation`. Only a Routine's run in
+///   a read-only mission is given it (`launch::run_git_isolation`, #2155).
 /// - else **`exec_isolation = "sandbox"`** → confine writes to the workspace.
 /// - else → `None` (unconfined; a `none`/unimplemented tier is handled by the
 ///   caller / `cli_runner`'s fail-closed match).

@@ -836,9 +836,9 @@ describe("PipelineSetup Claude Code version preflight", () => {
     expect(line).toHaveClass("text-octo-warning");
     fireEvent.click(screen.getByRole("button", { name: /Begin the run/i }));
     expect(onBegin).toHaveBeenCalled();
-    // A readonly mission forces the sandbox on: the same warning.
+    // A mission made as read-only runs its crews as any other (#2155): unsandboxed, no warning.
     act(() => useMissionsStore.setState({ missionByWorkspaceId: { w1: { execIsolation: "none", gitIsolation: "readonly" } as any } }));
-    expect(screen.getByTestId("launcher-codex-read-only")).toBeInTheDocument();
+    expect(screen.queryByTestId("launcher-codex-read-only")).not.toBeInTheDocument();
   });
 
   it("asks for a Claude escalation model when a Claude review escalates onto Codex in a sandboxed mission", async () => {
